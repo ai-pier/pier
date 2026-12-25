@@ -188,6 +188,10 @@ export class RecursiveDelegationEngine {
     return this.watchdog.hasScheduledTimer();
   }
 
+  hasSupervisorRecoveryTimer() {
+    return this.supervisorRecovery.hasSweepTimer();
+  }
+
   async checkStallWatchdogNow() {
     await this.watchdog.checkDueNow();
   }
@@ -548,23 +552,20 @@ export class RecursiveDelegationEngine {
       if (previous && (previous.state !== 'idle' || waitingOnActors(previous))) return;
       return this.enqueueEventWork(() => this.children.observeReply(event));
     }
-    const eventType: string = event.type;
-    if (eventType === 'device.online') {
-      return this.enqueueEventWork(async () => {
-        await this.supervisorRecovery.recoverAll();
-      });
-    }
-    if (
-      event.type === 'session.capabilities' ||
-      event.type === 'session.updated' ||
-      event.type === 'session.discovered'
-    ) {
+    if (event.type === 'session.capabilities' || event.type === 'session.updated') {
       return this.enqueueEventWork(async () => {
         await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
       });
     }
     const nextState = eventActivityState(event);
-    if (!nextState) return;
+    if (!nextState) {
+      if (event.type === 'session.discovered') {
+        return this.enqueueEventWork(async () => {
+          await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
+        });
+      }
+      return;
+    }
     if (event.lastFailure) {
       this.failureBySession.set(sessionId, event.lastFailure);
     } else if (nextState === 'running' || nextState === 'idle') {
@@ -629,6 +630,8 @@ export class RecursiveDelegationEngine {
           void this.recordCoordinatorReply(sessionId);
         }
       }
+    } else if (event.type === 'session.discovered') {
+      await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
     }
     await this.children.observe(event, activity, prevState);
     this.watchdog.arm();

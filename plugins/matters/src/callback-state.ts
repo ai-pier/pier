@@ -106,23 +106,41 @@ export class CallbackReleases extends EventEmitter<{ released: [supervisor: stri
 // evidence. Resetting the round counter is a new generation even at zero.
 export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelegationInput) {
   const { revision, delivery, deferredDelivery, child } = callback(current);
+  const supervisorChanged =
+    input.supervisorSessionId !== undefined &&
+    input.supervisorSessionId.trim() !== current.supervisorSessionId;
+  const recoverOnRebind =
+    supervisorChanged &&
+    input.status === undefined &&
+    input.escalation === undefined &&
+    isRecoverableSupervisorUnavailable(current);
   const changed =
-    (input.supervisorSessionId !== undefined &&
-      input.supervisorSessionId.trim() !== current.supervisorSessionId) ||
+    supervisorChanged ||
     (input.status !== undefined && input.status !== current.status) ||
     (input.goal !== undefined && input.goal.trim() !== current.goal) ||
     (input.acceptanceCriteria !== undefined &&
       input.acceptanceCriteria.trim() !== (current.acceptanceCriteria ?? '')) ||
     input.resetAutoRounds ||
     input.escalation !== undefined;
+  const preserveRecoverable =
+    !recoverOnRebind &&
+    !supervisorChanged &&
+    input.status === undefined &&
+    input.escalation === undefined &&
+    isRecoverableSupervisorUnavailable(current);
   return {
-    released: changed ? blockingSupervisor(current) : undefined,
+    released: recoverOnRebind
+      ? input.supervisorSessionId!.trim()
+      : changed
+        ? blockingSupervisor(current)
+        : undefined,
     revision: changed ? revision + 1 : revision,
     json: encode(
-      changed ? undefined : delivery,
+      changed && !preserveRecoverable ? undefined : delivery,
       input.resetAutoRounds ? undefined : child,
       changed ? undefined : deferredDelivery,
     ),
+    ...(recoverOnRebind && { recoveredStatus: delivery!.resumeStatus! }),
   };
 }
 

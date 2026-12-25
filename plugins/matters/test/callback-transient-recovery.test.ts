@@ -188,11 +188,11 @@ async function createHarness(t: TestContext, options: HarnessOptions) {
     },
     async emitEvent(
       targetEngine: RecursiveDelegationEngine,
-      type: PierEvent['type'] | 'device.online',
+      type: PierEvent['type'],
       sessionId = 'parent',
     ) {
       await targetEngine.handleEvent({
-        type: type as PierEvent['type'],
+        type,
         cursor: ++cursor,
         agent: 'codex',
         source: 'native',
@@ -213,16 +213,25 @@ test('callback error classification separates transient pre-delivery, delivery_u
     'session_read_only',
     'session_in_use',
     'device_offline',
+    'server_shutting_down',
     'runtime_unavailable',
-    'runtime_restarting',
-    'daemon_draining',
-    'broker_unavailable',
-    'service_unavailable',
+    'runtime_resource_exhausted',
+    'broker_detached',
+    'broker_busy',
   ]) {
     assert.equal(classifyCallbackFailure(code), 'transient_pre_delivery', code);
     assert.equal(isTransientCallbackFailure(code), true, code);
   }
-  for (const code of ['delivery_unknown', 'timeout', 'codex_rpc', 'unrecognized_error']) {
+  for (const code of [
+    'delivery_unknown',
+    'service_unavailable',
+    'runtime_restarting',
+    'daemon_draining',
+    'broker_unavailable',
+    'timeout',
+    'codex_rpc',
+    'unrecognized_error',
+  ]) {
     assert.equal(classifyCallbackFailure(code), 'delivery_unknown', code);
     assert.equal(isTransientCallbackFailure(code), false, code);
   }
@@ -379,9 +388,9 @@ for (const backend of ['sqlite', 'postgres'] as const) {
 
 for (const scenario of [
   {
-    name: 'device_offline recovers on device.online event',
+    name: 'device_offline recovers on session.updated event',
     code: 'device_offline',
-    trigger: 'device.online' as const,
+    trigger: 'session.updated' as const,
     markOffline: true,
   },
   {
@@ -497,8 +506,8 @@ test('negative safety: delivery_unknown, permanent errors, and manual/child matt
 
   await h.engine.recoverCallbacks();
   await h.emitEvent(h.engine, 'session.capabilities', 'parent');
+  await h.emitEvent(h.engine, 'session.updated', 'parent');
   await h.emitEvent(h.engine, 'session.activity', 'parent');
-  await h.emitEvent(h.engine, 'device.online', 'parent');
   await new Promise((resolve) => setTimeout(resolve, 60));
 
   // None of the 3 escalations may be cleared or resent.

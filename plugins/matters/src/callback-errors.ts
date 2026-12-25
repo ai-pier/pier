@@ -19,15 +19,11 @@ const TRANSIENT_PRE_DELIVERY_CODES = new Set<string>([
   'session_read_only',
   'session_in_use',
   'device_offline',
+  'server_shutting_down',
   'runtime_unavailable',
-  'runtime_restarting',
-  'daemon_draining',
-  'broker_unavailable',
+  'runtime_resource_exhausted',
   'broker_detached',
   'broker_busy',
-  'service_unavailable',
-  'server_shutting_down',
-  'runtime_resource_exhausted',
 ]);
 
 const PERMANENT_FAILURE_CODES = new Set<string>([

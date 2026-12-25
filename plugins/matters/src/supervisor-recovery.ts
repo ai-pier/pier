@@ -203,7 +203,14 @@ export class SupervisorRecovery {
     } finally {
       this.recovering.delete(supervisorSessionId);
       if (this.recheck.delete(supervisorSessionId) && !this.options.stopped()) {
-        void this.tryRecoverSupervisor(supervisorSessionId);
+        void this.tryRecoverSupervisor(supervisorSessionId).catch((error) => {
+          if (!this.options.stopped()) {
+            this.host.log('warn', 'pier.matters.supervisor_recovery_recheck_failed', {
+              supervisorSessionId,
+              code: error instanceof PierError ? error.code : 'recovery_recheck_failed',
+            });
+          }
+        });
       }
     }
   }
