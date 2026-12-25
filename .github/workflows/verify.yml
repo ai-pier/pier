@@ -2,7 +2,7 @@ name: Verify
 on:
   push:
     # Tag releases are gated by release.yml's own full suite; avoid running the
-    # same 18+ minute matrix twice for a tag push. Branch pushes still verify.
+    # full matrix twice for a tag push. Branch pushes still verify.
     tags-ignore:
       - 'v*'
   pull_request:
@@ -11,6 +11,21 @@ permissions:
   contents: read
 
 jobs:
+  static-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Assert node + browser shards + dist group cover every test file exactly once
+        run: node scripts/check-shard-coverage.mjs --node-shards=4 --browser-shards=10
+      - run: pnpm format:check
+
   build-pack:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -23,14 +38,12 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Assert shard matrix covers every test file exactly once
-        run: node scripts/check-shard-coverage.mjs 3
-      - run: pnpm format:check
-      - run: pnpm build
-      # `pnpm build` already ran the same tsc gate and every plugin build, so
-      # pack directly with the duplicate typecheck skipped (bare pack:distribution
-      # still runs the full gate for standalone/local use).
-      - name: Pack distribution tarballs
+      # Run full workspace typecheck and plugin builds before packing; avoid a
+      # redundant @ai-pier/web build here because build-distributions.mjs builds
+      # apps/web directly into the CLI tarball with --no-sourcemaps.
+      - name: Typecheck workspace and build plugin web bundles
+        run: pnpm typecheck && pnpm --filter "./plugins/*" build
+      - name: Pack all 19 distribution tarballs
         run: node scripts/build-distributions.mjs --skip-typecheck
       - name: Upload distribution tarballs
         uses: actions/upload-artifact@v4
@@ -39,14 +52,13 @@ jobs:
           path: dist/packages/*.tgz
           if-no-files-found: error
 
-  test-linux:
-    needs: build-pack
+  test-node-shards:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -55,10 +67,55 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # Shard jobs run on fresh runners without build-pack's workspace
-      # artifacts. Core resolves to source TS, but plugin and web tests read
-      # plugins/*/dist and apps/web/dist, so build those explicitly (no typecheck:
-      # build-pack already passed the full `pnpm build` gate).
+      - name: Build workspace plugins and web assets
+        run: pnpm --filter "./plugins/*" build && pnpm --filter @ai-pier/web build
+      - name: Test node shard ${{ matrix.shard }}/4
+        timeout-minutes: 15
+        env:
+          PIER_TEST_CONCURRENCY: '2'
+        run: node scripts/test.mjs --group=node --shard=${{ matrix.shard }}/4
+
+  test-browser-shards:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build workspace plugins and web assets
+        run: pnpm --filter "./plugins/*" build && pnpm --filter @ai-pier/web build
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Test browser shard ${{ matrix.shard }}/10
+        timeout-minutes: 15
+        env:
+          PIER_TEST_CONCURRENCY: '2'
+        run: node scripts/test.mjs --group=browser --shard=${{ matrix.shard }}/10
+
+  test-dist-artifacts:
+    needs: build-pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Build workspace plugins and web assets
         run: pnpm --filter "./plugins/*" build && pnpm --filter @ai-pier/web build
       - name: Download distribution tarballs
@@ -73,18 +130,19 @@ jobs:
           find tarballs-download -type f -name '*.tgz' -exec cp -f {} dist/packages/ \;
           count="$(find dist/packages -maxdepth 1 -type f -name '*.tgz' | wc -l)"
           echo "Collected ${count} distribution tarballs"
-          test "${count}" -eq 17
+          test "${count}" -eq 19
       - name: Cache Playwright browsers
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm exec playwright install --with-deps chromium
-      - name: Test shard ${{ matrix.shard }}/3 (serial within shard)
+      - name: Test dist-dependent suites against packed tarballs
         timeout-minutes: 20
         env:
           PIER_PACKAGE_VERSION: 0.1.0
-        run: node scripts/test.mjs --shard=${{ matrix.shard }}/3
+          PIER_TEST_CONCURRENCY: '2'
+        run: node scripts/test.mjs --group=dist
 
   verify-windows:
     runs-on: windows-latest

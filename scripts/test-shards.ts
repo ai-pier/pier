@@ -1,7 +1,11 @@
 // Deterministic, fail-closed test-file sharding shared by scripts/test.mjs and
 // the CI completeness check. Shards partition one ordered file list into
-// disjoint subsets; every shard still runs with --test-concurrency=1, so
-// parallelism happens across runners rather than inside one process.
+// disjoint subsets; local runs default to --test-concurrency=1, and CI jobs
+// may opt in to bounded concurrency via --concurrency=<1..4> or
+// PIER_TEST_CONCURRENCY=<1..4>.
+
+import { globSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 export interface ShardSpec {
   /** 1-based shard index. */
@@ -9,13 +13,21 @@ export interface ShardSpec {
   total: number;
 }
 
-export type TestGroup = 'all' | 'unit' | 'dist';
+export type TestGroup = 'all' | 'unit' | 'node' | 'browser' | 'dist';
+
+export const TEST_FILE_PATTERNS: readonly string[] = [
+  'tests/*.test.{ts,mjs}',
+  'apps/*/test/*.test.{ts,mjs}',
+  'packages/*/test/*.test.{ts,mjs}',
+  'plugins/*/test/*.test.{ts,mjs}',
+];
 
 /**
  * Single source of truth for test files that read packed `dist/packages/*.tgz`
  * artifacts (directly or via `tests/helpers/packed-plugin.ts`) or invoke
  * `scripts/build-distributions.mjs` (`pack-local.test.ts`). All other test
- * files belong to the `unit` group and can run in parallel with `build-pack`.
+ * files belong to `unit` (`node` ∪ `browser`) and can run in parallel with
+ * `build-pack`.
  */
 export const DIST_DEPENDENT_TEST_FILES: readonly string[] = [
   'tests/distributions.test.ts',
@@ -29,19 +41,73 @@ export const DIST_DEPENDENT_TEST_FILES: readonly string[] = [
 
 const DIST_DEPENDENT_SET = new Set<string>(DIST_DEPENDENT_TEST_FILES);
 
+/**
+ * Static source-code detector for Playwright / Chromium browser E2E tests.
+ * Matches direct imports/requires of `playwright` / `playwright-core`,
+ * `chromium.launch(...)`, and repo browser test helpers/fixtures so no browser
+ * test can ever leak into the Chromium-free `node` group.
+ */
+export const BROWSER_TEST_SOURCE_PATTERN =
+  /from\s+['"]playwright(?:-core)?['"]|import\s*\(\s*['"]playwright(?:-core)?['"]\s*\)|require\s*\(\s*['"]playwright(?:-core)?['"]\s*\)|\bchromium\.launch\b|['"][^'"]*(?:cockpit-ux|helpers\/(?:mobile-nav|pier-select|reply-conflict)|fixtures\/(?:editor|remote-submission|sync-card))(?:\.ts)?['"]/;
+
 const shardPattern = /^(\d+)\/(\d+)$/;
+const concurrencyPattern = /^[1-4]$/;
+
+export interface FilterGroupOptions {
+  rootDir?: string;
+  isBrowser?: (file: string) => boolean;
+}
+
+/** Discover all repository test files as sorted repo-relative POSIX paths. */
+export function discoverTestFiles(rootDir: string = process.cwd()): string[] {
+  return globSync([...TEST_FILE_PATTERNS], { cwd: rootDir })
+    .map((file) => file.replaceAll('\\', '/'))
+    .sort();
+}
+
+/** Return true when a test source file imports or launches Playwright/Chromium. */
+export function isBrowserTestSource(source: string): boolean {
+  return BROWSER_TEST_SOURCE_PATTERN.test(source);
+}
+
+/** Read a test file from disk and classify whether it requires Playwright/Chromium. */
+export function isBrowserTestFile(file: string, rootDir: string = process.cwd()): boolean {
+  return isBrowserTestSource(readFileSync(resolve(rootDir, file), 'utf8'));
+}
 
 /**
- * Parse `--group=<all|unit|dist>`. Defaults to `'all'` when omitted.
+ * Parse `--group=<all|unit|node|browser|dist>`. Defaults to `'all'` when omitted.
  * Throws fail-closed on any unrecognized value.
  */
 export function parseTestGroup(value: string | undefined | null): TestGroup {
   if (value === undefined || value === null || value.trim() === '') return 'all';
   const normalized = value.trim();
-  if (normalized === 'all' || normalized === 'unit' || normalized === 'dist') {
+  if (
+    normalized === 'all' ||
+    normalized === 'unit' ||
+    normalized === 'node' ||
+    normalized === 'browser' ||
+    normalized === 'dist'
+  ) {
     return normalized;
   }
-  throw new Error(`Invalid --group value "${value}": expected one of all, unit, dist.`);
+  throw new Error(
+    `Invalid --group value "${value}": expected one of all, unit, node, browser, dist.`,
+  );
+}
+
+/**
+ * Parse `--concurrency=<1..4>` or `PIER_TEST_CONCURRENCY=<1..4>`.
+ * Defaults to `1` when omitted to preserve the local anti-OOM serial default.
+ * Throws fail-closed on any non-integer or out-of-range value.
+ */
+export function parseTestConcurrency(value: string | undefined | null): number {
+  if (value === undefined || value === null || value.trim() === '') return 1;
+  const normalized = value.trim();
+  if (!concurrencyPattern.test(normalized)) {
+    throw new Error(`Invalid --concurrency value "${value}": expected an integer between 1 and 4.`);
+  }
+  return Number(normalized);
 }
 
 /**
@@ -59,11 +125,25 @@ export function assertDistDependentFilesExist(availableFiles: readonly string[])
   }
 }
 
-/** Filter a repo-relative test file list by group (`all`, `unit`, or `dist`). */
-export function filterFilesByGroup(files: readonly string[], group: TestGroup): string[] {
+/**
+ * Filter a repo-relative test file list by group (`all`, `unit`, `node`,
+ * `browser`, or `dist`). `node`, `browser`, and `dist` form an exact pairwise
+ * disjoint partition of `all`, and `unit` equals `node` ∪ `browser`.
+ */
+export function filterFilesByGroup(
+  files: readonly string[],
+  group: TestGroup,
+  options?: FilterGroupOptions,
+): string[] {
   if (group === 'all') return [...files];
   if (group === 'dist') return files.filter((file) => DIST_DEPENDENT_SET.has(file));
-  return files.filter((file) => !DIST_DEPENDENT_SET.has(file));
+  if (group === 'unit') return files.filter((file) => !DIST_DEPENDENT_SET.has(file));
+  const checkBrowser =
+    options?.isBrowser ?? ((file: string) => isBrowserTestFile(file, options?.rootDir));
+  if (group === 'browser') {
+    return files.filter((file) => !DIST_DEPENDENT_SET.has(file) && checkBrowser(file));
+  }
+  return files.filter((file) => !DIST_DEPENDENT_SET.has(file) && !checkBrowser(file));
 }
 
 /**
@@ -138,72 +218,154 @@ export function partitionFiles(
 }
 
 /**
- * Explicit serial-cost hints (approximate seconds) for files that dominate a
- * shard because they boot Chromium/PGlite or run many viewport scenarios.
- * Every unlisted file defaults to weight 1 (fast unit tests). Keys are the
- * repo-relative paths selected by `scripts/test.mjs`. This is a scheduling hint
- * only: `partitionFiles` still guarantees an exact, disjoint partition, and
- * LPT tolerates rough estimates. Wave-2 browser/storage files are registered
- * here so the greedy balancer spreads them across all three shards instead of
- * letting filename ordering cluster several Playwright runs into one shard.
+ * Empirical serial-cost hints (seconds on GitHub ubuntu-24.04) calibrated from
+ * production release runs so greedy LPT balances heavy Playwright, daemon
+ * restart, and PGlite suites evenly across shards. Unlisted files fall back to
+ * category baselines in `defaultWeightFor`. This is a scheduling hint only:
+ * `partitionFiles` always guarantees an exact, disjoint partition.
  */
 export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
   Object.entries({
-    'tests/cockpit-embed-recovery-height.test.ts': 45,
-    'tests/multi-tenant-runtime-access-web.test.ts': 30,
-    'tests/embed-single-flight-storm.test.ts': 25,
-    'tests/header-action-contrast-web.test.ts': 8,
-    'tests/docs-architecture-web.test.ts': 10,
-    'tests/docs-stage5-custom-plugin-web.test.ts': 16,
-    'tests/plugin-isolation-guard.test.ts': 1,
-    'tests/dark-mode-css-guard.test.ts': 1,
-    'tests/dark-mode-white-bars-web.test.ts': 14,
-    'tests/pier-sheet-web.test.ts': 9,
-    'tests/custom-select-web.test.ts': 14,
-    'tests/mobile-touch-and-drawer-web.test.ts': 14,
-    'tests/mobile-pull-refresh-web.test.ts': 10,
+    // Heavy browser E2E suites (calibrated from ubuntu-24.04 release timings)
+    'tests/matters.test.ts': 143,
+    'tests/rfc7-plugin-host-web.test.ts': 58,
+    'tests/offline-disconnect-web.test.ts': 51,
+    'tests/mobile-workspace-web.test.ts': 48,
+    'tests/v011-all-plugins-e2e.test.ts': 44,
+    'tests/docs-simulator-web.test.ts': 29,
+    'tests/rfc7-session-sidebar-web.test.ts': 27,
+    'tests/pc-pwa-web.test.ts': 26,
+    'tests/cockpit-embed-recovery-height.test.ts': 26,
+    'tests/matters-dispatch-worktree.test.ts': 24,
+    'plugins/world/test/world-web-e2e.test.ts': 24,
+    'tests/mobile-ime-web.test.ts': 24,
+    'tests/matters-grouping.test.ts': 23,
+    'tests/workspace-restart-web.test.ts': 22,
+    'tests/provider-quota-ui.test.ts': 22,
+    'tests/peer-message-web.test.ts': 21,
+    'tests/reply-conflict-browser-web.test.ts': 20,
+    'tests/providers-fork.test.ts': 19,
+    'tests/hud-primitives-e2e.test.ts': 19,
+    'tests/runtime-extensions.test.ts': 19,
+    'tests/docs-stage5-custom-plugin-web.test.ts': 18,
+    'tests/multidevice.test.ts': 18,
+    'tests/sidebar-parallel-tree-and-resize-web.test.ts': 17,
+    'tests/coordinator-assist-protocol.test.ts': 17,
+    'tests/lan-https-exposure.test.ts': 16,
+    'tests/mobile-tabbar-web.test.ts': 16,
+    'tests/mobile-pwa-web.test.ts': 16,
+    'tests/sdk-primitives.test.ts': 16,
+    'tests/questions-web.test.ts': 15,
+    'tests/stale-submission-preview-web.test.ts': 15,
+    'tests/mobile-cold-start-perf-web.test.ts': 14,
+    'tests/mobile-pull-refresh-web.test.ts': 14,
+    'tests/node-hub-redirect-web.test.ts': 13,
+    'tests/embed-single-flight-storm.test.ts': 13,
+    'tests/auto-update-web.test.ts': 13,
+    'tests/plugin-git.test.ts': 12,
+    'tests/bound-cwd-web.test.ts': 12,
+    'tests/session-rename-web.test.ts': 12,
+    'tests/docs-overlay-images.test.ts': 12,
+    'tests/quick-promote-and-bottom-sheet-web.test.ts': 12,
+    'tests/session-share.test.ts': 12,
+    'tests/error-input-and-escape-web.test.ts': 12,
+    'tests/docs-architecture-web.test.ts': 12,
     'tests/draft-recovery-persistence-web.test.ts': 12,
-    'tests/wave2-u7-files-race-web.test.ts': 12,
-    'tests/wave2-u11-screen-probe-web.test.ts': 10,
+    'tests/session-archive-web.test.ts': 11,
+    'tests/matters-memory-budget-web.test.ts': 11,
+    'tests/plugin-screen.test.ts': 11,
+    'tests/steps-plan-web.test.ts': 11,
+    'tests/message-multiselect-and-plugin-actions-web.test.ts': 10,
+    'tests/plugin-management-web.test.ts': 10,
+    'tests/create-session.test.ts': 10,
+    'tests/mention-groups-web.test.ts': 10,
+    'tests/editor-markdown.test.ts': 10,
+    'tests/ai-native-plugins-ux-web.test.ts': 10,
+    'apps/web/test/running-bar-language.test.ts': 10,
+    'tests/m123-substrate.test.ts': 9,
+    'tests/waiting-events-web.test.ts': 9,
+    'tests/plugin-files.test.ts': 9,
+    'tests/matters-escalation-resolve-delivery.test.ts': 9,
+    'tests/matter-group-order-collapse-web.test.ts': 9,
+    'tests/sidebar-triage-scope-web.test.ts': 9,
+    'tests/hub-v07.test.ts': 9,
+    'tests/wave2-u7-files-race-web.test.ts': 9,
+    'tests/wave2-u11-screen-probe-web.test.ts': 9,
     'tests/wave2-u4-vue-callback-stability-web.test.ts': 9,
-    'tests/wave2-security-storage.test.ts': 8,
+    'tests/web.test.ts': 8,
+    'tests/mobile-touch-and-drawer-web.test.ts': 8,
+    'tests/execution-presets-web.test.ts': 8,
+    'tests/side-pane-artifacts.test.ts': 8,
+    'tests/message-actions-and-forward-web.test.ts': 8,
+    'tests/read-only-recovery-web.test.ts': 8,
+    'tests/plugin-cron.test.ts': 8,
+    'tests/examples-web.test.ts': 8,
+    'tests/source-alert-hierarchy-web.test.ts': 7,
+    'tests/notice-status-dedupe-web.test.ts': 7,
+    'tests/device-crash-web.test.ts': 7,
+    'tests/matter-handover.test.ts': 7,
+    'tests/plugin-cross-device-stream.test.ts': 7,
+    'tests/vue-preset.test.ts': 7,
+    'tests/multi-tenant-runtime-access-web.test.ts': 7,
+    'tests/new-session-stage-web.test.ts': 7,
+    'tests/dark-mode-white-bars-web.test.ts': 7,
+    'tests/proxy-effort-web.test.ts': 7,
+    'tests/quota-continuity-escape-web.test.ts': 7,
+    'tests/approval-bridge-web.test.ts': 7,
     'tests/wave2-u4-callback-stability-web.test.ts': 7,
-    'tests/wave2-frontend-unit.test.ts': 3,
-    'tests/runtime-broker-event-buffer.test.ts': 1,
-    'tests/runtime-broker-replacement.test.ts': 1,
-    'tests/runtime-broker-reload-unblock.test.ts': 6,
-    'tests/runtime-broker-reload-ux-web.test.ts': 10,
-    'tests/runtime-broker-non-blocking-create.test.ts': 8,
-    'tests/bound-cwd.test.ts': 4,
-    'tests/bound-cwd-web.test.ts': 14,
+    'tests/succession-web.test.ts': 6,
+    'tests/message-order-web.test.ts': 6,
+    'tests/usage-ui-redesign-web.test.ts': 6,
+    'tests/custom-select-web.test.ts': 6,
+    'tests/multi-hub-uplink-web.test.ts': 6,
+    'tests/matters-standalone-hint-web.test.ts': 6,
+    'tests/permission-confirm-dialog-web.test.ts': 6,
+    'tests/plugin-marketplace-web.test.ts': 6,
+    'tests/pier-sheet-web.test.ts': 6,
+    'tests/reply-visibility-web.test.ts': 5,
+    'tests/upgrade-maintenance.test.ts': 5,
+    'tests/mobile-no-autofocus-web.test.ts': 5,
+    'tests/session-queue-web.test.ts': 5,
+    'tests/external-coordinator-web.test.ts': 5,
+    'tests/matters-global-memory-web.test.ts': 5,
+    'tests/runtime-broker-reload-ux-web.test.ts': 5,
+    'tests/header-action-contrast-web.test.ts': 5,
+    // Heavy pure-Node / daemon / PGlite suites
+    'tests/runtime-broker-restart.test.ts': 94,
+    'tests/daemon-restart-detached.test.ts': 87,
+    'tests/web-build.test.mjs': 37,
+    'tests/plugin-cli-skills.test.ts': 20,
+    'tests/runtime-broker-path-refresh.test.ts': 16,
+    'tests/postgres-native-queue.test.ts': 14,
+    'tests/windows-compat.test.ts': 13,
+    'tests/provider-extension-install.test.ts': 13,
+    'tests/upgrade-options-preserve.test.ts': 12,
+    'tests/runtime-broker-reload-unblock.test.ts': 12,
+    'tests/plugin-marketplace-and-toggle.test.ts': 11,
+    'tests/runtime-cli.test.ts': 10,
+    'tests/federated-send.test.ts': 10,
+    'tests/multi-tenant-and-artifacts.test.ts': 10,
+    'tests/runtime-broker-permission-mode.test.ts': 8,
+    'plugins/sync/test/sync.test.ts': 8,
+    'tests/wave2-security-storage.test.ts': 8,
+    'tests/storage-pg-and-contract.test.ts': 8,
+    'tests/device-link-large-payload.test.ts': 7,
+    'tests/runtime-broker-reconnect.test.ts': 7,
+    'tests/postgres-marks-maintenance.test.ts': 7,
+    'tests/pier-open-headless.test.ts': 7,
+    'tests/storage-phase2-plugins.test.ts': 7,
+    'tests/runtime-fault-isolation.test.ts': 6,
+    'tests/hub-embed.test.ts': 6,
+    'tests/tailscale.test.ts': 6,
+    'tests/agent-friendliness-batch2.test.ts': 6,
+    'tests/runtime-broker-non-blocking-create.test.ts': 6,
     'tests/restart-probe-and-maintenance.test.ts': 6,
-    'tests/journal-normalize-failure.test.ts': 1,
-    'tests/terminal-device-acl.test.ts': 3,
-    'tests/postgres-marks-maintenance.test.ts': 3,
-    'tests/mobile-nav-stack.test.ts': 1,
-    'tests/approval-display.test.ts': 1,
-    'tests/shutdown-phases.test.ts': 1,
-    'tests/response-compression.test.ts': 2,
-    'tests/pwa-perf-cache-compress.test.ts': 2,
-    'tests/coordinator-assist-protocol.test.ts': 8,
-    'tests/ai-native-plugins-ux-web.test.ts': 18,
-    'tests/stale-submission-preview-web.test.ts': 14,
-    'tests/session-queue-web.test.ts': 16,
-    'tests/session-queue-storage.test.ts': 6,
-    'tests/session-queue-http-cli.test.ts': 5,
-    'tests/external-coordinator-web.test.ts': 16,
-    'tests/uplink-coordinator-inbox.test.ts': 10,
-    'tests/agent-friendliness-batch2.test.ts': 4,
-    'tests/proxy-effort-catalog-invalidation.test.ts': 3,
-    'tests/proxy-effort-web.test.ts': 16,
-    'tests/matters-global-memory-web.test.ts': 10,
-    'tests/matter-group-order-collapse-web.test.ts': 14,
-    'tests/succession-zero-leak-e2e.test.ts': 8,
-    'tests/succession-web.test.ts': 14,
-    'plugins/succession/test/strategy-and-store.test.ts': 5,
-    'plugins/matters/test/external-directory.test.ts': 8,
-    'plugins/world/test/world-store-and-engine.test.ts': 4,
-    'plugins/world/test/world-web-e2e.test.ts': 14,
+    'tests/peer-message.test.ts': 6,
+    'tests/create-session-self-heal.test.ts': 6,
+    'tests/plugin-briefing.test.ts': 5,
+    'tests/storage-phase2-events-bus.test.ts': 5,
+    'tests/auto-update-skills-and-provider-ext.test.ts': 5,
+    'tests/wave2-frontend-unit.test.ts': 3,
   }),
 );
 

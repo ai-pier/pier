@@ -1,29 +1,29 @@
-// Resolve explicit files before starting one serial runner. Reject a misspelled
+// Resolve explicit files before starting the test runner. Reject a misspelled
 // selector rather than accidentally expanding it to the complete suite.
-import { existsSync, globSync, realpathSync } from 'node:fs';
+// Defaults to --test-concurrency=1 for local anti-OOM safety; CI runners may
+// opt into bounded parallelism (1..4) via --concurrency=<N> or
+// PIER_TEST_CONCURRENCY=<N>.
+import { existsSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   assertDistDependentFilesExist,
+  discoverTestFiles,
   filterFilesByGroup,
   parseShardSpec,
+  parseTestConcurrency,
   parseTestGroup,
   resolveTestFileWeights,
   shardFiles,
 } from './test-shards.ts';
 
-const patterns = [
-  'tests/*.test.{ts,mjs}',
-  'apps/*/test/*.test.{ts,mjs}',
-  'packages/*/test/*.test.{ts,mjs}',
-  'plugins/*/test/*.test.{ts,mjs}',
-];
-const available = globSync(patterns).sort();
+const available = discoverTestFiles();
 
 const rawArgs = process.argv.slice(2).filter((arg) => arg !== '--');
 let listFiles = false;
 let shardValue;
 let groupValue;
+let concurrencyValue;
 const options = [];
 const requested = [];
 for (const arg of rawArgs) {
@@ -33,6 +33,8 @@ for (const arg of rawArgs) {
     shardValue = arg.slice('--shard='.length);
   } else if (arg.startsWith('--group=')) {
     groupValue = arg.slice('--group='.length);
+  } else if (arg.startsWith('--concurrency=')) {
+    concurrencyValue = arg.slice('--concurrency='.length);
   } else if (arg.startsWith('--test-name-pattern=') || arg.startsWith('--test-skip-pattern=')) {
     options.push(arg);
   } else {
@@ -45,9 +47,13 @@ if (shardValue === undefined && process.env.SHARD_INDEX && process.env.SHARD_TOT
 if (groupValue === undefined && process.env.TEST_GROUP) {
   groupValue = process.env.TEST_GROUP;
 }
-// Fail closed on malformed group/shard specs before touching the file list.
+if (concurrencyValue === undefined && process.env.PIER_TEST_CONCURRENCY) {
+  concurrencyValue = process.env.PIER_TEST_CONCURRENCY;
+}
+// Fail closed on malformed group/shard/concurrency specs before touching the file list.
 const group = parseTestGroup(groupValue);
 const shard = parseShardSpec(shardValue);
+const concurrency = parseTestConcurrency(concurrencyValue);
 if (group !== 'all') {
   assertDistDependentFilesExist(available);
 }
@@ -82,7 +88,12 @@ if (!files.length) {
   console.error(`${scope} selected no test files; nothing to run.`);
   process.exit(0);
 }
-const args = ['--test', '--test-concurrency=1', ...options, ...files.map((file) => resolve(file))];
+const args = [
+  '--test',
+  `--test-concurrency=${concurrency}`,
+  ...options,
+  ...files.map((file) => resolve(file)),
+];
 console.error('node', ...args);
 const run = spawnSync(process.execPath, args, { stdio: 'inherit' });
 if (run.error) throw run.error;

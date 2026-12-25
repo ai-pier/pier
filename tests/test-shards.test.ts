@@ -5,6 +5,7 @@ import {
   DIST_DEPENDENT_TEST_FILES,
   filterFilesByGroup,
   parseShardSpec,
+  parseTestConcurrency,
   parseTestGroup,
   partitionFiles,
   resolveTestFileWeights,
@@ -129,7 +130,7 @@ test('resolveTestFileWeights prefers explicit hints and applies category baselin
     'tests/ordinary-unit.test.ts',
     'tests/plugin-e2e.test.mjs',
   ]);
-  assert.equal(weights.get('tests/cockpit-embed-recovery-height.test.ts'), 45);
+  assert.equal(weights.get('tests/cockpit-embed-recovery-height.test.ts'), 26);
   assert.equal(weights.get('tests/wave2-u4-vue-callback-stability-web.test.ts'), 9);
   assert.equal(weights.get('tests/wave2-u4-callback-stability-web.test.ts'), 7);
   assert.equal(weights.get('tests/wave2-frontend-unit.test.ts'), 3);
@@ -165,10 +166,23 @@ test('parseTestGroup accepts valid groups and fails closed on invalid values', (
   assert.equal(parseTestGroup(undefined), 'all');
   assert.equal(parseTestGroup(''), 'all');
   assert.equal(parseTestGroup('  unit  '), 'unit');
+  assert.equal(parseTestGroup('node'), 'node');
+  assert.equal(parseTestGroup('browser'), 'browser');
   assert.equal(parseTestGroup('dist'), 'dist');
   assert.equal(parseTestGroup('all'), 'all');
   for (const bad of ['e2e', 'units', 'DIST', '1']) {
     assert.throws(() => parseTestGroup(bad), /Invalid --group/);
+  }
+});
+
+test('parseTestConcurrency defaults to 1 and fails closed outside 1..4', () => {
+  assert.equal(parseTestConcurrency(undefined), 1);
+  assert.equal(parseTestConcurrency(''), 1);
+  assert.equal(parseTestConcurrency('1'), 1);
+  assert.equal(parseTestConcurrency('2'), 2);
+  assert.equal(parseTestConcurrency(' 4 '), 4);
+  for (const bad of ['0', '5', '-1', '1.5', 'abc', '2a']) {
+    assert.throws(() => parseTestConcurrency(bad), /Invalid --concurrency/);
   }
 });
 
