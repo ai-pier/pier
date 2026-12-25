@@ -561,26 +561,27 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   const readSnap = await engine.buildSnapshot();
   assert.equal(readSnap.buildings[0]?.workers[0]?.unread, undefined);
 
-  // Zero-token tool micro-action phase classification
+  // Zero-token tool micro-action phase classification (delegated to @ai-pier/sdk)
   assert.equal(classifyWorkPhase('read_file', undefined), 'research');
   assert.equal(classifyWorkPhase('edit_file', undefined), 'build');
   assert.equal(classifyWorkPhase('run_command', 'Running unit tests'), 'verify');
   assert.equal(classifyWorkPhase(undefined, '分析竞品调研方案'), 'research');
   assert.equal(classifyWorkPhase(undefined, '跑 Playwright 验收测试'), 'verify');
 
-  currentSessions = [{ ...sampleSession, activity: { state: 'running' } }];
+  // Native Session.activity.activeTool directly populates worker.activeTool & workPhase without needing in-memory events
+  currentSessions = [{ ...sampleSession, activity: { state: 'running', activeTool: 'edit_file' } }];
   engine.handleEvent({
     cursor: 10,
-    type: 'tool.started',
+    type: 'session.activity',
     sessionId: sampleSession.id,
     agent: 'agy',
     source: 'native',
     observedAt: new Date().toISOString(),
-    tool: { name: 'read_file', status: 'running' },
+    activity: { state: 'running', activeTool: 'edit_file' },
   });
   const toolSnap = await engine.buildSnapshot();
-  assert.equal(toolSnap.buildings[0]?.workers[0]?.workPhase, 'research');
-  assert.equal(toolSnap.buildings[0]?.workers[0]?.activeTool, 'read_file');
+  assert.equal(toolSnap.buildings[0]?.workers[0]?.workPhase, 'build');
+  assert.equal(toolSnap.buildings[0]?.workers[0]?.activeTool, 'edit_file');
 
   // Fair two-pass worker budget: 14 matter buildings x 8 sessions (112 > 48 budget)
   // must NEVER starve later buildings or idle Lead Commanders to zero workers.

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PierSidePaneClient, PierWebSdkClient } from '@ai-pier/core/plugin';
 import { usePierQuotaOverview } from '@ai-pier/react';
+import { PierClient } from '@ai-pier/sdk';
 import { WorldClient } from '../client.ts';
 import {
   formatFeedEventLabel,
@@ -11,6 +12,7 @@ import {
 } from '../model.ts';
 import { getSkinCopy } from './themes.ts';
 import {
+  INITIAL_WORLD_TELEMETRY,
   WorldCanvasController,
   type HoveredWorkerInfo,
   type WorldEngineTelemetry,
@@ -24,7 +26,6 @@ import { WorldQuotaPanel } from './WorldQuotaPanel.tsx';
 import { WorldReportModal } from './WorldReportModal.tsx';
 import { WorldSessionOverlay } from './WorldSessionOverlay.tsx';
 import { WorldStageFooter } from './WorldStageFooter.tsx';
-import { useWorldSdkClients } from './world-sdk.ts';
 import { worldSound } from './world-sound.ts';
 
 export interface WorldViewProps {
@@ -38,17 +39,6 @@ export interface WorldViewProps {
   onSelectSession(sessionId: string): void;
 }
 
-const INITIAL_TELEMETRY: WorldEngineTelemetry = {
-  rafActive: false,
-  fps: 0,
-  frameTimeMs: 0,
-  dpr: 1,
-  renderedBuildings: 0,
-  renderedWorkers: 0,
-  particles: 0,
-  sleepReason: 'idle-sleep',
-};
-
 export function WorldView({
   client,
   createSdkClient,
@@ -60,9 +50,16 @@ export function WorldView({
 }: WorldViewProps) {
   const isEn = locale === 'en';
   const api = useMemo(() => new WorldClient(client), [client]);
-  const { sdkClient, quotaClient } = useWorldSdkClients(createSdkClient);
+  const sdkClient = useMemo<PierWebSdkClient>(() => {
+    const provided = createSdkClient?.();
+    if (provided) return provided;
+    const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
+    const credentialedFetch: typeof fetch = (input, init) =>
+      fetch(input, { ...init, credentials: 'include' });
+    return new PierClient({ baseUrl, fetch: credentialedFetch });
+  }, [createSdkClient]);
   const quotaOverview = usePierQuotaOverview({
-    client: quotaClient,
+    client: sdkClient,
     locale,
     enabled: isActive,
   });
@@ -87,7 +84,7 @@ export function WorldView({
     building: WorldBuilding;
     worker: WorldWorker;
   } | null>(null);
-  const [telemetry, setTelemetry] = useState<WorldEngineTelemetry>(INITIAL_TELEMETRY);
+  const [telemetry, setTelemetry] = useState<WorldEngineTelemetry>(INITIAL_WORLD_TELEMETRY);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const controllerRef = useRef<WorldCanvasController | null>(null);

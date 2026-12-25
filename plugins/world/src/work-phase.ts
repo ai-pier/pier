@@ -1,49 +1,14 @@
+import { classifyWorkPhase as sdkClassifyWorkPhase, type PierWorkPhase } from '@ai-pier/sdk';
 import type { WorldSkin } from './model.ts';
 
 export const worldWorkPhases = ['research', 'build', 'verify'] as const;
-export type WorldWorkPhase = (typeof worldWorkPhases)[number];
-
-const VERIFY_TOOL_RE =
-  /(test|vitest|jest|playwright|pytest|mocha|typecheck|tsc|lint|eslint|prettier|format|verify|check|build|compile|run_command|bash|shell|terminal|exec|benchmark)/i;
-const BUILD_TOOL_RE =
-  /(edit|write|create|patch|replace|apply|insert|delete|remove|mkdir|move|rename|generate|refactor|implement|scaffold|format_code)/i;
-const RESEARCH_TOOL_RE =
-  /(read|grep|search|find|glob|list|view|inspect|fetch|web|doc|wiki|browse|query|status|diff|log|tree|context|memory|catalog)/i;
-
-const VERIFY_TEXT_RE =
-  /(test|verify|check|typecheck|lint|build|e2e|playwright|vitest|jest|benchmark|测试|验证|验收|构建|门禁|巡检|回归|自检)/i;
-const BUILD_TEXT_RE =
-  /(write|edit|implement|refactor|create|patch|polish|weld|brew|bake|filter|salvage|编写|开发|修改|实现|重构|新增|制作|焊|拉花|烘焙|打捞|升级)/i;
-const RESEARCH_TEXT_RE =
-  /(read|research|search|inspect|analyze|audit|explore|plan|design|review|调研|分析|阅读|排查|查看|梳理|方案|规划|评审)/i;
+export type WorldWorkPhase = PierWorkPhase;
 
 /**
- * Classifies a running worker's live micro-action phase from native tool & focus signals
- * with zero extra LLM calls.
+ * Delegates directly to `@ai-pier/sdk`'s zero-token single-source-of-truth classifier.
  */
 export function classifyWorkPhase(toolName?: string, focusText?: string): WorldWorkPhase {
-  const tool = (toolName ?? '').trim();
-  const focus = (focusText ?? '').trim();
-
-  // Check explicit build/verify/research tool names first (most accurate native signal)
-  if (tool) {
-    if (BUILD_TOOL_RE.test(tool)) return 'build';
-    if (RESEARCH_TOOL_RE.test(tool) && !VERIFY_TOOL_RE.test(tool)) return 'research';
-    if (VERIFY_TOOL_RE.test(tool)) {
-      // Shell commands doing grep/read vs tests: inspect focus text if available
-      if (focus && BUILD_TEXT_RE.test(focus) && !VERIFY_TEXT_RE.test(focus)) return 'build';
-      if (focus && RESEARCH_TEXT_RE.test(focus) && !VERIFY_TEXT_RE.test(focus)) return 'research';
-      return 'verify';
-    }
-  }
-
-  if (focus) {
-    if (VERIFY_TEXT_RE.test(focus)) return 'verify';
-    if (BUILD_TEXT_RE.test(focus)) return 'build';
-    if (RESEARCH_TEXT_RE.test(focus)) return 'research';
-  }
-
-  return 'build';
+  return sdkClassifyWorkPhase(toolName, focusText);
 }
 
 export interface WorkPhaseVisualInfo {

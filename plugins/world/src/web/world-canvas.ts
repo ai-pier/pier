@@ -15,6 +15,17 @@ import {
 
 export type { HoveredWorkerInfo, WorldCanvasCallbacks, WorldEngineTelemetry };
 
+export const INITIAL_WORLD_TELEMETRY: WorldEngineTelemetry = {
+  rafActive: false,
+  fps: 0,
+  frameTimeMs: 0,
+  dpr: 1,
+  renderedBuildings: 0,
+  renderedWorkers: 0,
+  particles: 0,
+  sleepReason: 'idle-sleep',
+};
+
 export class WorldCanvasController {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;

@@ -653,6 +653,19 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
     }
 
     if (q.name === 'mobile-light-raft') {
+      // Verify official PierLeadQuickDock one-tap collapse/expand on 390px mobile
+      const mobileDock = page.locator('[data-testid="world-lead-dock"]');
+      const collapseToggle = mobileDock.locator('button[aria-expanded]').first();
+      await collapseToggle.waitFor({ state: 'visible' });
+      assert.equal(await collapseToggle.getAttribute('aria-expanded'), 'true');
+      await collapseToggle.click();
+      assert.equal(await collapseToggle.getAttribute('aria-expanded'), 'false');
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'mobile-dock-collapsed.png') });
+      }
+      await collapseToggle.click();
+      assert.equal(await collapseToggle.getAttribute('aria-expanded'), 'true');
+
       // Simulate mobile soft-keyboard viewport shrink while tapping Lead chat input
       const mobileLeadChip = page.locator('[data-testid="world-lead-dock"] .pw-lead-chip').first();
       await mobileLeadChip.waitFor({ state: 'visible' });

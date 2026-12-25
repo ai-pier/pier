@@ -270,7 +270,10 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
           }
         }
       }
-      const activeTool = state === 'working' ? input.activeTools?.get(session.id) : undefined;
+      const activeTool =
+        state === 'working'
+          ? (session.activity.activeTool ?? input.activeTools?.get(session.id))
+          : undefined;
       const workPhase =
         state === 'working'
           ? classifyWorkPhase(activeTool, session.activity.focus?.text)

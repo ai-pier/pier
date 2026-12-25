@@ -231,8 +231,15 @@ export function WorldLeadDock({
       ) : null}
       <PierLeadQuickDock
         entries={hudEntries}
-        leadIds={leadIds}
+        leadIds={isFallbackMode ? undefined : leadIds}
         onlyLeads={isFallbackMode ? false : leadsOnly}
+        collapsible
+        topologyHasProvider={
+          !isFallbackMode && snapshot.capabilities?.topologyStatus !== 'no_provider'
+        }
+        topologyEmptyReason={
+          snapshot.capabilities?.topologyStatus === 'no_provider' ? 'no_provider' : 'empty'
+        }
         selectedSessionId={activeSessionId ?? undefined}
         theme={theme}
         locale={isEn ? 'en' : 'zh'}

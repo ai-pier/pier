@@ -39,7 +39,6 @@ export function WorldQuotaPanel({
   onClose,
 }: WorldQuotaPanelProps) {
   const copy = getSkinCopy(skin, isEn);
-  const emptyNotice = describeQuotaEmptyNotice(capabilities, isEn);
   const nowMs = Date.now();
 
   const coolingWorkers: Array<{ building: WorldBuilding; worker: WorldWorker }> = [];
@@ -81,17 +80,42 @@ export function WorldQuotaPanel({
           locale={isEn ? 'en' : 'zh'}
           className="pw-official-qpanel"
           onRefresh={onRefresh}
-          renderEmpty={() => (
-            <div
-              className="pw-quota-cap-box"
-              data-testid="world-quota-capability-notice"
-              data-status={capabilities?.quotaStatus ?? 'no_provider'}
-              data-degraded={emptyNotice.degraded ? 'true' : undefined}
-            >
-              <strong>{emptyNotice.title}</strong>
-              <p>{emptyNotice.detail}</p>
-            </div>
-          )}
+          renderEmpty={(reason) => {
+            const resolvedCapabilities =
+              reason === 'no_provider'
+                ? {
+                    ...(capabilities ?? {
+                      topologyStatus: 'empty' as const,
+                      hasTopologyGroups: false,
+                      hasLeadRoles: false,
+                      hasUnifiedReadCursors: false,
+                    }),
+                    quotaStatus: 'no_provider' as const,
+                  }
+                : reason === 'no_supported_channel'
+                  ? {
+                      ...(capabilities ?? {
+                        topologyStatus: 'empty' as const,
+                        hasTopologyGroups: false,
+                        hasLeadRoles: false,
+                        hasUnifiedReadCursors: false,
+                      }),
+                      quotaStatus: 'no_accounts' as const,
+                    }
+                  : capabilities;
+            const notice = describeQuotaEmptyNotice(resolvedCapabilities, isEn);
+            return (
+              <div
+                className="pw-quota-cap-box"
+                data-testid="world-quota-capability-notice"
+                data-status={reason}
+                data-degraded={notice.degraded ? 'true' : undefined}
+              >
+                <strong>{notice.title}</strong>
+                <p>{notice.detail}</p>
+              </div>
+            );
+          }}
         />
 
         {coolingWorkers.length > 0 ? (

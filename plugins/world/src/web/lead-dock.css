@@ -12,10 +12,6 @@
   gap: 5px;
 }
 
-.pw-lead-dock-fallback .pier-hud-dock-actions button[aria-pressed] {
-  display: none;
-}
-
 .pw-cap-banner {
   display: flex;
   align-items: center;
