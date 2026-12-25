@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { ProviderProfile } from '@ai-pier/core';
 import type { PluginRuntimeRoot } from '@ai-pier/core/plugin';
 import { ProjectKeyResolver } from './attribution.ts';
@@ -32,10 +32,20 @@ const serverBridgeByStateDir = new Map<string, LocalServerBridgeContext>();
 const serverBridgeListenersByStateDir = new Map<string, Set<LocalServerBridgeListener>>();
 
 function canonicalStateKey(stateDir: string): string {
+  const abs = resolve(stateDir);
   try {
-    return existsSync(stateDir) ? realpathSync(stateDir) : resolve(stateDir);
+    if (existsSync(abs)) return realpathSync(abs);
+    const missingSegments: string[] = [];
+    let current = abs;
+    while (!existsSync(current)) {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      missingSegments.unshift(basename(current));
+      current = parent;
+    }
+    return join(realpathSync(current), ...missingSegments);
   } catch {
-    return resolve(stateDir);
+    return abs;
   }
 }
 

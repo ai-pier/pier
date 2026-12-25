@@ -95,8 +95,10 @@ function normalizeEtagValue(etag: string | null): string | undefined {
   return trimmed.startsWith('W/') ? trimmed.slice(2) : trimmed;
 }
 
-function etagCacheKey(path: string, headers: Headers): string {
+function etagCacheKey(path: string, headers: Headers, credentials?: RequestCredentials): string {
   const extras: string[] = [];
+  const cred = credentials ?? '';
+  if (cred) extras.push(`credentials=${cred}`);
   headers.forEach((value, key) => {
     const lower = key.toLowerCase();
     if (lower === 'if-none-match' || lower === 'cache-control') return;
@@ -162,7 +164,7 @@ export class PierTransport {
       return this.request<T>(path, init);
     }
 
-    const key = etagCacheKey(path, headers);
+    const key = etagCacheKey(path, headers, init.credentials);
     const previous = this.etagCache.get(key);
     if (previous) {
       headers.set('If-None-Match', previous.etag);
@@ -181,7 +183,7 @@ export class PierTransport {
     }
 
     const data = (await res.json()) as T;
-    if (etag) {
+    if (res.status === 200 && etag) {
       this.etagCache.delete(key);
       this.etagCache.set(key, { etag, data: structuredClone(data) });
       if (this.etagCache.size > MAX_ETAG_CACHE_ENTRIES) {

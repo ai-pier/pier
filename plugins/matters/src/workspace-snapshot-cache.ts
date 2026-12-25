@@ -30,6 +30,7 @@ function compactTerminalDelegation(d: MatterDelegation): MatterDelegation {
     childSessionId: d.childSessionId,
     goal,
     status: d.status,
+    ...(d.dispatchMode !== undefined && { dispatchMode: d.dispatchMode }),
     autoRounds: d.autoRounds,
     maxAutoRounds: d.maxAutoRounds,
     escalationRevision: d.escalationRevision,
@@ -139,13 +140,22 @@ export class WorkspaceSnapshotCache {
     this.supportsServerEscalationResolve = supportsServerEscalationResolve;
   }
 
+  private invalidateCache(): void {
+    this.cachedRev = undefined;
+    this.cachedBase = undefined;
+    this.cachedCompactBase = undefined;
+    this.cachedExperimental = undefined;
+    this.variants.clear();
+  }
+
   private async ensureBaseForCurrentRevision(): Promise<{
     revision: number;
     base: MatterWorkspaceSnapshot;
+    cacheable: boolean;
   }> {
-    const rev = this.store.revision;
-    if (this.cachedBase && this.cachedRev === rev) {
-      return { revision: rev, base: this.cachedBase };
+    const revBefore = this.store.revision;
+    if (this.cachedBase && this.cachedRev === revBefore) {
+      return { revision: revBefore, base: this.cachedBase, cacheable: true };
     }
     const raw = await this.store.workspaceSnapshot();
     const base: MatterWorkspaceSnapshot = {
@@ -154,61 +164,83 @@ export class WorkspaceSnapshotCache {
         serverEscalationResolve: this.supportsServerEscalationResolve,
       },
     };
-    const nextRev = this.store.revision;
-    this.cachedRev = nextRev;
+    const revAfter = this.store.revision;
+    if (revAfter !== revBefore || raw.revision !== revBefore) {
+      this.invalidateCache();
+      return { revision: raw.revision, base, cacheable: false };
+    }
+    this.cachedRev = revBefore;
     this.cachedBase = base;
     this.cachedCompactBase = undefined;
     this.cachedExperimental = undefined;
     this.variants.clear();
-    return { revision: nextRev, base };
+    return { revision: revBefore, base, cacheable: true };
   }
 
   async getBaseSnapshot(compact: boolean): Promise<{
     revision: number;
     snapshot: MatterWorkspaceSnapshot;
+    cacheable: boolean;
   }> {
-    const { revision, base } = await this.ensureBaseForCurrentRevision();
-    if (!compact) return { revision, snapshot: base };
+    const { revision, base, cacheable } = await this.ensureBaseForCurrentRevision();
+    if (!compact) return { revision, snapshot: base, cacheable };
+    if (!cacheable) {
+      return { revision, snapshot: compactWorkspaceSnapshot(base), cacheable: false };
+    }
     if (!this.cachedCompactBase) {
       this.cachedCompactBase = compactWorkspaceSnapshot(base);
     }
-    return { revision, snapshot: this.cachedCompactBase };
+    return { revision, snapshot: this.cachedCompactBase, cacheable: true };
   }
 
   async getAdminResponse(compact: boolean): Promise<SerializedWorkspaceResponse> {
-    const { revision, snapshot } = await this.getBaseSnapshot(compact);
-    if (!this.cachedExperimental) {
-      this.cachedExperimental = await this.store.getExperimentalSettings();
+    const { revision, snapshot, cacheable } = await this.getBaseSnapshot(compact);
+    const experimental =
+      cacheable && this.cachedExperimental
+        ? this.cachedExperimental
+        : await this.store.getExperimentalSettings();
+    const stillFreshAfterExp = cacheable && this.store.revision === revision;
+    if (stillFreshAfterExp && !this.cachedExperimental) {
+      this.cachedExperimental = experimental;
     }
     const intakes: MatterIntakeRecord[] = await this.store.listActiveIntakes();
+    const stillFresh = stillFreshAfterExp && this.store.revision === revision;
     const intakesDigest =
       intakes.length === 0 ? '0' : sha256Hex(JSON.stringify(intakes)).slice(0, 16);
     const variantKey = compact ? 'admin:compact' : 'admin:full';
-    const hit = this.variants.get(variantKey);
-    if (hit && hit.intakesDigest === intakesDigest) {
-      return { etag: hit.etag, json: hit.json };
+    if (stillFresh) {
+      const hit = this.variants.get(variantKey);
+      if (hit && hit.intakesDigest === intakesDigest) {
+        return { etag: hit.etag, json: hit.json };
+      }
     }
     const payload: MatterWorkspaceSnapshot = {
       ...snapshot,
-      experimental: this.cachedExperimental,
+      experimental,
       intakes,
     };
     const json = JSON.stringify(payload);
     const etag = `"mw-a-${revision}-${compact ? 'c' : 'f'}-${sha256Hex(json).slice(0, 24)}"`;
-    this.variants.set(variantKey, { intakesDigest, etag, json });
+    if (stillFresh && this.cachedRev === revision) {
+      this.variants.set(variantKey, { intakesDigest, etag, json });
+    }
     return { etag, json };
   }
 
   async getAnonymousResponse(compact: boolean): Promise<SerializedWorkspaceResponse> {
-    const { revision, snapshot } = await this.getBaseSnapshot(compact);
+    const { revision, snapshot, cacheable } = await this.getBaseSnapshot(compact);
     const variantKey = compact ? 'anon:compact' : 'anon:full';
-    const hit = this.variants.get(variantKey);
-    if (hit) {
-      return { etag: hit.etag, json: hit.json };
+    if (cacheable && this.store.revision === revision) {
+      const hit = this.variants.get(variantKey);
+      if (hit) {
+        return { etag: hit.etag, json: hit.json };
+      }
     }
     const json = JSON.stringify(snapshot);
     const etag = `"mw-n-${revision}-${compact ? 'c' : 'f'}-${sha256Hex(json).slice(0, 24)}"`;
-    this.variants.set(variantKey, { intakesDigest: '', etag, json });
+    if (cacheable && this.cachedRev === revision && this.store.revision === revision) {
+      this.variants.set(variantKey, { intakesDigest: '', etag, json });
+    }
     return { etag, json };
   }
 

@@ -433,3 +433,179 @@ test('1,000+ bindings & delegations benchmark: full response unchanged, compact 
     `[matters-bench] full=${(fullRes.body.length / 1024).toFixed(1)}KB (${fullColdMs.toFixed(1)}ms), compact=${(compactRes.body.length / 1024).toFixed(1)}KB, 304=${hit304Ms.toFixed(2)}ms`,
   );
 });
+
+test('async workspaceSnapshot TOCTOU concurrent write never poisons cache with stale snapshot under new revision', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-matters-toctou-'));
+  const store = new MattersStore(dir);
+  const firstMatter = store.createMatter({ title: 'Rev-1 Matter' });
+
+  let suspendFirstRead = true;
+  let releaseFirstRead: (() => void) | undefined;
+  let startedFirstRead: (() => void) | undefined;
+  const firstReadStarted = new Promise<void>((resolve) => {
+    startedFirstRead = resolve;
+  });
+
+  const origSnapshot = store.workspaceSnapshot.bind(store);
+  const asyncStore = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === 'workspaceSnapshot') {
+        return async () => {
+          const snap = origSnapshot();
+          if (suspendFirstRead) {
+            suspendFirstRead = false;
+            startedFirstRead?.();
+            await new Promise<void>((resolve) => {
+              releaseFirstRead = resolve;
+            });
+          }
+          return snap;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  const host = createTestHost(dir, {
+    getPrincipal: () => ({ id: 'admin', role: 'admin' }),
+  });
+  const app = Fastify();
+  const routeCtx = createMatterRouteContext(host, asyncStore, createStubEngine());
+  await app.register(
+    async (api) => {
+      registerMatterRoutes(api, routeCtx);
+    },
+    { prefix: '/api' },
+  );
+
+  t.after(async () => {
+    await app.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Start request 1 while revision is at rev1; it captures the rev1 snapshot and suspends.
+  const req1Promise = app.inject({ method: 'GET', url: '/api/matters/workspace' });
+  await firstReadStarted;
+
+  // Concurrent write advances store.revision to rev2 while req1 is still awaiting.
+  const secondMatter = store.createMatter({ title: 'Rev-2 Matter' });
+  releaseFirstRead?.();
+
+  const r1 = await req1Promise;
+  assert.equal(r1.statusCode, 200);
+  const staleEtag = r1.headers.etag as string;
+  assert.deepEqual(
+    r1.json<MatterWorkspaceSnapshot>().matters.map((m) => m.id),
+    [firstMatter.id],
+  );
+
+  // Next read MUST NOT hit poisoned cache or return 304 for staleEtag; it must return rev2 data!
+  const r2 = await app.inject({
+    method: 'GET',
+    url: '/api/matters/workspace',
+    headers: { 'if-none-match': staleEtag },
+  });
+  assert.equal(r2.statusCode, 200);
+  assert.notEqual(r2.headers.etag, staleEtag);
+  const body2 = r2.json<MatterWorkspaceSnapshot>();
+  assert.equal(body2.matters.length, 2);
+  assert.ok(body2.matters.some((m) => m.id === secondMatter.id));
+});
+
+test('compact workspace preserves dispatchMode on worktreeManaged terminal delegations', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-matters-compact-dispatch-'));
+  const store = new MattersStore(dir);
+  const matter = store.createMatter({ title: 'Worktree Matter' });
+  store.assignSession(matter.id, { sessionId: 'sup-1', role: 'coordinator' });
+  store.assignSession(matter.id, { sessionId: 'child-1', role: 'member' });
+  const del = store.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: 'sup-1',
+    childSessionId: 'child-1',
+    goal: 'Review PR in isolated worktree',
+    dispatchMode: 'review',
+    worktreePath: '/tmp/wt-1',
+    worktreeBranch: 'feat/wt-1',
+    worktreeManaged: true,
+  });
+  store.updateDelegation(del.id, { status: 'completed', lastSummary: 'Reviewed thoroughly' });
+
+  const host = createTestHost(dir, {
+    getPrincipal: () => ({ id: 'admin', role: 'admin' }),
+  });
+  const app = Fastify();
+  const routeCtx = createMatterRouteContext(host, store, createStubEngine());
+  await app.register(
+    async (api) => {
+      registerMatterRoutes(api, routeCtx);
+    },
+    { prefix: '/api' },
+  );
+
+  t.after(async () => {
+    await app.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const res = await app.inject({ method: 'GET', url: '/api/matters/workspace?compact=1' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json<MatterWorkspaceSnapshot>();
+  const compactDel = body.delegations.find((d) => d.id === del.id);
+  assert.ok(compactDel, 'worktreeManaged terminal delegation must be retained in compact mode');
+  assert.equal(compactDel.dispatchMode, 'review');
+  assert.equal(compactDel.worktreeManaged, true);
+});
+
+test('PierTransport.requestJson isolates credentials in etagCacheKey and only caches HTTP 200 responses', async () => {
+  const seenIfNoneMatch: Array<{ cred: string; inm: string | null }> = [];
+  let statusToReturn = 200;
+
+  const client = new PierClient({
+    baseUrl: 'http://127.0.0.1:1',
+    fetch: async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      const cred = String(init?.credentials ?? '');
+      const inm = headers.get('if-none-match');
+      seenIfNoneMatch.push({ cred, inm });
+      if (statusToReturn === 202) {
+        return new Response(JSON.stringify({ accepted: true }), {
+          status: 202,
+          headers: { 'content-type': 'application/json', etag: '"accepted-1"' },
+        });
+      }
+      if (inm === `"tag-${cred}"`) {
+        return new Response(null, { status: 304, headers: { etag: `"tag-${cred}"` } });
+      }
+      return new Response(JSON.stringify({ cred }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', etag: `"tag-${cred}"` },
+      });
+    },
+  });
+
+  // credentials: 'include' vs 'omit' must NOT share cache keys
+  const inc1 = await client.requestJson<{ cred: string }>('/api/test', { credentials: 'include' });
+  const omit1 = await client.requestJson<{ cred: string }>('/api/test', { credentials: 'omit' });
+  const inc2 = await client.requestJson<{ cred: string }>('/api/test', { credentials: 'include' });
+  assert.equal(inc1.cred, 'include');
+  assert.equal(omit1.cred, 'omit');
+  assert.equal(inc2.cred, 'include');
+  assert.deepEqual(seenIfNoneMatch, [
+    { cred: 'include', inm: null },
+    { cred: 'omit', inm: null },
+    { cred: 'include', inm: '"tag-include"' },
+  ]);
+
+  // HTTP 202 with ETag must NOT be cached
+  statusToReturn = 202;
+  seenIfNoneMatch.length = 0;
+  await client.requestJson<{ accepted: boolean }>('/api/async-job');
+  await client.requestJson<{ accepted: boolean }>('/api/async-job');
+  assert.deepEqual(seenIfNoneMatch, [
+    { cred: '', inm: null },
+    { cred: '', inm: null },
+  ]);
+});

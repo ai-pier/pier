@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -19,6 +19,7 @@ import type {
   UsageSummaryResponse,
 } from '../src/model.ts';
 import { registerUsageNode } from '../src/node.ts';
+import { getLocalServerBridge, registerLocalServerBridge } from '../src/scanner.ts';
 import { UsageStore } from '../src/store.ts';
 
 function makeClaudeTranscriptLine(sessionId: string, reqId: string, ts: string): string {
@@ -439,4 +440,45 @@ test('UsageCollector event cooldown delays rapid event rescans without dropping 
     'manual scan must not wait for event cooldown',
   );
   assert.equal(store.getNodeStatusSnapshot().totalCalls, 3);
+});
+
+test('canonicalStateKey resolves nearest existing ancestor realpath for not-yet-created stateDir behind symlink', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-usage-symlink-'));
+  const realBase = join(dir, 'real-base');
+  const linkBase = join(dir, 'link-base');
+  await mkdir(realBase, { recursive: true });
+  await symlink(realBase, linkBase, 'dir');
+
+  // Target stateDir does not exist yet on disk when Node initializes before Hub!
+  const stateViaLink = join(linkBase, 'nested', 'state');
+  const stateViaReal = join(realBase, 'nested', 'state');
+
+  const { host: nodeHost } = createNodeHost(stateViaLink);
+  const nodeHandle = registerUsageNode(nodeHost, {
+    pollIntervalMs: 60_000,
+    disableAutoDiscovery: true,
+  });
+
+  const serverStore = new UsageStore(stateViaReal);
+  const unregister = registerLocalServerBridge(stateViaReal, {
+    listRuntimeRoots: () => [],
+    listProviders: () => [],
+    listSessionProviders: async () => new Map(),
+    store: serverStore,
+  });
+
+  t.after(async () => {
+    unregister();
+    await nodeHandle.close();
+    serverStore.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  assert.equal(getLocalServerBridge(stateViaLink)?.store, serverStore);
+  assert.equal(
+    nodeHandle.collector.isSharingServerStore,
+    true,
+    'node registered with symlinked non-existent stateDir must attach when server registers real path',
+  );
+  assert.equal(nodeHandle.collector.store, serverStore);
 });
