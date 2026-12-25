@@ -78,7 +78,8 @@ if (listFiles) {
 // the matrix); never fall through to Node's default discovery, which could run
 // unrelated tests.
 if (!files.length) {
-  console.error(`Shard ${shard?.index}/${shard?.total} selected no test files; nothing to run.`);
+  const scope = shard ? `Shard ${shard.index}/${shard.total}` : 'Selection';
+  console.error(`${scope} selected no test files; nothing to run.`);
   process.exit(0);
 }
 const args = ['--test', '--test-concurrency=1', ...options, ...files.map((file) => resolve(file))];

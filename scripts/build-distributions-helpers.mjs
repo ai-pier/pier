@@ -435,7 +435,10 @@ export async function emitAllDistributionDts(root, targets) {
     },
   ];
 
-  // Reserve 1 core for the concurrent Vue child process when running on <= 6 cores.
-  const workerConcurrency = Math.max(1, Math.min(6, availableParallelism() - 1));
+  // Cap DTS worker concurrency at 4 (overridable via PIER_DTS_WORKERS) to keep
+  // peak RSS bounded on both CI runners and high-core local machines alongside Vue's build.
+  const envLimit = Number(process.env.PIER_DTS_WORKERS);
+  const maxWorkers = Number.isInteger(envLimit) && envLimit >= 1 ? envLimit : 4;
+  const workerConcurrency = Math.max(1, Math.min(maxWorkers, availableParallelism() - 1));
   await runBounded(jobs, workerConcurrency, runDtsWorker);
 }

@@ -364,13 +364,18 @@ async function buildSetupPackage() {
 try {
   // Launch Vue's child-process build early so its isolated TS Program runs in
   // parallel with the main process's esbuild tasks and single generateDtsBundle.
+  // Capture rejections eagerly so an early Vue failure never triggers an
+  // unhandledRejection that bypasses the staging cleanup `finally` block.
   const vueRoot = join(root, 'packages/vue');
-  const vueBuildPromise = localOnly
-    ? Promise.resolve()
+  const vueBuildOutcome = localOnly
+    ? Promise.resolve(undefined)
     : runAsync(node, ['build-package.mjs'], vueRoot, {
         ...process.env,
         PIER_PACKAGE_VERSION: version,
-      });
+      }).then(
+        () => undefined,
+        (error) => error,
+      );
   const vuePkg = join(vueRoot, 'dist/package');
 
   const simplePluginDirs = {};
@@ -409,11 +414,12 @@ try {
       reactPkg,
       simplePluginDirs,
     });
-    await Promise.all([
+    const [, , vueError] = await Promise.all([
       copyFile(join(sdk, 'vite.js'), join(reactPkg, 'vite.mjs')),
       copyFile(join(sdk, 'vite.d.ts'), join(reactPkg, 'vite.d.mts')),
-      vueBuildPromise,
+      vueBuildOutcome,
     ]);
+    if (vueError) throw vueError;
 
     // Fail before packing if either public entry loses the sidebar or its scoped styles.
     for (const [pkg, framework] of [
