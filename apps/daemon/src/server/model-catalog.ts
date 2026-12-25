@@ -5,6 +5,7 @@ import {
   providerIdPattern,
   type Agent,
 } from '@ai-pier/core';
+import type { PluginPrincipal } from '@ai-pier/core/plugin';
 import type { FastifyInstance } from 'fastify';
 import { FederatedService } from '../federated-service.ts';
 import { ModelCatalogCache } from '../model-catalog-cache.ts';
@@ -23,6 +24,7 @@ export function registerModelCatalogRoutes(
     node,
     uplinkManager,
     sessionSummaryProjector,
+    principals,
     isRemoteDevice,
     requireAdmin,
     assertDeviceOwner,
@@ -34,13 +36,22 @@ export function registerModelCatalogRoutes(
   node?.bindModelCatalog(cache);
   uplinkManager?.bindModelCatalog(cache);
   api.addHook('onClose', () => cache.close());
-  const provider = (id: string, refresh: boolean, deviceId?: string) => {
+  const provider = (
+    id: string,
+    refresh: boolean,
+    deviceId?: string,
+    principal?: PluginPrincipal,
+  ) => {
     if (deviceId && isRemoteDevice(deviceId)) {
       if (!(service instanceof FederatedService))
         throw new PierError('device_not_found', '设备不存在。', 404);
       return service.remoteProviderModels(deviceId, id, refresh);
     }
-    return providerStore.replyModels(id, { refresh, catalog: cache.providerReader(id, refresh) });
+    return providerStore.replyModels(id, {
+      refresh,
+      catalog: cache.providerReader(id, refresh, principal?.id),
+      ...(principal && { principal }),
+    });
   };
 
   api.get<{ Params: { providerId: string }; Querystring: { refresh?: string; deviceId?: string } }>(
@@ -58,7 +69,12 @@ export function registerModelCatalogRoutes(
     async (req) => {
       if (isRemoteDevice(req.query.deviceId)) await assertDeviceOwner(req, req.query.deviceId!);
       else requireAdmin(req);
-      return provider(req.params.providerId, !!req.query.refresh, req.query.deviceId);
+      return provider(
+        req.params.providerId,
+        !!req.query.refresh,
+        req.query.deviceId,
+        principals.get(req),
+      );
     },
   );
 
@@ -98,7 +114,8 @@ export function registerModelCatalogRoutes(
           throw new PierError('device_not_found', '设备不存在。', 404);
         return service.remoteCreateModels(deviceId!, agent, cwd, id, { refresh });
       }
-      if (id && id !== nativeProviderId) return provider(id, refresh);
+      if (id && id !== nativeProviderId)
+        return provider(id, refresh, undefined, principals.get(req));
       return service.createModels(agent, cwd, { refresh, catalog: cache.createReader(refresh) });
     },
   );

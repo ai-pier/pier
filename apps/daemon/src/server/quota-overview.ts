@@ -8,6 +8,7 @@ import {
 } from '@ai-pier/core';
 import type { PluginQuotaOverviewProvider } from '@ai-pier/core/plugin';
 import type { DeviceQuotaService } from '../quota-service.ts';
+import { QuotaOverviewAccumulator } from '../quota-overview-merge.ts';
 import type { HubPrincipal } from '../hub-policy.ts';
 import type { ServerContext } from '../server.ts';
 
@@ -46,7 +47,7 @@ export async function readUnifiedQuotaOverviewWithMeta(
   if (options?.request !== undefined && requestedDeviceId && deps.assertRemoteDeviceOwner) {
     await deps.assertRemoteDeviceOwner(options.request, requestedDeviceId);
   }
-  const byDevice = new Map<string, QuotaOverviewItem>();
+  const merged = new QuotaOverviewAccumulator();
 
   for (const { pluginId, provider } of deps.quotaOverviewProviders) {
     try {
@@ -54,18 +55,12 @@ export async function readUnifiedQuotaOverviewWithMeta(
       for (const item of supplied ?? []) {
         if (!item?.deviceId) continue;
         if (requestedDeviceId && item.deviceId !== requestedDeviceId) continue;
-        if (!byDevice.has(item.deviceId)) {
-          byDevice.set(item.deviceId, item);
-        }
+        merged.merge(item);
       }
     } catch (error) {
       if (error instanceof PierError && error.code === 'quota_hidden') {
-        if (requestedDeviceId && !byDevice.has(requestedDeviceId)) {
-          byDevice.set(requestedDeviceId, {
-            deviceId: requestedDeviceId,
-            status: 'hidden',
-            views: [],
-          });
+        if (requestedDeviceId) {
+          merged.markHidden(requestedDeviceId);
         }
         continue;
       }
@@ -80,9 +75,10 @@ export async function readUnifiedQuotaOverviewWithMeta(
   }
 
   let localSupportedChannelCount = 0;
+  let localMergedIntoItems = false;
   const shouldCheckLocal =
     Boolean(deps.quota) &&
-    !byDevice.has(deps.localDeviceId) &&
+    !merged.isHidden(deps.localDeviceId) &&
     (!requestedDeviceId || requestedDeviceId === deps.localDeviceId);
 
   if (shouldCheckLocal && deps.quota) {
@@ -97,11 +93,12 @@ export async function readUnifiedQuotaOverviewWithMeta(
         }
         const hasObservedQuota = views.some(hasDisplayableQuotaView);
         if (hasObservedQuota) {
-          byDevice.set(deps.localDeviceId, {
+          merged.merge({
             deviceId: deps.localDeviceId,
             status: 'ready',
             views,
           });
+          localMergedIntoItems = true;
         }
       } catch (error) {
         deps.logWarn(
@@ -114,7 +111,7 @@ export async function readUnifiedQuotaOverviewWithMeta(
     }
   }
 
-  const items = [...byDevice.values()];
+  const items = merged.values();
   const hasProvider = deps.quotaOverviewProviders.length > 0 || Boolean(deps.quota);
   let supportedChannelCount = 0;
   let hasDisplayable = false;
@@ -125,7 +122,7 @@ export async function readUnifiedQuotaOverviewWithMeta(
       if (hasDisplayableQuotaView(view)) hasDisplayable = true;
     }
   }
-  if (!byDevice.has(deps.localDeviceId)) {
+  if (!localMergedIntoItems) {
     supportedChannelCount += localSupportedChannelCount;
   }
 

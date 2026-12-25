@@ -34,6 +34,7 @@ export function registerProviderRoutes(
     providerStore,
     quotaExhaustions,
     localDeviceId,
+    principals,
     requireAdmin,
     isRemoteDevice,
     assertDeviceOwner,
@@ -73,7 +74,8 @@ export function registerProviderRoutes(
         requireAdmin(req);
         targetDeviceId = localDeviceId;
         runtimes = service.runtimeSources();
-        providers = await providerStore.listAsync();
+        const principal = principals.get(req);
+        providers = await providerStore.listAsync({ ...(principal && { principal }) });
         defaults = providerStore.getDefaults();
       }
       const exhaustions = remote ? [] : quotaExhaustions.listActive();
@@ -185,9 +187,11 @@ export function registerProviderRoutes(
         return service.remoteProviders(req.query.deviceId!, req.query.wireApi);
       }
       requireAdmin(req);
+      const principal = principals.get(req);
       return providerStore.listAsync({
         ...(req.query.agent && { agent: req.query.agent }),
         ...(req.query.wireApi && { wireApis: [req.query.wireApi] }),
+        ...(principal && { principal }),
       });
     },
   );
@@ -291,7 +295,8 @@ export function registerProviderRoutes(
     { schema: { params: providerIdParams } },
     async (req) => {
       requireAdmin(req);
-      return providerStore.probe(req.params.providerId);
+      const principal = principals.get(req);
+      return providerStore.probe(req.params.providerId, principal ? { principal } : undefined);
     },
   );
   api.get('/access/password/generated', async (req, reply) => {

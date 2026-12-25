@@ -21,7 +21,20 @@ import {
   type SessionProviderResolver,
   type UpsertProviderInput,
 } from '@ai-pier/core';
-import type { ProviderExtensionContribution } from '@ai-pier/core/runtime';
+import type {
+  PluginPrincipal,
+  PluginProviderExtensionContribution,
+  ProviderExtensionCallContext,
+  ProviderExtensionContribution,
+} from '@ai-pier/core/runtime';
+import {
+  buildExtensionCatalogScope,
+  invalidateDynamicProviders,
+  normalizeExtensionProviderDefinition,
+  projectExtensionProfileAsync,
+  projectExtensionProfileSync,
+  registerDynamicProviderExtension,
+} from './plugin-provider-extensions.ts';
 import {
   normalizeProvider,
   readRawProviderDefaults,
@@ -30,11 +43,6 @@ import {
   writeStoredProviders,
   type StoredProvider,
 } from './provider-config.ts';
-import {
-  extensionRequiresCredentials,
-  hasResolvedExtensionCredentials,
-  hasResolvedExtensionCredentialsAsync,
-} from './provider-credentials.ts';
 import { FencedProviderModelCache } from './provider-model-cache.ts';
 import {
   assembleProviderModels,
@@ -46,13 +54,11 @@ import {
 } from './provider-models.ts';
 import {
   discoverProviderReplyModels,
+  executeProviderProbe,
   probeProviderDraft,
-  probeProviderTarget,
-  providerCacheFingerprint,
   providerCredentialDigest,
   redactResolvedProvider,
   resolveExtensionProviderCredentials,
-  runExtensionProbeWithColdRetry,
   toPublicProviderProfile,
   translateResolvedProvider,
   type ExtensionRegistrationMetadata,
@@ -87,6 +93,8 @@ export class ProviderStore {
   private readonly extensionProviders = new Map<string, RegisteredExtensionProvider>();
   private readonly extensionClosers: Array<() => Promise<void> | void> = [];
   private readonly modelCache = new FencedProviderModelCache<DiscoveredProviderModel>();
+  private daemonOriginProvider?: () => string | undefined;
+  private dynamicRevisionSeq = 0;
 
   constructor(stateDir: string, env: Readonly<NodeJS.ProcessEnv> = process.env) {
     const configured = env.PIER_PROVIDERS_CONFIG;
@@ -95,6 +103,19 @@ export class ProviderStore {
     this.file = configured ?? join(stateDir, 'providers.json');
     this.defaultsFile = join(dirname(this.file), 'provider-defaults.json');
     this.env = env;
+  }
+
+  /** Attach or clear the live daemon loopback origin provider used in extension call contexts. */
+  setDaemonOriginProvider(provider?: () => string | undefined) {
+    this.daemonOriginProvider = provider;
+  }
+
+  buildCallContext(principal?: PluginPrincipal): ProviderExtensionCallContext {
+    const daemonOrigin = this.daemonOriginProvider?.();
+    return {
+      ...(principal && { principal }),
+      ...(daemonOrigin && { daemonOrigin }),
+    };
   }
 
   /** Register a protocol translator (reserved hook for cross-wire gateway adaptation). */
@@ -111,16 +132,7 @@ export class ProviderStore {
     if (contribution.close) this.extensionClosers.push(contribution.close);
     for (const translator of contribution.translators ?? []) this.registerTranslator(translator);
     for (const definition of contribution.providers ?? []) {
-      const normalized = normalizeProvider({
-        id: definition.id,
-        label: definition.label,
-        wireApi: definition.wireApi,
-        baseUrl: definition.baseUrl,
-        defaultModel: definition.defaultModel,
-        models: definition.models,
-        publicHeaders: definition.publicHeaders,
-        agents: definition.agents,
-      });
+      const normalized = normalizeExtensionProviderDefinition(definition);
       if (this.extensionProviders.has(normalized.id)) {
         throw new Error('Duplicate extension provider ID: ' + normalized.id);
       }
@@ -131,6 +143,37 @@ export class ProviderStore {
         ...(metadata && { metadata }),
       });
     }
+  }
+
+  /** Register in-memory providers/translators from a PierPlugin; returns idempotent unregister. */
+  registerDynamicExtension(
+    ownerId: string,
+    contribution: PluginProviderExtensionContribution,
+    onAsyncCloseError?: (pluginId: string, error: unknown) => void,
+  ): () => void {
+    return registerDynamicProviderExtension(
+      {
+        extensionProviders: this.extensionProviders,
+        translators: this.translators,
+        hasStoredProvider: (id) => this.readAll().some((entry) => entry.id === id),
+        invalidateModelCache: (id) => this.modelCache.invalidate(id),
+        nextDynamicRevision: () => ++this.dynamicRevisionSeq,
+        onAsyncCloseError,
+      },
+      ownerId,
+      contribution,
+    );
+  }
+
+  /** Invalidate cached provider models and bump dynamic revision for plugin-owned providers. */
+  notifyProvidersChanged(providerId?: string, ownerId?: string): void {
+    invalidateDynamicProviders(
+      this.extensionProviders,
+      (id) => this.modelCache.invalidate(id),
+      ++this.dynamicRevisionSeq,
+      providerId,
+      ownerId,
+    );
   }
 
   async close() {
@@ -291,85 +334,54 @@ export class ProviderStore {
       .map((entry) => this.toPublic(entry, { source: 'custom' }, defaults));
   }
 
-  list(filter?: { agent?: Agent; wireApis?: readonly ProviderWireApi[] }): ProviderProfile[] {
+  list(filter?: {
+    agent?: Agent;
+    wireApis?: readonly ProviderWireApi[];
+    principal?: PluginPrincipal;
+  }): ProviderProfile[] {
     const defaults = this.getDefaults();
+    const ctx = this.buildCallContext(filter?.principal);
     const extProfiles = [...this.extensionProviders.values()]
       .filter(({ normalized }) => this.matchesFilter(normalized, filter))
-      .map(({ extensionId, normalized, definition }) =>
-        this.toPublic(
-          normalized,
-          {
-            source: 'extension',
-            extensionId,
-            hasCredentials: hasResolvedExtensionCredentials(definition),
-            requiresCredentials: extensionRequiresCredentials(definition),
-          },
-          defaults,
-        ),
-      );
+      .map((ext) => projectExtensionProfileSync(ext, defaults, ctx));
     return [nativeProfile, ...extProfiles, ...this.customProfiles(defaults, filter)];
   }
 
   async listAsync(filter?: {
     agent?: Agent;
     wireApis?: readonly ProviderWireApi[];
+    principal?: PluginPrincipal;
   }): Promise<ProviderProfile[]> {
     const defaults = this.getDefaults();
+    const ctx = this.buildCallContext(filter?.principal);
     const extMatches = [...this.extensionProviders.values()].filter(({ normalized }) =>
       this.matchesFilter(normalized, filter),
     );
     const extProfiles = await Promise.all(
-      extMatches.map(async ({ extensionId, normalized, definition }) =>
-        this.toPublic(
-          normalized,
-          {
-            source: 'extension',
-            extensionId,
-            hasCredentials: await hasResolvedExtensionCredentialsAsync(definition),
-            requiresCredentials: extensionRequiresCredentials(definition),
-          },
-          defaults,
-        ),
-      ),
+      extMatches.map((ext) => projectExtensionProfileAsync(ext, defaults, ctx)),
     );
     return [nativeProfile, ...extProfiles, ...this.customProfiles(defaults, filter)];
   }
 
-  get(id: string): ProviderProfile | undefined {
+  get(id: string, context?: { principal?: PluginPrincipal }): ProviderProfile | undefined {
     if (id === nativeProviderId) return nativeProfile;
     const defaults = this.getDefaults();
     const ext = this.extensionProviders.get(id);
-    if (ext) {
-      return this.toPublic(
-        ext.normalized,
-        {
-          source: 'extension',
-          extensionId: ext.extensionId,
-          hasCredentials: hasResolvedExtensionCredentials(ext.definition),
-          requiresCredentials: extensionRequiresCredentials(ext.definition),
-        },
-        defaults,
-      );
-    }
+    if (ext)
+      return projectExtensionProfileSync(ext, defaults, this.buildCallContext(context?.principal));
     const found = this.readAll().find((item) => item.id === id);
     return found ? this.toPublic(found, { source: 'custom' }, defaults) : undefined;
   }
 
-  async getAsync(id: string): Promise<ProviderProfile | undefined> {
+  async getAsync(
+    id: string,
+    context?: { principal?: PluginPrincipal },
+  ): Promise<ProviderProfile | undefined> {
     if (id === nativeProviderId) return nativeProfile;
     const defaults = this.getDefaults();
     const ext = this.extensionProviders.get(id);
     if (ext) {
-      return this.toPublic(
-        ext.normalized,
-        {
-          source: 'extension',
-          extensionId: ext.extensionId,
-          hasCredentials: await hasResolvedExtensionCredentialsAsync(ext.definition),
-          requiresCredentials: extensionRequiresCredentials(ext.definition),
-        },
-        defaults,
-      );
+      return projectExtensionProfileAsync(ext, defaults, this.buildCallContext(context?.principal));
     }
     const found = this.readAll().find((item) => item.id === id);
     return found ? this.toPublic(found, { source: 'custom' }, defaults) : undefined;
@@ -416,7 +428,10 @@ export class ProviderStore {
     return true;
   }
 
-  private async resolveStoredOrExtension(providerId: string): Promise<{
+  private async resolveStoredOrExtension(
+    providerId: string,
+    ctx?: ProviderExtensionCallContext,
+  ): Promise<{
     entry: StoredProvider;
     profile: ProviderProfile;
     apiKey?: string;
@@ -424,7 +439,7 @@ export class ProviderStore {
   }> {
     const defaults = this.getDefaults();
     const ext = this.extensionProviders.get(providerId);
-    if (ext) return resolveExtensionProviderCredentials(ext, defaults);
+    if (ext) return resolveExtensionProviderCredentials(ext, defaults, ctx);
     const found = this.readAll().find((item) => item.id === providerId);
     if (!found) throw new PierError('provider_not_found', `未找到模型通道「${providerId}」。`, 404);
     const apiKey = this.resolveSecret(found);
@@ -442,9 +457,18 @@ export class ProviderStore {
   async resolve(
     providerId: string | undefined,
     expectedWireApis?: readonly ProviderWireApi[],
+    context?: { principal?: PluginPrincipal },
   ): Promise<ResolvedProvider> {
     if (!providerId || providerId === nativeProviderId) return { profile: nativeProfile };
-    const { entry: found, profile, apiKey } = await this.resolveStoredOrExtension(providerId);
+    const ctx = this.buildCallContext(context?.principal);
+    const { entry: found, profile, apiKey } = await this.resolveStoredOrExtension(providerId, ctx);
+    if (!found.baseUrl) {
+      throw new PierError(
+        'provider_unavailable',
+        `模型通道「${found.label}」尚未解析出有效的服务地址。`,
+        503,
+      );
+    }
     const resolved = redactResolvedProvider({ profile, ...(apiKey && { apiKey }) });
     if (expectedWireApis?.length && !expectedWireApis.includes(found.wireApi)) {
       return translateResolvedProvider(found, resolved, expectedWireApis, this.translators);
@@ -452,35 +476,11 @@ export class ProviderStore {
     return resolved;
   }
 
-  async probe(id: string): Promise<ProviderProbeResult> {
+  async probe(id: string, context?: { principal?: PluginPrincipal }): Promise<ProviderProbeResult> {
     if (id === nativeProviderId) return { ok: true, latencyMs: 0, models: [] };
-    const { entry: found, apiKey, extension } = await this.resolveStoredOrExtension(id);
-    if (extension?.definition.probe) {
-      const runExtProbe = () => runExtensionProbeWithColdRetry(() => extension.definition.probe!());
-      if (extension.definition.listModels) return runExtProbe();
-      const generation = this.modelCache.begin(id);
-      const result = await runExtProbe();
-      if (result.ok) {
-        this.modelCache.commit(
-          id,
-          generation,
-          providerCacheFingerprint(found, apiKey),
-          result.models.map((m) => ({ id: m, name: m })),
-        );
-      }
-      return result;
-    }
-    const generation = this.modelCache.begin(id);
-    const { discovered, ...result } = await probeProviderTarget({
-      wireApi: found.wireApi,
-      baseUrl: found.baseUrl,
-      publicHeaders: found.publicHeaders,
-      apiKey,
-    });
-    if (result.ok) {
-      this.modelCache.commit(id, generation, providerCacheFingerprint(found, apiKey), discovered);
-    }
-    return result;
+    const ctx = this.buildCallContext(context?.principal);
+    const { entry: found, apiKey, extension } = await this.resolveStoredOrExtension(id, ctx);
+    return executeProviderProbe({ id, found, apiKey, extension, modelCache: this.modelCache, ctx });
   }
 
   async probeDraft(input: ProbeProviderDraftInput): Promise<ProviderProbeResult> {
@@ -497,42 +497,38 @@ export class ProviderStore {
       currentModel?: string;
       currentEffort?: string;
       catalog?: ModelCatalogRead;
+      principal?: PluginPrincipal;
     } = {},
   ): Promise<ReplyModels> {
     if (id === nativeProviderId)
       throw new PierError('reply_settings_unavailable', '原生模型列表请从对应运行时读取。', 409);
-    const resolved = await this.resolveStoredOrExtension(id);
+    const ctx = this.buildCallContext(options.principal);
+    const principalId = ctx.principal?.id;
+    const resolved = await this.resolveStoredOrExtension(id, ctx);
+    const ext = resolved.extension;
+    const bypassSharedCatalog = Boolean(ext?.definition.principalScoped && !principalId);
     const load = () =>
       discoverProviderReplyModels({
         found: resolved.entry,
         apiKey: resolved.apiKey,
-        extension: resolved.extension,
+        extension: ext,
         modelCache: this.modelCache,
         ttlMs: MODEL_CACHE_TTL_MS,
+        ctx,
         options: {
           refresh: options.refresh,
           currentModel: options.currentModel,
           currentEffort: options.currentEffort,
-          hasCatalog: Boolean(options.catalog),
+          hasCatalog: Boolean(options.catalog && !bypassSharedCatalog),
         },
       });
-    if (!options.catalog) return load();
-    const ext = resolved.extension;
-    const extScope = ext
-      ? {
-          extensionId: ext.extensionId,
-          ...(ext.metadata?.version && { version: ext.metadata.version }),
-          ...(ext.metadata?.modulePath && { modulePath: ext.metadata.modulePath }),
-          ...(ext.metadata?.moduleMtimeNs && { moduleMtimeNs: ext.metadata.moduleMtimeNs }),
-          ...(ext.metadata?.extensionsFile && { extensionsFile: ext.metadata.extensionsFile }),
-          ...(ext.metadata?.optionsDigest && { optionsDigest: ext.metadata.optionsDigest }),
-        }
-      : undefined;
+    if (!options.catalog || bypassSharedCatalog) return load();
+    const extScope = buildExtensionCatalogScope(ext);
     const credDigest = providerCredentialDigest(resolved.apiKey, resolved.entry.publicHeaders);
     let data: ReplyModels;
     try {
       data = await options.catalog(
-        providerCatalogScope(resolved.entry, this.file, extScope, credDigest),
+        providerCatalogScope(resolved.entry, this.file, extScope, credDigest, principalId),
         load,
       );
     } catch (error) {
@@ -564,21 +560,26 @@ export class ProviderStore {
     providerId: string | undefined,
     settings: ReplySettings | undefined,
     fallbackModel?: string,
+    context?: { principal?: PluginPrincipal },
   ): Promise<ReplySettings | undefined> {
     if (!providerId || providerId === nativeProviderId || !settings?.effort) return settings;
     if (!this.findProxyEntry(providerId)) return stripEffortSetting(settings);
     try {
-      const catalog = await this.replyModels(providerId, { refresh: false });
+      const catalog = await this.replyModels(providerId, {
+        refresh: false,
+        ...(context?.principal && { principal: context.principal }),
+      });
       return sanitizeProxyReplySettings(catalog, settings, fallbackModel);
     } catch {
       return stripEffortSetting(settings);
     }
   }
 
-  quotaReader() {
+  quotaReader(context?: { principal?: PluginPrincipal }) {
     return createProviderQuotaReader(
-      () => this.list(),
+      () => this.list(context?.principal ? { principal: context.principal } : undefined),
       (id) => this.extensionProviders.get(id)?.definition,
+      () => this.buildCallContext(context?.principal),
     );
   }
 

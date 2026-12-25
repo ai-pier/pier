@@ -180,6 +180,7 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'provider-store',
     async () => {
+      providerStore.setDaemonOriginProvider(undefined);
       await providerStore.close();
     },
     60,

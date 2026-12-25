@@ -20,6 +20,7 @@ export function createPluginHost(context: RoutingContext) {
     hub,
     journal,
     providerStore,
+    getDaemonOrigin,
     routingService,
     sessionQueue,
     app,
@@ -71,6 +72,9 @@ export function createPluginHost(context: RoutingContext) {
     },
     listProviders() {
       return providerStore.list();
+    },
+    daemonOrigin() {
+      return getDaemonOrigin();
     },
     listRuntimeRoots() {
       return service.runtimeRoots();

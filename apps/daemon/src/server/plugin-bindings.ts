@@ -94,6 +94,30 @@ export function createPluginBindings({
     registerQuotaOverviewProvider(pluginId, provider) {
       quotaOverviewProviders.push({ pluginId, provider });
     },
+    registerProviderExtension(pluginId, contribution) {
+      const unregister = providerStore.registerDynamicExtension(
+        pluginId,
+        contribution,
+        (owner, error) => {
+          app.log.warn(
+            { pluginId: owner, error: error instanceof Error ? error.message : String(error) },
+            'pier.plugin.provider_extension_close_failed',
+          );
+        },
+      );
+      extensionHost.notifyWorkspaceChange();
+      let cleaned = false;
+      return () => {
+        if (cleaned) return;
+        cleaned = true;
+        unregister();
+        extensionHost.notifyWorkspaceChange();
+      };
+    },
+    notifyProvidersChanged(pluginId, providerId) {
+      providerStore.notifyProvidersChanged(providerId, pluginId);
+      extensionHost.notifyWorkspaceChange();
+    },
     readQuotaOverview(options) {
       return readUnifiedQuotaOverview(
         {

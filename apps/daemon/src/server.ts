@@ -74,6 +74,7 @@ import { registerPluginRoutes } from './server/plugins.ts';
 import { registerDoctorRoutes } from './server/doctor.ts';
 import { registerRuntimeBrokerRoutes } from './server/runtime-broker-routes.ts';
 import { registerRoutingRoutes } from './server/routing.ts';
+import { resolveServerLoopbackOrigin } from './server/daemon-origin.ts';
 import { registerServerShutdown } from './server/shutdown.ts';
 import { RoutingService } from './routing/service.ts';
 import { createServerSessionQueue, type SessionQueueManager } from './session-queue-manager.ts';
@@ -157,6 +158,8 @@ function createRuntime({
     routerOptions: { maxParamLength: 256 },
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
+  const getDaemonOrigin = () => resolveServerLoopbackOrigin(app.server, Boolean(tls));
+  providerStore.setDaemonOriginProvider(getDaemonOrigin);
   if (logLevel) installAccessLogging(app);
   // Route sanitized bare-send-failure facts (name/errno/stack) into the same
   // structured daemon log as every other pier.* event.
@@ -465,6 +468,7 @@ function createRuntime({
     allowedOrigins,
     serviceTokens,
     providerStore,
+    getDaemonOrigin,
     app,
     routePluginFailures,
     runtimeFailures: startupRuntimeFailures,

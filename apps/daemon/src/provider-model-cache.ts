@@ -23,6 +23,18 @@ export class FencedProviderModelCache<T> {
   invalidate(id: string): void {
     this.begin(id);
     this.entries.delete(id);
+    const prefix = `${id}\0`;
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(prefix)) {
+        this.begin(key);
+        this.entries.delete(key);
+      }
+    }
+    for (const key of this.generations.keys()) {
+      if (key.startsWith(prefix)) {
+        this.begin(key);
+      }
+    }
   }
 
   getFresh(

@@ -24,6 +24,7 @@ import {
   type PluginAttentionProvider,
   type PluginEventInput,
   type PluginPrincipal,
+  type PluginProviderExtensionContribution,
   type PluginQuotaOverviewProvider,
   type PluginResourceAction,
   type PluginResourceDescriptor,
@@ -144,6 +145,8 @@ export type PluginServerHost = Omit<
   | 'verifySessionSuccession'
   | 'registerQuotaOverviewProvider'
   | 'readQuotaOverview'
+  | 'registerProviderExtension'
+  | 'notifyProvidersChanged'
   | 'readSessionReadCursors'
   | 'markSessionsRead'
   | 'registerRoutingScopeAuthorizer'
@@ -161,6 +164,11 @@ export interface PluginHostBindings {
     resolver: DefaultPermissionModeResolver,
   ): void;
   registerQuotaOverviewProvider(pluginId: string, provider: PluginQuotaOverviewProvider): void;
+  registerProviderExtension?(
+    pluginId: string,
+    contribution: PluginProviderExtensionContribution,
+  ): () => void;
+  notifyProvidersChanged?(pluginId: string, providerId?: string): void;
   readQuotaOverview(options?: {
     request?: unknown;
     deviceId?: string;
@@ -350,6 +358,19 @@ export function pluginServer(
             },
             registerQuotaOverviewProvider(provider) {
               bindings.registerQuotaOverviewProvider(id, provider);
+            },
+            registerProviderExtension(contribution) {
+              if (!bindings.registerProviderExtension) {
+                throw new PierError(
+                  'unsupported_operation',
+                  '当前宿主不支持动态注册模型通道扩展。',
+                  501,
+                );
+              }
+              return subscriptions.track(bindings.registerProviderExtension(id, contribution));
+            },
+            notifyProvidersChanged(providerId) {
+              bindings.notifyProvidersChanged?.(id, providerId);
             },
             readQuotaOverview(options) {
               return bindings.readQuotaOverview(options);

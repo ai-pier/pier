@@ -30,6 +30,7 @@ export {
   type SensitiveSecretMatch,
 } from './coordinator-assist.ts';
 export type {
+  ExtensionProviderDefinition,
   PierComposerContextPayload,
   PierCoordinatorAssistCancelReason,
   PierCoordinatorAssistRequest,
@@ -45,4 +46,8 @@ export type {
   PierWebSlot,
   PierWebSlotContexts,
   PierWebState,
+  PluginProviderExtensionContribution,
+  ProviderCatalogModel,
+  ProviderExtensionCallContext,
+  ProviderExtensionContribution,
 } from '@ai-pier/core/plugin';

@@ -63,8 +63,10 @@ import type {
   SessionTargetResolution,
   SessionTargetResolver,
 } from './succession.ts';
+import type { PluginProviderExtensionContribution } from './plugin-provider.ts';
 export type * from './plugin-access.ts';
 export type * from './plugin-device.ts';
+export type * from './plugin-provider.ts';
 export type * from './plugin-routing.ts';
 export type * from './plugin-streams.ts';
 import type { SessionTopologyInfo } from './topology.ts';
@@ -425,6 +427,12 @@ export interface PierPluginServerHost {
   listSessionsForRequest(request: unknown): Promise<SessionList>;
   /** Read-only public metadata of configured and extension providers (zero secrets). */
   listProviders(): ProviderProfile[];
+  /** Dynamically register in-memory provider definitions/translators; returns an idempotent unregister hook. */
+  registerProviderExtension?(contribution: PluginProviderExtensionContribution): () => void;
+  /** Invalidate cached provider models and bump workspace catalog revision after dynamic provider changes. */
+  notifyProvidersChanged?(providerId?: string): void;
+  /** Actual loopback HTTP(S) origin of this daemon once listening, or `undefined` before listen / after close. */
+  daemonOrigin?(): string | undefined;
   /** Read-only profile root directories of loaded local runtime bindings. */
   listRuntimeRoots(): PluginRuntimeRoot[];
   /** Register an attention provider merged into the unified `GET /api/attention` feed. */
