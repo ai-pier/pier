@@ -374,7 +374,7 @@ test('core packages and apps remain strictly decoupled from plugin-preview', asy
         .filter((line) =>
           /plugin-preview|\/plugins\/preview|PreviewEngine|PreviewClient/.test(line),
         );
-      if (dir === 'apps/daemon/src' && file === 'plugins.ts') {
+      if (dir === 'apps/daemon/src' && file === 'bundled-plugins.ts') {
         assert.equal(lines.length, 1);
         assert.match(lines[0], /preview:\s*'@ai-pier\/plugin-preview'/);
       } else {

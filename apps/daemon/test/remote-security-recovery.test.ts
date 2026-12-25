@@ -110,6 +110,10 @@ test('B05: remote fork persists security intent before RPC and reconciles lock/i
     order.push('save');
     return originalSave(rid, meta);
   }) as typeof env.journal.savePendingOperationSecurity;
+  Object.defineProperty(env.service, 'sessionPermissionModes', {
+    configurable: true,
+    value: async () => [{ id: 'read-only', label: 'Read-only', description: 'Read-only' }],
+  });
   Object.defineProperty(env.service, 'remoteFork', {
     configurable: true,
     value: async () => {

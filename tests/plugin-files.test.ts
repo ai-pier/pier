@@ -283,7 +283,7 @@ test('core packages and apps keep zero coupling to @ai-pier/plugin-files', async
         .filter((line) =>
           /plugin-files|\/plugins\/files|createFilesPlugin|SafeFsExecutor/i.test(line),
         );
-      if (dir === 'apps/daemon/src' && file === 'plugins.ts') {
+      if (dir === 'apps/daemon/src' && file === 'bundled-plugins.ts') {
         assert.deepEqual(
           lines.map((line) => line.trim()),
           ["files: '@ai-pier/plugin-files',"],

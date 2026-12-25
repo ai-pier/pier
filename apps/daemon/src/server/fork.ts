@@ -219,31 +219,24 @@ export function registerForkRoutes(
       let effectiveSettings = settings;
       let effectiveMaxPermissionMode: string | undefined;
       if (targetCeiling || requestedMode) {
-        if (isRemoteSource && !crossRuntime) {
-          // Same-runtime remote forks delegate authoritative permission mode resolution
-          // to the owning node (`device-node-requests.ts`), avoiding a redundant Hub->Node
-          // pre-RPC lookup before persisting pending security intent.
-          effectiveMaxPermissionMode = targetCeiling;
-        } else {
-          // Permissionless adapters return `[]` without throwing; propagate real lookup
-          // errors fail-closed instead of masking them as `[]` and stripping modes.
-          const availableModes =
-            crossRuntime && targetAgent
-              ? isRemoteSource && service instanceof FederatedService && remoteRef
-                ? await service.remotePermissionModes(remoteRef.device, targetAgent)
-                : await service.permissionModes(targetAgent)
-              : await service.sessionPermissionModes(sourceId);
-          const resolvedPermissions = resolveForkPermissionSettings({
-            settings: effectiveSettings,
-            requestedMode,
-            targetCeiling,
-            availableModes,
-            crossRuntime,
-            authorizedViaReadOnlyFork,
-          });
-          effectiveSettings = resolvedPermissions.settings;
-          effectiveMaxPermissionMode = resolvedPermissions.effectiveMaxPermissionMode;
-        }
+        // Permissionless adapters return `[]` without throwing; propagate real lookup
+        // errors fail-closed instead of masking them as `[]` and stripping modes.
+        const availableModes =
+          crossRuntime && targetAgent
+            ? isRemoteSource && service instanceof FederatedService && remoteRef
+              ? await service.remotePermissionModes(remoteRef.device, targetAgent)
+              : await service.permissionModes(targetAgent)
+            : await service.sessionPermissionModes(sourceId);
+        const resolvedPermissions = resolveForkPermissionSettings({
+          settings: effectiveSettings,
+          requestedMode,
+          targetCeiling,
+          availableModes,
+          crossRuntime,
+          authorizedViaReadOnlyFork,
+        });
+        effectiveSettings = resolvedPermissions.settings;
+        effectiveMaxPermissionMode = resolvedPermissions.effectiveMaxPermissionMode;
       }
 
       let resolvedSwitchCwd: { cwd: string; alignedToBoundCwd: boolean } | undefined;
