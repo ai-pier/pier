@@ -348,18 +348,23 @@ export function createSessionState({ service, hub, journal, events, directory }:
       }
       const observed = await events.observedActivityState?.(sessionId);
       let busy =
-        isBusyActivityState(observed) ||
-        Boolean(await journal.hasActiveSend?.(sessionId)) ||
-        (await queue.hasActive(sessionId));
-      if (!busy && !isRemote && observed === undefined) {
-        try {
-          const snapshot = await service.read(sessionId, {
-            recentTurns: 1,
-            toolBodies: 'on-demand',
-          });
-          busy = isBusyActivityState(snapshot.session.activity.state);
-        } catch {
-          // Proceed to normal authorization/send path on read errors.
+        Boolean(await journal.hasActiveSend?.(sessionId)) || (await queue.hasActive(sessionId));
+      if (!busy) {
+        if (isRemote) {
+          busy = isBusyActivityState(observed);
+        } else if (isBusyActivityState(observed) || observed === undefined) {
+          try {
+            const snapshot = await service.read(sessionId, {
+              recentTurns: 1,
+              toolBodies: 'on-demand',
+            });
+            busy =
+              isBusyActivityState(snapshot.session.activity.state) ||
+              (snapshot.access.mode === 'read-only' &&
+                snapshot.access.reasonCode === 'session_in_use');
+          } catch {
+            // Proceed to normal authorization/send path on read errors.
+          }
         }
       }
       if (busy) {

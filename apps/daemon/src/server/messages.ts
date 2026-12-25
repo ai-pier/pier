@@ -335,11 +335,16 @@ export function registerMessageRoutes(
           let busyState = isRemoteMessage
             ? receiver?.activity.state
             : await events.observedActivityState?.(targetSessionId);
-          if (
+          const shouldConfirmLiveState =
             !isRemoteMessage &&
-            !busyState &&
-            (peer || req.body.actor === 'agent' || queueIfBusy === true || internal || isAutomation)
-          ) {
+            (isBusyActivityState(busyState) ||
+              (!busyState &&
+                (peer ||
+                  req.body.actor === 'agent' ||
+                  queueIfBusy === true ||
+                  internal ||
+                  isAutomation)));
+          if (shouldConfirmLiveState) {
             try {
               const probed = await service.read(targetSessionId, {
                 recentTurns: 1,
@@ -353,7 +358,9 @@ export function registerMessageRoutes(
                 return await enqueueToDaemon();
               }
             } catch {
-              // Fall through to standard authorization/dispatch path to surface real error.
+              // Fall through to standard authorization/dispatch path to surface real error;
+              // never trap a local send on a stale cached busyState when live state cannot be read.
+              busyState = undefined;
             }
           }
           if (isBusyActivityState(busyState)) {

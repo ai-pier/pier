@@ -1,10 +1,9 @@
-import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { PierError } from '@ai-pier/core';
 import type { PierPlugin, PluginScope } from '@ai-pier/core/plugin';
 import { bundledPluginDisplay } from '../../../plugins/catalog.ts';
+import { resolveBundledOfficialPluginEntry } from './bundled-plugins.ts';
 import {
   pluginCatalog,
   type CatalogOffer,
@@ -154,15 +153,7 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
   const external = (id: string) => envModules.has(origins.get(id)?.module ?? '');
 
   async function bundledPlugin(id: OfficialPluginId) {
-    const candidates = [
-      fileURLToPath(new URL('../../../plugins/' + id + '/', import.meta.url)),
-      fileURLToPath(new URL('../../../../plugins/' + id + '/', import.meta.url)),
-    ];
-    const root = candidates.find((candidate) => existsSync(join(candidate, 'package.json')));
-    const module = root
-      ? await resolvePackageEntry(root)
-      : fileURLToPath(import.meta.resolve(aliases[id]));
-    const entry = { id, module, source: module };
+    const entry = await resolveBundledOfficialPluginEntry(id, aliases);
     const plugin = await deps.loadEntry(entry);
     return { entry, plugin };
   }

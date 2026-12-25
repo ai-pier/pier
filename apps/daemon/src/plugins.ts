@@ -18,6 +18,14 @@ import {
   resolvePluginSkillBundles,
 } from './plugin-module.ts';
 import {
+  builtinPluginAliases,
+  expandBuiltinPluginAlias as expand,
+  findOfficialPluginId,
+  isBuiltinGroupingPlugin,
+  resolveBundledOfficialPluginEntry,
+  shouldUseBundledOfficialPlugin,
+} from './bundled-plugins.ts';
+import {
   createPluginManagement,
   type PluginManagement,
   type PluginManagementEntry,
@@ -66,28 +74,7 @@ export type {
   PluginManagementIssue,
 };
 
-const builtinGroupingAliases = {
-  matters: '@ai-pier/plugin-matters',
-};
-
-// Retire this adapter once all supported built-in versions declare session-grouping.
-export function isBuiltinGroupingPlugin(id: string) {
-  return Object.hasOwn(builtinGroupingAliases, id);
-}
-
-export const builtinPluginAliases = {
-  ...builtinGroupingAliases,
-  terminal: '@ai-pier/plugin-terminal',
-  preview: '@ai-pier/plugin-preview',
-  usage: '@ai-pier/plugin-usage',
-  files: '@ai-pier/plugin-files',
-  git: '@ai-pier/plugin-git',
-  screen: '@ai-pier/plugin-screen',
-  cron: '@ai-pier/plugin-cron',
-  notify: '@ai-pier/plugin-notify',
-  sync: '@ai-pier/plugin-sync',
-  succession: '@ai-pier/plugin-succession',
-};
+export { builtinPluginAliases, isBuiltinGroupingPlugin };
 
 export interface LoadedPluginsResult {
   plugins: PierPlugin[];
@@ -346,13 +333,6 @@ export async function listPluginEntries(state: string, env = process.env) {
   return { file, entries: summaries };
 }
 
-function expand(target: string) {
-  const [alias] = target.split('@');
-  return Object.hasOwn(builtinPluginAliases, alias)
-    ? builtinPluginAliases[alias as keyof typeof builtinPluginAliases] + target.slice(alias.length)
-    : target;
-}
-
 function npmSpec(source?: string) {
   return source && NPM_SPEC_PATTERN.test(source) ? splitNpmSpec(source) : undefined;
 }
@@ -430,11 +410,22 @@ export async function addPluginEntries(
       entries,
       opts.upgrade === true,
     );
-    const effectiveRegistry = opts.registry ?? existing?.registry;
-    const savedRegistry =
-      explicitSavedRegistry ??
-      (effectiveRegistry ? sanitizeRegistryUrl(effectiveRegistry) : undefined);
+    const officialId = local ? undefined : findOfficialPluginId(target, builtinPluginAliases);
+    const useBundled = shouldUseBundledOfficialPlugin({
+      local,
+      officialId,
+      existing,
+      registry: opts.registry,
+      upgrade: opts.upgrade,
+      hasCustomNpmRunner: opts.npmRunner !== undefined,
+    });
+    const effectiveRegistry = useBundled ? undefined : (opts.registry ?? existing?.registry);
+    const savedRegistry = useBundled
+      ? undefined
+      : (explicitSavedRegistry ??
+        (effectiveRegistry ? sanitizeRegistryUrl(effectiveRegistry) : undefined));
     const reuseExisting = Boolean(
+      !useBundled &&
       existing &&
       !opts.upgrade &&
       !local &&
@@ -442,12 +433,14 @@ export async function addPluginEntries(
       (!explicitSavedRegistry || explicitSavedRegistry === existing.registry) &&
       existsSync(existing.module),
     );
-    const next = reuseExisting
-      ? existing!
-      : await install(state, source, {
-          ...opts,
-          ...(effectiveRegistry ? { registry: effectiveRegistry } : {}),
-        });
+    const next = useBundled
+      ? await resolveBundledOfficialPluginEntry(officialId!, builtinPluginAliases)
+      : reuseExisting
+        ? existing!
+        : await install(state, source, {
+            ...opts,
+            ...(effectiveRegistry ? { registry: effectiveRegistry } : {}),
+          });
     const plugin = await loadPluginModule(next);
     await resolvePluginSkillBundles(plugin);
     const { id, name } = plugin;
@@ -529,9 +522,11 @@ async function unregister(
 export async function removePluginEntry(state: string, target: string, env = process.env) {
   const { file, entries } = await readEntries(state, env);
   const expanded = expand(target);
+  const officialId = findOfficialPluginId(target, builtinPluginAliases);
   let index = entries.findIndex(
     (e) =>
       e.id === target ||
+      (officialId !== undefined && e.id === officialId) ||
       e.module === resolve(target) ||
       e.source === resolve(target) ||
       e.source === expanded ||

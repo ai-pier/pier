@@ -529,3 +529,92 @@ test('HTTP queue auth, authoritative sender, auto-queueing without 409, approval
   assert.equal(delivered[3]!.text, '人工拍板决定：继续推进');
   await waitFor(async () => (await adminClient.sessionQueue(targetId)).items.length === 0);
 });
+
+test('stale observedActivityState=running does not falsely queue sends after live session becomes idle', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-queue-stale-busy-'));
+  const nativeId = 'claude-stale-idle';
+  let activity: Activity = { state: 'running', since: '2026-12-25T01:00:00.000Z' };
+  const sentTexts: string[] = [];
+  let pluginHost: PierPluginServerHost | undefined;
+
+  const adapter: Adapter = {
+    agent: 'claude',
+    async list() {
+      return [
+        {
+          nativeId,
+          title: 'Stale Busy Target',
+          cwd: dir,
+          updatedAt: '2026-12-25T01:00:00.000Z',
+          activity,
+        },
+      ];
+    },
+    async lookup(id) {
+      if (id !== nativeId) throw new PierError('session_not_found', 'not found', 404);
+      return {
+        nativeId,
+        title: 'Stale Busy Target',
+        cwd: dir,
+        updatedAt: '2026-12-25T01:00:00.000Z',
+        activity,
+      };
+    },
+    async read(id) {
+      return {
+        session: {
+          nativeId: id,
+          title: 'Stale Busy Target',
+          cwd: dir,
+          updatedAt: '2026-12-25T01:00:00.000Z',
+          activity,
+        },
+        access: { mode: 'reply' },
+        messages: [],
+      };
+    },
+    async send(id, text) {
+      sentTexts.push(text);
+      return { nativeId: id, turnId: `turn-${sentTexts.length}` };
+    },
+  };
+
+  const journal = new SendJournal(dir);
+  const service = new PierService([{ source: dir, adapter, label: 'Claude' }], () => true);
+  const probePlugin: PierPlugin = {
+    protocolVersion: pluginProtocolVersion,
+    id: 'stale-busy-probe',
+    name: 'Stale Busy Probe',
+    server(host) {
+      pluginHost = host;
+    },
+  };
+  const server = buildServer({ journal, service, plugins: [probePlugin] });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl, token: journal.token });
+
+  // Seed EventStore `observed.state = 'running'` via catalog scan while Turn 1 is active.
+  const listed = await client.list();
+  const sessionId = listed.sessions[0]!.id;
+  await waitFor(async () => (await client.list()).sessions[0]?.activity.state === 'running');
+
+  // Turn 1 finishes without emitting a native change event (leaving observed.state stale 'running').
+  activity = { state: 'idle' };
+
+  const humanReceipt = await client.send(sessionId, 'Turn 2 direct', randomUUID());
+  assert.equal(humanReceipt.queued, undefined);
+  assert.equal(humanReceipt.turnId, 'turn-1');
+
+  const sysReceipt = await pluginHost!.sendSystemMessage(sessionId, 'System direct', randomUUID(), {
+    queueIfBusy: true,
+    sender: { kind: 'system', label: '回调' },
+  });
+  assert.equal(sysReceipt.queued, undefined);
+  assert.equal(sysReceipt.turnId, 'turn-2');
+  assert.deepEqual(sentTexts, ['Turn 2 direct', 'System direct']);
+  assert.equal((await client.sessionQueue(sessionId)).items.length, 0);
+});
