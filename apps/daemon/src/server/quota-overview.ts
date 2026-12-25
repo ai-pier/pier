@@ -8,7 +8,7 @@ import {
 } from '@ai-pier/core';
 import type { PluginQuotaOverviewProvider } from '@ai-pier/core/plugin';
 import type { DeviceQuotaService } from '../quota-service.ts';
-import { QuotaOverviewAccumulator } from '../quota-overview-merge.ts';
+import { QuotaOverviewAccumulator, quotaViewDedupeKey } from '../quota-overview-merge.ts';
 import type { HubPrincipal } from '../hub-policy.ts';
 import type { ServerContext } from '../server.ts';
 
@@ -61,6 +61,8 @@ export async function readUnifiedQuotaOverviewWithMeta(
       if (error instanceof PierError && error.code === 'quota_hidden') {
         if (requestedDeviceId) {
           merged.markHidden(requestedDeviceId);
+        } else {
+          merged.markAllHidden();
         }
         continue;
       }
@@ -88,8 +90,14 @@ export async function readUnifiedQuotaOverviewWithMeta(
     if (allowedLocal) {
       try {
         const views = await deps.quota.list();
+        const seenLocalKeys = new Set<string>();
         for (const view of views) {
-          if (isSupportedQuotaView(view)) localSupportedChannelCount += 1;
+          const key = quotaViewDedupeKey(view);
+          if (seenLocalKeys.has(key)) continue;
+          seenLocalKeys.add(key);
+          if (isSupportedQuotaView(view) && !merged.hasView(deps.localDeviceId, view)) {
+            localSupportedChannelCount += 1;
+          }
         }
         const hasObservedQuota = views.some(hasDisplayableQuotaView);
         if (hasObservedQuota) {

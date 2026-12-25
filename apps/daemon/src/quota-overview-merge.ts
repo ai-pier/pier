@@ -45,8 +45,16 @@ interface DeviceQuotaBucket {
 export class QuotaOverviewAccumulator {
   private readonly buckets = new Map<string, DeviceQuotaBucket>();
   private readonly hiddenDevices = new Set<string>();
+  private allHidden = false;
+
+  markAllHidden(): void {
+    this.allHidden = true;
+    this.buckets.clear();
+    this.hiddenDevices.clear();
+  }
 
   markHidden(deviceId: string): void {
+    if (this.allHidden) return;
     this.hiddenDevices.add(deviceId);
     this.buckets.set(deviceId, {
       deviceId,
@@ -57,14 +65,21 @@ export class QuotaOverviewAccumulator {
   }
 
   isHidden(deviceId: string): boolean {
-    return this.hiddenDevices.has(deviceId);
+    return this.allHidden || this.hiddenDevices.has(deviceId);
   }
 
   has(deviceId: string): boolean {
     return this.buckets.has(deviceId);
   }
 
+  hasView(deviceId: string, view: QuotaView): boolean {
+    const bucket = this.buckets.get(deviceId);
+    if (!bucket) return false;
+    return bucket.seenKeys.has(quotaViewDedupeKey(view));
+  }
+
   merge(item: QuotaOverviewItem): void {
+    if (this.allHidden) return;
     const deviceId = item?.deviceId;
     if (!deviceId) return;
     if (item.status === 'hidden') {

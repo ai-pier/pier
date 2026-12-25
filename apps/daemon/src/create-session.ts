@@ -1,5 +1,6 @@
 import { PierError } from '@ai-pier/core';
 import type { PierMcpAccess, ReplyImage, ReplySettings } from '@ai-pier/core';
+import type { PluginPrincipal } from '@ai-pier/core/plugin';
 import type { PierService } from '@ai-pier/core/service';
 import type { EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
@@ -28,6 +29,7 @@ type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
   pluginData?: Record<string, unknown>;
   sourceSessionId?: string;
   lineageKind?: 'fork' | 'switch-runtime' | 'create';
+  principal?: PluginPrincipal;
 };
 
 export async function createNativeSession(
@@ -59,6 +61,8 @@ export async function createNativeSession(
     effectiveSettings = await providers.sanitizeProxySettings(
       effectiveSettings.provider,
       effectiveSettings,
+      undefined,
+      request.principal ? { principal: request.principal } : undefined,
     );
   }
   const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;

@@ -367,6 +367,8 @@ export function registerWorkspaceRoutes(
       effectiveSettings = await providerStore.sanitizeProxySettings(
         effectiveProvider,
         effectiveSettings,
+        undefined,
+        { principal: principals.get(req) },
       );
     }
     const permissionMode = effectiveSettings?.permissionMode;
@@ -457,6 +459,7 @@ export function registerWorkspaceRoutes(
             {
               ...effectiveCreation,
               ...(pluginData && { pluginData }),
+              ...(principals.get(req) && { principal: principals.get(req) }),
             },
             undefined,
             providerStore,

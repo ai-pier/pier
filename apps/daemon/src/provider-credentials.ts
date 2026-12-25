@@ -82,6 +82,7 @@ export async function hasResolvedExtensionCredentialsAsync(
       pending,
       new Promise<undefined>((resolve) => {
         timer = setTimeout(() => resolve(undefined), timeoutMs);
+        timer.unref?.();
       }),
     ]);
     return Boolean(extractValidExtensionApiKey(resolved));

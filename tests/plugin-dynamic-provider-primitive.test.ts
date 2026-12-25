@@ -782,6 +782,69 @@ test('quota/overview and routing loadQuotaDevice merge multi-source same-device 
   );
   assert.deepEqual(routingHidden, { deviceId: localDeviceId, status: 'hidden', views: [] });
 
+  // 3b. P1 regression: quota_hidden WITHOUT deviceId hides ALL devices (clears earlier
+  // plugins, blocks later plugins, and skips local DeviceQuotaService completely).
+  let localQuotaCallsWhenAllHidden = 0;
+  const countingLocalQuota: Pick<LocalQuotaService, 'list'> = {
+    async list() {
+      localQuotaCallsWhenAllHidden += 1;
+      return [viewLocalRuntime];
+    },
+  };
+  const allHiddenProviders = [
+    quotaOverviewProviders[0],
+    {
+      pluginId: 'acl-guard',
+      provider: async () => {
+        throw new PierError('quota_hidden', 'Hidden globally by policy', 403);
+      },
+    },
+    quotaOverviewProviders[1],
+  ];
+  const unifiedAllHidden = await readUnifiedQuotaOverviewWithMeta({
+    localDeviceId,
+    quota: countingLocalQuota,
+    quotaOverviewProviders: allHiddenProviders,
+    getPrincipal: () => ({ id: 'admin', role: 'admin' }),
+    logWarn: () => {},
+  });
+  assert.deepEqual(unifiedAllHidden.items, []);
+  assert.equal(unifiedAllHidden.available, false);
+  assert.equal(unifiedAllHidden.supportedChannelCount, 0);
+  assert.equal(localQuotaCallsWhenAllHidden, 0);
+
+  // 3c. P2-2 regression: non-displayable local view sharing (sourceBindingId, owner) with
+  // a plugin view is not double-counted in supportedChannelCount.
+  const unobservedOverlappingLocalView: QuotaView = {
+    target: viewPluginA.target,
+    capabilities: { passive: true, active: 'supported' },
+    current: { kind: 'unavailable', reason: 'not-observed' },
+    freshness: 'stale',
+    connectivity: 'online',
+  };
+  const dedupedCountRes = await readUnifiedQuotaOverviewWithMeta(
+    {
+      localDeviceId,
+      quota: {
+        async list() {
+          return [unobservedOverlappingLocalView];
+        },
+      },
+      quotaOverviewProviders: [
+        {
+          pluginId: 'plugin-a',
+          provider: async () => [
+            { deviceId: localDeviceId, status: 'ready', views: [viewPluginA] },
+          ],
+        },
+      ],
+      getPrincipal: () => ({ id: 'admin', role: 'admin' }),
+      logWarn: () => {},
+    },
+    { deviceId: localDeviceId },
+  );
+  assert.equal(dedupedCountRes.supportedChannelCount, 1);
+
   // 4. Share guest is still rejected with 403 share_scope_denied.
   const shareRequest = { isShare: true };
   await assert.rejects(
@@ -1018,4 +1081,89 @@ test('zero overhead when unregistered, full fault isolation for throwing callbac
   await inFlightPromise;
   const afterLateResolveStats = providerStore.modelCacheStats();
   assert.equal(afterLateResolveStats.entries, afterDisposeStats.entries);
+});
+
+test('multi-tenant POST /api/sessions propagates principal into sanitizeProxySettings so valid effort is preserved', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-dyn-effort-principal-'));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+
+  const journal = new SendJournal(dir);
+  const events = new EventStore(dir);
+  const providerStore = new ProviderStore(dir, {});
+  const seenSettings: Array<Record<string, unknown> | undefined> = [];
+  const baseAdapter = makeTestAdapter(providerStore, []);
+  const recordingAdapter: Adapter = {
+    ...baseAdapter,
+    async create(cwd, text, images, settings, options) {
+      seenSettings.push(settings as Record<string, unknown> | undefined);
+      return baseAdapter.create!(cwd, text, images, settings, options);
+    },
+  };
+  const service = new PierService(
+    [{ source: 'codex-local', label: 'Codex', adapter: recordingAdapter }],
+    () => true,
+  );
+  const alice: HubPrincipal = { id: 'tenant-alice', role: 'admin' };
+  const plugin: PierPlugin = {
+    protocolVersion: 1,
+    id: 'effort-tenant-gw',
+    name: 'Effort Tenant Gateway',
+    server(host) {
+      host.registerProviderExtension?.({
+        providers: [
+          {
+            id: 'effort-gw',
+            label: 'Effort Gateway',
+            wireApi: 'openai-responses',
+            baseUrl: 'https://effort.example.invalid/v1',
+            principalScoped: true,
+            resolveCredentials: (ctx) =>
+              ctx?.principal?.id === 'tenant-alice' ? { apiKey: 'alice-key' } : undefined,
+            listModels: async (_opts, ctx) =>
+              ctx?.principal?.id === 'tenant-alice'
+                ? [
+                    {
+                      id: 'alice-reasoning-1',
+                      name: 'Alice Reasoning',
+                      efforts: [{ id: 'high', description: 'High reasoning' }],
+                      defaultEffort: 'high',
+                    },
+                  ]
+                : [{ id: 'anon-basic', name: 'Anon Basic' }],
+          },
+        ],
+      });
+    },
+  };
+
+  const app = buildServer({
+    service,
+    journal,
+    events,
+    providers: providerStore,
+    plugins: [plugin],
+    policy: {
+      resolvePrincipal(req) {
+        return req.headers['x-test-principal'] === 'alice' ? alice : undefined;
+      },
+    },
+  });
+  t.after(async () => app.close());
+  await app.ready();
+
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/sessions',
+    headers: { 'x-test-principal': 'alice' },
+    payload: {
+      agent: 'codex',
+      cwd: dir,
+      text: 'verify effort preservation',
+      requestId: randomUUID(),
+      settings: { provider: 'effort-gw', model: 'alice-reasoning-1', effort: 'high' },
+    },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(seenSettings.length, 1);
+  assert.equal(seenSettings[0]?.effort, 'high');
 });
