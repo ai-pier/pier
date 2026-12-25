@@ -2,6 +2,7 @@ import { WORLD_GRID_SIZE } from '../model.ts';
 
 export const ISO_TILE_W = 84;
 export const ISO_TILE_H = 42;
+export const WORLD_CENTER_TILE = (WORLD_GRID_SIZE - 1) * 0.5;
 
 export interface IsoCamera {
   offsetX: number;
@@ -29,10 +30,12 @@ export function isoToScreen(
   const halfW = ISO_TILE_W * 0.5 * camera.zoom;
   const halfH = ISO_TILE_H * 0.5 * camera.zoom;
   const centerX = canvasWidth * 0.5 + camera.offsetX;
-  const centerY = canvasHeight * 0.5 + camera.offsetY - (WORLD_GRID_SIZE - 1) * halfH * 0.92;
+  const centerY = canvasHeight * 0.52 + camera.offsetY;
+  const relX = gx - WORLD_CENTER_TILE;
+  const relY = gy - WORLD_CENTER_TILE;
   return {
-    x: centerX + (gx - gy) * halfW,
-    y: centerY + (gx + gy) * halfH,
+    x: centerX + (relX - relY) * halfW,
+    y: centerY + (relX + relY) * halfH,
   };
 }
 
@@ -46,11 +49,11 @@ export function screenToIso(
   const halfW = ISO_TILE_W * 0.5 * camera.zoom;
   const halfH = ISO_TILE_H * 0.5 * camera.zoom;
   const centerX = canvasWidth * 0.5 + camera.offsetX;
-  const centerY = canvasHeight * 0.5 + camera.offsetY - (WORLD_GRID_SIZE - 1) * halfH * 0.92;
+  const centerY = canvasHeight * 0.52 + camera.offsetY;
   const dx = (sx - centerX) / halfW;
   const dy = (sy - centerY) / halfH;
-  const gx = Math.floor((dx + dy) * 0.5);
-  const gy = Math.floor((dy - dx) * 0.5);
+  const gx = Math.floor((dx + dy) * 0.5 + WORLD_CENTER_TILE);
+  const gy = Math.floor((dy - dx) * 0.5 + WORLD_CENTER_TILE);
   return { gx, gy };
 }
 
@@ -66,20 +69,28 @@ export function isInsideGrid(coord: GridCoord): boolean {
 }
 
 export function clampZoom(zoom: number): number {
-  return Math.max(0.55, Math.min(1.85, zoom));
+  return Math.max(0.38, Math.min(1.9, zoom));
 }
 
+/**
+ * Comfortable walkable neighborhood zoom framing the central district clearly
+ * instead of cramming the entire 24x24 island into a tiny postage stamp on mobile.
+ */
 export function defaultCameraForViewport(width: number, height: number): IsoCamera {
-  const boardPixelWidth = WORLD_GRID_SIZE * ISO_TILE_W + 120;
-  const boardPixelHeight = WORLD_GRID_SIZE * ISO_TILE_H + 220;
-  const fitW = width / boardPixelWidth;
-  const fitH = height / boardPixelHeight;
-  const zoom = clampZoom(Math.min(fitW, fitH, 1.18));
+  const isNarrow = width < 640;
+  const zoom = clampZoom(isNarrow ? 0.88 : Math.min(1.08, Math.max(0.82, width / 1280)));
   return {
     offsetX: 0,
-    offsetY: Math.round(height * 0.04),
+    offsetY: Math.round(height * 0.02),
     zoom,
   };
+}
+
+export function overviewCameraForViewport(width: number, height: number): IsoCamera {
+  const boardPixelWidth = WORLD_GRID_SIZE * ISO_TILE_W + 120;
+  const boardPixelHeight = WORLD_GRID_SIZE * ISO_TILE_H + 180;
+  const zoom = clampZoom(Math.min(width / boardPixelWidth, height / boardPixelHeight, 0.72));
+  return { offsetX: 0, offsetY: 0, zoom };
 }
 
 export function formatCooldownRemaining(resetsAtIso: string | undefined, nowMs: number): string {

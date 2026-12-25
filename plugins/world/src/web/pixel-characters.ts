@@ -290,10 +290,10 @@ export function drawBuildingLabel(
   z: number,
   emphasized: boolean,
 ): void {
-  const maxChars = emphasized ? 22 : 14;
+  const maxChars = emphasized ? 16 : 10;
   const raw = building.title.trim();
   const title = raw.length > maxChars ? `${raw.slice(0, maxChars - 1)}…` : raw;
-  const label = `Lv.${building.level} ${title}`;
+  const label = emphasized ? `Lv.${building.level} ${title}` : title;
 
   ctx.save();
   ctx.font = `700 ${Math.max(10, Math.round(11 * z))}px "Inter", "PingFang SC", system-ui, sans-serif`;

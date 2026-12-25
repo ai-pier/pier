@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const WORLD_PLUGIN_ID = 'world';
-export const WORLD_GRID_SIZE = 10;
+export const WORLD_GRID_SIZE = 24;
 export const WORLD_MAX_BUILDINGS = 24;
 export const WORLD_MAX_WORKERS_PER_BUILDING = 8;
 export const WORLD_MAX_TOTAL_WORKERS = 48;

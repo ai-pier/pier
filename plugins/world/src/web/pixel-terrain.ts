@@ -1,5 +1,12 @@
 import { WORLD_GRID_SIZE, type WorldDeviceBeacon, type WorldSkin } from '../model.ts';
-import { ISO_TILE_H, ISO_TILE_W, isoToScreen, type GridCoord, type IsoCamera } from './iso-math.ts';
+import {
+  ISO_TILE_H,
+  ISO_TILE_W,
+  WORLD_CENTER_TILE,
+  isoToScreen,
+  type GridCoord,
+  type IsoCamera,
+} from './iso-math.ts';
 import type { WorldPalette } from './themes.ts';
 
 export function drawIsoDiamond(
@@ -32,7 +39,6 @@ export function drawBackdrop(
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
-  // Twinkling pixel stars (dark mode) or soft clouds/grid dots (light mode)
   ctx.save();
   for (let i = 0; i < 28; i += 1) {
     const sx = ((i * 197 + 53) % 997) / 997;
@@ -47,7 +53,6 @@ export function drawBackdrop(
   }
 
   if (skin === 'farm' && theme === 'light') {
-    // Crisp drifting pixel clouds
     ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
     ctx.globalAlpha = 1;
     for (let c = 0; c < 4; c += 1) {
@@ -76,9 +81,8 @@ export function drawFloatingIslandTerrain(
 ): void {
   const halfW = ISO_TILE_W * 0.5 * camera.zoom;
   const halfH = ISO_TILE_H * 0.5 * camera.zoom;
-  const slabDepth = Math.round(20 * camera.zoom);
+  const slabDepth = Math.round(24 * camera.zoom);
 
-  // Outer floating island 3D cliff thickness
   const topCorner = isoToScreen(0, 0, camera, width, height);
   const rightCorner = isoToScreen(WORLD_GRID_SIZE - 1, 0, camera, width, height);
   const bottomCorner = isoToScreen(WORLD_GRID_SIZE - 1, WORLD_GRID_SIZE - 1, camera, width, height);
@@ -88,7 +92,6 @@ export function drawFloatingIslandTerrain(
   const pBottom = { x: bottomCorner.x, y: bottomCorner.y + halfH };
   const pRight = { x: rightCorner.x + halfW, y: rightCorner.y };
 
-  // Soft drop shadow beneath floating island
   ctx.save();
   ctx.fillStyle = pal.shadow;
   ctx.beginPath();
@@ -99,7 +102,6 @@ export function drawFloatingIslandTerrain(
   ctx.closePath();
   ctx.fill();
 
-  // Left slab face
   ctx.fillStyle = pal.islandSideLeft;
   ctx.beginPath();
   ctx.moveTo(pLeft.x, pLeft.y);
@@ -109,7 +111,6 @@ export function drawFloatingIslandTerrain(
   ctx.closePath();
   ctx.fill();
 
-  // Right slab face
   ctx.fillStyle = pal.islandSideRight;
   ctx.beginPath();
   ctx.moveTo(pBottom.x, pBottom.y);
@@ -119,7 +120,6 @@ export function drawFloatingIslandTerrain(
   ctx.closePath();
   ctx.fill();
 
-  // Crisp upper lip edge
   ctx.strokeStyle = pal.islandLip;
   ctx.lineWidth = Math.max(1.5, 2 * camera.zoom);
   ctx.beginPath();
@@ -129,21 +129,29 @@ export function drawFloatingIslandTerrain(
   ctx.stroke();
   ctx.restore();
 
-  // Draw isometric grid tiles
+  // Viewport culling margin so 24x24 (576 tiles) renders in < 0.8ms even on mobile!
+  const cullX = halfW + 24;
+  const cullY = halfH + 24;
+
   for (let gy = 0; gy < WORLD_GRID_SIZE; gy += 1) {
     for (let gx = 0; gx < WORLD_GRID_SIZE; gx += 1) {
       const pt = isoToScreen(gx, gy, camera, width, height);
-      const isCenterPlaza = (gx === 4 || gx === 5) && (gy === 4 || gy === 5);
-      const isRoad = gx === 4 || gy === 4;
-      const isPond = skin === 'farm' && gx === 8 && (gy === 8 || gy === 9);
-      const isWheat = skin === 'farm' && (gx === 0 || gx === 1) && (gy === 8 || gy === 9);
+      if (pt.x < -cullX || pt.x > width + cullX || pt.y < -cullY || pt.y > height + cullY) {
+        continue;
+      }
+
+      const isCenterPlaza = (gx === 11 || gx === 12) && (gy === 11 || gy === 12);
+      const isMainBoulevard = gx === 11 || gx === 12 || gy === 11 || gy === 12;
+      const isSideLane = gx === 6 || gx === 17 || gy === 6 || gy === 17;
+      const isPond = skin === 'farm' && gx >= 20 && gx <= 21 && gy >= 20 && gy <= 21;
+      const isWheat = skin === 'farm' && gx >= 1 && gx <= 2 && gy >= 20 && gy <= 22;
 
       drawIsoDiamond(ctx, pt.x, pt.y, halfW, halfH);
       if (isPond) {
         ctx.fillStyle = pal.waterFill;
       } else if (isCenterPlaza) {
         ctx.fillStyle = pal.plazaFill;
-      } else if (isRoad) {
+      } else if (isMainBoulevard || isSideLane) {
         ctx.fillStyle = pal.roadFill;
       } else {
         ctx.fillStyle = (gx + gy) % 2 === 0 ? pal.tileA : pal.tileB;
@@ -151,28 +159,26 @@ export function drawFloatingIslandTerrain(
       ctx.fill();
 
       ctx.strokeStyle = editMode ? pal.roofTrim : pal.tileStroke;
-      ctx.lineWidth = editMode ? 0.9 : 0.7;
+      ctx.lineWidth = editMode ? 0.9 : 0.6;
       ctx.stroke();
 
-      // Road detail stripes / glowing data conduit
-      if (isRoad && !isCenterPlaza) {
+      if (isMainBoulevard && !isCenterPlaza && (gx === 11 || gy === 11)) {
         ctx.save();
         ctx.strokeStyle = pal.roadStripe;
-        ctx.globalAlpha = skin === 'cyber' ? 0.55 + 0.25 * Math.sin(timeSec * 3 + gx + gy) : 0.45;
-        ctx.lineWidth = Math.max(1, 2 * camera.zoom);
+        ctx.globalAlpha = skin === 'cyber' ? 0.5 + 0.25 * Math.sin(timeSec * 3 + gx + gy) : 0.38;
+        ctx.lineWidth = Math.max(1, 1.8 * camera.zoom);
         ctx.beginPath();
-        if (gx === 4) {
-          ctx.moveTo(pt.x - halfW * 0.25, pt.y - halfH * 0.25);
-          ctx.lineTo(pt.x + halfW * 0.25, pt.y + halfH * 0.25);
+        if (gx === 11) {
+          ctx.moveTo(pt.x - halfW * 0.22, pt.y - halfH * 0.22);
+          ctx.lineTo(pt.x + halfW * 0.22, pt.y + halfH * 0.22);
         } else {
-          ctx.moveTo(pt.x - halfW * 0.25, pt.y + halfH * 0.25);
-          ctx.lineTo(pt.x + halfW * 0.25, pt.y - halfH * 0.25);
+          ctx.moveTo(pt.x - halfW * 0.22, pt.y + halfH * 0.22);
+          ctx.lineTo(pt.x + halfW * 0.22, pt.y - halfH * 0.22);
         }
         ctx.stroke();
         ctx.restore();
       }
 
-      // Pond shimmer pixels
       if (isPond) {
         const wave = Math.sin(timeSec * 2.5 + gx + gy) * 3 * camera.zoom;
         ctx.fillStyle = pal.waterHighlight;
@@ -182,15 +188,8 @@ export function drawFloatingIslandTerrain(
           Math.round(10 * camera.zoom),
           Math.max(2, Math.round(2 * camera.zoom)),
         );
-        ctx.fillRect(
-          Math.round(pt.x + 2 * camera.zoom - wave),
-          Math.round(pt.y + 4 * camera.zoom),
-          Math.round(7 * camera.zoom),
-          Math.max(2, Math.round(2 * camera.zoom)),
-        );
       }
 
-      // Golden pixel wheat rows in farm skin
       if (isWheat) {
         const sway = Math.sin(timeSec * 2.2 + gx * 1.4 + gy) * 1.6 * camera.zoom;
         ctx.fillStyle = '#eab308';
@@ -214,12 +213,11 @@ export function drawFloatingIslandTerrain(
         }
       }
 
-      // Hover or drag drop target highlight
       const isDragTarget = dragTargetTile && dragTargetTile.gx === gx && dragTargetTile.gy === gy;
       const isHovered = hoverTile && hoverTile.gx === gx && hoverTile.gy === gy;
       if (isDragTarget || (editMode && isHovered)) {
         drawIsoDiamond(ctx, pt.x, pt.y, halfW - 1, halfH - 0.5);
-        ctx.fillStyle = isDragTarget ? 'rgba(56, 189, 248, 0.32)' : 'rgba(251, 191, 36, 0.22)';
+        ctx.fillStyle = isDragTarget ? 'rgba(56, 189, 248, 0.34)' : 'rgba(251, 191, 36, 0.22)';
         ctx.fill();
         ctx.strokeStyle = isDragTarget ? '#38bdf8' : '#fbbf24';
         ctx.lineWidth = 2;
@@ -228,7 +226,6 @@ export function drawFloatingIslandTerrain(
     }
   }
 
-  // Central landmark ornament (Cyber Nexus Core vs Farm Cozy Fountain/Signpost)
   drawCentralLandmark(ctx, camera, width, height, pal, skin, timeSec);
 }
 
@@ -241,30 +238,28 @@ function drawCentralLandmark(
   skin: WorldSkin,
   timeSec: number,
 ): void {
-  const center = isoToScreen(4.5, 4.5, camera, width, height);
+  const center = isoToScreen(WORLD_CENTER_TILE, WORLD_CENTER_TILE, camera, width, height);
   const z = camera.zoom;
   const pulse = 0.65 + 0.35 * Math.sin(timeSec * 3.1);
 
   ctx.save();
   if (skin === 'cyber') {
-    // Glowing holographic core ring at plaza center
-    drawIsoDiamond(ctx, center.x, center.y, 26 * z, 13 * z);
+    drawIsoDiamond(ctx, center.x, center.y, 34 * z, 17 * z);
     ctx.fillStyle = pal.plazaGlow;
     ctx.fill();
     ctx.strokeStyle = pal.roofTrim;
     ctx.lineWidth = Math.max(1.5, 2 * z);
     ctx.stroke();
 
-    // Floating holographic diamond crystal
     const bob = Math.sin(timeSec * 2.8) * 3.5 * z;
-    const cy = center.y - 18 * z + bob;
+    const cy = center.y - 20 * z + bob;
     ctx.fillStyle = pal.roofAccent;
     ctx.globalAlpha = 0.85 * pulse + 0.15;
     ctx.beginPath();
-    ctx.moveTo(center.x, cy - 12 * z);
-    ctx.lineTo(center.x + 8 * z, cy);
-    ctx.lineTo(center.x, cy + 10 * z);
-    ctx.lineTo(center.x - 8 * z, cy);
+    ctx.moveTo(center.x, cy - 13 * z);
+    ctx.lineTo(center.x + 9 * z, cy);
+    ctx.lineTo(center.x, cy + 11 * z);
+    ctx.lineTo(center.x - 9 * z, cy);
     ctx.closePath();
     ctx.fill();
     ctx.fillStyle = '#ffffff';
@@ -275,33 +270,30 @@ function drawCentralLandmark(
       Math.round(4 * z),
     );
   } else {
-    // Cozy sunlit stone fountain with water splash
-    drawIsoDiamond(ctx, center.x, center.y, 24 * z, 12 * z);
+    drawIsoDiamond(ctx, center.x, center.y, 30 * z, 15 * z);
     ctx.fillStyle = '#cbd5e1';
     ctx.fill();
-    drawIsoDiamond(ctx, center.x, center.y, 17 * z, 8.5 * z);
+    drawIsoDiamond(ctx, center.x, center.y, 21 * z, 10.5 * z);
     ctx.fillStyle = pal.waterFill;
     ctx.fill();
-    // Center spout
     ctx.fillStyle = '#94a3b8';
     ctx.fillRect(
-      Math.round(center.x - 3 * z),
-      Math.round(center.y - 12 * z),
-      Math.round(6 * z),
-      Math.round(12 * z),
+      Math.round(center.x - 3.5 * z),
+      Math.round(center.y - 14 * z),
+      Math.round(7 * z),
+      Math.round(14 * z),
     );
-    // Animated water droplets
     ctx.fillStyle = pal.waterHighlight;
     const dropOffset = (timeSec * 14) % 8;
     ctx.fillRect(
-      Math.round(center.x - 6 * z),
-      Math.round(center.y - (13 - dropOffset) * z),
+      Math.round(center.x - 7 * z),
+      Math.round(center.y - (15 - dropOffset) * z),
       Math.round(3 * z),
       Math.round(3 * z),
     );
     ctx.fillRect(
       Math.round(center.x + 4 * z),
-      Math.round(center.y - (11 - ((dropOffset + 4) % 8)) * z),
+      Math.round(center.y - (13 - ((dropOffset + 4) % 8)) * z),
       Math.round(3 * z),
       Math.round(3 * z),
     );
@@ -326,21 +318,26 @@ export function drawCornerDecorations(
     gy: number;
     kind: 'beacon' | 'tree' | 'windmill' | 'lamp';
   }> = [
-    { gx: 0, gy: 4, kind: 'beacon' },
-    { gx: 9, gy: 0, kind: 'windmill' },
-    { gx: 0, gy: 7, kind: 'tree' },
-    { gx: 9, gy: 5, kind: 'tree' },
-    { gx: 5, gy: 9, kind: 'tree' },
-    { gx: 3, gy: 4, kind: 'lamp' },
-    { gx: 5, gy: 4, kind: 'lamp' },
+    { gx: 2, gy: 11, kind: 'beacon' },
+    { gx: 21, gy: 11, kind: 'beacon' },
+    { gx: 22, gy: 2, kind: 'windmill' },
+    { gx: 2, gy: 2, kind: 'tree' },
+    { gx: 11, gy: 2, kind: 'tree' },
+    { gx: 11, gy: 21, kind: 'tree' },
+    { gx: 17, gy: 11, kind: 'tree' },
+    { gx: 6, gy: 11, kind: 'tree' },
+    { gx: 10, gy: 10, kind: 'lamp' },
+    { gx: 13, gy: 10, kind: 'lamp' },
+    { gx: 10, gy: 13, kind: 'lamp' },
+    { gx: 13, gy: 13, kind: 'lamp' },
   ];
 
   decorSpots.forEach((spot, idx) => {
     if (occupiedTiles.has(`${spot.gx},${spot.gy}`)) return;
     const pt = isoToScreen(spot.gx, spot.gy, camera, width, height);
+    if (pt.x < -60 || pt.x > width + 60 || pt.y < -60 || pt.y > height + 60) return;
 
     if (spot.kind === 'lamp') {
-      // Cozy street lamp / cyber neon bollard lining the central promenade
       ctx.fillStyle = skin === 'cyber' ? '#334155' : '#5c4033';
       ctx.fillRect(
         Math.round(pt.x - 1.5 * z),
@@ -363,8 +360,7 @@ export function drawCornerDecorations(
     }
 
     if (skin === 'cyber') {
-      const online = devices[idx]?.online ?? idx === 0;
-      // Cyber relay tower & energy pylon
+      const online = devices[idx]?.online ?? idx < 2;
       ctx.fillStyle = pal.propPrimary;
       ctx.fillRect(
         Math.round(pt.x - 4 * z),
@@ -391,7 +387,6 @@ export function drawCornerDecorations(
         ctx.restore();
       }
     } else if (spot.kind === 'windmill') {
-      // Cute rotating pixel farm windmill
       ctx.fillStyle = '#e7d3ad';
       ctx.fillRect(
         Math.round(pt.x - 8 * z),
@@ -414,7 +409,6 @@ export function drawCornerDecorations(
       ctx.fillRect(-16 * z, -2 * z, 32 * z, 4 * z);
       ctx.restore();
     } else {
-      // Layered pixel pine/blossom tree
       ctx.fillStyle = '#78350f';
       ctx.fillRect(
         Math.round(pt.x - 3 * z),

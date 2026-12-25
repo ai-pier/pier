@@ -12,33 +12,42 @@ import {
   type WorldWorkerState,
 } from './model.ts';
 
-/** Curated isometric lots leaving a central crossroad promenade at x=4 / y=4. */
+/**
+ * Spacious 24x24 isometric city lots with >= 3-tile spacing between every building
+ * and a wide central boulevard at x=11..12 / y=11..12 so buildings, workers, and labels never crowd.
+ */
 const GOLDEN_BUILDING_SLOTS: ReadonlyArray<readonly [number, number]> = [
-  [2, 2],
-  [6, 2],
-  [2, 6],
-  [6, 6],
-  [1, 3],
-  [7, 3],
-  [3, 1],
-  [5, 1],
-  [1, 5],
-  [7, 5],
-  [3, 7],
-  [5, 7],
-  [1, 1],
-  [7, 1],
-  [1, 7],
-  [7, 7],
-  [0, 2],
-  [8, 2],
-  [0, 6],
-  [8, 6],
-  [2, 0],
-  [6, 0],
-  [2, 8],
-  [6, 8],
+  // Inner core ring (4 flagship lots framing the central plaza)
+  [8, 8],
+  [15, 8],
+  [8, 15],
+  [15, 15],
+  // Mid-ring avenues (8 spacious lots)
+  [4, 8],
+  [19, 8],
+  [8, 4],
+  [15, 4],
+  [4, 15],
+  [19, 15],
+  [8, 19],
+  [15, 19],
+  // Outer garden districts (12 spacious lots)
+  [4, 4],
+  [19, 4],
+  [4, 19],
+  [19, 19],
+  [1, 9],
+  [22, 9],
+  [1, 14],
+  [22, 14],
+  [9, 1],
+  [14, 1],
+  [9, 22],
+  [14, 22],
 ];
+
+const ACTIVE_COOLDOWN_MAX_AHEAD_MS = 24 * 3600_000;
+const RECENT_FAILURE_WINDOW_MS = 2 * 3600_000;
 
 function deriveWorkspaceTitle(cwd: string): string {
   const trimmed = cwd.replace(/[\\/]+$/, '');
@@ -46,16 +55,30 @@ function deriveWorkspaceTitle(cwd: string): string {
   return basename(trimmed) || trimmed;
 }
 
-export function isQuotaOrRateFailure(session: Session): boolean {
-  const kind = session.lastFailure?.kind;
-  return kind === 'quota_exhausted' || kind === 'rate_limited';
+export function isActiveQuotaCooldown(session: Session, nowMs: number): boolean {
+  const failure = session.lastFailure;
+  if (!failure) return false;
+  if (failure.kind !== 'quota_exhausted' && failure.kind !== 'rate_limited') return false;
+  if (failure.resetsAt) {
+    const resetMs = Date.parse(failure.resetsAt);
+    if (Number.isFinite(resetMs)) {
+      const remaining = resetMs - nowMs;
+      return remaining > 0 && remaining <= ACTIVE_COOLDOWN_MAX_AHEAD_MS;
+    }
+  }
+  const observed = Date.parse(failure.observedAt ?? session.updatedAt);
+  return Number.isFinite(observed) && nowMs - observed <= RECENT_FAILURE_WINDOW_MS;
 }
 
-function classifyWorkerState(session: Session, hasAttention: boolean): WorldWorkerState {
+function classifyWorkerState(
+  session: Session,
+  hasAttention: boolean,
+  cooldown: boolean,
+): WorldWorkerState {
   if (session.activity.state === 'waiting-approval' || session.activity.state === 'waiting-input') {
     return 'approval';
   }
-  if (session.activity.state === 'failed' && isQuotaOrRateFailure(session)) {
+  if (session.activity.state === 'failed' && cooldown) {
     return 'cooldown';
   }
   if (session.activity.state === 'failed') return 'failed';
@@ -142,12 +165,12 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
     const workers: WorldWorker[] = group.sessions.map((session) => {
       const topo = input.topology.get(session.id);
       const sessionAttentions = attentionBySession.get(session.id) ?? [];
-      const cooldown = isQuotaOrRateFailure(session);
+      const cooldown = isActiveQuotaCooldown(session, input.nowMs);
       const hasAttention =
         (!cooldown && sessionAttentions.length > 0) ||
         session.activity.state === 'waiting-approval' ||
         session.activity.state === 'waiting-input';
-      const state = classifyWorkerState(session, hasAttention);
+      const state = classifyWorkerState(session, hasAttention, cooldown);
       const role: WorldWorker['role'] =
         topo?.role === 'lead'
           ? 'lead'
@@ -240,7 +263,7 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
     selected[WORLD_MAX_BUILDINGS - 1] = {
       id: 'overflow:hub',
       groupKey: 'overflow:hub',
-      title: `+${overflow.length} Logistics Hub`,
+      title: `+${overflow.length} 归档枢纽`,
       kind: 'overflow',
       level: computeBuildingLevel(overflowSessions, overflowActive),
       gridX: 0,
@@ -284,7 +307,13 @@ function assignBuildingGridSlots(
   const occupied = new Set<string>();
   for (const building of buildings) {
     const custom = layoutMap.get(building.groupKey);
-    if (custom) {
+    if (
+      custom &&
+      custom.gridX >= 0 &&
+      custom.gridX < WORLD_GRID_SIZE &&
+      custom.gridY >= 0 &&
+      custom.gridY < WORLD_GRID_SIZE
+    ) {
       const key = `${custom.gridX},${custom.gridY}`;
       if (!occupied.has(key)) {
         building.gridX = custom.gridX;
@@ -297,16 +326,17 @@ function assignBuildingGridSlots(
     building.customPlaced = false;
   }
 
-  const pickNextFreeSlot = (): readonly [number, number] => {
-    for (const slot of GOLDEN_BUILDING_SLOTS) {
+  const pickNextFreeSlot = (preferOuter: boolean): readonly [number, number] => {
+    const slots = preferOuter ? [...GOLDEN_BUILDING_SLOTS].reverse() : GOLDEN_BUILDING_SLOTS;
+    for (const slot of slots) {
       const key = `${slot[0]},${slot[1]}`;
       if (!occupied.has(key)) {
         occupied.add(key);
         return slot;
       }
     }
-    for (let y = 0; y < WORLD_GRID_SIZE; y += 1) {
-      for (let x = 0; x < WORLD_GRID_SIZE; x += 1) {
+    for (let y = 1; y < WORLD_GRID_SIZE - 1; y += 3) {
+      for (let x = 1; x < WORLD_GRID_SIZE - 1; x += 3) {
         const key = `${x},${y}`;
         if (!occupied.has(key)) {
           occupied.add(key);
@@ -319,7 +349,7 @@ function assignBuildingGridSlots(
 
   for (const building of buildings) {
     if (building.customPlaced) continue;
-    const [gx, gy] = pickNextFreeSlot();
+    const [gx, gy] = pickNextFreeSlot(building.kind === 'overflow');
     building.gridX = gx;
     building.gridY = gy;
   }

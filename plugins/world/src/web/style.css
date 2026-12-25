@@ -1,4 +1,5 @@
 @import './drawer-modal.css';
+@import './session-quota.css';
 
 /* ==========================================================================
    @ai-pier/plugin-world — Gamified 2.5D Pixel World Styles
@@ -198,6 +199,66 @@
   background: var(--pw-cooldown-bg);
   border-color: var(--pw-cooldown);
   color: var(--pw-cooldown);
+}
+
+.pw-stat-quota {
+  cursor: pointer;
+}
+
+.pw-stat-quota[data-active='true'] {
+  background: var(--pw-accent-soft);
+  border-color: var(--pw-accent);
+  color: var(--pw-accent-ink);
+}
+
+.pw-stat-quota[data-tone='danger'] {
+  background: var(--tone-danger-bg);
+  border-color: var(--tone-danger-border);
+  color: var(--tone-danger);
+}
+
+.pw-stat-quota[data-tone='cooldown'] {
+  background: var(--pw-cooldown-bg);
+  border-color: var(--pw-cooldown);
+  color: var(--pw-cooldown);
+}
+
+.pw-menu-wrap {
+  position: relative;
+}
+
+.pw-popover-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 172px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 20;
+}
+
+.pw-menu-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pw-menu-item:hover {
+  background: var(--bg-hover);
 }
 
 .pw-dot {
@@ -468,52 +529,41 @@
 
 @media (max-width: 720px) {
   .pw-hud {
-    padding: 6px 8px;
-    gap: 6px;
+    padding: 5px 8px;
+    gap: 5px;
   }
 
   .pw-hud-left,
   .pw-hud-right {
     width: 100%;
     justify-content: space-between;
-    gap: 6px;
-  }
-
-  .pw-stat-strip {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    max-width: 100%;
-    scrollbar-width: none;
-  }
-
-  .pw-stat-strip::-webkit-scrollbar {
-    display: none;
-  }
-
-  .pw-toolbar-actions {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    max-width: 100%;
-    scrollbar-width: none;
-  }
-
-  .pw-toolbar-actions::-webkit-scrollbar {
-    display: none;
+    gap: 5px;
   }
 
   .pw-xp-track {
-    width: 104px;
+    width: 82px;
   }
 
   .pw-stage-footer {
     left: 8px;
     right: 8px;
     bottom: 8px;
-    flex-direction: column;
-    align-items: stretch;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .pw-ticker {
+    flex: 1 1 auto;
+    padding: 4px 8px;
   }
 
   .pw-stage-controls {
-    justify-content: space-between;
+    flex-shrink: 0;
+    padding: 3px 6px;
+    gap: 4px;
+  }
+
+  .pw-perf-chip {
+    display: none;
   }
 }

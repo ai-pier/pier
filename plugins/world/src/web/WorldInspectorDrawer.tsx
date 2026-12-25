@@ -7,9 +7,8 @@ interface WorldInspectorDrawerProps {
   highlightedSessionId: string | null;
   skin: WorldSkin;
   isEn: boolean;
-  isDemo: boolean;
   onClose(): void;
-  onSelectSession(sessionId: string): void;
+  onInspectWorker(worker: WorldWorker): void;
 }
 
 export function WorldInspectorDrawer({
@@ -17,9 +16,8 @@ export function WorldInspectorDrawer({
   highlightedSessionId,
   skin,
   isEn,
-  isDemo,
   onClose,
-  onSelectSession,
+  onInspectWorker,
 }: WorldInspectorDrawerProps) {
   const copy = getSkinCopy(skin, isEn);
   const nowMs = Date.now();
@@ -147,26 +145,20 @@ export function WorldInspectorDrawer({
                         ({building.gridX}, {building.gridY})
                       </span>
                     )}
-                    {isDemo ? (
-                      <span className="pw-demo-lock">
-                        {isEn ? 'Sandbox preview' : '演练预览角色'}
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="pw-jump-btn"
-                        data-testid={`world-open-session-${worker.sessionId}`}
-                        onClick={() => onSelectSession(worker.sessionId)}
-                      >
-                        {worker.state === 'approval'
-                          ? isEn
-                            ? 'Resolve Now →'
-                            : '前往拍板 →'
-                          : isEn
-                            ? 'Open Session →'
-                            : '直达会话 →'}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="pw-jump-btn"
+                      data-testid={`world-open-session-${worker.sessionId}`}
+                      onClick={() => onInspectWorker(worker)}
+                    >
+                      {worker.state === 'approval'
+                        ? isEn
+                          ? 'Approve In-World'
+                          : '就地拍板'
+                        : isEn
+                          ? 'Chat In-World'
+                          : '对话 / 指挥'}
+                    </button>
                   </div>
                 </li>
               );

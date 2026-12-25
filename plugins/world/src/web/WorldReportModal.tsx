@@ -8,7 +8,6 @@ interface WorldReportModalProps {
   skin: WorldSkin;
   theme: 'light' | 'dark';
   isEn: boolean;
-  isDemo: boolean;
   sourceCanvas: HTMLCanvasElement | null;
   onClose(): void;
 }
@@ -18,7 +17,6 @@ export function WorldReportModal({
   skin,
   theme,
   isEn,
-  isDemo,
   sourceCanvas,
   onClose,
 }: WorldReportModalProps) {
@@ -32,11 +30,10 @@ export function WorldReportModal({
       skin,
       theme,
       isEn,
-      isDemo,
       sourceCanvas,
     });
     setPosterUrl(url);
-  }, [snapshot, skin, theme, isEn, isDemo, sourceCanvas]);
+  }, [snapshot, skin, theme, isEn, sourceCanvas]);
 
   const unlockedCount = snapshot.achievements.filter((a) => a.unlocked).length;
 

@@ -5,6 +5,7 @@ import {
   defaultCameraForViewport,
   isInsideGrid,
   isoToScreen,
+  overviewCameraForViewport,
   screenToIso,
   type GridCoord,
   type IsoCamera,
@@ -80,7 +81,10 @@ export class WorldCanvasController {
   private hoverBuildingId: string | null = null;
   private hoverTile: GridCoord | null = null;
 
-  private pointerDown = false;
+  private activePointers = new Map<number, { x: number; y: number }>();
+  private pinchStartDist = 0;
+  private pinchStartZoom = 1;
+  private primaryPointerId: number | null = null;
   private pointerMoved = false;
   private pointerStartX = 0;
   private pointerStartY = 0;
@@ -106,6 +110,7 @@ export class WorldCanvasController {
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerUp);
     this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
     this.canvas.addEventListener('dblclick', this.onDoubleClick);
     if (typeof ResizeObserver !== 'undefined' && this.canvas.parentElement) {
@@ -120,6 +125,7 @@ export class WorldCanvasController {
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerUp);
     this.canvas.removeEventListener('wheel', this.onWheel);
     this.canvas.removeEventListener('dblclick', this.onDoubleClick);
     this.resizeObserver?.disconnect();
@@ -178,17 +184,18 @@ export class WorldCanvasController {
   focusBuilding(buildingId: string): void {
     const target = this.snapshot?.buildings.find((b) => b.id === buildingId);
     if (!target) return;
+    const nextZoom = Math.max(this.camera.zoom, 0.96);
     const screen = isoToScreen(
       target.gridX,
       target.gridY,
-      { offsetX: 0, offsetY: 0, zoom: this.camera.zoom },
+      { offsetX: 0, offsetY: 0, zoom: nextZoom },
       this.width,
       this.height,
     );
     this.camera = {
-      ...this.camera,
+      zoom: nextZoom,
       offsetX: Math.round(this.width * 0.5 - screen.x),
-      offsetY: Math.round(this.height * 0.52 - screen.y),
+      offsetY: Math.round(this.height * 0.48 - screen.y),
     };
     this.renderSingleFrame();
     this.syncLoopState();
@@ -202,6 +209,12 @@ export class WorldCanvasController {
 
   resetCamera(): void {
     this.camera = defaultCameraForViewport(this.width, this.height);
+    this.renderSingleFrame();
+    this.syncLoopState();
+  }
+
+  fitOverview(): void {
+    this.camera = overviewCameraForViewport(this.width, this.height);
     this.renderSingleFrame();
     this.syncLoopState();
   }
@@ -276,7 +289,7 @@ export class WorldCanvasController {
     if (!parent) return;
     const rect = parent.getBoundingClientRect();
     const w = Math.max(280, Math.floor(rect.width));
-    const h = Math.max(260, Math.floor(rect.height));
+    const h = Math.max(240, Math.floor(rect.height));
     const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
     if (w === this.width && h === this.height && nextDpr === this.dpr && this.cameraInitialized) {
       return;
@@ -384,8 +397,24 @@ export class WorldCanvasController {
     const sorted = [...buildings].sort((a, b) => a.gridX + a.gridY - (b.gridX + b.gridY));
     const nextBuildingHits: RenderedBuildingHitBox[] = [];
     const nextWorkerHits: RenderedWorkerHitBox[] = [];
+    const cullPad = 140 * this.camera.zoom;
 
     for (const building of sorted) {
+      const approx = isoToScreen(
+        building.gridX,
+        building.gridY,
+        this.camera,
+        this.width,
+        this.height,
+      );
+      if (
+        approx.x < -cullPad ||
+        approx.x > this.width + cullPad ||
+        approx.y < -cullPad ||
+        approx.y > this.height + cullPad
+      ) {
+        continue;
+      }
       const rendered = drawBuilding(
         ctx,
         building,
@@ -422,10 +451,29 @@ export class WorldCanvasController {
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   }
 
+  private pointerDistance(): number {
+    const pts = [...this.activePointers.values()];
+    if (pts.length < 2) return 0;
+    const dx = pts[0]!.x - pts[1]!.x;
+    const dy = pts[0]!.y - pts[1]!.y;
+    return Math.hypot(dx, dy);
+  }
+
   private readonly onPointerDown = (event: PointerEvent): void => {
-    if (event.button !== 0) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
     const pt = this.canvasPoint(event);
-    this.pointerDown = true;
+    this.activePointers.set(event.pointerId, pt);
+
+    if (this.activePointers.size === 2) {
+      this.pinchStartDist = Math.max(10, this.pointerDistance());
+      this.pinchStartZoom = this.camera.zoom;
+      this.draggingBuilding = null;
+      this.dragTargetTile = null;
+      this.pointerMoved = true;
+      return;
+    }
+
+    this.primaryPointerId = event.pointerId;
     this.pointerMoved = false;
     this.pointerStartX = pt.x;
     this.pointerStartY = pt.y;
@@ -444,7 +492,21 @@ export class WorldCanvasController {
 
   private readonly onPointerMove = (event: PointerEvent): void => {
     const pt = this.canvasPoint(event);
-    if (!this.pointerDown) {
+    if (this.activePointers.has(event.pointerId)) {
+      this.activePointers.set(event.pointerId, pt);
+    }
+
+    if (this.activePointers.size >= 2 && this.pinchStartDist > 0) {
+      const dist = this.pointerDistance();
+      const nextZoom = clampZoom(this.pinchStartZoom * (dist / this.pinchStartDist));
+      if (Math.abs(nextZoom - this.camera.zoom) > 0.01) {
+        this.camera = { ...this.camera, zoom: nextZoom };
+        this.renderSingleFrame();
+      }
+      return;
+    }
+
+    if (this.primaryPointerId === null) {
       const hitB = hitTestBuilding(this.buildingHits, pt.x, pt.y);
       const tile = screenToIso(pt.x, pt.y, this.camera, this.width, this.height);
       const nextTile = isInsideGrid(tile) ? tile : null;
@@ -461,9 +523,11 @@ export class WorldCanvasController {
       return;
     }
 
+    if (event.pointerId !== this.primaryPointerId) return;
+
     const dx = pt.x - this.pointerStartX;
     const dy = pt.y - this.pointerStartY;
-    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) this.pointerMoved = true;
+    if (Math.abs(dx) > 5 || Math.abs(dy) > 5) this.pointerMoved = true;
 
     if (this.draggingBuilding) {
       this.dragTargetTile = clampGrid(
@@ -485,13 +549,16 @@ export class WorldCanvasController {
   };
 
   private readonly onPointerUp = (event: PointerEvent): void => {
-    if (!this.pointerDown) return;
+    this.activePointers.delete(event.pointerId);
+    if (this.activePointers.size < 2) this.pinchStartDist = 0;
+
+    if (event.pointerId !== this.primaryPointerId) return;
     const pt = this.canvasPoint(event);
     const wasMoved = this.pointerMoved;
     const dragged = this.draggingBuilding;
     const targetTile = this.dragTargetTile;
 
-    this.pointerDown = false;
+    this.primaryPointerId = null;
     this.pointerMoved = false;
     this.draggingBuilding = null;
     this.dragTargetTile = null;

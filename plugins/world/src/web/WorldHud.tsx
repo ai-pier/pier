@@ -1,0 +1,211 @@
+import type { WorldLevelInfo, WorldSkin, WorldSnapshot } from '../model.ts';
+
+export type WorldScope = 'active' | 'all';
+
+interface WorldHudProps {
+  levelInfo?: WorldLevelInfo;
+  totals?: WorldSnapshot['totals'];
+  activeSkin: WorldSkin;
+  isEn: boolean;
+  scope: WorldScope;
+  visibleBuildingCount: number;
+  totalBuildingCount: number;
+  minQuotaPct: number | null;
+  quotaOpen: boolean;
+  menuOpen: boolean;
+  editMode: boolean;
+  powerSave: boolean;
+  onToggleSkin(skin: WorldSkin): void;
+  onJumpAttention(): void;
+  onToggleQuota(): void;
+  onToggleScope(): void;
+  onToggleMenu(): void;
+  onOpenReport(): void;
+  onToggleEdit(): void;
+  onTogglePowerSave(): void;
+  onRefresh(): void;
+}
+
+export function WorldHud({
+  levelInfo,
+  totals,
+  activeSkin,
+  isEn,
+  scope,
+  visibleBuildingCount,
+  totalBuildingCount,
+  minQuotaPct,
+  quotaOpen,
+  menuOpen,
+  editMode,
+  powerSave,
+  onToggleSkin,
+  onJumpAttention,
+  onToggleQuota,
+  onToggleScope,
+  onToggleMenu,
+  onOpenReport,
+  onToggleEdit,
+  onTogglePowerSave,
+  onRefresh,
+}: WorldHudProps) {
+  return (
+    <header className="pw-hud" data-testid="world-hud">
+      <div className="pw-hud-left">
+        <span className="pw-lv-badge" data-testid="world-level-badge">
+          Lv.{levelInfo?.level ?? 1}
+        </span>
+        <div
+          className="pw-xp-track"
+          title={`XP ${levelInfo?.currentLevelXp ?? 0}/${levelInfo?.nextLevelXp ?? 120}`}
+        >
+          <div
+            className="pw-xp-fill"
+            style={{ width: `${Math.round((levelInfo?.progress ?? 0) * 100)}%` }}
+          />
+          <span className="pw-xp-text">
+            {levelInfo?.currentLevelXp ?? 0}/{levelInfo?.nextLevelXp ?? 120}
+          </span>
+        </div>
+
+        <div
+          className="pw-skin-switch"
+          role="group"
+          aria-label={isEn ? 'World skin' : '切换世界皮肤'}
+        >
+          <button
+            type="button"
+            className="pw-skin-btn"
+            data-testid="world-skin-cyber"
+            data-active={activeSkin === 'cyber' ? 'true' : undefined}
+            onClick={() => onToggleSkin('cyber')}
+          >
+            {isEn ? 'Cyber' : '赛博'}
+          </button>
+          <button
+            type="button"
+            className="pw-skin-btn"
+            data-testid="world-skin-farm"
+            data-active={activeSkin === 'farm' ? 'true' : undefined}
+            onClick={() => onToggleSkin('farm')}
+          >
+            {isEn ? 'Cafe' : '田园'}
+          </button>
+        </div>
+      </div>
+
+      <div className="pw-hud-right">
+        <div className="pw-stat-strip">
+          <span className="pw-stat-chip" title={isEn ? 'Active workers' : '运行中角色'}>
+            <span className="pw-dot pw-dot-active" />
+            <strong>{totals?.activeWorkers ?? 0}</strong>
+          </span>
+
+          {(totals?.attentionCount ?? 0) > 0 ? (
+            <button
+              type="button"
+              className="pw-stat-chip pw-stat-alert"
+              data-testid="world-attention-jump"
+              onClick={onJumpAttention}
+            >
+              <span className="pw-dot pw-dot-warn" />
+              <strong>! {totals?.attentionCount}</strong>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            className="pw-stat-chip pw-stat-quota"
+            data-testid="world-quota-toggle"
+            data-active={quotaOpen ? 'true' : undefined}
+            data-tone={
+              minQuotaPct !== null && minQuotaPct <= 20
+                ? 'danger'
+                : (totals?.cooldownReactors ?? 0) > 0
+                  ? 'cooldown'
+                  : undefined
+            }
+            onClick={onToggleQuota}
+          >
+            <span>⚡</span>
+            <span>{isEn ? 'Quota' : '额度'}</span>
+            {minQuotaPct !== null ? <strong>{minQuotaPct}%</strong> : null}
+          </button>
+
+          <button
+            type="button"
+            className="pw-tool-btn"
+            data-testid="world-scope-toggle"
+            data-active={scope === 'active' ? 'true' : undefined}
+            onClick={onToggleScope}
+            title={isEn ? 'Toggle active focus vs all buildings' : '切换活跃聚焦 / 全部工坊'}
+          >
+            {scope === 'active'
+              ? isEn
+                ? `Active (${visibleBuildingCount})`
+                : `活跃 (${visibleBuildingCount})`
+              : isEn
+                ? `All (${totalBuildingCount})`
+                : `全部 (${totalBuildingCount})`}
+          </button>
+
+          <div className="pw-menu-wrap">
+            <button
+              type="button"
+              className="pw-tool-btn"
+              data-testid="world-more-menu"
+              data-active={menuOpen || editMode ? 'true' : undefined}
+              onClick={onToggleMenu}
+              aria-label={isEn ? 'World tools' : '更多工具'}
+            >
+              ⋯
+            </button>
+            {menuOpen ? (
+              <div className="pw-popover-menu" data-testid="world-tools-popover">
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-open-report"
+                  onClick={onOpenReport}
+                >
+                  {isEn ? 'Daily Poster & Badges' : '今日战报 & 成就'}
+                </button>
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-toggle-edit"
+                  onClick={onToggleEdit}
+                >
+                  {editMode
+                    ? isEn
+                      ? '✓ Finish Layout Edit'
+                      : '✓ 完成建筑摆放'
+                    : isEn
+                      ? 'Arrange Buildings'
+                      : '拖拽摆放建筑'}
+                </button>
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-toggle-eco"
+                  onClick={onTogglePowerSave}
+                >
+                  {powerSave
+                    ? isEn
+                      ? '✓ Eco Mode (15fps)'
+                      : '✓ 省电模式 (15fps)'
+                    : isEn
+                      ? 'Eco Mode (15fps)'
+                      : '开启省电模式 (15fps)'}
+                </button>
+                <button type="button" className="pw-menu-item" onClick={onRefresh}>
+                  {isEn ? 'Refresh World' : '立即刷新数据'}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </header>
+  );
+}

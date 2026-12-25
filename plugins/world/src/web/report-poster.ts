@@ -6,7 +6,6 @@ export interface RenderPosterOptions {
   skin: WorldSkin;
   theme: 'light' | 'dark';
   isEn: boolean;
-  isDemo: boolean;
   sourceCanvas: HTMLCanvasElement | null;
 }
 
@@ -64,7 +63,7 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
 
   ctx.fillStyle = pal.roofAccent;
   ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
-  const subtitle = `${copy.reportSubtitle}  ·  ${snapshot.today.dayKey}${opts.isDemo ? '  [SANDBOX]' : ''}`;
+  const subtitle = `${copy.reportSubtitle}  ·  ${snapshot.today.dayKey}`;
   ctx.fillText(subtitle, 78, 94);
 
   // Right level pill

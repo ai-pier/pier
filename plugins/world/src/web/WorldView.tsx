@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PierSidePaneClient } from '@ai-pier/core/plugin';
 import { WorldClient } from '../client.ts';
-import type { WorldBuilding, WorldSkin, WorldSnapshot } from '../model.ts';
-import { buildDemoSnapshot } from './demo-world.ts';
+import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
 import { getSkinCopy } from './themes.ts';
 import { WorldCanvasController, type WorldEngineTelemetry } from './world-canvas.ts';
+import { WorldHud, type WorldScope } from './WorldHud.tsx';
 import { WorldInspectorDrawer } from './WorldInspectorDrawer.tsx';
+import {
+  WorldQuotaPanel,
+  fetchOptionalQuotaCards,
+  type QuotaChannelCard,
+} from './WorldQuotaPanel.tsx';
 import { WorldReportModal } from './WorldReportModal.tsx';
+import { WorldSessionOverlay } from './WorldSessionOverlay.tsx';
 
 export interface WorldViewProps {
   client: PierSidePaneClient;
@@ -39,16 +45,23 @@ export function WorldView({
   const isEn = locale === 'en';
   const api = useMemo(() => new WorldClient(client), [client]);
 
-  const [realSnapshot, setRealSnapshot] = useState<WorldSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<WorldSnapshot | null>(null);
+  const [quotaCards, setQuotaCards] = useState<QuotaChannelCard[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [skinOverride, setSkinOverride] = useState<WorldSkin | null>(null);
   const [powerSaveOverride, setPowerSaveOverride] = useState<boolean | null>(null);
+  const [scope, setScope] = useState<WorldScope>('active');
   const [editMode, setEditMode] = useState(false);
-  const [demoMode, setDemoMode] = useState(false);
-  const [selectedBuildingId, setSelectedBuildingId] = useState<string | null>(null);
-  const [highlightedSessionId, setHighlightedSessionId] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [quotaOpen, setQuotaOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
+
+  const [selectedBuildingId, setSelectedBuildingId] = useState<string | null>(null);
+  const [activeSessionRef, setActiveSessionRef] = useState<{
+    buildingId: string;
+    sessionId: string;
+  } | null>(null);
   const [telemetry, setTelemetry] = useState<WorldEngineTelemetry>(INITIAL_TELEMETRY);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -56,14 +69,21 @@ export function WorldView({
   const fetchTimerRef = useRef<number | null>(null);
   const inFlightRef = useRef(false);
 
-  const activeSkin: WorldSkin = skinOverride ?? realSnapshot?.profile.skin ?? 'cyber';
-  const powerSave: boolean = powerSaveOverride ?? realSnapshot?.profile.powerSave ?? false;
-  const showFloatingText: boolean = realSnapshot?.profile.showFloatingText ?? true;
+  const activeSkin: WorldSkin = skinOverride ?? snapshot?.profile.skin ?? 'cyber';
+  const powerSave: boolean = powerSaveOverride ?? snapshot?.profile.powerSave ?? false;
+  const showFloatingText: boolean = snapshot?.profile.showFloatingText ?? true;
 
   const displaySnapshot = useMemo<WorldSnapshot | null>(() => {
-    if (demoMode) return buildDemoSnapshot(realSnapshot, activeSkin);
-    return realSnapshot;
-  }, [demoMode, realSnapshot, activeSkin]);
+    if (!snapshot) return null;
+    if (scope === 'all') return snapshot;
+    const lively = snapshot.buildings.filter(
+      (b) =>
+        b.kind !== 'overflow' &&
+        (b.activeCount > 0 || b.attentionCount > 0 || b.queuedCount > 0 || b.cooldownCount > 0),
+    );
+    const chosen = lively.length > 0 ? lively : snapshot.buildings.slice(0, 6);
+    return { ...snapshot, buildings: chosen };
+  }, [snapshot, scope]);
 
   const copy = useMemo(() => getSkinCopy(activeSkin, isEn), [activeSkin, isEn]);
 
@@ -75,7 +95,7 @@ export function WorldView({
     inFlightRef.current = true;
     try {
       const snap = await api.getSnapshot();
-      setRealSnapshot(snap);
+      setSnapshot(snap);
       setSkinOverride(null);
       setPowerSaveOverride(null);
       setError(null);
@@ -87,7 +107,17 @@ export function WorldView({
     }
   }, [api, isActive]);
 
-  // Event-driven debounced refresh ONLY while view is active & tab is visible (0 background polling).
+  useEffect(() => {
+    if (!isActive) return;
+    let cancelled = false;
+    void fetchOptionalQuotaCards(client).then((cards) => {
+      if (!cancelled) setQuotaCards(cards);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, isActive]);
+
   useEffect(() => {
     if (!isActive) {
       if (fetchTimerRef.current !== null) {
@@ -96,7 +126,7 @@ export function WorldView({
       }
       return;
     }
-    if (realSnapshot === null) {
+    if (snapshot === null) {
       void fetchSnapshot();
       return;
     }
@@ -113,7 +143,6 @@ export function WorldView({
     };
   }, [isActive, syncToken, fetchSnapshot]);
 
-  // Refresh once when returning from background tab while view is active.
   useEffect(() => {
     if (!isActive) return;
     const onVisible = () => {
@@ -125,8 +154,7 @@ export function WorldView({
 
   const handleMoveBuilding = useCallback(
     async (building: WorldBuilding, gridX: number, gridY: number) => {
-      if (demoMode) return;
-      setRealSnapshot((prev) => {
+      setSnapshot((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
@@ -141,21 +169,24 @@ export function WorldView({
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [api, demoMode],
+    [api],
   );
 
-  // Mount Canvas 2D engine once
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctrl = new WorldCanvasController(canvas, {
       onSelectBuilding(building) {
+        setQuotaOpen(false);
+        setMenuOpen(false);
+        setActiveSessionRef(null);
         setSelectedBuildingId(building?.id ?? null);
-        setHighlightedSessionId(null);
       },
       onSelectWorker(building, worker) {
+        setQuotaOpen(false);
+        setMenuOpen(false);
         setSelectedBuildingId(building.id);
-        setHighlightedSessionId(worker.sessionId);
+        setActiveSessionRef({ buildingId: building.id, sessionId: worker.sessionId });
       },
       onMoveBuilding(building, gx, gy) {
         void handleMoveBuilding(building, gx, gy);
@@ -171,7 +202,6 @@ export function WorldView({
     };
   }, [handleMoveBuilding]);
 
-  // Push latest snapshot & active visibility gate into Canvas 2D controller
   useEffect(() => {
     controllerRef.current?.setState({
       snapshot: displaySnapshot,
@@ -181,7 +211,7 @@ export function WorldView({
       isViewActive: isActive,
       powerSave,
       showFloatingText,
-      editMode: editMode && !demoMode,
+      editMode,
       selectedBuildingId,
     });
   }, [
@@ -193,7 +223,6 @@ export function WorldView({
     powerSave,
     showFloatingText,
     editMode,
-    demoMode,
     selectedBuildingId,
   ]);
 
@@ -202,7 +231,7 @@ export function WorldView({
     setSkinOverride(nextSkin);
     try {
       const profile = await api.updatePreferences({ skin: nextSkin });
-      setRealSnapshot((prev) => (prev ? { ...prev, profile } : prev));
+      setSnapshot((prev) => (prev ? { ...prev, profile } : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -211,9 +240,10 @@ export function WorldView({
   const handleTogglePowerSave = async () => {
     const next = !powerSave;
     setPowerSaveOverride(next);
+    setMenuOpen(false);
     try {
       const profile = await api.updatePreferences({ powerSave: next });
-      setRealSnapshot((prev) => (prev ? { ...prev, profile } : prev));
+      setSnapshot((prev) => (prev ? { ...prev, profile } : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -229,29 +259,47 @@ export function WorldView({
   };
 
   const handleJumpAttention = () => {
-    if (!displaySnapshot) return;
-    const attnBuilding = displaySnapshot.buildings.find((b) => b.attentionCount > 0);
+    if (!snapshot) return;
+    const attnBuilding = snapshot.buildings.find((b) => b.attentionCount > 0);
     if (!attnBuilding) return;
+    setQuotaOpen(false);
+    setMenuOpen(false);
     setSelectedBuildingId(attnBuilding.id);
-    const attnWorker = attnBuilding.workers.find((w) => w.state === 'approval' || w.hasAttention);
-    setHighlightedSessionId(attnWorker?.sessionId ?? null);
+    const attnWorker =
+      attnBuilding.workers.find((w) => w.state === 'approval' || w.hasAttention) ??
+      attnBuilding.workers[0];
+    if (attnWorker) {
+      setActiveSessionRef({ buildingId: attnBuilding.id, sessionId: attnWorker.sessionId });
+    }
     controllerRef.current?.focusBuilding(attnBuilding.id);
   };
 
+  const handleInspectWorker = (building: WorldBuilding, worker: WorldWorker) => {
+    setQuotaOpen(false);
+    setSelectedBuildingId(building.id);
+    setActiveSessionRef({ buildingId: building.id, sessionId: worker.sessionId });
+    controllerRef.current?.focusBuilding(building.id);
+  };
+
   const selectedBuilding = useMemo(
-    () => displaySnapshot?.buildings.find((b) => b.id === selectedBuildingId) ?? null,
-    [displaySnapshot, selectedBuildingId],
+    () => snapshot?.buildings.find((b) => b.id === selectedBuildingId) ?? null,
+    [snapshot, selectedBuildingId],
   );
 
-  const levelInfo = displaySnapshot?.level;
-  const totals = displaySnapshot?.totals;
-  const rankTitle = levelInfo
-    ? isEn
-      ? levelInfo.titleEn[activeSkin]
-      : levelInfo.titleZh[activeSkin]
-    : copy.skinName;
+  const activeSessionTarget = useMemo(() => {
+    if (!activeSessionRef || !snapshot) return null;
+    const building = snapshot.buildings.find((b) => b.id === activeSessionRef.buildingId);
+    if (!building) return null;
+    const worker = building.workers.find((w) => w.sessionId === activeSessionRef.sessionId);
+    return worker ? { building, worker } : null;
+  }, [activeSessionRef, snapshot]);
 
-  const latestEvent = displaySnapshot?.recentEvents[0];
+  const minQuotaPct = useMemo(() => {
+    if (quotaCards.length === 0) return null;
+    return Math.round(Math.min(...quotaCards.map((c) => c.minRemainingPercent)));
+  }, [quotaCards]);
+
+  const latestEvent = snapshot?.recentEvents[0];
   const latestEventLabel = latestEvent
     ? activeSkin === 'cyber'
       ? isEn
@@ -272,143 +320,43 @@ export function WorldView({
       data-sleep-reason={telemetry.sleepReason}
       data-dpr={String(telemetry.dpr)}
     >
-      {/* Top Game Resource HUD */}
-      <header className="pw-hud" data-testid="world-hud">
-        <div className="pw-hud-left">
-          <div className="pw-rank-block">
-            <span className="pw-lv-badge" data-testid="world-level-badge">
-              Lv.{levelInfo?.level ?? 1}
-            </span>
-            <div className="pw-rank-meta">
-              <div className="pw-rank-title">
-                <strong>{rankTitle}</strong>
-                {demoMode ? (
-                  <span className="pw-sandbox-tag">{isEn ? 'SANDBOX' : '演练沙盒'}</span>
-                ) : null}
-              </div>
-              <div className="pw-xp-track" aria-label="XP progress">
-                <div
-                  className="pw-xp-fill"
-                  style={{ width: `${Math.round((levelInfo?.progress ?? 0) * 100)}%` }}
-                />
-                <span className="pw-xp-text">
-                  XP {levelInfo?.currentLevelXp ?? 0}/{levelInfo?.nextLevelXp ?? 120}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="pw-stat-strip">
-            <div className="pw-stat-chip" title={copy.currencyName}>
-              <span className="pw-dot pw-dot-credit" />
-              <span>{copy.currencyName}</span>
-              <strong>{displaySnapshot?.profile.credits ?? 0}</strong>
-            </div>
-            <div className="pw-stat-chip">
-              <span className="pw-dot pw-dot-active" />
-              <span>{isEn ? 'Active' : '运行'}</span>
-              <strong>
-                {totals?.activeWorkers ?? 0}/{totals?.totalSessions ?? 0}
-              </strong>
-            </div>
-            {(totals?.attentionCount ?? 0) > 0 ? (
-              <button
-                type="button"
-                className="pw-stat-chip pw-stat-alert"
-                data-testid="world-attention-jump"
-                onClick={handleJumpAttention}
-              >
-                <span className="pw-dot pw-dot-warn" />
-                <span>{copy.attentionLabel}</span>
-                <strong>! {totals?.attentionCount}</strong>
-              </button>
-            ) : null}
-            {(totals?.cooldownReactors ?? 0) > 0 ? (
-              <div className="pw-stat-chip pw-stat-cooldown">
-                <span className="pw-dot pw-dot-cooldown" />
-                <span>{copy.cooldownLabel}</span>
-                <strong>{totals?.cooldownReactors}</strong>
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        <div className="pw-hud-right">
-          {/* Dual Skin Switcher */}
-          <div
-            className="pw-skin-switch"
-            role="group"
-            aria-label={isEn ? 'World skin' : '切换世界皮肤'}
-          >
-            <button
-              type="button"
-              className="pw-skin-btn"
-              data-testid="world-skin-cyber"
-              data-active={activeSkin === 'cyber' ? 'true' : undefined}
-              onClick={() => void handleToggleSkin('cyber')}
-            >
-              {isEn ? 'Cyber' : '赛博工坊'}
-            </button>
-            <button
-              type="button"
-              className="pw-skin-btn"
-              data-testid="world-skin-farm"
-              data-active={activeSkin === 'farm' ? 'true' : undefined}
-              onClick={() => void handleToggleSkin('farm')}
-            >
-              {isEn ? 'Cafe Farm' : '田园咖啡'}
-            </button>
-          </div>
-
-          <div className="pw-toolbar-actions">
-            <button
-              type="button"
-              className="pw-tool-btn"
-              data-testid="world-toggle-demo"
-              data-active={demoMode ? 'true' : undefined}
-              onClick={() => {
-                setDemoMode((prev) => !prev);
-                setSelectedBuildingId(null);
-              }}
-            >
-              {demoMode ? (isEn ? 'Live Data' : '切回真实') : isEn ? 'Sandbox' : '演练预览'}
-            </button>
-            <button
-              type="button"
-              className="pw-tool-btn"
-              data-testid="world-toggle-edit"
-              data-active={editMode && !demoMode ? 'true' : undefined}
-              disabled={demoMode}
-              onClick={() => setEditMode((prev) => !prev)}
-            >
-              {editMode && !demoMode
-                ? isEn
-                  ? 'Done Layout'
-                  : '完成摆放'
-                : isEn
-                  ? 'Layout'
-                  : '摆放'}
-            </button>
-            <button
-              type="button"
-              className="pw-tool-btn"
-              data-testid="world-toggle-eco"
-              data-active={powerSave ? 'true' : undefined}
-              onClick={() => void handleTogglePowerSave()}
-            >
-              {powerSave ? (isEn ? 'Eco 15fps' : '省电 15fps') : isEn ? 'Eco' : '省电'}
-            </button>
-            <button
-              type="button"
-              className="pw-primary-btn"
-              data-testid="world-open-report"
-              onClick={() => setReportOpen(true)}
-            >
-              {isEn ? 'Daily Poster' : '今日战报'}
-            </button>
-          </div>
-        </div>
-      </header>
+      <WorldHud
+        levelInfo={snapshot?.level}
+        totals={snapshot?.totals}
+        activeSkin={activeSkin}
+        isEn={isEn}
+        scope={scope}
+        visibleBuildingCount={displaySnapshot?.buildings.length ?? 0}
+        totalBuildingCount={snapshot?.buildings.length ?? 0}
+        minQuotaPct={minQuotaPct}
+        quotaOpen={quotaOpen}
+        menuOpen={menuOpen}
+        editMode={editMode}
+        powerSave={powerSave}
+        onToggleSkin={(skin) => void handleToggleSkin(skin)}
+        onJumpAttention={handleJumpAttention}
+        onToggleQuota={() => {
+          setQuotaOpen((prev) => !prev);
+          setMenuOpen(false);
+          setSelectedBuildingId(null);
+          setActiveSessionRef(null);
+        }}
+        onToggleScope={() => setScope((prev) => (prev === 'active' ? 'all' : 'active'))}
+        onToggleMenu={() => setMenuOpen((prev) => !prev)}
+        onOpenReport={() => {
+          setMenuOpen(false);
+          setReportOpen(true);
+        }}
+        onToggleEdit={() => {
+          setEditMode((prev) => !prev);
+          setMenuOpen(false);
+        }}
+        onTogglePowerSave={() => void handleTogglePowerSave()}
+        onRefresh={() => {
+          setMenuOpen(false);
+          void fetchSnapshot();
+        }}
+      />
 
       {error ? (
         <div className="pw-error-banner" role="alert">
@@ -419,7 +367,6 @@ export function WorldView({
         </div>
       ) : null}
 
-      {/* Main 2.5D Isometric Pixel World Stage */}
       <div className="pw-stage">
         <canvas
           ref={canvasRef}
@@ -428,67 +375,52 @@ export function WorldView({
           aria-label={copy.skinTagline}
         />
 
-        {/* Empty workspace gentle overlay */}
-        {!loading && !demoMode && (displaySnapshot?.buildings.length ?? 0) === 0 ? (
+        {!loading && (snapshot?.buildings.length ?? 0) === 0 ? (
           <div className="pw-empty-overlay" data-testid="world-empty-state">
             <div className="pw-empty-card">
               <h4>{copy.skinName}</h4>
               <p>{copy.emptyHint}</p>
-              <button
-                type="button"
-                className="pw-primary-btn"
-                data-testid="world-empty-try-demo"
-                onClick={() => setDemoMode(true)}
-              >
-                {isEn ? 'Launch Sandbox Preview' : '一键体验演练基地'}
-              </button>
             </div>
           </div>
         ) : null}
 
-        {/* Edit-mode helper strip */}
-        {editMode && !demoMode ? (
+        {editMode ? (
           <div className="pw-edit-banner">
             <span>
               {isEn
-                ? 'Drag any building to rearrange your isometric grid (auto-saved to SQLite).'
-                : '拖拽任意建筑即可重新摆放等距地块（自动保存到本地存档）。'}
+                ? 'Drag any building to move (saved to SQLite).'
+                : '拖拽建筑摆放位置（自动存盘）。'}
             </span>
             <button type="button" className="pw-tool-btn" onClick={() => void handleResetLayout()}>
-              {isEn ? 'Reset Auto Layout' : '恢复自动排版'}
+              {isEn ? 'Reset' : '重置'}
+            </button>
+            <button type="button" className="pw-primary-btn" onClick={() => setEditMode(false)}>
+              {isEn ? 'Done' : '完成'}
             </button>
           </div>
         ) : null}
 
-        {/* Bottom-left live feed ticker + performance badge */}
         <div className="pw-stage-footer">
           <div className="pw-ticker" data-testid="world-live-ticker">
             <span className="pw-ticker-dot" data-running={telemetry.rafActive ? 'true' : 'false'} />
             <span className="pw-ticker-text">
               {latestEventLabel ??
                 (isEn
-                  ? `${totals?.totalBuildings ?? 0} ${copy.buildingNoun}s · Click any building or character`
-                  : `${totals?.totalBuildings ?? 0} 座${copy.buildingNoun} · 点击建筑或小人直达会话`)}
+                  ? 'Drag to pan · Pinch or wheel to zoom · Tap character to chat'
+                  : '单指拖拽逛地图 · 双指捏合缩放 · 点角色就地对话')}
             </span>
           </div>
 
           <div className="pw-stage-controls">
-            <span
-              className="pw-perf-chip"
-              data-testid="world-perf-chip"
-              title="Canvas 2D Zero-Idle Telemetry"
-            >
-              {telemetry.rafActive
-                ? `${telemetry.fps}fps · ${telemetry.frameTimeMs}ms`
-                : isEn
-                  ? 'Idle 0% CPU'
-                  : '静止 0% 耗电'}
+            <span className="pw-perf-chip" data-testid="world-perf-chip">
+              {telemetry.rafActive ? `${telemetry.fps}fps` : isEn ? '0% CPU' : '静止'}
             </span>
             <button
               type="button"
               className="pw-zoom-btn"
-              onClick={() => controllerRef.current?.zoomBy(-0.14)}
-              aria-label="Zoom out"
+              onClick={() => controllerRef.current?.zoomBy(-0.18)}
+              aria-label={isEn ? 'Zoom out' : '缩小地图'}
+              title={isEn ? 'Zoom out' : '缩小'}
             >
               −
             </button>
@@ -496,46 +428,77 @@ export function WorldView({
               type="button"
               className="pw-zoom-btn"
               onClick={() => controllerRef.current?.resetCamera()}
-              aria-label="Reset camera"
+              aria-label={isEn ? 'Center view' : '聚焦中心城区'}
+              title={isEn ? 'Center neighborhood' : '居中聚焦'}
             >
               ◎
             </button>
             <button
               type="button"
               className="pw-zoom-btn"
-              onClick={() => controllerRef.current?.zoomBy(0.14)}
-              aria-label="Zoom in"
+              data-testid="world-fit-overview"
+              onClick={() => controllerRef.current?.fitOverview()}
+              aria-label={isEn ? 'Overview' : '全岛总览'}
+              title={isEn ? 'Island overview' : '全岛总览'}
+            >
+              ⊞
+            </button>
+            <button
+              type="button"
+              className="pw-zoom-btn"
+              onClick={() => controllerRef.current?.zoomBy(0.18)}
+              aria-label={isEn ? 'Zoom in' : '放大地图'}
+              title={isEn ? 'Zoom in' : '放大'}
             >
               +
             </button>
           </div>
         </div>
 
-        {/* Building & Worker Inspector Drawer */}
-        {selectedBuilding ? (
-          <WorldInspectorDrawer
-            building={selectedBuilding}
-            highlightedSessionId={highlightedSessionId}
+        {quotaOpen && snapshot ? (
+          <WorldQuotaPanel
+            client={client}
+            cards={quotaCards}
+            buildings={snapshot.buildings}
             skin={activeSkin}
             isEn={isEn}
-            isDemo={demoMode}
+            onCardsUpdated={setQuotaCards}
+            onInspectWorker={handleInspectWorker}
+            onClose={() => setQuotaOpen(false)}
+          />
+        ) : activeSessionTarget ? (
+          <WorldSessionOverlay
+            client={client}
+            building={activeSessionTarget.building}
+            worker={activeSessionTarget.worker}
+            skin={activeSkin}
+            isEn={isEn}
+            onBack={() => setActiveSessionRef(null)}
             onClose={() => {
+              setActiveSessionRef(null);
               setSelectedBuildingId(null);
-              setHighlightedSessionId(null);
             }}
-            onSelectSession={(sessionId) => onSelectSession(sessionId)}
+            onPopoutNative={(sessionId) => onSelectSession(sessionId)}
+            onActionSettled={() => void fetchSnapshot()}
+          />
+        ) : selectedBuilding ? (
+          <WorldInspectorDrawer
+            building={selectedBuilding}
+            highlightedSessionId={null}
+            skin={activeSkin}
+            isEn={isEn}
+            onClose={() => setSelectedBuildingId(null)}
+            onInspectWorker={(worker) => handleInspectWorker(selectedBuilding, worker)}
           />
         ) : null}
       </div>
 
-      {/* Shareable Daily Report Poster & Achievements Modal */}
-      {reportOpen && displaySnapshot ? (
+      {reportOpen && snapshot ? (
         <WorldReportModal
-          snapshot={displaySnapshot}
+          snapshot={snapshot}
           skin={activeSkin}
           theme={theme}
           isEn={isEn}
-          isDemo={demoMode}
           sourceCanvas={canvasRef.current}
           onClose={() => setReportOpen(false)}
         />

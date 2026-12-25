@@ -15,9 +15,11 @@ import { createWorldPlugin } from '../src/index.ts';
 
 const webDistDir = fileURLToPath(new URL('../../../apps/web/dist', import.meta.url));
 
-function createDemoAdapter(cwdBase: string) {
+function createRealisticAdapter(cwdBase: string) {
   const nowIso = new Date().toISOString();
   const resetIso = new Date(Date.now() + 18 * 60_000).toISOString();
+  const sentOrders: Array<{ nativeId: string; text: string }> = [];
+
   const sessions = new Map<string, NativeSession>([
     [
       'lead-core',
@@ -71,6 +73,20 @@ function createDemoAdapter(cwdBase: string) {
     ],
   ]);
 
+  // Add 10 more idle/active workspace projects to verify 24x24 spacious city rendering
+  for (let i = 1; i <= 10; i += 1) {
+    sessions.set(`proj-worker-${i}`, {
+      nativeId: `proj-worker-${i}`,
+      title: `Service Unit #${i}`,
+      cwd: join(cwdBase, `service-sector-${i}`),
+      updatedAt: nowIso,
+      activity:
+        i <= 2
+          ? { state: 'running', focus: { text: 'Building release artifacts' } }
+          : { state: 'idle' },
+    });
+  }
+
   const adapter: Adapter = {
     agent: 'codex',
     supportsPierMcp: true,
@@ -88,11 +104,20 @@ function createDemoAdapter(cwdBase: string) {
       return {
         session: s,
         messages: [
-          { id: 'm1', turnId: 't1', role: 'user', text: s.title, at: s.updatedAt },
+          { id: 'm1', turnId: 't1', role: 'user', text: `Task: ${s.title}`, at: s.updatedAt },
+          {
+            id: 'm2',
+            turnId: 't1',
+            role: 'assistant',
+            text: isQuota
+              ? 'Rate limit hit, waiting for cooldown window.'
+              : `In progress on ${s.title}. Ready for your next command!`,
+            at: s.updatedAt,
+          },
           ...(isQuota
             ? [
                 {
-                  id: 'm2',
+                  id: 'm3',
                   turnId: 't1',
                   role: 'system' as const,
                   text: `usage_limit_exceeded: resets at ${resetIso}`,
@@ -112,17 +137,18 @@ function createDemoAdapter(cwdBase: string) {
         access: { mode: 'reply' },
       };
     },
-    async send(nativeId) {
+    async send(nativeId, text) {
       await this.lookup(nativeId);
-      return { nativeId, turnId: 'turn-ok' };
+      sentOrders.push({ nativeId, text });
+      return { nativeId, turnId: `turn-${sentOrders.length}` };
     },
   };
-  return { adapter };
+  return { adapter, sentOrders };
 }
 
-test('Pier World Web E2E: dual skins, 4 viewports (desktop/mobile x light/dark), zero-idle background pause, drawer session jump & daily report poster', async (t) => {
+test('Pier World Web E2E: spacious 24x24 map, in-world session command panel (no jump away), quota panel, zero-idle pause, and 4 viewports', async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), 'pier-world-e2e-'));
-  const mock = createDemoAdapter(stateDir);
+  const mock = createRealisticAdapter(stateDir);
   const service = new PierService([{ adapter: mock.adapter, source: stateDir }], () => true);
   const journal = new SendJournal(stateDir);
   const app = buildServer({
@@ -145,7 +171,6 @@ test('Pier World Web E2E: dual skins, 4 viewports (desktop/mobile x light/dark),
     await rm(stateDir, { recursive: true, force: true });
   });
 
-  // Group sessions into realistic matters so buildings show lead + workers + approval
   const listed = (await service.list()).sessions;
   const byNative = new Map(listed.map((s) => [s.nativeId, s.id]));
   const coreMatter = await matters.createMatter({ title: 'Core Engine Foundry' });
@@ -234,7 +259,6 @@ test('Pier World Web E2E: dual skins, 4 viewports (desktop/mobile x light/dark),
     const root = page.locator('[data-testid="pier-world-root"]');
     await root.waitFor({ state: 'visible', timeout: 12_000 });
 
-    // Switch skin via HUD button
     await page.locator(`[data-testid="world-skin-${q.skin}"]`).click();
     await page.waitForFunction(
       (expected) =>
@@ -242,11 +266,8 @@ test('Pier World Web E2E: dual skins, 4 viewports (desktop/mobile x light/dark),
         expected,
       q.skin,
     );
-
-    // Wait a couple of animation frames so canvas draws richly
     await page.waitForTimeout(350);
 
-    // Assert DPR cap <= 2 and active RAF while visible with running workers
     const metrics = await page.evaluate(() => {
       const el = document.querySelector('[data-testid="pier-world-root"]');
       const hud = document.querySelector('[data-testid="world-hud"]');
@@ -262,23 +283,15 @@ test('Pier World Web E2E: dual skins, 4 viewports (desktop/mobile x light/dark),
     assert.equal(metrics.rafActive, 'true', `[${q.name}] expected RAF active while workers run`);
     assert.ok(metrics.overflow <= 2, `[${q.name}] horizontal overflow ${metrics.overflow}px`);
     if (q.theme === 'dark') {
-      assert.notEqual(
-        metrics.hudBg,
-        'rgb(255, 255, 255)',
-        `[${q.name}] dark mode HUD must never render pure white background`,
-      );
+      assert.notEqual(metrics.hudBg, 'rgb(255, 255, 255)');
     }
 
     if (captureDir) {
       await page.screenshot({ path: join(captureDir, `${q.name}.png`), fullPage: false });
     }
 
-    // On first desktop quadrant, also verify:
-    // 1) Zero-idle pause when tab goes hidden
-    // 2) Attention jump -> drawer -> direct session jump
-    // 3) Daily report poster generation
     if (q.name === 'desktop-dark-cyber') {
-      // Simulate hidden tab -> engine must immediately stop RAF (0% CPU)
+      // 1) Zero-idle pause when tab goes hidden
       await page.evaluate(() => {
         Object.defineProperty(document, 'visibilityState', {
           configurable: true,
@@ -292,10 +305,8 @@ test('Pier World Web E2E: dual skins, 4 viewports (desktop/mobile x light/dark),
             .querySelector('[data-testid="pier-world-root"]')
             ?.getAttribute('data-raf-active') === 'false',
       );
-      const hiddenReason = await root.getAttribute('data-sleep-reason');
-      assert.equal(hiddenReason, 'hidden');
+      assert.equal(await root.getAttribute('data-sleep-reason'), 'hidden');
 
-      // Restore visibility -> resumes cleanly
       await page.evaluate(() => {
         Object.defineProperty(document, 'visibilityState', {
           configurable: true,
@@ -310,33 +321,52 @@ test('Pier World Web E2E: dual skins, 4 viewports (desktop/mobile x light/dark),
             ?.getAttribute('data-raf-active') === 'true',
       );
 
-      // Open Daily Report Poster modal & verify PNG data URL
+      // 2) Open Quota Energy Panel
+      await page.locator('[data-testid="world-quota-toggle"]').click();
+      await page.locator('[data-testid="world-quota-panel"]').waitFor({ state: 'visible' });
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-quota-panel.png') });
+      }
+      await page.locator('[data-testid="world-quota-toggle"]').click();
+
+      // 3) Click Attention jump -> opens IN-WORLD Session Command Overlay WITHOUT leaving ?view=world:world!
+      await page.locator('[data-testid="world-attention-jump"]').click();
+      const sessionPanel = page.locator('[data-testid="world-session-panel"]');
+      await sessionPanel.waitFor({ state: 'visible', timeout: 8_000 });
+      assert.ok(
+        page.url().includes('view=world%3Aworld') || page.url().includes('view=world:world'),
+        `expected to remain inside world view, got ${page.url()}`,
+      );
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-in-world-chat.png') });
+      }
+
+      // Send a real order directly from inside the game panel without leaving the world!
+      const sendRespPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes('/api/sessions/') &&
+          res.url().endsWith('/messages') &&
+          res.request().method() === 'POST',
+      );
+      await page.locator('[data-testid="world-session-input"]').fill('Ship it now!');
+      await page.locator('[data-testid="world-session-send"]').click();
+      const sendResp = await sendRespPromise;
+      assert.equal(sendResp.status(), 200, 'expected /api/sessions/:id/messages to succeed');
+      const receipt = (await sendResp.json()) as { queued?: boolean; turnId?: string };
+      assert.ok(
+        receipt.queued === true || mock.sentOrders.some((o) => o.text === 'Ship it now!'),
+        'expected in-world command to either queue cleanly or dispatch immediately',
+      );
+      await page.locator('[data-testid="world-session-close"]').click();
+
+      // 4) Open Daily Report Poster from tools menu
+      await page.locator('[data-testid="world-more-menu"]').click();
       await page.locator('[data-testid="world-open-report"]').click();
       const posterImg = page.locator('[data-testid="world-poster-image"]');
       await posterImg.waitFor({ state: 'visible', timeout: 5_000 });
       const src = await posterImg.getAttribute('src');
       assert.ok(src?.startsWith('data:image/png;base64,'), 'expected valid PNG poster data URL');
-      if (captureDir) {
-        await page.screenshot({ path: join(captureDir, 'daily-poster-modal.png') });
-      }
       await page.locator('[data-testid="world-report-modal"] .pw-icon-btn').click();
-
-      // Click Attention alert button to open inspector drawer and jump directly into approval session
-      await page.locator('[data-testid="world-attention-jump"]').click();
-      await page.locator('[data-testid="world-inspector-drawer"]').waitFor({ state: 'visible' });
-      if (captureDir) {
-        await page.screenshot({ path: join(captureDir, 'desktop-dark-drawer.png') });
-      }
-      const approvalSessionId = byNative.get('worker-approval')!;
-      await page.locator(`[data-testid="world-open-session-${approvalSessionId}"]`).click();
-      await page.waitForURL(
-        (url) =>
-          url.href.includes(encodeURIComponent(approvalSessionId)) ||
-          url.hash.includes(approvalSessionId),
-        {
-          timeout: 8_000,
-        },
-      );
     }
 
     await context.close();

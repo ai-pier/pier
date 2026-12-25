@@ -217,7 +217,10 @@ export function drawBuilding(
     drawAttentionAlert(ctx, pt.x, roofTopY - 8 * z, z, skin, building.attentionCount, timeSec);
   }
 
-  drawBuildingLabel(ctx, pt.x, frontY + 25 * z, building, pal, z, selected || hovered);
+  // LOD label clarity: in wide overview zoom (< 0.68), only show labels for emphasized or attention buildings
+  if (z >= 0.68 || selected || hovered || building.attentionCount > 0) {
+    drawBuildingLabel(ctx, pt.x, frontY + 25 * z, building, pal, z, selected || hovered);
+  }
 
   return {
     buildingHit: {
