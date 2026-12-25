@@ -115,6 +115,16 @@ function createRealisticAdapters(cwdBase: string) {
         model: 'gemini-2.5-pro',
         effort: 'high',
       },
+      {
+        session: {
+          nativeId: 'lead-promo',
+          title: '宣传推广总控',
+          cwd: join(cwdBase, 'promo-launch'),
+          updatedAt: nowIso,
+          activity: { state: 'idle' },
+        },
+        model: 'claude-opus-4',
+      },
     ],
     sentOrders,
     resetIso,
@@ -322,6 +332,13 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
     contextMode: 'collaborate',
   });
 
+  const promoMatter = await matters.createMatter({ title: 'Wave 4 宣传推广方案' });
+  await matters.assignSessionMatter(promoMatter.id, {
+    sessionId: byNative.get('lead-promo')!,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+
   const captureDir = process.env.PIER_WORLD_CAPTURE_DIR;
   if (captureDir) await mkdir(captureDir, { recursive: true });
 
@@ -458,7 +475,37 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
             ?.getAttribute('data-raf-active') === 'true',
       );
 
-      // 2) Open Quota Energy Panel
+      // 2) Verify Lead Commander Quick-Dock: distinct duties, working vs finished-unread, 1-tap open & auto-mark-read
+      const leadDock = page.locator('[data-testid="world-lead-dock"]');
+      await leadDock.waitFor({ state: 'visible' });
+      const leadChips = leadDock.locator('.pw-lead-chip');
+      assert.ok(
+        (await leadChips.count()) >= 3,
+        'expected >= 3 distinct Lead Commander chips in dock',
+      );
+      const promoLeadId = byNative.get('lead-promo')!;
+      const promoChip = page.locator(`[data-testid="world-lead-chip-${promoLeadId}"]`);
+      assert.equal(await promoChip.getAttribute('data-tone'), 'unread');
+      // Toggle Leads-Only focus mode cleanly
+      await page.locator('[data-testid="world-leads-only-toggle"]').click();
+      await page.waitForTimeout(120);
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-leads-only-focus.png') });
+      }
+      await page.locator('[data-testid="world-leads-only-toggle"]').click();
+      // 1-tap unread Lead chip opens in-world chat & clears unread badge via POST /sessions/read
+      const readRespPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes('/api/plugins/world/sessions/read') &&
+          res.request().method() === 'POST',
+      );
+      await promoChip.click();
+      await page.locator('[data-testid="world-session-panel"]').waitFor({ state: 'visible' });
+      const readResp = await readRespPromise;
+      assert.equal(readResp.status(), 200, 'expected /api/plugins/world/sessions/read to succeed');
+      await page.locator('[data-testid="world-session-close"]').click();
+
+      // 3) Open Quota Energy Panel
       await page.locator('[data-testid="world-quota-toggle"]').click();
       await page.locator('[data-testid="world-quota-panel"]').waitFor({ state: 'visible' });
       if (captureDir) {

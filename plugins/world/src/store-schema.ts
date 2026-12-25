@@ -72,4 +72,13 @@ export const WORLD_SQLITE_SCHEMA = `
     updated_at TEXT NOT NULL,
     PRIMARY KEY (owner_id, group_key)
   );
+
+  CREATE TABLE IF NOT EXISTS world_session_reads (
+    owner_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    last_completed_at TEXT,
+    last_read_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, session_id)
+  );
 `;

@@ -14,6 +14,7 @@ import {
   type WorldFeedEvent,
   type WorldPreferencesPatch,
   type WorldProfile,
+  type WorldSessionReadRecord,
   type WorldSkin,
 } from './model.ts';
 import { WORLD_SQLITE_SCHEMA } from './store-schema.ts';
@@ -76,6 +77,13 @@ interface BuildingGrowthRow {
   completed_turns: number;
   resolved_approvals: number;
   max_level: number;
+  updated_at: string;
+}
+
+interface SessionReadRow {
+  session_id: string;
+  last_completed_at: string | null;
+  last_read_at: string | null;
   updated_at: string;
 }
 
@@ -516,6 +524,56 @@ export class WorldStore {
           updated_at = excluded.updated_at`,
       )
       .run(owner, input.groupKey, now, xpDelta, turnsDelta, approvalsDelta, level, now);
+  }
+
+  listSessionReads(ownerId?: string): WorldSessionReadRecord[] {
+    const owner = normalizeOwnerId(ownerId);
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, last_completed_at, last_read_at, updated_at
+         FROM world_session_reads
+         WHERE owner_id = ?`,
+      )
+      .all(owner) as unknown as SessionReadRow[];
+    return rows.map((row) => ({
+      sessionId: row.session_id,
+      lastCompletedAt: row.last_completed_at,
+      lastReadAt: row.last_read_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  markSessionCompleted(ownerId: string | undefined, sessionId: string, nowIso?: string): void {
+    const owner = normalizeOwnerId(ownerId);
+    const now = nowIso ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO world_session_reads (owner_id, session_id, last_completed_at, last_read_at, updated_at)
+         VALUES (?, ?, ?, NULL, ?)
+         ON CONFLICT(owner_id, session_id) DO UPDATE SET
+           last_completed_at = excluded.last_completed_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(owner, sessionId, now, now);
+  }
+
+  markSessionsRead(
+    ownerId: string | undefined,
+    sessionIds: readonly string[],
+    nowIso?: string,
+  ): void {
+    const owner = normalizeOwnerId(ownerId);
+    const now = nowIso ?? new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO world_session_reads (owner_id, session_id, last_completed_at, last_read_at, updated_at)
+       VALUES (?, ?, NULL, ?, ?)
+       ON CONFLICT(owner_id, session_id) DO UPDATE SET
+         last_read_at = excluded.last_read_at,
+         updated_at = excluded.updated_at`,
+    );
+    for (const sid of sessionIds) {
+      stmt.run(owner, sid, now, now);
+    }
   }
 
   close(): void {

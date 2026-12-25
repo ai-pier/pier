@@ -161,6 +161,8 @@ export const oceanRaftSceneRenderer: WorldSceneRenderer = {
         mod.building.id === input.selectedBuildingId,
         mod.building.id === input.hoverBuildingId,
         input.hoverWorkerId,
+        input.leadsOnly,
+        input.isEn,
       );
       buildingHits.push(rendered.buildingHit);
       workerHits.push(...rendered.workerHits);

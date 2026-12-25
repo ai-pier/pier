@@ -121,6 +121,8 @@ export function renderVisibleBuildings(input: {
   selectedBuildingId: string | null;
   hoverBuildingId: string | null;
   hoverWorkerId: string | null;
+  leadsOnly?: boolean;
+  isEn?: boolean;
   atlas: HTMLImageElement | null;
 }): {
   buildingHits: RenderedBuildingHitBox[];
@@ -161,6 +163,8 @@ export function renderVisibleBuildings(input: {
       building.id === input.hoverBuildingId,
       input.atlas,
       input.hoverWorkerId,
+      Boolean(input.leadsOnly),
+      Boolean(input.isEn),
     );
     buildingHits.push(rendered.buildingHit);
     workerHits.push(...rendered.workerHits);

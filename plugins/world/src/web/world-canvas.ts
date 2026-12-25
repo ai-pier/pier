@@ -29,6 +29,7 @@ export class WorldCanvasController {
   private powerSave = false;
   private showFloatingText = true;
   private editMode = false;
+  private leadsOnly = false;
   private selectedBuildingId: string | null = null;
 
   private width = 800;
@@ -126,6 +127,7 @@ export class WorldCanvasController {
     powerSave: boolean;
     showFloatingText: boolean;
     editMode: boolean;
+    leadsOnly: boolean;
     selectedBuildingId: string | null;
   }): void {
     const prevSceneId = this.scene.id;
@@ -138,6 +140,7 @@ export class WorldCanvasController {
     this.powerSave = next.powerSave;
     this.showFloatingText = next.showFloatingText;
     this.editMode = next.editMode;
+    this.leadsOnly = next.leadsOnly;
     this.selectedBuildingId = next.selectedBuildingId;
 
     if (skinChanged) {
@@ -357,6 +360,8 @@ export class WorldCanvasController {
       hoverSlot: this.hoverSlot,
       dragTargetSlot: this.dragTargetSlot,
       editMode: this.editMode,
+      leadsOnly: this.leadsOnly,
+      isEn: this.isEn,
       atlas: this.atlas,
     });
 

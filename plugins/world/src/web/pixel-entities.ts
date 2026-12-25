@@ -1,3 +1,4 @@
+import { resolveLeadDutyProfile } from '../lead-duty.ts';
 import type { WorldBuilding, WorldSkin, WorldWorker } from '../model.ts';
 import {
   ISO_TILE_H,
@@ -57,6 +58,8 @@ export function drawBuilding(
   hovered: boolean,
   atlas: HTMLImageElement | null,
   hoveredWorkerId: string | null = null,
+  leadsOnly = false,
+  isEn = false,
 ): {
   buildingHit: RenderedBuildingHitBox;
   workerHits: RenderedWorkerHitBox[];
@@ -149,24 +152,37 @@ export function drawBuilding(
     );
   }
 
-  // Arrange cute chibi characters along the front courtyard perimeter
+  // Arrange crew: place Lead Coordinator front-and-center on the command dais, sub-workers flanking behind
   const workerHits: RenderedWorkerHitBox[] = [];
+  const hasRealLead = building.leadWorker?.role === 'lead';
+  const duty = hasRealLead
+    ? resolveLeadDutyProfile({
+        buildingTitle: building.title,
+        workerTitle: building.leadWorker!.title,
+        isEn,
+      })
+    : undefined;
+  const visibleWorkers = leadsOnly
+    ? building.workers.filter((w) => w.role === 'lead')
+    : building.workers;
+  const subWorkers = visibleWorkers.filter((w) => w.role !== 'lead');
+  const leadWorkers = visibleWorkers.filter((w) => w.role === 'lead');
+
   const spread = spriteW * 0.28;
-  const workerOffsets: ReadonlyArray<readonly [number, number]> = [
-    [0, 6],
-    [-spread * 0.85, -4],
-    [spread * 0.85, -4],
-    [-spread * 0.48, 12],
-    [spread * 0.48, 12],
-    [-spread * 1.15, -14],
-    [spread * 1.15, -14],
-    [0, 18],
+  const subOffsets: ReadonlyArray<readonly [number, number]> = [
+    [-spread * 0.9, -6],
+    [spread * 0.9, -6],
+    [-spread * 1.18, -14],
+    [spread * 1.18, -14],
+    [-spread * 0.55, 6],
+    [spread * 0.55, 6],
+    [0, -10],
   ];
 
-  building.workers.forEach((worker, idx) => {
-    const slot = workerOffsets[idx % workerOffsets.length]!;
+  subWorkers.forEach((worker, idx) => {
+    const slot = subOffsets[idx % subOffsets.length]!;
     const walkPhase = timeSec * (worker.state === 'working' ? 4.4 : 1.6) + idx * 1.7;
-    const wanderX = worker.state === 'working' ? Math.sin(walkPhase * 0.7) * 4 * z : 0;
+    const wanderX = worker.state === 'working' ? Math.sin(walkPhase * 0.7) * 3.5 * z : 0;
     const wx = pt.x + slot[0] + wanderX;
     const wy = baseBottomY + slot[1] * z;
     drawPixelCharacter(
@@ -178,14 +194,34 @@ export function drawBuilding(
       skin,
       timeSec + idx,
       worker.sessionId === hoveredWorkerId,
+      undefined,
+      isEn,
     );
-    workerHits.push({
-      building,
-      worker,
-      cx: wx,
-      cy: wy - 20 * z,
-      radius: 19 * z,
+    workerHits.push({ building, worker, cx: wx, cy: wy - 19 * z, radius: 17 * z });
+  });
+
+  // Render Lead Coordinators LAST so they stand proudly in foreground with priority hit-testing!
+  leadWorkers.forEach((worker, idx) => {
+    const lx = pt.x + (idx === 0 ? 0 : (idx % 2 === 1 ? -1 : 1) * 28 * z);
+    const ly = baseBottomY + 11 * z;
+    const leadDuty = resolveLeadDutyProfile({
+      buildingTitle: building.title,
+      workerTitle: worker.title,
+      isEn,
     });
+    drawPixelCharacter(
+      ctx,
+      lx,
+      ly,
+      z,
+      worker,
+      skin,
+      timeSec + idx,
+      worker.sessionId === hoveredWorkerId,
+      leadDuty,
+      isEn,
+    );
+    workerHits.push({ building, worker, cx: lx, cy: ly - 26 * z, radius: 24 * z });
   });
 
   // Bouncing attention exclamation badge above roof spire
@@ -194,9 +230,9 @@ export function drawBuilding(
     drawAttentionAlert(ctx, pt.x, roofTopY - 10 * z, z, skin, building.attentionCount, timeSec);
   }
 
-  // Clean LOD nameplate underneath courtyard
-  if (z >= 0.62 || selected || hovered || building.attentionCount > 0) {
-    drawBuildingLabel(ctx, pt.x, baseBottomY + 26 * z, building, pal, z, selected || hovered);
+  // Clean LOD nameplate underneath courtyard (always show for buildings with Leads or attention!)
+  if (z >= 0.58 || selected || hovered || building.attentionCount > 0 || hasRealLead) {
+    drawBuildingLabel(ctx, pt.x, baseBottomY + 28 * z, building, pal, z, selected || hovered, duty);
   }
 
   return {

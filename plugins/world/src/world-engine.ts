@@ -44,6 +44,7 @@ export class WorldEngine {
   private readonly host: PierPluginServerHost;
   private readonly cacheTtlMs: number;
   private readonly queueCounts = new Map<string, number>();
+  private readonly runningSessions = new Set<string>();
   private readonly sessionToGroupKey = new Map<string, string>();
   private readonly snapshotCache = new Map<string, CachedSnapshot>();
   private readonly modelCache: WorldModelCache;
@@ -113,6 +114,8 @@ export class WorldEngine {
 
     if (event.type === 'turn.completed') {
       this.modelCache.invalidate(event.sessionId);
+      this.runningSessions.delete(event.sessionId);
+      this.store.markSessionCompleted(ownerId, event.sessionId, event.observedAt);
       const currentQ = this.queueCounts.get(event.sessionId) ?? 0;
       if (currentQ > 0) this.setQueuedCount(event.sessionId, currentQ - 1);
       const groupKey = this.sessionToGroupKey.get(event.sessionId);
@@ -186,12 +189,22 @@ export class WorldEngine {
         labelFarmZh: '咖啡机预热冷却中',
         labelFarmEn: 'Espresso Machine Cooling',
       });
-    } else if (event.type === 'session.activity' && event.activity?.state === 'idle') {
-      this.setQueuedCount(event.sessionId, 0);
+    } else if (event.type === 'session.activity') {
+      if (event.activity?.state === 'running') {
+        this.runningSessions.add(event.sessionId);
+        if (this.runningSessions.size > 1000) {
+          const oldest = this.runningSessions.values().next().value;
+          if (oldest) this.runningSessions.delete(oldest);
+        }
+      } else if (event.activity?.state === 'idle') {
+        this.setQueuedCount(event.sessionId, 0);
+        if (this.runningSessions.delete(event.sessionId)) {
+          this.store.markSessionCompleted(ownerId, event.sessionId, event.observedAt);
+        }
+      }
     } else if (event.type === 'session.updated') {
       this.modelCache.invalidate(event.sessionId);
     } else if (
-      event.type !== 'session.activity' &&
       event.type !== 'approval.requested' &&
       event.type !== 'session.discovered' &&
       event.type !== 'session.removed'
@@ -219,6 +232,9 @@ export class WorldEngine {
   }
 
   handleHumanSendLifecycle(event: HumanSendLifecycleEvent): void {
+    if (event.phase === 'delivered') {
+      this.store.markSessionsRead('default', [event.sessionId]);
+    }
     if (event.phase === 'delivered' && event.delivery === 'queue') {
       const next = (this.queueCounts.get(event.sessionId) ?? 0) + 1;
       this.setQueuedCount(event.sessionId, next);
@@ -288,6 +304,12 @@ export class WorldEngine {
     this.bumpRevision(ownerId);
   }
 
+  markSessionsRead(principal: PluginPrincipal | undefined, sessionIds: readonly string[]): void {
+    const ownerId = ownerFromPrincipal(principal);
+    this.store.markSessionsRead(ownerId, sessionIds);
+    this.bumpRevision(ownerId);
+  }
+
   async buildSnapshot(request?: unknown): Promise<WorldSnapshot> {
     const principal = request ? this.host.getRequestPrincipal(request) : undefined;
     const ownerId = ownerFromPrincipal(principal);
@@ -331,12 +353,14 @@ export class WorldEngine {
 
     const savedLayouts = this.store.listLayouts(ownerId);
     const savedGrowth = this.store.listBuildingGrowth(ownerId);
+    const sessionReads = this.store.listSessionReads(ownerId);
     let built = buildWorldBuildings({
       sessions: visibleSessions,
       topology,
       attentionItems,
       savedLayouts,
       savedGrowth,
+      sessionReads,
       queueCounts: this.queueCounts,
       modelHints: readModelHints(),
       nowMs,
@@ -356,6 +380,7 @@ export class WorldEngine {
         attentionItems,
         savedLayouts,
         savedGrowth,
+        sessionReads,
         queueCounts: this.queueCounts,
         modelHints: hydratedHints,
         nowMs,
@@ -431,6 +456,9 @@ export class WorldEngine {
         queuedMessages: built.queuedTotal,
         cooldownReactors: built.cooldownTotal,
         onlineDevices: devices.filter((d) => d.online).length,
+        leadCount: built.leadCount,
+        workingLeads: built.workingLeads,
+        unreadLeads: built.unreadLeads,
       },
     };
 

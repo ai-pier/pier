@@ -18,6 +18,7 @@ import { WorldCodexModal } from './WorldCodexModal.tsx';
 import { WorldHoverCard } from './WorldHoverCard.tsx';
 import { WorldHud, type WorldScope } from './WorldHud.tsx';
 import { WorldInspectorDrawer } from './WorldInspectorDrawer.tsx';
+import { WorldLeadDock, applyOptimisticMarkRead, extractLeadEntries } from './WorldLeadDock.tsx';
 import {
   WorldQuotaPanel,
   fetchOptionalQuotaCards,
@@ -57,6 +58,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
   const [skinOverride, setSkinOverride] = useState<WorldSkin | null>(null);
   const [powerSaveOverride, setPowerSaveOverride] = useState<boolean | null>(null);
   const [scope, setScope] = useState<WorldScope>('active');
+  const [leadsOnly, setLeadsOnly] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
@@ -82,15 +84,28 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
 
   const displaySnapshot = useMemo<WorldSnapshot | null>(() => {
     if (!snapshot) return null;
+    if (leadsOnly) {
+      const withLeads = snapshot.buildings.filter(
+        (b) => b.kind !== 'overflow' && b.workers.some((w) => w.role === 'lead'),
+      );
+      return {
+        ...snapshot,
+        buildings: withLeads.length > 0 ? withLeads : snapshot.buildings.slice(0, 6),
+      };
+    }
     if (scope === 'all') return snapshot;
     const lively = snapshot.buildings.filter(
       (b) =>
         b.kind !== 'overflow' &&
-        (b.activeCount > 0 || b.attentionCount > 0 || b.queuedCount > 0 || b.cooldownCount > 0),
+        (b.activeCount > 0 ||
+          b.attentionCount > 0 ||
+          b.queuedCount > 0 ||
+          b.cooldownCount > 0 ||
+          b.workers.some((w) => w.role === 'lead' && w.unread)),
     );
     const chosen = lively.length > 0 ? lively : snapshot.buildings.slice(0, 6);
     return { ...snapshot, buildings: chosen };
-  }, [snapshot, scope]);
+  }, [snapshot, scope, leadsOnly]);
 
   const copy = useMemo(() => getSkinCopy(activeSkin, isEn), [activeSkin, isEn]);
 
@@ -179,6 +194,29 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
     [api],
   );
 
+  const handleMarkSessionsRead = useCallback(
+    (sessionIds: string[]) => {
+      if (sessionIds.length === 0) return;
+      setSnapshot((prev) => applyOptimisticMarkRead(prev, sessionIds));
+      void api.markSessionsRead(sessionIds).catch(() => undefined);
+    },
+    [api],
+  );
+
+  const handleInspectWorker = useCallback(
+    (building: WorldBuilding, worker: WorldWorker) => {
+      setQuotaOpen(false);
+      setMenuOpen(false);
+      setSelectedBuildingId(building.id);
+      setActiveSessionRef({ buildingId: building.id, sessionId: worker.sessionId });
+      controllerRef.current?.focusBuilding(building.id);
+      if (worker.unread) {
+        handleMarkSessionsRead([worker.sessionId]);
+      }
+    },
+    [handleMarkSessionsRead],
+  );
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -190,10 +228,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
         setSelectedBuildingId(building?.id ?? null);
       },
       onSelectWorker(building, worker) {
-        setQuotaOpen(false);
-        setMenuOpen(false);
-        setSelectedBuildingId(building.id);
-        setActiveSessionRef({ buildingId: building.id, sessionId: worker.sessionId });
+        handleInspectWorker(building, worker);
       },
       onMoveBuilding(building, gx, gy) {
         void handleMoveBuilding(building, gx, gy);
@@ -210,7 +245,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
       ctrl.dispose();
       controllerRef.current = null;
     };
-  }, [handleMoveBuilding]);
+  }, [handleMoveBuilding, handleInspectWorker]);
 
   useEffect(() => {
     controllerRef.current?.setState({
@@ -222,6 +257,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
       powerSave,
       showFloatingText,
       editMode,
+      leadsOnly,
       selectedBuildingId,
     });
   }, [
@@ -233,6 +269,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
     powerSave,
     showFloatingText,
     editMode,
+    leadsOnly,
     selectedBuildingId,
   ]);
 
@@ -272,23 +309,25 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
     if (!snapshot) return;
     const attnBuilding = snapshot.buildings.find((b) => b.attentionCount > 0);
     if (!attnBuilding) return;
-    setQuotaOpen(false);
-    setMenuOpen(false);
-    setSelectedBuildingId(attnBuilding.id);
     const attnWorker =
       attnBuilding.workers.find((w) => w.state === 'approval' || w.hasAttention) ??
       attnBuilding.workers[0];
     if (attnWorker) {
-      setActiveSessionRef({ buildingId: attnBuilding.id, sessionId: attnWorker.sessionId });
+      handleInspectWorker(attnBuilding, attnWorker);
+    } else {
+      setSelectedBuildingId(attnBuilding.id);
+      controllerRef.current?.focusBuilding(attnBuilding.id);
     }
-    controllerRef.current?.focusBuilding(attnBuilding.id);
   };
 
-  const handleInspectWorker = (building: WorldBuilding, worker: WorldWorker) => {
-    setQuotaOpen(false);
-    setSelectedBuildingId(building.id);
-    setActiveSessionRef({ buildingId: building.id, sessionId: worker.sessionId });
-    controllerRef.current?.focusBuilding(building.id);
+  const handleJumpUnreadLead = () => {
+    if (!snapshot) return;
+    const unread = extractLeadEntries(snapshot, isEn).find(
+      (entry) => Boolean(entry.worker.unread) && entry.worker.state !== 'working',
+    );
+    if (unread) {
+      handleInspectWorker(unread.building, unread.worker);
+    }
   };
 
   const selectedBuilding = useMemo(
@@ -337,6 +376,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
         powerSave={powerSave}
         onToggleSkin={(skin) => void handleToggleSkin(skin)}
         onJumpAttention={handleJumpAttention}
+        onJumpUnreadLead={handleJumpUnreadLead}
         onToggleQuota={() => {
           setQuotaOpen((prev) => !prev);
           setMenuOpen(false);
@@ -408,6 +448,19 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
               {isEn ? 'Done' : '完成'}
             </button>
           </div>
+        ) : null}
+
+        {snapshot && !editMode && !activeSessionTarget ? (
+          <WorldLeadDock
+            snapshot={snapshot}
+            skin={activeSkin}
+            isEn={isEn}
+            leadsOnly={leadsOnly}
+            activeSessionId={activeSessionRef?.sessionId ?? null}
+            onToggleLeadsOnly={() => setLeadsOnly((prev) => !prev)}
+            onSelectLead={handleInspectWorker}
+            onMarkAllRead={handleMarkSessionsRead}
+          />
         ) : null}
 
         <div className="pw-stage-footer">

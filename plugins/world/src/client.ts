@@ -67,4 +67,13 @@ export class WorldClient {
       method: 'POST',
     });
   }
+
+  async markSessionsRead(sessionIds: readonly string[]): Promise<void> {
+    if (sessionIds.length === 0) return;
+    await sendRequest<{ ok: boolean }>(this.requester, '/api/plugins/world/sessions/read', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionIds }),
+    });
+  }
 }

@@ -3,6 +3,7 @@ import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
   worldLayoutPutSchema,
+  worldMarkReadSchema,
   worldPreferencesPatchSchema,
   type WorldPluginOptions,
 } from './model.ts';
@@ -66,6 +67,20 @@ export async function registerWorldServer(
       api.post('/plugins/world/layout/reset', async (req) => {
         const principal = host.getRequestPrincipal(req);
         engine.resetBuildingLayouts(principal);
+        return { ok: true };
+      });
+
+      api.post<{ Body: unknown }>('/plugins/world/sessions/read', async (req) => {
+        const parsed = worldMarkReadSchema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          throw new PierError(
+            'invalid_request',
+            `无效的已读参数：${parsed.error.issues[0]?.message ?? 'unknown'}`,
+            400,
+          );
+        }
+        const principal = host.getRequestPrincipal(req);
+        engine.markSessionsRead(principal, parsed.data.sessionIds);
         return { ok: true };
       });
     },

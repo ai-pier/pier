@@ -25,6 +25,7 @@ import {
   computeLevelInfo,
   createWorldPlugin,
   resolveCharacterIdentity,
+  resolveLeadDutyProfile,
   resolveModelVisualProfile,
 } from '../src/index.ts';
 
@@ -450,14 +451,15 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
     title: 'Navigator Session',
     cwd: join(dir, 'repo-a'),
     updatedAt: nowIso,
-    activity: { state: 'running' as const },
+    activity: { state: 'running' as 'running' | 'idle' },
   };
+  let currentSessions = [sampleSession];
   let configReads = 0;
   const fakeHost = {
     stateDir: dir,
     options: {},
-    listSessions: async () => ({ sessions: [sampleSession], issues: [] }),
-    listSessionsForRequest: async () => ({ sessions: [sampleSession], issues: [] }),
+    listSessions: async () => ({ sessions: currentSessions, issues: [] }),
+    listSessionsForRequest: async () => ({ sessions: currentSessions, issues: [] }),
     listDevices: async () => [],
     getRequestPrincipal: () => undefined,
     readSessionConfiguration: async () => {
@@ -476,4 +478,44 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   assert.equal(worker?.model, 'gemini-2.5-pro');
   assert.equal(worker?.effort, 'high');
   assert.equal(configReads, 1);
+
+  // Lead duty differentiation + persisted completed-unread tracking
+  const coreDuty = resolveLeadDutyProfile({
+    buildingTitle: 'Core Engine Foundry',
+    workerTitle: 'Release Coordinator',
+    isEn: false,
+  });
+  const gameDuty = resolveLeadDutyProfile({
+    buildingTitle: 'AI Pier 趣味游戏化插件',
+    workerTitle: '游戏主控',
+    isEn: false,
+  });
+  const promoDuty = resolveLeadDutyProfile({
+    buildingTitle: 'Wave 4 宣传推广方案',
+    workerTitle: '宣传主控',
+    isEn: false,
+  });
+  assert.equal(coreDuty.domain, 'core');
+  assert.equal(gameDuty.domain, 'creative');
+  assert.equal(promoDuty.domain, 'promo');
+  assert.notEqual(coreDuty.accentColor, gameDuty.accentColor);
+  assert.notEqual(gameDuty.icon, promoDuty.icon);
+
+  // Completing a turn marks idle session unread until markSessionsRead persists last_read_at
+  const completedAt = new Date(Date.now() - 5_000).toISOString();
+  store.markSessionCompleted('default', sampleSession.id, completedAt);
+  currentSessions = [{ ...sampleSession, activity: { state: 'idle' as const } }];
+  engine.handleEvent({
+    cursor: 9,
+    type: 'turn.completed',
+    sessionId: sampleSession.id,
+    agent: 'agy',
+    source: 'native',
+    observedAt: completedAt,
+  });
+  const unreadSnap = await engine.buildSnapshot();
+  assert.equal(unreadSnap.buildings[0]?.workers[0]?.unread, true);
+  engine.markSessionsRead(undefined, [sampleSession.id]);
+  const readSnap = await engine.buildSnapshot();
+  assert.equal(readSnap.buildings[0]?.workers[0]?.unread, undefined);
 });

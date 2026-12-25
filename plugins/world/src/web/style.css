@@ -1,6 +1,7 @@
 @import './drawer-modal.css';
 @import './session-quota.css';
 @import './codex-tooltip.css';
+@import './lead-dock.css';
 
 /* ==========================================================================
    @ai-pier/plugin-world — Gamified 2.5D Pixel World Styles
@@ -14,6 +15,8 @@
   --pw-cooldown: #9333ea;
   --pw-cooldown-bg: rgba(147, 51, 234, 0.14);
   --pw-credit: #d97706;
+  --pw-ok: #047857;
+  --pw-ok-bg: rgba(16, 185, 129, 0.14);
   --pw-glass: color-mix(in srgb, var(--bg-elevated) 90%, transparent);
 
   display: flex;
@@ -42,6 +45,8 @@
   --pw-cooldown: #c084fc;
   --pw-cooldown-bg: rgba(192, 132, 252, 0.16);
   --pw-credit: #fbbf24;
+  --pw-ok: #34d399;
+  --pw-ok-bg: rgba(16, 185, 129, 0.18);
 }
 
 .pw-root[data-skin='farm'] {

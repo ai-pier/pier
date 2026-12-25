@@ -21,6 +21,8 @@ export interface WorldSceneRenderInput {
   hoverSlot: GridCoord | null;
   dragTargetSlot: GridCoord | null;
   editMode: boolean;
+  leadsOnly: boolean;
+  isEn: boolean;
   atlas: HTMLImageElement | null;
 }
 

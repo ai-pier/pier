@@ -17,6 +17,7 @@ interface WorldHudProps {
   powerSave: boolean;
   onToggleSkin(skin: WorldSkin): void;
   onJumpAttention(): void;
+  onJumpUnreadLead(): void;
   onToggleQuota(): void;
   onToggleScope(): void;
   onToggleMenu(): void;
@@ -42,6 +43,7 @@ export function WorldHud({
   powerSave,
   onToggleSkin,
   onJumpAttention,
+  onJumpUnreadLead,
   onToggleQuota,
   onToggleScope,
   onToggleMenu,
@@ -111,6 +113,20 @@ export function WorldHud({
             <span className="pw-dot pw-dot-active" />
             <strong>{totals?.activeWorkers ?? 0}</strong>
           </span>
+
+          {(totals?.unreadLeads ?? 0) > 0 ? (
+            <button
+              type="button"
+              className="pw-stat-chip pw-stat-unread"
+              data-testid="world-unread-jump"
+              onClick={onJumpUnreadLead}
+              title={isEn ? 'Jump to finished unread Lead' : '一键打开好了未读的主控'}
+            >
+              <strong>
+                ✓ {totals?.unreadLeads} {isEn ? 'Ready' : '好了'}
+              </strong>
+            </button>
+          ) : null}
 
           {(totals?.attentionCount ?? 0) > 0 ? (
             <button

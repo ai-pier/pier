@@ -108,6 +108,8 @@ export interface WorldWorker {
   provider?: string;
   role: 'lead' | 'child' | 'member';
   state: WorldWorkerState;
+  unread?: boolean;
+  lastCompletedAt?: string;
   focusText?: string;
   deviceName?: string;
   queuedCount: number;
@@ -115,6 +117,13 @@ export interface WorldWorker {
   attentionSummary?: string;
   cooldownResetsAt?: string;
   cooldownReason?: string;
+  updatedAt: string;
+}
+
+export interface WorldSessionReadRecord {
+  sessionId: string;
+  lastCompletedAt: string | null;
+  lastReadAt: string | null;
   updatedAt: string;
 }
 
@@ -311,6 +320,9 @@ export interface WorldSnapshot {
     queuedMessages: number;
     cooldownReactors: number;
     onlineDevices: number;
+    leadCount: number;
+    workingLeads: number;
+    unreadLeads: number;
   };
 }
 
@@ -337,6 +349,12 @@ export const worldLayoutPutSchema = z.object({
 });
 
 export type WorldLayoutPut = z.infer<typeof worldLayoutPutSchema>;
+
+export const worldMarkReadSchema = z.object({
+  sessionIds: z.array(z.string().trim().min(1).max(200)).min(1).max(64),
+});
+
+export type WorldMarkReadInput = z.infer<typeof worldMarkReadSchema>;
 
 export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
   {

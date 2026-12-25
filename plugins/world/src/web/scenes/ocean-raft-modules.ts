@@ -1,3 +1,4 @@
+import { resolveLeadDutyProfile } from '../../lead-duty.ts';
 import type { WorldBuilding, WorldLevelInfo } from '../../model.ts';
 import { formatCooldownRemaining } from '../iso-math.ts';
 import {
@@ -268,6 +269,8 @@ export function drawRaftModule(
   selected: boolean,
   hovered: boolean,
   hoveredWorkerId: string | null,
+  leadsOnly = false,
+  isEn = false,
 ): {
   buildingHit: RenderedBuildingHitBox;
   workerHits: RenderedWorkerHitBox[];
@@ -436,22 +439,35 @@ export function drawRaftModule(
     );
   }
 
-  // Place our Runtime x Model ocean crew on the raft deck
+  // Place our Runtime x Model ocean crew on the raft deck (Lead Captain front-and-center!)
   const workerHits: RenderedWorkerHitBox[] = [];
+  const hasRealLead = building.leadWorker?.role === 'lead';
+  const duty = hasRealLead
+    ? resolveLeadDutyProfile({
+        buildingTitle: building.title,
+        workerTitle: building.leadWorker!.title,
+        isEn,
+      })
+    : undefined;
+  const visibleWorkers = leadsOnly
+    ? building.workers.filter((w) => w.role === 'lead')
+    : building.workers;
+  const subWorkers = visibleWorkers.filter((w) => w.role !== 'lead');
+  const leadWorkers = visibleWorkers.filter((w) => w.role === 'lead');
+
   const spread = deckW * 0.28;
-  const slots: ReadonlyArray<readonly [number, number]> = [
-    [0, 8],
-    [-spread, 4],
-    [spread, 4],
-    [-spread * 0.55, 15],
-    [spread * 0.55, 15],
-    [-spread * 1.15, -2],
-    [spread * 1.15, -2],
-    [0, 20],
+  const subSlots: ReadonlyArray<readonly [number, number]> = [
+    [-spread, 2],
+    [spread, 2],
+    [-spread * 1.15, -4],
+    [spread * 1.15, -4],
+    [-spread * 0.55, 10],
+    [spread * 0.55, 10],
+    [0, 2],
   ];
 
-  building.workers.forEach((worker, idx) => {
-    const slot = slots[idx % slots.length]!;
+  subWorkers.forEach((worker, idx) => {
+    const slot = subSlots[idx % subSlots.length]!;
     const wx = cx + slot[0];
     const wy = y + slot[1] * z;
     drawPixelCharacter(
@@ -463,24 +479,52 @@ export function drawRaftModule(
       'raft',
       timeSec + idx + phase,
       worker.sessionId === hoveredWorkerId,
+      undefined,
+      isEn,
     );
-    workerHits.push({
-      building,
-      worker,
-      cx: wx,
-      cy: wy - 20 * z,
-      radius: 19 * z,
-    });
+    workerHits.push({ building, worker, cx: wx, cy: wy - 19 * z, radius: 17 * z });
   });
 
-  // Attention exclamation diamond above superstructure
+  leadWorkers.forEach((worker, idx) => {
+    const lx = cx + (idx === 0 ? 0 : (idx % 2 === 1 ? -1 : 1) * 26 * z);
+    const ly = y + 12 * z;
+    const leadDuty = resolveLeadDutyProfile({
+      buildingTitle: building.title,
+      workerTitle: worker.title,
+      isEn,
+    });
+    drawPixelCharacter(
+      ctx,
+      lx,
+      ly,
+      z,
+      worker,
+      'raft',
+      timeSec + idx + phase,
+      worker.sessionId === hoveredWorkerId,
+      leadDuty,
+      isEn,
+    );
+    workerHits.push({ building, worker, cx: lx, cy: ly - 26 * z, radius: 24 * z });
+  });
+
+  // Attention exclamation diamond perched cleanly above superstructure & lead status bubble
   if (building.attentionCount > 0) {
-    drawAttentionAlert(ctx, cx, structY - 42 * z, z, 'raft', building.attentionCount, timeSec);
+    drawAttentionAlert(ctx, cx, structY - 64 * z, z, 'raft', building.attentionCount, timeSec);
   }
 
   // Clean nameplate pill beneath pontoon
-  if (z >= 0.56 || selected || hovered || building.attentionCount > 0) {
-    drawBuildingLabel(ctx, cx, y + deckH * 0.5 + 22 * z, building, pal, z, selected || hovered);
+  if (z >= 0.54 || selected || hovered || building.attentionCount > 0 || hasRealLead) {
+    drawBuildingLabel(
+      ctx,
+      cx,
+      y + deckH * 0.5 + 24 * z,
+      building,
+      pal,
+      z,
+      selected || hovered,
+      duty,
+    );
   }
 
   return {

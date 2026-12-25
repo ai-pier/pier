@@ -10,6 +10,7 @@ import {
   type WorldBuilding,
   type WorldBuildingGrowthRecord,
   type WorldBuildingLayout,
+  type WorldSessionReadRecord,
   type WorldWorker,
   type WorldWorkerState,
 } from './model.ts';
@@ -50,6 +51,7 @@ const GOLDEN_BUILDING_SLOTS: ReadonlyArray<readonly [number, number]> = [
 
 const ACTIVE_COOLDOWN_MAX_AHEAD_MS = 24 * 3600_000;
 const RECENT_FAILURE_WINDOW_MS = 2 * 3600_000;
+const RECENT_LEAD_UNREAD_MS = 30 * 60_000;
 
 function deriveWorkspaceTitle(cwd: string): string {
   const trimmed = cwd.replace(/[\\/]+$/, '');
@@ -148,8 +150,9 @@ function computeBuildingGrowth(input: {
 
 function workerPriority(worker: WorldWorker): number {
   let score = 0;
-  if (worker.role === 'lead') score += 400;
+  if (worker.role === 'lead') score += 450;
   if (worker.state === 'approval') score += 300;
+  else if (worker.unread) score += 270;
   else if (worker.state === 'cooldown') score += 240;
   else if (worker.state === 'working') score += 200;
   else if (worker.state === 'failed') score += 160;
@@ -159,8 +162,10 @@ function workerPriority(worker: WorldWorker): number {
 
 function buildingPriority(building: WorldBuilding): number {
   let score = 0;
-  if (building.attentionCount > 0) score += 400;
-  if (building.activeCount > 0) score += 300;
+  if (building.attentionCount > 0) score += 450;
+  if (building.leadWorker?.role === 'lead' && building.leadWorker.unread) score += 380;
+  if (building.activeCount > 0) score += 320;
+  if (building.leadWorker?.role === 'lead') score += 140;
   if (building.cooldownCount > 0) score += 220;
   if (building.queuedCount > 0) score += 150;
   score += Math.min(building.totalSessions, 20) * 5;
@@ -180,6 +185,7 @@ export interface BuildWorldBuildingsInput {
   attentionItems: readonly AttentionItem[];
   savedLayouts: readonly WorldBuildingLayout[];
   savedGrowth?: readonly WorldBuildingGrowthRecord[];
+  sessionReads?: readonly WorldSessionReadRecord[];
   queueCounts: ReadonlyMap<string, number>;
   modelHints?: ReadonlyMap<string, WorkerModelHint>;
   nowMs: number;
@@ -192,6 +198,9 @@ export interface BuiltWorldBuildings {
   attentionTotal: number;
   queuedTotal: number;
   cooldownTotal: number;
+  leadCount: number;
+  workingLeads: number;
+  unreadLeads: number;
 }
 
 export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorldBuildings {
@@ -219,6 +228,7 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
 
   const layoutMap = new Map(input.savedLayouts.map((l) => [l.groupKey, l]));
   const growthMap = new Map((input.savedGrowth ?? []).map((g) => [g.groupKey, g]));
+  const readMap = new Map((input.sessionReads ?? []).map((r) => [r.sessionId, r]));
   const rawBuildings: WorldBuilding[] = [];
 
   for (const group of groups.values()) {
@@ -240,6 +250,22 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
       const queuedCount = input.queueCounts.get(session.id) ?? 0;
       const modelHint = input.modelHints?.get(session.id);
       const effectiveProvider = modelHint?.provider ?? session.provider;
+      const readRec = readMap.get(session.id);
+      let unread = false;
+      if (state !== 'working') {
+        if (readRec?.lastCompletedAt) {
+          const compMs = Date.parse(readRec.lastCompletedAt);
+          const readMs = readRec.lastReadAt ? Date.parse(readRec.lastReadAt) : Number.NaN;
+          if (Number.isFinite(compMs) && (!Number.isFinite(readMs) || compMs > readMs)) {
+            unread = true;
+          }
+        } else if (role === 'lead' && state === 'idle' && !readRec?.lastReadAt) {
+          const updMs = Date.parse(session.updatedAt);
+          if (Number.isFinite(updMs) && input.nowMs - updMs <= RECENT_LEAD_UNREAD_MS) {
+            unread = true;
+          }
+        }
+      }
       return {
         sessionId: session.id,
         title: session.customTitle?.trim() || session.title || session.nativeId,
@@ -251,6 +277,8 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
         ...(effectiveProvider && { provider: effectiveProvider }),
         role,
         state,
+        ...(unread && { unread: true }),
+        ...(readRec?.lastCompletedAt && { lastCompletedAt: readRec.lastCompletedAt }),
         ...(session.activity.focus?.text && { focusText: session.activity.focus.text }),
         ...(session.device?.name && { deviceName: session.device.name }),
         queuedCount,
@@ -386,6 +414,10 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
   assignBuildingGridSlots(selected, layoutMap);
   enforceWorkerBudget(selected);
 
+  const leadWorkers = selected
+    .filter((b) => b.kind !== 'overflow')
+    .flatMap((b) => b.workers.filter((w) => w.role === 'lead'));
+
   return {
     buildings: selected,
     totalBuildings: rawBuildings.length,
@@ -393,6 +425,9 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
     attentionTotal: rawBuildings.reduce((s, b) => s + b.attentionCount, 0),
     queuedTotal: rawBuildings.reduce((s, b) => s + b.queuedCount, 0),
     cooldownTotal: rawBuildings.reduce((s, b) => s + b.cooldownCount, 0),
+    leadCount: leadWorkers.length,
+    workingLeads: leadWorkers.filter((w) => w.state === 'working').length,
+    unreadLeads: leadWorkers.filter((w) => Boolean(w.unread)).length,
   };
 }
 

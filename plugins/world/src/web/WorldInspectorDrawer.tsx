@@ -1,4 +1,5 @@
 import { resolveCharacterIdentity } from '../character-identity.ts';
+import { resolveLeadDutyProfile } from '../lead-duty.ts';
 import {
   getBuildingTierDef,
   getBuildingTierName,
@@ -137,10 +138,18 @@ export function WorldInspectorDrawer({
                 skin,
                 isEn,
               });
-              const roleBadge =
+              const duty =
                 worker.role === 'lead'
-                  ? `${copy.leadTitle} · ${identity.runtimeRoleTitle}`
-                  : identity.runtimeRoleTitle;
+                  ? resolveLeadDutyProfile({
+                      buildingTitle: building.title,
+                      workerTitle: worker.title,
+                      isEn,
+                    })
+                  : null;
+              const roleBadge = duty
+                ? `${duty.icon} ${isEn ? duty.labelEn : duty.labelZh} · ${identity.runtimeRoleTitle}`
+                : identity.runtimeRoleTitle;
+              const isUnread = Boolean(worker.unread) && worker.state !== 'working';
               return (
                 <li
                   key={worker.sessionId}
@@ -187,6 +196,11 @@ export function WorldInspectorDrawer({
                               ? `${'★'.repeat(identity.model.tierStars)} `
                               : ''}
                             {identity.model.shortLabel}
+                          </span>
+                        ) : null}
+                        {isUnread ? (
+                          <span className="pw-unread-chip">
+                            {isEn ? '✓ Ready · Unread' : '✓ 好了未读'}
                           </span>
                         ) : null}
                       </div>

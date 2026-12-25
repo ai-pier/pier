@@ -103,6 +103,8 @@ export const isoIslandSceneRenderer: WorldSceneRenderer = {
       selectedBuildingId: input.selectedBuildingId,
       hoverBuildingId: input.hoverBuildingId,
       hoverWorkerId: input.hoverWorkerId,
+      leadsOnly: input.leadsOnly,
+      isEn: input.isEn,
       atlas: input.atlas,
     });
   },
