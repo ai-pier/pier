@@ -3,12 +3,17 @@ import test from 'node:test';
 import type { PierEvent, QuotaOverviewItem, Session } from '@ai-pier/core';
 import {
   classifyHudSession,
+  classifyWorkPhase,
   createQuotaOverviewController,
   createSessionHudController,
   deriveHudEntries,
   deriveLeadRoster,
   formatHudCountdown,
+  PLUGIN_STATE_MAX_BYTES,
+  readPluginStateRequest,
   readSessionReadCursorsRequest,
+  readSessionTopologyRequest,
+  writePluginStateRequest,
   type HudScheduler,
   type HudSessionClient,
   type HudTimerHandle,
@@ -543,5 +548,134 @@ test('readSessionReadCursorsRequest chunks >16KB query strings and rejects/strip
       sessionIds: ['__proto__'],
     }),
     /Invalid session ID/,
+  );
+});
+
+test('classifyWorkPhase covers common tools, namespaces, shell disambiguation, and zh/en focus text', () => {
+  assert.equal(classifyWorkPhase('read_file'), 'research');
+  assert.equal(classifyWorkPhase('mcp:grep_search'), 'research');
+  assert.equal(classifyWorkPhase('edit_file'), 'build');
+  assert.equal(classifyWorkPhase('apply_patch'), 'build');
+  assert.equal(classifyWorkPhase('vitest'), 'verify');
+  assert.equal(classifyWorkPhase('playwright'), 'verify');
+  assert.equal(classifyWorkPhase('run_command', 'Running unit tests'), 'verify');
+  assert.equal(classifyWorkPhase('bash', '修改配置文件'), 'build');
+  assert.equal(classifyWorkPhase('shell', '查看 git 日志与代码结构'), 'research');
+  assert.equal(classifyWorkPhase(undefined, '执行全量回归验证与门禁'), 'verify');
+  assert.equal(classifyWorkPhase(null, 'Implementing custom dock component'), 'build');
+  assert.equal(classifyWorkPhase(undefined, '调研插件架构'), 'research');
+  assert.equal(classifyWorkPhase(undefined, undefined), 'research');
+});
+
+test('readSessionTopologyRequest chunks queries and controllers expose topology & quota capability meta', async () => {
+  const seenPaths: string[] = [];
+  const longIds = Array.from(
+    { length: 160 },
+    (_, i) => `topo-session-${String(i).padStart(4, '0')}-${'y'.repeat(90)}`,
+  );
+  const topoRes = await readSessionTopologyRequest(
+    async <T>(path: string): Promise<T> => {
+      seenPaths.push(path);
+      const url = new URL('http://localhost' + path);
+      const ids = (url.searchParams.get('sessionIds') ?? '').split(',').filter(Boolean);
+      const items: Record<string, unknown> = {};
+      for (const id of ids) items[id] = { groupId: 'g1', role: 'lead', badge: 'Lead' };
+      Object.defineProperty(items, '__proto__', { value: { role: 'lead' }, enumerable: true });
+      return { available: true, hasProvider: true, providerCount: 1, items } as T;
+    },
+    { sessionIds: longIds },
+  );
+  assert.ok(seenPaths.length >= 2);
+  assert.equal(topoRes.hasProvider, true);
+  assert.equal(topoRes.available, true);
+  assert.equal(Object.getPrototypeOf(topoRes.items), null);
+  assert.equal(Object.keys(topoRes.items).length, longIds.length);
+  assert.equal(Object.hasOwn(topoRes.items, '__proto__'), false);
+
+  const sessions = [
+    makeSession({ id: 'lead-s', title: 'Lead' }),
+    makeSession({ id: 'child-s', title: 'Child' }),
+  ];
+  const ctrl = createSessionHudController({
+    client: {
+      async list() {
+        return { sessions, issues: [] };
+      },
+      async readSessionReadCursors() {
+        return {};
+      },
+      async markSessionsRead(ids) {
+        const cursors: Record<string, string> = {};
+        for (const id of ids) cursors[id] = '2026-12-25T12:00:00.000Z';
+        return { cursors, updated: cursors };
+      },
+      async readSessionTopology() {
+        return {
+          available: true,
+          hasProvider: true,
+          providerCount: 1,
+          items: {
+            'lead-s': { groupId: 'g1', groupTitle: 'Core', role: 'lead', badge: 'Lead' },
+            'child-s': { groupId: 'g1', role: 'managed_child', isManagedChild: true },
+          },
+        };
+      },
+    },
+    pollIntervalMs: 0,
+  });
+  await ctrl.refresh();
+  const snap = ctrl.getSnapshot();
+  assert.equal(snap.topologyHasProvider, true);
+  assert.equal(snap.topologyAvailable, true);
+  assert.equal(snap.byId.get('lead-s')?.topology?.groupTitle, 'Core');
+  const roster = deriveLeadRoster(snap.entries, { onlyLeads: true });
+  assert.deepEqual(
+    roster.entries.map((e) => e.id),
+    ['lead-s'],
+  );
+  ctrl.dispose();
+
+  const qCtrl = createQuotaOverviewController({
+    client: {
+      async readQuotaOverview() {
+        return {
+          items: [],
+          available: false,
+          hasProvider: false,
+          supportedChannelCount: 0,
+          emptyReason: 'no_provider',
+        };
+      },
+    },
+    pollIntervalMs: 0,
+  });
+  await qCtrl.refresh();
+  assert.equal(qCtrl.getSnapshot().quotaHasProvider, false);
+  assert.equal(qCtrl.getSnapshot().quotaAvailable, false);
+  assert.equal(qCtrl.getSnapshot().emptyReason, 'no_provider');
+  qCtrl.dispose();
+});
+
+test('readPluginStateRequest and writePluginStateRequest validate pluginId, prototype keys, and 64KB limit', async () => {
+  await assert.rejects(
+    readPluginStateRequest(async <T>() => ({ state: null, updatedAt: null }) as T, '../bad'),
+    /Invalid plugin ID/,
+  );
+  await assert.rejects(
+    writePluginStateRequest(
+      async <T>() => ({ state: null, updatedAt: null }) as T,
+      'valid-plugin',
+      { huge: 'z'.repeat(PLUGIN_STATE_MAX_BYTES + 1) },
+    ),
+    /65536/,
+  );
+  const polluted = JSON.parse('{"a":{"prototype":{}}}') as Record<string, unknown>;
+  await assert.rejects(
+    writePluginStateRequest(
+      async <T>() => ({ state: null, updatedAt: null }) as T,
+      'valid-plugin',
+      polluted,
+    ),
+    /Forbidden key/,
   );
 });

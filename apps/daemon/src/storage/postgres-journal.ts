@@ -60,12 +60,15 @@ import { PostgresSessionQueueStore } from './postgres-session-queue.ts';
 import type { SessionQueueStore } from '../session-queue-types.ts';
 import { PostgresSessionReadCursorStore } from './postgres-read-cursors.ts';
 import type { SessionReadCursorStore } from './read-cursors.ts';
+import { PostgresPluginStateStore } from './postgres-plugin-state.ts';
+import type { PluginStateStore } from './plugin-state-store.ts';
 
 export class PostgresJournalStorage extends PostgresJournalSessions implements JournalStorage {
   readonly directory: string;
   readonly workspacePermissionSettings: PostgresWorkspacePermissionSettings;
   readonly sessionQueue: SessionQueueStore;
   readonly readCursors: SessionReadCursorStore;
+  readonly pluginState: PluginStateStore;
   private credentials!: SessionMcpCredentials;
   get sessionCredentials() {
     return this.credentials;
@@ -97,6 +100,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     this.workspacePermissionSettings = new PostgresWorkspacePermissionSettings(runner, tables);
     this.sessionQueue = new PostgresSessionQueueStore(runner, tables);
     this.readCursors = new PostgresSessionReadCursorStore(runner, tables);
+    this.pluginState = new PostgresPluginStateStore(runner, tables);
     this.leaseOwner = new JournalLeaseOwner(leaseOptions);
   }
 

@@ -1,40 +1,54 @@
 import { readQuotaAttribution } from './quota-attribution.ts';
 import {
   markSessionsReadRequest,
+  readPluginStateRequest,
   readQuotaOverviewRequest,
   readSessionReadCursorsRequest,
+  readSessionTopologyRequest,
+  writePluginStateRequest,
   type MarkSessionsReadOptions,
 } from './hud-client.ts';
 import { resolveSessionRequest } from './session-resolve.ts';
 import { cancelSessionQueuedMessage, readSessionQueue } from './session-queue.ts';
+import {
+  createSessionShareRequest,
+  issueSessionGrantRequest,
+  listSessionGrantsRequest,
+  listSessionSharesRequest,
+  revokeSessionGrantRequest,
+  revokeSessionShareRequest,
+  updateSessionSharePasswordRequest,
+} from './session-shares.ts';
 import type { Conversation } from '@ai-pier/core/agent-view';
-import type { Agent, ReplyImage, ResolveSessionInput } from '@ai-pier/core';
 import type {
+  Agent,
   Approval,
   CreateSessionShareInput,
   Decision,
   Detail,
   DetailReadOptions,
-  PierMcpAccess,
+  ExecutionPresetsResponse,
   HistoryPage,
   HistoryRequest,
   IssueSessionGrantInput,
   IssuedSessionGrant,
   LiveConversation,
   Operation,
+  PatchExecutionPreset,
+  PeerMessageReplyMode,
+  PermissionMode,
+  PierMcpAccess,
   QuestionResponse,
   Receipt,
-  ReplyModels,
-  ExecutionPresetsResponse,
-  PatchExecutionPreset,
   RecordExecutionPreset,
+  ReplyImage,
+  ReplyModels,
   ReplySettings,
-  TurnDelivery,
-  PermissionMode,
+  ResolveSessionInput,
+  SessionArchiveResult,
   SessionArtifact,
   SessionGrantSummary,
   SessionMention,
-  SessionArchiveResult,
   SessionRenameResult,
   SessionShare,
   SessionShareStatus,
@@ -45,8 +59,8 @@ import type {
   ShareLoginResult,
   ToolBody,
   ToolBodyRef,
+  TurnDelivery,
 } from '@ai-pier/core';
-import type { PeerMessageReplyMode } from '@ai-pier/core';
 import { WorkspaceClient, type ConversationRead } from './workspace-client.ts';
 import { PierClientError, wrapWriteTransportError } from './transport.ts';
 import type { CreateSessionOptions, ForkSessionOptions } from './session-options.ts';
@@ -68,6 +82,30 @@ export class PierClient extends WorkspaceClient {
   /** Read normalized quota overview items across local and paired devices. */
   readQuotaOverview(options: { deviceId?: string; signal?: AbortSignal } = {}) {
     return readQuotaOverviewRequest((path, init) => this.request(path, init), options);
+  }
+  /** Read sanitized session topology entries and provider availability metadata. */
+  readSessionTopology(options: { sessionIds?: readonly string[]; signal?: AbortSignal } = {}) {
+    return readSessionTopologyRequest((path, init) => this.request(path, init), options);
+  }
+  /** Read per-principal plugin KV state (`{ state: null, updatedAt: null }` when unset). */
+  readPluginState<T extends Record<string, unknown> = Record<string, unknown>>(
+    pluginId: string,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return readPluginStateRequest<T>((path, init) => this.request(path, init), pluginId, options);
+  }
+  /** Persist per-principal plugin KV state (plain JSON object, <= 64 KiB UTF-8). */
+  writePluginState<T extends Record<string, unknown> = Record<string, unknown>>(
+    pluginId: string,
+    state: T,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return writePluginStateRequest<T>(
+      (path, init) => this.request(path, init),
+      pluginId,
+      state,
+      options,
+    );
   }
   /** Read the active durable and native message queue for a session. */
   sessionQueue(sessionId: string, options: { signal?: AbortSignal } = {}) {
@@ -104,29 +142,14 @@ export class PierClient extends WorkspaceClient {
   }
 
   listSessionShares(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<SessionShare[]>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/shares',
-      options,
-    );
+    return listSessionSharesRequest((p, i) => this.request(p, i), sessionId, options);
   }
   createSessionShare(
     sessionId: string,
     input: CreateSessionShareInput,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.request<SessionShare>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/shares',
-      {
-        ...options,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          password: input.password,
-          ...(input.mode !== undefined && { mode: input.mode }),
-          ...(input.ttlHours !== undefined && { ttlHours: input.ttlHours }),
-        }),
-      },
-    );
+    return createSessionShareRequest((p, i) => this.request(p, i), sessionId, input, options);
   }
   updateSessionSharePassword(
     sessionId: string,
@@ -134,52 +157,29 @@ export class PierClient extends WorkspaceClient {
     password: string,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.request<{ ok: true }>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/shares/' + encodeURIComponent(shareId),
-      {
-        ...options,
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
-      },
+    return updateSessionSharePasswordRequest(
+      (p, i) => this.request(p, i),
+      sessionId,
+      shareId,
+      password,
+      options,
     );
   }
   revokeSessionShare(sessionId: string, shareId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<{ ok: true }>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/shares/' + encodeURIComponent(shareId),
-      { ...options, method: 'DELETE' },
-    );
+    return revokeSessionShareRequest((p, i) => this.request(p, i), sessionId, shareId, options);
   }
   issueSessionGrant(
     sessionId: string,
     input: IssueSessionGrantInput = {},
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.request<IssuedSessionGrant>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/grants',
-      {
-        ...options,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...(input.mode !== undefined && { mode: input.mode }),
-          ...(input.ttlSeconds !== undefined && { ttlSeconds: input.ttlSeconds }),
-          ...(input.subject !== undefined && { subject: input.subject }),
-        }),
-      },
-    );
+    return issueSessionGrantRequest((p, i) => this.request(p, i), sessionId, input, options);
   }
   listSessionGrants(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<SessionGrantSummary[]>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/grants',
-      options,
-    );
+    return listSessionGrantsRequest((p, i) => this.request(p, i), sessionId, options);
   }
   revokeSessionGrant(sessionId: string, grantId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<{ ok: true }>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/grants/' + encodeURIComponent(grantId),
-      { ...options, method: 'DELETE' },
-    );
+    return revokeSessionGrantRequest((p, i) => this.request(p, i), sessionId, grantId, options);
   }
   waitSession(
     sessionId: string,

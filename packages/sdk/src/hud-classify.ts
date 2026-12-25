@@ -3,6 +3,7 @@ import {
   sessionRecencyAt,
   type QuotaOverviewItem,
   type Session,
+  type SessionTopologyInfo,
 } from '@ai-pier/core';
 import { isQuotaWindowExhausted, normalizeRoutingProvider } from '@ai-pier/core/routing-quota';
 import { currentQuotaSnapshot } from './hud-quota-model.ts';
@@ -30,11 +31,14 @@ export interface HudSessionEntry {
   unread: boolean;
   readAt?: string;
   cooldown?: HudCooldown;
+  /** Optional sanitized session topology metadata supplied by active topology providers. */
+  topology?: SessionTopologyInfo;
 }
 
 export interface ClassifyHudSessionOptions {
   readAt?: string;
   cooldown?: HudCooldown;
+  topology?: SessionTopologyInfo;
 }
 
 const statusRank: Record<HudSessionStatus, number> = {
@@ -83,6 +87,7 @@ export function classifyHudSession(
     unread,
     ...(options.readAt !== undefined && { readAt: options.readAt }),
     ...(options.cooldown && { cooldown: options.cooldown }),
+    ...(options.topology && { topology: options.topology }),
   };
 }
 
@@ -189,6 +194,7 @@ export interface DeriveHudEntriesInput {
   sessions: readonly Session[];
   readCursors: Readonly<Record<string, string>>;
   quotaItems: readonly QuotaOverviewItem[];
+  topology?: Readonly<Record<string, SessionTopologyInfo>>;
   now: number;
   localDeviceId?: string;
   /** Archived sessions are excluded by default. */
@@ -203,6 +209,10 @@ export function deriveHudEntries(input: DeriveHudEntriesInput): HudSessionEntry[
     const readAt = Object.hasOwn(input.readCursors, session.id)
       ? input.readCursors[session.id]
       : undefined;
+    const topology =
+      input.topology && Object.hasOwn(input.topology, session.id)
+        ? input.topology[session.id]
+        : undefined;
     const cooldown = resolveSessionCooldown(session, input.quotaItems, {
       now: input.now,
       ...(input.localDeviceId && { localDeviceId: input.localDeviceId }),
@@ -211,6 +221,7 @@ export function deriveHudEntries(input: DeriveHudEntriesInput): HudSessionEntry[
       classifyHudSession(session, {
         ...(readAt !== undefined && { readAt }),
         ...(cooldown && { cooldown }),
+        ...(topology && { topology }),
       }),
     );
   }

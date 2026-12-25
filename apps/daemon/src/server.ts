@@ -4,6 +4,8 @@ import { createServerQuotaExhaustions, type QuotaExhaustionStore } from './quota
 import { registerQuotaAttributionRoutes } from './server/quota-attribution.ts';
 import { registerQuotaOverviewRoutes } from './server/quota-overview.ts';
 import { registerReadCursorRoutes } from './server/read-cursors.ts';
+import { registerSessionTopologyRoutes } from './server/session-topology.ts';
+import { registerPluginStateRoutes } from './server/plugin-state.ts';
 import { createSessionSummaryProjector } from './server/session-summary-projector.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -582,6 +584,8 @@ export function buildServer(dependencies: ServerDependencies) {
       registerWorkspaceSettingsRoutes(api, context);
       registerCatalogRoutes(api, context);
       registerReadCursorRoutes(api, context);
+      registerSessionTopologyRoutes(api, context);
+      registerPluginStateRoutes(api, context);
       registerSessionResolveRoutes(api, context);
       registerQuotaAttributionRoutes(api, context);
       registerQuotaOverviewRoutes(api, context);

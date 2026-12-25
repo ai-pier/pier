@@ -502,7 +502,13 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
       headers: adminAuth,
     });
     assert.equal(emptyQuota.statusCode, 200);
-    assert.deepEqual(emptyQuota.json(), { items: [] });
+    assert.deepEqual(emptyQuota.json(), {
+      items: [],
+      available: false,
+      hasProvider: true,
+      supportedChannelCount: 0,
+      emptyReason: 'no_supported_channel',
+    });
     assert.deepEqual(await capturedHost.readQuotaOverview!(), []);
 
     quotaItems = [{ deviceId: 'dev-1', status: 'ready', views: [] }];
@@ -512,7 +518,13 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
       headers: adminAuth,
     });
     assert.equal(populatedQuota.statusCode, 200);
-    assert.deepEqual(populatedQuota.json(), { items: quotaItems });
+    assert.deepEqual(populatedQuota.json(), {
+      items: quotaItems,
+      available: false,
+      hasProvider: true,
+      supportedChannelCount: 0,
+      emptyReason: 'no_supported_channel',
+    });
     assert.deepEqual(await capturedHost.readQuotaOverview!(), quotaItems);
 
     // 4. P1-6: Topology visual label sanitization

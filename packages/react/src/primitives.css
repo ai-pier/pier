@@ -6,6 +6,7 @@
 @import './primitives/pier-select.css';
 @import './primitives/pier-assist-bar.css';
 @import './primitives/pier-hud.css';
+@import './primitives/pier-hud-dock.css';
 
 /* ==========================================================================
    AI Pier SDK Primitives & Progressive Composer Styles

@@ -219,13 +219,19 @@ export {
 export { HudStore, type HudStoreOptions } from './hud-store.ts';
 export {
   createSafeCursorMap,
+  createSafeTopologyMap,
   HUD_READ_CURSOR_MAX_BATCH,
   HUD_READ_CURSOR_QUERY_MAX_BYTES,
   isForbiddenCursorKey,
   markSessionsReadRequest,
+  PLUGIN_STATE_MAX_BYTES,
+  readPluginStateRequest,
   readQuotaOverviewRequest,
   readSessionReadCursorsRequest,
+  readSessionTopologyRequest,
   sanitizeCursorMap,
+  sanitizeTopologyMap,
+  writePluginStateRequest,
   type HudEventStreamSource,
   type HudOnEvent,
   type HudQuotaClient,
@@ -235,6 +241,17 @@ export {
   type MarkSessionsReadOptions,
   type MarkSessionsReadResult,
 } from './hud-client.ts';
+export { classifyWorkPhase, type PierWorkPhase } from './hud-work-phase.ts';
+export {
+  ACTIVE_TOOL_MAX_LENGTH,
+  sanitizeActiveToolName,
+  type PluginStateRecord,
+  type QuotaOverviewEmptyReason,
+  type SessionTopologyEmptyReason,
+  type SessionTopologyInfo,
+  type SessionTopologyResponse,
+  type SessionTopologyRole,
+} from '@ai-pier/core';
 export {
   classifyHudSession,
   compareHudEntries,

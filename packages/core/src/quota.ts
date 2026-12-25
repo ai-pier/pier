@@ -141,6 +141,16 @@ export interface QuotaOverviewItem {
   views: readonly QuotaView[];
 }
 
+export type QuotaOverviewEmptyReason = 'no_provider' | 'no_supported_channel' | 'empty';
+
 export interface QuotaOverviewResponse {
   items: readonly QuotaOverviewItem[];
+  /** True when quota overview capability is active and at least one supported channel can report quota. */
+  available?: boolean;
+  /** True when a quota overview provider or local quota capability is active. */
+  hasProvider?: boolean;
+  /** Number of channels capable of reporting quota snapshots in this response scope. */
+  supportedChannelCount?: number;
+  /** Structured explanation when `items` contains no displayable quota snapshots. */
+  emptyReason?: QuotaOverviewEmptyReason;
 }

@@ -1,5 +1,11 @@
 import type { FastifyInstance } from 'fastify';
-import { PierError, type QuotaOverviewItem, type QuotaOverviewResponse } from '@ai-pier/core';
+import {
+  PierError,
+  type QuotaOverviewEmptyReason,
+  type QuotaOverviewItem,
+  type QuotaOverviewResponse,
+  type QuotaView,
+} from '@ai-pier/core';
 import type { PluginQuotaOverviewProvider } from '@ai-pier/core/plugin';
 import type { DeviceQuotaService } from '../quota-service.ts';
 import type { HubPrincipal } from '../hub-policy.ts';
@@ -15,10 +21,24 @@ export interface QuotaOverviewReaderDeps {
   logWarn(fields: Record<string, unknown>, message: string): void;
 }
 
-export async function readUnifiedQuotaOverview(
+function isSupportedQuotaView(view: QuotaView): boolean {
+  if (view.current.kind === 'available' || Boolean(view.lastSnapshot)) return true;
+  if (view.current.kind === 'unavailable' && view.current.reason === 'unsupported') return false;
+  if (view.capabilities?.passive === true) return true;
+  if (view.capabilities?.active !== undefined && view.capabilities.active !== 'unsupported') {
+    return true;
+  }
+  return view.current.kind !== 'unavailable';
+}
+
+function hasDisplayableQuotaView(view: QuotaView): boolean {
+  return view.current.kind === 'available' || Boolean(view.lastSnapshot);
+}
+
+export async function readUnifiedQuotaOverviewWithMeta(
   deps: QuotaOverviewReaderDeps,
   options?: { request?: unknown; deviceId?: string },
-): Promise<readonly QuotaOverviewItem[]> {
+): Promise<QuotaOverviewResponse> {
   if (options?.request !== undefined && deps.isShareGrant?.(options.request)) {
     throw new PierError('share_scope_denied', '外部分享凭证无权查看额度概览。', 403);
   }
@@ -59,6 +79,7 @@ export async function readUnifiedQuotaOverview(
     }
   }
 
+  let localSupportedChannelCount = 0;
   const shouldCheckLocal =
     Boolean(deps.quota) &&
     !byDevice.has(deps.localDeviceId) &&
@@ -71,9 +92,10 @@ export async function readUnifiedQuotaOverview(
     if (allowedLocal) {
       try {
         const views = await deps.quota.list();
-        const hasObservedQuota = views.some(
-          (view) => view.current.kind === 'available' || Boolean(view.lastSnapshot),
-        );
+        for (const view of views) {
+          if (isSupportedQuotaView(view)) localSupportedChannelCount += 1;
+        }
+        const hasObservedQuota = views.some(hasDisplayableQuotaView);
         if (hasObservedQuota) {
           byDevice.set(deps.localDeviceId, {
             deviceId: deps.localDeviceId,
@@ -92,7 +114,51 @@ export async function readUnifiedQuotaOverview(
     }
   }
 
-  return [...byDevice.values()];
+  const items = [...byDevice.values()];
+  const hasProvider = deps.quotaOverviewProviders.length > 0 || Boolean(deps.quota);
+  let supportedChannelCount = 0;
+  let hasDisplayable = false;
+  for (const item of items) {
+    if (item.status === 'unsupported' || item.status === 'hidden') continue;
+    for (const view of item.views) {
+      if (isSupportedQuotaView(view)) supportedChannelCount += 1;
+      if (hasDisplayableQuotaView(view)) hasDisplayable = true;
+    }
+  }
+  if (!byDevice.has(deps.localDeviceId)) {
+    supportedChannelCount += localSupportedChannelCount;
+  }
+
+  let emptyReason: QuotaOverviewEmptyReason | undefined;
+  let available: boolean;
+  if (!hasProvider) {
+    available = false;
+    emptyReason = 'no_provider';
+  } else if (hasDisplayable) {
+    available = true;
+  } else if (supportedChannelCount === 0) {
+    available = false;
+    emptyReason = 'no_supported_channel';
+  } else {
+    available = true;
+    emptyReason = 'empty';
+  }
+
+  return {
+    items,
+    available,
+    hasProvider,
+    supportedChannelCount,
+    ...(emptyReason !== undefined && { emptyReason }),
+  };
+}
+
+export async function readUnifiedQuotaOverview(
+  deps: QuotaOverviewReaderDeps,
+  options?: { request?: unknown; deviceId?: string },
+): Promise<readonly QuotaOverviewItem[]> {
+  const res = await readUnifiedQuotaOverviewWithMeta(deps, options);
+  return res.items;
 }
 
 export function registerQuotaOverviewRoutes(
@@ -129,7 +195,7 @@ export function registerQuotaOverviewRoutes(
       if (requestedDeviceId && isRemoteDevice(requestedDeviceId)) {
         await assertDeviceOwner(req, requestedDeviceId);
       }
-      const items = await readUnifiedQuotaOverview(
+      return readUnifiedQuotaOverviewWithMeta(
         {
           localDeviceId,
           quota,
@@ -143,7 +209,6 @@ export function registerQuotaOverviewRoutes(
           ...(requestedDeviceId && { deviceId: requestedDeviceId }),
         },
       );
-      return { items };
     },
   );
 }

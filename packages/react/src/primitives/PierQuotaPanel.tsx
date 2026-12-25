@@ -5,6 +5,7 @@ import type {
   HudQuotaClient,
   HudSessionEntry,
   QuotaOverviewController,
+  QuotaOverviewEmptyReason,
   QuotaOverviewSnapshot,
 } from '@ai-pier/sdk';
 import type { PierConnectionProps, PierLocale } from './shared.ts';
@@ -29,7 +30,7 @@ export interface PierQuotaPanelProps extends PierConnectionProps<HudQuotaClient>
   onRefresh?: () => void | Promise<unknown>;
   onError?: (error: Error) => void;
   renderAccount?: (context: PierQuotaPanelAccountContext) => ReactNode;
-  renderEmpty?: () => ReactNode;
+  renderEmpty?: (reason: QuotaOverviewEmptyReason) => ReactNode;
   compact?: boolean;
   locale?: PierLocale;
   className?: string;
@@ -59,6 +60,48 @@ function barLevel(percent: number | undefined, exhausted: boolean): 'ok' | 'warn
   if (exhausted || (percent !== undefined && percent <= 10)) return 'danger';
   if (percent !== undefined && percent <= 30) return 'warn';
   return 'ok';
+}
+
+function quotaEmptyGuidance(
+  reason: QuotaOverviewEmptyReason,
+  locale: PierLocale,
+): { title: string; detail: string } {
+  const isEn = locale === 'en';
+  if (reason === 'no_provider') {
+    return isEn
+      ? {
+          title: 'Basic mode · Quota capability not enabled',
+          detail:
+            'No quota overview provider is active. Enable a quota extension to unlock live remaining shares and reset countdowns.',
+        }
+      : {
+          title: '基础模式 · 未启用额度能力',
+          detail:
+            '当前未启用额度概览提供方，已平滑降级为空态；启用对应扩展能力后可解锁实时剩余额度与冷却倒计时。',
+        };
+  }
+  if (reason === 'no_supported_channel') {
+    return isEn
+      ? {
+          title: 'No quota-capable channels on this device',
+          detail:
+            'Quota overview is enabled, but none of the current runtimes or providers report quota windows.',
+        }
+      : {
+          title: '当前设备暂无支持查额度的通道',
+          detail: '额度概览已启用，但当前配置的运行时或通道均不提供实时额度窗口。',
+        };
+  }
+  return isEn
+    ? {
+        title: 'No quota snapshots yet',
+        detail:
+          'Quota data will appear here automatically after the first observed turn or refresh.',
+      }
+    : {
+        title: '暂无可用额度快照',
+        detail: '完成首次会话观测或点击刷新后，将自动展示各通道剩余额度与重置倒计时。',
+      };
 }
 
 /**
@@ -101,6 +144,14 @@ export function PierQuotaPanel({
 
   const snapshot = externalSnapshot ?? hookQuota;
   const isEn = locale === 'en';
+  const effectiveEmptyReason: QuotaOverviewEmptyReason =
+    snapshot.emptyReason ??
+    (!snapshot.quotaHasProvider
+      ? 'no_provider'
+      : snapshot.supportedChannelCount === 0
+        ? 'no_supported_channel'
+        : 'empty');
+  const guidance = quotaEmptyGuidance(effectiveEmptyReason, locale);
 
   const handleRefresh = () => {
     if (onRefresh) {
@@ -140,17 +191,16 @@ export function PierQuotaPanel({
       </div>
 
       {snapshot.accounts.length === 0 ? (
-        renderEmpty ? (
-          renderEmpty()
-        ) : (
+        snapshot.phase === 'loading' ? (
           <div className="pier-hud-qpanel-empty">
-            {snapshot.phase === 'loading'
-              ? isEn
-                ? 'Loading quota...'
-                : '正在加载额度...'
-              : isEn
-                ? 'No quota sources configured'
-                : '暂无可用额度数据'}
+            {isEn ? 'Loading quota...' : '正在加载额度...'}
+          </div>
+        ) : renderEmpty ? (
+          renderEmpty(effectiveEmptyReason)
+        ) : (
+          <div className="pier-hud-capability-hint" data-empty-reason={effectiveEmptyReason}>
+            <span className="pier-hud-capability-hint-title">{guidance.title}</span>
+            <span>{guidance.detail}</span>
           </div>
         )
       ) : (

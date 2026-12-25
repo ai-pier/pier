@@ -41,10 +41,16 @@ export interface LeadRosterSnapshot {
 
 /**
  * Default lead predicate when neither `isLead` nor `leadIds` is supplied:
- * treats every non-ephemeral, non-hidden session as a lead so standalone hosts
- * work out of the box without plugin coupling.
+ * - Prefers topology role when present (`topology.role === 'lead'`, excluding `managed_child`).
+ * - Falls back gracefully to non-ephemeral, non-hidden sessions when no topology is provided.
  */
-export function defaultIsLeadSession(session: Session): boolean {
+export function defaultIsLeadSession(session: Session, entry?: HudSessionEntry): boolean {
+  const topology = entry?.topology;
+  if (topology) {
+    if (topology.role === 'lead') return true;
+    if (topology.role === 'managed_child' || topology.isManagedChild === true) return false;
+    if (topology.role === 'member') return false;
+  }
   return !session.ephemeral && session.visibility !== 'hidden';
 }
 
@@ -54,7 +60,7 @@ function resolveLeadMatcher(options: DeriveLeadRosterOptions): HudLeadPredicate 
     const set = options.leadIds instanceof Set ? options.leadIds : new Set<string>(options.leadIds);
     return (session) => set.has(session.id);
   }
-  return (session) => defaultIsLeadSession(session);
+  return (session, entry) => defaultIsLeadSession(session, entry);
 }
 
 /**

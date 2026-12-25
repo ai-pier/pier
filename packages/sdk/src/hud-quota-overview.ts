@@ -1,4 +1,8 @@
-import type { QuotaOverviewItem } from '@ai-pier/core';
+import type {
+  QuotaOverviewEmptyReason,
+  QuotaOverviewItem,
+  QuotaOverviewResponse,
+} from '@ai-pier/core';
 import type { HudQuotaClient } from './hud-client.ts';
 import { summarizeQuotaOverview, type HudLocale, type HudQuotaSummary } from './hud-quota-model.ts';
 import { HudTimerSlot, isAbortError, toError } from './hud-runtime.ts';
@@ -11,6 +15,14 @@ export interface QuotaOverviewSnapshot extends HudQuotaSummary {
   error?: Error;
   /** Raw overview items (empty when no quota source or plugin is installed). */
   items: readonly QuotaOverviewItem[];
+  /** True when quota overview capability is active with at least one supported channel. */
+  quotaAvailable: boolean;
+  /** True when a quota overview provider or local quota capability is active. */
+  quotaHasProvider: boolean;
+  /** Number of supported quota channels observed in the response. */
+  supportedChannelCount: number;
+  /** Structured explanation when `accounts` is empty (`no_provider` | `no_supported_channel` | `empty`). */
+  emptyReason?: QuotaOverviewEmptyReason;
   /** True while the page is hidden and every timer is parked. */
   paused: boolean;
   /** Clock used for the countdown values in this snapshot. */
@@ -54,6 +66,10 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
   private abort: AbortController | undefined;
   private inflight: Promise<void> | undefined;
   private lastFetchedAt = 0;
+  private quotaAvailable = false;
+  private quotaHasProvider = false;
+  private supportedChannelCount = 0;
+  private emptyReason: QuotaOverviewEmptyReason | undefined = 'no_provider';
 
   constructor(options: QuotaOverviewControllerOptions) {
     const scheduler = options.scheduler;
@@ -63,6 +79,10 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
         items: [],
         accounts: [],
         exhaustedCount: 0,
+        quotaAvailable: false,
+        quotaHasProvider: false,
+        supportedChannelCount: 0,
+        emptyReason: 'no_provider',
         paused: false,
         now: (scheduler ?? { now: () => Date.now() }).now(),
       },
@@ -111,6 +131,7 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
         });
         if (abort.signal.aborted) return;
         const items = Array.isArray(response?.items) ? response.items : [];
+        this.applyCapabilityMeta(response, items);
         this.lastFetchedAt = this.scheduler.now();
         this.publish(items, 'ready', undefined);
       } catch (cause) {
@@ -165,6 +186,40 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
     if (current.paused !== paused) this.setSnapshot({ ...current, paused });
   }
 
+  private applyCapabilityMeta(
+    response: QuotaOverviewResponse | undefined,
+    items: readonly QuotaOverviewItem[],
+  ): void {
+    const hasItems = items.some((item) => item.views.length > 0);
+    this.quotaHasProvider =
+      typeof response?.hasProvider === 'boolean' ? response.hasProvider : hasItems;
+    this.supportedChannelCount =
+      typeof response?.supportedChannelCount === 'number' &&
+      Number.isFinite(response.supportedChannelCount) &&
+      response.supportedChannelCount >= 0
+        ? Math.trunc(response.supportedChannelCount)
+        : items.reduce((sum, item) => sum + item.views.length, 0);
+    this.quotaAvailable =
+      typeof response?.available === 'boolean'
+        ? response.available
+        : this.quotaHasProvider && (hasItems || this.supportedChannelCount > 0);
+    if (
+      response?.emptyReason === 'no_provider' ||
+      response?.emptyReason === 'no_supported_channel' ||
+      response?.emptyReason === 'empty'
+    ) {
+      this.emptyReason = response.emptyReason;
+    } else if (!this.quotaHasProvider) {
+      this.emptyReason = 'no_provider';
+    } else if (!hasItems && this.supportedChannelCount === 0) {
+      this.emptyReason = 'no_supported_channel';
+    } else if (!hasItems) {
+      this.emptyReason = 'empty';
+    } else {
+      this.emptyReason = undefined;
+    }
+  }
+
   private publish(
     items: readonly QuotaOverviewItem[],
     phase: HudLoadPhase,
@@ -172,11 +227,24 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
   ): void {
     const now = this.scheduler.now();
     const summary = summarizeQuotaOverview(items, now, this.locale);
+    const derivedEmptyReason: QuotaOverviewEmptyReason | undefined =
+      summary.accounts.length > 0
+        ? undefined
+        : (this.emptyReason ??
+          (!this.quotaHasProvider
+            ? 'no_provider'
+            : this.supportedChannelCount === 0
+              ? 'no_supported_channel'
+              : 'empty'));
     this.setSnapshot({
       ...summary,
       phase,
       ...(error && { error }),
       items,
+      quotaAvailable: this.quotaAvailable,
+      quotaHasProvider: this.quotaHasProvider,
+      supportedChannelCount: this.supportedChannelCount,
+      ...(derivedEmptyReason !== undefined && { emptyReason: derivedEmptyReason }),
       paused: !this.pageVisible,
       now,
     });

@@ -78,6 +78,10 @@ export interface UsePierSessionHudStateReturn {
   counts: ComputedRef<SessionHudSnapshot['counts']>;
   unreadIds: ComputedRef<SessionHudSnapshot['unreadIds']>;
   readCursors: ComputedRef<SessionHudSnapshot['readCursors']>;
+  topology: ComputedRef<SessionHudSnapshot['topology']>;
+  topologyAvailable: ComputedRef<boolean>;
+  topologyHasProvider: ComputedRef<boolean>;
+  topologyEmptyReason: ComputedRef<SessionHudSnapshot['topologyEmptyReason']>;
   phase: ComputedRef<SessionHudSnapshot['phase']>;
   error: ComputedRef<Error | undefined>;
   paused: ComputedRef<boolean>;
@@ -144,6 +148,10 @@ export function usePierSessionHudState(
     counts: computed(() => snapshot.value.counts),
     unreadIds: computed(() => snapshot.value.unreadIds),
     readCursors: computed(() => snapshot.value.readCursors),
+    topology: computed(() => snapshot.value.topology),
+    topologyAvailable: computed(() => snapshot.value.topologyAvailable),
+    topologyHasProvider: computed(() => snapshot.value.topologyHasProvider),
+    topologyEmptyReason: computed(() => snapshot.value.topologyEmptyReason),
     phase: computed(() => snapshot.value.phase),
     error: computed(() => snapshot.value.error),
     paused: computed(() => snapshot.value.paused),
@@ -173,6 +181,10 @@ export interface UsePierLeadRosterReturn {
   allCounts: ComputedRef<LeadRosterSnapshot['allCounts']>;
   unreadIds: ComputedRef<LeadRosterSnapshot['unreadIds']>;
   onlyLeads: Ref<boolean>;
+  topology: ComputedRef<SessionHudSnapshot['topology']>;
+  topologyAvailable: ComputedRef<boolean>;
+  topologyHasProvider: ComputedRef<boolean>;
+  topologyEmptyReason: ComputedRef<SessionHudSnapshot['topologyEmptyReason']>;
   phase: ComputedRef<SessionHudSnapshot['phase']>;
   error: ComputedRef<Error | undefined>;
   paused: ComputedRef<boolean>;
@@ -231,6 +243,10 @@ export function usePierLeadRoster(options: UsePierLeadRosterOptions = {}): UsePi
     allCounts: computed(() => roster.value.allCounts),
     unreadIds: computed(() => roster.value.unreadIds),
     onlyLeads,
+    topology: hud.topology,
+    topologyAvailable: hud.topologyAvailable,
+    topologyHasProvider: hud.topologyHasProvider,
+    topologyEmptyReason: hud.topologyEmptyReason,
     phase: hud.phase,
     error: hud.error,
     paused: hud.paused,
@@ -266,6 +282,10 @@ export interface UsePierQuotaOverviewReturn {
   minRemainingPercent: ComputedRef<number | undefined>;
   nextResetAt: ComputedRef<string | undefined>;
   nextResetInMs: ComputedRef<number | undefined>;
+  quotaAvailable: ComputedRef<boolean>;
+  quotaHasProvider: ComputedRef<boolean>;
+  supportedChannelCount: ComputedRef<number>;
+  emptyReason: ComputedRef<QuotaOverviewSnapshot['emptyReason']>;
   phase: ComputedRef<QuotaOverviewSnapshot['phase']>;
   error: ComputedRef<Error | undefined>;
   paused: ComputedRef<boolean>;
@@ -330,6 +350,10 @@ export function usePierQuotaOverview(
     minRemainingPercent: computed(() => snapshot.value.minRemainingPercent),
     nextResetAt: computed(() => snapshot.value.nextResetAt),
     nextResetInMs: computed(() => snapshot.value.nextResetInMs),
+    quotaAvailable: computed(() => snapshot.value.quotaAvailable),
+    quotaHasProvider: computed(() => snapshot.value.quotaHasProvider),
+    supportedChannelCount: computed(() => snapshot.value.supportedChannelCount),
+    emptyReason: computed(() => snapshot.value.emptyReason),
     phase: computed(() => snapshot.value.phase),
     error: computed(() => snapshot.value.error),
     paused: computed(() => snapshot.value.paused),
