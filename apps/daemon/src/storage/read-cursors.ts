@@ -9,6 +9,16 @@ export const READ_CURSOR_MAX_TIMESTAMP_LENGTH = 64;
 const ISO_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
+const FORBIDDEN_READ_CURSOR_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isForbiddenReadCursorKey(key: string): boolean {
+  return FORBIDDEN_READ_CURSOR_KEYS.has(key);
+}
+
+export function createSafeCursorMap(): Record<string, string> {
+  return Object.create(null) as Record<string, string>;
+}
+
 export interface ReadCursorWriteResult {
   /** Latest persisted read timestamps for all requested session IDs. */
   cursors: Record<string, string>;
@@ -36,7 +46,11 @@ export function normalizeReadCursorPrincipal(principalId?: string): string {
 
 export function normalizeReadCursorSessionId(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > READ_CURSOR_MAX_SESSION_ID_LENGTH) {
+  if (
+    !trimmed ||
+    trimmed.length > READ_CURSOR_MAX_SESSION_ID_LENGTH ||
+    FORBIDDEN_READ_CURSOR_KEYS.has(trimmed)
+  ) {
     throw new PierError('invalid_request', 'sessionId 格式无效或长度超出限制。', 400);
   }
   return trimmed;

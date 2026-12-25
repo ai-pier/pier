@@ -3,6 +3,7 @@ import type { PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
+import { createSafeCursorMap, isForbiddenReadCursorKey } from './storage/read-cursors.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 import type { MaybePromise } from './storage/types.ts';
 
@@ -115,13 +116,21 @@ export function eventRoutes(
         if (message.type === 'session.read_cursors.updated') {
           const clientPrincipalId = readPrincipalId?.(req);
           if (!clientPrincipalId || clientPrincipalId !== message.principalId) return;
-          const filteredCursors: Record<string, string> = {};
+          const filteredCursors = createSafeCursorMap();
           if (req.query.session) {
-            const match = message.cursors[req.query.session];
-            if (!match) return;
-            filteredCursors[req.query.session] = match;
+            if (
+              !isForbiddenReadCursorKey(req.query.session) &&
+              Object.hasOwn(message.cursors, req.query.session)
+            ) {
+              const match = message.cursors[req.query.session];
+              if (match) filteredCursors[req.query.session] = match;
+            }
           } else {
-            Object.assign(filteredCursors, message.cursors);
+            for (const [sid, readAt] of Object.entries(message.cursors)) {
+              if (!isForbiddenReadCursorKey(sid)) {
+                filteredCursors[sid] = readAt;
+              }
+            }
           }
           const sessionIds = Object.keys(filteredCursors);
           if (!sessionIds.length) return;

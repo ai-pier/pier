@@ -5,12 +5,21 @@ import {
   READ_CURSOR_MAX_BATCH,
   READ_CURSOR_MAX_SESSION_ID_LENGTH,
   READ_CURSOR_MAX_TIMESTAMP_LENGTH,
+  createSafeCursorMap,
+  isForbiddenReadCursorKey,
   normalizeReadCursorPrincipal,
   normalizeReadCursorTimestamp,
 } from '../storage/read-cursors.ts';
 import type { ServerContext } from '../server.ts';
 
-const sessionIdSchema = z.string().trim().min(1).max(READ_CURSOR_MAX_SESSION_ID_LENGTH);
+const sessionIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(READ_CURSOR_MAX_SESSION_ID_LENGTH)
+  .refine((value) => !isForbiddenReadCursorKey(value), {
+    message: 'Forbidden sessionId key',
+  });
 
 const isoTimestampSchema = z
   .string()
@@ -118,9 +127,12 @@ export function registerReadCursorRoutes(
       const principal = principals.get(req);
       const principalId = normalizeReadCursorPrincipal(principal?.id);
 
-      const updates: Record<string, string> = {};
+      const updates = createSafeCursorMap();
       if ('cursors' in parsed.data) {
         for (const [sessionId, readAt] of Object.entries(parsed.data.cursors)) {
+          if (isForbiddenReadCursorKey(sessionId)) {
+            throw new PierError('invalid_request', 'sessionId 包含非法保留键名。', 400);
+          }
           updates[sessionId] = normalizeReadCursorTimestamp(readAt);
         }
       } else {
@@ -128,6 +140,9 @@ export function registerReadCursorRoutes(
           ? normalizeReadCursorTimestamp(parsed.data.readAt)
           : new Date().toISOString();
         for (const sessionId of parsed.data.sessionIds) {
+          if (isForbiddenReadCursorKey(sessionId)) {
+            throw new PierError('invalid_request', 'sessionId 包含非法保留键名。', 400);
+          }
           updates[sessionId] = stamp;
         }
       }

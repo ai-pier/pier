@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { compareIsoTimestamps } from '@ai-pier/core';
 import {
+  createSafeCursorMap,
+  isForbiddenReadCursorKey,
   normalizeReadCursorPrincipal,
   normalizeReadCursorSessionIds,
   normalizeReadCursorUpdates,
@@ -29,7 +31,7 @@ export class SqliteSessionReadCursorStore implements SessionReadCursorStore {
   async get(principalId: string, sessionIds?: readonly string[]): Promise<Record<string, string>> {
     const principal = normalizeReadCursorPrincipal(principalId);
     const filteredIds = normalizeReadCursorSessionIds(sessionIds);
-    const result: Record<string, string> = {};
+    const result = createSafeCursorMap();
     if (filteredIds !== undefined) {
       if (filteredIds.length === 0) return result;
       const placeholders = filteredIds.map(() => '?').join(', ');
@@ -41,7 +43,9 @@ export class SqliteSessionReadCursorStore implements SessionReadCursorStore {
         )
         .all(principal, ...filteredIds) as Array<{ session_id: string; read_at: string }>;
       for (const row of rows) {
-        result[row.session_id] = row.read_at;
+        if (!isForbiddenReadCursorKey(row.session_id)) {
+          result[row.session_id] = row.read_at;
+        }
       }
       return result;
     }
@@ -53,7 +57,9 @@ export class SqliteSessionReadCursorStore implements SessionReadCursorStore {
       )
       .all(principal) as Array<{ session_id: string; read_at: string }>;
     for (const row of rows) {
-      result[row.session_id] = row.read_at;
+      if (!isForbiddenReadCursorKey(row.session_id)) {
+        result[row.session_id] = row.read_at;
+      }
     }
     return result;
   }
@@ -64,8 +70,8 @@ export class SqliteSessionReadCursorStore implements SessionReadCursorStore {
   ): Promise<ReadCursorWriteResult> {
     const principal = normalizeReadCursorPrincipal(principalId);
     const entries = normalizeReadCursorUpdates(updates);
-    const cursors: Record<string, string> = {};
-    const changed: Record<string, string> = {};
+    const cursors = createSafeCursorMap();
+    const changed = createSafeCursorMap();
     if (entries.length === 0) return { cursors, changed };
 
     const now = new Date().toISOString();

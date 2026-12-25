@@ -29,7 +29,11 @@ import {
   sanitizeTopologyAccentColor,
   sanitizeTopologyBadge,
 } from '../apps/daemon/src/server/topology-sanitize.ts';
+import { createSessionSummaryProjector } from '../apps/daemon/src/server/session-summary-projector.ts';
+import { readUnifiedQuotaOverview } from '../apps/daemon/src/server/quota-overview.ts';
 import { hashNewPassword } from '../apps/daemon/src/server/access-helpers.ts';
+import { PierError } from '../packages/core/src/index.ts';
+import type { EventStorage } from '../apps/daemon/src/storage/event-types.ts';
 
 async function createPgliteReadCursorStore(schema: string): Promise<{
   store: SessionReadCursorStore;
@@ -88,44 +92,49 @@ async function runReadCursorStorageContract(
     const s1 = 'claude.aaaaaaaaaaaaaaaaaaaaaaaa.s1';
     const s2 = 'claude.aaaaaaaaaaaaaaaaaaaaaaaa.s2';
 
-    assert.deepEqual(await store.get('alice'), {});
+    const plain = (obj: Record<string, string>) => {
+      assert.equal(Object.getPrototypeOf(obj), null);
+      return { ...obj };
+    };
+
+    assert.deepEqual(plain(await store.get('alice')), {});
 
     const w1 = await store.markRead('alice', {
       [s1]: '2026-12-25T10:00:00.000Z',
       [s2]: '2026-12-25T10:05:00+00:00',
     });
-    assert.deepEqual(w1.cursors, {
+    assert.deepEqual(plain(w1.cursors), {
       [s1]: '2026-12-25T10:00:00.000Z',
       [s2]: '2026-12-25T10:05:00.000Z',
     });
-    assert.deepEqual(w1.changed, w1.cursors);
+    assert.deepEqual(plain(w1.changed), plain(w1.cursors));
 
     // Monotonic non-regression: earlier timestamp must not overwrite later timestamp
     const w2 = await store.markRead('alice', {
       [s1]: '2026-12-25T09:00:00.000Z',
       [s2]: '2026-12-25T10:10:00.000Z',
     });
-    assert.deepEqual(w2.cursors, {
+    assert.deepEqual(plain(w2.cursors), {
       [s1]: '2026-12-25T10:00:00.000Z',
       [s2]: '2026-12-25T10:10:00.000Z',
     });
-    assert.deepEqual(w2.changed, {
+    assert.deepEqual(plain(w2.changed), {
       [s2]: '2026-12-25T10:10:00.000Z',
     });
 
     // Principal isolation: bob cannot see alice's cursors
-    assert.deepEqual(await store.get('bob'), {});
+    assert.deepEqual(plain(await store.get('bob')), {});
     await store.markRead('bob', { [s1]: '2026-12-25T08:00:00.000Z' });
-    assert.deepEqual(await store.get('bob', [s1, s2]), {
+    assert.deepEqual(plain(await store.get('bob', [s1, s2])), {
       [s1]: '2026-12-25T08:00:00.000Z',
     });
-    assert.deepEqual(await store.get('alice', [s1]), {
+    assert.deepEqual(plain(await store.get('alice', [s1])), {
       [s1]: '2026-12-25T10:00:00.000Z',
     });
 
     if (reopen) {
       const reopened = await reopen();
-      assert.deepEqual(await reopened.get('alice'), {
+      assert.deepEqual(plain(await reopened.get('alice')), {
         [s1]: '2026-12-25T10:00:00.000Z',
         [s2]: '2026-12-25T10:10:00.000Z',
       });
@@ -340,6 +349,26 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
     });
     assert.equal(extraFieldRes.statusCode, 400);
 
+    // P1 regression: prototype pollution keys must be rejected with 400 and never persisted
+    for (const badPayload of [
+      { sessionIds: ['__proto__'] },
+      { sessionIds: ['constructor'] },
+      { cursors: { prototype: '2026-12-25T10:00:00.000Z' } },
+    ]) {
+      const badRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions/read-cursors',
+        headers: adminAuth,
+        payload: badPayload,
+      });
+      assert.equal(badRes.statusCode, 400);
+    }
+    assert.deepEqual({ ...(await journal.readCursors.get('admin')) }, {});
+    await assert.rejects(
+      () => capturedHost!.markSessionsRead!(['__proto__']),
+      (err: unknown) => err instanceof PierError && err.status === 400,
+    );
+
     const postAdmin = await app.inject({
       method: 'POST',
       url: '/api/sessions/read-cursors',
@@ -429,9 +458,14 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
       principalId: 'bob',
       readAt: '2026-12-25T10:06:00.000Z',
     });
-    assert.deepEqual(hostCursors, { [betaId]: '2026-12-25T10:06:00.000Z' });
+    assert.deepEqual({ ...hostCursors }, { [betaId]: '2026-12-25T10:06:00.000Z' });
     assert.deepEqual(
-      await capturedHost.readSessionReadCursors!({ principalId: 'bob', sessionIds: [betaId] }),
+      {
+        ...(await capturedHost.readSessionReadCursors!({
+          principalId: 'bob',
+          sessionIds: [betaId],
+        })),
+      },
       { [betaId]: '2026-12-25T10:06:00.000Z' },
     );
 
@@ -574,4 +608,123 @@ test('P1-6: topology sanitizer unit edge cases', () => {
     badge: 'OK',
   });
   assert.deepEqual(cleaned, { groupId: 'g1', accentColor: 'blue', badge: 'OK' });
+});
+
+test('R1 P2 regression: readUnifiedQuotaOverview enforces share grant 403, fail-closed unknown request, and remote device ownership', async () => {
+  const shareReq = { id: 'share-req' };
+  const unknownReq = { id: 'unknown-req' };
+  const userReq = { id: 'user-req' };
+  let localCalled = false;
+  let remoteCheckCalled = '';
+
+  const deps = {
+    localDeviceId: 'hub-local',
+    quota: {
+      async list() {
+        localCalled = true;
+        return [
+          {
+            target: {
+              deviceId: 'hub-local',
+              sourceBindingId: 'claude.1',
+              owner: { kind: 'runtime' as const, agent: 'claude' },
+              quotaScopeId: 'scope-1',
+              accountGeneration: 'gen-1',
+            },
+            current: {
+              kind: 'available' as const,
+              snapshot: {
+                version: 1 as const,
+                target: {
+                  deviceId: 'hub-local',
+                  sourceBindingId: 'claude.1',
+                  owner: { kind: 'runtime' as const, agent: 'claude' },
+                  quotaScopeId: 'scope-1',
+                  accountGeneration: 'gen-1',
+                },
+                label: 'Claude',
+                observedAt: '2026-12-25T10:00:00.000Z',
+                completeness: 'complete' as const,
+                windows: [],
+              },
+            },
+            freshness: 'fresh' as const,
+            connectivity: 'online' as const,
+          },
+        ];
+      },
+    },
+    quotaOverviewProviders: [],
+    getPrincipal: (req: unknown) =>
+      req === userReq ? { id: 'alice', role: 'user' as const } : undefined,
+    isShareGrant: (req: unknown) => req === shareReq,
+    assertRemoteDeviceOwner: async (_req: unknown, deviceId: string) => {
+      remoteCheckCalled = deviceId;
+      throw new PierError('device_access_denied', '无权访问该设备。', 403);
+    },
+    logWarn: () => {},
+  };
+
+  await assert.rejects(
+    () => readUnifiedQuotaOverview(deps, { request: shareReq }),
+    (err: unknown) =>
+      err instanceof PierError && err.status === 403 && err.code === 'share_scope_denied',
+  );
+  assert.equal(localCalled, false);
+
+  // Unknown request with no resolved principal must fail closed and never read local admin quota
+  const unknownItems = await readUnifiedQuotaOverview(deps, { request: unknownReq });
+  assert.deepEqual(unknownItems, []);
+  assert.equal(localCalled, false);
+
+  // Remote device ownership check must be enforced
+  await assert.rejects(
+    () => readUnifiedQuotaOverview(deps, { request: userReq, deviceId: 'remote-dev-9' }),
+    (err: unknown) =>
+      err instanceof PierError && err.status === 403 && err.code === 'device_access_denied',
+  );
+  assert.equal(remoteCheckCalled, 'remote-dev-9');
+});
+
+test('R1 P2 regression: sessionSummaryProjector retries hydration after transient initial failure', async () => {
+  let attempts = 0;
+  const sid = 'claude.aaaaaaaaaaaaaaaaaaaaaaaa.retry-1';
+  const fakeEvents = {
+    subscribe() {
+      return () => {};
+    },
+    async lastCompletedTimestamps() {
+      attempts += 1;
+      if (attempts === 1) throw new Error('transient db outage');
+      return new Map([[sid, '2026-12-25T11:22:33.000Z']]);
+    },
+  } as unknown as EventStorage;
+
+  const projector = createSessionSummaryProjector({ events: fakeEvents });
+  try {
+    const baseSession = {
+      id: sid,
+      nativeId: 'retry-1',
+      agent: 'claude',
+      title: 'Retry',
+      cwd: '/tmp/repo',
+      updatedAt: '2026-12-25T10:00:00.000Z',
+      activity: { state: 'idle' as const },
+    };
+
+    await assert.rejects(() => projector.projectSession(sid, baseSession), /transient db outage/);
+    assert.equal(attempts, 1);
+
+    // Second call must retry hydration and recover persisted lastCompletedAt
+    const recovered = await projector.projectSession(sid, baseSession);
+    assert.equal(attempts, 2);
+    assert.equal(recovered.lastCompletedAt, '2026-12-25T11:22:33.000Z');
+
+    // Third call uses cached hydration without hitting DB again
+    const cached = await projector.projectSession(sid, baseSession);
+    assert.equal(attempts, 2);
+    assert.equal(cached.lastCompletedAt, '2026-12-25T11:22:33.000Z');
+  } finally {
+    projector.close();
+  }
 });

@@ -142,22 +142,31 @@ test('P0-2: pushOverlayLayer handles desktop Escape LIFO stack and mobile back s
   fakeWindow.dispatchEvent(makeEsc());
   assert.deepEqual(dismissed, ['B']);
 
-  // Mobile viewport: back pops topmost overlay
+  // Mobile viewport: back pops topmost overlay and removes its cleanup entry (no closure accumulation)
   isMobile = true;
   resetHistory('?view=custom:board');
   const mobileDismissed: string[] = [];
   const scoped = overlayStackMod.createScopedOverlayStack();
   scoped.push(() => mobileDismissed.push('M1'));
   scoped.push(() => mobileDismissed.push('M2'));
+  assert.equal(scoped.size(), 2);
   assert.equal(histEntries.length, 3);
 
   fakeHistory.go(-1);
   await settle();
   assert.deepEqual(mobileDismissed, ['M2']);
+  assert.equal(scoped.size(), 1);
 
-  // Unmount cleanup releases remaining mobile layer cleanly
+  // Desktop Escape also removes the dismissed entry from scoped cleanups immediately
+  fakeWindow.dispatchEvent(makeEsc());
+  await settle();
+  assert.deepEqual(mobileDismissed, ['M2', 'M1']);
+  assert.equal(scoped.size(), 0);
+
+  // Unmount cleanup is a clean no-op with zero lingering entries
   scoped.disposeAll();
   await settle();
+  assert.equal(scoped.size(), 0);
   assert.equal(winListeners.get('keydown')?.size ?? 0, 0);
 });
 

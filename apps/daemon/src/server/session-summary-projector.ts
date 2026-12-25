@@ -125,8 +125,8 @@ export function createSessionSummaryProjector(deps: {
               recordCompleted(sessionId, at);
             }
           }
-        } finally {
           hydrated = true;
+        } finally {
           hydrating = undefined;
         }
       })();

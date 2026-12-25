@@ -80,18 +80,23 @@ export function createScopedOverlayStack() {
   return {
     push(onDismiss: () => void): () => void {
       let release: (() => void) | undefined;
+      let cleanup: (() => void) | undefined;
       const wrapped = () => {
-        if (release) cleanups.delete(release);
+        if (cleanup) cleanups.delete(cleanup);
+        release = undefined;
         onDismiss();
       };
       release = pushOverlayLayer(wrapped);
-      const cleanup = () => {
-        cleanups.delete(cleanup);
+      cleanup = () => {
+        if (cleanup) cleanups.delete(cleanup);
         release?.();
         release = undefined;
       };
       cleanups.add(cleanup);
       return cleanup;
+    },
+    size(): number {
+      return cleanups.size;
     },
     disposeAll() {
       for (const cleanup of [...cleanups]) {

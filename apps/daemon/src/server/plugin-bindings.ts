@@ -19,7 +19,9 @@ import { FederatedService } from '../federated-service.ts';
 import { type HubPrincipal } from '../hub-policy.ts';
 import { normalizeSessionReference } from '../permission-defaults.ts';
 import {
+  createSafeCursorMap,
   normalizeReadCursorPrincipal,
+  normalizeReadCursorSessionId,
   normalizeReadCursorTimestamp,
 } from '../storage/read-cursors.ts';
 import { readUnifiedQuotaOverview } from './quota-overview.ts';
@@ -46,6 +48,8 @@ export function createPluginBindings({
   filterCatalogForPrincipal,
   authorizePrincipalSession,
   authorizePluginResource,
+  isRemoteDevice,
+  assertDeviceOwner,
   trustedCallers,
   sessionCredentialHeader,
   assertPluginCallScope,
@@ -98,6 +102,13 @@ export function createPluginBindings({
           quotaOverviewProviders,
           getPrincipal: (request) =>
             request && typeof request === 'object' ? principals.get(request) : undefined,
+          isShareGrant: (request) =>
+            Boolean(request && typeof request === 'object' && shareGrants.has(request)),
+          assertRemoteDeviceOwner: async (request, deviceId) => {
+            if (isRemoteDevice(deviceId)) {
+              await assertDeviceOwner(request as object, deviceId);
+            }
+          },
           logWarn: (fields, message) => app.log.warn(fields, message),
         },
         options,
@@ -114,8 +125,9 @@ export function createPluginBindings({
       const readAt = options?.readAt
         ? normalizeReadCursorTimestamp(options.readAt)
         : new Date().toISOString();
-      const updates: Record<string, string> = {};
-      for (const sessionId of sessionIds) {
+      const updates = createSafeCursorMap();
+      for (const rawId of sessionIds) {
+        const sessionId = normalizeReadCursorSessionId(rawId);
         updates[sessionId] = readAt;
       }
       const { cursors, changed } = await journal.readCursors.markRead(principalId, updates);

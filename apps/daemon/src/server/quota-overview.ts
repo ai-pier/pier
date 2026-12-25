@@ -10,6 +10,8 @@ export interface QuotaOverviewReaderDeps {
   quota?: Pick<DeviceQuotaService, 'list'>;
   quotaOverviewProviders: readonly { pluginId: string; provider: PluginQuotaOverviewProvider }[];
   getPrincipal(request: unknown): HubPrincipal | undefined;
+  isShareGrant?(request: unknown): boolean;
+  assertRemoteDeviceOwner?(request: unknown, deviceId: string): Promise<void>;
   logWarn(fields: Record<string, unknown>, message: string): void;
 }
 
@@ -17,7 +19,13 @@ export async function readUnifiedQuotaOverview(
   deps: QuotaOverviewReaderDeps,
   options?: { request?: unknown; deviceId?: string },
 ): Promise<readonly QuotaOverviewItem[]> {
+  if (options?.request !== undefined && deps.isShareGrant?.(options.request)) {
+    throw new PierError('share_scope_denied', '外部分享凭证无权查看额度概览。', 403);
+  }
   const requestedDeviceId = options?.deviceId?.trim() || undefined;
+  if (options?.request !== undefined && requestedDeviceId && deps.assertRemoteDeviceOwner) {
+    await deps.assertRemoteDeviceOwner(options.request, requestedDeviceId);
+  }
   const byDevice = new Map<string, QuotaOverviewItem>();
 
   for (const { pluginId, provider } of deps.quotaOverviewProviders) {
@@ -57,8 +65,9 @@ export async function readUnifiedQuotaOverview(
     (!requestedDeviceId || requestedDeviceId === deps.localDeviceId);
 
   if (shouldCheckLocal && deps.quota) {
-    const principal = options?.request ? deps.getPrincipal(options.request) : undefined;
-    const allowedLocal = !principal || principal.role === 'admin';
+    const hasRequest = options?.request !== undefined;
+    const principal = hasRequest ? deps.getPrincipal(options?.request) : undefined;
+    const allowedLocal = hasRequest ? principal?.role === 'admin' : true;
     if (allowedLocal) {
       try {
         const views = await deps.quota.list();
