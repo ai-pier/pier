@@ -497,14 +497,45 @@ function assignBuildingGridSlots(
 
 function enforceWorkerBudget(buildings: WorldBuilding[]): void {
   let budget = WORLD_MAX_TOTAL_WORKERS;
-  for (const building of buildings) {
-    if (budget <= 0) {
-      building.workers = [];
-    } else if (building.workers.length > budget) {
-      building.workers = building.workers.slice(0, budget);
-      budget = 0;
-    } else {
-      budget -= building.workers.length;
+  const allocated: WorldWorker[][] = buildings.map(() => []);
+  const queues: WorldWorker[][] = buildings.map((b) => [...b.workers]);
+
+  // Pass 1a: Guarantee every non-overflow building at least 1 top worker (Lead first)
+  // so no rendered matter/workspace building is ever starved to zero workers.
+  for (let i = 0; i < buildings.length && budget > 0; i += 1) {
+    if (buildings[i]!.kind === 'overflow') continue;
+    const first = queues[i]!.shift();
+    if (first) {
+      allocated[i]!.push(first);
+      budget -= 1;
     }
+  }
+
+  // Pass 1b: Guarantee any additional Lead Commanders across multi-lead matters.
+  for (let i = 0; i < buildings.length && budget > 0; i += 1) {
+    if (buildings[i]!.kind === 'overflow') continue;
+    const q = queues[i]!;
+    while (budget > 0 && q.length > 0 && q[0]!.role === 'lead') {
+      allocated[i]!.push(q.shift()!);
+      budget -= 1;
+    }
+  }
+
+  // Pass 2: Distribute remaining worker slots round-robin in building priority order.
+  let progressed = true;
+  while (budget > 0 && progressed) {
+    progressed = false;
+    for (let i = 0; i < buildings.length && budget > 0; i += 1) {
+      const next = queues[i]!.shift();
+      if (next) {
+        allocated[i]!.push(next);
+        budget -= 1;
+        progressed = true;
+      }
+    }
+  }
+
+  for (let i = 0; i < buildings.length; i += 1) {
+    buildings[i]!.workers = allocated[i]!;
   }
 }

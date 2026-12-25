@@ -93,7 +93,9 @@ export function WorldSessionOverlay({
         pushedHistoryRef.current = false;
         const top = (window.history.state ?? {}) as WorldHistoryState;
         if (top.pierWorldOverlay) {
-          window.history.back();
+          const next = { ...top };
+          delete next.pierWorldOverlay;
+          window.history.replaceState(next, '');
         }
       }
     };

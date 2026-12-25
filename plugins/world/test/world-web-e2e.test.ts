@@ -496,16 +496,31 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         await page.screenshot({ path: join(captureDir, 'desktop-leads-only-focus.png') });
       }
       await page.locator('[data-testid="world-leads-only-toggle"]').click();
-      // 1-tap unread Lead chip opens in-world chat & clears unread badge via POST /sessions/read
+      // 1-tap unread Lead chip opens in-world chat, marks read, and MUST stay open
+      // even after follow-up snapshot refreshes drop the unread boost while typing.
       const readRespPromise = page.waitForResponse(
         (res) =>
           res.url().includes('/api/plugins/world/sessions/read') &&
           res.request().method() === 'POST',
       );
       await promoChip.click();
-      await page.locator('[data-testid="world-session-panel"]').waitFor({ state: 'visible' });
+      const leadPanel = page.locator('[data-testid="world-session-panel"]');
+      await leadPanel.waitFor({ state: 'visible' });
       const readResp = await readRespPromise;
       assert.equal(readResp.status(), 200, 'expected /api/plugins/world/sessions/read to succeed');
+      // Wait past snapshot refresh window, click textarea, and verify input never disappears
+      const leadInput = leadPanel.locator('[data-testid="pier-embed-input"]');
+      await leadInput.waitFor({ state: 'visible', timeout: 8_000 });
+      await page.waitForTimeout(1100);
+      await leadInput.click();
+      await leadInput.fill('Follow-up after unread Lead marked read');
+      await page.waitForTimeout(400);
+      assert.equal(
+        await leadPanel.isVisible(),
+        true,
+        'session overlay must remain open after read',
+      );
+      assert.equal(await leadInput.inputValue(), 'Follow-up after unread Lead marked read');
       await page.locator('[data-testid="world-session-close"]').click();
 
       // 3) Open Quota Energy Panel
@@ -627,6 +642,30 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
             ?.getAttribute('data-raf-active') === 'false',
       );
       assert.equal(await root.getAttribute('data-sleep-reason'), 'hidden');
+    }
+
+    if (q.name === 'mobile-light-farm') {
+      // Simulate mobile soft-keyboard viewport shrink while tapping Lead chat input
+      const mobileLeadChip = page.locator('[data-testid="world-lead-dock"] .pw-lead-chip').first();
+      await mobileLeadChip.waitFor({ state: 'visible' });
+      await mobileLeadChip.click();
+      const mobilePanel = page.locator('[data-testid="world-session-panel"]');
+      await mobilePanel.waitFor({ state: 'visible', timeout: 8_000 });
+      const mobileInput = mobilePanel.locator('[data-testid="pier-embed-input"]');
+      await mobileInput.waitFor({ state: 'visible', timeout: 8_000 });
+      await page.setViewportSize({ width: 390, height: 380 });
+      await page.waitForTimeout(200);
+      await mobileInput.click();
+      await mobileInput.fill('Mobile soft keyboard input works');
+      await page.waitForTimeout(300);
+      const box = await mobileInput.boundingBox();
+      assert.ok(
+        box && box.y >= 0 && box.y + box.height <= 385,
+        'mobile textarea must remain on-screen',
+      );
+      assert.equal(await mobileInput.inputValue(), 'Mobile soft keyboard input works');
+      await page.locator('[data-testid="world-session-close"]').click();
+      await page.setViewportSize(q.viewport);
     }
 
     if (q.name === 'desktop-light-farm' && captureDir) {

@@ -8,12 +8,17 @@ import {
   type Adapter,
   type NativeSession,
   type PierEvent,
+  type Session,
 } from '../../../packages/core/src/index.ts';
-import type { PierPluginServerHost } from '../../../packages/core/src/plugin.ts';
+import type {
+  PierPluginServerHost,
+  SessionTopologyInfo,
+} from '../../../packages/core/src/plugin.ts';
 import { PierService } from '../../../packages/core/src/service.ts';
 import { PierClient } from '../../../packages/sdk/src/index.ts';
 import { SendJournal } from '../../../apps/daemon/src/journal.ts';
 import { buildServer } from '../../../apps/daemon/src/server.ts';
+import { buildWorldBuildings } from '../src/world-builder.ts';
 import {
   WORLD_MAX_BUILDINGS,
   WORLD_MAX_FEED_EVENTS,
@@ -546,4 +551,54 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   const toolSnap = await engine.buildSnapshot();
   assert.equal(toolSnap.buildings[0]?.workers[0]?.workPhase, 'research');
   assert.equal(toolSnap.buildings[0]?.workers[0]?.activeTool, 'read_file');
+
+  // Fair two-pass worker budget: 14 matter buildings x 8 sessions (112 > 48 budget)
+  // must NEVER starve later buildings or idle Lead Commanders to zero workers.
+  const manySessions: Session[] = [];
+  const manyTopology = new Map<string, SessionTopologyInfo>();
+  for (let b = 0; b < 14; b += 1) {
+    const groupId = `matter-${String(b).padStart(2, '0')}`;
+    const isBusy = b < 10;
+    for (let w = 0; w < 8; w += 1) {
+      const id = `agy.src.m${b}-w${w}`;
+      manySessions.push({
+        id,
+        nativeId: `m${b}-w${w}`,
+        agent: 'agy',
+        agentLabel: 'Agy CLI',
+        title: w === 0 ? `Lead ${b}` : `Worker ${b}-${w}`,
+        cwd: `/tmp/matter-${b}`,
+        updatedAt: new Date(Date.now() - b * 1000).toISOString(),
+        activity: { state: isBusy && w < 3 ? 'running' : 'idle' },
+      });
+      manyTopology.set(id, {
+        groupId,
+        groupTitle: `Matter ${b}`,
+        role: w === 0 ? 'lead' : 'managed_child',
+        isManagedChild: w > 0,
+      });
+    }
+  }
+  const fairBuilt = buildWorldBuildings({
+    sessions: manySessions,
+    topology: manyTopology,
+    attentionItems: [],
+    savedLayouts: [],
+    queueCounts: new Map(),
+    nowMs: Date.now(),
+  });
+  assert.equal(fairBuilt.buildings.length, 14);
+  const totalRendered = fairBuilt.buildings.reduce((sum, b) => sum + b.workers.length, 0);
+  assert.ok(totalRendered <= 48, `expected <= 48 rendered workers, got ${totalRendered}`);
+  assert.equal(
+    fairBuilt.leadCount,
+    14,
+    'expected all 14 Lead Commanders preserved across buildings',
+  );
+  for (const b of fairBuilt.buildings) {
+    assert.ok(
+      b.workers.some((w) => w.role === 'lead'),
+      `expected building ${b.id} to retain its Lead worker instead of starving to 0`,
+    );
+  }
 });

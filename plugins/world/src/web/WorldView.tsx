@@ -70,9 +70,9 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
 
   const [selectedBuildingId, setSelectedBuildingId] = useState<string | null>(null);
   const [hoveredWorker, setHoveredWorker] = useState<HoveredWorkerInfo | null>(null);
-  const [activeSessionRef, setActiveSessionRef] = useState<{
-    buildingId: string;
-    sessionId: string;
+  const [activeSession, setActiveSession] = useState<{
+    building: WorldBuilding;
+    worker: WorldWorker;
   } | null>(null);
   const [telemetry, setTelemetry] = useState<WorldEngineTelemetry>(INITIAL_TELEMETRY);
 
@@ -217,7 +217,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
       setQuotaOpen(false);
       setMenuOpen(false);
       setSelectedBuildingId(building.id);
-      setActiveSessionRef({ buildingId: building.id, sessionId: worker.sessionId });
+      setActiveSession({ building, worker });
       controllerRef.current?.focusBuilding(building.id);
       if (worker.unread) {
         handleMarkSessionsRead([worker.sessionId]);
@@ -233,7 +233,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
       onSelectBuilding(building) {
         setQuotaOpen(false);
         setMenuOpen(false);
-        setActiveSessionRef(null);
+        setActiveSession(null);
         setSelectedBuildingId(building?.id ?? null);
       },
       onSelectWorker(building, worker) {
@@ -378,13 +378,20 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
     [snapshot, selectedBuildingId],
   );
 
+  // Pin the opened session overlay so background snapshot re-ranking / budget
+  // trimming (e.g. after marking an unread Lead as read) never unmounts the chat.
   const activeSessionTarget = useMemo(() => {
-    if (!activeSessionRef || !snapshot) return null;
-    const building = snapshot.buildings.find((b) => b.id === activeSessionRef.buildingId);
-    if (!building) return null;
-    const worker = building.workers.find((w) => w.sessionId === activeSessionRef.sessionId);
-    return worker ? { building, worker } : null;
-  }, [activeSessionRef, snapshot]);
+    if (!activeSession) return null;
+    if (!snapshot) return activeSession;
+    const liveBuilding = snapshot.buildings.find((b) => b.id === activeSession.building.id);
+    const liveWorker = liveBuilding?.workers.find(
+      (w) => w.sessionId === activeSession.worker.sessionId,
+    );
+    return {
+      building: liveBuilding ?? activeSession.building,
+      worker: liveWorker ?? activeSession.worker,
+    };
+  }, [activeSession, snapshot]);
 
   const minQuotaPct = useMemo(() => {
     if (quotaCards.length === 0) return null;
@@ -425,7 +432,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
           setQuotaOpen((prev) => !prev);
           setMenuOpen(false);
           setSelectedBuildingId(null);
-          setActiveSessionRef(null);
+          setActiveSession(null);
         }}
         onToggleScope={() => setScope((prev) => (prev === 'active' ? 'all' : 'active'))}
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
@@ -501,7 +508,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
             skin={activeSkin}
             isEn={isEn}
             leadsOnly={leadsOnly}
-            activeSessionId={activeSessionRef?.sessionId ?? null}
+            activeSessionId={activeSession?.worker.sessionId ?? null}
             onToggleLeadsOnly={() => setLeadsOnly((prev) => !prev)}
             onSelectLead={handleInspectWorker}
             onMarkAllRead={handleMarkSessionsRead}
@@ -536,9 +543,9 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
             skin={activeSkin}
             theme={theme}
             isEn={isEn}
-            onBack={() => setActiveSessionRef(null)}
+            onBack={() => setActiveSession(null)}
             onClose={() => {
-              setActiveSessionRef(null);
+              setActiveSession(null);
               setSelectedBuildingId(null);
             }}
             onActionSettled={() => void fetchSnapshot()}
