@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { summarizeCapabilityCards } from '../capabilities.ts';
 import {
   RUNTIME_ARCHETYPES,
   RUNTIME_ARCHETYPE_CATALOG,
@@ -9,10 +10,13 @@ import {
 import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
+export type WorldCodexTab = 'combos' | 'runtimes' | 'capabilities';
+
 interface WorldCodexModalProps {
   snapshot: WorldSnapshot;
   skin: WorldSkin;
   isEn: boolean;
+  initialTab?: WorldCodexTab;
   onInspectWorker(building: WorldBuilding, worker: WorldWorker): void;
   onClose(): void;
 }
@@ -42,10 +46,15 @@ export function WorldCodexModal({
   snapshot,
   skin,
   isEn,
+  initialTab = 'combos',
   onInspectWorker,
   onClose,
 }: WorldCodexModalProps) {
-  const [tab, setTab] = useState<'combos' | 'runtimes'>('combos');
+  const [tab, setTab] = useState<WorldCodexTab>(initialTab);
+  const capabilityCards = useMemo(
+    () => summarizeCapabilityCards(snapshot.capabilities, isEn),
+    [snapshot.capabilities, isEn],
+  );
 
   const { combos, discoveredRuntimeCounts } = useMemo(() => {
     const comboMap = new Map<string, DiscoveredCombo>();
@@ -139,6 +148,15 @@ export function WorldCodexModal({
             </button>
             <button
               type="button"
+              className="pw-tool-btn"
+              data-testid="world-codex-tab-capabilities"
+              data-active={tab === 'capabilities' ? 'true' : undefined}
+              onClick={() => setTab('capabilities')}
+            >
+              {isEn ? 'Capabilities' : '能力状态'}
+            </button>
+            <button
+              type="button"
               className="pw-icon-btn"
               onClick={onClose}
               aria-label={isEn ? 'Close' : '关闭'}
@@ -212,6 +230,25 @@ export function WorldCodexModal({
                 </button>
               ))
             )}
+          </div>
+        ) : tab === 'capabilities' ? (
+          <div className="pw-cap-list" data-testid="world-capabilities-list">
+            {capabilityCards.map((cap) => (
+              <div
+                key={cap.id}
+                className="pw-cap-card"
+                data-cap-id={cap.id}
+                data-active={cap.active ? 'true' : 'false'}
+              >
+                <div className="pw-cap-card-head">
+                  <strong>{cap.title}</strong>
+                  <span className="pw-cap-tag" data-active={cap.active ? 'true' : 'false'}>
+                    {cap.statusTag}
+                  </span>
+                </div>
+                <p className="pw-cap-detail">{cap.detail}</p>
+              </div>
+            ))}
           </div>
         ) : (
           <div className="pw-codex-grid" data-testid="world-codex-runtimes-grid">

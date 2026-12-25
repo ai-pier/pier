@@ -6,6 +6,7 @@ import type {
   SessionCreatedInfo,
   SessionTopologyInfo,
 } from '@ai-pier/core/plugin';
+import { resolveWorldCapabilities } from './capabilities.ts';
 import {
   WORLD_ACHIEVEMENTS,
   WORLD_MAX_TRACKED_QUEUES,
@@ -382,7 +383,7 @@ export class WorldEngine {
     const visibleSessions = sessionList.sessions.filter((s) => !s.archived);
     const sessionIds = visibleSessions.map((s) => s.id);
 
-    const [topology, attentionItems, rawDevices, readCursors] = await Promise.all([
+    const [topology, attentionItems, rawDevices, readCursors, quotaItems] = await Promise.all([
       this.host.readSessionTopology
         ? this.host.readSessionTopology()
         : Promise.resolve(new Map<string, SessionTopologyInfo>()),
@@ -395,6 +396,9 @@ export class WorldEngine {
             .readSessionReadCursors({ principalId: readCursorPrincipal(principal), sessionIds })
             .catch(() => ({}) as Record<string, string>)
         : Promise.resolve({} as Record<string, string>),
+      this.host.readQuotaOverview
+        ? this.host.readQuotaOverview({ request }).catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     const savedLayouts = this.store.listLayouts(ownerId);
@@ -478,6 +482,19 @@ export class WorldEngine {
     const recentEvents = this.store.listFeed(ownerId, 16);
     const recentDeliveries = this.store.listDeliveries(ownerId, 16);
 
+    const capabilities = resolveWorldCapabilities({
+      hasTopologyHook: Boolean(this.host.readSessionTopology),
+      topology,
+      visibleSessionCount: visibleSessions.length,
+      hasTopologyGroups: built.buildings.some((b) => b.kind === 'matter'),
+      hasLeadRoles: built.leadCount > 0,
+      hasQuotaHook: Boolean(this.host.readQuotaOverview),
+      quotaItems,
+      hasUnifiedReadCursors: Boolean(
+        this.host.readSessionReadCursors && this.host.markSessionsRead,
+      ),
+    });
+
     const snapshot: WorldSnapshot = {
       generatedAt: new Date(nowMs).toISOString(),
       revision: this.revision,
@@ -490,6 +507,7 @@ export class WorldEngine {
       achievements,
       recentEvents,
       recentDeliveries,
+      capabilities,
       totals: {
         totalSessions: visibleSessions.length,
         renderedWorkers: built.buildings.reduce((sum, b) => sum + b.workers.length, 0),

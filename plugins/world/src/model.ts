@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { WorldCapabilities } from './capabilities.ts';
 import type { WorldWorkPhase } from './work-phase.ts';
 
 export const WORLD_PLUGIN_ID = 'world';
@@ -329,6 +330,7 @@ export interface WorldSnapshot {
   achievements: WorldAchievementState[];
   recentEvents: WorldFeedEvent[];
   recentDeliveries: WorldDeliveryDigestItem[];
+  capabilities?: WorldCapabilities;
   totals: {
     totalSessions: number;
     renderedWorkers: number;

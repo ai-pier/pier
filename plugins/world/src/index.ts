@@ -6,6 +6,7 @@ import type { WorldPluginOptions } from './model.ts';
 import { registerWorldServer } from './server.ts';
 
 export * from './model.ts';
+export * from './capabilities.ts';
 export * from './character-identity.ts';
 export * from './lead-duty.ts';
 export * from './work-phase.ts';

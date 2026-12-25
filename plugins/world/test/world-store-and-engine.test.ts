@@ -30,9 +30,12 @@ import {
   classifyWorkPhase,
   computeLevelInfo,
   createWorldPlugin,
+  describeQuotaEmptyNotice,
+  describeTopologyFallbackNotice,
   resolveCharacterIdentity,
   resolveLeadDutyProfile,
   resolveModelVisualProfile,
+  summarizeCapabilityCards,
 } from '../src/index.ts';
 
 function makeMockAdapter(initial: NativeSession[]) {
@@ -628,4 +631,35 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
       `expected building ${b.id} to retain its Lead worker instead of starving to 0`,
     );
   }
+
+  // Optional-plugin capability detection & clear degradation guidance (zero plugin ID hardcoding)
+  const bareHost = {
+    stateDir: dir,
+    options: {},
+    listSessions: async () => ({ sessions: [sampleSession], issues: [] }),
+    listSessionsForRequest: async () => ({ sessions: [sampleSession], issues: [] }),
+    listDevices: async () => [],
+    getRequestPrincipal: () => undefined,
+  } as unknown as PierPluginServerHost;
+  const bareEngine = new WorldEngine(store, bareHost, { snapshotCacheMs: 200 });
+  const bareSnap = await bareEngine.buildSnapshot();
+  assert.equal(bareSnap.capabilities?.topologyStatus, 'no_provider');
+  assert.equal(bareSnap.capabilities?.hasLeadRoles, false);
+  assert.equal(bareSnap.capabilities?.quotaStatus, 'no_provider');
+  assert.equal(bareSnap.capabilities?.hasUnifiedReadCursors, false);
+  const topoNoticeZh = describeTopologyFallbackNotice(bareSnap.capabilities, false);
+  assert.ok(topoNoticeZh && topoNoticeZh.includes('工作区基础模式'));
+  const quotaNoticeZh = describeQuotaEmptyNotice(bareSnap.capabilities, false);
+  assert.equal(quotaNoticeZh.degraded, true);
+  assert.ok(quotaNoticeZh.title.includes('未启用'));
+  const capSummary = summarizeCapabilityCards(bareSnap.capabilities, false);
+  assert.equal(capSummary.length, 3);
+  assert.equal(
+    capSummary.every((c) => !c.active),
+    true,
+  );
+  // Full capability host reports active topology + unified read cursors
+  assert.equal(snap.capabilities?.topologyStatus, 'active');
+  assert.equal(snap.capabilities?.hasLeadRoles, true);
+  assert.equal(snap.capabilities?.hasUnifiedReadCursors, true);
 });

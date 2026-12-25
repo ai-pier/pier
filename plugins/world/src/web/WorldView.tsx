@@ -15,7 +15,7 @@ import {
   type HoveredWorkerInfo,
   type WorldEngineTelemetry,
 } from './world-canvas.ts';
-import { WorldCodexModal } from './WorldCodexModal.tsx';
+import { WorldCodexModal, type WorldCodexTab } from './WorldCodexModal.tsx';
 import { WorldHoverCard } from './WorldHoverCard.tsx';
 import { WorldHud, type WorldScope } from './WorldHud.tsx';
 import { WorldInspectorDrawer } from './WorldInspectorDrawer.tsx';
@@ -78,7 +78,7 @@ export function WorldView({
   const [editMode, setEditMode] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
-  const [codexOpen, setCodexOpen] = useState(false);
+  const [codexTab, setCodexTab] = useState<WorldCodexTab | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
 
   const [selectedBuildingId, setSelectedBuildingId] = useState<string | null>(null);
@@ -284,15 +284,19 @@ export function WorldView({
     selectedBuildingId,
   ]);
 
-  const handleToggleSkin = async (nextSkin: WorldSkin) => {
-    if (nextSkin === activeSkin) return;
-    setSkinOverride(nextSkin);
+  const updatePref = async (patch: Parameters<WorldClient['updatePreferences']>[0]) => {
     try {
-      const profile = await api.updatePreferences({ skin: nextSkin });
+      const profile = await api.updatePreferences(patch);
       setSnapshot((prev) => (prev ? { ...prev, profile } : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleToggleSkin = (nextSkin: WorldSkin) => {
+    if (nextSkin === activeSkin) return;
+    setSkinOverride(nextSkin);
+    void updatePref({ skin: nextSkin });
   };
 
   useEffect(() => {
@@ -316,29 +320,19 @@ export function WorldView({
     };
   }, [snapshot, soundEnabled, activeSkin, isActive]);
 
-  const handleTogglePowerSave = async () => {
+  const handleTogglePowerSave = () => {
     const next = !powerSave;
     setPowerSaveOverride(next);
     setMenuOpen(false);
-    try {
-      const profile = await api.updatePreferences({ powerSave: next });
-      setSnapshot((prev) => (prev ? { ...prev, profile } : prev));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+    void updatePref({ powerSave: next });
   };
 
-  const handleToggleSound = async () => {
+  const handleToggleSound = () => {
     const next = !soundEnabled;
     setSoundOverride(next);
     setMenuOpen(false);
     if (next) worldSound.play('harvest', activeSkin, true, isActive);
-    try {
-      const profile = await api.updatePreferences({ soundEnabled: next });
-      setSnapshot((prev) => (prev ? { ...prev, profile } : prev));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+    void updatePref({ soundEnabled: next });
   };
 
   const handleResetLayout = async () => {
@@ -416,6 +410,7 @@ export function WorldView({
       <WorldHud
         levelInfo={snapshot?.level}
         totals={snapshot?.totals}
+        capabilities={snapshot?.capabilities}
         activeSkin={activeSkin}
         isEn={isEn}
         scope={scope}
@@ -440,7 +435,11 @@ export function WorldView({
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
         onOpenCodex={() => {
           setMenuOpen(false);
-          setCodexOpen(true);
+          setCodexTab('combos');
+        }}
+        onOpenCapabilities={() => {
+          setMenuOpen(false);
+          setCodexTab('capabilities');
         }}
         onOpenReport={() => {
           setMenuOpen(false);
@@ -515,6 +514,7 @@ export function WorldView({
             onToggleLeadsOnly={() => setLeadsOnly((prev) => !prev)}
             onSelectLead={handleInspectWorker}
             onMarkAllRead={handleMarkSessionsRead}
+            onOpenCapabilities={() => setCodexTab('capabilities')}
           />
         ) : null}
 
@@ -531,6 +531,7 @@ export function WorldView({
         {quotaOpen && snapshot ? (
           <WorldQuotaPanel
             quota={quotaOverview}
+            capabilities={snapshot.capabilities}
             buildings={snapshot.buildings}
             skin={activeSkin}
             theme={theme}
@@ -568,13 +569,14 @@ export function WorldView({
         ) : null}
       </div>
 
-      {codexOpen && snapshot ? (
+      {codexTab && snapshot ? (
         <WorldCodexModal
           snapshot={snapshot}
           skin={activeSkin}
           isEn={isEn}
+          initialTab={codexTab}
           onInspectWorker={handleInspectWorker}
-          onClose={() => setCodexOpen(false)}
+          onClose={() => setCodexTab(null)}
         />
       ) : null}
 

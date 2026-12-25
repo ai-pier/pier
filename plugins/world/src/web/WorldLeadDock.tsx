@@ -1,7 +1,8 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { Agent, Session } from '@ai-pier/core';
 import { PierLeadQuickDock } from '@ai-pier/react';
 import type { HudSessionEntry, HudSessionStatus } from '@ai-pier/sdk';
+import { describeTopologyFallbackNotice } from '../capabilities.ts';
 import { resolveCharacterIdentity } from '../character-identity.ts';
 import { resolveLeadDutyProfile, type LeadDutyProfile } from '../lead-duty.ts';
 import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
@@ -25,6 +26,7 @@ interface WorldLeadDockProps {
   onToggleLeadsOnly(): void;
   onSelectLead(building: WorldBuilding, worker: WorldWorker): void;
   onMarkAllRead(sessionIds: string[]): void;
+  onOpenCapabilities?: () => void;
 }
 
 function leadPriority(worker: WorldWorker): number {
@@ -112,6 +114,35 @@ export function extractLeadEntries(snapshot: WorldSnapshot, isEn: boolean): Lead
   return entries;
 }
 
+export function extractFallbackDockEntries(snapshot: WorldSnapshot, isEn: boolean): LeadEntry[] {
+  const entries: LeadEntry[] = [];
+  const seen = new Set<string>();
+  for (const building of snapshot.buildings) {
+    if (building.kind === 'overflow') continue;
+    for (const worker of building.workers) {
+      if (seen.has(worker.sessionId)) continue;
+      seen.add(worker.sessionId);
+      entries.push({
+        building,
+        worker,
+        duty: resolveLeadDutyProfile({
+          buildingTitle: building.title,
+          workerTitle: worker.title,
+          isEn,
+          topologyAccentColor: worker.topologyAccentColor,
+          topologyBadge: worker.topologyBadge,
+        }),
+        priority: leadPriority(worker),
+      });
+    }
+  }
+  entries.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return Date.parse(b.worker.updatedAt) - Date.parse(a.worker.updatedAt);
+  });
+  return entries.slice(0, 12);
+}
+
 export function applyOptimisticMarkRead(
   prev: WorldSnapshot | null,
   sessionIds: readonly string[],
@@ -153,25 +184,62 @@ export function WorldLeadDock({
   onToggleLeadsOnly,
   onSelectLead,
   onMarkAllRead,
+  onOpenCapabilities,
 }: WorldLeadDockProps) {
+  const [noticeDismissed, setNoticeDismissed] = useState(false);
   const leads = useMemo(() => extractLeadEntries(snapshot, isEn), [snapshot, isEn]);
-  const leadById = useMemo(() => new Map(leads.map((l) => [l.worker.sessionId, l])), [leads]);
-  const hudEntries = useMemo(() => leads.map(toHudSessionEntry), [leads]);
-  const leadIds = useMemo(() => leads.map((l) => l.worker.sessionId), [leads]);
+  const isFallbackMode = leads.length === 0;
+  const dockEntries = useMemo(
+    () => (isFallbackMode ? extractFallbackDockEntries(snapshot, isEn) : leads),
+    [isFallbackMode, leads, snapshot, isEn],
+  );
+  const leadById = useMemo(
+    () => new Map(dockEntries.map((l) => [l.worker.sessionId, l])),
+    [dockEntries],
+  );
+  const hudEntries = useMemo(() => dockEntries.map(toHudSessionEntry), [dockEntries]);
+  const leadIds = useMemo(() => dockEntries.map((l) => l.worker.sessionId), [dockEntries]);
+  const topologyNotice = isFallbackMode
+    ? describeTopologyFallbackNotice(snapshot.capabilities, isEn)
+    : null;
 
-  if (leads.length === 0) return null;
+  if (dockEntries.length === 0) return null;
 
   return (
-    <div className="pw-lead-dock-host" data-testid="world-lead-dock">
+    <div
+      className={isFallbackMode ? 'pw-lead-dock-host pw-lead-dock-fallback' : 'pw-lead-dock-host'}
+      data-testid="world-lead-dock"
+      data-mode={isFallbackMode ? 'workspace-fallback' : 'leads'}
+    >
+      {topologyNotice && !noticeDismissed ? (
+        <div className="pw-cap-banner" data-testid="world-topology-notice" role="status">
+          <span className="pw-cap-banner-text">{topologyNotice}</span>
+          {onOpenCapabilities ? (
+            <button type="button" className="pw-cap-link-btn" onClick={onOpenCapabilities}>
+              {isEn ? 'Details' : '查看能力'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="pw-cap-close-btn"
+            aria-label={isEn ? 'Dismiss notice' : '关闭提示'}
+            onClick={() => setNoticeDismissed(true)}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
       <PierLeadQuickDock
         entries={hudEntries}
         leadIds={leadIds}
-        onlyLeads={leadsOnly}
+        onlyLeads={isFallbackMode ? false : leadsOnly}
         selectedSessionId={activeSessionId ?? undefined}
         theme={theme}
         locale={isEn ? 'en' : 'zh'}
         className="pw-lead-dock"
-        onOnlyLeadsChange={() => onToggleLeadsOnly()}
+        onOnlyLeadsChange={() => {
+          if (!isFallbackMode) onToggleLeadsOnly();
+        }}
         onMarkAllRead={(ids) => onMarkAllRead([...ids])}
         onSelectSession={(sessionId) => {
           const found = leadById.get(sessionId);

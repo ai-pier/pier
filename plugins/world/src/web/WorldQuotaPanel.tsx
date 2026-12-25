@@ -1,11 +1,13 @@
 import { PierQuotaPanel } from '@ai-pier/react';
 import type { QuotaOverviewSnapshot } from '@ai-pier/sdk';
+import { describeQuotaEmptyNotice, type WorldCapabilities } from '../capabilities.ts';
 import type { WorldBuilding, WorldSkin, WorldWorker } from '../model.ts';
 import { formatCooldownRemaining } from './iso-math.ts';
 import { getSkinCopy } from './themes.ts';
 
 interface WorldQuotaPanelProps {
   quota: QuotaOverviewSnapshot;
+  capabilities?: WorldCapabilities;
   buildings: readonly WorldBuilding[];
   skin: WorldSkin;
   theme: 'light' | 'dark';
@@ -27,6 +29,7 @@ function panelTitle(skin: WorldSkin, isEn: boolean): string {
 
 export function WorldQuotaPanel({
   quota,
+  capabilities,
   buildings,
   skin,
   theme,
@@ -36,6 +39,7 @@ export function WorldQuotaPanel({
   onClose,
 }: WorldQuotaPanelProps) {
   const copy = getSkinCopy(skin, isEn);
+  const emptyNotice = describeQuotaEmptyNotice(capabilities, isEn);
   const nowMs = Date.now();
 
   const coolingWorkers: Array<{ building: WorldBuilding; worker: WorldWorker }> = [];
@@ -77,6 +81,17 @@ export function WorldQuotaPanel({
           locale={isEn ? 'en' : 'zh'}
           className="pw-official-qpanel"
           onRefresh={onRefresh}
+          renderEmpty={() => (
+            <div
+              className="pw-quota-cap-box"
+              data-testid="world-quota-capability-notice"
+              data-status={capabilities?.quotaStatus ?? 'no_provider'}
+              data-degraded={emptyNotice.degraded ? 'true' : undefined}
+            >
+              <strong>{emptyNotice.title}</strong>
+              <p>{emptyNotice.detail}</p>
+            </div>
+          )}
         />
 
         {coolingWorkers.length > 0 ? (

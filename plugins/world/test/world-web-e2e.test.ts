@@ -524,9 +524,12 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       assert.equal(await leadInput.inputValue(), 'Follow-up after unread Lead marked read');
       await page.locator('[data-testid="world-session-close"]').click();
 
-      // 3) Open Quota Energy Panel
+      // 3) Open Quota Energy Panel and verify clear capability guidance when no live quota provider is active
       await page.locator('[data-testid="world-quota-toggle"]').click();
       await page.locator('[data-testid="world-quota-panel"]').waitFor({ state: 'visible' });
+      await page
+        .locator('[data-testid="world-quota-capability-notice"]')
+        .waitFor({ state: 'visible' });
       if (captureDir) {
         await page.screenshot({ path: join(captureDir, 'desktop-quota-panel.png') });
       }
@@ -599,6 +602,10 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       if (captureDir) {
         await page.screenshot({ path: join(captureDir, 'desktop-codex-cyber-guide.png') });
       }
+      await page.locator('[data-testid="world-codex-tab-capabilities"]').click();
+      const capCards = page.locator('[data-testid="world-capabilities-list"] .pw-cap-card');
+      await capCards.first().waitFor({ state: 'visible' });
+      assert.equal(await capCards.count(), 3, 'expected 3 extension capability status cards');
       await page.locator('[data-testid="world-codex-modal"] .pw-icon-btn').click();
 
       // 5) Open Daily Report Poster & Digest Tab + Sound toggle from tools menu

@@ -1,3 +1,4 @@
+import type { WorldCapabilities } from '../capabilities.ts';
 import type { WorldLevelInfo, WorldSkin, WorldSnapshot } from '../model.ts';
 
 export type WorldScope = 'active' | 'all';
@@ -5,6 +6,7 @@ export type WorldScope = 'active' | 'all';
 interface WorldHudProps {
   levelInfo?: WorldLevelInfo;
   totals?: WorldSnapshot['totals'];
+  capabilities?: WorldCapabilities;
   activeSkin: WorldSkin;
   isEn: boolean;
   scope: WorldScope;
@@ -23,6 +25,7 @@ interface WorldHudProps {
   onToggleScope(): void;
   onToggleMenu(): void;
   onOpenCodex(): void;
+  onOpenCapabilities(): void;
   onOpenReport(): void;
   onToggleEdit(): void;
   onTogglePowerSave(): void;
@@ -33,6 +36,7 @@ interface WorldHudProps {
 export function WorldHud({
   levelInfo,
   totals,
+  capabilities,
   activeSkin,
   isEn,
   scope,
@@ -51,12 +55,21 @@ export function WorldHud({
   onToggleScope,
   onToggleMenu,
   onOpenCodex,
+  onOpenCapabilities,
   onOpenReport,
   onToggleEdit,
   onTogglePowerSave,
   onToggleSound,
   onRefresh,
 }: WorldHudProps) {
+  const quotaDegraded =
+    capabilities?.quotaStatus === 'no_provider' &&
+    minQuotaPct === null &&
+    (totals?.cooldownReactors ?? 0) === 0;
+  const degradedCount =
+    (capabilities && !capabilities.hasLeadRoles && capabilities.topologyStatus === 'no_provider'
+      ? 1
+      : 0) + (capabilities?.quotaStatus === 'no_provider' ? 1 : 0);
   return (
     <header className="pw-hud" data-testid="world-hud">
       <div className="pw-hud-left">
@@ -149,12 +162,22 @@ export function WorldHud({
             className="pw-stat-chip pw-stat-quota"
             data-testid="world-quota-toggle"
             data-active={quotaOpen ? 'true' : undefined}
+            data-degraded={quotaDegraded ? 'true' : undefined}
             data-tone={
               minQuotaPct !== null && minQuotaPct <= 20
                 ? 'danger'
                 : (totals?.cooldownReactors ?? 0) > 0
                   ? 'cooldown'
                   : undefined
+            }
+            title={
+              quotaDegraded
+                ? isEn
+                  ? 'Live quota extension not enabled (click for details)'
+                  : '未启用实时额度扩展（点击查看说明）'
+                : isEn
+                  ? 'Live quota & cooldown monitor'
+                  : '实时额度与冷却监控'
             }
             onClick={onToggleQuota}
           >
@@ -205,6 +228,16 @@ export function WorldHud({
               <div className="pw-popover-menu" data-testid="world-tools-popover">
                 <button type="button" className="pw-menu-item" onClick={onOpenCodex}>
                   {isEn ? 'Crew Codex (Runtime × Model)' : '角色图鉴（Runtime × 模型）'}
+                </button>
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-open-capabilities"
+                  onClick={onOpenCapabilities}
+                >
+                  {isEn
+                    ? `Extensions & Capabilities${degradedCount > 0 ? ` (${degradedCount} basic)` : ''}`
+                    : `扩展能力状态${degradedCount > 0 ? `（${degradedCount} 项基础模式）` : ''}`}
                 </button>
                 <button
                   type="button"
