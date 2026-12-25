@@ -6,7 +6,13 @@ export type HubEventBusMessage =
   | { type: 'catalog.changed'; revision: number }
   | { type: 'event.appended'; cursor: number; sessionId?: string; source?: string }
   | { type: 'attention.changed'; scope?: string; sessionIds?: string[] }
-  | { type: 'device.status'; deviceId: string; online: boolean; ownerId?: string };
+  | { type: 'device.status'; deviceId: string; online: boolean; ownerId?: string }
+  | {
+      type: 'session.read_cursors.updated';
+      principalId: string;
+      cursors: Record<string, string>;
+    }
+  | { type: 'session.queue.changed'; sessionId: string; queuedCount: number };
 
 export interface HubEventBusEnvelope {
   readonly originId: string;
@@ -79,6 +85,8 @@ const VALID_MESSAGE_TYPES = new Set([
   'event.appended',
   'attention.changed',
   'device.status',
+  'session.read_cursors.updated',
+  'session.queue.changed',
 ]);
 
 export function resolvePostgresEventBusChannel(

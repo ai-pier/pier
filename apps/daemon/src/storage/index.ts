@@ -25,6 +25,19 @@ export type {
   PublishedCatalogSnapshot,
   StoredEventRow,
 } from './event-types.ts';
+export {
+  normalizeReadCursorPrincipal,
+  normalizeReadCursorSessionId,
+  normalizeReadCursorSessionIds,
+  normalizeReadCursorTimestamp,
+  normalizeReadCursorUpdates,
+  READ_CURSOR_DEFAULT_PRINCIPAL,
+  READ_CURSOR_MAX_BATCH,
+  type ReadCursorWriteResult,
+  type SessionReadCursorStore,
+} from './read-cursors.ts';
+export { SqliteSessionReadCursorStore } from './sqlite-read-cursors.ts';
+export { PostgresSessionReadCursorStore } from './postgres-read-cursors.ts';
 export { createHubStorage, parsePostgresSslEnv, type CreateHubStorageInput } from './factory.ts';
 export {
   POSTGRES_EVENT_MIGRATION_V2,

@@ -1,10 +1,29 @@
 import type {
   Agent,
+  Approval,
+  Decision,
   Detail,
+  DetailReadOptions,
+  HistoryPage,
+  HistoryRequest,
+  LiveConversation,
+  PermissionMode,
+  PierEvent,
+  ProviderProfile,
+  QuestionResponse,
+  Receipt,
+  ReplyImage,
+  ReplyModels,
+  ReplySettings,
+  RuntimeSource,
   Session,
   SessionArtifact,
+  SessionList,
+  SessionMention,
   SessionTurnFailure,
-  RuntimeSource,
+  ToolBody,
+  ToolBodyRef,
+  TurnDelivery,
 } from './index.ts';
 export interface PierWebState {
   sessions: readonly Session[];
@@ -47,7 +66,8 @@ export type SidebarSessionActionIcon =
   | 'more'
   | 'star'
   | 'pencil'
-  | 'logout';
+  | 'logout'
+  | 'pin';
 export interface SidebarSessionAction {
   label: string;
   title?: string;
@@ -99,6 +119,7 @@ export type MessageActionProvider = (
 export interface SidebarSessionRowOptions {
   session: Session;
   selected?: boolean;
+  pinnable?: boolean;
   pills?: readonly SidebarSessionPill[];
   indent?: number;
   muted?: boolean;
@@ -242,15 +263,90 @@ export interface PierSidePaneTabRegistration {
   watchVisibility?(ctx: PierSidePaneVisibilityContext, notify: () => void): (() => void) | void;
   mount(container: PierWebContainer, ctx: PierSidePaneContext): PierSidePaneCleanup;
 }
+export interface PierWorkspaceViewSelectSessionOptions {
+  /** When true, navigating back from the selected session returns to the originating workspace view. */
+  returnToCurrentView?: boolean;
+}
+
+/**
+ * Structural contract satisfied by `@ai-pier/sdk`'s `PierClient` so plugins can render
+ * `<PierSessionEmbed client={ctx.createSdkClient()} />` without reading host storage tokens.
+ */
+export interface PierWebSdkClient {
+  readonly baseUrl: string;
+  requestJson<T>(path: string, init?: RequestInit): Promise<T>;
+  list(options?: { signal?: AbortSignal; includeHidden?: boolean }): Promise<SessionList>;
+  read(id: string, options?: DetailReadOptions): Promise<Detail>;
+  readHistory(id: string, options: HistoryRequest): Promise<HistoryPage>;
+  readLive(id: string, options?: { signal?: AbortSignal }): Promise<LiveConversation>;
+  readToolBody(id: string, ref: ToolBodyRef, options?: { signal?: AbortSignal }): Promise<ToolBody>;
+  approvals(id: string, options?: { signal?: AbortSignal }): Promise<Approval[]>;
+  decide(id: string, key: string, decision: Decision, requestId?: string): Promise<void>;
+  answerQuestion(id: string, response: QuestionResponse, requestId: string): Promise<Receipt>;
+  interrupt(
+    id: string,
+    turnId: string,
+    requestId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<Receipt>;
+  send(
+    id: string,
+    text: string,
+    requestId?: string,
+    options?: {
+      images?: readonly ReplyImage[];
+      mentions?: readonly SessionMention[];
+      settings?: ReplySettings;
+      delivery?: TurnDelivery;
+      queueIfBusy?: boolean;
+    },
+  ): Promise<Receipt>;
+  replyModels(
+    id: string,
+    options?: { signal?: AbortSignal; refresh?: boolean },
+  ): Promise<ReplyModels>;
+  sessionPermissionModes(id: string, options?: { signal?: AbortSignal }): Promise<PermissionMode[]>;
+  permissionModes(
+    agent: Agent,
+    options?: { signal?: AbortSignal; deviceId?: string },
+  ): Promise<PermissionMode[]>;
+  runtimes(options?: { signal?: AbortSignal; deviceId?: string }): Promise<RuntimeSource[]>;
+  providers(options?: { signal?: AbortSignal }): Promise<ProviderProfile[]>;
+  subscribe(
+    onEvent: (event: PierEvent) => void,
+    options?: {
+      session?: string;
+      after?: number;
+      onError?: (message: string, closed: boolean, status?: number) => void;
+      onReady?: (cursor: number, reset: boolean) => void;
+      onCatalog?: (revision: number) => void;
+      onPluginEvent?: (event: PierEvent) => void;
+    },
+  ): () => void;
+  image(sessionId: string, key: string, options?: { signal?: AbortSignal }): Promise<Blob>;
+  html(sessionId: string, key: string, options?: { signal?: AbortSignal }): Promise<string>;
+}
+
 export interface PierWorkspaceViewContext {
   client: PierSidePaneClient;
   locale: 'zh' | 'en';
   isEn: boolean;
   theme: 'light' | 'dark';
   isActive: boolean;
-  selectSession(id: string): void;
+  selectSession(id: string, options?: PierWorkspaceViewSelectSessionOptions): void;
   openSidePaneTab(tabId: string): void;
   navigateView(viewId: string): void;
+  /** Create an authenticated SDK client backed by the host's active session transport. */
+  createSdkClient?(): PierWebSdkClient;
+  /**
+   * Register an overlay/drawer/modal on the host's mobile back stack and desktop Escape stack.
+   * Returns a cleanup function that pops the layer if dismissed programmatically.
+   */
+  pushOverlayLayer?(onDismiss: () => void): () => void;
+  /** Subscribe to incremental workspace SSE events (reuses the host's main SSE stream). */
+  onEvent?(listener: (event: PierEvent) => void): () => void;
+  /** Subscribe to plugin-emitted SSE events filtered by plugin ID or event type. */
+  onPluginEvent?(pluginIdOrType: string, listener: (event: PierEvent) => void): () => void;
 }
 export type PierWorkspaceViewCleanup =
   | (() => void)
@@ -311,6 +407,7 @@ export interface PierWebSlotContexts {
     dismissals?: Readonly<Record<string, string>>;
     dismissible: ReadonlySet<string>;
     dismiss(session: Session): void;
+    pinnedSessionIds?: readonly string[];
     mountSessionRow(
       container: PierWebContainer,
       options: SidebarSessionRowOptions,
@@ -393,7 +490,11 @@ export interface PierWebPluginHost {
   request<T>(path: string, init?: RequestInit): Promise<T>;
   getState(): PierWebState;
   subscribe(fn: () => void): () => void;
-  selectSession(id: string): void;
+  /** Subscribe to incremental workspace SSE events (reuses the host's main SSE stream). */
+  onEvent?(listener: (event: PierEvent) => void): () => void;
+  /** Subscribe to plugin-emitted SSE events filtered by plugin ID or event type. */
+  onPluginEvent?(pluginIdOrType: string, listener: (event: PierEvent) => void): () => void;
+  selectSession(id: string, options?: PierWorkspaceViewSelectSessionOptions): void;
   openNewSession(opts?: {
     pluginData?: Record<string, unknown>;
     titleHint?: string;

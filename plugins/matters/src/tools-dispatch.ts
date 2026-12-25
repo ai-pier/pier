@@ -36,6 +36,14 @@ export const matterDispatchInputSchema = z.strictObject({
     .enum(worktreePolicies)
     .optional()
     .describe('auto 自动隔离本机执行，create 要求新建 Git 工作副本，none 复用目录。'),
+  branch: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe(
+      '新建工作副本的语义分支名（建议如 feat/table-batch-import、fix/doorgod-500；服务端统一加 pier/ 前缀，不撞名时不带哈希，撞名自动补短哈希；省略则由 goal 与哈希生成）。',
+    ),
   baseBranch: z.string().min(1).max(256).optional().describe('新建工作副本的基线分支。'),
   matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
   supervisorSessionId: z
@@ -98,7 +106,12 @@ export const matterDispatchInputSchema = z.strictObject({
   settings: settingsSchema.optional(),
   pierMcp: z.enum(pierMcpAccessModes).optional(),
   maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
-  requestId: z.uuid().optional().describe('调用方生成的请求 ID，核对或再提交同一操作时沿用。'),
+  requestId: z
+    .uuid()
+    .optional()
+    .describe(
+      '可选幂等请求 ID；首次派发请省略由服务端自动生成真随机 UUID，禁止手写占位 UUID，仅超时重试同一操作时复传原值。',
+    ),
 });
 
 export const matterDispatchTool: PluginAgentToolDefinition = {

@@ -1,6 +1,9 @@
 import { useSyncExternalStore } from 'react';
 import type { LanExposureStatus } from '@ai-pier/core';
+import { ANDROID_BRAND_GUIDES, IN_APP_BROWSER } from '../../mobile-ca-guides.ts';
 import { isStandaloneShowcase, shareInUrl } from './environment.ts';
+
+export type PwaInstallTarget = 'local' | 'phone';
 
 export type PwaInstallStatus =
   | 'unavailable'
@@ -14,7 +17,42 @@ export type PwaBrowserInstallHint = 'safari-macos' | 'safari-ios' | 'chromium-or
 
 export type PwaClientPlatform = 'macos' | 'windows' | 'ios' | 'android' | 'linux';
 
+export { ANDROID_BRAND_GUIDES };
+export type AndroidBrand = (typeof ANDROID_BRAND_GUIDES)[number]['id'];
+
+export function detectAndroidBrand(userAgent: string): AndroidBrand {
+  return ANDROID_BRAND_GUIDES.find((guide) => guide.pattern.test(userAgent))?.id ?? 'stock';
+}
+
+export function getAndroidBrandGuide(brand: AndroidBrand) {
+  return ANDROID_BRAND_GUIDES.find((guide) => guide.id === brand)!;
+}
+
+export type MobileBrowserKind = 'in-app' | 'ios' | 'chrome' | 'edge' | 'other';
+
+export function detectMobileBrowser(
+  userAgent: string,
+  platform = '',
+  maxTouchPoints = 0,
+): MobileBrowserKind {
+  if (IN_APP_BROWSER.test(userAgent)) return 'in-app';
+  const os = detectClientPlatform(userAgent, platform, maxTouchPoints);
+  if (os === 'ios') return 'ios';
+  if (os !== 'android') return 'other';
+  if (/EdgA?\//i.test(userAgent)) return 'edge';
+  if (
+    /MiuiBrowser|HuaweiBrowser|HeyTapBrowser|OppoBrowser|VivoBrowser|SamsungBrowser|UCBrowser|QQBrowser|Baidu|Quark|Firefox|OPR\//i.test(
+      userAgent,
+    )
+  )
+    return 'other';
+  return /Chrome\//i.test(userAgent) ? 'chrome' : 'other';
+}
+
 export interface PwaInstallSnapshot {
+  readonly androidBrand?: AndroidBrand;
+  readonly mobileBrowser?: MobileBrowserKind;
+  readonly justTrustedCert?: boolean;
   readonly status: PwaInstallStatus;
   readonly certUntrusted?: boolean;
   readonly browserHint: PwaBrowserInstallHint;
@@ -160,7 +198,7 @@ export function detectClientPlatform(
   if (/iPhone|iPad|iPod/i.test(userAgent) || (/Mac/i.test(platform) && maxTouchPoints > 1)) {
     return 'ios';
   }
-  if (/Android/i.test(userAgent)) return 'android';
+  if (/Android|HarmonyOS/i.test(userAgent)) return 'android';
   if (/Windows|Win32|Win64|WOW64/i.test(userAgent) || /Win/i.test(platform)) return 'windows';
   if (/Macintosh|Mac OS X/i.test(userAgent) || /Mac/i.test(platform)) return 'macos';
   return 'linux';
@@ -171,6 +209,19 @@ export type LanCaGuideStatus = 'loading' | 'managed' | 'external' | 'unknown';
 const DEFAULT_CA_FILENAME = 'ai-pier-root-ca.crt';
 const SAFE_CA_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
 
+export function getLanCaDesktopFilename(
+  caFingerprint?: string,
+  baseFilename = DEFAULT_CA_FILENAME,
+): string {
+  const safeBase = SAFE_CA_FILENAME_RE.test(baseFilename) ? baseFilename : DEFAULT_CA_FILENAME;
+  const tag = caFingerprint
+    ?.replace(/[^0-9a-f]/gi, '')
+    .slice(0, 8)
+    .toLowerCase();
+  if (tag?.length !== 8) return safeBase;
+  return safeBase.endsWith('.crt') ? `${safeBase.slice(0, -4)}-${tag}.crt` : `${safeBase}-${tag}`;
+}
+
 /**
  * Return a single copy-and-run command that imports and trusts the downloaded
  * Local Root CA for desktop OSes (macOS, Windows PowerShell, Linux), or `null`
@@ -179,16 +230,29 @@ const SAFE_CA_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
 export function getLanCaTrustCommand(
   platform: PwaClientPlatform,
   filename = DEFAULT_CA_FILENAME,
+  locale: 'zh' | 'en' = 'zh',
 ): string | null {
   const safeName = SAFE_CA_FILENAME_RE.test(filename) ? filename : DEFAULT_CA_FILENAME;
   if (platform === 'macos') {
-    return `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/${safeName}`;
+    const ok =
+      locale === 'zh'
+        ? '✓ 证书已安装成功，请按 ⌘Q 彻底退出并重开浏览器'
+        : '✓ Certificate trusted. Quit (Cmd+Q) and reopen your browser.';
+    return `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/${safeName} && echo '${ok}'`;
   }
   if (platform === 'windows') {
-    return `Import-Certificate -FilePath "$HOME\\Downloads\\${safeName}" -CertStoreLocation Cert:\\LocalMachine\\Root`;
+    const ok =
+      locale === 'zh'
+        ? '✓ 证书已安装成功，请彻底退出并重开浏览器'
+        : '✓ Certificate trusted. Quit and reopen your browser.';
+    return `Import-Certificate -FilePath "$HOME\\Downloads\\${safeName}" -CertStoreLocation Cert:\\LocalMachine\\Root; if ($?) { Write-Host '${ok}' }`;
   }
   if (platform === 'linux') {
-    return `sudo install -m 0644 ~/Downloads/${safeName} /usr/local/share/ca-certificates/${safeName} && sudo update-ca-certificates`;
+    const ok =
+      locale === 'zh'
+        ? '✓ 证书已安装成功，请彻底重启浏览器'
+        : '✓ Certificate trusted. Restart your browser.';
+    return `sudo install -m 0644 ~/Downloads/${safeName} /usr/local/share/ca-certificates/${safeName} && sudo update-ca-certificates && echo '${ok}'`;
   }
   return null;
 }
@@ -208,7 +272,7 @@ function normalizeOrigin(raw: string | undefined): string | undefined {
  * when they are visiting an unrelated external reverse proxy (nginx / Caddy) or
  * when built-in LAN HTTPS is inactive / using a custom external certificate.
  */
-export function resolveSettingsLanCaStatus(input: {
+export function resolveLanCaStatus(input: {
   loading?: boolean;
   error?: boolean;
   lanExposure?: LanExposureStatus;
@@ -307,10 +371,47 @@ let initialized = false;
 let deferredPrompt: BeforeInstallPromptEventLike | null = null;
 let appInstalled = false;
 let certUntrusted = false;
+let justTrustedCert = false;
+
 let prompting = false;
 let lastOutcome: 'accepted' | 'dismissed' | null = null;
 let snapshot: PwaInstallSnapshot = UNAVAILABLE_SNAPSHOT;
 const listeners = new Set<() => void>();
+
+const CERT_PENDING_KEY = 'ai-pier.pwa.cert-untrusted';
+
+// Private browsing and storage quotas must not affect the live TLS warning.
+function certTrustMarker(action: 'read' | 'set' | 'clear') {
+  try {
+    if (action === 'read') return localStorage.getItem(CERT_PENDING_KEY) === '1';
+    if (action === 'set') localStorage.setItem(CERT_PENDING_KEY, '1');
+    else localStorage.removeItem(CERT_PENDING_KEY);
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error;
+  }
+  return false;
+}
+
+export function dismissTrustedCert() {
+  certTrustMarker('clear');
+  justTrustedCert = false;
+  recomputeSnapshot();
+}
+
+export function consumeInstallUrlIntent(): boolean {
+  if (
+    typeof window === 'undefined' ||
+    typeof location === 'undefined' ||
+    typeof history === 'undefined' ||
+    shareInUrl() ||
+    new URLSearchParams(location.search).get('install') !== '1'
+  )
+    return false;
+  const cleanUrl = new URL(location.href);
+  cleanUrl.searchParams.delete('install');
+  history.replaceState(history.state, '', cleanUrl);
+  return true;
+}
 
 function readManifestHref(): string | null {
   if (typeof document === 'undefined') return null;
@@ -367,7 +468,13 @@ function recomputeSnapshot() {
     browserHint: readBrowserHint(),
     clientPlatform: readClientPlatform(),
   });
+  if (next.status === 'cert-untrusted' && snapshot.status !== next.status) certTrustMarker('set');
+  if (next.status === 'installed' && (snapshot.status !== 'installed' || justTrustedCert)) {
+    certTrustMarker('clear');
+    justTrustedCert = false;
+  }
   if (
+    justTrustedCert === snapshot.justTrustedCert &&
     certUntrusted === snapshot.certUntrusted &&
     next.status === snapshot.status &&
     next.browserHint === snapshot.browserHint &&
@@ -377,7 +484,17 @@ function recomputeSnapshot() {
   ) {
     return;
   }
-  snapshot = Object.freeze({ ...next, certUntrusted });
+  snapshot = Object.freeze({
+    ...next,
+    certUntrusted,
+    justTrustedCert,
+    androidBrand: detectAndroidBrand(navigator.userAgent),
+    mobileBrowser: detectMobileBrowser(
+      navigator.userAgent,
+      navigator.platform,
+      navigator.maxTouchPoints,
+    ),
+  });
   for (const listener of listeners) listener();
 }
 
@@ -422,10 +539,9 @@ function scheduleServiceWorkerRegistration(manifestHref: string) {
     void navigator.serviceWorker
       .register(target.scriptUrl, { scope: target.scope, updateViaCache: 'none' })
       .then(() => {
-        if (certUntrusted) {
-          certUntrusted = false;
-          recomputeSnapshot();
-        }
+        certUntrusted = false;
+        justTrustedCert = location.protocol === 'https:' && certTrustMarker('read');
+        recomputeSnapshot();
       })
       .catch((error: unknown) => {
         if (isTlsCertificateSwError(error, location.protocol)) {

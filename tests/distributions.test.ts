@@ -92,6 +92,7 @@ test(
       'cron',
       'notify',
       'sync',
+      'succession',
     ];
     const allPackageNames = [
       'core',
@@ -104,7 +105,7 @@ test(
       ...officialPluginIds.map((id) => 'plugin-' + id),
     ];
     const tarballs = await readdir(join(root, 'dist/packages'));
-    assert.equal(tarballs.filter((name) => name.endsWith(`-${version}.tgz`)).length, 17);
+    assert.equal(tarballs.filter((name) => name.endsWith(`-${version}.tgz`)).length, 18);
     for (const name of allPackageNames) {
       const tgz = join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`);
       assert.equal(existsSync(tgz), true, `missing distribution tarball: ${tgz}`);
@@ -172,6 +173,10 @@ test(
       'node_modules/@ai-pier/plugin-sync/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-sync/web/entry.js',
       'node_modules/@ai-pier/plugin-sync/SKILL.md',
+      'node_modules/@ai-pier/plugin-succession/dist/index.js',
+      'node_modules/@ai-pier/plugin-succession/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-succession/web/entry.js',
+      'node_modules/@ai-pier/plugin-succession/skills/pier-succession/SKILL.md',
       ...officialPluginIds.flatMap((id) => [
         'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
         'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
@@ -319,6 +324,7 @@ test(
     import { createCronPlugin } from '@ai-pier/plugin-cron';
     import { createNotifyPlugin } from '@ai-pier/plugin-notify';
     import { createSyncPlugin } from '@ai-pier/plugin-sync';
+    import { createSuccessionPlugin, SuccessionClient } from '@ai-pier/plugin-succession';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
@@ -349,9 +355,10 @@ test(
       createCronPlugin(),
       createNotifyPlugin(),
       createSyncPlugin(),
+      createSuccessionPlugin(),
     ];
     const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
-    void [pluginOptions, new MattersClient(client)];
+    void [pluginOptions, new MattersClient(client), new SuccessionClient(client)];
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
     const webHost = createPierWebPluginHost(client, { autoStart: false });
     const _hostProps: ReactHostProps & VueHostProps = { host: webHost };

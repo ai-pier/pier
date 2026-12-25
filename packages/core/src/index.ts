@@ -108,6 +108,8 @@ export interface Activity {
    * is still running. Empty/absent means nothing is being waited on.
    */
   waiting?: readonly ActivityWaitItem[];
+  /** Number of durable messages currently queued or dispatching for this session (omitted when 0). */
+  queuedCount?: number;
 }
 export type StepStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
 export interface FileChange {
@@ -179,7 +181,29 @@ export interface NativeSession {
   title: string;
   cwd: string;
   updatedAt: string;
+  /**
+   * Stable timestamp of the latest user-initiated turn (equivalent to Codex's `recency_at`).
+   * Advances only when a new turn begins — never while an agent runs tools, streams replies,
+   * or finishes a turn. Consumers fall back to `updatedAt` when absent.
+   */
+  recencyAt?: string;
   nativeGroups?: readonly SessionNativeGroup[];
+}
+
+export function sessionRecencyAt(session: Pick<NativeSession, 'recencyAt' | 'updatedAt'>): string {
+  return session.recencyAt || session.updatedAt || '';
+}
+
+export function compareIsoTimestamps(a?: string, b?: string): number {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  const pa = Date.parse(a);
+  const pb = Date.parse(b);
+  if (!Number.isNaN(pa) && !Number.isNaN(pb) && pa !== pb) {
+    return pa < pb ? -1 : 1;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 export const sessionVisibilities = ['normal', 'hidden'] as const;
 export type SessionVisibility = (typeof sessionVisibilities)[number];
@@ -224,6 +248,12 @@ export interface Session extends NativeSession {
   activity: Activity;
   /** Structured failure fact derived from the latest failed turn outcome, when applicable. */
   lastFailure?: SessionTurnFailure;
+  /** ISO timestamp of the latest observed `turn.completed` event for this session. */
+  lastCompletedAt?: string;
+  /** Last known model identifier selected for this session, when observed by the host. */
+  model?: string;
+  /** Last known reasoning effort selected for this session, when observed by the host. */
+  effort?: string;
   id: string;
   agent: Agent;
   agentLabel?: string;
@@ -323,6 +353,8 @@ export type EventKind =
   | 'session.activity'
   | 'session.failed'
   | 'session.removed'
+  | 'session.read_cursors.updated'
+  | 'session.queue.changed'
   | 'transcript.changed'
   | 'message.added'
   | 'message.started'

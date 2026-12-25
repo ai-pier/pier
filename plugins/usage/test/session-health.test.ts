@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import Fastify from 'fastify';
 import { PGlite } from '@electric-sql/pglite';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { PierPluginServerHost, SessionHealthProvider } from '@ai-pier/core/plugin';
 import { makeDirectPluginDb } from '../../../tests/helpers/plugin-db.ts';
 import type { UsageCallRecord, UsageSessionResponse } from '../src/model.ts';
 import { registerUsageServer } from '../src/server.ts';
@@ -475,6 +475,7 @@ test('HTTP GET /api/plugins/usage/sessions/:id enriches health via on-demand fil
   const dir = await mkdtemp(join(tmpdir(), 'pier-usage-health-http-'));
   const app = Fastify();
 
+  let registeredHealthProvider: SessionHealthProvider | undefined;
   const stubHost: PierPluginServerHost = {
     stateDir: dir,
     options: {},
@@ -518,6 +519,9 @@ test('HTTP GET /api/plugins/usage/sessions/:id enriches health via on-demand fil
     listProviders: () => [],
     listRuntimeRoots: () => [],
     registerAttentionProvider() {},
+    registerSessionHealthProvider(provider) {
+      registeredHealthProvider = provider;
+    },
     emitPluginEvent() {},
     onEvent: () => () => {},
     onHumanSend: () => () => {},
@@ -622,4 +626,20 @@ test('HTTP GET /api/plugins/usage/sessions/:id enriches health via on-demand fil
   const emptyBody = JSON.parse(emptyRes.body) as UsageSessionResponse;
   assert.equal(emptyBody.totals.callCount, 0);
   assert.equal(emptyBody.health, undefined);
+
+  // Verify live SessionHealthProvider bridge for downstream plugins (e.g. @ai-pier/plugin-succession)
+  assert.ok(registeredHealthProvider, 'registerUsageServer must register a SessionHealthProvider');
+  const localSnap = await registeredHealthProvider('claude.http-s1');
+  assert.ok(localSnap);
+  assert.equal(localSnap.level, 'retire_recommended');
+  assert.equal(localSnap.activeContextTokens, 145_000);
+  assert.equal(localSnap.diskBytes, 16 * MB);
+  assert.equal(localSnap.agent, 'claude');
+
+  const remoteSnap = await registeredHealthProvider('claude.remote-s1');
+  assert.ok(remoteSnap);
+  assert.equal(remoteSnap.diskBytes, 0);
+
+  const missingSnap = await registeredHealthProvider('no-data-session');
+  assert.equal(missingSnap, undefined);
 });

@@ -41,8 +41,8 @@ import {
   probeUnknownNewSessionCreation,
   resolveUnknownNewSessionRetry,
   shouldKeepNewSessionRequestId,
+  shouldRetryRuntimeQuery,
 } from '../apps/web/src/new-session-submission.ts';
-import { shouldRetryRuntimeQuery } from '../apps/web/src/useNewSessionRuntime.ts';
 
 const entry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
 const unix = { skip: process.platform === 'win32', timeout: 60_000 };

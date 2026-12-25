@@ -28,7 +28,14 @@ import type { ServerRuntime } from '../server.ts';
 
 const SYSTEM_MESSAGE_SENDER_KINDS = new Set<string>(['cron', 'plugin', 'system']);
 
-export function createSessionState({ service, hub, journal, events, directory }: ServerRuntime) {
+export function createSessionState({
+  service,
+  hub,
+  journal,
+  events,
+  directory,
+  sessionSummaryProjector,
+}: ServerRuntime) {
   /**
    * Resolve the durable permission policy for a session.
    *
@@ -134,7 +141,8 @@ export function createSessionState({ service, hub, journal, events, directory }:
       journal.sessionTitle(sessionId),
       archiveScope !== undefined && journal.isSessionArchived(sessionId, archiveScope),
     ]);
-    return annotateSession(session, meta, lock, customTitle, archived);
+    const annotated = annotateSession(session, meta, lock, customTitle, archived);
+    return sessionSummaryProjector.projectSession(sessionId, annotated);
   }
 
   async function withRememberedPermission(
@@ -142,6 +150,9 @@ export function createSessionState({ service, hub, journal, events, directory }:
     detail: Detail,
     archiveScope?: string,
   ): Promise<Detail> {
+    if (detail.replySelection) {
+      sessionSummaryProjector.recordSelection(sessionId, detail.replySelection);
+    }
     const [replySelection, session, projected] = await Promise.all([
       applyRememberedPermissionMode(sessionId, detail.replySelection),
       annotateSingleSession(sessionId, detail.session, archiveScope),
@@ -348,18 +359,23 @@ export function createSessionState({ service, hub, journal, events, directory }:
       }
       const observed = await events.observedActivityState?.(sessionId);
       let busy =
-        isBusyActivityState(observed) ||
-        Boolean(await journal.hasActiveSend?.(sessionId)) ||
-        (await queue.hasActive(sessionId));
-      if (!busy && !isRemote && observed === undefined) {
-        try {
-          const snapshot = await service.read(sessionId, {
-            recentTurns: 1,
-            toolBodies: 'on-demand',
-          });
-          busy = isBusyActivityState(snapshot.session.activity.state);
-        } catch {
-          // Proceed to normal authorization/send path on read errors.
+        Boolean(await journal.hasActiveSend?.(sessionId)) || (await queue.hasActive(sessionId));
+      if (!busy) {
+        if (isRemote) {
+          busy = isBusyActivityState(observed);
+        } else if (isBusyActivityState(observed) || observed === undefined) {
+          try {
+            const snapshot = await service.read(sessionId, {
+              recentTurns: 1,
+              toolBodies: 'on-demand',
+            });
+            busy =
+              isBusyActivityState(snapshot.session.activity.state) ||
+              (snapshot.access.mode === 'read-only' &&
+                snapshot.access.reasonCode === 'session_in_use');
+          } catch {
+            // Proceed to normal authorization/send path on read errors.
+          }
         }
       }
       if (busy) {

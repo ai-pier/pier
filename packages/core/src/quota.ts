@@ -133,3 +133,14 @@ export interface CreateCatalogSnapshot {
   exhaustions: ChannelQuotaExhaustion[];
   channels: CreateCatalogChannel[];
 }
+
+/** Unified read-only quota overview entry across local and federated devices. */
+export interface QuotaOverviewItem {
+  deviceId: string;
+  status: 'ready' | 'offline' | 'unsupported' | 'hidden' | 'failed';
+  views: readonly QuotaView[];
+}
+
+export interface QuotaOverviewResponse {
+  items: readonly QuotaOverviewItem[];
+}

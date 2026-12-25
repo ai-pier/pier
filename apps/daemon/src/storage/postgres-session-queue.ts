@@ -305,6 +305,21 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
     });
   }
 
+  async activeCounts(): Promise<Map<string, number>> {
+    const res = await this.runner.query<{ session_id: string; cnt: number | string }>(
+      `SELECT session_id, COUNT(*)::int AS cnt
+       FROM ${this.tables.sessionMessageQueue}
+       WHERE status IN ('queued', 'dispatching')
+       GROUP BY session_id`,
+    );
+    const counts = new Map<string, number>();
+    for (const row of res.rows) {
+      const count = Number(row.cnt ?? 0);
+      if (row.session_id && count > 0) counts.set(row.session_id, count);
+    }
+    return counts;
+  }
+
   async pruneHistory(maxAgeMs: number): Promise<number> {
     const cutoff = new Date(Date.now() - Math.max(0, maxAgeMs)).toISOString();
     const res = await this.runner.query<{ id: string }>(

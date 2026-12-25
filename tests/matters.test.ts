@@ -990,6 +990,12 @@ test(
     );
     const before = topRec.received.length;
     mock.setActivity(topRec.nativeId, 'idle');
+    // Drain the two messages queued while workerC was still running the MCP turn:
+    // first 'Review next step', then 'Human stepping in directly'.
+    mock.setActivity(workerC.nativeId, 'idle');
+    await waitFor(() => workerC.received.includes('Review next step'));
+    mock.setActivity(workerC.nativeId, 'idle');
+    await waitFor(() => workerC.received.includes('Human stepping in directly'));
     mock.setActivity(workerC.nativeId, 'idle', { assistantReply: 'Done with human turn.' });
     await waitFor(() => topRec.received.length === before + 1);
     assert.match(parseMatterCallbackEnvelope(topRec.received.at(-1)!).body, /Done with human turn/);

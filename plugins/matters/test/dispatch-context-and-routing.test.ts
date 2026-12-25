@@ -579,6 +579,8 @@ test('CLI wires dispatch routing/refs, note receipt, context-pack, handover 2.0,
     'm-1',
     '--goal',
     'Review diff',
+    '--branch',
+    'feat/review-diff',
     '--role',
     'coordinator',
     '--route-role',
@@ -602,6 +604,7 @@ test('CLI wires dispatch routing/refs, note receipt, context-pack, handover 2.0,
   const dispatchReq = requests.at(-1)!;
   assert.equal(dispatchReq.path, '/api/matters/dispatch');
   const dispatchBody = dispatchReq.body as Record<string, unknown>;
+  assert.equal(dispatchBody.branch, 'feat/review-diff');
   assert.equal(dispatchBody.childRole, 'coordinator');
   assert.equal(dispatchBody.role, 'review');
   assert.equal(dispatchBody.risk, 'high');

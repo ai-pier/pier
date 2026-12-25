@@ -102,11 +102,11 @@ export class PierTransport {
 
   protected async response(
     path: string,
-    init: RequestInit,
+    init: RequestInit = {},
     acceptNotModified = false,
     omitAuth = false,
   ): Promise<Response> {
-    const headers = new Headers(init.headers);
+    const headers = new Headers(init?.headers);
     if (this.token && !omitAuth) headers.set('Authorization', 'Bearer ' + this.token);
     const res = await this.transport(this.base + path, {
       ...init,
@@ -130,7 +130,7 @@ export class PierTransport {
     if (!path.startsWith('/api/')) throw new Error('Expected an API path');
     return this.request<T>(path, init);
   }
-  protected async request<T>(path: string, init: RequestInit, omitAuth = false): Promise<T> {
+  protected async request<T>(path: string, init: RequestInit = {}, omitAuth = false): Promise<T> {
     return (await this.response(path, init, false, omitAuth)).json() as Promise<T>;
   }
 }

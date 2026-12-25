@@ -6,11 +6,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
-import {
-  listPierSelectOptions,
-  pickPierSelectOption,
-  readPierSelectValue,
-} from './helpers/pier-select.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import type {
   Adapter,
@@ -417,22 +412,26 @@ test(
       await forkDialog.waitFor({ state: 'detached' });
       assert.equal(ctx.forkPayloads[0]?.permissionMode, 'full-access');
 
-      // LivePermissionModeBar select in read-only approval-wait state.
+      // Waiting-approval session keeps the live editable composer and hot-switches via ExecutionPanel + ConfirmDialog.
       await page.goto(`${ctx.baseUrl}/#session=${encodeURIComponent(ctx.waitingPublicId)}`);
-      const select = page.getByTestId('live-permission-select');
-      await select.waitFor();
-      await pickPierSelectOption(page, select, 'full-access');
+      await page.getByTestId('reply-input').waitFor();
+      await page.getByTestId('composer-exec-trigger').click();
+      await panel.waitFor();
+      await panel.getByRole('menuitemradio', { name: /完全访问/ }).click();
       await dialog.waitFor();
       await dialog.getByTestId('permission-confirm-dialog-cancel').click();
       await dialog.waitFor({ state: 'detached' });
       assert.deepEqual(ctx.liveModeCalls, []);
-      assert.equal(await readPierSelectValue(select), 'read-only');
 
-      await pickPierSelectOption(page, select, 'full-access');
+      if (!(await panel.isVisible())) {
+        await page.getByTestId('composer-exec-trigger').click();
+        await panel.waitFor();
+      }
+      await panel.getByRole('menuitemradio', { name: /完全访问/ }).click();
       await dialog.waitFor();
       await dialog.getByTestId('permission-confirm-dialog-confirm').click();
       await dialog.waitFor({ state: 'detached' });
-      // Clearing approval transitions out of read-only waiting-approval and updates trigger to Full Access.
+      // Clearing approval transitions out of waiting-approval and updates trigger to Full Access.
       await page.getByTestId('approval-card').waitFor({ state: 'detached' });
       await page.getByTestId('composer-exec-trigger').waitFor();
       await page
@@ -460,12 +459,12 @@ test(
 
       // Read-only maxPermissionMode locked session never exposes elevated full-access option.
       await page.goto(`${ctx.baseUrl}/#session=${encodeURIComponent(ctx.lockedWaitPublicId)}`);
-      const lockedSelect = page.getByTestId('live-permission-select');
-      await lockedSelect.waitFor();
-      const lockedOptions = (await listPierSelectOptions(page, lockedSelect))
-        .filter((opt) => !opt.disabled)
-        .map((opt) => opt.value);
-      assert.deepEqual(lockedOptions, ['read-only']);
+      await page.getByTestId('composer-exec-trigger').click();
+      await panel.waitFor();
+      assert.equal(await panel.getByRole('menuitemradio', { name: /完全访问/ }).count(), 0);
+      assert.equal(await panel.getByRole('menuitemradio', { name: /只读/ }).count(), 1);
+      await page.keyboard.press('Escape');
+      await panel.waitFor({ state: 'detached' });
 
       assert.deepEqual(nativeDialogs, []);
       assert.deepEqual(pageErrors, []);

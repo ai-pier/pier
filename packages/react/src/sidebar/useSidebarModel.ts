@@ -63,10 +63,13 @@ function useStableIdSet(next: ReadonlySet<string>): ReadonlySet<string> {
   return next;
 }
 
+const EMPTY_PINNED_IDS: readonly string[] = [];
+
 export function useSidebarModel(
   { locale = 'zh', forcedTriage, onClearForcedTriage, searchCommands }: PierSessionSidebarProps,
   { sessions, devices, issues, dismissals }: ReturnType<typeof useSidebarData>,
   host?: PierWebPluginRuntime,
+  pinnedIds: readonly string[] = EMPTY_PINNED_IDS,
 ) {
   const isEn = locale === 'en';
   const centerLabel = centerDeviceLabel(locale);
@@ -192,8 +195,14 @@ export function useSidebarModel(
     [triage, filtered, dismissals],
   );
 
+  const pinnedOrder = useMemo(() => {
+    const map = new Map<string, number>();
+    pinnedIds.forEach((id, index) => map.set(id, index));
+    return map;
+  }, [pinnedIds]);
+
   const partitioned = groupMode === 'none' && partition.groups;
-  // Hidden/active/archived split in a single pass over the filtered list.
+  // Hidden/active/archived split in a single pass over the filtered list; pinned active rows float first.
   const { standaloneActive, archivedItems } = useMemo(() => {
     const active: Session[] = [];
     const archived: Session[] = [];
@@ -206,8 +215,20 @@ export function useSidebarModel(
         active.push(s);
       }
     }
+    if (pinnedOrder.size > 0 && active.length > 1) {
+      const pinned: Session[] = [];
+      const rest: Session[] = [];
+      for (const s of active) {
+        if (pinnedOrder.has(s.id)) pinned.push(s);
+        else rest.push(s);
+      }
+      if (pinned.length > 0) {
+        pinned.sort((a, b) => (pinnedOrder.get(a.id) ?? 0) - (pinnedOrder.get(b.id) ?? 0));
+        return { standaloneActive: [...pinned, ...rest], archivedItems: archived };
+      }
+    }
     return { standaloneActive: active, archivedItems: archived };
-  }, [filtered, partitioned, partition.hidden, partition.suppressStandalone]);
+  }, [filtered, partitioned, partition.hidden, partition.suppressStandalone, pinnedOrder]);
 
   const groups = useMemo(() => {
     if (groupMode === 'none') {

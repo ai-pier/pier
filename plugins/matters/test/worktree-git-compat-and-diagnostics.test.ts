@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -62,7 +62,9 @@ test('prepareWorktree create + --base-branch main + cleanup works across Git 2.2
   assert.equal(prepared.worktree.managed, true);
   assert.equal(prepared.worktree.repoRoot, repo);
   assert.equal(prepared.worktree.baseBranch, 'refs/heads/main');
-  assert.equal(prepared.worktree.branch, 'pier/' + requestId.slice(0, 12).toLowerCase());
+  const expectedBranch =
+    'pier/' + createHash('sha256').update(requestId.toLowerCase()).digest('hex').slice(0, 10);
+  assert.equal(prepared.worktree.branch, expectedBranch);
   assert.ok(prepared.worktree.path);
   assert.equal(prepared.cwd, prepared.worktree.path);
 
@@ -97,10 +99,10 @@ test('worktree_git_failed surfaces sanitized diagnostic details instead of swall
   const worktreeBase = join(base, 'worktrees');
   await initRepo(repo, 'main');
 
-  // 1. Pre-create a conflicting branch name so `git worktree add -b pier/<slug>` fails deterministically.
+  // 1. Place a regular file at `.git/worktrees` so `git worktree add` fails deterministically
+  // across all Git versions (2.20 through 2.56+) without tripping ref pre-checks.
   const requestId = randomUUID();
-  const conflictingBranch = 'pier/' + requestId.slice(0, 12).toLowerCase();
-  await git(repo, 'branch', conflictingBranch);
+  await writeFile(join(repo, '.git', 'worktrees'), 'not-a-directory\n');
 
   let caught: unknown;
   try {
@@ -123,14 +125,16 @@ test('worktree_git_failed surfaces sanitized diagnostic details instead of swall
   assert.equal(caught.code, 'worktree_git_failed');
   assert.equal(caught.status, 409);
   assert.match(caught.message, /git worktree add/);
-  assert.match(caught.message, /already exists/i);
+  assert.match(caught.message, /worktrees|directory|not a directory|file exists/i);
   const details = caught.details as WorktreeGitFailureDetails | undefined;
   assert.ok(details, 'worktree_git_failed must carry structured details');
   assert.equal(details.command, 'worktree');
   assert.equal(details.subcommand, 'add');
   assert.equal(typeof details.exitCode, 'number');
   assert.notEqual(details.exitCode, 0);
-  assert.ok(details.stderr && /already exists/i.test(details.stderr));
+  assert.ok(
+    details.stderr && /worktrees|directory|not a directory|file exists/i.test(details.stderr),
+  );
   const home = homedir();
   if (home && home.length > 3 && home !== '/') {
     assert.equal(details.stderr.includes(home), false, 'stderr must not leak user home path');

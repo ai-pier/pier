@@ -1,6 +1,8 @@
 import {
   PierError,
+  compareIsoTimestamps,
   normalizeSourceIssueSeverity,
+  sessionRecencyAt,
   type Adapter,
   type CatalogScan,
   type NativeSession,
@@ -132,7 +134,10 @@ export async function collectLocalSessionCatalog(
     }
   }
   list.sessions = published;
-  list.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+  list.sessions.sort(
+    (a, b) =>
+      compareIsoTimestamps(sessionRecencyAt(b), sessionRecencyAt(a)) || a.id.localeCompare(b.id),
+  );
   return { list, excludedIds };
 }
 

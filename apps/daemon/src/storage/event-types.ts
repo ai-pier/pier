@@ -143,6 +143,8 @@ export interface EventStorage {
   bounds(): Promise<EventBounds>;
   replay(after: number, sessionId?: string): Promise<EventReplayResult>;
   page(after: number, sessionId?: string): Promise<StoredEventRow[]>;
+  /** Recover the latest `turn.completed` timestamp per session from stored events. */
+  lastCompletedTimestamps?(): Promise<Map<string, string>>;
   withCollectorLock<T>(
     fn: () => Promise<T>,
   ): Promise<{ acquired: true; value: T } | { acquired: false }>;

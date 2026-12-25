@@ -3,6 +3,7 @@ import type { PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
+import { createSafeCursorMap, isForbiddenReadCursorKey } from './storage/read-cursors.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 import type { MaybePromise } from './storage/types.ts';
 
@@ -11,8 +12,9 @@ function waitForBusOrTimeout(
   sessionFilter: string | undefined,
   ms: number,
   signal: AbortSignal,
+  hasPendingEphemeral?: () => boolean,
 ): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
+  if (signal.aborted || hasPendingEphemeral?.()) return Promise.resolve();
   return new Promise<void>((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -35,8 +37,17 @@ function waitForBusOrTimeout(
           (!sessionFilter || !message.sessionId || message.sessionId === sessionFilter)
         ) {
           done();
+        } else if (
+          message.type === 'session.read_cursors.updated' ||
+          message.type === 'session.queue.changed'
+        ) {
+          done();
         }
       });
+    }
+    if (hasPendingEphemeral?.()) {
+      done();
+      return;
     }
     timer = setTimeout(done, ms);
     timer.unref?.();
@@ -54,6 +65,7 @@ export function eventRoutes(
   eventBus?: HubEventBus,
   maintenanceListeners?: Set<(notice?: import('@ai-pier/core').DeviceMaintenance) => Promise<void>>,
   readMaintenance?: () => import('@ai-pier/core').DeviceMaintenance | undefined,
+  readPrincipalId?: (req: FastifyRequest) => string | undefined,
 ) {
   const store = asEventStorage(storeInput);
   api.get<{ Querystring: { after?: string; session?: string } }>(
@@ -97,6 +109,68 @@ export function eventRoutes(
           await reply.sse.send({ event: 'maintenance', data: { notice: notice ?? null } });
       };
       maintenanceListeners?.add(announce);
+      const MAX_EPHEMERAL_QUEUE = 64;
+      const ephemeralQueue: Array<{ event: PierEvent; requiresSessionAuth: boolean }> = [];
+      const unsubscribeEphemeral = eventBus?.subscribe((message) => {
+        if (signal.aborted) return;
+        if (message.type === 'session.read_cursors.updated') {
+          const clientPrincipalId = readPrincipalId?.(req);
+          if (!clientPrincipalId || clientPrincipalId !== message.principalId) return;
+          const filteredCursors = createSafeCursorMap();
+          if (req.query.session) {
+            if (
+              !isForbiddenReadCursorKey(req.query.session) &&
+              Object.hasOwn(message.cursors, req.query.session)
+            ) {
+              const match = message.cursors[req.query.session];
+              if (match) filteredCursors[req.query.session] = match;
+            }
+          } else {
+            for (const [sid, readAt] of Object.entries(message.cursors)) {
+              if (!isForbiddenReadCursorKey(sid)) {
+                filteredCursors[sid] = readAt;
+              }
+            }
+          }
+          const sessionIds = Object.keys(filteredCursors);
+          if (!sessionIds.length) return;
+          if (ephemeralQueue.length >= MAX_EPHEMERAL_QUEUE) ephemeralQueue.shift();
+          ephemeralQueue.push({
+            requiresSessionAuth: false,
+            event: {
+              cursor: 0,
+              type: 'session.read_cursors.updated',
+              sessionId: sessionIds[0],
+              agent: 'pier',
+              source: 'snapshot',
+              observedAt: new Date().toISOString(),
+              payload: {
+                principalId: message.principalId,
+                cursors: filteredCursors,
+              },
+            },
+          });
+          return;
+        }
+        if (message.type === 'session.queue.changed') {
+          if (req.query.session && req.query.session !== message.sessionId) return;
+          if (ephemeralQueue.length >= MAX_EPHEMERAL_QUEUE) ephemeralQueue.shift();
+          ephemeralQueue.push({
+            requiresSessionAuth: true,
+            event: {
+              cursor: 0,
+              type: 'session.queue.changed',
+              sessionId: message.sessionId,
+              agent: 'pier',
+              source: 'snapshot',
+              observedAt: new Date().toISOString(),
+              payload: {
+                queuedCount: message.queuedCount,
+              },
+            },
+          });
+        }
+      });
       try {
         const current = readMaintenance?.();
         if (current) await announce(current);
@@ -136,9 +210,23 @@ export function eventRoutes(
                 : service.visibleRecord(event.sessionId, cwd));
             if (visible) await reply.sse.send({ id: String(cursor), event: 'pier', data: event });
           }
+          while (ephemeralQueue.length > 0 && !signal.aborted && reply.sse.isConnected) {
+            const item = ephemeralQueue.shift()!;
+            if (item.requiresSessionAuth && canReceiveEvent) {
+              if (!(await canReceiveEvent(req, item.event.sessionId, ''))) continue;
+            }
+            // Intentionally omit SSE `id` so ephemeral bus frames never overwrite Last-Event-ID.
+            await reply.sse.send({ event: 'pier', data: item.event });
+          }
           // Wake immediately via HubEventBus (in-process or PG LISTEN/NOTIFY) with short poll backstop.
           if (page.rows.length < 128) {
-            await waitForBusOrTimeout(eventBus, req.query.session, 100, signal);
+            await waitForBusOrTimeout(
+              eventBus,
+              req.query.session,
+              100,
+              signal,
+              () => ephemeralQueue.length > 0,
+            );
           }
           if (signal.aborted || !reply.sse.isConnected) break;
           page = await store.replay(cursor, req.query.session);
@@ -155,6 +243,7 @@ export function eventRoutes(
       } catch (error) {
         if (!signal.aborted) throw error;
       } finally {
+        unsubscribeEphemeral?.();
         maintenanceListeners?.delete(announce);
       }
     },

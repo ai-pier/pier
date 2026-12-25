@@ -260,8 +260,17 @@ export class SessionQueueManager {
 
   async cancel(sessionId: string, queuedId: string): Promise<CancelQueuedMessageOutcome> {
     if (!this.deps.store) return 'not_found';
+    const existing = await this.deps.store.findById(sessionId, queuedId);
     const outcome = await this.deps.store.cancel(sessionId, queuedId);
     if (outcome === 'cancelled') {
+      if (existing?.payload.isHumanSend && this.deps.humanSendLifecycleListeners.size) {
+        this.deps.emitHumanSend({
+          sessionId,
+          requestId: existing.requestId,
+          phase: 'failed',
+          code: 'queue_cancelled',
+        });
+      }
       if (!(await this.deps.store.hasActive(sessionId))) {
         this.activeQueuedSessions.delete(sessionId);
         this.syncBackstopTimer();
@@ -419,11 +428,20 @@ export class SessionQueueManager {
   }
 
   async notifyQueueChanged(sessionId: string): Promise<void> {
-    if (this.stopped || !this.deps.events.notifySessionCapabilities) return;
+    if (this.stopped) return;
     try {
-      const scope = await this.resolveScope(sessionId);
-      if (scope) {
-        await this.deps.events.notifySessionCapabilities(scope);
+      const queuedCount = this.deps.store
+        ? (await this.deps.store.listActive(sessionId)).length
+        : 0;
+      await this.deps.events.notifyDirectoryChange();
+      void this.deps.eventBus
+        .publish({ type: 'session.queue.changed', sessionId, queuedCount })
+        .catch(() => {});
+      if (this.deps.events.notifySessionCapabilities) {
+        const scope = await this.resolveScope(sessionId);
+        if (scope) {
+          await this.deps.events.notifySessionCapabilities(scope);
+        }
       }
     } catch (error) {
       this.deps.log.warn(

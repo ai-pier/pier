@@ -208,9 +208,18 @@ test('Zero-leak E2E: Scenarios A-I (callbacks, agent/peer/system redirect, multi
 
   const matters = new MattersClient(srv.api);
   const directory = new ExternalDirectoryClient(srv.api);
-  const succession = new SuccessionClient({
-    request: <T>(path: string, init?: RequestInit) => srv.api.requestJson<T>(path, init),
-  });
+  const succession = new SuccessionClient(srv.api);
+  const initialPolicy = await succession.getPolicy();
+  assert.ok(initialPolicy.policy.profiles.length > 0);
+  const initialProposals = await succession.listProposals();
+  assert.ok(Array.isArray(initialProposals.proposals));
+  const initialHistory = await succession.listHistory(10);
+  assert.ok(Array.isArray(initialHistory.history));
+  // Guard DEF-02: even a 1-arg call through PierTransport.request(path) must default init={}.
+  const viaProtectedOneArg = await (
+    srv.api as unknown as { request<T>(path: string): Promise<T> }
+  ).request<{ policy: { profiles: unknown[] } }>('/api/plugins/succession/policy');
+  assert.ok(Array.isArray(viaProtectedOneArg.policy.profiles));
 
   // Setup root matter + descendant sub-matter
   const rootMatter = await matters.createMatter({ title: 'AI Pier Root' });
@@ -302,7 +311,17 @@ test('Zero-leak E2E: Scenarios A-I (callbacks, agent/peer/system redirect, multi
   await delay(50);
   mock.completeChildTurn('child-root', 'Root task finished cleanly');
   mock.completeChildTurn('child-sub', 'Subtree task finished cleanly');
-  await delay(400);
+  const callbackDeadline = Date.now() + 3_000;
+  while (Date.now() < callbackDeadline) {
+    const slice = mock.sent.slice(sentAfterCutover1);
+    if (
+      slice.some((m) => m.nativeId === gen2Native && m.text.includes('Root task')) &&
+      slice.some((m) => m.nativeId === gen2Native && m.text.includes('Subtree task'))
+    ) {
+      break;
+    }
+    await delay(50);
+  }
 
   const postCutoverSent = mock.sent.slice(sentAfterCutover1);
   assert.equal(
@@ -408,9 +427,7 @@ test('Zero-leak E2E: Scenarios A-I (callbacks, agent/peer/system redirect, multi
   srv.journal.close();
   srv = await startServer();
 
-  const successionAfterRestart = new SuccessionClient({
-    request: <T>(path: string, init?: RequestInit) => srv.api.requestJson<T>(path, init),
-  });
+  const successionAfterRestart = new SuccessionClient(srv.api);
   const policyAfterRestart = await successionAfterRestart.getPolicy();
   assert.equal(
     policyAfterRestart.policy.profiles.find((p) => p.id === 'codex-default')?.mode,

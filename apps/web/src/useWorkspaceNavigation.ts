@@ -6,11 +6,13 @@ import { navigate, onNavigate, sessionInUrl } from './environment.ts';
 import type { DemoSource, WorkspaceLifecycle } from './SessionThreadPane.tsx';
 import {
   commitNavigation,
+  commitReturnableSessionNavigation,
   isMobileNavViewport,
   mobileLayerOf,
   useMobileNavStack,
   workspaceViewOf,
 } from './mobile/useMobileNavStack.ts';
+import type { PierWorkspaceViewSelectSessionOptions } from '@ai-pier/core/plugin';
 
 const initialView = () => workspaceViewOf(location.search);
 
@@ -187,12 +189,17 @@ export function useWorkspaceNavigation({
   const clearCreatedHandoff = useCallback(() => setCreatedHandoff(undefined), []);
 
   const openInConsole = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, options?: PierWorkspaceViewSelectSessionOptions) => {
       closeSideTab(`session:${sessionId}`);
+      if (options?.returnToCurrentView && view !== 'console') {
+        commitReturnableSessionNavigation(sessionId, view);
+        setView('console');
+        return;
+      }
       navigate(sessionId);
       selectView('console');
     },
-    [closeSideTab, selectView],
+    [closeSideTab, selectView, view],
   );
 
   useEffect(() => {

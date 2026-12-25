@@ -106,6 +106,7 @@ export function registerWorkspaceRoutes(
     eventBus,
     maintenanceListeners,
     () => localNotice(journal.directory),
+    (req) => (shareGrants.has(req) ? undefined : (principals.get(req)?.id ?? 'admin')),
   );
   sessionImageRoutes(api, service);
   api.get<{ Params: { id: string; key: string } }>(

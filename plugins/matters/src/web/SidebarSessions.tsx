@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
-import type { Session } from '@ai-pier/core';
+import { sessionRecencyAt, type Session } from '@ai-pier/core';
 import type {
   PierWebSlotContexts,
   SidebarSessionAction,
@@ -8,6 +8,7 @@ import type {
   SidebarSessionRowHandle,
 } from '@ai-pier/core/plugin';
 import {
+  compareMatterTimestamps,
   type MatterDelegation,
   type MatterSessionBinding,
   type MatterSessionRole,
@@ -34,6 +35,7 @@ function serializeMenuItems(items?: readonly SidebarSessionMenuItem[]): string {
 
 function HostSessionRow({
   session,
+  pinnable,
   pills,
   indent,
   muted,
@@ -47,6 +49,7 @@ function HostSessionRow({
   mountSessionRow,
 }: {
   session: Session;
+  pinnable?: boolean;
   pills?: readonly SidebarSessionPill[];
   indent?: number;
   muted?: boolean;
@@ -105,7 +108,7 @@ function HostSessionRow({
     ? `${stableQuickAction.label}:${stableQuickAction.title ?? ''}:${stableQuickAction.icon ?? ''}:${stableQuickAction.testId ?? ''}`
     : '';
   const menuSig = serializeMenuItems(menuItems);
-  const sig = `${indent ?? 0}#${muted ? 1 : 0}#${pillSig}#${subtitle ?? ''}#${subtitleTitle ?? ''}#${actionSig}#${quickSig}#${menuSig}`;
+  const sig = `${indent ?? 0}#${muted ? 1 : 0}#${pinnable ? 1 : 0}#${pillSig}#${subtitle ?? ''}#${subtitleTitle ?? ''}#${actionSig}#${quickSig}#${menuSig}`;
   const lastSigRef = useRef<string>('');
   const lastSessionRef = useRef<Session | undefined>(undefined);
   useLayoutEffect(() => {
@@ -113,6 +116,7 @@ function HostSessionRow({
     if (!el) return;
     const handle = mountSessionRow(el, {
       session,
+      pinnable,
       pills,
       indent,
       muted,
@@ -136,6 +140,7 @@ function HostSessionRow({
     lastSigRef.current = sig;
     handleRef.current?.update({
       session,
+      pinnable,
       pills,
       indent,
       muted,
@@ -148,6 +153,7 @@ function HostSessionRow({
   }, [
     session,
     sig,
+    pinnable,
     pills,
     indent,
     muted,
@@ -255,10 +261,12 @@ export function createSessionRows(
           },
         }
       : undefined;
+    const binding = matterModel.bindingBySession.get(s.id);
+    const isStandalone = !binding;
     const isMuted = Boolean(extra?.muted);
     const isBlockingDelegation = del?.status === 'active' || del?.status === 'waiting-approval';
     const quickAction: SidebarSessionAction | undefined =
-      !action && (isMuted || !isBlockingDelegation)
+      !isStandalone && !action && (isMuted || !isBlockingDelegation)
         ? isMuted
           ? {
               label: isEn ? 'Restore to active' : '恢复活跃',
@@ -298,6 +306,7 @@ export function createSessionRows(
       <HostSessionRow
         key={s.id}
         session={s}
+        pinnable={isStandalone}
         pills={pills.length ? pills : undefined}
         indent={extra?.indent}
         muted={extra?.muted}
@@ -360,7 +369,12 @@ export function createSessionRows(
           if (a.role !== b.role) return a.role === 'coordinator' ? -1 : 1;
           const sa = filteredById.get(a.sessionId);
           const sb = filteredById.get(b.sessionId);
-          return (sb?.updatedAt ?? '').localeCompare(sa?.updatedAt ?? '');
+          return (
+            compareMatterTimestamps(
+              sb ? sessionRecencyAt(sb) : '',
+              sa ? sessionRecencyAt(sa) : '',
+            ) || a.sessionId.localeCompare(b.sessionId)
+          );
         });
 
       const rendered = new Set<string>();

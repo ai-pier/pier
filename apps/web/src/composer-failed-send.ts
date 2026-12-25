@@ -27,6 +27,7 @@ const DEFINITE_PRE_DELIVERY_503_CODES = new Set([
   'runtime_unavailable',
   'runtime_resource_exhausted',
   'server_shutting_down',
+  'service_busy',
 ]);
 const UNCERTAIN_ERROR_CODES = new Set([
   DELIVERY_UNKNOWN_CODE,

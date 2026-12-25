@@ -1,4 +1,10 @@
 import { readQuotaAttribution } from './quota-attribution.ts';
+import {
+  markSessionsReadRequest,
+  readQuotaOverviewRequest,
+  readSessionReadCursorsRequest,
+  type MarkSessionsReadOptions,
+} from './hud-client.ts';
 import { resolveSessionRequest } from './session-resolve.ts';
 import { cancelSessionQueuedMessage, readSessionQueue } from './session-queue.ts';
 import type { Conversation } from '@ai-pier/core/agent-view';
@@ -50,6 +56,18 @@ export class PierClient extends WorkspaceClient {
   /** Lightweight source attribution, with no transcript or quota account data required. */
   quotaAttribution(sessionId: string, options: { signal?: AbortSignal } = {}) {
     return readQuotaAttribution(this, sessionId, options);
+  }
+  /** Read durable per-principal session read cursors for HUD unread state. */
+  readSessionReadCursors(options: { sessionIds?: readonly string[]; signal?: AbortSignal } = {}) {
+    return readSessionReadCursorsRequest((path, init) => this.request(path, init), options);
+  }
+  /** Persist monotonic session read cursors for one or more sessions. */
+  markSessionsRead(sessionIds: readonly string[], options: MarkSessionsReadOptions = {}) {
+    return markSessionsReadRequest((path, init) => this.request(path, init), sessionIds, options);
+  }
+  /** Read normalized quota overview items across local and paired devices. */
+  readQuotaOverview(options: { deviceId?: string; signal?: AbortSignal } = {}) {
+    return readQuotaOverviewRequest((path, init) => this.request(path, init), options);
   }
   /** Read the active durable and native message queue for a session. */
   sessionQueue(sessionId: string, options: { signal?: AbortSignal } = {}) {

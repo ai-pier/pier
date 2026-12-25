@@ -37,6 +37,7 @@ test('Pier workspace packages stay product-scoped under AI Pier', async () => {
     'cron',
     'notify',
     'sync',
+    'succession',
     'briefing',
   ];
   for (const id of officialPlugins) {

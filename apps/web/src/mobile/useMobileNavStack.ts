@@ -15,6 +15,7 @@ const LAYERS: readonly string[] = ['list', 'compose', 'detail', 'view', 'more'];
 interface NavState {
   below?: MobileLayer;
   overlayKey?: string;
+  returnView?: string;
 }
 
 /** The workspace view named by `?view=`; unknown values fall back to the console. */
@@ -44,10 +45,18 @@ function isLayer(value: unknown): value is MobileLayer {
 
 function readNavState(raw: unknown): NavState {
   if (!raw || typeof raw !== 'object') return {};
-  const { pierBelow, pierOverlayKey } = raw as Record<string, unknown>;
+  const { pierBelow, pierOverlayKey, pierReturnView } = raw as Record<string, unknown>;
+  const returnView =
+    typeof pierReturnView === 'string' &&
+    (pierReturnView === 'settings' ||
+      pierReturnView === 'plugins' ||
+      VIEW_PATTERN.test(pierReturnView))
+      ? pierReturnView
+      : undefined;
   return {
     below: isLayer(pierBelow) ? pierBelow : undefined,
     overlayKey: typeof pierOverlayKey === 'string' ? pierOverlayKey : undefined,
+    returnView,
   };
 }
 
@@ -127,9 +136,40 @@ export function commitNavigation(hash: string, replace: boolean, search?: string
   });
 }
 
-/** Leave a detail/compose layer: pop when the list root is directly below. */
+/**
+ * Navigate from a workspace view (such as a plugin view) into a console session in a single
+ * history entry so system back or header back returns to the originating view.
+ */
+export function commitReturnableSessionNavigation(sessionId: string, returnView: string): void {
+  afterMobileTraversal(() => {
+    const url = new URL(location.href);
+    url.searchParams.delete('view');
+    url.hash = sessionId ? `session=${encodeURIComponent(sessionId)}` : '';
+    if (url.href === location.href) return;
+    const oldURL = location.href;
+    const state: Record<string, unknown> = {
+      pierBelow: 'view' as MobileLayer,
+      pierReturnView: returnView,
+    };
+    history.pushState(state, '', url);
+    window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: url.href }));
+  });
+}
+
+/** Leave a detail/compose layer: pop back to originating view or list root when directly below. */
 export function backToList(): void {
   const state = readNavState(history.state);
+  if (state.returnView) {
+    if (isMobileNavViewport() && state.below === 'view' && !state.overlayKey) {
+      traverse(1);
+      return;
+    }
+    const url = new URL(location.href);
+    url.searchParams.set('view', state.returnView);
+    commitNavigation('', false, url.search);
+    window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+    return;
+  }
   if (isMobileNavViewport() && state.below === 'list' && !state.overlayKey) traverse(1);
   else commitNavigation('', false);
 }

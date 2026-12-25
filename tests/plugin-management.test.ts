@@ -12,20 +12,10 @@ import {
 } from '../apps/daemon/src/plugins.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { bundledPluginDisplay } from '../plugins/catalog.ts';
 
 const root = '/api/plugin-management';
-const officialIds = [
-  'matters',
-  'terminal',
-  'preview',
-  'usage',
-  'files',
-  'git',
-  'screen',
-  'cron',
-  'notify',
-  'sync',
-] as const;
+const officialIds = Object.keys(bundledPluginDisplay) as Array<keyof typeof bundledPluginDisplay>;
 
 async function fixture(t: TestContext) {
   const state = await mkdtemp(join(tmpdir(), 'pier-plugin-management-'));

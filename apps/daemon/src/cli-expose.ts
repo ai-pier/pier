@@ -135,7 +135,7 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
         if (exposed.caAvailable && exposed.caFingerprint) {
           console.log(`本地 Root CA 指纹（SHA-256）：${exposed.caFingerprint}`);
           console.log(
-            '浏览器信任与 PWA 安装：可在工作区「设备 / 设置 → 桌面应用」一键下载根证书，或执行 `pier expose lan ca --out ./ai-pier-root-ca.crt`。',
+            '在工作区「设备 → 安装到电脑 / 手机」打开安装向导，或执行 `pier expose lan ca --out ./ai-pier-root-ca.crt` 导出根证书。',
           );
         }
         if (pair?.command) {

@@ -10,7 +10,6 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import type { Adapter, Decision, Message, NativeSession } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { openMobileSessionList } from './helpers/mobile-nav.ts';
-import { pickPierSelectOption } from './helpers/pier-select.ts';
 
 /**
  * P0 regression: a waiting-approval session with a projected tri-state card
@@ -186,14 +185,18 @@ test(
       await page.getByTestId('approval-decision-always').waitFor();
       await page.getByTestId('approval-decision-decline').waitFor();
 
-      // The read-only composer branch still hosts the live tier switcher.
-      const select = page.getByTestId('live-permission-select');
-      await select.waitFor();
-      await pickPierSelectOption(page, select, 'accept-edits');
+      // The never-locked live composer remains editable during waiting-approval and hosts the live tier switcher.
+      await page.getByTestId('reply-input').waitFor();
+      await page.getByTestId('composer-exec-trigger').click();
+      const execPanel = page.getByTestId('execution-panel');
+      await execPanel.waitFor();
+      await execPanel.getByRole('menuitemradio', { name: /自动接受编辑/ }).click();
       await page.waitForFunction(
         (calls: string[]) => calls.includes('accept-edits'),
         ctx.modeCalls,
       );
+      await page.keyboard.press('Escape');
+      await execPanel.waitFor({ state: 'detached' });
 
       // The always decision reaches the adapter with the tri-state value.
       await page.getByTestId('approval-decision-always').click();
@@ -237,7 +240,7 @@ test(
       await openSession(page, ctx.home, '审批桥接等待会话', true);
       await page.getByTestId('approval-card').waitFor();
       await page.getByTestId('approval-decision-always').waitFor({ state: 'visible' });
-      await page.getByTestId('live-permission-select').waitFor({ state: 'visible' });
+      await page.getByTestId('composer-exec-trigger').waitFor({ state: 'visible' });
       await assertNoHorizontalOverflow(page, 'mobile-approval');
     }
 

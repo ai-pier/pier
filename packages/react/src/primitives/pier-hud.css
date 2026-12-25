@@ -1,0 +1,585 @@
+/* ==========================================================================
+   AI Pier Session HUD Primitives (Themeable, Style-Agnostic)
+   All visual tokens derive from --pier-hud-* with semantic fallbacks to the
+   host --pier-* light/dark token layer. Zero hardcoded light backgrounds.
+   ========================================================================== */
+
+:where([data-pier-hud]) {
+  --pier-hud-surface: var(--pier-surface);
+  --pier-hud-surface-elevated: var(--pier-surface-elevated);
+  --pier-hud-subtle-fill: var(--pier-subtle-fill);
+  --pier-hud-hover-fill: var(--pier-hover-fill);
+  --pier-hud-text: var(--pier-text);
+  --pier-hud-muted: var(--pier-muted);
+  --pier-hud-border: var(--pier-border);
+  --pier-hud-border-strong: var(--pier-border-strong);
+  --pier-hud-accent: var(--pier-accent);
+  --pier-hud-accent-fg: var(--pier-accent-fg);
+  --pier-hud-focus: var(--pier-focus);
+  --pier-hud-overlay: var(--pier-overlay);
+  --pier-hud-shadow: var(--pier-shadow-md);
+  --pier-hud-shadow-lg: var(--pier-shadow-lg);
+  --pier-hud-radius-sm: var(--pier-radius-sm);
+  --pier-hud-radius-md: var(--pier-radius-md);
+  --pier-hud-radius-lg: var(--pier-radius-lg);
+  --pier-hud-font: inherit;
+  --pier-hud-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --pier-hud-z-overlay: 1100;
+
+  --pier-hud-waiting: var(--pier-warning);
+  --pier-hud-waiting-bg: var(--pier-warning-bg);
+  --pier-hud-unread: var(--pier-success);
+  --pier-hud-unread-bg: var(--pier-success-bg);
+  --pier-hud-working: var(--pier-info);
+  --pier-hud-working-bg: var(--pier-info-bg);
+  --pier-hud-cooldown: var(--pier-danger);
+  --pier-hud-cooldown-bg: var(--pier-danger-bg);
+  --pier-hud-idle: var(--pier-muted);
+  --pier-hud-idle-bg: var(--pier-subtle-fill);
+
+  --pier-hud-bar-track: var(--pier-subtle-fill);
+  --pier-hud-bar-fill: var(--pier-success);
+  --pier-hud-bar-warn: var(--pier-warning);
+  --pier-hud-bar-danger: var(--pier-danger);
+
+  box-sizing: border-box;
+  color: var(--pier-hud-text);
+  font-family: var(--pier-hud-font);
+}
+
+:where([data-pier-hud]) *,
+:where([data-pier-hud]) *::before,
+:where([data-pier-hud]) *::after {
+  box-sizing: border-box;
+}
+
+/* ---------- Shared HUD Buttons & Status Badges ---------- */
+
+.pier-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: var(--pier-hud-radius-sm);
+  border: 1px solid var(--pier-hud-border);
+  background: var(--pier-hud-subtle-fill);
+  color: var(--pier-hud-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.pier-hud-btn:hover:not(:disabled) {
+  background: var(--pier-hud-hover-fill);
+  border-color: var(--pier-hud-border-strong);
+}
+
+.pier-hud-btn:focus-visible {
+  outline: 2px solid var(--pier-hud-focus);
+  outline-offset: 1px;
+}
+
+.pier-hud-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pier-hud-btn.is-active {
+  background: var(--pier-hud-accent);
+  border-color: var(--pier-hud-accent);
+  color: var(--pier-hud-accent-fg);
+}
+
+.pier-hud-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--pier-hud-idle);
+}
+
+.pier-hud-dot[data-status='waiting'] {
+  background: var(--pier-hud-waiting);
+}
+.pier-hud-dot[data-status='unread'] {
+  background: var(--pier-hud-unread);
+}
+.pier-hud-dot[data-status='working'] {
+  background: var(--pier-hud-working);
+}
+.pier-hud-dot[data-status='cooldown'] {
+  background: var(--pier-hud-cooldown);
+}
+.pier-hud-dot[data-status='idle'] {
+  background: var(--pier-hud-idle);
+}
+
+.pier-hud-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  background: var(--pier-hud-idle-bg);
+  color: var(--pier-hud-idle);
+}
+
+.pier-hud-badge[data-status='waiting'] {
+  background: var(--pier-hud-waiting-bg);
+  color: var(--pier-hud-waiting);
+}
+.pier-hud-badge[data-status='unread'] {
+  background: var(--pier-hud-unread-bg);
+  color: var(--pier-hud-unread);
+}
+.pier-hud-badge[data-status='working'] {
+  background: var(--pier-hud-working-bg);
+  color: var(--pier-hud-working);
+}
+.pier-hud-badge[data-status='cooldown'] {
+  background: var(--pier-hud-cooldown-bg);
+  color: var(--pier-hud-cooldown);
+}
+
+/* ---------- 1. PierHudStrip ---------- */
+
+.pier-hud-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding: 8px 12px;
+  border: 1px solid var(--pier-hud-border);
+  border-radius: var(--pier-hud-radius-md);
+  background: var(--pier-hud-surface-elevated);
+  box-shadow: var(--pier-hud-shadow);
+}
+
+.pier-hud-strip-slot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-hud-strip-center {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.pier-hud-strip-center::-webkit-scrollbar {
+  display: none;
+}
+
+.pier-hud-strip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--pier-hud-border);
+  background: var(--pier-hud-subtle-fill);
+  color: var(--pier-hud-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.pier-hud-strip-pill:hover {
+  background: var(--pier-hud-hover-fill);
+}
+
+.pier-hud-strip-pill.is-active {
+  border-color: var(--pier-hud-focus);
+  box-shadow: 0 0 0 1px var(--pier-hud-focus);
+}
+
+.pier-hud-strip-count {
+  font-family: var(--pier-hud-mono);
+  font-weight: 600;
+}
+
+/* ---------- 2. PierLeadQuickDock ---------- */
+
+.pier-hud-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding: 10px 12px;
+  border: 1px solid var(--pier-hud-border);
+  border-radius: var(--pier-hud-radius-md);
+  background: var(--pier-hud-surface-elevated);
+  box-shadow: var(--pier-hud-shadow);
+}
+
+.pier-hud-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pier-hud-dock-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pier-hud-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pier-hud-dock-list {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.pier-hud-dock-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 240px;
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border-radius: var(--pier-hud-radius-sm);
+  border: 1px solid var(--pier-hud-border);
+  background: var(--pier-hud-surface);
+  color: var(--pier-hud-text);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+}
+
+.pier-hud-dock-item:hover {
+  background: var(--pier-hud-hover-fill);
+  border-color: var(--pier-hud-border-strong);
+}
+
+.pier-hud-dock-item.is-selected {
+  border-color: var(--pier-hud-focus);
+  box-shadow: 0 0 0 1px var(--pier-hud-focus);
+}
+
+.pier-hud-dock-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pier-hud-dock-item-title {
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-hud-dock-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--pier-hud-muted);
+  white-space: nowrap;
+}
+
+.pier-hud-dock-empty {
+  padding: 10px 4px;
+  font-size: 12px;
+  color: var(--pier-hud-muted);
+}
+
+/* ---------- 3. PierQuotaPanel ---------- */
+
+.pier-hud-qpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding: 12px;
+  border: 1px solid var(--pier-hud-border);
+  border-radius: var(--pier-hud-radius-md);
+  background: var(--pier-hud-surface-elevated);
+  box-shadow: var(--pier-hud-shadow);
+}
+
+.pier-hud-qpanel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-hud-qpanel-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pier-hud-text);
+}
+
+.pier-hud-qpanel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-hud-qpanel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--pier-hud-radius-sm);
+  border: 1px solid var(--pier-hud-border);
+  background: var(--pier-hud-surface);
+  min-width: 0;
+}
+
+.pier-hud-qpanel-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.pier-hud-qpanel-label {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-hud-qpanel-plan {
+  font-size: 11px;
+  color: var(--pier-hud-muted);
+  margin-left: 6px;
+}
+
+.pier-hud-qpanel-window {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pier-hud-qpanel-window-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 11px;
+  color: var(--pier-hud-muted);
+}
+
+.pier-hud-qpanel-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pier-hud-bar-track);
+  overflow: hidden;
+}
+
+.pier-hud-qpanel-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--pier-hud-bar-fill);
+  transition: width 180ms ease;
+}
+
+.pier-hud-qpanel-bar-fill[data-level='warn'] {
+  background: var(--pier-hud-bar-warn);
+}
+
+.pier-hud-qpanel-bar-fill[data-level='danger'] {
+  background: var(--pier-hud-bar-danger);
+}
+
+.pier-hud-qpanel-sessions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.pier-hud-qpanel-empty {
+  padding: 8px 2px;
+  font-size: 12px;
+  color: var(--pier-hud-muted);
+}
+
+/* ---------- 4. PierSessionOverlay ---------- */
+
+.pier-hud-overlay-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--pier-hud-z-overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--pier-hud-overlay);
+}
+
+.pier-hud-overlay-backdrop.is-fullscreen {
+  padding: 0;
+}
+
+.pier-hud-overlay-shell {
+  display: flex;
+  flex-direction: column;
+  width: min(960px, 100%);
+  height: min(82vh, 820px);
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--pier-hud-radius-lg);
+  border: 1px solid var(--pier-hud-border-strong);
+  background: var(--pier-hud-surface-elevated);
+  box-shadow: var(--pier-hud-shadow-lg);
+  overflow: hidden;
+}
+
+.pier-hud-overlay-backdrop.is-fullscreen .pier-hud-overlay-shell {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  border: none;
+}
+
+.pier-hud-overlay-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--pier-hud-border);
+  background: var(--pier-hud-surface);
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.pier-hud-overlay-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pier-hud-overlay-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-hud-overlay-subtitle {
+  font-size: 11px;
+  color: var(--pier-hud-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-hud-overlay-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pier-hud-overlay-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* ---------- Mobile (<= 640px) ---------- */
+
+@media (max-width: 640px) {
+  .pier-hud-strip {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .pier-hud-dock {
+    padding: 8px 10px;
+  }
+
+  .pier-hud-dock-item {
+    max-width: 210px;
+  }
+
+  .pier-hud-overlay-backdrop {
+    padding: 0;
+  }
+
+  .pier-hud-overlay-shell {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+    border: none;
+  }
+}

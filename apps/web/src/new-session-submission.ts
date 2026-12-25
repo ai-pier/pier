@@ -29,6 +29,20 @@ function matchesOwnershipScope(ownership?: CreationDraftOwnership): boolean {
   );
 }
 
+/** Retry transient transport/5xx/408 failures during broker handoffs without hammering deterministic 4xx errors. */
+export function shouldRetryRuntimeQuery(failureCount: number, error: unknown): boolean {
+  if (failureCount >= 2) return false;
+  if (
+    error instanceof PierClientError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function stageHomeCreationSubmission(
   pendingKey: string,
   homeDraftId: string,

@@ -205,3 +205,80 @@ export type {
   PatchExecutionPreset,
   RecordExecutionPreset,
 } from '@ai-pier/core';
+
+export {
+  alwaysVisibleHud,
+  documentHudVisibility,
+  HudListeners,
+  HudTimerSlot,
+  systemHudScheduler,
+  type HudScheduler,
+  type HudTimerHandle,
+  type HudVisibility,
+} from './hud-runtime.ts';
+export { HudStore, type HudStoreOptions } from './hud-store.ts';
+export {
+  createSafeCursorMap,
+  HUD_READ_CURSOR_MAX_BATCH,
+  HUD_READ_CURSOR_QUERY_MAX_BYTES,
+  isForbiddenCursorKey,
+  markSessionsReadRequest,
+  readQuotaOverviewRequest,
+  readSessionReadCursorsRequest,
+  sanitizeCursorMap,
+  type HudEventStreamSource,
+  type HudOnEvent,
+  type HudQuotaClient,
+  type HudReadCursorClient,
+  type HudSessionClient,
+  type HudSubscribeOptions,
+  type MarkSessionsReadOptions,
+  type MarkSessionsReadResult,
+} from './hud-client.ts';
+export {
+  classifyHudSession,
+  compareHudEntries,
+  countHudStatuses,
+  deriveHudEntries,
+  hudSessionStatuses,
+  hudStatusRank,
+  isSessionUnread,
+  resolveSessionCooldown,
+  sortHudEntries,
+  type ClassifyHudSessionOptions,
+  type DeriveHudEntriesInput,
+  type HudCooldown,
+  type HudSessionEntry,
+  type HudSessionStatus,
+  type HudStatusCounts,
+} from './hud-classify.ts';
+export {
+  currentQuotaSnapshot,
+  formatHudCountdown,
+  normalizeQuotaView,
+  summarizeQuotaOverview,
+  type HudLocale,
+  type HudQuotaAccount,
+  type HudQuotaSummary,
+  type HudQuotaWindow,
+} from './hud-quota-model.ts';
+export {
+  createQuotaOverviewController,
+  QuotaOverviewController,
+  type HudLoadPhase,
+  type QuotaOverviewControllerOptions,
+  type QuotaOverviewSnapshot,
+} from './hud-quota-overview.ts';
+export {
+  createSessionHudController,
+  SessionHudController,
+  type SessionHudControllerOptions,
+  type SessionHudSnapshot,
+} from './hud-session-state.ts';
+export {
+  defaultIsLeadSession,
+  deriveLeadRoster,
+  type DeriveLeadRosterOptions,
+  type HudLeadPredicate,
+  type LeadRosterSnapshot,
+} from './hud-lead-roster.ts';

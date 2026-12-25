@@ -101,7 +101,7 @@ export interface LanExposureStatus {
   pin?: string;
   /** Whether a managed local Root CA certificate is available for browser/OS trust installation. */
   caAvailable?: boolean;
-  /** Whether the active managed HTTPS listener can issue a one-time LAN QR download. */
+  /** Whether the active managed HTTPS listener can issue a temporary LAN CA setup QR code. */
   caDownloadAvailable?: boolean;
   /** Colon-separated SHA-256 hex fingerprint of the managed local Root CA certificate. */
   caFingerprint?: string;

@@ -101,6 +101,46 @@ try {
     ],
     { preferredConfigPath: join(root, 'tsconfig.package.json') },
   );
+  const { metafile: composablesMetafile } = await build({
+    absWorkingDir: root,
+    entryPoints: ['src/hud-composables.ts'],
+    outfile: join(staging, 'hud-composables.js'),
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2020',
+    external: ['vue'],
+    minify: true,
+    legalComments: 'linked',
+    metafile: true,
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
+  for (const inputPath of Object.keys(composablesMetafile.inputs)) {
+    if (
+      /(?:^|[\\/])(?:react|react-dom|veaury)(?:[\\/]|$)|packages[\\/]react[\\/]/i.test(inputPath)
+    ) {
+      throw new Error('Zero-React violation in hud-composables bundle: ' + inputPath);
+    }
+  }
+  for (const out of Object.values(composablesMetafile.outputs)) {
+    for (const dep of out.imports)
+      if (dep.external && dep.path !== 'vue')
+        throw new Error('Unbundled runtime dependency in hud-composables: ' + dep.path);
+  }
+  const [composablesDeclaration] = generateDtsBundle(
+    [
+      {
+        filePath: join(root, 'src/hud-composables.ts'),
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+          allowedTypesLibraries: [],
+        },
+        output: { exportReferencedTypes: false },
+      },
+    ],
+    { preferredConfigPath: join(root, 'tsconfig.package.json') },
+  );
+  await writeFile(join(staging, 'hud-composables.d.ts'), composablesDeclaration);
   await writeFile(join(staging, 'index.d.ts'), declaration);
   await buildHtmlRuntime(staging);
   await copyFile(join(root, 'copy-html-runtime.mjs'), join(staging, 'build-html-runtime.mjs'));
@@ -133,7 +173,10 @@ try {
   );
   await writeFile(join(staging, 'vite.d.mts'), viteDeclaration);
   await cp(join(root, '../react/licenses'), join(staging, 'licenses'), { recursive: true });
-  await includeNotices(Object.keys(metafile.inputs));
+  await includeNotices([
+    ...Object.keys(metafile.inputs),
+    ...Object.keys(composablesMetafile.inputs),
+  ]);
   await copyFile(join(root, 'README.md'), join(staging, 'README.md'));
   await writeFile(
     join(staging, 'package.json'),
@@ -156,6 +199,14 @@ try {
         types: './index.d.ts',
         exports: {
           '.': { types: './index.d.ts', import: './index.js' },
+          './composables': {
+            types: './hud-composables.d.ts',
+            import: './hud-composables.js',
+          },
+          './hud-composables': {
+            types: './hud-composables.d.ts',
+            import: './hud-composables.js',
+          },
           './styles.css': './styles.css',
           './primitives.css': './primitives.css',
           './build-html-runtime': {

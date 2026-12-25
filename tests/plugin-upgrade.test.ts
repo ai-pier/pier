@@ -7,7 +7,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { readEntries } from '../apps/daemon/src/plugin-manifest.ts';
-import { addPluginEntries, loadServerPlugins } from '../apps/daemon/src/plugins.ts';
+import {
+  addPluginEntries,
+  loadPluginHost,
+  loadServerPlugins,
+  removePluginEntry,
+} from '../apps/daemon/src/plugins.ts';
+import { resolveBundledOfficialPluginEntry } from '../apps/daemon/src/bundled-plugins.ts';
 import { marketplace } from './fixtures/plugin-marketplace.ts';
 
 test('unversioned plugin upgrades release a saved npm pin and install latest', async (t) => {
@@ -81,4 +87,54 @@ test('unversioned plugin upgrades release a saved npm pin and install latest', a
   await check(old, pinned);
   await cli('plugin', 'add', name, '--upgrade');
   await check(latest, name);
+});
+
+test('CLI official plugin add resolves bundled plugins offline in parity with Web plugin-management', async (t) => {
+  const { state, env } = await marketplace(t);
+  const offlineEnv: NodeJS.ProcessEnv = {
+    ...env,
+    npm_config_registry: 'http://127.0.0.1:1/',
+    npm_config_offline: 'true',
+  };
+
+  // Both short alias (`succession`) and full official package name (`@ai-pier/plugin-matters`)
+  // install offline from the bundled official plugin source without touching npm.
+  const added = await addPluginEntries(state, ['succession', '@ai-pier/plugin-matters'], {
+    env: offlineEnv,
+  });
+  assert.deepEqual(added.added.map((item) => item.id).sort(), ['matters', 'succession']);
+
+  const expectedSuccession = await resolveBundledOfficialPluginEntry('succession');
+  const expectedMatters = await resolveBundledOfficialPluginEntry('matters');
+  const { entries } = await readEntries(state, offlineEnv);
+  const successionEntry = entries.find((entry) => entry.id === 'succession');
+  const mattersEntry = entries.find((entry) => entry.id === 'matters');
+  assert.equal(successionEntry?.module, expectedSuccession.module);
+  assert.equal(successionEntry?.source, expectedSuccession.source);
+  assert.equal(successionEntry?.registry, undefined);
+  assert.equal(mattersEntry?.module, expectedMatters.module);
+  assert.equal(mattersEntry?.source, expectedMatters.source);
+
+  // Web plugin-management recognizes CLI-installed bundled entries as official & installed.
+  const host = await loadPluginHost(state, offlineEnv);
+  assert.deepEqual(host.pluginFailures, []);
+  const inventory = await host.pluginManagement();
+  for (const id of ['succession', 'matters']) {
+    const item = inventory.plugins.find((entry) => entry.id === id);
+    assert.equal(item?.official, true, `${id} should be recognized as official`);
+    assert.equal(item?.installed, true, `${id} should be installed`);
+    assert.equal(item?.enabled, true, `${id} should be enabled`);
+  }
+
+  // Re-running `--upgrade` on an already-bundled official plugin without `--registry` stays offline.
+  const refreshed = await addPluginEntries(state, ['succession'], {
+    upgrade: true,
+    env: offlineEnv,
+  });
+  assert.equal(refreshed.added[0]?.module, expectedSuccession.module);
+
+  // Symmetric removal by official package name works even when source is the bundled path.
+  const removed = await removePluginEntry(state, '@ai-pier/plugin-matters', offlineEnv);
+  assert.equal(removed.id, 'matters');
+  assert.equal(removed.remaining, 1);
 });

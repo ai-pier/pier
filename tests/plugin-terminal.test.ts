@@ -452,7 +452,7 @@ function createFixtureAdapter(cwd: string, filesDir: string, htmlFile: string) {
   };
 }
 
-test('base packages keep zero terminal-plugin coupling (only builtinPluginAliases in plugins.ts)', async () => {
+test('base packages keep zero terminal-plugin coupling (only builtinPluginAliases in bundled-plugins.ts)', async () => {
   const roots = [
     'packages/core/src',
     'packages/sdk/src',
@@ -472,7 +472,7 @@ test('base packages keep zero terminal-plugin coupling (only builtinPluginAliase
         .filter((line) =>
           /plugin-terminal|\/plugins\/terminal|createTerminalPlugin|TerminalManager/i.test(line),
         );
-      if (dir === 'apps/daemon/src' && file === 'plugins.ts') {
+      if (dir === 'apps/daemon/src' && file === 'bundled-plugins.ts') {
         assert.deepEqual(
           lines.map((line) => line.trim()),
           ["terminal: '@ai-pier/plugin-terminal',"],

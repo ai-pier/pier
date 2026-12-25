@@ -58,6 +58,7 @@ export function registerMessageRoutes(
     providerStore,
     routingService,
     sessionQueue,
+    sessionSummaryProjector,
     successionRegistry,
   }: ServerContext,
 ) {
@@ -235,6 +236,9 @@ export function registerMessageRoutes(
       if (!shareGrants.has(req)) {
         await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
       }
+      if (effectiveSettings) {
+        sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+      }
 
       const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
       const authoritativeSender = buildAuthoritativeQueuedSender({
@@ -293,6 +297,19 @@ export function registerMessageRoutes(
             digest,
           },
         });
+        if (isHumanSend) {
+          for (const listener of [...humanSendListeners]) listener(targetSessionId);
+          if (humanSendLifecycleListeners.size) {
+            const target = { sessionId: targetSessionId, requestId };
+            emitHumanSend({
+              ...target,
+              phase: 'dispatching',
+              delivery: 'queue',
+              textPreview: rawText.slice(0, 240),
+            });
+            emitHumanSend({ ...target, phase: 'delivered', delivery: 'queue', receipt });
+          }
+        }
         req.log.info(
           {
             session: targetSessionId,
@@ -335,11 +352,16 @@ export function registerMessageRoutes(
           let busyState = isRemoteMessage
             ? receiver?.activity.state
             : await events.observedActivityState?.(targetSessionId);
-          if (
+          const shouldConfirmLiveState =
             !isRemoteMessage &&
-            !busyState &&
-            (peer || req.body.actor === 'agent' || queueIfBusy === true || internal || isAutomation)
-          ) {
+            (isBusyActivityState(busyState) ||
+              (!busyState &&
+                (peer ||
+                  req.body.actor === 'agent' ||
+                  queueIfBusy === true ||
+                  internal ||
+                  isAutomation)));
+          if (shouldConfirmLiveState) {
             try {
               const probed = await service.read(targetSessionId, {
                 recentTurns: 1,
@@ -353,7 +375,9 @@ export function registerMessageRoutes(
                 return await enqueueToDaemon();
               }
             } catch {
-              // Fall through to standard authorization/dispatch path to surface real error.
+              // Fall through to standard authorization/dispatch path to surface real error;
+              // never trap a local send on a stale cached busyState when live state cannot be read.
+              busyState = undefined;
             }
           }
           if (isBusyActivityState(busyState)) {

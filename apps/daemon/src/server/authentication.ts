@@ -154,6 +154,12 @@ export function registerAuthentication(
       throw new PierError('origin_denied', '请求来源与本地服务不一致', 403);
     }
     if (trustedCallers.has(req)) return;
+    // Native browser navigation has no Bearer header. Only this handler consumes CA tickets.
+    if (
+      req.method === 'GET' &&
+      req.routeOptions.url === '/api/devices/lan-exposure/ca-ticket/:token/:filename'
+    )
+      return;
     const wsReg = req.routeOptions.url ? pluginWsRoutes.get(req.routeOptions.url) : undefined;
     if (wsReg) {
       await authenticatePluginWebSocketRequest(req, wsReg);

@@ -195,6 +195,22 @@ export function registerCronHandoverRebind(
     });
   }
 
+  host.registerSessionSuccessionVerifier?.(async ({ fromSessionId }) => {
+    if (closed || store.isClosed()) return [];
+    await queue;
+    const remaining = await store.listJobs({ enabled: true, sessionId: fromSessionId });
+    return [
+      {
+        name: 'cron_enabled_jobs_rebound',
+        ok: remaining.length === 0,
+        remainingCount: remaining.length,
+        ...(remaining.length > 0 && {
+          detail: `remaining enabled cron jobs on retired session: ${remaining.map((j) => j.id).join(',')}`,
+        }),
+      },
+    ];
+  });
+
   return {
     handleEvent,
     async waitForIdle() {

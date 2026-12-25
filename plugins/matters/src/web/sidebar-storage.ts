@@ -7,6 +7,8 @@ export const PINNED_MATTERS_STORAGE_KEY = 'pier.matters.sidebar.pinned.v1';
 export const TREE_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.treeExpanded.v1';
 export const TREE_CHILDREN_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.treeChildrenExpanded.v1';
 export const TREE_COLD_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.treeColdExpanded.v1';
+export const TREE_STANDALONE_HOT_EXPANDED_STORAGE_KEY =
+  'pier.matters.sidebar.standaloneHotExpanded.v1';
 
 const parallelTreeListeners = new Set<() => void>();
 

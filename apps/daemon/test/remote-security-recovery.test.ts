@@ -110,6 +110,10 @@ test('B05: remote fork persists security intent before RPC and reconciles lock/i
     order.push('save');
     return originalSave(rid, meta);
   }) as typeof env.journal.savePendingOperationSecurity;
+  Object.defineProperty(env.service, 'sessionPermissionModes', {
+    configurable: true,
+    value: async () => [{ id: 'read-only', label: 'Read-only', description: 'Read-only' }],
+  });
   Object.defineProperty(env.service, 'remoteFork', {
     configurable: true,
     value: async () => {
@@ -276,6 +280,10 @@ test('B05: node fork wire enforces the passed child ceiling and persists the eff
   journal.lockSessionPermissionMode(sourceLocalId, 'read-only');
   const { serve, handlers } = captureServe();
   const mockService = {
+    sessionPermissionModes: async () => [
+      { id: 'read-only', label: 'Read Only', description: 'Read-only access' },
+      { id: 'full-access', label: 'Full Access', description: 'Full access' },
+    ],
     prepareFork: async () => ({
       session: 'sample.placeholder',
       cwd: '/isolated/project',

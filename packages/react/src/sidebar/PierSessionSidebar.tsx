@@ -25,6 +25,7 @@ import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { useSidebarData } from './useSidebarData.ts';
 import { useSidebarModel } from './useSidebarModel.ts';
 import { useSidebarResize } from './useSidebarResize.ts';
+import { usePinnedSessions } from './usePinnedSessions.ts';
 import { useRowMenu } from './RowMenu.tsx';
 import type { CSSProperties } from 'react';
 import type { PierSessionSidebarProps } from './types.ts';
@@ -122,7 +123,8 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const hasBlockingIssues = issues.some(
     (issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
   );
-  const model = useSidebarModel(props, data, host);
+  const { pinnedIds, pinnedSet, togglePin } = usePinnedSessions();
+  const model = useSidebarModel(props, data, host, pinnedIds);
   const {
     triage,
     deferredSearch,
@@ -170,6 +172,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     [],
   );
   const handleRenameSession = useCallback((s: Session) => setRenameId(s.id), []);
+  const handleTogglePinSession = useCallback((s: Session) => togglePin(s.id), [togglePin]);
 
   const rowMenuApi = useMemo<RowMenuApi>(
     () => ({
@@ -221,6 +224,8 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       onDismissAttention: canDismissAttention ? handleDismissAttention : undefined,
       onRenameSession: allowRename ? handleRenameSession : undefined,
       onArchiveSession: canArchive ? handleArchiveSession : undefined,
+      pinnedSessionIds: pinnedSet,
+      onTogglePinSession: handleTogglePinSession,
       archivingIds,
     }),
     // rowHostVersion tracks explicit plugin invalidations/loads without changing on
@@ -239,6 +244,8 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       handleDismissAttention,
       handleRenameSession,
       handleArchiveSession,
+      pinnedSet,
+      handleTogglePinSession,
       archivingIds,
     ],
   );
@@ -285,6 +292,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       dismissals,
       dismissible,
       dismiss: handleDismissSingle,
+      pinnedSessionIds: pinnedIds,
     }),
     [
       filtered,
@@ -298,6 +306,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       dismissals,
       dismissible,
       handleDismissSingle,
+      pinnedIds,
     ],
   );
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});

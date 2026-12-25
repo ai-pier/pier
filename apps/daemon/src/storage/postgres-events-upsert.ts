@@ -1,9 +1,9 @@
 import type { Session } from '@ai-pier/core';
 import { waitingSignature } from '@ai-pier/core';
 import {
-  extractStoredSessionFailure,
   isWorkingActivityState,
   sessionSummaryHash,
+  withStoredSessionMetadata,
   type StoredObservedSession,
 } from './event-logic.ts';
 import type { TxNotificationBatch } from './postgres-events-live.ts';
@@ -57,22 +57,12 @@ export async function upsertPostgresCatalogSessionInTx(
     bumpCatalogInTx,
   } = deps;
   if (!isSessionVisible(session.id, session.cwd)) return;
-  let summarySession = session;
-  if (session.activity.state === 'failed' && !session.lastFailure) {
-    const priorCat = await tx.query<{ payload: unknown }>(
-      `SELECT payload FROM ${tables.localCatalog} WHERE id = $1`,
-      [session.id],
-    );
-    const preservedFailure = extractStoredSessionFailure(priorCat.rows[0]?.payload);
-    if (preservedFailure) summarySession = { ...session, lastFailure: preservedFailure };
-  }
-  await saveSummaryInTx(tx, summarySession);
   const prevRes = await tx.query<ObservedRow>(
     `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh
        FROM ${tables.observed}
       WHERE id = $1
       FOR UPDATE`,
-    [summarySession.id],
+    [session.id],
   );
   const oldRow = prevRes.rows[0];
   const old: StoredObservedSession | undefined = oldRow
@@ -88,6 +78,12 @@ export async function upsertPostgresCatalogSessionInTx(
         fresh: Boolean(oldRow.fresh),
       }
     : undefined;
+  const priorCat = await tx.query<{ payload: unknown }>(
+    `SELECT payload FROM ${tables.localCatalog} WHERE id = $1`,
+    [session.id],
+  );
+  const summarySession = withStoredSessionMetadata(session, priorCat.rows[0]?.payload, old?.state);
+  await saveSummaryInTx(tx, summarySession);
   const sourceRes = await tx.query<{ agent: string }>(
     `SELECT agent FROM ${tables.sources} WHERE agent = $1`,
     [summarySession.agent],
