@@ -120,12 +120,18 @@ export class FallbackHealthCollector {
       ? opts.providerHealth
       : await host.readSessionHealth?.(sessionId);
     const requireVolumeOrCreatedAt = opts?.requireVolumeOrCreatedAt === true;
+    const hasDefaultUsageSignals = Boolean(
+      providerHealth &&
+      providerHealth.compactionCount !== undefined &&
+      (providerHealth.humanTurns !== undefined || providerHealth.callCount !== undefined),
+    );
     const needsFallback =
       !providerHealth ||
-      providerHealth.humanTurns === undefined ||
-      providerHealth.compactionCount === undefined ||
+      !hasDefaultUsageSignals ||
       (requireVolumeOrCreatedAt &&
-        (providerHealth.totalChars === undefined || !providerHealth.sessionCreatedAt));
+        (providerHealth.humanTurns === undefined ||
+          providerHealth.totalChars === undefined ||
+          !providerHealth.sessionCreatedAt));
 
     if (!needsFallback || typeof host.readSession !== 'function') {
       return providerHealth;

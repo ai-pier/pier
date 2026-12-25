@@ -52,11 +52,24 @@ export function selectDistillationPrompt(externalInputObserved?: boolean): strin
 
 export function sanitizeFallbackSummaryText(text: string, externalInputObserved: boolean): string {
   let clean = text
-    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]')
-    .replace(/(\bauthorization\s*[:=]\s*)[^\s,;<>]{6,}/gi, '$1[REDACTED]')
-    .replace(/(\b(?:set-)?cookie\s*[:=]\s*)[^\s,<>]+(?:;\s*[^\s,<>]+)*/gi, '$1[REDACTED]')
+    .replace(/(\bauthorization["']?\s*[:=]\s*["'])[^"'<>\r\n]{4,}(["'])/gi, '$1[REDACTED]$2')
     .replace(
-      /(\b(?:api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|auth[-_]?token|token|client[-_]?secret|app[-_]?secret|secret|password|passwd|private[-_]?key)\b\s*[:=]\s*["']?)[^\s"',;}\])<>]{4,}/gi,
+      /(\bauthorization\s*[:=]\s*(?:Bearer|Basic|Token|ApiKey|Digest)\s+)(?!\[REDACTED\])[^\s,;<>"]+(?:,\s*[a-zA-Z0-9_-]+=[^\s,;<>"]+)*/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/(\bauthorization\s*[:=]\s*)(?!["']|\[REDACTED\])[^\s,;<>]{6,}/gi, '$1[REDACTED]')
+    .replace(/\b(Bearer)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]')
+    .replace(/(\b(?:set-)?cookie["']?\s*[:=]\s*["'])[^"'<>\r\n]{4,}(["'])/gi, '$1[REDACTED]$2')
+    .replace(
+      /(\b(?:set-)?cookie\s*[:=]\s*)(?!["']|\[REDACTED\])[^\s,<>]+(?:;\s*[^\s,<>]+)*/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /(\b(?:api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|auth[-_]?token|token|client[-_]?secret|app[-_]?secret|secret|password|passwd|private[-_]?key)\b["']?\s*[:=]\s*["'])(?!\[REDACTED\])[^"'<>\r\n]{4,}(["'])/gi,
+      '$1[REDACTED]$2',
+    )
+    .replace(
+      /(\b(?:api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|auth[-_]?token|token|client[-_]?secret|app[-_]?secret|secret|password|passwd|private[-_]?key)\b["']?\s*[:=]\s*)(?!["']|\[REDACTED\])[^\s"',;}\])<>]{4,}/gi,
       '$1[REDACTED]',
     )
     .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED]')

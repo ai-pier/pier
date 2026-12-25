@@ -744,13 +744,13 @@ test('Default coding sweep with usage 4D health skips redundant readSession and 
       ];
     },
     async readSessionHealth(id: string): Promise<SessionHealthSnapshot | undefined> {
+      // Mirrors real plugin-usage output: activeContextTokens + compactionCount + callCount + diskBytes, with humanTurns omitted
       return {
         sessionId: id,
         level: 'healthy',
         activeContextTokens: 100_000,
         contextWindowTokens: 1_000_000,
         compactionCount: 0,
-        humanTurns: 20,
         callCount: 60,
         diskBytes: 10 * 1024 * 1024,
         agent: 'agy',
@@ -777,6 +777,93 @@ test('Default coding sweep with usage 4D health skips redundant readSession and 
   const created = await engine.evaluateAllCandidates();
   assert.equal(created.length, 0);
   assert.equal(readSessionCalls, 0);
+});
+
+test('evaluateSession event path reuses FallbackHealthCollector updatedAt cache across repeated evaluations', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-eval-session-cache-'));
+  let readSessionCalls = 0;
+  const updatedAt = '2026-12-25T05:00:00.000Z';
+
+  const host = {
+    stateDir: dir,
+    options: {},
+    log() {},
+    notifyWorkspaceChange() {},
+    emitPluginEvent() {},
+    async listSessions() {
+      return { sessions: [], issues: [] };
+    },
+    async readSessionConfiguration(id: string) {
+      return {
+        session: {
+          id,
+          nativeId: id,
+          agent: 'agy',
+          title: 'Daily Coord',
+          cwd: dir,
+          updatedAt,
+          activity: { state: 'idle' },
+        },
+        replySelection: { model: 'gemini-4-neon' },
+      };
+    },
+    async listSuccessionCandidates() {
+      return [
+        {
+          sessionId: 'coord-cache',
+          groupId: 'matter-daily',
+          groupTitle: 'Daily Matter',
+          isCutoverBlocked: false,
+          openWorkCount: 0,
+        },
+      ];
+    },
+    async readSessionHealth() {
+      return undefined;
+    },
+    async readSession(id: string) {
+      readSessionCalls += 1;
+      return {
+        session: {
+          id,
+          nativeId: id,
+          agent: 'agy',
+          title: 'Daily Coord',
+          cwd: dir,
+          updatedAt,
+          activity: { state: 'idle' },
+        },
+        messages: [
+          {
+            id: 'm1',
+            role: 'user',
+            text: 'hello',
+            at: updatedAt,
+          },
+        ],
+        turns: [{ id: 't1', status: 'completed', startedAt: updatedAt }],
+        access: { mode: 'reply' },
+        acceptsImages: false,
+      };
+    },
+  } as unknown as PierPluginServerHost;
+
+  const store = new SqliteSuccessionStore(dir);
+  const engine = new SuccessionEngine(store, host, { sweepIntervalMs: 0 });
+  t.after(async () => {
+    engine.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await engine.start();
+  await engine.updatePolicy({
+    groupOverrides: { 'matter-daily': { preset: 'lightweight_daily' } },
+  });
+
+  await engine.evaluateSession('coord-cache');
+  await engine.evaluateSession('coord-cache');
+  assert.equal(readSessionCalls, 1, 'repeated evaluateSession with same updatedAt must hit cache');
 });
 
 test('extractFallbackSessionHealth never miscounts assistant prose mentioning compaction as real compaction notices', () => {

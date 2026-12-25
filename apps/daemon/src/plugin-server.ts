@@ -503,10 +503,12 @@ export function pluginServer(
                     throw new PierError('forbidden', 'Invalid tool request', 403);
                   const forwarded = bindings.forwardInternalAuth(req);
                   if (isTrustedMasterMcpCaller) {
-                    for (const key of ['x-pier-mcp-session-id', 'x-pier-mcp-request-id']) {
-                      const value = req.headers[key];
-                      if (typeof value === 'string' && value.length <= 200)
-                        forwarded.headers[key] = value;
+                    if (callerSessionId !== undefined) {
+                      forwarded.headers['x-pier-mcp-session-id'] = callerSessionId;
+                    }
+                    const requestId = req.headers['x-pier-mcp-request-id'];
+                    if (typeof requestId === 'string' && requestId.length <= 200) {
+                      forwarded.headers['x-pier-mcp-request-id'] = requestId;
                     }
                   }
                   try {

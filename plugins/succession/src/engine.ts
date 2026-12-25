@@ -239,13 +239,14 @@ export class SuccessionEngine {
   private async resolveCandidateIdentity(
     sessionId: string,
     fallbackAgent?: string,
-  ): Promise<{ agent?: string; model?: string }> {
+  ): Promise<{ agent?: string; model?: string; updatedAt?: string }> {
     try {
       const cfg = await this.host.readSessionConfiguration?.(sessionId);
       if (cfg) {
         return {
           agent: cfg.session.agent || fallbackAgent,
           model: cfg.replySelection?.model,
+          updatedAt: cfg.session.updatedAt,
         };
       }
     } catch {
@@ -278,7 +279,7 @@ export class SuccessionEngine {
       this.host,
       candidate.sessionId,
       this.now(),
-      knownUpdatedAt,
+      knownUpdatedAt ?? identity.updatedAt,
       {
         providerHealth,
         hasProviderHealth: true,

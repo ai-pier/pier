@@ -215,6 +215,8 @@ export function cloneDefaultProfiles(): SuccessionStrategyProfile[] {
   }));
 }
 
+const FORBIDDEN_GROUP_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function cloneGroupOverrides(
   overrides?: Readonly<Record<string, SuccessionGroupOverride>>,
 ): Record<string, SuccessionGroupOverride> {
@@ -222,7 +224,9 @@ export function cloneGroupOverrides(
   const result: Record<string, SuccessionGroupOverride> = {};
   for (const [rawKey, value] of Object.entries(overrides)) {
     const key = rawKey.trim();
-    if (!key || !value || typeof value !== 'object') continue;
+    if (!key || FORBIDDEN_GROUP_OVERRIDE_KEYS.has(key) || !value || typeof value !== 'object') {
+      continue;
+    }
     if (!successionGroupPresets.includes(value.preset)) continue;
     result[key] = {
       ...value,
