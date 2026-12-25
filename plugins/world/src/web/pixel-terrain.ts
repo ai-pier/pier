@@ -409,35 +409,43 @@ export function drawCornerDecorations(
       ctx.fillRect(-16 * z, -2 * z, 32 * z, 4 * z);
       ctx.restore();
     } else {
-      ctx.fillStyle = '#78350f';
-      ctx.fillRect(
-        Math.round(pt.x - 3 * z),
-        Math.round(pt.y - 8 * z),
-        Math.round(6 * z),
-        Math.round(10 * z),
-      );
-      const leafMain = idx % 2 === 0 ? pal.propPrimary : pal.propSecondary;
-      const leafTop = idx % 2 === 0 ? pal.propSecondary : '#f9a8d4';
-      ctx.fillStyle = leafMain;
-      ctx.fillRect(
-        Math.round(pt.x - 11 * z),
-        Math.round(pt.y - 18 * z),
-        Math.round(22 * z),
-        Math.round(11 * z),
-      );
-      ctx.fillStyle = leafTop;
-      ctx.fillRect(
-        Math.round(pt.x - 8 * z),
-        Math.round(pt.y - 26 * z),
-        Math.round(16 * z),
-        Math.round(9 * z),
-      );
-      ctx.fillRect(
-        Math.round(pt.x - 4 * z),
-        Math.round(pt.y - 31 * z),
-        Math.round(8 * z),
-        Math.round(6 * z),
-      );
+      // Soft hand-painted layered rounded canopy tree with ground shadow
+      ctx.save();
+      ctx.fillStyle = 'rgba(20, 40, 20, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(pt.x + 2 * z, pt.y + 2 * z, 14 * z, 7 * z, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Tapered trunk
+      ctx.fillStyle = '#6b4226';
+      ctx.beginPath();
+      ctx.roundRect(pt.x - 3 * z, pt.y - 12 * z, 6 * z, 13 * z, 2 * z);
+      ctx.fill();
+
+      const isBlossom = idx % 2 === 1;
+      const shade = isBlossom ? '#db6b97' : '#3f7d20';
+      const mid = isBlossom ? '#f497b6' : '#5ea334';
+      const highlight = isBlossom ? '#fbcfe8' : '#8fd14f';
+
+      ctx.fillStyle = shade;
+      ctx.beginPath();
+      ctx.arc(pt.x - 6 * z, pt.y - 18 * z, 9 * z, 0, Math.PI * 2);
+      ctx.arc(pt.x + 6 * z, pt.y - 18 * z, 8.5 * z, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y - 25 * z, 10 * z, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = mid;
+      ctx.beginPath();
+      ctx.arc(pt.x - 4 * z, pt.y - 20 * z, 7.5 * z, 0, Math.PI * 2);
+      ctx.arc(pt.x + 4 * z, pt.y - 20 * z, 7 * z, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y - 27 * z, 8.5 * z, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = highlight;
+      ctx.beginPath();
+      ctx.arc(pt.x - 3 * z, pt.y - 28 * z, 4.5 * z, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     }
   });
 }

@@ -43,6 +43,7 @@ export class WorldEngine {
   private readonly host: PierPluginServerHost;
   private readonly cacheTtlMs: number;
   private readonly queueCounts = new Map<string, number>();
+  private readonly sessionToGroupKey = new Map<string, string>();
   private readonly snapshotCache = new Map<string, CachedSnapshot>();
   private revision = 1;
 
@@ -110,6 +111,15 @@ export class WorldEngine {
     if (event.type === 'turn.completed') {
       const currentQ = this.queueCounts.get(event.sessionId) ?? 0;
       if (currentQ > 0) this.setQueuedCount(event.sessionId, currentQ - 1);
+      const groupKey = this.sessionToGroupKey.get(event.sessionId);
+      if (groupKey) {
+        this.store.recordBuildingGrowth({
+          ownerId,
+          groupKey,
+          xpDelta: 25,
+          completedTurnsDelta: 1,
+        });
+      }
       this.store.recordProgress({
         ownerId,
         xpDelta: 25,
@@ -129,6 +139,15 @@ export class WorldEngine {
       });
       this.evaluateMilestoneAchievements(ownerId);
     } else if (event.type === 'approval.resolved') {
+      const groupKey = this.sessionToGroupKey.get(event.sessionId);
+      if (groupKey) {
+        this.store.recordBuildingGrowth({
+          ownerId,
+          groupKey,
+          xpDelta: 40,
+          resolvedApprovalsDelta: 1,
+        });
+      }
       this.store.recordProgress({
         ownerId,
         xpDelta: 40,
@@ -294,15 +313,28 @@ export class WorldEngine {
       topology,
       attentionItems,
       savedLayouts: this.store.listLayouts(ownerId),
+      savedGrowth: this.store.listBuildingGrowth(ownerId),
       queueCounts: this.queueCounts,
       nowMs,
     });
 
     const buildingBySession = new Map<string, string>();
     for (const building of built.buildings) {
+      if (building.kind !== 'overflow') {
+        this.store.recordBuildingGrowth({
+          ownerId,
+          groupKey: building.groupKey,
+          observedLevel: building.level,
+        });
+      }
       for (const worker of building.workers) {
         buildingBySession.set(worker.sessionId, building.id);
+        this.sessionToGroupKey.set(worker.sessionId, building.groupKey);
       }
+    }
+    if (this.sessionToGroupKey.size > 4000) {
+      this.sessionToGroupKey.clear();
+      for (const [sid, bid] of buildingBySession) this.sessionToGroupKey.set(sid, bid);
     }
 
     const attentionPins: WorldAttentionPin[] = attentionItems.slice(0, 24).map((item) => ({

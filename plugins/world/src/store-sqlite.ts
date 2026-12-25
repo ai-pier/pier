@@ -7,6 +7,7 @@ import {
   WORLD_MAX_FEED_EVENTS,
   formatLocalDayKey,
   type WorldAchievementState,
+  type WorldBuildingGrowthRecord,
   type WorldBuildingLayout,
   type WorldDailyStats,
   type WorldEventKind,
@@ -15,6 +16,7 @@ import {
   type WorldProfile,
   type WorldSkin,
 } from './model.ts';
+import { WORLD_SQLITE_SCHEMA } from './store-schema.ts';
 
 interface ProfileRow {
   owner_id: string;
@@ -65,6 +67,16 @@ interface FeedRow {
   label_farm_zh: string;
   label_farm_en: string;
   at: string;
+}
+
+interface BuildingGrowthRow {
+  group_key: string;
+  first_seen_at: string;
+  growth_xp: number;
+  completed_turns: number;
+  resolved_approvals: number;
+  max_level: number;
+  updated_at: string;
 }
 
 export function resolveWorldDataDir(stateDir: string): string {
@@ -135,69 +147,7 @@ export class WorldStore {
     this.db = new DatabaseSync(worldDatabaseFile(stateDir));
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS world_profile (
-        owner_id TEXT PRIMARY KEY,
-        skin TEXT NOT NULL DEFAULT 'cyber',
-        power_save INTEGER NOT NULL DEFAULT 0,
-        show_floating_text INTEGER NOT NULL DEFAULT 1,
-        xp INTEGER NOT NULL DEFAULT 0,
-        credits INTEGER NOT NULL DEFAULT 0,
-        completed_turns INTEGER NOT NULL DEFAULT 0,
-        resolved_approvals INTEGER NOT NULL DEFAULT 0,
-        sessions_created INTEGER NOT NULL DEFAULT 0,
-        streak_days INTEGER NOT NULL DEFAULT 0,
-        last_active_date TEXT,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS world_layouts (
-        owner_id TEXT NOT NULL,
-        group_key TEXT NOT NULL,
-        grid_x INTEGER NOT NULL,
-        grid_y INTEGER NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (owner_id, group_key)
-      );
-
-      CREATE TABLE IF NOT EXISTS world_achievements (
-        owner_id TEXT NOT NULL,
-        achievement_id TEXT NOT NULL,
-        unlocked_at TEXT NOT NULL,
-        PRIMARY KEY (owner_id, achievement_id)
-      );
-
-      CREATE TABLE IF NOT EXISTS world_daily_stats (
-        owner_id TEXT NOT NULL,
-        day_key TEXT NOT NULL,
-        completed_turns INTEGER NOT NULL DEFAULT 0,
-        resolved_approvals INTEGER NOT NULL DEFAULT 0,
-        sessions_created INTEGER NOT NULL DEFAULT 0,
-        xp_earned INTEGER NOT NULL DEFAULT 0,
-        credits_earned INTEGER NOT NULL DEFAULT 0,
-        peak_workers INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (owner_id, day_key)
-      );
-
-      CREATE TABLE IF NOT EXISTS world_feed (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        id TEXT NOT NULL UNIQUE,
-        owner_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        session_id TEXT,
-        building_key TEXT,
-        xp_delta INTEGER NOT NULL DEFAULT 0,
-        credits_delta INTEGER NOT NULL DEFAULT 0,
-        label_cyber_zh TEXT NOT NULL,
-        label_cyber_en TEXT NOT NULL,
-        label_farm_zh TEXT NOT NULL,
-        label_farm_en TEXT NOT NULL,
-        at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_world_feed_owner_seq
-        ON world_feed (owner_id, seq DESC);
-    `);
+    this.db.exec(WORLD_SQLITE_SCHEMA);
   }
 
   getProfile(ownerId?: string): WorldProfile {
@@ -513,6 +463,58 @@ export class WorldStore {
       labelFarmEn: row.label_farm_en,
       at: row.at,
     }));
+  }
+
+  listBuildingGrowth(ownerId?: string): WorldBuildingGrowthRecord[] {
+    const owner = normalizeOwnerId(ownerId);
+    const rows = this.db
+      .prepare(
+        `SELECT group_key, first_seen_at, growth_xp, completed_turns,
+                resolved_approvals, max_level, updated_at
+         FROM world_building_growth
+         WHERE owner_id = ?`,
+      )
+      .all(owner) as unknown as BuildingGrowthRow[];
+    return rows.map((row) => ({
+      groupKey: row.group_key,
+      firstSeenAt: row.first_seen_at,
+      growthXp: row.growth_xp,
+      completedTurns: row.completed_turns,
+      resolvedApprovals: row.resolved_approvals,
+      maxLevel: Math.max(1, Math.min(4, row.max_level)) as 1 | 2 | 3 | 4,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  recordBuildingGrowth(input: {
+    ownerId?: string;
+    groupKey: string;
+    xpDelta?: number;
+    completedTurnsDelta?: number;
+    resolvedApprovalsDelta?: number;
+    observedLevel?: 1 | 2 | 3 | 4;
+    nowIso?: string;
+  }): void {
+    const owner = normalizeOwnerId(input.ownerId);
+    const now = input.nowIso ?? new Date().toISOString();
+    const xpDelta = Math.max(0, Math.floor(input.xpDelta ?? 0));
+    const turnsDelta = Math.max(0, Math.floor(input.completedTurnsDelta ?? 0));
+    const approvalsDelta = Math.max(0, Math.floor(input.resolvedApprovalsDelta ?? 0));
+    const level = input.observedLevel ?? 1;
+    this.db
+      .prepare(
+        `INSERT INTO world_building_growth (
+          owner_id, group_key, first_seen_at, growth_xp,
+          completed_turns, resolved_approvals, max_level, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id, group_key) DO UPDATE SET
+          growth_xp = growth_xp + excluded.growth_xp,
+          completed_turns = completed_turns + excluded.completed_turns,
+          resolved_approvals = resolved_approvals + excluded.resolved_approvals,
+          max_level = MAX(max_level, excluded.max_level),
+          updated_at = excluded.updated_at`,
+      )
+      .run(owner, input.groupKey, now, xpDelta, turnsDelta, approvalsDelta, level, now);
   }
 
   close(): void {

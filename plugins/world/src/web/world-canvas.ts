@@ -17,31 +17,18 @@ import {
   type RenderedWorkerHitBox,
 } from './pixel-entities.ts';
 import { drawBackdrop, drawCornerDecorations, drawFloatingIslandTerrain } from './pixel-terrain.ts';
+import { getWorldAtlasImage } from './sprite-atlas.ts';
 import { getWorldPalette } from './themes.ts';
 import {
   emitBuildingAmbientParticles,
   hitTestBuilding,
   hitTestWorker,
   spawnFeedFloaters,
+  type WorldCanvasCallbacks,
+  type WorldEngineTelemetry,
 } from './world-interaction.ts';
 
-export interface WorldEngineTelemetry {
-  rafActive: boolean;
-  fps: number;
-  frameTimeMs: number;
-  dpr: number;
-  renderedBuildings: number;
-  renderedWorkers: number;
-  particles: number;
-  sleepReason: 'running' | 'inactive' | 'hidden' | 'idle-sleep';
-}
-
-export interface WorldCanvasCallbacks {
-  onSelectBuilding(building: WorldBuilding | null): void;
-  onSelectWorker(building: WorldBuilding, worker: WorldWorker): void;
-  onMoveBuilding(building: WorldBuilding, gridX: number, gridY: number): void;
-  onTelemetry?(telemetry: WorldEngineTelemetry): void;
-}
+export type { WorldCanvasCallbacks, WorldEngineTelemetry };
 
 export class WorldCanvasController {
   private readonly canvas: HTMLCanvasElement;
@@ -94,6 +81,7 @@ export class WorldCanvasController {
   private dragTargetTile: GridCoord | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
+  private atlas: HTMLImageElement | null = null;
 
   constructor(canvas: HTMLCanvasElement, callbacks: WorldCanvasCallbacks) {
     this.canvas = canvas;
@@ -101,6 +89,12 @@ export class WorldCanvasController {
     if (!ctx) throw new Error('Canvas 2D context unavailable');
     this.ctx = ctx;
     this.callbacks = callbacks;
+    this.atlas = getWorldAtlasImage(() => {
+      this.atlas = getWorldAtlasImage();
+      if (this.isViewActive && document.visibilityState === 'visible') {
+        this.renderSingleFrame();
+      }
+    });
     this.bindEvents();
     this.handleResize();
   }
@@ -427,6 +421,7 @@ export class WorldCanvasController {
         nowMs,
         building.id === this.selectedBuildingId,
         building.id === this.hoverBuildingId,
+        this.atlas,
       );
       nextBuildingHits.push(rendered.buildingHit);
       nextWorkerHits.push(...rendered.workerHits);

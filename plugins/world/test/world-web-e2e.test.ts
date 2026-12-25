@@ -17,6 +17,8 @@ const webDistDir = fileURLToPath(new URL('../../../apps/web/dist', import.meta.u
 
 function createRealisticAdapter(cwdBase: string) {
   const nowIso = new Date().toISOString();
+  const tenDaysAgoIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const fourDaysAgoIso = new Date(Date.now() - 4 * 86_400_000).toISOString();
   const resetIso = new Date(Date.now() + 18 * 60_000).toISOString();
   const sentOrders: Array<{ nativeId: string; text: string }> = [];
 
@@ -52,6 +54,26 @@ function createRealisticAdapter(cwdBase: string) {
       },
     ],
     [
+      'worker-core-hist-1',
+      {
+        nativeId: 'worker-core-hist-1',
+        title: 'Architecture Blueprint',
+        cwd: join(cwdBase, 'core-platform'),
+        updatedAt: tenDaysAgoIso,
+        activity: { state: 'idle' },
+      },
+    ],
+    [
+      'worker-core-hist-2',
+      {
+        nativeId: 'worker-core-hist-2',
+        title: 'Performance Benchmarks',
+        cwd: join(cwdBase, 'core-platform'),
+        updatedAt: fourDaysAgoIso,
+        activity: { state: 'running', focus: { text: 'Stress testing 2000 sessions' } },
+      },
+    ],
+    [
       'worker-design',
       {
         nativeId: 'worker-design',
@@ -59,6 +81,16 @@ function createRealisticAdapter(cwdBase: string) {
         cwd: join(cwdBase, 'design-studio'),
         updatedAt: nowIso,
         activity: { state: 'running', focus: { text: 'Polishing Cyber & Farm themes' } },
+      },
+    ],
+    [
+      'worker-design-2',
+      {
+        nativeId: 'worker-design-2',
+        title: 'Isometric Diorama Pack',
+        cwd: join(cwdBase, 'design-studio'),
+        updatedAt: fourDaysAgoIso,
+        activity: { state: 'running', focus: { text: 'Baking sprite atlas' } },
       },
     ],
     [
@@ -197,11 +229,26 @@ test('Pier World Web E2E: spacious 24x24 map, in-world session command panel (no
     role: 'member',
     contextMode: 'collaborate',
   });
+  await matters.assignSessionMatter(coreMatter.id, {
+    sessionId: byNative.get('worker-core-hist-1')!,
+    role: 'member',
+    contextMode: 'collaborate',
+  });
+  await matters.assignSessionMatter(coreMatter.id, {
+    sessionId: byNative.get('worker-core-hist-2')!,
+    role: 'member',
+    contextMode: 'collaborate',
+  });
 
   const designMatter = await matters.createMatter({ title: 'Pixel Art Studio' });
   await matters.assignSessionMatter(designMatter.id, {
     sessionId: byNative.get('worker-design')!,
     role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  await matters.assignSessionMatter(designMatter.id, {
+    sessionId: byNative.get('worker-design-2')!,
+    role: 'member',
     contextMode: 'collaborate',
   });
 

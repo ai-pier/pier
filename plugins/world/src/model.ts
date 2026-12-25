@@ -112,12 +112,75 @@ export interface WorldWorker {
   updatedAt: string;
 }
 
+export interface WorldBuildingGrowthRecord {
+  groupKey: string;
+  firstSeenAt: string;
+  growthXp: number;
+  completedTurns: number;
+  resolvedApprovals: number;
+  maxLevel: 1 | 2 | 3 | 4;
+  updatedAt: string;
+}
+
+export interface WorldBuildingTierDef {
+  level: 1 | 2 | 3 | 4;
+  minXp: number;
+  cyberZh: string;
+  cyberEn: string;
+  farmZh: string;
+  farmEn: string;
+}
+
+export const WORLD_BUILDING_TIERS: readonly WorldBuildingTierDef[] = [
+  {
+    level: 1,
+    minXp: 0,
+    cyberZh: '前哨极客舱',
+    cyberEn: 'Outpost Pod',
+    farmZh: '森林小木屋',
+    farmEn: 'Timber Cabin',
+  },
+  {
+    level: 2,
+    minXp: 120,
+    cyberZh: '脉冲研发楼',
+    cyberEn: 'Pulse Tech Lab',
+    farmZh: '红砖街角咖啡屋',
+    farmEn: 'Corner Brick Cafe',
+  },
+  {
+    level: 3,
+    minXp: 360,
+    cyberZh: '赛博霓虹工坊',
+    cyberEn: 'Cyber Neon Foundry',
+    farmZh: '二层露台烘焙坊',
+    farmEn: 'Terrace Bakery',
+  },
+  {
+    level: 4,
+    minXp: 800,
+    cyberZh: '量子天穹要塞',
+    cyberEn: 'Quantum Citadel',
+    farmZh: '阳光风车庄园',
+    farmEn: 'Windmill Manor',
+  },
+] as const;
+
+export function getBuildingTierDef(level: 1 | 2 | 3 | 4): WorldBuildingTierDef {
+  return WORLD_BUILDING_TIERS[Math.max(0, Math.min(3, level - 1))]!;
+}
+
 export interface WorldBuilding {
   id: string;
   groupKey: string;
   title: string;
   kind: 'matter' | 'workspace' | 'overflow';
   level: 1 | 2 | 3 | 4;
+  growthXp: number;
+  nextLevelXp: number | null;
+  growthProgress: number;
+  ageDays: number;
+  completedTurns: number;
   gridX: number;
   gridY: number;
   customPlaced: boolean;

@@ -1,8 +1,32 @@
-import type { WorldBuilding, WorldFeedEvent, WorldSkin, WorldSnapshot } from '../model.ts';
+import type {
+  WorldBuilding,
+  WorldFeedEvent,
+  WorldSkin,
+  WorldSnapshot,
+  WorldWorker,
+} from '../model.ts';
 import { isoToScreen, type IsoCamera } from './iso-math.ts';
 import type { WorldEffectsPool } from './particle-pool.ts';
 import type { RenderedBuildingHitBox, RenderedWorkerHitBox } from './pixel-entities.ts';
 import { getWorldPalette } from './themes.ts';
+
+export interface WorldEngineTelemetry {
+  rafActive: boolean;
+  fps: number;
+  frameTimeMs: number;
+  dpr: number;
+  renderedBuildings: number;
+  renderedWorkers: number;
+  particles: number;
+  sleepReason: 'running' | 'inactive' | 'hidden' | 'idle-sleep';
+}
+
+export interface WorldCanvasCallbacks {
+  onSelectBuilding(building: WorldBuilding | null): void;
+  onSelectWorker(building: WorldBuilding, worker: WorldWorker): void;
+  onMoveBuilding(building: WorldBuilding, gridX: number, gridY: number): void;
+  onTelemetry?(telemetry: WorldEngineTelemetry): void;
+}
 
 export function hitTestBuilding(
   buildingHits: readonly RenderedBuildingHitBox[],

@@ -1,4 +1,5 @@
 import type { WorldBuilding, WorldSkin, WorldWorker } from '../model.ts';
+import { characterSpriteId, drawAtlasSprite, getSpriteRect } from './sprite-atlas.ts';
 import { getAgentColor, type WorldPalette } from './themes.ts';
 
 export function drawPixelCharacter(
@@ -9,148 +10,66 @@ export function drawPixelCharacter(
   worker: WorldWorker,
   skin: WorldSkin,
   phase: number,
+  atlas: HTMLImageElement | null,
 ): void {
-  const px = Math.max(1.4, 2.2 * z);
   const outfit = getAgentColor(worker.agent);
   const isLead = worker.role === 'lead';
+  const working = worker.state === 'working';
 
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
-  ctx.fillRect(Math.round(x - 3 * px), Math.round(y), Math.round(6 * px), Math.round(2 * px));
+  // Soft isometric ground ring showing agent identity + lead golden halo
+  ctx.save();
+  ctx.beginPath();
+  ctx.ellipse(x, y + 1 * z, (isLead ? 13 : 10.5) * z, (isLead ? 6 : 5) * z, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.32)';
+  ctx.fill();
+  ctx.lineWidth = Math.max(1.2, 1.8 * z);
+  ctx.strokeStyle = isLead ? '#fbbf24' : outfit;
+  ctx.globalAlpha = working ? 0.92 : 0.65;
+  ctx.stroke();
+  ctx.restore();
 
-  const step = worker.state === 'working' ? Math.round(Math.sin(phase * 6)) : 0;
-  ctx.fillStyle = '#1e293b';
-  ctx.fillRect(
-    Math.round(x - 2 * px),
-    Math.round(y - 2 * px + step),
-    Math.round(1.6 * px),
-    Math.round(2.4 * px),
-  );
-  ctx.fillRect(
-    Math.round(x + 0.5 * px),
-    Math.round(y - 2 * px - step),
-    Math.round(1.6 * px),
-    Math.round(2.4 * px),
-  );
+  if (atlas) {
+    const spriteId = characterSpriteId(skin, worker.role);
+    const rect = getSpriteRect(spriteId);
+    const targetH = (isLead ? 44 : 38) * z;
+    const targetW = (rect.w / rect.h) * targetH;
+    const sway = working ? Math.sin(phase * 5.2) * 0.065 : Math.sin(phase * 1.6) * 0.015;
+    const bob = working
+      ? Math.abs(Math.sin(phase * 5.2)) * 3.5 * z
+      : Math.sin(phase * 1.8) * 1.1 * z;
 
-  ctx.fillStyle = outfit;
-  ctx.fillRect(
-    Math.round(x - 2.4 * px),
-    Math.round(y - 6.2 * px),
-    Math.round(4.8 * px),
-    Math.round(4.2 * px),
-  );
-
-  ctx.fillStyle = skin === 'farm' ? '#fef3c7' : '#e2e8f0';
-  ctx.fillRect(
-    Math.round(x - 1.2 * px),
-    Math.round(y - 5.2 * px),
-    Math.round(2.4 * px),
-    Math.round(2.4 * px),
-  );
-
-  const armLift = worker.state === 'working' ? Math.sin(phase * 8) * px : 0;
-  ctx.fillStyle = '#fed7aa';
-  ctx.fillRect(
-    Math.round(x - 3.6 * px),
-    Math.round(y - 5.6 * px + armLift),
-    Math.round(1.3 * px),
-    Math.round(2.6 * px),
-  );
-  ctx.fillRect(
-    Math.round(x + 2.3 * px),
-    Math.round(y - 5.6 * px - armLift),
-    Math.round(1.3 * px),
-    Math.round(2.6 * px),
-  );
-
-  if (worker.state === 'working') {
-    ctx.fillStyle = skin === 'farm' ? '#ffffff' : '#22d3ee';
-    ctx.fillRect(
-      Math.round(x + 3.2 * px),
-      Math.round(y - 6.2 * px - armLift),
-      Math.round(1.8 * px),
-      Math.round(2 * px),
-    );
-  }
-
-  ctx.fillStyle = '#fde68a';
-  ctx.fillRect(
-    Math.round(x - 2.2 * px),
-    Math.round(y - 10 * px),
-    Math.round(4.4 * px),
-    Math.round(3.8 * px),
-  );
-
-  if (skin === 'cyber') {
-    ctx.fillStyle = isLead ? '#fbbf24' : '#22d3ee';
-    ctx.fillRect(
-      Math.round(x - 1.6 * px),
-      Math.round(y - 8.4 * px),
-      Math.round(3.2 * px),
-      Math.round(1.1 * px),
-    );
+    ctx.save();
+    ctx.translate(x, y - bob);
+    ctx.rotate(sway);
+    drawAtlasSprite(ctx, atlas, spriteId, -targetW * 0.5, -targetH + 2 * z, targetW, targetH);
+    ctx.restore();
   } else {
-    ctx.fillStyle = '#1f2937';
-    ctx.fillRect(
-      Math.round(x - 1.3 * px),
-      Math.round(y - 8.4 * px),
-      Math.round(0.9 * px),
-      Math.round(1 * px),
-    );
-    ctx.fillRect(
-      Math.round(x + 0.6 * px),
-      Math.round(y - 8.4 * px),
-      Math.round(0.9 * px),
-      Math.round(1 * px),
-    );
+    // Crisp vector fallback while atlas decodes on first millisecond
+    const r = (isLead ? 8 : 6.5) * z;
+    ctx.fillStyle = outfit;
+    ctx.beginPath();
+    ctx.arc(x, y - r * 1.4, r, 0, Math.PI * 2);
+    ctx.fill();
   }
 
-  if (isLead) {
-    ctx.fillStyle = skin === 'cyber' ? '#fbbf24' : '#b45309';
-    ctx.fillRect(
-      Math.round(x - 2.6 * px),
-      Math.round(y - 11.4 * px),
-      Math.round(5.2 * px),
-      Math.round(1.6 * px),
-    );
-    if (skin === 'cyber') {
-      ctx.fillRect(
-        Math.round(x - 2 * px),
-        Math.round(y - 12.6 * px),
-        Math.round(1 * px),
-        Math.round(1.4 * px),
-      );
-      ctx.fillRect(
-        Math.round(x - 0.5 * px),
-        Math.round(y - 13 * px),
-        Math.round(1.2 * px),
-        Math.round(1.8 * px),
-      );
-      ctx.fillRect(
-        Math.round(x + 1.2 * px),
-        Math.round(y - 12.6 * px),
-        Math.round(1 * px),
-        Math.round(1.4 * px),
-      );
-    }
-  }
-
+  // Mini exclamation pip on approval-blocked worker
   if (worker.state === 'approval') {
-    const hop = Math.abs(Math.sin(phase * 5)) * 2.5 * z;
+    const hop = Math.abs(Math.sin(phase * 5)) * 3 * z;
+    const badgeY = y - (isLead ? 50 : 44) * z - hop;
+    ctx.save();
     ctx.fillStyle = '#f59e0b';
-    ctx.fillRect(
-      Math.round(x - 1.6 * px),
-      Math.round(y - 15.5 * px - hop),
-      Math.round(3.2 * px),
-      Math.round(3.4 * px),
-    );
+    ctx.beginPath();
+    ctx.arc(x, badgeY, 6.5 * z, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#fef3c7';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
     ctx.fillStyle = '#0f172a';
-    ctx.fillRect(
-      Math.round(x - 0.5 * px),
-      Math.round(y - 14.8 * px - hop),
-      Math.round(1 * px),
-      Math.round(1.8 * px),
-    );
+    ctx.font = `900 ${Math.max(9, Math.round(10 * z))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('!', x, badgeY + 0.5);
+    ctx.restore();
   }
 }
 
@@ -167,33 +86,33 @@ export function drawCooldownReactor(
   ctx.save();
   ctx.fillStyle = skin === 'cyber' ? '#1e1b4b' : '#431407';
   ctx.fillRect(
-    Math.round(x - 5 * z),
-    Math.round(y - 22 * z),
-    Math.round(10 * z),
-    Math.round(22 * z),
+    Math.round(x - 5.5 * z),
+    Math.round(y - 24 * z),
+    Math.round(11 * z),
+    Math.round(24 * z),
   );
-  const fillH = Math.round((8 + pulse * 8) * z);
+  const fillH = Math.round((8 + pulse * 10) * z);
   ctx.fillStyle = skin === 'cyber' ? '#c084fc' : '#f97316';
-  ctx.fillRect(Math.round(x - 3.5 * z), Math.round(y - fillH - 2 * z), Math.round(7 * z), fillH);
+  ctx.fillRect(Math.round(x - 4 * z), Math.round(y - fillH - 2 * z), Math.round(8 * z), fillH);
   ctx.strokeStyle = '#e9d5ff';
   ctx.lineWidth = 1;
   ctx.strokeRect(
-    Math.round(x - 5 * z) + 0.5,
-    Math.round(y - 22 * z) + 0.5,
-    Math.round(10 * z) - 1,
-    Math.round(22 * z) - 1,
+    Math.round(x - 5.5 * z) + 0.5,
+    Math.round(y - 24 * z) + 0.5,
+    Math.round(11 * z) - 1,
+    Math.round(24 * z) - 1,
   );
 
   const text = `CD ${label}`;
   ctx.font = `700 ${Math.max(9, Math.round(10 * z))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-  const w = Math.ceil(ctx.measureText(text).width) + 8;
-  const h = Math.round(15 * z);
+  const w = Math.ceil(ctx.measureText(text).width) + 10;
+  const h = Math.round(16 * z);
   ctx.fillStyle = 'rgba(88, 28, 135, 0.92)';
-  ctx.fillRect(Math.round(x - w * 0.5), Math.round(y - 38 * z), w, h);
+  ctx.fillRect(Math.round(x - w * 0.5), Math.round(y - 42 * z), w, h);
   ctx.fillStyle = '#f5d0fe';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, Math.round(x), Math.round(y - 38 * z + h * 0.5));
+  ctx.fillText(text, Math.round(x), Math.round(y - 42 * z + h * 0.5));
   ctx.restore();
 }
 
@@ -209,33 +128,33 @@ export function drawQueueLine(
   const shown = Math.min(4, queuedCount);
   ctx.save();
   for (let i = 0; i < shown; i += 1) {
-    const qx = startX - i * 8 * z;
-    const qy = startY + i * 4 * z;
-    const hop = Math.abs(Math.sin(timeSec * 3.4 + i)) * 1.8 * z;
+    const qx = startX - i * 9 * z;
+    const qy = startY + i * 4.5 * z;
+    const hop = Math.abs(Math.sin(timeSec * 3.4 + i)) * 2 * z;
     ctx.fillStyle = skin === 'cyber' ? '#38bdf8' : '#fb923c';
     ctx.fillRect(
-      Math.round(qx - 2.5 * z),
-      Math.round(qy - 7 * z - hop),
-      Math.round(5 * z),
-      Math.round(7 * z),
+      Math.round(qx - 3 * z),
+      Math.round(qy - 8 * z - hop),
+      Math.round(6 * z),
+      Math.round(8 * z),
     );
     ctx.fillStyle = '#fef3c7';
     ctx.fillRect(
-      Math.round(qx - 2 * z),
-      Math.round(qy - 10 * z - hop),
-      Math.round(4 * z),
-      Math.round(3 * z),
+      Math.round(qx - 2.2 * z),
+      Math.round(qy - 11.5 * z - hop),
+      Math.round(4.4 * z),
+      Math.round(3.5 * z),
     );
   }
   const badge = `Q×${queuedCount}`;
-  ctx.font = `700 ${Math.max(9, Math.round(9.5 * z))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-  const bw = Math.ceil(ctx.measureText(badge).width) + 7;
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-  ctx.fillRect(Math.round(startX - bw * 0.5 - 6 * z), Math.round(startY - 23 * z), bw, 14);
+  ctx.font = `700 ${Math.max(9, Math.round(10 * z))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const bw = Math.ceil(ctx.measureText(badge).width) + 8;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+  ctx.fillRect(Math.round(startX - bw * 0.5 - 6 * z), Math.round(startY - 25 * z), bw, 15);
   ctx.fillStyle = '#fde68a';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(badge, Math.round(startX - 6 * z), Math.round(startY - 16 * z));
+  ctx.fillText(badge, Math.round(startX - 6 * z), Math.round(startY - 17.5 * z));
   ctx.restore();
 }
 
@@ -248,19 +167,19 @@ export function drawAttentionAlert(
   count: number,
   timeSec: number,
 ): void {
-  const bob = Math.sin(timeSec * 5.2) * 4 * z;
+  const bob = Math.sin(timeSec * 5.2) * 4.5 * z;
   const ay = y + bob;
   ctx.save();
   const ring = (timeSec * 1.8) % 1;
   ctx.strokeStyle = skin === 'cyber' ? '#fbbf24' : '#f97316';
   ctx.globalAlpha = 1 - ring;
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 2.2;
   ctx.beginPath();
-  ctx.arc(x, ay, (10 + ring * 12) * z, 0, Math.PI * 2);
+  ctx.arc(x, ay, (11 + ring * 14) * z, 0, Math.PI * 2);
   ctx.stroke();
 
   ctx.globalAlpha = 1;
-  const r = 11 * z;
+  const r = 12.5 * z;
   ctx.fillStyle = skin === 'cyber' ? '#f59e0b' : '#ea580c';
   ctx.beginPath();
   ctx.moveTo(x, ay - r);
@@ -270,11 +189,11 @@ export function drawAttentionAlert(
   ctx.closePath();
   ctx.fill();
   ctx.strokeStyle = '#fef3c7';
-  ctx.lineWidth = 1.6;
+  ctx.lineWidth = 1.8;
   ctx.stroke();
 
   ctx.fillStyle = '#0f172a';
-  ctx.font = `900 ${Math.max(11, Math.round(13 * z))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  ctx.font = `900 ${Math.max(11, Math.round(13.5 * z))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(count > 1 ? `!${count}` : '!', Math.round(x), Math.round(ay + 0.5));
@@ -290,29 +209,47 @@ export function drawBuildingLabel(
   z: number,
   emphasized: boolean,
 ): void {
-  const maxChars = emphasized ? 16 : 10;
+  const maxChars = emphasized ? 16 : 11;
   const raw = building.title.trim();
   const title = raw.length > maxChars ? `${raw.slice(0, maxChars - 1)}…` : raw;
-  const label = emphasized ? `Lv.${building.level} ${title}` : title;
+  const lvTag = `Lv.${building.level}`;
 
   ctx.save();
-  ctx.font = `700 ${Math.max(10, Math.round(11 * z))}px "Inter", "PingFang SC", system-ui, sans-serif`;
-  const textW = Math.ceil(ctx.measureText(label).width);
+  const fontSize = Math.max(10, Math.round(11 * z));
+  ctx.font = `700 ${fontSize}px "Inter", "PingFang SC", system-ui, sans-serif`;
+  const titleW = Math.ceil(ctx.measureText(title).width);
+  ctx.font = `800 ${Math.max(9, fontSize - 1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const lvW = Math.ceil(ctx.measureText(lvTag).width) + 8;
+
   const padX = 7;
-  const w = textW + padX * 2;
-  const h = Math.max(18, Math.round(20 * z));
+  const gap = 5;
+  const w = lvW + gap + titleW + padX * 2;
+  const h = Math.max(20, Math.round(22 * z));
   const rx = Math.round(x - w * 0.5);
   const ry = Math.round(y - h * 0.5);
 
   ctx.fillStyle = pal.badgeBg;
-  ctx.fillRect(rx, ry, w, h);
+  ctx.beginPath();
+  ctx.roundRect(rx, ry, w, h, 6);
+  ctx.fill();
   ctx.strokeStyle = emphasized ? pal.roofTrim : pal.badgeBorder;
   ctx.lineWidth = emphasized ? 1.8 : 1;
-  ctx.strokeRect(rx + 0.5, ry + 0.5, w - 1, h - 1);
+  ctx.stroke();
 
-  ctx.fillStyle = pal.badgeText;
+  // Level pill inside nameplate
+  ctx.fillStyle = pal.roofTrim;
+  ctx.beginPath();
+  ctx.roundRect(rx + 4, ry + 3, lvW, h - 6, 4);
+  ctx.fill();
+
+  ctx.fillStyle = '#0f172a';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, Math.round(x), Math.round(y + 0.5));
+  ctx.fillText(lvTag, rx + 4 + lvW * 0.5, ry + h * 0.5 + 0.5);
+
+  ctx.font = `700 ${fontSize}px "Inter", "PingFang SC", system-ui, sans-serif`;
+  ctx.fillStyle = pal.badgeText;
+  ctx.textAlign = 'left';
+  ctx.fillText(title, rx + 4 + lvW + gap, ry + h * 0.5 + 0.5);
   ctx.restore();
 }

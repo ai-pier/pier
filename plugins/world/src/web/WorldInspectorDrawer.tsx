@@ -1,4 +1,9 @@
-import type { WorldBuilding, WorldSkin, WorldWorker } from '../model.ts';
+import {
+  getBuildingTierDef,
+  type WorldBuilding,
+  type WorldSkin,
+  type WorldWorker,
+} from '../model.ts';
 import { formatCooldownRemaining } from './iso-math.ts';
 import { getAgentColor, getSkinCopy } from './themes.ts';
 
@@ -21,6 +26,26 @@ export function WorldInspectorDrawer({
 }: WorldInspectorDrawerProps) {
   const copy = getSkinCopy(skin, isEn);
   const nowMs = Date.now();
+  const tierDef = getBuildingTierDef(building.level);
+  const nextTierDef =
+    building.level < 4 ? getBuildingTierDef((building.level + 1) as 2 | 3 | 4) : null;
+  const tierName =
+    skin === 'cyber'
+      ? isEn
+        ? tierDef.cyberEn
+        : tierDef.cyberZh
+      : isEn
+        ? tierDef.farmEn
+        : tierDef.farmZh;
+  const nextTierName = nextTierDef
+    ? skin === 'cyber'
+      ? isEn
+        ? nextTierDef.cyberEn
+        : nextTierDef.cyberZh
+      : isEn
+        ? nextTierDef.farmEn
+        : nextTierDef.farmZh
+    : null;
 
   const stateLabel = (worker: WorldWorker): string => {
     if (worker.state === 'working') return copy.statusWorking;
@@ -45,6 +70,34 @@ export function WorldInspectorDrawer({
         >
           ×
         </button>
+      </div>
+
+      <div className="pw-growth-card">
+        <div className="pw-growth-head">
+          <strong className="pw-growth-tier">
+            Lv.{building.level} · {tierName}
+          </strong>
+          <span className="pw-growth-meta">
+            {isEn
+              ? `${building.ageDays}d · ${building.growthXp} pts`
+              : `已成长 ${building.ageDays} 天 · ${building.growthXp} 成长值`}
+          </span>
+        </div>
+        <div className="pw-growth-bar">
+          <div
+            className="pw-growth-fill"
+            style={{ width: `${Math.max(4, Math.round(building.growthProgress * 100))}%` }}
+          />
+        </div>
+        <div className="pw-growth-sub">
+          {nextTierName && building.nextLevelXp !== null
+            ? isEn
+              ? `Next: Lv.${building.level + 1} ${nextTierName} (${building.growthXp}/${building.nextLevelXp})`
+              : `下一阶演进：Lv.${building.level + 1} ${nextTierName}（还差 ${Math.max(0, building.nextLevelXp - building.growthXp)} 成长值）`
+            : isEn
+              ? 'Max Evolution Tier Reached ★'
+              : '已达成最高旗舰形态 ★'}
+        </div>
       </div>
 
       <div className="pw-drawer-metrics">

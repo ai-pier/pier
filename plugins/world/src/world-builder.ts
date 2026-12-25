@@ -2,11 +2,13 @@ import { basename } from 'node:path';
 import { agentName, type AttentionItem, type Session } from '@ai-pier/core';
 import type { SessionTopologyInfo } from '@ai-pier/core/plugin';
 import {
+  WORLD_BUILDING_TIERS,
   WORLD_GRID_SIZE,
   WORLD_MAX_BUILDINGS,
   WORLD_MAX_TOTAL_WORKERS,
   WORLD_MAX_WORKERS_PER_BUILDING,
   type WorldBuilding,
+  type WorldBuildingGrowthRecord,
   type WorldBuildingLayout,
   type WorldWorker,
   type WorldWorkerState,
@@ -89,11 +91,59 @@ function classifyWorkerState(
   return 'idle';
 }
 
-function computeBuildingLevel(totalSessions: number, activeCount: number): 1 | 2 | 3 | 4 {
-  if (totalSessions >= 6 || activeCount >= 4) return 4;
-  if (totalSessions >= 4 || activeCount >= 2) return 3;
-  if (totalSessions >= 2 || activeCount >= 1) return 2;
-  return 1;
+function computeBuildingGrowth(input: {
+  totalSessions: number;
+  activeCount: number;
+  kind: 'matter' | 'workspace' | 'overflow';
+  earliestTimestampMs: number;
+  nowMs: number;
+  saved?: WorldBuildingGrowthRecord;
+}): {
+  level: 1 | 2 | 3 | 4;
+  growthXp: number;
+  nextLevelXp: number | null;
+  growthProgress: number;
+  ageDays: number;
+  completedTurns: number;
+} {
+  const savedFirstMs = input.saved ? Date.parse(input.saved.firstSeenAt) : Number.NaN;
+  const originMs =
+    Number.isFinite(savedFirstMs) && savedFirstMs < input.earliestTimestampMs
+      ? savedFirstMs
+      : input.earliestTimestampMs;
+  const ageDays = Math.max(1, Math.floor(Math.max(0, input.nowMs - originMs) / 86_400_000) + 1);
+  const matterBonus = input.kind === 'matter' ? 60 : 0;
+  const sessionScaleXp = input.totalSessions * 32 + input.activeCount * 20;
+  const timeMaturityXp = Math.min(250, (ageDays - 1) * 28);
+  const persistedXp = input.saved?.growthXp ?? 0;
+  const growthXp = Math.round(matterBonus + sessionScaleXp + timeMaturityXp + persistedXp);
+
+  let derivedLevel: 1 | 2 | 3 | 4 = 1;
+  for (const tier of WORLD_BUILDING_TIERS) {
+    if (growthXp >= tier.minXp) derivedLevel = tier.level;
+  }
+  // Building evolution never regresses below its persisted milestone tier.
+  const level = Math.max(derivedLevel, input.saved?.maxLevel ?? 1) as 1 | 2 | 3 | 4;
+  const currentTier = WORLD_BUILDING_TIERS[level - 1]!;
+  const nextTier = WORLD_BUILDING_TIERS[level] ?? null;
+  const growthProgress = nextTier
+    ? Math.max(
+        0,
+        Math.min(
+          1,
+          (growthXp - currentTier.minXp) / Math.max(1, nextTier.minXp - currentTier.minXp),
+        ),
+      )
+    : 1;
+
+  return {
+    level,
+    growthXp,
+    nextLevelXp: nextTier ? nextTier.minXp : null,
+    growthProgress,
+    ageDays,
+    completedTurns: input.saved?.completedTurns ?? 0,
+  };
 }
 
 function workerPriority(worker: WorldWorker): number {
@@ -122,6 +172,7 @@ export interface BuildWorldBuildingsInput {
   topology: ReadonlyMap<string, SessionTopologyInfo>;
   attentionItems: readonly AttentionItem[];
   savedLayouts: readonly WorldBuildingLayout[];
+  savedGrowth?: readonly WorldBuildingGrowthRecord[];
   queueCounts: ReadonlyMap<string, number>;
   nowMs: number;
 }
@@ -159,6 +210,7 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
   }
 
   const layoutMap = new Map(input.savedLayouts.map((l) => [l.groupKey, l]));
+  const growthMap = new Map((input.savedGrowth ?? []).map((g) => [g.groupKey, g]));
   const rawBuildings: WorldBuilding[] = [];
 
   for (const group of groups.values()) {
@@ -224,13 +276,30 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
       (latest, w) => (Date.parse(w.updatedAt) > Date.parse(latest) ? w.updatedAt : latest),
       workers[0]?.updatedAt ?? new Date(input.nowMs).toISOString(),
     );
+    const earliestMs = workers.reduce((minMs, w) => {
+      const ts = Date.parse(w.updatedAt);
+      return Number.isFinite(ts) && ts < minMs ? ts : minMs;
+    }, input.nowMs);
+    const growth = computeBuildingGrowth({
+      totalSessions: workers.length,
+      activeCount,
+      kind: group.kind,
+      earliestTimestampMs: earliestMs,
+      nowMs: input.nowMs,
+      saved: growthMap.get(group.groupKey),
+    });
 
     rawBuildings.push({
       id: group.groupKey,
       groupKey: group.groupKey,
       title: group.title,
       kind: group.kind,
-      level: computeBuildingLevel(workers.length, activeCount),
+      level: growth.level,
+      growthXp: growth.growthXp,
+      nextLevelXp: growth.nextLevelXp,
+      growthProgress: growth.growthProgress,
+      ageDays: growth.ageDays,
+      completedTurns: growth.completedTurns,
       gridX: 0,
       gridY: 0,
       customPlaced: layoutMap.has(group.groupKey),
@@ -260,12 +329,25 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
     const overflowAttention = overflow.reduce((s, b) => s + b.attentionCount, 0);
     const overflowQueued = overflow.reduce((s, b) => s + b.queuedCount, 0);
     const overflowCooldown = overflow.reduce((s, b) => s + b.cooldownCount, 0);
+    const overflowGrowth = computeBuildingGrowth({
+      totalSessions: overflowSessions,
+      activeCount: overflowActive,
+      kind: 'overflow',
+      earliestTimestampMs: input.nowMs,
+      nowMs: input.nowMs,
+      saved: growthMap.get('overflow:hub'),
+    });
     selected[WORLD_MAX_BUILDINGS - 1] = {
       id: 'overflow:hub',
       groupKey: 'overflow:hub',
       title: `+${overflow.length} 归档枢纽`,
       kind: 'overflow',
-      level: computeBuildingLevel(overflowSessions, overflowActive),
+      level: overflowGrowth.level,
+      growthXp: overflowGrowth.growthXp,
+      nextLevelXp: overflowGrowth.nextLevelXp,
+      growthProgress: overflowGrowth.growthProgress,
+      ageDays: overflowGrowth.ageDays,
+      completedTurns: overflowGrowth.completedTurns,
       gridX: 0,
       gridY: 0,
       customPlaced: layoutMap.has('overflow:hub'),

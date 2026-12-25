@@ -66,6 +66,13 @@ test('WorldStore persists preferences, custom layouts, XP/levels, bounded feed, 
 
   store1.updatePreferences('alice', { skin: 'farm', powerSave: true });
   store1.setLayout('alice', 'cwd:/repo/alpha', 7, 3);
+  store1.recordBuildingGrowth({
+    ownerId: 'alice',
+    groupKey: 'cwd:/repo/alpha',
+    xpDelta: 420,
+    completedTurnsDelta: 12,
+    observedLevel: 3,
+  });
   store1.recordProgress({
     ownerId: 'alice',
     xpDelta: 320,
@@ -113,6 +120,12 @@ test('WorldStore persists preferences, custom layouts, XP/levels, bounded feed, 
   assert.equal(layouts.length, 1);
   assert.equal(layouts[0]?.gridX, 7);
   assert.equal(layouts[0]?.gridY, 3);
+
+  const growth = store2.listBuildingGrowth('alice');
+  assert.equal(growth.length, 1);
+  assert.equal(growth[0]?.growthXp, 420);
+  assert.equal(growth[0]?.completedTurns, 12);
+  assert.equal(growth[0]?.maxLevel, 3);
 
   const feed = store2.listFeed('alice', 100);
   assert.equal(feed.length, WORLD_MAX_FEED_EVENTS);

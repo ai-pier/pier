@@ -12,6 +12,9 @@ const { metafile } = await build({
   jsx: 'automatic',
   minify: true,
   legalComments: 'inline',
+  loader: {
+    '.webp': 'dataurl',
+  },
   define: { 'process.env.NODE_ENV': '"production"' },
 });
 
