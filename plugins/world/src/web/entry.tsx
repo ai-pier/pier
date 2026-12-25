@@ -2,10 +2,34 @@ import { createRoot } from 'react-dom/client';
 import type { PierEvent } from '@ai-pier/core';
 import type {
   PierWebPluginHost,
+  PierWebSdkClient,
   PierWebState,
   PierWorkspaceViewContext,
 } from '@ai-pier/core/plugin';
+import { PierClient } from '@ai-pier/sdk';
 import { WorldView } from './WorldView.tsx';
+
+// Single legacy-host compatibility boundary for hosts prior to `ctx.createSdkClient()`.
+// Remove once all running hub hosts expose `PierWorkspaceViewContext.createSdkClient`.
+function createLegacyFallbackSdkClient(): PierWebSdkClient {
+  const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
+  let token: string | undefined;
+  if (typeof window !== 'undefined') {
+    try {
+      token =
+        window.sessionStorage.getItem('ai-pier.token') ||
+        window.localStorage.getItem('ai-pier.password-session') ||
+        undefined;
+    } catch {
+      token = undefined;
+    }
+  }
+  return new PierClient({
+    baseUrl,
+    ...(token && { token }),
+    fetch: (input, init) => fetch(input, { ...init, credentials: 'include' }),
+  });
+}
 
 function computeSyncToken(state: PierWebState, eventSeq: number): string {
   const rev = state.catalogRevision ?? 0;
@@ -68,7 +92,7 @@ export function register(host: PierWebPluginHost) {
         root.render(
           <WorldView
             client={currentCtx.client}
-            createSdkClient={currentCtx.createSdkClient}
+            createSdkClient={currentCtx.createSdkClient ?? createLegacyFallbackSdkClient}
             pushOverlayLayer={currentCtx.pushOverlayLayer}
             locale={currentCtx.locale}
             theme={currentCtx.theme}

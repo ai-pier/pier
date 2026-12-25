@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PierSidePaneClient, PierWebSdkClient } from '@ai-pier/core/plugin';
 import { usePierQuotaOverview } from '@ai-pier/react';
-import { PierClient } from '@ai-pier/sdk';
 import { WorldClient } from '../client.ts';
 import {
   formatFeedEventLabel,
@@ -30,7 +29,7 @@ import { worldSound } from './world-sound.ts';
 
 export interface WorldViewProps {
   client: PierSidePaneClient;
-  createSdkClient?: () => PierWebSdkClient;
+  createSdkClient: () => PierWebSdkClient;
   pushOverlayLayer?: (onDismiss: () => void) => () => void;
   locale: 'zh' | 'en';
   theme: 'light' | 'dark';
@@ -50,14 +49,7 @@ export function WorldView({
 }: WorldViewProps) {
   const isEn = locale === 'en';
   const api = useMemo(() => new WorldClient(client), [client]);
-  const sdkClient = useMemo<PierWebSdkClient>(() => {
-    const provided = createSdkClient?.();
-    if (provided) return provided;
-    const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
-    const credentialedFetch: typeof fetch = (input, init) =>
-      fetch(input, { ...init, credentials: 'include' });
-    return new PierClient({ baseUrl, fetch: credentialedFetch });
-  }, [createSdkClient]);
+  const sdkClient = useMemo<PierWebSdkClient>(() => createSdkClient(), [createSdkClient]);
   const quotaOverview = usePierQuotaOverview({
     client: sdkClient,
     locale,
