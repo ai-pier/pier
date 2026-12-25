@@ -43,6 +43,8 @@ export interface PluginAgentToolDescriptor {
 
 export interface PluginAgentToolContext {
   access: PierMcpAccess;
+  /** Authenticated caller session ID when attested by a restricted session credential or trusted daemon master MCP call; undefined otherwise. */
+  readonly callerSessionId?: string;
   request(input: {
     method: 'POST' | 'PATCH' | 'GET' | 'PUT' | 'DELETE';
     url: string;
