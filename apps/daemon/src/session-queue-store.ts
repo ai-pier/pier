@@ -5,6 +5,7 @@ import {
   generateQueuedMessageId,
   mapSessionQueueRow,
   serializeQueuePayload,
+  withPayloadActiveRequestId,
   type CancelQueuedMessageOutcome,
   type ClaimQueuedMessageByIdResult,
   type EnqueueSessionMessageInput,
@@ -241,7 +242,11 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
     });
   }
 
-  async claimById(sessionId: string, id: string): Promise<ClaimQueuedMessageByIdResult> {
+  async claimById(
+    sessionId: string,
+    id: string,
+    activeRequestId?: string,
+  ): Promise<ClaimQueuedMessageByIdResult> {
     return this.transaction(() => {
       const target = this.db
         .prepare(
@@ -266,23 +271,54 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
       if (otherDispatching) return { outcome: 'session_dispatching' };
 
       const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadActiveRequestId(
+        String(target.payload_json),
+        activeRequestId,
+      );
       const updated = this.db
         .prepare(
           `UPDATE session_message_queue
-           SET status = 'dispatching', updated_at = ?
+           SET status = 'dispatching', payload_json = ?, updated_at = ?
            WHERE id = ? AND session_id = ? AND status = 'queued'`,
         )
-        .run(now, id, sessionId);
+        .run(nextPayloadJson, now, id, sessionId);
       if (!updated.changes) return { outcome: 'already_settled' };
 
       return {
         outcome: 'claimed',
         row: mapSessionQueueRow({
           ...target,
+          payload_json: nextPayloadJson,
           status: 'dispatching',
           updated_at: now,
         }),
       };
+    });
+  }
+
+  async setActiveRequestId(id: string, activeRequestId?: string): Promise<boolean> {
+    return this.transaction(() => {
+      const target = this.db
+        .prepare(
+          `SELECT payload_json
+           FROM session_message_queue
+           WHERE id = ? AND status = 'dispatching'`,
+        )
+        .get(id) as { payload_json?: string } | undefined;
+      if (!target?.payload_json) return false;
+      const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadActiveRequestId(
+        String(target.payload_json),
+        activeRequestId,
+      );
+      const res = this.db
+        .prepare(
+          `UPDATE session_message_queue
+           SET payload_json = ?, updated_at = ?
+           WHERE id = ? AND status = 'dispatching'`,
+        )
+        .run(nextPayloadJson, now, id);
+      return Number(res.changes) > 0;
     });
   }
 
@@ -327,15 +363,26 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
   }
 
   async requeue(id: string): Promise<boolean> {
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE session_message_queue
-         SET status = 'queued', updated_at = ?
-         WHERE id = ? AND status = 'dispatching'`,
-      )
-      .run(now, id);
-    return Number(res.changes) > 0;
+    return this.transaction(() => {
+      const target = this.db
+        .prepare(
+          `SELECT payload_json
+           FROM session_message_queue
+           WHERE id = ? AND status = 'dispatching'`,
+        )
+        .get(id) as { payload_json?: string } | undefined;
+      if (!target?.payload_json) return false;
+      const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadActiveRequestId(String(target.payload_json), undefined);
+      const res = this.db
+        .prepare(
+          `UPDATE session_message_queue
+           SET status = 'queued', payload_json = ?, updated_at = ?
+           WHERE id = ? AND status = 'dispatching'`,
+        )
+        .run(nextPayloadJson, now, id);
+      return Number(res.changes) > 0;
+    });
   }
 
   async markDelivered(id: string): Promise<boolean> {

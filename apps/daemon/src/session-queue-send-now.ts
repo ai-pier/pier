@@ -1,13 +1,9 @@
 import { createHash } from 'node:crypto';
-import {
-  PierError,
-  type Detail,
-  type ReplySettings,
-  type SendQueuedMessageNowResult,
-} from '@ai-pier/core';
+import { PierError, type Detail, type SendQueuedMessageNowResult } from '@ai-pier/core';
 import { parseRemote } from './device-hub.ts';
 import type { DeviceHub } from './device-hub.ts';
 import { FederatedService } from './federated-service.ts';
+import { BrokerDetachedError } from './runtime-broker-protocol.ts';
 import {
   dispatchQueuedRow,
   isDetailReadyForDrain,
@@ -15,10 +11,11 @@ import {
   TRANSIENT_REQUEUE_BACKOFF_MS,
   type QueuedDispatchDeps,
 } from './session-queue-dispatch.ts';
-import type {
-  ClaimQueuedMessageByIdResult,
-  PrioritizeQueuedMessageOutcome,
-  StoredQueuedMessageRow,
+import {
+  hasExplicitQueueReplySettings,
+  type ClaimQueuedMessageByIdResult,
+  type PrioritizeQueuedMessageOutcome,
+  type StoredQueuedMessageRow,
 } from './session-queue-types.ts';
 
 export interface SendNowDeps extends QueuedDispatchDeps {
@@ -26,6 +23,37 @@ export interface SendNowDeps extends QueuedDispatchDeps {
   trackActiveSession(sessionId: string): void;
   untrackIfEmpty(sessionId: string): Promise<void>;
 }
+
+/**
+ * Strict allowlist of pre-delivery steer rejections where the message is guaranteed
+ * not to have been delivered to the runtime. Any other error (including `delivery_unknown`
+ * or unknown runtime failures) MUST NOT requeue and MUST fail closed to prevent double-send.
+ */
+const PRE_DELIVERY_STEER_ERROR_CODES = new Set([
+  'turn_not_steerable',
+  'delivery_unavailable',
+  'reply_settings_unavailable',
+  'send_in_progress',
+  'session_in_use',
+  'device_offline',
+  'turn_not_active',
+  'turn_completed',
+  'turn_not_found',
+  'steer_unavailable',
+  'invalid_request',
+]);
+
+/**
+ * Strict allowlist of stale-turn interrupt errors where the targeted turn has already ended
+ * or cannot be interrupted. Never swallow unrelated 409 errors such as `request_conflict`.
+ */
+const STALE_INTERRUPT_ERROR_CODES = new Set([
+  'turn_not_active',
+  'turn_completed',
+  'turn_not_found',
+  'turn_not_interruptible',
+  'interrupt_unavailable',
+]);
 
 function deterministicUuid(
   namespace: string,
@@ -51,19 +79,16 @@ function hasPendingHumanInteraction(detail: Detail): boolean {
   return false;
 }
 
-function hasExplicitReplySettings(settings?: ReplySettings): boolean {
-  if (!settings) return false;
-  return Boolean(
-    settings.model ||
-    settings.effort ||
-    settings.permissionMode ||
-    settings.provider ||
-    settings.disallowedTools?.length,
-  );
-}
-
 function unavailableError(reason: string): PierError {
   return new PierError('queue_send_now_unavailable', reason, 409);
+}
+
+function brokerDetachedDeliveryUnknown(): PierError {
+  return new PierError(
+    'delivery_unknown',
+    '运行时连接在投递过程中断开，投递结果待对账确认，请核对原会话状态。',
+    502,
+  );
 }
 
 function assertTargetQueuedStatus(row: StoredQueuedMessageRow | undefined): StoredQueuedMessageRow {
@@ -106,28 +131,12 @@ function assertPrioritizeOutcome(outcome: PrioritizeQueuedMessageOutcome): void 
   throw new PierError('queue_already_settled', '该排队消息已送达或已取消。', 409);
 }
 
-function isSteerFallbackError(error: unknown): boolean {
-  if (!(error instanceof PierError)) return false;
-  return (
-    error.code === 'delivery_unavailable' ||
-    error.code === 'reply_settings_unavailable' ||
-    error.code === 'send_in_progress' ||
-    error.code === 'turn_not_active' ||
-    error.code === 'turn_completed' ||
-    error.code === 'turn_not_found' ||
-    error.code === 'steer_unavailable'
-  );
+function isPreDeliverySteerError(error: unknown): error is PierError {
+  return error instanceof PierError && PRE_DELIVERY_STEER_ERROR_CODES.has(error.code);
 }
 
 function isInterruptStaleError(error: unknown): boolean {
-  if (!(error instanceof PierError)) return false;
-  return (
-    error.code === 'interrupt_unavailable' ||
-    error.code === 'turn_not_active' ||
-    error.code === 'turn_completed' ||
-    error.code === 'turn_not_found' ||
-    error.status === 409
-  );
+  return error instanceof PierError && STALE_INTERRUPT_ERROR_CODES.has(error.code);
 }
 
 function checkBlockedReason(detail: Detail): string | undefined {
@@ -164,13 +173,41 @@ async function readLiveDetail(deps: SendNowDeps, sessionId: string): Promise<Det
   }
 }
 
+async function markFailedAndNotify(
+  deps: SendNowDeps,
+  row: StoredQueuedMessageRow,
+  operationId: string,
+  error: unknown,
+): Promise<void> {
+  const code = error instanceof PierError ? error.code : 'delivery_unknown';
+  const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
+  await deps.store.markFailed(row.id, code, message);
+  if (row.payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
+    deps.emitHumanSend({
+      sessionId: row.sessionId,
+      requestId: operationId,
+      phase: 'failed',
+      code,
+      deliveryUnknown: code === 'delivery_unknown',
+    });
+  }
+  await deps.notifyQueueChanged(row.sessionId);
+  await deps.untrackIfEmpty(row.sessionId);
+}
+
 async function dispatchClaimedDirect(
   deps: SendNowDeps,
   row: StoredQueuedMessageRow,
   detail: Detail,
 ): Promise<SendQueuedMessageNowResult> {
+  let lifecycleStarted = false;
   try {
-    const receipt = await dispatchQueuedRow(deps, row, detail, { rethrowOnFailure: true });
+    const receipt = await dispatchQueuedRow(deps, row, detail, {
+      rethrowOnFailure: true,
+      onHumanLifecycleStarted: () => {
+        lifecycleStarted = true;
+      },
+    });
     await deps.untrackIfEmpty(row.sessionId);
     return {
       sessionId: row.sessionId,
@@ -179,28 +216,26 @@ async function dispatchClaimedDirect(
       ...(receipt && { receipt }),
     };
   } catch (error) {
+    if (error instanceof BrokerDetachedError) {
+      throw brokerDetachedDeliveryUnknown();
+    }
     if (isTransientDrainError(error)) {
       await deps.store.requeue(row.id);
+      if (lifecycleStarted && deps.humanSendLifecycleListeners.size) {
+        deps.emitHumanSend({
+          sessionId: row.sessionId,
+          requestId: row.requestId,
+          phase: 'failed',
+          code: error instanceof PierError ? error.code : 'send_in_progress',
+        });
+      }
       await deps.notifyQueueChanged(row.sessionId);
       deps.scheduleDrain(row.sessionId, TRANSIENT_REQUEUE_BACKOFF_MS);
       throw unavailableError(
         error instanceof PierError ? error.message : '会话当前繁忙，已放回队列等待发送。',
       );
     }
-    const code = error instanceof PierError ? error.code : 'delivery_unknown';
-    const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
-    await deps.store.markFailed(row.id, code, message);
-    if (row.payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
-      deps.emitHumanSend({
-        sessionId: row.sessionId,
-        requestId: row.requestId,
-        phase: 'failed',
-        code,
-        deliveryUnknown: code === 'delivery_unknown',
-      });
-    }
-    await deps.notifyQueueChanged(row.sessionId);
-    await deps.untrackIfEmpty(row.sessionId);
+    await markFailedAndNotify(deps, row, row.requestId, error);
     throw error;
   }
 }
@@ -247,7 +282,17 @@ async function interruptAndPrioritize(
       freshDetail.access.mode === 'reply' &&
       !hasActiveSend
     ) {
-      const claimed = assertClaimOutcome(await deps.store.claimById(sessionId, queuedId));
+      const claimResult = await deps.store.claimById(sessionId, queuedId);
+      if (claimResult.outcome === 'already_dispatching') {
+        return { sessionId, queuedId, mode: 'dispatched' };
+      }
+      if (claimResult.outcome === 'already_settled') {
+        const latest = await deps.store.findById(sessionId, queuedId);
+        if (latest?.status === 'delivered') {
+          return { sessionId, queuedId, mode: 'dispatched' };
+        }
+      }
+      const claimed = assertClaimOutcome(claimResult);
       await deps.notifyQueueChanged(sessionId);
       return dispatchClaimedDirect(deps, claimed, freshDetail);
     }
@@ -291,21 +336,27 @@ export async function sendQueuedMessageNow(
   if (
     detail.steerableTurnId &&
     !hasActiveSend &&
-    !hasExplicitReplySettings(existing.payload.settings)
+    !hasExplicitQueueReplySettings(existing.payload.settings)
   ) {
-    const claimed = assertClaimOutcome(await deps.store.claimById(sessionId, queuedId));
-    await deps.notifyQueueChanged(sessionId);
     const steerRequestId = deterministicUuid(
       'queue-send-now-steer',
       sessionId,
       queuedId,
       detail.steerableTurnId,
     );
+    const claimed = assertClaimOutcome(
+      await deps.store.claimById(sessionId, queuedId, steerRequestId),
+    );
+    await deps.notifyQueueChanged(sessionId);
+    let lifecycleStarted = false;
     try {
       const receipt = await dispatchQueuedRow(deps, claimed, detail, {
         delivery: { mode: 'steer', turnId: detail.steerableTurnId },
         requestIdOverride: steerRequestId,
         rethrowOnFailure: true,
+        onHumanLifecycleStarted: () => {
+          lifecycleStarted = true;
+        },
       });
       await deps.untrackIfEmpty(sessionId);
       return {
@@ -315,7 +366,19 @@ export async function sendQueuedMessageNow(
         ...(receipt && { receipt }),
       };
     } catch (error) {
-      if (isSteerFallbackError(error)) {
+      if (error instanceof BrokerDetachedError) {
+        // Leave row in `dispatching` with persisted `activeRequestId` for reconciliation/restart recovery.
+        throw brokerDetachedDeliveryUnknown();
+      }
+      if (isPreDeliverySteerError(error)) {
+        if (lifecycleStarted && deps.humanSendLifecycleListeners.size) {
+          deps.emitHumanSend({
+            sessionId,
+            requestId: steerRequestId,
+            phase: 'failed',
+            code: error.code,
+          });
+        }
         const freshDetail = await readLiveDetail(deps, sessionId);
         const stillHasActiveSend = Boolean(await deps.journal.hasActiveSend?.(sessionId));
         const freshBlocked = checkBlockedReason(freshDetail);
@@ -325,22 +388,22 @@ export async function sendQueuedMessageNow(
           freshDetail.access.mode === 'reply' &&
           !stillHasActiveSend
         ) {
-          return dispatchClaimedDirect(deps, claimed, freshDetail);
+          await deps.store.setActiveRequestId(claimed.id, undefined);
+          const directRow: StoredQueuedMessageRow = {
+            ...claimed,
+            payload: { ...claimed.payload, activeRequestId: undefined },
+          };
+          return dispatchClaimedDirect(deps, directRow, freshDetail);
         }
+        // Never silently escalate a user-intended non-interrupting steer into an interrupt.
         await deps.store.requeue(claimed.id);
         await deps.notifyQueueChanged(sessionId);
-        if (!freshBlocked && freshDetail.interruptibleTurnId) {
-          return interruptAndPrioritize(deps, sessionId, queuedId, freshDetail.interruptibleTurnId);
-        }
         throw unavailableError(
-          freshBlocked ??
-            (error instanceof PierError
-              ? error.message
-              : '当前轮次暂不支持热插话，消息已保留在队列中。'),
+          freshBlocked ?? error.message ?? '当前轮次暂不支持热插话，消息已保留在队列中。',
         );
       }
-      await deps.store.requeue(claimed.id);
-      await deps.notifyQueueChanged(sessionId);
+      // Ambiguous or non-pre-delivery failure (including `delivery_unknown`): fail closed, NEVER requeue.
+      await markFailedAndNotify(deps, claimed, steerRequestId, error);
       throw error;
     }
   }

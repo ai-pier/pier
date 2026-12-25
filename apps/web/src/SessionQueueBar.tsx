@@ -15,6 +15,7 @@ export interface SessionQueueBarProps {
   onSendNow?: (queuedId: string) => Promise<void> | void;
   canSendNow?: boolean;
   sendNowMode?: SessionQueueSendNowMode;
+  canInterruptNow?: boolean;
   onOpenSession?: (sessionId: string) => void;
   isEn?: boolean;
 }
@@ -164,6 +165,19 @@ function sendNowTooltip(mode: SessionQueueSendNowMode | undefined, isEn: boolean
   return isEn ? 'Send immediately' : '立即发送';
 }
 
+function resolveItemSendNowMode(
+  item: QueuedMessage,
+  canSendNow: boolean,
+  baseMode: SessionQueueSendNowMode | undefined,
+  canInterruptNow: boolean,
+): SessionQueueSendNowMode | undefined {
+  if (!canSendNow) return undefined;
+  if (baseMode === 'steer' && item.hasSettings) {
+    return canInterruptNow ? 'interrupt' : undefined;
+  }
+  return baseMode ?? 'direct';
+}
+
 export function SessionQueueBar({
   messages,
   sessionId,
@@ -172,6 +186,7 @@ export function SessionQueueBar({
   onSendNow,
   canSendNow = false,
   sendNowMode,
+  canInterruptNow = false,
   onOpenSession,
   isEn = false,
 }: SessionQueueBarProps) {
@@ -188,10 +203,12 @@ export function SessionQueueBar({
   const canInvokeCancel = Boolean(onCancel || (client && sessionId));
   const canInvokeSendNow = Boolean(onSendNow || (client && sessionId));
   const showSendNow = canSendNow && canInvokeSendNow;
-  const headCanSendNow = showSendNow && head.cancellable !== false && head.source !== 'native';
+  const headSendNowMode = resolveItemSendNowMode(head, showSendNow, sendNowMode, canInterruptNow);
+  const headCanSendNow =
+    Boolean(headSendNowMode) && head.cancellable !== false && head.source !== 'native';
   const headSendingNow = sendingNowIds.has(head.id);
   const headBusy = headSendingNow || cancellingIds.has(head.id);
-  const sendNowTitle = sendNowTooltip(sendNowMode, isEn);
+  const headSendNowTitle = sendNowTooltip(headSendNowMode, isEn);
 
   async function handleCancel(queuedId: string) {
     if (!canInvokeCancel || cancellingIds.has(queuedId) || sendingNowIds.has(queuedId)) return;
@@ -257,7 +274,7 @@ export function SessionQueueBar({
             type="button"
             className="session-queue-send-now is-head"
             data-testid="queue-head-send-now"
-            title={sendNowTitle}
+            title={headSendNowTitle}
             disabled={headBusy}
             onClick={(e) => {
               e.preventDefault();
@@ -291,7 +308,13 @@ export function SessionQueueBar({
           const timeText = formatEnqueuedClock(item.enqueuedAt);
           const isOperable = item.cancellable !== false && item.source !== 'native';
           const isCancellable = canInvokeCancel && isOperable;
-          const isSendableNow = showSendNow && isOperable;
+          const itemSendNowMode = resolveItemSendNowMode(
+            item,
+            showSendNow,
+            sendNowMode,
+            canInterruptNow,
+          );
+          const isSendableNow = Boolean(itemSendNowMode) && isOperable;
           const isCancelling = cancellingIds.has(item.id);
           const isSendingNow = sendingNowIds.has(item.id);
           const isItemBusy = isCancelling || isSendingNow;
@@ -327,7 +350,7 @@ export function SessionQueueBar({
                         type="button"
                         className="session-queue-send-now"
                         data-testid="queue-item-send-now"
-                        title={sendNowTitle}
+                        title={sendNowTooltip(itemSendNowMode, isEn)}
                         disabled={isItemBusy}
                         onClick={() => void handleSendNow(item.id)}
                       >

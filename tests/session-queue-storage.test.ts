@@ -264,11 +264,24 @@ async function runSymmetricQueueStoreSuite(
       payload: makePayload('prio-3'),
     });
 
-    // claimById directly claims #2 out-of-order and blocks concurrent claims on same session
-    const claim2 = await store.claimById(pSid, p2.row.id);
+    // claimById directly claims #2 out-of-order with persisted activeRequestId and blocks concurrent claims
+    const steerOpId = randomUUID();
+    const claim2 = await store.claimById(pSid, p2.row.id, steerOpId);
     assert.equal(claim2.outcome, 'claimed');
     assert.equal(claim2.row.id, p2.row.id);
     assert.equal(claim2.row.status, 'dispatching');
+    assert.equal(claim2.row.payload.activeRequestId, steerOpId);
+    assert.equal((await store.findById(pSid, p2.row.id))?.payload.activeRequestId, steerOpId);
+    // setActiveRequestId updates/clears persisted activeRequestId while dispatching
+    assert.equal(await store.setActiveRequestId(p2.row.id, undefined), true);
+    assert.equal((await store.findById(pSid, p2.row.id))?.payload.activeRequestId, undefined);
+    // requeue clears activeRequestId cleanly
+    assert.equal(await store.setActiveRequestId(p2.row.id, steerOpId), true);
+    assert.equal(await store.requeue(p2.row.id), true);
+    assert.equal((await store.findById(pSid, p2.row.id))?.payload.activeRequestId, undefined);
+    // re-claim #2 for remaining assertions
+    const reClaim2 = await store.claimById(pSid, p2.row.id, steerOpId);
+    assert.equal(reClaim2.outcome, 'claimed');
     assert.deepEqual(await store.claimById(pSid, p2.row.id), { outcome: 'already_dispatching' });
     assert.deepEqual(await store.claimById(pSid, p1.row.id), { outcome: 'session_dispatching' });
     assert.deepEqual(await store.claimById(pSid, 'q_missing'), { outcome: 'not_found' });

@@ -26,6 +26,7 @@ export interface QueuedMessage {
   source?: 'daemon' | 'native';
   cancellable?: boolean;
   hasImages?: boolean;
+  hasSettings?: boolean;
   mentionCount?: number;
 }
 

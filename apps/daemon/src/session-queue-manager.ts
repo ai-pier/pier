@@ -20,6 +20,7 @@ import type { HubEventBus } from './storage/event-bus.ts';
 import type { EventSessionScope, EventStorage } from './storage/event-types.ts';
 import type { JournalStorage, ReconciledOperationEvent } from './storage/types.ts';
 import {
+  effectiveQueueOperationId,
   toQueuedMessage,
   type CancelQueuedMessageOutcome,
   type EnqueueSessionMessageInput,
@@ -397,8 +398,9 @@ export class SessionQueueManager {
     if (!store) return;
     const stuck = await store.listDispatching();
     for (const row of stuck) {
+      const opId = effectiveQueueOperationId(row);
       try {
-        const op = await this.readAuthoritativeOperation(row.sessionId, row.requestId);
+        const op = await this.readAuthoritativeOperation(row.sessionId, opId);
         if (!op) {
           await store.requeue(row.id);
         } else if (op.state === 'completed') {
@@ -421,7 +423,7 @@ export class SessionQueueManager {
           {
             sessionId: row.sessionId,
             queuedId: row.id,
-            operationId: row.requestId,
+            operationId: opId,
             code: error instanceof PierError ? error.code : 'queue_recovery_failed',
           },
           'pier.queue.recovery_check_failed',
@@ -433,7 +435,11 @@ export class SessionQueueManager {
   private async handleOperationReconciled(event: ReconciledOperationEvent): Promise<void> {
     const store = this.deps.store;
     if (!store || this.stopped || event.kind !== 'message') return;
-    const row = await store.findByRequestId(event.requestId);
+    let row = await store.findByRequestId(event.requestId);
+    if (!row) {
+      const dispatching = await store.listDispatching();
+      row = dispatching.find((item) => item.payload.activeRequestId === event.requestId);
+    }
     if (row && row.status === 'dispatching') {
       if (event.outcome.state === 'completed') {
         await store.markDelivered(row.id);

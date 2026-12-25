@@ -261,6 +261,7 @@ export function Composer(props: ComposerProps) {
             client={client}
             canSendNow={Boolean(queueSendNowMode)}
             sendNowMode={queueSendNowMode}
+            canInterruptNow={Boolean(detail.interruptibleTurnId)}
             onOpenSession={onPreviewSession}
             isEn={isEn}
           />

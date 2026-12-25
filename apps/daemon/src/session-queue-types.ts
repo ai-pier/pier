@@ -25,6 +25,8 @@ export interface StoredQueuedMessagePayload {
   images?: ReplyImage[];
   /** Explicit client-supplied settings (never transient daemon-inherited modes). */
   settings?: ReplySettings;
+  /** Authoritative operation ID currently dispatching (e.g. steer attempt), persisted for restart recovery & reconciliation. */
+  activeRequestId?: string;
   mentionCount?: number;
   actor?: 'agent';
   fromSessionId?: string;
@@ -91,7 +93,12 @@ export interface SessionQueueStore {
   findByRequestId(requestId: string): Promise<StoredQueuedMessageRow | undefined>;
   findById(sessionId: string, id: string): Promise<StoredQueuedMessageRow | undefined>;
   claimNext(sessionId: string): Promise<StoredQueuedMessageRow | undefined>;
-  claimById(sessionId: string, id: string): Promise<ClaimQueuedMessageByIdResult>;
+  claimById(
+    sessionId: string,
+    id: string,
+    activeRequestId?: string,
+  ): Promise<ClaimQueuedMessageByIdResult>;
+  setActiveRequestId(id: string, activeRequestId?: string): Promise<boolean>;
   prioritize(sessionId: string, id: string): Promise<PrioritizeQueuedMessageOutcome>;
   requeue(id: string): Promise<boolean>;
   markDelivered(id: string): Promise<boolean>;
@@ -190,6 +197,8 @@ export function parseQueuePayload(raw: string): StoredQueuedMessagePayload {
     text: typeof parsed.text === 'string' ? parsed.text : '',
     ...(Array.isArray(parsed.images) && parsed.images.length > 0 && { images: parsed.images }),
     ...(parsed.settings && { settings: parsed.settings }),
+    ...(typeof parsed.activeRequestId === 'string' &&
+      parsed.activeRequestId.length > 0 && { activeRequestId: parsed.activeRequestId }),
     ...(typeof parsed.mentionCount === 'number' &&
       parsed.mentionCount > 0 && { mentionCount: parsed.mentionCount }),
     ...(parsed.actor === 'agent' && { actor: 'agent' }),
@@ -238,6 +247,34 @@ export function assertExistingQueueRowMatches(
   }
 }
 
+export function hasExplicitQueueReplySettings(settings?: ReplySettings): boolean {
+  if (!settings) return false;
+  return Boolean(
+    settings.model ||
+    settings.effort ||
+    settings.permissionMode ||
+    settings.provider ||
+    settings.disallowedTools?.length,
+  );
+}
+
+export function effectiveQueueOperationId(row: StoredQueuedMessageRow): string {
+  return row.payload.activeRequestId ?? row.requestId;
+}
+
+export function withPayloadActiveRequestId(
+  rawPayloadJson: string,
+  activeRequestId?: string,
+): string {
+  const payload = parseQueuePayload(rawPayloadJson);
+  if (activeRequestId) {
+    payload.activeRequestId = activeRequestId;
+  } else {
+    delete payload.activeRequestId;
+  }
+  return JSON.stringify(payload);
+}
+
 export function toQueuedMessage(row: StoredQueuedMessageRow): QueuedMessage {
   return {
     id: row.id,
@@ -248,6 +285,7 @@ export function toQueuedMessage(row: StoredQueuedMessageRow): QueuedMessage {
     source: 'daemon',
     cancellable: row.status === 'queued',
     ...(row.payload.images?.length ? { hasImages: true } : {}),
+    ...(hasExplicitQueueReplySettings(row.payload.settings) ? { hasSettings: true } : {}),
     ...(row.payload.mentionCount && row.payload.mentionCount > 0
       ? { mentionCount: row.payload.mentionCount }
       : {}),

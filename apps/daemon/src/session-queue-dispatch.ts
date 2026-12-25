@@ -144,6 +144,7 @@ export interface DispatchQueuedRowOptions {
   delivery?: TurnDelivery;
   requestIdOverride?: string;
   rethrowOnFailure?: boolean;
+  onHumanLifecycleStarted?: () => void;
 }
 
 export async function dispatchQueuedRow(
@@ -162,6 +163,7 @@ export async function dispatchQueuedRow(
   const beginHumanLifecycle = () => {
     if (!payload.isHumanSend || !deps.humanSendLifecycleListeners.size) return;
     startedHumanLifecycle = true;
+    options?.onHumanLifecycleStarted?.();
     deps.emitHumanSend({
       sessionId,
       requestId,
@@ -330,8 +332,8 @@ export async function dispatchQueuedRow(
     }
     return receipt;
   } catch (error) {
-    if (error instanceof BrokerDetachedError) return undefined;
     if (options?.rethrowOnFailure) throw error;
+    if (error instanceof BrokerDetachedError) return undefined;
     if (isTransientDrainError(error)) {
       await store.requeue(row.id);
       await deps.notifyQueueChanged(sessionId);

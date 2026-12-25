@@ -17,6 +17,7 @@ import {
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { BrokerDetachedError } from '../apps/daemon/src/runtime-broker-protocol.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { configuration } from '../apps/daemon/src/config.ts';
 import { createCoreCliProgram } from '../apps/daemon/src/cli-program.ts';
@@ -380,4 +381,242 @@ test('POST /api/sessions/:id/queue/:queuedId/send-now covers idle direct, live s
   assert.equal(directRes.queuedId, q6.queuedId);
   assert.ok(directRes.receipt?.turnId);
   assert.equal(sentCalls[5]!.text, '空闲直发消息');
+});
+
+test('R1 P0/P1/P2 regressions: delivery_unknown fails closed without requeue, steer never silently interrupts, request_conflict is not swallowed, BrokerDetachedError & activeRequestId recover cleanly', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-queue-send-now-r1-'));
+  const nativeId = 'codex-r1-target';
+  let activity: Activity = { state: 'running', since: '2026-12-25T10:00:00.000Z' };
+  let steerableTurnId: string | undefined = 'turn-r1-1';
+  let interruptibleTurnId: string | undefined = 'turn-r1-1';
+  let notifyChange: ((change: NativeChange) => void) | undefined;
+  let steerBehavior:
+    | 'ok'
+    | 'delivery_unknown'
+    | 'delivery_unavailable_still_running'
+    | 'broker_detached' = 'ok';
+  let interruptBehavior: 'ok' | 'request_conflict' | 'turn_not_active_already_claimed' = 'ok';
+  const sentCalls: Array<{ text: string; delivery?: TurnDelivery; requestId?: string }> = [];
+  const interruptedTurns: string[] = [];
+  let journalRef: SendJournal | undefined;
+  let sessionIdRef = '';
+  let lastQueuedIdForRace = '';
+
+  const makeAdapter = (): Adapter => ({
+    agent: 'codex',
+    supportsTurnDelivery: true,
+    async list(): Promise<NativeSession[]> {
+      return [
+        {
+          nativeId,
+          title: 'R1 Target',
+          cwd: dir,
+          updatedAt: '2026-12-25T10:00:00.000Z',
+          activity,
+        },
+      ];
+    },
+    async lookup(id): Promise<NativeSession> {
+      if (id !== nativeId) throw new PierError('session_not_found', 'not found', 404);
+      return {
+        nativeId,
+        title: 'R1 Target',
+        cwd: dir,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        activity,
+      };
+    },
+    async observe(listener) {
+      notifyChange = listener;
+      return () => {
+        notifyChange = undefined;
+      };
+    },
+    async read(id) {
+      return {
+        session: await this.lookup(id),
+        messages: [],
+        steerableTurnId,
+        interruptibleTurnId,
+        access: { mode: 'reply' as const },
+      };
+    },
+    async interrupt(_id, turnId) {
+      if (interruptBehavior === 'request_conflict') {
+        interruptBehavior = 'ok';
+        throw new PierError('request_conflict', '请求标识冲突', 409);
+      }
+      if (interruptBehavior === 'turn_not_active_already_claimed') {
+        interruptBehavior = 'ok';
+        activity = { state: 'idle' };
+        steerableTurnId = undefined;
+        interruptibleTurnId = undefined;
+        // Simulate background drainer having already claimed the prioritized item
+        await journalRef!.sessionQueue.claimById(sessionIdRef, lastQueuedIdForRace);
+        throw new PierError('turn_not_active', '轮次已结束', 409);
+      }
+      interruptedTurns.push(turnId);
+    },
+    async send(id, text, _images, _settings, context) {
+      if (context?.delivery?.mode === 'steer') {
+        if (steerBehavior === 'delivery_unknown') {
+          steerBehavior = 'ok';
+          sentCalls.push({ text, delivery: context.delivery, requestId: context.requestId });
+          throw new PierError('delivery_unknown', '投递结果未知，请核对原会话。', 502);
+        }
+        if (steerBehavior === 'delivery_unavailable_still_running') {
+          steerBehavior = 'ok';
+          throw new PierError('delivery_unavailable', '当前轮次暂不支持热插话。', 409);
+        }
+        if (steerBehavior === 'broker_detached') {
+          steerBehavior = 'ok';
+          sentCalls.push({ text, delivery: context.delivery, requestId: context.requestId });
+          throw new BrokerDetachedError();
+        }
+      }
+      sentCalls.push({ text, delivery: context?.delivery, requestId: context?.requestId });
+      return {
+        nativeId: id,
+        turnId: `turn-${sentCalls.length}`,
+        clientMessageId: context?.requestId,
+      };
+    },
+  });
+
+  const stateDir = join(dir, 'state');
+  const journal = new SendJournal(stateDir);
+  journalRef = journal;
+  const service = new PierService([{ adapter: makeAdapter(), source: 'codex-r1' }], () => true);
+  const server = buildServer({ service, journal });
+  let closedFirst = false;
+  t.after(async () => {
+    if (!closedFirst) await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl, token: journal.token });
+  const sessionId = (await client.list()).sessions[0]!.id;
+  sessionIdRef = sessionId;
+
+  // [P0-1] Steer throws delivery_unknown -> MUST markFailed and NEVER requeue / double-send on idle!
+  const qUnknown = await client.send(sessionId, '可能已送达的热插话', randomUUID(), {
+    delivery: { mode: 'queue' },
+  });
+  steerBehavior = 'delivery_unknown';
+  await assert.rejects(
+    client.sendQueuedMessageNow(sessionId, qUnknown.queuedId!),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 502 && err.code === 'delivery_unknown',
+  );
+  const unknownRow = await journal.sessionQueue.findById(sessionId, qUnknown.queuedId!);
+  assert.equal(unknownRow?.status, 'failed');
+  assert.equal(unknownRow?.errorCode, 'delivery_unknown');
+  assert.equal(sentCalls.length, 1);
+
+  // Even when session becomes idle, drainer must NOT re-send the failed row
+  activity = { state: 'idle' };
+  notifyChange?.({ nativeId, scope: 'session' });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(sentCalls.length, 1, 'delivery_unknown row must NEVER be sent a second time');
+
+  // [P1-1] Steer pre-delivery failure while STILL running must NOT silently interrupt!
+  activity = { state: 'running' };
+  steerableTurnId = 'turn-r1-2';
+  interruptibleTurnId = 'turn-r1-2';
+  const qNoEscalate = await client.send(sessionId, '不可悄悄打断的插话', randomUUID(), {
+    delivery: { mode: 'queue' },
+  });
+  steerBehavior = 'delivery_unavailable_still_running';
+  await assert.rejects(
+    client.sendQueuedMessageNow(sessionId, qNoEscalate.queuedId!),
+    (err: unknown) =>
+      err instanceof PierClientError &&
+      err.status === 409 &&
+      err.code === 'queue_send_now_unavailable',
+  );
+  assert.deepEqual(interruptedTurns, [], 'steer failure must NEVER silently escalate to interrupt');
+  assert.equal(
+    (await journal.sessionQueue.findById(sessionId, qNoEscalate.queuedId!))?.status,
+    'queued',
+  );
+  await client.cancelQueuedMessage(sessionId, qNoEscalate.queuedId!);
+
+  // [P1-1] Queued item with explicit settings exposes `hasSettings: true` in queue listing
+  const qWithSettings = await client.send(sessionId, '带显式设置的消息', randomUUID(), {
+    delivery: { mode: 'queue' },
+    settings: { model: 'gpt-5-mini' },
+  });
+  const listedQueue = await client.sessionQueue(sessionId);
+  assert.equal(
+    listedQueue.items.find((i) => i.id === qWithSettings.queuedId)?.hasSettings,
+    true,
+    'queued message with explicit settings must expose hasSettings: true for UI mode parity',
+  );
+
+  // [P1-2] 409 request_conflict during interrupt MUST NOT be swallowed as stale turn
+  steerableTurnId = undefined;
+  interruptibleTurnId = 'turn-r1-3';
+  interruptBehavior = 'request_conflict';
+  await assert.rejects(
+    client.sendQueuedMessageNow(sessionId, qWithSettings.queuedId!),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 409 && err.code === 'request_conflict',
+  );
+
+  // [P2-2] Stale interrupt race when background drainer already claimed item -> idempotent dispatched (no 409)
+  interruptibleTurnId = 'turn-r1-3-race';
+  lastQueuedIdForRace = qWithSettings.queuedId!;
+  interruptBehavior = 'turn_not_active_already_claimed';
+  const racedRes = await client.sendQueuedMessageNow(sessionId, qWithSettings.queuedId!);
+  assert.equal(racedRes.mode, 'dispatched');
+  assert.equal(await journal.sessionQueue.markDelivered(qWithSettings.queuedId!), true);
+
+  // [P0-2] BrokerDetachedError during steer -> 502 delivery_unknown (never fake 200 steered),
+  //        persists activeRequestId, and restart recovery reconciles via activeRequestId without double-send!
+  activity = { state: 'running' };
+  steerableTurnId = 'turn-r1-4';
+  interruptibleTurnId = 'turn-r1-4';
+  const qDetached = await client.send(sessionId, '断连恢复测试消息', randomUUID(), {
+    delivery: { mode: 'queue' },
+  });
+  steerBehavior = 'broker_detached';
+  await assert.rejects(
+    client.sendQueuedMessageNow(sessionId, qDetached.queuedId!),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 502 && err.code === 'delivery_unknown',
+  );
+  const detachedRow = await journal.sessionQueue.findById(sessionId, qDetached.queuedId!);
+  assert.equal(detachedRow?.status, 'dispatching');
+  assert.ok(detachedRow?.payload.activeRequestId, 'steer activeRequestId must be persisted on row');
+  const persistedSteerOpId = detachedRow!.payload.activeRequestId!;
+  assert.notEqual(persistedSteerOpId, detachedRow!.requestId);
+
+  // Close daemon #1 and boot fresh daemon #2 on the same stateDir (with idle session)
+  await server.close();
+  closedFirst = true;
+
+  activity = { state: 'idle' };
+  steerableTurnId = undefined;
+  interruptibleTurnId = undefined;
+  const sentCountBeforeRestart = sentCalls.length;
+  const journal2 = new SendJournal(stateDir);
+  const service2 = new PierService([{ adapter: makeAdapter(), source: 'codex-r1' }], () => true);
+  const server2 = buildServer({ service: service2, journal: journal2 });
+  t.after(async () => {
+    await server2.close();
+  });
+  await server2.ready();
+
+  // Recovery must have looked up persistedSteerOpId in SendJournal (which recorded `unknown` on BrokerDetachedError)
+  // and converged the row to `failed` (delivery_unknown) WITHOUT re-sending!
+  const recoveredRow = await journal2.sessionQueue.findById(sessionId, qDetached.queuedId!);
+  assert.equal(recoveredRow?.status, 'failed');
+  assert.equal(recoveredRow?.errorCode, 'delivery_unknown');
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(
+    sentCalls.length,
+    sentCountBeforeRestart,
+    'restart recovery using persisted activeRequestId must NEVER double-send',
+  );
 });

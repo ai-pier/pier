@@ -4,6 +4,7 @@ import {
   generateQueuedMessageId,
   mapSessionQueueRow,
   serializeQueuePayload,
+  withPayloadActiveRequestId,
   type CancelQueuedMessageOutcome,
   type ClaimQueuedMessageByIdResult,
   type EnqueueSessionMessageInput,
@@ -244,7 +245,11 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
     });
   }
 
-  async claimById(sessionId: string, id: string): Promise<ClaimQueuedMessageByIdResult> {
+  async claimById(
+    sessionId: string,
+    id: string,
+    activeRequestId?: string,
+  ): Promise<ClaimQueuedMessageByIdResult> {
     return this.runner.transaction(async (tx) => {
       await this.lockSessionInTx(sessionId, tx);
       const targetRes = await tx.query<RawSessionQueueRow & Record<string, unknown>>(
@@ -270,12 +275,16 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
       if (otherDispatching.rows.length > 0) return { outcome: 'session_dispatching' };
 
       const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadActiveRequestId(
+        String(target.payload_json),
+        activeRequestId,
+      );
       const updated = await tx.query<{ id: string }>(
         `UPDATE ${this.tables.sessionMessageQueue}
-         SET status = 'dispatching', updated_at = $1
-         WHERE id = $2 AND session_id = $3 AND status = 'queued'
+         SET status = 'dispatching', payload_json = $1, updated_at = $2
+         WHERE id = $3 AND session_id = $4 AND status = 'queued'
          RETURNING id`,
-        [now, id, sessionId],
+        [nextPayloadJson, now, id, sessionId],
       );
       if (!updated.rows.length) return { outcome: 'already_settled' };
 
@@ -283,10 +292,38 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
         outcome: 'claimed',
         row: mapSessionQueueRow({
           ...target,
+          payload_json: nextPayloadJson,
           status: 'dispatching',
           updated_at: now,
         }),
       };
+    });
+  }
+
+  async setActiveRequestId(id: string, activeRequestId?: string): Promise<boolean> {
+    return this.runner.transaction(async (tx) => {
+      const targetRes = await tx.query<{ payload_json: string }>(
+        `SELECT payload_json
+         FROM ${this.tables.sessionMessageQueue}
+         WHERE id = $1 AND status = 'dispatching'
+         FOR UPDATE`,
+        [id],
+      );
+      const target = targetRes.rows[0];
+      if (!target) return false;
+      const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadActiveRequestId(
+        String(target.payload_json),
+        activeRequestId,
+      );
+      const res = await tx.query<{ id: string }>(
+        `UPDATE ${this.tables.sessionMessageQueue}
+         SET payload_json = $1, updated_at = $2
+         WHERE id = $3 AND status = 'dispatching'
+         RETURNING id`,
+        [nextPayloadJson, now, id],
+      );
+      return res.rows.length > 0;
     });
   }
 
@@ -334,15 +371,27 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
   }
 
   async requeue(id: string): Promise<boolean> {
-    const now = new Date().toISOString();
-    const res = await this.runner.query<{ id: string }>(
-      `UPDATE ${this.tables.sessionMessageQueue}
-       SET status = 'queued', updated_at = $1
-       WHERE id = $2 AND status = 'dispatching'
-       RETURNING id`,
-      [now, id],
-    );
-    return res.rows.length > 0;
+    return this.runner.transaction(async (tx) => {
+      const targetRes = await tx.query<{ payload_json: string }>(
+        `SELECT payload_json
+         FROM ${this.tables.sessionMessageQueue}
+         WHERE id = $1 AND status = 'dispatching'
+         FOR UPDATE`,
+        [id],
+      );
+      const target = targetRes.rows[0];
+      if (!target) return false;
+      const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadActiveRequestId(String(target.payload_json), undefined);
+      const res = await tx.query<{ id: string }>(
+        `UPDATE ${this.tables.sessionMessageQueue}
+         SET status = 'queued', payload_json = $1, updated_at = $2
+         WHERE id = $3 AND status = 'dispatching'
+         RETURNING id`,
+        [nextPayloadJson, now, id],
+      );
+      return res.rows.length > 0;
+    });
   }
 
   async markDelivered(id: string): Promise<boolean> {
