@@ -184,19 +184,51 @@ export function resolveSessionRecencyAt(
   return maxValidIsoTimestamp(prior, native, fromDetail, fromLiveStart);
 }
 
+function hasSessionTimestampAdvanced(session: Session, prior?: Partial<Session>): boolean {
+  const nextUpdatedAt = validIsoTimestamp(session.updatedAt);
+  const priorUpdatedAt = validIsoTimestamp(prior?.updatedAt);
+  if (!nextUpdatedAt || !priorUpdatedAt) return false;
+  return compareIsoTimestamps(nextUpdatedAt, priorUpdatedAt) > 0;
+}
+
 export function withStoredSessionMetadata(
   session: Session,
   priorPayload?: unknown,
   priorState?: string,
-  detail?: Pick<Detail, 'messages' | 'turns'>,
+  detail?: Pick<Detail, 'messages' | 'turns' | 'lastFailure'>,
 ): Session {
-  const preservedFailure =
-    session.activity.state === 'failed' && !session.lastFailure
-      ? extractStoredSessionFailure(priorPayload)
-      : undefined;
-  const recencyAt = resolveSessionRecencyAt(session, priorPayload, priorState, detail);
-  const needsFailure = Boolean(preservedFailure);
+  const prior = parseStoredCatalogPayload(priorPayload);
+  const recencyAt = resolveSessionRecencyAt(session, prior, priorState, detail);
   const needsRecency = recencyAt !== undefined && recencyAt !== session.recencyAt;
+
+  if (detail) {
+    // Authoritative detail observation: unify `detail.lastFailure` onto the stored
+    // session summary, and clear any stale `lastFailure` when recovery succeeds.
+    const authoritativeFailure = detail.lastFailure;
+    const failureChanged =
+      failureSignature(session.lastFailure) !== failureSignature(authoritativeFailure);
+    if (!failureChanged && !needsRecency) return session;
+    const { lastFailure: _dropped, ...rest } = session;
+    return {
+      ...rest,
+      ...(authoritativeFailure && { lastFailure: authoritativeFailure }),
+      ...(recencyAt !== undefined && { recencyAt }),
+    };
+  }
+
+  // Catalog scan (no detail): preserve stored `lastFailure` while the session
+  // remains failed, or while it is non-working (idle/unknown) and its `updatedAt`
+  // has not advanced. Once work resumes or an idle session's `updatedAt` advances,
+  // drop the stale failure so `detail()` establishes the authoritative outcome
+  // without ping-ponging `local_catalog`.
+  const preservedFailure =
+    !session.lastFailure &&
+    (session.activity.state === 'failed' ||
+      (!isWorkingActivityState(session.activity.state) &&
+        !hasSessionTimestampAdvanced(session, prior)))
+      ? prior?.lastFailure
+      : undefined;
+  const needsFailure = Boolean(preservedFailure);
   if (!needsFailure && !needsRecency) return session;
   return {
     ...session,

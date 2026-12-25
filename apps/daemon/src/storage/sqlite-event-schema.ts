@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { migrateLegacyEventAutoVacuum } from './sqlite-event-vacuum.ts';
 
 export function initializeEventSchema(db: DatabaseSync) {
-  db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
+  db.exec(`PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS sources (agent TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, cwd TEXT, agent TEXT, summary TEXT,
         state TEXT, wait_signature TEXT, seen INTEGER DEFAULT 0, pending INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
@@ -41,4 +42,5 @@ export function initializeEventSchema(db: DatabaseSync) {
     db.exec('ROLLBACK');
     throw error;
   }
+  migrateLegacyEventAutoVacuum(db);
 }

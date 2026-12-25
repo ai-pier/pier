@@ -326,6 +326,11 @@ export class PierService {
     return this.ownership.generation;
   }
 
+  /** Monotonic revision incremented whenever live adapter bindings are replaced via `syncBindings()`. */
+  get bindingRevision() {
+    return this.bindingGeneration;
+  }
+
   refreshOwnershipLedger() {
     return this.ownership.refreshLedger();
   }

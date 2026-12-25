@@ -472,11 +472,11 @@ export class SendJournal extends SqliteJournalAccess {
   }
 
   private trySessionLock(session: string) {
-    const lock = new DatabaseSync(join(this.locks, hashSecret(session) + '.sqlite'), {
-      timeout: 0,
-    });
+    const lockPath = join(this.locks, hashSecret(session) + '.sqlite');
+    const lock = new DatabaseSync(lockPath, { timeout: 0 });
     try {
       lock.exec('BEGIN IMMEDIATE');
+      this.lockToucher.touch(lockPath);
       return lock;
     } catch (error) {
       lock.close();
@@ -808,6 +808,7 @@ export class SendJournal extends SqliteJournalAccess {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.lockPruner.stop();
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } catch {
