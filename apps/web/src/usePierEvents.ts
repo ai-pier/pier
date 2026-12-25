@@ -25,6 +25,8 @@ export interface PierConnectionState {
   maintenance?: DeviceMaintenance;
   repeatedFailure: boolean;
   authorizationFailed: boolean;
+  /** Shared workspace SSE multiplexer reused by plugins without opening extra EventSource connections. */
+  eventStream: SharedEventStream;
   /** Re-subscribe the event stream immediately (manual retry). */
   retry: () => void;
 }
@@ -56,18 +58,18 @@ export function usePierEvents(lifecycle: ConnectionHook, api: PierClient): PierC
   const [browserOnline, setBrowserOnline] = useState(readBrowserOnline);
   const [maintenance, setMaintenance] = useState<DeviceMaintenance>();
   const [failures, setFailures] = useState(0);
-  const streamRef = useRef<SharedEventStream | null>(null);
+  const eventStream = useMemo(() => createSharedEventStream(api), [api]);
+  const streamRef = useRef<SharedEventStream | null>(eventStream);
+  streamRef.current = eventStream;
   const retry = useCallback(() => streamRef.current?.reconnect(), []);
 
   useEffect(() => {
-    const stream = createSharedEventStream(api);
-    streamRef.current = stream;
     setFailures(0);
     setMaintenance(undefined);
     const stop = lifecycle.watch({
       onMaintenance: setMaintenance,
       subscribe: (listener, options) =>
-        stream.subscribe(listener, {
+        eventStream.subscribe(listener, {
           ...options,
           onStateChange(state) {
             setSseState(streamConnectionState(state));
@@ -84,11 +86,10 @@ export function usePierEvents(lifecycle: ConnectionHook, api: PierClient): PierC
         }),
     });
     return () => {
-      streamRef.current = null;
       stop();
-      stream.close();
+      eventStream.close();
     };
-  }, [api, lifecycle]);
+  }, [eventStream, lifecycle]);
 
   useEffect(() => {
     const goOnline = () => setBrowserOnline(true);
@@ -125,7 +126,8 @@ export function usePierEvents(lifecycle: ConnectionHook, api: PierClient): PierC
       maintenance,
       repeatedFailure: failures >= 2,
       authorizationFailed: sseState === 'closed',
+      eventStream,
       retry,
     };
-  }, [browserOnline, sseState, maintenance, failures, retry]);
+  }, [browserOnline, sseState, maintenance, failures, eventStream, retry]);
 }

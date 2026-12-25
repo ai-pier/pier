@@ -143,6 +143,7 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     [ASYNC_JOURNAL_STORAGE]: true,
     sessionCredentials: journal.sessionCredentials,
     sessionQueue: journal.sessionQueue,
+    readCursors: journal.readCursors,
     get token() {
       return journal.token;
     },
@@ -463,6 +464,9 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     },
     async page(after, sessionId) {
       return store.page(after, sessionId);
+    },
+    async lastCompletedTimestamps() {
+      return store.lastCompletedTimestamps();
     },
     withCollectorLock(fn) {
       return store.withCollectorLock(fn);

@@ -428,11 +428,20 @@ export class SessionQueueManager {
   }
 
   async notifyQueueChanged(sessionId: string): Promise<void> {
-    if (this.stopped || !this.deps.events.notifySessionCapabilities) return;
+    if (this.stopped) return;
     try {
-      const scope = await this.resolveScope(sessionId);
-      if (scope) {
-        await this.deps.events.notifySessionCapabilities(scope);
+      const queuedCount = this.deps.store
+        ? (await this.deps.store.listActive(sessionId)).length
+        : 0;
+      await this.deps.events.notifyDirectoryChange();
+      void this.deps.eventBus
+        .publish({ type: 'session.queue.changed', sessionId, queuedCount })
+        .catch(() => {});
+      if (this.deps.events.notifySessionCapabilities) {
+        const scope = await this.resolveScope(sessionId);
+        if (scope) {
+          await this.deps.events.notifySessionCapabilities(scope);
+        }
       }
     } catch (error) {
       this.deps.log.warn(

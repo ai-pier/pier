@@ -58,6 +58,7 @@ export function registerMessageRoutes(
     providerStore,
     routingService,
     sessionQueue,
+    sessionSummaryProjector,
     successionRegistry,
   }: ServerContext,
 ) {
@@ -234,6 +235,9 @@ export function registerMessageRoutes(
       }
       if (!shareGrants.has(req)) {
         await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
+      }
+      if (effectiveSettings) {
+        sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
       }
 
       const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;

@@ -72,6 +72,7 @@ export type CancelQueuedMessageOutcome =
 export interface SessionQueueStore {
   enqueue(input: EnqueueSessionMessageInput): Promise<EnqueueSessionMessageResult>;
   listActive(sessionId: string): Promise<StoredQueuedMessageRow[]>;
+  activeCounts?(): Promise<Map<string, number>>;
   listQueuedSessionIds(): Promise<string[]>;
   listDispatching(): Promise<StoredQueuedMessageRow[]>;
   hasActive(sessionId: string): Promise<boolean>;

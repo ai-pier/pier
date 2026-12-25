@@ -186,6 +186,10 @@ export interface SessionTopologyInfo {
   ancestorGroupIds?: readonly string[];
   role?: SessionTopologyRole;
   isManagedChild?: boolean;
+  /** Optional sanitized semantic accent color name or hex color for visual labeling. */
+  accentColor?: string;
+  /** Optional short plain-text badge label (max 32 chars). */
+  badge?: string;
 }
 export type PluginSessionTopologyProvider = () =>
   | Promise<ReadonlyMap<string, SessionTopologyInfo>>
@@ -490,6 +494,21 @@ export interface PierPluginServerHost {
   registerDefaultPermissionModeResolver?(resolver: DefaultPermissionModeResolver): void;
   /** Optional read-only quota overview provider for routing. */
   registerQuotaOverviewProvider?(provider: PluginQuotaOverviewProvider): void;
+  /** Read unified read-only quota overview items from registered providers or local quota service (returns `[]` when unavailable). */
+  readQuotaOverview?(options?: {
+    request?: unknown;
+    deviceId?: string;
+  }): Promise<readonly import('./quota.ts').QuotaOverviewItem[]>;
+  /** Read persisted monotonic session read cursors for a principal (defaults to `'admin'`). */
+  readSessionReadCursors?(options?: {
+    principalId?: string;
+    sessionIds?: readonly string[];
+  }): Promise<Record<string, string>>;
+  /** Monotonically mark sessions as read for a principal and broadcast change events. */
+  markSessionsRead?(
+    sessionIds: readonly string[],
+    options?: { principalId?: string; readAt?: string },
+  ): Promise<Record<string, string>>;
   /** Optional shared routing scope authorizer and ancestor resolver. */
   registerRoutingScopeAuthorizer?(authorizer: PluginRoutingScopeAuthorizer): void;
   /** Resolve a read-only routing recommendation via the daemon's single source of truth. */

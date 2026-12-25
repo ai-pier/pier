@@ -64,6 +64,8 @@ import {
 import { SqliteJournalAccess } from './storage/sqlite-journal-access.ts';
 import { SqliteSessionQueueStore } from './session-queue-store.ts';
 import type { SessionQueueStore } from './session-queue-types.ts';
+import type { SessionReadCursorStore } from './storage/read-cursors.ts';
+import { SqliteSessionReadCursorStore } from './storage/sqlite-read-cursors.ts';
 import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
 import {
   encodePendingSecurity,
@@ -146,6 +148,7 @@ export async function deliverClaimedOperation(
 export class SendJournal extends SqliteJournalAccess {
   readonly sessionCredentials: SessionMcpCredentials;
   readonly sessionQueue: SessionQueueStore;
+  readonly readCursors: SessionReadCursorStore;
   private isActive?: (requestId: string) => boolean;
   private readonly pendingCreatedListeners = new Set<() => void>();
   private readonly operationReconciledListeners = new Set<
@@ -168,6 +171,7 @@ export class SendJournal extends SqliteJournalAccess {
       },
     );
     this.sessionQueue = new SqliteSessionQueueStore(this.db);
+    this.readCursors = new SqliteSessionReadCursorStore(this.db);
     this.initializePassword();
   }
 

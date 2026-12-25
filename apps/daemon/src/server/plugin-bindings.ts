@@ -18,6 +18,12 @@ import { type PluginHostBindings } from '../plugin-server.ts';
 import { FederatedService } from '../federated-service.ts';
 import { type HubPrincipal } from '../hub-policy.ts';
 import { normalizeSessionReference } from '../permission-defaults.ts';
+import {
+  normalizeReadCursorPrincipal,
+  normalizeReadCursorTimestamp,
+} from '../storage/read-cursors.ts';
+import { readUnifiedQuotaOverview } from './quota-overview.ts';
+import { sanitizeSessionTopologyInfo } from './topology-sanitize.ts';
 import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
 import { createRemotePluginSession } from './remote-session-create.ts';
 import type { ActivePluginWsEntry, ExtensionWebSocketRegistration } from './plugin-stream-types.ts';
@@ -52,7 +58,9 @@ export function createPluginBindings({
   consumePluginStreamTicket,
   creationHooks,
   permissionDefaultResolvers,
+  quota,
   quotaOverviewProviders,
+  publishBusMessage,
   routingScopeAuthorizers,
   routingService,
   workspacePermissionSettings,
@@ -81,6 +89,44 @@ export function createPluginBindings({
     },
     registerQuotaOverviewProvider(pluginId, provider) {
       quotaOverviewProviders.push({ pluginId, provider });
+    },
+    readQuotaOverview(options) {
+      return readUnifiedQuotaOverview(
+        {
+          localDeviceId,
+          quota,
+          quotaOverviewProviders,
+          getPrincipal: (request) =>
+            request && typeof request === 'object' ? principals.get(request) : undefined,
+          logWarn: (fields, message) => app.log.warn(fields, message),
+        },
+        options,
+      );
+    },
+    async readSessionReadCursors(options) {
+      if (!journal.readCursors) return {};
+      const principalId = normalizeReadCursorPrincipal(options?.principalId);
+      return journal.readCursors.get(principalId, options?.sessionIds);
+    },
+    async markSessionsRead(sessionIds, options) {
+      if (!journal.readCursors) return {};
+      const principalId = normalizeReadCursorPrincipal(options?.principalId);
+      const readAt = options?.readAt
+        ? normalizeReadCursorTimestamp(options.readAt)
+        : new Date().toISOString();
+      const updates: Record<string, string> = {};
+      for (const sessionId of sessionIds) {
+        updates[sessionId] = readAt;
+      }
+      const { cursors, changed } = await journal.readCursors.markRead(principalId, updates);
+      if (Object.keys(changed).length > 0) {
+        publishBusMessage({
+          type: 'session.read_cursors.updated',
+          principalId,
+          cursors: changed,
+        });
+      }
+      return cursors;
     },
     registerRoutingScopeAuthorizer(pluginId, authorizer) {
       routingScopeAuthorizers.push({ pluginId, authorizer });
@@ -531,8 +577,9 @@ export function createPluginBindings({
             const supplied = await provider();
             if (!supplied) continue;
             for (const [sessionId, info] of supplied.entries()) {
+              const sanitized = sanitizeSessionTopologyInfo(info);
               const prev = merged.get(sessionId);
-              merged.set(sessionId, prev ? { ...prev, ...info } : { ...info });
+              merged.set(sessionId, prev ? { ...prev, ...sanitized } : sanitized);
             }
           } catch (err) {
             app.log.warn(

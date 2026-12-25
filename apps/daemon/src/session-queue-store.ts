@@ -300,6 +300,23 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
     });
   }
 
+  async activeCounts(): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, COUNT(*) AS cnt
+         FROM session_message_queue
+         WHERE status IN ('queued', 'dispatching')
+         GROUP BY session_id`,
+      )
+      .all() as Array<{ session_id?: string; cnt?: number }>;
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      const count = Number(row.cnt ?? 0);
+      if (row.session_id && count > 0) counts.set(String(row.session_id), count);
+    }
+    return counts;
+  }
+
   async pruneHistory(maxAgeMs: number): Promise<number> {
     const cutoff = new Date(Date.now() - Math.max(0, maxAgeMs)).toISOString();
     const res = this.db

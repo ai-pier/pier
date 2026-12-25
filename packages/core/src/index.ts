@@ -108,6 +108,8 @@ export interface Activity {
    * is still running. Empty/absent means nothing is being waited on.
    */
   waiting?: readonly ActivityWaitItem[];
+  /** Number of durable messages currently queued or dispatching for this session (omitted when 0). */
+  queuedCount?: number;
 }
 export type StepStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
 export interface FileChange {
@@ -246,6 +248,12 @@ export interface Session extends NativeSession {
   activity: Activity;
   /** Structured failure fact derived from the latest failed turn outcome, when applicable. */
   lastFailure?: SessionTurnFailure;
+  /** ISO timestamp of the latest observed `turn.completed` event for this session. */
+  lastCompletedAt?: string;
+  /** Last known model identifier selected for this session, when observed by the host. */
+  model?: string;
+  /** Last known reasoning effort selected for this session, when observed by the host. */
+  effort?: string;
   id: string;
   agent: Agent;
   agentLabel?: string;
@@ -345,6 +353,8 @@ export type EventKind =
   | 'session.activity'
   | 'session.failed'
   | 'session.removed'
+  | 'session.read_cursors.updated'
+  | 'session.queue.changed'
   | 'transcript.changed'
   | 'message.added'
   | 'message.started'

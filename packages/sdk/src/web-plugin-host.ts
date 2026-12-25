@@ -27,6 +27,8 @@ export interface PierWebPluginClient extends Pick<
   'baseUrl' | 'plugins' | 'requestJson' | 'readArtifact'
 > {
   withBaseUrl(baseUrl: string): PierWebPluginClient;
+  /** Optional factory creating a full authenticated PierClient reusing the host transport. */
+  createSdkClient?(): PierClient;
 }
 export type PierWebPluginActions = Partial<
   Pick<
@@ -252,7 +254,8 @@ export function createPierWebPluginHost(
       openSidePaneTab,
       appendComposerContext,
       configureWithCoordinator,
-      selectSession: (id) => (actions.selectSession ?? sidebar?.current.selectSession)?.(id),
+      selectSession: (id, opts) =>
+        (actions.selectSession ?? sidebar?.current.selectSession)?.(id, opts),
       openNewSession: (opts) => (actions.openNewSession ?? sidebar?.current.openNewSession)?.(opts),
       refreshCatalog: () => (actions.refreshCatalog ?? sidebar?.current.refreshCatalog)?.(),
       openWorkspaceView: (id) => actions.openWorkspaceView?.(id),
@@ -350,13 +353,22 @@ export function createPierWebPluginHost(
     snapshot = undefined;
     try {
       unsubscribeState = actions.subscribe?.(publish);
-      unsubscribeStream = options.eventStream?.subscribe(publish, {
-        onPluginEvent: publish,
-        onCatalog(revision) {
-          defaultState = { ...defaultState, catalogRevision: revision };
+      unsubscribeStream = options.eventStream?.subscribe(
+        (event) => {
+          registry.emitEvent(event);
           publish();
         },
-      });
+        {
+          onPluginEvent(event) {
+            registry.emitPluginEvent(event);
+            publish();
+          },
+          onCatalog(revision) {
+            defaultState = { ...defaultState, catalogRevision: revision };
+            publish();
+          },
+        },
+      );
     } catch (error) {
       dispose();
       throw error;
@@ -427,6 +439,7 @@ export function createPierWebPluginHost(
     ...registry.methods,
     invalidateSidePaneTabs: invalidate,
     getSidePaneClient: () => paneClient,
+    createSdkClient: () => api.createSdkClient?.(),
     appendComposerContext,
     configureWithCoordinator,
     openSidePaneTab,

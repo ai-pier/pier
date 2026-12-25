@@ -36,6 +36,7 @@ export function registerCreateRoutes(
     localCreation,
     applyCreatePromptContributors,
     notifySessionCreated,
+    sessionSummaryProjector,
     trustedCallers,
     extensionHost,
     permissionDefaultResolvers,
@@ -255,6 +256,9 @@ export function registerCreateRoutes(
         providerStore,
       );
       if (receipt.sessionId) {
+        if (effectiveSettings) {
+          sessionSummaryProjector.recordSelection(receipt.sessionId, effectiveSettings);
+        }
         await notifySessionCreated({
           sessionId: receipt.sessionId,
           agent: rest.agent,

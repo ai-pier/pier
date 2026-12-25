@@ -52,7 +52,7 @@ import {
   type ExecuteSessionSuccessionInput,
   type ExecuteSessionSuccessionResult,
 } from '@ai-pier/core/plugin';
-import type { AttentionItem, SessionList } from '@ai-pier/core';
+import type { AttentionItem, QuotaOverviewItem, SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { normalizePublicBasePath } from './config.ts';
 import {
@@ -143,6 +143,9 @@ export type PluginServerHost = Omit<
   | 'registerSessionSuccessionVerifier'
   | 'verifySessionSuccession'
   | 'registerQuotaOverviewProvider'
+  | 'readQuotaOverview'
+  | 'readSessionReadCursors'
+  | 'markSessionsRead'
   | 'registerRoutingScopeAuthorizer'
   | 'resolveRoute'
   | 'assertDispatchRouteAllowed'
@@ -158,6 +161,18 @@ export interface PluginHostBindings {
     resolver: DefaultPermissionModeResolver,
   ): void;
   registerQuotaOverviewProvider(pluginId: string, provider: PluginQuotaOverviewProvider): void;
+  readQuotaOverview(options?: {
+    request?: unknown;
+    deviceId?: string;
+  }): Promise<readonly QuotaOverviewItem[]>;
+  readSessionReadCursors(options?: {
+    principalId?: string;
+    sessionIds?: readonly string[];
+  }): Promise<Record<string, string>>;
+  markSessionsRead(
+    sessionIds: readonly string[],
+    options?: { principalId?: string; readAt?: string },
+  ): Promise<Record<string, string>>;
   registerRoutingScopeAuthorizer(pluginId: string, authorizer: PluginRoutingScopeAuthorizer): void;
   resolveRoute(
     request: unknown,
@@ -335,6 +350,15 @@ export function pluginServer(
             },
             registerQuotaOverviewProvider(provider) {
               bindings.registerQuotaOverviewProvider(id, provider);
+            },
+            readQuotaOverview(options) {
+              return bindings.readQuotaOverview(options);
+            },
+            readSessionReadCursors(options) {
+              return bindings.readSessionReadCursors(options);
+            },
+            markSessionsRead(sessionIds, options) {
+              return bindings.markSessionsRead(sessionIds, options);
             },
             registerRoutingScopeAuthorizer(authorizer) {
               bindings.registerRoutingScopeAuthorizer(id, authorizer);
