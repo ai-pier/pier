@@ -271,21 +271,22 @@ export function createSessionActions({
         onSelect: () => void setSessionWorkState(s.id, 'active'),
       });
     } else {
+      const isCoordinator = binding.role === 'coordinator';
       if (isReviewing) {
-        items.push(
-          {
-            id: 'archive',
-            label: isEn ? 'Accept & Archive' : '验收通过并归档',
-            icon: 'archive',
-            onSelect: () => void setSessionWorkState(s.id, 'archived'),
-          },
-          {
+        items.push({
+          id: 'archive',
+          label: isEn ? 'Accept & Archive' : '验收通过并归档',
+          icon: 'archive',
+          onSelect: () => void setSessionWorkState(s.id, 'archived'),
+        });
+        if (!isCoordinator) {
+          items.push({
             id: 'mark-done',
             label: isEn ? 'Accept & Mark Done' : '验收通过并标为已完成',
             icon: 'check',
             onSelect: () => void setSessionWorkState(s.id, 'done'),
-          },
-        );
+          });
+        }
       } else if (isActiveOrApproval || isNeedsHuman) {
         items.push({
           id: 'archive',
@@ -293,7 +294,7 @@ export function createSessionActions({
           icon: 'archive',
           onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
         });
-        if (del?.status !== 'waiting-approval') {
+        if (!isCoordinator && del?.status !== 'waiting-approval') {
           items.push({
             id: 'mark-done',
             label: isEn ? 'Accept & Mark Done' : '验收通过并标为已完成',
@@ -302,35 +303,35 @@ export function createSessionActions({
           });
         }
       } else if (isPaused) {
-        items.push(
-          {
-            id: 'archive',
-            label: isEn ? 'Archive' : '归档',
-            icon: 'archive',
-            onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
-          },
-          {
+        items.push({
+          id: 'archive',
+          label: isEn ? 'Archive' : '归档',
+          icon: 'archive',
+          onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
+        });
+        if (!isCoordinator) {
+          items.push({
             id: 'mark-done',
             label: isEn ? 'Mark as Done' : '标为已完成',
             icon: 'check',
             onSelect: () => void settleAndSetWorkState(s.id, 'done', 'complete'),
-          },
-        );
+          });
+        }
       } else {
-        items.push(
-          {
-            id: 'archive',
-            label: isEn ? 'Archive' : '归档',
-            icon: 'archive',
-            onSelect: () => void setSessionWorkState(s.id, 'archived'),
-          },
-          {
+        items.push({
+          id: 'archive',
+          label: isEn ? 'Archive' : '归档',
+          icon: 'archive',
+          onSelect: () => void setSessionWorkState(s.id, 'archived'),
+        });
+        if (!isCoordinator) {
+          items.push({
             id: 'mark-done',
             label: isEn ? 'Mark as Done' : '标为已完成',
             icon: 'check',
             onSelect: () => void setSessionWorkState(s.id, 'done'),
-          },
-        );
+          });
+        }
       }
       const hasExistingLead = (m.bindingsByMatter.get(binding.matterId) ?? []).some(
         (b) => b.role === 'coordinator' && b.workState !== 'archived' && b.sessionId !== s.id,

@@ -148,7 +148,12 @@ export function prepareSessionIndexUpdateValues(
       409,
     );
   }
-  const workState = input.workState === undefined ? binding.workState : input.workState;
+  const workState =
+    input.workState === undefined
+      ? binding.role === 'coordinator' && binding.workState === 'done'
+        ? 'active'
+        : binding.workState
+      : input.workState;
   if (!matterSessionWorkStates.includes(workState)) {
     throw new PierError('invalid_request', '会话工作状态无效。', 400);
   }
@@ -299,6 +304,11 @@ export async function assignSessionPostgres(
          introduced_request_id = EXCLUDED.introduced_request_id,
          pending_hint_addon = EXCLUDED.pending_hint_addon,
          handed_over_to = EXCLUDED.handed_over_to,
+         work_state = CASE
+           WHEN EXCLUDED.role = 'coordinator' AND ${tables.sessions}.work_state = 'done'
+             THEN 'active'
+           ELSE ${tables.sessions}.work_state
+         END,
          receipt_json = CASE
            WHEN ${tables.sessions}.matter_id = EXCLUDED.matter_id
              THEN ${tables.sessions}.receipt_json

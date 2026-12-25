@@ -177,11 +177,13 @@ export function assignSessionIfEligibleSqlite(
       const updated = db
         .prepare(
           `UPDATE matter_sessions
-           SET matter_id = ?, role = ?, context_mode = ?, handed_over_to = NULL, updated_at = ?
+           SET matter_id = ?, role = ?, context_mode = ?, handed_over_to = NULL,
+               work_state = CASE WHEN ? = 'coordinator' AND work_state = 'done' THEN 'active' ELSE work_state END,
+               updated_at = ?
            WHERE session_id = ? AND matter_id = ?
            RETURNING *`,
         )
-        .get(matterId, role, contextMode, now, sessionId, input.expectedPreviousMatterId) as
+        .get(matterId, role, contextMode, role, now, sessionId, input.expectedPreviousMatterId) as
         | BindingRow
         | undefined;
       if (updated) {
@@ -337,7 +339,9 @@ export async function assignSessionIfEligiblePostgres(
     if (input.reassign && input.expectedPreviousMatterId) {
       const updated = await tx.query<BindingRow>(
         `UPDATE ${tables.sessions}
-            SET matter_id = $1, role = $2, context_mode = $3, handed_over_to = NULL, updated_at = $4
+            SET matter_id = $1, role = $2, context_mode = $3, handed_over_to = NULL,
+                work_state = CASE WHEN $2 = 'coordinator' AND work_state = 'done' THEN 'active' ELSE work_state END,
+                updated_at = $4
           WHERE session_id = $5 AND matter_id = $6
          RETURNING *`,
         [matterId, role, contextMode, now, sessionId, input.expectedPreviousMatterId],

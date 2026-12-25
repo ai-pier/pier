@@ -629,6 +629,13 @@ export class MattersStore {
       if (!bindingCols.has(name))
         this.db.exec(`ALTER TABLE matter_sessions ADD COLUMN ${name} ${type}`);
     }
+    this.db
+      .prepare(
+        `UPDATE matter_sessions
+           SET work_state = 'active', updated_at = ?
+         WHERE role = 'coordinator' AND work_state = 'done'`,
+      )
+      .run(new Date().toISOString());
     const delegationCols = new Set(
       (
         this.db.prepare("PRAGMA table_info('matter_delegations')").all() as Array<{ name: string }>
@@ -1228,6 +1235,11 @@ export class MattersStore {
              introduced_request_id = excluded.introduced_request_id,
              pending_hint_addon = excluded.pending_hint_addon,
              handed_over_to = excluded.handed_over_to,
+             work_state = CASE
+               WHEN excluded.role = 'coordinator' AND matter_sessions.work_state = 'done'
+                 THEN 'active'
+               ELSE matter_sessions.work_state
+             END,
              receipt_json = CASE
                WHEN matter_sessions.matter_id = excluded.matter_id
                  THEN matter_sessions.receipt_json

@@ -39,6 +39,11 @@ import { formatStallDuration } from '../stall-watchdog-model.ts';
 import { buildMatterMemoryCompactPrompt, computeMatterMemoryBudget } from '../memory-budget.ts';
 import { stripMarkdownInline } from './escalation-format.ts';
 import { MemoryBudgetBar, buildMatterCompactTargets } from './MemoryBudgetBar.tsx';
+import {
+  formatMemberWorkStateBadge,
+  getMemberNoteWorkStateOptions,
+  normalizeMemberWorkState,
+} from './member-work-state.ts';
 function problem(error: unknown) {
   return error instanceof Error ? error.message : '操作失败';
 }
@@ -77,7 +82,9 @@ function MemberNote({
   const [initial] = useState(member);
   const [summary, setSummary] = useState(initial.summary ?? '');
   const [tags, setTags] = useState(initial.tags?.join(', ') ?? '');
-  const [workState, setWorkState] = useState(initial.workState);
+  const [workState, setWorkState] = useState<MatterSessionWorkState>(() =>
+    normalizeMemberWorkState(initial.role, initial.workState),
+  );
   const [confirmProgress, setConfirmProgress] = useState(false);
   const summaryChanged = summary !== (initial.summary ?? '') || confirmProgress;
   const tagsChanged = tags !== (initial.tags?.join(', ') ?? '');
@@ -128,11 +135,7 @@ function MemberNote({
           ariaLabel="工作状态"
           title="选择工作状态"
           value={workState}
-          options={[
-            { value: 'active', label: '活跃' },
-            { value: 'done', label: '已完成' },
-            { value: 'archived', label: '已归档' },
-          ]}
+          options={[...getMemberNoteWorkStateOptions(initial.role)]}
           onChange={(next) => setWorkState(next as MatterSessionWorkState)}
         />
       </div>
@@ -1549,9 +1552,13 @@ export function MatterDrawer({
                                       ]
                                     }
                                   </span>
-                                  {member.workState !== 'active' && (
-                                    <span>{member.workState === 'done' ? '已完成' : '已归档'}</span>
-                                  )}
+                                  {(() => {
+                                    const badge = formatMemberWorkStateBadge(
+                                      member.role,
+                                      member.workState,
+                                    );
+                                    return badge ? <span>{badge}</span> : null;
+                                  })()}
                                   <span
                                     className={
                                       'matter-role-pill' +

@@ -279,7 +279,11 @@ export function registerCli(ctx: PierPluginCliContext) {
     .description('更新事项会话索引及结构化交付回执')
     .addOption(new Option('--summary <text>', '简短摘要').conflicts('clearSummary'))
     .addOption(new Option('--tags <a,b>', '逗号分隔的标签').conflicts('clearTags'))
-    .addOption(new Option('--state <state>', '工作状态').choices([...matterSessionWorkStates]))
+    .addOption(
+      new Option('--state <state>', '工作状态（done 仅用于已完结成员，不可用于主控）').choices([
+        ...matterSessionWorkStates,
+      ]),
+    )
     .addOption(new Option('--outcome <outcome>', '回执结论').choices([...deliveryReceiptOutcomes]))
     .option('--commit <sha>', '回执 commit SHA')
     .option('--branch <name>', '回执分支名')

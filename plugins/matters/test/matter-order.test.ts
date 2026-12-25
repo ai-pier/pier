@@ -327,8 +327,8 @@ test('coordinator_cannot_mark_done: SQLite, Postgres (PGlite), HTTP PATCH & MCP 
     assert.equal(handedOver?.workState, 'done');
   }
 
-  // Legacy DB row already having role='coordinator' AND work_state='done' remains compatible:
-  // summary/tags, restoring active, and archiving succeed; explicitly passing workState='done' still rejects 409.
+  // Legacy DB row already having role='coordinator' AND work_state='done' self-heals to 'active'
+  // on metadata updates (summary/tags), while explicitly passing workState='done' still rejects 409.
   const legacyMatter = sqlite.createMatter({ title: 'Legacy Done Coord' });
   sqlite.assignSession(legacyMatter.id, {
     sessionId: 'coord-legacy-done',
@@ -341,21 +341,17 @@ test('coordinator_cannot_mark_done: SQLite, Postgres (PGlite), HTTP PATCH & MCP 
     .run('coord-legacy-done');
   rawDb.close();
 
-  const updatedSummary = sqlite.updateSessionIndex('coord-legacy-done', {
-    summary: 'Legacy note still writable',
-    tags: ['legacy'],
-    indexedSessionUpdatedAt: '2026-12-24T13:00:00.000Z',
-  });
-  assert.equal(updatedSummary.summary, 'Legacy note still writable');
-  assert.equal(updatedSummary.workState, 'done');
   assert.throws(() => sqlite.updateSessionIndex('coord-legacy-done', { workState: 'done' }), {
     code: 'coordinator_cannot_mark_done',
     status: 409,
   });
-  assert.equal(
-    sqlite.updateSessionIndex('coord-legacy-done', { workState: 'active' }).workState,
-    'active',
-  );
+  const updatedSummary = sqlite.updateSessionIndex('coord-legacy-done', {
+    summary: 'Legacy note self-heals to active',
+    tags: ['legacy'],
+    indexedSessionUpdatedAt: '2026-12-24T13:00:00.000Z',
+  });
+  assert.equal(updatedSummary.summary, 'Legacy note self-heals to active');
+  assert.equal(updatedSummary.workState, 'active');
 
   // HTTP PATCH /api/matters/sessions/:id/index & MCP matter_session_note return 409 coordinator_cannot_mark_done.
   const httpDir = join(dir, 'http-guard');
