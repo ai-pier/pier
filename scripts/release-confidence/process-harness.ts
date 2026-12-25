@@ -368,3 +368,130 @@ export async function sampleSteadyState(
     spuriousEventsDelta: Math.max(0, afterEvents.spurious - beforeEvents.spurious),
   };
 }
+
+/**
+ * Hydrate detail observations for failed sessions (where list() omits lastFailure
+ * and only read() returns it) so local_catalog stores the initial lastFailure
+ * before steady-state observer cycles run.
+ */
+export async function primeFailedSessionDetails(
+  baseUrl: string,
+  token: string,
+  sessionIds: readonly string[],
+  batchSize = 10,
+): Promise<{ primed: number; error5xx: number }> {
+  const headers = { authorization: `Bearer ${token}` };
+  let primed = 0;
+  let error5xx = 0;
+  for (let i = 0; i < sessionIds.length; i += batchSize) {
+    const batch = sessionIds.slice(i, i + batchSize);
+    const results = await Promise.all(
+      batch.map(async (sid) => {
+        const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sid)}`, { headers });
+        await res.arrayBuffer();
+        return res.status;
+      }),
+    );
+    for (const status of results) {
+      if (status >= 500) error5xx += 1;
+      else if (status >= 200 && status < 300) primed += 1;
+    }
+  }
+  // Allow the initial observer detail pass to settle before steady-state sampling begins.
+  if (primed > 0) {
+    await delay(1_500);
+  }
+  return { primed, error5xx };
+}
+
+export interface WorldSnapshotProbeResult {
+  status: number;
+  ms: number;
+  error: string | null;
+  readCursorHit: boolean;
+  readCursorDegraded: boolean;
+  had5xx: boolean;
+}
+
+interface WorldSnapshotShape {
+  error?: string;
+  snapshot?: {
+    buildings?: Array<{
+      workers?: Array<{ sessionId?: string; unread?: boolean }>;
+    }>;
+  };
+}
+
+/**
+ * Seed a fresh read cursor via POST /api/sessions/read-cursors for targetSessionId
+ * (when provided), then fetch GET /api/plugins/world/snapshot and verify that the
+ * snapshot actually reflects the read cursor rather than silently degrading on >500 sessions.
+ */
+export async function probeWorldSnapshotWithReadCursor(
+  baseUrl: string,
+  token: string,
+  targetSessionId: string | undefined,
+  readDaemonLogs: () => string,
+): Promise<WorldSnapshotProbeResult> {
+  const authHeaders = { authorization: `Bearer ${token}` };
+  let had5xx = false;
+
+  if (targetSessionId) {
+    const cursorRes = await fetch(`${baseUrl}/api/sessions/read-cursors`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionIds: [targetSessionId],
+        readAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    });
+    if (cursorRes.status >= 500) had5xx = true;
+    await cursorRes.arrayBuffer();
+  }
+
+  const startedAt = performance.now();
+  const res = await fetch(`${baseUrl}/api/plugins/world/snapshot`, { headers: authHeaders });
+  const ms = Number((performance.now() - startedAt).toFixed(2));
+  if (res.status >= 500) had5xx = true;
+
+  const text = await res.text();
+  let error: string | null = null;
+  let readCursorHit = !targetSessionId;
+
+  if (!res.ok) {
+    error = text.slice(0, 240) || `HTTP ${res.status}`;
+    readCursorHit = false;
+  } else {
+    try {
+      const parsed = JSON.parse(text) as WorldSnapshotShape;
+      if (parsed.error) {
+        error = String(parsed.error);
+        readCursorHit = false;
+      } else if (targetSessionId) {
+        const buildings = parsed.snapshot?.buildings ?? [];
+        let foundWorker: { sessionId?: string; unread?: boolean } | undefined;
+        for (const building of buildings) {
+          const match = building.workers?.find((w) => w.sessionId === targetSessionId);
+          if (match) {
+            foundWorker = match;
+            break;
+          }
+        }
+        readCursorHit = Boolean(foundWorker && foundWorker.unread !== true);
+      }
+    } catch (err) {
+      error = `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`;
+      readCursorHit = false;
+    }
+  }
+
+  const readCursorDegraded = readDaemonLogs().includes('readSessionReadCursors degraded');
+  return {
+    status: res.status,
+    ms,
+    error,
+    readCursorHit,
+    readCursorDegraded,
+    had5xx,
+  };
+}

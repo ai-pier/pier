@@ -53,6 +53,7 @@ export interface ScaleSeedResult {
   targetLongSessionNativeId: string;
   targetLongSessionPublicId: string;
   sampleFailedSessionNativeId: string;
+  failedSessionPublicIds: string[];
   matterIds: string[];
   drafts: SeededDraftEntry[];
   stats: ScaleSeedStats;
@@ -119,6 +120,18 @@ const LONG_COUNT = ${params.longSessionCount};
 const LONG_MESSAGES = ${params.longSessionMessages};
 const BASE_TIME_MS = ${params.baseTimeMs};
 
+function buildFailureFor(index, updatedAt) {
+  if (index < LONG_COUNT || index >= LONG_COUNT + FAILED_COUNT) return undefined;
+  return {
+    kind: 'quota_exhausted',
+    code: 'QUOTA_EXHAUSTED',
+    detail: 'Upstream model quota exhausted on previous turn',
+    retryable: false,
+    observedAt: updatedAt,
+    agent: 'codex',
+  };
+}
+
 function buildSessions(cwd) {
   const list = new Array(SESSION_COUNT);
   for (let i = 0; i < SESSION_COUNT; i++) {
@@ -126,7 +139,9 @@ function buildSessions(cwd) {
     const updatedAt = new Date(BASE_TIME_MS - i * 60_000).toISOString();
     const isFailed = i >= LONG_COUNT && i < LONG_COUNT + FAILED_COUNT;
     const isLong = i < LONG_COUNT;
-    const session = {
+    // Mirror real native adapters: list() reports idle summary WITHOUT lastFailure;
+    // lastFailure is only hydrated on detail read().
+    list[i] = {
       nativeId,
       title: isLong
         ? 'Heavy Scale Long Conversation #' + (i + 1)
@@ -136,20 +151,7 @@ function buildSessions(cwd) {
       cwd,
       updatedAt,
       activity: { state: 'idle' },
-      ...(isFailed
-        ? {
-            lastFailure: {
-              kind: 'quota_exhausted',
-              code: 'QUOTA_EXHAUSTED',
-              detail: 'Upstream model quota exhausted on previous turn',
-              retryable: false,
-              observedAt: updatedAt,
-              agent: 'codex',
-            },
-          }
-        : {}),
     };
-    list[i] = session;
   }
   return list;
 }
@@ -188,10 +190,18 @@ export default {
       indexById.set(sessions[i].nativeId, i);
     }
     const extraMessages = new Map();
+    const notifiedOnce = new Set();
+    let observerListener;
     return {
       source: cwd,
       adapter: {
         agent: 'codex',
+        async observe(cb) {
+          observerListener = cb;
+          return () => {
+            observerListener = undefined;
+          };
+        },
         async list() {
           return sessions;
         },
@@ -214,11 +224,16 @@ export default {
           const idx = indexById.get(id) ?? 0;
           const base = buildMessagesFor(id, idx);
           const extra = extraMessages.get(id) ?? [];
+          const failure = buildFailureFor(idx, found.updatedAt);
+          if (failure && !notifiedOnce.has(id)) {
+            notifiedOnce.add(id);
+            observerListener?.({ nativeId: id, scope: 'messages' });
+          }
           return {
-            session: found,
+            session: failure ? { ...found, lastFailure: failure } : found,
             access: { mode: 'reply' },
             messages: base.concat(extra),
-            ...(found.lastFailure ? { lastFailure: found.lastFailure } : {}),
+            ...(failure ? { lastFailure: failure } : {}),
           };
         },
         async send(id, text) {
@@ -410,7 +425,7 @@ export async function seedHeavyScaleWorkspace(options: ScaleSeedOptions): Promis
     mkdir(projectDir, { recursive: true }),
   ]);
 
-  const baseTimeMs = Date.UTC(2026, 11, 25, 12, 0, 0);
+  const baseTimeMs = Date.now() - 60_000;
   const runtimeFile = join(options.workDir, 'scale-runtime.mjs');
   const runtimeConfig = join(options.workDir, 'runtimes.json');
 
@@ -458,6 +473,10 @@ export async function seedHeavyScaleWorkspace(options: ScaleSeedOptions): Promis
   const targetLongSessionNativeId = 'scale-ses-0000';
   const targetLongSessionPublicId = sessionPublicIds[0]!;
   const sampleFailedSessionNativeId = `scale-ses-${String(longSessionCount).padStart(4, '0')}`;
+  const failedSessionPublicIds = sessionPublicIds.slice(
+    longSessionCount,
+    longSessionCount + failedSessionCount,
+  );
 
   return {
     workDir: options.workDir,
@@ -469,6 +488,7 @@ export async function seedHeavyScaleWorkspace(options: ScaleSeedOptions): Promis
     targetLongSessionNativeId,
     targetLongSessionPublicId,
     sampleFailedSessionNativeId,
+    failedSessionPublicIds,
     matterIds,
     drafts,
     stats: {

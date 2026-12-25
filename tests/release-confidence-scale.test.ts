@@ -15,6 +15,8 @@ import {
 import { seedHeavyScaleWorkspace } from '../scripts/release-confidence/scale-seeder.ts';
 import {
   isPidAlive,
+  primeFailedSessionDetails,
+  probeWorldSnapshotWithReadCursor,
   sampleSteadyState,
   spawnIsolatedPierServe,
   waitForCondition,
@@ -22,12 +24,13 @@ import {
 
 const repoRoot = resolve(import.meta.dirname, '..');
 
-test('evaluateSloReport reliably catches every strict SLO violation and passes healthy metrics', () => {
+test('evaluateSloReport reliably catches strict SLO violations, world cursor degradation, and baseline 5xx', () => {
   const healthy: SloMetrics = {
     idleCpuPercent: 2.1,
     idleRcharMbPerSec: 0.15,
     rssMb: 180,
     spuriousEventsDelta: 0,
+    coreApi5xxCount: 0,
     sessionsColdP95Ms: 42,
     sessionsHotP95Ms: 18,
     mattersWorkspaceInitialP95Ms: 28,
@@ -38,6 +41,8 @@ test('evaluateSloReport reliably catches every strict SLO violation and passes h
     worldSnapshotStatus: 200,
     worldSnapshotError: null,
     worldSnapshotMs: 12,
+    worldReadCursorHit: true,
+    worldReadCursorDegraded: false,
     typingSetItemCalls: 2,
     typingKeyCalls: 0,
     typingKeystrokeP95Ms: 9.4,
@@ -47,6 +52,21 @@ test('evaluateSloReport reliably catches every strict SLO violation and passes h
   const passResult = evaluateSloReport(healthy, STRICT_SLO_THRESHOLDS);
   assert.equal(passResult.passed, true);
   assert.deepEqual(passResult.violations, []);
+
+  // Baseline mode must still fail-closed on HTTP 5xx from core APIs or world snapshot.
+  const baseline5xx = evaluateSloReport(
+    { ...healthy, coreApi5xxCount: 1 },
+    BASELINE_SANITY_THRESHOLDS,
+  );
+  assert.equal(baseline5xx.passed, false);
+  assert.ok(baseline5xx.violations.some((v) => v.metric === 'coreApi5xxCount'));
+
+  const baselineWorld500 = evaluateSloReport(
+    { ...healthy, worldSnapshotStatus: 500 },
+    BASELINE_SANITY_THRESHOLDS,
+  );
+  assert.equal(baselineWorld500.passed, false);
+  assert.ok(baselineWorld500.violations.some((v) => v.metric === 'worldSnapshotStatus'));
 
   const failingCases: Array<{
     name: string;
@@ -103,6 +123,16 @@ test('evaluateSloReport reliably catches every strict SLO violation and passes h
       patch: { worldSnapshotStatus: 500, worldSnapshotError: 'cursor > 500 failed' },
       expectedMetric: 'worldSnapshotStatus',
     },
+    {
+      name: 'world silent >500 read-cursor degradation (cursor miss)',
+      patch: { worldReadCursorHit: false },
+      expectedMetric: 'worldReadCursorHit',
+    },
+    {
+      name: 'world silent >500 read-cursor degradation (stderr degraded log)',
+      patch: { worldReadCursorDegraded: true },
+      expectedMetric: 'worldReadCursorDegraded',
+    },
   ];
 
   for (const tc of failingCases) {
@@ -152,6 +182,7 @@ test(
     });
 
     const authHeaders = { authorization: `Bearer ${daemon.token}` };
+    let coreApi5xxCount = 0;
 
     // Wait until catalog has loaded all 2,000 synthetic sessions.
     let discoveredCount = 0;
@@ -161,6 +192,7 @@ test(
         const t0 = performance.now();
         const res = await fetch(`${daemon.baseUrl}/api/sessions`, { headers: authHeaders });
         const dt = performance.now() - t0;
+        if (res.status >= 500) coreApi5xxCount += 1;
         if (!res.ok) return false;
         const body = (await res.json()) as { sessions?: unknown[] };
         discoveredCount = body.sessions?.length ?? 0;
@@ -175,14 +207,26 @@ test(
       250,
     );
 
-    // 1. Steady-state idle telemetry window (4s after catalog load).
-    const steady = await sampleSteadyState(daemon.pid, seed.stateDir, 4_000);
+    // Prime detail observations for the 50 failed sessions (list() omits lastFailure, read() returns it)
+    // so local_catalog stores initial lastFailure before the steady-state Observer cycles run.
+    const primed = await primeFailedSessionDetails(
+      daemon.baseUrl,
+      daemon.token,
+      seed.failedSessionPublicIds,
+      10,
+    );
+    coreApi5xxCount += primed.error5xx;
+    assert.equal(primed.primed, 50, 'All 50 failed sessions must be primed via detail read');
+
+    // 1. Steady-state idle telemetry window (9s covers >= 2 full 4,000ms Observer cycles).
+    const steady = await sampleSteadyState(daemon.pid, seed.stateDir, 9_000);
 
     // 2. Core API latency & payload probes.
     const hotSessionsDurations: number[] = [];
     for (let i = 0; i < 8; i++) {
       const t0 = performance.now();
       const res = await fetch(`${daemon.baseUrl}/api/sessions`, { headers: authHeaders });
+      if (res.status >= 500) coreApi5xxCount += 1;
       assert.equal(res.status, 200);
       await res.arrayBuffer();
       hotSessionsDurations.push(performance.now() - t0);
@@ -194,6 +238,7 @@ test(
     for (let i = 0; i < 3; i++) {
       const t0 = performance.now();
       const res = await fetch(`${daemon.baseUrl}/api/matters/workspace`, { headers: authHeaders });
+      if (res.status >= 500) coreApi5xxCount += 1;
       assert.equal(res.status, 200);
       const buf = await res.arrayBuffer();
       mattersInitialDurations.push(performance.now() - t0);
@@ -211,6 +256,7 @@ test(
           ...(workspaceEtag ? { 'if-none-match': workspaceEtag } : {}),
         },
       });
+      if (res.status >= 500) coreApi5xxCount += 1;
       if (res.status === 304) {
         mattersWorkspace304Hit = true;
       } else {
@@ -220,23 +266,14 @@ test(
       mattersRevalidateDurations.push(performance.now() - t0);
     }
 
-    const worldStart = performance.now();
-    const worldRes = await fetch(`${daemon.baseUrl}/api/plugins/world/snapshot`, {
-      headers: authHeaders,
-    });
-    const worldMs = Number((performance.now() - worldStart).toFixed(2));
-    let worldSnapshotError: string | null = null;
-    const worldText = await worldRes.text();
-    if (!worldRes.ok) {
-      worldSnapshotError = worldText.slice(0, 240);
-    } else {
-      try {
-        const parsed = JSON.parse(worldText) as { error?: string; message?: string };
-        if (parsed.error) worldSnapshotError = String(parsed.error);
-      } catch (err) {
-        worldSnapshotError = `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`;
-      }
-    }
+    // Seed a real read cursor on the lead session, then verify World snapshot honors it.
+    const worldProbe = await probeWorldSnapshotWithReadCursor(
+      daemon.baseUrl,
+      daemon.token,
+      seed.targetLongSessionPublicId,
+      () => daemon.stderr() + daemon.stdout(),
+    );
+    if (worldProbe.had5xx) coreApi5xxCount += 1;
 
     // 3. Playwright typing responsiveness benchmark with 50x10KB pre-seeded drafts.
     const browser = await chromium.launch({
@@ -333,6 +370,7 @@ test(
       idleRcharMbPerSec: steady.idleRcharMbPerSec,
       rssMb: steady.rssMb,
       spuriousEventsDelta: steady.spuriousEventsDelta,
+      coreApi5xxCount,
       sessionsColdP95Ms: computePercentile(coldSessionsDurations, 95),
       sessionsHotP95Ms: computePercentile(hotSessionsDurations, 95),
       mattersWorkspaceInitialP95Ms: computePercentile(mattersInitialDurations, 95),
@@ -340,9 +378,11 @@ test(
       mattersWorkspaceBytes,
       mattersWorkspaceEtagSupported: Boolean(workspaceEtag),
       mattersWorkspace304Hit,
-      worldSnapshotStatus: worldRes.status,
-      worldSnapshotError,
-      worldSnapshotMs: worldMs,
+      worldSnapshotStatus: worldProbe.status,
+      worldSnapshotError: worldProbe.error,
+      worldSnapshotMs: worldProbe.ms,
+      worldReadCursorHit: worldProbe.readCursorHit,
+      worldReadCursorDegraded: worldProbe.readCursorDegraded,
       typingSetItemCalls: typingStats.setItem,
       typingKeyCalls: typingStats.key,
       typingKeystrokeP95Ms: computePercentile(keystrokeLatencies, 95),

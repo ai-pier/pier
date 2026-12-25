@@ -2,8 +2,8 @@
 // Release Confidence Layer 3: Shadow Canary pre-release health check.
 // Safely snapshots a read-only source state directory (or synthesizes heavy scale state)
 // into a fresh mkdtemp workspace, boots an isolated `pier serve` on an ephemeral port,
-// collects steady-state CPU/RSS/IO/API telemetry, cleans up all processes/files, and
-// prints a one-page Markdown + JSON health report.
+// collects steady-state CPU/RSS/IO/API telemetry, cleans up all processes/files (including
+// on SIGINT/SIGTERM), and prints a one-page Markdown + JSON health report.
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,14 +11,18 @@ import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import {
+  BASELINE_SANITY_THRESHOLDS,
   STRICT_SLO_THRESHOLDS,
   computePercentile,
+  evaluateSloReport,
   formatCanaryHealthMarkdown,
 } from './release-confidence/slo.ts';
 import {
   buildAllOfficialPluginManifest,
   findFreePort,
   isPidAlive,
+  primeFailedSessionDetails,
+  probeWorldSnapshotWithReadCursor,
   sampleSteadyState,
   spawnIsolatedPierServe,
 } from './release-confidence/process-harness.ts';
@@ -189,12 +193,37 @@ async function runCanary() {
   const workDir = await mkdtemp(join(tmpdir(), 'pier-shadow-canary-'));
   let daemon;
   let daemonPid = 0;
+  let cleanupPromise;
+
+  const cleanupResources = async () => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      const activeDaemon = daemon;
+      daemon = undefined;
+      if (activeDaemon) {
+        await activeDaemon.stopGracefully(5_000).catch(() => undefined);
+      }
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    })();
+    return cleanupPromise;
+  };
+
+  const onSignal = (signal) => {
+    const code = signal === 'SIGINT' ? 130 : 143;
+    void cleanupResources().finally(() => {
+      process.exit(code);
+    });
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
 
   try {
     let stateDir = join(workDir, 'state');
     let homeDir = join(workDir, 'home');
     let projectDir = join(workDir, 'project');
     let runtimeConfig;
+    let failedSessionPublicIds = [];
+    let targetWorldSessionId;
 
     if (opts.synthetic) {
       const seed = await seedHeavyScaleWorkspace({
@@ -206,6 +235,8 @@ async function runCanary() {
       homeDir = seed.homeDir;
       projectDir = seed.projectDir;
       runtimeConfig = seed.runtimeConfig;
+      failedSessionPublicIds = seed.failedSessionPublicIds;
+      targetWorldSessionId = seed.targetLongSessionPublicId;
     } else {
       await Promise.all([
         mkdir(homeDir, { recursive: true }),
@@ -226,15 +257,36 @@ async function runCanary() {
     });
     daemonPid = daemon.pid;
     const startupMs = daemon.startupMs;
-
     const authHeaders = { authorization: `Bearer ${daemon.token}` };
+    let coreApi5xxCount = 0;
 
     // Cold sessions read
     const coldStart = performance.now();
     const coldRes = await fetch(`${daemon.baseUrl}/api/sessions`, { headers: authHeaders });
+    if (coldRes.status >= 500) coreApi5xxCount += 1;
     const coldBody = coldRes.ok ? await coldRes.json() : { sessions: [] };
     const coldMs = Number((performance.now() - coldStart).toFixed(2));
-    const sessionCount = Array.isArray(coldBody.sessions) ? coldBody.sessions.length : 0;
+    const sessionsList = Array.isArray(coldBody.sessions) ? coldBody.sessions : [];
+    const sessionCount = sessionsList.length;
+    if (
+      !targetWorldSessionId &&
+      sessionsList.length > 0 &&
+      typeof sessionsList[0]?.id === 'string'
+    ) {
+      targetWorldSessionId = sessionsList[0].id;
+    }
+
+    // Prime failed session detail reads so local_catalog records initial lastFailure
+    // before the steady-state Observer cycles run.
+    if (failedSessionPublicIds.length > 0) {
+      const primed = await primeFailedSessionDetails(
+        daemon.baseUrl,
+        daemon.token,
+        failedSessionPublicIds,
+        10,
+      );
+      coreApi5xxCount += primed.error5xx;
+    }
 
     // Steady-state sampling window
     const steady = await sampleSteadyState(daemon.pid, stateDir, opts.durationSec * 1000);
@@ -244,6 +296,7 @@ async function runCanary() {
     for (let i = 0; i < 6; i++) {
       const t0 = performance.now();
       const res = await fetch(`${daemon.baseUrl}/api/sessions`, { headers: authHeaders });
+      if (res.status >= 500) coreApi5xxCount += 1;
       await res.arrayBuffer();
       hotDurations.push(performance.now() - t0);
     }
@@ -255,6 +308,7 @@ async function runCanary() {
     for (let i = 0; i < 2; i++) {
       const t0 = performance.now();
       const res = await fetch(`${daemon.baseUrl}/api/matters/workspace`, { headers: authHeaders });
+      if (res.status >= 500) coreApi5xxCount += 1;
       const buf = await res.arrayBuffer();
       mattersInitDurations.push(performance.now() - t0);
       mattersWorkspaceBytes = buf.byteLength;
@@ -271,29 +325,20 @@ async function runCanary() {
           ...(workspaceEtag ? { 'if-none-match': workspaceEtag } : {}),
         },
       });
+      if (res.status >= 500) coreApi5xxCount += 1;
       if (res.status === 304) mattersWorkspace304Hit = true;
       await res.arrayBuffer();
       mattersRevalDurations.push(performance.now() - t0);
     }
 
-    // World snapshot probe
-    const worldStart = performance.now();
-    const worldRes = await fetch(`${daemon.baseUrl}/api/plugins/world/snapshot`, {
-      headers: authHeaders,
-    });
-    const worldMs = Number((performance.now() - worldStart).toFixed(2));
-    const worldBody = await worldRes.text();
-    let worldError = null;
-    if (!worldRes.ok) {
-      worldError = `HTTP ${worldRes.status}`;
-    } else {
-      try {
-        const parsed = JSON.parse(worldBody);
-        if (parsed?.error) worldError = String(parsed.error);
-      } catch (err) {
-        worldError = err instanceof Error ? err.message : String(err);
-      }
-    }
+    // World snapshot + read-cursor hit probe
+    const worldProbe = await probeWorldSnapshotWithReadCursor(
+      daemon.baseUrl,
+      daemon.token,
+      targetWorldSessionId,
+      () => daemon.stderr() + daemon.stdout(),
+    );
+    if (worldProbe.had5xx) coreApi5xxCount += 1;
 
     const screenshots = opts.screenshotsDir
       ? await captureScreenshots(daemon.baseUrl, daemon.token, resolve(opts.screenshotsDir))
@@ -303,58 +348,47 @@ async function runCanary() {
     const stopRes = await daemon.stopGracefully(10_000);
     daemon = undefined;
 
-    const violations = [];
+    const hotP95 = computePercentile(hotDurations, 95);
+    const mattersInitP95 = computePercentile(mattersInitDurations, 95);
+    const mattersRevalP95 = computePercentile(mattersRevalDurations, 95);
+
+    // Reuse slo.ts evaluation for both baseline fail-closed 5xx checks and strict SLO checks.
+    const sloEvaluation = evaluateSloReport(
+      {
+        idleCpuPercent: steady.idleCpuPercent,
+        idleRcharMbPerSec: steady.idleRcharMbPerSec,
+        rssMb: steady.rssMb,
+        spuriousEventsDelta: steady.spuriousEventsDelta,
+        coreApi5xxCount,
+        sessionsColdP95Ms: coldMs,
+        sessionsHotP95Ms: hotP95,
+        mattersWorkspaceInitialP95Ms: mattersInitP95,
+        mattersWorkspaceRevalidateP95Ms: mattersRevalP95,
+        mattersWorkspaceBytes,
+        mattersWorkspaceEtagSupported: Boolean(workspaceEtag),
+        mattersWorkspace304Hit,
+        worldSnapshotStatus: worldProbe.status,
+        worldSnapshotError: worldProbe.error,
+        worldSnapshotMs: worldProbe.ms,
+        worldReadCursorHit: worldProbe.readCursorHit,
+        worldReadCursorDegraded: worldProbe.readCursorDegraded,
+        typingSetItemCalls: 0,
+        typingKeyCalls: 0,
+        typingKeystrokeP95Ms: 0,
+        typingDroppedChars: 0,
+      },
+      opts.strictSlo ? STRICT_SLO_THRESHOLDS : BASELINE_SANITY_THRESHOLDS,
+    );
+
+    const violations = sloEvaluation.violations.map((v) => v.message);
     if (coldRes.status !== 200) {
       violations.push(`GET /api/sessions cold probe returned HTTP ${coldRes.status}`);
     }
     if (daemonPid > 0 && isPidAlive(daemonPid)) {
       violations.push(`Shadow daemon PID ${daemonPid} remained alive after shutdown`);
     }
-
-    const hotP95 = computePercentile(hotDurations, 95);
-    const mattersInitP95 = computePercentile(mattersInitDurations, 95);
-    const mattersRevalP95 = computePercentile(mattersRevalDurations, 95);
-
-    if (opts.strictSlo) {
-      if (steady.spuriousEventsDelta > STRICT_SLO_THRESHOLDS.maxSpuriousEvents) {
-        violations.push(
-          `Spurious steady-state events delta ${steady.spuriousEventsDelta} > ${STRICT_SLO_THRESHOLDS.maxSpuriousEvents}`,
-        );
-      }
-      if (steady.idleCpuPercent > STRICT_SLO_THRESHOLDS.maxIdleCpuPercent) {
-        violations.push(
-          `Idle CPU ${steady.idleCpuPercent}% > ${STRICT_SLO_THRESHOLDS.maxIdleCpuPercent}%`,
-        );
-      }
-      if (
-        steady.idleRcharMbPerSec !== null &&
-        steady.idleRcharMbPerSec > STRICT_SLO_THRESHOLDS.maxIdleRcharMbPerSec
-      ) {
-        violations.push(
-          `Idle rchar ${steady.idleRcharMbPerSec} MB/s > ${STRICT_SLO_THRESHOLDS.maxIdleRcharMbPerSec} MB/s`,
-        );
-      }
-      if (hotP95 > STRICT_SLO_THRESHOLDS.maxSessionsHotP95Ms) {
-        violations.push(
-          `GET /api/sessions hot P95 ${hotP95}ms > ${STRICT_SLO_THRESHOLDS.maxSessionsHotP95Ms}ms`,
-        );
-      }
-      if (!mattersWorkspace304Hit) {
-        violations.push('GET /api/matters/workspace did not return HTTP 304 on ETag revalidation');
-      }
-      if (mattersRevalP95 > STRICT_SLO_THRESHOLDS.maxMattersRevalidateP95Ms) {
-        violations.push(
-          `GET /api/matters/workspace revalidate P95 ${mattersRevalP95}ms > ${STRICT_SLO_THRESHOLDS.maxMattersRevalidateP95Ms}ms`,
-        );
-      }
-      if (worldRes.status !== 200 || worldError) {
-        violations.push(
-          `GET /api/plugins/world/snapshot failed (status=${worldRes.status}, error=${worldError ?? 'none'})`,
-        );
-      }
-      if (stderrErrors > 0) {
-        violations.push(`Daemon stderr recorded ${stderrErrors} error line(s)`);
-      }
+    if (opts.strictSlo && stderrErrors > 0) {
+      violations.push(`Daemon stderr recorded ${stderrErrors} error line(s)`);
     }
 
     const report = {
@@ -374,6 +408,7 @@ async function runCanary() {
         spuriousEventsDelta: steady.spuriousEventsDelta,
       },
       api: {
+        coreApi5xxCount,
         sessionsColdP95Ms: coldMs,
         sessionsHotP95Ms: hotP95,
         sessionCount,
@@ -381,9 +416,11 @@ async function runCanary() {
         mattersWorkspaceRevalidateP95Ms: mattersRevalP95,
         mattersWorkspaceBytes,
         mattersWorkspace304Hit,
-        worldSnapshotStatus: worldRes.status,
-        worldSnapshotMs: worldMs,
-        worldSnapshotError: worldError,
+        worldSnapshotStatus: worldProbe.status,
+        worldSnapshotMs: worldProbe.ms,
+        worldSnapshotError: worldProbe.error,
+        worldReadCursorHit: worldProbe.readCursorHit,
+        worldReadCursorDegraded: worldProbe.readCursorDegraded,
       },
       screenshots,
       violations,
@@ -391,10 +428,9 @@ async function runCanary() {
 
     return { report, opts };
   } finally {
-    if (daemon) {
-      await daemon.stopGracefully(5_000).catch(() => undefined);
-    }
-    await rm(workDir, { recursive: true, force: true });
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    await cleanupResources();
   }
 }
 
