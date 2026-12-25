@@ -563,15 +563,17 @@ export class EventStore {
     }
     return map;
   }
-  completedTurnsSince(sinceIso: string): Array<{ session: string; at: string }> {
+  completedTurnsSince(sinceIso: string, maxRows = 50_000): Array<{ session: string; at: string }> {
+    const limit = Math.max(1, Math.min(50_000, Math.trunc(maxRows)));
     const rows = this.db
       .prepare(
         `SELECT session, at
          FROM events
          WHERE json_extract(payload, '$.type') = 'turn.completed' AND session != '' AND at >= ?
-         ORDER BY at ASC`,
+         ORDER BY id DESC
+         LIMIT ?`,
       )
-      .all(sinceIso) as Array<{ session?: string; at?: string }>;
+      .all(sinceIso, limit) as Array<{ session?: string; at?: string }>;
     const result: Array<{ session: string; at: string }> = [];
     for (const row of rows) {
       if (row.session && row.at) result.push({ session: String(row.session), at: String(row.at) });

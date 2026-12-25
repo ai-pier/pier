@@ -554,13 +554,18 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     return map;
   }
 
-  async completedTurnsSince(sinceIso: string): Promise<Array<{ session: string; at: string }>> {
+  async completedTurnsSince(
+    sinceIso: string,
+    maxRows = 50_000,
+  ): Promise<Array<{ session: string; at: string }>> {
+    const limit = Math.max(1, Math.min(50_000, Math.trunc(maxRows)));
     const res = await this.runner.query<{ session: string; at: string }>(
       `SELECT session, at
        FROM ${this.tables.events}
        WHERE payload->>'type' = 'turn.completed' AND session != '' AND at >= $1
-       ORDER BY at ASC`,
-      [sinceIso],
+       ORDER BY id DESC
+       LIMIT $2`,
+      [sinceIso, limit],
     );
     return res.rows.filter((row) => Boolean(row.session && row.at));
   }

@@ -614,7 +614,7 @@ export function register(host: PierWebPluginHost) {
 
 ```bash
 npm install && npm run build
-pier plugin add ./ --local
+pier plugin add ./
 pier connect --restart
 ```
 

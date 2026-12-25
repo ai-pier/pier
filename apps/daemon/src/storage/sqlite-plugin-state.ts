@@ -105,7 +105,9 @@ export class SqlitePluginStateStore implements PluginStateStore {
         revision: nextRevision,
       };
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
       throw error;
     }
   }

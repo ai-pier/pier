@@ -615,7 +615,7 @@ Local build and install commands:
 
 ```bash
 npm install && npm run build
-pier plugin add ./ --local
+pier plugin add ./
 pier connect --restart
 ```
 
