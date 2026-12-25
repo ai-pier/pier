@@ -20,12 +20,15 @@ class WorldSoundSynth {
       if (!AudioCtor) return null;
       try {
         this.ctx = new AudioCtor();
-      } catch {
+      } catch (err) {
+        console.debug('[pier-world] Web AudioContext initialization skipped', err);
         return null;
       }
     }
     if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => undefined);
+      void this.ctx.resume().catch((err) => {
+        console.debug('[pier-world] Web AudioContext resume deferred', err);
+      });
     }
     return this.ctx;
   }

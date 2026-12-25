@@ -1,8 +1,33 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { WorldDeliveryDigestItem, WorldSessionReadRecord } from './model.ts';
+import type {
+  WorldBuildingGrowthRecord,
+  WorldBuildingLayout,
+  WorldDeliveryDigestItem,
+  WorldSessionReadRecord,
+} from './model.ts';
 
+export const WORLD_MAX_LAYOUTS_PER_OWNER = 256;
+export const WORLD_MAX_BUILDING_GROWTH_PER_OWNER = 256;
+export const WORLD_MAX_SESSION_READS_PER_OWNER = 1024;
 const MAX_DELIVERIES_PER_OWNER = 24;
+
+interface LayoutRow {
+  group_key: string;
+  grid_x: number;
+  grid_y: number;
+  updated_at: string;
+}
+
+interface BuildingGrowthRow {
+  group_key: string;
+  first_seen_at: string;
+  growth_xp: number;
+  completed_turns: number;
+  resolved_approvals: number;
+  max_level: number;
+  updated_at: string;
+}
 
 interface SessionReadRow {
   session_id: string;
@@ -31,6 +56,132 @@ export interface AppendDeliveryInput {
   kind: 'turn_completed' | 'approval_resolved';
   summary: string;
   at?: string;
+}
+
+export function listLayoutsSql(db: DatabaseSync, owner: string): WorldBuildingLayout[] {
+  const rows = db
+    .prepare('SELECT group_key, grid_x, grid_y, updated_at FROM world_layouts WHERE owner_id = ?')
+    .all(owner) as unknown as LayoutRow[];
+  return rows.map((row) => ({
+    groupKey: row.group_key,
+    gridX: row.grid_x,
+    gridY: row.grid_y,
+    updatedAt: row.updated_at,
+  }));
+}
+
+export function setLayoutSql(
+  db: DatabaseSync,
+  owner: string,
+  groupKey: string,
+  gridX: number,
+  gridY: number,
+  nowIso: string,
+): WorldBuildingLayout {
+  db.prepare(
+    `INSERT INTO world_layouts (owner_id, group_key, grid_x, grid_y, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(owner_id, group_key) DO UPDATE SET
+       grid_x = excluded.grid_x,
+       grid_y = excluded.grid_y,
+       updated_at = excluded.updated_at`,
+  ).run(owner, groupKey, gridX, gridY, nowIso);
+  db.prepare(
+    `DELETE FROM world_layouts
+     WHERE owner_id = ?
+       AND rowid NOT IN (
+         SELECT rowid FROM world_layouts
+         WHERE owner_id = ?
+         ORDER BY updated_at DESC, rowid DESC
+         LIMIT ?
+       )`,
+  ).run(owner, owner, WORLD_MAX_LAYOUTS_PER_OWNER);
+  return { groupKey, gridX, gridY, updatedAt: nowIso };
+}
+
+export function resetLayoutsSql(db: DatabaseSync, owner: string): void {
+  db.prepare('DELETE FROM world_layouts WHERE owner_id = ?').run(owner);
+}
+
+export function listBuildingGrowthSql(
+  db: DatabaseSync,
+  owner: string,
+): WorldBuildingGrowthRecord[] {
+  const rows = db
+    .prepare(
+      `SELECT group_key, first_seen_at, growth_xp, completed_turns,
+              resolved_approvals, max_level, updated_at
+       FROM world_building_growth
+       WHERE owner_id = ?`,
+    )
+    .all(owner) as unknown as BuildingGrowthRow[];
+  return rows.map((row) => ({
+    groupKey: row.group_key,
+    firstSeenAt: row.first_seen_at,
+    growthXp: row.growth_xp,
+    completedTurns: row.completed_turns,
+    resolvedApprovals: row.resolved_approvals,
+    maxLevel: Math.max(1, Math.min(4, row.max_level)) as 1 | 2 | 3 | 4,
+    updatedAt: row.updated_at,
+  }));
+}
+
+export function recordBuildingGrowthSql(
+  db: DatabaseSync,
+  input: {
+    owner: string;
+    groupKey: string;
+    xpDelta: number;
+    turnsDelta: number;
+    approvalsDelta: number;
+    level: 1 | 2 | 3 | 4;
+    nowIso: string;
+  },
+): void {
+  db.prepare(
+    `INSERT INTO world_building_growth (
+      owner_id, group_key, first_seen_at, growth_xp,
+      completed_turns, resolved_approvals, max_level, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(owner_id, group_key) DO UPDATE SET
+      growth_xp = growth_xp + excluded.growth_xp,
+      completed_turns = completed_turns + excluded.completed_turns,
+      resolved_approvals = resolved_approvals + excluded.resolved_approvals,
+      max_level = MAX(max_level, excluded.max_level),
+      updated_at = excluded.updated_at`,
+  ).run(
+    input.owner,
+    input.groupKey,
+    input.nowIso,
+    input.xpDelta,
+    input.turnsDelta,
+    input.approvalsDelta,
+    input.level,
+    input.nowIso,
+  );
+  db.prepare(
+    `DELETE FROM world_building_growth
+     WHERE owner_id = ?
+       AND rowid NOT IN (
+         SELECT rowid FROM world_building_growth
+         WHERE owner_id = ?
+         ORDER BY updated_at DESC, rowid DESC
+         LIMIT ?
+       )`,
+  ).run(input.owner, input.owner, WORLD_MAX_BUILDING_GROWTH_PER_OWNER);
+}
+
+function pruneSessionReadsSql(db: DatabaseSync, owner: string): void {
+  db.prepare(
+    `DELETE FROM world_session_reads
+     WHERE owner_id = ?
+       AND rowid NOT IN (
+         SELECT rowid FROM world_session_reads
+         WHERE owner_id = ?
+         ORDER BY updated_at DESC, rowid DESC
+         LIMIT ?
+       )`,
+  ).run(owner, owner, WORLD_MAX_SESSION_READS_PER_OWNER);
 }
 
 export function listSessionReadsSql(db: DatabaseSync, owner: string): WorldSessionReadRecord[] {
@@ -62,6 +213,7 @@ export function markSessionCompletedSql(
        last_completed_at = excluded.last_completed_at,
        updated_at = excluded.updated_at`,
   ).run(owner, sessionId, nowIso, nowIso);
+  pruneSessionReadsSql(db, owner);
 }
 
 export function markSessionsReadSql(
@@ -70,6 +222,7 @@ export function markSessionsReadSql(
   sessionIds: readonly string[],
   nowIso: string,
 ): void {
+  if (sessionIds.length === 0) return;
   const stmt = db.prepare(
     `INSERT INTO world_session_reads (owner_id, session_id, last_completed_at, last_read_at, updated_at)
      VALUES (?, ?, NULL, ?, ?)
@@ -80,6 +233,7 @@ export function markSessionsReadSql(
   for (const sid of sessionIds) {
     stmt.run(owner, sid, nowIso, nowIso);
   }
+  pruneSessionReadsSql(db, owner);
 }
 
 export function appendDeliverySql(

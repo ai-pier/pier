@@ -19,14 +19,28 @@ import {
   type WorldSkin,
 } from './model.ts';
 import {
+  WORLD_MAX_BUILDING_GROWTH_PER_OWNER,
+  WORLD_MAX_LAYOUTS_PER_OWNER,
+  WORLD_MAX_SESSION_READS_PER_OWNER,
   appendDeliverySql,
+  listBuildingGrowthSql,
   listDeliveriesSql,
+  listLayoutsSql,
   listSessionReadsSql,
   markSessionCompletedSql,
   markSessionsReadSql,
+  recordBuildingGrowthSql,
+  resetLayoutsSql,
+  setLayoutSql,
   type AppendDeliveryInput,
 } from './store-activity.ts';
 import { WORLD_SQLITE_SCHEMA } from './store-schema.ts';
+
+export {
+  WORLD_MAX_BUILDING_GROWTH_PER_OWNER,
+  WORLD_MAX_LAYOUTS_PER_OWNER,
+  WORLD_MAX_SESSION_READS_PER_OWNER,
+};
 
 interface ProfileRow {
   owner_id: string;
@@ -41,13 +55,6 @@ interface ProfileRow {
   sessions_created: number;
   streak_days: number;
   last_active_date: string | null;
-  updated_at: string;
-}
-
-interface LayoutRow {
-  group_key: string;
-  grid_x: number;
-  grid_y: number;
   updated_at: string;
 }
 
@@ -78,16 +85,6 @@ interface FeedRow {
   label_farm_zh: string;
   label_farm_en: string;
   at: string;
-}
-
-interface BuildingGrowthRow {
-  group_key: string;
-  first_seen_at: string;
-  growth_xp: number;
-  completed_turns: number;
-  resolved_approvals: number;
-  max_level: number;
-  updated_at: string;
 }
 
 export function resolveWorldDataDir(stateDir: string): string {
@@ -160,6 +157,7 @@ export class WorldStore {
     this.db = new DatabaseSync(worldDatabaseFile(stateDir));
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(WORLD_SQLITE_SCHEMA);
     // Safe forward migration for existing SQLite databases created before sound_enabled
     const cols = this.db.prepare('PRAGMA table_info(world_profile)').all() as Array<{
@@ -347,16 +345,7 @@ export class WorldStore {
   }
 
   listLayouts(ownerId?: string): WorldBuildingLayout[] {
-    const owner = normalizeOwnerId(ownerId);
-    const rows = this.db
-      .prepare('SELECT group_key, grid_x, grid_y, updated_at FROM world_layouts WHERE owner_id = ?')
-      .all(owner) as unknown as LayoutRow[];
-    return rows.map((row) => ({
-      groupKey: row.group_key,
-      gridX: row.grid_x,
-      gridY: row.grid_y,
-      updatedAt: row.updated_at,
-    }));
+    return listLayoutsSql(this.db, normalizeOwnerId(ownerId));
   }
 
   setLayout(
@@ -364,25 +353,20 @@ export class WorldStore {
     groupKey: string,
     gridX: number,
     gridY: number,
+    nowIso?: string,
   ): WorldBuildingLayout {
-    const owner = normalizeOwnerId(ownerId);
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO world_layouts (owner_id, group_key, grid_x, grid_y, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(owner_id, group_key) DO UPDATE SET
-           grid_x = excluded.grid_x,
-           grid_y = excluded.grid_y,
-           updated_at = excluded.updated_at`,
-      )
-      .run(owner, groupKey, gridX, gridY, now);
-    return { groupKey, gridX, gridY, updatedAt: now };
+    return setLayoutSql(
+      this.db,
+      normalizeOwnerId(ownerId),
+      groupKey,
+      gridX,
+      gridY,
+      nowIso ?? new Date().toISOString(),
+    );
   }
 
   resetLayouts(ownerId?: string): void {
-    const owner = normalizeOwnerId(ownerId);
-    this.db.prepare('DELETE FROM world_layouts WHERE owner_id = ?').run(owner);
+    resetLayoutsSql(this.db, normalizeOwnerId(ownerId));
   }
 
   unlockAchievement(ownerId: string | undefined, achievementId: string, nowIso?: string): boolean {
@@ -498,24 +482,7 @@ export class WorldStore {
   }
 
   listBuildingGrowth(ownerId?: string): WorldBuildingGrowthRecord[] {
-    const owner = normalizeOwnerId(ownerId);
-    const rows = this.db
-      .prepare(
-        `SELECT group_key, first_seen_at, growth_xp, completed_turns,
-                resolved_approvals, max_level, updated_at
-         FROM world_building_growth
-         WHERE owner_id = ?`,
-      )
-      .all(owner) as unknown as BuildingGrowthRow[];
-    return rows.map((row) => ({
-      groupKey: row.group_key,
-      firstSeenAt: row.first_seen_at,
-      growthXp: row.growth_xp,
-      completedTurns: row.completed_turns,
-      resolvedApprovals: row.resolved_approvals,
-      maxLevel: Math.max(1, Math.min(4, row.max_level)) as 1 | 2 | 3 | 4,
-      updatedAt: row.updated_at,
-    }));
+    return listBuildingGrowthSql(this.db, normalizeOwnerId(ownerId));
   }
 
   recordBuildingGrowth(input: {
@@ -527,26 +494,15 @@ export class WorldStore {
     observedLevel?: 1 | 2 | 3 | 4;
     nowIso?: string;
   }): void {
-    const owner = normalizeOwnerId(input.ownerId);
-    const now = input.nowIso ?? new Date().toISOString();
-    const xpDelta = Math.max(0, Math.floor(input.xpDelta ?? 0));
-    const turnsDelta = Math.max(0, Math.floor(input.completedTurnsDelta ?? 0));
-    const approvalsDelta = Math.max(0, Math.floor(input.resolvedApprovalsDelta ?? 0));
-    const level = input.observedLevel ?? 1;
-    this.db
-      .prepare(
-        `INSERT INTO world_building_growth (
-          owner_id, group_key, first_seen_at, growth_xp,
-          completed_turns, resolved_approvals, max_level, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(owner_id, group_key) DO UPDATE SET
-          growth_xp = growth_xp + excluded.growth_xp,
-          completed_turns = completed_turns + excluded.completed_turns,
-          resolved_approvals = resolved_approvals + excluded.resolved_approvals,
-          max_level = MAX(max_level, excluded.max_level),
-          updated_at = excluded.updated_at`,
-      )
-      .run(owner, input.groupKey, now, xpDelta, turnsDelta, approvalsDelta, level, now);
+    recordBuildingGrowthSql(this.db, {
+      owner: normalizeOwnerId(input.ownerId),
+      groupKey: input.groupKey,
+      xpDelta: Math.max(0, Math.floor(input.xpDelta ?? 0)),
+      turnsDelta: Math.max(0, Math.floor(input.completedTurnsDelta ?? 0)),
+      approvalsDelta: Math.max(0, Math.floor(input.resolvedApprovalsDelta ?? 0)),
+      level: input.observedLevel ?? 1,
+      nowIso: input.nowIso ?? new Date().toISOString(),
+    });
   }
 
   listSessionReads(ownerId?: string): WorldSessionReadRecord[] {

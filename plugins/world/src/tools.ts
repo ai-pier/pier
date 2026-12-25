@@ -6,7 +6,7 @@ export const worldTools: readonly PluginAgentToolDefinition[] = [
     name: 'world_status',
     title: 'Pier World Status',
     description:
-      'Read-only summary of the gamified Pier World level, XP, selected skin (cyber/farm), active buildings, worker counts, and today stats.',
+      'Read-only summary of the gamified Pier World level, XP, selected skin (cyber/farm/raft), active buildings, worker counts, and today stats.',
     access: 'read',
     inputSchema: {
       type: 'object',

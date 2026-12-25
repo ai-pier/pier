@@ -55,6 +55,7 @@ export class WorldEngine {
     string,
     { groupKey: string; buildingTitle: string; workerTitle: string; focusText?: string }
   >();
+  private readonly sessionOwners = new Map<string, string>();
   private readonly snapshotCache = new Map<string, CachedSnapshot>();
   private revision = 1;
 
@@ -62,6 +63,35 @@ export class WorldEngine {
     this.store = store;
     this.host = host;
     this.cacheTtlMs = Math.max(200, Math.min(10_000, options.snapshotCacheMs ?? DEFAULT_CACHE_MS));
+  }
+
+  private rememberSessionOwner(sessionId: string, ownerId: string): void {
+    if (!sessionId || !ownerId || ownerId === 'default') return;
+    if (!this.sessionOwners.has(sessionId) && this.sessionOwners.size >= 4000) {
+      const oldest = this.sessionOwners.keys().next().value;
+      if (oldest) this.sessionOwners.delete(oldest);
+    }
+    this.sessionOwners.set(sessionId, ownerId);
+  }
+
+  /**
+   * Resolves the real principal owner for lifecycle hooks (`HumanSendLifecycleEvent` /
+   * `SessionCreatedInfo`) which do not carry `principalId` directly: checks observed
+   * session ownership (and fork lineage) first so non-admin user activity never leaks
+   * into the admin `'default'` bucket, falling back to `'default'` only for admin or
+   * unattributed single-user sessions.
+   */
+  private resolveLifecycleOwner(
+    sessionId: string,
+    sourceSessionId?: string,
+  ): { ownerId: string; principalId: string | undefined } {
+    const known =
+      this.sessionOwners.get(sessionId) ??
+      (sourceSessionId ? this.sessionOwners.get(sourceSessionId) : undefined);
+    if (known && known !== 'default') {
+      return { ownerId: known, principalId: known };
+    }
+    return { ownerId: 'default', principalId: undefined };
   }
 
   private bumpRevision(ownerId?: string): void {
@@ -117,6 +147,9 @@ export class WorldEngine {
 
   handleEvent(event: PierEvent): void {
     const ownerId = ownerFromEvent(event);
+    if (ownerId !== 'default' && event.sessionId) {
+      this.rememberSessionOwner(event.sessionId, ownerId);
+    }
     const beforeLevel = computeLevelInfo(this.store.getProfile(ownerId).xp).level;
 
     if (event.type === 'tool.started' || event.type === 'tool.updated') {
@@ -278,18 +311,21 @@ export class WorldEngine {
   }
 
   handleHumanSendLifecycle(event: HumanSendLifecycleEvent): void {
+    const { ownerId, principalId } = this.resolveLifecycleOwner(event.sessionId);
     if (event.phase === 'delivered') {
       if (this.host.markSessionsRead) {
-        void this.host.markSessionsRead([event.sessionId]).catch(() => undefined);
+        void this.host.markSessionsRead([event.sessionId], { principalId }).catch((err) => {
+          console.debug('[pier-world] host.markSessionsRead failed on human send', err);
+        });
       } else {
-        this.store.markSessionsRead('default', [event.sessionId]);
+        this.store.markSessionsRead(ownerId, [event.sessionId]);
       }
     }
     if (event.phase === 'delivered' && event.delivery === 'queue') {
       const next = (this.queueCounts.get(event.sessionId) ?? 0) + 1;
       this.setQueuedCount(event.sessionId, next);
       this.store.appendFeed({
-        ownerId: 'default',
+        ownerId,
         kind: 'message_queued',
         sessionId: event.sessionId,
         xpDelta: 5,
@@ -299,15 +335,18 @@ export class WorldEngine {
         labelFarmZh: '新顾客门口排号',
         labelFarmEn: 'Guest Waiting in Line',
       });
-      this.bumpRevision();
+      this.bumpRevision(ownerId);
     } else if (event.phase === 'delivered' && event.delivery === 'start') {
       this.setQueuedCount(event.sessionId, 0);
-      this.bumpRevision();
+      this.bumpRevision(ownerId);
     }
   }
 
   handleSessionCreated(info: SessionCreatedInfo): void {
-    const ownerId = 'default';
+    const { ownerId } = this.resolveLifecycleOwner(info.sessionId, info.sourceSessionId);
+    if (ownerId !== 'default') {
+      this.rememberSessionOwner(info.sessionId, ownerId);
+    }
     this.store.recordProgress({
       ownerId,
       xpDelta: 35,
@@ -326,7 +365,7 @@ export class WorldEngine {
       labelFarmEn: '+20 Coins · New Helper Joined',
     });
     this.evaluateMilestoneAchievements(ownerId);
-    this.bumpRevision();
+    this.bumpRevision(ownerId);
   }
 
   updatePreferences(principal: PluginPrincipal | undefined, patch: WorldPreferencesPatch) {
@@ -382,6 +421,9 @@ export class WorldEngine {
       : await this.host.listSessions();
     const visibleSessions = sessionList.sessions.filter((s) => !s.archived);
     const sessionIds = visibleSessions.map((s) => s.id);
+    if (ownerId !== 'default') {
+      for (const sid of sessionIds) this.rememberSessionOwner(sid, ownerId);
+    }
 
     const [topology, attentionItems, rawDevices, readCursors, quotaItems] = await Promise.all([
       this.host.readSessionTopology
@@ -390,14 +432,23 @@ export class WorldEngine {
       this.host.listAttention
         ? this.host.listAttention({ principal, request, sessionIds })
         : Promise.resolve([] as readonly AttentionItem[]),
-      this.host.listDevices({ request }).catch(() => []),
+      this.host.listDevices({ request }).catch((err) => {
+        console.debug('[pier-world] host.listDevices degraded', err);
+        return [];
+      }),
       this.host.readSessionReadCursors
         ? this.host
             .readSessionReadCursors({ principalId: readCursorPrincipal(principal), sessionIds })
-            .catch(() => ({}) as Record<string, string>)
+            .catch((err) => {
+              console.debug('[pier-world] host.readSessionReadCursors degraded', err);
+              return {} as Record<string, string>;
+            })
         : Promise.resolve({} as Record<string, string>),
       this.host.readQuotaOverview
-        ? this.host.readQuotaOverview({ request }).catch(() => null)
+        ? this.host.readQuotaOverview({ request }).catch((err) => {
+            console.debug('[pier-world] host.readQuotaOverview degraded', err);
+            return null;
+          })
         : Promise.resolve(null),
     ]);
 

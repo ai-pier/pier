@@ -98,4 +98,13 @@ export const WORLD_SQLITE_SCHEMA = `
 
   CREATE INDEX IF NOT EXISTS idx_world_deliveries_owner_seq
     ON world_deliveries (owner_id, seq DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_world_layouts_owner_updated
+    ON world_layouts (owner_id, updated_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_world_building_growth_owner_updated
+    ON world_building_growth (owner_id, updated_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_world_session_reads_owner_updated
+    ON world_session_reads (owner_id, updated_at DESC);
 `;

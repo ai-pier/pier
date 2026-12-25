@@ -1,7 +1,7 @@
 {
   "name": "@ai-pier/plugin-world",
   "version": "0.1.0",
-  "description": "Official experimental PierPlugin v1 gamified 2.5D pixel simulation plugin for AI Pier (switchable Cyber Foundry & Sunny Cafe/Farm skins, Canvas 2D zero-idle isometric engine, SQLite persistence for layouts/XP/achievements, and shareable daily report posters)",
+  "description": "Official optional PierPlugin v1 gamified 2.5D pixel simulation plugin for AI Pier (switchable Cyber Foundry, Sunny Cafe & Farm, and Ocean Ark skins, Canvas 2D zero-idle engine, SQLite persistence for layouts/XP/achievements, and shareable daily report posters)",
   "type": "module",
   "license": "MIT",
   "repository": {

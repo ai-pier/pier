@@ -149,8 +149,11 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
 
   kpis.forEach((kpi, idx) => {
     const ky = mapY + idx * 88;
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+    ctx.save();
+    ctx.globalAlpha = 0.06;
+    ctx.fillStyle = pal.badgeText;
     ctx.fillRect(colX, ky, colW, 76);
+    ctx.restore();
     ctx.strokeStyle = pal.badgeBorder;
     ctx.lineWidth = 1.5;
     ctx.strokeRect(colX, ky, colW, 76);
@@ -159,9 +162,12 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+    ctx.save();
+    ctx.globalAlpha = 0.78;
+    ctx.fillStyle = pal.badgeText;
     ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.fillText(kpi.label, colX + 18, ky + 13);
+    ctx.restore();
 
     ctx.fillStyle = pal.badgeText;
     ctx.font = '800 28px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -196,8 +202,11 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
   const barY = footY + 22;
   const barW = 420;
   const barH = 14;
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+  ctx.save();
+  ctx.globalAlpha = 0.14;
+  ctx.fillStyle = pal.badgeText;
   ctx.fillRect(mapX, barY, barW, barH);
+  ctx.restore();
   ctx.fillStyle = pal.roofTrim;
   ctx.fillRect(mapX, barY, Math.round(barW * snapshot.level.progress), barH);
   ctx.strokeStyle = pal.badgeBorder;
@@ -205,12 +214,15 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
   ctx.strokeRect(mapX, barY, barW, barH);
 
   // Recent real deliveries lines beneath XP bar
+  ctx.save();
+  ctx.globalAlpha = 0.88;
   ctx.font = '600 12px "Inter", "PingFang SC", system-ui, sans-serif';
-  ctx.fillStyle = 'rgba(226, 232, 240, 0.88)';
+  ctx.fillStyle = pal.badgeText;
   recapLines.forEach((line, idx) => {
     const clipped = line.length > 56 ? `${line.slice(0, 55)}…` : line;
     ctx.fillText(`• ${clipped}`, mapX, barY + 22 + idx * 18);
   });
+  ctx.restore();
 
   // Unlocked badges row
   const unlocked = snapshot.achievements.filter((a) => a.unlocked).slice(0, 4);
@@ -222,22 +234,29 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
     const label = `★ ${title}`;
     const cw = Math.ceil(ctx.measureText(label).width) + 20;
     if (chipX + cw > width - 56) break;
-    ctx.fillStyle = 'rgba(251, 191, 36, 0.16)';
+    ctx.save();
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = pal.floaterCredit;
     ctx.fillRect(chipX, footY + 14, cw, 30);
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+    ctx.globalAlpha = 0.6;
+    ctx.strokeStyle = pal.floaterCredit;
     ctx.strokeRect(chipX, footY + 14, cw, 30);
-    ctx.fillStyle = '#fde68a';
+    ctx.restore();
+    ctx.fillStyle = pal.floaterCredit;
     ctx.textAlign = 'center';
     ctx.fillText(label, chipX + cw * 0.5, footY + 29);
     chipX += cw + 10;
   }
 
   // Footer signature
+  ctx.save();
+  ctx.globalAlpha = 0.65;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'bottom';
-  ctx.fillStyle = 'rgba(226, 232, 240, 0.6)';
+  ctx.fillStyle = pal.badgeText;
   ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.fillText('AI PIER · TURN ANY WORKFLOW INTO A LIVING PIXEL WORLD', mapX, height - 38);
+  ctx.restore();
 
   return canvas.toDataURL('image/png');
 }

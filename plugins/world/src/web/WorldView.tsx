@@ -198,7 +198,9 @@ export function WorldView({
     (sessionIds: string[]) => {
       if (sessionIds.length === 0) return;
       setSnapshot((prev) => applyOptimisticMarkRead(prev, sessionIds));
-      void api.markSessionsRead(sessionIds).catch(() => undefined);
+      void api.markSessionsRead(sessionIds).catch((err) => {
+        console.debug('[pier-world] markSessionsRead request failed', err);
+      });
     },
     [api],
   );

@@ -18,10 +18,14 @@ import { PierService } from '../../../packages/core/src/service.ts';
 import { PierClient } from '../../../packages/sdk/src/index.ts';
 import { SendJournal } from '../../../apps/daemon/src/journal.ts';
 import { buildServer } from '../../../apps/daemon/src/server.ts';
+import { hashNewPassword } from '../../../apps/daemon/src/server/access-helpers.ts';
 import { buildWorldBuildings } from '../src/world-builder.ts';
 import {
   WORLD_MAX_BUILDINGS,
+  WORLD_MAX_BUILDING_GROWTH_PER_OWNER,
   WORLD_MAX_FEED_EVENTS,
+  WORLD_MAX_LAYOUTS_PER_OWNER,
+  WORLD_MAX_SESSION_READS_PER_OWNER,
   WORLD_MAX_TOTAL_WORKERS,
   WorldClient,
   WorldEngine,
@@ -663,4 +667,345 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   assert.equal(snap.capabilities?.topologyStatus, 'active');
   assert.equal(snap.capabilities?.hasLeadRoles, true);
   assert.equal(snap.capabilities?.hasUnifiedReadCursors, true);
+});
+
+test('Plugin World exposes pier-world skill bundle and enforces bounded SQLite LRU caps per owner', async (t) => {
+  const plugin = createWorldPlugin();
+  assert.ok(plugin.skill, 'expected plugin.skill loader');
+  assert.ok(plugin.skillSummary?.includes('pier-world'));
+  const skillsList =
+    typeof plugin.skills === 'function' ? await plugin.skills() : (plugin.skills ?? []);
+  assert.equal(skillsList.length, 1);
+  assert.equal(skillsList[0]?.name, 'pier-world');
+  const body =
+    typeof skillsList[0]?.body === 'function' ? await skillsList[0].body() : skillsList[0]?.body;
+  assert.ok(
+    body && body.includes('cyber') && body.includes('farm') && body.includes('raft'),
+    'expected SKILL.md body to document all three skins',
+  );
+  assert.ok(body?.includes('world_status'), 'expected SKILL.md body to document world_status MCP');
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-world-lru-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new WorldStore(dir);
+  t.after(() => store.close());
+
+  const baseMs = Date.parse('2026-12-25T00:00:00.000Z');
+  store.setLayout('owner-other', 'other:keep', 3, 3, new Date(baseMs).toISOString());
+
+  // 1) world_layouts bounded at WORLD_MAX_LAYOUTS_PER_OWNER
+  const layoutTotal = WORLD_MAX_LAYOUTS_PER_OWNER + 12;
+  for (let i = 0; i < layoutTotal; i += 1) {
+    store.setLayout(
+      'owner-cap',
+      `grp:${String(i).padStart(4, '0')}`,
+      i % 24,
+      (i * 3) % 24,
+      new Date(baseMs + i * 1000).toISOString(),
+    );
+  }
+  const layouts = store.listLayouts('owner-cap');
+  assert.equal(layouts.length, WORLD_MAX_LAYOUTS_PER_OWNER);
+  assert.equal(
+    layouts.some((l) => l.groupKey === 'grp:0000'),
+    false,
+    'expected oldest layout to be evicted by LRU cap',
+  );
+  assert.equal(
+    layouts.some((l) => l.groupKey === `grp:${String(layoutTotal - 1).padStart(4, '0')}`),
+    true,
+    'expected newest layout to be retained',
+  );
+
+  // 2) world_building_growth bounded at WORLD_MAX_BUILDING_GROWTH_PER_OWNER
+  const growthTotal = WORLD_MAX_BUILDING_GROWTH_PER_OWNER + 10;
+  for (let i = 0; i < growthTotal; i += 1) {
+    store.recordBuildingGrowth({
+      ownerId: 'owner-cap',
+      groupKey: `grow:${String(i).padStart(4, '0')}`,
+      xpDelta: 10,
+      observedLevel: 2,
+      nowIso: new Date(baseMs + i * 1000).toISOString(),
+    });
+  }
+  const growthRows = store.listBuildingGrowth('owner-cap');
+  assert.equal(growthRows.length, WORLD_MAX_BUILDING_GROWTH_PER_OWNER);
+  assert.equal(
+    growthRows.some((g) => g.groupKey === 'grow:0000'),
+    false,
+    'expected oldest building growth record to be evicted',
+  );
+  assert.equal(
+    growthRows.some((g) => g.groupKey === `grow:${String(growthTotal - 1).padStart(4, '0')}`),
+    true,
+  );
+
+  // 3) world_session_reads bounded at WORLD_MAX_SESSION_READS_PER_OWNER
+  const readsTotal = WORLD_MAX_SESSION_READS_PER_OWNER + 16;
+  for (let i = 0; i < readsTotal; i += 1) {
+    store.markSessionCompleted(
+      'owner-cap',
+      `sess:${String(i).padStart(5, '0')}`,
+      new Date(baseMs + i * 1000).toISOString(),
+    );
+  }
+  const readRows = store.listSessionReads('owner-cap');
+  assert.equal(readRows.length, WORLD_MAX_SESSION_READS_PER_OWNER);
+  assert.equal(
+    readRows.some((r) => r.sessionId === 'sess:00000'),
+    false,
+    'expected oldest session read row to be evicted',
+  );
+  assert.equal(
+    readRows.some((r) => r.sessionId === `sess:${String(readsTotal - 1).padStart(5, '0')}`),
+    true,
+  );
+
+  // Other owner's rows remain untouched
+  assert.equal(store.listLayouts('owner-other').length, 1);
+});
+
+test('Plugin World HTTP API blocks share guests with 403 and isolates user vs admin state & lifecycle attribution', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-world-acl-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const nowIso = new Date().toISOString();
+  const mock = makeMockAdapter([
+    {
+      nativeId: 'alice-s1',
+      title: 'Alice Task',
+      cwd: join(dir, 'alice-repo'),
+      updatedAt: nowIso,
+      activity: { state: 'idle' },
+    },
+    {
+      nativeId: 'admin-s1',
+      title: 'Admin Task',
+      cwd: join(dir, 'admin-repo'),
+      updatedAt: nowIso,
+      activity: { state: 'running' },
+    },
+  ]);
+
+  const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
+  const { sessions } = await service.list();
+  const aliceSessionId = sessions.find((s) => s.nativeId === 'alice-s1')!.id;
+  const adminSessionId = sessions.find((s) => s.nativeId === 'admin-s1')!.id;
+
+  const journal = new SendJournal(dir);
+  journal.setSessionIsolation(aliceSessionId, {
+    visibility: 'normal',
+    delegatedOwnerId: 'alice',
+  });
+  journal.lockSessionPermissionMode(aliceSessionId, 'read-only');
+  const app = buildServer({
+    service,
+    journal,
+    plugins: [createWorldPlugin({ snapshotCacheMs: 50 })],
+    policy: {
+      resolvePrincipal(req) {
+        if (req.headers['x-test-user'] === 'alice') {
+          return { id: 'alice', role: 'user' as const };
+        }
+        return undefined;
+      },
+      authorizeSession(principal, _action, target) {
+        if (principal.role === 'admin') return true;
+        if (principal.id === 'alice') return target.sessionId === aliceSessionId;
+        return false;
+      },
+    },
+  });
+  t.after(async () => {
+    await app.close();
+    journal.close();
+  });
+
+  // 1) Share guest is rejected with 403 across all /api/plugins/world/* routes
+  const verifier = await hashNewPassword('pw-world-share');
+  const share = await journal.createSessionShare(aliceSessionId, 'read-only', verifier, null);
+  const shareSession = await journal.issueShareSession(share.id, verifier);
+  assert.ok(shareSession);
+  const shareHeaders = {
+    authorization: `Bearer ${shareSession.token}`,
+    'content-type': 'application/json',
+  };
+  for (const req of [
+    { method: 'GET' as const, url: '/api/plugins/world/snapshot' },
+    {
+      method: 'PATCH' as const,
+      url: '/api/plugins/world/preferences',
+      payload: JSON.stringify({ skin: 'farm' }),
+    },
+    {
+      method: 'PUT' as const,
+      url: '/api/plugins/world/layout',
+      payload: JSON.stringify({ groupKey: 'cwd:x', gridX: 2, gridY: 2 }),
+    },
+    { method: 'POST' as const, url: '/api/plugins/world/layout/reset', payload: '{}' },
+    {
+      method: 'POST' as const,
+      url: '/api/plugins/world/sessions/read',
+      payload: JSON.stringify({ sessionIds: [aliceSessionId] }),
+    },
+  ]) {
+    const res = await app.inject({ ...req, headers: shareHeaders });
+    assert.equal(res.statusCode, 403, `expected 403 for share guest on ${req.method} ${req.url}`);
+  }
+
+  // 2) User (alice) vs Admin profile, layout, and read-cursor isolation
+  const adminHeaders = {
+    authorization: `Bearer ${journal.token}`,
+    'content-type': 'application/json',
+  };
+  const aliceHeaders = {
+    'x-test-user': 'alice',
+    'content-type': 'application/json',
+  };
+
+  assert.equal(
+    (
+      await app.inject({
+        method: 'PATCH',
+        url: '/api/plugins/world/preferences',
+        headers: aliceHeaders,
+        payload: JSON.stringify({ skin: 'raft' }),
+      })
+    ).statusCode,
+    200,
+  );
+  assert.equal(
+    (
+      await app.inject({
+        method: 'PUT',
+        url: '/api/plugins/world/layout',
+        headers: aliceHeaders,
+        payload: JSON.stringify({ groupKey: `cwd:${join(dir, 'alice-repo')}`, gridX: 5, gridY: 7 }),
+      })
+    ).statusCode,
+    200,
+  );
+  assert.equal(
+    (
+      await app.inject({
+        method: 'POST',
+        url: '/api/plugins/world/sessions/read',
+        headers: aliceHeaders,
+        payload: JSON.stringify({ sessionIds: [aliceSessionId] }),
+      })
+    ).statusCode,
+    200,
+  );
+
+  assert.equal(
+    (
+      await app.inject({
+        method: 'PATCH',
+        url: '/api/plugins/world/preferences',
+        headers: adminHeaders,
+        payload: JSON.stringify({ skin: 'farm' }),
+      })
+    ).statusCode,
+    200,
+  );
+  assert.equal(
+    (
+      await app.inject({
+        method: 'PUT',
+        url: '/api/plugins/world/layout',
+        headers: adminHeaders,
+        payload: JSON.stringify({
+          groupKey: `cwd:${join(dir, 'admin-repo')}`,
+          gridX: 11,
+          gridY: 13,
+        }),
+      })
+    ).statusCode,
+    200,
+  );
+
+  const aliceSnap = (
+    await app.inject({ method: 'GET', url: '/api/plugins/world/snapshot', headers: aliceHeaders })
+  ).json().snapshot;
+  const adminSnap = (
+    await app.inject({ method: 'GET', url: '/api/plugins/world/snapshot', headers: adminHeaders })
+  ).json().snapshot;
+
+  assert.equal(aliceSnap.profile.skin, 'raft');
+  assert.equal(adminSnap.profile.skin, 'farm');
+  assert.equal(aliceSnap.totals.totalSessions, 1);
+  assert.equal(adminSnap.totals.totalSessions, 2);
+  const aliceBuilding = aliceSnap.buildings.find(
+    (b: { groupKey: string }) => b.groupKey === `cwd:${join(dir, 'alice-repo')}`,
+  );
+  const adminAliceBuilding = adminSnap.buildings.find(
+    (b: { groupKey: string }) => b.groupKey === `cwd:${join(dir, 'alice-repo')}`,
+  );
+  assert.equal(aliceBuilding?.gridX, 5);
+  assert.equal(aliceBuilding?.gridY, 7);
+  assert.equal(adminAliceBuilding?.customPlaced, false);
+
+  // Read cursors remain isolated between alice and admin
+  const aliceCursors = await journal.readCursors.get('alice', [aliceSessionId]);
+  const adminCursors = await journal.readCursors.get('admin', [aliceSessionId]);
+  assert.ok(aliceCursors[aliceSessionId], 'expected alice read cursor recorded under alice');
+  assert.equal(
+    adminCursors[aliceSessionId],
+    undefined,
+    'expected admin cursor unaffected by alice',
+  );
+
+  // 3) WorldEngine attributes lifecycle events for non-admin sessions to their observed owner (not 'default')
+  const store = new WorldStore(dir);
+  t.after(() => store.close());
+  const markedCalls: Array<{ ids: readonly string[]; principalId?: string }> = [];
+  const engineHost = {
+    stateDir: dir,
+    options: {},
+    listSessions: async () => ({ sessions: [], issues: [] }),
+    listSessionsForRequest: async () => ({ sessions: [], issues: [] }),
+    listDevices: async () => [],
+    getRequestPrincipal: () => undefined,
+    markSessionsRead: async (ids: readonly string[], opts?: { principalId?: string }) => {
+      markedCalls.push({ ids, principalId: opts?.principalId });
+      return {};
+    },
+  } as unknown as PierPluginServerHost;
+  const engine = new WorldEngine(store, engineHost);
+  engine.handleEvent({
+    cursor: 1,
+    type: 'session.activity',
+    sessionId: aliceSessionId,
+    ownerId: 'alice',
+    agent: 'codex',
+    source: 'native',
+    observedAt: nowIso,
+    activity: { state: 'running' },
+  });
+  engine.handleHumanSendLifecycle({
+    sessionId: aliceSessionId,
+    requestId: 'req-alice-q1',
+    phase: 'delivered',
+    delivery: 'queue',
+    receipt: { nativeId: 'alice-s1', queued: true },
+  });
+  engine.handleSessionCreated({
+    sessionId: 'codex.src.alice-fork',
+    sourceSessionId: aliceSessionId,
+    agent: 'codex',
+    cwd: join(dir, 'alice-repo'),
+    requestId: 'req-alice-fork',
+  });
+  assert.equal(markedCalls[0]?.principalId, 'alice');
+  assert.equal(store.getProfile('alice').sessionsCreated, 1);
+  assert.equal(store.getProfile('default').sessionsCreated, 0);
+  assert.equal(
+    store.listFeed('alice', 10).some((f) => f.kind === 'message_queued'),
+    true,
+  );
+  assert.equal(
+    store.listFeed('default', 10).some((f) => f.kind === 'message_queued'),
+    false,
+  );
+  void adminSessionId;
 });
