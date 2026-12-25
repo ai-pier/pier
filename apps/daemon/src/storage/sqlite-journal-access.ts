@@ -1,5 +1,6 @@
 import { migrateSessionProviderQuotaScope } from './session-provider-provenance.ts';
 import {
+  SessionLockToucher,
   startStaleSessionLockPruner,
   type StaleSessionLockPrunerHandle,
 } from './session-lock-prune.ts';
@@ -52,6 +53,7 @@ export abstract class SqliteJournalAccess {
   protected readonly db: DatabaseSync;
   protected readonly locks: string;
   protected readonly lockPruner: StaleSessionLockPrunerHandle;
+  protected readonly lockToucher = new SessionLockToucher();
   readonly token: string;
   readonly directory: string;
 

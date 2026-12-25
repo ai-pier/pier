@@ -49,16 +49,17 @@ export function migrateLegacyEventAutoVacuum(
   options?: { freelistThreshold?: number },
 ): LegacyVacuumMigrationResult {
   const threshold = options?.freelistThreshold ?? LEGACY_VACUUM_FREELIST_THRESHOLD;
-  const before = readSqliteVacuumMetrics(db);
-  if (before.autoVacuum !== 0 || before.freelistCount < threshold) {
-    return {
-      migrated: false,
-      autoVacuum: before.autoVacuum,
-      freelistBefore: before.freelistCount,
-      freelistAfter: before.freelistCount,
-    };
-  }
+  let before: SqliteVacuumMetrics | undefined;
   try {
+    before = readSqliteVacuumMetrics(db);
+    if (before.autoVacuum !== 0 || before.freelistCount < threshold) {
+      return {
+        migrated: false,
+        autoVacuum: before.autoVacuum,
+        freelistBefore: before.freelistCount,
+        freelistAfter: before.freelistCount,
+      };
+    }
     db.exec('PRAGMA auto_vacuum = INCREMENTAL');
     db.exec('VACUUM');
     const after = readSqliteVacuumMetrics(db);
@@ -83,14 +84,14 @@ export function migrateLegacyEventAutoVacuum(
       'pier.events.vacuum_migration.skipped',
       JSON.stringify({
         reason: error instanceof Error ? error.name : 'unknown',
-        freelistCount: before.freelistCount,
+        freelistCount: before?.freelistCount ?? 0,
       }),
     );
     return {
       migrated: false,
-      autoVacuum: before.autoVacuum,
-      freelistBefore: before.freelistCount,
-      freelistAfter: before.freelistCount,
+      autoVacuum: before?.autoVacuum ?? 0,
+      freelistBefore: before?.freelistCount ?? 0,
+      freelistAfter: before?.freelistCount ?? 0,
     };
   }
 }
@@ -105,16 +106,17 @@ export function runIncrementalEventVacuum(
 ): IncrementalVacuumResult {
   const threshold = options?.freelistThreshold ?? INCREMENTAL_VACUUM_FREELIST_THRESHOLD;
   const maxPages = Math.max(1, Math.trunc(options?.maxPages ?? INCREMENTAL_VACUUM_MAX_PAGES));
-  const before = readSqliteVacuumMetrics(db);
-  if (before.autoVacuum !== SQLITE_AUTO_VACUUM_INCREMENTAL || before.freelistCount <= threshold) {
-    return {
-      ran: false,
-      autoVacuum: before.autoVacuum,
-      freelistBefore: before.freelistCount,
-      freelistAfter: before.freelistCount,
-    };
-  }
+  let before: SqliteVacuumMetrics | undefined;
   try {
+    before = readSqliteVacuumMetrics(db);
+    if (before.autoVacuum !== SQLITE_AUTO_VACUUM_INCREMENTAL || before.freelistCount <= threshold) {
+      return {
+        ran: false,
+        autoVacuum: before.autoVacuum,
+        freelistBefore: before.freelistCount,
+        freelistAfter: before.freelistCount,
+      };
+    }
     db.exec(`PRAGMA incremental_vacuum(${maxPages})`);
     const after = readSqliteVacuumMetrics(db);
     if (after.freelistCount < before.freelistCount) {
@@ -140,9 +142,9 @@ export function runIncrementalEventVacuum(
     );
     return {
       ran: false,
-      autoVacuum: before.autoVacuum,
-      freelistBefore: before.freelistCount,
-      freelistAfter: before.freelistCount,
+      autoVacuum: before?.autoVacuum ?? 0,
+      freelistBefore: before?.freelistCount ?? 0,
+      freelistAfter: before?.freelistCount ?? 0,
     };
   }
 }

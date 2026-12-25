@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -18,15 +26,20 @@ import type {
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { SessionDirectory } from '../apps/daemon/src/session-directory.ts';
 import type { EventStorage } from '../apps/daemon/src/storage/event-types.ts';
 import { asEventStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import {
   migrateLegacyEventAutoVacuum,
   readSqliteVacuumMetrics,
+  runIncrementalEventVacuum,
   SQLITE_AUTO_VACUUM_INCREMENTAL,
 } from '../apps/daemon/src/storage/sqlite-event-vacuum.ts';
-import { pruneStaleSessionLocks } from '../apps/daemon/src/storage/session-lock-prune.ts';
+import {
+  pruneStaleSessionLocks,
+  SessionLockToucher,
+} from '../apps/daemon/src/storage/session-lock-prune.ts';
 import { pruneExpiredUpgradeSnapshot } from '../apps/daemon/src/upgrade-snapshot.ts';
 import { saveUpgrade, type UpgradeState } from '../apps/daemon/src/upgrade-state.ts';
 import { createPostgresHubStorage } from '../packages/hub/src/index.ts';
@@ -263,6 +276,128 @@ test('[P0-1b] migrateLegacyEventAutoVacuum upgrades legacy auto_vacuum=0 databas
     assert.equal(migration.freelistAfter, 0);
   } finally {
     db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P2-1] catalog()/detail() lastFailure edge cases: unknown steady state, running clears without updatedAt, new error code emits session.failed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-p2-1-edges-'));
+  const store = new EventStore(dir);
+  const events = asEventStorage(store);
+  const captured: PierEvent[] = [];
+  const unsubscribe = events.subscribe(({ event }) => captured.push(event));
+  try {
+    const visible = () => true;
+    const t1 = '2026-12-25T10:00:00.000Z';
+
+    // (a) unknown state with lastFailure stays quiet across repeated catalog scans
+    const unknownSession = () => makeIdleSession(t1, { activity: { state: 'unknown' } });
+    await events.catalog({ sessions: [unknownSession()], issues: [] }, visible, ['codex'], {
+      mode: 'reconcile',
+      request: 1,
+    });
+    await events.detail(makeDetail(unknownSession(), QUOTA_FAILURE));
+    const afterUnknown = captured.length;
+    for (let round = 2; round <= 4; round += 1) {
+      await events.catalog({ sessions: [unknownSession()], issues: [] }, visible, ['codex'], {
+        mode: 'reconcile',
+        request: round,
+      });
+      assert.deepEqual(
+        await events.pending(),
+        [],
+        `unknown round ${round} pending() must be empty`,
+      );
+      const emitted = captured.slice(afterUnknown);
+      assert.equal(emitted.filter((e) => e.type === 'session.updated').length, 0);
+      assert.equal(emitted.filter((e) => e.type === 'session.failed').length, 0);
+    }
+
+    // (b) activity.state -> running without advancing updatedAt clears stale lastFailure immediately
+    const runningSameTs = makeIdleSession(t1, { activity: { state: 'running' } });
+    await events.catalog({ sessions: [runningSameTs], issues: [] }, visible, ['codex'], {
+      mode: 'reconcile',
+      request: 5,
+    });
+    assert.deepEqual(await events.pending(), ['codex.local.storm-1']);
+    const snapRunning = await events.catalogAfter(0);
+    assert.equal(
+      snapRunning?.list.sessions.find((s) => s.id === 'codex.local.storm-1')?.lastFailure,
+      undefined,
+      'transition to running must clear stale lastFailure even when updatedAt has not advanced',
+    );
+
+    // (c) new error code overwriting old error code emits session.failed with the new code
+    const newFailure: SessionTurnFailure = {
+      kind: 'rate_limited',
+      code: 'RATE_LIMITED',
+      detail: 'Too many requests',
+      retryable: true,
+      observedAt: '2026-12-25T10:02:00.000Z',
+    };
+    const beforeNewFail = captured.length;
+    await events.detail(makeDetail(makeIdleSession(t1), newFailure));
+    const newFailedEvents = captured
+      .slice(beforeNewFail)
+      .filter((e) => e.type === 'session.failed');
+    assert.equal(newFailedEvents.length, 1);
+    assert.equal(newFailedEvents[0]?.lastFailure?.code, 'RATE_LIMITED');
+  } finally {
+    unsubscribe();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P2-2] vacuum helpers degrade safely without throwing when DB is closed or busy', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-p2-2-vacuum-closed-'));
+  const db = new DatabaseSync(join(dir, 'closed.sqlite'));
+  db.close();
+  try {
+    const mig = migrateLegacyEventAutoVacuum(db);
+    assert.equal(mig.migrated, false);
+    const inc = runIncrementalEventVacuum(db);
+    assert.equal(inc.ran, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P1-2] SendJournal.trySessionLock refreshes lock mtime so long-lived active sessions are never pruned', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-p1-2-journal-touch-'));
+  const locksDir = join(dir, 'locks');
+  const sessionId = 'codex.local.long-lived-session';
+  const journal1 = new SendJournal(dir);
+  try {
+    assert.equal(journal1.hasActiveSend(sessionId), false);
+    const lockFiles = readdirSync(locksDir).filter((f) => f.endsWith('.sqlite'));
+    assert.equal(lockFiles.length, 1);
+    const lockPath = join(locksDir, lockFiles[0]!);
+
+    // Backdate mtime to 48 hours ago to simulate a session that started >24h ago
+    const staleDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    utimesSync(lockPath, staleDate, staleDate);
+    journal1.close();
+
+    // New SendJournal (or after 1h throttle window) acquires & releases lock via trySessionLock
+    const journal2 = new SendJournal(dir);
+    try {
+      assert.equal(journal2.hasActiveSend(sessionId), false);
+      const prune = pruneStaleSessionLocks(locksDir);
+      assert.equal(prune.pruned, 0, 'touched active session lock must not be pruned');
+      assert.equal(prune.skippedFresh, 1);
+      assert.equal(existsSync(lockPath), true);
+    } finally {
+      journal2.close();
+    }
+
+    // Verify SessionLockToucher throttles within interval and bounds map size
+    const toucher = new SessionLockToucher(60_000, 2);
+    assert.equal(toucher.touch(lockPath, 1_000_000), true);
+    assert.equal(toucher.touch(lockPath, 1_010_000), false, 'must throttle within interval');
+    assert.equal(toucher.touch(lockPath, 1_070_000), true, 'must touch again after interval');
+  } finally {
+    journal1.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

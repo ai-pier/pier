@@ -1,10 +1,12 @@
-import { existsSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export const DEFAULT_STALE_SESSION_LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const SESSION_LOCK_INITIAL_PRUNE_DELAY_MS = 30_000;
 export const SESSION_LOCK_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_SESSION_LOCK_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
+export const MAX_SESSION_LOCK_TOUCH_ENTRIES = 4096;
 
 const COMPANION_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
 
@@ -58,13 +60,53 @@ function companionBaseName(name: string): string | undefined {
 }
 
 /**
+ * Bounded, throttled mtime refresher for per-session lock files.
+ * Because `BEGIN IMMEDIATE` + `ROLLBACK`/`close()` never writes SQLite pages,
+ * active long-lived sessions (>24h) would otherwise keep their creation mtime
+ * and look stale to the background pruner.
+ */
+export class SessionLockToucher {
+  private readonly lastTouched = new Map<string, number>();
+  private readonly intervalMs: number;
+  private readonly maxEntries: number;
+
+  constructor(
+    intervalMs = DEFAULT_SESSION_LOCK_TOUCH_INTERVAL_MS,
+    maxEntries = MAX_SESSION_LOCK_TOUCH_ENTRIES,
+  ) {
+    this.intervalMs = intervalMs;
+    this.maxEntries = maxEntries;
+  }
+
+  touch(lockPath: string, nowMs = Date.now()): boolean {
+    const prev = this.lastTouched.get(lockPath);
+    if (prev !== undefined && nowMs - prev < this.intervalMs) return false;
+    try {
+      const now = new Date(nowMs);
+      utimesSync(lockPath, now, now);
+    } catch (error) {
+      if (isIgnorableUnlinkError(error)) return false;
+      throw error;
+    }
+    if (prev !== undefined) {
+      this.lastTouched.delete(lockPath);
+    } else if (this.lastTouched.size >= this.maxEntries) {
+      const oldest = this.lastTouched.keys().next().value;
+      if (oldest !== undefined) this.lastTouched.delete(oldest);
+    }
+    this.lastTouched.set(lockPath, nowMs);
+    return true;
+  }
+}
+
+/**
  * Safely prunes idle, stale per-session SQLite lock files in `locks/`.
  *
- * Never unlinks on the hot release path (which would introduce cross-process inode
- * lock races on POSIX). Instead, only files older than `maxAgeMs` (default 24h)
- * are probed with `timeout: 0` + `BEGIN IMMEDIATE` to prove no process currently
- * holds the lock before closing and unlinking the file and its WAL/SHM/journal
- * companions.
+ * Never unlinks on the hot release path. Only files older than `maxAgeMs`
+ * (default 24h) are probed with `timeout: 0` + `BEGIN IMMEDIATE`. On POSIX,
+ * the inode and mtime are re-verified and the file + companions are unlinked
+ * while holding the exclusive lock (eliminating cross-process TOCTOU races);
+ * on Windows, the handle is closed before unlinking.
  */
 export function pruneStaleSessionLocks(
   locksDir: string,
@@ -73,6 +115,7 @@ export function pruneStaleSessionLocks(
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_STALE_SESSION_LOCK_MAX_AGE_MS;
   const nowMs = options.nowMs ?? Date.now();
   const cutoffMs = nowMs - maxAgeMs;
+  const isPosix = process.platform !== 'win32';
 
   let entries: string[];
   try {
@@ -93,30 +136,45 @@ export function pruneStaleSessionLocks(
     if (!isPrimaryLockFile(name)) continue;
     scanned += 1;
     const filePath = join(locksDir, name);
-    let mtimeMs: number;
+    let initialStat: ReturnType<typeof statSync>;
     try {
-      mtimeMs = statSync(filePath).mtimeMs;
+      initialStat = statSync(filePath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw error;
     }
-    if (mtimeMs >= cutoffMs) {
+    if (initialStat.mtimeMs >= cutoffMs) {
       skippedFresh += 1;
       continue;
     }
 
     let lock: DatabaseSync | undefined;
+    let unlinkedUnderLock = false;
     try {
       lock = new DatabaseSync(filePath, { timeout: 0 });
       lock.exec('BEGIN IMMEDIATE');
-      const confirmedMtimeMs = statSync(filePath).mtimeMs;
-      lock.exec('ROLLBACK');
-      lock.close();
-      lock = undefined;
-      if (confirmedMtimeMs >= cutoffMs) {
+      const confirmedStat = statSync(filePath);
+      const replacedInode =
+        isPosix && (confirmedStat.ino !== initialStat.ino || confirmedStat.dev !== initialStat.dev);
+      if (replacedInode || confirmedStat.mtimeMs >= cutoffMs) {
+        lock.exec('ROLLBACK');
+        lock.close();
+        lock = undefined;
         skippedFresh += 1;
         continue;
       }
+      if (isPosix) {
+        if (safeUnlink(filePath)) {
+          unlinkedUnderLock = true;
+          pruned += 1;
+          for (const suffix of COMPANION_SUFFIXES) {
+            safeUnlink(filePath + suffix);
+          }
+        }
+      }
+      lock.exec('ROLLBACK');
+      lock.close();
+      lock = undefined;
     } catch (error) {
       if (lock) {
         try {
@@ -136,7 +194,7 @@ export function pruneStaleSessionLocks(
       continue;
     }
 
-    if (safeUnlink(filePath)) {
+    if (!isPosix && !unlinkedUnderLock && safeUnlink(filePath)) {
       pruned += 1;
       for (const suffix of COMPANION_SUFFIXES) {
         safeUnlink(filePath + suffix);
