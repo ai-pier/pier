@@ -107,6 +107,7 @@ export function MarkdownEditorCodeMirror({
   const pendingCaretRef = useRef<number | null>(initialQueuedCaret ?? null);
   const handoffRef = useRef<EditorHandoff | null>(initialHandoff ?? null);
   const wasReadOnlyRef = useRef(readOnly);
+  const appliedMentionsRef = useRef<readonly string[]>(mentionTitles);
 
   const callbacksRef = useRef({
     onChange,
@@ -267,6 +268,7 @@ export function MarkdownEditorCodeMirror({
       state: buildState(valueRef.current),
       parent: hostRef.current,
     });
+    appliedMentionsRef.current = mentionTitles;
     const contentDom = view.contentDOM as ContentDOMWithRawGetter;
     contentDom[EDITOR_RAW_VALUE_SYMBOL] = () => view.state.doc.toString();
     viewRef.current = view;
@@ -384,7 +386,8 @@ export function MarkdownEditorCodeMirror({
 
   useLayoutEffect(() => {
     const view = viewRef.current;
-    if (!view) return;
+    if (!view || appliedMentionsRef.current === mentionTitles) return;
+    appliedMentionsRef.current = mentionTitles;
     view.dispatch({
       effects: mentionsComp.current.reconfigure(mentionTitlesFacet.of(mentionTitles)),
     });

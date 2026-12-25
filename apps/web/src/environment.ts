@@ -5,13 +5,16 @@ import { isPairConfirmHash } from './pair-url.ts';
 export {
   DRAFT_PREFIX,
   defaultDraftStore,
+  flushPendingDrafts,
   formatDraftAccountScope,
   getDraftAccountScope,
   getDraftStorageNamespace,
   hasUnsavedEphemeralDrafts,
+  invalidateDraftCache,
   isEphemeralDraftAccountScope,
   isUnverifiedAccountScope,
   loadDraft,
+  loadDraftSnapshot,
   resolveAuthenticatedDraftScope,
   saveDraft,
   selectActiveWorkspaceScope,
@@ -22,6 +25,7 @@ export {
   type DraftAccountIdentity,
   type FailedSendRecord,
   type ResolveDraftScopeInput,
+  type SaveDraftOptions,
   type WorkspaceScopeTransition,
 } from './draft-persistence.ts';
 

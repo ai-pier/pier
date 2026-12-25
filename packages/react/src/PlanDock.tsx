@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Message, TurnSummary } from '@ai-pier/core';
 import { selectActivePlan, type ActivePlan } from '@ai-pier/core/timeline';
 import type { PierLocale } from './primitives/shared.ts';
@@ -23,7 +23,7 @@ export interface PlanDockProps {
   className?: string;
 }
 
-export function PlanDock({
+export const PlanDock = memo(function PlanDock({
   sessionId,
   messages,
   turns,
@@ -47,7 +47,7 @@ export function PlanDock({
       className={className}
     />
   ) : null;
-}
+});
 
 function Checklist({
   plan,

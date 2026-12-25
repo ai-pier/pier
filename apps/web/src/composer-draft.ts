@@ -2,18 +2,14 @@ import type { Session, SessionMention } from '@ai-pier/core';
 import { sessionMentionLimits } from '@ai-pier/core';
 import type { PierComposerContextImage, PierComposerContextPayload } from '@ai-pier/core/plugin';
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
-import {
-  DRAFT_PREFIX,
-  getDraftStorageNamespace,
-  loadDraft,
-  readToken,
-  type Draft,
-} from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, readToken } from './environment.ts';
 import {
   combineDraftText,
   composerFocusEvent,
   draftEvent,
   MAX_CONTEXT_TEXT_LENGTH,
+  subscribeComposerDraft,
+  subscribeSentDrafts,
   writeComposerDraft,
 } from './draft-events.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
@@ -24,13 +20,14 @@ export {
   composerFocusEvent,
   draftEvent,
   MAX_CONTEXT_TEXT_LENGTH,
+  subscribeComposerDraft,
+  subscribeSentDrafts,
   writeComposerDraft,
 } from './draft-events.ts';
 
 const supportedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const dataUrlPattern = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i;
 
-let storageListeners = 0;
 let pendingFocusSessionId: string | undefined;
 
 export function hasUnconfirmedComposerSend(sessionId: string): boolean {
@@ -51,26 +48,6 @@ export function requestComposerFocus(sessionId: string): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(composerFocusEvent, { detail: { sessionId: id } }));
   }
-}
-
-function onWindowStorage(event: StorageEvent) {
-  if (event.key !== null && !event.key.startsWith(DRAFT_PREFIX)) return;
-  window.dispatchEvent(new Event(draftEvent));
-}
-
-export function subscribeComposerDraft(listener: () => void) {
-  if (storageListeners === 0) {
-    window.addEventListener('storage', onWindowStorage);
-  }
-  storageListeners += 1;
-  window.addEventListener(draftEvent, listener);
-  return () => {
-    window.removeEventListener(draftEvent, listener);
-    storageListeners = Math.max(0, storageListeners - 1);
-    if (storageListeners === 0) {
-      window.removeEventListener('storage', onWindowStorage);
-    }
-  };
 }
 
 export async function attachDraftImages(id: string, files: readonly File[]): Promise<void> {

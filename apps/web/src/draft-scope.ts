@@ -7,16 +7,28 @@ import {
 } from './draft-schema.ts';
 
 let activeAccountScope = '';
+const beforeScopeChangeHooks = new Set<() => void>();
+
+export function registerBeforeDraftScopeChange(hook: () => void): () => void {
+  beforeScopeChangeHooks.add(hook);
+  return () => {
+    beforeScopeChangeHooks.delete(hook);
+  };
+}
 
 export function getDraftAccountScope(): string {
   return activeAccountScope;
 }
 
 export function setDraftAccountScope(scopeOrIdentity?: string | DraftAccountIdentity | null): void {
-  activeAccountScope =
+  const next =
     typeof scopeOrIdentity === 'string'
       ? scopeOrIdentity.trim()
       : formatDraftAccountScope(scopeOrIdentity);
+  if (next !== activeAccountScope) {
+    for (const hook of beforeScopeChangeHooks) hook();
+  }
+  activeAccountScope = next;
 }
 
 export function currentBrowserShareScope(): string {

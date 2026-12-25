@@ -3,13 +3,13 @@ import { useExecutionPresets } from './useExecutionPresets.ts';
 import { presetSelection } from './execution-preset-selection.ts';
 import { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { useMentionPicker } from './useMentionPicker.ts';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { submissionObserved, submissionProgress, type ProviderProfile } from '@ai-pier/core';
 import { PierClientError } from '@ai-pier/sdk';
 import type { ComposerProps } from './composer-types.ts';
 export type { ComposerProps } from './composer-types.ts';
-import { getDraftStorageNamespace, loadDraft, problem } from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, loadDraftSnapshot, problem } from './environment.ts';
 import {
   subscribeComposerDraft,
   subscribeComposerFocus,
@@ -77,8 +77,9 @@ export function useReplyComposer({
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const mountedNamespace = useRef(getDraftStorageNamespace());
-  const snapshot = useSyncExternalStore(subscribe, () => JSON.stringify(loadDraft(id)));
-  const draft: ReturnType<typeof loadDraft> = useMemo(() => JSON.parse(snapshot), [snapshot]);
+  const subscribeDraft = useCallback((listener: () => void) => subscribe(listener, id), [id]);
+  const getDraftSnapshot = useCallback(() => loadDraftSnapshot(id), [id]);
+  const draft = useSyncExternalStore(subscribeDraft, getDraftSnapshot);
   const fileInput = useRef<HTMLInputElement>(null);
   const editorRef = useRef<EditorHandle>(null);
   const formRef = useRef<HTMLFormElement>(null);
@@ -140,10 +141,13 @@ export function useReplyComposer({
   const busy = sendBusy || forkSendMutation.isPending;
   const progress = sendBusy ? submissionProgress(detail, latest.outgoing.requestId) : undefined;
   const acceptedAt = progress?.at ? Date.parse(progress.at) : NaN;
-  const awaitingReply =
-    !stale && progress?.awaitingReply
-      ? { since: Number.isFinite(acceptedAt) ? acceptedAt : undefined }
-      : undefined;
+  const awaitingReply = useMemo(
+    () =>
+      !stale && progress?.awaitingReply
+        ? { since: Number.isFinite(acceptedAt) ? acceptedAt : undefined }
+        : undefined,
+    [stale, progress?.awaitingReply, acceptedAt],
+  );
   const deliveredByRequest =
     !!draft.requestId && submissionObserved(detail.messages, draft.requestId);
   const deliveredFailedRequestId =

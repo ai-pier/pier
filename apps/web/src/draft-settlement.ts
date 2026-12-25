@@ -1,5 +1,5 @@
 import type { Receipt } from '@ai-pier/core';
-import { getDraftStorageNamespace, loadDraft, saveDraft, sentDraftId } from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, sentDraftId } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
 
 const write = writeComposerDraft;
@@ -32,7 +32,7 @@ export function settleDraft(
           current.updatedAt > 0
         ? current.updatedAt
         : Date.now();
-  saveDraft(sentDraftId(id, requestId), {
+  write(sentDraftId(id, requestId), {
     requestId,
     text,
     mentions,

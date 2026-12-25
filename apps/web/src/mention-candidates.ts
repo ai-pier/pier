@@ -17,6 +17,7 @@ export function findActiveMentionQuery(
 ): ActiveMentionRange | null {
   if (caret <= 0 || caret > text.length) return null;
   const floor = Math.max(0, caret - sessionMentionLimits.titleChars - 1);
+  if (text.lastIndexOf('@', caret - 1) < floor) return null;
   for (let i = caret - 1; i >= floor; i--) {
     const ch = text[i];
     if (ch !== ' ' && /\s/.test(ch)) return null;

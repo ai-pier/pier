@@ -45,7 +45,10 @@ export function useMentionPicker({
         .filter(Boolean),
     [mentions, sessionsById],
   );
-  const supported = sessions.some((s) => s.id !== excludeSessionId);
+  const supported = useMemo(
+    () => sessions.some((s) => s.id !== excludeSessionId),
+    [sessions, excludeSessionId],
+  );
   const open = supported && !!input;
   const query = input?.range?.query ?? input?.search ?? '';
   const searching = !!query.trim();
@@ -102,6 +105,10 @@ export function useMentionPicker({
 
   function trackQuery(text: string, caret: number) {
     if (!supported) return;
+    if (caret <= 0 || caret > text.length || text.lastIndexOf('@', caret - 1) < 0) {
+      if (input?.range) close();
+      return;
+    }
     const range = findActiveMentionQuery(text, caret, (phrase) => {
       const needle = phrase.toLowerCase();
       if (mentionTitles.some((title) => needle.startsWith(title.toLowerCase() + ' '))) return false;
