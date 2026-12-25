@@ -584,3 +584,37 @@ test('P2-2: findActiveMentionQuery exits in O(1) bounded window even on 200KB pl
   const active = findActiveMentionQuery('please check @backend', 'please check @backend'.length);
   assert.deepEqual(active, { start: 13, end: 21, query: 'backend' });
 });
+
+test('sentDrafts caches per-session sent keys under active storage sync with 0 localStorage.key() scans', () => {
+  const local = createInstrumentedStorage();
+  const session = createInstrumentedStorage();
+  const now = 1_770_000_000_000;
+  for (let i = 0; i < 40; i++) {
+    local.setItem(
+      `ai-pier.draft.other-${i}`,
+      JSON.stringify({ text: 'payload', updatedAt: now - i * 100 }),
+    );
+  }
+  const store = createDraftStore({
+    storage: local,
+    legacyStorage: session,
+    now: () => now,
+  });
+  store.setStorageSyncActive(true);
+
+  assert.deepEqual(store.sentDrafts('sess-hot'), []);
+  local.resetCounts();
+  session.resetCounts();
+  for (let i = 0; i < 50; i++) {
+    assert.deepEqual(store.sentDrafts('sess-hot'), []);
+  }
+  assert.equal(local.counts.key, 0, 'cached sentDrafts must not scan localStorage.key()');
+  assert.equal(session.counts.key, 0, 'cached sentDrafts must not scan sessionStorage.key()');
+
+  const sentId = store.sentDraftId('sess-hot', 'req-1');
+  store.saveDraft(sentId, { text: 'hello', requestId: 'req-1', submittedAt: now });
+  assert.deepEqual(store.sentDrafts('sess-hot'), [sentId]);
+
+  store.saveDraft(sentId, { text: '' });
+  assert.deepEqual(store.sentDrafts('sess-hot'), []);
+});

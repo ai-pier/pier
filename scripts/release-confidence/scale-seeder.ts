@@ -281,7 +281,7 @@ function seedMattersSqlite(params: {
       `INSERT INTO matters (
         id, parent_id, title, summary, status, sort_order,
         default_max_auto_rounds, auto_wake_supervisors, created_at, updated_at
-      ) VALUES (?, NULL, ?, ?, 'active', ?, 5, 1, ?, ?)`,
+      ) VALUES (?, NULL, ?, ?, 'active', ?, 5, 0, ?, ?)`,
     );
 
     for (let m = 0; m < params.matterCount; m++) {
@@ -321,8 +321,9 @@ function seedMattersSqlite(params: {
       `INSERT INTO matter_delegations (
         id, matter_id, supervisor_session_id, child_session_id,
         goal, acceptance_criteria, status, auto_rounds, max_auto_rounds,
-        last_summary, pending_callback, created_at, updated_at, completed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 5, ?, 0, ?, ?, ?)`,
+        last_child_activity, last_summary, pending_callback, stall_timeout_ms,
+        created_at, updated_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 5, 'idle', ?, 0, 0, ?, ?, ?)`,
     );
 
     const statuses = [

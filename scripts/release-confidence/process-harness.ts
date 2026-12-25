@@ -374,11 +374,30 @@ export async function sampleSteadyState(
  * and only read() returns it) so local_catalog stores the initial lastFailure
  * before steady-state observer cycles run.
  */
+function countHydratedFailedSessions(stateDir: string): number {
+  const dbPath = join(stateDir, 'events.sqlite');
+  if (!existsSync(dbPath)) return 0;
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(DISTINCT session) AS c FROM events WHERE payload LIKE '%"type":"session.failed"%'`,
+      )
+      .get() as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  } catch {
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
 export async function primeFailedSessionDetails(
   baseUrl: string,
   token: string,
   sessionIds: readonly string[],
   batchSize = 10,
+  stateDir?: string,
 ): Promise<{ primed: number; error5xx: number }> {
   const headers = { authorization: `Bearer ${token}` };
   let primed = 0;
@@ -397,9 +416,19 @@ export async function primeFailedSessionDetails(
       else if (status >= 200 && status < 300) primed += 1;
     }
   }
-  // Allow the initial observer detail pass to settle before steady-state sampling begins.
+  // Wait for every primed failed session to complete its one-time initial detail hydration
+  // (which may wait up to one 4s observer cycle for late hints), bounded at 8s so an
+  // infinite storm on unpatched code never blocks and is still caught in steady-state sampling.
   if (primed > 0) {
-    await delay(1_500);
+    if (stateDir) {
+      const deadline = Date.now() + 8_000;
+      while (Date.now() < deadline && countHydratedFailedSessions(stateDir) < primed) {
+        await delay(250);
+      }
+      await delay(300);
+    } else {
+      await delay(1_500);
+    }
   }
   return { primed, error5xx };
 }
@@ -416,10 +445,26 @@ export interface WorldSnapshotProbeResult {
 interface WorldSnapshotShape {
   error?: string;
   snapshot?: {
+    totals?: {
+      unreadLeads?: number;
+    };
     buildings?: Array<{
+      leadWorker?: { sessionId?: string; unread?: boolean };
       workers?: Array<{ sessionId?: string; unread?: boolean }>;
     }>;
   };
+}
+
+function findWorldSnapshotWorker(
+  parsed: WorldSnapshotShape,
+  targetSessionId: string,
+): { sessionId?: string; unread?: boolean } | undefined {
+  for (const building of parsed.snapshot?.buildings ?? []) {
+    if (building.leadWorker?.sessionId === targetSessionId) return building.leadWorker;
+    const match = building.workers?.find((w) => w.sessionId === targetSessionId);
+    if (match) return match;
+  }
+  return undefined;
 }
 
 /**
@@ -435,8 +480,25 @@ export async function probeWorldSnapshotWithReadCursor(
 ): Promise<WorldSnapshotProbeResult> {
   const authHeaders = { authorization: `Bearer ${token}` };
   let had5xx = false;
+  let beforeUnreadLeads: number | undefined;
+  let preFoundUnread = false;
 
   if (targetSessionId) {
+    const preRes = await fetch(`${baseUrl}/api/plugins/world/snapshot`, { headers: authHeaders });
+    if (preRes.status >= 500) had5xx = true;
+    if (preRes.ok) {
+      try {
+        const preParsed = JSON.parse(await preRes.text()) as WorldSnapshotShape;
+        beforeUnreadLeads = preParsed.snapshot?.totals?.unreadLeads;
+        const preWorker = findWorldSnapshotWorker(preParsed, targetSessionId);
+        preFoundUnread = Boolean(preWorker && preWorker.unread === true);
+      } catch {
+        // Ignore pre-probe JSON parse failure; main probe below validates strictly.
+      }
+    } else {
+      await preRes.arrayBuffer();
+    }
+
     const cursorRes = await fetch(`${baseUrl}/api/sessions/read-cursors`, {
       method: 'POST',
       headers: { ...authHeaders, 'content-type': 'application/json' },
@@ -447,6 +509,9 @@ export async function probeWorldSnapshotWithReadCursor(
     });
     if (cursorRes.status >= 500) had5xx = true;
     await cursorRes.arrayBuffer();
+    // Wait past WorldEngine's 1,200ms snapshot cache TTL so the post-cursor fetch rebuilds
+    // fresh read cursors rather than hitting the pre-probe cached snapshot.
+    await delay(1_350);
   }
 
   const startedAt = performance.now();
@@ -468,16 +533,21 @@ export async function probeWorldSnapshotWithReadCursor(
         error = String(parsed.error);
         readCursorHit = false;
       } else if (targetSessionId) {
-        const buildings = parsed.snapshot?.buildings ?? [];
-        let foundWorker: { sessionId?: string; unread?: boolean } | undefined;
-        for (const building of buildings) {
-          const match = building.workers?.find((w) => w.sessionId === targetSessionId);
-          if (match) {
-            foundWorker = match;
-            break;
-          }
-        }
-        readCursorHit = Boolean(foundWorker && foundWorker.unread !== true);
+        const foundWorker = findWorldSnapshotWorker(parsed, targetSessionId);
+        const afterUnreadLeads = parsed.snapshot?.totals?.unreadLeads;
+        const unreadLeadDropped =
+          beforeUnreadLeads !== undefined &&
+          afterUnreadLeads !== undefined &&
+          afterUnreadLeads < beforeUnreadLeads;
+        // On a >WORLD_MAX_BUILDINGS map with 24+ unread matters, marking the lead read drops
+        // its building priority (-380) so another unread building replaces it in the top 23.
+        // Thus either the target stays rendered with unread!==true, OR it was unread before and
+        // dropped out of the top-N unread slots, OR totals.unreadLeads decremented.
+        readCursorHit = Boolean(
+          (foundWorker && foundWorker.unread !== true) ||
+          (preFoundUnread && !foundWorker) ||
+          unreadLeadDropped,
+        );
       }
     } catch (err) {
       error = `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`;
@@ -486,6 +556,7 @@ export async function probeWorldSnapshotWithReadCursor(
   }
 
   const readCursorDegraded = readDaemonLogs().includes('readSessionReadCursors degraded');
+  if (readCursorDegraded) readCursorHit = false;
   return {
     status: res.status,
     ms,

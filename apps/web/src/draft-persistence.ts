@@ -384,6 +384,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     const legacyStore = legacy();
     if (!hasDraftContent(draft)) {
       cache.deleteKey(key);
+      if (id.startsWith(SENT_PREFIX)) cache.clearSent();
       cache.entries.set(key, { draft: EMPTY_DRAFT, serialized: null, dirty: false });
       const hadMem = memory.has(key);
       const hadVolatile = volatileMemory.delete(key);
@@ -414,6 +415,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     const serialized = JSON.stringify(stamped);
     persistSerializedTo(store, key, serialized, prefix);
     cache.entries.set(key, { draft: stamped, serialized, dirty: false });
+    if (id.startsWith(SENT_PREFIX)) cache.clearSent();
   }
 
   function sentDrafts(id: string): string[] {
@@ -421,9 +423,14 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     const sentPrefix = prefix + SENT_PREFIX + encodeURIComponent(id) + ':';
     const store = primary();
     syncScopeAndStorage(store, prefix);
-    const legacyStore = legacy();
     const currentNow = now();
+    if (storageSyncActive) {
+      const cached = cache.sentByPrefix.get(sentPrefix);
+      if (cached && currentNow < cached.earliestExpiryAt) return cached.ids;
+    }
+    const legacyStore = legacy();
     const found = new Set<string>();
+    let earliestExpiryAt = Number.POSITIVE_INFINITY;
 
     const collect = (source: StorageLike | null, migrate: boolean) => {
       for (const key of safeListDraftKeys(source)) {
@@ -436,6 +443,9 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
           cache.deleteKey(key);
           if (parsed?.images?.length) discardOrphanImages(maintenanceCtx, store, parsed.images);
           continue;
+        }
+        if (parsed.updatedAt !== undefined) {
+          earliestExpiryAt = Math.min(earliestExpiryAt, parsed.updatedAt + maxAgeMs);
         }
         if (migrate && safeGetItem(store, key) === null) migrateFromLegacy(key);
         found.add(key.slice(prefix.length));
@@ -452,9 +462,16 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
         cache.deleteKey(key);
         continue;
       }
+      if (parsed.updatedAt !== undefined) {
+        earliestExpiryAt = Math.min(earliestExpiryAt, parsed.updatedAt + maxAgeMs);
+      }
       found.add(key.slice(prefix.length));
     }
-    return [...found];
+    const ids = [...found];
+    if (storageSyncActive) {
+      cache.sentByPrefix.set(sentPrefix, { ids, earliestExpiryAt });
+    }
+    return ids;
   }
 
   function readScopedRaw(logicalId: string): string | null {

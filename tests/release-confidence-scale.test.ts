@@ -214,6 +214,7 @@ test(
       daemon.token,
       seed.failedSessionPublicIds,
       10,
+      seed.stateDir,
     );
     coreApi5xxCount += primed.error5xx;
     assert.equal(primed.primed, 50, 'All 50 failed sessions must be primed via detail read');
@@ -292,7 +293,7 @@ test(
         for (const entry of draftEntries) {
           window.localStorage.setItem(entry.key, entry.value);
         }
-        const counters = { setItem: 0, key: 0, active: false };
+        const counters = { setItem: 0, key: 0, active: false, frameLatencies: [] as number[] };
         const origSetItem = Storage.prototype.setItem;
         const origKey = Storage.prototype.key;
         Storage.prototype.setItem = function patchedSetItem(k: string, v: string) {
@@ -303,6 +304,17 @@ test(
           if (counters.active && this === window.localStorage) counters.key += 1;
           return origKey.call(this, index);
         };
+        window.addEventListener(
+          'keydown',
+          () => {
+            if (!counters.active) return;
+            const started = performance.now();
+            window.requestAnimationFrame(() => {
+              counters.frameLatencies.push(performance.now() - started);
+            });
+          },
+          true,
+        );
         (window as unknown as { __rcTypingCounters: typeof counters }).__rcTypingCounters =
           counters;
       },
@@ -321,15 +333,22 @@ test(
     const composerInput = page.getByTestId('reply-input');
     await composerInput.waitFor({ timeout: 25_000 });
     await composerInput.click();
+    await new Promise((resolve) => setTimeout(resolve, 300));
 
     await page.evaluate(() => {
       const counters = (
         window as unknown as {
-          __rcTypingCounters: { setItem: number; key: number; active: boolean };
+          __rcTypingCounters: {
+            setItem: number;
+            key: number;
+            active: boolean;
+            frameLatencies: number[];
+          };
         }
       ).__rcTypingCounters;
       counters.setItem = 0;
       counters.key = 0;
+      counters.frameLatencies.length = 0;
       counters.active = true;
     });
 
@@ -337,22 +356,30 @@ test(
       'Benchmark typing ninety characters smoothly under heavy scale with fifty ten-kilobyte drafts!';
     assert.ok(typedPayload.length >= 80 && typedPayload.length <= 100);
 
-    const keystrokeLatencies: number[] = [];
     for (const ch of typedPayload) {
-      const t0 = performance.now();
       await page.keyboard.type(ch);
-      keystrokeLatencies.push(performance.now() - t0);
     }
 
-    const typingStats = await page.evaluate(() => {
+    const typingStats = await page.evaluate(async () => {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
       const counters = (
         window as unknown as {
-          __rcTypingCounters: { setItem: number; key: number; active: boolean };
+          __rcTypingCounters: {
+            setItem: number;
+            key: number;
+            active: boolean;
+            frameLatencies: number[];
+          };
         }
       ).__rcTypingCounters;
       counters.active = false;
       const text = document.querySelector('[data-testid="reply-input"]')?.textContent ?? '';
-      return { setItem: counters.setItem, key: counters.key, text };
+      return {
+        setItem: counters.setItem,
+        key: counters.key,
+        text,
+        frameLatencies: [...counters.frameLatencies],
+      };
     });
 
     const typingDroppedChars = typingStats.text.includes(typedPayload)
@@ -385,7 +412,7 @@ test(
       worldReadCursorDegraded: worldProbe.readCursorDegraded,
       typingSetItemCalls: typingStats.setItem,
       typingKeyCalls: typingStats.key,
-      typingKeystrokeP95Ms: computePercentile(keystrokeLatencies, 95),
+      typingKeystrokeP95Ms: computePercentile(typingStats.frameLatencies, 95),
       typingDroppedChars,
     };
 

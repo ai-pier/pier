@@ -284,6 +284,7 @@ async function runCanary() {
         daemon.token,
         failedSessionPublicIds,
         10,
+        stateDir,
       );
       coreApi5xxCount += primed.error5xx;
     }

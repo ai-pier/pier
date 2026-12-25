@@ -180,15 +180,22 @@ export function isCriticalDraftChange(prev: Draft | undefined, next: Draft): boo
   return false;
 }
 
+export interface CachedSentDraftsEntry {
+  ids: string[];
+  earliestExpiryAt: number;
+}
+
 export interface DraftHotCache {
   entries: Map<string, CachedDraftEntry>;
   dirty: Map<string, DirtyDraftEntry>;
   knownPersisted: Set<string>;
+  sentByPrefix: Map<string, CachedSentDraftsEntry>;
   scheduleFlush(flush: () => void, delayMs: number): void;
   cancelFlushTimer(): void;
   ensurePageFlushListeners(flush: () => void): void;
   shouldRunMaintenance(key: string, currentNow: number, intervalMs: number): boolean;
   markMaintenanceRun(currentNow: number): void;
+  clearSent(): void;
   deleteKey(key: string): void;
   invalidate(storageKey?: string): void;
   invalidateClean(): void;
@@ -199,6 +206,7 @@ export function createDraftHotCache(): DraftHotCache {
   const entries = new Map<string, CachedDraftEntry>();
   const dirty = new Map<string, DirtyDraftEntry>();
   const knownPersisted = new Set<string>();
+  const sentByPrefix = new Map<string, CachedSentDraftsEntry>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let lastMaintenanceAt: number | null = null;
   let boundWindow: object | null = null;
@@ -252,10 +260,15 @@ export function createDraftHotCache(): DraftHotCache {
     lastMaintenanceAt = currentNow;
   }
 
+  function clearSent(): void {
+    sentByPrefix.clear();
+  }
+
   function deleteKey(key: string): void {
     entries.delete(key);
     dirty.delete(key);
     knownPersisted.delete(key);
+    if (key.includes('sent:')) sentByPrefix.clear();
     if (dirty.size === 0) cancelFlushTimer();
   }
 
@@ -267,6 +280,7 @@ export function createDraftHotCache(): DraftHotCache {
     entries.clear();
     dirty.clear();
     knownPersisted.clear();
+    sentByPrefix.clear();
     cancelFlushTimer();
   }
 
@@ -277,6 +291,7 @@ export function createDraftHotCache(): DraftHotCache {
         knownPersisted.delete(key);
       }
     }
+    sentByPrefix.clear();
   }
 
   function resetAll(): void {
@@ -288,11 +303,13 @@ export function createDraftHotCache(): DraftHotCache {
     entries,
     dirty,
     knownPersisted,
+    sentByPrefix,
     scheduleFlush,
     cancelFlushTimer,
     ensurePageFlushListeners,
     shouldRunMaintenance,
     markMaintenanceRun,
+    clearSent,
     deleteKey,
     invalidate,
     invalidateClean,
