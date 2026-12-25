@@ -76,9 +76,9 @@ export function register(host: PierWebPluginHost) {
       zh: '2.5D 像素赛博工坊 / 田园咖啡馆 / 海上方舟实时模拟世界',
       en: 'Gamified 2.5D pixel simulation (Cyber Foundry, Sunny Cafe & Ocean Ark skins)',
     },
-    icon: 'sparkles',
-    order: 85,
-    placement: 'secondary',
+    icon: 'layers',
+    order: 35,
+    placement: 'primary',
     keepMounted: false,
     mount(container, initialCtx) {
       const root = createRoot(container, {
