@@ -568,13 +568,18 @@ test('cross-version WebSocket compatibility: new Node connects and sends device.
     newHub.store.close();
   });
   const { link } = await newHub.client.deviceInvitation(newHub.url);
+  let newNodeConnected = false;
+  newNode.node.onStatusChange((st) => {
+    if (st === 'connected') newNodeConnected = true;
+  });
   await newNode.client.joinDevice(link);
   const remoteId = newNode.store.id;
   const waitOnline = Date.now() + 8_000;
-  while (!newHub.hub.online(remoteId) && Date.now() < waitOnline) {
+  while ((!newHub.hub.online(remoteId) || !newNodeConnected) && Date.now() < waitOnline) {
     await delay(25);
   }
   assert.equal(newHub.hub.online(remoteId), true);
+  assert.equal(newNodeConnected, true);
   const afterHandshake = await newHub.store.get(remoteId);
   assert.equal(afterHandshake?.maintenance?.state, 'failed');
   assert.equal(afterHandshake?.maintenance?.kind, 'restart');

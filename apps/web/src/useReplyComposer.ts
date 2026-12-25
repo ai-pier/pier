@@ -157,7 +157,9 @@ export function useReplyComposer({
       ? draft.failedSend.requestId
       : undefined;
   const delivered = deliveredByRequest || !!deliveredFailedRequestId;
-  const awaitingDelivery = sendBusy && draft.requestId === latest.outgoing.requestId && !progress;
+  const failedCurrentRequest = !!draft.requestId && draft.failedSend?.requestId === draft.requestId;
+  const awaitingDelivery =
+    sendBusy && draft.requestId === latest.outgoing.requestId && !progress && !failedCurrentRequest;
   const mutation = useSessionSend(
     detail,
     client,
