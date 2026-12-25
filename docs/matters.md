@@ -91,6 +91,8 @@ flowchart TB
 
 ### 零污染、低侵入与可插拔架构底线
 
+> 深度架构与源码级机制解析见独立文档：**[零入侵理念与控制面协作原理](./zero-intrusion.md)**（涵盖四层注入边界、事件驱动回调状态机、`callbackBatchWindowMs` 合批窗口、`stallTimeoutMs` 看门狗与按需拉取共享记忆）。
+
 - **原生零干扰，随时无感切换**：普通独立会话与纯归档（`organize`）会话**零上下文注入**，完全原样透传底层运行时，不稀释上下文窗口也不影响模型原生效果，随时可切回原生终端或桌面端继续工作。
 - **协作按需拉取，拒绝每轮灌水**：协作模式（`collaborate`）仅在首轮或后绑定首次续聊时附加一次性 `<pier-matter>` 轻量指针；通过 `matter_bootstrap` / `matter_assign(role="coordinator")` / `pier matter start --session` / `pier matter assign --role coordinator` 原地升格主控时，接口回执会立即返回完整主控协作指令 `instruction`（含主控分工与角色约束）以及简短 `coordinatorHint`（由当前会话经 MCP 自升格时同步标记已引入，避免下一轮重复注入），记忆正文与花名册全程由 Agent 按需拉取，不耦合任何 Runtime 适配器。
 - **状态彻底隔离**：事项树、继承记忆、会话花名册与托管单全部存储在独立的 `<stateDir>/matters.sqlite`，绝不修改 `pier.sqlite` 或任何原生 Agent 文件；运行 `pier plugin remove matters` 并重启即可无痕停用。
@@ -437,7 +439,8 @@ flowchart TB
 
 核心治理机制说明：
 
-- **不打断正在对话的主控（合并回调）**：主控处于 `running` 或 `waiting-approval` 时，多个子会话陆续完成会静默排队；等主控回到 `idle` 后，引擎在去抖窗口（默认 `800 ms`，可通过插件选项 `coalesceMs` 配置）内合并为**一条** `<pier-matter-events>` 唤醒主控，绝不抢断你正在和主控的对话。
+- **不打断正在对话的主控（事件驱动合并回调）**：托管状态持久化在独立 `matters.sqlite`，引擎直接监听底层原生运行时的真实状态变更（子会话无需在 Prompt 中背诵回调指令）。主控处于 `running` 或 `waiting-approval` 时，多个子会话陆续完成会静默排队；等主控回到 `idle` 后，引擎在基础去抖窗口（默认 `coalesceMs = 800 ms`）与事项策略配置的并行合批窗口（`callbackBatchWindowMs`，可配 `0..60_000 ms`）内把同批子会话的结构化回执（`receipt` / `doneWhen` 摘要）合并为**一条** `<pier-matter-events>` 唤醒主控；紧急审批、人工升级或最后一个运行中的并行子会话停稳时立即投递，绝不抢断你正在和主控的对话。
+- **守护进程级无进展看门狗（`stallTimeoutMs`）**：控制面独立追踪托管子会话的实质进展（新回复、回合结束、回执更新与验收项核销），超过 `stallTimeoutMs` 无进展自动提醒主控或升级 `needs-human`，全程消耗 0 轮 LLM 轮询。
 - **中层防提前冒泡**：递归派发的中层主控（`childRole: "coordinator"`）在自身还有未完结的下级托管单时，其阶段性空闲**不会**提前惊动上级主控；待所有下级托管完结并完成总结后，才向上汇报。
 - **原生审批透传（`waiting-approval`）**：子会话触发原生审批时，托管状态同步变为 `waiting-approval` 并浮出到工作台等待人工审批；开启自动唤醒时会同步知会主控（不消耗自动验收轮次），审批决定权始终归用户。
 - **待人工拍板（`needs-human`）与会话顶部行动卡**：当触发自动推进上限熔断（默认 `maxAutoRounds = 20`，可配 `0..100`）、自动唤醒失败或主控调用 `matter_escalate` / `pier matter escalate` 时，托管单进入 `needs-human` 并去重汇入工作台「待介入」（同一托管单严格只归属子会话计数一次，绝不重复算到主控上）。打开子会话或主控会话时，顶部 `thread.top` 均会渲染结构化**待拍板行动卡**，展示任务目标、升级原因、轮次计数与可点击的**建议选项按钮**（点击选项自动发送拍板意见、重置轮次并恢复 `active`），以及一键 **「标为已完成」**、**「恢复托管」**、**「取消托管」**。直接向子会话发送消息会保留待拍板状态。

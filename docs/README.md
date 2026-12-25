@@ -12,8 +12,9 @@ AI Pier 是**开放的多设备 Agent 指挥作战与会话协同底座**。以�
 
 | Topic / 主题                                                                           | English                                                      | 简体中文                                               |
 | -------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------ |
+| **Zero-Intrusion Philosophy & Control-Plane Mechanics** / 零入侵理念与控制面协作原理   | [zero-intrusion.en.md](./zero-intrusion.en.md)               | [zero-intrusion.md](./zero-intrusion.md)               |
 | **Workspace, Tools Menu, Gateways & Sharing** / 工作区、工具菜单、通道与单会话分享     | [workspace.en.md](./workspace.en.md)                         | [workspace.md](./workspace.md)                         |
-| **PierPlugin v1 & 8 Official Plugins** / 全栈插件标准与 8 大官方插件                   | [plugins.en.md](./plugins.en.md)                             | [plugins.md](./plugins.md)                             |
+| **PierPlugin v1 & 10 Official Plugins** / 全栈插件标准与 10 大官方插件                 | [plugins.en.md](./plugins.en.md)                             | [plugins.md](./plugins.md)                             |
 | **Matters, Shared Memory & Coordinator Playbook** / 事项、共享记忆与主控协调器最佳实践 | [matters.en.md](./matters.en.md)                             | [matters.md](./matters.md)                             |
 | **Multi-Device Hub, Pairing & Subpath Proxy** / 多设备汇总中心、配对与子路径反代       | [multi-device.en.md](./multi-device.en.md)                   | [multi-device.md](./multi-device.md)                   |
 | **Zero-Server Personal Hub (Tailscale)** / 零服务器个人多设备方案（Tailscale）         | [zero-server-tailscale.en.md](./zero-server-tailscale.en.md) | [zero-server-tailscale.md](./zero-server-tailscale.md) |

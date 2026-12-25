@@ -25,6 +25,7 @@ export {
 
 export type BuiltinDocSlug =
   | 'quick-start'
+  | 'zero-intrusion'
   | 'workspace'
   | 'plugins'
   | 'matters'
@@ -73,6 +74,19 @@ export const docCatalog: readonly DocNavItem[] = [
       en: 'Paste-to-Agent or one-command npx setup (auto-adapts to local & SSH devboxes), browser showcase, and SDK scripts.',
     },
     githubPath: { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
+  },
+  {
+    slug: 'zero-intrusion',
+    group: 'start',
+    title: {
+      zh: '零入侵理念与控制面协作原理',
+      en: 'Zero-Intrusion Philosophy & Mechanics',
+    },
+    summary: {
+      zh: '为什么 AI Pier 拒绝向会话偷偷塞入 Prompt，以及如何基于事件状态机、合并窗口与按需拉取实现自动回调与多 Agent 协作。',
+      en: 'Why AI Pier refuses hidden prompt injection, and how event-driven state machines, batch windows & pull-first memory power callbacks and collaboration.',
+    },
+    githubPath: { zh: 'docs/zero-intrusion.md', en: 'docs/zero-intrusion.en.md' },
   },
   {
     slug: 'workspace',
@@ -214,6 +228,8 @@ export const docBySlug = new Map<DocSlug, DocNavItem>(docCatalog.map((item) => [
 
 /** Map repository markdown filenames to internal docs portal slugs. */
 export const mdFilenameToSlug: Record<string, DocSlug> = {
+  'zero-intrusion.md': 'zero-intrusion',
+  'zero-intrusion.en.md': 'zero-intrusion',
   'workspace.md': 'workspace',
   'workspace.en.md': 'workspace',
   'plugins.md': 'plugins',

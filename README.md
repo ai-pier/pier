@@ -47,6 +47,16 @@ _AI Pier brings your native Codex, Claude Code, Agy, Gemini, and OpenCode sessio
 | **3. Quota Protection & Seamless Continuity**       | Unifies shared quota views across runtimes, keeps routine child tasks from burning heavy reasoning tiers, and lets you switch to another provider/model with context intact — or hand an active Matter to a fresh coordinator in one click when hitting quota or rate limits       | Keep moving through quota limits and rate throttling without re-explaining your work                      |
 | **4. Plain-Language Setup & Fast Mobile Workbench** | Configure schedules, notifications, sync, and rules in plain language through your coordinator (secrets stay isolated in local `0600` forms); fast mobile web workbench with local file and `.pdf` preview                                                                         | Skip dense settings forms; review, approve, and reply smoothly from your phone browser                    |
 
+### Design Philosophy: Zero Prompt Injection & Control-Plane Collaboration
+
+AI Pier separates the **Control Plane** from the **Context Plane**:
+
+- **Zero hidden prompt injection by default**: standalone sessions and default Matter `organize` bindings add **0 bytes** to your prompt context, preserving native model reasoning and **95.1%–96.7%** KV-Cache hit rates.
+- **Event-driven callbacks**: delegation states persist in isolated `matters.sqlite`; the daemon listens directly to native runtime transitions (`idle`, `waiting-approval`, `failed`) and `stallTimeoutMs` watchdogs, merging sibling receipts within `callbackBatchWindowMs` into one `<pier-matter-events>` wakeup — zero callback prompt coaching, zero polling.
+- **Pull-first shared memory & explicit `@mention`**: opt-in `collaborate` threads receive a one-time compact `<pier-matter>` role & `memory_keys` pointer, pulling full memory or peer context on demand via `matter_context` / `session_read`, while `@mention` stays explicitly scoped (`auto` / `reference` / `summary`).
+
+Read the full deep dive in **[Zero-Intrusion Philosophy & Control-Plane Mechanics](./docs/zero-intrusion.en.md)**.
+
 ### How a Matter Works (Only 2 Things to Know)
 
 Think of a **Matter** as a dedicated long-lived workspace for **an entire product or ongoing theme** (rather than a disposable one-off ticket). Inside any Matter, there are only two moving parts:
@@ -326,20 +336,21 @@ pier plugin add matters terminal preview files git screen cron usage notify sync
 
 Full bilingual documentation is indexed in [docs/README.md](./docs/README.md):
 
-| Topic                                             | English                                                                | 简体中文                                                         |
-| ------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| **Using the Workspace & Sharing**                 | [docs/workspace.en.md](./docs/workspace.en.md)                         | [docs/workspace.md](./docs/workspace.md)                         |
-| **Matters, Shared Memory & Coordinator Playbook** | [docs/matters.en.md](./docs/matters.en.md)                             | [docs/matters.md](./docs/matters.md)                             |
-| **Multi-Device Hub & Pairing**                    | [docs/multi-device.en.md](./docs/multi-device.en.md)                   | [docs/multi-device.md](./docs/multi-device.md)                   |
-| **Zero-Server Personal Hub (Tailscale)**          | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) |
-| **CLI, MCP & HTTP API Reference**                 | [docs/api.en.md](./docs/api.en.md)                                     | [docs/api.md](./docs/api.md)                                     |
-| **Agent CLI Skill (`ai-pier`)**                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             |
-| **Architecture, Lifecycle & Embedding**           | [docs/architecture.md](./docs/architecture.md)                         | [docs/integration.md](./docs/integration.md)                     |
-| **PierPlugin v1 & Official Plugins**              | [docs/plugins.en.md](./docs/plugins.en.md)                             | [docs/plugins.md](./docs/plugins.md)                             |
-| **Runtime Extensions (Protocol v1)**              | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       |
-| **Provider & CLI Extensions (Plugins)**           | [docs/extensions.en.md](./docs/extensions.en.md)                       | [docs/extensions.md](./docs/extensions.md)                       |
-| **Development, Testing, Packaging & Releases**    | [docs/development.en.md](./docs/development.en.md)                     | [docs/development.md](./docs/development.md)                     |
-| **Package Naming & Scope Boundaries**             | —                                                                      | [docs/naming.md](./docs/naming.md)                               |
+| Topic                                                   | English                                                                | 简体中文                                                         |
+| ------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Zero-Intrusion Philosophy & Control-Plane Mechanics** | [docs/zero-intrusion.en.md](./docs/zero-intrusion.en.md)               | [docs/zero-intrusion.md](./docs/zero-intrusion.md)               |
+| **Using the Workspace & Sharing**                       | [docs/workspace.en.md](./docs/workspace.en.md)                         | [docs/workspace.md](./docs/workspace.md)                         |
+| **Matters, Shared Memory & Coordinator Playbook**       | [docs/matters.en.md](./docs/matters.en.md)                             | [docs/matters.md](./docs/matters.md)                             |
+| **Multi-Device Hub & Pairing**                          | [docs/multi-device.en.md](./docs/multi-device.en.md)                   | [docs/multi-device.md](./docs/multi-device.md)                   |
+| **Zero-Server Personal Hub (Tailscale)**                | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) |
+| **CLI, MCP & HTTP API Reference**                       | [docs/api.en.md](./docs/api.en.md)                                     | [docs/api.md](./docs/api.md)                                     |
+| **Agent CLI Skill (`ai-pier`)**                         | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             |
+| **Architecture, Lifecycle & Embedding**                 | [docs/architecture.md](./docs/architecture.md)                         | [docs/integration.md](./docs/integration.md)                     |
+| **PierPlugin v1 & Official Plugins**                    | [docs/plugins.en.md](./docs/plugins.en.md)                             | [docs/plugins.md](./docs/plugins.md)                             |
+| **Runtime Extensions (Protocol v1)**                    | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       |
+| **Provider & CLI Extensions (Plugins)**                 | [docs/extensions.en.md](./docs/extensions.en.md)                       | [docs/extensions.md](./docs/extensions.md)                       |
+| **Development, Testing, Packaging & Releases**          | [docs/development.en.md](./docs/development.en.md)                     | [docs/development.md](./docs/development.md)                     |
+| **Package Naming & Scope Boundaries**                   | —                                                                      | [docs/naming.md](./docs/naming.md)                               |
 
 ---
 

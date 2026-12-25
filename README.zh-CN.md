@@ -47,6 +47,16 @@ _AI Pier 把你本机与远端电脑上的 Codex、Claude Code、Agy、Gemini、
 | **3. 配额保护与额度耗尽一键接续**        | 聚合多端共享额度视图、避免子会话无意沿用过重推理档位浪费额度；遇到模型额度耗尽或限流时，一键带着原会话上下文无缝换通道/换模型继续，或一键把在途事项交给新主控接棒                            | 告别额度踩坑与限流中断，不断上下文无缝切走继续干活                                      |
 | **4. 一句话配能力 + 手机一等公民体验**   | 直接用自然语言让主控代配定时任务、通知、同步与规则（凭据本地独立保存）；手机浏览器打开轻快，原生支持审批、拍板、裸路径本地文件与 `.pdf` 产物预览                                             | 告别繁琐设置表单；通勤拿手机就能看清进展、点选拍板、继续对话                            |
 
+### 核心理念：零 Prompt 污染与控制面协作
+
+AI Pier 将**控制面（Control Plane）**与**上下文面（Context Plane）**彻底分离：
+
+- **默认严格 0 字节注入**：日常独立对话与事项默认归类（`organize`）一字节都不写入上下文，原样直达底层原生运行时，完整保留模型推理质量与 **95.1%–96.7%** 的 KV-Cache 命中率。
+- **事件驱动自动回调**：托管状态持久化在独立 `matters.sqlite`，守护进程直接监听底层原生运行时事件（`idle` / `waiting-approval` / `failed`）与 `stallTimeoutMs` 看门狗，按 `callbackBatchWindowMs` 合批推送 `<pier-matter-events>` 回执给主控——子会话无需背诵回调指令，主控无需轮询。
+- **按需拉取共享记忆与显式 `@mention`**：仅显式协作（`collaborate`）首轮附一条一次性 `<pier-matter>` 角色与 `memory_keys` 指针，完整记忆与邻居进展由 Agent 按需调用 `matter_context` / `session_read` 拉取，跨会话 `@mention` 显式可控（`auto` / `reference` / `summary`）。
+
+完整原理解析见 **[零入侵理念与控制面协作原理](./docs/zero-intrusion.md)**。
+
 ### 「事项」怎么用？（只需理解 2 样东西）
 
 把**事项（Matter）**当成围绕**一整个产品或长期主题**建立的独立工作空间，随日常推进长期演进。进入一个事项，只需要理解两样东西：
@@ -344,6 +354,7 @@ pier plugin add matters terminal preview files git screen cron usage notify sync
 
 | 主题                                | 简体中文                                                         | English                                                                |
 | ----------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| **零入侵理念与控制面协作原理**      | [docs/zero-intrusion.md](./docs/zero-intrusion.md)               | [docs/zero-intrusion.en.md](./docs/zero-intrusion.en.md)               |
 | **使用会话工作区与单会话分享**      | [docs/workspace.md](./docs/workspace.md)                         | [docs/workspace.en.md](./docs/workspace.en.md)                         |
 | **事项、共享记忆与主控最佳实践**    | [docs/matters.md](./docs/matters.md)                             | [docs/matters.en.md](./docs/matters.en.md)                             |
 | **多设备汇总中心与配对**            | [docs/multi-device.md](./docs/multi-device.md)                   | [docs/multi-device.en.md](./docs/multi-device.en.md)                   |

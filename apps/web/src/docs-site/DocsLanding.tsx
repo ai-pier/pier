@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
+import type { ArchViewId } from './arch-types.ts';
 import {
   journeyCards,
   packageMatrix,
@@ -13,6 +14,7 @@ import {
 } from './catalog.ts';
 import { LiveWorkbench } from './LiveWorkbench.tsx';
 import { TRUST_CARDS } from './live-workbench-data.ts';
+import { ZeroIntrusionSection } from './ZeroIntrusionSection.tsx';
 
 function CopySnippetBox({
   code,
@@ -65,6 +67,7 @@ export function DocsLanding({
   mergedQuickStartTabs,
   demoHref,
   onNavigateDoc,
+  onNavigateArchitecture,
 }: {
   locale: UiLocale;
   isEn: boolean;
@@ -75,6 +78,7 @@ export function DocsLanding({
   mergedQuickStartTabs: readonly QuickStartTab[];
   demoHref: (view?: 'console' | 'mesh') => string;
   onNavigateDoc: (slug: DocSlug) => void;
+  onNavigateArchitecture?: (tab?: ArchViewId) => void;
 }) {
   const [selectedQuickTab, setSelectedQuickTab] = useState<string | null>(null);
   const imgSrc = (name: string) =>
@@ -208,6 +212,13 @@ export function DocsLanding({
             );
           })}
         </div>
+
+        <ZeroIntrusionSection
+          locale={locale}
+          isEn={isEn}
+          onNavigateDoc={onNavigateDoc}
+          onNavigateArchitecture={onNavigateArchitecture}
+        />
       </section>
 
       {/* Interactive 4-Scenario Quick Start Terminal */}

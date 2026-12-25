@@ -64,6 +64,8 @@ Reference peer sessions across machines without copying opaque session IDs:
 - **Clean inline chips & live preview**: Drafts and sent bubbles render crisp `@SessionTitle` chips (hiding the raw machine envelope); clicking any chip opens a live slide-over preview drawer without losing your place.
 - **Silent smart resolution**: On the same device or when the receiver has Pier MCP enabled, Pier sends a lightweight pure reference (zero token bloat); when mentioning a session on another machine from a non-MCP session, the hub automatically attaches a concise latest-conclusion digest. Developers can explicitly override via CLI (`--mention <id[:auto|reference|summary]>`), SDK, or MCP. Single-session share guests are blocked (`403`).
 
+> To see how AI Pier keeps standalone sessions strictly 0-byte injected while powering event-driven callbacks and pull-first collaboration in the control plane, read [Zero-Intrusion Philosophy & Control-Plane Mechanics](./zero-intrusion.en.md).
+
 ## Creating & Continuing Native Sessions
 
 Click **新建 (New)** to start a session on the local machine or any online paired node that supports collaborative creation:

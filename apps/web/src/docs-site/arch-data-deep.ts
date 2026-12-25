@@ -103,18 +103,18 @@ per_turn_wrapper:       (none · 0 bytes)`,
         title: { zh: '3. 跨会话上下文按需引用', en: '3. Opt-In Cross-Session Context' },
         badge: { zh: '仅在你显式 @ 时触发', en: 'Explicit @ Only' },
         summary: {
-          zh: '日常单会话完全安静；只有在你主动敲 @ 提及另一台设备会话或启用 MCP 时，才按最小 Token 开销传递引用。',
-          en: 'Silent by default; only when you explicitly type @session or enable MCP does Pier attach minimal cross-session references.',
+          zh: '日常单会话完全安静；只有在你主动敲 @ 提及另一台设备会话或显式指定 mode（auto / reference / summary）时，才按最小 Token 开销传递引用。',
+          en: 'Silent by default; only when you explicitly type @session or set mode (auto / reference / summary) does Pier attach minimal cross-session references.',
         },
         wireSampleLabel: {
           zh: '按场景自动省 Token 策略',
           en: 'Smart Token-Saving Handoff',
         },
         wireSample: {
-          zh: `同机或已开 MCP  → 仅传轻量 sessionId 引用，Agent 按需 session_read
-跨机且未开 MCP  → 自动提取目标最近结论精炼摘要，一次直达`,
-          en: `Same device or MCP enabled → Lightweight sessionId ref (agent pulls via session_read)
-Cross-device without MCP   → Auto-attaches concise conclusion digest once`,
+          zh: `mode=auto（默认）: 同机或已开 MCP → 仅传轻量 reference；跨机无 MCP → 精炼摘要
+mode=reference / summary → 由调用方显式锁定引用或摘要范围`,
+          en: `mode=auto (default): same-device or MCP → lightweight ref; cross-device non-MCP → digest
+mode=reference / summary → caller explicitly controls reference vs. digest scope`,
         },
         bullets: {
           zh: [
@@ -161,8 +161,11 @@ Stop AI Pier daemon              → All native sessions & repos keep working 10
         primitives: ['NativeObserver', 'Origin Write Lock', 'Zero Lock-In'],
       },
     ],
-    docSlug: 'matters',
-    docLabel: { zh: '查看极低侵入与零污染边界文档 →', en: 'Read Minimal-Intrusion Philosophy →' },
+    docSlug: 'zero-intrusion',
+    docLabel: {
+      zh: '阅读零入侵理念与控制面协作原理 →',
+      en: 'Read Zero-Intrusion Philosophy & Mechanics →',
+    },
   },
   {
     id: 'matters',
@@ -269,40 +272,38 @@ Host Web / Core / SDK     ← Rendered via generic slots, zero hardcoded terms`,
         id: 'retrieval',
         icon: 'network',
         tone: 'mesh',
-        title: { zh: '3. 记忆与花名册全程按需拉取', en: '3. Pull-First Shared Memory & Roster' },
-        badge: { zh: 'MCP / CLI 按需读取', en: 'Pull via MCP / CLI' },
+        title: {
+          zh: '3. 事件驱动回调 + 记忆按需拉取',
+          en: '3. Event-Driven Callbacks & Pull-First Memory',
+        },
+        badge: { zh: '状态机回调 · 按需读取', en: 'State Machine · Pull-First' },
         summary: {
-          zh: 'Agent 仅在需要对齐目标、排查跨会话状态或做阶段验收时主动调用 matter_context / session_read / pier matter show 拉取所需片段。',
-          en: 'Agents call matter_context, session_read, or pier matter show only when they need shared goals, active roster notes, or peer context.',
+          zh: '自动回调由守护进程监听底层原生状态与 stallTimeoutMs 看门狗驱动，按 callbackBatchWindowMs 合并回执唤醒主控；共享记忆与花名册全程按需调用 matter_context / session_read 拉取。',
+          en: 'Callbacks run on daemon runtime-event listeners, stallTimeoutMs watchdogs, and callbackBatchWindowMs batching — zero prompt coaching; shared memory and rosters stay strictly pull-based via matter_context / session_read.',
         },
         wireSampleLabel: {
-          zh: '拉取优先协作链路',
-          en: 'Pull-First Collaboration Flow',
+          zh: '控制面回调与按需拉取链路',
+          en: 'Control-Plane Callback & Pull-First Flow',
         },
         wireSample: {
-          zh: `1. matter_context({ onlyActive: true })   → 拉取精简花名册与祖先继承记忆
-2. session_read(staleSessionId)           → 仅深读相关且过期的子会话
-3. matter_session_note(...)               → 回写简短阶段结论供同组复用`,
-          en: `1. matter_context({ onlyActive: true }) → Pull active roster & inherited memory
-2. session_read(staleSessionId)         → Deep-read only relevant stale sessions
-3. matter_session_note(...)             → Write concise milestone note for peers`,
+          zh: `子会话 native idle → matters.sqlite(active→reviewing) → callbackBatchWindowMs 合批 → <pier-matter-events>
+主控按需拉取 → matter_context({ onlyActive: true }) / session_read(childId) → matter_session_note(...)`,
+          en: `Child native idle → matters.sqlite (active→reviewing) → callbackBatchWindowMs batch → <pier-matter-events>
+Coordinator pulls on demand → matter_context({ onlyActive: true }) / session_read(childId) → matter_session_note(...)`,
         },
         bullets: {
           zh: [
+            '子会话无需在 Prompt 里背诵回调指令，主控无需轮询；紧急审批与最后一个并行子任务零等待直达。',
             '支持 onlyActive / query / includeDescendants 过滤大事项花名册，避免无关已完成会话占满上下文。',
             '共享记忆支持自定义 MatterMemoryStore 适配器无缝替换后端，无需耦合运行时。',
           ],
           en: [
+            'Children need zero callback prompt coaching and coordinators never poll; urgent approvals and final siblings flush immediately.',
             'Filters large rosters with onlyActive, query, and includeDescendants so finished sessions never waste tokens.',
             'Pluggable MatterMemoryStore lets teams swap memory backends without touching any runtime adapter.',
           ],
         },
-        primitives: [
-          'matter_context',
-          'matter_dispatch',
-          'matter_session_note',
-          'MatterMemoryStore',
-        ],
+        primitives: ['callbackBatchWindowMs', 'stallTimeoutMs', 'matter_context', 'session_read'],
       },
       {
         id: 'native-switch',

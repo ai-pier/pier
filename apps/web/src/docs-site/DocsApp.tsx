@@ -21,6 +21,7 @@ import {
 } from './catalog.ts';
 import { DocsLanding } from './DocsLanding.tsx';
 import { extractToc, MarkdownView } from './MarkdownView.tsx';
+import { DocsArchCallout } from './ZeroIntrusionSection.tsx';
 
 type DocsBundle = Record<DocSlug, Record<UiLocale, string>>;
 
@@ -423,6 +424,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
           mergedQuickStartTabs={mergedQuickStartTabs}
           demoHref={demoHref}
           onNavigateDoc={navigateDoc}
+          onNavigateArchitecture={navigateArchitecture}
         />
       ) : route.page === 'architecture' ? (
         <ArchitectureInteractive
@@ -493,25 +495,11 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
               )}
             </div>
 
-            {currentDoc?.slug === 'architecture' && (
-              <div className="docs-arch-callout">
-                <span>
-                  <strong>{isEn ? 'Visual Explorer: ' : '交互式浏览：'}</strong>
-                  {isEn
-                    ? 'Inspect the 4 substrate layers, multi-device topology, minimal-intrusion mode comparison, and invariants interactively.'
-                    : '可视化点选四层开放底座、多设备联邦拓扑、极低侵入对比与工程不变量。'}
-                </span>
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="docs-open-interactive-arch"
-                  onClick={() => navigateArchitecture('layers')}
-                >
-                  <Icon name="layers" size={13} />
-                  <span>{isEn ? 'Open Interactive Architecture →' : '打开交互式架构总览 →'}</span>
-                </button>
-              </div>
-            )}
+            <DocsArchCallout
+              slug={currentDoc?.slug}
+              isEn={isEn}
+              onOpenArchitecture={navigateArchitecture}
+            />
 
             {bundleError ? (
               <p role="alert" className="problem">

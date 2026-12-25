@@ -4,6 +4,7 @@ import { parseDemoChannelTab } from './build-overlay-demo.mjs';
 
 export const BUILTIN_DOC_SOURCES = {
   'quick-start': { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
+  'zero-intrusion': { zh: 'docs/zero-intrusion.md', en: 'docs/zero-intrusion.en.md' },
   workspace: { zh: 'docs/workspace.md', en: 'docs/workspace.en.md' },
   plugins: { zh: 'docs/plugins.md', en: 'docs/plugins.en.md' },
   matters: { zh: 'docs/matters.md', en: 'docs/matters.en.md' },
