@@ -34,12 +34,12 @@ import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MattersStoreLike } from './store-types.ts';
 import { emitFollowup, emitTransition } from './events.ts';
 import { StallWatchdog, advanceStallProgress, type StallProgressKind } from './stall-watchdog.ts';
+import { SupervisorRecovery } from './supervisor-recovery.ts';
 
 const HUMAN_SEND_BUSY_GRACE_MS = 1200;
-const TRANSIENT_WAKE_RETRY_LIMIT = 10;
-const TRANSIENT_WAKE_BASE_DELAY_MS = 1500;
-const TRANSIENT_WAKE_MAX_DELAY_MS = 3000;
-const TRANSIENT_WAKE_STEP_MS = 250;
+const TRANSIENT_WAKE_RETRY_LIMIT = 5;
+const TRANSIENT_WAKE_BASE_DELAY_MS = 2000;
+const TRANSIENT_WAKE_MAX_DELAY_MS = 16000;
 
 export class RecursiveDelegationEngine {
   private readonly store: MattersStoreLike;
@@ -60,6 +60,7 @@ export class RecursiveDelegationEngine {
     this.scheduleCallbackFlush(supervisor);
   private readonly callbacks: CallbackDelivery;
   private readonly watchdog: StallWatchdog;
+  private readonly supervisorRecovery: SupervisorRecovery;
   private readonly humanSendPendingSince = new Map<string, number>();
   private eventQueue: Promise<void> = Promise.resolve();
   private closed = false;
@@ -73,6 +74,7 @@ export class RecursiveDelegationEngine {
       transientRetryMaxMs?: number;
       transientRetryLimit?: number;
       stallEscalationAlerts?: number;
+      supervisorRecoverySweepMs?: number;
     },
   ) {
     this.store = store;
@@ -103,6 +105,11 @@ export class RecursiveDelegationEngine {
       schedule: (supervisor, opts) => this.scheduleCallbackFlush(supervisor, opts),
       stopped: () => this.closed,
     });
+    this.supervisorRecovery = new SupervisorRecovery(store, host, {
+      stopped: () => this.closed,
+      scheduleImmediate: (supervisor) => this.scheduleFlush(supervisor, 0),
+      sweepIntervalMs: options?.supervisorRecoverySweepMs,
+    });
     this.callbacks = new CallbackDelivery(store, host, {
       retryLimit: this.transientRetryLimit,
       stopped: () => this.closed,
@@ -114,10 +121,11 @@ export class RecursiveDelegationEngine {
           supervisor,
           Math.min(
             this.transientRetryMaxMs,
-            this.transientRetryBaseMs + (attempt - 1) * TRANSIENT_WAKE_STEP_MS,
+            this.transientRetryBaseMs * 2 ** Math.min(Math.max(0, attempt - 1), 10),
           ),
         ),
       scheduleImmediate: (supervisor) => this.scheduleFlush(supervisor, 0),
+      onSupervisorUnavailable: () => this.supervisorRecovery.arm(),
     });
     store.callbackReleases.on('released', this.onCallbackReleased);
     this.watchdog = new StallWatchdog(store, host, {
@@ -165,6 +173,7 @@ export class RecursiveDelegationEngine {
     this.store.callbackReleases.off('released', this.onCallbackReleased);
     this.flushScheduler.clear();
     this.watchdog.close();
+    this.supervisorRecovery.close();
     this.humanSendPendingSince.clear();
     this.sessionEventSeq.clear();
     this.activityBySession.clear();
@@ -177,6 +186,10 @@ export class RecursiveDelegationEngine {
 
   hasStallWatchdogTimer() {
     return this.watchdog.hasScheduledTimer();
+  }
+
+  hasSupervisorRecoveryTimer() {
+    return this.supervisorRecovery.hasSweepTimer();
   }
 
   async checkStallWatchdogNow() {
@@ -539,8 +552,20 @@ export class RecursiveDelegationEngine {
       if (previous && (previous.state !== 'idle' || waitingOnActors(previous))) return;
       return this.enqueueEventWork(() => this.children.observeReply(event));
     }
+    if (event.type === 'session.capabilities' || event.type === 'session.updated') {
+      return this.enqueueEventWork(async () => {
+        await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
+      });
+    }
     const nextState = eventActivityState(event);
-    if (!nextState) return;
+    if (!nextState) {
+      if (event.type === 'session.discovered') {
+        return this.enqueueEventWork(async () => {
+          await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
+        });
+      }
+      return;
+    }
     if (event.lastFailure) {
       this.failureBySession.set(sessionId, event.lastFailure);
     } else if (nextState === 'running' || nextState === 'idle') {
@@ -587,6 +612,7 @@ export class RecursiveDelegationEngine {
 
       // 1b. If this session is a supervisor with queued child callbacks, flush once it becomes idle.
       if (nextState === 'idle') {
+        await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
         const queued = await this.store.listDelegations({
           supervisorSessionId: sessionId,
           onlyPendingCallbacks: true,
@@ -604,6 +630,8 @@ export class RecursiveDelegationEngine {
           void this.recordCoordinatorReply(sessionId);
         }
       }
+    } else if (event.type === 'session.discovered') {
+      await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
     }
     await this.children.observe(event, activity, prevState);
     this.watchdog.arm();
@@ -737,6 +765,7 @@ export class RecursiveDelegationEngine {
     for (const [supervisor, pending] of groupPendingBySupervisor(work)) {
       this.scheduleCallbackFlush(supervisor, { pending });
     }
+    await this.supervisorRecovery.recoverAll();
     this.watchdog.arm();
   }
 

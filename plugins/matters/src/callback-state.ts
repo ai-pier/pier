@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { PierError, type Receipt, type SessionTurnFailure } from '@ai-pier/core';
+import { isTransientCallbackFailure } from './callback-errors.ts';
 import { childRound, type ChildRound } from './child-round.ts';
 import { advanceStallProgress } from './stall-watchdog.ts';
 import type { MatterDelegation, UpdateDelegationInput } from './model.ts';
@@ -13,12 +14,25 @@ const terminal = z.object({
 });
 export type ReviewTerminal = z.infer<typeof terminal>;
 
+const resumeStatusSchema = z.enum(['reviewing', 'waiting-approval']);
+export type CallbackResumeStatus = z.infer<typeof resumeStatusSchema>;
+
 const deliverySchema = z.object({
   requestId: z.uuid(),
   attempt: z.int().nonnegative(),
-  phase: z.enum(['sending', 'busy', 'unconfirmed', 'delivered', 'stopped']),
+  phase: z.enum([
+    'sending',
+    'busy',
+    'retry_wait',
+    'unconfirmed',
+    'delivered',
+    'stopped',
+    'supervisor_unavailable',
+  ]),
   turnId: z.string().min(1).optional(),
   early: terminal.optional(),
+  recoverableCode: z.string().min(1).optional(),
+  resumeStatus: resumeStatusSchema.optional(),
 });
 type Delivery = z.infer<typeof deliverySchema>;
 
@@ -56,6 +70,24 @@ export function callback(d: MatterDelegation): Callback {
   return (d as MatterDelegation & { [metadata]: Callback })[metadata];
 }
 
+/**
+ * True only when a delegation was escalated by the system solely due to a
+ * definite pre-delivery transient supervisor failure and has no active human
+ * escalation resolution claim. Manual / child `matter_escalate`, `delivery_unknown`,
+ * and permanent failures always return `false`.
+ */
+export function isRecoverableSupervisorUnavailable(d: MatterDelegation): boolean {
+  if (d.status !== 'needs-human') return false;
+  if (d.escalation?.raisedBy !== 'system') return false;
+  if (d.pendingEscalationClaim) return false;
+  const delivery = callback(d).delivery;
+  if (delivery?.phase !== 'supervisor_unavailable') return false;
+  if (!delivery.recoverableCode || !isTransientCallbackFailure(delivery.recoverableCode)) {
+    return false;
+  }
+  return delivery.resumeStatus === 'reviewing' || delivery.resumeStatus === 'waiting-approval';
+}
+
 // A claim blocks its original supervisor until an explicit change removes it.
 // Read the owner under the write lock, then notify only after commit. Pending
 // rows remain the source of work, including when another process restarts.
@@ -74,23 +106,41 @@ export class CallbackReleases extends EventEmitter<{ released: [supervisor: stri
 // evidence. Resetting the round counter is a new generation even at zero.
 export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelegationInput) {
   const { revision, delivery, deferredDelivery, child } = callback(current);
+  const supervisorChanged =
+    input.supervisorSessionId !== undefined &&
+    input.supervisorSessionId.trim() !== current.supervisorSessionId;
+  const recoverOnRebind =
+    supervisorChanged &&
+    input.status === undefined &&
+    input.escalation === undefined &&
+    isRecoverableSupervisorUnavailable(current);
   const changed =
-    (input.supervisorSessionId !== undefined &&
-      input.supervisorSessionId.trim() !== current.supervisorSessionId) ||
+    supervisorChanged ||
     (input.status !== undefined && input.status !== current.status) ||
     (input.goal !== undefined && input.goal.trim() !== current.goal) ||
     (input.acceptanceCriteria !== undefined &&
       input.acceptanceCriteria.trim() !== (current.acceptanceCriteria ?? '')) ||
     input.resetAutoRounds ||
     input.escalation !== undefined;
+  const preserveRecoverable =
+    !recoverOnRebind &&
+    !supervisorChanged &&
+    input.status === undefined &&
+    input.escalation === undefined &&
+    isRecoverableSupervisorUnavailable(current);
   return {
-    released: changed ? blockingSupervisor(current) : undefined,
+    released: recoverOnRebind
+      ? input.supervisorSessionId!.trim()
+      : changed
+        ? blockingSupervisor(current)
+        : undefined,
     revision: changed ? revision + 1 : revision,
     json: encode(
-      changed ? undefined : delivery,
+      changed && !preserveRecoverable ? undefined : delivery,
       input.resetAutoRounds ? undefined : child,
       changed ? undefined : deferredDelivery,
     ),
+    ...(recoverOnRebind && { recoveredStatus: delivery!.resumeStatus! }),
   };
 }
 
@@ -129,13 +179,25 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
       callback(candidate.delegation).revision !== revision
     )
       continue;
-    if (
-      delivery &&
-      (delivery.phase !== 'busy' ||
-        delivery.requestId !== batch.requestId ||
-        callback(candidate.delegation).delivery?.attempt !== delivery.attempt)
-    )
-      continue;
+    if (delivery) {
+      if (delivery.phase === 'busy') {
+        if (
+          delivery.requestId !== batch.requestId ||
+          callback(candidate.delegation).delivery?.attempt !== delivery.attempt
+        )
+          continue;
+      } else if (delivery.phase === 'retry_wait') {
+        const candidateDelivery = callback(candidate.delegation).delivery;
+        if (
+          candidateDelivery?.phase !== 'retry_wait' ||
+          candidateDelivery.requestId !== delivery.requestId ||
+          candidateDelivery.attempt !== delivery.attempt
+        )
+          continue;
+      } else {
+        continue;
+      }
+    }
     const state: Delivery = {
       phase: 'sending',
       requestId: batch.requestId,
@@ -192,7 +254,9 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
     d.pendingCallback ||
     (d.status !== 'reviewing' && d.status !== 'waiting-approval') ||
     delivery.phase === 'busy' ||
-    delivery.phase === 'stopped'
+    delivery.phase === 'retry_wait' ||
+    delivery.phase === 'stopped' ||
+    delivery.phase === 'supervisor_unavailable'
   )
     return;
   const { requestId, attempt } = delivery;
@@ -243,9 +307,15 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
     return { delivery: { ...delivery, phase: 'unconfirmed' }, patch: { lastSummary } };
   }
   const { code, busyLimit } = signal;
-  if (code === 'send_in_progress' && busyLimit !== undefined && attempt < busyLimit) {
+  const isTransient = isTransientCallbackFailure(code);
+  if (isTransient && busyLimit !== undefined && attempt < busyLimit) {
     return {
-      delivery: { phase: 'busy', requestId, attempt: attempt + 1 },
+      delivery: {
+        phase: code === 'send_in_progress' ? 'busy' : 'retry_wait',
+        requestId,
+        attempt: attempt + 1,
+        ...(code !== 'send_in_progress' && { recoverableCode: code }),
+      },
       patch: { pendingCallback: true },
     };
   }
@@ -254,7 +324,14 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
       ? `主控验收消息送达状态未知（${code}），请先核对主控会话，再人工查看子会话结果。`
       : `无法自动唤醒主控会话进行验收（${code}），请人工查看子会话结果。`;
   return {
-    delivery: { ...delivery, phase: 'stopped' },
+    delivery: isTransient
+      ? {
+          ...delivery,
+          phase: 'supervisor_unavailable',
+          recoverableCode: code,
+          resumeStatus: d.status,
+        }
+      : { ...delivery, phase: 'stopped' },
     patch: {
       status: 'needs-human',
       pendingCallback: false,
@@ -279,6 +356,13 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     (input.status === 'active' || input.status === 'paused-by-human')
   )
     throw new PierError('escalation_resolve_in_progress', '已有拍板操作正在处理中。', 409);
+  // Never auto-recover a delegation while a human escalation claim is in flight.
+  if (
+    current.pendingEscalationClaim &&
+    current.status === 'needs-human' &&
+    (input.status === 'reviewing' || input.status === 'waiting-approval')
+  )
+    return;
   if (
     input.expected &&
     (input.expected.id !== current.id ||

@@ -557,9 +557,14 @@ export abstract class PostgresMattersDelegationsBase {
       const isTerminal = status === 'completed' || status === 'cancelled';
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
       const edited = callbackAfterEdit(current, input);
-      const pendingCallback =
-        (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback;
-      const pendingSince = pendingCallback ? (current.pendingSince ?? null) : null;
+      const finalStatus = edited.recoveredStatus ?? status;
+      const finalEscalation = edited.recoveredStatus ? undefined : escalation;
+      const finalClearClaim = clearClaim || Boolean(edited.recoveredStatus);
+      const pendingCallback = edited.recoveredStatus
+        ? true
+        : (finalStatus === 'reviewing' || finalStatus === 'waiting-approval') &&
+          current.pendingCallback;
+      const pendingSince = pendingCallback ? (current.pendingSince ?? now) : null;
 
       await tx.query(
         `UPDATE ${this.tables.delegations}
@@ -578,14 +583,14 @@ export abstract class PostgresMattersDelegationsBase {
           doneWhenJson,
           stallTimeoutMs ?? null,
           nextStallWatchdog ? JSON.stringify(nextStallWatchdog) : null,
-          status,
+          finalStatus,
           autoRounds,
           maxAutoRounds,
           lastSummary,
           receiptJson,
-          escalation ? JSON.stringify(escalation) : null,
+          finalEscalation ? JSON.stringify(finalEscalation) : null,
           escalationRevision,
-          clearClaim,
+          finalClearClaim,
           pendingCallback,
           pendingSince,
           now,

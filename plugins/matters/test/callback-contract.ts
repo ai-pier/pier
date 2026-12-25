@@ -366,14 +366,14 @@ export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
       requestId,
       sessionId: 'parent',
       state: 'failed',
-      error: { code: 'session_read_only', status: 409, message: 'read only' },
+      error: { code: 'permission_denied', status: 403, message: 'denied' },
     });
     const peer = await f.second();
     await peer.engine.recoverCallbacks();
     await peer.engine.flushSupervisor('parent');
     const d = await f.get(id);
     assert.equal(d.status, 'needs-human');
-    assert.ok(d.escalation?.reason.includes('session_read_only'));
+    assert.ok(d.escalation?.reason.includes('permission_denied'));
     assert.equal(f.calls.length, 0);
     assert.deepEqual(f.events, ['delegation.escalated']);
   });

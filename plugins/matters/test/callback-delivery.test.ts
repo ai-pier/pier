@@ -85,7 +85,8 @@ for (const [code, status] of [
   ['codex_rpc', 502],
   ['delivery_unknown', 502],
   ['delivery_unknown', 409],
-  ['session_read_only', 409],
+  ['session_not_found', 404],
+  ['permission_denied', 403],
 ] as const) {
   test(`supervisor wake preserves ${code}/${status} without resubmission`, async (t) => {
     const { flush, current, attempts, events } = await pending(

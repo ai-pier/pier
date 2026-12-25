@@ -1981,11 +1981,16 @@ export class MattersStore {
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
       const edited = callbackAfterEdit(current, input);
       released = edited.released;
-      const pendingCallback =
-        (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback
+      const finalStatus = edited.recoveredStatus ?? status;
+      const finalEscalation = edited.recoveredStatus ? undefined : escalation;
+      const finalClearClaim = clearClaim || Boolean(edited.recoveredStatus);
+      const pendingCallback = edited.recoveredStatus
+        ? 1
+        : (finalStatus === 'reviewing' || finalStatus === 'waiting-approval') &&
+            current.pendingCallback
           ? 1
           : 0;
-      const pendingSince = pendingCallback ? (current.pendingSince ?? null) : null;
+      const pendingSince = pendingCallback ? (current.pendingSince ?? now) : null;
       this.db
         .prepare(
           `UPDATE matter_delegations
@@ -2003,14 +2008,14 @@ export class MattersStore {
           doneWhenJson,
           stallTimeoutMs ?? null,
           nextStallWatchdog ? JSON.stringify(nextStallWatchdog) : null,
-          status,
+          finalStatus,
           autoRounds,
           maxAutoRounds,
           lastSummary,
           receiptJson,
-          escalation ? JSON.stringify(escalation) : null,
+          finalEscalation ? JSON.stringify(finalEscalation) : null,
           escalationRevision,
-          clearClaim ? 1 : 0,
+          finalClearClaim ? 1 : 0,
           pendingCallback,
           pendingSince,
           now,

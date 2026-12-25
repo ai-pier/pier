@@ -1,5 +1,5 @@
 import { PierError } from '@ai-pier/core';
-import { callback } from './callback-state.ts';
+import { callback, isRecoverableSupervisorUnavailable } from './callback-state.ts';
 import type { StoreHandoverCoordinatorInput } from './handover-types.ts';
 import type { MatterContextMode, MatterDelegation } from './model.ts';
 import { cleanRequired } from './store-logic.ts';
@@ -61,6 +61,39 @@ export function nextPendingCallbackOnTransfer(
     return d.pendingCallback;
   }
   return false;
+}
+
+export function transferDelegationState(
+  d: MatterDelegation,
+  autoWakeSupervisors: boolean,
+  now: string,
+): {
+  status: MatterDelegation['status'];
+  escalationJson: string | null;
+  clearClaim: boolean;
+  pendingCallback: boolean;
+  pendingSince: string | null;
+} {
+  if (isRecoverableSupervisorUnavailable(d)) {
+    const resumeStatus = callback(d).delivery!.resumeStatus!;
+    const pendingCallback = resumeStatus === 'reviewing' ? autoWakeSupervisors : true;
+    return {
+      status: resumeStatus,
+      escalationJson: null,
+      clearClaim: true,
+      pendingCallback,
+      pendingSince: pendingCallback ? now : null,
+    };
+  }
+  const pendingCallback = nextPendingCallbackOnTransfer(d, autoWakeSupervisors);
+  const pendingSince = pendingCallback ? (d.pendingCallback ? (d.pendingSince ?? now) : now) : null;
+  return {
+    status: d.status,
+    escalationJson: d.escalation ? JSON.stringify(d.escalation) : null,
+    clearClaim: false,
+    pendingCallback,
+    pendingSince,
+  };
 }
 
 export function isSameHandoverAlreadyApplied(params: {

@@ -14,8 +14,8 @@ import {
   blockingSupervisorOf,
   encodePreservingChildOnly,
   isSameHandoverAlreadyApplied,
-  nextPendingCallbackOnTransfer,
   SELF_LOOP_CLOSURE_SUMMARY,
+  transferDelegationState,
   validateHandoverInputs,
 } from './store-handover-helpers.ts';
 
@@ -291,6 +291,9 @@ export function handoverCoordinatorSqlite(
     const transferStmt = db.prepare(
       `UPDATE matter_delegations
        SET supervisor_session_id = ?,
+           status = ?,
+           escalation_json = ?,
+           escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
            pending_callback = ?,
            pending_since = ?,
            callback_revision = ?,
@@ -305,16 +308,14 @@ export function handoverCoordinatorSqlite(
       if (blocked) releasedSet.add(blocked);
       const autoWake =
         autoWakeByMatter.get(delegation.matterId) ?? matter.policy.autoWakeSupervisors;
-      const nextPending = nextPendingCallbackOnTransfer(delegation, autoWake);
-      const nextPendingSince = nextPending
-        ? delegation.pendingCallback
-          ? (delegation.pendingSince ?? now)
-          : now
-        : null;
+      const next = transferDelegationState(delegation, autoWake, now);
       const updatedRow = transferStmt.get(
         toSessionId,
-        nextPending ? 1 : 0,
-        nextPendingSince,
+        next.status,
+        next.escalationJson,
+        next.clearClaim ? 1 : 0,
+        next.pendingCallback ? 1 : 0,
+        next.pendingSince,
         callback(delegation).revision + 1,
         encodePreservingChildOnly(delegation),
         now,

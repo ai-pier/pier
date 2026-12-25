@@ -5,6 +5,7 @@ import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
   callback,
   childBusy,
+  isRecoverableSupervisorUnavailable,
   type CallbackCandidate,
   type CallbackSignal,
   type ReviewTerminal,
@@ -39,6 +40,7 @@ interface Options {
   blocked(child: string): boolean;
   schedule(supervisor: string, attempt: number): void;
   scheduleImmediate?(supervisor: string): void;
+  onSupervisorUnavailable?(supervisor: string): void;
   retryLimit: number;
 }
 
@@ -67,6 +69,9 @@ export class CallbackDelivery {
       );
     } else if (updated.status === 'needs-human') {
       await emitTransition(this.host, this.store, 'delegation.escalated', updated);
+      if (isRecoverableSupervisorUnavailable(updated)) {
+        this.options.onSupervisorUnavailable?.(updated.supervisorSessionId);
+      }
     }
     this.host.notifyWorkspaceChange();
     return updated;
@@ -142,13 +147,21 @@ export class CallbackDelivery {
     const busy = candidates.find((c) => callback(c.delegation).delivery?.phase === 'busy');
     const deferred = busy && callback(busy.delegation).delivery;
     const requestId = deferred?.requestId ?? randomUUID();
-    // A lock denial may only defer its own batch. Never attach newly pending
-    // work to that operation or reuse an ID after an ambiguous outcome.
+    // A `busy` lock denial reuses its exact requestId for its own batch.
+    // A `retry_wait` failure was definitely rejected pre-delivery (and may have
+    // written a `failed` row in SendJournal), so it always mints a fresh requestId.
     // Bound metadata even for batches of escalations. Remaining pending
     // rows are picked up when this supervisor next goes idle.
-    const selected = candidates
-      .filter((c) => callback(c.delegation).delivery?.requestId === deferred?.requestId)
-      .slice(0, 32);
+    const selected = (
+      deferred
+        ? candidates.filter(
+            (c) => callback(c.delegation).delivery?.requestId === deferred.requestId,
+          )
+        : candidates.filter((c) => {
+            const phase = callback(c.delegation).delivery?.phase;
+            return phase === undefined || phase === 'retry_wait';
+          })
+    ).slice(0, 32);
     const claimed = await this.store.claimCallbacks({
       supervisor,
       requestId,

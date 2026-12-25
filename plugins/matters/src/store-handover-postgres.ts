@@ -15,8 +15,8 @@ import {
   blockingSupervisorOf,
   encodePreservingChildOnly,
   isSameHandoverAlreadyApplied,
-  nextPendingCallbackOnTransfer,
   SELF_LOOP_CLOSURE_SUMMARY,
+  transferDelegationState,
   validateHandoverInputs,
 } from './store-handover-helpers.ts';
 
@@ -287,26 +287,27 @@ export async function handoverCoordinatorPostgres(
       if (blocked) releasedSet.add(blocked);
       const autoWake =
         autoWakeByMatter.get(delegation.matterId) ?? matter.policy.autoWakeSupervisors;
-      const nextPending = nextPendingCallbackOnTransfer(delegation, autoWake);
-      const nextPendingSince = nextPending
-        ? delegation.pendingCallback
-          ? (delegation.pendingSince ?? now)
-          : now
-        : null;
+      const next = transferDelegationState(delegation, autoWake, now);
       const res = await tx.query<DelegationRow>(
         `UPDATE ${tables.delegations}
             SET supervisor_session_id = $1,
-                pending_callback = $2,
-                pending_since = $3,
-                callback_revision = $4,
-                callback_json = $5,
-                updated_at = $6
-          WHERE id = $7
+                status = $2,
+                escalation_json = $3,
+                escalation_claim_request_id = CASE WHEN $4 THEN NULL ELSE escalation_claim_request_id END,
+                pending_callback = $5,
+                pending_since = $6,
+                callback_revision = $7,
+                callback_json = $8,
+                updated_at = $9
+          WHERE id = $10
          RETURNING *`,
         [
           toSessionId,
-          nextPending,
-          nextPendingSince,
+          next.status,
+          next.escalationJson,
+          next.clearClaim,
+          next.pendingCallback,
+          next.pendingSince,
           callback(delegation).revision + 1,
           encodePreservingChildOnly(delegation),
           now,
