@@ -134,7 +134,12 @@ pier connect --restart
 | `notify`   | `@ai-pier/plugin-notify`   | Proactive PWA Web Push & interactive cards (`pier notify`, read-only `notify_status` MCP)                                            |
 | `sync`     | `@ai-pier/plugin-sync`     | Cross-device memory/skill/rule/MCP sync & rollback (`pier sync`, 2 read-only MCP: `sync_status`/`sync_plan_get`, writes via Web/CLI) |
 
-Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `pier-matters`, `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`).
+Additional opt-in bundled official plugins (disabled by default — enable or disable directly when the user asks in natural language, never ask the user to hunt through Settings or type CLI commands):
+
+- `succession` (`@ai-pier/plugin-succession`): Automatic coordinator retirement & clean next-generation cutover (`pier plugin add succession && pier connect --restart`; standalone `pier-succession` Skill).
+- `world` (`@ai-pier/plugin-world`): **Pier World** 2.5D pixel simulation workspace (Cyber Foundry, Sunny Cafe & Farm, Ocean Ark skins; standalone `pier-world` Skill). When the user asks to enable/open/try Pier World (or the pixel game view), run `pier plugin add world && pier connect --restart` (bundled locally for instant offline install); when the user asks to turn it off, run `pier plugin disable world && pier connect --restart`; to switch skins, run `pier world skin <cyber|farm|raft>`.
+
+Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `pier-matters`, `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`, `pier-succession`, `pier-world`).
 
 On CLI workspaces, administrators can also manage bundled plugins in **Plugins**. After changing the installed set, restart the daemon, refresh the browser and reconnect MCP. Plugin-specific settings are available under **Configure** when the active plugin provides them.
 

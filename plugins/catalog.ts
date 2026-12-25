@@ -65,4 +65,10 @@ export const bundledPluginDisplay = {
     zh: '主控四维健康自动退休换代、KV-Cache 静默期切换与全链路零漏报核验。',
     en: 'Automatic coordinator retirement with 4-dimension health thresholds, quiet-window cutover and zero-leak verification.',
   },
+  world: {
+    name: 'Pier World',
+    icon: 'sparkles',
+    zh: '2.5D 像素可视化工作台（赛博工坊 / 田园咖啡馆 / 海上方舟三皮肤），实时映射多设备多 Agent 协作与战报导出。',
+    en: '2.5D pixel simulation workspace (Cyber Foundry, Sunny Cafe & Farm, Ocean Ark) visualizing multi-agent activity and shareable daily reports.',
+  },
 } as const;

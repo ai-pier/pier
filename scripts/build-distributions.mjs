@@ -585,6 +585,12 @@ const successionPluginPkg = await buildOfficialPlugin({
   importedLibraries: ['node:sqlite'],
 });
 
+const worldPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/world',
+  stagingName: 'plugin-world',
+  importedLibraries: ['node:sqlite'],
+});
+
 const usageRoot = join(root, 'plugins/usage');
 const usagePkg = join(staging, 'plugin-usage');
 const usageEntry = join(usageRoot, 'src/index.ts');
@@ -902,6 +908,7 @@ try {
     notify: notifyPluginPkg,
     sync: syncPluginPkg,
     succession: successionPluginPkg,
+    world: worldPluginPkg,
   };
   const catalogPluginIds = Object.keys(bundledPluginDisplay).sort();
   const packedPluginIds = Object.keys(embeddedOfficialPlugins).sort();

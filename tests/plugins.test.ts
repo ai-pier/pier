@@ -383,6 +383,7 @@ test('builtinPluginAliases registers all official plugins without core coupling'
     notify: '@ai-pier/plugin-notify',
     sync: '@ai-pier/plugin-sync',
     succession: '@ai-pier/plugin-succession',
+    world: '@ai-pier/plugin-world',
   });
 });
 

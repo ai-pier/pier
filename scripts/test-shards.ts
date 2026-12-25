@@ -147,6 +147,8 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/succession-web.test.ts': 14,
     'plugins/succession/test/strategy-and-store.test.ts': 5,
     'plugins/matters/test/external-directory.test.ts': 8,
+    'plugins/world/test/world-store-and-engine.test.ts': 4,
+    'plugins/world/test/world-web-e2e.test.ts': 14,
   }),
 );
 
