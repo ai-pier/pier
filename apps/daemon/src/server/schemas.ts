@@ -8,6 +8,7 @@ import {
   agentIdPattern,
   pierMcpAccessModes,
   providerIdPattern,
+  providerRemoteCompactionModes,
   providerWireApis,
   sessionMentionLimits,
   sessionMentionModes,
@@ -115,6 +116,13 @@ export const upsertProviderSchema = {
       type: 'array',
       maxItems: 32,
       items: { type: 'string', pattern: agentIdPattern.source },
+    },
+    capabilities: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        remoteCompaction: { enum: [...providerRemoteCompactionModes] },
+      },
     },
   },
 };

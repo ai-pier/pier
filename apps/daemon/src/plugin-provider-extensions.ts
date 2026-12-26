@@ -1,6 +1,7 @@
 import {
   agentIdPattern,
   nativeProviderId,
+  normalizeProviderCapabilities,
   PierError,
   providerIdPattern,
   providerWireApis,
@@ -75,6 +76,7 @@ export function normalizeExtensionProviderDefinition(
   const agents = definition.agents?.length
     ? [...new Set(definition.agents.filter((a) => agentIdPattern.test(a)))]
     : undefined;
+  const capabilities = normalizeProviderCapabilities(definition.capabilities);
   return {
     id,
     label,
@@ -84,6 +86,7 @@ export function normalizeExtensionProviderDefinition(
     ...(uniqueModels && { models: uniqueModels }),
     ...(publicHeaders && { publicHeaders }),
     ...(agents?.length && { agents }),
+    ...(capabilities && { capabilities }),
   };
 }
 

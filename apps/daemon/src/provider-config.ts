@@ -5,10 +5,12 @@ import { dirname } from 'node:path';
 import {
   agentIdPattern,
   nativeProviderId,
+  normalizeProviderCapabilities,
   PierError,
   providerIdPattern,
   providerWireApis,
   type Agent,
+  type ProviderCapabilities,
   type ProviderDefaults,
   type ProviderWireApi,
   type UpsertProviderInput,
@@ -25,6 +27,7 @@ export interface StoredProvider {
   apiKeyEnv?: string;
   apiKey?: string;
   agents?: Agent[];
+  capabilities?: ProviderCapabilities;
 }
 
 export const envNamePattern = /^[A-Z_][A-Z0-9_]{1,127}$/;
@@ -117,6 +120,7 @@ export function normalizeProvider(
   const agents = input.agents?.length
     ? [...new Set(input.agents.filter((a) => agentIdPattern.test(a)))]
     : undefined;
+  const capabilities = normalizeProviderCapabilities(input.capabilities);
   return {
     id,
     label,
@@ -128,6 +132,7 @@ export function normalizeProvider(
     ...(apiKeyEnv && { apiKeyEnv }),
     ...(apiKey && { apiKey }),
     ...(agents?.length && { agents }),
+    ...(capabilities && { capabilities }),
   };
 }
 

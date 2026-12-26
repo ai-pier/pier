@@ -7,6 +7,7 @@ import {
   pierMcpAccessModes,
   PierError,
   providerIdPattern,
+  providerRemoteCompactionModes,
   providerWireApis,
   sessionMentionLimits,
   sessionMentionModes,
@@ -196,6 +197,11 @@ export const agentToolInputs = {
     apiKeyEnv: z.string().max(128).optional(),
     apiKey: z.string().max(4096).optional(),
     agents: z.array(z.string().regex(agentIdPattern)).max(32).optional(),
+    capabilities: z
+      .strictObject({
+        remoteCompaction: z.enum(providerRemoteCompactionModes).optional(),
+      })
+      .optional(),
     verify: z.boolean().default(true),
     setDefault: z
       .boolean()

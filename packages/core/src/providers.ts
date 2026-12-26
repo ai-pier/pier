@@ -1,3 +1,4 @@
+import { PierError } from './error.ts';
 import type {
   LocalQuotaReadResult,
   LocalQuotaScope,
@@ -8,6 +9,53 @@ import type { Agent } from './index.ts';
 import type { ReplyModels } from './replies.ts';
 export const providerWireApis = ['anthropic-messages', 'openai-responses', 'openai-chat'] as const;
 export type ProviderWireApi = (typeof providerWireApis)[number];
+export const providerRemoteCompactionModes = ['v2'] as const;
+export type ProviderRemoteCompactionMode = (typeof providerRemoteCompactionModes)[number];
+
+/** Optional protocol capabilities declared by a proxy provider gateway. */
+export interface ProviderCapabilities {
+  readonly remoteCompaction?: ProviderRemoteCompactionMode;
+}
+
+const providerRemoteCompactionModeSet: ReadonlySet<string> = new Set(providerRemoteCompactionModes);
+const knownProviderCapabilityKeys: ReadonlySet<string> = new Set(['remoteCompaction']);
+
+/**
+ * Strictly validate and normalize provider protocol capabilities (fail-closed).
+ * Returns `undefined` when absent or empty so undeclared providers incur zero extra fields.
+ */
+export function normalizeProviderCapabilities(input: unknown): ProviderCapabilities | undefined {
+  if (input === undefined) return undefined;
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new PierError('invalid_provider', '通道能力配置（capabilities）必须是对象。', 400);
+  }
+  const proto = Object.getPrototypeOf(input);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new PierError('invalid_provider', '通道能力配置（capabilities）必须是普通对象。', 400);
+  }
+  const record = input as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!knownProviderCapabilityKeys.has(key)) {
+      throw new PierError('invalid_provider', `不支持的通道能力字段：${key}。`, 400);
+    }
+  }
+  let remoteCompaction: ProviderRemoteCompactionMode | undefined;
+  if (Object.hasOwn(record, 'remoteCompaction') && record.remoteCompaction !== undefined) {
+    if (
+      typeof record.remoteCompaction !== 'string' ||
+      !providerRemoteCompactionModeSet.has(record.remoteCompaction)
+    ) {
+      throw new PierError(
+        'invalid_provider',
+        `不支持的 remoteCompaction 能力模式（仅支持 ${providerRemoteCompactionModes.join(', ')}）。`,
+        400,
+      );
+    }
+    remoteCompaction = record.remoteCompaction as ProviderRemoteCompactionMode;
+  }
+  if (remoteCompaction === undefined) return undefined;
+  return { remoteCompaction };
+}
 export const providerIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const nativeProviderId = 'native';
 
@@ -44,6 +92,7 @@ export interface ProviderProfile {
   publicHeaders?: Readonly<Record<string, string>>;
   apiKeyEnv?: string;
   agents?: readonly Agent[];
+  readonly capabilities?: ProviderCapabilities;
   hasCredentials: boolean;
   /** Whether this extension gateway requires dynamic credentials (`resolveCredentials` declared). */
   requiresCredentials?: boolean;
@@ -62,6 +111,7 @@ export interface UpsertProviderInput {
   apiKeyEnv?: string;
   apiKey?: string;
   agents?: readonly Agent[];
+  readonly capabilities?: ProviderCapabilities;
 }
 
 export interface ProviderProbeResult {

@@ -6,6 +6,7 @@ import type {
 } from './quota.ts';
 import type {
   Agent,
+  ProviderCapabilities,
   ProviderProbeResult,
   ProviderTranslator,
   ProviderWireApi,
@@ -64,6 +65,7 @@ export interface ExtensionProviderDefinition {
   models?: readonly string[];
   publicHeaders?: Readonly<Record<string, string>>;
   agents?: readonly Agent[];
+  readonly capabilities?: ProviderCapabilities;
   /**
    * Declares that credentials, model catalogs, or quota for this provider vary per principal.
    * Caches are strictly partitioned by `principal.id` (and never shared when principal is absent).

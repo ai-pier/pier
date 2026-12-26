@@ -10,6 +10,12 @@ export type {
   ProviderExtensionCallContext,
   ProviderExtensionContribution,
 } from './plugin-provider.ts';
+export {
+  normalizeProviderCapabilities,
+  providerRemoteCompactionModes,
+  type ProviderCapabilities,
+  type ProviderRemoteCompactionMode,
+} from './providers.ts';
 
 export const runtimeProtocolVersion = 1;
 export const providerExtensionVersion = 1;
