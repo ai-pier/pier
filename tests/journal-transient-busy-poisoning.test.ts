@@ -32,8 +32,14 @@ import {
   RuntimeBrokerClient,
   stopRuntimeBroker,
 } from '../apps/daemon/src/runtime-broker-client.ts';
-import { openOrLaunchBrokerSocket } from '../apps/daemon/src/runtime-broker-process.ts';
-import type { BrokerExpectedRuntime } from '../apps/daemon/src/runtime-broker-protocol.ts';
+import {
+  openBrokerSocket,
+  openOrLaunchBrokerSocket,
+} from '../apps/daemon/src/runtime-broker-process.ts';
+import {
+  BrokerDetachedError,
+  type BrokerExpectedRuntime,
+} from '../apps/daemon/src/runtime-broker-protocol.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { computeDispatchDigest } from '../apps/daemon/src/storage/journal-logic.ts';
 import { PostgresDevicesStorage } from '../apps/daemon/src/storage/postgres-devices.ts';
@@ -1146,6 +1152,16 @@ async function runP13JournalRaceSuite(
       false,
       `${label}: mismatched claimToken must not delete active claim`,
     );
+    assert.equal(
+      await h.journal.releaseTransientClaim!(idToken, ''),
+      false,
+      `${label}: empty claimToken must not delete active claim`,
+    );
+    assert.equal(
+      await h.journal.releaseTransientClaim!(idToken, '   '),
+      false,
+      `${label}: whitespace claimToken must not delete active claim`,
+    );
     assert.equal(await h.journal.hasOperation(idToken), true);
     releaseDeliver();
     await pToken;
@@ -1388,3 +1404,268 @@ test('P1-3: SQLite and PGlite claimToken prevents stale release, cross-session a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test(
+  'R2 P1-1: Cross-daemon restart handoff notifies taking-over daemon to clear active & Journal on transient busy (both live handoff and detach gap)',
+  { skip: process.platform === 'win32', timeout: 60_000 },
+  async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-broker-handoff-busy-')));
+    const state = join(root, 'state');
+    await mkdir(state, { mode: 0o700 });
+    const modPath = join(root, 'handoff-rt.mjs');
+    const enteredFlag = join(root, 'entered.flag');
+    const releaseFlag = join(root, 'release.flag');
+    const logPath = join(root, 'handoff-log.json');
+    const coreEntry = fileURLToPath(new URL('../packages/core/src/index.ts', import.meta.url));
+
+    await writeFile(
+      modPath,
+      `import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { PierError } from ${JSON.stringify(coreEntry)};
+const root = ${JSON.stringify(root)};
+const enteredFlag = ${JSON.stringify(enteredFlag)};
+const releaseFlag = ${JSON.stringify(releaseFlag)};
+const logPath = ${JSON.stringify(logPath)};
+function readLog() {
+  if (!existsSync(logPath)) return { calls: 0, delivered: [] };
+  return JSON.parse(readFileSync(logPath, 'utf8'));
+}
+const makeSession = (nativeId) => ({
+  nativeId,
+  cwd: root,
+  title: 'Handoff Session',
+  updatedAt: new Date().toISOString(),
+  activity: { state: 'idle' },
+});
+export default {
+  protocolVersion: 1,
+  hosting: 'broker',
+  id: 'broker-handoff-rt',
+  label: 'Broker Handoff Runtime',
+  create() {
+    return {
+      source: root,
+      adapter: {
+        agent: 'broker-handoff-rt',
+        async list() { return [makeSession('s-handoff-1')]; },
+        async lookup(id) { return makeSession(id); },
+        async read(id) {
+          return { session: makeSession(id), access: { mode: 'reply' }, messages: [] };
+        },
+        async send(id, text, _images, _settings, context) {
+          const state = readLog();
+          state.calls += 1;
+          writeFileSync(logPath, JSON.stringify(state));
+          if (text.startsWith('wait-then-busy')) {
+            writeFileSync(enteredFlag, String(state.calls));
+            while (!existsSync(releaseFlag)) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            unlinkSync(releaseFlag);
+            unlinkSync(enteredFlag);
+            throw new PierError('send_in_progress', '原会话仍在执行中', 409);
+          }
+          state.delivered.push({ text, requestId: context?.requestId });
+          writeFileSync(logPath, JSON.stringify(state));
+          return { nativeId: id, turnId: 'handoff-turn-' + state.calls };
+        },
+      },
+    };
+  },
+};
+`,
+    );
+    await writeFile(join(state, 'runtimes.json'), JSON.stringify([{ module: modPath }]));
+    const st = statSync(modPath);
+    const expectedRuntimes: BrokerExpectedRuntime[] = [
+      {
+        id: 'broker-handoff-rt',
+        module: modPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        optionsJson: '{}',
+      },
+    ];
+    const env = { PATH: process.env.PATH, HOME: root, PIER_STATE_DIR: state };
+    const clients: RuntimeBrokerClient[] = [];
+    const journals: SendJournal[] = [];
+    const eventStores: EventStore[] = [];
+    const pidFile = join(state, 'runtime-broker.pid');
+
+    const bootDaemon = async () => {
+      const journal = new SendJournal(state);
+      const events = new EventStore(state);
+      const providers = new ProviderStore(state);
+      journals.push(journal);
+      eventStores.push(events);
+      const existing = await openBrokerSocket(state);
+      const socket =
+        existing ?? (await openOrLaunchBrokerSocket(brokerCliEntry, { stateDir: state, env }));
+      const client = new RuntimeBrokerClient(socket, {
+        stateDir: state,
+        env,
+        journal: asJournalStorage(journal),
+        events: asEventStorage(events),
+        providers,
+        servers: () => ({}),
+        expectedRuntimes,
+        relaunch: () => openOrLaunchBrokerSocket(brokerCliEntry, { stateDir: state, env }),
+      });
+      clients.push(client);
+      await client.attach();
+      const service = new PierService(client.bindings, () => true);
+      return { journal, events, client, service };
+    };
+
+    t.after(async () => {
+      for (const c of clients) await c.detachForShutdown().catch(() => undefined);
+      await stopRuntimeBroker(state, { force: true }).catch(() => undefined);
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, 'utf8'));
+        if (isProcessAlive(pid)) {
+          try {
+            process.kill(pid, 'SIGTERM');
+          } catch {
+            /* already exited */
+          }
+        }
+      }
+      for (const j of journals) j.close();
+      for (const e of eventStores) e.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const waitUntil = async (fn: () => boolean | Promise<boolean>, label: string) => {
+      const deadline = Date.now() + 10_000;
+      while (!(await fn())) {
+        if (Date.now() >= deadline) assert.fail('Timed out waiting for ' + label);
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+
+    // Scenario 1: Daemon A sends -> detaches -> Daemon B attaches (active has opId) -> adapter throws send_in_progress
+    const daemonA = await bootDaemon();
+    const sessionId = (await daemonA.service.list()).sessions[0]!.id;
+    const opId1 = randomUUID();
+    const prep1 = await daemonA.service.prepareSend(
+      sessionId,
+      'wait-then-busy-1',
+      undefined,
+      undefined,
+      opId1,
+    );
+    const sendA = daemonA.journal.dispatch(
+      sessionId,
+      'wait-then-busy-1',
+      opId1,
+      () => prep1.deliver(),
+      { cwd: prep1.cwd, kind: 'message' },
+    );
+    await waitUntil(() => existsSync(enteredFlag), 'adapter entered for opId1');
+    await daemonA.client.detachForShutdown();
+    await assert.rejects(sendA, (err: unknown) => err instanceof BrokerDetachedError);
+
+    const daemonB = await bootDaemon();
+    assert.equal(daemonB.client.isOperationActive(opId1), true);
+    assert.equal(daemonB.journal.hasActiveSend(sessionId), true);
+
+    // Release gate -> adapter throws send_in_progress -> Broker pushes broker.operation_released to Daemon B
+    await writeFile(releaseFlag, '1');
+    await waitUntil(
+      () =>
+        !daemonB.client.isOperationActive(opId1) &&
+        !daemonB.journal.hasActiveSend(sessionId) &&
+        !daemonB.journal.hasOperation(opId1),
+      'Daemon B clearing active and transient Journal row after broker.operation_released',
+    );
+    const statusAfter1 = await inspectRuntimeBroker(state);
+    if (!statusAfter1.running) assert.fail('broker must still be running');
+    assert.equal(statusAfter1.activeOperations, 0);
+    assert.equal(statusAfter1.unsettledReceipts, 0);
+
+    // Retry SAME opId1 on Daemon B succeeds (proves opId1 was NOT inserted into Broker acknowledged set)
+    const prepRetrySame = await daemonB.service.prepareSend(
+      sessionId,
+      'delivered-same-id',
+      undefined,
+      undefined,
+      opId1,
+    );
+    const receiptSame = await daemonB.journal.dispatch(
+      sessionId,
+      'delivered-same-id',
+      opId1,
+      () => prepRetrySame.deliver(),
+      { cwd: prepRetrySame.cwd, kind: 'message' },
+    );
+    assert.equal(receiptSame.nativeId, 's-handoff-1');
+
+    // New opId2 on same session also succeeds cleanly
+    const opId2 = randomUUID();
+    const prepNew = await daemonB.service.prepareSend(
+      sessionId,
+      'delivered-new-id',
+      undefined,
+      undefined,
+      opId2,
+    );
+    const receiptNew = await daemonB.journal.dispatch(
+      sessionId,
+      'delivered-new-id',
+      opId2,
+      () => prepNew.deliver(),
+      { cwd: prepNew.cwd, kind: 'message' },
+    );
+    assert.equal(receiptNew.nativeId, 's-handoff-1');
+
+    // Scenario 2: Adapter throws send_in_progress during the detach gap (after Daemon B detaches, before Daemon C attaches)
+    const opIdGap = randomUUID();
+    const prepGap = await daemonB.service.prepareSend(
+      sessionId,
+      'wait-then-busy-gap',
+      undefined,
+      undefined,
+      opIdGap,
+    );
+    const sendGap = daemonB.journal.dispatch(
+      sessionId,
+      'wait-then-busy-gap',
+      opIdGap,
+      () => prepGap.deliver(),
+      { cwd: prepGap.cwd, kind: 'message' },
+    );
+    await waitUntil(() => existsSync(enteredFlag), 'adapter entered for opIdGap');
+    await daemonB.client.detachForShutdown();
+    await assert.rejects(sendGap, (err: unknown) => err instanceof BrokerDetachedError);
+
+    // Trigger transient busy while NO daemon is attached to Broker
+    await writeFile(releaseFlag, '1');
+    await waitUntil(async () => {
+      const s = await inspectRuntimeBroker(state);
+      return s.running && s.activeOperations === 0 && s.unsettledReceipts === 0;
+    }, 'broker clearing opIdGap during detach gap');
+
+    // Daemon C attaches -> receives snapshot.releasedOperations -> cleans Journal submitted row instead of marking delivery_unknown
+    const daemonC = await bootDaemon();
+    assert.equal(daemonC.client.isOperationActive(opIdGap), false);
+    assert.equal(daemonC.journal.hasActiveSend(sessionId), false);
+    assert.equal(daemonC.journal.hasOperation(opIdGap), false);
+
+    // Same opIdGap now retries cleanly on Daemon C!
+    const prepGapRetry = await daemonC.service.prepareSend(
+      sessionId,
+      'delivered-after-gap',
+      undefined,
+      undefined,
+      opIdGap,
+    );
+    const receiptGap = await daemonC.journal.dispatch(
+      sessionId,
+      'delivered-after-gap',
+      opIdGap,
+      () => prepGapRetry.deliver(),
+      { cwd: prepGapRetry.cwd, kind: 'message' },
+    );
+    assert.equal(receiptGap.nativeId, 's-handoff-1');
+  },
+);

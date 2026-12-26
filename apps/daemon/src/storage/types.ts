@@ -217,7 +217,7 @@ export interface JournalStorage {
     outcome: OperationOutcome,
     options?: { notifyPendingCreated?: boolean },
   ): Promise<boolean>;
-  releaseTransientClaim?(requestId: string, claimToken?: string): Promise<boolean>;
+  releaseTransientClaim?(requestId: string, claimToken: string): Promise<boolean>;
   listPendingSessionCreated?(): Promise<PendingSessionCreated[]>;
   clearPendingSessionCreated?(requestId: string): Promise<void>;
   onPendingSessionCreated?(listener: () => void): () => void;
@@ -366,7 +366,7 @@ export type JournalStoreInput =
       ): MaybePromise<boolean>;
       clearPendingOperationSecurity?(requestId: string): MaybePromise<boolean>;
       reconcileOperation(requestId: string, outcome: OperationOutcome): MaybePromise<boolean>;
-      releaseTransientClaim?(requestId: string, claimToken?: string): MaybePromise<boolean>;
+      releaseTransientClaim?(requestId: string, claimToken: string): MaybePromise<boolean>;
       sessionProviders(source: string): SessionProvidersHandle;
       rememberSessionPermissionMode(
         sessionId: string,

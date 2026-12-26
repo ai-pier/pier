@@ -31,15 +31,14 @@ export function sqliteReleaseTransientClaim(
   transaction: <T>(work: () => T) => T,
   sessionCredentials: SessionMcpCredentials,
   requestId: string,
-  claimToken?: string,
+  claimToken: string,
 ): boolean {
+  if (!claimToken.trim()) return false;
   let releasedCredential = false;
   const released = transaction(() => {
-    const removed = claimToken
-      ? db
-          .prepare("DELETE FROM sends WHERE id=? AND state='submitted' AND claim_token=?")
-          .run(requestId, claimToken)
-      : db.prepare("DELETE FROM sends WHERE id=? AND state='submitted'").run(requestId);
+    const removed = db
+      .prepare("DELETE FROM sends WHERE id=? AND state='submitted' AND claim_token=?")
+      .run(requestId, claimToken);
     if (!Number(removed.changes ?? 0)) return false;
     db.prepare('DELETE FROM settings WHERE key=?').run('op-meta:' + requestId);
     if (sessionCredentials.canReleasePending(requestId)) {
@@ -102,23 +101,17 @@ export async function pgReleaseTransientClaim(
   tables: Pick<PostgresTableNames, 'sends' | 'journalSettings'>,
   sessionCredentials: SessionMcpCredentials,
   requestId: string,
-  claimToken?: string,
+  claimToken: string,
 ): Promise<boolean> {
+  if (!claimToken.trim()) return false;
   let releasedCredential = false;
   const released = await runTransaction(async (tx) => {
-    const removed = claimToken
-      ? await tx.query<{ id: string }>(
-          `DELETE FROM ${tables.sends}
-            WHERE id = $1 AND state = 'submitted' AND claim_token = $2
-            RETURNING id`,
-          [requestId, claimToken],
-        )
-      : await tx.query<{ id: string }>(
-          `DELETE FROM ${tables.sends}
-            WHERE id = $1 AND state = 'submitted'
-            RETURNING id`,
-          [requestId],
-        );
+    const removed = await tx.query<{ id: string }>(
+      `DELETE FROM ${tables.sends}
+        WHERE id = $1 AND state = 'submitted' AND claim_token = $2
+        RETURNING id`,
+      [requestId, claimToken],
+    );
     if (!removed.rows.length) return false;
     await tx.query(`DELETE FROM ${tables.journalSettings} WHERE key = $1`, [
       'op-meta:' + requestId,

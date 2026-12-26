@@ -111,7 +111,11 @@ export async function deliverClaimedOperation(
   scope: JournalDispatchScope,
   claimToken?: string,
 ) {
-  const context: BrokerDispatchContext = { requestId: id, cwd: scope.cwd };
+  const context: BrokerDispatchContext = {
+    requestId: id,
+    cwd: scope.cwd,
+    ...(claimToken ? { claimToken } : {}),
+  };
   const deliver = () => brokerOperationScope.run(context, send);
   let receipt: Receipt;
   let persisted = false;
@@ -139,7 +143,7 @@ export async function deliverClaimedOperation(
       if (!(cause instanceof PierError)) reportSendFailureDiagnostic(cause);
       const error = normalizeSendFailure(cause);
       if (isTransientPreDeliveryJournalError(error)) {
-        await journal.releaseTransientClaim?.(id, claimToken);
+        if (claimToken) await journal.releaseTransientClaim?.(id, claimToken);
         throw error;
       }
       await journal.reconcileOperation(id, {
@@ -672,8 +676,8 @@ export class SendJournal extends SqliteJournalAccess {
     return Number(res.changes ?? 0) > 0;
   }
 
-  /** Atomically release an undelivered `submitted` claim matching its claimToken. */
-  releaseTransientClaim(requestId: string, claimToken?: string): boolean {
+  /** Atomically release an undelivered `submitted` claim matching its non-empty claimToken. */
+  releaseTransientClaim(requestId: string, claimToken: string): boolean {
     return sqliteReleaseTransientClaim(
       this.db,
       (work) => this.transaction(work),

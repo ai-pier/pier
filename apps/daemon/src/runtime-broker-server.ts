@@ -352,6 +352,8 @@ async function startBroker({
   const operations = new Map<string, BrokerOperationRecord>();
   const operationMeta = new Map<string, InFlightOperationMeta>();
   const acknowledged = new LRUCache<string, true>({ max: ACKNOWLEDGED_OPERATION_LIMIT });
+  const pendingReleasedOperations = new LRUCache<string, string>({ max: 256 });
+  let clientSupportsOperationReleased = false;
   const pending = () => operations.size > 0 || mutations.length > 0 || events.durableCount() > 0;
   const brokerProcessEnvDigest = brokerRuntimeEnvDigest(env);
   let currentRuntimeEnv = brokerRuntimeEnv(env);
@@ -822,6 +824,7 @@ async function startBroker({
         throw new PierError(prior.error.code, prior.error.message, prior.error.status);
       throw new PierError('delivery_unknown', '此操作已经登记，请查询原回执。', 409);
     }
+    pendingReleasedOperations.delete(operationId);
     operations.set(operationId, { requestId: operationId, state: 'in_flight' });
     operationMeta.set(operationId, {
       requestId: operationId,
@@ -860,6 +863,21 @@ async function startBroker({
       if (isTransientPreDeliveryJournalError(error)) {
         operations.delete(operationId);
         operationMeta.delete(operationId);
+        const claimToken = call.claimToken;
+        if (
+          client &&
+          clientSupportsOperationReleased &&
+          !client.isClosed &&
+          !client.socket.destroyed
+        ) {
+          client.send({
+            method: 'broker.operation_released',
+            requestId: operationId,
+            ...(claimToken ? { claimToken } : {}),
+          });
+        } else {
+          pendingReleasedOperations.set(operationId, claimToken ?? '');
+        }
         throw error;
       }
       settle({
@@ -1006,8 +1024,16 @@ async function startBroker({
             );
             if (socket.destroyed || closing) return;
             client = peer;
+            clientSupportsOperationReleased = request.supportsOperationReleased === true;
             for (const waiter of [...hostWaiters]) waiter.resolve(peer);
             const failures = currentRuntimeFailures();
+            const releasedOperations = clientSupportsOperationReleased
+              ? [...pendingReleasedOperations.entries()].map(([requestId, token]) => ({
+                  requestId,
+                  ...(token ? { claimToken: token } : {}),
+                }))
+              : [];
+            if (clientSupportsOperationReleased) pendingReleasedOperations.clear();
             return {
               epoch,
               brokerVersion,
@@ -1016,6 +1042,7 @@ async function startBroker({
               bindingMutations: [...mutations],
               activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
               settledOperations: [...operations.values()].filter((op) => op.state !== 'in_flight'),
+              ...(releasedOperations.length ? { releasedOperations } : {}),
               replayEvents: events.replay(),
               pendingUpgrade: changed || hostVersionDrifted || hostEnvDrifted,
               reloadRecommended: false,
@@ -1033,6 +1060,7 @@ async function startBroker({
           return syncHost(request.host);
         case 'broker.detach':
           client = undefined;
+          clientSupportsOperationReleased = false;
           return;
         case 'broker.ack': {
           if (request.epoch !== epoch) throw new PierError('broker_epoch', '托管进程已变化。', 409);
@@ -1055,7 +1083,10 @@ async function startBroker({
     });
     peers.add(peer);
     socket.on('close', () => {
-      if (client === peer) client = undefined;
+      if (client === peer) {
+        client = undefined;
+        clientSupportsOperationReleased = false;
+      }
       peers.delete(peer);
       void scheduleIdle();
       scheduleOrphanCheck();

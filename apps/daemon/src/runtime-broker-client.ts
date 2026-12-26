@@ -35,6 +35,7 @@ import {
 } from './runtime-broker-protocol.ts';
 import { createBrokerControl, type RuntimeBrokerControl } from './runtime-broker-control.ts';
 import {
+  applyBrokerEvent,
   BrokerHandoffBarrier,
   buildBrokerCall,
   buildBrokerHostSnapshot,
@@ -232,6 +233,7 @@ export class RuntimeBrokerClient {
       case 'broker.event':
       case 'broker.binding':
       case 'broker.operation':
+      case 'broker.operation_released':
       case 'broker.capabilities':
         if (this.attaching) this.attaching.push(message);
         else return this.enqueue(message);
@@ -297,6 +299,12 @@ export class RuntimeBrokerClient {
     return this.active.has(requestId);
   }
 
+  private async releaseTransient(requestId: string, claimToken?: string) {
+    if (claimToken) await this.options.journal.releaseTransientClaim?.(requestId, claimToken);
+    this.active.delete(requestId);
+    this.replacement.onActiveDrained();
+  }
+
   private async reconcile(operation: BrokerOperationRecord) {
     if (operation.state === 'in_flight') {
       this.active.add(operation.requestId);
@@ -310,32 +318,14 @@ export class RuntimeBrokerClient {
   }
 
   private async event(event: BrokerEventEnvelope) {
-    if (event.epoch !== this.epoch) throw new Error('托管事件来自其他进程。');
-    if (event.seq <= this.cursor) return;
-    const { events } = this.options;
-    if (event.type === 'stream_update') {
-      await events.applyBrokerStream(
-        this.epoch,
-        event.seq,
-        event.session,
-        event.request,
-        event.update,
-      );
-    } else {
-      const listener = this.observers.get(event.agent);
-      if (listener) listener(event.change);
-      else {
-        // Serve registers its observer onReady. A second restart before that hook
-        // must not lose a terminal transition once the replay cursor is committed.
-        if (event.change.transition)
-          await events.queueNative(event.sessionId, event.change.transition);
-        const hints = this.hints.get(event.agent) ?? [];
-        hints.push(event.change);
-        this.hints.set(event.agent, hints);
-      }
-      await events.advanceBrokerCursor(this.epoch, event.seq);
-    }
-    this.cursor = event.seq;
+    this.cursor = await applyBrokerEvent({
+      event,
+      epoch: this.epoch,
+      cursor: this.cursor,
+      events: this.options.events,
+      observers: this.observers,
+      hints: this.hints,
+    });
   }
 
   get runtimeFailures(): readonly BrokerRuntimeFailure[] {
@@ -370,6 +360,10 @@ export class RuntimeBrokerClient {
             if (this.local.has(message.operation.requestId)) break;
             await this.reconcile(message.operation);
             this.acknowledge(message.operation.requestId);
+            break;
+          case 'broker.operation_released':
+            if (this.local.has(message.requestId)) break;
+            await this.releaseTransient(message.requestId, message.claimToken);
             break;
           case 'broker.capabilities':
             this.proxiesByAgent.get(message.agent)?.syncCapabilities(message.capabilities);
@@ -407,6 +401,7 @@ export class RuntimeBrokerClient {
         version: runtimeBrokerProtocolVersion,
         host: await this.snapshot(),
         hostVersion: this.hostVersion,
+        supportsOperationReleased: true,
       },
       { timeoutMs: BROKER_ATTACH_TIMEOUT_MS },
     );
@@ -422,6 +417,8 @@ export class RuntimeBrokerClient {
     for (const mutation of snapshot.bindingMutations) await journal.applyRuntimeBinding(mutation);
     for (const operation of snapshot.activeOperations) await this.reconcile(operation);
     for (const operation of snapshot.settledOperations) await this.reconcile(operation);
+    for (const released of snapshot.releasedOperations ?? [])
+      await this.releaseTransient(released.requestId, released.claimToken);
     this.cursor = await events.brokerCursor(this.epoch);
     for (const event of snapshot.replayEvents) await this.event(event);
     await this.peer.request(

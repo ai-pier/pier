@@ -201,6 +201,7 @@ export function runtimeBrokerPaths(stateDir: string) {
 export interface BrokerDispatchContext {
   requestId: string;
   cwd: string;
+  claimToken?: string;
   onSettled?: (persisted?: boolean) => void;
 }
 export const brokerOperationScope = new AsyncLocalStorage<BrokerDispatchContext>();
@@ -372,6 +373,7 @@ export interface BrokerCall {
   method: BrokerMethod;
   args: unknown[];
   operationId?: string;
+  claimToken?: string;
   cwd?: string;
   scope?: SessionMcpScope;
   mcpCeiling?: PierMcpAccess;
@@ -436,6 +438,7 @@ export interface BrokerAttachment {
   bindingMutations: BrokerBindingMutation[];
   activeOperations: BrokerOperationRecord[];
   settledOperations: BrokerOperationRecord[];
+  releasedOperations?: Array<{ requestId: string; claimToken?: string }>;
   replayEvents: BrokerEventEnvelope[];
   reloadRecommended: boolean;
   pendingUpgrade: boolean;
@@ -447,6 +450,8 @@ export type BrokerRequest =
       host: BrokerHost;
       /** Connecting daemon package version, for broker-side diagnostics. */
       hostVersion?: string;
+      /** Advertise support for `broker.operation_released` transient notifications. */
+      supportsOperationReleased?: boolean;
     }
   | { method: 'broker.syncHost'; host: BrokerHost }
   | { method: 'broker.call'; call: BrokerCall }
@@ -464,6 +469,7 @@ export type BrokerNotification =
   | { method: 'broker.event'; event: BrokerEventEnvelope }
   | { method: 'broker.binding'; mutation: BrokerBindingMutation }
   | { method: 'broker.operation'; operation: BrokerOperationRecord }
+  | { method: 'broker.operation_released'; requestId: string; claimToken?: string }
   | {
       method: 'broker.capabilities';
       agent: string;

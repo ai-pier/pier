@@ -23,6 +23,7 @@ import {
   type BrokerCall,
   type BrokerCallResult,
   type BrokerDispatchContext,
+  type BrokerEventEnvelope,
   type BrokerExpectedRuntime,
   type BrokerHost,
   type BrokerHostRequest,
@@ -240,6 +241,7 @@ export function buildBrokerCall(params: {
     args: wireArgs,
     method,
     operationId,
+    ...(context?.claimToken ? { claimToken: context.claimToken } : {}),
     scope,
     cwd: context?.cwd,
     reportIssues: method === 'list' && typeof args[0] === 'function',
@@ -373,4 +375,34 @@ export async function dispatchBrokerHostCall(
       return;
     }
   }
+}
+
+export async function applyBrokerEvent(params: {
+  event: BrokerEventEnvelope;
+  epoch: string;
+  cursor: number;
+  events: EventStorage;
+  observers: Map<string, (change: NativeChange) => void>;
+  hints: Map<string, NativeChange[]>;
+}): Promise<number> {
+  const { event, epoch, cursor, events, observers, hints } = params;
+  if (event.epoch !== epoch) throw new Error('托管事件来自其他进程。');
+  if (event.seq <= cursor) return cursor;
+  if (event.type === 'stream_update') {
+    await events.applyBrokerStream(epoch, event.seq, event.session, event.request, event.update);
+  } else {
+    const listener = observers.get(event.agent);
+    if (listener) listener(event.change);
+    else {
+      // Serve registers its observer onReady. A second restart before that hook
+      // must not lose a terminal transition once the replay cursor is committed.
+      if (event.change.transition)
+        await events.queueNative(event.sessionId, event.change.transition);
+      const list = hints.get(event.agent) ?? [];
+      list.push(event.change);
+      hints.set(event.agent, list);
+    }
+    await events.advanceBrokerCursor(epoch, event.seq);
+  }
+  return event.seq;
 }

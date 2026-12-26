@@ -353,8 +353,8 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     return (res.rowCount ?? 0) > 0;
   }
 
-  /** Atomically release an undelivered `submitted` claim matching its claimToken. */
-  async releaseTransientClaim(requestId: string, claimToken?: string): Promise<boolean> {
+  /** Atomically release an undelivered `submitted` claim matching its non-empty claimToken. */
+  async releaseTransientClaim(requestId: string, claimToken: string): Promise<boolean> {
     return pgReleaseTransientClaim(
       (fn) => this.runner.transaction(fn),
       this.tables,
