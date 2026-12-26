@@ -43,7 +43,7 @@ jobs:
       # apps/web directly into the CLI tarball with --no-sourcemaps.
       - name: Typecheck workspace and build plugin web bundles
         run: pnpm typecheck && pnpm --filter "./plugins/*" build
-      - name: Pack all 19 distribution tarballs
+      - name: Pack all 20 distribution tarballs
         run: node scripts/build-distributions.mjs --skip-typecheck
       - name: Upload distribution tarballs
         uses: actions/upload-artifact@v4
@@ -130,7 +130,7 @@ jobs:
           find tarballs-download -type f -name '*.tgz' -exec cp -f {} dist/packages/ \;
           count="$(find dist/packages -maxdepth 1 -type f -name '*.tgz' | wc -l)"
           echo "Collected ${count} distribution tarballs"
-          test "${count}" -eq 19
+          test "${count}" -eq 20
       - name: Cache Playwright browsers
         uses: actions/cache@v4
         with:

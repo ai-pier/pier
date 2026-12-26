@@ -153,6 +153,12 @@ export const OFFICIAL_SIMPLE_PLUGINS = [
     stagingName: 'plugin-world',
     importedLibraries: ['node:sqlite'],
   },
+  {
+    id: 'eval',
+    dir: 'plugins/eval',
+    stagingName: 'plugin-eval',
+    importedLibraries: ['node:sqlite'],
+  },
 ];
 
 export async function buildOfficialPlugin({

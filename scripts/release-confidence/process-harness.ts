@@ -33,6 +33,7 @@ export function buildAllOfficialPluginManifest(repoRoot: string): OfficialPlugin
     { id: 'sync', module: resolve(repoRoot, 'plugins/sync/src/index.ts') },
     { id: 'succession', module: resolve(repoRoot, 'plugins/succession/src/index.ts') },
     { id: 'world', module: resolve(repoRoot, 'plugins/world/src/index.ts') },
+    { id: 'eval', module: resolve(repoRoot, 'plugins/eval/src/index.ts') },
   ];
 }
 

@@ -27,6 +27,7 @@ export const builtinPluginAliases = {
   sync: '@ai-pier/plugin-sync',
   succession: '@ai-pier/plugin-succession',
   world: '@ai-pier/plugin-world',
+  eval: '@ai-pier/plugin-eval',
 };
 
 export function expandBuiltinPluginAlias(target: string) {

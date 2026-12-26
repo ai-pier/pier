@@ -71,4 +71,10 @@ export const bundledPluginDisplay = {
     zh: '2.5D 像素可视化工作台（赛博工坊 / 田园咖啡馆 / 海上方舟三皮肤），实时映射多设备多 Agent 协作与战报导出。',
     en: '2.5D pixel simulation workspace (Cyber Foundry, Sunny Cafe & Farm, Ocean Ark) visualizing multi-agent activity and shareable daily reports.',
   },
+  eval: {
+    name: 'Model Eval',
+    icon: 'barChart',
+    zh: '主控（15 场景状态机）与子执行器（W1-W4 代码沙箱）模型评测工作台，输出性价比档与性能档双栏路由推荐。',
+    en: 'Coordinator (15 scenarios) & worker (W1-W4 sandboxes) model benchmark workbench with Cost-Efficient vs High-Performance routing recommendations.',
+  },
 } as const;

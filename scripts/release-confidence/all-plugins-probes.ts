@@ -8,6 +8,7 @@ import {
   buildAllPluginsShare403Checks,
   probeBriefing,
   probeCron,
+  probeEval,
   probeNotify,
   probeScreen,
   probeSuccession,
@@ -33,6 +34,7 @@ export const ALL_OFFICIAL_PLUGIN_PROBE_IDS = [
   'sync',
   'succession',
   'world',
+  'eval',
   'briefing',
 ] as const;
 
@@ -468,6 +470,7 @@ export async function runAllPluginsFunctionalProbes(
   outcomes.push({ pluginId: 'sync', detail: await probeSync(ctx) });
   outcomes.push({ pluginId: 'succession', detail: await probeSuccession(ctx) });
   outcomes.push({ pluginId: 'world', detail: await probeWorld(ctx) });
+  outcomes.push({ pluginId: 'eval', detail: await probeEval(ctx) });
   outcomes.push({ pluginId: 'briefing', detail: await probeBriefing(ctx) });
 
   return {

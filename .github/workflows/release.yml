@@ -86,7 +86,7 @@ jobs:
       # apps/web directly into the CLI tarball with --no-sourcemaps.
       - name: Typecheck workspace and build plugin web bundles
         run: pnpm typecheck && pnpm --filter "./plugins/*" build
-      - name: Pack all 19 distribution tarballs
+      - name: Pack all 20 distribution tarballs
         env:
           PIER_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
         run: node scripts/build-distributions.mjs --skip-typecheck
@@ -178,7 +178,7 @@ jobs:
           find tarballs-download -type f -name '*.tgz' -exec cp -f {} dist/packages/ \;
           count="$(find dist/packages -maxdepth 1 -type f -name '*.tgz' | wc -l)"
           echo "Collected ${count} distribution tarballs"
-          test "${count}" -eq 19
+          test "${count}" -eq 20
       - name: Cache Playwright browsers
         uses: actions/cache@v4
         with:
@@ -234,7 +234,7 @@ jobs:
           find tarballs-download -type f -name '*.tgz' -exec cp -f {} dist/packages/ \;
           count="$(find dist/packages -maxdepth 1 -type f -name '*.tgz' | wc -l)"
           echo "Collected ${count} distribution tarballs"
-          test "${count}" -eq 19
+          test "${count}" -eq 20
 
       - name: Publish packages to npmjs
         shell: bash
@@ -246,9 +246,9 @@ jobs:
         run: |
           set -euo pipefail
           REGISTRY="https://registry.npmjs.org/"
-          PACKAGES=(core sdk hub react vue cli setup plugin-matters plugin-terminal plugin-preview plugin-usage plugin-files plugin-git plugin-screen plugin-cron plugin-notify plugin-sync plugin-succession plugin-world)
+          PACKAGES=(core sdk hub react vue cli setup plugin-matters plugin-terminal plugin-preview plugin-usage plugin-files plugin-git plugin-screen plugin-cron plugin-notify plugin-sync plugin-succession plugin-world plugin-eval)
           # Bounded concurrency keeps registry/OIDC rate limits comfortable
-          # while cutting the serial RTT wait across 19 independent tarballs.
+          # while cutting the serial RTT wait across 20 independent tarballs.
           PUBLISH_CONCURRENCY=6
 
           # Use explicit NPM_TOKEN only when provided (e.g. bootstrapping a brand-new package);
