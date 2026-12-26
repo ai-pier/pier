@@ -29,8 +29,7 @@ const DATA_URI_BASE64_RE = /data:[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+;base64,[A-Za-z
 const EMBEDDED_WIDGET_BLOCK_RE = /```(?:pier-html|persona-view)[^\n]*\n[\s\S]*?```/g;
 const LONG_FENCED_DIFF_RE = /```diff[^\n]*\n[\s\S]{512,}?```/g;
 const LONG_RAW_DIFF_RE = /^diff --git [^\n]+\n[\s\S]{512,}?(?=\n\n(?![+\-@ \\]|diff --git)|$)/gm;
-const PIER_ENVELOPE_BLOCK_RE =
-  /<pier-[a-z0-9-]+-events(?:\s[^>]*)?>[\s\S]*?<\/pier-[a-z0-9-]+-events>/g;
+const PIER_ENVELOPE_BLOCK_RE = /<pier-([a-z0-9-]+)(?:\s[^>]*)?>[\s\S]*?<\/pier-\1>/g;
 
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
