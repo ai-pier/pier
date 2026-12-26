@@ -2346,3 +2346,147 @@ test('R2 P1-4: single-shot spool ENOSPC sheds non-durable backpressure, triggers
     rmSync(spoolDir, { recursive: true, force: true });
   }
 });
+
+test('R3 P1: legacy steer -> turn_not_active -> direct keeps activeAttempts and claimLeaseUntil across fallback', async () => {
+  const dir = makeTempDir('pier-t75-r3-steer-fallback-');
+  try {
+    const journal = new SendJournal(dir);
+    const journalStorage = asJournalStorage(journal);
+    const store = journal.sessionQueue as SqliteSessionQueueStore;
+    const sessionId = 'claude.0123456789abcdef01234567.s-r3-fallback';
+    const reqId = randomUUID();
+    const { row } = await store.enqueue({
+      sessionId,
+      requestId: reqId,
+      payload: {
+        text: 'steer then direct fallback',
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: 'dr3',
+      },
+    });
+
+    let readCount = 0;
+    let promptCalls = 0;
+    let directSends = 0;
+    let enteredDirectPromptResolve!: () => void;
+    const enteredDirectPrompt = new Promise<void>((r) => {
+      enteredDirectPromptResolve = r;
+    });
+    let releaseDirectPrompt!: () => void;
+    const directPromptGate = new Promise<void>((r) => {
+      releaseDirectPrompt = r;
+    });
+
+    const manager = new SessionQueueManager({
+      store,
+      service: {
+        read: async (): Promise<Detail> => {
+          readCount += 1;
+          // First read sees running + steerable T1; second read (after turn_not_active) sees idle!
+          const isFirst = readCount === 1;
+          return {
+            session: {
+              id: sessionId,
+              nativeId: 's-r3-fallback',
+              agent: 'claude',
+              title: 'R3 Fallback',
+              cwd: dir,
+              updatedAt: new Date().toISOString(),
+              activity: { state: isFirst ? 'running' : 'idle' },
+            },
+            access: { mode: 'reply' },
+            acceptsImages: false,
+            messages: [],
+            ...(isFirst ? { steerableTurnId: 'turn-r3-1' } : {}),
+          };
+        },
+        prepareSend: async (
+          _sid: string,
+          _text: string,
+          _imgs: unknown,
+          _s: unknown,
+          _req: string,
+          delivery?: { mode?: string },
+        ) => ({
+          cwd: dir,
+          agent: 'claude' as const,
+          deliver: async () => {
+            if (delivery?.mode === 'steer') {
+              throw new PierError('turn_not_active', 'turn ended', 409);
+            }
+            directSends += 1;
+            return {
+              nativeId: 's-r3-fallback',
+              sessionId,
+              turnId: `turn-r3-direct-${directSends}`,
+            };
+          },
+        }),
+      } as never,
+      journal: journalStorage,
+      events: {
+        subscribe: () => () => {},
+        notifyDirectoryChange: async () => {},
+        trackedScope: async () => undefined,
+      } as unknown as EventStorage,
+      eventBus: createMemoryHubEventBus(),
+      directory: { read: async () => ({ sessions: [], issues: [] }) } as never,
+      providerStore: {} as never,
+      routingService: { assertSessionMessageAllowed: async () => {} } as never,
+      enforceMessagePermissionCeiling: async (_sid, s) => ({ settings: s }),
+      applySendPromptContributors: async ({ text }) => {
+        promptCalls += 1;
+        if (promptCalls === 2) {
+          // Pause during the direct fallback's prompt contribution stage (BEFORE Journal entry)!
+          enteredDirectPromptResolve();
+          await directPromptGate;
+        }
+        return { text, onDelivered: [] };
+      },
+      emitHumanSend: () => {},
+      humanSendLifecycleListeners: new Set(),
+      readRecordedOperation: async (id) => journalStorage.operation(id),
+      isDraining: () => false,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    await manager.start();
+    // Legacy sendNow (no explicit intent) starts steer -> gets turn_not_active -> falls back to direct!
+    const sendNowPromise = manager.sendNow(sessionId, row.id);
+    await enteredDirectPrompt;
+
+    // While paused in direct fallback prompt stage:
+    // 1. Persisted claimLeaseUntil MUST still be valid (> now)
+    const midRow = await store.findById(sessionId, row.id);
+    assert.equal(midRow?.status, 'dispatching');
+    assert.ok(
+      typeof midRow?.payload.claimLeaseUntil === 'number' &&
+        midRow.payload.claimLeaseUntil > Date.now(),
+      'steer -> direct fallback must retain/renew claimLeaseUntil',
+    );
+    // 2. Online recovery MUST NOT reclaim row to queued (both activeAttempts & claimLeaseUntil protect it!)
+    await manager.reconcileDispatchingLocal();
+    assert.equal(
+      (await store.findById(sessionId, row.id))?.status,
+      'dispatching',
+      'in-flight steer -> direct fallback MUST remain dispatching during reconcileDispatchingLocal()',
+    );
+    // 3. cancel() MUST return already_dispatching
+    assert.equal(await store.cancel(sessionId, row.id), 'already_dispatching');
+
+    // Release direct fallback -> delivers cleanly once!
+    releaseDirectPrompt();
+    const res = await sendNowPromise;
+    assert.equal(res.mode, 'dispatched');
+    assert.equal(directSends, 1);
+    const finalRow = await store.findById(sessionId, row.id);
+    assert.equal(finalRow?.status, 'delivered');
+    assert.equal(finalRow?.payload.receipt?.turnId, 'turn-r3-direct-1');
+
+    manager.close();
+    journal.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

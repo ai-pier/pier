@@ -486,7 +486,9 @@ async function executeSteerNow(
               attemptOperationId: undefined,
             },
           };
-          return dispatchClaimedDirect(deps, directRow, freshDetail, { alreadyTracked: true });
+          return await dispatchClaimedDirect(deps, directRow, freshDetail, {
+            alreadyTracked: true,
+          });
         }
       }
       // Never silently escalate a user-intended non-interrupting steer into an interrupt.

@@ -453,7 +453,9 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
       const mapped = mapSessionQueueRow(target);
       if (!matchesAttemptGuard(mapped, guard)) return false;
       const now = new Date().toISOString();
-      const nextPayloadJson = withPayloadActiveRequestId(String(target.payload_json), undefined);
+      const nextPayloadJson = withPayloadActiveRequestId(String(target.payload_json), undefined, {
+        clearClaimLease: true,
+      });
       const res = this.db
         .prepare(
           `UPDATE session_message_queue

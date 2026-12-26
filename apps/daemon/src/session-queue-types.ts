@@ -376,7 +376,7 @@ export function effectiveQueuePrincipalId(row: StoredQueuedMessageRow): string |
 export function withPayloadActiveRequestId(
   rawPayloadJson: string,
   activeRequestId?: string,
-  options?: { incrementAttemptVersion?: boolean; claimLeaseMs?: number },
+  options?: { incrementAttemptVersion?: boolean; claimLeaseMs?: number; clearClaimLease?: boolean },
 ): string {
   const payload = parseQueuePayload(rawPayloadJson);
   if (activeRequestId) {
@@ -389,8 +389,10 @@ export function withPayloadActiveRequestId(
   if (options?.incrementAttemptVersion) {
     payload.attemptVersion = (payload.attemptVersion ?? 0) + 1;
     payload.claimLeaseUntil = Date.now() + (options.claimLeaseMs ?? QUEUE_CLAIM_LEASE_MS);
-  } else if (!activeRequestId) {
+  } else if (options?.clearClaimLease) {
     delete payload.claimLeaseUntil;
+  } else {
+    payload.claimLeaseUntil = Date.now() + (options?.claimLeaseMs ?? QUEUE_CLAIM_LEASE_MS);
   }
   return JSON.stringify(payload);
 }
