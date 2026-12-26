@@ -150,9 +150,11 @@ export type PluginExtensionSummaryProvider = (
 /** Read-only capability projection hooks exposed on `PierPluginServerHost`. */
 export interface PierPluginCapabilityHost {
   /** Read merged read-only session topology together with capability availability metadata. */
-  readSessionTopologyOverview?(): Promise<SessionTopologyOverview>;
+  readSessionTopologyOverview?(
+    options?: PluginCapabilityReadOptions,
+  ): Promise<SessionTopologyOverview>;
   /** Synchronously inspect which read-only capability projections currently have active providers. */
-  readCapabilityAvailability?(): CapabilityAvailabilitySnapshot;
+  readCapabilityAvailability?(principal?: PluginPrincipal): CapabilityAvailabilitySnapshot;
   /** Read unified capability availability and sanitized metadata of enabled extensions. */
   readCapabilityOverview?(
     options?: PluginCapabilityReadOptions,

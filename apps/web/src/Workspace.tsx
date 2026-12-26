@@ -1,5 +1,5 @@
 import { PluginProvider } from './plugin-host.ts';
-import { Activity, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Suspense, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown, useWorkspaceAccess } from '@ai-pier/react/shell';
@@ -9,12 +9,6 @@ import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
 import type { ManagerTab } from './PluginManager.tsx';
-import {
-  consumeInstallUrlIntent,
-  dismissTrustedCert,
-  type PwaInstallTarget,
-  usePwaInstall,
-} from './pwa-install.ts';
 import { CommandBar } from './CommandBar.tsx';
 import { useWorkspacePalette } from './CommandPalette.tsx';
 import { Sidebar } from './Sidebar.tsx';
@@ -22,18 +16,15 @@ import { ThreadSkeleton } from './ThreadSkeleton.tsx';
 import type { ShowcaseStepSpec } from './docs-site/showcase/showcase-scenarios.ts';
 import {
   NewSession,
-  PluginManager,
   prewarmNewSession,
   prewarmSessionThreadPane,
   SessionThreadPane,
-  SettingsPage,
   ShowcaseGuide,
-  SidePaneHost,
   useIdleThreadPrewarm,
 } from './workspace/lazy-views.ts';
 import { useLocale } from './i18n.tsx';
 import { useEditorMarkdown, useSendMode, type ThemeMode } from './orchestration.ts';
-import { navigate, readToken, forgetPasswordSession } from './environment.ts';
+import { navigate } from './environment.ts';
 import { ConnectionBanner } from './ConnectionBanner.tsx';
 import { AutoUpdateCountdownBanner } from './AutoUpdateCountdownBanner.tsx';
 import type { DemoSource } from './SessionThreadPane.tsx';
@@ -50,7 +41,18 @@ import { catalogNotices, connectionBannerKind } from './workspace/catalog-notice
 import { DemoControls } from './workspace/DemoControls.tsx';
 import { useCatalogRevisionDeviceRefresh } from './workspace/device-queries.ts';
 import { PluginWorkspaceViewOutlet } from './workspace/PluginWorkspaceViewOutlet.tsx';
+import { WorkspaceBuiltinPages } from './workspace/WorkspaceBuiltinPages.tsx';
 import { WorkspaceDialogs } from './workspace/WorkspaceDialogs.tsx';
+import { WorkspaceSidePane } from './workspace/WorkspaceSidePane.tsx';
+import {
+  buildOpenNewSessionSeed,
+  resolveWorkspaceViewNavigation,
+  useWorkspaceAuthCleanup,
+  useWorkspaceComposeVisible,
+  useWorkspaceDocumentTitle,
+  useWorkspacePwaInstallDialog,
+  type OpenNewSessionInput,
+} from './workspace/workspace-view-helpers.ts';
 import { CoordinatorAssistToast, useCoordinatorAssist } from './workspace/coordinator-assist.tsx';
 
 export function Workspace({
@@ -111,7 +113,6 @@ export function Workspace({
   useCatalogRevisionDeviceRefresh(cache, catalogData?.catalog?.revision, catalogData?.sessions);
 
   const [showDevices, setShowDevices] = useState(false);
-  const [installDialog, setInstallDialog] = useState<PwaInstallTarget | null>(null);
   const [showProviders, setShowProviders] = useState(false);
   const [showProtocol, setShowProtocol] = useState(false);
   const [activeShowcaseStepOverride, setActiveShowcaseStepOverride] = useState<
@@ -174,41 +175,22 @@ export function Workspace({
     onSessionCreated,
   } = useWorkspaceNavigation({ demo, sessions, lifecycle, closeSidePane, closeSideTab });
   const newChat = () => openNewSessionHome(sessionCreationContext());
-  const [composeMounted, setComposeMounted] = useState(
-    () => !isMobileViewport || mobileLayer === 'compose',
-  );
-  const showCompose = composeMounted || !isMobileViewport || mobileLayer === 'compose';
-  useEffect(() => {
-    if (showCompose && !composeMounted) setComposeMounted(true);
-  }, [showCompose, composeMounted]);
-  const pwa = usePwaInstall({ disabled: Boolean(demo) });
-  const autoPromptedInstallRef = useRef(false);
-  const canPromptInstall =
-    !demo &&
-    catalog.isSuccess &&
-    !unauthorized &&
-    !installDialog &&
-    !showDevices &&
-    !showProviders &&
-    !showProtocol &&
-    !shareTarget;
-  useEffect(() => {
-    if (!canPromptInstall || autoPromptedInstallRef.current) return;
-    const fromUrl = consumeInstallUrlIntent();
-    if (pwa.status === 'installed' || pwa.status === 'unavailable') return;
-    if (fromUrl || (pwa.justTrustedCert && pwa.status !== 'cert-untrusted')) {
-      autoPromptedInstallRef.current = true;
-      setInstallDialog('local');
-    }
-  }, [canPromptInstall, pwa.status, pwa.justTrustedCert]);
-  const openInstallDialog = (target: PwaInstallTarget = 'local') => setInstallDialog(target);
-  const closeInstallDialog = () => {
-    if (pwa.justTrustedCert) dismissTrustedCert();
-    setInstallDialog(null);
-  };
+  const showCompose = useWorkspaceComposeVisible(isMobileViewport, mobileLayer);
+  const { installDialog, openInstallDialog, closeInstallDialog } = useWorkspacePwaInstallDialog({
+    demo: Boolean(demo),
+    canPrompt:
+      !demo &&
+      catalog.isSuccess &&
+      !unauthorized &&
+      !showDevices &&
+      !showProviders &&
+      !showProtocol &&
+      !shareTarget,
+  });
   const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
-    if (next === 'plugins') setManagerTab(tab);
-    selectView(next);
+    const resolved = resolveWorkspaceViewNavigation(next, tab);
+    if (resolved.managerTab) setManagerTab(resolved.managerTab);
+    selectView(resolved.view);
   };
   const attentionTriage = useAttentionTriage(sessions, dismissals, selectView);
   useMobileOverlay(Boolean(shareTarget), 'share', () => setShareTarget(null));
@@ -228,31 +210,14 @@ export function Workspace({
     selected,
     onBumpPluginRefresh: () => setManualRefreshEpoch((n) => n + 1),
   });
-  useEffect(() => {
-    if (unauthorized) {
-      const token = readToken();
-      if (token) forgetPasswordSession(token);
-    }
-  }, [unauthorized]);
+  useWorkspaceAuthCleanup(unauthorized);
 
-  useEffect(() => {
-    if (demo) return;
-    if (view === 'settings') {
-      document.title = isEn ? 'Settings · AI Pier' : '设置 · AI Pier';
-      return;
-    }
-    if (view === 'plugins') {
-      document.title = isEn ? 'Plugins · AI Pier' : '插件管理 · AI Pier';
-      return;
-    }
-    const sessionTitle = selectedSession?.title?.trim();
-    if (view === 'console' && sessionTitle) {
-      const clamped = sessionTitle.length > 60 ? `${sessionTitle.slice(0, 59)}…` : sessionTitle;
-      document.title = `${clamped} · AI Pier`;
-      return;
-    }
-    document.title = isEn ? 'AI Pier' : 'Pier · Agent 指挥作战工作台';
-  }, [demo, isEn, selectedSession?.title, view]);
+  useWorkspaceDocumentTitle({
+    demo: Boolean(demo),
+    isEn,
+    view,
+    selectedTitle: selectedSession?.title,
+  });
 
   const refresh = () => {
     if (!refreshCatalog.isPending) refreshCatalog.mutate();
@@ -266,29 +231,11 @@ export function Workspace({
   const openMobileOverlay = (kind: 'devices' | 'providers') =>
     kind === 'devices' ? setShowDevices(true) : setShowProviders(true);
 
-  const openNewSession = (opts?: {
-    pluginData?: Record<string, unknown>;
-    titleHint?: string;
-    initialText?: string;
-    enableMcp?: boolean;
-    sourceSessionId?: string;
-    deviceId?: string;
-    loadFromHomeDraft?: boolean;
-  }) => {
-    const sourceContext = sessionCreationContext(opts?.sourceSessionId);
-    const forceDevice = opts?.deviceId !== undefined;
-    const preserveForm =
-      !forceDevice && !opts?.loadFromHomeDraft && !opts?.sourceSessionId && !selected;
+  const openNewSession = (opts?: OpenNewSessionInput) => {
     if (opts?.loadFromHomeDraft) setHomeResetKey((n) => n + 1);
-    openNewSessionHome({
-      ...(sourceContext ?? {}),
-      ...(forceDevice ? { deviceId: opts.deviceId } : {}),
-      pluginData: opts?.pluginData,
-      text: opts?.loadFromHomeDraft ? undefined : (opts?.initialText ?? opts?.titleHint),
-      enableMcp: opts?.enableMcp,
-      ...(opts?.sourceSessionId && { sourceSessionId: opts.sourceSessionId }),
-      preserveForm,
-    });
+    openNewSessionHome(
+      buildOpenNewSessionSeed(opts, sessionCreationContext(opts?.sourceSessionId), selected),
+    );
   };
 
   const catalogLoaded = catalog.data !== undefined;
@@ -347,62 +294,47 @@ export function Workspace({
 
   const workspaceVisible = view === 'console' && mobileLayer !== 'list' && mobileLayer !== 'more';
 
-  const sidePaneElement =
-    sidePaneOpen && sidePaneEntries.length > 0 ? (
-      <Suspense fallback={null}>
-        <SidePaneHost
-          open={sidePaneOpen}
-          entries={sidePaneEntries}
-          activeTabId={activeSideTabId}
-          api={api}
-          sessions={sessions}
-          currentSession={selectedSession}
-          locale={locale}
-          theme={theme}
-          onSelectTab={(tabId) => {
-            setActiveSideTabId(tabId);
-            setActivePane('side-pane');
-          }}
-          onCloseTab={closeSideTab}
-          onClose={closeSidePane}
-          onUpdateArtifact={updateArtifactTab}
-          onOpenFile={openArtifactTab}
-          onOpenInConsole={openInConsole}
-          onActivatePane={() => setActivePane('side-pane')}
-          renderSessionPane={(sessionId, isActive) => (
-            <Suspense fallback={<ThreadSkeleton withHeader />}>
-              <SessionThreadPane
-                api={api}
-                sendMode={sendMode.mode}
-                editorMarkdown={editorMarkdown.enabled}
-                theme={theme}
-                lifecycle={lifecycle}
-                toolBodyLoader={toolBodyLoader}
-                selected={sessionId}
-                catalogSessions={sessions}
-                catalogData={catalogData}
-                providerLabels={providerLabels}
-                dismissals={dismissals}
-                onDismissAttention={dismissAttention}
-                disconnected={disconnected && !duringMaintenance(maintenance)}
-                onRefresh={refresh}
-                demo={demo}
-                onShare={demo ? undefined : setShareTarget}
-                onCommands={palette.open}
-                onManageProviders={() => setShowProviders(true)}
-                onPreviewSession={openSessionSideTab}
-                onOpenFile={openArtifactTab}
-                paneActive={workspaceVisible && isActive && activePane === 'side-pane'}
-                shortcutsActive={workspaceVisible && activePane === 'side-pane' && isActive}
-                onActivatePane={() => setActivePane('side-pane')}
-                ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
-                onSwitchRuntime={openSwitchRuntimeSeed}
-              />
-            </Suspense>
-          )}
-        />
-      </Suspense>
-    ) : null;
+  const sidePaneElement = (
+    <WorkspaceSidePane
+      open={sidePaneOpen}
+      entries={sidePaneEntries}
+      activeTabId={activeSideTabId}
+      api={api}
+      sessions={sessions}
+      currentSession={selectedSession}
+      locale={locale}
+      isEn={isEn}
+      theme={theme}
+      sendMode={sendMode.mode}
+      editorMarkdown={editorMarkdown.enabled}
+      lifecycle={lifecycle}
+      toolBodyLoader={toolBodyLoader}
+      catalogData={catalogData}
+      providerLabels={providerLabels}
+      dismissals={dismissals}
+      onDismissAttention={dismissAttention}
+      disconnected={disconnected && !duringMaintenance(maintenance)}
+      onRefresh={refresh}
+      demo={demo}
+      onShare={demo ? undefined : setShareTarget}
+      onCommands={palette.open}
+      onManageProviders={() => setShowProviders(true)}
+      onPreviewSession={openSessionSideTab}
+      onOpenFile={openArtifactTab}
+      onOpenInConsole={openInConsole}
+      workspaceVisible={workspaceVisible}
+      activePane={activePane}
+      onSelectTab={(tabId) => {
+        setActiveSideTabId(tabId);
+        setActivePane('side-pane');
+      }}
+      onCloseTab={closeSideTab}
+      onClose={closeSidePane}
+      onUpdateArtifact={updateArtifactTab}
+      onActivateSidePane={() => setActivePane('side-pane')}
+      onSwitchRuntime={openSwitchRuntimeSeed}
+    />
+  );
 
   return (
     <UserBubbleMarkdown.Provider value={editorMarkdown.enabled}>
@@ -426,7 +358,7 @@ export function Workspace({
           selectSession: openInConsole,
           refreshCatalog: refresh,
           openSidePaneTab: openPluginSideTab,
-          openWorkspaceView: selectView,
+          openWorkspaceView: navigateView,
           openNewSession,
           configureWithCoordinator: coordinatorAssist.configureWithCoordinator,
         }}
@@ -473,36 +405,25 @@ export function Workspace({
               </Suspense>
             )}
 
-            {view === 'plugins' && (
-              <main className="workspace-page" aria-label={isEn ? 'Plugins' : '插件管理'}>
-                <div className="page-content">
-                  <h1>{isEn ? 'Plugins' : '插件管理'}</h1>
-                  <Suspense fallback={null}>
-                    <PluginManager api={api} initialTab={managerTab} isAdmin={isAdmin} />
-                  </Suspense>
-                </div>
-              </main>
-            )}
-            {view === 'settings' && (
-              <Suspense fallback={null}>
-                <SettingsPage
-                  client={api}
-                  sendMode={sendMode}
-                  editorMarkdown={editorMarkdown}
-                  theme={theme}
-                  onToggleTheme={onToggleTheme}
-                  onBack={() =>
-                    history.state?.fromWorkspace || history.state?.pierBelow === 'list'
-                      ? history.back()
-                      : selectView('console')
-                  }
-                  onOpenPlugins={() => navigateView('plugins')}
-                  workspacePermission={workspacePermission}
-                  isAdmin={isAdmin}
-                  showAutoUpdate={!demo}
-                />
-              </Suspense>
-            )}
+            <WorkspaceBuiltinPages
+              view={view}
+              api={api}
+              managerTab={managerTab}
+              isAdmin={isAdmin}
+              isEn={isEn}
+              demo={Boolean(demo)}
+              theme={theme}
+              onToggleTheme={onToggleTheme}
+              sendMode={sendMode}
+              editorMarkdown={editorMarkdown}
+              workspacePermission={workspacePermission}
+              onBackToConsole={() =>
+                history.state?.fromWorkspace || history.state?.pierBelow === 'list'
+                  ? history.back()
+                  : selectView('console')
+              }
+              onOpenPlugins={() => navigateView('plugins')}
+            />
             <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
               <div
                 className={`shell${selected ? ' has-selection' : ''}${sidePaneOpen ? ' has-side-pane' : ''}`}

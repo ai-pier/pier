@@ -43,7 +43,7 @@ export function registerCapabilitiesRoutes(
 
   api.get('/capabilities/schedules', async (req): Promise<ScheduleOverviewResponse> => {
     const principal = requireCapabilityPrincipal(req);
-    if (!pluginBindings.readCapabilityAvailability().schedules.hasProvider) {
+    if (!pluginBindings.readCapabilityAvailability(principal).schedules.hasProvider) {
       return {
         available: false,
         hasProvider: false,
@@ -66,7 +66,7 @@ export function registerCapabilitiesRoutes(
 
   api.get('/capabilities/channels', async (req): Promise<ChannelOverviewResponse> => {
     const principal = requireCapabilityPrincipal(req);
-    if (!pluginBindings.readCapabilityAvailability().channels.hasProvider) {
+    if (!pluginBindings.readCapabilityAvailability(principal).channels.hasProvider) {
       return {
         available: false,
         hasProvider: false,
@@ -79,7 +79,7 @@ export function registerCapabilitiesRoutes(
 
   api.get('/capabilities/usage', async (req): Promise<UsageOverviewResponse> => {
     const principal = requireCapabilityPrincipal(req);
-    if (!pluginBindings.readCapabilityAvailability().usage.hasProvider) {
+    if (!pluginBindings.readCapabilityAvailability(principal).usage.hasProvider) {
       return {
         available: false,
         hasProvider: false,
@@ -91,7 +91,7 @@ export function registerCapabilitiesRoutes(
 
   api.get('/capabilities/summaries', async (req): Promise<ExtensionSummaryResponse> => {
     const principal = requireCapabilityPrincipal(req);
-    if (!pluginBindings.readCapabilityAvailability().summaries.hasProvider) {
+    if (!pluginBindings.readCapabilityAvailability(principal).summaries.hasProvider) {
       return {
         available: false,
         hasProvider: false,

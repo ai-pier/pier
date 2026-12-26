@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { registerCli } from './cli.ts';
 import { matterTools } from './tools.ts';
 import type { FastifyInstance } from 'fastify';
-import { isReadOnlyPermissionMode, PierError, type AttentionItem } from '@ai-pier/core';
+import { isReadOnlyPermissionMode, PierError } from '@ai-pier/core';
 import { readMatterContext, matterLimits, defaultMatterContextMode } from './model.ts';
 import { normalizeDoneWhenInput } from './done-when.ts';
 import { pluginProtocolVersion, type PierPlugin } from '@ai-pier/core/runtime';
@@ -39,6 +39,7 @@ import {
   type MatterStarterTemplateOverlay,
 } from './starter-templates.ts';
 import { BUILTIN_STARTER_TEMPLATES } from './starter-templates-data.ts';
+import { createMatterAttentionProvider } from './attention-provider.ts';
 import { createMatterTopologyProvider } from './topology-provider.ts';
 import { registerMatterSuccessionHooks } from './succession-adapter.ts';
 
@@ -177,59 +178,11 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       });
       // Register read-only session topology contributor so generic consumers can
       // group sessions and skip managed child sessions without coupling to Matters.
-      host.registerSessionTopologyProvider?.(createMatterTopologyProvider(store));
+      host.registerSessionTopologyProvider?.(createMatterTopologyProvider(host, store));
       registerMatterSuccessionHooks(host, store, engine);
       // Register plugin attention provider: surface needs-human delegations into GET /api/attention
       // while strictly respecting multi-tenant resource isolation.
-      host.registerAttentionProvider(async (ctx) => {
-        const needingHuman = await store.listDelegations({ statuses: ['needs-human'] });
-        const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
-        const items: AttentionItem[] = [];
-        for (const delegation of needingHuman) {
-          if (filterSet && !filterSet.has(delegation.childSessionId)) {
-            continue;
-          }
-          const matter = await store.getMatter(delegation.matterId);
-          if (!matter) continue;
-          if (ctx.principal?.role === 'user') {
-            const allowed = ctx.request
-              ? await host.authorizeResource(ctx.request, 'read', {
-                  type: 'matter',
-                  id: matter.id,
-                  ...(matter.ownerId !== undefined && { ownerId: matter.ownerId }),
-                  ...(matter.scopeKey !== undefined && { scopeKey: matter.scopeKey }),
-                })
-              : matter.ownerId === ctx.principal.id;
-            if (!allowed) continue;
-          }
-          items.push({
-            id: `plugin:matters:delegation:${delegation.id}`,
-            source: 'matters',
-            reason: 'needs-human',
-            severity: 'urgent',
-            title: `${matter.title}: ${delegation.goal}`,
-            ...(delegation.escalation?.reason || delegation.lastSummary
-              ? { summary: delegation.escalation?.reason ?? delegation.lastSummary }
-              : {}),
-            sessionId: delegation.childSessionId,
-            resourceId: delegation.id,
-            parentResourceId: matter.id,
-            at: delegation.escalation?.raisedAt ?? delegation.updatedAt,
-            dismissible: false,
-            metadata: {
-              matterId: matter.id,
-              matterTitle: matter.title,
-              delegationId: delegation.id,
-              supervisorSessionId: delegation.supervisorSessionId,
-              childSessionId: delegation.childSessionId,
-              status: delegation.status,
-              escalationRevision: delegation.escalationRevision,
-              options: delegation.escalation?.options ?? [],
-            },
-          });
-        }
-        return items;
-      });
+      host.registerAttentionProvider(createMatterAttentionProvider(host, store));
 
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
       unsubscribes.push(

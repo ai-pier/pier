@@ -70,7 +70,7 @@ export type * from './plugin-provider.ts';
 export type * from './plugin-routing.ts';
 export type * from './plugin-streams.ts';
 import type { SessionTopologyInfo } from './topology.ts';
-import type { PierPluginCapabilityHost } from './capabilities.ts';
+import type { PierPluginCapabilityHost, PluginCapabilityReadContext } from './capabilities.ts';
 export type * from './succession.ts';
 export type * from './topology.ts';
 export * from './capabilities.ts';
@@ -150,7 +150,9 @@ export interface PierPluginSummary extends Pick<
   };
   web?: { entryUrl: string; cssUrl?: string };
 }
-export type PluginSessionTopologyProvider = () =>
+export type PluginSessionTopologyProvider = (
+  ctx?: PluginCapabilityReadContext,
+) =>
   | Promise<ReadonlyMap<string, import('./topology.ts').SessionTopologyInfo>>
   | ReadonlyMap<string, import('./topology.ts').SessionTopologyInfo>;
 export interface PluginAttentionContext {
@@ -409,7 +411,9 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
   /** Register a generic read-only session topology contributor (groups, lead/member roles, managed children). */
   registerSessionTopologyProvider?(provider: PluginSessionTopologyProvider): void;
   /** Read merged read-only session topology from registered providers (empty map when none registered). */
-  readSessionTopology?(): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  readSessionTopology?(
+    options?: import('./capabilities.ts').PluginCapabilityReadOptions,
+  ): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
   /** Register a generic retired-session target redirect resolver for non-human traffic. */
   registerSessionTargetResolver?(resolver: SessionTargetResolver): void;
   /** Resolve the active target session across any registered redirect chain (cycle-safe, max 8 hops). */

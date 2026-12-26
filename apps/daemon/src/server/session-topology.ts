@@ -37,14 +37,7 @@ function parseRequestedSessionIds(raw?: string): Set<string> | undefined {
 
 export function registerSessionTopologyRoutes(
   api: FastifyInstance,
-  {
-    shareGrants,
-    principals,
-    directory,
-    filterCatalogForPrincipal,
-    sessionTopologyProviders,
-    pluginBindings,
-  }: ServerContext,
+  { shareGrants, principals, directory, filterCatalogForPrincipal, pluginBindings }: ServerContext,
 ) {
   api.get<{ Querystring: { sessionIds?: string } }>(
     '/sessions/topology',
@@ -64,8 +57,9 @@ export function registerSessionTopologyRoutes(
         throw new PierError('share_scope_denied', '外部分享凭证无权访问会话拓扑信息。', 403);
       }
       const requestedIds = parseRequestedSessionIds(req.query.sessionIds);
-      const providerCount = sessionTopologyProviders.length;
-      if (providerCount === 0) {
+      const principal = principals.get(req);
+      const availability = pluginBindings.readCapabilityAvailability(principal).topology;
+      if (!availability.hasProvider) {
         return {
           available: false,
           hasProvider: false,
@@ -78,15 +72,17 @@ export function registerSessionTopologyRoutes(
         return {
           available: true,
           hasProvider: true,
-          providerCount,
+          providerCount: availability.providerCount,
           reason: 'empty',
           items: createSafeTopologyMap(),
         };
       }
 
-      const principal = principals.get(req);
       const [overview, rawCatalog] = await Promise.all([
-        pluginBindings.readSessionTopologyOverview(),
+        pluginBindings.readSessionTopologyOverview({
+          ...(principal && { principal }),
+          request: req,
+        }),
         directory.read(),
       ]);
       const visibleCatalog = principal

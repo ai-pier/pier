@@ -39,6 +39,7 @@ export type {
   PierCoordinatorCandidateFilter,
   PierCoordinatorResolver,
   PierCoordinatorResolverContext,
+  PierHostViewTarget,
   PierSidePaneContext,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,
@@ -50,4 +51,5 @@ export type {
   ProviderCatalogModel,
   ProviderExtensionCallContext,
   ProviderExtensionContribution,
+  WebPluginMountContext,
 } from '@ai-pier/core/plugin';

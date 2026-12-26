@@ -52,6 +52,7 @@ export interface CapabilityProviderRegistryDeps {
   quotaOverviewProviders?: readonly ProviderEntry<PluginQuotaOverviewProvider>[];
   hasLocalQuota?: boolean;
   listEnabledExtensions?: (principal?: PluginPrincipal) => readonly EnabledExtensionDescriptor[];
+  isPluginVisibleToPrincipal?: (pluginId: string, principal?: PluginPrincipal) => boolean;
   getPrincipal(request: unknown): PluginPrincipal | undefined;
   logWarn(fields: Record<string, unknown>, message: string): void;
 }
@@ -76,6 +77,7 @@ export function createCapabilityProviderRegistry({
   quotaOverviewProviders = [],
   hasLocalQuota = false,
   listEnabledExtensions,
+  isPluginVisibleToPrincipal,
   getPrincipal,
   logWarn,
 }: CapabilityProviderRegistryDeps) {
@@ -92,6 +94,16 @@ export function createCapabilityProviderRegistry({
       ...(principal !== undefined && { principal }),
       ...(options?.request !== undefined && { request: options.request }),
     };
+  }
+
+  function visibleEntries<T>(
+    list: readonly ProviderEntry<T>[],
+    principal?: PluginPrincipal,
+  ): Array<ProviderEntry<T>> {
+    if (!principal || principal.role === 'admin' || !isPluginVisibleToPrincipal) {
+      return [...list];
+    }
+    return list.filter((entry) => isPluginVisibleToPrincipal(entry.pluginId, principal));
   }
 
   function registerEntry<T>(list: Array<ProviderEntry<T>>, pluginId: string, provider: T) {
@@ -116,14 +128,24 @@ export function createCapabilityProviderRegistry({
     return capabilities;
   }
 
-  function readCapabilityAvailability(): CapabilityAvailabilitySnapshot {
-    const quotaCount = quotaOverviewProviders.length + (hasLocalQuota ? 1 : 0);
+  function readCapabilityAvailability(principal?: PluginPrincipal): CapabilityAvailabilitySnapshot {
+    const localQuotaVisible = hasLocalQuota && (!principal || principal.role === 'admin');
+    const quotaCount =
+      visibleEntries(quotaOverviewProviders, principal).length + (localQuotaVisible ? 1 : 0);
     return {
-      topology: createCapabilityAvailability(sessionTopologyProviders.length),
-      schedules: createCapabilityAvailability(scheduleOverviewProviders.length),
-      channels: createCapabilityAvailability(channelOverviewProviders.length),
-      usage: createCapabilityAvailability(usageOverviewProviders.length),
-      summaries: createCapabilityAvailability(extensionSummaryProviders.length),
+      topology: createCapabilityAvailability(
+        visibleEntries(sessionTopologyProviders, principal).length,
+      ),
+      schedules: createCapabilityAvailability(
+        visibleEntries(scheduleOverviewProviders, principal).length,
+      ),
+      channels: createCapabilityAvailability(
+        visibleEntries(channelOverviewProviders, principal).length,
+      ),
+      usage: createCapabilityAvailability(visibleEntries(usageOverviewProviders, principal).length),
+      summaries: createCapabilityAvailability(
+        visibleEntries(extensionSummaryProviders, principal).length,
+      ),
       quota: createCapabilityAvailability(quotaCount),
     };
   }
@@ -171,12 +193,16 @@ export function createCapabilityProviderRegistry({
         if (sanitized) extensions.push(sanitized);
       }
       return {
-        capabilities: readCapabilityAvailability(),
+        capabilities: readCapabilityAvailability(ctx.principal),
         extensions,
       };
     },
-    async readSessionTopologyOverview(): Promise<SessionTopologyOverview> {
-      const providerCount = sessionTopologyProviders.length;
+    async readSessionTopologyOverview(
+      options?: PluginCapabilityReadOptions,
+    ): Promise<SessionTopologyOverview> {
+      const ctx = resolveContext(options);
+      const providers = visibleEntries(sessionTopologyProviders, ctx.principal);
+      const providerCount = providers.length;
       if (providerCount === 0) {
         return {
           available: false,
@@ -187,9 +213,9 @@ export function createCapabilityProviderRegistry({
       }
       const merged = new Map<string, SessionTopologyInfo>();
       let succeeded = 0;
-      for (const { pluginId, provider } of [...sessionTopologyProviders]) {
+      for (const { pluginId, provider } of providers) {
         try {
-          const supplied = await provider();
+          const supplied = await provider(ctx);
           succeeded += 1;
           if (!supplied) continue;
           for (const [sessionId, info] of supplied.entries()) {
@@ -217,7 +243,9 @@ export function createCapabilityProviderRegistry({
     async readScheduleOverview(
       options?: PluginCapabilityReadOptions,
     ): Promise<ScheduleOverviewResponse> {
-      const providerCount = scheduleOverviewProviders.length;
+      const ctx = resolveContext(options);
+      const providers = visibleEntries(scheduleOverviewProviders, ctx.principal);
+      const providerCount = providers.length;
       if (providerCount === 0) {
         return {
           available: false,
@@ -226,19 +254,18 @@ export function createCapabilityProviderRegistry({
           items: [],
         };
       }
-      const ctx = resolveContext(options);
-      const byId = new Map<string, ScheduleOverviewItem>();
+      const byKey = new Map<string, ScheduleOverviewItem>();
       let succeeded = 0;
-      for (const { pluginId, provider } of [...scheduleOverviewProviders]) {
+      for (const { pluginId, provider } of providers) {
         try {
           const supplied = await provider(ctx);
           succeeded += 1;
           if (!supplied) continue;
           for (const raw of supplied) {
-            if (byId.size >= CAPABILITY_LIMITS.maxItems) break;
+            if (byKey.size >= CAPABILITY_LIMITS.maxItems) break;
             const item = sanitizeScheduleOverviewItem(raw);
             if (!item) continue;
-            byId.set(item.id, item);
+            byKey.set(`${pluginId}:${item.id}`, item);
           }
         } catch (err) {
           logWarn(
@@ -254,13 +281,15 @@ export function createCapabilityProviderRegistry({
         available: succeeded > 0,
         hasProvider: true,
         providerCount,
-        items: [...byId.values()],
+        items: [...byKey.values()],
       };
     },
     async readChannelOverview(
       options?: PluginCapabilityReadOptions,
     ): Promise<ChannelOverviewResponse> {
-      const providerCount = channelOverviewProviders.length;
+      const ctx = resolveContext(options);
+      const providers = visibleEntries(channelOverviewProviders, ctx.principal);
+      const providerCount = providers.length;
       if (providerCount === 0) {
         return {
           available: false,
@@ -269,19 +298,18 @@ export function createCapabilityProviderRegistry({
           items: [],
         };
       }
-      const ctx = resolveContext(options);
-      const byId = new Map<string, ChannelOverviewItem>();
+      const byKey = new Map<string, ChannelOverviewItem>();
       let succeeded = 0;
-      for (const { pluginId, provider } of [...channelOverviewProviders]) {
+      for (const { pluginId, provider } of providers) {
         try {
           const supplied = await provider(ctx);
           succeeded += 1;
           if (!supplied) continue;
           for (const raw of supplied) {
-            if (byId.size >= CAPABILITY_LIMITS.maxItems) break;
+            if (byKey.size >= CAPABILITY_LIMITS.maxItems) break;
             const item = sanitizeChannelOverviewItem(raw);
             if (!item) continue;
-            byId.set(item.id, item);
+            byKey.set(`${pluginId}:${item.id}`, item);
           }
         } catch (err) {
           logWarn(
@@ -297,11 +325,13 @@ export function createCapabilityProviderRegistry({
         available: succeeded > 0,
         hasProvider: true,
         providerCount,
-        items: [...byId.values()],
+        items: [...byKey.values()],
       };
     },
     async readUsageOverview(options?: PluginCapabilityReadOptions): Promise<UsageOverviewResponse> {
-      const providerCount = usageOverviewProviders.length;
+      const ctx = resolveContext(options);
+      const providers = visibleEntries(usageOverviewProviders, ctx.principal);
+      const providerCount = providers.length;
       if (providerCount === 0) {
         return {
           available: false,
@@ -309,10 +339,9 @@ export function createCapabilityProviderRegistry({
           providerCount: 0,
         };
       }
-      const ctx = resolveContext(options);
       const contributions: UsageOverviewContribution[] = [];
       let succeeded = 0;
-      for (const { pluginId, provider } of [...usageOverviewProviders]) {
+      for (const { pluginId, provider } of providers) {
         try {
           const supplied = await provider(ctx);
           succeeded += 1;
@@ -343,7 +372,9 @@ export function createCapabilityProviderRegistry({
     async readExtensionSummaries(
       options?: PluginCapabilityReadOptions,
     ): Promise<ExtensionSummaryResponse> {
-      const providerCount = extensionSummaryProviders.length;
+      const ctx = resolveContext(options);
+      const providers = visibleEntries(extensionSummaryProviders, ctx.principal);
+      const providerCount = providers.length;
       if (providerCount === 0) {
         return {
           available: false,
@@ -352,10 +383,9 @@ export function createCapabilityProviderRegistry({
           items: [],
         };
       }
-      const ctx = resolveContext(options);
       const byKey = new Map<string, ExtensionSummaryItem>();
       let succeeded = 0;
-      for (const { pluginId, provider } of [...extensionSummaryProviders]) {
+      for (const { pluginId, provider } of providers) {
         try {
           const supplied = await provider(ctx);
           succeeded += 1;

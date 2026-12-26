@@ -5,7 +5,12 @@ import {
   sanitizeCapabilityText,
   type SessionTopologyDelegationStatus,
 } from '@ai-pier/core';
-import type { PluginSessionTopologyProvider, SessionTopologyInfo } from '@ai-pier/core/plugin';
+import type {
+  PierPluginServerHost,
+  PluginCapabilityReadContext,
+  PluginSessionTopologyProvider,
+  SessionTopologyInfo,
+} from '@ai-pier/core/plugin';
 import type { DelegationStatus, Matter, MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
@@ -38,10 +43,11 @@ function mapDelegationStatus(
   }
 }
 
-function collectAncestorGroupIds(
+async function collectAncestorGroupIds(
   matter: Matter,
   matterById: ReadonlyMap<string, Matter>,
-): string[] {
+  canReadMatter: (candidate: Matter) => Promise<boolean>,
+): Promise<string[]> {
   const ancestors: string[] = [];
   const visited = new Set<string>([matter.id]);
   let cursor = matter.parentId;
@@ -49,7 +55,9 @@ function collectAncestorGroupIds(
     visited.add(cursor);
     const parent = matterById.get(cursor);
     if (!parent || parent.status === 'archived') break;
-    ancestors.push(parent.id);
+    if (await canReadMatter(parent)) {
+      ancestors.push(parent.id);
+    }
     cursor = parent.parentId;
   }
   return ancestors;
@@ -79,16 +87,47 @@ function pickPrimaryDelegationPerChild(
   return chosen;
 }
 
+type TopologyAuthHost = Pick<PierPluginServerHost, 'authorizeResource' | 'getRequestPrincipal'>;
+
 /**
  * Exposes read-only generic session topology (group membership, ancestor group chain,
  * lead/member role, active managed-child flags, parent supervision, delegation status,
- * and sanitized goal/group summaries) to the Pier plugin host without coupling Core
- * or sibling plugins to Matters internals.
+ * and sanitized goal/group summaries) to the Pier plugin host while strictly enforcing
+ * Matter-level multi-tenant resource authorization.
  */
 export function createMatterTopologyProvider(
+  host: TopologyAuthHost,
   store: MattersStoreLike,
 ): PluginSessionTopologyProvider {
-  return async () => {
+  return async (ctx?: PluginCapabilityReadContext) => {
+    const principal =
+      ctx?.principal ??
+      (ctx?.request !== undefined ? host.getRequestPrincipal(ctx.request) : undefined);
+    if (ctx?.request !== undefined && !principal) {
+      return new Map();
+    }
+
+    const accessCache = new Map<string, boolean>();
+    const canReadMatter = async (matter: Matter): Promise<boolean> => {
+      const cached = accessCache.get(matter.id);
+      if (cached !== undefined) return cached;
+      let allowed: boolean;
+      if (!principal || principal.role === 'admin') {
+        allowed = true;
+      } else if (ctx?.request !== undefined) {
+        allowed = await host.authorizeResource(ctx.request, 'read', {
+          type: 'matter',
+          id: matter.id,
+          ...(matter.ownerId !== undefined && { ownerId: matter.ownerId }),
+          ...(matter.scopeKey !== undefined && { scopeKey: matter.scopeKey }),
+        });
+      } else {
+        allowed = matter.ownerId === principal.id;
+      }
+      accessCache.set(matter.id, allowed);
+      return allowed;
+    };
+
     const snapshot = await store.workspaceSnapshot();
     const matterById = new Map(snapshot.matters.map((matter) => [matter.id, matter]));
     const topology = new Map<string, SessionTopologyInfo>();
@@ -96,7 +135,8 @@ export function createMatterTopologyProvider(
     for (const binding of snapshot.bindings) {
       const matter = matterById.get(binding.matterId);
       if (!matter || matter.status === 'archived') continue;
-      const ancestorGroupIds = collectAncestorGroupIds(matter, matterById);
+      if (!(await canReadMatter(matter))) continue;
+      const ancestorGroupIds = await collectAncestorGroupIds(matter, matterById, canReadMatter);
       const groupSummary = sanitizeCapabilityText(
         matter.summary,
         SESSION_TOPOLOGY_GROUP_SUMMARY_MAX_LENGTH,
@@ -111,7 +151,15 @@ export function createMatterTopologyProvider(
       });
     }
 
-    const primaryDelegations = pickPrimaryDelegationPerChild(snapshot.delegations);
+    const authorizedDelegations: MatterDelegation[] = [];
+    for (const delegation of snapshot.delegations) {
+      const matter = matterById.get(delegation.matterId);
+      if (!matter || matter.status === 'archived') continue;
+      if (!(await canReadMatter(matter))) continue;
+      authorizedDelegations.push(delegation);
+    }
+
+    const primaryDelegations = pickPrimaryDelegationPerChild(authorizedDelegations);
     for (const delegation of primaryDelegations.values()) {
       const delegationStatus = mapDelegationStatus(delegation.status);
       if (!delegationStatus) continue;
@@ -122,7 +170,7 @@ export function createMatterTopologyProvider(
       if (!isOpen && !existing && !activeMatter) continue;
 
       const ancestorGroupIds = activeMatter
-        ? collectAncestorGroupIds(activeMatter, matterById)
+        ? await collectAncestorGroupIds(activeMatter, matterById, canReadMatter)
         : undefined;
       const groupSummary = activeMatter
         ? sanitizeCapabilityText(activeMatter.summary, SESSION_TOPOLOGY_GROUP_SUMMARY_MAX_LENGTH)

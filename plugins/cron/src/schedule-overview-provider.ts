@@ -9,9 +9,9 @@ import type { CronJob } from './model.ts';
 import type { CronStoreLike } from './store-types.ts';
 
 const SECRET_TOKEN_PATTERN =
-  /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|ak|ghp|gho|xox[a-z])[-_][A-Za-z0-9._-]{8,}|(?:token|secret|password|apikey|api_key)\s*[:=]\s*[^\s,;]{6,})\b/gi;
+  /(?:--(?:token|api-key|secret|password)(?:\s+|=)\S+|\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|ak|ghp|gho|xox[a-z])[-_][A-Za-z0-9._=!+-]{6,}|(?:token|secret|password|apikey|api_key)\s*[:=]\s*[^\s,;]{4,}))/gi;
 
-function redactErrorSummary(raw: string): string {
+export function redactErrorSummary(raw: string): string {
   return raw.replace(SECRET_TOKEN_PATTERN, '[redacted]');
 }
 

@@ -207,9 +207,13 @@ export interface PluginHostBindings {
     pluginId: string,
     provider: PluginSessionTopologyProvider,
   ): () => void;
-  readSessionTopology(): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
-  readSessionTopologyOverview(): Promise<SessionTopologyOverview>;
-  readCapabilityAvailability(): CapabilityAvailabilitySnapshot;
+  readSessionTopology(
+    options?: PluginCapabilityReadOptions,
+  ): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  readSessionTopologyOverview(
+    options?: PluginCapabilityReadOptions,
+  ): Promise<SessionTopologyOverview>;
+  readCapabilityAvailability(principal?: PluginPrincipal): CapabilityAvailabilitySnapshot;
   readCapabilityOverview(
     options?: PluginCapabilityReadOptions,
   ): Promise<CapabilityOverviewResponse>;
@@ -263,9 +267,12 @@ export function createPluginCapabilityHostMethods(
     registerSessionTopologyProvider(provider: PluginSessionTopologyProvider) {
       track(bindings.registerSessionTopologyProvider(pluginId, provider));
     },
-    readSessionTopology: () => bindings.readSessionTopology(),
-    readSessionTopologyOverview: () => bindings.readSessionTopologyOverview(),
-    readCapabilityAvailability: () => bindings.readCapabilityAvailability(),
+    readSessionTopology: (options?: PluginCapabilityReadOptions) =>
+      bindings.readSessionTopology(options),
+    readSessionTopologyOverview: (options?: PluginCapabilityReadOptions) =>
+      bindings.readSessionTopologyOverview(options),
+    readCapabilityAvailability: (principal?: PluginPrincipal) =>
+      bindings.readCapabilityAvailability(principal),
     readCapabilityOverview: (options?: PluginCapabilityReadOptions) =>
       bindings.readCapabilityOverview(options),
     registerScheduleOverviewProvider(provider: PluginScheduleOverviewProvider) {

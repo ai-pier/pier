@@ -84,6 +84,8 @@ export function createPluginBindings({
     quotaOverviewProviders,
     hasLocalQuota: Boolean(quota),
     listEnabledExtensions: (principal) => registry.enabledExtensions(principal),
+    isPluginVisibleToPrincipal: (pluginId, principal) =>
+      registry.isPluginVisibleToPrincipal(pluginId, principal),
     getPrincipal: (request) =>
       request && typeof request === 'object' ? principals.get(request) : undefined,
     logWarn: (fields, message) => app.log.warn(fields, message),
@@ -450,14 +452,14 @@ export function createPluginBindings({
     registerSessionTopologyProvider(pluginId, provider) {
       return capabilityProviders.registerSessionTopologyProvider(pluginId, provider);
     },
-    async readSessionTopology() {
-      return (await capabilityProviders.readSessionTopologyOverview()).items;
+    async readSessionTopology(options) {
+      return (await capabilityProviders.readSessionTopologyOverview(options)).items;
     },
-    readSessionTopologyOverview() {
-      return capabilityProviders.readSessionTopologyOverview();
+    readSessionTopologyOverview(options) {
+      return capabilityProviders.readSessionTopologyOverview(options);
     },
-    readCapabilityAvailability() {
-      return capabilityProviders.readCapabilityAvailability();
+    readCapabilityAvailability(principal) {
+      return capabilityProviders.readCapabilityAvailability(principal);
     },
     readCapabilityOverview(options) {
       return capabilityProviders.readCapabilityOverview(options);

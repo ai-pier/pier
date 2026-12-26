@@ -8,6 +8,7 @@ import {
   createPierWebPluginHost,
   type PierWebPluginClient,
 } from '../../../packages/sdk/src/web-plugin-host.ts';
+import { resolveWorkspaceViewNavigation } from '../src/workspace/workspace-view-helpers.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -111,4 +112,29 @@ test('apps/web PluginWorkspaceViewOutlet and PluginProvider wire openPlugins and
     hostSource,
     /openView:\s*\(target\)\s*=>\s*actions\.openWorkspaceView\(target === 'sessions' \? 'console' : target\)/,
   );
+
+  // P2-1: Workspace.tsx passes navigateView (not selectView) to PluginProvider so openPlugins()/openView('plugins')
+  // always resets managerTab from 'runtimes' back to 'plugins'.
+  const workspaceSource = readFileSync(resolve(here, '../src/Workspace.tsx'), 'utf8');
+  assert.match(workspaceSource, /openWorkspaceView:\s*navigateView/);
+
+  let activeView = 'console';
+  let activeManagerTab: 'plugins' | 'runtimes' = 'plugins';
+  const navigateView = (next: string, tab: 'plugins' | 'runtimes' = 'plugins') => {
+    const resolved = resolveWorkspaceViewNavigation(next, tab);
+    if (resolved.managerTab) activeManagerTab = resolved.managerTab;
+    activeView = resolved.view;
+  };
+  navigateView('plugins', 'runtimes');
+  assert.equal(activeView, 'plugins');
+  assert.equal(activeManagerTab, 'runtimes');
+
+  // Calling openPlugins() / openView('plugins') via PluginProvider navigates to 'plugins' with default tab 'plugins'
+  navigateView('plugins');
+  assert.equal(activeView, 'plugins');
+  assert.equal(activeManagerTab, 'plugins');
+
+  navigateView('settings');
+  assert.equal(activeView, 'settings');
+  assert.equal(activeManagerTab, 'plugins');
 });

@@ -526,6 +526,10 @@ export function pluginServer(
     loadedIds(): string[] {
       return summaries.map((s) => s.id);
     },
+    isPluginVisibleToPrincipal(pluginId: string, principal?: PluginPrincipal): boolean {
+      if (!principal || principal.role === 'admin') return true;
+      return userEnabledPlugins.has(pluginId);
+    },
     enabledExtensions(principal?: PluginPrincipal) {
       const visible =
         !principal || principal.role === 'admin'

@@ -36,6 +36,7 @@ import { hashNewPassword } from '../src/server/access-helpers.ts';
 import { createCapabilityProviderRegistry } from '../src/server/capability-providers.ts';
 import { createMattersPlugin, MattersStore } from '../../../plugins/matters/src/index.ts';
 import { createCronPlugin } from '../../../plugins/cron/src/index.ts';
+import { redactErrorSummary } from '../../../plugins/cron/src/schedule-overview-provider.ts';
 import { createUsagePlugin, UsageStore } from '../../../plugins/usage/src/index.ts';
 
 // Static parity: PierClient must satisfy PierWebSdkClient (including new capability methods).
@@ -230,6 +231,17 @@ test('Core capability sanitizers enforce text truncation, control-char stripping
     sanitizeExtensionSummaryItem({ id: 'c2', title: 'Bad', status: 'error' }, 'real-owner'),
     undefined,
   );
+
+  // P2-2: Cron error summary redaction covers trailing punctuation (=, !, quotes) and CLI secret flags
+  const redacted = redactErrorSummary(
+    'curl --token secret123! --api-key=ak_test_123456== --secret "top!" --password \'pw!\' Bearer abcdef123456== token=raw_val!',
+  );
+  assert.ok(!redacted.includes('secret123'));
+  assert.ok(!redacted.includes('ak_test_123456'));
+  assert.ok(!redacted.includes('top!'));
+  assert.ok(!redacted.includes('pw!'));
+  assert.ok(!redacted.includes('abcdef123456'));
+  assert.ok(!redacted.includes('raw_val'));
 });
 
 test('Capability provider registry supports O(1) empty path, fault isolation, and clean plugin uninstall', async () => {
@@ -288,6 +300,29 @@ test('Capability provider registry supports O(1) empty path, fault isolation, an
     items: [],
   });
   assert.equal(registry.readCapabilityAvailability().schedules.hasProvider, false);
+
+  // P2-3: schedules & channels deduplicate by `${pluginId}:${item.id}` so distinct plugins never collide
+  registry.registerScheduleOverviewProvider('plug-x', () => [
+    { id: 'shared-id', name: 'X Job', scheduleExpr: '0 * * * *', enabled: true, status: 'idle' },
+  ]);
+  registry.registerScheduleOverviewProvider('plug-y', () => [
+    { id: 'shared-id', name: 'Y Job', scheduleExpr: '5 * * * *', enabled: true, status: 'idle' },
+  ]);
+  const mergedSchedules = await registry.readScheduleOverview();
+  assert.deepEqual(mergedSchedules.items.map((item) => item.name).sort(), ['X Job', 'Y Job']);
+  registry.registerChannelOverviewProvider('plug-x', () => [
+    { id: 'shared-ch', label: 'X Channel', kind: 'im', connected: true },
+  ]);
+  registry.registerChannelOverviewProvider('plug-y', () => [
+    { id: 'shared-ch', label: 'Y Channel', kind: 'webhook', connected: false },
+  ]);
+  const mergedChannels = await registry.readChannelOverview();
+  assert.deepEqual(mergedChannels.items.map((item) => item.label).sort(), [
+    'X Channel',
+    'Y Channel',
+  ]);
+  registry.unregisterPlugin('plug-x');
+  registry.unregisterPlugin('plug-y');
 
   // unregisterPlugin removes all capabilities owned by that pluginId
   registry.registerChannelOverviewProvider('plug-a', () => [
@@ -669,7 +704,8 @@ test('GET /api/sessions/topology & /api/capabilities/* enforce availability, san
   const aliceSched = aliceSchedRes.json() as ScheduleOverviewResponse;
   assert.equal(aliceSched.available, true);
   assert.equal(aliceSched.hasProvider, true);
-  assert.equal(aliceSched.providerCount, 2);
+  // P1-1: Admin-only cap-provider-failing is hidden from non-admin users (providerCount === 1, not 2)
+  assert.equal(aliceSched.providerCount, 1);
   const crossJob = aliceSched.items.find((i) => i.id === 'cross-target-job');
   assert.ok(crossJob);
   assert.equal(
@@ -680,17 +716,41 @@ test('GET /api/sessions/topology & /api/capabilities/* enforce availability, san
   assert.equal(aliceSched.items.find((i) => i.id === 'alice-job')?.targetSessionId, aliceLeadId);
   assert.ok(observedPrincipals.includes('alice'));
 
-  // Bob sees Bob's schedule & Bob's usage scope
+  // P1-1: Bob only sees user-visible provider counts & payloads across schedules, channels, and usage
   const bobSchedRes = await app1.inject({
     method: 'GET',
     url: '/api/capabilities/schedules',
     headers: { 'x-test-user': 'bob' },
   });
   assert.equal(bobSchedRes.statusCode, 200);
+  const bobSched = bobSchedRes.json() as ScheduleOverviewResponse;
+  assert.equal(bobSched.providerCount, 1);
   assert.deepEqual(
-    (bobSchedRes.json() as ScheduleOverviewResponse).items.map((i) => i.id),
+    bobSched.items.map((i) => i.id),
     ['bob-job'],
   );
+
+  const bobChannelsRes = await app1.inject({
+    method: 'GET',
+    url: '/api/capabilities/channels',
+    headers: { 'x-test-user': 'bob' },
+  });
+  assert.equal(bobChannelsRes.statusCode, 200);
+  const bobChannels = bobChannelsRes.json() as ChannelOverviewResponse;
+  assert.equal(bobChannels.providerCount, 1);
+  assert.deepEqual(bobChannels.items, []);
+
+  const bobUsageRes = await app1.inject({
+    method: 'GET',
+    url: '/api/capabilities/usage',
+    headers: { 'x-test-user': 'bob' },
+  });
+  assert.equal(bobUsageRes.statusCode, 200);
+  const bobUsage = bobUsageRes.json() as UsageOverviewResponse;
+  assert.equal(bobUsage.providerCount, 1);
+  assert.equal(bobUsage.today?.totalTokens, 200);
+  assert.equal(bobUsage.trailing7dTokens, 200);
+  assert.deepEqual(bobUsage.byAgent, [{ agent: 'codex', totalTokens: 200, turns: 2 }]);
 
   // Channels, Usage, Overview & Summaries via PierClient (SDK round-trip!)
   const address = await app1.listen({ host: '127.0.0.1', port: 0 });
@@ -730,7 +790,7 @@ test('GET /api/sessions/topology & /api/capabilities/* enforce availability, san
   const hostOverview = await capturedHost.readCapabilityOverview!();
   assert.deepEqual(hostOverview, sdkOverview);
 
-  // User principal only sees user-enabled extensions in /api/capabilities/overview
+  // P1-1: User principal only sees user-enabled extensions AND capability counts in /api/capabilities/overview
   const aliceOverviewRes = await app1.inject({
     method: 'GET',
     url: '/api/capabilities/overview',
@@ -742,6 +802,11 @@ test('GET /api/sessions/topology & /api/capabilities/* enforce availability, san
     aliceOverview.extensions.map((e) => e.id),
     ['cap-provider-a'],
   );
+  assert.equal(aliceOverview.capabilities.schedules.providerCount, 1);
+  assert.equal(aliceOverview.capabilities.channels.providerCount, 1);
+  assert.equal(aliceOverview.capabilities.usage.providerCount, 1);
+  assert.equal(aliceOverview.capabilities.summaries.providerCount, 1);
+  assert.equal(aliceOverview.capabilities.quota?.providerCount, 0);
 
   // Summaries enforce authoritative pluginId (anti-spoofing) & no cross-plugin ID collision
   assert.equal(sdkSummaries.available, true);
@@ -759,10 +824,11 @@ test('GET /api/sessions/topology & /api/capabilities/* enforce availability, san
   });
   assert.equal(bobSummariesRes.statusCode, 200);
   const bobSummaries = bobSummariesRes.json() as ExtensionSummaryResponse;
-  assert.equal(
-    bobSummaries.items.find((item) => item.pluginId === 'cap-provider-a')?.title,
-    'Bob Card',
-  );
+  // P1-1: Admin-only cap-provider-failing summary card MUST NOT leak to Bob
+  assert.equal(bobSummaries.providerCount, 1);
+  assert.equal(bobSummaries.items.length, 1);
+  assert.equal(bobSummaries.items[0]?.pluginId, 'cap-provider-a');
+  assert.equal(bobSummaries.items[0]?.title, 'Bob Card');
 
   assert.equal(sdkSched.hasProvider, true);
   assert.equal(sdkSched.items.length, 2);
@@ -806,6 +872,13 @@ test('Official plugins (matters, cron, usage) register real capability providers
       updatedAt: '2026-12-26T10:02:00.000Z',
       activity: { state: 'idle' },
     },
+    {
+      nativeId: 'alice-own-s',
+      title: 'Alice Own Matter Session',
+      cwd: workDir,
+      updatedAt: '2026-12-26T10:03:00.000Z',
+      activity: { state: 'idle' },
+    },
   ];
 
   const service = new PierService(
@@ -816,8 +889,9 @@ test('Official plugins (matters, cron, usage) register real capability providers
   const leadId = sessions.find((s) => s.nativeId === 'lead-s')!.id;
   const childId = sessions.find((s) => s.nativeId === 'child-s')!.id;
   const aliceId = sessions.find((s) => s.nativeId === 'alice-s')!.id;
+  const aliceOwnId = sessions.find((s) => s.nativeId === 'alice-own-s')!.id;
 
-  // Seed MattersStore before booting server
+  // Seed MattersStore before booting server (including P1-2 cross-tenant Matter isolation cases)
   const mattersStore = new MattersStore(dir);
   const matter = mattersStore.createMatter({
     title: 'Track 59 Core',
@@ -832,6 +906,30 @@ test('Official plugins (matters, cron, usage) register real capability providers
     goal: `Implement <capability> projections ${'g'.repeat(150)}`,
   });
   mattersStore.updateDelegation(delegation.id, { status: 'needs-human' });
+
+  // Admin-private parent + child Matter bound to Alice's visible session (must NEVER leak to Alice!)
+  const adminPrivateMatter = mattersStore.createMatter({
+    parentId: matter.id,
+    title: 'Admin Secret Initiative',
+    summary: 'CONFIDENTIAL_ADMIN_SUMMARY',
+  });
+  mattersStore.assignSession(adminPrivateMatter.id, { sessionId: aliceId, role: 'member' });
+  const secretDelegation = mattersStore.createDelegation({
+    matterId: adminPrivateMatter.id,
+    supervisorSessionId: leadId,
+    childSessionId: aliceId,
+    goal: 'CONFIDENTIAL_ADMIN_GOAL',
+  });
+  mattersStore.updateDelegation(secretDelegation.id, { status: 'reviewing' });
+
+  // Alice-owned Matter nested under admin-private parent Matter (ancestor ID must be hidden from Alice!)
+  const aliceMatter = mattersStore.createMatter({
+    parentId: matter.id,
+    title: 'Alice Workspace',
+    summary: 'Alice own group summary',
+    ownerId: 'alice',
+  });
+  mattersStore.assignSession(aliceMatter.id, { sessionId: aliceOwnId, role: 'coordinator' });
   mattersStore.close();
 
   // Seed UsageStore (shared SQLite DB at <stateDir>/usage.sqlite) before booting server
@@ -908,12 +1006,14 @@ test('Official plugins (matters, cron, usage) register real capability providers
     alice: { id: 'alice', role: 'user' },
   };
   const visibleByUser: Record<string, ReadonlySet<string>> = {
-    alice: new Set([aliceId]),
+    alice: new Set([aliceId, aliceOwnId]),
   };
 
   const journal = new SendJournal(dir);
-  journal.setSessionIsolation(aliceId, { delegatedOwnerId: 'alice' });
-  journal.lockSessionPermissionMode(aliceId, 'read-only');
+  for (const id of [aliceId, aliceOwnId]) {
+    journal.setSessionIsolation(id, { delegatedOwnerId: 'alice' });
+    journal.lockSessionPermissionMode(id, 'read-only');
+  }
   const events = new EventStore(dir);
   const app = buildServer({
     service,
@@ -963,6 +1063,27 @@ test('Official plugins (matters, cron, usage) register real capability providers
       !/[<>]/.test(topoItems[childId]!.goalSummary!) &&
       topoItems[childId]!.goalSummary!.length <= SESSION_TOPOLOGY_GOAL_SUMMARY_MAX_LENGTH,
   );
+  assert.deepEqual(topoItems[aliceOwnId]?.ancestorGroupIds, [matter.id]);
+
+  // P1-2: Alice must NEVER see admin-private Matter metadata even when bound to Alice's visible session,
+  // and unauthorized ancestor Matter IDs must be stripped from Alice's own Matter.
+  const aliceOfficialTopoRes = await app.inject({
+    method: 'GET',
+    url: '/api/sessions/topology',
+    headers: { 'x-test-user': 'alice' },
+  });
+  assert.equal(aliceOfficialTopoRes.statusCode, 200);
+  assert.ok(!aliceOfficialTopoRes.body.includes('Admin Secret Initiative'));
+  assert.ok(!aliceOfficialTopoRes.body.includes('CONFIDENTIAL_ADMIN_SUMMARY'));
+  assert.ok(!aliceOfficialTopoRes.body.includes('CONFIDENTIAL_ADMIN_GOAL'));
+  const aliceOfficialTopo = aliceOfficialTopoRes.json().items as Record<
+    string,
+    SessionTopologyInfo
+  >;
+  assert.equal(aliceOfficialTopo[aliceId], undefined);
+  assert.equal(aliceOfficialTopo[aliceOwnId]?.groupId, aliceMatter.id);
+  assert.equal(aliceOfficialTopo[aliceOwnId]?.groupTitle, 'Alice Workspace');
+  assert.equal(aliceOfficialTopo[aliceOwnId]?.ancestorGroupIds, undefined);
 
   // 2) Cron schedule provider: create admin & alice jobs with secret prompt -> NEVER leaked
   const createAdminJob = await app.inject({
