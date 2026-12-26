@@ -1287,13 +1287,13 @@ test(
             // Compact labels render in short form while keeping full original label in title.
             assert.equal(
               (await exhaustedRow.locator('.pier-qw-name').innerText()).trim(),
-              'Gemini · 周',
+              'Gemini·周',
             );
             assert.equal(
               (
                 await agyCard.locator('li[data-window-id="cg-5h"] .pier-qw-name').innerText()
               ).trim(),
-              'Claude/GPT · 5h',
+              'Claude/GPT·5h',
             );
 
             // 2-column window grid inside 4-window card + single-column for 1-window card.
@@ -1336,6 +1336,20 @@ test(
               assert.ok(
                 gridMetrics.agyHeight <= 230,
                 `390px 4-window card height <= 230px (${theme}), got ${gridMetrics.agyHeight}`,
+              );
+              const clippedLabels = await agyCard.evaluate((card) =>
+                [...card.querySelectorAll('.pier-qw-name')]
+                  .map((el) => ({
+                    text: el.textContent?.trim() ?? '',
+                    scrollWidth: el.scrollWidth,
+                    clientWidth: el.clientWidth,
+                  }))
+                  .filter((item) => item.scrollWidth > item.clientWidth + 1),
+              );
+              assert.deepEqual(
+                clippedLabels,
+                [],
+                `390px 4-window labels must have zero truncation (${theme})`,
               );
             }
 

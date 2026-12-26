@@ -667,22 +667,16 @@ test('shared quota views merge strictly by verified same-device scope and genera
 });
 
 test('compactWindowLabel and formatResetCompact shorten verbose labels and timestamps cleanly in zh/en', () => {
-  assert.equal(compactWindowLabel('Gemini Models · Weekly Limit Remaining', 'zh'), 'Gemini · 周');
-  assert.equal(
-    compactWindowLabel('Gemini Models · Weekly Limit Remaining', 'en'),
-    'Gemini · Weekly',
-  );
-  assert.equal(
-    compactWindowLabel('Gemini Models · Five Hour Limit Remaining', 'zh'),
-    'Gemini · 5h',
-  );
+  assert.equal(compactWindowLabel('Gemini Models · Weekly Limit Remaining', 'zh'), 'Gemini·周');
+  assert.equal(compactWindowLabel('Gemini Models · Weekly Limit Remaining', 'en'), 'Gemini·Weekly');
+  assert.equal(compactWindowLabel('Gemini Models · Five Hour Limit Remaining', 'zh'), 'Gemini·5h');
   assert.equal(
     compactWindowLabel('Claude and GPT models · Weekly Limit Remaining', 'zh'),
-    'Claude/GPT · 周',
+    'Claude/GPT·周',
   );
   assert.equal(
     compactWindowLabel('Claude and GPT models · Five Hour Limit Remaining', 'en'),
-    'Claude/GPT · 5h',
+    'Claude/GPT·5h',
   );
   assert.equal(compactWindowLabel('Weekly Limit', 'zh'), '周');
   assert.equal(compactWindowLabel('7-day', 'en'), 'Weekly');

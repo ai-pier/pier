@@ -188,7 +188,7 @@ export function compactWindowLabel(label: string, locale: UsageLocale): string {
     .split(/\s*[·•]\s*/)
     .map((segment) => compactWindowSegment(segment, en))
     .filter(Boolean);
-  return segments.length > 0 ? segments.join(' · ') : trimmed;
+  return segments.length > 0 ? segments.join('·') : trimmed;
 }
 
 /** Relative update time with a local clock fallback for older observations. */

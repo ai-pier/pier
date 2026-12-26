@@ -190,6 +190,16 @@
   .pier-qw-row {
     padding: 6px 8px;
   }
+  .pier-qw-top {
+    gap: 4px;
+  }
+  .pier-qw-name {
+    font-size: 11px;
+    letter-spacing: -0.015em;
+  }
+  .pier-qw-pct {
+    font-size: 13px;
+  }
   .pier-qw-more {
     min-height: 36px;
   }
