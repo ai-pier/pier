@@ -90,7 +90,7 @@ export function relevantQuotaWindows(
 }
 export function quotaBottleneck(windows: readonly QuotaWindow[]): QuotaWindow | undefined {
   return windows
-    .filter((window) => window.metric.kind === 'percent')
+    .filter((window) => window.metric.kind === 'percent' && window.state !== 'disabled')
     .toSorted((a, b) => {
       if (a.metric.kind !== 'percent' || b.metric.kind !== 'percent') return 0;
       return (

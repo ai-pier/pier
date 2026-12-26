@@ -23,9 +23,12 @@ import {
   relevantQuotaWindows,
 } from '../plugins/usage/src/ui/quota-format.ts';
 import {
+  compactWindowLabel,
+  formatResetCompact,
   formatResetShort,
   formatUpdatedAgo,
   groupSharedQuotaViews,
+  headlineWindow,
   humanizeChannelName,
   projectRefreshedQuotaView,
   quotaCardTier,
@@ -661,4 +664,173 @@ test('shared quota views merge strictly by verified same-device scope and genera
   assert.equal(isInitialQuotaView(coldNotObserved), true);
   assert.equal(quotaAutoEstablishable(coldNotObserved, true, Date.parse(observedAt)), true);
   assert.equal(quotaAutoEstablishable(coldNotObserved, false, Date.parse(observedAt)), false);
+});
+
+test('compactWindowLabel and formatResetCompact shorten verbose labels and timestamps cleanly in zh/en', () => {
+  assert.equal(compactWindowLabel('Gemini Models · Weekly Limit Remaining', 'zh'), 'Gemini · 周');
+  assert.equal(
+    compactWindowLabel('Gemini Models · Weekly Limit Remaining', 'en'),
+    'Gemini · Weekly',
+  );
+  assert.equal(
+    compactWindowLabel('Gemini Models · Five Hour Limit Remaining', 'zh'),
+    'Gemini · 5h',
+  );
+  assert.equal(
+    compactWindowLabel('Claude and GPT models · Weekly Limit Remaining', 'zh'),
+    'Claude/GPT · 周',
+  );
+  assert.equal(
+    compactWindowLabel('Claude and GPT models · Five Hour Limit Remaining', 'en'),
+    'Claude/GPT · 5h',
+  );
+  assert.equal(compactWindowLabel('Weekly Limit', 'zh'), '周');
+  assert.equal(compactWindowLabel('7-day', 'en'), 'Weekly');
+  assert.equal(compactWindowLabel('5-hour', 'zh'), '5h');
+  assert.equal(compactWindowLabel('Five Hour', 'en'), '5h');
+  assert.equal(compactWindowLabel('Daily Limit Remaining', 'zh'), '日');
+  assert.equal(compactWindowLabel('Daily', 'en'), 'Daily');
+  assert.equal(compactWindowLabel('Monthly Limit Remaining', 'zh'), '月');
+  assert.equal(compactWindowLabel('Monthly Limit Remaining', 'en'), 'Monthly');
+  assert.equal(compactWindowLabel('5h窗', 'zh'), '5h窗');
+  assert.equal(compactWindowLabel('7d窗', 'zh'), '7d窗');
+  assert.equal(compactWindowLabel('Models', 'en'), 'Models');
+  assert.equal(compactWindowLabel('   ', 'zh'), '');
+
+  const baseNow = Date.parse('2026-12-26T10:00:00.000Z');
+  assert.equal(formatResetCompact(undefined, baseNow, 'zh'), '重置未知');
+  assert.equal(formatResetCompact('invalid-iso', baseNow, 'en'), 'Reset N/A');
+  assert.equal(formatResetCompact('2026-12-26T09:59:00.000Z', baseNow, 'zh'), '待刷新');
+  assert.equal(formatResetCompact('2026-12-26T09:59:00.000Z', baseNow, 'en'), 'Pending');
+  assert.equal(
+    formatResetCompact(new Date(baseNow + 25 * 60_000).toISOString(), baseNow, 'zh'),
+    '约25m',
+  );
+  assert.equal(
+    formatResetCompact(new Date(baseNow + 25 * 60_000).toISOString(), baseNow, 'en'),
+    '~25m',
+  );
+  assert.equal(
+    formatResetCompact(new Date(baseNow + 4 * 3_600_000).toISOString(), baseNow, 'zh'),
+    '约4h',
+  );
+  assert.equal(
+    formatResetCompact(new Date(baseNow + 4 * 3_600_000).toISOString(), baseNow, 'en'),
+    '~4h',
+  );
+  assert.match(
+    formatResetCompact(new Date(baseNow + 5 * 86_400_000).toISOString(), baseNow, 'zh'),
+    /^\d{2}-\d{2} \d{2}:\d{2}$/,
+  );
+  assert.match(
+    formatResetCompact(new Date(baseNow + 5 * 86_400_000).toISOString(), baseNow, 'en'),
+    /^[A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}$/,
+  );
+});
+
+test('disabled quota windows are excluded from quotaBottleneck and headlineWindow while exhausted remains included', () => {
+  const disabledFull: QuotaWindow = {
+    ...window('five-hour', 100, '2026-12-18T05:00:00.000Z'),
+    state: 'disabled',
+  };
+  const disabledZero: QuotaWindow = {
+    ...window('disabled-zero', 0, '2026-12-18T05:00:00.000Z'),
+    state: 'disabled',
+  };
+  const exhaustedWeekly: QuotaWindow = {
+    ...window('weekly', 0, '2026-12-25T00:00:00.000Z'),
+    state: 'exhausted',
+  };
+  const healthyWeekly: QuotaWindow = {
+    ...window('healthy-weekly', 42, '2026-12-25T00:00:00.000Z'),
+    state: 'allowed',
+  };
+
+  assert.equal(quotaBottleneck([disabledZero, healthyWeekly])?.id, 'healthy-weekly');
+  assert.equal(headlineWindow([disabledZero, healthyWeekly])?.id, 'healthy-weekly');
+  assert.equal(quotaBottleneck([disabledFull, exhaustedWeekly])?.id, 'weekly');
+  assert.equal(headlineWindow([disabledFull, exhaustedWeekly])?.id, 'weekly');
+  assert.equal(quotaBottleneck([disabledFull, disabledZero]), undefined);
+  assert.equal(headlineWindow([disabledFull, disabledZero]), undefined);
+});
+
+test('groupSharedQuotaViews prefers healthy and fresher member over failed or older sibling', () => {
+  const tOld = '2026-12-26T08:00:00.000Z';
+  const tNew = '2026-12-26T09:00:00.000Z';
+  const tFailedFetch = '2026-12-26T10:00:00.000Z';
+  const cliTarget = {
+    deviceId: 'dev-1',
+    sourceBindingId: 'agy.11111111',
+    owner: { kind: 'runtime' as const, agent: 'agy' },
+    quotaScopeId: 'shared-pool',
+    accountGeneration: 'gen-1',
+  };
+  const appTarget = {
+    deviceId: 'dev-1',
+    sourceBindingId: 'agy-app.22222222',
+    owner: { kind: 'runtime' as const, agent: 'agy-app' },
+    quotaScopeId: 'shared-pool',
+    accountGeneration: 'gen-1',
+  };
+  const makeSnap = (
+    target: typeof cliTarget,
+    label: string,
+    obs: string,
+    remaining: number,
+  ): RuntimeQuotaSnapshot => ({
+    version: 1,
+    target,
+    label,
+    observedAt: obs,
+    completeness: 'complete',
+    windows: [window('weekly', remaining, '2026-12-31T00:00:00.000Z')],
+  });
+
+  const failedCli: QuotaView = {
+    target: cliTarget,
+    capabilities: { active: 'supported', passive: false },
+    current: { kind: 'failed', code: 'timeout' },
+    lastSnapshot: makeSnap(cliTarget, 'Agy CLI', tOld, 50),
+    freshness: 'stale',
+    connectivity: 'online',
+    fetchedAt: tFailedFetch,
+  };
+  const healthyApp: QuotaView = {
+    target: appTarget,
+    capabilities: { active: 'supported', passive: false },
+    current: { kind: 'available', snapshot: makeSnap(appTarget, 'Agy App', tNew, 84) },
+    lastSnapshot: makeSnap(appTarget, 'Agy App', tNew, 84),
+    freshness: 'fresh',
+    connectivity: 'online',
+    fetchedAt: tNew,
+  };
+
+  const groups1 = groupSharedQuotaViews([failedCli, healthyApp]);
+  assert.equal(groups1.length, 1);
+  assert.equal(groups1[0]!.primary.target.sourceBindingId, appTarget.sourceBindingId);
+  assert.equal(groups1[0]!.primary.current.kind, 'available');
+
+  // Even when both are available and share the exact same fetchedAt (e.g. from one list sync),
+  // the member with the fresher snapshot.observedAt wins over shorter owner name.
+  const staleCliSameFetch: QuotaView = {
+    target: cliTarget,
+    capabilities: { active: 'supported', passive: false },
+    current: { kind: 'available', snapshot: makeSnap(cliTarget, 'Agy CLI', tOld, 50) },
+    freshness: 'fresh',
+    connectivity: 'online',
+    fetchedAt: tFailedFetch,
+  };
+  const fresherAppSameFetch: QuotaView = {
+    target: appTarget,
+    capabilities: { active: 'supported', passive: false },
+    current: { kind: 'available', snapshot: makeSnap(appTarget, 'Agy App', tNew, 84) },
+    freshness: 'fresh',
+    connectivity: 'online',
+    fetchedAt: tFailedFetch,
+  };
+  const groups2 = groupSharedQuotaViews([staleCliSameFetch, fresherAppSameFetch]);
+  assert.equal(groups2[0]!.primary.target.sourceBindingId, appTarget.sourceBindingId);
+
+  // Projecting a failed refresh from one sibling never downgrades a healthy sibling.
+  assert.equal(projectRefreshedQuotaView(healthyApp, failedCli), healthyApp);
 });

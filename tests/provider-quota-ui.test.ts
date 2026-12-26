@@ -7,12 +7,13 @@ import { chromium } from 'playwright';
 
 const root = resolve(import.meta.dirname, '..');
 async function readQuotaCss(): Promise<string> {
-  const [base, redesign, webStyle] = await Promise.all([
+  const [base, redesign, windowGrid, webStyle] = await Promise.all([
     readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8'),
     readFile(resolve(root, 'plugins/usage/src/ui/quota-card.css'), 'utf8'),
+    readFile(resolve(root, 'plugins/usage/src/ui/quota-window-grid.css'), 'utf8'),
     readFile(resolve(root, 'plugins/usage/src/web/style.css'), 'utf8'),
   ]);
-  return `${base}\n${redesign}\n${webStyle.replace(/^@import[^\n]*\n/gm, '')}`;
+  return `${base}\n${redesign}\n${windowGrid}\n${webStyle.replace(/^@import[^\n]*\n/gm, '')}`;
 }
 const browserSource = `
 import React from 'react';
@@ -192,6 +193,58 @@ throw new Error('Unexpected init path '+path);
 const root=createRoot(document.getElementById('overview'));
 root.render(React.createElement(PierQuotaOverview,{client:initClient,theme:'light',locale:'zh'}));
 window.disposeSharedInitial=()=>root.unmount();
+};
+window.mountCompactGrid=(theme,locale)=>{
+const nowIso=new Date().toISOString();
+const mkTarget=(agent,idx)=>({deviceId:'dev-dense',sourceBindingId:agent+'.'+String(idx).repeat(24),owner:{kind:'runtime',agent},quotaScopeId:'scope-'+agent,accountGeneration:'gen-'+idx});
+const agyT=mkTarget('agy',1);
+const codexT=mkTarget('codex',2);
+const claudeT=mkTarget('claude-code',3);
+const agyView={
+  target:agyT,
+  capabilities:{active:'supported',passive:false},
+  current:{kind:'available',snapshot:{
+    version:1,target:agyT,label:'Agy',observedAt:nowIso,completeness:'complete',
+    plan:{id:'ultra',label:'Ultra'},
+    windows:[
+      {id:'g-week',label:'Gemini Models · Weekly Limit Remaining',state:'exhausted',metric:{kind:'percent',usedPercent:100,remainingPercent:0},modelMatch:{kind:'group',groupId:'Gemini Models'},source:'active',observedAt:nowIso,windowSeconds:604800,resetsAt:new Date(Date.now()+86400000*4).toISOString()},
+      {id:'g-5h',label:'Gemini Models · Five Hour Limit Remaining',state:'disabled',metric:{kind:'percent',usedPercent:0,remainingPercent:100},modelMatch:{kind:'group',groupId:'Gemini Models'},source:'active',observedAt:nowIso,windowSeconds:18000},
+      {id:'cg-week',label:'Claude and GPT models · Weekly Limit Remaining',state:'allowed',metric:{kind:'percent',usedPercent:35,remainingPercent:65},modelMatch:{kind:'group',groupId:'Claude and GPT'},source:'active',observedAt:nowIso,windowSeconds:604800,resetsAt:new Date(Date.now()+86400000*3).toISOString()},
+      {id:'cg-5h',label:'Claude and GPT models · Five Hour Limit Remaining',state:'warning',metric:{kind:'percent',usedPercent:82,remainingPercent:18},modelMatch:{kind:'group',groupId:'Claude and GPT'},source:'active',observedAt:nowIso,windowSeconds:18000,resetsAt:new Date(Date.now()+3600000*3).toISOString()},
+    ],
+  }},
+  freshness:'fresh',connectivity:'online',fetchedAt:nowIso,
+};
+const codexView={
+  target:codexT,
+  capabilities:{active:'supported',passive:false},
+  current:{kind:'available',snapshot:{
+    version:1,target:codexT,label:'Codex',observedAt:nowIso,completeness:'complete',
+    windows:[
+      {id:'c-5h',label:'5-hour',state:'allowed',metric:{kind:'percent',usedPercent:20,remainingPercent:80},modelMatch:{kind:'all'},source:'active',observedAt:nowIso,windowSeconds:18000,resetsAt:new Date(Date.now()+3600000*2).toISOString()},
+      {id:'c-7d',label:'7-day',state:'allowed',metric:{kind:'percent',usedPercent:45,remainingPercent:55},modelMatch:{kind:'all'},source:'active',observedAt:nowIso,windowSeconds:604800,resetsAt:new Date(Date.now()+86400000*5).toISOString()},
+    ],
+  }},
+  freshness:'fresh',connectivity:'online',fetchedAt:nowIso,
+};
+const claudeView={
+  target:claudeT,
+  capabilities:{active:'supported',passive:false},
+  current:{kind:'available',snapshot:{
+    version:1,target:claudeT,label:'Claude Code',observedAt:nowIso,completeness:'complete',
+    windows:[
+      {id:'cc-day',label:'Daily Limit Remaining',state:'allowed',metric:{kind:'percent',usedPercent:10,remainingPercent:90},modelMatch:{kind:'all'},source:'active',observedAt:nowIso,windowSeconds:86400,resetsAt:new Date(Date.now()+3600000*8).toISOString()},
+    ],
+  }},
+  freshness:'fresh',connectivity:'online',fetchedAt:nowIso,
+};
+const denseClient={requestJson:async(path)=>{
+  if(path==='/api/plugins/usage/quota')return {version:1,devices:[{deviceId:'dev-dense',deviceName:'Workstation',online:true,status:'ready',views:[agyView,codexView,claudeView],refreshableTargets:[quotaTargetKey(agyT),quotaTargetKey(codexT),quotaTargetKey(claudeT)]}]};
+  throw new Error('Unexpected dense path '+path);
+}};
+const root=createRoot(document.getElementById('overview'));
+root.render(React.createElement(PierQuotaOverview,{client:denseClient,theme,locale:locale||'zh'}));
+window.disposeCompactGrid=()=>root.unmount();
 };
 `;
 
@@ -1143,6 +1196,161 @@ test(
           assert.deepEqual(errors, []);
         } finally {
           await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+test(
+  'compact quota card grid: disabled state hides green 100%, 2-column window grid stays <= 230px at 390px, 3-col desktop at 1280px, light & dark',
+  { timeout: 90_000 },
+  async () => {
+    const bundle = await build({
+      stdin: { contents: browserSource, resolveDir: root, loader: 'tsx' },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(root, 'plugins/usage/node_modules')],
+      define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    const css = await readQuotaCss();
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    try {
+      for (const theme of ['light', 'dark'] as const) {
+        for (const width of [1280, 390] as const) {
+          const context = await browser.newContext({
+            viewport: { width, height: 844 },
+            hasTouch: width === 390,
+          });
+          const page = await context.newPage();
+          const errors: string[] = [];
+          page.on('pageerror', (error) => errors.push(error.message));
+          try {
+            await page.setContent(
+              `<html style="color-scheme:${theme}"><head><style>${css}</style></head>` +
+                `<body style="margin:8px;background:${theme === 'dark' ? '#18181b' : '#f6f7f9'}"><div id="overview"></div></body></html>`,
+            );
+            await page.addScriptTag({ content: bundle.outputFiles[0].text });
+            await page.evaluate(
+              ({ theme }) => {
+                (
+                  window as unknown as {
+                    mountCompactGrid(theme: string, locale: string): void;
+                  }
+                ).mountCompactGrid(theme, 'zh');
+              },
+              { theme },
+            );
+
+            const cards = page.getByTestId('pier-quota-card');
+            await cards.first().waitFor();
+            assert.equal(await cards.count(), 3);
+
+            const overflow = await page.evaluate(
+              () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            );
+            assert.equal(overflow, 0, `zero horizontal overflow (${theme} ${width}px)`);
+
+            const agyCard = cards.first();
+            // Disabled 5h window renders muted 暂不生效 with NO 100% percent, NO 重置时间未知, and NO progressbar.
+            const disabledRow = agyCard.locator('li[data-window-id="g-5h"]');
+            await disabledRow.waitFor();
+            assert.equal(await disabledRow.getAttribute('data-window-state'), 'disabled');
+            assert.equal(
+              await disabledRow.getAttribute('title'),
+              'Gemini Models · Five Hour Limit Remaining',
+            );
+            assert.equal(
+              (await disabledRow.getByTestId('quota-window-disabled').innerText()).trim(),
+              '暂不生效',
+            );
+            assert.equal(await disabledRow.getByTestId('quota-window-percent').count(), 0);
+            assert.equal(await disabledRow.getByRole('progressbar').count(), 0);
+            const disabledText = await disabledRow.innerText();
+            assert.doesNotMatch(disabledText, /100%|重置时间未知/);
+
+            // Exhausted weekly window keeps explicit 0% + 已耗尽 critical indicator.
+            const exhaustedRow = agyCard.locator('li[data-window-id="g-week"]');
+            assert.equal(
+              (await exhaustedRow.getByTestId('quota-window-percent').innerText()).trim(),
+              '0%',
+            );
+            assert.match(await exhaustedRow.innerText(), /已耗尽/);
+
+            // Compact labels render in short form while keeping full original label in title.
+            assert.equal(
+              (await exhaustedRow.locator('.pier-qw-name').innerText()).trim(),
+              'Gemini · 周',
+            );
+            assert.equal(
+              (
+                await agyCard.locator('li[data-window-id="cg-5h"] .pier-qw-name').innerText()
+              ).trim(),
+              'Claude/GPT · 5h',
+            );
+
+            // 2-column window grid inside 4-window card + single-column for 1-window card.
+            const gridMetrics = await page.evaluate(() => {
+              const allCards = [...document.querySelectorAll('[data-testid="pier-quota-card"]')];
+              const agyItems = [...allCards[0]!.querySelectorAll('.pier-qw-list > li')];
+              const r0 = agyItems[0]!.getBoundingClientRect();
+              const r1 = agyItems[1]!.getBoundingClientRect();
+              const agyRect = allCards[0]!.getBoundingClientRect();
+              const footerStatus = allCards[0]!
+                .querySelector('.pier-q-footer-status')!
+                .getBoundingClientRect();
+              const diagSummary = allCards[0]!
+                .querySelector('.pier-q-diag > summary')!
+                .getBoundingClientRect();
+              const cardRects = allCards.map((c) => c.getBoundingClientRect());
+              const claudeList = allCards[2]!.querySelector('.pier-qw-list')!;
+              return {
+                agyHeight: agyRect.height,
+                twoCol: Math.abs(r0.top - r1.top) < 2 && r1.left > r0.right,
+                singleColForOne: !claudeList.classList.contains('is-grid'),
+                footerAligned: Math.abs(footerStatus.top - diagSummary.top) < 4,
+                threeColDesktop:
+                  cardRects.length === 3 &&
+                  Math.abs(cardRects[0]!.top - cardRects[1]!.top) < 4 &&
+                  Math.abs(cardRects[1]!.top - cardRects[2]!.top) < 4,
+              };
+            });
+            assert.equal(gridMetrics.twoCol, true, `2-col window grid (${theme} ${width}px)`);
+            assert.equal(gridMetrics.singleColForOne, true, '1-window card stays single column');
+            assert.equal(gridMetrics.footerAligned, true, 'status and diagnostics share one row');
+            if (width === 1280) {
+              assert.equal(
+                gridMetrics.threeColDesktop,
+                true,
+                `3-col card grid at 1280px (${theme})`,
+              );
+            }
+            if (width === 390) {
+              assert.ok(
+                gridMetrics.agyHeight <= 230,
+                `390px 4-window card height <= 230px (${theme}), got ${gridMetrics.agyHeight}`,
+              );
+            }
+
+            // Diagnostics expands cleanly with full original window label.
+            const diag = agyCard.getByTestId('quota-card-diagnostics');
+            await diag.locator('summary').click();
+            assert.match(await diag.innerText(), /Gemini Models · Five Hour Limit Remaining/);
+
+            await page.evaluate(() => {
+              (window as unknown as { disposeCompactGrid(): void }).disposeCompactGrid();
+            });
+            assert.deepEqual(errors, []);
+          } finally {
+            await context.close();
+          }
         }
       }
     } finally {

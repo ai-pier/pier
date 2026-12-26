@@ -123,6 +123,74 @@ export function formatResetShort(
     : `${shortDate(resetIso, locale)} ${localTime(resetIso, locale)} 重置`;
 }
 
+/**
+ * Single-line compact reset hint for dense quota window cells. Full timestamp
+ * stays in the `<time title>` attribute and diagnostics.
+ */
+export function formatResetCompact(
+  resetIso: string | undefined,
+  now: number,
+  locale: UsageLocale,
+): string {
+  const en = locale === 'en';
+  if (!resetIso) return en ? 'Reset N/A' : '重置未知';
+  const ms = Date.parse(resetIso) - now;
+  if (!Number.isFinite(ms)) return en ? 'Reset N/A' : '重置未知';
+  if (ms <= 0) return en ? 'Pending' : '待刷新';
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes < 60) {
+    const m = Math.max(1, minutes);
+    return en ? `~${m}m` : `约${m}m`;
+  }
+  const hours = Math.ceil(ms / 3_600_000);
+  if (hours < 24) {
+    return en ? `~${hours}h` : `约${hours}h`;
+  }
+  return `${shortDate(resetIso, locale)} ${localTime(resetIso, locale)}`;
+}
+
+function compactWindowSegment(raw: string, en: boolean): string {
+  let text = raw.trim();
+  if (!text) return '';
+  text = text
+    .replace(/\bfive[\s-]+hour(?:\s+limit)?(?:\s+remaining)?\b/gi, '5h')
+    .replace(/\b5[\s-]*hours?(?:\s+limit)?(?:\s+remaining)?\b/gi, '5h')
+    .replace(/\bweekly(?:\s+limit)?(?:\s+remaining)?\b/gi, en ? 'Weekly' : '周')
+    .replace(/\b7[\s-]*days?(?:\s+limit)?(?:\s+remaining)?\b/gi, en ? 'Weekly' : '周')
+    .replace(/\bdaily(?:\s+limit)?(?:\s+remaining)?\b/gi, en ? 'Daily' : '日')
+    .replace(/\bmonthly(?:\s+limit)?(?:\s+remaining)?\b/gi, en ? 'Monthly' : '月')
+    .replace(/\b(\d+)[\s-]+hours?(?:\s+limit)?(?:\s+remaining)?\b/gi, '$1h')
+    .replace(/\b(\d+)[\s-]+days?(?:\s+limit)?(?:\s+remaining)?\b/gi, '$1d');
+
+  const withoutLimit = text
+    .replace(/\s+limit(?:\s+remaining)?$/i, '')
+    .replace(/\s+remaining$/i, '');
+  if (withoutLimit.trim()) text = withoutLimit.trim();
+
+  const withoutModels = text.replace(/\s+models$/i, '');
+  if (withoutModels.trim()) text = withoutModels.trim();
+
+  text = text.replace(/^(\S+)\s+and\s+(\S+)$/i, '$1/$2');
+  return text.replace(/\s{2,}/g, ' ').trim();
+}
+
+/**
+ * Compact display label for tight quota window cells (e.g. 2-column mobile
+ * grids). Preserves semantic meaning with generic period/noun rules and zero
+ * vendor-specific hardcoding; callers keep the full `window.label` in `title`
+ * and diagnostics.
+ */
+export function compactWindowLabel(label: string, locale: UsageLocale): string {
+  const trimmed = label.trim();
+  if (!trimmed) return '';
+  const en = locale === 'en';
+  const segments = trimmed
+    .split(/\s*[·•]\s*/)
+    .map((segment) => compactWindowSegment(segment, en))
+    .filter(Boolean);
+  return segments.length > 0 ? segments.join(' · ') : trimmed;
+}
+
 /** Relative update time with a local clock fallback for older observations. */
 export function formatUpdatedAgo(
   iso: string | undefined,
@@ -228,10 +296,10 @@ export function visiblePrimaryWindows(windows: readonly QuotaWindow[]): {
   };
 }
 
-/** Most constrained percent window drives the card's headline percentage. */
+/** Most constrained active percent window drives the card's headline percentage. */
 export function headlineWindow(windows: readonly QuotaWindow[]): QuotaWindow | undefined {
   return windows
-    .filter((window) => window.metric.kind === 'percent')
+    .filter((window) => window.metric.kind === 'percent' && window.state !== 'disabled')
     .toSorted((a, b) => {
       if (a.metric.kind !== 'percent' || b.metric.kind !== 'percent') return 0;
       return a.metric.remainingPercent - b.metric.remainingPercent;
@@ -260,18 +328,22 @@ export function sharedQuotaPoolKey(view: QuotaView): string | undefined {
 }
 
 function viewRank(view: QuotaView): number {
-  if (view.current.kind === 'available') return 3;
+  if (view.current.kind === 'available') return view.freshness === 'fresh' ? 4 : 3;
   if (view.lastSnapshot) return 2;
   return quotaCardTier(view) === 'attention' ? 1 : 0;
 }
 
 function viewObservationMs(view: QuotaView): number {
   const iso =
-    view.fetchedAt ??
     (view.current.kind === 'available'
       ? view.current.snapshot.observedAt
-      : view.lastSnapshot?.observedAt);
+      : view.lastSnapshot?.observedAt) ?? view.fetchedAt;
   const parsed = iso ? Date.parse(iso) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : -1;
+}
+
+function viewFetchedMs(view: QuotaView): number {
+  const parsed = view.fetchedAt ? Date.parse(view.fetchedAt) : Number.NaN;
   return Number.isFinite(parsed) ? parsed : -1;
 }
 
@@ -285,8 +357,10 @@ function pickPrimaryView(members: readonly QuotaView[]): QuotaView {
   return members.toSorted((a, b) => {
     const rankDiff = viewRank(b) - viewRank(a);
     if (rankDiff !== 0) return rankDiff;
-    const timeDiff = viewObservationMs(b) - viewObservationMs(a);
-    if (timeDiff !== 0) return timeDiff;
+    const obsDiff = viewObservationMs(b) - viewObservationMs(a);
+    if (obsDiff !== 0) return obsDiff;
+    const fetchedDiff = viewFetchedMs(b) - viewFetchedMs(a);
+    if (fetchedDiff !== 0) return fetchedDiff;
     const ownerA = ownerIdForSort(a);
     const ownerB = ownerIdForSort(b);
     return ownerA.length - ownerB.length || ownerA.localeCompare(ownerB);
@@ -396,6 +470,10 @@ export function projectRefreshedQuotaView(
   const existingPool = sharedQuotaPoolKey(existing);
   const updatedPool = sharedQuotaPoolKey(updated);
   if (!existingPool || !updatedPool || existingPool !== updatedPool) return existing;
+  // Never downgrade a healthy sibling when another binding fails to refresh.
+  if (updated.current.kind !== 'available' && existing.current.kind === 'available') {
+    return existing;
+  }
   const priorLabel =
     existing.current.kind === 'available'
       ? existing.current.snapshot.label

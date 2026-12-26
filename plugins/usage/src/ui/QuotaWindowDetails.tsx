@@ -20,7 +20,7 @@ export function QuotaWindowDetails({
             <strong>{window.label}</strong>
             <span>{quotaMetricLabel(window.metric, locale)}</span>
           </div>
-          {window.metric.kind === 'percent' && (
+          {window.metric.kind === 'percent' && window.state !== 'disabled' && (
             <div
               role="progressbar"
               aria-label={window.label}
@@ -30,11 +30,13 @@ export function QuotaWindowDetails({
               aria-valuetext={quotaMetricLabel(window.metric, locale)}
               className="pier-quota-progress"
               data-tone={
-                window.metric.remainingPercent > 30
-                  ? 'good'
-                  : window.metric.remainingPercent >= 10
-                    ? 'warning'
-                    : 'critical'
+                window.state === 'exhausted'
+                  ? 'critical'
+                  : window.metric.remainingPercent > 30
+                    ? 'good'
+                    : window.metric.remainingPercent >= 10
+                      ? 'warning'
+                      : 'critical'
               }
             >
               <span style={{ width: `${window.metric.remainingPercent}%` }} />

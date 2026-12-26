@@ -10,16 +10,17 @@ const qaDir = resolve(root, 'dist/usage-redesign-qa');
 
 async function readDashboardCss(): Promise<string> {
   const uiDir = resolve(root, 'plugins/usage/src/ui');
-  const [base, quota, card, viz, session, redesign] = await Promise.all([
+  const [base, quota, card, windowGrid, viz, session, redesign] = await Promise.all([
     readFile(resolve(uiDir, 'usage.css'), 'utf8'),
     readFile(resolve(uiDir, 'quota.css'), 'utf8'),
     readFile(resolve(uiDir, 'quota-card.css'), 'utf8'),
+    readFile(resolve(uiDir, 'quota-window-grid.css'), 'utf8'),
     readFile(resolve(uiDir, 'usage-visualizations.css'), 'utf8'),
     readFile(resolve(uiDir, 'usage-session.css'), 'utf8'),
     readFile(resolve(uiDir, 'usage-redesign.css'), 'utf8'),
   ]);
   const baseWithoutImports = base.replace(/^\s*@import\s+['"][^'"]+['"];\s*$/gm, '');
-  return [quota, card, viz, session, redesign, baseWithoutImports].join('\n');
+  return [quota, card, windowGrid, viz, session, redesign, baseWithoutImports].join('\n');
 }
 
 const browserSource = `
@@ -356,10 +357,31 @@ test(
             }
             const cardRefresh = page.getByTestId('quota-card-refresh').first();
             const refreshBox = await cardRefresh.boundingBox();
-            assert.ok(refreshBox && refreshBox.height >= 44, 'card refresh target >= 44px');
+            assert.ok(
+              refreshBox && refreshBox.width >= 28 && refreshBox.height >= 28,
+              'compact card refresh control is 28x28',
+            );
             const expand = page.getByTestId('quota-windows-expand').first();
             const expandBox = await expand.boundingBox();
-            assert.ok(expandBox && expandBox.height >= 44, 'expand target >= 44px');
+            assert.ok(expandBox && expandBox.height >= 36, 'expand target >= 36px');
+            const agyBox = await agyCard.boundingBox();
+            assert.ok(
+              agyBox && agyBox.height <= 230,
+              `390px 4-window card height must be <= 230px, got ${agyBox?.height}`,
+            );
+            const twoColMetrics = await agyCard.evaluate((card) => {
+              const items = [...card.querySelectorAll('.pier-qw-list > li')];
+              const r0 = items[0]?.getBoundingClientRect();
+              const r1 = items[1]?.getBoundingClientRect();
+              return {
+                count: items.length,
+                sideBySide: Boolean(
+                  r0 && r1 && Math.abs(r0.top - r1.top) < 2 && r1.left > r0.right,
+                ),
+              };
+            });
+            assert.equal(twoColMetrics.count, 4);
+            assert.equal(twoColMetrics.sideBySide, true, '4-window card renders 2-column grid');
           }
 
           await page.screenshot({

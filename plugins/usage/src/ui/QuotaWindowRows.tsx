@@ -1,8 +1,13 @@
 import { useState } from 'react';
 import type { QuotaWindow } from '@ai-pier/core';
 import type { UsageLocale } from './format.ts';
-import { quotaMetricLabel } from './quota-format.ts';
-import { formatResetShort, quotaWindowTone, visiblePrimaryWindows } from './quota-display.ts';
+import { quotaExactTime, quotaMetricLabel } from './quota-format.ts';
+import {
+  compactWindowLabel,
+  formatResetCompact,
+  quotaWindowTone,
+  visiblePrimaryWindows,
+} from './quota-display.ts';
 import { ChevronIcon } from './icons.tsx';
 
 function WindowRow({
@@ -15,13 +20,59 @@ function WindowRow({
   locale: UsageLocale;
 }) {
   const en = locale === 'en';
+  const shortLabel = compactWindowLabel(window.label, locale);
+  const isDisabled = window.state === 'disabled';
+  const isExhausted = window.state === 'exhausted';
+  const resetTitle =
+    window.resetsAt && Number.isFinite(Date.parse(window.resetsAt))
+      ? quotaExactTime(window.resetsAt, locale)
+      : window.resetsAt;
+
+  if (isDisabled) {
+    const disabledLabel = en ? 'Disabled' : '暂不生效';
+    return (
+      <li
+        className="pier-qw-row is-disabled"
+        data-window-id={window.id}
+        data-window-state="disabled"
+        title={window.label}
+        aria-label={`${window.label} · ${disabledLabel}`}
+      >
+        <div className="pier-qw-top">
+          <span className="pier-qw-name" title={window.label}>
+            {shortLabel}
+          </span>
+          <span className="pier-qw-state is-disabled" data-testid="quota-window-disabled">
+            {disabledLabel}
+          </span>
+        </div>
+        <div className="pier-qw-track is-disabled" aria-hidden="true" />
+        <div className="pier-qw-foot">
+          {window.resetsAt && Number.isFinite(Date.parse(window.resetsAt)) ? (
+            <time dateTime={window.resetsAt} title={resetTitle}>
+              {formatResetCompact(window.resetsAt, now, locale)}
+            </time>
+          ) : (
+            <span className="pier-qw-muted-note" title={window.label}>
+              {en ? 'Inactive' : '当前未启用'}
+            </span>
+          )}
+        </div>
+      </li>
+    );
+  }
+
   const percent = window.metric.kind === 'percent' ? window.metric.remainingPercent : undefined;
-  const tone = percent === undefined ? 'good' : quotaWindowTone(percent);
+  const tone = isExhausted ? 'critical' : percent === undefined ? 'good' : quotaWindowTone(percent);
   return (
-    <li className="pier-qw-row" data-window-id={window.id}>
+    <li
+      className="pier-qw-row"
+      data-window-id={window.id}
+      data-window-state={window.state ?? undefined}
+    >
       <div className="pier-qw-top">
         <span className="pier-qw-name" title={window.label}>
-          {window.label}
+          {shortLabel}
         </span>
         {percent !== undefined && (
           <span className={`pier-qw-pct is-${tone}`} data-testid="quota-window-percent">
@@ -44,13 +95,13 @@ function WindowRow({
         </div>
       )}
       <div className="pier-qw-foot">
-        <time dateTime={window.resetsAt} title={window.resetsAt}>
-          {formatResetShort(window.resetsAt, now, locale)}
+        <time dateTime={window.resetsAt} title={resetTitle}>
+          {formatResetCompact(window.resetsAt, now, locale)}
         </time>
         {percent === undefined && (
           <span className="pier-qw-amount">{quotaMetricLabel(window.metric, locale)}</span>
         )}
-        {window.state === 'exhausted' && (
+        {isExhausted && (
           <span className="pier-qw-state is-critical">{en ? 'Exhausted' : '已耗尽'}</span>
         )}
       </div>
@@ -59,8 +110,9 @@ function WindowRow({
 }
 
 /**
- * Directly visible quota windows: up to four rich rows, with the remainder
- * behind an explicit expand control instead of hiding all windows by default.
+ * Directly visible quota windows: compact 2-column grid when two or more
+ * windows are shown, with up to four primary cells and the remainder behind
+ * an explicit expand control.
  */
 export function QuotaWindowRows({
   windows,
@@ -80,7 +132,10 @@ export function QuotaWindowRows({
   }
   return (
     <div className="pier-qw-list-wrap">
-      <ul className="pier-qw-list">
+      <ul
+        className={`pier-qw-list${shown.length >= 2 ? ' is-grid' : ''}`}
+        data-count={shown.length}
+      >
         {shown.map((window) => (
           <WindowRow key={window.id} window={window} now={now} locale={locale} />
         ))}

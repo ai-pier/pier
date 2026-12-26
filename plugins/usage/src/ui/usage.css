@@ -1,6 +1,7 @@
 @import '../../../../packages/react/src/primitives/pier-select.css';
 @import './quota.css';
 @import './quota-card.css';
+@import './quota-window-grid.css';
 @import './usage-visualizations.css';
 @import './usage-session.css';
 @import './usage-redesign.css';

@@ -18,7 +18,8 @@ import {
 import type { QuotaMirrorStore } from './quota-store.ts';
 
 const TTL_MS = 60_000;
-const TIMEOUT_MS = 8_000;
+export const LIST_TIMEOUT_MS = 8_000;
+export const REFRESH_TIMEOUT_MS = 18_000;
 function isInitialScope(view: QuotaView): boolean {
   return (
     view.current.kind === 'unavailable' &&
@@ -138,11 +139,12 @@ export class QuotaFederation {
     method: string,
     params: unknown,
     target?: Pick<QuotaTarget, 'sourceBindingId' | 'owner'>,
+    timeoutMs: number = LIST_TIMEOUT_MS,
   ): Promise<QuotaNodeResponse> {
     const raw = await this.host.callDevicePlugin(device.id, 'usage', method, params, {
       request,
-      timeoutMs: TIMEOUT_MS,
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      timeoutMs,
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return this.parseEnvelope(raw, device, target);
   }
@@ -393,6 +395,7 @@ export class QuotaFederation {
           ...fence,
         },
         params,
+        REFRESH_TIMEOUT_MS,
       );
       if (views.length !== 1)
         throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
@@ -474,13 +477,15 @@ export class QuotaFederation {
       ) {
         continue;
       }
+      // Never downgrade a healthy available sibling with another binding's failure/unavailability.
+      if (updated.current.kind !== 'available' && currentSibling.current.kind === 'available') {
+        continue;
+      }
       if (mode === 'read') {
         const siblingObsMs = Date.parse(
-          (currentSibling.current.kind === 'available'
-            ? currentSibling.current.snapshot.observedAt
-            : currentSibling.lastSnapshot?.observedAt) ??
-            currentSibling.fetchedAt ??
-            '',
+          currentSibling.current.kind === 'available'
+            ? (currentSibling.current.snapshot.observedAt ?? currentSibling.fetchedAt ?? '')
+            : (currentSibling.lastSnapshot?.observedAt ?? ''),
         );
         if (
           Number.isFinite(siblingObsMs) &&

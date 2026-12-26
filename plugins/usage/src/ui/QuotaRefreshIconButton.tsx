@@ -4,9 +4,9 @@ import { quotaRefreshReason } from './QuotaWindowDetails.tsx';
 import { RefreshIcon } from './icons.tsx';
 
 /**
- * Compact icon refresh control for quota cards. The visual glyph is small but
- * the hit area expands to 44px on touch widths. Disabled states keep the
- * source-owned reason in the accessible name and tooltip.
+ * Compact 28px icon refresh control for dense quota cards, with an expanded
+ * touch hit area in CSS. Disabled states keep the source-owned reason in the
+ * accessible name and tooltip.
  */
 export function QuotaRefreshIconButton({
   view,
@@ -41,7 +41,7 @@ export function QuotaRefreshIconButton({
       aria-label={label}
       onClick={onRefresh}
     >
-      <RefreshIcon size={16} className={pending ? 'pier-q-refresh-icon is-spinning' : undefined} />
+      <RefreshIcon size={14} className={pending ? 'pier-q-refresh-icon is-spinning' : undefined} />
     </button>
   );
 }

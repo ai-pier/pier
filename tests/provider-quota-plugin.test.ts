@@ -18,7 +18,11 @@ import type {
   PluginPostgresDatabaseContext,
 } from '../packages/core/src/plugin.ts';
 import { QuotaClient, buildSessionQuotaPath } from '../plugins/usage/src/quota-client.ts';
-import { QuotaFederation } from '../plugins/usage/src/quota-federation.ts';
+import {
+  LIST_TIMEOUT_MS,
+  QuotaFederation,
+  REFRESH_TIMEOUT_MS,
+} from '../plugins/usage/src/quota-federation.ts';
 import {
   quotaRefreshParamsSchema,
   quotaTargetKey,
@@ -151,7 +155,10 @@ function host(
     ) {
       assert.equal(plugin, 'usage');
       assert.ok(options.request);
-      assert.equal(options.timeoutMs, 8000);
+      assert.equal(
+        options.timeoutMs,
+        method === 'usage.quota.refresh' ? REFRESH_TIMEOUT_MS : LIST_TIMEOUT_MS,
+      );
       assert.ok(options.signal);
       return rpc(id, method, params, options.request);
     },
@@ -692,4 +699,154 @@ test('first observation requires explicit broad source/device grants, never a pl
     }).success,
     false,
   );
+});
+
+test('QuotaFederation uses 18s timeout for active refresh while keeping 8s for list/read and heals failed shared siblings', async () => {
+  assert.equal(LIST_TIMEOUT_MS, 8_000);
+  assert.equal(REFRESH_TIMEOUT_MS, 18_000);
+  const recordedTimeouts: Array<{ method: string; timeoutMs: number }> = [];
+  const cliTarget: QuotaTarget = {
+    deviceId: 'node-a',
+    sourceBindingId: 'agy.111111111111111111111111',
+    owner: { kind: 'runtime', agent: 'agy' },
+    quotaScopeId: 'shared-timeout-scope',
+    accountGeneration: 'gen-1',
+  };
+  const appTarget: QuotaTarget = {
+    deviceId: 'node-a',
+    sourceBindingId: 'agy-app.222222222222222222222222',
+    owner: { kind: 'runtime', agent: 'agy-app' },
+    quotaScopeId: 'shared-timeout-scope',
+    accountGeneration: 'gen-1',
+  };
+  const tOld = '2026-12-18T00:30:00.000Z';
+  const tFresh = '2026-12-18T01:00:00.000Z';
+  const tFailedFetch = '2026-12-18T01:05:00.000Z';
+  const availableCli: QuotaView = {
+    ...view('node-a'),
+    target: cliTarget,
+    current: {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        target: cliTarget,
+        label: 'Agy CLI',
+        observedAt: tFresh,
+        completeness: 'complete',
+        windows: [
+          {
+            id: 'weekly',
+            label: 'Weekly',
+            modelMatch: { kind: 'all' },
+            metric: { kind: 'percent', remainingPercent: 60, usedPercent: 40 },
+            observedAt: tFresh,
+            source: 'active',
+            resetsAt: '2026-12-25T01:00:00.000Z',
+          },
+        ],
+      },
+    },
+    fetchedAt: tFresh,
+  };
+  const failedApp: QuotaView = {
+    target: appTarget,
+    capabilities: { passive: false, active: 'supported' },
+    current: { kind: 'failed', code: 'timeout' },
+    lastSnapshot: {
+      version: 1,
+      target: appTarget,
+      label: 'Agy App',
+      observedAt: tOld,
+      completeness: 'complete',
+      windows: [
+        {
+          id: 'weekly',
+          label: 'Weekly',
+          modelMatch: { kind: 'all' },
+          metric: { kind: 'percent', remainingPercent: 40, usedPercent: 60 },
+          observedAt: tOld,
+          source: 'active',
+          resetsAt: '2026-12-25T01:00:00.000Z',
+        },
+      ],
+    },
+    freshness: 'stale',
+    connectivity: 'online',
+    fetchedAt: tFailedFetch,
+  };
+
+  const mirror = new MemoryMirror();
+  await mirror.replaceDevice('node-a', [availableCli, failedApp]);
+  let failAppRead = false;
+  const server = {
+    captureSubject: () => ({ id: 'reader', role: 'user' as const }),
+    getRequestPrincipal: () => ({ id: 'reader', role: 'user' as const }),
+    listDevices: async () => [device('node-a')],
+    authorizeResource: async () => true,
+    callDevicePlugin: async (
+      id: string,
+      _plugin: string,
+      method: string,
+      _params: unknown,
+      options: { timeoutMs: number; signal: AbortSignal },
+    ) => {
+      recordedTimeouts.push({ method, timeoutMs: options.timeoutMs });
+      if (method === 'usage.quota.list') return envelope(id, [availableCli, failedApp]);
+      if (method === 'usage.quota.read') {
+        return envelope(id, [failAppRead ? failedApp : availableCli]);
+      }
+      return envelope(id, [availableCli]);
+    },
+    log() {},
+  } as unknown as PierPluginServerHost;
+
+  const federation = new QuotaFederation(server, mirror, () => Date.parse(tFailedFetch) + 120_000);
+  await federation.list({});
+  await federation.read(
+    {},
+    {
+      version: 1,
+      deviceId: 'node-a',
+      sourceBindingId: cliTarget.sourceBindingId,
+      owner: cliTarget.owner,
+    },
+  );
+  // Healthy read on CLI must heal the previously failed App sibling even though App had a newer failed fetchedAt.
+  const afterRead = await mirror.readDevice('node-a');
+  const healedApp = afterRead.find((v) => v.target.sourceBindingId === appTarget.sourceBindingId);
+  assert.equal(healedApp?.current.kind, 'available');
+
+  // Active refresh must pass REFRESH_TIMEOUT_MS (18s) while list/read kept LIST_TIMEOUT_MS (8s).
+  await federation.refresh(
+    {},
+    {
+      version: 1,
+      deviceId: 'node-a',
+      sourceBindingId: cliTarget.sourceBindingId,
+      owner: cliTarget.owner,
+    },
+  );
+  assert.deepEqual(recordedTimeouts, [
+    { method: 'usage.quota.list', timeoutMs: LIST_TIMEOUT_MS },
+    { method: 'usage.quota.read', timeoutMs: LIST_TIMEOUT_MS },
+    { method: 'usage.quota.read', timeoutMs: LIST_TIMEOUT_MS },
+    { method: 'usage.quota.refresh', timeoutMs: REFRESH_TIMEOUT_MS },
+  ]);
+
+  // A subsequent failed read on App must never downgrade the healthy CLI sibling.
+  failAppRead = true;
+  await federation.read(
+    {},
+    {
+      version: 1,
+      deviceId: 'node-a',
+      sourceBindingId: appTarget.sourceBindingId,
+      owner: appTarget.owner,
+    },
+  );
+  const afterFailedAppRead = await mirror.readDevice('node-a');
+  const cliAfter = afterFailedAppRead.find(
+    (v) => v.target.sourceBindingId === cliTarget.sourceBindingId,
+  );
+  assert.equal(cliAfter?.current.kind, 'available');
 });
