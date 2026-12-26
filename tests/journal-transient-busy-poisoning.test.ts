@@ -1669,3 +1669,177 @@ export default {
     assert.equal(receiptGap.nativeId, 's-handoff-1');
   },
 );
+
+test(
+  'R3 P1-1: Detach gap preserves >256 (260) transient busy releases without LRU eviction until next attach',
+  { skip: process.platform === 'win32', timeout: 60_000 },
+  async (t) => {
+    const count = 260;
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-broker-gap-260-')));
+    const state = join(root, 'state');
+    await mkdir(state, { mode: 0o700 });
+    const modPath = join(root, 'bulk-gap-rt.mjs');
+    const enteredCountFile = join(root, 'entered-count.txt');
+    const releaseFlag = join(root, 'release-all.flag');
+    const coreEntry = fileURLToPath(new URL('../packages/core/src/index.ts', import.meta.url));
+
+    await writeFile(
+      modPath,
+      `import { existsSync, writeFileSync } from 'node:fs';
+import { PierError } from ${JSON.stringify(coreEntry)};
+const root = ${JSON.stringify(root)};
+const count = ${count};
+const enteredCountFile = ${JSON.stringify(enteredCountFile)};
+const releaseFlag = ${JSON.stringify(releaseFlag)};
+let entered = 0;
+const makeSession = (nativeId) => ({
+  nativeId,
+  cwd: root,
+  title: 'Bulk ' + nativeId,
+  updatedAt: new Date().toISOString(),
+  activity: { state: 'idle' },
+});
+const allSessions = Array.from({ length: count }, (_, i) => makeSession('s-bulk-' + i));
+export default {
+  protocolVersion: 1,
+  hosting: 'broker',
+  id: 'broker-bulk-gap-rt',
+  label: 'Broker Bulk Gap Runtime',
+  create() {
+    return {
+      source: root,
+      adapter: {
+        agent: 'broker-bulk-gap-rt',
+        async list() { return allSessions; },
+        async lookup(id) { return makeSession(id); },
+        async read(id) {
+          return { session: makeSession(id), access: { mode: 'reply' }, messages: [] };
+        },
+        async send(id) {
+          entered += 1;
+          if (entered === count) writeFileSync(enteredCountFile, String(entered));
+          while (!existsSync(releaseFlag)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          throw new PierError('send_in_progress', 'busy-' + id, 409);
+        },
+      },
+    };
+  },
+};
+`,
+    );
+    await writeFile(join(state, 'runtimes.json'), JSON.stringify([{ module: modPath }]));
+    const st = statSync(modPath);
+    const expectedRuntimes: BrokerExpectedRuntime[] = [
+      {
+        id: 'broker-bulk-gap-rt',
+        module: modPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        optionsJson: '{}',
+      },
+    ];
+    const env = { PATH: process.env.PATH, HOME: root, PIER_STATE_DIR: state };
+    const clients: RuntimeBrokerClient[] = [];
+    const journals: SendJournal[] = [];
+    const eventStores: EventStore[] = [];
+    const pidFile = join(state, 'runtime-broker.pid');
+
+    const bootDaemon = async () => {
+      const journal = new SendJournal(state);
+      const events = new EventStore(state);
+      const providers = new ProviderStore(state);
+      journals.push(journal);
+      eventStores.push(events);
+      const existing = await openBrokerSocket(state);
+      const socket =
+        existing ?? (await openOrLaunchBrokerSocket(brokerCliEntry, { stateDir: state, env }));
+      const client = new RuntimeBrokerClient(socket, {
+        stateDir: state,
+        env,
+        journal: asJournalStorage(journal),
+        events: asEventStorage(events),
+        providers,
+        servers: () => ({}),
+        expectedRuntimes,
+        relaunch: () => openOrLaunchBrokerSocket(brokerCliEntry, { stateDir: state, env }),
+      });
+      clients.push(client);
+      await client.attach();
+      const service = new PierService(client.bindings, () => true);
+      return { journal, events, client, service };
+    };
+
+    t.after(async () => {
+      for (const c of clients) await c.detachForShutdown().catch(() => undefined);
+      await stopRuntimeBroker(state, { force: true }).catch(() => undefined);
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, 'utf8'));
+        if (isProcessAlive(pid)) {
+          try {
+            process.kill(pid, 'SIGTERM');
+          } catch {
+            /* already exited */
+          }
+        }
+      }
+      for (const j of journals) j.close();
+      for (const e of eventStores) e.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const waitUntil = async (fn: () => boolean | Promise<boolean>, label: string) => {
+      const deadline = Date.now() + 15_000;
+      while (!(await fn())) {
+        if (Date.now() >= deadline) assert.fail('Timed out waiting for ' + label);
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+
+    const daemonA = await bootDaemon();
+    const sessions = (await daemonA.service.list()).sessions;
+    assert.equal(sessions.length, count);
+
+    const opIds: string[] = [];
+    const dispatches: Promise<unknown>[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const sid = sessions[i]!.id;
+      const opId = randomUUID();
+      opIds.push(opId);
+      const prep = await daemonA.service.prepareSend(sid, 'bulk-' + i, undefined, undefined, opId);
+      dispatches.push(
+        daemonA.journal.dispatch(sid, 'bulk-' + i, opId, () => prep.deliver(), {
+          cwd: prep.cwd,
+          kind: 'message',
+        }),
+      );
+    }
+
+    await waitUntil(() => existsSync(enteredCountFile), 'all 260 sends entered adapter');
+    await daemonA.client.detachForShutdown();
+    const settled = await Promise.allSettled(dispatches);
+    assert.equal(settled.length, count);
+    for (const item of settled) {
+      assert.equal(item.status, 'rejected');
+      assert.ok(item.reason instanceof BrokerDetachedError);
+    }
+
+    // Trigger all 260 transient busy releases while no daemon is attached
+    await writeFile(releaseFlag, '1');
+    await waitUntil(async () => {
+      const s = await inspectRuntimeBroker(state);
+      return s.running && s.activeOperations === 0 && s.unsettledReceipts === 0;
+    }, 'broker releasing all 260 transient operations during detach gap');
+
+    // Next daemon attaches -> MUST receive and clean ALL 260 rows including index 0 (no 256 LRU eviction)
+    const daemonB = await bootDaemon();
+    for (let i = 0; i < count; i += 1) {
+      assert.equal(
+        daemonB.journal.hasOperation(opIds[i]!),
+        false,
+        `operation #${i} must be released without LRU eviction`,
+      );
+    }
+  },
+);

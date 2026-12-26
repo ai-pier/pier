@@ -352,7 +352,7 @@ async function startBroker({
   const operations = new Map<string, BrokerOperationRecord>();
   const operationMeta = new Map<string, InFlightOperationMeta>();
   const acknowledged = new LRUCache<string, true>({ max: ACKNOWLEDGED_OPERATION_LIMIT });
-  const pendingReleasedOperations = new LRUCache<string, string>({ max: 256 });
+  const pendingReleasedOperations = new Map<string, string | undefined>();
   let clientSupportsOperationReleased = false;
   const pending = () => operations.size > 0 || mutations.length > 0 || events.durableCount() > 0;
   const brokerProcessEnvDigest = brokerRuntimeEnvDigest(env);
@@ -876,7 +876,8 @@ async function startBroker({
             ...(claimToken ? { claimToken } : {}),
           });
         } else {
-          pendingReleasedOperations.set(operationId, claimToken ?? '');
+          pendingReleasedOperations.set(operationId, claimToken);
+          if (!client && !pending()) void scheduleIdle();
         }
         throw error;
       }
