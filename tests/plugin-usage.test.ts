@@ -100,7 +100,7 @@ test('Core remains 100% decoupled from usage analytics domain terms', async () =
     'packages/vue/src',
   ];
   const forbidden =
-    /\b(?:plugin-usage|usage_summary|usage_timeseries|usage_session|usage_calls|usage_rollups|scan_watermarks|token_usage|cost_usd|pricing)\b/i;
+    /\b(?:plugin-usage|usage_summary|usage_timeseries|usage_observability|usage_session|usage_calls|usage_rollups|scan_watermarks|token_usage|cost_usd|pricing)\b/i;
   for (const dir of roots) {
     for (const file of await readdir(dir, { recursive: true })) {
       if (!/\.(ts|tsx|css)$/.test(file) || file.startsWith('docs-site/')) continue;
@@ -1351,7 +1351,12 @@ test(
         tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>;
       };
       const usageToolNames = searchPayload.tools.map((tool) => tool.name).sort();
-      assert.deepEqual(usageToolNames, ['usage_session', 'usage_summary', 'usage_timeseries']);
+      assert.deepEqual(usageToolNames, [
+        'usage_observability',
+        'usage_session',
+        'usage_summary',
+        'usage_timeseries',
+      ]);
       for (const name of usageToolNames) {
         const desc = searchPayload.tools.find((tool) => tool.name === name)!;
         assert.equal(desc.annotations?.readOnlyHint, true);
