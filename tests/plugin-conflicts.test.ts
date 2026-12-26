@@ -363,8 +363,24 @@ test('human lifecycle wraps native delivery and exposes durable operation outcom
     assert.equal(result.statusCode, 200, result.body);
     assert.deepEqual(order, ['legacy', 'dispatching', 'send', 'delivered']);
     assert.deepEqual(observed, [
-      { phase: 'dispatching', sessionId, requestId, delivery: 'queue', textPreview: 'queue' },
-      { phase: 'delivered', sessionId, requestId, delivery: 'queue', receipt: result.json() },
+      {
+        phase: 'dispatching',
+        sessionId,
+        requestId,
+        submissionId: requestId,
+        principalId: 'admin',
+        delivery: 'queue',
+        textPreview: 'queue',
+      },
+      {
+        phase: 'delivered',
+        sessionId,
+        requestId,
+        submissionId: requestId,
+        principalId: 'admin',
+        delivery: 'queue',
+        receipt: result.json(),
+      },
     ]);
     assert.deepEqual(await host.readOperation(requestId), {
       requestId,
@@ -384,6 +400,8 @@ test('human lifecycle wraps native delivery and exposes durable operation outcom
         phase: 'failed',
         sessionId,
         requestId: id,
+        submissionId: id,
+        principalId: 'admin',
         code,
         deliveryUnknown: text === 'unknown',
       });

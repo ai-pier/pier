@@ -1572,6 +1572,8 @@ test(
       migRes.rows.map((r) => ({ plugin_id: r.plugin_id, version: Number(r.version) })),
       [
         { plugin_id: 'cron', version: 1 },
+        { plugin_id: 'cron', version: 2 },
+        { plugin_id: 'cron', version: 3 },
         { plugin_id: 'matters', version: 1 },
         { plugin_id: 'matters', version: 2 },
         { plugin_id: 'matters', version: 3 },
@@ -1590,6 +1592,7 @@ test(
         { plugin_id: 'matters', version: 16 },
         { plugin_id: 'matters', version: 17 },
         { plugin_id: 'usage', version: 1 },
+        { plugin_id: 'usage', version: 2 },
       ],
     );
 

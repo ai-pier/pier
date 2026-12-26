@@ -186,6 +186,7 @@ export class ChildReviews {
       const live = detail.session.activity;
       if (waitingOnActors(live)) return this.wait(d);
       if (live.state !== 'idle') return;
+      if (detail.queuedMessages?.length && detail.access.mode === 'reply') return;
     }
     const child = callback(d).child;
     const consumedInputs: string[] = [];
