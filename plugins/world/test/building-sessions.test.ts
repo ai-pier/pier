@@ -37,23 +37,23 @@ test('buildBuildingSessionsDetail returns all leads, pending approvals, active, 
   const attentionItems: AttentionItem[] = [];
 
   for (let i = 0; i < 20; i += 1) {
-    const id = `agy.src.codev-${i}`;
+    const id = `agy.src.alpha-${i}`;
     const isLead = i === 0 || i === 1;
     const isApproval = i >= 2 && i < 8; // 6 pending approvals
     const isWorking = i >= 8 && i < 12; // 4 running children
     sessions.push({
       id,
-      nativeId: `codev-${i}`,
+      nativeId: `alpha-${i}`,
       agent: i % 2 === 0 ? 'agy' : 'codex',
       agentLabel: i % 2 === 0 ? 'Agy CLI' : 'Codex',
       title: isLead
-        ? `CoDev 主控 #${i + 1}`
+        ? `Alpha 主控 #${i + 1}`
         : isApproval
           ? `待拍板任务 #${i}`
           : isWorking
             ? `运行中子会话 #${i}`
             : `空闲会话 #${i}`,
-      cwd: '/tmp/codev',
+      cwd: '/tmp/alpha',
       updatedAt: new Date(now - i * 60_000).toISOString(),
       activity: {
         state: isApproval ? 'waiting-approval' : isWorking ? 'running' : 'idle',
@@ -61,8 +61,8 @@ test('buildBuildingSessionsDetail returns all leads, pending approvals, active, 
       },
     });
     topology.set(id, {
-      groupId: 'matter-codev',
-      groupTitle: 'CoDev日常处理',
+      groupId: 'matter-alpha',
+      groupTitle: '核心发布主控组',
       role: isLead ? 'lead' : 'managed_child',
       isManagedChild: !isLead,
     });
@@ -79,7 +79,7 @@ test('buildBuildingSessionsDetail returns all leads, pending approvals, active, 
       });
     }
   }
-  // Unrelated matter session must NOT leak into matter-codev
+  // Unrelated matter session must NOT leak into matter-alpha
   sessions.push({
     id: 'agy.src.other-0',
     nativeId: 'other-0',
@@ -97,7 +97,7 @@ test('buildBuildingSessionsDetail returns all leads, pending approvals, active, 
   });
 
   const detail = buildBuildingSessionsDetail({
-    groupKey: 'group:matter-codev',
+    groupKey: 'group:matter-alpha',
     sessions,
     topology,
     attentionItems,
@@ -111,7 +111,7 @@ test('buildBuildingSessionsDetail returns all leads, pending approvals, active, 
   assert.equal(detail.counts.leads, 2);
   assert.equal(detail.counts.attention, 6);
   assert.equal(detail.counts.working, 4);
-  assert.ok(detail.workers.every((w) => w.sessionId.startsWith('agy.src.codev-')));
+  assert.ok(detail.workers.every((w) => w.sessionId.startsWith('agy.src.alpha-')));
   // Every pending approval carries its real attentionSummary
   const approvals = detail.workers.filter((w) => w.state === 'approval');
   assert.equal(approvals.length, 6);
