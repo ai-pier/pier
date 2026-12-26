@@ -40,6 +40,7 @@ export * from './succession.ts';
 export * from './topology.ts';
 export * from './capabilities.ts';
 export * from './activity-tool.ts';
+export * from './session-search.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;

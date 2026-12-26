@@ -16,7 +16,11 @@ import {
   shareModes,
 } from '@ai-pier/core';
 import type { HubPrincipal } from './hub-policy.ts';
-import { collaborationFilters, conversationLimits } from '@ai-pier/core/agent-view';
+import {
+  collaborationFilters,
+  conversationLimits,
+  sessionSearchScopes,
+} from '@ai-pier/core/agent-view';
 import { collaborativeCreationSchema, imagesSchema, settingsSchema } from './reply-schemas.ts';
 import {
   buildRoutingToolRequest,
@@ -83,6 +87,12 @@ export const agentToolInputs = {
       .optional()
       .describe('workspace_devices 返回的完整设备 ID。'),
     collaboration: z.enum(collaborationFilters).optional().describe('按是否接入 Pier MCP 筛选。'),
+    scope: z
+      .enum(sessionSearchScopes)
+      .optional()
+      .describe(
+        '检索范围：meta（默认，仅标题/路径/ID等元数据）、content（仅检索用户与助手对话正文）、all（合并元数据与对话正文并返回 contentMatches）。',
+      ),
     cursor: z
       .string()
       .max(512)
@@ -368,11 +378,12 @@ export function createAgentToolExecutor(
             request = { method: 'POST', url: '/api/workspace/sessions', payload: call.args };
             break;
           case 'sessions_find': {
-            const { query, agent, limit, deviceId, collaboration, cursor } = call.args;
+            const { query, agent, limit, deviceId, collaboration, scope, cursor } = call.args;
             const params = new URLSearchParams({ query, limit: String(limit) });
             if (agent) params.set('agent', agent);
             if (deviceId) params.set('deviceId', deviceId);
             if (collaboration) params.set('collaboration', collaboration);
+            if (scope) params.set('scope', scope);
             if (cursor) params.set('cursor', cursor);
             request = { method: 'GET', url: '/api/sessions/search?' + params };
             break;

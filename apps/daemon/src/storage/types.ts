@@ -24,6 +24,7 @@ import type { PluginStateStore } from './plugin-state-store.ts';
 import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { HubEventBus } from './event-bus.ts';
 import type { EventStorage } from './event-types.ts';
+import type { SessionSearchStorage } from './session-search-types.ts';
 import type { UplinkStorageAsync, UplinkStorageInput } from './uplink-types.ts';
 export type {
   StoredHubUplink,
@@ -388,6 +389,8 @@ export interface PierHubStorage {
   readonly journal: JournalStorage;
   readonly events: EventStorage;
   readonly eventBus: HubEventBus;
+  /** Optional full-text session content search index backed by this storage driver. */
+  readonly sessionSearch?: SessionSearchStorage;
   /** Controlled PostgreSQL context forwarded to plugins (undefined for default local SQLite). */
   readonly pluginDatabase?: PluginPostgresDatabaseContext;
   /** Initialize connections, run schema migrations, and load durable Hub identity/tokens. */

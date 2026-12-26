@@ -25,13 +25,14 @@ import { registerWebStatic } from './server/web-static.ts';
 import type { SessionList } from '@ai-pier/core';
 import { normalizePublicBasePath } from './config.ts';
 import { pluginServer } from './plugin-server.ts';
-import { formatPluginRemediationHint, type PluginLoadFailure } from './plugins.ts';
+import type { PluginLoadFailure } from './plugins.ts';
 import { createWorkspaceRestart } from './workspace-restart.ts';
 import { attachAutoUpdateToServer, registerAutoUpdateRoutes } from './auto-update-routes.ts';
 import { registerDeviceAutoUpdateRoutes } from './device-auto-update-routes.ts';
 import { annotateSession } from './session-annotations.ts';
 import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
 import { asEventStorage, asJournalStorage } from './storage/sqlite.ts';
+import { createServerSessionSearch } from './storage/session-search-backfill.ts';
 import { setSendFailureDiagnosticSink } from './storage/send-failure-diagnostics.ts';
 import { ProviderStore } from './provider-store.ts';
 import websocket from '@fastify/websocket';
@@ -82,7 +83,11 @@ import { SqliteRoutingPreferenceStore } from './routing/preference-store.ts';
 import { PostgresRoutingPreferenceStore } from './routing/preference-store-postgres.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
-import { readDefaultServerVersion, subscribeNativeDiagnostics } from './server/runtime-helpers.ts';
+import {
+  normalizeAndLogStartupFailures,
+  readDefaultServerVersion,
+  subscribeNativeDiagnostics,
+} from './server/runtime-helpers.ts';
 
 function createRuntime({
   quota: quotaInput,
@@ -92,6 +97,8 @@ function createRuntime({
   storage,
   events: eventsInput,
   eventBus: eventBusInput,
+  sessionSearch: sessionSearchInput,
+  searchBackfillDelayMs,
   providers,
   webRoot,
   logLevel,
@@ -152,44 +159,12 @@ function createRuntime({
   // Route sanitized bare-send-failure facts (name/errno/stack) into the same
   // structured daemon log as every other pier.* event.
   setSendFailureDiagnosticSink((facts) => app.log.warn(facts, 'pier.send.failure'));
-  const startupPluginFailures: PluginLoadFailure[] = pluginFailures.map((failure) => {
-    const target = failure.id ?? failure.module;
-    return {
-      ...failure,
-      hint: failure.hint ?? formatPluginRemediationHint(target),
-      stage: failure.stage ?? 'load',
-    };
-  });
+  const { startupPluginFailures, startupRuntimeFailures } = normalizeAndLogStartupFailures(
+    app.log,
+    pluginFailures,
+    runtimeFailures,
+  );
   const routePluginFailures: PluginLoadFailure[] = [];
-  for (const failure of startupPluginFailures) {
-    app.log.warn(
-      {
-        pluginId: failure.id ?? null,
-        module: failure.module,
-        stage: failure.stage,
-        error: failure.error,
-        hint: failure.hint,
-      },
-      'pier.plugin.load_failed',
-    );
-  }
-  const startupRuntimeFailures: RuntimeLoadFailure[] = runtimeFailures.map((failure) => ({
-    ...failure,
-    hint: failure.hint || formatRuntimeRemediationHint(failure.stage),
-  }));
-  for (const failure of startupRuntimeFailures) {
-    app.log.warn(
-      {
-        runtimeId: failure.id ?? null,
-        module: failure.module,
-        stage: failure.stage,
-        code: failure.code ?? null,
-        error: failure.error,
-        hint: failure.hint,
-      },
-      'pier.runtime.load_failed',
-    );
-  }
   const nativeDiagnostics = subscribeNativeDiagnostics(app.log);
   const ownsEvents = !eventsInput && !storage?.events;
   const events = asEventStorage(
@@ -235,6 +210,16 @@ function createRuntime({
   const directory = new SessionDirectory(events, service, shutdown.signal, (list) =>
     annotateCatalog(list),
   );
+  const sessionSearch = createServerSessionSearch({
+    stateDir: journal.directory,
+    override: sessionSearchInput,
+    hubSearch: storage?.sessionSearch,
+    service,
+    directory,
+    events,
+    initialDelayMs: searchBackfillDelayMs,
+    log: app.log,
+  });
   const localDeviceId = hub?.store.id ?? node?.deviceId ?? hostname();
   const localDeviceName = hub?.store.name ?? node?.deviceName ?? hostname();
   const quotaStore = quotaInput ? undefined : new QuotaStore(journal.directory);
@@ -446,6 +431,7 @@ function createRuntime({
     eventBus,
     shutdown,
     directory,
+    sessionSearch,
     sessionSummaryProjector,
     localDeviceId,
     localDeviceName,
@@ -530,6 +516,7 @@ export function buildServer(dependencies: ServerDependencies) {
     await onPluginsReady();
     await sessionQueue.start();
     await context.uplinkManager?.start();
+    context.sessionSearch.start();
   });
   app.addHook('onClose', async () => {
     context.sessionSummaryProjector.close();

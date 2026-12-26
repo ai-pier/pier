@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, type PointerEvent } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, type PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
   agentName,
@@ -514,3 +514,25 @@ function SessionRowImpl({
 }
 
 export const SessionRow = memo(SessionRowImpl);
+
+// Stable per-row options identity: catalog refetches preserve unchanged session references
+// via react-query structural sharing, so a memoized host row skips unchanged sessions.
+export const HostSessionRow = memo(function HostSessionRow({
+  session,
+  muted,
+  selected,
+  menuOpen,
+  context,
+}: {
+  session: Session;
+  muted?: boolean;
+  selected: boolean;
+  menuOpen: boolean;
+  context: RowContext;
+}) {
+  const options = useMemo<SidebarSessionRowOptions>(
+    () => ({ session, ...(muted ? { muted: true } : {}) }),
+    [session, muted],
+  );
+  return <SessionRow options={options} context={context} selected={selected} menuOpen={menuOpen} />;
+});

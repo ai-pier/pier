@@ -8,14 +8,18 @@ import {
   useState,
   type Ref,
 } from 'react';
-import type { Session } from '@ai-pier/core';
+import type { Session, SessionContentMatch } from '@ai-pier/core';
 import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
-import { focusInputIfDesktop } from '@ai-pier/react/shell';
+import { focusInputIfDesktop, HighlightedSnippet } from '@ai-pier/react/shell';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
 import { afterMobileTraversal, pushOverlay } from './mobile/useMobileNavStack.ts';
 import { usePlugins } from './plugin-host.ts';
+import {
+  useCommandPaletteContentSearch,
+  type CommandPaletteSearchClient,
+} from './useCommandPaletteContentSearch.ts';
 import { localizedText } from './useWorkspaceViewPartition.ts';
 
 /** Imperative open control so any navigation surface can launch the palette. */
@@ -96,12 +100,16 @@ export function usePaletteCommands(
 export function CommandPalette({
   ref,
   commands,
+  client,
+  onSelectContentMatch,
   onBeforeOpen,
   allowEmpty = false,
   placeholder,
 }: {
   ref?: Ref<CommandPaletteHandle>;
   commands: readonly PierRegisteredCommand[];
+  client?: CommandPaletteSearchClient;
+  onSelectContentMatch?(sessionId: string, messageId: string): void;
   /** Called before the palette opens, e.g. to dismiss competing popovers. */
   onBeforeOpen?(): void;
   /** Keep the dialog mounted with an empty result list (mobile search). */
@@ -137,6 +145,14 @@ export function CommandPalette({
         cmd.pluginId.toLowerCase().includes(q),
     );
   }, [commands, isOpen, paletteQuery]);
+
+  const contentSearch = useCommandPaletteContentSearch({
+    client,
+    isOpen,
+    query: paletteQuery,
+  });
+  const totalResults = filteredCommands.length + contentSearch.matches.length;
+  const activeIndex = totalResults > 0 ? Math.min(paletteIndex, totalResults - 1) : 0;
 
   const releaseOverlayIfNeeded = useCallback(() => {
     releaseOverlay.current?.();
@@ -176,6 +192,12 @@ export function CommandPalette({
     closePalette();
     setPaletteQuery('');
     afterMobileTraversal(() => void cmd.run());
+  };
+
+  const openContentMatch = (match: SessionContentMatch) => {
+    closePalette();
+    setPaletteQuery('');
+    afterMobileTraversal(() => onSelectContentMatch?.(match.sessionId, match.messageId));
   };
 
   useEffect(() => {
@@ -245,56 +267,128 @@ export function CommandPalette({
                 setPaletteIndex(0);
               }}
               onKeyDown={(e) => {
-                if (e.key === 'ArrowDown' && filteredCommands.length) {
+                if (e.key === 'ArrowDown' && totalResults) {
                   e.preventDefault();
-                  setPaletteIndex((prev) => (prev + 1) % filteredCommands.length);
-                } else if (e.key === 'ArrowUp' && filteredCommands.length) {
+                  setPaletteIndex((prev) => (prev + 1) % totalResults);
+                } else if (e.key === 'ArrowUp' && totalResults) {
                   e.preventDefault();
-                  setPaletteIndex(
-                    (prev) => (prev - 1 + filteredCommands.length) % filteredCommands.length,
-                  );
-                } else if (e.key === 'Enter' && filteredCommands.length) {
+                  setPaletteIndex((prev) => (prev - 1 + totalResults) % totalResults);
+                } else if (e.key === 'Enter' && totalResults) {
                   e.preventDefault();
-                  const picked =
-                    filteredCommands[Math.min(paletteIndex, filteredCommands.length - 1)];
-                  if (picked) runCommand(picked);
+                  if (activeIndex < filteredCommands.length) {
+                    const picked = filteredCommands[activeIndex];
+                    if (picked) runCommand(picked);
+                  } else {
+                    const pickedMatch =
+                      contentSearch.matches[activeIndex - filteredCommands.length];
+                    if (pickedMatch) openContentMatch(pickedMatch);
+                  }
                 }
               }}
             />
           </div>
           <div className="command-palette-list" role="listbox">
-            {filteredCommands.length === 0 ? (
+            {totalResults === 0 && !contentSearch.loading ? (
               <p className="command-palette-empty">
-                {isEn ? 'No matching commands' : '没有匹配的命令'}
+                {isEn ? 'No matching commands or messages' : '没有匹配的命令或聊天内容'}
               </p>
             ) : (
-              filteredCommands.map((cmd, idx) => (
-                <button
-                  key={cmd.key}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === paletteIndex}
-                  className={
-                    'command-palette-item' + (idx === paletteIndex ? ' is-highlighted' : '')
-                  }
-                  data-testid="plugin-command-item"
-                  data-command-id={cmd.id}
-                  data-plugin={cmd.pluginId}
-                  onMouseEnter={() => setPaletteIndex(idx)}
-                  onClick={() => runCommand(cmd)}
-                >
-                  <span className="command-palette-copy">
-                    <span className="command-palette-title">
-                      {cmd.group && <span className="command-palette-group">{cmd.group}</span>}
-                      <span>{cmd.title}</span>
+              <>
+                {filteredCommands.map((cmd, idx) => (
+                  <button
+                    key={cmd.key}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === activeIndex}
+                    className={
+                      'command-palette-item' + (idx === activeIndex ? ' is-highlighted' : '')
+                    }
+                    data-testid="plugin-command-item"
+                    data-command-id={cmd.id}
+                    data-plugin={cmd.pluginId}
+                    onMouseEnter={() => setPaletteIndex(idx)}
+                    onClick={() => runCommand(cmd)}
+                  >
+                    <span className="command-palette-copy">
+                      <span className="command-palette-title">
+                        {cmd.group && <span className="command-palette-group">{cmd.group}</span>}
+                        <span>{cmd.title}</span>
+                      </span>
+                      {cmd.subtitle && (
+                        <span className="command-palette-subtitle">{cmd.subtitle}</span>
+                      )}
                     </span>
-                    {cmd.subtitle && (
-                      <span className="command-palette-subtitle">{cmd.subtitle}</span>
+                    {cmd.shortcut && <kbd className="command-palette-kbd">{cmd.shortcut}</kbd>}
+                  </button>
+                ))}
+                {(contentSearch.matches.length > 0 ||
+                  contentSearch.loading ||
+                  contentSearch.indexStatus?.indexing) && (
+                  <div
+                    className="command-palette-section"
+                    data-testid="command-palette-content-matches"
+                  >
+                    <div className="command-palette-section-head">
+                      <span>{isEn ? 'Messages' : '聊天内容'}</span>
+                      {contentSearch.indexStatus?.indexing && (
+                        <span className="command-palette-section-note">
+                          {isEn
+                            ? `Indexing ${contentSearch.indexStatus.indexedSessions}/${contentSearch.indexStatus.totalSessions}…`
+                            : `正在索引 ${contentSearch.indexStatus.indexedSessions}/${contentSearch.indexStatus.totalSessions}…`}
+                        </span>
+                      )}
+                    </div>
+                    {contentSearch.loading && contentSearch.matches.length === 0 ? (
+                      <p className="command-palette-empty">
+                        {isEn ? 'Searching messages…' : '正在检索对话内容…'}
+                      </p>
+                    ) : (
+                      contentSearch.matches.map((match, offset) => {
+                        const idx = filteredCommands.length + offset;
+                        const roleLabel =
+                          match.role === 'user' ? (isEn ? 'You' : '输入') : isEn ? 'Reply' : '输出';
+                        return (
+                          <button
+                            key={`content:${match.sessionId}:${match.messageId}`}
+                            type="button"
+                            role="option"
+                            aria-selected={idx === activeIndex}
+                            className={
+                              'command-palette-item command-palette-content-item' +
+                              (idx === activeIndex ? ' is-highlighted' : '')
+                            }
+                            data-testid="command-palette-content-match"
+                            data-match-session-id={match.sessionId}
+                            data-match-message-id={match.messageId}
+                            onMouseEnter={() => setPaletteIndex(idx)}
+                            onClick={() => openContentMatch(match)}
+                          >
+                            <span className="command-palette-copy">
+                              <span className="command-palette-title">
+                                <span
+                                  className="command-palette-group command-palette-role"
+                                  data-role={match.role}
+                                >
+                                  {roleLabel}
+                                </span>
+                                <span className="command-palette-title-text">
+                                  {match.sessionTitle || (isEn ? 'Untitled session' : '未命名会话')}
+                                </span>
+                              </span>
+                              <span className="command-palette-snippet">
+                                <HighlightedSnippet
+                                  snippet={match.snippet}
+                                  matchRanges={match.matchRanges}
+                                />
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })
                     )}
-                  </span>
-                  {cmd.shortcut && <kbd className="command-palette-kbd">{cmd.shortcut}</kbd>}
-                </button>
-              ))
+                  </div>
+                )}
+              </>
             )}
           </div>
         </>

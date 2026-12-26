@@ -6,7 +6,11 @@ import type {
   PierEvent,
   SuggestedOriginSource,
 } from '@ai-pier/core';
-import type { CollaborationFilter, Conversation } from '@ai-pier/core/agent-view';
+import type {
+  CollaborationFilter,
+  Conversation,
+  SessionSearchScope,
+} from '@ai-pier/core/agent-view';
 
 export type ConversationRead =
   | { changed: true; revision: string; conversation: Conversation }
@@ -84,6 +88,7 @@ export interface WorkspaceSearchOptions {
   agent?: Agent;
   deviceId?: string;
   collaboration?: CollaborationFilter;
+  scope?: SessionSearchScope;
   limit?: number;
   cursor?: string;
   ifRevision?: string;

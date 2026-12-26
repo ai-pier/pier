@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { PierSessionSidebar, type PierSessionSidebarProps } from '@ai-pier/react/shell';
 import { usePaletteCommands } from './CommandPalette.tsx';
 import { useLocale } from './i18n.tsx';
+import { requestSessionMessageJump } from './message-jump-bus.ts';
 import { pierKeys } from './pier-cache.ts';
 import { problem } from './environment.ts';
 import { useWorkspaceViewPartition } from './useWorkspaceViewPartition.ts';
@@ -33,6 +34,13 @@ export function Sidebar({
       searchCommands={searchCommands ?? paletteCommands}
       onOpenCommandBar={onOpenCommandBar}
       handleSearchShortcut={handleSearchShortcut ?? false}
+      onSelectContentMatch={
+        props.onSelectContentMatch ??
+        ((sessionId, messageId) => {
+          requestSessionMessageJump(sessionId, messageId);
+          props.onSelectSession(sessionId);
+        })
+      }
       onRenameSession={async (id, title) => {
         try {
           await props.client.renameSession(id, title);

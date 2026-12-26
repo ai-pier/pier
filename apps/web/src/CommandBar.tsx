@@ -12,6 +12,7 @@ import {
 } from './CommandPalette.tsx';
 import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
+import { requestSessionMessageJump } from './message-jump-bus.ts';
 import { usePlugins } from './plugin-host.ts';
 import { isAttentionSession, isRunningSession, type ThemeMode } from './orchestration.ts';
 import { usePwaInstall, type PwaInstallTarget } from './pwa-install.ts';
@@ -52,6 +53,7 @@ export function CommandBar({
 }) {
   const { isEn, pick } = useLocale();
   const plugins = usePlugins();
+  const searchClient = plugins.api ?? api;
   const partition = useMemo(() => plugins.partition(sessions), [plugins, sessions]);
   const hasAttention = sessions.some(
     (s) => isAttentionSession(s, dismissals) || partition.attention.has(s.id),
@@ -194,8 +196,13 @@ export function CommandBar({
       <CommandPalette
         ref={palette.register}
         commands={paletteCommands}
+        client={searchClient}
+        onSelectContentMatch={(sessionId, messageId) => {
+          requestSessionMessageJump(sessionId, messageId);
+          onOpenSession(sessionId);
+        }}
         allowEmpty
-        placeholder={isEn ? 'Search sessions, views, commands…' : '搜索会话、视图或命令…'}
+        placeholder={isEn ? 'Search sessions, messages, commands…' : '搜索会话、聊天内容或命令…'}
         onBeforeOpen={() => more.setOpen(false)}
       />
 

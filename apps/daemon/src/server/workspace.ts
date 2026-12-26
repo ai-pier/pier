@@ -45,6 +45,7 @@ export function registerWorkspaceRoutes(
     eventBus,
     shutdown,
     directory,
+    sessionSearch,
     detailForRequest,
     shareGrants,
     principals,
@@ -226,6 +227,8 @@ export function registerWorkspaceRoutes(
         filterCatalog: (list) => filterCatalogForPrincipal(list, principal),
       };
     },
+    sessionSearch,
+    (req) => shareGrants.has(req),
   );
   api.post('/workspace/sessions', async (req) => {
     const parsed = workspaceSessionCreateHttpSchema.safeParse(req.body);

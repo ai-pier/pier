@@ -6,6 +6,7 @@
  * bundles stay lean even under multi-entry esbuild code-splitting.
  */
 export { PierSessionSidebar } from './sidebar/PierSessionSidebar.tsx';
+export { HighlightedSnippet } from './sidebar/SidebarContentMatches.tsx';
 export type {
   PierSessionSidebarClient,
   PierSessionSidebarProps,

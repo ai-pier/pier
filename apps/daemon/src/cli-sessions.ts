@@ -3,7 +3,11 @@ import { resolve } from 'node:path';
 import { text as readText } from 'node:stream/consumers';
 import { randomUUID } from 'node:crypto';
 import { InvalidArgumentError, Option } from 'commander';
-import { conversationLimits } from '@ai-pier/core/agent-view';
+import {
+  conversationLimits,
+  sessionSearchScopes,
+  type SessionSearchScope,
+} from '@ai-pier/core/agent-view';
 import {
   agentIdPattern,
   disallowedToolNamePattern,
@@ -74,12 +78,20 @@ export function registerSessionsCommands(cli: CliContext) {
   const { program, client, output } = cli;
   program
     .command('find [query]')
-    .description('从授权目录中按标题、项目或完整会话 ID 查找，默认列出最近 10 条')
+    .description(
+      '从授权目录中按标题、项目、会话 ID 或对话正文查找（有关键词时默认同时检索元数据与正文，默认列出最近 10 条）',
+    )
     .addOption(
       new Option('--agent <agent>', '限定原生来源').argParser((id) => {
         if (!agentIdPattern.test(id)) throw new InvalidArgumentError('无效的运行时 ID');
         return id;
       }),
+    )
+    .addOption(
+      new Option(
+        '--scope <scope>',
+        '检索范围：all（元数据与对话正文）、meta（仅元数据）、content（仅对话正文）',
+      ).choices([...sessionSearchScopes]),
     )
     .option('--cwd <dir>', '按工作目录过滤（精确匹配目录或其子目录）')
     .option('--limit <n>', '最多返回的匹配条数', countOption(conversationLimits.maxMatches))
@@ -92,6 +104,7 @@ export function registerSessionsCommands(cli: CliContext) {
         query: string | undefined,
         opts: {
           agent?: string;
+          scope?: SessionSearchScope;
           cwd?: string;
           limit?: number;
           workspace?: boolean;
@@ -103,9 +116,12 @@ export function registerSessionsCommands(cli: CliContext) {
         const cwdCandidates = opts.cwd ? buildCwdCandidates(opts.cwd) : undefined;
         const effectiveLimit = opts.limit ?? conversationLimits.defaultMatches;
         const fetchLimit = cwdCandidates ? conversationLimits.maxMatches : opts.limit;
+        const hasQuery = Boolean(query && query.trim());
+        const effectiveScope: SessionSearchScope = opts.scope ?? (hasQuery ? 'all' : 'meta');
         if (opts.workspace || opts.device || opts.cursor || opts.ifRevision) {
           const result = await client().findWorkspaceSessions(query, {
             ...(opts.agent !== undefined && { agent: opts.agent }),
+            ...(effectiveScope !== 'meta' && { scope: effectiveScope }),
             ...(fetchLimit !== undefined && { limit: fetchLimit }),
             ...(opts.device !== undefined && { deviceId: opts.device }),
             ...(opts.cursor !== undefined && { cursor: opts.cursor }),
@@ -114,9 +130,13 @@ export function registerSessionsCommands(cli: CliContext) {
           if (cwdCandidates && result.changed) {
             const filtered = result.sessions.filter((s) => matchesCwdFilter(s.cwd, cwdCandidates));
             const sliced = filtered.slice(0, effectiveLimit);
+            const filteredContent = result.contentMatches
+              ?.filter((m) => matchesCwdFilter(m.cwd, cwdCandidates))
+              .slice(0, effectiveLimit);
             output({
               ...result,
               sessions: sliced,
+              ...(filteredContent !== undefined && { contentMatches: filteredContent }),
               totalMatches: filtered.length,
               omittedMatches: Math.max(0, filtered.length - sliced.length),
             });
@@ -127,14 +147,19 @@ export function registerSessionsCommands(cli: CliContext) {
         }
         const result = await client().find(query, {
           ...(opts.agent !== undefined && { agent: opts.agent }),
+          ...(effectiveScope !== 'meta' && { scope: effectiveScope }),
           ...(fetchLimit !== undefined && { limit: fetchLimit }),
         });
         if (cwdCandidates) {
           const filtered = result.sessions.filter((s) => matchesCwdFilter(s.cwd, cwdCandidates));
           const sliced = filtered.slice(0, effectiveLimit);
+          const filteredContent = result.contentMatches
+            ?.filter((m) => matchesCwdFilter(m.cwd, cwdCandidates))
+            .slice(0, effectiveLimit);
           output({
             ...result,
             sessions: sliced,
+            ...(filteredContent !== undefined && { contentMatches: filteredContent }),
             totalMatches: filtered.length,
             omittedMatches: Math.max(0, filtered.length - sliced.length),
           });

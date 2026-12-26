@@ -16,6 +16,7 @@ export type PierSessionSidebarClient = Pick<PierClient, 'list' | 'renameSession'
       | 'dismissAttention'
       | 'restoreAttention'
       | 'setSessionArchived'
+      | 'find'
     >
   >;
 
@@ -43,6 +44,8 @@ export interface PierSessionSidebarProps {
   theme?: PierTheme;
   locale?: PierLocale;
   onSelectSession(sessionId: string): void;
+  /** Optional handler when clicking a full-text message search match to open and jump to the message. */
+  onSelectContentMatch?(sessionId: string, messageId: string): void;
   /** Optional pointer/touch hint to prewarm lazy thread bundles before click completes. */
   onPrewarmSession?(sessionId: string): void;
   onNewSession?: PierWebPluginHost['openNewSession'];

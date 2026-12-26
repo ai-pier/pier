@@ -8,6 +8,7 @@ import type { RuntimeBrokerControl } from '../runtime-broker-control.ts';
 import type { AutoUpdateApplyPlan, AutoUpdateScheduler } from '../auto-update-scheduler.ts';
 import type { HubEventBus } from '../storage/event-bus.ts';
 import type { EventStoreInput } from '../storage/event-types.ts';
+import type { SessionSearchStorage } from '../storage/session-search-types.ts';
 import type { JournalStoreInput, PierHubStorage } from '../storage/types.ts';
 import type { ProviderStore } from '../provider-store.ts';
 import type { DeviceHub } from '../device-hub.ts';
@@ -30,6 +31,10 @@ export interface ServerDependencies {
   events?: EventStoreInput;
   /** Optional explicit HubEventBus override (defaults to `storage.eventBus` or in-memory bus). */
   eventBus?: HubEventBus;
+  /** Optional explicit full-text session search store override (defaults to `storage.sessionSearch` or local SQLite). */
+  sessionSearch?: SessionSearchStorage;
+  /** Initial delay before starting background search backfill (`null` disables auto-timer, useful in tests). */
+  searchBackfillDelayMs?: number | null;
   providers?: ProviderStore;
   webRoot?: string;
   logLevel?: string;

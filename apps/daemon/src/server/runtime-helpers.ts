@@ -1,6 +1,8 @@
 import { channel } from 'node:diagnostics_channel';
 import { readFileSync } from 'node:fs';
 import type { FastifyBaseLogger } from 'fastify';
+import { formatPluginRemediationHint, type PluginLoadFailure } from '../plugins.ts';
+import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from '../runtime-load.ts';
 
 export function readDefaultServerVersion(fromUrl: string): string {
   for (const rel of ['../../../package.json', '../../../../package.json', '../package.json']) {
@@ -41,4 +43,52 @@ export function subscribeNativeDiagnostics(log: FastifyBaseLogger): Array<() => 
     disposers.push(() => src.unsubscribe(fn));
   }
   return disposers;
+}
+
+export function normalizeAndLogStartupFailures(
+  log: FastifyBaseLogger,
+  pluginFailures: readonly PluginLoadFailure[],
+  runtimeFailures: readonly RuntimeLoadFailure[],
+): {
+  startupPluginFailures: PluginLoadFailure[];
+  startupRuntimeFailures: RuntimeLoadFailure[];
+} {
+  const startupPluginFailures: PluginLoadFailure[] = pluginFailures.map((failure) => {
+    const target = failure.id ?? failure.module;
+    return {
+      ...failure,
+      hint: failure.hint ?? formatPluginRemediationHint(target),
+      stage: failure.stage ?? 'load',
+    };
+  });
+  for (const failure of startupPluginFailures) {
+    log.warn(
+      {
+        pluginId: failure.id ?? null,
+        module: failure.module,
+        stage: failure.stage,
+        error: failure.error,
+        hint: failure.hint,
+      },
+      'pier.plugin.load_failed',
+    );
+  }
+  const startupRuntimeFailures: RuntimeLoadFailure[] = runtimeFailures.map((failure) => ({
+    ...failure,
+    hint: failure.hint || formatRuntimeRemediationHint(failure.stage),
+  }));
+  for (const failure of startupRuntimeFailures) {
+    log.warn(
+      {
+        runtimeId: failure.id ?? null,
+        module: failure.module,
+        stage: failure.stage,
+        code: failure.code ?? null,
+        error: failure.error,
+        hint: failure.hint,
+      },
+      'pier.runtime.load_failed',
+    );
+  }
+  return { startupPluginFailures, startupRuntimeFailures };
 }

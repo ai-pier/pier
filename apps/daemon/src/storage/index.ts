@@ -48,6 +48,31 @@ export {
 } from './plugin-state-store.ts';
 export { SqlitePluginStateStore } from './sqlite-plugin-state.ts';
 export { PostgresPluginStateStore } from './postgres-plugin-state.ts';
+export {
+  buildSnippetAndRanges,
+  escapeFts5Phrase,
+  escapeSqlLike,
+  extractSearchableMessages,
+  parseSearchTerms,
+  safeClipUtf16,
+  type ParsedSearchTerms,
+  type SearchableMessageRow,
+} from './session-search-text.ts';
+export {
+  selectBalancedSearchHits,
+  type SessionSearchHit,
+  type SessionSearchQueryOptions,
+  type SessionSearchQueryResult,
+  type SessionSearchStorage,
+} from './session-search-types.ts';
+export { SqliteSessionSearchIndex } from './session-search-index.ts';
+export { PostgresSessionSearchStorage } from './session-search-postgres.ts';
+export {
+  createSessionSearchCoordinator,
+  type SessionSearchBackfillStats,
+  type SessionSearchCoordinator,
+  type SessionSearchCoordinatorOptions,
+} from './session-search-backfill.ts';
 export { createHubStorage, parsePostgresSslEnv, type CreateHubStorageInput } from './factory.ts';
 export {
   POSTGRES_EVENT_MIGRATION_V2,

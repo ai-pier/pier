@@ -1,7 +1,9 @@
 import type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
 import { openPierEventStream } from './sse-stream.ts';
 import type {
+  CollaborationFilter,
   SessionMatches,
+  SessionSearchScope,
   WorkspaceDeviceInventory,
   WorkspaceDiscovery,
   WorkspaceSessionMatches,
@@ -428,9 +430,22 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
       { signal: options.signal },
     );
   }
-  find(query = '', options: { agent?: Agent; limit?: number; signal?: AbortSignal } = {}) {
+  find(
+    query = '',
+    options: {
+      agent?: Agent;
+      deviceId?: string;
+      collaboration?: CollaborationFilter;
+      scope?: SessionSearchScope;
+      limit?: number;
+      signal?: AbortSignal;
+    } = {},
+  ) {
     const params = new URLSearchParams({ query });
     if (options.agent !== undefined) params.set('agent', options.agent);
+    if (options.deviceId !== undefined) params.set('deviceId', options.deviceId);
+    if (options.collaboration !== undefined) params.set('collaboration', options.collaboration);
+    if (options.scope !== undefined) params.set('scope', options.scope);
     if (options.limit !== undefined) params.set('limit', String(options.limit));
     return this.request<SessionMatches>('/api/sessions/search?' + params, {
       signal: options.signal,

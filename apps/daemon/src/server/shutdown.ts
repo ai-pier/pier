@@ -18,6 +18,7 @@ export function registerServerShutdown(context: ServerContext): void {
     onPreClose,
     events,
     ownsEvents,
+    sessionSearch,
     eventBus,
     ownsEventBus,
     storage,
@@ -227,6 +228,15 @@ export function registerServerShutdown(context: ServerContext): void {
       for (const unsubscribe of nativeDiagnostics) unsubscribe();
     },
     80,
+  );
+
+  shutdownPhases.register(
+    'afterTransport',
+    'session-search',
+    async () => {
+      await sessionSearch.close();
+    },
+    85,
   );
 
   shutdownPhases.register(

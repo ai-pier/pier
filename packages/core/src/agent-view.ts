@@ -1,6 +1,7 @@
 import {
   agentName,
   parsePromptEnvelopes,
+  sessionSearchScopes,
   type ParsedSessionMention,
   type PeerMessageMeta,
   type Agent,
@@ -8,9 +9,20 @@ import {
   type Message,
   type Presentation,
   type Session,
+  type SessionContentIndexStatus,
+  type SessionContentMatch,
+  type SessionContentMatchRange,
   type SessionList,
+  type SessionSearchScope,
   type StepStatus,
 } from './index.ts';
+export {
+  sessionSearchScopes,
+  type SessionContentIndexStatus,
+  type SessionContentMatch,
+  type SessionContentMatchRange,
+  type SessionSearchScope,
+};
 import { clipSummaryText, summaryExchange } from './exchange-summary.ts';
 import { selectLatestPlan, visibleAnswer } from './timeline.ts';
 
@@ -35,6 +47,8 @@ function bounded(value: number | undefined, defaultValue: number, maximum: numbe
 export interface SessionMatches extends SessionList {
   totalMatches: number;
   omittedMatches: number;
+  contentMatches?: SessionContentMatch[];
+  contentIndex?: SessionContentIndexStatus;
 }
 export const collaborationFilters = ['enabled', 'none'] as const;
 export type CollaborationFilter = (typeof collaborationFilters)[number];

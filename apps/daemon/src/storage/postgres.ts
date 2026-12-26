@@ -19,6 +19,7 @@ import {
 } from './postgres-events-schema.ts';
 import { PostgresEventStorage } from './postgres-events.ts';
 import { PostgresJournalStorage } from './postgres-journal.ts';
+import { PostgresSessionSearchStorage } from './session-search-postgres.ts';
 import {
   POSTGRES_MIGRATIONS,
   postgresTables,
@@ -350,82 +351,41 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
   let journalImpl: PostgresJournalStorage | undefined;
   let eventsImpl: PostgresEventStorage | undefined;
   let eventBusImpl: HubEventBus | undefined;
+  let sessionSearchImpl: PostgresSessionSearchStorage | undefined;
   let ownsEventBus = false;
   let initPromise: Promise<void> | undefined;
   let closed = false;
 
-  const requireRunner = (): PgRunner => {
-    if (!runner) {
+  const requireReady = <T>(value: T | undefined): T => {
+    if (!value) {
       throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
     }
-    return runner;
+    return value;
   };
-  const requireDevices = (): PostgresDevicesStorage => {
-    if (!devicesImpl) {
-      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
-    }
-    return devicesImpl;
-  };
-  const requireJournal = (): PostgresJournalStorage => {
-    if (!journalImpl) {
-      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
-    }
-    return journalImpl;
-  };
-  const requireEvents = (): PostgresEventStorage => {
-    if (!eventsImpl) {
-      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
-    }
-    return eventsImpl;
-  };
-  const requireEventBus = (): HubEventBus => {
-    if (!eventBusImpl) {
-      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
-    }
-    return eventBusImpl;
-  };
+  const lazyProxy = <T extends object>(getter: () => T | undefined): T =>
+    new Proxy({} as T, {
+      get(_target, prop) {
+        const target = requireReady(getter());
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
 
   // Stable proxy delegates so `storage.*` references remain valid before/after init.
-  const devicesProxy = new Proxy({} as PostgresDevicesStorage, {
-    get(_target, prop) {
-      const target = requireDevices();
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-
-  const journalProxy = new Proxy({} as PostgresJournalStorage, {
-    get(_target, prop) {
-      const target = requireJournal();
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-
-  const eventsProxy = new Proxy({} as PostgresEventStorage, {
-    get(_target, prop) {
-      const target = requireEvents();
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-
-  const eventBusProxy = new Proxy({} as HubEventBus, {
-    get(_target, prop) {
-      const target = requireEventBus();
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
+  const devicesProxy = lazyProxy(() => devicesImpl);
+  const journalProxy = lazyProxy(() => journalImpl);
+  const eventsProxy = lazyProxy(() => eventsImpl);
+  const eventBusProxy = lazyProxy(() => eventBusImpl);
+  const sessionSearchProxy = lazyProxy(() => sessionSearchImpl);
 
   const pluginDatabase: PluginPostgresDatabaseContext = {
     driver: 'postgres',
     schema,
     query(sql, params) {
-      return requireRunner().query(sql, params);
+      return requireReady(runner).query(sql, params);
     },
     transaction(fn) {
-      return requireRunner().transaction(fn);
+      return requireReady(runner).transaction(fn);
     },
     ping() {
       if (closed || !runner) return Promise.resolve(false);
@@ -439,6 +399,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
     journal: journalProxy,
     events: eventsProxy,
     eventBus: eventBusProxy,
+    sessionSearch: sessionSearchProxy,
     pluginDatabase,
     async init() {
       if (closed) {
@@ -518,6 +479,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
                 : {}),
             });
             const events = new PostgresEventStorage(createdRunner, eventTables);
+            const sessionSearch = new PostgresSessionSearchStorage(createdRunner, tables);
             await devices.init();
             await journal.init();
             await events.init();
@@ -543,6 +505,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
             devicesImpl = devices;
             journalImpl = journal;
             eventsImpl = events;
+            sessionSearchImpl = sessionSearch;
             eventBusImpl = createdBus;
             ownsEventBus = createdOwnsBus;
           } catch (error) {
@@ -585,6 +548,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
         }
       } finally {
         try {
+          await sessionSearchImpl?.close();
           await eventsImpl?.close();
           await journalImpl?.close();
           await devicesImpl?.close();

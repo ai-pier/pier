@@ -410,6 +410,64 @@
   color: var(--ink-muted);
 }
 
+.command-palette-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.command-palette-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.command-palette-section-note {
+  font-weight: 400;
+  color: var(--ink-faint);
+}
+
+.command-palette-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-palette-role[data-role='user'] {
+  color: var(--link-color);
+  border-color: color-mix(in srgb, var(--link-color) 28%, transparent);
+  background: color-mix(in srgb, var(--link-color) 10%, transparent);
+}
+
+.command-palette-snippet {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.command-palette-snippet .pier-search-mark {
+  background: var(--tone-attention-bg);
+  color: var(--ink-primary);
+  box-shadow: inset 0 0 0 1px var(--tone-attention-border);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+
 .workspace-page h1 {
   margin: 0 0 26px;
   font-size: 24px;

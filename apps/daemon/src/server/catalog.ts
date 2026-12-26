@@ -30,6 +30,7 @@ export function registerCatalogRoutes(
     journal,
     events,
     directory,
+    sessionSearch,
     observer,
     quotaExhaustions,
     detailForRequest,
@@ -181,10 +182,13 @@ export function registerCatalogRoutes(
         recentTurns: req.query.turns ? Number(req.query.turns) : undefined,
         toolBodies: req.query.toolBodies,
       };
-      const detail = await detailForRequest(
-        req,
-        await events.read(req.params.id, () => service.read(req.params.id, options)),
+      const rawDetail = await events.read(req.params.id, () =>
+        service.read(req.params.id, options),
       );
+      if (!shareGrants.has(req)) {
+        sessionSearch.observeDetail(rawDetail);
+      }
+      const detail = await detailForRequest(req, rawDetail);
       quotaExhaustions.observeDetail(detail);
       req.log.debug(
         {

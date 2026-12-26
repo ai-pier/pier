@@ -4,6 +4,8 @@ import { EventStore } from '../event-store.ts';
 import { SendJournal } from '../journal.ts';
 import { createMemoryHubEventBus } from './event-bus.ts';
 import type { EventStorage, EventStoreInput } from './event-types.ts';
+import { SqliteSessionSearchIndex } from './session-search-index.ts';
+import type { SessionSearchStorage } from './session-search-types.ts';
 import { wrapSqliteUplinks } from './sqlite-uplinks.ts';
 import type {
   DevicesStorage,
@@ -493,54 +495,29 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
   let rawDevices: DevicesStore | undefined;
   let rawJournal: SendJournal | undefined;
   let rawEvents: EventStore | undefined;
+  let rawSessionSearch: SqliteSessionSearchIndex | undefined;
   let devicesAdapter: DevicesStorage | undefined;
   let journalAdapter: JournalStorage | undefined;
   let eventsAdapter: EventStorage | undefined;
   const eventBus = createMemoryHubEventBus();
   let closed = false;
 
-  const requireDevices = (): DevicesStorage => {
-    if (!devicesAdapter) {
-      throw new Error('SqliteHubStorage has not been initialized; call await storage.init()');
-    }
-    return devicesAdapter;
-  };
-  const requireJournal = (): JournalStorage => {
-    if (!journalAdapter) {
-      throw new Error('SqliteHubStorage has not been initialized; call await storage.init()');
-    }
-    return journalAdapter;
-  };
-  const requireEvents = (): EventStorage => {
-    if (!eventsAdapter) {
-      throw new Error('SqliteHubStorage has not been initialized; call await storage.init()');
-    }
-    return eventsAdapter;
-  };
+  const lazyProxy = <T extends object>(getter: () => T | undefined): T =>
+    new Proxy({} as T, {
+      get(_target, prop) {
+        const target = getter();
+        if (!target) {
+          throw new Error('SqliteHubStorage has not been initialized; call await storage.init()');
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
 
-  const devicesProxy = new Proxy({} as DevicesStorage, {
-    get(_target, prop) {
-      const target = requireDevices();
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-
-  const journalProxy = new Proxy({} as JournalStorage, {
-    get(_target, prop) {
-      const target = requireJournal();
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-
-  const eventsProxy = new Proxy({} as EventStorage, {
-    get(_target, prop) {
-      const target = requireEvents();
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
+  const devicesProxy = lazyProxy(() => devicesAdapter);
+  const journalProxy = lazyProxy(() => journalAdapter);
+  const eventsProxy = lazyProxy(() => eventsAdapter);
+  const sessionSearchProxy = lazyProxy<SessionSearchStorage>(() => rawSessionSearch);
 
   return {
     driver: 'sqlite',
@@ -548,6 +525,7 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
     journal: journalProxy,
     events: eventsProxy,
     eventBus,
+    sessionSearch: sessionSearchProxy,
     async init() {
       if (closed) {
         throw new Error('Cannot initialize SqliteHubStorage after close()');
@@ -556,17 +534,21 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
       mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
       const journal = new SendJournal(options.stateDir);
       let devices: DevicesStore | undefined;
+      let events: EventStore | undefined;
       try {
         devices = new DevicesStore(options.stateDir, options.name);
-        const events = new EventStore(options.stateDir);
+        events = new EventStore(options.stateDir);
+        const sessionSearch = new SqliteSessionSearchIndex(options.stateDir);
         await eventBus.init();
         rawJournal = journal;
         rawDevices = devices;
         rawEvents = events;
+        rawSessionSearch = sessionSearch;
         journalAdapter = asJournalStorage(journal);
         devicesAdapter = asDevicesStorage(devices);
         eventsAdapter = asEventStorage(events);
       } catch (error) {
+        events?.close();
         devices?.close();
         journal.close();
         throw error;
@@ -583,12 +565,16 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
         await eventBus.close();
       } finally {
         try {
-          rawEvents?.close();
+          await rawSessionSearch?.close();
         } finally {
           try {
-            rawJournal?.close();
+            rawEvents?.close();
           } finally {
-            rawDevices?.close();
+            try {
+              rawJournal?.close();
+            } finally {
+              rawDevices?.close();
+            }
           }
         }
       }

@@ -36,6 +36,8 @@ export interface PostgresTableNames {
   readonly sessionMessageQueue: string;
   readonly sessionReadCursors: string;
   readonly pluginStateKv: string;
+  readonly sessionSearchSessions: string;
+  readonly sessionSearchMessages: string;
 }
 
 /**
@@ -96,6 +98,8 @@ export function postgresTables(rawSchema?: string): PostgresTableNames {
     sessionMessageQueue: qualifiedTable(schema, 'pier_session_message_queue'),
     sessionReadCursors: qualifiedTable(schema, 'pier_session_read_cursors'),
     pluginStateKv: qualifiedTable(schema, 'pier_plugin_state_kv'),
+    sessionSearchSessions: qualifiedTable(schema, 'pier_session_search_sessions'),
+    sessionSearchMessages: qualifiedTable(schema, 'pier_session_search_messages'),
   };
 }
 
@@ -379,6 +383,31 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
         )`,
         `CREATE INDEX IF NOT EXISTS pier_plugin_state_kv_principal_updated_idx
           ON ${t.pluginStateKv}(principal_id, updated_at)`,
+      ];
+    },
+  },
+  {
+    version: 16,
+    name: '016_session_search_index',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `CREATE TABLE IF NOT EXISTS ${t.sessionSearchSessions} (
+          session_id TEXT PRIMARY KEY,
+          session_updated_at TEXT NOT NULL,
+          message_count INTEGER NOT NULL,
+          indexed_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.sessionSearchMessages} (
+          session_id TEXT NOT NULL,
+          message_id TEXT NOT NULL,
+          role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+          created_at TEXT NOT NULL,
+          content TEXT NOT NULL,
+          PRIMARY KEY (session_id, message_id)
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_session_search_messages_session_created_idx
+          ON ${t.sessionSearchMessages}(session_id, created_at DESC)`,
       ];
     },
   },

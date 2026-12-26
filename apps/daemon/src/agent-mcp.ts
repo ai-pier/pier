@@ -214,7 +214,7 @@ export async function serveAgentMcp(
     {
       title: '查找会话',
       description:
-        '检索工作区各设备已发布的原生会话目录。deviceId 取自 workspace_devices。支持按 Agent、标题、项目路径和会话 ID 检索，空查询列出最近的会话。继续分页沿用原条件和 nextCursor。缓存了同一页结果时可传 ifRevision。用 sessions[].id 读取或续聊，条目未带 device 时来源为汇总中心。',
+        '检索工作区各设备已发布的原生会话目录与对话正文。deviceId 取自 workspace_devices。默认（scope="meta"）按 Agent、标题、项目路径和会话 ID 检索，空查询列出最近的会话；传 scope="all" 或 scope="content" 可全文检索会话中的用户与助手对话正文消息并返回 contentMatches 片段。继续分页沿用原条件和 nextCursor。缓存了同一页结果时可传 ifRevision。用 sessions[].id 读取或续聊，条目未带 device 时来源为汇总中心。',
       inputSchema: agentToolInputs.sessions_find,
       annotations: readOnly,
     },

@@ -52,6 +52,7 @@ const transcriptRenderers: MessageRenderers = {
 type Prompts = ReturnType<typeof userPrompts>;
 interface Jump {
   messageId: string;
+  nonce?: number;
 }
 
 export interface InitialSubmissionPreview {
@@ -123,6 +124,19 @@ export function Transcript({
   const prevFirstMessageId = useRef<string | undefined>(messages[0]?.id);
   const prevMessageCount = useRef(messages.length);
   const handledJump = useRef<Jump>(undefined);
+  const highlightedElRef = useRef<HTMLElement | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const clearJumpHighlight = useCallback(() => {
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = undefined;
+    }
+    if (highlightedElRef.current) {
+      delete highlightedElRef.current.dataset.searchJumpHighlight;
+      highlightedElRef.current = null;
+    }
+  }, []);
 
   useLayoutEffect(() => {
     const controller = guard.current!;
@@ -131,8 +145,12 @@ export function Transcript({
     prevFirstMessageId.current = messages[0]?.id;
     prevMessageCount.current = messages.length;
     handledJump.current = undefined;
-    return () => controller.dispose();
-  }, [session.id]);
+    clearJumpHighlight();
+    return () => {
+      clearJumpHighlight();
+      controller.dispose();
+    };
+  }, [session.id, clearJumpHighlight]);
 
   const updateViewportIndicators = useCallback((nextScrollable: boolean) => {
     setScrollable((prev) => (prev === nextScrollable ? prev : nextScrollable));
@@ -193,20 +211,40 @@ export function Transcript({
     if (!jump || jump === handledJump.current) return;
     const index = messages.findIndex((m) => m.id === jump.messageId);
     if (index < 0) return;
+    const exchangeStart = exchangeStartAt(messages, index);
     if (index < start) {
-      setFirstId(messages[exchangeStartAt(messages, index)].id);
+      setFirstId(messages[exchangeStart].id);
       return;
     }
-    const target = viewport.current?.querySelector<HTMLElement>(
-      `[data-message-id="${CSS.escape(jump.messageId)}"]`,
-    );
+    const fallbackId = messages[exchangeStart]?.id;
+    const target =
+      viewport.current?.querySelector<HTMLElement>(
+        `[data-message-id="${CSS.escape(jump.messageId)}"]`,
+      ) ??
+      (fallbackId && fallbackId !== jump.messageId
+        ? viewport.current?.querySelector<HTMLElement>(
+            `[data-message-id="${CSS.escape(fallbackId)}"]`,
+          )
+        : null);
     if (target && viewport.current) {
       handledJump.current = jump;
-      target.scrollIntoView({ block: 'start' });
+      target.scrollIntoView({ block: 'center' });
       guard.current!.markProgrammaticJump(viewport.current);
       setShowLatest(!guard.current!.isFollowing() && !nearTranscriptEnd(viewport.current));
+      clearJumpHighlight();
+      // Force reflow when re-highlighting the same message so CSS animation replays cleanly.
+      void target.offsetWidth;
+      target.dataset.searchJumpHighlight = 'true';
+      highlightedElRef.current = target;
+      highlightTimerRef.current = setTimeout(() => {
+        if (highlightedElRef.current === target) {
+          delete target.dataset.searchJumpHighlight;
+          highlightedElRef.current = null;
+        }
+        highlightTimerRef.current = undefined;
+      }, 2400);
     }
-  }, [jump, start, messages]);
+  }, [jump, start, messages, clearJumpHighlight]);
 
   const triggerEarlier = useCallback(
     (manual: boolean) => {

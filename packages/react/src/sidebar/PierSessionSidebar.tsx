@@ -1,4 +1,4 @@
-import { memo, useState, useMemo, useCallback, useRef, useEffect } from 'react';
+import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
   isSessionAttentionDismissed,
@@ -6,16 +6,16 @@ import {
   normalizeSourceIssueSeverity,
   type Session,
 } from '@ai-pier/core';
-import type { SidebarSessionRowOptions } from '@ai-pier/core/plugin';
 import { PierPluginSlot, usePluginRuntime } from '../PierPluginHost.tsx';
 import { Icon } from './Icon.tsx';
 import { SidebarTools } from './SidebarTools.tsx';
 import { SidebarCommandMatches } from './SidebarCommandMatches.tsx';
+import { SidebarContentMatches } from './SidebarContentMatches.tsx';
 import { SidebarLoadMoreButton } from './SidebarLoadMoreButton.tsx';
 import { SidebarEmptyState } from './SidebarSkeleton.tsx';
 import { SidebarSourceNotice } from './SidebarSourceNotice.tsx';
 import {
-  SessionRow,
+  HostSessionRow,
   type RowContext,
   type RowMenuApi,
   type SessionRowProps,
@@ -24,57 +24,20 @@ import { SidebarTree, type SidebarTreeContext } from './SidebarTree.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { useSidebarData } from './useSidebarData.ts';
 import { useSidebarModel } from './useSidebarModel.ts';
+import {
+  readStandaloneCollapsed,
+  useSidebarContentSearch,
+  writeStandaloneCollapsed,
+} from './useSidebarContentSearch.ts';
 import { useSidebarResize } from './useSidebarResize.ts';
 import { usePinnedSessions } from './usePinnedSessions.ts';
 import { useRowMenu } from './RowMenu.tsx';
 import type { CSSProperties } from 'react';
 import type { PierSessionSidebarProps } from './types.ts';
 
-const STANDALONE_COLLAPSED_KEY = 'ai-pier.sidebar.standalone-collapsed.v1';
-
-function readStandaloneCollapsed(): boolean {
-  try {
-    return window.localStorage.getItem(STANDALONE_COLLAPSED_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function writeStandaloneCollapsed(collapsed: boolean) {
-  try {
-    if (collapsed) window.localStorage.setItem(STANDALONE_COLLAPSED_KEY, '1');
-    else window.localStorage.removeItem(STANDALONE_COLLAPSED_KEY);
-  } catch {
-    /* Ignore restricted storage environments. */
-  }
-}
-
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 const ROW_PAGE_SIZE = 100;
-
-// Stable per-row options identity: the catalog refetch preserves unchanged
-// session references via react-query structural sharing, so a memoized host
-// row only re-renders when its own session, muted, selection, or menu state changes.
-const HostSessionRow = memo(function HostSessionRow({
-  session,
-  muted,
-  selected,
-  menuOpen,
-  context,
-}: {
-  session: Session;
-  muted?: boolean;
-  selected: boolean;
-  menuOpen: boolean;
-  context: RowContext;
-}) {
-  const options = useMemo<SidebarSessionRowOptions>(
-    () => ({ session, ...(muted ? { muted: true } : {}) }),
-    [session, muted],
-  );
-  return <SessionRow options={options} context={context} selected={selected} menuOpen={menuOpen} />;
-});
 
 export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const {
@@ -127,6 +90,8 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const model = useSidebarModel(props, data, host, pinnedIds);
   const {
     triage,
+    activeAgent,
+    activeDevice,
     deferredSearch,
     setSearch,
     clearFilters,
@@ -145,6 +110,12 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     dismissedCount,
     dismissibleInAttention,
   } = model;
+  const contentSearch = useSidebarContentSearch({
+    client: props.client,
+    query: deferredSearch,
+    agent: activeAgent,
+    device: activeDevice,
+  });
   const [renameId, setRenameId] = useState<string>();
   const target = renameId ? sessions.find((s) => s.id === renameId) : undefined;
   const menu = useRowMenu(isEn, theme);
@@ -470,6 +441,22 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
           />
         )}
 
+        {hasSearchQuery && (
+          <SidebarContentMatches
+            matches={contentSearch.matches}
+            loading={contentSearch.loading}
+            indexStatus={contentSearch.indexStatus}
+            locale={locale}
+            onSelectMatch={(match) => {
+              if (props.onSelectContentMatch) {
+                props.onSelectContentMatch(match.sessionId, match.messageId);
+              } else {
+                handleSelectSession(match.sessionId);
+              }
+            }}
+          />
+        )}
+
         {hasSidebarBannerSlot && host && (
           <PierPluginSlot name="sidebar.banner" host={host} context={bannerContext} />
         )}
@@ -485,6 +472,8 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
 
         {!filtered.length &&
           matchedCommands.length === 0 &&
+          !contentSearch.loading &&
+          contentSearch.matches.length === 0 &&
           (!partitioned || (hasActiveFilter && !partition.suppressEmptyState)) && (
             <SidebarEmptyState
               locale={locale}

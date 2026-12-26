@@ -14,12 +14,17 @@ import {
   conversationLimits,
   selectConversation,
   selectSessionPage,
+  sessionSearchScopes,
   type CollaborationFilter,
+  type SessionContentIndexStatus,
+  type SessionContentMatch,
   type SessionMatchPosition,
+  type SessionSearchScope,
   type WorkspaceDeviceSummary,
 } from '@ai-pier/core/agent-view';
 import type { PierService } from '@ai-pier/core/service';
 import type { EventStoreInput } from './storage/event-types.ts';
+import type { SessionSearchCoordinator } from './storage/session-search-backfill.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import type { MaybePromise } from './storage/types.ts';
@@ -90,6 +95,33 @@ export interface AgentReadScope {
   filterCatalog: (list: SessionList) => MaybePromise<SessionList>;
 }
 
+function filterVisibleSessionsForSearch(
+  list: SessionList,
+  centerId: string,
+  filters: {
+    agent?: Agent;
+    deviceId?: string;
+    collaboration?: CollaborationFilter;
+  },
+): Map<string, Session> {
+  const visible = new Map<string, Session>();
+  for (const session of list.sessions) {
+    if (filters.agent && session.agent !== filters.agent) continue;
+    if (filters.deviceId && (session.device?.id ?? centerId) !== filters.deviceId) continue;
+    if (filters.collaboration && Boolean(session.pierMcp) !== (filters.collaboration === 'enabled'))
+      continue;
+    visible.set(session.id, session);
+  }
+  return visible;
+}
+
+function sortUpdatedDesc(a: Session, b: Session): number {
+  const ta = Date.parse(a.updatedAt);
+  const tb = Date.parse(b.updatedAt);
+  const diff = (Number.isNaN(tb) ? -Infinity : tb) - (Number.isNaN(ta) ? -Infinity : ta);
+  return diff || a.id.localeCompare(b.id, 'en');
+}
+
 export function agentReadRoutes(
   api: FastifyInstance,
   service: PierService,
@@ -100,6 +132,8 @@ export function agentReadRoutes(
   isPairedNode: () => MaybePromise<boolean>,
   sanitizeDetail?: (req: FastifyRequest, detail: Detail) => MaybePromise<Detail>,
   scopeForRequest?: (req: FastifyRequest) => AgentReadScope | undefined,
+  sessionSearch?: SessionSearchCoordinator,
+  isShareRequest?: (req: FastifyRequest) => boolean,
 ) {
   const events = asEventStorage(eventsInput);
   api.get('/workspace/devices', async (req, reply) => {
@@ -140,6 +174,7 @@ export function agentReadRoutes(
       agent?: Agent;
       deviceId?: string;
       collaboration?: CollaborationFilter;
+      scope?: SessionSearchScope;
       limit?: string;
       cursor?: string;
     };
@@ -155,6 +190,7 @@ export function agentReadRoutes(
             agent: { type: 'string', pattern: agentIdPattern.source },
             deviceId: { type: 'string', minLength: 1, maxLength: 128 },
             collaboration: { type: 'string', enum: [...collaborationFilters] },
+            scope: { type: 'string', enum: [...sessionSearchScopes] },
             limit: { type: 'string', maxLength: 3 },
             cursor: { type: 'string', maxLength: 512, pattern: '^[A-Za-z0-9_-]+$' },
           },
@@ -162,7 +198,17 @@ export function agentReadRoutes(
       },
     },
     async (req, reply) => {
-      const { query = '', agent, deviceId, collaboration, cursor } = req.query;
+      if (isShareRequest?.(req)) {
+        throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
+      }
+      const {
+        query = '',
+        agent,
+        deviceId,
+        collaboration,
+        scope: searchScope = 'meta',
+        cursor,
+      } = req.query;
       const limit = count(
         req.query.limit,
         conversationLimits.defaultMatches,
@@ -177,12 +223,88 @@ export function agentReadRoutes(
           agent,
           deviceId,
           ...(collaboration ? [collaboration] : []),
+          ...(searchScope !== 'meta' ? [searchScope] : []),
         ]),
       );
       const after = cursor && decodeCursor(cursor, scope);
       const rawList = await directory.read();
       const list = reqScope ? await reqScope.filterCatalog(rawList) : rawList;
-      const { matches, next } = selectSessionPage({ ...list, machineId: hostname() }, query, {
+      const machineId = hostname();
+      const filteredIssues = list.issues.filter(
+        (issue) =>
+          (!agent || issue.agent === agent) &&
+          (!deviceId || (issue.deviceId ?? center.id) === deviceId),
+      );
+
+      if (searchScope === 'content') {
+        const visibleSessions = filterVisibleSessionsForSearch(list, center.id, {
+          agent,
+          deviceId,
+          collaboration,
+        });
+        const trimmed = query.trim();
+        let contentMatches: SessionContentMatch[] = [];
+        let contentIndex: SessionContentIndexStatus = {
+          indexedSessions: 0,
+          totalSessions: visibleSessions.size,
+          indexing: false,
+        };
+        let contentRevision = 'none';
+        if (sessionSearch) {
+          if (trimmed) {
+            const searched = await sessionSearch.search({
+              query: trimmed,
+              visibleSessions,
+              limit,
+            });
+            contentMatches = searched.contentMatches;
+            contentIndex = searched.contentIndex;
+            contentRevision = searched.revision;
+          } else {
+            const [status, rev] = await Promise.all([
+              sessionSearch.getStatus(new Set(visibleSessions.keys())),
+              sessionSearch.getRevision(),
+            ]);
+            contentIndex = status;
+            contentRevision = rev;
+          }
+        }
+        const matchedSessions: Session[] = [];
+        const seen = new Set<string>();
+        for (const match of contentMatches) {
+          if (seen.has(match.sessionId)) continue;
+          const session = visibleSessions.get(match.sessionId);
+          if (!session) continue;
+          seen.add(match.sessionId);
+          matchedSessions.push(session);
+        }
+        req.log.debug(
+          {
+            scope: searchScope,
+            matches: matchedSessions.length,
+            contentMatches: contentMatches.length,
+            issues: filteredIssues.length,
+          },
+          'pier.agent.find',
+        );
+        return writeDiscovery(
+          req,
+          reply,
+          `workspace-search-v1/${scope}/${searchScope}/${contentRevision}`,
+          {
+            machineId,
+            workspaceId: center.id,
+            sessions: matchedSessions.slice(0, limit).map(stableDiscoveryRow),
+            issues: filteredIssues,
+            totalMatches: matchedSessions.length,
+            omittedMatches: Math.max(0, matchedSessions.length - limit),
+            contentMatches,
+            contentIndex,
+          },
+        );
+      }
+
+      const { matches, next } = selectSessionPage({ ...list, machineId }, query, {
         agent,
         deviceId,
         collaboration,
@@ -190,6 +312,88 @@ export function agentReadRoutes(
         limit,
         ...(after && { after }),
       });
+
+      if (searchScope === 'all') {
+        const visibleSessions = filterVisibleSessionsForSearch(list, center.id, {
+          agent,
+          deviceId,
+          collaboration,
+        });
+        const trimmed = query.trim();
+        let contentMatches: SessionContentMatch[] = [];
+        let contentIndex: SessionContentIndexStatus = {
+          indexedSessions: 0,
+          totalSessions: visibleSessions.size,
+          indexing: false,
+        };
+        let contentRevision = 'none';
+        if (sessionSearch) {
+          if (trimmed) {
+            const searched = await sessionSearch.search({
+              query: trimmed,
+              visibleSessions,
+              limit,
+            });
+            contentMatches = searched.contentMatches;
+            contentIndex = searched.contentIndex;
+            contentRevision = searched.revision;
+          } else {
+            const [status, rev] = await Promise.all([
+              sessionSearch.getStatus(new Set(visibleSessions.keys())),
+              sessionSearch.getRevision(),
+            ]);
+            contentIndex = status;
+            contentRevision = rev;
+          }
+        }
+        const metaIds = new Set(matches.sessions.map((s) => s.id));
+        const contentOnlySessions: Session[] = [];
+        const seenContentOnly = new Set<string>();
+        for (const match of contentMatches) {
+          if (metaIds.has(match.sessionId) || seenContentOnly.has(match.sessionId)) continue;
+          const session = visibleSessions.get(match.sessionId);
+          if (!session) continue;
+          seenContentOnly.add(match.sessionId);
+          contentOnlySessions.push(session);
+        }
+        contentOnlySessions.sort(sortUpdatedDesc);
+        const merged = [...matches.sessions, ...contentOnlySessions];
+        const pageSessions = merged.slice(0, limit);
+        const totalMatches = matches.totalMatches + contentOnlySessions.length;
+        const omittedMatches = Math.max(
+          0,
+          matches.omittedMatches + (merged.length - pageSessions.length),
+        );
+        req.log.debug(
+          {
+            scope: searchScope,
+            matches: totalMatches,
+            returned: pageSessions.length,
+            contentMatches: contentMatches.length,
+            issues: matches.issues.length,
+          },
+          'pier.agent.find',
+        );
+        return writeDiscovery(
+          req,
+          reply,
+          `workspace-search-v1/${scope}/${searchScope}/${contentRevision}`,
+          {
+            ...matches,
+            workspaceId: center.id,
+            sessions: pageSessions.map(stableDiscoveryRow),
+            totalMatches,
+            omittedMatches,
+            contentMatches,
+            contentIndex,
+            ...(next &&
+              contentOnlySessions.length === 0 && {
+                nextCursor: Buffer.from(JSON.stringify({ ...next, scope })).toString('base64url'),
+              }),
+          },
+        );
+      }
+
       req.log.debug(
         {
           matches: matches.totalMatches,
@@ -236,6 +440,9 @@ export function agentReadRoutes(
       const rawDetail = await events.read(req.params.id, () =>
         service.read(req.params.id, { recentTurns: turns, toolBodies: 'on-demand' }),
       );
+      if (!isShareRequest?.(req)) {
+        sessionSearch?.observeDetail(rawDetail);
+      }
       const view = selectConversation(
         sanitizeDetail ? await sanitizeDetail(req, rawDetail) : rawDetail,
         turns,

@@ -486,3 +486,31 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+@keyframes pier-jump-highlight-pulse {
+  0% {
+    background-color: var(--pier-warning-bg, rgba(245, 158, 11, 0.16));
+    box-shadow: 0 0 0 2px var(--pier-warning-border, rgba(245, 158, 11, 0.45));
+  }
+  70% {
+    background-color: var(--pier-warning-bg, rgba(245, 158, 11, 0.12));
+    box-shadow: 0 0 0 2px var(--pier-warning-border, rgba(245, 158, 11, 0.3));
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+:where([data-pier-ui]) [data-search-jump-highlight='true'] {
+  border-radius: var(--pier-radius-md, 10px);
+  animation: pier-jump-highlight-pulse 2.4s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where([data-pier-ui]) [data-search-jump-highlight='true'] {
+    animation: none;
+    outline: 2px solid var(--pier-warning-border, rgba(245, 158, 11, 0.55));
+    outline-offset: 2px;
+  }
+}
