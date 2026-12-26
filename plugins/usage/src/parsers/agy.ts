@@ -38,6 +38,7 @@ export interface AgyParseContext {
   sourcePrefix?: string;
   deviceId: string;
   watermark?: ScanWatermark;
+  forceFromStart?: boolean;
   meta?: AgyConversationMeta;
   providersById: ReadonlyMap<string, ProviderProfile>;
   sessionProviderById: ReadonlyMap<string, string>;
@@ -195,6 +196,7 @@ export async function parseAgyFileIncremental(ctx: AgyParseContext): Promise<Par
 
   const streamRes = await streamLinesIncremental(ctx.filePath, ctx.watermark?.inode, {
     startOffset: ctx.watermark?.byteOffset ?? 0,
+    forceFromStart: ctx.forceFromStart,
     markers: AGY_MARKERS,
     onTruncated() {
       state.lastModel = undefined;

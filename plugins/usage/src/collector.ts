@@ -340,6 +340,13 @@ export class UsageCollector {
     const snap = await this.store.getNodeStatusSnapshot();
     if (this.closed) return result;
 
+    if (result.failedFiles && result.failedFiles > 0) {
+      this.host.log('warn', 'pier.usage.scan_partial_failures', {
+        failedFiles: result.failedFiles,
+        scannedFiles: result.scannedFiles,
+      });
+    }
+
     const runtimesScanned = [...new Set(roots.map((r) => r.agent))].sort();
     await this.store.upsertDeviceSyncState({
       deviceId: localDevice.id,
@@ -357,14 +364,18 @@ export class UsageCollector {
       callsSyncedTotal: (prev?.callsSyncedTotal ?? 0) + result.callsUpserted,
       filesTracked: result.scannedFiles,
       runtimesScanned,
-      lastError: null,
-      lastErrorCode: null,
+      lastError:
+        result.failedFiles && result.failedFiles > 0
+          ? `${result.failedFiles} usage log file(s) failed to scan`
+          : null,
+      lastErrorCode: result.failedFiles && result.failedFiles > 0 ? 'partial_scan_error' : null,
       status: 'local',
     });
 
     if (
       roots.length === 0 &&
       result.scannedFiles === 0 &&
+      !result.failedFiles &&
       runtimesScanned.length === 0 &&
       !this.pendingRescan
     ) {

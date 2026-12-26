@@ -51,11 +51,19 @@ import {
 import { queryPgSummary, type PgUsageReadContext } from './store-postgres-summary.ts';
 import { queryPgObservabilityChannels, queryPgTimeseries } from './store-postgres-timeseries.ts';
 import type { UsageObservabilityChannelAggregateRow } from './observability-model.ts';
+import { commitPgFileScan } from './file-commit-postgres.ts';
+import {
+  allocatePgReconcileGeneration,
+  commitPgDeviceEpochReconcile,
+  upsertPgDeviceSyncState,
+} from './reconcile-store.ts';
 import type {
   QueryScopeOptions,
   ScanWatermark,
   StoredDeviceSyncState,
   UsageDeltaQueryResult,
+  UsageFileCommitInput,
+  UsageFileCommitResult,
   UsageNodeStatusSnapshot,
   UsagePruneResult,
   UsageStoreLike,
@@ -243,52 +251,29 @@ export class PostgresUsageStore implements UsageStoreLike {
   }
 
   async upsertDeviceSyncState(state: StoredDeviceSyncState): Promise<void> {
-    await this.db.query(
-      `INSERT INTO ${this.tables.deviceSyncState} (
-        device_id, device_name, role, is_local, owner_id, platform,
-        last_cursor, node_epoch, last_sync_at, last_success_at, last_seen_at,
-        last_sync_duration_ms, calls_synced_total, files_tracked, runtimes_json,
-        last_error, last_error_code, status
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-      ON CONFLICT (device_id) DO UPDATE SET
-        device_name = EXCLUDED.device_name,
-        role = EXCLUDED.role,
-        is_local = EXCLUDED.is_local,
-        owner_id = EXCLUDED.owner_id,
-        platform = EXCLUDED.platform,
-        last_cursor = EXCLUDED.last_cursor,
-        node_epoch = EXCLUDED.node_epoch,
-        last_sync_at = EXCLUDED.last_sync_at,
-        last_success_at = COALESCE(EXCLUDED.last_success_at, ${this.tables.deviceSyncState}.last_success_at),
-        last_seen_at = COALESCE(EXCLUDED.last_seen_at, ${this.tables.deviceSyncState}.last_seen_at),
-        last_sync_duration_ms = EXCLUDED.last_sync_duration_ms,
-        calls_synced_total = EXCLUDED.calls_synced_total,
-        files_tracked = EXCLUDED.files_tracked,
-        runtimes_json = EXCLUDED.runtimes_json,
-        last_error = EXCLUDED.last_error,
-        last_error_code = EXCLUDED.last_error_code,
-        status = EXCLUDED.status`,
-      [
-        state.deviceId,
-        state.deviceName,
-        state.role,
-        state.isLocal ? 1 : 0,
-        state.ownerId,
-        state.platform,
-        nonNegativeInt(state.lastCursor),
-        state.nodeEpoch,
-        state.lastSyncAt,
-        state.lastSuccessAt,
-        state.lastSeenAt,
-        state.lastSyncDurationMs,
-        nonNegativeInt(state.callsSyncedTotal),
-        nonNegativeInt(state.filesTracked),
-        JSON.stringify([...new Set(state.runtimesScanned)].sort()),
-        state.lastError,
-        state.lastErrorCode,
-        state.status,
-      ],
+    await upsertPgDeviceSyncState(this.db, this.tables, state);
+  }
+
+  allocateReconcileGeneration(): Promise<number> {
+    return allocatePgReconcileGeneration(this.db, this.tables);
+  }
+
+  commitDeviceEpochReconcile(
+    deviceId: string,
+    reconcileGeneration: number,
+    nextState: StoredDeviceSyncState,
+  ): Promise<number> {
+    return commitPgDeviceEpochReconcile(
+      this.db,
+      this.tables,
+      deviceId,
+      reconcileGeneration,
+      nextState,
     );
+  }
+
+  commitFileScan(input: UsageFileCommitInput): Promise<UsageFileCommitResult> {
+    return commitPgFileScan(this.db, this.tables, input);
   }
 
   async getDeviceSyncState(deviceId: string): Promise<StoredDeviceSyncState | undefined> {
@@ -442,8 +427,11 @@ export class PostgresUsageStore implements UsageStoreLike {
     return this.pruneDeviceCallsExcept(deviceId, new Set());
   }
 
-  upsertCalls(records: readonly UsageCallRecord[]): Promise<number> {
-    return upsertPgCalls(this.db, this.tables, records);
+  upsertCalls(
+    records: readonly UsageCallRecord[],
+    opts?: { syncGeneration?: number },
+  ): Promise<number> {
+    return upsertPgCalls(this.db, this.tables, records, opts);
   }
 
   pruneRetention(

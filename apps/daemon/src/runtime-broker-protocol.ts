@@ -372,6 +372,8 @@ export interface BrokerCall {
   method: BrokerMethod;
   args: unknown[];
   operationId?: string;
+  /** Optional cancellation token ID for abortable read calls (e.g. `readQuota`). */
+  cancelId?: string;
   cwd?: string;
   scope?: SessionMcpScope;
   mcpCeiling?: PierMcpAccess;
@@ -450,6 +452,7 @@ export type BrokerRequest =
     }
   | { method: 'broker.syncHost'; host: BrokerHost }
   | { method: 'broker.call'; call: BrokerCall }
+  | { method: 'broker.cancel'; cancelId: string }
   | {
       method: 'broker.ack';
       epoch: string;

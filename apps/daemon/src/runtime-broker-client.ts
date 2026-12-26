@@ -532,7 +532,7 @@ export class RuntimeBrokerClient {
     }
     if (this.peer.isClosed) await this.waitForReady(true);
     const context = writeMethods.has(method) ? brokerOperationScope.getStore() : undefined;
-    const { call, operationId } = buildBrokerCall({
+    const { call, operationId, signal, cancelId } = buildBrokerCall({
       binding,
       method,
       args,
@@ -540,13 +540,40 @@ export class RuntimeBrokerClient {
       journal,
       servers,
     });
+    if (signal?.aborted) {
+      throw signal.reason ?? new PierError('aborted', '运行时调用已取消。', 499);
+    }
     if (operationId && context) {
       this.active.add(operationId);
       this.local.add(operationId);
       context.onSettled = (persisted = true) => this.acknowledge(operationId, persisted);
     }
     try {
-      return await this.request<BrokerCallResult>({ method: 'broker.call', call }, false);
+      if (!signal || !cancelId) {
+        return await this.request<BrokerCallResult>({ method: 'broker.call', call }, false);
+      }
+      const rpcPromise = this.request<BrokerCallResult>({ method: 'broker.call', call }, false);
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<never>((_, reject) => {
+        onAbort = () => {
+          if (!this.peer.isClosed) {
+            this.peer.send({ method: 'broker.cancel', cancelId });
+          }
+          reject(signal.reason ?? new PierError('aborted', '运行时调用已取消。', 499));
+        };
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+      // Prevent unhandled rejection if rpcPromise settles after abortPromise already rejected.
+      void rpcPromise.catch(() => undefined);
+      try {
+        return await Promise.race([rpcPromise, abortPromise]);
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+      }
     } finally {
       if (!this.detaching) await this.inbox;
     }

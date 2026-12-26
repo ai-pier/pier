@@ -483,6 +483,7 @@ export interface UsageRescanResult {
   scannedFiles: number;
   updatedFiles: number;
   callsUpserted: number;
+  failedFiles?: number;
   durationMs: number;
   lastScanAt: string;
   federated?: UsageFederatedSyncReport;

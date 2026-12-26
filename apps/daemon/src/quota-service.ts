@@ -11,6 +11,7 @@ import {
   PierError,
   type LocalQuotaService,
   type LocalQuotaScope,
+  type QuotaListOptions,
   type QuotaOwner,
   type QuotaReadOptions,
   type QuotaReadResult,
@@ -216,8 +217,24 @@ export class DeviceQuotaService implements LocalQuotaService {
       };
     return view;
   }
-  async list(): Promise<QuotaView[]> {
-    const results: QuotaView[] = [];
+  async list(options?: QuotaListOptions): Promise<QuotaView[]> {
+    const budgetMs =
+      options?.timeoutMs !== undefined &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0
+        ? Math.floor(options.timeoutMs)
+        : undefined;
+    const listSignal =
+      options?.signal && budgetMs !== undefined
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(budgetMs)])
+        : options?.signal
+          ? options.signal
+          : budgetMs !== undefined
+            ? AbortSignal.timeout(budgetMs)
+            : undefined;
+    listSignal?.throwIfAborted();
+
+    const tasks: Array<{ sourceBindingId: string; owner: QuotaOwner }> = [];
     for (const binding of this.options.service.quotaBindings()) {
       const owners: QuotaOwner[] = [
         { kind: 'runtime', agent: binding.agent },
@@ -227,10 +244,30 @@ export class DeviceQuotaService implements LocalQuotaService {
           .map((p) => ({ kind: 'provider' as const, providerId: p.id })),
       ];
       for (const owner of owners) {
-        const view = await this.read(binding.sourceBindingId, owner, { mode: 'cached' });
-        results.push(view);
+        tasks.push({ sourceBindingId: binding.sourceBindingId, owner });
       }
     }
+    if (tasks.length === 0) return [];
+
+    // Bounded concurrent fan-out sharing one deadline signal so multi-binding lists finish
+    // within the caller's budget and cancel all in-flight reads together on timeout/abort.
+    const results = new Array<QuotaView>(tasks.length);
+    const concurrency = Math.min(4, tasks.length);
+    let nextIdx = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (true) {
+          listSignal?.throwIfAborted();
+          const idx = nextIdx++;
+          if (idx >= tasks.length) break;
+          const task = tasks[idx]!;
+          results[idx] = await this.read(task.sourceBindingId, task.owner, {
+            mode: 'cached',
+            ...(listSignal && { signal: listSignal }),
+          });
+        }
+      }),
+    );
     return results;
   }
   private fencedView(view: QuotaView, expected: LocalQuotaScope | undefined): QuotaView {

@@ -10,9 +10,16 @@ import type {
   QuotaView,
 } from './quota.ts';
 
+export interface QuotaListOptions {
+  /** Local process cancellation only; never serialized into RPC. */
+  signal?: AbortSignal;
+  /** Remaining end-to-end timeout budget in milliseconds. */
+  timeoutMs?: number;
+}
+
 /** The only quota API exposed to node plugins: no adapters, launch material or credentials. */
 export interface LocalQuotaService {
-  list(): Promise<QuotaView[]>;
+  list(options?: QuotaListOptions): Promise<QuotaView[]>;
   read(sourceBindingId: string, owner: QuotaOwner, options: QuotaReadOptions): Promise<QuotaView>;
   attribution(sessionId: string): Promise<SessionQuotaAttribution>;
 }

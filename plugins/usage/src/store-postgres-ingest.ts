@@ -239,8 +239,10 @@ export async function upsertPgCalls(
   db: PluginPostgresDatabaseContext,
   tables: UsagePostgresTables,
   records: readonly UsageCallRecord[],
+  opts?: { syncGeneration?: number },
 ): Promise<number> {
   if (records.length === 0) return 0;
+  const syncGen = opts?.syncGeneration;
   return db.transaction(async (tx) => {
     await tx.query(
       `INSERT INTO ${tables.meta} (key, value) VALUES ('next_sync_seq', '0')
@@ -281,8 +283,8 @@ export async function upsertPgCalls(
             raw_model, canonical_model, device_id, session_id, parent_session_id, project_key,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
             cache_write_1h_tokens, reasoning_tokens, total_tokens, accuracy, source_file, source_kind,
-            sync_seq
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
+            sync_seq, sync_generation
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
           [
             rec.callKey,
             rec.tsMs,
@@ -308,6 +310,7 @@ export async function upsertPgCalls(
             rec.sourceFile ?? null,
             rec.sourceKind,
             nextSeq,
+            syncGen ?? 0,
           ],
         );
         await applyCallToRollups(
@@ -392,7 +395,15 @@ export async function upsertPgCalls(
         nextCacheWrite !== exCacheWrite ||
         nextCw1h !== exCw1h ||
         nextReasoning !== exReasoning;
-      if (!dimsChanged && !metricsChanged) continue;
+      if (!dimsChanged && !metricsChanged) {
+        if (syncGen !== undefined && parseIntNum(existing.sync_generation) !== syncGen) {
+          await tx.query(`UPDATE ${tables.calls} SET sync_generation = $1 WHERE call_key = $2`, [
+            syncGen,
+            rec.callKey,
+          ]);
+        }
+        continue;
+      }
 
       nextSeq += 1;
       await tx.query(
@@ -400,8 +411,9 @@ export async function upsertPgCalls(
           channel_id = $1, channel_kind = $2, wire_api = $3, endpoint_host = $4,
           raw_model = $5, canonical_model = $6, parent_session_id = $7, project_key = $8,
           input_tokens = $9, output_tokens = $10, cache_read_tokens = $11, cache_write_tokens = $12,
-          cache_write_1h_tokens = $13, reasoning_tokens = $14, total_tokens = $15, sync_seq = $16
-        WHERE call_key = $17`,
+          cache_write_1h_tokens = $13, reasoning_tokens = $14, total_tokens = $15, sync_seq = $16,
+          sync_generation = COALESCE($17, sync_generation)
+        WHERE call_key = $18`,
         [
           nextChannelId,
           nextChannelKind,
@@ -419,6 +431,7 @@ export async function upsertPgCalls(
           nextReasoning,
           nextTotal,
           nextSeq,
+          syncGen ?? null,
           rec.callKey,
         ],
       );

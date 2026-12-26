@@ -203,6 +203,9 @@ export class UsageFederationSync {
   private async isDeviceStale(deviceId: string, nowMs = Date.now()): Promise<boolean> {
     const prev = await this.store.getDeviceSyncState(deviceId);
     if (!prev?.lastSyncAt) return true;
+    if (prev.status === 'syncing' || (prev.pendingEpoch && (prev.reconcileGeneration ?? 0) > 0)) {
+      return true;
+    }
     const lastMs = Date.parse(prev.lastSyncAt);
     if (!Number.isFinite(lastMs)) return true;
     return nowMs - lastMs >= this.staleMs;
@@ -260,6 +263,9 @@ export class UsageFederationSync {
         platform: device.platform ?? prev?.platform ?? null,
         lastCursor: prev?.lastCursor ?? 0,
         nodeEpoch: prev?.nodeEpoch ?? null,
+        pendingEpoch: prev?.pendingEpoch ?? null,
+        pendingCursor: prev?.pendingCursor ?? 0,
+        reconcileGeneration: prev?.reconcileGeneration ?? 0,
         lastSyncAt: prev?.lastSyncAt ?? null,
         lastSuccessAt: prev?.lastSuccessAt ?? null,
         lastSeenAt: device.lastSeen ?? prev?.lastSeenAt ?? null,
@@ -293,6 +299,9 @@ export class UsageFederationSync {
         platform: device.platform ?? prev?.platform ?? null,
         lastCursor: prev?.lastCursor ?? 0,
         nodeEpoch: prev?.nodeEpoch ?? null,
+        pendingEpoch: prev?.pendingEpoch ?? null,
+        pendingCursor: prev?.pendingCursor ?? 0,
+        reconcileGeneration: prev?.reconcileGeneration ?? 0,
         lastSyncAt: nowIso,
         lastSuccessAt: prev?.lastSuccessAt ?? null,
         lastSeenAt: device.lastSeen ?? nowIso,
@@ -317,17 +326,36 @@ export class UsageFederationSync {
     }
 
     const timeoutMs = opts.timeoutMs ?? this.rpcTimeoutMs;
-    let cursor = opts.full ? 0 : (prev?.lastCursor ?? 0);
-    const prevEpoch = opts.full ? null : (prev?.nodeEpoch ?? null);
-    let currentEpoch = prevEpoch;
+    const allocateGeneration = async (): Promise<number> => {
+      if (this.store.allocateReconcileGeneration) {
+        return await this.store.allocateReconcileGeneration();
+      }
+      return Math.max((prev?.reconcileGeneration ?? 0) + 1, Date.now());
+    };
+
+    const resumingReconcile =
+      !opts.full && Boolean(prev?.pendingEpoch) && (prev?.reconcileGeneration ?? 0) > 0;
+    const prevCommittedEpoch = prev?.nodeEpoch ?? null;
+    const prevCommittedCursor = prev?.lastCursor ?? 0;
+
+    let reconciling = Boolean(opts.full) || resumingReconcile;
+    let reconcileGeneration = resumingReconcile
+      ? (prev?.reconcileGeneration ?? 0)
+      : opts.full
+        ? await allocateGeneration()
+        : 0;
+    let pendingEpoch: string | null = resumingReconcile ? (prev?.pendingEpoch ?? null) : null;
+    let cursor = opts.full
+      ? 0
+      : resumingReconcile
+        ? (prev?.pendingCursor ?? 0)
+        : prevCommittedCursor;
+    let currentEpoch: string | null = resumingReconcile ? pendingEpoch : prevCommittedEpoch;
     let totalCallsUpserted = 0;
     let pagesFetched = 0;
     let filesTracked = prev?.filesTracked ?? 0;
     let runtimesScanned = prev?.runtimesScanned ?? [];
-    let fullEpochReconcile = Boolean(opts.full);
-    let epochRestarted = false;
     let completedEpochStream = false;
-    const seenEpochCallKeys = new Set<string>();
 
     try {
       for (let page = 0; page < usageLimits.maxSyncPagesPerRound; page++) {
@@ -357,25 +385,31 @@ export class UsageFederationSync {
         }
 
         const remoteEpoch = typeof res.epoch === 'string' && res.epoch ? res.epoch : currentEpoch;
-        if (
-          !epochRestarted &&
-          prevEpoch &&
-          remoteEpoch &&
-          remoteEpoch !== prevEpoch &&
-          cursor > 0
-        ) {
-          // Node epoch changed (e.g. file truncation or full rescan on node); re-pull from 0 safely.
-          epochRestarted = true;
-          fullEpochReconcile = true;
-          seenEpochCallKeys.clear();
-          cursor = 0;
+        if (reconciling) {
+          if (!pendingEpoch && remoteEpoch) {
+            pendingEpoch = remoteEpoch;
+          } else if (remoteEpoch && pendingEpoch && remoteEpoch !== pendingEpoch) {
+            // Remote node rolled to a newer epoch mid-reconcile: start a fresh generation from 0.
+            reconcileGeneration = await allocateGeneration();
+            pendingEpoch = remoteEpoch;
+            currentEpoch = remoteEpoch;
+            cursor = 0;
+            continue;
+          }
+          currentEpoch = remoteEpoch ?? pendingEpoch;
+        } else if (prevCommittedEpoch && remoteEpoch && remoteEpoch !== prevCommittedEpoch) {
+          // Node epoch changed (e.g. file truncation or full rescan on node): begin durable reconcile.
+          reconciling = true;
+          reconcileGeneration = await allocateGeneration();
+          pendingEpoch = remoteEpoch;
           currentEpoch = remoteEpoch;
-          continue;
+          if (cursor > 0) {
+            cursor = 0;
+            continue;
+          }
+        } else {
+          currentEpoch = remoteEpoch;
         }
-        if (prevEpoch && remoteEpoch && remoteEpoch !== prevEpoch) {
-          fullEpochReconcile = true;
-        }
-        currentEpoch = remoteEpoch;
 
         if (res.coverage) {
           filesTracked = nonNegativeInt(res.coverage.filesTracked);
@@ -386,13 +420,14 @@ export class UsageFederationSync {
           }
         }
 
-        const mapped: UsageCallRecord[] = res.calls.map((item) => {
-          const rec = mapDeltaItemToHubCall(device.id, item);
-          if (fullEpochReconcile) seenEpochCallKeys.add(rec.callKey);
-          return rec;
-        });
+        const mapped: UsageCallRecord[] = res.calls.map((item) =>
+          mapDeltaItemToHubCall(device.id, item),
+        );
 
-        const upserted = await this.store.upsertCalls(mapped);
+        const upserted = await this.store.upsertCalls(
+          mapped,
+          reconciling ? { syncGeneration: reconcileGeneration } : undefined,
+        );
         totalCallsUpserted += upserted;
 
         const prevCursor = cursor;
@@ -414,12 +449,89 @@ export class UsageFederationSync {
         }
       }
 
-      if (fullEpochReconcile && completedEpochStream) {
-        await this.store.pruneDeviceCallsExcept(device.id, seenEpochCallKeys);
-      }
-
       const durationMs = Number((performance.now() - started).toFixed(2));
       const completedAt = new Date().toISOString();
+
+      if (reconciling && completedEpochStream) {
+        const finalEpoch = pendingEpoch ?? currentEpoch ?? null;
+        const syncedState: StoredDeviceSyncState = {
+          deviceId: device.id,
+          deviceName: device.name,
+          role: device.role,
+          isLocal: false,
+          ownerId: device.ownerId ?? prev?.ownerId ?? null,
+          platform: device.platform ?? prev?.platform ?? null,
+          lastCursor: cursor,
+          nodeEpoch: finalEpoch,
+          pendingEpoch: null,
+          pendingCursor: 0,
+          reconcileGeneration: 0,
+          lastSyncAt: completedAt,
+          lastSuccessAt: completedAt,
+          lastSeenAt: device.lastSeen ?? completedAt,
+          lastSyncDurationMs: durationMs,
+          callsSyncedTotal: (prev?.callsSyncedTotal ?? 0) + totalCallsUpserted,
+          filesTracked,
+          runtimesScanned,
+          lastError: null,
+          lastErrorCode: null,
+          status: 'synced',
+        };
+        if (this.store.commitDeviceEpochReconcile) {
+          await this.store.commitDeviceEpochReconcile(device.id, reconcileGeneration, syncedState);
+        } else {
+          await this.store.upsertDeviceSyncState(syncedState);
+        }
+        return {
+          deviceId: device.id,
+          name: device.name,
+          online: true,
+          status: 'synced',
+          callsUpserted: totalCallsUpserted,
+          pagesFetched,
+          durationMs,
+          lastSyncedAt: completedAt,
+        };
+      }
+
+      if (reconciling && !completedEpochStream) {
+        // Multi-round epoch reconcile still has more pages (or stopped early): keep committed
+        // epoch/cursor intact and persist pending cursor + generation for the next round/restart.
+        await this.store.upsertDeviceSyncState({
+          deviceId: device.id,
+          deviceName: device.name,
+          role: device.role,
+          isLocal: false,
+          ownerId: device.ownerId ?? prev?.ownerId ?? null,
+          platform: device.platform ?? prev?.platform ?? null,
+          lastCursor: prevCommittedCursor,
+          nodeEpoch: prevCommittedEpoch,
+          pendingEpoch: pendingEpoch ?? currentEpoch ?? null,
+          pendingCursor: cursor,
+          reconcileGeneration,
+          lastSyncAt: completedAt,
+          lastSuccessAt: prev?.lastSuccessAt ?? null,
+          lastSeenAt: device.lastSeen ?? completedAt,
+          lastSyncDurationMs: durationMs,
+          callsSyncedTotal: (prev?.callsSyncedTotal ?? 0) + totalCallsUpserted,
+          filesTracked,
+          runtimesScanned,
+          lastError: null,
+          lastErrorCode: null,
+          status: 'syncing',
+        });
+        return {
+          deviceId: device.id,
+          name: device.name,
+          online: true,
+          status: 'syncing',
+          callsUpserted: totalCallsUpserted,
+          pagesFetched,
+          durationMs,
+          lastSyncedAt: prev?.lastSuccessAt ?? null,
+        };
+      }
+
       await this.store.upsertDeviceSyncState({
         deviceId: device.id,
         deviceName: device.name,
@@ -429,6 +541,9 @@ export class UsageFederationSync {
         platform: device.platform ?? prev?.platform ?? null,
         lastCursor: cursor,
         nodeEpoch: currentEpoch ?? null,
+        pendingEpoch: null,
+        pendingCursor: 0,
+        reconcileGeneration: 0,
         lastSyncAt: completedAt,
         lastSuccessAt: completedAt,
         lastSeenAt: device.lastSeen ?? completedAt,
@@ -470,8 +585,11 @@ export class UsageFederationSync {
         isLocal: false,
         ownerId: device.ownerId ?? prev?.ownerId ?? null,
         platform: device.platform ?? prev?.platform ?? null,
-        lastCursor: cursor,
-        nodeEpoch: currentEpoch ?? prev?.nodeEpoch ?? null,
+        lastCursor: reconciling ? prevCommittedCursor : cursor,
+        nodeEpoch: reconciling ? prevCommittedEpoch : (currentEpoch ?? prevCommittedEpoch),
+        pendingEpoch: reconciling ? (pendingEpoch ?? currentEpoch ?? null) : null,
+        pendingCursor: reconciling ? cursor : 0,
+        reconcileGeneration: reconciling ? reconcileGeneration : 0,
         lastSyncAt: failedAt,
         lastSuccessAt: prev?.lastSuccessAt ?? null,
         lastSeenAt: device.lastSeen ?? prev?.lastSeenAt ?? null,

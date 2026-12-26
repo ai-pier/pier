@@ -135,11 +135,15 @@ export const quotaViewSchema = z
         quotaTargetKey(value.lastSnapshot.target) === quotaTargetKey(value.target)),
     { message: 'Quota snapshot target must match the authenticated view target' },
   );
-export const quotaListParamsSchema = z.strictObject({ version: z.literal(1) });
+export const quotaListParamsSchema = z.strictObject({
+  version: z.literal(1),
+  timeoutMs: z.number().int().positive().max(120_000).optional(),
+});
 export const quotaReadParamsSchema = z.strictObject({
   version: z.literal(1),
   sourceBindingId: z.string().regex(sourceIdPattern),
   owner: quotaOwnerSchema,
+  timeoutMs: z.number().int().positive().max(120_000).optional(),
 });
 export const quotaRefreshParamsSchema = quotaReadParamsSchema.extend({ deviceId: id });
 /** Trusted Hub-to-Node refresh fence, never accepted by the public HTTP refresh route. */

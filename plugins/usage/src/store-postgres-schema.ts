@@ -56,12 +56,12 @@ export async function migrateUsagePostgresSchema(
       )
     `);
     const existing = await tx.query<{ version: number | string }>(
-      `SELECT version FROM ${tables.migrations} WHERE plugin_id = $1 AND version = 1`,
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = $1`,
       ['usage'],
     );
-    if (existing.rows.length > 0) return;
-
-    await tx.query(`
+    const appliedVersions = new Set(existing.rows.map((r) => Number(r.version)));
+    if (!appliedVersions.has(1)) {
+      await tx.query(`
       CREATE TABLE IF NOT EXISTS ${tables.watermarks} (
         file_path TEXT PRIMARY KEY,
         runtime TEXT NOT NULL,
@@ -75,7 +75,7 @@ export async function migrateUsagePostgresSchema(
       )
     `);
 
-    await tx.query(`
+      await tx.query(`
       CREATE TABLE IF NOT EXISTS ${tables.calls} (
         call_key TEXT PRIMARY KEY,
         ts_ms BIGINT NOT NULL,
@@ -104,33 +104,35 @@ export async function migrateUsagePostgresSchema(
       )
     `);
 
-    await tx.query(`CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_ts ON ${tables.calls}(ts_ms)`);
-    await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_ts_session ON ${tables.calls}(ts_ms, session_id)`,
-    );
-    await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_session ON ${tables.calls}(session_id, ts_ms)`,
-    );
-    await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_parent ON ${tables.calls}(parent_session_id, ts_ms)
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_ts ON ${tables.calls}(ts_ms)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_ts_session ON ${tables.calls}(ts_ms, session_id)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_session ON ${tables.calls}(session_id, ts_ms)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_parent ON ${tables.calls}(parent_session_id, ts_ms)
        WHERE parent_session_id IS NOT NULL`,
-    );
-    await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_dims
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_dims
        ON ${tables.calls}(ts_ms, channel_id, runtime, canonical_model, device_id)`,
-    );
-    await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_device ON ${tables.calls}(device_id, ts_ms)`,
-    );
-    await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_file ON ${tables.calls}(source_file)
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_device ON ${tables.calls}(device_id, ts_ms)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_file ON ${tables.calls}(source_file)
        WHERE source_file IS NOT NULL`,
-    );
-    await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_sync_seq ON ${tables.calls}(sync_seq)`,
-    );
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_sync_seq ON ${tables.calls}(sync_seq)`,
+      );
 
-    await tx.query(`
+      await tx.query(`
       CREATE TABLE IF NOT EXISTS ${tables.rollups} (
         granularity TEXT NOT NULL CHECK (granularity IN ('hour', 'day')),
         bucket_ms BIGINT NOT NULL,
@@ -158,19 +160,19 @@ export async function migrateUsagePostgresSchema(
         )
       )
     `);
-    await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_pier_usage_rollups_lookup
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_rollups_lookup
        ON ${tables.rollups}(granularity, bucket_ms)`,
-    );
+      );
 
-    await tx.query(`
+      await tx.query(`
       CREATE TABLE IF NOT EXISTS ${tables.meta} (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       )
     `);
 
-    await tx.query(`
+      await tx.query(`
       CREATE TABLE IF NOT EXISTS ${tables.deviceSyncState} (
         device_id TEXT PRIMARY KEY,
         device_name TEXT NOT NULL,
@@ -193,10 +195,34 @@ export async function migrateUsagePostgresSchema(
       )
     `);
 
-    await tx.query(
-      `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ($1, $2, $3)`,
-      ['usage', 1, '001_usage_initial'],
-    );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ($1, $2, $3)`,
+        ['usage', 1, '001_usage_initial'],
+      );
+    }
+
+    if (!appliedVersions.has(2)) {
+      await tx.query(
+        `ALTER TABLE ${tables.calls} ADD COLUMN IF NOT EXISTS sync_generation BIGINT NOT NULL DEFAULT 0`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_usage_calls_device_gen
+         ON ${tables.calls}(device_id, sync_generation)`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.deviceSyncState} ADD COLUMN IF NOT EXISTS pending_epoch TEXT`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.deviceSyncState} ADD COLUMN IF NOT EXISTS pending_cursor BIGINT NOT NULL DEFAULT 0`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.deviceSyncState} ADD COLUMN IF NOT EXISTS reconcile_generation BIGINT NOT NULL DEFAULT 0`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ($1, $2, $3)`,
+        ['usage', 2, '002_usage_reconcile_generation'],
+      );
+    }
   });
 }
 
@@ -224,6 +250,7 @@ export type ExistingCallPgRow = {
   accuracy: string;
   source_file: string | null;
   source_kind: string;
+  sync_generation?: NumericLike;
 };
 
 export function buildPgCallsWhere(

@@ -3,6 +3,8 @@ import { usageLimits } from '../model.ts';
 
 export interface StreamLinesOptions {
   startOffset: number;
+  /** Force reading from offset 0 (full rescan) while keeping watermark metadata for truncation checks. */
+  forceFromStart?: boolean;
   maxLineBytes?: number;
   /** Optional ASCII/UTF-8 marker buffers; if provided, a line MUST contain at least one marker to be decoded and passed to `onLine`. */
   markers?: readonly Buffer[];
@@ -60,8 +62,8 @@ export async function streamLinesIncremental(
     const mtimeMs = Math.floor(st.mtimeMs);
     const truncated =
       (prevInode !== undefined && prevInode !== inode) || fileSize < opts.startOffset;
-    if (truncated) opts.onTruncated?.();
-    let readPos = truncated ? 0 : opts.startOffset;
+    if (truncated || opts.forceFromStart) opts.onTruncated?.();
+    let readPos = truncated || opts.forceFromStart ? 0 : opts.startOffset;
     let committedOffset = readPos;
     let skippedOversizedLines = 0;
     let scannedLines = 0;

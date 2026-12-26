@@ -23,6 +23,7 @@ export interface ClaudeParseContext {
   sourcePrefix?: string;
   deviceId: string;
   watermark?: ScanWatermark;
+  forceFromStart?: boolean;
   providersById: ReadonlyMap<string, ProviderProfile>;
   sessionProviderById: ReadonlyMap<string, string>;
   projectResolver: ProjectKeyResolver;
@@ -82,6 +83,7 @@ export async function parseClaudeFileIncremental(
 
   const streamRes = await streamLinesIncremental(ctx.filePath, ctx.watermark?.inode, {
     startOffset: ctx.watermark?.byteOffset ?? 0,
+    forceFromStart: ctx.forceFromStart,
     markers: CLAUDE_MARKERS,
     onTruncated() {
       state.nativeId = pathIds.nativeId;

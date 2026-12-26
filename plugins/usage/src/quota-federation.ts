@@ -15,6 +15,12 @@ import {
   type QuotaOverviewResponse,
   type QuotaRefreshParams,
 } from './quota-model.ts';
+import {
+  mergeRefreshFailureView,
+  parseIsoMs,
+  quotaSlotKey,
+  quotaSnapshotObservedMs,
+} from './quota-merge.ts';
 import type { QuotaMirrorStore } from './quota-store.ts';
 
 const TTL_MS = 60_000;
@@ -246,11 +252,24 @@ export class QuotaFederation {
         'ready',
       );
     try {
-      const result = await this.rpc(request, device, 'usage.quota.list', { version: 1 });
-      const fetchedAt = new Date(this.now()).toISOString();
+      const requestStartedAtMs = this.now();
+      const result = await this.rpc(
+        request,
+        device,
+        'usage.quota.list',
+        { version: 1, timeoutMs: LIST_TIMEOUT_MS },
+        undefined,
+        LIST_TIMEOUT_MS,
+      );
+      const fetchedAt = new Date(requestStartedAtMs).toISOString();
       const views = result.views.map((view) => ({ ...view, fetchedAt }));
-      await this.store.replaceDevice(device.id, views);
-      return this.deviceView(device, views, 'ready');
+      await this.store.replaceDevice(device.id, views, { requestStartedAtMs });
+      const committed = await this.store.readDevice(device.id);
+      return this.deviceView(
+        device,
+        committed.length > 0 || views.length === 0 ? committed : views,
+        'ready',
+      );
     } catch (error) {
       const code = failureCode(error);
       this.host.log('warn', 'pier.quota.device_sync_failed', { deviceId: device.id, code });
@@ -293,7 +312,14 @@ export class QuotaFederation {
     } else if (deviceHasQuotaMethod(device, 'usage.quota.read')) {
       try {
         const { deviceId: _, ...rpcParams } = params;
-        const { views } = await this.rpc(request, device, 'usage.quota.read', rpcParams, params);
+        const { views } = await this.rpc(
+          request,
+          device,
+          'usage.quota.read',
+          { ...rpcParams, timeoutMs: LIST_TIMEOUT_MS },
+          params,
+          LIST_TIMEOUT_MS,
+        );
         if (views.length !== 1)
           throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
         view = { ...views[0]!, fetchedAt: new Date(this.now()).toISOString() };
@@ -392,6 +418,7 @@ export class QuotaFederation {
         'usage.quota.refresh',
         {
           ...rpcParams,
+          timeoutMs: REFRESH_TIMEOUT_MS,
           ...fence,
         },
         params,
@@ -419,9 +446,30 @@ export class QuotaFederation {
         sourceBindingId: params.sourceBindingId,
         code,
       });
-      const view = staleQuotaView(baseline, 'online', code);
-      await this.store.write(view);
-      return view;
+      const baselineObservedAtMs = quotaSnapshotObservedMs(baseline);
+      const baselineFetchedAtMs = parseIsoMs(baseline.fetchedAt);
+      if (this.store.writeRefreshFailure) {
+        return await this.store.writeRefreshFailure(
+          baseline,
+          code,
+          baselineObservedAtMs,
+          baselineFetchedAtMs,
+        );
+      }
+      const existing = (await this.store.readDevice(device.id)).find(
+        (item) => quotaSlotKey(item.target) === quotaSlotKey(baseline.target),
+      );
+      const merged = mergeRefreshFailureView(
+        existing,
+        baseline,
+        code,
+        baselineObservedAtMs,
+        baselineFetchedAtMs,
+      );
+      if (merged.changed) {
+        await this.store.write(merged.view);
+      }
+      return merged.view;
     }
   }
   private async syncSharedMirrorSiblings(

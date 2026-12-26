@@ -62,8 +62,17 @@ import type {
   QueryScopeOptions,
   ScanWatermark,
   StoredDeviceSyncState,
+  UsageFileCommitInput,
+  UsageFileCommitResult,
   UsageStoreLike,
 } from './store-types.ts';
+import { commitSqliteFileScan } from './file-commit-sqlite.ts';
+import {
+  allocateSqliteReconcileGeneration,
+  commitSqliteDeviceEpochReconcile,
+  ensureSqliteReconcileSchema,
+  upsertSqliteDeviceSyncState,
+} from './reconcile-store.ts';
 import {
   countDistinctSessions,
   querySessionSkeleton,
@@ -99,6 +108,7 @@ interface ExistingCallRow {
   accuracy: string;
   source_file: string | null;
   source_kind: string;
+  sync_generation?: number;
 }
 
 export class UsageStore implements UsageStoreLike {
@@ -239,6 +249,7 @@ export class UsageStore implements UsageStoreLike {
       this.db.exec('ALTER TABLE usage_calls ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0');
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_usage_calls_sync_seq ON usage_calls(sync_seq)');
+    ensureSqliteReconcileSchema(this.db);
     this.ensureSyncMetadata();
     this.upsertRollupStmt = this.db.prepare(
       `INSERT INTO usage_rollups (
@@ -480,53 +491,33 @@ export class UsageStore implements UsageStoreLike {
   }
 
   upsertDeviceSyncState(state: StoredDeviceSyncState) {
-    this.db
-      .prepare(
-        `INSERT INTO device_sync_state (
-          device_id, device_name, role, is_local, owner_id, platform,
-          last_cursor, node_epoch, last_sync_at, last_success_at, last_seen_at,
-          last_sync_duration_ms, calls_synced_total, files_tracked, runtimes_json,
-          last_error, last_error_code, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(device_id) DO UPDATE SET
-          device_name = excluded.device_name,
-          role = excluded.role,
-          is_local = excluded.is_local,
-          owner_id = excluded.owner_id,
-          platform = excluded.platform,
-          last_cursor = excluded.last_cursor,
-          node_epoch = excluded.node_epoch,
-          last_sync_at = excluded.last_sync_at,
-          last_success_at = COALESCE(excluded.last_success_at, device_sync_state.last_success_at),
-          last_seen_at = COALESCE(excluded.last_seen_at, device_sync_state.last_seen_at),
-          last_sync_duration_ms = excluded.last_sync_duration_ms,
-          calls_synced_total = excluded.calls_synced_total,
-          files_tracked = excluded.files_tracked,
-          runtimes_json = excluded.runtimes_json,
-          last_error = excluded.last_error,
-          last_error_code = excluded.last_error_code,
-          status = excluded.status`,
-      )
-      .run(
-        state.deviceId,
-        state.deviceName,
-        state.role,
-        state.isLocal ? 1 : 0,
-        state.ownerId,
-        state.platform,
-        nonNegativeInt(state.lastCursor),
-        state.nodeEpoch,
-        state.lastSyncAt,
-        state.lastSuccessAt,
-        state.lastSeenAt,
-        state.lastSyncDurationMs,
-        nonNegativeInt(state.callsSyncedTotal),
-        nonNegativeInt(state.filesTracked),
-        JSON.stringify([...new Set(state.runtimesScanned)].sort()),
-        state.lastError,
-        state.lastErrorCode,
-        state.status,
-      );
+    upsertSqliteDeviceSyncState(this.db, state);
+  }
+
+  allocateReconcileGeneration(): number {
+    return allocateSqliteReconcileGeneration(this.db);
+  }
+
+  commitDeviceEpochReconcile(
+    deviceId: string,
+    reconcileGeneration: number,
+    nextState: StoredDeviceSyncState,
+  ): number {
+    const removed = commitSqliteDeviceEpochReconcile(
+      this.db,
+      this.upsertRollupStmt,
+      deviceId,
+      reconcileGeneration,
+      nextState,
+    );
+    this.sessionQueryCache.clear();
+    return removed;
+  }
+
+  commitFileScan(input: UsageFileCommitInput): UsageFileCommitResult {
+    const result = commitSqliteFileScan(this.db, this.upsertRollupStmt, input);
+    this.sessionQueryCache.clear();
+    return result;
   }
 
   getDeviceSyncState(deviceId: string): StoredDeviceSyncState | undefined {
@@ -925,8 +916,9 @@ export class UsageStore implements UsageStoreLike {
    * For duplicate `call_key` (e.g. Claude multi-line split writes for the same `message.id`),
    * takes field-wise MAX so tokens are never double-counted and incremental growth is captured accurately.
    */
-  upsertCalls(records: readonly UsageCallRecord[]): number {
+  upsertCalls(records: readonly UsageCallRecord[], opts?: { syncGeneration?: number }): number {
     if (records.length === 0) return 0;
+    const syncGen = opts?.syncGeneration;
     const selectExisting = this.db.prepare('SELECT * FROM usage_calls WHERE call_key = ?');
     const insertCall = this.db.prepare(
       `INSERT INTO usage_calls (
@@ -934,17 +926,22 @@ export class UsageStore implements UsageStoreLike {
         raw_model, canonical_model, device_id, session_id, parent_session_id, project_key,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
         cache_write_1h_tokens, reasoning_tokens, total_tokens, accuracy, source_file, source_kind,
-        sync_seq
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sync_seq, sync_generation
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const updateCall = this.db.prepare(
       `UPDATE usage_calls SET
         channel_id = ?, channel_kind = ?, wire_api = ?, endpoint_host = ?,
         raw_model = ?, canonical_model = ?, parent_session_id = ?, project_key = ?,
         input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
-        cache_write_1h_tokens = ?, reasoning_tokens = ?, total_tokens = ?, sync_seq = ?
+        cache_write_1h_tokens = ?, reasoning_tokens = ?, total_tokens = ?, sync_seq = ?,
+        sync_generation = COALESCE(?, sync_generation)
       WHERE call_key = ?`,
     );
+    const touchGeneration =
+      syncGen !== undefined
+        ? this.db.prepare('UPDATE usage_calls SET sync_generation = ? WHERE call_key = ?')
+        : undefined;
 
     let changed = 0;
     this.db.exec('BEGIN IMMEDIATE');
@@ -1000,6 +997,7 @@ export class UsageStore implements UsageStoreLike {
             rec.sourceFile ?? null,
             rec.sourceKind,
             nextSeq,
+            syncGen ?? 0,
           );
           this.applyCallToRollups(
             rec.tsMs,
@@ -1073,7 +1071,12 @@ export class UsageStore implements UsageStoreLike {
           nextCacheWrite1h !== existing.cache_write_1h_tokens ||
           nextReasoning !== existing.reasoning_tokens;
 
-        if (!dimsChanged && !metricsChanged) continue;
+        if (!dimsChanged && !metricsChanged) {
+          if (touchGeneration && syncGen !== undefined && existing.sync_generation !== syncGen) {
+            touchGeneration.run(syncGen, rec.callKey);
+          }
+          continue;
+        }
 
         nextSeq += 1;
         updateCall.run(
@@ -1093,6 +1096,7 @@ export class UsageStore implements UsageStoreLike {
           nextReasoning,
           nextTotal,
           nextSeq,
+          syncGen ?? null,
           rec.callKey,
         );
 

@@ -34,6 +34,7 @@ export interface CodexParseContext {
   sourcePrefix?: string;
   deviceId: string;
   watermark?: ScanWatermark;
+  forceFromStart?: boolean;
   providersById: ReadonlyMap<string, ProviderProfile>;
   sessionProviderById: ReadonlyMap<string, string>;
   projectResolver: ProjectKeyResolver;
@@ -84,14 +85,15 @@ function extractCodexMetrics(usage: Record<string, unknown>): {
 
 export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise<ParsedFileResult> {
   const fallbackId = inferCodexNativeId(ctx.filePath);
-  const prevState = parseState(ctx.watermark?.parserStateJson);
-  const previouslyHadTur = prevState.hasTokenUsageRecord === true;
+  const prevState = ctx.forceFromStart ? {} : parseState(ctx.watermark?.parserStateJson);
+  const previouslyHadTur = !ctx.forceFromStart && prevState.hasTokenUsageRecord === true;
   let state: CodexParserState = { ...prevState };
   const turCalls: UsageCallRecord[] = [];
   const tcCalls: UsageCallRecord[] = [];
 
   const streamRes = await streamLinesIncremental(ctx.filePath, ctx.watermark?.inode, {
     startOffset: ctx.watermark?.byteOffset ?? 0,
+    forceFromStart: ctx.forceFromStart,
     markers: CODEX_MARKERS,
     onTruncated() {
       state = {};

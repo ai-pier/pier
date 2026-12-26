@@ -706,13 +706,24 @@ async function startBroker({
     return { adapter: latest.adapter, methods: latest.methods };
   }
 
+  const activeCancellations = new Map<string, AbortController>();
+
   async function invoke(runtime: Hosted, call: BrokerCall): Promise<BrokerCallResult> {
-    const { method, agent, operationId } = call;
+    const { method, agent, operationId, cancelId } = call;
     const { adapter } = runtime.binding;
     const args = call.args.map((value) => (value === null ? undefined : value));
     const issues: NonNullable<BrokerCallResult['issues']> = [];
     if (method === 'list' && call.reportIssues)
       args[0] = (error: PierError) => issues.push(serializePierError(error));
+    let cancelController: AbortController | undefined;
+    if (method === 'readQuota' && cancelId) {
+      cancelController = new AbortController();
+      activeCancellations.set(cancelId, cancelController);
+      args[0] = {
+        ...(args[0] && typeof args[0] === 'object' ? (args[0] as object) : {}),
+        signal: cancelController.signal,
+      };
+    }
     if (operationId && (method === 'send' || method === 'create' || method === 'fork')) {
       const cwd =
         call.cwd ??
@@ -743,6 +754,10 @@ async function startBroker({
       const capabilities = syncDescriptor(runtime);
       if (capabilities) client?.send({ method: 'broker.capabilities', agent, capabilities });
       throw error;
+    } finally {
+      if (cancelId && cancelController && activeCancellations.get(cancelId) === cancelController) {
+        activeCancellations.delete(cancelId);
+      }
     }
     const result: BrokerCallResult = {
       value: method === 'readImage' ? encodeBrokerImage(value as Uint8Array) : value,
@@ -1021,6 +1036,14 @@ async function startBroker({
       switch (request.method) {
         case 'broker.call':
           return execute(request.call);
+        case 'broker.cancel': {
+          const controller = activeCancellations.get(request.cancelId);
+          if (controller) {
+            activeCancellations.delete(request.cancelId);
+            controller.abort(new PierError('aborted', '运行时调用已取消。', 499));
+          }
+          return;
+        }
         case 'broker.syncHost':
           return syncHost(request.host);
         case 'broker.detach':
@@ -1047,7 +1070,13 @@ async function startBroker({
     });
     peers.add(peer);
     socket.on('close', () => {
-      if (client === peer) client = undefined;
+      if (client === peer) {
+        client = undefined;
+        for (const [id, controller] of activeCancellations) {
+          activeCancellations.delete(id);
+          controller.abort(new PierError('broker_detached', '托管连接已断开。', 409));
+        }
+      }
       peers.delete(peer);
       void scheduleIdle();
       scheduleOrphanCheck();

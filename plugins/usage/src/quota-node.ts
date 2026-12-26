@@ -16,6 +16,7 @@ function parseMethodParams(
 ): {
   sourceBindingId: string;
   owner: QuotaOwner;
+  timeoutMs?: number;
   expectedScope?: LocalQuotaScope;
   establishScope?: true;
 } {
@@ -45,11 +46,24 @@ export function registerQuotaNode(host: PierNodePluginHost): void {
       throw new PierError('quota_payload_too_large', 'Quota payload exceeds the limit', 502);
     return quotaNodeResponseSchema.parse(result);
   }
+  function combineSignal(base: AbortSignal, timeoutMs?: number): AbortSignal {
+    if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      return AbortSignal.any([base, AbortSignal.timeout(Math.floor(timeoutMs))]);
+    }
+    return base;
+  }
   host.registerMethod('usage.quota.list', async (raw, ctx) => {
-    if (!quotaListParamsSchema.safeParse(raw).success)
+    const parsed = quotaListParamsSchema.safeParse(raw);
+    if (!parsed.success)
       throw new PierError('invalid_request', 'Invalid usage.quota.list params', 400);
-    ctx.signal.throwIfAborted();
-    return envelope(await host.quota.list());
+    const signal = combineSignal(ctx.signal, parsed.data.timeoutMs);
+    signal.throwIfAborted();
+    return envelope(
+      await host.quota.list({
+        signal,
+        ...(parsed.data.timeoutMs !== undefined && { timeoutMs: parsed.data.timeoutMs }),
+      }),
+    );
   });
   for (const [method, mode] of [
     ['usage.quota.read', 'cached'],
@@ -57,11 +71,12 @@ export function registerQuotaNode(host: PierNodePluginHost): void {
   ] as const) {
     host.registerMethod(method, async (raw, ctx) => {
       const params = parseMethodParams(raw, mode);
-      ctx.signal.throwIfAborted();
+      const signal = combineSignal(ctx.signal, params.timeoutMs);
+      signal.throwIfAborted();
       if (params.establishScope) {
         const baseline = await host.quota.read(params.sourceBindingId, params.owner, {
           mode: 'cached',
-          signal: ctx.signal,
+          signal,
         });
         if (
           baseline.current.kind !== 'unavailable' ||
@@ -78,7 +93,7 @@ export function registerQuotaNode(host: PierNodePluginHost): void {
       return envelope([
         await host.quota.read(params.sourceBindingId, params.owner, {
           mode,
-          signal: ctx.signal,
+          signal,
           ...(params.expectedScope && { expectedScope: params.expectedScope }),
         }),
       ]);
