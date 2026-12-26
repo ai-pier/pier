@@ -231,14 +231,13 @@
   position: relative;
   z-index: 1;
   min-width: 0;
-  padding-right: 84px;
-  height: 20px;
+  padding-right: 104px;
+  min-height: 20px;
   display: flex;
   align-items: center;
-  overflow: hidden;
 }
 
-.pier-q-state-text {
+.pier-q-footer-status .pier-q-state-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -250,6 +249,7 @@
   display: flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
   min-width: 0;
   font-size: 11px;
   line-height: 20px;
@@ -276,6 +276,7 @@
 }
 
 .pier-q-footer-status .pier-quota-state {
+  max-width: 100%;
   font-size: 11px;
   line-height: 20px;
 }

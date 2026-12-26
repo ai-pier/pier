@@ -14,58 +14,71 @@ export function QuotaWindowDetails({
   const en = locale === 'en';
   return (
     <ul className="pier-quota-windows">
-      {windows.map((window) => (
-        <li key={window.id}>
-          <div className="pier-quota-row">
-            <strong>{window.label}</strong>
-            <span>{quotaMetricLabel(window.metric, locale)}</span>
-          </div>
-          {window.metric.kind === 'percent' && window.state !== 'disabled' && (
-            <div
-              role="progressbar"
-              aria-label={window.label}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={window.metric.remainingPercent}
-              aria-valuetext={quotaMetricLabel(window.metric, locale)}
-              className="pier-quota-progress"
-              data-tone={
-                window.state === 'exhausted'
-                  ? 'critical'
-                  : window.metric.remainingPercent > 30
-                    ? 'good'
-                    : window.metric.remainingPercent >= 10
-                      ? 'warning'
-                      : 'critical'
-              }
-            >
-              <span style={{ width: `${window.metric.remainingPercent}%` }} />
+      {windows.map((window) => {
+        const isDisabled = window.state === 'disabled';
+        return (
+          <li key={window.id} data-window-state={window.state ?? undefined}>
+            <div className="pier-quota-row">
+              <strong>{window.label}</strong>
+              {isDisabled ? (
+                <span className="pier-qw-state is-disabled">{en ? 'Disabled' : '暂不生效'}</span>
+              ) : (
+                <span>{quotaMetricLabel(window.metric, locale)}</span>
+              )}
             </div>
-          )}
-          <p>
-            {window.state ? `${en ? 'Status' : '状态'}: ${window.state} · ` : ''}
-            {quotaCountdown(window.resetsAt, now, locale)}
-            {window.windowSeconds
-              ? ` · ${window.windowSeconds / 3600}h ${en ? 'window' : '窗'}`
-              : ''}
-          </p>
-          {window.resetsAt && (
+            {window.metric.kind === 'percent' && !isDisabled && (
+              <div
+                role="progressbar"
+                aria-label={window.label}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={window.metric.remainingPercent}
+                aria-valuetext={quotaMetricLabel(window.metric, locale)}
+                className="pier-quota-progress"
+                data-tone={
+                  window.state === 'exhausted'
+                    ? 'critical'
+                    : window.metric.remainingPercent > 30
+                      ? 'good'
+                      : window.metric.remainingPercent >= 10
+                        ? 'warning'
+                        : 'critical'
+                }
+              >
+                <span style={{ width: `${window.metric.remainingPercent}%` }} />
+              </div>
+            )}
             <p>
-              <time dateTime={window.resetsAt} title={window.resetsAt}>
-                {quotaExactTime(window.resetsAt, locale)}
-              </time>
-              <br />
-              <small>UTC: {window.resetsAt}</small>
+              {window.state ? `${en ? 'Status' : '状态'}: ${window.state} · ` : ''}
+              {isDisabled && !window.resetsAt
+                ? en
+                  ? 'Inactive'
+                  : '当前未启用'
+                : quotaCountdown(window.resetsAt, now, locale)}
+              {window.windowSeconds
+                ? ` · ${window.windowSeconds / 3600}h ${en ? 'window' : '窗'}`
+                : ''}
             </p>
-          )}
-          <small>
-            {en ? 'Observed' : '最后观测'}:{' '}
-            <time dateTime={window.observedAt}>{quotaExactTime(window.observedAt, locale)}</time> ·{' '}
-            {window.source}
-            {now - Date.parse(window.observedAt) >= 60000 ? ` · ${en ? 'cached' : '缓存数据'}` : ''}
-          </small>
-        </li>
-      ))}
+            {window.resetsAt && (
+              <p>
+                <time dateTime={window.resetsAt} title={window.resetsAt}>
+                  {quotaExactTime(window.resetsAt, locale)}
+                </time>
+                <br />
+                <small>UTC: {window.resetsAt}</small>
+              </p>
+            )}
+            <small>
+              {en ? 'Observed' : '最后观测'}:{' '}
+              <time dateTime={window.observedAt}>{quotaExactTime(window.observedAt, locale)}</time>{' '}
+              · {window.source}
+              {now - Date.parse(window.observedAt) >= 60000
+                ? ` · ${en ? 'cached' : '缓存数据'}`
+                : ''}
+            </small>
+          </li>
+        );
+      })}
     </ul>
   );
 }

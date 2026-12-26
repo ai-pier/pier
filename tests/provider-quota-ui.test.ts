@@ -1339,10 +1339,21 @@ test(
               );
             }
 
-            // Diagnostics expands cleanly with full original window label.
+            // Diagnostics (QuotaWindowDetails) expands cleanly with full original window label
+            // and renders disabled windows without misleading 100% or "上游未提供重置时间".
             const diag = agyCard.getByTestId('quota-card-diagnostics');
             await diag.locator('summary').click();
-            assert.match(await diag.innerText(), /Gemini Models · Five Hour Limit Remaining/);
+            const disabledDetailItem = diag.locator(
+              '.pier-quota-windows > li[data-window-state="disabled"]',
+            );
+            await disabledDetailItem.waitFor();
+            const disabledDetailText = await disabledDetailItem.innerText();
+            assert.match(disabledDetailText, /Gemini Models · Five Hour Limit Remaining/);
+            assert.match(disabledDetailText, /暂不生效/);
+            assert.match(disabledDetailText, /当前未启用/);
+            assert.match(disabledDetailText, /状态:\s*disabled/);
+            assert.doesNotMatch(disabledDetailText, /100%|上游未提供重置时间/);
+            assert.equal(await disabledDetailItem.getByRole('progressbar').count(), 0);
 
             await page.evaluate(() => {
               (window as unknown as { disposeCompactGrid(): void }).disposeCompactGrid();
