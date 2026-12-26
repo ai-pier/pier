@@ -1,24 +1,35 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import type { Detail, Message, Session } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
+import { eventRoutes, mergeMonotonicReadCursors } from '../apps/daemon/src/event-stream.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import type { SessionDirectory } from '../apps/daemon/src/session-directory.ts';
 import {
   MAX_PG_NOTIFY_BYTES,
+  createMemoryHubEventBus,
   createPostgresHubEventBus,
   splitReadCursorBusMessages,
 } from '../apps/daemon/src/storage/event-bus.ts';
 import { createPostgresHubStorage } from '../apps/daemon/src/storage/postgres.ts';
+import {
+  POSTGRES_MIGRATIONS,
+  postgresTables,
+  runPostgresMigrations,
+} from '../apps/daemon/src/storage/postgres-schema.ts';
 import { createSessionSearchCoordinator } from '../apps/daemon/src/storage/session-search-backfill.ts';
 import { SqliteSessionSearchIndex } from '../apps/daemon/src/storage/session-search-index.ts';
+import { PostgresSessionSearchStorage } from '../apps/daemon/src/storage/session-search-postgres.ts';
 import type { SessionSearchStorage } from '../apps/daemon/src/storage/session-search-types.ts';
 import {
   buildSubmissionMessageIndex,
@@ -520,4 +531,851 @@ test('P2-7 optimistic submission reconcile index runs in O(P + M) and preserves 
   assert.equal(textOnlyProvMatch.linked, false);
   assert.equal(textOnlyProvMatch.provisionalVisible, true);
   assert.ok(elapsedMs < 100, `O(P + M) reconcile should complete rapidly, took ${elapsedMs}ms`);
+});
+
+test('P1-1: SQLite v2 and 2-pending-vacuum upgrade to v3 in-place without dropping messages, remote sessions, or FTS hits', async (t) => {
+  for (const startVersion of ['2', '2-pending-vacuum'] as const) {
+    const dir = await mkdtemp(join(tmpdir(), `pier-track77-p1-1-${startVersion}-`));
+    t.after(async () => {
+      await rm(dir, { recursive: true, force: true });
+    });
+    const dbPath = join(dir, 'search.sqlite');
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE search_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE indexed_sessions (
+        session_id TEXT PRIMARY KEY,
+        session_updated_at TEXT NOT NULL,
+        message_count INTEGER NOT NULL,
+        indexed_at TEXT NOT NULL
+      );
+      CREATE TABLE search_messages (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+        created_at TEXT NOT NULL,
+        session_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+        content TEXT NOT NULL,
+        UNIQUE(session_id, message_id)
+      );
+      CREATE VIRTUAL TABLE search_messages_fts USING fts5(
+        content,
+        content='search_messages',
+        content_rowid='rowid',
+        tokenize='trigram'
+      );
+      CREATE TRIGGER search_messages_ai AFTER INSERT ON search_messages BEGIN
+        INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
+      END;
+      CREATE TRIGGER search_messages_ad AFTER DELETE ON search_messages BEGIN
+        INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
+          VALUES ('delete', old.rowid, old.content);
+      END;
+      CREATE TRIGGER search_messages_au
+      AFTER UPDATE OF content ON search_messages
+      WHEN old.content != new.content
+      BEGIN
+        INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
+          VALUES ('delete', old.rowid, old.content);
+        INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
+      END;
+      INSERT INTO search_meta (key, value) VALUES ('schema_version', '${startVersion}');
+      INSERT INTO indexed_sessions (session_id, session_updated_at, message_count, indexed_at)
+        VALUES ('device.mac-1.remote-s1', '2026-12-26T12:00:00.000Z', 2, '2026-12-26T12:00:00.000Z');
+      INSERT INTO search_messages (session_id, message_id, role, created_at, session_updated_at_ms, content)
+        VALUES ('device.mac-1.remote-s1', 'm-new', 'assistant', '2026-12-26T12:00:00.000Z', 1798286400000, 'preserved-v2-remote-needle newest');
+      INSERT INTO search_messages (session_id, message_id, role, created_at, session_updated_at_ms, content)
+        VALUES ('device.mac-1.remote-s1', 'm-old', 'user', '2026-12-26T11:00:00.000Z', 1798286400000, 'preserved-v2-remote-needle earliest');
+    `);
+    legacy.close();
+
+    const upgraded = new SqliteSessionSearchIndex(dir);
+    t.after(async () => {
+      await upgraded.close();
+    });
+
+    const visible = new Set(['device.mac-1.remote-s1']);
+    const hits = await upgraded.search({
+      query: 'preserved-v2-remote-needle',
+      visibleSessionIds: visible,
+      limit: 5,
+    });
+    assert.equal(hits.hits.length, 1, `[${startVersion}] upgraded v2 data must remain searchable`);
+    assert.equal(
+      hits.hits[0]!.messageId,
+      'm-new',
+      `[${startVersion}] representative hit after lossless v2->v3 upgrade must be m-new`,
+    );
+
+    const meta = await upgraded.getIndexedSessionMeta('device.mac-1.remote-s1');
+    assert.equal(meta?.coverage, 'full');
+    assert.equal(meta?.sessionUpdatedAtMs, Date.parse('2026-12-26T12:00:00.000Z'));
+    assert.ok((meta?.indexVersion ?? 0) >= 1);
+
+    await upgraded.close();
+    const verify = new DatabaseSync(dbPath);
+    t.after(() => {
+      if (verify.isOpen) verify.close();
+    });
+    const ver = verify
+      .prepare("SELECT value FROM search_meta WHERE key = 'schema_version'")
+      .get() as { value?: string };
+    assert.equal(ver.value, '3');
+    if (startVersion === '2-pending-vacuum') {
+      const av = verify.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
+      assert.equal(Number(av.auto_vacuum), 2);
+    }
+    verify.exec("INSERT INTO search_messages_fts(search_messages_fts) VALUES ('integrity-check');");
+  }
+});
+
+test('P1-2: PostgreSQL v17 -> v18 migration backfills timestamps and message_seq so representative hit stays a-new (never inverted to z-old)', async (t) => {
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+  });
+
+  const runTx = async <T>(
+    fn: (tx: {
+      query: <R extends Record<string, unknown> = Record<string, unknown>>(
+        sql: string,
+        params?: readonly unknown[],
+      ) => Promise<{ rows: R[]; rowCount: number }>;
+    }) => Promise<T>,
+  ): Promise<T> => {
+    return pg.transaction(async (tx) => {
+      return fn({
+        async query<R extends Record<string, unknown> = Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+        ) {
+          const res = await tx.query<R>(sql, params ? [...params] : undefined);
+          return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+        },
+      });
+    });
+  };
+
+  // Run migrations up to v17 only.
+  const upTo17 = POSTGRES_MIGRATIONS.filter((m) => m.version <= 17);
+  await runPostgresMigrations(runTx, 'public', upTo17);
+  const tables = postgresTables('public');
+
+  // Seed legacy v17 rows: z-old is lexicographically greater than a-new, but a-new is strictly newer!
+  await pg.query(
+    `INSERT INTO ${tables.sessionSearchSessions} (session_id, session_updated_at, message_count, indexed_at)
+     VALUES ($1, $2, 2, $2)`,
+    ['s-pg-v17', '2026-12-26T10:05:00.000Z'],
+  );
+  await pg.query(
+    `INSERT INTO ${tables.sessionSearchMessages} (session_id, message_id, role, created_at, content)
+     VALUES ($1, 'z-old', 'user', '2026-12-26T10:00:00.000Z', 'v17-upgrade-parity-needle older'),
+            ($1, 'a-new', 'assistant', '2026-12-26T10:05:00.000Z', 'v17-upgrade-parity-needle newer')`,
+    ['s-pg-v17'],
+  );
+
+  // Now apply v18 migration.
+  const applied = await runPostgresMigrations(runTx, 'public', POSTGRES_MIGRATIONS);
+  assert.deepEqual(applied, [18]);
+
+  const pgStorage = new PostgresSessionSearchStorage(
+    {
+      query: async <R extends Record<string, unknown> = Record<string, unknown>>(
+        sql: string,
+        params?: readonly unknown[],
+      ) => {
+        const res = await pg.query<R>(sql, params ? [...params] : undefined);
+        return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+      },
+      transaction: runTx,
+      withAdvisoryLock: async <T>(_key: string, fn: () => Promise<T>) => ({
+        acquired: true as const,
+        value: await fn(),
+      }),
+      ping: async () => true,
+      close: async () => {},
+    },
+    tables,
+  );
+  t.after(async () => {
+    await pgStorage.close();
+  });
+
+  const hits = await pgStorage.search({
+    query: 'v17-upgrade-parity-needle',
+    visibleSessionIds: new Set(['s-pg-v17']),
+    limit: 5,
+  });
+  assert.equal(hits.hits.length, 1);
+  assert.equal(
+    hits.hits[0]!.messageId,
+    'a-new',
+    'v18 migration backfill must keep representative hit as a-new (never inverted to z-old)',
+  );
+});
+
+test('P1-3: Per-session single-flight coalesces concurrent activity B while backfill A is reading so B is never dropped', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-p1-3-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const storage = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await storage.close();
+  });
+  const events = new EventStore(dir);
+  t.after(() => events.close());
+
+  const sid = 's-p1-3-singleflight';
+  const t1 = '2026-12-27T03:00:00.000Z';
+  const t2 = '2026-12-27T03:00:01.000Z';
+  let readCallCount = 0;
+  let releaseFirstRead!: (detail: Detail) => void;
+  let markFirstReadStarted!: () => void;
+  const firstReadStarted = new Promise<void>((resolve) => {
+    markFirstReadStarted = resolve;
+  });
+
+  const fakeService = {
+    readBoundedLocal: async () => {
+      readCallCount += 1;
+      if (readCallCount === 1) {
+        markFirstReadStarted();
+        return new Promise<Detail>((resolve) => {
+          releaseFirstRead = resolve;
+        });
+      }
+      return makeDetail(sid, t2, [
+        { id: 'm1', role: 'user', text: 'latest-activity-B-token-must-win', at: t2 },
+      ]);
+    },
+  } as unknown as PierService;
+
+  const fakeDirectory = {
+    read: async () => ({
+      sessions: [
+        {
+          id: sid,
+          nativeId: sid,
+          agent: 'codex' as const,
+          cwd: '/tmp/workspace',
+          title: 'Single Flight',
+          updatedAt: t1,
+          activity: { state: 'idle' as const },
+        },
+      ],
+      issues: [],
+    }),
+  } as unknown as SessionDirectory;
+
+  const coordinator = createSessionSearchCoordinator({
+    storage,
+    ownsStorage: false,
+    service: fakeService,
+    directory: fakeDirectory,
+    events: events as never,
+    initialDelayMs: null,
+    debounceMs: 5,
+    yieldMs: 0,
+    searchPriorityWindowMs: 0,
+  });
+  t.after(async () => {
+    await coordinator.close();
+  });
+
+  const backfillPromise = coordinator.backfillOnce();
+  await firstReadStarted;
+
+  // Trigger activity B while backfill A is paused in readBoundedLocal; wait past debounce so it coalesces.
+  coordinator.notifySessionActivity(sid);
+  await delay(25);
+  assert.equal(readCallCount, 1, 'concurrent activity must NOT launch a second parallel read');
+
+  // Now A finishes returning older content -> single-flight loop must immediately run B's trailing read.
+  releaseFirstRead(
+    makeDetail(sid, t1, [{ id: 'm1', role: 'user', text: 'older-backfill-A-token', at: t1 }]),
+  );
+  await backfillPromise;
+
+  const deadline = Date.now() + 1_000;
+  while (readCallCount < 2 && Date.now() < deadline) {
+    await delay(10);
+  }
+  await delay(30);
+
+  const visible = new Set([sid]);
+  const hitB = await storage.search({
+    query: 'latest-activity-B-token-must-win',
+    visibleSessionIds: visible,
+    limit: 5,
+  });
+  assert.equal(hitB.hits.length, 1, 'trailing activity B must be indexed and never dropped');
+  assert.equal(readCallCount, 2);
+});
+
+test('P1-4 (SQLite + PGlite): cross-instance expectedIndexVersion rejects late same-millisecond staleAlpha after freshBeta commits', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-p1-4-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sqliteStorage = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await sqliteStorage.close();
+  });
+
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+  });
+  const pgHub = createPostgresHubStorage({
+    executor: pg,
+    schema: 'public',
+    stateDir: join(dir, 'pg-state'),
+  });
+  await pgHub.init();
+  t.after(async () => {
+    await pgHub.close();
+  });
+
+  const engines: Array<{ name: string; storage: SessionSearchStorage }> = [
+    { name: 'sqlite', storage: sqliteStorage },
+    { name: 'pglite', storage: pgHub.sessionSearch! },
+  ];
+
+  const sameMs = '2026-12-27T04:00:00.123Z';
+  for (const { name, storage } of engines) {
+    const sid = `s-p1-4-${name}`;
+    const eventsDir = join(dir, `ev-${name}`);
+    await mkdir(eventsDir, { recursive: true });
+    const events = new EventStore(eventsDir);
+    t.after(() => events.close());
+
+    let releaseCoordA!: (detail: Detail) => void;
+    let markAStarted!: () => void;
+    const aStarted = new Promise<void>((resolve) => {
+      markAStarted = resolve;
+    });
+
+    const serviceA = {
+      readBoundedLocal: async () => {
+        markAStarted();
+        return new Promise<Detail>((resolve) => {
+          releaseCoordA = resolve;
+        });
+      },
+    } as unknown as PierService;
+    const serviceB = {
+      readBoundedLocal: async () =>
+        makeDetail(sid, sameMs, [
+          { id: 'm1', role: 'user', text: 'freshBeta-same-millisecond-winner', at: sameMs },
+        ]),
+    } as unknown as PierService;
+    const dirMock = {
+      read: async () => ({
+        sessions: [
+          {
+            id: sid,
+            nativeId: sid,
+            agent: 'codex' as const,
+            cwd: '/tmp/workspace',
+            title: 'Dual Coord',
+            updatedAt: sameMs,
+            activity: { state: 'idle' as const },
+          },
+        ],
+        issues: [],
+      }),
+    } as unknown as SessionDirectory;
+
+    const coordA = createSessionSearchCoordinator({
+      storage,
+      ownsStorage: false,
+      service: serviceA,
+      directory: dirMock,
+      events: events as never,
+      initialDelayMs: null,
+      yieldMs: 0,
+      searchPriorityWindowMs: 0,
+    });
+    const coordB = createSessionSearchCoordinator({
+      storage,
+      ownsStorage: false,
+      service: serviceB,
+      directory: dirMock,
+      events: events as never,
+      initialDelayMs: null,
+      yieldMs: 0,
+      searchPriorityWindowMs: 0,
+    });
+    t.after(async () => {
+      await coordA.close();
+      await coordB.close();
+    });
+
+    const backfillA = coordA.backfillOnce();
+    await aStarted;
+
+    // Instance B commits freshBeta at the exact same millisecond while Instance A is paused.
+    await coordB.backfillOnce();
+
+    // Instance A resumes and tries to commit staleAlpha with the same millisecond timestamp.
+    releaseCoordA(
+      makeDetail(sid, sameMs, [
+        { id: 'm1', role: 'user', text: 'staleAlpha-must-be-rejected', at: sameMs },
+      ]),
+    );
+    await backfillA;
+
+    const visible = new Set([sid]);
+    const betaHits = await storage.search({
+      query: 'freshBeta-same-millisecond-winner',
+      visibleSessionIds: visible,
+      limit: 5,
+    });
+    const alphaHits = await storage.search({
+      query: 'staleAlpha-must-be-rejected',
+      visibleSessionIds: visible,
+      limit: 5,
+    });
+    assert.equal(betaHits.hits.length, 1, `[${name}] freshBeta must survive late staleAlpha`);
+    assert.equal(
+      alphaHits.hits.length,
+      0,
+      `[${name}] staleAlpha must be rejected by expectedIndexVersion`,
+    );
+  }
+});
+
+test('P1-5 (SQLite + PGlite): same-version windowed tail refresh over full 201-turn index preserves turn-1 assistant historicNeedle', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-p1-5-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sqliteStorage = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await sqliteStorage.close();
+  });
+
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+  });
+  const pgHub = createPostgresHubStorage({
+    executor: pg,
+    schema: 'public',
+    stateDir: join(dir, 'pg-state'),
+  });
+  await pgHub.init();
+  t.after(async () => {
+    await pgHub.close();
+  });
+
+  const baseMs = Date.parse('2026-12-27T00:00:00.000Z');
+  const fullMessages: Array<{
+    messageId: string;
+    role: 'user' | 'assistant';
+    createdAt: string;
+    content: string;
+  }> = [];
+  for (let turn = 1; turn <= 201; turn += 1) {
+    fullMessages.push({
+      messageId: `u-${turn}`,
+      role: 'user',
+      createdAt: new Date(baseMs + turn * 2_000).toISOString(),
+      content: `user prompt turn ${turn}`,
+    });
+    fullMessages.push({
+      messageId: `a-${turn}`,
+      role: 'assistant',
+      createdAt: new Date(baseMs + turn * 2_000 + 1_000).toISOString(),
+      content:
+        turn === 1 ? 'earliest assistant historicNeedle preserved' : `assistant reply turn ${turn}`,
+    });
+  }
+  const sameUpdatedAt = new Date(baseMs + 201 * 2_000 + 1_000).toISOString();
+  // Tail window omits turn 1 (turns 2..201 only).
+  const tailMessages = fullMessages.slice(2);
+
+  for (const [name, storage] of [
+    ['sqlite', sqliteStorage],
+    ['pglite', pgHub.sessionSearch!],
+  ] as const) {
+    const sid = `s-p1-5-${name}`;
+    // Initial full index (allow 402 rows so turn 1 assistant is included in full coverage).
+    await storage.upsertSession(sid, sameUpdatedAt, fullMessages, {
+      coverage: 'full',
+      maxMessagesPerSession: 500,
+    });
+    // Same-version windowed tail refresh (history.before present).
+    await storage.upsertSession(sid, sameUpdatedAt, tailMessages, {
+      coverage: 'tail',
+      preserveHeadUserCount: 5,
+      maxMessagesPerSession: 400,
+    });
+
+    const visible = new Set([sid]);
+    const historicHit = await storage.search({
+      query: 'historicNeedle',
+      visibleSessionIds: visible,
+      limit: 5,
+    });
+    assert.equal(
+      historicHit.hits.length,
+      1,
+      `[${name}] turn-1 assistant historicNeedle must NOT be deleted by same-version tail refresh`,
+    );
+    const meta = await storage.getIndexedSessionMeta?.(sid);
+    assert.equal(meta?.coverage, 'full', `[${name}] coverage must remain 'full'`);
+  }
+});
+
+test('P2-1: SQLite >200 visible sessions short-word search scans by global message recency without starvation', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-p2-1-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const storage = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await storage.close();
+  });
+
+  const visible = new Set<string>();
+  const oldBaseMs = Date.parse('2026-12-01T00:00:00.000Z');
+  const recentSessionAt = '2026-12-27T05:00:00.000Z';
+
+  // Create 205 visible sessions; give 20 large noise sessions (with high session_id) 250 old messages each (5,000 rows > 4,000 budget).
+  for (let s = 0; s < 205; s += 1) {
+    const sid = `z-session-${String(s).padStart(4, '0')}`;
+    visible.add(sid);
+    if (s < 20) {
+      const noise = Array.from({ length: 250 }, (_, m) => ({
+        messageId: `n-${m}`,
+        role: 'user' as const,
+        createdAt: new Date(oldBaseMs + m * 1_000).toISOString(),
+        content: `noise padding entry ${m}`,
+      }));
+      await storage.upsertSession(sid, recentSessionAt, noise);
+    } else if (s === 204) {
+      // Target session with a smaller session_id ('a-target') would be starved if ordered by session_id DESC.
+      const targetId = 'a-target-recent-short-word';
+      visible.add(targetId);
+      await storage.upsertSession(targetId, recentSessionAt, [
+        {
+          messageId: 'm-go',
+          role: 'user',
+          createdAt: recentSessionAt,
+          content: 'let us run go build now',
+        },
+      ]);
+    } else {
+      await storage.upsertSession(sid, '2026-12-20T00:00:00.000Z', [
+        {
+          messageId: 'm-1',
+          role: 'user',
+          createdAt: '2026-12-20T00:00:00.000Z',
+          content: 'filler text without needle',
+        },
+      ]);
+    }
+  }
+
+  assert.ok(visible.size > 200);
+  const res = await storage.search({
+    query: 'go',
+    visibleSessionIds: visible,
+    limit: 5,
+  });
+  assert.equal(res.hits.length, 1);
+  assert.equal(res.hits[0]!.sessionId, 'a-target-recent-short-word');
+});
+
+test('P2-2 & P2-3: SSE read-cursor coalescing keeps monotonic max timestamp, resists 150 normal event bursts, and cleans all 4 listeners synchronously on backpressured socket destroy', async (t) => {
+  // Unit verification of monotonic merge (11:00 must never regress to 10:00).
+  const merged: Record<string, string> = {};
+  mergeMonotonicReadCursors(merged, { s1: '2026-12-27T11:00:00.000Z' });
+  mergeMonotonicReadCursors(merged, {
+    s1: '2026-12-27T10:00:00.000Z',
+    s2: '2026-12-27T10:30:00.000Z',
+  });
+  assert.equal(merged.s1, '2026-12-27T11:00:00.000Z');
+  assert.equal(merged.s2, '2026-12-27T10:30:00.000Z');
+
+  // Instrument all 4 listener categories on a real Fastify SSE server.
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-p2-2-3-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const store = new EventStore(dir);
+  t.after(() => store.close());
+
+  let storeListenerCount = 0;
+  let dirListenerCount = 0;
+  let busListenerCount = 0;
+  const origSub = store.subscribe.bind(store);
+  store.subscribe = ((fn) => {
+    storeListenerCount += 1;
+    const unsub = origSub(fn);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      storeListenerCount -= 1;
+      unsub();
+    };
+  }) as typeof store.subscribe;
+
+  const origDirSub = store.subscribeDirectoryChanges.bind(store);
+  store.subscribeDirectoryChanges = ((fn) => {
+    dirListenerCount += 1;
+    const unsub = origDirSub(fn);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      dirListenerCount -= 1;
+      unsub();
+    };
+  }) as typeof store.subscribeDirectoryChanges;
+
+  const rawBus = createMemoryHubEventBus({ instanceId: 'p2-bus' });
+  const instrumentedBus = {
+    ...rawBus,
+    subscribe(listener: Parameters<typeof rawBus.subscribe>[0]) {
+      busListenerCount += 1;
+      const unsub = rawBus.subscribe(listener);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        busListenerCount -= 1;
+        unsub();
+      };
+    },
+  };
+
+  const service = new PierService([], () => true);
+  const journal = new SendJournal(dir);
+  t.after(() => journal.close());
+
+  const app = buildServer({
+    service,
+    journal,
+    events: store,
+    eventBus: instrumentedBus,
+  });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const port = address.port;
+  t.after(async () => {
+    await app.close();
+  });
+
+  // Record baseline internal server listeners before any SSE client connects.
+  const baseStore = storeListenerCount;
+  const baseDir = dirListenerCount;
+  const baseBus = busListenerCount;
+
+  // Part 1 (P2-2): Open SSE client, publish read_cursors (11:00 then stale 10:00) + 150 queue bursts -> read_cursors must NOT be evicted and must deliver 11:00.
+  const sseAbort = new AbortController();
+  t.after(() => sseAbort.abort());
+  const res = await fetch(`http://127.0.0.1:${port}/api/events`, {
+    headers: {
+      Accept: 'text/event-stream',
+      Authorization: `Bearer ${journal.token}`,
+    },
+    signal: sseAbort.signal,
+  });
+  assert.equal(res.status, 200);
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let streamBuf = '';
+  const readUntil = async (predicate: (buf: string) => boolean, timeoutMs = 2_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate(streamBuf) && Date.now() < deadline) {
+      const chunk = await Promise.race([
+        reader.read(),
+        delay(50).then(() => ({ done: false, value: undefined })),
+      ]);
+      if (chunk.value) streamBuf += decoder.decode(chunk.value, { stream: true });
+    }
+  };
+  await readUntil((b) => b.includes('event: ready'));
+
+  await rawBus.publish({
+    type: 'session.read_cursors.updated',
+    principalId: 'admin',
+    cursors: { 's-p2-2': '2026-12-27T11:00:00.000Z' },
+  });
+  await rawBus.publish({
+    type: 'session.read_cursors.updated',
+    principalId: 'admin',
+    cursors: { 's-p2-2': '2026-12-27T10:00:00.000Z' },
+  });
+  for (let i = 0; i < 150; i += 1) {
+    await rawBus.publish({
+      type: 'session.queue.changed',
+      sessionId: `s-queue-${i}`,
+      queuedCount: i + 1,
+    });
+  }
+  await readUntil((b) => b.includes('session.read_cursors.updated'));
+  assert.ok(
+    streamBuf.includes('session.read_cursors.updated'),
+    'read-cursor update must survive 150 normal queue event bursts',
+  );
+  assert.ok(
+    streamBuf.includes('2026-12-27T11:00:00.000Z'),
+    'coalesced read-cursor update must preserve max timestamp 11:00',
+  );
+  sseAbort.abort();
+  await delay(60);
+
+  // Part 2 (P2-3): Raw TCP socket pauses reading under heavy SSE backpressure, then calls socket.destroy().
+  const rawSocket = net.createConnection({ host: '127.0.0.1', port });
+  await new Promise<void>((resolve, reject) => {
+    rawSocket.once('connect', resolve);
+    rawSocket.once('error', reject);
+  });
+  rawSocket.write(
+    `GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept: text/event-stream\r\nAuthorization: Bearer ${journal.token}\r\n\r\n`,
+  );
+  await new Promise<void>((resolve) => {
+    rawSocket.once('data', () => {
+      rawSocket.pause();
+      resolve();
+    });
+  });
+
+  // Confirm SSE listeners are attached above baseline.
+  assert.ok(storeListenerCount > baseStore, 'SSE connection should attach store listener');
+  assert.ok(dirListenerCount > baseDir, 'SSE connection should attach directory listener');
+  assert.ok(busListenerCount > baseBus, 'SSE connection should attach bus listener');
+
+  // Flood large plugin events to induce @fastify/sse backpressure, then abruptly destroy socket.
+  const bigPayload = 'x'.repeat(16_384);
+  for (let i = 0; i < 40; i += 1) {
+    store.publishPluginEvent('backpressure-test', {
+      type: 'bp.frame',
+      sessionId: 's-bp',
+      payload: { idx: i, pad: bigPayload },
+    });
+  }
+  await delay(30);
+  rawSocket.destroy();
+
+  const cleanupDeadline = Date.now() + 2_000;
+  while (
+    (storeListenerCount !== baseStore ||
+      dirListenerCount !== baseDir ||
+      busListenerCount !== baseBus) &&
+    Date.now() < cleanupDeadline
+  ) {
+    await delay(20);
+  }
+
+  assert.equal(
+    storeListenerCount,
+    baseStore,
+    'store listeners must return to baseline after backpressured socket destroy',
+  );
+  assert.equal(
+    dirListenerCount,
+    baseDir,
+    'directory listeners must return to baseline after backpressured socket destroy',
+  );
+  assert.equal(
+    busListenerCount,
+    baseBus,
+    'eventBus listeners must return to baseline after backpressured socket destroy',
+  );
+
+  // Part 3 (P2-3 deterministic): stuck/unresolved backpressured reply.sse.send() destroyed via req.raw close
+  // MUST synchronously tear down all 4 listener categories (store, directory, eventBus, maintenanceListeners).
+  let routeHandler!: (req: unknown, reply: unknown) => Promise<unknown>;
+  const fakeApi = {
+    get(
+      _path: string,
+      _opts: unknown,
+      handler: (req: unknown, reply: unknown) => Promise<unknown>,
+    ) {
+      routeHandler = handler;
+    },
+  };
+  const directMaintenance = new Set<
+    (notice?: import('../packages/core/src/index.ts').DeviceMaintenance) => Promise<void>
+  >();
+  const directShutdown = new AbortController();
+  eventRoutes(
+    fakeApi as never,
+    store,
+    service,
+    directShutdown.signal,
+    undefined,
+    undefined,
+    undefined,
+    instrumentedBus,
+    directMaintenance,
+  );
+
+  const reqRaw = new EventEmitter() as EventEmitter & { destroyed: boolean };
+  reqRaw.destroyed = false;
+  const replyRaw = new EventEmitter() as EventEmitter & { destroyed: boolean };
+  replyRaw.destroyed = false;
+  let sendEntered!: () => void;
+  const sendEnteredPromise = new Promise<void>((resolve) => {
+    sendEntered = resolve;
+  });
+
+  // Intentionally never resolve `send()` to simulate @fastify/sse backpressure hang on destroyed socket.
+  const stuckReply = {
+    raw: replyRaw,
+    sse: {
+      isConnected: true,
+      lastEventId: undefined,
+      onClose: () => {},
+      send: () => {
+        sendEntered();
+        return new Promise<void>(() => {});
+      },
+    },
+  };
+  const fakeReq = { query: {}, raw: reqRaw };
+
+  void routeHandler(fakeReq, stuckReply);
+  await sendEnteredPromise;
+
+  assert.equal(storeListenerCount, baseStore + 1);
+  assert.equal(dirListenerCount, baseDir + 1);
+  assert.equal(busListenerCount, baseBus + 1);
+  assert.equal(directMaintenance.size, 1);
+
+  // Simulate abrupt socket destroy while `await reply.sse.send()` remains unresolved forever.
+  reqRaw.destroyed = true;
+  reqRaw.emit('close');
+
+  assert.equal(
+    storeListenerCount,
+    baseStore,
+    'P2-3 store listener must synchronously detach on req.raw close',
+  );
+  assert.equal(
+    dirListenerCount,
+    baseDir,
+    'P2-3 directory listener must synchronously detach on req.raw close',
+  );
+  assert.equal(
+    busListenerCount,
+    baseBus,
+    'P2-3 eventBus listener must synchronously detach on req.raw close',
+  );
+  assert.equal(
+    directMaintenance.size,
+    0,
+    'P2-3 maintenanceListeners must synchronously drop to 0 on req.raw close',
+  );
 });

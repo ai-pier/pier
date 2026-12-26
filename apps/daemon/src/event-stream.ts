@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import type { PierEvent } from '@ai-pier/core';
+import { compareIsoTimestamps, type PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
@@ -23,40 +23,35 @@ interface EphemeralItem {
   requiresSessionAuth: boolean;
 }
 
-function enqueueEphemeralItem(queue: EphemeralItem[], next: EphemeralItem): void {
-  if (queue.length < MAX_EPHEMERAL_QUEUE) {
-    queue.push(next);
-    return;
-  }
-  // Never drop read-cursor updates under backpressure: coalesce into an existing queued frame
-  // for the same principal instead of evicting older cursor batches.
-  if (next.event.type === 'session.read_cursors.updated') {
-    const nextPayload = next.event.payload as
-      | { principalId?: string; cursors?: Record<string, string> }
-      | undefined;
-    if (nextPayload?.principalId && nextPayload.cursors) {
-      for (let i = queue.length - 1; i >= 0; i -= 1) {
-        const existing = queue[i]!;
-        if (existing.event.type !== 'session.read_cursors.updated') continue;
-        const existingPayload = existing.event.payload as
-          | { principalId?: string; cursors?: Record<string, string> }
-          | undefined;
-        if (existingPayload?.principalId === nextPayload.principalId && existingPayload.cursors) {
-          for (const [sid, readAt] of Object.entries(nextPayload.cursors)) {
-            if (!isForbiddenReadCursorKey(sid)) {
-              existingPayload.cursors[sid] = readAt;
-            }
-          }
-          existing.event = {
-            ...existing.event,
-            observedAt: next.event.observedAt,
-          };
-          return;
-        }
-      }
+interface PendingReadCursorSlot {
+  cursors: Record<string, string>;
+  observedAt: string;
+}
+
+/**
+ * Merge incoming read-cursor timestamps monotonically into `target` so backpressure
+ * coalescing never regresses a newer read timestamp back to an older one (P2-2).
+ */
+export function mergeMonotonicReadCursors(
+  target: Record<string, string>,
+  incoming: Readonly<Record<string, string>>,
+): boolean {
+  let updated = false;
+  for (const [sid, readAt] of Object.entries(incoming)) {
+    if (isForbiddenReadCursorKey(sid) || !readAt) continue;
+    const prev = target[sid];
+    if (!prev || compareIsoTimestamps(readAt, prev) > 0) {
+      target[sid] = readAt;
+      updated = true;
     }
   }
-  queue.shift();
+  return updated;
+}
+
+function enqueueEphemeralItem(queue: EphemeralItem[], next: EphemeralItem): void {
+  if (queue.length >= MAX_EPHEMERAL_QUEUE) {
+    queue.shift();
+  }
   queue.push(next);
 }
 
@@ -101,7 +96,6 @@ export function eventRoutes(
       if (since != null && !/^[0-9]{1,15}$/.test(since))
         return reply.code(400).send({ error: { code: 'invalid_cursor', message: '事件游标无效' } });
       const closed = new AbortController();
-      reply.sse.onClose(() => closed.abort());
       const signal = AbortSignal.any([closed.signal, shutdown]);
       const sessionFilter = req.query.session;
 
@@ -116,7 +110,17 @@ export function eventRoutes(
         }
       };
 
+      // Dedicated per-principal monotonic read-cursor coalescing slot so bursts of normal
+      // ephemeral events can NEVER evict pending read-cursor sync updates (P2-2).
+      const pendingReadCursors = new Map<string, PendingReadCursorSlot>();
       const ephemeralQueue: EphemeralItem[] = [];
+
+      const hasPendingEphemeral = () => pendingReadCursors.size > 0 || ephemeralQueue.length > 0;
+
+      const announce = async (notice?: import('@ai-pier/core').DeviceMaintenance) => {
+        if (!signal.aborted && reply.sse.isConnected)
+          await reply.sse.send({ event: 'maintenance', data: { notice: notice ?? null } });
+      };
 
       // Persistent event-driven wake subscriptions (in-process EventStore + cross-instance HubEventBus)
       // eliminate per-connection 100ms idle DB polling while keeping delivery latency sub-millisecond.
@@ -162,28 +166,20 @@ export function eventRoutes(
             }
           } else {
             for (const [sid, readAt] of Object.entries(message.cursors)) {
-              if (!isForbiddenReadCursorKey(sid)) {
+              if (!isForbiddenReadCursorKey(sid) && readAt) {
                 filteredCursors[sid] = readAt;
               }
             }
           }
-          const sessionIds = Object.keys(filteredCursors);
-          if (!sessionIds.length) return;
-          enqueueEphemeralItem(ephemeralQueue, {
-            requiresSessionAuth: false,
-            event: {
-              cursor: 0,
-              type: 'session.read_cursors.updated',
-              sessionId: sessionIds[0],
-              agent: 'pier',
-              source: 'snapshot',
-              observedAt: new Date().toISOString(),
-              payload: {
-                principalId: message.principalId,
-                cursors: filteredCursors,
-              },
-            },
-          });
+          if (!Object.keys(filteredCursors).length) return;
+          let slot = pendingReadCursors.get(message.principalId);
+          if (!slot) {
+            slot = { cursors: createSafeCursorMap(), observedAt: new Date().toISOString() };
+            pendingReadCursors.set(message.principalId, slot);
+          }
+          if (mergeMonotonicReadCursors(slot.cursors, filteredCursors)) {
+            slot.observedAt = new Date().toISOString();
+          }
           wake();
           return;
         }
@@ -206,9 +202,44 @@ export function eventRoutes(
           wake();
         }
       });
+      maintenanceListeners?.add(announce);
+
+      // Idempotent synchronous teardown bound to socket close, SSE close, abort, and finally
+      // so an unresolved backpressured `reply.sse.send()` destroyed mid-flight can NEVER leak
+      // any of the 4 listener registrations (P2-3).
+      let cleanedUp = false;
+      const onDisconnect = () => {
+        if (!closed.signal.aborted) closed.abort();
+        cleanup();
+      };
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        signal.removeEventListener('abort', onDisconnect);
+        req.raw.off('close', onDisconnect);
+        req.raw.off('aborted', onDisconnect);
+        reply.raw.off('close', onDisconnect);
+        unsubscribeStore();
+        unsubscribeDirectory?.();
+        unsubscribeBus?.();
+        maintenanceListeners?.delete(announce);
+        pendingReadCursors.clear();
+        ephemeralQueue.length = 0;
+        wake();
+      };
+
+      reply.sse.onClose(onDisconnect);
+      signal.addEventListener('abort', onDisconnect, { once: true });
+      req.raw.once('close', onDisconnect);
+      req.raw.once('aborted', onDisconnect);
+      reply.raw.once('close', onDisconnect);
+      if (signal.aborted || req.raw.destroyed || reply.raw.destroyed) {
+        onDisconnect();
+        return;
+      }
 
       const waitForWake = (timeoutMs: number): Promise<'woken' | 'timeout'> => {
-        if (signal.aborted || storeDirty || directoryDirty || ephemeralQueue.length > 0) {
+        if (signal.aborted || storeDirty || directoryDirty || hasPendingEphemeral()) {
           return Promise.resolve('woken');
         }
         return new Promise<'woken' | 'timeout'>((resolve) => {
@@ -230,18 +261,13 @@ export function eventRoutes(
         });
       };
 
-      const announce = async (notice?: import('@ai-pier/core').DeviceMaintenance) => {
-        if (!signal.aborted && reply.sse.isConnected)
-          await reply.sse.send({ event: 'maintenance', data: { notice: notice ?? null } });
-      };
-      maintenanceListeners?.add(announce);
-
       try {
         let cursor = since == null ? (await store.bounds()).last : Number(since);
         let directoryRevision = await store.directoryRevision();
         let lastHeartbeatAt = Date.now();
         let page = await store.replay(cursor, sessionFilter);
         if (page.reset !== undefined) cursor = page.reset;
+        if (signal.aborted || !reply.sse.isConnected) return;
         await reply.sse.send({
           event: page.reset === undefined ? 'ready' : 'reset',
           id: String(cursor),
@@ -269,6 +295,7 @@ export function eventRoutes(
           if (page.rows.length > 0) {
             await service.refreshOwnershipLedger();
             for (const { cwd, event } of page.rows) {
+              if (signal.aborted || !reply.sse.isConnected) break;
               cursor = event.cursor;
               if (event.source === 'plugin') {
                 if (canReceivePluginEvent && !(await canReceivePluginEvent(req, event))) continue;
@@ -291,12 +318,35 @@ export function eventRoutes(
               if (visible) await reply.sse.send({ id: String(cursor), event: 'pier', data: event });
             }
           }
+          while (pendingReadCursors.size > 0 && !signal.aborted && reply.sse.isConnected) {
+            const firstEntry = pendingReadCursors.entries().next().value as
+              | [string, PendingReadCursorSlot]
+              | undefined;
+            if (!firstEntry) break;
+            const [principalId, slot] = firstEntry;
+            pendingReadCursors.delete(principalId);
+            const sessionIds = Object.keys(slot.cursors);
+            if (!sessionIds.length) continue;
+            const cursorEvent: PierEvent = {
+              cursor: 0,
+              type: 'session.read_cursors.updated',
+              sessionId: sessionIds[0]!,
+              agent: 'pier',
+              source: 'snapshot',
+              observedAt: slot.observedAt,
+              payload: {
+                principalId,
+                cursors: slot.cursors,
+              },
+            };
+            // Intentionally omit SSE `id` so ephemeral bus frames never overwrite Last-Event-ID.
+            await reply.sse.send({ event: 'pier', data: cursorEvent });
+          }
           while (ephemeralQueue.length > 0 && !signal.aborted && reply.sse.isConnected) {
             const item = ephemeralQueue.shift()!;
             if (item.requiresSessionAuth && canReceiveEvent) {
               if (!(await canReceiveEvent(req, item.event.sessionId, ''))) continue;
             }
-            // Intentionally omit SSE `id` so ephemeral bus frames never overwrite Last-Event-ID.
             await reply.sse.send({ event: 'pier', data: item.event });
           }
 
@@ -334,10 +384,7 @@ export function eventRoutes(
       } catch (error) {
         if (!signal.aborted) throw error;
       } finally {
-        unsubscribeStore();
-        unsubscribeDirectory?.();
-        unsubscribeBus?.();
-        maintenanceListeners?.delete(announce);
+        cleanup();
       }
     },
   );

@@ -95,7 +95,7 @@ async function bundleHarness() {
 
     function Harness() {
       const [theme, setTheme] = useState(window.__TRACK77_THEME__ || 'light');
-      const [selected, setSelected] = useState(sessions[0]?.id);
+      const [selected, setSelected] = useState(window.__TRACK77_INITIAL_SELECTED__ || sessions[0]?.id);
       const [openedMatches, setOpenedMatches] = useState([]);
       const paletteRef = useRef(null);
 
@@ -236,6 +236,9 @@ test('E27 & E29 (Playwright 1440x900 & 390x844 light/dark): 25x100 grouped virtu
     const page = await context.newPage();
     await page.addInitScript((theme) => {
       (window as unknown as Record<string, unknown>).__TRACK77_THEME__ = theme;
+      // P2-4: Pre-select a deep session (group 15, item 50) before first mount of grouped virtual list.
+      (window as unknown as Record<string, unknown>).__TRACK77_INITIAL_SELECTED__ =
+        'local.codex.g15-s50';
     }, vp.theme);
     await page.goto(url, { waitUntil: 'networkidle' });
 
@@ -247,6 +250,17 @@ test('E27 & E29 (Playwright 1440x900 & 390x844 light/dark): 25x100 grouped virtu
     const virtualList = page.getByTestId('grouped-virtual-list');
     await virtualList.waitFor({ state: 'visible', timeout: 10_000 });
 
+    // P2-4: Deep pre-selected session must scroll into view and mount on initial grouped mount!
+    const selectedItem = page
+      .locator('.session-list > li')
+      .filter({ hasText: 'Group 15 Session 50' });
+    await selectedItem.waitFor({ state: 'visible', timeout: 5_000 });
+    const initialScrollTop = await page.locator('.side-scroll').evaluate((el) => el.scrollTop);
+    assert.ok(
+      initialScrollTop > 1_000,
+      `[${vp.name}] P2-4 initial mount must scroll deep selected session into view (scrollTop=${initialScrollTop})`,
+    );
+
     const totalRowsAttr = Number(await virtualList.getAttribute('data-total-rows'));
     assert.equal(totalRowsAttr, 2_525, `[${vp.name}] expected 25 headers + 2500 sessions = 2525`);
 
@@ -257,6 +271,22 @@ test('E27 & E29 (Playwright 1440x900 & 390x844 light/dark): 25x100 grouped virtu
       mountedTotal > 0 && mountedTotal <= 150,
       `[${vp.name}] mounted DOM rows (${mountedTotal}) must be > 0 and <= 150`,
     );
+
+    // P2-6: Sidebar content search clears synchronously when query shrinks below threshold (e.g. "alpha" -> "a").
+    const sidebarSearch = page.locator('.side-tools input[type="search"]').first();
+    await sidebarSearch.fill('alpha');
+    await page
+      .getByTestId('sidebar-content-match')
+      .first()
+      .waitFor({ state: 'visible', timeout: 5_000 });
+    await sidebarSearch.fill('a');
+    assert.equal(
+      await page.getByTestId('sidebar-content-match').count(),
+      0,
+      `[${vp.name}] P2-6 shrinking sidebar query below threshold must synchronously clear stale matches`,
+    );
+    await sidebarSearch.fill('');
+    await virtualList.waitFor({ state: 'visible', timeout: 5_000 });
 
     // Scroll deep into the list and verify virtualization advances and stays bounded <= 150.
     await page.locator('.side-scroll').evaluate((el) => {

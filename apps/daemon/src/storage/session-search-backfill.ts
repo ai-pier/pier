@@ -9,14 +9,26 @@ import type { PierService } from '@ai-pier/core/service';
 import type { SessionDirectory } from '../session-directory.ts';
 import type { EventStorage } from './event-types.ts';
 import {
-  buildSnippetAndRanges,
+  createPerSessionCoordinator,
+  isLocalSession,
+  isRemoteSessionId,
+  isSearchActivityEvent,
+  projectSessionContentMatches,
+  sortSessionTimestamp,
+  type PendingSessionRead,
+  type SessionIndexOutcome,
+} from './session-search-flight.ts';
+import {
   computeSearchContentFingerprint,
   extractSearchableMessages,
-  parseSearchTerms,
   SESSION_SEARCH_HEAD_USER_MESSAGES,
 } from './session-search-text.ts';
 import { SqliteSessionSearchIndex } from './session-search-index.ts';
-import type { SessionSearchCheckpointMode, SessionSearchStorage } from './session-search-types.ts';
+import type {
+  SessionSearchCheckpointMode,
+  SessionSearchCoverage,
+  SessionSearchStorage,
+} from './session-search-types.ts';
 
 export interface SessionSearchBackfillStats {
   indexed: number;
@@ -72,20 +84,6 @@ const BACKFILL_PASSIVE_CHECKPOINT_INTERVAL = 50;
 const INCREMENTAL_PASSIVE_CHECKPOINT_INTERVAL = 50;
 const INCREMENTAL_TRUNCATE_CHECKPOINT_INTERVAL = 200;
 
-function isRemoteSessionId(sessionId: string): boolean {
-  return sessionId.startsWith('device.');
-}
-
-function isLocalSession(session: Pick<Session, 'id' | 'device'>): boolean {
-  return !session.device && !isRemoteSessionId(session.id);
-}
-
-function sortTimestamp(value: string | undefined): number {
-  if (!value) return -Infinity;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? -Infinity : parsed;
-}
-
 export function createSessionSearchCoordinator(
   options: SessionSearchCoordinatorOptions,
 ): SessionSearchCoordinator {
@@ -116,20 +114,9 @@ export function createSessionSearchCoordinator(
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
   const activeSleepResolvers = new Set<() => void>();
   const inFlightOps = new Set<Promise<unknown>>();
-  const sessionLocks = new Map<string, Promise<void>>();
-  const sessionEpochs = new Map<string, number>();
+  const perSession = createPerSessionCoordinator();
   const sessionFingerprints = new Map<string, string>();
-
-  function withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = sessionLocks.get(sessionId) ?? Promise.resolve();
-    const run = prev.then(fn, fn);
-    const cleanup = () => {
-      if (sessionLocks.get(sessionId) === tail) sessionLocks.delete(sessionId);
-    };
-    const tail = run.then(cleanup, cleanup);
-    sessionLocks.set(sessionId, tail);
-    return run;
-  }
+  const needsRepairSessions = new Set<string>();
 
   function track<T>(promise: Promise<T>): Promise<T> {
     inFlightOps.add(promise);
@@ -141,9 +128,7 @@ export function createSessionSearchCoordinator(
   }
 
   function sleepUnref(ms: number): Promise<void> {
-    if (closed || ms <= 0) {
-      return new Promise((resolve) => setImmediate(resolve));
-    }
+    if (closed || ms <= 0) return new Promise((resolve) => setImmediate(resolve));
     return new Promise((resolve) => {
       const done = () => {
         activeTimers.delete(timer);
@@ -168,15 +153,26 @@ export function createSessionSearchCoordinator(
   async function ensureIndexedCache(): Promise<Map<string, string>> {
     if (indexedCache) return indexedCache;
     if (!cacheLoadPromise) {
-      cacheLoadPromise = storage
-        .getAllIndexedUpdatedAt()
-        .then((loaded) => {
+      cacheLoadPromise = (async () => {
+        const metaMap = await storage.getAllIndexedMeta?.();
+        if (metaMap) {
+          const loaded = new Map<string, string>();
+          for (const [sid, meta] of metaMap) {
+            loaded.set(sid, meta.sessionUpdatedAt);
+            if (meta.contentFingerprint) sessionFingerprints.set(sid, meta.contentFingerprint);
+            if (meta.sessionUpdatedAt !== '' && meta.sessionUpdatedAtMs <= 0) {
+              needsRepairSessions.add(sid);
+            }
+          }
           indexedCache = loaded;
           return loaded;
-        })
-        .finally(() => {
-          cacheLoadPromise = undefined;
-        });
+        }
+        const loaded = await storage.getAllIndexedUpdatedAt();
+        indexedCache = loaded;
+        return loaded;
+      })().finally(() => {
+        cacheLoadPromise = undefined;
+      });
     }
     return cacheLoadPromise;
   }
@@ -194,9 +190,7 @@ export function createSessionSearchCoordinator(
     void track(
       (async () => {
         try {
-          if (!closed && !indexing) {
-            await storage.checkpoint?.(mode);
-          }
+          if (!closed && !indexing) await storage.checkpoint?.(mode);
         } catch (error) {
           if (!closed) {
             log?.debug(
@@ -213,49 +207,60 @@ export function createSessionSearchCoordinator(
     sessionId: string,
     updatedAt: string,
     detail: Detail,
+    expectedIndexVersion?: number,
   ): Promise<boolean> {
     const rows = extractSearchableMessages(detail);
+    const isWindowed = Boolean(detail.history?.before);
+    const coverage: SessionSearchCoverage = isWindowed ? 'tail' : 'full';
     const fingerprint = computeSearchContentFingerprint(rows);
+    const needsRepair = needsRepairSessions.has(sessionId);
     if (
+      !needsRepair &&
+      !isWindowed &&
       updatedAt &&
       indexedCache?.get(sessionId) === updatedAt &&
       sessionFingerprints.get(sessionId) === fingerprint
     ) {
       return false;
     }
-    // Bounded backfill reads only the newest `BACKFILL_RECENT_TURNS` turns. When `detail.history?.before`
-    // is present (truncated tail window), ask storage to preserve the earliest existing `user` prompts
-    // already indexed for this session so sliding windows never evict opening goals.
-    const upsertOptions = detail.history?.before
-      ? { preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES }
-      : undefined;
-    const changed = await storage.upsertSession(sessionId, updatedAt, rows, upsertOptions);
+    const changed = await storage.upsertSession(sessionId, updatedAt, rows, {
+      ...(isWindowed ? { preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES } : {}),
+      coverage,
+      ...(expectedIndexVersion !== undefined ? { expectedIndexVersion } : {}),
+    });
     if (changed) {
+      needsRepairSessions.delete(sessionId);
       if (indexedCache) indexedCache.set(sessionId, updatedAt);
-      sessionFingerprints.set(sessionId, fingerprint);
+      if (!isWindowed) sessionFingerprints.set(sessionId, fingerprint);
+      else sessionFingerprints.delete(sessionId);
       scheduleIncrementalMaintenance();
-    } else if (updatedAt && indexedCache?.get(sessionId) === updatedAt) {
+    } else if (!isWindowed && updatedAt && indexedCache?.get(sessionId) === updatedAt) {
       sessionFingerprints.set(sessionId, fingerprint);
     }
     return changed;
   }
 
-  async function indexFullLocalSession(
+  async function runSingleReadPass(
     sessionId: string,
-    expectedUpdatedAt?: string,
-    opts?: { forceCheck?: boolean },
-  ): Promise<'indexed' | 'skipped' | 'failed'> {
+    req: PendingSessionRead,
+  ): Promise<SessionIndexOutcome> {
     if (closed || !sessionId || isRemoteSessionId(sessionId)) return 'skipped';
     try {
       const cache = await ensureIndexedCache();
       if (closed) return 'skipped';
-      if (!opts?.forceCheck && expectedUpdatedAt && cache.get(sessionId) === expectedUpdatedAt) {
+      if (
+        !req.forceCheck &&
+        !needsRepairSessions.has(sessionId) &&
+        req.expectedUpdatedAt &&
+        cache.get(sessionId) === req.expectedUpdatedAt
+      ) {
         return 'skipped';
       }
       await waitForSearchPriority();
       if (closed) return 'skipped';
-      const readEpoch = sessionEpochs.get(sessionId) ?? 0;
-      // Bounded local-only read caps heap/RSS during cold backfill while covering 400 recent messages.
+      const readEpoch = perSession.getEpoch(sessionId);
+      const persistedMeta = await storage.getIndexedSessionMeta?.(sessionId);
+      const expectedIndexVersion = persistedMeta?.indexVersion ?? 0;
       const detail = await service.readBoundedLocal(sessionId, {
         recentTurns: BACKFILL_RECENT_TURNS,
         toolBodies: 'on-demand',
@@ -263,31 +268,37 @@ export function createSessionSearchCoordinator(
         proseOnly: true,
       });
       if (closed) return 'skipped';
-      return await withSessionLock(sessionId, async () => {
-        if (closed) return 'skipped' as const;
-        // A newer foreground detail or activity index committed while this backfill read was paused.
-        if ((sessionEpochs.get(sessionId) ?? 0) !== readEpoch) {
-          return 'skipped' as const;
-        }
-        const updatedAt = detail.session.updatedAt || expectedUpdatedAt || '';
-        const changed = await upsertCached(sessionId, updatedAt, detail);
-        if (changed) {
-          sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
-        }
+      return await perSession.withCommitLock(sessionId, async () => {
+        if (closed || perSession.getEpoch(sessionId) !== readEpoch) return 'skipped' as const;
+        const updatedAt = detail.session.updatedAt || req.expectedUpdatedAt || '';
+        const changed = await upsertCached(sessionId, updatedAt, detail, expectedIndexVersion);
+        if (changed) perSession.bumpEpoch(sessionId);
         return changed ? ('indexed' as const) : ('skipped' as const);
       });
     } catch (error) {
       if (!closed) {
         log?.debug(
-          {
-            sessionId,
-            error: error instanceof Error ? error.message : String(error),
-          },
+          { sessionId, error: error instanceof Error ? error.message : String(error) },
           'pier.search.index_session_skipped',
         );
       }
       return 'failed';
     }
+  }
+
+  function indexFullLocalSession(
+    sessionId: string,
+    expectedUpdatedAt?: string,
+    opts?: { forceCheck?: boolean },
+  ): Promise<SessionIndexOutcome> {
+    if (closed || !sessionId || isRemoteSessionId(sessionId)) return Promise.resolve('skipped');
+    return perSession.scheduleRead(
+      sessionId,
+      { expectedUpdatedAt, forceCheck: Boolean(opts?.forceCheck) },
+      runSingleReadPass,
+      track,
+      () => closed,
+    );
   }
 
   function notifySessionActivity(sessionId: string): void {
@@ -297,8 +308,7 @@ export function createSessionSearchCoordinator(
     if (prev) clearTimeout(prev);
     const timer = setTimeout(() => {
       pendingDebounces.delete(id);
-      if (closed) return;
-      void track(indexFullLocalSession(id, undefined, { forceCheck: true }));
+      if (!closed) void indexFullLocalSession(id, undefined, { forceCheck: true });
     }, debounceMs);
     timer.unref();
     pendingDebounces.set(id, timer);
@@ -311,28 +321,32 @@ export function createSessionSearchCoordinator(
     const local = isLocalSession(detail.session);
     const updatedAt = detail.session.updatedAt || '';
 
-    if (isWindowed && !local) {
-      // Never lock a remote session's updatedAt with only a partial tail window.
-      return;
-    }
+    if (isWindowed && !local) return;
 
     if (isWindowed && local) {
       void track(
-        withSessionLock(sessionId, async () => {
+        perSession.withCommitLock(sessionId, async () => {
           try {
             const cache = await ensureIndexedCache();
             if (closed) return;
-            if (updatedAt && cache.get(sessionId) === updatedAt) return;
+            if (
+              updatedAt &&
+              cache.get(sessionId) === updatedAt &&
+              !needsRepairSessions.has(sessionId)
+            ) {
+              return;
+            }
             const hadCached = cache.has(sessionId);
             if (!hadCached) {
               const rows = extractSearchableMessages(detail);
               if (rows.length > 0) {
                 const changed = await storage.upsertSession(sessionId, '', rows, {
                   preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES,
+                  coverage: 'tail',
                 });
                 if (changed) {
                   cache.set(sessionId, '');
-                  sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
+                  perSession.bumpEpoch(sessionId);
                 }
               }
             }
@@ -348,15 +362,13 @@ export function createSessionSearchCoordinator(
     }
 
     void track(
-      withSessionLock(sessionId, async () => {
+      perSession.withCommitLock(sessionId, async () => {
         try {
           if (closed) return;
           await ensureIndexedCache();
           if (closed) return;
           const changed = await upsertCached(sessionId, updatedAt, detail);
-          if (changed) {
-            sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
-          }
+          if (changed) perSession.bumpEpoch(sessionId);
         } catch {
           /* Best-effort opportunistic indexing */
         }
@@ -378,7 +390,7 @@ export function createSessionSearchCoordinator(
         if (closed) return { indexed, skipped, failed };
         const locals = list.sessions
           .filter(isLocalSession)
-          .sort((a, b) => sortTimestamp(b.updatedAt) - sortTimestamp(a.updatedAt));
+          .sort((a, b) => sortSessionTimestamp(b.updatedAt) - sortSessionTimestamp(a.updatedAt));
 
         const hasLocalBlockingIssue = list.issues.some(
           (issue) =>
@@ -389,11 +401,12 @@ export function createSessionSearchCoordinator(
           for (const indexedId of [...cache.keys()]) {
             if (closed) break;
             if (isRemoteSessionId(indexedId) || currentLocalIds.has(indexedId)) continue;
-            await withSessionLock(indexedId, async () => {
+            await perSession.withCommitLock(indexedId, async () => {
               await storage.deleteSession(indexedId);
               cache.delete(indexedId);
               sessionFingerprints.delete(indexedId);
-              sessionEpochs.set(indexedId, (sessionEpochs.get(indexedId) ?? 0) + 1);
+              needsRepairSessions.delete(indexedId);
+              perSession.bumpEpoch(indexedId);
             });
             deleted += 1;
           }
@@ -401,7 +414,11 @@ export function createSessionSearchCoordinator(
 
         for (const session of locals) {
           if (closed) break;
-          if (session.updatedAt && cache.get(session.id) === session.updatedAt) {
+          if (
+            !needsRepairSessions.has(session.id) &&
+            session.updatedAt &&
+            cache.get(session.id) === session.updatedAt
+          ) {
             skipped += 1;
             continue;
           }
@@ -454,23 +471,18 @@ export function createSessionSearchCoordinator(
     unsubscribeEvents = events.subscribe(({ event }) => {
       if (closed) return;
       const sid = event.sessionId?.trim();
-      if (!sid || isRemoteSessionId(sid)) return;
-      if (
-        event.type === 'turn.completed' ||
-        event.type === 'turn.failed' ||
-        event.type === 'turn.interrupted' ||
-        event.type === 'session.discovered' ||
-        event.type === 'session.updated'
-      ) {
+      if (sid && !isRemoteSessionId(sid) && isSearchActivityEvent(event.type)) {
         notifySessionActivity(sid);
       }
     });
     if (initialDelayMs !== null) {
-      const delay = Math.max(0, initialDelayMs);
-      startTimer = setTimeout(() => {
-        startTimer = undefined;
-        if (!closed) void backfillOnce();
-      }, delay);
+      startTimer = setTimeout(
+        () => {
+          startTimer = undefined;
+          if (!closed) void backfillOnce();
+        },
+        Math.max(0, initialDelayMs),
+      );
       startTimer.unref();
     }
   }
@@ -479,11 +491,7 @@ export function createSessionSearchCoordinator(
     visibleSessionIds: ReadonlySet<string>,
   ): Promise<SessionContentIndexStatus> {
     const indexedSessions = closed ? 0 : await storage.countIndexedSessions(visibleSessionIds);
-    return {
-      indexedSessions,
-      totalSessions: visibleSessionIds.size,
-      indexing,
-    };
+    return { indexedSessions, totalSessions: visibleSessionIds.size, indexing };
   }
 
   async function getRevision(): Promise<string> {
@@ -499,46 +507,16 @@ export function createSessionSearchCoordinator(
     contentIndex: SessionContentIndexStatus;
     revision: string;
   }> {
-    if (input.query.trim()) {
-      lastSearchAt = Date.now();
-    }
+    if (input.query.trim()) lastSearchAt = Date.now();
     const visibleIds = new Set(input.visibleSessions.keys());
     const [result, contentIndex] = await Promise.all([
       closed
         ? Promise.resolve({ hits: [], revision: 'closed' })
-        : storage.search({
-            query: input.query,
-            visibleSessionIds: visibleIds,
-            limit: input.limit,
-          }),
+        : storage.search({ query: input.query, visibleSessionIds: visibleIds, limit: input.limit }),
       getStatus(visibleIds),
     ]);
-    const { terms } = parseSearchTerms(input.query);
-    const contentMatches: SessionContentMatch[] = [];
-    for (const hit of result.hits) {
-      const session = input.visibleSessions.get(hit.sessionId);
-      if (!session) continue;
-      const { snippet, matchRanges } = buildSnippetAndRanges(hit.content, terms);
-      contentMatches.push({
-        sessionId: hit.sessionId,
-        messageId: hit.messageId,
-        role: hit.role,
-        snippet,
-        matchRanges,
-        ...(hit.createdAt && { matchedAt: hit.createdAt }),
-        sessionTitle: session.title,
-        agent: session.agent,
-        cwd: session.cwd,
-        ...(session.device && {
-          device: (() => {
-            const { lastSeen: _heartbeat, ...device } = session.device;
-            return device;
-          })(),
-        }),
-      });
-    }
     return {
-      contentMatches,
+      contentMatches: projectSessionContentMatches(input.query, result.hits, input.visibleSessions),
       contentIndex,
       revision: result.revision,
     };
@@ -562,8 +540,8 @@ export function createSessionSearchCoordinator(
     if (inFlightOps.size > 0) await Promise.allSettled([...inFlightOps]);
     indexedCache?.clear();
     sessionFingerprints.clear();
-    sessionEpochs.clear();
-    sessionLocks.clear();
+    perSession.clear();
+    needsRepairSessions.clear();
     if (ownsStorage) await storage.close();
   }
 

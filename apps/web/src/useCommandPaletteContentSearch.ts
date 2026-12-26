@@ -166,12 +166,13 @@ export function useCommandPaletteContentSearch(options: {
     };
   }, [client, isOpen, trimmed, normalizedQuery, eligible]);
 
-  const isStale = isOpen && Boolean(client) && eligible && state.resultsQuery !== normalizedQuery;
+  const shouldShowResults = isOpen && Boolean(client) && eligible;
+  const isStale = shouldShowResults && state.resultsQuery !== normalizedQuery;
   return {
-    matches: isStale ? EMPTY_MATCHES : state.matches,
-    loading: isStale ? true : state.loading,
-    resultsQuery: state.resultsQuery,
+    matches: !shouldShowResults || isStale ? EMPTY_MATCHES : state.matches,
+    loading: !shouldShowResults ? false : isStale ? true : state.loading,
+    resultsQuery: shouldShowResults ? state.resultsQuery : '',
     isStale,
-    indexStatus: state.indexStatus,
+    indexStatus: shouldShowResults ? state.indexStatus : undefined,
   };
 }

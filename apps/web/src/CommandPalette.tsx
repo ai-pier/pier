@@ -220,12 +220,14 @@ export function CommandPalette({
   ]);
 
   const runCommand = (cmd: PierRegisteredCommand) => {
+    if (!commandsFresh) return;
     closePalette();
     setPaletteQuery('');
     afterMobileTraversal(() => void cmd.run());
   };
 
   const openContentMatch = (match: SessionContentMatch) => {
+    if (!contentFresh) return;
     closePalette();
     setPaletteQuery('');
     afterMobileTraversal(() => onSelectContentMatch?.(match.sessionId, match.messageId));
@@ -338,6 +340,7 @@ export function CommandPalette({
                     key={cmd.key}
                     type="button"
                     role="option"
+                    disabled={!commandsFresh}
                     aria-selected={idx === activeIndex}
                     className={
                       'command-palette-item' + (idx === activeIndex ? ' is-highlighted' : '')

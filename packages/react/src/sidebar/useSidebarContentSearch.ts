@@ -148,13 +148,14 @@ export function useSidebarContentSearch(options: {
     };
   }, [client, findFn, trimmed, eligible, agent, device, cacheKey]);
 
-  const isStale = Boolean(findFn) && eligible && state.resultsQuery !== cacheKey;
+  const shouldShowResults = Boolean(findFn) && eligible;
+  const isStale = shouldShowResults && state.resultsQuery !== cacheKey;
   return {
-    matches: isStale ? EMPTY_MATCHES : state.matches,
-    loading: isStale ? true : state.loading,
-    resultsQuery: state.resultsQuery,
+    matches: !shouldShowResults || isStale ? EMPTY_MATCHES : state.matches,
+    loading: !shouldShowResults ? false : isStale ? true : state.loading,
+    resultsQuery: shouldShowResults ? state.resultsQuery : '',
     isStale,
-    indexStatus: state.indexStatus,
+    indexStatus: shouldShowResults ? state.indexStatus : undefined,
   };
 }
 

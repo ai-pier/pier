@@ -428,12 +428,63 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     name: '018_session_search_monotonic_version_and_ordering',
     statements(schema) {
       const t = postgresTables(schema);
+      const isoPattern =
+        '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$';
       return [
         `ALTER TABLE ${t.sessionSearchSessions} ADD COLUMN IF NOT EXISTS session_updated_at_ms BIGINT NOT NULL DEFAULT 0`,
         `ALTER TABLE ${t.sessionSearchSessions} ADD COLUMN IF NOT EXISTS content_fingerprint TEXT NOT NULL DEFAULT ''`,
         `ALTER TABLE ${t.sessionSearchSessions} ADD COLUMN IF NOT EXISTS index_version BIGINT NOT NULL DEFAULT 0`,
+        `ALTER TABLE ${t.sessionSearchSessions} ADD COLUMN IF NOT EXISTS coverage TEXT NOT NULL DEFAULT 'full'`,
         `ALTER TABLE ${t.sessionSearchMessages} ADD COLUMN IF NOT EXISTS created_at_ms BIGINT NOT NULL DEFAULT 0`,
         `ALTER TABLE ${t.sessionSearchMessages} ADD COLUMN IF NOT EXISTS message_seq INTEGER NOT NULL DEFAULT 0`,
+        `UPDATE ${t.sessionSearchMessages}
+         SET created_at_ms = CASE
+           WHEN created_at ~ '${isoPattern}'
+           THEN FLOOR(EXTRACT(EPOCH FROM created_at::timestamptz) * 1000)::BIGINT
+           ELSE 0
+         END
+         WHERE created_at_ms = 0 AND created_at <> ''`,
+        `WITH ranked AS (
+           SELECT
+             session_id,
+             message_id,
+             (ROW_NUMBER() OVER (
+               PARTITION BY session_id
+               ORDER BY created_at_ms ASC, created_at ASC, message_id ASC
+             ) - 1)::INTEGER AS seq
+           FROM ${t.sessionSearchMessages}
+         )
+         UPDATE ${t.sessionSearchMessages} m
+         SET message_seq = r.seq
+         FROM ranked r
+         WHERE m.session_id = r.session_id
+           AND m.message_id = r.message_id`,
+        `WITH msg_max AS (
+           SELECT session_id, COALESCE(MAX(created_at_ms), 0) AS max_created_ms
+           FROM ${t.sessionSearchMessages}
+           GROUP BY session_id
+         )
+         UPDATE ${t.sessionSearchSessions} s
+         SET
+           session_updated_at_ms = CASE
+             WHEN s.session_updated_at ~ '${isoPattern}'
+             THEN FLOOR(EXTRACT(EPOCH FROM s.session_updated_at::timestamptz) * 1000)::BIGINT
+             ELSE COALESCE(mm.max_created_ms, 0)
+           END,
+           coverage = CASE WHEN s.session_updated_at = '' THEN 'tail' ELSE 'full' END,
+           index_version = CASE WHEN s.index_version = 0 AND s.message_count >= 0 THEN 1 ELSE s.index_version END
+         FROM msg_max mm
+         WHERE s.session_id = mm.session_id`,
+        `UPDATE ${t.sessionSearchSessions}
+         SET
+           session_updated_at_ms = CASE
+             WHEN session_updated_at ~ '${isoPattern}'
+             THEN FLOOR(EXTRACT(EPOCH FROM session_updated_at::timestamptz) * 1000)::BIGINT
+             ELSE 0
+           END,
+           coverage = CASE WHEN session_updated_at = '' THEN 'tail' ELSE 'full' END,
+           index_version = CASE WHEN index_version = 0 AND message_count >= 0 THEN 1 ELSE index_version END
+         WHERE session_updated_at_ms = 0 AND session_updated_at <> ''`,
         `CREATE INDEX IF NOT EXISTS pier_session_search_sessions_updated_idx
           ON ${t.sessionSearchSessions}(session_updated_at_ms DESC, session_id DESC)`,
         `CREATE INDEX IF NOT EXISTS pier_session_search_messages_session_order_idx

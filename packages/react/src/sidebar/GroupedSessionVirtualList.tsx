@@ -194,27 +194,37 @@ export function GroupedSessionVirtualList({
     };
   }, [scrollRef]);
 
-  // Keep selected session discoverable when selection jumps programmatically outside the window.
-  const prevSelectedRef = useRef<string | undefined>(selectedSessionId);
+  // Keep selected session discoverable on initial mount and whenever selection changes
+  // or re-enters the visible row set (e.g. expanding a group or clearing a filter) (P2-4).
+  const lastScrolledSelectionRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!selectedSessionId || prevSelectedRef.current === selectedSessionId) {
-      prevSelectedRef.current = selectedSessionId;
+    if (!selectedSessionId) {
+      lastScrolledSelectionRef.current = undefined;
       return;
     }
-    prevSelectedRef.current = selectedSessionId;
+    if (lastScrolledSelectionRef.current === selectedSessionId) return;
     const scroller = scrollRef.current;
     if (!scroller) return;
     const rowIndex = flatRows.findIndex(
       (row) => row.kind === 'session' && row.session.id === selectedSessionId,
     );
     if (rowIndex < 0) return;
+    lastScrolledSelectionRef.current = selectedSessionId;
     const containerTop = containerRef.current ? containerRef.current.offsetTop : 0;
     const rowTop = containerTop + (offsets[rowIndex] ?? 0);
     const rowBottom = rowTop + ESTIMATED_SESSION_ROW_HEIGHT;
     const viewTop = scroller.scrollTop;
-    const viewBottom = viewTop + (scroller.clientHeight || DEFAULT_VIEWPORT_HEIGHT);
+    const viewHeight = scroller.clientHeight || DEFAULT_VIEWPORT_HEIGHT;
+    const viewBottom = viewTop + viewHeight;
     if (rowTop < viewTop || rowBottom > viewBottom) {
-      scroller.scrollTop = Math.max(0, rowTop - Math.floor((scroller.clientHeight || 400) / 3));
+      const targetScrollTop = Math.max(0, rowTop - Math.floor(viewHeight / 3));
+      scroller.scrollTop = targetScrollTop;
+      const nextRelativeTop = Math.max(0, targetScrollTop - containerTop);
+      setViewport((prev) =>
+        Math.abs(prev.scrollTop - nextRelativeTop) < 8 && prev.height === viewHeight
+          ? prev
+          : { scrollTop: nextRelativeTop, height: viewHeight },
+      );
     }
   }, [selectedSessionId, flatRows, offsets, scrollRef]);
 

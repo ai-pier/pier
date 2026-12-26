@@ -24,6 +24,16 @@ export interface SessionSearchQueryResult {
 
 export type SessionSearchCheckpointMode = 'passive' | 'truncate';
 
+export type SessionSearchCoverage = 'full' | 'tail';
+
+export interface IndexedSessionMeta {
+  sessionUpdatedAt: string;
+  sessionUpdatedAtMs: number;
+  indexVersion: number;
+  coverage: SessionSearchCoverage;
+  contentFingerprint: string;
+}
+
 export interface SessionSearchUpsertOptions {
   /**
    * When upserting a windowed tail snapshot (`detail.history?.before` is set),
@@ -33,12 +43,22 @@ export interface SessionSearchUpsertOptions {
   preserveHeadUserCount?: number;
   /** Hard per-session row cap when combining preserved head rows with incoming tail rows. */
   maxMessagesPerSession?: number;
+  /** Snapshot coverage scope: `'full'` (complete session) or `'tail'` (windowed recent slice). */
+  coverage?: SessionSearchCoverage;
+  /**
+   * Persisted `index_version` observed before reading this snapshot.
+   * Storage rejects writes when current `index_version !== expectedIndexVersion`
+   * unless `sessionUpdatedAtMs` is strictly newer than the persisted timestamp.
+   */
+  expectedIndexVersion?: number;
 }
 
 export interface SessionSearchStorage {
   init?(): Promise<void>;
   getIndexedUpdatedAt(sessionId: string): Promise<string | undefined>;
   getAllIndexedUpdatedAt(): Promise<Map<string, string>>;
+  getIndexedSessionMeta?(sessionId: string): Promise<IndexedSessionMeta | undefined>;
+  getAllIndexedMeta?(): Promise<Map<string, IndexedSessionMeta>>;
   countIndexedSessions(visibleSessionIds: ReadonlySet<string>): Promise<number>;
   upsertSession(
     sessionId: string,
