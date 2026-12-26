@@ -21,6 +21,7 @@ import {
   computeDispatchDigest,
   formatJournalOperation,
   generateOpaqueToken,
+  isRetryableLegacyFailedEntry,
   journalOperationChannel,
   mergeAttentionDismissals,
   parseAttentionDismissals,
@@ -348,6 +349,34 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     return (res.rowCount ?? 0) > 0;
   }
 
+  /** Atomically release an undelivered `submitted` claim after a definite pre-delivery transient rejection. */
+  async releaseTransientClaim(requestId: string): Promise<boolean> {
+    let releasedCredential = false;
+    const released = await this.runner.transaction(async (tx) => {
+      const removed = await tx.query<{ id: string }>(
+        `DELETE FROM ${this.tables.sends}
+          WHERE id = $1 AND state = 'submitted'
+          RETURNING id`,
+        [requestId],
+      );
+      if (!removed.rows.length) return false;
+      await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+        'op-meta:' + requestId,
+      ]);
+      if (this.sessionCredentials.canReleasePending(requestId)) {
+        await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+          'mcp-session:' + requestId,
+        ]);
+        releasedCredential = true;
+      }
+      return true;
+    });
+    if (released && releasedCredential) {
+      this.sessionCredentials.releasePending(requestId);
+    }
+    return released;
+  }
+
   onOperationReconciled(listener: (event: ReconciledOperationEvent) => void): () => void {
     this.operationReconciledListeners.add(listener);
     return () => {
@@ -508,6 +537,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     const saved = await this.findSend(id);
     if (!saved) return undefined;
     assertRecallMatches(saved, session, digest);
+    if (isRetryableLegacyFailedEntry(saved)) return undefined;
     const row = await this.observed(id, saved);
     return resolveRecalledEntry(row);
   }
@@ -530,6 +560,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     let heartbeat: { stop(): void } | undefined;
     let ownsLease = false;
     try {
+      let releasedCredential = false;
       const claimed = await this.runner.transaction(async (tx) => {
         await this.lockSendSessionInTx(session, tx);
         await this.settleUnowned(session, tx);
@@ -542,25 +573,56 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         if (activeOther.rows.length > 0) {
           throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
         }
-        const claim = await tx.query<{ id: string }>(
-          `INSERT INTO ${this.tables.sends}
-             (id, session, cwd, kind, digest, state, created, owner_instance_id, lease_expires_at)
-           VALUES ($1, $2, $3, $4, $5, 'submitted', $6, $7, $8)
-           ON CONFLICT (id) DO NOTHING
-           RETURNING id`,
-          [
-            id,
-            session,
-            scope.cwd,
-            scope.kind,
-            digest,
-            new Date().toISOString(),
-            this.leaseOwner.instanceId,
-            this.leaseOwner.expiresAt(),
-          ],
+        const insertClaim = () =>
+          tx.query<{ id: string }>(
+            `INSERT INTO ${this.tables.sends}
+               (id, session, cwd, kind, digest, state, created, owner_instance_id, lease_expires_at)
+             VALUES ($1, $2, $3, $4, $5, 'submitted', $6, $7, $8)
+             ON CONFLICT (id) DO NOTHING
+             RETURNING id`,
+            [
+              id,
+              session,
+              scope.cwd,
+              scope.kind,
+              digest,
+              new Date().toISOString(),
+              this.leaseOwner.instanceId,
+              this.leaseOwner.expiresAt(),
+            ],
+          );
+        const claim = await insertClaim();
+        if (claim.rows.length > 0) return true;
+        const existingRes = await tx.query<JournalSendEntry & Record<string, unknown>>(
+          `SELECT session, digest, state, result, cwd, kind, created
+             FROM ${this.tables.sends}
+            WHERE id = $1`,
+          [id],
         );
-        return claim.rows.length > 0;
+        const existing = existingRes.rows[0];
+        if (!existing) return false;
+        assertRecallMatches(existing, session, digest);
+        if (!isRetryableLegacyFailedEntry(existing)) return false;
+        const healed = await tx.query<{ id: string }>(
+          `DELETE FROM ${this.tables.sends} WHERE id = $1 AND state = 'failed' RETURNING id`,
+          [id],
+        );
+        if (!healed.rows.length) return false;
+        await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+          'op-meta:' + id,
+        ]);
+        if (this.sessionCredentials.canReleasePending(id)) {
+          await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+            'mcp-session:' + id,
+          ]);
+          releasedCredential = true;
+        }
+        const reclaimed = await insertClaim();
+        return reclaimed.rows.length > 0;
       });
+      if (claimed && releasedCredential) {
+        this.sessionCredentials.releasePending(id);
+      }
       if (!claimed) {
         return (await this.recall(id, session, digest))!;
       }

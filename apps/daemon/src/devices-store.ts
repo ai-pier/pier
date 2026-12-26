@@ -382,6 +382,13 @@ export class DevicesStore {
     assertRemoteOperationMatches(saved, device, session, value);
   }
 
+  releaseOperationRoute(id: string, device: string, session: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM remote_operations WHERE id=? AND device=? AND session=?')
+      .run(id, device, session);
+    return Number(res.changes ?? 0) > 0;
+  }
+
   joined(): JoinedHub | undefined {
     const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get('joined_hub');
     return row ? (JSON.parse(String(row.value)) as JoinedHub) : undefined;

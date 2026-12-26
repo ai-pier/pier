@@ -243,6 +243,7 @@ export interface DevicesStorage extends UplinkStorageAsync {
     kind: string,
     payload: unknown,
   ): Promise<void>;
+  releaseOperationRoute?(id: string, device: string, session: string): Promise<boolean>;
   joined(): Promise<JoinedHub | undefined>;
   beginPair(origin: string, id: string, code: string, pin?: string): Promise<PendingPair>;
   clearRejectedPair(pending: PendingPair): Promise<void>;
@@ -298,6 +299,7 @@ export interface JournalStorage {
     outcome: OperationOutcome,
     options?: { notifyPendingCreated?: boolean },
   ): Promise<boolean>;
+  releaseTransientClaim?(requestId: string): Promise<boolean>;
   listPendingSessionCreated?(): Promise<PendingSessionCreated[]>;
   clearPendingSessionCreated?(requestId: string): Promise<void>;
   onPendingSessionCreated?(listener: () => void): () => void;
@@ -468,6 +470,7 @@ export type DevicesStoreInput =
         kind: string,
         payload: unknown,
       ): MaybePromise<void>;
+      releaseOperationRoute?(id: string, device: string, session: string): MaybePromise<boolean>;
       joined(): MaybePromise<JoinedHub | undefined>;
       beginPair(origin: string, id: string, code: string, pin?: string): MaybePromise<PendingPair>;
       clearRejectedPair(pending: PendingPair): MaybePromise<void>;
@@ -505,6 +508,7 @@ export type JournalStoreInput =
       ): MaybePromise<boolean>;
       clearPendingOperationSecurity?(requestId: string): MaybePromise<boolean>;
       reconcileOperation(requestId: string, outcome: OperationOutcome): MaybePromise<boolean>;
+      releaseTransientClaim?(requestId: string): MaybePromise<boolean>;
       sessionProviders(source: string): SessionProvidersHandle;
       rememberSessionPermissionMode(
         sessionId: string,

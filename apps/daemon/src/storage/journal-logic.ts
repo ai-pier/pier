@@ -38,6 +38,30 @@ export const UNCONFIRMED_DELIVERY_ERROR = {
   status: 409,
 } as const;
 
+/**
+ * Single source of truth for definite pre-delivery transient rejections.
+ * Never include `delivery_unknown` or any error where delivery may have occurred.
+ */
+export const TRANSIENT_PRE_DELIVERY_JOURNAL_CODES: ReadonlySet<string> = new Set([
+  'send_in_progress',
+  'session_in_use',
+  'device_offline',
+]);
+
+export function isTransientPreDeliveryJournalError(error: unknown): boolean {
+  return error instanceof PierError && TRANSIENT_PRE_DELIVERY_JOURNAL_CODES.has(error.code);
+}
+
+export function isRetryableLegacyFailedEntry(row: JournalSendEntry): boolean {
+  if (row.state !== 'failed' || !row.result) return false;
+  try {
+    const saved = JSON.parse(row.result) as { code?: unknown };
+    return typeof saved.code === 'string' && TRANSIENT_PRE_DELIVERY_JOURNAL_CODES.has(saved.code);
+  } catch {
+    return false;
+  }
+}
+
 export const ACCESS_LINK_LIFETIME_MS = 10 * 60 * 1000;
 export const BROWSER_GRANT_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 export const SHARE_TOKEN_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;

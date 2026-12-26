@@ -11,6 +11,7 @@ import { z } from 'zod';
 import type { sendPolicySchema } from './device-wire.ts';
 import type { DeviceHub } from './device-hub.ts';
 import type { FederatedService } from './federated-service.ts';
+import { isTransientPreDeliveryJournalError } from './storage/journal-logic.ts';
 
 export interface RemoteDispatchIdentityOptions {
   /**
@@ -82,10 +83,8 @@ export async function executeRemoteOperationDispatch(input: {
   const supportsDeliveryIdentity =
     synthesizedNoClientDelivery &&
     hub.deviceCapabilities?.(ref.device)?.sendDeliveryIdentity === true;
-  const hadPriorRoute =
-    synthesizedNoClientDelivery && !supportsDeliveryIdentity
-      ? Boolean(await hub.store.operationRoute(requestId))
-      : false;
+  const existedBefore = Boolean(await hub.store.operationRoute(requestId));
+  const hadPriorRoute = synthesizedNoClientDelivery && !supportsDeliveryIdentity && existedBefore;
   const params = {
     id: ref.session,
     requestId,
@@ -100,6 +99,9 @@ export async function executeRemoteOperationDispatch(input: {
       registeredOnHub = true;
     });
   } catch (error) {
+    if (!existedBefore && registeredOnHub && isTransientPreDeliveryJournalError(error)) {
+      await hub.store.releaseOperationRoute?.(requestId, ref.device, ref.session).catch(() => {});
+    }
     // Legacy nodes without `sendDeliveryIdentity` compute their journal digest using the
     // synthesized steer delivery. Only after Hub identity matched AND the remote node
     // passed auth/permission-lock/prepareSend (failing solely at journal digest recall)

@@ -103,6 +103,19 @@ export class SessionMcpCredentials {
     return { ...entry, sessionId };
   }
 
+  canReleasePending(requestId: string): boolean {
+    const entry = this.requests.get(requestId);
+    return Boolean(entry && !entry.sessionId && !entry.nativeId);
+  }
+
+  releasePending(requestId: string): boolean {
+    const entry = this.requests.get(requestId);
+    if (!entry || entry.sessionId || entry.nativeId) return false;
+    this.requests.delete(requestId);
+    this.digests.delete(hashSecret(this.credential(requestId)));
+    return true;
+  }
+
   restrictedNativeIds(source: string): string[] {
     const prefix = source + '\0';
     const ids: string[] = [];

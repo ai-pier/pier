@@ -180,16 +180,10 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
     )
       continue;
     if (delivery) {
-      if (delivery.phase === 'busy') {
-        if (
-          delivery.requestId !== batch.requestId ||
-          callback(candidate.delegation).delivery?.attempt !== delivery.attempt
-        )
-          continue;
-      } else if (delivery.phase === 'retry_wait') {
+      if (delivery.phase === 'busy' || delivery.phase === 'retry_wait') {
         const candidateDelivery = callback(candidate.delegation).delivery;
         if (
-          candidateDelivery?.phase !== 'retry_wait' ||
+          candidateDelivery?.phase !== delivery.phase ||
           candidateDelivery.requestId !== delivery.requestId ||
           candidateDelivery.attempt !== delivery.attempt
         )

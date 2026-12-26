@@ -395,7 +395,7 @@ export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
     assert.equal(current.escalation, undefined);
   });
 
-  test('busy lock keeps one request and a durable retry bound across engines', async (t) => {
+  test('busy lock mints a fresh request and keeps a durable retry bound across engines', async (t) => {
     const f = await setup(t);
     const id = await f.add('child');
     const attempts: string[] = [];
@@ -408,7 +408,7 @@ export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
     const peer = await f.second();
     await peer.engine.flushSupervisor('parent');
     assert.equal(attempts.length, 2);
-    assert.equal(attempts[0], attempts[1]);
+    assert.notEqual(attempts[0], attempts[1]);
     assert.equal(await f.status(id), 'needs-human');
     assert.equal((await f.get(id)).autoRounds, 1);
   });

@@ -594,12 +594,12 @@ test('coexisting busy and retry_wait delegations under the same supervisor drain
     pendingCallback: true,
   });
   // Directly transition busyId to delivered first, then verify retryId flushes cleanly,
-  // AND first verify busyId stays isolated with busyReqId when both are pending!
+  // AND first verify busyId stays isolated as its own batch while minting a fresh requestId!
   mode = 'ok';
   await engine.flushSupervisor('parent');
-  // Only busyId was claimed in the busy batch (preserving busyReqId).
+  // Only busyId was claimed in the busy batch, with a fresh requestId to avoid digest collisions.
   assert.equal(calls.length, 2);
-  assert.equal(calls[1]!.requestId, busyReqId);
+  assert.notEqual(calls[1]!.requestId, busyReqId);
   assert.equal(callback(store.requireDelegation(busyId)).delivery?.phase, 'delivered');
   assert.equal(store.requireDelegation(retryId).pendingCallback, true);
 

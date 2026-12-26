@@ -403,6 +403,14 @@ export class PostgresDevicesStorage implements DevicesStorage {
     assertRemoteOperationMatches(saved, device, session, value);
   }
 
+  async releaseOperationRoute(id: string, device: string, session: string): Promise<boolean> {
+    const res = await this.runner.query(
+      `DELETE FROM ${this.tables.remoteOperations} WHERE id = $1 AND device = $2 AND session = $3`,
+      [id, device, session],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
   async joined(): Promise<JoinedHub | undefined> {
     const res = await this.runner.query<{ value: string }>(
       `SELECT value FROM ${this.tables.deviceSettings} WHERE key = $1`,

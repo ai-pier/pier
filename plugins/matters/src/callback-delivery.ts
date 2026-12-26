@@ -146,10 +146,12 @@ export class CallbackDelivery {
   ) {
     const busy = candidates.find((c) => callback(c.delegation).delivery?.phase === 'busy');
     const deferred = busy && callback(busy.delegation).delivery;
-    const requestId = deferred?.requestId ?? randomUUID();
-    // A `busy` lock denial reuses its exact requestId for its own batch.
-    // A `retry_wait` failure was definitely rejected pre-delivery (and may have
-    // written a `failed` row in SendJournal), so it always mints a fresh requestId.
+    // Both `busy` (`send_in_progress`) and `retry_wait` are definite pre-delivery
+    // rejections, and every retry re-renders the callback envelope from the latest
+    // child state (title/digest may legitimately change). Mint a fresh requestId on
+    // every retry so SendJournal / operationRoute digest checks never collide, while
+    // keeping `busy` batch isolation via `deferred.requestId`.
+    const requestId = randomUUID();
     // Bound metadata even for batches of escalations. Remaining pending
     // rows are picked up when this supervisor next goes idle.
     const selected = (
