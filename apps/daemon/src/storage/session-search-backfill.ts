@@ -10,6 +10,7 @@ import type { SessionDirectory } from '../session-directory.ts';
 import type { EventStorage } from './event-types.ts';
 import {
   buildSnippetAndRanges,
+  computeSearchContentFingerprint,
   extractSearchableMessages,
   parseSearchTerms,
   SESSION_SEARCH_HEAD_USER_MESSAGES,
@@ -115,6 +116,20 @@ export function createSessionSearchCoordinator(
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
   const activeSleepResolvers = new Set<() => void>();
   const inFlightOps = new Set<Promise<unknown>>();
+  const sessionLocks = new Map<string, Promise<void>>();
+  const sessionEpochs = new Map<string, number>();
+  const sessionFingerprints = new Map<string, string>();
+
+  function withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = sessionLocks.get(sessionId) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const cleanup = () => {
+      if (sessionLocks.get(sessionId) === tail) sessionLocks.delete(sessionId);
+    };
+    const tail = run.then(cleanup, cleanup);
+    sessionLocks.set(sessionId, tail);
+    return run;
+  }
 
   function track<T>(promise: Promise<T>): Promise<T> {
     inFlightOps.add(promise);
@@ -200,6 +215,14 @@ export function createSessionSearchCoordinator(
     detail: Detail,
   ): Promise<boolean> {
     const rows = extractSearchableMessages(detail);
+    const fingerprint = computeSearchContentFingerprint(rows);
+    if (
+      updatedAt &&
+      indexedCache?.get(sessionId) === updatedAt &&
+      sessionFingerprints.get(sessionId) === fingerprint
+    ) {
+      return false;
+    }
     // Bounded backfill reads only the newest `BACKFILL_RECENT_TURNS` turns. When `detail.history?.before`
     // is present (truncated tail window), ask storage to preserve the earliest existing `user` prompts
     // already indexed for this session so sliding windows never evict opening goals.
@@ -207,24 +230,31 @@ export function createSessionSearchCoordinator(
       ? { preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES }
       : undefined;
     const changed = await storage.upsertSession(sessionId, updatedAt, rows, upsertOptions);
-    if (indexedCache) indexedCache.set(sessionId, updatedAt);
-    if (changed) scheduleIncrementalMaintenance();
+    if (changed) {
+      if (indexedCache) indexedCache.set(sessionId, updatedAt);
+      sessionFingerprints.set(sessionId, fingerprint);
+      scheduleIncrementalMaintenance();
+    } else if (updatedAt && indexedCache?.get(sessionId) === updatedAt) {
+      sessionFingerprints.set(sessionId, fingerprint);
+    }
     return changed;
   }
 
   async function indexFullLocalSession(
     sessionId: string,
     expectedUpdatedAt?: string,
+    opts?: { forceCheck?: boolean },
   ): Promise<'indexed' | 'skipped' | 'failed'> {
     if (closed || !sessionId || isRemoteSessionId(sessionId)) return 'skipped';
     try {
       const cache = await ensureIndexedCache();
       if (closed) return 'skipped';
-      if (expectedUpdatedAt && cache.get(sessionId) === expectedUpdatedAt) {
+      if (!opts?.forceCheck && expectedUpdatedAt && cache.get(sessionId) === expectedUpdatedAt) {
         return 'skipped';
       }
       await waitForSearchPriority();
       if (closed) return 'skipped';
+      const readEpoch = sessionEpochs.get(sessionId) ?? 0;
       // Bounded local-only read caps heap/RSS during cold backfill while covering 400 recent messages.
       const detail = await service.readBoundedLocal(sessionId, {
         recentTurns: BACKFILL_RECENT_TURNS,
@@ -233,10 +263,19 @@ export function createSessionSearchCoordinator(
         proseOnly: true,
       });
       if (closed) return 'skipped';
-      const updatedAt = detail.session.updatedAt || expectedUpdatedAt || '';
-      if (updatedAt && cache.get(sessionId) === updatedAt) return 'skipped';
-      const changed = await upsertCached(sessionId, updatedAt, detail);
-      return changed ? 'indexed' : 'skipped';
+      return await withSessionLock(sessionId, async () => {
+        if (closed) return 'skipped' as const;
+        // A newer foreground detail or activity index committed while this backfill read was paused.
+        if ((sessionEpochs.get(sessionId) ?? 0) !== readEpoch) {
+          return 'skipped' as const;
+        }
+        const updatedAt = detail.session.updatedAt || expectedUpdatedAt || '';
+        const changed = await upsertCached(sessionId, updatedAt, detail);
+        if (changed) {
+          sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
+        }
+        return changed ? ('indexed' as const) : ('skipped' as const);
+      });
     } catch (error) {
       if (!closed) {
         log?.debug(
@@ -259,7 +298,7 @@ export function createSessionSearchCoordinator(
     const timer = setTimeout(() => {
       pendingDebounces.delete(id);
       if (closed) return;
-      void track(indexFullLocalSession(id));
+      void track(indexFullLocalSession(id, undefined, { forceCheck: true }));
     }, debounceMs);
     timer.unref();
     pendingDebounces.set(id, timer);
@@ -279,7 +318,7 @@ export function createSessionSearchCoordinator(
 
     if (isWindowed && local) {
       void track(
-        (async () => {
+        withSessionLock(sessionId, async () => {
           try {
             const cache = await ensureIndexedCache();
             if (closed) return;
@@ -288,10 +327,13 @@ export function createSessionSearchCoordinator(
             if (!hadCached) {
               const rows = extractSearchableMessages(detail);
               if (rows.length > 0) {
-                await storage.upsertSession(sessionId, '', rows, {
+                const changed = await storage.upsertSession(sessionId, '', rows, {
                   preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES,
                 });
-                cache.set(sessionId, '');
+                if (changed) {
+                  cache.set(sessionId, '');
+                  sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
+                }
               }
             }
             if (!closed && (!hadCached || (updatedAt && cache.get(sessionId) !== updatedAt))) {
@@ -300,23 +342,25 @@ export function createSessionSearchCoordinator(
           } catch {
             /* Best-effort opportunistic indexing */
           }
-        })(),
+        }),
       );
       return;
     }
 
     void track(
-      (async () => {
+      withSessionLock(sessionId, async () => {
         try {
           if (closed) return;
-          const cache = await ensureIndexedCache();
+          await ensureIndexedCache();
           if (closed) return;
-          if (updatedAt && cache.get(sessionId) === updatedAt) return;
-          await upsertCached(sessionId, updatedAt, detail);
+          const changed = await upsertCached(sessionId, updatedAt, detail);
+          if (changed) {
+            sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
+          }
         } catch {
           /* Best-effort opportunistic indexing */
         }
-      })(),
+      }),
     );
   }
 
@@ -345,8 +389,12 @@ export function createSessionSearchCoordinator(
           for (const indexedId of [...cache.keys()]) {
             if (closed) break;
             if (isRemoteSessionId(indexedId) || currentLocalIds.has(indexedId)) continue;
-            await storage.deleteSession(indexedId);
-            cache.delete(indexedId);
+            await withSessionLock(indexedId, async () => {
+              await storage.deleteSession(indexedId);
+              cache.delete(indexedId);
+              sessionFingerprints.delete(indexedId);
+              sessionEpochs.set(indexedId, (sessionEpochs.get(indexedId) ?? 0) + 1);
+            });
             deleted += 1;
           }
         }
@@ -503,27 +551,20 @@ export function createSessionSearchCoordinator(
       clearTimeout(startTimer);
       startTimer = undefined;
     }
-    for (const timer of pendingDebounces.values()) {
-      clearTimeout(timer);
-    }
+    for (const timer of pendingDebounces.values()) clearTimeout(timer);
     pendingDebounces.clear();
-    for (const timer of activeTimers) {
-      clearTimeout(timer);
-    }
+    for (const timer of activeTimers) clearTimeout(timer);
     activeTimers.clear();
-    for (const resolve of activeSleepResolvers) {
-      resolve();
-    }
+    for (const resolve of activeSleepResolvers) resolve();
     activeSleepResolvers.clear();
     unsubscribeEvents?.();
     unsubscribeEvents = undefined;
-    if (inFlightOps.size > 0) {
-      await Promise.allSettled([...inFlightOps]);
-    }
+    if (inFlightOps.size > 0) await Promise.allSettled([...inFlightOps]);
     indexedCache?.clear();
-    if (ownsStorage) {
-      await storage.close();
-    }
+    sessionFingerprints.clear();
+    sessionEpochs.clear();
+    sessionLocks.clear();
+    if (ownsStorage) await storage.close();
   }
 
   return {

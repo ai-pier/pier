@@ -2,10 +2,12 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
+  computeSearchContentFingerprint,
   escapeFts5Phrase,
   escapeSqlLike,
   mergeWithPreservedHeadUsers,
   parseSearchTerms,
+  parseSearchTimestampMs,
   SESSION_SEARCH_MAX_MESSAGES_PER_SESSION,
   type SearchableMessageRow,
 } from './session-search-text.ts';
@@ -33,18 +35,13 @@ interface ExistingSearchMessageRow {
   message_id: string;
   role: 'user' | 'assistant';
   created_at: string;
-  session_updated_at_ms: number;
+  created_at_ms: number;
+  message_seq: number;
   content: string;
 }
 
 const SMALL_VISIBLE_SESSION_LIMIT = 200;
 const SHORT_TERM_RECENT_WINDOW = 4_000;
-
-function parseSessionUpdatedAtMs(updatedAt: string): number {
-  if (!updatedAt) return 0;
-  const parsed = Date.parse(updatedAt);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
 
 function buildVisibleFilter(
   visibleSessionIds: ReadonlySet<string>,
@@ -135,30 +132,47 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
       Math.trunc(options?.maxMessagesPerSession ?? SESSION_SEARCH_MAX_MESSAGES_PER_SESSION),
     );
 
-    const existing = this.db
-      .prepare(
-        'SELECT session_updated_at, message_count FROM indexed_sessions WHERE session_id = ?',
-      )
-      .get(sessionId) as { session_updated_at?: string; message_count?: number } | undefined;
-    if (
-      existing &&
-      existing.session_updated_at === sessionUpdatedAt &&
-      (Number(existing.message_count) === nextMessages.length ||
-        (preserveHeadUserCount > 0 &&
-          sessionUpdatedAt !== '' &&
-          Number(existing.message_count) >= nextMessages.length))
-    ) {
-      this.indexedSessions.set(sessionId, sessionUpdatedAt);
-      return false;
-    }
-
+    const incomingUpdatedAtMs = parseSearchTimestampMs(sessionUpdatedAt);
     const now = new Date().toISOString();
-    const sessionUpdatedAtMs = parseSessionUpdatedAtMs(sessionUpdatedAt);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const existing = this.db
+        .prepare(
+          `SELECT session_updated_at, session_updated_at_ms, message_count, content_fingerprint, index_version
+           FROM indexed_sessions
+           WHERE session_id = ?`,
+        )
+        .get(sessionId) as
+        | {
+            session_updated_at: string;
+            session_updated_at_ms: number;
+            message_count: number;
+            content_fingerprint: string;
+            index_version: number;
+          }
+        | undefined;
+
+      if (existing && existing.session_updated_at !== '') {
+        if (sessionUpdatedAt === '') {
+          this.db.exec('ROLLBACK');
+          return false;
+        }
+        const existingUpdatedAtMs =
+          Number(existing.session_updated_at_ms) ||
+          parseSearchTimestampMs(existing.session_updated_at);
+        if (
+          incomingUpdatedAtMs > 0 &&
+          existingUpdatedAtMs > 0 &&
+          incomingUpdatedAtMs < existingUpdatedAtMs
+        ) {
+          this.db.exec('ROLLBACK');
+          return false;
+        }
+      }
+
       const existingRows = this.db
         .prepare(
-          `SELECT rowid, message_id, role, created_at, session_updated_at_ms, content
+          `SELECT rowid, message_id, role, created_at, created_at_ms, message_seq, content
            FROM search_messages
            WHERE session_id = ?`,
         )
@@ -174,13 +188,44 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
           messageId: row.message_id,
           role: row.role,
           createdAt: row.created_at,
-          order: Number(row.rowid),
+          order: Number(row.message_seq),
           raw: row,
         })),
         nextMessages,
         preserveHeadUserCount,
         maxMessages,
       );
+
+      const finalOrdered: SearchableMessageRow[] = [
+        ...preservedExisting.map((entry) => ({
+          messageId: entry.raw.message_id,
+          role: entry.raw.role,
+          createdAt: entry.raw.created_at,
+          content: entry.raw.content,
+        })),
+        ...keptIncoming,
+      ];
+      const finalFingerprint = computeSearchContentFingerprint(finalOrdered);
+
+      if (
+        existing &&
+        existing.session_updated_at === sessionUpdatedAt &&
+        existing.content_fingerprint !== '' &&
+        existing.content_fingerprint === finalFingerprint &&
+        Number(existing.message_count) === keepIds.size
+      ) {
+        this.db.exec('ROLLBACK');
+        this.indexedSessions.set(sessionId, sessionUpdatedAt);
+        return false;
+      }
+
+      let effectiveSessionUpdatedAtMs = incomingUpdatedAtMs;
+      if (effectiveSessionUpdatedAtMs === 0) {
+        for (const msg of finalOrdered) {
+          const ts = parseSearchTimestampMs(msg.createdAt);
+          if (ts > effectiveSessionUpdatedAtMs) effectiveSessionUpdatedAtMs = ts;
+        }
+      }
 
       const deleteByRowId = this.db.prepare('DELETE FROM search_messages WHERE rowid = ?');
       for (const [messageId, prev] of existingById) {
@@ -189,66 +234,71 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
         }
       }
 
+      const insertStmt = this.db.prepare(
+        `INSERT INTO search_messages
+           (session_id, message_id, role, created_at, created_at_ms, message_seq, content)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const updateContentStmt = this.db.prepare(
+        `UPDATE search_messages
+         SET role = ?, created_at = ?, created_at_ms = ?, message_seq = ?, content = ?
+         WHERE rowid = ?`,
+      );
       const updateMetaStmt = this.db.prepare(
         `UPDATE search_messages
-         SET role = ?, created_at = ?, session_updated_at_ms = ?
+         SET role = ?, created_at = ?, created_at_ms = ?, message_seq = ?
          WHERE rowid = ?`,
       );
 
-      // Refresh recency metadata on preserved head user rows without touching `content` or `rowid`.
-      for (const preserved of preservedExisting) {
-        const prev = preserved.raw;
-        const rowUpdatedAtMs = sessionUpdatedAtMs || parseSessionUpdatedAtMs(prev.created_at);
-        if (Number(prev.session_updated_at_ms) !== rowUpdatedAtMs) {
-          updateMetaStmt.run(prev.role, prev.created_at, rowUpdatedAtMs, prev.rowid);
+      for (let seq = 0; seq < finalOrdered.length; seq += 1) {
+        const msg = finalOrdered[seq]!;
+        const createdAtMs = parseSearchTimestampMs(msg.createdAt);
+        const prev = existingById.get(msg.messageId);
+        if (!prev) {
+          insertStmt.run(
+            sessionId,
+            msg.messageId,
+            msg.role,
+            msg.createdAt,
+            createdAtMs,
+            seq,
+            msg.content,
+          );
+        } else if (prev.content !== msg.content) {
+          updateContentStmt.run(msg.role, msg.createdAt, createdAtMs, seq, msg.content, prev.rowid);
+        } else if (
+          prev.role !== msg.role ||
+          prev.created_at !== msg.createdAt ||
+          Number(prev.created_at_ms) !== createdAtMs ||
+          Number(prev.message_seq) !== seq
+        ) {
+          updateMetaStmt.run(msg.role, msg.createdAt, createdAtMs, seq, prev.rowid);
         }
       }
 
-      if (keptIncoming.length > 0) {
-        const insertStmt = this.db.prepare(
-          `INSERT INTO search_messages
-             (session_id, message_id, role, created_at, session_updated_at_ms, content)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        );
-        const updateContentStmt = this.db.prepare(
-          `UPDATE search_messages
-           SET role = ?, created_at = ?, session_updated_at_ms = ?, content = ?
-           WHERE rowid = ?`,
-        );
-        for (const msg of keptIncoming) {
-          const rowUpdatedAtMs = sessionUpdatedAtMs || parseSessionUpdatedAtMs(msg.createdAt);
-          const prev = existingById.get(msg.messageId);
-          if (!prev) {
-            insertStmt.run(
-              sessionId,
-              msg.messageId,
-              msg.role,
-              msg.createdAt,
-              rowUpdatedAtMs,
-              msg.content,
-            );
-          } else if (prev.content !== msg.content) {
-            updateContentStmt.run(msg.role, msg.createdAt, rowUpdatedAtMs, msg.content, prev.rowid);
-          } else if (
-            prev.role !== msg.role ||
-            prev.created_at !== msg.createdAt ||
-            Number(prev.session_updated_at_ms) !== rowUpdatedAtMs
-          ) {
-            updateMetaStmt.run(msg.role, msg.createdAt, rowUpdatedAtMs, prev.rowid);
-          }
-        }
-      }
-
+      const nextIndexVersion = Number(existing?.index_version ?? 0) + 1;
       this.db
         .prepare(
-          `INSERT INTO indexed_sessions (session_id, session_updated_at, message_count, indexed_at)
-           VALUES (?, ?, ?, ?)
+          `INSERT INTO indexed_sessions
+             (session_id, session_updated_at, session_updated_at_ms, message_count, content_fingerprint, index_version, indexed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(session_id) DO UPDATE SET
              session_updated_at = excluded.session_updated_at,
+             session_updated_at_ms = excluded.session_updated_at_ms,
              message_count = excluded.message_count,
+             content_fingerprint = excluded.content_fingerprint,
+             index_version = excluded.index_version,
              indexed_at = excluded.indexed_at`,
         )
-        .run(sessionId, sessionUpdatedAt, keepIds.size, now);
+        .run(
+          sessionId,
+          sessionUpdatedAt,
+          effectiveSessionUpdatedAtMs,
+          keepIds.size,
+          finalFingerprint,
+          nextIndexVersion,
+          now,
+        );
       this.db.exec('COMMIT');
       this.indexedSessions.set(sessionId, sessionUpdatedAt);
       this.revisionCounter += 1;
@@ -311,25 +361,34 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     }
     params.push(limit);
 
-    // Deduplicate by session_id inside SQL before LIMIT so a single chatty session
-    // or another tenant's newer traffic can never starve other visible sessions.
+    // Deduplicate by session_id using deterministic chronological ordering
+    // `(created_at_ms DESC, message_seq DESC, message_id DESC)` — matching PostgreSQL
+    // and never relying on physical `rowid` insertion order.
     const stmt = this.db.prepare(`
-      WITH per_session AS (
+      WITH ranked AS (
         SELECT
           m.session_id,
-          MAX(m.session_updated_at_ms) AS max_updated_ms,
-          MAX(m.rowid) AS latest_rowid
+          m.message_id,
+          m.role,
+          m.created_at,
+          m.created_at_ms,
+          m.message_seq,
+          m.content,
+          s.session_updated_at_ms,
+          ROW_NUMBER() OVER (
+            PARTITION BY m.session_id
+            ORDER BY m.created_at_ms DESC, m.message_seq DESC, m.message_id DESC
+          ) AS rn
         FROM search_messages_fts
         JOIN search_messages m ON m.rowid = search_messages_fts.rowid
+        JOIN indexed_sessions s ON s.session_id = m.session_id
         WHERE ${whereClauses.join(' AND ')}
-        GROUP BY m.session_id
-        ORDER BY max_updated_ms DESC, latest_rowid DESC
-        LIMIT ?
       )
-      SELECT m.session_id, m.message_id, m.role, m.created_at, m.content
-      FROM per_session p
-      JOIN search_messages m ON m.rowid = p.latest_rowid
-      ORDER BY p.max_updated_ms DESC, p.latest_rowid DESC
+      SELECT session_id, message_id, role, created_at, content
+      FROM ranked
+      WHERE rn = 1
+      ORDER BY session_updated_at_ms DESC, created_at_ms DESC, message_seq DESC, message_id DESC
+      LIMIT ?
     `);
 
     const rows = stmt.all(...params) as unknown as SearchMessageDbRow[];
@@ -358,14 +417,15 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     const seenSessions = new Set<string>();
 
     // Small visibility sets (<= 200 sessions, e.g. multi-tenant user) push session_id IN (...)
-    // directly into idx_search_messages_session so other tenants' rows are never scanned.
+    // directly into indexed_sessions / search_messages_session_order_idx.
     if (visibleSessionIds.size <= SMALL_VISIBLE_SESSION_LIMIT) {
-      const visible = buildVisibleFilter(visibleSessionIds, 'session_id');
+      const visible = buildVisibleFilter(visibleSessionIds, 'm.session_id');
       const stmt = this.db.prepare(`
-        SELECT session_id, message_id, role, created_at, content
-        FROM search_messages
+        SELECT m.session_id, m.message_id, m.role, m.created_at, m.content
+        FROM search_messages m
+        JOIN indexed_sessions s ON s.session_id = m.session_id
         WHERE ${visible.clause}
-        ORDER BY session_updated_at_ms DESC, rowid DESC
+        ORDER BY s.session_updated_at_ms DESC, m.created_at_ms DESC, m.message_seq DESC, m.message_id DESC
         LIMIT ?
       `);
       const iterable = stmt.iterate(
@@ -389,13 +449,13 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
       return hits;
     }
 
-    // Large visibility sets (> 200 sessions, e.g. admin workspace): stream directly along
-    // idx_search_messages_recency with zero temp B-tree sort, stopping immediately once `limit`
-    // distinct visible sessions match or `SHORT_TERM_RECENT_WINDOW` visible rows are checked.
+    // Large visibility sets (> 200 sessions, e.g. admin workspace): drive from
+    // `indexed_sessions_updated_idx` -> `search_messages_session_order_idx` with deterministic ordering.
     const stmt = this.db.prepare(`
-      SELECT session_id, message_id, role, created_at, content
-      FROM search_messages
-      ORDER BY session_updated_at_ms DESC, rowid DESC
+      SELECT m.session_id, m.message_id, m.role, m.created_at, m.content
+      FROM indexed_sessions s
+      JOIN search_messages m ON m.session_id = s.session_id
+      ORDER BY s.session_updated_at_ms DESC, s.session_id DESC, m.created_at_ms DESC, m.message_seq DESC, m.message_id DESC
     `);
     const iterable = stmt.iterate() as unknown as Iterable<SearchMessageDbRow>;
     const maxTotalScanned = SHORT_TERM_RECENT_WINDOW * 10;

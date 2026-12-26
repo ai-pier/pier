@@ -1,9 +1,11 @@
 import type { PgRunner } from './postgres.ts';
 import type { PostgresTableNames } from './postgres-schema.ts';
 import {
+  computeSearchContentFingerprint,
   escapeSqlLike,
   mergeWithPreservedHeadUsers,
   parseSearchTerms,
+  parseSearchTimestampMs,
   SESSION_SEARCH_MAX_MESSAGES_PER_SESSION,
   type SearchableMessageRow,
 } from './session-search-text.ts';
@@ -21,6 +23,8 @@ interface PgExistingSearchRow extends Record<string, unknown> {
   message_id: string;
   role: 'user' | 'assistant';
   created_at: string;
+  created_at_ms: string | number;
+  message_seq: number;
   content: string;
 }
 
@@ -102,38 +106,50 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
       Math.trunc(options?.maxMessagesPerSession ?? SESSION_SEARCH_MAX_MESSAGES_PER_SESSION),
     );
 
+    const incomingUpdatedAtMs = parseSearchTimestampMs(sessionUpdatedAt);
+
     return this.runner.transaction(async (tx) => {
       const now = new Date().toISOString();
       // Acquire a per-session row lock before diffing to serialize concurrent upserts on the same session.
       await tx.query(
         `INSERT INTO ${this.tables.sessionSearchSessions}
-          (session_id, session_updated_at, message_count, indexed_at)
-         VALUES ($1, '', -1, $2)
+          (session_id, session_updated_at, session_updated_at_ms, message_count, content_fingerprint, index_version, indexed_at)
+         VALUES ($1, '', 0, -1, '', 0, $2)
          ON CONFLICT (session_id) DO NOTHING`,
         [sessionId, now],
       );
-      const existing = await tx.query<{ session_updated_at: string; message_count: number }>(
-        `SELECT session_updated_at, message_count
+      const existing = await tx.query<{
+        session_updated_at: string;
+        session_updated_at_ms: string | number;
+        message_count: number;
+        content_fingerprint: string;
+        index_version: string | number;
+      }>(
+        `SELECT session_updated_at, session_updated_at_ms, message_count, content_fingerprint, index_version
          FROM ${this.tables.sessionSearchSessions}
          WHERE session_id = $1
          FOR UPDATE`,
         [sessionId],
       );
       const row = existing.rows[0];
-      if (
-        row &&
-        Number(row.message_count) >= 0 &&
-        row.session_updated_at === sessionUpdatedAt &&
-        (Number(row.message_count) === nextMessages.length ||
-          (preserveHeadUserCount > 0 &&
-            sessionUpdatedAt !== '' &&
-            Number(row.message_count) >= nextMessages.length))
-      ) {
-        return false;
+      const hasExisting = Boolean(row && Number(row.message_count) >= 0);
+      if (hasExisting && row && row.session_updated_at !== '') {
+        if (sessionUpdatedAt === '') {
+          return false;
+        }
+        const existingUpdatedAtMs =
+          Number(row.session_updated_at_ms) || parseSearchTimestampMs(row.session_updated_at);
+        if (
+          incomingUpdatedAtMs > 0 &&
+          existingUpdatedAtMs > 0 &&
+          incomingUpdatedAtMs < existingUpdatedAtMs
+        ) {
+          return false;
+        }
       }
 
       const existingRows = await tx.query<PgExistingSearchRow>(
-        `SELECT message_id, role, created_at, content
+        `SELECT message_id, role, created_at, created_at_ms, message_seq, content
          FROM ${this.tables.sessionSearchMessages}
          WHERE session_id = $1`,
         [sessionId],
@@ -143,16 +159,48 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
         existingById.set(prev.message_id, prev);
       }
 
-      const { keptIncoming, keepIds } = mergeWithPreservedHeadUsers(
+      const { preservedExisting, keptIncoming, keepIds } = mergeWithPreservedHeadUsers(
         existingRows.rows.map((prev) => ({
           messageId: prev.message_id,
           role: prev.role,
           createdAt: prev.created_at,
+          order: Number(prev.message_seq),
+          raw: prev,
         })),
         nextMessages,
         preserveHeadUserCount,
         maxMessages,
       );
+
+      const finalOrdered: SearchableMessageRow[] = [
+        ...preservedExisting.map((entry) => ({
+          messageId: entry.raw.message_id,
+          role: entry.raw.role,
+          createdAt: entry.raw.created_at,
+          content: entry.raw.content,
+        })),
+        ...keptIncoming,
+      ];
+      const finalFingerprint = computeSearchContentFingerprint(finalOrdered);
+
+      if (
+        hasExisting &&
+        row &&
+        row.session_updated_at === sessionUpdatedAt &&
+        row.content_fingerprint !== '' &&
+        row.content_fingerprint === finalFingerprint &&
+        Number(row.message_count) === keepIds.size
+      ) {
+        return false;
+      }
+
+      let effectiveSessionUpdatedAtMs = incomingUpdatedAtMs;
+      if (effectiveSessionUpdatedAtMs === 0) {
+        for (const msg of finalOrdered) {
+          const ts = parseSearchTimestampMs(msg.createdAt);
+          if (ts > effectiveSessionUpdatedAtMs) effectiveSessionUpdatedAtMs = ts;
+        }
+      }
 
       const toDelete: string[] = [];
       for (const messageId of existingById.keys()) {
@@ -167,16 +215,21 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
         );
       }
 
-      const toUpsert: SearchableMessageRow[] = [];
-      for (const msg of keptIncoming) {
+      const toUpsert: Array<SearchableMessageRow & { createdAtMs: number; messageSeq: number }> =
+        [];
+      for (let seq = 0; seq < finalOrdered.length; seq += 1) {
+        const msg = finalOrdered[seq]!;
+        const createdAtMs = parseSearchTimestampMs(msg.createdAt);
         const prev = existingById.get(msg.messageId);
         if (
           !prev ||
           prev.role !== msg.role ||
           prev.created_at !== msg.createdAt ||
+          Number(prev.created_at_ms) !== createdAtMs ||
+          Number(prev.message_seq) !== seq ||
           prev.content !== msg.content
         ) {
-          toUpsert.push(msg);
+          toUpsert.push({ ...msg, createdAtMs, messageSeq: seq });
         }
       }
       toUpsert.sort((a, b) => (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0));
@@ -188,39 +241,65 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
         let paramIdx = 1;
         for (const msg of batch) {
           placeholders.push(
-            `($${paramIdx}, $${paramIdx + 1}, $${paramIdx + 2}, $${paramIdx + 3}, $${paramIdx + 4})`,
+            `($${paramIdx}, $${paramIdx + 1}, $${paramIdx + 2}, $${paramIdx + 3}, $${paramIdx + 4}, $${paramIdx + 5}, $${paramIdx + 6})`,
           );
-          params.push(sessionId, msg.messageId, msg.role, msg.createdAt, msg.content);
-          paramIdx += 5;
+          params.push(
+            sessionId,
+            msg.messageId,
+            msg.role,
+            msg.createdAt,
+            msg.createdAtMs,
+            msg.messageSeq,
+            msg.content,
+          );
+          paramIdx += 7;
         }
         await tx.query(
           `INSERT INTO ${this.tables.sessionSearchMessages}
-            (session_id, message_id, role, created_at, content)
+            (session_id, message_id, role, created_at, created_at_ms, message_seq, content)
            VALUES ${placeholders.join(', ')}
            ON CONFLICT (session_id, message_id) DO UPDATE SET
              role = EXCLUDED.role,
              created_at = EXCLUDED.created_at,
+             created_at_ms = EXCLUDED.created_at_ms,
+             message_seq = EXCLUDED.message_seq,
              content = EXCLUDED.content
            WHERE (
              ${this.tables.sessionSearchMessages}.role,
              ${this.tables.sessionSearchMessages}.created_at,
+             ${this.tables.sessionSearchMessages}.created_at_ms,
+             ${this.tables.sessionSearchMessages}.message_seq,
              ${this.tables.sessionSearchMessages}.content
            ) IS DISTINCT FROM (
              EXCLUDED.role,
              EXCLUDED.created_at,
+             EXCLUDED.created_at_ms,
+             EXCLUDED.message_seq,
              EXCLUDED.content
            )`,
           params,
         );
       }
 
+      const nextIndexVersion = Number(row?.index_version ?? 0) + 1;
       await tx.query(
         `UPDATE ${this.tables.sessionSearchSessions}
          SET session_updated_at = $2,
-             message_count = $3,
-             indexed_at = $4
+             session_updated_at_ms = $3,
+             message_count = $4,
+             content_fingerprint = $5,
+             index_version = $6,
+             indexed_at = $7
          WHERE session_id = $1`,
-        [sessionId, sessionUpdatedAt, keepIds.size, now],
+        [
+          sessionId,
+          sessionUpdatedAt,
+          effectiveSessionUpdatedAtMs,
+          keepIds.size,
+          finalFingerprint,
+          nextIndexVersion,
+          now,
+        ],
       );
       return true;
     });
@@ -277,11 +356,19 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
       params.push(PG_RECENT_WINDOW, limit);
       sql = `
         WITH recent AS (
-          SELECT m.session_id, m.message_id, m.role, m.created_at, m.content, s.session_updated_at
+          SELECT
+            m.session_id,
+            m.message_id,
+            m.role,
+            m.created_at,
+            m.created_at_ms,
+            m.message_seq,
+            m.content,
+            s.session_updated_at_ms
           FROM ${this.tables.sessionSearchMessages} m
           JOIN ${this.tables.sessionSearchSessions} s ON s.session_id = m.session_id
           WHERE m.session_id = ANY($1::text[])
-          ORDER BY s.session_updated_at DESC, m.created_at DESC NULLS LAST, m.message_id DESC
+          ORDER BY s.session_updated_at_ms DESC, m.created_at_ms DESC, m.message_seq DESC, m.message_id DESC
           LIMIT $${params.length - 1}
         ),
         deduped AS (
@@ -290,15 +377,17 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
             m.message_id,
             m.role,
             m.created_at,
+            m.created_at_ms,
+            m.message_seq,
             m.content,
-            m.session_updated_at
+            m.session_updated_at_ms
           FROM recent m
           WHERE ${likeClauses.join(' AND ')}
-          ORDER BY m.session_id, m.created_at DESC NULLS LAST, m.message_id DESC
+          ORDER BY m.session_id, m.created_at_ms DESC, m.message_seq DESC, m.message_id DESC
         )
         SELECT session_id, message_id, role, created_at, content
         FROM deduped
-        ORDER BY session_updated_at DESC, created_at DESC NULLS LAST, message_id DESC
+        ORDER BY session_updated_at_ms DESC, created_at_ms DESC, message_seq DESC, message_id DESC
         LIMIT $${params.length}
       `;
     } else {
@@ -310,17 +399,19 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
             m.message_id,
             m.role,
             m.created_at,
+            m.created_at_ms,
+            m.message_seq,
             m.content,
-            s.session_updated_at
+            s.session_updated_at_ms
           FROM ${this.tables.sessionSearchMessages} m
           JOIN ${this.tables.sessionSearchSessions} s ON s.session_id = m.session_id
           WHERE m.session_id = ANY($1::text[])
             AND ${likeClauses.join(' AND ')}
-          ORDER BY m.session_id, m.created_at DESC NULLS LAST, m.message_id DESC
+          ORDER BY m.session_id, m.created_at_ms DESC, m.message_seq DESC, m.message_id DESC
         )
         SELECT session_id, message_id, role, created_at, content
         FROM deduped
-        ORDER BY session_updated_at DESC, created_at DESC NULLS LAST, message_id DESC
+        ORDER BY session_updated_at_ms DESC, created_at_ms DESC, message_seq DESC, message_id DESC
         LIMIT $${params.length}
       `;
     }

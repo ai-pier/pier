@@ -7,51 +7,57 @@ import { createSafeCursorMap, isForbiddenReadCursorKey } from './storage/read-cu
 import { asEventStorage } from './storage/sqlite.ts';
 import type { MaybePromise } from './storage/types.ts';
 
-function waitForBusOrTimeout(
-  eventBus: HubEventBus | undefined,
-  sessionFilter: string | undefined,
-  ms: number,
-  signal: AbortSignal,
-  hasPendingEphemeral?: () => boolean,
-): Promise<void> {
-  if (signal.aborted || hasPendingEphemeral?.()) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let unsubscribe: (() => void) | undefined;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      unsubscribe?.();
-      signal.removeEventListener('abort', done);
-      resolve();
-    };
-    signal.addEventListener('abort', done, { once: true });
-    if (eventBus) {
-      unsubscribe = eventBus.subscribe((message) => {
-        if (message.type === 'catalog.changed' && !sessionFilter) {
-          done();
-        } else if (
-          message.type === 'event.appended' &&
-          (!sessionFilter || !message.sessionId || message.sessionId === sessionFilter)
-        ) {
-          done();
-        } else if (
-          message.type === 'session.read_cursors.updated' ||
-          message.type === 'session.queue.changed'
-        ) {
-          done();
+const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
+const DEFAULT_SSE_POLL_BACKSTOP_MS = 5_000;
+const MAX_EPHEMERAL_QUEUE = 128;
+
+export interface EventStreamOptions {
+  /** Fallback poll interval in milliseconds when no event-driven wake arrives (default 5000ms). */
+  pollMs?: number;
+  /** Heartbeat liveness frame interval in milliseconds (default 15000ms). */
+  heartbeatMs?: number;
+}
+
+interface EphemeralItem {
+  event: PierEvent;
+  requiresSessionAuth: boolean;
+}
+
+function enqueueEphemeralItem(queue: EphemeralItem[], next: EphemeralItem): void {
+  if (queue.length < MAX_EPHEMERAL_QUEUE) {
+    queue.push(next);
+    return;
+  }
+  // Never drop read-cursor updates under backpressure: coalesce into an existing queued frame
+  // for the same principal instead of evicting older cursor batches.
+  if (next.event.type === 'session.read_cursors.updated') {
+    const nextPayload = next.event.payload as
+      | { principalId?: string; cursors?: Record<string, string> }
+      | undefined;
+    if (nextPayload?.principalId && nextPayload.cursors) {
+      for (let i = queue.length - 1; i >= 0; i -= 1) {
+        const existing = queue[i]!;
+        if (existing.event.type !== 'session.read_cursors.updated') continue;
+        const existingPayload = existing.event.payload as
+          | { principalId?: string; cursors?: Record<string, string> }
+          | undefined;
+        if (existingPayload?.principalId === nextPayload.principalId && existingPayload.cursors) {
+          for (const [sid, readAt] of Object.entries(nextPayload.cursors)) {
+            if (!isForbiddenReadCursorKey(sid)) {
+              existingPayload.cursors[sid] = readAt;
+            }
+          }
+          existing.event = {
+            ...existing.event,
+            observedAt: next.event.observedAt,
+          };
+          return;
         }
-      });
+      }
     }
-    if (hasPendingEphemeral?.()) {
-      done();
-      return;
-    }
-    timer = setTimeout(done, ms);
-    timer.unref?.();
-  });
+  }
+  queue.shift();
+  queue.push(next);
 }
 
 export function eventRoutes(
@@ -66,8 +72,11 @@ export function eventRoutes(
   maintenanceListeners?: Set<(notice?: import('@ai-pier/core').DeviceMaintenance) => Promise<void>>,
   readMaintenance?: () => import('@ai-pier/core').DeviceMaintenance | undefined,
   readPrincipalId?: (req: FastifyRequest) => string | undefined,
+  options?: EventStreamOptions,
 ) {
   const store = asEventStorage(storeInput);
+  const pollBackstopMs = Math.max(25, Math.trunc(options?.pollMs ?? DEFAULT_SSE_POLL_BACKSTOP_MS));
+  const heartbeatMs = Math.max(100, Math.trunc(options?.heartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS));
   api.get<{ Querystring: { after?: string; session?: string } }>(
     '/events',
     {
@@ -94,36 +103,62 @@ export function eventRoutes(
       const closed = new AbortController();
       reply.sse.onClose(() => closed.abort());
       const signal = AbortSignal.any([closed.signal, shutdown]);
-      let cursor = since == null ? (await store.bounds()).last : Number(since);
-      let directoryRevision = await store.directoryRevision();
-      let lastHeartbeatAt = Date.now();
-      let page = await store.replay(cursor, req.query.session);
-      if (page.reset !== undefined) cursor = page.reset;
-      await reply.sse.send({
-        event: page.reset === undefined ? 'ready' : 'reset',
-        id: String(cursor),
-        data: { cursor, catalogRevision: directoryRevision },
-      });
-      const announce = async (notice?: import('@ai-pier/core').DeviceMaintenance) => {
-        if (!signal.aborted && reply.sse.isConnected)
-          await reply.sse.send({ event: 'maintenance', data: { notice: notice ?? null } });
+      const sessionFilter = req.query.session;
+
+      let storeDirty = false;
+      let directoryDirty = false;
+      let wakeResolver: (() => void) | undefined;
+      const wake = () => {
+        const resolve = wakeResolver;
+        if (resolve) {
+          wakeResolver = undefined;
+          resolve();
+        }
       };
-      maintenanceListeners?.add(announce);
-      const MAX_EPHEMERAL_QUEUE = 64;
-      const ephemeralQueue: Array<{ event: PierEvent; requiresSessionAuth: boolean }> = [];
-      const unsubscribeEphemeral = eventBus?.subscribe((message) => {
+
+      const ephemeralQueue: EphemeralItem[] = [];
+
+      // Persistent event-driven wake subscriptions (in-process EventStore + cross-instance HubEventBus)
+      // eliminate per-connection 100ms idle DB polling while keeping delivery latency sub-millisecond.
+      const unsubscribeStore = store.subscribe(({ event }) => {
         if (signal.aborted) return;
+        if (!sessionFilter || !event.sessionId || event.sessionId === sessionFilter) {
+          storeDirty = true;
+          wake();
+        }
+      });
+      const unsubscribeDirectory = store.subscribeDirectoryChanges?.(() => {
+        if (signal.aborted || sessionFilter) return;
+        directoryDirty = true;
+        wake();
+      });
+      const unsubscribeBus = eventBus?.subscribe((message) => {
+        if (signal.aborted) return;
+        if (message.type === 'catalog.changed') {
+          if (!sessionFilter) {
+            directoryDirty = true;
+            wake();
+          }
+          return;
+        }
+        if (message.type === 'event.appended') {
+          if (!sessionFilter || !message.sessionId || message.sessionId === sessionFilter) {
+            storeDirty = true;
+            wake();
+          }
+          return;
+        }
         if (message.type === 'session.read_cursors.updated') {
           const clientPrincipalId = readPrincipalId?.(req);
           if (!clientPrincipalId || clientPrincipalId !== message.principalId) return;
           const filteredCursors = createSafeCursorMap();
-          if (req.query.session) {
+          if (sessionFilter) {
             if (
-              !isForbiddenReadCursorKey(req.query.session) &&
-              Object.hasOwn(message.cursors, req.query.session)
+              !isForbiddenReadCursorKey(sessionFilter) &&
+              Object.hasOwn(message.cursors, sessionFilter)
             ) {
-              const match = message.cursors[req.query.session];
-              if (match) filteredCursors[req.query.session] = match;
+              const match = message.cursors[sessionFilter];
+              if (match) filteredCursors[sessionFilter] = match;
             }
           } else {
             for (const [sid, readAt] of Object.entries(message.cursors)) {
@@ -134,8 +169,7 @@ export function eventRoutes(
           }
           const sessionIds = Object.keys(filteredCursors);
           if (!sessionIds.length) return;
-          if (ephemeralQueue.length >= MAX_EPHEMERAL_QUEUE) ephemeralQueue.shift();
-          ephemeralQueue.push({
+          enqueueEphemeralItem(ephemeralQueue, {
             requiresSessionAuth: false,
             event: {
               cursor: 0,
@@ -150,12 +184,12 @@ export function eventRoutes(
               },
             },
           });
+          wake();
           return;
         }
         if (message.type === 'session.queue.changed') {
-          if (req.query.session && req.query.session !== message.sessionId) return;
-          if (ephemeralQueue.length >= MAX_EPHEMERAL_QUEUE) ephemeralQueue.shift();
-          ephemeralQueue.push({
+          if (sessionFilter && sessionFilter !== message.sessionId) return;
+          enqueueEphemeralItem(ephemeralQueue, {
             requiresSessionAuth: true,
             event: {
               cursor: 0,
@@ -169,46 +203,93 @@ export function eventRoutes(
               },
             },
           });
+          wake();
         }
       });
+
+      const waitForWake = (timeoutMs: number): Promise<'woken' | 'timeout'> => {
+        if (signal.aborted || storeDirty || directoryDirty || ephemeralQueue.length > 0) {
+          return Promise.resolve('woken');
+        }
+        return new Promise<'woken' | 'timeout'>((resolve) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const finish = (reason: 'woken' | 'timeout') => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (wakeResolver === onWake) wakeResolver = undefined;
+            signal.removeEventListener('abort', onWake);
+            resolve(reason);
+          };
+          const onWake = () => finish('woken');
+          wakeResolver = onWake;
+          signal.addEventListener('abort', onWake, { once: true });
+          timer = setTimeout(() => finish('timeout'), timeoutMs);
+          timer.unref?.();
+        });
+      };
+
+      const announce = async (notice?: import('@ai-pier/core').DeviceMaintenance) => {
+        if (!signal.aborted && reply.sse.isConnected)
+          await reply.sse.send({ event: 'maintenance', data: { notice: notice ?? null } });
+      };
+      maintenanceListeners?.add(announce);
+
       try {
+        let cursor = since == null ? (await store.bounds()).last : Number(since);
+        let directoryRevision = await store.directoryRevision();
+        let lastHeartbeatAt = Date.now();
+        let page = await store.replay(cursor, sessionFilter);
+        if (page.reset !== undefined) cursor = page.reset;
+        await reply.sse.send({
+          event: page.reset === undefined ? 'ready' : 'reset',
+          id: String(cursor),
+          data: { cursor, catalogRevision: directoryRevision },
+        });
         const current = readMaintenance?.();
         if (current) await announce(current);
+
         while (!signal.aborted && reply.sse.isConnected) {
           if (isAuthorized && !(await isAuthorized(req))) break;
           // Named liveness frames are observable through the supported EventSource API;
           // transport comments alone cannot establish browser-side connection health.
-          if (Date.now() - lastHeartbeatAt >= 15_000) {
+          if (Date.now() - lastHeartbeatAt >= heartbeatMs) {
             await reply.sse.send({ event: 'heartbeat', data: {} });
             lastHeartbeatAt = Date.now();
           }
-          if (!req.query.session) {
+          if (!sessionFilter && directoryDirty) {
+            directoryDirty = false;
             const revision = await store.directoryRevision();
             if (revision !== directoryRevision) {
               directoryRevision = revision;
               await reply.sse.send({ event: 'catalog', data: { revision } });
             }
           }
-          await service.refreshOwnershipLedger();
-          for (const { cwd, event } of page.rows) {
-            cursor = event.cursor;
-            if (event.source === 'plugin') {
-              if (canReceivePluginEvent && !(await canReceivePluginEvent(req, event))) continue;
-              await reply.sse.send({ id: String(cursor), event: 'plugin', data: event });
-              continue;
+          if (page.rows.length > 0) {
+            await service.refreshOwnershipLedger();
+            for (const { cwd, event } of page.rows) {
+              cursor = event.cursor;
+              if (event.source === 'plugin') {
+                if (canReceivePluginEvent && !(await canReceivePluginEvent(req, event))) continue;
+                await reply.sse.send({ id: String(cursor), event: 'plugin', data: event });
+                continue;
+              }
+              if (canReceiveEvent && !(await canReceiveEvent(req, event.sessionId, cwd))) continue;
+              const visible =
+                (event.type === 'session.removed' && event.sessionId.startsWith('device.')) ||
+                ('visibleRecordAsync' in service &&
+                typeof (
+                  service as { visibleRecordAsync?: (id: string, cwd: string) => Promise<boolean> }
+                ).visibleRecordAsync === 'function'
+                  ? await (
+                      service as {
+                        visibleRecordAsync: (id: string, cwd: string) => Promise<boolean>;
+                      }
+                    ).visibleRecordAsync(event.sessionId, cwd)
+                  : service.visibleRecord(event.sessionId, cwd));
+              if (visible) await reply.sse.send({ id: String(cursor), event: 'pier', data: event });
             }
-            if (canReceiveEvent && !(await canReceiveEvent(req, event.sessionId, cwd))) continue;
-            const visible =
-              (event.type === 'session.removed' && event.sessionId.startsWith('device.')) ||
-              ('visibleRecordAsync' in service &&
-              typeof (
-                service as { visibleRecordAsync?: (id: string, cwd: string) => Promise<boolean> }
-              ).visibleRecordAsync === 'function'
-                ? await (
-                    service as { visibleRecordAsync: (id: string, cwd: string) => Promise<boolean> }
-                  ).visibleRecordAsync(event.sessionId, cwd)
-                : service.visibleRecord(event.sessionId, cwd));
-            if (visible) await reply.sse.send({ id: String(cursor), event: 'pier', data: event });
           }
           while (ephemeralQueue.length > 0 && !signal.aborted && reply.sse.isConnected) {
             const item = ephemeralQueue.shift()!;
@@ -218,32 +299,44 @@ export function eventRoutes(
             // Intentionally omit SSE `id` so ephemeral bus frames never overwrite Last-Event-ID.
             await reply.sse.send({ event: 'pier', data: item.event });
           }
-          // Wake immediately via HubEventBus (in-process or PG LISTEN/NOTIFY) with short poll backstop.
-          if (page.rows.length < 128) {
-            await waitForBusOrTimeout(
-              eventBus,
-              req.query.session,
-              100,
-              signal,
-              () => ephemeralQueue.length > 0,
-            );
+
+          let shouldReplay = page.rows.length >= 128;
+          if (!shouldReplay) {
+            const untilHeartbeat = Math.max(25, heartbeatMs - (Date.now() - lastHeartbeatAt));
+            const waitMs = Math.min(pollBackstopMs, untilHeartbeat);
+            const reason = await waitForWake(waitMs);
+            if (signal.aborted || !reply.sse.isConnected) break;
+            if (reason === 'timeout') {
+              // Periodic backstop check (default every 5s) catches out-of-process DB writes.
+              shouldReplay = true;
+              if (!sessionFilter) directoryDirty = true;
+            } else if (storeDirty) {
+              shouldReplay = true;
+            }
           }
-          if (signal.aborted || !reply.sse.isConnected) break;
-          page = await store.replay(cursor, req.query.session);
-          if (page.reset !== undefined) {
-            cursor = page.reset;
-            directoryRevision = await store.directoryRevision();
-            await reply.sse.send({
-              event: 'reset',
-              id: String(cursor),
-              data: { cursor, catalogRevision: directoryRevision },
-            });
+
+          if (shouldReplay) {
+            storeDirty = false;
+            page = await store.replay(cursor, sessionFilter);
+            if (page.reset !== undefined) {
+              cursor = page.reset;
+              directoryRevision = await store.directoryRevision();
+              await reply.sse.send({
+                event: 'reset',
+                id: String(cursor),
+                data: { cursor, catalogRevision: directoryRevision },
+              });
+            }
+          } else {
+            page = { head: cursor, rows: [] };
           }
         }
       } catch (error) {
         if (!signal.aborted) throw error;
       } finally {
-        unsubscribeEphemeral?.();
+        unsubscribeStore();
+        unsubscribeDirectory?.();
+        unsubscribeBus?.();
         maintenanceListeners?.delete(announce);
       }
     },

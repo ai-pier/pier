@@ -423,6 +423,24 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    version: 18,
+    name: '018_session_search_monotonic_version_and_ordering',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `ALTER TABLE ${t.sessionSearchSessions} ADD COLUMN IF NOT EXISTS session_updated_at_ms BIGINT NOT NULL DEFAULT 0`,
+        `ALTER TABLE ${t.sessionSearchSessions} ADD COLUMN IF NOT EXISTS content_fingerprint TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE ${t.sessionSearchSessions} ADD COLUMN IF NOT EXISTS index_version BIGINT NOT NULL DEFAULT 0`,
+        `ALTER TABLE ${t.sessionSearchMessages} ADD COLUMN IF NOT EXISTS created_at_ms BIGINT NOT NULL DEFAULT 0`,
+        `ALTER TABLE ${t.sessionSearchMessages} ADD COLUMN IF NOT EXISTS message_seq INTEGER NOT NULL DEFAULT 0`,
+        `CREATE INDEX IF NOT EXISTS pier_session_search_sessions_updated_idx
+          ON ${t.sessionSearchSessions}(session_updated_at_ms DESC, session_id DESC)`,
+        `CREATE INDEX IF NOT EXISTS pier_session_search_messages_session_order_idx
+          ON ${t.sessionSearchMessages}(session_id, created_at_ms DESC, message_seq DESC, message_id DESC)`,
+      ];
+    },
+  },
 ];
 
 /**

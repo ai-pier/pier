@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-export const SEARCH_SCHEMA_VERSION = '2';
-export const SEARCH_SCHEMA_PENDING_VACUUM = '2-pending-vacuum';
+export const SEARCH_SCHEMA_VERSION = '3';
+export const SEARCH_SCHEMA_PENDING_VACUUM = '3-pending-vacuum';
 
 function setSchemaVersion(db: DatabaseSync, version: string): void {
   db.prepare(
@@ -20,7 +20,10 @@ function createSchemaObjects(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS indexed_sessions (
       session_id TEXT PRIMARY KEY,
       session_updated_at TEXT NOT NULL,
+      session_updated_at_ms INTEGER NOT NULL DEFAULT 0,
       message_count INTEGER NOT NULL,
+      content_fingerprint TEXT NOT NULL DEFAULT '',
+      index_version INTEGER NOT NULL DEFAULT 0,
       indexed_at TEXT NOT NULL
     );
 
@@ -30,7 +33,8 @@ function createSchemaObjects(db: DatabaseSync): void {
       message_id TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
       created_at TEXT NOT NULL,
-      session_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+      created_at_ms INTEGER NOT NULL DEFAULT 0,
+      message_seq INTEGER NOT NULL DEFAULT 0,
       content TEXT NOT NULL,
       UNIQUE(session_id, message_id)
     );
@@ -60,10 +64,10 @@ function createSchemaObjects(db: DatabaseSync): void {
       INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
     END;
 
-    CREATE INDEX IF NOT EXISTS search_messages_session_only_idx
-      ON search_messages(session_id);
-    CREATE INDEX IF NOT EXISTS search_messages_recent_idx
-      ON search_messages(session_updated_at_ms DESC, rowid DESC);
+    CREATE INDEX IF NOT EXISTS indexed_sessions_updated_idx
+      ON indexed_sessions(session_updated_at_ms DESC, session_id DESC);
+    CREATE INDEX IF NOT EXISTS search_messages_session_order_idx
+      ON search_messages(session_id, created_at_ms DESC, message_seq DESC, message_id DESC);
   `);
 }
 

@@ -168,15 +168,20 @@ export function CommandPalette({
   const contentSearch = useCommandPaletteContentSearch({
     client,
     isOpen,
-    query: deferredQuery,
+    query: paletteQuery,
   });
-  const visibleContentMatches = useMemo(
-    () =>
-      contentSearch.matches.length > PALETTE_CONTENT_SEARCH_LIMIT
-        ? contentSearch.matches.slice(0, PALETTE_CONTENT_SEARCH_LIMIT)
-        : contentSearch.matches,
-    [contentSearch.matches],
-  );
+  const normalizedLiveQuery = paletteQuery.trim().toLowerCase();
+  const commandsFresh = normalizedLiveQuery === deferredQuery.trim().toLowerCase();
+  const contentFresh =
+    !contentSearch.loading &&
+    !contentSearch.isStale &&
+    contentSearch.resultsQuery === normalizedLiveQuery;
+  const visibleContentMatches = useMemo(() => {
+    if (!contentFresh) return [] as readonly SessionContentMatch[];
+    return contentSearch.matches.length > PALETTE_CONTENT_SEARCH_LIMIT
+      ? contentSearch.matches.slice(0, PALETTE_CONTENT_SEARCH_LIMIT)
+      : contentSearch.matches;
+  }, [contentFresh, contentSearch.matches]);
   const totalResults = visibleCommands.length + visibleContentMatches.length;
   const activeIndex = totalResults > 0 ? Math.min(paletteIndex, totalResults - 1) : 0;
 
@@ -293,6 +298,8 @@ export function CommandPalette({
                 setPaletteIndex(0);
               }}
               onKeyDown={(e) => {
+                // Guard IME composition (e.g. Chinese/Japanese candidate confirmation Enter).
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'ArrowDown' && totalResults) {
                   e.preventDefault();
                   setPaletteIndex((prev) => {
@@ -305,12 +312,13 @@ export function CommandPalette({
                     const clamped = Math.max(0, Math.min(prev, totalResults - 1));
                     return (clamped - 1 + totalResults) % totalResults;
                   });
-                } else if (e.key === 'Enter' && totalResults) {
+                } else if (e.key === 'Enter') {
                   e.preventDefault();
+                  if (!totalResults || !commandsFresh) return;
                   if (activeIndex < visibleCommands.length) {
                     const picked = visibleCommands[activeIndex];
                     if (picked) runCommand(picked);
-                  } else {
+                  } else if (contentFresh) {
                     const pickedMatch = visibleContentMatches[activeIndex - visibleCommands.length];
                     if (pickedMatch) openContentMatch(pickedMatch);
                   }

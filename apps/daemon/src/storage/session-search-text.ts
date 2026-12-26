@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   parsePromptEnvelopes,
   type Detail,
@@ -18,6 +19,35 @@ export interface SearchableMessageRow {
   role: 'user' | 'assistant';
   createdAt: string;
   content: string;
+}
+
+/** Parse an ISO-8601 timestamp into finite epoch milliseconds, returning `0` when absent/invalid. */
+export function parseSearchTimestampMs(value?: string): number {
+  if (!value) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? Math.trunc(parsed) : 0;
+}
+
+/**
+ * Compute a deterministic SHA-256 content fingerprint over the ordered searchable messages
+ * of a session so same-timestamp prose edits are never skipped as unchanged.
+ */
+export function computeSearchContentFingerprint(
+  messages: readonly Pick<SearchableMessageRow, 'messageId' | 'role' | 'createdAt' | 'content'>[],
+): string {
+  const hash = createHash('sha256');
+  for (const msg of messages) {
+    hash
+      .update(msg.messageId)
+      .update('\0')
+      .update(msg.role)
+      .update('\0')
+      .update(msg.createdAt)
+      .update('\0')
+      .update(msg.content)
+      .update('\n');
+  }
+  return hash.digest('hex');
 }
 
 export interface ParsedSearchTerms {

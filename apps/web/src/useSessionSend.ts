@@ -21,11 +21,12 @@ import {
 } from './draft-images.ts';
 import {
   buildRestoredComposerDraft,
+  buildSubmissionMessageIndex,
   canCancelPendingSubmission,
   evaluateAttachmentsOnlySync,
   evaluateUnlinkedSubmission,
   findEarliestMessageTimestamp,
-  normalizeSubmissionText,
+  matchSubmissionFromIndex,
 } from './submission-reconcile.ts';
 
 export interface Outgoing {
@@ -246,37 +247,31 @@ export function useSubmissionPreviews(detail: Detail) {
     requestComposerFocus(session.id);
   }
 
-  // Pass 1: collect strict exact-ID matches against *committed* (non-provisional) native inputs
+  // Pass 1: build O(M) message & queue lookup indices, then resolve exact-ID matches in O(P + M)
   // so provisional overlays never destroy durable local copies and auto-reconcile never double-claims.
+  const messageIndex = buildSubmissionMessageIndex(messages);
+  const queuedClientIds = new Set<string>();
+  const queuedIds = new Set<string>();
+  for (const item of queuedMessages) {
+    if (item.clientMessageId) queuedClientIds.add(item.clientMessageId);
+    if (item.id) queuedIds.add(item.id);
+  }
   const exactMatches = new Map<
     string,
-    { input: Detail['messages']; linked: boolean; provisionalVisible: boolean }
+    { input: readonly Detail['messages'][number][]; linked: boolean; provisionalVisible: boolean }
   >();
   const claimedMessageIds = new Set<string>();
   const allLocalRequestIds = new Set<string>(sends.keys());
   for (const send of sends.values()) {
     const { requestId, text } = send.outgoing;
-    const normalizedText = normalizeSubmissionText(text);
-    const input = messages.filter(
-      (m) => m.role === 'user' && !m.provisional && m.sourceMessageId === requestId,
-    );
-    const linked =
-      input.length > 0 &&
-      (send.clientId === undefined || send.clientId === requestId) &&
-      input.every((m) => m.turnId === input[0].turnId);
-    const provisionalVisible =
-      !linked &&
-      messages.some(
-        (m) =>
-          m.role === 'user' &&
-          Boolean(m.provisional) &&
-          m.presentation?.kind !== 'attachment' &&
-          (m.sourceMessageId === requestId ||
-            (normalizedText.length > 0 && normalizeSubmissionText(m.text) === normalizedText)),
-      );
-    exactMatches.set(requestId, { input, linked, provisionalVisible });
-    if (linked) {
-      for (const message of input) claimedMessageIds.add(message.id);
+    const match = matchSubmissionFromIndex(messageIndex, {
+      requestId,
+      text,
+      clientId: send.clientId,
+    });
+    exactMatches.set(requestId, match);
+    if (match.linked) {
+      for (const message of match.input) claimedMessageIds.add(message.id);
     }
   }
 
@@ -298,12 +293,10 @@ export function useSubmissionPreviews(detail: Detail) {
     const provisionalVisible = exact?.provisionalVisible ?? false;
 
     if (isQueuedSend) {
-      const inAuthoritativeQueue = queuedMessages.some(
-        (item) =>
-          item.clientMessageId === requestId ||
-          (Boolean(clientId) && item.clientMessageId === clientId) ||
-          (Boolean(send.queuedId) && item.id === send.queuedId),
-      );
+      const inAuthoritativeQueue =
+        queuedClientIds.has(requestId) ||
+        (Boolean(clientId) && queuedClientIds.has(clientId!)) ||
+        (Boolean(send.queuedId) && queuedIds.has(send.queuedId!));
       if (status === 'success' && (inAuthoritativeQueue || linked)) {
         settled.push(send);
         continue;

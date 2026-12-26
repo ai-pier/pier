@@ -86,6 +86,90 @@ export function normalizeSubmissionText(text: string): string {
   return text.replace(/\r\n?/g, '\n').trim();
 }
 
+export interface SubmissionMessageIndex {
+  /** Committed (`!provisional`) user messages grouped by `sourceMessageId`. */
+  readonly committedBySourceId: ReadonlyMap<string, readonly Message[]>;
+  /** All messages grouped by `turnId`. */
+  readonly byTurnId: ReadonlyMap<string, readonly Message[]>;
+  /** `sourceMessageId` values currently rendered by non-attachment provisional user overlays. */
+  readonly provisionalSourceIds: ReadonlySet<string>;
+  /** Normalized text values currently rendered by non-attachment provisional user overlays. */
+  readonly provisionalNormalizedTexts: ReadonlySet<string>;
+}
+
+const EMPTY_MESSAGE_LIST: readonly Message[] = [];
+
+/**
+ * Single `O(M)` pass over transcript messages to pre-index committed user inputs,
+ * turn buckets, and provisional overlays so reconciling `P` pending/local submissions
+ * runs in `O(P + M)` instead of `O(P × M)`.
+ */
+export function buildSubmissionMessageIndex(messages: readonly Message[]): SubmissionMessageIndex {
+  const committedBySourceId = new Map<string, Message[]>();
+  const byTurnId = new Map<string, Message[]>();
+  const provisionalSourceIds = new Set<string>();
+  const provisionalNormalizedTexts = new Set<string>();
+
+  for (const message of messages) {
+    if (message.turnId) {
+      let turnList = byTurnId.get(message.turnId);
+      if (!turnList) {
+        turnList = [];
+        byTurnId.set(message.turnId, turnList);
+      }
+      turnList.push(message);
+    }
+    if (message.role !== 'user') continue;
+    if (message.provisional) {
+      if (message.presentation?.kind !== 'attachment') {
+        if (message.sourceMessageId) provisionalSourceIds.add(message.sourceMessageId);
+        const normalized = normalizeSubmissionText(message.text);
+        if (normalized.length > 0) provisionalNormalizedTexts.add(normalized);
+      }
+      continue;
+    }
+    if (message.sourceMessageId) {
+      let list = committedBySourceId.get(message.sourceMessageId);
+      if (!list) {
+        list = [];
+        committedBySourceId.set(message.sourceMessageId, list);
+      }
+      list.push(message);
+    }
+  }
+
+  return {
+    committedBySourceId,
+    byTurnId,
+    provisionalSourceIds,
+    provisionalNormalizedTexts,
+  };
+}
+
+/**
+ * Resolve exact committed input linkage and provisional visibility for one submission
+ * in `O(1)` average time using a prebuilt `SubmissionMessageIndex`.
+ */
+export function matchSubmissionFromIndex(
+  index: SubmissionMessageIndex,
+  candidate: { requestId: string; text: string; clientId?: string },
+): { input: readonly Message[]; linked: boolean; provisionalVisible: boolean } {
+  const { requestId, text, clientId } = candidate;
+  const input = index.committedBySourceId.get(requestId) ?? EMPTY_MESSAGE_LIST;
+  const linked =
+    input.length > 0 &&
+    (clientId === undefined || clientId === requestId) &&
+    input.every((m) => m.turnId === input[0]!.turnId);
+  if (linked) {
+    return { input, linked: true, provisionalVisible: false };
+  }
+  const normalizedText = normalizeSubmissionText(text);
+  const provisionalVisible =
+    index.provisionalSourceIds.has(requestId) ||
+    (normalizedText.length > 0 && index.provisionalNormalizedTexts.has(normalizedText));
+  return { input, linked: false, provisionalVisible };
+}
+
 const AUTOMATED_USER_ENVELOPE =
   /^\s*<pier-(?:[a-z0-9-]+-events|peer-message|(?:system|cron|automation|callback|notification)(?:-[a-z0-9-]+)?)(?:\s[^>]*)?>\r?\n/i;
 

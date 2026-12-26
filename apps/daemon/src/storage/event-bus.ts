@@ -79,7 +79,9 @@ export interface PostgresHubEventBusOptions {
   onError?: (error: Error) => void;
 }
 
-const MAX_PG_NOTIFY_BYTES = 7_900;
+export const MAX_PG_NOTIFY_BYTES = 7_900;
+/** Safe UTF-8 byte budget per `session.read_cursors.updated` bus frame, leaving headroom below PG's 7,900B NOTIFY cap. */
+export const READ_CURSOR_BUS_FRAME_BUDGET_BYTES = 6_500;
 const VALID_MESSAGE_TYPES = new Set([
   'catalog.changed',
   'event.appended',
@@ -88,6 +90,99 @@ const VALID_MESSAGE_TYPES = new Set([
   'session.read_cursors.updated',
   'session.queue.changed',
 ]);
+
+export interface SplitReadCursorBusMessagesOptions {
+  /** Maximum UTF-8 bytes allowed for the serialized `HubEventBusEnvelope` (default `READ_CURSOR_BUS_FRAME_BUDGET_BYTES`). */
+  maxFrameBytes?: number;
+  /** Origin ID used when estimating envelope overhead (defaults to a 64-byte placeholder). */
+  originId?: string;
+  /** Optional callback invoked if a single entry alone exceeds `MAX_PG_NOTIFY_BYTES`. */
+  onOversizedEntry?: (sessionId: string, byteLength: number) => void;
+}
+
+/**
+ * Partition a batch of read-cursor updates into ordered `session.read_cursors.updated` frames
+ * whose final serialized `HubEventBusEnvelope` UTF-8 byte length strictly fits within `maxFrameBytes`.
+ */
+export function splitReadCursorBusMessages(
+  principalId: string,
+  cursors: Readonly<Record<string, string>>,
+  options?: SplitReadCursorBusMessagesOptions,
+): Array<Extract<HubEventBusMessage, { type: 'session.read_cursors.updated' }>> {
+  const entries = Object.entries(cursors);
+  if (entries.length === 0) return [];
+  const budget = Math.min(
+    MAX_PG_NOTIFY_BYTES,
+    Math.max(512, Math.trunc(options?.maxFrameBytes ?? READ_CURSOR_BUS_FRAME_BUDGET_BYTES)),
+  );
+  const originPlaceholder = options?.originId ?? '0'.repeat(64);
+  const emittedAtPlaceholder = '2026-01-01T00:00:00.000Z';
+  const measureEnvelopeBytes = (batch: Record<string, string>): number =>
+    Buffer.byteLength(
+      JSON.stringify({
+        originId: originPlaceholder,
+        emittedAt: emittedAtPlaceholder,
+        message: {
+          type: 'session.read_cursors.updated',
+          principalId,
+          cursors: batch,
+        },
+      }),
+      'utf8',
+    );
+
+  const frames: Array<Extract<HubEventBusMessage, { type: 'session.read_cursors.updated' }>> = [];
+  let current: Record<string, string> = {};
+  let currentCount = 0;
+
+  for (const [sessionId, readAt] of entries) {
+    current[sessionId] = readAt;
+    const bytes = measureEnvelopeBytes(current);
+    if (bytes <= budget) {
+      currentCount += 1;
+      continue;
+    }
+
+    delete current[sessionId];
+    if (currentCount > 0) {
+      frames.push({
+        type: 'session.read_cursors.updated',
+        principalId,
+        cursors: current,
+      });
+      current = {};
+      currentCount = 0;
+    }
+
+    const single: Record<string, string> = { [sessionId]: readAt };
+    const singleBytes = measureEnvelopeBytes(single);
+    if (singleBytes > MAX_PG_NOTIFY_BYTES) {
+      options?.onOversizedEntry?.(sessionId, singleBytes);
+      continue;
+    }
+    if (singleBytes <= budget) {
+      current = single;
+      currentCount = 1;
+    } else {
+      // Single entry fits under MAX_PG_NOTIFY_BYTES but exceeds the tighter target budget: emit solo.
+      frames.push({
+        type: 'session.read_cursors.updated',
+        principalId,
+        cursors: single,
+      });
+    }
+  }
+
+  if (currentCount > 0) {
+    frames.push({
+      type: 'session.read_cursors.updated',
+      principalId,
+      cursors: current,
+    });
+  }
+
+  return frames;
+}
 
 export function resolvePostgresEventBusChannel(
   rawSchema?: string,
@@ -322,19 +417,48 @@ export function createPostgresHubEventBus(options: PostgresHubEventBusOptions): 
     },
     async publish(message) {
       if (closed) return;
-      const envelope: HubEventBusEnvelope = {
-        originId: instanceId,
-        emittedAt: new Date().toISOString(),
-        message,
+      const emitSingle = async (single: HubEventBusMessage) => {
+        const envelope: HubEventBusEnvelope = {
+          originId: instanceId,
+          emittedAt: new Date().toISOString(),
+          message: single,
+        };
+        const payload = JSON.stringify(envelope);
+        const bytes = Buffer.byteLength(payload, 'utf8');
+        if (bytes > MAX_PG_NOTIFY_BYTES) {
+          throw new Error(
+            `HubEventBus payload exceeds PostgreSQL NOTIFY limit (${bytes} > ${MAX_PG_NOTIFY_BYTES} bytes)`,
+          );
+        }
+        dispatchToListeners(listeners, envelope);
+        await options.publisher.query('SELECT pg_notify($1, $2)', [channel, payload]);
       };
-      const payload = JSON.stringify(envelope);
-      if (Buffer.byteLength(payload, 'utf8') > MAX_PG_NOTIFY_BYTES) {
-        throw new Error(
-          `HubEventBus payload exceeds PostgreSQL NOTIFY limit (${MAX_PG_NOTIFY_BYTES} bytes)`,
-        );
+
+      if (message.type === 'session.read_cursors.updated') {
+        const probeEnvelope: HubEventBusEnvelope = {
+          originId: instanceId,
+          emittedAt: new Date().toISOString(),
+          message,
+        };
+        if (Buffer.byteLength(JSON.stringify(probeEnvelope), 'utf8') > MAX_PG_NOTIFY_BYTES) {
+          const frames = splitReadCursorBusMessages(message.principalId, message.cursors, {
+            originId: instanceId,
+            onOversizedEntry: (sessionId, byteLength) => {
+              options.onError?.(
+                new Error(
+                  `ReadCursor entry "${sessionId}" exceeds PostgreSQL NOTIFY limit (${byteLength} > ${MAX_PG_NOTIFY_BYTES} bytes)`,
+                ),
+              );
+            },
+          });
+          for (const frame of frames) {
+            await emitSingle(frame);
+          }
+          return;
+        }
       }
-      dispatchToListeners(listeners, envelope);
-      await options.publisher.query('SELECT pg_notify($1, $2)', [channel, payload]);
+
+      await emitSingle(message);
     },
     subscribe(listener) {
       listeners.add(listener);

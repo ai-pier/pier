@@ -21,6 +21,7 @@ import {
   type SessionRowProps,
 } from './SessionRow.tsx';
 import { SidebarTree, type SidebarTreeContext } from './SidebarTree.tsx';
+import { GroupedSessionVirtualList } from './GroupedSessionVirtualList.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { useSidebarData } from './useSidebarData.ts';
 import { useSidebarModel } from './useSidebarModel.ts';
@@ -88,6 +89,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     triage,
     activeAgent,
     activeDevice,
+    search,
     deferredSearch,
     setSearch,
     clearFilters,
@@ -329,7 +331,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       standaloneActive.length > shown
     : groupMode === 'none'
       ? Boolean(groups[0] && groups[0].items.length > shown)
-      : groups.some((g) => !collapsedGroups[g.key] && g.items.length > shown);
+      : false;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const setScrollNode = useCallback(
@@ -444,10 +446,10 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
           />
         )}
 
-        {hasSearchQuery && (
+        {search.trim().length > 0 && (
           <SidebarContentMatches
             client={props.client}
-            query={deferredSearch}
+            query={search}
             agent={activeAgent}
             device={activeDevice}
             locale={locale}
@@ -529,38 +531,19 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
             </ul>
           )
         ) : (
-          groups.map((group) => {
-            const collapsed = !!collapsedGroups[group.key];
-            return (
-              <section className="session-group" key={group.key} aria-label={group.title}>
-                <div className="session-group-head">
-                  <h2 className="session-group-title" title={group.title}>
-                    <span>{group.title}</span>
-                    <span className="session-group-count">{group.items.length}</span>
-                  </h2>
-                  <button
-                    type="button"
-                    className="session-group-toggle"
-                    aria-label={group.title}
-                    aria-expanded={!collapsed}
-                    onClick={() =>
-                      setCollapsedGroups((prev) => ({
-                        ...prev,
-                        [group.key]: !prev[group.key],
-                      }))
-                    }
-                  >
-                    <Icon name={collapsed ? 'chevronRight' : 'chevronDown'} size={12} />
-                  </button>
-                </div>
-                {!collapsed && (
-                  <ul className="session-list">
-                    {group.items.slice(0, shown).map((s) => renderSessionItem(s))}
-                  </ul>
-                )}
-              </section>
-            );
-          })
+          <GroupedSessionVirtualList
+            groups={groups}
+            collapsedGroups={collapsedGroups}
+            onToggleGroup={(groupKey) =>
+              setCollapsedGroups((prev) => ({
+                ...prev,
+                [groupKey]: !prev[groupKey],
+              }))
+            }
+            scrollRef={scrollRef}
+            selectedSessionId={selected}
+            renderSessionItem={(s) => renderSessionItem(s)}
+          />
         )}
 
         <SidebarLoadMoreButton

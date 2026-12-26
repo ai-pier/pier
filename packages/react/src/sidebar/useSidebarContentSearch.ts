@@ -13,6 +13,17 @@ const CONTENT_SEARCH_LIMIT = 20;
 export interface SidebarContentSearchState {
   matches: readonly SessionContentMatch[];
   loading: boolean;
+  /** Normalized scope+query key that produced `matches`. */
+  resultsQuery: string;
+  /** True while the active eligible query differs from `resultsQuery`. */
+  isStale: boolean;
+  indexStatus?: SessionContentIndexStatus;
+}
+
+interface InternalSidebarSearchState {
+  matches: readonly SessionContentMatch[];
+  loading: boolean;
+  resultsQuery: string;
   indexStatus?: SessionContentIndexStatus;
 }
 
@@ -33,9 +44,11 @@ export function useSidebarContentSearch(options: {
   const trimmed = query.trim();
   const eligible = meetsContentSearchThreshold(trimmed);
   const findFn = client.find;
-  const [state, setState] = useState<SidebarContentSearchState>({
+  const cacheKey = `${agent}\0${device}\0${trimmed.toLowerCase()}`;
+  const [state, setState] = useState<InternalSidebarSearchState>({
     matches: EMPTY_MATCHES,
     loading: false,
+    resultsQuery: '',
   });
   const seqRef = useRef(0);
   const controllerRef = useRef<AbortController | undefined>(undefined);
@@ -53,25 +66,38 @@ export function useSidebarContentSearch(options: {
 
     if (!findFn || !eligible) {
       setState((prev) =>
-        prev.matches.length === 0 && !prev.loading && prev.indexStatus === undefined
+        prev.matches.length === 0 &&
+        !prev.loading &&
+        prev.resultsQuery === '' &&
+        prev.indexStatus === undefined
           ? prev
-          : { matches: EMPTY_MATCHES, loading: false },
+          : { matches: EMPTY_MATCHES, loading: false, resultsQuery: '' },
       );
       return;
     }
 
-    const cacheKey = `${agent}\0${device}\0${trimmed.toLowerCase()}`;
     const cached = cacheRef.current.get(cacheKey);
     if (cached) {
       setState({
         matches: cached.matches,
         loading: false,
+        resultsQuery: cacheKey,
         indexStatus: cached.indexStatus,
       });
       return;
     }
 
-    setState((prev) => (prev.loading ? prev : { ...prev, loading: true }));
+    // Clear stale matches immediately during debounce so old-query rows cannot be clicked.
+    setState((prev) =>
+      prev.loading && prev.matches.length === 0 && prev.resultsQuery === ''
+        ? prev
+        : {
+            matches: EMPTY_MATCHES,
+            loading: true,
+            resultsQuery: '',
+            indexStatus: prev.indexStatus,
+          },
+    );
 
     const timer = setTimeout(() => {
       const controller = new AbortController();
@@ -98,6 +124,7 @@ export function useSidebarContentSearch(options: {
             setState({
               matches,
               loading: false,
+              resultsQuery: cacheKey,
               indexStatus: result.contentIndex,
             });
           },
@@ -108,6 +135,7 @@ export function useSidebarContentSearch(options: {
             setState({
               matches: EMPTY_MATCHES,
               loading: false,
+              resultsQuery: cacheKey,
             });
           },
         );
@@ -118,9 +146,16 @@ export function useSidebarContentSearch(options: {
       controllerRef.current?.abort();
       controllerRef.current = undefined;
     };
-  }, [client, findFn, trimmed, eligible, agent, device]);
+  }, [client, findFn, trimmed, eligible, agent, device, cacheKey]);
 
-  return state;
+  const isStale = Boolean(findFn) && eligible && state.resultsQuery !== cacheKey;
+  return {
+    matches: isStale ? EMPTY_MATCHES : state.matches,
+    loading: isStale ? true : state.loading,
+    resultsQuery: state.resultsQuery,
+    isStale,
+    indexStatus: state.indexStatus,
+  };
 }
 
 const STANDALONE_COLLAPSED_KEY = 'ai-pier.sidebar.standalone-collapsed.v1';
