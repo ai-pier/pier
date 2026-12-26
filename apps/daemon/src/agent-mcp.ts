@@ -1,4 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
@@ -8,12 +7,33 @@ import {
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { PierError, replyImageLimits, type PierMcpAccess } from '@ai-pier/core';
-import { PierClientError, PierClient } from '@ai-pier/sdk';
+import {
+  PierError,
+  replyImageLimits,
+  type PierMcpAccess,
+  type PierMcpToolsMode,
+} from '@ai-pier/core';
+import { PierClient } from '@ai-pier/sdk';
+import {
+  META_TOOL_NAMES,
+  buildMcpToolCatalog,
+  resolveCoreToolExposure,
+  resolvePluginToolExposure,
+  type McpToolCatalog,
+  type RegisteredMcpTool,
+} from './agent-mcp-catalog.ts';
 import { loadSessionSendImages } from './agent-mcp-images.ts';
+import {
+  MCP_CONNECT_RETRY_DELAYS_MS,
+  callWithRestartBackoff,
+  formatMcpResult as result,
+  invokeMcpCall as invoke,
+} from './agent-mcp-invoke.ts';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { registerRoutingMcpTools } from './routing/agent-tools.ts';
 import { imagesSchema } from './reply-schemas.ts';
+
+export { callWithRestartBackoff, isLocalConnectionRefused } from './agent-mcp-invoke.ts';
 
 const readOnly = {
   readOnlyHint: true,
@@ -57,83 +77,12 @@ const mcpForkInput = z.strictObject({
   pierMcp: agentToolInputs.session_fork.shape.pierMcp,
 });
 
-function result(data: object, isError = false): CallToolResult {
-  return {
-    content: [{ type: 'text', text: JSON.stringify(data) }],
-    structuredContent: { ...data },
-    ...(isError && { isError: true }),
-  };
-}
-const MCP_CONNECT_RETRY_DELAYS_MS = [150, 300, 500, 800, 1000] as const;
-
-/** True only when the local TCP connect was refused before any HTTP bytes could reach pier serve. */
-export function isLocalConnectionRefused(error: unknown, depth = 0): boolean {
-  if (
-    depth > 4 ||
-    !error ||
-    typeof error !== 'object' ||
-    error instanceof PierClientError ||
-    error instanceof PierError
-  ) {
-    return false;
-  }
-  const record = error as { code?: unknown; cause?: unknown; errors?: unknown };
-  if (record.code === 'ECONNREFUSED') return true;
-  if (Array.isArray(record.errors) && record.errors.length > 0) {
-    return record.errors.every((item) => isLocalConnectionRefused(item, depth + 1));
-  }
-  return record.cause !== undefined && isLocalConnectionRefused(record.cause, depth + 1);
-}
-
-export async function callWithRestartBackoff<T>(
-  call: () => Promise<T>,
-  delaysMs: readonly number[] = MCP_CONNECT_RETRY_DELAYS_MS,
-  signal?: AbortSignal,
-): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await call();
-    } catch (cause) {
-      if (signal?.aborted || attempt >= delaysMs.length || !isLocalConnectionRefused(cause)) {
-        throw cause;
-      }
-      await delay(delaysMs[attempt], undefined, { signal });
-    }
-  }
-}
-
-async function invoke(
-  call: () => Promise<object>,
-  operationId?: string,
-  signal?: AbortSignal,
-): Promise<CallToolResult> {
-  try {
-    return result(await callWithRestartBackoff(call, MCP_CONNECT_RETRY_DELAYS_MS, signal));
-  } catch (cause) {
-    const error =
-      cause instanceof PierClientError
-        ? {
-            code: cause.code,
-            message: cause.message,
-            httpStatus: cause.status,
-            httpRequestId: cause.requestId,
-          }
-        : cause instanceof PierError
-          ? {
-              code: cause.code,
-              message: cause.message,
-              httpStatus: cause.status,
-            }
-          : { code: 'transport_error', message: '本机会话服务未返回有效响应。' };
-    return result({ error, ...(operationId && { requestId: operationId }) }, true);
-  }
-}
-
 /** Hosts and authentication live in the same PierClient used by the CLI and Web. stdout belongs to MCP. */
 export async function serveAgentMcp(
   baseUrl: string,
   openLocalClient: () => PierClient,
   access: PierMcpAccess,
+  toolsMode: PierMcpToolsMode = 'compact',
 ): Promise<void> {
   const credential = process.env.PIER_MCP_SESSION_CREDENTIAL;
   const caller =
@@ -215,7 +164,7 @@ export async function serveAgentMcp(
   process.stdin.once('end', onStdinEnd);
   process.stdin.once('close', onStdinClose);
   process.stdout.on('error', onStdoutError);
-  const tools: Tool[] = [];
+  const entries: RegisteredMcpTool[] = [];
   const calls = new Map<string, (input: Record<string, unknown>) => Promise<CallToolResult>>();
   function registerTool<S extends z.ZodObject>(
     name: string,
@@ -228,13 +177,16 @@ export async function serveAgentMcp(
     run: (args: z.output<S>) => Promise<CallToolResult>,
   ) {
     if (credential !== undefined || (access === 'read' && !readTools.has(name))) return;
-    tools.push({
-      ...config,
-      name,
-      inputSchema: z.toJSONSchema(config.inputSchema, {
-        target: 'draft-7',
-        io: 'input',
-      }) as Tool['inputSchema'],
+    entries.push({
+      exposure: resolveCoreToolExposure(name),
+      tool: {
+        ...config,
+        name,
+        inputSchema: z.toJSONSchema(config.inputSchema, {
+          target: 'draft-7',
+          io: 'input',
+        }) as Tool['inputSchema'],
+      },
     });
     calls.set(name, async (input) => {
       const parsed = await config.inputSchema.safeParseAsync(input);
@@ -503,21 +455,34 @@ export async function serveAgentMcp(
     (tool, args) => client.callAgentTool(tool, args),
   );
 
-  const pluginToolsReady = (async () => {
+  const invokeRegisteredTool = (
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> => {
+    const run = calls.get(name);
+    if (!run) return Promise.resolve(result({ error: { code: 'unknown_tool' } }, true));
+    return run(args);
+  };
+
+  const pluginToolsReady: Promise<McpToolCatalog> = (async () => {
     const pluginTools = await callWithRestartBackoff(
       () => client.listPluginAgentTools(access),
       MCP_CONNECT_RETRY_DELAYS_MS,
       signal,
     );
-    for (const { access: required, ...descriptor } of pluginTools) {
+    for (const { access: required, exposure, ...descriptor } of pluginTools) {
       const { name } = descriptor;
       if (
         Object.hasOwn(agentToolInputs, name) ||
+        META_TOOL_NAMES.has(name) ||
         calls.has(name) ||
         (access === 'read' && required !== 'read')
       )
         throw new Error('Invalid plugin tool: ' + name);
-      tools.push(descriptor as Tool);
+      entries.push({
+        exposure: resolvePluginToolExposure(exposure),
+        tool: descriptor as Tool,
+      });
       calls.set(name, (args) =>
         invokeTool(
           () => client.callPluginAgentTool(name, args, access, caller),
@@ -525,6 +490,13 @@ export async function serveAgentMcp(
         ),
       );
     }
+    return buildMcpToolCatalog(entries, {
+      toolsMode,
+      access,
+      restricted: credential !== undefined,
+      invokeTarget: invokeRegisteredTool,
+      formatResult: result,
+    });
   })();
   // Handle startup failure without creating an unhandledRejection while still
   // surfacing genuine daemon/validation errors as non-zero exits.
@@ -536,12 +508,12 @@ export async function serveAgentMcp(
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    await pluginToolsReady;
-    return { tools };
+    const catalog = await pluginToolsReady;
+    return { tools: catalog.exposedTools };
   });
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    await pluginToolsReady;
-    const run = calls.get(params.name);
+    const catalog = await pluginToolsReady;
+    const run = catalog.metaCalls.get(params.name) ?? calls.get(params.name);
     if (!run) return result({ error: { code: 'unknown_tool' } }, true);
     return run(params.arguments ?? {});
   });

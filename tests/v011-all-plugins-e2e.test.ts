@@ -363,12 +363,16 @@ function connectWsExpectRejected(url: string): Promise<number> {
   });
 }
 
-async function discoverMcpTools(access: 'read' | 'read-write', env: NodeJS.ProcessEnv) {
+async function discoverMcpTools(
+  access: 'read' | 'read-write',
+  env: NodeJS.ProcessEnv,
+  toolsMode?: 'compact' | 'full',
+) {
   const mcp = new Client({ name: 'v011-all-plugins-e2e', version: '1.0.0' });
   await mcp.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: [cliEntry, 'mcp', '--access', access],
+      args: [cliEntry, 'mcp', '--access', access, ...(toolsMode ? ['--tools', toolsMode] : [])],
       env: Object.fromEntries(
         Object.entries(env).filter(
           (entry): entry is [string, string] => typeof entry[1] === 'string',
@@ -650,11 +654,18 @@ test(
       );
     }
 
-    // 5. Verify MCP tools across read & read-write modes have ZERO duplicate names and include all tool-providing plugins.
-    const [readTools, rwTools] = await Promise.all([
-      discoverMcpTools('read', hubProc.env),
+    // 5. Verify compact default stays bounded (<= 22 tools) AND full mode exposes ZERO duplicates across all plugins.
+    const [compactRwTools, readTools, rwTools] = await Promise.all([
       discoverMcpTools('read-write', hubProc.env),
+      discoverMcpTools('read', hubProc.env, 'full'),
+      discoverMcpTools('read-write', hubProc.env, 'full'),
     ]);
+    assert.ok(
+      compactRwTools.length <= 22,
+      `Expected compact MCP tools <= 22 with all plugins loaded, got ${compactRwTools.length}`,
+    );
+    assert.ok(compactRwTools.some((tool) => tool.name === 'pier_tools_search'));
+    assert.ok(compactRwTools.some((tool) => tool.name === 'pier_tool_call'));
     const readNames = readTools.map((tool) => tool.name);
     const rwNames = rwTools.map((tool) => tool.name);
     assert.equal(

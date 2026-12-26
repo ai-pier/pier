@@ -56,15 +56,22 @@ export async function verifyFederatedWorkspace({
   }
   const readOnly = await connectMcp(remote, 'read');
   assert.deepEqual((await readOnly.listTools()).tools.map((tool) => tool.name).sort(), [
-    'provider_models',
+    'pier_tool_call',
+    'pier_tools_search',
     'providers_list',
-    'route_preference_list',
-    'route_recommend',
     'session_read',
-    'session_shares_list',
     'session_wait',
     'sessions_find',
     'workspace_devices',
+  ]);
+  const deferredRead = (
+    await readOnly.callTool({ name: 'pier_tools_search', arguments: { limit: 50 } })
+  ).structuredContent as { tools: Array<{ name: string }> };
+  assert.deepEqual(deferredRead.tools.map((tool) => tool.name).sort(), [
+    'provider_models',
+    'route_preference_list',
+    'route_recommend',
+    'session_shares_list',
   ]);
   const inventory = await remote.client.workspaceDevices();
   assert.ok(inventory.changed);

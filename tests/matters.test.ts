@@ -1244,36 +1244,63 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   });
   await mcp.connect(transport);
   const tools = (await mcp.listTools()).tools;
-  assert.equal(tools.length, 52);
-  assert.equal(tools.filter((tool) => tool.name.startsWith('matter')).length, 31);
-  assert.ok(tools.some((tool) => tool.name === 'matter_templates'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_intake_candidates'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_route'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_update'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_assign'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_unassign'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_delegations'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_handover'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_context_pack_get'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_context_pack_set'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_native_groups_list'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_import_groups'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_learn_habits'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_directory_list'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_directory_register'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_directory_call'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_directory_calls'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_global_memory_list'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_global_memory_get'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_global_memory_upsert'));
-  assert.ok(tools.some((tool) => tool.name === 'matter_global_memory_delete'));
+  assert.equal(tools.length, 20);
+  assert.deepEqual(
+    tools
+      .filter((tool) => tool.name.startsWith('matter'))
+      .map((tool) => tool.name)
+      .sort(),
+    [
+      'matter_assign',
+      'matter_context',
+      'matter_delegate',
+      'matter_delegations',
+      'matter_dispatch',
+      'matter_escalate',
+      'matter_memory_upsert',
+      'matter_session_note',
+      'matters_list',
+    ],
+  );
+  const call = async (name: string, args: Record<string, unknown>) =>
+    CallToolResultSchema.parse(await mcp.callTool({ name, arguments: args }));
+  const deferredMatterSearch = await call('pier_tools_search', { prefix: 'matter', limit: 50 });
+  assert.equal(deferredMatterSearch.isError, undefined);
+  const deferredMatterNames = (
+    (deferredMatterSearch.structuredContent?.tools ?? []) as Array<{ name: string }>
+  ).map((tool) => tool.name);
+  assert.equal(deferredMatterNames.length, 22);
+  for (const deferredName of [
+    'matter_templates',
+    'matter_intake_candidates',
+    'matter_route',
+    'matter_update',
+    'matter_unassign',
+    'matter_handover',
+    'matter_context_pack_get',
+    'matter_context_pack_set',
+    'matter_native_groups_list',
+    'matter_import_groups',
+    'matter_learn_habits',
+    'matter_directory_list',
+    'matter_directory_register',
+    'matter_directory_call',
+    'matter_directory_calls',
+    'matter_global_memory_list',
+    'matter_global_memory_get',
+    'matter_global_memory_upsert',
+    'matter_global_memory_delete',
+    'matter_bootstrap',
+    'matter_create',
+    'matter_memory_delete',
+  ]) {
+    assert.ok(deferredMatterNames.includes(deferredName), `missing deferred tool ${deferredName}`);
+  }
   await execFileAsync(
     process.execPath,
     [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
     { env },
   );
-  const call = async (name: string, args: Record<string, unknown>) =>
-    CallToolResultSchema.parse(await mcp.callTool({ name, arguments: args }));
 
   const listed = (await service.list()).sessions;
   const leadId = listed.find((s) => s.nativeId === leadRec.nativeId)!.id;

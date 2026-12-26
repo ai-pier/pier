@@ -1340,13 +1340,20 @@ test(
     );
     try {
       const listed = (await mcp.listTools()).tools;
-      const usageToolNames = listed
-        .filter((tool) => tool.name.startsWith('usage_'))
-        .map((tool) => tool.name)
-        .sort();
+      assert.ok(listed.some((tool) => tool.name === 'pier_tools_search'));
+      const searchRes = await mcp.callTool({
+        name: 'pier_tools_search',
+        arguments: { prefix: 'usage_', limit: 20 },
+      });
+      const searchPayload = JSON.parse(
+        (searchRes.content as Array<{ type: string; text: string }>)[0].text,
+      ) as {
+        tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>;
+      };
+      const usageToolNames = searchPayload.tools.map((tool) => tool.name).sort();
       assert.deepEqual(usageToolNames, ['usage_session', 'usage_summary', 'usage_timeseries']);
       for (const name of usageToolNames) {
-        const desc = listed.find((tool) => tool.name === name)!;
+        const desc = searchPayload.tools.find((tool) => tool.name === name)!;
         assert.equal(desc.annotations?.readOnlyHint, true);
       }
 

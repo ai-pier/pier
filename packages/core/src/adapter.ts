@@ -149,6 +149,8 @@ export interface Receipt {
 }
 export const pierMcpAccessModes = ['read', 'read-write'] as const;
 export type PierMcpAccess = (typeof pierMcpAccessModes)[number];
+export const pierMcpToolsModes = ['compact', 'full'] as const;
+export type PierMcpToolsMode = (typeof pierMcpToolsModes)[number];
 export interface StdioMcpServer {
   command: string;
   args: string[];

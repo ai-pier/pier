@@ -1,5 +1,10 @@
 import { Option, type Command } from 'commander';
-import { pierMcpAccessModes, type PierMcpAccess } from '@ai-pier/core';
+import {
+  pierMcpAccessModes,
+  pierMcpToolsModes,
+  type PierMcpAccess,
+  type PierMcpToolsMode,
+} from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 
 export interface McpCliContext {
@@ -18,11 +23,29 @@ export function registerMcpCommand(cli: McpCliContext): void {
         .choices([...pierMcpAccessModes])
         .default('read-write'),
     )
+    .addOption(
+      new Option(
+        '--tools <mode>',
+        'MCP 工具暴露模式（compact 仅展开热路径并按需发现，full 全部平铺）',
+      )
+        .choices([...pierMcpToolsModes])
+        .default('compact'),
+    )
     .addOption(new Option('--restricted').hideHelp())
-    .action(async ({ access, restricted }: { access: PierMcpAccess; restricted?: boolean }) => {
-      if (restricted && !process.env.PIER_MCP_SESSION_CREDENTIAL)
-        throw new Error('Missing restricted MCP session credential');
-      const { serveAgentMcp } = await import('./agent-mcp.ts');
-      await serveAgentMcp(base, client, access);
-    });
+    .action(
+      async ({
+        access,
+        tools,
+        restricted,
+      }: {
+        access: PierMcpAccess;
+        tools: PierMcpToolsMode;
+        restricted?: boolean;
+      }) => {
+        if (restricted && !process.env.PIER_MCP_SESSION_CREDENTIAL)
+          throw new Error('Missing restricted MCP session credential');
+        const { serveAgentMcp } = await import('./agent-mcp.ts');
+        await serveAgentMcp(base, client, access, tools);
+      },
+    );
 }

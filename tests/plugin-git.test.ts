@@ -792,10 +792,15 @@ test(
     );
     try {
       const { tools } = await mcp.listTools();
-      const gitTools = tools
-        .map((tool) => tool.name)
-        .filter((n) => n.startsWith('git_'))
-        .sort();
+      assert.ok(tools.some((tool) => tool.name === 'pier_tools_search'));
+      const searchRes = await mcp.callTool({
+        name: 'pier_tools_search',
+        arguments: { prefix: 'git_', limit: 20 },
+      });
+      const searchPayload = JSON.parse(
+        (searchRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}',
+      ) as { tools?: Array<{ name: string }> };
+      const gitTools = (searchPayload.tools ?? []).map((tool) => tool.name).sort();
       assert.deepEqual(gitTools, ['git_diff', 'git_log', 'git_status']);
 
       const statusToolRes = await mcp.callTool({ name: 'git_status', arguments: { sessionId } });

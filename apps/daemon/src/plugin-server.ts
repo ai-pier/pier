@@ -20,6 +20,7 @@ import {
   type PierPluginWebSocketHandler,
   type PluginAgentToolDescriptor,
   type PluginAgentToolDefinition,
+  reservedMcpMetaToolNames,
   type PluginAttentionContext,
   type PluginAttentionProvider,
   type PluginEventInput,
@@ -102,6 +103,7 @@ function checkTool(tool: PluginAgentToolDefinition) {
     !tool.title ||
     !tool.description ||
     !['read', 'read-write'].includes(tool.access) ||
+    (tool.exposure !== undefined && tool.exposure !== 'eager' && tool.exposure !== 'deferred') ||
     tool.inputSchema?.type !== 'object'
   )
     throw new Error('Invalid plugin tool definition');
@@ -487,15 +489,29 @@ export function pluginServer(
               bindings.emitPluginEvent(id, event);
             },
             registerAgentTool(tool) {
-              if (Object.hasOwn(agentToolInputs, tool.name) || tools.has(tool.name))
-                throw new Error('Duplicate tool: ' + tool.name);
+              if (
+                Object.hasOwn(agentToolInputs, tool.name) ||
+                reservedMcpMetaToolNames.has(tool.name) ||
+                tools.has(tool.name)
+              )
+                throw new Error('Duplicate or reserved tool: ' + tool.name);
               const validate = checkTool(tool);
-              const { handler, name, title, description, access, inputSchema, annotations } = tool;
+              const {
+                handler,
+                name,
+                title,
+                description,
+                access,
+                exposure,
+                inputSchema,
+                annotations,
+              } = tool;
               const descriptor = structuredClone({
                 name,
                 title,
                 description,
                 access,
+                ...(exposure !== undefined && { exposure }),
                 inputSchema,
                 annotations,
               });
