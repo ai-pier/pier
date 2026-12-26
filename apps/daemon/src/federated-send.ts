@@ -232,6 +232,7 @@ export async function dispatchRemoteMessage(
     throw new PierError('delivery_unknown', '设备未返回有效的投递回执，请核对原会话。', 502);
   return {
     receipt: result.data.receipt,
+    dispatched: result.data.dispatched,
     appliedPermission: result.data.dispatched ? result.data.permissionMode : undefined,
   };
 }

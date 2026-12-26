@@ -14,21 +14,24 @@ import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 
 export function isDurableBrokerEvent(event: BrokerEventEnvelope): boolean {
-  return event.type === 'stream_update'
-    ? event.update.type !== 'delta'
-    : Boolean(event.change.transition);
+  if (event.type === 'stream_update') return event.update.type !== 'delta';
+  return Boolean(
+    event.change.transition || event.change.changedTurn || event.change.historyRewritten,
+  );
 }
 
 /**
  * Tracks cumulative broker event ACKs within an epoch.
  *
  * ACKs only advance across a contiguous prefix of persisted events. If any
- * durable event fails persistence, the epoch is frozen so no subsequent frame
- * can advance `broker.ack` or the durable replay cursor past the failed frame.
+ * durable event fails persistence or arrives with a `durableSeq` gap, the epoch
+ * is frozen so no subsequent frame can advance `broker.ack` or the replay cursor
+ * past the missing/failed durable frame.
  */
 export class BrokerEventAckTracker {
   private _epoch = '';
   private _ackedSeq = 0;
+  private _lastDurableSeq: number | undefined;
   private _frozen = false;
 
   get epoch(): string {
@@ -46,11 +49,32 @@ export class BrokerEventAckTracker {
   reset(epoch: string, cursor: number): void {
     this._epoch = epoch;
     this._ackedSeq = Math.max(0, cursor);
+    this._lastDurableSeq = undefined;
     this._frozen = false;
+  }
+
+  checkDurableGap(event: BrokerEventEnvelope): boolean {
+    if (event.epoch !== this._epoch || this._frozen) return this._frozen;
+    if (isDurableBrokerEvent(event) && typeof event.durableSeq === 'number') {
+      if (this._lastDurableSeq !== undefined && event.durableSeq > this._lastDurableSeq + 1) {
+        this._frozen = true;
+        return true;
+      }
+    }
+    return false;
   }
 
   recordSuccess(event: BrokerEventEnvelope): number | undefined {
     if (event.epoch !== this._epoch || this._frozen) return undefined;
+    if (isDurableBrokerEvent(event) && typeof event.durableSeq === 'number') {
+      if (this._lastDurableSeq !== undefined && event.durableSeq > this._lastDurableSeq + 1) {
+        this._frozen = true;
+        return undefined;
+      }
+      if (this._lastDurableSeq === undefined || event.durableSeq > this._lastDurableSeq) {
+        this._lastDurableSeq = event.durableSeq;
+      }
+    }
     if (event.seq > this._ackedSeq) {
       this._ackedSeq = event.seq;
     }
@@ -67,8 +91,8 @@ export class BrokerEventAckTracker {
 
 /**
  * Replay buffered broker events during attach/reconnect while enforcing contiguous
- * durable ACK semantics: if any durable frame fails persistence, subsequent frames
- * in the same epoch are not applied or ACKed so no gap can ever be acknowledged.
+ * durable ACK semantics: if any durable frame fails persistence or exhibits a
+ * `durableSeq` gap, subsequent frames in the same epoch are not applied or ACKed.
  */
 export async function replayBrokerSnapshotEvents(
   tracker: BrokerEventAckTracker,
@@ -76,7 +100,7 @@ export async function replayBrokerSnapshotEvents(
   applyEvent: (event: BrokerEventEnvelope) => Promise<void>,
 ): Promise<void> {
   for (const event of events) {
-    if (tracker.isFrozen) break;
+    if (tracker.isFrozen || tracker.checkDurableGap(event)) break;
     try {
       await applyEvent(event);
       tracker.recordSuccess(event);
@@ -116,7 +140,7 @@ export async function dispatchBrokerNotification(
       ctx.sendAck({ epoch: ctx.epoch, bindingSeq: message.mutation.seq });
       break;
     case 'broker.event': {
-      if (ctx.ackTracker.isFrozen) break;
+      if (ctx.ackTracker.isFrozen || ctx.ackTracker.checkDurableGap(message.event)) break;
       try {
         await ctx.applyEvent(message.event);
         const ackSeq = ctx.ackTracker.recordSuccess(message.event);
@@ -149,6 +173,7 @@ export async function applyBrokerAttachmentState(params: {
   journal: JournalStorage;
   events: EventStorage;
   ackTracker: BrokerEventAckTracker;
+  setCursor(cursor: number): void;
   isOperationActive(id: string): boolean;
   reconcile(operation: BrokerOperationRecord): Promise<void>;
   releaseTransient(requestId: string, claimToken?: string): Promise<void>;
@@ -169,6 +194,9 @@ export async function applyBrokerAttachmentState(params: {
     await params.releaseTransient(released.requestId, released.claimToken);
   }
   const cursor = await events.brokerCursor(snapshot.epoch);
+  // Reset client cursor BEFORE replaying snapshot events so switching to a new
+  // broker epoch (e.g. A:8 -> B:1,2) never skips B1/B2 against stale cursor 8.
+  params.setCursor(cursor);
   ackTracker.reset(snapshot.epoch, cursor);
   await replayBrokerSnapshotEvents(ackTracker, snapshot.replayEvents, params.applyEvent);
   await params.sendAttachAck({

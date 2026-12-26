@@ -6,7 +6,7 @@ import { isDurableBrokerEvent } from './runtime-broker-ack.ts';
 function isExpendableEvent(event: BrokerEventEnvelope): boolean {
   return event.type === 'stream_update'
     ? event.update.type === 'delta'
-    : Boolean(event.change.liveText) && !event.change.transition;
+    : Boolean(event.change.liveText) && !isDurableBrokerEvent(event);
 }
 
 // Only text deltas are expendable. Receipts and binding changes have independent ACKs.
@@ -128,7 +128,12 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
       `spool-${String(segmentCounter).padStart(8, '0')}-${firstSeq}-${lastSeq}.ndjson`,
     );
     const lines = batch.map((node) => JSON.stringify(node.event)).join('\n') + '\n';
-    writeFileSync(path, lines, { encoding: 'utf8', mode: 0o600 });
+    try {
+      writeFileSync(path, lines, { encoding: 'utf8', mode: 0o600 });
+    } catch (error) {
+      removeSegmentFile(path);
+      throw error;
+    }
 
     let chunkDurable = 0;
     for (const node of batch) {

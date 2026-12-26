@@ -1,6 +1,5 @@
 import { prepareReplyImages } from '../reply-images.ts';
 import { sessionStream } from '../stream-callback.ts';
-import { BrokerDetachedError } from '../runtime-broker-protocol.ts';
 import {
   PierError,
   formatPeerMessageEnvelope,
@@ -14,9 +13,14 @@ import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts'
 import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
-import { computeQueueRequestDigest } from '../session-queue-types.ts';
+import {
+  computeLegacyQueueRequestDigest,
+  computeQueueRequestDigest,
+} from '../session-queue-types.ts';
 import {
   buildAuthoritativeQueuedSender,
+  commitMessageDelivered,
+  runWithHumanSendLifecycle,
   sanitizeLocalProxyEffort,
   shouldAutoQueueBusyMessage,
 } from './message-queue-helpers.ts';
@@ -251,19 +255,22 @@ export function registerMessageRoutes(
             requestId,
           );
         }
-        const digest = computeQueueRequestDigest({
+        const digestInput = {
           text: envelopeText,
           imageFingerprints: preparedImages?.fingerprints,
           settings,
           fromSessionId,
           replyMode,
           actor: req.body.actor,
-        });
-        const { receipt } = await sessionQueue.enqueue(
+        };
+        const digest = computeQueueRequestDigest(digestInput);
+        const legacyDigest = computeLegacyQueueRequestDigest(digestInput);
+        const { result: enqueueResult, receipt } = await sessionQueue.enqueue(
           {
             sessionId: targetSessionId,
             requestId,
             ...(principal?.role === 'user' && { ownerId: principal.id }),
+            legacyDigest,
             payload: {
               text: envelopeText,
               submissionId: requestId,
@@ -282,7 +289,7 @@ export function registerMessageRoutes(
           },
           enqueueOptions,
         );
-        if (isHumanSend) {
+        if (isHumanSend && !enqueueResult.deduplicated) {
           for (const listener of [...humanSendListeners]) listener(targetSessionId);
           if (humanSendLifecycleListeners.size) {
             const target = {
@@ -394,78 +401,40 @@ export function registerMessageRoutes(
           listener(targetSessionId);
         }
       }
-      const commitSendDelivered = async () => {
-        for (const cb of onSendDelivered) {
-          try {
-            await cb();
-          } catch {
-            req.log.error(
-              { requestId, sessionId: targetSessionId },
-              'pier.plugin.delivery_hook_failed',
-            );
-            throw new PierError(
-              'plugin_delivery_hook_failed',
-              '消息已投递，插件处理失败。请按操作标识核对回执。',
-              500,
-            );
-          }
-        }
-        if (shareGrants.has(req)) return;
-        const scope = archiveScopeForPrincipal(principals.get(req));
-        try {
-          if (await journal.isSessionArchived(targetSessionId, scope)) {
-            await journal.setSessionArchived(targetSessionId, false, scope);
-            await events.notifyDirectoryChange();
-          }
-        } catch (err) {
-          req.log.warn(
-            {
-              session: targetSessionId,
-              code: err instanceof PierError ? err.code : 'archive_restore_failed',
-            },
-            'pier.session.archive_restore_failed',
-          );
-        }
-      };
-      const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
-        const target = {
-          sessionId: targetSessionId,
+      const commitDelivered = (executed: boolean) =>
+        commitMessageDelivered({
+          executed,
+          onSendDelivered,
           requestId,
-          submissionId: requestId,
-          ...(principal?.id && { principalId: principal.id }),
-        };
-        const mode = activeDelivery?.mode ?? 'start';
-        let started = false;
-        const begin = () => {
-          if (!isHumanSend || !humanSendLifecycleListeners.size) return;
-          started = true;
-          emitHumanSend({
-            ...target,
-            phase: 'dispatching',
-            delivery: mode,
-            textPreview: rawText.slice(0, 240),
-          });
-        };
-        try {
-          const receipt = await send(begin);
-          if (started) emitHumanSend({ ...target, phase: 'delivered', delivery: mode, receipt });
-          return receipt;
-        } catch (error) {
-          if (!started || error instanceof BrokerDetachedError) throw error;
-          const code = error instanceof PierError ? error.code : 'delivery_unknown';
-          emitHumanSend({
-            ...target,
-            phase: 'failed',
-            code,
-            deliveryUnknown: code === 'delivery_unknown',
-          });
-          throw error;
-        }
-      };
+          targetSessionId,
+          isShareGrant: shareGrants.has(req),
+          archiveScope: shareGrants.has(req)
+            ? undefined
+            : archiveScopeForPrincipal(principals.get(req)),
+          journal,
+          events,
+          log: req.log,
+        });
+      const dispatch = (send: (begin: () => void) => Promise<Receipt>) =>
+        runWithHumanSendLifecycle(
+          {
+            sessionId: targetSessionId,
+            requestId,
+            principalId: principal?.id,
+            mode: activeDelivery?.mode ?? 'start',
+            rawText,
+            isHumanSend,
+            humanSendLifecycleListeners,
+            emitHumanSend,
+          },
+          send,
+        );
       if (service instanceof FederatedService && parseRemote(targetSessionId)) {
         if (text.length > 64_000)
           throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
         let appliedPermission: string | undefined;
+        let remoteExecuted = false;
+        const existedRemoteBefore = Boolean(await hub?.store.operationRoute(requestId));
         const remoteSettings =
           effectiveSettings && !settings?.permissionMode
             ? (() => {
@@ -494,6 +463,8 @@ export function registerMessageRoutes(
               },
             );
             appliedPermission = result.appliedPermission;
+            remoteExecuted =
+              result.dispatched !== undefined ? result.dispatched : !existedRemoteBefore;
             return result.receipt;
           });
         } catch (error) {
@@ -511,7 +482,7 @@ export function registerMessageRoutes(
             expectedRevision: activeEnforced.permissionRevision,
           });
         }
-        await commitSendDelivered();
+        await commitDelivered(remoteExecuted);
         sessionQueue.notifySessionIdleHint(targetSessionId);
         return redirectedTarget
           ? annotateRedirectReceipt(remoteReceipt, requestedSessionId, targetSessionId)
@@ -531,6 +502,7 @@ export function registerMessageRoutes(
       );
       const fingerprints = preparedImages?.fingerprints;
       let receipt: Receipt;
+      let localExecuted = false;
       try {
         receipt = await dispatch((begin) =>
           journal.dispatch(
@@ -539,6 +511,7 @@ export function registerMessageRoutes(
             requestId,
             async () => {
               // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
+              localExecuted = true;
               begin();
               if (isHumanSend && humanSendLifecycleListeners.size) {
                 await journal.savePendingOperationSecurity(requestId, {
@@ -584,7 +557,7 @@ export function registerMessageRoutes(
         }
         throw error;
       }
-      await commitSendDelivered();
+      await commitDelivered(localExecuted);
       sessionQueue.notifySessionIdleHint(targetSessionId);
       req.log.info(
         {

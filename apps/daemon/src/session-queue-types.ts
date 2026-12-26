@@ -62,10 +62,22 @@ export interface StoredQueuedMessageRow {
   updatedAt: string;
 }
 
+export interface QueueAttemptGuard {
+  attemptOperationId?: string;
+  attemptVersion?: number;
+}
+
+export interface MarkDeliveredOptions {
+  /** Allow upgrading a `failed` (`delivery_unknown`) row to `delivered` when a late authoritative receipt arrives. */
+  allowUpgradeFromUnknownFailed?: boolean;
+}
+
 export interface EnqueueSessionMessageInput {
   sessionId: string;
   requestId: string;
   ownerId?: string;
+  /** Optional v1 legacy digest for backward-compatible idempotent replay of pre-upgrade queued rows. */
+  legacyDigest?: string;
   payload: StoredQueuedMessagePayload;
 }
 
@@ -106,6 +118,7 @@ export interface SessionQueueStore {
   hasActive(sessionId: string): Promise<boolean>;
   findByRequestId(requestId: string): Promise<StoredQueuedMessageRow | undefined>;
   findById(sessionId: string, id: string): Promise<StoredQueuedMessageRow | undefined>;
+  findFailedUnknownByOperationId?(operationId: string): Promise<StoredQueuedMessageRow | undefined>;
   claimNext(sessionId: string): Promise<StoredQueuedMessageRow | undefined>;
   claimById(
     sessionId: string,
@@ -114,9 +127,19 @@ export interface SessionQueueStore {
   ): Promise<ClaimQueuedMessageByIdResult>;
   setActiveRequestId(id: string, activeRequestId?: string): Promise<boolean>;
   prioritize(sessionId: string, id: string): Promise<PrioritizeQueuedMessageOutcome>;
-  requeue(id: string): Promise<boolean>;
-  markDelivered(id: string, receipt?: Receipt): Promise<boolean>;
-  markFailed(id: string, errorCode: string, errorMessage: string): Promise<boolean>;
+  requeue(id: string, guard?: QueueAttemptGuard): Promise<boolean>;
+  markDelivered(
+    id: string,
+    receipt?: Receipt,
+    guard?: QueueAttemptGuard,
+    options?: MarkDeliveredOptions,
+  ): Promise<boolean>;
+  markFailed(
+    id: string,
+    errorCode: string,
+    errorMessage: string,
+    guard?: QueueAttemptGuard,
+  ): Promise<boolean>;
   cancel(sessionId: string, id: string): Promise<CancelQueuedMessageOutcome>;
   pruneHistory(maxAgeMs: number): Promise<number>;
 }
@@ -154,6 +177,37 @@ export function computeQueueRequestDigest(input: {
         messageIdentity(input.text),
         input.imageFingerprints ?? null,
         normalizeIdentitySettings(input.settings),
+        input.fromSessionId ?? null,
+        input.replyMode ?? null,
+        input.actor ?? null,
+      ]),
+    )
+    .digest('hex');
+}
+
+export function computeLegacyQueueRequestDigest(input: {
+  text: string;
+  imageFingerprints?: ReadonlyArray<{ mediaType: string; sha256: string }>;
+  settings?: ReplySettings;
+  fromSessionId?: string;
+  replyMode?: PeerMessageReplyMode;
+  actor?: 'agent';
+}): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        'queue',
+        messageIdentity(input.text),
+        input.imageFingerprints ?? null,
+        input.settings
+          ? {
+              model: input.settings.model ?? null,
+              effort: input.settings.effort ?? null,
+              permissionMode: input.settings.permissionMode ?? null,
+              provider: input.settings.provider ?? null,
+              disallowedTools: input.settings.disallowedTools ?? null,
+            }
+          : null,
         input.fromSessionId ?? null,
         input.replyMode ?? null,
         input.actor ?? null,
@@ -250,8 +304,12 @@ export function assertExistingQueueRowMatches(
   existing: StoredQueuedMessageRow,
   sessionId: string,
   digest: string,
+  legacyDigest?: string,
 ): void {
-  if (existing.sessionId !== sessionId || existing.payload.digest !== digest) {
+  const digestMatches =
+    existing.payload.digest === digest ||
+    (legacyDigest !== undefined && existing.payload.digest === legacyDigest);
+  if (existing.sessionId !== sessionId || !digestMatches) {
     throw new PierError('request_conflict', '这个请求标识已用于另一次操作。', 409);
   }
   if (existing.status === 'cancelled') {
@@ -264,6 +322,23 @@ export function assertExistingQueueRowMatches(
       409,
     );
   }
+}
+
+export function matchesAttemptGuard(
+  row: StoredQueuedMessageRow,
+  guard?: QueueAttemptGuard,
+): boolean {
+  if (!guard) return true;
+  if (guard.attemptVersion !== undefined && row.payload.attemptVersion !== guard.attemptVersion) {
+    return false;
+  }
+  if (
+    guard.attemptOperationId !== undefined &&
+    effectiveQueueOperationId(row) !== guard.attemptOperationId
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function hasExplicitQueueReplySettings(settings?: ReplySettings): boolean {

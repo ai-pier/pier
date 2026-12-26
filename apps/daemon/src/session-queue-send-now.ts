@@ -27,6 +27,7 @@ import {
 
 export interface SendNowDeps extends QueuedDispatchDeps {
   hub?: DeviceHub;
+  trackActiveAttempt?(row: StoredQueuedMessageRow): () => void;
   trackActiveSession(sessionId: string): void;
   untrackIfEmpty(sessionId: string): Promise<void>;
 }
@@ -192,7 +193,10 @@ async function markFailedAndNotify(
 ): Promise<void> {
   const code = error instanceof PierError ? error.code : 'delivery_unknown';
   const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
-  await deps.store.markFailed(row.id, code, message);
+  await deps.store.markFailed(row.id, code, message, {
+    attemptOperationId: operationId,
+    attemptVersion: row.payload.attemptVersion,
+  });
   if (row.payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
     const principalId = effectiveQueuePrincipalId(row);
     deps.emitHumanSend({
@@ -214,6 +218,7 @@ async function dispatchClaimedDirect(
   row: StoredQueuedMessageRow,
   detail: Detail,
 ): Promise<SendQueuedMessageNowResult> {
+  const releaseAttempt = deps.trackActiveAttempt?.(row);
   let lifecycleStarted = false;
   try {
     const receipt = await dispatchQueuedRow(deps, row, detail, {
@@ -234,7 +239,10 @@ async function dispatchClaimedDirect(
       throw brokerDetachedDeliveryUnknown();
     }
     if (isTransientDrainError(error)) {
-      await deps.store.requeue(row.id);
+      await deps.store.requeue(row.id, {
+        attemptOperationId: row.requestId,
+        attemptVersion: row.payload.attemptVersion,
+      });
       if (lifecycleStarted && deps.humanSendLifecycleListeners.size) {
         const principalId = effectiveQueuePrincipalId(row);
         deps.emitHumanSend({
@@ -254,6 +262,8 @@ async function dispatchClaimedDirect(
     }
     await markFailedAndNotify(deps, row, row.requestId, error);
     throw error;
+  } finally {
+    releaseAttempt?.();
   }
 }
 
@@ -420,9 +430,10 @@ async function executeSteerNow(
   const claimed = assertClaimOutcome(
     await deps.store.claimById(sessionId, queuedId, steerRequestId),
   );
-  await deps.notifyQueueChanged(sessionId);
+  const releaseAttempt = deps.trackActiveAttempt?.(claimed);
   let lifecycleStarted = false;
   try {
+    await deps.notifyQueueChanged(sessionId);
     const receipt = await dispatchQueuedRow(deps, claimed, detail, {
       delivery: { mode: 'steer', turnId: steerableTurnId },
       requestIdOverride: steerRequestId,
@@ -478,7 +489,10 @@ async function executeSteerNow(
         }
       }
       // Never silently escalate a user-intended non-interrupting steer into an interrupt.
-      await deps.store.requeue(claimed.id);
+      await deps.store.requeue(claimed.id, {
+        attemptOperationId: steerRequestId,
+        attemptVersion: claimed.payload.attemptVersion,
+      });
       await deps.notifyQueueChanged(sessionId);
       throw strictIntent
         ? intentConflictError('当前轮次已结束或不再支持直接插入，未执行打断，请刷新后确认操作。')
@@ -487,5 +501,7 @@ async function executeSteerNow(
     // Ambiguous or non-pre-delivery failure (including `delivery_unknown`): fail closed, NEVER requeue.
     await markFailedAndNotify(deps, claimed, steerRequestId, error);
     throw error;
+  } finally {
+    releaseAttempt?.();
   }
 }

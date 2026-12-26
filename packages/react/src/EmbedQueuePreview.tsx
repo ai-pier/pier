@@ -1,5 +1,10 @@
 import { useState } from 'react';
-import { stripQueuedMessagePreview, type Detail, type QueuedMessage } from '@ai-pier/core';
+import {
+  stripQueuedMessagePreview,
+  type Detail,
+  type QueuedMessage,
+  type SendQueuedMessageNowIntent,
+} from '@ai-pier/core';
 import type { PierSessionEmbedClient } from './SessionEmbed.tsx';
 
 type SendNowMode = 'direct' | 'steer' | 'interrupt';
@@ -54,6 +59,22 @@ function resolveItemSendNowMode(
   return baseMode;
 }
 
+function resolveEmbedSendNowIntent(
+  mode: SendNowMode | undefined,
+  detail: Detail | null | undefined,
+): SendQueuedMessageNowIntent | undefined {
+  if (mode === 'steer' && detail?.steerableTurnId) {
+    return { mode: 'steer', turnId: detail.steerableTurnId };
+  }
+  if (mode === 'interrupt' && detail?.interruptibleTurnId) {
+    return { mode: 'interrupt', turnId: detail.interruptibleTurnId };
+  }
+  if (mode === 'direct') {
+    return { mode: 'direct' };
+  }
+  return undefined;
+}
+
 export function EmbedQueuePreview({
   sessionId,
   detail,
@@ -91,13 +112,14 @@ export function EmbedQueuePreview({
   const headBusy = headSending || cancellingIds.has(head.id);
   const headTooltip = sendNowTitle(headSendNowMode, isEn);
 
-  async function handleSendNow(queuedId: string) {
+  async function handleSendNow(queuedId: string, mode: SendNowMode | undefined) {
     if (!canInvokeSendNow || !client.sendQueuedMessageNow) return;
     if (sendingIds.has(queuedId) || cancellingIds.has(queuedId)) return;
+    const intent = resolveEmbedSendNowIntent(mode, detail);
     setActionError('');
     setSendingIds((prev) => new Set(prev).add(queuedId));
     try {
-      await client.sendQueuedMessageNow(sessionId, queuedId);
+      await client.sendQueuedMessageNow(sessionId, queuedId, intent ? { intent } : {});
       await onChanged();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -132,82 +154,90 @@ export function EmbedQueuePreview({
   }
 
   return (
-    <details className="pier-delivery-queue" data-testid="pier-embed-queue-preview">
-      <summary className="pier-delivery-queue-summary">
-        <span className="pier-delivery-queue-count">
-          {isEn ? `${queuedMessages.length} queued` : `已排队 ${queuedMessages.length} 条`}
-        </span>
-        <span className="pier-delivery-queue-next">
-          {stripQueuedMessagePreview(head.text).text || (isEn ? 'Image' : '图片')}
-        </span>
-        {headSendNowMode && headOperable && (
-          <button
-            type="button"
-            className="pier-delivery-queue-action is-primary is-head"
-            data-testid="pier-embed-queue-head-send-now"
-            title={headTooltip}
-            disabled={headBusy}
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              void handleSendNow(head.id);
-            }}
-          >
-            {headSending ? (isEn ? 'Sending…' : '发送中…') : sendNowLabel(headSendNowMode, isEn)}
-          </button>
-        )}
-      </summary>
+    <div className="pier-delivery-queue-shell">
       {actionError && (
         <div className="pier-delivery-queue-error" role="alert">
           <span>{actionError}</span>
         </div>
       )}
-      <ol className="pier-delivery-queue-list">
-        {queuedMessages.map((item) => {
-          const operable = item.source !== 'native' && item.cancellable !== false;
-          const itemMode = canInvokeSendNow
-            ? resolveItemSendNowMode(item, baseSendNowMode, canInterruptNow)
-            : undefined;
-          const isSending = sendingIds.has(item.id);
-          const isCancelling = cancellingIds.has(item.id);
-          const busy = isSending || isCancelling;
-          return (
-            <li key={item.id} className="pier-delivery-queue-item">
-              <span className="pier-delivery-queue-item-text">
-                {item.sender?.label ? `[${item.sender.label}] ` : ''}
-                {stripQueuedMessagePreview(item.text).text || (isEn ? 'Image' : '图片')}
-              </span>
-              {operable && (itemMode || canInvokeCancel) && (
-                <span className="pier-delivery-queue-item-actions">
-                  {itemMode && (
-                    <button
-                      type="button"
-                      className="pier-delivery-queue-action is-primary"
-                      data-testid="pier-embed-queue-item-send-now"
-                      title={sendNowTitle(itemMode, isEn)}
-                      disabled={busy}
-                      onClick={() => void handleSendNow(item.id)}
-                    >
-                      {isSending ? (isEn ? 'Sending…' : '发送中…') : sendNowLabel(itemMode, isEn)}
-                    </button>
-                  )}
-                  {canInvokeCancel && (
-                    <button
-                      type="button"
-                      className="pier-delivery-queue-action"
-                      data-testid="pier-embed-queue-item-cancel"
-                      disabled={busy}
-                      onClick={() => void handleCancel(item.id)}
-                    >
-                      {isCancelling ? (isEn ? 'Cancelling…' : '取消中…') : isEn ? 'Cancel' : '取消'}
-                    </button>
-                  )}
+      <details className="pier-delivery-queue" data-testid="pier-embed-queue-preview">
+        <summary className="pier-delivery-queue-summary">
+          <span className="pier-delivery-queue-count">
+            {isEn ? `${queuedMessages.length} queued` : `已排队 ${queuedMessages.length} 条`}
+          </span>
+          <span className="pier-delivery-queue-next">
+            {stripQueuedMessagePreview(head.text).text || (isEn ? 'Image' : '图片')}
+          </span>
+          {headSendNowMode && headOperable && (
+            <button
+              type="button"
+              className="pier-delivery-queue-action is-primary is-head"
+              data-testid="pier-embed-queue-head-send-now"
+              title={headTooltip}
+              disabled={headBusy}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void handleSendNow(head.id, headSendNowMode);
+              }}
+            >
+              {headSending ? (isEn ? 'Sending…' : '发送中…') : sendNowLabel(headSendNowMode, isEn)}
+            </button>
+          )}
+        </summary>
+        <ol className="pier-delivery-queue-list">
+          {queuedMessages.map((item) => {
+            const operable = item.source !== 'native' && item.cancellable !== false;
+            const itemMode = canInvokeSendNow
+              ? resolveItemSendNowMode(item, baseSendNowMode, canInterruptNow)
+              : undefined;
+            const isSending = sendingIds.has(item.id);
+            const isCancelling = cancellingIds.has(item.id);
+            const busy = isSending || isCancelling;
+            return (
+              <li key={item.id} className="pier-delivery-queue-item">
+                <span className="pier-delivery-queue-item-text">
+                  {item.sender?.label ? `[${item.sender.label}] ` : ''}
+                  {stripQueuedMessagePreview(item.text).text || (isEn ? 'Image' : '图片')}
                 </span>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-    </details>
+                {operable && (itemMode || canInvokeCancel) && (
+                  <span className="pier-delivery-queue-item-actions">
+                    {itemMode && (
+                      <button
+                        type="button"
+                        className="pier-delivery-queue-action is-primary"
+                        data-testid="pier-embed-queue-item-send-now"
+                        title={sendNowTitle(itemMode, isEn)}
+                        disabled={busy}
+                        onClick={() => void handleSendNow(item.id, itemMode)}
+                      >
+                        {isSending ? (isEn ? 'Sending…' : '发送中…') : sendNowLabel(itemMode, isEn)}
+                      </button>
+                    )}
+                    {canInvokeCancel && (
+                      <button
+                        type="button"
+                        className="pier-delivery-queue-action"
+                        data-testid="pier-embed-queue-item-cancel"
+                        disabled={busy}
+                        onClick={() => void handleCancel(item.id)}
+                      >
+                        {isCancelling
+                          ? isEn
+                            ? 'Cancelling…'
+                            : '取消中…'
+                          : isEn
+                            ? 'Cancel'
+                            : '取消'}
+                      </button>
+                    )}
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      </details>
+    </div>
   );
 }

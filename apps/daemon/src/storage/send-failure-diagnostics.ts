@@ -85,12 +85,22 @@ function sanitizeOptionalIdentifier(value: unknown): string | undefined {
   return cleaned || undefined;
 }
 
-function extractStackFrames(stack: unknown): string[] {
+/**
+ * Strict V8/Node stack frame matcher: requires a real file/module location ending
+ * with `:<line>:<col>` so multiline `Error.message` payloads containing fake
+ * `    at SYNTHETIC_PRIVATE_BODY` lines can never slip into `stackFrames`.
+ */
+const STRICT_STACK_FRAME_PATTERN =
+  /^at\s+(?:async\s+)?(?:[^\s()]+\s+\()?(?:(?:file:\/\/|node:|\/|[A-Za-z]:\\)[^():\s]+|[^():\s]+\.[cm]?[jt]sx?):\d+:\d+\)?$/;
+
+function extractStackFrames(stack: unknown, rawMessage?: string): string[] {
   if (typeof stack !== 'string') return [];
+  const messageLineCount =
+    typeof rawMessage === 'string' && rawMessage.length > 0 ? rawMessage.split(/\r?\n/).length : 1;
   const frames: string[] = [];
-  for (const line of stack.split('\n').slice(1)) {
+  for (const line of stack.split(/\r?\n/).slice(messageLineCount)) {
     const trimmed = line.trim();
-    if (!trimmed.startsWith('at ')) continue;
+    if (!STRICT_STACK_FRAME_PATTERN.test(trimmed)) continue;
     frames.push(sanitizeFailureText(trimmed).slice(0, MAX_FRAME_LENGTH));
     if (frames.length >= MAX_STACK_FRAMES) break;
   }
@@ -120,7 +130,7 @@ export function extractSendFailureFacts(
       ...(httpStatus !== undefined ? { httpStatus } : {}),
       ...ctxFields,
       message: `PierError(${code}${httpStatus !== undefined ? `:${httpStatus}` : ''})`,
-      stackFrames: extractStackFrames(cause.stack),
+      stackFrames: extractStackFrames(cause.stack, cause.message),
     };
   }
 
@@ -143,7 +153,7 @@ export function extractSendFailureFacts(
       ...(syscall ? { syscall } : {}),
       ...ctxFields,
       message: `${parts.join(' ')}: ${classification}`,
-      stackFrames: extractStackFrames(cause.stack),
+      stackFrames: extractStackFrames(cause.stack, cause.message),
     };
   }
 

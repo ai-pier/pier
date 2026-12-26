@@ -418,6 +418,7 @@ export class RuntimeBrokerClient {
       journal: this.options.journal,
       events: this.options.events,
       ackTracker: this.ackTracker,
+      setCursor: (c) => (this.cursor = c),
       isOperationActive: (id) => this.isOperationActive(id),
       reconcile: (op) => this.reconcile(op),
       releaseTransient: (id, token) => this.releaseTransient(id, token),

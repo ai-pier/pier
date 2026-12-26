@@ -41,8 +41,8 @@ import {
 } from './session-queue-dispatch.ts';
 import {
   applyReconciledOperationToQueue,
+  notifySessionQueueChanged,
   reconcileDispatchingRows,
-  resolveQueueSessionScope,
 } from './session-queue-recovery.ts';
 import { sendQueuedMessageNow } from './session-queue-send-now.ts';
 
@@ -94,6 +94,10 @@ export interface SessionQueueManagerDeps {
 export class SessionQueueManager {
   private readonly deps: SessionQueueManagerDeps;
   private readonly activeQueuedSessions = new Set<string>();
+  private readonly activeAttempts = new Map<
+    string,
+    { attemptOperationId: string; attemptVersion?: number }
+  >();
   private readonly drainingSessions = new Set<string>();
   private readonly scheduledTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly unsubscribers: Array<() => void> = [];
@@ -335,6 +339,25 @@ export class SessionQueueManager {
     };
   }
 
+  private trackActiveAttempt(row: StoredQueuedMessageRow): () => void {
+    const entry = {
+      attemptOperationId: effectiveQueueOperationId(row),
+      attemptVersion: row.payload.attemptVersion,
+    };
+    this.activeAttempts.set(row.id, entry);
+    return () => {
+      if (this.activeAttempts.get(row.id) === entry) {
+        this.activeAttempts.delete(row.id);
+      }
+    };
+  }
+
+  private isAttemptActiveInProcess(row: StoredQueuedMessageRow): boolean {
+    const active = this.activeAttempts.get(row.id);
+    if (!active) return false;
+    return active.attemptVersion === row.payload.attemptVersion;
+  }
+
   async sendNow(
     sessionId: string,
     queuedId: string,
@@ -348,6 +371,7 @@ export class SessionQueueManager {
       {
         ...this.buildDispatchDeps(store),
         hub: this.deps.hub,
+        trackActiveAttempt: (row) => this.trackActiveAttempt(row),
         trackActiveSession: (sid) => {
           this.activeQueuedSessions.add(sid);
           this.syncBackstopTimer();
@@ -456,6 +480,7 @@ export class SessionQueueManager {
       {
         store,
         readAuthoritativeOperation: (sid, reqId) => this.readAuthoritativeOperation(sid, reqId),
+        isAttemptActiveInProcess: (row) => this.isAttemptActiveInProcess(row),
         isStopped: () => this.stopped,
         notifyQueueChanged: (sid) => this.notifyQueueChanged(sid),
         syncActiveSession: (sid, syncOpts) => this.syncActiveSession(sid, syncOpts),
@@ -509,35 +534,9 @@ export class SessionQueueManager {
     );
   }
 
-  private async resolveScope(sessionId: string): Promise<EventSessionScope | undefined> {
-    return resolveQueueSessionScope(this.deps, sessionId);
-  }
-
   async notifyQueueChanged(sessionId: string): Promise<void> {
     if (this.stopped) return;
-    try {
-      const queuedCount = this.deps.store
-        ? (await this.deps.store.listActive(sessionId)).length
-        : 0;
-      await this.deps.events.notifyDirectoryChange();
-      void this.deps.eventBus
-        .publish({ type: 'session.queue.changed', sessionId, queuedCount })
-        .catch(() => {});
-      if (this.deps.events.notifySessionCapabilities) {
-        const scope = await this.resolveScope(sessionId);
-        if (scope) {
-          await this.deps.events.notifySessionCapabilities(scope);
-        }
-      }
-    } catch (error) {
-      this.deps.log.warn(
-        {
-          sessionId,
-          code: error instanceof PierError ? error.code : 'queue_notify_failed',
-        },
-        'pier.queue.notify_failed',
-      );
-    }
+    await notifySessionQueueChanged(this.deps, sessionId);
   }
 
   private async canDrainNow(sessionId: string): Promise<{ ready: boolean; detail?: Detail }> {
@@ -576,8 +575,13 @@ export class SessionQueueManager {
         return;
       }
 
-      await this.notifyQueueChanged(sessionId);
-      await dispatchQueuedRow(this.buildDispatchDeps(store), claimed, probe.detail);
+      const releaseAttempt = this.trackActiveAttempt(claimed);
+      try {
+        await this.notifyQueueChanged(sessionId);
+        await dispatchQueuedRow(this.buildDispatchDeps(store), claimed, probe.detail);
+      } finally {
+        releaseAttempt();
+      }
     } finally {
       this.drainingSessions.delete(sessionId);
       if (!this.stopped && this.deps.store && !(await this.deps.store.hasActive(sessionId))) {

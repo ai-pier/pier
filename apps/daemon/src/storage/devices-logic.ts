@@ -1,6 +1,6 @@
 import { parseStoredMaintenance } from '../upgrade-state.ts';
 import { duringMaintenance } from '@ai-pier/core';
-import { messageIdentity } from './message-identity.ts';
+import { messageIdentity, normalizeIdentitySettings } from './message-identity.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   PierError,
@@ -127,14 +127,19 @@ export function computeRemoteOperationDigest(
   kind: string,
   payload: unknown,
 ): string {
-  if (
-    kind === 'message' &&
-    payload &&
-    typeof payload === 'object' &&
-    'text' in payload &&
-    typeof payload.text === 'string'
-  ) {
-    payload = { ...payload, text: messageIdentity(payload.text) };
+  if (kind === 'message' && payload && typeof payload === 'object') {
+    const rec = payload as Record<string, unknown>;
+    const normalized: Record<string, unknown> = { ...rec };
+    if (typeof rec.text === 'string') {
+      normalized.text = messageIdentity(rec.text);
+    }
+    if (rec.settings && typeof rec.settings === 'object') {
+      const canonical = normalizeIdentitySettings(
+        rec.settings as import('@ai-pier/core').ReplySettings,
+      );
+      if (canonical) normalized.settings = canonical;
+    }
+    payload = normalized;
   }
   return digestSecret(JSON.stringify([device, session, kind, payload]));
 }

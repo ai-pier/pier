@@ -13,6 +13,7 @@ import {
 export interface ReconcileDispatchingDeps {
   store: SessionQueueStore;
   readAuthoritativeOperation(sessionId: string, requestId: string): Promise<Operation | undefined>;
+  isAttemptActiveInProcess?(row: StoredQueuedMessageRow): boolean;
   isStopped(): boolean;
   notifyQueueChanged(sessionId: string): Promise<void>;
   syncActiveSession(sessionId: string, options: { scheduleAfter: boolean }): Promise<void>;
@@ -23,7 +24,8 @@ export interface ReconcileDispatchingDeps {
 
 /**
  * Reconcile persisted `dispatching` queue rows against their authoritative
- * operation outcome. Never requeues an `unknown` operation (prevents double-send).
+ * operation outcome. Never requeues an `unknown` operation (prevents double-send)
+ * and never reclaims rows whose attempt is still actively owned by this process.
  */
 export async function reconcileDispatchingRows(
   deps: ReconcileDispatchingDeps,
@@ -34,25 +36,32 @@ export async function reconcileDispatchingRows(
   const touchedSessions = new Set<string>();
   for (const row of rows) {
     if (deps.isStopped()) return;
+    if (deps.isAttemptActiveInProcess?.(row)) continue;
     const opId = effectiveQueueOperationId(row);
+    const guard = {
+      attemptOperationId: opId,
+      attemptVersion: row.payload.attemptVersion,
+    };
     try {
       const op = await deps.readAuthoritativeOperation(row.sessionId, opId);
       let settled = false;
       if (!op) {
-        settled = await deps.store.requeue(row.id);
+        settled = await deps.store.requeue(row.id, guard);
       } else if (op.state === 'completed') {
-        settled = await deps.store.markDelivered(row.id, op.receipt);
+        settled = await deps.store.markDelivered(row.id, op.receipt, guard);
       } else if (op.state === 'unknown') {
         settled = await deps.store.markFailed(
           row.id,
           op.error?.code ?? 'delivery_unknown',
           op.error?.message ?? '重启恢复时发现该投递状态未确认，为防重复已停止自动重发。',
+          guard,
         );
       } else if (op.state === 'failed') {
         settled = await deps.store.markFailed(
           row.id,
           op.error?.code ?? 'send_failed',
           op.error?.message ?? '排队消息投递失败。',
+          guard,
         );
       }
       if (settled) touchedSessions.add(row.sessionId);
@@ -87,13 +96,34 @@ export async function applyReconciledOperationToQueue(
     const dispatching = await deps.store.listDispatching();
     row = dispatching.find((item) => effectiveQueueOperationId(item) === event.requestId);
   }
-  if (row && row.status === 'dispatching') {
-    if (event.outcome.state === 'completed') {
-      await deps.store.markDelivered(row.id, event.outcome.receipt);
-    } else {
-      await deps.store.markFailed(row.id, event.outcome.error.code, event.outcome.error.message);
+  if (!row && event.outcome.state === 'completed') {
+    row = await deps.store.findFailedUnknownByOperationId?.(event.requestId);
+  }
+  if (row) {
+    const guard = {
+      attemptOperationId: event.requestId,
+      attemptVersion: row.payload.attemptVersion,
+    };
+    let updated = false;
+    if (
+      event.outcome.state === 'completed' &&
+      (row.status === 'dispatching' ||
+        (row.status === 'failed' && row.errorCode === 'delivery_unknown'))
+    ) {
+      updated = await deps.store.markDelivered(row.id, event.outcome.receipt, guard, {
+        allowUpgradeFromUnknownFailed: true,
+      });
+    } else if (row.status === 'dispatching' && event.outcome.state !== 'completed') {
+      updated = await deps.store.markFailed(
+        row.id,
+        event.outcome.error.code,
+        event.outcome.error.message,
+        guard,
+      );
     }
-    await deps.notifyQueueChanged(row.sessionId);
+    if (updated) {
+      await deps.notifyQueueChanged(row.sessionId);
+    }
   }
   const targetSessionId = row?.sessionId ?? event.sessionId;
   await deps.syncActiveSession(targetSessionId, { scheduleAfter: true });
@@ -132,4 +162,34 @@ export async function resolveQueueSessionScope(
     }
   }
   return undefined;
+}
+
+export async function notifySessionQueueChanged(
+  deps: {
+    store?: SessionQueueStore;
+    events: EventStorage;
+    eventBus: import('./storage/event-bus.ts').HubEventBus;
+    hub?: DeviceHub;
+    directory: SessionDirectory;
+    service: PierService;
+    log: { warn(fields: Record<string, unknown>, msg: string): void };
+  },
+  sessionId: string,
+): Promise<void> {
+  try {
+    const queuedCount = deps.store ? (await deps.store.listActive(sessionId)).length : 0;
+    await deps.events.notifyDirectoryChange();
+    void deps.eventBus
+      .publish({ type: 'session.queue.changed', sessionId, queuedCount })
+      .catch(() => {});
+    if (deps.events.notifySessionCapabilities) {
+      const scope = await resolveQueueSessionScope(deps, sessionId);
+      if (scope) await deps.events.notifySessionCapabilities(scope);
+    }
+  } catch (error) {
+    deps.log.warn(
+      { sessionId, code: error instanceof PierError ? error.code : 'queue_notify_failed' },
+      'pier.queue.notify_failed',
+    );
+  }
 }

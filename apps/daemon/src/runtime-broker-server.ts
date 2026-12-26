@@ -175,6 +175,7 @@ function describe(
   };
 }
 
+import { isDurableBrokerEvent } from './runtime-broker-ack.ts';
 import { eventBuffer } from './runtime-broker-event-buffer.ts';
 export { eventBuffer } from './runtime-broker-event-buffer.ts';
 
@@ -267,6 +268,8 @@ async function startBroker({
   >();
   const events = eventBuffer({ spoolDir: join(stateDir, 'broker-spool') });
   let seq = 0;
+  let durableSeq = 0;
+  let durableDispatchBlocked = false;
   let bindingSeq = 0;
   const mutations: BrokerBindingMutation[] = [];
   const operations = new Map<string, BrokerOperationRecord>();
@@ -292,7 +295,16 @@ async function startBroker({
   let sessionProviderScopes: Map<string, LocalQuotaScope>;
 
   function emit(event: BrokerEventEnvelope) {
-    events.push(event);
+    const durable = isDurableBrokerEvent(event);
+    if (durable) event.durableSeq = ++durableSeq;
+    try {
+      events.push(event);
+    } catch {
+      if (durable) durableDispatchBlocked = true;
+      log('event_buffer_spill_failed');
+      return;
+    }
+    if (durableDispatchBlocked) return;
     client?.send({ method: 'broker.event', event });
     if (!client && event.type === 'native_change' && !event.change.liveText) void scheduleIdle();
   }
@@ -986,7 +998,10 @@ async function startBroker({
               activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
               settledOperations: [...operations.values()].filter((op) => op.state !== 'in_flight'),
               ...(releasedOperations.length ? { releasedOperations } : {}),
-              replayEvents: events.replay(),
+              replayEvents: (() => {
+                durableDispatchBlocked = false;
+                return events.replay();
+              })(),
               pendingUpgrade: changed || hostVersionDrifted || hostEnvDrifted,
               reloadRecommended: false,
             } satisfies BrokerAttachment;

@@ -158,6 +158,10 @@ export async function dispatchQueuedRow(
   const { store } = deps;
   const { sessionId, payload } = row;
   const requestId = options?.requestIdOverride ?? row.requestId;
+  const attemptGuard = {
+    attemptOperationId: requestId,
+    attemptVersion: row.payload.attemptVersion,
+  };
   const submissionId = effectiveQueueSubmissionId(row);
   const principalId = effectiveQueuePrincipalId(row);
   const identityFields = {
@@ -300,7 +304,7 @@ export async function dispatchQueuedRow(
       );
     }
 
-    await store.markDelivered(row.id, receipt);
+    await store.markDelivered(row.id, receipt, attemptGuard);
     if (startedHumanLifecycle) {
       deps.emitHumanSend({
         sessionId,
@@ -350,14 +354,14 @@ export async function dispatchQueuedRow(
     if (options?.rethrowOnFailure) throw error;
     if (error instanceof BrokerDetachedError) return undefined;
     if (isTransientDrainError(error)) {
-      await store.requeue(row.id);
+      await store.requeue(row.id, attemptGuard);
       await deps.notifyQueueChanged(sessionId);
       deps.scheduleDrain(sessionId, TRANSIENT_REQUEUE_BACKOFF_MS);
       return undefined;
     }
     const code = error instanceof PierError ? error.code : 'delivery_unknown';
     const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
-    await store.markFailed(row.id, code, message);
+    await store.markFailed(row.id, code, message, attemptGuard);
     if (startedHumanLifecycle || (payload.isHumanSend && deps.humanSendLifecycleListeners.size)) {
       deps.emitHumanSend({
         sessionId,

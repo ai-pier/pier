@@ -17,7 +17,12 @@ import { PierService } from '@ai-pier/core/service';
 import { SendJournal } from '../src/journal.ts';
 import { buildServer } from '../src/server.ts';
 import { computeDispatchDigest } from '../src/storage/journal-logic.ts';
-import { computeQueueRequestDigest } from '../src/session-queue-types.ts';
+import {
+  computeLegacyQueueRequestDigest,
+  computeQueueRequestDigest,
+  type SessionQueueStore,
+} from '../src/session-queue-types.ts';
+import { computeRemoteOperationDigest } from '../src/storage/devices-logic.ts';
 import {
   extractSendFailureFacts,
   reportSendFailureDiagnostic,
@@ -25,6 +30,7 @@ import {
   type SendFailureFacts,
 } from '../src/storage/send-failure-diagnostics.ts';
 import {
+  applyBrokerAttachmentState,
   BrokerEventAckTracker,
   dispatchBrokerNotification,
   replayBrokerSnapshotEvents,
@@ -1019,4 +1025,694 @@ test('E32: extractSendFailureFacts strictly allowlists metadata and never leaks 
   } finally {
     setSendFailureDiagnosticSink(prev);
   }
+});
+
+// ============================================================================
+// R1 Adversarial Regressions (P1-1..P1-6 + P2-1..P2-5)
+// ============================================================================
+test('R1 P1-1: online recovery skips in-flight sendNow owned by this process before Journal entry', async () => {
+  const dir = makeTempDir('pier-t75-r1-p1-1-');
+  try {
+    const journal = new SendJournal(dir);
+    const journalStorage = asJournalStorage(journal);
+    const store = journal.sessionQueue as SqliteSessionQueueStore;
+    const sessionId = 'claude.0123456789abcdef01234567.s-inflight';
+    const reqId = randomUUID();
+    let releasePromptContributor!: () => void;
+    const promptContributorEntered = new Promise<void>((resolve) => {
+      // resolved when applySendPromptContributors is called
+      void resolve;
+    });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    const promptGate = new Promise<void>((resolve) => {
+      releasePromptContributor = resolve;
+    });
+    let nativeSends = 0;
+
+    const { row } = await store.enqueue({
+      sessionId,
+      requestId: reqId,
+      payload: {
+        text: 'hello inflight',
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: 'd1',
+      },
+    });
+
+    const manager = new SessionQueueManager({
+      store,
+      service: {
+        read: async (): Promise<Detail> => ({
+          session: {
+            id: sessionId,
+            nativeId: 's-inflight',
+            agent: 'claude',
+            title: 'Inflight',
+            cwd: dir,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+          },
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        }),
+        prepareSend: async () => ({
+          cwd: dir,
+          agent: 'claude' as const,
+          deliver: async () => {
+            nativeSends += 1;
+            return { nativeId: 's-inflight', sessionId, turnId: `turn-${nativeSends}` };
+          },
+        }),
+      } as never,
+      journal: journalStorage,
+      events: {
+        subscribe: () => () => {},
+        notifyDirectoryChange: async () => {},
+        trackedScope: async () => undefined,
+      } as unknown as EventStorage,
+      eventBus: createMemoryHubEventBus(),
+      directory: { read: async () => ({ sessions: [], issues: [] }) } as never,
+      providerStore: {} as never,
+      routingService: { assertSessionMessageAllowed: async () => {} } as never,
+      enforceMessagePermissionCeiling: async (_sid, s) => ({ settings: s }),
+      applySendPromptContributors: async ({ text }) => {
+        enteredResolve();
+        await promptGate;
+        return { text, onDelivered: [] };
+      },
+      emitHumanSend: () => {},
+      humanSendLifecycleListeners: new Set(),
+      readRecordedOperation: async (id) => journalStorage.operation(id),
+      isDraining: () => false,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    void promptContributorEntered;
+    await manager.start();
+
+    // Start sendNow (claims row into dispatching, pauses in applySendPromptContributors BEFORE journal!)
+    const sendNowPromise = manager.sendNow(sessionId, row.id, { mode: 'direct' });
+    await entered;
+
+    // Trigger online recovery while sendNow is in-flight before journal -> MUST NOT requeue!
+    await manager.reconcileDispatchingLocal();
+    const midRow = await store.findById(sessionId, row.id);
+    assert.equal(
+      midRow?.status,
+      'dispatching',
+      'in-flight sendNow MUST NOT be reclaimed to queued',
+    );
+
+    // Cancel while dispatching must still be rejected
+    assert.equal(await store.cancel(sessionId, row.id), 'already_dispatching');
+
+    // Release prompt contributor -> completes exactly once!
+    releasePromptContributor();
+    const res = await sendNowPromise;
+    assert.equal(res.mode, 'dispatched');
+    assert.equal(nativeSends, 1);
+    assert.equal((await store.findById(sessionId, row.id))?.status, 'delivered');
+
+    manager.close();
+    journal.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R1 P1-2 & P1-6 (SQLite + PGlite): attempt-guarded CAS prevents stale v1 clobbering v2 and legacy v1 digest replays cleanly', async () => {
+  const runChecks = async (store: SessionQueueStore, label: string) => {
+    const sessionId = 'claude.0123456789abcdef01234567.s-cas';
+    const reqId = randomUUID();
+    const enq = await store.enqueue({
+      sessionId,
+      requestId: reqId,
+      payload: { text: 'cas msg', isHumanSend: true, sender: { kind: 'user' }, digest: 'dcas' },
+    });
+
+    // Claim attempt 1 (S1, v1)
+    const c1 = await store.claimById(sessionId, enq.row.id, 'op-s1');
+    assert.equal(c1.outcome, 'claimed');
+    assert.equal(c1.row.payload.attemptVersion, 1);
+
+    // Requeue attempt 1 cleanly with matching guard, then claim attempt 2 (S2, v2)
+    assert.equal(
+      await store.requeue(enq.row.id, { attemptOperationId: 'op-s1', attemptVersion: 1 }),
+      true,
+      `${label}: matching v1 requeue must succeed`,
+    );
+    const c2 = await store.claimById(sessionId, enq.row.id, 'op-s2');
+    assert.equal(c2.outcome, 'claimed');
+    assert.equal(c2.row.payload.attemptVersion, 2);
+
+    // Stale (S1, v1) late failure / requeue / delivery MUST be rejected!
+    assert.equal(
+      await store.markFailed(enq.row.id, 'send_failed', 'late s1 fail', {
+        attemptOperationId: 'op-s1',
+        attemptVersion: 1,
+      }),
+      false,
+      `${label}: stale v1 markFailed must not overwrite v2`,
+    );
+    assert.equal(
+      await store.requeue(enq.row.id, { attemptOperationId: 'op-s1', attemptVersion: 1 }),
+      false,
+      `${label}: stale v1 requeue must not overwrite v2`,
+    );
+    assert.equal(
+      await store.markDelivered(
+        enq.row.id,
+        { nativeId: 's-cas', turnId: 'stale-t1' },
+        { attemptOperationId: 'op-s1', attemptVersion: 1 },
+      ),
+      false,
+      `${label}: stale v1 markDelivered must not overwrite v2`,
+    );
+    assert.equal((await store.findById(sessionId, enq.row.id))?.status, 'dispatching');
+
+    // Matching (S2, v2) markDelivered succeeds!
+    assert.equal(
+      await store.markDelivered(
+        enq.row.id,
+        { nativeId: 's-cas', turnId: 'real-t2' },
+        { attemptOperationId: 'op-s2', attemptVersion: 2 },
+      ),
+      true,
+      `${label}: matching v2 markDelivered must succeed`,
+    );
+    const finalRow = await store.findById(sessionId, enq.row.id);
+    assert.equal(finalRow?.status, 'delivered');
+    assert.equal(finalRow?.payload.receipt?.turnId, 'real-t2');
+
+    // P1-6: Pre-upgrade legacy digest with { model: 'm' } (explicit null fields) replays cleanly!
+    const legacyReqId = randomUUID();
+    const legacyInput = { text: 'legacy settings msg', settings: { model: 'm' } };
+    const oldDigest = computeLegacyQueueRequestDigest(legacyInput);
+    const newDigest = computeQueueRequestDigest(legacyInput);
+    assert.notEqual(oldDigest, newDigest);
+    await store.enqueue({
+      sessionId,
+      requestId: legacyReqId,
+      payload: {
+        text: legacyInput.text,
+        settings: legacyInput.settings,
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: oldDigest,
+      },
+    });
+    // Replay with new digest + legacyDigest -> idempotent hit, zero 409!
+    const replay = await store.enqueue({
+      sessionId,
+      requestId: legacyReqId,
+      legacyDigest: oldDigest,
+      payload: {
+        text: legacyInput.text,
+        settings: legacyInput.settings,
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: newDigest,
+      },
+    });
+    assert.equal(replay.deduplicated, true, `${label}: legacy digest replay must deduplicate`);
+
+    // Mutating disallowedTools on legacy row MUST still reject with 409 request_conflict!
+    const mutatedInput = {
+      text: legacyInput.text,
+      settings: { model: 'm', disallowedTools: ['Edit'] },
+    };
+    await assert.rejects(
+      () =>
+        store.enqueue({
+          sessionId,
+          requestId: legacyReqId,
+          legacyDigest: computeLegacyQueueRequestDigest(mutatedInput),
+          payload: {
+            text: mutatedInput.text,
+            settings: mutatedInput.settings,
+            isHumanSend: true,
+            sender: { kind: 'user' },
+            digest: computeQueueRequestDigest(mutatedInput),
+          },
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'request_conflict',
+      `${label}: mutating disallowedTools on legacy row must still throw request_conflict`,
+    );
+  };
+
+  // SQLite
+  const sqliteDir = makeTempDir('pier-t75-r1-sqlite-');
+  try {
+    const j = new SendJournal(sqliteDir);
+    await runChecks(j.sessionQueue as SqliteSessionQueueStore, 'sqlite');
+    j.close();
+  } finally {
+    rmSync(sqliteDir, { recursive: true, force: true });
+  }
+
+  // PGlite
+  const pgDir = makeTempDir('pier-t75-r1-pg-');
+  const db = new PGlite();
+  const executor: SqlExecutor = {
+    async query<Row extends Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+      return db.query<Row>(sql, params?.slice());
+    },
+  };
+  const pgStorage = createPostgresHubStorage({
+    name: 't75-r1-pg',
+    stateDir: pgDir,
+    schema: 't75_r1_pg',
+    executor,
+  });
+  await pgStorage.init();
+  try {
+    await runChecks(pgStorage.journal.sessionQueue!, 'postgres');
+  } finally {
+    await pgStorage.close();
+    await db.close();
+    rmSync(pgDir, { recursive: true, force: true });
+  }
+});
+
+test('R1 P1-3, P1-4, P2-1: Broker epoch switch resets cursor before replay, durableSeq gap & queueHistory failure freeze ACK', async () => {
+  // P1-3: Epoch A had cursor=8; switching to new Epoch B with seq 1,2 MUST persist B1 & B2 before ACKing B2!
+  const persistedTurns: string[] = [];
+  let clientCursor = 8; // stale cursor from previous epoch A
+  const acksSent: Array<{ epoch: string; seq: number }> = [];
+  const tracker = new BrokerEventAckTracker();
+  tracker.reset('epoch-A', 8);
+
+  const b1: BrokerEventEnvelope = {
+    epoch: 'epoch-B',
+    seq: 1,
+    durableSeq: 1,
+    type: 'native_change',
+    agent: 'claude',
+    sessionId: 'claude.local.s1',
+    change: {
+      nativeId: 's1',
+      scope: 'session',
+      transition: { type: 'turn.completed', turnId: 'b1' },
+    },
+  };
+  const b2: BrokerEventEnvelope = {
+    epoch: 'epoch-B',
+    seq: 2,
+    durableSeq: 2,
+    type: 'native_change',
+    agent: 'claude',
+    sessionId: 'claude.local.s1',
+    change: {
+      nativeId: 's1',
+      scope: 'session',
+      transition: { type: 'turn.completed', turnId: 'b2' },
+    },
+  };
+
+  const fakeEvents = {
+    brokerCursor: async () => 0,
+    queueNative: async (_sid: string, t: { turnId?: string }) => {
+      persistedTurns.push(t.turnId ?? '');
+    },
+    queueHistory: async () => {},
+    advanceBrokerCursor: async () => {},
+  } as unknown as EventStorage;
+
+  const finalSeq = await applyBrokerAttachmentState({
+    snapshot: {
+      epoch: 'epoch-B',
+      brokerVersion: '0.0.0-test',
+      bindings: [],
+      bindingMutations: [],
+      activeOperations: [],
+      settledOperations: [],
+      replayEvents: [b1, b2],
+      pendingUpgrade: false,
+      reloadRecommended: false,
+    },
+    journal: { applyRuntimeBinding: async () => {} } as never,
+    events: fakeEvents,
+    ackTracker: tracker,
+    setCursor: (c) => {
+      clientCursor = c;
+    },
+    isOperationActive: () => false,
+    reconcile: async () => {},
+    releaseTransient: async () => {},
+    applyEvent: async (ev) => {
+      clientCursor = await applyBrokerEvent({
+        event: ev,
+        epoch: 'epoch-B',
+        cursor: clientCursor,
+        events: fakeEvents,
+        observers: new Map(),
+        hints: new Map(),
+      });
+    },
+    sendAttachAck: async (ack) => {
+      acksSent.push({ epoch: ack.epoch, seq: ack.seq });
+    },
+  });
+  assert.equal(finalSeq, 2);
+  assert.deepEqual(persistedTurns, ['b1', 'b2'], 'epoch B1 & B2 must both persist before ACK');
+  assert.deepEqual(acksSent, [{ epoch: 'epoch-B', seq: 2 }]);
+
+  // P1-4: Durable gap (durableSeq 2 -> 4, skipping missing 3) freezes ACK so 3 is never ACKed away!
+  const gapTracker = new BrokerEventAckTracker();
+  gapTracker.reset('epoch-gap', 0);
+  const gapAcks: number[] = [];
+  const d1: BrokerEventEnvelope = { ...b1, epoch: 'epoch-gap', seq: 1, durableSeq: 1 };
+  const d2: BrokerEventEnvelope = { ...b2, epoch: 'epoch-gap', seq: 2, durableSeq: 2 };
+  const d4: BrokerEventEnvelope = {
+    epoch: 'epoch-gap',
+    seq: 4,
+    durableSeq: 4, // durableSeq 3 missing!
+    type: 'native_change',
+    agent: 'claude',
+    sessionId: 'claude.local.s1',
+    change: {
+      nativeId: 's1',
+      scope: 'session',
+      transition: { type: 'turn.completed', turnId: 'd4' },
+    },
+  };
+  for (const ev of [d1, d2, d4]) {
+    await dispatchBrokerNotification(
+      { method: 'broker.event', event: ev },
+      {
+        epoch: 'epoch-gap',
+        ackTracker: gapTracker,
+        isLocalOperation: () => false,
+        applyBinding: async () => {},
+        applyEvent: async () => {},
+        reconcileOperation: async () => {},
+        acknowledgeOperation: () => {},
+        releaseTransient: async () => {},
+        syncCapabilities: () => {},
+        sendAck: (ack) => {
+          if (ack.seq !== undefined) gapAcks.push(ack.seq);
+        },
+      },
+    );
+  }
+  assert.equal(gapTracker.isFrozen, true, 'durableSeq gap 2 -> 4 must freeze cumulative ACK');
+  assert.deepEqual(gapAcks, [1, 2], 'must never ACK seq 4 across missing durableSeq 3');
+
+  // P2-1: changedTurn / historyRewritten (queueHistory failure on frame 1) also freezes ACK!
+  const histTracker = new BrokerEventAckTracker();
+  histTracker.reset('epoch-hist', 0);
+  const histAcks: number[] = [];
+  const h1: BrokerEventEnvelope = {
+    epoch: 'epoch-hist',
+    seq: 1,
+    durableSeq: 1,
+    type: 'native_change',
+    agent: 'claude',
+    sessionId: 'claude.local.s1',
+    change: { nativeId: 's1', scope: 'messages', changedTurn: 'turn-h1' },
+  };
+  const h2: BrokerEventEnvelope = {
+    epoch: 'epoch-hist',
+    seq: 2,
+    durableSeq: 2,
+    type: 'native_change',
+    agent: 'claude',
+    sessionId: 'claude.local.s1',
+    change: { nativeId: 's1', scope: 'messages', historyRewritten: true },
+  };
+  const failingHistoryEvents = {
+    queueNative: async () => {},
+    queueHistory: async () => {
+      throw new Error('simulated queueHistory failure');
+    },
+    advanceBrokerCursor: async () => {},
+  } as unknown as EventStorage;
+
+  await assert.rejects(() =>
+    dispatchBrokerNotification(
+      { method: 'broker.event', event: h1 },
+      {
+        epoch: 'epoch-hist',
+        ackTracker: histTracker,
+        isLocalOperation: () => false,
+        applyBinding: async () => {},
+        applyEvent: async (ev) => {
+          await applyBrokerEvent({
+            event: ev,
+            epoch: 'epoch-hist',
+            cursor: 0,
+            events: failingHistoryEvents,
+            observers: new Map(),
+            hints: new Map(),
+          });
+        },
+        reconcileOperation: async () => {},
+        acknowledgeOperation: () => {},
+        releaseTransient: async () => {},
+        syncCapabilities: () => {},
+        sendAck: (ack) => {
+          if (ack.seq !== undefined) histAcks.push(ack.seq);
+        },
+      },
+    ),
+  );
+  assert.equal(histTracker.isFrozen, true, 'queueHistory failure on changedTurn must freeze ACK');
+  await dispatchBrokerNotification(
+    { method: 'broker.event', event: h2 },
+    {
+      epoch: 'epoch-hist',
+      ackTracker: histTracker,
+      isLocalOperation: () => false,
+      applyBinding: async () => {},
+      applyEvent: async () => {},
+      reconcileOperation: async () => {},
+      acknowledgeOperation: () => {},
+      releaseTransient: async () => {},
+      syncCapabilities: () => {},
+      sendAck: (ack) => {
+        if (ack.seq !== undefined) histAcks.push(ack.seq);
+      },
+    },
+  );
+  assert.equal(histAcks.length, 0, 'frame 2 must not advance ACK after queueHistory failure');
+});
+
+test('R1 P1-5 & P2-3: dynamic prompt replay never re-runs onDelivered and deduplicated queue replay never re-emits lifecycle', async () => {
+  const dir = makeTempDir('pier-t75-r1-p1-5-');
+  const workDir = makeTempDir('pier-t75-r1-p1-5-work-');
+  try {
+    const journal = new SendJournal(dir);
+    const nativeId = 's-p1-5';
+    let activityState: 'idle' | 'running' = 'idle';
+    let hintVersion = 0;
+    const deliveredHints: string[] = [];
+    const lifecycleEvents: HumanSendLifecycleEvent[] = [];
+
+    const adapter: Adapter = {
+      agent: 'claude',
+      list: async () => [makeNativeSession(nativeId, workDir, activityState)],
+      lookup: async () => makeNativeSession(nativeId, workDir, activityState),
+      read: async (): Promise<Detail> => ({
+        session: {
+          id: `claude-local.${nativeId}`,
+          nativeId,
+          agent: 'claude',
+          title: 'P1-5',
+          cwd: workDir,
+          updatedAt: new Date().toISOString(),
+          activity: { state: activityState },
+        },
+        access: { mode: 'reply' },
+        acceptsImages: false,
+        messages: [],
+      }),
+      send: async () => ({ nativeId, turnId: 'turn-p1-5-1' }),
+    };
+
+    const service = new PierService(
+      [{ source: 'claude-local', label: 'local', adapter }],
+      () => true,
+    );
+    const sessionId = (await service.list()).sessions[0]!.id;
+    const app = buildServer({
+      service,
+      journal,
+      plugins: [
+        {
+          protocolVersion: pluginProtocolVersion,
+          id: 'test-hint-contributor',
+          name: 'Test Hint Contributor',
+          version: '0.0.1',
+          server(ctx) {
+            ctx.onHumanSendLifecycle((ev) => lifecycleEvents.push(ev));
+            ctx.registerSendPromptContributor(({ text }) => {
+              hintVersion += 1;
+              const v = `hint-${hintVersion}`;
+              return {
+                text: `${text}\n<hint>${v}</hint>`,
+                onDelivered: () => {
+                  deliveredHints.push(v);
+                },
+              };
+            });
+          },
+        },
+      ],
+    });
+    await app.ready();
+
+    // First send -> executes hint-1 onDelivered
+    const reqId = randomUUID();
+    const res1 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      headers: { authorization: `Bearer ${journal.token}` },
+      payload: { text: 'dynamic replay test', requestId: reqId },
+    });
+    assert.equal(res1.statusCode, 200);
+    assert.deepEqual(deliveredHints, ['hint-1']);
+
+    // Replay with same requestId while contributor now produces hint-2 -> MUST NOT run hint-2 onDelivered!
+    const res2 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      headers: { authorization: `Bearer ${journal.token}` },
+      payload: { text: 'dynamic replay test', requestId: reqId },
+    });
+    assert.equal(res2.statusCode, 200);
+    assert.deepEqual(
+      deliveredHints,
+      ['hint-1'],
+      'replay must never invoke undelivered hint-2 onDelivered',
+    );
+
+    // P2-3: Deduplicated queue replay must NOT emit duplicate lifecycle events
+    activityState = 'running';
+    lifecycleEvents.length = 0;
+    const qReqId = randomUUID();
+    const q1 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      headers: { authorization: `Bearer ${journal.token}` },
+      payload: { text: 'queued dedup', requestId: qReqId, queueIfBusy: true },
+    });
+    assert.equal(q1.statusCode, 200);
+    const countAfterFirst = lifecycleEvents.length;
+    assert.ok(countAfterFirst > 0);
+
+    const q2 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      headers: { authorization: `Bearer ${journal.token}` },
+      payload: { text: 'queued dedup', requestId: qReqId, queueIfBusy: true },
+    });
+    assert.equal(q2.statusCode, 200);
+    assert.equal(
+      lifecycleEvents.length,
+      countAfterFirst,
+      'deduplicated queue replay must not emit duplicate lifecycle events',
+    );
+
+    await app.close();
+    journal.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R1 P2-2 (PGlite): late authoritative completed receipt upgrades delivery_unknown failed row to delivered', async () => {
+  const dir = makeTempDir('pier-t75-r1-p2-2-');
+  const db = new PGlite();
+  const executor: SqlExecutor = {
+    async query<Row extends Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+      return db.query<Row>(sql, params?.slice());
+    },
+  };
+  const pgStorage = createPostgresHubStorage({
+    name: 't75-p2-2',
+    stateDir: dir,
+    schema: 't75_p2_2',
+    executor,
+  });
+  await pgStorage.init();
+  try {
+    const store = pgStorage.journal.sessionQueue!;
+    const sessionId = 'claude.0123456789abcdef01234567.s-p2-2';
+    const reqId = randomUUID();
+    const { row } = await store.enqueue({
+      sessionId,
+      requestId: reqId,
+      payload: {
+        text: 'late receipt',
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: 'dp22',
+      },
+    });
+    const claimed = await store.claimNext(sessionId);
+    assert.ok(claimed);
+    // Lease expiry marks row failed with delivery_unknown
+    assert.equal(
+      await store.markFailed(row.id, 'delivery_unknown', 'lease expired', {
+        attemptOperationId: reqId,
+        attemptVersion: claimed.payload.attemptVersion,
+      }),
+      true,
+    );
+    assert.equal((await store.findById(sessionId, row.id))?.status, 'failed');
+
+    // Late authoritative completed receipt upgrades failed(delivery_unknown) -> delivered!
+    const upgraded = await store.markDelivered(
+      row.id,
+      { nativeId: 's-p2-2', sessionId, turnId: 'late-real-turn' },
+      { attemptOperationId: reqId, attemptVersion: claimed.payload.attemptVersion },
+      { allowUpgradeFromUnknownFailed: true },
+    );
+    assert.equal(upgraded, true);
+    const finalRow = await store.findById(sessionId, row.id);
+    assert.equal(finalRow?.status, 'delivered');
+    assert.equal(finalRow?.payload.receipt?.turnId, 'late-real-turn');
+  } finally {
+    await pgStorage.close();
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R1 P2-4 & P2-5: remote digest normalizes disallowedTools order and multiline Error.message never leaks into stackFrames', () => {
+  // P2-4: Hub remote operation digest normalizes disallowedTools identically to local Journal
+  const dA = computeRemoteOperationDigest('dev-1', 'claude.s1', 'message', {
+    text: 'hello',
+    settings: { disallowedTools: ['Write', 'Edit', 'Edit'] },
+  });
+  const dB = computeRemoteOperationDigest('dev-1', 'claude.s1', 'message', {
+    text: 'hello',
+    settings: { disallowedTools: ['Edit', 'Write'] },
+  });
+  const dC = computeRemoteOperationDigest('dev-1', 'claude.s1', 'message', {
+    text: 'hello',
+    settings: { disallowedTools: ['Bash'] },
+  });
+  assert.equal(dA, dB, 'reordered/duplicate disallowedTools must hash identically on Hub');
+  assert.notEqual(dA, dC, 'different disallowedTools must conflict on Hub');
+
+  // P2-5: Multiline Error.message starting with "    at SYNTHETIC_PRIVATE_BODY" MUST NOT leak into stackFrames
+  const privateMarker = 'SYNTHETIC_PRIVATE_BODY_LEAK_7741';
+  const multilineErr = new Error(`first line\n    at ${privateMarker}\n    at another fake frame`);
+  const facts = extractSendFailureFacts(multilineErr);
+  const json = JSON.stringify(facts);
+  assert.ok(
+    !json.includes(privateMarker),
+    'multiline Error.message must never leak into stackFrames',
+  );
+  assert.ok(!json.includes('another fake frame'));
+  assert.ok(
+    facts.stackFrames.every((frame) => /:\d+:\d+\)?$/.test(frame)),
+    'every retained stack frame must have a real file:line:col location',
+  );
 });
