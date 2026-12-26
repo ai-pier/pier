@@ -8,7 +8,7 @@ import {
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
-import { parseRemote } from './device-hub.ts';
+import { parseRemote, type DeviceHub } from './device-hub.ts';
 import { dispatchRemoteMessage } from './federated-send.ts';
 import { FederatedService } from './federated-service.ts';
 import { prepareReplyImages } from './reply-images.ts';
@@ -30,6 +30,7 @@ import {
 export interface QueuedDispatchDeps {
   store: SessionQueueStore;
   service: PierService;
+  hub?: DeviceHub;
   journal: JournalStorage;
   events: EventStorage;
   providerStore: ProviderStore;
@@ -226,10 +227,12 @@ export async function dispatchQueuedRow(
     const finalText = contributed.text;
 
     let receipt: Receipt;
+    let executedNewSend = false;
     if (isRemote && deps.service instanceof FederatedService) {
       if (finalText.length > 64_000) {
         throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
       }
+      const existedRemoteBefore = Boolean(await deps.hub?.store.operationRoute(requestId));
       const remoteSettings =
         effectiveSettings && !payload.settings?.permissionMode
           ? (() => {
@@ -252,6 +255,8 @@ export async function dispatchQueuedRow(
         { identityText: payload.text },
       );
       receipt = remoteResult.receipt;
+      executedNewSend =
+        remoteResult.dispatched !== undefined ? remoteResult.dispatched : !existedRemoteBefore;
       if (remoteResult.appliedPermission) {
         await deps.journal.rememberSessionPermissionMode(
           sessionId,
@@ -278,6 +283,7 @@ export async function dispatchQueuedRow(
         finalText,
         requestId,
         async () => {
+          executedNewSend = true;
           beginHumanLifecycle();
           if (payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
             await deps.journal.savePendingOperationSecurity(requestId, {
@@ -304,7 +310,15 @@ export async function dispatchQueuedRow(
       );
     }
 
-    await store.markDelivered(row.id, receipt, attemptGuard);
+    const markedDelivered = await store.markDelivered(row.id, receipt, attemptGuard, {
+      allowUpgradeFromUnknownFailed: true,
+    });
+    if (!markedDelivered) {
+      deps.log.warn(
+        { sessionId, queuedId: row.id, operationId: requestId },
+        'pier.queue.mark_delivered_skipped',
+      );
+    }
     if (startedHumanLifecycle) {
       deps.emitHumanSend({
         sessionId,
@@ -315,14 +329,16 @@ export async function dispatchQueuedRow(
         receipt,
       });
     }
-    for (const cb of contributed.onDelivered) {
-      try {
-        await cb();
-      } catch {
-        deps.log.error(
-          { sessionId, operationId: requestId, queuedId: row.id },
-          'pier.queue.plugin_delivery_hook_failed',
-        );
+    if (executedNewSend) {
+      for (const cb of contributed.onDelivered) {
+        try {
+          await cb();
+        } catch {
+          deps.log.error(
+            { sessionId, operationId: requestId, queuedId: row.id },
+            'pier.queue.plugin_delivery_hook_failed',
+          );
+        }
       }
     }
     if (payload.archiveScope) {

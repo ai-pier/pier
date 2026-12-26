@@ -217,10 +217,14 @@ async function dispatchClaimedDirect(
   deps: SendNowDeps,
   row: StoredQueuedMessageRow,
   detail: Detail,
+  options?: { notifyBeforeDispatch?: boolean; alreadyTracked?: boolean },
 ): Promise<SendQueuedMessageNowResult> {
-  const releaseAttempt = deps.trackActiveAttempt?.(row);
+  const releaseAttempt = options?.alreadyTracked ? undefined : deps.trackActiveAttempt?.(row);
   let lifecycleStarted = false;
   try {
+    if (options?.notifyBeforeDispatch) {
+      await deps.notifyQueueChanged(row.sessionId);
+    }
     const receipt = await dispatchQueuedRow(deps, row, detail, {
       rethrowOnFailure: true,
       onHumanLifecycleStarted: () => {
@@ -320,8 +324,7 @@ async function interruptAndPrioritize(
         }
       }
       const claimed = assertClaimOutcome(claimResult);
-      await deps.notifyQueueChanged(sessionId);
-      return dispatchClaimedDirect(deps, claimed, freshDetail);
+      return dispatchClaimedDirect(deps, claimed, freshDetail, { notifyBeforeDispatch: true });
     }
     throw unavailableError(
       error instanceof PierError
@@ -363,8 +366,7 @@ export async function sendQueuedMessageNow(
         throw intentConflictError('会话已进入新的活跃轮次，无法直接发送，请刷新后确认操作。');
       }
       const claimed = assertClaimOutcome(await deps.store.claimById(sessionId, queuedId));
-      await deps.notifyQueueChanged(sessionId);
-      return dispatchClaimedDirect(deps, claimed, detail);
+      return dispatchClaimedDirect(deps, claimed, detail, { notifyBeforeDispatch: true });
     }
     if (intent.mode === 'steer') {
       if (
@@ -390,8 +392,7 @@ export async function sendQueuedMessageNow(
   // Legacy (intent omitted): preserve safe dispatch order without unexpected behavior changes.
   if (isIdleReady) {
     const claimed = assertClaimOutcome(await deps.store.claimById(sessionId, queuedId));
-    await deps.notifyQueueChanged(sessionId);
-    return dispatchClaimedDirect(deps, claimed, detail);
+    return dispatchClaimedDirect(deps, claimed, detail, { notifyBeforeDispatch: true });
   }
 
   if (
@@ -485,7 +486,7 @@ async function executeSteerNow(
               attemptOperationId: undefined,
             },
           };
-          return dispatchClaimedDirect(deps, directRow, freshDetail);
+          return dispatchClaimedDirect(deps, directRow, freshDetail, { alreadyTracked: true });
         }
       }
       // Never silently escalate a user-intended non-interrupting steer into an interrupt.

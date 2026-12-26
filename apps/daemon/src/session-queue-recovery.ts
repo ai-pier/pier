@@ -1,9 +1,10 @@
-import { PierError, type Operation } from '@ai-pier/core';
+import { PierError, type Detail, type Operation } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { parseRemote, type DeviceHub } from './device-hub.ts';
+import { isDetailReadyForDrain } from './session-queue-dispatch.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import type { EventSessionScope, EventStorage } from './storage/event-types.ts';
-import type { ReconciledOperationEvent } from './storage/types.ts';
+import type { JournalStorage, ReconciledOperationEvent } from './storage/types.ts';
 import {
   effectiveQueueOperationId,
   type SessionQueueStore,
@@ -30,13 +31,22 @@ export interface ReconcileDispatchingDeps {
 export async function reconcileDispatchingRows(
   deps: ReconcileDispatchingDeps,
   rows: StoredQueuedMessageRow[],
-  options: { scheduleAfter: boolean },
+  options: {
+    scheduleAfter: boolean;
+    respectClaimLease?: boolean;
+    /** When true (speculative drain tick), skip probing rows whose claim lease has not yet expired. */
+    deferWithinClaimLease?: boolean;
+  },
 ): Promise<void> {
   if (!rows.length) return;
   const touchedSessions = new Set<string>();
+  const nowMs = Date.now();
   for (const row of rows) {
     if (deps.isStopped()) return;
     if (deps.isAttemptActiveInProcess?.(row)) continue;
+    const withinClaimLease =
+      typeof row.payload.claimLeaseUntil === 'number' && row.payload.claimLeaseUntil > nowMs;
+    if (options.deferWithinClaimLease && withinClaimLease) continue;
     const opId = effectiveQueueOperationId(row);
     const guard = {
       attemptOperationId: opId,
@@ -46,6 +56,9 @@ export async function reconcileDispatchingRows(
       const op = await deps.readAuthoritativeOperation(row.sessionId, opId);
       let settled = false;
       if (!op) {
+        if (options.respectClaimLease && withinClaimLease) {
+          continue;
+        }
         settled = await deps.store.requeue(row.id, guard);
       } else if (op.state === 'completed') {
         settled = await deps.store.markDelivered(row.id, op.receipt, guard);
@@ -191,5 +204,23 @@ export async function notifySessionQueueChanged(
       { sessionId, code: error instanceof PierError ? error.code : 'queue_notify_failed' },
       'pier.queue.notify_failed',
     );
+  }
+}
+
+export async function probeSessionReadyForDrain(
+  deps: { journal: JournalStorage; service: PierService },
+  sessionId: string,
+): Promise<{ ready: boolean; detail?: Detail }> {
+  if (await deps.journal.hasActiveSend?.(sessionId)) return { ready: false };
+  try {
+    const detail = await deps.service.read(sessionId, {
+      recentTurns: 1,
+      toolBodies: 'on-demand',
+    });
+    return { ready: isDetailReadyForDrain(detail), detail };
+  } catch (error) {
+    if (error instanceof PierError && error.code === 'device_offline') return { ready: false };
+    if (error instanceof PierError && error.code === 'session_not_found') return { ready: true };
+    return { ready: false };
   }
 }

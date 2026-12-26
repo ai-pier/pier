@@ -12,6 +12,8 @@ import {
 } from '@ai-pier/core';
 import { messageIdentity, normalizeIdentitySettings } from './storage/message-identity.ts';
 
+export const QUEUE_CLAIM_LEASE_MS = 30_000;
+
 export const sessionQueueStatuses = [
   'queued',
   'dispatching',
@@ -32,6 +34,8 @@ export interface StoredQueuedMessagePayload {
   attemptOperationId?: string;
   /** Monotonic dispatch attempt counter incremented on each claim. */
   attemptVersion?: number;
+  /** Epoch ms until which the claiming instance owns this dispatching attempt before online recovery may reclaim it. */
+  claimLeaseUntil?: number;
   /** Legacy alias for `attemptOperationId`, kept in sync for backward compatibility. */
   activeRequestId?: string;
   /** Final authoritative receipt persisted upon delivery (preserves real `turnId`/`sessionId`/`nativeId`). */
@@ -107,6 +111,8 @@ export type PrioritizeQueuedMessageOutcome =
   | 'already_settled';
 
 export interface SessionQueueStore {
+  /** True when multiple daemon instances may share the same queue table (e.g. PostgreSQL). */
+  readonly sharedMultiInstance?: boolean;
   enqueue(input: EnqueueSessionMessageInput): Promise<EnqueueSessionMessageResult>;
   listActive(sessionId: string): Promise<StoredQueuedMessageRow[]>;
   activeCounts?(): Promise<Map<string, number>>;
@@ -269,6 +275,9 @@ export function parseQueuePayload(raw: string): StoredQueuedMessagePayload {
     ...(typeof parsed.attemptVersion === 'number' &&
       Number.isInteger(parsed.attemptVersion) &&
       parsed.attemptVersion > 0 && { attemptVersion: parsed.attemptVersion }),
+    ...(typeof parsed.claimLeaseUntil === 'number' &&
+      Number.isFinite(parsed.claimLeaseUntil) &&
+      parsed.claimLeaseUntil > 0 && { claimLeaseUntil: parsed.claimLeaseUntil }),
     ...(parsed.receipt && typeof parsed.receipt === 'object' && { receipt: parsed.receipt }),
     ...(typeof parsed.principalId === 'string' &&
       parsed.principalId.length > 0 && { principalId: parsed.principalId }),
@@ -367,7 +376,7 @@ export function effectiveQueuePrincipalId(row: StoredQueuedMessageRow): string |
 export function withPayloadActiveRequestId(
   rawPayloadJson: string,
   activeRequestId?: string,
-  options?: { incrementAttemptVersion?: boolean },
+  options?: { incrementAttemptVersion?: boolean; claimLeaseMs?: number },
 ): string {
   const payload = parseQueuePayload(rawPayloadJson);
   if (activeRequestId) {
@@ -379,6 +388,9 @@ export function withPayloadActiveRequestId(
   }
   if (options?.incrementAttemptVersion) {
     payload.attemptVersion = (payload.attemptVersion ?? 0) + 1;
+    payload.claimLeaseUntil = Date.now() + (options.claimLeaseMs ?? QUEUE_CLAIM_LEASE_MS);
+  } else if (!activeRequestId) {
+    delete payload.claimLeaseUntil;
   }
   return JSON.stringify(payload);
 }

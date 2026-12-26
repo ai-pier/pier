@@ -18,7 +18,7 @@ import type { ProviderStore } from './provider-store.ts';
 import type { RoutingService } from './routing/service.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import type { HubEventBus } from './storage/event-bus.ts';
-import type { EventSessionScope, EventStorage } from './storage/event-types.ts';
+import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage, ReconciledOperationEvent } from './storage/types.ts';
 import {
   effectiveQueueOperationId,
@@ -36,12 +36,12 @@ import {
   extractNativeIdFromSessionId,
   isBusyActivityState,
   isDetailQueueable,
-  isDetailReadyForDrain,
   projectQueueOntoDetail,
 } from './session-queue-dispatch.ts';
 import {
   applyReconciledOperationToQueue,
   notifySessionQueueChanged,
+  probeSessionReadyForDrain,
   reconcileDispatchingRows,
 } from './session-queue-recovery.ts';
 import { sendQueuedMessageNow } from './session-queue-send-now.ts';
@@ -325,6 +325,7 @@ export class SessionQueueManager {
     return {
       store,
       service: this.deps.service,
+      hub: this.deps.hub,
       journal: this.deps.journal,
       events: this.deps.events,
       providerStore: this.deps.providerStore,
@@ -472,7 +473,11 @@ export class SessionQueueManager {
 
   private async reconcileRows(
     rows: StoredQueuedMessageRow[],
-    options: { scheduleAfter: boolean },
+    options: {
+      scheduleAfter: boolean;
+      respectClaimLease?: boolean;
+      deferWithinClaimLease?: boolean;
+    },
   ): Promise<void> {
     const store = this.deps.store;
     if (!store || !rows.length) return;
@@ -494,7 +499,10 @@ export class SessionQueueManager {
   private async recoverDispatching(): Promise<void> {
     const store = this.deps.store;
     if (!store) return;
-    await this.reconcileRows(await store.listDispatching(), { scheduleAfter: false });
+    await this.reconcileRows(await store.listDispatching(), {
+      scheduleAfter: false,
+      respectClaimLease: Boolean(store.sharedMultiInstance),
+    });
   }
 
   async reconcileDispatchingForDevice(deviceId: string): Promise<void> {
@@ -502,6 +510,7 @@ export class SessionQueueManager {
     if (!store || this.stopped) return;
     await this.reconcileRows(await store.listDispatchingForDevice(deviceId), {
       scheduleAfter: true,
+      respectClaimLease: true,
     });
   }
 
@@ -509,7 +518,7 @@ export class SessionQueueManager {
     const store = this.deps.store;
     if (!store || this.stopped) return;
     const rows = (await store.listDispatching()).filter((row) => !parseRemote(row.sessionId));
-    await this.reconcileRows(rows, { scheduleAfter: true });
+    await this.reconcileRows(rows, { scheduleAfter: true, respectClaimLease: true });
   }
 
   private async reconcileDispatchingForSession(sessionId: string): Promise<void> {
@@ -517,7 +526,11 @@ export class SessionQueueManager {
     if (!store || this.stopped) return;
     const rows = await store.listDispatchingForSession(sessionId);
     if (!rows.length) return;
-    await this.reconcileRows(rows, { scheduleAfter: false });
+    await this.reconcileRows(rows, {
+      scheduleAfter: false,
+      respectClaimLease: true,
+      deferWithinClaimLease: true,
+    });
   }
 
   private async handleOperationReconciled(event: ReconciledOperationEvent): Promise<void> {
@@ -541,18 +554,7 @@ export class SessionQueueManager {
 
   private async canDrainNow(sessionId: string): Promise<{ ready: boolean; detail?: Detail }> {
     if (this.stopped || this.deps.isDraining()) return { ready: false };
-    if (await this.deps.journal.hasActiveSend?.(sessionId)) return { ready: false };
-    try {
-      const detail = await this.deps.service.read(sessionId, {
-        recentTurns: 1,
-        toolBodies: 'on-demand',
-      });
-      return { ready: isDetailReadyForDrain(detail), detail };
-    } catch (error) {
-      if (error instanceof PierError && error.code === 'device_offline') return { ready: false };
-      if (error instanceof PierError && error.code === 'session_not_found') return { ready: true };
-      return { ready: false };
-    }
+    return probeSessionReadyForDrain(this.deps, sessionId);
   }
 
   private async drainSession(sessionId: string): Promise<void> {
@@ -567,13 +569,7 @@ export class SessionQueueManager {
       if (!probe.ready) return;
 
       const claimed = await store.claimNext(sessionId);
-      if (!claimed) {
-        if (!(await store.hasActive(sessionId))) {
-          this.activeQueuedSessions.delete(sessionId);
-          this.syncBackstopTimer();
-        }
-        return;
-      }
+      if (!claimed) return;
 
       const releaseAttempt = this.trackActiveAttempt(claimed);
       try {

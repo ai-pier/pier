@@ -24,6 +24,7 @@ import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
 
 export class PostgresSessionQueueStore implements SessionQueueStore {
+  readonly sharedMultiInstance = true;
   private readonly runner: PgRunner;
   private readonly tables: PostgresTableNames;
 

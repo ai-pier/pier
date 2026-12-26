@@ -20,6 +20,8 @@ export interface EventBufferOptions {
   maxMemoryFrames?: number;
   maxMemoryBytes?: number;
   spillBatchFrames?: number;
+  /** Optional writer override for deterministic fault-injection tests (defaults to `writeFileSync`). */
+  writeSpoolFile?: (path: string, content: string) => void;
 }
 
 interface BufferedEventNode {
@@ -46,6 +48,7 @@ export interface BrokerEventBuffer {
   memoryFrames(): number;
   memoryBytes(): number;
   spilledFrames(): number;
+  isBackpressured(): boolean;
   replay(): BrokerEventEnvelope[];
   close(): void;
 }
@@ -66,6 +69,10 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
     Math.min(options.spillBatchFrames ?? DEFAULT_SPILL_BATCH_FRAMES, maxFrames),
   );
   const spoolDir = options.spoolDir;
+  const writeSpool =
+    options.writeSpoolFile ??
+    ((path: string, content: string) =>
+      writeFileSync(path, content, { encoding: 'utf8', mode: 0o600 }));
 
   let head: BufferedEventNode | null = null;
   let tail: BufferedEventNode | null = null;
@@ -80,6 +87,7 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
   let ackedSeq = 0;
   let segmentCounter = 0;
   let spoolDirReady = false;
+  let spillBackpressure = false;
 
   if (spoolDir) {
     // Clean any stale spool from a crashed prior broker instance.
@@ -129,11 +137,13 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
     );
     const lines = batch.map((node) => JSON.stringify(node.event)).join('\n') + '\n';
     try {
-      writeFileSync(path, lines, { encoding: 'utf8', mode: 0o600 });
+      writeSpool(path, lines);
     } catch (error) {
       removeSegmentFile(path);
+      spillBackpressure = true;
       throw error;
     }
+    spillBackpressure = false;
 
     let chunkDurable = 0;
     for (const node of batch) {
@@ -162,12 +172,18 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
 
   return {
     push(event: BrokerEventEnvelope) {
-      const size = Buffer.byteLength(JSON.stringify(event));
       const durable = isDurableBrokerEvent(event);
+      const isExpendable = isExpendableEvent(event);
+      // Under sustained disk spill failure (e.g. ENOSPC), shed non-durable frames immediately
+      // while never dropping unacknowledged durable frames.
+      if (spillBackpressure && !durable) {
+        return;
+      }
+      const size = Buffer.byteLength(JSON.stringify(event));
       const node: BufferedEventNode = {
         event,
         bytes: size,
-        expendable: isExpendableEvent(event),
+        expendable: isExpendable,
         durable,
         prev: tail,
         next: null,
@@ -199,12 +215,16 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
         removeSegmentFile(seg.path);
       }
       while (head && head.event.seq <= ackedSeq) unlink(head);
+      if (length <= maxFrames && bytes <= maxBytes) {
+        spillBackpressure = false;
+      }
     },
 
     durableCount: () => spilledDurableCount + inMemoryDurable,
     memoryFrames: () => length,
     memoryBytes: () => bytes,
     spilledFrames: () => spilledFrameCount,
+    isBackpressured: () => spillBackpressure,
 
     replay: () => {
       const frames: BrokerEventEnvelope[] = [];

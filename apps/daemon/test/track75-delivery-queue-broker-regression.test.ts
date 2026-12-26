@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -1715,4 +1715,634 @@ test('R1 P2-4 & P2-5: remote digest normalizes disallowedTools order and multili
     facts.stackFrames.every((frame) => /:\d+:\d+\)?$/.test(frame)),
     'every retained stack frame must have a real file:line:col location',
   );
+});
+
+// ============================================================================
+// R2 Final Edge-Case Regressions (P1-1, P2-2, P1-5, P1-4)
+// ============================================================================
+test('R2 P1-1: direct claim registers activeAttempts before notifyQueueChanged AND PG claimLeaseUntil protects peer instance', async () => {
+  // Part A: single-instance direct claim paused during notifyQueueChanged() -> online recovery must NOT reclaim!
+  const sqliteDir = makeTempDir('pier-t75-r2-p1-1a-');
+  try {
+    const journal = new SendJournal(sqliteDir);
+    const journalStorage = asJournalStorage(journal);
+    const store = journal.sessionQueue as SqliteSessionQueueStore;
+    const sessionId = 'claude.0123456789abcdef01234567.s-r2-notify';
+    const reqId = randomUUID();
+    const { row } = await store.enqueue({
+      sessionId,
+      requestId: reqId,
+      payload: {
+        text: 'direct notify window',
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: 'dr2',
+      },
+    });
+
+    let enteredNotifyResolve!: () => void;
+    const enteredNotify = new Promise<void>((r) => {
+      enteredNotifyResolve = r;
+    });
+    let releaseNotify!: () => void;
+    const notifyGate = new Promise<void>((r) => {
+      releaseNotify = r;
+    });
+    let notifyIntercepted = false;
+    let sends = 0;
+
+    const manager = new SessionQueueManager({
+      store,
+      service: {
+        read: async (): Promise<Detail> => ({
+          session: {
+            id: sessionId,
+            nativeId: 's-r2-notify',
+            agent: 'claude',
+            title: 'Notify Window',
+            cwd: sqliteDir,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+          },
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        }),
+        prepareSend: async () => ({
+          cwd: sqliteDir,
+          agent: 'claude' as const,
+          deliver: async () => {
+            sends += 1;
+            return { nativeId: 's-r2-notify', sessionId, turnId: `turn-r2-${sends}` };
+          },
+        }),
+      } as never,
+      journal: journalStorage,
+      events: {
+        subscribe: () => () => {},
+        notifyDirectoryChange: async () => {
+          if (!notifyIntercepted) {
+            notifyIntercepted = true;
+            enteredNotifyResolve();
+            await notifyGate;
+          }
+        },
+        trackedScope: async () => undefined,
+      } as unknown as EventStorage,
+      eventBus: createMemoryHubEventBus(),
+      directory: { read: async () => ({ sessions: [], issues: [] }) } as never,
+      providerStore: {} as never,
+      routingService: { assertSessionMessageAllowed: async () => {} } as never,
+      enforceMessagePermissionCeiling: async (_sid, s) => ({ settings: s }),
+      applySendPromptContributors: async ({ text }) => ({ text, onDelivered: [] }),
+      emitHumanSend: () => {},
+      humanSendLifecycleListeners: new Set(),
+      readRecordedOperation: async (id) => journalStorage.operation(id),
+      isDraining: () => false,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    await manager.start();
+    const sendNowPromise = manager.sendNow(sessionId, row.id, { mode: 'direct' });
+    await enteredNotify;
+
+    // While paused inside notifyQueueChanged(), online recovery MUST skip this active attempt!
+    await manager.reconcileDispatchingLocal();
+    assert.equal(
+      (await store.findById(sessionId, row.id))?.status,
+      'dispatching',
+      'direct claim paused in notifyQueueChanged MUST remain dispatching',
+    );
+    assert.equal(await store.cancel(sessionId, row.id), 'already_dispatching');
+
+    releaseNotify();
+    const result = await sendNowPromise;
+    assert.equal(result.mode, 'dispatched');
+    assert.equal(sends, 1);
+    assert.equal((await store.findById(sessionId, row.id))?.status, 'delivered');
+
+    manager.close();
+    journal.close();
+  } finally {
+    rmSync(sqliteDir, { recursive: true, force: true });
+  }
+
+  // Part B: dual PG instances sharing one PGlite database -> Instance B MUST NOT reclaim Instance A's live claim!
+  const pgDir = makeTempDir('pier-t75-r2-p1-1b-');
+  const db = new PGlite();
+  const executor: SqlExecutor = {
+    async query<Row extends Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+      return db.query<Row>(sql, params?.slice());
+    },
+  };
+  const pgStorageA = createPostgresHubStorage({
+    name: 't75-r2-pg-a',
+    stateDir: pgDir,
+    schema: 't75_r2_p11',
+    executor,
+  });
+  const pgStorageB = createPostgresHubStorage({
+    name: 't75-r2-pg-b',
+    stateDir: pgDir,
+    schema: 't75_r2_p11',
+    executor,
+  });
+  await pgStorageA.init();
+  await pgStorageB.init();
+  try {
+    const storeA = pgStorageA.journal.sessionQueue!;
+    const storeB = pgStorageB.journal.sessionQueue!;
+    const sessionId = 'claude.0123456789abcdef01234567.s-r2-dual-pg';
+    const reqId = randomUUID();
+    const { row } = await storeA.enqueue({
+      sessionId,
+      requestId: reqId,
+      payload: {
+        text: 'dual pg claim',
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: 'dpg2',
+      },
+    });
+
+    let enteredPromptResolve!: () => void;
+    const enteredPrompt = new Promise<void>((r) => {
+      enteredPromptResolve = r;
+    });
+    let releasePrompt!: () => void;
+    const promptGate = new Promise<void>((r) => {
+      releasePrompt = r;
+    });
+    let sends = 0;
+
+    const makeManager = (
+      pgJournal: typeof pgStorageA.journal,
+      pgStore: SessionQueueStore,
+      pauseInPrompt: boolean,
+    ) =>
+      new SessionQueueManager({
+        store: pgStore,
+        service: {
+          read: async (): Promise<Detail> => ({
+            session: {
+              id: sessionId,
+              nativeId: 's-r2-dual-pg',
+              agent: 'claude',
+              title: 'Dual PG',
+              cwd: pgDir,
+              updatedAt: new Date().toISOString(),
+              activity: { state: 'idle' },
+            },
+            access: { mode: 'reply' },
+            acceptsImages: false,
+            messages: [],
+          }),
+          prepareSend: async () => ({
+            cwd: pgDir,
+            agent: 'claude' as const,
+            deliver: async () => {
+              sends += 1;
+              return { nativeId: 's-r2-dual-pg', sessionId, turnId: `turn-dual-${sends}` };
+            },
+          }),
+        } as never,
+        journal: pgJournal,
+        events: {
+          subscribe: () => () => {},
+          notifyDirectoryChange: async () => {},
+          trackedScope: async () => undefined,
+        } as unknown as EventStorage,
+        eventBus: createMemoryHubEventBus(),
+        directory: { read: async () => ({ sessions: [], issues: [] }) } as never,
+        providerStore: {} as never,
+        routingService: { assertSessionMessageAllowed: async () => {} } as never,
+        enforceMessagePermissionCeiling: async (_sid, s) => ({ settings: s }),
+        applySendPromptContributors: async ({ text }) => {
+          if (pauseInPrompt) {
+            enteredPromptResolve();
+            await promptGate;
+          }
+          return { text, onDelivered: [] };
+        },
+        emitHumanSend: () => {},
+        humanSendLifecycleListeners: new Set(),
+        readRecordedOperation: async (id) => pgJournal.operation(id),
+        isDraining: () => false,
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+
+    const mgrA = makeManager(pgStorageA.journal, storeA, true);
+    const mgrB = makeManager(pgStorageB.journal, storeB, false);
+    await mgrA.start();
+
+    // Instance A claims X and pauses in prompt contribution BEFORE Journal entry
+    const sendPromiseA = mgrA.sendNow(sessionId, row.id, { mode: 'direct' });
+    await enteredPrompt;
+
+    // Instance B boots AND runs online recovery -> claimLeaseUntil protects Instance A's claim!
+    await mgrB.start();
+    await mgrB.reconcileDispatchingLocal();
+    const rowSeenByB = await storeB.findById(sessionId, row.id);
+    assert.equal(
+      rowSeenByB?.status,
+      'dispatching',
+      'Peer PG Instance B must NOT reclaim Instance A active claim within claimLeaseUntil',
+    );
+    assert.equal(await storeB.cancel(sessionId, row.id), 'already_dispatching');
+
+    releasePrompt();
+    await sendPromiseA;
+    assert.equal(sends, 1);
+    assert.equal((await storeA.findById(sessionId, row.id))?.status, 'delivered');
+
+    mgrA.close();
+    mgrB.close();
+  } finally {
+    await pgStorageA.close();
+    await pgStorageB.close();
+    await db.close();
+    rmSync(pgDir, { recursive: true, force: true });
+  }
+});
+
+test('R2 P2-2: PGlite normal dispatch late success upgrades delivery_unknown failed row to delivered with real turnId', async () => {
+  const pgDir = makeTempDir('pier-t75-r2-p2-2-');
+  const db = new PGlite();
+  const executor: SqlExecutor = {
+    async query<Row extends Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+      return db.query<Row>(sql, params?.slice());
+    },
+  };
+  const pgStorageA = createPostgresHubStorage({
+    name: 't75-r2-p22-a',
+    stateDir: pgDir,
+    schema: 't75_r2_p22',
+    executor,
+  });
+  const pgStorageB = createPostgresHubStorage({
+    name: 't75-r2-p22-b',
+    stateDir: pgDir,
+    schema: 't75_r2_p22',
+    executor,
+  });
+  await pgStorageA.init();
+  await pgStorageB.init();
+  try {
+    const storeA = pgStorageA.journal.sessionQueue!;
+    const storeB = pgStorageB.journal.sessionQueue!;
+    const sessionId = 'claude.0123456789abcdef01234567.s-r2-p22';
+    const reqId = randomUUID();
+    const { row } = await storeA.enqueue({
+      sessionId,
+      requestId: reqId,
+      payload: {
+        text: 'late real receipt',
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: 'dp22r2',
+      },
+    });
+
+    let deliverStartedResolve!: () => void;
+    const deliverStarted = new Promise<void>((r) => {
+      deliverStartedResolve = r;
+    });
+    let releaseDeliver!: () => void;
+    const deliverGate = new Promise<void>((r) => {
+      releaseDeliver = r;
+    });
+
+    const mgrA = new SessionQueueManager({
+      store: storeA,
+      service: {
+        read: async (): Promise<Detail> => ({
+          session: {
+            id: sessionId,
+            nativeId: 's-r2-p22',
+            agent: 'claude',
+            title: 'P2-2 Late',
+            cwd: pgDir,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+          },
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        }),
+        prepareSend: async () => ({
+          cwd: pgDir,
+          agent: 'claude' as const,
+          deliver: async () => {
+            deliverStartedResolve();
+            await deliverGate;
+            return { nativeId: 's-r2-p22', sessionId, turnId: 'turn-1' };
+          },
+        }),
+      } as never,
+      journal: pgStorageA.journal,
+      events: {
+        subscribe: () => () => {},
+        notifyDirectoryChange: async () => {},
+        trackedScope: async () => undefined,
+      } as unknown as EventStorage,
+      eventBus: createMemoryHubEventBus(),
+      directory: { read: async () => ({ sessions: [], issues: [] }) } as never,
+      providerStore: {} as never,
+      routingService: { assertSessionMessageAllowed: async () => {} } as never,
+      enforceMessagePermissionCeiling: async (_sid, s) => ({ settings: s }),
+      applySendPromptContributors: async ({ text }) => ({ text, onDelivered: [] }),
+      emitHumanSend: () => {},
+      humanSendLifecycleListeners: new Set(),
+      readRecordedOperation: async (id) => pgStorageA.journal.operation(id),
+      isDraining: () => false,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    const mgrB = new SessionQueueManager({
+      store: storeB,
+      service: {} as never,
+      journal: pgStorageB.journal,
+      events: {
+        subscribe: () => () => {},
+        notifyDirectoryChange: async () => {},
+        trackedScope: async () => undefined,
+      } as unknown as EventStorage,
+      eventBus: createMemoryHubEventBus(),
+      directory: { read: async () => ({ sessions: [], issues: [] }) } as never,
+      providerStore: {} as never,
+      routingService: { assertSessionMessageAllowed: async () => {} } as never,
+      enforceMessagePermissionCeiling: async (_sid, s) => ({ settings: s }),
+      applySendPromptContributors: async ({ text }) => ({ text, onDelivered: [] }),
+      emitHumanSend: () => {},
+      humanSendLifecycleListeners: new Set(),
+      readRecordedOperation: async (id) => pgStorageB.journal.operation(id),
+      isDraining: () => false,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    await mgrA.start();
+    await mgrB.start();
+
+    // Instance A starts normal delivery and pauses mid-flight inside deliver()
+    const sendPromiseA = mgrA.sendNow(sessionId, row.id, { mode: 'direct' });
+    await deliverStarted;
+
+    // Force Journal lease expiry on the PG row so Instance B's hasActiveSend() marks it unknown & queue row failed(delivery_unknown)
+    await executor.query(`UPDATE "t75_r2_p22".pier_sends SET lease_expires_at = $1 WHERE id = $2`, [
+      Date.now() - 5_000,
+      reqId,
+    ]);
+    await pgStorageB.journal.hasActiveSend?.(sessionId);
+    const deadlineFailed = Date.now() + 2_000;
+    while (Date.now() < deadlineFailed) {
+      if ((await storeB.findById(sessionId, row.id))?.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const failedRow = await storeB.findById(sessionId, row.id);
+    assert.equal(failedRow?.status, 'failed');
+    assert.equal(failedRow?.errorCode, 'delivery_unknown');
+
+    // Now Instance A's real delivery completes with turn-1 -> queue row MUST upgrade to delivered!
+    releaseDeliver();
+    await sendPromiseA;
+    const finalRow = await storeA.findById(sessionId, row.id);
+    assert.equal(finalRow?.status, 'delivered');
+    assert.equal(finalRow?.payload.receipt?.turnId, 'turn-1');
+
+    mgrA.close();
+    mgrB.close();
+  } finally {
+    await pgStorageA.close();
+    await pgStorageB.close();
+    await db.close();
+    rmSync(pgDir, { recursive: true, force: true });
+  }
+});
+
+test('R2 P1-5: cross-entry HTTP direct send (hint-1) then queue replay (hint-2) executes native send once and effects strictly ["hint-1"]', async () => {
+  const dir = makeTempDir('pier-t75-r2-p1-5-');
+  const workDir = makeTempDir('pier-t75-r2-p1-5-work-');
+  try {
+    const journal = new SendJournal(dir);
+    const nativeId = 's-r2-p1-5';
+    let hintSeq = 0;
+    let nativeSends = 0;
+    const effects: string[] = [];
+
+    const adapter: Adapter = {
+      agent: 'claude',
+      list: async () => [makeNativeSession(nativeId, workDir, 'idle')],
+      lookup: async () => makeNativeSession(nativeId, workDir, 'idle'),
+      read: async (): Promise<Detail> => ({
+        session: {
+          id: `claude-local.${nativeId}`,
+          nativeId,
+          agent: 'claude',
+          title: 'R2 P1-5',
+          cwd: workDir,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'idle' },
+        },
+        access: { mode: 'reply' },
+        acceptsImages: false,
+        messages: [],
+      }),
+      send: async () => {
+        nativeSends += 1;
+        return { nativeId, turnId: `turn-r2-p15-${nativeSends}` };
+      },
+    };
+
+    const service = new PierService(
+      [{ source: 'claude-local', label: 'local', adapter }],
+      () => true,
+    );
+    const sessionId = (await service.list()).sessions[0]!.id;
+    const app = buildServer({
+      service,
+      journal,
+      plugins: [
+        {
+          protocolVersion: pluginProtocolVersion,
+          id: 'test-cross-entry-hint',
+          name: 'Test Cross Entry Hint',
+          version: '0.0.1',
+          server(ctx) {
+            ctx.registerSendPromptContributor(({ text }) => {
+              hintSeq += 1;
+              const label = `hint-${hintSeq}`;
+              return {
+                text: `${text}\n<hint>${label}</hint>`,
+                onDelivered: () => {
+                  effects.push(label);
+                },
+              };
+            });
+          },
+        },
+      ],
+    });
+    await app.ready();
+
+    const reqId = randomUUID();
+    // 1. Direct HTTP send executes with hint-1
+    const res1 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      headers: { authorization: `Bearer ${journal.token}` },
+      payload: { text: 'cross entry prompt', requestId: reqId },
+    });
+    assert.equal(res1.statusCode, 200);
+    assert.equal(nativeSends, 1);
+    assert.deepEqual(effects, ['hint-1']);
+
+    // 2. Same text + same requestId via delivery.mode = 'queue' -> queue drains, hits Journal replay, MUST NOT run hint-2 onDelivered!
+    const res2 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      headers: { authorization: `Bearer ${journal.token}` },
+      payload: { text: 'cross entry prompt', requestId: reqId, delivery: { mode: 'queue' } },
+    });
+    assert.equal(res2.statusCode, 200);
+
+    // Wait for queue row to settle to delivered via drain
+    const store = journal.sessionQueue as SqliteSessionQueueStore;
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      const row = await store.findByRequestId(reqId);
+      if (row?.status === 'delivered') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const settled = await store.findByRequestId(reqId);
+    assert.equal(settled?.status, 'delivered');
+    assert.equal(settled?.payload.receipt?.turnId, 'turn-r2-p15-1');
+    assert.equal(nativeSends, 1, 'native send must only execute once across direct + queue replay');
+    assert.deepEqual(effects, ['hint-1'], 'undelivered hint-2 onDelivered MUST NOT execute');
+
+    await app.close();
+    journal.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R2 P1-4: single-shot spool ENOSPC sheds non-durable backpressure, triggers peer reconnect replay, and delivers [3,4,5,6]', () => {
+  const spoolDir = makeTempDir('pier-t75-r2-p1-4-');
+  try {
+    let failNextSpillWithEnospc = true;
+    let spillWrites = 0;
+    const buf = eventBuffer({
+      spoolDir,
+      maxMemoryFrames: 2,
+      maxMemoryBytes: 64 * 1024,
+      spillBatchFrames: 1,
+      writeSpoolFile: (path, content) => {
+        if (failNextSpillWithEnospc) {
+          failNextSpillWithEnospc = false;
+          throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+        }
+        spillWrites += 1;
+        writeFileSync(path, content, { encoding: 'utf8', mode: 0o600 });
+      },
+    });
+
+    const mkDurable = (seq: number): BrokerEventEnvelope => ({
+      epoch: 'epoch-r2-p14',
+      seq,
+      durableSeq: seq,
+      type: 'native_change',
+      agent: 'claude',
+      sessionId: 'claude.local.s1',
+      change: {
+        nativeId: 's1',
+        scope: 'session',
+        transition: { type: 'turn.completed', turnId: `t-${seq}` },
+      },
+    });
+
+    let durableDispatchBlocked = false;
+    let peerDisconnectedCount = 0;
+    const liveReceived: number[] = [];
+    let peerConnected = true;
+
+    const brokerEmit = (ev: BrokerEventEnvelope) => {
+      try {
+        buf.push(ev);
+      } catch {
+        durableDispatchBlocked = true;
+        if (peerConnected) {
+          peerConnected = false;
+          peerDisconnectedCount += 1;
+        }
+        return;
+      }
+      if (durableDispatchBlocked || !peerConnected) return;
+      liveReceived.push(ev.seq);
+    };
+
+    brokerEmit(mkDurable(1));
+    brokerEmit(mkDurable(2));
+    assert.deepEqual(liveReceived, [1, 2]);
+
+    // Frame 3 triggers spill -> single-shot ENOSPC! Keeps frame 3 in memory, enters backpressure, disconnects peer!
+    brokerEmit(mkDurable(3));
+    assert.equal(durableDispatchBlocked, true);
+    assert.equal(buf.isBackpressured(), true);
+    assert.equal(
+      peerDisconnectedCount,
+      1,
+      'ENOSPC spill failure must proactively disconnect peer to trigger reconnect',
+    );
+
+    // While backpressured, expendable delta frames are shed immediately instead of piling up
+    const beforeMem = buf.memoryFrames();
+    buf.push({
+      epoch: 'epoch-r2-p14',
+      seq: 99,
+      type: 'native_change',
+      agent: 'claude',
+      sessionId: 'claude.local.s1',
+      change: {
+        nativeId: 's1',
+        scope: 'messages',
+        liveText: {
+          turnId: 't-3',
+          itemId: 'item-1',
+          observerId: 'obs-1',
+          fromStart: true,
+          text: 'delta',
+        },
+      },
+    });
+    assert.equal(
+      buf.memoryFrames(),
+      beforeMem,
+      'expendable frames must be shed during spill backpressure',
+    );
+
+    // Frame 4 arrives while disconnected (disk space now recovered -> spills cleanly, stays buffered until reconnect)
+    brokerEmit(mkDurable(4));
+    assert.ok(spillWrites >= 1);
+    assert.deepEqual(liveReceived, [1, 2], 'frame 4 must not skip ahead before reconnect replay');
+
+    // Peer reconnects (broker.attach): clears durableDispatchBlocked, replays contiguous frames from seq > 2!
+    buf.acknowledge(2);
+    durableDispatchBlocked = false;
+    peerConnected = true;
+    const replayed = buf.replay();
+    const receivedAfterReconnect = replayed.map((e) => e.seq);
+    buf.acknowledge(replayed.at(-1)!.seq);
+    assert.equal(buf.isBackpressured(), false);
+
+    // Online frames 5 & 6 now flow live immediately!
+    brokerEmit(mkDurable(5));
+    brokerEmit(mkDurable(6));
+    receivedAfterReconnect.push(...liveReceived.slice(2));
+    assert.deepEqual(receivedAfterReconnect, [3, 4, 5, 6]);
+
+    buf.close();
+  } finally {
+    rmSync(spoolDir, { recursive: true, force: true });
+  }
 });

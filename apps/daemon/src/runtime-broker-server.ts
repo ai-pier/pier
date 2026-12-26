@@ -302,6 +302,17 @@ async function startBroker({
     } catch {
       if (durable) durableDispatchBlocked = true;
       log('event_buffer_spill_failed');
+      // Proactively recycle a healthy peer so BrokerReconnect triggers a controlled
+      // re-attach that replays the contiguous buffered frames and clears the block.
+      if (durable && client && !client.isClosed && !client.socket.destroyed) {
+        client.disconnect(
+          new PierError(
+            'runtime_unavailable',
+            '事件缓冲落盘失败，触发受控重连以恢复连续重放。',
+            503,
+          ),
+        );
+      }
       return;
     }
     if (durableDispatchBlocked) return;
