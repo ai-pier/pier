@@ -54,6 +54,7 @@ import type { UsageObservabilityChannelAggregateRow } from './observability-mode
 import { commitPgFileScan } from './file-commit-postgres.ts';
 import {
   allocatePgReconcileGeneration,
+  beginPgDeviceEpochReconcile,
   commitPgDeviceEpochReconcile,
   upsertPgDeviceSyncState,
 } from './reconcile-store.ts';
@@ -62,11 +63,13 @@ import type {
   ScanWatermark,
   StoredDeviceSyncState,
   UsageDeltaQueryResult,
+  UsageEpochReconcileCommitResult,
   UsageFileCommitInput,
   UsageFileCommitResult,
   UsageNodeStatusSnapshot,
   UsagePruneResult,
   UsageStoreLike,
+  UsageUpsertCallsOptions,
 } from './store-types.ts';
 
 export class PostgresUsageStore implements UsageStoreLike {
@@ -258,11 +261,19 @@ export class PostgresUsageStore implements UsageStoreLike {
     return allocatePgReconcileGeneration(this.db, this.tables);
   }
 
+  beginDeviceEpochReconcile(
+    deviceId: string,
+    reconcileGeneration: number,
+    state: StoredDeviceSyncState,
+  ): Promise<boolean> {
+    return beginPgDeviceEpochReconcile(this.db, this.tables, deviceId, reconcileGeneration, state);
+  }
+
   commitDeviceEpochReconcile(
     deviceId: string,
     reconcileGeneration: number,
     nextState: StoredDeviceSyncState,
-  ): Promise<number> {
+  ): Promise<UsageEpochReconcileCommitResult> {
     return commitPgDeviceEpochReconcile(
       this.db,
       this.tables,
@@ -429,7 +440,7 @@ export class PostgresUsageStore implements UsageStoreLike {
 
   upsertCalls(
     records: readonly UsageCallRecord[],
-    opts?: { syncGeneration?: number },
+    opts?: UsageUpsertCallsOptions,
   ): Promise<number> {
     return upsertPgCalls(this.db, this.tables, records, opts);
   }

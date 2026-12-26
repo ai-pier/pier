@@ -34,6 +34,8 @@ export interface ParsedFileResult {
   nextWatermark: Omit<ScanWatermark, 'filePath' | 'runtime' | 'rootDir' | 'updatedAt'>;
   truncated: boolean;
   purgeSourceKind?: string;
+  /** Number of non-trailing malformed/corrupt JSONL lines encountered during parsing. */
+  parseErrors?: number;
 }
 
 function inferClaudeIdsFromPath(filePath: string): {
@@ -80,6 +82,7 @@ export async function parseClaudeFileIncremental(
   };
   const isSubagentPath = ctx.filePath.split(sep).includes('subagents');
   const byCallKey = new Map<string, UsageCallRecord>();
+  let jsonParseErrors = 0;
 
   const streamRes = await streamLinesIncremental(ctx.filePath, ctx.watermark?.inode, {
     startOffset: ctx.watermark?.byteOffset ?? 0,
@@ -95,9 +98,13 @@ export async function parseClaudeFileIncremental(
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        jsonParseErrors++;
         return;
       }
-      if (!obj || typeof obj !== 'object') return;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        jsonParseErrors++;
+        return;
+      }
 
       if (typeof obj.cwd === 'string' && obj.cwd.trim()) {
         state.cwd = obj.cwd.trim();
@@ -235,6 +242,7 @@ export async function parseClaudeFileIncremental(
     // State was built from startOffset=0 inside streamLinesIncremental; keep fresh state.
   }
 
+  const parseErrors = streamRes.malformedLines + jsonParseErrors;
   return {
     calls: [...byCallKey.values()],
     nextWatermark: {
@@ -245,5 +253,6 @@ export async function parseClaudeFileIncremental(
       parserStateJson: JSON.stringify(state),
     },
     truncated: streamRes.truncated,
+    ...(parseErrors > 0 && { parseErrors }),
   };
 }

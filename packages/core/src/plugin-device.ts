@@ -21,6 +21,8 @@ export interface PierDevicePluginDescriptor {
 export interface PierDeviceCapabilities {
   chunkedRpc?: boolean;
   pluginCall?: boolean;
+  /** Node accepts an optional `timeoutMs` deadline budget in quota RPC params. */
+  quotaRequestTimeout?: boolean;
   deviceStream?: boolean;
   historyWindows?: boolean;
   lazyToolBodies?: boolean;

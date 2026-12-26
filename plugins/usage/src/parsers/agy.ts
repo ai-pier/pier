@@ -193,6 +193,7 @@ export async function parseAgyFileIncremental(ctx: AgyParseContext): Promise<Par
       : `${ctx.runtime}:${parentConvId}`
     : null;
   const projectKey = ctx.projectResolver.resolve(ctx.meta?.cwd);
+  let jsonParseErrors = 0;
 
   const streamRes = await streamLinesIncremental(ctx.filePath, ctx.watermark?.inode, {
     startOffset: ctx.watermark?.byteOffset ?? 0,
@@ -206,9 +207,13 @@ export async function parseAgyFileIncremental(ctx: AgyParseContext): Promise<Par
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        jsonParseErrors++;
         return;
       }
-      if (!obj || typeof obj !== 'object') return;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        jsonParseErrors++;
+        return;
+      }
 
       const status = typeof obj.status === 'string' ? obj.status.trim().toUpperCase() : '';
       if (NON_TERMINAL_STATUSES.has(status)) {
@@ -282,6 +287,7 @@ export async function parseAgyFileIncremental(ctx: AgyParseContext): Promise<Par
     },
   });
 
+  const parseErrors = streamRes.malformedLines + jsonParseErrors;
   return {
     calls,
     nextWatermark: {
@@ -292,5 +298,6 @@ export async function parseAgyFileIncremental(ctx: AgyParseContext): Promise<Par
       parserStateJson: JSON.stringify(state),
     },
     truncated: streamRes.truncated,
+    ...(parseErrors > 0 && { parseErrors }),
   };
 }

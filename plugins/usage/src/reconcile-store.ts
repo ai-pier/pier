@@ -9,7 +9,7 @@ import {
   type NumericLike,
 } from './store-helpers.ts';
 import type { UsagePostgresTables } from './store-postgres-schema.ts';
-import type { StoredDeviceSyncState } from './store-types.ts';
+import type { StoredDeviceSyncState, UsageEpochReconcileCommitResult } from './store-types.ts';
 
 type SqliteCallRollupRow = {
   call_key: string;
@@ -233,9 +233,69 @@ export async function upsertPgDeviceSyncState(
 }
 
 /**
+ * Atomically claim an active reconcile generation in SQLite (`BEGIN IMMEDIATE`).
+ * Rejects stale generations if a strictly newer `reconcile_generation` has already been claimed.
+ */
+export function beginSqliteDeviceEpochReconcile(
+  db: DatabaseSync,
+  deviceId: string,
+  reconcileGeneration: number,
+  state: StoredDeviceSyncState,
+): boolean {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db
+      .prepare('SELECT reconcile_generation FROM device_sync_state WHERE device_id = ?')
+      .get(deviceId) as { reconcile_generation?: number } | undefined;
+    const activeGen = parseIntNum(row?.reconcile_generation);
+    if (activeGen > reconcileGeneration) {
+      db.exec('ROLLBACK');
+      return false;
+    }
+    upsertSqliteDeviceSyncState(db, {
+      ...state,
+      reconcileGeneration,
+    });
+    db.exec('COMMIT');
+    return true;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+/**
+ * Atomically claim an active reconcile generation in PostgreSQL (`FOR UPDATE`).
+ */
+export async function beginPgDeviceEpochReconcile(
+  db: PluginPostgresDatabaseContext,
+  tables: UsagePostgresTables,
+  deviceId: string,
+  reconcileGeneration: number,
+  state: StoredDeviceSyncState,
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const res = await tx.query<{ reconcile_generation: NumericLike }>(
+      `SELECT reconcile_generation FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+      [deviceId],
+    );
+    const activeGen = parseIntNum(res.rows[0]?.reconcile_generation);
+    if (activeGen > reconcileGeneration) {
+      return false;
+    }
+    await upsertPgDeviceSyncState(tx, tables, {
+      ...state,
+      reconcileGeneration,
+    });
+    return true;
+  });
+}
+
+/**
  * Atomically prune all calls for `deviceId` whose `sync_generation` does not match
  * `reconcileGeneration`, reverse their rollup contributions, and publish `nextState`
  * (switching `node_epoch` and clearing pending reconcile metadata) in one SQLite transaction.
+ * Refuses to prune or publish if a newer generation has superseded `reconcileGeneration`.
  */
 export function commitSqliteDeviceEpochReconcile(
   db: DatabaseSync,
@@ -243,9 +303,18 @@ export function commitSqliteDeviceEpochReconcile(
   deviceId: string,
   reconcileGeneration: number,
   nextState: StoredDeviceSyncState,
-): number {
+): UsageEpochReconcileCommitResult {
   db.exec('BEGIN IMMEDIATE');
   try {
+    const stateRow = db
+      .prepare('SELECT reconcile_generation FROM device_sync_state WHERE device_id = ?')
+      .get(deviceId) as { reconcile_generation?: number } | undefined;
+    const activeGen = parseIntNum(stateRow?.reconcile_generation);
+    if (activeGen > 0 && activeGen !== reconcileGeneration) {
+      db.exec('ROLLBACK');
+      return { removed: 0, committed: false };
+    }
+
     const staleRows = db
       .prepare(
         `SELECT call_key, ts_ms, runtime, channel_id, channel_kind, canonical_model, device_id,
@@ -305,7 +374,7 @@ export function commitSqliteDeviceEpochReconcile(
     });
 
     db.exec('COMMIT');
-    return staleRows.length;
+    return { removed: staleRows.length, committed: true };
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
@@ -373,8 +442,10 @@ async function subtractPgRollup(
 }
 
 /**
- * PostgreSQL-symmetric atomic epoch reconcile commit: prunes stale calls from prior generations,
- * reverses their rollups, and publishes the synced device state in a single transaction.
+ * PostgreSQL-symmetric atomic epoch reconcile commit:
+ * - Verifies `reconcile_generation` under `FOR UPDATE` so a superseded generation can never prune
+ *   or publish over a newer generation.
+ * - Uses atomic `DELETE ... RETURNING` and reverses rollups strictly from the rows actually deleted.
  */
 export async function commitPgDeviceEpochReconcile(
   db: PluginPostgresDatabaseContext,
@@ -382,21 +453,30 @@ export async function commitPgDeviceEpochReconcile(
   deviceId: string,
   reconcileGeneration: number,
   nextState: StoredDeviceSyncState,
-): Promise<number> {
+): Promise<UsageEpochReconcileCommitResult> {
   return db.transaction(async (tx) => {
-    const res = await tx.query<PgCallRollupRow>(
-      `SELECT call_key, ts_ms, runtime, channel_id, channel_kind, canonical_model, device_id,
-              project_key, parent_session_id, accuracy, input_tokens, output_tokens,
-              cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
-              reasoning_tokens, total_tokens
-       FROM ${tables.calls} WHERE device_id = $1 AND sync_generation <> $2`,
+    const stateRes = await tx.query<{ reconcile_generation: NumericLike }>(
+      `SELECT reconcile_generation FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+      [deviceId],
+    );
+    const activeGen = parseIntNum(stateRes.rows[0]?.reconcile_generation);
+    if (activeGen > 0 && activeGen !== reconcileGeneration) {
+      return { removed: 0, committed: false };
+    }
+
+    const deleted = await tx.query<PgCallRollupRow>(
+      `DELETE FROM ${tables.calls}
+       WHERE device_id = $1 AND sync_generation <> $2
+       RETURNING call_key, ts_ms, runtime, channel_id, channel_kind, canonical_model, device_id,
+                 project_key, parent_session_id, accuracy, input_tokens, output_tokens,
+                 cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                 reasoning_tokens, total_tokens`,
       [deviceId, reconcileGeneration],
     );
-    for (const row of res.rows) {
+    for (const row of deleted.rows) {
       await subtractPgRollup(tx, tables, row);
-      await tx.query(`DELETE FROM ${tables.calls} WHERE call_key = $1`, [row.call_key]);
     }
-    if (res.rows.length > 0) {
+    if (deleted.rows.length > 0) {
       await tx.query(`DELETE FROM ${tables.rollups} WHERE call_count <= 0 AND total_tokens <= 0`);
     }
     await upsertPgDeviceSyncState(tx, tables, {
@@ -405,6 +485,6 @@ export async function commitPgDeviceEpochReconcile(
       pendingCursor: 0,
       reconcileGeneration: 0,
     });
-    return res.rows.length;
+    return { removed: deleted.rows.length, committed: true };
   });
 }

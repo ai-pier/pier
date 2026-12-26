@@ -63,6 +63,7 @@ export function createPluginDeviceBindings({
           capabilities: {
             chunkedRpc: true,
             pluginCall: true,
+            quotaRequestTimeout: true,
             deviceStream: true,
             historyWindows: true,
             lazyToolBodies: true,

@@ -11,7 +11,7 @@ import {
   type NumericLike,
 } from './store-helpers.ts';
 import type { ExistingCallPgRow, UsagePostgresTables } from './store-postgres-schema.ts';
-import type { UsagePruneResult } from './store-types.ts';
+import type { UsagePruneResult, UsageUpsertCallsOptions } from './store-types.ts';
 
 type RollupDims = {
   runtime: string;
@@ -239,11 +239,23 @@ export async function upsertPgCalls(
   db: PluginPostgresDatabaseContext,
   tables: UsagePostgresTables,
   records: readonly UsageCallRecord[],
-  opts?: { syncGeneration?: number },
+  opts?: UsageUpsertCallsOptions,
 ): Promise<number> {
   if (records.length === 0) return 0;
   const syncGen = opts?.syncGeneration;
+  const exactReplace = opts?.exactReplace === true;
+  const fenceDeviceId = opts?.deviceIdForGenFence;
   return db.transaction(async (tx) => {
+    if (fenceDeviceId && syncGen !== undefined && syncGen > 0) {
+      const genRes = await tx.query<{ reconcile_generation: NumericLike }>(
+        `SELECT reconcile_generation FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+        [fenceDeviceId],
+      );
+      if (parseIntNum(genRes.rows[0]?.reconcile_generation) > syncGen) {
+        return 0;
+      }
+    }
+
     await tx.query(
       `INSERT INTO ${tables.meta} (key, value) VALUES ('next_sync_seq', '0')
        ON CONFLICT (key) DO NOTHING`,
@@ -253,6 +265,7 @@ export async function upsertPgCalls(
     );
     let nextSeq = Math.max(0, parseIntNum(seqRes.rows[0]?.value));
     let changed = 0;
+    let reversedAny = false;
 
     for (const rec of records) {
       const input = nonNegativeInt(rec.inputTokens);
@@ -352,6 +365,109 @@ export async function upsertPgCalls(
       const exReasoning = parseNullableInt(existing.reasoning_tokens);
       const exTotal = parseIntNum(existing.total_tokens);
       const exTs = parseIntNum(existing.ts_ms);
+
+      if (exactReplace) {
+        const sameAuthoritative =
+          exTs === rec.tsMs &&
+          existing.runtime === rec.runtime &&
+          existing.channel_id === rec.channelId &&
+          existing.channel_kind === rec.channelKind &&
+          existing.wire_api === (rec.wireApi ?? null) &&
+          existing.endpoint_host === (rec.endpointHost ?? null) &&
+          existing.raw_model === rec.rawModel &&
+          existing.canonical_model === rec.canonicalModel &&
+          existing.device_id === rec.deviceId &&
+          existing.session_id === rec.sessionId &&
+          existing.parent_session_id === parentSessionId &&
+          existing.project_key === rec.projectKey &&
+          exInput === input &&
+          exOutput === output &&
+          exCacheRead === cacheRead &&
+          exCacheWrite === cacheWrite &&
+          exCw1h === cacheWrite1h &&
+          exReasoning === reasoning &&
+          exTotal === total &&
+          existing.accuracy === rec.accuracy &&
+          existing.source_kind === rec.sourceKind;
+        if (sameAuthoritative) {
+          if (syncGen !== undefined && parseIntNum(existing.sync_generation) !== syncGen) {
+            await tx.query(`UPDATE ${tables.calls} SET sync_generation = $1 WHERE call_key = $2`, [
+              syncGen,
+              rec.callKey,
+            ]);
+          }
+          continue;
+        }
+        nextSeq += 1;
+        reversedAny = true;
+        await subtractRowFromRollups(tx, tables, existing);
+        await tx.query(
+          `UPDATE ${tables.calls} SET
+            ts_ms = $1, runtime = $2, channel_id = $3, channel_kind = $4, wire_api = $5,
+            endpoint_host = $6, raw_model = $7, canonical_model = $8, device_id = $9,
+            session_id = $10, parent_session_id = $11, project_key = $12, input_tokens = $13,
+            output_tokens = $14, cache_read_tokens = $15, cache_write_tokens = $16,
+            cache_write_1h_tokens = $17, reasoning_tokens = $18, total_tokens = $19,
+            accuracy = $20, source_kind = $21, sync_seq = $22,
+            sync_generation = COALESCE($23, sync_generation)
+          WHERE call_key = $24`,
+          [
+            rec.tsMs,
+            rec.runtime,
+            rec.channelId,
+            rec.channelKind,
+            rec.wireApi ?? null,
+            rec.endpointHost ?? null,
+            rec.rawModel,
+            rec.canonicalModel,
+            rec.deviceId,
+            rec.sessionId,
+            parentSessionId,
+            rec.projectKey,
+            input,
+            output,
+            cacheRead,
+            cacheWrite,
+            cacheWrite1h,
+            reasoning,
+            total,
+            rec.accuracy,
+            rec.sourceKind,
+            nextSeq,
+            syncGen ?? null,
+            rec.callKey,
+          ],
+        );
+        await applyCallToRollups(
+          tx,
+          tables,
+          rec.tsMs,
+          {
+            runtime: rec.runtime,
+            channelId: rec.channelId,
+            channelKind: rec.channelKind,
+            canonicalModel: rec.canonicalModel,
+            deviceId: rec.deviceId,
+            projectKey: rec.projectKey,
+            isSubagent: parentSessionId ? 1 : 0,
+            accuracy: rec.accuracy,
+          },
+          {
+            callCount: 1,
+            inputTokens: input,
+            outputTokens: output,
+            cacheReadTokens: cacheRead,
+            cacheWriteTokens: cacheWrite,
+            cacheWrite1hTokens: cacheWrite1h ?? 0,
+            reasoningTokens: reasoning ?? 0,
+            reasoningKnownCalls: reasoning !== null ? 1 : 0,
+            cacheWrite1hKnownCalls: cacheWrite1h !== null ? 1 : 0,
+            totalTokens: total,
+          },
+        );
+        changed++;
+        continue;
+      }
 
       const nextInput = Math.max(exInput, input);
       const nextOutput = Math.max(exOutput, output);
@@ -497,6 +613,9 @@ export async function upsertPgCalls(
       changed++;
     }
 
+    if (reversedAny) {
+      await tx.query(`DELETE FROM ${tables.rollups} WHERE call_count <= 0 AND total_tokens <= 0`);
+    }
     if (changed > 0) {
       await tx.query(`UPDATE ${tables.meta} SET value = $1 WHERE key = 'next_sync_seq'`, [
         String(nextSeq),

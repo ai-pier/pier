@@ -74,6 +74,19 @@ export interface UsageFileCommitResult {
   callsDeleted: number;
 }
 
+export interface UsageUpsertCallsOptions {
+  syncGeneration?: number;
+  /** In epoch reconcile mode, overwrite existing call metrics/dims with authoritative node values instead of field-wise MAX. */
+  exactReplace?: boolean;
+  /** Device ID whose active `reconcile_generation` must match `syncGeneration` to guard against stale concurrent writers. */
+  deviceIdForGenFence?: string;
+}
+
+export interface UsageEpochReconcileCommitResult {
+  removed: number;
+  committed: boolean;
+}
+
 export interface QueryScopeOptions {
   /** Undefined for admin (unrestricted); array of permitted Pier session IDs for `role: 'user'`. */
   visibleSessionIds?: readonly string[];
@@ -138,16 +151,21 @@ export interface UsageStoreLike {
   deleteCallsBySourceFile(sourceFile: string, sourceKind?: string): MaybePromise<number>;
   commitFileScan?(input: UsageFileCommitInput): MaybePromise<UsageFileCommitResult>;
   allocateReconcileGeneration?(): MaybePromise<number>;
+  beginDeviceEpochReconcile?(
+    deviceId: string,
+    reconcileGeneration: number,
+    state: StoredDeviceSyncState,
+  ): MaybePromise<boolean>;
   commitDeviceEpochReconcile?(
     deviceId: string,
     reconcileGeneration: number,
     nextState: StoredDeviceSyncState,
-  ): MaybePromise<number>;
+  ): MaybePromise<UsageEpochReconcileCommitResult>;
   pruneDeviceCallsExcept(deviceId: string, keepCallKeys: ReadonlySet<string>): MaybePromise<number>;
   deleteCallsByDevice(deviceId: string): MaybePromise<number>;
   upsertCalls(
     records: readonly UsageCallRecord[],
-    opts?: { syncGeneration?: number },
+    opts?: UsageUpsertCallsOptions,
   ): MaybePromise<number>;
   pruneRetention(
     nowMs?: number,

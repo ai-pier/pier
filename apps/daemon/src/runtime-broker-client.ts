@@ -66,6 +66,7 @@ export class RuntimeBrokerClient {
   private readonly hints = new Map<string, NativeChange[]>();
   private readonly releases = new Map<string, NonNullable<ResolvedProvider['release']>>();
   private epoch = '';
+  private brokerSupportsCancel = false;
   private cursor = 0;
   private profiles = '';
   private attached = false;
@@ -288,9 +289,15 @@ export class RuntimeBrokerClient {
     message: BrokerRequest | BrokerHostRequest,
     allowReconnect = true,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<T> {
     await this.waitForReady(allowReconnect);
-    return this.peer.request<T>(message, timeoutMs ? { timeoutMs } : undefined);
+    return this.peer.request<T>(
+      message,
+      timeoutMs || signal
+        ? { ...(timeoutMs && { timeoutMs }), ...(signal && { signal }) }
+        : undefined,
+    );
   }
 
   isOperationActive(requestId: string) {
@@ -418,6 +425,7 @@ export class RuntimeBrokerClient {
   ): Promise<void> {
     const { journal, events } = this.options;
     this.epoch = snapshot.epoch;
+    this.brokerSupportsCancel = snapshot.capabilities?.cancelCall === true;
     journal.setActiveOperationProbe?.((id) => this.isOperationActive(id));
     for (const mutation of snapshot.bindingMutations) await journal.applyRuntimeBinding(mutation);
     for (const operation of snapshot.activeOperations) await this.reconcile(operation);
@@ -543,36 +551,38 @@ export class RuntimeBrokerClient {
     if (signal?.aborted) {
       throw signal.reason ?? new PierError('aborted', '运行时调用已取消。', 499);
     }
+    const useRemoteCancel = Boolean(signal && cancelId && this.brokerSupportsCancel);
+    const wireCall = useRemoteCancel ? call : { ...call, cancelId: undefined };
     if (operationId && context) {
       this.active.add(operationId);
       this.local.add(operationId);
       context.onSettled = (persisted = true) => this.acknowledge(operationId, persisted);
     }
     try {
-      if (!signal || !cancelId) {
-        return await this.request<BrokerCallResult>({ method: 'broker.call', call }, false);
+      if (!signal) {
+        return await this.request<BrokerCallResult>(
+          { method: 'broker.call', call: wireCall },
+          false,
+        );
       }
-      const rpcPromise = this.request<BrokerCallResult>({ method: 'broker.call', call }, false);
-      let onAbort: (() => void) | undefined;
-      const abortPromise = new Promise<never>((_, reject) => {
-        onAbort = () => {
-          if (!this.peer.isClosed) {
-            this.peer.send({ method: 'broker.cancel', cancelId });
-          }
-          reject(signal.reason ?? new PierError('aborted', '运行时调用已取消。', 499));
-        };
-        if (signal.aborted) {
-          onAbort();
-        } else {
-          signal.addEventListener('abort', onAbort, { once: true });
+      const onAbort = () => {
+        // B5: Only transmit `broker.cancel` when the attached broker negotiated `cancelCall`.
+        if (useRemoteCancel && cancelId && !this.peer.isClosed) {
+          this.peer.send({ method: 'broker.cancel', cancelId });
         }
-      });
-      // Prevent unhandled rejection if rpcPromise settles after abortPromise already rejected.
-      void rpcPromise.catch(() => undefined);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
       try {
-        return await Promise.race([rpcPromise, abortPromise]);
+        // E4: Bind `signal` directly into `BrokerPeer.request` so local pending entries are
+        // cleaned up immediately on cancel and late replies are safely ignored.
+        return await this.request<BrokerCallResult>(
+          { method: 'broker.call', call: wireCall },
+          false,
+          undefined,
+          signal,
+        );
       } finally {
-        if (onAbort) signal.removeEventListener('abort', onAbort);
+        signal.removeEventListener('abort', onAbort);
       }
     } finally {
       if (!this.detaching) await this.inbox;

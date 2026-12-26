@@ -90,6 +90,7 @@ export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise
   let state: CodexParserState = { ...prevState };
   const turCalls: UsageCallRecord[] = [];
   const tcCalls: UsageCallRecord[] = [];
+  let jsonParseErrors = 0;
 
   const streamRes = await streamLinesIncremental(ctx.filePath, ctx.watermark?.inode, {
     startOffset: ctx.watermark?.byteOffset ?? 0,
@@ -103,9 +104,13 @@ export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        jsonParseErrors++;
         return;
       }
-      if (!obj || typeof obj !== 'object') return;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        jsonParseErrors++;
+        return;
+      }
       const type = obj.type;
       const payload =
         obj.payload && typeof obj.payload === 'object'
@@ -289,6 +294,7 @@ export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise
   const upgradedToTur = !previouslyHadTur && state.hasTokenUsageRecord === true;
   const calls = state.hasTokenUsageRecord ? turCalls : tcCalls;
 
+  const parseErrors = streamRes.malformedLines + jsonParseErrors;
   return {
     calls,
     nextWatermark: {
@@ -300,5 +306,6 @@ export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise
     },
     truncated: streamRes.truncated,
     ...(upgradedToTur && { purgeSourceKind: 'codex_token_count' }),
+    ...(parseErrors > 0 && { parseErrors }),
   };
 }

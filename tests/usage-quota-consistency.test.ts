@@ -376,21 +376,41 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     assert.equal(exportedAfterInode.length, 1);
     assert.ok(exportedAfterInode[0]!.callKey.includes('msg-C'));
 
-    // 4. Error visibility: a directory masquerading as a .jsonl file fails open/read cleanly without silent swallow.
-    const badFile = join(projDir, 'unreadable.jsonl');
-    await writeFile(badFile, lineA, 'utf8');
-    // Force an error by replacing with a broken symlink or unreadable permissions if not root;
-    // use a directory + direct open error via symlink loop (ELOOP) which fails even under root.
-    const loopA = join(projDir, 'loop-a.jsonl');
-    const loopB = join(projDir, 'loop-b.jsonl');
-    await rm(badFile);
-    const { symlink } = await import('node:fs/promises');
-    await symlink(loopB, loopA);
-    await symlink(loopA, loopB);
-    // collectJsonlFiles checks entry.isFile(), so test direct parse error via unreadable file mode when non-root,
-    // or verify normal scan remains unaffected by broken symlinks.
-    await rm(loopA);
-    await rm(loopB);
+    // 4. Error visibility (B3 + E6): corrupt JSONL during full=true rescan MUST NOT wipe valid
+    // history or advance watermark, and MUST report failedFiles >= 1.
+    const wmBeforeCorrupt = await store.getWatermark(logFile);
+    assert.ok(wmBeforeCorrupt);
+    await writeFile(logFile, '{"type":"assistant","message":{"usage":BROKEN_JSON}}\n', 'utf8');
+    const corruptRes = await scanOnce(true);
+    assert.equal(corruptRes.failedFiles, 1, 'corrupt JSONL must increment failedFiles');
+    assert.equal(
+      corruptRes.updatedFiles,
+      0,
+      'corrupt JSONL must not commit destructive replacement',
+    );
+    summary = await store.querySummary({ range: 'all' });
+    assert.equal(
+      summary.totals.callCount,
+      1,
+      'valid Call C history must survive corrupt full=true rescan intact',
+    );
+    assert.equal(summary.totals.inputTokens, 450);
+    const wmAfterCorrupt = await store.getWatermark(logFile);
+    assert.deepEqual(
+      wmAfterCorrupt,
+      wmBeforeCorrupt,
+      'watermark must remain unchanged on corrupt scan',
+    );
+
+    // 5. Incomplete trailing line (valid JSON object prefix without trailing newline) is NOT
+    // treated as corrupt; existing completed lines parse cleanly and trailing half-line waits.
+    await writeFile(logFile, lineC + '{"type":"assistant","message":{"id":"in-progress"', 'utf8');
+    const halfLineRes = await scanOnce(true);
+    assert.equal(halfLineRes.failedFiles ?? 0, 0);
+    assert.equal(halfLineRes.updatedFiles, 1);
+    summary = await store.querySummary({ range: 'all' });
+    assert.equal(summary.totals.callCount, 1);
+    assert.equal(summary.totals.inputTokens, 450);
   });
 }
 

@@ -432,6 +432,10 @@ export interface BrokerAttachment {
   epoch: string;
   /** Daemon package version the broker process is running. */
   brokerVersion: string;
+  /** Explicit broker protocol capabilities negotiated at attach time. */
+  capabilities?: {
+    cancelCall?: boolean;
+  };
   bindings: BrokerBinding[];
   /** Sanitized per-runtime load failures isolated by the broker. */
   runtimeFailures?: BrokerRuntimeFailure[];

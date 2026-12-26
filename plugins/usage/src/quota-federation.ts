@@ -26,6 +26,10 @@ import type { QuotaMirrorStore } from './quota-store.ts';
 const TTL_MS = 60_000;
 export const LIST_TIMEOUT_MS = 8_000;
 export const REFRESH_TIMEOUT_MS = 18_000;
+
+function deviceSupportsQuotaTimeout(device: PierPluginDeviceInfo): boolean {
+  return device.capabilities?.quotaRequestTimeout === true;
+}
 function isInitialScope(view: QuotaView): boolean {
   return (
     view.current.kind === 'unavailable' &&
@@ -71,10 +75,18 @@ export class QuotaFederation {
   private readonly host: PierPluginServerHost;
   private readonly store: QuotaMirrorStore;
   private readonly now: () => number;
+  private lastRequestOrderMs = 0;
   constructor(host: PierPluginServerHost, store: QuotaMirrorStore, now: () => number = Date.now) {
     this.host = host;
     this.store = store;
     this.now = now;
+  }
+  /** Monotonic causal timestamp so same-millisecond list/read/refresh RPCs preserve strict order. */
+  private nextRequestOrderMs(): number {
+    const raw = this.now();
+    const next = Math.max(raw, this.lastRequestOrderMs + 1);
+    this.lastRequestOrderMs = next;
+    return next;
   }
   private async allowed(
     request: unknown,
@@ -252,12 +264,14 @@ export class QuotaFederation {
         'ready',
       );
     try {
-      const requestStartedAtMs = this.now();
+      const requestStartedAtMs = this.nextRequestOrderMs();
       const result = await this.rpc(
         request,
         device,
         'usage.quota.list',
-        { version: 1, timeoutMs: LIST_TIMEOUT_MS },
+        deviceSupportsQuotaTimeout(device)
+          ? { version: 1, timeoutMs: LIST_TIMEOUT_MS }
+          : { version: 1 },
         undefined,
         LIST_TIMEOUT_MS,
       );
@@ -311,18 +325,21 @@ export class QuotaFederation {
       view = staleQuotaView(view, 'offline');
     } else if (deviceHasQuotaMethod(device, 'usage.quota.read')) {
       try {
+        const readOrderMs = this.nextRequestOrderMs();
         const { deviceId: _, ...rpcParams } = params;
         const { views } = await this.rpc(
           request,
           device,
           'usage.quota.read',
-          { ...rpcParams, timeoutMs: LIST_TIMEOUT_MS },
+          deviceSupportsQuotaTimeout(device)
+            ? { ...rpcParams, timeoutMs: LIST_TIMEOUT_MS }
+            : rpcParams,
           params,
           LIST_TIMEOUT_MS,
         );
         if (views.length !== 1)
           throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
-        view = { ...views[0]!, fetchedAt: new Date(this.now()).toISOString() };
+        view = { ...views[0]!, fetchedAt: new Date(readOrderMs).toISOString() };
         await this.store.write(view);
         onlineReadSucceeded = true;
       } catch (error) {
@@ -412,13 +429,14 @@ export class QuotaFederation {
               accountGeneration: baseline.target.accountGeneration,
             },
           };
+      const refreshOrderMs = this.nextRequestOrderMs();
       const { views } = await this.rpc(
         request,
         device,
         'usage.quota.refresh',
         {
           ...rpcParams,
-          timeoutMs: REFRESH_TIMEOUT_MS,
+          ...(deviceSupportsQuotaTimeout(device) && { timeoutMs: REFRESH_TIMEOUT_MS }),
           ...fence,
         },
         params,
@@ -426,7 +444,7 @@ export class QuotaFederation {
       );
       if (views.length !== 1)
         throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
-      const view = { ...views[0]!, fetchedAt: new Date(this.now()).toISOString() };
+      const view = { ...views[0]!, fetchedAt: new Date(refreshOrderMs).toISOString() };
       if (!(await this.allowed(request, device, 'read', view.target)))
         throw new PierError('quota_hidden', 'Account quota is hidden', 403);
       if (!(await this.allowed(request, device, 'write', view.target)))
@@ -448,28 +466,41 @@ export class QuotaFederation {
       });
       const baselineObservedAtMs = quotaSnapshotObservedMs(baseline);
       const baselineFetchedAtMs = parseIsoMs(baseline.fetchedAt);
+      let candidateView: QuotaView;
       if (this.store.writeRefreshFailure) {
-        return await this.store.writeRefreshFailure(
+        candidateView = await this.store.writeRefreshFailure(
           baseline,
           code,
           baselineObservedAtMs,
           baselineFetchedAtMs,
         );
+      } else {
+        const existing = (await this.store.readDevice(device.id)).find(
+          (item) => quotaSlotKey(item.target) === quotaSlotKey(baseline.target),
+        );
+        const merged = mergeRefreshFailureView(
+          existing,
+          baseline,
+          code,
+          baselineObservedAtMs,
+          baselineFetchedAtMs,
+        );
+        if (merged.changed) {
+          await this.store.write(merged.view);
+        }
+        candidateView = merged.view;
       }
-      const existing = (await this.store.readDevice(device.id)).find(
-        (item) => quotaSlotKey(item.target) === quotaSlotKey(baseline.target),
-      );
-      const merged = mergeRefreshFailureView(
-        existing,
-        baseline,
-        code,
-        baselineObservedAtMs,
-        baselineFetchedAtMs,
-      );
-      if (merged.changed) {
-        await this.store.write(merged.view);
+      // B1: Never expose a switched target/account to a caller that is not authorized to read it.
+      if (quotaTargetKey(candidateView.target) !== quotaTargetKey(baseline.target)) {
+        const canReadSwitched =
+          (await this.allowed(request, device, 'read', candidateView.target)) ||
+          (isInitialScope(candidateView) &&
+            (await this.canReadSource(request, device.id, candidateView.target.sourceBindingId)));
+        if (!canReadSwitched) {
+          return staleQuotaView(baseline, 'online', code);
+        }
       }
-      return merged.view;
+      return candidateView;
     }
   }
   private async syncSharedMirrorSiblings(

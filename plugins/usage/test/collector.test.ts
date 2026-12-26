@@ -191,6 +191,7 @@ function createSpiedStore(inner: UsageStore): {
       inner.deleteCallsBySourceFile(sourceFile, sourceKind),
     commitFileScan: (commitInput) => inner.commitFileScan(commitInput),
     allocateReconcileGeneration: () => inner.allocateReconcileGeneration(),
+    beginDeviceEpochReconcile: (d, g, s) => inner.beginDeviceEpochReconcile(d, g, s),
     commitDeviceEpochReconcile: (d, g, s) => inner.commitDeviceEpochReconcile(d, g, s),
     pruneDeviceCallsExcept: (deviceId, keepCallKeys) =>
       inner.pruneDeviceCallsExcept(deviceId, keepCallKeys),

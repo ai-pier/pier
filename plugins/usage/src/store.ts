@@ -62,17 +62,21 @@ import type {
   QueryScopeOptions,
   ScanWatermark,
   StoredDeviceSyncState,
+  UsageEpochReconcileCommitResult,
   UsageFileCommitInput,
   UsageFileCommitResult,
   UsageStoreLike,
+  UsageUpsertCallsOptions,
 } from './store-types.ts';
 import { commitSqliteFileScan } from './file-commit-sqlite.ts';
 import {
   allocateSqliteReconcileGeneration,
+  beginSqliteDeviceEpochReconcile,
   commitSqliteDeviceEpochReconcile,
   ensureSqliteReconcileSchema,
   upsertSqliteDeviceSyncState,
 } from './reconcile-store.ts';
+import { upsertSqliteReconcileCalls } from './reconcile-upsert.ts';
 import {
   countDistinctSessions,
   querySessionSkeleton,
@@ -498,20 +502,28 @@ export class UsageStore implements UsageStoreLike {
     return allocateSqliteReconcileGeneration(this.db);
   }
 
+  beginDeviceEpochReconcile(
+    deviceId: string,
+    reconcileGeneration: number,
+    state: StoredDeviceSyncState,
+  ): boolean {
+    return beginSqliteDeviceEpochReconcile(this.db, deviceId, reconcileGeneration, state);
+  }
+
   commitDeviceEpochReconcile(
     deviceId: string,
     reconcileGeneration: number,
     nextState: StoredDeviceSyncState,
-  ): number {
-    const removed = commitSqliteDeviceEpochReconcile(
+  ): UsageEpochReconcileCommitResult {
+    const result = commitSqliteDeviceEpochReconcile(
       this.db,
       this.upsertRollupStmt,
       deviceId,
       reconcileGeneration,
       nextState,
     );
-    this.sessionQueryCache.clear();
-    return removed;
+    if (result.committed) this.sessionQueryCache.clear();
+    return result;
   }
 
   commitFileScan(input: UsageFileCommitInput): UsageFileCommitResult {
@@ -916,8 +928,13 @@ export class UsageStore implements UsageStoreLike {
    * For duplicate `call_key` (e.g. Claude multi-line split writes for the same `message.id`),
    * takes field-wise MAX so tokens are never double-counted and incremental growth is captured accurately.
    */
-  upsertCalls(records: readonly UsageCallRecord[], opts?: { syncGeneration?: number }): number {
+  upsertCalls(records: readonly UsageCallRecord[], opts?: UsageUpsertCallsOptions): number {
     if (records.length === 0) return 0;
+    if (opts?.exactReplace || opts?.deviceIdForGenFence) {
+      const changed = upsertSqliteReconcileCalls(this.db, this.upsertRollupStmt, records, opts);
+      if (changed > 0) this.sessionQueryCache.clear();
+      return changed;
+    }
     const syncGen = opts?.syncGeneration;
     const selectExisting = this.db.prepare('SELECT * FROM usage_calls WHERE call_key = ?');
     const insertCall = this.db.prepare(

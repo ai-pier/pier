@@ -300,6 +300,15 @@ async function processFileIncremental(input: {
   }
   if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
 
+  if ((result.parseErrors ?? 0) > 0) {
+    // Non-trailing corrupt JSONL detected: never enter destructive replace/delete or advance the
+    // watermark past corrupt data; preserve existing history and surface the failure explicitly.
+    input.onError?.(
+      new Error(`Corrupt JSONL record(s) detected (${result.parseErrors}) in ${input.filePath}`),
+    );
+    return { updated: false, callsUpserted: 0, failed: true };
+  }
+
   const watermark: ScanWatermark = {
     filePath: input.filePath,
     runtime: input.root.agent,

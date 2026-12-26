@@ -116,9 +116,14 @@ export class BrokerPeer {
 
   request<T>(
     request: BrokerRequest | BrokerHostRequest,
-    options?: { timeoutMs?: number },
+    options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<T> {
     if (this.closed) return Promise.reject(this.closed);
+    if (options?.signal?.aborted) {
+      return Promise.reject(
+        options.signal.reason ?? new PierError('aborted', '运行时调用已取消。', 499),
+      );
+    }
     if (!this.socket.writable || this.socket.destroyed) {
       this.disconnect();
       return Promise.reject(this.closed);
@@ -131,12 +136,18 @@ export class BrokerPeer {
       return Promise.reject(error);
     }
     const timeoutMs = options?.timeoutMs;
+    const signal = options?.signal;
     return new Promise<T>((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
+      let onAbort: (() => void) | undefined;
       const clear = () => {
         if (timer) {
           clearTimeout(timer);
           timer = undefined;
+        }
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
         }
       };
       this.pending.set(id, {
@@ -149,10 +160,23 @@ export class BrokerPeer {
           reject(error);
         },
       });
+      if (signal) {
+        onAbort = () => {
+          if (!this.pending.delete(id)) return;
+          clear();
+          reject(signal.reason ?? new PierError('aborted', '运行时调用已取消。', 499));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       if (timeoutMs && timeoutMs > 0) {
         timer = setTimeout(() => {
           timer = undefined;
           if (!this.pending.delete(id)) return;
+          clear();
           reject(new PierError('runtime_timeout', '运行时托管请求超时。', 504));
         }, timeoutMs);
         timer.unref();
