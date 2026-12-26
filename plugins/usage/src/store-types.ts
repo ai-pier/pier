@@ -47,6 +47,12 @@ export interface StoredDeviceSyncState {
   pendingCursor?: number;
   /** Monotonic generation tag assigned to calls observed during the active epoch reconciliation. */
   reconcileGeneration?: number;
+  /**
+   * Optional optimistic idle guard for non-reconcile incremental state writes:
+   * when set, the store atomically verifies `reconcile_generation === guardIdleGeneration && pending_epoch IS NULL`
+   * before updating so a slow incremental sync can never clobber a concurrent full reconcile.
+   */
+  guardIdleGeneration?: number;
   lastSyncAt: string | null;
   lastSuccessAt: string | null;
   lastSeenAt: string | null;
@@ -78,8 +84,10 @@ export interface UsageUpsertCallsOptions {
   syncGeneration?: number;
   /** In epoch reconcile mode, overwrite existing call metrics/dims with authoritative node values instead of field-wise MAX. */
   exactReplace?: boolean;
-  /** Device ID whose active `reconcile_generation` must match `syncGeneration` to guard against stale concurrent writers. */
+  /** Device ID whose active `reconcile_generation` must match `syncGeneration` (or idle guard) to block stale concurrent writers. */
   deviceIdForGenFence?: string;
+  /** For non-reconcile incremental upserts: require `reconcile_generation === expectedIdleGeneration && pending_epoch IS NULL`. */
+  expectedIdleGeneration?: number;
 }
 
 export interface UsageEpochReconcileCommitResult {

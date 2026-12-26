@@ -117,7 +117,7 @@ export async function allocatePgReconcileGeneration(
   });
 }
 
-export function upsertSqliteDeviceSyncState(db: DatabaseSync, state: StoredDeviceSyncState): void {
+function runSqliteDeviceSyncUpsert(db: DatabaseSync, state: StoredDeviceSyncState): void {
   db.prepare(
     `INSERT INTO device_sync_state (
       device_id, device_name, role, is_local, owner_id, platform,
@@ -172,7 +172,37 @@ export function upsertSqliteDeviceSyncState(db: DatabaseSync, state: StoredDevic
   );
 }
 
-export async function upsertPgDeviceSyncState(
+export function upsertSqliteDeviceSyncState(db: DatabaseSync, state: StoredDeviceSyncState): void {
+  if (state.guardIdleGeneration === undefined) {
+    runSqliteDeviceSyncUpsert(db, state);
+    return;
+  }
+  const expectedGen = state.guardIdleGeneration;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db
+      .prepare(
+        'SELECT reconcile_generation, pending_epoch FROM device_sync_state WHERE device_id = ?',
+      )
+      .get(state.deviceId) as
+      | { reconcile_generation?: number; pending_epoch?: string | null }
+      | undefined;
+    if (
+      row &&
+      (parseIntNum(row.reconcile_generation) !== expectedGen || Boolean(row.pending_epoch))
+    ) {
+      db.exec('ROLLBACK');
+      return;
+    }
+    runSqliteDeviceSyncUpsert(db, state);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+async function runPgDeviceSyncUpsert(
   executor: PluginSqlExecutor,
   tables: UsagePostgresTables,
   state: StoredDeviceSyncState,
@@ -232,6 +262,35 @@ export async function upsertPgDeviceSyncState(
   );
 }
 
+export async function upsertPgDeviceSyncState(
+  db: PluginPostgresDatabaseContext,
+  tables: UsagePostgresTables,
+  state: StoredDeviceSyncState,
+): Promise<void> {
+  if (state.guardIdleGeneration === undefined) {
+    await runPgDeviceSyncUpsert(db, tables, state);
+    return;
+  }
+  const expectedGen = state.guardIdleGeneration;
+  await db.transaction(async (tx) => {
+    const res = await tx.query<{
+      reconcile_generation: NumericLike;
+      pending_epoch: string | null;
+    }>(
+      `SELECT reconcile_generation, pending_epoch FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+      [state.deviceId],
+    );
+    const row = res.rows[0];
+    if (
+      row &&
+      (parseIntNum(row.reconcile_generation) !== expectedGen || Boolean(row.pending_epoch))
+    ) {
+      return;
+    }
+    await runPgDeviceSyncUpsert(tx, tables, state);
+  });
+}
+
 /**
  * Atomically claim or update an active reconcile generation in SQLite (`BEGIN IMMEDIATE`).
  * `reconcile_generation` is a monotonic per-device high-water mark that is NEVER reset to 0:
@@ -263,7 +322,7 @@ export function beginSqliteDeviceEpochReconcile(
       db.exec('ROLLBACK');
       return false;
     }
-    upsertSqliteDeviceSyncState(db, {
+    runSqliteDeviceSyncUpsert(db, {
       ...state,
       pendingEpoch: state.pendingEpoch ?? '__pending__',
       reconcileGeneration,
@@ -302,7 +361,7 @@ export async function beginPgDeviceEpochReconcile(
     if (reconcileGeneration === persistedGen && persistedGen > 0 && !hasPending) {
       return false;
     }
-    await upsertPgDeviceSyncState(tx, tables, {
+    await runPgDeviceSyncUpsert(tx, tables, {
       ...state,
       pendingEpoch: state.pendingEpoch ?? '__pending__',
       reconcileGeneration,
@@ -391,7 +450,7 @@ export function commitSqliteDeviceEpochReconcile(
       db.exec('DELETE FROM usage_rollups WHERE call_count <= 0 AND total_tokens <= 0');
     }
 
-    upsertSqliteDeviceSyncState(db, {
+    runSqliteDeviceSyncUpsert(db, {
       ...nextState,
       pendingEpoch: null,
       pendingCursor: 0,
@@ -507,7 +566,7 @@ export async function commitPgDeviceEpochReconcile(
     if (deleted.rows.length > 0) {
       await tx.query(`DELETE FROM ${tables.rollups} WHERE call_count <= 0 AND total_tokens <= 0`);
     }
-    await upsertPgDeviceSyncState(tx, tables, {
+    await runPgDeviceSyncUpsert(tx, tables, {
       ...nextState,
       pendingEpoch: null,
       pendingCursor: 0,

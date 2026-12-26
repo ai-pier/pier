@@ -1598,3 +1598,351 @@ test('R2-E5: hanging sibling quotaScope() in shared pool aborts promptly under s
   );
   assert.ok(performance.now() - startedRefresh < 1_500);
 });
+
+// ============================================================================
+// R3 Adversarial Counterexamples (SQLite + PostgreSQL PGlite)
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`R3-B2 [${backend}]: slow incremental sync cannot clobber concurrent full reconcile pending_epoch`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-r3-b2-${backend}-`));
+    const pg = backend === 'postgres' ? new PGlite() : undefined;
+    const store: UsageStoreLike =
+      backend === 'sqlite'
+        ? new UsageStore(dir)
+        : new PostgresUsageStore(makeDirectPluginDb(pg!, 'usage_r3_b2'));
+    if (store instanceof PostgresUsageStore) await store.init();
+    t.after(async () => {
+      await store.close();
+      await pg?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const device: PierPluginDeviceInfo = {
+      id: 'remote-r3-b2',
+      name: 'Remote R3 B2',
+      role: 'node',
+      local: false,
+      online: true,
+      capabilities: { pluginCall: true },
+      plugins: [{ id: 'usage', version: '1.0.0', methods: ['usage.delta'] }],
+    };
+
+    // 1. Seed epoch-1 with 200 inputTokens.
+    const seedHost = {
+      listDevices: async () => [device],
+      callDevicePlugin: async (): Promise<UsageNodeDeltaResponse> => ({
+        protocolVersion: 1,
+        deviceId: device.id,
+        deviceName: device.name,
+        epoch: 'epoch-1',
+        calls: [makeDeltaCall(1, 'call-1', 200)],
+        nextCursor: 1,
+        latestCursor: 1,
+        hasMore: false,
+        coverage: {
+          runtimesScanned: ['claude'],
+          filesTracked: 1,
+          lastScanAt: new Date().toISOString(),
+        },
+      }),
+      log() {},
+    } as unknown as PierPluginServerHost;
+    const seedSync = new UsageFederationSync(seedHost, store, {
+      disableStartupScan: true,
+      remoteSyncIntervalMs: 0,
+    });
+    assert.equal((await seedSync.syncSingleDevice(device)).status, 'synced');
+    await seedSync.close();
+    assert.equal((await store.querySummary({ range: 'all' })).totals.inputTokens, 200);
+
+    // 2. Instance A starts a regular incremental sync and blocks on RPC.
+    let incStarted!: () => void;
+    const incStartedPromise = new Promise<void>((r) => {
+      incStarted = r;
+    });
+    let releaseInc!: () => void;
+    const incGate = new Promise<void>((r) => {
+      releaseInc = r;
+    });
+    const hostA = {
+      listDevices: async () => [device],
+      callDevicePlugin: async (): Promise<UsageNodeDeltaResponse> => {
+        incStarted();
+        await incGate;
+        return {
+          protocolVersion: 1,
+          deviceId: device.id,
+          deviceName: device.name,
+          epoch: 'epoch-1',
+          calls: [],
+          nextCursor: 1,
+          latestCursor: 1,
+          hasMore: false,
+          coverage: {
+            runtimesScanned: ['claude'],
+            filesTracked: 1,
+            lastScanAt: new Date().toISOString(),
+          },
+        };
+      },
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    // 3. Instance B starts full=true reconcile (claims G1 with pending_epoch='__pending__') and blocks on RPC.
+    let fullStarted!: () => void;
+    const fullStartedPromise = new Promise<void>((r) => {
+      fullStarted = r;
+    });
+    let releaseFull!: () => void;
+    const fullGate = new Promise<void>((r) => {
+      releaseFull = r;
+    });
+    const hostB = {
+      listDevices: async () => [device],
+      callDevicePlugin: async (): Promise<UsageNodeDeltaResponse> => {
+        fullStarted();
+        await fullGate;
+        return {
+          protocolVersion: 1,
+          deviceId: device.id,
+          deviceName: device.name,
+          epoch: 'epoch-2',
+          calls: [makeDeltaCall(1, 'call-1', 40)],
+          nextCursor: 1,
+          latestCursor: 1,
+          hasMore: false,
+          coverage: {
+            runtimesScanned: ['claude'],
+            filesTracked: 1,
+            lastScanAt: new Date().toISOString(),
+          },
+        };
+      },
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    const syncA = new UsageFederationSync(hostA, store, {
+      disableStartupScan: true,
+      remoteSyncIntervalMs: 0,
+    });
+    const syncB = new UsageFederationSync(hostB, store, {
+      disableStartupScan: true,
+      remoteSyncIntervalMs: 0,
+    });
+    t.after(async () => {
+      await syncA.close();
+      await syncB.close();
+    });
+
+    const incPromise = syncA.syncSingleDevice(device, { full: false });
+    await incStartedPromise;
+
+    const fullPromise = syncB.syncSingleDevice(device, { full: true });
+    await fullStartedPromise;
+
+    // Release A (stale empty epoch-1 incremental) BEFORE B finishes.
+    releaseInc();
+    const incRes = await incPromise;
+    assert.equal(
+      incRes.status,
+      'syncing',
+      'incremental sync must detect concurrent full reconcile and never report synced',
+    );
+    const midState = await store.getDeviceSyncState(device.id);
+    assert.ok(
+      midState?.pendingEpoch,
+      'stale incremental commit must NOT clear concurrent full reconcile pending_epoch',
+    );
+
+    // Now release B (authoritative epoch-2 = 40 tokens).
+    releaseFull();
+    const fullRes = await fullPromise;
+    assert.equal(fullRes.status, 'synced');
+
+    const finalState = await store.getDeviceSyncState(device.id);
+    assert.equal(finalState?.nodeEpoch, 'epoch-2');
+    assert.equal(finalState?.status, 'synced');
+    assert.equal(finalState?.pendingEpoch, null);
+
+    const summary = await store.querySummary({ range: 'all' });
+    assert.equal(summary.totals.callCount, 1);
+    assert.equal(summary.totals.inputTokens, 40);
+  });
+
+  test(`R3-list-auth [${backend}]: list() and read() never leak unauthorized scope-unverified account B identifiers via source-level auth`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-r3-list-${backend}-`));
+    const pg = backend === 'postgres' ? new PGlite() : undefined;
+    const store: QuotaMirrorStore =
+      backend === 'sqlite'
+        ? new QuotaStore(dir)
+        : new PostgresQuotaStore(makeDirectPluginDb(pg!, 'public'));
+    if (store instanceof PostgresQuotaStore) await store.init();
+    t.after(async () => {
+      await store.close();
+      await pg?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const t1 = '2026-12-26T10:00:00.000Z';
+    const device: PierPluginDeviceInfo = {
+      id: 'node-r3-list',
+      name: 'Node R3 List',
+      role: 'node',
+      local: false,
+      online: true,
+      ownerId: 'owner-1',
+      capabilities: { pluginCall: true },
+      plugins: [
+        {
+          id: 'usage',
+          version: '1.0.0',
+          methods: ['usage.quota.list', 'usage.quota.read', 'usage.quota.refresh'],
+        },
+      ],
+    };
+    const secretBUnverified = makeQuotaView({
+      deviceId: device.id,
+      scopeId: 'scope-B-secret',
+      generation: 'gen-B-secret',
+      fetchedAt: t1,
+      current: { kind: 'unavailable', reason: 'scope-unverified' },
+      omitLastSnapshot: true,
+    });
+    await store.write(secretBUnverified);
+
+    const host = {
+      captureSubject: () => ({ id: 'user-a', role: 'user' }),
+      getRequestPrincipal: () => ({ id: 'user-a', role: 'user' }),
+      authorizeResource: async (_req: unknown, _action: string, resource: { id: string }) => {
+        if (resource.id.includes('scope-B-secret')) return false;
+        return true;
+      },
+      listDevices: async () => [device],
+      callDevicePlugin: async () => ({
+        version: 1,
+        deviceId: device.id,
+        sources: [SRC_A],
+        views: [secretBUnverified],
+      }),
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    const federation = new QuotaFederation(host, store, () => Date.parse(t1));
+    const listed = await federation.list({});
+    assert.equal(
+      listed.devices[0]!.views.length,
+      0,
+      'list() must hide unauthorized scope-unverified account B even when caller has source-level grant',
+    );
+    await assert.rejects(
+      () =>
+        federation.read(
+          {},
+          {
+            version: 1,
+            deviceId: device.id,
+            sourceBindingId: SRC_A,
+            owner: { kind: 'runtime', agent: 'claude' },
+          },
+        ),
+      (err: unknown) => err instanceof PierError && err.code === 'quota_hidden',
+    );
+  });
+}
+
+test('R3-postLive: refresh postLive quotaScope() respects external caller deadline signal', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r3-postlive-'));
+  const daemonStore = new DaemonQuotaStore(dir);
+  t.after(async () => {
+    daemonStore.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const timers: NodeJS.Timeout[] = [];
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer);
+  });
+
+  let scopeCalls = 0;
+  let readQuotaCompleted = false;
+  const service = new PierService(
+    [
+      {
+        source: dir,
+        label: 'PostLive Hang',
+        identityNamespace: 'claude',
+        adapter: {
+          agent: 'claude',
+          quotaCapabilities: { passive: false, active: 'supported' },
+          async list() {
+            return [];
+          },
+          async lookup(id) {
+            return { nativeId: id, cwd: dir, title: id, updatedAt: new Date().toISOString() };
+          },
+          async read(id) {
+            return {
+              session: { nativeId: id, cwd: dir, title: id, updatedAt: new Date().toISOString() },
+              access: { mode: 'reply' },
+              messages: [],
+            };
+          },
+          async send(id) {
+            return { nativeId: id };
+          },
+          async quotaScope() {
+            scopeCalls++;
+            if (readQuotaCompleted) {
+              // Hang on postLive quotaScope probe after readQuota completes.
+              return await new Promise((resolve) => {
+                const tm = setTimeout(
+                  () => resolve({ quotaScopeId: 'scope-postlive', accountGeneration: 'gen-1' }),
+                  10_000,
+                );
+                tm.unref();
+                timers.push(tm);
+              });
+            }
+            return { quotaScopeId: 'scope-postlive', accountGeneration: 'gen-1' };
+          },
+          async readQuota() {
+            readQuotaCompleted = true;
+            return { kind: 'unavailable', reason: 'not-observed' };
+          },
+        },
+      },
+    ],
+    () => true,
+  );
+
+  const quotaService = new DeviceQuotaService({
+    deviceId: 'dev-r3-postlive',
+    service,
+    store: daemonStore,
+    providers: {
+      list: () => [],
+      capabilities: () => ({ passive: false, active: 'unsupported' }),
+      scope: async () => undefined,
+      read: async () => ({ kind: 'unavailable', reason: 'unsupported' }),
+    },
+    timeoutMs: 10_000,
+  });
+
+  const binding = service.quotaBindings()[0]!;
+  const started = performance.now();
+  await assert.rejects(
+    () =>
+      quotaService.read(
+        binding.sourceBindingId,
+        { kind: 'runtime', agent: 'claude' },
+        { mode: 'refresh', signal: AbortSignal.timeout(120) },
+      ),
+    /timeout|abort/i,
+  );
+  const elapsed = performance.now() - started;
+  assert.ok(readQuotaCompleted && scopeCalls >= 2);
+  assert.ok(
+    elapsed < 1_500,
+    `postLive probe must respect 120ms caller deadline, got ${elapsed.toFixed(0)}ms`,
+  );
+});

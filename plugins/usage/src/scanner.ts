@@ -317,6 +317,16 @@ async function processFileIncremental(input: {
     updatedAt: new Date().toISOString(),
   };
   const replaceAllForFile = Boolean(input.full || result.truncated);
+  if (replaceAllForFile && (result.skippedOversizedLines ?? 0) > 0) {
+    // Skipped oversized lines mean full-file completeness cannot be proven: never enter
+    // destructive `replaceAllForFile`; preserve existing calls & watermark and surface failure.
+    input.onError?.(
+      new Error(
+        `Oversized JSONL line(s) skipped (${result.skippedOversizedLines}) during full replace of ${input.filePath}`,
+      ),
+    );
+    return { updated: false, callsUpserted: 0, failed: true };
+  }
 
   if (input.store.commitFileScan) {
     const committed = await input.store.commitFileScan({

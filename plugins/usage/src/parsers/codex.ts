@@ -307,5 +307,8 @@ export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise
     truncated: streamRes.truncated,
     ...(upgradedToTur && { purgeSourceKind: 'codex_token_count' }),
     ...(parseErrors > 0 && { parseErrors }),
+    ...(streamRes.skippedOversizedLines > 0 && {
+      skippedOversizedLines: streamRes.skippedOversizedLines,
+    }),
   };
 }

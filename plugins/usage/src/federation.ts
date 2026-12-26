@@ -521,7 +521,10 @@ export class UsageFederationSync {
                 exactReplace: true,
                 deviceIdForGenFence: device.id,
               }
-            : undefined,
+            : {
+                deviceIdForGenFence: device.id,
+                expectedIdleGeneration: prevPersistedGen,
+              },
         );
         totalCallsUpserted += upserted;
 
@@ -643,7 +646,8 @@ export class UsageFederationSync {
 
       if (!completedEpochStream) {
         // Non-reconcile initial or large incremental sync hit the 50-page round budget with
-        // `hasMore=true`: keep status='syncing' until the stream reaches the final page.
+        // `hasMore=true`: keep status='syncing' until the stream reaches the final page, guarded
+        // so a concurrent full reconcile can never be clobbered.
         await this.store.upsertDeviceSyncState({
           deviceId: device.id,
           deviceName: device.name,
@@ -656,6 +660,7 @@ export class UsageFederationSync {
           pendingEpoch: null,
           pendingCursor: 0,
           reconcileGeneration: prevPersistedGen,
+          guardIdleGeneration: prevPersistedGen,
           lastSyncAt: completedAt,
           lastSuccessAt: prev?.lastSuccessAt ?? null,
           lastSeenAt: device.lastSeen ?? completedAt,
@@ -691,6 +696,7 @@ export class UsageFederationSync {
         pendingEpoch: null,
         pendingCursor: 0,
         reconcileGeneration: prevPersistedGen,
+        guardIdleGeneration: prevPersistedGen,
         lastSyncAt: completedAt,
         lastSuccessAt: completedAt,
         lastSeenAt: device.lastSeen ?? completedAt,
@@ -702,6 +708,23 @@ export class UsageFederationSync {
         lastErrorCode: null,
         status: 'synced',
       });
+      const postIncremental = await this.store.getDeviceSyncState(device.id);
+      if (
+        postIncremental &&
+        (Boolean(postIncremental.pendingEpoch) ||
+          (postIncremental.reconcileGeneration ?? 0) !== prevPersistedGen)
+      ) {
+        return {
+          deviceId: device.id,
+          name: device.name,
+          online: true,
+          status: 'syncing',
+          callsUpserted: totalCallsUpserted,
+          pagesFetched,
+          durationMs,
+          lastSyncedAt: prev?.lastSuccessAt ?? null,
+        };
+      }
 
       return {
         deviceId: device.id,
@@ -749,6 +772,7 @@ export class UsageFederationSync {
           pendingEpoch: null,
           pendingCursor: 0,
           reconcileGeneration: prevPersistedGen,
+          guardIdleGeneration: prevPersistedGen,
           lastSyncAt: failedAt,
           lastSuccessAt: prev?.lastSuccessAt ?? null,
           lastSeenAt: device.lastSeen ?? prev?.lastSeenAt ?? null,

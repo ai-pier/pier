@@ -36,6 +36,8 @@ export interface ParsedFileResult {
   purgeSourceKind?: string;
   /** Number of non-trailing malformed/corrupt JSONL lines encountered during parsing. */
   parseErrors?: number;
+  /** Number of lines exceeding `maxLineBytes` skipped during parsing. */
+  skippedOversizedLines?: number;
 }
 
 function inferClaudeIdsFromPath(filePath: string): {
@@ -254,5 +256,8 @@ export async function parseClaudeFileIncremental(
     },
     truncated: streamRes.truncated,
     ...(parseErrors > 0 && { parseErrors }),
+    ...(streamRes.skippedOversizedLines > 0 && {
+      skippedOversizedLines: streamRes.skippedOversizedLines,
+    }),
   };
 }

@@ -245,6 +245,7 @@ export async function upsertPgCalls(
   const syncGen = opts?.syncGeneration;
   const exactReplace = opts?.exactReplace === true;
   const fenceDeviceId = opts?.deviceIdForGenFence;
+  const expectedIdleGen = opts?.expectedIdleGeneration;
   return db.transaction(async (tx) => {
     if (fenceDeviceId && syncGen !== undefined && syncGen > 0) {
       const genRes = await tx.query<{
@@ -256,6 +257,21 @@ export async function upsertPgCalls(
       );
       const persistedGen = parseIntNum(genRes.rows[0]?.reconcile_generation);
       if (persistedGen !== syncGen || !genRes.rows[0]?.pending_epoch) {
+        return 0;
+      }
+    } else if (fenceDeviceId && expectedIdleGen !== undefined) {
+      const genRes = await tx.query<{
+        reconcile_generation: NumericLike;
+        pending_epoch: string | null;
+      }>(
+        `SELECT reconcile_generation, pending_epoch FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+        [fenceDeviceId],
+      );
+      const row = genRes.rows[0];
+      if (
+        row &&
+        (parseIntNum(row.reconcile_generation) !== expectedIdleGen || Boolean(row.pending_epoch))
+      ) {
         return 0;
       }
     }

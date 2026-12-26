@@ -299,5 +299,8 @@ export async function parseAgyFileIncremental(ctx: AgyParseContext): Promise<Par
     },
     truncated: streamRes.truncated,
     ...(parseErrors > 0 && { parseErrors }),
+    ...(streamRes.skippedOversizedLines > 0 && {
+      skippedOversizedLines: streamRes.skippedOversizedLines,
+    }),
   };
 }

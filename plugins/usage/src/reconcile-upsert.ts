@@ -1,7 +1,7 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { normalizeCall, type NormalizedCall } from './file-commit-shared.ts';
 import type { UsageCallRecord } from './model.ts';
-import { floorDay, floorHour, parseIntNum } from './store-helpers.ts';
+import { floorDay, floorHour, maxNullable, parseIntNum } from './store-helpers.ts';
 import type { UsageUpsertCallsOptions } from './store-types.ts';
 
 interface SqliteCallRow {
@@ -170,6 +170,22 @@ export function upsertSqliteReconcileCalls(
         db.exec('ROLLBACK');
         return 0;
       }
+    } else if (opts.deviceIdForGenFence && opts.expectedIdleGeneration !== undefined) {
+      const genRow = db
+        .prepare(
+          'SELECT reconcile_generation, pending_epoch FROM device_sync_state WHERE device_id = ?',
+        )
+        .get(opts.deviceIdForGenFence) as
+        | { reconcile_generation?: number; pending_epoch?: string | null }
+        | undefined;
+      if (
+        genRow &&
+        (parseIntNum(genRow.reconcile_generation) !== opts.expectedIdleGeneration ||
+          Boolean(genRow.pending_epoch))
+      ) {
+        db.exec('ROLLBACK');
+        return 0;
+      }
     }
 
     const storedSeqRow = db
@@ -224,6 +240,127 @@ export function upsertSqliteReconcileCalls(
           },
           1,
           rec,
+        );
+        changed++;
+        continue;
+      }
+
+      if (!opts.exactReplace) {
+        const nextInput = Math.max(existing.input_tokens, rec.input);
+        const nextOutput = Math.max(existing.output_tokens, rec.output);
+        const nextCacheRead = Math.max(existing.cache_read_tokens, rec.cacheRead);
+        const nextCacheWrite = Math.max(existing.cache_write_tokens, rec.cacheWrite);
+        const nextCw1h = maxNullable(existing.cache_write_1h_tokens, rec.cacheWrite1h);
+        const nextReasoning = maxNullable(existing.reasoning_tokens, rec.reasoning);
+        const nextTotal = nextInput + nextOutput + nextCacheRead + nextCacheWrite;
+        const nextRawModel =
+          existing.raw_model === 'unknown' && rec.rawModel !== 'unknown'
+            ? rec.rawModel
+            : existing.raw_model;
+        const nextCanonicalModel =
+          existing.canonical_model === 'unknown' && rec.canonicalModel !== 'unknown'
+            ? rec.canonicalModel
+            : existing.canonical_model;
+        const nextParent = existing.parent_session_id ?? rec.parentSessionId;
+        const nextProject =
+          existing.project_key === 'unknown' && rec.projectKey !== 'unknown'
+            ? rec.projectKey
+            : existing.project_key;
+        const nextChannelId =
+          existing.channel_id === 'native' && rec.channelId !== 'native'
+            ? rec.channelId
+            : existing.channel_id;
+        const nextChannelKind =
+          nextChannelId === rec.channelId ? rec.channelKind : existing.channel_kind;
+        const nextWireApi = existing.wire_api ?? rec.wireApi;
+        const nextEndpointHost = existing.endpoint_host ?? rec.endpointHost;
+        const rowChanged =
+          nextChannelId !== existing.channel_id ||
+          nextCanonicalModel !== existing.canonical_model ||
+          nextProject !== existing.project_key ||
+          Boolean(nextParent) !== Boolean(existing.parent_session_id) ||
+          nextInput !== existing.input_tokens ||
+          nextOutput !== existing.output_tokens ||
+          nextCacheRead !== existing.cache_read_tokens ||
+          nextCacheWrite !== existing.cache_write_tokens ||
+          nextCw1h !== existing.cache_write_1h_tokens ||
+          nextReasoning !== existing.reasoning_tokens;
+        if (!rowChanged) continue;
+        nextSeq += 1;
+        reversedAny = true;
+        applySqliteRollupSigned(
+          upsertRollupStmt,
+          existing.ts_ms,
+          {
+            runtime: existing.runtime,
+            channelId: existing.channel_id,
+            channelKind: existing.channel_kind,
+            canonicalModel: existing.canonical_model,
+            deviceId: existing.device_id,
+            projectKey: existing.project_key,
+            isSubagent: existing.parent_session_id ? 1 : 0,
+            accuracy: existing.accuracy,
+          },
+          -1,
+          {
+            input: existing.input_tokens,
+            output: existing.output_tokens,
+            cacheRead: existing.cache_read_tokens,
+            cacheWrite: existing.cache_write_tokens,
+            cacheWrite1h: existing.cache_write_1h_tokens,
+            reasoning: existing.reasoning_tokens,
+            total: existing.total_tokens,
+          },
+        );
+        updateExact.run(
+          existing.ts_ms,
+          existing.runtime,
+          nextChannelId,
+          nextChannelKind,
+          nextWireApi,
+          nextEndpointHost,
+          nextRawModel,
+          nextCanonicalModel,
+          existing.device_id,
+          existing.session_id,
+          nextParent,
+          nextProject,
+          nextInput,
+          nextOutput,
+          nextCacheRead,
+          nextCacheWrite,
+          nextCw1h,
+          nextReasoning,
+          nextTotal,
+          existing.accuracy,
+          existing.source_kind,
+          nextSeq,
+          null,
+          rec.callKey,
+        );
+        applySqliteRollupSigned(
+          upsertRollupStmt,
+          existing.ts_ms,
+          {
+            runtime: existing.runtime,
+            channelId: nextChannelId,
+            channelKind: nextChannelKind,
+            canonicalModel: nextCanonicalModel,
+            deviceId: existing.device_id,
+            projectKey: nextProject,
+            isSubagent: nextParent ? 1 : 0,
+            accuracy: existing.accuracy,
+          },
+          1,
+          {
+            input: nextInput,
+            output: nextOutput,
+            cacheRead: nextCacheRead,
+            cacheWrite: nextCacheWrite,
+            cacheWrite1h: nextCw1h,
+            reasoning: nextReasoning,
+            total: nextTotal,
+          },
         );
         changed++;
         continue;

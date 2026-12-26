@@ -572,10 +572,23 @@ export class DeviceQuotaService implements LocalQuotaService {
         ...failureDiagnostics,
       });
     }
+    // Only apply the caller's external deadline signal to post-read probes while it is still live:
+    // if the caller already aborted during `readQuota`, let the local failure/cooldown commit
+    // finish cleanly under `timeoutSignal` before rethrowing `readOptions.signal.reason`.
+    const liveCallerSignal =
+      readOptions.signal && !readOptions.signal.aborted ? readOptions.signal : undefined;
+    const postLiveSignal =
+      liveCallerSignal && !timeoutSignal.aborted
+        ? AbortSignal.any([liveCallerSignal, timeoutSignal])
+        : liveCallerSignal
+          ? liveCallerSignal
+          : timeoutSignal.aborted
+            ? undefined
+            : timeoutSignal;
     const postLive = await this.liveScopeOf(
       target.sourceBindingId,
       target.owner,
-      timeoutSignal.aborted ? undefined : timeoutSignal,
+      postLiveSignal,
     ).catch(() => undefined);
     if (
       isRefreshCommitFenced({
@@ -625,8 +638,8 @@ export class DeviceQuotaService implements LocalQuotaService {
       bindings: this.options.service.quotaBindings(),
       store: this.options.store,
       isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
-      ...(readOptions.signal
-        ? { signal: readOptions.signal }
+      ...(liveCallerSignal
+        ? { signal: liveCallerSignal }
         : timeoutSignal.aborted
           ? {}
           : { signal: timeoutSignal }),
