@@ -253,6 +253,8 @@ export function Composer(props: ComposerProps) {
             canSendNow={Boolean(queueSendNowMode)}
             sendNowMode={queueSendNowMode}
             canInterruptNow={Boolean(detail.interruptibleTurnId)}
+            steerableTurnId={detail.steerableTurnId}
+            interruptibleTurnId={detail.interruptibleTurnId}
             onOpenSession={onPreviewSession}
             isEn={isEn}
           />

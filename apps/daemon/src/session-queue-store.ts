@@ -1,16 +1,21 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { PierError, sessionQueueLimits } from '@ai-pier/core';
+import { PierError, sessionQueueLimits, type Receipt } from '@ai-pier/core';
 import {
   assertExistingQueueRowMatches,
+  effectiveQueueOperationId,
   generateQueuedMessageId,
   mapSessionQueueRow,
+  matchesAttemptGuard,
   serializeQueuePayload,
   withPayloadActiveRequestId,
+  withPayloadReceipt,
   type CancelQueuedMessageOutcome,
   type ClaimQueuedMessageByIdResult,
   type EnqueueSessionMessageInput,
   type EnqueueSessionMessageResult,
+  type MarkDeliveredOptions,
   type PrioritizeQueuedMessageOutcome,
+  type QueueAttemptGuard,
   type RawSessionQueueRow,
   type SessionQueueStore,
   type StoredQueuedMessageRow,
@@ -63,7 +68,12 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
       const existingRaw = this.findRawByRequestId(input.requestId);
       if (existingRaw) {
         const existing = mapSessionQueueRow(existingRaw);
-        assertExistingQueueRowMatches(existing, input.sessionId, input.payload.digest);
+        assertExistingQueueRowMatches(
+          existing,
+          input.sessionId,
+          input.payload.digest,
+          input.legacyDigest,
+        );
         const position =
           existing.status === 'delivered' ? 0 : this.computePosition(input.sessionId, existing.seq);
         return { row: existing, position, deduplicated: true };
@@ -171,6 +181,45 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
     return rows.map(mapSessionQueueRow);
   }
 
+  async listDispatchingSessions(): Promise<string[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT session_id
+         FROM session_message_queue
+         WHERE status = 'dispatching'
+         ORDER BY session_id ASC`,
+      )
+      .all() as Array<{ session_id: string }>;
+    return rows.map((row) => String(row.session_id));
+  }
+
+  async listDispatchingForDevice(deviceId: string): Promise<StoredQueuedMessageRow[]> {
+    const prefix = `device.${deviceId}.`;
+    const rows = this.db
+      .prepare(
+        `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
+                error_code, error_message, created_at, updated_at
+         FROM session_message_queue
+         WHERE status = 'dispatching' AND substr(session_id, 1, ?) = ?
+         ORDER BY session_id ASC, seq ASC`,
+      )
+      .all(prefix.length, prefix) as unknown as RawSessionQueueRow[];
+    return rows.map(mapSessionQueueRow);
+  }
+
+  async listDispatchingForSession(sessionId: string): Promise<StoredQueuedMessageRow[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
+                error_code, error_message, created_at, updated_at
+         FROM session_message_queue
+         WHERE status = 'dispatching' AND session_id = ?
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId) as unknown as RawSessionQueueRow[];
+    return rows.map(mapSessionQueueRow);
+  }
+
   async hasActive(sessionId: string): Promise<boolean> {
     const row = this.db
       .prepare(
@@ -200,6 +249,27 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
     return raw ? mapSessionQueueRow(raw) : undefined;
   }
 
+  async findFailedUnknownByOperationId(
+    operationId: string,
+  ): Promise<StoredQueuedMessageRow | undefined> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
+                error_code, error_message, created_at, updated_at
+         FROM session_message_queue
+         WHERE status = 'failed' AND error_code = 'delivery_unknown'
+         ORDER BY updated_at DESC`,
+      )
+      .all() as unknown as RawSessionQueueRow[];
+    for (const raw of rows) {
+      const mapped = mapSessionQueueRow(raw);
+      if (mapped.requestId === operationId || effectiveQueueOperationId(mapped) === operationId) {
+        return mapped;
+      }
+    }
+    return undefined;
+  }
+
   async claimNext(sessionId: string): Promise<StoredQueuedMessageRow | undefined> {
     return this.transaction(() => {
       const dispatching = this.db
@@ -225,17 +295,23 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
       if (!head) return undefined;
 
       const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadActiveRequestId(
+        String(head.payload_json),
+        String(head.request_id),
+        { incrementAttemptVersion: true },
+      );
       const updated = this.db
         .prepare(
           `UPDATE session_message_queue
-           SET status = 'dispatching', updated_at = ?
+           SET status = 'dispatching', payload_json = ?, updated_at = ?
            WHERE id = ? AND status = 'queued'`,
         )
-        .run(now, head.id);
+        .run(nextPayloadJson, now, head.id);
       if (!updated.changes) return undefined;
 
       return mapSessionQueueRow({
         ...head,
+        payload_json: nextPayloadJson,
         status: 'dispatching',
         updated_at: now,
       });
@@ -273,7 +349,8 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
       const now = new Date().toISOString();
       const nextPayloadJson = withPayloadActiveRequestId(
         String(target.payload_json),
-        activeRequestId,
+        activeRequestId ?? String(target.request_id),
+        { incrementAttemptVersion: true },
       );
       const updated = this.db
         .prepare(
@@ -362,51 +439,105 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
     });
   }
 
-  async requeue(id: string): Promise<boolean> {
+  async requeue(id: string, guard?: QueueAttemptGuard): Promise<boolean> {
     return this.transaction(() => {
       const target = this.db
         .prepare(
-          `SELECT payload_json
+          `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
+                  error_code, error_message, created_at, updated_at
            FROM session_message_queue
            WHERE id = ? AND status = 'dispatching'`,
         )
-        .get(id) as { payload_json?: string } | undefined;
-      if (!target?.payload_json) return false;
+        .get(id) as unknown as RawSessionQueueRow | undefined;
+      if (!target) return false;
+      const mapped = mapSessionQueueRow(target);
+      if (!matchesAttemptGuard(mapped, guard)) return false;
       const now = new Date().toISOString();
-      const nextPayloadJson = withPayloadActiveRequestId(String(target.payload_json), undefined);
+      const nextPayloadJson = withPayloadActiveRequestId(String(target.payload_json), undefined, {
+        clearClaimLease: true,
+      });
       const res = this.db
         .prepare(
           `UPDATE session_message_queue
            SET status = 'queued', payload_json = ?, updated_at = ?
-           WHERE id = ? AND status = 'dispatching'`,
+           WHERE id = ? AND status = 'dispatching' AND payload_json = ?`,
         )
-        .run(nextPayloadJson, now, id);
-      return Number(res.changes) > 0;
+        .run(nextPayloadJson, now, id, target.payload_json);
+      return Number(res.changes) === 1;
     });
   }
 
-  async markDelivered(id: string): Promise<boolean> {
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE session_message_queue
-         SET status = 'delivered', error_code = NULL, error_message = NULL, updated_at = ?
-         WHERE id = ? AND status IN ('dispatching', 'queued')`,
-      )
-      .run(now, id);
-    return Number(res.changes) > 0;
+  async markDelivered(
+    id: string,
+    receipt?: Receipt,
+    guard?: QueueAttemptGuard,
+    options?: MarkDeliveredOptions,
+  ): Promise<boolean> {
+    return this.transaction(() => {
+      const target = this.db
+        .prepare(
+          `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
+                  error_code, error_message, created_at, updated_at
+           FROM session_message_queue
+           WHERE id = ?`,
+        )
+        .get(id) as unknown as RawSessionQueueRow | undefined;
+      if (!target) return false;
+      const canUpgradeUnknown =
+        options?.allowUpgradeFromUnknownFailed === true &&
+        target.status === 'failed' &&
+        target.error_code === 'delivery_unknown';
+      const allowedStatus = guard
+        ? target.status === 'dispatching' || canUpgradeUnknown
+        : target.status === 'dispatching' || target.status === 'queued' || canUpgradeUnknown;
+      if (!allowedStatus) return false;
+      const mapped = mapSessionQueueRow(target);
+      if (!matchesAttemptGuard(mapped, guard)) return false;
+      const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadReceipt(String(target.payload_json), receipt);
+      const res = this.db
+        .prepare(
+          `UPDATE session_message_queue
+           SET status = 'delivered', payload_json = ?, error_code = NULL, error_message = NULL, updated_at = ?
+           WHERE id = ? AND status = ? AND payload_json = ?`,
+        )
+        .run(nextPayloadJson, now, id, target.status, target.payload_json);
+      return Number(res.changes) === 1;
+    });
   }
 
-  async markFailed(id: string, errorCode: string, errorMessage: string): Promise<boolean> {
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE session_message_queue
-         SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?
-         WHERE id = ? AND status IN ('dispatching', 'queued')`,
-      )
-      .run(errorCode, errorMessage, now, id);
-    return Number(res.changes) > 0;
+  async markFailed(
+    id: string,
+    errorCode: string,
+    errorMessage: string,
+    guard?: QueueAttemptGuard,
+  ): Promise<boolean> {
+    return this.transaction(() => {
+      const target = this.db
+        .prepare(
+          `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
+                  error_code, error_message, created_at, updated_at
+           FROM session_message_queue
+           WHERE id = ?`,
+        )
+        .get(id) as unknown as RawSessionQueueRow | undefined;
+      if (!target) return false;
+      const allowedStatus = guard
+        ? target.status === 'dispatching'
+        : target.status === 'dispatching' || target.status === 'queued';
+      if (!allowedStatus) return false;
+      const mapped = mapSessionQueueRow(target);
+      if (!matchesAttemptGuard(mapped, guard)) return false;
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE session_message_queue
+           SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?
+           WHERE id = ? AND status = ? AND payload_json = ?`,
+        )
+        .run(errorCode, errorMessage, now, id, target.status, target.payload_json);
+      return Number(res.changes) === 1;
+    });
   }
 
   async cancel(sessionId: string, id: string): Promise<CancelQueuedMessageOutcome> {

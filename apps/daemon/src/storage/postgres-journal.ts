@@ -481,18 +481,28 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     return changed;
   }
 
-  private async settleUnowned(session: string, executor: SqlExecutor): Promise<void> {
+  private notifyExpiredLeaseReconciled(settled: ReconciledOperationEvent[]): void {
+    for (const event of settled) {
+      for (const listener of [...this.operationReconciledListeners]) listener(event);
+    }
+  }
+
+  private async settleUnowned(
+    session: string,
+    executor: SqlExecutor,
+  ): Promise<ReconciledOperationEvent[]> {
     // Reclaimable when legacy/lease-less, lease expired, or owned by this same instance
     // (whose local activeSessionLocks / isActive probe is authoritative); live peers stay protected.
     const now = Date.now();
     const owner = this.leaseOwner.instanceId;
-    const pending = await executor.query<{ id: string }>(
-      `SELECT id FROM ${this.tables.sends}
+    const pending = await executor.query<{ id: string; kind: string }>(
+      `SELECT id, kind FROM ${this.tables.sends}
         WHERE session = $1 AND state = 'submitted'
           AND (owner_instance_id IS NULL OR owner_instance_id = $3 OR lease_expires_at IS NULL OR lease_expires_at < $2)`,
       [session, now, owner],
     );
-    for (const { id } of pending.rows) {
+    const settled: ReconciledOperationEvent[] = [];
+    for (const { id, kind } of pending.rows) {
       if (this.isActive?.(id)) continue;
       const update = await executor.query(
         `UPDATE ${this.tables.sends} SET state = 'unknown', result = $1
@@ -508,15 +518,24 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         state: 'unknown',
         reason: 'released_without_receipt',
       });
+      settled.push({
+        requestId: id,
+        sessionId: session,
+        kind: (kind as Operation['kind']) ?? 'message',
+        outcome: { state: 'unknown', error: UNCONFIRMED_DELIVERY_ERROR },
+      });
     }
+    return settled;
   }
 
   private async observed(id: string, row: JournalSendEntry): Promise<JournalSendEntry | undefined> {
     if (row.state !== 'submitted' || this.activeSessionLocks.has(row.session)) return row;
+    let settled: ReconciledOperationEvent[] = [];
     await this.runner.transaction(async (tx) => {
       await this.lockSendSessionInTx(row.session, tx);
-      await this.settleUnowned(row.session, tx);
+      settled = await this.settleUnowned(row.session, tx);
     });
+    this.notifyExpiredLeaseReconciled(settled);
     return this.findSend(id);
   }
 
@@ -539,9 +558,10 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     scope: JournalDispatchScope,
   ): Promise<string | undefined> {
     let releasedCredential = false;
+    let settled: ReconciledOperationEvent[] = [];
     const claimToken = await this.runner.transaction(async (tx) => {
       await this.lockSendSessionInTx(session, tx);
-      await this.settleUnowned(session, tx);
+      settled = await this.settleUnowned(session, tx);
       const activeOther = await tx.query<{ id: string }>(
         `SELECT id FROM ${this.tables.sends}
           WHERE session = $1 AND state = 'submitted' AND id <> $2
@@ -567,6 +587,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     if (claimToken && releasedCredential) {
       this.sessionCredentials.releasePending(id);
     }
+    this.notifyExpiredLeaseReconciled(settled);
     return claimToken;
   }
 
@@ -616,15 +637,18 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
 
   async hasActiveSend(session: string): Promise<boolean> {
     if (this.activeSessionLocks.has(session)) return true;
-    return this.runner.transaction(async (tx) => {
+    let settled: ReconciledOperationEvent[] = [];
+    const active = await this.runner.transaction(async (tx) => {
       await this.lockSendSessionInTx(session, tx);
-      await this.settleUnowned(session, tx);
+      settled = await this.settleUnowned(session, tx);
       const res = await tx.query<{ ok: number }>(
         `SELECT 1 AS ok FROM ${this.tables.sends} WHERE session = $1 AND state = 'submitted' LIMIT 1`,
         [session],
       );
       return res.rows.length > 0;
     });
+    this.notifyExpiredLeaseReconciled(settled);
+    return active;
   }
 
   async hasOperation(requestId: string): Promise<boolean> {

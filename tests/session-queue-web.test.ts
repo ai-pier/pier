@@ -960,3 +960,143 @@ test(
     assert.deepEqual(pageErrors, []);
   },
 );
+
+test(
+  'E30: collapsed queue quick send-now error stays immediately visible across 390x844 and 1440x900 light/dark with zero overflow',
+  { timeout: 60_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-queue-e30-'));
+    const work = await mkdtemp(join(tmpdir(), 'pier-queue-e30-work-'));
+    const nativeId = 'session-e30';
+    let steerableTurnId: string | undefined = 'turn-T1';
+    let interruptibleTurnId: string | undefined = 'turn-T1';
+
+    const adapter: Adapter = {
+      agent: 'claude',
+      supportsTurnDelivery: true,
+      list: async (): Promise<NativeSession[]> => [
+        {
+          nativeId,
+          title: 'Collapsed Queue Error Test',
+          cwd: work,
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          activity: { state: 'running', since: '2026-12-27T00:00:00.000Z' },
+        },
+      ],
+      lookup: async (): Promise<NativeSession> => ({
+        nativeId,
+        title: 'Collapsed Queue Error Test',
+        cwd: work,
+        updatedAt: '2026-12-27T00:00:00.000Z',
+        activity: { state: 'running', since: '2026-12-27T00:00:00.000Z' },
+      }),
+      read: async (): Promise<Detail> => ({
+        session: {
+          id: `claude.local.${nativeId}`,
+          nativeId,
+          agent: 'claude',
+          title: 'Collapsed Queue Error Test',
+          cwd: work,
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          activity: { state: 'running', since: '2026-12-27T00:00:00.000Z' },
+        },
+        access: { mode: 'reply' },
+        acceptsImages: false,
+        messages: [],
+        ...(steerableTurnId ? { steerableTurnId } : {}),
+        ...(interruptibleTurnId ? { interruptibleTurnId } : {}),
+      }),
+      send: async () => ({ nativeId, turnId: 'turn-unexpected' }),
+    };
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ source: 'claude-e30', label: 'local', adapter }],
+      () => true,
+    );
+    const webRoot = fileURLToPath(new URL('../apps/web/dist', import.meta.url));
+    const app = buildServer({ service, journal, webRoot });
+    t.after(async () => {
+      await app.close();
+      journal.close();
+      await rm(dir, { recursive: true, force: true });
+      await rm(work, { recursive: true, force: true });
+    });
+
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    const client = new PierClient({ baseUrl, token: journal.token });
+    const sessionId = (await client.list()).sessions[0]!.id;
+    await client.send(sessionId, '等待立即发送的排队消息', randomUUID(), {
+      queueIfBusy: true,
+    });
+
+    const browser = await chromium.launch({ headless: true });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' });
+    page.setDefaultTimeout(10_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto(`${baseUrl}/#token=${journal.token}`);
+    await page.getByTestId('session-row').filter({ hasText: 'Collapsed Queue Error Test' }).click();
+    const queueBar = page.getByTestId('reply-queue');
+    await queueBar.waitFor();
+    // Ensure <details> is collapsed (default state)
+    assert.equal(await queueBar.evaluate((el) => (el as HTMLDetailsElement).open), false);
+
+    // Flip server live turn from steerable T1 to interrupt-only T2 WITHOUT refreshing UI first,
+    // so clicking the collapsed summary's quick "直接插入" sends stale steer(T1) -> 409 conflict!
+    steerableTurnId = undefined;
+    interruptibleTurnId = 'turn-T2';
+
+    await page.getByTestId('queue-head-send-now').click();
+
+    const errorBanner = page.getByTestId('queue-cancel-error');
+    await errorBanner.waitFor({ state: 'visible' });
+    assert.equal(
+      await queueBar.evaluate((el) => (el as HTMLDetailsElement).open),
+      false,
+      'queue <details> remains collapsed while error banner is immediately visible outside it',
+    );
+
+    const viewports = [
+      { width: 390, height: 844 },
+      { width: 1440, height: 900 },
+    ] as const;
+    const themes = ['light', 'dark'] as const;
+
+    for (const theme of themes) {
+      await page.evaluate((nextTheme) => {
+        document.documentElement.dataset.theme = nextTheme;
+      }, theme);
+      for (const vp of viewports) {
+        await page.setViewportSize(vp);
+        const metrics = await errorBanner.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return {
+            visible: rect.width > 0 && rect.height > 0,
+            right: rect.right,
+            left: rect.left,
+            innerWidth: window.innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+          };
+        });
+        assert.equal(
+          metrics.visible,
+          true,
+          `${theme} ${vp.width}x${vp.height} error must be visible`,
+        );
+        assert.ok(
+          metrics.right <= metrics.innerWidth + 1 && metrics.scrollWidth <= metrics.clientWidth + 1,
+          `${theme} ${vp.width}x${vp.height} must have zero horizontal overflow: ${JSON.stringify(metrics)}`,
+        );
+      }
+    }
+
+    // Dismiss button clears error cleanly
+    await errorBanner.locator('button').click();
+    await errorBanner.waitFor({ state: 'detached' });
+    assert.deepEqual(pageErrors, []);
+  },
+);

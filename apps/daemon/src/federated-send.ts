@@ -18,6 +18,10 @@ const federatedRouteChannel = channel('ai-pier.federated.route');
 
 export interface RemoteDispatchIdentityOptions {
   /**
+   * Authorized original client text before dynamic plugin prompt contributions.
+   */
+  identityText?: string;
+  /**
    * Client-owned delivery before daemon-synthesized steer promotion.
    * `null` strips any synthesized `delivery` from Hub registration digest so
    * replays converge idempotently instead of throwing `request_conflict`.
@@ -34,6 +38,9 @@ export function buildRemoteOperationIdentity(
 ): object {
   if (kind !== 'message') return payload;
   const identity: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+  if (options?.identityText !== undefined) {
+    identity.text = options.identityText;
+  }
   if (options && 'identityDelivery' in options) {
     if (options.identityDelivery) identity.delivery = options.identityDelivery;
     else delete identity.delivery;
@@ -225,6 +232,7 @@ export async function dispatchRemoteMessage(
     throw new PierError('delivery_unknown', '设备未返回有效的投递回执，请核对原会话。', 502);
   return {
     receipt: result.data.receipt,
+    dispatched: result.data.dispatched,
     appliedPermission: result.data.dispatched ? result.data.permissionMode : undefined,
   };
 }

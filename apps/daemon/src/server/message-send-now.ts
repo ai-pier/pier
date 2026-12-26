@@ -183,7 +183,10 @@ export async function resolveSendNowIfBusy(input: {
     }
     let sendNowResult: SendQueuedMessageNowResult;
     try {
-      sendNowResult = await sessionQueue.sendNow(targetSessionId, queuedReceipt.queuedId);
+      sendNowResult = await sessionQueue.sendNow(targetSessionId, queuedReceipt.queuedId, {
+        mode: 'interrupt',
+        turnId: probed.interruptibleTurnId,
+      });
     } catch (error) {
       const latestRow = await sessionQueue.findById(targetSessionId, queuedReceipt.queuedId);
       if (latestRow?.status === 'delivered') {

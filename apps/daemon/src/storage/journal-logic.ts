@@ -1,4 +1,4 @@
-import { messageIdentity } from './message-identity.ts';
+import { messageIdentity, normalizeIdentitySettings } from './message-identity.ts';
 import { createHash, createHmac, randomBytes, randomUUID, scryptSync } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import type {
@@ -332,38 +332,28 @@ export function mapSessionGrantSummaryRow(row: {
 
 export function computeDispatchDigest(text: string, scope: JournalDispatchScope): string {
   // The digest identifies the client request. Daemon-injected policy (notably
-  // the permission mode derived from a point-in-time route probe) must not
-  // change the digest across a replay, otherwise state drift turns an idempotent
-  // retry into `request_conflict`. `identitySettings: null` means the client
-  // sent no settings at all; `undefined` falls back to the effective scope.
+  // the permission mode derived from a point-in-time route probe) and dynamic
+  // plugin prompt injections must not change the digest across a replay,
+  // otherwise state drift turns an idempotent retry into `request_conflict`.
+  // `identitySettings: null` means the client sent no settings at all;
+  // `undefined` falls back to the effective scope.
+  const identityText = scope.identityText ?? text;
   const identitySettings =
     scope.identitySettings === undefined ? scope.settings : scope.identitySettings;
+  const normalizedSettings = normalizeIdentitySettings(identitySettings);
   const identityDelivery =
     scope.identityDelivery === undefined ? scope.delivery : scope.identityDelivery;
   return hashSecret(
     JSON.stringify([
       scope.kind,
-      scope.kind === 'message' && !scope.creation ? messageIdentity(text) : text,
+      scope.kind === 'message' && !scope.creation ? messageIdentity(identityText) : identityText,
       ...(identityDelivery ? ['delivery', identityDelivery.mode, identityDelivery.turnId] : []),
       ...(scope.creation ? ['create', scope.cwd] : []),
       ...(scope.sourceSession ? ['fork', scope.sourceSession] : []),
       ...(scope.pierMcp ? [scope.pierMcp] : []),
       ...(scope.restrictedPluginId ? ['plugin', scope.restrictedPluginId] : []),
       ...(scope.images?.length ? [scope.images] : []),
-      ...(identitySettings
-        ? [
-            {
-              model: identitySettings.model,
-              effort: identitySettings.effort,
-              ...(identitySettings.permissionMode && {
-                permissionMode: identitySettings.permissionMode,
-              }),
-              ...(identitySettings.provider && {
-                provider: identitySettings.provider,
-              }),
-            },
-          ]
-        : []),
+      ...(normalizedSettings ? [normalizedSettings] : []),
     ]),
   );
 }

@@ -1,13 +1,27 @@
 import {
   PierError,
+  type SendQueuedMessageNowIntent,
   type SendQueuedMessageNowResult,
   type SessionQueueCancelResult,
   type SessionQueueListResult,
 } from '@ai-pier/core';
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import { params, sessionQueueItemParams } from './schemas.ts';
 import type { ServerContext } from '../server.ts';
 import { isDetailQueueable } from '../session-queue-manager.ts';
+
+const sendNowIntentSchema = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('direct') }),
+  z.strictObject({ mode: z.literal('steer'), turnId: z.string().min(1).max(256) }),
+  z.strictObject({ mode: z.literal('interrupt'), turnId: z.string().min(1).max(256) }),
+]);
+
+const sendNowBodySchema = z
+  .strictObject({
+    intent: sendNowIntentSchema.optional(),
+  })
+  .optional();
 
 export function registerQueueRoutes(
   api: FastifyInstance,
@@ -75,7 +89,10 @@ export function registerQueueRoutes(
     },
   );
 
-  api.post<{ Params: { id: string; queuedId: string } }>(
+  api.post<{
+    Params: { id: string; queuedId: string };
+    Body?: { intent?: SendQueuedMessageNowIntent };
+  }>(
     '/sessions/:id/queue/:queuedId/send-now',
     { schema: { params: sessionQueueItemParams } },
     async (req): Promise<SendQueuedMessageNowResult> => {
@@ -84,6 +101,10 @@ export function registerQueueRoutes(
       }
       const { id: sessionId, queuedId } = req.params;
       await verifyShareableSession(sessionId);
+      const parsedBody = sendNowBodySchema.safeParse(req.body ?? undefined);
+      if (!parsedBody.success) {
+        throw new PierError('invalid_request', '立即发送意图参数格式无效。', 400);
+      }
       const principal = principals.get(req);
       if (principal?.role === 'user') {
         const existing = await sessionQueue.findById(sessionId, queuedId);
@@ -91,12 +112,13 @@ export function registerQueueRoutes(
           throw new PierError('session_access_denied', '无权操作其他用户的排队消息。', 403);
         }
       }
-      const result = await sessionQueue.sendNow(sessionId, queuedId);
+      const result = await sessionQueue.sendNow(sessionId, queuedId, parsedBody.data?.intent);
       req.log.info(
         {
           session: sessionId,
           queuedId,
           mode: result.mode,
+          ...(parsedBody.data?.intent && { intentMode: parsedBody.data.intent.mode }),
           ...(result.interruptedTurnId && { interruptedTurnId: result.interruptedTurnId }),
         },
         'pier.queue.send_now',

@@ -235,6 +235,7 @@ export interface PluginPostgresDatabaseContext {
 export type HumanSendLifecycleEvent = {
   sessionId: string;
   requestId: string;
+  readonly submissionId?: string;
   readonly principalId?: string;
 } & (
   | { phase: 'dispatching'; textPreview: string; delivery?: 'start' | 'steer' | 'queue' }

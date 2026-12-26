@@ -8,7 +8,7 @@ import {
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
-import { parseRemote } from './device-hub.ts';
+import { parseRemote, type DeviceHub } from './device-hub.ts';
 import { dispatchRemoteMessage } from './federated-send.ts';
 import { FederatedService } from './federated-service.ts';
 import { prepareReplyImages } from './reply-images.ts';
@@ -20,6 +20,8 @@ import { sessionStream } from './stream-callback.ts';
 import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import {
+  effectiveQueuePrincipalId,
+  effectiveQueueSubmissionId,
   toQueuedMessage,
   type SessionQueueStore,
   type StoredQueuedMessageRow,
@@ -28,6 +30,7 @@ import {
 export interface QueuedDispatchDeps {
   store: SessionQueueStore;
   service: PierService;
+  hub?: DeviceHub;
   journal: JournalStorage;
   events: EventStorage;
   providerStore: ProviderStore;
@@ -156,6 +159,16 @@ export async function dispatchQueuedRow(
   const { store } = deps;
   const { sessionId, payload } = row;
   const requestId = options?.requestIdOverride ?? row.requestId;
+  const attemptGuard = {
+    attemptOperationId: requestId,
+    attemptVersion: row.payload.attemptVersion,
+  };
+  const submissionId = effectiveQueueSubmissionId(row);
+  const principalId = effectiveQueuePrincipalId(row);
+  const identityFields = {
+    submissionId,
+    ...(principalId && { principalId }),
+  };
   const delivery = options?.delivery;
   const isRemote = deps.service instanceof FederatedService && Boolean(parseRemote(sessionId));
 
@@ -167,6 +180,7 @@ export async function dispatchQueuedRow(
     deps.emitHumanSend({
       sessionId,
       requestId,
+      ...identityFields,
       phase: 'dispatching',
       delivery: delivery?.mode ?? 'queue',
       textPreview: payload.text.slice(0, 240),
@@ -213,10 +227,12 @@ export async function dispatchQueuedRow(
     const finalText = contributed.text;
 
     let receipt: Receipt;
+    let executedNewSend = false;
     if (isRemote && deps.service instanceof FederatedService) {
       if (finalText.length > 64_000) {
         throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
       }
+      const existedRemoteBefore = Boolean(await deps.hub?.store.operationRoute(requestId));
       const remoteSettings =
         effectiveSettings && !payload.settings?.permissionMode
           ? (() => {
@@ -236,8 +252,11 @@ export async function dispatchQueuedRow(
           ...(remoteSettings && { settings: remoteSettings }),
         },
         delivery ? undefined : effectiveSettings?.permissionMode,
+        { identityText: payload.text },
       );
       receipt = remoteResult.receipt;
+      executedNewSend =
+        remoteResult.dispatched !== undefined ? remoteResult.dispatched : !existedRemoteBefore;
       if (remoteResult.appliedPermission) {
         await deps.journal.rememberSessionPermissionMode(
           sessionId,
@@ -264,10 +283,14 @@ export async function dispatchQueuedRow(
         finalText,
         requestId,
         async () => {
+          executedNewSend = true;
           beginHumanLifecycle();
           if (payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
             await deps.journal.savePendingOperationSecurity(requestId, {
-              humanSend: { delivery: delivery?.mode ?? 'queue' },
+              humanSend: {
+                delivery: delivery?.mode ?? 'queue',
+                ...identityFields,
+              },
             });
           }
           return deliver(sessionStream(deps.events, { id: sessionId, cwd, agent }, requestId));
@@ -275,6 +298,7 @@ export async function dispatchQueuedRow(
         {
           cwd,
           kind: 'message',
+          identityText: payload.text,
           images: preparedImages?.fingerprints,
           settings: effectiveSettings,
           identitySettings: payload.settings ?? null,
@@ -286,24 +310,35 @@ export async function dispatchQueuedRow(
       );
     }
 
-    await store.markDelivered(row.id);
+    const markedDelivered = await store.markDelivered(row.id, receipt, attemptGuard, {
+      allowUpgradeFromUnknownFailed: true,
+    });
+    if (!markedDelivered) {
+      deps.log.warn(
+        { sessionId, queuedId: row.id, operationId: requestId },
+        'pier.queue.mark_delivered_skipped',
+      );
+    }
     if (startedHumanLifecycle) {
       deps.emitHumanSend({
         sessionId,
         requestId,
+        ...identityFields,
         phase: 'delivered',
         delivery: delivery?.mode ?? (receipt.queued || receipt.queuedId ? 'queue' : 'start'),
         receipt,
       });
     }
-    for (const cb of contributed.onDelivered) {
-      try {
-        await cb();
-      } catch {
-        deps.log.error(
-          { sessionId, operationId: requestId, queuedId: row.id },
-          'pier.queue.plugin_delivery_hook_failed',
-        );
+    if (executedNewSend) {
+      for (const cb of contributed.onDelivered) {
+        try {
+          await cb();
+        } catch {
+          deps.log.error(
+            { sessionId, operationId: requestId, queuedId: row.id },
+            'pier.queue.plugin_delivery_hook_failed',
+          );
+        }
       }
     }
     if (payload.archiveScope) {
@@ -335,18 +370,19 @@ export async function dispatchQueuedRow(
     if (options?.rethrowOnFailure) throw error;
     if (error instanceof BrokerDetachedError) return undefined;
     if (isTransientDrainError(error)) {
-      await store.requeue(row.id);
+      await store.requeue(row.id, attemptGuard);
       await deps.notifyQueueChanged(sessionId);
       deps.scheduleDrain(sessionId, TRANSIENT_REQUEUE_BACKOFF_MS);
       return undefined;
     }
     const code = error instanceof PierError ? error.code : 'delivery_unknown';
     const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
-    await store.markFailed(row.id, code, message);
+    await store.markFailed(row.id, code, message, attemptGuard);
     if (startedHumanLifecycle || (payload.isHumanSend && deps.humanSendLifecycleListeners.size)) {
       deps.emitHumanSend({
         sessionId,
         requestId,
+        ...identityFields,
         phase: 'failed',
         code,
         deliveryUnknown: code === 'delivery_unknown',

@@ -7,6 +7,7 @@ import {
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { parseRemote } from './device-hub.ts';
+import { persistedBrokerChanges } from './runtime-broker-proxy.ts';
 import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 
@@ -45,38 +46,55 @@ export class NativeObserver {
   }
   start() {
     this.observing = this.service.observe(
-      (id, { transition, scope, liveText, changedTurn, historyRewritten }) => {
+      (id, change) => {
+        const { transition, scope, liveText, changedTurn, historyRewritten } = change;
         if (this.closed) return;
         if (liveText) {
           void this.recordText(id, liveText);
           return;
         }
-        if (transition) {
-          void this.store.queueNative(id, transition).catch((error) => {
-            if (!this.closed) {
-              this.log.warn({ session: id, code: failureCode(error) }, 'pier.events.queue_failed');
-            }
-          });
-        }
-        const turnId = changedTurn ?? transition?.turnId;
-        if (historyRewritten) {
-          void this.store.queueHistory(id, '').catch((error) => {
-            if (!this.closed) {
-              this.log.warn(
-                { session: id, code: failureCode(error) },
-                'pier.events.history_queue_failed',
-              );
-            }
-          });
-        } else if (turnId) {
-          void this.store.queueHistory(id, turnId).catch((error) => {
-            if (!this.closed) {
-              this.log.warn(
-                { session: id, code: failureCode(error) },
-                'pier.events.history_queue_failed',
-              );
-            }
-          });
+        const alreadyPersisted = persistedBrokerChanges.has(change);
+        const writes: Promise<unknown>[] = [];
+        if (!alreadyPersisted) {
+          if (transition) {
+            writes.push(
+              this.store.queueNative(id, transition).catch((error) => {
+                if (!this.closed) {
+                  this.log.warn(
+                    { session: id, code: failureCode(error) },
+                    'pier.events.queue_failed',
+                  );
+                }
+                throw error;
+              }),
+            );
+          }
+          const turnId = changedTurn ?? transition?.turnId;
+          if (historyRewritten) {
+            writes.push(
+              this.store.queueHistory(id, '').catch((error) => {
+                if (!this.closed) {
+                  this.log.warn(
+                    { session: id, code: failureCode(error) },
+                    'pier.events.history_queue_failed',
+                  );
+                }
+                throw error;
+              }),
+            );
+          } else if (turnId) {
+            writes.push(
+              this.store.queueHistory(id, turnId).catch((error) => {
+                if (!this.closed) {
+                  this.log.warn(
+                    { session: id, code: failureCode(error) },
+                    'pier.events.history_queue_failed',
+                  );
+                }
+                throw error;
+              }),
+            );
+          }
         }
         this.hints.add(id);
         if (scope === 'session' || !this.liveHints.has(id)) this.liveHints.set(id, scope);
@@ -94,6 +112,9 @@ export class NativeObserver {
           this.hintTimer.unref();
         }
         this.schedule(150);
+        if (writes.length) {
+          void Promise.all(writes).catch(() => {});
+        }
       },
       (agent, error, sessionId) => {
         const code = failureCode(error);

@@ -16,6 +16,7 @@ import { stopRuntimeBroker } from './runtime-broker-process.ts';
 export interface RuntimeBrokerControl {
   status(): Promise<RuntimeBrokerStatusSummary>;
   reload(options?: { force?: boolean }): Promise<RuntimeBrokerReloadResult>;
+  onReconnected?(listener: () => void): () => void;
 }
 
 export interface BrokerControlHost {
@@ -45,6 +46,7 @@ export interface BrokerControlHost {
   onReconnected(): void;
   onReloadFinished(): void;
   onBusyRejected?(): void;
+  subscribeReconnected?(listener: () => void): () => void;
 }
 
 const RELAUNCH_RETRY_DELAYS_MS = [40, 80, 150, 250, 400, 600] as const;
@@ -301,6 +303,9 @@ export function createBrokerControl(host: BrokerControlHost): RuntimeBrokerContr
   let activeReload: { force: boolean; promise: Promise<RuntimeBrokerReloadResult> } | undefined;
   return {
     status: () => inspectBrokerControlStatus(host),
+    ...(host.subscribeReconnected && {
+      onReconnected: (listener: () => void) => host.subscribeReconnected!(listener),
+    }),
     async reload(options: { force?: boolean } = {}): Promise<RuntimeBrokerReloadResult> {
       const force = options.force === true;
       const inflight = activeReload;

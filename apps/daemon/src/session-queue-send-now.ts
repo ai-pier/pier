@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
-import { PierError, type Detail, type SendQueuedMessageNowResult } from '@ai-pier/core';
+import {
+  PierError,
+  type Detail,
+  type SendQueuedMessageNowIntent,
+  type SendQueuedMessageNowResult,
+} from '@ai-pier/core';
 import { parseRemote } from './device-hub.ts';
 import type { DeviceHub } from './device-hub.ts';
 import { FederatedService } from './federated-service.ts';
@@ -12,6 +17,8 @@ import {
   type QueuedDispatchDeps,
 } from './session-queue-dispatch.ts';
 import {
+  effectiveQueuePrincipalId,
+  effectiveQueueSubmissionId,
   hasExplicitQueueReplySettings,
   type ClaimQueuedMessageByIdResult,
   type PrioritizeQueuedMessageOutcome,
@@ -20,6 +27,7 @@ import {
 
 export interface SendNowDeps extends QueuedDispatchDeps {
   hub?: DeviceHub;
+  trackActiveAttempt?(row: StoredQueuedMessageRow): () => void;
   trackActiveSession(sessionId: string): void;
   untrackIfEmpty(sessionId: string): Promise<void>;
 }
@@ -81,6 +89,10 @@ function hasPendingHumanInteraction(detail: Detail): boolean {
 
 function unavailableError(reason: string): PierError {
   return new PierError('queue_send_now_unavailable', reason, 409);
+}
+
+function intentConflictError(reason: string): PierError {
+  return new PierError('queue_send_now_intent_conflict', reason, 409);
 }
 
 function brokerDetachedDeliveryUnknown(): PierError {
@@ -181,11 +193,17 @@ async function markFailedAndNotify(
 ): Promise<void> {
   const code = error instanceof PierError ? error.code : 'delivery_unknown';
   const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
-  await deps.store.markFailed(row.id, code, message);
+  await deps.store.markFailed(row.id, code, message, {
+    attemptOperationId: operationId,
+    attemptVersion: row.payload.attemptVersion,
+  });
   if (row.payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
+    const principalId = effectiveQueuePrincipalId(row);
     deps.emitHumanSend({
       sessionId: row.sessionId,
       requestId: operationId,
+      submissionId: effectiveQueueSubmissionId(row),
+      ...(principalId && { principalId }),
       phase: 'failed',
       code,
       deliveryUnknown: code === 'delivery_unknown',
@@ -199,9 +217,14 @@ async function dispatchClaimedDirect(
   deps: SendNowDeps,
   row: StoredQueuedMessageRow,
   detail: Detail,
+  options?: { notifyBeforeDispatch?: boolean; alreadyTracked?: boolean },
 ): Promise<SendQueuedMessageNowResult> {
+  const releaseAttempt = options?.alreadyTracked ? undefined : deps.trackActiveAttempt?.(row);
   let lifecycleStarted = false;
   try {
+    if (options?.notifyBeforeDispatch) {
+      await deps.notifyQueueChanged(row.sessionId);
+    }
     const receipt = await dispatchQueuedRow(deps, row, detail, {
       rethrowOnFailure: true,
       onHumanLifecycleStarted: () => {
@@ -220,11 +243,17 @@ async function dispatchClaimedDirect(
       throw brokerDetachedDeliveryUnknown();
     }
     if (isTransientDrainError(error)) {
-      await deps.store.requeue(row.id);
+      await deps.store.requeue(row.id, {
+        attemptOperationId: row.requestId,
+        attemptVersion: row.payload.attemptVersion,
+      });
       if (lifecycleStarted && deps.humanSendLifecycleListeners.size) {
+        const principalId = effectiveQueuePrincipalId(row);
         deps.emitHumanSend({
           sessionId: row.sessionId,
           requestId: row.requestId,
+          submissionId: effectiveQueueSubmissionId(row),
+          ...(principalId && { principalId }),
           phase: 'failed',
           code: error instanceof PierError ? error.code : 'send_in_progress',
         });
@@ -237,6 +266,8 @@ async function dispatchClaimedDirect(
     }
     await markFailedAndNotify(deps, row, row.requestId, error);
     throw error;
+  } finally {
+    releaseAttempt?.();
   }
 }
 
@@ -293,8 +324,7 @@ async function interruptAndPrioritize(
         }
       }
       const claimed = assertClaimOutcome(claimResult);
-      await deps.notifyQueueChanged(sessionId);
-      return dispatchClaimedDirect(deps, claimed, freshDetail);
+      return dispatchClaimedDirect(deps, claimed, freshDetail, { notifyBeforeDispatch: true });
     }
     throw unavailableError(
       error instanceof PierError
@@ -316,6 +346,7 @@ export async function sendQueuedMessageNow(
   deps: SendNowDeps,
   sessionId: string,
   queuedId: string,
+  intent?: SendQueuedMessageNowIntent,
 ): Promise<SendQueuedMessageNowResult> {
   const existing = assertTargetQueuedStatus(await deps.store.findById(sessionId, queuedId));
   const detail = await readLiveDetail(deps, sessionId);
@@ -324,61 +355,119 @@ export async function sendQueuedMessageNow(
   if (blocked) throw unavailableError(blocked);
 
   const hasActiveSend = Boolean(await deps.journal.hasActiveSend?.(sessionId));
+  const isIdleReady =
+    isDetailReadyForDrain(detail) && detail.access.mode === 'reply' && !hasActiveSend;
 
-  // Case 1: Session is idle and ready -> claim target row and dispatch directly.
-  if (isDetailReadyForDrain(detail) && detail.access.mode === 'reply' && !hasActiveSend) {
-    const claimed = assertClaimOutcome(await deps.store.claimById(sessionId, queuedId));
-    await deps.notifyQueueChanged(sessionId);
-    return dispatchClaimedDirect(deps, claimed, detail);
+  // Explicit intent validation: never silently escalate a stale steer/direct/interrupt
+  // intent onto a different active turn (e.g. T1 ended -> T2 started).
+  if (intent) {
+    if (intent.mode === 'direct') {
+      if (!isIdleReady) {
+        throw intentConflictError('会话已进入新的活跃轮次，无法直接发送，请刷新后确认操作。');
+      }
+      const claimed = assertClaimOutcome(await deps.store.claimById(sessionId, queuedId));
+      return dispatchClaimedDirect(deps, claimed, detail, { notifyBeforeDispatch: true });
+    }
+    if (intent.mode === 'steer') {
+      if (
+        hasActiveSend ||
+        !detail.steerableTurnId ||
+        detail.steerableTurnId !== intent.turnId ||
+        hasExplicitQueueReplySettings(existing.payload.settings)
+      ) {
+        throw intentConflictError(
+          '当前活跃轮次已变化或不再支持直接插入，未执行打断，请刷新后确认操作。',
+        );
+      }
+      return executeSteerNow(deps, sessionId, queuedId, detail, detail.steerableTurnId, true);
+    }
+    if (intent.mode === 'interrupt') {
+      if (!detail.interruptibleTurnId || detail.interruptibleTurnId !== intent.turnId) {
+        throw intentConflictError('目标可打断轮次已变化，未打断当前轮次，请刷新后确认操作。');
+      }
+      return interruptAndPrioritize(deps, sessionId, queuedId, detail.interruptibleTurnId);
+    }
   }
 
-  // Case 2: Session supports live steer and queued row carries no explicit reply settings.
+  // Legacy (intent omitted): preserve safe dispatch order without unexpected behavior changes.
+  if (isIdleReady) {
+    const claimed = assertClaimOutcome(await deps.store.claimById(sessionId, queuedId));
+    return dispatchClaimedDirect(deps, claimed, detail, { notifyBeforeDispatch: true });
+  }
+
   if (
     detail.steerableTurnId &&
     !hasActiveSend &&
     !hasExplicitQueueReplySettings(existing.payload.settings)
   ) {
-    const steerRequestId = deterministicUuid(
-      'queue-send-now-steer',
+    return executeSteerNow(deps, sessionId, queuedId, detail, detail.steerableTurnId, false);
+  }
+
+  if (detail.interruptibleTurnId) {
+    return interruptAndPrioritize(deps, sessionId, queuedId, detail.interruptibleTurnId);
+  }
+
+  throw unavailableError(
+    hasActiveSend
+      ? '当前会话有消息正在投递中，请稍候再试。'
+      : '当前会话正在运行且不支持插话或中断，请等待当前轮次完成。',
+  );
+}
+
+async function executeSteerNow(
+  deps: SendNowDeps,
+  sessionId: string,
+  queuedId: string,
+  detail: Detail,
+  steerableTurnId: string,
+  strictIntent: boolean,
+): Promise<SendQueuedMessageNowResult> {
+  const steerRequestId = deterministicUuid(
+    'queue-send-now-steer',
+    sessionId,
+    queuedId,
+    steerableTurnId,
+  );
+  const claimed = assertClaimOutcome(
+    await deps.store.claimById(sessionId, queuedId, steerRequestId),
+  );
+  const releaseAttempt = deps.trackActiveAttempt?.(claimed);
+  let lifecycleStarted = false;
+  try {
+    await deps.notifyQueueChanged(sessionId);
+    const receipt = await dispatchQueuedRow(deps, claimed, detail, {
+      delivery: { mode: 'steer', turnId: steerableTurnId },
+      requestIdOverride: steerRequestId,
+      rethrowOnFailure: true,
+      onHumanLifecycleStarted: () => {
+        lifecycleStarted = true;
+      },
+    });
+    await deps.untrackIfEmpty(sessionId);
+    return {
       sessionId,
       queuedId,
-      detail.steerableTurnId,
-    );
-    const claimed = assertClaimOutcome(
-      await deps.store.claimById(sessionId, queuedId, steerRequestId),
-    );
-    await deps.notifyQueueChanged(sessionId);
-    let lifecycleStarted = false;
-    try {
-      const receipt = await dispatchQueuedRow(deps, claimed, detail, {
-        delivery: { mode: 'steer', turnId: detail.steerableTurnId },
-        requestIdOverride: steerRequestId,
-        rethrowOnFailure: true,
-        onHumanLifecycleStarted: () => {
-          lifecycleStarted = true;
-        },
-      });
-      await deps.untrackIfEmpty(sessionId);
-      return {
-        sessionId,
-        queuedId,
-        mode: 'steered',
-        ...(receipt && { receipt }),
-      };
-    } catch (error) {
-      if (error instanceof BrokerDetachedError) {
-        // Leave row in `dispatching` with persisted `activeRequestId` for reconciliation/restart recovery.
-        throw brokerDetachedDeliveryUnknown();
+      mode: 'steered',
+      ...(receipt && { receipt }),
+    };
+  } catch (error) {
+    if (error instanceof BrokerDetachedError) {
+      // Leave row in `dispatching` with persisted `activeRequestId` for reconciliation/restart recovery.
+      throw brokerDetachedDeliveryUnknown();
+    }
+    if (isPreDeliverySteerError(error)) {
+      if (lifecycleStarted && deps.humanSendLifecycleListeners.size) {
+        const principalId = effectiveQueuePrincipalId(claimed);
+        deps.emitHumanSend({
+          sessionId,
+          requestId: steerRequestId,
+          submissionId: effectiveQueueSubmissionId(claimed),
+          ...(principalId && { principalId }),
+          phase: 'failed',
+          code: error.code,
+        });
       }
-      if (isPreDeliverySteerError(error)) {
-        if (lifecycleStarted && deps.humanSendLifecycleListeners.size) {
-          deps.emitHumanSend({
-            sessionId,
-            requestId: steerRequestId,
-            phase: 'failed',
-            code: error.code,
-          });
-        }
+      if (!strictIntent) {
         const freshDetail = await readLiveDetail(deps, sessionId);
         const stillHasActiveSend = Boolean(await deps.journal.hasActiveSend?.(sessionId));
         const freshBlocked = checkSendNowBlockedReason(freshDetail);
@@ -391,32 +480,31 @@ export async function sendQueuedMessageNow(
           await deps.store.setActiveRequestId(claimed.id, undefined);
           const directRow: StoredQueuedMessageRow = {
             ...claimed,
-            payload: { ...claimed.payload, activeRequestId: undefined },
+            payload: {
+              ...claimed.payload,
+              activeRequestId: undefined,
+              attemptOperationId: undefined,
+            },
           };
-          return dispatchClaimedDirect(deps, directRow, freshDetail);
+          return await dispatchClaimedDirect(deps, directRow, freshDetail, {
+            alreadyTracked: true,
+          });
         }
-        // Never silently escalate a user-intended non-interrupting steer into an interrupt.
-        await deps.store.requeue(claimed.id);
-        await deps.notifyQueueChanged(sessionId);
-        throw unavailableError(
-          freshBlocked ?? error.message ?? '当前轮次暂不支持热插话，消息已保留在队列中。',
-        );
       }
-      // Ambiguous or non-pre-delivery failure (including `delivery_unknown`): fail closed, NEVER requeue.
-      await markFailedAndNotify(deps, claimed, steerRequestId, error);
-      throw error;
+      // Never silently escalate a user-intended non-interrupting steer into an interrupt.
+      await deps.store.requeue(claimed.id, {
+        attemptOperationId: steerRequestId,
+        attemptVersion: claimed.payload.attemptVersion,
+      });
+      await deps.notifyQueueChanged(sessionId);
+      throw strictIntent
+        ? intentConflictError('当前轮次已结束或不再支持直接插入，未执行打断，请刷新后确认操作。')
+        : unavailableError(error.message ?? '当前轮次暂不支持热插话，消息已保留在队列中。');
     }
+    // Ambiguous or non-pre-delivery failure (including `delivery_unknown`): fail closed, NEVER requeue.
+    await markFailedAndNotify(deps, claimed, steerRequestId, error);
+    throw error;
+  } finally {
+    releaseAttempt?.();
   }
-
-  // Case 3: Session is running and interruptible -> prioritize to head + interrupt current turn + schedule drain.
-  if (detail.interruptibleTurnId) {
-    return interruptAndPrioritize(deps, sessionId, queuedId, detail.interruptibleTurnId);
-  }
-
-  // Case 4: Not idle, not steerable, not interruptible -> fail closed with clear reason.
-  throw unavailableError(
-    hasActiveSend
-      ? '当前会话有消息正在投递中，请稍候再试。'
-      : '当前会话正在运行且不支持插话或中断，请等待当前轮次完成。',
-  );
 }

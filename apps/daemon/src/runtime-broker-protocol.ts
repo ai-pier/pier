@@ -249,7 +249,7 @@ export function deserializePierError(error: WireError) {
 export const encodeBrokerImage = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 export const decodeBrokerImage = (encoded: string): Uint8Array => Buffer.from(encoded, 'base64');
 
-export type BrokerEventEnvelope = { epoch: string; seq: number } & (
+export type BrokerEventEnvelope = { epoch: string; seq: number; durableSeq?: number } & (
   | { type: 'native_change'; agent: string; sessionId: string; change: NativeChange }
   | {
       type: 'stream_update';

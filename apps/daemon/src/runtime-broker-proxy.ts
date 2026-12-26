@@ -385,12 +385,19 @@ export async function dispatchBrokerHostCall(
   }
 }
 
+/**
+ * Tracks `NativeChange` objects whose durable `transition`/`history` writes have
+ * already been awaited in `applyBrokerEvent`, so `NativeObserver` does not repeat
+ * the same DB write asynchronously while still updating live hints and scheduling.
+ */
+export const persistedBrokerChanges = new WeakSet<NativeChange>();
+
 export async function applyBrokerEvent(params: {
   event: BrokerEventEnvelope;
   epoch: string;
   cursor: number;
   events: EventStorage;
-  observers: Map<string, (change: NativeChange) => void>;
+  observers: Map<string, (change: NativeChange) => void | Promise<void>>;
   hints: Map<string, NativeChange[]>;
 }): Promise<number> {
   const { event, epoch, cursor, events, observers, hints } = params;
@@ -399,15 +406,26 @@ export async function applyBrokerEvent(params: {
   if (event.type === 'stream_update') {
     await events.applyBrokerStream(epoch, event.seq, event.session, event.request, event.update);
   } else {
+    // Persist durable transition/history facts BEFORE invoking observers or advancing
+    // the replay cursor so a storage failure blocks cumulative ACK advancement.
+    const { change } = event;
+    if (change.transition) {
+      await events.queueNative(event.sessionId, change.transition);
+    }
+    const turnId = change.changedTurn ?? change.transition?.turnId;
+    if (change.historyRewritten) {
+      await events.queueHistory(event.sessionId, '');
+    } else if (turnId) {
+      await events.queueHistory(event.sessionId, turnId);
+    }
+    persistedBrokerChanges.add(change);
+
     const listener = observers.get(event.agent);
-    if (listener) listener(event.change);
-    else {
-      // Serve registers its observer onReady. A second restart before that hook
-      // must not lose a terminal transition once the replay cursor is committed.
-      if (event.change.transition)
-        await events.queueNative(event.sessionId, event.change.transition);
+    if (listener) {
+      await listener(change);
+    } else {
       const list = hints.get(event.agent) ?? [];
-      list.push(event.change);
+      list.push(change);
       hints.set(event.agent, list);
     }
     await events.advanceBrokerCursor(epoch, event.seq);

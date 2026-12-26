@@ -1,15 +1,20 @@
-import { PierError, sessionQueueLimits } from '@ai-pier/core';
+import { PierError, sessionQueueLimits, type Receipt } from '@ai-pier/core';
 import {
   assertExistingQueueRowMatches,
+  effectiveQueueOperationId,
   generateQueuedMessageId,
   mapSessionQueueRow,
+  matchesAttemptGuard,
   serializeQueuePayload,
   withPayloadActiveRequestId,
+  withPayloadReceipt,
   type CancelQueuedMessageOutcome,
   type ClaimQueuedMessageByIdResult,
   type EnqueueSessionMessageInput,
   type EnqueueSessionMessageResult,
+  type MarkDeliveredOptions,
   type PrioritizeQueuedMessageOutcome,
+  type QueueAttemptGuard,
   type RawSessionQueueRow,
   type SessionQueueStore,
   type StoredQueuedMessageRow,
@@ -18,7 +23,11 @@ import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
 
+const QUEUE_COLS =
+  'id, session_id, request_id, owner_id, seq, payload_json, status, error_code, error_message, created_at, updated_at';
+
 export class PostgresSessionQueueStore implements SessionQueueStore {
+  readonly sharedMultiInstance = true;
   private readonly runner: PgRunner;
   private readonly tables: PostgresTableNames;
 
@@ -37,8 +46,7 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
     requestId: string,
   ): Promise<RawSessionQueueRow | undefined> {
     const res = await executor.query<RawSessionQueueRow & Record<string, unknown>>(
-      `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
-              error_code, error_message, created_at, updated_at
+      `SELECT ${QUEUE_COLS}
        FROM ${this.tables.sessionMessageQueue}
        WHERE request_id = $1`,
       [requestId],
@@ -68,7 +76,12 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
       const existingRaw = await this.findRawByRequestId(tx, input.requestId);
       if (existingRaw) {
         const existing = mapSessionQueueRow(existingRaw);
-        assertExistingQueueRowMatches(existing, input.sessionId, input.payload.digest);
+        assertExistingQueueRowMatches(
+          existing,
+          input.sessionId,
+          input.payload.digest,
+          input.legacyDigest,
+        );
         const position =
           existing.status === 'delivered'
             ? 0
@@ -144,8 +157,7 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
 
   async listActive(sessionId: string): Promise<StoredQueuedMessageRow[]> {
     const res = await this.runner.query<RawSessionQueueRow & Record<string, unknown>>(
-      `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
-              error_code, error_message, created_at, updated_at
+      `SELECT ${QUEUE_COLS}
        FROM ${this.tables.sessionMessageQueue}
        WHERE session_id = $1 AND status IN ('queued', 'dispatching')
        ORDER BY seq ASC`,
@@ -166,11 +178,43 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
 
   async listDispatching(): Promise<StoredQueuedMessageRow[]> {
     const res = await this.runner.query<RawSessionQueueRow & Record<string, unknown>>(
-      `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
-              error_code, error_message, created_at, updated_at
+      `SELECT ${QUEUE_COLS}
        FROM ${this.tables.sessionMessageQueue}
        WHERE status = 'dispatching'
        ORDER BY session_id ASC, seq ASC`,
+    );
+    return res.rows.map(mapSessionQueueRow);
+  }
+
+  async listDispatchingSessions(): Promise<string[]> {
+    const res = await this.runner.query<{ session_id: string }>(
+      `SELECT DISTINCT session_id
+       FROM ${this.tables.sessionMessageQueue}
+       WHERE status = 'dispatching'
+       ORDER BY session_id ASC`,
+    );
+    return res.rows.map((row) => String(row.session_id));
+  }
+
+  async listDispatchingForDevice(deviceId: string): Promise<StoredQueuedMessageRow[]> {
+    const prefix = `device.${deviceId}.`;
+    const res = await this.runner.query<RawSessionQueueRow & Record<string, unknown>>(
+      `SELECT ${QUEUE_COLS}
+       FROM ${this.tables.sessionMessageQueue}
+       WHERE status = 'dispatching' AND LEFT(session_id, $1) = $2
+       ORDER BY session_id ASC, seq ASC`,
+      [prefix.length, prefix],
+    );
+    return res.rows.map(mapSessionQueueRow);
+  }
+
+  async listDispatchingForSession(sessionId: string): Promise<StoredQueuedMessageRow[]> {
+    const res = await this.runner.query<RawSessionQueueRow & Record<string, unknown>>(
+      `SELECT ${QUEUE_COLS}
+       FROM ${this.tables.sessionMessageQueue}
+       WHERE status = 'dispatching' AND session_id = $1
+       ORDER BY seq ASC`,
+      [sessionId],
     );
     return res.rows.map(mapSessionQueueRow);
   }
@@ -193,13 +237,30 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
 
   async findById(sessionId: string, id: string): Promise<StoredQueuedMessageRow | undefined> {
     const res = await this.runner.query<RawSessionQueueRow & Record<string, unknown>>(
-      `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
-              error_code, error_message, created_at, updated_at
+      `SELECT ${QUEUE_COLS}
        FROM ${this.tables.sessionMessageQueue}
        WHERE id = $1 AND session_id = $2`,
       [id, sessionId],
     );
     return res.rows[0] ? mapSessionQueueRow(res.rows[0]) : undefined;
+  }
+
+  async findFailedUnknownByOperationId(
+    operationId: string,
+  ): Promise<StoredQueuedMessageRow | undefined> {
+    const res = await this.runner.query<RawSessionQueueRow & Record<string, unknown>>(
+      `SELECT ${QUEUE_COLS}
+       FROM ${this.tables.sessionMessageQueue}
+       WHERE status = 'failed' AND error_code = 'delivery_unknown'
+       ORDER BY updated_at DESC`,
+    );
+    for (const raw of res.rows) {
+      const mapped = mapSessionQueueRow(raw);
+      if (mapped.requestId === operationId || effectiveQueueOperationId(mapped) === operationId) {
+        return mapped;
+      }
+    }
+    return undefined;
   }
 
   async claimNext(sessionId: string): Promise<StoredQueuedMessageRow | undefined> {
@@ -215,8 +276,7 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
       if (dispatching.rows.length > 0) return undefined;
 
       const headRes = await tx.query<RawSessionQueueRow & Record<string, unknown>>(
-        `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
-                error_code, error_message, created_at, updated_at
+        `SELECT ${QUEUE_COLS}
          FROM ${this.tables.sessionMessageQueue}
          WHERE session_id = $1 AND status = 'queued'
          ORDER BY seq ASC
@@ -228,17 +288,23 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
       if (!head) return undefined;
 
       const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadActiveRequestId(
+        String(head.payload_json),
+        String(head.request_id),
+        { incrementAttemptVersion: true },
+      );
       const updated = await tx.query<{ id: string }>(
         `UPDATE ${this.tables.sessionMessageQueue}
-         SET status = 'dispatching', updated_at = $1
-         WHERE id = $2 AND status = 'queued'
+         SET status = 'dispatching', payload_json = $1, updated_at = $2
+         WHERE id = $3 AND status = 'queued'
          RETURNING id`,
-        [now, head.id],
+        [nextPayloadJson, now, head.id],
       );
       if (!updated.rows.length) return undefined;
 
       return mapSessionQueueRow({
         ...head,
+        payload_json: nextPayloadJson,
         status: 'dispatching',
         updated_at: now,
       });
@@ -253,8 +319,7 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
     return this.runner.transaction(async (tx) => {
       await this.lockSessionInTx(sessionId, tx);
       const targetRes = await tx.query<RawSessionQueueRow & Record<string, unknown>>(
-        `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
-                error_code, error_message, created_at, updated_at
+        `SELECT ${QUEUE_COLS}
          FROM ${this.tables.sessionMessageQueue}
          WHERE id = $1 AND session_id = $2
          FOR UPDATE`,
@@ -277,7 +342,8 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
       const now = new Date().toISOString();
       const nextPayloadJson = withPayloadActiveRequestId(
         String(target.payload_json),
-        activeRequestId,
+        activeRequestId ?? String(target.request_id),
+        { incrementAttemptVersion: true },
       );
       const updated = await tx.query<{ id: string }>(
         `UPDATE ${this.tables.sessionMessageQueue}
@@ -370,10 +436,10 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
     });
   }
 
-  async requeue(id: string): Promise<boolean> {
+  async requeue(id: string, guard?: QueueAttemptGuard): Promise<boolean> {
     return this.runner.transaction(async (tx) => {
-      const targetRes = await tx.query<{ payload_json: string }>(
-        `SELECT payload_json
+      const targetRes = await tx.query<RawSessionQueueRow & Record<string, unknown>>(
+        `SELECT ${QUEUE_COLS}
          FROM ${this.tables.sessionMessageQueue}
          WHERE id = $1 AND status = 'dispatching'
          FOR UPDATE`,
@@ -381,41 +447,94 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
       );
       const target = targetRes.rows[0];
       if (!target) return false;
+      const mapped = mapSessionQueueRow(target);
+      if (!matchesAttemptGuard(mapped, guard)) return false;
       const now = new Date().toISOString();
-      const nextPayloadJson = withPayloadActiveRequestId(String(target.payload_json), undefined);
+      const nextPayloadJson = withPayloadActiveRequestId(String(target.payload_json), undefined, {
+        clearClaimLease: true,
+      });
       const res = await tx.query<{ id: string }>(
         `UPDATE ${this.tables.sessionMessageQueue}
          SET status = 'queued', payload_json = $1, updated_at = $2
-         WHERE id = $3 AND status = 'dispatching'
+         WHERE id = $3 AND status = 'dispatching' AND payload_json = $4
          RETURNING id`,
-        [nextPayloadJson, now, id],
+        [nextPayloadJson, now, id, target.payload_json],
       );
-      return res.rows.length > 0;
+      return res.rows.length === 1;
     });
   }
 
-  async markDelivered(id: string): Promise<boolean> {
-    const now = new Date().toISOString();
-    const res = await this.runner.query<{ id: string }>(
-      `UPDATE ${this.tables.sessionMessageQueue}
-       SET status = 'delivered', error_code = NULL, error_message = NULL, updated_at = $1
-       WHERE id = $2 AND status IN ('dispatching', 'queued')
-       RETURNING id`,
-      [now, id],
-    );
-    return res.rows.length > 0;
+  async markDelivered(
+    id: string,
+    receipt?: Receipt,
+    guard?: QueueAttemptGuard,
+    options?: MarkDeliveredOptions,
+  ): Promise<boolean> {
+    return this.runner.transaction(async (tx) => {
+      const targetRes = await tx.query<RawSessionQueueRow & Record<string, unknown>>(
+        `SELECT ${QUEUE_COLS}
+         FROM ${this.tables.sessionMessageQueue}
+         WHERE id = $1
+         FOR UPDATE`,
+        [id],
+      );
+      const target = targetRes.rows[0];
+      if (!target) return false;
+      const canUpgradeUnknown =
+        options?.allowUpgradeFromUnknownFailed === true &&
+        target.status === 'failed' &&
+        target.error_code === 'delivery_unknown';
+      const allowedStatus = guard
+        ? target.status === 'dispatching' || canUpgradeUnknown
+        : target.status === 'dispatching' || target.status === 'queued' || canUpgradeUnknown;
+      if (!allowedStatus) return false;
+      const mapped = mapSessionQueueRow(target);
+      if (!matchesAttemptGuard(mapped, guard)) return false;
+      const now = new Date().toISOString();
+      const nextPayloadJson = withPayloadReceipt(String(target.payload_json), receipt);
+      const res = await tx.query<{ id: string }>(
+        `UPDATE ${this.tables.sessionMessageQueue}
+         SET status = 'delivered', payload_json = $1, error_code = NULL, error_message = NULL, updated_at = $2
+         WHERE id = $3 AND status = $4 AND payload_json = $5
+         RETURNING id`,
+        [nextPayloadJson, now, id, target.status, target.payload_json],
+      );
+      return res.rows.length === 1;
+    });
   }
 
-  async markFailed(id: string, errorCode: string, errorMessage: string): Promise<boolean> {
-    const now = new Date().toISOString();
-    const res = await this.runner.query<{ id: string }>(
-      `UPDATE ${this.tables.sessionMessageQueue}
-       SET status = 'failed', error_code = $1, error_message = $2, updated_at = $3
-       WHERE id = $4 AND status IN ('dispatching', 'queued')
-       RETURNING id`,
-      [errorCode, errorMessage, now, id],
-    );
-    return res.rows.length > 0;
+  async markFailed(
+    id: string,
+    errorCode: string,
+    errorMessage: string,
+    guard?: QueueAttemptGuard,
+  ): Promise<boolean> {
+    return this.runner.transaction(async (tx) => {
+      const targetRes = await tx.query<RawSessionQueueRow & Record<string, unknown>>(
+        `SELECT ${QUEUE_COLS}
+         FROM ${this.tables.sessionMessageQueue}
+         WHERE id = $1
+         FOR UPDATE`,
+        [id],
+      );
+      const target = targetRes.rows[0];
+      if (!target) return false;
+      const allowedStatus = guard
+        ? target.status === 'dispatching'
+        : target.status === 'dispatching' || target.status === 'queued';
+      if (!allowedStatus) return false;
+      const mapped = mapSessionQueueRow(target);
+      if (!matchesAttemptGuard(mapped, guard)) return false;
+      const now = new Date().toISOString();
+      const res = await tx.query<{ id: string }>(
+        `UPDATE ${this.tables.sessionMessageQueue}
+         SET status = 'failed', error_code = $1, error_message = $2, updated_at = $3
+         WHERE id = $4 AND status = $5 AND payload_json = $6
+         RETURNING id`,
+        [errorCode, errorMessage, now, id, target.status, target.payload_json],
+      );
+      return res.rows.length === 1;
+    });
   }
 
   async cancel(sessionId: string, id: string): Promise<CancelQueuedMessageOutcome> {

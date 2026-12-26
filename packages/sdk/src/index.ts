@@ -108,6 +108,7 @@ export type {
   QueuedMessageSenderKind,
   SessionQueueListResult,
   SessionQueueCancelResult,
+  SendQueuedMessageNowIntent,
   SendQueuedMessageNowMode,
   SendQueuedMessageNowResult,
   Session,

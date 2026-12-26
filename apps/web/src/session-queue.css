@@ -92,18 +92,37 @@
   transform: rotate(180deg);
 }
 
+.session-queue-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .session-queue-error {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  margin: 0 10px 8px;
+  margin: 0;
   padding: 6px 9px;
   border-radius: var(--radius-sm);
   background: var(--tone-danger-bg);
   border: 1px solid var(--tone-danger-border);
   color: var(--tone-danger);
   font-size: 12px;
+  line-height: 1.4;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.session-queue-error-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .session-queue-error-close {
@@ -113,6 +132,7 @@
   padding: 0 4px;
   font-size: 14px;
   line-height: 1;
+  flex-shrink: 0;
 }
 
 .session-queue-list {

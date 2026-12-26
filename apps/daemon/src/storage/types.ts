@@ -104,7 +104,11 @@ export interface PendingOperationSecurity {
   maxPermissionMode?: string;
   isolation?: SetSessionIsolationInput;
   sessionCreated?: Omit<PendingSessionCreated, 'sessionId'>;
-  humanSend?: { delivery: 'start' | 'steer' | 'queue' };
+  humanSend?: {
+    delivery: 'start' | 'steer' | 'queue';
+    submissionId?: string;
+    principalId?: string;
+  };
 }
 
 export interface RememberPermissionOptions {
@@ -129,7 +133,11 @@ export interface ReconciledOperationEvent {
   sessionId: string;
   kind: Operation['kind'];
   outcome: OperationOutcome;
-  humanSend?: { delivery: 'start' | 'steer' | 'queue' };
+  humanSend?: {
+    delivery: 'start' | 'steer' | 'queue';
+    submissionId?: string;
+    principalId?: string;
+  };
 }
 
 export interface RuntimeBindings {
@@ -141,6 +149,12 @@ export interface RuntimeBindings {
 export interface JournalDispatchScope {
   cwd: string;
   kind: Operation['kind'];
+  /**
+   * Authorized original client text before dynamic plugin prompt contributions.
+   * When provided, idempotency digests bind to this intent so plugin prompt
+   * drift across replays never triggers false `request_conflict`.
+   */
+  identityText?: string;
   delivery?: TurnDelivery;
   /**
    * Client-owned delivery as received before daemon-synthesized steer promotion

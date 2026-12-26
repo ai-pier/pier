@@ -5,6 +5,7 @@ import {
   type QueuedMessage,
   type Receipt,
   type ReplySettings,
+  type SendQueuedMessageNowIntent,
   type SendQueuedMessageNowResult,
   type TurnDelivery,
 } from '@ai-pier/core';
@@ -17,10 +18,12 @@ import type { ProviderStore } from './provider-store.ts';
 import type { RoutingService } from './routing/service.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import type { HubEventBus } from './storage/event-bus.ts';
-import type { EventSessionScope, EventStorage } from './storage/event-types.ts';
+import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage, ReconciledOperationEvent } from './storage/types.ts';
 import {
   effectiveQueueOperationId,
+  effectiveQueuePrincipalId,
+  effectiveQueueSubmissionId,
   toQueuedMessage,
   type CancelQueuedMessageOutcome,
   type EnqueueSessionMessageInput,
@@ -33,9 +36,14 @@ import {
   extractNativeIdFromSessionId,
   isBusyActivityState,
   isDetailQueueable,
-  isDetailReadyForDrain,
   projectQueueOntoDetail,
 } from './session-queue-dispatch.ts';
+import {
+  applyReconciledOperationToQueue,
+  notifySessionQueueChanged,
+  probeSessionReadyForDrain,
+  reconcileDispatchingRows,
+} from './session-queue-recovery.ts';
 import { sendQueuedMessageNow } from './session-queue-send-now.ts';
 
 export {
@@ -74,6 +82,7 @@ export interface SessionQueueManagerDeps {
   emitHumanSend(event: HumanSendLifecycleEvent): void;
   humanSendLifecycleListeners: ReadonlySet<(event: HumanSendLifecycleEvent) => void>;
   readRecordedOperation(requestId: string): Promise<Operation>;
+  onBrokerReconnected?: (listener: () => void) => () => void;
   isDraining(): boolean;
   log: {
     info(fields: Record<string, unknown>, msg: string): void;
@@ -85,6 +94,10 @@ export interface SessionQueueManagerDeps {
 export class SessionQueueManager {
   private readonly deps: SessionQueueManagerDeps;
   private readonly activeQueuedSessions = new Set<string>();
+  private readonly activeAttempts = new Map<
+    string,
+    { attemptOperationId: string; attemptVersion?: number }
+  >();
   private readonly drainingSessions = new Set<string>();
   private readonly scheduledTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly unsubscribers: Array<() => void> = [];
@@ -141,10 +154,20 @@ export class SessionQueueManager {
       this.unsubscribers.push(
         this.deps.hub.onDeviceStatusChange(({ deviceId, online }) => {
           if (!online || this.stopped) return;
+          void this.reconcileDispatchingForDevice(deviceId).catch(() => {});
           const prefix = `device.${deviceId}.`;
           for (const sid of this.activeQueuedSessions) {
             if (sid.startsWith(prefix)) this.scheduleDrain(sid, 100);
           }
+        }),
+      );
+    }
+
+    if (this.deps.onBrokerReconnected) {
+      this.unsubscribers.push(
+        this.deps.onBrokerReconnected(() => {
+          if (this.stopped) return;
+          void this.reconcileDispatchingLocal().catch(() => {});
         }),
       );
     }
@@ -206,21 +229,24 @@ export class SessionQueueManager {
     const nativeId = extractNativeIdFromSessionId(input.sessionId);
 
     if (result.row.status === 'delivered') {
+      if (result.row.payload.receipt) {
+        return {
+          result,
+          receipt: { ...result.row.payload.receipt, clientMessageId: input.requestId },
+        };
+      }
+      const attemptOpId = effectiveQueueOperationId(result.row);
       try {
-        const op = await this.readAuthoritativeOperation(input.sessionId, input.requestId);
+        const op = await this.readAuthoritativeOperation(input.sessionId, attemptOpId);
         if (op?.state === 'completed' && op.receipt) {
-          return { result, receipt: op.receipt };
+          return { result, receipt: { ...op.receipt, clientMessageId: input.requestId } };
         }
       } catch {
-        // Fall back to deterministic receipt when operation record was pruned.
+        // Fall back to deterministic receipt only when operation record was pruned.
       }
       return {
         result,
-        receipt: {
-          nativeId,
-          sessionId: input.sessionId,
-          clientMessageId: input.requestId,
-        },
+        receipt: { nativeId, sessionId: input.sessionId, clientMessageId: input.requestId },
       };
     }
 
@@ -276,9 +302,12 @@ export class SessionQueueManager {
     const outcome = await this.deps.store.cancel(sessionId, queuedId);
     if (outcome === 'cancelled') {
       if (existing?.payload.isHumanSend && this.deps.humanSendLifecycleListeners.size) {
+        const principalId = effectiveQueuePrincipalId(existing);
         this.deps.emitHumanSend({
           sessionId,
           requestId: existing.requestId,
+          submissionId: effectiveQueueSubmissionId(existing),
+          ...(principalId && { principalId }),
           phase: 'failed',
           code: 'queue_cancelled',
         });
@@ -296,6 +325,7 @@ export class SessionQueueManager {
     return {
       store,
       service: this.deps.service,
+      hub: this.deps.hub,
       journal: this.deps.journal,
       events: this.deps.events,
       providerStore: this.deps.providerStore,
@@ -310,7 +340,30 @@ export class SessionQueueManager {
     };
   }
 
-  async sendNow(sessionId: string, queuedId: string): Promise<SendQueuedMessageNowResult> {
+  private trackActiveAttempt(row: StoredQueuedMessageRow): () => void {
+    const entry = {
+      attemptOperationId: effectiveQueueOperationId(row),
+      attemptVersion: row.payload.attemptVersion,
+    };
+    this.activeAttempts.set(row.id, entry);
+    return () => {
+      if (this.activeAttempts.get(row.id) === entry) {
+        this.activeAttempts.delete(row.id);
+      }
+    };
+  }
+
+  private isAttemptActiveInProcess(row: StoredQueuedMessageRow): boolean {
+    const active = this.activeAttempts.get(row.id);
+    if (!active) return false;
+    return active.attemptVersion === row.payload.attemptVersion;
+  }
+
+  async sendNow(
+    sessionId: string,
+    queuedId: string,
+    intent?: SendQueuedMessageNowIntent,
+  ): Promise<SendQueuedMessageNowResult> {
     const store = this.deps.store;
     if (!store) {
       throw new PierError('queue_unavailable', '当前服务实例未启用持久消息队列。', 503);
@@ -319,6 +372,7 @@ export class SessionQueueManager {
       {
         ...this.buildDispatchDeps(store),
         hub: this.deps.hub,
+        trackActiveAttempt: (row) => this.trackActiveAttempt(row),
         trackActiveSession: (sid) => {
           this.activeQueuedSessions.add(sid);
           this.syncBackstopTimer();
@@ -332,6 +386,7 @@ export class SessionQueueManager {
       },
       sessionId,
       queuedId,
+      intent,
     );
   }
 
@@ -379,9 +434,13 @@ export class SessionQueueManager {
 
   private async refreshQueuedSessionSet(): Promise<void> {
     if (!this.deps.store) return;
-    const ids = await this.deps.store.listQueuedSessionIds();
+    const [queuedIds, dispatchingIds] = await Promise.all([
+      this.deps.store.listQueuedSessionIds(),
+      this.deps.store.listDispatchingSessions(),
+    ]);
     this.activeQueuedSessions.clear();
-    for (const id of ids) this.activeQueuedSessions.add(id);
+    for (const id of queuedIds) this.activeQueuedSessions.add(id);
+    for (const id of dispatchingIds) this.activeQueuedSessions.add(id);
     this.syncBackstopTimer();
   }
 
@@ -400,134 +459,102 @@ export class SessionQueueManager {
     }
   }
 
+  private async syncActiveSession(sid: string, options: { scheduleAfter: boolean }): Promise<void> {
+    const store = this.deps.store;
+    if (!store) return;
+    if (await store.hasActive(sid)) {
+      this.activeQueuedSessions.add(sid);
+      this.syncBackstopTimer();
+      if (options.scheduleAfter) this.scheduleDrain(sid, 40);
+    } else if (this.activeQueuedSessions.delete(sid)) {
+      this.syncBackstopTimer();
+    }
+  }
+
+  private async reconcileRows(
+    rows: StoredQueuedMessageRow[],
+    options: {
+      scheduleAfter: boolean;
+      respectClaimLease?: boolean;
+      deferWithinClaimLease?: boolean;
+    },
+  ): Promise<void> {
+    const store = this.deps.store;
+    if (!store || !rows.length) return;
+    await reconcileDispatchingRows(
+      {
+        store,
+        readAuthoritativeOperation: (sid, reqId) => this.readAuthoritativeOperation(sid, reqId),
+        isAttemptActiveInProcess: (row) => this.isAttemptActiveInProcess(row),
+        isStopped: () => this.stopped,
+        notifyQueueChanged: (sid) => this.notifyQueueChanged(sid),
+        syncActiveSession: (sid, syncOpts) => this.syncActiveSession(sid, syncOpts),
+        log: this.deps.log,
+      },
+      rows,
+      options,
+    );
+  }
+
   private async recoverDispatching(): Promise<void> {
     const store = this.deps.store;
     if (!store) return;
-    const stuck = await store.listDispatching();
-    for (const row of stuck) {
-      const opId = effectiveQueueOperationId(row);
-      try {
-        const op = await this.readAuthoritativeOperation(row.sessionId, opId);
-        if (!op) {
-          await store.requeue(row.id);
-        } else if (op.state === 'completed') {
-          await store.markDelivered(row.id);
-        } else if (op.state === 'unknown') {
-          await store.markFailed(
-            row.id,
-            op.error?.code ?? 'delivery_unknown',
-            op.error?.message ?? '重启恢复时发现该投递状态未确认，为防重复已停止自动重发。',
-          );
-        } else if (op.state === 'failed') {
-          await store.markFailed(
-            row.id,
-            op.error?.code ?? 'send_failed',
-            op.error?.message ?? '排队消息投递失败。',
-          );
-        }
-      } catch (error) {
-        this.deps.log.warn(
-          {
-            sessionId: row.sessionId,
-            queuedId: row.id,
-            operationId: opId,
-            code: error instanceof PierError ? error.code : 'queue_recovery_failed',
-          },
-          'pier.queue.recovery_check_failed',
-        );
-      }
-    }
+    await this.reconcileRows(await store.listDispatching(), {
+      scheduleAfter: false,
+      respectClaimLease: Boolean(store.sharedMultiInstance),
+    });
+  }
+
+  async reconcileDispatchingForDevice(deviceId: string): Promise<void> {
+    const store = this.deps.store;
+    if (!store || this.stopped) return;
+    await this.reconcileRows(await store.listDispatchingForDevice(deviceId), {
+      scheduleAfter: true,
+      respectClaimLease: true,
+    });
+  }
+
+  async reconcileDispatchingLocal(): Promise<void> {
+    const store = this.deps.store;
+    if (!store || this.stopped) return;
+    const rows = (await store.listDispatching()).filter((row) => !parseRemote(row.sessionId));
+    await this.reconcileRows(rows, { scheduleAfter: true, respectClaimLease: true });
+  }
+
+  private async reconcileDispatchingForSession(sessionId: string): Promise<void> {
+    const store = this.deps.store;
+    if (!store || this.stopped) return;
+    const rows = await store.listDispatchingForSession(sessionId);
+    if (!rows.length) return;
+    await this.reconcileRows(rows, {
+      scheduleAfter: false,
+      respectClaimLease: true,
+      deferWithinClaimLease: true,
+    });
   }
 
   private async handleOperationReconciled(event: ReconciledOperationEvent): Promise<void> {
     const store = this.deps.store;
-    if (!store || this.stopped || event.kind !== 'message') return;
-    let row = await store.findByRequestId(event.requestId);
-    if (!row) {
-      const dispatching = await store.listDispatching();
-      row = dispatching.find((item) => item.payload.activeRequestId === event.requestId);
-    }
-    if (row && row.status === 'dispatching') {
-      if (event.outcome.state === 'completed') {
-        await store.markDelivered(row.id);
-      } else {
-        await store.markFailed(row.id, event.outcome.error.code, event.outcome.error.message);
-      }
-      await this.notifyQueueChanged(row.sessionId);
-    }
-    if (this.activeQueuedSessions.has(event.sessionId)) {
-      this.scheduleDrain(event.sessionId, 40);
-    }
-  }
-
-  private async resolveScope(sessionId: string): Promise<EventSessionScope | undefined> {
-    const tracked = await this.deps.events.trackedScope(sessionId);
-    if (tracked) return tracked;
-    const remote = parseRemote(sessionId);
-    if (remote && this.deps.hub) {
-      const found = (await this.deps.hub.store.get(remote.device))?.sessions.find(
-        (s) => s.id === remote.session,
-      );
-      if (found) return { id: sessionId, agent: found.agent, cwd: found.cwd };
-    }
-    try {
-      const list = await this.deps.directory.read();
-      const found = list.sessions.find((s) => s.id === sessionId);
-      if (found) return { id: sessionId, agent: found.agent, cwd: found.cwd };
-    } catch {
-      // Ignore directory read errors during best-effort capability notification.
-    }
-    if (!remote) {
-      try {
-        return await this.deps.service.resolveObservedScope(sessionId);
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
+    if (!store) return;
+    await applyReconciledOperationToQueue(
+      {
+        store,
+        isStopped: () => this.stopped,
+        notifyQueueChanged: (sid) => this.notifyQueueChanged(sid),
+        syncActiveSession: (sid, syncOpts) => this.syncActiveSession(sid, syncOpts),
+      },
+      event,
+    );
   }
 
   async notifyQueueChanged(sessionId: string): Promise<void> {
     if (this.stopped) return;
-    try {
-      const queuedCount = this.deps.store
-        ? (await this.deps.store.listActive(sessionId)).length
-        : 0;
-      await this.deps.events.notifyDirectoryChange();
-      void this.deps.eventBus
-        .publish({ type: 'session.queue.changed', sessionId, queuedCount })
-        .catch(() => {});
-      if (this.deps.events.notifySessionCapabilities) {
-        const scope = await this.resolveScope(sessionId);
-        if (scope) {
-          await this.deps.events.notifySessionCapabilities(scope);
-        }
-      }
-    } catch (error) {
-      this.deps.log.warn(
-        {
-          sessionId,
-          code: error instanceof PierError ? error.code : 'queue_notify_failed',
-        },
-        'pier.queue.notify_failed',
-      );
-    }
+    await notifySessionQueueChanged(this.deps, sessionId);
   }
 
   private async canDrainNow(sessionId: string): Promise<{ ready: boolean; detail?: Detail }> {
     if (this.stopped || this.deps.isDraining()) return { ready: false };
-    if (await this.deps.journal.hasActiveSend?.(sessionId)) return { ready: false };
-    try {
-      const detail = await this.deps.service.read(sessionId, {
-        recentTurns: 1,
-        toolBodies: 'on-demand',
-      });
-      return { ready: isDetailReadyForDrain(detail), detail };
-    } catch (error) {
-      if (error instanceof PierError && error.code === 'device_offline') return { ready: false };
-      if (error instanceof PierError && error.code === 'session_not_found') return { ready: true };
-      return { ready: false };
-    }
+    return probeSessionReadyForDrain(this.deps, sessionId);
   }
 
   private async drainSession(sessionId: string): Promise<void> {
@@ -537,20 +564,20 @@ export class SessionQueueManager {
 
     this.drainingSessions.add(sessionId);
     try {
+      await this.reconcileDispatchingForSession(sessionId);
       const probe = await this.canDrainNow(sessionId);
       if (!probe.ready) return;
 
       const claimed = await store.claimNext(sessionId);
-      if (!claimed) {
-        if (!(await store.hasActive(sessionId))) {
-          this.activeQueuedSessions.delete(sessionId);
-          this.syncBackstopTimer();
-        }
-        return;
-      }
+      if (!claimed) return;
 
-      await this.notifyQueueChanged(sessionId);
-      await dispatchQueuedRow(this.buildDispatchDeps(store), claimed, probe.detail);
+      const releaseAttempt = this.trackActiveAttempt(claimed);
+      try {
+        await this.notifyQueueChanged(sessionId);
+        await dispatchQueuedRow(this.buildDispatchDeps(store), claimed, probe.detail);
+      } finally {
+        releaseAttempt();
+      }
     } finally {
       this.drainingSessions.delete(sessionId);
       if (!this.stopped && this.deps.store && !(await this.deps.store.hasActive(sessionId))) {

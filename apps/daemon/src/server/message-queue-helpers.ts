@@ -3,12 +3,15 @@ import {
   normalizeQueuedSenderLabel,
   type PeerMessageReplyMode,
   type QueuedMessageSender,
+  type Receipt,
   type ReplySettings,
   type Session,
 } from '@ai-pier/core';
+import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
 import type { PierService } from '@ai-pier/core/service';
 import type { DeviceHub } from '../device-hub.ts';
 import type { HubPrincipal } from '../hub-policy.ts';
+import { BrokerDetachedError } from '../runtime-broker-protocol.ts';
 import { stripEffortSetting } from '../provider-models.ts';
 import type { ProviderStore } from '../provider-store.ts';
 import type { RoutingService } from '../routing/service.ts';
@@ -231,6 +234,7 @@ export function createServerSessionQueue(
     | 'emitHumanSend'
     | 'humanSendLifecycleListeners'
     | 'readRecordedOperation'
+    | 'runtimeBroker'
     | 'isDraining'
     | 'app'
   >,
@@ -252,7 +256,110 @@ export function createServerSessionQueue(
     emitHumanSend: hooks.emitHumanSend,
     humanSendLifecycleListeners: hooks.humanSendLifecycleListeners,
     readRecordedOperation: hooks.readRecordedOperation,
+    ...(hooks.runtimeBroker?.onReconnected && {
+      onBrokerReconnected: hooks.runtimeBroker.onReconnected,
+    }),
     isDraining: hooks.isDraining,
     log: hooks.app.log,
   });
+}
+
+/**
+ * Execute post-delivery plugin callbacks (ONLY when a new send actually executed,
+ * never on idempotent replay) and restore archived session state.
+ */
+export async function commitMessageDelivered(input: {
+  executed: boolean;
+  onSendDelivered: ReadonlyArray<() => void | Promise<void>>;
+  requestId: string;
+  targetSessionId: string;
+  isShareGrant: boolean;
+  archiveScope?: string;
+  journal: JournalStorage;
+  events: EventStorage;
+  log: {
+    error(fields: Record<string, unknown>, msg: string): void;
+    warn(fields: Record<string, unknown>, msg: string): void;
+  };
+}): Promise<void> {
+  if (input.executed) {
+    for (const cb of input.onSendDelivered) {
+      try {
+        await cb();
+      } catch {
+        input.log.error(
+          { requestId: input.requestId, sessionId: input.targetSessionId },
+          'pier.plugin.delivery_hook_failed',
+        );
+        throw new PierError(
+          'plugin_delivery_hook_failed',
+          '消息已投递，插件处理失败。请按操作标识核对回执。',
+          500,
+        );
+      }
+    }
+  }
+  if (input.isShareGrant || !input.archiveScope) return;
+  try {
+    if (await input.journal.isSessionArchived(input.targetSessionId, input.archiveScope)) {
+      await input.journal.setSessionArchived(input.targetSessionId, false, input.archiveScope);
+      await input.events.notifyDirectoryChange();
+    }
+  } catch (err) {
+    input.log.warn(
+      {
+        session: input.targetSessionId,
+        code: err instanceof PierError ? err.code : 'archive_restore_failed',
+      },
+      'pier.session.archive_restore_failed',
+    );
+  }
+}
+
+export async function runWithHumanSendLifecycle(
+  input: {
+    sessionId: string;
+    requestId: string;
+    principalId?: string;
+    mode: 'start' | 'steer' | 'queue';
+    rawText: string;
+    isHumanSend: boolean;
+    humanSendLifecycleListeners: ReadonlySet<unknown>;
+    emitHumanSend(event: HumanSendLifecycleEvent): void;
+  },
+  send: (begin: () => void) => Promise<Receipt>,
+): Promise<Receipt> {
+  const target = {
+    sessionId: input.sessionId,
+    requestId: input.requestId,
+    submissionId: input.requestId,
+    ...(input.principalId && { principalId: input.principalId }),
+  };
+  let started = false;
+  const begin = () => {
+    if (!input.isHumanSend || !input.humanSendLifecycleListeners.size) return;
+    started = true;
+    input.emitHumanSend({
+      ...target,
+      phase: 'dispatching',
+      delivery: input.mode,
+      textPreview: input.rawText.slice(0, 240),
+    });
+  };
+  try {
+    const receipt = await send(begin);
+    if (started)
+      input.emitHumanSend({ ...target, phase: 'delivered', delivery: input.mode, receipt });
+    return receipt;
+  } catch (error) {
+    if (!started || error instanceof BrokerDetachedError) throw error;
+    const code = error instanceof PierError ? error.code : 'delivery_unknown';
+    input.emitHumanSend({
+      ...target,
+      phase: 'failed',
+      code,
+      deliveryUnknown: code === 'delivery_unknown',
+    });
+    throw error;
+  }
 }
