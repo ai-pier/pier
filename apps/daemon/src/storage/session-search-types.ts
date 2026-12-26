@@ -26,6 +26,8 @@ export type SessionSearchCheckpointMode = 'passive' | 'truncate';
 
 export type SessionSearchCoverage = 'full' | 'tail';
 
+export type SessionSearchUpsertOutcome = 'applied' | 'noop' | 'rejected';
+
 export interface IndexedSessionMeta {
   sessionUpdatedAt: string;
   sessionUpdatedAtMs: number;
@@ -66,6 +68,16 @@ export interface SessionSearchStorage {
     messages: readonly SearchableMessageRow[],
     options?: SessionSearchUpsertOptions,
   ): Promise<boolean>;
+  /**
+   * Like `upsertSession`, but distinguishes an idempotent `'noop'` (storage already matches)
+   * from a version/staleness `'rejected'` write so callers never poison local fingerprint caches.
+   */
+  upsertSessionWithOutcome?(
+    sessionId: string,
+    sessionUpdatedAt: string,
+    messages: readonly SearchableMessageRow[],
+    options?: SessionSearchUpsertOptions,
+  ): Promise<SessionSearchUpsertOutcome>;
   deleteSession(sessionId: string): Promise<void>;
   search(options: SessionSearchQueryOptions): Promise<SessionSearchQueryResult>;
   getRevision(): Promise<string>;

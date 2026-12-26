@@ -13,6 +13,7 @@ import {
   isLocalSession,
   isRemoteSessionId,
   isSearchActivityEvent,
+  loadIndexedCacheFromStorage,
   projectSessionContentMatches,
   sortSessionTimestamp,
   type PendingSessionRead,
@@ -28,6 +29,7 @@ import type {
   SessionSearchCheckpointMode,
   SessionSearchCoverage,
   SessionSearchStorage,
+  SessionSearchUpsertOutcome,
 } from './session-search-types.ts';
 
 export interface SessionSearchBackfillStats {
@@ -153,26 +155,18 @@ export function createSessionSearchCoordinator(
   async function ensureIndexedCache(): Promise<Map<string, string>> {
     if (indexedCache) return indexedCache;
     if (!cacheLoadPromise) {
-      cacheLoadPromise = (async () => {
-        const metaMap = await storage.getAllIndexedMeta?.();
-        if (metaMap) {
-          const loaded = new Map<string, string>();
-          for (const [sid, meta] of metaMap) {
-            loaded.set(sid, meta.sessionUpdatedAt);
-            if (meta.contentFingerprint) sessionFingerprints.set(sid, meta.contentFingerprint);
-            if (meta.sessionUpdatedAt !== '' && meta.sessionUpdatedAtMs <= 0) {
-              needsRepairSessions.add(sid);
-            }
-          }
+      cacheLoadPromise = loadIndexedCacheFromStorage(
+        storage,
+        sessionFingerprints,
+        needsRepairSessions,
+      )
+        .then((loaded) => {
           indexedCache = loaded;
           return loaded;
-        }
-        const loaded = await storage.getAllIndexedUpdatedAt();
-        indexedCache = loaded;
-        return loaded;
-      })().finally(() => {
-        cacheLoadPromise = undefined;
-      });
+        })
+        .finally(() => {
+          cacheLoadPromise = undefined;
+        });
     }
     return cacheLoadPromise;
   }
@@ -188,18 +182,16 @@ export function createSessionSearchCoordinator(
           : undefined;
     if (!mode) return;
     void track(
-      (async () => {
-        try {
-          if (!closed && !indexing) await storage.checkpoint?.(mode);
-        } catch (error) {
+      Promise.resolve()
+        .then(() => (!closed && !indexing ? storage.checkpoint?.(mode) : undefined))
+        .catch((error) => {
           if (!closed) {
             log?.debug(
               { mode, error: error instanceof Error ? error.message : String(error) },
               'pier.search.incremental_checkpoint_failed',
             );
           }
-        }
-      })(),
+        }),
     );
   }
 
@@ -223,21 +215,35 @@ export function createSessionSearchCoordinator(
     ) {
       return false;
     }
-    const changed = await storage.upsertSession(sessionId, updatedAt, rows, {
+    const upsertOpts = {
       ...(isWindowed ? { preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES } : {}),
       coverage,
       ...(expectedIndexVersion !== undefined ? { expectedIndexVersion } : {}),
-    });
-    if (changed) {
+    };
+    const outcome: SessionSearchUpsertOutcome = storage.upsertSessionWithOutcome
+      ? await storage.upsertSessionWithOutcome(sessionId, updatedAt, rows, upsertOpts)
+      : (await storage.upsertSession(sessionId, updatedAt, rows, upsertOpts))
+        ? 'applied'
+        : 'noop';
+    if (outcome === 'applied') {
       needsRepairSessions.delete(sessionId);
       if (indexedCache) indexedCache.set(sessionId, updatedAt);
       if (!isWindowed) sessionFingerprints.set(sessionId, fingerprint);
       else sessionFingerprints.delete(sessionId);
       scheduleIncrementalMaintenance();
-    } else if (!isWindowed && updatedAt && indexedCache?.get(sessionId) === updatedAt) {
+      return true;
+    }
+    if (outcome === 'rejected') {
+      // Never poison local caches with a rejected snapshot; invalidate so the next read retries
+      // against the latest persisted `index_version` (R2-P1).
+      sessionFingerprints.delete(sessionId);
+      indexedCache?.delete(sessionId);
+      return false;
+    }
+    if (!isWindowed && updatedAt && indexedCache?.get(sessionId) === updatedAt) {
       sessionFingerprints.set(sessionId, fingerprint);
     }
-    return changed;
+    return false;
   }
 
   async function runSingleReadPass(
@@ -366,9 +372,9 @@ export function createSessionSearchCoordinator(
         try {
           if (closed) return;
           await ensureIndexedCache();
-          if (closed) return;
-          const changed = await upsertCached(sessionId, updatedAt, detail);
-          if (changed) perSession.bumpEpoch(sessionId);
+          if (!closed && (await upsertCached(sessionId, updatedAt, detail))) {
+            perSession.bumpEpoch(sessionId);
+          }
         } catch {
           /* Best-effort opportunistic indexing */
         }
@@ -525,10 +531,8 @@ export function createSessionSearchCoordinator(
   async function close(): Promise<void> {
     if (closed) return;
     closed = true;
-    if (startTimer) {
-      clearTimeout(startTimer);
-      startTimer = undefined;
-    }
+    if (startTimer) clearTimeout(startTimer);
+    startTimer = undefined;
     for (const timer of pendingDebounces.values()) clearTimeout(timer);
     pendingDebounces.clear();
     for (const timer of activeTimers) clearTimeout(timer);

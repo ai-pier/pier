@@ -1379,3 +1379,381 @@ test('P2-2 & P2-3: SSE read-cursor coalescing keeps monotonic max timestamp, res
     'P2-3 maintenanceListeners must synchronously drop to 0 on req.raw close',
   );
 });
+
+test('R2-P1 (SQLite + PGlite): optimistic-lock rejected write never poisons sessionFingerprints so retry commits latest beta', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-r2-p1-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sqliteStorage = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await sqliteStorage.close();
+  });
+
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+  });
+  const pgHub = createPostgresHubStorage({
+    executor: pg,
+    schema: 'public',
+    stateDir: join(dir, 'pg-state'),
+  });
+  await pgHub.init();
+  t.after(async () => {
+    await pgHub.close();
+  });
+
+  const sameMs = '2026-12-27T05:00:00.500Z';
+  for (const [name, storage] of [
+    ['sqlite', sqliteStorage],
+    ['pglite', pgHub.sessionSearch!],
+  ] as const) {
+    const sid = `s-r2-p1-${name}`;
+    const eventsDir = join(dir, `ev-${name}`);
+    await mkdir(eventsDir, { recursive: true });
+    const events = new EventStore(eventsDir);
+    t.after(() => events.close());
+
+    // Seed initial version 1 with sameMs so coordB caches `indexedCache.get(sid) === sameMs`.
+    await storage.upsertSession(sid, sameMs, [
+      { messageId: 'm1', role: 'user', createdAt: sameMs, content: 'seed-initial-v1' },
+    ]);
+
+    let bReadCount = 0;
+    let releaseBFirstRead!: (detail: Detail) => void;
+    let markBFirstReadStarted!: () => void;
+    const bFirstReadStarted = new Promise<void>((resolve) => {
+      markBFirstReadStarted = resolve;
+    });
+
+    const serviceA = {
+      readBoundedLocal: async () =>
+        makeDetail(sid, sameMs, [{ id: 'm1', role: 'user', text: 'coordA-alpha-v2', at: sameMs }]),
+    } as unknown as PierService;
+
+    const serviceB = {
+      readBoundedLocal: async () => {
+        bReadCount += 1;
+        if (bReadCount === 1) {
+          markBFirstReadStarted();
+          return new Promise<Detail>((resolve) => {
+            releaseBFirstRead = resolve;
+          });
+        }
+        return makeDetail(sid, sameMs, [
+          { id: 'm1', role: 'user', text: 'coordB-beta-must-land-on-retry', at: sameMs },
+        ]);
+      },
+    } as unknown as PierService;
+
+    const dirMock = {
+      read: async () => ({
+        sessions: [
+          {
+            id: sid,
+            nativeId: sid,
+            agent: 'codex' as const,
+            cwd: '/tmp/workspace',
+            title: 'R2-P1',
+            updatedAt: sameMs,
+            activity: { state: 'idle' as const },
+          },
+        ],
+        issues: [],
+      }),
+    } as unknown as SessionDirectory;
+
+    const coordA = createSessionSearchCoordinator({
+      storage,
+      ownsStorage: false,
+      service: serviceA,
+      directory: dirMock,
+      events: events as never,
+      initialDelayMs: null,
+      debounceMs: 5,
+      yieldMs: 0,
+      searchPriorityWindowMs: 0,
+    });
+    const coordB = createSessionSearchCoordinator({
+      storage,
+      ownsStorage: false,
+      service: serviceB,
+      directory: dirMock,
+      events: events as never,
+      initialDelayMs: null,
+      debounceMs: 5,
+      yieldMs: 0,
+      searchPriorityWindowMs: 0,
+    });
+    t.after(async () => {
+      await coordA.close();
+      await coordB.close();
+    });
+
+    // Warm coordB's indexedCache at version 1 (`sameMs`), then trigger B read #1 which pauses at expectedIndexVersion=1.
+    await coordB.backfillOnce();
+    coordB.notifySessionActivity(sid);
+    await bFirstReadStarted;
+
+    // While B is paused at expectedIndexVersion=1, A forces an activity commit -> DB advances to version 2 (`alpha`).
+    coordA.notifySessionActivity(sid);
+    const deadlineA = Date.now() + 2_000;
+    while (
+      (
+        await storage.search({
+          query: 'coordA-alpha-v2',
+          visibleSessionIds: new Set([sid]),
+          limit: 5,
+        })
+      ).hits.length === 0 &&
+      Date.now() < deadlineA
+    ) {
+      await delay(10);
+    }
+
+    // Resume B read #1 returning `beta` -> rejected by optimistic lock (expectedIndexVersion 1 !== 2).
+    releaseBFirstRead(
+      makeDetail(sid, sameMs, [
+        { id: 'm1', role: 'user', text: 'coordB-beta-must-land-on-retry', at: sameMs },
+      ]),
+    );
+    await delay(40);
+    const afterRejected = await storage.search({
+      query: 'coordA-alpha-v2',
+      visibleSessionIds: new Set([sid]),
+      limit: 5,
+    });
+    assert.equal(afterRejected.hits.length, 1, `[${name}] first conflicted beta must be rejected`);
+
+    // Now B retries (same `beta` content & same `sameMs`) against latest persisted version 2.
+    // Must NOT be short-circuited by poisoned sessionFingerprints!
+    coordB.notifySessionActivity(sid);
+    const deadlineB = Date.now() + 2_000;
+    let betaHits = 0;
+    while (Date.now() < deadlineB) {
+      betaHits = (
+        await storage.search({
+          query: 'coordB-beta-must-land-on-retry',
+          visibleSessionIds: new Set([sid]),
+          limit: 5,
+        })
+      ).hits.length;
+      if (betaHits > 0) break;
+      await delay(15);
+    }
+    assert.equal(
+      betaHits,
+      1,
+      `[${name}] retry after optimistic-lock rejection must commit beta (no fingerprint cache poisoning)`,
+    );
+  }
+});
+
+test('R2-P2-1 (SQLite + PGlite): >200 visible sessions short-word search ranks by session recency before 4,000-row budget and limit=20 cutoff', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-r2-p2-1-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sqliteStorage = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await sqliteStorage.close();
+  });
+
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+  });
+  const pgHub = createPostgresHubStorage({
+    executor: pg,
+    schema: 'public',
+    stateDir: join(dir, 'pg-state'),
+  });
+  await pgHub.init();
+  t.after(async () => {
+    await pgHub.close();
+  });
+  const pgStorage = pgHub.sessionSearch!;
+
+  // Scenario 1: 201 visible sessions:
+  // - 1 newest active session (`s-active-top`, session_updated_at = 06:00) whose `go` match was at 01:00
+  // - 200 older sessions (session_updated_at = 05:00..05:03) each with 20 newer noise messages at 04:00 (4,000 noise rows)
+  const visible1 = new Set<string>(['s-active-top']);
+  const topMessages = [
+    {
+      messageId: 'm-go-hist',
+      role: 'user' as const,
+      createdAt: '2026-12-27T01:00:00.000Z',
+      content: 'historical go keyword inside newest active session',
+    },
+    {
+      messageId: 'm-latest-no-match',
+      role: 'assistant' as const,
+      createdAt: '2026-12-27T06:00:00.000Z',
+      content: 'latest turn without needle',
+    },
+  ];
+  await sqliteStorage.upsertSession('s-active-top', '2026-12-27T06:00:00.000Z', topMessages);
+  await pgStorage.upsertSession('s-active-top', '2026-12-27T06:00:00.000Z', topMessages);
+
+  const noiseBaseMs = Date.parse('2026-12-27T04:00:00.000Z');
+  const olderSessionBaseMs = Date.parse('2026-12-27T05:00:00.000Z');
+  for (let s = 0; s < 200; s += 1) {
+    const sid = `s-noise-${String(s).padStart(3, '0')}`;
+    visible1.add(sid);
+    const updatedAt = new Date(olderSessionBaseMs + s * 1_000).toISOString();
+    const rows = Array.from({ length: 20 }, (_, m) => ({
+      messageId: `n-${m}`,
+      role: 'user' as const,
+      createdAt: new Date(noiseBaseMs + (s * 20 + m) * 100).toISOString(),
+      content: `newer noise row ${s}-${m}`,
+    }));
+    await sqliteStorage.upsertSession(sid, updatedAt, rows);
+    await pgStorage.upsertSession(sid, updatedAt, rows);
+  }
+
+  const sqRes1 = await sqliteStorage.search({
+    query: 'go',
+    visibleSessionIds: visible1,
+    limit: 20,
+  });
+  const pgRes1 = await pgStorage.search({ query: 'go', visibleSessionIds: visible1, limit: 20 });
+  assert.equal(
+    sqRes1.hits.length,
+    1,
+    'SQLite must hit newest active session despite 4,000 newer noise rows',
+  );
+  assert.equal(
+    pgRes1.hits.length,
+    1,
+    'PGlite must hit newest active session despite 4,000 newer noise rows',
+  );
+  assert.equal(sqRes1.hits[0]!.sessionId, 's-active-top');
+  assert.equal(pgRes1.hits[0]!.sessionId, 's-active-top');
+
+  // Scenario 2: 21 matching sessions + limit=20 (all visible alongside the 200 noise sessions so >200 path runs).
+  // The newest active session (`s-rank-00`, updatedAt=07:00) has an older match message (01:00) than 20 slightly older sessions (updatedAt=06:30..06:49, match at 06:30).
+  const visible2 = new Set<string>(visible1);
+  visible2.add('s-rank-00');
+  const rank0Msgs = [
+    {
+      messageId: 'm-ok-old',
+      role: 'user' as const,
+      createdAt: '2026-12-27T01:00:00.000Z',
+      content: 'ok needle in #1 most active session',
+    },
+    {
+      messageId: 'm-tail',
+      role: 'assistant' as const,
+      createdAt: '2026-12-27T07:00:00.000Z',
+      content: 'recent follow up',
+    },
+  ];
+  await sqliteStorage.upsertSession('s-rank-00', '2026-12-27T07:00:00.000Z', rank0Msgs);
+  await pgStorage.upsertSession('s-rank-00', '2026-12-27T07:00:00.000Z', rank0Msgs);
+
+  const matchBaseMs = Date.parse('2026-12-27T06:30:00.000Z');
+  for (let i = 1; i <= 20; i += 1) {
+    const sid = `s-rank-${String(i).padStart(2, '0')}`;
+    visible2.add(sid);
+    const ts = new Date(matchBaseMs + i * 1_000).toISOString();
+    const rows = [
+      {
+        messageId: 'm-ok-new',
+        role: 'user' as const,
+        createdAt: ts,
+        content: `ok needle in secondary session ${i}`,
+      },
+    ];
+    await sqliteStorage.upsertSession(sid, ts, rows);
+    await pgStorage.upsertSession(sid, ts, rows);
+  }
+
+  const sqRes2 = await sqliteStorage.search({
+    query: 'ok',
+    visibleSessionIds: visible2,
+    limit: 20,
+  });
+  const pgRes2 = await pgStorage.search({ query: 'ok', visibleSessionIds: visible2, limit: 20 });
+  assert.equal(sqRes2.hits.length, 20);
+  assert.equal(pgRes2.hits.length, 20);
+  assert.equal(sqRes2.hits[0]!.sessionId, 's-rank-00');
+  assert.equal(pgRes2.hits[0]!.sessionId, 's-rank-00');
+  assert.deepEqual(
+    sqRes2.hits.map((h) => h.sessionId),
+    pgRes2.hits.map((h) => h.sessionId),
+    'SQLite and PostgreSQL >200 short-word top-20 rankings must match 100%',
+  );
+});
+
+test('R2-merge cap: same-version full + tail overlay with new message never grows 400 rows into 401', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-r2-cap-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const storage = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await storage.close();
+  });
+
+  const baseMs = Date.parse('2026-12-27T00:00:00.000Z');
+  const initial400 = Array.from({ length: 400 }, (_, i) => ({
+    messageId: `m-${String(i).padStart(3, '0')}`,
+    role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    createdAt: new Date(baseMs + i * 1_000).toISOString(),
+    content: i === 0 ? 'head-user-000-preserved' : `row-${i}`,
+  }));
+  const ts = new Date(baseMs + 400_000).toISOString();
+  await storage.upsertSession('s-cap', ts, initial400, {
+    coverage: 'full',
+    maxMessagesPerSession: 400,
+  });
+
+  // Same-version tail adds 1 new message (`m-400`) on top of 400 existing rows.
+  const tailWithNew = [
+    ...initial400.slice(10),
+    {
+      messageId: 'm-400',
+      role: 'assistant' as const,
+      createdAt: ts,
+      content: 'newly-added-401st-tail-row',
+    },
+  ];
+  await storage.upsertSession('s-cap', ts, tailWithNew, {
+    coverage: 'tail',
+    preserveHeadUserCount: 5,
+    maxMessagesPerSession: 400,
+  });
+
+  const db = new DatabaseSync(join(dir, 'search.sqlite'));
+  t.after(() => {
+    if (db.isOpen) db.close();
+  });
+  const countRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM search_messages WHERE session_id = ?')
+    .get('s-cap') as { cnt: number };
+  assert.equal(Number(countRow.cnt), 400, 'full+tail overlay must stay capped at 400 rows');
+  const visible = new Set(['s-cap']);
+  assert.equal(
+    (
+      await storage.search({
+        query: 'head-user-000-preserved',
+        visibleSessionIds: visible,
+        limit: 5,
+      })
+    ).hits.length,
+    1,
+  );
+  assert.equal(
+    (
+      await storage.search({
+        query: 'newly-added-401st-tail-row',
+        visibleSessionIds: visible,
+        limit: 5,
+      })
+    ).hits.length,
+    1,
+  );
+});

@@ -1,6 +1,6 @@
 import type { Session, SessionContentMatch } from '@ai-pier/core';
 import { buildSnippetAndRanges, parseSearchTerms } from './session-search-text.ts';
-import type { SessionSearchHit } from './session-search-types.ts';
+import type { SessionSearchHit, SessionSearchStorage } from './session-search-types.ts';
 
 export type SessionIndexOutcome = 'indexed' | 'skipped' | 'failed';
 
@@ -26,6 +26,26 @@ export function isSearchActivityEvent(type: string): boolean {
     type === 'session.discovered' ||
     type === 'session.updated'
   );
+}
+
+export async function loadIndexedCacheFromStorage(
+  storage: Pick<SessionSearchStorage, 'getAllIndexedUpdatedAt' | 'getAllIndexedMeta'>,
+  sessionFingerprints: Map<string, string>,
+  needsRepairSessions: Set<string>,
+): Promise<Map<string, string>> {
+  const metaMap = await storage.getAllIndexedMeta?.();
+  if (metaMap) {
+    const loaded = new Map<string, string>();
+    for (const [sid, meta] of metaMap) {
+      loaded.set(sid, meta.sessionUpdatedAt);
+      if (meta.contentFingerprint) sessionFingerprints.set(sid, meta.contentFingerprint);
+      if (meta.sessionUpdatedAt !== '' && meta.sessionUpdatedAtMs <= 0) {
+        needsRepairSessions.add(sid);
+      }
+    }
+    return loaded;
+  }
+  return storage.getAllIndexedUpdatedAt();
 }
 
 export interface PendingSessionRead {

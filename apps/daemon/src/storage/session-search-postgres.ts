@@ -18,6 +18,7 @@ import {
   type SessionSearchQueryResult,
   type SessionSearchStorage,
   type SessionSearchUpsertOptions,
+  type SessionSearchUpsertOutcome,
 } from './session-search-types.ts';
 
 interface PgExistingSearchRow extends Record<string, unknown> {
@@ -148,7 +149,19 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
     messages: readonly SearchableMessageRow[],
     options?: SessionSearchUpsertOptions,
   ): Promise<boolean> {
-    if (this.closed) return false;
+    return (
+      (await this.upsertSessionWithOutcome(sessionId, sessionUpdatedAt, messages, options)) ===
+      'applied'
+    );
+  }
+
+  async upsertSessionWithOutcome(
+    sessionId: string,
+    sessionUpdatedAt: string,
+    messages: readonly SearchableMessageRow[],
+    options?: SessionSearchUpsertOptions,
+  ): Promise<SessionSearchUpsertOutcome> {
+    if (this.closed) return 'rejected';
     const deduped = new Map<string, SearchableMessageRow>();
     for (const msg of messages) {
       if (deduped.has(msg.messageId)) deduped.delete(msg.messageId);
@@ -235,7 +248,7 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
             [sessionId],
           );
         }
-        return false;
+        return plan.action === 'noop' ? 'noop' : 'rejected';
       }
 
       const existingById = new Map<string, PgExistingSearchRow>();
@@ -343,7 +356,7 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
           now,
         ],
       );
-      return true;
+      return 'applied';
     });
   }
 

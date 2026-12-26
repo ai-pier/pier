@@ -133,7 +133,19 @@ export function planSessionSearchUpsert(input: {
         merged.push(msg);
       }
     }
-    finalOrdered = merged;
+    const effectiveCap = Math.max(options.maxMessages, existingRows.length);
+    if (merged.length > effectiveCap) {
+      const selected = new Set<number>();
+      for (let i = 0; i < merged.length && selected.size < options.preserveHeadUserCount; i += 1) {
+        if (merged[i]!.role === 'user') selected.add(i);
+      }
+      for (let i = merged.length - 1; i >= 0 && selected.size < effectiveCap; i -= 1) {
+        selected.add(i);
+      }
+      finalOrdered = [...selected].sort((a, b) => a - b).map((idx) => merged[idx]!);
+    } else {
+      finalOrdered = merged;
+    }
     keepIds = new Set(finalOrdered.map((m) => m.messageId));
     nextCoverage = 'full';
   } else if (options.coverage === 'tail') {
