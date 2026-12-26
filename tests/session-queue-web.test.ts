@@ -659,8 +659,10 @@ test(
 
     // 3. Click "打断插入" on #2 ("排队消息三") -> interrupts turn-interrupt-2, prioritizes #2, and dispatches #2 before #1!
     await page.setViewportSize({ width: 1280, height: 860 });
-    assert.equal(await items.nth(1).getByTestId('queue-item-send-now').innerText(), '打断插入');
-    await items.nth(1).getByTestId('queue-item-send-now').click();
+    const sendNowBtn2 = items.nth(1).getByTestId('queue-item-send-now');
+    await sendNowBtn2.filter({ hasText: '打断插入' }).waitFor({ timeout: 5_000 });
+    assert.equal(await sendNowBtn2.innerText(), '打断插入');
+    await sendNowBtn2.click();
 
     await queueBar.waitFor({ state: 'detached' });
     assert.deepEqual(interruptedTurns, ['turn-interrupt-2']);
