@@ -17,6 +17,7 @@ export function register(host: PierWebPluginHost) {
         onUncaughtError: () => console.error('Pier eval workbench render failed'),
       });
       let currentCtx: PierWorkspaceViewContext = initialCtx;
+      let workspaceRevision = 0;
 
       const render = () => {
         root.render(
@@ -24,11 +25,13 @@ export function register(host: PierWebPluginHost) {
             client={currentCtx.client}
             locale={currentCtx.locale}
             theme={currentCtx.theme}
+            workspaceRevision={workspaceRevision}
           />,
         );
       };
 
       const unsubscribe = host.subscribe(() => {
+        workspaceRevision += 1;
         render();
       });
 

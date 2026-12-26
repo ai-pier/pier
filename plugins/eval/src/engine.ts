@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import { runLiveCoordinatorScenario, runLiveWorkerSandbox } from './live-runner.ts';
 import {
   defaultSafetyLimits,
   emptyTelemetry,
@@ -7,6 +8,7 @@ import {
   startEvalRunInputSchema,
   type AppliedProfileRecord,
   type CoordinatorScenarioCode,
+  type DispatchSettingsTarget,
   type EvalPluginOptions,
   type EvalRunRecord,
   type EvalSubject,
@@ -14,7 +16,13 @@ import {
   type StartEvalRunInput,
   type WorkerTrackCode,
 } from './model.ts';
-import { discoverProviders, type DiscoveredProvider } from './provider-discovery.ts';
+import { applyRecommendedProfilesToTarget } from './profile-applier.ts';
+import {
+  discoverProviders,
+  resolveProviderRuntimeSecrets,
+  type DiscoveredProvider,
+  type ProviderRuntimeSecret,
+} from './provider-discovery.ts';
 import { buildEvalReport, type EvalRunReport } from './report.ts';
 import { EvalSafetyController } from './safety-controller.ts';
 import { getCoordinatorScenario, runCoordinatorScenarioWithPlan } from './scenarios/registry.ts';
@@ -29,8 +37,24 @@ import { runWorkerClosedLoop } from './workers/worker-runner.ts';
 
 export interface ActiveRunHandle {
   cancelRequested: boolean;
+  abortController: AbortController;
   safety: EvalSafetyController;
   promise: Promise<void>;
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export class EvalEngine {
@@ -80,13 +104,11 @@ export class EvalEngine {
     const input = startEvalRunInputSchema.parse(rawInput);
     const presetDef = evalPresetDefinitions[input.preset];
     const coordinatorScenarios: CoordinatorScenarioCode[] =
-      input.coordinatorScenarios && input.coordinatorScenarios.length > 0
-        ? input.coordinatorScenarios
+      input.coordinatorScenarios !== undefined
+        ? [...input.coordinatorScenarios]
         : [...presetDef.coordinatorScenarios];
     const workerTracks: WorkerTrackCode[] =
-      input.workerTracks && input.workerTracks.length > 0
-        ? input.workerTracks
-        : [...presetDef.workerTracks];
+      input.workerTracks !== undefined ? [...input.workerTracks] : [...presetDef.workerTracks];
     const safety = { ...defaultSafetyLimits, ...(input.safety ?? {}) };
     const runId = `eval_${randomUUID().slice(0, 12)}`;
     const nowIso = this.now().toISOString();
@@ -181,6 +203,7 @@ export class EvalEngine {
     const safetyCtrl = new EvalSafetyController(run.safety, { now: () => this.now().getTime() });
     const handle: ActiveRunHandle = {
       cancelRequested: false,
+      abortController: new AbortController(),
       safety: safetyCtrl,
       promise: Promise.resolve(),
     };
@@ -202,6 +225,7 @@ export class EvalEngine {
     if (handle) {
       handle.cancelRequested = true;
       handle.safety.halt('cancelled_by_user');
+      handle.abortController.abort();
     }
     const existing = this.store.getRun(runId);
     if (!existing) return undefined;
@@ -222,50 +246,27 @@ export class EvalEngine {
     return buildEvalReport(run, units, () => this.now());
   }
 
-  applyRecommendedProfile(options: {
+  async applyRecommendedProfile(options: {
     ownerId: string;
     runId: string;
     tier: 'cost_efficient' | 'high_performance';
     confirm: boolean;
     preserveExisting: boolean;
-    existingRoles?: readonly string[];
-  }): AppliedProfileRecord {
-    if (!options.confirm) {
-      throw new Error(
-        'Explicit user confirmation (confirm: true) is required before applying profiles.',
-      );
-    }
+    dispatchTarget?: DispatchSettingsTarget;
+  }): Promise<AppliedProfileRecord> {
     const report = this.getReport(options.runId);
     if (!report) {
       throw new Error(`Eval run not found: ${options.runId}`);
     }
-    const recommendation =
-      options.tier === 'cost_efficient'
-        ? report.recommendations.costEfficient
-        : report.recommendations.highPerformance;
-    const existingSet = new Set(options.existingRoles ?? []);
-    const appliedProfiles: AppliedProfileRecord['appliedProfiles'] = {};
-    const skippedRoles: string[] = [];
-
-    for (const [role, entry] of Object.entries(recommendation.profiles)) {
-      if (!entry) continue;
-      if (options.preserveExisting && existingSet.has(role)) {
-        skippedRoles.push(role);
-        continue;
-      }
-      appliedProfiles[role as keyof AppliedProfileRecord['appliedProfiles']] = entry;
-    }
-
-    const record: AppliedProfileRecord = {
-      id: `apply_${randomUUID().slice(0, 12)}`,
+    const record = await applyRecommendedProfilesToTarget({
       ownerId: options.ownerId,
-      runId: options.runId,
+      report,
       tier: options.tier,
+      confirm: options.confirm,
       preserveExisting: options.preserveExisting,
-      appliedProfiles,
-      skippedRoles,
-      appliedAt: this.now().toISOString(),
-    };
+      target: options.dispatchTarget ?? this.options.dispatchTarget,
+      now: () => this.now(),
+    });
     this.store.recordAppliedProfile(record);
     return record;
   }
@@ -274,6 +275,7 @@ export class EvalEngine {
     for (const [runId, handle] of this.activeRuns) {
       handle.cancelRequested = true;
       handle.safety.halt('daemon_shutdown');
+      handle.abortController.abort();
       this.store.updateRunState(runId, {
         status: 'cancelled',
         haltReason: 'daemon_shutdown',
@@ -283,83 +285,203 @@ export class EvalEngine {
     await Promise.allSettled(Array.from(this.activeRuns.values()).map((h) => h.promise));
   }
 
+  private async waitForRpmSlot(
+    handle: ActiveRunHandle,
+    mode: EvalRunRecord['mode'],
+  ): Promise<boolean> {
+    while (
+      !handle.cancelRequested &&
+      !handle.safety.isHalted &&
+      !handle.abortController.signal.aborted
+    ) {
+      const rpm = handle.safety.reserveRpmSlot();
+      if (rpm.allowed) return true;
+      if (mode === 'dry-run') return true;
+      await sleepAbortable(rpm.waitMs, handle.abortController.signal);
+    }
+    return false;
+  }
+
   private async executeRun(
     run: EvalRunRecord,
     units: readonly EvalUnitRecord[],
     handle: ActiveRunHandle,
   ): Promise<void> {
-    this.store.updateRunState(run.id, {
-      status: 'running',
-      startedAt: this.now().toISOString(),
-    });
-    const subjectMap = new Map<string, EvalSubject>(run.subjects.map((s) => [s.id, s]));
+    try {
+      this.store.updateRunState(run.id, {
+        status: 'running',
+        startedAt: this.now().toISOString(),
+      });
+      this.host.notifyWorkspaceChange();
 
-    for (const unit of units) {
-      if (handle.cancelRequested || handle.safety.isHalted) {
-        const cancelled: EvalUnitRecord = {
-          ...unit,
-          status: handle.cancelRequested ? 'cancelled' : 'infrastructure_blocked',
-          infrastructureCode: handle.safety.haltReason,
-          finishedAt: this.now().toISOString(),
-        };
-        this.store.saveUnit(cancelled);
-        continue;
-      }
+      const subjectMap = new Map<string, EvalSubject>(run.subjects.map((s) => [s.id, s]));
+      // Cache provider discovery & secrets once per run to avoid repeated disk reads.
+      const providerSecrets: ReadonlyMap<string, ProviderRuntimeSecret> =
+        run.mode === 'live'
+          ? resolveProviderRuntimeSecrets({
+              stateDir: this.host.stateDir,
+              providersFile: this.options.providersFile,
+              hostProviders: this.host.listProviders(),
+            })
+          : new Map();
 
-      const subject = subjectMap.get(unit.subjectId);
-      if (!subject) continue;
+      const concurrency = Math.max(1, Math.min(run.safety.maxConcurrency, units.length || 1));
+      let cursor = 0;
 
-      await handle.safety.acquireModelSlot(subject.model);
-      try {
-        const updated = await this.executeSingleUnit(run, subject, unit, handle.safety);
-        this.store.saveUnit(updated);
-      } finally {
-        handle.safety.releaseModelSlot(subject.model);
-      }
+      const workerLoop = async () => {
+        while (true) {
+          const idx = cursor;
+          if (idx >= units.length) return;
+          cursor += 1;
+          const unit = units[idx]!;
+
+          if (handle.cancelRequested || handle.safety.isHalted) {
+            this.store.saveUnit({
+              ...unit,
+              status: handle.cancelRequested ? 'cancelled' : 'infrastructure_blocked',
+              infrastructureCode: handle.safety.haltReason,
+              finishedAt: this.now().toISOString(),
+            });
+            this.host.notifyWorkspaceChange();
+            continue;
+          }
+
+          const subject = subjectMap.get(unit.subjectId);
+          if (!subject) continue;
+
+          let acquired = false;
+          try {
+            await handle.safety.acquireModelSlot(subject.model);
+            acquired = true;
+            this.store.saveUnit({
+              ...unit,
+              status: 'running',
+              startedAt: this.now().toISOString(),
+            });
+            const updated = await this.executeSingleUnit(
+              run,
+              subject,
+              unit,
+              handle,
+              providerSecrets.get(subject.providerId),
+            );
+            this.store.saveUnit(updated);
+          } catch (err) {
+            this.store.saveUnit({
+              ...unit,
+              status: handle.cancelRequested ? 'cancelled' : 'infrastructure_blocked',
+              infrastructureCode:
+                handle.safety.haltReason ??
+                (err instanceof Error ? err.message.slice(0, 120) : 'execution_error'),
+              finishedAt: this.now().toISOString(),
+            });
+          } finally {
+            if (acquired) handle.safety.releaseModelSlot(subject.model);
+            this.host.notifyWorkspaceChange();
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
+
+      const finalStatus = handle.cancelRequested
+        ? 'cancelled'
+        : handle.safety.isHalted
+          ? 'halted_safety'
+          : 'completed';
+      this.store.updateRunState(run.id, {
+        status: finalStatus,
+        haltReason: handle.safety.haltReason,
+        finishedAt: this.now().toISOString(),
+      });
+    } catch (err) {
+      this.host.log('error', 'EvalEngine executeRun failed unexpectedly', {
+        runId: run.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      this.store.updateRunState(run.id, {
+        status: 'failed',
+        haltReason: err instanceof Error ? err.message.slice(0, 160) : 'unexpected_error',
+        finishedAt: this.now().toISOString(),
+      });
     }
-
-    const finalStatus = handle.cancelRequested
-      ? 'cancelled'
-      : handle.safety.isHalted
-        ? 'halted_safety'
-        : 'completed';
-    this.store.updateRunState(run.id, {
-      status: finalStatus,
-      haltReason: handle.safety.haltReason,
-      finishedAt: this.now().toISOString(),
-    });
   }
 
   private async executeSingleUnit(
     run: EvalRunRecord,
     subject: EvalSubject,
     unit: EvalUnitRecord,
-    safety: EvalSafetyController,
+    handle: ActiveRunHandle,
+    secret?: ProviderRuntimeSecret,
   ): Promise<EvalUnitRecord> {
     const startedAt = this.now().toISOString();
-    const t0 = Date.now();
     const telemetry = emptyTelemetry();
 
-    const rpm = safety.reserveRpmSlot();
-    if (!rpm.allowed && run.mode === 'live') {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(rpm.waitMs, 50)));
+    if (run.mode === 'live') {
+      const transport = this.transportOverride ?? this.liveTransport;
+      const deps = {
+        transport,
+        safety: handle.safety,
+        limits: run.safety,
+        baseUrl: secret?.baseUrl,
+        apiKey: secret?.apiKey,
+        signal: handle.abortController.signal,
+        waitForRpmSlot: () => this.waitForRpmSlot(handle, 'live'),
+      };
+
+      if (unit.kind === 'coordinator') {
+        const res = await runLiveCoordinatorScenario(
+          unit.code as CoordinatorScenarioCode,
+          subject,
+          deps,
+          telemetry,
+        );
+        return {
+          ...unit,
+          status: res.status,
+          score: res.score,
+          assertions: res.assertions,
+          hardViolations: res.hardViolations,
+          infrastructureCode: res.infrastructureCode,
+          telemetry: res.telemetry,
+          startedAt,
+          finishedAt: this.now().toISOString(),
+        };
+      }
+
+      const res = await runLiveWorkerSandbox(
+        unit.code as WorkerTrackCode,
+        subject,
+        deps,
+        telemetry,
+      );
+      return {
+        ...unit,
+        status: res.status,
+        score: res.score,
+        firstPassPassed: res.firstPassPassed,
+        reworkConverged: res.reworkConverged,
+        regressedChecks: res.regressedChecks,
+        failureModes: res.failureModes,
+        assertions: res.assertions,
+        infrastructureCode: res.infrastructureCode,
+        telemetry: res.telemetry,
+        startedAt,
+        finishedAt: this.now().toISOString(),
+      };
     }
 
-    const activeTransport =
-      this.transportOverride ?? (run.mode === 'live' ? this.liveTransport : this.dryRunTransport);
-    const discovered =
-      run.mode === 'live'
-        ? this.listDiscoveredProviders().find((p) => p.id === subject.providerId)
-        : undefined;
-    const resp = await activeTransport.send({
+    // Dry-Run Synthetic Preview: zero outbound network requests.
+    const t0 = Date.now();
+    const transport = this.transportOverride ?? this.dryRunTransport;
+    const resp = await transport.send({
       providerId: subject.providerId,
       harness: subject.harness,
       model: subject.model,
-      prompt: `eval:${unit.kind}:${unit.code}:${subject.id}`,
-      baseUrl: discovered?.baseUrl,
+      prompt: `dry-run:${unit.kind}:${unit.code}:${subject.id}`,
       timeoutMs: run.safety.turnTimeoutMs,
+      signal: handle.abortController.signal,
     });
-
     telemetry.usage = addTokenUsage(telemetry.usage, resp.usage);
     telemetry.ttfbMs = resp.ttfbMs;
     telemetry.outputTokensPerSec =
@@ -367,29 +489,10 @@ export class EvalEngine {
         ? Number(((resp.usage.outputTokens * 1000) / resp.totalMs).toFixed(1))
         : null;
 
-    if (resp.status === 429) telemetry.http429Count += 1;
-    if (resp.status === 403) telemetry.http403Count += 1;
-    if (resp.status >= 500) telemetry.http5xxCount += 1;
-
-    const decision = safety.recordHttpOutcome(resp.status);
-    if (resp.status >= 400) {
-      telemetry.wallMs = Math.max(1, Date.now() - t0);
-      return {
-        ...unit,
-        status: 'infrastructure_blocked',
-        infrastructureCode: decision.reason ?? `http_${resp.status}`,
-        telemetry,
-        startedAt,
-        finishedAt: this.now().toISOString(),
-      };
-    }
-
     if (unit.kind === 'coordinator') {
       const code = unit.code as CoordinatorScenarioCode;
       const spec = getCoordinatorScenario(code);
-      if (!spec) {
-        throw new Error(`Missing scenario ${code}`);
-      }
+      if (!spec) throw new Error(`Missing scenario ${code}`);
       const outcome = runCoordinatorScenarioWithPlan(code, spec.goldenPlan);
       telemetry.toolCalls = outcome.state.trace.length;
       telemetry.roundsCompleted = spec.rounds.length;

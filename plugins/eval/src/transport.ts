@@ -17,6 +17,23 @@ export interface AnthropicUsagePayload {
   cache_creation_input_tokens?: number;
 }
 
+export interface TransportToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface TransportToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export type TransportTurnMessage =
+  | { role: 'system' | 'user' | 'assistant'; content: string }
+  | { role: 'assistant_tool_calls'; text?: string; calls: readonly TransportToolCall[] }
+  | { role: 'tool_result'; callId: string; name: string; content: string };
+
 /**
  * Normalize OpenAI Responses / Chat Completions and Anthropic Messages token usage
  * into a single canonical accounting basis so both harnesses are directly comparable:
@@ -88,15 +105,20 @@ export interface TransportRequest {
   providerId: string;
   harness: EvalHarness;
   model: string;
-  prompt: string;
+  prompt?: string;
+  systemPrompt?: string;
+  messages?: readonly TransportTurnMessage[];
+  tools?: readonly TransportToolDefinition[];
   baseUrl?: string;
   apiKey?: string;
   timeoutMs: number;
+  signal?: AbortSignal;
 }
 
 export interface TransportResponse {
   status: number;
   text: string;
+  toolCalls: TransportToolCall[];
   usage: NormalizedTokenUsage;
   ttfbMs: number;
   totalMs: number;
@@ -107,20 +129,227 @@ export interface EvalTransport {
   send(req: TransportRequest): Promise<TransportResponse>;
 }
 
+function safeParseArgs(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function buildAnthropicPayload(req: TransportRequest): Record<string, unknown> {
+  const messages: Array<Record<string, unknown>> = [];
+  if (req.messages && req.messages.length > 0) {
+    for (const msg of req.messages) {
+      if (msg.role === 'system') continue;
+      if (msg.role === 'user' || msg.role === 'assistant') {
+        messages.push({ role: msg.role, content: msg.content });
+      } else if (msg.role === 'assistant_tool_calls') {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (msg.text) blocks.push({ type: 'text', text: msg.text });
+        for (const call of msg.calls) {
+          blocks.push({ type: 'tool_use', id: call.id, name: call.name, input: call.arguments });
+        }
+        messages.push({ role: 'assistant', content: blocks });
+      } else if (msg.role === 'tool_result') {
+        messages.push({
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: msg.callId, content: msg.content }],
+        });
+      }
+    }
+  } else {
+    messages.push({ role: 'user', content: req.prompt ?? '' });
+  }
+
+  return {
+    model: req.model,
+    max_tokens: 2048,
+    ...(req.systemPrompt ? { system: req.systemPrompt } : {}),
+    messages,
+    ...(req.tools && req.tools.length > 0
+      ? {
+          tools: req.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            input_schema: t.parameters,
+          })),
+        }
+      : {}),
+  };
+}
+
+function buildOpenAIResponsesPayload(req: TransportRequest): Record<string, unknown> {
+  const input: Array<Record<string, unknown>> = [];
+  if (req.messages && req.messages.length > 0) {
+    for (const msg of req.messages) {
+      if (msg.role === 'system') continue;
+      if (msg.role === 'user' || msg.role === 'assistant') {
+        input.push({ role: msg.role, content: msg.content });
+      } else if (msg.role === 'assistant_tool_calls') {
+        if (msg.text) input.push({ role: 'assistant', content: msg.text });
+        for (const call of msg.calls) {
+          input.push({
+            type: 'function_call',
+            call_id: call.id,
+            name: call.name,
+            arguments: JSON.stringify(call.arguments),
+          });
+        }
+      } else if (msg.role === 'tool_result') {
+        input.push({
+          type: 'function_call_output',
+          call_id: msg.callId,
+          output: msg.content,
+        });
+      }
+    }
+  } else {
+    input.push({ role: 'user', content: req.prompt ?? '' });
+  }
+
+  return {
+    model: req.model,
+    ...(req.systemPrompt ? { instructions: req.systemPrompt } : {}),
+    input,
+    ...(req.tools && req.tools.length > 0
+      ? {
+          tools: req.tools.map((t) => ({
+            type: 'function',
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters,
+          })),
+        }
+      : {}),
+  };
+}
+
+function extractParsedResponse(
+  harness: EvalHarness,
+  rawText: string,
+): { text: string; toolCalls: TransportToolCall[]; usage: NormalizedTokenUsage } {
+  let usage = normalizeTokenUsage(harness, null);
+  let text = rawText;
+  const toolCalls: TransportToolCall[] = [];
+  try {
+    const parsed = JSON.parse(rawText) as {
+      usage?: OpenAIUsagePayload | AnthropicUsagePayload;
+      output_text?: string;
+      output?: Array<{
+        type?: string;
+        call_id?: string;
+        id?: string;
+        name?: string;
+        arguments?: unknown;
+        content?: Array<{ type?: string; text?: string }>;
+      }>;
+      content?: Array<{
+        type?: string;
+        id?: string;
+        name?: string;
+        input?: unknown;
+        text?: string;
+      }>;
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          tool_calls?: Array<{
+            id?: string;
+            function?: { name?: string; arguments?: unknown };
+          }>;
+        };
+      }>;
+    };
+    usage = normalizeTokenUsage(harness, parsed.usage);
+
+    // 1. Anthropic Messages blocks (supports multiple tool_use blocks in one response)
+    if (Array.isArray(parsed.content)) {
+      const texts: string[] = [];
+      for (const block of parsed.content) {
+        if (block.type === 'tool_use' && block.name) {
+          toolCalls.push({
+            id: block.id ?? `tool_${toolCalls.length + 1}`,
+            name: block.name,
+            arguments: safeParseArgs(block.input),
+          });
+        } else if (typeof block.text === 'string') {
+          texts.push(block.text);
+        }
+      }
+      text = texts.join('\n');
+    }
+
+    // 2. OpenAI Responses API output items
+    if (Array.isArray(parsed.output)) {
+      const texts: string[] = [];
+      for (const item of parsed.output) {
+        if (item.type === 'function_call' && item.name) {
+          toolCalls.push({
+            id: item.call_id ?? item.id ?? `call_${toolCalls.length + 1}`,
+            name: item.name,
+            arguments: safeParseArgs(item.arguments),
+          });
+        } else if (Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (typeof part.text === 'string') texts.push(part.text);
+          }
+        }
+      }
+      if (typeof parsed.output_text === 'string' && parsed.output_text) {
+        text = parsed.output_text;
+      } else if (texts.length > 0) {
+        text = texts.join('\n');
+      }
+    } else if (typeof parsed.output_text === 'string') {
+      text = parsed.output_text;
+    }
+
+    // 3. OpenAI Chat Completions fallback compatibility
+    if (Array.isArray(parsed.choices) && parsed.choices[0]?.message) {
+      const msg = parsed.choices[0].message;
+      if (typeof msg.content === 'string') text = msg.content;
+      for (const tc of msg.tool_calls ?? []) {
+        if (tc.function?.name) {
+          toolCalls.push({
+            id: tc.id ?? `chat_${toolCalls.length + 1}`,
+            name: tc.function.name,
+            arguments: safeParseArgs(tc.function.arguments),
+          });
+        }
+      }
+    }
+  } catch {
+    // Preserve raw body text on non-JSON error responses.
+  }
+  return { text, toolCalls, usage };
+}
+
 /**
- * Deterministic offline mock transport used by dry-run mode and unit tests.
+ * Deterministic offline mock transport used by dry-run mode only.
  * Never performs any outbound network request.
  */
 export class DryRunMockTransport implements EvalTransport {
   async send(req: TransportRequest): Promise<TransportResponse> {
-    const inputTokens = Math.max(120, Math.min(2400, Math.round(req.prompt.length * 1.4)));
+    const promptLen = req.prompt?.length ?? 120;
+    const inputTokens = Math.max(120, Math.min(2400, Math.round(promptLen * 1.4)));
     const cacheReadTokens = Math.round(inputTokens * 0.4);
     const outputTokens = req.harness === 'codex' ? 180 : 210;
     const ttfbMs = req.harness === 'codex' ? 140 : 170;
     const totalMs = req.harness === 'codex' ? 420 : 480;
     return {
       status: 200,
-      text: `[dry-run:${req.harness}:${req.model}] completed`,
+      text: `[dry-run:${req.harness}:${req.model}] synthetic preview`,
+      toolCalls: [],
       usage: {
         inputTokens,
         outputTokens,
@@ -135,8 +364,9 @@ export class DryRunMockTransport implements EvalTransport {
 }
 
 /**
- * Provider-agnostic HTTP transport for explicit live runs (supports OpenAI Responses
- * and Anthropic Messages endpoints). Never invoked during default dry-run mode.
+ * Provider-agnostic HTTP transport for explicit live runs (supports OpenAI Responses,
+ * Anthropic Messages, and OpenAI Chat Completions tool-calling payloads).
+ * Never invoked during default dry-run mode.
  */
 export class LiveHttpTransport implements EvalTransport {
   async send(req: TransportRequest): Promise<TransportResponse> {
@@ -144,6 +374,7 @@ export class LiveHttpTransport implements EvalTransport {
       return {
         status: 400,
         text: 'Missing provider baseUrl for live evaluation request',
+        toolCalls: [],
         usage: normalizeTokenUsage(req.harness, null),
         ttfbMs: 0,
         totalMs: 0,
@@ -157,65 +388,56 @@ export class LiveHttpTransport implements EvalTransport {
     const headers: Record<string, string> = {
       'content-type': 'application/json',
     };
-    if (req.apiKey) {
-      if (isAnthropic) {
-        headers['x-api-key'] = req.apiKey;
-        headers['anthropic-version'] = '2023-06-01';
-      } else {
-        headers.authorization = `Bearer ${req.apiKey}`;
-      }
+    if (isAnthropic) {
+      // Unconditionally include anthropic-version for all Claude/Anthropic Messages calls.
+      headers['anthropic-version'] = '2023-06-01';
+      if (req.apiKey) headers['x-api-key'] = req.apiKey;
+    } else if (req.apiKey) {
+      headers.authorization = `Bearer ${req.apiKey}`;
     }
-    const body = isAnthropic
-      ? {
-          model: req.model,
-          max_tokens: 1024,
-          messages: [{ role: 'user', content: req.prompt }],
-        }
-      : {
-          model: req.model,
-          input: req.prompt,
-        };
 
+    const payload = isAnthropic ? buildAnthropicPayload(req) : buildOpenAIResponsesPayload(req);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), req.timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    req.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
     const t0 = Date.now();
     try {
       const response = await fetch(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify(body),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
       const ttfbMs = Math.max(1, Date.now() - t0);
       const rawText = await response.text();
       const totalMs = Math.max(ttfbMs, Date.now() - t0);
-      let usage = normalizeTokenUsage(req.harness, null);
-      let text = rawText;
-      try {
-        const parsed = JSON.parse(rawText) as {
-          usage?: OpenAIUsagePayload | AnthropicUsagePayload;
-          output_text?: string;
-          content?: Array<{ text?: string }>;
-        };
-        usage = normalizeTokenUsage(req.harness, parsed.usage);
-        if (typeof parsed.output_text === 'string') {
-          text = parsed.output_text;
-        } else if (Array.isArray(parsed.content)) {
-          text = parsed.content.map((c) => c.text ?? '').join('\n');
-        }
-      } catch {
-        // Keep raw body text when response is non-JSON error payload.
-      }
+      const parsed = extractParsedResponse(req.harness, rawText);
       return {
         status: response.status,
-        text,
-        usage,
+        text: parsed.text,
+        toolCalls: parsed.toolCalls,
+        usage: parsed.usage,
         ttfbMs,
         totalMs,
         errorSource: response.ok ? undefined : 'upstream',
       };
+    } catch (err) {
+      const totalMs = Math.max(1, Date.now() - t0);
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      return {
+        status: isTimeout ? 504 : 503,
+        text: err instanceof Error ? err.message : String(err),
+        toolCalls: [],
+        usage: normalizeTokenUsage(req.harness, null),
+        ttfbMs: totalMs,
+        totalMs,
+        errorSource: isTimeout ? 'timeout' : 'network',
+      };
     } finally {
       clearTimeout(timer);
+      req.signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 }

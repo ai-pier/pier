@@ -4,7 +4,6 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AppliedProfileRecord,
   CoordinatorScenarioCode,
-  DispatchProfilesRecommendation,
   EvalAssertionResult,
   EvalHardViolation,
   EvalPresetId,
@@ -141,17 +140,33 @@ function rowToUnit(row: UnitRow): EvalUnitRecord {
   };
 }
 
+interface StoredAppliedPayload {
+  applyMode?: 'applied_live' | 'exported_only';
+  cliCommand?: string;
+  profiles?: AppliedProfileRecord['appliedProfiles'];
+}
+
 function rowToApplied(row: AppliedRow): AppliedProfileRecord {
+  const raw = parseJson<StoredAppliedPayload & AppliedProfileRecord['appliedProfiles']>(
+    row.applied_profiles_json,
+  );
+  const appliedProfiles = raw.profiles ?? {
+    ...(raw.work ? { work: raw.work } : {}),
+    ...(raw.plan ? { plan: raw.plan } : {}),
+    ...(raw.review ? { review: raw.review } : {}),
+  };
   return {
     id: row.id,
     ownerId: row.owner_id,
     runId: row.run_id,
     tier: row.tier as 'cost_efficient' | 'high_performance',
+    applyMode: raw.applyMode ?? 'exported_only',
     preserveExisting: row.preserve_existing === 1,
-    appliedProfiles: parseJson<DispatchProfilesRecommendation['profiles']>(
-      row.applied_profiles_json,
-    ),
+    appliedProfiles,
     skippedRoles: parseJson<string[]>(row.skipped_roles_json),
+    cliCommand:
+      raw.cliCommand ??
+      `pier matter settings --set '${JSON.stringify({ enabled: true, dispatchProfiles: appliedProfiles })}'`,
     appliedAt: row.applied_at,
   };
 }
@@ -422,7 +437,11 @@ export class EvalStore {
         record.runId,
         record.tier,
         record.preserveExisting ? 1 : 0,
-        JSON.stringify(record.appliedProfiles),
+        JSON.stringify({
+          applyMode: record.applyMode,
+          cliCommand: record.cliCommand,
+          profiles: record.appliedProfiles,
+        }),
         JSON.stringify(record.skippedRoles),
         record.appliedAt,
       );

@@ -19,9 +19,15 @@ export interface EvalWorkbenchProps {
   client: EvalRequester;
   locale: 'zh' | 'en';
   theme: 'light' | 'dark';
+  workspaceRevision?: number;
 }
 
-export function EvalWorkbench({ client, locale, theme }: EvalWorkbenchProps) {
+export function EvalWorkbench({
+  client,
+  locale,
+  theme,
+  workspaceRevision = 0,
+}: EvalWorkbenchProps) {
   const api = useMemo(() => new EvalClient(client), [client]);
   const [tab, setTab] = useState<WorkbenchTab>('launcher');
   const [presetsData, setPresetsData] = useState<EvalPresetsResponse | null>(null);
@@ -50,13 +56,11 @@ export function EvalWorkbench({ client, locale, theme }: EvalWorkbenchProps) {
       setProviders(providersRes.providers);
       setRuns(runsRes.runs);
       setAppliedHistory(appliedRes.history);
-      if (!selectedRunId && runsRes.runs[0]) {
-        setSelectedRunId(runsRes.runs[0].id);
-      }
+      setSelectedRunId((prev) => prev || runsRes.runs[0]?.id || '');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [api, selectedRunId]);
+  }, [api]);
 
   const loadRunDetail = useCallback(
     async (runId: string) => {
@@ -86,6 +90,13 @@ export function EvalWorkbench({ client, locale, theme }: EvalWorkbenchProps) {
       void loadRunDetail(selectedRunId);
     }
   }, [selectedRunId, loadRunDetail]);
+
+  // Event-driven live refresh triggered by daemon workspaceChange notifications (zero setInterval).
+  useEffect(() => {
+    if (workspaceRevision === 0 || !selectedRunId) return;
+    if (activeRun && activeRun.status !== 'running' && activeRun.status !== 'queued') return;
+    void loadRunDetail(selectedRunId);
+  }, [workspaceRevision, selectedRunId, activeRun?.status, loadRunDetail]);
 
   const handleStartRun = async (input: StartEvalRunInput) => {
     setBusy(true);

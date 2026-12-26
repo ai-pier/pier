@@ -111,7 +111,6 @@ export class EvalClient {
       tier: 'cost_efficient' | 'high_performance';
       confirm: boolean;
       preserveExisting?: boolean;
-      existingRoles?: string[];
     },
   ): Promise<{ applied: AppliedProfileRecord }> {
     return sendRequest<{ applied: AppliedProfileRecord }>(

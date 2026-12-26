@@ -78,7 +78,7 @@ test('EvalSafetyController enforces per-model mutex, RPM window, immediate 403/4
 test('sandbox isolation blocks path traversal and falls back cleanly when bwrap unavailable', () => {
   const sandbox = createIsolatedSandbox({ preferBwrap: false });
   try {
-    assert.equal(sandbox.strategy, 'temp-home-jail');
+    assert.equal(sandbox.strategy, 'temp-home-jailed');
     assert.throws(() => assertPathInsideRoot(sandbox.workDir, '../../etc/passwd'));
     const safe = sandbox.resolveSafePath('src/index.ts');
     assert.ok(safe.startsWith(sandbox.workDir));

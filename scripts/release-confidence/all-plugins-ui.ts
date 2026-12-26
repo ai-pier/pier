@@ -20,6 +20,7 @@ export const ALL_OFFICIAL_PLUGIN_UI_IDS: readonly OfficialPluginId[] = [
   'sync',
   'succession',
   'world',
+  'eval',
   'briefing',
 ] as const;
 
@@ -159,10 +160,11 @@ async function verifyAll13OnDesktop(
       await closeSidePane.click();
     }
 
-    // 7..10. Full-screen workspace views: briefing (overview), world, cron (automations), usage (dashboard)
+    // 7..11. Full-screen workspace views: briefing (overview), world, eval (model-eval), cron (automations), usage (dashboard)
     const workspaceViews = [
       { pluginId: 'briefing', viewTabId: 'briefing' },
       { pluginId: 'world', viewTabId: 'world' },
+      { pluginId: 'eval', viewTabId: 'model-eval' },
       { pluginId: 'cron', viewTabId: 'automations' },
       { pluginId: 'usage', viewTabId: 'dashboard' },
     ] as const;
@@ -276,6 +278,7 @@ async function verifyMobileViewportSweep(
     for (const item of [
       { pluginId: 'briefing', viewTabId: 'briefing' },
       { pluginId: 'world', viewTabId: 'world' },
+      { pluginId: 'eval', viewTabId: 'model-eval' },
       { pluginId: 'cron', viewTabId: 'automations' },
       { pluginId: 'usage', viewTabId: 'dashboard' },
     ] as const) {

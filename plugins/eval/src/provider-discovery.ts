@@ -13,15 +13,29 @@ export interface DiscoveredProvider {
   source: 'host' | 'providers-file';
 }
 
+/**
+ * Runtime-only credentials loaded directly from local providers.json (or env reference).
+ * NEVER persisted to SQLite, NEVER returned via HTTP API, and NEVER logged.
+ */
+export interface ProviderRuntimeSecret {
+  baseUrl?: string;
+  apiKey?: string;
+  protocol?: DiscoveredProvider['protocol'];
+}
+
+interface RawProviderEntry {
+  id?: string;
+  name?: string;
+  protocol?: string;
+  apiFormat?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  apiKeyEnv?: string;
+  models?: Array<string | { id?: string }>;
+}
+
 interface RawProvidersFile {
-  providers?: Array<{
-    id?: string;
-    name?: string;
-    protocol?: string;
-    apiFormat?: string;
-    baseUrl?: string;
-    models?: Array<string | { id?: string }>;
-  }>;
+  providers?: RawProviderEntry[];
 }
 
 function inferProtocol(raw: string | undefined): DiscoveredProvider['protocol'] {
@@ -53,6 +67,16 @@ function extractModels(raw: Array<string | { id?: string }> | undefined): string
   return Array.from(new Set(out));
 }
 
+function readRawProvidersFile(filePath: string): RawProviderEntry[] {
+  if (!existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as RawProvidersFile;
+    return Array.isArray(parsed.providers) ? parsed.providers : [];
+  } catch {
+    return [];
+  }
+}
+
 export function discoverProviders(options: {
   stateDir: string;
   providersFile?: string;
@@ -61,14 +85,7 @@ export function discoverProviders(options: {
   const byId = new Map<string, DiscoveredProvider>();
 
   for (const profile of options.hostProviders ?? []) {
-    const rec = profile as unknown as {
-      id?: string;
-      name?: string;
-      protocol?: string;
-      apiFormat?: string;
-      baseUrl?: string;
-      models?: Array<string | { id?: string }>;
-    };
+    const rec = profile as unknown as RawProviderEntry;
     if (!rec.id) continue;
     const protocol = inferProtocol(rec.protocol ?? rec.apiFormat);
     byId.set(rec.id, {
@@ -83,28 +100,64 @@ export function discoverProviders(options: {
   }
 
   const filePath = options.providersFile ?? join(options.stateDir, 'providers.json');
-  if (existsSync(filePath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as RawProvidersFile;
-      for (const item of parsed.providers ?? []) {
-        if (!item.id || byId.has(item.id)) continue;
-        const protocol = inferProtocol(item.protocol ?? item.apiFormat);
-        byId.set(item.id, {
-          id: item.id,
-          name: item.name ?? item.id,
-          protocol,
-          baseUrl: item.baseUrl,
-          defaultHarness: inferHarness(protocol),
-          models: extractModels(item.models),
-          source: 'providers-file',
-        });
-      }
-    } catch {
-      // Malformed providers.json should not crash read-only discovery; keep host list intact.
+  for (const item of readRawProvidersFile(filePath)) {
+    if (!item.id) continue;
+    const protocol = inferProtocol(item.protocol ?? item.apiFormat);
+    const existing = byId.get(item.id);
+    if (existing) {
+      if (!existing.baseUrl && item.baseUrl) existing.baseUrl = item.baseUrl;
+      continue;
     }
+    byId.set(item.id, {
+      id: item.id,
+      name: item.name ?? item.id,
+      protocol,
+      baseUrl: item.baseUrl,
+      defaultHarness: inferHarness(protocol),
+      models: extractModels(item.models),
+      source: 'providers-file',
+    });
   }
 
   return Array.from(byId.values());
+}
+
+/**
+ * Resolve sensitive API key and baseUrl from local providers.json for live runs only.
+ * Supports both `apiKeyEnv` (preferred) and direct `apiKey` in 0600 providers.json.
+ */
+export function resolveProviderRuntimeSecrets(options: {
+  stateDir: string;
+  providersFile?: string;
+  hostProviders?: readonly ProviderProfile[];
+  env?: NodeJS.ProcessEnv;
+}): Map<string, ProviderRuntimeSecret> {
+  const env = options.env ?? process.env;
+  const secrets = new Map<string, ProviderRuntimeSecret>();
+
+  for (const profile of options.hostProviders ?? []) {
+    const rec = profile as unknown as RawProviderEntry;
+    if (!rec.id) continue;
+    secrets.set(rec.id, {
+      baseUrl: rec.baseUrl,
+      protocol: inferProtocol(rec.protocol ?? rec.apiFormat),
+    });
+  }
+
+  const filePath = options.providersFile ?? join(options.stateDir, 'providers.json');
+  for (const item of readRawProvidersFile(filePath)) {
+    if (!item.id) continue;
+    const fromEnv = item.apiKeyEnv ? env[item.apiKeyEnv] : undefined;
+    const apiKey = (fromEnv && fromEnv.trim()) || (item.apiKey && item.apiKey.trim()) || undefined;
+    const prev = secrets.get(item.id);
+    secrets.set(item.id, {
+      baseUrl: item.baseUrl ?? prev?.baseUrl,
+      apiKey,
+      protocol: inferProtocol(item.protocol ?? item.apiFormat ?? prev?.protocol),
+    });
+  }
+
+  return secrets;
 }
 
 export function matchPricingEntry(

@@ -33,6 +33,17 @@ export function ReportView({ locale, report }: ReportViewProps) {
       </div>
       <p>{tier.summary}</p>
       <ul className="peval-role-list">
+        {tier.recommendedCoordinator ? (
+          <li>
+            <strong>coordinator</strong>
+            <code>
+              {tier.recommendedCoordinator.agent} / {tier.recommendedCoordinator.model}
+            </code>
+            {tier.recommendedCoordinator.note ? (
+              <small>{tier.recommendedCoordinator.note}</small>
+            ) : null}
+          </li>
+        ) : null}
         {Object.entries(tier.profiles).map(([role, entry]) =>
           entry ? (
             <li key={role}>
@@ -40,7 +51,9 @@ export function ReportView({ locale, report }: ReportViewProps) {
               <code>
                 {entry.agent} / {entry.model}
               </code>
-              {entry.note ? <small>{entry.note}</small> : null}
+              {tier.notes?.[role as 'work' | 'plan' | 'review'] ? (
+                <small>{tier.notes[role as 'work' | 'plan' | 'review']}</small>
+              ) : null}
             </li>
           ) : null,
         )}
@@ -80,6 +93,14 @@ export function ReportView({ locale, report }: ReportViewProps) {
 
   return (
     <div className="peval-stack">
+      {report.isSyntheticDryRun ? (
+        <div className="peval-alert">
+          <strong>Dry-Run Synthetic Preview</strong> —{' '}
+          {isZh
+            ? '当前报告来自离线演练（零线上模型请求），不代表真实模型实测表现；切换到 Live 模式可运行真实模型评测。'
+            : 'Generated from offline synthetic preview (zero live model requests). Run in Live mode for real model benchmark results.'}
+        </div>
+      ) : null}
       <section className="peval-grid-2">
         {renderTierCard(report.recommendations.costEfficient, 'cost')}
         {renderTierCard(report.recommendations.highPerformance, 'perf')}

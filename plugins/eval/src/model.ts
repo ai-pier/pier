@@ -229,40 +229,57 @@ export interface EvalRunRecord {
 
 export interface DispatchProfileEntry {
   agent: EvalHarness;
-  providerId: string;
+  provider: string;
   model: string;
   effort?: 'low' | 'medium' | 'high';
-  note?: string;
+}
+
+export interface MattersCompatibleDispatchProfiles {
+  work?: DispatchProfileEntry;
+  plan?: DispatchProfileEntry;
+  review?: DispatchProfileEntry;
 }
 
 export interface DispatchProfilesRecommendation {
   tier: 'cost_efficient' | 'high_performance';
   label: string;
   summary: string;
-  profiles: {
-    coordinator?: DispatchProfileEntry;
-    work?: DispatchProfileEntry;
-    review?: DispatchProfileEntry;
-    plan?: DispatchProfileEntry;
-    debug?: DispatchProfileEntry;
-  };
+  recommendedCoordinator?: DispatchProfileEntry & { note?: string };
+  profiles: MattersCompatibleDispatchProfiles;
+  notes?: Partial<Record<'work' | 'plan' | 'review', string>>;
 }
+
+export type ProfileApplyMode = 'applied_live' | 'exported_only';
 
 export interface AppliedProfileRecord {
   id: string;
   ownerId: string;
   runId: string;
   tier: 'cost_efficient' | 'high_performance';
+  applyMode: ProfileApplyMode;
   preserveExisting: boolean;
-  appliedProfiles: DispatchProfilesRecommendation['profiles'];
+  appliedProfiles: MattersCompatibleDispatchProfiles;
   skippedRoles: string[];
+  cliCommand: string;
   appliedAt: string;
+}
+
+export interface DispatchSettingsTarget {
+  readCurrentProfiles(): Promise<{
+    available: boolean;
+    enabled?: boolean;
+    dispatchProfiles?: MattersCompatibleDispatchProfiles;
+  }>;
+  patchDispatchProfiles(
+    dispatchProfiles: MattersCompatibleDispatchProfiles,
+  ): Promise<{ applied: boolean }>;
 }
 
 export interface EvalPluginOptions {
   dataDir?: string;
   now?: () => Date;
   providersFile?: string;
+  dispatchTarget?: DispatchSettingsTarget;
 }
 
 export const defaultSafetyLimits: SafetyLimits = {

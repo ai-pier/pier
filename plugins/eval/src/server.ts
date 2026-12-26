@@ -5,8 +5,10 @@ import { EvalEngine } from './engine.ts';
 import {
   evalPresetDefinitions,
   startEvalRunInputSchema,
+  type DispatchSettingsTarget,
   type EvalPluginOptions,
   type EvalRunRecord,
+  type MattersCompatibleDispatchProfiles,
 } from './model.ts';
 import { allCoordinatorScenarios } from './scenarios/registry.ts';
 import { EvalStore } from './store-sqlite.ts';
@@ -16,6 +18,56 @@ import { allWorkerSandboxes } from './workers/worker-runner.ts';
 function resolveOptions(host: PierPluginServerHost, direct: EvalPluginOptions): EvalPluginOptions {
   const fromHost = host.options as Partial<EvalPluginOptions>;
   return { ...fromHost, ...direct };
+}
+
+/**
+ * Plugin-isolated runtime probe for applying dispatchProfiles without importing
+ * any sibling plugin. Probes local daemon `/api/matters/settings` using the caller's
+ * authorization header; honestly reports unavailable when not installed.
+ */
+function createLoopbackDispatchTarget(
+  host: PierPluginServerHost,
+  req: FastifyRequest,
+): DispatchSettingsTarget {
+  const origin = host.daemonOrigin?.();
+  const authHeader =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+
+  return {
+    async readCurrentProfiles() {
+      if (!origin || !authHeader) return { available: false };
+      try {
+        const res = await fetch(`${origin}/api/matters/settings`, {
+          method: 'GET',
+          headers: { authorization: authHeader },
+        });
+        if (!res.ok) return { available: false };
+        const data = (await res.json()) as {
+          enabled?: boolean;
+          dispatchProfiles?: MattersCompatibleDispatchProfiles;
+        };
+        return {
+          available: true,
+          enabled: data.enabled,
+          dispatchProfiles: data.dispatchProfiles ?? {},
+        };
+      } catch {
+        return { available: false };
+      }
+    },
+    async patchDispatchProfiles(dispatchProfiles) {
+      if (!origin || !authHeader) return { applied: false };
+      const res = await fetch(`${origin}/api/matters/settings`, {
+        method: 'PATCH',
+        headers: {
+          authorization: authHeader,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: true, dispatchProfiles }),
+      });
+      return { applied: res.ok };
+    },
+  };
 }
 
 export async function registerEvalServer(
@@ -147,7 +199,6 @@ export async function registerEvalServer(
         tier?: 'cost_efficient' | 'high_performance';
         confirm?: boolean;
         preserveExisting?: boolean;
-        existingRoles?: string[];
       };
     }>('/plugins/eval/runs/:id/apply-profiles', async (req) => {
       const principal = await requirePrincipal(req);
@@ -169,13 +220,14 @@ export async function registerEvalServer(
           400,
         );
       }
-      const applied = engine.applyRecommendedProfile({
+      const dispatchTarget = options.dispatchTarget ?? createLoopbackDispatchTarget(host, req);
+      const applied = await engine.applyRecommendedProfile({
         ownerId: principal.id,
         runId: run.id,
         tier: body.tier,
         confirm: true,
         preserveExisting: body.preserveExisting !== false,
-        existingRoles: body.existingRoles,
+        dispatchTarget,
       });
       return { applied };
     });

@@ -1,9 +1,17 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
-export type IsolationStrategy = 'bwrap' | 'temp-home-jail';
+export type IsolationStrategy = 'bwrap' | 'temp-home-jailed';
+
+export interface SandboxCommandResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  effectiveStrategy: IsolationStrategy;
+}
 
 export interface SandboxExecutionContext {
   readonly strategy: IsolationStrategy;
@@ -15,7 +23,7 @@ export interface SandboxExecutionContext {
     command: string,
     args: readonly string[],
     options?: { timeoutMs?: number; env?: Record<string, string> },
-  ): { status: number | null; stdout: string; stderr: string; timedOut: boolean };
+  ): SandboxCommandResult;
   cleanup(): void;
 }
 
@@ -45,22 +53,29 @@ export function createIsolatedSandbox(
   options: {
     prefix?: string;
     preferBwrap?: boolean;
+    strictIsolation?: boolean;
     platform?: NodeJS.Platform;
     bwrapAvailable?: boolean;
   } = {},
 ): SandboxExecutionContext {
   const prefix = options.prefix ?? 'pier-eval-sandbox-';
   const rootDir = mkdtempSync(join(tmpdir(), prefix));
+  chmodSync(rootDir, 0o700);
   const homeDir = join(rootDir, 'home');
   const workDir = join(rootDir, 'workspace');
   const sandboxTmpDir = join(rootDir, 'tmp');
-  mkdirSync(homeDir, { recursive: true });
-  mkdirSync(workDir, { recursive: true });
-  mkdirSync(sandboxTmpDir, { recursive: true });
-  const canBwrap =
-    (options.preferBwrap ?? true) &&
-    (options.bwrapAvailable ?? detectBwrapAvailability(options.platform));
-  const strategy: IsolationStrategy = canBwrap ? 'bwrap' : 'temp-home-jail';
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  mkdirSync(workDir, { recursive: true, mode: 0o700 });
+  mkdirSync(sandboxTmpDir, { recursive: true, mode: 0o700 });
+
+  const wantBwrap = options.preferBwrap ?? process.platform === 'linux';
+  const bwrapPresent = options.bwrapAvailable ?? detectBwrapAvailability(options.platform);
+  if (options.strictIsolation && (!wantBwrap || !bwrapPresent)) {
+    rmSync(rootDir, { recursive: true, force: true });
+    throw new Error('Strict sandbox isolation requires bwrap, which is unavailable on this host.');
+  }
+
+  let currentStrategy: IsolationStrategy = wantBwrap && bwrapPresent ? 'bwrap' : 'temp-home-jailed';
 
   const makeSafeEnv = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
     const basePath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
@@ -70,14 +85,16 @@ export function createIsolatedSandbox(
       XDG_CONFIG_HOME: join(homeDir, '.config'),
       XDG_CACHE_HOME: join(homeDir, '.cache'),
       XDG_DATA_HOME: join(homeDir, '.local', 'share'),
-      TMPDIR: join(rootDir, 'tmp'),
+      TMPDIR: sandboxTmpDir,
       NO_COLOR: '1',
       ...extra,
     };
   };
 
   return {
-    strategy,
+    get strategy(): IsolationStrategy {
+      return currentStrategy;
+    },
     rootDir,
     homeDir,
     workDir,
@@ -87,7 +104,14 @@ export function createIsolatedSandbox(
     runCommand(command, args, cmdOptions = {}) {
       const timeout = cmdOptions.timeoutMs ?? 60_000;
       const env = makeSafeEnv(cmdOptions.env);
-      if (strategy === 'bwrap') {
+      if (currentStrategy === 'bwrap') {
+        const extraRoBinds: string[] = [];
+        if (isAbsolute(command) && !command.startsWith('/usr/') && !command.startsWith('/bin/')) {
+          const toolPrefix = dirname(dirname(command));
+          if (toolPrefix && toolPrefix !== '/') {
+            extraRoBinds.push('--ro-bind-try', toolPrefix, toolPrefix);
+          }
+        }
         const bwrapArgs = [
           '--ro-bind',
           '/usr',
@@ -104,6 +128,7 @@ export function createIsolatedSandbox(
           '--ro-bind-try',
           '/etc/alternatives',
           '/etc/alternatives',
+          ...extraRoBinds,
           '--bind',
           rootDir,
           rootDir,
@@ -121,17 +146,25 @@ export function createIsolatedSandbox(
           timeout,
           maxBuffer: 4 * 1024 * 1024,
         });
-        const bwrapFailedToInit = result.status !== 0 && (result.stderr ?? '').includes('bwrap:');
-        if (!bwrapFailedToInit) {
+        const bwrapInitFailed =
+          result.error !== undefined ||
+          (result.status !== 0 && (result.stderr ?? '').includes('bwrap:'));
+        if (!bwrapInitFailed) {
           return {
             status: result.status,
             stdout: result.stdout ?? '',
             stderr: result.stderr ?? '',
-            timedOut:
-              result.error?.name === 'Error' &&
-              (result.error as NodeJS.ErrnoException).code === 'ETIMEDOUT',
+            timedOut: false,
+            effectiveStrategy: 'bwrap',
           };
         }
+        if (options.strictIsolation) {
+          throw new Error(
+            `Strict bwrap execution failed: ${result.stderr || result.error?.message}`,
+          );
+        }
+        // Honestly downgrade strategy so telemetry never claims bwrap when downgraded.
+        currentStrategy = 'temp-home-jailed';
       }
 
       const fallback = spawnSync(command, args, {
@@ -148,6 +181,7 @@ export function createIsolatedSandbox(
         timedOut:
           fallback.error?.name === 'Error' &&
           (fallback.error as NodeJS.ErrnoException).code === 'ETIMEDOUT',
+        effectiveStrategy: 'temp-home-jailed',
       };
     },
     cleanup(): void {

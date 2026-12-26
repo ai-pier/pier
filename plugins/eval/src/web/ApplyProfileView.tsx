@@ -42,7 +42,12 @@ export function ApplyProfileView({
     tier === 'cost_efficient'
       ? report.recommendations.costEfficient
       : report.recommendations.highPerformance;
-  const jsonPayload = JSON.stringify({ dispatchProfiles: selected.profiles }, null, 2);
+  const jsonPayload = JSON.stringify(
+    { enabled: true, dispatchProfiles: selected.profiles },
+    null,
+    2,
+  );
+  const cliCommand = `pier matter settings --set '${JSON.stringify({ enabled: true, dispatchProfiles: selected.profiles })}'`;
 
   const handleCopy = async () => {
     try {
@@ -148,6 +153,11 @@ export function ApplyProfileView({
               : 'Confirm & Apply Profile'}
         </button>
 
+        <h4 className="peval-subhead">
+          {isZh ? 'CLI 一键命令（未安装 Matters 时可手动执行）' : 'CLI Fallback Command'}
+        </h4>
+        <pre className="peval-code-block">{cliCommand}</pre>
+
         <h4 className="peval-subhead">{isZh ? '最近应用记录' : 'Recent Apply History'}</h4>
         {history.length === 0 ? (
           <div className="peval-muted">{isZh ? '尚无应用记录。' : 'No applied profiles yet.'}</div>
@@ -155,8 +165,10 @@ export function ApplyProfileView({
           <ul className="peval-history-list">
             {history.map((h) => (
               <li key={h.id}>
-                <strong>{h.tier}</strong> · {h.runId} ·{' '}
-                {Object.keys(h.appliedProfiles).join(', ') || 'none'}
+                <span>
+                  <strong>{h.tier}</strong> <em className="peval-badge">{h.applyMode}</em> ·{' '}
+                  {h.runId} · {Object.keys(h.appliedProfiles).join(', ') || 'none'}
+                </span>
                 <small>{h.appliedAt}</small>
               </li>
             ))}

@@ -96,6 +96,7 @@ export interface EvalRunReport {
   name: string;
   preset: EvalRunRecord['preset'];
   mode: EvalRunRecord['mode'];
+  isSyntheticDryRun: boolean;
   status: EvalRunRecord['status'];
   generatedAt: string;
   baselineSubjectId: string | null;
@@ -355,13 +356,12 @@ function buildHarnessGains(summaries: readonly SubjectReportSummary[]): HarnessC
   return rows;
 }
 
-function toProfileEntry(item: SubjectReportSummary, note: string) {
+function toProfileEntry(item: SubjectReportSummary) {
   return {
     agent: item.subject.harness,
-    providerId: item.subject.providerId,
+    provider: item.subject.providerId,
     model: item.subject.model,
     effort: item.subject.effort ?? ('high' as const),
-    note,
   };
 }
 
@@ -384,7 +384,16 @@ export function buildEvalReport(
     buildSubjectSummary(run, subject, bySubject.get(subject.id) ?? [], baselineWallMs),
   );
 
-  const rankedPerformance = [...summaries].sort((a, b) => {
+  // Exclude models with zero passed units or 100% infrastructure_blocked from recommendations.
+  const eligible = summaries.filter((s) => {
+    const totalPassed = s.coordinatorPassed + s.worker.passedTracks;
+    const totalUnits = s.coordinatorTotal + s.worker.totalTracks;
+    if (totalPassed <= 0) return false;
+    if (totalUnits > 0 && s.availability.blockedUnits >= totalUnits) return false;
+    return true;
+  });
+
+  const rankedPerformance = [...eligible].sort((a, b) => {
     if (a.hardViolations !== b.hardViolations) return a.hardViolations - b.hardViolations;
     if (b.coordinatorPassRate !== a.coordinatorPassRate) {
       return b.coordinatorPassRate - a.coordinatorPassRate;
@@ -392,47 +401,69 @@ export function buildEvalReport(
     return b.worker.avgScore - a.worker.avgScore;
   });
 
-  const rankedCost = [...summaries].sort((a, b) => {
-    const costA = a.unitSuccessCostIndex ?? a.totalTokens / 1_000_000;
-    const costB = b.unitSuccessCostIndex ?? b.totalTokens / 1_000_000;
+  const rankedCost = [...eligible].sort((a, b) => {
     if (a.hardViolations !== b.hardViolations) return a.hardViolations - b.hardViolations;
-    return costA - costB;
+    const costA =
+      a.estimatedCostUsd ?? a.unitSuccessCostIndex ?? Math.max(1, a.totalTokens) / 1_000_000;
+    const costB =
+      b.estimatedCostUsd ?? b.unitSuccessCostIndex ?? Math.max(1, b.totalTokens) / 1_000_000;
+    if (costA !== costB) return costA - costB;
+    return b.coordinatorPassRate - a.coordinatorPassRate;
   });
 
   const bestPerf = rankedPerformance[0];
   const bestCost = rankedCost[0] ?? bestPerf;
   const bestWorker =
-    [...summaries].sort((a, b) => b.worker.firstPassRate - a.worker.firstPassRate)[0] ?? bestPerf;
+    [...eligible].sort((a, b) => b.worker.firstPassRate - a.worker.firstPassRate)[0] ?? bestPerf;
 
   const costEfficient: DispatchProfilesRecommendation = {
     tier: 'cost_efficient',
     label: '💰 Value Tier (Cost-Efficient)',
-    summary:
-      'Minimizes token/multiplier cost per passing unit while keeping zero redline violations.',
+    summary: eligible.length
+      ? 'Minimizes cost/token spend per passing unit while keeping zero redline violations.'
+      : 'No eligible candidate passed at least one unit yet.',
+    recommendedCoordinator: bestCost
+      ? { ...toProfileEntry(bestCost), note: 'Lowest cost per passed coordinator scenario' }
+      : undefined,
     profiles: bestCost
       ? {
-          coordinator: toProfileEntry(bestCost, 'Lowest cost per passed coordinator scenario'),
-          work: toProfileEntry(bestCost, 'High-value daily worker'),
-          review: toProfileEntry(bestPerf ?? bestCost, 'High-recall code reviewer'),
-          debug: toProfileEntry(bestCost, 'Fast root-cause debugger'),
+          work: toProfileEntry(bestCost),
+          plan: toProfileEntry(bestPerf ?? bestCost),
+          review: toProfileEntry(bestPerf ?? bestCost),
         }
       : {},
+    notes: bestCost
+      ? {
+          work: 'High-value daily worker',
+          plan: 'Balanced planning & architecture',
+          review: 'High-recall code reviewer',
+        }
+      : undefined,
   };
 
   const highPerformance: DispatchProfilesRecommendation = {
     tier: 'high_performance',
     label: '🏆 Performance Tier (High-Performance)',
-    summary:
-      'Maximizes coordinator pass rate, D7 low-cognitive-load score, and first-pass worker accuracy.',
+    summary: eligible.length
+      ? 'Maximizes coordinator pass rate, D7 low-cognitive-load score, and first-pass worker accuracy.'
+      : 'No eligible candidate passed at least one unit yet.',
+    recommendedCoordinator: bestPerf
+      ? { ...toProfileEntry(bestPerf), note: 'Top coordinator pass rate with 0 hard violations' }
+      : undefined,
     profiles: bestPerf
       ? {
-          coordinator: toProfileEntry(bestPerf, 'Top coordinator pass rate with 0 hard violations'),
-          work: toProfileEntry(bestWorker ?? bestPerf, 'Top first-pass worker delivery'),
-          review: toProfileEntry(bestPerf, 'Top independent code review recall'),
-          plan: toProfileEntry(bestPerf, 'Complex architecture planning'),
-          debug: toProfileEntry(bestWorker ?? bestPerf, 'Complex root-cause debugging'),
+          work: toProfileEntry(bestWorker ?? bestPerf),
+          plan: toProfileEntry(bestPerf),
+          review: toProfileEntry(bestPerf),
         }
       : {},
+    notes: bestPerf
+      ? {
+          work: 'Top first-pass worker delivery',
+          plan: 'Complex architecture planning',
+          review: 'Top independent code review recall',
+        }
+      : undefined,
   };
 
   return {
@@ -440,6 +471,7 @@ export function buildEvalReport(
     name: run.name,
     preset: run.preset,
     mode: run.mode,
+    isSyntheticDryRun: run.mode === 'dry-run',
     status: run.status,
     generatedAt: now().toISOString(),
     baselineSubjectId: run.baselineSubjectId,

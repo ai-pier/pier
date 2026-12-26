@@ -7,6 +7,7 @@ import {
   type AllPluginsProbeContext,
   type OfficialPluginId,
 } from './all-plugins-probes.ts';
+import { waitForCondition } from './process-harness.ts';
 
 export async function probeScreen(ctx: AllPluginsProbeContext): Promise<string> {
   const res = await fetchPluginJson<{
@@ -378,6 +379,70 @@ export async function probeBriefing(ctx: AllPluginsProbeContext): Promise<string
   return `activated=true, item=${itemId}(upsert->list->resolve), memory=${memKey}(put->list->delete)`;
 }
 
+export async function probeEval(ctx: AllPluginsProbeContext): Promise<string> {
+  const presets = await fetchPluginJson<{
+    presets: unknown[];
+    coordinatorScenarios: unknown[];
+    workerTracks: unknown[];
+  }>(ctx.baseUrl, ctx.token, '/api/plugins/eval/presets');
+  assert.equal(presets.status, 200);
+  assert.equal(presets.data.presets.length, 3);
+  assert.equal(presets.data.coordinatorScenarios.length, 15);
+  assert.equal(presets.data.workerTracks.length, 4);
+
+  const providers = await fetchPluginJson<{ providers: unknown[] }>(
+    ctx.baseUrl,
+    ctx.token,
+    '/api/plugins/eval/providers',
+  );
+  assert.equal(providers.status, 200);
+  assert.ok(Array.isArray(providers.data.providers));
+
+  const started = await fetchPluginJson<{ run: { id: string } }>(
+    ctx.baseUrl,
+    ctx.token,
+    '/api/plugins/eval/runs',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        preset: 'quick',
+        mode: 'dry-run',
+        subjects: [
+          {
+            id: 'rc-codex-smoke',
+            label: 'codex / rc-smoke',
+            providerId: 'local',
+            harness: 'codex',
+            model: 'rc-smoke',
+          },
+        ],
+      }),
+    },
+  );
+  assert.equal(started.status, 201);
+  const runId = started.data.run.id;
+  await waitForCondition(
+    async () => {
+      const detail = await fetchPluginJson<{ run: { status: string } }>(
+        ctx.baseUrl,
+        ctx.token,
+        `/api/plugins/eval/runs/${encodeURIComponent(runId)}`,
+      );
+      return detail.status === 200 && detail.data.run.status === 'completed';
+    },
+    'eval dry-run completion',
+    15_000,
+  );
+  const report = await fetchPluginJson<{ report: { isSyntheticDryRun: boolean } }>(
+    ctx.baseUrl,
+    ctx.token,
+    `/api/plugins/eval/runs/${encodeURIComponent(runId)}/report`,
+  );
+  assert.equal(report.status, 200);
+  assert.equal(report.data.report.isSyntheticDryRun, true);
+  return `presets=3, scenarios=15, dryRun=${runId}(completed)`;
+}
+
 export interface Share403Check {
   readonly pluginId: OfficialPluginId;
   readonly method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -460,6 +525,11 @@ export function buildAllPluginsShare403Checks(leadSessionId: string): Share403Ch
       method: 'PATCH',
       path: '/api/plugins/world/preferences',
       body: { skin: 'cyber' },
+    },
+    {
+      pluginId: 'eval',
+      method: 'GET',
+      path: '/api/plugins/eval/presets',
     },
     {
       pluginId: 'briefing',

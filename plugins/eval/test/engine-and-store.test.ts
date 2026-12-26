@@ -152,12 +152,13 @@ test('EvalEngine full dry-run persists to SQLite, generates dual-tier report, an
     );
     const report = freshEngine.getReport(run.id);
     assert.ok(report);
+    assert.equal(report.isSyntheticDryRun, true);
     assert.equal(report.subjects.length, 2);
-    assert.ok(report.recommendations.costEfficient.profiles.coordinator);
-    assert.ok(report.recommendations.highPerformance.profiles.coordinator);
+    assert.ok(report.recommendations.costEfficient.profiles.work);
+    assert.ok(report.recommendations.highPerformance.profiles.review);
 
-    // Explicit confirmation & coexistence check.
-    assert.throws(() =>
+    // Explicit confirmation & coexistence check via live dispatchTarget mock.
+    await assert.rejects(() =>
       freshEngine.applyRecommendedProfile({
         ownerId: 'admin',
         runId: run.id,
@@ -166,17 +167,52 @@ test('EvalEngine full dry-run persists to SQLite, generates dual-tier report, an
         preserveExisting: true,
       }),
     );
-    const applied = freshEngine.applyRecommendedProfile({
+
+    let patchedPayload: Record<string, unknown> | null = null;
+    const applied = await freshEngine.applyRecommendedProfile({
       ownerId: 'admin',
       runId: run.id,
       tier: 'cost_efficient',
       confirm: true,
       preserveExisting: true,
-      existingRoles: ['work'],
+      dispatchTarget: {
+        async readCurrentProfiles() {
+          return {
+            available: true,
+            enabled: true,
+            dispatchProfiles: {
+              work: {
+                agent: 'codex',
+                provider: 'custom-user',
+                model: 'pinned-work',
+                effort: 'high',
+              },
+            },
+          };
+        },
+        async patchDispatchProfiles(profiles) {
+          patchedPayload = profiles as Record<string, unknown>;
+          return { applied: true };
+        },
+      },
     });
+    assert.equal(applied.applyMode, 'applied_live');
     assert.deepEqual(applied.skippedRoles, ['work']);
     assert.equal(applied.appliedProfiles.work, undefined);
-    assert.ok(applied.appliedProfiles.coordinator);
+    assert.ok(applied.appliedProfiles.review);
+    assert.ok(patchedPayload);
+    assert.equal((patchedPayload as { work?: { model?: string } }).work?.model, 'pinned-work');
+
+    // When target unavailable, honestly report exported_only with CLI fallback command.
+    const exported = await freshEngine.applyRecommendedProfile({
+      ownerId: 'admin',
+      runId: run.id,
+      tier: 'high_performance',
+      confirm: true,
+      preserveExisting: true,
+    });
+    assert.equal(exported.applyMode, 'exported_only');
+    assert.ok(exported.cliCommand.startsWith('pier matter settings --set '));
 
     // Interrupted run recovery check.
     freshStore.updateRunState(run.id, { status: 'running' });
