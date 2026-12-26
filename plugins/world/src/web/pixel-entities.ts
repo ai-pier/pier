@@ -38,10 +38,10 @@ export interface RenderedWorkerHitBox {
 
 /** Visual footprint width per evolution tier so Lv.1 -> Lv.4 growth feels dramatic and rewarding. */
 const TIER_SPRITE_WIDTH: Readonly<Record<1 | 2 | 3 | 4, number>> = {
-  1: 148,
-  2: 170,
-  3: 190,
-  4: 214,
+  1: 126,
+  2: 146,
+  3: 164,
+  4: 184,
 };
 
 export function drawBuilding(
@@ -235,8 +235,8 @@ export function drawBuilding(
   }
 
   // Clean LOD nameplate underneath courtyard (always show for buildings with Leads or attention!)
-  if (z >= 0.58 || selected || hovered || building.attentionCount > 0 || hasRealLead) {
-    drawBuildingLabel(ctx, pt.x, baseBottomY + 28 * z, building, pal, z, selected || hovered, duty);
+  if (z >= 0.54 || selected || hovered || building.attentionCount > 0 || hasRealLead) {
+    drawBuildingLabel(ctx, pt.x, baseBottomY + 24 * z, building, pal, z, selected || hovered, duty);
   }
 
   return {

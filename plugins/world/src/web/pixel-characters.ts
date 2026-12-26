@@ -174,10 +174,10 @@ export function drawPixelCharacter(
   }
   ctx.restore();
 
-  // Draw offscreen-cached 2.5D Runtime x Model figurine (Lead is 1.32x larger for instant visual hierarchy!)
+  // Draw offscreen-cached 2.5D Runtime x Model figurine (Lead is 1.35x larger for instant visual hierarchy!)
   const sprite = getCompositedCharacterSprite(identity, worker.role, skin);
   const scaleBoost = hovered ? 1.12 : 1;
-  const targetH = (isLead ? 54 : 39) * z * scaleBoost;
+  const targetH = (isLead ? 46 : 34) * z * scaleBoost;
   const targetW = (CHAR_SPRITE_LOGICAL_W / CHAR_SPRITE_LOGICAL_H) * targetH;
   const sway = working ? Math.sin(phase * 5.2) * 0.068 : Math.sin(phase * 1.6) * 0.015;
   const bob = working
@@ -219,8 +219,13 @@ export function drawPixelCharacter(
     drawWorkerMicroAction(ctx, x, y, z, worker.workPhase ?? 'build', skin, phase, isLead);
   }
 
-  // Prominent live status + duty speech bubble above Lead Coordinators
-  if (isLead && z >= 0.52) {
+  // Show floating status bubble above Lead ONLY when urgent/active/unread (keeps idle map clean & airy!)
+  const leadHasLiveSignal =
+    worker.state === 'approval' ||
+    worker.state === 'working' ||
+    worker.state === 'cooldown' ||
+    unread;
+  if (isLead && z >= 0.52 && (leadHasLiveSignal || hovered)) {
     drawLeadStatusPill(ctx, x, y - targetH - 3 * z, z, worker, skin, duty, phase, isEn);
     return;
   }
@@ -396,7 +401,7 @@ export function drawBuildingLabel(
   emphasized: boolean,
   duty?: LeadDutyProfile,
 ): void {
-  const maxChars = emphasized ? 16 : 12;
+  const maxChars = emphasized ? 14 : 10;
   const raw = duty ? duty.shortName : building.title.trim();
   const title = raw.length > maxChars ? `${raw.slice(0, maxChars - 1)}…` : raw;
   const lvTag = duty ? `${duty.icon} Lv.${building.level}` : `Lv.${building.level}`;
@@ -411,17 +416,17 @@ export function drawBuildingLabel(
           : null;
 
   ctx.save();
-  const fontSize = Math.max(10, Math.round(11 * z));
+  const fontSize = Math.max(9.5, Math.round(10.5 * z));
   ctx.font = `700 ${fontSize}px "Inter", "PingFang SC", system-ui, sans-serif`;
   const titleW = Math.ceil(ctx.measureText(title).width);
-  ctx.font = `800 ${Math.max(9, fontSize - 1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-  const lvW = Math.ceil(ctx.measureText(lvTag).width) + 9;
+  ctx.font = `800 ${Math.max(8.5, fontSize - 1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const lvW = Math.ceil(ctx.measureText(lvTag).width) + 8;
 
-  const padX = 7;
-  const gap = 5;
-  const dotSpace = statusDot ? 11 : 0;
+  const padX = 6;
+  const gap = 4;
+  const dotSpace = statusDot ? 10 : 0;
   const w = lvW + gap + titleW + padX * 2 + dotSpace;
-  const h = Math.max(20, Math.round(22 * z));
+  const h = Math.max(18, Math.round(20 * z));
   const rx = Math.round(x - w * 0.5);
   const ry = Math.round(y - h * 0.5);
 

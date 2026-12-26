@@ -214,7 +214,7 @@ export function WorldHud({
                       {chip.exhausted
                         ? 'CD'
                         : chip.percent !== undefined
-                          ? `${chip.isWeekly ? (isEn ? 'W ' : '周') : ''}${formatQuotaPercent(chip.percent)}`
+                          ? `${chip.isWeekly && visibleChips.length === 1 ? (isEn ? 'W ' : '周') : ''}${formatQuotaPercent(chip.percent)}`
                           : '--'}
                     </strong>
                     {visibleChips.length === 1 && chip.secondaryHint ? (
@@ -253,96 +253,96 @@ export function WorldHud({
 
           <button
             type="button"
-            className="pw-tool-btn"
+            className="pw-tool-btn pw-desktop-only"
             data-testid="world-open-codex"
             onClick={onOpenCodex}
             title={isEn ? 'Crew Codex (Runtime × Model)' : '角色图鉴（Runtime × 模型形象）'}
           >
             {isEn ? 'Codex' : '图鉴'}
           </button>
+        </div>
 
-          <div className="pw-menu-wrap">
-            <button
-              type="button"
-              className="pw-tool-btn"
-              data-testid="world-more-menu"
-              data-active={menuOpen || editMode ? 'true' : undefined}
-              onClick={onToggleMenu}
-              aria-label={isEn ? 'World tools' : '更多工具'}
-            >
-              ⋯
-            </button>
-            {menuOpen ? (
-              <div className="pw-popover-menu" data-testid="world-tools-popover">
-                <button type="button" className="pw-menu-item" onClick={onOpenCodex}>
-                  {isEn ? 'Crew Codex (Runtime × Model)' : '角色图鉴（Runtime × 模型）'}
-                </button>
-                <button
-                  type="button"
-                  className="pw-menu-item"
-                  data-testid="world-open-capabilities"
-                  onClick={onOpenCapabilities}
-                >
-                  {isEn
-                    ? `Extensions & Capabilities${degradedCount > 0 ? ` (${degradedCount} basic)` : ''}`
-                    : `扩展能力状态${degradedCount > 0 ? `（${degradedCount} 项基础模式）` : ''}`}
-                </button>
-                <button
-                  type="button"
-                  className="pw-menu-item"
-                  data-testid="world-open-report"
-                  onClick={onOpenReport}
-                >
-                  {isEn ? 'Daily Poster & Badges' : '今日战报 & 成就'}
-                </button>
-                <button
-                  type="button"
-                  className="pw-menu-item"
-                  data-testid="world-toggle-edit"
-                  onClick={onToggleEdit}
-                >
-                  {editMode
-                    ? isEn
-                      ? '✓ Finish Layout Edit'
-                      : '✓ 完成建筑摆放'
-                    : isEn
-                      ? 'Arrange Buildings'
-                      : '拖拽摆放建筑'}
-                </button>
-                <button
-                  type="button"
-                  className="pw-menu-item"
-                  data-testid="world-toggle-sound"
-                  onClick={onToggleSound}
-                >
-                  {soundEnabled
-                    ? isEn
-                      ? '✓ Pixel Sound FX (On)'
-                      : '✓ 像素轻音效（已开启）'
-                    : isEn
-                      ? 'Pixel Sound FX (Muted)'
-                      : '像素轻音效（默认静音）'}
-                </button>
-                <button
-                  type="button"
-                  className="pw-menu-item"
-                  data-testid="world-toggle-eco"
-                  onClick={onTogglePowerSave}
-                >
-                  {powerSave
-                    ? isEn
-                      ? '✓ Eco Mode (15fps)'
-                      : '✓ 省电模式 (15fps)'
-                    : isEn
-                      ? 'Eco Mode (15fps)'
-                      : '开启省电模式 (15fps)'}
-                </button>
-                <button type="button" className="pw-menu-item" onClick={onRefresh}>
-                  {isEn ? 'Refresh World' : '立即刷新数据'}
-                </button>
-              </div>
-            ) : null}
-          </div>
+        <div className="pw-menu-wrap">
+          <button
+            type="button"
+            className="pw-tool-btn"
+            data-testid="world-more-menu"
+            data-active={menuOpen || editMode ? 'true' : undefined}
+            onClick={onToggleMenu}
+            aria-label={isEn ? 'World tools' : '更多工具'}
+          >
+            ⋯
+          </button>
+          {menuOpen ? (
+            <div className="pw-popover-menu" data-testid="world-tools-popover">
+              <button type="button" className="pw-menu-item" onClick={onOpenCodex}>
+                {isEn ? 'Crew Codex (Runtime × Model)' : '角色图鉴（Runtime × 模型）'}
+              </button>
+              <button
+                type="button"
+                className="pw-menu-item"
+                data-testid="world-open-capabilities"
+                onClick={onOpenCapabilities}
+              >
+                {isEn
+                  ? `Extensions & Capabilities${degradedCount > 0 ? ` (${degradedCount} basic)` : ''}`
+                  : `扩展能力状态${degradedCount > 0 ? `（${degradedCount} 项基础模式）` : ''}`}
+              </button>
+              <button
+                type="button"
+                className="pw-menu-item"
+                data-testid="world-open-report"
+                onClick={onOpenReport}
+              >
+                {isEn ? 'Daily Poster & Badges' : '今日战报 & 成就'}
+              </button>
+              <button
+                type="button"
+                className="pw-menu-item"
+                data-testid="world-toggle-edit"
+                onClick={onToggleEdit}
+              >
+                {editMode
+                  ? isEn
+                    ? '✓ Finish Layout Edit'
+                    : '✓ 完成建筑摆放'
+                  : isEn
+                    ? 'Arrange Buildings'
+                    : '拖拽摆放建筑'}
+              </button>
+              <button
+                type="button"
+                className="pw-menu-item"
+                data-testid="world-toggle-sound"
+                onClick={onToggleSound}
+              >
+                {soundEnabled
+                  ? isEn
+                    ? '✓ Pixel Sound FX (On)'
+                    : '✓ 像素轻音效（已开启）'
+                  : isEn
+                    ? 'Pixel Sound FX (Muted)'
+                    : '像素轻音效（默认静音）'}
+              </button>
+              <button
+                type="button"
+                className="pw-menu-item"
+                data-testid="world-toggle-eco"
+                onClick={onTogglePowerSave}
+              >
+                {powerSave
+                  ? isEn
+                    ? '✓ Eco Mode (15fps)'
+                    : '✓ 省电模式 (15fps)'
+                  : isEn
+                    ? 'Eco Mode (15fps)'
+                    : '开启省电模式 (15fps)'}
+              </button>
+              <button type="button" className="pw-menu-item" onClick={onRefresh}>
+                {isEn ? 'Refresh World' : '立即刷新数据'}
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
     </header>

@@ -37,8 +37,8 @@ const RAFT_RING_SLOTS: ReadonlyArray<readonly [number, number]> = [
   [1, 3],
 ];
 
-const RAFT_UNIT_X = 136;
-const RAFT_UNIT_Y = 98;
+const RAFT_UNIT_X = 156;
+const RAFT_UNIT_Y = 112;
 const RAFT_ORIGIN_GRID = 12;
 
 export interface PlacedRaftModule {
@@ -153,7 +153,7 @@ export function computeRaftLayout(
 
 export function defaultRaftCamera(width: number, height: number): IsoCamera {
   const minDim = Math.min(width, height);
-  const zoom = minDim < 500 ? 0.72 : minDim < 760 ? 0.88 : 1.02;
+  const zoom = minDim < 500 ? 0.66 : minDim < 760 ? 0.84 : 0.96;
   return { offsetX: 0, offsetY: 12, zoom };
 }
 

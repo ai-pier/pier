@@ -1,7 +1,7 @@
 import { WORLD_GRID_SIZE } from '../model.ts';
 
-export const ISO_TILE_W = 84;
-export const ISO_TILE_H = 42;
+export const ISO_TILE_W = 106;
+export const ISO_TILE_H = 53;
 export const WORLD_CENTER_TILE = (WORLD_GRID_SIZE - 1) * 0.5;
 
 export interface IsoCamera {
@@ -78,7 +78,7 @@ export function clampZoom(zoom: number): number {
  */
 export function defaultCameraForViewport(width: number, height: number): IsoCamera {
   const isNarrow = width < 640;
-  const zoom = clampZoom(isNarrow ? 0.88 : Math.min(1.08, Math.max(0.82, width / 1280)));
+  const zoom = clampZoom(isNarrow ? 0.72 : Math.min(0.96, Math.max(0.76, width / 1320)));
   return {
     offsetX: 0,
     offsetY: Math.round(height * 0.02),
