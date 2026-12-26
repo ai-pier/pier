@@ -54,6 +54,7 @@ type Prompts = ReturnType<typeof userPrompts>;
 interface Jump {
   messageId: string;
   nonce?: number;
+  align?: 'start' | 'center';
 }
 
 export interface InitialSubmissionPreview {
@@ -217,7 +218,7 @@ export function Transcript({
         : null);
     if (target && viewport.current) {
       handledJump.current = jump;
-      target.scrollIntoView({ block: 'center' });
+      target.scrollIntoView({ block: jump.align ?? 'start' });
       guard.current!.markProgrammaticJump(viewport.current);
       setShowLatest(!guard.current!.isFollowing() && !nearTranscriptEnd(viewport.current));
       flashHighlight(target);

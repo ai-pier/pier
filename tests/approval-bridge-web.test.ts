@@ -191,19 +191,31 @@ test(
       const execPanel = page.getByTestId('execution-panel');
       await execPanel.waitFor();
       await execPanel.getByRole('menuitemradio', { name: /自动接受编辑/ }).click();
-      await page.waitForFunction(
-        (calls: string[]) => calls.includes('accept-edits'),
-        ctx.modeCalls,
-      );
+      {
+        const deadline = Date.now() + 10_000;
+        while (!ctx.modeCalls.includes('accept-edits') && Date.now() < deadline) {
+          await page.waitForTimeout(25);
+        }
+        assert.ok(
+          ctx.modeCalls.includes('accept-edits'),
+          'expected accept-edits permission change',
+        );
+      }
       await page.keyboard.press('Escape');
       await execPanel.waitFor({ state: 'detached' });
 
       // The always decision reaches the adapter with the tri-state value.
       await page.getByTestId('approval-decision-always').click();
-      await page.waitForFunction(
-        (calls: Array<{ decision: string }>) => calls.some((item) => item.decision === 'always'),
-        ctx.decisions,
-      );
+      {
+        const deadline = Date.now() + 10_000;
+        while (!ctx.decisions.some((item) => item.decision === 'always') && Date.now() < deadline) {
+          await page.waitForTimeout(25);
+        }
+        assert.ok(
+          ctx.decisions.some((item) => item.decision === 'always'),
+          'expected always approval decision',
+        );
+      }
       assert.deepEqual(ctx.decisions, [
         { nativeId: WAIT_ID, key: 'approval-bridge-1', decision: 'always' },
       ]);

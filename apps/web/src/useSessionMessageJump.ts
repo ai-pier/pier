@@ -54,19 +54,21 @@ export function useSessionMessageJump(options: {
   const { selected, transcript, earlier, offline } = options;
   const jumpNonceRef = useRef(0);
   const jumpHistoryLoadsRef = useRef<{ nonce: number; count: number }>({ nonce: 0, count: 0 });
-  const [jump, setJump] = useState<SessionMessageJumpTarget | undefined>();
+  const [jump, setJump] = useState<
+    (SessionMessageJumpTarget & { align?: 'start' | 'center' }) | undefined
+  >();
 
   const jumpTo = (messageId: string) =>
-    setJump({ sessionId: selected, messageId, nonce: --jumpNonceRef.current });
+    setJump({ sessionId: selected, messageId, nonce: --jumpNonceRef.current, align: 'start' });
 
   useEffect(() => {
     const pending = consumePendingMessageJump(selected);
     // Explicitly clear any stale jump target when switching sessions with no pending jump.
-    setJump(pending);
+    setJump(pending ? { ...pending, align: 'center' } : undefined);
     return subscribeSessionMessageJump((target) => {
       if (target.sessionId !== selected) return;
       consumePendingMessageJump(selected);
-      setJump(target);
+      setJump({ ...target, align: 'center' });
     });
   }, [selected]);
 
