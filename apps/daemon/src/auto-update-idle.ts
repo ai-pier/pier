@@ -1,4 +1,4 @@
-import type { Session } from '@ai-pier/core';
+import { hasWaiting, type Activity, type Session } from '@ai-pier/core';
 import {
   AUTO_UPDATE_FAILURE_BACKOFF_MS,
   appendSkippedVersions,
@@ -227,6 +227,19 @@ export function buildStatusSnapshot(
   };
 }
 
+/**
+ * True when a session activity represents an interactive wait state, including
+ * bare `waiting-approval` / `waiting-input` states that omit a populated `waiting[]` array.
+ */
+export function isActivityWaiting(activity?: Activity): boolean {
+  if (!activity) return false;
+  return (
+    activity.state === 'waiting-approval' ||
+    activity.state === 'waiting-input' ||
+    hasWaiting(activity)
+  );
+}
+
 export async function isDaemonIdleForUpdate(deps: IdleCheckDeps): Promise<IdleCheckResult> {
   if (deps.hasActiveInteractions?.()) {
     return { idle: false, reason: 'active_interactions', runningCount: 0, waitingCount: 0 };
@@ -247,7 +260,7 @@ export async function isDaemonIdleForUpdate(deps: IdleCheckDeps): Promise<IdleCh
   let waitingCount = 0;
   for (const session of sessions) {
     if (session.activity?.state === 'running') runningCount += 1;
-    if (Array.isArray(session.activity?.waiting) && session.activity.waiting.length > 0) {
+    if (isActivityWaiting(session.activity)) {
       waitingCount += 1;
     }
   }

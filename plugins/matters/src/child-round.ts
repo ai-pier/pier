@@ -66,14 +66,26 @@ export function eventActivityState(event: PierEvent): Activity['state'] | undefi
   return undefined;
 }
 
+export function isWaitingActivityState(state: Activity['state'] | undefined): boolean {
+  return state === 'waiting-approval' || state === 'waiting-input';
+}
+
 export function waitingOnActors(activity?: Activity) {
   return activity?.state === 'idle' && hasWaiting(activity);
+}
+
+export function isSupervisorBusy(activity?: Activity): boolean {
+  return (
+    activity?.state === 'running' ||
+    isWaitingActivityState(activity?.state) ||
+    waitingOnActors(activity)
+  );
 }
 
 export function blocksReview(activity?: Activity, outcome?: Activity['state']) {
   return (
     activity?.state === 'running' ||
-    activity?.state === 'waiting-approval' ||
+    isWaitingActivityState(activity?.state) ||
     (outcome !== 'failed' && outcome !== 'interrupted' && waitingOnActors(activity))
   );
 }

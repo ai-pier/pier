@@ -649,7 +649,6 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
     topology: manyTopology,
     attentionItems: [],
     savedLayouts: [],
-    queueCounts: new Map(),
     nowMs: Date.now(),
   });
   assert.equal(fairBuilt.buildings.length, 14);
@@ -985,7 +984,7 @@ test('Plugin World HTTP API blocks share guests with 403 and isolates user vs ad
     'expected admin cursor unaffected by alice',
   );
 
-  // 3) WorldEngine attributes lifecycle events for non-admin sessions to their observed owner (not 'default')
+  // 3) WorldEngine only marks sessions read for an explicit trusted principalId on HumanSendLifecycleEvent
   const store = new WorldStore(dir);
   t.after(() => store.close());
   const markedCalls: Array<{ ids: readonly string[]; principalId?: string }> = [];
@@ -1012,23 +1011,27 @@ test('Plugin World HTTP API blocks share guests with 403 and isolates user vs ad
     observedAt: nowIso,
     activity: { state: 'running' },
   });
+  // Without explicit principalId, WorldEngine must NEVER guess a viewer/owner or touch read cursors.
+  engine.handleHumanSendLifecycle({
+    sessionId: aliceSessionId,
+    requestId: 'req-anon-q0',
+    phase: 'delivered',
+    delivery: 'start',
+    receipt: { nativeId: 'alice-s1' },
+  });
+  assert.equal(markedCalls.length, 0);
+
+  // With explicit trusted principalId, WorldEngine advances only that principal's read cursor & feed.
   engine.handleHumanSendLifecycle({
     sessionId: aliceSessionId,
     requestId: 'req-alice-q1',
+    principalId: 'alice',
     phase: 'delivered',
     delivery: 'queue',
     receipt: { nativeId: 'alice-s1', queued: true },
   });
-  engine.handleSessionCreated({
-    sessionId: 'codex.src.alice-fork',
-    sourceSessionId: aliceSessionId,
-    agent: 'codex',
-    cwd: join(dir, 'alice-repo'),
-    requestId: 'req-alice-fork',
-  });
+  assert.equal(markedCalls.length, 1);
   assert.equal(markedCalls[0]?.principalId, 'alice');
-  assert.equal(store.getProfile('alice').sessionsCreated, 1);
-  assert.equal(store.getProfile('default').sessionsCreated, 0);
   assert.equal(
     store.listFeed('alice', 10).some((f) => f.kind === 'message_queued'),
     true,

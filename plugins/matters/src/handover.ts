@@ -3,10 +3,11 @@ import { PierError, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import { memoryPointers } from './events.ts';
 import type { DeliveryReceipt } from './delivery-receipt.ts';
+import { matchesGlobalMemoryAudience, type GlobalMemoryEntry } from './global-memory-model.ts';
 import type { EffectiveMatterMemory, MatterMemoryEntry, MatterSessionBinding } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 import {
-  formatHandoverCard,
+  formatHandoverCardWithMeta,
   formatHandoverOldCoordinatorNotice,
   handoverLimits,
   type HandoverCoordinatorInput,
@@ -214,12 +215,30 @@ export async function executeCoordinatorHandover(
 
     let memoryKeys: string[] = [];
     let memorySummaries: HandoverMemorySummary[] = [];
+    let visibleGlobalEntries: GlobalMemoryEntry[] = [];
+    let revBeforeMemoryRead = 0;
+    let memoryLoaded = false;
     try {
+      // Snapshot the global memory revision BEFORE loading effective memory and
+      // constructing the handover card so mutations arriving during delivery are
+      // never falsely marked as seen on the receiving coordinator.
+      revBeforeMemoryRead = await store.getGlobalMemoryRevision();
       const effectiveMemory = deps.loadEffectiveMemory
         ? await deps.loadEffectiveMemory(matterId)
         : await store.effectiveMemory(matterId);
       memoryKeys = memoryPointers(effectiveMemory).memoryKeys;
       memorySummaries = selectHandoverMemorySummaries(effectiveMemory);
+      visibleGlobalEntries = (effectiveMemory.global ?? [])
+        .filter(
+          (entry) =>
+            entry.revision <= revBeforeMemoryRead &&
+            matchesGlobalMemoryAudience(entry.audience, {
+              role: 'coordinator',
+              contextMode: 'collaborate',
+            }),
+        )
+        .sort((a, b) => a.revision - b.revision || a.key.localeCompare(b.key));
+      memoryLoaded = true;
     } catch (error) {
       host.log('warn', 'pier.matters.handover_memory_unavailable', {
         matterId,
@@ -227,6 +246,9 @@ export async function executeCoordinatorHandover(
       });
       memoryKeys = [];
       memorySummaries = [];
+      visibleGlobalEntries = [];
+      revBeforeMemoryRead = 0;
+      memoryLoaded = false;
     }
 
     const demotedSet = new Set(storeResult.demotedCoordinatorIds);
@@ -272,13 +294,16 @@ export async function executeCoordinatorHandover(
       }
     }
 
-    const cardText = formatHandoverCard({
+    const renderedCard = formatHandoverCardWithMeta({
       matterId,
       matterTitle: matter.title,
       matterSummary: matter.summary,
       toSessionId: storeResult.toSessionId,
       demotedCoordinatorIds: storeResult.demotedCoordinatorIds,
       memoryKeys,
+      ...(visibleGlobalEntries.length > 0 && {
+        globalMemoryKeys: visibleGlobalEntries.map((entry) => entry.key),
+      }),
       memorySummaries,
       transferredDelegations: storeResult.transferredDelegations,
       childTitles,
@@ -290,18 +315,32 @@ export async function executeCoordinatorHandover(
       maxCardChars: input.maxCardChars,
       note: input.note,
     });
-    const toReceipt = await sendNotificationFailOpen(host, storeResult.toSessionId, 'to', cardText);
-    notifications.push(toReceipt);
-    if (toReceipt.status === 'sent') {
-      const latestGlobalRev = await store.getGlobalMemoryRevision();
-      if (latestGlobalRev > 0) {
-        await store.markSessionGlobalMemorySeen(
-          storeResult.toSessionId,
-          latestGlobalRev,
-          toReceipt.requestId,
-          latestGlobalRev,
-        );
+    // Only advance the receiver's global memory watermark up to the highest revision
+    // completely covered by the rendered card. If global entries were truncated by
+    // item or character limits, stop strictly before the first omitted revision.
+    let snapshottedGlobalRev = 0;
+    if (memoryLoaded && revBeforeMemoryRead > 0) {
+      if (renderedCard.includedGlobalMemoryCount >= visibleGlobalEntries.length) {
+        snapshottedGlobalRev = revBeforeMemoryRead;
+      } else {
+        const firstOmitted = visibleGlobalEntries[renderedCard.includedGlobalMemoryCount];
+        snapshottedGlobalRev = firstOmitted ? Math.max(0, firstOmitted.revision - 1) : 0;
       }
+    }
+    const toReceipt = await sendNotificationFailOpen(
+      host,
+      storeResult.toSessionId,
+      'to',
+      renderedCard.text,
+    );
+    notifications.push(toReceipt);
+    if (toReceipt.status === 'sent' && snapshottedGlobalRev > 0) {
+      await store.markSessionGlobalMemorySeen(
+        storeResult.toSessionId,
+        snapshottedGlobalRev,
+        toReceipt.requestId,
+        snapshottedGlobalRev,
+      );
     }
   }
 

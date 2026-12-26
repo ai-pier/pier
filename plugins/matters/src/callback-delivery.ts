@@ -97,19 +97,106 @@ export class CallbackDelivery {
     }
   }
 
+  private async resolveAuthoritativeTerminal(
+    d: MatterDelegation,
+    requestId: string,
+    knownTurnId: string | undefined,
+    detailCache: Map<string, Detail | null>,
+  ): Promise<ReviewTerminal | undefined> {
+    let turnId = knownTurnId;
+    if (!turnId) {
+      try {
+        const op = await this.host.readOperation(requestId);
+        if (
+          op &&
+          op.requestId === requestId &&
+          op.sessionId === d.supervisorSessionId &&
+          op.state === 'completed' &&
+          op.receipt &&
+          !op.receipt.queuedId &&
+          op.receipt.turnId
+        ) {
+          turnId = op.receipt.turnId;
+        }
+      } catch (error) {
+        this.host.log('warn', 'pier.matters.delivered_operation_lookup_failed', {
+          supervisorSessionId: d.supervisorSessionId,
+          requestId,
+          code: error instanceof PierError ? error.code : 'operation_lookup_failed',
+        });
+      }
+    }
+
+    let detail = detailCache.get(d.supervisorSessionId);
+    if (detail === undefined) {
+      try {
+        detail = (await this.host.readSession(d.supervisorSessionId, 12)) ?? null;
+      } catch (error) {
+        this.host.log('warn', 'pier.matters.delivered_session_lookup_failed', {
+          supervisorSessionId: d.supervisorSessionId,
+          requestId,
+          code: error instanceof PierError ? error.code : 'session_lookup_failed',
+        });
+        detail = null;
+      }
+      detailCache.set(d.supervisorSessionId, detail);
+    }
+    if (!detail) return undefined;
+
+    if (!turnId) {
+      const committedUser = detail.messages.find(
+        (m) =>
+          m.role === 'user' &&
+          !m.provisional &&
+          m.sourceMessageId === requestId &&
+          typeof m.turnId === 'string' &&
+          m.turnId.length > 0,
+      );
+      turnId = committedUser?.turnId;
+    }
+    if (!turnId) return undefined;
+
+    const matchedTurn = detail.turns?.find((t) => t.id === turnId);
+    if (!matchedTurn) return undefined;
+    if (matchedTurn.status === 'completed') {
+      return { type: 'turn.completed', requestId, turnId };
+    }
+    if (matchedTurn.status === 'failed') {
+      return { type: 'turn.failed', requestId, turnId };
+    }
+    if (matchedTurn.status === 'interrupted') {
+      return { type: 'turn.interrupted', requestId, turnId };
+    }
+    return undefined;
+  }
+
   // Reconcile one native operation per batch. Absence is never proof of non-delivery.
   async reconcile(delegations: MatterDelegation[]) {
     const operations = new Map<string, CallbackSignal>();
+    const supervisorDetails = new Map<string, Detail | null>();
     for (const d of delegations) {
       if (this.options.stopped()) return;
       const state = callback(d).delivery;
       if (
         state?.phase === 'delivered' &&
-        state.early &&
         !childBusy(d) &&
         !this.options.blocked(d.childSessionId)
       ) {
-        await this.record(d, { kind: 'terminal', event: state.early });
+        if (state.early) {
+          await this.record(d, { kind: 'terminal', event: state.early });
+          continue;
+        }
+        if (d.status === 'reviewing') {
+          const authoritative = await this.resolveAuthoritativeTerminal(
+            d,
+            state.requestId,
+            state.turnId,
+            supervisorDetails,
+          );
+          if (authoritative) {
+            await this.record(d, { kind: 'terminal', event: authoritative });
+          }
+        }
         continue;
       }
       if (!state || (state.phase !== 'sending' && state.phase !== 'unconfirmed')) continue;

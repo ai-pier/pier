@@ -198,6 +198,29 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         }),
       );
       unsubscribes.push(host.onHumanSendLifecycle((ev) => engine.handleHumanSendLifecycle(ev)));
+      if (typeof host.watchEvents === 'function') {
+        const persistedCursor = await store.getEventCursor?.();
+        try {
+          unsubscribes.push(
+            host.watchEvents(
+              {
+                types: ['turn.completed', 'turn.failed', 'turn.interrupted'],
+                ...(persistedCursor && { after: persistedCursor }),
+              },
+              async (batch) => {
+                for (const event of batch.events) {
+                  await engine.handleTerminalReplayEvent(event);
+                }
+                await store.saveEventCursor?.({ epoch: batch.epoch, cursor: batch.cursor });
+              },
+            ),
+          );
+        } catch (error) {
+          host.log('warn', 'pier.matters.watch_events_unavailable', {
+            code: error instanceof PierError ? error.code : 'watch_events_failed',
+          });
+        }
+      }
 
       // A request can rebuild its envelope. Keep only its final counts until creation succeeds.
       const creationMemory = new WeakMap<object, MemoryCounts>();

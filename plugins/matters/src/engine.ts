@@ -20,10 +20,12 @@ import {
   isGenericFailureDigest,
   resolveActiveChildFailure,
 } from './failure-format.ts';
-import { SessionReplies } from './session-replies.ts';
+import { DEFAULT_DIGEST_READ_CONCURRENCY, SessionReplies } from './session-replies.ts';
 import { ChildReviews } from './child-reviews.ts';
 import {
   blocksReview,
+  isSupervisorBusy,
+  isWaitingActivityState,
   waitingOnActors,
   isTerminalActivityState,
   eventActivityState,
@@ -37,6 +39,7 @@ import { StallWatchdog, advanceStallProgress, type StallProgressKind } from './s
 import { SupervisorRecovery } from './supervisor-recovery.ts';
 
 const HUMAN_SEND_BUSY_GRACE_MS = 1200;
+const CALLBACK_BATCH_LIMIT = 32;
 const TRANSIENT_WAKE_RETRY_LIMIT = 5;
 const TRANSIENT_WAKE_BASE_DELAY_MS = 2000;
 const TRANSIENT_WAKE_MAX_DELAY_MS = 16000;
@@ -62,6 +65,7 @@ export class RecursiveDelegationEngine {
   private readonly watchdog: StallWatchdog;
   private readonly supervisorRecovery: SupervisorRecovery;
   private readonly humanSendPendingSince = new Map<string, number>();
+  private readonly closeAbort = new AbortController();
   private eventQueue: Promise<void> = Promise.resolve();
   private closed = false;
 
@@ -170,6 +174,7 @@ export class RecursiveDelegationEngine {
 
   close() {
     this.closed = true;
+    this.closeAbort.abort();
     this.store.callbackReleases.off('released', this.onCallbackReleased);
     this.flushScheduler.clear();
     this.watchdog.close();
@@ -581,12 +586,31 @@ export class RecursiveDelegationEngine {
     };
     this.activityBySession.set(sessionId, activity);
     this.bumpSessionEventSeq(sessionId);
-    if (nextState === 'waiting-approval' || nextState === 'running') {
+    if (nextState === 'running' || isWaitingActivityState(nextState)) {
       this.humanSendPendingSince.delete(sessionId);
-    } else if (prevState === 'running' || prevState === 'waiting-approval') {
+    } else if (prevState === 'running' || isWaitingActivityState(prevState)) {
       this.humanSendPendingSince.delete(sessionId);
     }
     return this.enqueueEventWork(() => this.applyEventAsync(event, activity, prevState));
+  }
+
+  /**
+   * Idempotently replay a durable terminal turn event from the EventStore cursor
+   * so `phase='delivered'` delegations recover cleanly across daemon restarts.
+   */
+  handleTerminalReplayEvent(event: PierEvent): Promise<void> {
+    if (this.closed || !event.sessionId) return Promise.resolve();
+    if (
+      event.type !== 'turn.completed' &&
+      event.type !== 'turn.failed' &&
+      event.type !== 'turn.interrupted'
+    ) {
+      return Promise.resolve();
+    }
+    const { sessionId, type, turnId, requestId } = event;
+    return this.enqueueEventWork(async () => {
+      await this.callbacks.terminal(sessionId, { type, turnId, requestId });
+    });
   }
 
   private async applyEventAsync(
@@ -793,19 +817,20 @@ export class RecursiveDelegationEngine {
 
       const liveSupervisor = sessionsById.get(supervisorSessionId);
       const seqAfterList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
-      const cachedState = this.activityBySession.get(supervisorSessionId)?.state;
-      const liveState = liveSupervisor?.activity.state;
-      const supervisorState =
+      const cachedActivity = this.activityBySession.get(supervisorSessionId);
+      const liveActivity = liveSupervisor?.activity;
+      const liveState = liveActivity?.state;
+      const supervisorActivity =
         seqAfterList !== seqBeforeList
-          ? cachedState
+          ? cachedActivity
           : liveState && liveState !== 'unknown'
-            ? liveState
-            : cachedState;
-      if (seqAfterList === seqBeforeList && liveState && liveState !== 'unknown') {
-        this.activityBySession.set(supervisorSessionId, liveSupervisor.activity);
+            ? liveActivity
+            : cachedActivity;
+      if (seqAfterList === seqBeforeList && liveActivity && liveState && liveState !== 'unknown') {
+        this.activityBySession.set(supervisorSessionId, liveActivity);
       }
-      // Never interrupt a supervisor that is currently running or awaiting approval (e.g. chatting with human).
-      if (supervisorState === 'running' || supervisorState === 'waiting-approval') {
+      // Never interrupt a supervisor that is running, waiting for approval/input, or waiting on actors.
+      if (isSupervisorBusy(supervisorActivity)) {
         return;
       }
       const humanGraceBefore = this.humanSendGraceRemainingMs(supervisorSessionId);
@@ -821,16 +846,53 @@ export class RecursiveDelegationEngine {
       });
       if (!batch.length) return;
 
+      // Select at most CALLBACK_BATCH_LIMIT (32) deterministic candidates BEFORE
+      // reading session details so large bursts never fan out unbounded reads.
+      const deferredBusy = batch.find((d) => callback(d).delivery?.phase === 'busy');
+      const deferredRequestId = deferredBusy && callback(deferredBusy).delivery?.requestId;
+      const orderedBatch = (
+        deferredRequestId
+          ? batch.filter((d) => callback(d).delivery?.requestId === deferredRequestId)
+          : batch.filter((d) => {
+              const phase = callback(d).delivery?.phase;
+              return phase === undefined || phase === 'retry_wait';
+            })
+      )
+        .filter((d) => {
+          if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return false;
+          if (
+            d.status === 'reviewing' &&
+            (blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity) ||
+              blocksReview(this.activityBySession.get(d.childSessionId)))
+          ) {
+            return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const aAnchor = a.pendingSince ?? a.updatedAt;
+          const bAnchor = b.pendingSince ?? b.updatedAt;
+          return aAnchor.localeCompare(bAnchor) || a.id.localeCompare(b.id);
+        });
+      const selectedBatch = orderedBatch.slice(0, CALLBACK_BATCH_LIMIT);
+      if (!selectedBatch.length) return;
+
       const titles = new Map<string, string>();
-      for (const d of batch) {
+      for (const d of selectedBatch) {
         if (!titles.has(d.matterId))
           titles.set(d.matterId, (await this.store.requireMatter(d.matterId)).title);
       }
-      const details = await Promise.all(batch.map((d) => this.replies.read(d.childSessionId)));
+      const details = await this.replies.readMany(
+        selectedBatch.map((d) => d.childSessionId),
+        {
+          concurrency: DEFAULT_DIGEST_READ_CONCURRENCY,
+          signal: this.closeAbort.signal,
+          shouldAbort: () => isSupervisorBusy(this.activityBySession.get(supervisorSessionId)),
+        },
+      );
       if (this.closed) return;
       // Re-check supervisor activity after async digest reads in case a user sent a message during the reads.
-      const postDigestState = this.activityBySession.get(supervisorSessionId)?.state;
-      if (postDigestState === 'running' || postDigestState === 'waiting-approval') {
+      if (isSupervisorBusy(this.activityBySession.get(supervisorSessionId))) {
         return;
       }
       const humanGraceAfter = this.humanSendGraceRemainingMs(supervisorSessionId);
@@ -838,7 +900,7 @@ export class RecursiveDelegationEngine {
         this.scheduleFlush(supervisorSessionId, humanGraceAfter);
         return;
       }
-      const candidates = batch.flatMap((d, i) => {
+      const candidates = selectedBatch.flatMap((d, i) => {
         const detail = details[i];
         if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return [];
         if (

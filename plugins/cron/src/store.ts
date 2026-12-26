@@ -14,7 +14,12 @@ import {
   type CronRunTrigger,
   type CronTargetMode,
 } from './model.ts';
-import type { RebindSessionJobsInput, ReboundCronJob } from './store-types.ts';
+import type {
+  ClaimDueOccurrenceInput,
+  ClaimDueOccurrenceResult,
+  RebindSessionJobsInput,
+  ReboundCronJob,
+} from './store-types.ts';
 
 export const cronDatabaseFile = 'cron.sqlite';
 
@@ -231,6 +236,7 @@ export class CronStore {
         status TEXT NOT NULL CHECK(status IN ('running', 'succeeded', 'failed', 'skipped')),
         session_id TEXT,
         request_id TEXT,
+        scheduled_at TEXT,
         started_at TEXT NOT NULL,
         finished_at TEXT,
         duration_ms INTEGER,
@@ -242,6 +248,18 @@ export class CronStore {
 
       CREATE INDEX IF NOT EXISTS idx_cron_runs_job_started
         ON cron_runs(job_id, started_at DESC);
+    `);
+
+    const runColumns = this.db.prepare('PRAGMA table_info(cron_runs)').all() as Array<{
+      name: string;
+    }>;
+    if (!runColumns.some((col) => col.name === 'scheduled_at')) {
+      this.db.exec('ALTER TABLE cron_runs ADD COLUMN scheduled_at TEXT');
+    }
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cron_runs_job_scheduled_unique
+        ON cron_runs(job_id, scheduled_at)
+        WHERE scheduled_at IS NOT NULL;
     `);
 
     this.ensurePrivateFileMode();
@@ -568,6 +586,114 @@ export class CronStore {
     this.ensureOpen();
     const res = this.db.prepare('DELETE FROM cron_jobs WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  /**
+   * Atomically claim a due occurrence `(jobId, scheduledAt)` in one SQLite
+   * transaction: CAS-check `enabled = 1 AND next_run_at = scheduledAt`, advance
+   * schedule state, and insert the occurrence run with unique `(job_id, scheduled_at)`.
+   */
+  claimDueOccurrence(input: ClaimDueOccurrenceInput): ClaimDueOccurrenceResult {
+    this.ensureOpen();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const updated = this.db
+        .prepare(
+          `UPDATE cron_jobs
+           SET enabled = ?,
+               next_run_at = ?,
+               last_run_at = ?,
+               last_status = ?,
+               last_error = ?,
+               updated_at = ?
+           WHERE id = ? AND enabled = 1 AND next_run_at = ?`,
+        )
+        .run(
+          input.nextEnabled ? 1 : 0,
+          input.nextRunAt,
+          input.startedAt,
+          input.status,
+          input.error,
+          input.startedAt,
+          input.jobId,
+          input.scheduledAt,
+        );
+      if (Number(updated.changes) === 0) {
+        this.db.exec('ROLLBACK');
+        return { claimed: false };
+      }
+
+      const runId = randomUUID();
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO cron_runs (
+              id, job_id, trigger, status, session_id, request_id,
+              scheduled_at, started_at, finished_at, duration_ms, error
+            ) VALUES (?, ?, 'schedule', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            runId,
+            input.jobId,
+            input.status,
+            input.sessionId,
+            input.operationId,
+            input.scheduledAt,
+            input.startedAt,
+            input.finishedAt,
+            input.durationMs,
+            input.error,
+          );
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('UNIQUE constraint failed')) {
+          return { claimed: false };
+        }
+        throw err;
+      }
+
+      this.db
+        .prepare(
+          `DELETE FROM cron_runs
+           WHERE job_id = ?
+             AND rowid NOT IN (
+               SELECT rowid FROM cron_runs
+               WHERE job_id = ?
+               ORDER BY started_at DESC, rowid DESC
+               LIMIT ?
+             )`,
+        )
+        .run(input.jobId, input.jobId, cronLimits.maxRunsRetainedPerJob);
+
+      const job = this.getJob(input.jobId);
+      const run = this.getRun(runId);
+      if (!job || !run) {
+        this.db.exec('ROLLBACK');
+        return { claimed: false };
+      }
+      this.db.exec('COMMIT');
+      return { claimed: true, job, run };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back.
+      }
+      throw err;
+    }
+  }
+
+  listRunningRuns(): CronRun[] {
+    this.ensureOpen();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM cron_runs
+         WHERE status = 'running'
+         ORDER BY started_at ASC, rowid ASC`,
+      )
+      .all() as unknown as CronRunRow[];
+    return rows.map(rowToRun);
   }
 
   insertRun(input: InsertRunRecord): CronRun {

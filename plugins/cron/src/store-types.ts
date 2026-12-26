@@ -169,6 +169,24 @@ export interface CronRunFinishPatch {
   error: string | null;
 }
 
+export interface ClaimDueOccurrenceInput {
+  jobId: string;
+  scheduledAt: string;
+  nextRunAt: string | null;
+  nextEnabled: boolean;
+  operationId: string | null;
+  status: 'running' | 'skipped';
+  sessionId: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  error: string | null;
+}
+
+export type ClaimDueOccurrenceResult =
+  | { claimed: true; job: CronJob; run: CronRun }
+  | { claimed: false };
+
 export interface RebindSessionJobsInput {
   fromSessionIds: readonly string[];
   toSessionId: string;
@@ -197,6 +215,8 @@ export interface CronStoreLike {
   updateJobRuntimeState(id: string, patch: CronJobRuntimePatch): MaybePromise<CronJob | undefined>;
   rebindEnabledJobsForSessions(input: RebindSessionJobsInput): MaybePromise<ReboundCronJob[]>;
   deleteJob(id: string): MaybePromise<boolean>;
+  claimDueOccurrence(input: ClaimDueOccurrenceInput): MaybePromise<ClaimDueOccurrenceResult>;
+  listRunningRuns(): MaybePromise<CronRun[]>;
   insertRun(input: InsertRunRecord): MaybePromise<CronRun>;
   finishRun(runId: string, patch: CronRunFinishPatch): MaybePromise<CronRun | undefined>;
   getRun(id: string): MaybePromise<CronRun | undefined>;

@@ -1,4 +1,5 @@
 import type { ChildRound } from './child-round.ts';
+import type { MatterEventCursor } from './store-event-cursor.ts';
 import type { DelegationStallWatchdogState } from './stall-watchdog.ts';
 import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
 import type { AtomicUndoDeleteGuard, AtomicUndoDeleteResult } from './store-undo-delete.ts';
@@ -303,6 +304,8 @@ export interface MattersStoreLike {
   updateExperimentalSettings(
     patch: Partial<MatterExperimentalSettings>,
   ): MaybePromise<MatterExperimentalSettings>;
+  getEventCursor?(): MaybePromise<MatterEventCursor | undefined>;
+  saveEventCursor?(cursor: MatterEventCursor): MaybePromise<void>;
   listDelegationInputs(id: string): MaybePromise<DelegationInput[]>;
   upsertDelegationInput(id: string, input: DelegationInput): MaybePromise<void>;
   clearDelegationInputs(id: string): MaybePromise<void>;

@@ -54,6 +54,18 @@ function extractCoordinatorReply(detail: Detail): { replyAt: string; preview: st
 }
 
 const DIGEST_READ_TIMEOUT_MS = 4500;
+export const DEFAULT_DIGEST_READ_CONCURRENCY = 6;
+
+export interface SessionReplyReadOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface SessionReplyReadManyOptions extends SessionReplyReadOptions {
+  concurrency?: number;
+  recentTurns?: number;
+  shouldAbort?: () => boolean;
+}
 
 export class SessionReplies {
   private readonly store: MattersStoreLike;
@@ -66,17 +78,39 @@ export class SessionReplies {
     this.stopped = stopped;
   }
 
-  async read(sessionId: string, recentTurns = 1): Promise<Detail | undefined> {
+  async read(
+    sessionId: string,
+    recentTurns = 1,
+    options?: SessionReplyReadOptions,
+  ): Promise<Detail | undefined> {
+    if (this.stopped() || options?.signal?.aborted) return undefined;
+    const timeoutMs = options?.timeoutMs ?? DIGEST_READ_TIMEOUT_MS;
+    const controller = new AbortController();
     let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new PierError('digest_timeout', '摘要读取超时。', 504)),
-        DIGEST_READ_TIMEOUT_MS,
-      );
+    const onExternalAbort = () => controller.abort();
+    options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    const abortOrTimeout = new Promise<never>((_, reject) => {
+      const rejectAbort = () => reject(new PierError('digest_aborted', '摘要读取已取消。', 499));
+      if (controller.signal.aborted) {
+        rejectAbort();
+        return;
+      }
+      controller.signal.addEventListener('abort', rejectAbort, { once: true });
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new PierError('digest_timeout', '摘要读取超时。', 504));
+      }, timeoutMs);
     });
+    // Prevent unhandled rejection if readSession settles first while timeout fires later.
+    abortOrTimeout.catch(() => undefined);
+
     try {
-      return await Promise.race([this.host.readSession(sessionId, recentTurns), timeout]);
+      return await Promise.race([this.host.readSession(sessionId, recentTurns), abortOrTimeout]);
     } catch (error) {
+      if (error instanceof PierError && error.code === 'digest_aborted') {
+        return undefined;
+      }
       this.host.log('warn', 'pier.matters.digest_unavailable', {
         sessionId,
         code: error instanceof PierError ? error.code : 'read_failed',
@@ -84,7 +118,41 @@ export class SessionReplies {
       return undefined;
     } finally {
       clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onExternalAbort);
     }
+  }
+
+  async readMany(
+    sessionIds: readonly string[],
+    options?: SessionReplyReadManyOptions,
+  ): Promise<(Detail | undefined)[]> {
+    const results: (Detail | undefined)[] = new Array(sessionIds.length).fill(undefined);
+    if (sessionIds.length === 0) return results;
+    const concurrency = Math.max(
+      1,
+      Math.min(
+        DEFAULT_DIGEST_READ_CONCURRENCY,
+        options?.concurrency ?? DEFAULT_DIGEST_READ_CONCURRENCY,
+      ),
+    );
+    const recentTurns = options?.recentTurns ?? 1;
+    let nextIndex = 0;
+
+    const worker = async () => {
+      while (nextIndex < sessionIds.length) {
+        if (this.stopped() || options?.signal?.aborted || options?.shouldAbort?.()) return;
+        const current = nextIndex;
+        nextIndex += 1;
+        results[current] = await this.read(sessionIds[current]!, recentTurns, {
+          timeoutMs: options?.timeoutMs,
+          signal: options?.signal,
+        });
+      }
+    };
+
+    const workerCount = Math.min(concurrency, sessionIds.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return results;
   }
 
   async recordCoordinatorReply(sessionId: string): Promise<boolean> {

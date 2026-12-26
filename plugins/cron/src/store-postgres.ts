@@ -5,6 +5,8 @@ import { cronLimits, type CronJob, type CronJobsListQuery, type CronRun } from '
 import {
   rowToCronJob,
   rowToCronRun,
+  type ClaimDueOccurrenceInput,
+  type ClaimDueOccurrenceResult,
   type CronJobRow,
   type CronJobRuntimePatch,
   type CronRunFinishPatch,
@@ -144,6 +146,22 @@ export class PostgresCronStore implements CronStoreLike {
         await tx.query(
           `INSERT INTO ${this.migrationsTable} (plugin_id, version, name)
            VALUES ('cron', 1, '001_cron_initial')
+           ON CONFLICT (plugin_id, version) DO NOTHING`,
+        );
+      }
+      const appliedV2 = await tx.query<{ version: number | string }>(
+        `SELECT version FROM ${this.migrationsTable} WHERE plugin_id = 'cron' AND version = 2`,
+      );
+      if (appliedV2.rows.length === 0) {
+        await tx.query(`ALTER TABLE ${this.runsTable} ADD COLUMN IF NOT EXISTS scheduled_at TEXT`);
+        await tx.query(
+          `CREATE UNIQUE INDEX IF NOT EXISTS idx_pier_cron_runs_job_scheduled_unique
+            ON ${this.runsTable} (job_id, scheduled_at)
+            WHERE scheduled_at IS NOT NULL`,
+        );
+        await tx.query(
+          `INSERT INTO ${this.migrationsTable} (plugin_id, version, name)
+           VALUES ('cron', 2, '002_cron_atomic_claim')
            ON CONFLICT (plugin_id, version) DO NOTHING`,
         );
       }
@@ -444,6 +462,103 @@ export class PostgresCronStore implements CronStoreLike {
     this.ensureOpen();
     const res = await this.db.query(`DELETE FROM ${this.jobsTable} WHERE id = $1`, [id]);
     return (res.rowCount ?? 0) > 0;
+  }
+
+  /**
+   * Atomically claim a due occurrence `(jobId, scheduledAt)` across concurrent
+   * scheduler instances in one PostgreSQL transaction using CAS on `(id, enabled, next_run_at)`
+   * plus a unique partial index on `(job_id, scheduled_at)`.
+   */
+  async claimDueOccurrence(input: ClaimDueOccurrenceInput): Promise<ClaimDueOccurrenceResult> {
+    this.ensureOpen();
+    class DuplicateOccurrenceError extends Error {}
+    try {
+      return await this.db.transaction<ClaimDueOccurrenceResult>(async (tx) => {
+        const updated = await tx.query<CronJobRow>(
+          `UPDATE ${this.jobsTable}
+              SET enabled = $1,
+                  next_run_at = $2,
+                  last_run_at = $3,
+                  last_status = $4,
+                  last_error = $5,
+                  updated_at = $6
+            WHERE id = $7 AND enabled = TRUE AND next_run_at = $8
+           RETURNING *`,
+          [
+            input.nextEnabled,
+            input.nextRunAt,
+            input.startedAt,
+            input.status,
+            input.error,
+            input.startedAt,
+            input.jobId,
+            input.scheduledAt,
+          ],
+        );
+        if (!updated.rows[0]) {
+          return { claimed: false };
+        }
+
+        const runId = randomUUID();
+        const inserted = await tx.query<CronRunRow>(
+          `INSERT INTO ${this.runsTable} (
+            id, job_id, trigger, status, session_id, request_id,
+            scheduled_at, started_at, finished_at, duration_ms, error
+          ) VALUES ($1, $2, 'schedule', $3, $4, $5, $6, $7, $8, $9, $10)
+          ON CONFLICT (job_id, scheduled_at) WHERE scheduled_at IS NOT NULL DO NOTHING
+          RETURNING id, job_id, trigger, status, session_id, request_id, started_at, finished_at, duration_ms, error`,
+          [
+            runId,
+            input.jobId,
+            input.status,
+            input.sessionId,
+            input.operationId,
+            input.scheduledAt,
+            input.startedAt,
+            input.finishedAt,
+            input.durationMs,
+            input.error,
+          ],
+        );
+        if (!inserted.rows[0]) {
+          throw new DuplicateOccurrenceError();
+        }
+
+        await tx.query(
+          `DELETE FROM ${this.runsTable}
+            WHERE job_id = $1
+              AND seq NOT IN (
+                SELECT seq FROM ${this.runsTable}
+                 WHERE job_id = $1
+                 ORDER BY started_at DESC, seq DESC
+                 LIMIT $2
+              )`,
+          [input.jobId, cronLimits.maxRunsRetainedPerJob],
+        );
+
+        return {
+          claimed: true,
+          job: rowToCronJob(updated.rows[0]),
+          run: rowToCronRun(inserted.rows[0]),
+        };
+      });
+    } catch (err) {
+      if (err instanceof DuplicateOccurrenceError) {
+        return { claimed: false };
+      }
+      throw err;
+    }
+  }
+
+  async listRunningRuns(): Promise<CronRun[]> {
+    this.ensureOpen();
+    const res = await this.db.query<CronRunRow>(
+      `SELECT id, job_id, trigger, status, session_id, request_id, started_at, finished_at, duration_ms, error
+         FROM ${this.runsTable}
+        WHERE status = 'running'
+        ORDER BY started_at ASC, seq ASC`,
+    );
+    return res.rows.map(rowToCronRun);
   }
 
   async insertRun(input: InsertRunRecord): Promise<CronRun> {
