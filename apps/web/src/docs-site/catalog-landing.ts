@@ -80,8 +80,8 @@ pier open --tailscale --print`,
     id: 'platform',
     label: { zh: '4. 团队与平台嵌入', en: '4. Team & Platform Embed' },
     note: {
-      zh: '所有能力均有开放接口：零代码 Webhook Hub、标准 stdio MCP 或直接嵌入 React 19 / Vue 3 组件。',
-      en: 'Every capability is open and composable: zero-code Webhook Hub, stdio MCP tools, or drop-in React 19 / Vue 3 components.',
+      zh: '支持团队/部门级中心化部署（零代码 Webhook Hub、stdio MCP 或 React/Vue 嵌入），结合事项共享记忆、cron 与 usage 自动汇总团队提效周报与交付进展。',
+      en: 'Deploy a centralized team/org Hub (zero-code Webhook Hub, stdio MCP, or React 19 / Vue 3 embed), and combine Matter memory, cron & usage analytics to auto-generate team efficiency weeklies and delivery progress.',
     },
     code: {
       zh: `# 1. 零代码 Webhook 托管 Hub（对接 Go / Python / Java BFF）
@@ -102,6 +102,7 @@ npm install @ai-pier/react @ai-pier/sdk`,
 ];
 
 export interface JourneyCard {
+  id?: string;
   num: string;
   slug: DocSlug;
   tag: Record<UiLocale, string>;
@@ -114,13 +115,13 @@ export const journeyCards: readonly JourneyCard[] = [
   {
     num: '01',
     slug: 'quick-start',
-    tag: { zh: '开箱即用', en: 'Out of the Box' },
+    tag: { zh: '1 分钟开箱', en: '1-Minute Setup' },
     title: {
       zh: '本机与 SSH 开发机自动适配，1 行就绪',
       en: 'One Prompt or One Command — Local & SSH Ready',
     },
     desc: {
-      zh: '把一句话发给 Agent，或终端执行 1 行 npx -y @ai-pier/setup：自动准备 Node 24、探测本机运行时与推荐插件，SSH 开发机自动给出真实转发命令与登录链接。',
+      zh: '把一句话发给 Agent，或终端执行 1 行 npx -y @ai-pier/setup：自动准备 Node 24、探测本机运行时与推荐插件，SSH 开发机自动给出转发命令与登录链接。',
       en: 'Paste one prompt to your Agent or run npx -y @ai-pier/setup: prepares Node 24, local runtimes & plugins, and prints exact SSH forward instructions automatically on devboxes.',
     },
     bullets: {
@@ -138,114 +139,127 @@ export const journeyCards: readonly JourneyCard[] = [
   },
   {
     num: '02',
-    slug: 'plugins',
-    tag: { zh: '10 大官方插件', en: '10 Official Plugins' },
+    slug: 'matters',
+    tag: { zh: '并行事项', en: 'Parallel Matters' },
     title: {
-      zh: '10 大官方跨设备插件与「工具 ⌄」统一工作台',
-      en: '10 Official Cross-Device Plugins & Unified Workbench',
+      zh: '多 Agent 事项并行、共享记忆与顶部拍板',
+      en: 'Parallel Agent Matters, Shared Memory & Approvals',
     },
     desc: {
-      zh: '一行装齐 matters、terminal、preview、files、git、screen、cron、usage、notify、sync，同屏搞定跨设备事项、终端、预览、文件、Diff、远控、定时任务、用量、通知与同步。',
-      en: 'Install matters, terminal, preview, files, git, screen, cron, usage, notify & sync in one line — unified cross-device matters, terminal, preview, files, Git diff, VNC, Cron, usage, notifications & sync.',
+      zh: '任意普通会话随时原地升级为事项与主控，派发多路子 Agent 并行推进，按事项严格隔离共享记忆，待确认项汇聚为顶部拍板卡一站定夺。',
+      en: 'Promote any live thread into a Matter coordinator, dispatch parallel child Agents with strict per-Matter memory isolation, and resolve decisions from top-of-thread action cards.',
     },
     bullets: {
       zh: [
-        '同构 node() RPC + 出站 WSS openDeviceStream 跨设备穿透',
-        '顶栏多插件自动收拢「工具 ⌄」，各工作区工具按需呈现',
-        '单插件启动故障完全隔离，/api/plugins/diagnostics 一目了然',
+        'pier matter start 原地升级，不打断原会话与原生客户端',
+        '零字节隐式提示词注入，保持 95.1%–96.7% 缓存读命中',
+        '多主控并挂、一键交接与跨模型交叉评审',
       ],
       en: [
-        'Isomorphic node() RPC + outbound WSS openDeviceStream tunnels',
-        'Collapsible "Tools ⌄" menu; workspace tools appear on demand',
-        'Single-plugin startup fault isolation & /api/plugins/diagnostics',
+        'In-place promotion via pier matter start with native compatibility',
+        'Zero-byte prompt injection keeps 95.1%–96.7% prompt-cache reads',
+        'Multi-coordinator support, one-click handover & cross-model review',
       ],
     },
   },
   {
     num: '03',
-    slug: 'multi-device',
-    tag: { zh: '多设备集中', en: 'Multi-Device' },
-    title: { zh: '局域网 HTTPS 配对与多机联邦汇总', en: 'LAN HTTPS Pairing & Multi-Device Hub' },
+    slug: 'plugins',
+    tag: { zh: '插件底座', en: 'Plugin Substrate' },
+    title: {
+      zh: '10 大官方插件与 2 步造纯前端插件',
+      en: '10 Official Plugins & 2-Step Frontend Plugins',
+    },
     desc: {
-      zh: '原生运行时始终保留历史与写入所有权，支持 pier expose lan 局域网/自托管一键 HTTPS 配对，跨设备 @session 提及与同域子路径反代。',
-      en: 'Origin devices keep native ownership with one-command LAN/self-hosted HTTPS pairing (pier expose lan), cross-device @session mentions & subpath proxies.',
+      zh: '一行装齐 matters、terminal、preview、files、git、screen、cron、usage、notify、sync；开放 PierPlugin v1 契约，2 步即可写出纯前端侧栏插件。',
+      en: 'Install matters, terminal, preview, files, git, screen, cron, usage, notify & sync in one line, or ship a custom pure-frontend sidebar plugin in 2 steps via PierPlugin v1.',
     },
     bullets: {
       zh: [
-        'pier expose lan 自动签发带证书指纹校验的 1 行接入命令',
-        '跨设备传图（imagePaths）与远端新建会话',
-        '断线游标重放、幂等投递账本与子路径 Cookie 自动适配',
+        '同构 node() RPC + 出站 WSS openDeviceStream 跨设备穿透',
+        '2 步新增纯前端面板，热挂侧栏与顶部工具菜单',
+        '单插件启动故障完全隔离，/api/plugins/diagnostics 一目了然',
       ],
       en: [
-        'pier expose lan prints a fingerprint-verified 1-line join command',
-        'Cross-device screenshots & remote session creation',
-        'SSE cursor replay, idempotent delivery & subpath cookie adaptation',
+        'Isomorphic node() RPC + outbound WSS openDeviceStream tunnels',
+        'Ship a pure-frontend plugin in 2 steps into sidePane & Tools menu',
+        'Single-plugin startup fault isolation & /api/plugins/diagnostics',
       ],
     },
   },
   {
+    id: 'pier-world',
     num: '04',
-    slug: 'zero-server-tailscale',
-    tag: { zh: '零服务器', en: 'Tailscale Serve' },
-    title: { zh: '个人免配置 Tailscale 多机方案', en: 'Zero-Config Personal Hub (Tailscale)' },
+    slug: 'plugins',
+    tag: { zh: '2.5D 游戏化', en: '2.5D Gamified' },
+    title: {
+      zh: 'Pier World 可选 2.5D 游戏化工作台',
+      en: 'Pier World — Optional 2.5D Gamified Workbench',
+    },
     desc: {
-      zh: '借助 Tailscale Serve 自动签发受信任私有 HTTPS，免买云服务器、免配 Nginx 与自签证书，手机扫码或点链接随时直连续聊。',
-      en: 'Expose a private trusted HTTPS hub via Tailscale Serve — no cloud server, reverse proxy, or self-signed certs; resume from your phone anywhere.',
+      zh: '默认关闭零开销，对主控说一句「帮我打开 Pier World」即刻切换等距 2.5D 视界：多事项化作建筑、子 Agent 实时巡逻，点击建筑原地审阅拍板。',
+      en: 'Off by default with zero overhead. Say "Turn on Pier World" to any coordinator for a live isometric 2.5D view where Matters are buildings and clicking one opens approvals in place.',
     },
     bullets: {
       zh: [
-        'pier expose tailscale 一键暴露并拼好配对命令',
-        'pier open --tailscale --print 手机免转发直开',
-        'pier expose off 随时精准关闭单一端口',
+        '默认关闭零负担，一句话随时开关、无损切回标准列表',
+        '内置赛博工坊、晴日农场、海上方舟三套 2.5D 主题皮肤',
+        '建筑冒泡即时提醒待拍板事项，桌面与手机双端自适应',
       ],
       en: [
-        'One-command pier expose tailscale + pair code',
-        'Direct phone login via pier open --tailscale',
-        'Safe single-port teardown via pier expose off',
+        'Zero overhead when off; toggle on/off in one sentence anytime',
+        'Three built-in 2.5D skins: Cyber Foundry, Sunny Farm & Ocean Ark',
+        'Live decision bubbles on buildings with desktop & mobile layouts',
       ],
     },
   },
   {
     num: '05',
-    slug: 'architecture',
-    tag: { zh: '自主定制开发', en: 'Build Your Own' },
-    title: { zh: '拆解复用或完全丢弃自带 UI', en: 'Remix Components or Build Custom UI' },
+    slug: 'multi-device',
+    tag: { zh: '多机与手机', en: 'Multi-Device' },
+    title: {
+      zh: '多机联邦、@session 直供与 Tailscale 手机直连',
+      en: 'Multi-Device Hub, @session & Tailscale Mobile',
+    },
     desc: {
-      zh: '用 @ai-pier/sdk、16 个核心 MCP 工具与 React 19 / Vue 3 嵌入式组件组装自己的工作台，支持额度耗尽一键换通道续聊与零 Fork 扩展。',
-      en: 'Compose with @ai-pier/sdk, 16 core MCP tools, React 19 / Vue 3 embeddable primitives, seamless provider/model switching & zero-fork ESM extensions.',
+      zh: '通过局域网 HTTPS 配对或免配置 Tailscale Serve 汇总多台 Mac 与 Linux 开发机，支持跨机 @session 上下文直供、传图与手机浏览器随时续聊。',
+      en: 'Federate Macs and Linux devboxes over LAN HTTPS or zero-config Tailscale Serve with cross-machine @session context handoff, screenshot sharing & mobile browser continuity.',
     },
     bullets: {
       zh: [
-        'PierSessionEmbed（onOpenFile / steer-queue / PierQuestionCard）',
-        '按 wireApi 默认网关 + 额度耗尽/限流带上下文一键切通道',
-        'RuntimeExtension（Codex read-only / Agy fork）与 ProviderExtension',
+        'pier expose lan / tailscale 一键签发配对命令，零公网服务器',
+        '输入 @ 跨机引用任意会话上下文，点击蓝芯片穿透预览',
+        '断线游标重放、幂等投递账本与子路径反代自适应',
       ],
       en: [
-        'PierSessionEmbed (onOpenFile, steer/queue & PierQuestionCard)',
-        'Per-wireApi defaults + 1-click context-preserving provider/model switch',
-        'RuntimeExtension (Codex read-only / Agy fork) & ProviderExtension',
+        'One-command pier expose lan or tailscale — no cloud server required',
+        'Type @ to reference any remote session with inline slide-over peek',
+        'SSE cursor replay, idempotent delivery & subpath proxy support',
       ],
     },
   },
   {
     num: '06',
     slug: 'hub-platform',
-    tag: { zh: '平台化集中', en: 'Team & Enterprise' },
-    title: { zh: '团队/企业级多租户平台化托管', en: 'Centralized Team & Platform Hub' },
+    tag: { zh: '中心化部署与周报', en: 'Centralized Hub & Weeklies' },
+    title: {
+      zh: '中心化团队托管、开放 SDK 与自动提效周报',
+      en: 'Centralized Team Hub, Open SDK & Auto Efficiency Weeklies',
+    },
     desc: {
-      zh: '支持 Node 24 进程内嵌 @ai-pier/hub，或用 Dockerfile.hub 启动零代码 Webhook Hub，无缝接入企业 SSO、权限锁与子路径反代。',
-      en: 'Embed @ai-pier/hub in Node 24 or deploy the zero-code Webhook Hub with SSO, permission ceiling locks & subpath reverse proxies.',
+      zh: '支持团队/部门级中心化部署 @ai-pier/hub（或零代码 Webhook Hub）接入 SSO 与权限锁，结合事项共享记忆、cron 定时与 usage 用量自动汇总团队提效周报与交付进展。',
+      en: 'Run a centralized team or department @ai-pier/hub (or zero-code Webhook Hub) with SSO & permission locks, pairing Matter memory, cron & usage metrics to auto-compile team efficiency weeklies and delivery progress.',
     },
     bullets: {
       zh: [
-        'HMAC-SHA256 委托鉴权、ACL 与 fork-readonly 不可突破权限锁',
-        '临时/隐藏会话隔离（visibility / ephemeral / includeHidden）',
-        'PIER_PUBLIC_BASE_PATH 同域子路径反代与免密单会话能力凭证',
+        '中心化部署 + HMAC-SHA256 SSO、ACL 与 fork-readonly 权限锁',
+        '联动事项共享记忆、cron 定时与 usage 用量，自动沉淀团队提效周报',
+        '开放 @ai-pier/sdk、16 个 MCP 工具与 React/Vue 嵌入组件',
       ],
       en: [
-        'HMAC-SHA256 delegated auth, ACL & immutable fork-readonly locks',
-        'Hidden/ephemeral session isolation (visibility / includeHidden)',
-        'PIER_PUBLIC_BASE_PATH subpath reverse proxy & capability grants',
+        'Centralized Hub with HMAC-SHA256 SSO, ACL & immutable fork-readonly locks',
+        'Combine Matter memory, cron & usage to auto-generate team efficiency weeklies',
+        'Open @ai-pier/sdk, 16 MCP tools & React 19 / Vue 3 embeddable components',
       ],
     },
   },
@@ -393,11 +407,158 @@ export const packageMatrix: Array<{
     slug: 'plugins',
   },
   {
+    pkg: '@ai-pier/plugin-world',
+    role: {
+      zh: '官方可选 2.5D 模拟经营游戏化工作台（默认关闭零开销，支持赛博工坊 / 晴日农场 / 海上方舟多皮肤与点建筑审批）',
+      en: 'Official optional 2.5D simulation workbench (off by default with zero overhead; Cyber Foundry, Sunny Farm & Ocean Ark skins with click-to-approve buildings)',
+    },
+    slug: 'plugins',
+  },
+  {
+    pkg: '@ai-pier/plugin-succession',
+    role: {
+      zh: '官方可选超长会话自动换代插件（默认关闭，上下文接近上限时自动提炼交接并无缝续跑）',
+      en: 'Official optional long-session auto-succession plugin (off by default; distills handoff context near window limits and resumes seamlessly)',
+    },
+    slug: 'plugins',
+  },
+  {
     pkg: '@ai-pier/runtime-*',
     role: {
       zh: '独立原生运行时适配器（Codex 含 read-only / Claude Code / Agy 含 ACP session/fork / Agy App）',
       en: 'Pluggable native runtime adapters (Codex with read-only, Claude Code, Agy with ACP session/fork, Agy App)',
     },
     slug: 'runtime-extensions',
+  },
+];
+
+export interface ShowcaseFeature {
+  id: string;
+  reversed?: boolean;
+  tag: Record<UiLocale, string>;
+  title: Record<UiLocale, string>;
+  desc: Record<UiLocale, string>;
+  imageName: string;
+  imageAlt: Record<UiLocale, string>;
+  shotTarget: { kind: 'demo'; view: 'console' | 'mesh' } | { kind: 'doc'; slug: DocSlug };
+  primaryCta: { label: Record<UiLocale, string>; slug: DocSlug };
+  secondaryCta:
+    | { kind: 'demo'; view: 'console' | 'mesh'; label: Record<UiLocale, string> }
+    | { kind: 'doc'; slug: DocSlug; label: Record<UiLocale, string> };
+}
+
+export const showcaseFeatures: readonly ShowcaseFeature[] = [
+  {
+    id: 'parallel-matters',
+    tag: {
+      zh: '01 · 多 Agent 事项并行 · 节省精力',
+      en: '01 · Parallel Matters · Save Mental Energy',
+    },
+    title: {
+      zh: '告别切窗与死盯终端：异步派活、自动合批验收、只在卡点拍板',
+      en: 'Stop Juggling Windows & Terminals — Delegate Async, Approve Only at Checkpoints',
+    },
+    desc: {
+      zh: '把人从反复切换窗口、手动粘贴上下文与盯屏等待中解放出来：左栏按「事项 → 主控 → 子会话」归组并行，多路子 Agent 异步推进并自动合批验收，只在关键卡点弹出顶部拍板卡，桌面与手机随时推进。',
+      en: 'Free yourself from window switching, manual context copy-paste, and babysitting terminals. Group work by Matter → Coordinator → Child Sessions so parallel Agents run async, batch-verify results, and surface top action cards only at decision checkpoints — desktop or mobile.',
+    },
+    imageName: 'matters-workspace-sidebar',
+    imageAlt: {
+      zh: '多 Agent 事项并行侧栏与顶部拍板卡实拍',
+      en: 'Parallel Matters workspace sidebar and top decision card',
+    },
+    shotTarget: { kind: 'demo', view: 'console' },
+    primaryCta: {
+      label: { zh: '查看并行事项指南 →', en: 'Read Matters Guide →' },
+      slug: 'matters',
+    },
+    secondaryCta: {
+      kind: 'demo',
+      view: 'console',
+      label: { zh: '在线 Demo 体验', en: 'Try in Live Demo' },
+    },
+  },
+  {
+    id: 'zero-intrusion-plugins',
+    reversed: true,
+    tag: { zh: '02 · 零入侵与纯前端插件底座', en: '02 · Zero-Intrusion & Plugin Substrate' },
+    title: {
+      zh: '0 字节 Prompt 注入 · 10 大官方插件 + 2 步造纯前端插件',
+      en: '0-Byte Prompt Injection · 10 Official Plugins + 2-Step Frontend Plugins',
+    },
+    desc: {
+      zh: '不劫持系统提示词，实测保持 95.1%–96.7% 缓存读命中；一行装齐终端、预览、文件、Git Diff、远控、定时、用量等 10 大跨设备插件，还能用 2 步写纯前端插件定制专属侧栏。',
+      en: 'Zero hidden system-prompt injection keeps 95.1%–96.7% prompt-cache reads intact. Install 10 official cross-device plugins (terminal, preview, files, Git, screen, cron, usage & more) in one command, or ship a pure-frontend plugin in 2 steps.',
+    },
+    imageName: 'zero-intrusion-compare',
+    imageAlt: {
+      zh: '零入侵控制面架构对比与缓存读实测',
+      en: 'Zero-intrusion architecture comparison and 95.1%-96.7% cache reads',
+    },
+    shotTarget: { kind: 'doc', slug: 'zero-intrusion' },
+    primaryCta: {
+      label: { zh: '查看插件生态与造插件 →', en: 'Explore 10 Plugins & SDK →' },
+      slug: 'plugins',
+    },
+    secondaryCta: {
+      kind: 'doc',
+      slug: 'zero-intrusion',
+      label: { zh: '零入侵原理解析', en: 'Zero-Intrusion Proof' },
+    },
+  },
+  {
+    id: 'pier-world-25d',
+    tag: { zh: '03 · 可选 2.5D 游戏化工作台', en: '03 · Optional 2.5D Gamified Workbench' },
+    title: {
+      zh: '默认关闭零开销，一句话开启 Pier World 2.5D 赛博工坊 / 海上方舟',
+      en: 'Off by Default (Zero Overhead) — Say One Sentence to Open Pier World',
+    },
+    desc: {
+      zh: '对主控说一句「帮我打开 Pier World」即刻点亮 2.5D 等距视界：每个事项化身建筑、每个子 Agent 化作实时巡逻角色，支持赛博工坊 / 晴日农场 / 海上方舟多皮肤，点击建筑原地审阅与拍板。',
+      en: 'Say "Turn on Pier World" to any coordinator to activate an isometric 2.5D view: Matters become live buildings, child agents patrol in real time across Cyber Foundry, Sunny Farm & Ocean Ark skins, and clicking any building opens approvals in place.',
+    },
+    imageName: 'plugins-matters-vs-world',
+    imageAlt: {
+      zh: 'Pier World 2.5D 赛博工坊与海上方舟实拍对比',
+      en: 'Pier World 2.5D Cyber Foundry and Ocean Ark comparison',
+    },
+    shotTarget: { kind: 'doc', slug: 'plugins' },
+    primaryCta: {
+      label: { zh: '查看 Pier World 插件说明 →', en: 'Pier World Plugin Guide →' },
+      slug: 'plugins',
+    },
+    secondaryCta: {
+      kind: 'doc',
+      slug: 'quick-start',
+      label: { zh: '1 分钟开箱体验', en: '1-Minute Install' },
+    },
+  },
+  {
+    id: 'multi-device-context',
+    reversed: true,
+    tag: { zh: '04 · 多机联邦与 @session 直供', en: '04 · Multi-Device & @session Handoff' },
+    title: {
+      zh: '跨机 @session 零复制粘贴，Tailscale 手机随时直连',
+      en: 'Cross-Machine @session Handoff & Zero-Server Tailscale Mobile Access',
+    },
+    desc: {
+      zh: '在 Mac 的 Codex 中输入 @ 即可直接引用 Linux 开发机的 Agy 会话上下文，点击蓝芯片右侧穿透预览；配合 pier expose tailscale / lan，手机浏览器随时直连审批与续聊。',
+      en: 'Type @ inside Mac Codex to pull live context from a Linux devbox Agy session — click the inline chip for a slide-over preview with zero copy-paste. Pair with pier expose tailscale or lan for direct mobile continuity.',
+    },
+    imageName: 'showcase-context-handoff',
+    imageAlt: {
+      zh: '跨设备 @session 上下文直供示例',
+      en: 'Cross-device @session context handoff showcase',
+    },
+    shotTarget: { kind: 'demo', view: 'console' },
+    primaryCta: {
+      label: { zh: '查看多机互联指南 →', en: 'Multi-Device Guide →' },
+      slug: 'multi-device',
+    },
+    secondaryCta: {
+      kind: 'demo',
+      view: 'console',
+      label: { zh: '在 Demo 中体验 @ 提及', en: 'Try @Mention in Demo' },
+    },
   },
 ];

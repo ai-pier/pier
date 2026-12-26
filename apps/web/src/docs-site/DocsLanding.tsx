@@ -7,6 +7,7 @@ import {
   packageMatrix,
   quickStartTabs,
   resolveDocImageUrl,
+  showcaseFeatures,
   type DocNavItem,
   type DocSlug,
   type DocsOverlayManifest,
@@ -127,30 +128,35 @@ export function DocsLanding({
       <div className="landing-above-fold">
         <section className="landing-hero" data-testid="landing-hero">
           <div className="hero-eyebrow" data-testid="hero-eyebrow">
-            <span>{isEn ? 'Multi-Device Workbench' : '多设备 Agent 工作台'}</span>
+            <span>{isEn ? 'Multi-Device Agent Workbench' : '多设备 Agent 工作台'}</span>
             <span>·</span>
             <span>{isEn ? '10 Official Plugins' : '10 大官方插件'}</span>
             <span>·</span>
-            <span>MIT Open Source</span>
+            <span>Pier World 2.5D</span>
+            <span>·</span>
+            <span>{isEn ? 'MIT Open Source' : 'MIT 开源'}</span>
           </div>
           <h1>
             {isEn ? (
-              'One Multi-Device Workbench for Your Native Agents'
+              'Parallel Agents, Open Plugins, Optional 2.5D World'
             ) : (
               <>
-                <span className="hero-phrase">多台电脑原生 Agent 的</span>
-                <span className="hero-phrase">统一事项工作台</span>
+                <span className="hero-phrase">多 Agent 并行工作台：</span>
+                <span className="hero-phrase">插件扩展与 2.5D 游戏化</span>
               </>
             )}
           </h1>
           <p className="hero-lead">
             {isEn ? (
-              'Unify Codex, Claude Code, and Agy across machines — fewer window switches, faster long chats, and mobile continuity from day one; grow into Matters and switch back anytime.'
+              'Unify Codex, Claude Code & Agy across machines — save mental energy with async parallel Matters and checkpoint-only approvals, extend via frontend plugins, or toggle 2.5D Pier World.'
             ) : (
               <>
-                <span className="hero-phrase">统一多机 Codex / Claude / Agy：单聊少切窗口、</span>
                 <span className="hero-phrase">
-                  长对话轻快、手机随时续聊，聊大了原地升级事项，随时切回原生。
+                  统一多机 Codex / Claude /
+                  Agy，少切窗不死盯：异步并行省精力、只在卡点拍板、手机随时推进；
+                </span>
+                <span className="hero-phrase">
+                  零入侵纯前端插件扩展，一句话秒开 Pier World 2.5D。
                 </span>
               </>
             )}
@@ -292,155 +298,114 @@ export function DocsLanding({
         <div className="section-head">
           <h2>
             {isEn
-              ? 'Six Complete Guides — From 1-Minute Setup & 10 Plugins to Platform Scale'
-              : '六大核心场景指南 — 从 1 分钟开箱、10 大插件到团队平台化'}
+              ? 'Six Core Guides — From 1-Minute Setup, Matters & Plugins to 2.5D World & Platform Scale'
+              : '六大核心场景指南 — 从 1 分钟开箱、并行与插件到 2.5D 游戏化与平台化'}
           </h2>
           <p>
             {isEn
-              ? 'Everything you need to start out of the box, use the 10 official cross-device plugins, pair machines over LAN HTTPS or Tailscale, customize with extensions, or centralize for your org.'
-              : '清晰回答如何 1 行开箱、用好 10 大跨设备插件工作台、局域网 HTTPS 或 Tailscale 多机互联与手机直连、自主定制开发及企业平台化托管。'}
+              ? 'Jump straight to what you need: 1-line setup, parallel Matters, 10 official plugins & 2-step custom plugins, optional 2.5D Pier World, multi-device & Tailscale access, and team platform hosting.'
+              : '按需直达每一环：1 行开箱、多 Agent 并行事项、10 大官方插件与 2 步造纯前端插件、可选 Pier World 2.5D 工作台、多机与 Tailscale 直连，以及团队平台化托管。'}
           </p>
         </div>
 
         <div className="journey-grid">
-          {journeyCards.map((card) => (
-            <button
-              key={card.slug}
-              type="button"
-              className="journey-card"
-              data-testid={`journey-${card.slug}`}
-              onClick={() => onNavigateDoc(card.slug)}
-            >
-              <div className="journey-card-top">
-                <span className="journey-num">{card.num}</span>
-                <span className="journey-tag">{card.tag[locale]}</span>
-              </div>
-              <h3>{card.title[locale]}</h3>
-              <p>{card.desc[locale]}</p>
-              <ul>
-                {card.bullets[locale].map((bullet) => (
-                  <li key={bullet}>{bullet}</li>
-                ))}
-              </ul>
-              <span className="journey-link">{isEn ? 'Read full guide →' : '阅读完整指南 →'}</span>
-            </button>
-          ))}
+          {journeyCards.map((card) => {
+            const cardId = card.id ?? card.slug;
+            return (
+              <button
+                key={cardId}
+                type="button"
+                className="journey-card"
+                data-testid={`journey-${cardId}`}
+                onClick={() => onNavigateDoc(card.slug)}
+              >
+                <div className="journey-card-top">
+                  <span className="journey-num">{card.num}</span>
+                  <span className="journey-tag">{card.tag[locale]}</span>
+                </div>
+                <h3>{card.title[locale]}</h3>
+                <p>{card.desc[locale]}</p>
+                <ul>
+                  {card.bullets[locale].map((bullet) => (
+                    <li key={bullet}>{bullet}</li>
+                  ))}
+                </ul>
+                <span className="journey-link">
+                  {isEn ? 'Read full guide →' : '阅读完整指南 →'}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </section>
 
-      {/* Visual Showcase Gallery -> Independent Demo Links */}
+      {/* Core Conversion Showcase Gallery (4 real captures) */}
       <section className="landing-section">
         <div className="section-head">
           <h2>
             {isEn
-              ? 'Interactive Showcase — Try Before Installing'
-              : '在线交互样板间 — 免安装直接体验'}
+              ? 'Real Product Showcase — Parallel Matters, Plugins, 2.5D World & Multi-Device'
+              : '核心能力实景 — 并行、插件、游戏化与多机直连'}
           </h2>
           <p>
             {isEn
-              ? 'The standalone interactive demo runs entirely in your browser with simulated multi-device sessions and zero private API calls. Click any preview to jump straight in.'
-              : '独立样板间纯浏览器内存运行，零配置、不请求任何私有接口。点击下方任意场景即可打开独立可交互 Demo 体验。'}
+              ? 'Four real workbench captures below. Click any showcase to jump straight into the standalone in-browser Demo (zero setup, no private APIs) or the matching deep-dive guide.'
+              : '以下 4 组均为真实工作台实拍截图。点击任意场景即可打开独立可交互 Demo（纯浏览器内存运行，零配置）或进入对应深度指南。'}
           </p>
         </div>
 
         <div className="gallery-stack">
-          <div className="gallery-feature">
-            <div className="gallery-copy">
-              <span className="journey-tag">
-                {isEn ? '01 · Cross-Device @Context' : '01 · 跨设备上下文直供'}
-              </span>
-              <h3>
-                {isEn
-                  ? '@Mention a Linux Devbox Agy Session Inside Mac Codex'
-                  : '在 Mac 的 Codex 里直接 @ 开发机的 Agy 传递上下文'}
-              </h3>
-              <p>
-                {isEn
-                  ? 'Type @ in any thread to pull context from sibling sessions across machines. Click rendered chips to open a live slide-over preview drawer — zero manual copy-paste.'
-                  : '无需复制 sessionId 或手动拷贝日志：输入 @ 即可跨设备提及任意会话，发出后渲染为可点击内联芯片，点击即在右侧滑出穿透预览抽屉。'}
-              </p>
-              <div className="gallery-actions">
-                <a href={demoHref('console')} className="btn btn-primary">
-                  {isEn ? 'Try @Mention in Demo →' : '在 Demo 中体验 @ 提及 →'}
+          {showcaseFeatures.map((feature) => {
+            const { shotTarget, secondaryCta } = feature;
+            const shotHref =
+              shotTarget.kind === 'demo'
+                ? demoHref(shotTarget.view)
+                : `${base}?lang=${locale}#docs/${shotTarget.slug}`;
+            const onShotClick =
+              shotTarget.kind === 'doc'
+                ? (e: React.MouseEvent) => {
+                    e.preventDefault();
+                    onNavigateDoc(shotTarget.slug);
+                  }
+                : undefined;
+            return (
+              <div
+                key={feature.id}
+                className={'gallery-feature' + (feature.reversed ? ' is-reversed' : '')}
+              >
+                <div className="gallery-copy">
+                  <span className="journey-tag">{feature.tag[locale]}</span>
+                  <h3>{feature.title[locale]}</h3>
+                  <p>{feature.desc[locale]}</p>
+                  <div className="gallery-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onNavigateDoc(feature.primaryCta.slug)}
+                    >
+                      {feature.primaryCta.label[locale]}
+                    </button>
+                    {secondaryCta.kind === 'demo' ? (
+                      <a href={demoHref(secondaryCta.view)} className="btn">
+                        {secondaryCta.label[locale]}
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => onNavigateDoc(secondaryCta.slug)}
+                      >
+                        {secondaryCta.label[locale]}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <a href={shotHref} className="gallery-shot" onClick={onShotClick}>
+                  {renderShot(feature.imageName, feature.imageAlt[locale])}
                 </a>
-                <button type="button" className="btn" onClick={() => onNavigateDoc('workspace')}>
-                  {isEn ? 'Workspace Docs' : '查看工作台文档'}
-                </button>
               </div>
-            </div>
-            <a href={demoHref('console')} className="gallery-shot">
-              {renderShot(
-                'showcase-context-handoff',
-                isEn
-                  ? 'Cross-device @session context handoff showcase'
-                  : '跨设备 @session 上下文直供示例',
-              )}
-            </a>
-          </div>
-
-          <div className="gallery-feature is-reversed">
-            <div className="gallery-copy">
-              <span className="journey-tag">
-                {isEn ? '02 · All-to-All Mesh' : '02 · 全会话网状协作'}
-              </span>
-              <h3>
-                {isEn
-                  ? 'Peer Discovery, Context Pull & Cross-Model Reviews'
-                  : '打破设备与模型孤岛，跨机互查、传图与交叉 Review'}
-              </h3>
-              <p>
-                {isEn
-                  ? 'Sessions on laptops, build boxes, and different model runtimes discover peers via MCP, pull compact session_read digests, forward local screenshots, and trigger cross-model reviews.'
-                  : '分散在不同设备与运行时的会话通过标准 MCP 工具互相发现、拉取 session_read 摘要、携带本机截图跨机投递，发起跨模型交叉评审。'}
-              </p>
-              <div className="gallery-actions">
-                <a href={demoHref('mesh')} className="btn btn-primary">
-                  {isEn ? 'Open Mesh Demo →' : '在 Demo 中打开协作网 →'}
-                </a>
-                <button type="button" className="btn" onClick={() => onNavigateDoc('api')}>
-                  {isEn ? 'MCP & API Reference' : '查看 MCP 与 API 参考'}
-                </button>
-              </div>
-            </div>
-            <a href={demoHref('mesh')} className="gallery-shot">
-              {renderShot(
-                'showcase-mesh',
-                isEn ? 'All-to-All Mesh Collaboration Canvas' : '全会话网状协作画布',
-              )}
-            </a>
-          </div>
-
-          <div className="gallery-feature">
-            <div className="gallery-copy">
-              <span className="journey-tag">
-                {isEn ? '03 · High-Concurrency Console' : '03 · 千级会话工作台与原生渲染'}
-              </span>
-              <h3>
-                {isEn
-                  ? 'Triage, Proxy Gateways, QuickJS Dashboards & Isolated Sharing'
-                  : '注意力分流、模型通道无损 Fork、HTML 看板与单会话分享'}
-              </h3>
-              <p>
-                {isEn
-                  ? 'Built for 1,000+ sessions on desktop & mobile: noise-free Needs Attention queue, live upstream proxy model switching via Fork, QuickJS HTML previews, and password-protected single-session sharing.'
-                  : '面向千级多设备日常调度：清爽待介入分流、原生与代理网关无损 Fork 切换、QuickJS 沙箱 HTML 看板，以及默认拒绝白名单隔离的单会话密码分享。'}
-              </p>
-              <div className="gallery-actions">
-                <a href={demoHref('console')} className="btn btn-primary">
-                  {isEn ? 'Open Full Console Demo →' : '打开完整工作台 Demo →'}
-                </a>
-                <button type="button" className="btn" onClick={() => onNavigateDoc('extensions')}>
-                  {isEn ? 'Extensions & Gateways' : '网关与扩展文档'}
-                </button>
-              </div>
-            </div>
-            <a href={demoHref('console')} className="gallery-shot">
-              {renderShot(
-                'showcase-console',
-                isEn ? '1,000+ Session Console & Native Rendering' : '千级会话工作台与原生渲染',
-              )}
-            </a>
-          </div>
+            );
+          })}
         </div>
       </section>
 

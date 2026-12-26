@@ -233,6 +233,12 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
       : undefined;
 
   const currentMarkdown = currentDoc ? (bundle?.[currentDoc.slug]?.[locale] ?? '') : '';
+  const currentDocSourceDir = useMemo(() => {
+    const githubPath = currentDoc?.githubPath?.[locale];
+    if (!githubPath) return '';
+    const lastSlash = githubPath.lastIndexOf('/');
+    return lastSlash >= 0 ? githubPath.slice(0, lastSlash + 1) : '';
+  }, [currentDoc, locale]);
   const toc = useMemo(
     () => (currentMarkdown ? extractToc(currentMarkdown) : []),
     [currentMarkdown],
@@ -515,6 +521,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
                 locale={locale}
                 theme={theme}
                 base={base}
+                sourceDir={currentDocSourceDir}
                 overlay={effectiveOverlay}
                 onNavigateDoc={navigateDoc}
               />

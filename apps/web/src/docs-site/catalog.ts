@@ -3,11 +3,21 @@ import {
   journeyCards,
   packageMatrix,
   quickStartTabs,
+  showcaseFeatures,
   type JourneyCard,
   type QuickStartTab,
+  type ShowcaseFeature,
 } from './catalog-landing.ts';
 import type { DocsOverlayManifest } from './docs-overlay-sanitize.ts';
-export { journeyCards, packageMatrix, quickStartTabs, type JourneyCard, type QuickStartTab };
+export {
+  journeyCards,
+  packageMatrix,
+  quickStartTabs,
+  showcaseFeatures,
+  type JourneyCard,
+  type QuickStartTab,
+  type ShowcaseFeature,
+};
 export {
   resolveDocImageUrl,
   sanitizeDocsOverlay,
@@ -105,12 +115,12 @@ export const docCatalog: readonly DocNavItem[] = [
     slug: 'plugins',
     group: 'customize',
     title: {
-      zh: 'PierPlugin v1 全栈插件与 10 大官方插件',
-      en: 'PierPlugin v1 & 10 Official Plugins',
+      zh: 'PierPlugin v1 全栈插件、10 大官方插件与可选 Pier World',
+      en: 'PierPlugin v1, 10 Official Plugins & Optional Pier World',
     },
     summary: {
-      zh: '一行装齐 matters/terminal/preview/files/git/screen/cron/usage/notify/sync，基于 node()、openDeviceStream、watchVisibility、placement 与启动故障隔离构建跨设备插件。',
-      en: 'Install matters/terminal/preview/files/git/screen/cron/usage/notify/sync in one command, or build cross-device plugins with node(), openDeviceStream, watchVisibility, placement & startup fault isolation.',
+      zh: '一行装齐 matters/terminal/preview/files/git/screen/cron/usage/notify/sync，支持 2 步写纯前端插件、可选开启 Pier World 2.5D 工作台与故障隔离。',
+      en: 'Install 10 cross-device plugins in one command, build pure-frontend plugins in 2 steps, or toggle the optional 2.5D Pier World workbench with startup fault isolation.',
     },
     githubPath: { zh: 'docs/plugins.md', en: 'docs/plugins.en.md' },
   },

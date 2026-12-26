@@ -85,9 +85,28 @@ function CopyCodeBlock({ code, lang, locale }: { code: string; lang: string; loc
   );
 }
 
-function resolveHref(
+export function resolveDocRelativePath(sourceDir: string, relPath: string): string {
+  const normalized = relPath.trim();
+  const stack: string[] = [];
+  if (!normalized.startsWith('/')) {
+    for (const seg of sourceDir.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') stack.pop();
+      else stack.push(seg);
+    }
+  }
+  for (const seg of normalized.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') stack.pop();
+    else stack.push(seg);
+  }
+  return stack.join('/');
+}
+
+export function resolveHref(
   rawHref: string,
   onNavigateDoc: (slug: DocSlug, hash?: string) => void,
+  sourceDir = '',
 ): { href: string; external: boolean; onClick?: (e: React.MouseEvent) => void } {
   const href = rawHref.trim();
   if (/^https?:\/\//i.test(href)) {
@@ -117,7 +136,7 @@ function resolveHref(
       },
     };
   }
-  const cleanRel = pathPart.replace(/^(?:\.\.\/)+/, '').replace(/^\.\//, '');
+  const cleanRel = resolveDocRelativePath(sourceDir, pathPart);
   return {
     href: `https://github.com/ai-pier/pier/blob/main/${cleanRel}${hashPart ? `#${hashPart}` : ''}`,
     external: true,
@@ -162,14 +181,16 @@ function ZoomableDocImage({
   );
 }
 
-function renderInline(
-  text: string,
-  onNavigateDoc: (slug: DocSlug, hash?: string) => void,
-  locale: UiLocale,
-  onZoomImage: (src: string, alt: string) => void,
-  resolveImageSrc: (rawSrc: string) => string,
-  keyPrefix = 'in',
-): ReactNode[] {
+interface InlineRenderCtx {
+  onNavigateDoc: (slug: DocSlug, hash?: string) => void;
+  locale: UiLocale;
+  onZoomImage: (src: string, alt: string) => void;
+  resolveImageSrc: (rawSrc: string) => string;
+  sourceDir: string;
+}
+
+function renderInline(text: string, ctx: InlineRenderCtx, keyPrefix = 'in'): ReactNode[] {
+  const { onNavigateDoc, locale, onZoomImage, resolveImageSrc, sourceDir } = ctx;
   const nodes: ReactNode[] = [];
   const pattern =
     /(`[^`]+`|<(https?:\/\/[^\s<>]+)>|!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*|(?<![\p{L}\p{N}_])_((?:[^_\n]|(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}]))+)_(?![\p{L}\p{N}_]))/gu;
@@ -202,7 +223,7 @@ function renderInline(
       }
     } else if (token.startsWith('[')) {
       const label = match[5];
-      const target = resolveHref(match[6], onNavigateDoc);
+      const target = resolveHref(match[6], onNavigateDoc, sourceDir);
       nodes.push(
         <a
           key={key}
@@ -211,27 +232,15 @@ function renderInline(
           rel={target.external ? 'noopener noreferrer' : undefined}
           onClick={target.onClick}
         >
-          {renderInline(label, onNavigateDoc, locale, onZoomImage, resolveImageSrc, `${key}-l`)}
+          {renderInline(label, ctx, `${key}-l`)}
         </a>,
       );
     } else if (token.startsWith('**')) {
-      nodes.push(
-        <strong key={key}>
-          {renderInline(match[7], onNavigateDoc, locale, onZoomImage, resolveImageSrc, `${key}-b`)}
-        </strong>,
-      );
+      nodes.push(<strong key={key}>{renderInline(match[7], ctx, `${key}-b`)}</strong>);
     } else if (token.startsWith('*')) {
-      nodes.push(
-        <em key={key}>
-          {renderInline(match[8], onNavigateDoc, locale, onZoomImage, resolveImageSrc, `${key}-i`)}
-        </em>,
-      );
+      nodes.push(<em key={key}>{renderInline(match[8], ctx, `${key}-i`)}</em>);
     } else if (token.startsWith('_')) {
-      nodes.push(
-        <em key={key}>
-          {renderInline(match[9], onNavigateDoc, locale, onZoomImage, resolveImageSrc, `${key}-u`)}
-        </em>,
-      );
+      nodes.push(<em key={key}>{renderInline(match[9], ctx, `${key}-u`)}</em>);
     }
     last = pattern.lastIndex;
   }
@@ -269,6 +278,7 @@ export function MarkdownView({
   locale,
   theme = 'light',
   base,
+  sourceDir = '',
   overlay = null,
   onNavigateDoc,
 }: {
@@ -276,6 +286,7 @@ export function MarkdownView({
   locale: UiLocale;
   theme?: ThemeMode;
   base?: string;
+  sourceDir?: string;
   overlay?: DocsOverlayManifest | null;
   onNavigateDoc(slug: DocSlug, hash?: string): void;
 }) {
@@ -289,6 +300,13 @@ export function MarkdownView({
 
   const openImageLightbox = (src: string, alt: string) => {
     setLightboxMedia({ kind: 'image', src, alt });
+  };
+  const inlineCtx: InlineRenderCtx = {
+    onNavigateDoc,
+    locale,
+    onZoomImage: openImageLightbox,
+    resolveImageSrc,
+    sourceDir,
   };
 
   const lines = markdown.split(/\r?\n/);
@@ -357,14 +375,7 @@ export function MarkdownView({
       const seen = headingCounts.get(base) ?? 0;
       headingCounts.set(base, seen + 1);
       const id = seen ? `${base}-${seen}` : base;
-      const children = renderInline(
-        rawText,
-        onNavigateDoc,
-        locale,
-        openImageLightbox,
-        resolveImageSrc,
-        `h-${i}`,
-      );
+      const children = renderInline(rawText, inlineCtx, `h-${i}`);
       if (level === 1)
         blocks.push(
           <h1 key={`h-${i}`} id={id}>
@@ -408,16 +419,7 @@ export function MarkdownView({
             <thead>
               <tr>
                 {headers.map((cell, ci) => (
-                  <th key={ci}>
-                    {renderInline(
-                      cell,
-                      onNavigateDoc,
-                      locale,
-                      openImageLightbox,
-                      resolveImageSrc,
-                      `th-${i}-${ci}`,
-                    )}
-                  </th>
+                  <th key={ci}>{renderInline(cell, inlineCtx, `th-${i}-${ci}`)}</th>
                 ))}
               </tr>
             </thead>
@@ -426,14 +428,7 @@ export function MarkdownView({
                 <tr key={ri}>
                   {headers.map((_, ci) => (
                     <td key={ci}>
-                      {renderInline(
-                        row[ci] ?? '',
-                        onNavigateDoc,
-                        locale,
-                        openImageLightbox,
-                        resolveImageSrc,
-                        `td-${i}-${ri}-${ci}`,
-                      )}
+                      {renderInline(row[ci] ?? '', inlineCtx, `td-${i}-${ri}-${ci}`)}
                     </td>
                   ))}
                 </tr>
@@ -456,16 +451,7 @@ export function MarkdownView({
       blocks.push(
         <blockquote key={`bq-${i}`}>
           {paragraphs.map((p, pi) => (
-            <p key={pi}>
-              {renderInline(
-                p.replace(/\n/g, ' '),
-                onNavigateDoc,
-                locale,
-                openImageLightbox,
-                resolveImageSrc,
-                `bq-${i}-${pi}`,
-              )}
-            </p>
+            <p key={pi}>{renderInline(p.replace(/\n/g, ' '), inlineCtx, `bq-${i}-${pi}`)}</p>
           ))}
         </blockquote>,
       );
@@ -495,16 +481,7 @@ export function MarkdownView({
       blocks.push(
         <ListTag key={`list-${i}`}>
           {items.map((item, li) => (
-            <li key={li}>
-              {renderInline(
-                item,
-                onNavigateDoc,
-                locale,
-                openImageLightbox,
-                resolveImageSrc,
-                `li-${i}-${li}`,
-              )}
-            </li>
+            <li key={li}>{renderInline(item, inlineCtx, `li-${i}-${li}`)}</li>
           ))}
         </ListTag>,
       );
@@ -542,18 +519,7 @@ export function MarkdownView({
       paraLines.push(lines[i]);
       i++;
     }
-    blocks.push(
-      <p key={`p-${i}`}>
-        {renderInline(
-          paraLines.join(' '),
-          onNavigateDoc,
-          locale,
-          openImageLightbox,
-          resolveImageSrc,
-          `p-${i}`,
-        )}
-      </p>,
-    );
+    blocks.push(<p key={`p-${i}`}>{renderInline(paraLines.join(' '), inlineCtx, `p-${i}`)}</p>);
   }
 
   return (

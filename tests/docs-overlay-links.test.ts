@@ -278,3 +278,96 @@ test('build-overlay loadDocsOverlay preserves valid headerLinks and externalLink
   );
   await assert.rejects(loadDocsOverlay(badFile), /http:\/\/ or https:\/\//);
 });
+
+test('MarkdownView resolves relative links against sourceDir without dropping directory prefixes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'ai-pier-markdown-href-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const bundleFile = join(dir, 'markdown-href-harness.cjs');
+  await build({
+    absWorkingDir: webDir,
+    stdin: {
+      contents: `
+        import { createElement } from 'react';
+        import { renderToStaticMarkup } from 'react-dom/server';
+        import { MarkdownView, resolveDocRelativePath, resolveHref } from './src/docs-site/MarkdownView.tsx';
+
+        export { resolveDocRelativePath, resolveHref };
+
+        export function renderMarkdown(markdown, sourceDir) {
+          return renderToStaticMarkup(
+            createElement(MarkdownView, {
+              markdown,
+              locale: 'en',
+              base: '/pier/',
+              sourceDir,
+              onNavigateDoc: () => {},
+            }),
+          );
+        }
+      `,
+      resolveDir: webDir,
+      loader: 'ts',
+    },
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    jsx: 'automatic',
+    outfile: bundleFile,
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
+
+  const harness = (await import(pathToFileURL(bundleFile).href)) as {
+    resolveDocRelativePath: (sourceDir: string, relPath: string) => string;
+    resolveHref: (
+      rawHref: string,
+      onNavigateDoc: (slug: string, hash?: string) => void,
+      sourceDir?: string,
+    ) => { href: string; external: boolean };
+    renderMarkdown: (markdown: string, sourceDir?: string) => string;
+  };
+
+  assert.equal(
+    harness.resolveDocRelativePath('examples/', './cross-device-context/README.md'),
+    'examples/cross-device-context/README.md',
+  );
+  assert.equal(
+    harness.resolveDocRelativePath('examples/', '../packages/setup/README.md'),
+    'packages/setup/README.md',
+  );
+  assert.equal(
+    harness.resolveDocRelativePath('packages/hub/', '../sdk/README.md'),
+    'packages/sdk/README.md',
+  );
+  assert.equal(
+    harness.resolveDocRelativePath('docs/', '../examples/minimal-demo/index.ts'),
+    'examples/minimal-demo/index.ts',
+  );
+  assert.equal(harness.resolveDocRelativePath('examples/', '../../../README.md'), 'README.md');
+
+  // Known internal docs still route to #docs/<slug>
+  const internalLink = harness.resolveHref(
+    '../docs/plugins.en.md#pier-world',
+    () => {},
+    'examples/',
+  );
+  assert.equal(internalLink.external, false);
+  assert.equal(internalLink.href, '#docs/plugins#pier-world');
+
+  // Relative links inside examples/README.md preserve the examples/ prefix on GitHub fallback
+  const md = [
+    '- [Cross-Device Context](./cross-device-context/README.md#usage)',
+    '- [Setup Package](../packages/setup/README.md)',
+    '- [Plugins Guide](../docs/plugins.en.md)',
+  ].join('\n');
+  const html = harness.renderMarkdown(md, 'examples/');
+  assert.match(
+    html,
+    /href="https:\/\/github\.com\/ai-pier\/pier\/blob\/main\/examples\/cross-device-context\/README\.md#usage"/,
+  );
+  assert.match(
+    html,
+    /href="https:\/\/github\.com\/ai-pier\/pier\/blob\/main\/packages\/setup\/README\.md"/,
+  );
+  assert.match(html, /href="#docs\/plugins"/);
+});

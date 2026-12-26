@@ -234,11 +234,18 @@ test('DocsLanding and MarkdownView resolve showcase and markdown images via imag
     imagesBaseUrl: 'https://r2.example.com/pier-docs',
   };
 
+  const expectedGalleryImages = [
+    'matters-workspace-sidebar',
+    'zero-intrusion-compare',
+    'plugins-matters-vs-world',
+    'showcase-context-handoff',
+  ];
+
   for (const locale of ['zh', 'en'] as const) {
     const suffix = locale === 'en' ? '.en.png' : '.png';
 
     const withOverlayHtml = harness.renderLanding(locale, '/pier/', overlay);
-    for (const name of ['showcase-context-handoff', 'showcase-mesh', 'showcase-console']) {
+    for (const name of expectedGalleryImages) {
       assert.ok(
         withOverlayHtml.includes(`src="https://r2.example.com/pier-docs/${name}${suffix}"`),
         `Expected DocsLanding (${locale}) to use imagesBaseUrl for ${name}${suffix}`,
@@ -246,7 +253,7 @@ test('DocsLanding and MarkdownView resolve showcase and markdown images via imag
     }
 
     const defaultHtml = harness.renderLanding(locale, '/pier/', null);
-    for (const name of ['showcase-context-handoff', 'showcase-mesh', 'showcase-console']) {
+    for (const name of expectedGalleryImages) {
       assert.ok(
         defaultHtml.includes(`src="/pier/images/${name}${suffix}"`),
         `Expected DocsLanding (${locale}) without overlay to keep default /pier/images/ path for ${name}${suffix}`,
@@ -255,7 +262,7 @@ test('DocsLanding and MarkdownView resolve showcase and markdown images via imag
 
     const pendingHtml = harness.renderLanding(locale, '/pier/', null, true);
     assert.equal(
-      pendingHtml.includes('/pier/images/showcase-'),
+      pendingHtml.includes('/pier/images/'),
       false,
       `Expected DocsLanding (${locale}) with imagesBasePending=true to defer local /images/ showcase requests`,
     );
@@ -425,9 +432,19 @@ test('DocsLanding emits zero 404s and zero console errors when local images/ are
 
   await page.goto(`${baseUrl}/?lang=zh`, { waitUntil: 'networkidle' });
   await page.waitForFunction(
+    () => document.querySelectorAll<HTMLImageElement>('.gallery-shot img').length === 4,
+    { timeout: 10_000 },
+  );
+  // Scroll each lazy-loaded showcase shot into view so Chromium fetches all 4 images.
+  await page.evaluate(() => {
+    for (const img of document.querySelectorAll<HTMLImageElement>('.gallery-shot img')) {
+      img.scrollIntoView({ behavior: 'instant', block: 'center' });
+    }
+  });
+  await page.waitForFunction(
     () => {
       const imgs = [...document.querySelectorAll<HTMLImageElement>('.gallery-shot img')];
-      return imgs.length === 3 && imgs.every((img) => img.complete && img.naturalWidth > 0);
+      return imgs.length === 4 && imgs.every((img) => img.complete && img.naturalWidth > 0);
     },
     { timeout: 10_000 },
   );
@@ -435,7 +452,7 @@ test('DocsLanding emits zero 404s and zero console errors when local images/ are
   const imgSrcs = await page.evaluate(() =>
     [...document.querySelectorAll<HTMLImageElement>('.gallery-shot img')].map((img) => img.src),
   );
-  assert.equal(imgSrcs.length, 3);
+  assert.equal(imgSrcs.length, 4);
   for (const src of imgSrcs) {
     assert.ok(src.startsWith(`${baseUrl}/cdn-images/`), `Expected CDN image URL, got ${src}`);
   }
