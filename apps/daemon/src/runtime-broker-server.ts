@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { text } from 'node:stream/consumers';
 import { LRUCache } from 'lru-cache';
@@ -174,95 +175,14 @@ function describe(
   };
 }
 
-function isExpendableEvent(event: BrokerEventEnvelope) {
-  return event.type === 'stream_update'
-    ? event.update.type === 'delta'
-    : !!event.change.liveText && !event.change.transition;
-}
+import { eventBuffer } from './runtime-broker-event-buffer.ts';
+export { eventBuffer } from './runtime-broker-event-buffer.ts';
 
-function isDurableEvent(event: BrokerEventEnvelope) {
-  return event.type === 'stream_update' ? event.update.type !== 'delta' : !!event.change.transition;
-}
-
-// Only text deltas are expendable. Receipts and binding changes have independent ACKs.
-const EVENT_BUFFER_MAX_FRAMES = 8000;
-const EVENT_BUFFER_MAX_BYTES = 32 * 1024 * 1024;
 /**
  * Idempotency window for write operations the hosted peer has acknowledged.
  * Bounded so a long-lived broker cannot retain every operation id forever.
  */
 const ACKNOWLEDGED_OPERATION_LIMIT = 8192;
-
-interface BufferedEventNode {
-  event: BrokerEventEnvelope;
-  bytes: number;
-  expendable: boolean;
-  prev: BufferedEventNode | null;
-  next: BufferedEventNode | null;
-}
-
-/**
- * Ordered, bounded replay buffer. The previous array implementation removed
- * acknowledged prefixes with repeated `splice(0,1)` and evicted with
- * `findIndex` + `splice`, both O(N) per frame and O(N^2) under a burst.
- * A doubly-linked list makes push/ack/eviction O(1) per frame; an insertion-
- * ordered Set tracks the oldest expendable frame for O(1) eviction.
- */
-export function eventBuffer() {
-  let head: BufferedEventNode | null = null;
-  let tail: BufferedEventNode | null = null;
-  const expendable = new Set<BufferedEventNode>();
-  let length = 0;
-  let bytes = 0;
-  let durable = 0;
-
-  function unlink(node: BufferedEventNode) {
-    if (node.prev) node.prev.next = node.next;
-    else head = node.next;
-    if (node.next) node.next.prev = node.prev;
-    else tail = node.prev;
-    node.prev = null;
-    node.next = null;
-    expendable.delete(node);
-    length -= 1;
-    bytes -= node.bytes;
-    if (isDurableEvent(node.event)) durable -= 1;
-  }
-
-  return {
-    push(event: BrokerEventEnvelope) {
-      const size = Buffer.byteLength(JSON.stringify(event));
-      const node: BufferedEventNode = {
-        event,
-        bytes: size,
-        expendable: isExpendableEvent(event),
-        prev: tail,
-        next: null,
-      };
-      if (tail) tail.next = node;
-      else head = node;
-      tail = node;
-      length += 1;
-      bytes += size;
-      if (isDurableEvent(event)) durable += 1;
-      if (node.expendable) expendable.add(node);
-      while (length > EVENT_BUFFER_MAX_FRAMES || bytes > EVENT_BUFFER_MAX_BYTES) {
-        const victim = expendable.keys().next().value as BufferedEventNode | undefined;
-        if (!victim) break;
-        unlink(victim);
-      }
-    },
-    acknowledge(seq: number) {
-      while (head && head.event.seq <= seq) unlink(head);
-    },
-    durableCount: () => durable,
-    replay: () => {
-      const frames: BrokerEventEnvelope[] = [];
-      for (let node = head; node; node = node.next) frames.push(node.event);
-      return frames;
-    },
-  };
-}
 
 async function startBroker({
   stateDir,
@@ -345,7 +265,7 @@ async function startBroker({
   const calls = new AsyncLocalStorage<
     Pick<BrokerCall, 'scope' | 'mcpServers' | 'scopedMcpServers' | 'mcpCeiling'>
   >();
-  const events = eventBuffer();
+  const events = eventBuffer({ spoolDir: join(stateDir, 'broker-spool') });
   let seq = 0;
   let bindingSeq = 0;
   const mutations: BrokerBindingMutation[] = [];
@@ -1166,6 +1086,7 @@ async function startBroker({
         ),
       );
       safe(() => unsubscribeDiagnostics());
+      safe(() => events.close());
       safe(() => cleanupOwnedBrokerFiles(paths, endpointIdentity, meta, options?.orphanReason));
       safe(() => quotaStore.close());
       safe(() => control.close());

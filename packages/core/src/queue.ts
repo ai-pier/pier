@@ -44,6 +44,11 @@ export interface SessionQueueCancelResult {
 
 export type SendQueuedMessageNowMode = 'dispatched' | 'steered' | 'interrupt_and_dispatch';
 
+export type SendQueuedMessageNowIntent =
+  | { mode: 'direct' }
+  | { mode: 'steer'; turnId: string }
+  | { mode: 'interrupt'; turnId: string };
+
 export interface SendQueuedMessageNowResult {
   sessionId: string;
   queuedId: string;

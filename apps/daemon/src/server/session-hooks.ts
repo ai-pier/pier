@@ -258,10 +258,15 @@ export function createSessionHooks({
       return;
     }
     if (shutdown.signal.aborted) return;
+    const identityFields = {
+      ...(event.humanSend.submissionId && { submissionId: event.humanSend.submissionId }),
+      ...(event.humanSend.principalId && { principalId: event.humanSend.principalId }),
+    };
     if (event.outcome.state === 'completed') {
       emitHumanSend({
         sessionId: event.sessionId,
         requestId: event.requestId,
+        ...identityFields,
         phase: 'delivered',
         delivery: event.humanSend.delivery,
         receipt: event.outcome.receipt,
@@ -270,6 +275,7 @@ export function createSessionHooks({
       emitHumanSend({
         sessionId: event.sessionId,
         requestId: event.requestId,
+        ...identityFields,
         phase: 'failed',
         code: event.outcome.error.code,
         deliveryUnknown:

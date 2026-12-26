@@ -231,6 +231,7 @@ export function createServerSessionQueue(
     | 'emitHumanSend'
     | 'humanSendLifecycleListeners'
     | 'readRecordedOperation'
+    | 'runtimeBroker'
     | 'isDraining'
     | 'app'
   >,
@@ -252,6 +253,9 @@ export function createServerSessionQueue(
     emitHumanSend: hooks.emitHumanSend,
     humanSendLifecycleListeners: hooks.humanSendLifecycleListeners,
     readRecordedOperation: hooks.readRecordedOperation,
+    ...(hooks.runtimeBroker?.onReconnected && {
+      onBrokerReconnected: hooks.runtimeBroker.onReconnected,
+    }),
     isDraining: hooks.isDraining,
     log: hooks.app.log,
   });

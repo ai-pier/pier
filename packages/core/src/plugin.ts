@@ -232,7 +232,12 @@ export interface PluginPostgresDatabaseContext {
   ping(): Promise<boolean>;
 }
 
-export type HumanSendLifecycleEvent = { sessionId: string; requestId: string } & (
+export type HumanSendLifecycleEvent = {
+  sessionId: string;
+  requestId: string;
+  readonly submissionId?: string;
+  readonly principalId?: string;
+} & (
   | { phase: 'dispatching'; textPreview: string; delivery?: 'start' | 'steer' | 'queue' }
   | { phase: 'delivered'; receipt: Receipt; delivery?: 'start' | 'steer' | 'queue' }
   | { phase: 'failed'; code: string; deliveryUnknown?: boolean }

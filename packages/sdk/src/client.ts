@@ -48,6 +48,7 @@ import type {
   ReplyModels,
   ReplySettings,
   ResolveSessionInput,
+  SendQueuedMessageNowIntent,
   SessionArchiveResult,
   SessionArtifact,
   SessionDailyActivityOptions,
@@ -116,7 +117,7 @@ export class PierClient extends WorkspaceClient {
   sendQueuedMessageNow(
     sessionId: string,
     queuedId: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; intent?: SendQueuedMessageNowIntent } = {},
   ) {
     return sendSessionQueuedMessageNow(this.boundRequest, sessionId, queuedId, options);
   }

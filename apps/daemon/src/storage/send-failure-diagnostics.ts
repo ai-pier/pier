@@ -1,21 +1,32 @@
+import { PierError } from '@ai-pier/core';
+
 /**
- * Sanitized machine-readable facts for bare (non-PierError) send failures.
+ * Sanitized machine-readable facts for send failures.
  *
- * R1: `normalizeSendFailure` used to flatten every bare error into a synthetic
- * `delivery_unknown/502` and discard the original name/code/stack. These facts
- * preserve the earliest observable failure (errno code, syscall-level message,
- * top stack frames) for daemon diagnostics while never carrying conversation
- * text or credentials.
+ * Strict allowlist: preserves only controlled structural metadata (operationId,
+ * source, classification, errorName, errorCode, httpStatus, errno, syscall,
+ * controlled summary, and top stack frame locations). Arbitrary non-PierError
+ * `Error.message` or thrown primitive text is never emitted, preventing
+ * accidental leakage of conversation text or credentials into diagnostics.
  */
 
 export type SendFailureClassification = 'resource_exhausted' | 'runtime_unavailable' | 'unknown';
+
+export interface SendFailureDiagnosticContext {
+  operationId?: string;
+  source?: string;
+}
 
 export interface SendFailureFacts {
   classification: SendFailureClassification;
   errorName: string;
   errorCode?: string;
+  httpStatus?: number;
   errno?: number;
-  /** Sanitized and truncated; never contains request payloads or credentials. */
+  syscall?: string;
+  operationId?: string;
+  source?: string;
+  /** Controlled non-raw summary; never contains arbitrary Error.message, conversation text, or credentials. */
   message: string;
   /** Top application frames only, each sanitized and truncated. */
   stackFrames: string[];
@@ -24,6 +35,7 @@ export interface SendFailureFacts {
 const MAX_MESSAGE_LENGTH = 240;
 const MAX_FRAME_LENGTH = 240;
 const MAX_STACK_FRAMES = 4;
+const MAX_IDENTIFIER_LENGTH = 64;
 
 /** inotify watches / process fds / kernel file table exhausted. */
 export const RESOURCE_EXHAUSTED_CODES = new Set(['ENOSPC', 'EMFILE', 'ENFILE']);
@@ -61,8 +73,16 @@ export function sanitizeFailureText(input: string): string {
   return out;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
+function sanitizeIdentifier(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value.trim().replace(/[^A-Za-z0-9._:/-]/g, '');
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, MAX_IDENTIFIER_LENGTH);
+}
+
+function sanitizeOptionalIdentifier(value: unknown): string | undefined {
+  const cleaned = sanitizeIdentifier(value, '');
+  return cleaned || undefined;
 }
 
 function extractStackFrames(stack: unknown): string[] {
@@ -77,24 +97,61 @@ function extractStackFrames(stack: unknown): string[] {
   return frames;
 }
 
-export function extractSendFailureFacts(cause: unknown): SendFailureFacts {
-  if (cause instanceof Error) {
-    const record = cause as Error & NodeJS.ErrnoException;
-    const code = typeof record.code === 'string' ? record.code : undefined;
-    const errno = typeof record.errno === 'number' ? record.errno : undefined;
+export function extractSendFailureFacts(
+  cause: unknown,
+  context?: SendFailureDiagnosticContext,
+): SendFailureFacts {
+  const operationId = sanitizeOptionalIdentifier(context?.operationId);
+  const source = sanitizeOptionalIdentifier(context?.source);
+  const ctxFields = {
+    ...(operationId ? { operationId } : {}),
+    ...(source ? { source } : {}),
+  };
+
+  if (cause instanceof PierError) {
+    const code = sanitizeOptionalIdentifier(cause.code) ?? 'pier_error';
+    const httpStatus =
+      typeof cause.status === 'number' && Number.isFinite(cause.status) ? cause.status : undefined;
+    const classification = classifySendFailureCode(code);
     return {
-      classification: classifySendFailureCode(code),
-      errorName: cause.name || 'Error',
-      ...(code ? { errorCode: code } : {}),
-      ...(errno !== undefined ? { errno } : {}),
-      message: sanitizeFailureText(cause.message || String(cause)),
+      classification,
+      errorName: 'PierError',
+      errorCode: code,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...ctxFields,
+      message: `PierError(${code}${httpStatus !== undefined ? `:${httpStatus}` : ''})`,
       stackFrames: extractStackFrames(cause.stack),
     };
   }
+
+  if (cause instanceof Error) {
+    const record = cause as Error & NodeJS.ErrnoException;
+    const errorName = sanitizeIdentifier(cause.name, 'Error');
+    const code = sanitizeOptionalIdentifier(record.code);
+    const errno =
+      typeof record.errno === 'number' && Number.isFinite(record.errno) ? record.errno : undefined;
+    const syscall = sanitizeOptionalIdentifier(record.syscall);
+    const classification = classifySendFailureCode(code);
+    const parts = [errorName];
+    if (code) parts.push(`(${code})`);
+    if (syscall) parts.push(`[${syscall}]`);
+    return {
+      classification,
+      errorName,
+      ...(code ? { errorCode: code } : {}),
+      ...(errno !== undefined ? { errno } : {}),
+      ...(syscall ? { syscall } : {}),
+      ...ctxFields,
+      message: `${parts.join(' ')}: ${classification}`,
+      stackFrames: extractStackFrames(cause.stack),
+    };
+  }
+
   return {
     classification: 'unknown',
     errorName: 'UnknownFailure',
-    message: sanitizeFailureText(String(cause)),
+    ...ctxFields,
+    message: 'UnknownFailure: unknown',
     stackFrames: [],
   };
 }
@@ -122,15 +179,18 @@ export function setSendFailureDiagnosticSink(
   return previous;
 }
 
-export function reportSendFailureDiagnostic(cause: unknown): SendFailureFacts {
-  const facts = extractSendFailureFacts(cause);
+export function reportSendFailureDiagnostic(
+  cause: unknown,
+  context?: SendFailureDiagnosticContext,
+): SendFailureFacts {
+  const facts = extractSendFailureFacts(cause, context);
   try {
     diagnosticSink(facts);
   } catch (sinkError) {
     try {
-      process.stderr.write(
-        `pier.send.failure diagnostic sink failed: ${sanitizeFailureText(String(sinkError))}\n`,
-      );
+      const sinkErrorName =
+        sinkError instanceof Error ? sanitizeIdentifier(sinkError.name, 'Error') : 'UnknownError';
+      process.stderr.write(`pier.send.failure diagnostic sink failed: ${sinkErrorName}\n`);
     } catch {
       // stderr unavailable; nothing safe left to do.
     }

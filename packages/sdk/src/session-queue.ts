@@ -1,4 +1,5 @@
 import type {
+  SendQueuedMessageNowIntent,
   SendQueuedMessageNowResult,
   SessionQueueCancelResult,
   SessionQueueListResult,
@@ -33,14 +34,22 @@ export function sendSessionQueuedMessageNow(
   request: RequestFn,
   sessionId: string,
   queuedId: string,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; intent?: SendQueuedMessageNowIntent } = {},
 ): Promise<SendQueuedMessageNowResult> {
+  const hasIntent = options.intent !== undefined;
   return request<SendQueuedMessageNowResult>(
     '/api/sessions/' +
       encodeURIComponent(sessionId) +
       '/queue/' +
       encodeURIComponent(queuedId) +
       '/send-now',
-    { signal: options.signal, method: 'POST' },
+    {
+      signal: options.signal,
+      method: 'POST',
+      ...(hasIntent && {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ intent: options.intent }),
+      }),
+    },
   );
 }

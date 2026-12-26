@@ -266,6 +266,8 @@ export function registerMessageRoutes(
             ...(principal?.role === 'user' && { ownerId: principal.id }),
             payload: {
               text: envelopeText,
+              submissionId: requestId,
+              ...(principal?.id && { principalId: principal.id }),
               ...(images?.length && { images }),
               ...(settings && { settings }),
               ...(mentions?.length && { mentionCount: mentions.length }),
@@ -283,7 +285,12 @@ export function registerMessageRoutes(
         if (isHumanSend) {
           for (const listener of [...humanSendListeners]) listener(targetSessionId);
           if (humanSendLifecycleListeners.size) {
-            const target = { sessionId: targetSessionId, requestId };
+            const target = {
+              sessionId: targetSessionId,
+              requestId,
+              submissionId: requestId,
+              ...(principal?.id && { principalId: principal.id }),
+            };
             emitHumanSend({
               ...target,
               phase: 'dispatching',
@@ -421,7 +428,12 @@ export function registerMessageRoutes(
         }
       };
       const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
-        const target = { sessionId: targetSessionId, requestId };
+        const target = {
+          sessionId: targetSessionId,
+          requestId,
+          submissionId: requestId,
+          ...(principal?.id && { principalId: principal.id }),
+        };
         const mode = activeDelivery?.mode ?? 'start';
         let started = false;
         const begin = () => {
@@ -476,7 +488,10 @@ export function registerMessageRoutes(
                 ...(remoteSettings && { settings: remoteSettings }),
               },
               effectiveSettings?.permissionMode,
-              sendNowIfBusy === true && !delivery ? { identityDelivery: null } : undefined,
+              {
+                identityText: envelopeText,
+                ...(sendNowIfBusy === true && !delivery ? { identityDelivery: null } : {}),
+              },
             );
             appliedPermission = result.appliedPermission;
             return result.receipt;
@@ -527,7 +542,11 @@ export function registerMessageRoutes(
               begin();
               if (isHumanSend && humanSendLifecycleListeners.size) {
                 await journal.savePendingOperationSecurity(requestId, {
-                  humanSend: { delivery: activeDelivery?.mode ?? 'start' },
+                  humanSend: {
+                    delivery: activeDelivery?.mode ?? 'start',
+                    submissionId: requestId,
+                    ...(principal?.id && { principalId: principal.id }),
+                  },
                 });
               }
               req.log.info(
@@ -543,6 +562,7 @@ export function registerMessageRoutes(
             {
               cwd,
               kind: 'message',
+              identityText: envelopeText,
               images: fingerprints,
               settings: effectiveSettings,
               identitySettings: settings ?? null,

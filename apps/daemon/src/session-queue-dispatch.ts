@@ -20,6 +20,8 @@ import { sessionStream } from './stream-callback.ts';
 import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import {
+  effectiveQueuePrincipalId,
+  effectiveQueueSubmissionId,
   toQueuedMessage,
   type SessionQueueStore,
   type StoredQueuedMessageRow,
@@ -156,6 +158,12 @@ export async function dispatchQueuedRow(
   const { store } = deps;
   const { sessionId, payload } = row;
   const requestId = options?.requestIdOverride ?? row.requestId;
+  const submissionId = effectiveQueueSubmissionId(row);
+  const principalId = effectiveQueuePrincipalId(row);
+  const identityFields = {
+    submissionId,
+    ...(principalId && { principalId }),
+  };
   const delivery = options?.delivery;
   const isRemote = deps.service instanceof FederatedService && Boolean(parseRemote(sessionId));
 
@@ -167,6 +175,7 @@ export async function dispatchQueuedRow(
     deps.emitHumanSend({
       sessionId,
       requestId,
+      ...identityFields,
       phase: 'dispatching',
       delivery: delivery?.mode ?? 'queue',
       textPreview: payload.text.slice(0, 240),
@@ -236,6 +245,7 @@ export async function dispatchQueuedRow(
           ...(remoteSettings && { settings: remoteSettings }),
         },
         delivery ? undefined : effectiveSettings?.permissionMode,
+        { identityText: payload.text },
       );
       receipt = remoteResult.receipt;
       if (remoteResult.appliedPermission) {
@@ -267,7 +277,10 @@ export async function dispatchQueuedRow(
           beginHumanLifecycle();
           if (payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
             await deps.journal.savePendingOperationSecurity(requestId, {
-              humanSend: { delivery: delivery?.mode ?? 'queue' },
+              humanSend: {
+                delivery: delivery?.mode ?? 'queue',
+                ...identityFields,
+              },
             });
           }
           return deliver(sessionStream(deps.events, { id: sessionId, cwd, agent }, requestId));
@@ -275,6 +288,7 @@ export async function dispatchQueuedRow(
         {
           cwd,
           kind: 'message',
+          identityText: payload.text,
           images: preparedImages?.fingerprints,
           settings: effectiveSettings,
           identitySettings: payload.settings ?? null,
@@ -286,11 +300,12 @@ export async function dispatchQueuedRow(
       );
     }
 
-    await store.markDelivered(row.id);
+    await store.markDelivered(row.id, receipt);
     if (startedHumanLifecycle) {
       deps.emitHumanSend({
         sessionId,
         requestId,
+        ...identityFields,
         phase: 'delivered',
         delivery: delivery?.mode ?? (receipt.queued || receipt.queuedId ? 'queue' : 'start'),
         receipt,
@@ -347,6 +362,7 @@ export async function dispatchQueuedRow(
       deps.emitHumanSend({
         sessionId,
         requestId,
+        ...identityFields,
         phase: 'failed',
         code,
         deliveryUnknown: code === 'delivery_unknown',

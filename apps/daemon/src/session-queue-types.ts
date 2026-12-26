@@ -6,10 +6,11 @@ import {
   type PeerMessageReplyMode,
   type QueuedMessage,
   type QueuedMessageSender,
+  type Receipt,
   type ReplyImage,
   type ReplySettings,
 } from '@ai-pier/core';
-import { messageIdentity } from './storage/message-identity.ts';
+import { messageIdentity, normalizeIdentitySettings } from './storage/message-identity.ts';
 
 export const sessionQueueStatuses = [
   'queued',
@@ -25,8 +26,18 @@ export interface StoredQueuedMessagePayload {
   images?: ReplyImage[];
   /** Explicit client-supplied settings (never transient daemon-inherited modes). */
   settings?: ReplySettings;
-  /** Authoritative operation ID currently dispatching (e.g. steer attempt), persisted for restart recovery & reconciliation. */
+  /** Stable user submission ID (original client `requestId`, preserved across `sendNow` attempts). */
+  submissionId?: string;
+  /** Authoritative operation ID actually executed (e.g. `sendNow` steer attempt), persisted for recovery & replay. */
+  attemptOperationId?: string;
+  /** Monotonic dispatch attempt counter incremented on each claim. */
+  attemptVersion?: number;
+  /** Legacy alias for `attemptOperationId`, kept in sync for backward compatibility. */
   activeRequestId?: string;
+  /** Final authoritative receipt persisted upon delivery (preserves real `turnId`/`sessionId`/`nativeId`). */
+  receipt?: Receipt;
+  /** Authenticated sender principal ID (for trusted lifecycle attribution). */
+  principalId?: string;
   mentionCount?: number;
   actor?: 'agent';
   fromSessionId?: string;
@@ -89,6 +100,9 @@ export interface SessionQueueStore {
   activeCounts?(): Promise<Map<string, number>>;
   listQueuedSessionIds(): Promise<string[]>;
   listDispatching(): Promise<StoredQueuedMessageRow[]>;
+  listDispatchingSessions(): Promise<string[]>;
+  listDispatchingForDevice(deviceId: string): Promise<StoredQueuedMessageRow[]>;
+  listDispatchingForSession(sessionId: string): Promise<StoredQueuedMessageRow[]>;
   hasActive(sessionId: string): Promise<boolean>;
   findByRequestId(requestId: string): Promise<StoredQueuedMessageRow | undefined>;
   findById(sessionId: string, id: string): Promise<StoredQueuedMessageRow | undefined>;
@@ -101,7 +115,7 @@ export interface SessionQueueStore {
   setActiveRequestId(id: string, activeRequestId?: string): Promise<boolean>;
   prioritize(sessionId: string, id: string): Promise<PrioritizeQueuedMessageOutcome>;
   requeue(id: string): Promise<boolean>;
-  markDelivered(id: string): Promise<boolean>;
+  markDelivered(id: string, receipt?: Receipt): Promise<boolean>;
   markFailed(id: string, errorCode: string, errorMessage: string): Promise<boolean>;
   cancel(sessionId: string, id: string): Promise<CancelQueuedMessageOutcome>;
   pruneHistory(maxAgeMs: number): Promise<number>;
@@ -139,15 +153,7 @@ export function computeQueueRequestDigest(input: {
         'queue',
         messageIdentity(input.text),
         input.imageFingerprints ?? null,
-        input.settings
-          ? {
-              model: input.settings.model ?? null,
-              effort: input.settings.effort ?? null,
-              permissionMode: input.settings.permissionMode ?? null,
-              provider: input.settings.provider ?? null,
-              disallowedTools: input.settings.disallowedTools ?? null,
-            }
-          : null,
+        normalizeIdentitySettings(input.settings),
         input.fromSessionId ?? null,
         input.replyMode ?? null,
         input.actor ?? null,
@@ -193,12 +199,25 @@ export function serializeQueuePayload(payload: StoredQueuedMessagePayload): {
 
 export function parseQueuePayload(raw: string): StoredQueuedMessagePayload {
   const parsed = JSON.parse(raw) as Partial<StoredQueuedMessagePayload>;
+  const attemptOpId =
+    typeof parsed.attemptOperationId === 'string' && parsed.attemptOperationId.length > 0
+      ? parsed.attemptOperationId
+      : typeof parsed.activeRequestId === 'string' && parsed.activeRequestId.length > 0
+        ? parsed.activeRequestId
+        : undefined;
   return {
     text: typeof parsed.text === 'string' ? parsed.text : '',
     ...(Array.isArray(parsed.images) && parsed.images.length > 0 && { images: parsed.images }),
     ...(parsed.settings && { settings: parsed.settings }),
-    ...(typeof parsed.activeRequestId === 'string' &&
-      parsed.activeRequestId.length > 0 && { activeRequestId: parsed.activeRequestId }),
+    ...(typeof parsed.submissionId === 'string' &&
+      parsed.submissionId.length > 0 && { submissionId: parsed.submissionId }),
+    ...(attemptOpId && { attemptOperationId: attemptOpId, activeRequestId: attemptOpId }),
+    ...(typeof parsed.attemptVersion === 'number' &&
+      Number.isInteger(parsed.attemptVersion) &&
+      parsed.attemptVersion > 0 && { attemptVersion: parsed.attemptVersion }),
+    ...(parsed.receipt && typeof parsed.receipt === 'object' && { receipt: parsed.receipt }),
+    ...(typeof parsed.principalId === 'string' &&
+      parsed.principalId.length > 0 && { principalId: parsed.principalId }),
     ...(typeof parsed.mentionCount === 'number' &&
       parsed.mentionCount > 0 && { mentionCount: parsed.mentionCount }),
     ...(parsed.actor === 'agent' && { actor: 'agent' }),
@@ -259,19 +278,40 @@ export function hasExplicitQueueReplySettings(settings?: ReplySettings): boolean
 }
 
 export function effectiveQueueOperationId(row: StoredQueuedMessageRow): string {
-  return row.payload.activeRequestId ?? row.requestId;
+  return row.payload.attemptOperationId ?? row.payload.activeRequestId ?? row.requestId;
+}
+
+export function effectiveQueueSubmissionId(row: StoredQueuedMessageRow): string {
+  return row.payload.submissionId ?? row.requestId;
+}
+
+export function effectiveQueuePrincipalId(row: StoredQueuedMessageRow): string | undefined {
+  return row.payload.principalId ?? row.ownerId;
 }
 
 export function withPayloadActiveRequestId(
   rawPayloadJson: string,
   activeRequestId?: string,
+  options?: { incrementAttemptVersion?: boolean },
 ): string {
   const payload = parseQueuePayload(rawPayloadJson);
   if (activeRequestId) {
     payload.activeRequestId = activeRequestId;
+    payload.attemptOperationId = activeRequestId;
   } else {
     delete payload.activeRequestId;
+    delete payload.attemptOperationId;
   }
+  if (options?.incrementAttemptVersion) {
+    payload.attemptVersion = (payload.attemptVersion ?? 0) + 1;
+  }
+  return JSON.stringify(payload);
+}
+
+export function withPayloadReceipt(rawPayloadJson: string, receipt?: Receipt): string {
+  if (!receipt) return rawPayloadJson;
+  const payload = parseQueuePayload(rawPayloadJson);
+  payload.receipt = receipt;
   return JSON.stringify(payload);
 }
 
