@@ -7,18 +7,21 @@ import type {
   WorldSnapshot,
 } from './model.ts';
 
-export interface WorldRequester {
-  requestJson?<T>(path: string, init?: RequestInit): Promise<T>;
-  request?<T>(path: string, init?: RequestInit): Promise<T>;
-}
+export type WorldRequester =
+  | { requestJson<T>(path: string, init?: RequestInit): Promise<T> }
+  | { request<T>(path: string, init?: RequestInit): Promise<T> };
 
 async function sendRequest<T>(
   requester: WorldRequester,
   path: string,
   init?: RequestInit,
 ): Promise<T> {
-  if (requester.requestJson) return requester.requestJson<T>(path, init);
-  if (requester.request) return requester.request<T>(path, init);
+  if ('requestJson' in requester && typeof requester.requestJson === 'function') {
+    return requester.requestJson<T>(path, init);
+  }
+  if ('request' in requester && typeof requester.request === 'function') {
+    return requester.request<T>(path, init);
+  }
   throw new Error('WorldClient requires a requester with request() or requestJson()');
 }
 

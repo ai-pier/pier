@@ -7,6 +7,7 @@ import type {
   PierSidePaneClient,
   PierSidePaneVisibilityContext,
   PierWebPluginHost,
+  PierWebSdkClient,
   PierWebState,
 } from '@ai-pier/core/plugin';
 import type { PierClient, SharedEventStream } from './index.ts';
@@ -27,8 +28,8 @@ export interface PierWebPluginClient extends Pick<
   'baseUrl' | 'plugins' | 'requestJson' | 'readArtifact'
 > {
   withBaseUrl(baseUrl: string): PierWebPluginClient;
-  /** Optional factory creating a full authenticated PierClient reusing the host transport. */
-  createSdkClient?(): PierClient;
+  /** Optional factory creating a full authenticated SDK client reusing the host transport. */
+  createSdkClient?(): PierWebSdkClient;
 }
 export type PierWebPluginActions = Partial<
   Pick<

@@ -492,17 +492,8 @@ try {
   }
   const officialPluginDirs = [
     pluginPkg,
-    simplePluginDirs.terminal,
-    simplePluginDirs.preview,
     usagePkg,
-    simplePluginDirs.files,
-    simplePluginDirs.git,
-    simplePluginDirs.screen,
-    simplePluginDirs.cron,
-    simplePluginDirs.notify,
-    simplePluginDirs.sync,
-    simplePluginDirs.succession,
-    simplePluginDirs.world,
+    ...OFFICIAL_SIMPLE_PLUGINS.map((plugin) => simplePluginDirs[plugin.id]),
   ];
   const packageDirs = localOnly
     ? [...officialPluginDirs, cli]

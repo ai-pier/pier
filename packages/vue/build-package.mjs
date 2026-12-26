@@ -57,6 +57,24 @@ await mkdir(dist, { recursive: true });
 const staging = await mkdtemp(join(dist, 'build-'));
 const target = join(dist, 'package');
 
+/**
+ * When dts-bundle-generator inlines `@types/react`, it lifts ambient fallback
+ * stubs from `@types/react/global.d.ts` (e.g. `interface Blob {}`, `interface
+ * HTMLElement {}`) into module scope, shadowing TypeScript's real DOM globals.
+ * Strip only empty stubs whose names already exist in `typescript/lib/lib.dom.d.ts`.
+ */
+async function stripShadowedDomStubs(dts) {
+  const rootRequire = createRequire(join(root, '../../package.json'));
+  const domLib = await readFile(rootRequire.resolve('typescript/lib/lib.dom.d.ts'), 'utf8');
+  const domInterfaces = new Set(
+    Array.from(domLib.matchAll(/^interface ([A-Za-z0-9_]+)\b/gm), (m) => m[1]),
+  );
+  return dts.replace(
+    /^interface ([A-Za-z0-9_]+)(?: extends [A-Za-z0-9_]+)? \{\r?\n\}\r?\n/gm,
+    (match, name) => (domInterfaces.has(name) ? '' : match),
+  );
+}
+
 async function includeNotices(inputs) {
   const roots = new Set();
   const require = createRequire(new URL('../react/package.json', import.meta.url));
@@ -197,9 +215,10 @@ try {
       join(root, '../sdk/tsconfig.package.json'),
     ),
   ]);
+  const cleanedDeclaration = await stripShadowedDomStubs(declaration);
   await Promise.all([
     writeFile(join(staging, 'hud-composables.d.ts'), composablesDeclaration),
-    writeFile(join(staging, 'index.d.ts'), declaration),
+    writeFile(join(staging, 'index.d.ts'), cleanedDeclaration),
     writeFile(join(staging, 'vite.d.mts'), viteDeclaration),
     buildHtmlRuntime(staging),
     copyFile(join(root, 'copy-html-runtime.mjs'), join(staging, 'build-html-runtime.mjs')),
