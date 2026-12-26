@@ -195,6 +195,8 @@ export function PluginProvider({
       builtinPlugins,
       actions: {
         ...actions,
+        openPlugins: () => actions.openWorkspaceView('plugins'),
+        openView: (target) => actions.openWorkspaceView(target === 'sessions' ? 'console' : target),
         getState,
         appendComposerContext: (payload) => appendComposerDraft(payload.sessionId!, payload),
       },

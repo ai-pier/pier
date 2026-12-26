@@ -1,5 +1,26 @@
 export type SessionTopologyRole = 'lead' | 'managed_child' | 'member';
 
+export const sessionTopologyDelegationStatuses = [
+  'active',
+  'reviewing',
+  'waiting_approval',
+  'needs_human',
+  'completed',
+  'paused',
+] as const;
+export type SessionTopologyDelegationStatus = (typeof sessionTopologyDelegationStatuses)[number];
+
+const SESSION_TOPOLOGY_DELEGATION_STATUS_SET = new Set<string>(sessionTopologyDelegationStatuses);
+
+export const SESSION_TOPOLOGY_GOAL_SUMMARY_MAX_LENGTH = 120;
+export const SESSION_TOPOLOGY_GROUP_SUMMARY_MAX_LENGTH = 160;
+
+export function isSessionTopologyDelegationStatus(
+  raw: unknown,
+): raw is SessionTopologyDelegationStatus {
+  return typeof raw === 'string' && SESSION_TOPOLOGY_DELEGATION_STATUS_SET.has(raw);
+}
+
 export interface SessionTopologyInfo {
   groupId?: string;
   groupTitle?: string;
@@ -10,6 +31,22 @@ export interface SessionTopologyInfo {
   accentColor?: string;
   /** Optional short plain-text badge label (max 32 chars). */
   badge?: string;
+  /** Optional visible parent/supervising session ID for nested or delegated sessions. */
+  parentSessionId?: string;
+  /** Optional normalized delegation lifecycle status. */
+  delegationStatus?: SessionTopologyDelegationStatus;
+  /** Optional sanitized plain-text goal summary (max 120 chars). */
+  goalSummary?: string;
+  /** Optional sanitized plain-text group summary (max 160 chars). */
+  groupSummary?: string;
+}
+
+/** Server-side read-only session topology projection with provider availability metadata. */
+export interface SessionTopologyOverview {
+  readonly available: boolean;
+  readonly hasProvider: boolean;
+  readonly providerCount: number;
+  readonly items: ReadonlyMap<string, SessionTopologyInfo>;
 }
 
 export type SessionTopologyEmptyReason = 'no_provider' | 'empty';

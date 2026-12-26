@@ -1,9 +1,12 @@
 import type {
   Agent,
   Approval,
+  CapabilityOverviewResponse,
+  ChannelOverviewResponse,
   Decision,
   Detail,
   DetailReadOptions,
+  ExtensionSummaryResponse,
   HistoryPage,
   HistoryRequest,
   LiveConversation,
@@ -19,6 +22,7 @@ import type {
   ReplyModels,
   ReplySettings,
   RuntimeSource,
+  ScheduleOverviewResponse,
   SessionArtifact,
   SessionDailyActivityOptions,
   SessionDailyActivityResponse,
@@ -28,6 +32,7 @@ import type {
   ToolBody,
   ToolBodyRef,
   TurnDelivery,
+  UsageOverviewResponse,
 } from './index.ts';
 
 export interface PierWebSdkMarkSessionsReadOptions {
@@ -109,6 +114,11 @@ export interface PierWebSdkClient {
     sessionIds?: readonly string[];
     signal?: AbortSignal;
   }): Promise<SessionTopologyResponse>;
+  readCapabilityOverview(options?: { signal?: AbortSignal }): Promise<CapabilityOverviewResponse>;
+  readScheduleOverview(options?: { signal?: AbortSignal }): Promise<ScheduleOverviewResponse>;
+  readChannelOverview(options?: { signal?: AbortSignal }): Promise<ChannelOverviewResponse>;
+  readUsageOverview(options?: { signal?: AbortSignal }): Promise<UsageOverviewResponse>;
+  readExtensionSummaries(options?: { signal?: AbortSignal }): Promise<ExtensionSummaryResponse>;
   readSessionDailyActivity(
     options?: SessionDailyActivityOptions,
   ): Promise<SessionDailyActivityResponse>;

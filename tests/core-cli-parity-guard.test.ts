@@ -466,6 +466,16 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
     'Browser/SDK monotonic per-principal session read cursor marker for interactive Web HUDs',
   'GET /api/sessions/topology':
     'Browser/SDK read-only session topology projection with capability metadata for Web plugins',
+  'GET /api/capabilities/overview':
+    'Browser/SDK unified read-only capability availability and enabled extension metadata overview',
+  'GET /api/capabilities/schedules':
+    'Browser/SDK read-only schedule overview projection with capability availability metadata for Web plugins',
+  'GET /api/capabilities/channels':
+    'Browser/SDK read-only external channel overview projection with capability availability metadata for Web plugins',
+  'GET /api/capabilities/usage':
+    'Browser/SDK read-only usage overview projection with capability availability metadata for Web plugins',
+  'GET /api/capabilities/summaries':
+    'Browser/SDK read-only generic extension summary cards projection with capability availability metadata',
   'GET /api/sessions/activity-daily':
     'Browser/SDK read-only daily completed-turn activity summary for Web dashboards and plugins',
 };

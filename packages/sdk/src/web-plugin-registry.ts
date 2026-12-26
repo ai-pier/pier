@@ -56,6 +56,8 @@ type Bridge = Pick<
   | 'appendComposerContext'
   | 'openSidePaneTab'
   | 'openWorkspaceView'
+  | 'openPlugins'
+  | 'openView'
   | 'invalidate'
 > &
   Required<Pick<PierWebPluginHost, 'configureWithCoordinator'>>;
@@ -306,6 +308,14 @@ export function createPluginRegistry(
           (entry) => entry.key === viewId || (entry.pluginId === id && entry.view.id === viewId),
         );
         bridge.openWorkspaceView(direct?.key ?? viewId);
+      },
+      openPlugins() {
+        scope.assertActive();
+        bridge.openPlugins?.();
+      },
+      openView(view) {
+        scope.assertActive();
+        bridge.openView?.(view);
       },
       registerCommand(command) {
         scope.assertActive();

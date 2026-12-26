@@ -70,8 +70,10 @@ export type * from './plugin-provider.ts';
 export type * from './plugin-routing.ts';
 export type * from './plugin-streams.ts';
 import type { SessionTopologyInfo } from './topology.ts';
+import type { PierPluginCapabilityHost } from './capabilities.ts';
 export type * from './succession.ts';
 export type * from './topology.ts';
+export * from './capabilities.ts';
 export { pluginScopes } from './plugin-device.ts';
 export type * from './plugin-web.ts';
 export * from './plugin-cli-error.ts';
@@ -305,7 +307,7 @@ export interface DefaultPermissionModeContext {
 export type DefaultPermissionModeResolver = (
   context: DefaultPermissionModeContext,
 ) => string | undefined | Promise<string | undefined>;
-export interface PierPluginServerHost {
+export interface PierPluginServerHost extends PierPluginCapabilityHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
   /** Current workspace identity and role (`hub` or paired `node`). */

@@ -5,11 +5,12 @@ import { registerQuotaAttributionRoutes } from './server/quota-attribution.ts';
 import { registerQuotaOverviewRoutes } from './server/quota-overview.ts';
 import { registerReadCursorRoutes } from './server/read-cursors.ts';
 import { registerSessionTopologyRoutes } from './server/session-topology.ts';
+import { registerCapabilitiesRoutes } from './server/capabilities-routes.ts';
 import { registerSessionActivityDailyRoutes } from './server/session-activity-daily.ts';
 import { registerPluginStateRoutes } from './server/plugin-state.ts';
 import { createSessionSummaryProjector } from './server/session-summary-projector.ts';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
@@ -36,7 +37,6 @@ import { ProviderStore } from './provider-store.ts';
 import websocket from '@fastify/websocket';
 import { maxDeviceFrame } from './device-wire.ts';
 import { NodePluginRuntime } from './node-plugin-runtime.ts';
-import { channel } from 'node:diagnostics_channel';
 import { bindHubEventListener } from './hub-event-dispatcher.ts';
 import { resolveSessionOwner } from './hub-policy.ts';
 import { normalizeAllowedOrigins, prepareServiceTokens } from './hub-policy.ts';
@@ -82,19 +82,7 @@ import { SqliteRoutingPreferenceStore } from './routing/preference-store.ts';
 import { PostgresRoutingPreferenceStore } from './routing/preference-store-postgres.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
-function readDefaultServerVersion(): string {
-  for (const rel of ['../../../package.json', '../../../../package.json', '../package.json']) {
-    try {
-      const pkg = JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8')) as {
-        version?: unknown;
-      };
-      if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
-    } catch {
-      /* try next candidate */
-    }
-  }
-  return '0.0.0-dev';
-}
+import { readDefaultServerVersion, subscribeNativeDiagnostics } from './server/runtime-helpers.ts';
 
 function createRuntime({
   quota: quotaInput,
@@ -139,7 +127,7 @@ function createRuntime({
   const journal = asJournalStorage(journalInput);
   const workspacePermissionSettings = resolveWorkspacePermissionSettings(journal, storage?.driver);
   const normalizedPublicBasePath = normalizePublicBasePath(publicBasePath);
-  const serverVersion = version?.trim() || readDefaultServerVersion();
+  const serverVersion = version?.trim() || readDefaultServerVersion(import.meta.url);
   const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
   const serviceTokens = prepareServiceTokens(policy?.serviceTokens);
   const providerStore = providers ?? new ProviderStore(journal.directory, process.env);
@@ -202,29 +190,7 @@ function createRuntime({
       'pier.runtime.load_failed',
     );
   }
-  const nativeDiagnostics = [
-    'ai-pier.device.sync',
-    'ai-pier.codex.transport',
-    'ai-pier.codex.observation',
-    'ai-pier.claude.native',
-    'ai-pier.claude.stream',
-  ].map((name) => {
-    const source = channel(name);
-    const listener = (event: unknown) =>
-      app.log.warn({ source: name, event }, 'pier.native.diagnostic');
-    source.subscribe(listener);
-    return () => source.unsubscribe(listener);
-  });
-  for (const [ch, level, msg] of [
-    ['ai-pier.claude.history', 'debug', 'pier.claude.history'],
-    ['ai-pier.operation', 'warn', 'pier.operation.unconfirmed'],
-    ['ai-pier.device.link', 'warn', 'pier.device.handshake_failed'],
-  ] as const) {
-    const src = channel(ch);
-    const fn = (event: unknown) => app.log[level]({ event }, msg);
-    src.subscribe(fn);
-    nativeDiagnostics.push(() => src.unsubscribe(fn));
-  }
+  const nativeDiagnostics = subscribeNativeDiagnostics(app.log);
   const ownsEvents = !eventsInput && !storage?.events;
   const events = asEventStorage(
     eventsInput ?? storage?.events ?? new EventStore(journal.directory),
@@ -590,6 +556,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerCatalogRoutes(api, context);
       registerReadCursorRoutes(api, context);
       registerSessionTopologyRoutes(api, context);
+      registerCapabilitiesRoutes(api, context);
       registerSessionActivityDailyRoutes(api, context);
       registerPluginStateRoutes(api, context);
       registerSessionResolveRoutes(api, context);

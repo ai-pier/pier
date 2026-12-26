@@ -85,8 +85,8 @@ export function registerSessionTopologyRoutes(
       }
 
       const principal = principals.get(req);
-      const [topologyMap, rawCatalog] = await Promise.all([
-        pluginBindings.readSessionTopology(),
+      const [overview, rawCatalog] = await Promise.all([
+        pluginBindings.readSessionTopologyOverview(),
         directory.read(),
       ]);
       const visibleCatalog = principal
@@ -96,18 +96,22 @@ export function registerSessionTopologyRoutes(
 
       const items = createSafeTopologyMap();
       let count = 0;
-      for (const [sessionId, info] of topologyMap.entries()) {
+      for (const [sessionId, info] of overview.items.entries()) {
         if (!sessionId || isForbiddenReadCursorKey(sessionId)) continue;
         if (!visibleSessionIds.has(sessionId)) continue;
         if (requestedIds && !requestedIds.has(sessionId)) continue;
-        items[sessionId] = sanitizeSessionTopologyInfo(info);
+        const sanitized = sanitizeSessionTopologyInfo(info);
+        if (sanitized.parentSessionId && !visibleSessionIds.has(sanitized.parentSessionId)) {
+          delete sanitized.parentSessionId;
+        }
+        items[sessionId] = sanitized;
         count += 1;
       }
 
       return {
-        available: true,
-        hasProvider: true,
-        providerCount,
+        available: overview.available,
+        hasProvider: overview.hasProvider,
+        providerCount: overview.providerCount,
         ...(count === 0 && { reason: 'empty' as const }),
         items,
       };

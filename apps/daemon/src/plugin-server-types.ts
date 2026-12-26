@@ -1,0 +1,292 @@
+import type { FastifyRequest } from 'fastify';
+import type {
+  AttentionItem,
+  CapabilityAvailabilitySnapshot,
+  CapabilityOverviewResponse,
+  ChannelOverviewResponse,
+  ExtensionSummaryResponse,
+  QuotaOverviewItem,
+  ScheduleOverviewResponse,
+  SessionList,
+  SessionTopologyInfo,
+  SessionTopologyOverview,
+  UsageOverviewResponse,
+} from '@ai-pier/core';
+import type {
+  CallDevicePluginOptions,
+  ConsumedPluginStreamTicket,
+  DefaultPermissionModeResolver,
+  ExecuteSessionSuccessionInput,
+  ExecuteSessionSuccessionResult,
+  IssuedPluginStreamTicket,
+  ListDevicesOptions,
+  OpenDeviceStreamOptions,
+  PierDeviceStream,
+  PierPluginDeviceInfo,
+  PierPluginServerHost,
+  PierPluginWebSocketHandler,
+  PluginAttentionContext,
+  PluginAttentionProvider,
+  PluginCapabilityReadOptions,
+  PluginChannelOverviewProvider,
+  PluginEventInput,
+  PluginExtensionSummaryProvider,
+  PluginPrincipal,
+  PluginProviderExtensionContribution,
+  PluginQuotaOverviewProvider,
+  PluginResourceAction,
+  PluginResourceDescriptor,
+  PluginRouteDispatchCheckInput,
+  PluginRouteOptions,
+  PluginRouteResolveInput,
+  PluginRoutingScopeAuthorizer,
+  PluginScheduleOverviewProvider,
+  PluginSessionAction,
+  PluginSessionTopologyProvider,
+  PluginStreamTicketOptions,
+  PluginUsageOverviewProvider,
+  PluginWebSocketHandle,
+  PluginWebSocketOptions,
+  PluginWorkspaceRole,
+  SessionCreationHook,
+  SessionHealthProvider,
+  SessionHealthSnapshot,
+  SessionSuccessionAdapter,
+  SessionSuccessionCandidate,
+  SessionSuccessionVerificationReceipt,
+  SessionSuccessionVerifier,
+  SessionSuccessionVerifyInput,
+  SessionTargetResolution,
+  SessionTargetResolver,
+  TrustedCallerSession,
+} from '@ai-pier/core/plugin';
+
+export interface PluginServerOptions {
+  publicBasePath?: string;
+  trustForwardedPrefix?: boolean;
+}
+
+export type PluginServerHost = Omit<
+  PierPluginServerHost,
+  | 'onAgentToolCall'
+  | 'registerAgentTool'
+  | 'createSession'
+  | 'registerRoutes'
+  | 'registerWebSocket'
+  | 'issueStreamTicket'
+  | 'consumeStreamTicket'
+  | 'listDevices'
+  | 'getWorkspaceRole'
+  | 'callDevicePlugin'
+  | 'openDeviceStream'
+  | 'getRequestPrincipal'
+  | 'authorizeResource'
+  | 'authorizeSession'
+  | 'listSessionsForRequest'
+  | 'registerAttentionProvider'
+  | 'listAttention'
+  | 'registerSessionTopologyProvider'
+  | 'readSessionTopology'
+  | 'readSessionTopologyOverview'
+  | 'readCapabilityAvailability'
+  | 'readCapabilityOverview'
+  | 'registerScheduleOverviewProvider'
+  | 'readScheduleOverview'
+  | 'registerChannelOverviewProvider'
+  | 'readChannelOverview'
+  | 'registerUsageOverviewProvider'
+  | 'readUsageOverview'
+  | 'registerExtensionSummaryProvider'
+  | 'readExtensionSummaries'
+  | 'registerSessionTargetResolver'
+  | 'resolveSessionTarget'
+  | 'registerSessionHealthProvider'
+  | 'readSessionHealth'
+  | 'registerSessionSuccessionAdapter'
+  | 'listSuccessionCandidates'
+  | 'executeSessionSuccession'
+  | 'registerSessionSuccessionVerifier'
+  | 'verifySessionSuccession'
+  | 'registerQuotaOverviewProvider'
+  | 'readQuotaOverview'
+  | 'registerProviderExtension'
+  | 'notifyProvidersChanged'
+  | 'readSessionReadCursors'
+  | 'markSessionsRead'
+  | 'registerRoutingScopeAuthorizer'
+  | 'resolveRoute'
+  | 'assertDispatchRouteAllowed'
+  | 'emitPluginEvent'
+  | 'options'
+> &
+  Required<Pick<PierPluginServerHost, 'onPluginEvent'>>;
+
+export interface PluginHostBindings {
+  registerSessionCreationHook(pluginId: string, hook: SessionCreationHook): void;
+  registerDefaultPermissionModeResolver(
+    pluginId: string,
+    resolver: DefaultPermissionModeResolver,
+  ): void;
+  registerQuotaOverviewProvider(pluginId: string, provider: PluginQuotaOverviewProvider): void;
+  registerProviderExtension?(
+    pluginId: string,
+    contribution: PluginProviderExtensionContribution,
+  ): () => void;
+  notifyProvidersChanged?(pluginId: string, providerId?: string): void;
+  readQuotaOverview(options?: {
+    request?: unknown;
+    deviceId?: string;
+  }): Promise<readonly QuotaOverviewItem[]>;
+  readSessionReadCursors(options?: {
+    principalId?: string;
+    sessionIds?: readonly string[];
+  }): Promise<Record<string, string>>;
+  markSessionsRead(
+    sessionIds: readonly string[],
+    options?: { principalId?: string; readAt?: string },
+  ): Promise<Record<string, string>>;
+  registerRoutingScopeAuthorizer(pluginId: string, authorizer: PluginRoutingScopeAuthorizer): void;
+  resolveRoute(
+    request: unknown,
+    input: PluginRouteResolveInput,
+  ): Promise<import('@ai-pier/core/routing').RoutingDecision>;
+  assertDispatchRouteAllowed(request: unknown, input: PluginRouteDispatchCheckInput): Promise<void>;
+  createSession(
+    pluginId: string,
+    input: Parameters<PierPluginServerHost['createSession']>[0],
+  ): ReturnType<PierPluginServerHost['createSession']>;
+  getTrustedCallerSession(request: unknown): TrustedCallerSession | undefined;
+  readCreatedSessionId(pluginId: string, requestId: string): string | undefined;
+  registerRoutes(
+    pluginId: string,
+    register: (api: unknown) => void,
+    options?: PluginRouteOptions,
+  ): void;
+  registerWebSocket(
+    pluginId: string,
+    path: string,
+    handler: PierPluginWebSocketHandler,
+    options?: PluginWebSocketOptions,
+  ): PluginWebSocketHandle;
+  issueStreamTicket(
+    pluginId: string,
+    options?: PluginStreamTicketOptions,
+  ): IssuedPluginStreamTicket;
+  consumeStreamTicket(pluginId: string, ticket: string): ConsumedPluginStreamTicket | undefined;
+  listDevices(options?: ListDevicesOptions): Promise<PierPluginDeviceInfo[]>;
+  getWorkspaceRole(): Promise<PluginWorkspaceRole>;
+  callDevicePlugin<TResult = unknown>(
+    callerPluginId: string,
+    deviceId: string,
+    pluginId: string,
+    method: string,
+    params?: unknown,
+    options?: CallDevicePluginOptions,
+  ): Promise<TResult>;
+  openDeviceStream(
+    callerPluginId: string,
+    deviceId: string,
+    options: OpenDeviceStreamOptions,
+  ): Promise<PierDeviceStream>;
+  getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
+  authorizeResource(
+    pluginId: string,
+    request: unknown,
+    action: PluginResourceAction,
+    resource: PluginResourceDescriptor,
+  ): Promise<boolean>;
+  authorizeSession(
+    request: unknown,
+    action: PluginSessionAction,
+    sessionId: string,
+  ): Promise<boolean>;
+  listSessionsForRequest(request: unknown): Promise<SessionList>;
+  registerAttentionProvider(pluginId: string, provider: PluginAttentionProvider): void;
+  listAttention(ctx?: PluginAttentionContext): Promise<readonly AttentionItem[]>;
+  registerSessionTopologyProvider(
+    pluginId: string,
+    provider: PluginSessionTopologyProvider,
+  ): () => void;
+  readSessionTopology(): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  readSessionTopologyOverview(): Promise<SessionTopologyOverview>;
+  readCapabilityAvailability(): CapabilityAvailabilitySnapshot;
+  readCapabilityOverview(
+    options?: PluginCapabilityReadOptions,
+  ): Promise<CapabilityOverviewResponse>;
+  registerScheduleOverviewProvider(
+    pluginId: string,
+    provider: PluginScheduleOverviewProvider,
+  ): () => void;
+  readScheduleOverview(options?: PluginCapabilityReadOptions): Promise<ScheduleOverviewResponse>;
+  registerChannelOverviewProvider(
+    pluginId: string,
+    provider: PluginChannelOverviewProvider,
+  ): () => void;
+  readChannelOverview(options?: PluginCapabilityReadOptions): Promise<ChannelOverviewResponse>;
+  registerUsageOverviewProvider(
+    pluginId: string,
+    provider: PluginUsageOverviewProvider,
+  ): () => void;
+  readUsageOverview(options?: PluginCapabilityReadOptions): Promise<UsageOverviewResponse>;
+  registerExtensionSummaryProvider(
+    pluginId: string,
+    provider: PluginExtensionSummaryProvider,
+  ): () => void;
+  readExtensionSummaries(options?: PluginCapabilityReadOptions): Promise<ExtensionSummaryResponse>;
+  registerSessionTargetResolver(pluginId: string, resolver: SessionTargetResolver): void;
+  resolveSessionTarget(sessionId: string): Promise<SessionTargetResolution | undefined>;
+  registerSessionHealthProvider(pluginId: string, provider: SessionHealthProvider): void;
+  readSessionHealth(sessionId: string): Promise<SessionHealthSnapshot | undefined>;
+  registerSessionSuccessionAdapter(pluginId: string, adapter: SessionSuccessionAdapter): void;
+  listSuccessionCandidates(): Promise<readonly SessionSuccessionCandidate[]>;
+  executeSessionSuccession(
+    input: ExecuteSessionSuccessionInput,
+  ): Promise<ExecuteSessionSuccessionResult>;
+  registerSessionSuccessionVerifier(pluginId: string, verifier: SessionSuccessionVerifier): void;
+  verifySessionSuccession(
+    input: SessionSuccessionVerifyInput,
+  ): Promise<SessionSuccessionVerificationReceipt>;
+  emitPluginEvent(pluginId: string, event: PluginEventInput): void;
+  forwardInternalAuth(req: FastifyRequest): {
+    headers: Record<string, string>;
+    cleanup?: () => void;
+  };
+  beginPluginRegistration?(pluginId: string): () => void;
+}
+
+export function createPluginCapabilityHostMethods(
+  pluginId: string,
+  bindings: PluginHostBindings,
+  track: (cleanup: () => void) => () => void,
+) {
+  return {
+    registerSessionTopologyProvider(provider: PluginSessionTopologyProvider) {
+      track(bindings.registerSessionTopologyProvider(pluginId, provider));
+    },
+    readSessionTopology: () => bindings.readSessionTopology(),
+    readSessionTopologyOverview: () => bindings.readSessionTopologyOverview(),
+    readCapabilityAvailability: () => bindings.readCapabilityAvailability(),
+    readCapabilityOverview: (options?: PluginCapabilityReadOptions) =>
+      bindings.readCapabilityOverview(options),
+    registerScheduleOverviewProvider(provider: PluginScheduleOverviewProvider) {
+      track(bindings.registerScheduleOverviewProvider(pluginId, provider));
+    },
+    readScheduleOverview: (options?: PluginCapabilityReadOptions) =>
+      bindings.readScheduleOverview(options),
+    registerChannelOverviewProvider(provider: PluginChannelOverviewProvider) {
+      track(bindings.registerChannelOverviewProvider(pluginId, provider));
+    },
+    readChannelOverview: (options?: PluginCapabilityReadOptions) =>
+      bindings.readChannelOverview(options),
+    registerUsageOverviewProvider(provider: PluginUsageOverviewProvider) {
+      track(bindings.registerUsageOverviewProvider(pluginId, provider));
+    },
+    readUsageOverview: (options?: PluginCapabilityReadOptions) =>
+      bindings.readUsageOverview(options),
+    registerExtensionSummaryProvider(provider: PluginExtensionSummaryProvider) {
+      track(bindings.registerExtensionSummaryProvider(pluginId, provider));
+    },
+    readExtensionSummaries: (options?: PluginCapabilityReadOptions) =>
+      bindings.readExtensionSummaries(options),
+  };
+}

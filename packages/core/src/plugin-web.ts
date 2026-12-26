@@ -252,6 +252,8 @@ export interface PierWorkspaceViewSelectSessionOptions {
   returnToCurrentView?: boolean;
 }
 
+export type PierHostViewTarget = 'sessions' | 'plugins' | 'settings';
+
 export interface PierWorkspaceViewContext {
   client: PierSidePaneClient;
   locale: 'zh' | 'en';
@@ -261,6 +263,10 @@ export interface PierWorkspaceViewContext {
   selectSession(id: string, options?: PierWorkspaceViewSelectSessionOptions): void;
   openSidePaneTab(tabId: string): void;
   navigateView(viewId: string): void;
+  /** Open the host extension management view without hardcoding a URL. */
+  openPlugins?: () => void;
+  /** Navigate to a built-in host view (`sessions`, `plugins`, or `settings`) without hardcoding a URL. */
+  openView?: (view: PierHostViewTarget) => void;
   /** Create an authenticated SDK client backed by the host's active session transport. */
   createSdkClient?(): PierWebSdkClient;
   /**
@@ -273,6 +279,7 @@ export interface PierWorkspaceViewContext {
   /** Subscribe to plugin-emitted SSE events filtered by plugin ID or event type. */
   onPluginEvent?(pluginIdOrType: string, listener: (event: PierEvent) => void): () => void;
 }
+export type WebPluginMountContext = PierWorkspaceViewContext;
 export type PierWorkspaceViewCleanup =
   | (() => void)
   | { update?(ctx: PierWorkspaceViewContext): void; dispose?(): void }
@@ -440,6 +447,10 @@ export interface PierWebPluginHost {
   openSidePaneTab(tabId: string): void;
   registerWorkspaceView(view: PierWorkspaceViewRegistration): () => void;
   openWorkspaceView(viewId: string): void;
+  /** Open the host extension management view without hardcoding a URL. */
+  openPlugins?: () => void;
+  /** Navigate to a built-in host view (`sessions`, `plugins`, or `settings`) without hardcoding a URL. */
+  openView?: (view: PierHostViewTarget) => void;
   /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
   appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
   /** Route a configuration or assist intent to the best available coordinator session (or open a new MCP-enabled session). Optional for backward compatibility with older Web hosts. */

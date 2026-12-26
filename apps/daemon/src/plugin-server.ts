@@ -6,55 +6,13 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError, replyImageLimits, type PierMcpAccess } from '@ai-pier/core';
 import {
   pluginToolNamePattern,
-  type CallDevicePluginOptions,
-  type ConsumedPluginStreamTicket,
-  type DefaultPermissionModeResolver,
-  type IssuedPluginStreamTicket,
-  type ListDevicesOptions,
-  type OpenDeviceStreamOptions,
-  type PierDeviceStream,
-  type PierPlugin,
-  type PierPluginDeviceInfo,
-  type PierPluginSummary,
-  type PierPluginServerHost,
-  type PierPluginWebSocketHandler,
-  type PluginAgentToolDescriptor,
-  type PluginAgentToolDefinition,
   reservedMcpMetaToolNames,
-  type PluginAttentionContext,
-  type PluginAttentionProvider,
-  type PluginEventInput,
+  type PierPlugin,
+  type PierPluginSummary,
+  type PluginAgentToolDefinition,
+  type PluginAgentToolDescriptor,
   type PluginPrincipal,
-  type PluginProviderExtensionContribution,
-  type PluginQuotaOverviewProvider,
-  type PluginResourceAction,
-  type PluginResourceDescriptor,
-  type PluginRouteDispatchCheckInput,
-  type PluginRouteOptions,
-  type PluginRouteResolveInput,
-  type PluginRoutingScopeAuthorizer,
-  type PluginSessionAction,
-  type PluginSessionTopologyProvider,
-  type PluginStreamTicketOptions,
-  type PluginWebSocketHandle,
-  type PluginWebSocketOptions,
-  type PluginWorkspaceRole,
-  type SessionCreationHook,
-  type SessionHealthProvider,
-  type SessionHealthSnapshot,
-  type SessionSuccessionAdapter,
-  type SessionSuccessionCandidate,
-  type SessionSuccessionVerificationReceipt,
-  type SessionSuccessionVerifier,
-  type SessionSuccessionVerifyInput,
-  type SessionTargetResolution,
-  type SessionTargetResolver,
-  type SessionTopologyInfo,
-  type TrustedCallerSession,
-  type ExecuteSessionSuccessionInput,
-  type ExecuteSessionSuccessionResult,
 } from '@ai-pier/core/plugin';
-import type { AttentionItem, QuotaOverviewItem, SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { normalizePublicBasePath } from './config.ts';
 import {
@@ -75,13 +33,15 @@ import {
   validatePlugin,
   type PluginLoadFailure,
 } from './plugins.ts';
+import {
+  createPluginCapabilityHostMethods,
+  type PluginHostBindings,
+  type PluginServerHost,
+  type PluginServerOptions,
+} from './plugin-server-types.ts';
 
 export { authorizedAsset, normalizePublicBasePath, type PluginAssetScope };
-
-export interface PluginServerOptions {
-  publicBasePath?: string;
-  trustForwardedPrefix?: boolean;
-}
+export type { PluginHostBindings, PluginServerHost, PluginServerOptions };
 function mode(access: unknown): PierMcpAccess {
   if (access === undefined) return 'read-write';
   if (access === 'read' || access === 'read-write') return access;
@@ -114,154 +74,6 @@ function checkTool(tool: PluginAgentToolDefinition) {
   const validate = validator.compile(tool.inputSchema);
   if (tool.inputSchema.$async) throw new Error('Asynchronous JSON Schema is not supported');
   return validate;
-}
-export type PluginServerHost = Omit<
-  PierPluginServerHost,
-  | 'onAgentToolCall'
-  | 'registerAgentTool'
-  | 'createSession'
-  | 'registerRoutes'
-  | 'registerWebSocket'
-  | 'issueStreamTicket'
-  | 'consumeStreamTicket'
-  | 'listDevices'
-  | 'getWorkspaceRole'
-  | 'callDevicePlugin'
-  | 'openDeviceStream'
-  | 'getRequestPrincipal'
-  | 'authorizeResource'
-  | 'authorizeSession'
-  | 'listSessionsForRequest'
-  | 'registerAttentionProvider'
-  | 'listAttention'
-  | 'registerSessionTopologyProvider'
-  | 'readSessionTopology'
-  | 'registerSessionTargetResolver'
-  | 'resolveSessionTarget'
-  | 'registerSessionHealthProvider'
-  | 'readSessionHealth'
-  | 'registerSessionSuccessionAdapter'
-  | 'listSuccessionCandidates'
-  | 'executeSessionSuccession'
-  | 'registerSessionSuccessionVerifier'
-  | 'verifySessionSuccession'
-  | 'registerQuotaOverviewProvider'
-  | 'readQuotaOverview'
-  | 'registerProviderExtension'
-  | 'notifyProvidersChanged'
-  | 'readSessionReadCursors'
-  | 'markSessionsRead'
-  | 'registerRoutingScopeAuthorizer'
-  | 'resolveRoute'
-  | 'assertDispatchRouteAllowed'
-  | 'emitPluginEvent'
-  | 'options'
-> &
-  Required<Pick<PierPluginServerHost, 'onPluginEvent'>>;
-
-export interface PluginHostBindings {
-  registerSessionCreationHook(pluginId: string, hook: SessionCreationHook): void;
-  registerDefaultPermissionModeResolver(
-    pluginId: string,
-    resolver: DefaultPermissionModeResolver,
-  ): void;
-  registerQuotaOverviewProvider(pluginId: string, provider: PluginQuotaOverviewProvider): void;
-  registerProviderExtension?(
-    pluginId: string,
-    contribution: PluginProviderExtensionContribution,
-  ): () => void;
-  notifyProvidersChanged?(pluginId: string, providerId?: string): void;
-  readQuotaOverview(options?: {
-    request?: unknown;
-    deviceId?: string;
-  }): Promise<readonly QuotaOverviewItem[]>;
-  readSessionReadCursors(options?: {
-    principalId?: string;
-    sessionIds?: readonly string[];
-  }): Promise<Record<string, string>>;
-  markSessionsRead(
-    sessionIds: readonly string[],
-    options?: { principalId?: string; readAt?: string },
-  ): Promise<Record<string, string>>;
-  registerRoutingScopeAuthorizer(pluginId: string, authorizer: PluginRoutingScopeAuthorizer): void;
-  resolveRoute(
-    request: unknown,
-    input: PluginRouteResolveInput,
-  ): Promise<import('@ai-pier/core/routing').RoutingDecision>;
-  assertDispatchRouteAllowed(request: unknown, input: PluginRouteDispatchCheckInput): Promise<void>;
-  createSession(
-    pluginId: string,
-    input: Parameters<PierPluginServerHost['createSession']>[0],
-  ): ReturnType<PierPluginServerHost['createSession']>;
-  getTrustedCallerSession(request: unknown): TrustedCallerSession | undefined;
-  readCreatedSessionId(pluginId: string, requestId: string): string | undefined;
-  registerRoutes(
-    pluginId: string,
-    register: (api: unknown) => void,
-    options?: PluginRouteOptions,
-  ): void;
-  registerWebSocket(
-    pluginId: string,
-    path: string,
-    handler: PierPluginWebSocketHandler,
-    options?: PluginWebSocketOptions,
-  ): PluginWebSocketHandle;
-  issueStreamTicket(
-    pluginId: string,
-    options?: PluginStreamTicketOptions,
-  ): IssuedPluginStreamTicket;
-  consumeStreamTicket(pluginId: string, ticket: string): ConsumedPluginStreamTicket | undefined;
-  listDevices(options?: ListDevicesOptions): Promise<PierPluginDeviceInfo[]>;
-  getWorkspaceRole(): Promise<PluginWorkspaceRole>;
-  callDevicePlugin<TResult = unknown>(
-    callerPluginId: string,
-    deviceId: string,
-    pluginId: string,
-    method: string,
-    params?: unknown,
-    options?: CallDevicePluginOptions,
-  ): Promise<TResult>;
-  openDeviceStream(
-    callerPluginId: string,
-    deviceId: string,
-    options: OpenDeviceStreamOptions,
-  ): Promise<PierDeviceStream>;
-  getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
-  authorizeResource(
-    pluginId: string,
-    request: unknown,
-    action: PluginResourceAction,
-    resource: PluginResourceDescriptor,
-  ): Promise<boolean>;
-  authorizeSession(
-    request: unknown,
-    action: PluginSessionAction,
-    sessionId: string,
-  ): Promise<boolean>;
-  listSessionsForRequest(request: unknown): Promise<SessionList>;
-  registerAttentionProvider(pluginId: string, provider: PluginAttentionProvider): void;
-  listAttention(ctx?: PluginAttentionContext): Promise<readonly AttentionItem[]>;
-  registerSessionTopologyProvider(pluginId: string, provider: PluginSessionTopologyProvider): void;
-  readSessionTopology(): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
-  registerSessionTargetResolver(pluginId: string, resolver: SessionTargetResolver): void;
-  resolveSessionTarget(sessionId: string): Promise<SessionTargetResolution | undefined>;
-  registerSessionHealthProvider(pluginId: string, provider: SessionHealthProvider): void;
-  readSessionHealth(sessionId: string): Promise<SessionHealthSnapshot | undefined>;
-  registerSessionSuccessionAdapter(pluginId: string, adapter: SessionSuccessionAdapter): void;
-  listSuccessionCandidates(): Promise<readonly SessionSuccessionCandidate[]>;
-  executeSessionSuccession(
-    input: ExecuteSessionSuccessionInput,
-  ): Promise<ExecuteSessionSuccessionResult>;
-  registerSessionSuccessionVerifier(pluginId: string, verifier: SessionSuccessionVerifier): void;
-  verifySessionSuccession(
-    input: SessionSuccessionVerifyInput,
-  ): Promise<SessionSuccessionVerificationReceipt>;
-  emitPluginEvent(pluginId: string, event: PluginEventInput): void;
-  forwardInternalAuth(req: FastifyRequest): {
-    headers: Record<string, string>;
-    cleanup?: () => void;
-  };
-  beginPluginRegistration?(pluginId: string): () => void;
 }
 
 export function pluginServer(
@@ -452,12 +264,7 @@ export function pluginServer(
             listAttention(ctx) {
               return bindings.listAttention(ctx);
             },
-            registerSessionTopologyProvider(provider) {
-              bindings.registerSessionTopologyProvider(id, provider);
-            },
-            readSessionTopology() {
-              return bindings.readSessionTopology();
-            },
+            ...createPluginCapabilityHostMethods(id, bindings, (off) => subscriptions.track(off)),
             registerSessionTargetResolver(resolver) {
               bindings.registerSessionTargetResolver(id, resolver);
             },
@@ -719,6 +526,18 @@ export function pluginServer(
     loadedIds(): string[] {
       return summaries.map((s) => s.id);
     },
+    enabledExtensions(principal?: PluginPrincipal) {
+      const visible =
+        !principal || principal.role === 'admin'
+          ? summaries
+          : summaries.filter((s) => userEnabledPlugins.has(s.id));
+      return visible.map((s) => ({
+        id: s.id,
+        name: s.name,
+        ...(s.description ? { description: s.description } : {}),
+        hasWebView: Boolean(s.capabilities.web),
+      }));
+    },
     sessionGroupingPluginId(): string | undefined {
       return groupingPluginId;
     },
@@ -727,6 +546,8 @@ export function pluginServer(
     },
     unsubscribe(pluginId: string) {
       if (groupingPluginId === pluginId) groupingPluginId = undefined;
+      const idx = summaries.findIndex((s) => s.id === pluginId);
+      if (idx >= 0) summaries.splice(idx, 1);
       closers.find((entry) => entry.id === pluginId)?.unsubscribe();
     },
     async close(api: FastifyInstance) {

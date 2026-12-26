@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { PierEvent } from '@ai-pier/core';
 import type {
+  PierHostViewTarget,
   PierWorkspaceViewContext,
   PierWorkspaceViewSelectSessionOptions,
 } from '@ai-pier/core/plugin';
@@ -88,6 +89,12 @@ export function PluginWorkspaceViewOutlet({
     [],
   );
   const navigateView = useCallback((next: string) => actionsRef.current.onNavigateView(next), []);
+  const openPlugins = useCallback(() => actionsRef.current.onNavigateView('plugins'), []);
+  const openView = useCallback(
+    (target: PierHostViewTarget) =>
+      actionsRef.current.onNavigateView(target === 'sessions' ? 'console' : target),
+    [],
+  );
 
   const sidePaneClient = plugins.getSidePaneClient();
   const context = useMemo<PierWorkspaceViewContext>(
@@ -100,6 +107,8 @@ export function PluginWorkspaceViewOutlet({
       selectSession,
       openSidePaneTab,
       navigateView,
+      openPlugins,
+      openView,
       createSdkClient,
       pushOverlayLayer: overlayStack.push,
       onEvent,
@@ -112,6 +121,8 @@ export function PluginWorkspaceViewOutlet({
       selectSession,
       openSidePaneTab,
       navigateView,
+      openPlugins,
+      openView,
       createSdkClient,
       overlayStack.push,
       onEvent,

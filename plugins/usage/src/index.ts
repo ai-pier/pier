@@ -5,6 +5,7 @@ import { registerCli } from './cli.ts';
 import type { UsagePluginOptions } from './model.ts';
 import { registerUsageNode } from './node.ts';
 import { registerUsageServer } from './server.ts';
+import { createUsageOverviewProvider } from './usage-overview-provider.ts';
 
 export * from './model.ts';
 export * from './session-health.ts';
@@ -46,6 +47,7 @@ export { parseCodexFileIncremental } from './parsers/codex.ts';
 export { parseAgyFileIncremental, readAgyConversationMetadata } from './parsers/agy.ts';
 export { streamLinesIncremental } from './parsers/stream-lines.ts';
 export { registerUsageServer } from './server.ts';
+export { createUsageOverviewProvider } from './usage-overview-provider.ts';
 export { usageTools } from './tools.ts';
 
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
@@ -71,8 +73,12 @@ export function createUsagePlugin(options: UsagePluginOptions = {}): PierPlugin 
     node(host) {
       return registerUsageNode(host, options);
     },
-    server(host) {
-      return registerUsageServer(host, options);
+    async server(host) {
+      const handle = await registerUsageServer(host, options);
+      host.registerUsageOverviewProvider?.(
+        createUsageOverviewProvider(host, handle.store, handle.collector),
+      );
+      return handle;
     },
   };
 }

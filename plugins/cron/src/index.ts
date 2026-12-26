@@ -8,6 +8,7 @@ import {
 import { registerCli } from './cli.ts';
 import type { CronPluginOptions } from './model.ts';
 import { registerCronServer } from './server.ts';
+import { createCronScheduleOverviewProvider } from './schedule-overview-provider.ts';
 
 export * from './model.ts';
 export * from './schedule.ts';
@@ -28,6 +29,7 @@ export {
   type ParsedHandoverEvent,
 } from './handover-rebind.ts';
 export { registerCronServer } from './server.ts';
+export { createCronScheduleOverviewProvider } from './schedule-overview-provider.ts';
 export { cronTools } from './tools.ts';
 export { registerCli } from './cli.ts';
 
@@ -79,8 +81,12 @@ export function createCronPlugin(options: CronPluginOptions = {}): PierPlugin {
       entryFile: fileURLToPath(new URL('entry.js', webRoot)),
       cssFile: fileURLToPath(new URL('style.css', webRoot)),
     },
-    server(host) {
-      return registerCronServer(host, options);
+    async server(host) {
+      const handle = await registerCronServer(host, options);
+      host.registerScheduleOverviewProvider?.(
+        createCronScheduleOverviewProvider(host, handle.store),
+      );
+      return handle;
     },
   };
 }

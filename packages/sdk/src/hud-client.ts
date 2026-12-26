@@ -1,13 +1,19 @@
-import type {
-  PierEvent,
-  PluginStateRecord,
-  PluginStateWriteOptions,
-  QuotaOverviewResponse,
-  SessionDailyActivityOptions,
-  SessionDailyActivityResponse,
-  SessionList,
-  SessionTopologyInfo,
-  SessionTopologyResponse,
+import {
+  CAPABILITY_LIMITS,
+  SESSION_TOPOLOGY_GOAL_SUMMARY_MAX_LENGTH,
+  SESSION_TOPOLOGY_GROUP_SUMMARY_MAX_LENGTH,
+  isSessionTopologyDelegationStatus,
+  sanitizeCapabilityIdentifier,
+  sanitizeCapabilityText,
+  type PierEvent,
+  type PluginStateRecord,
+  type PluginStateWriteOptions,
+  type QuotaOverviewResponse,
+  type SessionDailyActivityOptions,
+  type SessionDailyActivityResponse,
+  type SessionList,
+  type SessionTopologyInfo,
+  type SessionTopologyResponse,
 } from '@ai-pier/core';
 
 type RequestFn = <T>(path: string, init: RequestInit) => Promise<T>;
@@ -63,6 +69,24 @@ export function sanitizeTopologyMap(
       info.accentColor = src.accentColor.trim();
     }
     if (typeof src.badge === 'string' && src.badge.trim()) info.badge = src.badge.trim();
+    const parentSessionId = sanitizeCapabilityIdentifier(
+      src.parentSessionId,
+      CAPABILITY_LIMITS.sessionIdMaxLength,
+    );
+    if (parentSessionId !== undefined) info.parentSessionId = parentSessionId;
+    if (isSessionTopologyDelegationStatus(src.delegationStatus)) {
+      info.delegationStatus = src.delegationStatus;
+    }
+    const goalSummary = sanitizeCapabilityText(
+      src.goalSummary,
+      SESSION_TOPOLOGY_GOAL_SUMMARY_MAX_LENGTH,
+    );
+    if (goalSummary !== undefined) info.goalSummary = goalSummary;
+    const groupSummary = sanitizeCapabilityText(
+      src.groupSummary,
+      SESSION_TOPOLOGY_GROUP_SUMMARY_MAX_LENGTH,
+    );
+    if (groupSummary !== undefined) info.groupSummary = groupSummary;
     safe[id] = info;
   }
   return safe;

@@ -39,6 +39,8 @@ export type PierWebPluginActions = Partial<
     | 'refreshCatalog'
     | 'openSidePaneTab'
     | 'openWorkspaceView'
+    | 'openPlugins'
+    | 'openView'
     | 'getState'
     | 'subscribe'
   >
@@ -260,6 +262,12 @@ export function createPierWebPluginHost(
       openNewSession: (opts) => (actions.openNewSession ?? sidebar?.current.openNewSession)?.(opts),
       refreshCatalog: () => (actions.refreshCatalog ?? sidebar?.current.refreshCatalog)?.(),
       openWorkspaceView: (id) => actions.openWorkspaceView?.(id),
+      openPlugins: () =>
+        actions.openPlugins ? actions.openPlugins() : actions.openWorkspaceView?.('plugins'),
+      openView: (view) =>
+        actions.openView
+          ? actions.openView(view)
+          : actions.openWorkspaceView?.(view === 'sessions' ? 'console' : view),
     },
     report,
     closeSidePaneTab,

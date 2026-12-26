@@ -29,6 +29,13 @@ import type {
   UpsertProviderInput,
 } from '@ai-pier/core';
 import { PierClientError, wrapWriteTransportError } from './transport.ts';
+import {
+  readCapabilityOverviewRequest,
+  readChannelOverviewRequest,
+  readExtensionSummariesRequest,
+  readScheduleOverviewRequest,
+  readUsageOverviewRequest,
+} from './capabilities-client.ts';
 import { WorkspaceDeviceClient } from './workspace-device-client.ts';
 import type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
 import type {
@@ -84,6 +91,26 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
   private catalogWithHiddenReceived = 0;
   plugins(options: { signal?: AbortSignal } = {}) {
     return this.request<PierPluginSummary[]>('/api/plugins', options);
+  }
+  /** Read unified capability availability and sanitized enabled extension metadata. */
+  readCapabilityOverview(options: { signal?: AbortSignal } = {}) {
+    return readCapabilityOverviewRequest((path, init) => this.request(path, init), options);
+  }
+  /** Read sanitized read-only schedule overview projection and provider availability metadata. */
+  readScheduleOverview(options: { signal?: AbortSignal } = {}) {
+    return readScheduleOverviewRequest((path, init) => this.request(path, init), options);
+  }
+  /** Read sanitized read-only external channel overview projection and provider availability metadata. */
+  readChannelOverview(options: { signal?: AbortSignal } = {}) {
+    return readChannelOverviewRequest((path, init) => this.request(path, init), options);
+  }
+  /** Read sanitized read-only usage overview projection and provider availability metadata. */
+  readUsageOverview(options: { signal?: AbortSignal } = {}) {
+    return readUsageOverviewRequest((path, init) => this.request(path, init), options);
+  }
+  /** Read sanitized read-only summary cards across registered extension summary providers. */
+  readExtensionSummaries(options: { signal?: AbortSignal } = {}) {
+    return readExtensionSummariesRequest((path, init) => this.request(path, init), options);
   }
   /** Lightweight unauthenticated liveness and server version probe (`GET /healthz`). */
   health(options: { signal?: AbortSignal } = {}) {

@@ -1,4 +1,12 @@
-import type { SessionTopologyInfo } from '@ai-pier/core/plugin';
+import {
+  CAPABILITY_LIMITS,
+  SESSION_TOPOLOGY_GOAL_SUMMARY_MAX_LENGTH,
+  SESSION_TOPOLOGY_GROUP_SUMMARY_MAX_LENGTH,
+  isSessionTopologyDelegationStatus,
+  sanitizeCapabilityIdentifier,
+  sanitizeCapabilityText,
+  type SessionTopologyInfo,
+} from '@ai-pier/core';
 
 const SEMANTIC_ACCENT_COLORS = new Set([
   'blue',
@@ -72,5 +80,23 @@ export function sanitizeSessionTopologyInfo(info: SessionTopologyInfo): SessionT
   if (typeof info.isManagedChild === 'boolean') result.isManagedChild = info.isManagedChild;
   if (accentColor !== undefined) result.accentColor = accentColor;
   if (badge !== undefined) result.badge = badge;
+  const parentSessionId = sanitizeCapabilityIdentifier(
+    info.parentSessionId,
+    CAPABILITY_LIMITS.sessionIdMaxLength,
+  );
+  if (parentSessionId !== undefined) result.parentSessionId = parentSessionId;
+  if (isSessionTopologyDelegationStatus(info.delegationStatus)) {
+    result.delegationStatus = info.delegationStatus;
+  }
+  const goalSummary = sanitizeCapabilityText(
+    info.goalSummary,
+    SESSION_TOPOLOGY_GOAL_SUMMARY_MAX_LENGTH,
+  );
+  if (goalSummary !== undefined) result.goalSummary = goalSummary;
+  const groupSummary = sanitizeCapabilityText(
+    info.groupSummary,
+    SESSION_TOPOLOGY_GROUP_SUMMARY_MAX_LENGTH,
+  );
+  if (groupSummary !== undefined) result.groupSummary = groupSummary;
   return result;
 }

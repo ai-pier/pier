@@ -38,6 +38,7 @@ export * from './cron-parser.ts';
 export * from './cron-timezone.ts';
 export * from './succession.ts';
 export * from './topology.ts';
+export * from './capabilities.ts';
 export * from './activity-tool.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
