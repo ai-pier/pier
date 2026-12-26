@@ -129,6 +129,7 @@ export function PluginProvider({
     | 'principalRole'
     | 'workspaceId'
     | 'workspaceName'
+    | 'consoleActive'
   >;
   actions: Actions;
   children: React.ReactNode;
@@ -183,6 +184,7 @@ export function PluginProvider({
       state.principalRole,
       state.workspaceId,
       state.workspaceName,
+      state.consoleActive,
       devices.data,
       runtimes.data,
     ],

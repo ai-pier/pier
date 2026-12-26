@@ -35,6 +35,8 @@ export interface PierWebState {
   workspaceId?: string;
   /** Current workspace/Hub human-readable name when known by the host. */
   workspaceName?: string;
+  /** True while the main session console view is actively displayed (false in fullscreen plugin views or mobile overlays). */
+  consoleActive?: boolean;
 }
 export interface SidebarSessionPill {
   label: string;

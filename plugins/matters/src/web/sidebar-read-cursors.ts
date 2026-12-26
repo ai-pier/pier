@@ -68,9 +68,11 @@ export function createSidebarReadCursors(
   let coordReadVersion = 0;
   let disposed = false;
   let shareDenied = false;
+  let serverHydrated = typeof host.request !== 'function';
   let fetchAbort: AbortController | undefined;
   let fetchSeq = 0;
   const serverKnownCursors = new Map<string, string>();
+  const syntheticBaselineIds = new Set<string>();
   const dispatchedActivityAt = new Map<string, string>();
   const requestJson = <T>(path: string, init: RequestInit) => host.request<T>(path, init);
 
@@ -87,6 +89,15 @@ export function createSidebarReadCursors(
       const prev = serverKnownCursors.get(sessionId);
       if (!prev || compareMatterTimestamps(ts, prev) > 0) serverKnownCursors.set(sessionId, ts);
       const existing = coordReadAt[sessionId];
+      // Authoritative server cursor always replaces synthetic local baselines instead of taking max.
+      if (syntheticBaselineIds.has(sessionId)) {
+        syntheticBaselineIds.delete(sessionId);
+        if (existing !== ts) {
+          coordReadAt[sessionId] = ts;
+          changed = true;
+        }
+        continue;
+      }
       if (!existing || compareMatterTimestamps(ts, existing) > 0) {
         coordReadAt[sessionId] = ts;
         changed = true;
@@ -124,10 +135,14 @@ export function createSidebarReadCursors(
       signal: controller.signal,
     })
       .then((cursors) => {
-        if (!disposed && mergeServerCursors(cursors)) host.invalidate();
+        if (disposed || fetchSeq !== seq) return;
+        serverHydrated = true;
+        const merged = mergeServerCursors(cursors);
+        const synced = syncCoordReadCursors();
+        if (merged || synced) host.invalidate();
       })
       .catch((err: unknown) => {
-        if (disposed || isAbortError(err)) return;
+        if (disposed || fetchSeq !== seq || isAbortError(err)) return;
         if (isShareScopeDeniedError(err)) shareDenied = true;
         else console.debug('[matters] failed to read session read cursors', err);
       })
@@ -165,7 +180,8 @@ export function createSidebarReadCursors(
     const state = host.getState();
     const sessionById = new Map(state.sessions.map((s) => [s.id, s]));
     const visibleNow = typeof document === 'undefined' || document.visibilityState === 'visible';
-    const activeSelected = visibleNow ? (state.selectedSessionId ?? '') : '';
+    const activeSelected =
+      visibleNow && state.consoleActive !== false ? (state.selectedSessionId ?? '') : '';
     let changed = false;
     const toPersist: Array<{ sessionId: string; readAt: string; activityAt: string }> = [];
 
@@ -176,21 +192,24 @@ export function createSidebarReadCursors(
       const isExplicit = b.sessionId === explicitReadSessionId;
       const activityAt = maxTimestamp(b.lastReplyAt, session?.updatedAt);
 
-      // Baseline on first sight without batch-writing historical coordinators to the server.
       if (!existing) {
         const baseline = maxTimestamp(activityAt, b.updatedAt);
-        if (baseline) {
-          coordReadAt[b.sessionId] = baseline;
-          changed = true;
-        }
         if (isExplicit && baseline) {
           const readAt = maxTimestamp(new Date(now()).toISOString(), activityAt || baseline);
-          if (readAt && compareMatterTimestamps(readAt, coordReadAt[b.sessionId]) > 0) {
+          if (readAt) {
+            syntheticBaselineIds.delete(b.sessionId);
             coordReadAt[b.sessionId] = readAt;
             changed = true;
-          }
-          if (readAt)
             toPersist.push({ sessionId: b.sessionId, readAt, activityAt: activityAt || baseline });
+          }
+          continue;
+        }
+        // Wait for initial server hydration before synthesizing local baselines so cold starts
+        // never swallow authoritative older server cursors; never batch-POST synthetic baselines.
+        if (serverHydrated && !serverKnownCursors.has(b.sessionId) && baseline) {
+          coordReadAt[b.sessionId] = baseline;
+          syntheticBaselineIds.add(b.sessionId);
+          changed = true;
         }
         continue;
       }
@@ -203,12 +222,15 @@ export function createSidebarReadCursors(
           session?.updatedAt,
         );
         if (readAt && compareMatterTimestamps(readAt, existing) > 0) {
+          syntheticBaselineIds.delete(b.sessionId);
           coordReadAt[b.sessionId] = readAt;
           changed = true;
         }
-        if (readAt)
+        if (readAt) {
           toPersist.push({ sessionId: b.sessionId, readAt, activityAt: activityAt || readAt });
+        }
       } else if (isExplicit && activityAt) {
+        syntheticBaselineIds.delete(b.sessionId);
         const readAt = maxTimestamp(new Date(now()).toISOString(), activityAt, existing);
         if (readAt) toPersist.push({ sessionId: b.sessionId, readAt, activityAt });
       }
@@ -218,8 +240,9 @@ export function createSidebarReadCursors(
       coordReadVersion += 1;
       writeStorageStringMap(COORD_READ_STORAGE_KEY, coordReadAt);
     }
-    for (const item of toPersist)
+    for (const item of toPersist) {
       persistCoordinatorRead(item.sessionId, item.readAt, item.activityAt);
+    }
     return changed;
   }
 

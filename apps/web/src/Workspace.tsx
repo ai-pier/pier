@@ -351,6 +351,7 @@ export function Workspace({
           dismissals,
           disconnected,
           principalRole,
+          consoleActive: workspaceVisible,
         }}
         actions={{
           selectSession: openInConsole,

@@ -432,7 +432,9 @@ export function createSidebarScope(
     if (nextSelected !== lastSyncedSessionId && workspace) {
       lastSyncedSessionId = nextSelected;
       recordSessionForScope(nextSelected);
-      const cursorChanged = syncCoordReadCursors(nextSelected);
+      const cursorChanged = syncCoordReadCursors(
+        state.consoleActive === false ? undefined : nextSelected,
+      );
       // Never hijack the user's normal-mode focusedScope while inspecting sessions inside a filter view.
       if (filterActive) {
         if (cursorChanged) host.invalidate();
