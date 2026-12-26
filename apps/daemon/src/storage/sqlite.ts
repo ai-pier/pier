@@ -535,10 +535,11 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
       const journal = new SendJournal(options.stateDir);
       let devices: DevicesStore | undefined;
       let events: EventStore | undefined;
+      let sessionSearch: SqliteSessionSearchIndex | undefined;
       try {
         devices = new DevicesStore(options.stateDir, options.name);
         events = new EventStore(options.stateDir);
-        const sessionSearch = new SqliteSessionSearchIndex(options.stateDir);
+        sessionSearch = new SqliteSessionSearchIndex(options.stateDir);
         await eventBus.init();
         rawJournal = journal;
         rawDevices = devices;
@@ -548,6 +549,7 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
         devicesAdapter = asDevicesStorage(devices);
         eventsAdapter = asEventStorage(events);
       } catch (error) {
+        await sessionSearch?.close();
         events?.close();
         devices?.close();
         journal.close();

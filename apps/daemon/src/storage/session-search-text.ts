@@ -64,7 +64,7 @@ function sanitizeMessageText(message: Message): string {
     .replace(LONG_FENCED_DIFF_RE, ' ')
     .replace(LONG_RAW_DIFF_RE, ' ');
   const normalized = raw
-    .normalize('NFC')
+    .normalize('NFKC')
     .replace(/\r\n?/g, '\n')
     .replace(/[ \t\f\v]+/g, ' ')
     .replace(/ *\n */g, '\n')

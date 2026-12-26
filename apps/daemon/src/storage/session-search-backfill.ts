@@ -1,8 +1,9 @@
-import type {
-  Detail,
-  Session,
-  SessionContentIndexStatus,
-  SessionContentMatch,
+import {
+  normalizeSourceIssueSeverity,
+  type Detail,
+  type Session,
+  type SessionContentIndexStatus,
+  type SessionContentMatch,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { SessionDirectory } from '../session-directory.ts';
@@ -223,6 +224,11 @@ export function createSessionSearchCoordinator(
     const isWindowed = Boolean(detail.history?.before);
     const local = isLocalSession(detail.session);
 
+    if (isWindowed && !local) {
+      // Never lock a remote session's updatedAt with only a partial tail window.
+      return;
+    }
+
     if (isWindowed && local) {
       void track(
         (async () => {
@@ -275,6 +281,20 @@ export function createSessionSearchCoordinator(
         const locals = list.sessions
           .filter(isLocalSession)
           .sort((a, b) => sortTimestamp(b.updatedAt) - sortTimestamp(a.updatedAt));
+
+        const hasLocalBlockingIssue = list.issues.some(
+          (issue) =>
+            !issue.deviceId && normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
+        );
+        if (!hasLocalBlockingIssue && list.catalog?.refreshState !== 'stale') {
+          const currentLocalIds = new Set(locals.map((s) => s.id));
+          for (const indexedId of [...cache.keys()]) {
+            if (closed) break;
+            if (isRemoteSessionId(indexedId) || currentLocalIds.has(indexedId)) continue;
+            await storage.deleteSession(indexedId);
+            cache.delete(indexedId);
+          }
+        }
 
         for (const session of locals) {
           if (closed) break;

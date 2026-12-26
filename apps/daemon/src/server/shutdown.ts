@@ -161,6 +161,15 @@ export function registerServerShutdown(context: ServerContext): void {
 
   shutdownPhases.register(
     'afterTransport',
+    'session-search',
+    async () => {
+      await sessionSearch.close();
+    },
+    35,
+  );
+
+  shutdownPhases.register(
+    'afterTransport',
     'service',
     async () => {
       await service.close();
@@ -228,15 +237,6 @@ export function registerServerShutdown(context: ServerContext): void {
       for (const unsubscribe of nativeDiagnostics) unsubscribe();
     },
     80,
-  );
-
-  shutdownPhases.register(
-    'afterTransport',
-    'session-search',
-    async () => {
-      await sessionSearch.close();
-    },
-    85,
   );
 
   shutdownPhases.register(

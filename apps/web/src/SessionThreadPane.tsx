@@ -19,7 +19,7 @@ import { Composer } from './Composer.tsx';
 import { preloadMarkdownEditor } from './MarkdownEditor.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { useLocale } from './i18n.tsx';
-import { consumePendingMessageJump, subscribeSessionMessageJump } from './message-jump-bus.ts';
+import { useSessionMessageJump } from './useSessionMessageJump.ts';
 import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
 import { useSessionRenameDialog } from './thread-header/useSessionRenameDialog.tsx';
 import { jumpToPending } from './thread-header/jumpToPending.ts';
@@ -73,20 +73,6 @@ export function SessionThreadPane({
 }: SessionThreadPaneProps) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
-  const jumpNonceRef = useRef(0);
-  const jumpHistoryLoadsRef = useRef<{ nonce: number; count: number }>({ nonce: 0, count: 0 });
-  const [jump, setJump] = useState<{ sessionId: string; messageId: string; nonce: number }>();
-  const jumpTo = (messageId: string) =>
-    setJump({ sessionId: selected, messageId, nonce: --jumpNonceRef.current });
-  useEffect(() => {
-    const pending = consumePendingMessageJump(selected);
-    if (pending) setJump(pending);
-    return subscribeSessionMessageJump((target) => {
-      if (target.sessionId !== selected) return;
-      consumePendingMessageJump(selected);
-      setJump(target);
-    });
-  }, [selected]);
   useEffect(() => {
     if (editorMarkdown && !deferRichEditor) void preloadMarkdownEditor();
   }, [editorMarkdown, deferRichEditor]);
@@ -156,17 +142,7 @@ export function SessionThreadPane({
       ),
     [current, page, live.data],
   );
-  useEffect(() => {
-    if (!jump || jump.sessionId !== selected || !transcript || !earlier || offline) return;
-    if (transcript.messages.some((message) => message.id === jump.messageId)) return;
-    if (earlier.loading || earlier.error) return;
-    if (jumpHistoryLoadsRef.current.nonce !== jump.nonce) {
-      jumpHistoryLoadsRef.current = { nonce: jump.nonce, count: 0 };
-    }
-    if (jumpHistoryLoadsRef.current.count >= 25) return;
-    jumpHistoryLoadsRef.current.count += 1;
-    earlier.load();
-  }, [jump, selected, transcript, earlier, offline]);
+  const { jump, jumpTo } = useSessionMessageJump({ selected, transcript, earlier, offline });
   const plugins = usePlugins();
   const pane = useRef<HTMLElement>(null);
   const [forkRequestSeq, setForkRequestSeq] = useState(0);
@@ -334,7 +310,7 @@ export function SessionThreadPane({
                   earlier={offline ? undefined : earlier}
                   toolBodyLoader={toolBodyLoader}
                   client={api}
-                  jump={jump?.sessionId === selected ? jump : undefined}
+                  jump={jump}
                   onJump={jumpTo}
                   onOpenMention={
                     onPreviewSession

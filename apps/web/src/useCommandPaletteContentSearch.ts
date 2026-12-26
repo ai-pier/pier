@@ -102,10 +102,12 @@ export function useCommandPaletteContentSearch(options: {
         (result) => {
           if (seq !== seqRef.current || controller.signal.aborted) return;
           const matches = result.contentMatches ?? EMPTY_MATCHES;
-          cacheRef.current.set(cacheKey, {
-            matches,
-            indexStatus: result.contentIndex,
-          });
+          if (!result.contentIndex?.indexing) {
+            cacheRef.current.set(cacheKey, {
+              matches,
+              indexStatus: result.contentIndex,
+            });
+          }
           setState({
             matches,
             loading: false,

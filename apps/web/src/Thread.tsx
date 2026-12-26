@@ -19,6 +19,7 @@ import { exchangeStartAt, selectExchanges } from '@ai-pier/core/timeline';
 import type { PierClient } from '@ai-pier/sdk';
 import { TranscriptSubmissions } from './TranscriptSubmissions.tsx';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
+import { useMessageJumpHighlight } from './useSessionMessageJump.ts';
 import { createTranscriptAutoLoadGuard, nearTranscriptEnd } from './transcript-viewport.ts';
 import type { ThreadMessageFlowActions } from './workspace/useThreadMessageActions.tsx';
 
@@ -124,19 +125,7 @@ export function Transcript({
   const prevFirstMessageId = useRef<string | undefined>(messages[0]?.id);
   const prevMessageCount = useRef(messages.length);
   const handledJump = useRef<Jump>(undefined);
-  const highlightedElRef = useRef<HTMLElement | null>(null);
-  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  const clearJumpHighlight = useCallback(() => {
-    if (highlightTimerRef.current) {
-      clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = undefined;
-    }
-    if (highlightedElRef.current) {
-      delete highlightedElRef.current.dataset.searchJumpHighlight;
-      highlightedElRef.current = null;
-    }
-  }, []);
+  const { clearHighlight: clearJumpHighlight, flashHighlight } = useMessageJumpHighlight();
 
   useLayoutEffect(() => {
     const controller = guard.current!;
@@ -231,20 +220,9 @@ export function Transcript({
       target.scrollIntoView({ block: 'center' });
       guard.current!.markProgrammaticJump(viewport.current);
       setShowLatest(!guard.current!.isFollowing() && !nearTranscriptEnd(viewport.current));
-      clearJumpHighlight();
-      // Force reflow when re-highlighting the same message so CSS animation replays cleanly.
-      void target.offsetWidth;
-      target.dataset.searchJumpHighlight = 'true';
-      highlightedElRef.current = target;
-      highlightTimerRef.current = setTimeout(() => {
-        if (highlightedElRef.current === target) {
-          delete target.dataset.searchJumpHighlight;
-          highlightedElRef.current = null;
-        }
-        highlightTimerRef.current = undefined;
-      }, 2400);
+      flashHighlight(target);
     }
-  }, [jump, start, messages, clearJumpHighlight]);
+  }, [jump, start, messages, flashHighlight]);
 
   const triggerEarlier = useCallback(
     (manual: boolean) => {

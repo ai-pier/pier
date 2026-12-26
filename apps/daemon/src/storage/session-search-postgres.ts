@@ -7,7 +7,6 @@ import {
 } from './session-search-text.ts';
 import {
   SESSION_SEARCH_MAX_LIMIT,
-  selectBalancedSearchHits,
   type SessionSearchHit,
   type SessionSearchQueryOptions,
   type SessionSearchQueryResult,
@@ -23,7 +22,6 @@ interface PgSearchRow extends Record<string, unknown> {
 }
 
 const PG_RECENT_WINDOW = 4_000;
-const MAX_RAW_CANDIDATES = 240;
 const INSERT_BATCH_SIZE = 200;
 
 export class PostgresSessionSearchStorage implements SessionSearchStorage {
@@ -169,37 +167,61 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
     }
 
     const params: unknown[] = [[...options.visibleSessionIds]];
-    const whereClauses: string[] = ['session_id = ANY($1::text[])'];
+    const likeClauses: string[] = [];
     for (const term of terms) {
       params.push(`%${escapeSqlLike(term)}%`);
-      whereClauses.push(`content ILIKE $${params.length} ESCAPE '\\'`);
+      likeClauses.push(`m.content ILIKE $${params.length} ESCAPE '\\'`);
     }
-    const rawLimit = Math.min(MAX_RAW_CANDIDATES, Math.max(limit * 4, 60));
 
     let sql: string;
     if (trigramTerms.length === 0) {
-      params.push(PG_RECENT_WINDOW, rawLimit);
+      params.push(PG_RECENT_WINDOW, limit);
       sql = `
         WITH recent AS (
-          SELECT session_id, message_id, role, created_at, content
-          FROM ${this.tables.sessionSearchMessages}
-          WHERE session_id = ANY($1::text[])
-          ORDER BY created_at DESC, message_id DESC
+          SELECT m.session_id, m.message_id, m.role, m.created_at, m.content, s.session_updated_at
+          FROM ${this.tables.sessionSearchMessages} m
+          JOIN ${this.tables.sessionSearchSessions} s ON s.session_id = m.session_id
+          WHERE m.session_id = ANY($1::text[])
+          ORDER BY s.session_updated_at DESC, m.created_at DESC NULLS LAST, m.message_id DESC
           LIMIT $${params.length - 1}
+        ),
+        deduped AS (
+          SELECT DISTINCT ON (m.session_id)
+            m.session_id,
+            m.message_id,
+            m.role,
+            m.created_at,
+            m.content,
+            m.session_updated_at
+          FROM recent m
+          WHERE ${likeClauses.join(' AND ')}
+          ORDER BY m.session_id, m.created_at DESC NULLS LAST, m.message_id DESC
         )
         SELECT session_id, message_id, role, created_at, content
-        FROM recent
-        WHERE ${whereClauses.slice(1).join(' AND ')}
-        ORDER BY created_at DESC, message_id DESC
+        FROM deduped
+        ORDER BY session_updated_at DESC, created_at DESC NULLS LAST, message_id DESC
         LIMIT $${params.length}
       `;
     } else {
-      params.push(rawLimit);
+      params.push(limit);
       sql = `
+        WITH deduped AS (
+          SELECT DISTINCT ON (m.session_id)
+            m.session_id,
+            m.message_id,
+            m.role,
+            m.created_at,
+            m.content,
+            s.session_updated_at
+          FROM ${this.tables.sessionSearchMessages} m
+          JOIN ${this.tables.sessionSearchSessions} s ON s.session_id = m.session_id
+          WHERE m.session_id = ANY($1::text[])
+            AND ${likeClauses.join(' AND ')}
+          ORDER BY m.session_id, m.created_at DESC NULLS LAST, m.message_id DESC
+        )
         SELECT session_id, message_id, role, created_at, content
-        FROM ${this.tables.sessionSearchMessages}
-        WHERE ${whereClauses.join(' AND ')}
-        ORDER BY created_at DESC, message_id DESC
+        FROM deduped
+        ORDER BY session_updated_at DESC, created_at DESC NULLS LAST, message_id DESC
         LIMIT $${params.length}
       `;
     }
@@ -213,10 +235,7 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
       content: row.content,
     }));
 
-    return {
-      hits: selectBalancedSearchHits(hits, limit),
-      revision,
-    };
+    return { hits, revision };
   }
 
   async close(): Promise<void> {

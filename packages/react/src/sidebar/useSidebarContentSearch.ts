@@ -76,27 +76,27 @@ export function useSidebarContentSearch(options: {
     const timer = setTimeout(() => {
       const controller = new AbortController();
       controllerRef.current = controller;
-      const remoteDeviceId = device !== 'all' && device !== 'center' ? device : undefined;
+      const targetDeviceId = device !== 'all' ? device : undefined;
       void findFn
         .call(client, trimmed, {
           scope: 'content',
           ...(agent && { agent }),
-          ...(remoteDeviceId && { deviceId: remoteDeviceId }),
+          ...(targetDeviceId && { deviceId: targetDeviceId }),
           limit: CONTENT_SEARCH_LIMIT,
           signal: controller.signal,
         })
         .then(
           (result) => {
             if (seq !== seqRef.current || controller.signal.aborted) return;
-            const rawMatches = result.contentMatches ?? EMPTY_MATCHES;
-            const filteredMatches =
-              device === 'center' ? rawMatches.filter((m) => !m.device) : rawMatches;
-            cacheRef.current.set(cacheKey, {
-              matches: filteredMatches,
-              indexStatus: result.contentIndex,
-            });
+            const matches = result.contentMatches ?? EMPTY_MATCHES;
+            if (!result.contentIndex?.indexing) {
+              cacheRef.current.set(cacheKey, {
+                matches,
+                indexStatus: result.contentIndex,
+              });
+            }
             setState({
-              matches: filteredMatches,
+              matches,
               loading: false,
               indexStatus: result.contentIndex,
             });

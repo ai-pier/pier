@@ -210,6 +210,7 @@ export function agentReadRoutes(
         scope: searchScope = 'meta',
         cursor,
       } = req.query;
+      const resolvedDeviceId = deviceId === 'center' ? center.id : deviceId;
       const limit = count(
         req.query.limit,
         searchScope === 'content'
@@ -236,13 +237,13 @@ export function agentReadRoutes(
       const filteredIssues = list.issues.filter(
         (issue) =>
           (!agent || issue.agent === agent) &&
-          (!deviceId || (issue.deviceId ?? center.id) === deviceId),
+          (!resolvedDeviceId || (issue.deviceId ?? center.id) === resolvedDeviceId),
       );
 
       if (searchScope === 'content') {
         const visibleSessions = filterVisibleSessionsForSearch(list, center.id, {
           agent,
-          deviceId,
+          deviceId: resolvedDeviceId,
           collaboration,
         });
         const trimmed = query.trim();
@@ -309,7 +310,7 @@ export function agentReadRoutes(
 
       const { matches, next } = selectSessionPage({ ...list, machineId }, query, {
         agent,
-        deviceId,
+        deviceId: resolvedDeviceId,
         collaboration,
         center,
         limit,
@@ -319,7 +320,7 @@ export function agentReadRoutes(
       if (searchScope === 'all') {
         const visibleSessions = filterVisibleSessionsForSearch(list, center.id, {
           agent,
-          deviceId,
+          deviceId: resolvedDeviceId,
           collaboration,
         });
         const trimmed = query.trim();
@@ -352,21 +353,22 @@ export function agentReadRoutes(
         const metaIds = new Set(matches.sessions.map((s) => s.id));
         const contentOnlySessions: Session[] = [];
         const seenContentOnly = new Set<string>();
-        for (const match of contentMatches) {
-          if (metaIds.has(match.sessionId) || seenContentOnly.has(match.sessionId)) continue;
-          const session = visibleSessions.get(match.sessionId);
-          if (!session) continue;
-          seenContentOnly.add(match.sessionId);
-          contentOnlySessions.push(session);
+        if (!after) {
+          for (const match of contentMatches) {
+            if (metaIds.has(match.sessionId) || seenContentOnly.has(match.sessionId)) continue;
+            const session = visibleSessions.get(match.sessionId);
+            if (!session) continue;
+            seenContentOnly.add(match.sessionId);
+            contentOnlySessions.push(session);
+          }
+          contentOnlySessions.sort(sortUpdatedDesc);
         }
-        contentOnlySessions.sort(sortUpdatedDesc);
-        const merged = [...matches.sessions, ...contentOnlySessions];
+        const merged = next ? matches.sessions : [...matches.sessions, ...contentOnlySessions];
         const pageSessions = merged.slice(0, limit);
         const totalMatches = matches.totalMatches + contentOnlySessions.length;
-        const omittedMatches = Math.max(
-          0,
-          matches.omittedMatches + (merged.length - pageSessions.length),
-        );
+        const omittedMatches = next
+          ? matches.omittedMatches + contentOnlySessions.length
+          : Math.max(0, matches.omittedMatches + (merged.length - pageSessions.length));
         req.log.debug(
           {
             scope: searchScope,
@@ -389,10 +391,9 @@ export function agentReadRoutes(
             omittedMatches,
             contentMatches,
             contentIndex,
-            ...(next &&
-              contentOnlySessions.length === 0 && {
-                nextCursor: Buffer.from(JSON.stringify({ ...next, scope })).toString('base64url'),
-              }),
+            ...(next && {
+              nextCursor: Buffer.from(JSON.stringify({ ...next, scope })).toString('base64url'),
+            }),
           },
         );
       }

@@ -24,14 +24,29 @@ interface SearchMessageDbRow {
 }
 
 const SMALL_VISIBLE_SESSION_LIMIT = 200;
-const FTS_PAGE_SIZE = 120;
-const FTS_MAX_PAGES = 3;
 const SHORT_TERM_RECENT_WINDOW = 4_000;
 
 function parseSessionUpdatedAtMs(updatedAt: string): number {
   if (!updatedAt) return 0;
   const parsed = Date.parse(updatedAt);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function buildVisibleFilter(
+  visibleSessionIds: ReadonlySet<string>,
+  column: string,
+): { clause: string; params: SQLInputValue[] } {
+  if (visibleSessionIds.size <= SMALL_VISIBLE_SESSION_LIMIT) {
+    const ids = [...visibleSessionIds];
+    return {
+      clause: `${column} IN (${ids.map(() => '?').join(', ')})`,
+      params: ids,
+    };
+  }
+  return {
+    clause: `${column} IN (SELECT value FROM json_each(?))`,
+    params: [JSON.stringify([...visibleSessionIds])],
+  };
 }
 
 export class SqliteSessionSearchIndex implements SessionSearchStorage {
@@ -253,34 +268,6 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     return `sqlite:${this.revisionCounter}:${this.indexedSessions.size}`;
   }
 
-  private collectHits(
-    rows: Iterable<SearchMessageDbRow>,
-    visibleSessionIds: ReadonlySet<string>,
-    lowerTerms: readonly string[],
-    limit: number,
-    seenSessions: Set<string>,
-    out: SessionSearchHit[],
-  ): number {
-    let scanned = 0;
-    for (const row of rows) {
-      scanned += 1;
-      if (!visibleSessionIds.has(row.session_id)) continue;
-      if (seenSessions.has(row.session_id)) continue;
-      const lowerContent = row.content.toLowerCase();
-      if (!lowerTerms.every((term) => lowerContent.includes(term))) continue;
-      seenSessions.add(row.session_id);
-      out.push({
-        sessionId: row.session_id,
-        messageId: row.message_id,
-        role: row.role,
-        createdAt: row.created_at,
-        content: row.content,
-      });
-      if (out.length >= limit) break;
-    }
-    return scanned;
-  }
-
   private searchWithFts(
     trigramTerms: readonly string[],
     shortTerms: readonly string[],
@@ -289,70 +276,50 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     limit: number,
   ): SessionSearchHit[] {
     const ftsQuery = trigramTerms.map(escapeFts5Phrase).join(' AND ');
-    const shortClauses: string[] = [];
-    const shortParams: SQLInputValue[] = [];
+    const visible = buildVisibleFilter(visibleSessionIds, 'm.session_id');
+    const whereClauses: string[] = ['search_messages_fts MATCH ?', visible.clause];
+    const params: SQLInputValue[] = [ftsQuery, ...visible.params];
+
     for (const shortTerm of shortTerms) {
-      shortClauses.push("LOWER(m.content) LIKE ? ESCAPE '\\'");
-      shortParams.push(`%${escapeSqlLike(shortTerm.toLowerCase())}%`);
+      whereClauses.push("LOWER(m.content) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeSqlLike(shortTerm.toLowerCase())}%`);
     }
+    params.push(limit);
 
-    const hits: SessionSearchHit[] = [];
-    const seenSessions = new Set<string>();
-
-    if (visibleSessionIds.size <= SMALL_VISIBLE_SESSION_LIMIT) {
-      const visibleList = [...visibleSessionIds];
-      const placeholders = visibleList.map(() => '?').join(', ');
-      const whereClauses = [
-        'search_messages_fts MATCH ?',
-        `m.session_id IN (${placeholders})`,
-        ...shortClauses,
-      ];
-      const rawLimit = Math.min(FTS_PAGE_SIZE * FTS_MAX_PAGES, Math.max(limit * 4, 80));
-      const stmt = this.db.prepare(`
-        SELECT m.session_id, m.message_id, m.role, m.created_at, m.content
+    // Deduplicate by session_id inside SQL before LIMIT so a single chatty session
+    // or another tenant's newer traffic can never starve other visible sessions.
+    const stmt = this.db.prepare(`
+      WITH per_session AS (
+        SELECT
+          m.session_id,
+          MAX(m.session_updated_at_ms) AS max_updated_ms,
+          MAX(m.rowid) AS latest_rowid
         FROM search_messages_fts
         JOIN search_messages m ON m.rowid = search_messages_fts.rowid
         WHERE ${whereClauses.join(' AND ')}
-        ORDER BY m.session_updated_at_ms DESC, m.rowid DESC
+        GROUP BY m.session_id
+        ORDER BY max_updated_ms DESC, latest_rowid DESC
         LIMIT ?
-      `);
-      this.collectHits(
-        stmt.iterate(
-          ftsQuery,
-          ...visibleList,
-          ...shortParams,
-          rawLimit,
-        ) as unknown as Iterable<SearchMessageDbRow>,
-        visibleSessionIds,
-        lowerTerms,
-        limit,
-        seenSessions,
-        hits,
-      );
-      return hits;
-    }
-
-    // Large visible sets (> 200): avoid binding thousands of IN (?) placeholders.
-    // Scan bounded pages (max 3 * 120 = 360 rows) and filter via O(1) JS Set lookup.
-    const whereClauses = ['search_messages_fts MATCH ?', ...shortClauses];
-    const stmt = this.db.prepare(`
+      )
       SELECT m.session_id, m.message_id, m.role, m.created_at, m.content
-      FROM search_messages_fts
-      JOIN search_messages m ON m.rowid = search_messages_fts.rowid
-      WHERE ${whereClauses.join(' AND ')}
-      ORDER BY m.session_updated_at_ms DESC, m.rowid DESC
-      LIMIT ? OFFSET ?
+      FROM per_session p
+      JOIN search_messages m ON m.rowid = p.latest_rowid
+      ORDER BY p.max_updated_ms DESC, p.latest_rowid DESC
     `);
-    for (let page = 0; page < FTS_MAX_PAGES && hits.length < limit; page += 1) {
-      const offset = page * FTS_PAGE_SIZE;
-      const pageRows = stmt.all(
-        ftsQuery,
-        ...shortParams,
-        FTS_PAGE_SIZE,
-        offset,
-      ) as unknown as SearchMessageDbRow[];
-      this.collectHits(pageRows, visibleSessionIds, lowerTerms, limit, seenSessions, hits);
-      if (pageRows.length < FTS_PAGE_SIZE) break;
+
+    const rows = stmt.all(...params) as unknown as SearchMessageDbRow[];
+    const hits: SessionSearchHit[] = [];
+    for (const row of rows) {
+      if (!visibleSessionIds.has(row.session_id)) continue;
+      const lowerContent = row.content.toLowerCase();
+      if (!lowerTerms.every((term) => lowerContent.includes(term))) continue;
+      hits.push({
+        sessionId: row.session_id,
+        messageId: row.message_id,
+        role: row.role,
+        createdAt: row.created_at,
+        content: row.content,
+      });
     }
     return hits;
   }
@@ -363,42 +330,51 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     visibleSessionIds: ReadonlySet<string>,
     limit: number,
   ): SessionSearchHit[] {
-    const whereClauses: string[] = [];
-    const params: SQLInputValue[] = [SHORT_TERM_RECENT_WINDOW];
-
-    if (visibleSessionIds.size <= SMALL_VISIBLE_SESSION_LIMIT) {
-      const visibleList = [...visibleSessionIds];
-      whereClauses.push(`session_id IN (${visibleList.map(() => '?').join(', ')})`);
-      params.push(...visibleList);
-    }
+    const visible = buildVisibleFilter(visibleSessionIds, 'session_id');
+    const likeClauses: string[] = [];
+    const likeParams: SQLInputValue[] = [];
     for (const shortTerm of shortTerms) {
-      whereClauses.push("LOWER(content) LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeSqlLike(shortTerm.toLowerCase())}%`);
+      likeClauses.push("LOWER(content) LIKE ? ESCAPE '\\'");
+      likeParams.push(`%${escapeSqlLike(shortTerm.toLowerCase())}%`);
     }
 
+    // Push ACL visibility INSIDE the 4,000-row recency CTE so high-volume writes
+    // by other tenants can never evict this principal's short-term matches.
     const stmt = this.db.prepare(`
       WITH recent AS (
         SELECT rowid, session_id, message_id, role, created_at, session_updated_at_ms, content
         FROM search_messages
+        WHERE ${visible.clause}
         ORDER BY session_updated_at_ms DESC, rowid DESC
         LIMIT ?
       )
       SELECT session_id, message_id, role, created_at, content
       FROM recent
-      WHERE ${whereClauses.join(' AND ')}
+      WHERE ${likeClauses.join(' AND ')}
       ORDER BY session_updated_at_ms DESC, rowid DESC
     `);
 
     const hits: SessionSearchHit[] = [];
     const seenSessions = new Set<string>();
-    this.collectHits(
-      stmt.iterate(...params) as unknown as Iterable<SearchMessageDbRow>,
-      visibleSessionIds,
-      lowerTerms,
-      limit,
-      seenSessions,
-      hits,
-    );
+    const iterable = stmt.iterate(
+      ...visible.params,
+      SHORT_TERM_RECENT_WINDOW,
+      ...likeParams,
+    ) as unknown as Iterable<SearchMessageDbRow>;
+    for (const row of iterable) {
+      if (seenSessions.has(row.session_id)) continue;
+      const lowerContent = row.content.toLowerCase();
+      if (!lowerTerms.every((term) => lowerContent.includes(term))) continue;
+      seenSessions.add(row.session_id);
+      hits.push({
+        sessionId: row.session_id,
+        messageId: row.message_id,
+        role: row.role,
+        createdAt: row.created_at,
+        content: row.content,
+      });
+      if (hits.length >= limit) break;
+    }
     return hits;
   }
 

@@ -324,6 +324,79 @@ test(
       await betaTarget.waitFor({ state: 'visible', timeout: 10_000 });
       assert.equal(await betaTarget.getAttribute('data-search-jump-highlight'), 'true');
 
+      if (theme === 'light') {
+        // P1-3: Switching A (jumped) -> B -> A via normal sidebar row click must NOT replay stale jump/highlight
+        await searchInput.fill('');
+        const alphaRow = page.locator('.pier-session-sidebar .session-item', {
+          hasText: '日常整理工作台',
+        });
+        await alphaRow.first().click();
+        await page.locator('.transcript').waitFor({ state: 'visible' });
+        await page.waitForTimeout(300);
+        assert.equal(
+          await page.locator('.transcript [data-search-jump-highlight="true"]').count(),
+          0,
+          'switching back to session A normally must not replay stale jump highlight',
+        );
+
+        // P2-4: CommandPalette shrinking result set must clamp active index cleanly on ArrowDown/ArrowUp
+        await page.keyboard.press('Control+k');
+        await paletteInput.waitFor({ state: 'visible' });
+        await paletteInput.press('ArrowDown');
+        await paletteInput.press('ArrowDown');
+        await paletteInput.fill('灰度阶段');
+        await paletteHit.waitFor({ state: 'visible' });
+        await paletteInput.press('ArrowDown');
+        assert.equal(
+          await page
+            .locator('[data-testid="command-palette-dialog"] [role="option"][aria-selected="true"]')
+            .count(),
+          1,
+          'clamped ArrowDown after list shrink must keep a valid highlighted option',
+        );
+        await page.locator('[data-testid="command-palette-dialog"] header button').click();
+        await page.getByTestId('command-palette-dialog').waitFor({ state: 'hidden' });
+
+        // P2-3: Responses with contentIndex.indexing=true must NOT be locked into LRU cache
+        let indexingProbeCalls = 0;
+        await page.route('**/api/sessions/search*', async (route) => {
+          const url = new URL(route.request().url());
+          if (url.searchParams.get('query') === '灰度阶段') {
+            indexingProbeCalls += 1;
+            if (indexingProbeCalls === 1) {
+              await route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({
+                  sessions: [],
+                  issues: [],
+                  totalMatches: 0,
+                  omittedMatches: 0,
+                  contentMatches: [],
+                  contentIndex: { indexedSessions: 1, totalSessions: 2, indexing: true },
+                }),
+              });
+              return;
+            }
+          }
+          await route.continue();
+        });
+        await searchInput.fill('灰度阶段');
+        await page.getByTestId('sidebar-content-indexing').waitFor({ state: 'visible' });
+        assert.equal(indexingProbeCalls, 1);
+        await searchInput.fill('');
+        await searchInput.fill('灰度阶段');
+        await page
+          .locator('[data-testid="sidebar-content-match"][data-match-message-id="beta-a1"]')
+          .waitFor({ state: 'visible' });
+        assert.equal(
+          indexingProbeCalls,
+          2,
+          'indexing:true response must not be cached in LRU; retry must refetch fresh results',
+        );
+        await page.unroute('**/api/sessions/search*');
+      }
+
       await context.close();
     }
 

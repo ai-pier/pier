@@ -295,10 +295,16 @@ export function CommandPalette({
               onKeyDown={(e) => {
                 if (e.key === 'ArrowDown' && totalResults) {
                   e.preventDefault();
-                  setPaletteIndex((prev) => (prev + 1) % totalResults);
+                  setPaletteIndex((prev) => {
+                    const clamped = Math.max(0, Math.min(prev, totalResults - 1));
+                    return (clamped + 1) % totalResults;
+                  });
                 } else if (e.key === 'ArrowUp' && totalResults) {
                   e.preventDefault();
-                  setPaletteIndex((prev) => (prev - 1 + totalResults) % totalResults);
+                  setPaletteIndex((prev) => {
+                    const clamped = Math.max(0, Math.min(prev, totalResults - 1));
+                    return (clamped - 1 + totalResults) % totalResults;
+                  });
                 } else if (e.key === 'Enter' && totalResults) {
                   e.preventDefault();
                   if (activeIndex < visibleCommands.length) {
