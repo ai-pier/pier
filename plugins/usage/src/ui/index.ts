@@ -7,6 +7,10 @@ export {
 export { QuotaWindowDetails } from './QuotaWindowDetails.tsx';
 export { QuotaClient } from '../quota-client.ts';
 export { PierUsageDashboard, type PierUsageDashboardProps } from './PierUsageDashboard.tsx';
+export {
+  UsageObservabilityPanel,
+  type UsageObservabilityPanelProps,
+} from './UsageObservabilityPanel.tsx';
 export { PierUsageBadge, type PierUsageBadgeProps } from './PierUsageBadge.tsx';
 export { PierUsageSessionPane, type PierUsageSessionPaneProps } from './PierUsageSessionPane.tsx';
 export { SessionHealthCard, type SessionHealthCardProps } from './SessionHealthCard.tsx';
@@ -22,6 +26,15 @@ export {
   type UsageTheme,
 } from './format.ts';
 export { UsageClient, type UsageJsonClient } from '../client.ts';
+export type {
+  UsageObservabilityChannelRow,
+  UsageObservabilityComparison,
+  UsageObservabilityFlag,
+  UsageObservabilityQuery,
+  UsageObservabilityResponse,
+  UsageObservabilityStatus,
+  UsageObservabilityWeekBucket,
+} from '../observability-model.ts';
 export type {
   SessionHealthActiveContextDimension,
   SessionHealthCompactionDimension,

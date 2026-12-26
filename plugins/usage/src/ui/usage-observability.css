@@ -1,0 +1,259 @@
+/* Performance & Cache Observability panel — light/dark semantic tokens */
+
+.pier-usage-root {
+  --pu-obs-hit: #0d9488;
+  --pu-obs-hit-bar: rgba(13, 148, 136, 0.22);
+  --pu-obs-input-bar: rgba(37, 99, 235, 0.24);
+  --pu-obs-uncached: #d97706;
+  --pu-obs-ref: rgba(107, 114, 128, 0.55);
+}
+[data-theme='dark'] .pier-usage-root,
+.pier-usage-root[data-usage-theme='dark'] {
+  --pu-obs-hit: #2dd4bf;
+  --pu-obs-hit-bar: rgba(45, 212, 191, 0.22);
+  --pu-obs-input-bar: rgba(96, 165, 250, 0.25);
+  --pu-obs-uncached: #fbbf24;
+  --pu-obs-ref: rgba(156, 163, 175, 0.5);
+}
+.pier-usage-root :is(.pu-view-tabs, .pu-obs-mobile-card-head) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pier-usage-root .pu-obs-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  margin-left: 5px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  background: var(--pu-warn-bg);
+  color: var(--pu-warn-ink);
+}
+.pier-usage-root :is(.pu-obs-root, .pu-obs-chart-wrap, .pu-obs-mobile-card, .pu-obs-summary-item) {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.pier-usage-root .pu-obs-chart-wrap {
+  gap: 10px;
+}
+.pier-usage-root
+  :is(
+    .pu-obs-table-tools,
+    .pu-obs-mobile-card-meta,
+    .pu-obs-summary-title-row,
+    .pu-obs-summary-actions
+  ) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.pier-usage-root :is(.pu-obs-tz-hint, .pu-obs-table-sub, .pu-obs-mobile-card-meta) {
+  font-size: 11.5px;
+  color: var(--pu-muted);
+  margin: 0;
+}
+.pier-usage-root :is(.pu-obs-watch-btn, .pu-obs-model-btn) {
+  border: 0;
+  cursor: pointer;
+}
+.pier-usage-root .pu-obs-model-btn {
+  padding: 0;
+  background: transparent;
+  color: var(--pu-ink);
+  font: inherit;
+  font-weight: 550;
+  text-align: left;
+}
+.pier-usage-root .pu-obs-model-btn:hover {
+  text-decoration: underline;
+}
+.pier-usage-root :is(.pu-obs-summary-grid, .pu-obs-charts-grid, .pu-obs-mobile-metrics) {
+  display: grid;
+  min-width: 0;
+}
+.pier-usage-root .pu-obs-summary-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.pier-usage-root :is(.pu-obs-summary-item, .pu-obs-mobile-card) {
+  padding: 10px 12px;
+  border-radius: 10px;
+}
+.pier-usage-root .pu-obs-summary-item {
+  gap: 4px;
+}
+.pier-usage-root :is(.pu-obs-summary-item, .pu-obs-row-pinned, .pu-obs-mobile-card) {
+  background: var(--pu-subtle);
+}
+.pier-usage-root .pu-obs-summary-val {
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pier-usage-root .pu-obs-charts-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.pier-usage-root .pu-obs-svg-shell {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+.pier-usage-root :is(.pu-obs-svg, .pu-obs-m-label) {
+  display: block;
+}
+.pier-usage-root .pu-obs-svg {
+  width: 100%;
+  height: auto;
+}
+.pier-usage-root .pu-obs-ref-line {
+  stroke: var(--pu-obs-ref);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+.pier-usage-root .pu-obs-ref-label {
+  fill: var(--pu-muted);
+  font-size: 10.5px;
+  font-family: var(--pu-mono);
+}
+.pier-usage-root .pu-obs-bar-hit {
+  fill: var(--pu-obs-hit-bar);
+}
+.pier-usage-root .pu-obs-bar-input {
+  fill: var(--pu-obs-input-bar);
+}
+.pier-usage-root :is(.pu-obs-bar-hit, .pu-obs-bar-input).is-current {
+  opacity: 0.65;
+}
+.pier-usage-root :is(.pu-obs-line-hit, .pu-obs-line-uncached) {
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.pier-usage-root .pu-obs-line-hit {
+  stroke: var(--pu-obs-hit);
+}
+.pier-usage-root .pu-obs-line-uncached {
+  stroke: var(--pu-obs-uncached);
+}
+.pier-usage-root :is(.pu-obs-dot-hit, .pu-obs-dot-uncached) {
+  stroke: var(--pu-surface);
+  stroke-width: 1.5;
+}
+.pier-usage-root .pu-obs-dot-hit {
+  fill: var(--pu-obs-hit);
+}
+.pier-usage-root .pu-obs-dot-hit.is-current {
+  fill: var(--pu-surface);
+  stroke: var(--pu-obs-hit);
+  stroke-width: 2;
+}
+.pier-usage-root .pu-obs-dot-uncached {
+  fill: var(--pu-obs-uncached);
+}
+.pier-usage-root .pu-obs-swatch-hit {
+  background: var(--pu-obs-hit);
+}
+.pier-usage-root .pu-obs-swatch-uncached {
+  background: var(--pu-obs-uncached);
+}
+.pier-usage-root .pu-obs-swatch-input {
+  background: var(--pu-obs-input-bar);
+  border: 1px solid var(--pu-border-strong);
+}
+.pier-usage-root .pu-obs-swatch-ref {
+  width: 12px;
+  border-top: 1.5px dashed var(--pu-obs-ref);
+  display: inline-block;
+}
+.pier-usage-root .pu-obs-table-head {
+  align-items: flex-start;
+}
+.pier-usage-root .pu-obs-search {
+  height: 30px;
+  width: 190px;
+  max-width: 100%;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--pu-border);
+  background: var(--pu-bg);
+  color: var(--pu-ink);
+  font-size: 12px;
+}
+.pier-usage-root .pu-obs-search:focus {
+  outline: none;
+  border-color: var(--pu-border-strong);
+}
+.pier-usage-root .pu-obs-left-cell {
+  text-align: left;
+}
+.pier-usage-root .pu-obs-ch-name {
+  font-weight: 500;
+  margin-right: 6px;
+}
+.pier-usage-root :is(.pu-obs-ch-kind, .pu-obs-delta, .pu-obs-m-label) {
+  font-size: 11px;
+  color: var(--pu-muted);
+}
+.pier-usage-root .pu-obs-delta {
+  display: inline-block;
+  margin-left: 6px;
+}
+.pier-usage-root .pu-obs-delta.is-good {
+  color: var(--pu-good-ink);
+}
+.pier-usage-root :is(.pu-obs-delta.is-warn, .pu-obs-mobile-flags) {
+  font-size: 11px;
+  color: var(--pu-warn-ink);
+}
+.pier-usage-root .pu-obs-delta.is-err {
+  color: var(--pu-err-ink);
+}
+.pier-usage-root .pu-obs-mobile-cards {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+.pier-usage-root .pu-obs-mobile-card {
+  border: 1px solid var(--pu-border);
+  gap: 6px;
+}
+.pier-usage-root .pu-obs-mobile-metrics {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  font-size: 12px;
+}
+@media (max-width: 960px) {
+  .pier-usage-root .pu-obs-charts-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pier-usage-root .pu-obs-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 640px) {
+  .pier-usage-root :is(.pu-obs-table-tools, .pu-obs-search, .pu-obs-summary-actions) {
+    width: 100%;
+  }
+  .pier-usage-root .pu-obs-desktop-only {
+    display: none;
+  }
+  .pier-usage-root .pu-obs-mobile-cards {
+    display: flex;
+  }
+}

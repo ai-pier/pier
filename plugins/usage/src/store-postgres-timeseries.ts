@@ -1,7 +1,9 @@
 import { formatChannelLabel } from './attribution.ts';
 import {
   buildMetrics,
+  nonNegativeInt,
   usageLimits,
+  type UsageChannelKind,
   type UsageFilterParams,
   type UsageHeatmapDay,
   type UsageSplitBy,
@@ -9,9 +11,12 @@ import {
   type UsageTimeseriesQuery,
   type UsageTimeseriesResponse,
 } from './model.ts';
+import type { UsageObservabilityChannelAggregateRow } from './observability-model.ts';
 import {
   computeHeatmapLevels,
   DAY_MS,
+  floorDay,
+  floorHour,
   formatLocalDay,
   formatLocalHour,
   HOUR_MS,
@@ -334,4 +339,82 @@ async function queryHeatmap(
     });
   }
   return computeHeatmapLevels(days);
+}
+
+export async function queryPgObservabilityChannels(
+  ctx: PgUsageReadContext,
+  filter: UsageFilterParams,
+  sinceMs: number,
+  untilMs: number,
+  opts: QueryScopeOptions & { exclusiveUntil?: boolean } = {},
+): Promise<UsageObservabilityChannelAggregateRow[]> {
+  const nowMs = opts.nowMs ?? Date.now();
+  const useRollups = opts.visibleSessionIds === undefined && !filter.sessionId;
+  type PgObsRow = {
+    channel_id: string;
+    channel_kind: string;
+    runtime: string;
+    canonical_model: string;
+    call_count: NumericLike;
+    input_tokens: NumericLike;
+    output_tokens: NumericLike;
+    cache_read_tokens: NumericLike;
+    cache_write_tokens: NumericLike;
+    total_tokens: NumericLike;
+  };
+  let rows: readonly PgObsRow[];
+  if (useRollups) {
+    const gran: 'hour' | 'day' =
+      sinceMs >= nowMs - usageLimits.defaultHourRollupDays * DAY_MS ? 'hour' : 'day';
+    const stepMs = gran === 'hour' ? HOUR_MS : DAY_MS;
+    const startBucket = gran === 'hour' ? floorHour(sinceMs) : floorDay(sinceMs);
+    const endBucket =
+      (gran === 'hour' ? floorHour(untilMs) : floorDay(untilMs)) -
+      (opts.exclusiveUntil ? stepMs : 0);
+    if (endBucket < startBucket) return [];
+    const where = buildPgRollupsWhere(gran, filter, startBucket, endBucket);
+    const res = await ctx.db.query<PgObsRow>(
+      `SELECT channel_id, MAX(channel_kind) AS channel_kind, runtime, canonical_model,
+              COALESCE(SUM(call_count), 0) AS call_count,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+              COALESCE(SUM(total_tokens), 0) AS total_tokens
+       FROM ${ctx.tables.rollups} WHERE ${where.sql}
+       GROUP BY channel_id, runtime, canonical_model`,
+      where.params,
+    );
+    rows = res.rows;
+  } else {
+    const effectiveUntil = opts.exclusiveUntil ? untilMs - 1 : untilMs;
+    if (effectiveUntil < sinceMs) return [];
+    const where = buildPgCallsWhere(filter, sinceMs, effectiveUntil, opts.visibleSessionIds);
+    if (where.empty) return [];
+    const res = await ctx.db.query<PgObsRow>(
+      `SELECT channel_id, MAX(channel_kind) AS channel_kind, runtime, canonical_model,
+              COUNT(*) AS call_count,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+              COALESCE(SUM(total_tokens), 0) AS total_tokens
+       FROM ${ctx.tables.calls} WHERE ${where.sql}
+       GROUP BY channel_id, runtime, canonical_model`,
+      where.params,
+    );
+    rows = res.rows;
+  }
+  return rows.map((r) => ({
+    channelId: r.channel_id,
+    channelKind: r.channel_kind as UsageChannelKind,
+    runtime: r.runtime,
+    canonicalModel: r.canonical_model,
+    calls: nonNegativeInt(parseIntNum(r.call_count)),
+    inputTokens: nonNegativeInt(parseIntNum(r.input_tokens)),
+    outputTokens: nonNegativeInt(parseIntNum(r.output_tokens)),
+    cacheReadTokens: nonNegativeInt(parseIntNum(r.cache_read_tokens)),
+    cacheWriteTokens: nonNegativeInt(parseIntNum(r.cache_write_tokens)),
+    totalTokens: nonNegativeInt(parseIntNum(r.total_tokens)),
+  }));
 }

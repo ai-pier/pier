@@ -32,6 +32,7 @@ import { UsageStore } from './store.ts';
 import { PostgresUsageStore } from './store-postgres.ts';
 import type { UsageStoreLike } from './store-types.ts';
 import { usageTools } from './tools.ts';
+import { registerObservabilityRoute } from './observability-routes.ts';
 import { registerQuotaRoutes } from './quota-routes.ts';
 
 type RawFilterQuery = {
@@ -451,6 +452,12 @@ export async function registerUsageServer(
           });
         },
       );
+
+      registerObservabilityRoute(api, {
+        store,
+        resolveRequestScope,
+        prepareFederatedQueryContext,
+      });
 
       api.get<{ Querystring: RawSessionsListQuery }>(
         '/plugins/usage/sessions',

@@ -51,6 +51,10 @@ const ROUTE_TO_CLI_COMMAND_MAP: Readonly<Record<string, RouteCliMapping>> = {
   'GET /plugins/usage/summary': { pluginId: 'usage', commandPath: ['usage', 'summary'] },
   'GET /plugins/usage/breakdown': { pluginId: 'usage', commandPath: ['usage', 'breakdown'] },
   'GET /plugins/usage/timeseries': { pluginId: 'usage', commandPath: ['usage', 'timeseries'] },
+  'GET /plugins/usage/observability': {
+    pluginId: 'usage',
+    commandPath: ['usage', 'observability'],
+  },
   'GET /plugins/usage/sessions': { pluginId: 'usage', commandPath: ['usage', 'sessions'] },
   'GET /plugins/usage/sessions/:sessionId': {
     pluginId: 'usage',

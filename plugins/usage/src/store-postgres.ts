@@ -49,7 +49,8 @@ import {
   type UsagePostgresTables,
 } from './store-postgres-schema.ts';
 import { queryPgSummary, type PgUsageReadContext } from './store-postgres-summary.ts';
-import { queryPgTimeseries } from './store-postgres-timeseries.ts';
+import { queryPgObservabilityChannels, queryPgTimeseries } from './store-postgres-timeseries.ts';
+import type { UsageObservabilityChannelAggregateRow } from './observability-model.ts';
 import type {
   QueryScopeOptions,
   ScanWatermark,
@@ -510,5 +511,14 @@ export class PostgresUsageStore implements UsageStoreLike {
     limit: number = usageLimits.maxExportRows,
   ): Promise<UsageSessionCallItem[]> {
     return queryPgCallsForExport(this.readCtx, query, opts, limit);
+  }
+
+  queryObservabilityChannels(
+    filter: UsageFilterParams,
+    sinceMs: number,
+    untilMs: number,
+    opts: QueryScopeOptions & { exclusiveUntil?: boolean } = {},
+  ): Promise<UsageObservabilityChannelAggregateRow[]> {
+    return queryPgObservabilityChannels(this.readCtx, filter, sinceMs, untilMs, opts);
   }
 }

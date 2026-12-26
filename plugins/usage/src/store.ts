@@ -57,6 +57,7 @@ import {
   startOfLocalDayMs,
   type DeviceSyncRowLike,
 } from './store-helpers.ts';
+import type { UsageObservabilityChannelAggregateRow } from './observability-model.ts';
 import type {
   QueryScopeOptions,
   ScanWatermark,
@@ -2609,6 +2610,83 @@ export class UsageStore implements UsageStoreLike {
       reasoningTokens: r.reasoning_tokens,
       totalTokens: r.total_tokens,
       accuracy: r.accuracy as UsageAccuracy,
+    }));
+  }
+
+  queryObservabilityChannels(
+    filter: UsageFilterParams,
+    sinceMs: number,
+    untilMs: number,
+    opts: QueryScopeOptions & { exclusiveUntil?: boolean } = {},
+  ): UsageObservabilityChannelAggregateRow[] {
+    const nowMs = opts.nowMs ?? Date.now();
+    const useRollups = opts.visibleSessionIds === undefined && !filter.sessionId;
+    type RawRow = {
+      channel_id: string;
+      channel_kind: string;
+      runtime: string;
+      canonical_model: string;
+      call_count: number;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      cache_write_tokens: number;
+      total_tokens: number;
+    };
+    let rows: RawRow[];
+    if (useRollups) {
+      const gran: 'hour' | 'day' =
+        sinceMs >= nowMs - usageLimits.defaultHourRollupDays * DAY_MS ? 'hour' : 'day';
+      const stepMs = gran === 'hour' ? HOUR_MS : DAY_MS;
+      const startBucket = gran === 'hour' ? floorHour(sinceMs) : floorDay(sinceMs);
+      const endBucket =
+        (gran === 'hour' ? floorHour(untilMs) : floorDay(untilMs)) -
+        (opts.exclusiveUntil ? stepMs : 0);
+      if (endBucket < startBucket) return [];
+      const where = this.buildRollupsWhere(gran, filter, startBucket, endBucket);
+      rows = this.db
+        .prepare(
+          `SELECT channel_id, MAX(channel_kind) AS channel_kind, runtime, canonical_model,
+                  COALESCE(SUM(call_count), 0) AS call_count,
+                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                  COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                  COALESCE(SUM(total_tokens), 0) AS total_tokens
+           FROM usage_rollups WHERE ${where.sql}
+           GROUP BY channel_id, runtime, canonical_model`,
+        )
+        .all(...where.params) as RawRow[];
+    } else {
+      const effectiveUntil = opts.exclusiveUntil ? untilMs - 1 : untilMs;
+      if (effectiveUntil < sinceMs) return [];
+      const where = this.buildCallsWhere(filter, sinceMs, effectiveUntil, opts.visibleSessionIds);
+      if (where.empty) return [];
+      rows = this.db
+        .prepare(
+          `SELECT channel_id, MAX(channel_kind) AS channel_kind, runtime, canonical_model,
+                  COUNT(*) AS call_count,
+                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                  COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                  COALESCE(SUM(total_tokens), 0) AS total_tokens
+           FROM usage_calls WHERE ${where.sql}
+           GROUP BY channel_id, runtime, canonical_model`,
+        )
+        .all(...where.params) as RawRow[];
+    }
+    return rows.map((r) => ({
+      channelId: r.channel_id,
+      channelKind: r.channel_kind as UsageChannelKind,
+      runtime: r.runtime,
+      canonicalModel: r.canonical_model,
+      calls: nonNegativeInt(r.call_count),
+      inputTokens: nonNegativeInt(r.input_tokens),
+      outputTokens: nonNegativeInt(r.output_tokens),
+      cacheReadTokens: nonNegativeInt(r.cache_read_tokens),
+      cacheWriteTokens: nonNegativeInt(r.cache_write_tokens),
+      totalTokens: nonNegativeInt(r.total_tokens),
     }));
   }
 }

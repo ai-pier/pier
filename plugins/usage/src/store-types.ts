@@ -1,4 +1,5 @@
 import type { ProviderProfile } from '@ai-pier/core';
+import type { UsageObservabilityChannelAggregateRow } from './observability-model.ts';
 import type { SessionHealthSourceInfo } from './session-health-disk.ts';
 import type {
   UsageCallRecord,
@@ -161,4 +162,10 @@ export interface UsageStoreLike {
     opts?: QueryScopeOptions,
     limit?: number,
   ): MaybePromise<UsageSessionCallItem[]>;
+  queryObservabilityChannels?(
+    filter: UsageFilterParams,
+    sinceMs: number,
+    untilMs: number,
+    opts?: QueryScopeOptions & { exclusiveUntil?: boolean },
+  ): MaybePromise<UsageObservabilityChannelAggregateRow[]>;
 }

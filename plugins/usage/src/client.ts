@@ -12,6 +12,20 @@ import type {
   UsageTimeseriesQuery,
   UsageTimeseriesResponse,
 } from './model.ts';
+import type { UsageObservabilityQuery, UsageObservabilityResponse } from './observability-model.ts';
+
+export type {
+  UsageObservabilityChannelAggregateRow,
+  UsageObservabilityChannelRow,
+  UsageObservabilityComparison,
+  UsageObservabilityComparisonBasis,
+  UsageObservabilityFlag,
+  UsageObservabilityQuery,
+  UsageObservabilityResponse,
+  UsageObservabilityStatus,
+  UsageObservabilityWeekBucket,
+  UsageObservabilityWindowMeta,
+} from './observability-model.ts';
 
 export interface UsageJsonClient {
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
@@ -112,6 +126,22 @@ export function buildUsageExportPath(query: UsageExportQuery = {}): string {
   return '/api/plugins/usage/export' + (params.size ? '?' + params : '');
 }
 
+export function buildUsageObservabilityPath(query: UsageObservabilityQuery = {}): string {
+  const params = new URLSearchParams();
+  if (query.weeks !== undefined) params.set('weeks', String(query.weeks));
+  if (query.tz) params.set('tz', query.tz);
+  if (query.device) params.set('device', query.device);
+  if (query.runtime) params.set('runtime', query.runtime);
+  if (query.channel) params.set('channel', query.channel);
+  if (query.model) params.set('model', query.model);
+  if (query.project) params.set('project', query.project);
+  if (query.includeSubagents === false) params.set('includeSubagents', '0');
+  if (query.accuracy && query.accuracy !== 'all') params.set('accuracy', query.accuracy);
+  if (query.scope) params.set('scope', query.scope);
+  if (query.refresh === true) params.set('refresh', '1');
+  return '/api/plugins/usage/observability' + (params.size ? '?' + params : '');
+}
+
 export class UsageClient {
   private readonly api: UsageJsonClient;
 
@@ -147,6 +177,15 @@ export class UsageClient {
     options: { signal?: AbortSignal } = {},
   ): Promise<UsageTimeseriesResponse> {
     return this.api.requestJson<UsageTimeseriesResponse>(buildUsageTimeseriesPath(query), {
+      signal: options.signal,
+    });
+  }
+
+  observability(
+    query: UsageObservabilityQuery = {},
+    options: { signal?: AbortSignal } = {},
+  ): Promise<UsageObservabilityResponse> {
+    return this.api.requestJson<UsageObservabilityResponse>(buildUsageObservabilityPath(query), {
       signal: options.signal,
     });
   }

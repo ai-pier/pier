@@ -27,6 +27,13 @@ import {
 import { StackedBarChart } from './StackedBarChart.tsx';
 import { UsageDashboardHeader } from './UsageDashboardHeader.tsx';
 import { UsageKpiGrid } from './UsageKpiGrid.tsx';
+import {
+  UsageObservabilityPanel,
+  UsageObservabilityWeeksSelect,
+  UsageViewTabs,
+  useObservabilityData,
+  type UsageObservabilityWeeks,
+} from './UsageObservabilityPanel.tsx';
 import { UsageRankingCard } from './UsageRankingCard.tsx';
 
 export interface PierUsageDashboardProps {
@@ -65,19 +72,9 @@ const SINGLE_DEVICE_SPLIT_TABS: readonly UsageSplitBy[] = ['channel', 'runtime',
 const MULTI_DEVICE_SPLIT_TABS: readonly UsageSplitBy[] = ['channel', 'device', 'runtime', 'model'];
 
 function deviceStatusTone(status?: string): 'good' | 'warn' | 'err' | 'muted' {
-  switch (status) {
-    case 'local':
-    case 'synced':
-      return 'good';
-    case 'offline_cached':
-    case 'syncing':
-    case 'pending':
-      return 'warn';
-    case 'error':
-      return 'err';
-    default:
-      return 'muted';
-  }
+  if (status === 'local' || status === 'synced') return 'good';
+  if (status === 'offline_cached' || status === 'syncing' || status === 'pending') return 'warn';
+  return status === 'error' ? 'err' : 'muted';
 }
 
 export function PierUsageDashboard({
@@ -103,6 +100,9 @@ export function PierUsageDashboard({
   );
 
   const [range, setRange] = useState<UsageRangePreset>(defaultRange);
+  const [viewTab, setViewTab] = useState<'overview' | 'observability'>('overview');
+  const [obsWeeks, setObsWeeks] = useState<UsageObservabilityWeeks>(8);
+  const [obsRefreshSignal, setObsRefreshSignal] = useState(0);
   const [groupBy, setGroupBy] = useState<UsageGroupBy>(defaultGroupBy);
   const [splitBy, setSplitBy] = useState<UsageSplitBy>(defaultSplitBy);
   const [device, setDevice] = useState(defaultDevice);
@@ -178,11 +178,27 @@ export function PierUsageDashboard({
     return () => controller.abort();
   }, [loadData]);
 
+  const obs = useObservabilityData({
+    api,
+    weeks: obsWeeks,
+    tz: resolvedTz,
+    device,
+    channel,
+    runtime,
+    model,
+    includeSubagents,
+    refreshSignal: obsRefreshSignal,
+  });
+  const obsWatchCount = (obs.data?.channelBreakdown ?? []).filter(
+    (r) => r.status === 'watch',
+  ).length;
+
   const handleRescan = async () => {
     setRescanning(true);
     setError('');
     try {
       await api.rescan({ full: false, ...(device && { deviceId: device }) });
+      setObsRefreshSignal((n) => n + 1);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -273,9 +289,19 @@ export function PierUsageDashboard({
           fleetCounts={fleetCounts}
           refreshing={refreshing}
           rescanning={rescanning}
-          onRefresh={() => void loadData(undefined, { refresh: true })}
+          onRefresh={() => {
+            setObsRefreshSignal((n) => n + 1);
+            void loadData(undefined, { refresh: true });
+          }}
           onRescan={() => void handleRescan()}
           onExport={(format) => void handleExport(format)}
+        />
+
+        <UsageViewTabs
+          viewTab={viewTab}
+          isEn={isEn}
+          watchCount={obsWatchCount}
+          onChange={setViewTab}
         />
 
         <PierQuotaOverview
@@ -288,25 +314,34 @@ export function PierUsageDashboard({
         />
 
         <section className="pier-usage-controls" aria-label={isEn ? 'Filters' : '筛选器'}>
-          <div
-            className="pier-usage-seg"
-            role="group"
-            aria-label={isEn ? 'Time range' : '时间窗口'}
-            data-testid="usage-range-switcher"
-          >
-            {DASHBOARD_RANGES.map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                className={range === preset ? 'is-active' : undefined}
-                aria-pressed={range === preset}
-                data-range={preset}
-                onClick={() => setRange(preset)}
-              >
-                {formatRangeLabel(preset, locale)}
-              </button>
-            ))}
-          </div>
+          {viewTab === 'observability' ? (
+            <UsageObservabilityWeeksSelect
+              weeks={obsWeeks}
+              locale={locale}
+              theme={theme}
+              onChange={setObsWeeks}
+            />
+          ) : (
+            <div
+              className="pier-usage-seg"
+              role="group"
+              aria-label={isEn ? 'Time range' : '时间窗口'}
+              data-testid="usage-range-switcher"
+            >
+              {DASHBOARD_RANGES.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className={range === preset ? 'is-active' : undefined}
+                  aria-pressed={range === preset}
+                  data-range={preset}
+                  onClick={() => setRange(preset)}
+                >
+                  {formatRangeLabel(preset, locale)}
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="pier-usage-filters">
             {isMultiDevice && (
@@ -463,78 +498,98 @@ export function PierUsageDashboard({
           </section>
         )}
 
-        {error && (
+        {error && viewTab === 'overview' && (
           <div className="pier-usage-error" role="alert">
             {error}
           </div>
         )}
 
-        <UsageKpiGrid
-          totals={totals}
-          pace={pace}
-          coverage={coverage}
-          isMultiDevice={isMultiDevice}
-          fleetCounts={fleetCounts}
-          locale={locale}
-        />
-
-        <section className="pier-usage-card" data-testid="usage-timeseries-card">
-          <div className="pier-usage-card-head">
-            <h2 className="pier-usage-card-title">
-              {isEn ? 'Usage Over Time' : '多通道分时用量趋势'}
-            </h2>
-            <div
-              className="pier-usage-seg"
-              role="group"
-              aria-label={isEn ? 'Split by' : '堆叠维度'}
-            >
-              {visibleSplitTabs.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  className={splitBy === s ? 'is-active' : undefined}
-                  aria-pressed={splitBy === s}
-                  data-splitby={s}
-                  onClick={() => setSplitBy(s)}
-                >
-                  {formatSplitLabel(s, locale)}
-                </button>
-              ))}
-            </div>
-          </div>
-          <StackedBarChart
-            buckets={timeseries?.buckets ?? []}
-            seriesKeys={timeseries?.seriesKeys ?? []}
-            granularity={timeseries?.granularity ?? 'day'}
+        {viewTab === 'observability' ? (
+          <UsageObservabilityPanel
+            mode="full"
+            data={obs.data}
+            loading={obs.loading}
+            error={obs.error}
             locale={locale}
-            theme={theme}
           />
-        </section>
+        ) : (
+          <>
+            <UsageKpiGrid
+              totals={totals}
+              pace={pace}
+              coverage={coverage}
+              isMultiDevice={isMultiDevice}
+              fleetCounts={fleetCounts}
+              locale={locale}
+            />
 
-        {timeseries?.heatmap && (
-          <section className="pier-usage-card" data-testid="usage-heatmap-card">
-            <div className="pier-usage-card-head">
-              <h2 className="pier-usage-card-title">
-                {isEn ? '53-Week Activity Heatmap' : '53 周日历热力图'}
-              </h2>
-            </div>
-            <ActivityHeatmap days={timeseries.heatmap} locale={locale} />
-          </section>
+            <UsageObservabilityPanel
+              mode="summary"
+              data={obs.data}
+              loading={obs.loading}
+              locale={locale}
+              onOpenFullView={() => setViewTab('observability')}
+            />
+
+            <section className="pier-usage-card" data-testid="usage-timeseries-card">
+              <div className="pier-usage-card-head">
+                <h2 className="pier-usage-card-title">
+                  {isEn ? 'Usage Over Time' : '多通道分时用量趋势'}
+                </h2>
+                <div
+                  className="pier-usage-seg"
+                  role="group"
+                  aria-label={isEn ? 'Split by' : '堆叠维度'}
+                >
+                  {visibleSplitTabs.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      className={splitBy === s ? 'is-active' : undefined}
+                      aria-pressed={splitBy === s}
+                      data-splitby={s}
+                      onClick={() => setSplitBy(s)}
+                    >
+                      {formatSplitLabel(s, locale)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <StackedBarChart
+                buckets={timeseries?.buckets ?? []}
+                seriesKeys={timeseries?.seriesKeys ?? []}
+                granularity={timeseries?.granularity ?? 'day'}
+                locale={locale}
+                theme={theme}
+              />
+            </section>
+
+            {timeseries?.heatmap && (
+              <section className="pier-usage-card" data-testid="usage-heatmap-card">
+                <div className="pier-usage-card-head">
+                  <h2 className="pier-usage-card-title">
+                    {isEn ? '53-Week Activity Heatmap' : '53 周日历热力图'}
+                  </h2>
+                </div>
+                <ActivityHeatmap days={timeseries.heatmap} locale={locale} />
+              </section>
+            )}
+
+            <UsageRankingCard
+              summary={summary}
+              loading={loading}
+              groupBy={groupBy}
+              onGroupByChange={setGroupBy}
+              groupTabs={visibleGroupTabs}
+              splitBy={splitBy}
+              seriesIndexByKey={seriesIndexByKey}
+              locale={locale}
+              theme={theme}
+              onSelectSession={onSelectSession}
+              onSelectDevice={(id) => setDevice((cur) => (cur === id ? '' : id))}
+            />
+          </>
         )}
-
-        <UsageRankingCard
-          summary={summary}
-          loading={loading}
-          groupBy={groupBy}
-          onGroupByChange={setGroupBy}
-          groupTabs={visibleGroupTabs}
-          splitBy={splitBy}
-          seriesIndexByKey={seriesIndexByKey}
-          locale={locale}
-          theme={theme}
-          onSelectSession={onSelectSession}
-          onSelectDevice={(id) => setDevice((cur) => (cur === id ? '' : id))}
-        />
       </div>
     </div>
   );

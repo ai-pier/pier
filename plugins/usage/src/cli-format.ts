@@ -9,6 +9,7 @@ import type {
   UsageTimeseriesResponse,
   UsageTokenMetrics,
 } from './model.ts';
+import type { UsageObservabilityResponse } from './observability-model.ts';
 
 export function formatCompactTokens(n: number): string {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
@@ -249,6 +250,77 @@ export function formatSessionText(data: UsageSessionResponse): string {
           formatCompactTokens(c.metrics.cacheReadTokens),
           formatPercent(c.metrics.cacheHitRate),
           String(c.metrics.callCount),
+        ]),
+      ),
+    );
+  }
+  return lines.join('\n') + '\n';
+}
+
+function formatNullablePercent(rate: number | null): string {
+  return rate === null ? '-' : `${(rate * 100).toFixed(1)}%`;
+}
+
+function formatDeltaPp(deltaPp: number | null): string {
+  if (deltaPp === null) return '-';
+  return `${deltaPp > 0 ? '+' : ''}${deltaPp.toFixed(1)}pp`;
+}
+
+export function formatObservabilityText(data: UsageObservabilityResponse): string {
+  const c = data.comparison;
+  const lines: string[] = [
+    `AI Pier Usage Observability (${data.window.weeks}w · ${data.window.tz})`,
+    `Hit Rate: ${formatNullablePercent(c.comparedCacheHitRate)} (${formatDeltaPp(c.cacheHitRateDeltaPp)})  |  Avg Uncached/Call: ${formatCompactTokens(c.comparedAvgUncachedInputPerCall)}${c.avgUncachedInputRatio !== null ? ` (${c.avgUncachedInputRatio}x)` : ''}  |  Avg Input/Call: ${formatCompactTokens(c.comparedAvgInputPerCall)}${c.avgInputRatio !== null ? ` (${c.avgInputRatio}x)` : ''}  |  Cache Saved (this wk): ${formatCompactTokens(c.cacheSavedTokens)}`,
+  ];
+  if (c.currentWeekLowSample) {
+    lines.push(
+      `Note: Current week (${c.currentWeekStart}) has ${c.currentWeekCalls} calls (<5); weekly deltas reference ${c.comparedWeekStart} vs ${c.previousWeekStart}.`,
+    );
+  }
+  lines.push('');
+  lines.push(
+    renderTable(
+      ['WEEK', 'CALLS', 'HIT%', 'WRITE%', 'AVG_IN', 'AVG_UNCACHED', 'AVG_OUT', 'SAVED'],
+      data.weeks.map((w) => [
+        `${w.weekStart}${w.isCurrentWeek ? '*' : ''}`,
+        String(w.calls),
+        formatNullablePercent(w.cacheHitRate),
+        formatNullablePercent(w.cacheWriteRate),
+        formatCompactTokens(w.avgInputPerCall),
+        formatCompactTokens(w.avgUncachedInputPerCall),
+        formatCompactTokens(w.avgOutputPerCall),
+        formatCompactTokens(w.cacheReadTokens),
+      ]),
+    ),
+  );
+  lines.push('');
+  if (data.channelBreakdown.length === 0) {
+    lines.push('No channel/model calls observed in the last 7 days.');
+  } else {
+    lines.push('Channel x Runtime x Model (7d vs prev 7d):');
+    lines.push(
+      renderTable(
+        [
+          'MODEL',
+          'CHANNEL',
+          'RUNTIME',
+          'CALLS',
+          'HIT%',
+          'DELTA',
+          'AVG_UNCACHED',
+          'AVG_IN',
+          'STATUS',
+        ],
+        data.channelBreakdown.map((r) => [
+          r.model,
+          r.channelLabel,
+          r.runtime,
+          String(r.calls),
+          formatNullablePercent(r.cacheHitRate),
+          formatDeltaPp(r.deltaPp),
+          formatCompactTokens(r.avgUncachedInputPerCall),
+          formatCompactTokens(r.avgInputPerCall),
+          r.flags.length > 0 ? `${r.status} (${r.flags.join(',')})` : r.status,
         ]),
       ),
     );

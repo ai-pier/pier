@@ -6,11 +6,16 @@ import {
   formatBreakdownText,
   formatChannelsText,
   formatDevicesText,
+  formatObservabilityText,
   formatSessionsText,
   formatSessionText,
   formatSummaryText,
   formatTimeseriesText,
 } from './cli-format.ts';
+import {
+  USAGE_OBSERVABILITY_MAX_WEEKS,
+  USAGE_OBSERVABILITY_MIN_WEEKS,
+} from './observability-model.ts';
 import { formatCallsCsv, formatSummaryCsv } from './export-format.ts';
 import {
   usageExportFormats,
@@ -433,6 +438,64 @@ export function registerCli(ctx: PierPluginCliContext) {
         }),
       );
     });
+
+  usageCmd
+    .command('observability')
+    .description('查看按周缓存命中率、单次输入效率与通道×模型跨通道对照')
+    .option(
+      '--weeks <n>',
+      `统计周数（${USAGE_OBSERVABILITY_MIN_WEEKS}..${USAGE_OBSERVABILITY_MAX_WEEKS}，默认 8）`,
+    )
+    .option('--tz <iana>', '时区（如 Asia/Shanghai、UTC）')
+    .option('--device <id>', '按设备 ID 筛选（支持 local 表示本机 Hub）')
+    .option('--runtime <id>', '按运行时 ID 筛选')
+    .option('--channel <id>', '按通道 ID 筛选')
+    .option('--model <name>', '按模型名称筛选')
+    .option('--no-subagents', '排除子 Agent 会话用量')
+    .option('--refresh', '查询前主动同步在线远端设备增量用量')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (
+        rawOpts: {
+          weeks?: string;
+          tz?: string;
+          device?: string;
+          runtime?: string;
+          channel?: string;
+          model?: string;
+          subagents?: boolean;
+          refresh?: boolean;
+          json?: boolean;
+        },
+        cmd: Command,
+      ) => {
+        const opts = mergeSubcommandOpts(rawOpts, cmd);
+        let weeks: number | undefined;
+        if (opts.weeks !== undefined) {
+          const parsed = parsePositiveInt(opts.weeks, '--weeks');
+          if (parsed < USAGE_OBSERVABILITY_MIN_WEEKS || parsed > USAGE_OBSERVABILITY_MAX_WEEKS) {
+            throw new PierPluginCliError(
+              'invalid_argument',
+              `Option --weeks must be between ${USAGE_OBSERVABILITY_MIN_WEEKS} and ${USAGE_OBSERVABILITY_MAX_WEEKS}, got "${opts.weeks}".`,
+              { exitCode: 2, recoverable: true },
+            );
+          }
+          weeks = parsed;
+        }
+        const res = await client().observability({
+          ...(weeks !== undefined && { weeks }),
+          ...(opts.tz && { tz: opts.tz }),
+          ...(opts.device && { device: opts.device }),
+          ...(opts.runtime && { runtime: opts.runtime }),
+          ...(opts.channel && { channel: opts.channel }),
+          ...(opts.model && { model: opts.model }),
+          ...(opts.subagents === false && { includeSubagents: false }),
+          ...(opts.refresh && { refresh: true }),
+        });
+        if (opts.json) output(res);
+        else process.stdout.write(formatObservabilityText(res));
+      },
+    );
 
   attachQuotaCommand(usageCmd, ctx);
   registerQuotaCli(ctx);

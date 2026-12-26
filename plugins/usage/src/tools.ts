@@ -2,10 +2,15 @@ import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
 import type { PluginAgentToolDefinition } from '@ai-pier/core/plugin';
 import {
+  buildUsageObservabilityPath,
   buildUsageSessionPath,
   buildUsageSummaryPath,
   buildUsageTimeseriesPath,
 } from './client.ts';
+import {
+  USAGE_OBSERVABILITY_MAX_WEEKS,
+  USAGE_OBSERVABILITY_MIN_WEEKS,
+} from './observability-model.ts';
 import { buildQuotaOverviewPath, buildSessionQuotaPath } from './quota-client.ts';
 import {
   usageAccuracies,
@@ -85,6 +90,22 @@ const inputs = {
       .optional()
       .describe('Include 53-week daily activity heatmap (default true).'),
   }),
+  usage_observability: z.strictObject({
+    weeks: z
+      .number()
+      .int()
+      .min(USAGE_OBSERVABILITY_MIN_WEEKS)
+      .max(USAGE_OBSERVABILITY_MAX_WEEKS)
+      .optional()
+      .describe('Number of Monday-aligned weeks to return (2..26, default 8).'),
+    tz: filterFields.tz,
+    device: filterFields.device,
+    runtime: filterFields.runtime,
+    channel: filterFields.channel,
+    model: filterFields.model,
+    includeSubagents: filterFields.includeSubagents,
+    accuracy: filterFields.accuracy,
+  }),
   usage_session: z.strictObject({
     sessionId: z.string().min(1).max(200).describe('Full Pier session ID.'),
     device: z.string().max(128).optional().describe('Optional device ID filter.'),
@@ -124,7 +145,10 @@ const inputs = {
 
 type ToolName = keyof typeof inputs;
 
-const metadata: Record<ToolName, { title: string; description: string }> = {
+const metadata: Record<
+  ToolName,
+  { title: string; description: string; exposure?: 'eager' | 'deferred' }
+> = {
   usage_summary: {
     title: 'Multi-Channel Token Usage Summary',
     description:
@@ -134,6 +158,12 @@ const metadata: Record<ToolName, { title: string; description: string }> = {
     title: 'Token Usage Time Series & Heatmap',
     description:
       'Read hourly or daily token usage time series optionally split by channel/runtime/model/device, plus a 53-week daily activity heatmap.',
+  },
+  usage_observability: {
+    title: 'Weekly Cache & Input Efficiency Observability',
+    description:
+      'Read passive weekly cache hit rate trends, average total vs uncached input tokens per call, and 7-day channel x runtime x model efficiency comparison.',
+    exposure: 'deferred',
   },
   usage_session: {
     title: 'Single Session Token Usage',
@@ -156,6 +186,7 @@ export const usageTools: PluginAgentToolDefinition[] = (Object.keys(inputs) as T
       title: info.title,
       description: info.description,
       access: 'read',
+      ...(info.exposure && { exposure: info.exposure }),
       annotations: { ...readOnlyAnnotations },
       inputSchema: z.toJSONSchema(schema, { target: 'draft-7', io: 'input' }),
       handler(args, ctx) {
@@ -168,6 +199,10 @@ export const usageTools: PluginAgentToolDefinition[] = (Object.keys(inputs) as T
           url = buildUsageSummaryPath(parsed.data as z.infer<typeof inputs.usage_summary>);
         } else if (name === 'usage_timeseries') {
           url = buildUsageTimeseriesPath(parsed.data as z.infer<typeof inputs.usage_timeseries>);
+        } else if (name === 'usage_observability') {
+          url = buildUsageObservabilityPath(
+            parsed.data as z.infer<typeof inputs.usage_observability>,
+          );
         } else if (name === 'quota_read') {
           const data = parsed.data as z.infer<typeof inputs.quota_read>;
           url = data.sessionId

@@ -316,6 +316,8 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/succession-web.test.ts': 6,
     'tests/message-order-web.test.ts': 6,
     'tests/usage-ui-redesign-web.test.ts': 6,
+    'plugins/usage/test/observability-web.test.ts': 7,
+    'plugins/usage/test/observability.test.ts': 5,
     'tests/custom-select-web.test.ts': 6,
     'tests/multi-hub-uplink-web.test.ts': 6,
     'tests/matters-standalone-hint-web.test.ts': 6,
