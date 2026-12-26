@@ -584,6 +584,14 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
   }
   return request;
 }
+const eagerMatterToolNames: ReadonlySet<Name> = new Set([
+  'matters_list',
+  'matter_context',
+  'matter_session_note',
+  'matter_assign',
+  'matter_delegate',
+  'matter_escalate',
+]);
 export const matterTools: PluginAgentToolDefinition[] = [
   ...(Object.keys(inputs) as Name[]).map<PluginAgentToolDefinition>((name) => {
     const schema = inputs[name];
@@ -592,6 +600,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
       name,
       ...info,
       access: info.annotations.readOnlyHint ? 'read' : 'read-write',
+      ...(eagerMatterToolNames.has(name) && { exposure: 'eager' as const }),
       inputSchema: z.toJSONSchema(schema, { target: 'draft-7', io: 'input' }),
       handler(args, ctx) {
         const result = schema.safeParse(args);

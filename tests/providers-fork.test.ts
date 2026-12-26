@@ -1003,11 +1003,24 @@ test('Agent-First CLI parity, pluggable CLI extensions, and full MCP toolset', a
     try {
       const readTools = (await readMcp.listTools()).tools.map((t) => t.name);
       assert.ok(readTools.includes('providers_list'));
-      assert.ok(readTools.includes('provider_models'));
-      assert.ok(readTools.includes('session_shares_list'));
+      assert.ok(readTools.includes('pier_tools_search'));
+      assert.ok(readTools.includes('pier_tool_call'));
       assert.equal(readTools.includes('provider_upsert'), false);
       assert.equal(readTools.includes('session_fork'), false);
       assert.equal(readTools.includes('session_share_create'), false);
+
+      const searchRes = await readMcp.request(
+        { method: 'tools/call', params: { name: 'pier_tools_search', arguments: { limit: 50 } } },
+        CallToolResultSchema,
+      );
+      const deferredNames = (
+        (searchRes.structuredContent?.tools ?? []) as Array<{ name: string }>
+      ).map((t) => t.name);
+      assert.ok(deferredNames.includes('provider_models'));
+      assert.ok(deferredNames.includes('session_shares_list'));
+      assert.equal(deferredNames.includes('provider_upsert'), false);
+      assert.equal(deferredNames.includes('session_fork'), false);
+      assert.equal(deferredNames.includes('session_share_create'), false);
     } finally {
       await readMcp.close();
     }

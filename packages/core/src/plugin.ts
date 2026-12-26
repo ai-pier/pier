@@ -75,6 +75,8 @@ export type * from './topology.ts';
 export { pluginScopes } from './plugin-device.ts';
 export type * from './plugin-web.ts';
 export * from './plugin-cli-error.ts';
+export * from './plugin-tools.ts';
+import type { AgentToolCallEvent, PluginAgentToolDefinition } from './plugin-tools.ts';
 export const pluginProtocolVersion = 1;
 export const pluginIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const pluginToolNamePattern = /^[a-z][a-z0-9_]{1,63}$/;
@@ -95,43 +97,6 @@ export interface PierPluginSkillBundle {
   references?: Readonly<Record<string, string | (() => string | Promise<string>)>>;
 }
 
-/** Completion metadata only. Access is the tool's declared permission requirement. */
-export interface AgentToolCallEvent {
-  readonly toolName: string;
-  readonly pluginId?: string;
-  readonly access: PierMcpAccess;
-  readonly sessionId?: string;
-  readonly durationMs: number;
-  readonly ok: boolean;
-  readonly errorCode?: string;
-  readonly at: string;
-}
-
-export interface PluginAgentToolDescriptor {
-  name: string;
-  title: string;
-  description: string;
-  access: PierMcpAccess;
-  inputSchema: Record<string, unknown>;
-  annotations?: {
-    title?: string;
-    readOnlyHint?: boolean;
-    destructiveHint?: boolean;
-    idempotentHint?: boolean;
-    openWorldHint?: boolean;
-  };
-}
-export interface PluginAgentToolContext {
-  access: PierMcpAccess;
-  request(input: {
-    method: 'POST' | 'PATCH' | 'GET' | 'PUT' | 'DELETE';
-    url: string;
-    payload?: object;
-  }): Promise<object>;
-}
-export interface PluginAgentToolDefinition extends PluginAgentToolDescriptor {
-  handler(args: Record<string, unknown>, ctx: PluginAgentToolContext): object | Promise<object>;
-}
 export interface PierPluginWebAsset {
   entryFile: string;
   cssFile?: string;

@@ -52,12 +52,12 @@ async function fixture(t: TestContext, plugins?: readonly PierPlugin[]) {
     (await run(process.execPath, [cli, ...args], { env: { ...process.env, ...env } })).stdout;
   const commandWithStderr = async (...args: string[]) =>
     run(process.execPath, [cli, ...args], { env: { ...process.env, ...env } });
-  async function discover(access: string) {
+  async function discover(access: string, toolsMode?: 'compact' | 'full') {
     const mcp = new Client({ name: 'plugin-test', version: '1' });
     await mcp.connect(
       new StdioClientTransport({
         command: process.execPath,
-        args: [cli, 'mcp', '--access', access],
+        args: [cli, 'mcp', '--access', access, ...(toolsMode ? ['--tools', toolsMode] : [])],
         env,
         stderr: 'pipe',
       }),
@@ -72,13 +72,16 @@ async function fixture(t: TestContext, plugins?: readonly PierPlugin[]) {
 }
 test('empty Hub and real workspace have no plugin effects', async (t) => {
   const { stateDir, api, baseUrl, hub, command, discover } = await fixture(t);
-  for (const [access, count] of [
-    ['read', 9],
-    ['read-write', 21],
+  for (const [access, compactCount, fullCount] of [
+    ['read', 7, 9],
+    ['read-write', 11, 21],
   ] as const) {
     const tools = await discover(access);
-    assert.equal(tools.length, count);
+    assert.equal(tools.length, compactCount);
     assert.ok(tools.every((tool) => !tool.name.startsWith('matter')));
+    const fullTools = await discover(access, 'full');
+    assert.equal(fullTools.length, fullCount);
+    assert.ok(fullTools.every((tool) => !tool.name.startsWith('matter')));
   }
   assert.deepEqual(await api.plugins(), []);
   assert.deepEqual(await api.pluginAgentTools('read-write'), []);
@@ -147,9 +150,15 @@ test('tool discovery preserves JSON Schema and enforces read mode, request valid
       },
     },
   ]);
-  const tools = await discover('read');
+  const tools = await discover('read', 'full');
   assert.equal(tools.length, 10);
   assert.deepEqual(tools.find((tool) => tool.name === 'sample_lookup')?.inputSchema, schema);
+  const compactTools = await discover('read');
+  assert.equal(compactTools.length, 7);
+  assert.equal(
+    compactTools.some((tool) => tool.name === 'sample_lookup'),
+    false,
+  );
   assert.deepEqual(await api.callPluginAgentTool('sample_lookup', { n: 2 }, 'read'), { n: 2 });
   await assert.rejects(() => api.callPluginAgentTool('sample_lookup', { n: 1 }, 'read'), {
     status: 400,
@@ -213,7 +222,16 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
     await assert.rejects(() => guest.requestJson(path), { status: 403 });
   }
   await assert.rejects(() => api.requestJson('/api/plugins/missing/web/entry.js'), { status: 404 });
-  const tools = await discover('read');
+  const compactTools = await discover('read');
+  assert.equal(compactTools.length, 10);
+  assert.deepEqual(
+    compactTools
+      .map((t) => t.name)
+      .filter((n) => n.startsWith('matter'))
+      .sort(),
+    ['matter_context', 'matter_delegations', 'matters_list'],
+  );
+  const tools = await discover('read', 'full');
   assert.equal(tools.length, 20);
   assert.deepEqual(
     tools

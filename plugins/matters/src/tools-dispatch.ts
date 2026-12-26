@@ -120,6 +120,7 @@ export const matterDispatchTool: PluginAgentToolDefinition = {
   description:
     '按用户偏好和上下文选择。同线可用 session_send 接力（组外先 matter_assign），独立并行或隔离时可新开。默认继承主控配置，支持 role/risk/needs/budget 路由透传与只读 contextRefs，childRole 可设 coordinator，完成后回调验收。',
   access: 'read-write',
+  exposure: 'eager',
   annotations: {
     readOnlyHint: false,
     destructiveHint: true,

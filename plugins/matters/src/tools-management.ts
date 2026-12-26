@@ -182,6 +182,7 @@ export const matterManagementTools: PluginAgentToolDefinition[] = [
     description:
       '只读查询托管单列表，支持按 matterId、status、supervisorSessionId、childSessionId 或 onlyOpen（仅未完结）筛选。',
     access: 'read',
+    exposure: 'eager',
     annotations: readOnly,
     inputSchema: z.toJSONSchema(matterDelegationsInputSchema, { target: 'draft-7', io: 'input' }),
     handler(args, ctx) {
@@ -207,6 +208,7 @@ export const matterManagementTools: PluginAgentToolDefinition[] = [
     description:
       '将已确认的项目目标、仓库规范、架构决策或阶段结论按 key 写入事项共享记忆，供同组及下级子事项会话按需继承读取。',
     access: 'read-write',
+    exposure: 'eager',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,

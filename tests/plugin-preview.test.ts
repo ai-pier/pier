@@ -699,10 +699,20 @@ testPackedPlugin(
     );
     try {
       const toolNames = (await mcp.listTools()).tools.map((item) => item.name);
-      assert.ok(toolNames.includes('preview_targets'));
-      assert.ok(toolNames.includes('preview_open'));
-      assert.ok(toolNames.includes('preview_snapshot'));
-      assert.ok(toolNames.includes('preview_close'));
+      assert.ok(toolNames.includes('pier_tools_search'));
+      assert.ok(toolNames.includes('pier_tool_call'));
+      const searchRes = await mcp.callTool({
+        name: 'pier_tools_search',
+        arguments: { prefix: 'preview_', limit: 20 },
+      });
+      const searchPayload = JSON.parse(
+        (searchRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}',
+      ) as { tools?: Array<{ name: string }> };
+      const previewNames = (searchPayload.tools ?? []).map((item) => item.name);
+      assert.ok(previewNames.includes('preview_targets'));
+      assert.ok(previewNames.includes('preview_open'));
+      assert.ok(previewNames.includes('preview_snapshot'));
+      assert.ok(previewNames.includes('preview_close'));
     } finally {
       await mcp.close();
     }

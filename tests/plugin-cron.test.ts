@@ -1092,8 +1092,23 @@ test(
       }),
     );
     try {
-      const readTools = (await mcpRead.listTools()).tools
-        .filter((tool) => tool.name.startsWith('cron_'))
+      const readListed = (await mcpRead.listTools()).tools.map((tool) => tool.name);
+      assert.ok(readListed.includes('pier_tools_search'));
+      assert.equal(
+        readListed.some((name) => name.startsWith('cron_')),
+        false,
+      );
+      const readSearch = await mcpRead.callTool({
+        name: 'pier_tools_search',
+        arguments: { prefix: 'cron_', limit: 20 },
+      });
+      const readTools = (
+        (
+          JSON.parse(
+            (readSearch.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}',
+          ) as { tools?: Array<{ name: string }> }
+        ).tools ?? []
+      )
         .map((tool) => tool.name)
         .sort();
       assert.deepEqual(readTools, ['cron_history', 'cron_list']);
@@ -1115,8 +1130,20 @@ test(
       }),
     );
     try {
-      const rwTools = (await mcpRw.listTools()).tools
-        .filter((tool) => tool.name.startsWith('cron_'))
+      const rwListed = (await mcpRw.listTools()).tools.map((tool) => tool.name);
+      assert.ok(rwListed.includes('pier_tools_search'));
+      assert.ok(rwListed.includes('pier_tool_call'));
+      const rwSearch = await mcpRw.callTool({
+        name: 'pier_tools_search',
+        arguments: { prefix: 'cron_', limit: 20 },
+      });
+      const rwTools = (
+        (
+          JSON.parse(
+            (rwSearch.content as Array<{ type: string; text?: string }>)[0]?.text ?? '{}',
+          ) as { tools?: Array<{ name: string }> }
+        ).tools ?? []
+      )
         .map((tool) => tool.name)
         .sort();
       assert.deepEqual(rwTools, [

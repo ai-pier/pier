@@ -1,7 +1,8 @@
-import type { PierMcpAccess, StdioMcpServer } from '@ai-pier/core';
+import type { PierMcpAccess, PierMcpToolsMode, StdioMcpServer } from '@ai-pier/core';
 
 export interface PierMcpConfigOptions {
   access?: PierMcpAccess;
+  tools?: PierMcpToolsMode;
   /** Local public ID of the runtime session owning this MCP process. */
   sessionId?: string;
   /** Creation request before the runtime has returned its session ID. */
@@ -15,6 +16,7 @@ export interface PierMcpConfigOptions {
 /** MCP host configuration for runtimes managed by the caller. */
 export function pierMcpServers({
   access = 'read',
+  tools,
   sessionId,
   requestId,
   command = 'pier',
@@ -24,7 +26,7 @@ export function pierMcpServers({
   return {
     pier_sessions: {
       command,
-      args: [...args, 'mcp', '--access', access],
+      args: [...args, 'mcp', '--access', access, ...(tools ? ['--tools', tools] : [])],
       ...((env || sessionId || requestId) && {
         env: {
           ...env,

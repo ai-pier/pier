@@ -670,10 +670,16 @@ test(
     );
     try {
       const listed = (await mcp.listTools()).tools;
-      const filesToolNames = listed
-        .map((tool) => tool.name)
-        .filter((name) => name.startsWith('files_'))
-        .sort();
+      assert.ok(listed.some((tool) => tool.name === 'pier_tools_search'));
+      const searchRes = await mcp.callTool({
+        name: 'pier_tools_search',
+        arguments: { prefix: 'files_', limit: 20 },
+      });
+      const searchContent = searchRes.content as Array<{ type: string; text?: string }>;
+      const searchPayload = JSON.parse(searchContent[0]?.text ?? '{}') as {
+        tools?: Array<{ name: string }>;
+      };
+      const filesToolNames = (searchPayload.tools ?? []).map((tool) => tool.name).sort();
       assert.deepEqual(filesToolNames, ['files_read', 'files_search', 'files_tree']);
       const readToolResult = await mcp.callTool({
         name: 'files_read',

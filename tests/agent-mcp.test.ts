@@ -78,36 +78,19 @@ test(
       CallToolResultSchema.parse(await mcp.callTool({ name, arguments: args }));
     const { tools } = await mcp.listTools();
     const mutatingTools = new Set([
-      'provider_remove',
-      'provider_upsert',
-      'route_preference_delete',
-      'route_preference_reset',
-      'route_preference_set',
+      'pier_tool_call',
       'session_fork',
       'session_send',
-      'session_share_create',
-      'session_share_revoke',
       'workspace_session_create',
     ]);
-    const nonIdempotentTools = new Set(['session_share_create']);
     assert.deepEqual(tools.map((t) => t.name).sort(), [
       'operation_get',
-      'provider_models',
-      'provider_probe',
-      'provider_remove',
-      'provider_upsert',
+      'pier_tool_call',
+      'pier_tools_search',
       'providers_list',
-      'route_preference_delete',
-      'route_preference_list',
-      'route_preference_reset',
-      'route_preference_set',
-      'route_recommend',
       'session_fork',
       'session_read',
       'session_send',
-      'session_share_create',
-      'session_share_revoke',
-      'session_shares_list',
       'session_wait',
       'sessions_find',
       'workspace_devices',
@@ -115,8 +98,27 @@ test(
     ]);
     for (const tool of tools) {
       assert.equal(tool.annotations?.readOnlyHint, !mutatingTools.has(tool.name));
-      assert.equal(tool.annotations?.idempotentHint, !nonIdempotentTools.has(tool.name));
+      if (tool.name !== 'pier_tool_call') {
+        assert.equal(tool.annotations?.idempotentHint, true);
+      }
     }
+    const deferred = await call('pier_tools_search', { limit: 50 });
+    assert.equal(deferred.isError, undefined);
+    const deferredList = (deferred.structuredContent?.tools ?? []) as Array<{ name: string }>;
+    assert.deepEqual(deferredList.map((t) => t.name).sort(), [
+      'provider_models',
+      'provider_probe',
+      'provider_remove',
+      'provider_upsert',
+      'route_preference_delete',
+      'route_preference_list',
+      'route_preference_reset',
+      'route_preference_set',
+      'route_recommend',
+      'session_share_create',
+      'session_share_revoke',
+      'session_shares_list',
+    ]);
     const find = await call('sessions_find', { query: 'MCP', agent: 'claude', limit: 1 });
     const [{ id: sessionId }] = (await service.list()).sessions;
     assert.equal(find.isError, undefined);
@@ -719,12 +721,26 @@ test(
 
     const { tools } = await mcp.listTools();
     const names = tools.map((item) => item.name);
-    assert.ok(names.includes('echo_probe'), 'daemon plugin MCP tool must still be discoverable');
+    assert.ok(names.includes('pier_tools_search'), 'compact mode must expose pier_tools_search');
+    assert.ok(names.includes('pier_tool_call'), 'compact mode must expose pier_tool_call');
+    assert.equal(
+      names.includes('echo_probe'),
+      false,
+      'plugin tools without explicit exposure default to deferred in compact mode',
+    );
     assert.equal(
       names.includes('session_send'),
       false,
       '--access read must omit mutating core tools',
     );
+    const discovered = CallToolResultSchema.parse(
+      await mcp.callTool({ name: 'pier_tools_search', arguments: { prefix: 'echo_' } }),
+    );
+    assert.equal(discovered.isError, undefined);
+    const discoveredNames = (
+      (discovered.structuredContent?.tools ?? []) as Array<{ name: string }>
+    ).map((item) => item.name);
+    assert.deepEqual(discoveredNames, ['echo_probe']);
 
     const probeResult = CallToolResultSchema.parse(
       await mcp.callTool({ name: 'echo_probe', arguments: { value: 'zero-plugin-load' } }),
@@ -852,10 +868,17 @@ test(
     const byId = new Map(responses.map((item) => [item.id, item]));
     assert.equal(responses.length, 3, `expected 3 JSON-RPC responses, got: ${pipeStdout}`);
     assert.ok(byId.get(10)?.result?.protocolVersion, 'initialize response must be flushed');
-    const listedTools = (byId.get(11)?.result?.tools as Array<{ name: string }>) ?? [];
+    const listedTools =
+      (byId.get(11)?.result?.tools as Array<{ name: string; description?: string }>) ?? [];
+    const searchMeta = listedTools.find((item) => item.name === 'pier_tools_search');
     assert.ok(
-      listedTools.some((item) => item.name === 'echo_probe'),
-      'tools/list response must include daemon plugin tool even under half-close',
+      searchMeta,
+      'tools/list response must include pier_tools_search even under half-close',
+    );
+    assert.match(
+      searchMeta.description ?? '',
+      /\becho\(1\)/,
+      'tools/list response must include daemon plugin domain summary even under half-close',
     );
     const callRes = byId.get(12)?.result as {
       isError?: boolean;
