@@ -197,14 +197,18 @@ export function currentQuotaSnapshot(view: QuotaView): RuntimeQuotaSnapshot | un
 }
 
 /**
- * True when a view declares active quota queries unsupported and carries neither
- * window data nor an error signal. Such empty views are filtered out of display lists.
+ * True when a view declares active quota queries unsupported (via `capabilities.active`
+ * or `current.reason === 'unsupported'`) and carries neither window data nor an error
+ * signal. Such empty views are filtered out of display lists.
  */
 export function isHiddenUnsupportedQuotaView(view: QuotaView): boolean {
   if (view.current.kind === 'failed') return false;
   const snapshot = currentQuotaSnapshot(view);
   if ((snapshot?.windows.length ?? 0) > 0) return false;
-  return view.capabilities?.active === 'unsupported';
+  return (
+    view.capabilities?.active === 'unsupported' ||
+    (view.current.kind === 'unavailable' && view.current.reason === 'unsupported')
+  );
 }
 
 function ownerLabel(owner: QuotaOwner): string {
@@ -229,7 +233,9 @@ function ownerMatchesSession(
 
 /**
  * Match cooldown-affected HUD sessions owned by a quota account, including all merged
- * `owners` when multiple runtimes on the same device share one `quotaScopeId`.
+ * `owners` when multiple runtimes on the same device share one verified quota pool.
+ * Local sessions (without `session.device`) only match when `localDeviceId` is known
+ * and equals `account.deviceId`, matching `resolveSessionCooldown` device isolation.
  */
 export function matchAffectedSessions(
   account: Pick<HudQuotaAccount, 'deviceId' | 'owner' | 'owners'>,
@@ -241,7 +247,7 @@ export function matchAffectedSessions(
   return sessions.filter((entry) => {
     if (entry.status !== 'cooldown' && !entry.cooldown) return false;
     const deviceId = entry.session.device?.id ?? localDeviceId;
-    if (deviceId && deviceId !== account.deviceId) return false;
+    if (!deviceId || deviceId !== account.deviceId) return false;
     const provider = normalizeRoutingProvider(entry.session.provider);
     if (ownerMatchesSession(account.owner, entry.session.agent, provider, nativeProvider)) {
       return true;
@@ -372,14 +378,28 @@ function compareQuotaCandidate(a: QuotaAccountCandidate, b: QuotaAccountCandidat
   return a.fetchedMs - b.fetchedMs;
 }
 
+const PLACEHOLDER_QUOTA_SCOPE_IDS = new Set([
+  'default',
+  'native',
+  'local',
+  'unknown',
+  'unverified',
+  'none',
+]);
+
 function quotaMergeKey(deviceId: string, view: QuotaView): string | undefined {
+  if (view.current.kind === 'unavailable' && view.current.reason === 'scope-unverified') {
+    return undefined;
+  }
   const scopeId = view.target.quotaScopeId.trim();
-  if (!scopeId) return undefined;
+  if (!scopeId || PLACEHOLDER_QUOTA_SCOPE_IDS.has(scopeId.toLowerCase())) return undefined;
+  const generation = view.target.accountGeneration?.trim() ?? '';
+  if (!generation) return undefined;
   const owner = view.target.owner;
   if (owner.kind === 'runtime') {
-    return `runtime|${deviceId}|${scopeId}`;
+    return JSON.stringify(['runtime-pool', deviceId, scopeId, generation]);
   }
-  return `provider|${deviceId}|${owner.providerId}|${scopeId}`;
+  return JSON.stringify(['provider-pool', deviceId, owner.providerId, scopeId, generation]);
 }
 
 function mergeDistinctOwners(

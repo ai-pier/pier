@@ -1,4 +1,4 @@
-import type { QuotaOverviewItem, QuotaView, QuotaWindow } from '@ai-pier/core';
+import type { QuotaOverviewItem, QuotaOwner, QuotaView, QuotaWindow } from '@ai-pier/core';
 import type { HudQuotaAccount, QuotaOverviewSnapshot } from '@ai-pier/sdk';
 import type { RuntimeArchetypeId } from './character-identity.ts';
 import {
@@ -205,11 +205,22 @@ function observedTimestampMs(view: QuotaView | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function worldOwnerKey(owner: QuotaOwner): string {
+  return owner.kind === 'runtime' ? `runtime:${owner.agent}` : `provider:${owner.providerId}`;
+}
+
 function collectCandidates(quota: QuotaOverviewSnapshot): {
   candidates: CandidateViewRecord[];
   hiddenCount: number;
 } {
   const accountByKey = new Map(quota.accounts.map((acc) => [acc.key, acc]));
+  const representedOwners = new Set<string>();
+  for (const acc of quota.accounts) {
+    const owners = acc.owners?.length ? acc.owners : [acc.owner];
+    for (const owner of owners) {
+      representedOwners.add(JSON.stringify([acc.deviceId, worldOwnerKey(owner)]));
+    }
+  }
   const candidates: CandidateViewRecord[] = [];
   const hiddenKeys = new Set<string>();
 
@@ -219,16 +230,16 @@ function collectCandidates(quota: QuotaOverviewSnapshot): {
         const key = `${view.target.deviceId}|${view.target.sourceBindingId}|${view.target.quotaScopeId}`;
         const account = accountByKey.get(key);
         if (!account) {
+          const ownerKey = worldOwnerKey(view.target.owner);
+          if (representedOwners.has(JSON.stringify([item.deviceId, ownerKey]))) {
+            continue;
+          }
           const rawSnap =
             view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
           const hasSignal = (rawSnap?.windows.length ?? 0) > 0 || view.current.kind === 'failed';
           const activeSupported = view.capabilities?.active === 'supported' || hasSignal;
           if (!activeSupported && !hasSignal) {
-            hiddenKeys.add(
-              view.target.owner.kind === 'runtime'
-                ? `runtime:${view.target.owner.agent}`
-                : `provider:${view.target.owner.providerId}`,
-            );
+            hiddenKeys.add(ownerKey);
           }
           continue;
         }
@@ -237,11 +248,7 @@ function collectCandidates(quota: QuotaOverviewSnapshot): {
         const hasSignal =
           account.windows.length > 0 || account.exhausted || account.availability === 'failed';
         if (!activeSupported && !hasSignal) {
-          hiddenKeys.add(
-            view.target.owner.kind === 'runtime'
-              ? `runtime:${view.target.owner.agent}`
-              : `provider:${view.target.owner.providerId}`,
-          );
+          hiddenKeys.add(worldOwnerKey(view.target.owner));
           continue;
         }
         candidates.push({
@@ -259,11 +266,7 @@ function collectCandidates(quota: QuotaOverviewSnapshot): {
       const hasSignal =
         account.windows.length > 0 || account.exhausted || account.availability === 'failed';
       if (!hasSignal && account.availability === 'unavailable') {
-        hiddenKeys.add(
-          account.owner.kind === 'runtime'
-            ? `runtime:${account.owner.agent}`
-            : `provider:${account.owner.providerId}`,
-        );
+        hiddenKeys.add(worldOwnerKey(account.owner));
         continue;
       }
       candidates.push({
@@ -278,9 +281,7 @@ function collectCandidates(quota: QuotaOverviewSnapshot): {
   return {
     candidates,
     hiddenCount:
-      quota.items.length > 0
-        ? hiddenKeys.size
-        : Math.max(hiddenKeys.size, quota.unsupportedCount ?? 0),
+      quota.items.length > 0 ? hiddenKeys.size : hiddenKeys.size + (quota.unsupportedCount ?? 0),
   };
 }
 

@@ -315,3 +315,135 @@ test('formats quota percentages and reset labels cleanly in zh and en without du
     'Resets in 1h 00m',
   );
 });
+
+test('R1 P1-2: merged sibling view without windows or active=supported is NOT double-counted in hiddenUnsupportedCount', () => {
+  const now = Date.parse('2026-12-26T00:30:00Z');
+  const observedAt = '2026-12-26T00:25:00Z';
+  const items: QuotaOverviewItem[] = [
+    {
+      deviceId: 'dev-1',
+      status: 'ready',
+      views: [
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'agy-app.bind1',
+            owner: { kind: 'runtime', agent: 'agy-app' },
+            quotaScopeId: 'scope-agy-shared',
+            accountGeneration: 'gen-2',
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: {
+            kind: 'available',
+            snapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'agy-app.bind1',
+                owner: { kind: 'runtime', agent: 'agy-app' },
+                quotaScopeId: 'scope-agy-shared',
+                accountGeneration: 'gen-2',
+              },
+              label: 'Agy App',
+              observedAt,
+              completeness: 'complete',
+              windows: [
+                {
+                  id: 'Gemini Models:gemini-weekly',
+                  label: 'Gemini Models · Weekly Limit Remaining',
+                  modelMatch: { kind: 'group', groupId: 'Gemini Models', modelIds: ['gemini-pro'] },
+                  metric: { kind: 'percent', usedPercent: 20, remainingPercent: 80 },
+                  resetsAt: '2026-12-31T14:41:58Z',
+                  observedAt,
+                  source: 'active',
+                },
+              ],
+            },
+          },
+          freshness: 'fresh',
+          connectivity: 'online',
+          fetchedAt: observedAt,
+        },
+        // Same-pool sibling without windows and without active='supported' -> merged into agy-app account.owners
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'agy.bind2',
+            owner: { kind: 'runtime', agent: 'agy' },
+            quotaScopeId: 'scope-agy-shared',
+            accountGeneration: 'gen-2',
+          },
+          capabilities: { passive: false, active: 'experimental' },
+          current: { kind: 'unavailable', reason: 'not-observed' },
+          freshness: 'stale',
+          connectivity: 'online',
+          fetchedAt: observedAt,
+        },
+      ],
+    },
+  ];
+
+  const vm = buildWorldQuotaViewModel(makeSnapshot(items, now, 'zh'), false);
+  assert.equal(vm.cards.length, 1);
+  assert.deepEqual(vm.cards[0]!.mergedSources, ['App', 'CLI']);
+  assert.equal(vm.hiddenUnsupportedCount, 0);
+});
+
+test('R1 P2-2: items-free snapshot sums local hidden accounts and SDK unsupportedCount', () => {
+  const now = Date.parse('2026-12-26T00:30:00Z');
+  const snapshot: QuotaOverviewSnapshot = {
+    phase: 'ready',
+    items: [],
+    accounts: [
+      {
+        key: 'dev-1|codex.b1|scope-codex-1',
+        deviceId: 'dev-1',
+        deviceStatus: 'ready',
+        owner: { kind: 'runtime', agent: 'codex' },
+        owners: [{ kind: 'runtime', agent: 'codex' }],
+        label: 'Codex',
+        availability: 'available',
+        freshness: 'fresh',
+        connectivity: 'online',
+        exhausted: false,
+        remainingPercent: 75,
+        windows: [
+          {
+            id: 'codex-weekly',
+            label: 'Weekly Limit',
+            remainingPercent: 75,
+            usedPercent: 25,
+            unlimited: false,
+            exhausted: false,
+            optional: false,
+          },
+        ],
+      },
+      {
+        key: 'dev-1|claude.b2|scope-claude-empty',
+        deviceId: 'dev-1',
+        deviceStatus: 'ready',
+        owner: { kind: 'runtime', agent: 'claude' },
+        owners: [{ kind: 'runtime', agent: 'claude' }],
+        label: 'Claude',
+        availability: 'unavailable',
+        freshness: 'stale',
+        connectivity: 'online',
+        exhausted: false,
+        windows: [],
+      },
+    ],
+    exhaustedCount: 0,
+    unsupportedCount: 2,
+    quotaAvailable: true,
+    quotaHasProvider: true,
+    supportedChannelCount: 2,
+    paused: false,
+    now,
+  };
+
+  const vm = buildWorldQuotaViewModel(snapshot, false);
+  assert.equal(vm.cards.length, 1);
+  assert.equal(vm.cards[0]!.title, 'Codex');
+  assert.equal(vm.hiddenUnsupportedCount, 3);
+});

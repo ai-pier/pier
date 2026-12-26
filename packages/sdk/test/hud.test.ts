@@ -1135,4 +1135,322 @@ test('summarizeQuotaOverview merges same-device runtime views sharing quotaScope
 
   const matched = matchAffectedSessions(mergedAgy, hudEntries, 'dev-1');
   assert.deepEqual(matched.map((entry) => entry.id).sort(), ['s-agy-app', 's-agy-cli']);
+
+  // P2-3: Without localDeviceId, local sessions (missing session.device) fail closed and never leak onto remote accounts,
+  // while sessions carrying an explicit session.device.id still match their exact device account.
+  const remoteAgyAccount = summary.accounts.find((a) => a.deviceId === 'dev-2')!;
+  const remoteCooldownEntries = [
+    classifyHudSession(makeSession({ id: 's-local-cool', agent: 'agy', title: 'Local Cooldown' }), {
+      cooldown: { source: 'failure', until: resetsAt },
+    }),
+    classifyHudSession(
+      makeSession({
+        id: 's-remote-cool',
+        agent: 'agy',
+        device: { id: 'dev-2', name: 'Remote', online: true },
+        title: 'Remote Cooldown',
+      }),
+      { cooldown: { source: 'failure', until: resetsAt } },
+    ),
+  ];
+  assert.deepEqual(matchAffectedSessions(mergedAgy, remoteCooldownEntries, undefined), []);
+  assert.deepEqual(
+    matchAffectedSessions(remoteAgyAccount, remoteCooldownEntries, undefined).map((e) => e.id),
+    ['s-remote-cool'],
+  );
+  assert.deepEqual(
+    matchAffectedSessions(remoteAgyAccount, remoteCooldownEntries, 'dev-1').map((e) => e.id),
+    ['s-remote-cool'],
+  );
+  assert.deepEqual(
+    matchAffectedSessions(mergedAgy, remoteCooldownEntries, 'dev-1').map((e) => e.id),
+    ['s-local-cool'],
+  );
+});
+
+test('R1 P1-1 & P2-1: quotaMergeKey isolates generation mismatch, scope-unverified, placeholder scopes, and filters reason=unsupported without capabilities', () => {
+  const now = Date.parse('2026-12-26T00:30:00.000Z');
+  const observedAt = '2026-12-26T00:25:00.000Z';
+  const sampleWindow = {
+    id: '5h',
+    label: '5h window',
+    modelMatch: { kind: 'all' as const },
+    metric: { kind: 'percent' as const, remainingPercent: 70, usedPercent: 30 },
+    observedAt,
+    source: 'active' as const,
+  };
+
+  const makeAvailableView = (
+    agent: 'agy' | 'agy-app' | 'codex' | 'claude',
+    opts: {
+      deviceId?: string;
+      binding: string;
+      scopeId: string;
+      generation: string;
+      label: string;
+    },
+  ) => ({
+    target: {
+      deviceId: opts.deviceId ?? 'dev-1',
+      sourceBindingId: opts.binding,
+      quotaScopeId: opts.scopeId,
+      accountGeneration: opts.generation,
+      owner: { kind: 'runtime' as const, agent },
+    },
+    capabilities: { passive: false, active: 'supported' as const },
+    current: {
+      kind: 'available' as const,
+      snapshot: {
+        version: 1 as const,
+        target: {
+          deviceId: opts.deviceId ?? 'dev-1',
+          sourceBindingId: opts.binding,
+          quotaScopeId: opts.scopeId,
+          accountGeneration: opts.generation,
+          owner: { kind: 'runtime' as const, agent },
+        },
+        label: opts.label,
+        observedAt,
+        completeness: 'complete' as const,
+        windows: [sampleWindow],
+      },
+    },
+    freshness: 'fresh' as const,
+    connectivity: 'online' as const,
+  });
+
+  // 1. Different accountGeneration on same device + quotaScopeId must NOT merge
+  const diffGen = summarizeQuotaOverview(
+    [
+      {
+        deviceId: 'dev-1',
+        status: 'ready',
+        views: [
+          makeAvailableView('agy-app', {
+            binding: 'b1',
+            scopeId: 'opaque-pool-1',
+            generation: 'gen-A',
+            label: 'Agy App Gen A',
+          }),
+          makeAvailableView('agy', {
+            binding: 'b2',
+            scopeId: 'opaque-pool-1',
+            generation: 'gen-B',
+            label: 'Agy CLI Gen B',
+          }),
+        ],
+      },
+    ],
+    now,
+    'zh',
+  );
+  assert.equal(diffGen.accounts.length, 2);
+  assert.deepEqual(diffGen.accounts[0]?.owners, [{ kind: 'runtime', agent: 'agy-app' }]);
+  assert.deepEqual(diffGen.accounts[1]?.owners, [{ kind: 'runtime', agent: 'agy' }]);
+
+  // 2. Missing / blank accountGeneration must NOT merge different runtimes
+  const missingGen = summarizeQuotaOverview(
+    [
+      {
+        deviceId: 'dev-1',
+        status: 'ready',
+        views: [
+          makeAvailableView('codex', {
+            binding: 'b1',
+            scopeId: 'opaque-pool-2',
+            generation: '',
+            label: 'Codex No Gen',
+          }),
+          makeAvailableView('claude', {
+            binding: 'b2',
+            scopeId: 'opaque-pool-2',
+            generation: '   ',
+            label: 'Claude No Gen',
+          }),
+        ],
+      },
+    ],
+    now,
+    'zh',
+  );
+  assert.equal(missingGen.accounts.length, 2);
+
+  // 3. scope-unverified view (even with matching scope+generation & stale lastSnapshot) stays isolated and never pollutes owners
+  const unverifiedIsolation = summarizeQuotaOverview(
+    [
+      {
+        deviceId: 'dev-1',
+        status: 'ready',
+        views: [
+          makeAvailableView('agy-app', {
+            binding: 'b-verified',
+            scopeId: 'opaque-pool-3',
+            generation: 'gen-3',
+            label: 'Verified Agy App',
+          }),
+          {
+            target: {
+              deviceId: 'dev-1',
+              sourceBindingId: 'b-unverified',
+              quotaScopeId: 'opaque-pool-3',
+              accountGeneration: 'gen-3',
+              owner: { kind: 'runtime', agent: 'agy' },
+            },
+            capabilities: { passive: false, active: 'supported' },
+            current: { kind: 'unavailable', reason: 'scope-unverified' },
+            lastSnapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'b-unverified',
+                quotaScopeId: 'opaque-pool-3',
+                accountGeneration: 'gen-3',
+                owner: { kind: 'runtime', agent: 'agy' },
+              },
+              label: 'Stale Unverified Agy',
+              observedAt: '2026-12-26T00:01:00.000Z',
+              completeness: 'complete',
+              windows: [sampleWindow],
+            },
+            freshness: 'stale',
+            connectivity: 'online',
+          },
+        ],
+      },
+    ],
+    now,
+    'zh',
+  );
+  assert.equal(unverifiedIsolation.accounts.length, 2);
+  assert.deepEqual(unverifiedIsolation.accounts[0]?.owners, [
+    { kind: 'runtime', agent: 'agy-app' },
+  ]);
+  assert.deepEqual(unverifiedIsolation.accounts[1]?.owners, [{ kind: 'runtime', agent: 'agy' }]);
+
+  // 4. Non-opaque placeholder quotaScopeIds (case-insensitive) must NEVER merge unrelated runtimes
+  for (const placeholder of [
+    'default',
+    'Default',
+    'native',
+    'LOCAL',
+    'unknown',
+    'unverified',
+    'none',
+  ]) {
+    const res = summarizeQuotaOverview(
+      [
+        {
+          deviceId: 'dev-1',
+          status: 'ready',
+          views: [
+            makeAvailableView('codex', {
+              binding: 'b-codex',
+              scopeId: placeholder,
+              generation: 'gen-1',
+              label: 'Codex',
+            }),
+            makeAvailableView('claude', {
+              binding: 'b-claude',
+              scopeId: placeholder,
+              generation: 'gen-1',
+              label: 'Claude',
+            }),
+          ],
+        },
+      ],
+      now,
+      'zh',
+    );
+    assert.equal(res.accounts.length, 2, `Placeholder scope "${placeholder}" must not merge`);
+  }
+
+  // 5. Pipe delimiter in deviceId/scopeId cannot collide
+  const delimiterCheck = summarizeQuotaOverview(
+    [
+      {
+        deviceId: 'a|b',
+        status: 'ready',
+        views: [
+          makeAvailableView('codex', {
+            deviceId: 'a|b',
+            binding: 'b1',
+            scopeId: 'c',
+            generation: 'gen-1',
+            label: 'Dev AB',
+          }),
+        ],
+      },
+      {
+        deviceId: 'a',
+        status: 'ready',
+        views: [
+          makeAvailableView('claude', {
+            deviceId: 'a',
+            binding: 'b2',
+            scopeId: 'b|c',
+            generation: 'gen-1',
+            label: 'Dev A',
+          }),
+        ],
+      },
+    ],
+    now,
+    'zh',
+  );
+  assert.equal(delimiterCheck.accounts.length, 2);
+
+  // 6. P2-1: Omitted capabilities + current.reason === 'unsupported' with 0 windows is filtered, while lastSnapshot with windows is kept
+  const reasonUnsupported = summarizeQuotaOverview(
+    [
+      {
+        deviceId: 'dev-1',
+        status: 'ready',
+        views: [
+          {
+            target: {
+              deviceId: 'dev-1',
+              sourceBindingId: 'b-no-cap-empty',
+              quotaScopeId: 'scope-no-cap-1',
+              accountGeneration: 'g1',
+              owner: { kind: 'provider', providerId: 'legacy-gw-1' },
+            },
+            current: { kind: 'unavailable', reason: 'unsupported' },
+            freshness: 'stale',
+            connectivity: 'online',
+          },
+          {
+            target: {
+              deviceId: 'dev-1',
+              sourceBindingId: 'b-no-cap-windowed',
+              quotaScopeId: 'scope-no-cap-2',
+              accountGeneration: 'g2',
+              owner: { kind: 'provider', providerId: 'legacy-gw-2' },
+            },
+            current: { kind: 'unavailable', reason: 'unsupported' },
+            lastSnapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'b-no-cap-windowed',
+                quotaScopeId: 'scope-no-cap-2',
+                accountGeneration: 'g2',
+                owner: { kind: 'provider', providerId: 'legacy-gw-2' },
+              },
+              label: 'Legacy Cached Gateway',
+              observedAt,
+              completeness: 'partial',
+              windows: [sampleWindow],
+            },
+            freshness: 'stale',
+            connectivity: 'online',
+          },
+        ],
+      },
+    ],
+    now,
+    'zh',
+  );
+  assert.equal(reasonUnsupported.unsupportedCount, 1);
+  assert.equal(reasonUnsupported.accounts.length, 1);
+  assert.equal(reasonUnsupported.accounts[0]?.label, 'Legacy Cached Gateway');
 });
