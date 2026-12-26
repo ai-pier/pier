@@ -163,6 +163,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         target,
         this.options.service.quotaBindings(),
         (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+        signal,
       );
       if (siblings.length > 0) {
         const resolved = resolveSharedCachedView(
@@ -418,8 +419,11 @@ export class DeviceQuotaService implements LocalQuotaService {
     }
     const flightKey = quotaFlightKey(target);
     const refreshBinding = this.binding(source, owner);
-    const isVerifiedRuntimePool = await isVerifiedRuntimeScope(refreshBinding, target, (s, o, sc) =>
-      this.isUnverifiedScope(s, o, sc),
+    const isVerifiedRuntimePool = await isVerifiedRuntimeScope(
+      refreshBinding,
+      target,
+      (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      readOptions.signal,
     );
     const existing = this.inFlight.get(flightKey);
     if (existing) {
@@ -440,6 +444,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         binding: refreshBinding,
         leaderView,
         store: this.options.store,
+        signal: readOptions.signal,
       });
       return this.fencedView(projected, readOptions.expectedScope);
     }
@@ -484,6 +489,7 @@ export class DeviceQuotaService implements LocalQuotaService {
       binding,
       bindings: this.options.service.quotaBindings(),
       isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      signal: readOptions.signal,
     });
     if (!this.options.store.reserveAll(reserveKeys, this.now(), this.cooldown))
       return this.cached(target, readOptions.signal);
@@ -619,6 +625,11 @@ export class DeviceQuotaService implements LocalQuotaService {
       bindings: this.options.service.quotaBindings(),
       store: this.options.store,
       isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      ...(readOptions.signal
+        ? { signal: readOptions.signal }
+        : timeoutSignal.aborted
+          ? {}
+          : { signal: timeoutSignal }),
     });
     readOptions.signal?.throwIfAborted();
     return view;

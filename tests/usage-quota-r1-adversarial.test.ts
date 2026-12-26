@@ -36,6 +36,9 @@ import { asEventStorage, asJournalStorage } from '../apps/daemon/src/storage/sql
 import { ProjectKeyResolver } from '../plugins/usage/src/attribution.ts';
 import { UsageFederationSync } from '../plugins/usage/src/federation.ts';
 import type { UsageDeltaCallItem, UsageNodeDeltaResponse } from '../plugins/usage/src/model.ts';
+import { parseAgyFileIncremental } from '../plugins/usage/src/parsers/agy.ts';
+import { parseClaudeFileIncremental } from '../plugins/usage/src/parsers/claude.ts';
+import { parseCodexFileIncremental } from '../plugins/usage/src/parsers/codex.ts';
 import { QuotaFederation } from '../plugins/usage/src/quota-federation.ts';
 import { PostgresQuotaStore } from '../plugins/usage/src/quota-store-postgres.ts';
 import { QuotaStore, type QuotaMirrorStore } from '../plugins/usage/src/quota-store.ts';
@@ -711,25 +714,31 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     assert.equal(listOut.devices.length, 2);
     assert.equal(listOut.devices[0]!.status, 'ready');
     assert.equal(listOut.devices[1]!.status, 'ready');
-    // Also exercise read & refresh against legacy strict v1 Node to verify zero timeoutMs leakage.
-    await fedB6.read(
-      {},
-      {
-        version: 1,
-        deviceId: legacyNode.id,
-        sourceBindingId: SRC_A,
-        owner: { kind: 'runtime', agent: 'claude' },
-      },
-    );
-    await fedB6.refresh(
-      {},
-      {
-        version: 1,
-        deviceId: legacyNode.id,
-        sourceBindingId: SRC_A,
-        owner: { kind: 'runtime', agent: 'claude' },
-      },
-    );
+    // Also exercise read & refresh with externally injected `timeoutMs: 123` against legacy strict v1 Node
+    // to verify `timeoutMs` is stripped and both calls succeed with real available snapshots.
+    const legacyReadOut = await fedB6.read({}, {
+      version: 1,
+      deviceId: legacyNode.id,
+      sourceBindingId: SRC_A,
+      owner: { kind: 'runtime', agent: 'claude' },
+      timeoutMs: 123,
+    } as Parameters<QuotaFederation['read']>[1]);
+    assert.equal(legacyReadOut.current.kind, 'available');
+    const legacyRefreshOut = await fedB6.refresh({}, {
+      version: 1,
+      deviceId: legacyNode.id,
+      sourceBindingId: SRC_A,
+      owner: { kind: 'runtime', agent: 'claude' },
+      timeoutMs: 123,
+    } as Parameters<QuotaFederation['refresh']>[1]);
+    assert.equal(legacyRefreshOut.current.kind, 'available');
+    for (const c of seenParams.filter((x) => x.deviceId === legacyNode.id)) {
+      assert.equal(
+        'timeoutMs' in c.params,
+        false,
+        `legacy v1 Node must never receive timeoutMs on ${c.method}`,
+      );
+    }
     const legacyCall = seenParams.find(
       (c) => c.deviceId === legacyNode.id && c.method === 'usage.quota.list',
     );
@@ -1032,4 +1041,560 @@ test('E5: DeviceQuotaService aborts hanging quotaScope() promptly under shared l
     elapsed < 1_500,
     `E5: hanging quotaScope() must abort at 120ms deadline, got ${elapsed.toFixed(0)}ms`,
   );
+});
+
+// ============================================================================
+// R2 Adversarial Counterexamples (SQLite + PostgreSQL PGlite)
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`R2-B1 [${backend}]: failed refresh with switched scope-unverified B (no snapshot) never leaks B via source-level auth`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-r2-b1-${backend}-`));
+    const pg = backend === 'postgres' ? new PGlite() : undefined;
+    const store: QuotaMirrorStore =
+      backend === 'sqlite'
+        ? new QuotaStore(dir)
+        : new PostgresQuotaStore(makeDirectPluginDb(pg!, 'public'));
+    if (store instanceof PostgresQuotaStore) await store.init();
+    t.after(async () => {
+      await store.close();
+      await pg?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const t1 = '2026-12-26T10:00:00.000Z';
+    const t2 = '2026-12-26T10:05:00.000Z';
+    let clockMs = Date.parse(t1);
+    const device: PierPluginDeviceInfo = {
+      id: 'node-r2-b1',
+      name: 'Node R2 B1',
+      role: 'node',
+      local: false,
+      online: true,
+      ownerId: 'owner-1',
+      capabilities: { pluginCall: true },
+      plugins: [
+        {
+          id: 'usage',
+          version: '1.0.0',
+          methods: ['usage.quota.list', 'usage.quota.read', 'usage.quota.refresh'],
+        },
+      ],
+    };
+
+    const viewA = makeQuotaView({
+      deviceId: device.id,
+      scopeId: 'scope-A',
+      generation: 'gen-1',
+      observedAt: t1,
+      fetchedAt: t1,
+      usedPercent: 20,
+    });
+    const viewBUnverified = makeQuotaView({
+      deviceId: device.id,
+      scopeId: 'scope-B-secret',
+      generation: 'gen-B-secret',
+      fetchedAt: t2,
+      current: { kind: 'unavailable', reason: 'scope-unverified' },
+      omitLastSnapshot: true,
+    });
+    await store.write(viewA);
+
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+
+    const host = {
+      captureSubject: () => ({ id: 'user-a', role: 'user' }),
+      getRequestPrincipal: () => ({ id: 'user-a', role: 'user' }),
+      authorizeResource: async (_req: unknown, _action: string, resource: { id: string }) => {
+        if (resource.id.includes('scope-B-secret')) return false;
+        return true;
+      },
+      listDevices: async () => [device],
+      callDevicePlugin: async (_dev: string, _plugin: string, method: string) => {
+        if (method === 'usage.quota.read') {
+          return { version: 1, deviceId: device.id, sources: [SRC_A], views: [viewA] };
+        }
+        if (method === 'usage.quota.refresh') {
+          await refreshGate;
+          throw new Error('upstream timeout on A');
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    const federation = new QuotaFederation(host, store, () => clockMs);
+    const pendingRefresh = federation.refresh(
+      {},
+      {
+        version: 1,
+        deviceId: device.id,
+        sourceBindingId: SRC_A,
+        owner: { kind: 'runtime', agent: 'claude' },
+      },
+    );
+    await delay(20);
+
+    clockMs = Date.parse(t2);
+    await store.write(viewBUnverified);
+
+    releaseRefresh();
+    const returned = await pendingRefresh;
+
+    assert.equal(returned.target.quotaScopeId, 'scope-A', 'must never leak scope-B-secret');
+    assert.equal(returned.target.accountGeneration, 'gen-1', 'must never leak gen-B-secret');
+    assert.equal(returned.current.kind, 'failed');
+    const stored = await store.readDevice(device.id);
+    assert.equal(stored[0]!.target.quotaScopeId, 'scope-B-secret', 'mirror must preserve B');
+  });
+
+  test(`R2-B2 [${backend}]: two independent UsageFederationSync instances — late G1 after G2 commit cannot reclaim or delete G2 calls`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-r2-b2-${backend}-`));
+    const pg = backend === 'postgres' ? new PGlite() : undefined;
+    const store: UsageStoreLike =
+      backend === 'sqlite'
+        ? new UsageStore(dir)
+        : new PostgresUsageStore(makeDirectPluginDb(pg!, 'usage_r2_b2'));
+    if (store instanceof PostgresUsageStore) await store.init();
+    t.after(async () => {
+      await store.close();
+      await pg?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const device: PierPluginDeviceInfo = {
+      id: 'remote-r2-b2',
+      name: 'Remote R2 B2',
+      role: 'node',
+      local: false,
+      online: true,
+      capabilities: { pluginCall: true },
+      plugins: [{ id: 'usage', version: '1.0.0', methods: ['usage.delta'] }],
+    };
+
+    let releaseG1!: () => void;
+    const g1Gate = new Promise<void>((resolve) => {
+      releaseG1 = resolve;
+    });
+    let g1Started!: () => void;
+    const g1StartedPromise = new Promise<void>((resolve) => {
+      g1Started = resolve;
+    });
+
+    const hostG1 = {
+      listDevices: async () => [device],
+      callDevicePlugin: async (): Promise<UsageNodeDeltaResponse> => {
+        g1Started();
+        await g1Gate;
+        return {
+          protocolVersion: 1,
+          deviceId: device.id,
+          deviceName: device.name,
+          epoch: 'epoch-old-g1',
+          calls: [makeDeltaCall(1, 'call-stale-g1', 999)],
+          nextCursor: 1,
+          latestCursor: 1,
+          hasMore: false,
+          coverage: {
+            runtimesScanned: ['claude'],
+            filesTracked: 1,
+            lastScanAt: new Date().toISOString(),
+          },
+        };
+      },
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    const hostG2 = {
+      listDevices: async () => [device],
+      callDevicePlugin: async (): Promise<UsageNodeDeltaResponse> => ({
+        protocolVersion: 1,
+        deviceId: device.id,
+        deviceName: device.name,
+        epoch: 'epoch-fresh-g2',
+        calls: [makeDeltaCall(1, 'call-g2-1', 120), makeDeltaCall(2, 'call-g2-2', 120)],
+        nextCursor: 2,
+        latestCursor: 2,
+        hasMore: false,
+        coverage: {
+          runtimesScanned: ['claude'],
+          filesTracked: 1,
+          lastScanAt: new Date().toISOString(),
+        },
+      }),
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    const sync1 = new UsageFederationSync(hostG1, store, {
+      disableStartupScan: true,
+      remoteSyncIntervalMs: 0,
+    });
+    const sync2 = new UsageFederationSync(hostG2, store, {
+      disableStartupScan: true,
+      remoteSyncIntervalMs: 0,
+    });
+    t.after(async () => {
+      await sync1.close();
+      await sync2.close();
+    });
+
+    const g1Promise = sync1.syncSingleDevice(device, { full: true });
+    await g1StartedPromise;
+
+    const g2Res = await sync2.syncSingleDevice(device, { full: true });
+    assert.equal(g2Res.status, 'synced');
+    let summary = await store.querySummary({ range: 'all' });
+    assert.equal(summary.totals.callCount, 2);
+    assert.equal(summary.totals.inputTokens, 240);
+
+    releaseG1();
+    const g1Res = await g1Promise;
+    assert.notEqual(g1Res.status, 'synced');
+
+    summary = await store.querySummary({ range: 'all' });
+    assert.equal(summary.totals.callCount, 2, 'G2 2 calls must remain completely intact');
+    assert.equal(summary.totals.inputTokens, 240, 'G2 240 inputTokens must remain intact');
+    const finalState = await store.getDeviceSyncState(device.id);
+    assert.equal(finalState?.nodeEpoch, 'epoch-fresh-g2');
+    assert.equal(finalState?.status, 'synced');
+    assert.equal(finalState?.pendingEpoch, null);
+  });
+
+  test(`R2-B3 [${backend}]: {broken} + {} lines fail validation in Claude/Codex/Agy parsers and block destructive full=true rescan`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-r2-b3-${backend}-`));
+    const claudeRoot = join(dir, 'claude-home');
+    const projDir = join(claudeRoot, 'projects', 'p1');
+    await mkdir(projDir, { recursive: true });
+    const file = join(projDir, 'sess-r2-b3.jsonl');
+
+    const pg = backend === 'postgres' ? new PGlite() : undefined;
+    const store: UsageStoreLike =
+      backend === 'sqlite'
+        ? new UsageStore(join(dir, 'state'))
+        : new PostgresUsageStore(makeDirectPluginDb(pg!, 'usage_r2_b3'));
+    if (store instanceof PostgresUsageStore) await store.init();
+    t.after(async () => {
+      await store.close();
+      await pg?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const resolver = new ProjectKeyResolver();
+    const validLine =
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-r2-b3',
+        cwd: '/tmp/r2-b3',
+        timestamp: new Date().toISOString(),
+        message: {
+          id: 'msg-r2-valid',
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 555, output_tokens: 45 },
+        },
+      }) + '\n';
+    await writeFile(file, validLine, 'utf8');
+
+    const roots: PluginRuntimeRoot[] = [
+      {
+        agent: 'claude',
+        label: 'Claude',
+        sourcePrefix: 'claude.r2b3',
+        rootDir: claudeRoot,
+        identityNamespace: 'claude',
+      },
+    ];
+    const scanOnce = (full: boolean) =>
+      scanRuntimeRootsIntoStore({
+        store,
+        roots,
+        deviceId: 'local',
+        providersById: new Map(),
+        sessionProviderById: new Map(),
+        projectResolver: resolver,
+        full,
+      });
+
+    await scanOnce(false);
+    const wmBefore = await store.getWatermark(file);
+    assert.ok(wmBefore);
+    assert.equal((await store.querySummary({ range: 'all' })).totals.inputTokens, 555);
+
+    await writeFile(file, '{broken}\n{}\n', 'utf8');
+
+    const claudeParsed = await parseClaudeFileIncremental({
+      filePath: file,
+      runtime: 'claude',
+      deviceId: 'local',
+      forceFromStart: true,
+      providersById: new Map(),
+      sessionProviderById: new Map(),
+      projectResolver: resolver,
+    });
+    const codexParsed = await parseCodexFileIncremental({
+      filePath: file,
+      runtime: 'codex',
+      deviceId: 'local',
+      forceFromStart: true,
+      providersById: new Map(),
+      sessionProviderById: new Map(),
+      projectResolver: resolver,
+    });
+    const agyParsed = await parseAgyFileIncremental({
+      filePath: file,
+      conversationId: 'conv-r2-b3',
+      runtime: 'agy-app',
+      deviceId: 'local',
+      forceFromStart: true,
+      providersById: new Map(),
+      sessionProviderById: new Map(),
+      projectResolver: resolver,
+    });
+    assert.ok((claudeParsed.parseErrors ?? 0) >= 1, 'Claude parser must flag {broken}');
+    assert.ok((codexParsed.parseErrors ?? 0) >= 1, 'Codex parser must flag {broken}');
+    assert.ok((agyParsed.parseErrors ?? 0) >= 1, 'Agy parser must flag {broken}');
+
+    const fullRes = await scanOnce(true);
+    assert.equal(fullRes.failedFiles, 1);
+    assert.equal(fullRes.updatedFiles, 0);
+    assert.equal((await store.querySummary({ range: 'all' })).totals.callCount, 1);
+    assert.equal((await store.querySummary({ range: 'all' })).totals.inputTokens, 555);
+    assert.deepEqual(await store.getWatermark(file), wmBefore);
+  });
+
+  test(`R2-B4 [${backend}]: late list RPC (.000 available) never resurrects newer revoked scope-unverified (.002)`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-r2-b4-${backend}-`));
+    const pg = backend === 'postgres' ? new PGlite() : undefined;
+    const store: QuotaMirrorStore =
+      backend === 'sqlite'
+        ? new QuotaStore(dir)
+        : new PostgresQuotaStore(makeDirectPluginDb(pg!, 'public'));
+    if (store instanceof PostgresQuotaStore) await store.init();
+    t.after(async () => {
+      await store.close();
+      await pg?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const fixedMs = Date.parse('2026-12-26T10:00:00.000Z');
+    const device: PierPluginDeviceInfo = {
+      id: 'node-r2-b4',
+      name: 'Node R2 B4',
+      role: 'node',
+      local: false,
+      online: true,
+      capabilities: { pluginCall: true },
+      plugins: [
+        {
+          id: 'usage',
+          version: '1.0.0',
+          methods: ['usage.quota.list', 'usage.quota.read', 'usage.quota.refresh'],
+        },
+      ],
+    };
+
+    const availableView = makeQuotaView({
+      deviceId: device.id,
+      scopeId: 'scope-A',
+      generation: 'gen-1',
+      observedAt: '2026-12-26T10:00:00.000Z',
+      usedPercent: 40,
+    });
+    const revokedView = makeQuotaView({
+      deviceId: device.id,
+      scopeId: 'scope-A',
+      generation: 'gen-1',
+      current: { kind: 'unavailable', reason: 'scope-unverified' },
+      omitLastSnapshot: true,
+    });
+
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((resolve) => {
+      releaseList = resolve;
+    });
+
+    const host = {
+      captureSubject: () => ({ id: 'admin-1', role: 'admin' }),
+      getRequestPrincipal: () => ({ id: 'admin-1', role: 'admin' }),
+      authorizeResource: async () => true,
+      listDevices: async () => [device],
+      callDevicePlugin: async (_dev: string, _plugin: string, method: string) => {
+        if (method === 'usage.quota.list') {
+          await listGate;
+          return { version: 1, deviceId: device.id, sources: [SRC_A], views: [availableView] };
+        }
+        if (method === 'usage.quota.read') {
+          return { version: 1, deviceId: device.id, sources: [SRC_A], views: [availableView] };
+        }
+        if (method === 'usage.quota.refresh') {
+          return { version: 1, deviceId: device.id, sources: [SRC_A], views: [revokedView] };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    const federation = new QuotaFederation(host, store, () => fixedMs);
+
+    const pendingList = federation.list({});
+    await delay(10);
+    const refreshed = await federation.refresh(
+      {},
+      {
+        version: 1,
+        deviceId: device.id,
+        sourceBindingId: SRC_A,
+        owner: { kind: 'runtime', agent: 'claude' },
+      },
+    );
+    assert.deepEqual(refreshed.current, { kind: 'unavailable', reason: 'scope-unverified' });
+
+    releaseList();
+    const listRes = await pendingList;
+    assert.deepEqual(
+      listRes.devices[0]!.views[0]!.current,
+      { kind: 'unavailable', reason: 'scope-unverified' },
+      'late list response must not resurrect revoked scope-unverified back to available',
+    );
+    const stored = await store.readDevice(device.id);
+    assert.deepEqual(
+      stored[0]!.current,
+      { kind: 'unavailable', reason: 'scope-unverified' },
+      'mirror must remain scope-unverified after late list RPC',
+    );
+  });
+}
+
+test('R2-E5: hanging sibling quotaScope() in shared pool aborts promptly under shared list/refresh deadline', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r2-e5-pool-deadline-'));
+  const daemonStore = new DaemonQuotaStore(dir);
+  t.after(async () => {
+    daemonStore.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const timers: NodeJS.Timeout[] = [];
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer);
+  });
+
+  const dir1 = join(dir, 'cli');
+  const dir2 = join(dir, 'app');
+  await mkdir(dir1, { recursive: true });
+  await mkdir(dir2, { recursive: true });
+
+  const service = new PierService(
+    [
+      {
+        source: dir1,
+        label: 'Fast CLI',
+        identityNamespace: 'agy',
+        adapter: {
+          agent: 'agy',
+          quotaCapabilities: { passive: false, active: 'supported' },
+          async list() {
+            return [];
+          },
+          async lookup(id) {
+            return { nativeId: id, cwd: dir1, title: id, updatedAt: new Date().toISOString() };
+          },
+          async read(id) {
+            return {
+              session: { nativeId: id, cwd: dir1, title: id, updatedAt: new Date().toISOString() },
+              access: { mode: 'reply' },
+              messages: [],
+            };
+          },
+          async send(id) {
+            return { nativeId: id };
+          },
+          async quotaScope() {
+            return { quotaScopeId: 'pool-e5', accountGeneration: 'gen-1' };
+          },
+          async readQuota() {
+            return { kind: 'unavailable', reason: 'not-observed' };
+          },
+        },
+      },
+      {
+        source: dir2,
+        label: 'Hanging Sibling App',
+        identityNamespace: 'agy-app',
+        adapter: {
+          agent: 'agy-app',
+          quotaCapabilities: { passive: false, active: 'supported' },
+          async list() {
+            return [];
+          },
+          async lookup(id) {
+            return { nativeId: id, cwd: dir2, title: id, updatedAt: new Date().toISOString() };
+          },
+          async read(id) {
+            return {
+              session: { nativeId: id, cwd: dir2, title: id, updatedAt: new Date().toISOString() },
+              access: { mode: 'reply' },
+              messages: [],
+            };
+          },
+          async send(id) {
+            return { nativeId: id };
+          },
+          async quotaScope() {
+            return await new Promise((resolve) => {
+              const tm = setTimeout(
+                () => resolve({ quotaScopeId: 'pool-e5', accountGeneration: 'gen-1' }),
+                10_000,
+              );
+              tm.unref();
+              timers.push(tm);
+            });
+          },
+          async readQuota() {
+            return { kind: 'unavailable', reason: 'not-observed' };
+          },
+        },
+      },
+    ],
+    () => true,
+  );
+
+  const quotaService = new DeviceQuotaService({
+    deviceId: 'dev-r2-e5',
+    service,
+    store: daemonStore,
+    providers: {
+      list: () => [],
+      capabilities: () => ({ passive: false, active: 'unsupported' }),
+      scope: async () => undefined,
+      read: async () => ({ kind: 'unavailable', reason: 'unsupported' }),
+    },
+    timeoutMs: 10_000,
+  });
+
+  const cliBinding = service.quotaBindings().find((b) => b.agent === 'agy')!;
+
+  const startedCached = performance.now();
+  await assert.rejects(
+    () =>
+      quotaService.read(
+        cliBinding.sourceBindingId,
+        { kind: 'runtime', agent: 'agy' },
+        { mode: 'cached', signal: AbortSignal.timeout(120) },
+      ),
+    /timeout|abort/i,
+  );
+  assert.ok(performance.now() - startedCached < 1_500);
+
+  const startedRefresh = performance.now();
+  await assert.rejects(
+    () =>
+      quotaService.read(
+        cliBinding.sourceBindingId,
+        { kind: 'runtime', agent: 'agy' },
+        { mode: 'refresh', signal: AbortSignal.timeout(120) },
+      ),
+    /timeout|abort/i,
+  );
+  assert.ok(performance.now() - startedRefresh < 1_500);
 });

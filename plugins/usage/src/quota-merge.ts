@@ -111,11 +111,35 @@ export function mergeMonotonicQuotaView(
     return { winner: incoming, changed: true };
   }
 
-  // 2. Same target verification revocation (`scope-unverified`): accept unless incoming is clearly older.
+  // 2. Same target verification revocation (`scope-unverified`):
+  // - Accept newer `scope-unverified` revocations unless incoming is clearly older.
+  // - Never let an older request (e.g. a late list RPC started earlier) resurrect a revoked
+  //   `scope-unverified` record back to `available`.
   if (isUnverifiedView(incoming)) {
     const incomingOlderByFetch = bothHaveFetch && incomingFetchMs < existingFetchMs;
     const incomingOlderThanSnap = incomingFetchMs > 0 && existingSnapMs > incomingFetchMs;
     if (incomingOlderByFetch || incomingOlderThanSnap) {
+      return { winner: existing, changed: false };
+    }
+    return { winner: incoming, changed: true };
+  }
+
+  if (isUnverifiedView(existing)) {
+    if (bothHaveFetch) {
+      if (incomingFetchMs < existingFetchMs) {
+        return { winner: existing, changed: false };
+      }
+      if (incomingFetchMs === existingFetchMs && mode === 'list') {
+        return { winner: existing, changed: false };
+      }
+      return { winner: incoming, changed: true };
+    }
+    if (
+      existingFetchMs > 0 &&
+      incomingSnapMs > 0 &&
+      incomingSnapMs < existingFetchMs &&
+      mode === 'list'
+    ) {
       return { winner: existing, changed: false };
     }
     return { winner: incoming, changed: true };

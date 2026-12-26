@@ -7,7 +7,7 @@ import type {
   QuotaView,
   RuntimeQuotaSnapshot,
 } from '@ai-pier/core';
-import { quotaFlightKey, sameTarget, snapshotFresh } from './quota-observations.ts';
+import { abortable, quotaFlightKey, sameTarget, snapshotFresh } from './quota-observations.ts';
 import { quotaViewSchema } from './quota-schema.ts';
 import { QuotaStore, quotaRecordKey } from './quota-store.ts';
 
@@ -76,11 +76,21 @@ export function projectViewToSibling(
   };
 }
 
+async function probeBindingScope(
+  binding: QuotaBinding,
+  signal?: AbortSignal,
+): Promise<LocalQuotaScope | undefined> {
+  signal?.throwIfAborted();
+  const pending = binding.quotaScope();
+  return signal ? await abortable(pending, signal) : await pending;
+}
+
 export async function findVerifiedPoolSiblings(
   deviceId: string,
   target: QuotaTarget,
   bindings: readonly QuotaBinding[],
   isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean,
+  signal?: AbortSignal,
 ): Promise<VerifiedPoolSibling[]> {
   if (target.owner.kind !== 'runtime') return [];
   if (isUnverifiedScope(target.sourceBindingId, target.owner, target)) return [];
@@ -88,7 +98,7 @@ export async function findVerifiedPoolSiblings(
   for (const binding of bindings) {
     if (binding.sourceBindingId === target.sourceBindingId) continue;
     const owner: QuotaOwner = { kind: 'runtime', agent: binding.agent };
-    const scope = await binding.quotaScope();
+    const scope = await probeBindingScope(binding, signal);
     if (
       !scope ||
       scope.quotaScopeId !== target.quotaScopeId ||
@@ -205,8 +215,9 @@ export async function syncSharedPoolActive(options: {
   bindings: readonly QuotaBinding[];
   store: QuotaStore;
   isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { deviceId, view, now, cooldownMs, bindings, store, isUnverifiedScope } = options;
+  const { deviceId, view, now, cooldownMs, bindings, store, isUnverifiedScope, signal } = options;
   if (view.current.kind === 'unavailable' && view.current.reason === 'scope-unverified') {
     return;
   }
@@ -215,6 +226,7 @@ export async function syncSharedPoolActive(options: {
     view.target,
     bindings,
     isUnverifiedScope,
+    signal,
   );
   if (siblings.length === 0) return;
 
@@ -253,10 +265,11 @@ export async function isVerifiedRuntimeScope(
   binding: QuotaBinding,
   target: QuotaTarget,
   isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   if (target.owner.kind !== 'runtime') return false;
   if (isUnverifiedScope(target.sourceBindingId, target.owner, target)) return false;
-  const live = await binding.quotaScope();
+  const live = await probeBindingScope(binding, signal);
   return (
     live !== undefined &&
     live.quotaScopeId === target.quotaScopeId &&
@@ -270,12 +283,14 @@ export async function buildPoolReserveKeys(options: {
   binding: QuotaBinding;
   bindings: readonly QuotaBinding[];
   isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean;
+  signal?: AbortSignal;
 }): Promise<string[]> {
   const flightKey = quotaFlightKey(options.target);
   const verified = await isVerifiedRuntimeScope(
     options.binding,
     options.target,
     options.isUnverifiedScope,
+    options.signal,
   );
   if (!verified) return [flightKey];
   const poolKey = sharedPoolFlightKey(options.target);
@@ -284,6 +299,7 @@ export async function buildPoolReserveKeys(options: {
     options.target,
     options.bindings,
     options.isUnverifiedScope,
+    options.signal,
   );
   return [
     flightKey,
@@ -297,9 +313,10 @@ export async function projectPoolLeaderResult(options: {
   binding: QuotaBinding;
   leaderView: QuotaView;
   store: QuotaStore;
+  signal?: AbortSignal;
 }): Promise<QuotaView> {
-  const { target, binding, leaderView, store } = options;
-  const postLive = await binding.quotaScope();
+  const { target, binding, leaderView, store, signal } = options;
+  const postLive = await probeBindingScope(binding, signal);
   if (
     !postLive ||
     postLive.quotaScopeId !== leaderView.target.quotaScopeId ||
@@ -387,6 +404,7 @@ export async function commitActiveRefresh(options: {
   bindings: readonly QuotaBinding[];
   store: QuotaStore;
   isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean;
+  signal?: AbortSignal;
 }): Promise<QuotaView> {
   const {
     deviceId,
@@ -403,6 +421,7 @@ export async function commitActiveRefresh(options: {
     bindings,
     store,
     isUnverifiedScope,
+    signal,
   } = options;
   const effectiveFlightKey = quotaFlightKey(effectiveTarget);
   if (effectiveFlightKey !== initialFlightKey) {
@@ -438,7 +457,7 @@ export async function commitActiveRefresh(options: {
   };
   quotaViewSchema.parse(view);
   store.writeActive(key, view, effectiveFlightKey);
-  if (await isVerifiedRuntimeScope(binding, effectiveTarget, isUnverifiedScope)) {
+  if (await isVerifiedRuntimeScope(binding, effectiveTarget, isUnverifiedScope, signal)) {
     await syncSharedPoolActive({
       deviceId,
       view,
@@ -447,6 +466,7 @@ export async function commitActiveRefresh(options: {
       bindings,
       store,
       isUnverifiedScope,
+      signal,
     });
   }
   return view;

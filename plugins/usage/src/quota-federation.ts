@@ -326,7 +326,11 @@ export class QuotaFederation {
     } else if (deviceHasQuotaMethod(device, 'usage.quota.read')) {
       try {
         const readOrderMs = this.nextRequestOrderMs();
-        const { deviceId: _, ...rpcParams } = params;
+        const {
+          deviceId: _,
+          timeoutMs: _ignoredTimeoutMs,
+          ...rpcParams
+        } = params as QuotaRefreshParams & { timeoutMs?: unknown };
         const { views } = await this.rpc(
           request,
           device,
@@ -420,7 +424,11 @@ export class QuotaFederation {
       throw new PierError('forbidden', 'Quota refresh requires independent permission', 403);
     const device = await this.device(request, params.deviceId);
     try {
-      const { deviceId: _, ...rpcParams } = params;
+      const {
+        deviceId: _,
+        timeoutMs: _ignoredTimeoutMs,
+        ...rpcParams
+      } = params as QuotaRefreshParams & { timeoutMs?: unknown };
       const fence = isInitialScope(baseline)
         ? { establishScope: true as const }
         : {
@@ -490,12 +498,11 @@ export class QuotaFederation {
         }
         candidateView = merged.view;
       }
-      // B1: Never expose a switched target/account to a caller that is not authorized to read it.
+      // B1: When the mirror has switched to a different target/account, strictly require
+      // target-level read authorization for the switched target — never bypass via source-level
+      // `isInitialScope` / `canReadSource`, which could leak account B's scopeId & generation.
       if (quotaTargetKey(candidateView.target) !== quotaTargetKey(baseline.target)) {
-        const canReadSwitched =
-          (await this.allowed(request, device, 'read', candidateView.target)) ||
-          (isInitialScope(candidateView) &&
-            (await this.canReadSource(request, device.id, candidateView.target.sourceBindingId)));
+        const canReadSwitched = await this.allowed(request, device, 'read', candidateView.target);
         if (!canReadSwitched) {
           return staleQuotaView(baseline, 'online', code);
         }

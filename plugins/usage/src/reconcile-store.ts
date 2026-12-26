@@ -136,7 +136,7 @@ export function upsertSqliteDeviceSyncState(db: DatabaseSync, state: StoredDevic
       node_epoch = excluded.node_epoch,
       pending_epoch = excluded.pending_epoch,
       pending_cursor = excluded.pending_cursor,
-      reconcile_generation = excluded.reconcile_generation,
+      reconcile_generation = MAX(device_sync_state.reconcile_generation, excluded.reconcile_generation),
       last_sync_at = excluded.last_sync_at,
       last_success_at = COALESCE(excluded.last_success_at, device_sync_state.last_success_at),
       last_seen_at = COALESCE(excluded.last_seen_at, device_sync_state.last_seen_at),
@@ -195,7 +195,7 @@ export async function upsertPgDeviceSyncState(
       node_epoch = EXCLUDED.node_epoch,
       pending_epoch = EXCLUDED.pending_epoch,
       pending_cursor = EXCLUDED.pending_cursor,
-      reconcile_generation = EXCLUDED.reconcile_generation,
+      reconcile_generation = GREATEST(${tables.deviceSyncState}.reconcile_generation, EXCLUDED.reconcile_generation),
       last_sync_at = EXCLUDED.last_sync_at,
       last_success_at = COALESCE(EXCLUDED.last_success_at, ${tables.deviceSyncState}.last_success_at),
       last_seen_at = COALESCE(EXCLUDED.last_seen_at, ${tables.deviceSyncState}.last_seen_at),
@@ -233,8 +233,10 @@ export async function upsertPgDeviceSyncState(
 }
 
 /**
- * Atomically claim an active reconcile generation in SQLite (`BEGIN IMMEDIATE`).
- * Rejects stale generations if a strictly newer `reconcile_generation` has already been claimed.
+ * Atomically claim or update an active reconcile generation in SQLite (`BEGIN IMMEDIATE`).
+ * `reconcile_generation` is a monotonic per-device high-water mark that is NEVER reset to 0:
+ * - Rejects any generation strictly below the persisted high-water mark.
+ * - Rejects re-claiming a generation that has already committed (`pending_epoch IS NULL`).
  */
 export function beginSqliteDeviceEpochReconcile(
   db: DatabaseSync,
@@ -245,15 +247,25 @@ export function beginSqliteDeviceEpochReconcile(
   db.exec('BEGIN IMMEDIATE');
   try {
     const row = db
-      .prepare('SELECT reconcile_generation FROM device_sync_state WHERE device_id = ?')
-      .get(deviceId) as { reconcile_generation?: number } | undefined;
-    const activeGen = parseIntNum(row?.reconcile_generation);
-    if (activeGen > reconcileGeneration) {
+      .prepare(
+        'SELECT reconcile_generation, pending_epoch FROM device_sync_state WHERE device_id = ?',
+      )
+      .get(deviceId) as
+      | { reconcile_generation?: number; pending_epoch?: string | null }
+      | undefined;
+    const persistedGen = parseIntNum(row?.reconcile_generation);
+    const hasPending = Boolean(row?.pending_epoch);
+    if (reconcileGeneration < persistedGen) {
+      db.exec('ROLLBACK');
+      return false;
+    }
+    if (reconcileGeneration === persistedGen && persistedGen > 0 && !hasPending) {
       db.exec('ROLLBACK');
       return false;
     }
     upsertSqliteDeviceSyncState(db, {
       ...state,
+      pendingEpoch: state.pendingEpoch ?? '__pending__',
       reconcileGeneration,
     });
     db.exec('COMMIT');
@@ -265,7 +277,7 @@ export function beginSqliteDeviceEpochReconcile(
 }
 
 /**
- * Atomically claim an active reconcile generation in PostgreSQL (`FOR UPDATE`).
+ * Atomically claim or update an active reconcile generation in PostgreSQL (`FOR UPDATE`).
  */
 export async function beginPgDeviceEpochReconcile(
   db: PluginPostgresDatabaseContext,
@@ -275,16 +287,24 @@ export async function beginPgDeviceEpochReconcile(
   state: StoredDeviceSyncState,
 ): Promise<boolean> {
   return db.transaction(async (tx) => {
-    const res = await tx.query<{ reconcile_generation: NumericLike }>(
-      `SELECT reconcile_generation FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+    const res = await tx.query<{
+      reconcile_generation: NumericLike;
+      pending_epoch: string | null;
+    }>(
+      `SELECT reconcile_generation, pending_epoch FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
       [deviceId],
     );
-    const activeGen = parseIntNum(res.rows[0]?.reconcile_generation);
-    if (activeGen > reconcileGeneration) {
+    const persistedGen = parseIntNum(res.rows[0]?.reconcile_generation);
+    const hasPending = Boolean(res.rows[0]?.pending_epoch);
+    if (reconcileGeneration < persistedGen) {
+      return false;
+    }
+    if (reconcileGeneration === persistedGen && persistedGen > 0 && !hasPending) {
       return false;
     }
     await upsertPgDeviceSyncState(tx, tables, {
       ...state,
+      pendingEpoch: state.pendingEpoch ?? '__pending__',
       reconcileGeneration,
     });
     return true;
@@ -294,8 +314,9 @@ export async function beginPgDeviceEpochReconcile(
 /**
  * Atomically prune all calls for `deviceId` whose `sync_generation` does not match
  * `reconcileGeneration`, reverse their rollup contributions, and publish `nextState`
- * (switching `node_epoch` and clearing pending reconcile metadata) in one SQLite transaction.
- * Refuses to prune or publish if a newer generation has superseded `reconcileGeneration`.
+ * (switching `node_epoch` and clearing `pending_epoch`/`pending_cursor`, while preserving
+ * `reconcile_generation` as a monotonic high-water mark so late older generations from
+ * other instances can never reclaim or delete newer calls).
  */
 export function commitSqliteDeviceEpochReconcile(
   db: DatabaseSync,
@@ -307,10 +328,14 @@ export function commitSqliteDeviceEpochReconcile(
   db.exec('BEGIN IMMEDIATE');
   try {
     const stateRow = db
-      .prepare('SELECT reconcile_generation FROM device_sync_state WHERE device_id = ?')
-      .get(deviceId) as { reconcile_generation?: number } | undefined;
-    const activeGen = parseIntNum(stateRow?.reconcile_generation);
-    if (activeGen > 0 && activeGen !== reconcileGeneration) {
+      .prepare(
+        'SELECT reconcile_generation, pending_epoch FROM device_sync_state WHERE device_id = ?',
+      )
+      .get(deviceId) as
+      | { reconcile_generation?: number; pending_epoch?: string | null }
+      | undefined;
+    const persistedGen = parseIntNum(stateRow?.reconcile_generation);
+    if (persistedGen !== reconcileGeneration || !stateRow?.pending_epoch) {
       db.exec('ROLLBACK');
       return { removed: 0, committed: false };
     }
@@ -370,7 +395,7 @@ export function commitSqliteDeviceEpochReconcile(
       ...nextState,
       pendingEpoch: null,
       pendingCursor: 0,
-      reconcileGeneration: 0,
+      reconcileGeneration,
     });
 
     db.exec('COMMIT');
@@ -455,12 +480,15 @@ export async function commitPgDeviceEpochReconcile(
   nextState: StoredDeviceSyncState,
 ): Promise<UsageEpochReconcileCommitResult> {
   return db.transaction(async (tx) => {
-    const stateRes = await tx.query<{ reconcile_generation: NumericLike }>(
-      `SELECT reconcile_generation FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+    const stateRes = await tx.query<{
+      reconcile_generation: NumericLike;
+      pending_epoch: string | null;
+    }>(
+      `SELECT reconcile_generation, pending_epoch FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
       [deviceId],
     );
-    const activeGen = parseIntNum(stateRes.rows[0]?.reconcile_generation);
-    if (activeGen > 0 && activeGen !== reconcileGeneration) {
+    const persistedGen = parseIntNum(stateRes.rows[0]?.reconcile_generation);
+    if (persistedGen !== reconcileGeneration || !stateRes.rows[0]?.pending_epoch) {
       return { removed: 0, committed: false };
     }
 
@@ -483,7 +511,7 @@ export async function commitPgDeviceEpochReconcile(
       ...nextState,
       pendingEpoch: null,
       pendingCursor: 0,
-      reconcileGeneration: 0,
+      reconcileGeneration,
     });
     return { removed: deleted.rows.length, committed: true };
   });

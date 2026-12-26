@@ -284,7 +284,11 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     assert.equal(finalState?.nodeEpoch, 'epoch-2');
     assert.equal(finalState?.pendingEpoch, null);
     assert.equal(finalState?.pendingCursor, 0);
-    assert.equal(finalState?.reconcileGeneration, 0);
+    assert.equal(
+      finalState?.reconcileGeneration,
+      midState?.reconcileGeneration,
+      'monotonic reconcile_generation high-water mark must be preserved after commit, never reset to 0',
+    );
 
     const exported = await store.queryCallsForExport({ range: 'all' }, {}, 200);
     assert.equal(exported.length, 52, 'all 3 stale calls from epoch-1 must be 100% pruned');

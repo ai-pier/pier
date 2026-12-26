@@ -159,10 +159,14 @@ export function upsertSqliteReconcileCalls(
   try {
     if (opts.deviceIdForGenFence && syncGen !== undefined && syncGen > 0) {
       const genRow = db
-        .prepare('SELECT reconcile_generation FROM device_sync_state WHERE device_id = ?')
-        .get(opts.deviceIdForGenFence) as { reconcile_generation?: number } | undefined;
-      const activeGen = parseIntNum(genRow?.reconcile_generation);
-      if (activeGen > syncGen) {
+        .prepare(
+          'SELECT reconcile_generation, pending_epoch FROM device_sync_state WHERE device_id = ?',
+        )
+        .get(opts.deviceIdForGenFence) as
+        | { reconcile_generation?: number; pending_epoch?: string | null }
+        | undefined;
+      const persistedGen = parseIntNum(genRow?.reconcile_generation);
+      if (persistedGen !== syncGen || !genRow?.pending_epoch) {
         db.exec('ROLLBACK');
         return 0;
       }

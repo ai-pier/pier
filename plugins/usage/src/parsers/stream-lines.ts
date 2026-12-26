@@ -5,6 +5,12 @@ export interface StreamLinesOptions {
   startOffset: number;
   /** Force reading from offset 0 (full rescan) while keeping watermark metadata for truncation checks. */
   forceFromStart?: boolean;
+  /**
+   * Validate JSON object syntax on every complete non-empty non-oversized line even when `markers`
+   * does not match (default `true`). Prevents corrupt non-marker lines like `{broken}` from passing
+   * silently into destructive full-file replacement.
+   */
+  validateAllLines?: boolean;
   maxLineBytes?: number;
   /** Optional ASCII/UTF-8 marker buffers; if provided, a line MUST contain at least one marker to be decoded and passed to `onLine`. */
   markers?: readonly Buffer[];
@@ -48,10 +54,18 @@ function trimAsciiWhitespace(buf: Buffer): Buffer {
   return start === 0 && end === buf.length ? buf : buf.subarray(start, end);
 }
 
-function looksLikeJsonObjectLine(buf: Buffer): boolean {
+function isValidJsonObjectLine(buf: Buffer): boolean {
   const trimmed = trimAsciiWhitespace(buf);
   if (trimmed.length === 0) return true;
-  return trimmed.length >= 2 && trimmed[0] === 0x7b && trimmed[trimmed.length - 1] === 0x7d;
+  if (trimmed.length < 2 || trimmed[0] !== 0x7b || trimmed[trimmed.length - 1] !== 0x7d) {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed.toString('utf8'));
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
 }
 
 function looksLikeJsonObjectPrefix(chunks: readonly Buffer[]): boolean {
@@ -176,14 +190,25 @@ export async function streamLinesIncremental(
             fullBuf = fullBuf.subarray(0, fullBuf.length - 1);
           }
           if (fullBuf.length > 0) {
-            if (!looksLikeJsonObjectLine(fullBuf)) {
-              malformedLines++;
-            } else if (matchesAnyMarker(fullBuf, opts.markers)) {
-              matchedLines++;
-              const action = opts.onLine(fullBuf.toString('utf8'), lineStartOffset, lineEndOffset);
-              if (action === 'stop_before') {
-                haltedOffset = lineStartOffset;
-                break;
+            const trimmed = trimAsciiWhitespace(fullBuf);
+            if (trimmed.length > 0) {
+              const framed =
+                trimmed.length >= 2 && trimmed[0] === 0x7b && trimmed[trimmed.length - 1] === 0x7d;
+              if (!framed) {
+                malformedLines++;
+              } else if (matchesAnyMarker(trimmed, opts.markers)) {
+                matchedLines++;
+                const action = opts.onLine(
+                  trimmed.toString('utf8'),
+                  lineStartOffset,
+                  lineEndOffset,
+                );
+                if (action === 'stop_before') {
+                  haltedOffset = lineStartOffset;
+                  break;
+                }
+              } else if (opts.validateAllLines !== false && !isValidJsonObjectLine(trimmed)) {
+                malformedLines++;
               }
             }
           }
