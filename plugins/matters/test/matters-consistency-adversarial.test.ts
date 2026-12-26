@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { PGlite } from '@electric-sql/pglite';
 import type { Detail, PierEvent, Session } from '@ai-pier/core';
 import type {
@@ -19,6 +20,7 @@ import { RecursiveDelegationEngine } from '../src/engine.ts';
 import { contributeGlobalMemoryDelta } from '../src/global-memory-contributor.ts';
 import { executeCoordinatorHandover } from '../src/handover.ts';
 import { createMattersPlugin } from '../src/index.ts';
+import { SessionReplies } from '../src/session-replies.ts';
 import { MattersStore } from '../src/store.ts';
 import { PostgresMattersStore } from '../src/store-postgres.ts';
 
@@ -599,4 +601,314 @@ test('E23 (Matters): bare waiting-approval and waiting-input without waiting[] p
   supervisorActivity = { state: 'idle' };
   await engine.flushSupervisor(supId);
   assert.equal(sendCount, 1);
+});
+
+test('R1 P1-1: SQLite write failure during EventStore terminal replay rejects without advancing event_cursor, then replays cleanly after recovery', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-matters-r1-p1-1-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const supervisorId = 'codex.src.sup-r1-p1-1';
+  const childId = 'codex.src.child-r1-p1-1';
+  const epoch = 'epoch-r1-p1-1';
+
+  // Seed delivered reviewing delegation & persisted cursor=1
+  const seedStore = new MattersStore(dir);
+  const matter = seedStore.createMatter({ title: 'R1 P1-1 Replay Failure' });
+  seedStore.assignSession(matter.id, { sessionId: supervisorId, role: 'coordinator' });
+  const del = seedStore.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: supervisorId,
+    childSessionId: childId,
+    goal: 'Verify cursor atomicity on replay failure',
+    dispatchMode: 'work',
+  });
+  seedStore.transitionDelegation(del.id, {
+    status: 'reviewing',
+    lastChildActivity: 'idle',
+    pendingCallback: true,
+  });
+  seedStore.saveEventCursor({ epoch, cursor: 1 });
+
+  let deliveredRequestId = '';
+  const seedHost = {
+    stateDir: dir,
+    options: { coalesceMs: 10 },
+    listSessions: async () => ({
+      sessions: [makeSession(supervisorId), makeSession(childId)],
+      issues: [],
+    }),
+    readSession: async (sid: string) => makeDetail(makeSession(sid)),
+    readOperation: async () => undefined,
+    sendSystemMessage: async (sid: string, _text: string, requestId: string) => {
+      deliveredRequestId = requestId;
+      return { nativeId: sid, sessionId: sid, turnId: 'turn-r1-p1-1' };
+    },
+    emitPluginEvent: () => {},
+    notifyWorkspaceChange: () => {},
+    log: () => {},
+  } as unknown as PierPluginServerHost;
+  const seedEngine = new RecursiveDelegationEngine(seedStore, seedHost, { coalesceMs: 10 });
+  await seedEngine.flushSupervisor(supervisorId);
+  seedEngine.close();
+  seedStore.close();
+  assert.ok(deliveredRequestId);
+
+  // Inject a SQLite trigger that aborts updates to `matter_delegations` (simulating transient write failure).
+  const rawDb = new DatabaseSync(join(dir, 'matters.sqlite'));
+  rawDb.exec(`
+    CREATE TRIGGER fail_delegation_update
+    BEFORE UPDATE ON matter_delegations
+    BEGIN
+      SELECT RAISE(ABORT, 'injected_write_fail');
+    END;
+  `);
+
+  const terminalEvent: PierEvent = {
+    cursor: 9,
+    type: 'turn.completed',
+    sessionId: supervisorId,
+    agent: 'codex',
+    source: 'native',
+    observedAt: '2026-12-27T04:00:00.000Z',
+    requestId: deliveredRequestId,
+    turnId: 'turn-r1-p1-1',
+  };
+
+  let capturedConsume: ((batch: PluginEventBatch) => void | Promise<void>) | undefined;
+  let observedAfterCursor: number | undefined;
+  const makeReplayHost = (): PierPluginServerHost =>
+    ({
+      stateDir: dir,
+      options: { coalesceMs: 10 },
+      workspace: () => ({ id: 'local', role: 'hub' }),
+      onWorkspaceChange: () => () => {},
+      captureSubject: () => undefined,
+      requestAs: async () => undefined,
+      watchEvents(
+        options: PluginEventWatchOptions,
+        consume: (batch: PluginEventBatch) => void | Promise<void>,
+      ) {
+        observedAfterCursor = options.after?.cursor;
+        capturedConsume = consume;
+        return () => {};
+      },
+      registerAgentTool: () => {},
+      registerRoutes: () => {},
+      registerWebSocket: () => ({ close: () => {} }),
+      issueStreamTicket: () => ({ ticket: 't', expiresAt: '' }),
+      consumeStreamTicket: () => undefined,
+      listDevices: async () => [],
+      getWorkspaceRole: async () => 'hub',
+      callDevicePlugin: async () => undefined,
+      openDeviceStream: async () => {
+        throw new Error('unsupported');
+      },
+      getRequestPrincipal: () => undefined,
+      authorizeResource: async () => true,
+      authorizeSession: async () => true,
+      listSessionsForRequest: async () => ({
+        sessions: [makeSession(supervisorId), makeSession(childId)],
+        issues: [],
+      }),
+      listProviders: () => [],
+      listRuntimeRoots: () => [],
+      registerAttentionProvider: () => {},
+      emitPluginEvent: () => {},
+      onEvent: () => () => {},
+      onHumanSend: () => () => {},
+      onHumanSendLifecycle: () => () => {},
+      readOperation: async () => undefined,
+      onSessionCreated: () => () => {},
+      registerCreatePromptContributor: () => {},
+      registerSendPromptContributor: () => {},
+      notifyWorkspaceChange: () => {},
+      listSessions: async () => ({
+        sessions: [makeSession(supervisorId), makeSession(childId)],
+        issues: [],
+      }),
+      readSession: async (sid: string) => makeDetail(makeSession(sid)),
+      readSessionConfiguration: async (sid: string) => ({ session: makeSession(sid) }),
+      creationCapabilities: () => ({ pierMcp: false }),
+      permissionModes: () => [],
+      sendSystemMessage: async (sid: string) => ({ nativeId: sid, sessionId: sid }),
+      createSession: async () => {
+        throw new Error('unused');
+      },
+      log: () => {},
+    }) as unknown as PierPluginServerHost;
+
+  const plugin1 = createMattersPlugin({ coalesceMs: 10 });
+  const handle1 = await plugin1.server!(makeReplayHost());
+  assert.equal(observedAfterCursor, 1);
+  assert.ok(capturedConsume);
+
+  // Replay batch MUST reject when DB write fails, and event_cursor MUST NOT advance!
+  await assert.rejects(
+    () =>
+      Promise.resolve(
+        capturedConsume!({ epoch, cursor: 9, reset: false, events: [terminalEvent] }),
+      ),
+    /injected_write_fail/,
+  );
+  await handle1?.close?.();
+
+  const checkAfterFailure = new MattersStore(dir);
+  assert.deepEqual(checkAfterFailure.getEventCursor(), { epoch, cursor: 1 });
+  assert.equal(checkAfterFailure.requireDelegation(del.id).status, 'reviewing');
+  checkAfterFailure.close();
+
+  // Clear injected failure and restart: replay from cursor=1 completes the delegation & advances cursor to 9.
+  rawDb.exec('DROP TRIGGER fail_delegation_update;');
+  rawDb.close();
+
+  const plugin2 = createMattersPlugin({ coalesceMs: 10 });
+  const handle2 = await plugin2.server!(makeReplayHost());
+  assert.equal(observedAfterCursor, 1);
+  await capturedConsume!({ epoch, cursor: 9, reset: false, events: [terminalEvent] });
+  await handle2?.close?.();
+
+  const checkAfterRecovery = new MattersStore(dir);
+  t.after(() => checkAfterRecovery.close());
+  assert.deepEqual(checkAfterRecovery.getEventCursor(), { epoch, cursor: 9 });
+  assert.equal(checkAfterRecovery.requireDelegation(del.id).status, 'completed');
+});
+
+test('R1 P1-5: a busy-phase child that becomes running again never starves an unrelated ready delegation B', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-matters-r1-p1-5-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const store = new MattersStore(dir);
+  t.after(() => store.close());
+
+  const supId = 'codex.src.sup-r1-p1-5';
+  const childA = 'codex.src.child-a-busy';
+  const childB = 'codex.src.child-b-ready';
+  const matter = store.createMatter({ title: 'R1 P1-5 Anti-Starvation' });
+  store.assignSession(matter.id, { sessionId: supId, role: 'coordinator' });
+
+  const delA = store.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: supId,
+    childSessionId: childA,
+    goal: 'Child A enters busy then resumes running',
+    dispatchMode: 'work',
+  });
+  store.transitionDelegation(delA.id, {
+    status: 'reviewing',
+    lastChildActivity: 'idle',
+    pendingCallback: true,
+  });
+
+  // First flush fails with `send_in_progress` so A enters `delivery.phase='busy'`.
+  let childAActivity: Session['activity'] = { state: 'idle' };
+  let failBusyOnce = true;
+  const sentTexts: string[] = [];
+  const host = {
+    listSessions: async () => ({
+      sessions: [
+        makeSession(supId, { state: 'idle' }),
+        makeSession(childA, childAActivity),
+        makeSession(childB, { state: 'idle' }),
+      ],
+      issues: [],
+    }),
+    readSession: async (sid: string) =>
+      makeDetail(makeSession(sid, sid === childA ? childAActivity : { state: 'idle' })),
+    readOperation: async () => undefined,
+    sendSystemMessage: async (sid: string, text: string) => {
+      if (failBusyOnce) {
+        failBusyOnce = false;
+        const { PierError } = await import('@ai-pier/core');
+        throw new PierError('send_in_progress', 'Supervisor busy', 409);
+      }
+      sentTexts.push(text);
+      return { nativeId: sid, sessionId: sid, turnId: 'turn-b-delivered' };
+    },
+    emitPluginEvent: () => {},
+    notifyWorkspaceChange: () => {},
+    log: () => {},
+  } as unknown as PierPluginServerHost;
+
+  const engine1 = new RecursiveDelegationEngine(store, host, {
+    coalesceMs: 5,
+    transientRetryBaseMs: 5000,
+  });
+  await engine1.flushSupervisor(supId);
+  engine1.close();
+  assert.equal(callback(store.requireDelegation(delA.id)).delivery?.phase, 'busy');
+
+  // Now A becomes `running` again, while unrelated child B finishes and is ready for callback.
+  childAActivity = { state: 'running' };
+  const delB = store.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: supId,
+    childSessionId: childB,
+    goal: 'Child B ready for immediate callback',
+    dispatchMode: 'work',
+  });
+  store.transitionDelegation(delB.id, {
+    status: 'reviewing',
+    lastChildActivity: 'idle',
+    pendingCallback: true,
+  });
+
+  // Fresh engine recovers & flushes: B MUST be delivered immediately without being starved by A.
+  const engine2 = new RecursiveDelegationEngine(store, host, { coalesceMs: 5 });
+  t.after(() => engine2.close());
+  await engine2.recoverCallbacks();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(sentTexts.length, 1, 'ready delegation B must be delivered instead of starved');
+  assert.ok(sentTexts[0]!.includes(delB.id), 'callback envelope must include delegation B');
+  assert.ok(!sentTexts[0]!.includes(delA.id), 'running child A must not be included in callback');
+  assert.equal(callback(store.requireDelegation(delB.id)).delivery?.phase, 'delivered');
+});
+
+test('R1 P2-1: SessionReplies logs digest_timeout (not masked by digest_aborted) and bounds unsettled underlying reads <= 6', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-matters-r1-p2-1-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new MattersStore(dir);
+  t.after(() => store.close());
+
+  const warnings: Array<{ msg: string; fields?: Record<string, unknown> }> = [];
+  let inFlightUnderlying = 0;
+  let peakUnderlying = 0;
+  const resolvers: Array<() => void> = [];
+
+  const host = {
+    readSession: async (sid: string) => {
+      inFlightUnderlying += 1;
+      if (inFlightUnderlying > peakUnderlying) peakUnderlying = inFlightUnderlying;
+      // Hang longer than timeoutMs without supporting native cancellation
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      inFlightUnderlying -= 1;
+      return makeDetail(makeSession(sid));
+    },
+    log: (level: string, msg: string, fields?: Record<string, unknown>) => {
+      if (level === 'warn') warnings.push({ msg, fields });
+    },
+  } as unknown as PierPluginServerHost;
+
+  const replies = new SessionReplies(store, host, () => false);
+  const ids = Array.from({ length: 12 }, (_, i) => `codex.src.hang-${i}`);
+  const results = await replies.readMany(ids, { concurrency: 6, timeoutMs: 25 });
+
+  assert.equal(results.length, 12);
+  assert.ok(results.every((r) => r === undefined));
+  assert.ok(
+    peakUnderlying <= 6,
+    `unsettled underlying readSession fan-out must stay <= 6, got ${peakUnderlying}`,
+  );
+  const timeoutLogs = warnings.filter(
+    (w) => w.msg === 'pier.matters.digest_unavailable' && w.fields?.code === 'digest_timeout',
+  );
+  assert.ok(
+    timeoutLogs.length >= 6,
+    `expected digest_timeout warning logs (not masked by digest_aborted), got ${timeoutLogs.length}`,
+  );
+
+  // Clean up dangling test promises
+  for (const r of resolvers) r();
 });

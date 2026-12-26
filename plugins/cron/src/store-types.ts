@@ -4,6 +4,7 @@ import type {
   CronJobsListQuery,
   CronMisfirePolicy,
   CronRun,
+  CronRunPayloadSnapshot,
   CronRunStatus,
   CronRunTrigger,
   CronTargetMode,
@@ -45,11 +46,73 @@ export type CronRunRow = {
   status: CronRunStatus;
   session_id: string | null;
   request_id: string | null;
+  scheduled_at?: string | null;
+  payload_json?: string | null;
   started_at: string;
   finished_at: string | null;
   duration_ms: number | string | null;
   error: string | null;
 };
+
+const runPayloadSymbol = Symbol('cronRunPayload');
+
+export function snapshotJobPayload(
+  job: Pick<
+    CronJob,
+    'targetMode' | 'sessionId' | 'agent' | 'cwd' | 'deviceId' | 'prompt' | 'permissionMode'
+  >,
+): CronRunPayloadSnapshot {
+  return {
+    targetMode: job.targetMode,
+    sessionId: job.sessionId,
+    agent: job.agent,
+    cwd: job.cwd,
+    deviceId: job.deviceId,
+    prompt: job.prompt,
+    permissionMode: job.permissionMode,
+  };
+}
+
+export function parseCronRunPayload(raw: string | null | undefined): CronRunPayloadSnapshot | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.targetMode !== 'existing-session' && obj.targetMode !== 'new-session') return null;
+    if (typeof obj.prompt !== 'string') return null;
+    const optStr = (v: unknown) => (typeof v === 'string' ? v : null);
+    return {
+      targetMode: obj.targetMode,
+      sessionId: optStr(obj.sessionId),
+      agent: optStr(obj.agent),
+      cwd: optStr(obj.cwd),
+      deviceId: optStr(obj.deviceId),
+      prompt: obj.prompt,
+      permissionMode: optStr(obj.permissionMode),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function attachCronRunPayload(
+  run: CronRun,
+  payload: CronRunPayloadSnapshot | null,
+): CronRun {
+  if (payload) {
+    Object.defineProperty(run, runPayloadSymbol, {
+      value: payload,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return run;
+}
+
+export function getCronRunPayload(run: CronRun): CronRunPayloadSnapshot | undefined {
+  return (run as CronRun & { [runPayloadSymbol]?: CronRunPayloadSnapshot })[runPayloadSymbol];
+}
 
 export function rowToCronJob(row: CronJobRow): CronJob {
   return {
@@ -81,18 +144,20 @@ export function rowToCronJob(row: CronJobRow): CronJob {
 }
 
 export function rowToCronRun(row: CronRunRow): CronRun {
-  return {
+  const run: CronRun = {
     id: row.id,
     jobId: row.job_id,
     trigger: row.trigger,
     status: row.status,
     sessionId: row.session_id,
     requestId: row.request_id,
+    scheduledAt: row.scheduled_at ?? null,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
     durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
     error: row.error,
   };
+  return attachCronRunPayload(run, parseCronRunPayload(row.payload_json));
 }
 
 export interface InsertJobRecord {
@@ -144,6 +209,8 @@ export interface InsertRunRecord {
   status: CronRunStatus;
   sessionId: string | null;
   requestId: string | null;
+  scheduledAt?: string | null;
+  payload?: CronRunPayloadSnapshot | null;
   startedAt: string;
   finishedAt: string | null;
   durationMs: number | null;
@@ -177,6 +244,7 @@ export interface ClaimDueOccurrenceInput {
   operationId: string | null;
   status: 'running' | 'skipped';
   sessionId: string | null;
+  payload?: CronRunPayloadSnapshot | null;
   startedAt: string;
   finishedAt: string | null;
   durationMs: number | null;
@@ -186,6 +254,21 @@ export interface ClaimDueOccurrenceInput {
 export type ClaimDueOccurrenceResult =
   | { claimed: true; job: CronJob; run: CronRun }
   | { claimed: false };
+
+export interface SettleRunningRunInput {
+  runId: string;
+  status: Exclude<CronRunStatus, 'running'>;
+  sessionId?: string | null;
+  requestId?: string | null;
+  finishedAt: string;
+  durationMs: number;
+  error: string | null;
+  incrementRunCount: boolean;
+}
+
+export type SettleRunningRunResult =
+  | { settled: true; run: CronRun; job: CronJob | undefined }
+  | { settled: false; run?: CronRun; job?: CronJob };
 
 export interface RebindSessionJobsInput {
   fromSessionIds: readonly string[];
@@ -216,6 +299,7 @@ export interface CronStoreLike {
   rebindEnabledJobsForSessions(input: RebindSessionJobsInput): MaybePromise<ReboundCronJob[]>;
   deleteJob(id: string): MaybePromise<boolean>;
   claimDueOccurrence(input: ClaimDueOccurrenceInput): MaybePromise<ClaimDueOccurrenceResult>;
+  settleRunningRun(input: SettleRunningRunInput): MaybePromise<SettleRunningRunResult>;
   listRunningRuns(): MaybePromise<CronRun[]>;
   insertRun(input: InsertRunRecord): MaybePromise<CronRun>;
   finishRun(runId: string, patch: CronRunFinishPatch): MaybePromise<CronRun | undefined>;

@@ -156,20 +156,24 @@ export class RecursiveDelegationEngine {
     return remaining;
   }
 
-  private enqueueEventWork(work: () => Promise<void>) {
-    this.eventQueue = this.eventQueue
-      .then(async () => {
-        if (this.closed) return;
-        await work();
-      })
-      .catch((error) => {
-        if (!this.closed) {
-          this.host.log('warn', 'pier.matters.engine_event_failed', {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      });
-    return this.eventQueue;
+  private enqueueEventWork(
+    work: () => Promise<void>,
+    options?: { propagateError?: boolean },
+  ): Promise<void> {
+    const task = this.eventQueue.then(async () => {
+      if (this.closed) return;
+      await work();
+    });
+    // Keep the internal serial chain alive even if one event fails, while
+    // optionally propagating the failure to callers that must withhold cursor commits.
+    this.eventQueue = task.catch((error) => {
+      if (!this.closed) {
+        this.host.log('warn', 'pier.matters.engine_event_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+    return options?.propagateError ? task : this.eventQueue;
   }
 
   close() {
@@ -597,6 +601,7 @@ export class RecursiveDelegationEngine {
   /**
    * Idempotently replay a durable terminal turn event from the EventStore cursor
    * so `phase='delivered'` delegations recover cleanly across daemon restarts.
+   * Rejects on persistence or handler errors so callers never advance the cursor past failed work.
    */
   handleTerminalReplayEvent(event: PierEvent): Promise<void> {
     if (this.closed || !event.sessionId) return Promise.resolve();
@@ -608,9 +613,12 @@ export class RecursiveDelegationEngine {
       return Promise.resolve();
     }
     const { sessionId, type, turnId, requestId } = event;
-    return this.enqueueEventWork(async () => {
-      await this.callbacks.terminal(sessionId, { type, turnId, requestId });
-    });
+    return this.enqueueEventWork(
+      async () => {
+        await this.callbacks.terminal(sessionId, { type, turnId, requestId });
+      },
+      { propagateError: true },
+    );
   }
 
   private async applyEventAsync(
@@ -846,34 +854,37 @@ export class RecursiveDelegationEngine {
       });
       if (!batch.length) return;
 
-      // Select at most CALLBACK_BATCH_LIMIT (32) deterministic candidates BEFORE
-      // reading session details so large bursts never fan out unbounded reads.
-      const deferredBusy = batch.find((d) => callback(d).delivery?.phase === 'busy');
+      // Filter out busy/grace-blocked children FIRST so a busy child inside a deferred
+      // `busy` group never starves unrelated ready delegations waiting on the same supervisor.
+      const eligibleBatch = batch.filter((d) => {
+        if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return false;
+        if (
+          d.status === 'reviewing' &&
+          (blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity) ||
+            blocksReview(this.activityBySession.get(d.childSessionId)))
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (!eligibleBatch.length) return;
+
+      // From the remaining sendable candidates, prefer a `busy` retry group if any member
+      // is sendable; otherwise pick normal/retry_wait candidates, capped at 32 items.
+      const deferredBusy = eligibleBatch.find((d) => callback(d).delivery?.phase === 'busy');
       const deferredRequestId = deferredBusy && callback(deferredBusy).delivery?.requestId;
       const orderedBatch = (
         deferredRequestId
-          ? batch.filter((d) => callback(d).delivery?.requestId === deferredRequestId)
-          : batch.filter((d) => {
+          ? eligibleBatch.filter((d) => callback(d).delivery?.requestId === deferredRequestId)
+          : eligibleBatch.filter((d) => {
               const phase = callback(d).delivery?.phase;
               return phase === undefined || phase === 'retry_wait';
             })
-      )
-        .filter((d) => {
-          if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return false;
-          if (
-            d.status === 'reviewing' &&
-            (blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity) ||
-              blocksReview(this.activityBySession.get(d.childSessionId)))
-          ) {
-            return false;
-          }
-          return true;
-        })
-        .sort((a, b) => {
-          const aAnchor = a.pendingSince ?? a.updatedAt;
-          const bAnchor = b.pendingSince ?? b.updatedAt;
-          return aAnchor.localeCompare(bAnchor) || a.id.localeCompare(b.id);
-        });
+      ).sort((a, b) => {
+        const aAnchor = a.pendingSince ?? a.updatedAt;
+        const bAnchor = b.pendingSince ?? b.updatedAt;
+        return aAnchor.localeCompare(bAnchor) || a.id.localeCompare(b.id);
+      });
       const selectedBatch = orderedBatch.slice(0, CALLBACK_BATCH_LIMIT);
       if (!selectedBatch.length) return;
 
@@ -908,8 +919,15 @@ export class RecursiveDelegationEngine {
           (blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity) ||
             blocksReview(this.activityBySession.get(d.childSessionId)) ||
             blocksReview(detail?.session.activity, d.lastChildActivity))
-        )
+        ) {
+          if (
+            detail?.session.activity &&
+            blocksReview(detail.session.activity, d.lastChildActivity)
+          ) {
+            this.activityBySession.set(d.childSessionId, detail.session.activity);
+          }
           return [];
+        }
         const rawDigest = detail && extractMentionDigest(detail);
         const lastFailure = resolveActiveChildFailure({
           lastChildActivity: d.lastChildActivity,
@@ -931,7 +949,18 @@ export class RecursiveDelegationEngine {
           },
         ];
       });
-      if (!candidates.length) return;
+      if (!candidates.length) {
+        if (
+          deferredRequestId &&
+          eligibleBatch.some((d) => {
+            const phase = callback(d).delivery?.phase;
+            return phase === undefined || phase === 'retry_wait';
+          })
+        ) {
+          this.flushing.set(supervisorSessionId, true);
+        }
+        return;
+      }
       const sequence = this.sessionEventSequence(supervisorSessionId);
       const sent = await this.callbacks.send(supervisorSessionId, candidates, sessionsById, titles);
       if (sent && !this.closed && sequence === this.sessionEventSequence(supervisorSessionId)) {

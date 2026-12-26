@@ -11,9 +11,10 @@ import type {
   PluginSqlExecutor,
 } from '@ai-pier/core/plugin';
 import { CronEngine } from '../src/engine.ts';
+import { recoverRunningCronRuns } from '../src/recovery.ts';
 import { CronStore } from '../src/store.ts';
 import { PostgresCronStore } from '../src/store-postgres.ts';
-import type { CronStoreLike } from '../src/store-types.ts';
+import { snapshotJobPayload, type CronStoreLike } from '../src/store-types.ts';
 
 function makePgliteContext(pg: PGlite, schema: string): PluginPostgresDatabaseContext {
   const makeExecutor = (runner: Pick<PGlite, 'query'>): PluginSqlExecutor => ({
@@ -106,6 +107,7 @@ async function runAtomicClaimAndCrashRecoverySuite(
     operationId: 'op-once-crash-before-send',
     status: 'running',
     sessionId: 'codex.src.target',
+    payload: snapshotJobPayload(onceJob),
     startedAt: new Date(nowMs).toISOString(),
     finishedAt: null,
     durationMs: null,
@@ -291,4 +293,387 @@ test('E18 (PGlite): dual concurrent CronEngine schedulers claim due occurrence s
   const runs = await storeA.listRuns(job.id, 10);
   assert.equal(runs.length, 1);
   assert.equal(runs[0]?.status, 'succeeded');
+});
+
+test('R1 P1-2: concurrent tick() and runJobNow() on the same job send strictly once and release ownership-tokenized inFlightJobs cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-cron-r1-p1-2-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const baseStore = new CronStore(dir);
+  t.after(() => baseStore.close());
+  // Add an async yield inside claimDueOccurrence to maximize race overlap with runJobNow().
+  const asyncStore: CronStoreLike = Object.assign(Object.create(baseStore), {
+    claimDueOccurrence: async (input: Parameters<CronStore['claimDueOccurrence']>[0]) => {
+      await new Promise((r) => setTimeout(r, 20));
+      return baseStore.claimDueOccurrence(input);
+    },
+  });
+
+  let nowMs = Date.parse('2026-12-27T15:00:00.000Z');
+  let sendCount = 0;
+  const host = makeCronHost({
+    onSend: async (sessionId) => {
+      sendCount += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      return { nativeId: sessionId, sessionId };
+    },
+  });
+
+  const engine = new CronEngine(asyncStore, host, { now: () => nowMs });
+  await engine.start();
+  t.after(() => engine.close());
+
+  const job = await engine.createJob({
+    name: 'Tick vs Manual Race',
+    kind: 'cron',
+    cron: '*/5 * * * *',
+    timezone: 'UTC',
+    targetMode: 'existing-session',
+    sessionId: 'codex.src.target',
+    prompt: 'No double-send on tick + runJobNow race',
+  });
+
+  nowMs = Date.parse(job.nextRunAt!);
+  const [, manualResult] = await Promise.all([engine.tick(), engine.runJobNow(job.id)]);
+  await engine.waitForIdle();
+
+  assert.equal(sendCount, 1, 'concurrent tick() + runJobNow() must send strictly once');
+  assert.deepEqual(engine.diagnostics().inFlightJobIds, []);
+  const runs = baseStore.listRuns(job.id, 10);
+  const succeeded = runs.filter((r) => r.status === 'succeeded');
+  const skipped = runs.filter((r) => r.status === 'skipped');
+  assert.equal(succeeded.length, 1);
+  assert.equal(skipped.length, 1);
+  assert.ok(manualResult.run.status === 'skipped' || manualResult.run.status === 'succeeded');
+});
+
+test('R1 P1-3 (PGlite): concurrent normal settlement and startup recovery on maxRuns=2 increment runCount strictly once and keep job enabled', async (t) => {
+  const pg = new PGlite();
+  t.after(() => pg.close());
+
+  const dbCtx = makePgliteContext(pg, 'cron_r1_p1_3');
+  const storeA = new PostgresCronStore(dbCtx);
+  const storeB = new PostgresCronStore(dbCtx);
+  await storeA.init();
+  await storeB.init();
+
+  const startMs = Date.parse('2026-12-27T16:00:00.000Z');
+  const engineSetup = new CronEngine(storeA, makeCronHost(), { now: () => startMs });
+  await engineSetup.start();
+  const job = await engineSetup.createJob({
+    name: 'MaxRuns=2 Race Guard',
+    kind: 'cron',
+    cron: '*/10 * * * *',
+    timezone: 'UTC',
+    targetMode: 'existing-session',
+    sessionId: 'codex.src.target',
+    prompt: 'Count strictly once',
+    maxRuns: 2,
+  });
+  await engineSetup.close();
+
+  const store1 = new PostgresCronStore(dbCtx);
+  const store2 = new PostgresCronStore(dbCtx);
+  await store1.init();
+  await store2.init();
+
+  const scheduledAt = job.nextRunAt!;
+  const opId = 'op-p1-3-double-settle';
+  const claimed = await store1.claimDueOccurrence({
+    jobId: job.id,
+    scheduledAt,
+    nextRunAt: '2026-12-27T16:20:00.000Z',
+    nextEnabled: true,
+    operationId: opId,
+    status: 'running',
+    sessionId: 'codex.src.target',
+    payload: snapshotJobPayload(job),
+    startedAt: scheduledAt,
+    finishedAt: null,
+    durationMs: null,
+    error: null,
+  });
+  assert.equal(claimed.claimed, true);
+
+  const operations = new Map<string, PluginOperationRecord>([
+    [
+      opId,
+      {
+        requestId: opId,
+        sessionId: 'codex.src.target',
+        state: 'completed',
+        receipt: { nativeId: 'codex.src.target', sessionId: 'codex.src.target' },
+      },
+    ],
+  ]);
+  const recoveryHost = makeCronHost({ operations });
+
+  // Race instance A normal settlement against instance B startup recovery concurrently!
+  const [settleA, recoverB] = await Promise.all([
+    store1.settleRunningRun({
+      runId: claimed.run.id,
+      status: 'succeeded',
+      sessionId: 'codex.src.target',
+      requestId: opId,
+      finishedAt: '2026-12-27T16:10:05.000Z',
+      durationMs: 5000,
+      error: null,
+      incrementRunCount: true,
+    }),
+    recoverRunningCronRuns({
+      store: store2,
+      host: recoveryHost,
+      now: () => Date.parse('2026-12-27T16:10:05.000Z'),
+      misfireGraceMs: 60_000,
+    }),
+  ]);
+
+  // Exactly one side wins the transition out of `running`.
+  assert.equal(Number(settleA.settled) + recoverB.reconciledCount, 1);
+
+  const finalJob = await store1.requireJob(job.id);
+  assert.equal(finalJob.runCount, 1, 'runCount must increment strictly once');
+  assert.equal(finalJob.enabled, true, 'job with maxRuns=2 must remain enabled after 1 run');
+  assert.equal(finalJob.nextRunAt, '2026-12-27T16:20:00.000Z');
+});
+
+test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, rejects legacy snapshotless resend, and evaluates misfire grace against persisted scheduledAt', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-cron-r1-p1-4-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  const dbCtx = makePgliteContext(pg, 'cron_r1_p1_4');
+
+  const openStores = async () => [
+    { label: 'sqlite', open: async (): Promise<CronStoreLike> => new CronStore(dir) },
+    {
+      label: 'pglite',
+      open: async (): Promise<CronStoreLike> => {
+        const s = new PostgresCronStore(dbCtx);
+        await s.init();
+        return s;
+      },
+    },
+  ];
+
+  for (const backend of await openStores()) {
+    const baseMs = Date.parse('2026-12-27T17:00:00.000Z');
+    const store1 = await backend.open();
+    const engine1 = new CronEngine(store1, makeCronHost(), { now: () => baseMs });
+    await engine1.start();
+
+    // Job A: P1-4 immutable snapshot check
+    const jobA = await engine1.createJob({
+      name: `${backend.label} snapshot job`,
+      kind: 'once',
+      runAt: '2026-12-27T17:05:00.000Z',
+      timezone: 'UTC',
+      targetMode: 'existing-session',
+      sessionId: 'codex.src.target-orig',
+      prompt: 'ORIGINAL PROMPT',
+    });
+
+    // Job B: P1-4 legacy missing snapshot must NOT re-send with current job
+    const jobB = await engine1.createJob({
+      name: `${backend.label} legacy snapshotless job`,
+      kind: 'once',
+      runAt: '2026-12-27T17:06:00.000Z',
+      timezone: 'UTC',
+      targetMode: 'existing-session',
+      sessionId: 'codex.src.target-orig',
+      prompt: 'SHOULD NOT SEND WITHOUT SNAPSHOT',
+    });
+
+    // Job C: P2-2 misfire grace evaluated strictly from persisted scheduledAt
+    // scheduledAt = 17:10:00, claimed at 17:10:59 (+59s), restarted at 17:11:01 (+61s > 60s grace)
+    const jobC = await engine1.createJob({
+      name: `${backend.label} scheduledAt grace job`,
+      kind: 'once',
+      runAt: '2026-12-27T17:10:00.000Z',
+      timezone: 'UTC',
+      targetMode: 'existing-session',
+      sessionId: 'codex.src.target-orig',
+      prompt: 'SHOULD SKIP AFTER 61S FROM SCHEDULED_AT',
+      misfirePolicy: 'skip',
+    });
+    await engine1.close();
+
+    const store2 = await backend.open();
+    // Claim Job A with original snapshot, then mutate Job A's sessionId & prompt before restart!
+    const claimA = await store2.claimDueOccurrence({
+      jobId: jobA.id,
+      scheduledAt: '2026-12-27T17:05:00.000Z',
+      nextRunAt: null,
+      nextEnabled: false,
+      operationId: `op-p1-4-a-${backend.label}`,
+      status: 'running',
+      sessionId: 'codex.src.target-orig',
+      payload: snapshotJobPayload(jobA),
+      startedAt: '2026-12-27T17:05:01.000Z',
+      finishedAt: null,
+      durationMs: null,
+      error: null,
+    });
+    assert.equal(claimA.claimed, true);
+    assert.equal(claimA.run.scheduledAt, '2026-12-27T17:05:00.000Z');
+    await store2.updateJob(jobA.id, {
+      name: jobA.name,
+      enabled: false,
+      kind: jobA.kind,
+      cron: jobA.cron,
+      runAt: jobA.runAt,
+      timezone: jobA.timezone,
+      targetMode: 'existing-session',
+      sessionId: 'codex.src.target-MUTATED',
+      agent: null,
+      cwd: null,
+      deviceId: null,
+      prompt: 'MUTATED PROMPT',
+      permissionMode: null,
+      maxRuns: null,
+      misfirePolicy: jobA.misfirePolicy,
+      nextRunAt: null,
+      nowIso: '2026-12-27T17:05:02.000Z',
+    });
+
+    // Claim Job B WITHOUT payload snapshot (simulating pre-migration legacy running row)
+    const claimB = await store2.claimDueOccurrence({
+      jobId: jobB.id,
+      scheduledAt: '2026-12-27T17:06:00.000Z',
+      nextRunAt: null,
+      nextEnabled: false,
+      operationId: `op-p1-4-b-${backend.label}`,
+      status: 'running',
+      sessionId: 'codex.src.target-orig',
+      payload: null,
+      startedAt: '2026-12-27T17:06:01.000Z',
+      finishedAt: null,
+      durationMs: null,
+      error: null,
+    });
+    assert.equal(claimB.claimed, true);
+
+    // Claim Job C at +59s after scheduledAt
+    const claimC = await store2.claimDueOccurrence({
+      jobId: jobC.id,
+      scheduledAt: '2026-12-27T17:10:00.000Z',
+      nextRunAt: null,
+      nextEnabled: false,
+      operationId: `op-p2-2-c-${backend.label}`,
+      status: 'running',
+      sessionId: 'codex.src.target-orig',
+      payload: snapshotJobPayload(jobC),
+      startedAt: '2026-12-27T17:10:59.000Z',
+      finishedAt: null,
+      durationMs: null,
+      error: null,
+    });
+    assert.equal(claimC.claimed, true);
+    assert.equal(claimC.run.scheduledAt, '2026-12-27T17:10:00.000Z');
+
+    // Restart at 17:11:01 (2s after Job C startedAt, 61s after Job C scheduledAt!)
+    const sent: Array<{ sessionId: string; prompt: string; requestId: string }> = [];
+    const restartHost = makeCronHost({
+      onSend: async (sessionId, prompt, requestId) => {
+        sent.push({ sessionId, prompt, requestId });
+        return { nativeId: sessionId, sessionId };
+      },
+    });
+    // Override listSessions so target-orig is idle
+    restartHost.listSessions = async () => ({
+      sessions: [
+        {
+          id: 'codex.src.target-orig',
+          nativeId: 'target-orig',
+          agent: 'codex',
+          title: 'Orig',
+          cwd: '/tmp',
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          activity: { state: 'idle' },
+        },
+        {
+          id: 'codex.src.target-MUTATED',
+          nativeId: 'target-mutated',
+          agent: 'codex',
+          title: 'Mutated',
+          cwd: '/tmp',
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          activity: { state: 'idle' },
+        },
+      ],
+      issues: [],
+    });
+
+    // Note: Job A uses misfirePolicy='skip' by default, so run A recovery at 17:05:10 first,
+    // or verify Job A with run-once / within grace: let's set now = 17:11:01 and test C's grace,
+    // while giving Job A a dedicated recovery window below.
+    // Update Job A misfirePolicy to 'run-once' so it resumes at 17:11:01 using its ORIGINAL snapshot!
+    await store2.updateJob(jobA.id, {
+      name: jobA.name,
+      enabled: false,
+      kind: jobA.kind,
+      cron: jobA.cron,
+      runAt: jobA.runAt,
+      timezone: jobA.timezone,
+      targetMode: 'existing-session',
+      sessionId: 'codex.src.target-MUTATED',
+      agent: null,
+      cwd: null,
+      deviceId: null,
+      prompt: 'MUTATED PROMPT',
+      permissionMode: null,
+      maxRuns: null,
+      misfirePolicy: 'run-once',
+      nextRunAt: null,
+      nowIso: '2026-12-27T17:05:03.000Z',
+    });
+    await store2.updateJob(jobB.id, {
+      name: jobB.name,
+      enabled: false,
+      kind: jobB.kind,
+      cron: jobB.cron,
+      runAt: jobB.runAt,
+      timezone: jobB.timezone,
+      targetMode: 'existing-session',
+      sessionId: 'codex.src.target-MUTATED',
+      agent: null,
+      cwd: null,
+      deviceId: null,
+      prompt: 'MUTATED PROMPT B',
+      permissionMode: null,
+      maxRuns: null,
+      misfirePolicy: 'run-once',
+      nextRunAt: null,
+      nowIso: '2026-12-27T17:06:02.000Z',
+    });
+
+    const engineRestart = new CronEngine(store2, restartHost, {
+      now: () => Date.parse('2026-12-27T17:11:01.000Z'),
+      misfireGraceMs: 60_000,
+    });
+    await engineRestart.start();
+    await engineRestart.waitForIdle();
+
+    // Only Job A resumes, strictly with ORIGINAL sessionId + ORIGINAL prompt + original operationId!
+    assert.deepEqual(sent, [
+      {
+        sessionId: 'codex.src.target-orig',
+        prompt: 'ORIGINAL PROMPT',
+        requestId: `op-p1-4-a-${backend.label}`,
+      },
+    ]);
+
+    // Job B (missing payload snapshot) is failed cleanly without resending
+    const runsB = await store2.listRuns(jobB.id, 10);
+    assert.equal(runsB[0]?.status, 'failed');
+    assert.match(runsB[0]?.error ?? '', /missing immutable run payload snapshot/);
+
+    // Job C (claimed at +59s, restarted at +61s after scheduledAt) is skipped (not sent)
+    const runsC = await store2.listRuns(jobC.id, 10);
+    assert.equal(runsC[0]?.status, 'skipped');
+    assert.equal(runsC[0]?.scheduledAt, '2026-12-27T17:10:00.000Z');
+
+    await engineRestart.close();
+  }
 });

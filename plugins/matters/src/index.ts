@@ -208,6 +208,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 ...(persistedCursor && { after: persistedCursor }),
               },
               async (batch) => {
+                // Process every event before committing the durable cursor; any error
+                // must reject without advancing `event_cursor` so failed terminal events replay.
                 for (const event of batch.events) {
                   await engine.handleTerminalReplayEvent(event);
                 }

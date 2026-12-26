@@ -56,6 +56,16 @@ export interface CronJob {
   updatedAt: string;
 }
 
+export interface CronRunPayloadSnapshot {
+  targetMode: CronTargetMode;
+  sessionId: string | null;
+  agent: string | null;
+  cwd: string | null;
+  deviceId: string | null;
+  prompt: string;
+  permissionMode: string | null;
+}
+
 export interface CronRun {
   id: string;
   jobId: string;
@@ -63,6 +73,7 @@ export interface CronRun {
   status: CronRunStatus;
   sessionId: string | null;
   requestId: string | null;
+  scheduledAt?: string | null;
   startedAt: string;
   finishedAt: string | null;
   durationMs: number | null;

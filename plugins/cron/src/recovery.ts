@@ -1,7 +1,7 @@
 import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
-import type { CronJob, CronRun } from './model.ts';
-import type { CronStoreLike } from './store-types.ts';
+import type { CronJob, CronRun, CronRunPayloadSnapshot } from './model.ts';
+import { getCronRunPayload, type CronStoreLike } from './store-types.ts';
 
 export interface RecoverRunningRunsDeps {
   store: CronStoreLike;
@@ -10,21 +10,35 @@ export interface RecoverRunningRunsDeps {
   misfireGraceMs: number;
 }
 
-export interface RecoverRunningRunsResult {
-  reconciledCount: number;
-  runsToResume: Array<{ job: CronJob; run: CronRun }>;
+export interface ResumableCronRun {
+  job: CronJob;
+  run: CronRun;
+  payload: CronRunPayloadSnapshot;
 }
 
-function durationSince(startedAt: string, nowMs: number): number {
-  const startMs = Date.parse(startedAt);
-  if (!Number.isFinite(startMs)) return 0;
-  return Math.max(0, nowMs - startMs);
+export interface RecoverRunningRunsResult {
+  reconciledCount: number;
+  runsToResume: ResumableCronRun[];
+}
+
+function durationSince(iso: string, nowMs: number): number {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 0;
+  return Math.max(0, nowMs - ts);
 }
 
 /**
  * Reconcile persisted `running` cron runs on daemon startup by consulting the
  * authoritative operation journal before deciding whether a run already settled
- * or crashed prior to dispatch. Never blindly re-sends when an operation exists.
+ * or crashed prior to dispatch.
+ *
+ * Guarantees:
+ * - Never re-sends when an operation already exists in the journal.
+ * - Uses single-transaction CAS settlement (`settleRunningRun`) so concurrent
+ *   recovery + normal execution can never double-increment `runCount` or exhaust `maxRuns`.
+ * - Evaluates misfire grace strictly from persisted `run.scheduledAt ?? run.startedAt`.
+ * - Resumes pre-dispatch crashes strictly from the immutable persisted run payload snapshot;
+ *   legacy rows without a payload snapshot are marked failed rather than re-reading mutated job fields.
  */
 export async function recoverRunningCronRuns(
   deps: RecoverRunningRunsDeps,
@@ -33,28 +47,22 @@ export async function recoverRunningCronRuns(
   const nowMs = now();
   const nowIso = new Date(nowMs).toISOString();
   const runningRuns = await store.listRunningRuns();
-  const runsToResume: Array<{ job: CronJob; run: CronRun }> = [];
+  const runsToResume: ResumableCronRun[] = [];
   let reconciledCount = 0;
 
   for (const run of runningRuns) {
-    const job = await store.getJob(run.jobId);
     const elapsedMs = durationSince(run.startedAt, nowMs);
 
     if (!run.requestId || typeof host.readOperation !== 'function') {
-      await store.finishRun(run.id, {
+      const settled = await store.settleRunningRun({
+        runId: run.id,
         status: 'failed',
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error: 'Interrupted by daemon restart',
+        incrementRunCount: false,
       });
-      if (job) {
-        await store.updateJobRuntimeState(job.id, {
-          lastStatus: 'failed',
-          lastError: 'Interrupted by daemon restart',
-          updatedAt: nowIso,
-        });
-      }
-      reconciledCount += 1;
+      if (settled.settled) reconciledCount += 1;
       continue;
     }
 
@@ -64,20 +72,15 @@ export async function recoverRunningCronRuns(
     } catch (err) {
       const code = err instanceof PierError ? err.code : 'operation_lookup_failed';
       const error = `Interrupted by daemon restart (journal lookup failed: ${code})`;
-      await store.finishRun(run.id, {
+      const settled = await store.settleRunningRun({
+        runId: run.id,
         status: 'failed',
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error,
+        incrementRunCount: false,
       });
-      if (job) {
-        await store.updateJobRuntimeState(job.id, {
-          lastStatus: 'failed',
-          lastError: error,
-          updatedAt: nowIso,
-        });
-      }
-      reconciledCount += 1;
+      if (settled.settled) reconciledCount += 1;
       continue;
     }
 
@@ -87,111 +90,96 @@ export async function recoverRunningCronRuns(
       const error = turnFailed
         ? 'Prompt delivered, but target runtime reported a failed turn.'
         : null;
-      await store.finishRun(run.id, {
+      const settled = await store.settleRunningRun({
+        runId: run.id,
         status,
         sessionId: op.receipt.sessionId ?? run.sessionId,
         requestId: run.requestId,
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error,
+        incrementRunCount: true,
       });
-      if (job) {
-        const nextRunCount = job.runCount + 1;
-        const reachedMax = job.maxRuns !== null && nextRunCount >= job.maxRuns;
-        await store.updateJobRuntimeState(job.id, {
-          runCount: nextRunCount,
-          lastStatus: status,
-          lastError: error,
-          ...(reachedMax ? { enabled: false, nextRunAt: null } : {}),
-          updatedAt: nowIso,
-        });
-      }
-      reconciledCount += 1;
+      if (settled.settled) reconciledCount += 1;
       continue;
     }
 
     if (op?.state === 'failed') {
       const error = op.error?.message || op.error?.code || 'Failed before daemon restart';
-      await store.finishRun(run.id, {
+      const settled = await store.settleRunningRun({
+        runId: run.id,
         status: 'failed',
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error,
+        incrementRunCount: true,
       });
-      if (job) {
-        const nextRunCount = job.runCount + 1;
-        const reachedMax = job.maxRuns !== null && nextRunCount >= job.maxRuns;
-        await store.updateJobRuntimeState(job.id, {
-          runCount: nextRunCount,
-          lastStatus: 'failed',
-          lastError: error,
-          ...(reachedMax ? { enabled: false, nextRunAt: null } : {}),
-          updatedAt: nowIso,
-        });
-      }
-      reconciledCount += 1;
+      if (settled.settled) reconciledCount += 1;
       continue;
     }
 
     if (op !== undefined) {
       // Operation exists in journal (pending/running/unknown): never re-send.
       const error = `Interrupted by daemon restart (operation state: ${op.state})`;
-      await store.finishRun(run.id, {
+      const settled = await store.settleRunningRun({
+        runId: run.id,
         status: 'failed',
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error,
+        incrementRunCount: false,
       });
-      if (job) {
-        await store.updateJobRuntimeState(job.id, {
-          lastStatus: 'failed',
-          lastError: error,
-          updatedAt: nowIso,
-        });
-      }
-      reconciledCount += 1;
+      if (settled.settled) reconciledCount += 1;
       continue;
     }
 
-    // op === undefined: the daemon crashed AFTER atomic claimDueOccurrence and
-    // BEFORE the dispatch reached the operation journal. Safe to resume scheduled
-    // occurrences with the exact same stable requestId unless misfirePolicy skips it.
+    // op === undefined: crashed AFTER atomic claimDueOccurrence and BEFORE reaching journal.
+    const job = await store.getJob(run.jobId);
     if (job && run.trigger === 'schedule') {
-      const lagMs = durationSince(run.startedAt, nowMs);
+      const graceAnchor = run.scheduledAt ?? run.startedAt;
+      const lagMs = durationSince(graceAnchor, nowMs);
       if (lagMs > misfireGraceMs && job.misfirePolicy === 'skip') {
         const error = `Skipped missed schedule window after restart (delayed by ${Math.round(lagMs / 1000)}s, misfirePolicy=skip)`;
-        await store.finishRun(run.id, {
+        const settled = await store.settleRunningRun({
+          runId: run.id,
           status: 'skipped',
           finishedAt: nowIso,
           durationMs: 0,
           error,
+          incrementRunCount: false,
         });
-        await store.updateJobRuntimeState(job.id, {
-          lastStatus: 'skipped',
-          lastError: error,
-          updatedAt: nowIso,
-        });
-        reconciledCount += 1;
-      } else {
-        runsToResume.push({ job, run });
+        if (settled.settled) reconciledCount += 1;
+        continue;
       }
+
+      const payload = getCronRunPayload(run);
+      if (!payload) {
+        // Legacy running row without immutable payload snapshot: refuse to re-send using mutated job fields.
+        const settled = await store.settleRunningRun({
+          runId: run.id,
+          status: 'failed',
+          finishedAt: nowIso,
+          durationMs: elapsedMs,
+          error: 'Interrupted by daemon restart (missing immutable run payload snapshot)',
+          incrementRunCount: false,
+        });
+        if (settled.settled) reconciledCount += 1;
+        continue;
+      }
+
+      runsToResume.push({ job, run, payload });
       continue;
     }
 
-    await store.finishRun(run.id, {
+    const settled = await store.settleRunningRun({
+      runId: run.id,
       status: 'failed',
       finishedAt: nowIso,
       durationMs: elapsedMs,
       error: 'Interrupted by daemon restart',
+      incrementRunCount: false,
     });
-    if (job) {
-      await store.updateJobRuntimeState(job.id, {
-        lastStatus: 'failed',
-        lastError: 'Interrupted by daemon restart',
-        updatedAt: nowIso,
-      });
-    }
-    reconciledCount += 1;
+    if (settled.settled) reconciledCount += 1;
   }
 
   return { reconciledCount, runsToResume };
