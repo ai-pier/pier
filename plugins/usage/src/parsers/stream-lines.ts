@@ -223,6 +223,9 @@ export async function streamLinesIncremental(
     }
 
     const hasIncompleteTrailingLine = haltedOffset === null && (lineBytes > 0 || skippingOversized);
+    if (haltedOffset === null && skippingOversized) {
+      skippedOversizedLines++;
+    }
     if (haltedOffset === null && lineBytes > 0 && !looksLikeJsonObjectPrefix(lineChunks)) {
       malformedLines++;
     }

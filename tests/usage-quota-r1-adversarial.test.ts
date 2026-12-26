@@ -39,6 +39,7 @@ import type { UsageDeltaCallItem, UsageNodeDeltaResponse } from '../plugins/usag
 import { parseAgyFileIncremental } from '../plugins/usage/src/parsers/agy.ts';
 import { parseClaudeFileIncremental } from '../plugins/usage/src/parsers/claude.ts';
 import { parseCodexFileIncremental } from '../plugins/usage/src/parsers/codex.ts';
+import { streamLinesIncremental } from '../plugins/usage/src/parsers/stream-lines.ts';
 import { QuotaFederation } from '../plugins/usage/src/quota-federation.ts';
 import { PostgresQuotaStore } from '../plugins/usage/src/quota-store-postgres.ts';
 import { QuotaStore, type QuotaMirrorStore } from '../plugins/usage/src/quota-store.ts';
@@ -1945,4 +1946,161 @@ test('R3-postLive: refresh postLive quotaScope() respects external caller deadli
     elapsed < 1_500,
     `postLive probe must respect 120ms caller deadline, got ${elapsed.toFixed(0)}ms`,
   );
+});
+
+test('R4-postLive-rate-limit: caller abort during postLive still persists 120s rate-limit cooldown and failed view for fresh instance', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r4-postlive-rl-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { recursive: true });
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const timers: NodeJS.Timeout[] = [];
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer);
+  });
+
+  const baseNow = Date.parse('2026-12-27T04:00:00.000Z');
+  const retryAt = new Date(baseNow + 120_000).toISOString();
+  let currentNow = baseNow;
+  let readQuotaCalls = 0;
+  let hangPostLive = true;
+
+  const makeService = () =>
+    new PierService(
+      [
+        {
+          source: dir,
+          label: 'PostLive RateLimit',
+          identityNamespace: 'claude',
+          adapter: {
+            agent: 'claude',
+            quotaCapabilities: { passive: false, active: 'supported' },
+            async list() {
+              return [];
+            },
+            async lookup(id) {
+              return { nativeId: id, cwd: dir, title: id, updatedAt: new Date().toISOString() };
+            },
+            async read(id) {
+              return {
+                session: { nativeId: id, cwd: dir, title: id, updatedAt: new Date().toISOString() },
+                access: { mode: 'reply' },
+                messages: [],
+              };
+            },
+            async send(id) {
+              return { nativeId: id };
+            },
+            async quotaScope() {
+              if (readQuotaCalls > 0 && hangPostLive) {
+                return await new Promise((resolve) => {
+                  const tm = setTimeout(
+                    () => resolve({ quotaScopeId: 'scope-rl', accountGeneration: 'gen-1' }),
+                    350,
+                  );
+                  tm.unref();
+                  timers.push(tm);
+                });
+              }
+              return { quotaScopeId: 'scope-rl', accountGeneration: 'gen-1' };
+            },
+            async readQuota() {
+              readQuotaCalls++;
+              return { kind: 'failed', code: 'rate-limited', retryAt };
+            },
+          },
+        },
+      ],
+      () => true,
+    );
+
+  // Instance 1: readQuota returns rate-limited (+120s), postLive hangs 350ms, caller deadline 50ms.
+  const store1 = new DaemonQuotaStore(stateDir);
+  const service1 = makeService();
+  const quotaService1 = new DeviceQuotaService({
+    deviceId: 'dev-r4-rl',
+    service: service1,
+    store: store1,
+    clock: () => currentNow,
+    providers: {
+      list: () => [],
+      capabilities: () => ({ passive: false, active: 'unsupported' }),
+      scope: async () => undefined,
+      read: async () => ({ kind: 'unavailable', reason: 'unsupported' }),
+    },
+    timeoutMs: 10_000,
+    cooldownMs: 60_000,
+  });
+  const binding1 = service1.quotaBindings()[0]!;
+
+  const started = performance.now();
+  await assert.rejects(
+    () =>
+      quotaService1.read(
+        binding1.sourceBindingId,
+        { kind: 'runtime', agent: 'claude' },
+        { mode: 'refresh', signal: AbortSignal.timeout(50) },
+      ),
+    /timeout|abort/i,
+  );
+  const elapsed = performance.now() - started;
+  assert.equal(readQuotaCalls, 1);
+  assert.ok(
+    elapsed < 150,
+    `caller abort must reject promptly within 150ms, got ${elapsed.toFixed(0)}ms`,
+  );
+  store1.close();
+
+  // Instance 2 (fresh instance after 61s): must hit persisted 120s rate-limit cooldown and failed view.
+  currentNow = baseNow + 61_000;
+  hangPostLive = false;
+  const store2 = new DaemonQuotaStore(stateDir);
+  t.after(() => store2.close());
+  const service2 = makeService();
+  const quotaService2 = new DeviceQuotaService({
+    deviceId: 'dev-r4-rl',
+    service: service2,
+    store: store2,
+    clock: () => currentNow,
+    providers: {
+      list: () => [],
+      capabilities: () => ({ passive: false, active: 'unsupported' }),
+      scope: async () => undefined,
+      read: async () => ({ kind: 'unavailable', reason: 'unsupported' }),
+    },
+    timeoutMs: 10_000,
+    cooldownMs: 60_000,
+  });
+  const binding2 = service2.quotaBindings()[0]!;
+  const viewAt61s = await quotaService2.read(
+    binding2.sourceBindingId,
+    { kind: 'runtime', agent: 'claude' },
+    { mode: 'refresh' },
+  );
+  assert.equal(
+    readQuotaCalls,
+    1,
+    'fresh instance at +61s must honor persisted 120s retryAt cooldown and skip readQuota',
+  );
+  assert.deepEqual(viewAt61s.current, { kind: 'failed', code: 'rate-limited', retryAt });
+  assert.equal(viewAt61s.nextRefreshAt, retryAt);
+});
+
+test('R4-oversized-eof: unterminated oversized line at EOF increments skippedOversizedLines', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r4-oversized-eof-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const filePath = join(dir, 'oversized-eof.jsonl');
+  await writeFile(filePath, `{"payload":"${'x'.repeat(128)}"}`, 'utf8');
+  const res = await streamLinesIncremental(filePath, undefined, {
+    startOffset: 0,
+    maxLineBytes: 32,
+    markers: [Buffer.from('payload')],
+    onLine: () => {},
+  });
+  assert.equal(res.skippedOversizedLines, 1);
+  assert.equal(res.hasIncompleteTrailingLine, true);
 });

@@ -585,12 +585,27 @@ export class DeviceQuotaService implements LocalQuotaService {
           : timeoutSignal.aborted
             ? undefined
             : timeoutSignal;
+    let postLiveAborted = false;
     const postLive = await this.liveScopeOf(
       target.sourceBindingId,
       target.owner,
       postLiveSignal,
-    ).catch(() => undefined);
+    ).catch(() => {
+      if (postLiveSignal?.aborted) {
+        postLiveAborted = true;
+      }
+      return undefined;
+    });
+    const detached =
+      this.options.store.isScopeDetached(effectiveTarget) ||
+      (!postLive && this.options.store.isBindingDetached(target.sourceBindingId, target.owner));
+    // Distinguish a deadline/caller-aborted postLive probe from a genuine logout/account switch:
+    // if `readQuota` already returned a confirmed failure (e.g. `rate-limited` with `retryAt`)
+    // and the target was not detached, persist the failure cooldown & view on the reserved scope
+    // before rethrowing the caller's abort so the rate limit is never lost.
+    const persistFailedOnPostLiveAbort = postLiveAborted && current.kind === 'failed' && !detached;
     if (
+      !persistFailedOnPostLiveAbort &&
       isRefreshCommitFenced({
         target,
         effectiveTarget,
@@ -604,9 +619,6 @@ export class DeviceQuotaService implements LocalQuotaService {
       })
     ) {
       readOptions.signal?.throwIfAborted();
-      const detached =
-        this.options.store.isScopeDetached(effectiveTarget) ||
-        (!postLive && this.options.store.isBindingDetached(target.sourceBindingId, target.owner));
       const retainedSnapshot =
         !detached && sameTarget(effectiveTarget, previous.target)
           ? previous.lastSnapshot
@@ -638,6 +650,7 @@ export class DeviceQuotaService implements LocalQuotaService {
       bindings: this.options.service.quotaBindings(),
       store: this.options.store,
       isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      skipSharedPoolSync: persistFailedOnPostLiveAbort,
       ...(liveCallerSignal
         ? { signal: liveCallerSignal }
         : timeoutSignal.aborted

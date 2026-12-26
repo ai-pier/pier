@@ -405,6 +405,7 @@ export async function commitActiveRefresh(options: {
   store: QuotaStore;
   isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean;
   signal?: AbortSignal;
+  skipSharedPoolSync?: boolean;
 }): Promise<QuotaView> {
   const {
     deviceId,
@@ -422,6 +423,7 @@ export async function commitActiveRefresh(options: {
     store,
     isUnverifiedScope,
     signal,
+    skipSharedPoolSync,
   } = options;
   const effectiveFlightKey = quotaFlightKey(effectiveTarget);
   if (effectiveFlightKey !== initialFlightKey) {
@@ -457,7 +459,10 @@ export async function commitActiveRefresh(options: {
   };
   quotaViewSchema.parse(view);
   store.writeActive(key, view, effectiveFlightKey);
-  if (await isVerifiedRuntimeScope(binding, effectiveTarget, isUnverifiedScope, signal)) {
+  if (
+    !skipSharedPoolSync &&
+    (await isVerifiedRuntimeScope(binding, effectiveTarget, isUnverifiedScope, signal))
+  ) {
     await syncSharedPoolActive({
       deviceId,
       view,
