@@ -9,8 +9,8 @@ import { PGlite } from '@electric-sql/pglite';
 import {
   formatPeerMessageEnvelope,
   type Adapter,
+  type AdapterDetailReadOptions,
   type Detail,
-  type DetailReadOptions,
   type Message,
   type NativeSession,
 } from '../packages/core/src/index.ts';
@@ -1219,7 +1219,7 @@ test('Schema v1 -> v2 auto-rebuild compacts legacy search.sqlite, installs AFTER
 
 test('Bounded backfill passes recentTurns=200, only subscribes to turn.completed, skips windowed re-reads, and truncates WAL', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-search-bounded-backfill-'));
-  const readLog: Array<{ id: string; options?: DetailReadOptions }> = [];
+  const readLog: Array<{ id: string; options?: AdapterDetailReadOptions }> = [];
   const sessionsByNative = new Map<string, { meta: NativeSession; messages: Message[] }>();
   for (let i = 0; i < 55; i += 1) {
     const id = `sess-${String(i).padStart(2, '0')}`;

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PierError } from '../packages/core/src/index.ts';
+import { PierError, type DetailReadOptions } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
@@ -280,7 +280,7 @@ export default {
       toolBodies: 'on-demand',
       bypassCache: true,
       proseOnly: true,
-    });
+    } as DetailReadOptions);
     assert.ok(publicDetail.latestPlan);
 
     assert.equal(existsSync(logFile), true);

@@ -11,6 +11,7 @@ import { defaultModelDiscoveryDirectory } from './model-discovery-directory.ts';
 import { isAbsolute } from 'node:path';
 import type {
   Adapter,
+  AdapterDetailReadOptions,
   Agent,
   CatalogScan,
   Decision,
@@ -643,8 +644,9 @@ export class PierService {
 
   async read(id: string, options?: DetailReadOptions): Promise<Detail> {
     if (options?.recentTurns !== undefined) checkHistoryTurns(options.recentTurns);
-    // Defense in depth: public reads must never forward trusted maintenance hints
-    // (`bypassCache`, `proseOnly`) regardless of how callers construct `options`.
+    // Defense in depth: even though `DetailReadOptions` excludes maintenance hints at
+    // compile time, strip anything outside the public whitelist at runtime so JS or
+    // cast callers can never forward `bypassCache` / `proseOnly`.
     const publicOptions: DetailReadOptions | undefined = options
       ? {
           ...(options.recentTurns !== undefined && { recentTurns: options.recentTurns }),
@@ -660,15 +662,10 @@ export class PierService {
    */
   async readBoundedLocal(
     id: string,
-    options: {
-      recentTurns: number;
-      toolBodies?: 'on-demand';
-      bypassCache?: boolean;
-      proseOnly?: boolean;
-    },
+    options: AdapterDetailReadOptions & { recentTurns: number },
   ): Promise<Detail> {
     checkLocalBoundedTurns(options.recentTurns);
-    const boundedOptions: DetailReadOptions = {
+    const boundedOptions: AdapterDetailReadOptions = {
       recentTurns: options.recentTurns,
       ...(options.toolBodies !== undefined && { toolBodies: options.toolBodies }),
       ...(options.bypassCache !== undefined && { bypassCache: options.bypassCache }),
@@ -677,7 +674,7 @@ export class PierService {
     return this.readLocalDetail(id, boundedOptions);
   }
 
-  private async readLocalDetail(id: string, options?: DetailReadOptions): Promise<Detail> {
+  private async readLocalDetail(id: string, options?: AdapterDetailReadOptions): Promise<Detail> {
     const { adapter, nativeId } = await this.authorize(id);
     const detail = await mcpScope.run({ nativeId, sessionId: id }, () =>
       options ? adapter.read(nativeId, options) : adapter.read(nativeId),

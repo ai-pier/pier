@@ -9,6 +9,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import { PierError, validateReplySettings } from '../packages/core/src/index.ts';
 import type {
   Adapter,
+  DetailReadOptions,
   NativeSession,
   QuestionResponse,
   ReplyModels,
@@ -350,18 +351,31 @@ test('PierService.read strips maintenance hints while readBoundedLocal forwards 
     code: 'invalid_request',
   });
 
-  // Public read() strictly strips bypassCache & proseOnly and still computes latestPlan.
+  // Compile-time guard: public DetailReadOptions must reject internal maintenance hints.
+  const _assertCompileTimeIsolation = (s: PierService, sessionId: string) => {
+    // @ts-expect-error bypassCache is internal to AdapterDetailReadOptions
+    void s.read(sessionId, { bypassCache: true });
+    // @ts-expect-error proseOnly is internal to AdapterDetailReadOptions
+    void s.read(sessionId, { proseOnly: true });
+  };
+  void _assertCompileTimeIsolation;
+
+  // Runtime defense in depth: even when cast / JS callers pass bypassCache & proseOnly,
+  // public read() strictly strips them and still computes latestPlan.
   const publicWithHints = await service.read(id, {
     recentTurns: 20,
     toolBodies: 'on-demand',
     bypassCache: true,
     proseOnly: true,
-  });
+  } as DetailReadOptions);
   assert.ok(
     publicWithHints.latestPlan,
     'public read must keep latestPlan even if hints are passed',
   );
-  const publicOnlyHints = await service.read(id, { bypassCache: true, proseOnly: true });
+  const publicOnlyHints = await service.read(id, {
+    bypassCache: true,
+    proseOnly: true,
+  } as DetailReadOptions);
   assert.ok(publicOnlyHints.latestPlan);
   const publicNoOptions = await service.read(id);
   assert.ok(publicNoOptions.latestPlan);

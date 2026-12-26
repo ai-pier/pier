@@ -12,7 +12,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import type {
   Adapter,
-  DetailReadOptions,
+  AdapterDetailReadOptions,
   Message,
   NativeSession,
 } from '../packages/core/src/index.ts';
@@ -78,7 +78,7 @@ test(
       ],
     ]);
 
-    const backfillReadOptions: Array<DetailReadOptions | undefined> = [];
+    const backfillReadOptions: Array<AdapterDetailReadOptions | undefined> = [];
     const adapter: Adapter = {
       agent: 'claude',
       list: async () => [...sessions.values()].map((s) => s.meta),

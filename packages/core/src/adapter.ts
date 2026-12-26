@@ -44,6 +44,14 @@ export interface TranscriptReadOptions {
 }
 export interface DetailReadOptions extends TranscriptReadOptions {
   recentTurns?: number;
+}
+/**
+ * Adapter-facing detail read options extending the public `DetailReadOptions`
+ * with trusted in-process maintenance hints (e.g. background search backfill).
+ * Never expose `AdapterDetailReadOptions`, `bypassCache`, or `proseOnly` on
+ * public HTTP, MCP, device-wire, SDK, or plugin APIs.
+ */
+export interface AdapterDetailReadOptions extends DetailReadOptions {
   /**
    * Trusted in-process maintenance hint (e.g. background search backfill): advise the
    * adapter to skip writing to or polluting its hot LRU detail cache.
@@ -285,7 +293,7 @@ export interface Adapter {
   /** Resolve a native session from runtime-specific lookup hints without scanning `list()`. */
   resolveNativeSession?(hint: Readonly<Record<string, string>>): Promise<NativeSession | undefined>;
   lookup(nativeId: string): Promise<NativeSession>;
-  read(nativeId: string, options?: DetailReadOptions): Promise<NativeDetail>;
+  read(nativeId: string, options?: AdapterDetailReadOptions): Promise<NativeDetail>;
   readObserved?(nativeId: string, request: HistoryObservationRequest): Promise<NativeObservation>;
   readHistory?(nativeId: string, options: HistoryRequest): Promise<NativeHistoryPage>;
   readToolBody?(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody>;
