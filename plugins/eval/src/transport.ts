@@ -147,28 +147,41 @@ function safeParseArgs(raw: unknown): Record<string, unknown> {
 }
 
 function buildAnthropicPayload(req: TransportRequest): Record<string, unknown> {
-  const messages: Array<Record<string, unknown>> = [];
+  type AnthropicBlock = Record<string, unknown>;
+  const messages: Array<{ role: 'user' | 'assistant'; content: AnthropicBlock[] }> = [];
+
+  const pushBlocks = (role: 'user' | 'assistant', blocks: AnthropicBlock[]) => {
+    if (blocks.length === 0) return;
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      messages.push({ role, content: [...blocks] });
+    }
+  };
+
   if (req.messages && req.messages.length > 0) {
     for (const msg of req.messages) {
       if (msg.role === 'system') continue;
-      if (msg.role === 'user' || msg.role === 'assistant') {
-        messages.push({ role: msg.role, content: msg.content });
+      if (msg.role === 'user') {
+        pushBlocks('user', [{ type: 'text', text: msg.content }]);
+      } else if (msg.role === 'assistant') {
+        pushBlocks('assistant', [{ type: 'text', text: msg.content }]);
       } else if (msg.role === 'assistant_tool_calls') {
-        const blocks: Array<Record<string, unknown>> = [];
+        const blocks: AnthropicBlock[] = [];
         if (msg.text) blocks.push({ type: 'text', text: msg.text });
         for (const call of msg.calls) {
           blocks.push({ type: 'tool_use', id: call.id, name: call.name, input: call.arguments });
         }
-        messages.push({ role: 'assistant', content: blocks });
+        pushBlocks('assistant', blocks);
       } else if (msg.role === 'tool_result') {
-        messages.push({
-          role: 'user',
-          content: [{ type: 'tool_result', tool_use_id: msg.callId, content: msg.content }],
-        });
+        pushBlocks('user', [
+          { type: 'tool_result', tool_use_id: msg.callId, content: msg.content },
+        ]);
       }
     }
   } else {
-    messages.push({ role: 'user', content: req.prompt ?? '' });
+    pushBlocks('user', [{ type: 'text', text: req.prompt ?? '' }]);
   }
 
   return {

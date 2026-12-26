@@ -31,15 +31,27 @@ function createLoopbackDispatchTarget(
 ): DispatchSettingsTarget {
   const origin = host.daemonOrigin?.();
   const authHeader =
-    typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    typeof req.headers.authorization === 'string' && req.headers.authorization.trim()
+      ? req.headers.authorization
+      : undefined;
+  const cookieHeader =
+    typeof req.headers.cookie === 'string' && req.headers.cookie.trim()
+      ? req.headers.cookie
+      : undefined;
+
+  const buildForwardHeaders = (withJson = false): Record<string, string> => ({
+    ...(authHeader ? { authorization: authHeader } : {}),
+    ...(cookieHeader ? { cookie: cookieHeader } : {}),
+    ...(withJson ? { 'content-type': 'application/json' } : {}),
+  });
 
   return {
     async readCurrentProfiles() {
-      if (!origin || !authHeader) return { available: false };
+      if (!origin || (!authHeader && !cookieHeader)) return { available: false };
       try {
         const res = await fetch(`${origin}/api/matters/settings`, {
           method: 'GET',
-          headers: { authorization: authHeader },
+          headers: buildForwardHeaders(false),
         });
         if (!res.ok) return { available: false };
         const data = (await res.json()) as {
@@ -56,13 +68,10 @@ function createLoopbackDispatchTarget(
       }
     },
     async patchDispatchProfiles(dispatchProfiles) {
-      if (!origin || !authHeader) return { applied: false };
+      if (!origin || (!authHeader && !cookieHeader)) return { applied: false };
       const res = await fetch(`${origin}/api/matters/settings`, {
         method: 'PATCH',
-        headers: {
-          authorization: authHeader,
-          'content-type': 'application/json',
-        },
+        headers: buildForwardHeaders(true),
         body: JSON.stringify({ enabled: true, dispatchProfiles }),
       });
       return { applied: res.ok };

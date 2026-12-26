@@ -321,3 +321,156 @@ test('Live mode executes real multi-round tool calling (Anthropic & OpenAI), cat
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Anthropic parallel tool_use + maxToolsPerRound truncation merges tool_results, alternates roles, and leaves zero orphan IDs', async () => {
+  let requestsObserved = 0;
+  let sawMergedParallelResultsWithOverflow = false;
+  let sawCrossRoundMergedUserText = false;
+
+  const server = createServer(async (req, res) => {
+    const body = await readBodyJson(req);
+    const messages = (body.messages ?? []) as Array<{
+      role: string;
+      content: Array<{
+        type: string;
+        id?: string;
+        tool_use_id?: string;
+        content?: string;
+        text?: string;
+      }>;
+    }>;
+
+    // Invariant 1: strictly alternating user/assistant roles on every request
+    assert.ok(messages.length >= 1);
+    assert.equal(messages[0]!.role, 'user');
+    for (let i = 1; i < messages.length; i += 1) {
+      assert.notEqual(
+        messages[i]!.role,
+        messages[i - 1]!.role,
+        `consecutive ${messages[i]!.role} messages at index ${i}`,
+      );
+    }
+
+    // Invariant 2: every assistant tool_use id has an exact matching tool_result in the immediately following user message
+    for (let i = 0; i < messages.length; i += 1) {
+      const msg = messages[i]!;
+      if (msg.role !== 'assistant') continue;
+      const emittedIds = msg.content
+        .filter((b) => b.type === 'tool_use')
+        .map((b) => String(b.id ?? ''));
+      if (emittedIds.length === 0) continue;
+      const next = messages[i + 1];
+      assert.ok(
+        next && next.role === 'user',
+        'assistant tool_use must be followed by user message',
+      );
+      const resultBlocks = next.content.filter((b) => b.type === 'tool_result');
+      const resultIds = resultBlocks.map((b) => String(b.tool_use_id ?? ''));
+      assert.deepEqual(resultIds, emittedIds, 'zero orphan tool_use IDs allowed');
+      if (
+        emittedIds.length === 2 &&
+        resultBlocks.some((b) => String(b.content ?? '').includes('max_tools_per_round_exceeded'))
+      ) {
+        sawMergedParallelResultsWithOverflow = true;
+      }
+      if (
+        next.content.some((b) => b.type === 'text' && String(b.text ?? '').includes('[Round 2]'))
+      ) {
+        sawCrossRoundMergedUserText = true;
+      }
+    }
+
+    requestsObserved += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (requestsObserved === 1) {
+      // Round 1: emit 2 parallel tool_use calls while maxToolsPerRound=1
+      res.end(
+        JSON.stringify({
+          content: [
+            { type: 'tool_use', id: 'tu_par_1', name: 'pier_matter_read', input: {} },
+            {
+              type: 'tool_use',
+              id: 'tu_par_2',
+              name: 'pier_ledger_read',
+              input: { source: 'ci_status' },
+            },
+          ],
+          usage: { input_tokens: 120, output_tokens: 45 },
+        }),
+      );
+      return;
+    }
+
+    res.end(
+      JSON.stringify({
+        content: [{ type: 'text', text: 'Acknowledged.' }],
+        usage: { input_tokens: 140, output_tokens: 20 },
+      }),
+    );
+  });
+
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const dir = mkdtempSync(join(tmpdir(), 'pier-eval-anthropic-par-'));
+  const providersFile = join(dir, 'providers.json');
+  writeFileSync(
+    providersFile,
+    JSON.stringify({
+      providers: [
+        {
+          id: 'loopback-anthropic',
+          name: 'Loopback Anthropic',
+          protocol: 'anthropic-messages',
+          baseUrl,
+          apiKey: 'sk-test-par',
+          models: ['claude-par'],
+        },
+      ],
+    }),
+    'utf8',
+  );
+
+  const store = new EvalStore(dir);
+  const engine = new EvalEngine(
+    store,
+    {
+      stateDir: dir,
+      listProviders: () => [],
+      notifyWorkspaceChange: () => {},
+      log: () => {},
+    },
+    { providersFile },
+  );
+
+  try {
+    const run = engine.startRun('admin', {
+      name: 'Anthropic Parallel Overflow Check',
+      preset: 'quick',
+      mode: 'live',
+      coordinatorScenarios: ['C2'],
+      workerTracks: [],
+      safety: { maxToolsPerRound: 1 },
+      subjects: [
+        {
+          id: 'par-claude',
+          label: 'claude / claude-par',
+          providerId: 'loopback-anthropic',
+          harness: 'claude',
+          model: 'claude-par',
+        },
+      ],
+    });
+    await engine.waitForRun(run.id);
+    assert.ok(requestsObserved >= 2);
+    assert.equal(sawMergedParallelResultsWithOverflow, true);
+    assert.equal(sawCrossRoundMergedUserText, true);
+  } finally {
+    await engine.close();
+    store.close();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

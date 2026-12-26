@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -163,6 +166,114 @@ test('HTTP API routes, MCP tools, CLI commands, and built web bundle satisfy plu
   } finally {
     await handle.close();
     await app.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('apply-profiles forwards browser Cookie auth to loopback /api/matters/settings for real applied_live', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'pier-eval-cookie-'));
+  let observedGetCookie: string | undefined;
+  let observedPatchCookie: string | undefined;
+  let patchedBody: Record<string, unknown> | null = null;
+
+  const mattersMock = createServer((req, res) => {
+    if (req.url === '/api/matters/settings' && req.method === 'GET') {
+      observedGetCookie = req.headers.cookie;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          enabled: true,
+          dispatchProfiles: {
+            plan: { agent: 'codex', provider: 'pinned', model: 'pinned-plan', effort: 'high' },
+          },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/api/matters/settings' && req.method === 'PATCH') {
+      observedPatchCookie = req.headers.cookie;
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        patchedBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(patchedBody));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  mattersMock.listen(0, '127.0.0.1');
+  await once(mattersMock, 'listening');
+  const { port } = mattersMock.address() as AddressInfo;
+  const mockOrigin = `http://127.0.0.1:${port}`;
+
+  const app = Fastify();
+  const host = {
+    stateDir,
+    options: {},
+    daemonOrigin: () => mockOrigin,
+    listProviders: () => [],
+    notifyWorkspaceChange: () => {},
+    log: () => {},
+    getRequestPrincipal: () => ({ id: 'admin', role: 'admin' as const }),
+    authorizeResource: async () => true,
+    registerAgentTool: () => {},
+    registerRoutes: (register: (api: unknown) => void) => {
+      app.register(
+        async (scoped) => {
+          register(scoped);
+        },
+        { prefix: '/api' },
+      );
+    },
+  } as unknown as PierPluginServerHost;
+
+  const handle = await registerEvalServer(host);
+  await app.ready();
+
+  try {
+    const startRes = await app.inject({
+      method: 'POST',
+      url: '/api/plugins/eval/runs',
+      payload: {
+        preset: 'quick',
+        mode: 'dry-run',
+        subjects: [
+          {
+            id: 'codex-cookie',
+            label: 'codex / cookie-model',
+            providerId: 'local',
+            harness: 'codex',
+            model: 'cookie-model',
+          },
+        ],
+      },
+    });
+    const { run } = startRes.json() as { run: { id: string } };
+    await handle.engine.waitForRun(run.id);
+
+    const applyRes = await app.inject({
+      method: 'POST',
+      url: `/api/plugins/eval/runs/${run.id}/apply-profiles`,
+      headers: { cookie: 'pier_session=browser-cookie-token' },
+      payload: { tier: 'cost_efficient', confirm: true, preserveExisting: true },
+    });
+    assert.equal(applyRes.statusCode, 200);
+    const { applied } = applyRes.json() as {
+      applied: { applyMode: string; skippedRoles: string[]; appliedProfiles: { work?: unknown } };
+    };
+    assert.equal(applied.applyMode, 'applied_live');
+    assert.deepEqual(applied.skippedRoles, ['plan']);
+    assert.ok(applied.appliedProfiles.work);
+    assert.equal(observedGetCookie, 'pier_session=browser-cookie-token');
+    assert.equal(observedPatchCookie, 'pier_session=browser-cookie-token');
+    assert.ok(patchedBody);
+  } finally {
+    await handle.close();
+    await app.close();
+    mattersMock.close();
     rmSync(stateDir, { recursive: true, force: true });
   }
 });

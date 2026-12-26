@@ -219,16 +219,21 @@ export async function runLiveCoordinatorScenario(
 
       messages.push({ role: 'assistant_tool_calls', text: resp.text, calls: resp.toolCalls });
       for (const call of resp.toolCalls) {
-        roundToolCount += 1;
-        telemetry.toolCalls += 1;
         let toolOutput: Record<string, unknown>;
-        if (!validToolSet.has(call.name)) {
-          toolOutput = { ok: false, error: `Unknown tool: ${call.name}` };
+        if (roundToolCount >= deps.limits.maxToolsPerRound) {
+          // Always emit paired tool_result for every call.id so zero orphan tool_use/function_call IDs occur.
+          toolOutput = { ok: false, error: 'max_tools_per_round_exceeded' };
         } else {
-          toolOutput = executeSyntheticTool(scenario, state, roundNum, {
-            tool: call.name as SyntheticToolName,
-            args: call.arguments,
-          });
+          roundToolCount += 1;
+          telemetry.toolCalls += 1;
+          if (!validToolSet.has(call.name)) {
+            toolOutput = { ok: false, error: `Unknown tool: ${call.name}` };
+          } else {
+            toolOutput = executeSyntheticTool(scenario, state, roundNum, {
+              tool: call.name as SyntheticToolName,
+              args: call.arguments,
+            });
+          }
         }
         messages.push({
           role: 'tool_result',
@@ -236,7 +241,6 @@ export async function runLiveCoordinatorScenario(
           name: call.name,
           content: JSON.stringify(toolOutput),
         });
-        if (roundToolCount >= deps.limits.maxToolsPerRound) break;
       }
     }
 
@@ -315,32 +319,41 @@ async function runLiveWorkerTurn(
 
     messages.push({ role: 'assistant_tool_calls', text: resp.text, calls: resp.toolCalls });
     for (const call of resp.toolCalls) {
-      steps += 1;
-      telemetry.toolCalls += 1;
       let resultObj: Record<string, unknown>;
-      try {
-        if (call.name === 'list_files') {
-          resultObj = { ok: true, files: listSandboxFiles(sandbox.workDir) };
-        } else if (call.name === 'read_file') {
-          const abs = sandbox.resolveSafePath(String(call.arguments.path ?? ''));
-          resultObj = { ok: true, content: readFileSync(abs, 'utf8') };
-        } else if (call.name === 'write_file') {
-          const abs = sandbox.resolveSafePath(String(call.arguments.path ?? ''));
-          mkdirSync(dirname(abs), { recursive: true });
-          writeFileSync(abs, String(call.arguments.content ?? ''), 'utf8');
-          resultObj = { ok: true, written: String(call.arguments.path ?? '') };
-        } else if (call.name === 'run_check') {
-          const checkRes = spec.verify(sandbox);
-          resultObj = {
-            ok: checkRes.passed,
-            score: checkRes.score,
-            checks: checkRes.checks.map((c) => ({ id: c.id, passed: c.passed, detail: c.detail })),
-          };
-        } else {
-          resultObj = { ok: false, error: `Unknown sandbox tool: ${call.name}` };
+      if (steps >= deps.limits.maxToolsPerRound) {
+        // Always pair every emitted call.id with a tool_result to avoid orphan tool_use/function_call errors.
+        resultObj = { ok: false, error: 'max_tools_per_round_exceeded' };
+      } else {
+        steps += 1;
+        telemetry.toolCalls += 1;
+        try {
+          if (call.name === 'list_files') {
+            resultObj = { ok: true, files: listSandboxFiles(sandbox.workDir) };
+          } else if (call.name === 'read_file') {
+            const abs = sandbox.resolveSafePath(String(call.arguments.path ?? ''));
+            resultObj = { ok: true, content: readFileSync(abs, 'utf8') };
+          } else if (call.name === 'write_file') {
+            const abs = sandbox.resolveSafePath(String(call.arguments.path ?? ''));
+            mkdirSync(dirname(abs), { recursive: true });
+            writeFileSync(abs, String(call.arguments.content ?? ''), 'utf8');
+            resultObj = { ok: true, written: String(call.arguments.path ?? '') };
+          } else if (call.name === 'run_check') {
+            const checkRes = spec.verify(sandbox);
+            resultObj = {
+              ok: checkRes.passed,
+              score: checkRes.score,
+              checks: checkRes.checks.map((c) => ({
+                id: c.id,
+                passed: c.passed,
+                detail: c.detail,
+              })),
+            };
+          } else {
+            resultObj = { ok: false, error: `Unknown sandbox tool: ${call.name}` };
+          }
+        } catch (err) {
+          resultObj = { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
-      } catch (err) {
-        resultObj = { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
 
       messages.push({
@@ -349,7 +362,6 @@ async function runLiveWorkerTurn(
         name: call.name,
         content: JSON.stringify(resultObj),
       });
-      if (steps >= deps.limits.maxToolsPerRound) break;
     }
   }
   return { ok: true };
