@@ -217,8 +217,15 @@ test(
       };
       await draft.fill('已有内容');
       assert.equal(await mic.count(), 0);
-      assert.equal(await submit.getAttribute('aria-label'), '发送');
-      assert.equal(await page.getByRole('button', { name: /排队|引导/ }).count(), 0);
+      assert.equal(await submit.getAttribute('aria-label'), '直接插入');
+      assert.equal(
+        await page.getByTestId('composer-delivery-direct').getAttribute('aria-pressed'),
+        'true',
+      );
+      assert.equal(
+        await page.getByTestId('composer-delivery-queue').getAttribute('aria-pressed'),
+        'false',
+      );
       await draft.fill('');
       await draft.press('Enter');
       assert.equal(await stop.count(), 0);
@@ -410,6 +417,14 @@ test(
       canQueue = false;
       update({ ...asyncRequest, key: 'later' }, { ...blockingRequest, key: 'decline' });
       await card.getByText(/另有 1 组待答/).waitFor();
+      // Without native queueableTurnId, daemon queue still honors the queue preference
+      // while the inline delivery switcher lets the user steer immediately on demand.
+      await draft.fill('宿主排队兜底');
+      await submit.click();
+      await page.getByTestId('reply-queue').getByText('已排队 3 条', { exact: false }).waitFor();
+      assert.equal(queued.length, 2);
+      assert.deepEqual(sends, ['普通草稿23']);
+      await page.getByTestId('composer-delivery-direct').click();
       await draft.fill('仅支持引导');
       await submit.click();
       await page.waitForFunction(() => {
@@ -423,6 +438,7 @@ test(
       });
       assert.deepEqual(sends, ['普通草稿23', '仅支持引导']);
       assert.equal(queued.length, 2);
+      await page.getByTestId('composer-delivery-queue').click();
       canQueue = true;
       await skip.click();
       await card.getByRole('button', { name: '下一题' }).waitFor();
