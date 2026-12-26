@@ -532,13 +532,14 @@ export class DeviceHub {
         ...(plugin.methods && { methods: [...plugin.methods] }),
         ...(plugin.streams && { streams: [...plugin.streams] }),
       }));
-      const { chunkedRpc, pluginCall, deviceStream, modelCatalogRefresh } =
+      const { chunkedRpc, pluginCall, deviceStream, modelCatalogRefresh, sendDeliveryIdentity } =
         hello.capabilities ?? {};
       link.capabilities = {
         ...(chunkedRpc !== undefined && { chunkedRpc }),
         ...(pluginCall !== undefined && { pluginCall }),
         ...(deviceStream !== undefined && { deviceStream }),
         ...(modelCatalogRefresh !== undefined && { modelCatalogRefresh }),
+        ...(sendDeliveryIdentity !== undefined && { sendDeliveryIdentity }),
       };
       link.creationSources = hello.creationSources?.map((source) => {
         const label = hello.runtimeLabels?.[source.agent];

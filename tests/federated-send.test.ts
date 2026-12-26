@@ -529,6 +529,11 @@ test('federated model requests cache on the owning node and authorize every repl
 
 test('remote sendNowIfBusy synthesized steer replays idempotently after turn ends while preserving remote auth and lock checks', async (t) => {
   const p = await pair(t);
+  assert.equal(
+    p.center.hub.deviceCapabilities(p.remote.store.id).sendDeliveryIdentity,
+    true,
+    'paired node must advertise sendDeliveryIdentity through Hub handshake',
+  );
   p.state.running = true;
   const id = randomUUID();
 
@@ -544,6 +549,12 @@ test('remote sendNowIfBusy synthesized steer replays idempotently after turn end
     sendNowIfBusy: true,
   });
   assert.deepEqual(replayed, first);
+  assert.equal(p.calls.length, 1);
+
+  // Attempt 3: plain replay WITHOUT sendNowIfBusy (legacy fallback disabled) proves remote node
+  // natively persisted identityDelivery: null and converged in a single send RPC!
+  const plainReplay = await p.center.client.send(p.id, 'remote snib steer', id);
+  assert.deepEqual(plainReplay, first);
   assert.equal(p.calls.length, 1);
 
   // Remote visibility / authorization check is NEVER bypassed on replay
