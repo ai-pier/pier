@@ -1,6 +1,14 @@
 # 开发、测试与免密发布
 
-[English](./development.en.md) · **简体中文** · [返回项目首页](../README.zh-CN.md) · [架构与扩展](integration.md)
+[English](./development.en.md) · **简体中文** · [1 分钟开箱](../examples/README.zh-CN.md) · [架构与扩展](integration.md) · [API 参考](api.md)
+
+**面向源码贡献者与离线部署团队：Node.js `>= 24.12` + pnpm，串行测试防 OOM，OIDC 免密发包。**
+
+| 常用任务             | 一行命令                                                                   | 说明                                                       |
+| -------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| **本地启动开发**     | `pnpm install --frozen-lockfile && pnpm build && pnpm start`               | 另开终端执行 `pnpm open` 或访问 `/examples/`               |
+| **串行验证门禁**     | `pnpm format:check && pnpm build && pnpm test`                             | 单测自动带 `--test-concurrency=1`，每次只跑 1 条测试命令   |
+| **构建分发与文档站** | `PIER_PACKAGE_VERSION=0.16.36 pnpm pack:distribution` / `pnpm build:pages` | 输出全部 17 个 `@ai-pier/*` 分发包或静态 GitHub Pages 站点 |
 
 ## 启动开发环境
 
@@ -108,7 +116,7 @@ git push origin codex-v<semver>
 # 1. 先演练全套门禁与 npm publish --dry-run（不会真正发布）
 gh workflow run release.yml -R ai-pier/pier -f version=<semver> -f dry_run=true
 
-# 2. 正式发布全部 10 个包
+# 2. 正式发布全部 17 个包
 gh workflow run release.yml -R ai-pier/pier -f version=<semver> -f dry_run=false
 ```
 

@@ -1,8 +1,14 @@
 # `@ai-pier/hub`
 
-Embeddable multi-user Hub server for **AI Pier**.
+**Embeddable multi-user Hub server for AI Pier** — share your platform's SSO auth, per-user device isolation, fine-grained session ACLs (`fork-readonly` permission ceilings & hidden sessions), PostgreSQL + `PG LISTEN/NOTIFY` horizontal scaling, subpath reverse-proxy support, and real-time event callbacks.
 
-Use `@ai-pier/cli` when you want a ready-to-run standalone self-hosted Hub (`pier serve`), or embed `@ai-pier/hub` inside your own platform backend / BFF to share your existing SSO auth, per-user device isolation, fine-grained session authorization, short-lived passwordless capability grants, and real-time in-process event callbacks.
+| Deployment Mode               | Best For                                                                    | Entry Point                                                                                                               |
+| ----------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| **Embedded Node 24 Hub**      | Node/TypeScript BFF sharing in-process SSO, ACLs & `onEvent` hooks          | `await createPierHub({ stateDir, policy, database })` ([Quick Start](#quick-start))                                       |
+| **Zero-Code Webhook Hub**     | Go / Python / Java / Serverless BFFs delegating auth & ACLs via HMAC-SHA256 | `Dockerfile.hub` + `PIER_AUTH_RESOLVE_URL` ([Webhook Hub](#zero-code-webhook-managed-hub-for-stateless--non-node-bffs))   |
+| **In-Process Collector Node** | Desktop apps (Electron/Tauri) or IDE plugins publishing local sessions      | `createPierNode({ stateDir, name, bindings })` ([Collector Node](#embedding-an-in-process-collector-node-createpiernode)) |
+
+> For standalone personal or team self-hosting without a custom BFF, run `@ai-pier/cli` (`pier serve`). See [Architecture](../../docs/architecture.md) · [Plugins](../../docs/plugins.en.md) · [API Reference](../../docs/api.en.md).
 
 ## Quick Start
 

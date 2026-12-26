@@ -1,6 +1,14 @@
 # Development, Testing & Automated Releases
 
-**English** · [简体中文](./development.md) · [Home](../README.md) · [Architecture](./architecture.md)
+**English** · [简体中文](./development.md) · [Quick Start](../examples/README.md) · [Architecture](./architecture.md) · [API Reference](./api.en.md)
+
+**For contributors and offline/custom-overlay deployments: Node.js `>= 24.12` + pnpm, serial test gates, and passwordless OIDC releases.**
+
+| Task                     | One-Line Command                                                           | Notes                                                                  |
+| ------------------------ | -------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| **Local dev workspace**  | `pnpm install --frozen-lockfile && pnpm build && pnpm start`               | Run `pnpm open` in a second terminal or open `/examples/`              |
+| **Serial verification**  | `pnpm format:check && pnpm build && pnpm test`                             | Runner enforces `--test-concurrency=1`; run one test command at a time |
+| **Pack & static portal** | `PIER_PACKAGE_VERSION=0.16.36 pnpm pack:distribution` / `pnpm build:pages` | Outputs all 17 `@ai-pier/*` tarballs or the static GitHub Pages portal |
 
 ## Local Development
 
@@ -94,7 +102,7 @@ Trigger **Actions → Release Packages to npm** (or **Release Runtime Packages t
 # 1. Dry-run full verification, packing, and npm publish --dry-run
 gh workflow run release.yml -R ai-pier/pier -f version=<semver> -f dry_run=true
 
-# 2. Publish all 10 packages
+# 2. Publish all 17 packages
 gh workflow run release.yml -R ai-pier/pier -f version=<semver> -f dry_run=false
 ```
 

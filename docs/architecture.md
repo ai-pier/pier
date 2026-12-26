@@ -1,8 +1,15 @@
 # Architecture, Lifecycle & Embedding
 
-**English** · [简体中文](./integration.md) · [Home](../README.md) · [API Reference](./api.en.md)
+**English** · [简体中文](./integration.md) · [Quick Start](../examples/README.md) · [API Reference](./api.en.md) · [Plugins](./plugins.en.md)
 
-AI Pier is designed as a **layered, open Agent command substrate**. You can run the built-in showcase UI out of the box, embed individual React/Vue components or SDK hooks into an existing product, or discard the web UI completely to build your own orchestrator and command center.
+**A layered, open Agent control-plane substrate: run the built-in workbench out of the box, drop React 19 / Vue 3 primitives into your app, or build a custom orchestrator directly on HTTP/SSE, MCP, and SDK.** Origin runtimes remain the sole source of truth for conversation and execution facts.
+
+| Your Goal                                                   | Recommended Layer                                                      | Entry Point                                                                                    |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| **Run the full workbench immediately**                      | 1-minute setup + built-in showcase UI                                  | [Quick Start](../examples/README.md) · [Workspace](./workspace.en.md)                          |
+| **Embed live session panels in minutes**                    | `<PierSessionPicker />` + `<PierSessionEmbed />` + 5 Wave 3 primitives | [Embedded Primitives](#embedded-piersessionembed--primitives-react-19--vue-3-rfc-4)            |
+| **Cross-machine Agent collaboration / custom orchestrator** | 16 core MCP tools, HTTP/SSE & `@ai-pier/sdk/lifecycle`                 | [API Reference](./api.en.md) · [Lifecycle](#customizing-reads-caching--reconnection-lifecycle) |
+| **Multi-tenant BFF / private runtimes**                     | `@ai-pier/hub`, `PierPlugin v1`, `RuntimeExtension v1`                 | [Enterprise Hub](../packages/hub/README.md) · [Runtime Extensions](./runtime-extensions.en.md) |
 
 ## Layer Responsibilities
 
