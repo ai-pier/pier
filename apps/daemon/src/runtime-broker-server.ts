@@ -39,6 +39,16 @@ import {
 } from './runtimes.ts';
 import { readBrokerProcessIdentity } from './runtime-broker-identity.ts';
 import {
+  captureBrokerEndpointIdentity,
+  cleanupOwnedBrokerFiles,
+  DEFAULT_ORPHAN_IN_FLIGHT_MAX_WAIT_MS,
+  isBrokerEndpointOrphaned,
+  resolveOrphanCheckIntervalMs,
+  shouldPreserveBrokerSocketOnClose,
+  type BrokerEndpointIdentity,
+  type BrokerOrphanReason,
+} from './runtime-broker-orphan.ts';
+import {
   closeHostedAdaptersBounded,
   loadBrokerRuntimeEntryResilient,
   writeFileAtomic,
@@ -82,7 +92,13 @@ import {
   type RuntimeFingerprint,
 } from './runtime-broker-protocol.ts';
 
-type Options = { stateDir: string; env?: NodeJS.ProcessEnv; version?: string };
+type Options = {
+  stateDir: string;
+  env?: NodeJS.ProcessEnv;
+  version?: string;
+  orphanCheckIntervalMs?: number;
+  orphanInFlightMaxWaitMs?: number;
+};
 type Hosted = {
   agent: string;
   binding: Binding;
@@ -243,7 +259,13 @@ export function eventBuffer() {
   };
 }
 
-async function startBroker({ stateDir, env = process.env, version }: Options) {
+async function startBroker({
+  stateDir,
+  env = process.env,
+  version,
+  orphanCheckIntervalMs,
+  orphanInFlightMaxWaitMs,
+}: Options) {
   prepareDaemonDirectory(stateDir);
   const brokerVersion = version?.trim() || readRuntimeBrokerVersion();
   const paths = runtimeBrokerPaths(stateDir);
@@ -308,7 +330,12 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
   let hostVersionDrifted = false;
   let hostEnvDrifted = false;
   let idleTimer: NodeJS.Timeout | undefined;
+  let orphanTimer: NodeJS.Timeout | undefined;
+  let orphanDetectedAt: number | undefined;
+  let endpointIdentity: BrokerEndpointIdentity | undefined;
   const idleMs = Number(env.PIER_RUNTIME_BROKER_IDLE_MS ?? 300000);
+  const orphanIntervalMs = resolveOrphanCheckIntervalMs(idleMs, orphanCheckIntervalMs);
+  const orphanMaxWaitMs = orphanInFlightMaxWaitMs ?? DEFAULT_ORPHAN_IN_FLIGHT_MAX_WAIT_MS;
   const calls = new AsyncLocalStorage<
     Pick<BrokerCall, 'scope' | 'mcpServers' | 'scopedMcpServers' | 'mcpCeiling'>
   >();
@@ -871,8 +898,46 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     idleTimer = setTimeout(() => void scheduleIdle(idle), idleMs);
   }
 
+  function clearOrphanCheck() {
+    clearTimeout(orphanTimer);
+    orphanTimer = undefined;
+    orphanDetectedAt = undefined;
+  }
+
+  function scheduleOrphanCheck() {
+    clearTimeout(orphanTimer);
+    orphanTimer = undefined;
+    if (closing || peers.size > 0 || !endpointIdentity) return;
+    orphanTimer = setTimeout(() => {
+      orphanTimer = undefined;
+      if (closing || peers.size > 0 || !endpointIdentity) return;
+      const check = isBrokerEndpointOrphaned(endpointIdentity);
+      if (!check.orphaned) {
+        orphanDetectedAt = undefined;
+        scheduleOrphanCheck();
+        return;
+      }
+      const hasInFlight = [...operations.values()].some((op) => op.state === 'in_flight');
+      if (hasInFlight) {
+        orphanDetectedAt ??= Date.now();
+        if (Date.now() - orphanDetectedAt < orphanMaxWaitMs) {
+          scheduleOrphanCheck();
+          return;
+        }
+      }
+      try {
+        log(`orphaned_${check.reason}`, hasInFlight ? { inFlightTimedOut: true } : undefined);
+      } catch {
+        /* stateDir may already have been deleted */
+      }
+      void close(undefined, { orphanReason: check.reason });
+    }, orphanIntervalMs);
+    orphanTimer.unref();
+  }
+
   const server = createServer((socket) => {
     clearTimeout(idleTimer);
+    clearOrphanCheck();
     const peer = new BrokerPeer(socket, async (request) => {
       if (closing) throw new PierError('runtime_unavailable', '运行时托管进程正在退出。', 503);
       switch (request.method) {
@@ -981,16 +1046,22 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       if (client === peer) client = undefined;
       peers.delete(peer);
       void scheduleIdle();
+      scheduleOrphanCheck();
     });
   });
 
-  async function close(caller?: BrokerPeer) {
+  async function close(caller?: BrokerPeer, options?: { orphanReason?: BrokerOrphanReason }) {
     if (closing) return;
     closing = true;
     clearTimeout(idleTimer);
+    clearOrphanCheck();
     for (const waiter of [...hostWaiters])
       waiter.reject(new PierError('provider_unavailable', '运行时托管进程正在退出。', 503));
-    server.close();
+    const preserveSocket = shouldPreserveBrokerSocketOnClose(
+      endpointIdentity,
+      options?.orphanReason,
+    );
+    if (!preserveSocket) server.close();
     for (const peer of peers) if (peer !== caller) peer.disconnect();
     let closeOutcome = { hadFailure: false, timedOut: false };
     try {
@@ -1013,13 +1084,15 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         ),
       );
       safe(() => unsubscribeDiagnostics());
-      for (const path of [paths.pidFile, paths.metaFile, paths.socketPath]) {
-        safe(() => rmSync(path, { force: true }));
-      }
+      safe(() => cleanupOwnedBrokerFiles(paths, endpointIdentity, meta, options?.orphanReason));
       safe(() => quotaStore.close());
       safe(() => control.close());
       if (caller) setImmediate(() => safe(() => caller.disconnect()));
-      if (closeOutcome.timedOut) {
+      if (preserveSocket) {
+        const exitCode = closeOutcome.timedOut ? 1 : 0;
+        if (caller) setTimeout(() => process.exit(exitCode), 50).unref();
+        else process.exit(exitCode);
+      } else if (closeOutcome.timedOut) {
         // Bound orphaned broker lifetime when a hung adapter handle keeps the event loop alive.
         setTimeout(() => process.exit(1), 250).unref();
       }
@@ -1033,9 +1106,11 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     chmodSync(paths.socketPath, 0o600);
     writeFileAtomic(paths.pidFile, String(process.pid) + '\n', 0o600);
     writeFileAtomic(paths.metaFile, JSON.stringify(meta), 0o600);
+    endpointIdentity = captureBrokerEndpointIdentity(paths.socketPath, paths.metaFile, meta);
     log('started');
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => void close());
     void scheduleIdle();
+    scheduleOrphanCheck();
   } catch (error) {
     await close();
     throw error;
