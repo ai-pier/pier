@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
+import { splitReadCursorBusMessages } from '../storage/event-bus.ts';
 import {
   READ_CURSOR_MAX_BATCH,
   READ_CURSOR_MAX_SESSION_ID_LENGTH,
@@ -157,11 +158,17 @@ export function registerReadCursorRoutes(
 
       const { cursors, changed } = await journal.readCursors.markRead(principalId, updates);
       if (Object.keys(changed).length > 0) {
-        publishBusMessage({
-          type: 'session.read_cursors.updated',
-          principalId,
-          cursors: changed,
+        const frames = splitReadCursorBusMessages(principalId, changed, {
+          onOversizedEntry: (sessionId, byteLength) => {
+            req.log.warn(
+              { principalId, sessionId, byteLength },
+              'pier.read_cursors.notify_entry_oversized',
+            );
+          },
         });
+        for (const frame of frames) {
+          publishBusMessage(frame);
+        }
       }
       return { cursors, updated: changed };
     },

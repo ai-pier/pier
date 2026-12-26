@@ -16,6 +16,17 @@ export type CommandPaletteSearchClient = Pick<PierClient, 'find'> | Pick<PierCli
 export interface CommandPaletteContentSearchState {
   matches: readonly SessionContentMatch[];
   loading: boolean;
+  /** Normalized query string (`trimmed.toLowerCase()`) that produced `matches`. */
+  resultsQuery: string;
+  /** True while the active query is eligible and differs from `resultsQuery`. */
+  isStale: boolean;
+  indexStatus?: SessionContentIndexStatus;
+}
+
+interface InternalSearchState {
+  matches: readonly SessionContentMatch[];
+  loading: boolean;
+  resultsQuery: string;
   indexStatus?: SessionContentIndexStatus;
 }
 
@@ -54,10 +65,12 @@ export function useCommandPaletteContentSearch(options: {
 }): CommandPaletteContentSearchState {
   const { client, isOpen, query } = options;
   const trimmed = query.trim();
+  const normalizedQuery = trimmed.toLowerCase();
   const eligible = meetsContentSearchThreshold(trimmed);
-  const [state, setState] = useState<CommandPaletteContentSearchState>({
+  const [state, setState] = useState<InternalSearchState>({
     matches: EMPTY_MATCHES,
     loading: false,
+    resultsQuery: '',
   });
   const seqRef = useRef(0);
   const controllerRef = useRef<AbortController | undefined>(undefined);
@@ -75,25 +88,39 @@ export function useCommandPaletteContentSearch(options: {
 
     if (!isOpen || !client || !eligible) {
       setState((prev) =>
-        prev.matches.length === 0 && !prev.loading && prev.indexStatus === undefined
+        prev.matches.length === 0 &&
+        !prev.loading &&
+        prev.resultsQuery === '' &&
+        prev.indexStatus === undefined
           ? prev
-          : { matches: EMPTY_MATCHES, loading: false },
+          : { matches: EMPTY_MATCHES, loading: false, resultsQuery: '' },
       );
       return;
     }
 
-    const cacheKey = trimmed.toLowerCase();
+    const cacheKey = normalizedQuery;
     const cached = cacheRef.current.get(cacheKey);
     if (cached) {
       setState({
         matches: cached.matches,
         loading: false,
+        resultsQuery: cacheKey,
         indexStatus: cached.indexStatus,
       });
       return;
     }
 
-    setState((prev) => (prev.loading ? prev : { ...prev, loading: true }));
+    // Immediately drop stale results from an earlier query so debounce never exposes old hits.
+    setState((prev) =>
+      prev.loading && prev.matches.length === 0 && prev.resultsQuery === ''
+        ? prev
+        : {
+            matches: EMPTY_MATCHES,
+            loading: true,
+            resultsQuery: '',
+            indexStatus: prev.indexStatus,
+          },
+    );
 
     const timer = setTimeout(() => {
       const controller = new AbortController();
@@ -111,6 +138,7 @@ export function useCommandPaletteContentSearch(options: {
           setState({
             matches,
             loading: false,
+            resultsQuery: cacheKey,
             indexStatus: result.contentIndex,
           });
         },
@@ -125,6 +153,7 @@ export function useCommandPaletteContentSearch(options: {
           setState({
             matches: EMPTY_MATCHES,
             loading: false,
+            resultsQuery: cacheKey,
           });
         },
       );
@@ -135,7 +164,15 @@ export function useCommandPaletteContentSearch(options: {
       controllerRef.current?.abort();
       controllerRef.current = undefined;
     };
-  }, [client, isOpen, trimmed, eligible]);
+  }, [client, isOpen, trimmed, normalizedQuery, eligible]);
 
-  return state;
+  const shouldShowResults = isOpen && Boolean(client) && eligible;
+  const isStale = shouldShowResults && state.resultsQuery !== normalizedQuery;
+  return {
+    matches: !shouldShowResults || isStale ? EMPTY_MATCHES : state.matches,
+    loading: !shouldShowResults ? false : isStale ? true : state.loading,
+    resultsQuery: shouldShowResults ? state.resultsQuery : '',
+    isStale,
+    indexStatus: shouldShowResults ? state.indexStatus : undefined,
+  };
 }

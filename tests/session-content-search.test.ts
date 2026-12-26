@@ -1013,18 +1013,18 @@ test('True incremental diff upsert preserves rowids, updates session_updated_at_
   assert.equal(await index.upsertSession('s-inc', t2, withAppended), true);
 
   const afterRows = inspectDb
-    .prepare(
-      'SELECT rowid, message_id, session_updated_at_ms FROM search_messages WHERE session_id = ?',
-    )
+    .prepare('SELECT rowid, message_id FROM search_messages WHERE session_id = ?')
     .all('s-inc') as Array<{
     rowid: number;
     message_id: string;
-    session_updated_at_ms: number;
   }>;
   assert.equal(afterRows.length, 101);
   const expectedT2Ms = Date.parse(t2);
+  const sessionMetaAfter = inspectDb
+    .prepare('SELECT session_updated_at_ms FROM indexed_sessions WHERE session_id = ?')
+    .get('s-inc') as { session_updated_at_ms: number } | undefined;
+  assert.equal(Number(sessionMetaAfter?.session_updated_at_ms), expectedT2Ms);
   for (const row of afterRows) {
-    assert.equal(Number(row.session_updated_at_ms), expectedT2Ms);
     if (row.message_id !== 'msg-100') {
       assert.equal(
         Number(row.rowid),
@@ -1204,7 +1204,7 @@ test('Schema v1 -> v2 auto-rebuild compacts legacy search.sqlite, installs AFTER
   const version = verify
     .prepare("SELECT value FROM search_meta WHERE key = 'schema_version'")
     .get() as { value?: string } | undefined;
-  assert.equal(version?.value, '2');
+  assert.equal(version?.value, '3');
   const trigger = verify
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'search_messages_au'")
     .get() as { sql?: string } | undefined;
@@ -1570,19 +1570,20 @@ test('P0-2 sliding window (history.before) preserves earliest 5 user prompts & r
   assert.equal(Number(totalCountRow.cnt), SESSION_SEARCH_MAX_MESSAGES_PER_SESSION);
 
   const expectedUpdatedMs = Date.parse(currentUpdatedAt);
+  const sessionRow = inspectDb
+    .prepare('SELECT session_updated_at_ms FROM indexed_sessions WHERE session_id = ?')
+    .get(sid) as { session_updated_at_ms: number } | undefined;
+  assert.equal(Number(sessionRow?.session_updated_at_ms), expectedUpdatedMs);
   for (const [messageId, prevRowId] of headRowIdsBefore) {
     const row = inspectDb
-      .prepare(
-        'SELECT rowid, session_updated_at_ms FROM search_messages WHERE session_id = ? AND message_id = ?',
-      )
-      .get(sid, messageId) as { rowid: number; session_updated_at_ms: number } | undefined;
+      .prepare('SELECT rowid FROM search_messages WHERE session_id = ? AND message_id = ?')
+      .get(sid, messageId) as { rowid: number } | undefined;
     assert.ok(row, `preserved head prompt ${messageId} must remain in search_messages`);
     assert.equal(
       Number(row.rowid),
       prevRowId,
       `preserved head prompt ${messageId} must keep rowid`,
     );
-    assert.equal(Number(row.session_updated_at_ms), expectedUpdatedMs);
   }
 
   inspectDb.exec(
@@ -1617,7 +1618,7 @@ test('P1-1 fresh v2 DB enables auto_vacuum=INCREMENTAL (2) and P1-3 recovers 2-p
     'fresh v2 database must have PRAGMA auto_vacuum = 2 (INCREMENTAL)',
   );
 
-  // P1-3: simulate interrupted Phase 2 (schema_version='2-pending-vacuum', auto_vacuum=0, existing v2 data)
+  // P1-3: simulate interrupted Phase 2 (schema_version='3-pending-vacuum', auto_vacuum=0, existing v3 data)
   const pendingDir = await mkdtemp(join(tmpdir(), 'pier-search-pending-vac-'));
   t.after(async () => {
     await rm(pendingDir, { recursive: true, force: true });
@@ -1630,7 +1631,10 @@ test('P1-1 fresh v2 DB enables auto_vacuum=INCREMENTAL (2) and P1-3 recovers 2-p
     CREATE TABLE indexed_sessions (
       session_id TEXT PRIMARY KEY,
       session_updated_at TEXT NOT NULL,
+      session_updated_at_ms INTEGER NOT NULL DEFAULT 0,
       message_count INTEGER NOT NULL,
+      content_fingerprint TEXT NOT NULL DEFAULT '',
+      index_version INTEGER NOT NULL DEFAULT 0,
       indexed_at TEXT NOT NULL
     );
     CREATE TABLE search_messages (
@@ -1639,7 +1643,8 @@ test('P1-1 fresh v2 DB enables auto_vacuum=INCREMENTAL (2) and P1-3 recovers 2-p
       message_id TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
       created_at TEXT NOT NULL,
-      session_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+      created_at_ms INTEGER NOT NULL DEFAULT 0,
+      message_seq INTEGER NOT NULL DEFAULT 0,
       content TEXT NOT NULL,
       UNIQUE(session_id, message_id)
     );
@@ -1664,11 +1669,13 @@ test('P1-1 fresh v2 DB enables auto_vacuum=INCREMENTAL (2) and P1-3 recovers 2-p
         VALUES ('delete', old.rowid, old.content);
       INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
     END;
-    INSERT INTO search_meta (key, value) VALUES ('schema_version', '2-pending-vacuum');
-    INSERT INTO indexed_sessions (session_id, session_updated_at, message_count, indexed_at)
-      VALUES ('keep-s1', '2026-12-26T10:00:00Z', 1, '2026-12-26T10:00:00Z');
-    INSERT INTO search_messages (session_id, message_id, role, created_at, session_updated_at_ms, content)
-      VALUES ('keep-s1', 'km-1', 'user', '2026-12-26T10:00:00Z', 1798279200000, 'survives-pending-vacuum-recovery');
+    INSERT INTO search_meta (key, value) VALUES ('schema_version', '3-pending-vacuum');
+    INSERT INTO indexed_sessions
+      (session_id, session_updated_at, session_updated_at_ms, message_count, content_fingerprint, index_version, indexed_at)
+      VALUES ('keep-s1', '2026-12-26T10:00:00Z', 1798279200000, 1, 'fp-1', 1, '2026-12-26T10:00:00Z');
+    INSERT INTO search_messages
+      (session_id, message_id, role, created_at, created_at_ms, message_seq, content)
+      VALUES ('keep-s1', 'km-1', 'user', '2026-12-26T10:00:00Z', 1798279200000, 0, 'survives-pending-vacuum-recovery');
   `);
   const beforeAv = interrupted.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
   assert.equal(Number(beforeAv.auto_vacuum), 0);
@@ -1694,7 +1701,7 @@ test('P1-1 fresh v2 DB enables auto_vacuum=INCREMENTAL (2) and P1-3 recovers 2-p
   const verRow = verifyRecovered
     .prepare("SELECT value FROM search_meta WHERE key = 'schema_version'")
     .get() as { value?: string } | undefined;
-  assert.equal(verRow?.value, '2');
+  assert.equal(verRow?.value, '3');
   const afterAv = verifyRecovered.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
   assert.equal(Number(afterAv.auto_vacuum), 2);
   verifyRecovered.exec(
