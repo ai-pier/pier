@@ -40,6 +40,11 @@ _Figure 2: Multi-device Mesh — sessions across your Mac workstation, Linux dev
   - Type `@` or click the `@` button in any composer or New Session modal — candidates prioritize same Matter, same directory, running status, and same device;
   - Drafts and bubbles render crisp `@SessionTitle` chips; click any chip to peek live output in a side drawer;
   - Same-device or MCP-enabled targets receive a lightweight pure reference (zero token bloat); cross-device non-MCP targets automatically get a concise latest-conclusion digest. Override explicitly via `--mention <id[:auto|reference|summary]>`. Share guests are blocked (`403`).
+- **Full-Text Cross-Session Message Search**:
+  - Both the sidebar search bar and the **`⌘K` / `Ctrl+K`** Command Palette display highlighted **Message Matches** snippets (plain-text `snippet` + UTF-16 `matchRanges`, backed by debouncing, `AbortController`, client-side LRU caching, `useDeferredValue`, and capped initial rows to stay responsive at scale). Clicking any match jumps directly to that historical message, auto-loading earlier turns if it lies beyond the initial viewport window.
+  - A dedicated local `search.sqlite` (Node 24 built-in `node:sqlite` FTS5 `trigram` tokenizer) supports arbitrary CJK/Latin substring and multi-term `AND` queries, with a recency-ordered early-stop scan for 1–2 char short terms (and isomorphic `DISTINCT ON (session_id)` + parameterized `ILIKE` on PostgreSQL Hubs). Only visible `user` and `assistant` prose is indexed (stripping tool, system, thinking, base64 blobs, long diffs, and generic `<pier-*>` envelopes); low-priority background backfill indexes local sessions only (never storming paired remote nodes, yielding 2s to foreground searches) while enforcing multi-tenant visible-session ACLs and `403` isolation for share guests.
+- **Unified Cross-Device Read Cursors**:
+  - Core persists monotonic per-principal read watermarks (`/api/sessions/read-cursors`) and broadcasts `session.read_cursors.updated` over SSE, keeping unread badges consistent across the sidebar, main console (`useSessionReadCursorSync`), and fullscreen plugin views. `PierWebState.consoleActive` distinguishes the active console from fullscreen plugin views or mobile overlays so background views never mark sessions read prematurely.
 
 > See how standalone sessions stay strictly 0-byte injected in [Zero-Intrusion Philosophy & Control-Plane Mechanics](./zero-intrusion.en.md).
 
@@ -61,13 +66,13 @@ Beyond native CLI authentication, Pier manages **ProviderProfiles** for switchin
 1. **Pluggable Extensions & Dual-Protocol Templates**: Install `ProviderExtension` v1 packages via `pier provider extension add <pkg|path>` (dynamic `resolveCredentials`, upstream `listModels`, cross-protocol `translators`), or use built-in dual-protocol templates in **Gateways** for **Magpie** (`127.0.0.1:3425`), **CLIProxyAPI** (`127.0.0.1:8317`), **LiteLLM** (`127.0.0.1:4000`), or a custom endpoint — verified against upstream `/models` before saving.
 2. **Per-Protocol Default Gateway**: Star any gateway (or run `pier provider default <id>`) to route new sessions for that `wireApi` without ever hijacking existing native sessions; clear anytime (`pier provider default --clear`).
 3. **Fork-on-Switch Confirmation**: Switching providers on an existing session prompts to fork a new thread while leaving the original history untouched (`409 fork_required` on in-place API overrides).
-4. **Zero Native Config Mutation**: Proxy settings inject per child process only — never modifying `~/.codex/config.toml` or `~/.claude/settings.json`.
+4. **Zero Native Config Mutation & Protocol Fidelity**: Proxy settings inject per child process only — never modifying `~/.codex/config.toml` or `~/.claude/settings.json`. Gateways can declare `capabilities.remoteCompaction: 'v2'` for strict passthrough to compatible runtimes (stripped fail-closed across protocol translators) while keeping native launches 100% untouched.
 
 ---
 
-## 5. Usage Dashboard, Single-Session Sharing & Embedding
+## 5. Unified Usage & Observability Dashboard, Single-Session Sharing & Embedding
 
-- **Usage & Quota**: With `@ai-pier/plugin-usage` enabled, open **More → Usage** to track per-device remaining quota bars, reset countdowns, and CSV/JSON exports.
+- **Unified Usage + Quota + Weekly Performance & Cache Observability**: With `@ai-pier/plugin-usage` enabled, open **More → Usage** (or `⌘K`) for a single dashboard uniting per-device **Quota HUD** bars and reset countdowns, **Usage Analytics** (with CSV/JSON export), and **Weekly Performance & Cache Observability** (Monday-aligned weekly cache hit rate trends, average total vs. uncached input per call, and 7-day cross-channel `channel × runtime × model` efficiency comparisons with `low_cache_hit`, `cache_drop`, and `uncached_input_spike` flags). Also accessible via `pier usage observability` and the deferred `usage_observability` MCP tool.
 - **Single-Session Password Sharing**: Choose **⋯ → Share** inside any session, pick **Read-Only (default)** or **Allow Reply** (host approvals always disabled), set expiration (`24h` / `7d` / `Never`) and password (≥ 6 chars), and share `/share/<id>`. Guests see an isolated single-session view with redacted `cwd`; rotate or revoke anytime via the dialog or `pier share`.
 - **Reusable Components**: Embed `MessageFlow` in React 19 or Vue 3 (live Vue preview at `/vue/#session=<id>`), or build custom UIs with headless `selectExchanges` — see [Architecture & Embedding](./architecture.md).
 

@@ -40,6 +40,11 @@ _图 2：跨设备网状协作（Mesh）——Mac 工作站、Linux 开发机与
   - 在输入框或「新建会话」敲 `@` 弹出联想，自动优先置顶同事项、同目录、运行中与同设备会话；
   - 草稿与消息气泡仅呈现清爽的 `@会话标题` 芯片，点击在右侧滑出实时预览；
   - 同机或接收方启用 MCP 时仅传轻量引用（零 token 膨胀），跨设备且无 MCP 时服务端自动附带精炼结论摘要；CLI/SDK/MCP 支持 `--mention <id[:auto|reference|summary]>` 显式覆盖。单会话分享访客不可附加提及（`403`）。
+- **跨会话输入/输出正文全文搜索**：
+  - 侧边栏搜索框与 **`⌘K` / `Ctrl+K`** 命令面板统一展示「**聊天内容命中**」高亮片段（纯文本 `snippet` + `matchRanges`，内置防抖、`AbortController`、客户端 LRU 缓存、`useDeferredValue` 与渲染条数上限防卡顿）；点击命中条目直接跳转并定位到对应历史消息，目标超出首屏轮次时自动补载更早历史。
+  - 本地独立 `search.sqlite` 基于 Node 24 原生 `node:sqlite` FTS5 `trigram` 分词支持任意中英文子串与多词 `AND`（1–2 字短词走时间倒序索引流式早停扫描避免临时排序；PostgreSQL Hub 使用同构 `DISTINCT ON (session_id)` + 参数化 `ILIKE`）。仅索引 `user`/`assistant` 可见正文（剔除 tool/system/thinking/base64/超长 diff 及内部 `<pier-*>` 信封），后台低优限速回填本机历史会话（不向配对远端节点发起请求风暴，前台搜索时自动退让 2 秒），并严格执行多租户可见会话 ACL 与单会话分享访客 `403` 隔离。
+- **跨端已读游标单一事实源**：
+  - Core 统一持久化每主体单调已读游标（`/api/sessions/read-cursors`）并经 SSE 广播 `session.read_cursors.updated`，打通侧边栏（如事项主控未读红点）、Web 主工作台（`useSessionReadCursorSync`）与插件全屏视图。宿主通过 `PierWebState.consoleActive` 区分主会话工作台与全屏插件/移动端浮层，避免后台隐藏视图误标已读。
 
 > 了解日常独立对话 0 B 注入与控制面按需拉取原理，见 [零入侵理念与控制面协作原理](./zero-intrusion.md)。
 
@@ -68,13 +73,13 @@ _图 2：跨设备网状协作（Mesh）——Mac 工作站、Linux 开发机与
 1. **按需扩展与双协议模板**：可用 `pier provider extension add <pkg|path>` 挂载 `ProviderExtension` v1（支持动态短期凭据 `resolveCredentials`、上游 `listModels` 与跨协议 `translators`）；左栏「通道」内置 **Magpie**（`127.0.0.1:3425`）、**CLIProxyAPI**（`127.0.0.1:8317`）、**LiteLLM**（`127.0.0.1:4000`）与自定义双协议模板，保存前先探测连通性与 `/models`。
 2. **按协议星标默认网关**：点星标（或 `pier provider default <id>`）将其设为对应 `wireApi` 新会话默认通道，**绝不劫持已有原生会话**，随时一键切回 **Native**（`pier provider default --clear`）。
 3. **已有会话切换自动 Fork 确认**：在已有会话切换通道会弹窗确认并分叉新会话（原会话与目录零修改）。
-4. **原生配置零污染**：代理参数仅在子进程启动时隔离注入，**绝不改写** `~/.codex/config.toml` 或 `~/.claude/settings.json`。
+4. **原生配置零污染与协议能力保真**：代理参数仅在子进程启动时隔离注入，**绝不改写** `~/.codex/config.toml` 或 `~/.claude/settings.json`；支持通过 `capabilities.remoteCompaction: 'v2'` 向兼容运行时透传远程压缩协议能力（跨协议翻译自动 fail-closed 剥离），原生模式保持 100% 零改动。
 
 ---
 
-## 5. 用量看板、单会话密码分享与组件嵌入
+## 5. 统一用量/性能观测看板、单会话密码分享与组件嵌入
 
-- **用量与额度**：启用 `@ai-pier/plugin-usage` 后从「更多」进入用量看板，按设备查看剩余额度进度条与重置倒计时，支持导出 CSV / JSON。
+- **统一用量 + 额度 + 每周性能与缓存观测大看板**：启用 `@ai-pier/plugin-usage` 后从「更多」或 `⌘K` 进入统一看板，同屏集成按设备 **Quota HUD**（剩余额度进度条与重置倒计时）、**用量统计**（支持 CSV / JSON 导出）以及 **每周性能与缓存观测**（周一对齐按周缓存命中率趋势、单次调用总输入与未命中输入膨胀对比、近 7 天跨通道 `channel × runtime × model` 效率对照与 `low_cache_hit` / `cache_drop` / `uncached_input_spike` 告警标识）；命令行可执行 `pier usage observability`，Agent 亦可通过按需 MCP 工具 `usage_observability` 查询。
 - **单会话密码分享**：在会话内选「⋯ → 分享」，设置 **仅查看（默认）** 或 **允许续聊**（始终禁用宿主机审批）、有效期（24h / 7d / 永久）与 ≥ 6 位密码，复制 `/share/<id>` 链接发给对方。访客仅见纯净单会话页面，`cwd` 脱敏，拥有者可随时改密或撤销（`pier share`）。
 - **复用聊天详情组件**：React 19 与 Vue 3 均支持嵌入 `MessageFlow` 与无 UI 的 `selectExchanges`（服务提供 `/vue/#session=<id>` 实时 Vue 详情示例），详见 [架构与嵌入指南](./integration.md)。
 

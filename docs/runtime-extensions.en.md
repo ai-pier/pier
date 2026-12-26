@@ -26,13 +26,13 @@ pier runtime add codex --upgrade
 pier runtime remove codex
 ```
 
-| Official Package           | Core Capabilities                                                                                           |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `@ai-pier/runtime-codex`   | Standard `read-only` / `ask` / `auto` / `full-access` modes, zero-turn `thread/fork`, live `turn/steer`     |
-| `@ai-pier/runtime-claude`  | `plan` / `ask` / `auto` / `full-access` modes, prompt-bearing `--resume --fork-session`, isolated proxy env |
-| `@ai-pier/runtime-agy`     | Native ACP `session/fork`, streaming deltas, image input, dynamic MCP & live approval-tier switching        |
-| `@ai-pier/runtime-agy-app` | Zero-config read-only discovery; bundled Sidecar `agentapi` bridge for replies, creation, images & MCP      |
-| `@ai-pier/runtime-acp`     | Generic stdio ACP adapter with `gemini` / `opencode` shorthands and multi-instance custom ACP agents        |
+| Official Package           | Core Capabilities                                                                                                                                                                                                         |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ai-pier/runtime-codex`   | Standard `read-only` / `ask` / `auto` / `full-access` modes, zero-turn `thread/fork`, live `turn/steer`; `0.1.28+` adds lossless merged `model_catalog_json`, zero `config.toml` mutation, and remote compaction fidelity |
+| `@ai-pier/runtime-claude`  | `plan` / `ask` / `auto` / `full-access` modes, prompt-bearing `--resume --fork-session`, isolated proxy env; `0.1.27+` syncs `CLAUDE_CODE_AUTO_MODE_MODEL` on proxy launches                                              |
+| `@ai-pier/runtime-agy`     | Native ACP `session/fork`, streaming deltas, image input, dynamic MCP & live approval-tier switching                                                                                                                      |
+| `@ai-pier/runtime-agy-app` | Zero-config read-only discovery; bundled Sidecar `agentapi` bridge for replies, creation, images & MCP                                                                                                                    |
+| `@ai-pier/runtime-acp`     | Generic stdio ACP adapter with `gemini` / `opencode` shorthands and multi-instance custom ACP agents                                                                                                                      |
 
 - **Unified Timeline Semantics**: All official adapters render text + images in one bubble and separate `phase: 'commentary'` (folded steps) from `phase: 'final_answer'` (multiple wakeups under one `turnId` split cleanly into top-level replies).
 - **Zero-Assumption Partial-CLI & 3-Tier Alerts**: Missing optional CLIs emit `cli_not_installed` (`severity: 'warning'`), keep startup unblocked and `pier doctor` at exit `0`; only genuine crashes or module failures emit `severity: 'error'` (exit `1`); offline paired nodes do not pollute the global sidebar.
@@ -50,6 +50,12 @@ pier runtime remove codex
 ```
 
 > **Agy approvals**: Inspect and approve/decline (or switch permission tier) on the native Agy CLI approval card; Agy App manages global policies in **Settings → Permissions / Auto-execution**.
+
+### Provider Capability Passthrough & Runtime Protocol Fidelity
+
+- **`ProviderCapabilities.remoteCompaction` Declaration & Passthrough**: Both custom gateways (`ProviderProfile` / `UpsertProviderInput`) and extension gateways (`ExtensionProviderDefinition`) accept optional `capabilities: { remoteCompaction: 'v2' }`. Core validates it fail-closed via `normalizeProviderCapabilities()` (rejecting unknown keys or values with `400 invalid_provider`, omitting the field when undeclared for zero extra overhead), preserves it across edits and forward-compatible `providers.json` reads, and passes it cleanly through Daemon and Broker launch chains.
+- **Fail-Closed Stripping Across Protocol Translation**: When a gateway routes through a cross-protocol `ProviderTranslator`, upstream `profile.capabilities` are stripped fail-closed; downstream runtimes only receive `capabilities` if the `ProviderTranslationTarget` explicitly declares its own validated `capabilities`.
+- **Zero-Degradation Runtime Fidelity**: Paired with `@ai-pier/runtime-codex@0.1.28` (lossless merged `model_catalog_json` for proxy channels, zero `~/.codex/config.toml` mutation, and zero-token fidelity guard) and `@ai-pier/runtime-claude@0.1.27` (syncing `CLAUDE_CODE_AUTO_MODE_MODEL` in proxy mode), proxy gateways avoid protocol degradation while native mode stays 100% untouched.
 
 ---
 

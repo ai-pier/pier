@@ -26,13 +26,13 @@ pier runtime add codex --upgrade
 pier runtime remove codex
 ```
 
-| 官方运行时包               | 关键能力                                                                                                 |
-| -------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `@ai-pier/runtime-codex`   | 标准 `read-only` / `ask` / `auto` / `full-access` 权限模式，零消息 `thread/fork`，实时 `turn/steer`      |
-| `@ai-pier/runtime-claude`  | `plan` / `ask` / `auto` / `full-access` 权限模式，带首条指令 `--resume --fork-session`，隔离代理通道注入 |
-| `@ai-pier/runtime-agy`     | 原生 ACP `session/fork`、流式增量、图片输入、动态 MCP 与运行中权限档位切换                               |
-| `@ai-pier/runtime-agy-app` | 开箱只读发现；启用内置 Sidecar `agentapi` 桥接后支持续聊、新建、图片落盘与跨会话 MCP                     |
-| `@ai-pier/runtime-acp`     | 通用 stdio ACP 适配器，内置 `gemini` / `opencode` 简称及自定义 ACP 多实例挂载                            |
+| 官方运行时包               | 关键能力                                                                                                                                                                                  |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ai-pier/runtime-codex`   | 标准 `read-only` / `ask` / `auto` / `full-access` 权限模式，零消息 `thread/fork`，实时 `turn/steer`；`0.1.28+` 支持无损混合 `model_catalog_json`、防 `config.toml` 污染与远程压缩协议保真 |
+| `@ai-pier/runtime-claude`  | `plan` / `ask` / `auto` / `full-access` 权限模式，带首条指令 `--resume --fork-session`，隔离代理通道注入；`0.1.27+` 在代理模式下同步 `CLAUDE_CODE_AUTO_MODE_MODEL`                        |
+| `@ai-pier/runtime-agy`     | 原生 ACP `session/fork`、流式增量、图片输入、动态 MCP 与运行中权限档位切换                                                                                                                |
+| `@ai-pier/runtime-agy-app` | 开箱只读发现；启用内置 Sidecar `agentapi` 桥接后支持续聊、新建、图片落盘与跨会话 MCP                                                                                                      |
+| `@ai-pier/runtime-acp`     | 通用 stdio ACP 适配器，内置 `gemini` / `opencode` 简称及自定义 ACP 多实例挂载                                                                                                             |
 
 - **统一时间线语义**：所有官方适配器统一按 `@ai-pier/core` 输出图文同气泡内容，区分 `phase: 'commentary'`（过程步骤折叠）与 `phase: 'final_answer'`（同 `turnId` 多段正式回复各自顶层直显）。
 - **零预设与三级告警**：仅安装部分 CLI 时，缺失的可选 CLI 返回 `cli_not_installed`（`severity: 'warning'`），不阻断启动、`pier doctor` 退出码仍为 `0`；真实崩溃或模块错误才报 `severity: 'error'`（退出码 `1`）；已离线远程设备的旧告警不污染主侧边栏。
@@ -50,6 +50,12 @@ pier runtime remove codex
 ```
 
 > **Agy 审批提示**：Agy CLI 等待审批时，可在原生审批卡片选择单次允许/拒绝或直接切换权限档位；Agy App 在原生应用「设置 → 权限 / 自动执行」管理全局策略。
+
+### 代理通道协议能力透传与运行时保真对齐
+
+- **`ProviderCapabilities.remoteCompaction` 声明与透传**：自定义网关（`ProviderProfile` / `UpsertProviderInput`）与扩展网关（`ExtensionProviderDefinition`）均支持声明可选 `capabilities: { remoteCompaction: 'v2' }`。Core 通过 `normalizeProviderCapabilities()` 执行 fail-closed 严格校验（未知字段或非法值返回 `400 invalid_provider`；未声明时保持省略、零额外字段），在 `providers.json` 中前向兼容持久化且编辑其他字段时自动保留，并经 Daemon / Broker 全链路透传至目标运行时。
+- **跨协议翻译 Fail-Closed 剥离**：当代理网关经过跨协议转换器（`ProviderTranslator`）路由时，上游 `profile.capabilities` 会被自动剥离，仅当转换器返回的 `ProviderTranslationTarget` 显式声明自身支持且通过校验的 `capabilities` 时才向下游透传，防止上游专有协议能力误传到不兼容的转换层。
+- **运行时零劣化保真**：配合 `@ai-pier/runtime-codex@0.1.28`（仅在代理通道按需构建无损混合 `model_catalog_json`、隔离注入绝不污染 `~/.codex/config.toml`，并带零 Token 保真门禁）及 `@ai-pier/runtime-claude@0.1.27`（代理启动时同步注入 `CLAUDE_CODE_AUTO_MODE_MODEL`），既确保代理通道不劣化，也保证原生模式 100% 零改动。
 
 ---
 
