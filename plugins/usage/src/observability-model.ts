@@ -13,6 +13,7 @@ export const USAGE_OBSERVABILITY_MIN_CHANNEL_SAMPLE_CALLS = 10;
 export const USAGE_OBSERVABILITY_LOW_CACHE_HIT_THRESHOLD = 0.6;
 export const USAGE_OBSERVABILITY_CACHE_DROP_PP_THRESHOLD = -15;
 export const USAGE_OBSERVABILITY_UNCACHED_SPIKE_RATIO = 2;
+export const USAGE_OBSERVABILITY_MIN_UNCACHED_SPIKE_TOKENS = 500;
 
 export const usageObservabilityStatuses = ['healthy', 'watch', 'insufficient'] as const;
 export type UsageObservabilityStatus = (typeof usageObservabilityStatuses)[number];

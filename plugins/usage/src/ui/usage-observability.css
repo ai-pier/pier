@@ -67,6 +67,9 @@
   border: 0;
   cursor: pointer;
 }
+.pier-usage-root .pu-obs-error {
+  overflow-wrap: anywhere;
+}
 .pier-usage-root .pu-obs-model-btn {
   padding: 0;
   background: transparent;

@@ -54,6 +54,7 @@ export function getLocalDateParts(
   month: number;
   day: number;
   hour: number;
+  minute: number;
 } {
   const fmt = new Intl.DateTimeFormat('en-US', {
     timeZone: tz,
@@ -61,6 +62,7 @@ export function getLocalDateParts(
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
+    minute: '2-digit',
     hourCycle: 'h23',
   });
   const parts = fmt.formatToParts(new Date(tsMs));
@@ -68,13 +70,15 @@ export function getLocalDateParts(
   let month = 1;
   let day = 1;
   let hour = 0;
+  let minute = 0;
   for (const part of parts) {
     if (part.type === 'year') year = Number(part.value);
     else if (part.type === 'month') month = Number(part.value);
     else if (part.type === 'day') day = Number(part.value);
     else if (part.type === 'hour') hour = Number(part.value) % 24;
+    else if (part.type === 'minute') minute = Number(part.value);
   }
-  return { year, month, day, hour };
+  return { year, month, day, hour, minute };
 }
 
 export function formatDateKey(year: number, month: number, day: number): string {
@@ -98,21 +102,18 @@ export function startOfLocalDayMs(tsMs: number, tz: string): number {
   if (tz === 'UTC') return Math.floor(tsMs / DAY_MS) * DAY_MS;
   const { year, month, day } = getLocalDateParts(tsMs, tz);
   const targetUtcGuess = Date.UTC(year, month - 1, day, 0, 0, 0);
-  const guessLocal = getLocalDateParts(targetUtcGuess, tz);
-  const guessAsUtc = Date.UTC(
-    guessLocal.year,
-    guessLocal.month - 1,
-    guessLocal.day,
-    guessLocal.hour,
-    0,
-    0,
-  );
-  const offsetMs = guessAsUtc - targetUtcGuess;
-  let adjusted = targetUtcGuess - offsetMs;
+  const asUtc = (p: ReturnType<typeof getLocalDateParts>) =>
+    Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0);
+  let adjusted = targetUtcGuess - (asUtc(getLocalDateParts(targetUtcGuess, tz)) - targetUtcGuess);
   const verify = getLocalDateParts(adjusted, tz);
-  if (verify.day !== day || verify.hour !== 0) {
-    const verifyAsUtc = Date.UTC(verify.year, verify.month - 1, verify.day, verify.hour, 0, 0);
-    adjusted -= verifyAsUtc - targetUtcGuess;
+  if (
+    verify.year !== year ||
+    verify.month !== month ||
+    verify.day !== day ||
+    verify.hour !== 0 ||
+    verify.minute !== 0
+  ) {
+    adjusted -= asUtc(verify) - targetUtcGuess;
   }
   return adjusted;
 }

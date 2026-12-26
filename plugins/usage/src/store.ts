@@ -1994,19 +1994,19 @@ export class UsageStore implements UsageStoreLike {
       }>;
 
       for (const row of rows) {
+        // Day rollups store UTC calendar-day midnights; never apply a negative local offset to them.
         const key =
           granularity === 'hour'
             ? formatLocalHour(row.bucket_ms, tz)
-            : formatLocalDay(row.bucket_ms, tz);
+            : formatLocalDay(row.bucket_ms, rollupGranularity === 'day' ? 'UTC' : tz);
         addToBucket(key, row.bucket_ms, row);
       }
     } else {
       const where = this.buildCallsWhere(query, sinceMs, untilMs, opts.visibleSessionIds);
       if (!where.empty) {
-        const bucketExpr =
-          granularity === 'hour'
-            ? `CAST((ts_ms / ${HOUR_MS}) * ${HOUR_MS} AS INTEGER)`
-            : `CAST((ts_ms / ${DAY_MS}) * ${DAY_MS} AS INTEGER)`;
+        // Preserve sub-day fidelity for non-UTC local-day grouping (including half/quarter-hour offsets).
+        const bucketMsUnit = granularity === 'hour' ? HOUR_MS : tz !== 'UTC' ? 900_000 : DAY_MS;
+        const bucketExpr = `CAST((ts_ms / ${bucketMsUnit}) * ${bucketMsUnit} AS INTEGER)`;
         const selectSplit = splitCol ? `${splitCol} AS skey,` : '';
         const groupBySql = splitCol ? `GROUP BY bms, ${splitCol}` : 'GROUP BY bms';
 

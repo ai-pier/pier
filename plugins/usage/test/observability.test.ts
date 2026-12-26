@@ -16,6 +16,7 @@ import {
   buildWeekCalendarSpecs,
   buildWeeklyComparison,
   queryUsageObservability,
+  startOfLocalCalendarDateMs,
 } from '../src/observability-query.ts';
 import { registerUsageServer } from '../src/server.ts';
 import { DAY_MS } from '../src/store-helpers.ts';
@@ -176,6 +177,31 @@ test('observability-query: low-sample Monday morning current week avoids false a
   assert.equal(twoWeekComp.currentWeekLowSample, true);
   assert.equal(twoWeekComp.cacheHitRateDeltaPp, null);
   assert.equal(twoWeekComp.avgUncachedInputRatio, null);
+
+  // [P2-1] When previous week is empty (0 calls), do NOT fall back to an all-zero previous week
+  const emptyPrevWeeks = aggregateDailyPointsToWeeks(
+    [
+      {
+        date: '2026-12-21',
+        calls: 2,
+        inputTokens: 2_000,
+        cacheReadTokens: 18_000,
+        cacheWriteTokens: 0,
+        outputTokens: 500,
+        totalTokens: 20_500,
+      },
+    ],
+    4,
+    'Asia/Shanghai',
+    nowMs,
+  );
+  const emptyPrevComp = buildWeeklyComparison(emptyPrevWeeks);
+  assert.equal(emptyPrevComp.currentWeekLowSample, true);
+  assert.equal(emptyPrevComp.basis, 'current_week');
+  assert.equal(emptyPrevComp.comparedWeekStart, '2026-12-21');
+  assert.equal(emptyPrevComp.comparedCacheHitRate, 0.9);
+  assert.equal(emptyPrevComp.cacheSavedTokens, 18_000);
+  assert.equal(emptyPrevComp.cacheHitRateDeltaPp, null);
 });
 
 test('observability-query: channelBreakdown flags healthy, low_cache_hit, cache_drop, uncached_input_spike, and insufficient', () => {
@@ -279,6 +305,40 @@ test('observability-query: channelBreakdown flags healthy, low_cache_hit, cache_
   assert.equal(rows[2].model, 'gpt-5-codex');
   assert.equal(rows[2].status, 'insufficient');
   assert.deepEqual(rows[2].flags, []);
+
+  // [P2-2] Tiny uncached fluctuations below 500 tokens (10 -> 25 = 2.5x) must NOT false-alarm as spike
+  const tinySpikeRows = buildChannelBreakdown(
+    [
+      {
+        channelId: 'native',
+        channelKind: 'direct',
+        runtime: 'claude',
+        canonicalModel: 'claude-haiku-4-5',
+        calls: 20,
+        inputTokens: 500, // avgUncached = 25 (< 500 threshold)
+        cacheReadTokens: 199_500,
+        cacheWriteTokens: 0,
+        outputTokens: 2_000,
+        totalTokens: 202_000,
+      },
+    ],
+    [
+      {
+        channelId: 'native',
+        channelKind: 'direct',
+        runtime: 'claude',
+        canonicalModel: 'claude-haiku-4-5',
+        calls: 20,
+        inputTokens: 200, // avgUncached = 10
+        cacheReadTokens: 199_800,
+        cacheWriteTokens: 0,
+        outputTokens: 2_000,
+        totalTokens: 202_000,
+      },
+    ],
+  );
+  assert.equal(tinySpikeRows[0].status, 'healthy');
+  assert.deepEqual(tinySpikeRows[0].flags, []);
 });
 
 test('SQLite and Postgres UsageStore produce identical observability responses (admin + filters + restricted ACL)', async (t) => {
@@ -589,4 +649,151 @@ test('HTTP /api/plugins/usage/observability enforces auth/403, weeks bounds, fil
     },
   );
   assert.equal(toolUrl, '/api/plugins/usage/observability?weeks=8&runtime=claude');
+});
+
+test('[P1-1 & P2-4] timezone fidelity: America/New_York 8w historical+current, Asia/Shanghai admin vs user 02:00 CST, cross-year, DST & Asia/Kolkata UTC+5:30', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-usage-obs-tz-'));
+  const sqliteStore = new UsageStore(dir);
+  const pglite = new PGlite();
+  const pgStore = new PostgresUsageStore(makeDirectPluginDb(pglite, 'usage_obs_tz_test'));
+  await pgStore.init();
+
+  t.after(async () => {
+    sqliteStore.close();
+    pgStore.close();
+    await pglite.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // [P2-4] Half-hour timezone (Asia/Kolkata UTC+5:30) and DST spring-forward (America/New_York 2026-03-08)
+  assert.equal(
+    startOfLocalCalendarDateMs(2026, 12, 26, 'Asia/Kolkata'),
+    Date.parse('2026-12-25T18:30:00Z'),
+  );
+  assert.equal(
+    startOfLocalCalendarDateMs(2026, 3, 9, 'America/New_York') -
+      startOfLocalCalendarDateMs(2026, 3, 8, 'America/New_York'),
+    23 * 3600_000,
+  );
+
+  // 1. America/New_York 8w: oldest Monday (2026-11-02 10:00 EST) + current Monday (2026-12-21 10:00 EST)
+  const nyNowMs = Date.parse('2026-12-26T17:00:00Z'); // Sat 2026-12-26 12:00 EST
+  const nyRecords: UsageCallRecord[] = [
+    makeCall({
+      callKey: 'ny-oldest-mon',
+      tsMs: Date.parse('2026-11-02T15:00:00Z'), // Mon 2026-11-02 10:00 EST (oldest week Monday)
+      sessionId: 'claude.ny',
+      inputTokens: 1000,
+      cacheReadTokens: 9000,
+      cacheWriteTokens: 0,
+    }),
+    makeCall({
+      callKey: 'ny-cur-mon',
+      tsMs: Date.parse('2026-12-21T15:00:00Z'), // Mon 2026-12-21 10:00 EST (current week Monday)
+      sessionId: 'claude.ny',
+      inputTokens: 2000,
+      cacheReadTokens: 8000,
+      cacheWriteTokens: 0,
+    }),
+    // 2. Asia/Shanghai Monday 02:00 CST = Sunday 2026-12-20 18:00 UTC
+    makeCall({
+      callKey: 'sh-mon-0200',
+      tsMs: Date.parse('2026-12-20T18:00:00Z'),
+      sessionId: 'claude.sh',
+      inputTokens: 1500,
+      cacheReadTokens: 8500,
+      cacheWriteTokens: 0,
+    }),
+    // 3. Cross-year week (2026-12-28 Mon .. 2027-01-03 Sun)
+    makeCall({
+      callKey: 'ny-dec31',
+      tsMs: Date.parse('2026-12-31T20:00:00Z'), // Thu 2026-12-31 15:00 EST
+      sessionId: 'claude.xyear',
+    }),
+    makeCall({
+      callKey: 'ny-jan01',
+      tsMs: Date.parse('2027-01-01T20:00:00Z'), // Fri 2027-01-01 15:00 EST
+      sessionId: 'claude.xyear',
+    }),
+  ];
+  sqliteStore.upsertCalls(nyRecords);
+  await pgStore.upsertCalls(nyRecords);
+
+  // America/New_York 8 weeks: oldest Monday NOT dropped, current Monday NOT shifted to previous week
+  const [sqNyAdmin, pgNyAdmin, sqNyUser, pgNyUser] = await Promise.all([
+    queryUsageObservability(sqliteStore, { weeks: 8, tz: 'America/New_York' }, { nowMs: nyNowMs }),
+    queryUsageObservability(pgStore, { weeks: 8, tz: 'America/New_York' }, { nowMs: nyNowMs }),
+    queryUsageObservability(
+      sqliteStore,
+      { weeks: 8, tz: 'America/New_York' },
+      { nowMs: nyNowMs, visibleSessionIds: ['claude.ny'] },
+    ),
+    queryUsageObservability(
+      pgStore,
+      { weeks: 8, tz: 'America/New_York' },
+      { nowMs: nyNowMs, visibleSessionIds: ['claude.ny'] },
+    ),
+  ]);
+  assert.deepEqual(pgNyAdmin, sqNyAdmin);
+  assert.deepEqual(pgNyUser, sqNyUser);
+  assert.equal(sqNyAdmin.weeks[0].weekStart, '2026-11-02');
+  assert.equal(sqNyAdmin.weeks[0].calls, 1, 'oldest NY Monday must not be shifted/dropped');
+  assert.equal(sqNyAdmin.weeks[7].weekStart, '2026-12-21');
+  assert.equal(sqNyAdmin.weeks[7].calls, 1, 'current NY Monday must land in current week');
+  assert.equal(sqNyUser.weeks[0].calls, 1);
+  assert.equal(sqNyUser.weeks[7].calls, 1);
+
+  // Asia/Shanghai Monday 02:00 CST: Admin (rollups) and regular user (usage_calls) MUST agree
+  const shNowMs = Date.parse('2026-12-26T08:00:00Z');
+  const [sqShAdmin, pgShAdmin, sqShUser, pgShUser] = await Promise.all([
+    queryUsageObservability(sqliteStore, { weeks: 8, tz: 'Asia/Shanghai' }, { nowMs: shNowMs }),
+    queryUsageObservability(pgStore, { weeks: 8, tz: 'Asia/Shanghai' }, { nowMs: shNowMs }),
+    queryUsageObservability(
+      sqliteStore,
+      { weeks: 8, tz: 'Asia/Shanghai' },
+      { nowMs: shNowMs, visibleSessionIds: ['claude.sh'] },
+    ),
+    queryUsageObservability(
+      pgStore,
+      { weeks: 8, tz: 'Asia/Shanghai' },
+      { nowMs: shNowMs, visibleSessionIds: ['claude.sh'] },
+    ),
+  ]);
+  assert.deepEqual(pgShAdmin, sqShAdmin);
+  assert.deepEqual(pgShUser, sqShUser);
+  // Both admin and regular user place Monday 02:00 CST in week 2026-12-21 (NOT 2026-12-14)
+  assert.equal(sqShUser.weeks[7].weekStart, '2026-12-21');
+  assert.equal(sqShUser.weeks[7].calls, 1);
+  assert.equal(sqShUser.weeks[6].calls, 0);
+  // Admin week 2026-12-21 includes both ny-cur-mon (Dec 21 23:00 CST) and sh-mon-0200 (Dec 21 02:00 CST)
+  assert.equal(sqShAdmin.weeks[7].calls, 2);
+
+  // Cross-year week (2026-12-28 .. 2027-01-03)
+  const xYearNowMs = Date.parse('2027-01-02T17:00:00Z');
+  const [sqXYear, pgXYear] = await Promise.all([
+    queryUsageObservability(
+      sqliteStore,
+      { weeks: 3, tz: 'America/New_York' },
+      { nowMs: xYearNowMs, visibleSessionIds: ['claude.xyear'] },
+    ),
+    queryUsageObservability(
+      pgStore,
+      { weeks: 3, tz: 'America/New_York' },
+      { nowMs: xYearNowMs, visibleSessionIds: ['claude.xyear'] },
+    ),
+  ]);
+  assert.deepEqual(pgXYear, sqXYear);
+  assert.equal(sqXYear.weeks[2].weekStart, '2026-12-28');
+  assert.equal(sqXYear.weeks[2].weekEnd, '2027-01-03');
+  assert.equal(sqXYear.weeks[2].calls, 2);
+
+  // 7-day channel window across DST transition aligns to exact local 00:00:00
+  const dstNowMs = Date.parse('2026-03-10T16:00:00Z'); // Tue 2026-03-10 12:00 EDT (after Sun Mar 8 DST)
+  const dstRes = await queryUsageObservability(
+    sqliteStore,
+    { weeks: 2, tz: 'America/New_York' },
+    { nowMs: dstNowMs },
+  );
+  // 2026-03-10 minus 6 calendar days = 2026-03-04 00:00:00 EST (UTC-5 = 05:00Z), NOT 04:00Z
+  assert.equal(dstRes.window.currentWindowSince, '2026-03-04T05:00:00.000Z');
 });

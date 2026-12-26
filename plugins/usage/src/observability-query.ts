@@ -7,6 +7,7 @@ import {
   USAGE_OBSERVABILITY_LOW_CACHE_HIT_THRESHOLD,
   USAGE_OBSERVABILITY_LOW_SAMPLE_WEEK_CALLS,
   USAGE_OBSERVABILITY_MIN_CHANNEL_SAMPLE_CALLS,
+  USAGE_OBSERVABILITY_MIN_UNCACHED_SPIKE_TOKENS,
   USAGE_OBSERVABILITY_UNCACHED_SPIKE_RATIO,
   type UsageObservabilityChannelAggregateRow,
   type UsageObservabilityChannelRow,
@@ -23,7 +24,6 @@ import {
   formatDateKey,
   getLocalDateParts,
   safeTimezone,
-  startOfLocalDayMs,
 } from './store-helpers.ts';
 import type { QueryScopeOptions, UsageStoreLike } from './store-types.ts';
 
@@ -63,13 +63,27 @@ export function startOfLocalCalendarDateMs(
   const guess = Date.UTC(year, month - 1, day, 0, 0, 0);
   if (tz === 'UTC') return guess;
   const asUtc = (p: ReturnType<typeof getLocalDateParts>) =>
-    Date.UTC(p.year, p.month - 1, p.day, p.hour, 0, 0);
+    Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0);
   let adj = guess - (asUtc(getLocalDateParts(guess, tz)) - guess);
-  const v = getLocalDateParts(adj, tz);
-  if (v.year !== year || v.month !== month || v.day !== day || v.hour !== 0) {
+  for (let i = 0; i < 2; i++) {
+    const v = getLocalDateParts(adj, tz);
+    if (v.year === year && v.month === month && v.day === day && v.hour === 0 && v.minute === 0) {
+      break;
+    }
     adj -= asUtc(v) - guess;
   }
   return adj;
+}
+
+function localCalendarOffsetStartMs(
+  year: number,
+  month: number,
+  day: number,
+  deltaDays: number,
+  tz: string,
+): number {
+  const d = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  return startOfLocalCalendarDateMs(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), tz);
 }
 
 /** Build ordered Monday-anchored week specs covering `weeksCount` weeks up to `nowMs` in `tz`. */
@@ -169,7 +183,8 @@ export function buildWeeklyComparison(
 ): UsageObservabilityComparison {
   const current = weeks[weeks.length - 1];
   const currentWeekLowSample = current.calls < USAGE_OBSERVABILITY_LOW_SAMPLE_WEEK_CALLS;
-  const useCompleteFallback = currentWeekLowSample && weeks.length >= 3;
+  const useCompleteFallback =
+    currentWeekLowSample && weeks.length >= 3 && weeks[weeks.length - 2].calls > 0;
   const compared = useCompleteFallback ? weeks[weeks.length - 2] : current;
   const previous = useCompleteFallback ? weeks[weeks.length - 3] : weeks[weeks.length - 2];
   const suppress =
@@ -224,6 +239,7 @@ function classifyChannelRow(
     prevCalls >= minSample &&
     prevAvgUncached !== null &&
     prevAvgUncached > 0 &&
+    avgUncached >= USAGE_OBSERVABILITY_MIN_UNCACHED_SPIKE_TOKENS &&
     avgUncached >= prevAvgUncached * USAGE_OBSERVABILITY_UNCACHED_SPIKE_RATIO
   ) {
     flags.push('uncached_input_spike');
@@ -351,9 +367,21 @@ export async function queryUsageObservability(
     }
   };
 
-  const todayStartMs = startOfLocalDayMs(nowMs, tz);
-  const currentWindowSinceMs = todayStartMs - 6 * DAY_MS;
-  const previousWindowSinceMs = currentWindowSinceMs - 7 * DAY_MS;
+  const today = getLocalDateParts(nowMs, tz);
+  const currentWindowSinceMs = localCalendarOffsetStartMs(
+    today.year,
+    today.month,
+    today.day,
+    -6,
+    tz,
+  );
+  const previousWindowSinceMs = localCalendarOffsetStartMs(
+    today.year,
+    today.month,
+    today.day,
+    -13,
+    tz,
+  );
   const queryCh = (sinceMs: number, untilMs: number, exclusiveUntil: boolean) =>
     store.queryObservabilityChannels
       ? Promise.resolve(

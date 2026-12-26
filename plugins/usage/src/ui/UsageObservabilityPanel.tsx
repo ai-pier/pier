@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type { UsageClient } from '../client.ts';
 import type {
@@ -22,6 +22,7 @@ export interface UseObservabilityDataParams {
   model: string;
   includeSubagents: boolean;
   refreshSignal: number;
+  reloadSignal: number;
 }
 
 export function useObservabilityData({
@@ -34,13 +35,19 @@ export function useObservabilityData({
   model,
   includeSubagents,
   refreshSignal,
+  reloadSignal,
 }: UseObservabilityDataParams) {
-  const [data, setData] = useState<UsageObservabilityResponse | null>(null);
+  const queryKey = JSON.stringify([weeks, tz, device, runtime, channel, model, includeSubagents]);
+  const [cached, setCached] = useState<{ key: string; data: UsageObservabilityResponse | null }>({
+    key: '',
+    data: null,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const lastConsumedRefreshRef = useRef(refreshSignal);
 
   const load = useCallback(
-    async (signal?: AbortSignal, forceRefresh = false) => {
+    async (signal: AbortSignal, forceRefresh: boolean) => {
       setLoading(true);
       setError('');
       try {
@@ -57,24 +64,28 @@ export function useObservabilityData({
           },
           { signal },
         );
-        if (signal?.aborted) return;
-        setData(res);
+        if (signal.aborted) return;
+        setCached({ key: queryKey, data: res });
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal.aborted) return;
+        setCached((cur) => (cur.key === queryKey ? { key: queryKey, data: null } : cur));
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     },
-    [api, weeks, tz, device, runtime, channel, model, includeSubagents],
+    [api, queryKey, weeks, tz, device, runtime, channel, model, includeSubagents],
   );
 
   useEffect(() => {
+    const forceRefresh = refreshSignal !== lastConsumedRefreshRef.current;
+    lastConsumedRefreshRef.current = refreshSignal;
     const controller = new AbortController();
-    void load(controller.signal, refreshSignal > 0);
+    void load(controller.signal, forceRefresh);
     return () => controller.abort();
-  }, [load, refreshSignal]);
+  }, [load, refreshSignal, reloadSignal]);
 
+  const data = cached.key === queryKey ? cached.data : null;
   return { data, loading, error };
 }
 
@@ -193,11 +204,22 @@ export function UsageObservabilityPanel({
     [data?.channelBreakdown],
   );
 
+  const effectivePinnedModel = useMemo(() => {
+    if (!pinnedModel) return '';
+    return (data?.channelBreakdown ?? []).some((r) => r.model === pinnedModel) ? pinnedModel : '';
+  }, [pinnedModel, data?.channelBreakdown]);
+
+  useEffect(() => {
+    if (pinnedModel && data && !data.channelBreakdown.some((r) => r.model === pinnedModel)) {
+      setPinnedModel('');
+    }
+  }, [pinnedModel, data]);
+
   const visibleRows: UsageObservabilityChannelRow[] = useMemo(() => {
     const all = data?.channelBreakdown ?? [];
     const q = modelSearch.trim().toLowerCase();
     return all.filter((r) => {
-      if (pinnedModel && r.model !== pinnedModel) return false;
+      if (effectivePinnedModel && r.model !== effectivePinnedModel) return false;
       if (!q) return true;
       return (
         r.model.toLowerCase().includes(q) ||
@@ -205,7 +227,7 @@ export function UsageObservabilityPanel({
         r.runtime.toLowerCase().includes(q)
       );
     });
-  }, [data?.channelBreakdown, modelSearch, pinnedModel]);
+  }, [data?.channelBreakdown, modelSearch, effectivePinnedModel]);
 
   const comp = data?.comparison;
   const basisNote = comp?.currentWeekLowSample
@@ -219,7 +241,7 @@ export function UsageObservabilityPanel({
       : '';
 
   if (mode === 'summary') {
-    if (!data && !loading) return null;
+    if (!data && !loading && !error) return null;
     return (
       <section
         className="pier-usage-card pu-obs-summary-card"
@@ -256,70 +278,80 @@ export function UsageObservabilityPanel({
           </div>
         </div>
 
-        <div className="pu-obs-summary-grid" data-testid="obs-summary-grid">
-          <div className="pu-obs-summary-item" data-testid="obs-summary-cache-hit">
-            <div className="pier-usage-kpi-label">
-              <span>{isEn ? 'Cache Hit Rate' : '本周缓存命中率'}</span>
-              {comp?.cacheHitRateDeltaPp !== null && comp?.cacheHitRateDeltaPp !== undefined && (
-                <span
-                  className={`pier-usage-pill${hitDeltaTone(comp.cacheHitRateDeltaPp) ? ` is-${hitDeltaTone(comp.cacheHitRateDeltaPp)}` : ''}`}
-                >
-                  {formatDeltaPp(comp.cacheHitRateDeltaPp)}
-                </span>
-              )}
-            </div>
-            <div className="pu-obs-summary-val">
-              {loading && !comp ? '…' : formatRate(comp?.comparedCacheHitRate ?? null)}
-            </div>
+        {error && !data ? (
+          <div
+            className="pier-usage-error pu-obs-error"
+            role="alert"
+            data-testid="obs-summary-error"
+          >
+            {error}
           </div>
-
-          <div className="pu-obs-summary-item" data-testid="obs-summary-uncached-input">
-            <div className="pier-usage-kpi-label">
-              <span>{isEn ? 'Avg Uncached / Call' : '单次平均非缓存输入'}</span>
-              {comp?.avgUncachedInputRatio !== null &&
-                comp?.avgUncachedInputRatio !== undefined && (
+        ) : (
+          <div className="pu-obs-summary-grid" data-testid="obs-summary-grid">
+            <div className="pu-obs-summary-item" data-testid="obs-summary-cache-hit">
+              <div className="pier-usage-kpi-label">
+                <span>{isEn ? 'Cache Hit Rate' : '本周缓存命中率'}</span>
+                {comp?.cacheHitRateDeltaPp !== null && comp?.cacheHitRateDeltaPp !== undefined && (
                   <span
-                    className={`pier-usage-pill${ratioTone(comp.avgUncachedInputRatio) ? ` is-${ratioTone(comp.avgUncachedInputRatio)}` : ''}`}
+                    className={`pier-usage-pill${hitDeltaTone(comp.cacheHitRateDeltaPp) ? ` is-${hitDeltaTone(comp.cacheHitRateDeltaPp)}` : ''}`}
                   >
-                    {formatRatio(comp.avgUncachedInputRatio)}
+                    {formatDeltaPp(comp.cacheHitRateDeltaPp)}
                   </span>
                 )}
+              </div>
+              <div className="pu-obs-summary-val">
+                {loading && !comp ? '…' : formatRate(comp?.comparedCacheHitRate ?? null)}
+              </div>
             </div>
-            <div className="pu-obs-summary-val">
-              {loading && !comp ? '…' : formatTokens(comp?.comparedAvgUncachedInputPerCall ?? 0)}
-            </div>
-          </div>
 
-          <div className="pu-obs-summary-item" data-testid="obs-summary-total-input">
-            <div className="pier-usage-kpi-label">
-              <span>{isEn ? 'Avg Input / Call' : '单次平均总输入'}</span>
-              {comp?.avgInputRatio !== null && comp?.avgInputRatio !== undefined && (
-                <span
-                  className={`pier-usage-pill${ratioTone(comp.avgInputRatio) ? ` is-${ratioTone(comp.avgInputRatio)}` : ''}`}
-                >
-                  {formatRatio(comp.avgInputRatio)}
-                </span>
-              )}
+            <div className="pu-obs-summary-item" data-testid="obs-summary-uncached-input">
+              <div className="pier-usage-kpi-label">
+                <span>{isEn ? 'Avg Uncached / Call' : '单次平均非缓存输入'}</span>
+                {comp?.avgUncachedInputRatio !== null &&
+                  comp?.avgUncachedInputRatio !== undefined && (
+                    <span
+                      className={`pier-usage-pill${ratioTone(comp.avgUncachedInputRatio) ? ` is-${ratioTone(comp.avgUncachedInputRatio)}` : ''}`}
+                    >
+                      {formatRatio(comp.avgUncachedInputRatio)}
+                    </span>
+                  )}
+              </div>
+              <div className="pu-obs-summary-val">
+                {loading && !comp ? '…' : formatTokens(comp?.comparedAvgUncachedInputPerCall ?? 0)}
+              </div>
             </div>
-            <div className="pu-obs-summary-val">
-              {loading && !comp ? '…' : formatTokens(comp?.comparedAvgInputPerCall ?? 0)}
-            </div>
-          </div>
 
-          <div className="pu-obs-summary-item" data-testid="obs-summary-cache-saved">
-            <div className="pier-usage-kpi-label">
-              <span>{isEn ? 'Cache Saved (Wk)' : '本周缓存节省 Token'}</span>
-              {comp && (
-                <span className="pier-usage-pill">
-                  {formatExactNumber(comp.currentWeekCalls)} {isEn ? 'calls' : '次'}
-                </span>
-              )}
+            <div className="pu-obs-summary-item" data-testid="obs-summary-total-input">
+              <div className="pier-usage-kpi-label">
+                <span>{isEn ? 'Avg Input / Call' : '单次平均总输入'}</span>
+                {comp?.avgInputRatio !== null && comp?.avgInputRatio !== undefined && (
+                  <span
+                    className={`pier-usage-pill${ratioTone(comp.avgInputRatio) ? ` is-${ratioTone(comp.avgInputRatio)}` : ''}`}
+                  >
+                    {formatRatio(comp.avgInputRatio)}
+                  </span>
+                )}
+              </div>
+              <div className="pu-obs-summary-val">
+                {loading && !comp ? '…' : formatTokens(comp?.comparedAvgInputPerCall ?? 0)}
+              </div>
             </div>
-            <div className="pu-obs-summary-val">
-              {loading && !comp ? '…' : formatTokens(comp?.cacheSavedTokens ?? 0)}
+
+            <div className="pu-obs-summary-item" data-testid="obs-summary-cache-saved">
+              <div className="pier-usage-kpi-label">
+                <span>{isEn ? 'Cache Saved (Wk)' : '本周缓存节省 Token'}</span>
+                {comp && (
+                  <span className="pier-usage-pill">
+                    {formatExactNumber(comp.currentWeekCalls)} {isEn ? 'calls' : '次'}
+                  </span>
+                )}
+              </div>
+              <div className="pu-obs-summary-val">
+                {loading && !comp ? '…' : formatTokens(comp?.cacheSavedTokens ?? 0)}
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </section>
     );
   }
@@ -327,7 +359,7 @@ export function UsageObservabilityPanel({
   return (
     <div className="pu-obs-root" data-testid="usage-observability-panel">
       {error && (
-        <div className="pier-usage-error" role="alert">
+        <div className="pier-usage-error pu-obs-error" role="alert" data-testid="obs-full-error">
           {error}
         </div>
       )}
@@ -439,7 +471,7 @@ export function UsageObservabilityPanel({
         loading={loading}
         hasData={Boolean(data)}
         locale={locale}
-        pinnedModel={pinnedModel}
+        pinnedModel={effectivePinnedModel}
         modelSearch={modelSearch}
         onModelSearchChange={setModelSearch}
         onToggleModelPin={(m) => setPinnedModel((cur) => (cur === m ? '' : m))}

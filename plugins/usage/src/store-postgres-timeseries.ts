@@ -91,9 +91,9 @@ export async function queryPgTimeseries(
   const bucketMap = new Map<string, BucketAccum>();
   const seriesTotals = new Map<string, number>();
 
-  const addRow = (row: SeriesAggRow) => {
+  const addRow = (row: SeriesAggRow, dayTz: string) => {
     const bms = parseIntNum(row.bms);
-    const key = granularity === 'hour' ? formatLocalHour(bms, tz) : formatLocalDay(bms, tz);
+    const key = granularity === 'hour' ? formatLocalHour(bms, tz) : formatLocalDay(bms, dayTz);
     let acc = bucketMap.get(key);
     if (!acc) {
       acc = {
@@ -162,14 +162,15 @@ export async function queryPgTimeseries(
        ORDER BY bucket_ms ASC`,
       where.params,
     );
-    for (const row of res.rows) addRow(row);
+    // Day rollups store UTC calendar-day midnights; never apply a negative local offset to them.
+    const dayTz = rollupGranularity === 'day' ? 'UTC' : tz;
+    for (const row of res.rows) addRow(row, dayTz);
   } else {
     const where = buildPgCallsWhere(query, sinceMs, untilMs, opts.visibleSessionIds);
     if (!where.empty) {
-      const bucketExpr =
-        granularity === 'hour'
-          ? `((ts_ms / ${HOUR_MS}) * ${HOUR_MS})`
-          : `((ts_ms / ${DAY_MS}) * ${DAY_MS})`;
+      // Preserve sub-day fidelity for non-UTC local-day grouping (including half/quarter-hour offsets).
+      const bucketMsUnit = granularity === 'hour' ? HOUR_MS : tz !== 'UTC' ? 900_000 : DAY_MS;
+      const bucketExpr = `((ts_ms / ${bucketMsUnit}) * ${bucketMsUnit})`;
       const selectSplit = splitCol ? `${splitCol} AS skey,` : '';
       const groupBySql = splitCol
         ? `GROUP BY ${bucketExpr}, ${splitCol}`
@@ -195,7 +196,7 @@ export async function queryPgTimeseries(
          ORDER BY bms ASC`,
         where.params,
       );
-      for (const row of res.rows) addRow(row);
+      for (const row of res.rows) addRow(row, tz);
     }
   }
 

@@ -134,17 +134,30 @@ const observabilityResponse = {
 };
 
 window.__requests = [];
+window.__failObsRuntime = '';
 const client = {
   requestJson: async (path) => {
     window.__requests.push(path);
     if (path.indexOf('/observability') >= 0) {
+      const rtMatch = /runtime=([^&]+)/.exec(path);
+      const rt = rtMatch ? decodeURIComponent(rtMatch[1]) : '';
+      if (window.__failObsRuntime && rt === window.__failObsRuntime) {
+        throw new Error('HTTP 500 Observability Backend Unavailable');
+      }
       const weeksMatch = /weeks=(\d+)/.exec(path);
       const weeks = weeksMatch ? Number(weeksMatch[1]) : 8;
+      const filteredRows = rt
+        ? observabilityResponse.channelBreakdown.filter((r) => r.runtime === rt)
+        : observabilityResponse.channelBreakdown;
       return {
         ...observabilityResponse,
         window: { ...observabilityResponse.window, weeks },
         weeks: observabilityResponse.weeks.slice(-weeks),
+        channelBreakdown: filteredRows,
       };
+    }
+    if (path.indexOf('/rescan') >= 0) {
+      return { scannedFiles: 42, updatedFiles: 1, callsUpserted: 2, durationMs: 120, lastScanAt: iso(0) };
     }
     if (path.indexOf('/quota') >= 0) return quotaResponse;
     if (path.indexOf('/timeseries') >= 0) return timeseriesResponse;
@@ -310,13 +323,105 @@ test(
                 p.includes('/observability?weeks=4'),
               ),
             );
-            // Change shared runtime filter -> propagates into observability query
+            // [P1-2] Click Refresh -> sends refresh=1 ONCE; subsequent filter change & rescan do NOT send refresh=1
+            await page.getByTestId('usage-refresh-btn').click();
+            await page.waitForFunction(() =>
+              (window as unknown as { __requests: string[] }).__requests.some(
+                (p) => p.includes('/observability?') && p.includes('refresh=1'),
+              ),
+            );
+            const refreshCountAfterBtn = await page.evaluate(
+              () =>
+                (window as unknown as { __requests: string[] }).__requests.filter(
+                  (p) => p.includes('/observability') && p.includes('refresh=1'),
+                ).length,
+            );
+            assert.equal(refreshCountAfterBtn, 1, 'refresh button triggers refresh=1 once');
+
+            // [P2-3] Pin gpt-5-codex, then switch runtime to claude -> pinnedModel auto-clears instead of empty table
+            await page
+              .getByTestId('obs-channel-table')
+              .getByRole('button', { name: 'gpt-5-codex' })
+              .first()
+              .click();
+            assert.equal(await page.getByTestId('obs-channel-row').count(), 1);
             await pickPierSelectOption(page, page.getByTestId('usage-filter-runtime'), 'claude');
             await page.waitForFunction(() =>
               (window as unknown as { __requests: string[] }).__requests.some(
                 (p) => p.includes('/observability?') && p.includes('runtime=claude'),
               ),
             );
+            assert.equal(
+              await page.getByTestId('obs-clear-model-pin').count(),
+              0,
+              'stale pinnedModel must auto-clear when absent from filtered results',
+            );
+            assert.equal(await page.getByTestId('obs-channel-row').count(), 2);
+
+            // Subsequent runtime filter request MUST NOT carry refresh=1
+            const claudeObsReq = await page.evaluate(() =>
+              (window as unknown as { __requests: string[] }).__requests
+                .filter((p) => p.includes('/observability?') && p.includes('runtime=claude'))
+                .at(-1),
+            );
+            assert.ok(
+              claudeObsReq && !claudeObsReq.includes('refresh=1'),
+              'filter change must not carry refresh=1',
+            );
+
+            // Rescan reloads observability WITHOUT refresh=1
+            await page.getByTestId('usage-more-menu-btn').click();
+            await page.getByTestId('usage-rescan-btn').click();
+            await page.waitForFunction(() =>
+              (window as unknown as { __requests: string[] }).__requests.some((p) =>
+                p.includes('/rescan'),
+              ),
+            );
+            await page.waitForTimeout(150);
+            const refreshCountAfterRescan = await page.evaluate(
+              () =>
+                (window as unknown as { __requests: string[] }).__requests.filter(
+                  (p) => p.includes('/observability') && p.includes('refresh=1'),
+                ).length,
+            );
+            assert.equal(refreshCountAfterRescan, 1, 'rescan reload must not re-send refresh=1');
+
+            // [P1-3] Filter failure (HTTP 500) must clear stale numbers & surface error in both full and summary views
+            await page.evaluate(() => {
+              (window as unknown as { __failObsRuntime: string }).__failObsRuntime = 'codex';
+            });
+            await pickPierSelectOption(page, page.getByTestId('usage-filter-runtime'), 'codex');
+            await page.getByTestId('obs-full-error').waitFor();
+            assert.match(
+              await page.getByTestId('obs-full-error').innerText(),
+              /500 Observability Backend Unavailable/,
+            );
+            assert.doesNotMatch(
+              await page.getByTestId('obs-kpi-cache-hit').innerText(),
+              /90\.1%/,
+              'full view must not show stale KPI from previous filter on error',
+            );
+            assert.equal(
+              await page.getByTestId('obs-channel-row').count(),
+              0,
+              'full view must not show stale rows from previous filter on error',
+            );
+
+            // Switch to Overview -> summary card surfaces error and hides stale KPI numbers
+            await page.getByTestId('usage-tab-overview').click();
+            await page.getByTestId('obs-summary-error').waitFor();
+            assert.equal(
+              await page.getByTestId('obs-summary-grid').count(),
+              0,
+              'summary card must not show stale KPI grid on error',
+            );
+
+            // Reset filter back to All Runtimes so clean recovery works
+            await page.evaluate(() => {
+              (window as unknown as { __failObsRuntime: string }).__failObsRuntime = '';
+            });
+            await pickPierSelectOption(page, page.getByTestId('usage-filter-runtime'), '');
+            await page.getByTestId('obs-summary-grid').waitFor();
           } else {
             await page.getByTestId('obs-channel-mobile-cards').waitFor({ state: 'visible' });
             assert.equal(await page.getByTestId('obs-mobile-card').count(), 3);

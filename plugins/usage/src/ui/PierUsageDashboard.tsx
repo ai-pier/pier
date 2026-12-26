@@ -103,6 +103,7 @@ export function PierUsageDashboard({
   const [viewTab, setViewTab] = useState<'overview' | 'observability'>('overview');
   const [obsWeeks, setObsWeeks] = useState<UsageObservabilityWeeks>(8);
   const [obsRefreshSignal, setObsRefreshSignal] = useState(0);
+  const [obsReloadSignal, setObsReloadSignal] = useState(0);
   const [groupBy, setGroupBy] = useState<UsageGroupBy>(defaultGroupBy);
   const [splitBy, setSplitBy] = useState<UsageSplitBy>(defaultSplitBy);
   const [device, setDevice] = useState(defaultDevice);
@@ -188,6 +189,7 @@ export function PierUsageDashboard({
     model,
     includeSubagents,
     refreshSignal: obsRefreshSignal,
+    reloadSignal: obsReloadSignal,
   });
   const obsWatchCount = (obs.data?.channelBreakdown ?? []).filter(
     (r) => r.status === 'watch',
@@ -198,7 +200,7 @@ export function PierUsageDashboard({
     setError('');
     try {
       await api.rescan({ full: false, ...(device && { deviceId: device }) });
-      setObsRefreshSignal((n) => n + 1);
+      setObsReloadSignal((n) => n + 1);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -527,6 +529,7 @@ export function PierUsageDashboard({
               mode="summary"
               data={obs.data}
               loading={obs.loading}
+              error={obs.error}
               locale={locale}
               onOpenFullView={() => setViewTab('observability')}
             />
