@@ -44,7 +44,7 @@ function buildPagedHistory(totalTurns: number) {
           id: 'm-old-assistant',
           turnId,
           role: 'assistant',
-          text: '亲爱的朋友，这封信写给2026年年末的你，愿新的一年万事顺遂。',
+          text: '亲爱的朋友，这封岁末回信写给未来的你，愿新的一年万事顺遂。',
           at: asstAt,
         },
       );
@@ -195,13 +195,10 @@ async function setupFixture(t: TestContext) {
   const beta = catalog.find((s) => s.nativeId === betaMeta.nativeId)!;
   assert.ok(alpha && beta);
 
-  // Wait until background backfill finishes indexing both sessions
+  // Wait until background backfill finishes indexing both sessions (empty query checks status without deferring backfill)
   for (let i = 0; i < 60; i += 1) {
-    const probe = await client.find('2026年', { scope: 'content' });
-    if (
-      (probe.contentMatches?.length ?? 0) > 0 &&
-      (probe.contentIndex?.indexedSessions ?? 0) >= 2
-    ) {
+    const probe = await client.find('', { scope: 'content' });
+    if ((probe.contentIndex?.indexedSessions ?? 0) >= 2 && !probe.contentIndex?.indexing) {
       break;
     }
     await new Promise((r) => setTimeout(r, 40));
@@ -255,9 +252,21 @@ test(
         window.localStorage.setItem('ai-pier.locale', 'zh');
       }, theme);
 
+      const searchRequests: string[] = [];
+      page.on('request', (req) => {
+        if (req.url().includes('/api/sessions/search')) {
+          searchRequests.push(new URL(req.url()).searchParams.get('query') ?? '');
+        }
+      });
+
       await page.goto(`${fx.baseUrl}/#token=${encodeURIComponent(fx.token)}`);
       const searchInput = page.locator('.pier-session-sidebar input[type="search"]');
       await searchInput.waitFor({ state: 'visible' });
+
+      // Single ASCII char must NOT trigger a remote content search request
+      await searchInput.fill('a');
+      await page.waitForTimeout(340);
+      assert.equal(searchRequests.length, 0, 'single ASCII char should not fire content search');
 
       // Search phrase absent from session titles -> content match appears, no empty-state error
       await searchInput.fill('2026年');
@@ -271,6 +280,21 @@ test(
       assert.equal(markText, '2026年');
       assert.equal(await page.locator('.pier-session-sidebar .empty-state').count(), 0);
       await assertNoSidebarOverflow(page, `desktop-${theme}`);
+
+      // Backspace/re-type to cached query should resolve from LRU cache without duplicate network call
+      const requestsAfterFirstHit = searchRequests.length;
+      await searchInput.fill('2026年快');
+      await page.waitForTimeout(340);
+      const requestsAfterRefine = searchRequests.length;
+      assert.ok(requestsAfterRefine > requestsAfterFirstHit);
+      await searchInput.fill('2026年');
+      await userMatch.waitFor({ state: 'visible' });
+      await page.waitForTimeout(340);
+      assert.equal(
+        searchRequests.length,
+        requestsAfterRefine,
+        'cached query should return instantly without duplicate network request',
+      );
 
       // Click historical match older than recentTurns -> auto-loads history & highlights message
       await userMatch.click();

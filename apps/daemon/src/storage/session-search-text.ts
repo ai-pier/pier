@@ -9,7 +9,7 @@ export const SESSION_SEARCH_MAX_MESSAGE_CHARS = 16_000;
 export const SESSION_SEARCH_MAX_MESSAGES_PER_SESSION = 2_000;
 export const SESSION_SEARCH_MAX_TERMS = 16;
 export const SESSION_SEARCH_SNIPPET_CHARS = 160;
-export const SESSION_SEARCH_SNIPPET_LEAD_CHARS = 44;
+export const SESSION_SEARCH_SNIPPET_LEAD_CHARS = 60;
 
 export interface SearchableMessageRow {
   messageId: string;
@@ -151,6 +151,27 @@ function mergeRanges(ranges: readonly SessionContentMatchRange[]): SessionConten
   return merged;
 }
 
+/** Collapse whitespace inside a short slice without any regex backtracking. */
+function collapseSliceWhitespace(slice: string): string {
+  let out = '';
+  let prevSpace = true;
+  for (let i = 0; i < slice.length; i += 1) {
+    const code = slice.charCodeAt(i);
+    const isSpace =
+      code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+    if (isSpace) {
+      if (!prevSpace) {
+        out += ' ';
+        prevSpace = true;
+      }
+    } else {
+      out += slice[i]!;
+      prevSpace = false;
+    }
+  }
+  return prevSpace && out.endsWith(' ') ? out.slice(0, -1) : out;
+}
+
 function buildCaseFoldIndex(text: string): { lower: string; toOrig: number[] | null } {
   const lower = text.toLowerCase();
   if (lower.length === text.length) {
@@ -172,19 +193,36 @@ function buildCaseFoldIndex(text: string): { lower: string; toOrig: number[] | n
   return { lower: lowerOut, toOrig };
 }
 
-function findMatchRangesInText(text: string, terms: readonly string[]): SessionContentMatchRange[] {
-  if (!text || !terms.length) return [];
-  const { lower, toOrig } = buildCaseFoldIndex(text);
+function findFirstMatchOffset(content: string, needles: readonly string[]): number {
+  const { lower, toOrig } = buildCaseFoldIndex(content);
+  let earliest = -1;
+  for (const needle of needles) {
+    if (!needle) continue;
+    const idx = lower.indexOf(needle);
+    if (idx < 0) continue;
+    const orig = toOrig ? (toOrig[idx] ?? 0) : idx;
+    if (earliest < 0 || orig < earliest) earliest = orig;
+  }
+  return earliest;
+}
+
+function findMatchRangesInSnippet(
+  snippet: string,
+  needles: readonly string[],
+): SessionContentMatchRange[] {
+  if (!snippet || !needles.length) return [];
+  const { lower, toOrig } = buildCaseFoldIndex(snippet);
   const ranges: SessionContentMatchRange[] = [];
-  for (const rawTerm of terms) {
-    const needle = rawTerm.normalize('NFKC').toLowerCase();
+  for (const needle of needles) {
     if (!needle) continue;
     let from = 0;
     while (from <= lower.length - needle.length) {
       const idx = lower.indexOf(needle, from);
       if (idx < 0) break;
       const origStart = toOrig ? (toOrig[idx] ?? 0) : idx;
-      const origEnd = toOrig ? (toOrig[idx + needle.length] ?? text.length) : idx + needle.length;
+      const origEnd = toOrig
+        ? (toOrig[idx + needle.length] ?? snippet.length)
+        : idx + needle.length;
       if (origEnd > origStart) {
         ranges.push({ start: origStart, end: origEnd });
       }
@@ -195,54 +233,56 @@ function findMatchRangesInText(text: string, terms: readonly string[]): SessionC
 }
 
 /**
- * Produce a concise single-line context snippet with exact UTF-16 highlight ranges
- * so UI components can slice and render `<mark>` safely without HTML injection.
+ * Produce a concise single-line context snippet (`<= 160` chars) with exact UTF-16
+ * highlight ranges using pure `indexOf` on a bounded `±60` window (zero regex over 16KB).
  */
 export function buildSnippetAndRanges(
   content: string,
   terms: readonly string[],
   maxChars = SESSION_SEARCH_SNIPPET_CHARS,
 ): { snippet: string; matchRanges: SessionContentMatchRange[] } {
-  const compact = content.replace(/\s+/g, ' ').trim();
-  if (!compact) return { snippet: '', matchRanges: [] };
-  const allRanges = findMatchRangesInText(compact, terms);
-  if (!allRanges.length) {
-    const clipped = safeClipUtf16(compact, maxChars);
+  const budget = Math.min(SESSION_SEARCH_SNIPPET_CHARS, Math.max(16, Math.trunc(maxChars)));
+  if (!content) return { snippet: '', matchRanges: [] };
+  const needles = terms
+    .map((term) => term.normalize('NFKC').toLowerCase())
+    .filter((needle) => needle.length > 0);
+  const firstOffset = findFirstMatchOffset(content, needles);
+  if (firstOffset < 0) {
+    const rawSlice = safeClipUtf16(content, budget + 32);
+    const compact = collapseSliceWhitespace(rawSlice);
+    const clipped = safeClipUtf16(compact, budget);
     return {
-      snippet: clipped.length < compact.length ? clipped + '…' : clipped,
+      snippet:
+        clipped.length < compact.length || rawSlice.length < content.length
+          ? clipped + '…'
+          : clipped,
       matchRanges: [],
     };
   }
-  const first = allRanges[0]!;
-  let winStart = Math.max(0, first.start - SESSION_SEARCH_SNIPPET_LEAD_CHARS);
-  let winEnd = Math.min(compact.length, winStart + maxChars);
-  if (winEnd - winStart < maxChars && winStart > 0) {
-    winStart = Math.max(0, winEnd - maxChars);
+
+  let winStart = Math.max(0, firstOffset - SESSION_SEARCH_SNIPPET_LEAD_CHARS);
+  let winEnd = Math.min(content.length, winStart + budget);
+  if (winEnd - winStart < budget && winStart > 0) {
+    winStart = Math.max(0, winEnd - budget);
   }
-  if (winStart > 0 && isLowSurrogate(compact.charCodeAt(winStart))) {
+  if (winStart > 0 && isLowSurrogate(content.charCodeAt(winStart))) {
     winStart += 1;
   }
   if (
     winEnd > winStart &&
-    winEnd < compact.length &&
-    isHighSurrogate(compact.charCodeAt(winEnd - 1))
+    winEnd < content.length &&
+    isHighSurrogate(content.charCodeAt(winEnd - 1))
   ) {
     winEnd -= 1;
   }
+
   const hasPrefix = winStart > 0;
-  const hasSuffix = winEnd < compact.length;
-  const body = compact.slice(winStart, winEnd);
+  const hasSuffix = winEnd < content.length;
+  const bodyBudget = Math.max(1, budget - (hasPrefix ? 1 : 0) - (hasSuffix ? 1 : 0));
+  const body = safeClipUtf16(collapseSliceWhitespace(content.slice(winStart, winEnd)), bodyBudget);
   const snippet = (hasPrefix ? '…' : '') + body + (hasSuffix ? '…' : '');
-  const prefixLen = hasPrefix ? 1 : 0;
-  const rawSnippetRanges: SessionContentMatchRange[] = [];
-  for (const range of allRanges) {
-    if (range.end <= winStart || range.start >= winEnd) continue;
-    const start = Math.max(winStart, range.start) - winStart + prefixLen;
-    const end = Math.min(winEnd, range.end) - winStart + prefixLen;
-    if (end > start) rawSnippetRanges.push({ start, end });
-  }
   return {
     snippet,
-    matchRanges: mergeRanges(rawSnippetRanges),
+    matchRanges: findMatchRangesInSnippet(snippet, needles),
   };
 }

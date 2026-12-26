@@ -26,6 +26,11 @@ import {
 import { SqliteSessionSearchIndex } from '../apps/daemon/src/storage/session-search-index.ts';
 import { createSessionSearchCoordinator } from '../apps/daemon/src/storage/session-search-backfill.ts';
 import { asEventStorage } from '../apps/daemon/src/storage/sqlite.ts';
+import {
+  createContentSearchLruCache,
+  meetsContentSearchThreshold,
+} from '../packages/react/src/sidebar/content-search-cache.ts';
+import { filterSidebarSearchCommands } from '../packages/react/src/sidebar/search-index.ts';
 
 function makeDetail(id: string, messages: Message[], updatedAt = '2026-12-26T10:00:00Z'): Detail {
   return {
@@ -455,4 +460,109 @@ test('Postgres Hub storage (PGlite) aligns SessionSearchStorage with parameteriz
   });
   assert.equal(afterDel.hits.length, 1);
   assert.equal(afterDel.hits[0]!.sessionId, 'pg-s2');
+});
+
+test('Scale benchmark: 1,000 sessions x 20 messages (20,000 rows) searches finish in milliseconds with strict dedupe', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-search-scale-'));
+  const index = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await index.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sessionCount = 1_000;
+  const messagesPerSession = 20;
+  const visible = new Set<string>();
+  const baseMs = Date.parse('2026-12-01T00:00:00Z');
+
+  for (let s = 0; s < sessionCount; s += 1) {
+    const sid = `scale-session-${String(s).padStart(4, '0')}`;
+    visible.add(sid);
+    const updatedAt = new Date(baseMs + s * 60_000).toISOString();
+    const rows = Array.from({ length: messagesPerSession }, (_, m) => {
+      const createdAt = new Date(baseMs + s * 60_000 + m * 1_000).toISOString();
+      let content = `常规技术讨论会话 ${s} 第 ${m} 条记录，覆盖构建部署与架构评审日志。`;
+      // Plant 40 sessions containing "2026年" (including multiple hits inside the same session)
+      if (s >= 950 && s < 990 && (m === 5 || m === 15)) {
+        content = `记录 ${s}-${m}：2026年项目复盘总结与下一年度规划。`;
+      }
+      // Plant 15 sessions matching multi-word "2026年 一封信" and short word "信"
+      if (s >= 985 && (m === 3 || m === 18)) {
+        content = `记录 ${s}-${m}：2026年快结束了，希望给我一封信，纪念这一年的成长。`;
+      }
+      return {
+        messageId: `m-${m}`,
+        role: (m % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+        createdAt,
+        content,
+      };
+    });
+    await index.upsertSession(sid, updatedAt, rows);
+  }
+
+  assert.equal(await index.countIndexedSessions(visible), sessionCount);
+
+  const measure = async (label: string, query: string, limit = 20) => {
+    const t0 = performance.now();
+    const res = await index.search({ query, visibleSessionIds: visible, limit });
+    const elapsedMs = performance.now() - t0;
+    t.diagnostic(`${label} (${query}): ${elapsedMs.toFixed(2)}ms, hits=${res.hits.length}`);
+    assert.ok(elapsedMs < 100, `${label} took ${elapsedMs.toFixed(2)}ms (budget < 100ms)`);
+    assert.ok(res.hits.length > 0 && res.hits.length <= limit);
+    // Strict 1-hit-per-session deduplication
+    assert.equal(
+      new Set(res.hits.map((h) => h.sessionId)).size,
+      res.hits.length,
+      `${label} must deduplicate hits per session`,
+    );
+    return res;
+  };
+
+  const trigramRes = await measure('trigram-1000-sessions', '2026年', 20);
+  assert.equal(trigramRes.hits.length, 20);
+
+  const multiRes = await measure('multi-word-AND', '2026年 一封信', 20);
+  assert.equal(multiRes.hits.length, 15);
+
+  const shortNumRes = await measure('short-word-digits', '26', 20);
+  assert.equal(shortNumRes.hits.length, 20);
+
+  const shortZhRes = await measure('short-word-cjk', '信', 20);
+  assert.equal(shortZhRes.hits.length, 15);
+});
+
+test('Frontend content search threshold, LRU cache, and WeakMap command filtering enforce bounds', () => {
+  // Threshold: single ASCII char suppressed; >=2 ASCII or >=1 CJK allowed
+  assert.equal(meetsContentSearchThreshold(''), false);
+  assert.equal(meetsContentSearchThreshold('   '), false);
+  assert.equal(meetsContentSearchThreshold('a'), false);
+  assert.equal(meetsContentSearchThreshold(' 2 '), false);
+  assert.equal(meetsContentSearchThreshold('ab'), true);
+  assert.equal(meetsContentSearchThreshold('26'), true);
+  assert.equal(meetsContentSearchThreshold('信'), true);
+  assert.equal(meetsContentSearchThreshold('2026年'), true);
+
+  // LRU cache eviction + TTL expiration
+  let clock = 1_000;
+  const cache = createContentSearchLruCache<string>(2, 500, () => clock);
+  cache.set('k1', 'v1');
+  cache.set('k2', 'v2');
+  assert.equal(cache.get('k1'), 'v1'); // refreshes k1, making k2 oldest
+  cache.set('k3', 'v3');
+  assert.equal(cache.get('k2'), undefined);
+  assert.equal(cache.get('k1'), 'v1');
+  assert.equal(cache.get('k3'), 'v3');
+  clock += 600;
+  assert.equal(cache.get('k1'), undefined);
+
+  // Sidebar command filtering caps DOM output cleanly
+  const manyCommands = Array.from({ length: 120 }, (_, i) => ({
+    key: `host:cmd-${i}`,
+    id: `cmd-${i}`,
+    pluginId: 'host',
+    title: `Open Workspace Item ${i}`,
+    run() {},
+  }));
+  const matched = filterSidebarSearchCommands(manyCommands, 'workspace');
+  assert.equal(matched.length, 20);
 });

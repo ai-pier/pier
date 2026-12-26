@@ -24,11 +24,7 @@ import { SidebarTree, type SidebarTreeContext } from './SidebarTree.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { useSidebarData } from './useSidebarData.ts';
 import { useSidebarModel } from './useSidebarModel.ts';
-import {
-  readStandaloneCollapsed,
-  useSidebarContentSearch,
-  writeStandaloneCollapsed,
-} from './useSidebarContentSearch.ts';
+import { readStandaloneCollapsed, writeStandaloneCollapsed } from './useSidebarContentSearch.ts';
 import { useSidebarResize } from './useSidebarResize.ts';
 import { usePinnedSessions } from './usePinnedSessions.ts';
 import { useRowMenu } from './RowMenu.tsx';
@@ -110,12 +106,19 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     dismissedCount,
     dismissibleInAttention,
   } = model;
-  const contentSearch = useSidebarContentSearch({
-    client: props.client,
-    query: deferredSearch,
-    agent: activeAgent,
-    device: activeDevice,
-  });
+  const [suppressEmptyForContent, setSuppressEmptyForContent] = useState(false);
+  const selectContentMatchRef = useRef(props.onSelectContentMatch);
+  selectContentMatchRef.current = props.onSelectContentMatch;
+  const handleSelectContentMatch = useCallback(
+    (match: { sessionId: string; messageId: string }) => {
+      if (selectContentMatchRef.current) {
+        selectContentMatchRef.current(match.sessionId, match.messageId);
+      } else {
+        selectRef.current(match.sessionId);
+      }
+    },
+    [],
+  );
   const [renameId, setRenameId] = useState<string>();
   const target = renameId ? sessions.find((s) => s.id === renameId) : undefined;
   const menu = useRowMenu(isEn, theme);
@@ -443,17 +446,13 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
 
         {hasSearchQuery && (
           <SidebarContentMatches
-            matches={contentSearch.matches}
-            loading={contentSearch.loading}
-            indexStatus={contentSearch.indexStatus}
+            client={props.client}
+            query={deferredSearch}
+            agent={activeAgent}
+            device={activeDevice}
             locale={locale}
-            onSelectMatch={(match) => {
-              if (props.onSelectContentMatch) {
-                props.onSelectContentMatch(match.sessionId, match.messageId);
-              } else {
-                handleSelectSession(match.sessionId);
-              }
-            }}
+            onSelectMatch={handleSelectContentMatch}
+            onSuppressEmptyChange={setSuppressEmptyForContent}
           />
         )}
 
@@ -472,8 +471,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
 
         {!filtered.length &&
           matchedCommands.length === 0 &&
-          !contentSearch.loading &&
-          contentSearch.matches.length === 0 &&
+          !suppressEmptyForContent &&
           (!partitioned || (hasActiveFilter && !partition.suppressEmptyState)) && (
             <SidebarEmptyState
               locale={locale}

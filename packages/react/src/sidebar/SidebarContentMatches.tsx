@@ -1,10 +1,10 @@
-import { Fragment, type ReactNode } from 'react';
-import type {
-  SessionContentIndexStatus,
-  SessionContentMatch,
-  SessionContentMatchRange,
-} from '@ai-pier/core';
+import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import type { Agent, SessionContentMatch, SessionContentMatchRange } from '@ai-pier/core';
 import { formatRelativeTime, type PierLocale } from '../primitives/shared.ts';
+import { useSidebarContentSearch } from './useSidebarContentSearch.ts';
+import type { PierSessionSidebarClient } from './types.ts';
+
+const INITIAL_VISIBLE_MATCHES = 15;
 
 /**
  * Pure React text highlighter that slices `snippet` by UTF-16 `matchRanges`
@@ -52,24 +52,102 @@ export function HighlightedSnippet({
   return <>{nodes}</>;
 }
 
-export function SidebarContentMatches({
-  matches,
-  loading,
-  indexStatus,
+const SidebarContentMatchRow = memo(function SidebarContentMatchRow({
+  match,
   locale,
   onSelectMatch,
 }: {
-  matches: readonly SessionContentMatch[];
-  loading: boolean;
-  indexStatus?: SessionContentIndexStatus;
+  match: SessionContentMatch;
   locale: PierLocale;
   onSelectMatch(match: SessionContentMatch): void;
 }) {
+  const isEn = locale === 'en';
+  const roleLabel = match.role === 'user' ? (isEn ? 'You' : '输入') : isEn ? 'Reply' : '输出';
+  const timeLabel = formatRelativeTime(match.matchedAt, locale);
+  return (
+    <button
+      type="button"
+      className="sidebar-content-match"
+      data-testid="sidebar-content-match"
+      data-match-session-id={match.sessionId}
+      data-match-message-id={match.messageId}
+      onClick={() => onSelectMatch(match)}
+    >
+      <span className="sidebar-content-match-top">
+        <span className="sidebar-content-match-role" data-role={match.role}>
+          {roleLabel}
+        </span>
+        <span className="sidebar-content-match-title">
+          {match.sessionTitle || (isEn ? 'Untitled session' : '未命名会话')}
+        </span>
+        {timeLabel && <span className="sidebar-content-match-time">{timeLabel}</span>}
+      </span>
+      <span className="sidebar-content-match-snippet">
+        <HighlightedSnippet snippet={match.snippet} matchRanges={match.matchRanges} />
+      </span>
+    </button>
+  );
+});
+
+/**
+ * Isolated full-text content search section. Owns its own async search hook so
+ * loading/result transitions never re-render the outer `PierSessionSidebar` tree.
+ */
+export const SidebarContentMatches = memo(function SidebarContentMatches({
+  client,
+  query,
+  agent,
+  device,
+  locale,
+  onSelectMatch,
+  onSuppressEmptyChange,
+}: {
+  client: PierSessionSidebarClient;
+  query: string;
+  agent: Agent;
+  device: string;
+  locale: PierLocale;
+  onSelectMatch(match: SessionContentMatch): void;
+  onSuppressEmptyChange?(suppress: boolean): void;
+}) {
+  const { matches, loading, indexStatus } = useSidebarContentSearch({
+    client,
+    query,
+    agent,
+    device,
+  });
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [query, agent, device]);
+
+  const shouldSuppressEmpty = loading || matches.length > 0;
+  const prevSuppressRef = useRef(false);
+  useEffect(() => {
+    if (prevSuppressRef.current !== shouldSuppressEmpty) {
+      prevSuppressRef.current = shouldSuppressEmpty;
+      onSuppressEmptyChange?.(shouldSuppressEmpty);
+    }
+  }, [shouldSuppressEmpty, onSuppressEmptyChange]);
+
+  useEffect(
+    () => () => {
+      if (prevSuppressRef.current) {
+        prevSuppressRef.current = false;
+        onSuppressEmptyChange?.(false);
+      }
+    },
+    [onSuppressEmptyChange],
+  );
+
   const showIndexing = Boolean(indexStatus?.indexing);
   if (!loading && matches.length === 0 && !showIndexing) return null;
 
   const isEn = locale === 'en';
   const heading = isEn ? 'Message Matches' : '聊天内容命中';
+  const visibleMatches = expanded ? matches : matches.slice(0, INITIAL_VISIBLE_MATCHES);
+  const hiddenCount = matches.length - visibleMatches.length;
 
   return (
     <section
@@ -94,37 +172,26 @@ export function SidebarContentMatches({
         </p>
       ) : (
         <div className="sidebar-content-matches-list" role="list">
-          {matches.map((match) => {
-            const roleLabel =
-              match.role === 'user' ? (isEn ? 'You' : '输入') : isEn ? 'Reply' : '输出';
-            const timeLabel = formatRelativeTime(match.matchedAt, locale);
-            return (
-              <button
-                key={`${match.sessionId}:${match.messageId}`}
-                type="button"
-                className="sidebar-content-match"
-                data-testid="sidebar-content-match"
-                data-match-session-id={match.sessionId}
-                data-match-message-id={match.messageId}
-                onClick={() => onSelectMatch(match)}
-              >
-                <span className="sidebar-content-match-top">
-                  <span className="sidebar-content-match-role" data-role={match.role}>
-                    {roleLabel}
-                  </span>
-                  <span className="sidebar-content-match-title">
-                    {match.sessionTitle || (isEn ? 'Untitled session' : '未命名会话')}
-                  </span>
-                  {timeLabel && <span className="sidebar-content-match-time">{timeLabel}</span>}
-                </span>
-                <span className="sidebar-content-match-snippet">
-                  <HighlightedSnippet snippet={match.snippet} matchRanges={match.matchRanges} />
-                </span>
-              </button>
-            );
-          })}
+          {visibleMatches.map((match) => (
+            <SidebarContentMatchRow
+              key={`${match.sessionId}:${match.messageId}`}
+              match={match}
+              locale={locale}
+              onSelectMatch={onSelectMatch}
+            />
+          ))}
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              className="sidebar-content-show-more"
+              data-testid="sidebar-content-show-more"
+              onClick={() => setExpanded(true)}
+            >
+              {isEn ? `Show ${hiddenCount} more matches` : `显示其余 ${hiddenCount} 条命中`}
+            </button>
+          )}
         </div>
       )}
     </section>
   );
-}
+});

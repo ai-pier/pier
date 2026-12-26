@@ -7,6 +7,14 @@
  */
 export { PierSessionSidebar } from './sidebar/PierSessionSidebar.tsx';
 export { HighlightedSnippet } from './sidebar/SidebarContentMatches.tsx';
+export {
+  CONTENT_SEARCH_CACHE_MAX_ENTRIES,
+  CONTENT_SEARCH_CACHE_TTL_MS,
+  CONTENT_SEARCH_DEBOUNCE_MS,
+  createContentSearchLruCache,
+  meetsContentSearchThreshold,
+  type ContentSearchLruCache,
+} from './sidebar/content-search-cache.ts';
 export type {
   PierSessionSidebarClient,
   PierSessionSidebarProps,

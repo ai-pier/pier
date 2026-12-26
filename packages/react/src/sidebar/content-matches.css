@@ -134,6 +134,28 @@
     font-weight: 600;
   }
 
+  .sidebar-content-show-more {
+    width: 100%;
+    padding: 5px 8px;
+    border: 1px dashed var(--border-subtle);
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--ink-muted);
+    font-size: 11px;
+    font-weight: 500;
+    text-align: center;
+    transition:
+      background 110ms ease,
+      color 110ms ease;
+  }
+
+  @media (hover: hover) {
+    .sidebar-content-show-more:hover {
+      background: var(--bg-hover);
+      color: var(--ink-primary);
+    }
+  }
+
   @media (pointer: coarse) {
     .sidebar-content-match {
       min-height: 44px;

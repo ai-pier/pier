@@ -1,7 +1,10 @@
 import { agentName, type Session } from '@ai-pier/core';
 import type { SidebarSearchCommand } from './types.ts';
 
+const MAX_SIDEBAR_COMMAND_MATCHES = 20;
+
 const sessionSearchIndexCache = new WeakMap<Session, { centerLabel: string; text: string }>();
+const commandSearchIndexCache = new WeakMap<SidebarSearchCommand, string>();
 
 /**
  * Pre-built lowercased search haystack cached per immutable `Session` reference.
@@ -35,18 +38,29 @@ export function matchesSessionSearch(
   return partitionLabelLower !== undefined && partitionLabelLower.includes(needle);
 }
 
+function getCommandSearchText(cmd: SidebarSearchCommand): string {
+  const cached = commandSearchIndexCache.get(cmd);
+  if (cached !== undefined) return cached;
+  const text = [cmd.title, cmd.subtitle ?? '', cmd.group ?? '', cmd.id, cmd.pluginId]
+    .join('\0')
+    .toLowerCase();
+  commandSearchIndexCache.set(cmd, text);
+  return text;
+}
+
 export function filterSidebarSearchCommands(
   commands: readonly SidebarSearchCommand[] | undefined,
   query: string,
+  limit = MAX_SIDEBAR_COMMAND_MATCHES,
 ): readonly SidebarSearchCommand[] {
   const needle = query.trim().toLowerCase();
-  if (!needle || !commands?.length) return [];
-  return commands.filter(
-    (cmd) =>
-      cmd.title.toLowerCase().includes(needle) ||
-      (cmd.subtitle?.toLowerCase().includes(needle) ?? false) ||
-      (cmd.group?.toLowerCase().includes(needle) ?? false) ||
-      cmd.id.toLowerCase().includes(needle) ||
-      cmd.pluginId.toLowerCase().includes(needle),
-  );
+  if (!needle || !commands?.length || limit <= 0) return [];
+  const out: SidebarSearchCommand[] = [];
+  for (const cmd of commands) {
+    if (getCommandSearchText(cmd).includes(needle)) {
+      out.push(cmd);
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
 }

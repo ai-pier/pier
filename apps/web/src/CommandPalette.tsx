@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useDeferredValue,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -17,10 +18,24 @@ import { Icon } from './Icon.tsx';
 import { afterMobileTraversal, pushOverlay } from './mobile/useMobileNavStack.ts';
 import { usePlugins } from './plugin-host.ts';
 import {
+  PALETTE_CONTENT_SEARCH_LIMIT,
   useCommandPaletteContentSearch,
   type CommandPaletteSearchClient,
 } from './useCommandPaletteContentSearch.ts';
 import { localizedText } from './useWorkspaceViewPartition.ts';
+
+const MAX_VISIBLE_PALETTE_COMMANDS = 60;
+const paletteCommandTextCache = new WeakMap<PierRegisteredCommand, string>();
+
+function getPaletteCommandSearchText(cmd: PierRegisteredCommand): string {
+  const cached = paletteCommandTextCache.get(cmd);
+  if (cached !== undefined) return cached;
+  const text = [cmd.title, cmd.subtitle ?? '', cmd.group ?? '', cmd.id, cmd.pluginId]
+    .join('\0')
+    .toLowerCase();
+  paletteCommandTextCache.set(cmd, text);
+  return text;
+}
 
 /** Imperative open control so any navigation surface can launch the palette. */
 export interface CommandPaletteHandle {
@@ -124,6 +139,8 @@ export function CommandPalette({
   const [isOpen, setIsOpen] = useState(false);
   const [openSeq, setOpenSeq] = useState(0);
   const [paletteQuery, setPaletteQuery] = useState('');
+  const deferredQueryRaw = useDeferredValue(paletteQuery);
+  const deferredQuery = paletteQuery.trim() ? deferredQueryRaw : '';
   const [paletteIndex, setPaletteIndex] = useState(0);
   const hasCommands = commands.length > 0;
   const dialogMounted = hasCommands || allowEmpty;
@@ -134,24 +151,33 @@ export function CommandPalette({
 
   const filteredCommands = useMemo(() => {
     if (!isOpen) return [] as readonly PierRegisteredCommand[];
-    const q = paletteQuery.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     if (!q) return commands;
-    return commands.filter(
-      (cmd) =>
-        cmd.title.toLowerCase().includes(q) ||
-        (cmd.subtitle?.toLowerCase().includes(q) ?? false) ||
-        (cmd.group?.toLowerCase().includes(q) ?? false) ||
-        cmd.id.toLowerCase().includes(q) ||
-        cmd.pluginId.toLowerCase().includes(q),
-    );
-  }, [commands, isOpen, paletteQuery]);
+    return commands.filter((cmd) => getPaletteCommandSearchText(cmd).includes(q));
+  }, [commands, isOpen, deferredQuery]);
+
+  const visibleCommands = useMemo(
+    () =>
+      filteredCommands.length > MAX_VISIBLE_PALETTE_COMMANDS
+        ? filteredCommands.slice(0, MAX_VISIBLE_PALETTE_COMMANDS)
+        : filteredCommands,
+    [filteredCommands],
+  );
+  const truncatedCommandsCount = filteredCommands.length - visibleCommands.length;
 
   const contentSearch = useCommandPaletteContentSearch({
     client,
     isOpen,
-    query: paletteQuery,
+    query: deferredQuery,
   });
-  const totalResults = filteredCommands.length + contentSearch.matches.length;
+  const visibleContentMatches = useMemo(
+    () =>
+      contentSearch.matches.length > PALETTE_CONTENT_SEARCH_LIMIT
+        ? contentSearch.matches.slice(0, PALETTE_CONTENT_SEARCH_LIMIT)
+        : contentSearch.matches,
+    [contentSearch.matches],
+  );
+  const totalResults = visibleCommands.length + visibleContentMatches.length;
   const activeIndex = totalResults > 0 ? Math.min(paletteIndex, totalResults - 1) : 0;
 
   const releaseOverlayIfNeeded = useCallback(() => {
@@ -275,12 +301,11 @@ export function CommandPalette({
                   setPaletteIndex((prev) => (prev - 1 + totalResults) % totalResults);
                 } else if (e.key === 'Enter' && totalResults) {
                   e.preventDefault();
-                  if (activeIndex < filteredCommands.length) {
-                    const picked = filteredCommands[activeIndex];
+                  if (activeIndex < visibleCommands.length) {
+                    const picked = visibleCommands[activeIndex];
                     if (picked) runCommand(picked);
                   } else {
-                    const pickedMatch =
-                      contentSearch.matches[activeIndex - filteredCommands.length];
+                    const pickedMatch = visibleContentMatches[activeIndex - visibleCommands.length];
                     if (pickedMatch) openContentMatch(pickedMatch);
                   }
                 }
@@ -294,7 +319,7 @@ export function CommandPalette({
               </p>
             ) : (
               <>
-                {filteredCommands.map((cmd, idx) => (
+                {visibleCommands.map((cmd, idx) => (
                   <button
                     key={cmd.key}
                     type="button"
@@ -321,7 +346,17 @@ export function CommandPalette({
                     {cmd.shortcut && <kbd className="command-palette-kbd">{cmd.shortcut}</kbd>}
                   </button>
                 ))}
-                {(contentSearch.matches.length > 0 ||
+                {truncatedCommandsCount > 0 && (
+                  <p
+                    className="command-palette-truncated-note"
+                    data-testid="command-palette-truncated-note"
+                  >
+                    {isEn
+                      ? `Showing first ${visibleCommands.length} of ${filteredCommands.length} items, keep typing to narrow down`
+                      : `仅展示前 ${visibleCommands.length} 条（共 ${filteredCommands.length} 条），继续输入以精确筛选`}
+                  </p>
+                )}
+                {(visibleContentMatches.length > 0 ||
                   contentSearch.loading ||
                   contentSearch.indexStatus?.indexing) && (
                   <div
@@ -338,13 +373,13 @@ export function CommandPalette({
                         </span>
                       )}
                     </div>
-                    {contentSearch.loading && contentSearch.matches.length === 0 ? (
+                    {contentSearch.loading && visibleContentMatches.length === 0 ? (
                       <p className="command-palette-empty">
                         {isEn ? 'Searching messages…' : '正在检索对话内容…'}
                       </p>
                     ) : (
-                      contentSearch.matches.map((match, offset) => {
-                        const idx = filteredCommands.length + offset;
+                      visibleContentMatches.map((match, offset) => {
+                        const idx = visibleCommands.length + offset;
                         const roleLabel =
                           match.role === 'user' ? (isEn ? 'You' : '输入') : isEn ? 'Reply' : '输出';
                         return (

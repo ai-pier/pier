@@ -25,6 +25,7 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import type { EventStoreInput } from './storage/event-types.ts';
 import type { SessionSearchCoordinator } from './storage/session-search-backfill.ts';
+import { SESSION_SEARCH_DEFAULT_LIMIT } from './storage/session-search-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import type { MaybePromise } from './storage/types.ts';
@@ -211,7 +212,9 @@ export function agentReadRoutes(
       } = req.query;
       const limit = count(
         req.query.limit,
-        conversationLimits.defaultMatches,
+        searchScope === 'content'
+          ? SESSION_SEARCH_DEFAULT_LIMIT
+          : conversationLimits.defaultMatches,
         conversationLimits.maxMatches,
       );
       const reqScope = scopeForRequest?.(req);

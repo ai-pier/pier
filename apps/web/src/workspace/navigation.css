@@ -410,6 +410,14 @@
   color: var(--ink-muted);
 }
 
+.command-palette-truncated-note {
+  margin: 2px 0 0;
+  padding: 6px 10px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
 .command-palette-section {
   display: flex;
   flex-direction: column;

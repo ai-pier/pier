@@ -1,5 +1,8 @@
 import type { SearchableMessageRow } from './session-search-text.ts';
 
+export const SESSION_SEARCH_DEFAULT_LIMIT = 20;
+export const SESSION_SEARCH_MAX_LIMIT = 50;
+
 export interface SessionSearchHit {
   sessionId: string;
   messageId: string;
@@ -22,6 +25,7 @@ export interface SessionSearchQueryResult {
 export interface SessionSearchStorage {
   init?(): Promise<void>;
   getIndexedUpdatedAt(sessionId: string): Promise<string | undefined>;
+  getAllIndexedUpdatedAt(): Promise<Map<string, string>>;
   countIndexedSessions(visibleSessionIds: ReadonlySet<string>): Promise<number>;
   upsertSession(
     sessionId: string,
@@ -34,38 +38,24 @@ export interface SessionSearchStorage {
   close(): Promise<void>;
 }
 
-const MAX_HITS_PER_SESSION = 3;
-
 /**
- * Diversify hits so distinct matching sessions surface first, then allow
- * up to `MAX_HITS_PER_SESSION` hits per session to fill remaining slots.
+ * Deduplicate hits by `sessionId` (1 representative newest match per session)
+ * and enforce the hard result cap with immediate early-stop.
  */
 export function selectBalancedSearchHits(
   rows: readonly SessionSearchHit[],
   limit: number,
 ): SessionSearchHit[] {
-  if (limit <= 0 || rows.length === 0) return [];
+  const cappedLimit = Math.min(SESSION_SEARCH_MAX_LIMIT, Math.max(0, Math.trunc(limit)));
+  if (cappedLimit <= 0 || rows.length === 0) return [];
   const selected: SessionSearchHit[] = [];
-  const pickedKeys = new Set<string>();
-  const perSession = new Map<string, number>();
+  const seenSessions = new Set<string>();
 
   for (const row of rows) {
-    if (selected.length >= limit) return selected;
-    if (perSession.has(row.sessionId)) continue;
-    perSession.set(row.sessionId, 1);
-    pickedKeys.add(`${row.sessionId}\0${row.messageId}`);
+    if (seenSessions.has(row.sessionId)) continue;
+    seenSessions.add(row.sessionId);
     selected.push(row);
-  }
-
-  for (const row of rows) {
-    if (selected.length >= limit) return selected;
-    const key = `${row.sessionId}\0${row.messageId}`;
-    if (pickedKeys.has(key)) continue;
-    const count = perSession.get(row.sessionId) ?? 0;
-    if (count >= MAX_HITS_PER_SESSION) continue;
-    perSession.set(row.sessionId, count + 1);
-    pickedKeys.add(key);
-    selected.push(row);
+    if (selected.length >= cappedLimit) break;
   }
 
   return selected;

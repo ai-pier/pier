@@ -31,6 +31,10 @@ export interface SessionSearchCoordinatorOptions {
   initialDelayMs?: number | null;
   /** Per-session debounce window for incremental re-indexing on activity events. */
   debounceMs?: number;
+  /** Inter-session cooperative yield delay in ms during background backfill (default 65ms). */
+  yieldMs?: number;
+  /** Quiet window after a foreground search during which background backfill yields (default 2000ms). */
+  searchPriorityWindowMs?: number;
   log?: {
     debug(fields: Record<string, unknown>, msg: string): void;
     warn(fields: Record<string, unknown>, msg: string): void;
@@ -58,6 +62,8 @@ export interface SessionSearchCoordinator {
 
 const DEFAULT_INITIAL_DELAY_MS = 2_000;
 const DEFAULT_DEBOUNCE_MS = 400;
+const DEFAULT_YIELD_MS = 65;
+const DEFAULT_SEARCH_PRIORITY_WINDOW_MS = 2_000;
 
 function isRemoteSessionId(sessionId: string): boolean {
   return sessionId.startsWith('device.');
@@ -73,12 +79,6 @@ function sortTimestamp(value: string | undefined): number {
   return Number.isNaN(parsed) ? -Infinity : parsed;
 }
 
-function yieldEventLoop(): Promise<void> {
-  return new Promise((resolve) => {
-    setImmediate(resolve);
-  });
-}
-
 export function createSessionSearchCoordinator(
   options: SessionSearchCoordinatorOptions,
 ): SessionSearchCoordinator {
@@ -90,16 +90,23 @@ export function createSessionSearchCoordinator(
     events,
     initialDelayMs = DEFAULT_INITIAL_DELAY_MS,
     debounceMs = DEFAULT_DEBOUNCE_MS,
+    yieldMs = DEFAULT_YIELD_MS,
+    searchPriorityWindowMs = DEFAULT_SEARCH_PRIORITY_WINDOW_MS,
     log,
   } = options;
 
   let started = false;
   let closed = false;
   let indexing = false;
+  let lastSearchAt = 0;
+  let indexedCache: Map<string, string> | undefined;
+  let cacheLoadPromise: Promise<Map<string, string>> | undefined;
   let startTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribeEvents: (() => void) | undefined;
   let activeBackfill: Promise<SessionSearchBackfillStats> | undefined;
   const pendingDebounces = new Map<string, ReturnType<typeof setTimeout>>();
+  const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+  const activeSleepResolvers = new Set<() => void>();
   const inFlightOps = new Set<Promise<unknown>>();
 
   function track<T>(promise: Promise<T>): Promise<T> {
@@ -111,24 +118,76 @@ export function createSessionSearchCoordinator(
     return promise;
   }
 
+  function sleepUnref(ms: number): Promise<void> {
+    if (closed || ms <= 0) {
+      return new Promise((resolve) => setImmediate(resolve));
+    }
+    return new Promise((resolve) => {
+      const done = () => {
+        activeTimers.delete(timer);
+        activeSleepResolvers.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref();
+      activeTimers.add(timer);
+      activeSleepResolvers.add(done);
+    });
+  }
+
+  async function waitForSearchPriority(): Promise<void> {
+    while (!closed && searchPriorityWindowMs > 0) {
+      const remaining = lastSearchAt + searchPriorityWindowMs - Date.now();
+      if (remaining <= 0) return;
+      await sleepUnref(remaining);
+    }
+  }
+
+  async function ensureIndexedCache(): Promise<Map<string, string>> {
+    if (indexedCache) return indexedCache;
+    if (!cacheLoadPromise) {
+      cacheLoadPromise = storage
+        .getAllIndexedUpdatedAt()
+        .then((loaded) => {
+          indexedCache = loaded;
+          return loaded;
+        })
+        .finally(() => {
+          cacheLoadPromise = undefined;
+        });
+    }
+    return cacheLoadPromise;
+  }
+
+  async function upsertCached(
+    sessionId: string,
+    updatedAt: string,
+    detail: Detail,
+  ): Promise<boolean> {
+    const rows = extractSearchableMessages(detail);
+    const changed = await storage.upsertSession(sessionId, updatedAt, rows);
+    if (indexedCache) indexedCache.set(sessionId, updatedAt);
+    return changed;
+  }
+
   async function indexFullLocalSession(
     sessionId: string,
     expectedUpdatedAt?: string,
   ): Promise<'indexed' | 'skipped' | 'failed'> {
     if (closed || !sessionId || isRemoteSessionId(sessionId)) return 'skipped';
     try {
-      if (expectedUpdatedAt) {
-        const indexedAt = await storage.getIndexedUpdatedAt(sessionId);
-        if (indexedAt === expectedUpdatedAt) return 'skipped';
+      const cache = await ensureIndexedCache();
+      if (closed) return 'skipped';
+      if (expectedUpdatedAt && cache.get(sessionId) === expectedUpdatedAt) {
+        return 'skipped';
       }
+      await waitForSearchPriority();
       if (closed) return 'skipped';
       const detail = await service.read(sessionId, { toolBodies: 'on-demand' });
       if (closed) return 'skipped';
       const updatedAt = detail.session.updatedAt || expectedUpdatedAt || '';
-      const indexedAt = await storage.getIndexedUpdatedAt(sessionId);
-      if (updatedAt && indexedAt === updatedAt) return 'skipped';
-      const rows = extractSearchableMessages(detail);
-      const changed = await storage.upsertSession(sessionId, updatedAt, rows);
+      if (updatedAt && cache.get(sessionId) === updatedAt) return 'skipped';
+      const changed = await upsertCached(sessionId, updatedAt, detail);
       return changed ? 'indexed' : 'skipped';
     } catch (error) {
       if (!closed) {
@@ -163,18 +222,19 @@ export function createSessionSearchCoordinator(
     const sessionId = detail.session.id;
     const isWindowed = Boolean(detail.history?.before);
     const local = isLocalSession(detail.session);
-    const rows = extractSearchableMessages(detail);
 
     if (isWindowed && local) {
-      // Never downgrade an already indexed local session with a windowed tail;
-      // seed immediately only when absent, and schedule full local indexing.
       void track(
         (async () => {
           try {
-            const existing = await storage.getIndexedUpdatedAt(sessionId);
+            const cache = await ensureIndexedCache();
             if (closed) return;
-            if (existing === undefined && rows.length > 0) {
-              await storage.upsertSession(sessionId, '', rows);
+            if (!cache.has(sessionId)) {
+              const rows = extractSearchableMessages(detail);
+              if (rows.length > 0) {
+                await storage.upsertSession(sessionId, '', rows);
+                cache.set(sessionId, '');
+              }
             }
           } catch {
             /* Best-effort opportunistic indexing */
@@ -190,10 +250,10 @@ export function createSessionSearchCoordinator(
       (async () => {
         try {
           if (closed) return;
-          const existing = await storage.getIndexedUpdatedAt(sessionId);
+          const cache = await ensureIndexedCache();
           if (closed) return;
-          if (updatedAt && existing === updatedAt) return;
-          await storage.upsertSession(sessionId, updatedAt, rows);
+          if (updatedAt && cache.get(sessionId) === updatedAt) return;
+          await upsertCached(sessionId, updatedAt, detail);
         } catch {
           /* Best-effort opportunistic indexing */
         }
@@ -210,7 +270,7 @@ export function createSessionSearchCoordinator(
       let skipped = 0;
       let failed = 0;
       try {
-        const list = await directory.read();
+        const [cache, list] = await Promise.all([ensureIndexedCache(), directory.read()]);
         if (closed) return { indexed, skipped, failed };
         const locals = list.sessions
           .filter(isLocalSession)
@@ -218,11 +278,15 @@ export function createSessionSearchCoordinator(
 
         for (const session of locals) {
           if (closed) break;
+          if (session.updatedAt && cache.get(session.id) === session.updatedAt) {
+            skipped += 1;
+            continue;
+          }
           const outcome = await indexFullLocalSession(session.id, session.updatedAt);
           if (outcome === 'indexed') indexed += 1;
           else if (outcome === 'skipped') skipped += 1;
           else failed += 1;
-          if (!closed) await yieldEventLoop();
+          if (!closed) await sleepUnref(yieldMs);
         }
         return { indexed, skipped, failed };
       } catch (error) {
@@ -294,6 +358,9 @@ export function createSessionSearchCoordinator(
     contentIndex: SessionContentIndexStatus;
     revision: string;
   }> {
+    if (input.query.trim()) {
+      lastSearchAt = Date.now();
+    }
     const visibleIds = new Set(input.visibleSessions.keys());
     const [result, contentIndex] = await Promise.all([
       closed
@@ -347,11 +414,20 @@ export function createSessionSearchCoordinator(
       clearTimeout(timer);
     }
     pendingDebounces.clear();
+    for (const timer of activeTimers) {
+      clearTimeout(timer);
+    }
+    activeTimers.clear();
+    for (const resolve of activeSleepResolvers) {
+      resolve();
+    }
+    activeSleepResolvers.clear();
     unsubscribeEvents?.();
     unsubscribeEvents = undefined;
     if (inFlightOps.size > 0) {
       await Promise.allSettled([...inFlightOps]);
     }
+    indexedCache?.clear();
     if (ownsStorage) {
       await storage.close();
     }

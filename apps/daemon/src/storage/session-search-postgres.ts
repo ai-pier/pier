@@ -6,6 +6,7 @@ import {
   type SearchableMessageRow,
 } from './session-search-text.ts';
 import {
+  SESSION_SEARCH_MAX_LIMIT,
   selectBalancedSearchHits,
   type SessionSearchHit,
   type SessionSearchQueryOptions,
@@ -21,7 +22,8 @@ interface PgSearchRow extends Record<string, unknown> {
   content: string;
 }
 
-const MAX_RAW_CANDIDATES = 500;
+const PG_RECENT_WINDOW = 4_000;
+const MAX_RAW_CANDIDATES = 240;
 const INSERT_BATCH_SIZE = 200;
 
 export class PostgresSessionSearchStorage implements SessionSearchStorage {
@@ -47,6 +49,18 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
       [sessionId],
     );
     return res.rows[0]?.session_updated_at;
+  }
+
+  async getAllIndexedUpdatedAt(): Promise<Map<string, string>> {
+    if (this.closed) return new Map();
+    const res = await this.runner.query<{ session_id: string; session_updated_at: string }>(
+      `SELECT session_id, session_updated_at FROM ${this.tables.sessionSearchSessions}`,
+    );
+    const map = new Map<string, string>();
+    for (const row of res.rows) {
+      map.set(row.session_id, row.session_updated_at);
+    }
+    return map;
   }
 
   async countIndexedSessions(visibleSessionIds: ReadonlySet<string>): Promise<number> {
@@ -145,10 +159,11 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
 
   async search(options: SessionSearchQueryOptions): Promise<SessionSearchQueryResult> {
     const revision = await this.getRevision();
-    if (this.closed || options.visibleSessionIds.size === 0 || options.limit <= 0) {
+    const limit = Math.min(SESSION_SEARCH_MAX_LIMIT, Math.max(0, Math.trunc(options.limit)));
+    if (this.closed || options.visibleSessionIds.size === 0 || limit <= 0) {
       return { hits: [], revision };
     }
-    const { terms } = parseSearchTerms(options.query);
+    const { terms, trigramTerms } = parseSearchTerms(options.query);
     if (terms.length === 0) {
       return { hits: [], revision };
     }
@@ -159,18 +174,37 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
       params.push(`%${escapeSqlLike(term)}%`);
       whereClauses.push(`content ILIKE $${params.length} ESCAPE '\\'`);
     }
-    const rawLimit = Math.min(MAX_RAW_CANDIDATES, Math.max(options.limit * 8, 64));
-    params.push(rawLimit);
+    const rawLimit = Math.min(MAX_RAW_CANDIDATES, Math.max(limit * 4, 60));
 
-    const res = await this.runner.query<PgSearchRow>(
-      `SELECT session_id, message_id, role, created_at, content
-       FROM ${this.tables.sessionSearchMessages}
-       WHERE ${whereClauses.join(' AND ')}
-       ORDER BY created_at DESC, message_id DESC
-       LIMIT $${params.length}`,
-      params,
-    );
+    let sql: string;
+    if (trigramTerms.length === 0) {
+      params.push(PG_RECENT_WINDOW, rawLimit);
+      sql = `
+        WITH recent AS (
+          SELECT session_id, message_id, role, created_at, content
+          FROM ${this.tables.sessionSearchMessages}
+          WHERE session_id = ANY($1::text[])
+          ORDER BY created_at DESC, message_id DESC
+          LIMIT $${params.length - 1}
+        )
+        SELECT session_id, message_id, role, created_at, content
+        FROM recent
+        WHERE ${whereClauses.slice(1).join(' AND ')}
+        ORDER BY created_at DESC, message_id DESC
+        LIMIT $${params.length}
+      `;
+    } else {
+      params.push(rawLimit);
+      sql = `
+        SELECT session_id, message_id, role, created_at, content
+        FROM ${this.tables.sessionSearchMessages}
+        WHERE ${whereClauses.join(' AND ')}
+        ORDER BY created_at DESC, message_id DESC
+        LIMIT $${params.length}
+      `;
+    }
 
+    const res = await this.runner.query<PgSearchRow>(sql, params);
     const hits: SessionSearchHit[] = res.rows.map((row) => ({
       sessionId: row.session_id,
       messageId: row.message_id,
@@ -180,7 +214,7 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
     }));
 
     return {
-      hits: selectBalancedSearchHits(hits, options.limit),
+      hits: selectBalancedSearchHits(hits, limit),
       revision,
     };
   }

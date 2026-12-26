@@ -1,14 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Agent, SessionContentIndexStatus, SessionContentMatch } from '@ai-pier/core';
 import { isAbortError } from '../primitives/shared.ts';
+import {
+  CONTENT_SEARCH_DEBOUNCE_MS,
+  createContentSearchLruCache,
+  meetsContentSearchThreshold,
+} from './content-search-cache.ts';
 import type { PierSessionSidebarClient } from './types.ts';
 
-const CONTENT_SEARCH_DEBOUNCE_MS = 220;
 const CONTENT_SEARCH_LIMIT = 20;
 
 export interface SidebarContentSearchState {
   matches: readonly SessionContentMatch[];
   loading: boolean;
+  indexStatus?: SessionContentIndexStatus;
+}
+
+interface CachedSidebarSearchResult {
+  matches: readonly SessionContentMatch[];
   indexStatus?: SessionContentIndexStatus;
 }
 
@@ -22,6 +31,7 @@ export function useSidebarContentSearch(options: {
 }): SidebarContentSearchState {
   const { client, query, agent, device } = options;
   const trimmed = query.trim();
+  const eligible = meetsContentSearchThreshold(trimmed);
   const findFn = client.find;
   const [state, setState] = useState<SidebarContentSearchState>({
     matches: EMPTY_MATCHES,
@@ -29,18 +39,35 @@ export function useSidebarContentSearch(options: {
   });
   const seqRef = useRef(0);
   const controllerRef = useRef<AbortController | undefined>(undefined);
+  const cacheRef = useRef(createContentSearchLruCache<CachedSidebarSearchResult>());
+  const cacheClientRef = useRef(client);
+  if (cacheClientRef.current !== client) {
+    cacheClientRef.current = client;
+    cacheRef.current.clear();
+  }
 
   useEffect(() => {
     controllerRef.current?.abort();
     controllerRef.current = undefined;
     const seq = ++seqRef.current;
 
-    if (!findFn || !trimmed) {
+    if (!findFn || !eligible) {
       setState((prev) =>
         prev.matches.length === 0 && !prev.loading && prev.indexStatus === undefined
           ? prev
           : { matches: EMPTY_MATCHES, loading: false },
       );
+      return;
+    }
+
+    const cacheKey = `${agent}\0${device}\0${trimmed.toLowerCase()}`;
+    const cached = cacheRef.current.get(cacheKey);
+    if (cached) {
+      setState({
+        matches: cached.matches,
+        loading: false,
+        indexStatus: cached.indexStatus,
+      });
       return;
     }
 
@@ -64,6 +91,10 @@ export function useSidebarContentSearch(options: {
             const rawMatches = result.contentMatches ?? EMPTY_MATCHES;
             const filteredMatches =
               device === 'center' ? rawMatches.filter((m) => !m.device) : rawMatches;
+            cacheRef.current.set(cacheKey, {
+              matches: filteredMatches,
+              indexStatus: result.contentIndex,
+            });
             setState({
               matches: filteredMatches,
               loading: false,
@@ -87,7 +118,7 @@ export function useSidebarContentSearch(options: {
       controllerRef.current?.abort();
       controllerRef.current = undefined;
     };
-  }, [client, findFn, trimmed, agent, device]);
+  }, [client, findFn, trimmed, eligible, agent, device]);
 
   return state;
 }
