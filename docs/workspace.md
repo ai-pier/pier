@@ -81,7 +81,7 @@ _图 2：跨设备网状协作（Mesh）——Mac 工作站、Linux 开发机与
 
 ## 5. 统一用量/性能观测看板、单会话密码分享与组件嵌入
 
-- **统一用量 + 额度 + 每周性能与缓存观测大看板**：启用 `@ai-pier/plugin-usage` 后从「更多」或 `⌘K` 进入统一看板，同屏集成按设备 **Quota HUD**（剩余额度进度条与重置倒计时）、**用量统计**（支持 CSV / JSON 导出）以及 **每周性能与缓存观测**（周一对齐按周缓存命中率趋势、单次调用总输入与未命中输入膨胀对比、近 7 天跨通道 `channel × runtime × model` 效率对照与 `low_cache_hit` / `cache_drop` / `uncached_input_spike` 告警标识）；命令行可执行 `pier usage observability`，Agent 亦可通过按需 MCP 工具 `usage_observability` 查询。
+- **统一用量 + 额度 + 每周性能与缓存观测大看板**：启用 `@ai-pier/plugin-usage` 后从「更多」或 `⌘K` 进入统一看板，同屏集成按设备高密度 **Quota HUD**（多窗口 2 列紧凑栅格、390px 零截断短标签、`disabled` 禁用窗口置灰态与剩余进度条/重置倒计时，桌面宽屏自动 3 列）、**用量统计**（支持 CSV / JSON 导出）以及 **每周性能与缓存观测**（周一对齐按周缓存命中率趋势、单次调用总输入与未命中输入膨胀对比、近 7 天跨通道 `channel × runtime × model` 效率对照与 `low_cache_hit` / `cache_drop` / `uncached_input_spike` 告警标识）；命令行可执行 `pier usage observability`，Agent 亦可通过按需 MCP 工具 `usage_observability` 查询。
 - **单会话密码分享**：在会话内选「⋯ → 分享」，设置 **仅查看（默认）** 或 **允许续聊**（始终禁用宿主机审批）、有效期（24h / 7d / 永久）与 ≥ 6 位密码，复制 `/share/<id>` 链接发给对方。访客仅见纯净单会话页面，`cwd` 脱敏，拥有者可随时改密或撤销（`pier share`）。
 - **复用聊天详情组件**：React 19 与 Vue 3 均支持嵌入 `MessageFlow` 与无 UI 的 `selectExchanges`（服务提供 `/vue/#session=<id>` 实时 Vue 详情示例），详见 [架构与嵌入指南](./integration.md)。
 
