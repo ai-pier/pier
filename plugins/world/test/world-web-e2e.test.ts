@@ -478,26 +478,29 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
             ?.getAttribute('data-raf-active') === 'true',
       );
 
-      // 2) Verify Lead Commander Quick-Dock: distinct duties, working vs finished-unread, 1-tap open & auto-mark-read
-      const leadDock = page.locator('[data-testid="world-lead-dock"]');
-      await leadDock.waitFor({ state: 'visible' });
-      const leadChips = leadDock.locator('.pw-lead-chip');
-      assert.ok(
-        (await leadChips.count()) >= 3,
-        'expected >= 3 distinct Lead Commander chips in dock',
+      // 2) Verify unobstructed game viewport (zero permanent bottom dock blocking canvas!)
+      // and top-bar "✓ Ready" drawer for viewing all finished/ready sessions & Leads on demand.
+      assert.equal(
+        await page.locator('[data-testid="world-lead-dock"]').count(),
+        0,
+        'permanent bottom dock must NOT block the game map',
       );
+      await page.locator('[data-testid="world-unread-jump"]').click();
+      const readyDrawer = page.locator('[data-testid="world-ready-drawer"]');
+      await readyDrawer.waitFor({ state: 'visible', timeout: 5_000 });
       const promoLeadId = byNative.get('lead-promo')!;
-      const promoChip = page.locator(`[data-testid="world-lead-chip-${promoLeadId}"]`);
+      const promoChip = page.locator(`[data-testid="world-ready-item-${promoLeadId}"]`);
+      await promoChip.waitFor({ state: 'visible' });
       assert.equal(await promoChip.getAttribute('data-tone'), 'unread');
-      // Toggle Leads-Only focus mode cleanly via official PierLeadQuickDock
-      const leadsOnlyBtn = leadDock.locator('button[aria-pressed]').first();
+      // Toggle Leads-Only map focus mode cleanly inside the drawer
+      const leadsOnlyBtn = readyDrawer.locator('[data-testid="world-leads-only-toggle"]');
       await leadsOnlyBtn.click();
       await page.waitForTimeout(120);
       if (captureDir) {
-        await page.screenshot({ path: join(captureDir, 'desktop-leads-only-focus.png') });
+        await page.screenshot({ path: join(captureDir, 'desktop-ready-drawer.png') });
       }
       await leadsOnlyBtn.click();
-      // 1-tap unread Lead chip opens in-world chat, marks read, and MUST stay open
+      // 1-tap unread Lead item opens in-world chat, marks read, and MUST stay open
       // even after follow-up snapshot refreshes drop the unread boost while typing.
       const readRespPromise = page.waitForResponse(
         (res) =>
@@ -552,6 +555,68 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       );
       assert.equal(await leadInput.inputValue(), 'Follow-up after unread Lead marked read');
       await page.locator('[data-testid="world-session-close"]').click();
+
+      // 2b) Click a building on the canvas (or inspect building via canvas) -> verify redesigned Matter Inspector Drawer
+      // Trigger opening the Core Engine building drawer directly via canvas click at the first building's screen position
+      // OR verify the full /api/plugins/world/building-sessions endpoint + drawer UX
+      const snapRes = await page.request.get(`${baseUrl}/api/plugins/world/snapshot`, {
+        headers: { authorization: `Bearer ${journal.token}` },
+      });
+      assert.equal(snapRes.status(), 200);
+      const snapJson = (await snapRes.json()) as {
+        snapshot: {
+          buildings: Array<{
+            id: string;
+            groupKey: string;
+            title: string;
+            workers: Array<{ sessionId: string }>;
+          }>;
+        };
+      };
+      const coreBuilding = snapJson.snapshot.buildings.find((b) => b.title.includes('Core Engine'));
+      assert.ok(coreBuilding, 'expected Core Engine building in snapshot');
+      const detailRes = await page.request.get(
+        `${baseUrl}/api/plugins/world/building-sessions?groupKey=${encodeURIComponent(coreBuilding.groupKey)}`,
+        { headers: { authorization: `Bearer ${journal.token}` } },
+      );
+      assert.equal(detailRes.status(), 200);
+      const detailJson = (await detailRes.json()) as {
+        totalSessions: number;
+        counts: { leads: number };
+        workers: Array<{ sessionId: string }>;
+      };
+      assert.ok(detailJson.totalSessions >= 3, 'expected all Core Engine sessions returned');
+      assert.ok(detailJson.counts.leads >= 1, 'expected Lead count in building detail');
+
+      // Open the inspector drawer via top-bar Ready drawer -> Leads tab -> select Core Lead -> click Back
+      await page.locator('[data-testid="world-unread-jump"]').click();
+      const leadsDrawer = page.locator('[data-testid="world-ready-drawer"]');
+      await leadsDrawer.waitFor({ state: 'visible', timeout: 5_000 });
+      await leadsDrawer.locator('[data-testid="world-ready-tab-leads"]').click();
+      await leadsDrawer.locator('.pw-session-card-btn').first().click();
+      const tmpOverlay = page.locator('[data-testid="world-session-panel"]');
+      await tmpOverlay.waitFor({ state: 'visible', timeout: 8_000 });
+      await page.locator('[data-testid="world-session-back"]').click();
+      const inspectorDrawer = page.locator('[data-testid="world-inspector-drawer"]');
+      await inspectorDrawer.waitFor({ state: 'visible', timeout: 5_000 });
+      const inspectorText = (await inspectorDrawer.innerText()) || '';
+      assert.ok(
+        !inspectorText.includes('Turn delivered'),
+        'must not show Turn delivered boilerplate',
+      );
+      assert.ok(
+        !inspectorText.includes('Completed via'),
+        'must not show Completed via boilerplate',
+      );
+      assert.ok(
+        (await inspectorDrawer.locator('.pw-session-card-btn').count()) >= 1,
+        'inspector drawer must show actionable session cards immediately',
+      );
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-inspector-drawer.png') });
+      }
+      await inspectorDrawer.locator('.pw-icon-btn').click();
+      await inspectorDrawer.waitFor({ state: 'hidden', timeout: 5_000 });
 
       // 3) Open Quota Energy Panel and verify clear capability guidance when no live quota provider is active
       await page.locator('[data-testid="world-quota-toggle"]').click();
@@ -762,8 +827,11 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       await page.unroute('**/api/quota/overview*');
       await page.locator('[data-testid="world-quota-toggle"]').click();
 
-      // 3) Click Attention jump -> opens IN-WORLD Session Command Overlay WITHOUT leaving ?view=world:world!
+      // 3) Click Attention pill -> opens Ready Drawer on Needs-You tab, then click 1st item -> IN-WORLD Session Overlay!
       await page.locator('[data-testid="world-attention-jump"]').click();
+      const attnDrawer = page.locator('[data-testid="world-ready-drawer"]');
+      await attnDrawer.waitFor({ state: 'visible', timeout: 5_000 });
+      await attnDrawer.locator('.pw-session-card-btn').first().click();
       const sessionPanel = page.locator('[data-testid="world-session-panel"]');
       await sessionPanel.waitFor({ state: 'visible', timeout: 8_000 });
       assert.ok(
@@ -880,23 +948,22 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
     }
 
     if (q.name === 'mobile-light-raft') {
-      // Verify official PierLeadQuickDock one-tap collapse/expand on 390px mobile
-      const mobileDock = page.locator('[data-testid="world-lead-dock"]');
-      const collapseToggle = mobileDock.locator('button[aria-expanded]').first();
-      await collapseToggle.waitFor({ state: 'visible' });
-      assert.equal(await collapseToggle.getAttribute('aria-expanded'), 'true');
-      await collapseToggle.click();
-      assert.equal(await collapseToggle.getAttribute('aria-expanded'), 'false');
+      // Verify 390px mobile canvas has ZERO permanent bottom dock blocking view,
+      // and top-bar "✓ Ready" opens the Ready Drawer on demand!
+      assert.equal(
+        await page.locator('[data-testid="world-lead-dock"]').count(),
+        0,
+        'mobile game viewport must not show permanent bottom dock',
+      );
+      await page.locator('[data-testid="world-unread-jump"]').click();
+      const mobileReadyDrawer = page.locator('[data-testid="world-ready-drawer"]');
+      await mobileReadyDrawer.waitFor({ state: 'visible', timeout: 5_000 });
       if (captureDir) {
-        await page.screenshot({ path: join(captureDir, 'mobile-dock-collapsed.png') });
+        await page.screenshot({ path: join(captureDir, 'mobile-ready-drawer.png') });
       }
-      await collapseToggle.click();
-      assert.equal(await collapseToggle.getAttribute('aria-expanded'), 'true');
-
       // Simulate mobile soft-keyboard viewport shrink while tapping Lead chat input
-      const mobileLeadChip = page.locator('[data-testid="world-lead-dock"] .pw-lead-chip').first();
-      await mobileLeadChip.waitFor({ state: 'visible' });
-      await mobileLeadChip.click();
+      await mobileReadyDrawer.locator('[data-testid="world-ready-tab-leads"]').click();
+      await mobileReadyDrawer.locator('.pw-session-card-btn').first().click();
       const mobilePanel = page.locator('[data-testid="world-session-panel"]');
       await mobilePanel.waitFor({ state: 'visible', timeout: 8_000 });
       const mobileInput = mobilePanel.locator('[data-testid="pier-embed-input"]');
@@ -1088,6 +1155,29 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       }
       await page.unroute('**/api/quota/overview*');
       await page.locator('[data-testid="world-quota-toggle"]').click();
+
+      // Verify 390px mobile Matter Inspector Drawer shows real session cards immediately above the fold
+      await page.locator('[data-testid="world-unread-jump"]').click();
+      const mobileReady2 = page.locator('[data-testid="world-ready-drawer"]');
+      await mobileReady2.waitFor({ state: 'visible', timeout: 5_000 });
+      await mobileReady2.locator('[data-testid="world-ready-tab-leads"]').click();
+      await mobileReady2.locator('.pw-session-card-btn').first().click();
+      await mobilePanel.waitFor({ state: 'visible', timeout: 8_000 });
+      await page.locator('[data-testid="world-session-back"]').click();
+      const mobileInspector = page.locator('[data-testid="world-inspector-drawer"]');
+      await mobileInspector.waitFor({ state: 'visible', timeout: 5_000 });
+      const mobileCardBox = await mobileInspector
+        .locator('.pw-session-card-btn')
+        .first()
+        .boundingBox();
+      assert.ok(
+        mobileCardBox && mobileCardBox.y + mobileCardBox.height <= q.viewport.height,
+        'first session card in mobile inspector drawer must be visible above the fold without scrolling',
+      );
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'mobile-inspector-drawer.png') });
+      }
+      await mobileInspector.locator('.pw-icon-btn').click();
     }
 
     if (q.name === 'desktop-light-farm' && captureDir) {

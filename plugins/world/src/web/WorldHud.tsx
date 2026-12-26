@@ -14,14 +14,14 @@ interface WorldHudProps {
   scope: WorldScope;
   visibleBuildingCount: number;
   totalBuildingCount: number;
+  readyDrawerTab: 'ready' | 'attention' | 'leads' | null;
   quotaOpen: boolean;
   menuOpen: boolean;
   editMode: boolean;
   powerSave: boolean;
   soundEnabled: boolean;
   onToggleSkin(skin: WorldSkin): void;
-  onJumpAttention(): void;
-  onJumpUnreadLead(): void;
+  onOpenReadyDrawer(tab: 'ready' | 'attention'): void;
   onToggleQuota(): void;
   onToggleScope(): void;
   onToggleMenu(): void;
@@ -44,14 +44,14 @@ export function WorldHud({
   scope,
   visibleBuildingCount,
   totalBuildingCount,
+  readyDrawerTab,
   quotaOpen,
   menuOpen,
   editMode,
   powerSave,
   soundEnabled,
   onToggleSkin,
-  onJumpAttention,
-  onJumpUnreadLead,
+  onOpenReadyDrawer,
   onToggleQuota,
   onToggleScope,
   onToggleMenu,
@@ -151,26 +151,37 @@ export function WorldHud({
             <strong>{totals?.activeWorkers ?? 0}</strong>
           </span>
 
-          {(totals?.unreadLeads ?? 0) > 0 ? (
-            <button
-              type="button"
-              className="pw-stat-chip pw-stat-unread"
-              data-testid="world-unread-jump"
-              onClick={onJumpUnreadLead}
-              title={isEn ? 'Jump to finished unread Lead' : '一键打开好了未读的主控'}
-            >
-              <strong>
-                ✓ {totals?.unreadLeads} {isEn ? 'Ready' : '好了'}
-              </strong>
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className={
+              (totals?.unreadLeads ?? 0) > 0
+                ? 'pw-stat-chip pw-stat-unread'
+                : 'pw-stat-chip pw-stat-quota'
+            }
+            data-testid="world-unread-jump"
+            data-active={
+              readyDrawerTab === 'ready' || readyDrawerTab === 'leads' ? 'true' : undefined
+            }
+            onClick={() => onOpenReadyDrawer('ready')}
+            title={isEn ? 'View all finished & ready sessions' : '查看所有好了的会话与主控状态'}
+          >
+            <strong>
+              {(totals?.unreadLeads ?? 0) > 0
+                ? `✓ ${totals?.unreadLeads} ${isEn ? 'Ready' : '好了'}`
+                : isEn
+                  ? '✓ Ready'
+                  : '✓ 好了'}
+            </strong>
+          </button>
 
           {(totals?.attentionCount ?? 0) > 0 ? (
             <button
               type="button"
               className="pw-stat-chip pw-stat-alert"
               data-testid="world-attention-jump"
-              onClick={onJumpAttention}
+              data-active={readyDrawerTab === 'attention' ? 'true' : undefined}
+              onClick={() => onOpenReadyDrawer('attention')}
+              title={isEn ? 'View all sessions needing your decision' : '查看所有待拍板会话'}
             >
               <span className="pw-dot pw-dot-warn" />
               <strong>! {totals?.attentionCount}</strong>

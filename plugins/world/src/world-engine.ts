@@ -6,6 +6,13 @@ import type {
   SessionCreatedInfo,
   SessionTopologyInfo,
 } from '@ai-pier/core/plugin';
+import {
+  isMeaningfulDeliverySummary,
+  loadBuildingSessionsForRequest,
+  ownerFromPrincipal,
+  readCursorPrincipal,
+  type WorldBuildingSessionsResponse,
+} from './building-sessions.ts';
 import { resolveWorldCapabilities } from './capabilities.ts';
 import { markSessionsReadBatched, readSessionReadCursorsBatched } from './read-cursors.ts';
 import {
@@ -29,16 +36,6 @@ interface CachedSnapshot {
 }
 
 const DEFAULT_CACHE_MS = 1200;
-
-function ownerFromPrincipal(principal?: PluginPrincipal): string {
-  if (!principal || principal.role === 'admin') return 'default';
-  return principal.id;
-}
-
-function readCursorPrincipal(principal?: PluginPrincipal): string | undefined {
-  if (!principal || principal.role === 'admin') return undefined;
-  return principal.id;
-}
 
 function ownerFromEvent(event: PierEvent): string {
   const clean = event.ownerId?.trim();
@@ -75,13 +72,6 @@ export class WorldEngine {
     this.sessionOwners.set(sessionId, ownerId);
   }
 
-  /**
-   * Resolves the real principal owner for lifecycle hooks (`HumanSendLifecycleEvent` /
-   * `SessionCreatedInfo`) which do not carry `principalId` directly: checks observed
-   * session ownership (and fork lineage) first so non-admin user activity never leaks
-   * into the admin `'default'` bucket, falling back to `'default'` only for admin or
-   * unattributed single-user sessions.
-   */
   private resolveLifecycleOwner(
     sessionId: string,
     sourceSessionId?: string,
@@ -89,10 +79,9 @@ export class WorldEngine {
     const known =
       this.sessionOwners.get(sessionId) ??
       (sourceSessionId ? this.sessionOwners.get(sourceSessionId) : undefined);
-    if (known && known !== 'default') {
-      return { ownerId: known, principalId: known };
-    }
-    return { ownerId: 'default', principalId: undefined };
+    return known && known !== 'default'
+      ? { ownerId: known, principalId: known }
+      : { ownerId: 'default', principalId: undefined };
   }
 
   private bumpRevision(ownerId?: string): void {
@@ -111,6 +100,26 @@ export class WorldEngine {
       if (oldestKey) this.queueCounts.delete(oldestKey);
     }
     this.queueCounts.set(sessionId, Math.min(20, nextCount));
+  }
+
+  private recordDeliveryIfMeaningful(
+    ownerId: string,
+    sessionId: string,
+    kind: 'turn_completed' | 'approval_resolved',
+    at: string,
+  ): void {
+    const meta = this.sessionMeta.get(sessionId);
+    if (!meta || !isMeaningfulDeliverySummary(meta.focusText)) return;
+    this.store.appendDelivery({
+      ownerId,
+      buildingKey: meta.groupKey,
+      buildingTitle: meta.buildingTitle,
+      sessionId,
+      workerTitle: meta.workerTitle,
+      kind,
+      summary: meta.focusText!.trim(),
+      at,
+    });
   }
 
   private maybeUnlockAchievement(ownerId: string, achievementId: string): void {
@@ -173,7 +182,6 @@ export class WorldEngine {
 
     if (event.type === 'turn.completed') {
       this.runningSessions.delete(event.sessionId);
-      const lastTool = this.activeTools.get(event.sessionId);
       this.activeTools.delete(event.sessionId);
       this.store.markSessionCompleted(ownerId, event.sessionId, event.observedAt);
       const currentQ = this.queueCounts.get(event.sessionId) ?? 0;
@@ -186,16 +194,12 @@ export class WorldEngine {
           xpDelta: 25,
           completedTurnsDelta: 1,
         });
-        this.store.appendDelivery({
+        this.recordDeliveryIfMeaningful(
           ownerId,
-          buildingKey: meta.groupKey,
-          buildingTitle: meta.buildingTitle,
-          sessionId: event.sessionId,
-          workerTitle: meta.workerTitle,
-          kind: 'turn_completed',
-          summary: meta.focusText || (lastTool ? `Completed via ${lastTool}` : 'Turn delivered'),
-          at: event.observedAt,
-        });
+          event.sessionId,
+          'turn_completed',
+          event.observedAt,
+        );
       }
       this.store.recordProgress({
         ownerId,
@@ -224,16 +228,12 @@ export class WorldEngine {
           xpDelta: 40,
           resolvedApprovalsDelta: 1,
         });
-        this.store.appendDelivery({
+        this.recordDeliveryIfMeaningful(
           ownerId,
-          buildingKey: meta.groupKey,
-          buildingTitle: meta.buildingTitle,
-          sessionId: event.sessionId,
-          workerTitle: meta.workerTitle,
-          kind: 'approval_resolved',
-          summary: meta.focusText || 'Approval cleared',
-          at: event.observedAt,
-        });
+          event.sessionId,
+          'approval_resolved',
+          event.observedAt,
+        );
       }
       this.store.recordProgress({
         ownerId,
@@ -477,6 +477,7 @@ export class WorldEngine {
     });
 
     const buildingBySession = new Map<string, string>();
+    if (this.sessionMeta.size > 4000) this.sessionMeta.clear();
     for (const building of built.buildings) {
       if (building.kind !== 'overflow') {
         this.store.recordBuildingGrowth({
@@ -493,19 +494,6 @@ export class WorldEngine {
           workerTitle: worker.title,
           ...(worker.focusText && { focusText: worker.focusText }),
         });
-      }
-    }
-    if (this.sessionMeta.size > 4000) {
-      this.sessionMeta.clear();
-      for (const building of built.buildings) {
-        for (const worker of building.workers) {
-          this.sessionMeta.set(worker.sessionId, {
-            groupKey: building.groupKey,
-            buildingTitle: building.title,
-            workerTitle: worker.title,
-            ...(worker.focusText && { focusText: worker.focusText }),
-          });
-        }
       }
     }
 
@@ -537,7 +525,10 @@ export class WorldEngine {
     const today = this.store.getDailyStats(ownerId);
     const achievements = this.store.listAchievements(ownerId);
     const recentEvents = this.store.listFeed(ownerId, 16);
-    const recentDeliveries = this.store.listDeliveries(ownerId, 16);
+    const recentDeliveries = this.store
+      .listDeliveries(ownerId, 24)
+      .filter((d) => isMeaningfulDeliverySummary(d.summary))
+      .slice(0, 16);
 
     const capabilities = resolveWorldCapabilities({
       hasTopologyHook: Boolean(this.host.readSessionTopology),
@@ -588,5 +579,19 @@ export class WorldEngine {
     });
 
     return snapshot;
+  }
+
+  async listBuildingSessions(
+    request: unknown,
+    groupKey: string,
+  ): Promise<WorldBuildingSessionsResponse> {
+    return loadBuildingSessionsForRequest({
+      host: this.host,
+      request,
+      groupKey,
+      listFallbackReads: (ownerId) => this.store.listSessionReads(ownerId),
+      queueCounts: this.queueCounts,
+      activeTools: this.activeTools,
+    });
   }
 }

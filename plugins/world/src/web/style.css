@@ -1,5 +1,6 @@
 @import '@ai-pier/react/primitives.css';
 @import './drawer-modal.css';
+@import './inspector-drawer.css';
 @import './session-quota.css';
 @import './codex-tooltip.css';
 @import './lead-dock.css';

@@ -542,7 +542,9 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   assert.notEqual(gameDuty.icon, promoDuty.icon);
 
   // Completing a turn marks idle session unread via native Session.lastCompletedAt
-  // until Core markSessionsRead advances the unified read cursor
+  // until Core markSessionsRead advances the unified read cursor.
+  // Boilerplate turns without real focus text must NOT pollute recentDeliveries;
+  // real focus text IS preserved.
   const completedAt = new Date(Date.now() - 5_000).toISOString();
   currentSessions = [
     { ...sampleSession, lastCompletedAt: completedAt, activity: { state: 'idle' } },
@@ -557,10 +559,38 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   });
   const unreadSnap = await engine.buildSnapshot();
   assert.equal(unreadSnap.buildings[0]?.workers[0]?.unread, true);
-  assert.ok(
-    unreadSnap.recentDeliveries.length >= 1,
-    'expected real turn.completed to record a persisted delivery digest item',
+  assert.equal(
+    unreadSnap.recentDeliveries.length,
+    0,
+    'boilerplate turn without focusText must not record "Turn delivered" noise',
   );
+  // Real focusText on running session IS recorded when turn completes
+  currentSessions = [
+    {
+      ...sampleSession,
+      activity: { state: 'running', focus: { text: 'Completed gateway routing audit' } },
+    },
+  ];
+  engine.handleEvent({
+    cursor: 9.2,
+    type: 'session.updated',
+    sessionId: sampleSession.id,
+    agent: 'agy',
+    source: 'native',
+    observedAt: new Date().toISOString(),
+  });
+  await engine.buildSnapshot();
+  engine.handleEvent({
+    cursor: 9.5,
+    type: 'turn.completed',
+    sessionId: sampleSession.id,
+    agent: 'agy',
+    source: 'native',
+    observedAt: new Date().toISOString(),
+  });
+  const realDigestSnap = await engine.buildSnapshot();
+  assert.equal(realDigestSnap.recentDeliveries.length, 1);
+  assert.equal(realDigestSnap.recentDeliveries[0]?.summary, 'Completed gateway routing audit');
   await engine.markSessionsRead(undefined, [sampleSession.id]);
   const readSnap = await engine.buildSnapshot();
   assert.equal(readSnap.buildings[0]?.workers[0]?.unread, undefined);

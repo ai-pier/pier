@@ -36,6 +36,17 @@ export async function registerWorldServer(
         return { snapshot };
       });
 
+      api.get<{ Querystring: { groupKey?: unknown } }>(
+        '/plugins/world/building-sessions',
+        async (req) => {
+          const groupKey = typeof req.query?.groupKey === 'string' ? req.query.groupKey.trim() : '';
+          if (!groupKey || groupKey.length > 260) {
+            throw new PierError('invalid_request', '缺少有效的建筑 groupKey 参数', 400);
+          }
+          return engine.listBuildingSessions(req, groupKey);
+        },
+      );
+
       api.patch<{ Body: unknown }>('/plugins/world/preferences', async (req) => {
         const parsed = worldPreferencesPatchSchema.safeParse(req.body ?? {});
         if (!parsed.success) {

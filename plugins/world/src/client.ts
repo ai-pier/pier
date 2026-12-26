@@ -1,3 +1,4 @@
+import type { WorldBuildingSessionsResponse } from './inspector-helpers.ts';
 import type {
   WorldBuildingLayout,
   WorldLayoutPut,
@@ -34,6 +35,18 @@ export class WorldClient {
       '/api/plugins/world/snapshot',
     );
     return res.snapshot;
+  }
+
+  async getBuildingSessions(
+    groupKey: string,
+    signal?: AbortSignal,
+  ): Promise<WorldBuildingSessionsResponse> {
+    const qs = new URLSearchParams({ groupKey }).toString();
+    return sendRequest<WorldBuildingSessionsResponse>(
+      this.requester,
+      `/api/plugins/world/building-sessions?${qs}`,
+      signal ? { signal } : undefined,
+    );
   }
 
   async updatePreferences(patch: WorldPreferencesPatch): Promise<WorldProfile> {

@@ -21,8 +21,9 @@ import { WorldCodexModal, type WorldCodexTab } from './WorldCodexModal.tsx';
 import { WorldHoverCard } from './WorldHoverCard.tsx';
 import { WorldHud, type WorldScope } from './WorldHud.tsx';
 import { WorldInspectorDrawer } from './WorldInspectorDrawer.tsx';
-import { WorldLeadDock, applyOptimisticMarkRead, extractLeadEntries } from './WorldLeadDock.tsx';
+import { applyOptimisticMarkRead } from './WorldLeadDock.tsx';
 import { WorldQuotaPanel } from './WorldQuotaPanel.tsx';
+import { WorldReadyDrawer, type WorldReadyDrawerTab } from './WorldReadyDrawer.tsx';
 import { WorldReportModal } from './WorldReportModal.tsx';
 import { WorldSessionOverlay } from './WorldSessionOverlay.tsx';
 import { WorldStageFooter } from './WorldStageFooter.tsx';
@@ -73,6 +74,7 @@ export function WorldView({
   const [editMode, setEditMode] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
+  const [readyDrawerTab, setReadyDrawerTab] = useState<WorldReadyDrawerTab | null>(null);
   const [codexTab, setCodexTab] = useState<WorldCodexTab | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
 
@@ -214,6 +216,7 @@ export function WorldView({
   const handleInspectWorker = useCallback(
     (building: WorldBuilding, worker: WorldWorker) => {
       setQuotaOpen(false);
+      setReadyDrawerTab(null);
       setMenuOpen(false);
       setSelectedBuildingId(building.id);
       setActiveSession({ building, worker });
@@ -231,6 +234,7 @@ export function WorldView({
     const ctrl = new WorldCanvasController(canvas, {
       onSelectBuilding(building) {
         setQuotaOpen(false);
+        setReadyDrawerTab(null);
         setMenuOpen(false);
         setActiveSession(null);
         setSelectedBuildingId(building?.id ?? null);
@@ -341,29 +345,12 @@ export function WorldView({
     }
   };
 
-  const handleJumpAttention = () => {
-    if (!snapshot) return;
-    const attnBuilding = snapshot.buildings.find((b) => b.attentionCount > 0);
-    if (!attnBuilding) return;
-    const attnWorker =
-      attnBuilding.workers.find((w) => w.state === 'approval' || w.hasAttention) ??
-      attnBuilding.workers[0];
-    if (attnWorker) {
-      handleInspectWorker(attnBuilding, attnWorker);
-    } else {
-      setSelectedBuildingId(attnBuilding.id);
-      controllerRef.current?.focusBuilding(attnBuilding.id);
-    }
-  };
-
-  const handleJumpUnreadLead = () => {
-    if (!snapshot) return;
-    const unread = extractLeadEntries(snapshot, isEn).find(
-      (entry) => Boolean(entry.worker.unread) && entry.worker.state !== 'working',
-    );
-    if (unread) {
-      handleInspectWorker(unread.building, unread.worker);
-    }
+  const handleOpenReadyDrawer = (tab: 'ready' | 'attention') => {
+    setQuotaOpen(false);
+    setMenuOpen(false);
+    setSelectedBuildingId(null);
+    setActiveSession(null);
+    setReadyDrawerTab((prev) => (prev === tab ? null : tab));
   };
 
   const selectedBuilding = useMemo(
@@ -414,16 +401,17 @@ export function WorldView({
         scope={scope}
         visibleBuildingCount={displaySnapshot?.buildings.length ?? 0}
         totalBuildingCount={snapshot?.buildings.length ?? 0}
+        readyDrawerTab={readyDrawerTab}
         quotaOpen={quotaOpen}
         menuOpen={menuOpen}
         editMode={editMode}
         powerSave={powerSave}
         soundEnabled={soundEnabled}
         onToggleSkin={(skin) => void handleToggleSkin(skin)}
-        onJumpAttention={handleJumpAttention}
-        onJumpUnreadLead={handleJumpUnreadLead}
+        onOpenReadyDrawer={handleOpenReadyDrawer}
         onToggleQuota={() => {
           setQuotaOpen((prev) => !prev);
+          setReadyDrawerTab(null);
           setMenuOpen(false);
           setSelectedBuildingId(null);
           setActiveSession(null);
@@ -500,21 +488,6 @@ export function WorldView({
           </div>
         ) : null}
 
-        {snapshot && !editMode && !activeSessionTarget ? (
-          <WorldLeadDock
-            snapshot={snapshot}
-            skin={activeSkin}
-            theme={theme}
-            isEn={isEn}
-            leadsOnly={leadsOnly}
-            activeSessionId={activeSession?.worker.sessionId ?? null}
-            onToggleLeadsOnly={() => setLeadsOnly((prev) => !prev)}
-            onSelectLead={handleInspectWorker}
-            onMarkAllRead={handleMarkSessionsRead}
-            onOpenCapabilities={() => setCodexTab('capabilities')}
-          />
-        ) : null}
-
         <WorldStageFooter
           latestEventLabel={latestEventLabel}
           telemetry={telemetry}
@@ -538,6 +511,19 @@ export function WorldView({
             onInspectWorker={handleInspectWorker}
             onClose={() => setQuotaOpen(false)}
           />
+        ) : readyDrawerTab && snapshot ? (
+          <WorldReadyDrawer
+            snapshot={snapshot}
+            activeTab={readyDrawerTab}
+            skin={activeSkin}
+            isEn={isEn}
+            leadsOnly={leadsOnly}
+            onChangeTab={setReadyDrawerTab}
+            onToggleLeadsOnly={() => setLeadsOnly((prev) => !prev)}
+            onSelectSession={handleInspectWorker}
+            onMarkAllRead={handleMarkSessionsRead}
+            onClose={() => setReadyDrawerTab(null)}
+          />
         ) : activeSessionTarget ? (
           <WorldSessionOverlay
             sdkClient={sdkClient}
@@ -556,13 +542,14 @@ export function WorldView({
           />
         ) : selectedBuilding ? (
           <WorldInspectorDrawer
+            api={api}
             building={selectedBuilding}
-            deliveries={snapshot?.recentDeliveries ?? []}
             highlightedSessionId={null}
             skin={activeSkin}
             isEn={isEn}
             onClose={() => setSelectedBuildingId(null)}
             onInspectWorker={(worker) => handleInspectWorker(selectedBuilding, worker)}
+            onMarkSessionsRead={handleMarkSessionsRead}
           />
         ) : null}
       </div>

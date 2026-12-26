@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isMeaningfulDeliverySummary } from '../inspector-helpers.ts';
 import { getAchievementTitle, type WorldSkin, type WorldSnapshot } from '../model.ts';
 import { renderDailyReportPoster } from './report-poster.ts';
 import { getSkinCopy } from './themes.ts';
@@ -25,9 +26,12 @@ export function WorldReportModal({
   const [copiedDigest, setCopiedDigest] = useState(false);
   const copy = getSkinCopy(skin, isEn);
 
+  const realDeliveries = snapshot.recentDeliveries.filter((d) =>
+    isMeaningfulDeliverySummary(d.summary),
+  );
   const digestRows =
-    snapshot.recentDeliveries.length > 0
-      ? snapshot.recentDeliveries.slice(0, 8)
+    realDeliveries.length > 0
+      ? realDeliveries.slice(0, 8)
       : snapshot.buildings
           .filter((b) => b.kind !== 'overflow' && (b.completedTurns > 0 || b.activeCount > 0))
           .slice(0, 6)

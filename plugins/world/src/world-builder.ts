@@ -54,10 +54,14 @@ const ACTIVE_COOLDOWN_MAX_AHEAD_MS = 24 * 3600_000;
 const RECENT_FAILURE_WINDOW_MS = 2 * 3600_000;
 const RECENT_LEAD_UNREAD_MS = 30 * 60_000;
 
-function deriveWorkspaceTitle(cwd: string): string {
+export function deriveWorkspaceTitle(cwd: string): string {
   const trimmed = cwd.replace(/[\\/]+$/, '');
   if (!trimmed) return 'Workspace';
   return basename(trimmed) || trimmed;
+}
+
+export function resolveSessionGroupKey(session: Session, topo?: SessionTopologyInfo): string {
+  return topo?.groupId ? `group:${topo.groupId}` : `cwd:${session.cwd || 'workspace'}`;
 }
 
 export function isActiveQuotaCooldown(session: Session, nowMs: number): boolean {
@@ -149,7 +153,7 @@ function computeBuildingGrowth(input: {
   };
 }
 
-function workerPriority(worker: WorldWorker): number {
+export function workerPriority(worker: WorldWorker): number {
   let score = 0;
   if (worker.role === 'lead') score += 450;
   if (worker.state === 'approval') score += 300;
@@ -159,6 +163,85 @@ function workerPriority(worker: WorldWorker): number {
   else if (worker.state === 'failed') score += 160;
   if (worker.queuedCount > 0) score += 80;
   return score;
+}
+
+export interface BuildSingleWorkerInput {
+  session: Session;
+  topo?: SessionTopologyInfo;
+  sessionAttentions: readonly AttentionItem[];
+  readRecord?: WorldSessionReadRecord;
+  readCursors?: Readonly<Record<string, string>>;
+  queueCounts: ReadonlyMap<string, number>;
+  activeTools?: ReadonlyMap<string, string>;
+  nowMs: number;
+}
+
+export function buildWorkerFromSession(input: BuildSingleWorkerInput): WorldWorker {
+  const { session, topo, sessionAttentions, readRecord, readCursors, queueCounts, activeTools } =
+    input;
+  const cooldown = isActiveQuotaCooldown(session, input.nowMs);
+  const hasAttention =
+    (!cooldown && sessionAttentions.length > 0) ||
+    session.activity.state === 'waiting-approval' ||
+    session.activity.state === 'waiting-input';
+  const state = classifyWorkerState(session, hasAttention, cooldown);
+  const role: WorldWorker['role'] =
+    topo?.role === 'lead'
+      ? 'lead'
+      : topo?.role === 'managed_child' || topo?.isManagedChild
+        ? 'child'
+        : 'member';
+  const queuedCount = Math.max(session.activity.queuedCount ?? 0, queueCounts.get(session.id) ?? 0);
+  const effectiveProvider = session.provider;
+  const lastCompletedAt = session.lastCompletedAt ?? readRecord?.lastCompletedAt ?? undefined;
+  const coreReadAt =
+    readCursors && Object.hasOwn(readCursors, session.id) ? readCursors[session.id] : undefined;
+  const lastReadAt = coreReadAt ?? readRecord?.lastReadAt ?? undefined;
+  let unread = false;
+  if (state !== 'working') {
+    if (lastCompletedAt) {
+      const compMs = Date.parse(lastCompletedAt);
+      const readMs = lastReadAt ? Date.parse(lastReadAt) : Number.NaN;
+      if (Number.isFinite(compMs) && (!Number.isFinite(readMs) || compMs > readMs)) {
+        unread = true;
+      }
+    } else if (role === 'lead' && state === 'idle' && !lastReadAt) {
+      const updMs = Date.parse(session.updatedAt);
+      if (Number.isFinite(updMs) && input.nowMs - updMs <= RECENT_LEAD_UNREAD_MS) {
+        unread = true;
+      }
+    }
+  }
+  const activeTool =
+    state === 'working' ? (session.activity.activeTool ?? activeTools?.get(session.id)) : undefined;
+  const workPhase =
+    state === 'working' ? classifyWorkPhase(activeTool, session.activity.focus?.text) : undefined;
+  return {
+    sessionId: session.id,
+    title: session.customTitle?.trim() || session.title || session.nativeId,
+    agent: session.agent,
+    agentLabel: agentName(session.agent, session.agentLabel),
+    ...(session.model && { model: session.model }),
+    ...(session.effort && { effort: session.effort }),
+    ...(effectiveProvider && { provider: effectiveProvider }),
+    role,
+    state,
+    ...(workPhase && { workPhase }),
+    ...(activeTool && { activeTool }),
+    ...(unread && { unread: true }),
+    ...(lastCompletedAt && { lastCompletedAt }),
+    ...(session.activity.focus?.text && { focusText: session.activity.focus.text }),
+    ...(session.device?.name && { deviceName: session.device.name }),
+    queuedCount,
+    hasAttention,
+    ...(sessionAttentions[0]?.summary && { attentionSummary: sessionAttentions[0].summary }),
+    ...(cooldown &&
+      session.lastFailure?.resetsAt && { cooldownResetsAt: session.lastFailure.resetsAt }),
+    ...(cooldown && session.lastFailure?.detail && { cooldownReason: session.lastFailure.detail }),
+    ...(topo?.accentColor && { topologyAccentColor: topo.accentColor }),
+    ...(topo?.badge && { topologyBadge: topo.badge }),
+    updatedAt: session.updatedAt,
+  };
 }
 
 function buildingPriority(building: WorldBuilding): number {
@@ -228,84 +311,18 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
   const rawBuildings: WorldBuilding[] = [];
 
   for (const group of groups.values()) {
-    const workers: WorldWorker[] = group.sessions.map((session) => {
-      const topo = input.topology.get(session.id);
-      const sessionAttentions = attentionBySession.get(session.id) ?? [];
-      const cooldown = isActiveQuotaCooldown(session, input.nowMs);
-      const hasAttention =
-        (!cooldown && sessionAttentions.length > 0) ||
-        session.activity.state === 'waiting-approval' ||
-        session.activity.state === 'waiting-input';
-      const state = classifyWorkerState(session, hasAttention, cooldown);
-      const role: WorldWorker['role'] =
-        topo?.role === 'lead'
-          ? 'lead'
-          : topo?.role === 'managed_child' || topo?.isManagedChild
-            ? 'child'
-            : 'member';
-      const queuedCount = Math.max(
-        session.activity.queuedCount ?? 0,
-        input.queueCounts.get(session.id) ?? 0,
-      );
-      const effectiveProvider = session.provider;
-      const readRec = readMap.get(session.id);
-      const lastCompletedAt = session.lastCompletedAt ?? readRec?.lastCompletedAt ?? undefined;
-      const coreReadAt =
-        input.readCursors && Object.hasOwn(input.readCursors, session.id)
-          ? input.readCursors[session.id]
-          : undefined;
-      const lastReadAt = coreReadAt ?? readRec?.lastReadAt ?? undefined;
-      let unread = false;
-      if (state !== 'working') {
-        if (lastCompletedAt) {
-          const compMs = Date.parse(lastCompletedAt);
-          const readMs = lastReadAt ? Date.parse(lastReadAt) : Number.NaN;
-          if (Number.isFinite(compMs) && (!Number.isFinite(readMs) || compMs > readMs)) {
-            unread = true;
-          }
-        } else if (role === 'lead' && state === 'idle' && !lastReadAt) {
-          const updMs = Date.parse(session.updatedAt);
-          if (Number.isFinite(updMs) && input.nowMs - updMs <= RECENT_LEAD_UNREAD_MS) {
-            unread = true;
-          }
-        }
-      }
-      const activeTool =
-        state === 'working'
-          ? (session.activity.activeTool ?? input.activeTools?.get(session.id))
-          : undefined;
-      const workPhase =
-        state === 'working'
-          ? classifyWorkPhase(activeTool, session.activity.focus?.text)
-          : undefined;
-      return {
-        sessionId: session.id,
-        title: session.customTitle?.trim() || session.title || session.nativeId,
-        agent: session.agent,
-        agentLabel: agentName(session.agent, session.agentLabel),
-        ...(session.model && { model: session.model }),
-        ...(session.effort && { effort: session.effort }),
-        ...(effectiveProvider && { provider: effectiveProvider }),
-        role,
-        state,
-        ...(workPhase && { workPhase }),
-        ...(activeTool && { activeTool }),
-        ...(unread && { unread: true }),
-        ...(lastCompletedAt && { lastCompletedAt }),
-        ...(session.activity.focus?.text && { focusText: session.activity.focus.text }),
-        ...(session.device?.name && { deviceName: session.device.name }),
-        queuedCount,
-        hasAttention,
-        ...(sessionAttentions[0]?.summary && { attentionSummary: sessionAttentions[0].summary }),
-        ...(cooldown &&
-          session.lastFailure?.resetsAt && { cooldownResetsAt: session.lastFailure.resetsAt }),
-        ...(cooldown &&
-          session.lastFailure?.detail && { cooldownReason: session.lastFailure.detail }),
-        ...(topo?.accentColor && { topologyAccentColor: topo.accentColor }),
-        ...(topo?.badge && { topologyBadge: topo.badge }),
-        updatedAt: session.updatedAt,
-      };
-    });
+    const workers: WorldWorker[] = group.sessions.map((session) =>
+      buildWorkerFromSession({
+        session,
+        topo: input.topology.get(session.id),
+        sessionAttentions: attentionBySession.get(session.id) ?? [],
+        readRecord: readMap.get(session.id),
+        readCursors: input.readCursors,
+        queueCounts: input.queueCounts,
+        activeTools: input.activeTools,
+        nowMs: input.nowMs,
+      }),
+    );
 
     workers.sort((a, b) => {
       const diff = workerPriority(b) - workerPriority(a);
