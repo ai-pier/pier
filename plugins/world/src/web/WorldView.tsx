@@ -9,6 +9,7 @@ import {
   type WorldSnapshot,
   type WorldWorker,
 } from '../model.ts';
+import { buildWorldQuotaViewModel } from '../quota-view-model.ts';
 import { getSkinCopy } from './themes.ts';
 import {
   INITIAL_WORLD_TELEMETRY,
@@ -385,10 +386,10 @@ export function WorldView({
     };
   }, [activeSession, snapshot]);
 
-  const minQuotaPct =
-    quotaOverview.minRemainingPercent !== undefined
-      ? Math.round(quotaOverview.minRemainingPercent)
-      : null;
+  const quotaModel = useMemo(
+    () => buildWorldQuotaViewModel(quotaOverview, isEn),
+    [quotaOverview, isEn],
+  );
 
   const latestEvent = snapshot?.recentEvents[0];
   const latestEventLabel = latestEvent ? formatFeedEventLabel(latestEvent, activeSkin, isEn) : null;
@@ -407,12 +408,12 @@ export function WorldView({
         levelInfo={snapshot?.level}
         totals={snapshot?.totals}
         capabilities={snapshot?.capabilities}
+        quotaModel={quotaModel}
         activeSkin={activeSkin}
         isEn={isEn}
         scope={scope}
         visibleBuildingCount={displaySnapshot?.buildings.length ?? 0}
         totalBuildingCount={snapshot?.buildings.length ?? 0}
-        minQuotaPct={minQuotaPct}
         quotaOpen={quotaOpen}
         menuOpen={menuOpen}
         editMode={editMode}
@@ -527,6 +528,7 @@ export function WorldView({
         {quotaOpen && snapshot ? (
           <WorldQuotaPanel
             quota={quotaOverview}
+            quotaModel={quotaModel}
             capabilities={snapshot.capabilities}
             buildings={snapshot.buildings}
             skin={activeSkin}

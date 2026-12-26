@@ -1,5 +1,6 @@
 import type { WorldCapabilities } from '../capabilities.ts';
 import type { WorldLevelInfo, WorldSkin, WorldSnapshot } from '../model.ts';
+import { formatQuotaPercent, type WorldQuotaViewModel } from '../quota-view-model.ts';
 
 export type WorldScope = 'active' | 'all';
 
@@ -7,12 +8,12 @@ interface WorldHudProps {
   levelInfo?: WorldLevelInfo;
   totals?: WorldSnapshot['totals'];
   capabilities?: WorldCapabilities;
+  quotaModel?: WorldQuotaViewModel;
   activeSkin: WorldSkin;
   isEn: boolean;
   scope: WorldScope;
   visibleBuildingCount: number;
   totalBuildingCount: number;
-  minQuotaPct: number | null;
   quotaOpen: boolean;
   menuOpen: boolean;
   editMode: boolean;
@@ -37,12 +38,12 @@ export function WorldHud({
   levelInfo,
   totals,
   capabilities,
+  quotaModel,
   activeSkin,
   isEn,
   scope,
   visibleBuildingCount,
   totalBuildingCount,
-  minQuotaPct,
   quotaOpen,
   menuOpen,
   editMode,
@@ -62,14 +63,33 @@ export function WorldHud({
   onToggleSound,
   onRefresh,
 }: WorldHudProps) {
+  const hudChips = quotaModel?.hudChips ?? [];
   const quotaDegraded =
     capabilities?.quotaStatus === 'no_provider' &&
-    minQuotaPct === null &&
+    hudChips.length === 0 &&
     (totals?.cooldownReactors ?? 0) === 0;
+  const quotaTone =
+    (totals?.cooldownReactors ?? 0) > 0 || quotaModel?.overallTone === 'cooldown'
+      ? 'cooldown'
+      : quotaModel?.overallTone === 'danger'
+        ? 'danger'
+        : undefined;
+  const quotaTooltip = quotaDegraded
+    ? isEn
+      ? 'Live quota extension not enabled (click for details)'
+      : '未启用实时额度扩展（点击查看说明）'
+    : hudChips.length > 0
+      ? hudChips.map((chip) => chip.tooltip).join('\n')
+      : isEn
+        ? 'Live quota & cooldown monitor'
+        : '实时额度与冷却监控';
+  const visibleChips = hudChips.slice(0, 2);
+  const extraChipCount = Math.max(0, hudChips.length - visibleChips.length);
   const degradedCount =
     (capabilities && !capabilities.hasLeadRoles && capabilities.topologyStatus === 'no_provider'
       ? 1
       : 0) + (capabilities?.quotaStatus === 'no_provider' ? 1 : 0);
+
   return (
     <header className="pw-hud" data-testid="world-hud">
       <div className="pw-hud-left">
@@ -163,27 +183,44 @@ export function WorldHud({
             data-testid="world-quota-toggle"
             data-active={quotaOpen ? 'true' : undefined}
             data-degraded={quotaDegraded ? 'true' : undefined}
-            data-tone={
-              minQuotaPct !== null && minQuotaPct <= 20
-                ? 'danger'
-                : (totals?.cooldownReactors ?? 0) > 0
-                  ? 'cooldown'
-                  : undefined
-            }
-            title={
-              quotaDegraded
-                ? isEn
-                  ? 'Live quota extension not enabled (click for details)'
-                  : '未启用实时额度扩展（点击查看说明）'
-                : isEn
-                  ? 'Live quota & cooldown monitor'
-                  : '实时额度与冷却监控'
-            }
+            data-tone={quotaTone}
+            title={quotaTooltip}
             onClick={onToggleQuota}
           >
             <span>⚡</span>
-            <span>{isEn ? 'Quota' : '额度'}</span>
-            {minQuotaPct !== null ? <strong>{minQuotaPct}%</strong> : null}
+            {visibleChips.length > 0 ? (
+              <span className="pw-quota-chip-list">
+                {visibleChips.map((chip) => (
+                  <span
+                    key={chip.runtimeKey}
+                    className="pw-quota-rt-chip"
+                    data-runtime={chip.runtimeKey}
+                    data-tone={chip.tone}
+                  >
+                    <span className="pw-quota-rt-dot" style={{ background: chip.accentColor }} />
+                    <span className="pw-quota-rt-name">{chip.title}</span>
+                    <strong className="pw-quota-rt-val">
+                      {chip.exhausted
+                        ? 'CD'
+                        : chip.percent !== undefined
+                          ? `${chip.isWeekly ? (isEn ? 'W ' : '周') : ''}${formatQuotaPercent(chip.percent)}`
+                          : '--'}
+                    </strong>
+                    {visibleChips.length === 1 && chip.secondaryHint ? (
+                      <span className="pw-quota-rt-secondary" data-tone={chip.secondaryHint.tone}>
+                        {chip.secondaryHint.shortLabel}{' '}
+                        {formatQuotaPercent(chip.secondaryHint.percent)}
+                      </span>
+                    ) : null}
+                  </span>
+                ))}
+                {extraChipCount > 0 ? (
+                  <span className="pw-quota-rt-extra">+{extraChipCount}</span>
+                ) : null}
+              </span>
+            ) : (
+              <span>{isEn ? 'Quota' : '额度'}</span>
+            )}
           </button>
 
           <button

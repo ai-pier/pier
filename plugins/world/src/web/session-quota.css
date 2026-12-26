@@ -1,4 +1,4 @@
-/* Official @ai-pier/react PierSessionOverlay & PierQuotaPanel Skin Integration */
+/* Official @ai-pier/react PierSessionOverlay & Runtime Quota Monitor Skin Integration */
 
 .pw-root [data-pier-hud] {
   --pier-hud-surface: var(--bg-elevated);
@@ -94,12 +94,352 @@
   border-bottom: 1px solid var(--tone-danger-border);
 }
 
-/* Official PierQuotaPanel embedded inside Pier World drawer */
-.pw-official-qpanel {
-  border: 0;
-  padding: 0;
-  background: transparent;
-  box-shadow: none;
+/* Per-runtime HUD quota chips */
+.pw-quota-chip-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pw-quota-rt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.pw-quota-rt-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pw-quota-rt-name {
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.pw-quota-rt-val {
+  font-family: var(--font-mono);
+  color: var(--ink-primary);
+}
+
+.pw-quota-rt-chip[data-tone='warn'] .pw-quota-rt-val {
+  color: var(--tone-attention);
+}
+
+.pw-quota-rt-chip[data-tone='danger'] .pw-quota-rt-val {
+  color: var(--tone-danger);
+}
+
+.pw-quota-rt-chip[data-tone='cooldown'] .pw-quota-rt-val {
+  color: var(--pw-cooldown);
+}
+
+.pw-quota-rt-secondary {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--ink-muted);
+}
+
+.pw-quota-rt-secondary[data-tone='warn'] {
+  background: var(--tone-attention-bg);
+  border-color: var(--tone-attention-border);
+  color: var(--tone-attention);
+}
+
+.pw-quota-rt-secondary[data-tone='danger'] {
+  background: var(--tone-danger-bg);
+  border-color: var(--tone-danger-border);
+  color: var(--tone-danger);
+}
+
+.pw-quota-rt-secondary[data-tone='cooldown'] {
+  background: var(--pw-cooldown-bg);
+  border-color: var(--pw-cooldown);
+  color: var(--pw-cooldown);
+}
+
+.pw-quota-rt-extra {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+/* Runtime-distinguished Quota Drawer */
+.pw-quota-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.pw-quota-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pw-quota-tab:hover {
+  background: var(--bg-hover);
+}
+
+.pw-quota-tab[data-active='true'] {
+  background: var(--pw-accent-soft);
+  border-color: var(--pw-accent);
+  color: var(--pw-accent-ink);
+}
+
+.pw-quota-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pw-quota-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+}
+
+.pw-quota-card[data-exhausted='true'] {
+  border-color: var(--pw-cooldown);
+}
+
+.pw-quota-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pw-quota-card-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.pw-quota-card-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.pw-quota-sources-tag,
+.pw-quota-plan-tag,
+.pw-quota-device-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--ink-secondary);
+}
+
+.pw-quota-device-tag {
+  font-family: var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.pw-quota-head-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.pw-quota-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+}
+
+.pw-quota-pill[data-tone='ok'] {
+  background: var(--pw-ok-bg);
+  border-color: var(--pw-ok);
+  color: var(--pw-ok);
+}
+
+.pw-quota-pill[data-tone='warn'] {
+  background: var(--tone-attention-bg);
+  border-color: var(--tone-attention-border);
+  color: var(--tone-attention);
+}
+
+.pw-quota-pill[data-tone='danger'] {
+  background: var(--tone-danger-bg);
+  border-color: var(--tone-danger-border);
+  color: var(--tone-danger);
+}
+
+.pw-quota-pill[data-tone='cooldown'] {
+  background: var(--pw-cooldown-bg);
+  border-color: var(--pw-cooldown);
+  color: var(--pw-cooldown);
+}
+
+.pw-quota-pools {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.pw-quota-pool {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pw-quota-pool[data-multi='true'] {
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.pw-quota-pool-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.pw-quota-pool-headline {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--pw-ok);
+}
+
+.pw-quota-pool-headline[data-tone='warn'] {
+  color: var(--tone-attention);
+}
+
+.pw-quota-pool-headline[data-tone='danger'] {
+  color: var(--tone-danger);
+}
+
+.pw-quota-pool-headline[data-tone='cooldown'] {
+  color: var(--pw-cooldown);
+}
+
+.pw-quota-win-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pw-quota-win-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.pw-quota-horizon-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.pw-quota-horizon-tag[data-horizon='weekly'] {
+  background: var(--pw-accent-soft);
+  border-color: var(--pw-accent);
+  color: var(--pw-accent-ink);
+}
+
+.pw-quota-win-value {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-primary);
+  text-align: right;
+}
+
+.pw-quota-win-reset {
+  font-family: var(--font-sans);
+  color: var(--ink-muted);
+}
+
+.pw-quota-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.pw-quota-bar-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--pw-ok);
+  transition: width 220ms ease;
+}
+
+.pw-quota-bar-fill[data-tone='warn'] {
+  background: var(--tone-attention);
+}
+
+.pw-quota-bar-fill[data-tone='danger'] {
+  background: var(--tone-danger);
+}
+
+.pw-quota-bar-fill[data-tone='cooldown'] {
+  background: var(--pw-cooldown);
+}
+
+.pw-quota-card-hint,
+.pw-quota-loading {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.pw-quota-hidden-note {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--ink-muted);
+  text-align: center;
 }
 
 .pw-cooling-section {
@@ -116,6 +456,10 @@
 }
 
 @media (max-width: 720px) {
+  .pw-quota-rt-secondary {
+    display: none;
+  }
+
   .pw-session-overlay {
     padding: 0;
   }

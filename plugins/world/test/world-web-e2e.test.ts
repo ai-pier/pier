@@ -564,6 +564,204 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       }
       await page.locator('[data-testid="world-quota-toggle"]').click();
 
+      // 3b) Mock live multi-runtime /api/quota/overview (Agy App + Agy CLI merged, Codex separate, unsupported hidden)
+      const mockResetSoonIso = new Date(Date.now() - 5_000).toISOString();
+      const mockResetWeekIso = new Date(Date.now() + 5 * 86_400_000).toISOString();
+      await page.route('**/api/quota/overview*', async (route) => {
+        const agyWindows = [
+          {
+            id: 'Gemini Models:gemini-weekly',
+            label: 'Gemini Models · Weekly Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Gemini Models', modelIds: ['gemini-pro'] },
+            metric: { kind: 'percent', usedPercent: 20.4, remainingPercent: 79.6 },
+            resetsAt: mockResetWeekIso,
+          },
+          {
+            id: 'Gemini Models:gemini-5h',
+            label: 'Gemini Models · Five Hour Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Gemini Models', modelIds: ['gemini-pro'] },
+            metric: { kind: 'percent', usedPercent: 1.6, remainingPercent: 98.4 },
+            resetsAt: mockResetSoonIso,
+          },
+          {
+            id: 'Claude and GPT models:3p-weekly',
+            label: 'Claude and GPT models · Weekly Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Claude and GPT models', modelIds: ['claude'] },
+            metric: { kind: 'percent', usedPercent: 77.8, remainingPercent: 22.2 },
+            resetsAt: mockResetWeekIso,
+          },
+          {
+            id: 'Claude and GPT models:3p-5h',
+            label: 'Claude and GPT models · Five Hour Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Claude and GPT models', modelIds: ['claude'] },
+            metric: { kind: 'percent', usedPercent: 0, remainingPercent: 100 },
+          },
+        ];
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            available: true,
+            hasProvider: true,
+            supportedChannelCount: 3,
+            items: [
+              {
+                deviceId: 'dev-local',
+                status: 'ready',
+                views: [
+                  {
+                    target: {
+                      deviceId: 'dev-local',
+                      sourceBindingId: 'agy-app.local',
+                      owner: { kind: 'provider', providerId: 'proxy-unsupported' },
+                      quotaScopeId: 'scope-proxy',
+                    },
+                    capabilities: { passive: false, active: 'unsupported' },
+                    current: { kind: 'unavailable', reason: 'unsupported' },
+                    freshness: 'stale',
+                    connectivity: 'online',
+                    fetchedAt: new Date().toISOString(),
+                  },
+                  {
+                    target: {
+                      deviceId: 'dev-local',
+                      sourceBindingId: 'agy-app.local',
+                      owner: { kind: 'runtime', agent: 'agy-app' },
+                      quotaScopeId: 'scope-agy-shared',
+                    },
+                    capabilities: { passive: false, active: 'supported' },
+                    current: {
+                      kind: 'available',
+                      snapshot: {
+                        version: 1,
+                        target: {
+                          deviceId: 'dev-local',
+                          sourceBindingId: 'agy-app.local',
+                          owner: { kind: 'runtime', agent: 'agy-app' },
+                          quotaScopeId: 'scope-agy-shared',
+                        },
+                        label: 'Agy App',
+                        observedAt: new Date().toISOString(),
+                        completeness: 'complete',
+                        windows: agyWindows,
+                      },
+                    },
+                    freshness: 'fresh',
+                    connectivity: 'online',
+                    fetchedAt: new Date().toISOString(),
+                  },
+                  {
+                    target: {
+                      deviceId: 'dev-local',
+                      sourceBindingId: 'agy.local',
+                      owner: { kind: 'runtime', agent: 'agy' },
+                      quotaScopeId: 'scope-agy-shared',
+                    },
+                    capabilities: { passive: false, active: 'supported' },
+                    current: {
+                      kind: 'available',
+                      snapshot: {
+                        version: 1,
+                        target: {
+                          deviceId: 'dev-local',
+                          sourceBindingId: 'agy.local',
+                          owner: { kind: 'runtime', agent: 'agy' },
+                          quotaScopeId: 'scope-agy-shared',
+                        },
+                        label: 'Agy CLI',
+                        observedAt: new Date().toISOString(),
+                        completeness: 'complete',
+                        windows: agyWindows,
+                      },
+                    },
+                    freshness: 'fresh',
+                    connectivity: 'online',
+                    fetchedAt: new Date().toISOString(),
+                  },
+                  {
+                    target: {
+                      deviceId: 'dev-local',
+                      sourceBindingId: 'codex.local',
+                      owner: { kind: 'runtime', agent: 'codex' },
+                      quotaScopeId: 'scope-codex',
+                    },
+                    capabilities: { passive: false, active: 'supported' },
+                    current: {
+                      kind: 'available',
+                      snapshot: {
+                        version: 1,
+                        target: {
+                          deviceId: 'dev-local',
+                          sourceBindingId: 'codex.local',
+                          owner: { kind: 'runtime', agent: 'codex' },
+                          quotaScopeId: 'scope-codex',
+                        },
+                        label: 'Codex',
+                        observedAt: new Date().toISOString(),
+                        completeness: 'complete',
+                        windows: [
+                          {
+                            id: 'codex-weekly',
+                            label: 'Weekly Limit Remaining',
+                            metric: { kind: 'percent', usedPercent: 32, remainingPercent: 68 },
+                            resetsAt: mockResetWeekIso,
+                          },
+                          {
+                            id: 'codex-5h',
+                            label: 'Five Hour Limit Remaining',
+                            metric: { kind: 'percent', usedPercent: 8, remainingPercent: 92 },
+                          },
+                        ],
+                      },
+                    },
+                    freshness: 'fresh',
+                    connectivity: 'online',
+                    fetchedAt: new Date().toISOString(),
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+      });
+      await page.locator('[data-testid="world-quota-toggle"]').click();
+      const quotaPanel = page.locator('[data-testid="world-quota-panel"]');
+      await quotaPanel.waitFor({ state: 'visible' });
+      await quotaPanel.getByRole('button', { name: /刷新|Refresh/ }).click();
+      await quotaPanel
+        .locator('[data-testid="world-quota-card"]')
+        .first()
+        .waitFor({ state: 'visible' });
+      assert.equal(
+        await quotaPanel.locator('[data-testid="world-quota-card"]').count(),
+        2,
+        'expected Agy App+CLI merged into 1 card and Codex as 2nd separate card (unsupported hidden)',
+      );
+      const quotaText = (await quotaPanel.innerText()) || '';
+      assert.ok(quotaText.includes('App + CLI'), 'expected merged App + CLI tag on Agy card');
+      assert.ok(quotaText.includes('79.6%'), 'expected Agy Gemini weekly 79.6%');
+      assert.ok(quotaText.includes('68%'), 'expected separate Codex weekly 68%');
+      assert.ok(!quotaText.includes('即将重置后重置'), 'must not render duplicate resetting text');
+      const hudQuotaText =
+        (await page.locator('[data-testid="world-quota-toggle"]').innerText()) || '';
+      assert.ok(
+        hudQuotaText.includes('Agy') && hudQuotaText.includes('79.6%'),
+        `HUD must show Agy 79.6%, got ${hudQuotaText}`,
+      );
+      assert.ok(
+        hudQuotaText.includes('Codex') && hudQuotaText.includes('68%'),
+        `HUD must show Codex 68%, got ${hudQuotaText}`,
+      );
+      // Verify runtime filter tab isolates Codex cleanly
+      await quotaPanel.locator('[data-testid="world-quota-tab-runtime:codex"]').click();
+      assert.equal(await quotaPanel.locator('[data-testid="world-quota-card"]').count(), 1);
+      await quotaPanel.getByRole('tab', { name: /全部|All/ }).click();
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-quota-multi-runtime.png') });
+      }
+      await page.unroute('**/api/quota/overview*');
+      await page.locator('[data-testid="world-quota-toggle"]').click();
+
       // 3) Click Attention jump -> opens IN-WORLD Session Command Overlay WITHOUT leaving ?view=world:world!
       await page.locator('[data-testid="world-attention-jump"]').click();
       const sessionPanel = page.locator('[data-testid="world-session-panel"]');
@@ -724,6 +922,172 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         page.url().includes('view=world%3Aworld') || page.url().includes('view=world:world'),
         `expected mobile browser Back to return straight to Pier World, got ${page.url()}`,
       );
+
+      // Verify 390px mobile multi-runtime quota HUD + drawer (Agy merged + Codex separate, zero horizontal overflow)
+      const mobileResetSoon = new Date(Date.now() - 5_000).toISOString();
+      const mobileResetWeek = new Date(Date.now() + 5 * 86_400_000).toISOString();
+      await page.route('**/api/quota/overview*', async (route) => {
+        const agyWindows = [
+          {
+            id: 'Gemini Models:gemini-weekly',
+            label: 'Gemini Models · Weekly Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Gemini Models', modelIds: ['gemini-pro'] },
+            metric: { kind: 'percent', usedPercent: 20.4, remainingPercent: 79.6 },
+            resetsAt: mobileResetWeek,
+          },
+          {
+            id: 'Gemini Models:gemini-5h',
+            label: 'Gemini Models · Five Hour Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Gemini Models', modelIds: ['gemini-pro'] },
+            metric: { kind: 'percent', usedPercent: 1.6, remainingPercent: 98.4 },
+            resetsAt: mobileResetSoon,
+          },
+          {
+            id: 'Claude and GPT models:3p-weekly',
+            label: 'Claude and GPT models · Weekly Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Claude and GPT models', modelIds: ['claude'] },
+            metric: { kind: 'percent', usedPercent: 77.8, remainingPercent: 22.2 },
+            resetsAt: mobileResetWeek,
+          },
+          {
+            id: 'Claude and GPT models:3p-5h',
+            label: 'Claude and GPT models · Five Hour Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Claude and GPT models', modelIds: ['claude'] },
+            metric: { kind: 'percent', usedPercent: 0, remainingPercent: 100 },
+          },
+        ];
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            available: true,
+            hasProvider: true,
+            supportedChannelCount: 3,
+            items: [
+              {
+                deviceId: 'dev-local',
+                status: 'ready',
+                views: [
+                  {
+                    target: {
+                      deviceId: 'dev-local',
+                      sourceBindingId: 'agy-app.local',
+                      owner: { kind: 'runtime', agent: 'agy-app' },
+                      quotaScopeId: 'scope-agy-shared',
+                    },
+                    capabilities: { passive: false, active: 'supported' },
+                    current: {
+                      kind: 'available',
+                      snapshot: {
+                        version: 1,
+                        target: {
+                          deviceId: 'dev-local',
+                          sourceBindingId: 'agy-app.local',
+                          owner: { kind: 'runtime', agent: 'agy-app' },
+                          quotaScopeId: 'scope-agy-shared',
+                        },
+                        label: 'Agy App',
+                        observedAt: new Date().toISOString(),
+                        completeness: 'complete',
+                        windows: agyWindows,
+                      },
+                    },
+                    freshness: 'fresh',
+                    connectivity: 'online',
+                    fetchedAt: new Date().toISOString(),
+                  },
+                  {
+                    target: {
+                      deviceId: 'dev-local',
+                      sourceBindingId: 'agy.local',
+                      owner: { kind: 'runtime', agent: 'agy' },
+                      quotaScopeId: 'scope-agy-shared',
+                    },
+                    capabilities: { passive: false, active: 'supported' },
+                    current: {
+                      kind: 'available',
+                      snapshot: {
+                        version: 1,
+                        target: {
+                          deviceId: 'dev-local',
+                          sourceBindingId: 'agy.local',
+                          owner: { kind: 'runtime', agent: 'agy' },
+                          quotaScopeId: 'scope-agy-shared',
+                        },
+                        label: 'Agy CLI',
+                        observedAt: new Date().toISOString(),
+                        completeness: 'complete',
+                        windows: agyWindows,
+                      },
+                    },
+                    freshness: 'fresh',
+                    connectivity: 'online',
+                    fetchedAt: new Date().toISOString(),
+                  },
+                  {
+                    target: {
+                      deviceId: 'dev-local',
+                      sourceBindingId: 'codex.local',
+                      owner: { kind: 'runtime', agent: 'codex' },
+                      quotaScopeId: 'scope-codex',
+                    },
+                    capabilities: { passive: false, active: 'supported' },
+                    current: {
+                      kind: 'available',
+                      snapshot: {
+                        version: 1,
+                        target: {
+                          deviceId: 'dev-local',
+                          sourceBindingId: 'codex.local',
+                          owner: { kind: 'runtime', agent: 'codex' },
+                          quotaScopeId: 'scope-codex',
+                        },
+                        label: 'Codex',
+                        observedAt: new Date().toISOString(),
+                        completeness: 'complete',
+                        windows: [
+                          {
+                            id: 'codex-weekly',
+                            label: 'Weekly Limit Remaining',
+                            metric: { kind: 'percent', usedPercent: 32, remainingPercent: 68 },
+                            resetsAt: mobileResetWeek,
+                          },
+                          {
+                            id: 'codex-5h',
+                            label: 'Five Hour Limit Remaining',
+                            metric: { kind: 'percent', usedPercent: 8, remainingPercent: 92 },
+                          },
+                        ],
+                      },
+                    },
+                    freshness: 'fresh',
+                    connectivity: 'online',
+                    fetchedAt: new Date().toISOString(),
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+      });
+      await page.locator('[data-testid="world-quota-toggle"]').click();
+      const mobileQuota = page.locator('[data-testid="world-quota-panel"]');
+      await mobileQuota.waitFor({ state: 'visible' });
+      await mobileQuota.getByRole('button', { name: /刷新|Refresh/ }).click();
+      await mobileQuota
+        .locator('[data-testid="world-quota-card"]')
+        .first()
+        .waitFor({ state: 'visible' });
+      assert.equal(await mobileQuota.locator('[data-testid="world-quota-card"]').count(), 2);
+      const mobileOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      assert.ok(mobileOverflow <= 2, `mobile quota HUD/drawer overflowed by ${mobileOverflow}px`);
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'mobile-quota-multi-runtime.png') });
+      }
+      await page.unroute('**/api/quota/overview*');
+      await page.locator('[data-testid="world-quota-toggle"]').click();
     }
 
     if (q.name === 'desktop-light-farm' && captureDir) {
