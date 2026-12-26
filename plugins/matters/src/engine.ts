@@ -405,7 +405,8 @@ export class RecursiveDelegationEngine {
 
   handleHumanSendLifecycle(event: HumanSendLifecycleEvent, recovering = false) {
     if (this.closed) return;
-    const { sessionId, requestId } = event;
+    const { sessionId } = event;
+    const requestId = event.submissionId ?? event.requestId;
     if (event.phase === 'dispatching') this.humanSendPendingSince.set(sessionId, Date.now());
     return this.enqueueEventWork(async () => {
       const incoming = await this.store.listDelegations({
@@ -446,6 +447,20 @@ export class RecursiveDelegationEngine {
           (previous.state !== 'dispatching' && previous.state !== 'unknown' && !queuedDrainUpdate)
         )
           continue;
+        if (
+          queuedDrainUpdate &&
+          event.phase === 'failed' &&
+          !event.deliveryUnknown &&
+          (event.code === 'turn_not_active' ||
+            event.code === 'turn_not_steerable' ||
+            event.code === 'send_in_progress' ||
+            event.code === 'session_in_use' ||
+            event.code === 'device_offline')
+        ) {
+          // Transient pre-delivery drain/steer rejection leaves the queued item in the daemon queue.
+          // Preserve the queued delegation input so review cannot complete before the item drains.
+          continue;
+        }
         const input: DelegationInput =
           event.phase === 'delivered'
             ? {
@@ -454,7 +469,9 @@ export class RecursiveDelegationEngine {
                 delivery: event.delivery ?? previous.delivery,
                 turnId: event.receipt.turnId,
                 queuedId: event.receipt.queuedId,
-                clientMessageId: event.receipt.clientMessageId ?? previous.clientMessageId,
+                clientMessageId:
+                  event.receipt.clientMessageId ??
+                  (event.requestId !== requestId ? event.requestId : previous.clientMessageId),
               }
             : {
                 ...previous,

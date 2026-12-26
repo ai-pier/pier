@@ -119,7 +119,11 @@ export function consumed(input: DelegationInput, detail: Detail | undefined, eve
     (m) => m.role === 'user' && !m.provisional && m.sourceMessageId === key,
   );
   const directTurn =
-    input.turnId ?? (event?.requestId === input.requestId ? event.turnId : undefined);
+    input.turnId ??
+    (event?.requestId === input.requestId ||
+    (input.clientMessageId !== undefined && event?.requestId === input.clientMessageId)
+      ? event.turnId
+      : undefined);
   const turnId = source?.turnId ?? (queued ? undefined : directTurn);
   if (!turnId) {
     // A cached terminal can predate this send. On histories without turn IDs,

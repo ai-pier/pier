@@ -14,7 +14,7 @@ import type {
   PluginPostgresDatabaseContext,
   PluginSqlExecutor,
 } from '@ai-pier/core/plugin';
-import { blocksReview, isSupervisorBusy } from '../src/child-round.ts';
+import { blocksReview, consumed, isSupervisorBusy } from '../src/child-round.ts';
 import { callback } from '../src/callback-state.ts';
 import { RecursiveDelegationEngine } from '../src/engine.ts';
 import { contributeGlobalMemoryDelta } from '../src/global-memory-contributor.ts';
@@ -1002,4 +1002,174 @@ test('R2 P1-C: stale running detail snapshot arriving after turn.completed never
   const updated = store.requireDelegation(del.id);
   assert.equal(updated.pendingCallback, false);
   assert.equal(callback(updated).delivery?.phase, 'delivered');
+});
+
+test('E10: queued human input X steered via sendNow attempt S merges by submissionId and consumes cleanly once', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'matters-e10-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new MattersStore(dir);
+  t.after(() => store.close());
+
+  const supId = 'codex.src.e10-sup';
+  const childId = 'codex.src.e10-child';
+  const matter = store.createMatter({ title: 'E10 Matter' });
+  store.assignSession(matter.id, { sessionId: supId, role: 'coordinator' });
+  store.assignSession(matter.id, { sessionId: childId, role: 'member' });
+  const del = store.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: supId,
+    childSessionId: childId,
+    goal: 'Handle queued sendNow steer submission identity',
+    dispatchMode: 'work',
+  });
+
+  const originalRequestId = 'req-queue-X';
+  const steerAttemptId = 'req-steer-S';
+  let reviewCallbacks = 0;
+
+  const childDetail: Detail = {
+    session: {
+      id: childId,
+      nativeId: 'e10-child',
+      agent: 'codex',
+      source: 'native',
+      cwd: dir,
+      title: 'Child',
+      updatedAt: '2026-12-27T05:40:00.000Z',
+      activity: { state: 'idle' },
+    },
+    access: { mode: 'reply' },
+    messages: [
+      {
+        id: 'm-user-s',
+        role: 'user',
+        text: 'Please also verify edge case',
+        turnId: 'turn-T1',
+        sourceMessageId: steerAttemptId,
+      },
+      {
+        id: 'm-asst-s',
+        role: 'assistant',
+        text: 'Verified edge case cleanly.',
+        turnId: 'turn-T1',
+      },
+    ],
+    turns: [{ id: 'turn-T1', status: 'completed' }],
+  } as unknown as Detail;
+
+  const supSession = makeSession(supId, { state: 'idle' });
+  const host = {
+    listSessions: async () => ({
+      sessions: [supSession, childDetail.session],
+      issues: [],
+    }),
+    readSession: async (id: string) =>
+      id === childId ? childDetail : id === supId ? makeDetail(supSession) : undefined,
+    readOperation: async () => undefined,
+    sendSystemMessage: async (sid: string) => {
+      reviewCallbacks += 1;
+      return {
+        sessionId: sid,
+        nativeId: sid,
+        turnId: 'sup-turn-1',
+      };
+    },
+    emitPluginEvent: () => {},
+    notifyWorkspaceChange: () => {},
+    log: () => {},
+  } as unknown as PierPluginServerHost;
+
+  const engine = new RecursiveDelegationEngine(store, host, { coalesceMs: 10 });
+  t.after(() => engine.close());
+
+  // 1. Human queues message X while child is running.
+  await engine.handleHumanSendLifecycle({
+    sessionId: childId,
+    requestId: originalRequestId,
+    submissionId: originalRequestId,
+    principalId: 'user-a',
+    phase: 'dispatching',
+    delivery: 'queue',
+    textPreview: 'Please also verify edge case',
+  });
+  await engine.handleHumanSendLifecycle({
+    sessionId: childId,
+    requestId: originalRequestId,
+    submissionId: originalRequestId,
+    principalId: 'user-a',
+    phase: 'delivered',
+    delivery: 'queue',
+    receipt: {
+      sessionId: childId,
+      nativeId: 'e10-child',
+      clientMessageId: originalRequestId,
+      queued: true,
+      queuedId: 'q-e10-1',
+    },
+  });
+
+  // 2. Transient pre-delivery steer rejection leaves X intact in the queue (must NOT mark X failed).
+  await engine.handleHumanSendLifecycle({
+    sessionId: childId,
+    requestId: 'req-steer-transient',
+    submissionId: originalRequestId,
+    principalId: 'user-a',
+    phase: 'failed',
+    code: 'turn_not_active',
+  });
+  let inputs = store.listDelegationInputs(del.id);
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0]?.requestId, originalRequestId);
+  assert.equal(inputs[0]?.state, 'delivered');
+  assert.equal(inputs[0]?.queuedId, 'q-e10-1');
+
+  // 3. sendNow steers with deterministic attempt ID S carrying stable submissionId X.
+  await engine.handleHumanSendLifecycle({
+    sessionId: childId,
+    requestId: steerAttemptId,
+    submissionId: originalRequestId,
+    principalId: 'user-a',
+    phase: 'dispatching',
+    delivery: 'steer',
+    textPreview: 'Please also verify edge case',
+  });
+  await engine.handleHumanSendLifecycle({
+    sessionId: childId,
+    requestId: steerAttemptId,
+    submissionId: originalRequestId,
+    principalId: 'user-a',
+    phase: 'delivered',
+    delivery: 'steer',
+    receipt: {
+      sessionId: childId,
+      nativeId: 'e10-child',
+      turnId: 'turn-T1',
+      clientMessageId: steerAttemptId,
+    },
+  });
+
+  // Must merge in-place onto single submission X (zero duplicate S input) with clientMessageId = S.
+  inputs = store.listDelegationInputs(del.id);
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0]?.requestId, originalRequestId);
+  assert.equal(inputs[0]?.clientMessageId, steerAttemptId);
+  assert.equal(inputs[0]?.turnId, 'turn-T1');
+  assert.equal(inputs[0]?.queuedId, undefined);
+  assert.equal(consumed(inputs[0]!, childDetail), true);
+
+  // 4. Child turn completes -> input X is consumed, delegation transitions to reviewing and fires 1 callback.
+  await engine.handleEvent({
+    cursor: 10,
+    type: 'turn.completed',
+    sessionId: childId,
+    agent: 'codex',
+    source: 'native',
+    observedAt: '2026-12-27T05:40:05.000Z',
+    turnId: 'turn-T1',
+  });
+  await engine.flushSupervisor(supId);
+
+  assert.equal(store.listDelegationInputs(del.id).length, 0);
+  assert.equal(store.requireDelegation(del.id).status, 'reviewing');
+  assert.equal(reviewCallbacks, 1);
 });
