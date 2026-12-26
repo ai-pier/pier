@@ -158,14 +158,18 @@ export function searchSqliteShortTermsBounded(
      WHERE session_id = ?
      ORDER BY created_at_ms DESC, message_seq DESC, message_id DESC`,
   );
+  const singleSessionCountStmt = db.prepare(
+    'SELECT COUNT(*) AS cnt FROM search_messages WHERE session_id = ?',
+  );
 
   let visibleScanned = 0;
   const scanBucket = (bucketIds: string[]): boolean => {
     if (bucketIds.length === 1) {
-      const rows = singleSessionStmt.iterate(
-        bucketIds[0]!,
-      ) as unknown as Iterable<SearchMessageDbRow>;
+      const sid = bucketIds[0]!;
+      const rows = singleSessionStmt.iterate(sid) as unknown as Iterable<SearchMessageDbRow>;
+      let scannedInSession = 0;
       for (const row of rows) {
+        scannedInSession += 1;
         visibleScanned += 1;
         if (visibleScanned > SHORT_TERM_RECENT_WINDOW) return true;
         const lowerContent = row.content.toLowerCase();
@@ -178,7 +182,13 @@ export function searchSqliteShortTermsBounded(
           createdAt: row.created_at,
           content: row.content,
         });
-        return hits.length >= limit;
+        if (hits.length >= limit) return true;
+        // Charge remaining messages in this session against the 4,000-row recency window
+        // so SQLite matches PostgreSQL's exact `LIMIT 4000` pre-dedup boundary (R3).
+        const countRow = singleSessionCountStmt.get(sid) as { cnt?: number } | undefined;
+        const sessionTotal = Number(countRow?.cnt ?? scannedInSession);
+        visibleScanned += Math.max(0, sessionTotal - scannedInSession);
+        return visibleScanned >= SHORT_TERM_RECENT_WINDOW;
       }
       return false;
     }

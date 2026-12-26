@@ -1757,3 +1757,65 @@ test('R2-merge cap: same-version full + tail overlay with new message never grow
     1,
   );
 });
+
+test('R3 (SQLite + PGlite): >200 short-word 4,000-row window accounts for remaining rows in matched single-session buckets and excludes row #4001 identically to PG', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-track77-r3-window-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sqliteStorage = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await sqliteStorage.close();
+  });
+
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+  });
+  const pgHub = createPostgresHubStorage({
+    executor: pg,
+    schema: 'public',
+    stateDir: join(dir, 'pg-state'),
+  });
+  await pgHub.init();
+  t.after(async () => {
+    await pgHub.close();
+  });
+  const pgStorage = pgHub.sessionSearch!;
+
+  // 201 distinct-updatedAt visible sessions, 20 messages each (4,020 total rows):
+  // - Session 0 (newest): newest message matches `go` -> remaining 19 rows MUST still count toward 4,000 budget
+  // - Sessions 1..199: 199 x 20 = 3,980 non-matching rows (total 4,000 rows covered by sessions 0..199)
+  // - Session 200 (oldest): newest message (global row #4001) matches `go` -> MUST be excluded by both SQLite and PG
+  const visible = new Set<string>();
+  const topBaseMs = Date.parse('2026-12-27T10:00:00.000Z');
+  for (let s = 0; s < 201; s += 1) {
+    const sid = `s-win-${String(s).padStart(3, '0')}`;
+    visible.add(sid);
+    const sessionMs = topBaseMs - s * 60_000;
+    const sessionUpdatedAt = new Date(sessionMs).toISOString();
+    const rows = Array.from({ length: 20 }, (_, m) => ({
+      messageId: `m-${String(m).padStart(2, '0')}`,
+      role: 'user' as const,
+      createdAt: new Date(sessionMs - (19 - m) * 1_000).toISOString(),
+      content:
+        (s === 0 || s === 200) && m === 19
+          ? `match go on session ${s}`
+          : `non matching filler ${s}-${m}`,
+    }));
+    await sqliteStorage.upsertSession(sid, sessionUpdatedAt, rows);
+    await pgStorage.upsertSession(sid, sessionUpdatedAt, rows);
+  }
+
+  const sqRes = await sqliteStorage.search({ query: 'go', visibleSessionIds: visible, limit: 20 });
+  const pgRes = await pgStorage.search({ query: 'go', visibleSessionIds: visible, limit: 20 });
+
+  assert.equal(pgRes.hits.length, 1, 'PGlite must exclude row #4001 beyond 4,000-row window');
+  assert.equal(sqRes.hits.length, 1, 'SQLite must exclude row #4001 beyond 4,000-row window');
+  assert.deepEqual(
+    sqRes.hits.map((h) => ({ sessionId: h.sessionId, messageId: h.messageId })),
+    pgRes.hits.map((h) => ({ sessionId: h.sessionId, messageId: h.messageId })),
+  );
+  assert.equal(sqRes.hits[0]!.sessionId, 's-win-000');
+});
