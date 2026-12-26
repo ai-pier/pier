@@ -131,6 +131,7 @@ export function WorldOverlayPanels({
         />
       ) : activeSessionTarget ? (
         <WorldSessionOverlay
+          api={api}
           sdkClient={sdkClient}
           pushOverlayLayer={pushOverlayLayer}
           building={activeSessionTarget.building}
@@ -138,6 +139,7 @@ export function WorldOverlayPanels({
           skin={activeSkin}
           theme={theme}
           isEn={isEn}
+          onSwitchWorker={(nextWorker) => onInspectWorker(activeSessionTarget.building, nextWorker)}
           onBack={onBackSession}
           onClose={onCloseSession}
           onActionSettled={onActionSettled}

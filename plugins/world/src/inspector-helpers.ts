@@ -99,19 +99,70 @@ export function resolveEffectiveReadyTab(
   return tab;
 }
 
-/** Filters displayed map buildings for Lead-First (`leads`), `active`, or `all` scopes. */
+/**
+ * Filters displayed map buildings & workers for Lead-First (`leads`), `active`, or `all` scopes.
+ * In `leads` mode, non-lead sub-workers and their cooldown/queue indicators are strictly excluded
+ * from map rendering and lead-scoped totals so non-leads never leak into Lead-Only mode.
+ */
 export function filterSnapshotByScope(
   snapshot: WorldSnapshot | null,
   scope: WorldScopeMode,
 ): WorldSnapshot | null {
   if (!snapshot) return null;
   if (scope === 'leads') {
-    const withLeads = snapshot.buildings.filter(
-      (b) => b.kind !== 'overflow' && b.workers.some((w) => w.role === 'lead'),
-    );
+    const withLeads = snapshot.buildings
+      .filter((b) => b.kind !== 'overflow' && b.workers.some((w) => w.role === 'lead'))
+      .map((b) => {
+        const leadWorkers = b.workers.filter((w) => w.role === 'lead');
+        const activeCount = leadWorkers.filter((w) => w.state === 'working').length;
+        const attentionCount = leadWorkers.filter(
+          (w) => w.state === 'approval' || w.hasAttention,
+        ).length;
+        const cooldownLeads = leadWorkers.filter((w) => w.state === 'cooldown');
+        const queuedCount = leadWorkers.reduce((sum, w) => sum + w.queuedCount, 0);
+        const earliestCooldownResetAt = cooldownLeads
+          .map((w) => w.cooldownResetsAt)
+          .filter((v): v is string => Boolean(v))
+          .sort()[0];
+        const status: typeof b.status =
+          attentionCount > 0
+            ? 'attention'
+            : cooldownLeads.length > 0
+              ? 'cooldown'
+              : activeCount > 0
+                ? 'active'
+                : 'idle';
+        return {
+          ...b,
+          leadWorker: leadWorkers[0] ?? b.leadWorker,
+          workers: leadWorkers,
+          activeCount,
+          attentionCount,
+          queuedCount,
+          cooldownCount: cooldownLeads.length,
+          earliestCooldownResetAt,
+          status,
+        };
+      });
+
+    const leadWorkersAll = withLeads.flatMap((b) => b.workers);
     return {
       ...snapshot,
-      buildings: withLeads.length > 0 ? withLeads : snapshot.buildings.slice(0, 6),
+      buildings: withLeads,
+      totals: {
+        ...snapshot.totals,
+        renderedBuildings: withLeads.length,
+        renderedWorkers: leadWorkersAll.length,
+        activeWorkers: leadWorkersAll.filter((w) => w.state === 'working').length,
+        // Keep global pending-approval count visible in HUD so blocked child approvals are never silently missed.
+        attentionCount: snapshot.totals.attentionCount,
+        queuedMessages: leadWorkersAll.reduce((s, w) => s + w.queuedCount, 0),
+        cooldownReactors: leadWorkersAll.filter((w) => w.state === 'cooldown').length,
+        leadCount: leadWorkersAll.length,
+        workingLeads: leadWorkersAll.filter((w) => w.state === 'working').length,
+        unreadLeads: leadWorkersAll.filter((w) => Boolean(w.unread) && w.state !== 'working')
+          .length,
+      },
     };
   }
   if (scope === 'all') return snapshot;

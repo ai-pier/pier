@@ -7,7 +7,12 @@ import {
   formatRelativeTime,
   isMeaningfulDeliverySummary,
 } from '../src/building-sessions.ts';
-import { resolveEffectiveReadyTab, resolveEffectiveWorldScope } from '../src/inspector-helpers.ts';
+import {
+  filterSnapshotByScope,
+  resolveEffectiveReadyTab,
+  resolveEffectiveWorldScope,
+} from '../src/inspector-helpers.ts';
+import type { WorldSnapshot } from '../src/model.ts';
 
 test('isMeaningfulDeliverySummary filters boilerplate turn/tool strings and preserves real summaries', () => {
   assert.equal(isMeaningfulDeliverySummary('Turn delivered'), false);
@@ -137,4 +142,122 @@ test('scope and quick-drawer tab dynamically respect topology/lead plugin ON vs 
   assert.equal(resolveEffectiveReadyTab(false, 'active'), 'active');
   assert.equal(resolveEffectiveReadyTab(false, 'attention'), 'attention');
   assert.equal(resolveEffectiveReadyTab(false, null), null);
+});
+
+test('filterSnapshotByScope(leads) strips all non-lead workers, non-lead cooldowns, and standalone buildings', () => {
+  const nowIso = new Date().toISOString();
+  const baseSnap = {
+    generatedAt: nowIso,
+    revision: 1,
+    buildings: [
+      {
+        id: 'group:m1',
+        groupKey: 'group:m1',
+        title: 'Core Matter',
+        kind: 'matter',
+        level: 3,
+        growthXp: 400,
+        nextLevelXp: 800,
+        growthProgress: 0.5,
+        ageDays: 4,
+        completedTurns: 10,
+        gridX: 8,
+        gridY: 8,
+        customPlaced: false,
+        workers: [
+          {
+            sessionId: 's-lead',
+            title: 'Core Lead',
+            agent: 'codex',
+            agentLabel: 'Codex',
+            role: 'lead',
+            state: 'idle',
+            unread: true,
+            queuedCount: 0,
+            hasAttention: false,
+            updatedAt: nowIso,
+          },
+          {
+            sessionId: 's-sub-cd',
+            title: 'Cooling Worker',
+            agent: 'codex',
+            agentLabel: 'Codex',
+            role: 'member',
+            state: 'cooldown',
+            cooldownResetsAt: new Date(Date.now() + 600_000).toISOString(),
+            queuedCount: 2,
+            hasAttention: false,
+            updatedAt: nowIso,
+          },
+        ],
+        totalSessions: 2,
+        activeCount: 0,
+        attentionCount: 0,
+        queuedCount: 2,
+        cooldownCount: 1,
+        status: 'cooldown',
+        updatedAt: nowIso,
+      },
+      {
+        id: 'cwd:/tmp/standalone',
+        groupKey: 'cwd:/tmp/standalone',
+        title: 'Standalone',
+        kind: 'workspace',
+        level: 1,
+        growthXp: 20,
+        nextLevelXp: 120,
+        growthProgress: 0.1,
+        ageDays: 1,
+        completedTurns: 0,
+        gridX: 15,
+        gridY: 8,
+        customPlaced: false,
+        workers: [
+          {
+            sessionId: 's-alone',
+            title: 'Standalone Worker',
+            agent: 'codex',
+            agentLabel: 'Codex',
+            role: 'member',
+            state: 'working',
+            queuedCount: 0,
+            hasAttention: false,
+            updatedAt: nowIso,
+          },
+        ],
+        totalSessions: 1,
+        activeCount: 1,
+        attentionCount: 0,
+        queuedCount: 0,
+        cooldownCount: 0,
+        status: 'active',
+        updatedAt: nowIso,
+      },
+    ],
+    totals: {
+      totalSessions: 3,
+      renderedWorkers: 3,
+      totalBuildings: 2,
+      renderedBuildings: 2,
+      activeWorkers: 1,
+      attentionCount: 0,
+      queuedMessages: 2,
+      cooldownReactors: 1,
+      onlineDevices: 1,
+      leadCount: 1,
+      workingLeads: 0,
+      unreadLeads: 1,
+    },
+  } as unknown as WorldSnapshot;
+
+  const filtered = filterSnapshotByScope(baseSnap, 'leads')!;
+  assert.equal(filtered.buildings.length, 1);
+  assert.equal(filtered.buildings[0]?.id, 'group:m1');
+  assert.equal(filtered.buildings[0]?.workers.length, 1);
+  assert.equal(filtered.buildings[0]?.workers[0]?.role, 'lead');
+  assert.equal(filtered.buildings[0]?.cooldownCount, 0);
+  assert.equal(filtered.buildings[0]?.queuedCount, 0);
+  assert.equal(filtered.buildings[0]?.status, 'idle');
+  assert.equal(filtered.totals.cooldownReactors, 0);
+  assert.equal(filtered.totals.renderedWorkers, 1);
 });

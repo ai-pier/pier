@@ -432,7 +432,7 @@ export function WorldView({
     >
       <WorldHud
         levelInfo={snapshot?.level}
-        totals={snapshot?.totals}
+        totals={leadsOnly ? (displaySnapshot?.totals ?? snapshot?.totals) : snapshot?.totals}
         capabilities={snapshot?.capabilities}
         capabilityData={snapshot?.capabilityData}
         quotaModel={quotaModel}

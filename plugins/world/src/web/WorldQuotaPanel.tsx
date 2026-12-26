@@ -25,13 +25,9 @@ interface WorldQuotaPanelProps {
 }
 
 function panelTitle(skin: WorldSkin, isEn: boolean): string {
-  if (skin === 'cyber') {
-    return isEn ? 'Energy Reactors & Quotas' : '反应堆能源 · 实时额度';
-  }
-  if (skin === 'raft') {
-    return isEn ? 'Filter Reserve & Quotas' : '滤芯能源 · 实时额度';
-  }
-  return isEn ? 'Bean Reserve & Quotas' : '咖啡豆储备 · 实时额度';
+  if (skin === 'cyber') return isEn ? 'Quotas & Cooldowns' : '额度与冷却监控';
+  if (skin === 'raft') return isEn ? 'Filter Reserve & CD' : '滤芯额度与冷却';
+  return isEn ? 'Reserve & Cooldowns' : '储备额度与冷却';
 }
 
 function QuotaRuntimeCard({
@@ -44,6 +40,22 @@ function QuotaRuntimeCard({
   isEn: boolean;
 }) {
   const isMultiPool = card.pools.length > 1;
+  const headlineText = card.exhausted
+    ? card.cooldownLabel
+      ? `CD ${card.cooldownLabel}`
+      : isEn
+        ? 'Exhausted'
+        : '已耗尽'
+    : card.primaryPercent !== undefined
+      ? `${card.primaryIsWeekly ? (isEn ? 'W ' : '周 ') : ''}${formatQuotaPercent(card.primaryPercent)}`
+      : card.availability === 'failed'
+        ? isEn
+          ? 'Error'
+          : '读取失败'
+        : isEn
+          ? 'Pending'
+          : '待刷新';
+
   return (
     <article
       className="pw-quota-card"
@@ -66,44 +78,9 @@ function QuotaRuntimeCard({
             <span className="pw-quota-device-tag">{card.deviceId.slice(0, 8)}</span>
           ) : null}
         </div>
-
-        <div className="pw-quota-head-pills">
-          {card.exhausted ? (
-            <span className="pw-quota-pill" data-tone="cooldown">
-              {card.cooldownLabel
-                ? isEn
-                  ? `CD ${card.cooldownLabel}`
-                  : `冷却 ${card.cooldownLabel}`
-                : isEn
-                  ? 'Exhausted'
-                  : '已耗尽'}
-            </span>
-          ) : isMultiPool ? (
-            card.pools
-              .filter((p) => p.headlinePercent !== undefined)
-              .map((pool) => (
-                <span key={pool.id} className="pw-quota-pill" data-tone={pool.tone}>
-                  {pool.shortLabel ? `${pool.shortLabel} ` : ''}
-                  {formatQuotaPercent(pool.headlinePercent!)}
-                </span>
-              ))
-          ) : card.primaryPercent !== undefined ? (
-            <span className="pw-quota-pill" data-tone={card.tone}>
-              {card.primaryIsWeekly ? (isEn ? 'W ' : '周 ') : ''}
-              {formatQuotaPercent(card.primaryPercent)}
-            </span>
-          ) : (
-            <span className="pw-quota-pill" data-tone="muted">
-              {card.availability === 'failed'
-                ? isEn
-                  ? 'Error'
-                  : '读取失败'
-                : isEn
-                  ? 'Pending'
-                  : '待刷新'}
-            </span>
-          )}
-        </div>
+        <span className="pw-quota-pill" data-tone={card.exhausted ? 'cooldown' : card.tone}>
+          {headlineText}
+        </span>
       </div>
 
       {card.pools.length > 0 ? (
@@ -119,24 +96,23 @@ function QuotaRuntimeCard({
                   <span>{pool.label}</span>
                   {pool.headlinePercent !== undefined ? (
                     <span className="pw-quota-pool-headline" data-tone={pool.tone}>
-                      {pool.headlineIsWeekly ? (isEn ? 'Weekly ' : '周额度 ') : ''}
                       {formatQuotaPercent(pool.headlinePercent)}
                     </span>
                   ) : null}
                 </div>
               ) : null}
 
-              {pool.windows.map((win) => (
-                <div key={win.id} className="pw-quota-win-row">
-                  <div className="pw-quota-win-meta">
-                    <span className="pw-quota-horizon-tag" data-horizon={win.horizon}>
-                      {win.horizonLabel}
-                    </span>
-                    <span className="pw-quota-win-value">
-                      <strong>
+              <div className="pw-quota-win-grid" data-cols={pool.windows.length >= 2 ? '2' : '1'}>
+                {pool.windows.map((win) => (
+                  <div key={win.id} className="pw-quota-win-cell" data-tone={win.tone}>
+                    <div className="pw-quota-win-top">
+                      <span className="pw-quota-horizon-tag" data-horizon={win.horizon}>
+                        {win.horizonLabel}
+                      </span>
+                      <strong className="pw-quota-win-pct">
                         {win.unlimited
                           ? isEn
-                            ? 'Unlimited'
+                            ? '∞'
                             : '无限'
                           : win.amountLabel
                             ? win.amountLabel
@@ -144,22 +120,22 @@ function QuotaRuntimeCard({
                               ? formatQuotaPercent(win.remainingPercent)
                               : '--'}
                       </strong>
-                      {win.resetText ? (
-                        <span className="pw-quota-win-reset"> · {win.resetText}</span>
-                      ) : null}
-                    </span>
-                  </div>
-                  {!win.unlimited && win.remainingPercent !== undefined ? (
-                    <div className="pw-quota-bar">
-                      <div
-                        className="pw-quota-bar-fill"
-                        data-tone={win.tone}
-                        style={{ width: `${win.remainingPercent}%` }}
-                      />
                     </div>
-                  ) : null}
-                </div>
-              ))}
+                    {!win.unlimited && win.remainingPercent !== undefined ? (
+                      <div className="pw-quota-bar">
+                        <div
+                          className="pw-quota-bar-fill"
+                          data-tone={win.tone}
+                          style={{ width: `${win.remainingPercent}%` }}
+                        />
+                      </div>
+                    ) : null}
+                    {win.resetText ? (
+                      <span className="pw-quota-win-reset">{win.resetText}</span>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
             </div>
           ))}
         </div>
@@ -170,8 +146,8 @@ function QuotaRuntimeCard({
               ? 'Failed to fetch latest quota snapshot. Click Refresh to retry.'
               : '最近一次读取额度失败，点击右上角「刷新」重试。'
             : isEn
-              ? 'Quota-capable runtime detected. Click Refresh or complete a turn to sync live windows.'
-              : '已识别支持查额度的运行时，点击右上角「刷新」或完成一轮对话后自动同步周额度与 5h 窗口。'}
+              ? 'Quota-capable runtime detected. Click Refresh to sync live windows.'
+              : '已识别支持查额度的运行时，点击右上角「刷新」同步周额度与 5h 窗口。'}
         </p>
       )}
     </article>
@@ -219,12 +195,25 @@ export function WorldQuotaPanel({
     return counts;
   }, [model.cards]);
 
-  const coolingWorkers: Array<{ building: WorldBuilding; worker: WorldWorker }> = [];
-  for (const b of buildings) {
-    for (const w of b.workers) {
-      if (w.state === 'cooldown') coolingWorkers.push({ building: b, worker: w });
+  const coolingWorkers = useMemo(() => {
+    const list: Array<{ building: WorldBuilding; worker: WorldWorker }> = [];
+    for (const b of buildings) {
+      for (const w of b.workers) {
+        if (w.state === 'cooldown') list.push({ building: b, worker: w });
+      }
     }
-  }
+    return list;
+  }, [buildings]);
+
+  const lowestPercent = useMemo(() => {
+    let min: number | null = null;
+    for (const c of model.cards) {
+      if (c.primaryPercent !== undefined) {
+        min = min === null ? c.primaryPercent : Math.min(min, c.primaryPercent);
+      }
+    }
+    return min;
+  }, [model.cards]);
 
   const effectiveEmptyReason =
     quota.emptyReason ??
@@ -263,7 +252,7 @@ export function WorldQuotaPanel({
     <aside
       className="pw-drawer pw-quota-drawer"
       data-testid="world-quota-panel"
-      aria-label={isEn ? 'Energy & Quota Monitor' : '能源舱与实时额度'}
+      aria-label={isEn ? 'Quotas & Cooldown Monitor' : '额度与冷却监控'}
     >
       <div className="pw-drawer-head">
         <div className="pw-drawer-title-group">
@@ -293,6 +282,27 @@ export function WorldQuotaPanel({
       {quota.error ? <div className="pw-sp-error">{quota.error.message}</div> : null}
 
       <div className="pw-drawer-body">
+        {model.cards.length > 0 || coolingWorkers.length > 0 ? (
+          <div className="pw-quota-summary-strip" data-testid="world-quota-summary">
+            <div className="pw-quota-kpi">
+              <span>{isEn ? 'Runtimes' : '已监控'}</span>
+              <strong>{model.cards.length}</strong>
+            </div>
+            <div className="pw-quota-kpi">
+              <span>{isEn ? 'Lowest' : '最低余量'}</span>
+              <strong data-tone={model.overallTone}>
+                {lowestPercent !== null ? formatQuotaPercent(lowestPercent) : '--'}
+              </strong>
+            </div>
+            <div className="pw-quota-kpi">
+              <span>{isEn ? 'Cooling' : '冷却中'}</span>
+              <strong data-tone={coolingWorkers.length > 0 ? 'cooldown' : undefined}>
+                {coolingWorkers.length}
+              </strong>
+            </div>
+          </div>
+        ) : null}
+
         {model.runtimeTabs.length >= 2 ? (
           <div
             className="pw-quota-tabs"
@@ -354,45 +364,44 @@ export function WorldQuotaPanel({
           </div>
         )}
 
+        {coolingWorkers.length > 0 ? (
+          <section className="pw-cooling-section" data-testid="world-quota-cooldowns">
+            <h4 className="pw-inspector-sec-head">
+              {copy.cooldownLabel} ({coolingWorkers.length})
+            </h4>
+            <ul className="pw-cooling-list">
+              {coolingWorkers.map(({ building, worker }) => (
+                <li key={worker.sessionId} className="pw-cooling-item">
+                  <button
+                    type="button"
+                    className="pw-cooling-btn"
+                    onClick={() => onInspectWorker(building, worker)}
+                  >
+                    <span className="pw-cooling-cd-badge">
+                      CD {formatCooldownRemaining(worker.cooldownResetsAt, nowMs)}
+                    </span>
+                    <div className="pw-cooling-main">
+                      <span className="pw-cooling-title">{worker.title}</span>
+                      <span className="pw-cooling-meta">
+                        {worker.agentLabel} · {building.title}
+                      </span>
+                    </div>
+                    <span className="pw-cooling-arrow" aria-hidden="true">
+                      →
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+
         {model.hiddenUnsupportedCount > 0 ? (
           <p className="pw-quota-hidden-note" data-testid="world-quota-hidden-note">
             {isEn
               ? `${model.hiddenUnsupportedCount} channels without quota reporting hidden`
               : `已自动隐藏 ${model.hiddenUnsupportedCount} 个不支持查额度的通道`}
           </p>
-        ) : null}
-
-        {coolingWorkers.length > 0 ? (
-          <div className="pw-cooling-section">
-            <h4 className="pw-section-sub">
-              {copy.cooldownLabel} ({coolingWorkers.length})
-            </h4>
-            <ul className="pw-worker-list">
-              {coolingWorkers.map(({ building, worker }) => (
-                <li key={worker.sessionId} className="pw-worker-card" data-state="cooldown">
-                  <div className="pw-worker-row">
-                    <div className="pw-worker-main">
-                      <div className="pw-worker-name">{worker.title}</div>
-                      <div className="pw-worker-meta">
-                        <span>{worker.agentLabel}</span>
-                        <span>·</span>
-                        <span>{building.title}</span>
-                        <span>·</span>
-                        <span>{formatCooldownRemaining(worker.cooldownResetsAt, nowMs)}</span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="pw-jump-btn"
-                      onClick={() => onInspectWorker(building, worker)}
-                    >
-                      {isEn ? 'Inspect' : '查看'}
-                    </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </div>
         ) : null}
       </div>
     </aside>

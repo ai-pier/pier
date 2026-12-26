@@ -164,14 +164,10 @@ export function drawBuilding(
         topologyBadge: building.leadWorker!.topologyBadge,
       })
     : undefined;
-  // In Lead-First mode, showcase the Lead hero prominently and only keep up to 2
-  // actively working / approval-blocked helpers behind them (hide idle secondary noise).
+  // In Lead-First mode (`leadsOnly`), strictly hide ALL non-lead sub-workers on the canvas
+  // so only Lead Commanders are shown (clicking the building or chat's sub-tasks tab reveals helpers).
   const leadWorkers = building.workers.filter((w) => w.role === 'lead');
-  const subWorkers = leadsOnly
-    ? building.workers
-        .filter((w) => w.role !== 'lead' && (w.state === 'working' || w.state === 'approval'))
-        .slice(0, 2)
-    : building.workers.filter((w) => w.role !== 'lead');
+  const subWorkers = leadsOnly ? [] : building.workers.filter((w) => w.role !== 'lead');
 
   const spread = spriteW * 0.28;
   const subOffsets: ReadonlyArray<readonly [number, number]> = [

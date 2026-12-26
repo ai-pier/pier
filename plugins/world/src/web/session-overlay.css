@@ -1,0 +1,380 @@
+/* Official @ai-pier/react PierSessionOverlay, Subtasks Switcher, & Clean Native Chat Layout */
+
+.pw-root [data-pier-hud] {
+  --pier-hud-surface: var(--bg-elevated);
+  --pier-hud-surface-elevated: var(--pw-glass);
+  --pier-hud-subtle-fill: var(--bg-subtle);
+  --pier-hud-hover-fill: var(--bg-hover);
+  --pier-hud-text: var(--ink-primary);
+  --pier-hud-muted: var(--ink-muted);
+  --pier-hud-border: var(--border-default);
+  --pier-hud-border-strong: var(--border-strong);
+  --pier-hud-accent: var(--pw-accent);
+  --pier-hud-accent-fg: var(--ink-inverse);
+  --pier-hud-focus: var(--pw-accent);
+  --pier-hud-waiting: var(--tone-attention);
+  --pier-hud-waiting-bg: var(--tone-attention-bg);
+  --pier-hud-unread: var(--pw-ok);
+  --pier-hud-unread-bg: var(--pw-ok-bg);
+  --pier-hud-working: var(--pw-accent-ink);
+  --pier-hud-working-bg: var(--pw-accent-soft);
+  --pier-hud-cooldown: var(--pw-cooldown);
+  --pier-hud-cooldown-bg: var(--pw-cooldown-bg);
+}
+
+.pw-session-overlay-host {
+  display: contents;
+}
+
+.pw-session-overlay {
+  backdrop-filter: blur(6px);
+}
+
+.pw-session-overlay .pier-hud-overlay-shell {
+  width: min(880px, 100%);
+  height: min(86vh, 840px);
+}
+
+.pw-sp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.pw-sp-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.pw-sp-identity {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pw-sp-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pw-sp-lead-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--pw-accent-soft);
+  color: var(--pw-accent-ink);
+  border: 1px solid color-mix(in srgb, var(--pw-accent) 45%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pw-sp-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pw-sp-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.pw-sp-sub-matter {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pw-sp-sub-model {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+
+.pw-sp-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.pw-sp-subtasks-btn {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* Collapsible Matter Subtasks Drawer inside Session Overlay */
+.pw-subtasks-pane {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  border-bottom: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.pw-subtasks-head {
+  padding: 8px 14px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pw-subtasks-head strong {
+  font-size: 12px;
+  color: var(--ink-primary);
+}
+
+.pw-subtasks-goal {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pw-subtasks-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pw-subtasks-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pw-subtasks-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.pw-subtask-row {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pw-subtask-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.pw-subtask-row[data-current='true'] {
+  border-color: var(--pw-accent);
+  background: var(--pw-accent-soft);
+}
+
+.pw-subtask-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pw-subtask-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pw-subtask-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.pw-subtask-time {
+  margin-inline-start: auto;
+}
+
+.pw-subtask-summary {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Clean Native Session Embed Typography & Composer Ergonomics */
+.pw-native-embed {
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 12px 16px !important;
+  background: var(--bg-canvas) !important;
+  min-height: 0;
+  height: 100%;
+  gap: 8px !important;
+}
+
+.pw-native-embed .dlg-embed-body {
+  padding: 6px 4px 12px !important;
+}
+
+.pw-native-embed .dlg-embed-reading {
+  max-width: 740px;
+  margin-inline: auto;
+  width: 100%;
+}
+
+.pw-native-embed .markdown-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.pw-native-embed .markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.pw-native-embed .dlg-embed-composer,
+.pw-native-embed footer {
+  max-width: 740px;
+  width: 100%;
+  margin-inline: auto;
+}
+
+.pw-native-embed .pier-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.pw-native-embed .pier-composer-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.pw-native-embed .pier-composer-tools::-webkit-scrollbar {
+  display: none;
+}
+
+.pw-native-embed .pier-composer-tools > * {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.pw-native-embed .pier-composer-toolbar > .dlg-embed-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.pw-sp-error {
+  padding: 6px 12px;
+  font-size: 12px;
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+  border-bottom: 1px solid var(--tone-danger-border);
+}
+
+@media (max-width: 720px) {
+  .pw-session-overlay {
+    padding: 0;
+  }
+
+  .pw-session-overlay .pier-hud-overlay-shell {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+    border: 0;
+  }
+
+  .pw-sp-head {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+
+  .pw-sp-sub-model {
+    display: none;
+  }
+
+  .pw-subtasks-pane {
+    max-height: 44vh;
+  }
+
+  .pw-subtasks-list {
+    grid-template-columns: 1fr;
+  }
+
+  .pw-native-embed {
+    padding: 8px 10px !important;
+  }
+
+  .pw-native-embed .dlg-embed-composer {
+    padding-top: 8px;
+  }
+
+  .pw-native-embed .pier-composer-toolbar {
+    gap: 6px;
+  }
+
+  .pw-native-embed .pier-tool-btn,
+  .pw-native-embed .dlg-embed-btn,
+  .pw-native-embed .pier-delivery-badge {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+}

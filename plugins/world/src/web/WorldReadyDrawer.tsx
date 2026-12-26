@@ -31,11 +31,12 @@ interface WorldReadyDrawerProps {
   onClose(): void;
 }
 
-function collectAllWorkers(snapshot: WorldSnapshot): ReadySessionRow[] {
+function collectAllWorkers(snapshot: WorldSnapshot, leadsOnly: boolean): ReadySessionRow[] {
   const rows: ReadySessionRow[] = [];
   const seen = new Set<string>();
   for (const building of snapshot.buildings) {
     for (const worker of building.workers) {
+      if (leadsOnly && worker.role !== 'lead') continue;
       if (building.kind === 'overflow' && worker.role !== 'lead') continue;
       if (seen.has(worker.sessionId)) continue;
       seen.add(worker.sessionId);
@@ -114,7 +115,9 @@ function ReadySessionCard({
   const relTime = formatRelativeTime(worker.lastCompletedAt ?? worker.updatedAt, nowMs, isEn);
   const liveLine =
     worker.attentionSummary?.trim() ||
+    worker.goalSummary?.trim() ||
     (worker.state === 'working' ? worker.focusText?.trim() : undefined);
+  const subCount = Math.max(0, building.totalSessions - 1);
 
   return (
     <li className="pw-session-item" data-state={statusTone} data-role={worker.role}>
@@ -127,11 +130,14 @@ function ReadySessionCard({
           onClick={onSelect}
         >
           <div className="pw-session-top">
-            <div className="pw-worker-avatar-wrap">
-              <WorldCharacterAvatar identity={identity} role={worker.role} skin={skin} size={28} />
+            <div className="pw-worker-avatar-wrap pw-worker-avatar-compact">
+              <WorldCharacterAvatar identity={identity} role={worker.role} skin={skin} size={24} />
             </div>
             <div className="pw-session-head-main">
               <div className="pw-session-title-row">
+                <span className="pw-session-title">{worker.title}</span>
+              </div>
+              <div className="pw-session-meta">
                 {duty ? (
                   <span
                     className="pw-session-lead-tag"
@@ -140,17 +146,13 @@ function ReadySessionCard({
                     {duty.icon} {isEn ? duty.labelEn : duty.labelZh}
                   </span>
                 ) : null}
-                <span className="pw-session-title">{worker.title}</span>
-              </div>
-              <div className="pw-session-meta">
-                <span className="pw-session-rt">
-                  <span className="pw-quota-rt-dot" style={{ background: identity.runtimeColor }} />
-                  {building.title}
-                </span>
-                <span>· {worker.agentLabel}</span>
-                {identity.model.shortLabel ? (
-                  <span className="pw-session-model">{identity.model.shortLabel}</span>
+                <span className="pw-session-rt">{building.title}</span>
+                {worker.role === 'lead' && subCount > 0 ? (
+                  <span className="pw-session-subcount">
+                    {isEn ? `+${subCount} sub` : `+${subCount} 子`}
+                  </span>
                 ) : null}
+                <span>{worker.agentLabel}</span>
               </div>
             </div>
             <div className="pw-session-right">
@@ -199,7 +201,8 @@ export function WorldReadyDrawer({
 }: WorldReadyDrawerProps) {
   const [query, setQuery] = useState('');
   const nowMs = Date.now();
-  const allRows = useMemo(() => collectAllWorkers(snapshot), [snapshot]);
+  const allRows = useMemo(() => collectAllWorkers(snapshot, leadsOnly), [snapshot, leadsOnly]);
+  const allUnfilteredRows = useMemo(() => collectAllWorkers(snapshot, false), [snapshot]);
 
   const readyRows = useMemo(() => {
     const finished = allRows.filter(
@@ -218,11 +221,14 @@ export function WorldReadyDrawer({
     return finished;
   }, [allRows]);
 
+  // Pending approvals are always surfaced across leads + sub-workers so blocked child tasks are never missed.
   const attentionRows = useMemo(() => {
-    const items = allRows.filter((r) => r.worker.state === 'approval' || r.worker.hasAttention);
+    const items = allUnfilteredRows.filter(
+      (r) => r.worker.state === 'approval' || r.worker.hasAttention,
+    );
     items.sort((a, b) => Date.parse(b.worker.updatedAt) - Date.parse(a.worker.updatedAt));
     return items;
-  }, [allRows]);
+  }, [allUnfilteredRows]);
 
   const leadRows = useMemo(
     () =>
@@ -427,7 +433,13 @@ export function WorldReadyDrawer({
               data-active={leadsOnly ? 'true' : undefined}
               onClick={onToggleLeadsOnly}
             >
-              {isEn ? 'Map: Leads only' : '地图仅看主控'}
+              {leadsOnly
+                ? isEn
+                  ? '✓ Leads only'
+                  : '✓ 仅看主控'
+                : isEn
+                  ? 'All sessions'
+                  : '全部会话'}
             </button>
           ) : null}
         </div>

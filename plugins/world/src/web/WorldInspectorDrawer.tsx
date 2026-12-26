@@ -121,11 +121,14 @@ function SessionCard({
         onClick={onInspect}
       >
         <div className="pw-session-top">
-          <div className="pw-worker-avatar-wrap">
-            <WorldCharacterAvatar identity={identity} role={worker.role} skin={skin} size={28} />
+          <div className="pw-worker-avatar-wrap pw-worker-avatar-compact">
+            <WorldCharacterAvatar identity={identity} role={worker.role} skin={skin} size={24} />
           </div>
           <div className="pw-session-head-main">
             <div className="pw-session-title-row">
+              <span className="pw-session-title">{worker.title}</span>
+            </div>
+            <div className="pw-session-meta">
               {duty ? (
                 <span
                   className="pw-session-lead-tag"
@@ -134,9 +137,6 @@ function SessionCard({
                   {duty.icon} {isEn ? 'Lead' : '主控'}
                 </span>
               ) : null}
-              <span className="pw-session-title">{worker.title}</span>
-            </div>
-            <div className="pw-session-meta">
               <span className="pw-session-rt">
                 <span className="pw-quota-rt-dot" style={{ background: identity.runtimeColor }} />
                 {worker.agentLabel}

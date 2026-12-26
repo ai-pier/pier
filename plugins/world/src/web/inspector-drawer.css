@@ -295,14 +295,21 @@
   color: var(--ink-muted);
 }
 
-.pw-session-queue {
+.pw-session-queue,
+.pw-session-subcount {
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 700;
-  padding: 0 4px;
+  padding: 0 5px;
   border-radius: var(--radius-xs);
   background: var(--pw-accent-soft);
   color: var(--pw-accent-ink);
+  white-space: nowrap;
+}
+
+.pw-worker-avatar-compact {
+  width: 30px;
+  height: 34px;
 }
 
 .pw-session-right {
