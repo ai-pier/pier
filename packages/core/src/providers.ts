@@ -54,7 +54,7 @@ export function normalizeProviderCapabilities(input: unknown): ProviderCapabilit
     remoteCompaction = record.remoteCompaction as ProviderRemoteCompactionMode;
   }
   if (remoteCompaction === undefined) return undefined;
-  return { remoteCompaction };
+  return Object.freeze({ remoteCompaction });
 }
 export const providerIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const nativeProviderId = 'native';
@@ -146,6 +146,7 @@ export interface ProviderTranslationTarget {
   baseUrl: string;
   apiKey?: string;
   publicHeaders?: Readonly<Record<string, string>>;
+  readonly capabilities?: ProviderCapabilities;
   release?(): void | Promise<void>;
 }
 

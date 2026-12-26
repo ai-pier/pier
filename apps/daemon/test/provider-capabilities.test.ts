@@ -12,6 +12,7 @@ import {
 } from '@ai-pier/core';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { PierService } from '@ai-pier/core/service';
+import { createAgentToolExecutor, parseAgentToolCall } from '../src/agent-tools.ts';
 import { EventStore } from '../src/event-store.ts';
 import { SendJournal } from '../src/journal.ts';
 import { ProviderStore } from '../src/provider-store.ts';
@@ -381,13 +382,40 @@ test('custom provider upsert persists, updates, clears capabilities, preserves l
     remoteCompaction: 'v2',
   });
 
-  // 4. Clearing capabilities via empty object `{}` or omitting `capabilities` removes it cleanly from disk
+  // 4. Omitting `capabilities` on metadata edits preserves existing capabilities (matches apiKey semantics)
+  const preserveRes = await app.inject({
+    method: 'PUT',
+    url: '/api/providers/custom-compact',
+    headers: auth,
+    payload: {
+      label: 'Custom Compact Renamed',
+      wireApi: 'openai-responses',
+      baseUrl: 'https://custom-compact.example.test/v1',
+    },
+  });
+  assert.equal(preserveRes.statusCode, 200);
+  assert.equal(preserveRes.json<ProviderProfile>().label, 'Custom Compact Renamed');
+  assert.deepEqual(preserveRes.json<ProviderProfile>().capabilities, { remoteCompaction: 'v2' });
+  assert.deepEqual(new ProviderStore(dir, {}).get('custom-compact')?.capabilities, {
+    remoteCompaction: 'v2',
+  });
+
+  // Direct store.upsert omitting `capabilities` also preserves existing value
+  providers.upsert({
+    id: 'custom-compact',
+    label: 'Custom Compact Store Edit',
+    wireApi: 'openai-responses',
+    baseUrl: 'https://custom-compact.example.test/v1',
+  });
+  assert.deepEqual(providers.get('custom-compact')?.capabilities, { remoteCompaction: 'v2' });
+
+  // 5. Explicit empty object `{}` clears capabilities cleanly from disk while preserving apiKey
   const clearEmptyRes = await app.inject({
     method: 'PUT',
     url: '/api/providers/custom-compact',
     headers: auth,
     payload: {
-      label: 'Custom Compact Gateway',
+      label: 'Custom Compact Cleared',
       wireApi: 'openai-responses',
       baseUrl: 'https://custom-compact.example.test/v1',
       capabilities: {},
@@ -402,25 +430,282 @@ test('custom provider upsert persists, updates, clears capabilities, preserves l
   assert.ok(savedAfterClear);
   assert.equal(Object.hasOwn(savedAfterClear, 'capabilities'), false);
   assert.equal(savedAfterClear.apiKey, 'custom-secret');
-
-  // Re-add then clear by omitting `capabilities`
-  providers.upsert({
-    id: 'custom-compact',
-    label: 'Custom Compact Gateway',
-    wireApi: 'openai-responses',
-    baseUrl: 'https://custom-compact.example.test/v1',
-    capabilities: { remoteCompaction: 'v2' },
-  });
-  assert.deepEqual(providers.get('custom-compact')?.capabilities, { remoteCompaction: 'v2' });
-  providers.upsert({
-    id: 'custom-compact',
-    label: 'Custom Compact Gateway',
-    wireApi: 'openai-responses',
-    baseUrl: 'https://custom-compact.example.test/v1',
-  });
-  assert.equal(Object.hasOwn(providers.get('custom-compact') ?? {}, 'capabilities'), false);
   assert.equal(
     Object.hasOwn(new ProviderStore(dir, {}).get('legacy-gw') ?? {}, 'capabilities'),
     false,
   );
+});
+
+test('translateResolvedProvider strips upstream capabilities fail-closed unless translator explicitly declares valid target capabilities', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-provider-caps-translate-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Translator omitting target.capabilities strips upstream capabilities
+  const storeStrip = new ProviderStore(dir, {});
+  storeStrip.registerExtension('upstream-ext', {
+    providers: [
+      {
+        id: 'upstream-compact',
+        label: 'Upstream Compact',
+        wireApi: 'openai-responses',
+        baseUrl: 'https://upstream.example.test/v1',
+        capabilities: { remoteCompaction: 'v2' },
+        resolveCredentials: () => ({ apiKey: 'up-secret' }),
+      },
+    ],
+    translators: [
+      {
+        fromWireApi: 'anthropic-messages',
+        toWireApi: 'openai-responses',
+        async prepare() {
+          return { baseUrl: 'http://127.0.0.1:41001/v1' };
+        },
+      },
+    ],
+  });
+  const stripped = await storeStrip.resolve('upstream-compact', ['anthropic-messages']);
+  assert.equal(stripped.profile.wireApi, 'anthropic-messages');
+  assert.equal(stripped.profile.baseUrl, 'http://127.0.0.1:41001/v1');
+  assert.equal(Object.hasOwn(stripped.profile, 'capabilities'), false);
+
+  // 2. Translator explicitly declaring valid target.capabilities propagates frozen capabilities
+  const storeDeclare = new ProviderStore(dir, {});
+  storeDeclare.registerExtension('upstream-ext-2', {
+    providers: [
+      {
+        id: 'upstream-plain',
+        label: 'Upstream Plain',
+        wireApi: 'anthropic-messages',
+        baseUrl: 'https://upstream-anth.example.test/v1',
+        resolveCredentials: () => ({ apiKey: 'anth-secret' }),
+      },
+    ],
+    translators: [
+      {
+        fromWireApi: 'openai-responses',
+        toWireApi: 'anthropic-messages',
+        async prepare() {
+          return {
+            baseUrl: 'http://127.0.0.1:41002/v1',
+            capabilities: { remoteCompaction: 'v2' },
+          };
+        },
+      },
+    ],
+  });
+  const declared = await storeDeclare.resolve('upstream-plain', ['openai-responses']);
+  assert.equal(declared.profile.wireApi, 'openai-responses');
+  assert.deepEqual(declared.profile.capabilities, { remoteCompaction: 'v2' });
+  assert.equal(Object.isFrozen(declared.profile.capabilities), true);
+
+  // 3. Translator returning invalid target.capabilities fails closed and invokes release()
+  let released = 0;
+  const storeInvalid = new ProviderStore(dir, {});
+  storeInvalid.registerExtension('upstream-ext-3', {
+    providers: [
+      {
+        id: 'upstream-bad-target',
+        label: 'Upstream Bad Target',
+        wireApi: 'anthropic-messages',
+        baseUrl: 'https://upstream-bad.example.test/v1',
+      },
+    ],
+    translators: [
+      {
+        fromWireApi: 'openai-responses',
+        toWireApi: 'anthropic-messages',
+        async prepare() {
+          return {
+            baseUrl: 'http://127.0.0.1:41003/v1',
+            capabilities: { remoteCompaction: 'v1' } as unknown as ProviderCapabilities,
+            release: () => {
+              released += 1;
+            },
+          };
+        },
+      },
+    ],
+  });
+  await assert.rejects(
+    () => storeInvalid.resolve('upstream-bad-target', ['openai-responses']),
+    (err: unknown) =>
+      err instanceof PierError && err.code === 'invalid_provider' && err.status === 400,
+  );
+  assert.equal(released, 1);
+});
+
+test('readStoredProviders loads newer or unrecognized capabilities forward-compatibly without dropping provider or apiKey', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-provider-caps-fwd-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(
+    join(dir, 'providers.json'),
+    JSON.stringify(
+      [
+        {
+          id: 'future-extra-key',
+          label: 'Future Extra Key Gateway',
+          wireApi: 'openai-responses',
+          baseUrl: 'https://future-extra.example.test/v1',
+          apiKey: 'secret-extra-key',
+          capabilities: { remoteCompaction: 'v2', futureCap: true },
+        },
+        {
+          id: 'future-enum-v3',
+          label: 'Future Enum v3 Gateway',
+          wireApi: 'openai-responses',
+          baseUrl: 'https://future-v3.example.test/v1',
+          apiKey: 'secret-v3-key',
+          capabilities: { remoteCompaction: 'v3' },
+        },
+        {
+          id: 'corrupt-caps-type',
+          label: 'Corrupt Caps Type Gateway',
+          wireApi: 'openai-responses',
+          baseUrl: 'https://corrupt-caps.example.test/v1',
+          apiKey: 'secret-corrupt-key',
+          capabilities: 'not-an-object',
+        },
+      ],
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  const store = new ProviderStore(dir, {});
+
+  const resolvedExtra = await store.resolve('future-extra-key', ['openai-responses']);
+  assert.deepEqual(resolvedExtra.profile.capabilities, { remoteCompaction: 'v2' });
+  assert.equal(resolvedExtra.apiKey, 'secret-extra-key');
+
+  const resolvedV3 = await store.resolve('future-enum-v3', ['openai-responses']);
+  assert.equal(Object.hasOwn(resolvedV3.profile, 'capabilities'), false);
+  assert.equal(resolvedV3.apiKey, 'secret-v3-key');
+
+  const resolvedCorrupt = await store.resolve('corrupt-caps-type', ['openai-responses']);
+  assert.equal(Object.hasOwn(resolvedCorrupt.profile, 'capabilities'), false);
+  assert.equal(resolvedCorrupt.apiKey, 'secret-corrupt-key');
+
+  // Write path remains strictly fail-closed on unknown capability keys or future enums
+  assert.throws(
+    () =>
+      store.upsert({
+        id: 'strict-write-check',
+        label: 'Strict Write Check',
+        wireApi: 'openai-responses',
+        baseUrl: 'https://strict.example.test/v1',
+        capabilities: {
+          remoteCompaction: 'v2',
+          futureCap: true,
+        } as unknown as ProviderCapabilities,
+      }),
+    (err: unknown) =>
+      err instanceof PierError && err.code === 'invalid_provider' && err.status === 400,
+  );
+  assert.throws(
+    () =>
+      store.upsert({
+        id: 'strict-write-check',
+        label: 'Strict Write Check',
+        wireApi: 'openai-responses',
+        baseUrl: 'https://strict.example.test/v1',
+        capabilities: { remoteCompaction: 'v3' } as unknown as ProviderCapabilities,
+      }),
+    (err: unknown) =>
+      err instanceof PierError && err.code === 'invalid_provider' && err.status === 400,
+  );
+});
+
+test('MCP provider_upsert tool validates, persists, preserves on omit, and clears capabilities on empty object', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-provider-caps-mcp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const journal = new SendJournal(dir);
+  const providers = new ProviderStore(dir, {});
+  const service = new PierService([], () => true);
+  const app = buildServer({ service, journal, providers });
+  await app.ready();
+  t.after(() => app.close());
+
+  const execute = createAgentToolExecutor(app, journal.token);
+
+  // 1. Create with capabilities: { remoteCompaction: 'v2' }
+  const createCall = parseAgentToolCall({
+    tool: 'provider_upsert',
+    args: {
+      id: 'mcp-gw',
+      label: 'MCP Gateway',
+      wireApi: 'openai-responses',
+      baseUrl: 'https://mcp-gw.example.test/v1',
+      apiKey: 'mcp-secret',
+      capabilities: { remoteCompaction: 'v2' },
+      verify: false,
+    },
+  });
+  const createResult = (await execute(createCall)) as { provider: ProviderProfile };
+  assert.deepEqual(createResult.provider.capabilities, { remoteCompaction: 'v2' });
+  assert.deepEqual(new ProviderStore(dir, {}).get('mcp-gw')?.capabilities, {
+    remoteCompaction: 'v2',
+  });
+
+  // 2. Invalid values are rejected fail-closed at parseAgentToolCall
+  for (const invalidCaps of [
+    { remoteCompaction: 'v1' },
+    { remote_compaction: 'v2' },
+    { remoteCompaction: 'v2', extra: true },
+    'v2',
+    null,
+  ]) {
+    assert.throws(
+      () =>
+        parseAgentToolCall({
+          tool: 'provider_upsert',
+          args: {
+            id: 'mcp-gw',
+            label: 'MCP Gateway',
+            wireApi: 'openai-responses',
+            baseUrl: 'https://mcp-gw.example.test/v1',
+            capabilities: invalidCaps,
+            verify: false,
+          },
+        }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'invalid_request' && err.status === 400,
+    );
+  }
+
+  // 3. Omitting capabilities on edit preserves existing capabilities & apiKey
+  const editCall = parseAgentToolCall({
+    tool: 'provider_upsert',
+    args: {
+      id: 'mcp-gw',
+      label: 'MCP Gateway Renamed',
+      wireApi: 'openai-responses',
+      baseUrl: 'https://mcp-gw.example.test/v1',
+      verify: false,
+    },
+  });
+  const editResult = (await execute(editCall)) as { provider: ProviderProfile };
+  assert.equal(editResult.provider.label, 'MCP Gateway Renamed');
+  assert.deepEqual(editResult.provider.capabilities, { remoteCompaction: 'v2' });
+  assert.equal((await providers.resolve('mcp-gw', ['openai-responses'])).apiKey, 'mcp-secret');
+
+  // 4. Passing capabilities: {} explicitly clears capabilities while keeping apiKey
+  const clearCall = parseAgentToolCall({
+    tool: 'provider_upsert',
+    args: {
+      id: 'mcp-gw',
+      label: 'MCP Gateway Cleared',
+      wireApi: 'openai-responses',
+      baseUrl: 'https://mcp-gw.example.test/v1',
+      capabilities: {},
+      verify: false,
+    },
+  });
+  const clearResult = (await execute(clearCall)) as { provider: ProviderProfile };
+  assert.equal(Object.hasOwn(clearResult.provider, 'capabilities'), false);
+  const reloaded = await new ProviderStore(dir, {}).resolve('mcp-gw', ['openai-responses']);
+  assert.equal(Object.hasOwn(reloaded.profile, 'capabilities'), false);
+  assert.equal(reloaded.apiKey, 'mcp-secret');
 });

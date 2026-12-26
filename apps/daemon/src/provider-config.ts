@@ -8,10 +8,12 @@ import {
   normalizeProviderCapabilities,
   PierError,
   providerIdPattern,
+  providerRemoteCompactionModes,
   providerWireApis,
   type Agent,
   type ProviderCapabilities,
   type ProviderDefaults,
+  type ProviderRemoteCompactionMode,
   type ProviderWireApi,
   type UpsertProviderInput,
 } from '@ai-pier/core';
@@ -120,7 +122,10 @@ export function normalizeProvider(
   const agents = input.agents?.length
     ? [...new Set(input.agents.filter((a) => agentIdPattern.test(a)))]
     : undefined;
-  const capabilities = normalizeProviderCapabilities(input.capabilities);
+  const capabilities =
+    input.capabilities === undefined
+      ? existing?.capabilities
+      : normalizeProviderCapabilities(input.capabilities);
   return {
     id,
     label,
@@ -136,6 +141,24 @@ export function normalizeProvider(
   };
 }
 
+/**
+ * Forward-compatible disk reader for persisted `providers.json` capabilities:
+ * extracts only keys/values recognized by this version so newer capability
+ * fields or downgrade rollbacks never discard the stored provider record.
+ */
+function readCompatibleStoredCapabilities(raw: unknown): ProviderCapabilities | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const remoteCompaction =
+    Object.hasOwn(record, 'remoteCompaction') &&
+    typeof record.remoteCompaction === 'string' &&
+    (providerRemoteCompactionModes as readonly string[]).includes(record.remoteCompaction)
+      ? (record.remoteCompaction as ProviderRemoteCompactionMode)
+      : undefined;
+  if (remoteCompaction === undefined) return undefined;
+  return Object.freeze({ remoteCompaction });
+}
+
 export function readStoredProviders(file: string): StoredProvider[] {
   if (!existsSync(file)) return [];
   let raw: unknown;
@@ -147,9 +170,17 @@ export function readStoredProviders(file: string): StoredProvider[] {
   if (!Array.isArray(raw)) return [];
   const entries: StoredProvider[] = [];
   for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     try {
-      entries.push(normalizeProvider(item as UpsertProviderInput));
+      const record = item as Record<string, unknown>;
+      const compatibleCapabilities = readCompatibleStoredCapabilities(record.capabilities);
+      const { capabilities: _rawCapabilities, ...rest } = record;
+      entries.push(
+        normalizeProvider({
+          ...(rest as unknown as UpsertProviderInput),
+          ...(compatibleCapabilities && { capabilities: compatibleCapabilities }),
+        }),
+      );
     } catch {
       // Ignore malformed hand-edited records so valid gateways keep working.
     }

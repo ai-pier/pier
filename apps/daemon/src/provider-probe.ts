@@ -2,11 +2,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import {
   normalizeEffortKinds,
+  normalizeProviderCapabilities,
   normalizeReplyEffortId,
   normalizeReplyEfforts,
   PierError,
   providerWireApis,
   type ProbeProviderDraftInput,
+  type ProviderCapabilities,
   type ProviderDefaults,
   type ProviderProbeResult,
   type ProviderProfile,
@@ -332,12 +334,21 @@ export async function translateResolvedProvider(
     );
   }
   const target = await translator.prepare(resolved);
+  let translatedCapabilities: ProviderCapabilities | undefined;
+  try {
+    translatedCapabilities = normalizeProviderCapabilities(target.capabilities);
+  } catch (error) {
+    await Promise.resolve(target.release?.()).catch(() => undefined);
+    throw error;
+  }
+  const { capabilities: _upstreamCapabilities, ...baseProfile } = resolved.profile;
   return redactResolvedProvider({
     profile: {
-      ...resolved.profile,
+      ...baseProfile,
       wireApi: translator.fromWireApi,
       baseUrl: target.baseUrl,
       ...(target.publicHeaders && { publicHeaders: target.publicHeaders }),
+      ...(translatedCapabilities && { capabilities: translatedCapabilities }),
     },
     apiKey: target.apiKey ?? resolved.apiKey,
     release: target.release,
