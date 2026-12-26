@@ -30,9 +30,9 @@ export interface SessionSearchCoordinatorOptions {
   events: EventStorage;
   /** Delay before starting initial background backfill after `start()`. `null` disables auto-start. */
   initialDelayMs?: number | null;
-  /** Per-session debounce window for incremental re-indexing on activity events. */
+  /** Per-session debounce window for incremental re-indexing on activity events (default 2000ms). */
   debounceMs?: number;
-  /** Inter-session cooperative yield delay in ms during background backfill (default 65ms). */
+  /** Inter-session cooperative yield delay in ms during background backfill (default 150ms). */
   yieldMs?: number;
   /** Quiet window after a foreground search during which background backfill yields (default 2000ms). */
   searchPriorityWindowMs?: number;
@@ -62,9 +62,11 @@ export interface SessionSearchCoordinator {
 }
 
 const DEFAULT_INITIAL_DELAY_MS = 2_000;
-const DEFAULT_DEBOUNCE_MS = 400;
-const DEFAULT_YIELD_MS = 65;
+const DEFAULT_DEBOUNCE_MS = 2_000;
+const DEFAULT_YIELD_MS = 150;
 const DEFAULT_SEARCH_PRIORITY_WINDOW_MS = 2_000;
+const BACKFILL_RECENT_TURNS = 200;
+const BACKFILL_PASSIVE_CHECKPOINT_INTERVAL = 50;
 
 function isRemoteSessionId(sessionId: string): boolean {
   return sessionId.startsWith('device.');
@@ -184,7 +186,10 @@ export function createSessionSearchCoordinator(
       }
       await waitForSearchPriority();
       if (closed) return 'skipped';
-      const detail = await service.read(sessionId, { toolBodies: 'on-demand' });
+      const detail = await service.read(sessionId, {
+        recentTurns: BACKFILL_RECENT_TURNS,
+        toolBodies: 'on-demand',
+      });
       if (closed) return 'skipped';
       const updatedAt = detail.session.updatedAt || expectedUpdatedAt || '';
       if (updatedAt && cache.get(sessionId) === updatedAt) return 'skipped';
@@ -223,6 +228,7 @@ export function createSessionSearchCoordinator(
     const sessionId = detail.session.id;
     const isWindowed = Boolean(detail.history?.before);
     const local = isLocalSession(detail.session);
+    const updatedAt = detail.session.updatedAt || '';
 
     if (isWindowed && !local) {
       // Never lock a remote session's updatedAt with only a partial tail window.
@@ -235,23 +241,22 @@ export function createSessionSearchCoordinator(
           try {
             const cache = await ensureIndexedCache();
             if (closed) return;
-            if (!cache.has(sessionId)) {
-              const rows = extractSearchableMessages(detail);
-              if (rows.length > 0) {
-                await storage.upsertSession(sessionId, '', rows);
-                cache.set(sessionId, '');
-              }
+            if (updatedAt && cache.get(sessionId) === updatedAt) return;
+            if (cache.has(sessionId)) return;
+            const rows = extractSearchableMessages(detail);
+            if (rows.length > 0) {
+              await storage.upsertSession(sessionId, '', rows);
+              cache.set(sessionId, '');
             }
+            if (!closed) notifySessionActivity(sessionId);
           } catch {
             /* Best-effort opportunistic indexing */
           }
-          if (!closed) notifySessionActivity(sessionId);
         })(),
       );
       return;
     }
 
-    const updatedAt = detail.session.updatedAt || '';
     void track(
       (async () => {
         try {
@@ -303,9 +308,16 @@ export function createSessionSearchCoordinator(
             continue;
           }
           const outcome = await indexFullLocalSession(session.id, session.updatedAt);
-          if (outcome === 'indexed') indexed += 1;
-          else if (outcome === 'skipped') skipped += 1;
-          else failed += 1;
+          if (outcome === 'indexed') {
+            indexed += 1;
+            if (indexed % BACKFILL_PASSIVE_CHECKPOINT_INTERVAL === 0 && !closed) {
+              await storage.checkpoint?.('passive');
+            }
+          } else if (outcome === 'skipped') {
+            skipped += 1;
+          } else {
+            failed += 1;
+          }
           if (!closed) await sleepUnref(yieldMs);
         }
         return { indexed, skipped, failed };
@@ -318,6 +330,18 @@ export function createSessionSearchCoordinator(
         }
         return { indexed, skipped, failed };
       } finally {
+        if (indexed > 0 && !closed) {
+          try {
+            await storage.checkpoint?.('truncate');
+          } catch (error) {
+            if (!closed) {
+              log?.debug(
+                { error: error instanceof Error ? error.message : String(error) },
+                'pier.search.checkpoint_failed',
+              );
+            }
+          }
+        }
         indexing = false;
         activeBackfill = undefined;
       }
@@ -333,14 +357,7 @@ export function createSessionSearchCoordinator(
       if (closed) return;
       const sid = event.sessionId?.trim();
       if (!sid || isRemoteSessionId(sid)) return;
-      if (
-        event.type === 'turn.completed' ||
-        event.type === 'item.completed' ||
-        event.type === 'message.added' ||
-        event.type === 'message.completed' ||
-        event.type === 'message.updated' ||
-        event.type === 'transcript.changed'
-      ) {
+      if (event.type === 'turn.completed') {
         notifySessionActivity(sid);
       }
     });

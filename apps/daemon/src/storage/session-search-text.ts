@@ -5,8 +5,10 @@ import {
   type SessionContentMatchRange,
 } from '@ai-pier/core';
 
-export const SESSION_SEARCH_MAX_MESSAGE_CHARS = 16_000;
-export const SESSION_SEARCH_MAX_MESSAGES_PER_SESSION = 2_000;
+export const SESSION_SEARCH_MAX_MESSAGE_CHARS = 4_000;
+export const SESSION_SEARCH_MAX_MESSAGES_PER_SESSION = 400;
+export const SESSION_SEARCH_HEAD_USER_MESSAGES = 5;
+export const SESSION_SEARCH_MAX_CODE_BLOCK_CHARS = 1_024;
 export const SESSION_SEARCH_MAX_TERMS = 16;
 export const SESSION_SEARCH_SNIPPET_CHARS = 160;
 export const SESSION_SEARCH_SNIPPET_LEAD_CHARS = 60;
@@ -50,6 +52,67 @@ export function safeClipUtf16(text: string, maxChars: number): string {
   return text.slice(0, end);
 }
 
+function stripLongFencedCodeBlocks(
+  text: string,
+  maxChars = SESSION_SEARCH_MAX_CODE_BLOCK_CHARS,
+): string {
+  if (!text.includes('```')) return text;
+  let out = '';
+  let cursor = 0;
+  while (cursor < text.length) {
+    const openIdx = text.indexOf('```', cursor);
+    if (openIdx < 0) {
+      out += text.slice(cursor);
+      break;
+    }
+    let fenceLen = 3;
+    while (openIdx + fenceLen < text.length && text.charCodeAt(openIdx + fenceLen) === 96) {
+      fenceLen += 1;
+    }
+    const lineEnd = text.indexOf('\n', openIdx + fenceLen);
+    if (lineEnd < 0) {
+      out += text.slice(cursor);
+      break;
+    }
+    if (text.slice(openIdx + fenceLen, lineEnd).includes('`')) {
+      out += text.slice(cursor, openIdx + fenceLen);
+      cursor = openIdx + fenceLen;
+      continue;
+    }
+    const fence = '`'.repeat(fenceLen);
+    let searchPos = lineEnd + 1;
+    let closeIdx = -1;
+    let closeEnd = -1;
+    while (searchPos < text.length) {
+      const idx = text.indexOf(fence, searchPos);
+      if (idx < 0) break;
+      let end = idx + fenceLen;
+      while (end < text.length && text.charCodeAt(end) === 96) end += 1;
+      const atLineStart = idx === lineEnd + 1 || text.charCodeAt(idx - 1) === 10;
+      const afterEnd = end === text.length || text.charCodeAt(end) === 10;
+      if (atLineStart || afterEnd) {
+        closeIdx = idx;
+        closeEnd = end;
+        break;
+      }
+      searchPos = end;
+    }
+    out += text.slice(cursor, openIdx);
+    if (closeIdx < 0) {
+      const bodyLen = text.length - (lineEnd + 1);
+      out += bodyLen > maxChars ? ' ' : text.slice(openIdx);
+      cursor = text.length;
+      break;
+    }
+    const bodyEnd =
+      closeIdx > lineEnd + 1 && text.charCodeAt(closeIdx - 1) === 10 ? closeIdx - 1 : closeIdx;
+    const bodyLen = bodyEnd - (lineEnd + 1);
+    out += bodyLen > maxChars ? ' ' : text.slice(openIdx, closeEnd);
+    cursor = closeEnd;
+  }
+  return out;
+}
+
 function sanitizeMessageText(message: Message): string {
   let raw = message.text;
   if (!raw) return '';
@@ -58,13 +121,14 @@ function sanitizeMessageText(message: Message): string {
     raw = raw.replace(PIER_ENVELOPE_BLOCK_RE, ' ');
   }
   raw = raw
+    .replace(/\r\n?/g, '\n')
     .replace(DATA_URI_BASE64_RE, ' ')
     .replace(EMBEDDED_WIDGET_BLOCK_RE, ' ')
     .replace(LONG_FENCED_DIFF_RE, ' ')
     .replace(LONG_RAW_DIFF_RE, ' ');
+  raw = stripLongFencedCodeBlocks(raw);
   const normalized = raw
     .normalize('NFKC')
-    .replace(/\r\n?/g, '\n')
     .replace(/[ \t\f\v]+/g, ' ')
     .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
@@ -75,7 +139,10 @@ function sanitizeMessageText(message: Message): string {
 
 /**
  * Extract visible `user` and `assistant` prose messages eligible for full-text indexing.
- * Skips `system`, `tool`, reasoning/thinking, attachments, widgets, base64 blobs, and huge raw diffs.
+ * Skips `system`, `tool`, reasoning/thinking, attachments, widgets, base64 blobs,
+ * huge raw diffs, and oversized fenced code blocks.
+ * When a session exceeds the per-session cap, retains the earliest user prompts (Head)
+ * plus the newest messages (Tail) in chronological order without duplicates.
  */
 export function extractSearchableMessages(detail: Detail): SearchableMessageRow[] {
   const deduped = new Map<string, SearchableMessageRow>();
@@ -96,7 +163,18 @@ export function extractSearchableMessages(detail: Detail): SearchableMessageRow[
   }
   const rows = [...deduped.values()];
   if (rows.length <= SESSION_SEARCH_MAX_MESSAGES_PER_SESSION) return rows;
-  return rows.slice(-SESSION_SEARCH_MAX_MESSAGES_PER_SESSION);
+  const selected = new Set<number>();
+  for (let i = 0; i < rows.length && selected.size < SESSION_SEARCH_HEAD_USER_MESSAGES; i += 1) {
+    if (rows[i]!.role === 'user') selected.add(i);
+  }
+  for (
+    let i = rows.length - 1;
+    i >= 0 && selected.size < SESSION_SEARCH_MAX_MESSAGES_PER_SESSION;
+    i -= 1
+  ) {
+    selected.add(i);
+  }
+  return [...selected].sort((a, b) => a - b).map((index) => rows[index]!);
 }
 
 /** Split and classify normalized query terms by Unicode code-point length for FTS5 trigram vs LIKE. */

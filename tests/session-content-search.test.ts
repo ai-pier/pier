@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import {
   formatPeerMessageEnvelope,
   type Adapter,
   type Detail,
+  type DetailReadOptions,
   type Message,
   type NativeSession,
 } from '../packages/core/src/index.ts';
@@ -20,10 +23,14 @@ import {
   extractSearchableMessages,
   parseSearchTerms,
   safeClipUtf16,
+  SESSION_SEARCH_HEAD_USER_MESSAGES,
+  SESSION_SEARCH_MAX_CODE_BLOCK_CHARS,
   SESSION_SEARCH_MAX_MESSAGE_CHARS,
   SESSION_SEARCH_MAX_MESSAGES_PER_SESSION,
 } from '../apps/daemon/src/storage/session-search-text.ts';
 import { SqliteSessionSearchIndex } from '../apps/daemon/src/storage/session-search-index.ts';
+import type { SessionSearchCheckpointMode } from '../apps/daemon/src/storage/session-search-types.ts';
+import type { EventStorage, EventStoreListener } from '../apps/daemon/src/storage/event-types.ts';
 import { createSessionSearchCoordinator } from '../apps/daemon/src/storage/session-search-backfill.ts';
 import { asEventStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import {
@@ -124,20 +131,55 @@ test('extractSearchableMessages keeps visible user/assistant prose, strips envel
   assert.equal(clipped.length, SESSION_SEARCH_MAX_MESSAGE_CHARS - 1);
   assert.ok(!clipped.includes('\uD83D'));
 
-  // Cap messages per session to latest SESSION_SEARCH_MAX_MESSAGES_PER_SESSION
+  // Cap messages per session using Head+Tail retention: earliest 5 user prompts + newest 395 messages
+  assert.equal(SESSION_SEARCH_MAX_MESSAGE_CHARS, 4_000);
+  assert.equal(SESSION_SEARCH_MAX_MESSAGES_PER_SESSION, 400);
+  assert.equal(SESSION_SEARCH_HEAD_USER_MESSAGES, 5);
+  assert.equal(SESSION_SEARCH_MAX_CODE_BLOCK_CHARS, 1_024);
   const hugeMessages: Message[] = Array.from(
-    { length: SESSION_SEARCH_MAX_MESSAGES_PER_SESSION + 50 },
+    { length: SESSION_SEARCH_MAX_MESSAGES_PER_SESSION + 200 },
     (_, idx) => ({
       id: `m-${idx}`,
       role: idx % 2 === 0 ? 'user' : 'assistant',
-      text: `message number ${idx}`,
+      text: idx < 10 ? `initial-goal-prompt-${idx}` : `message number ${idx}`,
       at: '2026-12-26T09:00:00Z',
     }),
   );
   const capped = extractSearchableMessages(makeDetail('s-huge', hugeMessages));
   assert.equal(capped.length, SESSION_SEARCH_MAX_MESSAGES_PER_SESSION);
-  assert.equal(capped[0]!.messageId, 'm-50');
-  assert.equal(capped.at(-1)!.messageId, `m-${SESSION_SEARCH_MAX_MESSAGES_PER_SESSION + 49}`);
+  assert.deepEqual(
+    capped.slice(0, 5).map((r) => r.messageId),
+    ['m-0', 'm-2', 'm-4', 'm-6', 'm-8'],
+  );
+  assert.equal(capped[5]!.messageId, 'm-205');
+  assert.equal(capped.at(-1)!.messageId, 'm-599');
+
+  // Fenced code blocks > 1024 chars are stripped while <= 1024 short code snippets are preserved
+  const shortCodeBody = 'const keepShortSymbol = "ERR_SHORT_CODE_1024";';
+  const exactLimitBody = 'k'.repeat(SESSION_SEARCH_MAX_CODE_BLOCK_CHARS);
+  const hugeCodeBody = 'const oversizedSecretPayload = 1;\n'.repeat(40);
+  assert.ok(hugeCodeBody.length > SESSION_SEARCH_MAX_CODE_BLOCK_CHARS);
+  const codeRows = extractSearchableMessages(
+    makeDetail('s-code', [
+      {
+        id: 'code-1',
+        role: 'assistant',
+        text: `Short error:\n\`\`\`ts\n${shortCodeBody}\n\`\`\`\nHuge paste:\n\`\`\`ts\n${hugeCodeBody}\`\`\`\nTrailing note`,
+        at: '2026-12-26T09:00:00Z',
+      },
+      {
+        id: 'code-2',
+        role: 'assistant',
+        text: `Boundary:\n\`\`\`\n${exactLimitBody}\n\`\`\``,
+        at: '2026-12-26T09:01:00Z',
+      },
+    ]),
+  );
+  assert.equal(codeRows.length, 2);
+  assert.ok(codeRows[0]!.content.includes('ERR_SHORT_CODE_1024'));
+  assert.ok(codeRows[0]!.content.includes('Trailing note'));
+  assert.ok(!codeRows[0]!.content.includes('oversizedSecretPayload'));
+  assert.ok(codeRows[1]!.content.includes(exactLimitBody));
 });
 
 test('buildSnippetAndRanges produces exact UTF-16 ranges for Chinese, English, and multi-term hits', () => {
@@ -504,6 +546,66 @@ test('Postgres Hub storage (PGlite) aligns SessionSearchStorage with parameteriz
   assert.equal(found.hits[0]!.sessionId, 'pg-s1');
   assert.equal(await pgSearch.countIndexedSessions(new Set(['pg-s1'])), 1);
 
+  // Incremental diff upsert on Postgres: keep unchanged pm-1, add pm-1b, then edit pm-1b and remove pm-1
+  const changedAdd = await pgSearch.upsertSession('pg-s1', '2026-12-26T10:02:00Z', [
+    {
+      messageId: 'pm-1',
+      role: 'user',
+      createdAt: '2026-12-26T10:00:00Z',
+      content: '2026年快结束了，希望给我一封信 100%_safe',
+    },
+    {
+      messageId: 'pm-1b',
+      role: 'assistant',
+      createdAt: '2026-12-26T10:02:00Z',
+      content: 'pg-incremental-added-marker',
+    },
+  ]);
+  assert.equal(changedAdd, true);
+  assert.equal(
+    (
+      await pgSearch.search({
+        query: 'pg-incremental-added-marker',
+        visibleSessionIds: new Set(['pg-s1']),
+        limit: 10,
+      })
+    ).hits.length,
+    1,
+  );
+  const changedEditDel = await pgSearch.upsertSession('pg-s1', '2026-12-26T10:03:00Z', [
+    {
+      messageId: 'pm-1b',
+      role: 'assistant',
+      createdAt: '2026-12-26T10:03:00Z',
+      content: 'pg-incremental-edited-marker',
+    },
+  ]);
+  assert.equal(changedEditDel, true);
+  assert.equal(
+    (
+      await pgSearch.search({
+        query: '一封信',
+        visibleSessionIds: new Set(['pg-s1']),
+        limit: 10,
+      })
+    ).hits.length,
+    0,
+  );
+  assert.equal(
+    (
+      await pgSearch.search({
+        query: 'pg-incremental-edited-marker',
+        visibleSessionIds: new Set(['pg-s1']),
+        limit: 10,
+      })
+    ).hits.length,
+    1,
+  );
+  // Safe no-op maintenance methods
+  await pgSearch.checkpoint?.('passive');
+  await pgSearch.checkpoint?.('truncate');
+  await pgSearch.optimize?.();
+
   await pgSearch.deleteSession('pg-s1');
   const afterDel = await pgSearch.search({
     query: '2026年',
@@ -746,4 +848,417 @@ test('Frontend content search threshold, LRU cache, and WeakMap command filterin
   }));
   const matched = filterSidebarSearchCommands(manyCommands, 'workspace');
   assert.equal(matched.length, 20);
+});
+
+test('True incremental diff upsert preserves rowids, updates session_updated_at_ms without rewriting FTS5, and passes FTS5 integrity-check', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-search-diff-'));
+  const index = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await index.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const t1 = '2026-12-26T10:00:00Z';
+  const t2 = '2026-12-26T11:00:00Z';
+  const t3 = '2026-12-26T12:00:00Z';
+  const initialRows = Array.from({ length: 100 }, (_, i) => ({
+    messageId: `msg-${i}`,
+    role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    createdAt: new Date(Date.parse(t1) - (100 - i) * 1_000).toISOString(),
+    content: `增量基线消息 #${i} unique-token-${i}`,
+  }));
+  assert.equal(await index.upsertSession('s-inc', t1, initialRows), true);
+
+  const inspectDb = new DatabaseSync(join(dir, 'search.sqlite'));
+  t.after(() => {
+    if (inspectDb.isOpen) inspectDb.close();
+  });
+
+  const beforeMap = new Map<string, number>();
+  for (const row of inspectDb
+    .prepare('SELECT rowid, message_id FROM search_messages WHERE session_id = ?')
+    .all('s-inc') as Array<{ rowid: number; message_id: string }>) {
+    beforeMap.set(row.message_id, Number(row.rowid));
+  }
+  assert.equal(beforeMap.size, 100);
+
+  // Append 1 new message at newer updatedAt: all 100 unchanged rows must keep exact rowids & update session_updated_at_ms
+  const withAppended = [
+    ...initialRows,
+    {
+      messageId: 'msg-100',
+      role: 'user' as const,
+      createdAt: t2,
+      content: '全新追加第101条消息 appended-sentinel-101',
+    },
+  ];
+  assert.equal(await index.upsertSession('s-inc', t2, withAppended), true);
+
+  const afterRows = inspectDb
+    .prepare(
+      'SELECT rowid, message_id, session_updated_at_ms FROM search_messages WHERE session_id = ?',
+    )
+    .all('s-inc') as Array<{
+    rowid: number;
+    message_id: string;
+    session_updated_at_ms: number;
+  }>;
+  assert.equal(afterRows.length, 101);
+  const expectedT2Ms = Date.parse(t2);
+  for (const row of afterRows) {
+    assert.equal(Number(row.session_updated_at_ms), expectedT2Ms);
+    if (row.message_id !== 'msg-100') {
+      assert.equal(
+        Number(row.rowid),
+        beforeMap.get(row.message_id),
+        `unchanged message ${row.message_id} must keep original rowid`,
+      );
+    }
+  }
+
+  // Edit msg-50 content and drop msg-0: remaining 99 rows keep rowids, msg-50 keeps rowid with updated FTS5
+  const editedAndTrimmed = withAppended
+    .slice(1)
+    .map((m) =>
+      m.messageId === 'msg-50' ? { ...m, content: '已原地修改的五十号消息 edited-marker-50' } : m,
+    );
+  assert.equal(await index.upsertSession('s-inc', t3, editedAndTrimmed), true);
+
+  const afterEditRows = inspectDb
+    .prepare('SELECT rowid, message_id FROM search_messages WHERE session_id = ?')
+    .all('s-inc') as Array<{ rowid: number; message_id: string }>;
+  assert.equal(afterEditRows.length, 100);
+  assert.ok(!afterEditRows.some((r) => r.message_id === 'msg-0'));
+  const msg50Row = afterEditRows.find((r) => r.message_id === 'msg-50');
+  assert.equal(Number(msg50Row?.rowid), beforeMap.get('msg-50'));
+
+  // FTS5 integrity-check and search verification (old, edited, new, and removed)
+  inspectDb.exec(
+    "INSERT INTO search_messages_fts(search_messages_fts) VALUES ('integrity-check');",
+  );
+  const visible = new Set(['s-inc']);
+  assert.equal(
+    (await index.search({ query: 'appended-sentinel-101', visibleSessionIds: visible, limit: 5 }))
+      .hits.length,
+    1,
+  );
+  assert.equal(
+    (await index.search({ query: 'unique-token-42', visibleSessionIds: visible, limit: 5 })).hits
+      .length,
+    1,
+  );
+  assert.equal(
+    (await index.search({ query: 'edited-marker-50', visibleSessionIds: visible, limit: 5 })).hits
+      .length,
+    1,
+  );
+  assert.equal(
+    (await index.search({ query: 'unique-token-50', visibleSessionIds: visible, limit: 5 })).hits
+      .length,
+    0,
+  );
+  assert.equal(
+    (await index.search({ query: 'unique-token-0', visibleSessionIds: visible, limit: 5 })).hits
+      .length,
+    0,
+  );
+});
+
+test('Head+Tail 600-message session keeps earliest 5 user prompts and newest messages searchable in SQLite', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-search-head-tail-'));
+  const index = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await index.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const messages: Message[] = Array.from({ length: 600 }, (_, i) => ({
+    id: `ht-${i}`,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    text:
+      i === 0
+        ? '开场核心目标 initial-kickoff-alpha'
+        : i === 8
+          ? '第五条用户需求 fifth-user-goal-omega'
+          : i === 599
+            ? '最新一条收尾回复 latest-closing-zeta'
+            : `普通过程消息 #${i}`,
+    at: new Date(Date.parse('2026-12-26T00:00:00Z') + i * 1_000).toISOString(),
+  }));
+  const rows = extractSearchableMessages(makeDetail('s-ht', messages, '2026-12-26T10:00:00Z'));
+  assert.equal(rows.length, SESSION_SEARCH_MAX_MESSAGES_PER_SESSION);
+  await index.upsertSession('s-ht', '2026-12-26T10:00:00Z', rows);
+
+  const visible = new Set(['s-ht']);
+  for (const needle of ['initial-kickoff-alpha', 'fifth-user-goal-omega', 'latest-closing-zeta']) {
+    const res = await index.search({ query: needle, visibleSessionIds: visible, limit: 5 });
+    assert.equal(res.hits.length, 1, `expected Head+Tail to retain ${needle}`);
+  }
+});
+
+test('Schema v1 -> v2 auto-rebuild compacts legacy search.sqlite, installs AFTER UPDATE OF content trigger, and passes integrity checks', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-search-v1-upgrade-'));
+  const dbPath = join(dir, 'search.sqlite');
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Construct legacy v1 database (no search_meta, old AFTER UPDATE trigger, large payload)
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE indexed_sessions (
+      session_id TEXT PRIMARY KEY,
+      session_updated_at TEXT NOT NULL,
+      message_count INTEGER NOT NULL,
+      indexed_at TEXT NOT NULL
+    );
+    CREATE TABLE search_messages (
+      rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+      created_at TEXT NOT NULL,
+      session_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+      content TEXT NOT NULL,
+      UNIQUE(session_id, message_id)
+    );
+    CREATE VIRTUAL TABLE search_messages_fts USING fts5(
+      content,
+      content='search_messages',
+      content_rowid='rowid',
+      tokenize='trigram'
+    );
+    CREATE TRIGGER search_messages_ai AFTER INSERT ON search_messages BEGIN
+      INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
+    END;
+    CREATE TRIGGER search_messages_ad AFTER DELETE ON search_messages BEGIN
+      INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+    END;
+    CREATE TRIGGER search_messages_au AFTER UPDATE ON search_messages BEGIN
+      INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+      INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
+    END;
+  `);
+  const insertLegacy = legacy.prepare(
+    'INSERT INTO search_messages (session_id, message_id, role, created_at, session_updated_at_ms, content) VALUES (?, ?, ?, ?, ?, ?)',
+  );
+  for (let i = 0; i < 40; i += 1) {
+    insertLegacy.run(
+      'legacy-s1',
+      `lm-${i}`,
+      'assistant',
+      '2026-12-25T00:00:00Z',
+      Date.parse('2026-12-25T00:00:00Z'),
+      `legacy-bloated-entry-${i} ` + 'abcdefghij0123456789 '.repeat(600),
+    );
+  }
+  legacy
+    .prepare(
+      'INSERT INTO indexed_sessions (session_id, session_updated_at, message_count, indexed_at) VALUES (?, ?, ?, ?)',
+    )
+    .run('legacy-s1', '2026-12-25T00:00:00Z', 40, '2026-12-25T00:00:00Z');
+  legacy.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  legacy.close();
+  const sizeBefore = (await stat(dbPath)).size;
+  assert.ok(sizeBefore > 256 * 1024, `expected bloated v1 DB > 256KB, got ${sizeBefore}`);
+
+  // Opening with new SqliteSessionSearchIndex upgrades to v2 and compacts cleanly
+  const upgraded = new SqliteSessionSearchIndex(dir);
+  t.after(async () => {
+    await upgraded.close();
+  });
+  assert.equal(await upgraded.getIndexedUpdatedAt('legacy-s1'), undefined);
+  await upgraded.close();
+
+  const sizeAfter = (await stat(dbPath)).size;
+  assert.ok(
+    sizeAfter < sizeBefore / 4,
+    `expected v2 compacted DB (${sizeAfter}B) << v1 DB (${sizeBefore}B)`,
+  );
+
+  const verify = new DatabaseSync(dbPath);
+  t.after(() => {
+    if (verify.isOpen) verify.close();
+  });
+  const version = verify
+    .prepare("SELECT value FROM search_meta WHERE key = 'schema_version'")
+    .get() as { value?: string } | undefined;
+  assert.equal(version?.value, '2');
+  const trigger = verify
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'search_messages_au'")
+    .get() as { sql?: string } | undefined;
+  assert.match(trigger?.sql ?? '', /AFTER UPDATE OF content ON search_messages/i);
+  assert.match(trigger?.sql ?? '', /WHEN old\.content != new\.content/i);
+  const integrity = verify.prepare('PRAGMA integrity_check').get() as {
+    integrity_check?: string;
+  };
+  assert.equal(integrity.integrity_check, 'ok');
+  verify.exec("INSERT INTO search_messages_fts(search_messages_fts) VALUES ('integrity-check');");
+});
+
+test('Bounded backfill passes recentTurns=200, only subscribes to turn.completed, skips windowed re-reads, and truncates WAL', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-search-bounded-backfill-'));
+  const readLog: Array<{ id: string; options?: DetailReadOptions }> = [];
+  const sessionsByNative = new Map<string, { meta: NativeSession; messages: Message[] }>();
+  for (let i = 0; i < 55; i += 1) {
+    const id = `sess-${String(i).padStart(2, '0')}`;
+    sessionsByNative.set(id, {
+      meta: {
+        nativeId: id,
+        cwd: dir,
+        title: `Session ${i}`,
+        updatedAt: new Date(Date.parse('2026-12-26T00:00:00Z') + i * 60_000).toISOString(),
+      },
+      messages: [
+        {
+          id: `m-${i}-1`,
+          role: 'user',
+          text: `回填会话 #${i} bounded-backfill-needle-${i}`,
+          at: new Date(Date.parse('2026-12-26T00:00:00Z') + i * 60_000).toISOString(),
+        },
+      ],
+    });
+  }
+
+  const adapter: Adapter = {
+    agent: 'claude',
+    list: async () => [...sessionsByNative.values()].map((s) => s.meta),
+    lookup: async (id) => sessionsByNative.get(id)!.meta,
+    read: async (id, options) => {
+      readLog.push({ id, options });
+      const entry = sessionsByNative.get(id)!;
+      return { session: entry.meta, access: { mode: 'reply' }, messages: [...entry.messages] };
+    },
+    send: async (id) => ({ nativeId: id }),
+  };
+
+  const service = new PierService([{ adapter, source: dir }], () => true);
+  const rawEvents = new EventStore(dir);
+  const events = asEventStorage(rawEvents);
+  const shutdown = new AbortController();
+  const directory = new SessionDirectory(events, service, shutdown.signal);
+  const storage = new SqliteSessionSearchIndex(dir);
+  const checkpoints: SessionSearchCheckpointMode[] = [];
+  const origCheckpoint = storage.checkpoint.bind(storage);
+  storage.checkpoint = async (mode: SessionSearchCheckpointMode = 'passive') => {
+    checkpoints.push(mode);
+    await origCheckpoint(mode);
+  };
+
+  const listeners = new Set<EventStoreListener>();
+  const observableEvents: EventStorage = {
+    ...events,
+    subscribe(listener) {
+      listeners.add(listener);
+      const unsub = events.subscribe(listener);
+      return () => {
+        listeners.delete(listener);
+        unsub();
+      };
+    },
+  };
+  const emitEvent = (type: string, sessionId: string) => {
+    for (const listener of listeners) {
+      listener({
+        cwd: dir,
+        event: {
+          seq: 1,
+          epoch: events.epoch,
+          at: '2026-12-27T01:00:00Z',
+          type: type as never,
+          sessionId,
+        } as unknown as Parameters<EventStoreListener>[0]['event'],
+      });
+    }
+  };
+
+  const coordinator = createSessionSearchCoordinator({
+    storage,
+    ownsStorage: true,
+    service,
+    directory,
+    events: observableEvents,
+    initialDelayMs: null,
+    debounceMs: 15,
+    yieldMs: 0,
+  });
+
+  t.after(async () => {
+    shutdown.abort();
+    await coordinator.close();
+    await events.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const localList = await service.list();
+  await events.catalog(localList, () => true, ['claude']);
+
+  const stats = await coordinator.backfillOnce();
+  assert.deepEqual(stats, { indexed: 55, skipped: 0, failed: 0 });
+  assert.equal(readLog.length, 55);
+  assert.ok(
+    readLog.every(
+      (entry) => entry.options?.recentTurns === 200 && entry.options?.toolBodies === 'on-demand',
+    ),
+    'every backfill read must pass { recentTurns: 200, toolBodies: "on-demand" }',
+  );
+  // 50th session triggers passive checkpoint; finally triggers truncate checkpoint
+  assert.deepEqual(checkpoints, ['passive', 'truncate']);
+
+  // WAL file must be truncated to 0 bytes (or absent) after truncate checkpoint
+  const walPath = join(dir, 'search.sqlite-wal');
+  const walSize = existsSync(walPath) ? (await stat(walPath)).size : 0;
+  assert.equal(walSize, 0, `expected WAL to be truncated to 0 bytes, got ${walSize}`);
+
+  // observeDetail on an already-indexed windowed local session must NOT trigger another service.read
+  const targetSession = localList.sessions[0]!;
+  readLog.length = 0;
+  coordinator.observeDetail({
+    acceptsImages: false,
+    access: { mode: 'reply' },
+    history: { before: 'cursor-older' },
+    session: targetSession,
+    messages: [{ id: 'partial-only', role: 'user', text: 'partial tail' }],
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(readLog.length, 0, 'windowed observeDetail for cached session must not re-read');
+
+  // Event subscription ignores noisy streaming events and ONLY reacts to turn.completed
+  coordinator.start();
+  const targetNative = sessionsByNative.get(targetSession.nativeId)!;
+  targetNative.meta.updatedAt = '2026-12-27T01:00:00Z';
+  targetNative.messages.push({
+    id: 'streaming-new-1',
+    role: 'assistant',
+    text: '流式增量事件验证 turn-completed-only-marker',
+    at: '2026-12-27T01:00:00Z',
+  });
+  for (const noisyType of [
+    'item.completed',
+    'message.added',
+    'message.completed',
+    'message.updated',
+    'transcript.changed',
+  ] as const) {
+    emitEvent(noisyType, targetSession.id);
+  }
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(readLog.length, 0, 'noisy mid-turn events must not trigger re-indexing');
+
+  emitEvent('turn.completed', targetSession.id);
+  for (let i = 0; i < 30 && readLog.length === 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(readLog.length, 1);
+  assert.deepEqual(readLog[0]?.options, { recentTurns: 200, toolBodies: 'on-demand' });
+  const visibleMap = new Map(localList.sessions.map((s) => [s.id, s]));
+  const foundAfterTurn = await coordinator.search({
+    query: 'turn-completed-only-marker',
+    visibleSessions: visibleMap,
+    limit: 5,
+  });
+  assert.equal(foundAfterTurn.contentMatches.length, 1);
 });

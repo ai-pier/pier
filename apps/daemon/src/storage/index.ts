@@ -60,6 +60,7 @@ export {
 } from './session-search-text.ts';
 export {
   selectBalancedSearchHits,
+  type SessionSearchCheckpointMode,
   type SessionSearchHit,
   type SessionSearchQueryOptions,
   type SessionSearchQueryResult,

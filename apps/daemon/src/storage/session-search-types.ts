@@ -22,6 +22,8 @@ export interface SessionSearchQueryResult {
   revision: string;
 }
 
+export type SessionSearchCheckpointMode = 'passive' | 'truncate';
+
 export interface SessionSearchStorage {
   init?(): Promise<void>;
   getIndexedUpdatedAt(sessionId: string): Promise<string | undefined>;
@@ -35,6 +37,8 @@ export interface SessionSearchStorage {
   deleteSession(sessionId: string): Promise<void>;
   search(options: SessionSearchQueryOptions): Promise<SessionSearchQueryResult>;
   getRevision(): Promise<string>;
+  checkpoint?(mode?: SessionSearchCheckpointMode): Promise<void>;
+  optimize?(): Promise<void>;
   close(): Promise<void>;
 }
 

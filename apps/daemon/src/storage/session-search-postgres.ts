@@ -7,11 +7,19 @@ import {
 } from './session-search-text.ts';
 import {
   SESSION_SEARCH_MAX_LIMIT,
+  type SessionSearchCheckpointMode,
   type SessionSearchHit,
   type SessionSearchQueryOptions,
   type SessionSearchQueryResult,
   type SessionSearchStorage,
 } from './session-search-types.ts';
+
+interface PgExistingSearchRow extends Record<string, unknown> {
+  message_id: string;
+  role: 'user' | 'assistant';
+  created_at: string;
+  content: string;
+}
 
 interface PgSearchRow extends Record<string, unknown> {
   session_id: string;
@@ -78,6 +86,13 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
     messages: readonly SearchableMessageRow[],
   ): Promise<boolean> {
     if (this.closed) return false;
+    const deduped = new Map<string, SearchableMessageRow>();
+    for (const msg of messages) {
+      if (deduped.has(msg.messageId)) deduped.delete(msg.messageId);
+      deduped.set(msg.messageId, msg);
+    }
+    const nextMessages = [...deduped.values()];
+
     return this.runner.transaction(async (tx) => {
       const existing = await tx.query<{ session_updated_at: string; message_count: number }>(
         `SELECT session_updated_at, message_count
@@ -89,18 +104,49 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
       if (
         row &&
         row.session_updated_at === sessionUpdatedAt &&
-        Number(row.message_count) === messages.length
+        Number(row.message_count) === nextMessages.length
       ) {
         return false;
       }
 
-      const now = new Date().toISOString();
-      await tx.query(`DELETE FROM ${this.tables.sessionSearchMessages} WHERE session_id = $1`, [
-        sessionId,
-      ]);
+      const existingRows = await tx.query<PgExistingSearchRow>(
+        `SELECT message_id, role, created_at, content
+         FROM ${this.tables.sessionSearchMessages}
+         WHERE session_id = $1`,
+        [sessionId],
+      );
+      const existingById = new Map<string, PgExistingSearchRow>();
+      for (const prev of existingRows.rows) {
+        existingById.set(prev.message_id, prev);
+      }
 
-      for (let offset = 0; offset < messages.length; offset += INSERT_BATCH_SIZE) {
-        const batch = messages.slice(offset, offset + INSERT_BATCH_SIZE);
+      const toDelete: string[] = [];
+      for (const messageId of existingById.keys()) {
+        if (!deduped.has(messageId)) toDelete.push(messageId);
+      }
+      if (toDelete.length > 0) {
+        await tx.query(
+          `DELETE FROM ${this.tables.sessionSearchMessages}
+           WHERE session_id = $1 AND message_id = ANY($2::text[])`,
+          [sessionId, toDelete],
+        );
+      }
+
+      const toUpsert: SearchableMessageRow[] = [];
+      for (const msg of nextMessages) {
+        const prev = existingById.get(msg.messageId);
+        if (
+          !prev ||
+          prev.role !== msg.role ||
+          prev.created_at !== msg.createdAt ||
+          prev.content !== msg.content
+        ) {
+          toUpsert.push(msg);
+        }
+      }
+
+      for (let offset = 0; offset < toUpsert.length; offset += INSERT_BATCH_SIZE) {
+        const batch = toUpsert.slice(offset, offset + INSERT_BATCH_SIZE);
         const placeholders: string[] = [];
         const params: unknown[] = [];
         let paramIdx = 1;
@@ -114,11 +160,16 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
         await tx.query(
           `INSERT INTO ${this.tables.sessionSearchMessages}
             (session_id, message_id, role, created_at, content)
-           VALUES ${placeholders.join(', ')}`,
+           VALUES ${placeholders.join(', ')}
+           ON CONFLICT (session_id, message_id) DO UPDATE SET
+             role = EXCLUDED.role,
+             created_at = EXCLUDED.created_at,
+             content = EXCLUDED.content`,
           params,
         );
       }
 
+      const now = new Date().toISOString();
       await tx.query(
         `INSERT INTO ${this.tables.sessionSearchSessions}
           (session_id, session_updated_at, message_count, indexed_at)
@@ -127,7 +178,7 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
            session_updated_at = EXCLUDED.session_updated_at,
            message_count = EXCLUDED.message_count,
            indexed_at = EXCLUDED.indexed_at`,
-        [sessionId, sessionUpdatedAt, messages.length, now],
+        [sessionId, sessionUpdatedAt, nextMessages.length, now],
       );
       return true;
     });
@@ -237,6 +288,10 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
 
     return { hits, revision };
   }
+
+  async checkpoint(_mode?: SessionSearchCheckpointMode): Promise<void> {}
+
+  async optimize(): Promise<void> {}
 
   async close(): Promise<void> {
     this.closed = true;

@@ -10,7 +10,12 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
+import type {
+  Adapter,
+  DetailReadOptions,
+  Message,
+  NativeSession,
+} from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -73,11 +78,13 @@ test(
       ],
     ]);
 
+    const backfillReadOptions: Array<DetailReadOptions | undefined> = [];
     const adapter: Adapter = {
       agent: 'claude',
       list: async () => [...sessions.values()].map((s) => s.meta),
       lookup: async (id) => sessions.get(id)!.meta,
-      read: async (id) => {
+      read: async (id, options) => {
+        backfillReadOptions.push(options);
         const entry = sessions.get(id)!;
         return { session: entry.meta, access: { mode: 'reply' }, messages: [...entry.messages] };
       },
@@ -118,21 +125,26 @@ test(
     journal.setSessionIsolation(betaSession.id, { delegatedOwnerId: 'alice' });
     journal.lockSessionPermissionMode(betaSession.id, 'read-only');
 
-    // Trigger reads so both sessions are guaranteed indexed immediately
-    await admin.read(alphaSession.id);
-    await admin.read(betaSession.id);
-
-    // Wait briefly for opportunistic indexing promises to flush
-    for (let i = 0; i < 30; i += 1) {
-      const probe = await admin.find('一封信', { scope: 'content' });
+    // Wait for bounded background backfill to complete (use empty query so search priority does not pause backfill)
+    let backfilled = false;
+    for (let i = 0; i < 60; i += 1) {
+      const probe = await admin.find('', { scope: 'content' });
       if (
-        (probe.contentMatches?.length ?? 0) > 0 &&
-        (probe.contentIndex?.indexedSessions ?? 0) >= 2
+        (probe.contentIndex?.indexedSessions ?? 0) >= 2 &&
+        probe.contentIndex?.indexing === false
       ) {
+        backfilled = true;
         break;
       }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
+    assert.equal(backfilled, true, 'background backfill must index both local sessions');
+    assert.ok(
+      backfillReadOptions.some(
+        (opt) => opt?.recentTurns === 200 && opt?.toolBodies === 'on-demand',
+      ),
+      'background backfill must invoke bounded read({ recentTurns: 200, toolBodies: "on-demand" })',
+    );
 
     // 1. Default scope='meta' only matches Beta (title has "2026年"), omits contentMatches
     const metaRes = await admin.find('2026年');
