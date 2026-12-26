@@ -894,6 +894,7 @@ test(
         { version: 15, name: '015_plugin_state_kv' },
         { version: 16, name: '016_session_search_index' },
         { version: 17, name: '017_sends_claim_token_and_route_claims' },
+        { version: 18, name: '018_session_search_monotonic_version_and_ordering' },
       ],
     );
 

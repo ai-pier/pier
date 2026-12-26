@@ -71,7 +71,8 @@ test('R1 diagnostics extract name/code/errno and sanitize credentials and trunca
   assert.equal(facts.errorCode, 'ENOSPC');
   assert.equal(facts.errno, 1);
   assert.doesNotMatch(facts.message, /abcdefghijklmnopqrstuvwxyz123456/);
-  assert.match(facts.message, /\[redacted\]/);
+  assert.doesNotMatch(facts.message, /write failed|authorization|Bearer|disk full/i);
+  assert.equal(facts.message, 'Error (ENOSPC): resource_exhausted');
   assert.ok(facts.stackFrames.length > 0);
   assert.ok(facts.stackFrames.length <= 4);
 
