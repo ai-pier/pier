@@ -6,14 +6,14 @@
 
 ## At a Glance: Single-Session Terminal vs. AI Pier Workbench
 
-| Dimension                  | Traditional CLI Tabs / IDE Sidebars                            | AI Pier Open Workbench (`v0.16.35+`)                                                                                       |
-| -------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| **Parallelism**            | Juggling 7–8 terminal tabs and re-pasting context by hand      | **Matter Coordinator Dispatch**: isolated shared memory, coalesced review callbacks, zero cross-talk                       |
-| **Phone & Multi-Device**   | Disconnected away from desk; dropped SSH hides progress        | **Mobile + Multi-Machine Federation**: LAN HTTPS or zero-server Tailscale for instant phone approvals                      |
-| **Plugins & Custom UI**    | Hardcoded client features; extending requires a fork           | **10 Official Plugins Out of the Box** + two-step zero-backend WorkspaceView plugin creation                               |
-| **Gamified View**          | Flat thread lists hide bottlenecks across 10+ concurrent tasks | **Optional Pier World 2.5D Simulation**: off by default (0 overhead), toggle / reskin / close in one sentence              |
-| **Zero-Intrusion & Cache** | Wrapper tools inject hidden prompts and bust KV-Cache          | **Strict 0 B injection** on standalone & `organize` threads; `~/.codex` / `~/.claude` untouched; `95.1%–96.7%` cache reads |
-| **Open Substrate**         | Closed desktop shell that cannot be embedded                   | **HTTP / SSE / 16 Core MCP / SDK / React 19 & Vue 3 / `@ai-pier/hub`** composable at every layer                           |
+| Dimension                  | Traditional CLI Tabs / IDE Sidebars                              | AI Pier Open Workbench (`v0.16.35+`)                                                                                              |
+| -------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| **Effortless Parallelism** | Juggling 7–8 terminal tabs, copying context & babysitting output | **Save real mental energy**: coordinators dispatch & review asynchronously; you only weigh in at key sign-offs & mobile approvals |
+| **Phone & Multi-Device**   | Disconnected away from desk; dropped SSH hides progress          | **Mobile + Multi-Machine Federation**: LAN HTTPS or zero-server Tailscale for instant phone approvals                             |
+| **Plugins & Custom UI**    | Hardcoded client features; extending requires a fork             | **10 Official Plugins Out of the Box** + two-step zero-backend WorkspaceView plugin creation                                      |
+| **Gamified View**          | Flat thread lists hide bottlenecks across 10+ concurrent tasks   | **Optional Pier World 2.5D Simulation**: off by default (0 overhead), toggle / reskin / close in one sentence                     |
+| **Zero-Intrusion & Cache** | Wrapper tools inject hidden prompts and bust KV-Cache            | **Strict 0 B injection** on standalone & `organize` threads; `~/.codex` / `~/.claude` untouched; `95.1%–96.7%` cache reads        |
+| **Open Substrate**         | Closed desktop shell that cannot be embedded                     | **HTTP / SSE / 16 Core MCP / SDK / React 19 & Vue 3 / `@ai-pier/hub`** composable at every layer                                  |
 
 ---
 
@@ -51,15 +51,15 @@ npx -y @ai-pier/setup --minimal
 
 Talk directly to your coordinator — no CLI flags to memorize.
 
-### ① Parallel · Multi-Matter Dispatch & Mobile Sign-Off
+### ① Parallel · Save Mental Energy: Multi-Matter Dispatch & Mobile Sign-Off
 
-Start in any normal chat, and when the work grows, tell your coordinator:
+The real payoff of parallelism is **saving mental energy** — no more tab-hopping, copy-pasting context, or babysitting running terminals. Hand the coordination to a Matter lead running async in parallel, and step in only for key decisions or quick mobile approvals. Start in any normal chat, and when the work grows, tell your coordinator:
 
 > `Create a new Matter for this project, promote this session as coordinator with our context in shared memory, and dispatch independent tasks to parallel child sessions—review their results and report back to me.`
 
 ![AI Pier Matters workspace sidebar with parallel child sessions and one-click review archive](../docs/images/matters-workspace-sidebar.en.png)
 
-Step away from your desk and open the workspace from your phone browser to track live progress, approve tool calls, and resolve escalations.
+Step away from your desk and open the workspace from your phone browser to track live progress, approve tool calls, and resolve escalations without staying glued to a terminal.
 
 > Further reading: [Matters, Shared Memory & Coordinator Playbook](../docs/matters.en.md) · [Multi-Device & Mobile Access](../docs/multi-device.en.md)
 
@@ -73,7 +73,9 @@ All 10 official plugins (`matters`, `terminal`, `preview`, `files`, `git`, `scre
 
 Want a custom dashboard or HUD? **Two steps, zero backend code**: ask your Agent to build a frontend WorkspaceView plugin using `ctx.createSdkClient()` and `@ai-pier/react` / `@ai-pier/vue` HUD primitives, then run `pier plugin add <path>`.
 
-> Further reading: [PierPlugin v1 & 10 Official Plugins](../docs/plugins.en.md) · [Workspace & `@session`](../docs/workspace.en.md)
+- **Centralized Team Hub + Automated Weekly Productivity Reports**: Deploy [`@ai-pier/hub`](../packages/hub/README.md) centrally for your team or department with unified SSO and permission boundaries, then pair `matters` shared memory, `cron` schedules, and `usage` multi-channel analytics to automatically compile and archive weekly engineering progress and productivity reports.
+
+> Further reading: [PierPlugin v1 & 10 Official Plugins](../docs/plugins.en.md) · [Centralized Hub](../packages/hub/README.md) · [Workspace & `@session`](../docs/workspace.en.md)
 
 ### ③ Gamified · Pier World 2.5D Simulation Workbench (Optional Official Plugin, Off by Default)
 

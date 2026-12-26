@@ -10,6 +10,10 @@
 
 > For standalone personal or team self-hosting without a custom BFF, run `@ai-pier/cli` (`pier serve`). See [Architecture](../../docs/architecture.md) · [Plugins](../../docs/plugins.en.md) · [API Reference](../../docs/api.en.md).
 
+### Team-Scale Centralized Deployment & Automated Weekly Reports
+
+Deploying `@ai-pier/hub` centrally for a team or department gives every member unified SSO login, strict per-user device isolation, and server-enforced permission boundaries (`fork-readonly`, `maxPermissionMode`, and tenant ACLs). Paired with official plugins — **`matters`** (long-lived shared memory & milestone notes), **`cron`** (scheduled jobs), and **`usage`** (federated multi-channel token analytics) — teams can automatically aggregate and archive weekly productivity reports and engineering progress with zero manual status chasing.
+
 ## Quick Start
 
 ```ts
