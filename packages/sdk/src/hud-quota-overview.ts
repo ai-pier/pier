@@ -4,7 +4,12 @@ import type {
   QuotaOverviewResponse,
 } from '@ai-pier/core';
 import type { HudQuotaClient } from './hud-client.ts';
-import { summarizeQuotaOverview, type HudLocale, type HudQuotaSummary } from './hud-quota-model.ts';
+import {
+  isHiddenUnsupportedQuotaView,
+  summarizeQuotaOverview,
+  type HudLocale,
+  type HudQuotaSummary,
+} from './hud-quota-model.ts';
 import { HudTimerSlot, isAbortError, toError } from './hud-runtime.ts';
 import { HudStore, type HudStoreOptions } from './hud-store.ts';
 
@@ -79,6 +84,7 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
         items: [],
         accounts: [],
         exhaustedCount: 0,
+        unsupportedCount: 0,
         quotaAvailable: false,
         quotaHasProvider: false,
         supportedChannelCount: 0,
@@ -191,6 +197,10 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
     items: readonly QuotaOverviewItem[],
   ): void {
     const hasItems = items.some((item) => item.views.length > 0);
+    const derivedSupportedCount = items.reduce(
+      (sum, item) => sum + item.views.filter((view) => !isHiddenUnsupportedQuotaView(view)).length,
+      0,
+    );
     this.quotaHasProvider =
       typeof response?.hasProvider === 'boolean' ? response.hasProvider : hasItems;
     this.supportedChannelCount =
@@ -198,11 +208,11 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
       Number.isFinite(response.supportedChannelCount) &&
       response.supportedChannelCount >= 0
         ? Math.trunc(response.supportedChannelCount)
-        : items.reduce((sum, item) => sum + item.views.length, 0);
+        : derivedSupportedCount;
     this.quotaAvailable =
       typeof response?.available === 'boolean'
         ? response.available
-        : this.quotaHasProvider && (hasItems || this.supportedChannelCount > 0);
+        : this.quotaHasProvider && this.supportedChannelCount > 0;
     if (
       response?.emptyReason === 'no_provider' ||
       response?.emptyReason === 'no_supported_channel' ||
@@ -211,7 +221,7 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
       this.emptyReason = response.emptyReason;
     } else if (!this.quotaHasProvider) {
       this.emptyReason = 'no_provider';
-    } else if (!hasItems && this.supportedChannelCount === 0) {
+    } else if (this.supportedChannelCount === 0) {
       this.emptyReason = 'no_supported_channel';
     } else if (!hasItems) {
       this.emptyReason = 'empty';

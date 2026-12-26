@@ -6,7 +6,12 @@ import type {
   QuotaWindow,
   RuntimeQuotaSnapshot,
 } from '@ai-pier/core';
-import { isOptionalAddOnQuotaWindow, isQuotaWindowExhausted } from '@ai-pier/core/routing-quota';
+import {
+  isOptionalAddOnQuotaWindow,
+  isQuotaWindowExhausted,
+  normalizeRoutingProvider,
+} from '@ai-pier/core/routing-quota';
+import type { HudSessionEntry } from './hud-classify.ts';
 
 export type HudLocale = 'zh' | 'en';
 
@@ -35,6 +40,8 @@ export interface HudQuotaAccount {
   deviceId: string;
   deviceStatus: QuotaOverviewItem['status'];
   owner: QuotaOwner;
+  /** All distinct owners represented by this account (includes merged views sharing the same quota scope). */
+  owners?: readonly QuotaOwner[];
   label: string;
   planLabel?: string;
   availability: 'available' | 'unavailable' | 'failed';
@@ -53,6 +60,8 @@ export interface HudQuotaAccount {
 export interface HudQuotaSummary {
   accounts: readonly HudQuotaAccount[];
   exhaustedCount: number;
+  /** Number of unsupported empty quota views filtered out of `accounts`. */
+  unsupportedCount?: number;
   minRemainingPercent?: number;
   /** Earliest future reset across all windows (drives countdown cadence). */
   nextResetAt?: string;
@@ -123,6 +132,58 @@ export function formatHudCountdown(ms: number, locale: HudLocale = 'zh'): string
   return isEn ? `${seconds}s` : `${seconds}秒`;
 }
 
+function isResettingNow(ms: number | undefined, label: string | undefined): boolean {
+  if (ms !== undefined && (!Number.isFinite(ms) || ms <= 0)) return true;
+  if (!label) return false;
+  const trimmed = label.trim();
+  return trimmed === '即将重置' || trimmed.toLowerCase() === 'resetting';
+}
+
+/**
+ * Format a window reset phrase without duplicating the resetting wording
+ * (returns `'即将重置'` / `'resetting'` when `resetInMs <= 0`, otherwise
+ * `'5分00秒后重置'` / `'resets 5m 00s'`).
+ */
+export function formatHudResetText(
+  input: Pick<HudQuotaWindow, 'resetInMs' | 'resetLabel'>,
+  locale: HudLocale = 'zh',
+): string | undefined {
+  const raw = input.resetLabel?.trim() ?? '';
+  if (!raw && input.resetInMs === undefined) return undefined;
+  const isEn = locale === 'en';
+  if (isResettingNow(input.resetInMs, raw)) {
+    return isEn ? 'resetting' : '即将重置';
+  }
+  const countdown =
+    raw || (input.resetInMs !== undefined ? formatHudCountdown(input.resetInMs, locale) : '');
+  if (!countdown) return undefined;
+  return isEn ? `resets ${countdown}` : `${countdown}后重置`;
+}
+
+/**
+ * Format an exhausted account cooldown badge without duplicating the resetting wording
+ * (returns `'即将重置'` / `'Resetting'` when `cooldownInMs <= 0`, `'冷却 …'` / `'Reset …'`
+ * while counting down, or `'已耗尽'` / `'Exhausted'` when no reset instant is known).
+ */
+export function formatHudCooldownText(
+  account: Pick<HudQuotaAccount, 'cooldownInMs' | 'cooldownLabel'>,
+  locale: HudLocale = 'zh',
+): string {
+  const isEn = locale === 'en';
+  const raw = account.cooldownLabel?.trim() ?? '';
+  if (!raw && account.cooldownInMs === undefined) {
+    return isEn ? 'Exhausted' : '已耗尽';
+  }
+  if (isResettingNow(account.cooldownInMs, raw)) {
+    return isEn ? 'Resetting' : '即将重置';
+  }
+  const countdown =
+    raw ||
+    (account.cooldownInMs !== undefined ? formatHudCountdown(account.cooldownInMs, locale) : '');
+  if (!countdown) return isEn ? 'Exhausted' : '已耗尽';
+  return isEn ? `Reset ${countdown}` : `冷却 ${countdown}`;
+}
+
 function resetIn(resetsAt: string | undefined, now: number): number | undefined {
   if (!resetsAt) return undefined;
   const at = Date.parse(resetsAt);
@@ -135,8 +196,68 @@ export function currentQuotaSnapshot(view: QuotaView): RuntimeQuotaSnapshot | un
   return view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
 }
 
+/**
+ * True when a view declares active quota queries unsupported (via `capabilities.active`
+ * or `current.reason === 'unsupported'`) and carries neither window data nor an error
+ * signal. Such empty views are filtered out of display lists.
+ */
+export function isHiddenUnsupportedQuotaView(view: QuotaView): boolean {
+  if (view.current.kind === 'failed') return false;
+  const snapshot = currentQuotaSnapshot(view);
+  if ((snapshot?.windows.length ?? 0) > 0) return false;
+  return (
+    view.capabilities?.active === 'unsupported' ||
+    (view.current.kind === 'unavailable' && view.current.reason === 'unsupported')
+  );
+}
+
 function ownerLabel(owner: QuotaOwner): string {
   return owner.kind === 'runtime' ? owner.agent : owner.providerId;
+}
+
+function ownerIdentityKey(owner: QuotaOwner): string {
+  return owner.kind === 'runtime' ? `runtime:${owner.agent}` : `provider:${owner.providerId}`;
+}
+
+function ownerMatchesSession(
+  owner: QuotaOwner,
+  sessionAgent: string,
+  sessionProvider: string,
+  nativeProvider: string,
+): boolean {
+  if (owner.kind === 'runtime') {
+    return sessionProvider === nativeProvider && sessionAgent === owner.agent;
+  }
+  return sessionProvider === owner.providerId;
+}
+
+/**
+ * Match cooldown-affected HUD sessions owned by a quota account, including all merged
+ * `owners` when multiple runtimes on the same device share one verified quota pool.
+ * Local sessions (without `session.device`) only match when `localDeviceId` is known
+ * and equals `account.deviceId`, matching `resolveSessionCooldown` device isolation.
+ */
+export function matchAffectedSessions(
+  account: Pick<HudQuotaAccount, 'deviceId' | 'owner' | 'owners'>,
+  sessions: readonly HudSessionEntry[] | undefined,
+  localDeviceId?: string,
+): HudSessionEntry[] {
+  if (!sessions?.length) return [];
+  const nativeProvider = normalizeRoutingProvider(undefined);
+  return sessions.filter((entry) => {
+    if (entry.status !== 'cooldown' && !entry.cooldown) return false;
+    const deviceId = entry.session.device?.id ?? localDeviceId;
+    if (!deviceId || deviceId !== account.deviceId) return false;
+    const provider = normalizeRoutingProvider(entry.session.provider);
+    if (ownerMatchesSession(account.owner, entry.session.agent, provider, nativeProvider)) {
+      return true;
+    }
+    return Boolean(
+      account.owners?.some((owner) =>
+        ownerMatchesSession(owner, entry.session.agent, provider, nativeProvider),
+      ),
+    );
+  });
 }
 
 function normalizeWindow(window: QuotaWindow, now: number, locale: HudLocale): HudQuotaWindow {
@@ -184,6 +305,7 @@ export function normalizeQuotaView(
     deviceId: item.deviceId,
     deviceStatus: item.status,
     owner: target.owner,
+    owners: [target.owner],
     label: snapshot?.label || ownerLabel(target.owner),
     ...(snapshot?.plan?.label && { planLabel: snapshot.plan.label }),
     availability:
@@ -205,16 +327,148 @@ export function normalizeQuotaView(
   };
 }
 
-/** Normalize `GET /api/quota/overview` items into display accounts (empty input stays empty). */
+interface QuotaAccountCandidate {
+  account: HudQuotaAccount;
+  completeness: RuntimeQuotaSnapshot['completeness'] | undefined;
+  observedMs: number;
+  fetchedMs: number;
+}
+
+interface QuotaMergeBucket {
+  best: QuotaAccountCandidate;
+  owners: QuotaOwner[];
+}
+
+function parseTimestampMs(iso: string | undefined): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function availabilityRank(availability: HudQuotaAccount['availability']): number {
+  if (availability === 'available') return 2;
+  if (availability === 'failed') return 1;
+  return 0;
+}
+
+function completenessRank(completeness: RuntimeQuotaSnapshot['completeness'] | undefined): number {
+  if (completeness === 'complete') return 2;
+  if (completeness === 'partial') return 1;
+  return 0;
+}
+
+function compareQuotaCandidate(a: QuotaAccountCandidate, b: QuotaAccountCandidate): number {
+  const byHasWindows = Number(a.account.windows.length > 0) - Number(b.account.windows.length > 0);
+  if (byHasWindows !== 0) return byHasWindows;
+  const byAvailability =
+    availabilityRank(a.account.availability) - availabilityRank(b.account.availability);
+  if (byAvailability !== 0) return byAvailability;
+  const byCompleteness = completenessRank(a.completeness) - completenessRank(b.completeness);
+  if (byCompleteness !== 0) return byCompleteness;
+  const byWindowCount = a.account.windows.length - b.account.windows.length;
+  if (byWindowCount !== 0) return byWindowCount;
+  const byFreshness =
+    Number(a.account.freshness === 'fresh') - Number(b.account.freshness === 'fresh');
+  if (byFreshness !== 0) return byFreshness;
+  const byConnectivity =
+    Number(a.account.connectivity === 'online') - Number(b.account.connectivity === 'online');
+  if (byConnectivity !== 0) return byConnectivity;
+  const byObserved = a.observedMs - b.observedMs;
+  if (byObserved !== 0) return byObserved;
+  return a.fetchedMs - b.fetchedMs;
+}
+
+const PLACEHOLDER_QUOTA_SCOPE_IDS = new Set([
+  'default',
+  'native',
+  'local',
+  'unknown',
+  'unverified',
+  'none',
+]);
+
+function quotaMergeKey(deviceId: string, view: QuotaView): string | undefined {
+  if (view.current.kind === 'unavailable' && view.current.reason === 'scope-unverified') {
+    return undefined;
+  }
+  const scopeId = view.target.quotaScopeId.trim();
+  if (!scopeId || PLACEHOLDER_QUOTA_SCOPE_IDS.has(scopeId.toLowerCase())) return undefined;
+  const generation = view.target.accountGeneration?.trim() ?? '';
+  if (!generation) return undefined;
+  const owner = view.target.owner;
+  if (owner.kind === 'runtime') {
+    return JSON.stringify(['runtime-pool', deviceId, scopeId, generation]);
+  }
+  return JSON.stringify(['provider-pool', deviceId, owner.providerId, scopeId, generation]);
+}
+
+function mergeDistinctOwners(
+  primary: QuotaOwner,
+  owners: readonly QuotaOwner[],
+): readonly QuotaOwner[] {
+  const merged: QuotaOwner[] = [primary];
+  const seen = new Set<string>([ownerIdentityKey(primary)]);
+  for (const owner of owners) {
+    const key = ownerIdentityKey(owner);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(owner);
+  }
+  return merged;
+}
+
+/**
+ * Normalize `GET /api/quota/overview` items into display accounts (empty input stays empty).
+ * Filters out unsupported empty views (reporting their count via `unsupportedCount`) and
+ * merges same-device runtime views sharing a non-empty `quotaScopeId` while preserving all
+ * merged `owners` for downstream session matching.
+ */
 export function summarizeQuotaOverview(
   items: readonly QuotaOverviewItem[],
   now: number,
   locale: HudLocale = 'zh',
 ): HudQuotaSummary {
-  const accounts: HudQuotaAccount[] = [];
+  let unsupportedCount = 0;
+  const buckets: QuotaMergeBucket[] = [];
+  const bucketByMergeKey = new Map<string, QuotaMergeBucket>();
+
   for (const item of items) {
-    for (const view of item.views) accounts.push(normalizeQuotaView(item, view, now, locale));
+    for (const view of item.views) {
+      if (isHiddenUnsupportedQuotaView(view)) {
+        unsupportedCount += 1;
+        continue;
+      }
+      const snapshot = currentQuotaSnapshot(view);
+      const candidate: QuotaAccountCandidate = {
+        account: normalizeQuotaView(item, view, now, locale),
+        completeness: snapshot?.completeness,
+        observedMs: parseTimestampMs(snapshot?.observedAt),
+        fetchedMs: parseTimestampMs(view.fetchedAt),
+      };
+      const mergeKey = quotaMergeKey(item.deviceId, view);
+      if (mergeKey) {
+        const existing = bucketByMergeKey.get(mergeKey);
+        if (existing) {
+          existing.owners.push(view.target.owner);
+          if (compareQuotaCandidate(candidate, existing.best) > 0) {
+            existing.best = candidate;
+          }
+          continue;
+        }
+        const bucket: QuotaMergeBucket = { best: candidate, owners: [view.target.owner] };
+        bucketByMergeKey.set(mergeKey, bucket);
+        buckets.push(bucket);
+      } else {
+        buckets.push({ best: candidate, owners: [view.target.owner] });
+      }
+    }
   }
+
+  const accounts: HudQuotaAccount[] = buckets.map((bucket) => ({
+    ...bucket.best.account,
+    owners: mergeDistinctOwners(bucket.best.account.owner, bucket.owners),
+  }));
+
   let exhaustedCount = 0;
   let minRemainingPercent: number | undefined;
   let nextResetInMs: number | undefined;
@@ -238,6 +492,7 @@ export function summarizeQuotaOverview(
   return {
     accounts,
     exhaustedCount,
+    unsupportedCount,
     ...(minRemainingPercent !== undefined && { minRemainingPercent }),
     ...(nextResetAt !== undefined && { nextResetAt, nextResetInMs }),
   };

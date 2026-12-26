@@ -281,7 +281,11 @@ export {
 } from './hud-classify.ts';
 export {
   currentQuotaSnapshot,
+  formatHudCooldownText,
   formatHudCountdown,
+  formatHudResetText,
+  isHiddenUnsupportedQuotaView,
+  matchAffectedSessions,
   normalizeQuotaView,
   summarizeQuotaOverview,
   type HudLocale,
