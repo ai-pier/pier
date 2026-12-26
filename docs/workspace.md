@@ -40,13 +40,13 @@ _图 2：跨设备网状协作（Mesh）——Mac 工作站、Linux 开发机与
   - 在输入框或「新建会话」敲 `@` 弹出联想，自动优先置顶同事项、同目录、运行中与同设备会话；
   - 草稿与消息气泡仅呈现清爽的 `@会话标题` 芯片，点击在右侧滑出实时预览；
   - 同机或接收方启用 MCP 时仅传轻量引用（零 token 膨胀），跨设备且无 MCP 时服务端自动附带精炼结论摘要；CLI/SDK/MCP 支持 `--mention <id[:auto|reference|summary]>` 显式覆盖。单会话分享访客不可附加提及（`403`）。
-- **跨会话输入/输出正文全文搜索**：
-  - 侧边栏搜索框与 **`⌘K` / `Ctrl+K`** 命令面板统一展示「**聊天内容命中**」高亮片段（纯文本 `snippet` + `matchRanges`，内置防抖、`AbortController`、客户端 LRU 缓存、`useDeferredValue` 与渲染条数上限防卡顿）；点击命中条目直接跳转并定位到对应历史消息，目标超出首屏轮次时自动补载更早历史。
-  - 本地独立 `search.sqlite`（schema v2，`auto_vacuum = INCREMENTAL`）基于 Node 24 原生 `node:sqlite` FTS5 `trigram` 分词支持任意中英文子串与多词 `AND`（1–2 字短词走时间倒序索引流式早停扫描避免临时排序；PostgreSQL Hub 使用同构 `DISTINCT ON (session_id)` + 参数化 `ILIKE`）。仅索引 `user`/`assistant` 可见正文（剔除 tool/system/thinking/base64/超长 diff、超过 1,024 字符的围栏代码块及内部 `<pier-*>` 信封；按单条 ≤ 4,000 字符、单会话 ≤ 400 条执行 Head+Tail 留首预算并持久保留最早 5 条用户提问），支持消息级真增量 Diff Upsert（未变消息保留 `rowid` 零 FTS5 重写）、内部 `bypassCache + proseOnly` 零缓存污染流式有界冷回填（前台搜索自动退让 2 秒）与周期性 `FTS5 optimize` / `WAL TRUNCATE` 压缩，并严格执行多租户可见会话 ACL 与单会话分享访客 `403` 隔离。
+- **跨会话输入/输出正文全文搜索与大规模侧边栏虚拟化**：
+  - 侧边栏搜索框与 **`⌘K` / `Ctrl+K`** 命令面板统一展示「**聊天内容命中**」高亮片段（纯文本 `snippet` + `matchRanges`，内置防抖、`AbortController`、客户端 LRU 缓存、IME 组合输入防误触发、过期响应防覆写与 `useDeferredValue`）；分组侧边栏采用统一可见行虚拟化（2,500+ 会话仅挂载可视区约 ≤ 150 个 DOM 行）与 `O(P+M)` 乐观消息归并。点击命中条目直接跳转并定位到对应历史消息，目标超出首屏轮次时自动补载更早历史。
+  - 本地独立 `search.sqlite`（schema v3 无损自动升级，`auto_vacuum = INCREMENTAL`；PostgreSQL Hub 对应 schema v18）基于 Node 24 原生 `node:sqlite` FTS5 `trigram` 分词支持任意中英文子串与多词 `AND`（1–2 字短词在超过 200 个可见会话时走时间倒序分桶流式早停扫描，与 PostgreSQL 保持 Top-20 与 4,000 行窗口一致）。仅索引 `user`/`assistant` 可见正文（剔除 tool/system/thinking/base64/超长 diff、超过 1,024 字符的围栏代码块及内部 `<pier-*>` 信封；按单条 ≤ 4,000 字符、单会话 ≤ 400 条执行 Head+Tail 留首预算并持久保留最早 5 条用户提问），具备每会话全周期单飞索引、跨实例单调 `indexVersion` CAS 乐观锁与持久化 `coverage`（`full`/`tail`）历史保护、消息级真增量 Diff Upsert、内部 `bypassCache + proseOnly` 零缓存污染流式有界冷回填（前台搜索自动退让 2 秒）与周期性 `FTS5 optimize` / `WAL TRUNCATE` 压缩，并严格执行多租户可见会话 ACL 与单会话分享访客 `403` 隔离。
 - **运行中直接插入 / 排队双模切换与队列插话**：
-  - 会话运行中在输入框顶部提供可点击的双模切换控件：支持原生引导（`steerableTurnId`，如 Codex、Agy App）时可在 **「直接插入 ↔ 排队」** 间自由切换；仅支持中断（`interruptibleTurnId`）时默认 **「排队」** 并可点选单次 **「打断插入」**（原子走 `sendNowIfBusy`，发送结算后自动复位防误打断）；同时队列条内每条待发消息均支持一键 **「直接插入 / 打断插入 / 立即发送」**，密码分享访客受 `403` 隔离。
-- **跨端已读游标单一事实源**：
-  - Core 统一持久化每主体单调已读游标（`/api/sessions/read-cursors`）并经 SSE 广播 `session.read_cursors.updated`，打通侧边栏（如事项主控未读红点）、Web 主工作台（`useSessionReadCursorSync`）与插件全屏视图。宿主通过 `PierWebState.consoleActive` 区分主会话工作台与全屏插件/移动端浮层，避免后台隐藏视图误标已读。
+  - 会话运行中在输入框顶部提供可点击的双模切换控件：支持原生引导（`steerableTurnId`，如 Codex、Agy App）时可在 **「直接插入 ↔ 排队」** 间自由切换；仅支持中断（`interruptibleTurnId`）时默认 **「排队」** 并可点选单次 **「打断插入」**（原子走 `sendNowIfBusy`，发送结算后自动复位防误打断）；同时队列条内每条待发消息均支持带显式 `intent`（`direct` / `steer(turnId)` / `interrupt(turnId)`）的一键 **「直接插入 / 打断插入 / 立即发送」**（轮次切换时拒绝误打断），队列折叠状态下错误横幅始终可见，密码分享访客受 `403` 隔离。
+- **跨端已读游标单一事实源与事件驱动 SSE**：
+  - Core 统一持久化每主体单调已读游标（`/api/sessions/read-cursors`）并经事件驱动唤醒的 SSE 广播 `session.read_cursors.updated`（PostgreSQL 自动按 UTF-8 `6,500B` 分片并在突发事件下保序合并），打通侧边栏（如事项主控未读红点）、Web 主工作台（`useSessionReadCursorSync`）与插件全屏视图。宿主通过 `PierWebState.consoleActive` 区分主会话工作台与全屏插件/移动端浮层，避免后台隐藏视图误标已读。
 
 > 了解日常独立对话 0 B 注入与控制面按需拉取原理，见 [零入侵理念与控制面协作原理](./zero-intrusion.md)。
 
