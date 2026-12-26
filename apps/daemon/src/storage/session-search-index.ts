@@ -325,43 +325,63 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
   }
 
   private searchShortTermsBounded(
-    shortTerms: readonly string[],
     lowerTerms: readonly string[],
     visibleSessionIds: ReadonlySet<string>,
     limit: number,
   ): SessionSearchHit[] {
-    const visible = buildVisibleFilter(visibleSessionIds, 'session_id');
-    const likeClauses: string[] = [];
-    const likeParams: SQLInputValue[] = [];
-    for (const shortTerm of shortTerms) {
-      likeClauses.push("LOWER(content) LIKE ? ESCAPE '\\'");
-      likeParams.push(`%${escapeSqlLike(shortTerm.toLowerCase())}%`);
-    }
+    const hits: SessionSearchHit[] = [];
+    const seenSessions = new Set<string>();
 
-    // Push ACL visibility INSIDE the 4,000-row recency CTE so high-volume writes
-    // by other tenants can never evict this principal's short-term matches.
-    const stmt = this.db.prepare(`
-      WITH recent AS (
-        SELECT rowid, session_id, message_id, role, created_at, session_updated_at_ms, content
+    // Small visibility sets (<= 200 sessions, e.g. multi-tenant user) push session_id IN (...)
+    // directly into idx_search_messages_session so other tenants' rows are never scanned.
+    if (visibleSessionIds.size <= SMALL_VISIBLE_SESSION_LIMIT) {
+      const visible = buildVisibleFilter(visibleSessionIds, 'session_id');
+      const stmt = this.db.prepare(`
+        SELECT session_id, message_id, role, created_at, content
         FROM search_messages
         WHERE ${visible.clause}
         ORDER BY session_updated_at_ms DESC, rowid DESC
         LIMIT ?
-      )
+      `);
+      const iterable = stmt.iterate(
+        ...visible.params,
+        SHORT_TERM_RECENT_WINDOW,
+      ) as unknown as Iterable<SearchMessageDbRow>;
+      for (const row of iterable) {
+        if (seenSessions.has(row.session_id)) continue;
+        const lowerContent = row.content.toLowerCase();
+        if (!lowerTerms.every((term) => lowerContent.includes(term))) continue;
+        seenSessions.add(row.session_id);
+        hits.push({
+          sessionId: row.session_id,
+          messageId: row.message_id,
+          role: row.role,
+          createdAt: row.created_at,
+          content: row.content,
+        });
+        if (hits.length >= limit) break;
+      }
+      return hits;
+    }
+
+    // Large visibility sets (> 200 sessions, e.g. admin workspace): stream directly along
+    // idx_search_messages_recency with zero temp B-tree sort, stopping immediately once `limit`
+    // distinct visible sessions match or `SHORT_TERM_RECENT_WINDOW` visible rows are checked.
+    const stmt = this.db.prepare(`
       SELECT session_id, message_id, role, created_at, content
-      FROM recent
-      WHERE ${likeClauses.join(' AND ')}
+      FROM search_messages
       ORDER BY session_updated_at_ms DESC, rowid DESC
     `);
-
-    const hits: SessionSearchHit[] = [];
-    const seenSessions = new Set<string>();
-    const iterable = stmt.iterate(
-      ...visible.params,
-      SHORT_TERM_RECENT_WINDOW,
-      ...likeParams,
-    ) as unknown as Iterable<SearchMessageDbRow>;
+    const iterable = stmt.iterate() as unknown as Iterable<SearchMessageDbRow>;
+    const maxTotalScanned = SHORT_TERM_RECENT_WINDOW * 10;
+    let visibleScanned = 0;
+    let totalScanned = 0;
     for (const row of iterable) {
+      totalScanned += 1;
+      if (totalScanned > maxTotalScanned) break;
+      if (!visibleSessionIds.has(row.session_id)) continue;
+      visibleScanned += 1;
+      if (visibleScanned > SHORT_TERM_RECENT_WINDOW) break;
       if (seenSessions.has(row.session_id)) continue;
       const lowerContent = row.content.toLowerCase();
       if (!lowerTerms.every((term) => lowerContent.includes(term))) continue;
@@ -392,7 +412,7 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     const hits =
       trigramTerms.length > 0
         ? this.searchWithFts(trigramTerms, shortTerms, lowerTerms, options.visibleSessionIds, limit)
-        : this.searchShortTermsBounded(shortTerms, lowerTerms, options.visibleSessionIds, limit);
+        : this.searchShortTermsBounded(lowerTerms, options.visibleSessionIds, limit);
     return { hits, revision };
   }
 

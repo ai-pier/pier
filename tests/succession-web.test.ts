@@ -232,6 +232,12 @@ test('Succession Web UI: non-blocking composer.top countdown banner, retired jum
   );
   await page.locator('[data-testid="succession-execute-now"]').click();
   await execDone;
+  // Wait for the post-execute SPA transition to finish before navigating back to Gen-1,
+  // avoiding a race where the execute handler switches the hash away after goto().
+  await page.locator('[data-testid="succession-execute-now"]').waitFor({
+    state: 'detached',
+    timeout: 10_000,
+  });
 
   // Navigate back to retired Gen-1 and confirm retired banner + jump button appear
   await page.goto(
