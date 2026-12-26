@@ -218,7 +218,20 @@ function collectCandidates(quota: QuotaOverviewSnapshot): {
       for (const view of item.views) {
         const key = `${view.target.deviceId}|${view.target.sourceBindingId}|${view.target.quotaScopeId}`;
         const account = accountByKey.get(key);
-        if (!account) continue;
+        if (!account) {
+          const rawSnap =
+            view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
+          const hasSignal = (rawSnap?.windows.length ?? 0) > 0 || view.current.kind === 'failed';
+          const activeSupported = view.capabilities?.active === 'supported' || hasSignal;
+          if (!activeSupported && !hasSignal) {
+            hiddenKeys.add(
+              view.target.owner.kind === 'runtime'
+                ? `runtime:${view.target.owner.agent}`
+                : `provider:${view.target.owner.providerId}`,
+            );
+          }
+          continue;
+        }
         const activeSupported =
           view.capabilities?.active === 'supported' || account.windows.length > 0;
         const hasSignal =
@@ -262,7 +275,13 @@ function collectCandidates(quota: QuotaOverviewSnapshot): {
       });
     }
   }
-  return { candidates, hiddenCount: hiddenKeys.size };
+  return {
+    candidates,
+    hiddenCount:
+      quota.items.length > 0
+        ? hiddenKeys.size
+        : Math.max(hiddenKeys.size, quota.unsupportedCount ?? 0),
+  };
 }
 
 export function buildWorldQuotaViewModel(
@@ -281,15 +300,17 @@ export function buildWorldQuotaViewModel(
           ? `${rec.account.deviceId}|${rec.ownerId.runtimeKey}|${rec.quotaScopeId}`
           : `${rec.account.deviceId}|${rec.ownerId.runtimeKey}`;
     const existing = mergedBuckets.get(mergeKey);
-    const sourceLabel = rec.ownerId.sourceTag;
+    const sourceTags = (rec.account.owners?.length ? rec.account.owners : [rec.account.owner])
+      .map((owner) => resolveOwnerIdentity(owner, rec.account.label).sourceTag)
+      .filter((tag): tag is string => Boolean(tag));
     if (!existing) {
       mergedBuckets.set(mergeKey, {
         best: rec,
-        sources: new Set(sourceLabel ? [sourceLabel] : []),
+        sources: new Set(sourceTags),
       });
       continue;
     }
-    if (sourceLabel) existing.sources.add(sourceLabel);
+    for (const tag of sourceTags) existing.sources.add(tag);
     const curScore = recordRichnessScore(existing.best);
     const nextScore = recordRichnessScore(rec);
     if (

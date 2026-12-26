@@ -1,12 +1,14 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { normalizeRoutingProvider } from '@ai-pier/core/routing-quota';
-import type {
-  HudQuotaAccount,
-  HudQuotaClient,
-  HudSessionEntry,
-  QuotaOverviewController,
-  QuotaOverviewEmptyReason,
-  QuotaOverviewSnapshot,
+import {
+  formatHudCooldownText,
+  formatHudResetText,
+  matchAffectedSessions,
+  type HudQuotaAccount,
+  type HudQuotaClient,
+  type HudSessionEntry,
+  type QuotaOverviewController,
+  type QuotaOverviewEmptyReason,
+  type QuotaOverviewSnapshot,
 } from '@ai-pier/sdk';
 import type { PierConnectionProps, PierLocale } from './shared.ts';
 import { usePierQuotaOverview } from './usePierHud.ts';
@@ -35,25 +37,6 @@ export interface PierQuotaPanelProps extends PierConnectionProps<HudQuotaClient>
   locale?: PierLocale;
   className?: string;
   style?: CSSProperties;
-}
-
-function matchAffectedSessions(
-  account: HudQuotaAccount,
-  sessions: readonly HudSessionEntry[] | undefined,
-  localDeviceId: string | undefined,
-): HudSessionEntry[] {
-  if (!sessions?.length) return [];
-  const nativeProvider = normalizeRoutingProvider(undefined);
-  return sessions.filter((entry) => {
-    if (entry.status !== 'cooldown' && !entry.cooldown) return false;
-    const deviceId = entry.session.device?.id ?? localDeviceId;
-    if (deviceId && deviceId !== account.deviceId) return false;
-    const provider = normalizeRoutingProvider(entry.session.provider);
-    if (account.owner.kind === 'runtime') {
-      return provider === nativeProvider && entry.session.agent === account.owner.agent;
-    }
-    return provider === account.owner.providerId;
-  });
 }
 
 function barLevel(percent: number | undefined, exhausted: boolean): 'ok' | 'warn' | 'danger' {
@@ -231,13 +214,7 @@ export function PierQuotaPanel({
                   </span>
                   {account.exhausted ? (
                     <span className="pier-hud-badge" data-status="cooldown">
-                      {account.cooldownLabel
-                        ? isEn
-                          ? `Reset ${account.cooldownLabel}`
-                          : `冷却 ${account.cooldownLabel}`
-                        : isEn
-                          ? 'Exhausted'
-                          : '已耗尽'}
+                      {formatHudCooldownText(account, locale)}
                     </span>
                   ) : account.remainingPercent !== undefined ? (
                     <span className="pier-hud-badge" data-status="unread">
@@ -247,38 +224,37 @@ export function PierQuotaPanel({
                 </div>
 
                 {!compact
-                  ? account.windows.map((win) => (
-                      <div key={win.id} className="pier-hud-qpanel-window">
-                        <div className="pier-hud-qpanel-window-meta">
-                          <span>{win.label}</span>
-                          <span>
-                            {win.unlimited
-                              ? isEn
-                                ? 'Unlimited'
-                                : '无限'
-                              : win.amountLabel
-                                ? win.amountLabel
-                                : win.remainingPercent !== undefined
-                                  ? `${win.remainingPercent}%`
-                                  : '--'}
-                            {win.resetLabel
-                              ? isEn
-                                ? ` · resets ${win.resetLabel}`
-                                : ` · ${win.resetLabel}后重置`
-                              : ''}
-                          </span>
-                        </div>
-                        {!win.unlimited && win.remainingPercent !== undefined ? (
-                          <div className="pier-hud-qpanel-bar">
-                            <div
-                              className="pier-hud-qpanel-bar-fill"
-                              data-level={barLevel(win.remainingPercent, win.exhausted)}
-                              style={{ width: `${win.remainingPercent}%` }}
-                            />
+                  ? account.windows.map((win) => {
+                      const resetText = formatHudResetText(win, locale);
+                      return (
+                        <div key={win.id} className="pier-hud-qpanel-window">
+                          <div className="pier-hud-qpanel-window-meta">
+                            <span>{win.label}</span>
+                            <span>
+                              {win.unlimited
+                                ? isEn
+                                  ? 'Unlimited'
+                                  : '无限'
+                                : win.amountLabel
+                                  ? win.amountLabel
+                                  : win.remainingPercent !== undefined
+                                    ? `${win.remainingPercent}%`
+                                    : '--'}
+                              {resetText ? ` · ${resetText}` : ''}
+                            </span>
                           </div>
-                        ) : null}
-                      </div>
-                    ))
+                          {!win.unlimited && win.remainingPercent !== undefined ? (
+                            <div className="pier-hud-qpanel-bar">
+                              <div
+                                className="pier-hud-qpanel-bar-fill"
+                                data-level={barLevel(win.remainingPercent, win.exhausted)}
+                                style={{ width: `${win.remainingPercent}%` }}
+                              />
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })
                   : null}
 
                 {affectedSessions.length > 0 ? (

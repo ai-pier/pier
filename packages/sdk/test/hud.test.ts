@@ -8,11 +8,15 @@ import {
   createSessionHudController,
   deriveHudEntries,
   deriveLeadRoster,
+  formatHudCooldownText,
   formatHudCountdown,
+  formatHudResetText,
+  matchAffectedSessions,
   PLUGIN_STATE_MAX_BYTES,
   readPluginStateRequest,
   readSessionReadCursorsRequest,
   readSessionTopologyRequest,
+  summarizeQuotaOverview,
   writePluginStateRequest,
   type HudScheduler,
   type HudSessionClient,
@@ -678,4 +682,457 @@ test('readPluginStateRequest and writePluginStateRequest validate pluginId, prot
     ),
     /Forbidden key/,
   );
+});
+
+test('formatHudResetText and formatHudCooldownText avoid duplicate resetting wording in zh and en', () => {
+  assert.equal(formatHudCountdown(0, 'zh'), '即将重置');
+  assert.equal(formatHudCountdown(0, 'en'), 'resetting');
+
+  // Zero / expired countdown must never produce "即将重置后重置" or "resets resetting"
+  assert.equal(formatHudResetText({ resetInMs: 0, resetLabel: '即将重置' }, 'zh'), '即将重置');
+  assert.equal(formatHudResetText({ resetInMs: 0, resetLabel: 'resetting' }, 'en'), 'resetting');
+  assert.equal(formatHudResetText({ resetInMs: 0 }, 'zh'), '即将重置');
+  assert.equal(formatHudResetText({ resetInMs: 0 }, 'en'), 'resetting');
+  assert.equal(formatHudResetText({ resetInMs: -500 }, 'zh'), '即将重置');
+  assert.equal(formatHudResetText({ resetLabel: '即将重置' }, 'zh'), '即将重置');
+  assert.equal(formatHudResetText({ resetLabel: 'resetting' }, 'en'), 'resetting');
+
+  // Positive countdown keeps standard wording
+  assert.equal(
+    formatHudResetText({ resetInMs: 65_000, resetLabel: '1分05秒' }, 'zh'),
+    '1分05秒后重置',
+  );
+  assert.equal(
+    formatHudResetText({ resetInMs: 65_000, resetLabel: '1m 05s' }, 'en'),
+    'resets 1m 05s',
+  );
+  assert.equal(formatHudResetText({ resetInMs: 65_000 }, 'zh'), '1分05秒后重置');
+  assert.equal(formatHudResetText({}, 'zh'), undefined);
+
+  // Cooldown badge must never produce "冷却 即将重置" or "Reset resetting"
+  assert.equal(
+    formatHudCooldownText({ cooldownInMs: 0, cooldownLabel: '即将重置' }, 'zh'),
+    '即将重置',
+  );
+  assert.equal(
+    formatHudCooldownText({ cooldownInMs: 0, cooldownLabel: 'resetting' }, 'en'),
+    'Resetting',
+  );
+  assert.equal(
+    formatHudCooldownText({ cooldownInMs: 300_000, cooldownLabel: '5分00秒' }, 'zh'),
+    '冷却 5分00秒',
+  );
+  assert.equal(
+    formatHudCooldownText({ cooldownInMs: 300_000, cooldownLabel: '5m 00s' }, 'en'),
+    'Reset 5m 00s',
+  );
+  assert.equal(formatHudCooldownText({}, 'zh'), '已耗尽');
+  assert.equal(formatHudCooldownText({}, 'en'), 'Exhausted');
+});
+
+test('summarizeQuotaOverview filters empty unsupported views while keeping failed and windowed views', async () => {
+  const now = Date.parse('2026-12-26T00:30:00.000Z');
+  const observedAt = '2026-12-26T00:25:00.000Z';
+  const items: QuotaOverviewItem[] = [
+    {
+      deviceId: 'dev-1',
+      status: 'ready',
+      views: [
+        // 1. Unsupported + empty unavailable -> MUST be filtered
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'b-unsup-1',
+            quotaScopeId: 'scope-unsup-1',
+            accountGeneration: 'g1',
+            owner: { kind: 'provider', providerId: 'custom-gateway-1' },
+          },
+          capabilities: { passive: false, active: 'unsupported' },
+          current: { kind: 'unavailable', reason: 'unsupported' },
+          freshness: 'stale',
+          connectivity: 'online',
+        },
+        // 2. Unsupported + available with 0 windows -> MUST be filtered
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'b-unsup-2',
+            quotaScopeId: 'scope-unsup-2',
+            accountGeneration: 'g2',
+            owner: { kind: 'provider', providerId: 'custom-gateway-2' },
+          },
+          capabilities: { passive: false, active: 'unsupported' },
+          current: {
+            kind: 'available',
+            snapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'b-unsup-2',
+                quotaScopeId: 'scope-unsup-2',
+                accountGeneration: 'g2',
+                owner: { kind: 'provider', providerId: 'custom-gateway-2' },
+              },
+              label: 'Empty Gateway',
+              observedAt,
+              completeness: 'partial',
+              windows: [],
+            },
+          },
+          freshness: 'stale',
+          connectivity: 'online',
+        },
+        // 3. Unsupported + failed -> MUST be kept (error signal)
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'b-failed',
+            quotaScopeId: 'scope-failed',
+            accountGeneration: 'g3',
+            owner: { kind: 'provider', providerId: 'gateway-failed' },
+          },
+          capabilities: { passive: false, active: 'unsupported' },
+          current: { kind: 'failed', code: 'upstream-error' },
+          freshness: 'stale',
+          connectivity: 'online',
+        },
+        // 4. Unsupported active, but passive observation populated windows -> MUST be kept
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'b-passive',
+            quotaScopeId: 'scope-passive',
+            accountGeneration: 'g4',
+            owner: { kind: 'provider', providerId: 'gateway-passive' },
+          },
+          capabilities: { passive: true, active: 'unsupported' },
+          current: {
+            kind: 'available',
+            snapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'b-passive',
+                quotaScopeId: 'scope-passive',
+                accountGeneration: 'g4',
+                owner: { kind: 'provider', providerId: 'gateway-passive' },
+              },
+              label: 'Passive Gateway',
+              observedAt,
+              completeness: 'partial',
+              windows: [
+                {
+                  id: 'w-passive',
+                  label: 'Daily',
+                  modelMatch: { kind: 'all' },
+                  metric: { kind: 'percent', remainingPercent: 40, usedPercent: 60 },
+                  observedAt,
+                  source: 'event',
+                },
+              ],
+            },
+          },
+          freshness: 'fresh',
+          connectivity: 'online',
+        },
+        // 5. Supported + empty -> MUST be kept
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'b-supported-empty',
+            quotaScopeId: 'scope-supported-empty',
+            accountGeneration: 'g5',
+            owner: { kind: 'runtime', agent: 'claude' },
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: { kind: 'unavailable', reason: 'not-observed' },
+          freshness: 'stale',
+          connectivity: 'online',
+        },
+      ],
+    },
+  ];
+
+  const summary = summarizeQuotaOverview(items, now, 'zh');
+  assert.equal(summary.unsupportedCount, 2);
+  assert.equal(summary.accounts.length, 3);
+  assert.deepEqual(
+    summary.accounts.map((a) => a.label),
+    ['gateway-failed', 'Passive Gateway', 'claude'],
+  );
+
+  // When every view is an empty unsupported view, QuotaOverviewController reports no_supported_channel
+  const onlyUnsupportedCtrl = createQuotaOverviewController({
+    client: {
+      async readQuotaOverview() {
+        return {
+          items: [
+            {
+              deviceId: 'dev-1',
+              status: 'ready',
+              views: items[0]!.views.slice(0, 2),
+            },
+          ],
+        };
+      },
+    },
+    pollIntervalMs: 0,
+  });
+  await onlyUnsupportedCtrl.refresh();
+  const snap = onlyUnsupportedCtrl.getSnapshot();
+  assert.equal(snap.accounts.length, 0);
+  assert.equal(snap.unsupportedCount, 2);
+  assert.equal(snap.supportedChannelCount, 0);
+  assert.equal(snap.emptyReason, 'no_supported_channel');
+  onlyUnsupportedCtrl.dispose();
+});
+
+test('summarizeQuotaOverview merges same-device runtime views sharing quotaScopeId and matchAffectedSessions matches all merged owners', () => {
+  const now = Date.parse('2026-12-26T00:30:00.000Z');
+  const resetsAt = '2026-12-26T00:45:00.000Z';
+
+  const makeWindow = (remainingPercent: number, observedAt: string) => ({
+    id: '5h',
+    label: '5h window',
+    modelMatch: { kind: 'all' as const },
+    metric: { kind: 'percent' as const, remainingPercent, usedPercent: 100 - remainingPercent },
+    resetsAt,
+    observedAt,
+    source: 'active' as const,
+    state: remainingPercent === 0 ? ('exhausted' as const) : ('allowed' as const),
+  });
+
+  const items: QuotaOverviewItem[] = [
+    {
+      deviceId: 'dev-1',
+      status: 'ready',
+      views: [
+        // Older agy-app view sharing scope-agy-shared
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'agy-app.b1',
+            quotaScopeId: 'scope-agy-shared',
+            accountGeneration: 'gen-1',
+            owner: { kind: 'runtime', agent: 'agy-app' },
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: {
+            kind: 'available',
+            snapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'agy-app.b1',
+                quotaScopeId: 'scope-agy-shared',
+                accountGeneration: 'gen-1',
+                owner: { kind: 'runtime', agent: 'agy-app' },
+              },
+              label: 'Agy App',
+              observedAt: '2026-12-26T00:20:00.000Z',
+              completeness: 'complete',
+              windows: [makeWindow(0, '2026-12-26T00:20:00.000Z')],
+            },
+          },
+          freshness: 'fresh',
+          connectivity: 'online',
+          fetchedAt: '2026-12-26T00:20:00.000Z',
+        },
+        // Newer agy view sharing the exact same quotaScopeId -> wins as primary, both owners kept
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'agy.b2',
+            quotaScopeId: 'scope-agy-shared',
+            accountGeneration: 'gen-1',
+            owner: { kind: 'runtime', agent: 'agy' },
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: {
+            kind: 'available',
+            snapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'agy.b2',
+                quotaScopeId: 'scope-agy-shared',
+                accountGeneration: 'gen-1',
+                owner: { kind: 'runtime', agent: 'agy' },
+              },
+              label: 'Agy CLI',
+              observedAt: '2026-12-26T00:25:00.000Z',
+              completeness: 'complete',
+              windows: [makeWindow(0, '2026-12-26T00:25:00.000Z')],
+            },
+          },
+          freshness: 'fresh',
+          connectivity: 'online',
+          fetchedAt: '2026-12-26T00:25:00.000Z',
+        },
+        // Two independent proxy gateways sharing a scope string -> MUST NOT merge (different providerId)
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'gw-a.b1',
+            quotaScopeId: 'shared-gw-scope',
+            accountGeneration: 'gen-2',
+            owner: { kind: 'provider', providerId: 'gw-alpha' },
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: {
+            kind: 'available',
+            snapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'gw-a.b1',
+                quotaScopeId: 'shared-gw-scope',
+                accountGeneration: 'gen-2',
+                owner: { kind: 'provider', providerId: 'gw-alpha' },
+              },
+              label: 'Gateway Alpha',
+              observedAt: '2026-12-26T00:24:00.000Z',
+              completeness: 'complete',
+              windows: [makeWindow(60, '2026-12-26T00:24:00.000Z')],
+            },
+          },
+          freshness: 'fresh',
+          connectivity: 'online',
+        },
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'gw-b.b1',
+            quotaScopeId: 'shared-gw-scope',
+            accountGeneration: 'gen-3',
+            owner: { kind: 'provider', providerId: 'gw-beta' },
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: {
+            kind: 'available',
+            snapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-1',
+                sourceBindingId: 'gw-b.b1',
+                quotaScopeId: 'shared-gw-scope',
+                accountGeneration: 'gen-3',
+                owner: { kind: 'provider', providerId: 'gw-beta' },
+              },
+              label: 'Gateway Beta',
+              observedAt: '2026-12-26T00:24:00.000Z',
+              completeness: 'complete',
+              windows: [makeWindow(80, '2026-12-26T00:24:00.000Z')],
+            },
+          },
+          freshness: 'fresh',
+          connectivity: 'online',
+        },
+        // Empty quotaScopeId views -> MUST NOT merge
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'empty-1',
+            quotaScopeId: '',
+            accountGeneration: 'gen-4',
+            owner: { kind: 'runtime', agent: 'codex' },
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: { kind: 'unavailable', reason: 'not-observed' },
+          freshness: 'stale',
+          connectivity: 'online',
+        },
+        {
+          target: {
+            deviceId: 'dev-1',
+            sourceBindingId: 'empty-2',
+            quotaScopeId: '   ',
+            accountGeneration: 'gen-5',
+            owner: { kind: 'runtime', agent: 'claude' },
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: { kind: 'unavailable', reason: 'not-observed' },
+          freshness: 'stale',
+          connectivity: 'online',
+        },
+      ],
+    },
+    // Different device with same quotaScopeId -> MUST stay separate
+    {
+      deviceId: 'dev-2',
+      status: 'ready',
+      views: [
+        {
+          target: {
+            deviceId: 'dev-2',
+            sourceBindingId: 'agy.remote',
+            quotaScopeId: 'scope-agy-shared',
+            accountGeneration: 'gen-1',
+            owner: { kind: 'runtime', agent: 'agy' },
+          },
+          capabilities: { passive: false, active: 'supported' },
+          current: {
+            kind: 'available',
+            snapshot: {
+              version: 1,
+              target: {
+                deviceId: 'dev-2',
+                sourceBindingId: 'agy.remote',
+                quotaScopeId: 'scope-agy-shared',
+                accountGeneration: 'gen-1',
+                owner: { kind: 'runtime', agent: 'agy' },
+              },
+              label: 'Remote Agy',
+              observedAt: '2026-12-26T00:25:00.000Z',
+              completeness: 'complete',
+              windows: [makeWindow(50, '2026-12-26T00:25:00.000Z')],
+            },
+          },
+          freshness: 'fresh',
+          connectivity: 'online',
+        },
+      ],
+    },
+  ];
+
+  const summary = summarizeQuotaOverview(items, now, 'zh');
+  // 1 merged Agy + 2 distinct gateways + 2 empty-scope runtimes + 1 remote Agy = 6
+  assert.equal(summary.accounts.length, 6);
+  assert.equal(summary.exhaustedCount, 1);
+
+  const mergedAgy = summary.accounts[0]!;
+  assert.equal(mergedAgy.label, 'Agy CLI');
+  assert.deepEqual(mergedAgy.owner, { kind: 'runtime', agent: 'agy' });
+  assert.deepEqual(mergedAgy.owners, [
+    { kind: 'runtime', agent: 'agy' },
+    { kind: 'runtime', agent: 'agy-app' },
+  ]);
+
+  // Verify matchAffectedSessions highlights cooldown sessions for BOTH agy and agy-app
+  const hudEntries = deriveHudEntries({
+    sessions: [
+      makeSession({ id: 's-agy-app', agent: 'agy-app', title: 'Agy App Session' }),
+      makeSession({ id: 's-agy-cli', agent: 'agy', title: 'Agy CLI Session' }),
+      makeSession({
+        id: 's-agy-proxy',
+        agent: 'agy',
+        provider: 'gw-alpha',
+        title: 'Agy via Gateway',
+      }),
+      makeSession({
+        id: 's-agy-remote',
+        agent: 'agy',
+        device: { id: 'dev-2', name: 'Remote', online: true },
+        title: 'Remote Agy Session',
+      }),
+      makeSession({ id: 's-codex', agent: 'codex', title: 'Codex Session' }),
+    ],
+    readCursors: {},
+    quotaItems: items,
+    now,
+    localDeviceId: 'dev-1',
+  });
+
+  const matched = matchAffectedSessions(mergedAgy, hudEntries, 'dev-1');
+  assert.deepEqual(matched.map((entry) => entry.id).sort(), ['s-agy-app', 's-agy-cli']);
 });
