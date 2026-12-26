@@ -29,6 +29,7 @@ import { ConnectionBanner } from './ConnectionBanner.tsx';
 import { AutoUpdateCountdownBanner } from './AutoUpdateCountdownBanner.tsx';
 import type { DemoSource } from './SessionThreadPane.tsx';
 import { useAttentionDismissals } from './useAttentionDismissals.ts';
+import { useSessionReadCursorSync } from './useSessionReadCursorSync.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
 import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
@@ -211,14 +212,12 @@ export function Workspace({
     onBumpPluginRefresh: () => setManualRefreshEpoch((n) => n + 1),
   });
   useWorkspaceAuthCleanup(unauthorized);
-
   useWorkspaceDocumentTitle({
     demo: Boolean(demo),
     isEn,
     view,
     selectedTitle: selectedSession?.title,
   });
-
   const refresh = () => {
     if (!refreshCatalog.isPending) refreshCatalog.mutate();
     setManualRefreshEpoch((n) => n + 1);
@@ -230,14 +229,12 @@ export function Workspace({
   };
   const openMobileOverlay = (kind: 'devices' | 'providers') =>
     kind === 'devices' ? setShowDevices(true) : setShowProviders(true);
-
   const openNewSession = (opts?: OpenNewSessionInput) => {
     if (opts?.loadFromHomeDraft) setHomeResetKey((n) => n + 1);
     openNewSessionHome(
       buildOpenNewSessionSeed(opts, sessionCreationContext(opts?.sourceSessionId), selected),
     );
   };
-
   const catalogLoaded = catalog.data !== undefined;
   useIdleThreadPrewarm(catalogLoaded);
   const coordinatorAssist = useCoordinatorAssist({
@@ -262,6 +259,9 @@ export function Workspace({
     openNewSession,
   });
 
+  const workspaceVisible = view === 'console' && mobileLayer !== 'list' && mobileLayer !== 'more';
+  const readSyncDisabled = Boolean(demo) || disconnected || unauthorized;
+  useSessionReadCursorSync(api, selectedSession, workspaceVisible && !!selected, readSyncDisabled);
   if (unauthorized) return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
 
   const bannerKind = connectionBannerKind(status, maintenance);
@@ -291,8 +291,6 @@ export function Workspace({
       lifecycle={lifecycle}
     />
   );
-
-  const workspaceVisible = view === 'console' && mobileLayer !== 'list' && mobileLayer !== 'more';
 
   const sidePaneElement = (
     <WorkspaceSidePane

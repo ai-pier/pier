@@ -12,10 +12,10 @@ import {
 import { type PluginHostBindings } from '../plugin-server.ts';
 import { normalizeSessionReference } from '../permission-defaults.ts';
 import {
+  clampReadCursorTimestamp,
   createSafeCursorMap,
   normalizeReadCursorPrincipal,
   normalizeReadCursorSessionId,
-  normalizeReadCursorTimestamp,
 } from '../storage/read-cursors.ts';
 import { readUnifiedQuotaOverview } from './quota-overview.ts';
 import { createCapabilityProviderRegistry } from './capability-providers.ts';
@@ -164,9 +164,10 @@ export function createPluginBindings({
     async markSessionsRead(sessionIds, options) {
       if (!journal.readCursors) return {};
       const principalId = normalizeReadCursorPrincipal(options?.principalId);
+      const nowMs = Date.now();
       const readAt = options?.readAt
-        ? normalizeReadCursorTimestamp(options.readAt)
-        : new Date().toISOString();
+        ? clampReadCursorTimestamp(options.readAt, nowMs)
+        : new Date(nowMs).toISOString();
       const updates = createSafeCursorMap();
       for (const rawId of sessionIds) {
         const sessionId = normalizeReadCursorSessionId(rawId);

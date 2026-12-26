@@ -30,6 +30,11 @@ import type {
 } from '@ai-pier/core';
 import { PierClientError, wrapWriteTransportError } from './transport.ts';
 import {
+  markSessionsReadRequest,
+  readSessionReadCursorsRequest,
+  type MarkSessionsReadOptions,
+} from './hud-client.ts';
+import {
   readCapabilityOverviewRequest,
   readChannelOverviewRequest,
   readExtensionSummariesRequest,
@@ -91,6 +96,14 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
   private catalogWithHiddenReceived = 0;
   plugins(options: { signal?: AbortSignal } = {}) {
     return this.request<PierPluginSummary[]>('/api/plugins', options);
+  }
+  /** Read durable per-principal session read cursors for HUD unread state. */
+  readSessionReadCursors(options: { sessionIds?: readonly string[]; signal?: AbortSignal } = {}) {
+    return readSessionReadCursorsRequest((path, init) => this.request(path, init), options);
+  }
+  /** Persist monotonic session read cursors for one or more sessions. */
+  markSessionsRead(sessionIds: readonly string[], options: MarkSessionsReadOptions = {}) {
+    return markSessionsReadRequest((path, init) => this.request(path, init), sessionIds, options);
   }
   /** Read unified capability availability and sanitized enabled extension metadata. */
   readCapabilityOverview(options: { signal?: AbortSignal } = {}) {

@@ -19,7 +19,6 @@ import {
 import {
   SCOPE_STORAGE_KEY,
   DRILL_STORAGE_KEY,
-  COORD_READ_STORAGE_KEY,
   LAST_SESSION_BY_SCOPE_KEY,
   readParallelTreeEnabled,
   readStorageString,
@@ -31,6 +30,7 @@ import {
 } from './sidebar-storage.ts';
 import { isEffectivelyArchivedSession } from './standalone-hot.ts';
 import { createCoordinatorResolver } from './sidebar-coordinator-resolver.ts';
+import { createSidebarReadCursors } from './sidebar-read-cursors.ts';
 
 export { readStorageMap, writeStorageMap };
 
@@ -61,9 +61,13 @@ export function createSidebarScope(
   const now = options?.now ?? Date.now;
   let revision = host.getState().catalogRevision;
   let manualRefreshEpoch = host.getState().manualRefreshEpoch ?? 0;
+  let wasDisconnected = host.getState().disconnected === true;
   let lastRefreshAt = 0;
   let pendingRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
+
+  const readCursors = createSidebarReadCursors(host, getWorkspace, { now });
+  const { syncCoordReadCursors, markCoordinatorRead } = readCursors;
 
   function clearPendingRefresh() {
     if (pendingRefreshTimer !== undefined) {
@@ -76,6 +80,7 @@ export function createSidebarScope(
     clearPendingRefresh();
     lastRefreshAt = now();
     refresh();
+    readCursors.refreshFromServer();
   }
 
   function schedulePassiveRefresh() {
@@ -92,6 +97,7 @@ export function createSidebarScope(
         if (disposed) return;
         lastRefreshAt = now();
         refresh();
+        readCursors.refreshFromServer();
       }, waitMs);
     }
   }
@@ -99,6 +105,7 @@ export function createSidebarScope(
   function markRefreshed() {
     clearPendingRefresh();
     lastRefreshAt = now();
+    readCursors.refreshFromServer();
   }
 
   // Layer 1: Persistent normal-mode sidebar scope (when hasActiveFilter === false).
@@ -112,8 +119,6 @@ export function createSidebarScope(
   let filterScope = '';
   let filterDrillMatterId = '';
 
-  const coordReadAt: Record<string, string> = readStorageStringMap(COORD_READ_STORAGE_KEY);
-  let coordReadVersion = 0;
   const lastSessionByScope: Record<string, string> =
     readStorageStringMap(LAST_SESSION_BY_SCOPE_KEY);
   let selectionInitialized = false;
@@ -124,50 +129,6 @@ export function createSidebarScope(
     drillMatterId = nextDrill;
     writeStorageString(SCOPE_STORAGE_KEY, nextScope);
     writeStorageString(DRILL_STORAGE_KEY, nextDrill);
-  }
-
-  function syncCoordReadCursors(explicitReadSessionId?: string): boolean {
-    const workspace = getWorkspace();
-    if (!workspace) return false;
-    const m = model(workspace);
-    const state = host.getState();
-    const sessionById = new Map(state.sessions.map((s) => [s.id, s]));
-    const visibleNow = typeof document === 'undefined' || document.visibilityState === 'visible';
-    const activeSelected = visibleNow ? (state.selectedSessionId ?? '') : '';
-    let changed = false;
-    for (const b of m.bindingBySession.values()) {
-      if (b.role !== 'coordinator') continue;
-      const session = sessionById.get(b.sessionId);
-      const existing = coordReadAt[b.sessionId];
-      // Initialize baseline on first sight so pre-existing coordinators do not flash blue dots on upgrade.
-      if (!existing) {
-        const baseline = b.lastReplyAt || session?.updatedAt || b.updatedAt;
-        if (baseline) {
-          coordReadAt[b.sessionId] = baseline;
-          changed = true;
-        }
-        continue;
-      }
-      if (
-        (b.sessionId === activeSelected || b.sessionId === explicitReadSessionId) &&
-        b.lastReplyAt &&
-        compareMatterTimestamps(b.lastReplyAt, existing) > 0
-      ) {
-        coordReadAt[b.sessionId] = b.lastReplyAt;
-        changed = true;
-      }
-    }
-    if (changed) {
-      coordReadVersion += 1;
-      writeStorageStringMap(COORD_READ_STORAGE_KEY, coordReadAt);
-    }
-    return changed;
-  }
-
-  function markCoordinatorRead(sessionId: string) {
-    if (syncCoordReadCursors(sessionId)) {
-      host.invalidate();
-    }
   }
 
   function recordSessionForScope(sessionId: string) {
@@ -415,6 +376,11 @@ export function createSidebarScope(
 
   const unsubscribeHost = host.subscribe(() => {
     const state = host.getState();
+    const nextDisconnected = state.disconnected === true;
+    if (wasDisconnected && !nextDisconnected) {
+      readCursors.refreshFromServer();
+    }
+    wasDisconnected = nextDisconnected;
     const nextManualEpoch = state.manualRefreshEpoch ?? 0;
     if (nextManualEpoch !== manualRefreshEpoch) {
       manualRefreshEpoch = nextManualEpoch;
@@ -590,6 +556,7 @@ export function createSidebarScope(
       disposed = true;
       clearPendingRefresh();
       unsubscribeHost();
+      readCursors.dispose();
     },
     get drillMatterId() {
       return drillMatterId;
@@ -600,9 +567,9 @@ export function createSidebarScope(
     get filterDrillMatterId() {
       return filterDrillMatterId;
     },
-    coordReadAt,
+    coordReadAt: readCursors.coordReadAt,
     get coordReadVersion() {
-      return coordReadVersion;
+      return readCursors.coordReadVersion;
     },
   };
 }

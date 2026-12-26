@@ -5,6 +5,7 @@ import {
   READ_CURSOR_MAX_BATCH,
   READ_CURSOR_MAX_SESSION_ID_LENGTH,
   READ_CURSOR_MAX_TIMESTAMP_LENGTH,
+  clampReadCursorTimestamp,
   createSafeCursorMap,
   isForbiddenReadCursorKey,
   normalizeReadCursorPrincipal,
@@ -127,18 +128,19 @@ export function registerReadCursorRoutes(
       const principal = principals.get(req);
       const principalId = normalizeReadCursorPrincipal(principal?.id);
 
+      const nowMs = Date.now();
       const updates = createSafeCursorMap();
       if ('cursors' in parsed.data) {
         for (const [sessionId, readAt] of Object.entries(parsed.data.cursors)) {
           if (isForbiddenReadCursorKey(sessionId)) {
             throw new PierError('invalid_request', 'sessionId 包含非法保留键名。', 400);
           }
-          updates[sessionId] = normalizeReadCursorTimestamp(readAt);
+          updates[sessionId] = clampReadCursorTimestamp(readAt, nowMs);
         }
       } else {
         const stamp = parsed.data.readAt
-          ? normalizeReadCursorTimestamp(parsed.data.readAt)
-          : new Date().toISOString();
+          ? clampReadCursorTimestamp(parsed.data.readAt, nowMs)
+          : new Date(nowMs).toISOString();
         for (const sessionId of parsed.data.sessionIds) {
           if (isForbiddenReadCursorKey(sessionId)) {
             throw new PierError('invalid_request', 'sessionId 包含非法保留键名。', 400);

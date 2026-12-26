@@ -368,6 +368,8 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/storage-phase2-events-bus.test.ts': 5,
     'tests/auto-update-skills-and-provider-ext.test.ts': 5,
     'tests/wave2-frontend-unit.test.ts': 3,
+    'plugins/matters/test/sidebar-read-cursors.test.ts': 1,
+    'apps/web/test/session-read-cursor-sync.test.ts': 1,
     'tests/composer-input-perf-web.test.ts': 18,
     'tests/release-confidence-journeys-web.test.ts': 45,
     'tests/release-confidence-all-plugins-web.test.ts': 55,

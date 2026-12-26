@@ -5,6 +5,8 @@ export const READ_CURSOR_MAX_BATCH = 500;
 export const READ_CURSOR_MAX_SESSION_ID_LENGTH = 512;
 export const READ_CURSOR_MAX_PRINCIPAL_LENGTH = 256;
 export const READ_CURSOR_MAX_TIMESTAMP_LENGTH = 64;
+/** Maximum allowed forward clock skew above server wall clock (5 minutes). */
+export const READ_CURSOR_MAX_FUTURE_SKEW_MS = 5 * 60_000;
 
 const ISO_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -70,6 +72,21 @@ export function normalizeReadCursorTimestamp(raw: string): string {
     throw new PierError('invalid_request', 'readAt 必须为合法的 ISO-8601 时间戳。', 400);
   }
   return new Date(parsed).toISOString();
+}
+
+/**
+ * Normalize an ISO-8601 read cursor timestamp and clamp it to at most
+ * `nowMs + READ_CURSOR_MAX_FUTURE_SKEW_MS` so slight cross-device clock skew
+ * is preserved while far-future timestamps cannot permanently poison cursors.
+ */
+export function clampReadCursorTimestamp(raw: string, nowMs = Date.now()): string {
+  const normalized = normalizeReadCursorTimestamp(raw);
+  const maxMs = nowMs + READ_CURSOR_MAX_FUTURE_SKEW_MS;
+  const parsedMs = Date.parse(normalized);
+  if (parsedMs > maxMs) {
+    return new Date(maxMs).toISOString();
+  }
+  return normalized;
 }
 
 export function normalizeReadCursorSessionIds(

@@ -22,7 +22,12 @@ import {
 } from '../apps/daemon/src/storage/postgres-schema.ts';
 import { PostgresSessionReadCursorStore } from '../apps/daemon/src/storage/postgres-read-cursors.ts';
 import type { PgRunner } from '../apps/daemon/src/storage/postgres.ts';
-import type { SessionReadCursorStore } from '../apps/daemon/src/storage/read-cursors.ts';
+import {
+  READ_CURSOR_MAX_FUTURE_SKEW_MS,
+  clampReadCursorTimestamp,
+  type SessionReadCursorStore,
+} from '../apps/daemon/src/storage/read-cursors.ts';
+import { WorkspaceClient } from '../packages/sdk/src/workspace-client.ts';
 import type { SqlExecutor } from '../apps/daemon/src/storage/types.ts';
 import {
   sanitizeSessionTopologyInfo,
@@ -594,6 +599,54 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
 
       const shareBuf = await shareSse.readUntil(() => false, 250);
       assert.ok(!shareBuf.includes('session.read_cursors.updated'));
+
+      // 6. Track 62: Slight cross-device forward skew (+30s) is preserved; far-future poisoning is clamped
+      const beforeDriftMs = Date.now();
+      const slightFuture = new Date(beforeDriftMs + 30_000).toISOString();
+      const driftRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions/read-cursors',
+        headers: { 'x-test-user': 'alice' },
+        payload: { sessionIds: [alphaId], readAt: slightFuture },
+      });
+      assert.equal(driftRes.statusCode, 200);
+      assert.equal(driftRes.json().cursors[alphaId], slightFuture);
+      assert.equal(driftRes.json().updated[alphaId], slightFuture);
+      const aliceDriftBuf = await aliceSse.readUntil((t) => t.includes(slightFuture));
+      assert.ok(aliceDriftBuf.includes(slightFuture));
+
+      const beforePoisonMs = Date.now();
+      const poisonRes = await app.inject({
+        method: 'POST',
+        url: '/api/sessions/read-cursors',
+        headers: { 'x-test-user': 'alice' },
+        payload: { cursors: { [alphaId]: '2099-01-01T00:00:00.000Z' } },
+      });
+      const afterPoisonMs = Date.now();
+      assert.equal(poisonRes.statusCode, 200);
+      const clampedTs = poisonRes.json().cursors[alphaId];
+      const clampedMs = Date.parse(clampedTs);
+      assert.ok(
+        clampedMs >= beforePoisonMs + READ_CURSOR_MAX_FUTURE_SKEW_MS &&
+          clampedMs <= afterPoisonMs + READ_CURSOR_MAX_FUTURE_SKEW_MS,
+        `expected clamped cursor within +5m ceiling, got ${clampedTs}`,
+      );
+      assert.equal(poisonRes.json().updated[alphaId], clampedTs);
+      const aliceClampBuf = await aliceSse.readUntil((t) => t.includes(clampedTs));
+      assert.ok(aliceClampBuf.includes(clampedTs));
+
+      // Plugin server host markSessionsRead also enforces the same upper bound
+      const hostPoisonBefore = Date.now();
+      const hostClamped = await capturedHost.markSessionsRead!([betaId], {
+        principalId: 'bob',
+        readAt: '2099-06-01T00:00:00.000Z',
+      });
+      const hostPoisonAfter = Date.now();
+      const hostClampedMs = Date.parse(hostClamped[betaId]);
+      assert.ok(
+        hostClampedMs >= hostPoisonBefore + READ_CURSOR_MAX_FUTURE_SKEW_MS &&
+          hostClampedMs <= hostPoisonAfter + READ_CURSOR_MAX_FUTURE_SKEW_MS,
+      );
     } finally {
       await Promise.all([aliceSse.close(), bobSse.close(), shareSse.close()]);
     }
@@ -739,4 +792,28 @@ test('R1 P2 regression: sessionSummaryProjector retries hydration after transien
   } finally {
     projector.close();
   }
+});
+
+test('Track 62: clampReadCursorTimestamp bounds future skew and WorkspaceClient exposes read-cursor APIs', () => {
+  const baseMs = Date.parse('2026-12-26T10:00:00.000Z');
+  assert.equal(
+    clampReadCursorTimestamp('2026-12-26T09:55:00.000Z', baseMs),
+    '2026-12-26T09:55:00.000Z',
+  );
+  assert.equal(
+    clampReadCursorTimestamp('2026-12-26T10:02:30.000Z', baseMs),
+    '2026-12-26T10:02:30.000Z',
+  );
+  assert.equal(
+    clampReadCursorTimestamp('2099-01-01T00:00:00.000Z', baseMs),
+    new Date(baseMs + READ_CURSOR_MAX_FUTURE_SKEW_MS).toISOString(),
+  );
+  assert.throws(
+    () => clampReadCursorTimestamp('invalid-ts', baseMs),
+    (err: unknown) => err instanceof PierError && err.status === 400,
+  );
+
+  const client = new WorkspaceClient({ baseUrl: 'http://127.0.0.1:4477' });
+  assert.equal(typeof client.readSessionReadCursors, 'function');
+  assert.equal(typeof client.markSessionsRead, 'function');
 });
