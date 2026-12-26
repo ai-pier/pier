@@ -14,7 +14,7 @@ _把 Mac、Linux 开发机与手机上的 Codex、Claude Code、Agy、Gemini、O
   <a href="https://ai-pier.github.io/pier/?lang=zh"><strong>在线文档站</strong></a> &nbsp;·&nbsp;
   <a href="https://ai-pier.github.io/pier/demo/?lang=zh"><strong>60 秒在线交互体验</strong></a> &nbsp;·&nbsp;
   <a href="#1-分钟开箱">1 分钟开箱</a> &nbsp;·&nbsp;
-  <a href="#三大支柱并行--插件--游戏化">三大支柱</a> &nbsp;·&nbsp;
+  <a href="#三大支柱并行插件与游戏化">三大支柱</a> &nbsp;·&nbsp;
   <a href="#零入侵与百倍性能基线">性能基线</a> &nbsp;·&nbsp;
   <a href="#开放底座与包清单">开放底座</a>
 </p>
@@ -33,7 +33,7 @@ _把 Mac、Linux 开发机与手机上的 Codex、Claude Code、Agy、Gemini、O
 
 ---
 
-## 三大支柱：并行 + 插件 + 游戏化
+## 三大支柱：并行、插件与游戏化
 
 | 支柱                                 | 怎么玩                                                                                                                                                                                                                 | 直接收益                                                                                                       |
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -41,9 +41,9 @@ _把 Mac、Linux 开发机与手机上的 Codex、Claude Code、Agy、Gemini、O
 | **② 插件 · 10 大官方 + 两步自研**    | 一行装齐 `matters / terminal / preview / files / git / screen / cron / usage / notify / sync` 10 大官方插件，自然语言托管配置；基于 `ctx.createSdkClient()` 与 HUD 原语**两步零后端**让 Agent 造你的专属 WorkspaceView | 终端、文件、Git Diff、定时巡检、桌面观测全在右侧栏零复制协同，无需 Fork 即可扩展                               |
 | **③ 游戏化 · 可选 Pier World 2.5D**  | 可选官方插件 `@ai-pier/plugin-world`，默认关闭零后台开销；对主控说一句「**帮我打开 Pier World**」「**换成海上方舟皮肤**」或「**关掉 Pier World**」即可秒开、换肤或零残留关闭                                           | 十几路并发任务一眼看清谁在干活、谁等拍板、谁已完成，随时切回原生两栏视图                                       |
 
-### 实拍：多事项并发侧栏与跨设备 `@session` 上下文直供
+### 工作台演示：多事项并发侧栏与跨设备 `@session` 上下文直供
 
-<img src="./docs/images/matters-workspace-sidebar.png" alt="AI Pier 原生两栏事项工作台：多事项主控、并行子会话与一键验收归档" width="100%" />
+<img src="./docs/images/matters-workspace-sidebar.png" alt="AI Pier 原生两栏事项工作台演示截图：多事项主控、并行子会话与一键验收归档" width="100%" />
 
 - **任意对话敲 `@` 跨机直供上下文**：在 Mac 的 Codex 中 `@` Linux 开发机的 Claude Code / Agy 会话，同机或已开 MCP 传极轻引用，跨机自动附精炼结论摘要，点芯片右侧滑出实时原文。
 - **单会话密码分享与额度耗尽一键续聊**：为任意会话生成带口令与有效期的隔离分享链接（`read-only` / `reply`）；遇到限流或额度耗尽时一键带上下文 Fork 换通道/换模型继续。
@@ -52,7 +52,7 @@ _把 Mac、Linux 开发机与手机上的 Codex、Claude Code、Agy、Gemini、O
 
 ## 1 分钟开箱
 
-无需克隆仓库，兼容 **Node.js 18+**（自动准备隔离 Node 24，不改系统默认 Node，不动 `~/.codex` / `~/.claude`），自动适配 Mac、Linux、Windows 与远程 SSH 开发机。
+无需克隆仓库，兼容 **Node.js 18+**（自动准备隔离 Node 24，不改系统默认 Node，不修改原生配置文件、模型凭据与历史会话记录；安装时仅可选同步独立 Skill 文件，传 `--no-skill` 可完全跳过），自动适配 Mac、Linux、Windows 与远程 SSH 开发机。
 
 ### 方式 A：直接复制给你的 Agent（最省心，推荐）
 
@@ -97,7 +97,7 @@ npx -y @ai-pier/setup --hub <HUB_ORIGIN> --pair <CODE>
 
 AI Pier 将控制面（状态机、事件监听、共享记忆）留在本地 Daemon 与独立 SQLite 中，把干净上下文与原生目录完全还给底层运行时：
 
-<img src="./docs/images/zero-intrusion-compare.png" alt="传统劫持包装壳 vs AI Pier 零入侵控制面对比" width="100%" />
+<img src="./docs/images/zero-intrusion-compare.png" alt="架构原理对比图：传统劫持包装壳 vs AI Pier 零入侵控制面" width="100%" />
 
 `v0.16.35+` 长跑多会话真机实测基线：
 

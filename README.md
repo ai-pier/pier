@@ -14,9 +14,9 @@ _Unify your native Codex, Claude Code, Agy, Gemini, and OpenCode sessions across
   <a href="https://ai-pier.github.io/pier/?lang=en"><strong>Docs Portal</strong></a> &nbsp;·&nbsp;
   <a href="https://ai-pier.github.io/pier/demo/?lang=en"><strong>60s Interactive Demo</strong></a> &nbsp;·&nbsp;
   <a href="#1-minute-quick-start">1-Min Quick Start</a> &nbsp;·&nbsp;
-  <a href="#three-pillars-parallel--plugins--gamified">Three Pillars</a> &nbsp;·&nbsp;
-  <a href="#zero-intrusion--performance-baseline">Performance</a> &nbsp;·&nbsp;
-  <a href="#open-substrate--packages">Open Substrate</a>
+  <a href="#three-pillars-parallel-plugins-and-gamified">Three Pillars</a> &nbsp;·&nbsp;
+  <a href="#zero-intrusion-and-performance-baseline">Performance</a> &nbsp;·&nbsp;
+  <a href="#open-substrate-and-packages">Open Substrate</a>
 </p>
 
 <p>
@@ -33,7 +33,7 @@ _Unify your native Codex, Claude Code, Agy, Gemini, and OpenCode sessions across
 
 ---
 
-## Three Pillars: Parallel + Plugins + Gamified
+## Three Pillars: Parallel, Plugins, and Gamified
 
 | Pillar                                                | How It Works                                                                                                                                                                                                                                                                                   | Direct Payoff                                                                                                                                  |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -41,9 +41,9 @@ _Unify your native Codex, Claude Code, Agy, Gemini, and OpenCode sessions across
 | **② Plugins · 10 Official + 2-Step Custom UI**        | Install 10 official plugins (`matters`, `terminal`, `preview`, `files`, `git`, `screen`, `cron`, `usage`, `notify`, `sync`) in one line and configure them in plain language; build zero-backend custom WorkspaceView plugins in **two steps** with `ctx.createSdkClient()` and HUD primitives | Terminal, files, Git diff, scheduled checks, and remote screen side-by-side in one pane—extend without forking                                 |
 | **③ Gamified · Optional Pier World 2.5D**             | Optional official plugin `@ai-pier/plugin-world`, off by default with zero background overhead; tell your coordinator **"Turn on Pier World"**, **"Switch to Ocean Ark skin"**, or **"Turn off Pier World"** anytime                                                                           | Spot running tracks, pending approvals, and finished deliveries across 10+ concurrent tasks at a glance, or flip back cleanly to native lists  |
 
-### Real Workbench: Parallel Matters Sidebar & Cross-Device `@session` Handoff
+### Workbench Showcase: Parallel Matters Sidebar & Cross-Device `@session` Handoff
 
-<img src="./docs/images/matters-workspace-sidebar.en.png" alt="AI Pier native two-column Matters workspace with parallel child sessions and one-click review archive" width="100%" />
+<img src="./docs/images/matters-workspace-sidebar.en.png" alt="AI Pier native two-column Matters workspace showcase screenshot with parallel child sessions and one-click review archive" width="100%" />
 
 - **Type `@` in any thread for cross-device context handoff**: mention a Linux devbox Claude Code / Agy session directly from Codex on your Mac—lightweight reference when local/MCP, automatic concise digest across non-MCP boundaries, click the chip to slide open the live source thread.
 - **Single-session password shares & 1-click fork on quota limits**: share one session with a password and TTL (`read-only` or `reply`), or fork with full context to another provider/model the moment you hit rate limits.
@@ -52,7 +52,7 @@ _Unify your native Codex, Claude Code, Agy, Gemini, and OpenCode sessions across
 
 ## 1-Minute Quick Start
 
-No repository clone required. Works on **Node.js 18+** (auto-prepares an isolated Node 24 without touching your system Node or `~/.codex` / `~/.claude`), adapting automatically to Mac, Linux, Windows, and remote SSH devboxes.
+No repository clone required. Works on **Node.js 18+** (auto-prepares an isolated Node 24 without touching your system Node, native config files, credentials, or session history; optional standalone Skill sync can be skipped with `--no-skill`), adapting automatically to Mac, Linux, Windows, and remote SSH devboxes.
 
 ### Option A: Paste to Your Agent (Recommended)
 
@@ -93,11 +93,11 @@ npx -y @ai-pier/setup --hub <HUB_ORIGIN> --pair <CODE>
 
 ---
 
-## Zero-Intrusion & Performance Baseline
+## Zero-Intrusion and Performance Baseline
 
 AI Pier keeps the control plane (state machine, event watchers, shared memory) in the local Daemon and isolated SQLite databases, leaving your native directories and model contexts untouched:
 
-<img src="./docs/images/zero-intrusion-compare.en.png" alt="Traditional intrusive wrapper vs. AI Pier zero-intrusion control plane" width="100%" />
+<img src="./docs/images/zero-intrusion-compare.en.png" alt="Architecture diagram: Traditional intrusive wrapper vs. AI Pier zero-intrusion control plane" width="100%" />
 
 Real-device long-running multi-session benchmark (`v0.16.35+`):
 
@@ -111,7 +111,7 @@ Real-device long-running multi-session benchmark (`v0.16.35+`):
 
 ---
 
-## Open Substrate & Packages
+## Open Substrate and Packages
 
 Building your own Agent platform? Every layer of AI Pier is independently composable and embeddable:
 

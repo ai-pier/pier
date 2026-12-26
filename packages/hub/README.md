@@ -5,7 +5,7 @@
 | Deployment Mode               | Best For                                                                    | Entry Point                                                                                                               |
 | ----------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | **Embedded Node 24 Hub**      | Node/TypeScript BFF sharing in-process SSO, ACLs & `onEvent` hooks          | `await createPierHub({ stateDir, policy, database })` ([Quick Start](#quick-start))                                       |
-| **Zero-Code Webhook Hub**     | Go / Python / Java / Serverless BFFs delegating auth & ACLs via HMAC-SHA256 | `Dockerfile.hub` + `PIER_AUTH_RESOLVE_URL` ([Webhook Hub](#zero-code-webhook-managed-hub-for-stateless--non-node-bffs))   |
+| **Zero-Code Webhook Hub**     | Go / Python / Java / Serverless BFFs delegating auth & ACLs via HMAC-SHA256 | `Dockerfile.hub` + `PIER_AUTH_RESOLVE_URL` ([Webhook Hub](#zero-code-webhook-managed-hub-stateless-or-non-node-bffs))     |
 | **In-Process Collector Node** | Desktop apps (Electron/Tauri) or IDE plugins publishing local sessions      | `createPierNode({ stateDir, name, bindings })` ([Collector Node](#embedding-an-in-process-collector-node-createpiernode)) |
 
 > For standalone personal or team self-hosting without a custom BFF, run `@ai-pier/cli` (`pier serve`). See [Architecture](../../docs/architecture.md) · [Plugins](../../docs/plugins.en.md) · [API Reference](../../docs/api.en.md).
@@ -13,6 +13,10 @@
 ### Team-Scale Centralized Deployment & Automated Weekly Reports
 
 Deploying `@ai-pier/hub` centrally for a team or department gives every member unified SSO login, strict per-user device isolation, and server-enforced permission boundaries (`fork-readonly`, `maxPermissionMode`, and tenant ACLs). Paired with official plugins — **`matters`** (long-lived shared memory & milestone notes), **`cron`** (scheduled jobs), and **`usage`** (federated multi-channel token analytics) — teams can automatically aggregate and archive weekly productivity reports and engineering progress with zero manual status chasing.
+
+Example scoped coordinator prompt (strictly bounded to the caller's authorized workspace/Matters — never crosses tenant ACLs):
+
+> `Create a Friday 17:30 cron job scoped only to my authorized workspace and active Matters: summarize shared-memory progress and weekly usage metrics into a Markdown report and push a notification card.`
 
 ## Quick Start
 
@@ -73,7 +77,7 @@ pier disconnect --stop
 
 Devices report `platform` and `nodeVersion` metadata, stay bound to the authenticated `ownerId`, and remote MCP calls (`agent.call`) from that device are automatically scoped to the same `ownerId`. Stale offline devices can be cleaned via `DELETE /api/devices/offline?maxAgeDays=7` or `hub.pruneOfflineDevices(maxAgeMs)`.
 
-## Zero-Code Webhook Managed Hub (For Stateless / Non-Node BFFs)
+## Zero-Code Webhook Managed Hub (Stateless or Non-Node BFFs)
 
 When your host platform runs Serverless, Go, Python, Java, or Node 18, deploy `@ai-pier/cli` directly with `Dockerfile.hub` and delegate auth/ACL/events via HMAC-SHA256 signed webhooks:
 
@@ -200,8 +204,8 @@ await node.enroll({ origin: 'https://hub.example.com', authToken: ssoToken });
 
 ## 全栈插件
 
-嵌入式 Hub 由宿主显式注册插件，如 `await createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。Web 端的独立设置与插件管理仅适用于 CLI 工作区。核心 MCP 只读 7 个工具、读写 16 个，启用 Matters 后分别为 9 个和 26 个。详见 [PierPlugin v1](../../docs/plugins.md)。
+嵌入式 Hub 由宿主显式注册插件，如 `await createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。Web 端的独立设置与插件管理仅适用于 CLI 工作区。核心 MCP 只读 7 个工具、读写 16 个；启用 Matters 插件（注册 31 个事项工具：11 读 + 20 读写）后分别为只读 18 个和读写 47 个。详见 [PierPlugin v1](../../docs/plugins.md)。
 
 ## Full-stack plugins
 
-Register plugins explicitly in the embedding application, e.g. `await createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. Web settings and plugin installation/removal are available only in CLI workspaces. Core MCP exposes 7 read or 16 read-write tools. With Matters these counts become 9 and 26. See [PierPlugin v1](../../docs/plugins.en.md).
+Register plugins explicitly in the embedding application, e.g. `await createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. Web settings and plugin installation/removal are available only in CLI workspaces. Core MCP exposes 7 read or 16 read-write tools; with Matters enabled (31 registered tools: 11 read + 20 read-write), these counts become 18 read and 47 read-write. See [PierPlugin v1](../../docs/plugins.en.md).

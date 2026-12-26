@@ -6,14 +6,14 @@
 
 ## At a Glance: Single-Session Terminal vs. AI Pier Workbench
 
-| Dimension                  | Traditional CLI Tabs / IDE Sidebars                              | AI Pier Open Workbench (`v0.16.35+`)                                                                                              |
-| -------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| **Effortless Parallelism** | Juggling 7–8 terminal tabs, copying context & babysitting output | **Save real mental energy**: coordinators dispatch & review asynchronously; you only weigh in at key sign-offs & mobile approvals |
-| **Phone & Multi-Device**   | Disconnected away from desk; dropped SSH hides progress          | **Mobile + Multi-Machine Federation**: LAN HTTPS or zero-server Tailscale for instant phone approvals                             |
-| **Plugins & Custom UI**    | Hardcoded client features; extending requires a fork             | **10 Official Plugins Out of the Box** + two-step zero-backend WorkspaceView plugin creation                                      |
-| **Gamified View**          | Flat thread lists hide bottlenecks across 10+ concurrent tasks   | **Optional Pier World 2.5D Simulation**: off by default (0 overhead), toggle / reskin / close in one sentence                     |
-| **Zero-Intrusion & Cache** | Wrapper tools inject hidden prompts and bust KV-Cache            | **Strict 0 B injection** on standalone & `organize` threads; `~/.codex` / `~/.claude` untouched; `95.1%–96.7%` cache reads        |
-| **Open Substrate**         | Closed desktop shell that cannot be embedded                     | **HTTP / SSE / 16 Core MCP / SDK / React 19 & Vue 3 / `@ai-pier/hub`** composable at every layer                                  |
+| Dimension                  | Traditional CLI Tabs / IDE Sidebars                              | AI Pier Open Workbench (`v0.16.35+`)                                                                                                                                                                           |
+| -------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Effortless Parallelism** | Juggling 7–8 terminal tabs, copying context & babysitting output | **Save real mental energy**: coordinators dispatch & review asynchronously; you only weigh in at key sign-offs & mobile approvals                                                                              |
+| **Phone & Multi-Device**   | Disconnected away from desk; dropped SSH hides progress          | **Mobile + Multi-Machine Federation**: LAN HTTPS or zero-server Tailscale for instant phone approvals                                                                                                          |
+| **Plugins & Custom UI**    | Hardcoded client features; extending requires a fork             | **10 Official Plugins Out of the Box** + two-step zero-backend WorkspaceView plugin creation                                                                                                                   |
+| **Gamified View**          | Flat thread lists hide bottlenecks across 10+ concurrent tasks   | **Optional Pier World 2.5D Simulation**: off by default (0 overhead), toggle / reskin / close in one sentence                                                                                                  |
+| **Zero-Intrusion & Cache** | Wrapper tools inject hidden prompts and bust KV-Cache            | **Strict 0 B injection** on standalone & `organize` threads; native config files, credentials & history untouched (optional standalone Skill sync can be skipped with `--no-skill`); `95.1%–96.7%` cache reads |
+| **Open Substrate**         | Closed desktop shell that cannot be embedded                     | **HTTP / SSE / 16 Core MCP / SDK / React 19 & Vue 3 / `@ai-pier/hub`** composable at every layer                                                                                                               |
 
 ---
 
@@ -24,7 +24,7 @@
 Send this prompt to **Claude Code, Codex, or Antigravity** and let it install everything and return your ready-to-open link:
 
 ```text
-Run `npx -y @ai-pier/setup --json` on this machine to install and start AI Pier (automatically prepares an isolated Node 24 without touching my default Node or native ~/.codex/~/.claude directories, detects local Agent runtimes, installs recommended official plugins & Skill, and starts the background daemon).
+Run `npx -y @ai-pier/setup --json` on this machine to install and start AI Pier (automatically prepares an isolated Node 24 without touching my default Node, native config files, credentials, or session history—only optionally syncing standalone Skill files, skippable via `--no-skill`—detects local Agent runtimes, installs recommended official plugins, and starts the background daemon).
 Read the JSON output and reply with:
 1. If `isSsh` is true, send me the exact `access.sshForwardCommand`, `access.ideAutoForwardHint`, and `access.loginUrl` (noting that VS Code / Cursor / Antigravity Remote-SSH usually auto-forwards port 4477 so I can open the login URL directly);
 2. If `isSsh` is false, send me `access.loginUrl` to open the workspace;
@@ -57,7 +57,7 @@ The real payoff of parallelism is **saving mental energy** — no more tab-hoppi
 
 > `Create a new Matter for this project, promote this session as coordinator with our context in shared memory, and dispatch independent tasks to parallel child sessions—review their results and report back to me.`
 
-![AI Pier Matters workspace sidebar with parallel child sessions and one-click review archive](../docs/images/matters-workspace-sidebar.en.png)
+![AI Pier Matters workspace sidebar showcase screenshot with parallel child sessions and one-click review archive](../docs/images/matters-workspace-sidebar.en.png)
 
 Step away from your desk and open the workspace from your phone browser to track live progress, approve tool calls, and resolve escalations without staying glued to a terminal.
 
@@ -69,11 +69,12 @@ All 10 official plugins (`matters`, `terminal`, `preview`, `files`, `git`, `scre
 
 > `Install the recommended official plugins and set up a lightweight daily morning check—report to the coordinator on anomalies and log silently when clean.`
 
-![Unified session console with cross-device tools sidepane](../docs/images/showcase-console.en.png)
+![Unified session console showcase screenshot with cross-device tools sidepane](../docs/images/showcase-console.en.png)
 
 Want a custom dashboard or HUD? **Two steps, zero backend code**: ask your Agent to build a frontend WorkspaceView plugin using `ctx.createSdkClient()` and `@ai-pier/react` / `@ai-pier/vue` HUD primitives, then run `pier plugin add <path>`.
 
-- **Centralized Team Hub + Automated Weekly Productivity Reports**: Deploy [`@ai-pier/hub`](../packages/hub/README.md) centrally for your team or department with unified SSO and permission boundaries, then pair `matters` shared memory, `cron` schedules, and `usage` multi-channel analytics to automatically compile and archive weekly engineering progress and productivity reports.
+- **Centralized Team Hub + Automated Weekly Productivity Reports**: Deploy [`@ai-pier/hub`](../packages/hub/README.md) centrally for your team or department with unified SSO and permission boundaries, then pair `matters` shared memory, `cron` schedules, and `usage` multi-channel analytics to automatically compile and archive weekly engineering progress and productivity reports. Copy this scoped prompt to your coordinator:
+  > `Set up a Friday 17:30 cron job scoped strictly to my authorized workspace and active Matters: aggregate shared-memory milestones and weekly usage stats, generate a Markdown productivity report, and push a notification card.`
 
 > Further reading: [PierPlugin v1 & 10 Official Plugins](../docs/plugins.en.md) · [Centralized Hub](../packages/hub/README.md) · [Workspace & `@session`](../docs/workspace.en.md)
 
@@ -93,7 +94,7 @@ Want an overhead view of 10+ concurrent tracks at a glance? The optional **Pier 
 
 AI Pier keeps scheduling state machines, shared memory, and event listeners inside the local Daemon and isolated SQLite control plane, leaving native directories and model contexts completely clean:
 
-![Traditional intrusive wrapper vs. AI Pier zero-intrusion control plane](../docs/images/zero-intrusion-compare.en.png)
+![Architecture diagram: Traditional intrusive wrapper vs. AI Pier zero-intrusion control plane](../docs/images/zero-intrusion-compare.en.png)
 
 Real-device long-running multi-session benchmark (`v0.16.35+`):
 

@@ -4,12 +4,12 @@
 
 **A layered, open Agent control-plane substrate: run the built-in workbench out of the box, drop React 19 / Vue 3 primitives into your app, or build a custom orchestrator directly on HTTP/SSE, MCP, and SDK.** Origin runtimes remain the sole source of truth for conversation and execution facts.
 
-| Your Goal                                                   | Recommended Layer                                                      | Entry Point                                                                                    |
-| ----------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| **Run the full workbench immediately**                      | 1-minute setup + built-in showcase UI                                  | [Quick Start](../examples/README.md) · [Workspace](./workspace.en.md)                          |
-| **Embed live session panels in minutes**                    | `<PierSessionPicker />` + `<PierSessionEmbed />` + 5 Wave 3 primitives | [Embedded Primitives](#embedded-piersessionembed--primitives-react-19--vue-3-rfc-4)            |
-| **Cross-machine Agent collaboration / custom orchestrator** | 16 core MCP tools, HTTP/SSE & `@ai-pier/sdk/lifecycle`                 | [API Reference](./api.en.md) · [Lifecycle](#customizing-reads-caching--reconnection-lifecycle) |
-| **Multi-tenant BFF / private runtimes**                     | `@ai-pier/hub`, `PierPlugin v1`, `RuntimeExtension v1`                 | [Enterprise Hub](../packages/hub/README.md) · [Runtime Extensions](./runtime-extensions.en.md) |
+| Your Goal                                                   | Recommended Layer                                                      | Entry Point                                                                                       |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| **Run the full workbench immediately**                      | 1-minute setup + built-in showcase UI                                  | [Quick Start](../examples/README.md) · [Workspace](./workspace.en.md)                             |
+| **Embed live session panels in minutes**                    | `<PierSessionPicker />` + `<PierSessionEmbed />` + 5 Wave 3 primitives | [Embedded Primitives](#embedded-piersessionembed-and-primitives-react-19-vue-3-rfc-4)             |
+| **Cross-machine Agent collaboration / custom orchestrator** | 16 core MCP tools, HTTP/SSE & `@ai-pier/sdk/lifecycle`                 | [API Reference](./api.en.md) · [Lifecycle](#customizing-reads-caching-and-reconnection-lifecycle) |
+| **Multi-tenant BFF / private runtimes**                     | `@ai-pier/hub`, `PierPlugin v1`, `RuntimeExtension v1`                 | [Enterprise Hub](../packages/hub/README.md) · [Runtime Extensions](./runtime-extensions.en.md)    |
 
 ## Layer Responsibilities
 
@@ -52,7 +52,7 @@ flowchart LR
 - **Idempotent Delivery**: Every `send`, `create`, `workspace_session_create`, `interrupt`, and `approval` carries a caller-generated UUID `requestId`. SQLite serializes writes per session via lock files and journals outcomes (`submitted` / `completed` / `failed` / `unknown`). Re-submitting the same `requestId` replays the durable receipt instead of double-sending.
 - **Scoped Single-Session Share Isolation**: Guest tokens issued by `POST /api/shares/:shareId/login` are enforced in the `/api` `onRequest` hook by a strict default-deny route whitelist (`403 share_scope_denied`). Detail and compact conversation responses sanitize `cwd` to basename only, strip `pierMcp` and `device`, force `canReview: false`, and terminate live SSE streams within 100ms on password rotation or revocation.
 
-## Embedded `<PierSessionEmbed />` & Primitives (React 19 & Vue 3, RFC-4)
+## Embedded PierSessionEmbed and Primitives (React 19, Vue 3, RFC-4)
 
 `@ai-pier/react` and `@ai-pier/vue` share full feature parity on `<PierSessionEmbed />`, with progressive opt-in flags (all defaulting to `false` to preserve lightweight embeds):
 
@@ -206,7 +206,7 @@ When embedding `@ai-pier/hub` (`await createPierHub(...)`) inside a multi-user p
 - **Pluggable Async Storage, PostgreSQL Backend & Cross-Instance Event Bus (RFC-5 Phase 1 + 2)**: Keeps zero-config local `node:sqlite` and an in-process `HubEventBus` by default when no external database is configured. For stateless container / Kubernetes / PaaS deployments, configure `PIER_DATABASE_URL` (with optional `PIER_DATABASE_SCHEMA` and `PIER_DATABASE_SSL`) or pass `database` / `storage: createPostgresHubStorage(...)` (supporting `password: async () => token` short-lived IAM token callbacks and host-managed `pg.Pool` reuse with zero cloud-vendor SDK coupling). Explicit PostgreSQL configuration fails fast on unreachable hosts, invalid schemas, auth errors, or migration failures rather than silently falling back to SQLite. Persists **`DevicesStore`**, **`SendJournal`**, and **`EventStore`** (paired device credentials, one-time pairing codes, send idempotency, permission ceiling locks, hidden/ephemeral session isolation, `SessionGrant` tokens, durable event streams, and catalog state), exposes controlled `PierPluginServerHost.database` to official plugins (`matters`, `cron`, `usage`) with automatic prefixed table migrations, and activates **`HubEventBus`** over **`PG LISTEN/NOTIFY`** (with exponential-backoff reconnect and self-echo suppression) for cross-replica `catalog.changed`, `event.appended`, `attention.changed`, and `device.status` fan-out.
 - **Same-Origin Subpath Reverse Proxy (RFC-6)**: Configure `createPierHub({ publicBasePath: '/pier-hub', trustForwardedPrefix: true })` (or `PIER_PUBLIC_BASE_PATH` / `PIER_TRUST_FORWARDED_PREFIX`) to adapt the `pier_assets` cookie `Path` (`<basePath>/api/plugins/`) and `; Secure` attribute automatically, matching path-prefixed `hubOrigin` device enrollment (`https://host.example/pier-hub`).
 
-## Customizing Reads, Caching & Reconnection (`lifecycle`)
+## Customizing Reads, Caching, and Reconnection (`lifecycle`)
 
 `@ai-pier/sdk/lifecycle` provides framework-agnostic `createPierLifecycle` on top of TanStack `QueryClient`:
 
