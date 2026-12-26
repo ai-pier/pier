@@ -620,3 +620,206 @@ test('R1 P0/P1/P2 regressions: delivery_unknown fails closed without requeue, st
     'restart recovery using persisted activeRequestId must NEVER double-send',
   );
 });
+
+test('POST /api/sessions/:id/messages sendNowIfBusy: idle direct, steer bypasses queue, interrupt+prioritize, share 403, queue conflict 400, and fail-closed 409', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-send-now-if-busy-'));
+  const nativeId = 'claude-send-now-if-busy';
+  let activity: Activity = { state: 'idle' };
+  let steerableTurnId: string | undefined;
+  let interruptibleTurnId: string | undefined;
+  let accessMode: 'reply' | 'read-only' = 'reply';
+  let accessReasonCode: 'session_in_use' | undefined;
+  let approvals: Approval[] = [];
+  let notifyChange: ((change: NativeChange) => void) | undefined;
+
+  const sentCalls: Array<{ text: string; delivery?: TurnDelivery; requestId?: string }> = [];
+  const interruptedTurns: string[] = [];
+
+  const adapter: Adapter = {
+    agent: 'claude',
+    supportsTurnDelivery: true,
+    async observe(listener) {
+      notifyChange = listener;
+      return () => {
+        notifyChange = undefined;
+      };
+    },
+    async list(): Promise<NativeSession[]> {
+      return [
+        {
+          nativeId,
+          title: 'SendNowIfBusy Target',
+          cwd: dir,
+          updatedAt: '2026-12-26T10:00:00.000Z',
+          activity,
+        },
+      ];
+    },
+    async lookup(id): Promise<NativeSession> {
+      if (id !== nativeId) throw new PierError('session_not_found', 'not found', 404);
+      return {
+        nativeId,
+        title: 'SendNowIfBusy Target',
+        cwd: dir,
+        updatedAt: '2026-12-26T10:00:00.000Z',
+        activity,
+      };
+    },
+    async read(id) {
+      return {
+        session: await this.lookup(id),
+        messages: [],
+        approvals,
+        steerableTurnId,
+        interruptibleTurnId,
+        access:
+          accessMode === 'read-only'
+            ? { mode: 'read-only' as const, reason: '会话占用中', reasonCode: accessReasonCode }
+            : { mode: 'reply' as const },
+      };
+    },
+    async interrupt(_id, turnId) {
+      interruptedTurns.push(turnId);
+      activity = { state: 'idle' };
+      steerableTurnId = undefined;
+      interruptibleTurnId = undefined;
+      notifyChange?.({ nativeId, scope: 'session' });
+    },
+    async send(id, text, _images, _settings, context) {
+      sentCalls.push({ text, delivery: context?.delivery, requestId: context?.requestId });
+      return {
+        nativeId: id,
+        turnId: `turn-out-${sentCalls.length}`,
+        clientMessageId: context?.requestId,
+      };
+    },
+  };
+
+  const journal = new SendJournal(join(dir, 'state'));
+  const service = new PierService([{ adapter, source: 'claude-snib' }], () => true);
+  const server = buildServer({ service, journal });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl, token: journal.token });
+  const sessionId = (await client.list()).sessions[0]!.id;
+
+  // 1. Idle session + sendNowIfBusy: true -> direct dispatch with 0 queue overhead
+  const idleReceipt = await client.send(sessionId, '空闲直发消息', randomUUID(), {
+    sendNowIfBusy: true,
+  });
+  assert.equal(idleReceipt.queued, undefined);
+  assert.equal(idleReceipt.queuedId, undefined);
+  assert.equal(idleReceipt.interruptedTurnId, undefined);
+  assert.equal(sentCalls.length, 1);
+  assert.equal(sentCalls[0]!.text, '空闲直发消息');
+
+  // 2. Mutual exclusion: sendNowIfBusy: true + delivery.mode="queue" -> 400 invalid_request
+  await assert.rejects(
+    client.send(sessionId, '冲突参数', randomUUID(), {
+      sendNowIfBusy: true,
+      delivery: { mode: 'queue' },
+    }),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 400 && err.code === 'invalid_request',
+  );
+
+  // 3. Share guest passing sendNowIfBusy: true -> 403 share_scope_denied
+  const grant = await client.issueSessionGrant(sessionId, { mode: 'reply', ttlSeconds: 600 });
+  const guestClient = new PierClient({ baseUrl, token: grant.token });
+  await assert.rejects(
+    guestClient.send(sessionId, '访客打断尝试', randomUUID(), { sendNowIfBusy: true }),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 403 && err.code === 'share_scope_denied',
+  );
+
+  // 4. Running steerable session with existing queued items:
+  //    a) explicit delivery.mode="steer" bypasses existing queue and directly steers!
+  //    b) sendNowIfBusy: true without delivery also directly steers, bypassing existing queue!
+  activity = { state: 'running', since: '2026-12-26T10:01:00.000Z' };
+  steerableTurnId = 'turn-steer-live';
+  interruptibleTurnId = 'turn-steer-live';
+  const q1 = await client.send(sessionId, '已有排队消息', randomUUID(), {
+    delivery: { mode: 'queue' },
+  });
+  assert.equal(q1.queued, true);
+
+  const steerDirect = await client.send(sessionId, '显式热插话绕过队列', randomUUID(), {
+    delivery: { mode: 'steer', turnId: 'turn-steer-live' },
+  });
+  assert.notEqual(steerDirect.queued, true);
+  assert.deepEqual(sentCalls.at(-1)?.delivery, { mode: 'steer', turnId: 'turn-steer-live' });
+  assert.equal(sentCalls.at(-1)?.text, '显式热插话绕过队列');
+
+  const snibSteer = await client.send(sessionId, 'sendNowIfBusy热插话', randomUUID(), {
+    sendNowIfBusy: true,
+  });
+  assert.notEqual(snibSteer.queued, true);
+  assert.deepEqual(sentCalls.at(-1)?.delivery, { mode: 'steer', turnId: 'turn-steer-live' });
+  assert.equal(sentCalls.at(-1)?.text, 'sendNowIfBusy热插话');
+  assert.equal((await client.sessionQueue(sessionId)).items.length, 1);
+
+  // 5. Running non-steer non-interruptible / blocked states -> fail-closed 409, zero silent enqueue!
+  steerableTurnId = undefined;
+  interruptibleTurnId = undefined;
+  await assert.rejects(
+    client.send(sessionId, '不可打断时拒收', randomUUID(), { sendNowIfBusy: true }),
+    (err: unknown) =>
+      err instanceof PierClientError &&
+      err.status === 409 &&
+      err.code === 'queue_send_now_unavailable',
+  );
+  assert.equal((await client.sessionQueue(sessionId)).items.length, 1);
+
+  // Waiting approval is also blocked fail-closed even if interruptibleTurnId is set
+  interruptibleTurnId = 'turn-interrupt-live';
+  approvals = [
+    {
+      key: 'appr-1',
+      title: 'Run shell',
+      description: 'Run command',
+      choices: ['accept', 'decline'],
+    },
+  ];
+  await assert.rejects(
+    client.send(sessionId, '等待审批时拒收', randomUUID(), { sendNowIfBusy: true }),
+    (err: unknown) =>
+      err instanceof PierClientError &&
+      err.status === 409 &&
+      err.code === 'queue_send_now_unavailable',
+  );
+  assert.equal((await client.sessionQueue(sessionId)).items.length, 1);
+  approvals = [];
+
+  // session_in_use is also blocked fail-closed
+  accessMode = 'read-only';
+  accessReasonCode = 'session_in_use';
+  await assert.rejects(
+    client.send(sessionId, '被占用时拒收', randomUUID(), { sendNowIfBusy: true }),
+    (err: unknown) =>
+      err instanceof PierClientError &&
+      err.status === 409 &&
+      err.code === 'queue_send_now_unavailable',
+  );
+  assert.equal((await client.sessionQueue(sessionId)).items.length, 1);
+  accessMode = 'reply';
+  accessReasonCode = undefined;
+
+  // 6. Running non-steer interruptible session -> sendNowIfBusy interrupts turn, prioritizes before q1, and drains first!
+  const interruptReceipt = await client.send(sessionId, '打断插队优先发送', randomUUID(), {
+    sendNowIfBusy: true,
+  });
+  assert.equal(interruptReceipt.queued, true);
+  assert.ok(interruptReceipt.queuedId);
+  assert.equal(interruptReceipt.queuePosition, 1);
+  assert.equal(interruptReceipt.interruptedTurnId, 'turn-interrupt-live');
+  assert.deepEqual(interruptedTurns, ['turn-interrupt-live']);
+
+  await waitFor(async () => sentCalls.length >= 5);
+  assert.equal(sentCalls[3]!.text, '打断插队优先发送');
+  assert.equal(sentCalls[4]!.text, '已有排队消息');
+  assert.equal((await client.sessionQueue(sessionId)).items.length, 0);
+});

@@ -13,6 +13,7 @@ export type WorkspaceLifecycle = ReturnType<typeof createPierLifecycle<Detail, S
 export interface SessionThreadPaneProps {
   api: PierClient;
   sendMode: TurnDelivery['mode'];
+  onChangeSendMode?(mode: TurnDelivery['mode']): void;
   editorMarkdown: boolean;
   deferRichEditor?: boolean;
   theme: ThemeMode;

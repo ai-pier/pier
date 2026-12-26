@@ -304,6 +304,7 @@ export function Workspace({
       isEn={isEn}
       theme={theme}
       sendMode={sendMode.mode}
+      onChangeSendMode={sendMode.change}
       editorMarkdown={editorMarkdown.enabled}
       lifecycle={lifecycle}
       toolBodyLoader={toolBodyLoader}
@@ -468,6 +469,7 @@ export function Workspace({
                       <SessionThreadPane
                         api={api}
                         sendMode={sendMode.mode}
+                        onChangeSendMode={sendMode.change}
                         editorMarkdown={editorMarkdown.enabled}
                         deferRichEditor={!workspaceVisible}
                         theme={theme}

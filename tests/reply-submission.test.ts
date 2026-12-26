@@ -242,3 +242,70 @@ test('buildModelSettings clears overrides when reset to inherited values', () =>
   });
   assert.equal(out, undefined);
 });
+
+test('normal send forwards canDaemonQueue so daemon-queued message emits delivery.mode=queue and keeps next-turn settings', () => {
+  const staged = { model: 'gpt-next', effort: 'high' };
+  const out = resolveReplySubmission({
+    newRequestId: NEW_ID,
+    activityState: 'running',
+    steerableTurnId: 'turn-live',
+    canDaemonQueue: true,
+    preferQueue: true,
+    canConfigureReply: true,
+    stagedSettings: staged,
+  });
+  assert.deepEqual(out.delivery, { mode: 'queue' });
+  assert.deepEqual(out.settings, staged);
+  assert.equal(out.heldSettings, undefined);
+  assert.equal(out.sendNowIfBusy, undefined);
+});
+
+test('normal send with preferQueue=false and steerableTurnId emits steer even when canDaemonQueue is true', () => {
+  const staged = { model: 'gpt-next' };
+  const out = resolveReplySubmission({
+    newRequestId: NEW_ID,
+    activityState: 'running',
+    steerableTurnId: 'turn-live',
+    canDaemonQueue: true,
+    preferQueue: false,
+    canConfigureReply: true,
+    stagedSettings: staged,
+  });
+  assert.deepEqual(out.delivery, { mode: 'steer', turnId: 'turn-live' });
+  assert.equal(out.settings, undefined);
+  assert.deepEqual(out.heldSettings, staged);
+});
+
+test('sendNowIfBusy clears delivery=queue, marks sendNowIfBusy, and allows next-turn settings when configurable', () => {
+  const staged = { model: 'gpt-next', effort: 'medium' };
+  const out = resolveReplySubmission({
+    newRequestId: NEW_ID,
+    activityState: 'running',
+    canDaemonQueue: true,
+    preferQueue: false,
+    sendNowIfBusy: true,
+    canConfigureReply: true,
+    stagedSettings: staged,
+  });
+  assert.equal(out.delivery, undefined);
+  assert.equal(out.sendNowIfBusy, true);
+  assert.deepEqual(out.settings, staged);
+  assert.equal(out.heldSettings, undefined);
+  assert.equal(
+    isActiveTurnInput({ activityState: 'running', canDaemonQueue: true, sendNowIfBusy: true }),
+    false,
+  );
+
+  // Idempotent replay preserves sendNowIfBusy flag
+  const replay = resolveReplySubmission({
+    newRequestId: 'req-other',
+    requestId: NEW_ID,
+    requestSendNowIfBusy: true,
+    requestSettings: staged,
+    activityState: 'running',
+  });
+  assert.equal(replay.replay, true);
+  assert.equal(replay.requestId, NEW_ID);
+  assert.equal(replay.sendNowIfBusy, true);
+  assert.deepEqual(replay.settings, staged);
+});

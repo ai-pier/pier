@@ -20,9 +20,11 @@ export function settleDraft(
   // for queued sends too so messages never vanish during the handoff window before
   // `detail.queuedMessages` or the committed transcript catches up.
   const isQueued =
-    current.requestDelivery?.mode === 'queue' ||
-    receipt?.queued === true ||
-    Boolean(receipt?.queuedId);
+    receipt?.queued === false
+      ? false
+      : current.requestDelivery?.mode === 'queue' ||
+        receipt?.queued === true ||
+        Boolean(receipt?.queuedId);
   const { text, mentions, images } = current;
   const effectiveSubmittedAt =
     typeof submittedAt === 'number' && Number.isFinite(submittedAt) && submittedAt > 0
@@ -39,7 +41,7 @@ export function settleDraft(
     images,
     receiptClientId: receipt?.clientMessageId,
     ...(isQueued && { queued: true }),
-    ...(receipt?.queuedId && { queuedId: receipt.queuedId }),
+    ...(isQueued && receipt?.queuedId && { queuedId: receipt.queuedId }),
     submittedAt: effectiveSubmittedAt,
   });
   write(id, { text: '', settings: current.settings });

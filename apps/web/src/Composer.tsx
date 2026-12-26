@@ -40,6 +40,7 @@ export function Composer(props: ComposerProps) {
     questions,
     occupied,
     occupiedBlocked,
+    hasPendingInteraction,
     isEn,
     draft,
     fileError,
@@ -132,11 +133,6 @@ export function Composer(props: ComposerProps) {
     isEn,
   });
   const canForceResend = !busy && !stale && !connectionDisconnected && !readOnly;
-  const hasPendingInteraction =
-    detail.session.activity.state === 'waiting-approval' ||
-    detail.session.activity.state === 'waiting-input' ||
-    Boolean(detail.approvals?.some((approval) => !approval.outcome)) ||
-    Boolean(detail.pendingQuestions?.length);
   const queueSendNowMode: SessionQueueSendNowMode | undefined =
     connectionDisconnected ||
     stale ||
@@ -237,6 +233,7 @@ export function Composer(props: ComposerProps) {
                   requestId: undefined,
                   requestSettings: undefined,
                   requestDelivery: undefined,
+                  requestSendNowIfBusy: undefined,
                   failedSend: undefined,
                 })
               }

@@ -165,6 +165,16 @@ function sendNowTooltip(mode: SessionQueueSendNowMode | undefined, isEn: boolean
   return isEn ? 'Send immediately' : '立即发送';
 }
 
+function sendNowLabel(mode: SessionQueueSendNowMode | undefined, isEn: boolean): string {
+  if (mode === 'steer') {
+    return isEn ? 'Insert now' : '直接插入';
+  }
+  if (mode === 'interrupt') {
+    return isEn ? 'Interrupt & send' : '打断插入';
+  }
+  return isEn ? 'Send now' : '立即发送';
+}
+
 function resolveItemSendNowMode(
   item: QueuedMessage,
   canSendNow: boolean,
@@ -272,7 +282,10 @@ export function SessionQueueBar({
         {headCanSendNow && (
           <button
             type="button"
-            className="session-queue-send-now is-head"
+            className={
+              'session-queue-send-now is-head' +
+              (headSendNowMode === 'interrupt' ? ' is-interrupt' : '')
+            }
             data-testid="queue-head-send-now"
             title={headSendNowTitle}
             disabled={headBusy}
@@ -282,7 +295,7 @@ export function SessionQueueBar({
               void handleSendNow(head.id);
             }}
           >
-            {headSendingNow ? (isEn ? 'Sending…' : '发送中…') : isEn ? 'Send now' : '立即发送'}
+            {headSendingNow ? (isEn ? 'Sending…' : '发送中…') : sendNowLabel(headSendNowMode, isEn)}
           </button>
         )}
         <span className="session-queue-chevron" aria-hidden="true">
@@ -348,7 +361,10 @@ export function SessionQueueBar({
                     {isSendableNow && (
                       <button
                         type="button"
-                        className="session-queue-send-now"
+                        className={
+                          'session-queue-send-now' +
+                          (itemSendNowMode === 'interrupt' ? ' is-interrupt' : '')
+                        }
                         data-testid="queue-item-send-now"
                         title={sendNowTooltip(itemSendNowMode, isEn)}
                         disabled={isItemBusy}
@@ -358,9 +374,7 @@ export function SessionQueueBar({
                           ? isEn
                             ? 'Sending…'
                             : '发送中…'
-                          : isEn
-                            ? 'Send now'
-                            : '立即发送'}
+                          : sendNowLabel(itemSendNowMode, isEn)}
                       </button>
                     )}
                     {isCancellable && (
@@ -394,19 +408,8 @@ export function SessionQueueBar({
   );
 }
 
-export function ComposerDeliveryIndicator({
-  canSteer,
-  canQueue,
-  isEn,
-}: {
-  canSteer: boolean;
-  canQueue: boolean;
-  isEn: boolean;
-}) {
-  if (canSteer || !canQueue) return null;
-  return (
-    <span className="session-delivery-pill" data-testid="composer-delivery-pill">
-      {isEn ? 'Add to queue' : '加入排队'}
-    </span>
-  );
-}
+export {
+  ComposerDeliveryControl,
+  ComposerDeliveryIndicator,
+  type ComposerDeliveryControlProps,
+} from './ComposerDeliveryControl.tsx';

@@ -157,6 +157,8 @@ export interface Receipt {
   queuedId?: string;
   /** 1-based FIFO position in the session queue at enqueue time. */
   queuePosition?: number;
+  /** Present when an in-flight turn was interrupted to dispatch this message immediately. */
+  interruptedTurnId?: string;
   turnId?: string;
   sessionId?: string;
   /** Client message identity supplied to the source for correlation with history. */

@@ -329,6 +329,7 @@ export const messageBody = {
       },
     },
     queueIfBusy: { type: 'boolean' },
+    sendNowIfBusy: { type: 'boolean' },
     mentions: sessionMentionsSchema,
     requestId: { type: 'string', format: 'uuid' },
   },

@@ -139,7 +139,7 @@ function isInterruptStaleError(error: unknown): boolean {
   return error instanceof PierError && STALE_INTERRUPT_ERROR_CODES.has(error.code);
 }
 
-function checkBlockedReason(detail: Detail): string | undefined {
+export function checkSendNowBlockedReason(detail: Detail): string | undefined {
   if (detail.session.device && !detail.session.device.online) {
     return '目标设备当前离线，无法立即发送。';
   }
@@ -320,7 +320,7 @@ export async function sendQueuedMessageNow(
   const existing = assertTargetQueuedStatus(await deps.store.findById(sessionId, queuedId));
   const detail = await readLiveDetail(deps, sessionId);
 
-  const blocked = checkBlockedReason(detail);
+  const blocked = checkSendNowBlockedReason(detail);
   if (blocked) throw unavailableError(blocked);
 
   const hasActiveSend = Boolean(await deps.journal.hasActiveSend?.(sessionId));
@@ -381,7 +381,7 @@ export async function sendQueuedMessageNow(
         }
         const freshDetail = await readLiveDetail(deps, sessionId);
         const stillHasActiveSend = Boolean(await deps.journal.hasActiveSend?.(sessionId));
-        const freshBlocked = checkBlockedReason(freshDetail);
+        const freshBlocked = checkSendNowBlockedReason(freshDetail);
         if (
           !freshBlocked &&
           isDetailReadyForDrain(freshDetail) &&

@@ -151,10 +151,12 @@ export function useEmbedActions(
     detail?.session.activity.state === 'running' ||
     detail?.session.activity.state === 'waiting-approval' ||
     detail?.session.activity.state === 'waiting-input';
+  const occupied =
+    detail?.access.mode === 'read-only' && detail?.access.reasonCode === 'session_in_use';
   const canQueue = Boolean(
     enableDeliveryControls &&
     mode !== 'read-only' &&
-    (detail?.queueableTurnId || (detail?.queueable && isBusyActivity)),
+    (detail?.queueableTurnId || (detail?.queueable && (isBusyActivity || occupied))),
   );
   const activeDelivery = useMemo(
     () =>
@@ -299,6 +301,15 @@ export function useEmbedActions(
       }
       if (activeDelivery) {
         sendOptions.delivery = activeDelivery;
+        if (
+          enableReplyControls &&
+          activeDelivery.mode === 'queue' &&
+          !activeDelivery.turnId &&
+          detail?.canConfigureReply
+        ) {
+          const compact = compactReplySettings(replySettings);
+          if (compact) sendOptions.settings = compact;
+        }
       } else if (enableReplyControls) {
         const compact = compactReplySettings(replySettings);
         if (compact) sendOptions.settings = compact;

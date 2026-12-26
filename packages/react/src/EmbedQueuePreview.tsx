@@ -36,6 +36,12 @@ function sendNowTitle(mode: SendNowMode | undefined, isEn: boolean): string {
   return isEn ? 'Send immediately' : '立即发送';
 }
 
+function sendNowLabel(mode: SendNowMode | undefined, isEn: boolean): string {
+  if (mode === 'steer') return isEn ? 'Insert now' : '直接插入';
+  if (mode === 'interrupt') return isEn ? 'Interrupt & send' : '打断插入';
+  return isEn ? 'Send now' : '立即发送';
+}
+
 function resolveItemSendNowMode(
   item: QueuedMessage,
   baseMode: SendNowMode | undefined,
@@ -147,7 +153,7 @@ export function EmbedQueuePreview({
               void handleSendNow(head.id);
             }}
           >
-            {headSending ? (isEn ? 'Sending…' : '发送中…') : isEn ? 'Send now' : '立即发送'}
+            {headSending ? (isEn ? 'Sending…' : '发送中…') : sendNowLabel(headSendNowMode, isEn)}
           </button>
         )}
       </summary>
@@ -182,7 +188,7 @@ export function EmbedQueuePreview({
                       disabled={busy}
                       onClick={() => void handleSendNow(item.id)}
                     >
-                      {isSending ? (isEn ? 'Sending…' : '发送中…') : isEn ? 'Send now' : '立即发送'}
+                      {isSending ? (isEn ? 'Sending…' : '发送中…') : sendNowLabel(itemMode, isEn)}
                     </button>
                   )}
                   {canInvokeCancel && (

@@ -255,9 +255,20 @@
   padding: 0 8px;
 }
 
+.session-queue-send-now.is-interrupt {
+  border-color: var(--tone-danger-border);
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+}
+
 .session-queue-send-now:hover:not(:disabled) {
   background: var(--bg-hover);
   border-color: var(--border-strong);
+}
+
+.session-queue-send-now.is-interrupt:hover:not(:disabled) {
+  border-color: var(--tone-danger);
+  background: var(--tone-danger-bg);
 }
 
 .session-queue-send-now:disabled {
@@ -296,20 +307,85 @@
   overflow: hidden;
 }
 
-/* Composer inline queue indicator when runtime has no live steer */
-.session-delivery-pill {
+/* Composer inline delivery switcher & queue-only status hint */
+.session-delivery-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+
+.session-delivery-seg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.session-delivery-seg:hover:not(:disabled):not(.is-active) {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.session-delivery-seg:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.session-delivery-seg.is-active {
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  box-shadow: 0 0 0 1px var(--border-default) inset;
+}
+
+.session-delivery-seg.is-direct.is-active {
+  background: var(--accent-soft);
+  color: var(--ink-primary);
+  box-shadow: 0 0 0 1px var(--accent-border) inset;
+}
+
+.session-delivery-seg.is-interrupt.is-active {
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+  box-shadow: 0 0 0 1px var(--tone-danger-border) inset;
+}
+
+.session-delivery-hint {
   display: inline-flex;
   align-items: center;
   height: 22px;
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--tone-attention-border);
-  background: var(--tone-attention-bg);
-  color: var(--tone-attention);
-  font-size: 11px;
-  font-weight: 550;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
+  user-select: none;
+}
+
+.send-icon.is-interrupt:not(:disabled) {
+  background: var(--tone-danger);
+  color: var(--ink-inverse);
+}
+
+.send-icon.is-interrupt:hover:not(:disabled) {
+  filter: brightness(0.95);
 }
 
 @media (max-width: 560px) {
@@ -331,5 +407,20 @@
   .session-queue-send-now.is-head {
     height: 24px;
     padding: 0 7px;
+  }
+
+  .session-delivery-switch {
+    padding: 1px;
+    gap: 1px;
+  }
+
+  .session-delivery-seg {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+
+  .session-delivery-hint {
+    font-size: 11px;
   }
 }

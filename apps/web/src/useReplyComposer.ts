@@ -32,7 +32,11 @@ import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
 import { deriveComposerRecovery } from './composer-recovery.ts';
-import { deriveComposerQueueState, deriveComposerSendDisabled } from './composer-send-state.ts';
+import {
+  deriveComposerQueueState,
+  deriveComposerSendDisabled,
+  type ComposerEffectiveDeliveryMode,
+} from './composer-send-state.ts';
 import { deriveSettingsConflict } from './composer-conflict.ts';
 import {
   canForkContinueOnError,
@@ -55,6 +59,7 @@ const write = writeComposerDraft;
 export function useReplyComposer({
   id,
   sendMode = 'steer',
+  onChangeSendMode,
   detail,
   sessions,
   client,
@@ -86,6 +91,12 @@ export function useReplyComposer({
   const [forkTarget, setForkTarget] = useState<ProviderProfile | null>(null);
   const [pendingFork, setPendingFork] = useState<ComposerForkPlan | null>(null);
   const [forkError, setForkError] = useState('');
+  const [localSendMode, setLocalSendMode] = useState(sendMode);
+  const [interruptSendArmed, setInterruptSendArmed] = useState(false);
+  useEffect(() => {
+    setLocalSendMode(sendMode);
+  }, [sendMode]);
+  const preferredSendMode = onChangeSendMode ? sendMode : localSendMode;
   const draftActions = useComposerDraftActions({
     id,
     acceptsImages: detail.acceptsImages,
@@ -104,6 +115,7 @@ export function useReplyComposer({
     setForkTarget(null);
     setPendingFork(null);
     setForkError('');
+    setInterruptSendArmed(false);
   }, [id]);
   useEffect(() => subscribeComposerFocus(id, () => editorRef.current), [id]);
 
@@ -163,8 +175,9 @@ export function useReplyComposer({
   const mutation = useSessionSend(
     detail,
     client,
-    ({ requestId, settings, storageNamespace }, receipt, at) => {
+    ({ requestId, settings, sendNowIfBusy, storageNamespace }, receipt, at) => {
       if (storageNamespace !== undefined && getDraftStorageNamespace() !== storageNamespace) return;
+      if (sendNowIfBusy) setInterruptSendArmed(false);
       if (settings) {
         presets.record({
           ...presetSelection(
@@ -224,6 +237,7 @@ export function useReplyComposer({
       requestId: undefined,
       requestSettings: undefined,
       requestDelivery: undefined,
+      requestSendNowIfBusy: undefined,
       failedSend: undefined,
     };
     write(id, unlocked);
@@ -273,12 +287,43 @@ export function useReplyComposer({
   const hasPayload =
     !delivered && (!!draft.text.trim() || !!draft.images?.length || !!draft.mentions?.length);
   const hasStagedSettings = !!compactReplySettings(draft.settings);
-  const { occupied, occupiedBlocked, canSteer, canDaemonQueue, canQueue, queue } =
-    deriveComposerQueueState({
-      detail,
-      pendingFork: Boolean(pendingFork),
-      preferredMode: sendMode,
-    });
+  const {
+    occupied,
+    occupiedBlocked,
+    hasPendingInteraction,
+    canSteer,
+    canDaemonQueue,
+    canQueue,
+    canInterruptSend,
+    canDirectInsert,
+    directInsertKind,
+    canSwitchDelivery,
+    effectiveDeliveryMode,
+    queue,
+    interruptSend,
+  } = deriveComposerQueueState({
+    detail,
+    pendingFork: Boolean(pendingFork),
+    preferredMode: preferredSendMode,
+    preferInterruptSend: interruptSendArmed,
+  });
+  useEffect(() => {
+    if (!canInterruptSend || !canQueue) {
+      setInterruptSendArmed(false);
+    }
+  }, [canInterruptSend, canQueue]);
+  const selectDeliveryMode = useCallback(
+    (mode: ComposerEffectiveDeliveryMode) => {
+      if (mode === 'interrupt') {
+        setInterruptSendArmed(true);
+        return;
+      }
+      setInterruptSendArmed(false);
+      if (onChangeSendMode) onChangeSendMode(mode);
+      else setLocalSendMode(mode);
+    },
+    [onChangeSendMode],
+  );
   const settingsHeldForNextTurn =
     hasStagedSettings &&
     isActiveTurnInput({
@@ -286,6 +331,7 @@ export function useReplyComposer({
       queueableTurnId,
       canDaemonQueue,
       preferQueue: queue,
+      sendNowIfBusy: interruptSend,
       activityState: detail.session.activity.state,
     });
   const settingsPending =
@@ -389,10 +435,12 @@ export function useReplyComposer({
       activityState: detail.session.activity.state,
       canConfigureReply: detail.canConfigureReply,
       preferQueue: queue,
+      sendNowIfBusy: interruptSend,
       stagedSettings: current.settings,
       requestId: replayRequestId,
       requestSettings: current.requestSettings,
       requestDelivery: current.requestDelivery,
+      requestSendNowIfBusy: current.requestSendNowIfBusy,
       errorCode: code,
       newRequestId: crypto.randomUUID(),
     });
@@ -404,12 +452,14 @@ export function useReplyComposer({
       requestId: decision.requestId,
       ...(decision.settings && { settings: decision.settings }),
       ...(decision.delivery && { delivery: decision.delivery }),
+      ...(decision.sendNowIfBusy && { sendNowIfBusy: true }),
     };
     write(id, {
       ...current,
       requestId: outgoing.requestId,
       requestSettings: outgoing.settings ?? null,
       requestDelivery: outgoing.delivery,
+      requestSendNowIfBusy: outgoing.sendNowIfBusy,
       failedSend: undefined,
     });
     mutation.mutate(outgoing);
@@ -488,6 +538,13 @@ export function useReplyComposer({
     removePhoto: draftActions.removePhoto,
     canSteer,
     canQueue,
+    canInterruptSend,
+    canDirectInsert,
+    directInsertKind,
+    canSwitchDelivery,
+    effectiveDeliveryMode,
+    hasPendingInteraction,
+    selectDeliveryMode,
     forkContinueOnError,
     forkMode,
     readOnly,

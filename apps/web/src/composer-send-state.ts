@@ -34,26 +34,83 @@ export function deriveComposerSendDisabled(input: ComposerSendStateInput): boole
   );
 }
 
+export type ComposerDirectInsertKind = 'steer' | 'interrupt';
+export type ComposerEffectiveDeliveryMode = 'steer' | 'interrupt' | 'queue';
+
 export function deriveComposerQueueState(input: {
   detail: Detail;
   pendingFork: boolean;
   preferredMode: TurnDelivery['mode'];
+  preferInterruptSend?: boolean;
 }) {
-  const { detail, pendingFork, preferredMode } = input;
-  const { access, steerableTurnId, queueableTurnId } = detail;
+  const { detail, pendingFork, preferredMode, preferInterruptSend = false } = input;
+  const { access, steerableTurnId, queueableTurnId, interruptibleTurnId } = detail;
   const state = detail.session.activity.state;
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
   const busyActivity =
     state === 'running' || state === 'waiting-approval' || state === 'waiting-input';
+  const hasPendingInteraction =
+    state === 'waiting-approval' ||
+    state === 'waiting-input' ||
+    Boolean(detail.approvals?.some((approval) => !approval.outcome)) ||
+    Boolean(detail.pendingQuestions?.length);
   const canSteer = Boolean(steerableTurnId) && !pendingFork;
   const canDaemonQueue = Boolean(
-    detail.queueable && !canSteer && !queueableTurnId && (busyActivity || occupied) && !pendingFork,
+    detail.queueable && !queueableTurnId && (busyActivity || occupied) && !pendingFork,
   );
   const canQueue = (Boolean(queueableTurnId) || canDaemonQueue) && !pendingFork;
-  const queue = canQueue && (!canSteer || preferredMode === 'queue');
+  const canInterruptSend = Boolean(
+    !canSteer &&
+    interruptibleTurnId &&
+    !pendingFork &&
+    !hasPendingInteraction &&
+    !(detail.session.device && detail.session.device.online === false) &&
+    !(
+      access.mode === 'read-only' &&
+      (access.reasonCode === 'session_in_use' || access.reasonCode === 'share_read_only')
+    ),
+  );
+  const canDirectInsert = canSteer || canInterruptSend;
+  const directInsertKind: ComposerDirectInsertKind | undefined = canSteer
+    ? 'steer'
+    : canInterruptSend
+      ? 'interrupt'
+      : undefined;
+  const canSwitchDelivery = canDirectInsert && canQueue;
+  const effectiveDeliveryMode: ComposerEffectiveDeliveryMode | undefined = canSteer
+    ? preferredMode === 'queue' && canQueue
+      ? 'queue'
+      : 'steer'
+    : canInterruptSend
+      ? preferInterruptSend
+        ? 'interrupt'
+        : canQueue
+          ? 'queue'
+          : undefined
+      : canQueue
+        ? 'queue'
+        : undefined;
+  const queue = effectiveDeliveryMode === 'queue';
+  const interruptSend = effectiveDeliveryMode === 'interrupt';
   const occupiedBlocked = occupied && !canQueue && !canSteer;
-  const readOnly = access.mode === 'read-only' && !occupied && !canSteer && !canQueue;
-  return { occupied, occupiedBlocked, canSteer, canDaemonQueue, canQueue, queue, readOnly };
+  const readOnly =
+    access.mode === 'read-only' && !occupied && !canSteer && !canQueue && !canInterruptSend;
+  return {
+    occupied,
+    occupiedBlocked,
+    hasPendingInteraction,
+    canSteer,
+    canDaemonQueue,
+    canQueue,
+    canInterruptSend,
+    canDirectInsert,
+    directInsertKind,
+    canSwitchDelivery,
+    effectiveDeliveryMode,
+    queue,
+    interruptSend,
+    readOnly,
+  };
 }
 
 export interface ComposerStatusTextInput {
@@ -109,6 +166,7 @@ export interface ComposerPlaceholderInput {
   busy: boolean;
   occupied: boolean;
   forkContinueOnError?: boolean;
+  effectiveDeliveryMode?: ComposerEffectiveDeliveryMode;
   queue: boolean;
   canSteer: boolean;
   running: boolean;
@@ -124,7 +182,14 @@ export function deriveComposerPlaceholder(input: ComposerPlaceholderInput): stri
       ? 'Type to retry in a forked session, or switch model/channel first…'
       : '输入消息以 Fork 新会话重试或继续，也可先切换模型/通道…';
   }
-  if (input.queue) {
+  const mode =
+    input.effectiveDeliveryMode ?? (input.queue ? 'queue' : input.canSteer ? 'steer' : undefined);
+  if (mode === 'interrupt') {
+    return input.isEn
+      ? 'Interrupt current turn and send immediately…'
+      : '输入消息，将打断当前轮次并立即发送…';
+  }
+  if (mode === 'queue') {
     return input.isEn
       ? 'Queue a message to send automatically once idle…'
       : '输入下一条消息，空闲时将按顺序自动发送…';
@@ -134,8 +199,10 @@ export function deriveComposerPlaceholder(input: ComposerPlaceholderInput): stri
       ? 'Session is active; you can still type or send…'
       : '会话运行中，仍可直接输入或发送…';
   }
-  if (input.canSteer || input.running) {
-    return input.isEn ? 'Add steering instructions to the active turn…' : '给当前轮补充说明…';
+  if (mode === 'steer' || input.running) {
+    return input.isEn
+      ? 'Insert guidance directly into the active turn…'
+      : '直接插入当前轮次补充引导…';
   }
   if (input.mentionSupported) {
     return input.isEn
@@ -147,7 +214,8 @@ export function deriveComposerPlaceholder(input: ComposerPlaceholderInput): stri
 
 export function deriveComposerSendButtonMeta(input: {
   pendingFork: boolean;
-  queue: boolean;
+  effectiveDeliveryMode?: ComposerEffectiveDeliveryMode;
+  queue?: boolean;
   isEn: boolean;
 }): { label: string; title: string } {
   if (input.pendingFork) {
@@ -155,7 +223,18 @@ export function deriveComposerSendButtonMeta(input: {
       ? { label: 'Fork & Send', title: 'Confirm fork into new session and send' }
       : { label: 'Fork 并发送', title: '确认 Fork 新会话并发送' };
   }
-  if (input.queue) {
+  const mode = input.effectiveDeliveryMode ?? (input.queue ? 'queue' : undefined);
+  if (mode === 'steer') {
+    return input.isEn
+      ? { label: 'Insert', title: 'Insert into active turn immediately' }
+      : { label: '直接插入', title: '直接插入当前轮次引导，不等待排队' };
+  }
+  if (mode === 'interrupt') {
+    return input.isEn
+      ? { label: 'Interrupt & Send', title: 'Interrupt current turn and send immediately' }
+      : { label: '打断并发送', title: '打断当前轮次并立即发送本条消息' };
+  }
+  if (mode === 'queue') {
     return input.isEn
       ? { label: 'Add to queue', title: 'Queue message to send once idle' }
       : { label: '加入排队', title: '加入排队，空闲后自动按序发送' };

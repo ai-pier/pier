@@ -16,6 +16,7 @@ export function WorkspaceSidePane({
   isEn,
   theme,
   sendMode,
+  onChangeSendMode,
   editorMarkdown,
   lifecycle,
   toolBodyLoader,
@@ -60,6 +61,7 @@ export function WorkspaceSidePane({
   Pick<
     SessionThreadPaneProps,
     | 'sendMode'
+    | 'onChangeSendMode'
     | 'editorMarkdown'
     | 'lifecycle'
     | 'toolBodyLoader'
@@ -105,6 +107,7 @@ export function WorkspaceSidePane({
             <SessionThreadPane
               api={api}
               sendMode={sendMode}
+              onChangeSendMode={onChangeSendMode}
               editorMarkdown={editorMarkdown}
               theme={theme}
               lifecycle={lifecycle}

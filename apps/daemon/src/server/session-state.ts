@@ -25,6 +25,7 @@ import {
 } from '../session-queue-manager.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
+import { resolveSendNowIfBusy } from './message-send-now.ts';
 
 const SYSTEM_MESSAGE_SENDER_KINDS = new Set<string>(['cron', 'plugin', 'system']);
 
@@ -272,6 +273,7 @@ export function createSessionState({
     options?: {
       images?: readonly ReplyImage[];
       queueIfBusy?: boolean;
+      sendNowIfBusy?: boolean;
       sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string };
       sessionQueue?: SessionQueueManager;
       beforeSend?: (effectiveSettings?: ReplySettings) => Promise<void>;
@@ -298,7 +300,9 @@ export function createSessionState({
     await options?.beforeSend?.(effectiveSettings);
 
     const queue =
-      options?.queueIfBusy && options.sessionQueue?.enabled ? options.sessionQueue : undefined;
+      (options?.queueIfBusy || options?.sendNowIfBusy) && options.sessionQueue?.enabled
+        ? options.sessionQueue
+        : undefined;
     const isRemote = service instanceof FederatedService && Boolean(parseRemote(sessionId));
     const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
     const enqueueSystem = async (): Promise<Receipt> => {
@@ -349,7 +353,33 @@ export function createSessionState({
       return receipt;
     };
 
-    if (queue) {
+    let activeDelivery: TurnDelivery | undefined;
+    let activeEffectiveSettings = effectiveSettings;
+    if (options?.sendNowIfBusy && options.sessionQueue) {
+      const existingQueued = await journal.sessionQueue?.findByRequestId(requestId);
+      if (
+        existingQueued &&
+        (existingQueued.status === 'queued' || existingQueued.status === 'dispatching')
+      ) {
+        return enqueueSystem();
+      }
+      const resolved = await resolveSendNowIfBusy({
+        targetSessionId: sessionId,
+        requestedSessionId: sessionId,
+        redirected: false,
+        requestId,
+        service,
+        hub,
+        journal,
+        sessionQueue: options.sessionQueue,
+        enqueueToDaemon: enqueueSystem,
+      });
+      if (resolved.action === 'handled') return resolved.receipt;
+      if (resolved.delivery) {
+        activeDelivery = resolved.delivery;
+        activeEffectiveSettings = undefined;
+      }
+    } else if (queue) {
       const existingQueued = await journal.sessionQueue?.findByRequestId(requestId);
       if (
         existingQueued &&
@@ -389,14 +419,19 @@ export function createSessionState({
           service,
           sessionId,
           requestId,
-          { text, ...(images?.length && { images: [...images] }) },
-          effectiveSettings?.permissionMode,
+          {
+            text,
+            ...(activeDelivery && { delivery: activeDelivery }),
+            ...(images?.length && { images: [...images] }),
+          },
+          activeEffectiveSettings?.permissionMode,
         );
         options?.sessionQueue?.notifySessionIdleHint(sessionId);
         return result.receipt;
       } catch (error) {
         if (
           queue &&
+          !options?.sendNowIfBusy &&
           error instanceof PierError &&
           (error.code === 'send_in_progress' || error.code === 'session_in_use')
         ) {
@@ -412,8 +447,9 @@ export function createSessionState({
       sessionId,
       text,
       preparedImages?.images,
-      effectiveSettings,
+      activeEffectiveSettings,
       requestId,
+      activeDelivery,
     );
     try {
       const receipt = await journal.dispatch(
@@ -426,8 +462,11 @@ export function createSessionState({
           kind: 'message',
           ...(preparedImages?.fingerprints && { images: preparedImages.fingerprints }),
           identitySettings: null,
-          ...(effectiveSettings && { settings: effectiveSettings }),
-          ...(policy.settings?.permissionMode && { permissionRevision: policy.permissionRevision }),
+          ...(activeEffectiveSettings && { settings: activeEffectiveSettings }),
+          ...(activeDelivery && { delivery: activeDelivery }),
+          ...(activeEffectiveSettings?.permissionMode && {
+            permissionRevision: policy.permissionRevision,
+          }),
         },
       );
       options?.sessionQueue?.notifySessionIdleHint(sessionId);
@@ -435,6 +474,7 @@ export function createSessionState({
     } catch (error) {
       if (
         queue &&
+        !options?.sendNowIfBusy &&
         error instanceof PierError &&
         (error.code === 'send_in_progress' || error.code === 'session_in_use')
       ) {

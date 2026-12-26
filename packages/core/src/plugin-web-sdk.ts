@@ -85,6 +85,7 @@ export interface PierWebSdkClient {
       settings?: ReplySettings;
       delivery?: TurnDelivery;
       queueIfBusy?: boolean;
+      sendNowIfBusy?: boolean;
     },
   ): Promise<Receipt>;
   replyModels(

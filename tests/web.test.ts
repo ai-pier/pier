@@ -467,7 +467,7 @@ test(
       await row('登录排查').click();
       const draft = page.getByTestId('reply-input');
       await draft.waitFor();
-      await page.getByTestId('composer-delivery-pill').filter({ hasText: '加入排队' }).waitFor();
+      await page.getByTestId('composer-delivery-pill').filter({ hasText: '仅排队' }).waitFor();
       assert.equal(await page.getByTestId('read-only').count(), 0);
       await draft.fill('等待之后继续');
       await page.getByTestId('composer-exec-trigger').click();

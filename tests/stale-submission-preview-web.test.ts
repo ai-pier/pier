@@ -1168,7 +1168,7 @@ test(
     //    and verify queued message remains visible via local preview until SessionQueueBar takes over!
     steerableTurnId = undefined;
     publish({ nativeId, scope: 'session' });
-    await page.getByTestId('composer-delivery-pill').getByText('加入排队').waitFor();
+    await page.getByTestId('composer-delivery-pill').getByText('仅排队').waitFor();
 
     let releaseDelayedDetail!: () => void;
     let holdDetail = true;

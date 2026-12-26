@@ -379,14 +379,16 @@ export function resolveTurnDelivery(
     steerableTurnId?: string;
     queueableTurnId?: string;
     queueable?: boolean;
+    access?: { mode?: string; reasonCode?: string };
     session?: { activity?: { state?: string } };
   },
   preferredMode: TurnDelivery['mode'] = 'steer',
 ): TurnDelivery | undefined {
-  const { steerableTurnId, queueableTurnId, queueable } = capabilities;
+  const { steerableTurnId, queueableTurnId, queueable, access } = capabilities;
   const state = capabilities.session?.activity?.state;
   const busy = state === 'running' || state === 'waiting-approval' || state === 'waiting-input';
-  const hasDaemonQueue = Boolean(queueable && busy);
+  const occupied = access?.mode === 'read-only' && access?.reasonCode === 'session_in_use';
+  const hasDaemonQueue = Boolean(queueable && (busy || occupied));
   if (steerableTurnId && (queueableTurnId || hasDaemonQueue)) {
     if (preferredMode === 'queue') {
       return queueableTurnId ? { mode: 'queue', turnId: queueableTurnId } : { mode: 'queue' };

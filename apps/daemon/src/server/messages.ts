@@ -6,14 +6,9 @@ import {
   formatPeerMessageEnvelope,
   normalizeReplySettings,
   parsePeerMessageEnvelope,
-  type PeerMessageReplyMode,
   replyImageLimits,
   type Receipt,
-  type ReplyImage,
-  type ReplySettings,
-  type TurnDelivery,
   type Session,
-  type SessionMention,
 } from '@ai-pier/core';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
@@ -21,8 +16,11 @@ import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import { stripEffortSetting } from '../provider-models.ts';
 import { computeQueueRequestDigest } from '../session-queue-types.ts';
-import { isBusyActivityState } from '../session-queue-manager.ts';
-import { buildAuthoritativeQueuedSender } from './message-queue-helpers.ts';
+import {
+  buildAuthoritativeQueuedSender,
+  shouldAutoQueueBusyMessage,
+} from './message-queue-helpers.ts';
+import { resolveSendNowIfBusy, type MessageRouteBody } from './message-send-now.ts';
 import {
   annotateRedirectReceipt,
   prependSessionRedirectNotice,
@@ -62,21 +60,7 @@ export function registerMessageRoutes(
     successionRegistry,
   }: ServerContext,
 ) {
-  api.post<{
-    Params: { id: string };
-    Body: {
-      text: string;
-      requestId: string;
-      images?: ReplyImage[];
-      settings?: ReplySettings;
-      delivery?: TurnDelivery;
-      queueIfBusy?: boolean;
-      mentions?: SessionMention[];
-      actor?: 'agent';
-      fromSessionId?: string;
-      replyMode?: PeerMessageReplyMode;
-    };
-  }>(
+  api.post<{ Params: { id: string }; Body: MessageRouteBody }>(
     '/sessions/:id/messages',
     {
       schema: { params, body: messageBody },
@@ -91,6 +75,7 @@ export function registerMessageRoutes(
         mentions,
         delivery,
         queueIfBusy,
+        sendNowIfBusy,
         fromSessionId,
         replyMode,
       } = req.body;
@@ -119,8 +104,14 @@ export function registerMessageRoutes(
         if (principal?.role === 'user')
           await authorizePrincipalSession(principal, 'reply', targetSessionId, req);
       }
-      if ((delivery || queueIfBusy === true) && shareGrants.has(req))
-        throw new PierError('share_scope_denied', '分享链接不支持引导或排队。', 403);
+      if ((delivery || queueIfBusy === true || sendNowIfBusy === true) && shareGrants.has(req))
+        throw new PierError('share_scope_denied', '分享链接不支持引导、排队或打断发送。', 403);
+      if (sendNowIfBusy === true && delivery?.mode === 'queue')
+        throw new PierError(
+          'invalid_request',
+          'sendNowIfBusy 不能与 delivery.mode="queue" 同时使用。',
+          400,
+        );
       assertMentionsAllowed(shareGrants.has(req), mentions);
       const forwarded = parsePeerMessageEnvelope(rawText);
       if (forwarded.meta && !peer)
@@ -199,14 +190,16 @@ export function registerMessageRoutes(
         !shareGrants.has(req) &&
         delivery?.mode !== 'steer' &&
         !isNativeTurnQueue &&
+        sendNowIfBusy !== true &&
         queueIfBusy !== false;
 
-      const enforced = await enforceMessagePermissionCeiling(
+      let activeDelivery = delivery;
+      let activeEnforced = await enforceMessagePermissionCeiling(
         targetSessionId,
         settings,
-        explicitDaemonQueue ? undefined : delivery,
+        explicitDaemonQueue ? undefined : activeDelivery,
       );
-      let effectiveSettings = enforced.settings;
+      let effectiveSettings = activeEnforced.settings;
       if (!isRemoteMessage && effectiveSettings?.effort) {
         try {
           const detail = await service.read(targetSessionId, {
@@ -339,52 +332,52 @@ export function registerMessageRoutes(
         return await enqueueToDaemon();
       }
 
-      if (allowAutoQueue) {
-        const alreadyRecorded =
-          (await journal.hasOperation(requestId)) ||
-          Boolean(await hub?.store.operationRoute(requestId));
-        if (!alreadyRecorded) {
-          if (await sessionQueue.hasActive(targetSessionId)) {
-            return await enqueueToDaemon();
-          }
-          if (await journal.hasActiveSend?.(targetSessionId)) {
-            return await enqueueToDaemon();
-          }
-          let busyState = isRemoteMessage
-            ? receiver?.activity.state
-            : await events.observedActivityState?.(targetSessionId);
-          const shouldConfirmLiveState =
-            !isRemoteMessage &&
-            (isBusyActivityState(busyState) ||
-              (!busyState &&
-                (peer ||
-                  req.body.actor === 'agent' ||
-                  queueIfBusy === true ||
-                  internal ||
-                  isAutomation)));
-          if (shouldConfirmLiveState) {
-            try {
-              const probed = await service.read(targetSessionId, {
-                recentTurns: 1,
-                toolBodies: 'on-demand',
-              });
-              busyState = probed.session.activity.state;
-              if (
-                probed.access.mode === 'read-only' &&
-                probed.access.reasonCode === 'session_in_use'
-              ) {
-                return await enqueueToDaemon();
-              }
-            } catch {
-              // Fall through to standard authorization/dispatch path to surface real error;
-              // never trap a local send on a stale cached busyState when live state cannot be read.
-              busyState = undefined;
-            }
-          }
-          if (isBusyActivityState(busyState)) {
-            return await enqueueToDaemon();
-          }
+      if (sendNowIfBusy === true) {
+        const resolved = await resolveSendNowIfBusy({
+          targetSessionId,
+          requestedSessionId,
+          redirected: Boolean(redirectedTarget),
+          requestId,
+          delivery: activeDelivery,
+          explicitSettings: settings,
+          service,
+          hub,
+          journal,
+          sessionQueue,
+          enqueueToDaemon,
+        });
+        if (resolved.action === 'handled') return resolved.receipt;
+        if (resolved.delivery !== activeDelivery) {
+          activeDelivery = resolved.delivery;
+          activeEnforced = await enforceMessagePermissionCeiling(
+            targetSessionId,
+            settings,
+            activeDelivery,
+          );
+          effectiveSettings = activeEnforced.settings;
         }
+      }
+
+      if (
+        allowAutoQueue &&
+        (await shouldAutoQueueBusyMessage({
+          targetSessionId,
+          requestId,
+          isRemoteMessage,
+          receiver,
+          peer,
+          actor: req.body.actor,
+          queueIfBusy,
+          internal,
+          isAutomation,
+          journal,
+          hub,
+          events,
+          service,
+          sessionQueue,
+        }))
+      ) {
+        return await enqueueToDaemon();
       }
 
       let text = envelopeText;
@@ -440,7 +433,7 @@ export function registerMessageRoutes(
       };
       const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
         const target = { sessionId: targetSessionId, requestId };
-        const mode = delivery?.mode ?? 'start';
+        const mode = activeDelivery?.mode ?? 'start';
         let started = false;
         const begin = () => {
           if (!isHumanSend || !humanSendLifecycleListeners.size) return;
@@ -489,7 +482,7 @@ export function registerMessageRoutes(
               requestId,
               {
                 text,
-                ...(delivery && { delivery }),
+                ...(activeDelivery && { delivery: activeDelivery }),
                 ...(images?.length && { images }),
                 ...(remoteSettings && { settings: remoteSettings }),
               },
@@ -510,7 +503,7 @@ export function registerMessageRoutes(
         }
         if (appliedPermission) {
           await journal.rememberSessionPermissionMode(targetSessionId, appliedPermission, {
-            expectedRevision: enforced.permissionRevision,
+            expectedRevision: activeEnforced.permissionRevision,
           });
         }
         await commitSendDelivered();
@@ -529,7 +522,7 @@ export function registerMessageRoutes(
         preparedImages?.images,
         effectiveSettings,
         requestId,
-        delivery,
+        activeDelivery,
       );
       const fingerprints = preparedImages?.fingerprints;
       let receipt: Receipt;
@@ -544,7 +537,7 @@ export function registerMessageRoutes(
               begin();
               if (isHumanSend && humanSendLifecycleListeners.size) {
                 await journal.savePendingOperationSecurity(requestId, {
-                  humanSend: { delivery: delivery?.mode ?? 'start' },
+                  humanSend: { delivery: activeDelivery?.mode ?? 'start' },
                 });
               }
               req.log.info(
@@ -563,9 +556,9 @@ export function registerMessageRoutes(
               images: fingerprints,
               settings: effectiveSettings,
               identitySettings: settings ?? null,
-              delivery,
-              ...(enforced.permissionRevision !== undefined && {
-                permissionRevision: enforced.permissionRevision,
+              delivery: activeDelivery,
+              ...(activeEnforced.permissionRevision !== undefined && {
+                permissionRevision: activeEnforced.permissionRevision,
               }),
             },
           ),

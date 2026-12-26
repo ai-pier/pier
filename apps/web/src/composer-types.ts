@@ -6,6 +6,7 @@ import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
 export interface ComposerProps {
   id: string;
   sendMode?: TurnDelivery['mode'];
+  onChangeSendMode?(mode: TurnDelivery['mode']): void;
   editorMarkdown?: boolean;
   deferRichEditor?: boolean;
   detail: Detail;

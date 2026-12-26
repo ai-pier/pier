@@ -4,7 +4,12 @@ import {
   type QueuedMessageSender,
   type Session,
 } from '@ai-pier/core';
+import type { PierService } from '@ai-pier/core/service';
+import type { DeviceHub } from '../device-hub.ts';
 import type { HubPrincipal } from '../hub-policy.ts';
+import { isBusyActivityState, type SessionQueueManager } from '../session-queue-manager.ts';
+import type { EventStorage } from '../storage/event-types.ts';
+import type { JournalStorage } from '../storage/types.ts';
 
 function readPrincipalDisplayLabel(principal?: HubPrincipal): string | undefined {
   if (!principal) return undefined;
@@ -99,4 +104,72 @@ export function buildAuthoritativeQueuedSender(input: {
     kind: 'user',
     ...(label && { label }),
   };
+}
+
+/**
+ * Determine whether an incoming message should automatically enter the daemon FIFO
+ * queue instead of dispatching immediately (active queue, in-flight send, or live busy state).
+ */
+export async function shouldAutoQueueBusyMessage(input: {
+  targetSessionId: string;
+  requestId: string;
+  isRemoteMessage: boolean;
+  receiver?: Session;
+  peer: boolean;
+  actor?: 'agent';
+  queueIfBusy?: boolean;
+  internal: boolean;
+  isAutomation: boolean;
+  journal: JournalStorage;
+  hub?: DeviceHub;
+  events: EventStorage;
+  service: PierService;
+  sessionQueue: SessionQueueManager;
+}): Promise<boolean> {
+  const {
+    targetSessionId,
+    requestId,
+    isRemoteMessage,
+    receiver,
+    peer,
+    actor,
+    queueIfBusy,
+    internal,
+    isAutomation,
+    journal,
+    hub,
+    events,
+    service,
+    sessionQueue,
+  } = input;
+  const alreadyRecorded =
+    (await journal.hasOperation(requestId)) || Boolean(await hub?.store.operationRoute(requestId));
+  if (alreadyRecorded) return false;
+  if (await sessionQueue.hasActive(targetSessionId)) return true;
+  if (await journal.hasActiveSend?.(targetSessionId)) return true;
+  let busyState = isRemoteMessage
+    ? receiver?.activity.state
+    : await events.observedActivityState?.(targetSessionId);
+  const shouldConfirmLiveState =
+    !isRemoteMessage &&
+    (isBusyActivityState(busyState) ||
+      (!busyState &&
+        (peer || actor === 'agent' || queueIfBusy === true || internal || isAutomation)));
+  if (shouldConfirmLiveState) {
+    try {
+      const probed = await service.read(targetSessionId, {
+        recentTurns: 1,
+        toolBodies: 'on-demand',
+      });
+      busyState = probed.session.activity.state;
+      if (probed.access.mode === 'read-only' && probed.access.reasonCode === 'session_in_use') {
+        return true;
+      }
+    } catch {
+      // Fall through to standard authorization/dispatch path to surface real error;
+      // never trap a local send on a stale cached busyState when live state cannot be read.
+      busyState = undefined;
+    }
+  }
+  return isBusyActivityState(busyState);
 }

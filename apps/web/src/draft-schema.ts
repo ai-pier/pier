@@ -87,6 +87,7 @@ export interface Draft {
   forkRequestId?: string;
   requestSettings?: ReplySettings | null;
   requestDelivery?: TurnDelivery;
+  requestSendNowIfBusy?: boolean;
   settings?: ReplySettings;
   failedSend?: FailedSendRecord;
   draftVersion?: string;
@@ -210,6 +211,7 @@ export function parseDraftRecord(raw: string): Draft | undefined {
           ? parsed.forkRequestId
           : undefined,
       requestDelivery,
+      requestSendNowIfBusy: parsed.requestSendNowIfBusy === true ? true : undefined,
       requestSettings:
         parsed.requestSettings === null ? null : draftSettings(parsed.requestSettings),
       settings: draftSettings(parsed.settings),

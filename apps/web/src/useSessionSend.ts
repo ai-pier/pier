@@ -31,6 +31,7 @@ import {
 export interface Outgoing {
   storageNamespace?: string;
   delivery?: TurnDelivery;
+  sendNowIfBusy?: boolean;
   images?: DraftImage[];
   mentions?: SessionMention[];
   requestId: string;
@@ -159,6 +160,12 @@ export function useSubmissionPreviews(detail: Detail) {
     if (status !== 'success' && status !== 'pending') continue;
     if (result?.cancelled) continue;
     const prev = sends.get(outgoing.requestId);
+    const receiptQueued =
+      result !== undefined
+        ? result.receipt.queued === false
+          ? false
+          : Boolean(result.receipt.queued || result.receipt.queuedId)
+        : Boolean(prev?.queuedReceipt);
     sends.set(outgoing.requestId, {
       mutation,
       outgoing,
@@ -167,10 +174,8 @@ export function useSubmissionPreviews(detail: Detail) {
       images: result?.images,
       clientId: result?.receipt.clientMessageId ?? prev?.clientId,
       stored: Boolean(prev?.stored),
-      queuedReceipt: Boolean(
-        result?.receipt.queued || result?.receipt.queuedId || prev?.queuedReceipt,
-      ),
-      queuedId: result?.receipt.queuedId ?? prev?.queuedId,
+      queuedReceipt: receiptQueued,
+      queuedId: receiptQueued ? (result?.receipt.queuedId ?? prev?.queuedId) : undefined,
     });
   }
   const photos = [...sends.values()].flatMap((s) => s.outgoing.images ?? []);
@@ -442,6 +447,7 @@ export function useSessionSend(
       mentions,
       settings,
       delivery,
+      sendNowIfBusy,
     }: Outgoing): Promise<AcceptedSend> => {
       const { entry, cleanup } = registerInflightSend(id, requestId);
       try {
@@ -454,6 +460,7 @@ export function useSessionSend(
         const receipt = await client.send(id, text, requestId, {
           signal: entry.controller.signal,
           delivery,
+          ...(sendNowIfBusy && { sendNowIfBusy: true }),
           images: inputImages,
           mentions,
           settings,

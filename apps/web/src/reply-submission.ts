@@ -34,6 +34,8 @@ export interface ReplySubmissionFacts {
   activityState?: string;
   /** User delivery preference; true means queue when a queue target exists. */
   preferQueue?: boolean;
+  /** User explicitly armed interrupt-and-send for this single message. */
+  sendNowIfBusy?: boolean;
 }
 
 /** Compact a settings object, dropping empty fields so inheritance stays intact. */
@@ -51,7 +53,8 @@ export function compactReplySettings(settings?: ReplySettings | null): ReplySett
 
 /** Resolve the explicit steer/queue target for the current turn. */
 export function resolveCurrentDelivery(facts: ReplySubmissionFacts): TurnDelivery | undefined {
-  const { steerableTurnId, queueableTurnId, canDaemonQueue, preferQueue } = facts;
+  const { steerableTurnId, queueableTurnId, canDaemonQueue, preferQueue, sendNowIfBusy } = facts;
+  if (sendNowIfBusy) return undefined;
   if (preferQueue) {
     if (queueableTurnId) return { mode: 'queue', turnId: queueableTurnId };
     if (canDaemonQueue) return { mode: 'queue' };
@@ -69,10 +72,12 @@ export function resolveCurrentDelivery(facts: ReplySubmissionFacts): TurnDeliver
  * activity without a resolvable steer id is still an active-turn input because
  * adapters classify the implicit send as a steer themselves.
  *
- * Daemon-level queue entries (`mode: 'queue'` with no native `turnId`) dispatch
- * as a fresh next turn once idle, so staged next-turn settings may travel with them.
+ * Daemon-level queue entries (`mode: 'queue'` with no native `turnId`) and
+ * interrupt-and-send dispatches start a fresh next turn, so staged next-turn
+ * settings may travel with them when the route is configurable.
  */
 export function isActiveTurnInput(facts: ReplySubmissionFacts): boolean {
+  if (facts.sendNowIfBusy) return false;
   const delivery = resolveCurrentDelivery(facts);
   if (delivery) return !(delivery.mode === 'queue' && !delivery.turnId);
   return facts.activityState === 'running';
@@ -87,6 +92,7 @@ export interface ResolveReplySubmissionInput extends ReplySubmissionFacts {
   requestId?: string;
   requestSettings?: ReplySettings | null;
   requestDelivery?: TurnDelivery;
+  requestSendNowIfBusy?: boolean;
   /** Last definitive error code for the outstanding envelope. */
   errorCode?: string;
   /** Fresh operation id for a new/conflict-recovered attempt. */
@@ -96,6 +102,7 @@ export interface ResolveReplySubmissionInput extends ReplySubmissionFacts {
 export interface ResolvedReplySubmission {
   requestId: string;
   delivery?: TurnDelivery;
+  sendNowIfBusy?: boolean;
   settings?: ReplySettings;
   /** Settings intentionally withheld from this send and retained for the next turn. */
   heldSettings?: ReplySettings;
@@ -173,6 +180,7 @@ export function resolveReplySubmission(
     return {
       requestId: input.requestId,
       delivery: input.requestDelivery,
+      ...(input.requestSendNowIfBusy && { sendNowIfBusy: true }),
       settings: compactReplySettings(input.requestSettings),
       replay: true,
       settingsConflictRecovery: false,
@@ -182,14 +190,17 @@ export function resolveReplySubmission(
   const facts: ReplySubmissionFacts = {
     steerableTurnId: input.steerableTurnId,
     queueableTurnId: input.queueableTurnId,
+    canDaemonQueue: input.canDaemonQueue,
     activityState: input.activityState,
     preferQueue: input.preferQueue,
+    sendNowIfBusy: input.sendNowIfBusy,
   };
   const delivery = resolveCurrentDelivery(facts);
   const { settings, heldSettings } = nextTurnSettings(facts, input.canConfigureReply, staged);
   return {
     requestId: input.newRequestId,
     ...(delivery && { delivery }),
+    ...(input.sendNowIfBusy && !delivery && { sendNowIfBusy: true }),
     ...(settings && { settings }),
     ...(heldSettings && { heldSettings }),
     replay: false,

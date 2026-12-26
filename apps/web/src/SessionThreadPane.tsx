@@ -40,6 +40,7 @@ export type { DemoSource, SessionThreadPaneProps, WorkspaceLifecycle };
 export function SessionThreadPane({
   api,
   sendMode,
+  onChangeSendMode,
   editorMarkdown,
   deferRichEditor = false,
   theme,
@@ -334,6 +335,7 @@ export function SessionThreadPane({
               <Composer
                 id={selected}
                 sendMode={sendMode}
+                onChangeSendMode={onChangeSendMode}
                 editorMarkdown={editorMarkdown}
                 deferRichEditor={deferRichEditor}
                 detail={transcript}

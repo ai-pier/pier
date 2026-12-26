@@ -558,6 +558,7 @@ export class PierClient extends WorkspaceClient {
       images?: readonly ReplyImage[];
       delivery?: TurnDelivery;
       queueIfBusy?: boolean;
+      sendNowIfBusy?: boolean;
       settings?: ReplySettings;
       mentions?: readonly SessionMention[];
       actor?: 'agent';
@@ -581,6 +582,7 @@ export class PierClient extends WorkspaceClient {
         ...(options.mentions?.length && { mentions: options.mentions }),
         ...(options.delivery && { delivery: options.delivery }),
         ...(options.queueIfBusy !== undefined && { queueIfBusy: options.queueIfBusy }),
+        ...(options.sendNowIfBusy !== undefined && { sendNowIfBusy: options.sendNowIfBusy }),
       }),
     }).catch((err: unknown) =>
       this.wrapWriteError(err, requestId, '未收到投递回执，等待确认送达状态。', options.signal),

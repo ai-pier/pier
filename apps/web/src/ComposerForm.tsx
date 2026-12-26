@@ -8,7 +8,7 @@ import { ForkArmedBanner } from './ComposerAuxBanners.tsx';
 import { Icon } from './Icon.tsx';
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
-import { ComposerDeliveryIndicator } from './SessionQueueBar.tsx';
+import { ComposerDeliveryControl } from './SessionQueueBar.tsx';
 import { deriveComposerPlaceholder, deriveComposerSendButtonMeta } from './composer-send-state.ts';
 import type { ComposerProps } from './composer-types.ts';
 import type { useReplyComposer } from './useReplyComposer.ts';
@@ -59,6 +59,9 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     removePhoto,
     canSteer,
     canQueue,
+    canInterruptSend,
+    effectiveDeliveryMode,
+    selectDeliveryMode,
     forkContinueOnError,
     forkMode,
     updateText,
@@ -120,7 +123,8 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
 
   const sendButtonMeta = deriveComposerSendButtonMeta({
     pendingFork: forkMode,
-    queue: queue && !canSteer,
+    effectiveDeliveryMode,
+    queue,
     isEn,
   });
 
@@ -193,6 +197,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
           busy,
           occupied: occupiedBlocked,
           forkContinueOnError,
+          effectiveDeliveryMode,
           queue,
           canSteer,
           running: detail.session.activity.state === 'running',
@@ -308,7 +313,15 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
             {connectionStatusText}
           </span>
           {!forkMode && (
-            <ComposerDeliveryIndicator canSteer={canSteer} canQueue={canQueue} isEn={isEn} />
+            <ComposerDeliveryControl
+              canSteer={canSteer}
+              canInterruptSend={canInterruptSend}
+              canQueue={canQueue}
+              effectiveDeliveryMode={effectiveDeliveryMode}
+              onSelectMode={selectDeliveryMode}
+              disabled={busy || locked}
+              isEn={isEn}
+            />
           )}
           {voice.button ?? (
             <button
@@ -316,7 +329,13 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
               data-testid="send"
               aria-label={sendButtonMeta.label}
               title={sendButtonMeta.title}
-              className={forkMode ? 'send-icon is-fork' : 'send-icon'}
+              className={
+                forkMode
+                  ? 'send-icon is-fork'
+                  : effectiveDeliveryMode === 'interrupt'
+                    ? 'send-icon is-interrupt'
+                    : 'send-icon'
+              }
               disabled={sendDisabled}
             >
               <Icon name={forkMode ? 'gitBranch' : 'up'} size={15} />
