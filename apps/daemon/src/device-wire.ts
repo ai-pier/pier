@@ -74,6 +74,7 @@ export const deviceCapabilitiesSchema = z
   .object({
     chunkedRpc: z.boolean().optional(),
     sendPermissionPolicy: z.boolean().optional(),
+    sendDeliveryIdentity: z.boolean().optional(),
     modelCatalogRefresh: z.boolean().optional(),
     pluginCall: z.boolean().optional(),
     deviceStream: z.boolean().optional(),

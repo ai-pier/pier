@@ -476,7 +476,7 @@ export function registerMessageRoutes(
                 ...(remoteSettings && { settings: remoteSettings }),
               },
               effectiveSettings?.permissionMode,
-              { identityDelivery: delivery ?? null },
+              sendNowIfBusy === true && !delivery ? { identityDelivery: null } : undefined,
             );
             appliedPermission = result.appliedPermission;
             return result.receipt;

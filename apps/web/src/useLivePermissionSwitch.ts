@@ -4,6 +4,7 @@ import type { Activity } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { loadDraft, problem } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
+import { EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { usePierKeys } from './pier-cache.ts';
 
 /**
@@ -17,8 +18,7 @@ export function clearDraftPermissionMode(sessionId: string) {
   writeComposerDraft(sessionId, {
     ...current,
     settings: Object.keys(other).length ? other : undefined,
-    requestId: undefined,
-    requestSettings: undefined,
+    ...EMPTY_REQUEST_ENVELOPE,
   });
 }
 

@@ -526,3 +526,38 @@ test('federated model requests cache on the owning node and authorize every repl
   p.state.visible = false;
   await assert.rejects(p.center.client.replyModels(p.id), { code: 'session_not_found' });
 });
+
+test('remote sendNowIfBusy synthesized steer replays idempotently after turn ends while preserving remote auth and lock checks', async (t) => {
+  const p = await pair(t);
+  p.state.running = true;
+  const id = randomUUID();
+
+  // Attempt 1: running remote session with sendNowIfBusy: true synthesizes steer delivery
+  const first = await p.center.client.send(p.id, 'remote snib steer', id, { sendNowIfBusy: true });
+  assert.deepEqual(first, { nativeId, turnId: activeTurn });
+  assert.equal(p.calls.length, 1);
+  assert.deepEqual(p.calls[0].delivery, { mode: 'steer', turnId: activeTurn });
+
+  // Attempt 2: turn finishes (session becomes idle) -> replay same requestId converges idempotently without 409!
+  p.state.running = false;
+  const replayed = await p.center.client.send(p.id, 'remote snib steer', id, {
+    sendNowIfBusy: true,
+  });
+  assert.deepEqual(replayed, first);
+  assert.equal(p.calls.length, 1);
+
+  // Remote visibility / authorization check is NEVER bypassed on replay
+  p.state.visible = false;
+  await assert.rejects(
+    p.center.client.send(p.id, 'remote snib steer', id, { sendNowIfBusy: true }),
+    { code: 'session_not_found', status: 404 },
+  );
+  p.state.visible = true;
+
+  // Tampered text under the same requestId still rejects with 409 request_conflict
+  await assert.rejects(
+    p.center.client.send(p.id, 'tampered snib text', id, { sendNowIfBusy: true }),
+    conflict,
+  );
+  assert.equal(p.calls.length, 1);
+});

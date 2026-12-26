@@ -426,7 +426,7 @@ export function createSessionState({
             ...(images?.length && { images: [...images] }),
           },
           activeEffectiveSettings?.permissionMode,
-          { identityDelivery: null },
+          options?.sendNowIfBusy ? { identityDelivery: null } : undefined,
         );
         options?.sessionQueue?.notifySessionIdleHint(sessionId);
         return result.receipt;

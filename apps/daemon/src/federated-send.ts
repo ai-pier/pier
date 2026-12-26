@@ -59,7 +59,7 @@ export function resolveRecalledRemoteOperation(op: Operation, hasPolicy: boolean
   );
 }
 
-/** Execute a remote write RPC with client-owned identity digest and idempotent replay recall. */
+/** Execute a remote write RPC with client-owned identity digest; never bypasses remote auth/lock checks. */
 export async function executeRemoteOperationDispatch(input: {
   hub: DeviceHub;
   ref: { device: string; session: string };
@@ -78,25 +78,46 @@ export async function executeRemoteOperationDispatch(input: {
     Boolean(sendPolicy && !sendPolicy.inheritedPermissionMode),
     options,
   );
-  const existingRoute =
-    kind === 'message' && options && 'identityDelivery' in options
-      ? await hub.store.operationRoute(requestId)
-      : undefined;
-  if (existingRoute) {
-    await hub.store.registerOperation(requestId, ref.device, ref.session, kind, identity);
-    try {
+  const synthesizedNoClientDelivery = kind === 'message' && options?.identityDelivery === null;
+  const supportsDeliveryIdentity =
+    synthesizedNoClientDelivery &&
+    hub.deviceCapabilities?.(ref.device)?.sendDeliveryIdentity === true;
+  const hadPriorRoute =
+    synthesizedNoClientDelivery && !supportsDeliveryIdentity
+      ? Boolean(await hub.store.operationRoute(requestId))
+      : false;
+  const params = {
+    id: ref.session,
+    requestId,
+    ...payload,
+    ...(sendPolicy && { sendPolicy }),
+    ...(supportsDeliveryIdentity && { identityDelivery: null }),
+  };
+  let registeredOnHub = false;
+  try {
+    return await hub.call(ref.device, method, params, async () => {
+      await hub.store.registerOperation(requestId, ref.device, ref.session, kind, identity);
+      registeredOnHub = true;
+    });
+  } catch (error) {
+    // Legacy nodes without `sendDeliveryIdentity` compute their journal digest using the
+    // synthesized steer delivery. Only after Hub identity matched AND the remote node
+    // passed auth/permission-lock/prepareSend (failing solely at journal digest recall)
+    // may we recall the retained operation outcome.
+    if (
+      hadPriorRoute &&
+      registeredOnHub &&
+      !supportsDeliveryIdentity &&
+      error instanceof PierError &&
+      error.code === 'request_conflict'
+    ) {
       const recalled = await recallRemoteOperation(requestId);
       if (recalled) {
         return resolveRecalledRemoteOperation(recalled, Boolean(sendPolicy));
       }
-    } catch (error) {
-      if (!(error instanceof PierError) || error.code !== 'operation_not_found') throw error;
     }
+    throw error;
   }
-  const params = { id: ref.session, requestId, ...payload, ...(sendPolicy && { sendPolicy }) };
-  return hub.call(ref.device, method, params, () =>
-    hub.store.registerOperation(requestId, ref.device, ref.session, kind, identity),
-  );
 }
 
 const receipt = z.strictObject({

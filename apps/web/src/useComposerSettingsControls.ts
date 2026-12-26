@@ -2,6 +2,7 @@ import { useCallback } from 'react';
 import type { Detail, ReplySettings } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { writeComposerDraft } from './composer-draft.ts';
+import { EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { loadDraft } from './environment.ts';
 import { buildModelSettings, SETTINGS_CONFLICT_CODE } from './reply-submission.ts';
 import type { ComposerForkPlan } from './useComposerFork.ts';
@@ -58,9 +59,8 @@ export function useComposerSettingsControls({
       writeComposerDraft(id, {
         ...current,
         settings: nextSettings,
-        requestId: undefined,
         forkRequestId: undefined,
-        requestSettings: undefined,
+        ...EMPTY_REQUEST_ENVELOPE,
         ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
       });
     },
@@ -86,9 +86,8 @@ export function useComposerSettingsControls({
       writeComposerDraft(id, {
         ...current,
         settings: Object.keys(settings).length ? settings : undefined,
-        requestId: undefined,
         forkRequestId: undefined,
-        requestSettings: undefined,
+        ...EMPTY_REQUEST_ENVELOPE,
         ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
       });
     },

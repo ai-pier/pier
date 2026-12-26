@@ -27,6 +27,7 @@ export interface PierDeviceCapabilities {
   creationControls?: boolean;
   modelCatalogRefresh?: boolean;
   artifacts?: boolean;
+  sendDeliveryIdentity?: boolean;
 }
 export interface PierPluginDeviceInfo {
   id: string;

@@ -42,6 +42,7 @@ export function deviceNodeIdentity(
     capabilities: {
       chunkedRpc: true,
       sendPermissionPolicy: true,
+      sendDeliveryIdentity: true,
       sessionUpsert: true,
       runtimeBoundCwdsRpc: true,
       pluginCall: allowPlugins,

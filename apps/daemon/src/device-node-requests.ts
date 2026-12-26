@@ -392,6 +392,7 @@ export function registerDeviceSessionHandlers(
       images: imagesSchema,
       settings: settingsSchema.optional(),
       sendPolicy: sendPolicySchema.optional(),
+      identityDelivery: z.null().optional(),
     }),
     async (p) => {
       await assertSendSession(p.id);
@@ -475,6 +476,7 @@ export function registerDeviceSessionHandlers(
           identitySettings: p.settings ?? null,
           ...(effectivePermission && !p.delivery && { permissionRevision: preference.revision }),
           delivery: p.delivery,
+          ...(p.identityDelivery === null && { identityDelivery: null }),
         },
       );
       if (!p.sendPolicy) return receipt;

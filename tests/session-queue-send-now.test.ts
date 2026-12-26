@@ -1037,10 +1037,13 @@ test('R1 regressions: P0-1 race convergence + non-409 cancel cleanup, P0-2 remot
       err instanceof PierError && err.status === 502 && err.code === 'delivery_unknown',
   );
 
-  // --- P0-2 remote: synthesized steer delivery does not pollute Hub digest and replays idempotently ---
+  // --- P0-2 / P0-R2-1 remote: never bypasses hub.call; upgraded nodes carry identityDelivery: null, legacy nodes recall only after post-auth request_conflict ---
   const registeredDigests = new Map<string, string>();
-  let remoteRpcCalls = 0;
+  const sentWireParams: Array<Record<string, unknown>> = [];
+  let supportsDeliveryIdentity = true;
+  let nextRemoteError: PierError | undefined;
   const fakeHub = {
+    deviceCapabilities: () => (supportsDeliveryIdentity ? { sendDeliveryIdentity: true } : {}),
     store: {
       operationRoute: async (reqId: string) =>
         registeredDigests.has(reqId)
@@ -1069,11 +1072,16 @@ test('R1 regressions: P0-1 race convergence + non-409 cancel cleanup, P0-2 remot
     call: async (
       _device: string,
       _method: string,
-      _params: object,
+      params: Record<string, unknown>,
       register?: () => Promise<void>,
     ) => {
       await register?.();
-      remoteRpcCalls += 1;
+      sentWireParams.push(params);
+      if (nextRemoteError) {
+        const err = nextRemoteError;
+        nextRemoteError = undefined;
+        throw err;
+      }
       return { nativeId: 's1', turnId: 'remote-turn-1', clientMessageId: 'remote-req-1' };
     },
   } as unknown as Parameters<typeof executeRemoteOperationDispatch>[0]['hub'];
@@ -1088,7 +1096,7 @@ test('R1 regressions: P0-1 race convergence + non-409 cancel cleanup, P0-2 remot
     { text: 'hello' },
   );
 
-  // Attempt 1: running remote session with synthesized steer delivery
+  // Upgraded node: always calls hub.call with identityDelivery: null on wire (never bypasses remote auth/lock!)
   const remoteFirst = await executeRemoteOperationDispatch({
     hub: fakeHub,
     ref: { device: 'dev-1', session: 'claude.src.s1' },
@@ -1096,45 +1104,80 @@ test('R1 regressions: P0-1 race convergence + non-409 cancel cleanup, P0-2 remot
     requestId: 'remote-req-1',
     payload: { text: '远程直连steer测试', delivery: { mode: 'steer', turnId: 't-remote-1' } },
     options: { identityDelivery: null },
-    recallRemoteOperation: async () => ({
-      requestId: 'remote-req-1',
-      sessionId: 'device.dev-1.claude.src.s1',
-      cwd: '/tmp/race',
-      recordedAt: '2026-12-26T10:00:00.000Z',
-      kind: 'message',
-      state: 'completed',
-      receipt: { nativeId: 's1', turnId: 'remote-turn-1', clientMessageId: 'remote-req-1' },
-    }),
+    recallRemoteOperation: async () => undefined,
   });
-  assert.equal(remoteRpcCalls, 1);
+  assert.equal(sentWireParams.length, 1);
+  assert.equal(sentWireParams[0]!.identityDelivery, null);
   assert.equal((remoteFirst as { turnId?: string }).turnId, 'remote-turn-1');
 
-  // Attempt 2: replay same requestId once idle (no delivery, inherited permission policy) -> zero 409, zero second RPC!
-  const remoteReplay = await executeRemoteOperationDispatch({
+  // Upgraded node replay still invokes hub.call so remote auth/lock run authoritatively!
+  nextRemoteError = new PierError('permission_locked', 'locked', 403);
+  await assert.rejects(
+    executeRemoteOperationDispatch({
+      hub: fakeHub,
+      ref: { device: 'dev-1', session: 'claude.src.s1' },
+      kind: 'message',
+      requestId: 'remote-req-1',
+      payload: { text: '远程直连steer测试' },
+      options: { identityDelivery: null },
+      recallRemoteOperation: async () => undefined,
+    }),
+    (err: unknown) =>
+      err instanceof PierError && err.status === 403 && err.code === 'permission_locked',
+  );
+  assert.equal(sentWireParams.length, 2);
+  assert.equal(sentWireParams[1]!.identityDelivery, null);
+
+  // Legacy node (no sendDeliveryIdentity): omits identityDelivery on wire, NEVER swallows 403/404,
+  // and recalls retained receipt ONLY on post-auth 409 request_conflict!
+  supportsDeliveryIdentity = false;
+  await executeRemoteOperationDispatch({
     hub: fakeHub,
     ref: { device: 'dev-1', session: 'claude.src.s1' },
     kind: 'message',
-    requestId: 'remote-req-1',
-    payload: { text: '远程直连steer测试' },
+    requestId: 'remote-legacy-1',
+    payload: { text: '旧节点steer测试', delivery: { mode: 'steer', turnId: 't-legacy-1' } },
+    options: { identityDelivery: null },
+    recallRemoteOperation: async () => undefined,
+  });
+  assert.equal('identityDelivery' in sentWireParams.at(-1)!, false);
+
+  nextRemoteError = new PierError('session_not_found', 'not found', 404);
+  await assert.rejects(
+    executeRemoteOperationDispatch({
+      hub: fakeHub,
+      ref: { device: 'dev-1', session: 'claude.src.s1' },
+      kind: 'message',
+      requestId: 'remote-legacy-1',
+      payload: { text: '旧节点steer测试' },
+      options: { identityDelivery: null },
+      recallRemoteOperation: async () => undefined,
+    }),
+    (err: unknown) =>
+      err instanceof PierError && err.status === 404 && err.code === 'session_not_found',
+  );
+
+  nextRemoteError = new PierError('request_conflict', 'legacy digest drift', 409);
+  const legacyReplay = await executeRemoteOperationDispatch({
+    hub: fakeHub,
+    ref: { device: 'dev-1', session: 'claude.src.s1' },
+    kind: 'message',
+    requestId: 'remote-legacy-1',
+    payload: { text: '旧节点steer测试' },
     sendPolicy: { inheritedPermissionMode: 'default' },
     options: { identityDelivery: null },
     recallRemoteOperation: async () => ({
-      requestId: 'remote-req-1',
+      requestId: 'remote-legacy-1',
       sessionId: 'device.dev-1.claude.src.s1',
       cwd: '/tmp/race',
       recordedAt: '2026-12-26T10:00:00.000Z',
       kind: 'message',
       state: 'completed',
-      receipt: { nativeId: 's1', turnId: 'remote-turn-1', clientMessageId: 'remote-req-1' },
+      receipt: { nativeId: 's1', turnId: 'remote-legacy-turn', clientMessageId: 'remote-legacy-1' },
     }),
   });
-  assert.equal(
-    remoteRpcCalls,
-    1,
-    'remote replay must recall recorded operation without re-calling device',
-  );
-  assert.deepEqual(remoteReplay, {
-    receipt: { nativeId: 's1', turnId: 'remote-turn-1', clientMessageId: 'remote-req-1' },
+  assert.deepEqual(legacyReplay, {
+    receipt: { nativeId: 's1', turnId: 'remote-legacy-turn', clientMessageId: 'remote-legacy-1' },
     dispatched: false,
   });
 
