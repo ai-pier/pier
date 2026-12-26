@@ -164,11 +164,14 @@ export function drawBuilding(
         topologyBadge: building.leadWorker!.topologyBadge,
       })
     : undefined;
-  const visibleWorkers = leadsOnly
-    ? building.workers.filter((w) => w.role === 'lead')
-    : building.workers;
-  const subWorkers = visibleWorkers.filter((w) => w.role !== 'lead');
-  const leadWorkers = visibleWorkers.filter((w) => w.role === 'lead');
+  // In Lead-First mode, showcase the Lead hero prominently and only keep up to 2
+  // actively working / approval-blocked helpers behind them (hide idle secondary noise).
+  const leadWorkers = building.workers.filter((w) => w.role === 'lead');
+  const subWorkers = leadsOnly
+    ? building.workers
+        .filter((w) => w.role !== 'lead' && (w.state === 'working' || w.state === 'approval'))
+        .slice(0, 2)
+    : building.workers.filter((w) => w.role !== 'lead');
 
   const spread = spriteW * 0.28;
   const subOffsets: ReadonlyArray<readonly [number, number]> = [

@@ -451,11 +451,12 @@ export function drawRaftModule(
         topologyBadge: building.leadWorker!.topologyBadge,
       })
     : undefined;
-  const visibleWorkers = leadsOnly
-    ? building.workers.filter((w) => w.role === 'lead')
-    : building.workers;
-  const subWorkers = visibleWorkers.filter((w) => w.role !== 'lead');
-  const leadWorkers = visibleWorkers.filter((w) => w.role === 'lead');
+  const leadWorkers = building.workers.filter((w) => w.role === 'lead');
+  const subWorkers = leadsOnly
+    ? building.workers
+        .filter((w) => w.role !== 'lead' && (w.state === 'working' || w.state === 'approval'))
+        .slice(0, 2)
+    : building.workers.filter((w) => w.role !== 'lead');
 
   const spread = deckW * 0.28;
   const subSlots: ReadonlyArray<readonly [number, number]> = [

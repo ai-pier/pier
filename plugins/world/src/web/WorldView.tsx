@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PierSidePaneClient, PierWebSdkClient } from '@ai-pier/core/plugin';
 import { usePierQuotaOverview } from '@ai-pier/react';
 import { WorldClient } from '../client.ts';
+import { filterSnapshotByScope } from '../inspector-helpers.ts';
 import {
   formatFeedEventLabel,
   type WorldBuilding,
@@ -69,8 +70,7 @@ export function WorldView({
   const [skinOverride, setSkinOverride] = useState<WorldSkin | null>(null);
   const [powerSaveOverride, setPowerSaveOverride] = useState<boolean | null>(null);
   const [soundOverride, setSoundOverride] = useState<boolean | null>(null);
-  const [scope, setScope] = useState<WorldScope>('active');
-  const [leadsOnly, setLeadsOnly] = useState(false);
+  const [scopeOverride, setScopeOverride] = useState<WorldScope | null>(null);
   const [editMode, setEditMode] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
@@ -99,31 +99,15 @@ export function WorldView({
   const powerSave: boolean = powerSaveOverride ?? snapshot?.profile.powerSave ?? false;
   const soundEnabled: boolean = soundOverride ?? snapshot?.profile.soundEnabled ?? false;
   const showFloatingText: boolean = snapshot?.profile.showFloatingText ?? true;
+  const hasLeadRoles: boolean =
+    Boolean(snapshot?.capabilities?.hasLeadRoles) || (snapshot?.totals.leadCount ?? 0) > 0;
+  const effectiveScope: WorldScope = scopeOverride ?? (hasLeadRoles ? 'leads' : 'active');
+  const leadsOnly = effectiveScope === 'leads';
 
-  const displaySnapshot = useMemo<WorldSnapshot | null>(() => {
-    if (!snapshot) return null;
-    if (leadsOnly) {
-      const withLeads = snapshot.buildings.filter(
-        (b) => b.kind !== 'overflow' && b.workers.some((w) => w.role === 'lead'),
-      );
-      return {
-        ...snapshot,
-        buildings: withLeads.length > 0 ? withLeads : snapshot.buildings.slice(0, 6),
-      };
-    }
-    if (scope === 'all') return snapshot;
-    const lively = snapshot.buildings.filter(
-      (b) =>
-        b.kind !== 'overflow' &&
-        (b.activeCount > 0 ||
-          b.attentionCount > 0 ||
-          b.queuedCount > 0 ||
-          b.cooldownCount > 0 ||
-          b.workers.some((w) => w.role === 'lead' && w.unread)),
-    );
-    const chosen = lively.length > 0 ? lively : snapshot.buildings.slice(0, 6);
-    return { ...snapshot, buildings: chosen };
-  }, [snapshot, scope, leadsOnly]);
+  const displaySnapshot = useMemo<WorldSnapshot | null>(
+    () => filterSnapshotByScope(snapshot, effectiveScope),
+    [snapshot, effectiveScope],
+  );
 
   const copy = useMemo(() => getSkinCopy(activeSkin, isEn), [activeSkin, isEn]);
 
@@ -345,12 +329,29 @@ export function WorldView({
     }
   };
 
-  const handleOpenReadyDrawer = (tab: 'ready' | 'attention') => {
+  const handleOpenReadyDrawer = (tab: 'ready' | 'attention' | 'leads') => {
     setQuotaOpen(false);
     setMenuOpen(false);
     setSelectedBuildingId(null);
     setActiveSession(null);
     setReadyDrawerTab((prev) => (prev === tab ? null : tab));
+  };
+
+  const handleToggleScope = () => {
+    if (hasLeadRoles) {
+      setScopeOverride(effectiveScope === 'leads' ? 'all' : 'leads');
+    } else {
+      setScopeOverride(effectiveScope === 'active' ? 'all' : 'active');
+    }
+  };
+
+  const handleLocateBuilding = (building: WorldBuilding) => {
+    if (effectiveScope === 'leads' && !building.workers.some((w) => w.role === 'lead')) {
+      setScopeOverride('all');
+    }
+    setReadyDrawerTab(null);
+    setSelectedBuildingId(building.id);
+    controllerRef.current?.focusBuilding(building.id);
   };
 
   const selectedBuilding = useMemo(
@@ -398,7 +399,8 @@ export function WorldView({
         quotaModel={quotaModel}
         activeSkin={activeSkin}
         isEn={isEn}
-        scope={scope}
+        scope={effectiveScope}
+        hasLeadRoles={hasLeadRoles}
         visibleBuildingCount={displaySnapshot?.buildings.length ?? 0}
         totalBuildingCount={snapshot?.buildings.length ?? 0}
         readyDrawerTab={readyDrawerTab}
@@ -416,7 +418,7 @@ export function WorldView({
           setSelectedBuildingId(null);
           setActiveSession(null);
         }}
-        onToggleScope={() => setScope((prev) => (prev === 'active' ? 'all' : 'active'))}
+        onToggleScope={handleToggleScope}
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
         onOpenCodex={() => {
           setMenuOpen(false);
@@ -519,8 +521,9 @@ export function WorldView({
             isEn={isEn}
             leadsOnly={leadsOnly}
             onChangeTab={setReadyDrawerTab}
-            onToggleLeadsOnly={() => setLeadsOnly((prev) => !prev)}
+            onToggleLeadsOnly={handleToggleScope}
             onSelectSession={handleInspectWorker}
+            onLocateBuilding={handleLocateBuilding}
             onMarkAllRead={handleMarkSessionsRead}
             onClose={() => setReadyDrawerTab(null)}
           />

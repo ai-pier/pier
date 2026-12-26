@@ -18,6 +18,7 @@ import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 type InspectorFilter = 'all' | 'attention' | 'leads' | 'working' | 'unread';
 
 const DEFAULT_IDLE_VISIBLE = 4;
+const LEAD_BUILDING_IDLE_VISIBLE = 2;
 
 interface WorldInspectorDrawerProps {
   api: WorldClient;
@@ -282,6 +283,13 @@ export function WorldInspectorDrawer({
     return { attention, leads, active, idle };
   }, [filteredWorkers, filter, normalizedQuery]);
 
+  const idleVisibleLimit =
+    grouped && grouped.leads.length > 0 ? LEAD_BUILDING_IDLE_VISIBLE : DEFAULT_IDLE_VISIBLE;
+  const primaryLead = useMemo(
+    () => allWorkers.find((w) => w.role === 'lead') ?? null,
+    [allWorkers],
+  );
+
   const renderList = (items: readonly WorldWorker[]) => (
     <ul className="pw-worker-list">
       {items.map((worker) => (
@@ -325,6 +333,16 @@ export function WorldInspectorDrawer({
           </div>
         </div>
         <div className="pw-sp-actions">
+          {primaryLead ? (
+            <button
+              type="button"
+              className="pw-primary-btn"
+              data-testid="world-inspector-chat-lead"
+              onClick={() => onInspectWorker(primaryLead)}
+            >
+              ★ {isEn ? 'Chat Lead' : '对话主控'}
+            </button>
+          ) : null}
           {unreadIds.length > 0 ? (
             <button
               type="button"
@@ -456,6 +474,17 @@ export function WorldInspectorDrawer({
           </div>
         ) : grouped ? (
           <div className="pw-inspector-sections">
+            {grouped.leads.length > 0 ? (
+              <section className="pw-inspector-section">
+                <h4 className="pw-inspector-sec-head" data-tone="lead">
+                  ★{' '}
+                  {isEn
+                    ? `Coordinators (${grouped.leads.length})`
+                    : `主控 (${grouped.leads.length})`}
+                </h4>
+                {renderList(grouped.leads)}
+              </section>
+            ) : null}
             {grouped.attention.length > 0 ? (
               <section className="pw-inspector-section">
                 <h4 className="pw-inspector-sec-head" data-tone="attention">
@@ -466,22 +495,12 @@ export function WorldInspectorDrawer({
                 {renderList(grouped.attention)}
               </section>
             ) : null}
-            {grouped.leads.length > 0 ? (
-              <section className="pw-inspector-section">
-                <h4 className="pw-inspector-sec-head">
-                  {isEn
-                    ? `Coordinators (${grouped.leads.length})`
-                    : `主控 (${grouped.leads.length})`}
-                </h4>
-                {renderList(grouped.leads)}
-              </section>
-            ) : null}
             {grouped.active.length > 0 ? (
               <section className="pw-inspector-section">
                 <h4 className="pw-inspector-sec-head">
                   {isEn
-                    ? `Active Now (${grouped.active.length})`
-                    : `执行中 (${grouped.active.length})`}
+                    ? `Active Helpers (${grouped.active.length})`
+                    : `活跃子会话 (${grouped.active.length})`}
                 </h4>
                 {renderList(grouped.active)}
               </section>
@@ -490,13 +509,11 @@ export function WorldInspectorDrawer({
               <section className="pw-inspector-section">
                 <h4 className="pw-inspector-sec-head">
                   {isEn
-                    ? `Recent Idle (${grouped.idle.length})`
-                    : `近期空闲 (${grouped.idle.length})`}
+                    ? `Secondary / Idle (${grouped.idle.length})`
+                    : `次要 / 近期空闲 (${grouped.idle.length})`}
                 </h4>
-                {renderList(
-                  showAllIdle ? grouped.idle : grouped.idle.slice(0, DEFAULT_IDLE_VISIBLE),
-                )}
-                {grouped.idle.length > DEFAULT_IDLE_VISIBLE ? (
+                {renderList(showAllIdle ? grouped.idle : grouped.idle.slice(0, idleVisibleLimit))}
+                {grouped.idle.length > idleVisibleLimit ? (
                   <button
                     type="button"
                     className="pw-inspector-expand-btn"
@@ -504,11 +521,11 @@ export function WorldInspectorDrawer({
                   >
                     {showAllIdle
                       ? isEn
-                        ? 'Collapse idle sessions'
-                        : '收起其余空闲会话'
+                        ? 'Collapse secondary sessions'
+                        : '收起其余次要会话'
                       : isEn
-                        ? `Show ${grouped.idle.length - DEFAULT_IDLE_VISIBLE} more idle sessions`
-                        : `展开其余 ${grouped.idle.length - DEFAULT_IDLE_VISIBLE} 个空闲会话`}
+                        ? `Show ${grouped.idle.length - idleVisibleLimit} more secondary sessions`
+                        : `展开其余 ${grouped.idle.length - idleVisibleLimit} 个次要会话`}
                   </button>
                 ) : null}
               </section>

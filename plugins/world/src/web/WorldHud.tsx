@@ -2,7 +2,7 @@ import type { WorldCapabilities } from '../capabilities.ts';
 import type { WorldLevelInfo, WorldSkin, WorldSnapshot } from '../model.ts';
 import { formatQuotaPercent, type WorldQuotaViewModel } from '../quota-view-model.ts';
 
-export type WorldScope = 'active' | 'all';
+export type WorldScope = 'leads' | 'active' | 'all';
 
 interface WorldHudProps {
   levelInfo?: WorldLevelInfo;
@@ -12,6 +12,7 @@ interface WorldHudProps {
   activeSkin: WorldSkin;
   isEn: boolean;
   scope: WorldScope;
+  hasLeadRoles: boolean;
   visibleBuildingCount: number;
   totalBuildingCount: number;
   readyDrawerTab: 'ready' | 'attention' | 'leads' | null;
@@ -21,7 +22,7 @@ interface WorldHudProps {
   powerSave: boolean;
   soundEnabled: boolean;
   onToggleSkin(skin: WorldSkin): void;
-  onOpenReadyDrawer(tab: 'ready' | 'attention'): void;
+  onOpenReadyDrawer(tab: 'ready' | 'attention' | 'leads'): void;
   onToggleQuota(): void;
   onToggleScope(): void;
   onToggleMenu(): void;
@@ -42,6 +43,7 @@ export function WorldHud({
   activeSkin,
   isEn,
   scope,
+  hasLeadRoles,
   visibleBuildingCount,
   totalBuildingCount,
   readyDrawerTab,
@@ -89,6 +91,8 @@ export function WorldHud({
     (capabilities && !capabilities.hasLeadRoles && capabilities.topologyStatus === 'no_provider'
       ? 1
       : 0) + (capabilities?.quotaStatus === 'no_provider' ? 1 : 0);
+  const leadCount = totals?.leadCount ?? 0;
+  const workingLeads = totals?.workingLeads ?? 0;
 
   return (
     <header className="pw-hud" data-testid="world-hud">
@@ -146,10 +150,31 @@ export function WorldHud({
 
       <div className="pw-hud-right">
         <div className="pw-stat-strip">
-          <span className="pw-stat-chip" title={isEn ? 'Active workers' : '运行中角色'}>
-            <span className="pw-dot pw-dot-active" />
-            <strong>{totals?.activeWorkers ?? 0}</strong>
-          </span>
+          {hasLeadRoles || leadCount > 0 ? (
+            <button
+              type="button"
+              className="pw-stat-chip pw-stat-leads"
+              data-testid="world-leads-toggle"
+              data-active={readyDrawerTab === 'leads' ? 'true' : undefined}
+              onClick={() => onOpenReadyDrawer('leads')}
+              title={
+                isEn
+                  ? `${leadCount} Lead coordinators (${workingLeads} working) — click to chat or locate`
+                  : `${leadCount} 个主控（${workingLeads} 个干活中）— 点击直达对话或地图定位`
+              }
+            >
+              {workingLeads > 0 ? <span className="pw-dot pw-dot-active" /> : null}
+              <span>★</span>
+              <strong>
+                {isEn ? 'Leads' : '主控'} {leadCount}
+              </strong>
+            </button>
+          ) : (
+            <span className="pw-stat-chip" title={isEn ? 'Active workers' : '运行中角色'}>
+              <span className="pw-dot pw-dot-active" />
+              <strong>{totals?.activeWorkers ?? 0}</strong>
+            </span>
+          )}
 
           <button
             type="button"
@@ -159,11 +184,9 @@ export function WorldHud({
                 : 'pw-stat-chip pw-stat-quota'
             }
             data-testid="world-unread-jump"
-            data-active={
-              readyDrawerTab === 'ready' || readyDrawerTab === 'leads' ? 'true' : undefined
-            }
+            data-active={readyDrawerTab === 'ready' ? 'true' : undefined}
             onClick={() => onOpenReadyDrawer('ready')}
-            title={isEn ? 'View all finished & ready sessions' : '查看所有好了的会话与主控状态'}
+            title={isEn ? 'View all finished & ready sessions' : '查看所有好了的会话'}
           >
             <strong>
               {(totals?.unreadLeads ?? 0) > 0
@@ -238,17 +261,29 @@ export function WorldHud({
             type="button"
             className="pw-tool-btn"
             data-testid="world-scope-toggle"
-            data-active={scope === 'active' ? 'true' : undefined}
+            data-active={scope !== 'all' ? 'true' : undefined}
             onClick={onToggleScope}
-            title={isEn ? 'Toggle active focus vs all buildings' : '切换活跃聚焦 / 全部工坊'}
+            title={
+              hasLeadRoles
+                ? isEn
+                  ? 'Toggle Lead-focused view vs all workspaces'
+                  : '切换主控聚焦视图 / 全部工作区'
+                : isEn
+                  ? 'Toggle active focus vs all buildings'
+                  : '切换活跃聚焦 / 全部工坊'
+            }
           >
-            {scope === 'active'
+            {scope === 'leads'
               ? isEn
-                ? `Active (${visibleBuildingCount})`
-                : `活跃 (${visibleBuildingCount})`
-              : isEn
-                ? `All (${totalBuildingCount})`
-                : `全部 (${totalBuildingCount})`}
+                ? `Leads (${visibleBuildingCount})`
+                : `仅主控 (${visibleBuildingCount})`
+              : scope === 'active'
+                ? isEn
+                  ? `Active (${visibleBuildingCount})`
+                  : `活跃 (${visibleBuildingCount})`
+                : isEn
+                  ? `All (${totalBuildingCount})`
+                  : `全部 (${totalBuildingCount})`}
           </button>
 
           <button

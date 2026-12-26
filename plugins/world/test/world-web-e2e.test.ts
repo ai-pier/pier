@@ -478,13 +478,30 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
             ?.getAttribute('data-raf-active') === 'true',
       );
 
-      // 2) Verify unobstructed game viewport (zero permanent bottom dock blocking canvas!)
-      // and top-bar "✓ Ready" drawer for viewing all finished/ready sessions & Leads on demand.
+      // 2) Verify unobstructed game viewport (zero permanent bottom dock blocking canvas!),
+      // first-class top-bar "👑 主控" button + default Lead-First map focus, and "✓ Ready" drawer!
       assert.equal(
         await page.locator('[data-testid="world-lead-dock"]').count(),
         0,
         'permanent bottom dock must NOT block the game map',
       );
+      // Verify first-class "👑 主控" pill is directly visible in top HUD and opens Lead Command Drawer directly on Leads tab
+      const leadsTopBtn = page.locator('[data-testid="world-leads-toggle"]');
+      await leadsTopBtn.waitFor({ state: 'visible', timeout: 5_000 });
+      await leadsTopBtn.click();
+      const leadsCommandDrawer = page.locator('[data-testid="world-ready-drawer"]');
+      await leadsCommandDrawer.waitFor({ state: 'visible', timeout: 5_000 });
+      assert.equal(
+        await leadsCommandDrawer
+          .locator('[data-testid="world-ready-tab-leads"]')
+          .getAttribute('aria-selected'),
+        'true',
+      );
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-leads-command-drawer.png') });
+      }
+      await leadsTopBtn.click();
+
       await page.locator('[data-testid="world-unread-jump"]').click();
       const readyDrawer = page.locator('[data-testid="world-ready-drawer"]');
       await readyDrawer.waitFor({ state: 'visible', timeout: 5_000 });
@@ -955,14 +972,16 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         0,
         'mobile game viewport must not show permanent bottom dock',
       );
-      await page.locator('[data-testid="world-unread-jump"]').click();
+      // Verify first-class "👑 主控" button is visible on 390px mobile HUD and opens grouped Leads directly
+      const mobileLeadsBtn = page.locator('[data-testid="world-leads-toggle"]');
+      await mobileLeadsBtn.waitFor({ state: 'visible', timeout: 5_000 });
+      await mobileLeadsBtn.click();
       const mobileReadyDrawer = page.locator('[data-testid="world-ready-drawer"]');
       await mobileReadyDrawer.waitFor({ state: 'visible', timeout: 5_000 });
       if (captureDir) {
-        await page.screenshot({ path: join(captureDir, 'mobile-ready-drawer.png') });
+        await page.screenshot({ path: join(captureDir, 'mobile-leads-command-drawer.png') });
       }
       // Simulate mobile soft-keyboard viewport shrink while tapping Lead chat input
-      await mobileReadyDrawer.locator('[data-testid="world-ready-tab-leads"]').click();
       await mobileReadyDrawer.locator('.pw-session-card-btn').first().click();
       const mobilePanel = page.locator('[data-testid="world-session-panel"]');
       await mobilePanel.waitFor({ state: 'visible', timeout: 8_000 });

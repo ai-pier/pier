@@ -1,4 +1,4 @@
-import type { WorldWorker } from './model.ts';
+import type { WorldSnapshot, WorldWorker } from './model.ts';
 
 export const WORLD_MAX_BUILDING_DETAIL_SESSIONS = 80;
 
@@ -47,4 +47,32 @@ export function formatRelativeTime(iso: string | undefined, nowMs: number, isEn:
   if (days < 30) return isEn ? `${days}d ago` : `${days}天前`;
   const months = Math.floor(days / 30);
   return isEn ? `${months}mo ago` : `${months}个月前`;
+}
+
+/** Filters displayed map buildings for Lead-First (`leads`), `active`, or `all` scopes. */
+export function filterSnapshotByScope(
+  snapshot: WorldSnapshot | null,
+  scope: 'leads' | 'active' | 'all',
+): WorldSnapshot | null {
+  if (!snapshot) return null;
+  if (scope === 'leads') {
+    const withLeads = snapshot.buildings.filter(
+      (b) => b.kind !== 'overflow' && b.workers.some((w) => w.role === 'lead'),
+    );
+    return {
+      ...snapshot,
+      buildings: withLeads.length > 0 ? withLeads : snapshot.buildings.slice(0, 6),
+    };
+  }
+  if (scope === 'all') return snapshot;
+  const lively = snapshot.buildings.filter(
+    (b) =>
+      b.kind !== 'overflow' &&
+      (b.activeCount > 0 ||
+        b.attentionCount > 0 ||
+        b.queuedCount > 0 ||
+        b.cooldownCount > 0 ||
+        b.workers.some((w) => w.role === 'lead' && w.unread)),
+  );
+  return { ...snapshot, buildings: lively.length > 0 ? lively : snapshot.buildings.slice(0, 6) };
 }
