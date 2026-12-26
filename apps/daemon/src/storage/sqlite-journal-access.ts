@@ -49,6 +49,20 @@ export function migrateSessionPermissionRevision(db: DatabaseSync): void {
   }
 }
 
+/** Add per-claim ownership token to sends so transient releases cannot delete a newer claim. */
+export function migrateSendsClaimToken(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = db.prepare('PRAGMA table_info(sends)').all();
+    if (!columns.some((column) => column.name === 'claim_token'))
+      db.exec('ALTER TABLE sends ADD COLUMN claim_token TEXT');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export abstract class SqliteJournalAccess {
   protected readonly db: DatabaseSync;
   protected readonly locks: string;
@@ -126,7 +140,7 @@ export abstract class SqliteJournalAccess {
       );
       CREATE INDEX IF NOT EXISTS session_grants_session ON session_grants(session_id);
       CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY, session TEXT NOT NULL, cwd TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT NOT NULL,
-        state TEXT NOT NULL, result TEXT, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        state TEXT NOT NULL, result TEXT, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, claim_token TEXT);
       CREATE TABLE IF NOT EXISTS session_mcp (
         source TEXT NOT NULL, native_id TEXT NOT NULL, access TEXT NOT NULL CHECK(access IN ('read','read-write')),
         PRIMARY KEY(source,native_id)
@@ -178,6 +192,7 @@ export abstract class SqliteJournalAccess {
       CREATE INDEX IF NOT EXISTS sends_submitted ON sends(session) WHERE state='submitted';`);
     migrateSessionProviderQuotaScope(this.db);
     migrateSessionPermissionRevision(this.db);
+    migrateSendsClaimToken(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
       .run(accessTokenKey, generateOpaqueToken());

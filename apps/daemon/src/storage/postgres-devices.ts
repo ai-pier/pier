@@ -5,9 +5,7 @@ import {
   assertCanJoinHub,
   assertDeviceOwnerCompatible,
   assertHubNotJoined,
-  assertRemoteOperationMatches,
   assertValidDeviceId,
-  computeRemoteOperationDigest,
   createPendingPair,
   digestSecret,
   generateCredential,
@@ -23,6 +21,7 @@ import {
   validateExistingPendingPair,
   type RawDeviceRow,
 } from './devices-logic.ts';
+import { pgRegisterOperationRoute, pgSettleOperationRoute } from './remote-operation-routes.ts';
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import { PostgresUplinksStore } from './postgres-uplinks.ts';
@@ -31,7 +30,9 @@ import type {
   JoinedHub,
   PairedDevice,
   PendingPair,
+  RegisterOperationOptions,
   RemoteOperationRoute,
+  RemoteOperationRouteOutcome,
   StoredHubUplink,
   UpdateStoredHubUplinkPatch,
   UpsertHubUplinkInput,
@@ -388,27 +389,34 @@ export class PostgresDevicesStorage implements DevicesStorage {
     session: string,
     kind: string,
     payload: unknown,
+    options?: RegisterOperationOptions,
   ): Promise<void> {
-    const value = computeRemoteOperationDigest(device, session, kind, payload);
-    await this.runner.query(
-      `INSERT INTO ${this.tables.remoteOperations} (id, device, session, digest, recorded_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (id) DO NOTHING`,
-      [id, device, session, value, new Date().toISOString()],
+    await pgRegisterOperationRoute(
+      (fn) => this.runner.transaction(fn),
+      this.tables.remoteOperations,
+      id,
+      device,
+      session,
+      kind,
+      payload,
+      options,
     );
-    const saved = await this.operationRoute(id);
-    if (!saved) {
-      throw new PierError('request_conflict', '这个请求标识已用于另一次操作。', 409);
-    }
-    assertRemoteOperationMatches(saved, device, session, value);
   }
 
-  async releaseOperationRoute(id: string, device: string, session: string): Promise<boolean> {
-    const res = await this.runner.query(
-      `DELETE FROM ${this.tables.remoteOperations} WHERE id = $1 AND device = $2 AND session = $3`,
-      [id, device, session],
+  async settleOperationRoute(
+    id: string,
+    device: string,
+    session: string,
+    outcome: RemoteOperationRouteOutcome,
+  ): Promise<boolean> {
+    return pgSettleOperationRoute(
+      (fn) => this.runner.transaction(fn),
+      this.tables.remoteOperations,
+      id,
+      device,
+      session,
+      outcome,
     );
-    return (res.rowCount ?? 0) > 0;
   }
 
   async joined(): Promise<JoinedHub | undefined> {

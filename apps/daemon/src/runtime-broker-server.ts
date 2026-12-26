@@ -55,7 +55,10 @@ import {
   loadBrokerRuntimeEntryResilient,
   writeFileAtomic,
 } from './runtime-broker-server-helpers.ts';
-import { normalizeSendFailure } from './storage/journal-logic.ts';
+import {
+  isTransientPreDeliveryJournalError,
+  normalizeSendFailure,
+} from './storage/journal-logic.ts';
 import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
 import { explicitSessionProvider } from './storage/session-provider-provenance.ts';
 import {
@@ -854,6 +857,11 @@ async function startBroker({
     } catch (cause) {
       if (!(cause instanceof PierError)) reportSendFailureDiagnostic(cause);
       const error = normalizeSendFailure(cause);
+      if (isTransientPreDeliveryJournalError(error)) {
+        operations.delete(operationId);
+        operationMeta.delete(operationId);
+        throw error;
+      }
       settle({
         requestId: operationId,
         state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',

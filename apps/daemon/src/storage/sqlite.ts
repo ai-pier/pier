@@ -90,11 +90,11 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async operationRoute(id) {
       return store.operationRoute(id);
     },
-    async registerOperation(id, device, session, kind, payload) {
-      store.registerOperation(id, device, session, kind, payload);
+    async registerOperation(id, device, session, kind, payload, options) {
+      store.registerOperation(id, device, session, kind, payload, options);
     },
-    async releaseOperationRoute(id, device, session) {
-      return store.releaseOperationRoute(id, device, session);
+    async settleOperationRoute(id, device, session, outcome) {
+      return store.settleOperationRoute(id, device, session, outcome);
     },
     async joined() {
       return store.joined();
@@ -192,8 +192,8 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     async reconcileOperation(requestId, outcome, options) {
       return journal.reconcileOperation(requestId, outcome, options);
     },
-    async releaseTransientClaim(requestId) {
-      return journal.releaseTransientClaim(requestId);
+    async releaseTransientClaim(requestId, claimToken) {
+      return journal.releaseTransientClaim(requestId, claimToken);
     },
     async listPendingSessionCreated() {
       return journal.listPendingSessionCreated();

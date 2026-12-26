@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 import {
   PierError,
@@ -14,14 +17,26 @@ import {
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import type { PierPluginServerHost } from '../packages/core/src/plugin.ts';
+import { EventStore } from '../apps/daemon/src/event-store.ts';
+import { isProcessAlive } from '../apps/daemon/src/daemon-control.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { DeviceHub, remoteSession } from '../apps/daemon/src/device-hub.ts';
 import { DeviceNode } from '../apps/daemon/src/device-node.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { executeRemoteOperationDispatch } from '../apps/daemon/src/federated-send.ts';
 import { FederatedService } from '../apps/daemon/src/federated-service.ts';
+import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
+import {
+  inspectRuntimeBroker,
+  RuntimeBrokerClient,
+  stopRuntimeBroker,
+} from '../apps/daemon/src/runtime-broker-client.ts';
+import { openOrLaunchBrokerSocket } from '../apps/daemon/src/runtime-broker-process.ts';
+import type { BrokerExpectedRuntime } from '../apps/daemon/src/runtime-broker-protocol.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { computeDispatchDigest } from '../apps/daemon/src/storage/journal-logic.ts';
+import { PostgresDevicesStorage } from '../apps/daemon/src/storage/postgres-devices.ts';
 import { PostgresJournalStorage } from '../apps/daemon/src/storage/postgres-journal.ts';
 import {
   POSTGRES_MIGRATIONS,
@@ -30,17 +45,24 @@ import {
 } from '../apps/daemon/src/storage/postgres-schema.ts';
 import type { PgRunner } from '../apps/daemon/src/storage/postgres.ts';
 import type {
+  DevicesStorage,
   JournalDispatchScope,
   JournalStorage,
   SqlExecutor,
 } from '../apps/daemon/src/storage/types.ts';
-import { asJournalStorage } from '../apps/daemon/src/storage/sqlite.ts';
+import {
+  asDevicesStorage,
+  asEventStorage,
+  asJournalStorage,
+} from '../apps/daemon/src/storage/sqlite.ts';
 import {
   computeQueueRequestDigest,
   type StoredQueuedMessagePayload,
 } from '../apps/daemon/src/session-queue-types.ts';
 import { RecursiveDelegationEngine } from '../plugins/matters/src/engine.ts';
 import { MattersStore } from '../plugins/matters/src/store.ts';
+
+const brokerCliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
 
 interface JournalHarness {
   journal: JournalStorage;
@@ -706,4 +728,663 @@ test('Matters callback backed by real SendJournal survives deliver() send_in_pro
   assert.equal(updated.status, 'reviewing');
   assert.equal(updated.pendingCallback, false);
   assert.equal(updated.escalation, undefined);
+});
+
+test(
+  'P1-1: Real RuntimeBroker + SessionQueue retries same requestId after transient send_in_progress with zero leaked broker operations',
+  { skip: process.platform === 'win32', timeout: 60_000 },
+  async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-broker-transient-')));
+    const state = join(root, 'state');
+    await mkdir(state, { mode: 0o700 });
+    const modPath = join(root, 'transient-rt.mjs');
+    const logPath = join(root, 'send-log.json');
+    const coreEntry = fileURLToPath(new URL('../packages/core/src/index.ts', import.meta.url));
+    await writeFile(
+      modPath,
+      `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { PierError } from ${JSON.stringify(coreEntry)};
+const root = ${JSON.stringify(root)};
+const logPath = ${JSON.stringify(logPath)};
+function readLog() {
+  if (!existsSync(logPath)) return { calls: 0, delivered: [] };
+  return JSON.parse(readFileSync(logPath, 'utf8'));
+}
+const makeSession = (nativeId) => ({
+  nativeId,
+  cwd: root,
+  title: 'Broker Queue Session',
+  updatedAt: new Date().toISOString(),
+  activity: { state: 'idle' },
+});
+export default {
+  protocolVersion: 1,
+  hosting: 'broker',
+  id: 'broker-transient-rt',
+  label: 'Broker Transient Runtime',
+  create() {
+    return {
+      source: root,
+      adapter: {
+        agent: 'broker-transient-rt',
+        async list() { return [makeSession('s-broker-1')]; },
+        async lookup(id) { return makeSession(id); },
+        async read(id) {
+          return { session: makeSession(id), access: { mode: 'reply' }, messages: [] };
+        },
+        async send(id, text, _images, _settings, context) {
+          const state = readLog();
+          state.calls += 1;
+          if (state.calls === 1) {
+            writeFileSync(logPath, JSON.stringify(state));
+            throw new PierError('send_in_progress', '原会话仍在执行中', 409);
+          }
+          state.delivered.push({ text, requestId: context?.requestId });
+          writeFileSync(logPath, JSON.stringify(state));
+          return { nativeId: id, turnId: 'broker-turn-' + state.calls };
+        },
+      },
+    };
+  },
+};
+`,
+    );
+    await writeFile(join(state, 'runtimes.json'), JSON.stringify([{ module: modPath }]));
+    const st = statSync(modPath);
+    const expectedRuntimes: BrokerExpectedRuntime[] = [
+      {
+        id: 'broker-transient-rt',
+        module: modPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        optionsJson: '{}',
+      },
+    ];
+
+    const journal = new SendJournal(state);
+    const events = new EventStore(state);
+    const providers = new ProviderStore(state);
+    const env = { PATH: process.env.PATH, HOME: root, PIER_STATE_DIR: state };
+    const socket = await openOrLaunchBrokerSocket(brokerCliEntry, { stateDir: state, env });
+    const client = new RuntimeBrokerClient(socket, {
+      stateDir: state,
+      env,
+      journal: asJournalStorage(journal),
+      events: asEventStorage(events),
+      providers,
+      servers: () => ({}),
+      expectedRuntimes,
+      relaunch: () => openOrLaunchBrokerSocket(brokerCliEntry, { stateDir: state, env }),
+    });
+    const pidFile = join(state, 'runtime-broker.pid');
+    let server: ReturnType<typeof buildServer> | undefined;
+    t.after(async () => {
+      await server?.close().catch(() => undefined);
+      await client.detachForShutdown().catch(() => undefined);
+      await stopRuntimeBroker(state, { force: true }).catch(() => undefined);
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, 'utf8'));
+        if (isProcessAlive(pid)) {
+          try {
+            process.kill(pid, 'SIGTERM');
+          } catch {
+            /* already exited */
+          }
+        }
+      }
+      journal.close();
+      events.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    await client.attach();
+    const service = new PierService(client.bindings, () => true);
+    const sessionId = (await service.list()).sessions[0]!.id;
+    const reqId = randomUUID();
+    await journal.sessionQueue.enqueue({
+      sessionId,
+      requestId: reqId,
+      payload: {
+        text: 'broker queued retry payload',
+        isHumanSend: true,
+        sender: { kind: 'user' },
+        digest: computeQueueRequestDigest({ text: 'broker queued retry payload' }),
+      },
+    });
+
+    server = buildServer({ service, journal, events });
+    await server.ready();
+
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const row = await journal.sessionQueue.findByRequestId(reqId);
+      if (row?.status === 'delivered') break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    const finalRow = await journal.sessionQueue.findByRequestId(reqId);
+    assert.equal(finalRow?.status, 'delivered');
+    const log = JSON.parse(readFileSync(logPath, 'utf8')) as {
+      calls: number;
+      delivered: Array<{ text: string; requestId?: string }>;
+    };
+    assert.equal(log.calls, 2, 'adapter must be invoked twice via real RuntimeBroker');
+    assert.deepEqual(log.delivered, [{ text: 'broker queued retry payload', requestId: reqId }]);
+    const brokerStatus = await inspectRuntimeBroker(state);
+    if (!brokerStatus.running) assert.fail('detached runtime broker must be running');
+    assert.equal(brokerStatus.activeOperations, 0);
+    assert.equal(brokerStatus.unsettledReceipts, 0);
+  },
+);
+
+async function runConcurrentRouteRaceSuite(
+  label: string,
+  factory: () => Promise<{ store: DevicesStorage; close(): Promise<void> }>,
+) {
+  const { store, close } = await factory();
+  try {
+    const dev = '00000000-0000-4000-8000-0000000000aa';
+    const sess = 'codex.default.s-1';
+    const payload = { text: 'concurrent payload' };
+
+    // Case 1: Concurrent A & B share requestId; B succeeds (confirm), late A busy MUST NOT delete route
+    const idRace1 = randomUUID();
+    await store.registerOperation(idRace1, dev, sess, 'message', payload, { provisional: true });
+    await store.registerOperation(idRace1, dev, sess, 'message', payload, { provisional: true });
+    assert.equal(await store.settleOperationRoute!(idRace1, dev, sess, 'confirm'), true);
+    assert.equal(
+      await store.settleOperationRoute!(idRace1, dev, sess, 'release_transient'),
+      false,
+      `${label}: late busy release must be atomically rejected after confirm`,
+    );
+    assert.ok(
+      await store.operationRoute(idRace1),
+      `${label}: confirmed route from B must survive late busy from A`,
+    );
+
+    // Case 2: Concurrent A & B; A fails busy while B is still in flight -> route kept until B also releases
+    const idRace2 = randomUUID();
+    await store.registerOperation(idRace2, dev, sess, 'message', payload, { provisional: true });
+    await store.registerOperation(idRace2, dev, sess, 'message', payload, { provisional: true });
+    assert.equal(
+      await store.settleOperationRoute!(idRace2, dev, sess, 'release_transient'),
+      false,
+      `${label}: route must stay protected while another concurrent claimant is active`,
+    );
+    assert.ok(await store.operationRoute(idRace2));
+    // Tampered payload C must still hit 409 request_conflict while B holds the route
+    await assert.rejects(
+      store.registerOperation(
+        idRace2,
+        dev,
+        sess,
+        'message',
+        { text: 'tampered' },
+        { provisional: true },
+      ),
+      { code: 'request_conflict', status: 409 },
+    );
+    // Once last active unconfirmed claimant B also fails busy, route is atomically deleted
+    assert.equal(
+      await store.settleOperationRoute!(idRace2, dev, sess, 'release_transient'),
+      true,
+      `${label}: last unconfirmed claimant releasing transient error deletes route`,
+    );
+    assert.equal(await store.operationRoute(idRace2), undefined);
+
+    // Case 3: End-to-end executeRemoteOperationDispatch concurrent A (late busy) & B (accepted)
+    const idRace3 = randomUUID();
+    let releaseA!: () => void;
+    let callCount = 0;
+    const fakeHub = {
+      store,
+      async call(
+        _device: string,
+        _method: string,
+        _params: object,
+        register?: () => Promise<void>,
+      ) {
+        await register?.();
+        callCount += 1;
+        if (callCount === 1) {
+          await new Promise<void>((r) => {
+            releaseA = r;
+          });
+          throw new PierError('send_in_progress', 'late busy from A', 409);
+        }
+        return { nativeId: 's-1', turnId: 'b-accepted' };
+      },
+    } as unknown as DeviceHub;
+
+    const reqA = executeRemoteOperationDispatch({
+      hub: fakeHub,
+      ref: { device: dev, session: sess },
+      kind: 'message',
+      requestId: idRace3,
+      payload,
+      recallRemoteOperation: async () => undefined,
+    });
+    const reqB = executeRemoteOperationDispatch({
+      hub: fakeHub,
+      ref: { device: dev, session: sess },
+      kind: 'message',
+      requestId: idRace3,
+      payload,
+      recallRemoteOperation: async () => undefined,
+    });
+    const resB = await reqB;
+    assert.deepEqual(resB, { nativeId: 's-1', turnId: 'b-accepted' });
+    releaseA();
+    await assert.rejects(reqA, { code: 'send_in_progress', status: 409 });
+    assert.ok(
+      await store.operationRoute(idRace3),
+      `${label}: executeRemoteOperationDispatch late busy must preserve B's confirmed route`,
+    );
+  } finally {
+    await close();
+  }
+}
+
+test('P1-2: SQLite and PGlite atomic remote route ownership prevents late busy from deleting concurrent confirmed route and logs settle failures', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-route-race-'));
+  try {
+    await runConcurrentRouteRaceSuite('sqlite', async () => {
+      const sub = join(dir, 'sqlite');
+      await mkdir(sub, { recursive: true, mode: 0o700 });
+      const raw = new DevicesStore(sub, 'hub');
+      return { store: asDevicesStorage(raw), close: async () => raw.close() };
+    });
+    await runConcurrentRouteRaceSuite('postgres', async () => {
+      const db = new PGlite();
+      const executor: SqlExecutor = {
+        query: (sql, params) => db.query(sql, params as never[] | undefined),
+      };
+      let pendingPgSwap: { id: string; digestB: string } | undefined;
+      const runner: PgRunner = {
+        query: executor.query,
+        async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+          await db.query('BEGIN');
+          try {
+            const v = await fn(executor);
+            await db.query('COMMIT');
+            if (pendingPgSwap) {
+              const swap = pendingPgSwap;
+              pendingPgSwap = undefined;
+              await db.query(
+                `UPDATE ${postgresTables('pier_p13_pg').sends}
+                    SET digest = $1, state = 'completed', result = $2, claim_token = $3
+                  WHERE id = $4`,
+                [
+                  swap.digestB,
+                  JSON.stringify({ nativeId: 'session-a', turnId: 'turn-b-hijack' }),
+                  randomUUID(),
+                  swap.id,
+                ],
+              );
+            }
+            return v;
+          } catch (err) {
+            await db.query('ROLLBACK');
+            throw err;
+          }
+        },
+        async withAdvisoryLock<T>(_k: string, fn: () => Promise<T>) {
+          return { acquired: true as const, value: await fn() };
+        },
+        async ping() {
+          return true;
+        },
+        async close() {
+          await db.close();
+        },
+      };
+      await runPostgresMigrations(
+        (fn) => runner.transaction(fn),
+        'pier_route_race',
+        POSTGRES_MIGRATIONS,
+      );
+      const pgStore = new PostgresDevicesStorage(runner, postgresTables('pier_route_race'), 'hub');
+      await pgStore.init();
+      return {
+        store: pgStore,
+        close: async () => {
+          await pgStore.close();
+          await db.close();
+        },
+      };
+    });
+
+    // Verify settleOperationRoute failure is published to diagnostics channel (never silently swallowed)
+    const published: unknown[] = [];
+    const onDiag = (msg: unknown) => {
+      published.push(msg);
+    };
+    subscribe('ai-pier.federated.route', onDiag);
+    try {
+      const brokenHub = {
+        store: {
+          async operationRoute() {
+            return undefined;
+          },
+          async registerOperation() {},
+          async settleOperationRoute() {
+            throw new Error('simulated route store error');
+          },
+        },
+        async call(_d: string, _m: string, _p: object, register?: () => Promise<void>) {
+          await register?.();
+          throw new PierError('send_in_progress', 'busy', 409);
+        },
+      } as unknown as DeviceHub;
+      await assert.rejects(
+        executeRemoteOperationDispatch({
+          hub: brokenHub,
+          ref: { device: 'dev-1', session: 's-1' },
+          kind: 'message',
+          requestId: randomUUID(),
+          payload: { text: 'diag' },
+          recallRemoteOperation: async () => undefined,
+        }),
+        { code: 'send_in_progress', status: 409 },
+      );
+      assert.equal(published.length, 1);
+    } finally {
+      unsubscribe('ai-pier.federated.route', onDiag);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function runP13JournalRaceSuite(
+  label: string,
+  factory: () => Promise<{
+    journal: JournalStorage;
+    readClaimToken(id: string): Promise<string | null | undefined>;
+    seedSubmittedRow(input: {
+      id: string;
+      session: string;
+      cwd: string;
+      digest: string;
+      claimToken: string;
+    }): Promise<void>;
+    swapSubmittedToCompletedPayloadB(id: string, digestB: string): void;
+    close(): Promise<void>;
+  }>,
+) {
+  const h = await factory();
+  try {
+    const cwd = '/tmp/pier-p13';
+    const sessionA = 'agy.default.session-a';
+    const sessionB = 'agy.default.session-b';
+
+    // 3a. releaseTransientClaim strictly requires matching claimToken
+    const idToken = randomUUID();
+    let releaseDeliver!: () => void;
+    let enteredDeliver!: () => void;
+    const entered = new Promise<void>((r) => {
+      enteredDeliver = r;
+    });
+    const pToken = h.journal.dispatch(
+      sessionA,
+      'token-guarded',
+      idToken,
+      async () => {
+        enteredDeliver();
+        await new Promise<void>((r) => {
+          releaseDeliver = r;
+        });
+        return { nativeId: 'session-a', turnId: 'ok-1' };
+      },
+      { cwd, kind: 'message' },
+    );
+    await entered;
+    const realToken = await h.readClaimToken(idToken);
+    assert.ok(realToken, `${label}: claimed row must carry a non-empty claim_token`);
+    assert.equal(
+      await h.journal.releaseTransientClaim!(idToken, 'wrong-claim-token'),
+      false,
+      `${label}: mismatched claimToken must not delete active claim`,
+    );
+    assert.equal(await h.journal.hasOperation(idToken), true);
+    releaseDeliver();
+    await pToken;
+
+    // 3b. operation() async authorize window: original request releases transiently with no reuse -> 404 (no TypeError crash)
+    const idVanish = randomUUID();
+    let triggerBusyA!: () => void;
+    let enteredVanish!: () => void;
+    const vanishReady = new Promise<void>((r) => {
+      enteredVanish = r;
+    });
+    const dispatchVanish = h.journal.dispatch(
+      sessionA,
+      'vanishing',
+      idVanish,
+      async () => {
+        enteredVanish();
+        await new Promise<void>((r) => {
+          triggerBusyA = r;
+        });
+        throw new PierError('send_in_progress', 'busy', 409);
+      },
+      { cwd, kind: 'message' },
+    );
+    await vanishReady;
+    await assert.rejects(
+      h.journal.operation(idVanish, async (sess) => {
+        assert.equal(sess, sessionA);
+        triggerBusyA();
+        await assert.rejects(dispatchVanish, { code: 'send_in_progress', status: 409 });
+      }),
+      { code: 'operation_not_found', status: 404 },
+      `${label}: transient release during async authorize must return 404 instead of crashing`,
+    );
+
+    // 3c. operation() async authorize window: session A releases, session B completes with same requestId -> must re-authorize session B!
+    const idCrossAuth = randomUUID();
+    let triggerBusyCross!: () => void;
+    let enteredCross!: () => void;
+    const crossReady = new Promise<void>((r) => {
+      enteredCross = r;
+    });
+    const dispatchCrossA = h.journal.dispatch(
+      sessionA,
+      'secret-a',
+      idCrossAuth,
+      async () => {
+        enteredCross();
+        await new Promise<void>((r) => {
+          triggerBusyCross = r;
+        });
+        throw new PierError('send_in_progress', 'busy', 409);
+      },
+      { cwd, kind: 'message' },
+    );
+    await crossReady;
+    const authorizedSessions: string[] = [];
+    await assert.rejects(
+      h.journal.operation(idCrossAuth, async (sess) => {
+        authorizedSessions.push(sess);
+        if (sess === sessionB) {
+          throw new PierError('forbidden', 'caller is not authorized for session B', 403);
+        }
+        // Release session A and immediately complete session B under the same requestId
+        triggerBusyCross();
+        await assert.rejects(dispatchCrossA, { code: 'send_in_progress', status: 409 });
+        await h.journal.dispatch(
+          sessionB,
+          'secret-b',
+          idCrossAuth,
+          async () => ({ nativeId: 'session-b', turnId: 'turn-b-secret' }),
+          { cwd: '/tmp/other-cwd', kind: 'message' },
+        );
+      }),
+      { code: 'forbidden', status: 403 },
+      `${label}: operation() must re-authorize after generation change and never leak session B receipt`,
+    );
+    assert.deepEqual(authorizedSessions, [sessionA, sessionB]);
+
+    // 3d. recall() observed() window: old submitted row is swapped in-flight with a different payload's completed row
+    //     -> recall() MUST re-run assertRecallMatches(row, session, digest) and throw 409 request_conflict!
+    const idPayloadSwap = randomUUID();
+    const scopeA: JournalDispatchScope = { cwd, kind: 'message' };
+    const digestA = computeDispatchDigest('payload-A', scopeA);
+    const digestB = computeDispatchDigest('payload-B', scopeA);
+    const oldToken = randomUUID();
+    await h.seedSubmittedRow({
+      id: idPayloadSwap,
+      session: sessionA,
+      cwd,
+      digest: digestA,
+      claimToken: oldToken,
+    });
+    let swapped = false;
+    h.journal.setActiveOperationProbe?.((probeId) => {
+      if (probeId === idPayloadSwap && !swapped) {
+        swapped = true;
+        h.swapSubmittedToCompletedPayloadB(idPayloadSwap, digestB);
+      }
+      return true;
+    });
+    await assert.rejects(
+      h.journal.dispatch(
+        sessionA,
+        'payload-A',
+        idPayloadSwap,
+        async () => ({ nativeId: 'session-a', turnId: 'must-not-run' }),
+        scopeA,
+      ),
+      { code: 'request_conflict', status: 409 },
+      `${label}: payload swap during observed() must throw 409 request_conflict instead of returning payload-B receipt`,
+    );
+    assert.equal(swapped, true, `${label}: swap hook must have fired inside observed()`);
+    h.journal.setActiveOperationProbe?.(() => false);
+  } finally {
+    await h.close();
+  }
+}
+
+test('P1-3: SQLite and PGlite claimToken prevents stale release, cross-session auth leak, null-crash, and payload swap bypass', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-p13-races-'));
+  try {
+    await runP13JournalRaceSuite('sqlite', async () => {
+      const sub = join(dir, 'sqlite');
+      const raw = new SendJournal(sub);
+      const journal = asJournalStorage(raw);
+      const inspectDb = new DatabaseSync(join(sub, 'pier.sqlite'));
+      return {
+        journal,
+        async readClaimToken(id) {
+          const row = inspectDb.prepare('SELECT claim_token FROM sends WHERE id=?').get(id) as
+            | { claim_token?: string | null }
+            | undefined;
+          return row?.claim_token;
+        },
+        async seedSubmittedRow({ id, session, cwd, digest, claimToken }) {
+          inspectDb
+            .prepare(
+              "INSERT INTO sends(id,session,cwd,kind,digest,state,claim_token) VALUES(?,?,?,'message',?,'submitted',?)",
+            )
+            .run(id, session, cwd, digest, claimToken);
+        },
+        swapSubmittedToCompletedPayloadB(id, digestB) {
+          inspectDb
+            .prepare(
+              "UPDATE sends SET digest=?, state='completed', result=?, claim_token=? WHERE id=?",
+            )
+            .run(
+              digestB,
+              JSON.stringify({ nativeId: 'session-a', turnId: 'turn-b-hijack' }),
+              randomUUID(),
+              id,
+            );
+        },
+        async close() {
+          inspectDb.close();
+          await journal.close();
+        },
+      };
+    });
+
+    await runP13JournalRaceSuite('postgres', async () => {
+      const db = new PGlite();
+      const executor: SqlExecutor = {
+        query: (sql, params) => db.query(sql, params as never[] | undefined),
+      };
+      let pendingPgSwap: { id: string; digestB: string } | undefined;
+      const runner: PgRunner = {
+        query: executor.query,
+        async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+          await db.query('BEGIN');
+          try {
+            const v = await fn(executor);
+            await db.query('COMMIT');
+            if (pendingPgSwap) {
+              const swap = pendingPgSwap;
+              pendingPgSwap = undefined;
+              await db.query(
+                `UPDATE ${postgresTables('pier_p13_pg').sends}
+                    SET digest = $1, state = 'completed', result = $2, claim_token = $3
+                  WHERE id = $4`,
+                [
+                  swap.digestB,
+                  JSON.stringify({ nativeId: 'session-a', turnId: 'turn-b-hijack' }),
+                  randomUUID(),
+                  swap.id,
+                ],
+              );
+            }
+            return v;
+          } catch (err) {
+            await db.query('ROLLBACK');
+            throw err;
+          }
+        },
+        async withAdvisoryLock<T>(_k: string, fn: () => Promise<T>) {
+          return { acquired: true as const, value: await fn() };
+        },
+        async ping() {
+          return true;
+        },
+        async close() {
+          await db.close();
+        },
+      };
+      await runPostgresMigrations(
+        (fn) => runner.transaction(fn),
+        'pier_p13_pg',
+        POSTGRES_MIGRATIONS,
+      );
+      const tables = postgresTables('pier_p13_pg');
+      const pgJournal = new PostgresJournalStorage(runner, tables, join(dir, 'pg'));
+      await pgJournal.init();
+      return {
+        journal: pgJournal,
+        async readClaimToken(id) {
+          const res = await runner.query<{ claim_token: string | null }>(
+            `SELECT claim_token FROM ${tables.sends} WHERE id = $1`,
+            [id],
+          );
+          return res.rows[0]?.claim_token;
+        },
+        async seedSubmittedRow({ id, session, cwd, digest, claimToken }) {
+          await runner.query(
+            `INSERT INTO ${tables.sends} (id, session, cwd, kind, digest, state, created, claim_token)
+             VALUES ($1, $2, $3, 'message', $4, 'submitted', $5, $6)`,
+            [id, session, cwd, digest, new Date().toISOString(), claimToken],
+          );
+        },
+        swapSubmittedToCompletedPayloadB(id, digestB) {
+          pendingPgSwap = { id, digestB };
+        },
+        async close() {
+          await pgJournal.close();
+          await db.close();
+        },
+      };
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -6,9 +6,7 @@ import type {
   PierMcpAccess,
   Receipt,
   ReplySettings,
-  Session,
   SessionGrantSummary,
-  SessionList,
   SessionMcpProvider,
   SessionShare,
   SessionVisibility,
@@ -25,7 +23,17 @@ import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { HubEventBus } from './event-bus.ts';
 import type { EventStorage } from './event-types.ts';
 import type { SessionSearchStorage } from './session-search-types.ts';
-import type { UplinkStorageAsync, UplinkStorageInput } from './uplink-types.ts';
+import type { DevicesStorage, DevicesStoreInput } from './devices-types.ts';
+export type {
+  DevicesStorage,
+  DevicesStoreInput,
+  JoinedHub,
+  PairedDevice,
+  PendingPair,
+  RegisterOperationOptions,
+  RemoteOperationRoute,
+  RemoteOperationRouteOutcome,
+} from './devices-types.ts';
 export type {
   StoredHubUplink,
   UpdateStoredHubUplinkPatch,
@@ -37,37 +45,6 @@ export type {
 export type StorageDriver = 'sqlite' | 'postgres' | (string & {});
 
 export type MaybePromise<T> = T | Promise<T>;
-
-export interface PairedDevice {
-  id: string;
-  name: string;
-  ownerId?: string;
-  platform?: string;
-  nodeVersion?: string;
-  maintenance?: import('@ai-pier/core').DeviceMaintenance;
-  lastSeen?: string;
-  sessions: Session[];
-  issues: SessionList['issues'];
-}
-
-export interface JoinedHub {
-  id: string;
-  origin: string;
-  token: string;
-  pin?: string;
-  consoleUrl?: string;
-}
-
-export interface PendingPair extends JoinedHub {
-  code: string;
-}
-
-export interface RemoteOperationRoute {
-  device: string;
-  session: string;
-  digest: string;
-  recordedAt: string;
-}
 
 export interface ShareGrant {
   shareId: string;
@@ -198,65 +175,6 @@ export interface SessionProvidersHandle {
 }
 
 /**
- * Narrow async storage contract for Hub device identity, pairing invitations,
- * enrolled devices, snapshots, and remote operation routing.
- */
-export interface DevicesStorage extends UplinkStorageAsync {
-  readonly id: string;
-  readonly name: string;
-  issueInvitation(ownerId?: string, consoleUrl?: string): Promise<string>;
-  redeem(
-    code: string,
-    id: string,
-    name: string,
-    token: string,
-  ): Promise<{ hubId: string; consoleUrl?: string }>;
-  enroll(
-    id: string,
-    name: string,
-    token: string,
-    ownerId?: string,
-  ): Promise<{ hubId: string; ownerId?: string }>;
-  authorized(id: string, token: string): Promise<boolean>;
-  snapshot(id: string, sessions: Session[], issues: SessionList['issues']): Promise<void>;
-  upsertSession(
-    id: string,
-    session: Session,
-  ): Promise<{ previous?: Session; ownerId?: string } | undefined>;
-  setMaintenance(id: string, value?: PairedDevice['maintenance']): Promise<void>;
-  updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }): Promise<void>;
-  pruneOffline(
-    maxAgeMs: number,
-    isOnline: (id: string) => boolean,
-  ): Promise<Array<{ id: string; ownerId?: string; sessions: Session[] }>>;
-  list(ownerId?: string): Promise<PairedDevice[]>;
-  get(id: string): Promise<PairedDevice | undefined>;
-  /** Synchronously peek the locally tracked ownerId snapshot for a device without triggering I/O. */
-  peekOwner?(id: string): { readonly known: boolean; readonly ownerId?: string };
-  rename(id: string, label: string): Promise<string>;
-  revoke(id: string): Promise<boolean>;
-  operationRoute(id: string): Promise<RemoteOperationRoute | undefined>;
-  registerOperation(
-    id: string,
-    device: string,
-    session: string,
-    kind: string,
-    payload: unknown,
-  ): Promise<void>;
-  releaseOperationRoute?(id: string, device: string, session: string): Promise<boolean>;
-  joined(): Promise<JoinedHub | undefined>;
-  beginPair(origin: string, id: string, code: string, pin?: string): Promise<PendingPair>;
-  clearRejectedPair(pending: PendingPair): Promise<void>;
-  join(hub: JoinedHub): Promise<void>;
-  eventCursor(hubId: string, epoch: string, initial: number): Promise<number>;
-  saveEventCursor(hubId: string, epoch: string, cursor: number): Promise<void>;
-  leave(): Promise<void>;
-  onJoinChange?(listener: (joined: JoinedHub | undefined) => void): () => void;
-  ping(): Promise<boolean>;
-  close(): Promise<void>;
-}
-
-/**
  * Narrow async storage contract for Hub send idempotency journal, master access token,
  * password/share auth, SessionGrant capability tokens, permission locks, and session isolation.
  */
@@ -299,7 +217,7 @@ export interface JournalStorage {
     outcome: OperationOutcome,
     options?: { notifyPendingCreated?: boolean },
   ): Promise<boolean>;
-  releaseTransientClaim?(requestId: string): Promise<boolean>;
+  releaseTransientClaim?(requestId: string, claimToken?: string): Promise<boolean>;
   listPendingSessionCreated?(): Promise<PendingSessionCreated[]>;
   clearPendingSessionCreated?(requestId: string): Promise<void>;
   onPendingSessionCreated?(listener: () => void): () => void;
@@ -423,66 +341,6 @@ export type {
   HubDatabaseOptions,
 } from './database-options.ts';
 
-/** Any synchronous or asynchronous device store accepted at daemon constructor boundaries. */
-export type DevicesStoreInput =
-  | DevicesStorage
-  | ({
-      readonly id: string;
-      readonly name: string;
-      issueInvitation(ownerId?: string, consoleUrl?: string): MaybePromise<string>;
-      redeem(
-        code: string,
-        id: string,
-        name: string,
-        token: string,
-      ): MaybePromise<{ hubId: string; consoleUrl?: string }>;
-      enroll(
-        id: string,
-        name: string,
-        token: string,
-        ownerId?: string,
-      ): MaybePromise<{ hubId: string; ownerId?: string }>;
-      authorized(id: string, token: string): MaybePromise<boolean>;
-      snapshot(id: string, sessions: Session[], issues: SessionList['issues']): MaybePromise<void>;
-      upsertSession(
-        id: string,
-        session: Session,
-      ): MaybePromise<{ previous?: Session; ownerId?: string } | undefined>;
-      setMaintenance(id: string, value?: PairedDevice['maintenance']): MaybePromise<void>;
-      updateMetadata(
-        id: string,
-        meta: { platform?: string; nodeVersion?: string },
-      ): MaybePromise<void>;
-      pruneOffline(
-        maxAgeMs: number,
-        isOnline: (id: string) => boolean,
-      ): MaybePromise<Array<{ id: string; ownerId?: string; sessions: Session[] }>>;
-      list(ownerId?: string): MaybePromise<PairedDevice[]>;
-      get(id: string): MaybePromise<PairedDevice | undefined>;
-      peekOwner?(id: string): { readonly known: boolean; readonly ownerId?: string };
-      rename(id: string, label: string): MaybePromise<string>;
-      revoke(id: string): MaybePromise<boolean>;
-      operationRoute(id: string): MaybePromise<RemoteOperationRoute | undefined>;
-      registerOperation(
-        id: string,
-        device: string,
-        session: string,
-        kind: string,
-        payload: unknown,
-      ): MaybePromise<void>;
-      releaseOperationRoute?(id: string, device: string, session: string): MaybePromise<boolean>;
-      joined(): MaybePromise<JoinedHub | undefined>;
-      beginPair(origin: string, id: string, code: string, pin?: string): MaybePromise<PendingPair>;
-      clearRejectedPair(pending: PendingPair): MaybePromise<void>;
-      join(hub: JoinedHub): MaybePromise<void>;
-      eventCursor(hubId: string, epoch: string, initial: number): MaybePromise<number>;
-      saveEventCursor(hubId: string, epoch: string, cursor: number): MaybePromise<void>;
-      leave(): MaybePromise<void>;
-      onJoinChange?(listener: (joined: JoinedHub | undefined) => void): () => void;
-      ping(): MaybePromise<boolean>;
-      close(): MaybePromise<void>;
-    } & UplinkStorageInput);
-
 /** Any synchronous or asynchronous send journal accepted at daemon constructor boundaries. */
 export type JournalStoreInput =
   | JournalStorage
@@ -508,7 +366,7 @@ export type JournalStoreInput =
       ): MaybePromise<boolean>;
       clearPendingOperationSecurity?(requestId: string): MaybePromise<boolean>;
       reconcileOperation(requestId: string, outcome: OperationOutcome): MaybePromise<boolean>;
-      releaseTransientClaim?(requestId: string): MaybePromise<boolean>;
+      releaseTransientClaim?(requestId: string, claimToken?: string): MaybePromise<boolean>;
       sessionProviders(source: string): SessionProvidersHandle;
       rememberSessionPermissionMode(
         sessionId: string,

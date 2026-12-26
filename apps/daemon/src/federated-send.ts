@@ -1,3 +1,4 @@
+import { channel } from 'node:diagnostics_channel';
 import {
   isPermissionModeWithinCeiling,
   nativeIdPattern,
@@ -12,6 +13,8 @@ import type { sendPolicySchema } from './device-wire.ts';
 import type { DeviceHub } from './device-hub.ts';
 import type { FederatedService } from './federated-service.ts';
 import { isTransientPreDeliveryJournalError } from './storage/journal-logic.ts';
+
+const federatedRouteChannel = channel('ai-pier.federated.route');
 
 export interface RemoteDispatchIdentityOptions {
   /**
@@ -93,14 +96,36 @@ export async function executeRemoteOperationDispatch(input: {
     ...(supportsDeliveryIdentity && { identityDelivery: null }),
   };
   let registeredOnHub = false;
+  const settleRoute = async (outcome: 'confirm' | 'release_transient') => {
+    if (!registeredOnHub || !hub.store.settleOperationRoute) return;
+    try {
+      await hub.store.settleOperationRoute(requestId, ref.device, ref.session, outcome);
+    } catch (settleError) {
+      const detail = {
+        operationId: requestId,
+        device: ref.device,
+        session: ref.session,
+        outcome,
+        error: settleError instanceof Error ? settleError.message : String(settleError),
+      };
+      federatedRouteChannel.publish(detail);
+      console.warn('[ai-pier] failed to settle remote operation route:', JSON.stringify(detail));
+    }
+  };
   try {
-    return await hub.call(ref.device, method, params, async () => {
-      await hub.store.registerOperation(requestId, ref.device, ref.session, kind, identity);
+    const response = await hub.call(ref.device, method, params, async () => {
+      await hub.store.registerOperation(requestId, ref.device, ref.session, kind, identity, {
+        provisional: true,
+      });
       registeredOnHub = true;
     });
+    await settleRoute('confirm');
+    return response;
   } catch (error) {
-    if (!existedBefore && registeredOnHub && isTransientPreDeliveryJournalError(error)) {
-      await hub.store.releaseOperationRoute?.(requestId, ref.device, ref.session).catch(() => {});
+    if (registeredOnHub) {
+      await settleRoute(
+        isTransientPreDeliveryJournalError(error) ? 'release_transient' : 'confirm',
+      );
     }
     // Legacy nodes without `sendDeliveryIdentity` compute their journal digest using the
     // synthesized steer delivery. Only after Hub identity matched AND the remote node

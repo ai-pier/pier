@@ -19,7 +19,6 @@ import {
   assertRecallMatches,
   attentionDismissalsKey,
   computeDispatchDigest,
-  formatJournalOperation,
   generateOpaqueToken,
   isRetryableLegacyFailedEntry,
   journalOperationChannel,
@@ -30,6 +29,11 @@ import {
   UNCONFIRMED_DELIVERY_ERROR,
   type JournalSendEntry,
 } from './journal-logic.ts';
+import {
+  pgClaimSendForDispatch,
+  pgReleaseTransientClaim,
+  resolveOperationAsync,
+} from './journal-claim.ts';
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import {
@@ -265,7 +269,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
 
   private async findSend(id: string): Promise<JournalSendEntry | undefined> {
     const res = await this.runner.query<JournalSendEntry & Record<string, unknown>>(
-      `SELECT session, digest, state, result, cwd, kind, created FROM ${this.tables.sends} WHERE id = $1`,
+      `SELECT session, digest, state, result, cwd, kind, created, claim_token FROM ${this.tables.sends} WHERE id = $1`,
       [id],
     );
     return res.rows[0];
@@ -349,32 +353,15 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     return (res.rowCount ?? 0) > 0;
   }
 
-  /** Atomically release an undelivered `submitted` claim after a definite pre-delivery transient rejection. */
-  async releaseTransientClaim(requestId: string): Promise<boolean> {
-    let releasedCredential = false;
-    const released = await this.runner.transaction(async (tx) => {
-      const removed = await tx.query<{ id: string }>(
-        `DELETE FROM ${this.tables.sends}
-          WHERE id = $1 AND state = 'submitted'
-          RETURNING id`,
-        [requestId],
-      );
-      if (!removed.rows.length) return false;
-      await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
-        'op-meta:' + requestId,
-      ]);
-      if (this.sessionCredentials.canReleasePending(requestId)) {
-        await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
-          'mcp-session:' + requestId,
-        ]);
-        releasedCredential = true;
-      }
-      return true;
-    });
-    if (released && releasedCredential) {
-      this.sessionCredentials.releasePending(requestId);
-    }
-    return released;
+  /** Atomically release an undelivered `submitted` claim matching its claimToken. */
+  async releaseTransientClaim(requestId: string, claimToken?: string): Promise<boolean> {
+    return pgReleaseTransientClaim(
+      (fn) => this.runner.transaction(fn),
+      this.tables,
+      this.sessionCredentials,
+      requestId,
+      claimToken,
+    );
   }
 
   onOperationReconciled(listener: (event: ReconciledOperationEvent) => void): () => void {
@@ -524,13 +511,13 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     }
   }
 
-  private async observed(id: string, row: JournalSendEntry): Promise<JournalSendEntry> {
+  private async observed(id: string, row: JournalSendEntry): Promise<JournalSendEntry | undefined> {
     if (row.state !== 'submitted' || this.activeSessionLocks.has(row.session)) return row;
     await this.runner.transaction(async (tx) => {
       await this.lockSendSessionInTx(row.session, tx);
       await this.settleUnowned(row.session, tx);
     });
-    return (await this.findSend(id))!;
+    return this.findSend(id);
   }
 
   private async recall(id: string, session: string, digest: string): Promise<Receipt | undefined> {
@@ -539,7 +526,48 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     assertRecallMatches(saved, session, digest);
     if (isRetryableLegacyFailedEntry(saved)) return undefined;
     const row = await this.observed(id, saved);
+    if (!row) return undefined;
+    assertRecallMatches(row, session, digest);
+    if (isRetryableLegacyFailedEntry(row)) return undefined;
     return resolveRecalledEntry(row);
+  }
+
+  private async tryClaimInTx(
+    id: string,
+    session: string,
+    digest: string,
+    scope: JournalDispatchScope,
+  ): Promise<string | undefined> {
+    let releasedCredential = false;
+    const claimToken = await this.runner.transaction(async (tx) => {
+      await this.lockSendSessionInTx(session, tx);
+      await this.settleUnowned(session, tx);
+      const activeOther = await tx.query<{ id: string }>(
+        `SELECT id FROM ${this.tables.sends}
+          WHERE session = $1 AND state = 'submitted' AND id <> $2
+          LIMIT 1`,
+        [session, id],
+      );
+      if (activeOther.rows.length > 0) {
+        throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
+      }
+      const outcome = await pgClaimSendForDispatch(
+        tx,
+        this.tables,
+        this.leaseOwner,
+        this.sessionCredentials,
+        id,
+        session,
+        digest,
+        scope,
+      );
+      releasedCredential = outcome.releasedCredential;
+      return outcome.claimToken;
+    });
+    if (claimToken && releasedCredential) {
+      this.sessionCredentials.releasePending(id);
+    }
+    return claimToken;
   }
 
   async dispatch(
@@ -560,71 +588,14 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     let heartbeat: { stop(): void } | undefined;
     let ownsLease = false;
     try {
-      let releasedCredential = false;
-      const claimed = await this.runner.transaction(async (tx) => {
-        await this.lockSendSessionInTx(session, tx);
-        await this.settleUnowned(session, tx);
-        const activeOther = await tx.query<{ id: string }>(
-          `SELECT id FROM ${this.tables.sends}
-            WHERE session = $1 AND state = 'submitted' AND id <> $2
-            LIMIT 1`,
-          [session, id],
-        );
-        if (activeOther.rows.length > 0) {
+      let claimToken = await this.tryClaimInTx(id, session, digest, scope);
+      if (!claimToken) {
+        const recalled = await this.recall(id, session, digest);
+        if (recalled) return recalled;
+        claimToken = await this.tryClaimInTx(id, session, digest, scope);
+        if (!claimToken) {
           throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
         }
-        const insertClaim = () =>
-          tx.query<{ id: string }>(
-            `INSERT INTO ${this.tables.sends}
-               (id, session, cwd, kind, digest, state, created, owner_instance_id, lease_expires_at)
-             VALUES ($1, $2, $3, $4, $5, 'submitted', $6, $7, $8)
-             ON CONFLICT (id) DO NOTHING
-             RETURNING id`,
-            [
-              id,
-              session,
-              scope.cwd,
-              scope.kind,
-              digest,
-              new Date().toISOString(),
-              this.leaseOwner.instanceId,
-              this.leaseOwner.expiresAt(),
-            ],
-          );
-        const claim = await insertClaim();
-        if (claim.rows.length > 0) return true;
-        const existingRes = await tx.query<JournalSendEntry & Record<string, unknown>>(
-          `SELECT session, digest, state, result, cwd, kind, created
-             FROM ${this.tables.sends}
-            WHERE id = $1`,
-          [id],
-        );
-        const existing = existingRes.rows[0];
-        if (!existing) return false;
-        assertRecallMatches(existing, session, digest);
-        if (!isRetryableLegacyFailedEntry(existing)) return false;
-        const healed = await tx.query<{ id: string }>(
-          `DELETE FROM ${this.tables.sends} WHERE id = $1 AND state = 'failed' RETURNING id`,
-          [id],
-        );
-        if (!healed.rows.length) return false;
-        await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
-          'op-meta:' + id,
-        ]);
-        if (this.sessionCredentials.canReleasePending(id)) {
-          await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
-            'mcp-session:' + id,
-          ]);
-          releasedCredential = true;
-        }
-        const reclaimed = await insertClaim();
-        return reclaimed.rows.length > 0;
-      });
-      if (claimed && releasedCredential) {
-        this.sessionCredentials.releasePending(id);
-      }
-      if (!claimed) {
-        return (await this.recall(id, session, digest))!;
       }
 
       ownsLease = true;
@@ -632,7 +603,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         () => renewJournalSendLease(this.runner, this.tables.sends, this.leaseOwner, id),
         (error) => this.leaseErrors.push(error),
       );
-      return await deliverClaimedOperation(this, id, send, scope);
+      return await deliverClaimedOperation(this, id, send, scope, claimToken);
     } finally {
       heartbeat?.stop();
       if (ownsLease)
@@ -668,11 +639,12 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     requestId: string,
     authorize?: (session: string, cwd: string) => MaybePromise<void>,
   ): Promise<Operation> {
-    const saved = await this.findSend(requestId);
-    if (!saved) throw new PierError('operation_not_found', '没有找到这次操作记录', 404);
-    await authorize?.(saved.session, saved.cwd);
-    const row = await this.observed(requestId, saved);
-    return formatJournalOperation(requestId, row);
+    return resolveOperationAsync(
+      requestId,
+      (id) => this.findSend(id),
+      (id, row) => this.observed(id, row),
+      authorize,
+    );
   }
 
   async attentionDismissals(scope = 'admin'): Promise<Record<string, string>> {

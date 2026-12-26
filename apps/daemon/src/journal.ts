@@ -14,7 +14,6 @@ import {
   attentionDismissalsKey,
   computeDispatchDigest,
   evaluatePermissionLockTransition,
-  formatJournalOperation,
   hashSecret,
   isRetryableLegacyFailedEntry,
   isTransientPreDeliveryJournalError,
@@ -35,6 +34,12 @@ import {
   validatePermissionLockInput,
   type JournalSendEntry,
 } from './storage/journal-logic.ts';
+import {
+  resolveOperationAsync,
+  resolveOperationSync,
+  sqliteClaimSendForDispatch,
+  sqliteReleaseTransientClaim,
+} from './storage/journal-claim.ts';
 import type {
   IssuedShareSession,
   JournalDispatchScope,
@@ -104,6 +109,7 @@ export async function deliverClaimedOperation(
   id: string,
   send: () => Promise<Receipt>,
   scope: JournalDispatchScope,
+  claimToken?: string,
 ) {
   const context: BrokerDispatchContext = { requestId: id, cwd: scope.cwd };
   const deliver = () => brokerOperationScope.run(context, send);
@@ -133,7 +139,7 @@ export async function deliverClaimedOperation(
       if (!(cause instanceof PierError)) reportSendFailureDiagnostic(cause);
       const error = normalizeSendFailure(cause);
       if (isTransientPreDeliveryJournalError(error)) {
-        await journal.releaseTransientClaim?.(id);
+        await journal.releaseTransientClaim?.(id, claimToken);
         throw error;
       }
       await journal.reconcileOperation(id, {
@@ -476,7 +482,9 @@ export class SendJournal extends SqliteJournalAccess {
 
   private find(id: string): JournalSendEntry | undefined {
     return this.db
-      .prepare('SELECT session,digest,state,result,cwd,kind,created FROM sends WHERE id=?')
+      .prepare(
+        'SELECT session,digest,state,result,cwd,kind,created,claim_token FROM sends WHERE id=?',
+      )
       .get(id) as unknown as JournalSendEntry | undefined;
   }
 
@@ -664,25 +672,15 @@ export class SendJournal extends SqliteJournalAccess {
     return Number(res.changes ?? 0) > 0;
   }
 
-  /** Atomically release an undelivered `submitted` claim after a definite pre-delivery transient rejection. */
-  releaseTransientClaim(requestId: string): boolean {
-    let releasedCredential = false;
-    const released = this.transaction(() => {
-      const removed = this.db
-        .prepare("DELETE FROM sends WHERE id=? AND state='submitted'")
-        .run(requestId);
-      if (!Number(removed.changes ?? 0)) return false;
-      this.db.prepare('DELETE FROM settings WHERE key=?').run('op-meta:' + requestId);
-      if (this.sessionCredentials.canReleasePending(requestId)) {
-        this.db.prepare('DELETE FROM settings WHERE key=?').run('mcp-session:' + requestId);
-        releasedCredential = true;
-      }
-      return true;
-    });
-    if (released && releasedCredential) {
-      this.sessionCredentials.releasePending(requestId);
-    }
-    return released;
+  /** Atomically release an undelivered `submitted` claim matching its claimToken. */
+  releaseTransientClaim(requestId: string, claimToken?: string): boolean {
+    return sqliteReleaseTransientClaim(
+      this.db,
+      (work) => this.transaction(work),
+      this.sessionCredentials,
+      requestId,
+      claimToken,
+    );
   }
 
   /** A released session lock does not end operations still owned by the broker. */
@@ -705,7 +703,7 @@ export class SendJournal extends SqliteJournalAccess {
     }
   }
 
-  private observed(id: string, row: JournalSendEntry) {
+  private observed(id: string, row: JournalSendEntry): JournalSendEntry | undefined {
     if (row.state !== 'submitted') return row;
     const lock = this.trySessionLock(row.session);
     if (lock) {
@@ -715,7 +713,7 @@ export class SendJournal extends SqliteJournalAccess {
         lock.close();
       }
     }
-    return this.find(id)!;
+    return this.find(id);
   }
 
   private recall(id: string, session: string, digest: string): Receipt | undefined {
@@ -724,45 +722,23 @@ export class SendJournal extends SqliteJournalAccess {
     assertRecallMatches(saved, session, digest);
     if (isRetryableLegacyFailedEntry(saved)) return;
     const row = this.observed(id, saved);
+    if (!row) return;
+    assertRecallMatches(row, session, digest);
+    if (isRetryableLegacyFailedEntry(row)) return;
     return resolveRecalledEntry(row);
   }
 
-  private claimForDispatch(
-    id: string,
-    session: string,
-    digest: string,
-    scope: JournalDispatchScope,
-  ): boolean {
-    let releasedCredential = false;
-    const claimed = this.transaction(() => {
-      const claim = this.db
-        .prepare(
-          "INSERT OR IGNORE INTO sends(id,session,cwd,kind,digest,state) VALUES(?,?,?,?,?,'submitted')",
-        )
-        .run(id, session, scope.cwd, scope.kind, digest);
-      if (claim.changes) return true;
-      const existing = this.find(id);
-      if (!existing) return false;
-      assertRecallMatches(existing, session, digest);
-      if (!isRetryableLegacyFailedEntry(existing)) return false;
-      const healed = this.db.prepare("DELETE FROM sends WHERE id=? AND state='failed'").run(id);
-      if (!Number(healed.changes ?? 0)) return false;
-      this.db.prepare('DELETE FROM settings WHERE key=?').run('op-meta:' + id);
-      if (this.sessionCredentials.canReleasePending(id)) {
-        this.db.prepare('DELETE FROM settings WHERE key=?').run('mcp-session:' + id);
-        releasedCredential = true;
-      }
-      const reclaimed = this.db
-        .prepare(
-          "INSERT OR IGNORE INTO sends(id,session,cwd,kind,digest,state) VALUES(?,?,?,?,?,'submitted')",
-        )
-        .run(id, session, scope.cwd, scope.kind, digest);
-      return Boolean(reclaimed.changes);
-    });
-    if (claimed && releasedCredential) {
-      this.sessionCredentials.releasePending(id);
-    }
-    return claimed;
+  private claimSend(id: string, session: string, digest: string, scope: JournalDispatchScope) {
+    return sqliteClaimSendForDispatch(
+      this.db,
+      (work) => this.transaction(work),
+      this.sessionCredentials,
+      (key) => this.find(key),
+      id,
+      session,
+      digest,
+      scope,
+    );
   }
 
   async dispatch(
@@ -784,10 +760,14 @@ export class SendJournal extends SqliteJournalAccess {
         .prepare("SELECT 1 FROM sends WHERE session=? AND state='submitted' AND id<>? LIMIT 1")
         .get(session, id);
       if (activeOther) throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
-      if (!this.claimForDispatch(id, session, digest, scope)) {
-        return this.recall(id, session, digest)!;
+      let claimToken = this.claimSend(id, session, digest, scope);
+      if (!claimToken) {
+        const recalled = this.recall(id, session, digest);
+        if (recalled) return recalled;
+        claimToken = this.claimSend(id, session, digest, scope);
+        if (!claimToken) throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
       }
-      return await deliverClaimedOperation(this, id, send, scope);
+      return await deliverClaimedOperation(this, id, send, scope, claimToken);
     } finally {
       lock.close();
     }
@@ -813,22 +793,24 @@ export class SendJournal extends SqliteJournalAccess {
   }
 
   operation(requestId: string, authorize?: (session: string, cwd: string) => void): Operation {
-    const saved = this.find(requestId);
-    if (!saved) throw new PierError('operation_not_found', '没有找到这次操作记录', 404);
-    authorize?.(saved.session, saved.cwd);
-    const row = this.observed(requestId, saved);
-    return formatJournalOperation(requestId, row);
+    return resolveOperationSync(
+      requestId,
+      (id) => this.find(id),
+      (id, row) => this.observed(id, row),
+      authorize,
+    );
   }
 
   async operationAsync(
     requestId: string,
     authorize?: (session: string, cwd: string) => MaybePromise<void>,
   ): Promise<Operation> {
-    const saved = this.find(requestId);
-    if (!saved) throw new PierError('operation_not_found', '没有找到这次操作记录', 404);
-    await authorize?.(saved.session, saved.cwd);
-    const row = this.observed(requestId, saved);
-    return formatJournalOperation(requestId, row);
+    return resolveOperationAsync(
+      requestId,
+      (id) => this.find(id),
+      (id, row) => this.observed(id, row),
+      authorize,
+    );
   }
 
   attentionDismissals(scope = 'admin'): Record<string, string> {

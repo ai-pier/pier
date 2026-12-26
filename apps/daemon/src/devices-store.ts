@@ -7,9 +7,7 @@ import {
   assertCanJoinHub,
   assertDeviceOwnerCompatible,
   assertHubNotJoined,
-  assertRemoteOperationMatches,
   assertValidDeviceId,
-  computeRemoteOperationDigest,
   createPendingPair,
   deviceIdPattern,
   digestSecret,
@@ -26,12 +24,19 @@ import {
   validateExistingPendingPair,
   type RawDeviceRow,
 } from './storage/devices-logic.ts';
+import {
+  migrateSqliteRemoteOperationColumns,
+  sqliteRegisterOperationRoute,
+  sqliteSettleOperationRoute,
+} from './storage/remote-operation-routes.ts';
 import { SqliteUplinksStore } from './storage/sqlite-uplinks.ts';
 import type {
   JoinedHub,
   PairedDevice,
   PendingPair,
+  RegisterOperationOptions,
   RemoteOperationRoute,
+  RemoteOperationRouteOutcome,
   StoredHubUplink,
   UpdateStoredHubUplinkPatch,
   UpsertHubUplinkInput,
@@ -64,7 +69,16 @@ export class DevicesStore {
       CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS invitations(hash TEXT PRIMARY KEY, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL, last_seen TEXT, sessions TEXT NOT NULL DEFAULT '[]');
-      CREATE TABLE IF NOT EXISTS remote_operations(id TEXT PRIMARY KEY, device TEXT NOT NULL, session TEXT NOT NULL, digest TEXT NOT NULL, recorded_at TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS remote_operations(
+        id TEXT PRIMARY KEY,
+        device TEXT NOT NULL,
+        session TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        active_claims INTEGER NOT NULL DEFAULT 0,
+        confirmed INTEGER NOT NULL DEFAULT 1
+      );`);
+    migrateSqliteRemoteOperationColumns(this.db);
     if (
       !this.db
         .prepare('PRAGMA table_info(devices)')
@@ -373,20 +387,33 @@ export class DevicesStore {
       : undefined;
   }
 
-  registerOperation(id: string, device: string, session: string, kind: string, payload: unknown) {
-    const value = computeRemoteOperationDigest(device, session, kind, payload);
-    this.db
-      .prepare('INSERT OR IGNORE INTO remote_operations VALUES(?,?,?,?,?)')
-      .run(id, device, session, value, new Date().toISOString());
-    const saved = this.operationRoute(id)!;
-    assertRemoteOperationMatches(saved, device, session, value);
+  registerOperation(
+    id: string,
+    device: string,
+    session: string,
+    kind: string,
+    payload: unknown,
+    options?: RegisterOperationOptions,
+  ) {
+    sqliteRegisterOperationRoute(
+      this.db,
+      (key) => this.operationRoute(key),
+      id,
+      device,
+      session,
+      kind,
+      payload,
+      options,
+    );
   }
 
-  releaseOperationRoute(id: string, device: string, session: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM remote_operations WHERE id=? AND device=? AND session=?')
-      .run(id, device, session);
-    return Number(res.changes ?? 0) > 0;
+  settleOperationRoute(
+    id: string,
+    device: string,
+    session: string,
+    outcome: RemoteOperationRouteOutcome,
+  ): boolean {
+    return sqliteSettleOperationRoute(this.db, id, device, session, outcome);
   }
 
   joined(): JoinedHub | undefined {

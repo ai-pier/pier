@@ -411,6 +411,18 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    version: 17,
+    name: '017_sends_claim_token_and_route_claims',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `ALTER TABLE ${t.sends} ADD COLUMN IF NOT EXISTS claim_token TEXT`,
+        `ALTER TABLE ${t.remoteOperations} ADD COLUMN IF NOT EXISTS active_claims INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE ${t.remoteOperations} ADD COLUMN IF NOT EXISTS confirmed BOOLEAN NOT NULL DEFAULT TRUE`,
+      ];
+    },
+  },
 ];
 
 /**

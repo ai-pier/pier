@@ -893,6 +893,7 @@ test(
         { version: 14, name: '014_session_read_cursors' },
         { version: 15, name: '015_plugin_state_kv' },
         { version: 16, name: '016_session_search_index' },
+        { version: 17, name: '017_sends_claim_token_and_route_claims' },
       ],
     );
 

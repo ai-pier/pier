@@ -28,6 +28,7 @@ export interface JournalSendEntry {
   created: string;
   cwd: string;
   kind: Operation['kind'];
+  claim_token?: string | null;
 }
 
 export const journalOperationChannel = channel('ai-pier.operation');
