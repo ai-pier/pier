@@ -810,6 +810,10 @@ export class RecursiveDelegationEngine {
       if (this.closed || !work.some((d) => d.pendingCallback)) return;
 
       const seqBeforeList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
+      const childSeqBeforeList = new Map<string, number>();
+      for (const d of work) {
+        childSeqBeforeList.set(d.childSessionId, this.sessionEventSequence(d.childSessionId));
+      }
       let sessionsById: Map<string, Session>;
       try {
         const list = await this.host.listSessions();
@@ -858,9 +862,13 @@ export class RecursiveDelegationEngine {
       // `busy` group never starves unrelated ready delegations waiting on the same supervisor.
       const eligibleBatch = batch.filter((d) => {
         if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return false;
+        const catalogFresh =
+          this.sessionEventSequence(d.childSessionId) ===
+          (childSeqBeforeList.get(d.childSessionId) ?? 0);
         if (
           d.status === 'reviewing' &&
-          (blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity) ||
+          ((catalogFresh &&
+            blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity)) ||
             blocksReview(this.activityBySession.get(d.childSessionId)))
         ) {
           return false;
@@ -893,6 +901,12 @@ export class RecursiveDelegationEngine {
         if (!titles.has(d.matterId))
           titles.set(d.matterId, (await this.store.requireMatter(d.matterId)).title);
       }
+      // Snapshot each child's event sequence BEFORE async detail reads so a late
+      // stale `running` detail snapshot can never overwrite a newer `idle` terminal.
+      const childSeqBeforeRead = new Map<string, number>();
+      for (const d of selectedBatch) {
+        childSeqBeforeRead.set(d.childSessionId, this.sessionEventSequence(d.childSessionId));
+      }
       const details = await this.replies.readMany(
         selectedBatch.map((d) => d.childSessionId),
         {
@@ -914,16 +928,17 @@ export class RecursiveDelegationEngine {
       const candidates = selectedBatch.flatMap((d, i) => {
         const detail = details[i];
         if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return [];
-        if (
-          d.status === 'reviewing' &&
-          (blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity) ||
-            blocksReview(this.activityBySession.get(d.childSessionId)) ||
-            blocksReview(detail?.session.activity, d.lastChildActivity))
-        ) {
-          if (
-            detail?.session.activity &&
-            blocksReview(detail.session.activity, d.lastChildActivity)
-          ) {
+        const currentChildSeq = this.sessionEventSequence(d.childSessionId);
+        const catalogFresh = currentChildSeq === (childSeqBeforeList.get(d.childSessionId) ?? 0);
+        const detailFresh = currentChildSeq === (childSeqBeforeRead.get(d.childSessionId) ?? 0);
+        const blockedByCatalog =
+          catalogFresh &&
+          blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity);
+        const blockedByCache = blocksReview(this.activityBySession.get(d.childSessionId));
+        const blockedByDetail =
+          detailFresh && blocksReview(detail?.session.activity, d.lastChildActivity);
+        if (d.status === 'reviewing' && (blockedByCatalog || blockedByCache || blockedByDetail)) {
+          if (detailFresh && detail?.session.activity && blockedByDetail) {
             this.activityBySession.set(d.childSessionId, detail.session.activity);
           }
           return [];

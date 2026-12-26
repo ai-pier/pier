@@ -118,8 +118,16 @@ export async function recoverRunningCronRuns(
       continue;
     }
 
+    if (op?.state === 'submitted') {
+      // Operation is still actively in-flight in the journal (e.g. another live
+      // instance holds the lease). Never preemptively CAS-settle it to `failed`,
+      // or the live owner would lose its run_count / maxRuns update when it completes.
+      continue;
+    }
+
     if (op !== undefined) {
-      // Operation exists in journal (pending/running/unknown): never re-send.
+      // Operation settled out of active state (e.g. `unknown` or receiptless `completed`):
+      // never re-send; mark failed so operators can inspect.
       const error = `Interrupted by daemon restart (operation state: ${op.state})`;
       const settled = await store.settleRunningRun({
         runId: run.id,

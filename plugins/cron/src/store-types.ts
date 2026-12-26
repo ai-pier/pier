@@ -243,7 +243,9 @@ export interface ClaimDueOccurrenceInput {
   nextEnabled: boolean;
   operationId: string | null;
   status: 'running' | 'skipped';
-  sessionId: string | null;
+  /** Optional fallback; stores derive authoritative sessionId/payload from the locked job row inside the transaction. */
+  sessionId?: string | null;
+  /** Pass `null` explicitly only to omit a snapshot (e.g. legacy test fixtures); otherwise derived from the locked job row. */
   payload?: CronRunPayloadSnapshot | null;
   startedAt: string;
   finishedAt: string | null;

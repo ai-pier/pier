@@ -677,3 +677,237 @@ test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, re
     await engineRestart.close();
   }
 });
+
+test('R2 P1-A (SQLite & PGlite): claimDueOccurrence snapshots locked latest job row inside transaction after scan-time edit/rebind', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-cron-r2-p1-a-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  const dbCtx = makePgliteContext(pg, 'cron_r2_p1_a');
+
+  const backends: Array<{ label: string; open: () => Promise<CronStoreLike> }> = [
+    { label: 'sqlite', open: async () => new CronStore(dir) },
+    {
+      label: 'pglite',
+      open: async () => {
+        const s = new PostgresCronStore(dbCtx);
+        await s.init();
+        return s;
+      },
+    },
+  ];
+
+  for (const backend of backends) {
+    let nowMs = Date.parse('2026-12-27T18:00:00.000Z');
+    const baseStore = await backend.open();
+    let mutatedBeforeClaim = false;
+    let targetJobId = '';
+    const sent: Array<{ sessionId: string; prompt: string }> = [];
+
+    const host = makeCronHost({
+      onSend: async (sessionId, prompt) => {
+        sent.push({ sessionId, prompt });
+        return { nativeId: sessionId, sessionId };
+      },
+    });
+    host.listSessions = async () => ({
+      sessions: [
+        {
+          id: 'codex.src.session-old',
+          nativeId: 'old',
+          agent: 'codex',
+          title: 'Old',
+          cwd: '/tmp',
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          activity: { state: 'idle' },
+        },
+        {
+          id: 'codex.src.session-rebound',
+          nativeId: 'rebound',
+          agent: 'codex',
+          title: 'Rebound',
+          cwd: '/tmp',
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          activity: { state: 'idle' },
+        },
+      ],
+      issues: [],
+    });
+
+    // Intercept listDueJobs to simulate another instance/rebind mutating sessionId & prompt
+    // (preserving nextRunAt) AFTER tick() scanned dueJobs and BEFORE claimDueOccurrence enters TX.
+    const racingStore: CronStoreLike = Object.assign(Object.create(baseStore), {
+      listDueJobs: async (nowIso: string) => {
+        const due = await baseStore.listDueJobs(nowIso);
+        if (!mutatedBeforeClaim && due.some((j) => j.id === targetJobId)) {
+          mutatedBeforeClaim = true;
+          const cur = await baseStore.requireJob(targetJobId);
+          await baseStore.updateJob(targetJobId, {
+            name: cur.name,
+            enabled: cur.enabled,
+            kind: cur.kind,
+            cron: cur.cron,
+            runAt: cur.runAt,
+            timezone: cur.timezone,
+            targetMode: 'existing-session',
+            sessionId: 'codex.src.session-rebound',
+            agent: null,
+            cwd: null,
+            deviceId: null,
+            prompt: 'UPDATED PROMPT BEFORE CLAIM',
+            permissionMode: null,
+            maxRuns: cur.maxRuns,
+            misfirePolicy: cur.misfirePolicy,
+            nextRunAt: cur.nextRunAt,
+            nowIso: '2026-12-27T18:04:59.000Z',
+          });
+        }
+        return due;
+      },
+    });
+
+    const engine = new CronEngine(racingStore, host, { now: () => nowMs });
+    await engine.start();
+    const job = await engine.createJob({
+      name: `${backend.label} P1-A race`,
+      kind: 'once',
+      runAt: '2026-12-27T18:05:00.000Z',
+      timezone: 'UTC',
+      targetMode: 'existing-session',
+      sessionId: 'codex.src.session-old',
+      prompt: 'STALE SCAN PROMPT',
+    });
+    targetJobId = job.id;
+
+    nowMs = Date.parse('2026-12-27T18:05:00.000Z');
+    await engine.tick();
+    await engine.waitForIdle();
+
+    assert.equal(mutatedBeforeClaim, true);
+    assert.deepEqual(sent, [
+      { sessionId: 'codex.src.session-rebound', prompt: 'UPDATED PROMPT BEFORE CLAIM' },
+    ]);
+    const runs = await baseStore.listRuns(job.id, 10);
+    assert.equal(runs[0]?.sessionId, 'codex.src.session-rebound');
+    assert.equal(runs[0]?.status, 'succeeded');
+
+    await engine.close();
+  }
+});
+
+test('R2 P1-B (SQLite & PGlite): recovery does NOT preempt active submitted operation; live owner settles maxRuns=1 cleanly and blocks next tick', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-cron-r2-p1-b-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  const dbCtx = makePgliteContext(pg, 'cron_r2_p1_b');
+
+  const backends: Array<{ label: string; open: () => Promise<CronStoreLike> }> = [
+    { label: 'sqlite', open: async () => new CronStore(dir) },
+    {
+      label: 'pglite',
+      open: async () => {
+        const s = new PostgresCronStore(dbCtx);
+        await s.init();
+        return s;
+      },
+    },
+  ];
+
+  for (const backend of backends) {
+    let nowMs = Date.parse('2026-12-27T19:00:00.000Z');
+    const storeA = await backend.open();
+    const storeB = await backend.open();
+    const operations = new Map<string, PluginOperationRecord>();
+    let releaseSendA!: () => void;
+    let sendAStarted!: () => void;
+    const sendAStartedPromise = new Promise<void>((r) => {
+      sendAStarted = r;
+    });
+    const sendCalls: string[] = [];
+
+    const hostA = makeCronHost({
+      operations,
+      onSend: async (sessionId, _prompt, requestId) => {
+        sendCalls.push(requestId);
+        // Journal marks operation actively `submitted` while send is in-flight
+        operations.set(requestId, {
+          requestId,
+          sessionId,
+          state: 'submitted',
+        });
+        sendAStarted();
+        await new Promise<void>((resolve) => {
+          releaseSendA = resolve;
+        });
+        const receipt = { nativeId: sessionId, sessionId };
+        operations.set(requestId, {
+          requestId,
+          sessionId,
+          state: 'completed',
+          receipt,
+        });
+        return receipt;
+      },
+    });
+    const hostB = makeCronHost({
+      operations,
+      onSend: async (sessionId, _prompt, requestId) => {
+        sendCalls.push(requestId);
+        return { nativeId: sessionId, sessionId };
+      },
+    });
+
+    const engineA = new CronEngine(storeA, hostA, { now: () => nowMs });
+    await engineA.start();
+    const job = await engineA.createJob({
+      name: `${backend.label} P1-B maxRuns=1`,
+      kind: 'cron',
+      cron: '*/5 * * * *',
+      timezone: 'UTC',
+      targetMode: 'existing-session',
+      sessionId: 'codex.src.target',
+      prompt: 'Run strictly once',
+      maxRuns: 1,
+    });
+
+    // Instance A claims & starts sending (op.state === 'submitted')
+    nowMs = Date.parse(job.nextRunAt!);
+    await engineA.tick();
+    await sendAStartedPromise;
+
+    // Instance B starts recovery while A is actively `submitted` -> MUST NOT preempt CAS to failed!
+    const recovery = await recoverRunningCronRuns({
+      store: storeB,
+      host: hostB,
+      now: () => nowMs + 1000,
+      misfireGraceMs: 60_000,
+    });
+    assert.equal(recovery.reconciledCount, 0);
+    assert.equal(recovery.runsToResume.length, 0);
+    const runsMidFlight = await storeB.listRuns(job.id, 10);
+    assert.equal(runsMidFlight[0]?.status, 'running');
+
+    // Now release A to finish normally
+    releaseSendA();
+    await engineA.waitForIdle();
+
+    const finalJob = await storeA.requireJob(job.id);
+    const finalRuns = await storeA.listRuns(job.id, 10);
+    assert.equal(finalRuns[0]?.status, 'succeeded');
+    assert.equal(finalJob.runCount, 1);
+    assert.equal(finalJob.enabled, false);
+    assert.equal(finalJob.nextRunAt, null);
+
+    // Advance past next schedule window -> must NOT fire again!
+    nowMs += 10 * 60_000;
+    await engineA.tick();
+    await engineA.waitForIdle();
+    assert.equal(sendCalls.length, 1, 'maxRuns=1 job must never fire a second time');
+
+    await engineA.close();
+    await storeB.close();
+  }
+});

@@ -24,7 +24,7 @@ import {
   validateTimezone,
 } from './schedule.ts';
 import { recoverRunningCronRuns } from './recovery.ts';
-import { snapshotJobPayload, type CronStoreLike } from './store-types.ts';
+import { getCronRunPayload, snapshotJobPayload, type CronStoreLike } from './store-types.ts';
 
 const DEFAULT_MISFIRE_GRACE_MS = 60_000;
 const DEFAULT_MAX_TIMER_SLICE_MS = 3_600_000;
@@ -616,10 +616,11 @@ export class CronEngine {
           : isInFlightSkip
             ? 'Skipped: previous run is still in progress'
             : null;
-        const payload = skipError ? null : snapshotJobPayload(job);
 
         let claim: Awaited<ReturnType<CronStoreLike['claimDueOccurrence']>>;
         try {
+          // Omit scan-time sessionId/payload so claimDueOccurrence derives and persists
+          // the authoritative snapshot from the locked latest job row inside the transaction.
           claim = await this.store.claimDueOccurrence({
             jobId: job.id,
             scheduledAt,
@@ -627,8 +628,6 @@ export class CronEngine {
             nextEnabled,
             operationId: skipError ? null : randomUUID(),
             status: skipError ? 'skipped' : 'running',
-            sessionId: skipError || job.targetMode === 'existing-session' ? job.sessionId : null,
-            payload,
             startedAt: nowIso,
             finishedAt: skipError ? nowIso : null,
             durationMs: skipError ? 0 : null,
@@ -650,8 +649,10 @@ export class CronEngine {
           continue;
         }
 
+        // Consume the exact authoritative snapshot persisted inside claimDueOccurrence.
+        const authoritativePayload = getCronRunPayload(claim.run) ?? snapshotJobPayload(claim.job);
         // Launch execution non-blocking so one slow runtime never stalls other scheduled jobs.
-        this.launchClaimedExecution(claim.job, claim.run, payload!, ownedToken!);
+        this.launchClaimedExecution(claim.job, claim.run, authoritativePayload, ownedToken!);
       }
     } finally {
       this.ticking = false;

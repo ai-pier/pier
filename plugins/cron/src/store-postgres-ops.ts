@@ -4,6 +4,7 @@ import { cronLimits } from './model.ts';
 import {
   rowToCronJob,
   rowToCronRun,
+  snapshotJobPayload,
   type ClaimDueOccurrenceInput,
   type ClaimDueOccurrenceResult,
   type CronJobRow,
@@ -184,8 +185,22 @@ export async function claimDueOccurrencePostgres(
         return { claimed: false };
       }
 
+      // Derive immutable sessionId & payload_json directly from the row-locked
+      // RETURNING job row so concurrent rebind/edit changes are never overwritten
+      // by a stale scan-time snapshot.
+      const claimedJob = rowToCronJob(updated.rows[0]);
       const runId = randomUUID();
-      const payloadJson = input.payload ? JSON.stringify(input.payload) : null;
+      const resolvedSessionId =
+        input.status === 'skipped' || claimedJob.targetMode === 'existing-session'
+          ? claimedJob.sessionId
+          : null;
+      const resolvedPayload =
+        input.status === 'running'
+          ? input.payload === null
+            ? null
+            : snapshotJobPayload(claimedJob)
+          : null;
+      const payloadJson = resolvedPayload ? JSON.stringify(resolvedPayload) : null;
       const inserted = await tx.query<CronRunRow>(
         `INSERT INTO ${tables.runsTable} (
           id, job_id, trigger, status, session_id, request_id,
@@ -197,7 +212,7 @@ export async function claimDueOccurrencePostgres(
           runId,
           input.jobId,
           input.status,
-          input.sessionId,
+          resolvedSessionId,
           input.operationId,
           input.scheduledAt,
           payloadJson,
@@ -225,7 +240,7 @@ export async function claimDueOccurrencePostgres(
 
       return {
         claimed: true,
-        job: rowToCronJob(updated.rows[0]),
+        job: claimedJob,
         run: rowToCronRun(inserted.rows[0]),
       };
     });

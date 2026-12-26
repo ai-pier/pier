@@ -912,3 +912,94 @@ test('R1 P2-1: SessionReplies logs digest_timeout (not masked by digest_aborted)
   // Clean up dangling test promises
   for (const r of resolvers) r();
 });
+
+test('R2 P1-C: stale running detail snapshot arriving after turn.completed never overwrites idle cache or blocks callback delivery', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-matters-r2-p1-c-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const store = new MattersStore(dir);
+  t.after(() => store.close());
+
+  const supId = 'codex.src.sup-r2-p1-c';
+  const childId = 'codex.src.child-r2-p1-c';
+  const matter = store.createMatter({ title: 'R2 P1-C Stale Detail Seq Guard' });
+  store.assignSession(matter.id, { sessionId: supId, role: 'coordinator' });
+  const del = store.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: supId,
+    childSessionId: childId,
+    goal: 'Do not overwrite idle with stale running detail',
+    dispatchMode: 'work',
+  });
+  store.transitionDelegation(del.id, {
+    status: 'reviewing',
+    lastChildActivity: 'idle',
+    pendingCallback: true,
+  });
+
+  let releaseStaleRead!: () => void;
+  let readStarted!: () => void;
+  const readStartedPromise = new Promise<void>((r) => {
+    readStarted = r;
+  });
+  let readAttempt = 0;
+  let sendCount = 0;
+
+  const host = {
+    listSessions: async () => ({
+      sessions: [makeSession(supId, { state: 'idle' }), makeSession(childId, { state: 'idle' })],
+      issues: [],
+    }),
+    readSession: async (sid: string) => {
+      readAttempt += 1;
+      if (sid === childId && readAttempt === 1) {
+        readStarted();
+        await new Promise<void>((resolve) => {
+          releaseStaleRead = resolve;
+        });
+        // Late stale detail snapshot still claims `running` even though turn.completed already arrived!
+        return makeDetail(makeSession(sid, { state: 'running' }));
+      }
+      return makeDetail(makeSession(sid, { state: 'idle' }));
+    },
+    readOperation: async () => undefined,
+    sendSystemMessage: async (sid: string) => {
+      sendCount += 1;
+      return { nativeId: sid, sessionId: sid, turnId: 'turn-r2-p1-c' };
+    },
+    emitPluginEvent: () => {},
+    notifyWorkspaceChange: () => {},
+    log: () => {},
+  } as unknown as PierPluginServerHost;
+
+  const engine = new RecursiveDelegationEngine(store, host, { coalesceMs: 10 });
+  t.after(() => engine.close());
+
+  // Start flushing supervisor; child detail read begins and pauses mid-flight.
+  const flushPromise = engine.flushSupervisor(supId);
+  await readStartedPromise;
+
+  // While the stale detail read is in-flight, child emits `turn.completed` (bumping sessionEventSeq & setting idle).
+  await engine.handleEvent({
+    cursor: 1,
+    type: 'turn.completed',
+    sessionId: childId,
+    agent: 'codex',
+    source: 'native',
+    observedAt: '2026-12-27T04:20:00.000Z',
+    turnId: 'child-turn-done',
+  });
+
+  // Release stale detail returning `running`: must NOT overwrite idle cache or block callback!
+  releaseStaleRead();
+  await flushPromise;
+
+  assert.equal(
+    sendCount,
+    1,
+    'callback must deliver once without being blocked by stale running detail',
+  );
+  const updated = store.requireDelegation(del.id);
+  assert.equal(updated.pendingCallback, false);
+  assert.equal(callback(updated).delivery?.phase, 'delivered');
+});

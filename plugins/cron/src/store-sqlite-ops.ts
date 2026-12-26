@@ -4,6 +4,7 @@ import { cronLimits, type CronJob, type CronRun } from './model.ts';
 import {
   rowToCronJob,
   rowToCronRun,
+  snapshotJobPayload,
   type ClaimDueOccurrenceInput,
   type ClaimDueOccurrenceResult,
   type CronJobRow,
@@ -64,8 +65,21 @@ export function claimDueOccurrenceSqlite(
       return { claimed: false };
     }
 
+    // Read the latest locked job row inside BEGIN IMMEDIATE so concurrent
+    // sessionId/prompt updates (e.g. rebind/edit preserving nextRunAt) are captured
+    // in the authoritative immutable run snapshot.
+    const job = getJobRow(db, input.jobId);
+    if (!job) {
+      db.exec('ROLLBACK');
+      return { claimed: false };
+    }
+
     const runId = randomUUID();
-    const payloadJson = input.payload ? JSON.stringify(input.payload) : null;
+    const resolvedSessionId =
+      input.status === 'skipped' || job.targetMode === 'existing-session' ? job.sessionId : null;
+    const resolvedPayload =
+      input.status === 'running' ? (input.payload === null ? null : snapshotJobPayload(job)) : null;
+    const payloadJson = resolvedPayload ? JSON.stringify(resolvedPayload) : null;
     try {
       db.prepare(
         `INSERT INTO cron_runs (
@@ -76,7 +90,7 @@ export function claimDueOccurrenceSqlite(
         runId,
         input.jobId,
         input.status,
-        input.sessionId,
+        resolvedSessionId,
         input.operationId,
         input.scheduledAt,
         payloadJson,
@@ -105,9 +119,8 @@ export function claimDueOccurrenceSqlite(
          )`,
     ).run(input.jobId, input.jobId, cronLimits.maxRunsRetainedPerJob);
 
-    const job = getJobRow(db, input.jobId);
     const run = getRunRow(db, runId);
-    if (!job || !run) {
+    if (!run) {
       db.exec('ROLLBACK');
       return { claimed: false };
     }
