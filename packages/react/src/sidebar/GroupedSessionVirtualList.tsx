@@ -21,6 +21,7 @@ export type GroupedVirtualRow =
       kind: 'session';
       key: string;
       groupKey: string;
+      groupTitle: string;
       session: Session;
     };
 
@@ -55,6 +56,7 @@ export function buildGroupedFlatRows(
           kind: 'session',
           key: `session:${group.key}:${session.id}`,
           groupKey: group.key,
+          groupTitle: group.title,
           session,
         });
       }
@@ -240,62 +242,41 @@ export function GroupedSessionVirtualList({
     [flatRows, offsets, totalHeight, viewport.scrollTop, viewport.height],
   );
 
-  // Segment the visible slice into group headers and contiguous `<ul className="session-list">` blocks
-  // so existing session-row CSS and ARIA list semantics remain intact.
-  const renderedBlocks: ReactNode[] = [];
-  let pendingSessions: Session[] = [];
-  let pendingGroupKey = '';
-  let blockIndex = 0;
-
-  const flushPendingSessions = () => {
-    if (pendingSessions.length === 0) return;
-    renderedBlocks.push(
-      <ul
-        className="session-list"
-        key={`list:${pendingGroupKey}:${blockIndex++}`}
-        data-group-key={pendingGroupKey}
-      >
-        {pendingSessions.map((session) => renderSessionItem(session))}
-      </ul>,
-    );
-    pendingSessions = [];
+  // Segment the visible slice into per-group `<section className="session-group" aria-label=...>`
+  // landmarks so ARIA region semantics, `.session-group` layout, and `<ul className="session-list">`
+  // structure all stay intact while still mounting only the bounded visible slice.
+  type VisibleGroupSegment = {
+    groupKey: string;
+    groupTitle: string;
+    header?: Extract<GroupedVirtualRow, { kind: 'group-header' }>;
+    sessions: Session[];
   };
+  const visibleSegments: VisibleGroupSegment[] = [];
 
   for (let i = startIndex; i < endIndex; i += 1) {
     const row = flatRows[i]!;
+    const lastSegment = visibleSegments[visibleSegments.length - 1];
     if (row.kind === 'group-header') {
-      flushPendingSessions();
-      renderedBlocks.push(
-        <div
-          className="session-group-head"
-          key={row.key}
-          data-testid="session-group-head"
-          data-group-key={row.groupKey}
-        >
-          <h2 className="session-group-title" title={row.title}>
-            <span>{row.title}</span>
-            <span className="session-group-count">{row.count}</span>
-          </h2>
-          <button
-            type="button"
-            className="session-group-toggle"
-            aria-label={row.title}
-            aria-expanded={!row.collapsed}
-            onClick={() => onToggleGroup(row.groupKey)}
-          >
-            <Icon name={row.collapsed ? 'chevronRight' : 'chevronDown'} size={12} />
-          </button>
-        </div>,
-      );
-    } else {
-      if (pendingSessions.length > 0 && pendingGroupKey !== row.groupKey) {
-        flushPendingSessions();
+      if (lastSegment && lastSegment.groupKey === row.groupKey) {
+        lastSegment.header = row;
+      } else {
+        visibleSegments.push({
+          groupKey: row.groupKey,
+          groupTitle: row.title,
+          header: row,
+          sessions: [],
+        });
       }
-      pendingGroupKey = row.groupKey;
-      pendingSessions.push(row.session);
+    } else if (lastSegment && lastSegment.groupKey === row.groupKey) {
+      lastSegment.sessions.push(row.session);
+    } else {
+      visibleSegments.push({
+        groupKey: row.groupKey,
+        groupTitle: row.groupTitle,
+        sessions: [row.session],
+      });
     }
   }
-  flushPendingSessions();
 
   return (
     <div
@@ -306,7 +287,41 @@ export function GroupedSessionVirtualList({
       data-mounted-rows={endIndex - startIndex}
       style={{ paddingTop: topSpacerPx, paddingBottom: bottomSpacerPx }}
     >
-      {renderedBlocks}
+      {visibleSegments.map((segment) => (
+        <section
+          className="session-group"
+          key={`group-section:${segment.groupKey}`}
+          aria-label={segment.groupTitle}
+          data-group-key={segment.groupKey}
+        >
+          {segment.header && (
+            <div
+              className="session-group-head"
+              data-testid="session-group-head"
+              data-group-key={segment.header.groupKey}
+            >
+              <h2 className="session-group-title" title={segment.header.title}>
+                <span>{segment.header.title}</span>
+                <span className="session-group-count">{segment.header.count}</span>
+              </h2>
+              <button
+                type="button"
+                className="session-group-toggle"
+                aria-label={segment.header.title}
+                aria-expanded={!segment.header.collapsed}
+                onClick={() => onToggleGroup(segment.header!.groupKey)}
+              >
+                <Icon name={segment.header.collapsed ? 'chevronRight' : 'chevronDown'} size={12} />
+              </button>
+            </div>
+          )}
+          {segment.sessions.length > 0 && (
+            <ul className="session-list" data-group-key={segment.groupKey}>
+              {segment.sessions.map((session) => renderSessionItem(session))}
+            </ul>
+          )}
+        </section>
+      ))}
     </div>
   );
 }
