@@ -63,11 +63,9 @@
   align-items: center;
 }
 
-.peval-run-picker select,
 .peval-field input,
 .peval-field textarea,
-.peval-manual-row input,
-.peval-manual-row select {
+.peval-manual-row input {
   background: var(--peval-surface);
   color: var(--peval-fg);
   border: 1px solid var(--peval-border);

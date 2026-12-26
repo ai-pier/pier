@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type { EvalPresetsResponse } from '../client.ts';
 import {
   pricingCatalogSchema,
@@ -12,6 +13,7 @@ import type { DiscoveredProvider } from '../provider-discovery.ts';
 
 export interface LauncherViewProps {
   locale: 'zh' | 'en';
+  theme?: 'light' | 'dark';
   presetsData: EvalPresetsResponse | null;
   providers: readonly DiscoveredProvider[];
   busy: boolean;
@@ -31,7 +33,14 @@ const samplePricingJson = JSON.stringify(
   2,
 );
 
-export function LauncherView({ locale, presetsData, providers, busy, onStart }: LauncherViewProps) {
+export function LauncherView({
+  locale,
+  theme = 'light',
+  presetsData,
+  providers,
+  busy,
+  onStart,
+}: LauncherViewProps) {
   const isZh = locale === 'zh';
   const [preset, setPreset] = useState<EvalPresetId>('quick');
   const [mode, setMode] = useState<EvalRunMode>('dry-run');
@@ -234,14 +243,19 @@ export function LauncherView({ locale, presetsData, providers, busy, onStart }: 
             onChange={(e) => setCustomProvider(e.target.value)}
             placeholder="providerId"
           />
-          <select
+          <PierSelect
+            ariaLabel={isZh ? '选择 Harness' : 'Select Harness'}
             value={customHarness}
-            onChange={(e) => setCustomHarness(e.target.value as EvalHarness)}
-          >
-            <option value="codex">codex</option>
-            <option value="claude">claude</option>
-            <option value="generic">generic</option>
-          </select>
+            variant="compact"
+            theme={theme}
+            locale={locale}
+            options={[
+              { value: 'codex', label: 'codex' },
+              { value: 'claude', label: 'claude' },
+              { value: 'generic', label: 'generic' },
+            ]}
+            onChange={(nextValue) => setCustomHarness(nextValue as EvalHarness)}
+          />
           <input
             type="text"
             value={customModel}

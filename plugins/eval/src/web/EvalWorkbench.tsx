@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { EvalClient, type EvalPresetsResponse, type EvalRequester } from '../client.ts';
 import type {
   AppliedProfileRecord,
@@ -170,18 +171,21 @@ export function EvalWorkbench({
           </p>
         </div>
         <div className="peval-run-picker">
-          <select
-            aria-label={isZh ? '选择评测批次' : 'Select Evaluation Run'}
+          <PierSelect
+            ariaLabel={isZh ? '选择评测批次' : 'Select Evaluation Run'}
             value={selectedRunId}
-            onChange={(e) => setSelectedRunId(e.target.value)}
-          >
-            <option value="">{isZh ? '— 选择历史批次 —' : '— Select Run —'}</option>
-            {runs.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.name} [{r.status}] ({r.passedUnits}/{r.totalUnits})
-              </option>
-            ))}
-          </select>
+            variant="compact"
+            theme={theme}
+            locale={locale}
+            options={[
+              { value: '', label: isZh ? '— 选择历史批次 —' : '— Select Run —' },
+              ...runs.map((r) => ({
+                value: r.id,
+                label: `${r.name} [${r.status}] (${r.passedUnits}/${r.totalUnits})`,
+              })),
+            ]}
+            onChange={(nextValue) => setSelectedRunId(nextValue)}
+          />
           <button
             type="button"
             className="peval-btn peval-btn-ghost"
@@ -216,6 +220,7 @@ export function EvalWorkbench({
         {tab === 'launcher' ? (
           <LauncherView
             locale={locale}
+            theme={theme}
             presetsData={presetsData}
             providers={providers}
             busy={busy}
