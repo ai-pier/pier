@@ -1439,7 +1439,10 @@ test(
     // Click badge -> opens right workbench side pane usage tab
     await page.locator('[data-testid="pier-usage-badge"]').click();
     await page.waitForSelector('[data-testid="pier-usage-sidepane"]', { timeout: 10_000 });
-    assert.ok(await page.locator('[data-testid="usage-sidepane-7d"]').isVisible());
+    await page.locator('[data-testid="usage-sidepane-7d"]').waitFor({
+      state: 'visible',
+      timeout: 10_000,
+    });
 
     // Open full-screen Usage workspace view from secondary "More" menu in nav rail
     const moreTrigger = page.locator('[data-testid="nav-more-views-trigger"]');
