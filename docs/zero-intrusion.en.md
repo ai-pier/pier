@@ -1,33 +1,33 @@
 # Zero-Intrusion Philosophy & Control-Plane Mechanics
 
-**English** · [简体中文](./zero-intrusion.md) · [Repository Home](../README.md) · [Matters Playbook](./matters.en.md) · [Architecture & Embedding](./architecture.md)
+**English** · [简体中文](./zero-intrusion.md) · [Workspace & `@session`](./workspace.en.md) · [Matters Playbook](./matters.en.md) · [Plugins](./plugins.en.md) · [Architecture](./architecture.md)
 
-A common frustration with agent wrappers and orchestration frameworks is silent context interference: hijacking native system prompts, injecting bulky workflow boilerplate on every turn, and mutating local CLI configuration files. That overhead shrinks the useful context window, breaks Prompt Cache (KV-Cache) reuse, and disrupts the native runtime's tuned tool-calling cadence.
+**AI Pier keeps the Control Plane outside in a local daemon + isolated SQLite, and returns a clean context window to your native model.** Zero edits to `~/.codex` or `~/.claude`, zero hidden prompts on everyday turns, and zero trace if you stop using Pier.
 
-**Zero-Intrusion is AI Pier's foundational design philosophy.** AI Pier separates the **Control Plane** from the **Context Plane**: delegation lifecycles, automatic callbacks, message queuing, native approvals, stall watchdogs, coordinator handovers, and plugins live in the external daemon and isolated storage, leaving your session context dedicated to your prompt, code, and native model reasoning.
+![Prompt-Hijacking Wrappers vs AI Pier Zero-Intrusion Control Plane](./images/zero-intrusion-compare.en.png)
+
+## 1. 30-Second Comparison: Wrappers vs AI Pier Control Plane
+
+| Dimension                  | Traditional Prompt-Hijacking Wrappers                       | AI Pier Zero-Intrusion Control Plane                                           |
+| -------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| **Native Files & Config**  | Mutates `~/.codex` / `~/.claude` or wraps native storage    | **Zero edits** — native runtimes remain SSoT; return to native CLI anytime     |
+| **Context & Prompt Cache** | Re-injects framework rules every turn, busting KV-Cache     | Standalone & `organize` = **strictly 0 bytes**, **95.1%–96.7%** cache hit rate |
+| **Multi-Agent Callbacks**  | Prompt-coached callbacks that drift or fall back to polling | External `matters.sqlite` state machine + runtime events + pull-first reads    |
+
+### Four-Tier Context Injection Boundaries
+
+| Session Mode                            | Hidden Prompt Overhead / Turn | Native Files | How Context & Collaboration Work                                                              |
+| --------------------------------------- | ----------------------------- | ------------ | --------------------------------------------------------------------------------------------- |
+| **Standalone native session** (default) | **Strictly 0 bytes**          | Untouched    | Verbatim passthrough to Codex, Claude Code, Agy, or ACP                                       |
+| **Matter `organize` mode** (default)    | **Strictly 0 bytes**          | Untouched    | Grouping lives only in isolated `matters.sqlite`; 0 bytes in context                          |
+| **Matter `collaborate` mode** (opt-in)  | **One-time compact pointer**  | Untouched    | Turn 1 adds a compact `<pier-matter>` pointer (or `coordinatorHint`); turns 2..N = 0          |
+| **Cross-session `@mention`** (explicit) | **Only when you type `@`**    | Untouched    | Controlled by `mode` (`auto` / `reference` / `summary`); lightweight ref on same-device / MCP |
+
+> **Verified Telemetry**: Across 182,196 measured local calls, standalone and `organize` sessions sustain **95.1%–96.7%** Prompt Cache read hit rates — matching direct native CLI usage.
 
 ---
 
-## 1. At a Glance: Four-Tier Context Injection Boundaries
-
-AI Pier enforces strict, auditable boundaries for every session mode:
-
-| Session Mode                            | Hidden Prompt Overhead per Turn | Native Files & Config             | How Context & Collaboration Work                                                                         |
-| --------------------------------------- | ------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| **Standalone native session** (default) | **Strictly 0 bytes**            | Untouched; native runtime is SSoT | Prompts and images pass verbatim to Codex, Claude Code, Agy, or ACP, preserving reasoning & KV-Cache     |
-| **Matter `organize` mode** (default)    | **Strictly 0 bytes**            | Untouched; grouping is external   | Membership lives only in isolated `matters.sqlite`; zero bytes are written into session context          |
-| **Matter `collaborate` mode** (opt-in)  | **One-time compact pointer**    | Untouched; memory is external     | Turn 1 (or role promotion) adds a compact `<pier-matter>` pointer (or `coordinatorHint`); turns 2..N = 0 |
-| **Cross-session `@mention`** (explicit) | **Only when you type `@`**      | Untouched; server-authorized      | Controlled explicitly by `mode` (`auto` / `reference` / `summary`); lightweight ref on same-device / MCP |
-
-> **Verified Telemetry**: Across 182,196 measured local calls, standalone and `organize` sessions sustain **95.1%–96.7%** Prompt Cache (KV-Cache) read hit rates — matching direct native CLI usage. Stop AI Pier at any moment and reopen the exact same thread in `~/.codex`, `~/.claude`, or your native app with zero lost history.
-
----
-
-## 2. How Automatic Callbacks Work: Event-Driven State Machine
-
-Many multi-agent wrappers rely on prompt coaching — repeating instructions inside the LLM prompt telling child agents to call a webhook or emit a sentinel token when finished. As threads grow long, models drift, callbacks silently drop, and supervisors fall back to wasteful polling loops.
-
-AI Pier implements deterministic callbacks in the control plane using a **durable state machine, native runtime event observation, and a coalescing batch window**:
+## 2. Event-Driven Automatic Callbacks: State Machine, Zero Prompt Coaching
 
 ```mermaid
 sequenceDiagram
@@ -48,16 +48,14 @@ sequenceDiagram
 
 ### Four Source-Grounded Mechanisms
 
-1. **Durable lifecycle state in isolated `matters.sqlite`**: Every dispatched task (`delegation`) is persisted outside the core database with seven explicit lifecycle states (`active`, `reviewing`, `waiting-approval`, `needs-human`, `paused-by-human`, `completed`, `cancelled`). Across daemon restarts, active delegations and batch deadlines recover cleanly from disk without relying on in-memory state or model recall.
-2. **Direct observation of native runtime transitions**: `RecursiveDelegationEngine` listens to real activity streams emitted by native runtime adapters, distinguishing active execution (`running`), pending background work (`waiting`), settled turns (`idle`), native approval prompts (`waiting-approval`), and terminal failures (`failed`). Child sessions focus purely on their engineering task without memorizing callback commands, while native approval prompts mirror straight to `waiting-approval` so approval authority stays with the human.
-3. **Non-interrupting coalescing & batch window (`coalesceMs` and `callbackBatchWindowMs`)**: While the coordinator is `running` or `waiting-approval`, finished child receipts queue silently in the control plane without interrupting your active conversation. When parallel siblings finish around the same time, `computeCallbackBatchDelay` merges their structured receipts (`receipt`, `doneWhen` checklist items, and concise digests) within the Matter's `callbackBatchWindowMs` window (`0..60_000 ms`, base debounce `coalesceMs = 800 ms`) into a **single** `<pier-matter-events>` wakeup; urgent events (`waiting-approval`, `needs-human`, or explicit escalations) and the final running sibling (`no_running_siblings`) flush immediately.
-4. **Control-plane stall watchdog (`stallTimeoutMs`) & round circuit breaker (`maxAutoRounds`)**: `StallWatchdog` tracks substantive child progress (`reply`, `turn_completed`, `note`, `checklist`) on an external daemon timer and alerts or escalates past `stallTimeoutMs` using **zero LLM polling turns**. Reaching `maxAutoRounds` (default `20`, configurable `0..100`) trips cleanly into `needs-human`, surfacing a structured decision card for human sign-off.
+1. **Durable lifecycle state in `matters.sqlite`**: Tracks seven explicit delegation states (`active`, `reviewing`, `waiting-approval`, `needs-human`, `paused-by-human`, `completed`, `cancelled`) outside the core DB; restarts recover cleanly.
+2. **Direct native runtime observation**: `RecursiveDelegationEngine` listens to real adapter streams (`running`, `waiting`, `idle`, `waiting-approval`, `failed`). Children never memorize callback scripts, and native approvals map directly to human sign-off.
+3. **Non-interrupting coalescing window**: Receipts queue silently while the coordinator is busy, then merge within `callbackBatchWindowMs` (`0..60_000 ms`, base debounce `coalesceMs = 800 ms`) into a **single** `<pier-matter-events>` wakeup. Urgent events and the final sibling (`no_running_siblings`) flush immediately.
+4. **Stall watchdog & round circuit breaker**: `StallWatchdog` monitors substantive progress (`reply`, `turn_completed`, `note`, `checklist`) with **zero LLM polling turns**; reaching `maxAutoRounds` (default `20`) trips cleanly to `needs-human`.
 
 ---
 
-## 3. How Multi-Agent Collaboration & Shared Memory Work: Pull-First
-
-To keep multi-session coordination crisp without pasting multi-kilobyte project briefs into every prompt, AI Pier combines **externalized storage, one-time compact pointers, and on-demand reads**:
+## 3. Multi-Agent Shared Memory: One-Time Pointer + Pull-First
 
 ```mermaid
 flowchart LR
@@ -76,31 +74,27 @@ flowchart LR
   P2 -->|"Writes concise outcomes<br/>matter_session_note / matter_memory_upsert"| CP
 ```
 
-1. **One-time compact `<pier-matter>` role pointer**: Only opt-in `collaborate` sessions (coordinators and dispatched children) receive a compact `<pier-matter>` block on turn 1 or the first turn after role promotion, carrying only Matter identity, role, goal, `doneWhen` checklist, and up to 12 `memory_keys` identifiers. Promoting an existing thread in place returns a concise `coordinatorHint` in the tool receipt and marks the session introduced so the next user turn skips duplicate injection; the Web UI collapses the header into a tidy pill, and turns 2..N carry zero repeated background text.
-2. **Pull-on-demand shared memory and peer transcripts**: Architecture decisions, repository rules, and milestones live in external `matters.sqlite` shared memory, while concise child summaries and structured `receipt` objects live in the session roster. Agents fetch context only when needed through read-only tools — `matter_context` (with `onlyActive` and `query` filters) and `session_read` (with `recentTurns` windowing and `ifRevision` checks); runtimes without MCP use the equivalent CLI commands `pier matter show` and `pier read`.
-3. **Explicit user-controlled cross-session `@mention` scope**: Regular sessions stay silent and Pier never splices sibling transcripts behind the scenes. When you explicitly type `@` or pass `--mention <sessionId[:auto|reference|summary]>`, `resolveMentionSummaryNeed` authorizes every target (`authorizeMention`) and resolves according to the requested mode: `auto` (default) sends a lightweight `reference` on the same device or when the receiver has Pier MCP enabled and attaches a timeout-bounded concise digest only across devices without MCP; `reference` forces a lightweight reference with zero digest text; `summary` explicitly attaches a concise digest of the target session's latest exchange.
+- **One-time `<pier-matter>` pointer**: Only opt-in `collaborate` sessions receive a compact turn-1 pointer (Matter ID, role, goal, `doneWhen`, up to 12 `memory_keys`); the Web UI collapses it into a clean pill and turns 2..N carry zero repeats.
+- **Pull-on-demand memory & transcripts**: Agents read only what they need via `matter_context` (`onlyActive`, `query`) and `session_read` (`recentTurns`, `ifRevision`), or CLI equivalents `pier matter show` and `pier read`.
+- **Server-authorized `@mention`**: Every target is checked by `authorizeMention`; `auto` passes a lightweight `reference` on the same device or with MCP enabled, attaching a concise digest only across devices without MCP.
 
 ---
 
-## 4. Clean Separation Between Control Plane and Plugins
+## 4. Control-Plane Guarantees & Hard Plugin Isolation
 
-Beyond callbacks and shared memory, AI Pier places every reliability and coordination primitive in the daemon control plane while keeping plugins strictly decoupled from the core substrate:
+| Capability                  | Implementation & Runtime Behavior                                                                      | Why It Stays Outside Prompts                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| **Queued Sending**          | `SessionQueueManager` persists follow-ups in SQLite and drains on turn settle                          | Event-driven draining with zero wasted turns                                    |
+| **Idempotent Delivery**     | UUID `requestId` + per-session write locks + `SendJournal`; timeouts return `delivery_unknown`         | Prevents blind retries and duplicate edits                                      |
+| **Process Fault Isolation** | Adapters run inside detached `runtime-broker` (`0600` Unix socket) with drain-replace                  | One wedged runtime never downs siblings                                         |
+| **Atomic Handover**         | `matter_handover` switches coordinator and open delegations in one transaction (`409` on stale writes) | Transactional DB guardrail prevents dual leads                                  |
+| **Hard Plugin Isolation**   | Static guards forbid Core / Daemon / SDK / Web from hardcoding any plugin ID                           | Official plugins mount via `PierPlugin v1`; core stays 100% intact without them |
 
-| Control-Plane Capability        | Implementation & Runtime Behavior                                                                                                                                                   | Why It Stays Outside Prompts                                                   |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| **Queued Sending**              | `SessionQueueManager` persists queued follow-ups in SQLite and drains them in order once the active turn settles                                                                    | Queueing and draining run on daemon events with zero wasted model turns        |
-| **Idempotent Delivery**         | Every write carries a UUID `requestId` guarded by per-session write locks & `SendJournal`; uncertain timeouts return `delivery_unknown`                                             | Eliminates blind retries that risk duplicate edits or repeated shell commands  |
-| **Process Fault Isolation**     | Native adapters run inside a detached `runtime-broker` (`0600` Unix socket); daemon reloads reconnect and drain-replace cleanly                                                     | Active turns survive restarts and one wedged runtime never takes down siblings |
-| **Atomic Coordinator Handover** | `matter_handover` reassigns the coordinator role and all open delegations in one transaction, rebinding callbacks and rejecting stale dispatches with `409 coordinator_handed_over` | Enforced by transactional DB guardrails preventing dual-coordinator collisions |
-| **Hard Plugin Isolation**       | Static test guards forbid Core (`@ai-pier/core`), Daemon, SDK, React/Vue, and Web from hardcoding any concrete plugin ID or term                                                    | All 10 official plugins mount outside native sessions via `PierPlugin v1`      |
-
-> Core and the 10 official plugins (`matters`, `terminal`, `preview`, `files`, `git`, `screen`, `cron`, `usage`, `notify`, `sync`) remain strictly layered. Disabling any plugin — or bootstrapping with zero plugins via `npx -y @ai-pier/setup --minimal` — leaves native chat, cross-device `@session`, and multi-device control 100% intact. Optional extensions (such as `@ai-pier/plugin-succession` or custom third-party plugins) mount through the exact same external control-plane contracts.
+> Core runs standalone with zero plugins (`npx -y @ai-pier/setup --minimal`). All official plugins (`matters`, `terminal`, `preview`, `files`, `git`, `screen`, `cron`, `usage`, `notify`, `sync`, plus optional `world`) mount through the exact same external control-plane contracts.
 
 ---
 
 ## 5. Verification Checklist (for Humans & Agents)
-
-Inspect your running instance's zero-intrusion and isolation boundaries at any time:
 
 ```sh
 # 1. Inspect installed plugins (core works standalone with 0 plugins)
@@ -116,9 +110,4 @@ pier send <sessionId> "Add a regression test based on that trace" --mention <pee
 pier plugin remove matters && pier connect --restart
 ```
 
-Further reading:
-
-- [Architecture, Lifecycle & Embedding](./architecture.md) (the Interactive Architecture portal also lets you compare Standalone vs. Matters Collaboration payloads live)
-- [Matters, Shared Memory & Coordinator Playbook](./matters.en.md)
-- [Using the Workspace & `@session` Mentions](./workspace.en.md)
-- [PierPlugin v1 & 10 Official Plugins](./plugins.en.md)
+Continue reading: [Using the Workspace & `@session`](./workspace.en.md) · [Matters Playbook](./matters.en.md) · [PierPlugin v1 & Plugins](./plugins.en.md) · [Architecture & Embedding](./architecture.md)

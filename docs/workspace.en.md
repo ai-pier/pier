@@ -1,131 +1,89 @@
 # Using the Workspace & Single-Session Sharing
 
-**English** · [简体中文](./workspace.md) · [Home](../README.md) · [Multi-Device Pairing](./multi-device.en.md)
+**English** · [简体中文](./workspace.md) · [Zero-Intrusion](./zero-intrusion.en.md) · [Matters Playbook](./matters.en.md) · [Multi-Device](./multi-device.en.md) · [Plugins](./plugins.en.md)
 
-## Opening the Workspace
+**One unified desktop and mobile workspace uniting your Codex, Claude Code, and Agy sessions across machines**: everyday chat, cross-device `@session` handoff, Matter coordination, and mobile approvals out of the box.
 
-Run `pier open` (or `pnpm open` from source) on the machine running Pier. By default, Pier safely listens on loopback `http://127.0.0.1:4477`.
+| Workflow Stage                     | What You Get                                                                                            | Entry Point                                                                      |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| **High-Concurrency Console**       | Filter 1,000+ sessions by time/project/device, triage `Needs Attention`, unified model & permission bar | Local `pier open` / **Console**                                                  |
+| **Cross-Device `@session` & Mesh** | Type `@` in Mac Codex to pull context from a Linux devbox Agy/Claude thread with zero copy-paste        | Type `@` in composer / `/examples/`                                              |
+| **Matters & Mobile Ready**         | Parallel coordinator tracks + install as a phone PWA over LAN QR or zero-server Tailscale               | [Matters Playbook](./matters.en.md) · [Tailscale](./zero-server-tailscale.en.md) |
 
-- **Remote SSH Devbox**: Run `npx -y @ai-pier/setup` (or paste `npx -y @ai-pier/setup --json` to your Agent) — it detects SSH automatically, prints your real copy-ready `ssh -N -L ...` port-forward command plus a 10-minute one-time login link, and notes that VS Code / Cursor / Antigravity Remote-SSH usually auto-forwards port `4477`. To skip port forwarding entirely on personal devices, run `pier expose tailscale` + `pier open --tailscale --print`.
-- **Local macOS Approval**: Open `http://127.0.0.1:4477`, click **Confirm on this Mac**, and match the confirmation code in the system prompt. Approved browsers stay signed in for 30 days.
-- **Remote HTTPS Access**: Put Pier behind an HTTPS reverse proxy (supporting WebSocket upgrade for `/api/device-link` and unbuffered SSE for `/api/events`). You can sign in either via:
-  - **Workspace Password**: Auto-generated on first boot; view it with `pier password` (or inside **Devices**). Sessions persist for 30 days.
-  - **One-Time Invite Link**: Run `pier open --origin https://pier.example --print` (valid 10 minutes, single-use).
-- **Zero-Dependency Showcase**: Visit `/examples/` anytime to explore cross-device `@session` context handoff, the 1,000+ session console, and all-to-all Mesh collaboration with simulated multi-device sessions and zero private API calls.
+![High-concurrency workspace Console with cross-device @session context](./images/showcase-console.en.png)
 
-## Install AI Pier
+_Figure 1: High-concurrency Console — source filters and `Needs Attention` queue on the left; live `@session` context, interactive HTML previews, action cards, and unified execution controls on the right._
 
-Open the workspace at `http://127.0.0.1` or an HTTPS address. Click **Install** in the desktop sidebar or press `⌘K` / `Ctrl+K` and search for “Install”. If the browser offers an install prompt, it opens directly. Otherwise, the **Install AI Pier** guide opens over your current session. After installation, the sidebar button disappears. You can still search for **Install on phone** in the command palette. In Safari on macOS, use **File → Add to Dock**.
+![All-to-all cross-device Mesh collaboration view](./images/showcase-mesh.en.png)
 
-On your phone, tap the install card at the top of **More** to open the full-screen guide. Tap **×** or use the system Back action to return to **More**.
+_Figure 2: Multi-device Mesh — sessions across your Mac workstation, Linux devbox, and load node linked on one canvas for instant context inspection and cross-review._
 
-When you return after your browser confirms certificate trust or open the workspace from step 3 of the QR guide, the installation guide opens once you're signed in. Close it or tap **Dismiss** to keep it from reopening on refresh.
+---
 
-- **This computer**. If built-in LAN HTTPS needs approval, click **Download and copy command**. Run the command in your terminal, then quit and reopen the browser to install. You only need to do this once per computer.
-- **Phone**. On a trusted computer, an administrator can enable managed LAN HTTPS in **Devices** and click **Install on computer / phone**. The guide opens on **Phone** and generates a QR code. Switching targets in the same dialog keeps the current code. Connect the phone to the same trusted LAN and scan with its camera. Switch from WeChat or Lark to the system browser.
-  - On iPhone, allow the profile download in Safari. Install it in **Settings → Profile Downloaded**, then [enable full trust](https://support.apple.com/en-us/102390) in **General → About → Certificate Trust Settings**. Return to the workspace and tap **Share → Add to Home Screen**.
-  - On Android, set a screen lock and download the `.crt` file. Use `.cer` if the file is greyed out. Search Settings for **CA certificate** or **Install from storage** on Huawei and Honor. Import the file, quit and reopen the browser, then select **Install app** or **Add to Home screen**.
+## 1. Opening the Workspace & Installing on Phone
 
-QR setup requires a managed private IPv4 listener. The temporary HTTP link lasts 180 seconds, with up to 20 views, 6 downloads and 32 requests total. Refreshing the code, generating another code after reopening the guide, or disabling LAN access invalidates the old link. Use only a trusted network. Administrators can run `pier expose lan ca` on the host to view the fingerprint or `pier expose lan ca --out ./ai-pier-root-ca.crt` to export the certificate for transfer over a trusted channel.
+- **Local Access**: Run `pier open` (listens safely on `http://127.0.0.1:4477`). On macOS, click **Confirm on this Mac** for a 30-day browser approval. Over HTTPS, sign in with the auto-generated password (`pier password`, 30-day session) or a 10-minute invite link (`pier open --origin https://pier.example --print`).
+- **Remote SSH Devbox**: Run `npx -y @ai-pier/setup` (or paste `npx -y @ai-pier/setup --json` to your Agent) — it detects SSH automatically and prints a copy-ready `ssh -N -L ...` tunnel plus one-time login link (VS Code / Cursor / Antigravity Remote-SSH usually auto-forward `4477`). To skip port forwarding on personal devices, see [Zero-Server Tailscale Access](./zero-server-tailscale.en.md).
+- **Install as Desktop / Phone App (PWA)**:
+  - **Computer**: Click **Install** in the sidebar or search "Install" in `⌘K` / `Ctrl+K` (Safari on macOS: **File → Add to Dock**).
+  - **Phone**: Enable managed LAN HTTPS in **Devices** on a trusted host and click **Install on computer / phone** to scan the QR code (switch from in-app browsers to your system browser). On iPhone, install the Safari profile, [enable full trust](https://support.apple.com/en-us/102390) in **General → About → Certificate Trust Settings**, and **Add to Home Screen**. On Android, import the `.crt` (or `.cer`) CA certificate, restart the browser, and choose **Install app**. Temporary QR links expire after 180 seconds; run `pier expose lan ca` to inspect or export the root CA.
+- **Mobile Navigation**: Session list is the root page (long-press rows for actions; bottom bar switches Console / Search / More). The 52 px detail header houses Back, title/status, Tools (3-column bottom sheet), and **⋯** (including **Outline** jump-to-prompt).
+- **Zero-Config Showcase**: Visit `/examples/` anytime to try Console and Mesh with simulated multi-device sessions.
 
-When the browser reports a certificate error and live updates repeatedly fail, open **Certificate help** in the banner. Direct download is available only for the active managed origin. The built-in listener supports HTTP/2 and uses HTTP/1.1 for WebSocket upgrades. Returning to the foreground checks the last event or heartbeat and resumes from the saved cursor if needed.
+---
 
-## Navigate on a phone
+## 2. Minimalist Rail, Right Workbench & `@session` Mentions
 
-The session list is the root page. Long-press a session row for its actions. Use the bottom tab bar for Console, Search and More. Open **More → Settings** for preferences or choose Devices, Model providers or Plugin management on More. Tap the floating **New chat** button to start a conversation.
+- **Minimalist Left Rail**: Keeps **Console** plus up to 3 primary plugin views (e.g. `@ai-pier/plugin-cron` Automations) up front; secondary views (e.g. `@ai-pier/plugin-usage`) tuck neatly under **More** and the **`⌘K` / `Ctrl+K`** Command Palette.
+- **Unified Right Workbench (`PierSidePane`)**: Click **Tools** to dock session plugins (Terminal, Files, Git, Browser Preview, Remote Screen), drag the divider to resize, and attach logs, code quotes, or screenshots straight to your draft.
+- **First-Class `@session` Mentions**:
+  - Type `@` or click the `@` button in any composer or New Session modal — candidates prioritize same Matter, same directory, running status, and same device;
+  - Drafts and bubbles render crisp `@SessionTitle` chips; click any chip to peek live output in a side drawer;
+  - Same-device or MCP-enabled targets receive a lightweight pure reference (zero token bloat); cross-device non-MCP targets automatically get a concise latest-conclusion digest. Override explicitly via `--mention <id[:auto|reference|summary]>`. Share guests are blocked (`403`).
 
-The 52 px detail header has three touch areas. Use the left arrow to go back, the center for title and status, and the right for Tools and **⋯**. Available tools open in a three-column bottom sheet. System or browser Back unwinds open overlays before leaving the conversation. Choose **⋯ → Outline** to jump to a prompt. With at least three prompts, a floating Outline button also appears alongside the jump to latest control when you scroll up.
+> See how standalone sessions stay strictly 0-byte injected in [Zero-Intrusion Philosophy & Control-Plane Mechanics](./zero-intrusion.en.md).
 
-## Name a session
+---
 
-Choose **⋯ → Rename session** in the conversation. Save a display title of up to 160 characters. Choose **Reset to default** or save an empty field to restore the runtime title. The public session ID stays the same.
+## 3. Creating, Continuing, Renaming & Timeline Ergonomics
 
-```sh
-pier create --agent codex --cwd "$PWD" --title "Release review" --text "Review the release notes"
-pier rename "$SESSION_ID" "Final review"
-pier rename "$SESSION_ID" --reset
-```
+- **New & Follow-Up Sessions**: Click **New** to browse auto-discovered directories and configure Runtime, Provider gateway, live upstream Model, reasoning effort, and permission mode in one unified panel. Attach up to 4 images per message (4 MiB each, 8 MiB total; drafts persist per session).
+- **Rename Sessions**: Choose **⋯ → Rename session** (up to 160 chars) or reset to default without changing the public session ID. CLI: `pier create --agent codex --cwd "$PWD" --title "Release review" --text "..."` / `pier rename "$SESSION_ID" "Final review"` / `pier rename "$SESSION_ID" --reset`.
+- **Native Runtime Ownership**: Claude Code sessions open in another terminal show read-only until that client exits; Codex sessions support `read-only`, `ask`, `auto`, and `full-access` modes, live `turn/steer`, interruption, and native approval cards when write ownership is confirmed.
+- **Long-Thread Reading**: Scrolling up auto-loads earlier history with zero-jump anchoring; multiple `phase: 'final_answer'` replies within one `turnId` split into top-level bubbles while `commentary` stays folded under work steps. Supports sandboxed HTML previews and interactive cards.
 
-Set `SESSION_ID` to the ID returned by the first command before running either rename command. The SDK accepts `title` in the options for `create` and the input for `createWorkspaceSession`. Call `renameSession(sessionId, title)` or pass `null` to reset. MCP `workspace_session_create` accepts an optional top-level `title`.
+---
 
-## Minimalist Navigation Rail & Unified Right Workbench
+## 4. Model Providers & Proxy API Gateways (Native ↔ Proxy)
 
-On desktop, the header adapts to the width of the conversation pane, including in split view. Open the outline from the header button. Use **⋯** for session details, sharing, renaming and Search and commands. When space is tight, plugin information moves into the menu.
+Beyond native CLI authentication, Pier manages **ProviderProfiles** for switching between native launch and local/remote proxy gateways (**Claude Code** & **Codex CLI**):
 
-- **Minimalist Left Rail**: In live workspace mode, the primary rail focuses on high-frequency views — **Console (`会话`)** plus up to 3 primary plugin views (such as **Automations (`定时任务`)** when `@ai-pier/plugin-cron` is installed). Lower-frequency workspace views (such as `@ai-pier/plugin-usage` Token analytics registered with `placement: 'secondary'`) are grouped neatly under the bottom-left **More (`更多`)** menu and indexed automatically in the **`⌘K` / `Ctrl+K`** (or `Mod+Shift+P`) Command Palette. (In the interactive `/examples/` showcase, **Mesh (`协作网`)** and the bottom-left **API (`底座`)** drawer remain available for exploration.)
-- **Tools** opens the available plugin tabs for this session. Drag the divider to resize the right workbench while keeping the conversation in view.
-- **High-Concurrency Console**: Built for 1,000+ sessions and everyday cross-device context handoff (e.g. typing `@` inside a Mac Codex session to reference a Linux devbox Agy / Claude session). Unified chronological list with collaboration tags, custom filter menus (by Time, Project, or Device), a focused `Needs Attention` queue (active approvals/inputs + recent failures within 72h, with persistent cross-device dismissal), and a unified Execution Panel (Runtime · Provider · Model · Permission Mode). Press `⌘/Ctrl + Enter` to send.
+1. **Pluggable Extensions & Dual-Protocol Templates**: Install `ProviderExtension` v1 packages via `pier provider extension add <pkg|path>` (dynamic `resolveCredentials`, upstream `listModels`, cross-protocol `translators`), or use built-in dual-protocol templates in **Gateways** for **Magpie** (`127.0.0.1:3425`), **CLIProxyAPI** (`127.0.0.1:8317`), **LiteLLM** (`127.0.0.1:4000`), or a custom endpoint — verified against upstream `/models` before saving.
+2. **Per-Protocol Default Gateway**: Star any gateway (or run `pier provider default <id>`) to route new sessions for that `wireApi` without ever hijacking existing native sessions; clear anytime (`pier provider default --clear`).
+3. **Fork-on-Switch Confirmation**: Switching providers on an existing session prompts to fork a new thread while leaving the original history untouched (`409 fork_required` on in-place API overrides).
+4. **Zero Native Config Mutation**: Proxy settings inject per child process only — never modifying `~/.codex/config.toml` or `~/.claude/settings.json`.
 
-## First-Class `@session` Mentions
+---
 
-Reference peer sessions across machines without copying opaque session IDs:
+## 5. Usage Dashboard, Single-Session Sharing & Embedding
 
-- **Type `@` or click the `@` toolbar button** inside any composer or the New Session modal — candidates automatically prioritize sibling title prefixes, same working directory, running status, and same device.
-- **Clean inline chips & live preview**: Drafts and sent bubbles render crisp `@SessionTitle` chips (hiding the raw machine envelope); clicking any chip opens a live slide-over preview drawer without losing your place.
-- **Silent smart resolution**: On the same device or when the receiver has Pier MCP enabled, Pier sends a lightweight pure reference (zero token bloat); when mentioning a session on another machine from a non-MCP session, the hub automatically attaches a concise latest-conclusion digest. Developers can explicitly override via CLI (`--mention <id[:auto|reference|summary]>`), SDK, or MCP. Single-session share guests are blocked (`403`).
+- **Usage & Quota**: With `@ai-pier/plugin-usage` enabled, open **More → Usage** to track per-device remaining quota bars, reset countdowns, and CSV/JSON exports.
+- **Single-Session Password Sharing**: Choose **⋯ → Share** inside any session, pick **Read-Only (default)** or **Allow Reply** (host approvals always disabled), set expiration (`24h` / `7d` / `Never`) and password (≥ 6 chars), and share `/share/<id>`. Guests see an isolated single-session view with redacted `cwd`; rotate or revoke anytime via the dialog or `pier share`.
+- **Reusable Components**: Embed `MessageFlow` in React 19 or Vue 3 (live Vue preview at `/vue/#session=<id>`), or build custom UIs with headless `selectExchanges` — see [Architecture & Embedding](./architecture.md).
 
-> To see how AI Pier keeps standalone sessions strictly 0-byte injected while powering event-driven callbacks and pull-first collaboration in the control plane, read [Zero-Intrusion Philosophy & Control-Plane Mechanics](./zero-intrusion.en.md).
+---
 
-## Creating & Continuing Native Sessions
+## 6. Environment Configuration
 
-Click **新建 (New)** to start a session on the local machine or any online paired node that supports collaborative creation:
-
-- Browse auto-discovered local directories (with recent workspace shortcuts) instead of typing full paths manually.
-- Use the same unified Execution Panel as the thread composer to pick Runtime, Provider gateway, live upstream Model, reasoning effort, and permission mode.
-- Toggle cross-device MCP collaboration (`pierMcp`), attach up to 4 images per message (up to 4 MiB each, 8 MiB total), and `@mention` existing sessions right in the opening prompt.
-
-Native runtimes always retain ownership: if a Claude Code session is open in another terminal, Pier displays it read-only until that client exits; Codex sessions support standard **`read-only`**, `ask`, `auto`, and `full-access` permission modes, live steering (`turn/steer`), interruption, and native approval cards when write ownership is confirmed.
-
-## Reading History & Multi-Answer Timeline
-
-- **Zero-Jump Auto-Load History on Upward Scroll**: Scrolling up toward the top of a long transcript automatically loads earlier history pages with zero-jump scroll anchoring (in Pier Web, React `<PierSessionEmbed />`, and the Vue preview), eliminating manual load-more clicks.
-- **Top-Level Multi-Answer Rendering (`final_answer` vs. `commentary`)**: Whenever a single native `turnId` emits multiple distinct formal replies (`phase: 'final_answer'`, such as background task or subagent wakeups), each reply splits into its own top-level exchange instead of being folded into "Worked" (`已工作`). Progress commentary (`phase: 'commentary'`) remains cleanly folded under work steps, and inline text + images render together inside the same bubble across all 4 official runtimes.
-
-## Model Providers & Proxy API Gateways (Native ↔ Proxy)
-
-Beyond native CLI authentication, Pier provides first-class **ProviderProfile** management so developers can rapidly assemble and switch between **native launch** and **local/remote proxy API gateways** (such as a local LiteLLM/router gateway, Anthropic Messages gateways, or OpenAI Responses gateways). Phase 1 ships with full native adapter support for **Claude Code** and **Codex CLI**:
-
-1. **Extension-First, Per-`wireApi` Default Gateways & Dual-Protocol Templates**:
-   - **Pluggable Extensions (`provider-extensions.json`)**: Mirroring `runtimes.json`, install and register any external or private `ProviderExtension` v1 module in one command via `pier provider extension add <npm-pkg|local.tgz|local-path>` (`--registry`, `--upgrade`) with dynamic launch-time credentials (`resolveCredentials`), custom upstream model discovery (`listModels`), and optional cross-protocol `translators`.
-   - **Dual-Protocol Quick Templates**: Switch to Dual-Protocol mode inside **Gateways (`通道`)** to add paired Codex CLI (`openai-responses`) + Claude Code (`anthropic-messages`) channels in one click using built-in templates for **Magpie** (`127.0.0.1:3425`), **CLIProxyAPI** (`127.0.0.1:8317`), **LiteLLM** (`127.0.0.1:4000`), or a **Custom Dual-Protocol Gateway**.
-   - **Verified Custom Gateways**: Open **Gateways (`通道`)** on the left rail to add any custom gateway (`wireApi`, `baseUrl`, env/inline/no-auth credentials, and optional custom headers). Clicking **Verify & Fetch Models** or **Verify & Save** probes connectivity, auth, and upstream `/models` before saving (with an explicit override for offline/non-standard endpoints).
-   - **Per-Protocol Default Gateways (One-Click Star)**: Click the **star** icon on any proxy gateway (or run `pier provider default <id>`) to make it the default for its `wireApi`. Newly created Codex / Claude Code sessions automatically use the starred gateway without ever hijacking existing native sessions, and you can switch back to **Native** in one click (or run `pier provider default --clear`).
-2. **Upstream-First Live Model Catalogs**: New Session, Fork Confirmation, and active proxy session model pickers fetch live model catalogs directly from upstream `/models` (or extension `listModels()`) with one-click refresh and graceful fallback to custom model entry.
-3. **Fork-on-Switch with Explicit Confirmation**: Switching the provider on an **existing session** opens a confirmation modal explaining that the original session remains untouched and forks a new session onto the target gateway (instant zero-turn `thread/fork` on Codex CLI; prompt-bearing `--resume --fork-session` on Claude Code). Direct in-place provider overrides via API return `409 fork_required`.
-4. **Zero Native Config Mutation**: Proxy settings are injected strictly per child process (`childOnlyEnv` / isolated `stdio://` `codex app-server`), never modifying `~/.codex/config.toml` or `~/.claude/settings.json`, and never leaking keys to guests or API responses.
-
-## Read usage and quota
-
-With the usage plugin enabled, open the usage dashboard from **More**. For each device, check the remaining percentage bar and the reset countdown or date. Expand **Other channels** for channels without a reading. `unsupported` describes a runtime capability and gives no indication of the balance. Use **Refresh** for updates or **⋯** for an incremental rescan and CSV or JSON export. See [quota and session channels](provider-quota.md).
-
-## Single-Session Password Sharing
-
-Need to share **one specific session** with a teammate or external reviewer without exposing your workspace?
-
-1. Open the session and choose **⋯ → Share**.
-2. Choose permission mode:
-   - **Read-Only (default)**: Guests can inspect history, tool steps, images, HTML previews, and live updates, but cannot send messages.
-   - **Allow Reply**: Guests can also send follow-up turns to this single session (native host approvals remain disabled).
-3. Choose an expiration (**24 hours**, **7 days**, or **Never**) and enter a password (≥ 6 characters) or click **Generate**.
-4. Copy the link (`https://your-host/#share=<id>` or `/share/<id>`) and password.
-
-Guests see a clean, isolated single-session view with no navigation rail, no sidebar, and no access to other sessions or devices. You can rotate the password (immediately kicking out existing guest tokens) or revoke the link at any time from the same dialog or via `pier share`.
-
-## Environment Configuration
-
-| Variable                      | Default & Purpose                                                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `PIER_PORT`                   | `4477` — HTTP/WSS daemon port shared by server and local CLI                                                      |
-| `PIER_PROJECTS`               | Unset (full user scope), or JSON array of allowed absolute directory roots                                        |
-| `PIER_STATE_DIR`              | `$XDG_STATE_HOME/ai-pier` or `~/.local/state/ai-pier`                                                             |
-| `PIER_RUNTIME_CONFIG`         | Absolute path to `runtimes.json` (defaults to state directory)                                                    |
-| `PIER_PROVIDERS_CONFIG`       | Absolute path to custom `providers.json` (`0600` file, defaults to state directory)                               |
-| `PIER_PROVIDER_EXTENSIONS`    | Absolute path to `provider-extensions.json` for pluggable gateway/translator extensions                           |
-| `PIER_PLUGINS_CONFIG`         | Absolute path to `plugins.json` for `PierPlugin v1` packages (`pier plugin`)                                      |
-| `PIER_CLI_EXTENSIONS`         | Absolute path to `cli-extensions.json` for pluggable CLI subcommands (`pier extension`)                           |
-| `PIER_PUBLIC_BASE_PATH`       | Subpath reverse-proxy prefix (e.g. `/pier-hub`) adapting `pier_assets` cookie `Path` to `<basePath>/api/plugins/` |
-| `PIER_TRUST_FORWARDED_PREFIX` | Set to `true` to trust reverse-proxy `X-Forwarded-Prefix` and `X-Forwarded-Proto` headers (default `false`)       |
-| `PIER_PUBLIC_CERT`            | Absolute path to PEM certificate when pairing devices through a self-signed HTTPS proxy                           |
-| `PIER_LOG_LEVEL`              | `info` (set `debug` for catalog counts, source diagnostics, and capability traces)                                |
-| `CODEX_HOME`                  | `~/.codex` — Codex runtime profile directory                                                                      |
-| `PIER_CLAUDE_HOME`            | Falls back to `CLAUDE_CONFIG_DIR` or `~/.claude`                                                                  |
+| Variable                                                | Default & Purpose                                                                    |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `PIER_PORT`                                             | `4477` — HTTP/WSS daemon port shared by server and local CLI                         |
+| `PIER_PROJECTS`                                         | Unset (full user scope), or JSON array of allowed absolute directory roots           |
+| `PIER_STATE_DIR`                                        | `$XDG_STATE_HOME/ai-pier` or `~/.local/state/ai-pier`                                |
+| `PIER_RUNTIME_CONFIG` / `PIER_PLUGINS_CONFIG`           | Paths to `runtimes.json` and `plugins.json` (`PierPlugin v1`)                        |
+| `PIER_PROVIDERS_CONFIG` / `PIER_PROVIDER_EXTENSIONS`    | Paths to `providers.json` (`0600`) and `provider-extensions.json`                    |
+| `PIER_CLI_EXTENSIONS`                                   | Path to `cli-extensions.json` (`pier extension`)                                     |
+| `PIER_PUBLIC_BASE_PATH` / `PIER_TRUST_FORWARDED_PREFIX` | Reverse-proxy subpath prefix (e.g. `/pier-hub`) and forwarded header trust (`false`) |
+| `PIER_PUBLIC_CERT`                                      | PEM certificate path when pairing through a self-signed HTTPS proxy                  |
+| `PIER_LOG_LEVEL`                                        | `info` (set `debug` for catalog counts and diagnostics)                              |
+| `CODEX_HOME` / `PIER_CLAUDE_HOME`                       | Native profile directories (`~/.codex`, `CLAUDE_CONFIG_DIR` / `~/.claude`)           |
