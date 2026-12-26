@@ -20,6 +20,7 @@ import {
   type PierPluginWebSocketHandler,
   type PluginAgentToolDescriptor,
   type PluginAgentToolDefinition,
+  reservedMcpMetaToolNames,
   type PluginAttentionContext,
   type PluginAttentionProvider,
   type PluginEventInput,
@@ -488,8 +489,12 @@ export function pluginServer(
               bindings.emitPluginEvent(id, event);
             },
             registerAgentTool(tool) {
-              if (Object.hasOwn(agentToolInputs, tool.name) || tools.has(tool.name))
-                throw new Error('Duplicate tool: ' + tool.name);
+              if (
+                Object.hasOwn(agentToolInputs, tool.name) ||
+                reservedMcpMetaToolNames.has(tool.name) ||
+                tools.has(tool.name)
+              )
+                throw new Error('Duplicate or reserved tool: ' + tool.name);
               const validate = checkTool(tool);
               const {
                 handler,

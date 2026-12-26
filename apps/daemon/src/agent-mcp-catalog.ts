@@ -1,10 +1,17 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { PierMcpAccess, PierMcpToolsMode } from '@ai-pier/core';
-import type { PluginAgentToolExposure } from '@ai-pier/core/plugin';
+import {
+  PIER_TOOLS_SEARCH_NAME,
+  PIER_TOOL_CALL_NAME,
+  reservedMcpMetaToolNames,
+  type PluginAgentToolExposure,
+} from '@ai-pier/core/plugin';
 import { normalizeMcpInputSchema } from './agent-mcp-schema.ts';
 
 export { normalizeMcpInputSchema } from './agent-mcp-schema.ts';
+export { PIER_TOOLS_SEARCH_NAME, PIER_TOOL_CALL_NAME };
+export const META_TOOL_NAMES: ReadonlySet<string> = reservedMcpMetaToolNames;
 
 /** Core hot-path MCP tools always exposed in `compact` mode (subject to `access`). */
 export const CORE_EAGER_MCP_TOOLS: ReadonlySet<string> = new Set([
@@ -17,13 +24,6 @@ export const CORE_EAGER_MCP_TOOLS: ReadonlySet<string> = new Set([
   'workspace_session_create',
   'operation_get',
   'providers_list',
-]);
-
-export const PIER_TOOLS_SEARCH_NAME = 'pier_tools_search';
-export const PIER_TOOL_CALL_NAME = 'pier_tool_call';
-export const META_TOOL_NAMES: ReadonlySet<string> = new Set([
-  PIER_TOOLS_SEARCH_NAME,
-  PIER_TOOL_CALL_NAME,
 ]);
 
 export function resolveCoreToolExposure(name: string): PluginAgentToolExposure {

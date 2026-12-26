@@ -104,7 +104,10 @@ test(
     }
     const deferred = await call('pier_tools_search', { limit: 50 });
     assert.equal(deferred.isError, undefined);
-    const deferredList = (deferred.structuredContent?.tools ?? []) as Array<{ name: string }>;
+    const deferredList = (deferred.structuredContent?.tools ?? []) as Array<{
+      name: string;
+      annotations?: { readOnlyHint?: boolean; idempotentHint?: boolean };
+    }>;
     assert.deepEqual(deferredList.map((t) => t.name).sort(), [
       'provider_models',
       'provider_probe',
@@ -119,6 +122,28 @@ test(
       'session_share_revoke',
       'session_shares_list',
     ]);
+    const deferredMutatingTools = new Set([
+      'provider_remove',
+      'provider_upsert',
+      'route_preference_delete',
+      'route_preference_reset',
+      'route_preference_set',
+      'session_share_create',
+      'session_share_revoke',
+    ]);
+    const deferredNonIdempotentTools = new Set(['session_share_create']);
+    for (const tool of deferredList) {
+      assert.equal(
+        tool.annotations?.readOnlyHint,
+        !deferredMutatingTools.has(tool.name),
+        `unexpected readOnlyHint for deferred core tool ${tool.name}`,
+      );
+      assert.equal(
+        tool.annotations?.idempotentHint,
+        !deferredNonIdempotentTools.has(tool.name),
+        `unexpected idempotentHint for deferred core tool ${tool.name}`,
+      );
+    }
     const find = await call('sessions_find', { query: 'MCP', agent: 'claude', limit: 1 });
     const [{ id: sessionId }] = (await service.list()).sessions;
     assert.equal(find.isError, undefined);

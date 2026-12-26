@@ -155,7 +155,18 @@ function expandUnionTypes(
     }
   }
 
-  const branches: Record<string, unknown>[] = types.map((jsonType) => {
+  const branches: Record<string, unknown>[] = [];
+  for (const jsonType of types) {
+    if (hasConst && !matchesJsonType(constValue, jsonType)) {
+      continue;
+    }
+    let matchedEnum: unknown[] | undefined;
+    if (enumValues !== undefined) {
+      matchedEnum = enumValues.filter((item) => matchesJsonType(item, jsonType));
+      if (matchedEnum.length === 0) {
+        continue;
+      }
+    }
     const branch: Record<string, unknown> = { type: jsonType };
     const allowedKeys = TYPE_SPECIFIC_KEYWORDS[jsonType];
     if (allowedKeys) {
@@ -165,15 +176,26 @@ function expandUnionTypes(
         }
       }
     }
-    if (enumValues && jsonType !== 'null') {
-      const matched = enumValues.filter((item) => matchesJsonType(item, jsonType));
-      if (matched.length > 0) branch.enum = matched;
+    if (matchedEnum !== undefined && jsonType !== 'null') {
+      branch.enum = matchedEnum;
     }
-    if (hasConst && matchesJsonType(constValue, jsonType)) {
+    if (hasConst) {
       branch.const = constValue;
     }
-    return branch;
-  });
+    branches.push(branch);
+  }
+
+  if (branches.length === 0) {
+    return { ...outer, not: {} };
+  }
+
+  if (branches.length === 1) {
+    const merged: Record<string, unknown> = { ...outer, ...branches[0] };
+    if (existingAnyOf) {
+      merged.anyOf = existingAnyOf;
+    }
+    return merged;
+  }
 
   if (existingAnyOf) {
     const existingAllOf = Array.isArray(outer.allOf) ? outer.allOf : [];
