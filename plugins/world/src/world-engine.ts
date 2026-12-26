@@ -4,7 +4,6 @@ import type {
   PierPluginServerHost,
   PluginPrincipal,
   SessionCreatedInfo,
-  SessionTopologyInfo,
 } from '@ai-pier/core/plugin';
 import {
   isMeaningfulDeliverySummary,
@@ -14,10 +13,11 @@ import {
   type WorldBuildingSessionsResponse,
 } from './building-sessions.ts';
 import { resolveWorldCapabilities } from './capabilities.ts';
+import { loadWorldCapabilitiesBundle } from './world-capability-loader.ts';
 import { markSessionsReadBatched, readSessionReadCursorsBatched } from './read-cursors.ts';
 import {
-  WORLD_ACHIEVEMENTS,
   WORLD_MAX_TRACKED_QUEUES,
+  WORLD_PLUGIN_ID,
   computeLevelInfo,
   type WorldAttentionPin,
   type WorldDeviceBeacon,
@@ -28,6 +28,13 @@ import {
 } from './model.ts';
 import type { WorldStore } from './store-sqlite.ts';
 import { buildWorldBuildings } from './world-builder.ts';
+import {
+  checkAndRecordLevelUp,
+  evaluateWorldMilestoneAchievements,
+  recordDeliveryIfMeaningful,
+  unlockWorldAchievement,
+  type WorldSessionMetaEntry,
+} from './world-progress.ts';
 
 interface CachedSnapshot {
   revision: number;
@@ -49,10 +56,7 @@ export class WorldEngine {
   private readonly queueCounts = new Map<string, number>();
   private readonly runningSessions = new Set<string>();
   private readonly activeTools = new Map<string, string>();
-  private readonly sessionMeta = new Map<
-    string,
-    { groupKey: string; buildingTitle: string; workerTitle: string; focusText?: string }
-  >();
+  private readonly sessionMeta = new Map<string, WorldSessionMetaEntry>();
   private readonly sessionOwners = new Map<string, string>();
   private readonly snapshotCache = new Map<string, CachedSnapshot>();
   private revision = 1;
@@ -102,57 +106,12 @@ export class WorldEngine {
     this.queueCounts.set(sessionId, Math.min(20, nextCount));
   }
 
-  private recordDeliveryIfMeaningful(
-    ownerId: string,
-    sessionId: string,
-    kind: 'turn_completed' | 'approval_resolved',
-    at: string,
-  ): void {
-    const meta = this.sessionMeta.get(sessionId);
-    if (!meta || !isMeaningfulDeliverySummary(meta.focusText)) return;
-    this.store.appendDelivery({
-      ownerId,
-      buildingKey: meta.groupKey,
-      buildingTitle: meta.buildingTitle,
-      sessionId,
-      workerTitle: meta.workerTitle,
-      kind,
-      summary: meta.focusText!.trim(),
-      at,
-    });
-  }
-
   private maybeUnlockAchievement(ownerId: string, achievementId: string): void {
-    const unlocked = this.store.unlockAchievement(ownerId, achievementId);
-    if (!unlocked) return;
-    const def = WORLD_ACHIEVEMENTS.find((a) => a.id === achievementId);
-    if (!def) return;
-    this.store.recordProgress({
-      ownerId,
-      xpDelta: def.xpReward,
-      creditsDelta: Math.round(def.xpReward / 2),
-    });
-    this.store.appendFeed({
-      ownerId,
-      kind: 'achievement_unlocked',
-      xpDelta: def.xpReward,
-      creditsDelta: Math.round(def.xpReward / 2),
-      labelCyberZh: `解锁成就 · ${def.cyberTitleZh}`,
-      labelCyberEn: `Achievement · ${def.cyberTitleEn}`,
-      labelFarmZh: `解锁徽章 · ${def.farmTitleZh}`,
-      labelFarmEn: `Badge · ${def.farmTitleEn}`,
-    });
+    unlockWorldAchievement(this.store, ownerId, achievementId);
   }
 
   private evaluateMilestoneAchievements(ownerId: string, activeWorkers = 0): void {
-    const profile = this.store.getProfile(ownerId);
-    if (profile.completedTurns >= 1) this.maybeUnlockAchievement(ownerId, 'first-spark');
-    if (profile.completedTurns >= 10) this.maybeUnlockAchievement(ownerId, 'ten-deliveries');
-    if (profile.resolvedApprovals >= 3) this.maybeUnlockAchievement(ownerId, 'approval-hero');
-    if (profile.sessionsCreated >= 5) this.maybeUnlockAchievement(ownerId, 'builder-5');
-    if (activeWorkers >= 3) this.maybeUnlockAchievement(ownerId, 'multi-crew');
-    const level = computeLevelInfo(this.store.getProfile(ownerId).xp);
-    if (level.level >= 5) this.maybeUnlockAchievement(ownerId, 'level-5');
+    evaluateWorldMilestoneAchievements(this.store, ownerId, activeWorkers);
   }
 
   handleEvent(event: PierEvent): void {
@@ -194,7 +153,9 @@ export class WorldEngine {
           xpDelta: 25,
           completedTurnsDelta: 1,
         });
-        this.recordDeliveryIfMeaningful(
+        recordDeliveryIfMeaningful(
+          this.store,
+          this.sessionMeta,
           ownerId,
           event.sessionId,
           'turn_completed',
@@ -228,7 +189,9 @@ export class WorldEngine {
           xpDelta: 40,
           resolvedApprovalsDelta: 1,
         });
-        this.recordDeliveryIfMeaningful(
+        recordDeliveryIfMeaningful(
+          this.store,
+          this.sessionMeta,
           ownerId,
           event.sessionId,
           'approval_resolved',
@@ -292,22 +255,7 @@ export class WorldEngine {
       return;
     }
 
-    const afterLevel = computeLevelInfo(this.store.getProfile(ownerId).xp).level;
-    if (afterLevel > beforeLevel) {
-      this.store.appendFeed({
-        ownerId,
-        kind: 'level_up',
-        xpDelta: 0,
-        creditsDelta: 50,
-        labelCyberZh: `基地晋升 Lv.${afterLevel}!`,
-        labelCyberEn: `Base Upgraded Lv.${afterLevel}!`,
-        labelFarmZh: `庄园升级 Lv.${afterLevel}!`,
-        labelFarmEn: `Estate Upgraded Lv.${afterLevel}!`,
-      });
-      this.store.recordProgress({ ownerId, creditsDelta: 50 });
-      this.evaluateMilestoneAchievements(ownerId);
-    }
-
+    checkAndRecordLevelUp(this.store, ownerId, beforeLevel);
     this.bumpRevision();
   }
 
@@ -400,14 +348,23 @@ export class WorldEngine {
   ): Promise<void> {
     const ownerId = ownerFromPrincipal(principal);
     const principalId = readCursorPrincipal(principal);
+    let maxMs = Date.now();
+    for (const sid of sessionIds) {
+      const latest = this.sessionMeta.get(sid)?.latestTs;
+      if (latest) {
+        const parsed = Date.parse(latest);
+        if (Number.isFinite(parsed) && parsed > maxMs) maxMs = parsed;
+      }
+    }
+    const readAt = new Date(maxMs).toISOString();
     if (this.host.markSessionsRead) {
       await markSessionsReadBatched(
         (ids, opts) => this.host.markSessionsRead!(ids, opts),
         sessionIds,
-        { principalId },
+        { principalId, readAt },
       );
     } else {
-      this.store.markSessionsRead(ownerId, sessionIds);
+      this.store.markSessionsRead(ownerId, sessionIds, readAt);
     }
     this.bumpRevision(ownerId);
   }
@@ -430,10 +387,8 @@ export class WorldEngine {
       for (const sid of sessionIds) this.rememberSessionOwner(sid, ownerId);
     }
 
-    const [topology, attentionItems, rawDevices, readCursors, quotaItems] = await Promise.all([
-      this.host.readSessionTopology
-        ? this.host.readSessionTopology()
-        : Promise.resolve(new Map<string, SessionTopologyInfo>()),
+    const [capBundle, attentionItems, rawDevices, readCursors, quotaItems] = await Promise.all([
+      loadWorldCapabilitiesBundle(this.host, { request, principal }),
       this.host.listAttention
         ? this.host.listAttention({ principal, request, sessionIds })
         : Promise.resolve([] as readonly AttentionItem[]),
@@ -457,6 +412,7 @@ export class WorldEngine {
           })
         : Promise.resolve(null),
     ]);
+    const topology = capBundle.topology;
 
     const savedLayouts = this.store.listLayouts(ownerId);
     const savedGrowth = this.store.listBuildingGrowth(ownerId);
@@ -488,11 +444,18 @@ export class WorldEngine {
       }
       for (const worker of building.workers) {
         buildingBySession.set(worker.sessionId, building.id);
+        const compMs = worker.lastCompletedAt ? Date.parse(worker.lastCompletedAt) : Number.NaN;
+        const updMs = Date.parse(worker.updatedAt);
+        const latestTs =
+          Number.isFinite(compMs) && (!Number.isFinite(updMs) || compMs >= updMs)
+            ? worker.lastCompletedAt
+            : worker.updatedAt;
         this.sessionMeta.set(worker.sessionId, {
           groupKey: building.groupKey,
           buildingTitle: building.title,
           workerTitle: worker.title,
           ...(worker.focusText && { focusText: worker.focusText }),
+          ...(latestTs && { latestTs }),
         });
       }
     }
@@ -531,7 +494,10 @@ export class WorldEngine {
       .slice(0, 16);
 
     const capabilities = resolveWorldCapabilities({
-      hasTopologyHook: Boolean(this.host.readSessionTopology),
+      hasTopologyHook: Boolean(
+        this.host.readSessionTopologyOverview || this.host.readSessionTopology,
+      ),
+      topologyHasProvider: capBundle.topologyHasProvider,
       topology,
       visibleSessionCount: visibleSessions.length,
       hasTopologyGroups: built.buildings.some((b) => b.kind === 'matter'),
@@ -541,6 +507,8 @@ export class WorldEngine {
       hasUnifiedReadCursors: Boolean(
         this.host.readSessionReadCursors && this.host.markSessionsRead,
       ),
+      capabilityData: capBundle.capabilityData,
+      selfPluginId: WORLD_PLUGIN_ID,
     });
 
     const snapshot: WorldSnapshot = {
@@ -556,6 +524,7 @@ export class WorldEngine {
       recentEvents,
       recentDeliveries,
       capabilities,
+      capabilityData: capBundle.capabilityData,
       totals: {
         totalSessions: visibleSessions.length,
         renderedWorkers: built.buildings.reduce((sum, b) => sum + b.workers.length, 0),

@@ -11,6 +11,7 @@ import {
   type WorldWorker,
 } from '../model.ts';
 import { getWorkPhaseVisual } from '../work-phase.ts';
+import { formatDelegationStatusLabel } from '../world-capability-types.ts';
 import { formatCooldownRemaining } from './iso-math.ts';
 import { getSkinCopy } from './themes.ts';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
@@ -96,8 +97,13 @@ function SessionCard({
           ? 'unread'
           : worker.state;
 
+  const delegationTag = worker.delegationStatus
+    ? formatDelegationStatusLabel(worker.delegationStatus, isEn)
+    : null;
+
   const liveLine =
     worker.attentionSummary?.trim() ||
+    worker.goalSummary?.trim() ||
     (worker.state === 'working' ? worker.focusText?.trim() : undefined) ||
     (worker.state === 'cooldown' ? worker.cooldownReason?.trim() : undefined);
 
@@ -144,6 +150,11 @@ function SessionCard({
               {worker.queuedCount > 0 ? (
                 <span className="pw-session-queue">
                   {isEn ? `Q×${worker.queuedCount}` : `排队×${worker.queuedCount}`}
+                </span>
+              ) : null}
+              {delegationTag ? (
+                <span className="pw-delegation-pill" data-tone={delegationTag.tone}>
+                  {delegationTag.label}
                 </span>
               ) : null}
             </div>
@@ -331,6 +342,11 @@ export function WorldInspectorDrawer({
               </span>
             ) : null}
           </div>
+          {building.groupSummary ? (
+            <p className="pw-inspector-group-summary" data-testid="world-inspector-group-summary">
+              {building.groupSummary}
+            </p>
+          ) : null}
         </div>
         <div className="pw-sp-actions">
           {primaryLead ? (

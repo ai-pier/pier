@@ -1,6 +1,7 @@
 import { resolveCharacterIdentity } from '../character-identity.ts';
 import type { WorldSkin } from '../model.ts';
 import { getWorkPhaseVisual } from '../work-phase.ts';
+import { formatDelegationStatusLabel } from '../world-capability-types.ts';
 import type { HoveredWorkerInfo } from './world-canvas.ts';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
@@ -25,6 +26,9 @@ export function WorldHoverCard({ hovered, skin, isEn }: WorldHoverCardProps) {
     hovered.worker.state === 'working'
       ? getWorkPhaseVisual(hovered.worker.workPhase ?? 'build', skin)
       : null;
+  const delegationTag = hovered.worker.delegationStatus
+    ? formatDelegationStatusLabel(hovered.worker.delegationStatus, isEn)
+    : null;
 
   return (
     <div
@@ -40,8 +44,17 @@ export function WorldHoverCard({ hovered, skin, isEn }: WorldHoverCardProps) {
         <div className="pw-hover-title">{hovered.worker.title}</div>
         <div className="pw-hover-role">
           {id.runtimeRoleTitle} ·{' '}
-          {workVis ? (isEn ? workVis.actionEn : workVis.actionZh) : hovered.building.title}
+          {workVis
+            ? isEn
+              ? workVis.actionEn
+              : workVis.actionZh
+            : delegationTag
+              ? delegationTag.label
+              : hovered.building.title}
         </div>
+        {hovered.worker.goalSummary ? (
+          <div className="pw-hover-goal">{hovered.worker.goalSummary}</div>
+        ) : null}
         <div className="pw-hover-badges">
           <span className="pw-runtime-pill" style={{ borderColor: id.runtimeColor }}>
             {hovered.worker.agentLabel}

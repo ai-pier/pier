@@ -6,6 +6,7 @@ import {
   type WorldSnapshot,
   type WorldWorker,
 } from '../model.ts';
+import type { WorldLandmarkKind } from '../world-capability-types.ts';
 import {
   isoToScreen,
   isInsideGrid,
@@ -43,6 +44,7 @@ export interface HoveredWorkerInfo {
 export interface WorldCanvasCallbacks {
   onSelectBuilding(building: WorldBuilding | null): void;
   onSelectWorker(building: WorldBuilding, worker: WorldWorker): void;
+  onSelectLandmark?(kind: WorldLandmarkKind): void;
   onMoveBuilding(building: WorldBuilding, gridX: number, gridY: number): void;
   onHoverWorker?(hovered: HoveredWorkerInfo | null): void;
   onTelemetry?(telemetry: WorldEngineTelemetry): void;

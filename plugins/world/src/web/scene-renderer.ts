@@ -1,7 +1,9 @@
 import type { WorldBuilding, WorldSkin, WorldSnapshot } from '../model.ts';
+import type { WorldLandmarkKind } from '../world-capability-types.ts';
 import type { GridCoord, IsoCamera, ScreenPoint } from './iso-math.ts';
 import type { WorldEffectsPool } from './particle-pool.ts';
 import type { RenderedBuildingHitBox, RenderedWorkerHitBox } from './pixel-entities.ts';
+import type { RenderedLandmarkHitBox } from './pixel-landmarks.ts';
 import { isoIslandSceneRenderer } from './scenes/iso-island-scene.ts';
 import { oceanRaftSceneRenderer } from './scenes/ocean-raft-scene.ts';
 
@@ -18,6 +20,7 @@ export interface WorldSceneRenderInput {
   selectedBuildingId: string | null;
   hoverBuildingId: string | null;
   hoverWorkerId: string | null;
+  hoverLandmarkKind?: WorldLandmarkKind | null;
   hoverSlot: GridCoord | null;
   dragTargetSlot: GridCoord | null;
   editMode: boolean;
@@ -53,6 +56,7 @@ export interface WorldSceneRenderer {
   renderFrame(input: WorldSceneRenderInput): {
     buildingHits: RenderedBuildingHitBox[];
     workerHits: RenderedWorkerHitBox[];
+    landmarkHits: RenderedLandmarkHitBox[];
   };
   emitAmbientParticles(input: {
     snapshot: WorldSnapshot | null;

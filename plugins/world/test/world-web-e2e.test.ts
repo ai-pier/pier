@@ -915,9 +915,9 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         await page.screenshot({ path: join(captureDir, 'desktop-codex-cyber-guide.png') });
       }
       await page.locator('[data-testid="world-codex-tab-capabilities"]').click();
-      const capCards = page.locator('[data-testid="world-capabilities-list"] .pw-cap-card');
+      const capCards = page.locator('[data-testid="world-capabilities-list"] [data-cap-id]');
       await capCards.first().waitFor({ state: 'visible' });
-      assert.equal(await capCards.count(), 3, 'expected 3 extension capability status cards');
+      assert.equal(await capCards.count(), 6, 'expected 6 generic capability status cards');
       await page.locator('[data-testid="world-codex-modal"] .pw-icon-btn').click();
 
       // 5) Open Daily Report Poster & Digest Tab + Sound toggle from tools menu

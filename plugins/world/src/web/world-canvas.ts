@@ -1,7 +1,9 @@
 import type { WorldBuilding, WorldSkin, WorldSnapshot } from '../model.ts';
+import type { WorldLandmarkKind } from '../world-capability-types.ts';
 import { clampZoom, type GridCoord, type IsoCamera } from './iso-math.ts';
 import { WorldEffectsPool } from './particle-pool.ts';
 import type { RenderedBuildingHitBox, RenderedWorkerHitBox } from './pixel-entities.ts';
+import { hitTestLandmark, type RenderedLandmarkHitBox } from './pixel-landmarks.ts';
 import { getSceneRenderer, type WorldSceneRenderer } from './scene-renderer.ts';
 import { getWorldAtlasImage } from './sprite-atlas.ts';
 import {
@@ -62,8 +64,10 @@ export class WorldCanvasController {
 
   private buildingHits: RenderedBuildingHitBox[] = [];
   private workerHits: RenderedWorkerHitBox[] = [];
+  private landmarkHits: RenderedLandmarkHitBox[] = [];
   private hoverBuildingId: string | null = null;
   private hoverWorkerId: string | null = null;
+  private hoverLandmarkKind: WorldLandmarkKind | null = null;
   private hoverSlot: GridCoord | null = null;
 
   private activePointers = new Map<number, { x: number; y: number }>();
@@ -234,7 +238,8 @@ export class WorldCanvasController {
       this.snapshot.totals.activeWorkers > 0 ||
       this.snapshot.totals.attentionCount > 0 ||
       this.snapshot.totals.queuedMessages > 0 ||
-      this.snapshot.totals.cooldownReactors > 0
+      this.snapshot.totals.cooldownReactors > 0 ||
+      (this.snapshot.capabilityData?.schedules.runningCount ?? 0) > 0
     );
   }
 
@@ -368,6 +373,7 @@ export class WorldCanvasController {
       selectedBuildingId: this.selectedBuildingId,
       hoverBuildingId: this.hoverBuildingId,
       hoverWorkerId: this.hoverWorkerId,
+      hoverLandmarkKind: this.hoverLandmarkKind,
       hoverSlot: this.hoverSlot,
       dragTargetSlot: this.dragTargetSlot,
       editMode: this.editMode,
@@ -378,6 +384,7 @@ export class WorldCanvasController {
 
     this.buildingHits = rendered.buildingHits;
     this.workerHits = rendered.workerHits;
+    this.landmarkHits = rendered.landmarkHits;
     this.effects.render(ctx, this.showFloatingText);
     ctx.restore();
   }
@@ -451,12 +458,15 @@ export class WorldCanvasController {
 
     if (this.primaryPointerId === null) {
       const hitW = this.editMode ? null : hitTestWorker(this.workerHits, pt.x, pt.y);
-      const hitB = hitW ? hitW.building : hitTestBuilding(this.buildingHits, pt.x, pt.y);
+      const hitL = this.editMode || hitW ? null : hitTestLandmark(this.landmarkHits, pt.x, pt.y);
+      const hitB = hitW || hitL ? null : hitTestBuilding(this.buildingHits, pt.x, pt.y);
       const nextSlot = this.scene.screenToSlot(pt.x, pt.y, this.camera, this.width, this.height);
       const nextWorkerId = hitW?.worker.sessionId ?? null;
+      const nextLandmarkKind = hitL?.kind ?? null;
       const changed =
         this.hoverBuildingId !== (hitB?.id ?? null) ||
         this.hoverWorkerId !== nextWorkerId ||
+        this.hoverLandmarkKind !== nextLandmarkKind ||
         this.hoverSlot?.gx !== nextSlot?.gx ||
         this.hoverSlot?.gy !== nextSlot?.gy;
       if (this.hoverWorkerId !== nextWorkerId) {
@@ -466,9 +476,10 @@ export class WorldCanvasController {
         );
       }
       this.hoverBuildingId = hitB?.id ?? null;
+      this.hoverLandmarkKind = nextLandmarkKind;
       this.hoverSlot = nextSlot;
       this.canvas.style.cursor =
-        this.editMode && hitB ? 'grab' : hitW || hitB ? 'pointer' : 'default';
+        this.editMode && hitB ? 'grab' : hitW || hitL || hitB ? 'pointer' : 'default';
       if (changed && this.isViewActive && document.visibilityState === 'visible') {
         this.renderSingleFrame();
       }
@@ -529,6 +540,11 @@ export class WorldCanvasController {
       const workerHit = hitTestWorker(this.workerHits, pt.x, pt.y);
       if (workerHit) {
         this.callbacks.onSelectWorker(workerHit.building, workerHit.worker);
+        return;
+      }
+      const landmarkHit = hitTestLandmark(this.landmarkHits, pt.x, pt.y);
+      if (landmarkHit) {
+        this.callbacks.onSelectLandmark?.(landmarkHit.kind);
         return;
       }
       this.callbacks.onSelectBuilding(hitTestBuilding(this.buildingHits, pt.x, pt.y));

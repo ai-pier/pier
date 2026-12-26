@@ -89,16 +89,25 @@ export function register(host: PierWebPluginHost) {
       let syncToken = computeSyncToken(host.getState(), eventSeq);
 
       const render = () => {
+        const openPlugins =
+          currentCtx.openPlugins ??
+          (currentCtx.openView ? () => currentCtx.openView!('plugins') : undefined) ??
+          host.openPlugins ??
+          (host.openView ? () => host.openView!('plugins') : undefined);
         root.render(
           <WorldView
             client={currentCtx.client}
             createSdkClient={currentCtx.createSdkClient ?? createLegacyFallbackSdkClient}
             pushOverlayLayer={currentCtx.pushOverlayLayer}
+            openPlugins={openPlugins}
+            navigateView={(viewId) => currentCtx.navigateView(viewId)}
             locale={currentCtx.locale}
             theme={currentCtx.theme}
             isActive={currentCtx.isActive}
             syncToken={syncToken}
-            onSelectSession={(sessionId) => currentCtx.selectSession(sessionId)}
+            onSelectSession={(sessionId) =>
+              currentCtx.selectSession(sessionId, { returnToCurrentView: true })
+            }
           />,
         );
       };

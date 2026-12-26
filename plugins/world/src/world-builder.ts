@@ -240,6 +240,10 @@ export function buildWorkerFromSession(input: BuildSingleWorkerInput): WorldWork
     ...(cooldown && session.lastFailure?.detail && { cooldownReason: session.lastFailure.detail }),
     ...(topo?.accentColor && { topologyAccentColor: topo.accentColor }),
     ...(topo?.badge && { topologyBadge: topo.badge }),
+    ...(topo?.parentSessionId && { parentSessionId: topo.parentSessionId }),
+    ...(topo?.delegationStatus && { delegationStatus: topo.delegationStatus }),
+    ...(topo?.goalSummary && { goalSummary: topo.goalSummary }),
+    ...(topo?.groupSummary && { groupSummary: topo.groupSummary }),
     updatedAt: session.updatedAt,
   };
 }
@@ -363,10 +367,15 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
       saved: growthMap.get(group.groupKey),
     });
 
+    const groupSummary =
+      workers.find((w) => w.role === 'lead' && w.groupSummary)?.groupSummary ??
+      workers.find((w) => w.groupSummary)?.groupSummary;
+
     rawBuildings.push({
       id: group.groupKey,
       groupKey: group.groupKey,
       title: group.title,
+      ...(groupSummary && { groupSummary }),
       kind: group.kind,
       level: growth.level,
       growthXp: growth.growthXp,

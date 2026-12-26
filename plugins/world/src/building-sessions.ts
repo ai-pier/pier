@@ -114,9 +114,17 @@ export async function loadBuildingSessionsForRequest(input: {
     ? await host.listSessionsForRequest(request)
     : await host.listSessions();
   const visibleSessions = sessionList.sessions.filter((s) => !s.archived);
-  const topology = host.readSessionTopology
-    ? await host.readSessionTopology()
-    : new Map<string, SessionTopologyInfo>();
+  const topology = host.readSessionTopologyOverview
+    ? await host
+        .readSessionTopologyOverview({ request, principal })
+        .then((res) => res.items)
+        .catch((err) => {
+          console.debug('[pier-world] building-sessions topologyOverview degraded', err);
+          return new Map<string, SessionTopologyInfo>();
+        })
+    : host.readSessionTopology
+      ? await host.readSessionTopology()
+      : new Map<string, SessionTopologyInfo>();
   const matchingIds = visibleSessions
     .filter((s) => resolveSessionGroupKey(s, topology.get(s.id)) === groupKey)
     .map((s) => s.id);

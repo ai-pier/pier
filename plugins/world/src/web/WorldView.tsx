@@ -18,6 +18,7 @@ import {
   type WorldWorker,
 } from '../model.ts';
 import { buildWorldQuotaViewModel } from '../quota-view-model.ts';
+import type { WorldLandmarkKind } from '../world-capability-types.ts';
 import { getSkinCopy } from './themes.ts';
 import {
   INITIAL_WORLD_TELEMETRY,
@@ -25,15 +26,12 @@ import {
   type HoveredWorkerInfo,
   type WorldEngineTelemetry,
 } from './world-canvas.ts';
-import { WorldCodexModal, type WorldCodexTab } from './WorldCodexModal.tsx';
+import type { WorldCodexTab } from './WorldCodexModal.tsx';
 import { WorldHoverCard } from './WorldHoverCard.tsx';
 import { WorldHud, type WorldScope } from './WorldHud.tsx';
-import { WorldInspectorDrawer } from './WorldInspectorDrawer.tsx';
 import { applyOptimisticMarkRead } from './WorldLeadDock.tsx';
-import { WorldQuotaPanel } from './WorldQuotaPanel.tsx';
-import { WorldReadyDrawer, type WorldReadyDrawerTab } from './WorldReadyDrawer.tsx';
-import { WorldReportModal } from './WorldReportModal.tsx';
-import { WorldSessionOverlay } from './WorldSessionOverlay.tsx';
+import { WorldOverlayPanels } from './WorldOverlayPanels.tsx';
+import type { WorldReadyDrawerTab } from './WorldReadyDrawer.tsx';
 import { WorldStageFooter } from './WorldStageFooter.tsx';
 import { worldSound } from './world-sound.ts';
 
@@ -41,6 +39,8 @@ export interface WorldViewProps {
   client: PierSidePaneClient;
   createSdkClient: () => PierWebSdkClient;
   pushOverlayLayer?: (onDismiss: () => void) => () => void;
+  openPlugins?: () => void;
+  navigateView?: (viewId: string) => void;
   locale: 'zh' | 'en';
   theme: 'light' | 'dark';
   isActive: boolean;
@@ -52,10 +52,13 @@ export function WorldView({
   client,
   createSdkClient,
   pushOverlayLayer,
+  openPlugins,
+  navigateView,
   locale,
   theme,
   isActive,
   syncToken,
+  onSelectSession,
 }: WorldViewProps) {
   const isEn = locale === 'en';
   const api = useMemo(() => new WorldClient(client), [client]);
@@ -84,6 +87,7 @@ export function WorldView({
   const [menuOpen, setMenuOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
   const [readyDrawerTab, setReadyDrawerTab] = useState<WorldReadyDrawerTab | null>(null);
+  const [activeLandmark, setActiveLandmark] = useState<WorldLandmarkKind | null>(null);
   const [codexTab, setCodexTab] = useState<WorldCodexTab | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
 
@@ -211,6 +215,7 @@ export function WorldView({
     (building: WorldBuilding, worker: WorldWorker) => {
       setQuotaOpen(false);
       setReadyDrawerTab(null);
+      setActiveLandmark(null);
       setMenuOpen(false);
       setSelectedBuildingId(building.id);
       setActiveSession({ building, worker });
@@ -229,12 +234,21 @@ export function WorldView({
       onSelectBuilding(building) {
         setQuotaOpen(false);
         setReadyDrawerTab(null);
+        setActiveLandmark(null);
         setMenuOpen(false);
         setActiveSession(null);
         setSelectedBuildingId(building?.id ?? null);
       },
       onSelectWorker(building, worker) {
         handleInspectWorker(building, worker);
+      },
+      onSelectLandmark(kind) {
+        setQuotaOpen(false);
+        setReadyDrawerTab(null);
+        setMenuOpen(false);
+        setSelectedBuildingId(null);
+        setActiveSession(null);
+        setActiveLandmark(kind);
       },
       onMoveBuilding(building, gx, gy) {
         void handleMoveBuilding(building, gx, gy);
@@ -341,10 +355,20 @@ export function WorldView({
 
   const handleOpenReadyDrawer = (tab: WorldQuickDrawerTab) => {
     setQuotaOpen(false);
+    setActiveLandmark(null);
     setMenuOpen(false);
     setSelectedBuildingId(null);
     setActiveSession(null);
     setReadyDrawerTab((prev) => (prev === tab ? null : tab));
+  };
+
+  const handleOpenLandmark = (kind: WorldLandmarkKind) => {
+    setQuotaOpen(false);
+    setReadyDrawerTab(null);
+    setMenuOpen(false);
+    setSelectedBuildingId(null);
+    setActiveSession(null);
+    setActiveLandmark((prev) => (prev === kind ? null : kind));
   };
 
   const handleToggleScope = () => {
@@ -410,6 +434,7 @@ export function WorldView({
         levelInfo={snapshot?.level}
         totals={snapshot?.totals}
         capabilities={snapshot?.capabilities}
+        capabilityData={snapshot?.capabilityData}
         quotaModel={quotaModel}
         activeSkin={activeSkin}
         isEn={isEn}
@@ -425,9 +450,11 @@ export function WorldView({
         soundEnabled={soundEnabled}
         onToggleSkin={(skin) => void handleToggleSkin(skin)}
         onOpenReadyDrawer={handleOpenReadyDrawer}
+        onOpenLandmark={handleOpenLandmark}
         onToggleQuota={() => {
           setQuotaOpen((prev) => !prev);
           setReadyDrawerTab(null);
+          setActiveLandmark(null);
           setMenuOpen(false);
           setSelectedBuildingId(null);
           setActiveSession(null);
@@ -442,6 +469,14 @@ export function WorldView({
           setMenuOpen(false);
           setCodexTab('capabilities');
         }}
+        onOpenPlugins={
+          openPlugins
+            ? () => {
+                setMenuOpen(false);
+                openPlugins();
+              }
+            : undefined
+        }
         onOpenReport={() => {
           setMenuOpen(false);
           setReportOpen(true);
@@ -514,85 +549,47 @@ export function WorldView({
           onZoomIn={() => controllerRef.current?.zoomBy(0.18)}
         />
 
-        {quotaOpen && snapshot ? (
-          <WorldQuotaPanel
-            quota={quotaOverview}
-            quotaModel={quotaModel}
-            capabilities={snapshot.capabilities}
-            buildings={snapshot.buildings}
-            skin={activeSkin}
-            theme={theme}
-            isEn={isEn}
-            onRefresh={quotaOverview.refresh}
-            onInspectWorker={handleInspectWorker}
-            onClose={() => setQuotaOpen(false)}
-          />
-        ) : effectiveReadyTab && snapshot ? (
-          <WorldReadyDrawer
-            snapshot={snapshot}
-            activeTab={effectiveReadyTab}
-            hasLeadRoles={hasLeadRoles}
-            skin={activeSkin}
-            isEn={isEn}
-            leadsOnly={leadsOnly}
-            onChangeTab={setReadyDrawerTab}
-            onToggleLeadsOnly={handleToggleScope}
-            onSelectSession={handleInspectWorker}
-            onLocateBuilding={handleLocateBuilding}
-            onMarkAllRead={handleMarkSessionsRead}
-            onClose={() => setReadyDrawerTab(null)}
-          />
-        ) : activeSessionTarget ? (
-          <WorldSessionOverlay
-            sdkClient={sdkClient}
-            pushOverlayLayer={pushOverlayLayer}
-            building={activeSessionTarget.building}
-            worker={activeSessionTarget.worker}
-            skin={activeSkin}
-            theme={theme}
-            isEn={isEn}
-            onBack={() => setActiveSession(null)}
-            onClose={() => {
-              setActiveSession(null);
-              setSelectedBuildingId(null);
-            }}
-            onActionSettled={() => void fetchSnapshot()}
-          />
-        ) : selectedBuilding ? (
-          <WorldInspectorDrawer
-            api={api}
-            building={selectedBuilding}
-            highlightedSessionId={null}
-            skin={activeSkin}
-            isEn={isEn}
-            onClose={() => setSelectedBuildingId(null)}
-            onInspectWorker={(worker) => handleInspectWorker(selectedBuilding, worker)}
-            onMarkSessionsRead={handleMarkSessionsRead}
-          />
-        ) : null}
-      </div>
-
-      {codexTab && snapshot ? (
-        <WorldCodexModal
+        <WorldOverlayPanels
+          api={api}
+          sdkClient={sdkClient}
+          pushOverlayLayer={pushOverlayLayer}
           snapshot={snapshot}
-          skin={activeSkin}
-          isEn={isEn}
-          initialTab={codexTab}
-          onInspectWorker={handleInspectWorker}
-          onClose={() => setCodexTab(null)}
-        />
-      ) : null}
-
-      {reportOpen && snapshot ? (
-        <WorldReportModal
-          snapshot={snapshot}
-          skin={activeSkin}
+          quotaOverview={quotaOverview}
+          quotaModel={quotaModel}
+          activeSkin={activeSkin}
           theme={theme}
           isEn={isEn}
+          hasLeadRoles={hasLeadRoles}
+          leadsOnly={leadsOnly}
+          quotaOpen={quotaOpen}
+          effectiveReadyTab={effectiveReadyTab}
+          activeLandmark={activeLandmark}
+          activeSessionTarget={activeSessionTarget}
+          selectedBuilding={selectedBuilding}
+          codexTab={codexTab}
+          reportOpen={reportOpen}
           sourceCanvas={canvasRef.current}
-          onClose={() => setReportOpen(false)}
+          onCloseQuota={() => setQuotaOpen(false)}
+          onChangeReadyTab={setReadyDrawerTab}
+          onToggleScope={handleToggleScope}
+          onInspectWorker={handleInspectWorker}
+          onOpenSessionFallback={onSelectSession}
+          onLocateBuilding={handleLocateBuilding}
+          onMarkSessionsRead={handleMarkSessionsRead}
+          onChangeLandmark={setActiveLandmark}
+          onBackSession={() => setActiveSession(null)}
+          onCloseSession={() => {
+            setActiveSession(null);
+            setSelectedBuildingId(null);
+          }}
+          onActionSettled={() => void fetchSnapshot()}
+          onCloseBuilding={() => setSelectedBuildingId(null)}
+          onCloseCodex={() => setCodexTab(null)}
+          onCloseReport={() => setReportOpen(false)}
+          onOpenPlugins={openPlugins}
+          onNavigateView={navigateView}
         />
-      ) : null}
+      </div>
     </div>
   );
 }

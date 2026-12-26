@@ -2,6 +2,12 @@ import type { WorldCapabilities } from '../capabilities.ts';
 import type { WorldQuickDrawerTab, WorldScopeMode } from '../inspector-helpers.ts';
 import type { WorldLevelInfo, WorldSkin, WorldSnapshot } from '../model.ts';
 import { formatQuotaPercent, type WorldQuotaViewModel } from '../quota-view-model.ts';
+import {
+  formatCompactTokens,
+  getLandmarkTitle,
+  type WorldCapabilityData,
+  type WorldLandmarkKind,
+} from '../world-capability-types.ts';
 
 export type WorldScope = WorldScopeMode;
 
@@ -9,6 +15,7 @@ interface WorldHudProps {
   levelInfo?: WorldLevelInfo;
   totals?: WorldSnapshot['totals'];
   capabilities?: WorldCapabilities;
+  capabilityData?: WorldCapabilityData;
   quotaModel?: WorldQuotaViewModel;
   activeSkin: WorldSkin;
   isEn: boolean;
@@ -24,11 +31,13 @@ interface WorldHudProps {
   soundEnabled: boolean;
   onToggleSkin(skin: WorldSkin): void;
   onOpenReadyDrawer(tab: WorldQuickDrawerTab): void;
+  onOpenLandmark?(kind: WorldLandmarkKind): void;
   onToggleQuota(): void;
   onToggleScope(): void;
   onToggleMenu(): void;
   onOpenCodex(): void;
   onOpenCapabilities(): void;
+  onOpenPlugins?(): void;
   onOpenReport(): void;
   onToggleEdit(): void;
   onTogglePowerSave(): void;
@@ -40,6 +49,7 @@ export function WorldHud({
   levelInfo,
   totals,
   capabilities,
+  capabilityData,
   quotaModel,
   activeSkin,
   isEn,
@@ -55,11 +65,13 @@ export function WorldHud({
   soundEnabled,
   onToggleSkin,
   onOpenReadyDrawer,
+  onOpenLandmark,
   onToggleQuota,
   onToggleScope,
   onToggleMenu,
   onOpenCodex,
   onOpenCapabilities,
+  onOpenPlugins,
   onOpenReport,
   onToggleEdit,
   onTogglePowerSave,
@@ -347,6 +359,49 @@ export function WorldHud({
                   ? `Extensions & Capabilities${degradedCount > 0 ? ` (${degradedCount} basic)` : ''}`
                   : `扩展能力状态${degradedCount > 0 ? `（${degradedCount} 项基础模式）` : ''}`}
               </button>
+              {capabilityData?.schedules.hasProvider && onOpenLandmark ? (
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-menu-landmark-schedules"
+                  onClick={() => onOpenLandmark('schedules')}
+                >
+                  ◷ {getLandmarkTitle('schedules', activeSkin, isEn)} (
+                  {capabilityData.schedules.enabledCount})
+                </button>
+              ) : null}
+              {capabilityData?.channels.hasProvider && onOpenLandmark ? (
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-menu-landmark-channels"
+                  onClick={() => onOpenLandmark('channels')}
+                >
+                  ◈ {getLandmarkTitle('channels', activeSkin, isEn)} (
+                  {capabilityData.channels.connectedCount})
+                </button>
+              ) : null}
+              {capabilityData?.usage.hasProvider && onOpenLandmark ? (
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-menu-landmark-usage"
+                  onClick={() => onOpenLandmark('usage')}
+                >
+                  ◆ {getLandmarkTitle('usage', activeSkin, isEn)} (
+                  {formatCompactTokens(capabilityData.usage.today?.totalTokens ?? 0)})
+                </button>
+              ) : null}
+              {onOpenPlugins ? (
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-menu-open-plugins"
+                  onClick={onOpenPlugins}
+                >
+                  {isEn ? 'Manage Plugins →' : '管理扩展开关 →'}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="pw-menu-item"

@@ -1,4 +1,5 @@
 import type { RenderedBuildingHitBox, RenderedWorkerHitBox } from '../pixel-entities.ts';
+import { drawCapabilityLandmarks, drawDispatchSupplyLines } from '../pixel-landmarks.ts';
 import type { WorldSceneRenderer } from '../scene-renderer.ts';
 import { getWorldPalette } from '../themes.ts';
 import {
@@ -168,7 +169,29 @@ export const oceanRaftSceneRenderer: WorldSceneRenderer = {
       workerHits.push(...rendered.workerHits);
     }
 
-    return { buildingHits, workerHits };
+    const landmarkHits = drawCapabilityLandmarks({
+      ctx,
+      snapshot,
+      skin: 'raft',
+      theme,
+      pal,
+      camera,
+      width,
+      height,
+      timeSec,
+      isEn: input.isEn,
+      hoverLandmarkKind: input.hoverLandmarkKind,
+    });
+
+    drawDispatchSupplyLines({
+      ctx,
+      workerHits,
+      skin: 'raft',
+      theme,
+      timeSec,
+    });
+
+    return { buildingHits, workerHits, landmarkHits };
   },
 
   emitAmbientParticles(input) {

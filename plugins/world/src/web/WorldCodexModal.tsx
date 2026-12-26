@@ -1,5 +1,4 @@
 import { useMemo, useState } from 'react';
-import { summarizeCapabilityCards } from '../capabilities.ts';
 import {
   RUNTIME_ARCHETYPES,
   RUNTIME_ARCHETYPE_CATALOG,
@@ -8,6 +7,8 @@ import {
   type RuntimeArchetypeId,
 } from '../character-identity.ts';
 import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
+import type { WorldLandmarkKind } from '../world-capability-types.ts';
+import { WorldCapabilitiesPanel } from './WorldCapabilitiesPanel.tsx';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
 export type WorldCodexTab = 'combos' | 'runtimes' | 'capabilities';
@@ -18,6 +19,9 @@ interface WorldCodexModalProps {
   isEn: boolean;
   initialTab?: WorldCodexTab;
   onInspectWorker(building: WorldBuilding, worker: WorldWorker): void;
+  onOpenLandmark?(kind: WorldLandmarkKind): void;
+  onOpenPlugins?(): void;
+  onNavigateView?(viewId: string): void;
   onClose(): void;
 }
 
@@ -48,13 +52,12 @@ export function WorldCodexModal({
   isEn,
   initialTab = 'combos',
   onInspectWorker,
+  onOpenLandmark,
+  onOpenPlugins,
+  onNavigateView,
   onClose,
 }: WorldCodexModalProps) {
   const [tab, setTab] = useState<WorldCodexTab>(initialTab);
-  const capabilityCards = useMemo(
-    () => summarizeCapabilityCards(snapshot.capabilities, isEn),
-    [snapshot.capabilities, isEn],
-  );
 
   const { combos, discoveredRuntimeCounts } = useMemo(() => {
     const comboMap = new Map<string, DiscoveredCombo>();
@@ -232,24 +235,13 @@ export function WorldCodexModal({
             )}
           </div>
         ) : tab === 'capabilities' ? (
-          <div className="pw-cap-list" data-testid="world-capabilities-list">
-            {capabilityCards.map((cap) => (
-              <div
-                key={cap.id}
-                className="pw-cap-card"
-                data-cap-id={cap.id}
-                data-active={cap.active ? 'true' : 'false'}
-              >
-                <div className="pw-cap-card-head">
-                  <strong>{cap.title}</strong>
-                  <span className="pw-cap-tag" data-active={cap.active ? 'true' : 'false'}>
-                    {cap.statusTag}
-                  </span>
-                </div>
-                <p className="pw-cap-detail">{cap.detail}</p>
-              </div>
-            ))}
-          </div>
+          <WorldCapabilitiesPanel
+            snapshot={snapshot}
+            isEn={isEn}
+            onOpenLandmark={onOpenLandmark}
+            onOpenPlugins={onOpenPlugins}
+            onNavigateView={onNavigateView}
+          />
         ) : (
           <div className="pw-codex-grid" data-testid="world-codex-runtimes-grid">
             {RUNTIME_ARCHETYPES.map((runtimeId) => {

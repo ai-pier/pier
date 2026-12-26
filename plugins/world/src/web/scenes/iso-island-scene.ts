@@ -6,6 +6,7 @@ import {
   overviewCameraForViewport,
   screenToIso,
 } from '../iso-math.ts';
+import { drawCapabilityLandmarks, drawDispatchSupplyLines } from '../pixel-landmarks.ts';
 import {
   drawBackdrop,
   drawCornerDecorations,
@@ -90,7 +91,21 @@ export const isoIslandSceneRenderer: WorldSceneRenderer = {
       timeSec,
     );
 
-    return renderVisibleBuildings({
+    const landmarkHits = drawCapabilityLandmarks({
+      ctx,
+      snapshot,
+      skin,
+      theme,
+      pal,
+      camera,
+      width,
+      height,
+      timeSec,
+      isEn: input.isEn,
+      hoverLandmarkKind: input.hoverLandmarkKind,
+    });
+
+    const rendered = renderVisibleBuildings({
       ctx,
       buildings,
       camera,
@@ -107,6 +122,19 @@ export const isoIslandSceneRenderer: WorldSceneRenderer = {
       isEn: input.isEn,
       atlas: input.atlas,
     });
+
+    drawDispatchSupplyLines({
+      ctx,
+      workerHits: rendered.workerHits,
+      skin,
+      theme,
+      timeSec,
+    });
+
+    return {
+      ...rendered,
+      landmarkHits,
+    };
   },
 
   emitAmbientParticles(input) {

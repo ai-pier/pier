@@ -688,7 +688,7 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   assert.equal(quotaNoticeZh.degraded, true);
   assert.ok(quotaNoticeZh.title.includes('未启用'));
   const capSummary = summarizeCapabilityCards(bareSnap.capabilities, false);
-  assert.equal(capSummary.length, 3);
+  assert.equal(capSummary.length, 6);
   assert.equal(
     capSummary.every((c) => !c.active),
     true,

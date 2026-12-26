@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { isMeaningfulDeliverySummary } from '../inspector-helpers.ts';
 import { getAchievementTitle, type WorldSkin, type WorldSnapshot } from '../model.ts';
+import { formatCompactTokens } from '../world-capability-types.ts';
 import { renderDailyReportPoster } from './report-poster.ts';
 import { getSkinCopy } from './themes.ts';
 
@@ -47,12 +48,22 @@ export function WorldReportModal({
             at: b.updatedAt,
           }));
 
+  const usageToday = snapshot.capabilityData?.usage.today;
+  const usage7d = snapshot.capabilityData?.usage.trailing7dTokens;
+
   const handleCopyDigest = async () => {
     const lines = [
       `## ${copy.reportTitle} (${snapshot.today.dayKey})`,
       isEn
         ? `- Today: ${snapshot.today.completedTurns} turns · ${snapshot.today.resolvedApprovals} approvals · +${snapshot.today.xpEarned} XP · Peak ${snapshot.today.peakWorkers} workers`
         : `- 今日汇总：完成 ${snapshot.today.completedTurns} 回合 · 拍板 ${snapshot.today.resolvedApprovals} 次 · +${snapshot.today.xpEarned} XP · 最高并发 ${snapshot.today.peakWorkers} 人`,
+      ...(usageToday
+        ? [
+            isEn
+              ? `- Token Economy: ${formatCompactTokens(usageToday.totalTokens)} today${usage7d !== undefined ? ` · ${formatCompactTokens(usage7d)} (7d)` : ''}`
+              : `- 算力产值：今日 ${formatCompactTokens(usageToday.totalTokens)} Tokens${usage7d !== undefined ? ` · 近7日 ${formatCompactTokens(usage7d)}` : ''}`,
+          ]
+        : []),
       ...digestRows.map((row) => `- **${row.buildingTitle}** (${row.workerTitle}): ${row.summary}`),
     ];
     try {
