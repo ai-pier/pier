@@ -78,6 +78,11 @@ import {
   updateExternalCoordinatorPostgres,
 } from './store-directory.ts';
 import {
+  getEventCursorPostgres,
+  saveEventCursorPostgres,
+  type MatterEventCursor,
+} from './store-event-cursor.ts';
+import {
   deleteGlobalMemoryPostgres,
   getGlobalMemoryPostgres,
   getGlobalMemoryRevisionPostgres,
@@ -550,6 +555,16 @@ export class PostgresMattersStore
       `SELECT value FROM ${this.tables.settings} WHERE key = 'experimental_settings'`,
     );
     return parseExperimentalSettings(rows[0]?.value);
+  }
+
+  async getEventCursor(): Promise<MatterEventCursor | undefined> {
+    this.ensureOpen();
+    return getEventCursorPostgres(this.db, this.tables);
+  }
+
+  async saveEventCursor(cursor: MatterEventCursor): Promise<void> {
+    this.ensureOpen();
+    await saveEventCursorPostgres(this.db, this.tables, cursor);
   }
 
   async updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>) {

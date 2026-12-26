@@ -107,7 +107,6 @@ test('buildBuildingSessionsDetail returns all leads, pending approvals, active, 
     sessions,
     topology,
     attentionItems,
-    queueCounts: new Map(),
     nowMs: now,
   });
 

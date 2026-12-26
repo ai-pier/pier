@@ -36,7 +36,6 @@ export interface BuildBuildingSessionsInput {
   attentionItems: readonly AttentionItem[];
   sessionReads?: readonly WorldSessionReadRecord[];
   readCursors?: Readonly<Record<string, string>>;
-  queueCounts: ReadonlyMap<string, number>;
   activeTools?: ReadonlyMap<string, string>;
   nowMs: number;
   limit?: number;
@@ -66,7 +65,6 @@ export function buildBuildingSessionsDetail(
         sessionAttentions: attentionBySession.get(session.id) ?? [],
         readRecord: readMap.get(session.id),
         readCursors: input.readCursors,
-        queueCounts: input.queueCounts,
         activeTools: input.activeTools,
         nowMs: input.nowMs,
       }),
@@ -102,7 +100,6 @@ export async function loadBuildingSessionsForRequest(input: {
   request: unknown;
   groupKey: string;
   listFallbackReads(ownerId: string): readonly WorldSessionReadRecord[];
-  queueCounts: ReadonlyMap<string, number>;
   activeTools: ReadonlyMap<string, string>;
 }): Promise<WorldBuildingSessionsResponse> {
   const { host, request, groupKey } = input;
@@ -149,7 +146,6 @@ export async function loadBuildingSessionsForRequest(input: {
     attentionItems,
     sessionReads: host.readSessionReadCursors ? [] : input.listFallbackReads(ownerId),
     readCursors,
-    queueCounts: input.queueCounts,
     activeTools: input.activeTools,
     nowMs,
   });

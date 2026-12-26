@@ -131,6 +131,11 @@ import {
   updateExternalCoordinatorSqlite,
 } from './store-directory.ts';
 import {
+  getEventCursorSqlite,
+  saveEventCursorSqlite,
+  type MatterEventCursor,
+} from './store-event-cursor.ts';
+import {
   deleteGlobalMemorySqlite,
   ensureGlobalMemoryTablesSqlite,
   getGlobalMemoryRevisionSqlite,
@@ -1052,6 +1057,14 @@ export class MattersStore {
       .prepare("SELECT value FROM matter_settings WHERE key = 'experimental_settings'")
       .get();
     return parseExperimentalSettings(row?.value as string | undefined);
+  }
+
+  getEventCursor(): MatterEventCursor | undefined {
+    return getEventCursorSqlite(this.db);
+  }
+
+  saveEventCursor(cursor: MatterEventCursor): void {
+    saveEventCursorSqlite(this.db, cursor);
   }
 
   updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>) {

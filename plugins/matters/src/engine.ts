@@ -20,10 +20,12 @@ import {
   isGenericFailureDigest,
   resolveActiveChildFailure,
 } from './failure-format.ts';
-import { SessionReplies } from './session-replies.ts';
+import { DEFAULT_DIGEST_READ_CONCURRENCY, SessionReplies } from './session-replies.ts';
 import { ChildReviews } from './child-reviews.ts';
 import {
   blocksReview,
+  isSupervisorBusy,
+  isWaitingActivityState,
   waitingOnActors,
   isTerminalActivityState,
   eventActivityState,
@@ -37,6 +39,7 @@ import { StallWatchdog, advanceStallProgress, type StallProgressKind } from './s
 import { SupervisorRecovery } from './supervisor-recovery.ts';
 
 const HUMAN_SEND_BUSY_GRACE_MS = 1200;
+const CALLBACK_BATCH_LIMIT = 32;
 const TRANSIENT_WAKE_RETRY_LIMIT = 5;
 const TRANSIENT_WAKE_BASE_DELAY_MS = 2000;
 const TRANSIENT_WAKE_MAX_DELAY_MS = 16000;
@@ -62,6 +65,7 @@ export class RecursiveDelegationEngine {
   private readonly watchdog: StallWatchdog;
   private readonly supervisorRecovery: SupervisorRecovery;
   private readonly humanSendPendingSince = new Map<string, number>();
+  private readonly closeAbort = new AbortController();
   private eventQueue: Promise<void> = Promise.resolve();
   private closed = false;
 
@@ -152,24 +156,29 @@ export class RecursiveDelegationEngine {
     return remaining;
   }
 
-  private enqueueEventWork(work: () => Promise<void>) {
-    this.eventQueue = this.eventQueue
-      .then(async () => {
-        if (this.closed) return;
-        await work();
-      })
-      .catch((error) => {
-        if (!this.closed) {
-          this.host.log('warn', 'pier.matters.engine_event_failed', {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      });
-    return this.eventQueue;
+  private enqueueEventWork(
+    work: () => Promise<void>,
+    options?: { propagateError?: boolean },
+  ): Promise<void> {
+    const task = this.eventQueue.then(async () => {
+      if (this.closed) return;
+      await work();
+    });
+    // Keep the internal serial chain alive even if one event fails, while
+    // optionally propagating the failure to callers that must withhold cursor commits.
+    this.eventQueue = task.catch((error) => {
+      if (!this.closed) {
+        this.host.log('warn', 'pier.matters.engine_event_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+    return options?.propagateError ? task : this.eventQueue;
   }
 
   close() {
     this.closed = true;
+    this.closeAbort.abort();
     this.store.callbackReleases.off('released', this.onCallbackReleased);
     this.flushScheduler.clear();
     this.watchdog.close();
@@ -581,12 +590,35 @@ export class RecursiveDelegationEngine {
     };
     this.activityBySession.set(sessionId, activity);
     this.bumpSessionEventSeq(sessionId);
-    if (nextState === 'waiting-approval' || nextState === 'running') {
+    if (nextState === 'running' || isWaitingActivityState(nextState)) {
       this.humanSendPendingSince.delete(sessionId);
-    } else if (prevState === 'running' || prevState === 'waiting-approval') {
+    } else if (prevState === 'running' || isWaitingActivityState(prevState)) {
       this.humanSendPendingSince.delete(sessionId);
     }
     return this.enqueueEventWork(() => this.applyEventAsync(event, activity, prevState));
+  }
+
+  /**
+   * Idempotently replay a durable terminal turn event from the EventStore cursor
+   * so `phase='delivered'` delegations recover cleanly across daemon restarts.
+   * Rejects on persistence or handler errors so callers never advance the cursor past failed work.
+   */
+  handleTerminalReplayEvent(event: PierEvent): Promise<void> {
+    if (this.closed || !event.sessionId) return Promise.resolve();
+    if (
+      event.type !== 'turn.completed' &&
+      event.type !== 'turn.failed' &&
+      event.type !== 'turn.interrupted'
+    ) {
+      return Promise.resolve();
+    }
+    const { sessionId, type, turnId, requestId } = event;
+    return this.enqueueEventWork(
+      async () => {
+        await this.callbacks.terminal(sessionId, { type, turnId, requestId });
+      },
+      { propagateError: true },
+    );
   }
 
   private async applyEventAsync(
@@ -778,6 +810,10 @@ export class RecursiveDelegationEngine {
       if (this.closed || !work.some((d) => d.pendingCallback)) return;
 
       const seqBeforeList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
+      const childSeqBeforeList = new Map<string, number>();
+      for (const d of work) {
+        childSeqBeforeList.set(d.childSessionId, this.sessionEventSequence(d.childSessionId));
+      }
       let sessionsById: Map<string, Session>;
       try {
         const list = await this.host.listSessions();
@@ -793,19 +829,20 @@ export class RecursiveDelegationEngine {
 
       const liveSupervisor = sessionsById.get(supervisorSessionId);
       const seqAfterList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
-      const cachedState = this.activityBySession.get(supervisorSessionId)?.state;
-      const liveState = liveSupervisor?.activity.state;
-      const supervisorState =
+      const cachedActivity = this.activityBySession.get(supervisorSessionId);
+      const liveActivity = liveSupervisor?.activity;
+      const liveState = liveActivity?.state;
+      const supervisorActivity =
         seqAfterList !== seqBeforeList
-          ? cachedState
+          ? cachedActivity
           : liveState && liveState !== 'unknown'
-            ? liveState
-            : cachedState;
-      if (seqAfterList === seqBeforeList && liveState && liveState !== 'unknown') {
-        this.activityBySession.set(supervisorSessionId, liveSupervisor.activity);
+            ? liveActivity
+            : cachedActivity;
+      if (seqAfterList === seqBeforeList && liveActivity && liveState && liveState !== 'unknown') {
+        this.activityBySession.set(supervisorSessionId, liveActivity);
       }
-      // Never interrupt a supervisor that is currently running or awaiting approval (e.g. chatting with human).
-      if (supervisorState === 'running' || supervisorState === 'waiting-approval') {
+      // Never interrupt a supervisor that is running, waiting for approval/input, or waiting on actors.
+      if (isSupervisorBusy(supervisorActivity)) {
         return;
       }
       const humanGraceBefore = this.humanSendGraceRemainingMs(supervisorSessionId);
@@ -821,16 +858,66 @@ export class RecursiveDelegationEngine {
       });
       if (!batch.length) return;
 
+      // Filter out busy/grace-blocked children FIRST so a busy child inside a deferred
+      // `busy` group never starves unrelated ready delegations waiting on the same supervisor.
+      const eligibleBatch = batch.filter((d) => {
+        if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return false;
+        const catalogFresh =
+          this.sessionEventSequence(d.childSessionId) ===
+          (childSeqBeforeList.get(d.childSessionId) ?? 0);
+        if (
+          d.status === 'reviewing' &&
+          ((catalogFresh &&
+            blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity)) ||
+            blocksReview(this.activityBySession.get(d.childSessionId)))
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (!eligibleBatch.length) return;
+
+      // From the remaining sendable candidates, prefer a `busy` retry group if any member
+      // is sendable; otherwise pick normal/retry_wait candidates, capped at 32 items.
+      const deferredBusy = eligibleBatch.find((d) => callback(d).delivery?.phase === 'busy');
+      const deferredRequestId = deferredBusy && callback(deferredBusy).delivery?.requestId;
+      const orderedBatch = (
+        deferredRequestId
+          ? eligibleBatch.filter((d) => callback(d).delivery?.requestId === deferredRequestId)
+          : eligibleBatch.filter((d) => {
+              const phase = callback(d).delivery?.phase;
+              return phase === undefined || phase === 'retry_wait';
+            })
+      ).sort((a, b) => {
+        const aAnchor = a.pendingSince ?? a.updatedAt;
+        const bAnchor = b.pendingSince ?? b.updatedAt;
+        return aAnchor.localeCompare(bAnchor) || a.id.localeCompare(b.id);
+      });
+      const selectedBatch = orderedBatch.slice(0, CALLBACK_BATCH_LIMIT);
+      if (!selectedBatch.length) return;
+
       const titles = new Map<string, string>();
-      for (const d of batch) {
+      for (const d of selectedBatch) {
         if (!titles.has(d.matterId))
           titles.set(d.matterId, (await this.store.requireMatter(d.matterId)).title);
       }
-      const details = await Promise.all(batch.map((d) => this.replies.read(d.childSessionId)));
+      // Snapshot each child's event sequence BEFORE async detail reads so a late
+      // stale `running` detail snapshot can never overwrite a newer `idle` terminal.
+      const childSeqBeforeRead = new Map<string, number>();
+      for (const d of selectedBatch) {
+        childSeqBeforeRead.set(d.childSessionId, this.sessionEventSequence(d.childSessionId));
+      }
+      const details = await this.replies.readMany(
+        selectedBatch.map((d) => d.childSessionId),
+        {
+          concurrency: DEFAULT_DIGEST_READ_CONCURRENCY,
+          signal: this.closeAbort.signal,
+          shouldAbort: () => isSupervisorBusy(this.activityBySession.get(supervisorSessionId)),
+        },
+      );
       if (this.closed) return;
       // Re-check supervisor activity after async digest reads in case a user sent a message during the reads.
-      const postDigestState = this.activityBySession.get(supervisorSessionId)?.state;
-      if (postDigestState === 'running' || postDigestState === 'waiting-approval') {
+      if (isSupervisorBusy(this.activityBySession.get(supervisorSessionId))) {
         return;
       }
       const humanGraceAfter = this.humanSendGraceRemainingMs(supervisorSessionId);
@@ -838,16 +925,24 @@ export class RecursiveDelegationEngine {
         this.scheduleFlush(supervisorSessionId, humanGraceAfter);
         return;
       }
-      const candidates = batch.flatMap((d, i) => {
+      const candidates = selectedBatch.flatMap((d, i) => {
         const detail = details[i];
         if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return [];
-        if (
-          d.status === 'reviewing' &&
-          (blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity) ||
-            blocksReview(this.activityBySession.get(d.childSessionId)) ||
-            blocksReview(detail?.session.activity, d.lastChildActivity))
-        )
+        const currentChildSeq = this.sessionEventSequence(d.childSessionId);
+        const catalogFresh = currentChildSeq === (childSeqBeforeList.get(d.childSessionId) ?? 0);
+        const detailFresh = currentChildSeq === (childSeqBeforeRead.get(d.childSessionId) ?? 0);
+        const blockedByCatalog =
+          catalogFresh &&
+          blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity);
+        const blockedByCache = blocksReview(this.activityBySession.get(d.childSessionId));
+        const blockedByDetail =
+          detailFresh && blocksReview(detail?.session.activity, d.lastChildActivity);
+        if (d.status === 'reviewing' && (blockedByCatalog || blockedByCache || blockedByDetail)) {
+          if (detailFresh && detail?.session.activity && blockedByDetail) {
+            this.activityBySession.set(d.childSessionId, detail.session.activity);
+          }
           return [];
+        }
         const rawDigest = detail && extractMentionDigest(detail);
         const lastFailure = resolveActiveChildFailure({
           lastChildActivity: d.lastChildActivity,
@@ -869,7 +964,18 @@ export class RecursiveDelegationEngine {
           },
         ];
       });
-      if (!candidates.length) return;
+      if (!candidates.length) {
+        if (
+          deferredRequestId &&
+          eligibleBatch.some((d) => {
+            const phase = callback(d).delivery?.phase;
+            return phase === undefined || phase === 'retry_wait';
+          })
+        ) {
+          this.flushing.set(supervisorSessionId, true);
+        }
+        return;
+      }
       const sequence = this.sessionEventSequence(supervisorSessionId);
       const sent = await this.callbacks.send(supervisorSessionId, candidates, sessionsById, titles);
       if (sent && !this.closed && sequence === this.sessionEventSequence(supervisorSessionId)) {

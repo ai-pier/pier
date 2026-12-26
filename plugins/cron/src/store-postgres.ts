@@ -1,10 +1,21 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { cronLimits, type CronJob, type CronJobsListQuery, type CronRun } from './model.ts';
 import {
+  advisoryLockKey,
+  claimDueOccurrencePostgres,
+  CRON_RUN_COLUMNS,
+  migratePostgresCronSchema,
+  rebindEnabledJobsForSessionsPostgres,
+  settleRunningRunPostgres,
+  type PostgresCronTables,
+} from './store-postgres-ops.ts';
+import {
   rowToCronJob,
   rowToCronRun,
+  type ClaimDueOccurrenceInput,
+  type ClaimDueOccurrenceResult,
   type CronJobRow,
   type CronJobRuntimePatch,
   type CronRunFinishPatch,
@@ -14,6 +25,8 @@ import {
   type InsertRunRecord,
   type RebindSessionJobsInput,
   type ReboundCronJob,
+  type SettleRunningRunInput,
+  type SettleRunningRunResult,
   type UpdateJobRecord,
 } from './store-types.ts';
 
@@ -31,26 +44,21 @@ function qualifiedTable(schema: string, table: string): string {
   return `"${schema}"."${table}"`;
 }
 
-function advisoryLockKey(namespace: string, scope: string): string {
-  const digest = createHash('sha256').update(`${namespace}:${scope}`).digest();
-  return digest.readBigInt64BE(0).toString();
-}
-
 export class PostgresCronStore implements CronStoreLike {
   private readonly db: PluginPostgresDatabaseContext;
-  private readonly schema: string;
-  private readonly migrationsTable: string;
-  private readonly jobsTable: string;
-  private readonly runsTable: string;
+  private readonly tables: PostgresCronTables;
   private initialized = false;
   private closed = false;
 
   constructor(db: PluginPostgresDatabaseContext) {
     this.db = db;
-    this.schema = validateSchema(db.schema);
-    this.migrationsTable = qualifiedTable(this.schema, 'pier_plugin_migrations');
-    this.jobsTable = qualifiedTable(this.schema, 'pier_cron_jobs');
-    this.runsTable = qualifiedTable(this.schema, 'pier_cron_runs');
+    const schema = validateSchema(db.schema);
+    this.tables = {
+      schema,
+      migrationsTable: qualifiedTable(schema, 'pier_plugin_migrations'),
+      jobsTable: qualifiedTable(schema, 'pier_cron_jobs'),
+      runsTable: qualifiedTable(schema, 'pier_cron_runs'),
+    };
   }
 
   private ensureOpen(): void {
@@ -67,87 +75,7 @@ export class PostgresCronStore implements CronStoreLike {
       throw new PierError('cron_store_closed', 'Cron store is already closed.', 500);
     }
     if (this.initialized) return;
-    const lockKey = advisoryLockKey('ai-pier:plugin:cron:migrations', this.schema);
-    await this.db.transaction(async (tx) => {
-      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
-      if (this.schema !== 'public') {
-        await tx.query(`CREATE SCHEMA IF NOT EXISTS "${this.schema}"`);
-      }
-      await tx.query(
-        `CREATE TABLE IF NOT EXISTS ${this.migrationsTable} (
-          plugin_id TEXT NOT NULL,
-          version INTEGER NOT NULL,
-          name TEXT NOT NULL,
-          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          PRIMARY KEY (plugin_id, version)
-        )`,
-      );
-      const applied = await tx.query<{ version: number | string }>(
-        `SELECT version FROM ${this.migrationsTable} WHERE plugin_id = 'cron' AND version = 1`,
-      );
-      if (applied.rows.length === 0) {
-        await tx.query(
-          `CREATE TABLE IF NOT EXISTS ${this.jobsTable} (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            enabled BOOLEAN NOT NULL DEFAULT TRUE,
-            kind TEXT NOT NULL CHECK(kind IN ('cron', 'once')),
-            cron_expr TEXT,
-            run_at TEXT,
-            timezone TEXT NOT NULL,
-            target_mode TEXT NOT NULL CHECK(target_mode IN ('existing-session', 'new-session')),
-            session_id TEXT,
-            agent TEXT,
-            cwd TEXT,
-            device_id TEXT,
-            prompt TEXT NOT NULL,
-            permission_mode TEXT,
-            max_runs INTEGER,
-            run_count INTEGER NOT NULL DEFAULT 0,
-            misfire_policy TEXT NOT NULL DEFAULT 'skip' CHECK(misfire_policy IN ('skip', 'run-once')),
-            next_run_at TEXT,
-            last_run_at TEXT,
-            last_status TEXT CHECK(last_status IS NULL OR last_status IN ('running', 'succeeded', 'failed', 'skipped')),
-            last_error TEXT,
-            owner_id TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          )`,
-        );
-        await tx.query(
-          `CREATE TABLE IF NOT EXISTS ${this.runsTable} (
-            seq BIGSERIAL UNIQUE NOT NULL,
-            id TEXT PRIMARY KEY,
-            job_id TEXT NOT NULL REFERENCES ${this.jobsTable}(id) ON DELETE CASCADE,
-            trigger TEXT NOT NULL CHECK(trigger IN ('schedule', 'manual')),
-            status TEXT NOT NULL CHECK(status IN ('running', 'succeeded', 'failed', 'skipped')),
-            session_id TEXT,
-            request_id TEXT,
-            started_at TEXT NOT NULL,
-            finished_at TEXT,
-            duration_ms INTEGER,
-            error TEXT
-          )`,
-        );
-        await tx.query(
-          `CREATE INDEX IF NOT EXISTS idx_pier_cron_jobs_enabled_next
-            ON ${this.jobsTable} (enabled, next_run_at)`,
-        );
-        await tx.query(
-          `CREATE INDEX IF NOT EXISTS idx_pier_cron_jobs_owner
-            ON ${this.jobsTable} (owner_id)`,
-        );
-        await tx.query(
-          `CREATE INDEX IF NOT EXISTS idx_pier_cron_runs_job_started
-            ON ${this.runsTable} (job_id, started_at DESC, seq DESC)`,
-        );
-        await tx.query(
-          `INSERT INTO ${this.migrationsTable} (plugin_id, version, name)
-           VALUES ('cron', 1, '001_cron_initial')
-           ON CONFLICT (plugin_id, version) DO NOTHING`,
-        );
-      }
-    });
+    await migratePostgresCronSchema(this.db, this.tables);
     this.initialized = true;
   }
 
@@ -155,7 +83,7 @@ export class PostgresCronStore implements CronStoreLike {
     this.ensureOpen();
     return this.db.transaction(async (tx) => {
       const res = await tx.query(
-        `UPDATE ${this.runsTable}
+        `UPDATE ${this.tables.runsTable}
             SET status = 'failed',
                 finished_at = COALESCE(finished_at, $1),
                 duration_ms = COALESCE(duration_ms, 0),
@@ -164,7 +92,7 @@ export class PostgresCronStore implements CronStoreLike {
         [nowIso],
       );
       await tx.query(
-        `UPDATE ${this.jobsTable}
+        `UPDATE ${this.tables.jobsTable}
             SET last_status = 'failed',
                 last_error = COALESCE(last_error, 'Interrupted by daemon restart'),
                 updated_at = $1
@@ -178,7 +106,7 @@ export class PostgresCronStore implements CronStoreLike {
   async countJobs(): Promise<number> {
     this.ensureOpen();
     const res = await this.db.query<{ count: string | number }>(
-      `SELECT COUNT(*) AS count FROM ${this.jobsTable}`,
+      `SELECT COUNT(*) AS count FROM ${this.tables.jobsTable}`,
     );
     return Number(res.rows[0]?.count ?? 0);
   }
@@ -201,7 +129,7 @@ export class PostgresCronStore implements CronStoreLike {
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const res = await this.db.query<CronJobRow>(
-      `SELECT * FROM ${this.jobsTable} ${where}
+      `SELECT * FROM ${this.tables.jobsTable} ${where}
        ORDER BY enabled DESC, COALESCE(next_run_at, '9999-12-31T23:59:59.999Z') ASC, created_at DESC`,
       params,
     );
@@ -210,9 +138,10 @@ export class PostgresCronStore implements CronStoreLike {
 
   async getJob(id: string): Promise<CronJob | undefined> {
     this.ensureOpen();
-    const res = await this.db.query<CronJobRow>(`SELECT * FROM ${this.jobsTable} WHERE id = $1`, [
-      id,
-    ]);
+    const res = await this.db.query<CronJobRow>(
+      `SELECT * FROM ${this.tables.jobsTable} WHERE id = $1`,
+      [id],
+    );
     return res.rows[0] ? rowToCronJob(res.rows[0]) : undefined;
   }
 
@@ -227,7 +156,7 @@ export class PostgresCronStore implements CronStoreLike {
   async getEarliestScheduledJob(): Promise<CronJob | undefined> {
     this.ensureOpen();
     const res = await this.db.query<CronJobRow>(
-      `SELECT * FROM ${this.jobsTable}
+      `SELECT * FROM ${this.tables.jobsTable}
         WHERE enabled = TRUE AND next_run_at IS NOT NULL
         ORDER BY next_run_at ASC
         LIMIT 1`,
@@ -238,7 +167,7 @@ export class PostgresCronStore implements CronStoreLike {
   async listDueJobs(nowIso: string): Promise<CronJob[]> {
     this.ensureOpen();
     const res = await this.db.query<CronJobRow>(
-      `SELECT * FROM ${this.jobsTable}
+      `SELECT * FROM ${this.tables.jobsTable}
         WHERE enabled = TRUE AND next_run_at IS NOT NULL AND next_run_at <= $1
         ORDER BY next_run_at ASC`,
       [nowIso],
@@ -248,11 +177,11 @@ export class PostgresCronStore implements CronStoreLike {
 
   async insertJob(input: InsertJobRecord): Promise<CronJob> {
     this.ensureOpen();
-    const lockKey = advisoryLockKey('ai-pier:plugin:cron:insert', this.schema);
+    const lockKey = advisoryLockKey('ai-pier:plugin:cron:insert', this.tables.schema);
     return this.db.transaction(async (tx) => {
       await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
       const countRes = await tx.query<{ count: string | number }>(
-        `SELECT COUNT(*) AS count FROM ${this.jobsTable}`,
+        `SELECT COUNT(*) AS count FROM ${this.tables.jobsTable}`,
       );
       if (Number(countRes.rows[0]?.count ?? 0) >= cronLimits.maxJobs) {
         throw new PierError(
@@ -263,7 +192,7 @@ export class PostgresCronStore implements CronStoreLike {
       }
       const id = input.id ?? randomUUID();
       const inserted = await tx.query<CronJobRow>(
-        `INSERT INTO ${this.jobsTable} (
+        `INSERT INTO ${this.tables.jobsTable} (
           id, name, enabled, kind, cron_expr, run_at, timezone,
           target_mode, session_id, agent, cwd, device_id, prompt,
           permission_mode, max_runs, run_count, misfire_policy,
@@ -307,7 +236,7 @@ export class PostgresCronStore implements CronStoreLike {
   async updateJob(id: string, input: UpdateJobRecord): Promise<CronJob> {
     this.ensureOpen();
     const res = await this.db.query<CronJobRow>(
-      `UPDATE ${this.jobsTable}
+      `UPDATE ${this.tables.jobsTable}
           SET name = $1,
               enabled = $2,
               kind = $3,
@@ -389,7 +318,7 @@ export class PostgresCronStore implements CronStoreLike {
     sets.push(`updated_at = $${params.length}`);
     params.push(id);
     const res = await this.db.query<CronJobRow>(
-      `UPDATE ${this.jobsTable} SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`,
+      `UPDATE ${this.tables.jobsTable} SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`,
       params,
     );
     return res.rows[0] ? rowToCronJob(res.rows[0]) : undefined;
@@ -397,65 +326,47 @@ export class PostgresCronStore implements CronStoreLike {
 
   async rebindEnabledJobsForSessions(input: RebindSessionJobsInput): Promise<ReboundCronJob[]> {
     this.ensureOpen();
-    const fromIds = [
-      ...new Set(input.fromSessionIds.filter((id) => id && id !== input.toSessionId)),
-    ];
-    if (fromIds.length === 0) return [];
-
-    return this.db.transaction(async (tx) => {
-      const params: unknown[] = [fromIds];
-      const ownerClause =
-        input.ownerId !== null
-          ? (params.push(input.ownerId), `owner_id = $${params.length}`)
-          : 'owner_id IS NULL';
-
-      const matched = await tx.query<{ id: string; session_id: string }>(
-        `SELECT id, session_id
-           FROM ${this.jobsTable}
-          WHERE enabled = TRUE
-            AND target_mode = 'existing-session'
-            AND session_id = ANY($1::text[])
-            AND ${ownerClause}
-          ORDER BY created_at ASC, id ASC
-          FOR UPDATE`,
-        params,
-      );
-
-      if (matched.rows.length === 0) return [];
-
-      const jobIds = matched.rows.map((r) => r.id);
-      await tx.query(
-        `UPDATE ${this.jobsTable}
-            SET session_id = $1,
-                updated_at = $2
-          WHERE id = ANY($3::text[])`,
-        [input.toSessionId, input.nowIso, jobIds],
-      );
-
-      return matched.rows.map((row) => ({
-        jobId: row.id,
-        fromSessionId: row.session_id,
-        toSessionId: input.toSessionId,
-      }));
-    });
+    return rebindEnabledJobsForSessionsPostgres(this.db, this.tables, input);
   }
 
   async deleteJob(id: string): Promise<boolean> {
     this.ensureOpen();
-    const res = await this.db.query(`DELETE FROM ${this.jobsTable} WHERE id = $1`, [id]);
+    const res = await this.db.query(`DELETE FROM ${this.tables.jobsTable} WHERE id = $1`, [id]);
     return (res.rowCount ?? 0) > 0;
+  }
+
+  async claimDueOccurrence(input: ClaimDueOccurrenceInput): Promise<ClaimDueOccurrenceResult> {
+    this.ensureOpen();
+    return claimDueOccurrencePostgres(this.db, this.tables, input);
+  }
+
+  async settleRunningRun(input: SettleRunningRunInput): Promise<SettleRunningRunResult> {
+    this.ensureOpen();
+    return settleRunningRunPostgres(this.db, this.tables, input);
+  }
+
+  async listRunningRuns(): Promise<CronRun[]> {
+    this.ensureOpen();
+    const res = await this.db.query<CronRunRow>(
+      `SELECT ${CRON_RUN_COLUMNS}
+         FROM ${this.tables.runsTable}
+        WHERE status = 'running'
+        ORDER BY started_at ASC, seq ASC`,
+    );
+    return res.rows.map(rowToCronRun);
   }
 
   async insertRun(input: InsertRunRecord): Promise<CronRun> {
     this.ensureOpen();
     return this.db.transaction(async (tx) => {
       const id = input.id ?? randomUUID();
+      const payloadJson = input.payload ? JSON.stringify(input.payload) : null;
       const inserted = await tx.query<CronRunRow>(
-        `INSERT INTO ${this.runsTable} (
+        `INSERT INTO ${this.tables.runsTable} (
           id, job_id, trigger, status, session_id, request_id,
-          started_at, finished_at, duration_ms, error
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        RETURNING id, job_id, trigger, status, session_id, request_id, started_at, finished_at, duration_ms, error`,
+          scheduled_at, payload_json, started_at, finished_at, duration_ms, error
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        RETURNING ${CRON_RUN_COLUMNS}`,
         [
           id,
           input.jobId,
@@ -463,6 +374,8 @@ export class PostgresCronStore implements CronStoreLike {
           input.status,
           input.sessionId,
           input.requestId,
+          input.scheduledAt ?? null,
+          payloadJson,
           input.startedAt,
           input.finishedAt,
           input.durationMs,
@@ -470,10 +383,10 @@ export class PostgresCronStore implements CronStoreLike {
         ],
       );
       await tx.query(
-        `DELETE FROM ${this.runsTable}
+        `DELETE FROM ${this.tables.runsTable}
           WHERE job_id = $1
             AND seq NOT IN (
-              SELECT seq FROM ${this.runsTable}
+              SELECT seq FROM ${this.tables.runsTable}
                WHERE job_id = $1
                ORDER BY started_at DESC, seq DESC
                LIMIT $2
@@ -487,7 +400,7 @@ export class PostgresCronStore implements CronStoreLike {
   async finishRun(runId: string, patch: CronRunFinishPatch): Promise<CronRun | undefined> {
     this.ensureOpen();
     const res = await this.db.query<CronRunRow>(
-      `UPDATE ${this.runsTable}
+      `UPDATE ${this.tables.runsTable}
           SET status = $1,
               session_id = COALESCE($2, session_id),
               request_id = COALESCE($3, request_id),
@@ -495,7 +408,7 @@ export class PostgresCronStore implements CronStoreLike {
               duration_ms = $5,
               error = $6
         WHERE id = $7
-       RETURNING id, job_id, trigger, status, session_id, request_id, started_at, finished_at, duration_ms, error`,
+       RETURNING ${CRON_RUN_COLUMNS}`,
       [
         patch.status,
         patch.sessionId ?? null,
@@ -512,8 +425,8 @@ export class PostgresCronStore implements CronStoreLike {
   async getRun(id: string): Promise<CronRun | undefined> {
     this.ensureOpen();
     const res = await this.db.query<CronRunRow>(
-      `SELECT id, job_id, trigger, status, session_id, request_id, started_at, finished_at, duration_ms, error
-         FROM ${this.runsTable}
+      `SELECT ${CRON_RUN_COLUMNS}
+         FROM ${this.tables.runsTable}
         WHERE id = $1`,
       [id],
     );
@@ -527,8 +440,8 @@ export class PostgresCronStore implements CronStoreLike {
     this.ensureOpen();
     const clamped = Math.max(1, Math.min(cronLimits.maxRunsRetainedPerJob, Math.trunc(limit)));
     const res = await this.db.query<CronRunRow>(
-      `SELECT id, job_id, trigger, status, session_id, request_id, started_at, finished_at, duration_ms, error
-         FROM ${this.runsTable}
+      `SELECT ${CRON_RUN_COLUMNS}
+         FROM ${this.tables.runsTable}
         WHERE job_id = $1
         ORDER BY started_at DESC, seq DESC
         LIMIT $2`,

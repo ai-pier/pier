@@ -16,7 +16,6 @@ import { resolveWorldCapabilities } from './capabilities.ts';
 import { loadWorldCapabilitiesBundle } from './world-capability-loader.ts';
 import { markSessionsReadBatched, readSessionReadCursorsBatched } from './read-cursors.ts';
 import {
-  WORLD_MAX_TRACKED_QUEUES,
   WORLD_PLUGIN_ID,
   computeLevelInfo,
   type WorldAttentionPin,
@@ -43,6 +42,7 @@ interface CachedSnapshot {
 }
 
 const DEFAULT_CACHE_MS = 1200;
+const MAX_SEEN_QUEUED_REQUESTS = 512;
 
 function ownerFromEvent(event: PierEvent): string {
   const clean = event.ownerId?.trim();
@@ -53,11 +53,10 @@ export class WorldEngine {
   private readonly store: WorldStore;
   private readonly host: PierPluginServerHost;
   private readonly cacheTtlMs: number;
-  private readonly queueCounts = new Map<string, number>();
+  private readonly seenQueuedRequestIds = new Set<string>();
   private readonly runningSessions = new Set<string>();
   private readonly activeTools = new Map<string, string>();
   private readonly sessionMeta = new Map<string, WorldSessionMetaEntry>();
-  private readonly sessionOwners = new Map<string, string>();
   private readonly snapshotCache = new Map<string, CachedSnapshot>();
   private revision = 1;
 
@@ -67,43 +66,21 @@ export class WorldEngine {
     this.cacheTtlMs = Math.max(200, Math.min(10_000, options.snapshotCacheMs ?? DEFAULT_CACHE_MS));
   }
 
-  private rememberSessionOwner(sessionId: string, ownerId: string): void {
-    if (!sessionId || !ownerId || ownerId === 'default') return;
-    if (!this.sessionOwners.has(sessionId) && this.sessionOwners.size >= 4000) {
-      const oldest = this.sessionOwners.keys().next().value;
-      if (oldest) this.sessionOwners.delete(oldest);
-    }
-    this.sessionOwners.set(sessionId, ownerId);
-  }
-
-  private resolveLifecycleOwner(
-    sessionId: string,
-    sourceSessionId?: string,
-  ): { ownerId: string; principalId: string | undefined } {
-    const known =
-      this.sessionOwners.get(sessionId) ??
-      (sourceSessionId ? this.sessionOwners.get(sourceSessionId) : undefined);
-    return known && known !== 'default'
-      ? { ownerId: known, principalId: known }
-      : { ownerId: 'default', principalId: undefined };
-  }
-
   private bumpRevision(ownerId?: string): void {
     this.revision += 1;
     if (ownerId) this.snapshotCache.delete(ownerId);
     else this.snapshotCache.clear();
   }
 
-  private setQueuedCount(sessionId: string, nextCount: number): void {
-    if (nextCount <= 0) {
-      this.queueCounts.delete(sessionId);
-      return;
+  private recordQueuedRequestOnce(requestId: string): boolean {
+    if (!requestId) return true;
+    if (this.seenQueuedRequestIds.has(requestId)) return false;
+    if (this.seenQueuedRequestIds.size >= MAX_SEEN_QUEUED_REQUESTS) {
+      const oldest = this.seenQueuedRequestIds.values().next().value;
+      if (oldest) this.seenQueuedRequestIds.delete(oldest);
     }
-    if (!this.queueCounts.has(sessionId) && this.queueCounts.size >= WORLD_MAX_TRACKED_QUEUES) {
-      const oldestKey = this.queueCounts.keys().next().value;
-      if (oldestKey) this.queueCounts.delete(oldestKey);
-    }
-    this.queueCounts.set(sessionId, Math.min(20, nextCount));
+    this.seenQueuedRequestIds.add(requestId);
+    return true;
   }
 
   private maybeUnlockAchievement(ownerId: string, achievementId: string): void {
@@ -116,9 +93,6 @@ export class WorldEngine {
 
   handleEvent(event: PierEvent): void {
     const ownerId = ownerFromEvent(event);
-    if (ownerId !== 'default' && event.sessionId) {
-      this.rememberSessionOwner(event.sessionId, ownerId);
-    }
     const beforeLevel = computeLevelInfo(this.store.getProfile(ownerId).xp).level;
 
     if (event.type === 'tool.started' || event.type === 'tool.updated') {
@@ -143,8 +117,6 @@ export class WorldEngine {
       this.runningSessions.delete(event.sessionId);
       this.activeTools.delete(event.sessionId);
       this.store.markSessionCompleted(ownerId, event.sessionId, event.observedAt);
-      const currentQ = this.queueCounts.get(event.sessionId) ?? 0;
-      if (currentQ > 0) this.setQueuedCount(event.sessionId, currentQ - 1);
       const meta = this.sessionMeta.get(event.sessionId);
       if (meta) {
         this.store.recordBuildingGrowth({
@@ -240,7 +212,6 @@ export class WorldEngine {
           if (oldest) this.runningSessions.delete(oldest);
         }
       } else if (event.activity?.state === 'idle') {
-        this.setQueuedCount(event.sessionId, 0);
         this.activeTools.delete(event.sessionId);
         if (this.runningSessions.delete(event.sessionId)) {
           this.store.markSessionCompleted(ownerId, event.sessionId, event.observedAt);
@@ -260,42 +231,50 @@ export class WorldEngine {
   }
 
   handleHumanSendLifecycle(event: HumanSendLifecycleEvent): void {
-    const { ownerId, principalId } = this.resolveLifecycleOwner(event.sessionId);
-    if (event.phase === 'delivered') {
+    const trustedPrincipalId = event.principalId?.trim() || undefined;
+    const ownerId =
+      trustedPrincipalId && trustedPrincipalId !== 'admin' ? trustedPrincipalId : 'default';
+
+    // Only advance a principal's read cursor when the lifecycle event carries an
+    // explicit trusted principalId. Never infer the sender from recent viewers or
+    // fall back to 'admin'.
+    if (event.phase === 'delivered' && trustedPrincipalId) {
       if (this.host.markSessionsRead) {
-        void this.host.markSessionsRead([event.sessionId], { principalId }).catch((err) => {
-          console.debug('[pier-world] host.markSessionsRead failed on human send', err);
-        });
+        void this.host
+          .markSessionsRead([event.sessionId], { principalId: trustedPrincipalId })
+          .catch((err) => {
+            console.debug('[pier-world] host.markSessionsRead failed on human send', err);
+          });
       } else {
         this.store.markSessionsRead(ownerId, [event.sessionId]);
       }
+      this.bumpRevision(ownerId);
     }
+
+    // Queued count is projected strictly from Daemon's authoritative `session.activity.queuedCount`.
+    // Only emit deduplicated cosmetic feed entries keyed by `requestId`.
     if (event.phase === 'delivered' && event.delivery === 'queue') {
-      const next = (this.queueCounts.get(event.sessionId) ?? 0) + 1;
-      this.setQueuedCount(event.sessionId, next);
-      this.store.appendFeed({
-        ownerId,
-        kind: 'message_queued',
-        sessionId: event.sessionId,
-        xpDelta: 5,
-        creditsDelta: 5,
-        labelCyberZh: '传令兵入队待命',
-        labelCyberEn: 'Courier Queued at Gate',
-        labelFarmZh: '新顾客门口排号',
-        labelFarmEn: 'Guest Waiting in Line',
-      });
+      if (this.recordQueuedRequestOnce(event.requestId)) {
+        this.store.appendFeed({
+          ownerId,
+          kind: 'message_queued',
+          sessionId: event.sessionId,
+          xpDelta: 5,
+          creditsDelta: 5,
+          labelCyberZh: '传令兵入队待命',
+          labelCyberEn: 'Courier Queued at Gate',
+          labelFarmZh: '新顾客门口排号',
+          labelFarmEn: 'Guest Waiting in Line',
+        });
+      }
       this.bumpRevision(ownerId);
     } else if (event.phase === 'delivered' && event.delivery === 'start') {
-      this.setQueuedCount(event.sessionId, 0);
       this.bumpRevision(ownerId);
     }
   }
 
   handleSessionCreated(info: SessionCreatedInfo): void {
-    const { ownerId } = this.resolveLifecycleOwner(info.sessionId, info.sourceSessionId);
-    if (ownerId !== 'default') {
-      this.rememberSessionOwner(info.sessionId, ownerId);
-    }
+    const ownerId = 'default';
     this.store.recordProgress({
       ownerId,
       xpDelta: 35,
@@ -383,9 +362,6 @@ export class WorldEngine {
       : await this.host.listSessions();
     const visibleSessions = sessionList.sessions.filter((s) => !s.archived);
     const sessionIds = visibleSessions.map((s) => s.id);
-    if (ownerId !== 'default') {
-      for (const sid of sessionIds) this.rememberSessionOwner(sid, ownerId);
-    }
 
     const [capBundle, attentionItems, rawDevices, readCursors, quotaItems] = await Promise.all([
       loadWorldCapabilitiesBundle(this.host, { request, principal }),
@@ -427,7 +403,6 @@ export class WorldEngine {
       savedGrowth,
       sessionReads,
       readCursors,
-      queueCounts: this.queueCounts,
       activeTools: this.activeTools,
       nowMs,
     });
@@ -559,7 +534,6 @@ export class WorldEngine {
       request,
       groupKey,
       listFallbackReads: (ownerId) => this.store.listSessionReads(ownerId),
-      queueCounts: this.queueCounts,
       activeTools: this.activeTools,
     });
   }

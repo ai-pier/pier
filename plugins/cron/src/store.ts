@@ -6,100 +6,37 @@ import { PierError } from '@ai-pier/core';
 import {
   cronLimits,
   type CronJob,
-  type CronJobKind,
   type CronJobsListQuery,
-  type CronMisfirePolicy,
   type CronRun,
   type CronRunStatus,
-  type CronRunTrigger,
-  type CronTargetMode,
 } from './model.ts';
-import type { RebindSessionJobsInput, ReboundCronJob } from './store-types.ts';
+import {
+  rowToCronJob,
+  rowToCronRun,
+  type ClaimDueOccurrenceInput,
+  type ClaimDueOccurrenceResult,
+  type CronJobRow,
+  type CronRunRow,
+  type InsertJobRecord,
+  type InsertRunRecord,
+  type RebindSessionJobsInput,
+  type ReboundCronJob,
+  type SettleRunningRunInput,
+  type SettleRunningRunResult,
+  type UpdateJobRecord,
+} from './store-types.ts';
+import { claimDueOccurrenceSqlite, settleRunningRunSqlite } from './store-sqlite-ops.ts';
+
+export type { InsertJobRecord, InsertRunRecord, UpdateJobRecord } from './store-types.ts';
 
 export const cronDatabaseFile = 'cron.sqlite';
 
-interface CronJobRow {
-  id: string;
-  name: string;
-  enabled: number;
-  kind: CronJobKind;
-  cron_expr: string | null;
-  run_at: string | null;
-  timezone: string;
-  target_mode: CronTargetMode;
-  session_id: string | null;
-  agent: string | null;
-  cwd: string | null;
-  device_id: string | null;
-  prompt: string;
-  permission_mode: string | null;
-  max_runs: number | null;
-  run_count: number;
-  misfire_policy: CronMisfirePolicy;
-  next_run_at: string | null;
-  last_run_at: string | null;
-  last_status: CronRunStatus | null;
-  last_error: string | null;
-  owner_id: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-interface CronRunRow {
-  id: string;
-  job_id: string;
-  trigger: CronRunTrigger;
-  status: CronRunStatus;
-  session_id: string | null;
-  request_id: string | null;
-  started_at: string;
-  finished_at: string | null;
-  duration_ms: number | null;
-  error: string | null;
-}
-
 function rowToJob(row: CronJobRow): CronJob {
-  return {
-    id: row.id,
-    name: row.name,
-    enabled: row.enabled !== 0,
-    kind: row.kind,
-    cron: row.cron_expr,
-    runAt: row.run_at,
-    timezone: row.timezone,
-    targetMode: row.target_mode,
-    sessionId: row.session_id,
-    agent: row.agent,
-    cwd: row.cwd,
-    deviceId: row.device_id,
-    prompt: row.prompt,
-    permissionMode: row.permission_mode,
-    maxRuns: row.max_runs,
-    runCount: row.run_count,
-    misfirePolicy: row.misfire_policy,
-    nextRunAt: row.next_run_at,
-    lastRunAt: row.last_run_at,
-    lastStatus: row.last_status,
-    lastError: row.last_error,
-    ownerId: row.owner_id,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
+  return rowToCronJob(row);
 }
 
 function rowToRun(row: CronRunRow): CronRun {
-  return {
-    id: row.id,
-    jobId: row.job_id,
-    trigger: row.trigger,
-    status: row.status,
-    sessionId: row.session_id,
-    requestId: row.request_id,
-    startedAt: row.started_at,
-    finishedAt: row.finished_at,
-    durationMs: row.duration_ms,
-    error: row.error,
-  };
+  return rowToCronRun(row);
 }
 
 export function resolveCronDataDir(stateDir: string, overrideDir?: string): string {
@@ -124,61 +61,6 @@ export function resolveCronDataDir(stateDir: string, overrideDir?: string): stri
     // Ignore platforms without POSIX chmod
   }
   return dir;
-}
-
-export interface InsertJobRecord {
-  id?: string;
-  name: string;
-  enabled: boolean;
-  kind: CronJobKind;
-  cron: string | null;
-  runAt: string | null;
-  timezone: string;
-  targetMode: CronTargetMode;
-  sessionId: string | null;
-  agent: string | null;
-  cwd: string | null;
-  deviceId: string | null;
-  prompt: string;
-  permissionMode: string | null;
-  maxRuns: number | null;
-  misfirePolicy: CronMisfirePolicy;
-  nextRunAt: string | null;
-  ownerId: string | null;
-  nowIso: string;
-}
-
-export interface UpdateJobRecord {
-  name: string;
-  enabled: boolean;
-  kind: CronJobKind;
-  cron: string | null;
-  runAt: string | null;
-  timezone: string;
-  targetMode: CronTargetMode;
-  sessionId: string | null;
-  agent: string | null;
-  cwd: string | null;
-  deviceId: string | null;
-  prompt: string;
-  permissionMode: string | null;
-  maxRuns: number | null;
-  misfirePolicy: CronMisfirePolicy;
-  nextRunAt: string | null;
-  nowIso: string;
-}
-
-export interface InsertRunRecord {
-  id?: string;
-  jobId: string;
-  trigger: CronRunTrigger;
-  status: CronRunStatus;
-  sessionId: string | null;
-  requestId: string | null;
-  startedAt: string;
-  finishedAt: string | null;
-  durationMs: number | null;
-  error: string | null;
 }
 
 export class CronStore {
@@ -231,6 +113,8 @@ export class CronStore {
         status TEXT NOT NULL CHECK(status IN ('running', 'succeeded', 'failed', 'skipped')),
         session_id TEXT,
         request_id TEXT,
+        scheduled_at TEXT,
+        payload_json TEXT,
         started_at TEXT NOT NULL,
         finished_at TEXT,
         duration_ms INTEGER,
@@ -242,6 +126,21 @@ export class CronStore {
 
       CREATE INDEX IF NOT EXISTS idx_cron_runs_job_started
         ON cron_runs(job_id, started_at DESC);
+    `);
+
+    const runColumns = this.db.prepare('PRAGMA table_info(cron_runs)').all() as Array<{
+      name: string;
+    }>;
+    if (!runColumns.some((col) => col.name === 'scheduled_at')) {
+      this.db.exec('ALTER TABLE cron_runs ADD COLUMN scheduled_at TEXT');
+    }
+    if (!runColumns.some((col) => col.name === 'payload_json')) {
+      this.db.exec('ALTER TABLE cron_runs ADD COLUMN payload_json TEXT');
+    }
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cron_runs_job_scheduled_unique
+        ON cron_runs(job_id, scheduled_at)
+        WHERE scheduled_at IS NOT NULL;
     `);
 
     this.ensurePrivateFileMode();
@@ -570,15 +469,38 @@ export class CronStore {
     return Number(res.changes) > 0;
   }
 
+  claimDueOccurrence(input: ClaimDueOccurrenceInput): ClaimDueOccurrenceResult {
+    this.ensureOpen();
+    return claimDueOccurrenceSqlite(this.db, input);
+  }
+
+  settleRunningRun(input: SettleRunningRunInput): SettleRunningRunResult {
+    this.ensureOpen();
+    return settleRunningRunSqlite(this.db, input);
+  }
+
+  listRunningRuns(): CronRun[] {
+    this.ensureOpen();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM cron_runs
+         WHERE status = 'running'
+         ORDER BY started_at ASC, rowid ASC`,
+      )
+      .all() as unknown as CronRunRow[];
+    return rows.map(rowToRun);
+  }
+
   insertRun(input: InsertRunRecord): CronRun {
     this.ensureOpen();
     const id = input.id ?? randomUUID();
+    const payloadJson = input.payload ? JSON.stringify(input.payload) : null;
     this.db
       .prepare(
         `INSERT INTO cron_runs (
           id, job_id, trigger, status, session_id, request_id,
-          started_at, finished_at, duration_ms, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          scheduled_at, payload_json, started_at, finished_at, duration_ms, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -587,6 +509,8 @@ export class CronStore {
         input.status,
         input.sessionId,
         input.requestId,
+        input.scheduledAt ?? null,
+        payloadJson,
         input.startedAt,
         input.finishedAt,
         input.durationMs,

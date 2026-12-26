@@ -173,6 +173,7 @@ export interface HandoverCardInput {
   toSessionId: string;
   demotedCoordinatorIds: readonly string[];
   memoryKeys: readonly string[];
+  globalMemoryKeys?: readonly string[];
   memorySummaries?: readonly HandoverMemorySummary[];
   transferredDelegations: readonly MatterDelegation[];
   childTitles?: ReadonlyMap<string, string>;
@@ -188,7 +189,17 @@ export interface HandoverCardInput {
   note?: string;
 }
 
+export interface FormattedHandoverCard {
+  text: string;
+  truncated: boolean;
+  includedGlobalMemoryCount: number;
+}
+
 export function formatHandoverCard(input: HandoverCardInput): string {
+  return formatHandoverCardWithMeta(input).text;
+}
+
+export function formatHandoverCardWithMeta(input: HandoverCardInput): FormattedHandoverCard {
   const maxChars = Math.min(
     handoverLimits.maxCardMaxChars,
     Math.max(
@@ -260,6 +271,31 @@ export function formatHandoverCard(input: HandoverCardInput): string {
       input.memoryKeys.slice(0, handoverLimits.maxMemoryKeysInCard).join(', '),
       320,
     );
+  }
+  let includedGlobalMemoryCount = 0;
+  const globalKeys = input.globalMemoryKeys ?? [];
+  if (globalKeys.length > 0 && !truncated) {
+    const prefix = 'global_memory_keys=';
+    const maxCount = Math.min(globalKeys.length, handoverLimits.maxMemoryKeysInCard);
+    const room = maxChars - usedChars - truncationMarker.length - 2 - prefix.length;
+    const maxLineChars = Math.min(320, room);
+    if (maxLineChars >= 12) {
+      const fitted: string[] = [];
+      let lineLen = 0;
+      for (let i = 0; i < maxCount; i++) {
+        const cleaned = cleanInline(globalKeys[i]!, 80);
+        if (!cleaned) continue;
+        const nextLen = fitted.length === 0 ? cleaned.length : lineLen + 2 + cleaned.length;
+        if (nextLen > maxLineChars) break;
+        fitted.push(cleaned);
+        lineLen = nextLen;
+      }
+      if (fitted.length > 0 && tryPush(`${prefix}${fitted.join(', ')}`)) {
+        includedGlobalMemoryCount = fitted.length;
+      }
+    } else {
+      truncated = true;
+    }
   }
   if (input.note?.trim() && !truncated) {
     tryPushCapped('note=', input.note, 500);
@@ -362,5 +398,9 @@ export function formatHandoverCard(input: HandoverCardInput): string {
     lines.push(truncationMarker);
   }
   lines.push(...footer);
-  return lines.join('\n');
+  return {
+    text: lines.join('\n'),
+    truncated,
+    includedGlobalMemoryCount,
+  };
 }

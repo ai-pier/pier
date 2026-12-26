@@ -205,7 +205,6 @@ test('buildWorldBuildings propagates enriched topology fields (parentSessionId, 
     topology,
     attentionItems: [],
     savedLayouts: [],
-    queueCounts: new Map(),
     nowMs: Date.now(),
   });
 

@@ -171,14 +171,12 @@ export interface BuildSingleWorkerInput {
   sessionAttentions: readonly AttentionItem[];
   readRecord?: WorldSessionReadRecord;
   readCursors?: Readonly<Record<string, string>>;
-  queueCounts: ReadonlyMap<string, number>;
   activeTools?: ReadonlyMap<string, string>;
   nowMs: number;
 }
 
 export function buildWorkerFromSession(input: BuildSingleWorkerInput): WorldWorker {
-  const { session, topo, sessionAttentions, readRecord, readCursors, queueCounts, activeTools } =
-    input;
+  const { session, topo, sessionAttentions, readRecord, readCursors, activeTools } = input;
   const cooldown = isActiveQuotaCooldown(session, input.nowMs);
   const hasAttention =
     (!cooldown && sessionAttentions.length > 0) ||
@@ -191,7 +189,7 @@ export function buildWorkerFromSession(input: BuildSingleWorkerInput): WorldWork
       : topo?.role === 'managed_child' || topo?.isManagedChild
         ? 'child'
         : 'member';
-  const queuedCount = Math.max(session.activity.queuedCount ?? 0, queueCounts.get(session.id) ?? 0);
+  const queuedCount = Math.max(0, session.activity.queuedCount ?? 0);
   const effectiveProvider = session.provider;
   const lastCompletedAt = session.lastCompletedAt ?? readRecord?.lastCompletedAt ?? undefined;
   const coreReadAt =
@@ -269,7 +267,6 @@ export interface BuildWorldBuildingsInput {
   sessionReads?: readonly WorldSessionReadRecord[];
   /** Unified cross-device read cursors from Core `host.readSessionReadCursors`. */
   readCursors?: Readonly<Record<string, string>>;
-  queueCounts: ReadonlyMap<string, number>;
   activeTools?: ReadonlyMap<string, string>;
   nowMs: number;
 }
@@ -322,7 +319,6 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
         sessionAttentions: attentionBySession.get(session.id) ?? [],
         readRecord: readMap.get(session.id),
         readCursors: input.readCursors,
-        queueCounts: input.queueCounts,
         activeTools: input.activeTools,
         nowMs: input.nowMs,
       }),
