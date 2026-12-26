@@ -16,11 +16,20 @@ export type BrokerOrphanReason = 'socket_missing' | 'socket_replaced' | 'meta_re
 export type BrokerOrphanCheckResult =
   | { orphaned: false }
   | { orphaned: true; reason: BrokerOrphanReason };
+export interface BrokerOrphanState {
+  consecutiveMetaParseFailures: number;
+}
 type LstatFn = (path: string, options: { bigint: true }) => Pick<BigIntStats, 'dev' | 'ino'>;
 type ReadFn = (path: string, encoding: BufferEncoding) => string;
 export type BrokerOrphanFsDeps = { lstatSync?: LstatFn; readFileSync?: ReadFn };
 
-const metaParseFailures = new WeakMap<BrokerEndpointIdentity, number>();
+export const createBrokerOrphanState = (): BrokerOrphanState => ({
+  consecutiveMetaParseFailures: 0,
+});
+export const resetBrokerOrphanState = (state: BrokerOrphanState): void => {
+  state.consecutiveMetaParseFailures = 0;
+};
+
 const isMissing = (err: unknown) =>
   ['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException | null)?.code ?? '');
 const isPosix = (
@@ -30,12 +39,14 @@ const isPosix = (
 const safeRm = (target: string) => {
   try {
     rmSync(target, { force: true });
-  } catch {}
+  } catch {
+    /* isolate cleanup failure */
+  }
 };
 
 export function resolveOrphanCheckIntervalMs(idleMs: number, overrideMs?: number): number {
   if (overrideMs !== undefined && Number.isFinite(overrideMs) && overrideMs > 0)
-    return Math.floor(overrideMs);
+    return Math.max(1, Math.floor(overrideMs));
   const safe = Number.isFinite(idleMs) && idleMs > 0 ? idleMs : MAX_INTERVAL_MS;
   return Math.min(Math.max(Math.floor(safe), MIN_INTERVAL_MS), MAX_INTERVAL_MS);
 }
@@ -89,6 +100,7 @@ export function isOwnedBrokerSocket(
 
 export function isBrokerEndpointOrphaned(
   identity: BrokerEndpointIdentity,
+  state: BrokerOrphanState = createBrokerOrphanState(),
   fsDeps: BrokerOrphanFsDeps = {},
 ): BrokerOrphanCheckResult {
   if (isPosix(identity)) {
@@ -102,15 +114,16 @@ export function isBrokerEndpointOrphaned(
   }
   const meta = inspectMeta(identity.metaFile, identity, fsDeps.readFileSync);
   if (meta === 'missing' || meta === 'other') {
-    metaParseFailures.delete(identity);
+    resetBrokerOrphanState(state);
     return { orphaned: true, reason: 'meta_replaced' };
   }
   if (meta === 'parse_error') {
-    const count = (metaParseFailures.get(identity) ?? 0) + 1;
-    metaParseFailures.set(identity, count);
-    return count >= 2 ? { orphaned: true, reason: 'meta_replaced' } : { orphaned: false };
+    state.consecutiveMetaParseFailures += 1;
+    return state.consecutiveMetaParseFailures >= 2
+      ? { orphaned: true, reason: 'meta_replaced' }
+      : { orphaned: false };
   }
-  metaParseFailures.delete(identity);
+  resetBrokerOrphanState(state);
   return { orphaned: false };
 }
 
@@ -138,7 +151,9 @@ export function cleanupOwnedBrokerFiles(
   try {
     if (readFileSync(paths.pidFile, 'utf8').trim() === String(expectedMeta.pid))
       safeRm(paths.pidFile);
-  } catch {}
+  } catch {
+    /* missing or unreadable pidFile */
+  }
   if (meta === 'self') safeRm(paths.metaFile);
   if (!identity || (isPosix(identity) ? isOwnedBrokerSocket(identity) : meta === 'self'))
     safeRm(paths.socketPath);

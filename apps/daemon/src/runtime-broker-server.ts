@@ -41,8 +41,10 @@ import { readBrokerProcessIdentity } from './runtime-broker-identity.ts';
 import {
   captureBrokerEndpointIdentity,
   cleanupOwnedBrokerFiles,
+  createBrokerOrphanState,
   DEFAULT_ORPHAN_IN_FLIGHT_MAX_WAIT_MS,
   isBrokerEndpointOrphaned,
+  resetBrokerOrphanState,
   resolveOrphanCheckIntervalMs,
   shouldPreserveBrokerSocketOnClose,
   type BrokerEndpointIdentity,
@@ -333,6 +335,7 @@ async function startBroker({
   let orphanTimer: NodeJS.Timeout | undefined;
   let orphanDetectedAt: number | undefined;
   let endpointIdentity: BrokerEndpointIdentity | undefined;
+  const orphanState = createBrokerOrphanState();
   const idleMs = Number(env.PIER_RUNTIME_BROKER_IDLE_MS ?? 300000);
   const orphanIntervalMs = resolveOrphanCheckIntervalMs(idleMs, orphanCheckIntervalMs);
   const orphanMaxWaitMs = orphanInFlightMaxWaitMs ?? DEFAULT_ORPHAN_IN_FLIGHT_MAX_WAIT_MS;
@@ -902,6 +905,7 @@ async function startBroker({
     clearTimeout(orphanTimer);
     orphanTimer = undefined;
     orphanDetectedAt = undefined;
+    resetBrokerOrphanState(orphanState);
   }
 
   function scheduleOrphanCheck() {
@@ -911,7 +915,7 @@ async function startBroker({
     orphanTimer = setTimeout(() => {
       orphanTimer = undefined;
       if (closing || peers.size > 0 || !endpointIdentity) return;
-      const check = isBrokerEndpointOrphaned(endpointIdentity);
+      const check = isBrokerEndpointOrphaned(endpointIdentity, orphanState);
       if (!check.orphaned) {
         orphanDetectedAt = undefined;
         scheduleOrphanCheck();
@@ -1050,11 +1054,15 @@ async function startBroker({
     });
   });
 
-  async function close(caller?: BrokerPeer, options?: { orphanReason?: BrokerOrphanReason }) {
+  async function close(
+    caller?: BrokerPeer,
+    options?: { orphanReason?: BrokerOrphanReason; allowProcessExit?: boolean },
+  ) {
     if (closing) return;
     closing = true;
     clearTimeout(idleTimer);
     clearOrphanCheck();
+    const allowProcessExit = options?.allowProcessExit ?? true;
     for (const waiter of [...hostWaiters])
       waiter.reject(new PierError('provider_unavailable', '运行时托管进程正在退出。', 503));
     const preserveSocket = shouldPreserveBrokerSocketOnClose(
@@ -1088,13 +1096,29 @@ async function startBroker({
       safe(() => quotaStore.close());
       safe(() => control.close());
       if (caller) setImmediate(() => safe(() => caller.disconnect()));
-      if (preserveSocket) {
-        const exitCode = closeOutcome.timedOut ? 1 : 0;
-        if (caller) setTimeout(() => process.exit(exitCode), 50).unref();
-        else process.exit(exitCode);
-      } else if (closeOutcome.timedOut) {
-        // Bound orphaned broker lifetime when a hung adapter handle keeps the event loop alive.
-        setTimeout(() => process.exit(1), 250).unref();
+      if (allowProcessExit) {
+        if (preserveSocket) {
+          const exitCode = closeOutcome.timedOut ? 1 : 0;
+          if (caller) {
+            if (caller.socket.destroyed) {
+              process.exit(exitCode);
+            } else {
+              let exited = false;
+              const finish = () => {
+                if (exited) return;
+                exited = true;
+                process.exit(exitCode);
+              };
+              caller.socket.once('close', finish);
+              setTimeout(finish, 250).unref();
+            }
+          } else {
+            process.exit(exitCode);
+          }
+        } else if (closeOutcome.timedOut) {
+          // Bound orphaned broker lifetime when a hung adapter handle keeps the event loop alive.
+          setTimeout(() => process.exit(1), 250).unref();
+        }
       }
     }
   }
@@ -1112,7 +1136,7 @@ async function startBroker({
     void scheduleIdle();
     scheduleOrphanCheck();
   } catch (error) {
-    await close();
+    await close(undefined, { allowProcessExit: false });
     throw error;
   }
 }
@@ -1136,10 +1160,12 @@ export async function runRuntimeBrokerHandoff(
   if (process.stdin.isTTY || (await text(process.stdin)) !== 'start')
     throw new Error('未收到运行时托管交接确认。');
   let result: { pid: number } | { error: string };
+  let failed = false;
   try {
     await startBroker(options);
     result = { pid: process.pid };
   } catch (error) {
+    failed = true;
     result = {
       error:
         error instanceof Error && 'errcode' in error && error.errcode === 5
@@ -1152,5 +1178,9 @@ export async function runRuntimeBrokerHandoff(
     writeFileSync(3, JSON.stringify(result));
   } finally {
     closeSync(3);
+  }
+  if (failed) {
+    // Bound exit in case a preserved socket handle keeps the event loop alive after startup failure.
+    setTimeout(() => process.exit(1), 50).unref();
   }
 }

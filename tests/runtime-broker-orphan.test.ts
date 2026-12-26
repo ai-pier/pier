@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { text } from 'node:stream/consumers';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isProcessAlive } from '../apps/daemon/src/daemon-control.ts';
 import {
   captureBrokerEndpointIdentity,
   cleanupOwnedBrokerFiles,
+  createBrokerOrphanState,
   isBrokerEndpointOrphaned,
+  resetBrokerOrphanState,
   resolveOrphanCheckIntervalMs,
   shouldPreserveBrokerSocketOnClose,
 } from '../apps/daemon/src/runtime-broker-orphan.ts';
@@ -27,6 +32,9 @@ import {
 } from '../apps/daemon/src/runtime-broker-protocol.ts';
 
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
+const serverModuleUrl = pathToFileURL(
+  fileURLToPath(new URL('../apps/daemon/src/runtime-broker-server.ts', import.meta.url)),
+).href;
 const fixtureRuntime = fileURLToPath(new URL('./fixtures/broker-runtime.ts', import.meta.url));
 const unixOnly = { skip: process.platform === 'win32', timeout: 30_000 };
 
@@ -69,7 +77,11 @@ async function closeNetServer(server: Server): Promise<void> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
-async function startFixtureBroker(t: TestContext, idleMs = 500) {
+async function startFixtureBroker(
+  t: TestContext,
+  idleMs = 500,
+  brokerOptions?: { orphanCheckIntervalMs?: number; orphanInFlightMaxWaitMs?: number },
+) {
   const root = await createTempDir(t);
   const stateDir = join(root, 'state');
   await mkdir(stateDir, { mode: 0o700 });
@@ -80,7 +92,35 @@ async function startFixtureBroker(t: TestContext, idleMs = 500) {
     PIER_STATE_DIR: stateDir,
     PIER_RUNTIME_BROKER_IDLE_MS: String(idleMs),
   };
-  await launchBroker(cliEntry, { stateDir, env });
+  if (brokerOptions) {
+    const script = `
+      import { runRuntimeBrokerHandoff } from ${JSON.stringify(serverModuleUrl)};
+      await runRuntimeBrokerHandoff(
+        ${JSON.stringify(cliEntry)},
+        {
+          stateDir: ${JSON.stringify(stateDir)},
+          orphanCheckIntervalMs: ${JSON.stringify(brokerOptions.orphanCheckIntervalMs)},
+          orphanInFlightMaxWaitMs: ${JSON.stringify(brokerOptions.orphanInFlightMaxWaitMs)},
+        },
+        true,
+      );
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      detached: true,
+      stdio: ['pipe', 'ignore', 'ignore', 'pipe'],
+      env,
+    });
+    const channel = child.stdio[3];
+    assert.ok(channel instanceof Readable);
+    assert.ok(child.stdin);
+    const replyPromise = text(channel);
+    child.stdin.end('start');
+    const ready = JSON.parse(await replyPromise) as { pid?: number; error?: string };
+    assert.equal(ready.error, undefined);
+    child.unref();
+  } else {
+    await launchBroker(cliEntry, { stateDir, env });
+  }
   const paths = runtimeBrokerPaths(stateDir);
   const meta = JSON.parse(readFileSync(paths.metaFile, 'utf8')) as {
     pid: number;
@@ -141,6 +181,8 @@ test('resolveOrphanCheckIntervalMs bounds idleMs to [500, 5000] and honors overr
   assert.equal(resolveOrphanCheckIntervalMs(Number.NaN), 5_000);
   assert.equal(resolveOrphanCheckIntervalMs(0), 5_000);
   assert.equal(resolveOrphanCheckIntervalMs(300_000, 80), 80);
+  assert.equal(resolveOrphanCheckIntervalMs(300_000, 0.5), 1);
+  assert.equal(resolveOrphanCheckIntervalMs(300_000, 0.01), 1);
 });
 
 test('isBrokerEndpointOrphaned detects socket_missing, socket_replaced, and meta_replaced on POSIX', async (t) => {
@@ -156,34 +198,42 @@ test('isBrokerEndpointOrphaned detects socket_missing, socket_replaced, and meta
     { pid: 1001, epoch: 'epoch-1' },
     { platform: 'linux' },
   );
+  const state = createBrokerOrphanState();
   assert.equal(typeof identity.dev, 'bigint');
   assert.equal(typeof identity.ino, 'bigint');
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), { orphaned: false });
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), { orphaned: false });
 
   // Single half-written JSON must NOT trigger a false positive.
   writeFileSync(metaFile, '{"pid":1001,"epoch":');
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), { orphaned: false });
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), { orphaned: false });
+  assert.equal(state.consecutiveMetaParseFailures, 1);
+  // Explicit reset (e.g. on peer reconnect) clears accumulated parse_error count.
+  resetBrokerOrphanState(state);
+  assert.equal(state.consecutiveMetaParseFailures, 0);
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), { orphaned: false });
+  assert.equal(state.consecutiveMetaParseFailures, 1);
   // Recovery resets consecutive parse failure counter.
   writeFileSync(metaFile, JSON.stringify({ pid: 1001, epoch: 'epoch-1' }));
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), { orphaned: false });
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), { orphaned: false });
+  assert.equal(state.consecutiveMetaParseFailures, 0);
   // Two consecutive parse failures classify as meta_replaced.
   writeFileSync(metaFile, '{broken');
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), { orphaned: false });
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), {
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), { orphaned: false });
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), {
     orphaned: true,
     reason: 'meta_replaced',
   });
 
   // Restored valid meta with different epoch immediately reports meta_replaced.
   writeFileSync(metaFile, JSON.stringify({ pid: 1001, epoch: 'epoch-2' }));
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), {
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), {
     orphaned: true,
     reason: 'meta_replaced',
   });
 
   // Restore meta, remove metaFile -> meta_replaced (ENOENT).
   rmSync(metaFile);
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), {
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), {
     orphaned: true,
     reason: 'meta_replaced',
   });
@@ -193,14 +243,14 @@ test('isBrokerEndpointOrphaned detects socket_missing, socket_replaced, and meta
   const replacementSocket = join(dir, 'runtime-broker.sock.next');
   writeFileSync(replacementSocket, 'sock-v2');
   renameSync(replacementSocket, socketPath);
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), {
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), {
     orphaned: true,
     reason: 'socket_replaced',
   });
 
   // Remove socket -> socket_missing.
   rmSync(socketPath);
-  assert.deepEqual(isBrokerEndpointOrphaned(identity), {
+  assert.deepEqual(isBrokerEndpointOrphaned(identity, state), {
     orphaned: true,
     reason: 'socket_missing',
   });
@@ -222,9 +272,10 @@ test('isBrokerEndpointOrphaned handles Windows meta checks and fail-safe transie
       },
     },
   );
+  const winState = createBrokerOrphanState();
   assert.equal(winIdentity.dev, undefined);
   assert.equal(winIdentity.ino, undefined);
-  assert.deepEqual(isBrokerEndpointOrphaned(winIdentity), { orphaned: false });
+  assert.deepEqual(isBrokerEndpointOrphaned(winIdentity, winState), { orphaned: false });
 
   // Transient EACCES on both lstatSync and readFileSync must fail-safe (never kill).
   const posixIdentity = {
@@ -237,7 +288,7 @@ test('isBrokerEndpointOrphaned handles Windows meta checks and fail-safe transie
     platform: 'linux' as const,
   };
   assert.deepEqual(
-    isBrokerEndpointOrphaned(posixIdentity, {
+    isBrokerEndpointOrphaned(posixIdentity, createBrokerOrphanState(), {
       lstatSync: () => {
         throw errno('EACCES');
       },
@@ -250,7 +301,7 @@ test('isBrokerEndpointOrphaned handles Windows meta checks and fail-safe transie
 
   // ENOTDIR is treated as missing.
   assert.deepEqual(
-    isBrokerEndpointOrphaned(posixIdentity, {
+    isBrokerEndpointOrphaned(posixIdentity, createBrokerOrphanState(), {
       lstatSync: () => {
         throw errno('ENOTDIR');
       },
@@ -260,7 +311,7 @@ test('isBrokerEndpointOrphaned handles Windows meta checks and fail-safe transie
 
   // Windows meta replacement is detected by pid/epoch mismatch.
   writeFileSync(metaFile, JSON.stringify({ pid: 3003, epoch: 'win-epoch-2' }));
-  assert.deepEqual(isBrokerEndpointOrphaned(winIdentity), {
+  assert.deepEqual(isBrokerEndpointOrphaned(winIdentity, winState), {
     orphaned: true,
     reason: 'meta_replaced',
   });
@@ -518,5 +569,135 @@ test(
     process.kill(nativePid, 'SIGUSR1');
     await until(() => !isProcessAlive(meta.pid), 'orphaned broker exit after settle', 6_000);
     await until(() => !isProcessAlive(nativePid), 'hosted adapter child exit', 5_000);
+  },
+);
+
+test(
+  'SIGTERM on old broker after socket replacement preserves successor socket, meta, and pid files',
+  unixOnly,
+  async (t) => {
+    const { paths, meta, attachPeer } = await startFixtureBroker(t, 60_000);
+    const { socket, nativePid } = await attachPeer();
+    socket.destroy();
+    await delay(100);
+
+    // Replace socket, meta, and pid with a successor broker before SIGTERM arrives.
+    rmSync(paths.socketPath, { force: true });
+    let successorConnections = 0;
+    const successorServer = createServer((conn) => {
+      successorConnections += 1;
+      conn.end();
+    });
+    t.after(async () => {
+      await closeNetServer(successorServer).catch(() => undefined);
+    });
+    successorServer.listen(paths.socketPath);
+    await once(successorServer, 'listening');
+    const successorStat = lstatSync(paths.socketPath, { bigint: true });
+    writeFileSync(paths.pidFile, `${process.pid}\n`);
+    writeFileSync(
+      paths.metaFile,
+      JSON.stringify({
+        pid: process.pid,
+        epoch: 'sigterm-successor-epoch',
+        socketPath: paths.socketPath,
+      }),
+    );
+
+    // Send SIGTERM directly to old broker (orphanReason is undefined on normal signal close).
+    process.kill(meta.pid, 'SIGTERM');
+    await until(() => !isProcessAlive(meta.pid), 'old broker SIGTERM exit', 6_000);
+    await until(() => !isProcessAlive(nativePid), 'old adapter child exit', 5_000);
+
+    assert.equal(existsSync(paths.socketPath), true, 'successor socket must survive SIGTERM');
+    const afterStat = lstatSync(paths.socketPath, { bigint: true });
+    assert.equal(afterStat.dev, successorStat.dev);
+    assert.equal(afterStat.ino, successorStat.ino);
+    assert.equal(readFileSync(paths.pidFile, 'utf8').trim(), String(process.pid));
+    assert.equal(JSON.parse(readFileSync(paths.metaFile, 'utf8')).epoch, 'sigterm-successor-epoch');
+    const probe = createConnection(paths.socketPath);
+    await once(probe, 'connect');
+    await once(probe, 'close');
+    assert.equal(successorConnections, 1);
+  },
+);
+
+test(
+  'orphaned broker forces exit and logs inFlightTimedOut when in_flight exceeds orphanInFlightMaxWaitMs',
+  unixOnly,
+  async (t) => {
+    const { paths, meta, attachPeer } = await startFixtureBroker(t, 60_000, {
+      orphanCheckIntervalMs: 100,
+      orphanInFlightMaxWaitMs: 350,
+    });
+    const { socket, peer, nativePid } = await attachPeer();
+
+    const sendPromise = peer.request({
+      method: 'broker.call',
+      call: {
+        agent: 'broker-test',
+        method: 'send',
+        operationId: 'req-orphan-inflight-timeout',
+        args: ['original', 'hello', undefined, undefined, {}],
+      },
+    });
+    await until(async () => {
+      const st = await peer.request<BrokerStatus>({ method: 'broker.status' });
+      return st.activeOperations === 1 && st.activeSessions === 1;
+    }, 'in-flight send');
+
+    // Disconnect while send stays in_flight forever; remove only socketPath so logFile remains readable.
+    socket.destroy();
+    void sendPromise.catch(() => undefined);
+    rmSync(paths.socketPath, { force: true });
+
+    // Must wait briefly before hitting orphanInFlightMaxWaitMs, then force-exit.
+    await delay(180);
+    assert.equal(isProcessAlive(meta.pid), true, 'broker should still wait within maxWait window');
+    await until(() => !isProcessAlive(meta.pid), 'orphaned broker in_flight timeout exit', 6_000);
+    await until(() => !isProcessAlive(nativePid), 'hosted adapter child exit', 5_000);
+
+    const logContent = readFileSync(paths.logFile, 'utf8');
+    assert.ok(logContent.includes('"orphaned_socket_missing"'));
+    assert.ok(logContent.includes('"inFlightTimedOut":true'));
+  },
+);
+
+test(
+  'peer reconnect resets transient meta parse_error count so non-consecutive glitches never kill broker',
+  unixOnly,
+  async (t) => {
+    const { paths, meta, attachPeer } = await startFixtureBroker(t, 60_000, {
+      orphanCheckIntervalMs: 400,
+    });
+    const originalMetaRaw = readFileSync(paths.metaFile, 'utf8');
+    const first = await attachPeer();
+    first.socket.destroy();
+
+    // First single parse_error tick (400ms < 550ms < 800ms): count becomes 1, broker must stay alive.
+    writeFileSync(paths.metaFile, '{"pid":');
+    await delay(550);
+    assert.equal(isProcessAlive(meta.pid), true, 'single parse_error must not kill broker');
+
+    // A new peer connects while metaFile is still corrupt -> clearOrphanCheck() resets parse_error state.
+    const second = await attachPeer();
+    const st = await second.peer.request<BrokerStatus>({ method: 'broker.status' });
+    assert.equal(st.pid, meta.pid);
+    second.socket.destroy();
+
+    // Second single parse_error tick after reconnect: count starts fresh at 0 -> 1, broker must stay alive!
+    await delay(550);
+    assert.equal(
+      isProcessAlive(meta.pid),
+      true,
+      'reconnect must reset prior parse_error count instead of accumulating across disconnects',
+    );
+
+    // Restore healthy metaFile and confirm broker remains reachable and cleans up normally.
+    writeFileSync(paths.metaFile, originalMetaRaw);
+    const third = await attachPeer();
+    await third.peer.request({ method: 'broker.shutdown', force: true });
+    third.socket.destroy();
+    await until(() => !isProcessAlive(meta.pid), 'normal broker shutdown', 5_000);
   },
 );
