@@ -8,6 +8,15 @@ import {
   resolveReplySubmission,
   SETTINGS_CONFLICT_CODE,
 } from '../apps/web/src/reply-submission.ts';
+import { deriveSettingsConflict } from '../apps/web/src/composer-conflict.ts';
+import {
+  CLEARED_REQUEST_ENVELOPE,
+  EMPTY_REQUEST_ENVELOPE,
+  parseDraftRecord,
+  type Draft,
+} from '../apps/web/src/draft-schema.ts';
+import { isCriticalDraftChange, stabilizeDraftSnapshot } from '../apps/web/src/draft-cache.ts';
+import { buildRestoredComposerDraft } from '../apps/web/src/submission-reconcile.ts';
 
 const NEW_ID = 'req-new';
 
@@ -308,4 +317,81 @@ test('sendNowIfBusy clears delivery=queue, marks sendNowIfBusy, and allows next-
   assert.equal(replay.requestId, NEW_ID);
   assert.equal(replay.sendNowIfBusy, true);
   assert.deepEqual(replay.settings, staged);
+});
+
+test('P1-2: requestSendNowIfBusy is gated on requestId, tracked in draft cache, and wiped by unified clear helpers', () => {
+  const orphan = parseDraftRecord(JSON.stringify({ text: 'draft', requestSendNowIfBusy: true }));
+  assert.equal(orphan?.requestSendNowIfBusy, undefined);
+
+  const locked = parseDraftRecord(
+    JSON.stringify({ text: 'draft', requestId: 'req-1', requestSendNowIfBusy: true }),
+  );
+  assert.equal(locked?.requestSendNowIfBusy, true);
+
+  const prev: Draft = { text: 'draft', requestId: 'req-1', requestSendNowIfBusy: true };
+  const next: Draft = { text: 'draft', requestId: 'req-1', requestSendNowIfBusy: undefined };
+  assert.notEqual(
+    stabilizeDraftSnapshot(prev, next),
+    prev,
+    'stabilizeDraftSnapshot must detect requestSendNowIfBusy changes',
+  );
+  assert.equal(
+    isCriticalDraftChange(prev, next),
+    true,
+    'isCriticalDraftChange must persist requestSendNowIfBusy transitions synchronously',
+  );
+
+  const restoredSame = buildRestoredComposerDraft(prev, { requestId: 'req-1', text: 'draft' });
+  assert.equal(restoredSame.requestSendNowIfBusy, undefined);
+  assert.equal(restoredSame.requestId, undefined);
+
+  const restoredOther = buildRestoredComposerDraft(prev, { requestId: 'req-2', text: 'other' });
+  assert.equal(restoredOther.requestSendNowIfBusy, undefined);
+  assert.equal(restoredOther.requestId, undefined);
+
+  const clearedEmpty: Draft = { ...prev, ...EMPTY_REQUEST_ENVELOPE };
+  const clearedFull: Draft = { ...prev, ...CLEARED_REQUEST_ENVELOPE };
+  assert.equal(clearedEmpty.requestSendNowIfBusy, undefined);
+  assert.equal(clearedFull.requestSendNowIfBusy, undefined);
+  assert.equal(clearedFull.failedSend, undefined);
+});
+
+test('P1-3: deriveSettingsConflict distinguishes daemon FIFO queue from native turn-bound queue', () => {
+  const staged = { model: 'gpt-next', effort: 'high' };
+  const daemonQueueConflict = deriveSettingsConflict({
+    error: { code: SETTINGS_CONFLICT_CODE, message: 'conflict' },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: true,
+    canNativeQueue: false,
+    canDaemonQueue: true,
+    preferQueue: true,
+    activityState: 'running',
+    canConfigureReply: true,
+    stagedSettings: staged,
+    requestSettings: staged,
+  });
+  assert.ok(daemonQueueConflict);
+  assert.equal(daemonQueueConflict.active, false);
+  assert.equal(daemonQueueConflict.holdsSettings, false);
+  assert.equal(daemonQueueConflict.appliesSettingsNextTurn, true);
+  assert.equal(daemonQueueConflict.action, 'next-turn');
+
+  const nativeQueueConflict = deriveSettingsConflict({
+    error: { code: SETTINGS_CONFLICT_CODE, message: 'conflict' },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: true,
+    canNativeQueue: true,
+    canDaemonQueue: false,
+    preferQueue: true,
+    activityState: 'running',
+    canConfigureReply: true,
+    stagedSettings: staged,
+    requestSettings: staged,
+  });
+  assert.ok(nativeQueueConflict);
+  assert.equal(nativeQueueConflict.active, true);
+  assert.equal(nativeQueueConflict.holdsSettings, true);
+  assert.equal(nativeQueueConflict.action, 'queue');
 });

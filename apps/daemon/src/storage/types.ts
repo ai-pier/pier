@@ -165,6 +165,13 @@ export interface JournalDispatchScope {
   cwd: string;
   kind: Operation['kind'];
   delivery?: TurnDelivery;
+  /**
+   * Client-owned delivery as received before daemon-synthesized steer promotion
+   * (e.g. `sendNowIfBusy: true`). `null` means the client sent no `delivery` so
+   * replays stay idempotent even after the active turn finishes. When omitted,
+   * the digest falls back to {@link delivery}.
+   */
+  identityDelivery?: TurnDelivery | null;
   images?: { mediaType: string; sha256: string }[];
   /** Effective settings handed to the adapter, including daemon policy injection. */
   settings?: ReplySettings;

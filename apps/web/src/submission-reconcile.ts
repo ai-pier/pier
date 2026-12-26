@@ -6,7 +6,7 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import type { DraftImage } from './draft-images.ts';
-import type { Draft } from './draft-schema.ts';
+import { CLEARED_REQUEST_ENVELOPE, EMPTY_REQUEST_ENVELOPE, type Draft } from './draft-schema.ts';
 import { combineDraftText } from './draft-events.ts';
 
 /** After this grace period, even a `clientId === requestId` syncing copy gets manual controls. */
@@ -379,10 +379,7 @@ export function buildRestoredComposerDraft(
       text: current.text || payload.text,
       mentions: mergeMentions(current.mentions, payload.mentions),
       images: mergeDraftImages(current.images, payload.images),
-      requestId: undefined,
-      requestSettings: undefined,
-      requestDelivery: undefined,
-      failedSend: undefined,
+      ...CLEARED_REQUEST_ENVELOPE,
     };
   }
 
@@ -400,9 +397,7 @@ export function buildRestoredComposerDraft(
     text: nextText,
     mentions: mergeMentions(current.mentions, payload.mentions),
     images: mergeDraftImages(current.images, payload.images),
-    requestId: undefined,
-    requestSettings: undefined,
-    requestDelivery: undefined,
+    ...EMPTY_REQUEST_ENVELOPE,
     ...(current.failedSend?.requestId === payload.requestId ? { failedSend: undefined } : {}),
   };
 }

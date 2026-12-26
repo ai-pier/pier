@@ -2,6 +2,7 @@ import type { Session, SessionMention } from '@ai-pier/core';
 import { sessionMentionLimits } from '@ai-pier/core';
 import type { PierComposerContextImage, PierComposerContextPayload } from '@ai-pier/core/plugin';
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
+import { CLEARED_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { getDraftStorageNamespace, loadDraft, readToken } from './environment.ts';
 import {
   combineDraftText,
@@ -64,10 +65,7 @@ export async function attachDraftImages(id: string, files: readonly File[]): Pro
     writeComposerDraft(id, {
       ...current,
       images: [...(current.images ?? []), ...added],
-      requestId: undefined,
-      requestSettings: undefined,
-      requestDelivery: undefined,
-      failedSend: undefined,
+      ...CLEARED_REQUEST_ENVELOPE,
     });
   } catch (err) {
     await discardImages(added);
@@ -96,10 +94,7 @@ export function applyDraftMention(
     ...current,
     text: nextText,
     mentions: nextMentions,
-    requestId: undefined,
-    requestSettings: undefined,
-    requestDelivery: undefined,
-    failedSend: undefined,
+    ...CLEARED_REQUEST_ENVELOPE,
   });
   return nextCaret;
 }
@@ -110,10 +105,7 @@ export function removeDraftMention(id: string, targetSessionId: string): void {
   writeComposerDraft(id, {
     ...current,
     mentions: next.length ? next : undefined,
-    requestId: undefined,
-    requestSettings: undefined,
-    requestDelivery: undefined,
-    failedSend: undefined,
+    ...CLEARED_REQUEST_ENVELOPE,
   });
 }
 
@@ -251,10 +243,7 @@ export async function appendComposerDraft(
         ...latest,
         text: nextText,
         ...(nextImages?.length ? { images: nextImages } : {}),
-        requestId: undefined,
-        requestSettings: undefined,
-        requestDelivery: undefined,
-        failedSend: undefined,
+        ...CLEARED_REQUEST_ENVELOPE,
       });
     }
   } catch (err) {
@@ -293,10 +282,7 @@ export function appendForwardDraft(
     ...latest,
     text: nextText,
     ...(nextMentions.length ? { mentions: nextMentions } : {}),
-    requestId: undefined,
-    requestSettings: undefined,
-    requestDelivery: undefined,
-    failedSend: undefined,
+    ...CLEARED_REQUEST_ENVELOPE,
   });
   if (options.focus) {
     requestComposerFocus(id);

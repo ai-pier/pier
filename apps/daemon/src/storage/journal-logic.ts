@@ -313,11 +313,13 @@ export function computeDispatchDigest(text: string, scope: JournalDispatchScope)
   // sent no settings at all; `undefined` falls back to the effective scope.
   const identitySettings =
     scope.identitySettings === undefined ? scope.settings : scope.identitySettings;
+  const identityDelivery =
+    scope.identityDelivery === undefined ? scope.delivery : scope.identityDelivery;
   return hashSecret(
     JSON.stringify([
       scope.kind,
       scope.kind === 'message' && !scope.creation ? messageIdentity(text) : text,
-      ...(scope.delivery ? ['delivery', scope.delivery.mode, scope.delivery.turnId] : []),
+      ...(identityDelivery ? ['delivery', identityDelivery.mode, identityDelivery.turnId] : []),
       ...(scope.creation ? ['create', scope.cwd] : []),
       ...(scope.sourceSession ? ['fork', scope.sourceSession] : []),
       ...(scope.pierMcp ? [scope.pierMcp] : []),

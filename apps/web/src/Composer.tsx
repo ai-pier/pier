@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { PlanDock } from '@ai-pier/react';
 import { ReadOnlyComposer } from './ReadOnlyComposer.tsx';
 import { writeComposerDraft } from './composer-draft.ts';
+import { CLEARED_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { PluginSlot } from './plugin-host.ts';
 import {
   ComposerContextBar,
@@ -183,11 +184,8 @@ export function Composer(props: ComposerProps) {
                   write(id, {
                     ...draft,
                     text: example.text,
-                    requestId: undefined,
                     forkRequestId: undefined,
-                    requestSettings: undefined,
-                    requestDelivery: undefined,
-                    failedSend: undefined,
+                    ...CLEARED_REQUEST_ENVELOPE,
                   })
                 }
               >
@@ -230,11 +228,7 @@ export function Composer(props: ComposerProps) {
               onClearRequest={() =>
                 write(id, {
                   ...draft,
-                  requestId: undefined,
-                  requestSettings: undefined,
-                  requestDelivery: undefined,
-                  requestSendNowIfBusy: undefined,
-                  failedSend: undefined,
+                  ...CLEARED_REQUEST_ENVELOPE,
                 })
               }
               onUnlockRecovery={() => unlockRecovery()}

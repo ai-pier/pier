@@ -15,6 +15,7 @@ import {
   subscribeComposerFocus,
   writeComposerDraft,
 } from './composer-draft.ts';
+import { CLEARED_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { settleDraft } from './draft-settlement.ts';
 import {
   DELIVERY_UNKNOWN_CODE,
@@ -234,11 +235,7 @@ export function useReplyComposer({
   function clearDraftLock(current: ReturnType<typeof loadDraft>) {
     const unlocked = {
       ...current,
-      requestId: undefined,
-      requestSettings: undefined,
-      requestDelivery: undefined,
-      requestSendNowIfBusy: undefined,
-      failedSend: undefined,
+      ...CLEARED_REQUEST_ENVELOPE,
     };
     write(id, unlocked);
     return unlocked;
@@ -255,6 +252,7 @@ export function useReplyComposer({
     const namespace = mountedNamespace.current;
     if (getDraftStorageNamespace() !== namespace) return;
     if (draft.requestId && (deliveredByRequest || recorded?.state === 'completed')) {
+      if (draft.requestSendNowIfBusy) setInterruptSendArmed(false);
       settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt, namespace);
     } else if (deliveredFailedRequestId) {
       clearDeliveredFailedDraft(id, deliveredFailedRequestId, namespace);
@@ -269,6 +267,7 @@ export function useReplyComposer({
     deliveredByRequest,
     deliveredFailedRequestId,
     draft.requestId,
+    draft.requestSendNowIfBusy,
     draft.failedSend,
     recorded?.state,
     recorded?.receipt,
@@ -367,6 +366,8 @@ export function useReplyComposer({
     accessMode: access.mode,
     canSteer,
     canQueue,
+    canNativeQueue: Boolean(queueableTurnId),
+    canDaemonQueue,
     preferQueue: queue,
     activityState: detail.session.activity.state,
     canConfigureReply: detail.canConfigureReply,

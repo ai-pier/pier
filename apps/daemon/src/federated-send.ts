@@ -2,18 +2,109 @@ import {
   isPermissionModeWithinCeiling,
   nativeIdPattern,
   PierError,
+  type Operation,
   type ReplyImage,
   type ReplySettings,
   type TurnDelivery,
 } from '@ai-pier/core';
 import { z } from 'zod';
+import type { sendPolicySchema } from './device-wire.ts';
+import type { DeviceHub } from './device-hub.ts';
 import type { FederatedService } from './federated-service.ts';
+
+export interface RemoteDispatchIdentityOptions {
+  /**
+   * Client-owned delivery before daemon-synthesized steer promotion.
+   * `null` strips any synthesized `delivery` from Hub registration digest so
+   * replays converge idempotently instead of throwing `request_conflict`.
+   */
+  identityDelivery?: TurnDelivery | null;
+}
+
+/** Build the Hub registration identity object for a remote RPC operation. */
+export function buildRemoteOperationIdentity(
+  kind: 'message' | 'interrupt' | 'approval' | 'question',
+  payload: object,
+  explicitPermission: boolean,
+  options?: RemoteDispatchIdentityOptions,
+): object {
+  if (kind !== 'message') return payload;
+  const identity: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+  if (options && 'identityDelivery' in options) {
+    if (options.identityDelivery) identity.delivery = options.identityDelivery;
+    else delete identity.delivery;
+  }
+  if (explicitPermission) identity.explicitPermission = true;
+  return identity;
+}
+
+/** Convert a previously recorded remote Operation into a replay response (or rethrow its recorded error). */
+export function resolveRecalledRemoteOperation(op: Operation, hasPolicy: boolean): unknown {
+  if (op.state === 'completed' && op.receipt) {
+    return hasPolicy ? { receipt: op.receipt, dispatched: false } : op.receipt;
+  }
+  if (op.state === 'failed' || op.state === 'unknown') {
+    throw new PierError(
+      op.error?.code ?? 'delivery_unknown',
+      op.error?.message ?? '原请求执行失败，请核对原会话状态。',
+      op.error?.status ?? 409,
+      undefined,
+      op.error?.details,
+    );
+  }
+  throw new PierError(
+    'delivery_unknown',
+    '此请求已登记，尚无最终回执。请查看原会话核对送达情况',
+    409,
+  );
+}
+
+/** Execute a remote write RPC with client-owned identity digest and idempotent replay recall. */
+export async function executeRemoteOperationDispatch(input: {
+  hub: DeviceHub;
+  ref: { device: string; session: string };
+  kind: 'message' | 'interrupt' | 'approval' | 'question';
+  requestId: string;
+  payload: object;
+  sendPolicy?: z.input<typeof sendPolicySchema>;
+  options?: RemoteDispatchIdentityOptions;
+  recallRemoteOperation(requestId: string): Promise<Operation | undefined>;
+}): Promise<unknown> {
+  const { hub, ref, kind, requestId, payload, sendPolicy, options, recallRemoteOperation } = input;
+  const method = kind === 'message' ? 'send' : kind === 'approval' ? 'decision' : kind;
+  const identity = buildRemoteOperationIdentity(
+    kind,
+    payload,
+    Boolean(sendPolicy && !sendPolicy.inheritedPermissionMode),
+    options,
+  );
+  const existingRoute =
+    kind === 'message' && options && 'identityDelivery' in options
+      ? await hub.store.operationRoute(requestId)
+      : undefined;
+  if (existingRoute) {
+    await hub.store.registerOperation(requestId, ref.device, ref.session, kind, identity);
+    try {
+      const recalled = await recallRemoteOperation(requestId);
+      if (recalled) {
+        return resolveRecalledRemoteOperation(recalled, Boolean(sendPolicy));
+      }
+    } catch (error) {
+      if (!(error instanceof PierError) || error.code !== 'operation_not_found') throw error;
+    }
+  }
+  const params = { id: ref.session, requestId, ...payload, ...(sendPolicy && { sendPolicy }) };
+  return hub.call(ref.device, method, params, () =>
+    hub.store.registerOperation(requestId, ref.device, ref.session, kind, identity),
+  );
+}
 
 const receipt = z.strictObject({
   nativeId: z.string().regex(nativeIdPattern),
   queued: z.boolean().optional(),
   queuedId: z.string().optional(),
   queuePosition: z.number().int().positive().optional(),
+  interruptedTurnId: z.string().optional(),
   turnId: z.string().optional(),
   sessionId: z.string().optional(),
   clientMessageId: z.string().optional(),
@@ -54,6 +145,7 @@ export async function dispatchRemoteMessage(
     settings?: ReplySettings;
   },
   permissionMode: string | undefined,
+  options?: RemoteDispatchIdentityOptions,
 ) {
   // Only permission-bearing sends need a dispatch report for Hub writeback.
   // Ordinary messages and explicit steer/queue retain the plain RPC contract.
@@ -62,7 +154,7 @@ export async function dispatchRemoteMessage(
     : undefined;
   let response: unknown;
   try {
-    response = await service.dispatchRemote(id, 'message', requestId, message, policy);
+    response = await service.dispatchRemote(id, 'message', requestId, message, policy, options);
   } catch (error) {
     if (!(error instanceof PierError) || error.code !== 'request_conflict') throw error;
     throw new PierError(

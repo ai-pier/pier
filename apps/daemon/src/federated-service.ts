@@ -1,5 +1,9 @@
 import { readFederatedQuotaAttribution } from './federated-quota.ts';
 import { loadRemoteRuntimes } from './federated-runtimes.ts';
+import {
+  executeRemoteOperationDispatch,
+  type RemoteDispatchIdentityOptions,
+} from './federated-send.ts';
 import type { LocalQuotaService } from '@ai-pier/core';
 import {
   PierError,
@@ -527,21 +531,21 @@ export class FederatedService extends PierService {
     requestId: string,
     payload: object,
     sendPolicy?: z.input<typeof sendPolicySchema>,
+    options?: RemoteDispatchIdentityOptions,
   ) {
     const ref = await this.device(id);
     if (await this.journal.hasOperation(requestId))
       throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
-    const method = kind === 'message' ? 'send' : kind === 'approval' ? 'decision' : kind;
-    // Legacy routes cannot distinguish explicit from injected permissions.
-    // Mark only a caller's choice, solely in the Hub's registration digest.
-    const identity =
-      kind === 'message' && sendPolicy && !sendPolicy.inheritedPermissionMode
-        ? { ...payload, explicitPermission: true }
-        : payload;
-    const params = { id: ref.session, requestId, ...payload, ...(sendPolicy && { sendPolicy }) };
-    return this.hub.call(ref.device, method, params, () =>
-      this.hub.store.registerOperation(requestId, ref.device, ref.session, kind, identity),
-    );
+    return executeRemoteOperationDispatch({
+      hub: this.hub,
+      ref,
+      kind,
+      requestId,
+      payload,
+      sendPolicy,
+      options,
+      recallRemoteOperation: (reqId) => this.remoteOperation(reqId),
+    });
   }
   remoteDevicePlugins(deviceId: string): readonly PierDevicePluginDescriptor[] {
     return this.hub.devicePlugins(deviceId);

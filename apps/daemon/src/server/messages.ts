@@ -14,10 +14,10 @@ import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts'
 import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
-import { stripEffortSetting } from '../provider-models.ts';
 import { computeQueueRequestDigest } from '../session-queue-types.ts';
 import {
   buildAuthoritativeQueuedSender,
+  sanitizeLocalProxyEffort,
   shouldAutoQueueBusyMessage,
 } from './message-queue-helpers.ts';
 import { resolveSendNowIfBusy, type MessageRouteBody } from './message-send-now.ts';
@@ -201,31 +201,15 @@ export function registerMessageRoutes(
       );
       let effectiveSettings = activeEnforced.settings;
       if (!isRemoteMessage && effectiveSettings?.effort) {
-        try {
-          const detail = await service.read(targetSessionId, {
-            recentTurns: 1,
-            toolBodies: 'on-demand',
-          });
-          const boundProvider = detail.provider ?? detail.session.provider;
-          if (boundProvider) {
-            effectiveSettings = await providerStore.sanitizeProxySettings(
-              boundProvider,
-              effectiveSettings,
-              detail.replySelection?.model,
-              { principal: principals.get(req) },
-            );
-          }
-        } catch (error) {
-          req.log.warn(
-            {
-              session: targetSessionId,
-              operationId: requestId,
-              code: error instanceof PierError ? error.code : 'session_read_failed',
-            },
-            'pier.send.proxy_effort_context_unavailable',
-          );
-          effectiveSettings = stripEffortSetting(effectiveSettings);
-        }
+        effectiveSettings = await sanitizeLocalProxyEffort({
+          targetSessionId,
+          requestId,
+          settings: effectiveSettings,
+          service,
+          providerStore,
+          principal: principals.get(req),
+          warn: (fields, msg) => req.log.warn(fields, msg),
+        });
       }
       if (!shareGrants.has(req)) {
         await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
@@ -248,7 +232,9 @@ export function registerMessageRoutes(
         principal,
       });
 
-      const enqueueToDaemon = async (): Promise<Receipt> => {
+      const enqueueToDaemon = async (enqueueOptions?: {
+        skipAutoDrain?: boolean;
+      }): Promise<Receipt> => {
         if (isRemoteMessage) {
           if (envelopeText.length > 64_000)
             throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
@@ -273,24 +259,27 @@ export function registerMessageRoutes(
           replyMode,
           actor: req.body.actor,
         });
-        const { receipt } = await sessionQueue.enqueue({
-          sessionId: targetSessionId,
-          requestId,
-          ...(principal?.role === 'user' && { ownerId: principal.id }),
-          payload: {
-            text: envelopeText,
-            ...(images?.length && { images }),
-            ...(settings && { settings }),
-            ...(mentions?.length && { mentionCount: mentions.length }),
-            ...(req.body.actor && { actor: req.body.actor }),
-            ...(fromSessionId && { fromSessionId }),
-            ...(replyMode && { replyMode }),
-            isHumanSend,
-            ...(!shareGrants.has(req) && { archiveScope: archiveScopeForPrincipal(principal) }),
-            sender: authoritativeSender,
-            digest,
+        const { receipt } = await sessionQueue.enqueue(
+          {
+            sessionId: targetSessionId,
+            requestId,
+            ...(principal?.role === 'user' && { ownerId: principal.id }),
+            payload: {
+              text: envelopeText,
+              ...(images?.length && { images }),
+              ...(settings && { settings }),
+              ...(mentions?.length && { mentionCount: mentions.length }),
+              ...(req.body.actor && { actor: req.body.actor }),
+              ...(fromSessionId && { fromSessionId }),
+              ...(replyMode && { replyMode }),
+              isHumanSend,
+              ...(!shareGrants.has(req) && { archiveScope: archiveScopeForPrincipal(principal) }),
+              sender: authoritativeSender,
+              digest,
+            },
           },
-        });
+          enqueueOptions,
+        );
         if (isHumanSend) {
           for (const listener of [...humanSendListeners]) listener(targetSessionId);
           if (humanSendLifecycleListeners.size) {
@@ -487,6 +476,7 @@ export function registerMessageRoutes(
                 ...(remoteSettings && { settings: remoteSettings }),
               },
               effectiveSettings?.permissionMode,
+              { identityDelivery: delivery ?? null },
             );
             appliedPermission = result.appliedPermission;
             return result.receipt;
@@ -557,6 +547,7 @@ export function registerMessageRoutes(
               settings: effectiveSettings,
               identitySettings: settings ?? null,
               delivery: activeDelivery,
+              identityDelivery: delivery ?? null,
               ...(activeEnforced.permissionRevision !== undefined && {
                 permissionRevision: activeEnforced.permissionRevision,
               }),

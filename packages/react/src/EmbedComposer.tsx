@@ -309,11 +309,15 @@ export function EmbedComposer({
                         }
                         aria-pressed={activeDelivery.mode === 'steer'}
                         disabled={sending}
-                        title={isEn ? 'Guide the active turn immediately' : '立即插话引导当前轮次'}
+                        title={
+                          isEn
+                            ? 'Insert guidance directly into the active turn'
+                            : '直接插入当前轮次引导'
+                        }
                         data-testid="pier-embed-delivery-steer"
                         onClick={() => setDeliveryMode('steer')}
                       >
-                        {isEn ? 'Steer' : '插话引导'}
+                        {isEn ? 'Insert' : '直接插入'}
                       </button>
                       <button
                         type="button"
@@ -326,12 +330,12 @@ export function EmbedComposer({
                         title={
                           isEn
                             ? 'Queue to send after this turn finishes'
-                            : '排入队列，当前轮次结束后自动发送'
+                            : '加入排队，当前轮次结束后自动发送'
                         }
                         data-testid="pier-embed-delivery-queue"
                         onClick={() => setDeliveryMode('queue')}
                       >
-                        {isEn ? 'Queue' : '排队待发'}
+                        {isEn ? 'Queue' : '排队'}
                       </button>
                     </div>
                   ) : (
@@ -343,19 +347,19 @@ export function EmbedComposer({
                         activeDelivery.mode === 'queue'
                           ? isEn
                             ? 'Messages will be queued until this turn finishes'
-                            : '当前仅支持排队待发，轮次结束后自动发送'
+                            : '当前仅支持排队，轮次结束后自动发送'
                           : isEn
-                            ? 'Messages will steer the active turn immediately'
-                            : '当前仅支持插话引导，将立即补充到当前轮次'
+                            ? 'Messages will insert directly into the active turn'
+                            : '当前支持直接插入，将立即补充到当前轮次'
                       }
                     >
                       {activeDelivery.mode === 'queue'
                         ? isEn
                           ? 'Queue'
-                          : '排队待发'
+                          : '排队'
                         : isEn
-                          ? 'Steer'
-                          : '插话引导'}
+                          ? 'Insert'
+                          : '直接插入'}
                     </span>
                   ))}
               </div>

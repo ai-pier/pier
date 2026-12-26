@@ -19,6 +19,11 @@ import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { BrokerDetachedError } from '../apps/daemon/src/runtime-broker-protocol.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { resolveSendNowIfBusy } from '../apps/daemon/src/server/message-send-now.ts';
+import {
+  buildRemoteOperationIdentity,
+  executeRemoteOperationDispatch,
+} from '../apps/daemon/src/federated-send.ts';
 import { configuration } from '../apps/daemon/src/config.ts';
 import { createCoreCliProgram } from '../apps/daemon/src/cli-program.ts';
 import type { HubAuthPolicy } from '../apps/daemon/src/hub-policy.ts';
@@ -822,4 +827,423 @@ test('POST /api/sessions/:id/messages sendNowIfBusy: idle direct, steer bypasses
   assert.equal(sentCalls[3]!.text, '打断插队优先发送');
   assert.equal(sentCalls[4]!.text, '已有排队消息');
   assert.equal((await client.sessionQueue(sessionId)).items.length, 0);
+
+  // 7. [P0-2 local] Replay SAME requestId after sendNowIfBusy synthesized steer -> 100% idempotent, zero 409 request_conflict!
+  activity = { state: 'running', since: '2026-12-26T10:05:00.000Z' };
+  steerableTurnId = 'turn-steer-replay-1';
+  interruptibleTurnId = 'turn-steer-replay-1';
+  const replayReqId = randomUUID();
+  const countBeforeReplay = sentCalls.length;
+  const firstSteer = await client.send(sessionId, '合成steer幂等重放测试', replayReqId, {
+    sendNowIfBusy: true,
+  });
+  assert.equal(sentCalls.length, countBeforeReplay + 1);
+  assert.deepEqual(sentCalls.at(-1)?.delivery, { mode: 'steer', turnId: 'turn-steer-replay-1' });
+
+  // Turn ends and session becomes idle -> replaying exact same requestId MUST return original receipt (no 409, no double-send!)
+  activity = { state: 'idle' };
+  steerableTurnId = undefined;
+  interruptibleTurnId = undefined;
+  const replayIdle = await client.send(sessionId, '合成steer幂等重放测试', replayReqId, {
+    sendNowIfBusy: true,
+  });
+  assert.equal(replayIdle.turnId, firstSteer.turnId);
+  assert.equal(sentCalls.length, countBeforeReplay + 1);
+
+  // Even if another steer turn starts, replaying with the same requestId still converges idempotently
+  activity = { state: 'running' };
+  steerableTurnId = 'turn-steer-replay-2';
+  const replayDifferentTurn = await client.send(sessionId, '合成steer幂等重放测试', replayReqId, {
+    sendNowIfBusy: true,
+  });
+  assert.equal(replayDifferentTurn.turnId, firstSteer.turnId);
+  assert.equal(sentCalls.length, countBeforeReplay + 1);
+
+  // Tampering with text under the same requestId MUST still fail with 409 request_conflict
+  await assert.rejects(
+    client.send(sessionId, '被篡改的正文', replayReqId, { sendNowIfBusy: true }),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 409 && err.code === 'request_conflict',
+  );
+});
+
+test('R1 regressions: P0-1 race convergence + non-409 cancel cleanup, P0-2 remote identityDelivery replay, and P1-1 system terminal queue idempotency', async (t) => {
+  // --- P0-1: skipAutoDrain + dispatching/delivered convergence + non-409 cancel cleanup ---
+  const baseDetail = {
+    acceptsImages: false,
+    queueable: true,
+    messages: [],
+    access: { mode: 'reply' as const },
+    interruptibleTurnId: 'turn-int-1',
+    session: {
+      id: 'claude.src.s1',
+      nativeId: 's1',
+      agent: 'claude' as const,
+      title: 'Race Session',
+      cwd: '/tmp/race',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+      activity: { state: 'running' as const },
+    },
+  };
+  const stubService = {
+    async read() {
+      return baseDetail;
+    },
+  } as unknown as PierService;
+  const stubJournal = {
+    async hasOperation() {
+      return false;
+    },
+    async hasActiveSend() {
+      return false;
+    },
+  } as unknown as Parameters<typeof resolveSendNowIfBusy>[0]['journal'];
+
+  // Case P0-1a: sendNow throws 409 queue_dispatching while row already entered dispatching -> idempotent receipt, zero cancel!
+  let skipAutoDrainSeen: boolean | undefined;
+  let cancelledIds: string[] = [];
+  const resDispatching = await resolveSendNowIfBusy({
+    targetSessionId: 'claude.src.s1',
+    requestedSessionId: 'claude.src.s1',
+    redirected: false,
+    requestId: 'req-race-disp',
+    service: stubService,
+    journal: stubJournal,
+    sessionQueue: {
+      enabled: true,
+      hasActive: async () => false,
+      sendNow: async () => {
+        throw new PierError('queue_dispatching', '该消息已进入发送流程。', 409);
+      },
+      findById: async () => ({ status: 'dispatching' }),
+      cancel: async (_sid: string, qid: string) => {
+        cancelledIds.push(qid);
+        return 'cancelled';
+      },
+    } as unknown as Parameters<typeof resolveSendNowIfBusy>[0]['sessionQueue'],
+    enqueueToDaemon: async (opts) => {
+      skipAutoDrainSeen = opts?.skipAutoDrain;
+      return { nativeId: 's1', sessionId: 'claude.src.s1', queued: true, queuedId: 'q-race-1' };
+    },
+  });
+  assert.equal(skipAutoDrainSeen, true, 'sendNowIfBusy must enqueue with skipAutoDrain: true');
+  assert.equal(resDispatching.action, 'handled');
+  assert.equal(resDispatching.receipt.queued, false);
+  assert.equal(resDispatching.receipt.queuedId, 'q-race-1');
+  assert.deepEqual(cancelledIds, []);
+
+  // Case P0-1b: sendNow throws 503 device_offline (or 500) while row is still queued -> auto-cancels row so zero silent queue residue!
+  for (const thrown of [
+    new PierError('device_offline', '设备离线', 503),
+    new Error('unexpected 500 boom'),
+  ]) {
+    cancelledIds = [];
+    await assert.rejects(
+      resolveSendNowIfBusy({
+        targetSessionId: 'claude.src.s1',
+        requestedSessionId: 'claude.src.s1',
+        redirected: false,
+        requestId: 'req-err-cleanup',
+        service: stubService,
+        journal: stubJournal,
+        sessionQueue: {
+          enabled: true,
+          hasActive: async () => false,
+          sendNow: async () => {
+            throw thrown;
+          },
+          findById: async () => ({ status: 'queued' }),
+          cancel: async (_sid: string, qid: string) => {
+            cancelledIds.push(qid);
+            return 'cancelled';
+          },
+        } as unknown as Parameters<typeof resolveSendNowIfBusy>[0]['sessionQueue'],
+        enqueueToDaemon: async () => ({
+          nativeId: 's1',
+          sessionId: 'claude.src.s1',
+          queued: true,
+          queuedId: 'q-cleanup-1',
+        }),
+      }),
+      (err: unknown) => err === thrown,
+    );
+    assert.deepEqual(
+      cancelledIds,
+      ['q-cleanup-1'],
+      'row remaining queued on any sendNow error MUST be cancelled immediately',
+    );
+  }
+
+  // Case P0-1c: sendNow throws queue_dispatching due to session_dispatching while row is still queued -> cancels & maps to 409 queue_send_now_unavailable
+  cancelledIds = [];
+  await assert.rejects(
+    resolveSendNowIfBusy({
+      targetSessionId: 'claude.src.s1',
+      requestedSessionId: 'claude.src.s1',
+      redirected: false,
+      requestId: 'req-sess-disp',
+      service: stubService,
+      journal: stubJournal,
+      sessionQueue: {
+        enabled: true,
+        hasActive: async () => false,
+        sendNow: async () => {
+          throw new PierError('queue_dispatching', '当前会话已有排队消息正在发送，请稍候。', 409);
+        },
+        findById: async () => ({ status: 'queued' }),
+        cancel: async (_sid: string, qid: string) => {
+          cancelledIds.push(qid);
+          return 'cancelled';
+        },
+      } as unknown as Parameters<typeof resolveSendNowIfBusy>[0]['sessionQueue'],
+      enqueueToDaemon: async () => ({
+        nativeId: 's1',
+        sessionId: 'claude.src.s1',
+        queued: true,
+        queuedId: 'q-sess-disp-1',
+      }),
+    }),
+    (err: unknown) =>
+      err instanceof PierError && err.status === 409 && err.code === 'queue_send_now_unavailable',
+  );
+  assert.deepEqual(cancelledIds, ['q-sess-disp-1']);
+
+  // Case P0-1d: delivery_unknown (502) while row is dispatching MUST still fail closed (never fake success)
+  await assert.rejects(
+    resolveSendNowIfBusy({
+      targetSessionId: 'claude.src.s1',
+      requestedSessionId: 'claude.src.s1',
+      redirected: false,
+      requestId: 'req-unknown',
+      service: stubService,
+      journal: stubJournal,
+      sessionQueue: {
+        enabled: true,
+        hasActive: async () => false,
+        sendNow: async () => {
+          throw new PierError('delivery_unknown', '断连未知', 502);
+        },
+        findById: async () => ({ status: 'dispatching' }),
+        cancel: async () => 'cancelled',
+      } as unknown as Parameters<typeof resolveSendNowIfBusy>[0]['sessionQueue'],
+      enqueueToDaemon: async () => ({
+        nativeId: 's1',
+        sessionId: 'claude.src.s1',
+        queued: true,
+        queuedId: 'q-unknown-1',
+      }),
+    }),
+    (err: unknown) =>
+      err instanceof PierError && err.status === 502 && err.code === 'delivery_unknown',
+  );
+
+  // --- P0-2 remote: synthesized steer delivery does not pollute Hub digest and replays idempotently ---
+  const registeredDigests = new Map<string, string>();
+  let remoteRpcCalls = 0;
+  const fakeHub = {
+    store: {
+      operationRoute: async (reqId: string) =>
+        registeredDigests.has(reqId)
+          ? {
+              device: 'dev-1',
+              session: 'claude.src.s1',
+              digest: registeredDigests.get(reqId)!,
+              recordedAt: '',
+            }
+          : undefined,
+      registerOperation: async (
+        reqId: string,
+        device: string,
+        session: string,
+        kind: string,
+        identity: object,
+      ) => {
+        const digest = JSON.stringify([device, session, kind, identity]);
+        const prev = registeredDigests.get(reqId);
+        if (prev && prev !== digest) {
+          throw new PierError('request_conflict', 'digest mismatch', 409);
+        }
+        registeredDigests.set(reqId, digest);
+      },
+    },
+    call: async (
+      _device: string,
+      _method: string,
+      _params: object,
+      register?: () => Promise<void>,
+    ) => {
+      await register?.();
+      remoteRpcCalls += 1;
+      return { nativeId: 's1', turnId: 'remote-turn-1', clientMessageId: 'remote-req-1' };
+    },
+  } as unknown as Parameters<typeof executeRemoteOperationDispatch>[0]['hub'];
+
+  assert.deepEqual(
+    buildRemoteOperationIdentity(
+      'message',
+      { text: 'hello', delivery: { mode: 'steer', turnId: 't-1' } },
+      false,
+      { identityDelivery: null },
+    ),
+    { text: 'hello' },
+  );
+
+  // Attempt 1: running remote session with synthesized steer delivery
+  const remoteFirst = await executeRemoteOperationDispatch({
+    hub: fakeHub,
+    ref: { device: 'dev-1', session: 'claude.src.s1' },
+    kind: 'message',
+    requestId: 'remote-req-1',
+    payload: { text: '远程直连steer测试', delivery: { mode: 'steer', turnId: 't-remote-1' } },
+    options: { identityDelivery: null },
+    recallRemoteOperation: async () => ({
+      requestId: 'remote-req-1',
+      sessionId: 'device.dev-1.claude.src.s1',
+      cwd: '/tmp/race',
+      recordedAt: '2026-12-26T10:00:00.000Z',
+      kind: 'message',
+      state: 'completed',
+      receipt: { nativeId: 's1', turnId: 'remote-turn-1', clientMessageId: 'remote-req-1' },
+    }),
+  });
+  assert.equal(remoteRpcCalls, 1);
+  assert.equal((remoteFirst as { turnId?: string }).turnId, 'remote-turn-1');
+
+  // Attempt 2: replay same requestId once idle (no delivery, inherited permission policy) -> zero 409, zero second RPC!
+  const remoteReplay = await executeRemoteOperationDispatch({
+    hub: fakeHub,
+    ref: { device: 'dev-1', session: 'claude.src.s1' },
+    kind: 'message',
+    requestId: 'remote-req-1',
+    payload: { text: '远程直连steer测试' },
+    sendPolicy: { inheritedPermissionMode: 'default' },
+    options: { identityDelivery: null },
+    recallRemoteOperation: async () => ({
+      requestId: 'remote-req-1',
+      sessionId: 'device.dev-1.claude.src.s1',
+      cwd: '/tmp/race',
+      recordedAt: '2026-12-26T10:00:00.000Z',
+      kind: 'message',
+      state: 'completed',
+      receipt: { nativeId: 's1', turnId: 'remote-turn-1', clientMessageId: 'remote-req-1' },
+    }),
+  });
+  assert.equal(
+    remoteRpcCalls,
+    1,
+    'remote replay must recall recorded operation without re-calling device',
+  );
+  assert.deepEqual(remoteReplay, {
+    receipt: { nativeId: 's1', turnId: 'remote-turn-1', clientMessageId: 'remote-req-1' },
+    dispatched: false,
+  });
+
+  // --- P1-1: sendSystemMessage terminal queue row (delivered via steerRequestId) converges idempotently without double-send ---
+  const dir = await mkdtemp(join(tmpdir(), 'pier-sys-terminal-idem-'));
+  const nativeId = 'claude-sys-idem';
+  let activity: Activity = { state: 'running', since: '2026-12-26T10:00:00.000Z' };
+  let steerableTurnId: string | undefined = 'turn-sys-1';
+  const sysSent: Array<{ text: string; requestId?: string }> = [];
+  const sysAdapter: Adapter = {
+    agent: 'claude',
+    supportsTurnDelivery: true,
+    async list() {
+      return [
+        {
+          nativeId,
+          title: 'System Idempotency Target',
+          cwd: dir,
+          updatedAt: '2026-12-26T10:00:00.000Z',
+          activity,
+        },
+      ];
+    },
+    async lookup() {
+      return {
+        nativeId,
+        title: 'System Idempotency Target',
+        cwd: dir,
+        updatedAt: '2026-12-26T10:00:00.000Z',
+        activity,
+      };
+    },
+    async read() {
+      return {
+        session: {
+          nativeId,
+          title: 'System Idempotency Target',
+          cwd: dir,
+          updatedAt: '2026-12-26T10:00:00.000Z',
+          activity,
+        },
+        messages: [],
+        steerableTurnId,
+        access: { mode: 'reply' as const },
+      };
+    },
+    async send(id, text, _images, _settings, context) {
+      sysSent.push({ text, requestId: context?.requestId });
+      return {
+        nativeId: id,
+        turnId: `sys-turn-${sysSent.length}`,
+        clientMessageId: context?.requestId,
+      };
+    },
+  };
+
+  let capturedHost: import('../packages/core/src/plugin.ts').PierPluginServerHost | undefined;
+  const journal = new SendJournal(join(dir, 'state'));
+  const service = new PierService([{ adapter: sysAdapter, source: 'claude-sys' }], () => true);
+  const server = buildServer({
+    service,
+    journal,
+    plugins: [
+      {
+        id: 'test-sys-idem',
+        name: 'Test System Idem',
+        version: '0.0.1',
+        protocolVersion: 1,
+        server(host) {
+          capturedHost = host;
+        },
+      },
+    ],
+  });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+  const adminClient = new PierClient({ baseUrl, token: journal.token });
+  const sysSessionId = (await adminClient.list()).sessions[0]!.id;
+  assert.ok(capturedHost);
+
+  // 1. Enqueue system message while busy
+  const sysReqId = randomUUID();
+  const queuedSys = await capturedHost.sendSystemMessage(sysSessionId, '系统回调消息', sysReqId, {
+    queueIfBusy: true,
+    sender: { kind: 'plugin', label: 'Test' },
+  });
+  assert.equal(queuedSys.queued, true);
+  assert.ok(queuedSys.queuedId);
+
+  // 2. Deliver that queued system message via sendNow steer (which uses a derived steerRequestId, NOT sysReqId!)
+  const steeredSys = await adminClient.sendQueuedMessageNow(sysSessionId, queuedSys.queuedId!);
+  assert.equal(steeredSys.mode, 'steered');
+  assert.equal(sysSent.length, 1);
+  assert.notEqual(sysSent[0]!.requestId, sysReqId);
+
+  // 3. Session becomes idle; replay sendSystemMessage with the EXACT SAME sysReqId -> MUST converge on terminal 'delivered' row with ZERO double-send!
+  activity = { state: 'idle' };
+  steerableTurnId = undefined;
+  const replaySys = await capturedHost.sendSystemMessage(sysSessionId, '系统回调消息', sysReqId, {
+    queueIfBusy: true,
+    sender: { kind: 'plugin', label: 'Test' },
+  });
+  assert.equal(replaySys.clientMessageId, sysReqId);
+  assert.equal(
+    sysSent.length,
+    1,
+    'terminal delivered queue row must prevent duplicate system send',
+  );
 });

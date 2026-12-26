@@ -303,10 +303,13 @@ export function createSessionState({
       (options?.queueIfBusy || options?.sendNowIfBusy) && options.sessionQueue?.enabled
         ? options.sessionQueue
         : undefined;
+    const activeQueue = options?.sessionQueue?.enabled ? options.sessionQueue : undefined;
     const isRemote = service instanceof FederatedService && Boolean(parseRemote(sessionId));
     const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
-    const enqueueSystem = async (): Promise<Receipt> => {
-      if (!queue) {
+    const enqueueSystem = async (enqueueOptions?: {
+      skipAutoDrain?: boolean;
+    }): Promise<Receipt> => {
+      if (!activeQueue) {
         throw new PierError('send_in_progress', '目标会话当前正在发送消息，请稍后再试。', 409);
       }
       if (isRemote) {
@@ -338,31 +341,36 @@ export function createSessionState({
         imageFingerprints: preparedImages?.fingerprints,
         settings: effectiveSettings,
       });
-      const { receipt } = await queue.enqueue({
-        sessionId,
-        requestId,
-        payload: {
-          text,
-          ...(images?.length && { images: [...images] }),
-          ...(effectiveSettings && { settings: effectiveSettings }),
-          sender,
-          isHumanSend: false,
-          digest,
+      const { receipt } = await activeQueue.enqueue(
+        {
+          sessionId,
+          requestId,
+          payload: {
+            text,
+            ...(images?.length && { images: [...images] }),
+            ...(effectiveSettings && { settings: effectiveSettings }),
+            sender,
+            isHumanSend: false,
+            digest,
+          },
         },
-      });
+        enqueueOptions,
+      );
       return receipt;
     };
+
+    // Idempotency aligned with messages.ts: if requestId already exists in daemon queue
+    // (including terminal delivered/cancelled/failed rows), always converge through enqueue().
+    if (activeQueue) {
+      const existingQueued = await activeQueue.findByRequestId(requestId);
+      if (existingQueued) {
+        return enqueueSystem();
+      }
+    }
 
     let activeDelivery: TurnDelivery | undefined;
     let activeEffectiveSettings = effectiveSettings;
     if (options?.sendNowIfBusy && options.sessionQueue) {
-      const existingQueued = await journal.sessionQueue?.findByRequestId(requestId);
-      if (
-        existingQueued &&
-        (existingQueued.status === 'queued' || existingQueued.status === 'dispatching')
-      ) {
-        return enqueueSystem();
-      }
       const resolved = await resolveSendNowIfBusy({
         targetSessionId: sessionId,
         requestedSessionId: sessionId,
@@ -380,13 +388,6 @@ export function createSessionState({
         activeEffectiveSettings = undefined;
       }
     } else if (queue) {
-      const existingQueued = await journal.sessionQueue?.findByRequestId(requestId);
-      if (
-        existingQueued &&
-        (existingQueued.status === 'queued' || existingQueued.status === 'dispatching')
-      ) {
-        return enqueueSystem();
-      }
       const observed = await events.observedActivityState?.(sessionId);
       let busy =
         Boolean(await journal.hasActiveSend?.(sessionId)) || (await queue.hasActive(sessionId));
@@ -425,6 +426,7 @@ export function createSessionState({
             ...(images?.length && { images: [...images] }),
           },
           activeEffectiveSettings?.permissionMode,
+          { identityDelivery: null },
         );
         options?.sessionQueue?.notifySessionIdleHint(sessionId);
         return result.receipt;
@@ -464,6 +466,7 @@ export function createSessionState({
           identitySettings: null,
           ...(activeEffectiveSettings && { settings: activeEffectiveSettings }),
           ...(activeDelivery && { delivery: activeDelivery }),
+          identityDelivery: null,
           ...(activeEffectiveSettings?.permissionMode && {
             permissionRevision: policy.permissionRevision,
           }),

@@ -393,11 +393,11 @@ export function useEmbedActions(
     : activeDelivery?.mode === 'queue'
       ? isEn
         ? 'Queue'
-        : '排队发送'
+        : '加入排队'
       : activeDelivery?.mode === 'steer'
         ? isEn
-          ? 'Steer'
-          : '插话发送'
+          ? 'Insert'
+          : '直接插入'
         : isEn
           ? 'Send'
           : '发送';

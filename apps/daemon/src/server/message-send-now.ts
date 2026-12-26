@@ -109,7 +109,7 @@ export async function resolveSendNowIfBusy(input: {
   hub?: DeviceHub;
   journal: JournalStorage;
   sessionQueue: SessionQueueManager;
-  enqueueToDaemon(): Promise<Receipt>;
+  enqueueToDaemon(options?: { skipAutoDrain?: boolean }): Promise<Receipt>;
 }): Promise<SendNowIfBusyResolution> {
   const {
     targetSessionId,
@@ -177,7 +177,7 @@ export async function resolveSendNowIfBusy(input: {
     if (!sessionQueue.enabled) {
       throw new PierError('queue_unavailable', '当前服务实例未启用持久消息队列。', 503);
     }
-    const queuedReceipt = await enqueueToDaemon();
+    const queuedReceipt = await enqueueToDaemon({ skipAutoDrain: true });
     if (!queuedReceipt.queuedId) {
       return { action: 'handled', receipt: queuedReceipt };
     }
@@ -185,8 +185,48 @@ export async function resolveSendNowIfBusy(input: {
     try {
       sendNowResult = await sessionQueue.sendNow(targetSessionId, queuedReceipt.queuedId);
     } catch (error) {
-      if (error instanceof PierError && error.code === 'queue_send_now_unavailable') {
+      const latestRow = await sessionQueue.findById(targetSessionId, queuedReceipt.queuedId);
+      if (latestRow?.status === 'delivered') {
+        const converged = mergeSendNowReceipt({
+          queuedReceipt,
+          sendNowResult: {
+            sessionId: targetSessionId,
+            queuedId: queuedReceipt.queuedId,
+            mode: 'dispatched',
+          },
+          targetSessionId,
+          requestedSessionId,
+          redirected,
+          requestId,
+        });
+        return { action: 'handled', receipt: converged };
+      }
+      if (latestRow?.status === 'dispatching') {
+        if (error instanceof PierError && error.code === 'delivery_unknown') {
+          throw error;
+        }
+        const converged = mergeSendNowReceipt({
+          queuedReceipt,
+          sendNowResult: {
+            sessionId: targetSessionId,
+            queuedId: queuedReceipt.queuedId,
+            mode: 'dispatched',
+          },
+          targetSessionId,
+          requestedSessionId,
+          redirected,
+          requestId,
+        });
+        return { action: 'handled', receipt: converged };
+      }
+      if (latestRow?.status === 'queued') {
         await sessionQueue.cancel(targetSessionId, queuedReceipt.queuedId).catch(() => {});
+        if (
+          error instanceof PierError &&
+          (error.code === 'queue_dispatching' || error.code === 'session_dispatching')
+        ) {
+          throw new PierError('queue_send_now_unavailable', error.message, 409);
+        }
       }
       throw error;
     }

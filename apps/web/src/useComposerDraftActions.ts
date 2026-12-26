@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Draft } from './draft-schema.ts';
+import { CLEARED_REQUEST_ENVELOPE, type Draft } from './draft-schema.ts';
 import type { DraftImage } from './draft-images.ts';
 import { attachDraftImages, applyDraftMention, removeDraftMention } from './composer-draft.ts';
 import { loadDraft, loadDraftSnapshot, problem } from './environment.ts';
@@ -32,11 +32,8 @@ export function useComposerDraftActions({
         {
           ...loadDraftSnapshot(id),
           text,
-          requestId: undefined,
           forkRequestId: undefined,
-          requestSettings: undefined,
-          requestDelivery: undefined,
-          failedSend: undefined,
+          ...CLEARED_REQUEST_ENVELOPE,
         },
         { deferPersist: true },
       );
@@ -78,11 +75,8 @@ export function useComposerDraftActions({
     writeComposerDraft(id, {
       ...draft,
       images: nextImages?.length ? nextImages : undefined,
-      requestId: undefined,
       forkRequestId: undefined,
-      requestSettings: undefined,
-      requestDelivery: undefined,
-      failedSend: undefined,
+      ...CLEARED_REQUEST_ENVELOPE,
     });
     void discard([photo]);
     setFileError('');

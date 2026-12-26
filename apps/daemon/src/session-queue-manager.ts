@@ -191,7 +191,10 @@ export class SessionQueueManager {
     }
   }
 
-  async enqueue(input: EnqueueSessionMessageInput): Promise<{
+  async enqueue(
+    input: EnqueueSessionMessageInput,
+    options?: { skipAutoDrain?: boolean },
+  ): Promise<{
     result: EnqueueSessionMessageResult;
     receipt: Receipt;
   }> {
@@ -221,12 +224,16 @@ export class SessionQueueManager {
       };
     }
 
-    this.activeQueuedSessions.add(input.sessionId);
-    this.syncBackstopTimer();
+    if (!options?.skipAutoDrain) {
+      this.activeQueuedSessions.add(input.sessionId);
+      this.syncBackstopTimer();
+    }
 
     if (!result.deduplicated) {
       await this.notifyQueueChanged(input.sessionId);
-      this.scheduleDrain(input.sessionId, 50);
+      if (!options?.skipAutoDrain) {
+        this.scheduleDrain(input.sessionId, 50);
+      }
     }
 
     return {
@@ -554,43 +561,4 @@ export class SessionQueueManager {
   }
 }
 
-export function createServerSessionQueue(
-  hooks: Pick<
-    import('./server.ts').HookContext,
-    | 'service'
-    | 'hub'
-    | 'journal'
-    | 'events'
-    | 'eventBus'
-    | 'directory'
-    | 'providerStore'
-    | 'enforceMessagePermissionCeiling'
-    | 'applySendPromptContributors'
-    | 'emitHumanSend'
-    | 'humanSendLifecycleListeners'
-    | 'readRecordedOperation'
-    | 'isDraining'
-    | 'app'
-  >,
-  routingService: RoutingService,
-): SessionQueueManager {
-  return new SessionQueueManager({
-    store: hooks.journal.sessionQueue,
-    service: hooks.service,
-    hub: hooks.hub,
-    journal: hooks.journal,
-    events: hooks.events,
-    eventBus: hooks.eventBus,
-    directory: hooks.directory,
-    providerStore: hooks.providerStore,
-    routingService,
-    enforceMessagePermissionCeiling: (sid, settings, delivery) =>
-      hooks.enforceMessagePermissionCeiling(sid, settings, delivery),
-    applySendPromptContributors: hooks.applySendPromptContributors,
-    emitHumanSend: hooks.emitHumanSend,
-    humanSendLifecycleListeners: hooks.humanSendLifecycleListeners,
-    readRecordedOperation: hooks.readRecordedOperation,
-    isDraining: hooks.isDraining,
-    log: hooks.app.log,
-  });
-}
+export { createServerSessionQueue } from './server/message-queue-helpers.ts';

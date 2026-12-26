@@ -31,6 +31,10 @@ export interface DeriveSettingsConflictInput {
   accessMode: Access['mode'];
   canSteer: boolean;
   canQueue: boolean;
+  /** Native turn-bound queue (`Boolean(queueableTurnId)`), distinct from daemon FIFO queue. */
+  canNativeQueue?: boolean;
+  /** Daemon-level durable FIFO queue, which dispatches as a fresh next turn once idle. */
+  canDaemonQueue?: boolean;
   preferQueue?: boolean;
   activityState?: string;
   canConfigureReply?: boolean;
@@ -145,14 +149,21 @@ export function deriveSettingsConflict(
   const detailsReason = reasonFromDetails(input.error.details);
   const reason = detailsReason ?? reasonFromFields(fields);
 
+  const hasNativeQueue =
+    input.canNativeQueue !== undefined
+      ? input.canNativeQueue
+      : input.canQueue && !input.canDaemonQueue;
+  const hasDaemonQueue = Boolean(input.canDaemonQueue);
+  const canAnyQueue = input.canQueue || hasNativeQueue || hasDaemonQueue;
   const facts: ReplySubmissionFacts = {
     steerableTurnId: input.canSteer ? 'current' : undefined,
-    queueableTurnId: input.canQueue ? 'current' : undefined,
+    queueableTurnId: hasNativeQueue ? 'current' : undefined,
+    canDaemonQueue: hasDaemonQueue,
     activityState: input.activityState,
     preferQueue: input.preferQueue,
   };
   const active = isActiveTurnInput(facts);
-  const blocked = !input.canSteer && !input.canQueue && input.accessMode !== 'reply';
+  const blocked = !input.canSteer && !canAnyQueue && input.accessMode !== 'reply';
 
   let action: SettingsConflictAction;
   if (blocked) action = 'none';

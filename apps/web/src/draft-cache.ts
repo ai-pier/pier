@@ -139,6 +139,7 @@ export function stabilizeDraftSnapshot(prev: Draft | undefined, next: Draft): Dr
     prev.submittedAt === next.submittedAt &&
     prev.requestId === next.requestId &&
     prev.forkRequestId === next.forkRequestId &&
+    prev.requestSendNowIfBusy === next.requestSendNowIfBusy &&
     prev.draftVersion === next.draftVersion &&
     prev.updatedAt === next.updatedAt &&
     mentions === prev.mentions &&
@@ -177,6 +178,7 @@ export function isCriticalDraftChange(prev: Draft | undefined, next: Draft): boo
   if (!replySettingsEqual(prev?.settings, next.settings)) return true;
   if (!replySettingsEqual(prev?.requestSettings, next.requestSettings)) return true;
   if (!deliveryEqual(prev?.requestDelivery, next.requestDelivery)) return true;
+  if (prev?.requestSendNowIfBusy !== next.requestSendNowIfBusy) return true;
   return false;
 }
 

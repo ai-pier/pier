@@ -1,5 +1,6 @@
 import { PierClientError } from '@ai-pier/sdk';
 import { discardImages } from './draft-images.ts';
+import { EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { writeComposerDraft } from './draft-events.ts';
 import {
   getDraftStorageNamespace,
@@ -217,9 +218,7 @@ export function recordDraftSendFailure(
       ? { ...current, failedSend }
       : {
           ...current,
-          requestId: undefined,
-          requestSettings: undefined,
-          requestDelivery: undefined,
+          ...EMPTY_REQUEST_ENVELOPE,
           failedSend,
         },
     'failedSend draft state',
@@ -253,9 +252,7 @@ export function recordRecoveredOperationFailure(
     id,
     {
       ...current,
-      requestId: undefined,
-      requestSettings: undefined,
-      requestDelivery: undefined,
+      ...EMPTY_REQUEST_ENVELOPE,
       failedSend,
     },
     'recovered operation failure',
@@ -280,9 +277,7 @@ export function releaseMissingOperationLock(
     id,
     {
       ...current,
-      requestId: undefined,
-      requestSettings: undefined,
-      requestDelivery: undefined,
+      ...EMPTY_REQUEST_ENVELOPE,
     },
     'missing operation lock release',
   );

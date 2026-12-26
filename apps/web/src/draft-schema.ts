@@ -94,6 +94,20 @@ export interface Draft {
   updatedAt?: number;
 }
 
+/** Single source of truth for clearing transient send-request envelope fields on a Draft. */
+export const EMPTY_REQUEST_ENVELOPE = Object.freeze({
+  requestId: undefined,
+  requestSettings: undefined,
+  requestDelivery: undefined,
+  requestSendNowIfBusy: undefined,
+});
+
+/** Clears both the transient send-request envelope and any failedSend banner state. */
+export const CLEARED_REQUEST_ENVELOPE = Object.freeze({
+  ...EMPTY_REQUEST_ENVELOPE,
+  failedSend: undefined,
+});
+
 export function isQuotaExceededError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const candidate = error as { name?: unknown; code?: unknown };
@@ -211,7 +225,7 @@ export function parseDraftRecord(raw: string): Draft | undefined {
           ? parsed.forkRequestId
           : undefined,
       requestDelivery,
-      requestSendNowIfBusy: parsed.requestSendNowIfBusy === true ? true : undefined,
+      requestSendNowIfBusy: requestId && parsed.requestSendNowIfBusy === true ? true : undefined,
       requestSettings:
         parsed.requestSettings === null ? null : draftSettings(parsed.requestSettings),
       settings: draftSettings(parsed.settings),

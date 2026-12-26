@@ -1,13 +1,18 @@
 import {
+  PierError,
   normalizeQueuedSenderLabel,
   type PeerMessageReplyMode,
   type QueuedMessageSender,
+  type ReplySettings,
   type Session,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { DeviceHub } from '../device-hub.ts';
 import type { HubPrincipal } from '../hub-policy.ts';
-import { isBusyActivityState, type SessionQueueManager } from '../session-queue-manager.ts';
+import { stripEffortSetting } from '../provider-models.ts';
+import type { ProviderStore } from '../provider-store.ts';
+import type { RoutingService } from '../routing/service.ts';
+import { isBusyActivityState, SessionQueueManager } from '../session-queue-manager.ts';
 import type { EventStorage } from '../storage/event-types.ts';
 import type { JournalStorage } from '../storage/types.ts';
 
@@ -172,4 +177,82 @@ export async function shouldAutoQueueBusyMessage(input: {
     }
   }
   return isBusyActivityState(busyState);
+}
+
+/** Sanitize proxy effort settings for a local session, falling back to stripping effort on read errors. */
+export async function sanitizeLocalProxyEffort(input: {
+  targetSessionId: string;
+  requestId: string;
+  settings: ReplySettings;
+  service: PierService;
+  providerStore: ProviderStore;
+  principal?: HubPrincipal;
+  warn(fields: Record<string, unknown>, msg: string): void;
+}): Promise<ReplySettings | undefined> {
+  const { targetSessionId, requestId, settings, service, providerStore, principal, warn } = input;
+  try {
+    const detail = await service.read(targetSessionId, {
+      recentTurns: 1,
+      toolBodies: 'on-demand',
+    });
+    const boundProvider = detail.provider ?? detail.session.provider;
+    if (!boundProvider) return settings;
+    return await providerStore.sanitizeProxySettings(
+      boundProvider,
+      settings,
+      detail.replySelection?.model,
+      { principal },
+    );
+  } catch (error) {
+    warn(
+      {
+        session: targetSessionId,
+        operationId: requestId,
+        code: error instanceof PierError ? error.code : 'session_read_failed',
+      },
+      'pier.send.proxy_effort_context_unavailable',
+    );
+    return stripEffortSetting(settings);
+  }
+}
+
+export function createServerSessionQueue(
+  hooks: Pick<
+    import('../server.ts').HookContext,
+    | 'service'
+    | 'hub'
+    | 'journal'
+    | 'events'
+    | 'eventBus'
+    | 'directory'
+    | 'providerStore'
+    | 'enforceMessagePermissionCeiling'
+    | 'applySendPromptContributors'
+    | 'emitHumanSend'
+    | 'humanSendLifecycleListeners'
+    | 'readRecordedOperation'
+    | 'isDraining'
+    | 'app'
+  >,
+  routingService: RoutingService,
+): SessionQueueManager {
+  return new SessionQueueManager({
+    store: hooks.journal.sessionQueue,
+    service: hooks.service,
+    hub: hooks.hub,
+    journal: hooks.journal,
+    events: hooks.events,
+    eventBus: hooks.eventBus,
+    directory: hooks.directory,
+    providerStore: hooks.providerStore,
+    routingService,
+    enforceMessagePermissionCeiling: (sid, settings, delivery) =>
+      hooks.enforceMessagePermissionCeiling(sid, settings, delivery),
+    applySendPromptContributors: hooks.applySendPromptContributors,
+    emitHumanSend: hooks.emitHumanSend,
+    humanSendLifecycleListeners: hooks.humanSendLifecycleListeners,
+    readRecordedOperation: hooks.readRecordedOperation,
+    isDraining: hooks.isDraining,
+    log: hooks.app.log,
+  });
 }
