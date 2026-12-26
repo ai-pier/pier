@@ -33,7 +33,7 @@ export interface SessionSearchCoordinatorOptions {
   initialDelayMs?: number | null;
   /** Per-session debounce window for incremental re-indexing on activity events (default 2000ms). */
   debounceMs?: number;
-  /** Inter-session cooperative yield delay in ms during background backfill (default 150ms). */
+  /** Inter-session cooperative yield delay in ms during background backfill (default 50ms). */
   yieldMs?: number;
   /** Quiet window after a foreground search during which background backfill yields (default 2000ms). */
   searchPriorityWindowMs?: number;
@@ -64,7 +64,7 @@ export interface SessionSearchCoordinator {
 
 const DEFAULT_INITIAL_DELAY_MS = 2_000;
 const DEFAULT_DEBOUNCE_MS = 2_000;
-const DEFAULT_YIELD_MS = 150;
+const DEFAULT_YIELD_MS = 50;
 const DEFAULT_SEARCH_PRIORITY_WINDOW_MS = 2_000;
 const BACKFILL_RECENT_TURNS = 200;
 const BACKFILL_PASSIVE_CHECKPOINT_INTERVAL = 50;
@@ -229,6 +229,8 @@ export function createSessionSearchCoordinator(
       const detail = await service.readBoundedLocal(sessionId, {
         recentTurns: BACKFILL_RECENT_TURNS,
         toolBodies: 'on-demand',
+        bypassCache: true,
+        proseOnly: true,
       });
       if (closed) return 'skipped';
       const updatedAt = detail.session.updatedAt || expectedUpdatedAt || '';

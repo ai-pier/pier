@@ -643,7 +643,15 @@ export class PierService {
 
   async read(id: string, options?: DetailReadOptions): Promise<Detail> {
     if (options?.recentTurns !== undefined) checkHistoryTurns(options.recentTurns);
-    return this.readLocalDetail(id, options);
+    // Defense in depth: public reads must never forward trusted maintenance hints
+    // (`bypassCache`, `proseOnly`) regardless of how callers construct `options`.
+    const publicOptions: DetailReadOptions | undefined = options
+      ? {
+          ...(options.recentTurns !== undefined && { recentTurns: options.recentTurns }),
+          ...(options.toolBodies !== undefined && { toolBodies: options.toolBodies }),
+        }
+      : undefined;
+    return this.readLocalDetail(id, publicOptions);
   }
 
   /**
@@ -652,10 +660,21 @@ export class PierService {
    */
   async readBoundedLocal(
     id: string,
-    options: { recentTurns: number; toolBodies?: 'on-demand' },
+    options: {
+      recentTurns: number;
+      toolBodies?: 'on-demand';
+      bypassCache?: boolean;
+      proseOnly?: boolean;
+    },
   ): Promise<Detail> {
     checkLocalBoundedTurns(options.recentTurns);
-    return this.readLocalDetail(id, options);
+    const boundedOptions: DetailReadOptions = {
+      recentTurns: options.recentTurns,
+      ...(options.toolBodies !== undefined && { toolBodies: options.toolBodies }),
+      ...(options.bypassCache !== undefined && { bypassCache: options.bypassCache }),
+      ...(options.proseOnly !== undefined && { proseOnly: options.proseOnly }),
+    };
+    return this.readLocalDetail(id, boundedOptions);
   }
 
   private async readLocalDetail(id: string, options?: DetailReadOptions): Promise<Detail> {
@@ -665,7 +684,8 @@ export class PierService {
     );
     const scoped = this.scopedDetail(id, adapter, nativeId, detail);
     // Windowed sources own this projection. Never walk older pages on a bounded read.
-    if (!scoped.latestPlan && !scoped.history?.before) {
+    // Prose-only maintenance reads skip tool/plan parsing and never need `latestPlan`.
+    if (!options?.proseOnly && !scoped.latestPlan && !scoped.history?.before) {
       const plan = selectLatestPlan(scoped.messages);
       if (plan) scoped.latestPlan = plan;
     }

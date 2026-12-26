@@ -141,10 +141,25 @@ test(
     assert.equal(backfilled, true, 'background backfill must index both local sessions');
     assert.ok(
       backfillReadOptions.some(
-        (opt) => opt?.recentTurns === 200 && opt?.toolBodies === 'on-demand',
+        (opt) =>
+          opt?.recentTurns === 200 &&
+          opt?.toolBodies === 'on-demand' &&
+          opt?.bypassCache === true &&
+          opt?.proseOnly === true,
       ),
-      'background backfill must invoke bounded read({ recentTurns: 200, toolBodies: "on-demand" })',
+      'background backfill must invoke bounded read({ recentTurns: 200, toolBodies: "on-demand", bypassCache: true, proseOnly: true })',
     );
+    // Public HTTP /api/sessions/:id must never accept or forward bypassCache / proseOnly
+    backfillReadOptions.length = 0;
+    const publicReadResp = await fetch(
+      `${baseUrl}/api/sessions/${encodeURIComponent(alphaSession.id)}?turns=2&toolBodies=on-demand&bypassCache=true&proseOnly=true`,
+      { headers: { authorization: `Bearer ${journal.token}` } },
+    );
+    assert.equal(publicReadResp.status, 200);
+    assert.equal(backfillReadOptions.length, 1);
+    assert.deepEqual(backfillReadOptions[0], { recentTurns: 2, toolBodies: 'on-demand' });
+    assert.equal('bypassCache' in (backfillReadOptions[0] ?? {}), false);
+    assert.equal('proseOnly' in (backfillReadOptions[0] ?? {}), false);
 
     // 1. Default scope='meta' only matches Beta (title has "2026年"), omits contentMatches
     const metaRes = await admin.find('2026年');

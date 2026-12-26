@@ -1320,9 +1320,13 @@ test('Bounded backfill passes recentTurns=200, only subscribes to turn.completed
   assert.equal(readLog.length, 55);
   assert.ok(
     readLog.every(
-      (entry) => entry.options?.recentTurns === 200 && entry.options?.toolBodies === 'on-demand',
+      (entry) =>
+        entry.options?.recentTurns === 200 &&
+        entry.options?.toolBodies === 'on-demand' &&
+        entry.options?.bypassCache === true &&
+        entry.options?.proseOnly === true,
     ),
-    'every backfill read must pass { recentTurns: 200, toolBodies: "on-demand" }',
+    'every backfill read must pass { recentTurns: 200, toolBodies: "on-demand", bypassCache: true, proseOnly: true }',
   );
   // 50th session triggers passive checkpoint; finally triggers truncate checkpoint
   assert.deepEqual(checkpoints, ['passive', 'truncate']);
@@ -1372,7 +1376,12 @@ test('Bounded backfill passes recentTurns=200, only subscribes to turn.completed
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.equal(readLog.length, 1);
-  assert.deepEqual(readLog[0]?.options, { recentTurns: 200, toolBodies: 'on-demand' });
+  assert.deepEqual(readLog[0]?.options, {
+    recentTurns: 200,
+    toolBodies: 'on-demand',
+    bypassCache: true,
+    proseOnly: true,
+  });
   const visibleMap = new Map(localList.sessions.map((s) => [s.id, s]));
   const foundAfterTurn = await coordinator.search({
     query: 'turn-completed-only-marker',

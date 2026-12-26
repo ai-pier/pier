@@ -295,8 +295,22 @@ test('a failed source is visible; its data cannot be mistaken for another source
   );
 });
 
-test('PierService.read strictly enforces historyLimits.maxTurns (20) while readBoundedLocal allows up to 200', async () => {
-  const seen: Array<{ recentTurns?: number; toolBodies?: string }> = [];
+test('PierService.read strips maintenance hints while readBoundedLocal forwards bypassCache/proseOnly and skips latestPlan for proseOnly', async () => {
+  const seen: Array<Record<string, unknown> | undefined> = [];
+  let visible = true;
+  let returnedNativeId = 's1';
+  const planMessages = [
+    { id: 'u1', role: 'user' as const, text: 'Make a plan' },
+    {
+      id: 'p1',
+      role: 'assistant' as const,
+      text: '',
+      presentation: {
+        kind: 'plan' as const,
+        steps: [{ text: 'Step 1', status: 'pending' as const }],
+      },
+    },
+  ];
   const adapter: Adapter = {
     agent: 'claude',
     list: async () => [
@@ -309,16 +323,21 @@ test('PierService.read strictly enforces historyLimits.maxTurns (20) while readB
       updatedAt: '2026-12-26T00:00:00Z',
     }),
     read: async (_id, options) => {
-      seen.push({ recentTurns: options?.recentTurns, toolBodies: options?.toolBodies });
+      seen.push(options ? { ...options } : undefined);
       return {
-        session: { nativeId: 's1', cwd: '/tmp', title: 'S1', updatedAt: '2026-12-26T00:00:00Z' },
+        session: {
+          nativeId: returnedNativeId,
+          cwd: '/tmp',
+          title: 'S1',
+          updatedAt: '2026-12-26T00:00:00Z',
+        },
         access: { mode: 'reply' },
-        messages: [],
+        messages: planMessages,
       };
     },
     send: async (id) => ({ nativeId: id }),
   };
-  const service = new PierService([{ source: 'local-bounds', adapter }], () => true);
+  const service = new PierService([{ source: 'local-bounds', adapter }], () => visible);
   const { sessions } = await service.list();
   const id = sessions[0]!.id;
 
@@ -330,12 +349,76 @@ test('PierService.read strictly enforces historyLimits.maxTurns (20) while readB
   await assert.rejects(() => service.readBoundedLocal(id, { recentTurns: 201 }), {
     code: 'invalid_request',
   });
-  await service.read(id, { recentTurns: 20, toolBodies: 'on-demand' });
-  await service.readBoundedLocal(id, { recentTurns: 200, toolBodies: 'on-demand' });
+
+  // Public read() strictly strips bypassCache & proseOnly and still computes latestPlan.
+  const publicWithHints = await service.read(id, {
+    recentTurns: 20,
+    toolBodies: 'on-demand',
+    bypassCache: true,
+    proseOnly: true,
+  });
+  assert.ok(
+    publicWithHints.latestPlan,
+    'public read must keep latestPlan even if hints are passed',
+  );
+  const publicOnlyHints = await service.read(id, { bypassCache: true, proseOnly: true });
+  assert.ok(publicOnlyHints.latestPlan);
+  const publicNoOptions = await service.read(id);
+  assert.ok(publicNoOptions.latestPlan);
+
+  // Trusted readBoundedLocal() forwards bypassCache & proseOnly and skips latestPlan when proseOnly=true.
+  const boundedProseOnly = await service.readBoundedLocal(id, {
+    recentTurns: 200,
+    toolBodies: 'on-demand',
+    bypassCache: true,
+    proseOnly: true,
+  });
+  assert.equal(boundedProseOnly.latestPlan, undefined);
+
+  // Without proseOnly, readBoundedLocal() still derives latestPlan normally.
+  const boundedFull = await service.readBoundedLocal(id, {
+    recentTurns: 200,
+    toolBodies: 'on-demand',
+    bypassCache: true,
+  });
+  assert.ok(boundedFull.latestPlan);
+
   assert.deepEqual(seen, [
     { recentTurns: 20, toolBodies: 'on-demand' },
-    { recentTurns: 200, toolBodies: 'on-demand' },
+    {},
+    undefined,
+    { recentTurns: 200, toolBodies: 'on-demand', bypassCache: true, proseOnly: true },
+    { recentTurns: 200, toolBodies: 'on-demand', bypassCache: true },
   ]);
+  assert.equal('bypassCache' in (seen[0] ?? {}), false);
+  assert.equal('proseOnly' in (seen[0] ?? {}), false);
+  assert.equal('bypassCache' in (seen[1] ?? {}), false);
+  assert.equal('proseOnly' in (seen[1] ?? {}), false);
+
+  // Security gates remain enforced for proseOnly maintenance reads.
+  returnedNativeId = 'spoofed';
+  await assert.rejects(
+    () =>
+      service.readBoundedLocal(id, {
+        recentTurns: 200,
+        toolBodies: 'on-demand',
+        bypassCache: true,
+        proseOnly: true,
+      }),
+    { code: 'source_identity_mismatch' },
+  );
+  returnedNativeId = 's1';
+  visible = false;
+  await assert.rejects(
+    () =>
+      service.readBoundedLocal(id, {
+        recentTurns: 200,
+        toolBodies: 'on-demand',
+        bypassCache: true,
+        proseOnly: true,
+      }),
+    { code: 'session_not_found' },
+  );
 });
 
 test('two independent services serialize concurrent sends per original and persist uncertain outcomes', async (t) => {

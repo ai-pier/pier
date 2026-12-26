@@ -44,6 +44,19 @@ export interface TranscriptReadOptions {
 }
 export interface DetailReadOptions extends TranscriptReadOptions {
   recentTurns?: number;
+  /**
+   * Trusted in-process maintenance hint (e.g. background search backfill): advise the
+   * adapter to skip writing to or polluting its hot LRU detail cache.
+   * Never expose this option on public HTTP, MCP, device-wire, or plugin APIs.
+   */
+  bypassCache?: boolean;
+  /**
+   * Trusted in-process maintenance hint (e.g. background search backfill): advise the
+   * adapter that a lightweight prose-only boundary view (user prompts and assistant
+   * prose, skipping tool bodies, reasoning blocks, and images) is sufficient.
+   * Never expose this option on public HTTP, MCP, device-wire, or plugin APIs.
+   */
+  proseOnly?: boolean;
 }
 export interface HistoryRequest extends TranscriptReadOptions {
   turns: number;
