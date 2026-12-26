@@ -1,8 +1,9 @@
 import type { WorldCapabilities } from '../capabilities.ts';
+import type { WorldQuickDrawerTab, WorldScopeMode } from '../inspector-helpers.ts';
 import type { WorldLevelInfo, WorldSkin, WorldSnapshot } from '../model.ts';
 import { formatQuotaPercent, type WorldQuotaViewModel } from '../quota-view-model.ts';
 
-export type WorldScope = 'leads' | 'active' | 'all';
+export type WorldScope = WorldScopeMode;
 
 interface WorldHudProps {
   levelInfo?: WorldLevelInfo;
@@ -15,14 +16,14 @@ interface WorldHudProps {
   hasLeadRoles: boolean;
   visibleBuildingCount: number;
   totalBuildingCount: number;
-  readyDrawerTab: 'ready' | 'attention' | 'leads' | null;
+  readyDrawerTab: WorldQuickDrawerTab | null;
   quotaOpen: boolean;
   menuOpen: boolean;
   editMode: boolean;
   powerSave: boolean;
   soundEnabled: boolean;
   onToggleSkin(skin: WorldSkin): void;
-  onOpenReadyDrawer(tab: 'ready' | 'attention' | 'leads'): void;
+  onOpenReadyDrawer(tab: WorldQuickDrawerTab): void;
   onToggleQuota(): void;
   onToggleScope(): void;
   onToggleMenu(): void;
@@ -150,7 +151,7 @@ export function WorldHud({
 
       <div className="pw-hud-right">
         <div className="pw-stat-strip">
-          {hasLeadRoles || leadCount > 0 ? (
+          {hasLeadRoles ? (
             <button
               type="button"
               className="pw-stat-chip pw-stat-leads"
@@ -170,10 +171,17 @@ export function WorldHud({
               </strong>
             </button>
           ) : (
-            <span className="pw-stat-chip" title={isEn ? 'Active workers' : '运行中角色'}>
+            <button
+              type="button"
+              className="pw-stat-chip pw-stat-quota"
+              data-testid="world-active-toggle"
+              data-active={readyDrawerTab === 'active' ? 'true' : undefined}
+              onClick={() => onOpenReadyDrawer('active')}
+              title={isEn ? 'View active workspace sessions' : '查看活跃工作区会话'}
+            >
               <span className="pw-dot pw-dot-active" />
               <strong>{totals?.activeWorkers ?? 0}</strong>
-            </span>
+            </button>
           )}
 
           <button
@@ -313,6 +321,22 @@ export function WorldHud({
               <button type="button" className="pw-menu-item" onClick={onOpenCodex}>
                 {isEn ? 'Crew Codex (Runtime × Model)' : '角色图鉴（Runtime × 模型）'}
               </button>
+              {hasLeadRoles ? (
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-menu-leads-mode"
+                  onClick={onToggleScope}
+                >
+                  {scope === 'leads'
+                    ? isEn
+                      ? '✓ Lead-First Map (Leads Only)'
+                      : '✓ 主控优先地图（仅看主控）'
+                    : isEn
+                      ? 'Lead-First Map (Leads Only)'
+                      : '开启主控优先地图（仅看主控）'}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="pw-menu-item"

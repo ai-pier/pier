@@ -49,10 +49,60 @@ export function formatRelativeTime(iso: string | undefined, nowMs: number, isEn:
   return isEn ? `${months}mo ago` : `${months}个月前`;
 }
 
+export type WorldScopeMode = 'leads' | 'active' | 'all';
+export type WorldQuickDrawerTab = 'ready' | 'attention' | 'leads' | 'active';
+
+const WORLD_SCOPE_STORAGE_KEY = 'pier.world.scope.v1';
+
+export function readSavedWorldScope(): WorldScopeMode | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(WORLD_SCOPE_STORAGE_KEY);
+    return raw === 'leads' || raw === 'active' || raw === 'all' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSavedWorldScope(scope: WorldScopeMode): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(WORLD_SCOPE_STORAGE_KEY, scope);
+  } catch {
+    // Storage may be disabled in private browsing contexts
+  }
+}
+
+/**
+ * Resolves the active map scope while dynamically respecting whether an optional
+ * session-topology/lead provider plugin is currently enabled or disabled.
+ */
+export function resolveEffectiveWorldScope(
+  hasLeadRoles: boolean,
+  savedOrOverride: WorldScopeMode | null,
+): WorldScopeMode {
+  if (!hasLeadRoles) {
+    return savedOrOverride === 'all' ? 'all' : 'active';
+  }
+  if (savedOrOverride === 'all') return 'all';
+  return 'leads';
+}
+
+/** Clamps the quick-drawer tab when topology/lead roles are dynamically disabled. */
+export function resolveEffectiveReadyTab(
+  hasLeadRoles: boolean,
+  tab: WorldQuickDrawerTab | null,
+): WorldQuickDrawerTab | null {
+  if (tab === null) return null;
+  if (!hasLeadRoles && tab === 'leads') return 'active';
+  if (hasLeadRoles && tab === 'active') return 'leads';
+  return tab;
+}
+
 /** Filters displayed map buildings for Lead-First (`leads`), `active`, or `all` scopes. */
 export function filterSnapshotByScope(
   snapshot: WorldSnapshot | null,
-  scope: 'leads' | 'active' | 'all',
+  scope: WorldScopeMode,
 ): WorldSnapshot | null {
   if (!snapshot) return null;
   if (scope === 'leads') {

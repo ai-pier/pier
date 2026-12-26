@@ -119,11 +119,11 @@ export function summarizeCapabilityCards(
       title: isEn ? 'Matter Grouping & Lead Commanders' : '事项建筑分组 & 主控指挥席',
       detail: topoActive
         ? isEn
-          ? 'Session topology provider is active: buildings map to grouped matters and highlight Lead Commanders.'
-          : '已接入会话拓扑扩展：建筑按真实事项演进，并突出展示各位主控与职责徽章。'
+          ? 'Session topology provider is active: buildings map to grouped matters and default to Lead-First mode (can be toggled anytime).'
+          : '已接入会话拓扑扩展：建筑按真实事项分组并默认开启主控优先视图（随时可切换查看全部工作区）。'
         : isEn
-          ? 'No topology provider detected. Buildings automatically group by workspace directory and the dock falls back to active sessions.'
-          : '未检测到会话拓扑扩展：地图已自动降级为按工作区目录建楼，底栏切换为活跃会话快捷栏；启用事项/分组拓扑类扩展即可解锁完整主控玩法。',
+          ? 'No topology provider enabled: automatically switched to workspace directory mode with active session quick-view. Enable a task-grouping extension in Pier Settings to unlock Lead-First mode.'
+          : '未启用会话拓扑扩展：已自动切换为工作区目录模式与活跃会话视图；在 Pier 插件开关中启用事项/分组拓扑扩展后将自动解锁主控优先模式。',
     },
     {
       id: 'quota',

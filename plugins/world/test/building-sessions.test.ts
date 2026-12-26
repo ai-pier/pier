@@ -7,6 +7,7 @@ import {
   formatRelativeTime,
   isMeaningfulDeliverySummary,
 } from '../src/building-sessions.ts';
+import { resolveEffectiveReadyTab, resolveEffectiveWorldScope } from '../src/inspector-helpers.ts';
 
 test('isMeaningfulDeliverySummary filters boilerplate turn/tool strings and preserves real summaries', () => {
   assert.equal(isMeaningfulDeliverySummary('Turn delivered'), false);
@@ -116,4 +117,24 @@ test('buildBuildingSessionsDetail returns all leads, pending approvals, active, 
   const approvals = detail.workers.filter((w) => w.state === 'approval');
   assert.equal(approvals.length, 6);
   assert.ok(approvals.every((w) => w.attentionSummary?.includes('请确认是否执行模块')));
+});
+
+test('scope and quick-drawer tab dynamically respect topology/lead plugin ON vs OFF without dead lead UI', () => {
+  // Topology/Matters plugin ON (hasLeadRoles = true)
+  assert.equal(resolveEffectiveWorldScope(true, null), 'leads');
+  assert.equal(resolveEffectiveWorldScope(true, 'leads'), 'leads');
+  assert.equal(resolveEffectiveWorldScope(true, 'all'), 'all');
+  assert.equal(resolveEffectiveReadyTab(true, 'leads'), 'leads');
+  assert.equal(resolveEffectiveReadyTab(true, 'active'), 'leads');
+  assert.equal(resolveEffectiveReadyTab(true, 'ready'), 'ready');
+
+  // Topology/Matters plugin turned OFF / not installed (hasLeadRoles = false)
+  // Saved 'leads' preference must cleanly degrade to 'active' (never stuck on empty Leads-only mode!)
+  assert.equal(resolveEffectiveWorldScope(false, null), 'active');
+  assert.equal(resolveEffectiveWorldScope(false, 'leads'), 'active');
+  assert.equal(resolveEffectiveWorldScope(false, 'all'), 'all');
+  assert.equal(resolveEffectiveReadyTab(false, 'leads'), 'active');
+  assert.equal(resolveEffectiveReadyTab(false, 'active'), 'active');
+  assert.equal(resolveEffectiveReadyTab(false, 'attention'), 'attention');
+  assert.equal(resolveEffectiveReadyTab(false, null), null);
 });

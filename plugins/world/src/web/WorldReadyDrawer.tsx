@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { resolveCharacterIdentity } from '../character-identity.ts';
-import { formatRelativeTime } from '../inspector-helpers.ts';
+import { formatRelativeTime, type WorldQuickDrawerTab } from '../inspector-helpers.ts';
 import { resolveLeadDutyProfile } from '../lead-duty.ts';
 import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
 import { getWorkPhaseVisual } from '../work-phase.ts';
@@ -8,7 +8,7 @@ import { formatCooldownRemaining } from './iso-math.ts';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 import { extractLeadEntries } from './WorldLeadDock.tsx';
 
-export type WorldReadyDrawerTab = 'ready' | 'attention' | 'leads';
+export type WorldReadyDrawerTab = WorldQuickDrawerTab;
 
 interface ReadySessionRow {
   building: WorldBuilding;
@@ -19,6 +19,7 @@ interface ReadySessionRow {
 interface WorldReadyDrawerProps {
   snapshot: WorldSnapshot;
   activeTab: WorldReadyDrawerTab;
+  hasLeadRoles: boolean;
   skin: WorldSkin;
   isEn: boolean;
   leadsOnly: boolean;
@@ -185,6 +186,7 @@ function ReadySessionCard({
 export function WorldReadyDrawer({
   snapshot,
   activeTab,
+  hasLeadRoles,
   skin,
   isEn,
   leadsOnly,
@@ -224,13 +226,28 @@ export function WorldReadyDrawer({
 
   const leadRows = useMemo(
     () =>
-      extractLeadEntries(snapshot, isEn).map((e) => ({
-        building: e.building,
-        worker: e.worker,
-        isUnread: Boolean(e.worker.unread) && e.worker.state !== 'working',
-      })),
-    [snapshot, isEn],
+      hasLeadRoles
+        ? extractLeadEntries(snapshot, isEn).map((e) => ({
+            building: e.building,
+            worker: e.worker,
+            isUnread: Boolean(e.worker.unread) && e.worker.state !== 'working',
+          }))
+        : [],
+    [hasLeadRoles, snapshot, isEn],
   );
+
+  const activeRows = useMemo(() => {
+    const items = allRows.filter(
+      (r) =>
+        r.worker.state === 'working' ||
+        r.worker.state === 'approval' ||
+        r.worker.state === 'cooldown' ||
+        r.worker.queuedCount > 0 ||
+        r.isUnread,
+    );
+    items.sort((a, b) => Date.parse(b.worker.updatedAt) - Date.parse(a.worker.updatedAt));
+    return items.length > 0 ? items : allRows.slice(0, 12);
+  }, [allRows]);
 
   const unreadIds = useMemo(
     () => allRows.filter((r) => r.isUnread).map((r) => r.worker.sessionId),
@@ -238,7 +255,13 @@ export function WorldReadyDrawer({
   );
 
   const rawRows =
-    activeTab === 'attention' ? attentionRows : activeTab === 'leads' ? leadRows : readyRows;
+    activeTab === 'attention'
+      ? attentionRows
+      : activeTab === 'leads'
+        ? leadRows
+        : activeTab === 'active'
+          ? activeRows
+          : readyRows;
 
   const normalizedQuery = query.trim().toLowerCase();
   const visibleRows = useMemo(() => {
@@ -275,9 +298,13 @@ export function WorldReadyDrawer({
         ? isEn
           ? 'Lead Coordinators'
           : '主控指挥台'
-        : isEn
-          ? 'Ready & Finished Sessions'
-          : '已完工 / 好了的会话';
+        : activeTab === 'active'
+          ? isEn
+            ? 'Active Workspace Sessions'
+            : '活跃工作区会话'
+          : isEn
+            ? 'Ready & Finished Sessions'
+            : '已完工 / 好了的会话';
 
   const renderRows = (rows: readonly ReadySessionRow[]) => (
     <ul className="pw-worker-list">
@@ -304,7 +331,13 @@ export function WorldReadyDrawer({
       <div className="pw-drawer-head">
         <div className="pw-drawer-title-group">
           <span className="pw-level-chip">
-            {activeTab === 'attention' ? '!' : activeTab === 'leads' ? '★' : '✓'}
+            {activeTab === 'attention'
+              ? '!'
+              : activeTab === 'leads'
+                ? '★'
+                : activeTab === 'active'
+                  ? '●'
+                  : '✓'}
           </span>
           <h3 className="pw-drawer-title">{drawerTitle}</h3>
         </div>
@@ -336,17 +369,31 @@ export function WorldReadyDrawer({
           role="tablist"
           aria-label={isEn ? 'Session triage tabs' : '快速查看分类'}
         >
-          <button
-            type="button"
-            role="tab"
-            className="pw-inspector-tab"
-            data-testid="world-ready-tab-leads"
-            aria-selected={activeTab === 'leads'}
-            data-active={activeTab === 'leads' ? 'true' : undefined}
-            onClick={() => onChangeTab('leads')}
-          >
-            ★ {isEn ? `Leads ${leadRows.length}` : `主控 ${leadRows.length}`}
-          </button>
+          {hasLeadRoles ? (
+            <button
+              type="button"
+              role="tab"
+              className="pw-inspector-tab"
+              data-testid="world-ready-tab-leads"
+              aria-selected={activeTab === 'leads'}
+              data-active={activeTab === 'leads' ? 'true' : undefined}
+              onClick={() => onChangeTab('leads')}
+            >
+              ★ {isEn ? `Leads ${leadRows.length}` : `主控 ${leadRows.length}`}
+            </button>
+          ) : (
+            <button
+              type="button"
+              role="tab"
+              className="pw-inspector-tab"
+              data-testid="world-ready-tab-active"
+              aria-selected={activeTab === 'active'}
+              data-active={activeTab === 'active' ? 'true' : undefined}
+              onClick={() => onChangeTab('active')}
+            >
+              ● {isEn ? `Active ${activeRows.length}` : `活跃 ${activeRows.length}`}
+            </button>
+          )}
           <button
             type="button"
             role="tab"
@@ -371,7 +418,7 @@ export function WorldReadyDrawer({
           >
             ! {isEn ? 'Needs You' : '待拍板'} {attentionRows.length}
           </button>
-          {leadRows.length > 0 ? (
+          {hasLeadRoles && leadRows.length > 0 ? (
             <button
               type="button"
               className="pw-inspector-tab"

@@ -935,6 +935,69 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         await page.screenshot({ path: join(captureDir, 'desktop-report-digest.png') });
       }
       await page.locator('[data-testid="world-report-modal"] .pw-icon-btn').click();
+
+      // 6) Verify dynamic Topology/Matters plugin OFF degradation: zero dead Lead UI, switches to Active Workspace mode!
+      await page.route('**/api/plugins/world/snapshot*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.json()) as {
+          snapshot: {
+            capabilities: {
+              topologyStatus: string;
+              hasTopologyGroups: boolean;
+              hasLeadRoles: boolean;
+            };
+            totals: { leadCount: number; workingLeads: number; unreadLeads: number };
+            buildings: Array<{
+              kind: string;
+              leadWorker?: { role: string };
+              workers: Array<{ role: string }>;
+            }>;
+          };
+        };
+        body.snapshot.capabilities = {
+          ...body.snapshot.capabilities,
+          topologyStatus: 'no_provider',
+          hasTopologyGroups: false,
+          hasLeadRoles: false,
+        };
+        body.snapshot.totals = {
+          ...body.snapshot.totals,
+          leadCount: 0,
+          workingLeads: 0,
+          unreadLeads: 0,
+        };
+        for (const b of body.snapshot.buildings) {
+          b.kind = 'workspace';
+          if (b.leadWorker) b.leadWorker.role = 'member';
+          for (const w of b.workers) w.role = 'member';
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(body),
+        });
+      });
+      await page.locator('[data-testid="world-more-menu"]').click();
+      await page.getByRole('button', { name: /立即刷新数据|Refresh World/ }).click();
+      await page.locator('[data-testid="world-active-toggle"]').waitFor({ state: 'visible' });
+      assert.equal(
+        await page.locator('[data-testid="world-leads-toggle"]').count(),
+        0,
+        'Lead top button must hide when topology/matters plugin is OFF',
+      );
+      await page.locator('[data-testid="world-active-toggle"]').click();
+      const fallbackDrawer = page.locator('[data-testid="world-ready-drawer"]');
+      await fallbackDrawer.waitFor({ state: 'visible' });
+      assert.equal(
+        await fallbackDrawer.locator('[data-testid="world-ready-tab-leads"]').count(),
+        0,
+        'Leads tab must NOT appear when topology/matters plugin is OFF',
+      );
+      await fallbackDrawer
+        .locator('[data-testid="world-ready-tab-active"]')
+        .waitFor({ state: 'visible' });
+      await fallbackDrawer.locator('.pw-icon-btn').click();
+      await page.unroute('**/api/plugins/world/snapshot*');
     }
 
     if (q.name === 'desktop-light-raft' && captureDir) {
