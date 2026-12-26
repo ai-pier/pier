@@ -258,55 +258,96 @@ async function processFileIncremental(input: {
   store: UsageStoreLike;
   filePath: string;
   root: PluginRuntimeRoot;
-  parse: (watermark: ScanWatermark | undefined) => Promise<ParsedFileResult>;
+  full?: boolean;
+  parse: (
+    watermark: ScanWatermark | undefined,
+    forceFromStart: boolean,
+  ) => Promise<ParsedFileResult>;
   isAborted?: () => boolean;
   onError?: (err: unknown) => void;
-}): Promise<{ updated: boolean; callsUpserted: number }> {
-  if (input.isAborted?.()) return { updated: false, callsUpserted: 0 };
+}): Promise<{ updated: boolean; callsUpserted: number; failed: boolean }> {
+  if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
   let st;
   try {
     st = await stat(input.filePath);
-  } catch {
-    return { updated: false, callsUpserted: 0 };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      return { updated: false, callsUpserted: 0, failed: false };
+    }
+    input.onError?.(err);
+    return { updated: false, callsUpserted: 0, failed: true };
   }
-  if (input.isAborted?.()) return { updated: false, callsUpserted: 0 };
+  if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
   const wm = await input.store.getWatermark(input.filePath);
-  if (input.isAborted?.()) return { updated: false, callsUpserted: 0 };
+  if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
   if (
+    !input.full &&
     wm &&
     wm.inode === String(st.ino) &&
     wm.byteOffset === st.size &&
     wm.mtimeMs === Math.floor(st.mtimeMs)
   ) {
-    return { updated: false, callsUpserted: 0 };
+    return { updated: false, callsUpserted: 0, failed: false };
   }
 
   let result: ParsedFileResult;
   try {
-    result = await input.parse(wm);
+    result = await input.parse(wm, Boolean(input.full));
   } catch (err) {
     input.onError?.(err);
-    return { updated: false, callsUpserted: 0 };
+    return { updated: false, callsUpserted: 0, failed: true };
   }
-  if (input.isAborted?.()) return { updated: false, callsUpserted: 0 };
+  if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
 
-  // Once per-file store mutation begins, finish delete -> upsert -> saveWatermark together so a
-  // concurrent abort never leaves deleted calls paired with a stale watermark.
-  if (result.truncated) {
+  if ((result.parseErrors ?? 0) > 0) {
+    // Non-trailing corrupt JSONL detected: never enter destructive replace/delete or advance the
+    // watermark past corrupt data; preserve existing history and surface the failure explicitly.
+    input.onError?.(
+      new Error(`Corrupt JSONL record(s) detected (${result.parseErrors}) in ${input.filePath}`),
+    );
+    return { updated: false, callsUpserted: 0, failed: true };
+  }
+
+  const watermark: ScanWatermark = {
+    filePath: input.filePath,
+    runtime: input.root.agent,
+    rootDir: input.root.rootDir,
+    ...result.nextWatermark,
+    updatedAt: new Date().toISOString(),
+  };
+  const replaceAllForFile = Boolean(input.full || result.truncated);
+  if (replaceAllForFile && (result.skippedOversizedLines ?? 0) > 0) {
+    // Skipped oversized lines mean full-file completeness cannot be proven: never enter
+    // destructive `replaceAllForFile`; preserve existing calls & watermark and surface failure.
+    input.onError?.(
+      new Error(
+        `Oversized JSONL line(s) skipped (${result.skippedOversizedLines}) during full replace of ${input.filePath}`,
+      ),
+    );
+    return { updated: false, callsUpserted: 0, failed: true };
+  }
+
+  if (input.store.commitFileScan) {
+    const committed = await input.store.commitFileScan({
+      filePath: input.filePath,
+      watermark,
+      calls: result.calls,
+      replaceAllForFile,
+      purgeSourceKind: result.purgeSourceKind,
+    });
+    return { updated: true, callsUpserted: committed.callsUpserted, failed: false };
+  }
+
+  if (replaceAllForFile) {
     await input.store.deleteCallsBySourceFile(input.filePath);
   } else if (result.purgeSourceKind) {
     await input.store.deleteCallsBySourceFile(input.filePath, result.purgeSourceKind);
   }
 
   const callsUpserted = await input.store.upsertCalls(result.calls);
-  await input.store.saveWatermark({
-    filePath: input.filePath,
-    runtime: input.root.agent,
-    rootDir: input.root.rootDir,
-    ...result.nextWatermark,
-    updatedAt: new Date().toISOString(),
-  });
-  return { updated: true, callsUpserted };
+  await input.store.saveWatermark(watermark);
+  return { updated: true, callsUpserted, failed: false };
 }
 
 export interface ScanRootsInput {
@@ -341,22 +382,15 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
     };
   }
   if (input.full) {
-    await input.store.resetAllWatermarks();
-    if (input.isAborted?.()) {
-      return {
-        scannedFiles: 0,
-        updatedFiles: 0,
-        callsUpserted: 0,
-        durationMs: Number((performance.now() - started).toFixed(2)),
-        lastScanAt: new Date().toISOString(),
-      };
-    }
+    // Do NOT clear watermarks before scanning: keep prior watermark/inode facts intact while
+    // forcing full re-parse from offset 0 with atomic per-file reconciliation.
     await input.store.bumpEpoch();
   }
 
   let scannedFiles = 0;
   let updatedFiles = 0;
   let callsUpserted = 0;
+  let failedFiles = 0;
 
   for (const root of input.roots) {
     if (input.isAborted?.()) break;
@@ -373,14 +407,16 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           store: input.store,
           filePath,
           root,
+          full: input.full,
           isAborted: input.isAborted,
-          parse: (wm) =>
+          parse: (wm, forceFromStart) =>
             parseClaudeFileIncremental({
               filePath,
               runtime: root.agent,
               sourcePrefix: root.sourcePrefix || undefined,
               deviceId: input.deviceId,
               watermark: wm,
+              forceFromStart,
               providersById: input.providersById,
               sessionProviderById: input.sessionProviderById,
               projectResolver: input.projectResolver,
@@ -393,6 +429,7 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           },
         });
         if (changed.updated) updatedFiles++;
+        if (changed.failed) failedFiles++;
         callsUpserted += changed.callsUpserted;
       }
     } else if (family === 'codex') {
@@ -406,14 +443,16 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           store: input.store,
           filePath,
           root,
+          full: input.full,
           isAborted: input.isAborted,
-          parse: (wm) =>
+          parse: (wm, forceFromStart) =>
             parseCodexFileIncremental({
               filePath,
               runtime: root.agent,
               sourcePrefix: root.sourcePrefix || undefined,
               deviceId: input.deviceId,
               watermark: wm,
+              forceFromStart,
               providersById: input.providersById,
               sessionProviderById: input.sessionProviderById,
               projectResolver: input.projectResolver,
@@ -426,6 +465,7 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           },
         });
         if (changed.updated) updatedFiles++;
+        if (changed.failed) failedFiles++;
         callsUpserted += changed.callsUpserted;
       }
     } else if (family === 'agy') {
@@ -438,8 +478,9 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           store: input.store,
           filePath,
           root,
+          full: input.full,
           isAborted: input.isAborted,
-          parse: (wm) =>
+          parse: (wm, forceFromStart) =>
             parseAgyFileIncremental({
               filePath,
               conversationId: convId,
@@ -447,6 +488,7 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
               sourcePrefix: root.sourcePrefix || undefined,
               deviceId: input.deviceId,
               watermark: wm,
+              forceFromStart,
               meta: metaByConv.get(convId),
               providersById: input.providersById,
               sessionProviderById: input.sessionProviderById,
@@ -460,6 +502,7 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           },
         });
         if (changed.updated) updatedFiles++;
+        if (changed.failed) failedFiles++;
         callsUpserted += changed.callsUpserted;
       }
     }
@@ -470,5 +513,12 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
     await input.store.setMeta('last_scan_at', lastScanAt);
   }
   const durationMs = Number((performance.now() - started).toFixed(2));
-  return { scannedFiles, updatedFiles, callsUpserted, durationMs, lastScanAt };
+  return {
+    scannedFiles,
+    updatedFiles,
+    callsUpserted,
+    ...(failedFiles > 0 && { failedFiles }),
+    durationMs,
+    lastScanAt,
+  };
 }

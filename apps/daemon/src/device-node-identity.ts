@@ -46,6 +46,7 @@ export function deviceNodeIdentity(
       sessionUpsert: true,
       runtimeBoundCwdsRpc: true,
       pluginCall: allowPlugins,
+      ...(allowPlugins && { quotaRequestTimeout: true }),
       deviceStream: allowPlugins,
       modelCatalogRefresh,
       ...(autoUpdateRpc && { autoUpdateRpc: true }),

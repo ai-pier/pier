@@ -374,6 +374,8 @@ export interface BrokerCall {
   args: unknown[];
   operationId?: string;
   claimToken?: string;
+  /** Optional cancellation token ID for abortable read calls (e.g. `readQuota`). */
+  cancelId?: string;
   cwd?: string;
   scope?: SessionMcpScope;
   mcpCeiling?: PierMcpAccess;
@@ -432,6 +434,10 @@ export interface BrokerAttachment {
   epoch: string;
   /** Daemon package version the broker process is running. */
   brokerVersion: string;
+  /** Explicit broker protocol capabilities negotiated at attach time. */
+  capabilities?: {
+    cancelCall?: boolean;
+  };
   bindings: BrokerBinding[];
   /** Sanitized per-runtime load failures isolated by the broker. */
   runtimeFailures?: BrokerRuntimeFailure[];
@@ -455,6 +461,7 @@ export type BrokerRequest =
     }
   | { method: 'broker.syncHost'; host: BrokerHost }
   | { method: 'broker.call'; call: BrokerCall }
+  | { method: 'broker.cancel'; cancelId: string }
   | {
       method: 'broker.ack';
       epoch: string;

@@ -189,10 +189,14 @@ function createSpiedStore(inner: UsageStore): {
     resetAllWatermarks: () => inner.resetAllWatermarks(),
     deleteCallsBySourceFile: (sourceFile, sourceKind) =>
       inner.deleteCallsBySourceFile(sourceFile, sourceKind),
+    commitFileScan: (commitInput) => inner.commitFileScan(commitInput),
+    allocateReconcileGeneration: () => inner.allocateReconcileGeneration(),
+    beginDeviceEpochReconcile: (d, g, s) => inner.beginDeviceEpochReconcile(d, g, s),
+    commitDeviceEpochReconcile: (d, g, s) => inner.commitDeviceEpochReconcile(d, g, s),
     pruneDeviceCallsExcept: (deviceId, keepCallKeys) =>
       inner.pruneDeviceCallsExcept(deviceId, keepCallKeys),
     deleteCallsByDevice: (deviceId) => inner.deleteCallsByDevice(deviceId),
-    upsertCalls: (records) => inner.upsertCalls(records),
+    upsertCalls: (records, opts) => inner.upsertCalls(records, opts),
     pruneRetention: (nowMs, opts) => inner.pruneRetention(nowMs, opts),
     querySummary: (query, opts) => inner.querySummary(query, opts),
     queryTimeseries: (query, opts) => inner.queryTimeseries(query, opts),

@@ -3,6 +3,14 @@ import { usageLimits } from '../model.ts';
 
 export interface StreamLinesOptions {
   startOffset: number;
+  /** Force reading from offset 0 (full rescan) while keeping watermark metadata for truncation checks. */
+  forceFromStart?: boolean;
+  /**
+   * Validate JSON object syntax on every complete non-empty non-oversized line even when `markers`
+   * does not match (default `true`). Prevents corrupt non-marker lines like `{broken}` from passing
+   * silently into destructive full-file replacement.
+   */
+  validateAllLines?: boolean;
   maxLineBytes?: number;
   /** Optional ASCII/UTF-8 marker buffers; if provided, a line MUST contain at least one marker to be decoded and passed to `onLine`. */
   markers?: readonly Buffer[];
@@ -26,9 +34,50 @@ export interface StreamLinesResult {
   skippedOversizedLines: number;
   scannedLines: number;
   matchedLines: number;
+  /** Number of non-oversized lines that failed basic JSON object framing (or non-JSON trailing garbage). */
+  malformedLines: number;
+  /** True when an incomplete (unterminated) trailing line remains at EOF. */
+  hasIncompleteTrailingLine: boolean;
 }
 
 const CHUNK_SIZE = 64 * 1024;
+
+function trimAsciiWhitespace(buf: Buffer): Buffer {
+  let start = 0;
+  let end = buf.length;
+  while (start < end && (buf[start] === 0x20 || buf[start] === 0x09 || buf[start] === 0x0d)) {
+    start++;
+  }
+  while (end > start && (buf[end - 1] === 0x20 || buf[end - 1] === 0x09 || buf[end - 1] === 0x0d)) {
+    end--;
+  }
+  return start === 0 && end === buf.length ? buf : buf.subarray(start, end);
+}
+
+function isValidJsonObjectLine(buf: Buffer): boolean {
+  const trimmed = trimAsciiWhitespace(buf);
+  if (trimmed.length === 0) return true;
+  if (trimmed.length < 2 || trimmed[0] !== 0x7b || trimmed[trimmed.length - 1] !== 0x7d) {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed.toString('utf8'));
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+function looksLikeJsonObjectPrefix(chunks: readonly Buffer[]): boolean {
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i++) {
+      const b = chunk[i];
+      if (b === 0x20 || b === 0x09 || b === 0x0d) continue;
+      return b === 0x7b;
+    }
+  }
+  return true;
+}
 
 function matchesAnyMarker(buf: Buffer, markers?: readonly Buffer[]): boolean {
   if (!markers || markers.length === 0) return true;
@@ -60,12 +109,13 @@ export async function streamLinesIncremental(
     const mtimeMs = Math.floor(st.mtimeMs);
     const truncated =
       (prevInode !== undefined && prevInode !== inode) || fileSize < opts.startOffset;
-    if (truncated) opts.onTruncated?.();
-    let readPos = truncated ? 0 : opts.startOffset;
+    if (truncated || opts.forceFromStart) opts.onTruncated?.();
+    let readPos = truncated || opts.forceFromStart ? 0 : opts.startOffset;
     let committedOffset = readPos;
     let skippedOversizedLines = 0;
     let scannedLines = 0;
     let matchedLines = 0;
+    let malformedLines = 0;
 
     if (readPos >= fileSize) {
       return {
@@ -77,6 +127,8 @@ export async function streamLinesIncremental(
         skippedOversizedLines: 0,
         scannedLines: 0,
         matchedLines: 0,
+        malformedLines: 0,
+        hasIncompleteTrailingLine: false,
       };
     }
 
@@ -137,12 +189,27 @@ export async function streamLinesIncremental(
           if (fullBuf.length > 0 && fullBuf[fullBuf.length - 1] === 0x0d) {
             fullBuf = fullBuf.subarray(0, fullBuf.length - 1);
           }
-          if (fullBuf.length > 0 && matchesAnyMarker(fullBuf, opts.markers)) {
-            matchedLines++;
-            const action = opts.onLine(fullBuf.toString('utf8'), lineStartOffset, lineEndOffset);
-            if (action === 'stop_before') {
-              haltedOffset = lineStartOffset;
-              break;
+          if (fullBuf.length > 0) {
+            const trimmed = trimAsciiWhitespace(fullBuf);
+            if (trimmed.length > 0) {
+              const framed =
+                trimmed.length >= 2 && trimmed[0] === 0x7b && trimmed[trimmed.length - 1] === 0x7d;
+              if (!framed) {
+                malformedLines++;
+              } else if (matchesAnyMarker(trimmed, opts.markers)) {
+                matchedLines++;
+                const action = opts.onLine(
+                  trimmed.toString('utf8'),
+                  lineStartOffset,
+                  lineEndOffset,
+                );
+                if (action === 'stop_before') {
+                  haltedOffset = lineStartOffset;
+                  break;
+                }
+              } else if (opts.validateAllLines !== false && !isValidJsonObjectLine(trimmed)) {
+                malformedLines++;
+              }
             }
           }
           committedOffset = lineEndOffset;
@@ -155,6 +222,14 @@ export async function streamLinesIncremental(
       readPos += bytesRead;
     }
 
+    const hasIncompleteTrailingLine = haltedOffset === null && (lineBytes > 0 || skippingOversized);
+    if (haltedOffset === null && skippingOversized) {
+      skippedOversizedLines++;
+    }
+    if (haltedOffset === null && lineBytes > 0 && !looksLikeJsonObjectPrefix(lineChunks)) {
+      malformedLines++;
+    }
+
     return {
       inode,
       fileSize,
@@ -164,6 +239,8 @@ export async function streamLinesIncremental(
       skippedOversizedLines,
       scannedLines,
       matchedLines,
+      malformedLines,
+      hasIncompleteTrailingLine,
     };
   } finally {
     await handle.close();

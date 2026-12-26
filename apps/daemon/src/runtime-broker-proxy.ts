@@ -220,7 +220,7 @@ export function buildBrokerCall(params: {
   context?: BrokerDispatchContext;
   journal: JournalStorage;
   servers: SessionMcpProvider['servers'];
-}): { call: BrokerCall; operationId?: string } {
+}): { call: BrokerCall; operationId?: string; signal?: AbortSignal; cancelId?: string } {
   const { binding, method, args, context, journal, servers } = params;
   const { agent } = binding.adapter;
   const options = args[method === 'fork' ? 1 : 4] as { requestId?: string } | undefined;
@@ -232,16 +232,24 @@ export function buildBrokerCall(params: {
     const prefix = runtimeSourcePrefix(binding.identityNamespace ?? agent, binding.source);
     scope = { nativeId: args[0], sessionId: prefix + '.' + args[0] };
   }
-  const wireArgs =
-    method === 'readQuota' && args[0] && typeof args[0] === 'object'
-      ? [{ ...(args[0] as Record<string, unknown>), signal: undefined }]
-      : args;
+  let signal: AbortSignal | undefined;
+  let cancelId: string | undefined;
+  let wireArgs = args;
+  if (method === 'readQuota' && args[0] && typeof args[0] === 'object') {
+    const rawOpts = args[0] as Record<string, unknown>;
+    if (rawOpts.signal instanceof AbortSignal) {
+      signal = rawOpts.signal;
+      cancelId = randomUUID();
+    }
+    wireArgs = [{ ...rawOpts, signal: undefined }];
+  }
   const call: BrokerCall = {
     agent,
     args: wireArgs,
     method,
     operationId,
     ...(context?.claimToken ? { claimToken: context.claimToken } : {}),
+    ...(cancelId && { cancelId }),
     scope,
     cwd: context?.cwd,
     reportIssues: method === 'list' && typeof args[0] === 'function',
@@ -278,7 +286,7 @@ export function buildBrokerCall(params: {
     );
     if (Object.keys(scopedMcpServers).length > 0) call.scopedMcpServers = scopedMcpServers;
   }
-  return { call, operationId };
+  return { call, operationId, signal, cancelId };
 }
 
 /**

@@ -11,7 +11,7 @@ import {
   type NumericLike,
 } from './store-helpers.ts';
 import type { ExistingCallPgRow, UsagePostgresTables } from './store-postgres-schema.ts';
-import type { UsagePruneResult } from './store-types.ts';
+import type { UsagePruneResult, UsageUpsertCallsOptions } from './store-types.ts';
 
 type RollupDims = {
   runtime: string;
@@ -239,9 +239,43 @@ export async function upsertPgCalls(
   db: PluginPostgresDatabaseContext,
   tables: UsagePostgresTables,
   records: readonly UsageCallRecord[],
+  opts?: UsageUpsertCallsOptions,
 ): Promise<number> {
   if (records.length === 0) return 0;
+  const syncGen = opts?.syncGeneration;
+  const exactReplace = opts?.exactReplace === true;
+  const fenceDeviceId = opts?.deviceIdForGenFence;
+  const expectedIdleGen = opts?.expectedIdleGeneration;
   return db.transaction(async (tx) => {
+    if (fenceDeviceId && syncGen !== undefined && syncGen > 0) {
+      const genRes = await tx.query<{
+        reconcile_generation: NumericLike;
+        pending_epoch: string | null;
+      }>(
+        `SELECT reconcile_generation, pending_epoch FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+        [fenceDeviceId],
+      );
+      const persistedGen = parseIntNum(genRes.rows[0]?.reconcile_generation);
+      if (persistedGen !== syncGen || !genRes.rows[0]?.pending_epoch) {
+        return 0;
+      }
+    } else if (fenceDeviceId && expectedIdleGen !== undefined) {
+      const genRes = await tx.query<{
+        reconcile_generation: NumericLike;
+        pending_epoch: string | null;
+      }>(
+        `SELECT reconcile_generation, pending_epoch FROM ${tables.deviceSyncState} WHERE device_id = $1 FOR UPDATE`,
+        [fenceDeviceId],
+      );
+      const row = genRes.rows[0];
+      if (
+        row &&
+        (parseIntNum(row.reconcile_generation) !== expectedIdleGen || Boolean(row.pending_epoch))
+      ) {
+        return 0;
+      }
+    }
+
     await tx.query(
       `INSERT INTO ${tables.meta} (key, value) VALUES ('next_sync_seq', '0')
        ON CONFLICT (key) DO NOTHING`,
@@ -251,6 +285,7 @@ export async function upsertPgCalls(
     );
     let nextSeq = Math.max(0, parseIntNum(seqRes.rows[0]?.value));
     let changed = 0;
+    let reversedAny = false;
 
     for (const rec of records) {
       const input = nonNegativeInt(rec.inputTokens);
@@ -281,8 +316,8 @@ export async function upsertPgCalls(
             raw_model, canonical_model, device_id, session_id, parent_session_id, project_key,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
             cache_write_1h_tokens, reasoning_tokens, total_tokens, accuracy, source_file, source_kind,
-            sync_seq
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
+            sync_seq, sync_generation
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
           [
             rec.callKey,
             rec.tsMs,
@@ -308,6 +343,7 @@ export async function upsertPgCalls(
             rec.sourceFile ?? null,
             rec.sourceKind,
             nextSeq,
+            syncGen ?? 0,
           ],
         );
         await applyCallToRollups(
@@ -349,6 +385,109 @@ export async function upsertPgCalls(
       const exReasoning = parseNullableInt(existing.reasoning_tokens);
       const exTotal = parseIntNum(existing.total_tokens);
       const exTs = parseIntNum(existing.ts_ms);
+
+      if (exactReplace) {
+        const sameAuthoritative =
+          exTs === rec.tsMs &&
+          existing.runtime === rec.runtime &&
+          existing.channel_id === rec.channelId &&
+          existing.channel_kind === rec.channelKind &&
+          existing.wire_api === (rec.wireApi ?? null) &&
+          existing.endpoint_host === (rec.endpointHost ?? null) &&
+          existing.raw_model === rec.rawModel &&
+          existing.canonical_model === rec.canonicalModel &&
+          existing.device_id === rec.deviceId &&
+          existing.session_id === rec.sessionId &&
+          existing.parent_session_id === parentSessionId &&
+          existing.project_key === rec.projectKey &&
+          exInput === input &&
+          exOutput === output &&
+          exCacheRead === cacheRead &&
+          exCacheWrite === cacheWrite &&
+          exCw1h === cacheWrite1h &&
+          exReasoning === reasoning &&
+          exTotal === total &&
+          existing.accuracy === rec.accuracy &&
+          existing.source_kind === rec.sourceKind;
+        if (sameAuthoritative) {
+          if (syncGen !== undefined && parseIntNum(existing.sync_generation) !== syncGen) {
+            await tx.query(`UPDATE ${tables.calls} SET sync_generation = $1 WHERE call_key = $2`, [
+              syncGen,
+              rec.callKey,
+            ]);
+          }
+          continue;
+        }
+        nextSeq += 1;
+        reversedAny = true;
+        await subtractRowFromRollups(tx, tables, existing);
+        await tx.query(
+          `UPDATE ${tables.calls} SET
+            ts_ms = $1, runtime = $2, channel_id = $3, channel_kind = $4, wire_api = $5,
+            endpoint_host = $6, raw_model = $7, canonical_model = $8, device_id = $9,
+            session_id = $10, parent_session_id = $11, project_key = $12, input_tokens = $13,
+            output_tokens = $14, cache_read_tokens = $15, cache_write_tokens = $16,
+            cache_write_1h_tokens = $17, reasoning_tokens = $18, total_tokens = $19,
+            accuracy = $20, source_kind = $21, sync_seq = $22,
+            sync_generation = COALESCE($23, sync_generation)
+          WHERE call_key = $24`,
+          [
+            rec.tsMs,
+            rec.runtime,
+            rec.channelId,
+            rec.channelKind,
+            rec.wireApi ?? null,
+            rec.endpointHost ?? null,
+            rec.rawModel,
+            rec.canonicalModel,
+            rec.deviceId,
+            rec.sessionId,
+            parentSessionId,
+            rec.projectKey,
+            input,
+            output,
+            cacheRead,
+            cacheWrite,
+            cacheWrite1h,
+            reasoning,
+            total,
+            rec.accuracy,
+            rec.sourceKind,
+            nextSeq,
+            syncGen ?? null,
+            rec.callKey,
+          ],
+        );
+        await applyCallToRollups(
+          tx,
+          tables,
+          rec.tsMs,
+          {
+            runtime: rec.runtime,
+            channelId: rec.channelId,
+            channelKind: rec.channelKind,
+            canonicalModel: rec.canonicalModel,
+            deviceId: rec.deviceId,
+            projectKey: rec.projectKey,
+            isSubagent: parentSessionId ? 1 : 0,
+            accuracy: rec.accuracy,
+          },
+          {
+            callCount: 1,
+            inputTokens: input,
+            outputTokens: output,
+            cacheReadTokens: cacheRead,
+            cacheWriteTokens: cacheWrite,
+            cacheWrite1hTokens: cacheWrite1h ?? 0,
+            reasoningTokens: reasoning ?? 0,
+            reasoningKnownCalls: reasoning !== null ? 1 : 0,
+            cacheWrite1hKnownCalls: cacheWrite1h !== null ? 1 : 0,
+            totalTokens: total,
+          },
+        );
+        changed++;
+        continue;
+      }
 
       const nextInput = Math.max(exInput, input);
       const nextOutput = Math.max(exOutput, output);
@@ -392,7 +531,15 @@ export async function upsertPgCalls(
         nextCacheWrite !== exCacheWrite ||
         nextCw1h !== exCw1h ||
         nextReasoning !== exReasoning;
-      if (!dimsChanged && !metricsChanged) continue;
+      if (!dimsChanged && !metricsChanged) {
+        if (syncGen !== undefined && parseIntNum(existing.sync_generation) !== syncGen) {
+          await tx.query(`UPDATE ${tables.calls} SET sync_generation = $1 WHERE call_key = $2`, [
+            syncGen,
+            rec.callKey,
+          ]);
+        }
+        continue;
+      }
 
       nextSeq += 1;
       await tx.query(
@@ -400,8 +547,9 @@ export async function upsertPgCalls(
           channel_id = $1, channel_kind = $2, wire_api = $3, endpoint_host = $4,
           raw_model = $5, canonical_model = $6, parent_session_id = $7, project_key = $8,
           input_tokens = $9, output_tokens = $10, cache_read_tokens = $11, cache_write_tokens = $12,
-          cache_write_1h_tokens = $13, reasoning_tokens = $14, total_tokens = $15, sync_seq = $16
-        WHERE call_key = $17`,
+          cache_write_1h_tokens = $13, reasoning_tokens = $14, total_tokens = $15, sync_seq = $16,
+          sync_generation = COALESCE($17, sync_generation)
+        WHERE call_key = $18`,
         [
           nextChannelId,
           nextChannelKind,
@@ -419,6 +567,7 @@ export async function upsertPgCalls(
           nextReasoning,
           nextTotal,
           nextSeq,
+          syncGen ?? null,
           rec.callKey,
         ],
       );
@@ -484,6 +633,9 @@ export async function upsertPgCalls(
       changed++;
     }
 
+    if (reversedAny) {
+      await tx.query(`DELETE FROM ${tables.rollups} WHERE call_count <= 0 AND total_tokens <= 0`);
+    }
     if (changed > 0) {
       await tx.query(`UPDATE ${tables.meta} SET value = $1 WHERE key = 'next_sync_seq'`, [
         String(nextSeq),

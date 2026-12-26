@@ -11,6 +11,7 @@ import {
   PierError,
   type LocalQuotaService,
   type LocalQuotaScope,
+  type QuotaListOptions,
   type QuotaOwner,
   type QuotaReadOptions,
   type QuotaReadResult,
@@ -93,16 +94,23 @@ export class DeviceQuotaService implements LocalQuotaService {
   private async liveScopeOf(
     source: string,
     owner: QuotaOwner,
+    signal?: AbortSignal,
   ): Promise<LocalQuotaScope | undefined> {
-    const raw =
+    signal?.throwIfAborted();
+    const pending =
       owner.kind === 'runtime'
-        ? await this.binding(source, owner).quotaScope()
-        : await this.options.providers.scope(owner.providerId, source);
+        ? this.binding(source, owner).quotaScope()
+        : this.options.providers.scope(owner.providerId, source);
+    const raw = signal ? await abortable(pending, signal) : await pending;
     return raw && !this.options.store.isScopeDetached(raw) ? raw : undefined;
   }
-  private async target(source: string, owner: QuotaOwner): Promise<QuotaTarget> {
+  private async target(
+    source: string,
+    owner: QuotaOwner,
+    signal?: AbortSignal,
+  ): Promise<QuotaTarget> {
     this.binding(source, owner);
-    const live = await this.liveScopeOf(source, owner);
+    const live = await this.liveScopeOf(source, owner, signal);
     const persisted = this.options.store.read(quotaRecordKey(source, owner))?.target;
     const prior =
       persisted &&
@@ -136,12 +144,12 @@ export class DeviceQuotaService implements LocalQuotaService {
       this.options.store.isScopeDetached(scope) || this.isCanonicalPlaceholder(source, owner, scope)
     );
   }
-  private async cached(target: QuotaTarget): Promise<QuotaView> {
+  private async cached(target: QuotaTarget, signal?: AbortSignal): Promise<QuotaView> {
     const key = quotaRecordKey(target.sourceBindingId, target.owner);
     const previous = this.options.store.read(key);
     let valid = previous && sameTarget(previous.target, target) ? previous : undefined;
     const binding = this.binding(target.sourceBindingId, target.owner);
-    const live = await this.liveScopeOf(target.sourceBindingId, target.owner);
+    const live = await this.liveScopeOf(target.sourceBindingId, target.owner, signal);
     const verified =
       live &&
       live.quotaScopeId === target.quotaScopeId &&
@@ -155,6 +163,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         target,
         this.options.service.quotaBindings(),
         (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+        signal,
       );
       if (siblings.length > 0) {
         const resolved = resolveSharedCachedView(
@@ -216,8 +225,24 @@ export class DeviceQuotaService implements LocalQuotaService {
       };
     return view;
   }
-  async list(): Promise<QuotaView[]> {
-    const results: QuotaView[] = [];
+  async list(options?: QuotaListOptions): Promise<QuotaView[]> {
+    const budgetMs =
+      options?.timeoutMs !== undefined &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0
+        ? Math.floor(options.timeoutMs)
+        : undefined;
+    const listSignal =
+      options?.signal && budgetMs !== undefined
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(budgetMs)])
+        : options?.signal
+          ? options.signal
+          : budgetMs !== undefined
+            ? AbortSignal.timeout(budgetMs)
+            : undefined;
+    listSignal?.throwIfAborted();
+
+    const tasks: Array<{ sourceBindingId: string; owner: QuotaOwner }> = [];
     for (const binding of this.options.service.quotaBindings()) {
       const owners: QuotaOwner[] = [
         { kind: 'runtime', agent: binding.agent },
@@ -227,10 +252,30 @@ export class DeviceQuotaService implements LocalQuotaService {
           .map((p) => ({ kind: 'provider' as const, providerId: p.id })),
       ];
       for (const owner of owners) {
-        const view = await this.read(binding.sourceBindingId, owner, { mode: 'cached' });
-        results.push(view);
+        tasks.push({ sourceBindingId: binding.sourceBindingId, owner });
       }
     }
+    if (tasks.length === 0) return [];
+
+    // Bounded concurrent fan-out sharing one deadline signal so multi-binding lists finish
+    // within the caller's budget and cancel all in-flight reads together on timeout/abort.
+    const results = new Array<QuotaView>(tasks.length);
+    const concurrency = Math.min(4, tasks.length);
+    let nextIdx = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (true) {
+          listSignal?.throwIfAborted();
+          const idx = nextIdx++;
+          if (idx >= tasks.length) break;
+          const task = tasks[idx]!;
+          results[idx] = await this.read(task.sourceBindingId, task.owner, {
+            mode: 'cached',
+            ...(listSignal && { signal: listSignal }),
+          });
+        }
+      }),
+    );
     return results;
   }
   private fencedView(view: QuotaView, expected: LocalQuotaScope | undefined): QuotaView {
@@ -258,9 +303,10 @@ export class DeviceQuotaService implements LocalQuotaService {
     source: string,
     owner: QuotaOwner,
     view: QuotaView,
+    signal?: AbortSignal,
   ): Promise<QuotaView> {
-    const current = await this.target(source, owner);
-    if (!sameTarget(current, view.target)) return this.cached(current);
+    const current = await this.target(source, owner, signal);
+    if (!sameTarget(current, view.target)) return this.cached(current, signal);
     return this.options.store.writePassive(
       quotaRecordKey(source, owner),
       view,
@@ -271,9 +317,9 @@ export class DeviceQuotaService implements LocalQuotaService {
   }
   async read(source: string, owner: QuotaOwner, readOptions: QuotaReadOptions): Promise<QuotaView> {
     readOptions.signal?.throwIfAborted();
-    const target = await this.target(source, owner);
+    const target = await this.target(source, owner, readOptions.signal);
     if (readOptions.mode === 'cached') {
-      let view = await this.cached(target);
+      let view = await this.cached(target, readOptions.signal);
       const binding = this.binding(source, owner);
       const capabilities =
         owner.kind === 'runtime'
@@ -297,15 +343,18 @@ export class DeviceQuotaService implements LocalQuotaService {
                 signal,
               ),
             () =>
-              owner.kind === 'runtime'
-                ? binding.quotaScope()
-                : this.options.providers.scope(owner.providerId, source),
+              abortable(
+                owner.kind === 'runtime'
+                  ? binding.quotaScope()
+                  : this.options.providers.scope(owner.providerId, source),
+                signal,
+              ),
             this.now(),
             this.ttl,
             (target) => this.options.store.activeFailure(quotaFlightKey(target)),
-            () => this.target(source, owner).then((target) => this.cached(target)),
+            () => this.target(source, owner, signal).then((target) => this.cached(target, signal)),
           );
-          view = await this.commitPassive(source, owner, view);
+          view = await this.commitPassive(source, owner, view, signal);
         } catch (error) {
           const code =
             error instanceof PierError && error.code === 'quota_protocol_error'
@@ -331,6 +380,7 @@ export class DeviceQuotaService implements LocalQuotaService {
                 : { kind: 'failed', code },
             freshness: 'stale',
           };
+          readOptions.signal?.throwIfAborted();
           view = await this.commitPassive(source, owner, view);
           readOptions.signal?.throwIfAborted();
         }
@@ -369,8 +419,11 @@ export class DeviceQuotaService implements LocalQuotaService {
     }
     const flightKey = quotaFlightKey(target);
     const refreshBinding = this.binding(source, owner);
-    const isVerifiedRuntimePool = await isVerifiedRuntimeScope(refreshBinding, target, (s, o, sc) =>
-      this.isUnverifiedScope(s, o, sc),
+    const isVerifiedRuntimePool = await isVerifiedRuntimeScope(
+      refreshBinding,
+      target,
+      (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      readOptions.signal,
     );
     const existing = this.inFlight.get(flightKey);
     if (existing) {
@@ -391,6 +444,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         binding: refreshBinding,
         leaderView,
         store: this.options.store,
+        signal: readOptions.signal,
       });
       return this.fencedView(projected, readOptions.expectedScope);
     }
@@ -410,7 +464,11 @@ export class DeviceQuotaService implements LocalQuotaService {
     const binding = this.binding(target.sourceBindingId, target.owner);
     // Only a fresh logout probe can block the read. Some runtimes prove identity during refresh.
     const detachBefore = this.options.store.detachedProbeSeq(target.sourceBindingId, target.owner);
-    const preLive = await this.liveScopeOf(target.sourceBindingId, target.owner);
+    const preLive = await this.liveScopeOf(
+      target.sourceBindingId,
+      target.owner,
+      readOptions.signal,
+    );
     const detachAfter = this.options.store.detachedProbeSeq(target.sourceBindingId, target.owner);
     if (
       !preLive &&
@@ -431,10 +489,11 @@ export class DeviceQuotaService implements LocalQuotaService {
       binding,
       bindings: this.options.service.quotaBindings(),
       isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      signal: readOptions.signal,
     });
     if (!this.options.store.reserveAll(reserveKeys, this.now(), this.cooldown))
-      return this.cached(target);
-    const previous = await this.cached(target);
+      return this.cached(target, readOptions.signal);
+    const previous = await this.cached(target, readOptions.signal);
     const timeoutSignal = AbortSignal.timeout(this.timeout);
     const signal = readOptions.signal
       ? AbortSignal.any([readOptions.signal, timeoutSignal])
@@ -463,7 +522,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         };
       } else if (result.data.kind === 'available') {
         const { scope, ...snapshot } = result.data.snapshot;
-        const liveScope = await this.liveScopeOf(target.sourceBindingId, target.owner);
+        const liveScope = await this.liveScopeOf(target.sourceBindingId, target.owner, signal);
         const expectedIsPlaceholder =
           readOptions.expectedScope !== undefined &&
           this.isUnverifiedScope(target.sourceBindingId, target.owner, readOptions.expectedScope);
@@ -513,8 +572,40 @@ export class DeviceQuotaService implements LocalQuotaService {
         ...failureDiagnostics,
       });
     }
-    const postLive = await this.liveScopeOf(target.sourceBindingId, target.owner);
+    // Only apply the caller's external deadline signal to post-read probes while it is still live:
+    // if the caller already aborted during `readQuota`, let the local failure/cooldown commit
+    // finish cleanly under `timeoutSignal` before rethrowing `readOptions.signal.reason`.
+    const liveCallerSignal =
+      readOptions.signal && !readOptions.signal.aborted ? readOptions.signal : undefined;
+    const postLiveSignal =
+      liveCallerSignal && !timeoutSignal.aborted
+        ? AbortSignal.any([liveCallerSignal, timeoutSignal])
+        : liveCallerSignal
+          ? liveCallerSignal
+          : timeoutSignal.aborted
+            ? undefined
+            : timeoutSignal;
+    let postLiveAborted = false;
+    const postLive = await this.liveScopeOf(
+      target.sourceBindingId,
+      target.owner,
+      postLiveSignal,
+    ).catch(() => {
+      if (postLiveSignal?.aborted) {
+        postLiveAborted = true;
+      }
+      return undefined;
+    });
+    const detached =
+      this.options.store.isScopeDetached(effectiveTarget) ||
+      (!postLive && this.options.store.isBindingDetached(target.sourceBindingId, target.owner));
+    // Distinguish a deadline/caller-aborted postLive probe from a genuine logout/account switch:
+    // if `readQuota` already returned a confirmed failure (e.g. `rate-limited` with `retryAt`)
+    // and the target was not detached, persist the failure cooldown & view on the reserved scope
+    // before rethrowing the caller's abort so the rate limit is never lost.
+    const persistFailedOnPostLiveAbort = postLiveAborted && current.kind === 'failed' && !detached;
     if (
+      !persistFailedOnPostLiveAbort &&
       isRefreshCommitFenced({
         target,
         effectiveTarget,
@@ -528,9 +619,6 @@ export class DeviceQuotaService implements LocalQuotaService {
       })
     ) {
       readOptions.signal?.throwIfAborted();
-      const detached =
-        this.options.store.isScopeDetached(effectiveTarget) ||
-        (!postLive && this.options.store.isBindingDetached(target.sourceBindingId, target.owner));
       const retainedSnapshot =
         !detached && sameTarget(effectiveTarget, previous.target)
           ? previous.lastSnapshot
@@ -562,6 +650,12 @@ export class DeviceQuotaService implements LocalQuotaService {
       bindings: this.options.service.quotaBindings(),
       store: this.options.store,
       isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      skipSharedPoolSync: persistFailedOnPostLiveAbort,
+      ...(liveCallerSignal
+        ? { signal: liveCallerSignal }
+        : timeoutSignal.aborted
+          ? {}
+          : { signal: timeoutSignal }),
     });
     readOptions.signal?.throwIfAborted();
     return view;

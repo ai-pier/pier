@@ -77,6 +77,7 @@ export const deviceCapabilitiesSchema = z
     sendDeliveryIdentity: z.boolean().optional(),
     modelCatalogRefresh: z.boolean().optional(),
     pluginCall: z.boolean().optional(),
+    quotaRequestTimeout: z.boolean().optional(),
     deviceStream: z.boolean().optional(),
     autoUpdateRpc: z.boolean().optional(),
     sessionUpsert: z.boolean().optional(),

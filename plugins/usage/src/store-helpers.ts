@@ -318,6 +318,9 @@ export type DeviceSyncRowLike = {
   platform: string | null;
   last_cursor: NumericLike;
   node_epoch: string | null;
+  pending_epoch?: string | null;
+  pending_cursor?: NumericLike;
+  reconcile_generation?: NumericLike;
   last_sync_at: string | null;
   last_success_at: string | null;
   last_seen_at: string | null;
@@ -349,6 +352,9 @@ export function mapDeviceSyncRow(row: DeviceSyncRowLike): StoredDeviceSyncState 
     platform: row.platform,
     lastCursor: nonNegativeInt(parseIntNum(row.last_cursor)),
     nodeEpoch: row.node_epoch,
+    pendingEpoch: row.pending_epoch ?? null,
+    pendingCursor: nonNegativeInt(parseIntNum(row.pending_cursor)),
+    reconcileGeneration: nonNegativeInt(parseIntNum(row.reconcile_generation)),
     lastSyncAt: row.last_sync_at,
     lastSuccessAt: row.last_success_at,
     lastSeenAt: row.last_seen_at,

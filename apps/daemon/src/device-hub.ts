@@ -532,11 +532,18 @@ export class DeviceHub {
         ...(plugin.methods && { methods: [...plugin.methods] }),
         ...(plugin.streams && { streams: [...plugin.streams] }),
       }));
-      const { chunkedRpc, pluginCall, deviceStream, modelCatalogRefresh, sendDeliveryIdentity } =
-        hello.capabilities ?? {};
+      const {
+        chunkedRpc,
+        pluginCall,
+        quotaRequestTimeout,
+        deviceStream,
+        modelCatalogRefresh,
+        sendDeliveryIdentity,
+      } = hello.capabilities ?? {};
       link.capabilities = {
         ...(chunkedRpc !== undefined && { chunkedRpc }),
         ...(pluginCall !== undefined && { pluginCall }),
+        ...(quotaRequestTimeout !== undefined && { quotaRequestTimeout }),
         ...(deviceStream !== undefined && { deviceStream }),
         ...(modelCatalogRefresh !== undefined && { modelCatalogRefresh }),
         ...(sendDeliveryIdentity !== undefined && { sendDeliveryIdentity }),

@@ -41,6 +41,18 @@ export interface StoredDeviceSyncState {
   platform: string | null;
   lastCursor: number;
   nodeEpoch: string | null;
+  /** Target epoch currently undergoing a multi-page full reconciliation (null when idle). */
+  pendingEpoch?: string | null;
+  /** Cursor within the in-progress full epoch reconciliation. */
+  pendingCursor?: number;
+  /** Monotonic generation tag assigned to calls observed during the active epoch reconciliation. */
+  reconcileGeneration?: number;
+  /**
+   * Optional optimistic idle guard for non-reconcile incremental state writes:
+   * when set, the store atomically verifies `reconcile_generation === guardIdleGeneration && pending_epoch IS NULL`
+   * before updating so a slow incremental sync can never clobber a concurrent full reconcile.
+   */
+  guardIdleGeneration?: number;
   lastSyncAt: string | null;
   lastSuccessAt: string | null;
   lastSeenAt: string | null;
@@ -51,6 +63,36 @@ export interface StoredDeviceSyncState {
   lastError: string | null;
   lastErrorCode: string | null;
   status: UsageDeviceSyncStatus;
+}
+
+export interface UsageFileCommitInput {
+  filePath: string;
+  watermark: ScanWatermark;
+  calls: readonly UsageCallRecord[];
+  /** Authoritative full-file set (truncated file or full rescan): prunes old calls for `filePath` not in `calls`. */
+  replaceAllForFile?: boolean;
+  /** Optional source kind to purge before upserting (e.g. Codex switching from `token_count` to `token_usage_record`). */
+  purgeSourceKind?: string;
+}
+
+export interface UsageFileCommitResult {
+  callsUpserted: number;
+  callsDeleted: number;
+}
+
+export interface UsageUpsertCallsOptions {
+  syncGeneration?: number;
+  /** In epoch reconcile mode, overwrite existing call metrics/dims with authoritative node values instead of field-wise MAX. */
+  exactReplace?: boolean;
+  /** Device ID whose active `reconcile_generation` must match `syncGeneration` (or idle guard) to block stale concurrent writers. */
+  deviceIdForGenFence?: string;
+  /** For non-reconcile incremental upserts: require `reconcile_generation === expectedIdleGeneration && pending_epoch IS NULL`. */
+  expectedIdleGeneration?: number;
+}
+
+export interface UsageEpochReconcileCommitResult {
+  removed: number;
+  committed: boolean;
 }
 
 export interface QueryScopeOptions {
@@ -115,9 +157,24 @@ export interface UsageStoreLike {
   saveWatermark(wm: ScanWatermark): MaybePromise<void>;
   resetAllWatermarks(): MaybePromise<void>;
   deleteCallsBySourceFile(sourceFile: string, sourceKind?: string): MaybePromise<number>;
+  commitFileScan?(input: UsageFileCommitInput): MaybePromise<UsageFileCommitResult>;
+  allocateReconcileGeneration?(): MaybePromise<number>;
+  beginDeviceEpochReconcile?(
+    deviceId: string,
+    reconcileGeneration: number,
+    state: StoredDeviceSyncState,
+  ): MaybePromise<boolean>;
+  commitDeviceEpochReconcile?(
+    deviceId: string,
+    reconcileGeneration: number,
+    nextState: StoredDeviceSyncState,
+  ): MaybePromise<UsageEpochReconcileCommitResult>;
   pruneDeviceCallsExcept(deviceId: string, keepCallKeys: ReadonlySet<string>): MaybePromise<number>;
   deleteCallsByDevice(deviceId: string): MaybePromise<number>;
-  upsertCalls(records: readonly UsageCallRecord[]): MaybePromise<number>;
+  upsertCalls(
+    records: readonly UsageCallRecord[],
+    opts?: UsageUpsertCallsOptions,
+  ): MaybePromise<number>;
   pruneRetention(
     nowMs?: number,
     opts?: {

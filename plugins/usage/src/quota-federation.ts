@@ -15,11 +15,21 @@ import {
   type QuotaOverviewResponse,
   type QuotaRefreshParams,
 } from './quota-model.ts';
+import {
+  mergeRefreshFailureView,
+  parseIsoMs,
+  quotaSlotKey,
+  quotaSnapshotObservedMs,
+} from './quota-merge.ts';
 import type { QuotaMirrorStore } from './quota-store.ts';
 
 const TTL_MS = 60_000;
 export const LIST_TIMEOUT_MS = 8_000;
 export const REFRESH_TIMEOUT_MS = 18_000;
+
+function deviceSupportsQuotaTimeout(device: PierPluginDeviceInfo): boolean {
+  return device.capabilities?.quotaRequestTimeout === true;
+}
 function isInitialScope(view: QuotaView): boolean {
   return (
     view.current.kind === 'unavailable' &&
@@ -65,10 +75,18 @@ export class QuotaFederation {
   private readonly host: PierPluginServerHost;
   private readonly store: QuotaMirrorStore;
   private readonly now: () => number;
+  private lastRequestOrderMs = 0;
   constructor(host: PierPluginServerHost, store: QuotaMirrorStore, now: () => number = Date.now) {
     this.host = host;
     this.store = store;
     this.now = now;
+  }
+  /** Monotonic causal timestamp so same-millisecond list/read/refresh RPCs preserve strict order. */
+  private nextRequestOrderMs(): number {
+    const raw = this.now();
+    const next = Math.max(raw, this.lastRequestOrderMs + 1);
+    this.lastRequestOrderMs = next;
+    return next;
   }
   private async allowed(
     request: unknown,
@@ -98,12 +116,11 @@ export class QuotaFederation {
     for (const view of views) {
       if (view.target.deviceId !== device.id)
         throw new PierError('quota_protocol_error', 'Quota mirror identity mismatch', 502);
-      if (
-        (await this.allowed(request, device, 'read', view.target)) ||
-        (isInitialScope(view) &&
-          (await this.canReadSource(request, device.id, view.target.sourceBindingId)))
-      )
+      // Never bypass target-level read authorization via `isInitialScope` / source-level grants,
+      // which could leak another account's `quotaScopeId` and `accountGeneration` in `list()`.
+      if (await this.allowed(request, device, 'read', view.target)) {
         result.push(view);
+      }
     }
     return result;
   }
@@ -246,11 +263,26 @@ export class QuotaFederation {
         'ready',
       );
     try {
-      const result = await this.rpc(request, device, 'usage.quota.list', { version: 1 });
-      const fetchedAt = new Date(this.now()).toISOString();
+      const requestStartedAtMs = this.nextRequestOrderMs();
+      const result = await this.rpc(
+        request,
+        device,
+        'usage.quota.list',
+        deviceSupportsQuotaTimeout(device)
+          ? { version: 1, timeoutMs: LIST_TIMEOUT_MS }
+          : { version: 1 },
+        undefined,
+        LIST_TIMEOUT_MS,
+      );
+      const fetchedAt = new Date(requestStartedAtMs).toISOString();
       const views = result.views.map((view) => ({ ...view, fetchedAt }));
-      await this.store.replaceDevice(device.id, views);
-      return this.deviceView(device, views, 'ready');
+      await this.store.replaceDevice(device.id, views, { requestStartedAtMs });
+      const committed = await this.store.readDevice(device.id);
+      return this.deviceView(
+        device,
+        committed.length > 0 || views.length === 0 ? committed : views,
+        'ready',
+      );
     } catch (error) {
       const code = failureCode(error);
       this.host.log('warn', 'pier.quota.device_sync_failed', { deviceId: device.id, code });
@@ -270,6 +302,13 @@ export class QuotaFederation {
     return device;
   }
   async read(request: unknown, params: QuotaRefreshParams): Promise<QuotaView> {
+    return this.readInternal(request, params, false);
+  }
+  private async readInternal(
+    request: unknown,
+    params: QuotaRefreshParams,
+    allowEstablishBaseline: boolean,
+  ): Promise<QuotaView> {
     const device = await this.device(request, params.deviceId);
     const cached = await this.store.readDevice(device.id);
     let view = cached.find(
@@ -277,14 +316,15 @@ export class QuotaFederation {
         item.target.sourceBindingId === params.sourceBindingId &&
         quotaOwnerKey(item.target.owner) === quotaOwnerKey(params.owner),
     );
-    if (
-      view &&
-      !(await this.allowed(request, device, 'read', view.target)) &&
-      !(
-        isInitialScope(view) &&
-        (await this.canReadSource(request, device.id, view.target.sourceBindingId))
-      )
-    )
+    const canReadView = async (candidate: QuotaView): Promise<boolean> => {
+      if (await this.allowed(request, device, 'read', candidate.target)) return true;
+      return (
+        allowEstablishBaseline &&
+        isInitialScope(candidate) &&
+        (await this.canEstablishScope(request, device, candidate.target.sourceBindingId))
+      );
+    };
+    if (view && !(await canReadView(view)))
       throw new PierError('quota_hidden', 'Account quota is hidden', 403);
     let onlineReadSucceeded = false;
     if (!device.online) {
@@ -292,11 +332,25 @@ export class QuotaFederation {
       view = staleQuotaView(view, 'offline');
     } else if (deviceHasQuotaMethod(device, 'usage.quota.read')) {
       try {
-        const { deviceId: _, ...rpcParams } = params;
-        const { views } = await this.rpc(request, device, 'usage.quota.read', rpcParams, params);
+        const readOrderMs = this.nextRequestOrderMs();
+        const {
+          deviceId: _,
+          timeoutMs: _ignoredTimeoutMs,
+          ...rpcParams
+        } = params as QuotaRefreshParams & { timeoutMs?: unknown };
+        const { views } = await this.rpc(
+          request,
+          device,
+          'usage.quota.read',
+          deviceSupportsQuotaTimeout(device)
+            ? { ...rpcParams, timeoutMs: LIST_TIMEOUT_MS }
+            : rpcParams,
+          params,
+          LIST_TIMEOUT_MS,
+        );
         if (views.length !== 1)
           throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
-        view = { ...views[0]!, fetchedAt: new Date(this.now()).toISOString() };
+        view = { ...views[0]!, fetchedAt: new Date(readOrderMs).toISOString() };
         await this.store.write(view);
         onlineReadSucceeded = true;
       } catch (error) {
@@ -311,13 +365,7 @@ export class QuotaFederation {
       }
     }
     if (!view) throw new PierError('quota_unsupported', 'Node quota is unsupported', 409);
-    if (
-      !(await this.allowed(request, device, 'read', view.target)) &&
-      !(
-        isInitialScope(view) &&
-        (await this.canReadSource(request, device.id, view.target.sourceBindingId))
-      )
-    )
+    if (!(await canReadView(view)))
       throw new PierError('quota_hidden', 'Account quota is hidden', 403);
     if (onlineReadSucceeded) {
       await this.syncSharedMirrorSiblings(request, device, view, 'read');
@@ -372,12 +420,16 @@ export class QuotaFederation {
     );
   }
   async refresh(request: unknown, params: QuotaRefreshParams): Promise<QuotaView> {
-    const baseline = await this.read(request, params);
+    const baseline = await this.readInternal(request, params, true);
     if (!(await this.canRefresh(request, baseline.target)))
       throw new PierError('forbidden', 'Quota refresh requires independent permission', 403);
     const device = await this.device(request, params.deviceId);
     try {
-      const { deviceId: _, ...rpcParams } = params;
+      const {
+        deviceId: _,
+        timeoutMs: _ignoredTimeoutMs,
+        ...rpcParams
+      } = params as QuotaRefreshParams & { timeoutMs?: unknown };
       const fence = isInitialScope(baseline)
         ? { establishScope: true as const }
         : {
@@ -386,12 +438,14 @@ export class QuotaFederation {
               accountGeneration: baseline.target.accountGeneration,
             },
           };
+      const refreshOrderMs = this.nextRequestOrderMs();
       const { views } = await this.rpc(
         request,
         device,
         'usage.quota.refresh',
         {
           ...rpcParams,
+          ...(deviceSupportsQuotaTimeout(device) && { timeoutMs: REFRESH_TIMEOUT_MS }),
           ...fence,
         },
         params,
@@ -399,7 +453,7 @@ export class QuotaFederation {
       );
       if (views.length !== 1)
         throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
-      const view = { ...views[0]!, fetchedAt: new Date(this.now()).toISOString() };
+      const view = { ...views[0]!, fetchedAt: new Date(refreshOrderMs).toISOString() };
       if (!(await this.allowed(request, device, 'read', view.target)))
         throw new PierError('quota_hidden', 'Account quota is hidden', 403);
       if (!(await this.allowed(request, device, 'write', view.target)))
@@ -419,9 +473,42 @@ export class QuotaFederation {
         sourceBindingId: params.sourceBindingId,
         code,
       });
-      const view = staleQuotaView(baseline, 'online', code);
-      await this.store.write(view);
-      return view;
+      const baselineObservedAtMs = quotaSnapshotObservedMs(baseline);
+      const baselineFetchedAtMs = parseIsoMs(baseline.fetchedAt);
+      let candidateView: QuotaView;
+      if (this.store.writeRefreshFailure) {
+        candidateView = await this.store.writeRefreshFailure(
+          baseline,
+          code,
+          baselineObservedAtMs,
+          baselineFetchedAtMs,
+        );
+      } else {
+        const existing = (await this.store.readDevice(device.id)).find(
+          (item) => quotaSlotKey(item.target) === quotaSlotKey(baseline.target),
+        );
+        const merged = mergeRefreshFailureView(
+          existing,
+          baseline,
+          code,
+          baselineObservedAtMs,
+          baselineFetchedAtMs,
+        );
+        if (merged.changed) {
+          await this.store.write(merged.view);
+        }
+        candidateView = merged.view;
+      }
+      // B1: When the mirror has switched to a different target/account, strictly require
+      // target-level read authorization for the switched target — never bypass via source-level
+      // `isInitialScope` / `canReadSource`, which could leak account B's scopeId & generation.
+      if (quotaTargetKey(candidateView.target) !== quotaTargetKey(baseline.target)) {
+        const canReadSwitched = await this.allowed(request, device, 'read', candidateView.target);
+        if (!canReadSwitched) {
+          return staleQuotaView(baseline, 'online', code);
+        }
+      }
+      return candidateView;
     }
   }
   private async syncSharedMirrorSiblings(

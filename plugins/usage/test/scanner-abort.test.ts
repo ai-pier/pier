@@ -97,6 +97,13 @@ test('truncated rescan completes deleteCallsBySourceFile -> upsertCalls -> saveW
       return inner.saveWatermark(wm);
     },
     resetAllWatermarks: () => inner.resetAllWatermarks(),
+    commitFileScan: (commitInput) => {
+      if (commitInput.replaceAllForFile) deleteCalls += 1;
+      const res = inner.commitFileScan(commitInput);
+      saveWatermarkCalls += 1;
+      if (commitInput.filePath === file1) aborted = true;
+      return res;
+    },
     deleteCallsBySourceFile: (sourceFile, sourceKind) => {
       deleteCalls += 1;
       const deleted = inner.deleteCallsBySourceFile(sourceFile, sourceKind);
@@ -105,7 +112,7 @@ test('truncated rescan completes deleteCallsBySourceFile -> upsertCalls -> saveW
     },
     pruneDeviceCallsExcept: (d, k) => inner.pruneDeviceCallsExcept(d, k),
     deleteCallsByDevice: (d) => inner.deleteCallsByDevice(d),
-    upsertCalls: (r) => inner.upsertCalls(r),
+    upsertCalls: (r, o) => inner.upsertCalls(r, o),
     pruneRetention: (n, o) => inner.pruneRetention(n, o),
     querySummary: (q, o) => inner.querySummary(q, o),
     queryTimeseries: (q, o) => inner.queryTimeseries(q, o),

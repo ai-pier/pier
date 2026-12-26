@@ -34,6 +34,7 @@ export interface CodexParseContext {
   sourcePrefix?: string;
   deviceId: string;
   watermark?: ScanWatermark;
+  forceFromStart?: boolean;
   providersById: ReadonlyMap<string, ProviderProfile>;
   sessionProviderById: ReadonlyMap<string, string>;
   projectResolver: ProjectKeyResolver;
@@ -84,14 +85,16 @@ function extractCodexMetrics(usage: Record<string, unknown>): {
 
 export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise<ParsedFileResult> {
   const fallbackId = inferCodexNativeId(ctx.filePath);
-  const prevState = parseState(ctx.watermark?.parserStateJson);
-  const previouslyHadTur = prevState.hasTokenUsageRecord === true;
+  const prevState = ctx.forceFromStart ? {} : parseState(ctx.watermark?.parserStateJson);
+  const previouslyHadTur = !ctx.forceFromStart && prevState.hasTokenUsageRecord === true;
   let state: CodexParserState = { ...prevState };
   const turCalls: UsageCallRecord[] = [];
   const tcCalls: UsageCallRecord[] = [];
+  let jsonParseErrors = 0;
 
   const streamRes = await streamLinesIncremental(ctx.filePath, ctx.watermark?.inode, {
     startOffset: ctx.watermark?.byteOffset ?? 0,
+    forceFromStart: ctx.forceFromStart,
     markers: CODEX_MARKERS,
     onTruncated() {
       state = {};
@@ -101,9 +104,13 @@ export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        jsonParseErrors++;
         return;
       }
-      if (!obj || typeof obj !== 'object') return;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        jsonParseErrors++;
+        return;
+      }
       const type = obj.type;
       const payload =
         obj.payload && typeof obj.payload === 'object'
@@ -287,6 +294,7 @@ export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise
   const upgradedToTur = !previouslyHadTur && state.hasTokenUsageRecord === true;
   const calls = state.hasTokenUsageRecord ? turCalls : tcCalls;
 
+  const parseErrors = streamRes.malformedLines + jsonParseErrors;
   return {
     calls,
     nextWatermark: {
@@ -298,5 +306,9 @@ export async function parseCodexFileIncremental(ctx: CodexParseContext): Promise
     },
     truncated: streamRes.truncated,
     ...(upgradedToTur && { purgeSourceKind: 'codex_token_count' }),
+    ...(parseErrors > 0 && { parseErrors }),
+    ...(streamRes.skippedOversizedLines > 0 && {
+      skippedOversizedLines: streamRes.skippedOversizedLines,
+    }),
   };
 }
