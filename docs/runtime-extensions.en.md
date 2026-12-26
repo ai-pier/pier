@@ -1,40 +1,42 @@
 # Runtime Extensions (Protocol v1)
 
-**English** · [简体中文](./runtime-extensions.md) · [Home](../README.md) · [Architecture](./architecture.md)
+**English** · [简体中文](./runtime-extensions.md) · [Zero-Intrusion](./zero-intrusion.en.md) · [Provider & CLI Extensions](./extensions.en.md) · [Plugins](./plugins.en.md) · [Architecture](./architecture.md)
 
-Pier discovers and drives native agents through explicit local ESM modules implementing **`RuntimeExtension` v1** (`@ai-pier/core/runtime`). A hub routing remote sessions does not even need local runtime extensions installed — each paired node loads only the runtimes present on that machine.
+**Each machine loads only the native runtimes installed on it — a routing Hub needs zero local adapters.** Every adapter implements `RuntimeExtension` v1 without mutating native config directories.
 
-| Repository                                                                    | Responsibility                                                                                                                                     |
-| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | Core contracts, daemon, multi-device hub/node routing, SQLite journal, CLI, SDK, MCP server, React/Vue UI, and showcase                            |
-| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | Public runtime adapters (Codex CLI, Claude Code, Agy CLI, Agy App + Sidecar bridge, and generic ACP for Gemini CLI / OpenCode / custom ACP agents) |
-| Custom / Private Extensions                                                   | Organization- or user-specific runtime adapters loaded locally without modifying the core daemon                                                   |
+| Integration Path                      | Best For                                                    | One-Line Command / Entry                                                |
+| ------------------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **5 Official Runtimes (Recommended)** | Codex / Claude Code / Agy CLI / Agy App / Gemini & OpenCode | `pier runtime add codex claude agy agy-app gemini opencode`             |
+| **Generic ACP Agent**                 | Any custom agent speaking stdio ACP                         | `pier runtime add acp --options '{"id":"...","command":"..."}'`         |
+| **Private / Custom ESM**              | Organization or custom adapters with zero core fork         | Implement `RuntimeExtension` v1 + `pier runtime add /abs/path/index.js` |
 
-## Installing Extensions
+---
 
-### Option 1: One-Command CLI Install (Recommended — Zero JSON Editing)
+## 1. One-Command Install & Official Runtime Matrix
 
 ```sh
-# Install & register official runtimes into your state directory (no sudo needed)
+# Isolated install inside stateDir (no sudo; auto-falls back to npmjs on mirror 404, or pass --registry)
 pier runtime add codex claude agy agy-app gemini opencode
-
-# Also accepts custom ACP agents, full npm package names, local .tgz tarballs, or absolute ESM paths
 pier runtime add acp --options '{"id":"team-agent","label":"Team Agent","command":"/opt/team/bin/agent","args":["--acp"]}'
 pier runtime add @ai-pier/runtime-codex --options '{"profile":"/home/me/.codex"}'
-pier runtime add /abs/path/to/my-runtime/index.js
 
-# List, upgrade, or remove registered runtimes
+# Inspect, upgrade, or remove (reload with `pier connect --restart && pier doctor`)
 pier runtime list
 pier runtime add codex --upgrade
 pier runtime remove codex
 ```
 
-Official `@ai-pier/runtime-*` packages automatically fall back to `https://registry.npmjs.org/` if a corporate mirror returns 404 (or pass `--registry <url>` explicitly).
+| Official Package           | Core Capabilities                                                                                           |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `@ai-pier/runtime-codex`   | Standard `read-only` / `ask` / `auto` / `full-access` modes, zero-turn `thread/fork`, live `turn/steer`     |
+| `@ai-pier/runtime-claude`  | `plan` / `ask` / `auto` / `full-access` modes, prompt-bearing `--resume --fork-session`, isolated proxy env |
+| `@ai-pier/runtime-agy`     | Native ACP `session/fork`, streaming deltas, image input, dynamic MCP & live approval-tier switching        |
+| `@ai-pier/runtime-agy-app` | Zero-config read-only discovery; bundled Sidecar `agentapi` bridge for replies, creation, images & MCP      |
+| `@ai-pier/runtime-acp`     | Generic stdio ACP adapter with `gemini` / `opencode` shorthands and multi-instance custom ACP agents        |
 
-### Option 2: Offline Installer / Manual `runtimes.json`
-
-- **One-Command Installer**: Place the desired zero-option `ai-pier-runtime-*.tgz` tarballs (`codex`, `claude`, `agy`, `agy-app`) next to `install.sh` ([Setup Guide](../packages/setup/README.md)). Do **not** drop `ai-pier-runtime-acp-*.tgz` beside `install.sh` for bare auto-registration because `@ai-pier/runtime-acp` requires explicit `options` (for example `{"preset":"gemini"}`); in offline environments register the tarball after setup via `pier runtime add /abs/path/ai-pier-runtime-acp-<ver>.tgz --options '{"preset":"gemini"}'` or in `runtimes.json` (once installed, or online, you can use the `gemini` / `opencode` shorthands directly).
-- **Source / Custom Config**: Register absolute entry paths in `runtimes.json` inside your state directory (`~/.local/state/ai-pier/runtimes.json`, or override via `PIER_RUNTIME_CONFIG`):
+- **Unified Timeline Semantics**: All official adapters render text + images in one bubble and separate `phase: 'commentary'` (folded steps) from `phase: 'final_answer'` (multiple wakeups under one `turnId` split cleanly into top-level replies).
+- **Zero-Assumption Partial-CLI & 3-Tier Alerts**: Missing optional CLIs emit `cli_not_installed` (`severity: 'warning'`), keep startup unblocked and `pier doctor` at exit `0`; only genuine crashes or module failures emit `severity: 'error'` (exit `1`); offline paired nodes do not pollute the global sidebar.
+- **Offline Installer & Manual `runtimes.json`**: Drop zero-option `.tgz` tarballs (`codex`, `claude`, `agy`, `agy-app`) beside `install.sh` (do **not** drop `ai-pier-runtime-acp-*.tgz` for bare auto-registration because it requires explicit `options` like `{"preset":"gemini"}`). Manual manifest lives at `~/.local/state/ai-pier/runtimes.json` (override via `PIER_RUNTIME_CONFIG`):
 
 ```json
 [
@@ -42,45 +44,18 @@ Official `@ai-pier/runtime-*` packages automatically fall back to `https://regis
     "module": "/path/to/ai-pier-extensions/dist/codex/index.js",
     "options": { "profile": "/home/me/.codex" }
   },
-  {
-    "module": "/path/to/ai-pier-extensions/dist/claude/index.js"
-  },
-  {
-    "module": "/path/to/ai-pier-extensions/dist/acp/index.js",
-    "options": { "preset": "gemini" }
-  }
+  { "module": "/path/to/ai-pier-extensions/dist/claude/index.js" },
+  { "module": "/path/to/ai-pier-extensions/dist/acp/index.js", "options": { "preset": "gemini" } }
 ]
 ```
 
-Restart the daemon and run `pier doctor` to verify loaded runtimes, session counts, and capabilities.
+> **Agy approvals**: Inspect and approve/decline (or switch permission tier) on the native Agy CLI approval card; Agy App manages global policies in **Settings → Permissions / Auto-execution**.
 
-## Official runtime capabilities
+---
 
-All five official runtime packages (`@ai-pier/runtime-codex`, `@ai-pier/runtime-claude`, `@ai-pier/runtime-agy`, `@ai-pier/runtime-agy-app`, and `@ai-pier/runtime-acp`) are aligned on core controls and unified timeline semantics:
+## 2. Authoring a Custom `RuntimeExtension` v1 (Contract Reference)
 
-| Runtime Package            | Capabilities                                                                                                                                    |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ai-pier/runtime-codex`   | Adds standard **`read-only`** permission mode (aligning with server-enforced `maxPermissionMode` read-only locks), plus zero-turn `thread/fork` |
-| `@ai-pier/runtime-claude`  | Supports `plan` / `ask` / `auto` / `full-access` permission modes, prompt-bearing `--resume --fork-session`, and isolated proxy gateway env     |
-| `@ai-pier/runtime-agy`     | Adds native ACP **`session/fork`** (enabling native Fork and read-only fork), streaming deltas, image attachments, and dynamic MCP              |
-| `@ai-pier/runtime-agy-app` | Zero-config read-only discovery; enable bundled Sidecar `agentapi` bridge for replies, session creation, image handoff, and MCP                 |
-| `@ai-pier/runtime-acp`     | Generic stdio ACP adapter with `gemini` / `opencode` shorthands (`pier runtime add gemini opencode`) and multi-instance custom ACP agents       |
-
-- **Unified Runtime Timeline Semantics**: All official adapters normalize messages to the same `@ai-pier/core` contract — rendering **text + images together inside the same bubble** and distinguishing `phase: 'commentary'` (folded into collapsible work steps) from `phase: 'final_answer'` (surfaced as top-level formal replies; multiple `final_answer` wakeups under the same `turnId` are split into independent top-level exchanges rather than folded under "Worked").
-- **Zero-Assumption Partial-CLI & 3-Tier Source Alert Hierarchy**:
-  - Registering multiple runtimes when only a subset of CLIs are installed never blocks startup: missing optional CLIs emit the canonical `cli_not_installed` code (`severity: 'warning'`), keep the main sidebar noise-free, leave `pier doctor` exiting `0`, and surface a calm installation hint inside **Plugins → Runtimes**.
-  - Genuine failures (crashed installed CLI, scan timeout, broken extension module) remain `severity: 'error'`, render a compact collapsible sidebar notice, and exit `pier doctor` with `1`.
-  - Paired devices that are currently **offline** suppress their stale cached `device.issues` from the global sidebar catalog while retaining durable history on the Devices inventory.
-
-### Agy approvals and failures
-
-When Agy CLI requests approval, inspect the action on the native approval card in the conversation. Choose a one-time approval, decline, or use the persistent option only when offered. If the session offers live permission modes, you can change the tier while the turn is waiting for approval, even when the composer is read-only. Check the card for any outstanding decision.
-
-Agy App manages permissions globally. Change **Settings → Permissions / Auto-execution** in the native app for subsequent requests. If a turn fails, check its final status and the native error notice in the conversation. A reported failure can appear even when the assistant returned no final text.
-
-## Authoring a Custom `RuntimeExtension`
-
-Export a default object satisfying `RuntimeExtension` from `@ai-pier/core/runtime`:
+Default-export an object satisfying [`RuntimeExtension`](../packages/core/src/runtime.ts) from `@ai-pier/core/runtime`:
 
 ```ts
 import type { RuntimeExtension } from '@ai-pier/core/runtime';
@@ -97,20 +72,16 @@ export default {
 } satisfies RuntimeExtension;
 ```
 
-### Contract Rules
+- `id` matches `adapter.agent` (starts with lowercase letter, `[a-z0-9-]`, `<= 24` chars); `source` uniquely identifies a persistent profile on disk.
+- Required methods: `list`, `lookup`, `read`, `send`. Optional capabilities: `create`, `createModels`, `replyModels`, `permissionModes`, `interrupt`, `readHistory`, `readToolBody`, `readImage`, `readHtml`, `inspectApprovals`, `decideApproval`, `observe`, `close`, `supportsImageInput`, `supportsPierMcp`.
+- Call `sessionMcp(source)` for dynamic MCP injection without coupling to daemon internals.
 
-- `id` matches `adapter.agent`: lowercase ASCII letters, digits, or hyphens, starting with a letter (`<= 24` chars).
-- `source` uniquely identifies a persistent profile/instance on disk; Pier hashes `source` into the stable session ID namespace.
-- Required adapter methods: `list`, `lookup`, `read`, `send`.
-- Optional capabilities declared dynamically per runtime: `create`, `createModels`, `replyModels`, `permissionModes`, `interrupt`, `readHistory`, `readToolBody`, `readImage`, `readHtml`, `inspectApprovals`, `decideApproval`, `observe`, `close`, `supportsImageInput`, and `supportsPierMcp`.
-- When supporting dynamic MCP injection for collaborative sessions, call `sessionMcp(source)` to obtain the daemon's stdio MCP server config and per-session access persistence without coupling to daemon internals.
+---
 
-## Publishing Official Runtime Extension Packages
+## 3. Publishing Official Runtime Extensions (OIDC)
 
-[`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) publishes to npmjs via `.github/workflows/release.yml` using **GitHub Actions OIDC Trusted Publishing** (`--provenance`). Any collaborator with repository `write` permission can self-service publish after merging to `main` — no `npm login`, personal npm token, or 2FA required:
+[`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) publishes via `.github/workflows/release.yml` using GitHub Actions OIDC Trusted Publishing (`--provenance`):
 
-- **Per-package or unified tags**: Push `codex-v<semver>`, `claude-v<semver>`, `agy-v<semver>`, `agy-app-v<semver>`, or `acp-v<semver>` to release individual adapters at independent versions, or push `v<semver>` to publish all 5 packages together (stable versions → `latest`, prereleases such as `-rc.1`/`-beta.1` → `next`, already-published versions skipped idempotently).
-- **Manual dispatch & dry run**: Run `gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app|acp> -f version=<semver> -f dry_run=false` (set `dry_run=true` to test verification and `npm publish --dry-run` first).
-- **Ordering & concurrency limits**: When `@ai-pier/core` contracts change, **merge and publish `ai-pier/pier` first** before releasing `ai-pier/runtime-extensions`. When releasing multiple adapters independently, push or trigger **one at a time or at most 2 per batch** to stay within GitHub's 3-tag push limit and the workflow's `concurrency` queue.
-
-See [Development, Testing & Automated Releases](./development.en.md#automated-oidc-releases-and-collaborator-publishing) for full commands, concurrency details, and new-package bootstrap steps.
+- **Tags**: Push `codex-v<semver>`, `claude-v<semver>`, `agy-v<semver>`, `agy-app-v<semver>`, `acp-v<semver>`, or unified `v<semver>` (stable → `latest`, prerelease → `next`, idempotent skip).
+- **Manual dispatch**: `gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app|acp> -f version=<semver> -f dry_run=false`.
+- **Ordering**: Publish `ai-pier/pier` first when `@ai-pier/core` contracts change; trigger at most 2 tags per batch. See [Development & Automated Releases](./development.en.md#automated-oidc-releases-and-collaborator-publishing).
