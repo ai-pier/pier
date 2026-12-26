@@ -24,6 +24,17 @@ export interface SessionSearchQueryResult {
 
 export type SessionSearchCheckpointMode = 'passive' | 'truncate';
 
+export interface SessionSearchUpsertOptions {
+  /**
+   * When upserting a windowed tail snapshot (`detail.history?.before` is set),
+   * retain up to this many earliest existing `role = 'user'` messages already stored
+   * for the session so sliding windows never evict opening prompts.
+   */
+  preserveHeadUserCount?: number;
+  /** Hard per-session row cap when combining preserved head rows with incoming tail rows. */
+  maxMessagesPerSession?: number;
+}
+
 export interface SessionSearchStorage {
   init?(): Promise<void>;
   getIndexedUpdatedAt(sessionId: string): Promise<string | undefined>;
@@ -33,6 +44,7 @@ export interface SessionSearchStorage {
     sessionId: string,
     sessionUpdatedAt: string,
     messages: readonly SearchableMessageRow[],
+    options?: SessionSearchUpsertOptions,
   ): Promise<boolean>;
   deleteSession(sessionId: string): Promise<void>;
   search(options: SessionSearchQueryOptions): Promise<SessionSearchQueryResult>;

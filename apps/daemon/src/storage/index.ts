@@ -65,6 +65,7 @@ export {
   type SessionSearchQueryOptions,
   type SessionSearchQueryResult,
   type SessionSearchStorage,
+  type SessionSearchUpsertOptions,
 } from './session-search-types.ts';
 export { SqliteSessionSearchIndex } from './session-search-index.ts';
 export { PostgresSessionSearchStorage } from './session-search-postgres.ts';

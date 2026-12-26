@@ -123,15 +123,15 @@ function adapterMcpAccess(adapter: Adapter, nativeId: string): PierMcpAccess | u
   );
 }
 
-const MAX_LOCAL_RECENT_TURNS = 200;
+const MAX_LOCAL_BOUNDED_TURNS = 200;
 
 function checkHistoryTurns(turns: number) {
   if (!Number.isSafeInteger(turns) || turns < 1 || turns > historyLimits.maxTurns)
     throw new PierError('invalid_request', '历史页的轮次数量无效。', 400);
 }
 
-function checkReadRecentTurns(turns: number) {
-  if (!Number.isSafeInteger(turns) || turns < 1 || turns > MAX_LOCAL_RECENT_TURNS)
+function checkLocalBoundedTurns(turns: number) {
+  if (!Number.isSafeInteger(turns) || turns < 1 || turns > MAX_LOCAL_BOUNDED_TURNS)
     throw new PierError('invalid_request', '历史页的轮次数量无效。', 400);
 }
 
@@ -642,7 +642,23 @@ export class PierService {
   }
 
   async read(id: string, options?: DetailReadOptions): Promise<Detail> {
-    if (options?.recentTurns !== undefined) checkReadRecentTurns(options.recentTurns);
+    if (options?.recentTurns !== undefined) checkHistoryTurns(options.recentTurns);
+    return this.readLocalDetail(id, options);
+  }
+
+  /**
+   * Trusted in-process local bounded read (up to 200 turns) for daemon maintenance tasks
+   * such as full-text search backfill. Never exposed on HTTP, MCP, device-wire, or plugin APIs.
+   */
+  async readBoundedLocal(
+    id: string,
+    options: { recentTurns: number; toolBodies?: 'on-demand' },
+  ): Promise<Detail> {
+    checkLocalBoundedTurns(options.recentTurns);
+    return this.readLocalDetail(id, options);
+  }
+
+  private async readLocalDetail(id: string, options?: DetailReadOptions): Promise<Detail> {
     const { adapter, nativeId } = await this.authorize(id);
     const detail = await mcpScope.run({ nativeId, sessionId: id }, () =>
       options ? adapter.read(nativeId, options) : adapter.read(nativeId),

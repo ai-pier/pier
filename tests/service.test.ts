@@ -295,6 +295,49 @@ test('a failed source is visible; its data cannot be mistaken for another source
   );
 });
 
+test('PierService.read strictly enforces historyLimits.maxTurns (20) while readBoundedLocal allows up to 200', async () => {
+  const seen: Array<{ recentTurns?: number; toolBodies?: string }> = [];
+  const adapter: Adapter = {
+    agent: 'claude',
+    list: async () => [
+      { nativeId: 's1', cwd: '/tmp', title: 'S1', updatedAt: '2026-12-26T00:00:00Z' },
+    ],
+    lookup: async () => ({
+      nativeId: 's1',
+      cwd: '/tmp',
+      title: 'S1',
+      updatedAt: '2026-12-26T00:00:00Z',
+    }),
+    read: async (_id, options) => {
+      seen.push({ recentTurns: options?.recentTurns, toolBodies: options?.toolBodies });
+      return {
+        session: { nativeId: 's1', cwd: '/tmp', title: 'S1', updatedAt: '2026-12-26T00:00:00Z' },
+        access: { mode: 'reply' },
+        messages: [],
+      };
+    },
+    send: async (id) => ({ nativeId: id }),
+  };
+  const service = new PierService([{ source: 'local-bounds', adapter }], () => true);
+  const { sessions } = await service.list();
+  const id = sessions[0]!.id;
+
+  await assert.rejects(() => service.read(id, { recentTurns: 21 }), { code: 'invalid_request' });
+  await assert.rejects(() => service.read(id, { recentTurns: 200 }), { code: 'invalid_request' });
+  await assert.rejects(() => service.readBoundedLocal(id, { recentTurns: 0 }), {
+    code: 'invalid_request',
+  });
+  await assert.rejects(() => service.readBoundedLocal(id, { recentTurns: 201 }), {
+    code: 'invalid_request',
+  });
+  await service.read(id, { recentTurns: 20, toolBodies: 'on-demand' });
+  await service.readBoundedLocal(id, { recentTurns: 200, toolBodies: 'on-demand' });
+  assert.deepEqual(seen, [
+    { recentTurns: 20, toolBodies: 'on-demand' },
+    { recentTurns: 200, toolBodies: 'on-demand' },
+  ]);
+});
+
 test('two independent services serialize concurrent sends per original and persist uncertain outcomes', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pier-journal-'));
   const one = new SendJournal(dir),

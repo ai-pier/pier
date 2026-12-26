@@ -52,65 +52,99 @@ export function safeClipUtf16(text: string, maxChars: number): string {
   return text.slice(0, end);
 }
 
+export interface ExistingSearchRowRef {
+  messageId: string;
+  role: 'user' | 'assistant';
+  createdAt: string;
+  order?: number;
+}
+
+interface OpenFence {
+  char: '`' | '~';
+  len: number;
+}
+
+function parseOpeningFence(line: string): OpenFence | null {
+  let i = 0;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  const ch = line[i];
+  if (ch !== '`' && ch !== '~') return null;
+  let len = 0;
+  while (i + len < line.length && line[i + len] === ch) len += 1;
+  if (len < 3) return null;
+  // CommonMark: backtick fence info strings may not contain backticks (rejects inline ```foo```).
+  if (ch === '`' && line.slice(i + len).includes('`')) return null;
+  return { char: ch, len };
+}
+
+function isClosingFence(line: string, open: OpenFence): boolean {
+  let i = 0;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  let len = 0;
+  while (i + len < line.length && line[i + len] === open.char) len += 1;
+  if (len < open.len) return false;
+  for (let j = i + len; j < line.length; j += 1) {
+    if (line[j] !== ' ' && line[j] !== '\t') return false;
+  }
+  return true;
+}
+
+/**
+ * Strip CommonMark fenced code blocks (` ``` ` / ` ~~~ `) whose inner body exceeds `maxChars`.
+ * Strict O(n) single-pass line scanner with zero regex backtracking:
+ * - Only standalone indented fence lines open/close blocks (inline backticks never swallow prose).
+ * - Preserves short code/error/command snippets (`<= maxChars`) for symbol and error search.
+ */
 function stripLongFencedCodeBlocks(
   text: string,
   maxChars = SESSION_SEARCH_MAX_CODE_BLOCK_CHARS,
 ): string {
-  if (!text.includes('```')) return text;
-  let out = '';
-  let cursor = 0;
-  while (cursor < text.length) {
-    const openIdx = text.indexOf('```', cursor);
-    if (openIdx < 0) {
-      out += text.slice(cursor);
-      break;
-    }
-    let fenceLen = 3;
-    while (openIdx + fenceLen < text.length && text.charCodeAt(openIdx + fenceLen) === 96) {
-      fenceLen += 1;
-    }
-    const lineEnd = text.indexOf('\n', openIdx + fenceLen);
-    if (lineEnd < 0) {
-      out += text.slice(cursor);
-      break;
-    }
-    if (text.slice(openIdx + fenceLen, lineEnd).includes('`')) {
-      out += text.slice(cursor, openIdx + fenceLen);
-      cursor = openIdx + fenceLen;
+  if (!text.includes('```') && !text.includes('~~~')) return text;
+  const lines = text.split('\n');
+  const out: string[] = [];
+  let open: OpenFence | null = null;
+  let blockLines: string[] = [];
+  let bodyChars = 0;
+
+  for (const line of lines) {
+    if (open === null) {
+      const candidate = parseOpeningFence(line);
+      if (candidate) {
+        open = candidate;
+        blockLines = [line];
+        bodyChars = 0;
+      } else {
+        out.push(line);
+      }
       continue;
     }
-    const fence = '`'.repeat(fenceLen);
-    let searchPos = lineEnd + 1;
-    let closeIdx = -1;
-    let closeEnd = -1;
-    while (searchPos < text.length) {
-      const idx = text.indexOf(fence, searchPos);
-      if (idx < 0) break;
-      let end = idx + fenceLen;
-      while (end < text.length && text.charCodeAt(end) === 96) end += 1;
-      const atLineStart = idx === lineEnd + 1 || text.charCodeAt(idx - 1) === 10;
-      const afterEnd = end === text.length || text.charCodeAt(end) === 10;
-      if (atLineStart || afterEnd) {
-        closeIdx = idx;
-        closeEnd = end;
-        break;
+
+    if (isClosingFence(line, open)) {
+      if (bodyChars > maxChars) {
+        out.push(' ');
+      } else {
+        out.push(...blockLines, line);
       }
-      searchPos = end;
+      open = null;
+      blockLines = [];
+      bodyChars = 0;
+      continue;
     }
-    out += text.slice(cursor, openIdx);
-    if (closeIdx < 0) {
-      const bodyLen = text.length - (lineEnd + 1);
-      out += bodyLen > maxChars ? ' ' : text.slice(openIdx);
-      cursor = text.length;
-      break;
-    }
-    const bodyEnd =
-      closeIdx > lineEnd + 1 && text.charCodeAt(closeIdx - 1) === 10 ? closeIdx - 1 : closeIdx;
-    const bodyLen = bodyEnd - (lineEnd + 1);
-    out += bodyLen > maxChars ? ' ' : text.slice(openIdx, closeEnd);
-    cursor = closeEnd;
+
+    if (blockLines.length > 1) bodyChars += 1;
+    bodyChars += line.length;
+    blockLines.push(line);
   }
-  return out;
+
+  if (open !== null) {
+    if (bodyChars > maxChars) {
+      out.push(' ');
+    } else {
+      out.push(...blockLines);
+    }
+  }
+
+  return out.join('\n');
 }
 
 function sanitizeMessageText(message: Message): string {
@@ -175,6 +209,76 @@ export function extractSearchableMessages(detail: Detail): SearchableMessageRow[
     selected.add(i);
   }
   return [...selected].sort((a, b) => a - b).map((index) => rows[index]!);
+}
+
+function compareExistingEarliest(a: ExistingSearchRowRef, b: ExistingSearchRowRef): number {
+  if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
+    return a.createdAt < b.createdAt ? -1 : 1;
+  }
+  if (a.createdAt && !b.createdAt) return -1;
+  if (!a.createdAt && b.createdAt) return 1;
+  if (a.order !== undefined && b.order !== undefined && a.order !== b.order) {
+    return a.order - b.order;
+  }
+  return a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0;
+}
+
+/**
+ * Merge a windowed tail snapshot with up to `preserveHeadUserCount` earliest existing `user` rows
+ * already persisted for the session, keeping the combined row count strictly `<= maxMessages`.
+ * When trimming is required, oldest non-preserved tail messages are evicted first.
+ */
+export function mergeWithPreservedHeadUsers<T extends ExistingSearchRowRef>(
+  existingRows: readonly T[],
+  incomingMessages: readonly SearchableMessageRow[],
+  preserveHeadUserCount: number,
+  maxMessages = SESSION_SEARCH_MAX_MESSAGES_PER_SESSION,
+): {
+  preservedExisting: T[];
+  keptIncoming: SearchableMessageRow[];
+  keepIds: Set<string>;
+} {
+  const cap = Math.max(1, Math.trunc(maxMessages));
+  const headLimit = Math.max(0, Math.trunc(preserveHeadUserCount));
+  if (headLimit <= 0 || existingRows.length === 0) {
+    const keptIncoming =
+      incomingMessages.length <= cap ? [...incomingMessages] : incomingMessages.slice(-cap);
+    return {
+      preservedExisting: [],
+      keptIncoming,
+      keepIds: new Set(keptIncoming.map((m) => m.messageId)),
+    };
+  }
+
+  const incomingIds = new Set(incomingMessages.map((m) => m.messageId));
+  const earliestUsers = existingRows
+    .filter((row) => row.role === 'user')
+    .sort(compareExistingEarliest)
+    .slice(0, headLimit);
+  const preservedUserIds = new Set(earliestUsers.map((row) => row.messageId));
+  const preservedExisting = earliestUsers.filter((row) => !incomingIds.has(row.messageId));
+
+  const tailBudget = Math.max(0, cap - preservedExisting.length);
+  let keptIncoming: SearchableMessageRow[];
+  if (incomingMessages.length <= tailBudget) {
+    keptIncoming = [...incomingMessages];
+  } else {
+    const selected = new Set<number>();
+    for (let i = 0; i < incomingMessages.length && selected.size < tailBudget; i += 1) {
+      if (preservedUserIds.has(incomingMessages[i]!.messageId)) {
+        selected.add(i);
+      }
+    }
+    for (let i = incomingMessages.length - 1; i >= 0 && selected.size < tailBudget; i -= 1) {
+      selected.add(i);
+    }
+    keptIncoming = [...selected].sort((a, b) => a - b).map((idx) => incomingMessages[idx]!);
+  }
+
+  const keepIds = new Set<string>();
+  for (const row of preservedExisting) keepIds.add(row.messageId);
+  for (const msg of keptIncoming) keepIds.add(msg.messageId);
+  return { preservedExisting, keptIncoming, keepIds };
 }
 
 /** Split and classify normalized query terms by Unicode code-point length for FTS5 trigram vs LIKE. */

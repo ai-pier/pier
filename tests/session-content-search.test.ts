@@ -173,13 +173,45 @@ test('extractSearchableMessages keeps visible user/assistant prose, strips envel
         text: `Boundary:\n\`\`\`\n${exactLimitBody}\n\`\`\``,
         at: '2026-12-26T09:01:00Z',
       },
+      {
+        id: 'code-inline',
+        role: 'user',
+        text: 'Inline mention ```unclosed inline snippet\nFollowing prose must remain searchable',
+        at: '2026-12-26T09:02:00Z',
+      },
+      {
+        id: 'code-embedded-ticks',
+        role: 'assistant',
+        text: `Before\n\`\`\`ts\nconst marker = "\`\`\`";\n${hugeCodeBody}\`\`\`\nAfterEmbeddedTicks`,
+        at: '2026-12-26T09:03:00Z',
+      },
+      {
+        id: 'code-indented-trailing-ws',
+        role: 'assistant',
+        text: `Lead\n  \`\`\`ts\n${hugeCodeBody}  \`\`\`   \nAfterIndentedClose`,
+        at: '2026-12-26T09:04:00Z',
+      },
+      {
+        id: 'code-tilde',
+        role: 'assistant',
+        text: `Short tilde:\n~~~\nconst KEEP_TILDE_SHORT = 1;\n~~~\nHuge tilde:\n~~~bash\n${hugeCodeBody}~~~\nAfterTilde`,
+        at: '2026-12-26T09:05:00Z',
+      },
     ]),
   );
-  assert.equal(codeRows.length, 2);
+  assert.equal(codeRows.length, 6);
   assert.ok(codeRows[0]!.content.includes('ERR_SHORT_CODE_1024'));
   assert.ok(codeRows[0]!.content.includes('Trailing note'));
   assert.ok(!codeRows[0]!.content.includes('oversizedSecretPayload'));
   assert.ok(codeRows[1]!.content.includes(exactLimitBody));
+  assert.ok(codeRows[2]!.content.includes('Following prose must remain searchable'));
+  assert.ok(!codeRows[3]!.content.includes('oversizedSecretPayload'));
+  assert.ok(codeRows[3]!.content.includes('AfterEmbeddedTicks'));
+  assert.ok(!codeRows[4]!.content.includes('oversizedSecretPayload'));
+  assert.ok(codeRows[4]!.content.includes('AfterIndentedClose'));
+  assert.ok(codeRows[5]!.content.includes('KEEP_TILDE_SHORT'));
+  assert.ok(!codeRows[5]!.content.includes('oversizedSecretPayload'));
+  assert.ok(codeRows[5]!.content.includes('AfterTilde'));
 });
 
 test('buildSnippetAndRanges produces exact UTF-16 ranges for Chinese, English, and multi-term hits', () => {
@@ -644,6 +676,92 @@ test('Postgres Hub storage (PGlite) aligns SessionSearchStorage with parameteriz
   assert.equal(pgDeduped.hits.length, 6);
   assert.equal(new Set(pgDeduped.hits.map((h) => h.sessionId)).size, 6);
   assert.equal(pgDeduped.hits[0]!.sessionId, 'pg-noisy');
+
+  // P0-2 + P2-2: Postgres sliding-window head preservation + concurrent upserts on same session
+  const pgBaseMs = Date.parse('2026-12-26T13:00:00Z');
+  const pgTurns1to200 = Array.from({ length: 400 }, (_, idx) => {
+    const turn = Math.floor(idx / 2) + 1;
+    const role = (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant';
+    return {
+      messageId: `${role[0]}-${String(turn).padStart(3, '0')}`,
+      role,
+      createdAt: new Date(pgBaseMs + idx * 1_000).toISOString(),
+      content:
+        turn === 1 && role === 'user' ? 'pg-opening-goal-turn-001' : `pg-turn-${turn}-${role}-body`,
+    };
+  });
+  await pgSearch.upsertSession('pg-windowed', '2026-12-26T14:00:00Z', pgTurns1to200);
+  const pgTurns2to201 = [
+    ...pgTurns1to200.slice(2),
+    {
+      messageId: 'u-201',
+      role: 'user' as const,
+      createdAt: '2026-12-26T14:05:00Z',
+      content: 'pg-latest-turn-201',
+    },
+    {
+      messageId: 'a-201',
+      role: 'assistant' as const,
+      createdAt: '2026-12-26T14:05:01Z',
+      content: 'pg-latest-reply-201',
+    },
+  ];
+  await pgSearch.upsertSession('pg-windowed', '2026-12-26T14:05:01Z', pgTurns2to201, {
+    preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES,
+  });
+  assert.equal(
+    (
+      await pgSearch.search({
+        query: 'pg-opening-goal-turn-001',
+        visibleSessionIds: new Set(['pg-windowed']),
+        limit: 5,
+      })
+    ).hits.length,
+    1,
+    'Postgres windowed upsert must preserve earliest user prompt',
+  );
+  assert.equal(
+    (
+      await pgSearch.search({
+        query: 'pg-latest-turn-201',
+        visibleSessionIds: new Set(['pg-windowed']),
+        limit: 5,
+      })
+    ).hits.length,
+    1,
+  );
+  // Concurrent upserts on same session serialize without deadlock
+  await Promise.all([
+    pgSearch.upsertSession('pg-concurrent', '2026-12-26T15:00:00Z', [
+      {
+        messageId: 'c-2',
+        role: 'assistant',
+        createdAt: '2026-12-26T15:00:00Z',
+        content: 'concurrent-msg-2',
+      },
+      {
+        messageId: 'c-1',
+        role: 'user',
+        createdAt: '2026-12-26T14:59:00Z',
+        content: 'concurrent-msg-1',
+      },
+    ]),
+    pgSearch.upsertSession('pg-concurrent', '2026-12-26T15:01:00Z', [
+      {
+        messageId: 'c-1',
+        role: 'user',
+        createdAt: '2026-12-26T14:59:00Z',
+        content: 'concurrent-msg-1',
+      },
+      {
+        messageId: 'c-3',
+        role: 'user',
+        createdAt: '2026-12-26T15:01:00Z',
+        content: 'concurrent-msg-3',
+      },
+    ]),
+  ]);
+  assert.ok(await pgSearch.getIndexedUpdatedAt('pg-concurrent'));
 });
 
 test('Adversarial P1-1 & P1-2: SQLite eliminates single-session starvation, cross-tenant starvation (>200), and short-word 4000-row eviction', async (t) => {
@@ -1184,6 +1302,7 @@ test('Bounded backfill passes recentTurns=200, only subscribes to turn.completed
     initialDelayMs: null,
     debounceMs: 15,
     yieldMs: 0,
+    searchPriorityWindowMs: 0,
   });
 
   t.after(async () => {
@@ -1261,4 +1380,384 @@ test('Bounded backfill passes recentTurns=200, only subscribes to turn.completed
     limit: 5,
   });
   assert.equal(foundAfterTurn.contentMatches.length, 1);
+
+  // P0-1: Also react to turn.failed, turn.interrupted, session.discovered, session.updated
+  for (const [idx, validType] of (
+    ['turn.failed', 'turn.interrupted', 'session.discovered', 'session.updated'] as const
+  ).entries()) {
+    readLog.length = 0;
+    const ts = new Date(Date.parse('2026-12-27T02:00:00Z') + idx * 60_000).toISOString();
+    targetNative.meta.updatedAt = ts;
+    targetNative.messages.push({
+      id: `evt-msg-${idx}`,
+      role: 'user',
+      text: `event-closure-${validType}-${idx}`,
+      at: ts,
+    });
+    emitEvent(validType, targetSession.id);
+    for (let w = 0; w < 30 && readLog.length === 0; w += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(readLog.length, 1, `event ${validType} must trigger debounced re-index`);
+  }
+
+  // P0-1: observeDetail with windowed local detail whose updatedAt advanced must schedule re-index without overwriting full index
+  readLog.length = 0;
+  const advancedTs = '2026-12-27T05:00:00Z';
+  targetNative.meta.updatedAt = advancedTs;
+  targetNative.messages.push({
+    id: 'advanced-turn-msg',
+    role: 'user',
+    text: 'windowed-advanced-updatedAt-indexed',
+    at: advancedTs,
+  });
+  coordinator.observeDetail({
+    acceptsImages: false,
+    access: { mode: 'reply' },
+    history: { before: 'cursor-older' },
+    session: { ...targetSession, updatedAt: advancedTs },
+    messages: [{ id: 'ui-tail-only', role: 'user', text: 'tiny ui window' }],
+  });
+  for (let w = 0; w < 30 && readLog.length === 0; w += 1) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(
+    readLog.length,
+    1,
+    'windowed observeDetail with advanced updatedAt must trigger bounded re-index',
+  );
+  const foundAdvanced = await coordinator.search({
+    query: 'windowed-advanced-updatedAt-indexed',
+    visibleSessions: visibleMap,
+    limit: 5,
+  });
+  assert.equal(foundAdvanced.contentMatches.length, 1);
+
+  // P1-2: Deletion-only backfill must still run checkpoint('truncate')
+  checkpoints.length = 0;
+  sessionsByNative.delete(targetSession.nativeId);
+  await events.catalog(await service.list(), () => true, ['claude']);
+  const deleteOnlyStats = await coordinator.backfillOnce();
+  assert.equal(deleteOnlyStats.indexed, 0);
+  assert.deepEqual(checkpoints, ['truncate']);
+  const walSizeAfterDel = existsSync(walPath) ? (await stat(walPath)).size : 0;
+  assert.equal(walSizeAfterDel, 0);
+});
+
+test('P0-2 sliding window (history.before) preserves earliest 5 user prompts & rowids across bounded backfill', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-search-sliding-head-'));
+  const baseMs = Date.parse('2026-12-26T00:00:00Z');
+  const buildTurnMessages = (startTurn: number, endTurn: number): Message[] => {
+    const out: Message[] = [];
+    for (let turn = startTurn; turn <= endTurn; turn += 1) {
+      out.push({
+        id: `u-${String(turn).padStart(3, '0')}`,
+        role: 'user',
+        text:
+          turn <= 5 ? `opening-prompt-turn-${String(turn).padStart(3, '0')}` : `user-turn-${turn}`,
+        at: new Date(baseMs + turn * 2_000).toISOString(),
+      });
+      out.push({
+        id: `a-${String(turn).padStart(3, '0')}`,
+        role: 'assistant',
+        text: `assistant-reply-turn-${turn}`,
+        at: new Date(baseMs + turn * 2_000 + 1_000).toISOString(),
+      });
+    }
+    return out;
+  };
+
+  let currentTurnCount = 200;
+  let currentUpdatedAt = '2026-12-26T10:00:00Z';
+  const adapter: Adapter = {
+    agent: 'claude',
+    list: async () => [
+      { nativeId: 'long-s1', cwd: dir, title: 'Long Session', updatedAt: currentUpdatedAt },
+    ],
+    lookup: async () => ({
+      nativeId: 'long-s1',
+      cwd: dir,
+      title: 'Long Session',
+      updatedAt: currentUpdatedAt,
+    }),
+    read: async (_id, options) => {
+      const limit = options?.recentTurns ?? currentTurnCount;
+      const startTurn = Math.max(1, currentTurnCount - limit + 1);
+      return {
+        session: {
+          nativeId: 'long-s1',
+          cwd: dir,
+          title: 'Long Session',
+          updatedAt: currentUpdatedAt,
+        },
+        access: { mode: 'reply' },
+        messages: buildTurnMessages(startTurn, currentTurnCount),
+        ...(startTurn > 1 ? { history: { before: `cursor-before-${startTurn}` } } : {}),
+      };
+    },
+    send: async (id) => ({ nativeId: id }),
+  };
+
+  const service = new PierService([{ adapter, source: dir }], () => true);
+  const rawEvents = new EventStore(dir);
+  const events = asEventStorage(rawEvents);
+  const shutdown = new AbortController();
+  const directory = new SessionDirectory(events, service, shutdown.signal);
+  const storage = new SqliteSessionSearchIndex(dir);
+  const coordinator = createSessionSearchCoordinator({
+    storage,
+    ownsStorage: true,
+    service,
+    directory,
+    events,
+    initialDelayMs: null,
+    debounceMs: 10,
+    yieldMs: 0,
+  });
+
+  t.after(async () => {
+    shutdown.abort();
+    await coordinator.close();
+    await events.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Pass 1: Turns 1..200 (full history, no history.before)
+  const list1 = await service.list();
+  await events.catalog(list1, () => true, ['claude']);
+  const sid = list1.sessions[0]!.id;
+  assert.deepEqual(await coordinator.backfillOnce(), { indexed: 1, skipped: 0, failed: 0 });
+
+  const inspectDb = new DatabaseSync(join(dir, 'search.sqlite'));
+  t.after(() => {
+    if (inspectDb.isOpen) inspectDb.close();
+  });
+  const headRowIdsBefore = new Map<string, number>();
+  for (const row of inspectDb
+    .prepare(
+      `SELECT rowid, message_id FROM search_messages
+       WHERE session_id = ? AND message_id IN ('u-001','u-002','u-003','u-004','u-005')`,
+    )
+    .all(sid) as Array<{ rowid: number; message_id: string }>) {
+    headRowIdsBefore.set(row.message_id, Number(row.rowid));
+  }
+  assert.equal(headRowIdsBefore.size, 5);
+
+  // Pass 2: Advance to Turn 201 (windowed Turns 2..201 with history.before)
+  currentTurnCount = 201;
+  currentUpdatedAt = '2026-12-26T11:00:00Z';
+  await events.catalog(await service.list(), () => true, ['claude']);
+  assert.deepEqual(await coordinator.backfillOnce(), { indexed: 1, skipped: 0, failed: 0 });
+
+  // Pass 3: Advance to Turn 210 (windowed Turns 11..210 with history.before; u-001..u-005 all outside window)
+  currentTurnCount = 210;
+  currentUpdatedAt = '2026-12-26T12:00:00Z';
+  await events.catalog(await service.list(), () => true, ['claude']);
+  assert.deepEqual(await coordinator.backfillOnce(), { indexed: 1, skipped: 0, failed: 0 });
+
+  const totalCountRow = inspectDb
+    .prepare('SELECT COUNT(*) AS cnt FROM search_messages WHERE session_id = ?')
+    .get(sid) as { cnt: number };
+  assert.equal(Number(totalCountRow.cnt), SESSION_SEARCH_MAX_MESSAGES_PER_SESSION);
+
+  const expectedUpdatedMs = Date.parse(currentUpdatedAt);
+  for (const [messageId, prevRowId] of headRowIdsBefore) {
+    const row = inspectDb
+      .prepare(
+        'SELECT rowid, session_updated_at_ms FROM search_messages WHERE session_id = ? AND message_id = ?',
+      )
+      .get(sid, messageId) as { rowid: number; session_updated_at_ms: number } | undefined;
+    assert.ok(row, `preserved head prompt ${messageId} must remain in search_messages`);
+    assert.equal(
+      Number(row.rowid),
+      prevRowId,
+      `preserved head prompt ${messageId} must keep rowid`,
+    );
+    assert.equal(Number(row.session_updated_at_ms), expectedUpdatedMs);
+  }
+
+  inspectDb.exec(
+    "INSERT INTO search_messages_fts(search_messages_fts) VALUES ('integrity-check');",
+  );
+  const visible = new Set([sid]);
+  for (const needle of ['opening-prompt-turn-001', 'opening-prompt-turn-005', 'user-turn-210']) {
+    assert.equal(
+      (await storage.search({ query: needle, visibleSessionIds: visible, limit: 5 })).hits.length,
+      1,
+      `expected ${needle} to remain searchable after sliding window`,
+    );
+  }
+});
+
+test('P1-1 fresh v2 DB enables auto_vacuum=INCREMENTAL (2) and P1-3 recovers 2-pending-vacuum without data loss', async (t) => {
+  // P1-1: brand-new v2 database
+  const freshDir = await mkdtemp(join(tmpdir(), 'pier-search-fresh-av-'));
+  t.after(async () => {
+    await rm(freshDir, { recursive: true, force: true });
+  });
+  const fresh = new SqliteSessionSearchIndex(freshDir);
+  await fresh.close();
+  const checkFresh = new DatabaseSync(join(freshDir, 'search.sqlite'));
+  t.after(() => {
+    if (checkFresh.isOpen) checkFresh.close();
+  });
+  const avRow = checkFresh.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
+  assert.equal(
+    Number(avRow.auto_vacuum),
+    2,
+    'fresh v2 database must have PRAGMA auto_vacuum = 2 (INCREMENTAL)',
+  );
+
+  // P1-3: simulate interrupted Phase 2 (schema_version='2-pending-vacuum', auto_vacuum=0, existing v2 data)
+  const pendingDir = await mkdtemp(join(tmpdir(), 'pier-search-pending-vac-'));
+  t.after(async () => {
+    await rm(pendingDir, { recursive: true, force: true });
+  });
+  const dbPath = join(pendingDir, 'search.sqlite');
+  const interrupted = new DatabaseSync(dbPath);
+  interrupted.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE search_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE indexed_sessions (
+      session_id TEXT PRIMARY KEY,
+      session_updated_at TEXT NOT NULL,
+      message_count INTEGER NOT NULL,
+      indexed_at TEXT NOT NULL
+    );
+    CREATE TABLE search_messages (
+      rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+      created_at TEXT NOT NULL,
+      session_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+      content TEXT NOT NULL,
+      UNIQUE(session_id, message_id)
+    );
+    CREATE VIRTUAL TABLE search_messages_fts USING fts5(
+      content,
+      content='search_messages',
+      content_rowid='rowid',
+      tokenize='trigram'
+    );
+    CREATE TRIGGER search_messages_ai AFTER INSERT ON search_messages BEGIN
+      INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
+    END;
+    CREATE TRIGGER search_messages_ad AFTER DELETE ON search_messages BEGIN
+      INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+    END;
+    CREATE TRIGGER search_messages_au
+    AFTER UPDATE OF content ON search_messages
+    WHEN old.content != new.content
+    BEGIN
+      INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+      INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
+    END;
+    INSERT INTO search_meta (key, value) VALUES ('schema_version', '2-pending-vacuum');
+    INSERT INTO indexed_sessions (session_id, session_updated_at, message_count, indexed_at)
+      VALUES ('keep-s1', '2026-12-26T10:00:00Z', 1, '2026-12-26T10:00:00Z');
+    INSERT INTO search_messages (session_id, message_id, role, created_at, session_updated_at_ms, content)
+      VALUES ('keep-s1', 'km-1', 'user', '2026-12-26T10:00:00Z', 1798279200000, 'survives-pending-vacuum-recovery');
+  `);
+  const beforeAv = interrupted.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
+  assert.equal(Number(beforeAv.auto_vacuum), 0);
+  interrupted.close();
+
+  const recovered = new SqliteSessionSearchIndex(pendingDir);
+  t.after(async () => {
+    await recovered.close();
+  });
+  assert.equal(await recovered.getIndexedUpdatedAt('keep-s1'), '2026-12-26T10:00:00Z');
+  const recoveredHits = await recovered.search({
+    query: 'survives-pending-vacuum-recovery',
+    visibleSessionIds: new Set(['keep-s1']),
+    limit: 5,
+  });
+  assert.equal(recoveredHits.hits.length, 1);
+  await recovered.close();
+
+  const verifyRecovered = new DatabaseSync(dbPath);
+  t.after(() => {
+    if (verifyRecovered.isOpen) verifyRecovered.close();
+  });
+  const verRow = verifyRecovered
+    .prepare("SELECT value FROM search_meta WHERE key = 'schema_version'")
+    .get() as { value?: string } | undefined;
+  assert.equal(verRow?.value, '2');
+  const afterAv = verifyRecovered.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
+  assert.equal(Number(afterAv.auto_vacuum), 2);
+  verifyRecovered.exec(
+    "INSERT INTO search_messages_fts(search_messages_fts) VALUES ('integrity-check');",
+  );
+});
+
+test('P2-3 long-running incremental writes trigger passive checkpoint every 50 writes and truncate every 200 writes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-search-inc-maint-'));
+  const adapter: Adapter = {
+    agent: 'claude',
+    list: async () => [],
+    lookup: async (id) => ({
+      nativeId: id,
+      cwd: dir,
+      title: id,
+      updatedAt: '2026-12-26T00:00:00Z',
+    }),
+    read: async (id) => ({
+      session: { nativeId: id, cwd: dir, title: id, updatedAt: '2026-12-26T00:00:00Z' },
+      access: { mode: 'reply' },
+      messages: [],
+    }),
+    send: async (id) => ({ nativeId: id }),
+  };
+  const service = new PierService([{ adapter, source: dir }], () => true);
+  const rawEvents = new EventStore(dir);
+  const events = asEventStorage(rawEvents);
+  const shutdown = new AbortController();
+  const directory = new SessionDirectory(events, service, shutdown.signal);
+  const storage = new SqliteSessionSearchIndex(dir);
+  const checkpoints: SessionSearchCheckpointMode[] = [];
+  const origCheckpoint = storage.checkpoint.bind(storage);
+  storage.checkpoint = async (mode: SessionSearchCheckpointMode = 'passive') => {
+    checkpoints.push(mode);
+    await origCheckpoint(mode);
+  };
+  const coordinator = createSessionSearchCoordinator({
+    storage,
+    ownsStorage: true,
+    service,
+    directory,
+    events,
+    initialDelayMs: null,
+    debounceMs: 10,
+    yieldMs: 0,
+  });
+  t.after(async () => {
+    shutdown.abort();
+    await coordinator.close();
+    await events.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const baseMs = Date.parse('2026-12-26T00:00:00Z');
+  const allIds = new Set<string>();
+  for (let i = 1; i <= 200; i += 1) {
+    const sid = `s-inc-${i}`;
+    allIds.add(sid);
+    const ts = new Date(baseMs + i * 1_000).toISOString();
+    coordinator.observeDetail(
+      makeDetail(
+        sid,
+        [{ id: `m-${i}`, role: 'user', text: `daily-incremental-msg-${i}`, at: ts }],
+        ts,
+      ),
+    );
+  }
+  for (let w = 0; w < 100; w += 1) {
+    if ((await storage.countIndexedSessions(allIds)) === 200 && checkpoints.length >= 4) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.deepEqual(checkpoints, ['passive', 'passive', 'passive', 'truncate']);
+  await coordinator.close();
 });

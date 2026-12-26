@@ -4,9 +4,12 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   escapeFts5Phrase,
   escapeSqlLike,
+  mergeWithPreservedHeadUsers,
   parseSearchTerms,
+  SESSION_SEARCH_MAX_MESSAGES_PER_SESSION,
   type SearchableMessageRow,
 } from './session-search-text.ts';
+import { initializeSessionSearchSqliteSchema } from './session-search-sqlite-schema.ts';
 import {
   SESSION_SEARCH_MAX_LIMIT,
   type SessionSearchCheckpointMode,
@@ -14,6 +17,7 @@ import {
   type SessionSearchQueryOptions,
   type SessionSearchQueryResult,
   type SessionSearchStorage,
+  type SessionSearchUpsertOptions,
 } from './session-search-types.ts';
 
 interface SearchMessageDbRow {
@@ -33,7 +37,6 @@ interface ExistingSearchMessageRow {
   content: string;
 }
 
-const SEARCH_SCHEMA_VERSION = '2';
 const SMALL_VISIBLE_SESSION_LIMIT = 200;
 const SHORT_TERM_RECENT_WINDOW = 4_000;
 
@@ -69,141 +72,8 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
   constructor(stateDir: string) {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(stateDir, 'search.sqlite'));
-    this.initSchema();
+    initializeSessionSearchSqliteSchema(this.db);
     this.hydrateIndexedSessions();
-  }
-
-  private initSchema(): void {
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -4000;
-      PRAGMA busy_timeout = 2000;
-      PRAGMA auto_vacuum = INCREMENTAL;
-    `);
-
-    const existingTables = new Set(
-      (
-        this.db
-          .prepare(
-            `SELECT name FROM sqlite_master
-             WHERE type = 'table'
-               AND name IN ('search_meta', 'indexed_sessions', 'search_messages', 'search_messages_fts')`,
-          )
-          .all() as Array<{ name: string }>
-      ).map((row) => row.name),
-    );
-
-    let currentVersion: string | undefined;
-    if (existingTables.has('search_meta')) {
-      const row = this.db
-        .prepare("SELECT value FROM search_meta WHERE key = 'schema_version'")
-        .get() as { value?: string } | undefined;
-      currentVersion = row?.value;
-    }
-
-    const needsRebuild = currentVersion !== SEARCH_SCHEMA_VERSION;
-    const hadLegacyTables =
-      existingTables.has('indexed_sessions') ||
-      existingTables.has('search_messages') ||
-      existingTables.has('search_messages_fts');
-
-    if (needsRebuild) {
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        if (hadLegacyTables) {
-          this.db.exec(`
-            DROP TRIGGER IF EXISTS search_messages_ai;
-            DROP TRIGGER IF EXISTS search_messages_ad;
-            DROP TRIGGER IF EXISTS search_messages_au;
-            DROP TABLE IF EXISTS search_messages_fts;
-            DROP TABLE IF EXISTS search_messages;
-            DROP TABLE IF EXISTS indexed_sessions;
-          `);
-        }
-        this.createSchemaObjects();
-        this.db
-          .prepare(
-            `INSERT INTO search_meta (key, value) VALUES ('schema_version', ?)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-          )
-          .run(SEARCH_SCHEMA_VERSION);
-        this.db.exec('COMMIT');
-      } catch (error) {
-        try {
-          this.db.exec('ROLLBACK');
-        } catch {
-          /* ignore rollback failure */
-        }
-        throw error;
-      }
-      if (hadLegacyTables) {
-        this.db.exec('VACUUM;');
-        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-        this.db.exec('PRAGMA shrink_memory;');
-      }
-      return;
-    }
-
-    this.createSchemaObjects();
-  }
-
-  private createSchemaObjects(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS search_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS indexed_sessions (
-        session_id TEXT PRIMARY KEY,
-        session_updated_at TEXT NOT NULL,
-        message_count INTEGER NOT NULL,
-        indexed_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS search_messages (
-        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT NOT NULL,
-        message_id TEXT NOT NULL,
-        role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-        created_at TEXT NOT NULL,
-        session_updated_at_ms INTEGER NOT NULL DEFAULT 0,
-        content TEXT NOT NULL,
-        UNIQUE(session_id, message_id)
-      );
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS search_messages_fts USING fts5(
-        content,
-        content='search_messages',
-        content_rowid='rowid',
-        tokenize='trigram'
-      );
-
-      CREATE TRIGGER IF NOT EXISTS search_messages_ai AFTER INSERT ON search_messages BEGIN
-        INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS search_messages_ad AFTER DELETE ON search_messages BEGIN
-        INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
-          VALUES ('delete', old.rowid, old.content);
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS search_messages_au
-      AFTER UPDATE OF content ON search_messages
-      WHEN old.content != new.content
-      BEGIN
-        INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
-          VALUES ('delete', old.rowid, old.content);
-        INSERT INTO search_messages_fts(rowid, content) VALUES (new.rowid, new.content);
-      END;
-
-      CREATE INDEX IF NOT EXISTS search_messages_session_only_idx
-        ON search_messages(session_id);
-      CREATE INDEX IF NOT EXISTS search_messages_recent_idx
-        ON search_messages(session_updated_at_ms DESC, rowid DESC);
-    `);
   }
 
   private hydrateIndexedSessions(): void {
@@ -250,6 +120,7 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     sessionId: string,
     sessionUpdatedAt: string,
     messages: readonly SearchableMessageRow[],
+    options?: SessionSearchUpsertOptions,
   ): Promise<boolean> {
     if (!this.assertOpen()) return false;
     const deduped = new Map<string, SearchableMessageRow>();
@@ -258,6 +129,11 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
       deduped.set(msg.messageId, msg);
     }
     const nextMessages = [...deduped.values()];
+    const preserveHeadUserCount = Math.max(0, Math.trunc(options?.preserveHeadUserCount ?? 0));
+    const maxMessages = Math.max(
+      1,
+      Math.trunc(options?.maxMessagesPerSession ?? SESSION_SEARCH_MAX_MESSAGES_PER_SESSION),
+    );
 
     const existing = this.db
       .prepare(
@@ -267,7 +143,10 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     if (
       existing &&
       existing.session_updated_at === sessionUpdatedAt &&
-      Number(existing.message_count) === nextMessages.length
+      (Number(existing.message_count) === nextMessages.length ||
+        (preserveHeadUserCount > 0 &&
+          sessionUpdatedAt !== '' &&
+          Number(existing.message_count) >= nextMessages.length))
     ) {
       this.indexedSessions.set(sessionId, sessionUpdatedAt);
       return false;
@@ -290,14 +169,42 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
         existingById.set(row.message_id, row);
       }
 
+      const { preservedExisting, keptIncoming, keepIds } = mergeWithPreservedHeadUsers(
+        existingRows.map((row) => ({
+          messageId: row.message_id,
+          role: row.role,
+          createdAt: row.created_at,
+          order: Number(row.rowid),
+          raw: row,
+        })),
+        nextMessages,
+        preserveHeadUserCount,
+        maxMessages,
+      );
+
       const deleteByRowId = this.db.prepare('DELETE FROM search_messages WHERE rowid = ?');
       for (const [messageId, prev] of existingById) {
-        if (!deduped.has(messageId)) {
+        if (!keepIds.has(messageId)) {
           deleteByRowId.run(prev.rowid);
         }
       }
 
-      if (nextMessages.length > 0) {
+      const updateMetaStmt = this.db.prepare(
+        `UPDATE search_messages
+         SET role = ?, created_at = ?, session_updated_at_ms = ?
+         WHERE rowid = ?`,
+      );
+
+      // Refresh recency metadata on preserved head user rows without touching `content` or `rowid`.
+      for (const preserved of preservedExisting) {
+        const prev = preserved.raw;
+        const rowUpdatedAtMs = sessionUpdatedAtMs || parseSessionUpdatedAtMs(prev.created_at);
+        if (Number(prev.session_updated_at_ms) !== rowUpdatedAtMs) {
+          updateMetaStmt.run(prev.role, prev.created_at, rowUpdatedAtMs, prev.rowid);
+        }
+      }
+
+      if (keptIncoming.length > 0) {
         const insertStmt = this.db.prepare(
           `INSERT INTO search_messages
              (session_id, message_id, role, created_at, session_updated_at_ms, content)
@@ -308,12 +215,7 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
            SET role = ?, created_at = ?, session_updated_at_ms = ?, content = ?
            WHERE rowid = ?`,
         );
-        const updateMetaStmt = this.db.prepare(
-          `UPDATE search_messages
-           SET role = ?, created_at = ?, session_updated_at_ms = ?
-           WHERE rowid = ?`,
-        );
-        for (const msg of nextMessages) {
+        for (const msg of keptIncoming) {
           const rowUpdatedAtMs = sessionUpdatedAtMs || parseSessionUpdatedAtMs(msg.createdAt);
           const prev = existingById.get(msg.messageId);
           if (!prev) {
@@ -346,7 +248,7 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
              message_count = excluded.message_count,
              indexed_at = excluded.indexed_at`,
         )
-        .run(sessionId, sessionUpdatedAt, nextMessages.length, now);
+        .run(sessionId, sessionUpdatedAt, keepIds.size, now);
       this.db.exec('COMMIT');
       this.indexedSessions.set(sessionId, sessionUpdatedAt);
       this.revisionCounter += 1;
@@ -548,8 +450,8 @@ export class SqliteSessionSearchIndex implements SessionSearchStorage {
     if (!this.assertOpen()) return;
     if (mode === 'truncate') {
       this.db.exec("INSERT INTO search_messages_fts(search_messages_fts) VALUES ('optimize');");
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       this.db.exec('PRAGMA incremental_vacuum(200);');
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       this.db.exec('PRAGMA shrink_memory;');
       return;
     }

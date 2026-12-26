@@ -2,7 +2,9 @@ import type { PgRunner } from './postgres.ts';
 import type { PostgresTableNames } from './postgres-schema.ts';
 import {
   escapeSqlLike,
+  mergeWithPreservedHeadUsers,
   parseSearchTerms,
+  SESSION_SEARCH_MAX_MESSAGES_PER_SESSION,
   type SearchableMessageRow,
 } from './session-search-text.ts';
 import {
@@ -12,6 +14,7 @@ import {
   type SessionSearchQueryOptions,
   type SessionSearchQueryResult,
   type SessionSearchStorage,
+  type SessionSearchUpsertOptions,
 } from './session-search-types.ts';
 
 interface PgExistingSearchRow extends Record<string, unknown> {
@@ -84,6 +87,7 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
     sessionId: string,
     sessionUpdatedAt: string,
     messages: readonly SearchableMessageRow[],
+    options?: SessionSearchUpsertOptions,
   ): Promise<boolean> {
     if (this.closed) return false;
     const deduped = new Map<string, SearchableMessageRow>();
@@ -92,19 +96,38 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
       deduped.set(msg.messageId, msg);
     }
     const nextMessages = [...deduped.values()];
+    const preserveHeadUserCount = Math.max(0, Math.trunc(options?.preserveHeadUserCount ?? 0));
+    const maxMessages = Math.max(
+      1,
+      Math.trunc(options?.maxMessagesPerSession ?? SESSION_SEARCH_MAX_MESSAGES_PER_SESSION),
+    );
 
     return this.runner.transaction(async (tx) => {
+      const now = new Date().toISOString();
+      // Acquire a per-session row lock before diffing to serialize concurrent upserts on the same session.
+      await tx.query(
+        `INSERT INTO ${this.tables.sessionSearchSessions}
+          (session_id, session_updated_at, message_count, indexed_at)
+         VALUES ($1, '', -1, $2)
+         ON CONFLICT (session_id) DO NOTHING`,
+        [sessionId, now],
+      );
       const existing = await tx.query<{ session_updated_at: string; message_count: number }>(
         `SELECT session_updated_at, message_count
          FROM ${this.tables.sessionSearchSessions}
-         WHERE session_id = $1`,
+         WHERE session_id = $1
+         FOR UPDATE`,
         [sessionId],
       );
       const row = existing.rows[0];
       if (
         row &&
+        Number(row.message_count) >= 0 &&
         row.session_updated_at === sessionUpdatedAt &&
-        Number(row.message_count) === nextMessages.length
+        (Number(row.message_count) === nextMessages.length ||
+          (preserveHeadUserCount > 0 &&
+            sessionUpdatedAt !== '' &&
+            Number(row.message_count) >= nextMessages.length))
       ) {
         return false;
       }
@@ -120,10 +143,22 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
         existingById.set(prev.message_id, prev);
       }
 
+      const { keptIncoming, keepIds } = mergeWithPreservedHeadUsers(
+        existingRows.rows.map((prev) => ({
+          messageId: prev.message_id,
+          role: prev.role,
+          createdAt: prev.created_at,
+        })),
+        nextMessages,
+        preserveHeadUserCount,
+        maxMessages,
+      );
+
       const toDelete: string[] = [];
       for (const messageId of existingById.keys()) {
-        if (!deduped.has(messageId)) toDelete.push(messageId);
+        if (!keepIds.has(messageId)) toDelete.push(messageId);
       }
+      toDelete.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       if (toDelete.length > 0) {
         await tx.query(
           `DELETE FROM ${this.tables.sessionSearchMessages}
@@ -133,7 +168,7 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
       }
 
       const toUpsert: SearchableMessageRow[] = [];
-      for (const msg of nextMessages) {
+      for (const msg of keptIncoming) {
         const prev = existingById.get(msg.messageId);
         if (
           !prev ||
@@ -144,6 +179,7 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
           toUpsert.push(msg);
         }
       }
+      toUpsert.sort((a, b) => (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0));
 
       for (let offset = 0; offset < toUpsert.length; offset += INSERT_BATCH_SIZE) {
         const batch = toUpsert.slice(offset, offset + INSERT_BATCH_SIZE);
@@ -164,21 +200,27 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
            ON CONFLICT (session_id, message_id) DO UPDATE SET
              role = EXCLUDED.role,
              created_at = EXCLUDED.created_at,
-             content = EXCLUDED.content`,
+             content = EXCLUDED.content
+           WHERE (
+             ${this.tables.sessionSearchMessages}.role,
+             ${this.tables.sessionSearchMessages}.created_at,
+             ${this.tables.sessionSearchMessages}.content
+           ) IS DISTINCT FROM (
+             EXCLUDED.role,
+             EXCLUDED.created_at,
+             EXCLUDED.content
+           )`,
           params,
         );
       }
 
-      const now = new Date().toISOString();
       await tx.query(
-        `INSERT INTO ${this.tables.sessionSearchSessions}
-          (session_id, session_updated_at, message_count, indexed_at)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (session_id) DO UPDATE SET
-           session_updated_at = EXCLUDED.session_updated_at,
-           message_count = EXCLUDED.message_count,
-           indexed_at = EXCLUDED.indexed_at`,
-        [sessionId, sessionUpdatedAt, nextMessages.length, now],
+        `UPDATE ${this.tables.sessionSearchSessions}
+         SET session_updated_at = $2,
+             message_count = $3,
+             indexed_at = $4
+         WHERE session_id = $1`,
+        [sessionId, sessionUpdatedAt, keepIds.size, now],
       );
       return true;
     });
@@ -187,6 +229,12 @@ export class PostgresSessionSearchStorage implements SessionSearchStorage {
   async deleteSession(sessionId: string): Promise<void> {
     if (this.closed) return;
     await this.runner.transaction(async (tx) => {
+      await tx.query(
+        `SELECT session_id FROM ${this.tables.sessionSearchSessions}
+         WHERE session_id = $1
+         FOR UPDATE`,
+        [sessionId],
+      );
       await tx.query(`DELETE FROM ${this.tables.sessionSearchMessages} WHERE session_id = $1`, [
         sessionId,
       ]);

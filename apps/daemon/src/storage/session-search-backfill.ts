@@ -12,9 +12,10 @@ import {
   buildSnippetAndRanges,
   extractSearchableMessages,
   parseSearchTerms,
+  SESSION_SEARCH_HEAD_USER_MESSAGES,
 } from './session-search-text.ts';
 import { SqliteSessionSearchIndex } from './session-search-index.ts';
-import type { SessionSearchStorage } from './session-search-types.ts';
+import type { SessionSearchCheckpointMode, SessionSearchStorage } from './session-search-types.ts';
 
 export interface SessionSearchBackfillStats {
   indexed: number;
@@ -67,6 +68,8 @@ const DEFAULT_YIELD_MS = 150;
 const DEFAULT_SEARCH_PRIORITY_WINDOW_MS = 2_000;
 const BACKFILL_RECENT_TURNS = 200;
 const BACKFILL_PASSIVE_CHECKPOINT_INTERVAL = 50;
+const INCREMENTAL_PASSIVE_CHECKPOINT_INTERVAL = 50;
+const INCREMENTAL_TRUNCATE_CHECKPOINT_INTERVAL = 200;
 
 function isRemoteSessionId(sessionId: string): boolean {
   return sessionId.startsWith('device.');
@@ -101,6 +104,7 @@ export function createSessionSearchCoordinator(
   let started = false;
   let closed = false;
   let indexing = false;
+  let incrementalWrites = 0;
   let lastSearchAt = 0;
   let indexedCache: Map<string, string> | undefined;
   let cacheLoadPromise: Promise<Map<string, string>> | undefined;
@@ -162,14 +166,49 @@ export function createSessionSearchCoordinator(
     return cacheLoadPromise;
   }
 
+  function scheduleIncrementalMaintenance(): void {
+    if (closed || indexing) return;
+    incrementalWrites += 1;
+    const mode: SessionSearchCheckpointMode | undefined =
+      incrementalWrites % INCREMENTAL_TRUNCATE_CHECKPOINT_INTERVAL === 0
+        ? 'truncate'
+        : incrementalWrites % INCREMENTAL_PASSIVE_CHECKPOINT_INTERVAL === 0
+          ? 'passive'
+          : undefined;
+    if (!mode) return;
+    void track(
+      (async () => {
+        try {
+          if (!closed && !indexing) {
+            await storage.checkpoint?.(mode);
+          }
+        } catch (error) {
+          if (!closed) {
+            log?.debug(
+              { mode, error: error instanceof Error ? error.message : String(error) },
+              'pier.search.incremental_checkpoint_failed',
+            );
+          }
+        }
+      })(),
+    );
+  }
+
   async function upsertCached(
     sessionId: string,
     updatedAt: string,
     detail: Detail,
   ): Promise<boolean> {
     const rows = extractSearchableMessages(detail);
-    const changed = await storage.upsertSession(sessionId, updatedAt, rows);
+    // Bounded backfill reads only the newest `BACKFILL_RECENT_TURNS` turns. When `detail.history?.before`
+    // is present (truncated tail window), ask storage to preserve the earliest existing `user` prompts
+    // already indexed for this session so sliding windows never evict opening goals.
+    const upsertOptions = detail.history?.before
+      ? { preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES }
+      : undefined;
+    const changed = await storage.upsertSession(sessionId, updatedAt, rows, upsertOptions);
     if (indexedCache) indexedCache.set(sessionId, updatedAt);
+    if (changed) scheduleIncrementalMaintenance();
     return changed;
   }
 
@@ -186,7 +225,8 @@ export function createSessionSearchCoordinator(
       }
       await waitForSearchPriority();
       if (closed) return 'skipped';
-      const detail = await service.read(sessionId, {
+      // Bounded local-only read caps heap/RSS during cold backfill while covering 400 recent messages.
+      const detail = await service.readBoundedLocal(sessionId, {
         recentTurns: BACKFILL_RECENT_TURNS,
         toolBodies: 'on-demand',
       });
@@ -242,13 +282,19 @@ export function createSessionSearchCoordinator(
             const cache = await ensureIndexedCache();
             if (closed) return;
             if (updatedAt && cache.get(sessionId) === updatedAt) return;
-            if (cache.has(sessionId)) return;
-            const rows = extractSearchableMessages(detail);
-            if (rows.length > 0) {
-              await storage.upsertSession(sessionId, '', rows);
-              cache.set(sessionId, '');
+            const hadCached = cache.has(sessionId);
+            if (!hadCached) {
+              const rows = extractSearchableMessages(detail);
+              if (rows.length > 0) {
+                await storage.upsertSession(sessionId, '', rows, {
+                  preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES,
+                });
+                cache.set(sessionId, '');
+              }
             }
-            if (!closed) notifySessionActivity(sessionId);
+            if (!closed && (!hadCached || (updatedAt && cache.get(sessionId) !== updatedAt))) {
+              notifySessionActivity(sessionId);
+            }
           } catch {
             /* Best-effort opportunistic indexing */
           }
@@ -278,6 +324,7 @@ export function createSessionSearchCoordinator(
     const run = (async (): Promise<SessionSearchBackfillStats> => {
       indexing = true;
       let indexed = 0;
+      let deleted = 0;
       let skipped = 0;
       let failed = 0;
       try {
@@ -298,6 +345,7 @@ export function createSessionSearchCoordinator(
             if (isRemoteSessionId(indexedId) || currentLocalIds.has(indexedId)) continue;
             await storage.deleteSession(indexedId);
             cache.delete(indexedId);
+            deleted += 1;
           }
         }
 
@@ -330,7 +378,7 @@ export function createSessionSearchCoordinator(
         }
         return { indexed, skipped, failed };
       } finally {
-        if (indexed > 0 && !closed) {
+        if ((indexed > 0 || deleted > 0) && !closed) {
           try {
             await storage.checkpoint?.('truncate');
           } catch (error) {
@@ -357,7 +405,13 @@ export function createSessionSearchCoordinator(
       if (closed) return;
       const sid = event.sessionId?.trim();
       if (!sid || isRemoteSessionId(sid)) return;
-      if (event.type === 'turn.completed') {
+      if (
+        event.type === 'turn.completed' ||
+        event.type === 'turn.failed' ||
+        event.type === 'turn.interrupted' ||
+        event.type === 'session.discovered' ||
+        event.type === 'session.updated'
+      ) {
         notifySessionActivity(sid);
       }
     });
