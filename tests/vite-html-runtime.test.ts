@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -9,6 +9,10 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { buildHtmlRuntime } from '../packages/react/build-html-runtime.mjs';
+import {
+  drawnAttr,
+  Sanitizer,
+} from '../packages/react/src/flow/rich-content/html-runtime/sanitize.ts';
 import {
   VIRTUAL_PIER_RUNTIME_ID,
   VIRTUAL_PIER_STYLES_ID,
@@ -272,4 +276,71 @@ test('packaged standalone vite.js serves prebuilt ./assets/pier-html/* and expli
     },
   });
   assert.equal(customEmitted.size, 4);
+});
+
+test('HTML visualization sanitizer permits bounded local SVG <use href="#id"> and blocks external, nested-defs, and excessive <use>', async (t) => {
+  assert.equal(drawnAttr('use', 'svg', 'href', '#tcb-normal'), '#tcb-normal');
+  assert.equal(drawnAttr('use', 'svg', 'xlink:href', '#curb_1'), '#curb_1');
+  assert.equal(drawnAttr('use', 'svg', 'href', 'https://evil.example/x.svg#a'), null);
+  assert.equal(drawnAttr('use', 'svg', 'href', 'data:image/svg+xml,<svg/>'), null);
+  assert.equal(drawnAttr('use', 'svg', 'href', 'javascript:alert(1)'), null);
+  assert.equal(drawnAttr('a', 'svg', 'href', '#local'), null);
+
+  // Local <use> outside <defs> passes; <use> inside <defs> is dropped to prevent billion-laughs recursion.
+  const sanitizer = new Sanitizer();
+  const clean = sanitizer.clean([
+    [
+      't',
+      3,
+      0,
+      [
+        10,
+        'svg',
+        [],
+        [
+          [
+            11,
+            'defs',
+            [],
+            [
+              [
+                12,
+                'path',
+                [
+                  ['id', 'p1'],
+                  ['d', 'M0 0 L10 10'],
+                ],
+                [],
+                'svg',
+              ],
+              [13, 'use', [['href', '#p1']], [], 'svg'],
+            ],
+            'svg',
+          ],
+          [14, 'use', [['href', '#p1']], [], 'svg'],
+        ],
+        'svg',
+      ],
+    ],
+  ]);
+  assert.equal(clean.length, 1);
+  assert.equal(sanitizer.has(12), true);
+  assert.equal(sanitizer.has(13), false, '<use> inside <defs> must be blocked');
+  assert.equal(sanitizer.has(14), true, 'local <use> outside <defs> must pass');
+
+  // More than 64 <use> elements in one card are dropped cleanly.
+  const capSanitizer = new Sanitizer();
+  const uses = Array.from({ length: 70 }, (_, i) => [100 + i, 'use', [['href', '#p1']], [], 'svg']);
+  capSanitizer.clean([['t', 3, 0, [50, 'svg', [], uses, 'svg']]]);
+  assert.equal(capSanitizer.has(163), true);
+  assert.equal(capSanitizer.has(164), false);
+
+  // Built frame.html includes visualize theme tokens and light/dark rules with strict CSP intact.
+  const outDir = await mkdtemp(join(tmpdir(), 'pier-frame-tokens-'));
+  t.after(() => rm(outDir, { recursive: true, force: true }));
+  await buildHtmlRuntime(outDir);
+  const frameHtml = await readFile(join(outDir, 'assets', 'pier-html', 'frame.html'), 'utf8');
+  assert.match(frameHtml, /--viz-series-1:/);
+  assert.match(frameHtml, /:root\[data-theme="dark"\]/);
+  assert.match(frameHtml, /default-src 'none'; script-src 'self'/);
 });

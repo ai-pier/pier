@@ -210,9 +210,9 @@
 :where([data-pier-ui]) .flow-html iframe {
   width: 100%;
   box-sizing: border-box;
-  border: 1px solid #cbd7cd;
-  border-radius: 6px;
-  background: white;
+  border: 1px solid var(--pier-border, #cbd7cd);
+  border-radius: 8px;
+  background: var(--pier-surface, white);
 }
 :where([data-pier-ui]) .flow-card-field input:not([type='checkbox']),
 :where([data-pier-ui]) .flow-card-field select,

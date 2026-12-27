@@ -113,6 +113,10 @@
   window.addEventListener('message', function (e) {
     var m = e.data;
     if (e.source !== P || !m || m.n !== N) return;
+    if (m.theme === 'dark' || m.theme === 'light') {
+      D.documentElement.dataset.theme = m.theme;
+      D.documentElement.style.colorScheme = m.theme;
+    }
     if (m.ops) for (var i = 0; i < m.ops.length; i++) apply(m.ops[i]);
     if (m.bm) {
       var c = nodes.get(m.bm);

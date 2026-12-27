@@ -2488,12 +2488,43 @@
   define('removeEventListener', (t, f, o) => winTarget.removeEventListener(t, f, o));
   define('dispatchEvent', (e) => winTarget.dispatchEvent(e));
   Object.defineProperty(G, '_listeners', { get: () => winTarget._listeners, configurable: true });
+  const resizeObservers = new Set();
+  function makeResizeEntry(el) {
+    const r = rect(el);
+    const size = [{ inlineSize: r.width, blockSize: r.height }];
+    return { target: el, contentRect: r, borderBoxSize: size, contentBoxSize: size };
+  }
+  function notifyResizeObserver(obs, targets) {
+    if (!targets.length || typeof obs._cb !== 'function') return;
+    try {
+      obs._cb(targets.map(makeResizeEntry), obs);
+    } catch (e) {
+      reportError(e);
+    }
+  }
   define(
     'ResizeObserver',
     class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
+      constructor(cb) {
+        this._cb = cb;
+        this._targets = new Set();
+      }
+      observe(el) {
+        if (!el || this._targets.has(el)) return;
+        this._targets.add(el);
+        resizeObservers.add(this);
+        setTimeout(() => {
+          if (this._targets.has(el)) notifyResizeObserver(this, [el]);
+        }, 0);
+      }
+      unobserve(el) {
+        this._targets.delete(el);
+        if (!this._targets.size) resizeObservers.delete(this);
+      }
+      disconnect() {
+        this._targets.clear();
+        resizeObservers.delete(this);
+      }
     },
   );
   define(
@@ -2687,6 +2718,9 @@
     resize(w, h) {
       W = w;
       Hh = h;
+      for (const obs of [...resizeObservers]) {
+        notifyResizeObserver(obs, [...obs._targets]);
+      }
       const ev = makeEvent('resize', {});
       winTarget.dispatchEvent(ev);
       if (typeof G.onresize === 'function')

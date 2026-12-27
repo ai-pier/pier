@@ -516,3 +516,157 @@ test(
     assert.deepEqual(errors, []);
   },
 );
+
+test(
+  'ExecutionPanel stays within short mobile & desktop viewports with zero block overlap and reachable full-access mode',
+  { timeout: 60_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-exec-panel-mobile-clip-'));
+    const codexCatalog: ReplyModels = {
+      controls: { model: true, effort: true },
+      models: [
+        {
+          id: 'gpt-6.3-astra',
+          name: 'GPT-6.3-Astra',
+          isDefault: true,
+          efforts: [
+            { id: 'low', description: '低' },
+            { id: 'medium', description: '中' },
+            { id: 'high', description: '高' },
+            { id: 'xhigh', description: '很高' },
+            { id: 'max', description: '最高' },
+            { id: 'ultra', description: '超高' },
+            { id: 'continuous', description: '持续' },
+          ],
+        },
+      ],
+      current: { model: 'gpt-6.3-astra', effort: 'xhigh' },
+    };
+    const adapter: Adapter = {
+      agent: 'codex',
+      supportedWireApis: ['openai-responses'],
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new Error('not found');
+      },
+      async read() {
+        throw new Error('not found');
+      },
+      async create() {
+        return { nativeId: 's1' };
+      },
+      async send() {
+        return { nativeId: 's1' };
+      },
+      async createModels() {
+        return codexCatalog;
+      },
+      async permissionModes() {
+        return [
+          {
+            id: 'read-only',
+            label: '只读模式',
+            description: '在只读沙箱内运行，禁止写入文件与审批提权',
+          },
+          {
+            id: 'ask-user',
+            label: '请求批准',
+            description: '在工作区内运行，超出沙箱的操作由你审批。',
+          },
+          {
+            id: 'auto-review',
+            label: '帮我批准',
+            description: '在工作区内运行，超出沙箱的操作由 Codex 自动评审。',
+            isDefault: true,
+          },
+          {
+            id: 'full-access',
+            label: '完全访问',
+            description: '允许 Agent 执行操作，无需逐项授权。',
+            requiresConfirmation: true,
+          },
+        ];
+      },
+    };
+    const service = new PierService([{ adapter, source: 'codex-fixture' }], () => true);
+    const journal = new SendJournal(join(root, 'state'));
+    const providers = new ProviderStore(join(root, 'state'), {});
+    const app = buildServer({ service, journal, providers, webRoot: resolve('apps/web/dist') });
+    t.after(async () => {
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    await client.recordExecutionPreset({
+      agent: 'codex',
+      providerId: 'native',
+      model: 'gpt-6.3-astra',
+      effort: 'xhigh',
+      permissionMode: 'auto-review',
+    });
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    for (const [width, height, theme] of [
+      [390, 660, 'light'],
+      [390, 660, 'dark'],
+      [390, 480, 'light'],
+      [1280, 620, 'dark'],
+    ] as const) {
+      const { page, context } = await browserPage(browser, journal.token, theme, width, height);
+      try {
+        await page.goto(base + '/#compose=1');
+        await page.waitForFunction(() => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid=new-session-exec-trigger]',
+          );
+          return btn && !btn.disabled;
+        });
+        await page.getByTestId('new-session-exec-trigger').click();
+        const panel = page.getByTestId('execution-panel');
+        await panel.waitFor({ state: 'visible' });
+        if (width < 760) await panel.getByRole('tab', { name: /深度与权限/ }).click();
+        const fullAccess = panel.getByRole('menuitemradio', { name: /完全访问/ });
+        await fullAccess.scrollIntoViewIfNeeded();
+
+        const metrics = await page.evaluate(() => {
+          const panelEl = document.querySelector('[data-testid=execution-panel]')!;
+          const colEl = panelEl.querySelector('section[aria-label="思考深度与权限模式"]')!;
+          const [effortBlock, permBlock] = [...colEl.querySelectorAll(':scope > .exec-block')];
+          const maxPillBottom = Math.max(
+            ...[...effortBlock.querySelectorAll('.exec-pill')].map(
+              (p) => p.getBoundingClientRect().bottom,
+            ),
+          );
+          const permTop = permBlock.getBoundingClientRect().top;
+          const items = [...colEl.querySelectorAll('[role=menuitemradio]')];
+          const last = items[items.length - 1]!;
+          const pr = panelEl.getBoundingClientRect();
+          const lr = last.getBoundingClientRect();
+          return {
+            overlapPx: Math.round(maxPillBottom - permTop),
+            panelClippedByVp: Math.round(pr.bottom - window.innerHeight),
+            lastClippedByPanel: Math.round(lr.bottom - pr.bottom),
+            lastClippedByVp: Math.round(lr.bottom - window.innerHeight),
+          };
+        });
+        assert.ok(metrics.overlapPx <= 0, `${width}x${height}-${theme} effort overlapped perm`);
+        assert.ok(metrics.panelClippedByVp <= 0, `${width}x${height}-${theme} panel overflowed vp`);
+        assert.ok(metrics.lastClippedByPanel <= 0, `${width}x${height}-${theme} item clipped`);
+        assert.ok(metrics.lastClippedByVp <= 0, `${width}x${height}-${theme} item offscreen`);
+
+        await fullAccess.click();
+        await page.getByTestId('permission-confirm-dialog-confirm').click();
+        assert.equal(await fullAccess.getAttribute('aria-checked'), 'true');
+      } finally {
+        await context.close();
+      }
+    }
+  },
+);

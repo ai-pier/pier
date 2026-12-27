@@ -15,6 +15,13 @@ interface Props {
   title: string;
 }
 
+function isHostDarkTheme(): boolean {
+  const theme = document.documentElement.dataset.theme;
+  if (theme === 'dark') return true;
+  if (theme === 'light') return false;
+  return matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
 function NativeVisualization({ client, sessionId, htmlKey, mode, title }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const frame = useRef<HTMLIFrameElement>(null);
@@ -67,6 +74,7 @@ function NativeVisualization({ client, sessionId, htmlKey, mode, title }: Props)
         release = runtime.visibleSlot(() => {
           let live = true;
           let card: RunningCard | undefined;
+          let themeObserver: MutationObserver | undefined;
           setPhase('loading');
           void source
             .read()
@@ -77,11 +85,11 @@ function NativeVisualization({ client, sessionId, htmlKey, mode, title }: Props)
                 frame: el,
                 html,
                 info: {
-                  width: el.clientWidth,
+                  width: Math.max(0, el.clientWidth - 20),
                   height: HEIGHT_MAX,
                   dpr: window.devicePixelRatio,
                   lang: navigator.language,
-                  dark: matchMedia('(prefers-color-scheme: dark)').matches,
+                  dark: isHostDarkTheme(),
                 },
                 onBridge: async () => false,
                 onState(state) {
@@ -97,12 +105,20 @@ function NativeVisualization({ client, sessionId, htmlKey, mode, title }: Props)
                   if (live) setError(message.slice(0, 1000) || '可视化运行失败');
                 },
               });
+              themeObserver = new MutationObserver(() => {
+                card?.setTheme?.(isHostDarkTheme());
+              });
+              themeObserver.observe(document.documentElement, {
+                attributes: true,
+                attributeFilter: ['data-theme'],
+              });
             })
             .catch((e: unknown) => {
               if (live) setError(e instanceof Error ? e.message : '无法读取可视化');
             });
           return () => {
             live = false;
+            themeObserver?.disconnect();
             card?.stop();
             el.removeAttribute('src');
             setPhase('waiting');

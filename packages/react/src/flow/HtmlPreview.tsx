@@ -91,11 +91,14 @@ function Preview({
           frame: el,
           html,
           info: {
-            width: el.clientWidth,
+            width: Math.max(0, el.clientWidth - 20),
             height: cardHeight(height),
             dpr: devicePixelRatio,
             lang: navigator.language,
-            dark: false,
+            dark:
+              document.documentElement.dataset.theme === 'dark' ||
+              (document.documentElement.dataset.theme !== 'light' &&
+                matchMedia('(prefers-color-scheme: dark)').matches),
           },
           onState(next) {
             if (!live) return;

@@ -26,6 +26,16 @@
   .exec-col:not(.is-tab-active) {
     display: none;
   }
+  .exec-col {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+  .exec-col > .exec-block,
+  .exec-col .exec-col-scroll {
+    flex: 0 0 auto;
+    overflow-y: visible;
+  }
   .exec-seg-perm,
   .exec-dot-sep:has(+ .exec-seg-perm) {
     display: none;
@@ -180,7 +190,7 @@
   .exec-panel.cols-1 {
     width: calc(100vw - 20px);
     max-width: calc(100vw - 20px);
-    max-height: min(70dvh, 520px);
+    max-height: min(70dvh, 520px, var(--exec-panel-max-h, 70dvh));
   }
   .exec-panel-head {
     flex-wrap: wrap;

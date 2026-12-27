@@ -105,10 +105,11 @@ const HTML_TAGS = new Set([
 /** HTML elements drawn as another: a form is a div (it can't submit anywhere; the card's code sees its submit event). */
 const HTML_AS: Record<string, string> = { form: 'div' };
 
-/** SVG elements drawn (no image, use, foreignObject, a, script, animation with href, filters that load). */
+/** SVG elements drawn (no image, foreignObject, a, script, animation with href, filters that load; use is limited to local #id outside definitions). */
 const SVG_TAGS = new Set([
   'svg',
   'g',
+  'use',
   'path',
   'rect',
   'circle',
@@ -373,6 +374,11 @@ const INLINE_IMAGE = /^data:image\/(?:png|gif|jpeg|webp);base64,[a-z0-9+/=\s]+$/
 /** url(#id) and nothing else: a reference inside the card, which loads nothing. */
 const LOCAL_URL = /url\(\s*(['"]?)#[\w-]+\1\s*\)/gi;
 
+/** Pure same-document fragment reference for SVG <use href="#id"> (never external or data: URLs). */
+const LOCAL_FRAGMENT_REF = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const SVG_DEF_CONTAINERS = new Set(['defs', 'symbol', 'pattern', 'mask', 'clipPath']);
+const MAX_SVG_USE = 64;
+
 /**
  * The value an attribute is drawn with, or null to leave it off. Event handlers (on…) never reach the page: the card's
  * runtime runs them. A link's href stays with the card's runtime too (a press asks to open it, through persona.open).
@@ -380,6 +386,10 @@ const LOCAL_URL = /url\(\s*(['"]?)#[\w-]+\1\s*\)/gi;
 export function drawnAttr(tag: string, ns: string, name: string, value: string): string | null {
   if (value.length > 64 * 1024) return null;
   if (ns === 'svg') {
+    if (tag === 'use' && (name === 'href' || name === 'xlink:href')) {
+      const trimmed = value.trim();
+      return LOCAL_FRAGMENT_REF.test(trimmed) ? trimmed : null;
+    }
     if (!SVG_ATTRS.has(name)) return isAria(name) || isData(name) ? value : null;
     if (name === 'style') return safeCss(value, true);
     return hasUrl(value.replace(LOCAL_URL, '')) ? null : value;
@@ -505,6 +515,7 @@ export class Sanitizer {
   private nodes = new Map<number, Known>();
   private sheets = new Map<number, number[]>();
   private nodeCount = 0;
+  private svgUseCount = 0;
   private textBytes = 0;
   private cssBytes = new Map<number, number>();
 
@@ -638,7 +649,12 @@ export class Sanitizer {
     if (!drawn) return null;
     // an svg element is drawn only inside an svg (an svg element itself may sit in HTML)
     if (drawn.ns === 'svg' && drawn.tag !== 'svg' && p.ns !== 'svg') return null;
+    // Block <use> inside definition containers and bound total count to prevent recursive/exponential expansion.
+    if (drawn.ns === 'svg' && drawn.tag === 'use') {
+      if (this.svgUseCount >= MAX_SVG_USE || this.insideSvgDefs(parent)) return null;
+    }
     this.countNode();
+    if (drawn.ns === 'svg' && drawn.tag === 'use') this.svgUseCount++;
     const r: Known = { tag: drawn.tag, ns: drawn.ns, parent, kids: new Set() };
     this.adopt(id, r, p);
     const attrs: [string, string][] = [];
@@ -710,8 +726,18 @@ export class Sanitizer {
     this.sheets.delete(id);
     this.cssBytes.delete(id);
     this.cssBytes.delete(-id);
+    if (r.ns === 'svg' && r.tag === 'use') this.svgUseCount = Math.max(0, this.svgUseCount - 1);
     this.nodes.delete(id);
     this.nodeCount--;
+  }
+
+  private insideSvgDefs(parentId: number): boolean {
+    let cur = this.nodes.get(parentId);
+    while (cur && cur.ns === 'svg') {
+      if (SVG_DEF_CONTAINERS.has(cur.tag)) return true;
+      cur = this.nodes.get(cur.parent);
+    }
+    return false;
   }
 
   private countNode() {

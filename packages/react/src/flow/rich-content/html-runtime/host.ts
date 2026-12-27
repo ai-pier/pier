@@ -69,6 +69,7 @@ export interface RunOptions {
 
 export interface RunningCard {
   stop(): void;
+  setTheme?(dark: boolean): void;
 }
 
 async function workerAddress(assetBase: string) {
@@ -89,6 +90,8 @@ export function runCard(o: RunOptions): RunningCard {
   let resizer: ResizeObserver | undefined;
   const cleanups: (() => void)[] = [];
   const batches: number[] = [];
+  let currentDark = Boolean(o.info.dark);
+  let syncTheme: ((dark: boolean) => void) | undefined;
 
   const finish = (reason: StopReason | 'user') => {
     if (done) return;
@@ -131,6 +134,10 @@ export function runCard(o: RunOptions): RunningCard {
     const pending: Clean[][] = [];
     const toFrame = (m: Record<string, unknown>, transfer: Transferable[] = []) =>
       o.frame.contentWindow?.postMessage({ ...m, n: nonce }, '*', transfer);
+    syncTheme = (dark: boolean) => {
+      currentDark = dark;
+      if (frameReady && !done) toFrame({ theme: dark ? 'dark' : 'light' });
+    };
     // The frame's messages: from this frame's window only (its origin is "null", so never judged by origin), carrying
     // its nonce, in the shape frame.js sends, within a rate. They are what the user did in the card, never a gesture
     // of their own: anything the card then asks for still goes through the native confirmation (ui/HtmlCard.tsx).
@@ -153,6 +160,7 @@ export function runCard(o: RunOptions): RunningCard {
       if (m.ready === true && !frameReady) {
         frameReady = true;
         clearTimeout(frameDeadline);
+        toFrame({ theme: currentDark ? 'dark' : 'light' });
         for (const ops of pending.splice(0)) toFrame({ ops });
         if (guestReady) o.onState({ kind: 'running' });
         return;
@@ -237,7 +245,7 @@ export function runCard(o: RunOptions): RunningCard {
     if (typeof ResizeObserver !== 'undefined') {
       let last = o.info.width;
       resizer = new ResizeObserver(() => {
-        const w = Math.round(o.frame.clientWidth);
+        const w = Math.max(0, Math.round(o.frame.clientWidth) - 20);
         if (w && w !== last) post({ type: 'resize', width: (last = w), height: o.info.height });
       });
       resizer.observe(o.frame);
@@ -245,7 +253,13 @@ export function runCard(o: RunOptions): RunningCard {
     post({ type: 'start', module, html: o.html, info: o.info });
   })().catch(() => finish('crash'));
 
-  return { stop: () => finish('user') };
+  return {
+    stop: () => finish('user'),
+    setTheme: (dark: boolean) => {
+      currentDark = dark;
+      syncTheme?.(dark);
+    },
+  };
 }
 
 const EVENT_TYPES = new Set(['click', 'input', 'change', 'keydown', 'toggle', 'focus']);
