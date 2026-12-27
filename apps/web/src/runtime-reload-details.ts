@@ -216,5 +216,17 @@ export function formatBrokerBlockingSummary(
     parts.push(isEn ? 'Pending unconfirmed events or receipts' : '仍有待确认事件或未结算回执');
   }
 
+  const waitingApprovalCount = Math.max(
+    details.pendingApprovals,
+    details.blockingSessions.filter((item) => item.state === 'waiting-approval').length,
+  );
+  if (waitingApprovalCount > 0) {
+    parts.push(
+      isEn
+        ? `${waitingApprovalCount} session(s) paused waiting for approval — resolve or interrupt to unblock reload (enabling default Full Access prevents background stalls)`
+        : `其中 ${waitingApprovalCount} 个会话停在待审批，处理或中断后即可自动热重载（建议开启默认「完全访问」避免后台会话卡死）`,
+    );
+  }
+
   return parts.join(isEn ? ' · ' : '；');
 }

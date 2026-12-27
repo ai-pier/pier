@@ -29,6 +29,7 @@ function createRequestAsRoutes() {
   allow('GET', '/api/sessions/:id/quota-attribution');
   allow('POST', '/api/sessions/:id/approvals/inspect');
   allow('POST', '/api/sessions/:id/approvals/decision');
+  allow('POST', '/api/sessions/:id/interrupt');
   allow('POST', '/api/sessions/:id/questions/answer');
   allow('POST', '/api/sessions/:id/messages');
   allow('GET', '/api/sessions/:id/queue');

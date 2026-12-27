@@ -332,6 +332,8 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/external-coordinator-web.test.ts': 5,
     'tests/matters-global-memory-web.test.ts': 5,
     'tests/runtime-broker-reload-ux-web.test.ts': 5,
+    'tests/workspace-permission-prompt-web.test.ts': 10,
+    'tests/matters-cancel-approval-cleanup.test.ts': 3,
     'tests/header-action-contrast-web.test.ts': 5,
     // Heavy pure-Node / daemon / PGlite suites
     'tests/runtime-broker-restart.test.ts': 94,

@@ -17,6 +17,10 @@ import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
 import { MatterBootstrapSection } from './MatterBootstrapSection.tsx';
 import { MatterCreateAdvancedSection } from './MatterCreateAdvancedSection.tsx';
+import {
+  MatterPermissionRecommendCallout,
+  type WorkspaceJsonRequester,
+} from './MatterPermissionRecommendCallout.tsx';
 import { MatterQuickCreateAssist } from './MatterQuickCreateAssist.tsx';
 import {
   MatterStarterPicker,
@@ -32,6 +36,8 @@ export interface MatterCreateFormProps {
   selectedSessionId?: string;
   runtimes: readonly RuntimeSource[];
   isEn: boolean;
+  isAdmin?: boolean;
+  hostRequest?: WorkspaceJsonRequester;
   createParentId?: string | null;
   error: string;
   onError(message: string): void;
@@ -50,6 +56,8 @@ export function MatterCreateForm({
   selectedSessionId,
   runtimes,
   isEn,
+  isAdmin,
+  hostRequest,
   createParentId,
   error,
   onError,
@@ -472,6 +480,14 @@ export function MatterCreateForm({
             onAgentChange={setLaunchAgent}
             onCwdChange={setLaunchCwd}
             onQuickSubmit={() => createMutation.mutate()}
+          />
+
+          <MatterPermissionRecommendCallout
+            isEn={isEn}
+            permissionMode={newPermissionMode}
+            onPermissionChange={setNewPermissionMode}
+            hostRequest={hostRequest}
+            isAdmin={isAdmin}
           />
 
           <MatterCreateAdvancedSection

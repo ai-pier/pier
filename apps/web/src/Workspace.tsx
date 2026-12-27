@@ -19,14 +19,12 @@ import {
   prewarmNewSession,
   prewarmSessionThreadPane,
   SessionThreadPane,
-  ShowcaseGuide,
   useIdleThreadPrewarm,
 } from './workspace/lazy-views.ts';
 import { useLocale } from './i18n.tsx';
 import { useEditorMarkdown, useSendMode, type ThemeMode } from './orchestration.ts';
 import { navigate } from './environment.ts';
-import { ConnectionBanner } from './ConnectionBanner.tsx';
-import { AutoUpdateCountdownBanner } from './AutoUpdateCountdownBanner.tsx';
+import { WorkspaceTopBanners } from './workspace/WorkspaceTopBanners.tsx';
 import type { DemoSource } from './SessionThreadPane.tsx';
 import { useAttentionDismissals } from './useAttentionDismissals.ts';
 import { useSessionReadCursorSync } from './useSessionReadCursorSync.ts';
@@ -81,7 +79,7 @@ export function Workspace({
   const confirmedAdmin = access.ready && access.isAdmin;
   const sendMode = useSendMode();
   const editorMarkdown = useEditorMarkdown();
-  const workspacePermission = useWorkspacePermissionDefault(api);
+  const workspacePermission = useWorkspacePermissionDefault(api, !demo && confirmedAdmin);
   const lifecycle = useMemo(
     () => createPierLifecycle(api, cache, { scope: pierCacheScope }),
     [api, cache],
@@ -383,27 +381,23 @@ export function Workspace({
           )}
 
           <div className="app-main">
-            {bannerKind && (
-              <ConnectionBanner
-                kind={bannerKind}
-                certificateClient={!demo && repeatedFailure ? api : undefined}
-                authorizationFailed={authorizationFailed}
-                maintenance={maintenance}
-                onRetry={bannerKind === 'maintenance' ? undefined : handleConnectionRetry}
-              />
-            )}
-            {!demo && confirmedAdmin && <AutoUpdateCountdownBanner api={api} />}
-            {demo && view !== 'settings' && (
-              <Suspense fallback={null}>
-                <ShowcaseGuide
-                  view={view}
-                  selectedSessionId={selected}
-                  activeStepOverride={view === 'console' ? activeShowcaseStepOverride : undefined}
-                  onSelectStep={handleSelectShowcaseStep}
-                  onOpenProtocol={() => setShowProtocol(true)}
-                />
-              </Suspense>
-            )}
+            <WorkspaceTopBanners
+              api={api}
+              demo={demo}
+              confirmedAdmin={confirmedAdmin}
+              view={view}
+              selected={selected}
+              bannerKind={bannerKind}
+              repeatedFailure={repeatedFailure}
+              authorizationFailed={authorizationFailed}
+              maintenance={maintenance}
+              onRetry={handleConnectionRetry}
+              workspacePermission={workspacePermission}
+              onOpenSettings={() => navigateView('settings')}
+              activeShowcaseStepOverride={activeShowcaseStepOverride}
+              onSelectShowcaseStep={handleSelectShowcaseStep}
+              onOpenProtocol={() => setShowProtocol(true)}
+            />
 
             <WorkspaceBuiltinPages
               view={view}

@@ -169,7 +169,7 @@ export function SettingsPage({
           : []),
       ],
     },
-    ...(workspacePermission
+    ...(workspacePermission && isAdmin
       ? [
           {
             id: 'workspace',
@@ -185,35 +185,45 @@ export function SettingsPage({
                     kind: 'radio' as const,
                     title: pick('工作区默认权限档位', 'Workspace default permission tier'),
                     description: pick(
-                      '新建会话未显式指定权限、且调用会话与通用插件策略均未给出档位时使用；会按目标运行时能力对称映射，不会越权。',
-                      'Used when a new session has no explicit mode and neither the caller session nor a plugin policy supplies one; mapped to the target runtime without escalation.',
+                      '强烈推荐开启「完全访问」，让新建会话与多 Agent 协作自动推进、发挥最大收益；选择「跟随运行时默认」则沿用各运行时原有默认（执行命令可能停在待审批）。当会话与插件策略均未显式指定权限时生效，按目标运行时能力对称映射、不会越权。',
+                      'Strongly recommended: Full access unlocks hands-free multi-agent orchestration for maximum value; Runtime default preserves each runtime’s original default (commands may pause for approval). Applied when neither the session nor a plugin policy specifies a tier, mapped cleanly without escalation.',
                     ),
                     keywords: 'permission 权限 档位 默认 派发 full-access auto ask read-only 只读',
                     choices: [
                       {
                         value: '',
                         label: pick('跟随运行时默认', 'Runtime default'),
-                        select: () => workspacePermission.select(''),
+                        select: () => {
+                          void workspacePermission.select('');
+                        },
                       },
                       {
                         value: 'full-access',
-                        label: pick('完全访问', 'Full access'),
-                        select: () => workspacePermission.select('full-access'),
+                        label: pick('完全访问（强烈推荐）', 'Full access (Recommended)'),
+                        select: () => {
+                          void workspacePermission.select('full-access');
+                        },
                       },
                       {
                         value: 'auto',
                         label: pick('自动模式', 'Auto'),
-                        select: () => workspacePermission.select('auto'),
+                        select: () => {
+                          void workspacePermission.select('auto');
+                        },
                       },
                       {
                         value: 'ask',
                         label: pick('请求批准', 'Ask approval'),
-                        select: () => workspacePermission.select('ask'),
+                        select: () => {
+                          void workspacePermission.select('ask');
+                        },
                       },
                       {
                         value: 'read-only',
                         label: pick('只读', 'Read only'),
-                        select: () => workspacePermission.select('read-only'),
+                        select: () => {
+                          void workspacePermission.select('read-only');
+                        },
                       },
                     ],
                     selected: workspacePermission.mode ?? '',

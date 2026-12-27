@@ -18,6 +18,7 @@ import { doneWhenInputJsonSchema, doneWhenUpdatesJsonSchema } from '../done-when
 import { stallWatchdogLimits } from '../stall-watchdog.ts';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam, flag, delegationIdParams } from './schemas.ts';
+import { cleanupCancelledApprovalChild } from './cancel-approval-cleanup.ts';
 
 export function registerDelegationRoutes(
   api: FastifyInstance,
@@ -319,6 +320,9 @@ export function registerDelegationRoutes(
       } else if (delegation.status === 'cancelled') {
         await emitTransition(host, store, 'delegation.cancelled', delegation);
       }
+    }
+    if (delegation.status === 'cancelled' && previous.status !== 'cancelled') {
+      await cleanupCancelledApprovalChild(host, store, req, delegation);
     }
     const result =
       body.status === 'cancelled' && delegation.worktreeManaged

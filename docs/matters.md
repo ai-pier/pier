@@ -263,7 +263,7 @@ git branch -d feat/api-cache
 
 - **默认继承基础环境**：省略 `--agent`、`--cwd`、`--device` 时自动继承主控的运行时、工作目录与设备。
 - **同设备同运行时完整继承**：当目标运行时与设备均与主控一致时，同步继承主控的 `provider`、当前 `model` 与 `effort`（若未显式覆写）。
-- **跨运行时 / 跨设备对称权限映射（绝不静默提权）**：跨运行时或跨设备派发时，系统不会盲目拷贝不兼容的 `provider`/`model`/`effort`，而是按权限语义分层（`full` / `auto` / `plan` / `ask` / `deny`）把主控当前 `permissionMode`（或事项可选默认策略 `pier matter create --permission-mode full-access|auto|ask`）对称映射为目标运行时支持的同级模式，且**严禁把低权限静默提升为高危/需二次确认的完全访问模式**。
+- **跨运行时 / 跨设备对称权限映射（绝不静默提权）**：跨运行时或跨设备派发时，系统不会盲目拷贝不兼容的 `provider`/`model`/`effort`，而是按权限语义分层（`full` / `auto` / `plan` / `ask` / `deny`）把主控当前 `permissionMode`（或事项可选默认策略 `pier matter create --permission-mode full-access|auto|ask`，新建事项表单亦提供一键开启本事项或工作区默认 `full-access` 的显式强推荐条，未点击时保持运行时原默认）对称映射为目标运行时支持的同级模式，且**严禁把低权限静默提升为高危/需二次确认的完全访问模式**；若某条被取消的托管子会话恰好卡在 `waiting-approval`（且无其他未结托管共用），`matter cancel` 会自动中断或拒绝该僵尸审批（运行中子会话仍完整保留），避免阻塞后续 `runtime-broker` 热重载。
 - **MCP 能力自动协商**：CLI 派发时默认省略 `--mcp`，Pier 会自动探测目标运行时的 `creationCapabilities.pierMcp`——支持动态会话 MCP 的运行时自动挂载 `read-write` MCP，而不支持动态会话 MCP 的桌面运行时也会平滑派发（通过 CLI 读写事项），不会报错中断。
 
 日常默认沿用主控同款运行时即可；仅在用户明确指定或任务明显需要特定特长时按需切换（切换前先用 `pier workspace-devices` / `workspace_devices` 与 `pier doctor` 确认目标设备与能力）：

@@ -21,6 +21,7 @@ import { PierConfirmDialog } from '../../../../packages/react/src/primitives/Pie
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import { MatterCreateForm } from './MatterCreateForm.tsx';
+import type { WorkspaceJsonRequester } from './MatterPermissionRecommendCallout.tsx';
 import { MatterHandoverModal } from './handover-modal.tsx';
 import { mc, formatCopy } from './i18n.ts';
 import {
@@ -162,6 +163,8 @@ export function MatterDrawer({
   selectedSessionId,
   runtimes = [],
   isEn = false,
+  isAdmin = false,
+  hostRequest,
   matterId,
   initialTab,
   createParentId,
@@ -180,6 +183,8 @@ export function MatterDrawer({
   selectedSessionId?: string;
   runtimes?: readonly RuntimeSource[];
   isEn?: boolean;
+  isAdmin?: boolean;
+  hostRequest?: WorkspaceJsonRequester;
   matterId: string;
   initialTab?: DrawerTab;
   createParentId?: string | null;
@@ -633,6 +638,8 @@ export function MatterDrawer({
             selectedSessionId={selectedSessionId}
             runtimes={runtimes}
             isEn={isEn}
+            isAdmin={isAdmin}
+            hostRequest={hostRequest}
             createParentId={effectiveCreateParentId}
             error={error}
             onError={setError}

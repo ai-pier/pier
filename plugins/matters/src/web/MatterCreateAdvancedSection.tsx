@@ -86,7 +86,10 @@ export function MatterCreateAdvancedSection({
             value={permissionMode}
             options={[
               { value: '', label: isEn ? 'Follow default' : '跟随默认' },
-              { value: 'full-access', label: isEn ? 'Full access' : '完全访问' },
+              {
+                value: 'full-access',
+                label: isEn ? 'Full access (Recommended)' : '完全访问（强烈推荐）',
+              },
               { value: 'auto', label: isEn ? 'Auto' : '自动模式' },
               { value: 'ask', label: isEn ? 'Ask approval' : '请求批准' },
               { value: 'read-only', label: isEn ? 'Read only' : '只读' },

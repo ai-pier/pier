@@ -180,6 +180,8 @@ export function MatterOverlayHost({
           selectedSessionId={host.getState().selectedSessionId}
           runtimes={host.getState().runtimes}
           isEn={isEn}
+          isAdmin={host.getState().principalRole === 'admin'}
+          hostRequest={host.request}
           matterId={active}
           initialTab={activeInitialTab}
           createParentId={parent}
