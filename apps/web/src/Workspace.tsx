@@ -385,6 +385,12 @@ export function Workspace({
               api={api}
               demo={demo}
               confirmedAdmin={confirmedAdmin}
+              showPermissionPrompt={
+                !demo &&
+                confirmedAdmin &&
+                view === 'console' &&
+                (isMobileViewport ? mobileLayer === 'list' : !selected)
+              }
               view={view}
               selected={selected}
               bannerKind={bannerKind}

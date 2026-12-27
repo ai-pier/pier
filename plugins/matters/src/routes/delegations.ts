@@ -18,7 +18,7 @@ import { doneWhenInputJsonSchema, doneWhenUpdatesJsonSchema } from '../done-when
 import { stallWatchdogLimits } from '../stall-watchdog.ts';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam, flag, delegationIdParams } from './schemas.ts';
-import { cleanupCancelledApprovalChild } from './cancel-approval-cleanup.ts';
+import { cleanupCancelledApprovalChild } from '../cancel-approval-cleanup.ts';
 
 export function registerDelegationRoutes(
   api: FastifyInstance,

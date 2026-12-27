@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { PierError, type Approval, type Detail } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
-import type { MatterDelegation } from '../model.ts';
-import type { MattersStoreLike } from '../store-types.ts';
+import type { MatterDelegation } from './model.ts';
+import type { MattersStoreLike } from './store-types.ts';
 
 export interface CancelApprovalCleanupResult {
   action: 'skipped' | 'interrupted' | 'declined' | 'failed';

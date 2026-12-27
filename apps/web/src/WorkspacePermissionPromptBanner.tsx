@@ -105,7 +105,7 @@ export function WorkspacePermissionPromptBanner({
     <div
       className="permission-prompt-banner"
       role="region"
-      aria-label={pick('默认权限建议', 'Recommended default permission')}
+      aria-label={pick('工作区完全访问引导', 'Workspace full-access recommendation')}
       data-testid="workspace-permission-prompt"
       data-state="prompt"
     >

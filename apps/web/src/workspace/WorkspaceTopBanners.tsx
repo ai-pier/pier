@@ -13,6 +13,7 @@ export function WorkspaceTopBanners({
   api,
   demo,
   confirmedAdmin,
+  showPermissionPrompt,
   view,
   selected,
   bannerKind,
@@ -29,6 +30,7 @@ export function WorkspaceTopBanners({
   api: PierClient;
   demo?: DemoSource;
   confirmedAdmin: boolean;
+  showPermissionPrompt: boolean;
   view: string;
   selected?: string;
   bannerKind?: Parameters<typeof ConnectionBanner>[0]['kind'];
@@ -54,7 +56,7 @@ export function WorkspaceTopBanners({
         />
       )}
       {!demo && confirmedAdmin && <AutoUpdateCountdownBanner api={api} />}
-      {!demo && confirmedAdmin && view === 'console' && (
+      {showPermissionPrompt && (
         <WorkspacePermissionPromptBanner
           workspacePermission={workspacePermission}
           onOpenSettings={onOpenSettings}
