@@ -3,7 +3,7 @@ import { type FastifyRequest } from 'fastify';
 import { pluginManagementRoutes } from '../plugin-management-routes.ts';
 import { runtimeManagementRoutes } from '../runtime-management-routes.ts';
 import { workspaceRestartRoutes } from '../workspace-restart-routes.ts';
-import { normalizeSourceIssueSeverity, PierError, type SourceIssue } from '@ai-pier/core';
+import { PierError } from '@ai-pier/core';
 import type { ConsumedPluginStreamTicket } from '@ai-pier/core/plugin';
 import { authorizedAsset } from '../plugin-server.ts';
 import { checkRequestOrigin, matchesServiceToken } from '../hub-policy.ts';
@@ -18,7 +18,6 @@ export function registerAuthentication(
     policy,
     pluginManagement,
     runtimeManagement,
-    directory,
     workspaceRestart,
     journal,
     allowedOrigins,
@@ -268,29 +267,8 @@ export function registerAuthentication(
       workspaceRestart,
     );
   if (runtimeManagement)
-    runtimeManagementRoutes(
-      api,
-      requireAdmin,
-      runtimeManagement,
-      workspaceRestart,
-      () => collectRuntimeFailures(),
-      async () => {
-        const summary = await directory.freshCachedSummary();
-        const remote = summary.issues.filter((issue): issue is SourceIssue & { deviceId: string } =>
-          Boolean(issue.deviceId),
-        );
-        if (!remote.length) return [];
-        const paired = hub ? await hub.store.list().catch(() => []) : [];
-        const nameById = new Map(paired.map((device) => [device.id, device.name]));
-        return remote.map((issue) => ({
-          deviceId: issue.deviceId,
-          deviceName: nameById.get(issue.deviceId) ?? issue.deviceId,
-          agent: issue.agent,
-          ...(issue.code && { code: issue.code }),
-          error: issue.message,
-          severity: normalizeSourceIssueSeverity(issue.code, issue.severity),
-        }));
-      },
+    runtimeManagementRoutes(api, requireAdmin, runtimeManagement, workspaceRestart, () =>
+      collectRuntimeFailures(),
     );
   workspaceRestartRoutes(api, requireAdmin, workspaceRestart);
 }

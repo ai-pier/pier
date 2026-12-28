@@ -110,12 +110,21 @@ export interface DiagnosticSessionFocus {
   lookupError?: string;
 }
 
+export interface DiagnosticUplinkErrorInfo {
+  id: string;
+  name?: string;
+  origin: string;
+  connection: string;
+  lastError: DeviceConnectionError;
+}
+
 export interface DiagnosticDaemonInfo {
   version: string;
   role: 'hub' | 'node';
   online: boolean;
   connection?: string;
   hubLastError?: DeviceConnectionError;
+  uplinkErrors?: DiagnosticUplinkErrorInfo[];
   daemonReachable?: boolean;
   daemonError?: string;
   daemonHttpError?: string;
@@ -145,6 +154,7 @@ export interface DiagnosticBundle {
     online: boolean;
     connection?: string;
     hubLastError?: DeviceConnectionError;
+    uplinkErrors?: DiagnosticUplinkErrorInfo[];
     daemonReachable?: boolean;
     daemonError?: string;
     daemonHttpError?: string;
@@ -364,19 +374,28 @@ export async function buildDiagnosticBundle(
   const logs = logResult?.entries ?? [];
   const logSources = logResult?.sources;
 
-  const hubLastError = input.daemonInfo.hubLastError
-    ? {
-        code: input.daemonInfo.hubLastError.code,
-        message: clampSingleLine(redactDiagnosticText(input.daemonInfo.hubLastError.message), 240),
-        ...(input.daemonInfo.hubLastError.hint && {
-          hint: clampSingleLine(redactDiagnosticText(input.daemonInfo.hubLastError.hint), 240),
-        }),
-        at: input.daemonInfo.hubLastError.at,
-        ...(input.daemonInfo.hubLastError.httpStatus !== undefined && {
-          httpStatus: input.daemonInfo.hubLastError.httpStatus,
-        }),
-      }
-    : undefined;
+  const sanitizeConnError = (err: DeviceConnectionError): DeviceConnectionError => ({
+    code: err.code,
+    message: clampSingleLine(redactDiagnosticText(err.message), 240),
+    ...(err.hint && { hint: clampSingleLine(redactDiagnosticText(err.hint), 240) }),
+    at: err.at,
+    ...(err.httpStatus !== undefined && { httpStatus: err.httpStatus }),
+  });
+
+  const hubLastError =
+    isAdmin && input.daemonInfo.hubLastError
+      ? sanitizeConnError(input.daemonInfo.hubLastError)
+      : undefined;
+  const uplinkErrors =
+    isAdmin && input.daemonInfo.uplinkErrors?.length
+      ? input.daemonInfo.uplinkErrors.map((item) => ({
+          id: item.id,
+          ...(item.name && { name: clampSingleLine(redactDiagnosticText(item.name), 120) }),
+          origin: clampSingleLine(redactDiagnosticText(item.origin), 200),
+          connection: item.connection,
+          lastError: sanitizeConnError(item.lastError),
+        }))
+      : undefined;
 
   const environment: DiagnosticBundle['environment'] = {
     version: input.daemonInfo.version,
@@ -387,6 +406,7 @@ export async function buildDiagnosticBundle(
     online: input.daemonInfo.online,
     ...(input.daemonInfo.connection && { connection: input.daemonInfo.connection }),
     ...(hubLastError && { hubLastError }),
+    ...(uplinkErrors && { uplinkErrors }),
     ...(input.daemonInfo.daemonReachable !== undefined && {
       daemonReachable: input.daemonInfo.daemonReachable,
     }),

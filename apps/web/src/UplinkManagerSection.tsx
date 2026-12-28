@@ -206,6 +206,16 @@ export function UplinkManagerSection({
                     )}
                     {item.policy.allowPlugins && <span>· {pick('允许插件', 'Plugins')}</span>}
                   </div>
+                  {item.enabled && item.lastError && (
+                    <div
+                      role="alert"
+                      className="uplink-last-error"
+                      data-testid={`uplink-last-error-${item.id}`}
+                    >
+                      <strong>{item.lastError.message}</strong>
+                      {item.lastError.hint && <p>{item.lastError.hint}</p>}
+                    </div>
+                  )}
                 </div>
 
                 {isEditing && editing ? (

@@ -117,10 +117,10 @@ export interface DeviceCallOptions {
   signal?: AbortSignal;
 }
 
-export interface DeviceHubPublicPinResolver {
-  (origin: string, originSource?: SuggestedOriginSource): string | undefined;
-  activePin?: () => string | undefined;
-}
+export type DeviceHubPublicPinResolver = (
+  origin: string,
+  originSource?: SuggestedOriginSource,
+) => string | undefined;
 
 export class DeviceHub {
   private readonly links = new Map<string, Link>();
@@ -146,12 +146,6 @@ export class DeviceHub {
   /** Static SPKI pin when configured globally; origin-scoped resolvers require `publicPinForOrigin`. */
   get publicPin(): string | undefined {
     return typeof this.publicPinSource === 'string' ? this.publicPinSource : undefined;
-  }
-  /** Active TLS SPKI pin currently advertised by this Hub (LAN TLS or static public cert). */
-  activePublicPin(): string | undefined {
-    if (!this.publicPinSource) return undefined;
-    if (typeof this.publicPinSource === 'string') return this.publicPinSource;
-    return this.publicPinSource.activePin?.();
   }
   /** Resolve the exact SPKI pin bound to `origin`, or `undefined` when no pin applies. */
   publicPinForOrigin(origin: string, originSource?: SuggestedOriginSource): string | undefined {

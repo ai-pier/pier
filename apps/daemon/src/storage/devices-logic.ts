@@ -8,7 +8,13 @@ import {
   type Session,
   type SessionList,
 } from '@ai-pier/core';
-import type { JoinedHub, PairedDevice, PendingPair, RemoteOperationRoute } from './types.ts';
+import type {
+  JoinedHub,
+  PairedDevice,
+  PendingPair,
+  RemoteOperationRoute,
+  VerifiedDeviceEndpoint,
+} from './types.ts';
 
 export const deviceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export const INVITATION_TTL_MS = 600_000;
@@ -87,9 +93,34 @@ export function normalizeDeviceMetadata(meta: {
   return { platform, nodeVersion };
 }
 
-export function normalizeVerifiedPin(pin: string): string | undefined {
+export function normalizeVerifiedPin(pin: string | null | undefined): string | null {
+  if (!pin) return null;
   const trimmed = pin.trim().slice(0, 128);
-  return trimmed || undefined;
+  return trimmed || null;
+}
+
+export function normalizeVerifiedOrigin(origin: string | null | undefined): string | null {
+  if (!origin) return null;
+  const trimmed = origin.trim().slice(0, 2048);
+  return trimmed || null;
+}
+
+export function resolveStoredEndpoint(
+  primary?: VerifiedDeviceEndpoint,
+  fallback?: VerifiedDeviceEndpoint,
+): { update: boolean; origin: string | null; pin: string | null } {
+  const chosen =
+    primary && (primary.origin !== undefined || primary.pin !== undefined)
+      ? primary
+      : fallback && (fallback.origin !== undefined || fallback.pin !== undefined)
+        ? fallback
+        : undefined;
+  if (!chosen) return { update: false, origin: null, pin: null };
+  return {
+    update: true,
+    origin: normalizeVerifiedOrigin(chosen.origin),
+    pin: normalizeVerifiedPin(chosen.pin),
+  };
 }
 
 export function mergeDeviceSnapshot(
@@ -219,6 +250,7 @@ export interface RawDeviceRow {
   owner_id: unknown;
   platform: unknown;
   node_version: unknown;
+  last_verified_origin?: unknown;
   last_verified_pin?: unknown;
   maintenance?: unknown;
   last_seen: unknown;
@@ -235,6 +267,7 @@ export function mapDeviceRow(row: RawDeviceRow): PairedDevice {
     ...(row.owner_id ? { ownerId: String(row.owner_id) } : {}),
     ...(row.platform ? { platform: String(row.platform) } : {}),
     ...(row.node_version ? { nodeVersion: String(row.node_version) } : {}),
+    ...(row.last_verified_origin ? { lastVerifiedOrigin: String(row.last_verified_origin) } : {}),
     ...(row.last_verified_pin ? { lastVerifiedPin: String(row.last_verified_pin) } : {}),
     ...(row.last_seen ? { lastSeen: String(row.last_seen) } : {}),
     sessions: JSON.parse(String(row.sessions)) as Session[],

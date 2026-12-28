@@ -137,7 +137,7 @@ export interface RuntimeManagementIssue {
   readonly origin?: 'load' | 'catalog';
 }
 
-export type RuntimeLocalEnvironmentStatus = 'ready' | 'missing' | 'incompatible';
+export type RuntimeLocalEnvironmentStatus = 'ready' | 'missing' | 'incompatible' | 'unknown';
 
 export interface RuntimeLocalEnvironment {
   readonly status: RuntimeLocalEnvironmentStatus;

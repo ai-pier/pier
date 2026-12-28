@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { PierService } from '../packages/core/src/service.ts';
+import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
+import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { createRuntimeLocalProber } from '../apps/daemon/src/runtime-local-probe.ts';
 import { createRuntimeManagement } from '../apps/daemon/src/runtime-management.ts';
+import { collectHubRemoteRuntimeIssues } from '../apps/daemon/src/runtime-remote-issues.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
 
 async function createFakeBin(dir: string, name: string, script: string): Promise<string> {
   const file = join(dir, name);
@@ -13,7 +20,7 @@ async function createFakeBin(dir: string, name: string, script: string): Promise
   return file;
 }
 
-test('createRuntimeLocalProber detects ready, missing, incompatible CLIs, agy-app fs probe, and TTL cache', async (t) => {
+test('createRuntimeLocalProber detects ready, missing, incompatible CLIs, requires real agy-app markers (E2), and respects TTL/invalidate', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-rt-probe-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -44,89 +51,174 @@ test('createRuntimeLocalProber detects ready, missing, incompatible CLIs, agy-ap
   const gemini = await prober.probe('gemini');
   assert.equal(gemini?.status, 'missing');
 
-  const agyApp = await prober.probe('agy-app');
-  assert.equal(agyApp?.status, 'ready');
-
-  // Verify caching within TTL: removing agyHome still returns cached 'ready' until invalidated or TTL expires.
-  await rm(agyHome, { recursive: true, force: true });
-  assert.equal((await prober.probe('agy-app'))?.status, 'ready');
-
-  prober.invalidate();
+  // E2: an empty ~/.gemini/antigravity directory must NOT be classified as ready
   assert.equal((await prober.probe('agy-app'))?.status, 'missing');
 
-  // Recreate agyHome and advance past TTL -> detects ready again.
-  await mkdir(agyHome, { recursive: true });
-  clock += 31_000;
+  // Adding a genuine Antigravity marker (`brain`) makes it ready after invalidate
+  await mkdir(join(agyHome, 'brain'), { recursive: true });
+  prober.invalidate();
   assert.equal((await prober.probe('agy-app'))?.status, 'ready');
+
+  // Cached within TTL even after marker removal
+  await rm(join(agyHome, 'brain'), { recursive: true, force: true });
+  assert.equal((await prober.probe('agy-app'))?.status, 'ready');
+
+  // Expires after TTL -> missing again
+  clock += 31_000;
+  assert.equal((await prober.probe('agy-app'))?.status, 'missing');
 });
 
-test('createRuntimeManagement attaches localEnvironment to uninstalled builtins and surfaces remoteIssues separately', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'pier-rt-mgmt-local-'));
-  const state = join(root, 'state');
-  await mkdir(state, { recursive: true });
+test('P1-4: SIGTERM-ignoring CLI is force-killed with SIGKILL, temp dir is cleaned, in-flight probes deduplicate, and mkdtemp failure fails closed', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-rt-probe-p14-'));
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.PIER_RUNTIME_CONFIG;
+  const binDir = join(root, 'bin');
+  const tempRoot = join(root, 'probe-tmp');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(tempRoot, { recursive: true });
 
-  const manage = await createRuntimeManagement({
-    state,
-    env,
-    active: () => [],
-    liveIssues: () => [
-      {
-        agent: 'codex',
-        code: 'remote_broken',
-        message: 'Remote codex error should not attach to local row',
-        deviceId: '11111111-1111-4111-8111-111111111111',
-      },
-    ],
-    remoteIssues: () => [
-      {
-        deviceId: '11111111-1111-4111-8111-111111111111',
-        deviceName: 'JGVF74XWF6',
-        agent: 'traex',
-        code: 'traex_home_unconfirmed',
-        error: 'Traex home directory not confirmed',
-        severity: 'error',
-      },
-    ],
-    probeLocalEnvironment: async (id) => {
-      if (id === 'codex') {
-        return {
-          status: 'ready',
-          detectedVersion: '1.2.3',
-          summary: 'Local CLI ready (1.2.3)',
-          summaryZh: '本机已就绪 (1.2.3)',
-        };
-      }
-      if (id === 'claude') {
-        return {
-          status: 'incompatible',
-          summary: 'Local CLI probe failed',
-          summaryZh: '本机 CLI 探测异常',
-        };
-      }
-      return {
-        status: 'missing',
-        summary: 'Local CLI not detected',
-        summaryZh: '未检测到本机 CLI',
-      };
+  const pidFile = join(root, 'child.pid');
+  const countFile = join(root, 'invocations.log');
+  await createFakeBin(
+    binDir,
+    'codex',
+    `#!/bin/sh\necho "$$" > "${pidFile}"\necho "hit" >> "${countFile}"\ntrap '' TERM\nsleep 30\n`,
+  );
+
+  const { mkdirSync } = await import('node:fs');
+  let seq = 0;
+  const proberReal = createRuntimeLocalProber({
+    env: { PATH: `${binDir}:/usr/bin:/bin` },
+    platform: 'linux',
+    timeoutMs: 150,
+    killGraceMs: 100,
+    createIsolatedDir: () => {
+      const dir = join(tempRoot, `iso-${++seq}`);
+      mkdirSync(dir, { recursive: true });
+      return dir;
     },
   });
 
-  const inventory = await manage();
-  const codex = inventory.entries.find((e) => e.id === 'codex');
-  const claude = inventory.entries.find((e) => e.id === 'claude');
-  const gemini = inventory.entries.find((e) => e.id === 'gemini');
+  const startedAt = Date.now();
+  // Concurrent calls for the same runtimeId deduplicate to a single child invocation.
+  const [r1, r2] = await Promise.all([proberReal.probe('codex'), proberReal.probe('codex')]);
+  const elapsed = Date.now() - startedAt;
 
-  assert.equal(codex?.localEnvironment?.status, 'ready');
-  assert.equal(codex?.localEnvironment?.detectedVersion, '1.2.3');
-  assert.equal(codex?.issue, undefined, 'remote issue must not pollute local runtime row');
-  assert.equal(claude?.localEnvironment?.status, 'incompatible');
-  assert.equal(gemini?.localEnvironment?.status, 'missing');
+  assert.equal(r1?.status, 'incompatible');
+  assert.equal(r2?.status, 'incompatible');
+  assert.ok(
+    elapsed >= 200,
+    `Expected child to actually hit timeout + SIGKILL grace, took ${elapsed}ms`,
+  );
+  assert.ok(elapsed < 4000, `Expected bounded SIGKILL reaping, took ${elapsed}ms`);
 
-  assert.equal(inventory.remoteIssues?.length, 1);
-  assert.equal(inventory.remoteIssues?.[0]?.deviceName, 'JGVF74XWF6');
-  assert.equal(inventory.remoteIssues?.[0]?.agent, 'traex');
+  // Verify single invocation (in-flight deduplication)
+  const hits = (await readFile(countFile, 'utf8')).trim().split('\n').filter(Boolean);
+  assert.equal(hits.length, 1);
+
+  // Verify child process was actually reaped (no lingering zombie/sleep)
+  const childPid = Number((await readFile(pidFile, 'utf8')).trim());
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  let alive = true;
+  try {
+    process.kill(childPid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
+  }
+  assert.equal(alive, false, `Expected child pid ${childPid} to be killed and reaped`);
+
+  // Verify isolated temp directory was cleaned up completely
+  assert.deepEqual(await readdir(tempRoot), []);
+
+  // Verify mkdtemp failure fails closed (status: 'unknown', diagnostic logged, never falls back to shared tmpdir)
+  const diagnostics: Array<{ event: string; fields: Record<string, unknown> }> = [];
+  const failClosedProber = createRuntimeLocalProber({
+    env: { PATH: binDir },
+    platform: 'linux',
+    createIsolatedDir: () => {
+      throw new Error('EACCES: cannot create temp dir');
+    },
+    onDiagnostic: (event, fields) => diagnostics.push({ event, fields }),
+  });
+  const unknownRes = await failClosedProber.probe('codex');
+  assert.equal(unknownRes?.status, 'unknown');
+  assert.equal(
+    diagnostics.some((d) => d.event === 'mkdtemp_failed'),
+    true,
+  );
+});
+
+test('P1-3: cold start and SessionDirectory summary invalidation reliably surface remote device runtime issues from single Hub store source', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-rt-p13-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // Seed persisted remote device snapshot with traex issue, then close store to simulate cold start.
+  const remoteId = randomUUID();
+  {
+    const seedStore = new DevicesStore(root, 'Hub-Cold');
+    seedStore.enroll(remoteId, 'JGVF74XWF6', 'tok-remote');
+    seedStore.snapshot(
+      remoteId,
+      [],
+      [
+        {
+          agent: 'traex',
+          code: 'traex_home_unconfirmed',
+          message: 'Traex home directory not confirmed',
+          severity: 'error',
+        },
+      ],
+    );
+    seedStore.close();
+  }
+
+  // Brand-new instance cold start: call GET /api/runtime-management immediately without directory.read()
+  const store = new DevicesStore(root, 'Hub-Cold');
+  const journal = new SendJournal(root);
+  const hub = new DeviceHub(store);
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.PIER_RUNTIME_CONFIG;
+  const runtimeManagement = await createRuntimeManagement({
+    state: root,
+    env,
+    active: () => [],
+    probeLocalEnvironment: async () => ({
+      status: 'missing',
+      summary: 'Local CLI not detected',
+      summaryZh: '未检测到本机 CLI',
+    }),
+    remoteIssues: () => collectHubRemoteRuntimeIssues(hub),
+  });
+  const app = buildServer({
+    service: new PierService([], () => true),
+    journal,
+    hub,
+    runtimeManagement,
+  });
+  t.after(async () => {
+    await app.close();
+    journal.close();
+    store.close();
+  });
+
+  const res = await app.inject({
+    method: 'GET',
+    url: '/api/runtime-management',
+    headers: { authorization: `Bearer ${journal.token}` },
+  });
+  assert.equal(res.statusCode, 200);
+  const body = res.json() as {
+    entries: Array<{ id: string; issue?: unknown }>;
+    remoteIssues?: Array<{ deviceId: string; deviceName: string; agent: string; code?: string }>;
+  };
+  assert.equal(body.remoteIssues?.length, 1);
+  assert.equal(body.remoteIssues?.[0]?.deviceId, remoteId);
+  assert.equal(body.remoteIssues?.[0]?.deviceName, 'JGVF74XWF6');
+  assert.equal(body.remoteIssues?.[0]?.agent, 'traex');
+  assert.equal(body.remoteIssues?.[0]?.code, 'traex_home_unconfirmed');
+  assert.equal(
+    body.entries.find((e) => e.id === 'traex')?.issue,
+    undefined,
+    'Remote issue must never pollute local runtime entries',
+  );
 });

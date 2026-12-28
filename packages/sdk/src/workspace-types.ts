@@ -26,6 +26,8 @@ export interface PierDevice {
   lastSeen?: string;
   online: boolean;
   pinOutdated?: boolean;
+  /** Admin-only: origin where this device last verified its pairing/pin. */
+  lastVerifiedOrigin?: string;
   maintenance?: DeviceMaintenance;
 }
 

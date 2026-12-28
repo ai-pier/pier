@@ -1,5 +1,6 @@
-import { execFile } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { accessSync, constants, existsSync, mkdtempSync, readdirSync, statSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir as osHomedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type { RuntimeLocalEnvironment } from './runtime-catalog.ts';
@@ -14,17 +15,31 @@ const CLI_BINARIES: Readonly<Record<string, string>> = {
   opencode: 'opencode',
 };
 
+const AGY_APP_HOME_MARKERS = [
+  'brain',
+  'conversations',
+  'code_tracker',
+  'daemon',
+  'user_settings.pb',
+] as const;
+
 const DEFAULT_TTL_MS = 30_000;
 const DEFAULT_TIMEOUT_MS = 1_500;
+const DEFAULT_KILL_GRACE_MS = 200;
+const MAX_CAPTURE_BYTES = 64 * 1024;
 const VERSION_PATTERN = /\b\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?\b/;
 
 export interface RuntimeLocalProberOptions {
   env?: NodeJS.ProcessEnv;
   ttlMs?: number;
   timeoutMs?: number;
+  killGraceMs?: number;
   platform?: NodeJS.Platform;
   homedir?: string;
   now?: () => number;
+  onDiagnostic?: (event: string, fields: Record<string, unknown>) => void;
+  /** Test seam: override temp dir creation for fail-closed tests. */
+  createIsolatedDir?: () => string;
 }
 
 export interface RuntimeLocalProber {
@@ -81,18 +96,29 @@ function extractVersion(output: string): string | undefined {
   return matched ? matched[0] : undefined;
 }
 
+type ProbeOutcome =
+  | { kind: 'ok'; version?: string }
+  | { kind: 'failed'; reason: string }
+  | { kind: 'unknown'; reason: string };
+
 async function runVersionProbe(
   binaryPath: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
+  killGraceMs: number,
   platform: NodeJS.Platform,
-): Promise<{ ok: boolean; version?: string }> {
-  let isolatedDir: string | undefined;
+  createIsolatedDir: () => string,
+  onDiagnostic?: (event: string, fields: Record<string, unknown>) => void,
+): Promise<ProbeOutcome> {
+  let isolatedDir: string;
   try {
-    isolatedDir = mkdtempSync(join(tmpdir(), 'pier-rt-probe-'));
-  } catch {
-    isolatedDir = tmpdir();
+    isolatedDir = createIsolatedDir();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    onDiagnostic?.('mkdtemp_failed', { error: reason });
+    return { kind: 'unknown', reason: 'isolated_dir_failed' };
   }
+
   const isolatedEnv: NodeJS.ProcessEnv = {
     PATH: env.PATH ?? env.Path ?? '',
     ...(env.PATHEXT && { PATHEXT: env.PATHEXT }),
@@ -104,37 +130,119 @@ async function runVersionProbe(
     XDG_CACHE_HOME: isolatedDir,
     NO_COLOR: '1',
   };
+
   try {
-    return await new Promise<{ ok: boolean; version?: string }>((resolve) => {
-      execFile(
-        binaryPath,
-        ['--version'],
-        {
-          cwd: isolatedDir,
-          env: isolatedEnv,
-          timeout: timeoutMs,
-          maxBuffer: 64 * 1024,
-          windowsHide: true,
-          ...(platform === 'win32' && /\.(?:cmd|bat)$/i.test(binaryPath) ? { shell: true } : {}),
-        },
-        (error, stdout, stderr) => {
-          if (error) {
-            resolve({ ok: false });
+    return await new Promise<ProbeOutcome>((resolve) => {
+      const useProcessGroup = platform !== 'win32';
+      const child = spawn(binaryPath, ['--version'], {
+        cwd: isolatedDir,
+        env: isolatedEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: useProcessGroup,
+        windowsHide: true,
+        ...(platform === 'win32' && /\.(?:cmd|bat)$/i.test(binaryPath) ? { shell: true } : {}),
+      });
+
+      let settled = false;
+      let timedOut = false;
+      let capturedBytes = 0;
+      const chunks: Buffer[] = [];
+      let killTimer: NodeJS.Timeout | undefined;
+
+      const killTree = (signal: NodeJS.Signals) => {
+        if (useProcessGroup && child.pid) {
+          try {
+            process.kill(-child.pid, signal);
             return;
+          } catch {
+            /* fall back to direct child signal */
           }
-          const combined = `${stdout ?? ''}\n${stderr ?? ''}`;
-          resolve({ ok: true, version: extractVersion(combined) });
-        },
-      );
+        }
+        try {
+          child.kill(signal);
+        } catch {
+          /* process may have already exited */
+        }
+      };
+
+      const appendChunk = (chunk: Buffer) => {
+        if (capturedBytes >= MAX_CAPTURE_BYTES) return;
+        const remaining = MAX_CAPTURE_BYTES - capturedBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        chunks.push(slice);
+        capturedBytes += slice.length;
+      };
+      child.stdout?.on('data', appendChunk);
+      child.stderr?.on('data', appendChunk);
+
+      const finish = (outcome: ProbeOutcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(softTimer);
+        if (killTimer) clearTimeout(killTimer);
+        resolve(outcome);
+      };
+
+      const softTimer = setTimeout(() => {
+        timedOut = true;
+        killTree('SIGTERM');
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            killTree('SIGKILL');
+          }
+        }, killGraceMs);
+        killTimer.unref();
+      }, timeoutMs);
+      softTimer.unref();
+
+      child.once('error', (error) => {
+        if (child.pid === undefined) {
+          finish({ kind: 'failed', reason: error.message });
+        }
+      });
+
+      child.once('close', (code, signal) => {
+        if (timedOut || signal !== null || code !== 0) {
+          finish({
+            kind: 'failed',
+            reason: timedOut ? 'timeout' : signal ? `signal:${signal}` : `exit:${String(code)}`,
+          });
+          return;
+        }
+        const combined = Buffer.concat(chunks).toString('utf8');
+        finish({ kind: 'ok', version: extractVersion(combined) });
+      });
     });
   } finally {
-    if (isolatedDir && isolatedDir !== tmpdir()) {
-      try {
-        rmSync(isolatedDir, { recursive: true, force: true });
-      } catch {
-        /* best-effort cleanup */
-      }
+    try {
+      await rm(isolatedDir, { recursive: true, force: true });
+    } catch (error) {
+      onDiagnostic?.('cleanup_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
+  }
+}
+
+function hasValidAgyAppHome(dir: string): boolean {
+  try {
+    if (!statSync(dir).isDirectory()) return false;
+    return AGY_APP_HOME_MARKERS.some((marker) => existsSync(join(dir, marker)));
+  } catch {
+    return false;
+  }
+}
+
+function hasValidDesktopBundle(target: string, platform: NodeJS.Platform): boolean {
+  try {
+    const st = statSync(target);
+    if (!st.isDirectory()) return false;
+    if (platform === 'darwin') {
+      return existsSync(join(target, 'Contents'));
+    }
+    return readdirSync(target).length > 0;
+  } catch {
+    return false;
   }
 }
 
@@ -143,20 +251,27 @@ function probeAgyApp(
   platform: NodeJS.Platform,
   home: string,
 ): RuntimeLocalEnvironment {
-  const candidates: string[] = [
-    env.PIER_AGY_APP_HOME?.trim() || join(home, '.gemini', 'antigravity'),
-  ];
-  if (platform === 'darwin') {
-    candidates.push('/Applications/Antigravity.app', join(home, 'Applications', 'Antigravity.app'));
-  } else if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA?.trim();
-    if (localAppData) candidates.push(join(localAppData, 'Programs', 'Antigravity'));
-  } else {
-    candidates.push('/usr/share/antigravity');
+  const dataHome = env.PIER_AGY_APP_HOME?.trim() || join(home, '.gemini', 'antigravity');
+  if (dataHome && hasValidAgyAppHome(dataHome)) {
+    return {
+      status: 'ready',
+      summary: 'Local desktop app detected',
+      summaryZh: '本机已就绪',
+    };
   }
 
-  for (const target of candidates) {
-    if (target && existsSync(target)) {
+  const appBundles: string[] = [];
+  if (platform === 'darwin') {
+    appBundles.push('/Applications/Antigravity.app', join(home, 'Applications', 'Antigravity.app'));
+  } else if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) appBundles.push(join(localAppData, 'Programs', 'Antigravity'));
+  } else {
+    appBundles.push('/usr/share/antigravity');
+  }
+
+  for (const target of appBundles) {
+    if (target && hasValidDesktopBundle(target, platform)) {
       return {
         status: 'ready',
         summary: 'Local desktop app detected',
@@ -179,10 +294,17 @@ export function createRuntimeLocalProber(
   const env = options.env ?? process.env;
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   const platform = options.platform ?? process.platform;
   const home = options.homedir ?? osHomedir();
   const now = options.now ?? (() => Date.now());
+  const onDiagnostic = options.onDiagnostic;
+  const createIsolatedDir =
+    options.createIsolatedDir ?? (() => mkdtempSync(join(tmpdir(), 'pier-rt-probe-')));
+
   const cache = new Map<string, { value: RuntimeLocalEnvironment; expiresAt: number }>();
+  const inFlight = new Map<string, Promise<RuntimeLocalEnvironment | undefined>>();
+  let generation = 0;
 
   async function probeUncached(runtimeId: string): Promise<RuntimeLocalEnvironment | undefined> {
     if (runtimeId === 'agy-app') {
@@ -200,8 +322,25 @@ export function createRuntimeLocalProber(
         hintZh: '请先在本机安装对应 CLI 后再安装此运行时',
       };
     }
-    const result = await runVersionProbe(binaryPath, env, timeoutMs, platform);
-    if (!result.ok) {
+    const result = await runVersionProbe(
+      binaryPath,
+      env,
+      timeoutMs,
+      killGraceMs,
+      platform,
+      createIsolatedDir,
+      onDiagnostic,
+    );
+    if (result.kind === 'unknown') {
+      return {
+        status: 'unknown',
+        summary: 'Unable to probe local CLI environment',
+        summaryZh: '无法完成本机 CLI 探测',
+        hint: 'Check temporary directory permissions and try again.',
+        hintZh: '请检查本机临时目录权限后重试',
+      };
+    }
+    if (result.kind === 'failed') {
       return {
         status: 'incompatible',
         summary: 'Local CLI probe failed',
@@ -225,13 +364,27 @@ export function createRuntimeLocalProber(
       if (cached && cached.expiresAt > ts) {
         return cached.value;
       }
-      const value = await probeUncached(runtimeId);
-      if (value) {
-        cache.set(runtimeId, { value, expiresAt: ts + ttlMs });
-      }
-      return value;
+      const existing = inFlight.get(runtimeId);
+      if (existing) return existing;
+
+      const gen = generation;
+      const promise = probeUncached(runtimeId)
+        .then((value) => {
+          if (value && gen === generation) {
+            cache.set(runtimeId, { value, expiresAt: now() + ttlMs });
+          }
+          return value;
+        })
+        .finally(() => {
+          if (inFlight.get(runtimeId) === promise) {
+            inFlight.delete(runtimeId);
+          }
+        });
+      inFlight.set(runtimeId, promise);
+      return promise;
     },
     invalidate() {
+      generation += 1;
       cache.clear();
     },
   };

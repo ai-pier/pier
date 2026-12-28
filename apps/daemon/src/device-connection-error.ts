@@ -1,4 +1,5 @@
 import type { DeviceConnectionError } from '@ai-pier/core';
+import { clampSingleLine, redactDiagnosticText } from './diagnostic-redaction.ts';
 
 const TLS_UNTRUSTED_CODES = new Set([
   'DEPTH_ZERO_SELF_SIGNED_CERT',
@@ -56,30 +57,35 @@ function extractRawMessage(error: unknown): string {
   return '';
 }
 
-function sanitizeErrorSummary(raw: string): string {
-  const cleaned = raw
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, 'Basic [REDACTED]')
+/** Sanitize a Hub/Uplink origin to protocol + host + port only (never userinfo, query, or fragment). */
+export function sanitizeConnectionOrigin(origin?: string): string | undefined {
+  if (!origin) return undefined;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+export function sanitizeConnectionErrorText(raw: string, maxChars = 180): string {
+  if (!raw) return '';
+  const stripped = raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer <redacted>')
+    .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, 'Basic <redacted>')
+    .replace(/(https?:\/\/)([^/\s@]+)@/gi, '$1<redacted>@')
+    .replace(/(https?:\/\/[^\s?#]+)\?[^\s#'"]+/gi, '$1?<redacted>')
     .replace(
-      /((?:token|password|secret|authorization|auth|key|code)=)[^\s&;,'"()]+/gi,
-      '$1[REDACTED]',
-    )
-    .replace(/(https?:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@')
-    .replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return '';
-  return cleaned.length > 180 ? `${cleaned.slice(0, 177)}...` : cleaned;
+      /(\b(?:token|password|passwd|secret|authorization|auth|api[_-]?key|code|pin)\s*[:=]\s*)[^\s&;,'"()]+/gi,
+      '$1<redacted>',
+    );
+  return clampSingleLine(redactDiagnosticText(stripped), maxChars);
 }
 
 function formatOriginSuffix(origin?: string): string {
-  if (!origin) return '';
-  try {
-    const parsed = new URL(origin);
-    return `（${parsed.origin}）`;
-  } catch {
-    return '';
-  }
+  const safe = sanitizeConnectionOrigin(origin);
+  return safe ? `（${safe}）` : '';
 }
 
 export function deviceConnectionErrorFromHttpStatus(
@@ -164,7 +170,7 @@ export function classifyDeviceConnectionError(
     };
   }
 
-  const summary = sanitizeErrorSummary(rawMessage);
+  const summary = sanitizeConnectionErrorText(rawMessage);
   return {
     code: 'hub_connect_failed',
     message: summary ? `连接汇总中心失败${suffix}：${summary}` : `连接汇总中心失败${suffix}。`,

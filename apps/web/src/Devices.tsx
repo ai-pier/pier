@@ -1,7 +1,7 @@
 import { maintenanceLabel, type SuggestedOriginSource } from '@ai-pier/core';
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { PierClient } from '@ai-pier/sdk';
+import type { PierClient, PierDevice } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
 import { useConfirm } from './ConfirmDialog.tsx';
 import { useLocale } from './i18n.tsx';
@@ -54,11 +54,19 @@ async function copyText(value: string): Promise<boolean> {
 
 function nodeConnectionLabel(
   state: 'disconnected' | 'connecting' | 'connected' | 'revoked' | undefined,
+  pick: (zh: string, en: string) => string,
 ): string {
-  if (state === 'connected') return '已连接';
-  if (state === 'connecting') return '连接中';
-  if (state === 'revoked') return '配对已被中心移除';
-  return '未连接';
+  if (state === 'connected') return pick('已连接', 'Connected');
+  if (state === 'connecting') return pick('连接中', 'Connecting');
+  if (state === 'revoked') return pick('配对已被中心移除', 'Removed by Hub');
+  return pick('未连接', 'Disconnected');
+}
+
+interface PairCodeTargetContext {
+  deviceId: string;
+  deviceName: string;
+  pinOutdated: boolean;
+  matchedOrigin?: string;
 }
 
 export function Devices({
@@ -85,7 +93,7 @@ export function Devices({
   const [invitation, setInvitation] = useState('');
   const [copied, setCopied] = useState(false);
   const [copiedPairCmd, setCopiedPairCmd] = useState(false);
-  const [pairCodeReconnectPin, setPairCodeReconnectPin] = useState(false);
+  const [pairCodeTarget, setPairCodeTarget] = useState<PairCodeTargetContext | null>(null);
   const [editing, setEditing] = useState<{ id: string; name: string }>();
 
   const trimmedOrigin = origin.trim();
@@ -102,11 +110,22 @@ export function Devices({
     },
   });
   const pairCode = useMutation({
-    mutationFn: () => {
-      if (!canIssuePairing) {
-        return Promise.reject(new Error('请先开启局域网 HTTPS 入口或填写非回环 HTTPS 地址。'));
+    mutationFn: (opts?: { origin?: string; target?: PairCodeTargetContext | null }) => {
+      const targetOrigin = opts?.origin?.trim() || trimmedOrigin;
+      if (!targetOrigin || (!opts?.origin && isLoopbackOrigin(targetOrigin))) {
+        return Promise.reject(
+          new Error(
+            pick(
+              '请先开启局域网 HTTPS 入口或填写非回环 HTTPS 地址。',
+              'Enable LAN HTTPS or enter a non-loopback HTTPS address first.',
+            ),
+          ),
+        );
       }
-      return client.createDevicePairCode({ origin: trimmedOrigin });
+      return client.createDevicePairCode({ origin: targetOrigin });
+    },
+    onSuccess: (_data, vars) => {
+      setPairCodeTarget(vars?.target ?? null);
     },
   });
   const enableLan = useMutation({
@@ -334,8 +353,7 @@ export function Devices({
                     onClick={() => {
                       if (!canIssuePairing) return;
                       setCopiedPairCmd(false);
-                      setPairCodeReconnectPin(false);
-                      pairCode.mutate();
+                      pairCode.mutate({ target: null });
                     }}
                   >
                     生成命令行一键接入码
@@ -343,13 +361,28 @@ export function Devices({
                 </div>
                 {pairCode.data && (
                   <div className="device-invitation" data-testid="devices-pair-command-box">
-                    {pairCodeReconnectPin && (
+                    {pairCodeTarget && (
                       <p
                         className="device-pin-reconnect-hint"
                         role="status"
                         data-testid="devices-pin-reconnect-hint"
                       >
-                        在离线设备上执行以下命令即可原地刷新证书指纹，保留原设备与所有会话，无需解绑。
+                        <strong data-testid="devices-pair-target-device">
+                          {pick(
+                            `目标设备：${pairCodeTarget.deviceName}`,
+                            `Target device: ${pairCodeTarget.deviceName}`,
+                          )}
+                        </strong>
+                        {' · '}
+                        {pairCodeTarget.matchedOrigin
+                          ? pick(
+                              `已按原接入入口（${pairCodeTarget.matchedOrigin}）生成命令；作为普通采集节点执行即可原地刷新配对并保留会话。若原为本地 Hub 上行模式（Uplink），请附加 --keep-local-hub。`,
+                              `Generated for its verified entry (${pairCodeTarget.matchedOrigin}); run on a regular collector node to refresh pairing in place and keep sessions. For Multi-Hub Uplink mode, append --keep-local-hub.`,
+                            )
+                          : pick(
+                              '未记录历史接入入口，请先确认上方工作区地址与原连接方式一致；若原为本地 Hub 上行模式（Uplink），请附加 --keep-local-hub。',
+                              'No recorded entry origin for this device. Confirm the workspace address above matches its original link; for Multi-Hub Uplink mode, append --keep-local-hub.',
+                            )}
                       </p>
                     )}
                     <label>
@@ -427,11 +460,19 @@ export function Devices({
                           rename.reset();
                           setEditing(undefined);
                         }}
-                        onRequestReconnect={(isPinOutdated) => {
-                          if (!canIssuePairing) return;
+                        onRequestReconnect={(targetDevice: PierDevice) => {
+                          const matchedOrigin = targetDevice.lastVerifiedOrigin;
+                          if (!matchedOrigin && !canIssuePairing) return;
                           setCopiedPairCmd(false);
-                          setPairCodeReconnectPin(isPinOutdated);
-                          pairCode.mutate();
+                          pairCode.mutate({
+                            ...(matchedOrigin && { origin: matchedOrigin }),
+                            target: {
+                              deviceId: targetDevice.id,
+                              deviceName: targetDevice.name,
+                              pinOutdated: Boolean(targetDevice.pinOutdated),
+                              ...(matchedOrigin && { matchedOrigin }),
+                            },
+                          });
                         }}
                         onRevoke={async (target) => {
                           const accepted = await confirm({
@@ -455,8 +496,9 @@ export function Devices({
             ) : (
               <div>
                 <p data-testid="node-hub-connection-status">
-                  已加入工作区：{devices.data.hub?.origin} ·{' '}
-                  {nodeConnectionLabel(devices.data.hub?.connection)}
+                  {pick('已加入工作区：', 'Joined workspace: ')}
+                  {devices.data.hub?.origin} ·{' '}
+                  {nodeConnectionLabel(devices.data.hub?.connection, pick)}
                 </p>
                 {devices.data.hub?.lastError && (
                   <div

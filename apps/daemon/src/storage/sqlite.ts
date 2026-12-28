@@ -45,14 +45,14 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     get name() {
       return store.name;
     },
-    async issueInvitation(ownerId, consoleUrl) {
-      return store.issueInvitation(ownerId, consoleUrl);
+    async issueInvitation(ownerId, consoleUrl, endpoint) {
+      return store.issueInvitation(ownerId, consoleUrl, endpoint);
     },
-    async redeem(code, id, name, token) {
-      return store.redeem(code, id, name, token);
+    async redeem(code, id, name, token, endpoint) {
+      return store.redeem(code, id, name, token, endpoint);
     },
-    async enroll(id, name, token, ownerId) {
-      return store.enroll(id, name, token, ownerId);
+    async enroll(id, name, token, ownerId, endpoint) {
+      return store.enroll(id, name, token, ownerId, endpoint);
     },
     async authorized(id, token) {
       return store.authorized(id, token);
@@ -69,8 +69,8 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async updateMetadata(id, meta) {
       store.updateMetadata(id, meta);
     },
-    async setLastVerifiedPin(id, pin) {
-      store.setLastVerifiedPin(id, pin);
+    async setLastVerifiedPin(id, pin, origin) {
+      store.setLastVerifiedPin(id, pin, origin);
     },
     async pruneOffline(maxAgeMs, isOnline) {
       return store.pruneOffline(maxAgeMs, isOnline);

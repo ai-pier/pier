@@ -2,12 +2,18 @@ import type { Session, SessionList } from '@ai-pier/core';
 import type { MaybePromise } from './types.ts';
 import type { UplinkStorageAsync, UplinkStorageInput } from './uplink-types.ts';
 
+export interface VerifiedDeviceEndpoint {
+  origin?: string | null;
+  pin?: string | null;
+}
+
 export interface PairedDevice {
   id: string;
   name: string;
   ownerId?: string;
   platform?: string;
   nodeVersion?: string;
+  lastVerifiedOrigin?: string;
   lastVerifiedPin?: string;
   maintenance?: import('@ai-pier/core').DeviceMaintenance;
   lastSeen?: string;
@@ -53,18 +59,24 @@ export type RemoteOperationRouteOutcome = 'confirm' | 'release_transient';
 export interface DevicesStorage extends UplinkStorageAsync {
   readonly id: string;
   readonly name: string;
-  issueInvitation(ownerId?: string, consoleUrl?: string): Promise<string>;
+  issueInvitation(
+    ownerId?: string,
+    consoleUrl?: string,
+    endpoint?: VerifiedDeviceEndpoint,
+  ): Promise<string>;
   redeem(
     code: string,
     id: string,
     name: string,
     token: string,
+    endpoint?: VerifiedDeviceEndpoint,
   ): Promise<{ hubId: string; consoleUrl?: string }>;
   enroll(
     id: string,
     name: string,
     token: string,
     ownerId?: string,
+    endpoint?: VerifiedDeviceEndpoint,
   ): Promise<{ hubId: string; ownerId?: string }>;
   authorized(id: string, token: string): Promise<boolean>;
   snapshot(id: string, sessions: Session[], issues: SessionList['issues']): Promise<void>;
@@ -74,7 +86,7 @@ export interface DevicesStorage extends UplinkStorageAsync {
   ): Promise<{ previous?: Session; ownerId?: string } | undefined>;
   setMaintenance(id: string, value?: PairedDevice['maintenance']): Promise<void>;
   updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }): Promise<void>;
-  setLastVerifiedPin?(id: string, pin: string): Promise<void>;
+  setLastVerifiedPin?(id: string, pin: string | null, origin?: string | null): Promise<void>;
   pruneOffline(
     maxAgeMs: number,
     isOnline: (id: string) => boolean,
@@ -118,18 +130,24 @@ export type DevicesStoreInput =
   | ({
       readonly id: string;
       readonly name: string;
-      issueInvitation(ownerId?: string, consoleUrl?: string): MaybePromise<string>;
+      issueInvitation(
+        ownerId?: string,
+        consoleUrl?: string,
+        endpoint?: VerifiedDeviceEndpoint,
+      ): MaybePromise<string>;
       redeem(
         code: string,
         id: string,
         name: string,
         token: string,
+        endpoint?: VerifiedDeviceEndpoint,
       ): MaybePromise<{ hubId: string; consoleUrl?: string }>;
       enroll(
         id: string,
         name: string,
         token: string,
         ownerId?: string,
+        endpoint?: VerifiedDeviceEndpoint,
       ): MaybePromise<{ hubId: string; ownerId?: string }>;
       authorized(id: string, token: string): MaybePromise<boolean>;
       snapshot(id: string, sessions: Session[], issues: SessionList['issues']): MaybePromise<void>;
@@ -142,7 +160,11 @@ export type DevicesStoreInput =
         id: string,
         meta: { platform?: string; nodeVersion?: string },
       ): MaybePromise<void>;
-      setLastVerifiedPin?(id: string, pin: string): MaybePromise<void>;
+      setLastVerifiedPin?(
+        id: string,
+        pin: string | null,
+        origin?: string | null,
+      ): MaybePromise<void>;
       pruneOffline(
         maxAgeMs: number,
         isOnline: (id: string) => boolean,

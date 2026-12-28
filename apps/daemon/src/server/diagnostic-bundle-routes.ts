@@ -8,7 +8,9 @@ import {
   type DiagnosticPluginInfo,
   type DiagnosticRuntimeBrokerInfo,
   type DiagnosticRuntimeInfo,
+  type DiagnosticUplinkErrorInfo,
 } from '../diagnostic-bundle.ts';
+import { sanitizeConnectionOrigin } from '../device-connection-error.ts';
 import { readDiagnosticPromptPrefix } from '../permission-defaults.ts';
 import { readUpgrade, type UpgradeState } from '../upgrade-state.ts';
 import type { ServerContext } from '../server.ts';
@@ -225,27 +227,43 @@ export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: Se
       const joined = context.hub ? await context.hub.store.joined() : undefined;
       const role: 'hub' | 'node' = joined ? 'node' : 'hub';
       const connection = joined ? (context.node?.status() ?? 'disconnected') : undefined;
-      const hubLastError = joined ? context.node?.lastConnectionError() : undefined;
+      const hubLastError = isAdmin && joined ? context.node?.lastConnectionError() : undefined;
       const online = joined ? connection === 'connected' : true;
 
       let deviceCount: number | undefined;
       let onlineDeviceCount: number | undefined;
+      let uplinkErrors: DiagnosticUplinkErrorInfo[] | undefined;
       let plugins: DiagnosticPluginInfo[] | undefined;
       let runtimes: DiagnosticRuntimeInfo[] | undefined;
       let runtimeBroker: DiagnosticRuntimeBrokerInfo | undefined;
       let upgradeState: UpgradeState | undefined;
 
       if (isAdmin) {
-        const [devices, adminPlugins, adminRuntimes, brokerInfo] = await Promise.all([
+        const [devices, adminPlugins, adminRuntimes, brokerInfo, uplinks] = await Promise.all([
           context.hub ? context.hub.store.list().catch(() => []) : Promise.resolve([]),
           collectAdminPlugins(context),
           collectAdminRuntimes(context),
           collectAdminRuntimeBroker(context),
+          context.uplinkManager
+            ? context.uplinkManager.listSummaries().catch(() => [])
+            : Promise.resolve([]),
         ]);
         if (context.hub) {
           deviceCount = devices.length;
           onlineDeviceCount = devices.filter((device) => context.hub!.online(device.id)).length;
         }
+        const failedUplinks: DiagnosticUplinkErrorInfo[] = [];
+        for (const item of uplinks) {
+          if (!item.lastError) continue;
+          failedUplinks.push({
+            id: item.id,
+            ...(item.name && { name: item.name }),
+            origin: sanitizeConnectionOrigin(item.origin) ?? item.origin,
+            connection: item.connection,
+            lastError: item.lastError,
+          });
+        }
+        if (failedUplinks.length > 0) uplinkErrors = failedUplinks;
         plugins = adminPlugins;
         runtimes = adminRuntimes;
         runtimeBroker = brokerInfo;
@@ -265,6 +283,7 @@ export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: Se
           online,
           ...(connection && { connection }),
           ...(hubLastError && { hubLastError }),
+          ...(uplinkErrors && { uplinkErrors }),
           daemonReachable: true,
           ...(deviceCount !== undefined && { deviceCount }),
           ...(onlineDeviceCount !== undefined && { onlineDeviceCount }),

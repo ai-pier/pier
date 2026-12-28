@@ -273,6 +273,8 @@ export function registerDoctorCommand(cli: CliContext) {
           url: base,
           upgrade: readUpgrade(config.state),
           maintenance: workspace.maintenance,
+          ...(workspace.hub && { hub: workspace.hub }),
+          ...(workspace.uplinks?.length && { uplinks: workspace.uplinks }),
           devices: workspace.devices,
           runtimes,
           ...(runtimeBroker &&

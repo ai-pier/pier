@@ -3,7 +3,6 @@ import { hostname } from 'node:os';
 import { PierError, type Session, type SessionList } from '@ai-pier/core';
 import {
   assertCanJoinHub,
-  assertDeviceOwnerCompatible,
   assertHubNotJoined,
   assertValidDeviceId,
   createPendingPair,
@@ -13,15 +12,15 @@ import {
   mapDeviceRow,
   mergeDeviceSnapshot,
   normalizeDeviceMetadata,
+  normalizeVerifiedOrigin,
   normalizeVerifiedPin,
   parseEventCursorValue,
   selectOfflineDevicesToPrune,
-  validateDeviceIdentity,
   validateDeviceName,
-  validateEnrollInput,
   validateExistingPendingPair,
   type RawDeviceRow,
 } from './devices-logic.ts';
+import { pgEnrollDevice, pgRedeemDevice } from './postgres-device-enroll.ts';
 import { pgRegisterOperationRoute, pgSettleOperationRoute } from './remote-operation-routes.ts';
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
@@ -37,6 +36,7 @@ import type {
   StoredHubUplink,
   UpdateStoredHubUplinkPatch,
   UpsertHubUplinkInput,
+  VerifiedDeviceEndpoint,
 } from './types.ts';
 
 export class PostgresDevicesStorage implements DevicesStorage {
@@ -88,19 +88,25 @@ export class PostgresDevicesStorage implements DevicesStorage {
     return { known: true, ownerId: this.ownerCache.get(id) };
   }
 
-  async issueInvitation(ownerId?: string, consoleUrl?: string): Promise<string> {
+  async issueInvitation(
+    ownerId?: string,
+    consoleUrl?: string,
+    endpoint?: VerifiedDeviceEndpoint,
+  ): Promise<string> {
     assertHubNotJoined(await this.joined(), 'issue');
     const code = generateCredential();
     const owner = ownerId?.trim() || null;
     const normalizedConsole = consoleUrl?.trim() || null;
+    const origin = normalizeVerifiedOrigin(endpoint?.origin);
+    const pin = normalizeVerifiedPin(endpoint?.pin);
     const now = Date.now();
     await this.runner.query(
       `DELETE FROM ${this.tables.deviceInvitations} WHERE expires <= $1 OR redeemed_at IS NOT NULL`,
       [now],
     );
     await this.runner.query(
-      `INSERT INTO ${this.tables.deviceInvitations} (hash, expires, owner_id, console_url, redeemed_at) VALUES ($1, $2, $3, $4, NULL)`,
-      [digestSecret(code), now + INVITATION_TTL_MS, owner, normalizedConsole],
+      `INSERT INTO ${this.tables.deviceInvitations} (hash, expires, owner_id, console_url, origin, pin, redeemed_at) VALUES ($1, $2, $3, $4, $5, $6, NULL)`,
+      [digestSecret(code), now + INVITATION_TTL_MS, owner, normalizedConsole, origin, pin],
     );
     return code;
   }
@@ -110,76 +116,19 @@ export class PostgresDevicesStorage implements DevicesStorage {
     id: string,
     name: string,
     token: string,
+    fallbackEndpoint?: VerifiedDeviceEndpoint,
   ): Promise<{ hubId: string; consoleUrl?: string }> {
     assertHubNotJoined(await this.joined(), 'redeem');
-    const hubId = this.id;
-    const trimmedName = validateDeviceIdentity(id, hubId, name);
-    const codeHash = digestSecret(code);
-    const tokenHash = digestSecret(token);
-    const now = Date.now();
-
-    const result = await this.runner.transaction(async (tx) => {
-      const existingRes = await tx.query<{
-        token_hash: string;
-        pair_hash: string | null;
-        owner_id: string | null;
-      }>(
-        `SELECT token_hash, pair_hash, owner_id FROM ${this.tables.devices} WHERE id = $1 FOR UPDATE`,
-        [id],
-      );
-      const existing = existingRes.rows[0];
-      if (existing && existing.token_hash === tokenHash && existing.pair_hash === codeHash) {
-        return { hubId, ownerId: existing.owner_id ?? undefined, consoleUrl: undefined };
-      }
-
-      const claimed = await tx.query<{ owner_id: string | null; console_url: string | null }>(
-        `UPDATE ${this.tables.deviceInvitations}
-            SET redeemed_at = $2
-          WHERE hash = $1 AND redeemed_at IS NULL AND expires > $2
-         RETURNING owner_id, console_url`,
-        [codeHash, now],
-      );
-      if (claimed.rows.length === 0) {
-        const recheck = await tx.query<{
-          token_hash: string;
-          pair_hash: string | null;
-          owner_id: string | null;
-        }>(`SELECT token_hash, pair_hash, owner_id FROM ${this.tables.devices} WHERE id = $1`, [
-          id,
-        ]);
-        const latest = recheck.rows[0];
-        if (latest && latest.token_hash === tokenHash && latest.pair_hash === codeHash) {
-          return { hubId, ownerId: latest.owner_id ?? undefined, consoleUrl: undefined };
-        }
-        if (existing || latest) {
-          throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
-        }
-        throw new PierError('pair_expired', '配对码无效、已使用或已过期。', 410);
-      }
-
-      const inviteOwner = claimed.rows[0].owner_id ?? null;
-      const inviteConsoleUrl = claimed.rows[0].console_url ?? undefined;
-      if (existing) {
-        assertDeviceOwnerCompatible(existing.owner_id, inviteOwner);
-        await tx.query(
-          `UPDATE ${this.tables.devices} SET name = $1, token_hash = $2, pair_hash = $3 WHERE id = $4`,
-          [trimmedName, tokenHash, codeHash, id],
-        );
-        return { hubId, ownerId: existing.owner_id ?? undefined, consoleUrl: inviteConsoleUrl };
-      }
-
-      const inserted = await tx.query<{ id: string }>(
-        `INSERT INTO ${this.tables.devices} (id, name, token_hash, pair_hash, owner_id)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (id) DO NOTHING
-         RETURNING id`,
-        [id, trimmedName, tokenHash, codeHash, inviteOwner],
-      );
-      if (inserted.rows.length === 0) {
-        throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
-      }
-      return { hubId, ownerId: inviteOwner ?? undefined, consoleUrl: inviteConsoleUrl };
-    });
+    const result = await pgRedeemDevice(
+      this.runner,
+      this.tables,
+      this.id,
+      code,
+      id,
+      name,
+      token,
+      fallbackEndpoint,
+    );
     this.ownerCache.set(id, result.ownerId);
     return { hubId: result.hubId, ...(result.consoleUrl && { consoleUrl: result.consoleUrl }) };
   }
@@ -189,35 +138,21 @@ export class PostgresDevicesStorage implements DevicesStorage {
     name: string,
     token: string,
     ownerId?: string,
+    endpoint?: VerifiedDeviceEndpoint,
   ): Promise<{ hubId: string; ownerId?: string }> {
     assertHubNotJoined(await this.joined(), 'enroll');
-    const hubId = this.id;
-    const { trimmedName, owner } = validateEnrollInput(id, hubId, name, ownerId);
-    const tokenHash = digestSecret(token);
-
-    const enrolledOwner = await this.runner.transaction(async (tx) => {
-      const existingRes = await tx.query<{ owner_id: string | null }>(
-        `SELECT owner_id FROM ${this.tables.devices} WHERE id = $1 FOR UPDATE`,
-        [id],
-      );
-      const existing = existingRes.rows[0];
-      if (existing) {
-        assertDeviceOwnerCompatible(existing.owner_id, owner);
-        await tx.query(
-          `UPDATE ${this.tables.devices} SET name = $1, token_hash = $2, pair_hash = NULL WHERE id = $3`,
-          [trimmedName, tokenHash, id],
-        );
-        return existing.owner_id ?? undefined;
-      }
-      await tx.query(
-        `INSERT INTO ${this.tables.devices} (id, name, token_hash, pair_hash, owner_id)
-         VALUES ($1, $2, $3, NULL, $4)`,
-        [id, trimmedName, tokenHash, owner],
-      );
-      return owner ?? undefined;
-    });
-    this.ownerCache.set(id, enrolledOwner);
-    return { hubId, ...(owner && { ownerId: owner }) };
+    const result = await pgEnrollDevice(
+      this.runner,
+      this.tables,
+      this.id,
+      id,
+      name,
+      token,
+      ownerId,
+      endpoint,
+    );
+    this.ownerCache.set(id, result.enrolledOwner);
+    return { hubId: result.hubId, ...(result.ownerId && { ownerId: result.ownerId }) };
   }
 
   async authorized(id: string, token: string): Promise<boolean> {
@@ -288,12 +223,18 @@ export class PostgresDevicesStorage implements DevicesStorage {
     );
   }
 
-  async setLastVerifiedPin(id: string, pin: string): Promise<void> {
-    const normalized = normalizeVerifiedPin(pin);
-    if (!normalized) return;
+  async setLastVerifiedPin(id: string, pin: string | null, origin?: string | null): Promise<void> {
+    const normalizedPin = normalizeVerifiedPin(pin);
+    if (origin !== undefined) {
+      await this.runner.query(
+        `UPDATE ${this.tables.devices} SET last_verified_origin = $1, last_verified_pin = $2 WHERE id = $3`,
+        [normalizeVerifiedOrigin(origin), normalizedPin, id],
+      );
+      return;
+    }
     await this.runner.query(
       `UPDATE ${this.tables.devices} SET last_verified_pin = $1 WHERE id = $2`,
-      [normalized, id],
+      [normalizedPin, id],
     );
   }
 
@@ -316,19 +257,16 @@ export class PostgresDevicesStorage implements DevicesStorage {
   }
 
   async list(ownerId?: string): Promise<PairedDevice[]> {
+    const cols =
+      'id, name, owner_id, platform, node_version, last_verified_origin, last_verified_pin, maintenance, last_seen, sessions, issues';
     const res =
       ownerId !== undefined
         ? await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-            `SELECT id, name, owner_id, platform, node_version, last_verified_pin, maintenance, last_seen, sessions, issues
-               FROM ${this.tables.devices}
-              WHERE owner_id = $1
-              ORDER BY name, id`,
+            `SELECT ${cols} FROM ${this.tables.devices} WHERE owner_id = $1 ORDER BY name, id`,
             [ownerId],
           )
         : await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-            `SELECT id, name, owner_id, platform, node_version, last_verified_pin, maintenance, last_seen, sessions, issues
-               FROM ${this.tables.devices}
-              ORDER BY name, id`,
+            `SELECT ${cols} FROM ${this.tables.devices} ORDER BY name, id`,
           );
     const devices = res.rows.map((row) => mapDeviceRow(row));
     for (const device of devices) {
@@ -339,9 +277,8 @@ export class PostgresDevicesStorage implements DevicesStorage {
 
   async get(id: string): Promise<PairedDevice | undefined> {
     const res = await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-      `SELECT id, name, owner_id, platform, node_version, last_verified_pin, maintenance, last_seen, sessions, issues
-         FROM ${this.tables.devices}
-        WHERE id = $1`,
+      `SELECT id, name, owner_id, platform, node_version, last_verified_origin, last_verified_pin, maintenance, last_seen, sessions, issues
+         FROM ${this.tables.devices} WHERE id = $1`,
       [id],
     );
     if (!res.rows[0]) {

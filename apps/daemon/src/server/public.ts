@@ -18,6 +18,7 @@ import {
   deviceEnrollBodySchema,
 } from './schemas.ts';
 import { passwordHash, verifyPasswordHash } from './access-helpers.ts';
+import { resolveRequestVerifiedEndpoint } from './request-origin.ts';
 import type { ServerContext } from '../server.ts';
 export function registerPublicRoutes({
   storage,
@@ -34,6 +35,8 @@ export function registerPublicRoutes({
   expected,
   executeAgentTool,
   authenticateSessionMcp,
+  trustForwardedPrefix,
+  publicBasePath,
 }: ServerContext) {
   // The opaque preview frame renders vetted DOM instructions. Only its dedicated worker runs guest JS.
   // Allow blob: frames for first-party application/pdf artifact previews created by the web UI.
@@ -175,14 +178,18 @@ export function registerPublicRoutes({
         },
       },
       async (req) => {
+        const fallbackEndpoint = resolveRequestVerifiedEndpoint(req, {
+          hub,
+          trustForwardedPrefix,
+          publicBasePath,
+        });
         const result = await hub.store.redeem(
           req.body.code,
           req.body.deviceId,
           req.body.name,
           req.body.token,
+          fallbackEndpoint,
         );
-        const activePin = hub.activePublicPin();
-        if (activePin) await hub.store.setLastVerifiedPin?.(req.body.deviceId, activePin);
         if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
         return result;
       },
@@ -218,14 +225,18 @@ export function registerPublicRoutes({
         } else {
           throw new PierError('unauthorized', '当前服务未启用直接登录入网或凭证无效。', 401);
         }
+        const endpoint = resolveRequestVerifiedEndpoint(req, {
+          hub,
+          trustForwardedPrefix,
+          publicBasePath,
+        });
         const result = await hub.store.enroll(
           req.body.deviceId,
           deviceName,
           req.body.token,
           ownerId,
+          endpoint,
         );
-        const activePin = hub.activePublicPin();
-        if (activePin) await hub.store.setLastVerifiedPin?.(req.body.deviceId, activePin);
         if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
         return {
           ...result,
@@ -252,8 +263,14 @@ export function registerPublicRoutes({
             if (await hub.store.joined())
               throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
             if (hub.busy(id)) throw new PierError('device_connected', '此设备已有连接。', 409);
-            const activePin = hub.activePublicPin();
-            if (activePin) await hub.store.setLastVerifiedPin?.(id, activePin);
+            const endpoint = resolveRequestVerifiedEndpoint(req, {
+              hub,
+              trustForwardedPrefix,
+              publicBasePath,
+            });
+            if (endpoint?.origin) {
+              await hub.store.setLastVerifiedPin?.(id, endpoint.pin ?? null, endpoint.origin);
+            }
           },
         },
         (socket, req) => {

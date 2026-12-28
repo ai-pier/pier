@@ -1,9 +1,5 @@
 import { readFileSync } from 'node:fs';
-import {
-  normalizeSourceIssueSeverity,
-  type SessionMcpProvider,
-  type SourceIssue,
-} from '@ai-pier/core';
+import type { SessionMcpProvider } from '@ai-pier/core';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { pierMcpServers } from '@ai-pier/sdk';
 import {
@@ -35,6 +31,7 @@ import {
   type RuntimeLoadFailure,
 } from './runtime-load.ts';
 import { createRuntimeManagement } from './runtime-management.ts';
+import { collectHubRemoteRuntimeIssues } from './runtime-remote-issues.ts';
 import { splitRuntimeEntries } from './runtimes.ts';
 import { buildServer } from './server.ts';
 import { SqliteSessionOwnershipStore } from './session-ownership-store.ts';
@@ -208,28 +205,16 @@ export async function runServeCommand({
         else console.warn('pier.quota.read_failed', JSON.stringify(fields));
       },
     });
+    let runtimeLog:
+      | ((level: 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void)
+      | undefined;
     const runtimeManagement = await createRuntimeManagement({
       state: config.state,
       env: process.env,
       active: () => service.runtimeSources(),
       liveIssues: () => resolveLiveCatalogIssues(service, storage.events),
-      remoteIssues: async () => {
-        const issues = await resolveLiveCatalogIssues(service, storage.events);
-        const remote = issues.filter((issue): issue is SourceIssue & { deviceId: string } =>
-          Boolean(issue.deviceId),
-        );
-        if (!remote.length) return [];
-        const paired = await hub.store.list().catch(() => []);
-        const nameById = new Map(paired.map((device) => [device.id, device.name]));
-        return remote.map((issue) => ({
-          deviceId: issue.deviceId,
-          deviceName: nameById.get(issue.deviceId) ?? issue.deviceId,
-          agent: issue.agent,
-          ...(issue.code && { code: issue.code }),
-          error: issue.message,
-          severity: normalizeSourceIssueSeverity(issue.code, issue.severity),
-        }));
-      },
+      remoteIssues: () => collectHubRemoteRuntimeIssues(hub),
+      log: (level, msg, fields) => runtimeLog?.(level, msg, fields),
     });
     let nodeLog: DeviceNodeOptions['log'] | undefined;
     const node = new DeviceNode(devices, service, journal, providers, {
@@ -303,6 +288,10 @@ export async function runServeCommand({
       webRoot,
     });
     lanTlsLog = app.log;
+    runtimeLog = (level, msg, fields) => {
+      if (fields) app.log[level](fields, msg);
+      else app.log[level](msg);
+    };
     nodeLog = (level, msg, fields) => {
       if (fields) app.log[level](fields, msg);
       else app.log[level](msg);

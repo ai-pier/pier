@@ -64,7 +64,7 @@ export function registerDeviceRoutes(
     const hubConnection: DeviceConnectionState | undefined = joined
       ? (node?.status() ?? 'disconnected')
       : undefined;
-    const hubLastError = joined ? node?.lastConnectionError() : undefined;
+    const hubLastError = isAdmin && joined ? node?.lastConnectionError() : undefined;
     const ownedIds = !isAdmin ? new Set(storedDevices.map((d) => d.id)) : undefined;
     const issues = isAdmin
       ? summary.issues
@@ -116,19 +116,15 @@ export function registerDeviceRoutes(
   if (hub) {
     api.get('/devices', async (req) => {
       const principal = principals.get(req);
+      const isAdmin = principal?.role === 'admin';
       const ownerScope = principal?.role === 'user' ? principal.id : undefined;
       const joined = await hub.store.joined();
       const suggested = !joined
         ? await resolveSuggestedOrigin(req).catch(() => undefined)
         : undefined;
-      const lanExposure =
-        !joined && lanTls && principal?.role === 'admin' ? lanTls.status() : undefined;
-      const uplinks =
-        principal?.role === 'admin' && uplinkManager
-          ? await uplinkManager.listSummaries()
-          : undefined;
-      const currentPin =
-        (lanTls?.status().active ? lanTls.publicPin() : undefined) ?? hub.activePublicPin();
+      const lanExposure = !joined && lanTls && isAdmin ? lanTls.status() : undefined;
+      const uplinks = isAdmin && uplinkManager ? await uplinkManager.listSummaries() : undefined;
+      const hubLastError = isAdmin && joined ? node?.lastConnectionError() : undefined;
       return {
         maintenance: localNotice(journal.directory),
         id: hub.store.id,
@@ -145,18 +141,21 @@ export function registerDeviceRoutes(
             origin: joined.origin,
             ...(joined.consoleUrl && { consoleUrl: joined.consoleUrl }),
             connection: node?.status() ?? 'disconnected',
-            ...(node?.lastConnectionError() && { lastError: node.lastConnectionError() }),
+            ...(hubLastError && { lastError: hubLastError }),
           },
         }),
         ...(uplinks !== undefined && { uplinks }),
         devices: (await hub.store.list(ownerScope)).map((d) => {
           const online = hub.online(d.id);
           const devicePlugins = online ? hub.devicePlugins(d.id) : [];
+          const expectedPin = d.lastVerifiedOrigin
+            ? hub.publicPinForOrigin(d.lastVerifiedOrigin)
+            : undefined;
           const pinOutdated =
             !online &&
-            Boolean(currentPin) &&
+            Boolean(expectedPin) &&
             Boolean(d.lastVerifiedPin) &&
-            d.lastVerifiedPin !== currentPin;
+            d.lastVerifiedPin !== expectedPin;
           return {
             id: d.id,
             name: d.name,
@@ -166,6 +165,7 @@ export function registerDeviceRoutes(
             lastSeen: d.lastSeen,
             online,
             ...(pinOutdated && { pinOutdated: true }),
+            ...(isAdmin && d.lastVerifiedOrigin && { lastVerifiedOrigin: d.lastVerifiedOrigin }),
             ...(d.maintenance && { maintenance: d.maintenance }),
             ...(devicePlugins.length > 0 && { plugins: devicePlugins }),
           };
@@ -188,12 +188,16 @@ export function registerDeviceRoutes(
         const principal = principals.get(req);
         const ownerId = principal?.role === 'user' ? principal.id : undefined;
         const normalizedOrigin = hubOrigin(req.body.origin);
+        const pin = hub.publicPinForOrigin(normalizedOrigin);
         return {
           link: invitationLink(
             normalizedOrigin,
             hub.store.id,
-            await hub.store.issueInvitation(ownerId),
-            hub.publicPinForOrigin(normalizedOrigin),
+            await hub.store.issueInvitation(ownerId, undefined, {
+              origin: normalizedOrigin,
+              pin: pin ?? null,
+            }),
+            pin,
           ),
           expiresIn: 600,
         };
@@ -368,7 +372,6 @@ export function registerDeviceRoutes(
         const principal = principals.get(req);
         const ownerId = principal?.role === 'user' ? principal.id : undefined;
         const consoleUrl = validateConsoleUrl(req.body?.consoleUrl);
-        const code = await hub.store.issueInvitation(ownerId, consoleUrl);
         const explicitOrigin = req.body?.origin?.trim();
         let normalizedOrigin: string | undefined;
         let originSource: SuggestedOriginSource | undefined;
@@ -384,6 +387,11 @@ export function registerDeviceRoutes(
         const pin = normalizedOrigin
           ? hub.publicPinForOrigin(normalizedOrigin, originSource)
           : undefined;
+        const code = await hub.store.issueInvitation(
+          ownerId,
+          consoleUrl,
+          normalizedOrigin ? { origin: normalizedOrigin, pin: pin ?? null } : undefined,
+        );
         const pinFlag = pin ? ` --pin ${pin}` : '';
         const isLoopback = normalizedOrigin ? isLoopbackOriginUrl(normalizedOrigin) : false;
         return {

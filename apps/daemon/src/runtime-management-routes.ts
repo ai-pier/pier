@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { z } from 'zod';
-import type { RuntimeFailure, RuntimeManagement, RuntimeRemoteIssue } from './runtime-catalog.ts';
+import type { RuntimeFailure, RuntimeManagement } from './runtime-catalog.ts';
 import type { WorkspaceRestartManager } from './workspace-restart.ts';
 
 const root = '/runtime-management';
@@ -18,7 +18,6 @@ export function runtimeManagementRoutes(
   manage: RuntimeManagement,
   restart: WorkspaceRestartManager,
   failures: () => readonly RuntimeFailure[] = () => [],
-  collectRemoteIssues?: () => Promise<readonly RuntimeRemoteIssue[]>,
 ) {
   function input<T>(request: FastifyRequest, schema: z.ZodType<T>) {
     requireAdmin(request);
@@ -28,18 +27,10 @@ export function runtimeManagementRoutes(
     return result.data;
   }
 
-  const view = async (change?: Parameters<RuntimeManagement>[0]) => {
-    const inventory = await manage(change, failures());
-    const extraRemote =
-      !inventory.remoteIssues?.length && collectRemoteIssues
-        ? [...(await collectRemoteIssues().catch(() => []))]
-        : undefined;
-    return {
-      ...inventory,
-      ...(extraRemote && extraRemote.length > 0 && { remoteIssues: extraRemote }),
-      canSelfRestart: restart.canSelfRestart,
-    };
-  };
+  const view = async (change?: Parameters<RuntimeManagement>[0]) => ({
+    ...(await manage(change, failures())),
+    canSelfRestart: restart.canSelfRestart,
+  });
 
   api.get(root, async (req) => {
     requireAdmin(req);

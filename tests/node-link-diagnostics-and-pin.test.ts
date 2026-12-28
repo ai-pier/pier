@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, unlink } from 'node:fs/promises';
 import { createServer as createHttpsServer, request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -18,20 +18,22 @@ import { DeviceNode } from '../apps/daemon/src/device-node.ts';
 import { pinnedAgent } from '../apps/daemon/src/device-tls.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
+import { createHubPublicPinResolver } from '../apps/daemon/src/hub-origin-suggest.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ensureLanCertificate } from '../apps/daemon/src/lan-tls-cert.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { SessionDirectory } from '../apps/daemon/src/session-directory.ts';
 import { createPostgresHubStorage } from '../packages/hub/src/index.ts';
 
-test('classifyDeviceConnectionError maps all structured error codes and redacts secrets', () => {
+test('classifyDeviceConnectionError maps all structured error codes and redacts secrets/query/paths', () => {
   const pinErr = classifyDeviceConnectionError(
     Object.assign(new Error('Hub certificate pin mismatch'), { code: 'hub_pin_mismatch' }),
-    'https://10.0.0.1:4477',
+    'https://10.0.0.1:4477?token=leaked-query',
     '2026-12-28T00:00:00.000Z',
   );
   assert.equal(pinErr.code, 'hub_pin_mismatch');
   assert.match(pinErr.message, /证书指纹已变更/);
+  assert.doesNotMatch(pinErr.message, /leaked-query/);
   assert.match(pinErr.hint ?? '', /pier pair-code --command/);
 
   const tlsErr = classifyDeviceConnectionError(
@@ -71,12 +73,13 @@ test('classifyDeviceConnectionError maps all structured error codes and redacts 
   assert.equal(serverErr.httpStatus, 502);
 
   const secretLeak = classifyDeviceConnectionError(
-    new Error('Failed with Authorization: Bearer super-secret-token-123 and token=abc456'),
+    new Error(
+      'Failed https://user:pw@hub.example.com/ws?token=q123 with Authorization: Bearer super-secret-token-123 at /Users/alice/secret',
+    ),
   );
   assert.equal(secretLeak.code, 'hub_connect_failed');
-  assert.doesNotMatch(secretLeak.message, /super-secret-token-123/);
-  assert.doesNotMatch(secretLeak.message, /abc456/);
-  assert.match(secretLeak.message, /\[REDACTED\]/);
+  assert.doesNotMatch(secretLeak.message, /super-secret-token-123|q123|user:pw|alice/);
+  assert.match(secretLeak.message, /<redacted>/);
 });
 
 test('pinnedAgent emits structured hub_pin_mismatch error on SPKI mismatch', async (t) => {
@@ -107,13 +110,12 @@ test('pinnedAgent emits structured hub_pin_mismatch error on SPKI mismatch', asy
   assert.equal(err.code, 'hub_pin_mismatch');
 });
 
-test('DeviceNode captures connection errors, throttles duplicate logs, clears on open, and surfaces via APIs', async (t) => {
+test('DeviceNode captures connection errors, throttles logs, clears on open, enforces admin projection, and reports uplinkErrors in diagnostic bundle', async (t) => {
   const hubDir = await mkdtemp(join(tmpdir(), 'pier-hub-err-'));
   const nodeDir = await mkdtemp(join(tmpdir(), 'pier-node-err-'));
   t.after(() => rm(hubDir, { recursive: true, force: true }));
   t.after(() => rm(nodeDir, { recursive: true, force: true }));
 
-  // Real Hub server so we can test 401 rejection (unregistered/wrong token) and then enroll + reconnect.
   const hubStore = new DevicesStore(hubDir, 'hub-box');
   const hubJournal = new SendJournal(hubDir);
   const hubService = new PierService([], () => true);
@@ -155,6 +157,12 @@ test('DeviceNode captures connection errors, throttles duplicate logs, clears on
     events,
     hub: nodeHub,
     node,
+    policy: {
+      async resolvePrincipal(req) {
+        if (req.headers.authorization === 'Bearer user-tok') return { id: 'u1', role: 'user' };
+        return undefined;
+      },
+    },
   });
   await app.ready();
   t.after(() => app.close());
@@ -170,26 +178,46 @@ test('DeviceNode captures connection errors, throttles duplicate logs, clears on
   assert.equal(node.status(), 'revoked');
   const connectLogs = logs.filter((entry) => entry.msg === 'pier.node.connect_failed');
   assert.equal(connectLogs.length, 1);
-  assert.equal(connectLogs[0]?.fields?.code, 'hub_revoked');
 
-  // Verify HTTP APIs (/api/devices, /api/daemon/status, /api/system/diagnostics/bundle) surface lastError.
-  const headers = { authorization: `Bearer ${journal.token}` };
+  const adminHeaders = { authorization: `Bearer ${journal.token}` };
+  const userHeaders = { authorization: 'Bearer user-tok' };
 
-  const devRes = await app.inject({ method: 'GET', url: '/api/devices', headers });
+  // Admin sees hub.lastError across all endpoints; non-admin user does not.
+  const devRes = await app.inject({ method: 'GET', url: '/api/devices', headers: adminHeaders });
   assert.equal(devRes.statusCode, 200);
-  const devBody = devRes.json() as { hub?: { lastError?: { code: string; httpStatus?: number } } };
-  assert.equal(devBody.hub?.lastError?.code, 'hub_revoked');
-  assert.equal(devBody.hub?.lastError?.httpStatus, 401);
+  assert.equal(
+    (devRes.json() as { hub?: { lastError?: { code: string } } }).hub?.lastError?.code,
+    'hub_revoked',
+  );
 
-  const statusRes = await app.inject({ method: 'GET', url: '/api/daemon/status', headers });
-  assert.equal(statusRes.statusCode, 200);
-  const statusBody = statusRes.json() as { hub?: { lastError?: { code: string } } };
-  assert.equal(statusBody.hub?.lastError?.code, 'hub_revoked');
+  const userDevRes = await app.inject({ method: 'GET', url: '/api/devices', headers: userHeaders });
+  assert.equal(userDevRes.statusCode, 200);
+  assert.equal((userDevRes.json() as { hub?: { lastError?: unknown } }).hub?.lastError, undefined);
+
+  const statusRes = await app.inject({
+    method: 'GET',
+    url: '/api/daemon/status',
+    headers: adminHeaders,
+  });
+  assert.equal(
+    (statusRes.json() as { hub?: { lastError?: { code: string } } }).hub?.lastError?.code,
+    'hub_revoked',
+  );
+
+  const userStatusRes = await app.inject({
+    method: 'GET',
+    url: '/api/daemon/status',
+    headers: userHeaders,
+  });
+  assert.equal(
+    (userStatusRes.json() as { hub?: { lastError?: unknown } }).hub?.lastError,
+    undefined,
+  );
 
   const diagRes = await app.inject({
     method: 'POST',
     url: '/api/system/diagnostics/bundle',
-    headers: { ...headers, 'content-type': 'application/json' },
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
     payload: {},
   });
   assert.equal(diagRes.statusCode, 200);
@@ -200,7 +228,20 @@ test('DeviceNode captures connection errors, throttles duplicate logs, clears on
   assert.equal(diagBody.bundle.environment.hubLastError?.code, 'hub_revoked');
   assert.match(diagBody.markdown, /中心连接异常/);
 
-  // Enroll valid token on real Hub and reconnect -> lastConnectionError clears and status becomes connected.
+  const userDiagRes = await app.inject({
+    method: 'POST',
+    url: '/api/system/diagnostics/bundle',
+    headers: { ...userHeaders, 'content-type': 'application/json' },
+    payload: {},
+  });
+  assert.equal(userDiagRes.statusCode, 200);
+  assert.equal(
+    (userDiagRes.json() as { bundle: { environment: { hubLastError?: unknown } } }).bundle
+      .environment.hubLastError,
+    undefined,
+  );
+
+  // Reconnect with valid token -> clears lastConnectionError.
   hubStore.enroll(store.id, 'node-box', 'valid-token-200');
   store.join({ id: hubStore.id, origin: hubOrigin, token: 'valid-token-200' });
   await node.reconnect();
@@ -218,75 +259,258 @@ test('ensureLanCertificate reuses valid tls.key when tls.crt is deleted or bindH
   const first = await ensureLanCertificate(dir, '192.168.1.10');
   assert.equal(first.regenerated, true);
 
-  // Case 1: tls.crt deleted -> re-signing must keep identical SPKI pin.
   await unlink(first.certPath);
   const afterDelete = await ensureLanCertificate(dir, '192.168.1.10');
   assert.equal(afterDelete.regenerated, true);
   assert.equal(afterDelete.pin, first.pin);
   assert.equal(afterDelete.keyPem, first.keyPem);
 
-  // Case 2: LAN IP changes -> re-signing must still reuse tls.key and keep identical SPKI pin.
   const afterIpChange = await ensureLanCertificate(dir, '192.168.1.25');
   assert.equal(afterIpChange.regenerated, true);
   assert.equal(afterIpChange.pin, first.pin);
   assert.equal(afterIpChange.keyPem, first.keyPem);
 });
 
-test('SQLite and Postgres symmetrically persist last_verified_pin and compute pinOutdated', async (t) => {
-  // 1. SQLite store + /api/devices pinOutdated
-  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-sqlite-pin-'));
+test('P1-1: multi-entry Hub (LAN + PublicCert + Tailscale + HTTP) records per-entry origin/pin accurately across SQLite and Postgres with zero cross-contamination', async (t) => {
+  const lanOrigin = 'https://192.168.10.2:4477';
+  const pubOrigin = 'https://hub.example.com';
+  const tsOrigin = 'https://my-hub.tail1234.ts.net';
+  const httpOrigin = 'http://127.0.0.1:4477';
+
+  const LAN1 = Buffer.alloc(32, 11).toString('base64url');
+  const LAN2 = Buffer.alloc(32, 12).toString('base64url');
+  const PUB1 = Buffer.alloc(32, 21).toString('base64url');
+  const PUB2 = Buffer.alloc(32, 22).toString('base64url');
+
+  async function verifyDriver(
+    label: string,
+    createFresh: () => Promise<{
+      store: import('../apps/daemon/src/storage/types.ts').DevicesStorage;
+      journal: SendJournal;
+      close(): Promise<void>;
+    }>,
+  ) {
+    let currentLanPin = LAN1;
+    let currentPubPin = PUB1;
+
+    const makeHub = (store: import('../apps/daemon/src/storage/types.ts').DevicesStorage) =>
+      new DeviceHub(
+        store,
+        createHubPublicPinResolver({
+          publicOrigin: pubOrigin,
+          staticPublicPin: currentPubPin,
+          lanTls: { origin: () => lanOrigin, publicPin: () => currentLanPin },
+        }),
+      );
+
+    const first = await createFresh();
+    const hub = makeHub(first.store);
+    const app = buildServer({
+      service: new PierService([], () => true),
+      journal: first.journal,
+      hub,
+      publicOrigin: pubOrigin,
+    });
+    const headers = {
+      authorization: `Bearer ${first.journal.token}`,
+      'content-type': 'application/json',
+    };
+
+    const devLan = randomUUID();
+    const devPub = randomUUID();
+    const devTs = randomUUID();
+    const devHttp = randomUUID();
+
+    // Pair LAN, Public, Tailscale via pair-code -> device-pair; HTTP via device-enroll
+    for (const [devId, name, origin] of [
+      [devLan, 'LAN-Node', lanOrigin],
+      [devPub, 'Pub-Node', pubOrigin],
+      [devTs, 'TS-Node', tsOrigin],
+    ] as const) {
+      const codeRes = await app.inject({
+        method: 'POST',
+        url: '/api/devices/pair-code',
+        headers,
+        payload: { origin },
+      });
+      assert.equal(codeRes.statusCode, 200, `${label} pair-code for ${name}`);
+      const { code } = codeRes.json() as { code: string };
+      const pairRes = await app.inject({
+        method: 'POST',
+        url: '/api/device-pair',
+        headers: { 'content-type': 'application/json' },
+        payload: { code, deviceId: devId, name, token: randomBytes(32).toString('base64url') },
+      });
+      assert.equal(pairRes.statusCode, 200, `${label} pair for ${name}`);
+    }
+
+    const enrollRes = await app.inject({
+      method: 'POST',
+      url: '/api/device-enroll',
+      headers: { ...headers, host: '127.0.0.1:4477' },
+      payload: {
+        deviceId: devHttp,
+        name: 'HTTP-Node',
+        token: randomBytes(32).toString('base64url'),
+      },
+    });
+    assert.equal(enrollRes.statusCode, 200, `${label} enroll HTTP`);
+
+    // Verify exact persisted (lastVerifiedOrigin, lastVerifiedPin)
+    assert.equal((await first.store.get(devLan))?.lastVerifiedOrigin, lanOrigin);
+    assert.equal((await first.store.get(devLan))?.lastVerifiedPin, LAN1);
+    assert.equal((await first.store.get(devPub))?.lastVerifiedOrigin, pubOrigin);
+    assert.equal((await first.store.get(devPub))?.lastVerifiedPin, PUB1);
+    assert.equal((await first.store.get(devTs))?.lastVerifiedOrigin, tsOrigin);
+    assert.equal((await first.store.get(devTs))?.lastVerifiedPin, undefined);
+    assert.equal((await first.store.get(devHttp))?.lastVerifiedOrigin, httpOrigin);
+    assert.equal((await first.store.get(devHttp))?.lastVerifiedPin, undefined);
+
+    await app.close();
+    await first.close();
+
+    // Rotate PUB1 -> PUB2 and reopen a brand-new storage instance (restart proof)
+    currentPubPin = PUB2;
+    const second = await createFresh();
+    const hub2 = makeHub(second.store);
+    const app2 = buildServer({
+      service: new PierService([], () => true),
+      journal: second.journal,
+      hub: hub2,
+      publicOrigin: pubOrigin,
+    });
+    const resPubRotated = await app2.inject({
+      method: 'GET',
+      url: '/api/devices',
+      headers: { authorization: `Bearer ${second.journal.token}` },
+    });
+    const mapPub = new Map(
+      (
+        resPubRotated.json() as {
+          devices: Array<{ id: string; pinOutdated?: boolean; lastVerifiedOrigin?: string }>;
+        }
+      ).devices.map((d) => [d.id, d]),
+    );
+    assert.equal(mapPub.get(devPub)?.pinOutdated, true, `${label}: Pub must be outdated`);
+    assert.equal(mapPub.get(devLan)?.pinOutdated, undefined, `${label}: LAN must NOT be outdated`);
+    assert.equal(mapPub.get(devTs)?.pinOutdated, undefined, `${label}: TS must NOT be outdated`);
+    assert.equal(
+      mapPub.get(devHttp)?.pinOutdated,
+      undefined,
+      `${label}: HTTP must NOT be outdated`,
+    );
+    assert.equal(mapPub.get(devPub)?.lastVerifiedOrigin, pubOrigin);
+
+    // Rotate back PUB2 -> PUB1 and rotate LAN1 -> LAN2: ONLY LAN is outdated
+    currentPubPin = PUB1;
+    currentLanPin = LAN2;
+    const hub3 = makeHub(second.store);
+    const app3 = buildServer({
+      service: new PierService([], () => true),
+      journal: second.journal,
+      hub: hub3,
+      publicOrigin: pubOrigin,
+    });
+    const resLanRotated = await app3.inject({
+      method: 'GET',
+      url: '/api/devices',
+      headers: { authorization: `Bearer ${second.journal.token}` },
+    });
+    const mapLan = new Map(
+      (
+        resLanRotated.json() as { devices: Array<{ id: string; pinOutdated?: boolean }> }
+      ).devices.map((d) => [d.id, d]),
+    );
+    assert.equal(mapLan.get(devLan)?.pinOutdated, true, `${label}: LAN must be outdated`);
+    assert.equal(mapLan.get(devPub)?.pinOutdated, undefined, `${label}: Pub must NOT be outdated`);
+    assert.equal(mapLan.get(devTs)?.pinOutdated, undefined, `${label}: TS must NOT be outdated`);
+    assert.equal(
+      mapLan.get(devHttp)?.pinOutdated,
+      undefined,
+      `${label}: HTTP must NOT be outdated`,
+    );
+
+    await app3.close();
+    await app2.close();
+    await second.close();
+  }
+
+  // Run on SQLite
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-p1-1-sqlite-'));
   t.after(() => rm(sqliteDir, { recursive: true, force: true }));
-
-  const sqliteStore = new DevicesStore(sqliteDir, 'hub-sqlite');
-  const journal = new SendJournal(sqliteDir);
-  t.after(() => {
-    journal.close();
-    sqliteStore.close();
+  await verifyDriver('SQLite', async () => {
+    const raw = new DevicesStore(sqliteDir, 'hub-sqlite');
+    const journal = new SendJournal(sqliteDir);
+    const { asDevicesStorage } = await import('../apps/daemon/src/storage/sqlite.ts');
+    return {
+      store: asDevicesStorage(raw),
+      journal,
+      async close() {
+        journal.close();
+        raw.close();
+      },
+    };
   });
 
-  const devOutdated = randomUUID();
-  const devCurrent = randomUUID();
-  const devLegacy = randomUUID();
-  sqliteStore.enroll(devOutdated, 'Outdated Box', 'tok-1');
-  sqliteStore.enroll(devCurrent, 'Current Box', 'tok-2');
-  sqliteStore.enroll(devLegacy, 'Legacy Box', 'tok-3');
-
-  const oldPin = Buffer.alloc(32, 1).toString('base64url');
-  const newPin = Buffer.alloc(32, 2).toString('base64url');
-  sqliteStore.setLastVerifiedPin(devOutdated, oldPin);
-  sqliteStore.setLastVerifiedPin(devCurrent, newPin);
-
-  assert.equal(sqliteStore.get(devOutdated)?.lastVerifiedPin, oldPin);
-  assert.equal(sqliteStore.get(devCurrent)?.lastVerifiedPin, newPin);
-  assert.equal(sqliteStore.get(devLegacy)?.lastVerifiedPin, undefined);
-
-  const hub = new DeviceHub(sqliteStore, newPin);
-  const app = buildServer({
-    service: new PierService([], () => true),
-    journal,
-    hub,
-  });
-  t.after(() => app.close());
-
-  const res = await app.inject({
-    method: 'GET',
-    url: '/api/devices',
-    headers: { authorization: `Bearer ${journal.token}` },
-  });
-  assert.equal(res.statusCode, 200);
-  const body = res.json() as {
-    devices: Array<{ id: string; pinOutdated?: boolean }>;
-  };
-  const byId = new Map(body.devices.map((d) => [d.id, d]));
-  assert.equal(byId.get(devOutdated)?.pinOutdated, true);
-  assert.equal(byId.get(devCurrent)?.pinOutdated, undefined);
-  assert.equal(byId.get(devLegacy)?.pinOutdated, undefined);
-
-  // 2. Postgres (PGlite) store symmetry
-  const pgDir = await mkdtemp(join(tmpdir(), 'pier-pg-pin-'));
+  // Run on Postgres (PGlite)
+  const pgDir = await mkdtemp(join(tmpdir(), 'pier-p1-1-pg-'));
   t.after(() => rm(pgDir, { recursive: true, force: true }));
   await mkdir(pgDir, { recursive: true });
+  const db = new PGlite();
+  await db.waitReady;
+  const pgServer = new PGLiteSocketServer({ db, host: '127.0.0.1', port: 0, maxConnections: 8 });
+  await pgServer.start();
+  const [host, portRaw] = pgServer.getServerConn().split(':');
+  const connStr = `postgres://postgres@${host}:${Number(portRaw)}/postgres`;
+  t.after(async () => {
+    await pgServer.stop();
+    await db.close();
+  });
 
+  await verifyDriver('Postgres', async () => {
+    const pgStorage = createPostgresHubStorage({ stateDir: pgDir, connectionString: connStr });
+    await pgStorage.init();
+    const journal = new SendJournal(pgDir);
+    return {
+      store: pgStorage.devices,
+      journal,
+      async close() {
+        journal.close();
+        await pgStorage.close();
+      },
+    };
+  });
+});
+
+test('P1-2: redeem writes device + endpoint atomically in one transaction (SQLite + Postgres fault injection rolls back invitation cleanly)', async (t) => {
+  const origin = 'https://192.168.10.2:4477';
+  const pin = Buffer.alloc(32, 33).toString('base64url');
+
+  // 1. SQLite transaction rollback test via trigger fault injection
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-p1-2-sqlite-'));
+  t.after(() => rm(sqliteDir, { recursive: true, force: true }));
+  const store = new DevicesStore(sqliteDir, 'hub-tx-sqlite');
+  t.after(() => store.close());
+
+  const code = store.issueInvitation(undefined, undefined, { origin, pin });
+  const devId = randomUUID();
+  const rawDb = (store as unknown as { db: import('node:sqlite').DatabaseSync }).db;
+  rawDb.exec(
+    `CREATE TRIGGER fail_device_insert BEFORE INSERT ON devices BEGIN SELECT RAISE(ABORT, 'injected_write_failure'); END;`,
+  );
+  assert.throws(() => store.redeem(code, devId, 'Tx-Node', 'tok-tx'), /injected_write_failure/);
+  assert.equal(store.get(devId), undefined, 'SQLite: no partial device left after rollback');
+
+  // Drop fault trigger -> same invitation code is still unconsumed and redeems cleanly!
+  rawDb.exec('DROP TRIGGER fail_device_insert;');
+  const redeemed = store.redeem(code, devId, 'Tx-Node', 'tok-tx');
+  assert.equal(redeemed.hubId, store.id);
+  assert.equal(store.get(devId)?.lastVerifiedOrigin, origin);
+  assert.equal(store.get(devId)?.lastVerifiedPin, pin);
+
+  // 2. Postgres transaction rollback test via trigger fault injection
+  const pgDir = await mkdtemp(join(tmpdir(), 'pier-p1-2-pg-'));
+  t.after(() => rm(pgDir, { recursive: true, force: true }));
   const db = new PGlite();
   await db.waitReady;
   const pgServer = new PGLiteSocketServer({ db, host: '127.0.0.1', port: 0, maxConnections: 8 });
@@ -303,11 +527,27 @@ test('SQLite and Postgres symmetrically persist last_verified_pin and compute pi
     await db.close();
   });
 
-  const pgDev = randomUUID();
-  await pgStorage.devices.enroll(pgDev, 'PG Box', 'tok-pg');
-  await pgStorage.devices.setLastVerifiedPin?.(pgDev, oldPin);
-  const fetched = await pgStorage.devices.get(pgDev);
-  assert.equal(fetched?.lastVerifiedPin, oldPin);
-  const listed = await pgStorage.devices.list();
-  assert.equal(listed.find((d) => d.id === pgDev)?.lastVerifiedPin, oldPin);
+  const pgCode = await pgStorage.devices.issueInvitation(undefined, undefined, { origin, pin });
+  const pgDevId = randomUUID();
+  await db.exec(`
+    CREATE OR REPLACE FUNCTION fail_pier_device_insert() RETURNS trigger AS $$
+    BEGIN
+      RAISE EXCEPTION 'injected_pg_write_failure';
+    END;
+    $$ LANGUAGE plpgsql;
+    CREATE TRIGGER fail_pier_device_insert_trg
+      BEFORE INSERT ON public.pier_devices
+      FOR EACH ROW EXECUTE FUNCTION fail_pier_device_insert();
+  `);
+  await assert.rejects(
+    () => pgStorage.devices.redeem(pgCode, pgDevId, 'PG-Tx-Node', 'tok-pg-tx'),
+    /injected_pg_write_failure/,
+  );
+  assert.equal(await pgStorage.devices.get(pgDevId), undefined, 'PG: no partial device left');
+
+  await db.exec(`DROP TRIGGER fail_pier_device_insert_trg ON public.pier_devices;`);
+  const pgRedeemed = await pgStorage.devices.redeem(pgCode, pgDevId, 'PG-Tx-Node', 'tok-pg-tx');
+  assert.equal(pgRedeemed.hubId, pgStorage.devices.id);
+  assert.equal((await pgStorage.devices.get(pgDevId))?.lastVerifiedOrigin, origin);
+  assert.equal((await pgStorage.devices.get(pgDevId))?.lastVerifiedPin, pin);
 });

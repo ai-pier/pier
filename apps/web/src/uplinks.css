@@ -244,6 +244,29 @@
   min-width: 0;
 }
 
+.uplink-last-error {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+  color: var(--ink-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.uplink-last-error strong {
+  display: block;
+  color: var(--tone-attention);
+  font-weight: 600;
+}
+
+.uplink-last-error p {
+  margin: 3px 0 0;
+  color: var(--ink-secondary);
+}
+
 .uplink-item-title {
   display: flex;
   flex-wrap: wrap;

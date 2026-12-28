@@ -65,15 +65,25 @@ export function RuntimeRow({
                 : 'Local tool probe failed or version is incompatible; upgrade it first before installing.',
             isWarning: true,
           }
-        : {
-            className: 'plugin-badge plugin-disabled',
-            label: locale === 'zh' ? '未检测到本机工具' : 'Local tool not detected',
-            hint:
-              locale === 'zh'
-                ? '请先在本机安装对应 CLI / 应用后再安装'
-                : 'Install the corresponding local CLI / app first before installing.',
-            isWarning: false,
-          }
+        : localEnv.status === 'unknown'
+          ? {
+              className: 'plugin-badge plugin-disabled',
+              label: locale === 'zh' ? '探测未完成' : 'Probe incomplete',
+              hint:
+                locale === 'zh'
+                  ? (localEnv.hintZh ?? '无法完成本机环境探测，请检查权限后重试')
+                  : (localEnv.hint ?? 'Could not complete local environment probe; retry later.'),
+              isWarning: false,
+            }
+          : {
+              className: 'plugin-badge plugin-disabled',
+              label: locale === 'zh' ? '未检测到本机工具' : 'Local tool not detected',
+              hint:
+                locale === 'zh'
+                  ? '请先在本机安装对应 CLI / 应用后再安装'
+                  : 'Install the corresponding local CLI / app first before installing.',
+              isWarning: false,
+            }
     : undefined;
   const issueActionHint = r.issue
     ? cliMissing

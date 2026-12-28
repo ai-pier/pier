@@ -395,6 +395,8 @@ function createRuntime({
     localBrowserApproval,
     policy,
     lanTls,
+    trustForwardedPrefix,
+    publicBasePath: normalizedPublicBasePath,
     resolveSuggestedOrigin,
     pluginManagement,
     runtimeManagement,

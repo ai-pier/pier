@@ -33,6 +33,7 @@ export type {
   RegisterOperationOptions,
   RemoteOperationRoute,
   RemoteOperationRouteOutcome,
+  VerifiedDeviceEndpoint,
 } from './devices-types.ts';
 export type {
   StoredHubUplink,

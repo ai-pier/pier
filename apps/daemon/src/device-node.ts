@@ -34,6 +34,7 @@ import { DEFAULT_MAX_STREAMS_PER_DEVICE, WebSocketDeviceStream } from './device-
 import {
   classifyDeviceConnectionError,
   deviceConnectionErrorFromHttpStatus,
+  sanitizeConnectionOrigin,
 } from './device-connection-error.ts';
 import { pinnedAgent } from './device-tls.ts';
 import {
@@ -391,7 +392,7 @@ export class DeviceNode {
       this.lastLoggedErrorCode = classified.code;
       this.logFn?.('warn', 'pier.node.connect_failed', {
         deviceId,
-        origin,
+        origin: sanitizeConnectionOrigin(origin) ?? '<invalid-origin>',
         code: classified.code,
         message: classified.message,
         ...(classified.httpStatus !== undefined && { httpStatus: classified.httpStatus }),

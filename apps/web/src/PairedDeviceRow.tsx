@@ -1,5 +1,6 @@
 import { maintenanceLabel } from '@ai-pier/core';
 import type { PierDevice } from '@ai-pier/sdk';
+import { useLocale } from './i18n.tsx';
 
 export interface PairedDeviceRowProps {
   device: PierDevice;
@@ -13,7 +14,7 @@ export interface PairedDeviceRowProps {
   onEditSubmit(): void;
   onEditCancel(): void;
   onRevoke(device: PierDevice): void;
-  onRequestReconnect(pinOutdated: boolean): void;
+  onRequestReconnect(device: PierDevice): void;
 }
 
 export function PairedDeviceRow({
@@ -30,7 +31,9 @@ export function PairedDeviceRow({
   onRevoke,
   onRequestReconnect,
 }: PairedDeviceRowProps) {
+  const { pick } = useLocale();
   const isEditing = editing?.id === d.id;
+  const canReconnect = Boolean(d.lastVerifiedOrigin) || canIssuePairing;
 
   if (isEditing && editing) {
     return (
@@ -43,17 +46,17 @@ export function PairedDeviceRow({
           }}
         >
           <input
-            aria-label="设备名称"
+            aria-label={pick('设备名称', 'Device name')}
             value={editing.name}
             maxLength={128}
             onChange={(event) => onEditChange(event.target.value)}
             disabled={renamePending}
           />
           <button type="submit" disabled={renamePending || !editing.name.trim()}>
-            保存
+            {pick('保存', 'Save')}
           </button>
           <button type="button" disabled={renamePending} onClick={onEditCancel}>
-            取消
+            {pick('取消', 'Cancel')}
           </button>
         </form>
       </li>
@@ -64,11 +67,13 @@ export function PairedDeviceRow({
     <li className="paired-device-row" data-testid={'paired-device-' + d.id}>
       <div className="paired-device-main">
         <span className="paired-device-name">
-          {d.name} · {maintenanceLabel(d.maintenance) || (d.online ? '在线' : '离线')}
+          {d.name} ·{' '}
+          {maintenanceLabel(d.maintenance) ||
+            (d.online ? pick('在线', 'Online') : pick('离线', 'Offline'))}
         </span>
         {d.pinOutdated && (
           <span className="paired-device-badge is-warning" data-testid="device-pin-outdated-badge">
-            证书已变更，需原地重配
+            {pick('证书已变更，需原地重配', 'Certificate changed, re-pair in place')}
           </span>
         )}
       </div>
@@ -78,20 +83,20 @@ export function PairedDeviceRow({
             type="button"
             className="device-reconnect-primary"
             data-testid="device-reconnect-pin-btn"
-            disabled={pairCodePending || !canIssuePairing}
-            onClick={() => onRequestReconnect(true)}
+            disabled={pairCodePending || !canReconnect}
+            onClick={() => onRequestReconnect(d)}
           >
-            生成原地重连命令
+            {pick('生成原地重连命令', 'Generate reconnect command')}
           </button>
         )}
         {!d.online && !d.pinOutdated && (
           <button
             type="button"
             data-testid="device-reconnect-btn"
-            disabled={pairCodePending || !canIssuePairing}
-            onClick={() => onRequestReconnect(false)}
+            disabled={pairCodePending || !canReconnect}
+            onClick={() => onRequestReconnect(d)}
           >
-            重连命令
+            {pick('重连命令', 'Reconnect command')}
           </button>
         )}
         <button
@@ -99,10 +104,10 @@ export function PairedDeviceRow({
           disabled={!!editing}
           onClick={() => onEditStart({ id: d.id, name: d.name })}
         >
-          重命名
+          {pick('重命名', 'Rename')}
         </button>
         <button type="button" disabled={revokePending} onClick={() => onRevoke(d)}>
-          移除
+          {pick('移除', 'Remove')}
         </button>
       </div>
     </li>

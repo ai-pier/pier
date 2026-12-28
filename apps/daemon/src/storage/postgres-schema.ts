@@ -500,6 +500,18 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       return [`ALTER TABLE ${t.devices} ADD COLUMN IF NOT EXISTS last_verified_pin TEXT`];
     },
   },
+  {
+    version: 20,
+    name: '020_devices_and_invitations_verified_endpoint',
+    statements(rawSchema: string): readonly string[] {
+      const t = postgresTables(rawSchema);
+      return [
+        `ALTER TABLE ${t.devices} ADD COLUMN IF NOT EXISTS last_verified_origin TEXT`,
+        `ALTER TABLE ${t.deviceInvitations} ADD COLUMN IF NOT EXISTS origin TEXT`,
+        `ALTER TABLE ${t.deviceInvitations} ADD COLUMN IF NOT EXISTS pin TEXT`,
+      ];
+    },
+  },
 ];
 
 /**

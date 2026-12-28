@@ -56,6 +56,17 @@ export function formatDiagnosticMarkdown(
     }
     lines.push(`- **中心连接异常**: ${errParts.join(' · ')}`);
   }
+  if (env.uplinkErrors?.length) {
+    for (const up of env.uplinkErrors) {
+      const label = up.name ? `${up.name} (${up.origin})` : up.origin;
+      const parts = [
+        `code=\`${up.lastError.code}\``,
+        up.lastError.message,
+        ...(up.lastError.hint ? [`建议: ${up.lastError.hint}`] : []),
+      ];
+      lines.push(`- **上行通道连接异常 [${label}]**: ${parts.join(' · ')}`);
+    }
+  }
   if (env.daemonError) lines.push(`- **Daemon 状态异常**: \`${env.daemonError}\``);
   if (env.daemonHttpError) lines.push(`- **Daemon 接口异常**: \`${env.daemonHttpError}\``);
 

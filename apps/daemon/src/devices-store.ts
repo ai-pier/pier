@@ -16,8 +16,10 @@ import {
   mapDeviceRow,
   mergeDeviceSnapshot,
   normalizeDeviceMetadata,
+  normalizeVerifiedOrigin,
   normalizeVerifiedPin,
   parseEventCursorValue,
+  resolveStoredEndpoint,
   selectOfflineDevicesToPrune,
   validateDeviceIdentity,
   validateDeviceName,
@@ -41,6 +43,7 @@ import type {
   StoredHubUplink,
   UpdateStoredHubUplinkPatch,
   UpsertHubUplinkInput,
+  VerifiedDeviceEndpoint,
 } from './storage/types.ts';
 
 export { deviceIdPattern };
@@ -80,69 +83,32 @@ export class DevicesStore {
         confirmed INTEGER NOT NULL DEFAULT 1
       );`);
     migrateSqliteRemoteOperationColumns(this.db);
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(devices)')
-        .all()
-        .some((row) => row.name === 'pair_hash')
-    )
-      this.db.exec('ALTER TABLE devices ADD COLUMN pair_hash TEXT');
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(devices)')
-        .all()
-        .some((row) => row.name === 'issues')
-    )
-      this.db.exec("ALTER TABLE devices ADD COLUMN issues TEXT NOT NULL DEFAULT '[]'");
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(devices)')
-        .all()
-        .some((row) => row.name === 'owner_id')
-    )
-      this.db.exec('ALTER TABLE devices ADD COLUMN owner_id TEXT');
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(invitations)')
-        .all()
-        .some((row) => row.name === 'owner_id')
-    )
-      this.db.exec('ALTER TABLE invitations ADD COLUMN owner_id TEXT');
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(invitations)')
-        .all()
-        .some((row) => row.name === 'console_url')
-    )
-      this.db.exec('ALTER TABLE invitations ADD COLUMN console_url TEXT');
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(devices)')
-        .all()
-        .some((row) => row.name === 'platform')
-    )
-      this.db.exec('ALTER TABLE devices ADD COLUMN platform TEXT');
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(devices)')
-        .all()
-        .some((row) => row.name === 'node_version')
-    )
-      this.db.exec('ALTER TABLE devices ADD COLUMN node_version TEXT');
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(devices)')
-        .all()
-        .some((row) => row.name === 'maintenance')
-    )
-      this.db.exec('ALTER TABLE devices ADD COLUMN maintenance TEXT');
-    if (
-      !this.db
-        .prepare('PRAGMA table_info(devices)')
-        .all()
-        .some((row) => row.name === 'last_verified_pin')
-    )
-      this.db.exec('ALTER TABLE devices ADD COLUMN last_verified_pin TEXT');
+    const ensureColumn = (table: 'devices' | 'invitations', col: string, ddl: string) => {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
+      if (!cols.some((row) => row.name === col)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+      }
+    };
+    for (const [col, ddl] of [
+      ['pair_hash', 'pair_hash TEXT'],
+      ['issues', "issues TEXT NOT NULL DEFAULT '[]'"],
+      ['owner_id', 'owner_id TEXT'],
+      ['platform', 'platform TEXT'],
+      ['node_version', 'node_version TEXT'],
+      ['maintenance', 'maintenance TEXT'],
+      ['last_verified_pin', 'last_verified_pin TEXT'],
+      ['last_verified_origin', 'last_verified_origin TEXT'],
+    ] as const) {
+      ensureColumn('devices', col, ddl);
+    }
+    for (const [col, ddl] of [
+      ['owner_id', 'owner_id TEXT'],
+      ['console_url', 'console_url TEXT'],
+      ['origin', 'origin TEXT'],
+      ['pin', 'pin TEXT'],
+    ] as const) {
+      ensureColumn('invitations', col, ddl);
+    }
     this.db.prepare('INSERT OR IGNORE INTO settings VALUES(?,?)').run('device_id', randomUUID());
     this.id = String(
       this.db.prepare('SELECT value FROM settings WHERE key=?').get('device_id')!.value,
@@ -163,20 +129,30 @@ export class DevicesStore {
     return { known: true, ownerId: this.ownerCache.get(id) };
   }
 
-  issueInvitation(ownerId?: string, consoleUrl?: string) {
+  issueInvitation(ownerId?: string, consoleUrl?: string, endpoint?: VerifiedDeviceEndpoint) {
     assertHubNotJoined(this.joined(), 'issue');
     const code = generateCredential();
     const owner = ownerId?.trim() || null;
     const normalizedConsole = consoleUrl?.trim() || null;
+    const origin = normalizeVerifiedOrigin(endpoint?.origin);
+    const pin = normalizeVerifiedPin(endpoint?.pin);
     const now = Date.now();
     this.db.prepare('DELETE FROM invitations WHERE expires<=?').run(now);
     this.db
-      .prepare('INSERT INTO invitations(hash,expires,owner_id,console_url) VALUES(?,?,?,?)')
-      .run(digestSecret(code), now + INVITATION_TTL_MS, owner, normalizedConsole);
+      .prepare(
+        'INSERT INTO invitations(hash,expires,owner_id,console_url,origin,pin) VALUES(?,?,?,?,?,?)',
+      )
+      .run(digestSecret(code), now + INVITATION_TTL_MS, owner, normalizedConsole, origin, pin);
     return code;
   }
 
-  redeem(code: string, id: string, name: string, token: string) {
+  redeem(
+    code: string,
+    id: string,
+    name: string,
+    token: string,
+    fallbackEndpoint?: VerifiedDeviceEndpoint,
+  ) {
     assertHubNotJoined(this.joined(), 'redeem');
     const trimmedName = validateDeviceIdentity(id, this.id, name);
     const codeHash = digestSecret(code);
@@ -194,9 +170,16 @@ export class DevicesStore {
         return { hubId: this.id };
       }
       const invitation = this.db
-        .prepare('SELECT owner_id,console_url FROM invitations WHERE hash=? AND expires>?')
+        .prepare(
+          'SELECT owner_id,console_url,origin,pin FROM invitations WHERE hash=? AND expires>?',
+        )
         .get(codeHash, Date.now()) as
-        | { owner_id?: string | null; console_url?: string | null }
+        | {
+            owner_id?: string | null;
+            console_url?: string | null;
+            origin?: string | null;
+            pin?: string | null;
+          }
         | undefined;
       if (!invitation) {
         if (existing) {
@@ -206,20 +189,43 @@ export class DevicesStore {
       }
       const inviteOwner = invitation.owner_id ?? null;
       const inviteConsoleUrl = invitation.console_url ?? undefined;
+      const inviteEndpoint =
+        invitation.origin || invitation.pin
+          ? { origin: invitation.origin ?? null, pin: invitation.pin ?? null }
+          : undefined;
+      const resolved = resolveStoredEndpoint(inviteEndpoint, fallbackEndpoint);
       if (existing) {
         assertDeviceOwnerCompatible(existing.owner_id, inviteOwner);
         this.db.prepare('DELETE FROM invitations WHERE hash=?').run(codeHash);
-        this.db
-          .prepare('UPDATE devices SET name=?, token_hash=?, pair_hash=? WHERE id=?')
-          .run(trimmedName, tokenHash, codeHash, id);
+        if (resolved.update) {
+          this.db
+            .prepare(
+              'UPDATE devices SET name=?, token_hash=?, pair_hash=?, last_verified_origin=?, last_verified_pin=? WHERE id=?',
+            )
+            .run(trimmedName, tokenHash, codeHash, resolved.origin, resolved.pin, id);
+        } else {
+          this.db
+            .prepare('UPDATE devices SET name=?, token_hash=?, pair_hash=? WHERE id=?')
+            .run(trimmedName, tokenHash, codeHash, id);
+        }
         this.db.exec('COMMIT');
         this.ownerCache.set(id, existing.owner_id ?? undefined);
         return { hubId: this.id, ...(inviteConsoleUrl && { consoleUrl: inviteConsoleUrl }) };
       }
       this.db.prepare('DELETE FROM invitations WHERE hash=?').run(codeHash);
       this.db
-        .prepare('INSERT INTO devices(id,name,token_hash,pair_hash,owner_id) VALUES(?,?,?,?,?)')
-        .run(id, trimmedName, tokenHash, codeHash, inviteOwner);
+        .prepare(
+          'INSERT INTO devices(id,name,token_hash,pair_hash,owner_id,last_verified_origin,last_verified_pin) VALUES(?,?,?,?,?,?,?)',
+        )
+        .run(
+          id,
+          trimmedName,
+          tokenHash,
+          codeHash,
+          inviteOwner,
+          resolved.update ? resolved.origin : null,
+          resolved.update ? resolved.pin : null,
+        );
       this.db.exec('COMMIT');
       this.ownerCache.set(id, inviteOwner ?? undefined);
       return { hubId: this.id, ...(inviteConsoleUrl && { consoleUrl: inviteConsoleUrl }) };
@@ -230,10 +236,17 @@ export class DevicesStore {
   }
 
   /** Enroll or refresh a device credential directly via host-authenticated enrollment. */
-  enroll(id: string, name: string, token: string, ownerId?: string) {
+  enroll(
+    id: string,
+    name: string,
+    token: string,
+    ownerId?: string,
+    endpoint?: VerifiedDeviceEndpoint,
+  ) {
     assertHubNotJoined(this.joined(), 'enroll');
     const { trimmedName, owner } = validateEnrollInput(id, this.id, name, ownerId);
     const tokenHash = digestSecret(token);
+    const resolved = resolveStoredEndpoint(endpoint);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db.prepare('SELECT owner_id FROM devices WHERE id=?').get(id) as
@@ -241,15 +254,30 @@ export class DevicesStore {
         | undefined;
       if (existing) {
         assertDeviceOwnerCompatible(existing.owner_id, owner);
-        this.db
-          .prepare('UPDATE devices SET name=?, token_hash=?, pair_hash=NULL WHERE id=?')
-          .run(trimmedName, tokenHash, id);
+        if (resolved.update) {
+          this.db
+            .prepare(
+              'UPDATE devices SET name=?, token_hash=?, pair_hash=NULL, last_verified_origin=?, last_verified_pin=? WHERE id=?',
+            )
+            .run(trimmedName, tokenHash, resolved.origin, resolved.pin, id);
+        } else {
+          this.db
+            .prepare('UPDATE devices SET name=?, token_hash=?, pair_hash=NULL WHERE id=?')
+            .run(trimmedName, tokenHash, id);
+        }
       } else {
         this.db
           .prepare(
-            'INSERT INTO devices(id,name,token_hash,pair_hash,owner_id) VALUES(?,?,?,NULL,?)',
+            'INSERT INTO devices(id,name,token_hash,pair_hash,owner_id,last_verified_origin,last_verified_pin) VALUES(?,?,?,NULL,?,?,?)',
           )
-          .run(id, trimmedName, tokenHash, owner);
+          .run(
+            id,
+            trimmedName,
+            tokenHash,
+            owner,
+            resolved.update ? resolved.origin : null,
+            resolved.update ? resolved.pin : null,
+          );
       }
       this.db.exec('COMMIT');
       this.ownerCache.set(id, (existing ? existing.owner_id : owner) ?? undefined);
@@ -318,10 +346,15 @@ export class DevicesStore {
       .run(normalized.platform, normalized.nodeVersion, id);
   }
 
-  setLastVerifiedPin(id: string, pin: string) {
-    const normalized = normalizeVerifiedPin(pin);
-    if (!normalized) return;
-    this.db.prepare('UPDATE devices SET last_verified_pin=? WHERE id=?').run(normalized, id);
+  setLastVerifiedPin(id: string, pin: string | null, origin?: string | null) {
+    const normalizedPin = normalizeVerifiedPin(pin);
+    if (origin !== undefined) {
+      this.db
+        .prepare('UPDATE devices SET last_verified_origin=?, last_verified_pin=? WHERE id=?')
+        .run(normalizeVerifiedOrigin(origin), normalizedPin, id);
+      return;
+    }
+    this.db.prepare('UPDATE devices SET last_verified_pin=? WHERE id=?').run(normalizedPin, id);
   }
 
   pruneOffline(maxAgeMs: number, isOnline: (id: string) => boolean) {
@@ -339,16 +372,14 @@ export class DevicesStore {
   }
 
   list(ownerId?: string): PairedDevice[] {
+    const cols =
+      'id,name,owner_id,platform,node_version,last_verified_origin,last_verified_pin,maintenance,last_seen,sessions,issues';
     const rows = (ownerId !== undefined
       ? this.db
-          .prepare(
-            'SELECT id,name,owner_id,platform,node_version,last_verified_pin,maintenance,last_seen,sessions,issues FROM devices WHERE owner_id=? ORDER BY name,id',
-          )
+          .prepare(`SELECT ${cols} FROM devices WHERE owner_id=? ORDER BY name,id`)
           .all(ownerId)
       : this.db
-          .prepare(
-            'SELECT id,name,owner_id,platform,node_version,last_verified_pin,maintenance,last_seen,sessions,issues FROM devices ORDER BY name,id',
-          )
+          .prepare(`SELECT ${cols} FROM devices ORDER BY name,id`)
           .all()) as unknown as RawDeviceRow[];
     const devices = rows.map((row) => mapDeviceRow(row));
     for (const device of devices) {
@@ -360,7 +391,7 @@ export class DevicesStore {
   get(id: string) {
     const row = this.db
       .prepare(
-        'SELECT id,name,owner_id,platform,node_version,last_verified_pin,maintenance,last_seen,sessions,issues FROM devices WHERE id=?',
+        'SELECT id,name,owner_id,platform,node_version,last_verified_origin,last_verified_pin,maintenance,last_seen,sessions,issues FROM devices WHERE id=?',
       )
       .get(id) as unknown as RawDeviceRow | undefined;
     if (!row) {

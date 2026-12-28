@@ -59,6 +59,8 @@ export interface RuntimeManagementDeps {
   liveIssues?: () => readonly SourceIssue[] | Promise<readonly SourceIssue[]>;
   /** Optional remote paired-device runtime issues surfaced on Hub management views. */
   remoteIssues?: () => readonly RuntimeRemoteIssue[] | Promise<readonly RuntimeRemoteIssue[]>;
+  /** Optional diagnostic logger for local probe or remote-issue read failures. */
+  log?: (level: 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void;
   /** Test seam: replace the local environment prober for deterministic unit tests. */
   probeLocalEnvironment?: (runtimeId: string) => Promise<RuntimeLocalEnvironment | undefined>;
   /** Test seam: replace the npm executor without touching the network. */
@@ -112,7 +114,13 @@ export async function createRuntimeManagement(
   const env = deps.env ?? process.env;
   const { state } = deps;
   const npmRunner = deps.npmRunner;
-  const localProber = deps.probeLocalEnvironment ? undefined : createRuntimeLocalProber({ env });
+  const localProber = deps.probeLocalEnvironment
+    ? undefined
+    : createRuntimeLocalProber({
+        env,
+        onDiagnostic: (event, fields) =>
+          deps.log?.('warn', 'pier.runtime.local_probe', { event, ...fields }),
+      });
   const probeLocal = deps.probeLocalEnvironment ?? ((id: string) => localProber!.probe(id));
   const packagesRoot = runtimePackagesDir(state).replaceAll('\\', '/');
   const npmMarker = packagesRoot + '/node_modules/';
@@ -314,7 +322,23 @@ export async function createRuntimeManagement(
       (catalogItem) => !matchedCatalog.has(catalogItem.id),
     );
     const localEnvs = await Promise.all(
-      uninstalledBuiltins.map((catalogItem) => probeLocal(catalogItem.id).catch(() => undefined)),
+      uninstalledBuiltins.map(async (catalogItem): Promise<RuntimeLocalEnvironment | undefined> => {
+        try {
+          return await probeLocal(catalogItem.id);
+        } catch (error) {
+          deps.log?.('warn', 'pier.runtime.local_probe_failed', {
+            runtimeId: catalogItem.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return {
+            status: 'unknown',
+            summary: 'Local environment probe failed',
+            summaryZh: '本机环境探测异常',
+            hint: 'Check local environment permissions and try again.',
+            hintZh: '请检查本机环境权限后重试',
+          };
+        }
+      }),
     );
     for (let i = 0; i < uninstalledBuiltins.length; i += 1) {
       const catalogItem = uninstalledBuiltins[i]!;
@@ -435,7 +459,16 @@ export async function createRuntimeManagement(
       return rank(a) - rank(b) || a.label.localeCompare(b.label);
     });
 
-    const remoteIssues = deps.remoteIssues ? [...(await deps.remoteIssues())] : [];
+    let remoteIssues: RuntimeRemoteIssue[] = [];
+    if (deps.remoteIssues) {
+      try {
+        remoteIssues = [...(await deps.remoteIssues())];
+      } catch (error) {
+        deps.log?.('warn', 'pier.runtime.remote_issues_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     const current = await configFingerprint(state, env);
     return {
       entries: result,
