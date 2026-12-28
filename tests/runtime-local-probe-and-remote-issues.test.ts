@@ -226,6 +226,68 @@ test('R2 P1-4: launcher exits immediately while SIGTERM-ignoring descendant hold
   assert.deepEqual(await readdir(tempRoot), []);
 });
 
+test('R3 P1-6: win32 taskkill ENOENT emits diagnostic instead of crashing daemon and keeps RuntimeManagement responsive', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-rt-probe-win32-enoent-'));
+  const state = join(root, 'state');
+  const binDir = join(root, 'bin');
+  await mkdir(state, { recursive: true });
+  await mkdir(binDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await createFakeBin(binDir, 'codex.exe', `#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 30\n`);
+
+  const diagnostics: Array<{ event: string; fields: Record<string, unknown> }> = [];
+  const prober = createRuntimeLocalProber({
+    env: { PATH: binDir, PATHEXT: '.exe' },
+    platform: 'win32',
+    timeoutMs: 100,
+    killGraceMs: 80,
+    onDiagnostic: (event, fields) => diagnostics.push({ event, fields }),
+  });
+
+  const uncaught: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+  t.after(() => process.off('uncaughtException', onUncaught));
+
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.PIER_RUNTIME_CONFIG;
+  const manage = await createRuntimeManagement({
+    state,
+    env,
+    active: () => [],
+    probeLocalEnvironment: (id) =>
+      id === 'codex'
+        ? prober.probe('codex')
+        : Promise.resolve({
+            status: 'missing',
+            summary: 'Local CLI not detected',
+            summaryZh: '未检测到本机 CLI',
+          }),
+  });
+
+  const first = await manage();
+  prober.invalidate();
+  const second = await manage();
+
+  assert.equal(
+    first.entries.find((e) => e.id === 'codex')?.localEnvironment?.status,
+    'incompatible',
+  );
+  assert.equal(
+    second.entries.find((e) => e.id === 'codex')?.localEnvironment?.status,
+    'incompatible',
+  );
+  assert.equal(uncaught.length, 0, 'taskkill ENOENT must never leak as uncaughtException');
+  if (process.platform !== 'win32') {
+    assert.equal(
+      diagnostics.some((d) => d.event === 'taskkill_failed'),
+      true,
+      'expected taskkill_failed diagnostic when taskkill is unavailable',
+    );
+  }
+});
+
 test('P1-3: cold start and SessionDirectory summary invalidation reliably surface remote device runtime issues from single Hub store source', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-rt-p13-'));
   t.after(() => rm(root, { recursive: true, force: true }));

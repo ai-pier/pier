@@ -485,6 +485,28 @@ test('Core Matter envelopes & callback parsing round-trip', () => {
   assert.match(withMatter, /matter_session_note/);
   assert.match(cliHint, /pier matter note/);
   assert.match(cliHint, /pier send --as-agent/);
+  // Keep one-time coordinator hint strictly within original baseline (3c7c5c9a) length budgets:
+  // hasMcp=true <= 742 chars, hasMcp=false <= 687 chars.
+  const mcpBudgetSample = formatMatterEnvelope('', {
+    matterId: 'm1',
+    matterTitle: 'T',
+    role: 'coordinator',
+    hasMcp: true,
+  });
+  const cliBudgetSample = formatMatterEnvelope('', {
+    matterId: 'm1',
+    matterTitle: 'T',
+    role: 'coordinator',
+    hasMcp: false,
+  });
+  assert.ok(
+    mcpBudgetSample.length <= 742,
+    `MCP coordinator hint length ${mcpBudgetSample.length} exceeds 3c7c5c9a baseline 742`,
+  );
+  assert.ok(
+    cliBudgetSample.length <= 687,
+    `CLI coordinator hint length ${cliBudgetSample.length} exceeds 3c7c5c9a baseline 687`,
+  );
   const step1 = parseMatterEnvelope(withMatter);
   assert.equal(step1.matter?.matterId, 'matter-1');
   assert.equal(step1.matter?.role, 'coordinator');

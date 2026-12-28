@@ -162,12 +162,18 @@ async function runVersionProbe(
         if (platform === 'win32' && signal === 'SIGKILL' && child.pid) {
           try {
             const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              env: isolatedEnv,
               stdio: 'ignore',
               windowsHide: true,
             });
+            killer.on('error', (error) => {
+              onDiagnostic?.('taskkill_failed', { error: error.message });
+            });
             killer.unref();
-          } catch {
-            /* fall back to direct child kill */
+          } catch (error) {
+            onDiagnostic?.('taskkill_failed', {
+              error: error instanceof Error ? error.message : String(error),
+            });
           }
         }
         try {

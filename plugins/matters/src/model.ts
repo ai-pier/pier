@@ -870,12 +870,12 @@ export function formatMatterEnvelope(
         ? '先用 matter_context 读记忆（含 preferences）与花名册，按需用 sessions_find / session_read 查进展。'
         : '未挂载 MCP：先用 pier matter show 读记忆与花名册，按需用 pier find / pier read 查进展。',
       `重调研/写码、隔离目录或切设备模型时，默认用 ${dispatch} 派发非阻塞子会话（先查重复用已有成员：组内 ${send}、组外 ${assign} 后再续聊）。`,
-      '需持续可见、协作或接管的交付优先用事项会话，原生 subagent（如 spawn_agent）对用户和其他主控不可见。',
-      '默认继承主控运行时、目录、设备与兼容配置，切换前可用 workspace_devices 或 pier doctor 确认能力。',
+      '需持续可见或协作接管的交付用事项会话（原生 subagent 如 spawn_agent 对用户和其他主控不可见）。',
+      '默认继承主控运行时、目录与设备，切换前用 workspace_devices 或 pier doctor 确认。',
       `冲突感知与周知：需求变化涉及冲突或依赖时，用 ${send} 通知受影响会话并告知用户。`,
       info.hasMcp
-        ? '沉淀背景记忆：用 matter_memory_upsert 共享约束和决策。回调后用 session_read 验收，缺漏用 session_send 跟进，达标用 matter_delegate(status="completed") 收口。用 matter_session_note 记录摘要、标签；workState="done" 仅用于已完结的成员子会话，勿用于主控会话。需人工决策时用 matter_escalate。'
-        : '用 pier matter memory 记录约束和决策，验收后用 pier matter note 回写摘要和标签；--state done 仅用于已完结的成员子会话，勿用于主控会话。遇到阻塞向用户说明。',
+        ? '沉淀背景记忆：用 matter_memory_upsert 共享约束决策；回调后 session_read 验收、session_send 跟进、matter_delegate(status="completed") 收口、matter_session_note 记摘要标签（workState="done" 仅用于已完结成员，勿用于主控会话）；需拍板用 matter_escalate。'
+        : '用 pier matter memory 记约束决策，验收后 pier matter note 写摘要标签（--state done 仅用于已完结成员，勿用于主控会话）；遇阻塞向用户说明。',
     );
     if (info.coordinatorHintAddon?.trim()) {
       lines.push(cleanInline(info.coordinatorHintAddon, 80));
