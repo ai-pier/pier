@@ -148,6 +148,84 @@ test('P1-4: SIGTERM-ignoring CLI is force-killed with SIGKILL, temp dir is clean
   );
 });
 
+test('R2 P1-4: launcher exits immediately while SIGTERM-ignoring descendant holds stdout -> process group SIGKILL reaps descendant and unblocks RuntimeManagement', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-rt-probe-descendant-'));
+  const state = join(root, 'state');
+  const binDir = join(root, 'bin');
+  const tempRoot = join(root, 'probe-tmp');
+  await mkdir(state, { recursive: true });
+  await mkdir(binDir, { recursive: true });
+  await mkdir(tempRoot, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const descPidFile = join(root, 'descendant.pid');
+  await createFakeBin(
+    binDir,
+    'codex',
+    `#!/bin/sh\n(trap '' TERM; echo "$$" > "${descPidFile}"; sleep 30) &\nexit 0\n`,
+  );
+
+  const { mkdirSync } = await import('node:fs');
+  let seq = 0;
+  const prober = createRuntimeLocalProber({
+    env: { PATH: `${binDir}:/usr/bin:/bin` },
+    platform: 'linux',
+    timeoutMs: 150,
+    killGraceMs: 100,
+    createIsolatedDir: () => {
+      const dir = join(tempRoot, `iso-${++seq}`);
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    },
+  });
+
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.PIER_RUNTIME_CONFIG;
+  const manage = await createRuntimeManagement({
+    state,
+    env,
+    active: () => [],
+    probeLocalEnvironment: (id) =>
+      id === 'codex'
+        ? prober.probe('codex')
+        : Promise.resolve({
+            status: 'missing',
+            summary: 'Local CLI not detected',
+            summaryZh: '未检测到本机 CLI',
+          }),
+  });
+
+  const startedAt = Date.now();
+  const [inv1, inv2] = await Promise.all([manage(), manage()]);
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(
+    inv1.entries.find((e) => e.id === 'codex')?.localEnvironment?.status,
+    'incompatible',
+  );
+  assert.equal(
+    inv2.entries.find((e) => e.id === 'codex')?.localEnvironment?.status,
+    'incompatible',
+  );
+  assert.ok(elapsed >= 200, `Expected timeout + SIGKILL grace, got ${elapsed}ms`);
+  assert.ok(elapsed < 4000, `Expected bounded group SIGKILL + unblocked queue, took ${elapsed}ms`);
+
+  const descPid = Number((await readFile(descPidFile, 'utf8')).trim());
+  assert.ok(Number.isInteger(descPid) && descPid > 0);
+  let descAlive = true;
+  try {
+    process.kill(descPid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') descAlive = false;
+  }
+  assert.equal(
+    descAlive,
+    false,
+    `Expected descendant pid ${descPid} to be killed by group SIGKILL`,
+  );
+  assert.deepEqual(await readdir(tempRoot), []);
+});
+
 test('P1-3: cold start and SessionDirectory summary invalidation reliably surface remote device runtime issues from single Hub store source', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-rt-p13-'));
   t.after(() => rm(root, { recursive: true, force: true }));

@@ -218,7 +218,11 @@ export class UplinkManager {
     if (this.closed) {
       throw new PierError('server_shutting_down', '服务正在关闭，无法添加上行通道。', 503);
     }
-    const policy = normalizeUplinkPolicy(input.policy);
+    // Validate any explicitly provided policy fields up front before handshaking the remote Hub,
+    // while leaving omitted policy fields undefined so re-pairing preserves existing uplink policies.
+    if (input.policy !== undefined) {
+      normalizeUplinkPolicy(input.policy);
+    }
     const handshake = await handshakeHubUplink(this.deps.store, input);
     const stored = await this.deps.store.upsertUplink({
       hubId: handshake.hubId,
@@ -229,7 +233,7 @@ export class UplinkManager {
       ...(handshake.name && { name: handshake.name }),
       ...(handshake.consoleUrl && { consoleUrl: handshake.consoleUrl }),
       enabled: true,
-      policy,
+      ...(input.policy !== undefined && { policy: input.policy }),
     });
     await this.reconcileUplink(stored, true);
     return toHubUplinkSummary(

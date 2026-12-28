@@ -7,6 +7,7 @@ import type { VerifiedDeviceEndpoint } from '../storage/devices-types.ts';
 
 export interface RequestEndpointContext {
   hub: DeviceHub;
+  lanTls?: { origin(): string | undefined };
   trustForwardedPrefix?: boolean;
   publicBasePath?: string;
 }
@@ -41,13 +42,33 @@ function parseDirectHostOrigin(
 
 /**
  * Resolve the exact origin and matching SPKI pin for an inbound HTTP/WS request.
- * Never falls back to a global LAN pin for non-LAN, Tailscale, or plain-HTTP requests.
+ * Checks the built-in LAN HTTPS listener first (without appending any public proxy
+ * `publicBasePath`), then public/Tailscale forwarded HTTPS, then direct HTTPS/HTTP.
  * Returns `undefined` when the inbound entry point cannot be determined reliably.
  */
 export function resolveRequestVerifiedEndpoint(
   req: FastifyRequest,
-  { hub, trustForwardedPrefix, publicBasePath }: RequestEndpointContext,
+  { hub, lanTls, trustForwardedPrefix, publicBasePath }: RequestEndpointContext,
 ): VerifiedDeviceEndpoint | undefined {
+  const activeLanOrigin = lanTls?.origin();
+  if (activeLanOrigin) {
+    try {
+      const canonicalLanOrigin = hubOrigin(activeLanOrigin);
+      // LanTlsManager proxies from loopback with X-Forwarded-Proto: https and X-Forwarded-Host
+      // equal to its LAN authority, never carrying a public reverse-proxy base path.
+      const bareForwardedHttps = resolveForwardedHttpsOrigin(req, {
+        trustForwardedPrefix: false,
+        publicBasePath: '',
+      });
+      if (bareForwardedHttps === canonicalLanOrigin) {
+        const pin = hub.publicPinForOrigin(canonicalLanOrigin);
+        return { origin: canonicalLanOrigin, pin: pin ?? null };
+      }
+    } catch {
+      /* ignore invalid active LAN origin */
+    }
+  }
+
   const forwardedHttps = resolveForwardedHttpsOrigin(req, {
     trustForwardedPrefix,
     publicBasePath,

@@ -23,7 +23,7 @@ const UNREACHABLE_CODES = new Set([
 ]);
 
 const PIN_MISMATCH_HINT =
-  '在汇总中心执行 `pier pair-code --command` 或网页「设备」生成一键接入码，在本机原地重跑即可刷新指纹（无需解绑、不丢会话）。';
+  '在汇总中心执行 `pier pair-code --command` 或网页「设备」生成一键接入码，在本机原地重跑即可刷新指纹（普通采集节点不丢会话；若为本地 Hub 上行模式请附加 `--keep-local-hub`，原有上行策略将自动保留）。';
 const TLS_UNTRUSTED_HINT =
   '请使用汇总中心生成的带 `--pin` 一键接入命令重新配对，或先在本机信任汇总中心的 HTTPS 证书。';
 const TIMEOUT_HINT = '请检查内网连通性、VPN 或防火墙设置，并确认汇总中心端口可访问。';

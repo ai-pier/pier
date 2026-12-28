@@ -245,7 +245,13 @@ export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: Se
           collectAdminRuntimes(context),
           collectAdminRuntimeBroker(context),
           context.uplinkManager
-            ? context.uplinkManager.listSummaries().catch(() => [])
+            ? context.uplinkManager.listSummaries().catch((error) => {
+                req.log.warn(
+                  { error: error instanceof Error ? error.message : String(error) },
+                  'pier.diagnostics.uplinks_read_failed',
+                );
+                return [];
+              })
             : Promise.resolve([]),
         ]);
         if (context.hub) {

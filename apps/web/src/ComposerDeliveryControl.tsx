@@ -46,8 +46,8 @@ export function ComposerDeliveryControl({
           disabled={disabled}
           title={
             isEn
-              ? 'Insert guidance directly into the active turn without waiting in queue'
-              : '直接插入当前轮次引导，不等待排队'
+              ? 'Steer (Insert): inject directly into the active turn without waiting in queue'
+              : '引导（直接插入）：不排队，直接插进正在运行的轮次'
           }
           onClick={() => onSelectMode?.('steer')}
         >

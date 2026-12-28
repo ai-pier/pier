@@ -148,6 +148,7 @@ async function runVersionProbe(
       let capturedBytes = 0;
       const chunks: Buffer[] = [];
       let killTimer: NodeJS.Timeout | undefined;
+      let reapTimer: NodeJS.Timeout | undefined;
 
       const killTree = (signal: NodeJS.Signals) => {
         if (useProcessGroup && child.pid) {
@@ -155,7 +156,18 @@ async function runVersionProbe(
             process.kill(-child.pid, signal);
             return;
           } catch {
-            /* fall back to direct child signal */
+            /* process group may have already exited; fall back to direct child signal */
+          }
+        }
+        if (platform === 'win32' && signal === 'SIGKILL' && child.pid) {
+          try {
+            const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+            killer.unref();
+          } catch {
+            /* fall back to direct child kill */
           }
         }
         try {
@@ -180,6 +192,7 @@ async function runVersionProbe(
         settled = true;
         clearTimeout(softTimer);
         if (killTimer) clearTimeout(killTimer);
+        if (reapTimer) clearTimeout(reapTimer);
         resolve(outcome);
       };
 
@@ -187,9 +200,16 @@ async function runVersionProbe(
         timedOut = true;
         killTree('SIGTERM');
         killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            killTree('SIGKILL');
-          }
+          if (settled) return;
+          // Even if the launcher already exited, descendants in its process group may still
+          // hold stdout/stderr open and ignore SIGTERM. Unconditionally SIGKILL the group.
+          killTree('SIGKILL');
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          reapTimer = setTimeout(() => {
+            finish({ kind: 'failed', reason: 'timeout' });
+          }, killGraceMs);
+          reapTimer.unref();
         }, killGraceMs);
         killTimer.unref();
       }, timeoutMs);

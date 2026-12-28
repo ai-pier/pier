@@ -104,8 +104,8 @@ export function SettingsPage({
               kind: 'radio',
               title: pick('后续消息处理方式', 'Follow-up messages'),
               description: pick(
-                '任务运行时，将后续消息排到下一轮，或立即发送以引导当前任务。',
-                'While a task is running, queue follow-ups for the next turn or send them immediately to steer the current task.',
+                '排队：等当前轮次结束后按序发送；引导（直接插入）：不排队，直接插进正在运行的轮次。',
+                'Queue: send in order after the current turn finishes; Steer (Insert): inject directly into the active turn without queuing.',
               ),
               choices: [
                 {
@@ -115,7 +115,7 @@ export function SettingsPage({
                 },
                 {
                   value: 'steer',
-                  label: pick('引导', 'Steer'),
+                  label: pick('引导（直接插入）', 'Steer (Insert)'),
                   select: () => sendMode.change('steer'),
                 },
               ],

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import { hubOrigin, validateConsoleUrl } from '../hub-origin.ts';
-import { normalizeUplinkPolicy } from '../uplink-policy.ts';
+import { normalizeUplinkPolicy, parseStoredUplinkPolicy } from '../uplink-policy.ts';
 import type { PgRunner } from './postgres.ts';
 import {
   mapHubUplinkRow,
@@ -42,7 +42,6 @@ export class PostgresUplinksStore {
 
   async upsertUplink(input: UpsertHubUplinkInput): Promise<StoredHubUplink> {
     const origin = hubOrigin(input.origin);
-    const policy = normalizeUplinkPolicy(input.policy);
     const consoleUrl = validateConsoleUrl(input.consoleUrl);
     const name = input.name?.trim().slice(0, 128) || null;
     const pin = input.pin?.trim() || null;
@@ -61,6 +60,10 @@ export class PostgresUplinksStore {
       if (existing) {
         const existingId = String(existing.id);
         const stableDeviceId = String(existing.device_id);
+        const existingPolicy = parseStoredUplinkPolicy(String(existing.policy_json));
+        const nextPolicy = input.policy
+          ? normalizeUplinkPolicy(input.policy, existingPolicy)
+          : existingPolicy;
         const updated = await tx.query<RawHubUplinkRow & Record<string, unknown>>(
           `UPDATE ${this.tableName}
               SET hub_id = $1, origin = $2, device_id = $3, token = $4, pin = $5,
@@ -76,13 +79,15 @@ export class PostgresUplinksStore {
             name ?? (existing.name ? String(existing.name) : null),
             consoleUrl ?? (existing.console_url ? String(existing.console_url) : null),
             enabled,
-            JSON.stringify(policy),
+            JSON.stringify(nextPolicy),
             now,
             existingId,
           ],
         );
         return mapHubUplinkRow(updated.rows[0]!);
       }
+
+      const policy = normalizeUplinkPolicy(input.policy);
 
       const id = randomUUID();
       const deviceId = input.deviceId?.trim() || this.getDefaultDeviceId();

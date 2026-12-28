@@ -23,6 +23,7 @@ import type { ServerContext } from '../server.ts';
 export function registerPublicRoutes({
   storage,
   hub,
+  lanTls,
   localBrowserApproval,
   policy,
   isDraining,
@@ -180,6 +181,7 @@ export function registerPublicRoutes({
       async (req) => {
         const fallbackEndpoint = resolveRequestVerifiedEndpoint(req, {
           hub,
+          lanTls,
           trustForwardedPrefix,
           publicBasePath,
         });
@@ -227,6 +229,7 @@ export function registerPublicRoutes({
         }
         const endpoint = resolveRequestVerifiedEndpoint(req, {
           hub,
+          lanTls,
           trustForwardedPrefix,
           publicBasePath,
         });
@@ -263,18 +266,27 @@ export function registerPublicRoutes({
             if (await hub.store.joined())
               throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
             if (hub.busy(id)) throw new PierError('device_connected', '此设备已有连接。', 409);
-            const endpoint = resolveRequestVerifiedEndpoint(req, {
-              hub,
-              trustForwardedPrefix,
-              publicBasePath,
-            });
-            if (endpoint?.origin) {
-              await hub.store.setLastVerifiedPin?.(id, endpoint.pin ?? null, endpoint.origin);
-            }
           },
         },
         (socket, req) => {
-          void hub.attach(String(req.headers['x-pier-device']), socket, executeAgentTool);
+          const id = String(req.headers['x-pier-device']);
+          const endpoint = resolveRequestVerifiedEndpoint(req, {
+            hub,
+            lanTls,
+            trustForwardedPrefix,
+            publicBasePath,
+          });
+          if (endpoint?.origin && hub.store.setLastVerifiedPin) {
+            void Promise.resolve(
+              hub.store.setLastVerifiedPin(id, endpoint.pin ?? null, endpoint.origin),
+            ).catch((error) => {
+              req.log.warn(
+                { deviceId: id, error: error instanceof Error ? error.message : String(error) },
+                'pier.device.verified_endpoint_update_failed',
+              );
+            });
+          }
+          void hub.attach(id, socket, executeAgentTool);
         },
       );
       wsScope.get(

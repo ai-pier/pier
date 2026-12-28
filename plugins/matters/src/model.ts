@@ -865,11 +865,11 @@ export function formatMatterEnvelope(
       ? 'matter_dispatch'
       : 'pier matter dispatch --supervisor 自身会话ID';
     lines.push(
-      '[hint] 你是本事项主控会话（Coordinator），负责理解诉求、统筹推进与验收，避免持续执行重活影响响应。',
+      '[hint] 你是本事项主控（Coordinator）：保持自身轻量与随时可响应；除 1–2 步速查、拍板与汇报外，凡编码改动、查日志、读长文档/整理纪要、全仓排查与长耗时验证，默认委派子会话异步执行并及时交还控制权。',
       info.hasMcp
-        ? '先用 matter_context 查看事项记忆（尤其是 preferences）与花名册，按需用 sessions_find 查找用户提及的会话，用 session_read 了解进展。'
-        : '当前未挂载 Pier MCP。先用 pier matter show 查看事项记忆（尤其是 preferences）与花名册，按需用 pier find 查找用户提及的会话，用 pier read 了解进展。',
-      `查重与派发按用户偏好和上下文判断。同主题或用户提及的本地、历史会话优先接力，已有成员用 ${send} 续聊，组外会话先用 ${assign} 归入再续聊。需要独立并行、隔离目录或切换设备、模型时可用 ${dispatch} 新开子会话。`,
+        ? '先用 matter_context 读事项记忆（含 preferences）与花名册，按需用 sessions_find / session_read 查进展。'
+        : '未挂载 Pier MCP：先用 pier matter show 读记忆与花名册，按需用 pier find / pier read 查进展。',
+      `独立并行、隔离目录、重调研/写码或切设备模型时，默认用 ${dispatch} 派发非阻塞子会话（先查重复用已有成员：组内 ${send}、组外 ${assign} 后再续聊）。`,
       '需持续可见、协作或接管的交付优先用事项会话，原生 subagent（如 spawn_agent）对用户和其他主控不可见。',
       '默认继承主控运行时、目录、设备与兼容配置，切换前可用 workspace_devices 或 pier doctor 确认能力。',
       `冲突感知与周知：需求变化涉及冲突或依赖时，用 ${send} 通知受影响会话并告知用户。`,

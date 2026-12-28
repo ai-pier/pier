@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import { hubOrigin, validateConsoleUrl } from '../hub-origin.ts';
-import { normalizeUplinkPolicy } from '../uplink-policy.ts';
+import { normalizeUplinkPolicy, parseStoredUplinkPolicy } from '../uplink-policy.ts';
 import {
   mapHubUplinkRow,
   type RawHubUplinkRow,
@@ -61,7 +61,6 @@ export class SqliteUplinksStore {
 
   upsertUplink(input: UpsertHubUplinkInput): StoredHubUplink {
     const origin = hubOrigin(input.origin);
-    const policy = normalizeUplinkPolicy(input.policy);
     const consoleUrl = validateConsoleUrl(input.consoleUrl);
     const name = input.name?.trim().slice(0, 128) || null;
     const pin = input.pin?.trim() || null;
@@ -83,8 +82,12 @@ export class SqliteUplinksStore {
       const existing = byHub ?? byOrigin;
       if (existing) {
         const existingId = String(existing.id);
-        // Preserve stable `device_id` on re-pair/reconnect so the Hub never sees a ghost device.
+        // Preserve stable `device_id` and existing policy fields unless explicitly overridden.
         const stableDeviceId = String(existing.device_id);
+        const existingPolicy = parseStoredUplinkPolicy(String(existing.policy_json));
+        const nextPolicy = input.policy
+          ? normalizeUplinkPolicy(input.policy, existingPolicy)
+          : existingPolicy;
         this.db
           .prepare(
             `UPDATE hub_uplinks
@@ -101,13 +104,15 @@ export class SqliteUplinksStore {
             name ?? (existing.name ? String(existing.name) : null),
             consoleUrl ?? (existing.console_url ? String(existing.console_url) : null),
             enabled,
-            JSON.stringify(policy),
+            JSON.stringify(nextPolicy),
             now,
             existingId,
           );
         this.db.exec('COMMIT');
         return this.getUplink(existingId)!;
       }
+
+      const policy = normalizeUplinkPolicy(input.policy);
 
       const id = randomUUID();
       const deviceId = input.deviceId?.trim() || this.defaultDeviceId;

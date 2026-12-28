@@ -551,3 +551,282 @@ test('P1-2: redeem writes device + endpoint atomically in one transaction (SQLit
   assert.equal((await pgStorage.devices.get(pgDevId))?.lastVerifiedOrigin, origin);
   assert.equal((await pgStorage.devices.get(pgDevId))?.lastVerifiedPin, pin);
 });
+
+test('R2 P1-1 + Extra-1: publicBasePath never contaminates LAN entry, and plain HTTP GET /api/device-link 404 never overwrites public pin (SQLite + Postgres)', async (t) => {
+  const lanOrigin = 'https://192.168.10.2:4477';
+  const pubOrigin = 'https://hub.example.com/pier';
+  const LAN1 = Buffer.alloc(32, 41).toString('base64url');
+  const LAN2 = Buffer.alloc(32, 42).toString('base64url');
+  const PUB1 = Buffer.alloc(32, 43).toString('base64url');
+
+  async function verifyHybrid(
+    label: string,
+    createFresh: () => Promise<{
+      store: import('../apps/daemon/src/storage/types.ts').DevicesStorage;
+      journal: SendJournal;
+      close(): Promise<void>;
+    }>,
+  ) {
+    let currentLanPin = LAN1;
+    const lanTlsStub = {
+      origin: () => lanOrigin,
+      publicPin: () => currentLanPin,
+      status: () => ({ enabled: true, active: true, origin: lanOrigin, pin: currentLanPin }),
+    };
+
+    const ctx = await createFresh();
+    const hub = new DeviceHub(
+      ctx.store,
+      createHubPublicPinResolver({
+        publicOrigin: pubOrigin,
+        staticPublicPin: PUB1,
+        lanTls: lanTlsStub,
+      }),
+    );
+    const app = buildServer({
+      service: new PierService([], () => true),
+      journal: ctx.journal,
+      hub,
+      publicOrigin: pubOrigin,
+      publicBasePath: '/pier',
+      trustForwardedPrefix: true,
+      lanTls: lanTlsStub as unknown as import('../apps/daemon/src/lan-tls.ts').LanTlsManager,
+    });
+    t.after(async () => {
+      await app.close();
+      await ctx.close();
+    });
+
+    const adminHeaders = {
+      authorization: `Bearer ${ctx.journal.token}`,
+      'content-type': 'application/json',
+    };
+
+    // 1. LAN device enrolls via LAN proxy headers while publicBasePath='/pier' is configured.
+    const lanDevId = randomUUID();
+    const lanTok = randomBytes(32).toString('base64url');
+    const lanEnroll = await app.inject({
+      method: 'POST',
+      url: '/api/device-enroll',
+      remoteAddress: '127.0.0.1',
+      headers: {
+        ...adminHeaders,
+        'x-forwarded-proto': 'https',
+        'x-forwarded-host': '192.168.10.2:4477',
+      },
+      payload: { deviceId: lanDevId, name: 'LAN-Hybrid', token: lanTok },
+    });
+    assert.equal(lanEnroll.statusCode, 200, `${label}: LAN enroll`);
+    const lanStored = await ctx.store.get(lanDevId);
+    assert.equal(lanStored?.lastVerifiedOrigin, lanOrigin, `${label}: no /pier appended to LAN`);
+    assert.equal(lanStored?.lastVerifiedPin, LAN1, `${label}: LAN1 persisted`);
+
+    // 2. Public device enrolls via public proxy headers -> gets pubOrigin (/pier) + PUB1.
+    const pubDevId = randomUUID();
+    const pubTok = randomBytes(32).toString('base64url');
+    const pubEnroll = await app.inject({
+      method: 'POST',
+      url: '/api/device-enroll',
+      remoteAddress: '127.0.0.1',
+      headers: {
+        ...adminHeaders,
+        'x-forwarded-proto': 'https',
+        'x-forwarded-host': 'hub.example.com',
+        'x-forwarded-prefix': '/pier',
+      },
+      payload: { deviceId: pubDevId, name: 'Pub-Hybrid', token: pubTok },
+    });
+    assert.equal(pubEnroll.statusCode, 200, `${label}: Public enroll`);
+    assert.equal((await ctx.store.get(pubDevId))?.lastVerifiedOrigin, pubOrigin);
+    assert.equal((await ctx.store.get(pubDevId))?.lastVerifiedPin, PUB1);
+
+    // 3. Extra-1: plain HTTP GET /api/device-link (non-WS 404) with valid device auth must NOT overwrite public origin/pin!
+    const plainGet = await app.inject({
+      method: 'GET',
+      url: '/api/device-link',
+      headers: {
+        authorization: `Bearer ${pubTok}`,
+        'x-pier-device': pubDevId,
+        host: '127.0.0.1:4477',
+      },
+    });
+    assert.equal(plainGet.statusCode, 404, `${label}: non-WS GET must return 404`);
+    assert.equal(
+      (await ctx.store.get(pubDevId))?.lastVerifiedOrigin,
+      pubOrigin,
+      `${label}: plain GET 404 must not overwrite origin`,
+    );
+    assert.equal(
+      (await ctx.store.get(pubDevId))?.lastVerifiedPin,
+      PUB1,
+      `${label}: plain GET 404 must not clear PUB1`,
+    );
+
+    // 4. Rotate LAN1 -> LAN2: only LAN device is outdated, and pair-code for its origin emits clean LAN origin + LAN2.
+    currentLanPin = LAN2;
+    const devsRes = await app.inject({
+      method: 'GET',
+      url: '/api/devices',
+      headers: { authorization: `Bearer ${ctx.journal.token}` },
+    });
+    const devs = new Map(
+      (
+        devsRes.json() as {
+          devices: Array<{ id: string; pinOutdated?: boolean; lastVerifiedOrigin?: string }>;
+        }
+      ).devices.map((d) => [d.id, d]),
+    );
+    assert.equal(devs.get(lanDevId)?.pinOutdated, true, `${label}: LAN outdated after LAN1->LAN2`);
+    assert.equal(devs.get(pubDevId)?.pinOutdated, undefined, `${label}: Pub not outdated`);
+    assert.equal(devs.get(lanDevId)?.lastVerifiedOrigin, lanOrigin);
+
+    const reconnectCode = await app.inject({
+      method: 'POST',
+      url: '/api/devices/pair-code',
+      headers: adminHeaders,
+      payload: { origin: devs.get(lanDevId)!.lastVerifiedOrigin },
+    });
+    assert.equal(reconnectCode.statusCode, 200);
+    const { command } = reconnectCode.json() as { command?: string };
+    assert.ok(command?.includes(`--hub ${lanOrigin}`), `${label}: clean LAN origin in command`);
+    assert.ok(!command?.includes('/pier'), `${label}: no /pier in LAN reconnect command`);
+    assert.ok(command?.includes(`--pin ${LAN2}`), `${label}: LAN2 pin in reconnect command`);
+  }
+
+  // SQLite
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-r2-p1-1-sqlite-'));
+  t.after(() => rm(sqliteDir, { recursive: true, force: true }));
+  await verifyHybrid('SQLite', async () => {
+    const raw = new DevicesStore(sqliteDir, 'hub-r2-sqlite');
+    const journal = new SendJournal(sqliteDir);
+    const { asDevicesStorage } = await import('../apps/daemon/src/storage/sqlite.ts');
+    return {
+      store: asDevicesStorage(raw),
+      journal,
+      async close() {
+        journal.close();
+        raw.close();
+      },
+    };
+  });
+
+  // Postgres (PGlite)
+  const pgDir = await mkdtemp(join(tmpdir(), 'pier-r2-p1-1-pg-'));
+  t.after(() => rm(pgDir, { recursive: true, force: true }));
+  const db = new PGlite();
+  await db.waitReady;
+  const pgServer = new PGLiteSocketServer({ db, host: '127.0.0.1', port: 0, maxConnections: 8 });
+  await pgServer.start();
+  const [host, portRaw] = pgServer.getServerConn().split(':');
+  t.after(async () => {
+    await pgServer.stop();
+    await db.close();
+  });
+  await verifyHybrid('Postgres', async () => {
+    const pgStorage = createPostgresHubStorage({
+      stateDir: pgDir,
+      connectionString: `postgres://postgres@${host}:${Number(portRaw)}/postgres`,
+    });
+    await pgStorage.init();
+    const journal = new SendJournal(pgDir);
+    return {
+      store: pgStorage.devices,
+      journal,
+      async close() {
+        journal.close();
+        await pgStorage.close();
+      },
+    };
+  });
+});
+
+test('R2 P1-5: Uplink in-place re-pair preserves existing policy (access + allowedWorkspaces) across SQLite and Postgres', async (t) => {
+  const remoteHubId = randomUUID();
+  const origin = 'https://central-hub.example.com';
+  const oldPin = Buffer.alloc(32, 51).toString('base64url');
+  const newPin = Buffer.alloc(32, 52).toString('base64url');
+
+  async function verifyUplinkPolicyPreserved(
+    label: string,
+    store: import('../apps/daemon/src/storage/types.ts').DevicesStorage,
+  ) {
+    const initial = await store.upsertUplink({
+      hubId: remoteHubId,
+      origin,
+      token: 'tok-v1',
+      pin: oldPin,
+      name: 'Central',
+      enabled: true,
+      policy: {
+        access: 'catalog_only',
+        allowedWorkspaces: ['/project1'],
+      },
+    });
+    assert.equal(initial.policy.access, 'catalog_only');
+    assert.deepEqual(initial.policy.allowedWorkspaces, ['/project1']);
+    assert.equal(initial.pin, oldPin);
+
+    // Re-pair in place without re-passing policy -> refreshes token & pin, preserves access & allowedWorkspaces
+    const refreshed = await store.upsertUplink({
+      hubId: remoteHubId,
+      origin,
+      token: 'tok-v2',
+      pin: newPin,
+      enabled: true,
+    });
+    assert.equal(refreshed.id, initial.id, `${label}: stable uplink id`);
+    assert.equal(refreshed.deviceId, initial.deviceId, `${label}: stable deviceId`);
+    assert.equal(refreshed.pin, newPin, `${label}: pin updated`);
+    assert.equal(refreshed.token, 'tok-v2', `${label}: token updated`);
+    assert.equal(refreshed.policy.access, 'catalog_only', `${label}: access preserved`);
+    assert.deepEqual(
+      refreshed.policy.allowedWorkspaces,
+      ['/project1'],
+      `${label}: allowedWorkspaces preserved`,
+    );
+
+    // Explicitly passing partial policy updates only specified fields while keeping unspecified fields
+    const patched = await store.upsertUplink({
+      hubId: remoteHubId,
+      origin,
+      token: 'tok-v3',
+      pin: newPin,
+      enabled: true,
+      policy: { access: 'read_only_fork' },
+    });
+    assert.equal(patched.policy.access, 'read_only_fork', `${label}: explicit access updated`);
+    assert.deepEqual(
+      patched.policy.allowedWorkspaces,
+      ['/project1'],
+      `${label}: unspecified allowedWorkspaces still preserved`,
+    );
+  }
+
+  // SQLite
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-r2-p1-5-sqlite-'));
+  t.after(() => rm(sqliteDir, { recursive: true, force: true }));
+  const raw = new DevicesStore(sqliteDir, 'node-uplink-sqlite');
+  t.after(() => raw.close());
+  const { asDevicesStorage } = await import('../apps/daemon/src/storage/sqlite.ts');
+  await verifyUplinkPolicyPreserved('SQLite', asDevicesStorage(raw));
+
+  // Postgres (PGlite)
+  const pgDir = await mkdtemp(join(tmpdir(), 'pier-r2-p1-5-pg-'));
+  t.after(() => rm(pgDir, { recursive: true, force: true }));
+  const db = new PGlite();
+  await db.waitReady;
+  const pgServer = new PGLiteSocketServer({ db, host: '127.0.0.1', port: 0, maxConnections: 8 });
+  await pgServer.start();
+  const [host, portRaw] = pgServer.getServerConn().split(':');
+  const pgStorage = createPostgresHubStorage({
+    stateDir: pgDir,
+    connectionString: `postgres://postgres@${host}:${Number(portRaw)}/postgres`,
+  });
+  await pgStorage.init();
+  t.after(async () => {
+    await pgStorage.close();
+    await pgServer.stop();
+    await db.close();
+  });
+  await verifyUplinkPolicyPreserved('Postgres', pgStorage.devices);
+});

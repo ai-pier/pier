@@ -34,7 +34,8 @@ export interface UpsertHubUplinkInput {
   name?: string;
   consoleUrl?: string;
   enabled?: boolean;
-  policy: UplinkPolicy;
+  /** Partial policy patch; omitted fields preserve existing policy on re-pair or use defaults on create. */
+  policy?: Partial<UplinkPolicy>;
 }
 
 export interface UpdateStoredHubUplinkPatch {
