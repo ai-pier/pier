@@ -155,13 +155,17 @@ test(
     page.setDefaultTimeout(10_000);
     await page.goto(center.url + '/?open=1#invite=' + center.journal.issueAccessLink());
     const list = page.getByRole('complementary', { name: '会话列表' });
-    await list
-      .getByTestId('session-row')
-      .filter({ hasText: '只查询设备' })
-      .getByText('工作区只读')
-      .waitFor();
+    const roRow = list.getByTestId('session-row').filter({ hasText: '只查询设备' });
+    await roRow.waitFor();
+    assert.equal(await roRow.getByTestId('session-collaboration').count(), 0);
+    await roRow.click();
+    await openSessionMenu(page);
+    const roMenu = page.getByTestId('session-menu');
+    assert.ok(await roMenu.getByText('工作区只读', { exact: true }).isVisible());
+    await page.keyboard.press('Escape');
     const row = list.getByTestId('session-row').filter({ hasText: '验收协作会话' });
-    await row.getByText('可协作', { exact: true }).waitFor();
+    await row.waitFor();
+    assert.equal(await row.getByTestId('session-collaboration').count(), 0);
     await row.click();
     await openSessionMenu(page);
     const menu = page.getByTestId('session-menu');
@@ -211,7 +215,14 @@ test(
     assert.equal(submission.pierMcp, 'read-write');
     assert.equal(submission.text, first);
     await page.getByRole('heading', { name: first }).waitFor();
-    await list.getByTestId('session-row').filter({ hasText: first }).getByText('可协作').waitFor();
+    const createdRow = list.getByTestId('session-row').filter({ hasText: first });
+    await createdRow.waitFor();
+    assert.equal(await createdRow.getByTestId('session-collaboration').count(), 0);
+    await openSessionMenu(page);
+    assert.ok(
+      await page.getByTestId('session-menu').getByText('可协作', { exact: true }).isVisible(),
+    );
+    await page.keyboard.press('Escape');
     assert.equal(creations.length, 1);
     assert.equal(creations[0].deviceId, node.store.id);
     assert.equal(originals.get(creations[0].nativeId)[0].text, first);

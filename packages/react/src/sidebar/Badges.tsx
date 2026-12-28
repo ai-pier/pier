@@ -1,7 +1,7 @@
 import { maintenanceLabel } from '@ai-pier/core';
 import type { Activity, PierMcpAccess, Session } from '@ai-pier/core';
 import type { PierLocale } from '../primitives/shared.ts';
-import { waitingPresentation, waitKindLabel } from '../flow/waiting-presentation.ts';
+import { waitingPresentation } from '../flow/waiting-presentation.ts';
 
 export const activityNames: Record<Activity['state'], string> = {
   running: '执行中',
@@ -40,10 +40,9 @@ export function ActivityBadge({
   const waiting = activity?.waiting?.length
     ? waitingPresentation(activity.waiting, locale)
     : undefined;
-  if (waiting) {
-    const primary = waiting.groups[0];
-    const noun = waitKindLabel(primary.kind, locale, primary.count);
-    const short = locale === 'en' ? `Waiting for ${noun}` : `等待${noun}`;
+  const isHumanBlocking = state === 'waiting-approval' || state === 'waiting-input';
+  if (waiting && !(compact && isHumanBlocking)) {
+    const compactLabel = locale === 'en' ? 'Running' : '执行中';
     return (
       <span
         className="activity activity-waiting"
@@ -52,7 +51,7 @@ export function ActivityBadge({
         title={waiting.headline + (waiting.description ? ` · ${waiting.description}` : '')}
       >
         <i aria-hidden="true" />
-        {compact ? short : waiting.headline}
+        {compact ? compactLabel : waiting.headline}
       </span>
     );
   }

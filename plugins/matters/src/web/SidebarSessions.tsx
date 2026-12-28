@@ -17,7 +17,9 @@ import {
   delegationShortLabel,
   delegationPillTone,
   isLiveRunning,
+  isSessionBusy,
   isFocusVisibleSession,
+  summarizeSupervisedDelegations,
   type MatterModel,
 } from './sidebar-model.ts';
 import type { SessionActions } from './session-actions.ts';
@@ -184,6 +186,7 @@ function HostSessionRow({
 export function createSessionRows(
   matterModel: MatterModel,
   filteredById: ReadonlyMap<string, Session>,
+  allById: ReadonlyMap<string, Session>,
   { isEn, dismissals, dismiss, dismissible, mountSessionRow }: SidebarContext,
   actions: SessionActions,
 ) {
@@ -242,6 +245,42 @@ export function createSessionRows(
         tone: delegationPillTone(del.status),
         ...(pillTitle && { title: pillTitle }),
       });
+    }
+    if (!isSessionBusy(s)) {
+      const supSummary = summarizeSupervisedDelegations(matterModel, s.id, allById);
+      if (supSummary.running > 0) {
+        const titles = supSummary.runningItems.map((item) =>
+          cleanSessionTitle(
+            item.session?.title,
+            item.delegation.goal || item.delegation.childSessionId.slice(-12),
+          ),
+        );
+        pills.push({
+          label: isEn
+            ? supSummary.running === 1
+              ? '1 subtask running'
+              : `${supSummary.running} subtasks running`
+            : `${supSummary.running} 子任务运行中`,
+          tone: 'active',
+          title: isEn
+            ? `Running subtasks: ${titles.join(', ')}`
+            : `运行中子任务：${titles.join('、')}`,
+        });
+      } else if (supSummary.reviewing > 0) {
+        const titles = supSummary.reviewingItems.map((item) =>
+          cleanSessionTitle(
+            item.session?.title,
+            item.delegation.goal || item.delegation.childSessionId.slice(-12),
+          ),
+        );
+        pills.push({
+          label: isEn ? `${supSummary.reviewing} to review` : `${supSummary.reviewing} 待验收`,
+          tone: 'warning',
+          title: isEn
+            ? `Subtasks to review: ${titles.join(', ')}`
+            : `待验收子任务：${titles.join('、')}`,
+        });
+      }
     }
     const subtitle = primaryEsc ? escReason : extra?.replyPreview || undefined;
     const subtitleTitle = primaryEsc

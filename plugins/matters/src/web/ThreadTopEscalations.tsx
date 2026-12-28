@@ -15,7 +15,8 @@ import {
   type EscalationDecisionRef,
   type PendingEscalationResolveEntry,
 } from './pending-escalation-resolves.ts';
-import { model } from './sidebar-model.ts';
+import { model, summarizeSupervisedDelegations } from './sidebar-model.ts';
+import { SupervisorActiveBar } from './SupervisorActiveBar.tsx';
 
 export function ThreadTopEscalations({
   workspace,
@@ -98,7 +99,19 @@ export function ThreadTopEscalations({
     return childAll.find((d) => d.worktreeManaged);
   }, [workspace.delegations, session.id]);
 
-  if (entries.length === 0 && !compactDelegation && !queuedNotice) return null;
+  const supervisorSummary = useMemo(
+    () => summarizeSupervisedDelegations(matterModel, session.id, sessionsById),
+    [matterModel, session.id, sessionsById],
+  );
+
+  if (
+    entries.length === 0 &&
+    !compactDelegation &&
+    !queuedNotice &&
+    supervisorSummary.nonEscalatedItems.length === 0
+  ) {
+    return null;
+  }
 
   async function handleStatusAction(d: MatterDelegation, nextStatus: EscalationStatusAction) {
     if (busyId) return;
@@ -490,6 +503,15 @@ export function ThreadTopEscalations({
             })}
           </div>
         </section>
+      )}
+      {supervisorSummary.nonEscalatedItems.length > 0 && (
+        <SupervisorActiveBar
+          sessionId={session.id}
+          summary={supervisorSummary}
+          sessionsById={sessionsById}
+          isEn={isEn}
+          onSelectSession={(id) => host.selectSession(id)}
+        />
       )}
     </>
   );

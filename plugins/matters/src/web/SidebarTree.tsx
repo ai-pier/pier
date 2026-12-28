@@ -10,15 +10,14 @@ import { Icon } from './Icon.tsx';
 import {
   STANDALONE_SCOPE,
   COORDINATORS_SCOPE,
-  maxTimestamp,
-  isCoordinatorUnread,
-  isActiveCoordinatorSession,
   isLiveRunning,
   isLiveAttention,
   model,
   findRootMatterId,
   type SubtreeStats,
   computeSubtreeStats,
+  buildActiveCoordinatorEntries,
+  filterVisibleCoordinatorEntries,
 } from './sidebar-model.ts';
 import {
   readMatterOrderMode,
@@ -30,7 +29,7 @@ import type { SidebarScope } from './sidebar-scope.ts';
 import type { SessionActions } from './session-actions.ts';
 import { createSessionRows } from './SidebarSessions.tsx';
 import { CoordinatorsByMatterList } from './CoordinatorsByMatterList.tsx';
-import { SidebarFilteredView, type ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
+import { SidebarFilteredView } from './SidebarFilteredView.tsx';
 import { ParallelMatterTree } from './ParallelMatterTree.tsx';
 import { StandaloneMatterHint, countActiveStandaloneSessions } from './StandaloneMatterHint.tsx';
 import { useFocusedMatter } from './useFocusedMatter.tsx';
@@ -202,43 +201,14 @@ export function SidebarTree(props: SidebarProps) {
     [standaloneSignalSource],
   );
 
-  const activeCoordinatorEntries = useMemo(() => {
-    const active: ActiveCoordinatorEntry[] = [];
-    for (const b of matterModel.bindingBySession.values()) {
-      if (!isActiveCoordinatorSession(b)) continue;
-      const matter = matterModel.matterById.get(b.matterId);
-      const s = allById.get(b.sessionId);
-      if (!matter || !s) continue;
-      const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId);
-      const hasSupervisedAttention = (needsHumanSupervised?.length ?? 0) > 0;
-      const unread = isCoordinatorUnread(b, coordReadAt);
-      const attention =
-        isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) || hasSupervisedAttention;
-      const running = isLiveRunning(s);
-      active.push({
-        session: s,
-        binding: b,
-        matter,
-        attention,
-        unread,
-        running,
-      });
-    }
-    active.sort((a, b) => {
-      const tier = (entry: ActiveCoordinatorEntry) =>
-        entry.attention ? 0 : entry.unread ? 1 : entry.running ? 2 : 3;
-      const tierDiff = tier(a) - tier(b);
-      if (tierDiff !== 0) return tierDiff;
-      const timeA = maxTimestamp(a.binding.lastReplyAt, a.session.updatedAt);
-      const timeB = maxTimestamp(b.binding.lastReplyAt, b.session.updatedAt);
-      return compareMatterTimestamps(timeB, timeA) || a.session.id.localeCompare(b.session.id);
-    });
-    return active;
-  }, [matterModel, allById, dismissals, workspace, selectedSessionId, coordReadVersion]);
+  const activeCoordinatorEntries = useMemo(
+    () => buildActiveCoordinatorEntries(matterModel, allById, coordReadAt, dismissals),
+    [matterModel, allById, dismissals, workspace, selectedSessionId, coordReadVersion],
+  );
 
   const visibleCoordinatorEntries = useMemo(
-    () => activeCoordinatorEntries.filter((e) => filteredById.has(e.session.id)),
-    [activeCoordinatorEntries, filteredById],
+    () => filterVisibleCoordinatorEntries(activeCoordinatorEntries, filteredById, triage, search),
+    [activeCoordinatorEntries, filteredById, triage, search],
   );
   const coordSignalSource = hasActiveFilter ? visibleCoordinatorEntries : activeCoordinatorEntries;
   const coordinatorsAttentionCount = useMemo(
@@ -288,6 +258,7 @@ export function SidebarTree(props: SidebarProps) {
   const { renderSessionItem, buildMatterSessionLists } = createSessionRows(
     matterModel,
     filteredById,
+    allById,
     props,
     actions,
   );
