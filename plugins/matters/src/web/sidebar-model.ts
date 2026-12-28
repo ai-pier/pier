@@ -533,13 +533,13 @@ export function filterVisibleCoordinatorEntries(
     if (triage === 'running' && entry.running) {
       return (
         scopeById.has(entry.session.id) ||
-        entry.supervisedRunningChildIds.some((id) => filteredById.has(id))
+        entry.supervisedRunningChildIds.some((id) => scopeById.has(id))
       );
     }
     if (triage === 'attention' && entry.attention) {
       return (
         scopeById.has(entry.session.id) ||
-        entry.supervisedAttentionChildIds.some((id) => filteredById.has(id))
+        entry.supervisedAttentionChildIds.some((id) => scopeById.has(id))
       );
     }
     return false;

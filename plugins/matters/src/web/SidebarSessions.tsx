@@ -16,7 +16,6 @@ import {
 import {
   delegationShortLabel,
   delegationPillTone,
-  isLiveRunning,
   isSessionBusy,
   isFocusVisibleSession,
   summarizeSupervisedDelegations,
@@ -225,8 +224,13 @@ export function createSessionRows(
     if (extra?.role === 'coordinator') {
       pills.push({ label: isEn ? 'Lead' : '主控', tone: 'neutral' });
     }
-    // Deduplicate: when already displaying live green "执行中", omit redundant green "托管中".
-    const redundantActivePill = del?.status === 'active' && isLiveRunning(s);
+    // Deduplicate: when already displaying live green "执行中" (running or non-blocking waiting[]),
+    // omit redundant "托管中" and contradictory "待验收" pills on the child row.
+    const selfBlocking =
+      s.activity.state === 'waiting-approval' || s.activity.state === 'waiting-input';
+    const childShowsLiveRunning = isSessionBusy(s) && !selfBlocking;
+    const redundantActivePill =
+      (del?.status === 'active' || del?.status === 'reviewing') && childShowsLiveRunning;
     if (
       del &&
       del.status !== 'completed' &&
@@ -246,8 +250,6 @@ export function createSessionRows(
         ...(pillTitle && { title: pillTitle }),
       });
     }
-    const selfBlocking =
-      s.activity.state === 'waiting-approval' || s.activity.state === 'waiting-input';
     if (!isSessionBusy(s) && !selfBlocking) {
       const supSummary = summarizeSupervisedDelegations(matterModel, s.id, allById);
       const formatTitles = (items: typeof supSummary.runningItems) =>

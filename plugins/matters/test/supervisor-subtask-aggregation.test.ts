@@ -318,6 +318,73 @@ test('filterVisibleCoordinatorEntries strictly honors host device/agent/search f
 
   // Case 6: Legacy caller omitting baseFilteredById falls back conservatively to filteredById (never leaks).
   assert.deepEqual(filterVisibleCoordinatorEntries(entries, new Map(), 'running'), []);
+
+  // Case 7 (R2): Idle coordinator + reviewing/idle+waiting[] (or active/idle+waiting[]) child + Running triage + search matching ONLY child title.
+  // Host filteredById is empty (native running excludes idle+waiting[]), while baseFilteredById contains the matched child.
+  const childWaitingOnly = makeSession('child-wait-only', 'idle', {
+    agent: 'codex',
+    deviceId: 'dev-a',
+    title: 'Unique Subtask Waiting Keyword',
+    waiting: [{ kind: 'task', label: 'pnpm build' }],
+  });
+  const childApprovalIdle = makeSession('child-approval-idle', 'idle', {
+    agent: 'codex',
+    deviceId: 'dev-a',
+    title: 'Unique Subtask Approval Keyword',
+  });
+  const waitEntries = buildActiveCoordinatorEntries(
+    model(
+      makeWorkspace([
+        makeDelegation('d-w1', 'lead-1', childWaitingOnly.id, 'reviewing', 'Wait build'),
+        makeDelegation(
+          'd-a1',
+          'lead-idle',
+          childApprovalIdle.id,
+          'waiting-approval',
+          'Wait approve',
+        ),
+      ]),
+    ),
+    new Map<string, Session>([
+      [leadA.id, leadA],
+      [leadInputA.id, leadInputA],
+      [childWaitingOnly.id, childWaitingOnly],
+      [childApprovalIdle.id, childApprovalIdle],
+    ]),
+    {},
+  );
+  // Running triage + child-only search hit in scopeById => surfaces lead-1
+  const scopeChildWaitOnly = new Map<string, Session>([[childWaitingOnly.id, childWaitingOnly]]);
+  assert.deepEqual(
+    filterVisibleCoordinatorEntries(waitEntries, new Map(), 'running', scopeChildWaitOnly).map(
+      (e) => e.session.id,
+    ),
+    ['lead-1'],
+  );
+  // Adding mismatched device B / Claude removes child from scopeById => strictly 0
+  assert.deepEqual(
+    filterVisibleCoordinatorEntries(waitEntries, new Map(), 'running', baseDevB),
+    [],
+  );
+
+  // Attention triage + waiting-approval/idle child-only search hit in scopeById => surfaces lead-idle
+  const scopeChildApprovalOnly = new Map<string, Session>([
+    [childApprovalIdle.id, childApprovalIdle],
+  ]);
+  assert.deepEqual(
+    filterVisibleCoordinatorEntries(
+      waitEntries,
+      new Map(),
+      'attention',
+      scopeChildApprovalOnly,
+    ).map((e) => e.session.id),
+    ['lead-idle'],
+  );
+  // Adding mismatched device B => strictly 0
+  assert.deepEqual(
+    filterVisibleCoordinatorEntries(waitEntries, new Map(), 'attention', baseDevB),
+    [],
+  );
 });
 
 test('missing or idle active children never emit ghost running status on coordinators', () => {
@@ -450,6 +517,24 @@ test('SidebarSessions prioritizes waitingApproval/waitingInput > running > revie
   );
   assert.equal(
     pillsGhostCheck.some((p) => p.label.includes('运行中')),
+    false,
+  );
+
+  // Expanded child row with reviewing + idle + waiting[] omits contradictory "待验收" pill since row already displays live "执行中".
+  const reviewingWaitingChild = makeSession('child-rev-wait', 'idle', {
+    title: 'Reviewing Busy Child',
+    waiting: [{ kind: 'task', label: 'pnpm test' }],
+  });
+  const childRowPills = ssrHarness.inspectPills(
+    makeWorkspace([
+      makeDelegation('d-rev-wait', 'lead-1', reviewingWaitingChild.id, 'reviewing', 'Wait tests'),
+    ]),
+    [makeSession('lead-1', 'idle', { title: 'Lead' }), reviewingWaitingChild],
+    reviewingWaitingChild.id,
+    false,
+  );
+  assert.equal(
+    childRowPills.some((p) => p.label === '待验收'),
     false,
   );
 
