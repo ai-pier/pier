@@ -15,6 +15,12 @@
   min-width: 0;
 }
 
+.failed-send-banner.failed-send-banner-info {
+  border-color: var(--border-strong, var(--border));
+  background: var(--bg-subtle, var(--bg-elevated));
+  color: var(--ink-primary);
+}
+
 .failed-send-banner.home-failed-send {
   margin: 0 0 10px;
 }
@@ -43,11 +49,14 @@
 
 .failed-send-banner-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  max-width: 100%;
 }
 
+.failed-send-primary,
 .failed-send-retry,
 .failed-send-dismiss {
   margin-top: 0;
@@ -63,6 +72,21 @@
     background 120ms ease,
     border-color 120ms ease,
     color 120ms ease;
+}
+
+.failed-send-primary {
+  border: 1px solid var(--accent, var(--ink-primary));
+  background: var(--accent, var(--ink-primary));
+  color: var(--accent-ink, #fff);
+}
+
+.failed-send-primary:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.failed-send-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .failed-send-retry {
@@ -99,8 +123,10 @@
   .failed-send-banner-actions {
     width: 100%;
     justify-content: flex-end;
+    flex-wrap: wrap;
   }
 
+  .failed-send-primary,
   .failed-send-retry,
   .failed-send-dismiss {
     min-height: 36px;

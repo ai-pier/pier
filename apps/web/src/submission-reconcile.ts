@@ -471,7 +471,9 @@ export function buildRestoredComposerDraft(
     images?: readonly DraftImage[];
     attachments?: readonly PersistedDraftAttachment[];
   },
+  options?: { preserveRequestId?: boolean },
 ): Draft {
+  const preserveRequestId = options?.preserveRequestId === true;
   // Pending send cancellation when the editable draft still owns this exact requestId:
   // unlock the draft in place without duplicating its text or injecting formatted attachments.
   if (current.requestId === payload.requestId) {
@@ -481,7 +483,7 @@ export function buildRestoredComposerDraft(
       mentions: mergeMentions(current.mentions, payload.mentions),
       images: mergeDraftImages(current.images, payload.images),
       attachments: mergeDraftAttachments(current.attachments, payload.attachments),
-      ...CLEARED_REQUEST_ENVELOPE,
+      ...(preserveRequestId ? { failedSend: undefined } : CLEARED_REQUEST_ENVELOPE),
     };
   }
 
@@ -500,7 +502,7 @@ export function buildRestoredComposerDraft(
     mentions: mergeMentions(current.mentions, payload.mentions),
     images: mergeDraftImages(current.images, payload.images),
     attachments: mergeDraftAttachments(current.attachments, payload.attachments),
-    ...EMPTY_REQUEST_ENVELOPE,
+    ...(preserveRequestId ? { requestId: payload.requestId } : EMPTY_REQUEST_ENVELOPE),
     ...(current.failedSend?.requestId === payload.requestId ? { failedSend: undefined } : {}),
   };
 }

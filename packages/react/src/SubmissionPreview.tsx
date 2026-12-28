@@ -14,6 +14,8 @@ export interface SubmissionPreviewProps {
   onOpenMention?: (mention: ParsedSessionMention) => void;
   accepted?: boolean;
   unlinked?: boolean;
+  /** Optional gentle hint shown while `!accepted` (e.g. long-running steer wait). */
+  pendingHint?: string;
   locale?: WaitLocale;
   /** Abort an in-flight (`!accepted`) send request and return its draft to the composer. */
   onCancelSend?: () => void;
@@ -37,6 +39,7 @@ export function SubmissionPreview({
   onOpenMention,
   accepted,
   unlinked,
+  pendingHint,
   locale,
   onCancelSend,
   onRestoreToComposer,
@@ -53,9 +56,11 @@ export function SubmissionPreview({
       ? isEn
         ? 'Sent, syncing…'
         : '已发送，同步中…'
-      : isEn
-        ? 'Sending…'
-        : '发送中…';
+      : pendingHint
+        ? pendingHint
+        : isEn
+          ? 'Sending…'
+          : '发送中…';
   const showCancel = !accepted && Boolean(onCancelSend);
   const showInterrupt = Boolean(accepted && onInterrupt);
   const hasActions = showCancel || showInterrupt || Boolean(onRestoreToComposer || onRemoveCopy);

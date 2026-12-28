@@ -5,6 +5,7 @@ import type { SessionNativeGroup } from './native-groups.ts';
 import type { SourceIssueSeverity } from './issues.ts';
 import type { SessionTurnFailure } from './turn-failure.ts';
 export * from './error.ts';
+export * from './send-in-progress.ts';
 export * from './issues.ts';
 export * from './runtime-errors.ts';
 export * from './maintenance.ts';

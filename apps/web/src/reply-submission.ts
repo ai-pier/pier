@@ -207,3 +207,13 @@ export function resolveReplySubmission(
     settingsConflictRecovery: false,
   };
 }
+
+export function resolveForcedQueueDelivery(input: {
+  canDaemonQueue: boolean;
+  queueableTurnId?: string;
+  fallback?: TurnDelivery;
+}): TurnDelivery | undefined {
+  if (input.canDaemonQueue) return { mode: 'queue' };
+  if (input.queueableTurnId) return { mode: 'queue', turnId: input.queueableTurnId };
+  return input.fallback;
+}

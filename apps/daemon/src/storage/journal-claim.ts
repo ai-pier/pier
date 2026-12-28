@@ -7,6 +7,7 @@ import {
   isRetryableLegacyFailedEntry,
   type JournalSendEntry,
 } from './journal-logic.ts';
+import { resolveScopeDeliveryMode } from './send-in-progress.ts';
 import type { JournalLeaseOwner } from './postgres-journal-lease.ts';
 import type { PostgresTableNames } from './postgres-schema.ts';
 import type { SessionMcpCredentials } from './session-mcp-credentials.ts';
@@ -64,13 +65,26 @@ export function sqliteClaimSendForDispatch(
   scope: JournalDispatchScope,
 ): string | undefined {
   const claimToken = randomUUID();
+  const createdAt = new Date().toISOString();
+  const deliveryMode = resolveScopeDeliveryMode(scope) ?? null;
+  const principalId = scope.principalId?.trim() || null;
   let releasedCredential = false;
   const claimed = transaction(() => {
     const claim = db
       .prepare(
-        "INSERT OR IGNORE INTO sends(id,session,cwd,kind,digest,state,claim_token) VALUES(?,?,?,?,?,'submitted',?)",
+        "INSERT OR IGNORE INTO sends(id,session,cwd,kind,digest,state,created,claim_token,delivery_mode,principal_id) VALUES(?,?,?,?,?,'submitted',?,?,?,?)",
       )
-      .run(id, session, scope.cwd, scope.kind, digest, claimToken);
+      .run(
+        id,
+        session,
+        scope.cwd,
+        scope.kind,
+        digest,
+        createdAt,
+        claimToken,
+        deliveryMode,
+        principalId,
+      );
     if (claim.changes) return true;
     const existing = find(id);
     if (!existing) return false;
@@ -85,9 +99,19 @@ export function sqliteClaimSendForDispatch(
     }
     const reclaimed = db
       .prepare(
-        "INSERT OR IGNORE INTO sends(id,session,cwd,kind,digest,state,claim_token) VALUES(?,?,?,?,?,'submitted',?)",
+        "INSERT OR IGNORE INTO sends(id,session,cwd,kind,digest,state,created,claim_token,delivery_mode,principal_id) VALUES(?,?,?,?,?,'submitted',?,?,?,?)",
       )
-      .run(id, session, scope.cwd, scope.kind, digest, claimToken);
+      .run(
+        id,
+        session,
+        scope.cwd,
+        scope.kind,
+        digest,
+        createdAt,
+        claimToken,
+        deliveryMode,
+        principalId,
+      );
     return Boolean(reclaimed.changes);
   });
   if (claimed && releasedCredential) {
@@ -141,11 +165,13 @@ export async function pgClaimSendForDispatch(
   scope: JournalDispatchScope,
 ): Promise<{ claimToken?: string; releasedCredential: boolean }> {
   const claimToken = randomUUID();
+  const deliveryMode = resolveScopeDeliveryMode(scope) ?? null;
+  const principalId = scope.principalId?.trim() || null;
   const insertClaim = () =>
     tx.query<{ id: string }>(
       `INSERT INTO ${tables.sends}
-         (id, session, cwd, kind, digest, state, created, owner_instance_id, lease_expires_at, claim_token)
-       VALUES ($1, $2, $3, $4, $5, 'submitted', $6, $7, $8, $9)
+         (id, session, cwd, kind, digest, state, created, owner_instance_id, lease_expires_at, claim_token, delivery_mode, principal_id)
+       VALUES ($1, $2, $3, $4, $5, 'submitted', $6, $7, $8, $9, $10, $11)
        ON CONFLICT (id) DO NOTHING
        RETURNING id`,
       [
@@ -158,12 +184,14 @@ export async function pgClaimSendForDispatch(
         leaseOwner.instanceId,
         leaseOwner.expiresAt(),
         claimToken,
+        deliveryMode,
+        principalId,
       ],
     );
   const claim = await insertClaim();
   if (claim.rows.length > 0) return { claimToken, releasedCredential: false };
   const existingRes = await tx.query<JournalSendEntry & Record<string, unknown>>(
-    `SELECT session, digest, state, result, cwd, kind, created, claim_token
+    `SELECT session, digest, state, result, cwd, kind, created, claim_token, delivery_mode, principal_id
        FROM ${tables.sends}
       WHERE id = $1`,
     [id],

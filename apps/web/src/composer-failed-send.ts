@@ -1,6 +1,6 @@
 import { PierClientError } from '@ai-pier/sdk';
 import { discardImages } from './draft-images.ts';
-import { EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
+import { CLEARED_REQUEST_ENVELOPE, EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { writeComposerDraft } from './draft-events.ts';
 import {
   getDraftStorageNamespace,
@@ -15,6 +15,13 @@ import {
   parseBrokerBlockingDetails,
   RUNTIME_RELOAD_REQUIRED_CODE,
 } from './runtime-reload-details.ts';
+import {
+  SEND_IN_PROGRESS_CODE,
+  formatSendInProgressSummary,
+  isSameOperationInProgressError,
+  parseSendInProgressDetails,
+} from './send-in-progress-details.ts';
+import type { Operation } from '@ai-pier/core';
 import { extractBoundCwdFromError, INVALID_DIRECTORY_CODE } from './bound-cwd.ts';
 
 export const DELIVERY_UNKNOWN_CODE = 'delivery_unknown';
@@ -74,10 +81,16 @@ export function isDeliveryUnknownError(error: unknown): boolean {
 /**
  * Only definite rejections (e.g. HTTP 400/401/403/404/413/422 or structured
  * daemon rejection codes) may release the original `requestId`. Uncertain
- * outcomes and settings conflicts keep the original `requestId` locked.
+ * outcomes, settings conflicts, and `409 send_in_progress` where
+ * `sameOperation === true` (the exact request is still `submitted` on the
+ * server) keep the original `requestId` locked so recovery reconciles against
+ * `/api/operations/:requestId` instead of double-sending.
  */
 export function shouldKeepRequestIdOnFailure(error: unknown): boolean {
   if (error instanceof PierClientError && error.code === SETTINGS_CONFLICT_CODE) {
+    return true;
+  }
+  if (isSameOperationInProgressError(error)) {
     return true;
   }
   return isDeliveryUnknownError(error);
@@ -154,6 +167,10 @@ export function buildFailedSendRecord(
     code === RUNTIME_RELOAD_REQUIRED_CODE && error instanceof PierClientError
       ? parseBrokerBlockingDetails(error.details)
       : undefined;
+  const sendInProgress =
+    code === SEND_IN_PROGRESS_CODE && error instanceof PierClientError
+      ? parseSendInProgressDetails(error.details)
+      : undefined;
   const boundCwd =
     code === INVALID_DIRECTORY_CODE
       ? extractBoundCwdFromError(
@@ -169,9 +186,47 @@ export function buildFailedSendRecord(
     at: Date.now(),
     ...(requestId ? { requestId } : {}),
     ...(details ? { details } : {}),
+    ...(sendInProgress ? { sendInProgress } : {}),
     ...(boundCwd ? { boundCwd } : {}),
     ...(agent ? { agent } : {}),
     ...(deviceId !== undefined ? { deviceId } : {}),
+  };
+}
+
+/**
+ * Construct a durable `failedSend` record when cancelling an in-flight request
+ * reveals that the server already accepted it into `submitted` state.
+ */
+export function buildCancelledInProgressFailedSend(
+  operation: Pick<Operation, 'kind' | 'recordedAt'>,
+  locale: 'zh' | 'en',
+  requestId: string,
+  nowMs = Date.now(),
+): FailedSendRecord {
+  const startedAt = operation.recordedAt?.trim() || undefined;
+  const parsedStart = startedAt ? Date.parse(startedAt) : NaN;
+  const elapsedMs = Number.isFinite(parsedStart)
+    ? Math.max(0, Math.round(nowMs - parsedStart))
+    : undefined;
+  const sendInProgress = {
+    activeOperation: {
+      operationId: requestId,
+      sameOperation: true,
+      kind: operation.kind,
+      ...(startedAt ? { startedAt } : {}),
+      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    },
+  };
+  return {
+    message: formatSendInProgressSummary(sendInProgress, locale === 'en', {
+      fromCancelledPending: true,
+      elapsedMs,
+    }),
+    code: SEND_IN_PROGRESS_CODE,
+    at: nowMs,
+    requestId,
+    sendInProgress,
+    fromCancelledPending: true,
   };
 }
 
@@ -264,6 +319,39 @@ export function recordRecoveredOperationFailure(
  * operation journal no longer has the record (`operation_not_found`), while
  * preserving the durable `failedSend` banner and user draft.
  */
+export function resolveActiveFailedSend(input: {
+  draft: Draft;
+  delivered: boolean;
+  recorded?: Pick<Operation, 'state' | 'kind' | 'recordedAt'>;
+  locale: 'zh' | 'en';
+}): FailedSendRecord | undefined {
+  const { draft, delivered, recorded, locale } = input;
+  if (delivered) return undefined;
+  if (draft.requestId && recorded?.state === 'submitted') {
+    const existing = draft.failedSend;
+    if (
+      existing?.code === SEND_IN_PROGRESS_CODE &&
+      existing.requestId === draft.requestId &&
+      existing.sendInProgress?.activeOperation.sameOperation
+    ) {
+      if (!existing.sendInProgress.activeOperation.startedAt && recorded.recordedAt) {
+        return {
+          ...existing,
+          sendInProgress: {
+            activeOperation: {
+              ...existing.sendInProgress.activeOperation,
+              startedAt: recorded.recordedAt,
+            },
+          },
+        };
+      }
+      return existing;
+    }
+    return buildCancelledInProgressFailedSend(recorded, locale, draft.requestId);
+  }
+  return draft.failedSend;
+}
+
 export function releaseMissingOperationLock(
   id: string,
   requestId: string,
@@ -272,12 +360,16 @@ export function releaseMissingOperationLock(
   if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
   if (current.requestId !== requestId) return;
-  if (!current.failedSend || current.failedSend.code === DELIVERY_UNKNOWN_CODE) return;
+  if (current.failedSend?.code === DELIVERY_UNKNOWN_CODE) return;
+  const clearSameOpBanner =
+    current.failedSend?.code === SEND_IN_PROGRESS_CODE &&
+    current.failedSend.requestId === requestId &&
+    current.failedSend.sendInProgress?.activeOperation.sameOperation === true;
   safeWriteComposerDraft(
     id,
     {
       ...current,
-      ...EMPTY_REQUEST_ENVELOPE,
+      ...(clearSameOpBanner ? CLEARED_REQUEST_ENVELOPE : EMPTY_REQUEST_ENVELOPE),
     },
     'missing operation lock release',
   );

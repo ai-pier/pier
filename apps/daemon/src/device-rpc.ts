@@ -184,21 +184,27 @@ export function connection(socket: WebSocket) {
   });
 }
 
-export function rpcError(error: unknown): ResponseError<{ code: string; status: number }> {
+export function rpcError(
+  error: unknown,
+): ResponseError<{ code: string; status: number; details?: unknown }> {
   const e =
     error instanceof PierError ? error : new PierError('device_error', '设备处理请求失败。', 502);
-  return new ResponseError(-32000, e.message, { code: e.code, status: e.status });
+  return new ResponseError(-32000, e.message, {
+    code: e.code,
+    status: e.status,
+    ...(e.details !== undefined ? { details: e.details } : {}),
+  });
 }
 export function rpcFailure(error: unknown): PierError | undefined {
   if (error instanceof ResponseError && error.data && typeof error.data === 'object') {
-    const d = error.data as { code?: unknown; status?: unknown };
+    const d = error.data as { code?: unknown; status?: unknown; details?: unknown };
     if (
       typeof d.code === 'string' &&
       typeof d.status === 'number' &&
       d.status >= 400 &&
       d.status <= 599
     )
-      return new PierError(d.code, error.message, d.status);
+      return new PierError(d.code, error.message, d.status, undefined, d.details);
   }
 }
 export function fromRpc(error: unknown, operationDispatched = false): never {

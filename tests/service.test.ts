@@ -458,11 +458,29 @@ test('two independent services serialize concurrent sends per original and persi
   assert.equal(two.operation(requestId).state, 'submitted');
   await assert.rejects(
     two.dispatch('s', 'first', requestId, async () => receipt, scope),
-    { code: 'delivery_unknown' },
+    (error: unknown) => {
+      assert.equal((error as PierError).code, 'send_in_progress');
+      assert.equal((error as PierError).status, 409);
+      const details = (error as PierError).details as
+        | { activeOperation?: { operationId?: string; sameOperation?: boolean } }
+        | undefined;
+      assert.equal(details?.activeOperation?.sameOperation, true);
+      assert.equal(details?.activeOperation?.operationId, requestId);
+      return true;
+    },
   );
   await assert.rejects(
     two.dispatch('s', 'second', 'new', async () => receipt, scope),
-    { code: 'send_in_progress' },
+    (error: unknown) => {
+      assert.equal((error as PierError).code, 'send_in_progress');
+      assert.equal((error as PierError).status, 409);
+      const details = (error as PierError).details as
+        | { activeOperation?: { operationId?: string; sameOperation?: boolean } }
+        | undefined;
+      assert.equal(details?.activeOperation?.sameOperation, false);
+      assert.equal(details?.activeOperation?.operationId, requestId);
+      return true;
+    },
   );
   assert.deepEqual(
     await two.dispatch('other', 'second', 'other', async () => receipt, scope),

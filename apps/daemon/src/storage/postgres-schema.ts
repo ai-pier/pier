@@ -512,6 +512,17 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    version: 21,
+    name: '021_sends_active_operation_meta',
+    statements(rawSchema: string): readonly string[] {
+      const t = postgresTables(rawSchema);
+      return [
+        `ALTER TABLE ${t.sends} ADD COLUMN IF NOT EXISTS delivery_mode TEXT`,
+        `ALTER TABLE ${t.sends} ADD COLUMN IF NOT EXISTS principal_id TEXT`,
+      ];
+    },
+  },
 ];
 
 /**

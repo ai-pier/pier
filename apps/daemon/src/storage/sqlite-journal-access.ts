@@ -63,6 +63,22 @@ export function migrateSendsClaimToken(db: DatabaseSync): void {
   }
 }
 
+/** Add delivery_mode and principal_id to sends for structured 409 send_in_progress metadata. */
+export function migrateSendsActiveOperationMeta(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = db.prepare('PRAGMA table_info(sends)').all();
+    if (!columns.some((column) => column.name === 'delivery_mode'))
+      db.exec('ALTER TABLE sends ADD COLUMN delivery_mode TEXT');
+    if (!columns.some((column) => column.name === 'principal_id'))
+      db.exec('ALTER TABLE sends ADD COLUMN principal_id TEXT');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export abstract class SqliteJournalAccess {
   protected readonly db: DatabaseSync;
   protected readonly locks: string;
@@ -140,7 +156,7 @@ export abstract class SqliteJournalAccess {
       );
       CREATE INDEX IF NOT EXISTS session_grants_session ON session_grants(session_id);
       CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY, session TEXT NOT NULL, cwd TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT NOT NULL,
-        state TEXT NOT NULL, result TEXT, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, claim_token TEXT);
+        state TEXT NOT NULL, result TEXT, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, claim_token TEXT, delivery_mode TEXT, principal_id TEXT);
       CREATE TABLE IF NOT EXISTS session_mcp (
         source TEXT NOT NULL, native_id TEXT NOT NULL, access TEXT NOT NULL CHECK(access IN ('read','read-write')),
         PRIMARY KEY(source,native_id)
@@ -193,6 +209,7 @@ export abstract class SqliteJournalAccess {
     migrateSessionProviderQuotaScope(this.db);
     migrateSessionPermissionRevision(this.db);
     migrateSendsClaimToken(this.db);
+    migrateSendsActiveOperationMeta(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
       .run(accessTokenKey, generateOpaqueToken());

@@ -3,12 +3,14 @@ import { sessionStream } from '../stream-callback.ts';
 import {
   PierError,
   formatPeerMessageEnvelope,
+  isSameOperationInProgressDetails,
   normalizeReplySettings,
   parsePeerMessageEnvelope,
   replyImageLimits,
   type Receipt,
   type Session,
 } from '@ai-pier/core';
+import { sanitizeSendInProgressErrorForCaller } from '../storage/send-in-progress.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
@@ -468,12 +470,25 @@ export function registerMessageRoutes(
             return result.receipt;
           });
         } catch (error) {
+          const sameOperationBusy =
+            error instanceof PierError &&
+            error.code === 'send_in_progress' &&
+            isSameOperationInProgressDetails(error.details);
           if (
             allowAutoQueue &&
             error instanceof PierError &&
+            !sameOperationBusy &&
             (error.code === 'send_in_progress' || error.code === 'session_in_use')
           ) {
             return await enqueueToDaemon();
+          }
+          if (error instanceof PierError && error.code === 'send_in_progress') {
+            throw sanitizeSendInProgressErrorForCaller(error, {
+              requestId,
+              ...(principal?.id && { principalId: principal.id }),
+              isAdmin: !shareGrants.has(req) && (!principal || principal.role === 'admin'),
+              isShareGrant: shareGrants.has(req),
+            });
           }
           throw error;
         }
@@ -541,6 +556,9 @@ export function registerMessageRoutes(
               identitySettings: settings ?? null,
               delivery: activeDelivery,
               identityDelivery: delivery ?? null,
+              ...(principal?.id && { principalId: principal.id }),
+              isAdmin: !shareGrants.has(req) && (!principal || principal.role === 'admin'),
+              isShareGrant: shareGrants.has(req),
               ...(activeEnforced.permissionRevision !== undefined && {
                 permissionRevision: activeEnforced.permissionRevision,
               }),
@@ -548,9 +566,14 @@ export function registerMessageRoutes(
           ),
         );
       } catch (error) {
+        const sameOperationBusy =
+          error instanceof PierError &&
+          error.code === 'send_in_progress' &&
+          isSameOperationInProgressDetails(error.details);
         if (
           allowAutoQueue &&
           error instanceof PierError &&
+          !sameOperationBusy &&
           (error.code === 'send_in_progress' || error.code === 'session_in_use')
         ) {
           return await enqueueToDaemon();

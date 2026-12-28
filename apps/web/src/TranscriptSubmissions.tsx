@@ -1,8 +1,10 @@
+import { useEffect, useState } from 'react';
 import { type Detail, type ParsedSessionMention } from '@ai-pier/core';
 import { SubmissionPreview, SyncDisclosure } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { useLocale } from './i18n.tsx';
+import { LONG_STEER_WAIT_HINT_MS, formatLongSteerPendingHint } from './send-in-progress-details.ts';
 import { formatSubmissionTimestamp } from './submission-reconcile.ts';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
 import { useTurnInterrupt } from './useTurnInterrupt.ts';
@@ -79,6 +81,31 @@ export function TranscriptSubmissions({
 }) {
   const { locale, isEn } = useLocale();
   const { pending: submissions, copies } = submissionView;
+  const [, setWaitTick] = useState(0);
+  const now = Date.now();
+  let nextSteerHintDeadline: number | undefined;
+  for (const item of submissions) {
+    if (
+      item.status === 'pending' &&
+      item.outgoing.delivery?.mode === 'steer' &&
+      typeof item.at === 'number' &&
+      Number.isFinite(item.at)
+    ) {
+      const deadline = item.at + LONG_STEER_WAIT_HINT_MS;
+      if (deadline > now) {
+        nextSteerHintDeadline =
+          nextSteerHintDeadline === undefined
+            ? deadline
+            : Math.min(nextSteerHintDeadline, deadline);
+      }
+    }
+  }
+  useEffect(() => {
+    if (nextSteerHintDeadline === undefined) return;
+    const delay = Math.max(50, nextSteerHintDeadline - Date.now());
+    const timer = window.setTimeout(() => setWaitTick((tick) => tick + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [nextSteerHintDeadline]);
   const interrupt = useTurnInterrupt(sessionId, detail.interruptibleTurnId, client);
   const allowInterrupt = Boolean(
     canInterrupt && detail.session.activity.state === 'running' && detail.interruptibleTurnId,
@@ -157,6 +184,15 @@ export function TranscriptSubmissions({
               text={outgoing.text}
               at={formatSubmissionTimestamp(at)}
               accepted={status === 'success'}
+              pendingHint={
+                status === 'pending' &&
+                outgoing.delivery?.mode === 'steer' &&
+                typeof at === 'number' &&
+                Number.isFinite(at) &&
+                now - at >= LONG_STEER_WAIT_HINT_MS
+                  ? formatLongSteerPendingHint(isEn)
+                  : undefined
+              }
               locale={locale}
               mentions={outgoing.mentions?.map((m) => ({
                 sessionId: m.sessionId,

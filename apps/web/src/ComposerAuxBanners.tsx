@@ -6,6 +6,11 @@ import { Icon } from './Icon.tsx';
 import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
 import { SessionQueueBar, type SessionQueueBarProps } from './SessionQueueBar.tsx';
 import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
+import {
+  SEND_IN_PROGRESS_CODE,
+  formatSendInProgressSummary,
+  resolveLiveElapsedMs,
+} from './send-in-progress-details.ts';
 import type { FailedSendRecord } from './environment.ts';
 import type { ComposerForkPlan } from './useComposerFork.ts';
 
@@ -205,23 +210,67 @@ export function ComposerFailedSendBanner({
   sessionId,
   failedSend,
   retryDisabled,
+  queueDisabled = false,
+  canQueue = false,
   isEn,
   remoteDeviceId,
   onRetry,
+  onSendAsQueued,
+  onRefreshStatus,
   onDismiss,
 }: {
   client: PierClient;
   sessionId: string;
   failedSend: FailedSendRecord;
   retryDisabled: boolean;
+  queueDisabled?: boolean;
+  canQueue?: boolean;
   isEn: boolean;
   remoteDeviceId?: string;
   onRetry(): void;
+  onSendAsQueued?(): void;
+  onRefreshStatus?(): void;
   onDismiss(): void;
 }) {
+  const isSendInProgress = failedSend.code === SEND_IN_PROGRESS_CODE;
+  const sendInProgress = failedSend.sendInProgress;
+  const sameOperation = isSendInProgress && sendInProgress?.activeOperation.sameOperation === true;
+  const liveElapsedMs = isSendInProgress
+    ? resolveLiveElapsedMs(sendInProgress, failedSend.at)
+    : undefined;
+  const summaryOverride = isSendInProgress
+    ? formatSendInProgressSummary(sendInProgress, isEn, {
+        fromCancelledPending: failedSend.fromCancelledPending,
+        elapsedMs: liveElapsedMs,
+      })
+    : undefined;
+  const primaryAction = sameOperation
+    ? onRefreshStatus
+      ? {
+          label: isEn ? 'Refresh status' : '刷新状态',
+          onClick: onRefreshStatus,
+          testId: 'failed-send-refresh-status',
+        }
+      : undefined
+    : isSendInProgress && canQueue && onSendAsQueued
+      ? {
+          label: isEn ? 'Send queued' : '改为排队发送',
+          onClick: onSendAsQueued,
+          disabled: queueDisabled,
+          testId: 'failed-send-queue',
+        }
+      : undefined;
+  const retryLabel =
+    isSendInProgress && !sameOperation ? (isEn ? 'Retry later' : '稍后重试') : undefined;
+
   return (
     <FailedSendBanner
       message={failedSend.message}
+      summaryOverride={summaryOverride}
+      tone={sameOperation ? 'info' : 'danger'}
+      primaryAction={primaryAction}
+      hideRetry={sameOperation}
+      retryLabel={retryLabel}
       retryDisabled={retryDisabled}
       isEn={isEn}
       footer={
@@ -235,14 +284,16 @@ export function ComposerFailedSendBanner({
         ) : undefined
       }
       diagnosticAction={
-        <DiagnosticCopyButton
-          client={client}
-          sessionId={sessionId}
-          errorMessage={failedSend.message}
-          variant="inline"
-          showDownload={false}
-          testId="failed-send-diagnostic-copy"
-        />
+        sameOperation ? undefined : (
+          <DiagnosticCopyButton
+            client={client}
+            sessionId={sessionId}
+            errorMessage={failedSend.message}
+            variant="inline"
+            showDownload={false}
+            testId="failed-send-diagnostic-copy"
+          />
+        )
       }
       onRetry={onRetry}
       onDismiss={onDismiss}

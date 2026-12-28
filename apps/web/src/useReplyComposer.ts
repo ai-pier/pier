@@ -31,7 +31,12 @@ import {
   recordDraftSendFailure,
   recordRecoveredOperationFailure,
   releaseMissingOperationLock,
+  resolveActiveFailedSend,
 } from './composer-failed-send.ts';
+import {
+  SEND_IN_PROGRESS_CODE,
+  isSameOperationInProgressError,
+} from './send-in-progress-details.ts';
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
 import { useDictation } from './useDictation.tsx';
@@ -56,6 +61,7 @@ import {
   SETTINGS_CONFLICT_CODE,
   compactReplySettings,
   isActiveTurnInput,
+  resolveForcedQueueDelivery,
   resolveReplySubmission,
 } from './reply-submission.ts';
 
@@ -147,9 +153,9 @@ export function useReplyComposer({
     forkSendError instanceof PierClientError &&
     forkSendError.code === 'runtime_reload_required';
   const forkReloadDetails = forkReloadRequired ? forkSendError.details : undefined;
-  const key = ['reply', id];
+  const keys = ['reply', id];
   const states = useMutationState({
-    filters: { mutationKey: key, exact: true },
+    filters: { mutationKey: keys, exact: true },
     select: (m) => ({
       status: m.state.status,
       submittedAt: m.state.submittedAt,
@@ -211,9 +217,18 @@ export function useReplyComposer({
     !!draft.requestId &&
     draft.failedSend?.code === DELIVERY_UNKNOWN_CODE &&
     draft.failedSend.requestId === draft.requestId;
+  const persistedSameInProgress =
+    !!draft.requestId &&
+    draft.failedSend?.code === SEND_IN_PROGRESS_CODE &&
+    draft.failedSend.requestId === draft.requestId &&
+    draft.failedSend.sendInProgress?.activeOperation.sameOperation === true;
   const localUnknown =
     (localError !== undefined && isDeliveryUnknownError(localError)) || persistedUnknown;
-  const recovering = !!draft.requestId && !delivered && (!local || localUnknown);
+  const sameOperationInProgress =
+    persistedSameInProgress ||
+    (localError !== undefined && isSameOperationInProgressError(localError));
+  const recovering =
+    !!draft.requestId && !delivered && (!local || localUnknown || sameOperationInProgress);
   const recovery = useQuery({
     ...operationOptions(id, draft.requestId ?? ''),
     enabled: recovering && !stale,
@@ -237,25 +252,17 @@ export function useReplyComposer({
   const locked = awaitingDelivery || recoveryState.locked;
   const recoveryHardError = recoveryState.hardLookupError;
   const recoveryErrorText = recoveryHardError ? problem(recovery.error) : undefined;
-  function retryRecovery() {
-    void recovery.refetch();
-  }
-  function clearDraftLock(current: ReturnType<typeof loadDraft>) {
-    const unlocked = {
-      ...current,
-      ...CLEARED_REQUEST_ENVELOPE,
-    };
+  const clearDraftLock = (current: ReturnType<typeof loadDraft>) => {
+    const unlocked = { ...current, ...CLEARED_REQUEST_ENVELOPE };
     write(id, unlocked);
     return unlocked;
-  }
-  function unlockRecovery() {
+  };
+  const retryRecovery = () => void recovery.refetch();
+  const unlockRecovery = () => {
     const current = loadDraft(id);
-    if (current.requestId !== draft.requestId) return;
-    clearDraftLock(current);
-  }
-  function dismissFailedSend() {
-    dismissDraftFailedSend(id);
-  }
+    if (current.requestId === draft.requestId) clearDraftLock(current);
+  };
+  const dismissFailedSend = () => dismissDraftFailedSend(id);
   useEffect(() => {
     const namespace = mountedNamespace.current;
     if (getDraftStorageNamespace() !== namespace) return;
@@ -266,7 +273,7 @@ export function useReplyComposer({
       clearDeliveredFailedDraft(id, deliveredFailedRequestId, namespace);
     } else if (draft.requestId && recorded?.state === 'failed') {
       recordRecoveredOperationFailure(id, draft.requestId, recorded.error, locale, namespace);
-    } else if (draft.requestId && lookupCode === 'operation_not_found' && draft.failedSend) {
+    } else if (draft.requestId && lookupCode === 'operation_not_found' && !localUnknown) {
       releaseMissingOperationLock(id, draft.requestId, namespace);
     }
   }, [
@@ -277,12 +284,14 @@ export function useReplyComposer({
     draft.requestId,
     draft.requestSendNowIfBusy,
     draft.failedSend,
+    localUnknown,
     recorded?.state,
     recorded?.receipt,
     recorded?.error,
     lookupCode,
     local?.submittedAt,
   ]);
+  const activeFailedSend = resolveActiveFailedSend({ draft, delivered, recorded, locale });
   const { errorCode, errorText, errorDetail } = deriveComposerErrorFacts({
     delivered,
     draft,
@@ -390,14 +399,9 @@ export function useReplyComposer({
   });
   const recoveryActionDisabled = !conflictDecision || conflictDecision.blocked || sendDisabled;
 
+  const isMutatingReply = () => cache.isMutating({ mutationKey: keys, exact: true }) > 0;
   function submit() {
-    if (
-      readOnly ||
-      sendDisabled ||
-      draftActions.attaching.current ||
-      cache.isMutating({ mutationKey: key, exact: true })
-    )
-      return;
+    if (readOnly || sendDisabled || draftActions.attaching.current || isMutatingReply()) return;
     picker.close();
     if (draft.mentions?.length) onMentionSent?.(id, draft.mentions);
     const activeFork = resolveActiveForkPlan({
@@ -412,14 +416,13 @@ export function useReplyComposer({
       const current = loadDraft(id);
       const forkRequestId = current.forkRequestId || newForkRequestId();
       if (current.forkRequestId !== forkRequestId) write(id, { ...current, forkRequestId });
-      const forkText = appendAttachmentsToText(
-        current.text,
-        draftActions.readyAttachments,
-        isEn ? 'en' : 'zh',
-      );
       forkSendMutation.submitFork({
         ...activeFork,
-        text: forkText,
+        text: appendAttachmentsToText(
+          current.text,
+          draftActions.readyAttachments,
+          isEn ? 'en' : 'zh',
+        ),
         images: current.images,
         mentions: current.mentions,
         permissionMode: activeFork.permissionMode ?? current.settings?.permissionMode,
@@ -430,45 +433,54 @@ export function useReplyComposer({
     commitSubmission(draft, errorCode);
   }
 
-  function forceResend() {
-    if (
-      readOnly ||
-      busy ||
-      stale ||
-      connectionDisconnected ||
-      draftActions.attaching.current ||
-      cache.isMutating({ mutationKey: key, exact: true })
-    )
-      return;
-    const current = loadDraft(id);
-    if (
-      !current.text.trim() &&
-      !current.images?.length &&
-      !current.mentions?.length &&
-      !draftActions.readyAttachments.length
-    )
-      return;
-    commitSubmission(clearDraftLock(current), undefined);
-  }
+  const hasDraftPayload = (current: ReturnType<typeof loadDraft>) =>
+    Boolean(
+      current.text.trim() ||
+      current.images?.length ||
+      current.mentions?.length ||
+      draftActions.readyAttachments.length,
+    );
 
-  function commitSubmission(current: ReturnType<typeof loadDraft>, code: string | undefined) {
-    const replayRequestId = code === 'turn_changed' ? undefined : current.requestId;
+  const canRunManualDispatch = () =>
+    !readOnly &&
+    !busy &&
+    !stale &&
+    !connectionDisconnected &&
+    !draftActions.attaching.current &&
+    !isMutatingReply();
+
+  function dispatchManual(forceQueue: boolean) {
+    if (!canRunManualDispatch() || (forceQueue && !canQueue)) return;
+    const current = loadDraft(id);
+    if (hasDraftPayload(current)) commitSubmission(clearDraftLock(current), undefined, forceQueue);
+  }
+  const forceResend = () => dispatchManual(false);
+  const sendAsQueued = () => dispatchManual(true);
+
+  function commitSubmission(
+    current: ReturnType<typeof loadDraft>,
+    code: string | undefined,
+    forceQueue = false,
+  ) {
     const decision = resolveReplySubmission({
       steerableTurnId,
       queueableTurnId,
       canDaemonQueue,
       activityState: detail.session.activity.state,
       canConfigureReply: detail.canConfigureReply,
-      preferQueue: queue,
-      sendNowIfBusy: interruptSend,
+      preferQueue: forceQueue || queue,
+      sendNowIfBusy: forceQueue ? false : interruptSend,
       stagedSettings: current.settings,
-      requestId: replayRequestId,
+      requestId: code === 'turn_changed' || forceQueue ? undefined : current.requestId,
       requestSettings: current.requestSettings,
-      requestDelivery: current.requestDelivery,
-      requestSendNowIfBusy: current.requestSendNowIfBusy,
+      requestDelivery: forceQueue ? undefined : current.requestDelivery,
+      requestSendNowIfBusy: forceQueue ? undefined : current.requestSendNowIfBusy,
       errorCode: code,
       newRequestId: crypto.randomUUID(),
     });
+    const delivery = forceQueue
+      ? resolveForcedQueueDelivery({ canDaemonQueue, queueableTurnId, fallback: decision.delivery })
+      : decision.delivery;
     const readyPersisted = draftActions.readyPersistedAttachments;
     const outgoing: Outgoing = {
       storageNamespace: getDraftStorageNamespace(),
@@ -479,8 +491,8 @@ export function useReplyComposer({
       mentions: current.mentions,
       requestId: decision.requestId,
       ...(decision.settings && { settings: decision.settings }),
-      ...(decision.delivery && { delivery: decision.delivery }),
-      ...(decision.sendNowIfBusy && { sendNowIfBusy: true }),
+      ...(delivery && { delivery }),
+      ...(!forceQueue && decision.sendNowIfBusy && { sendNowIfBusy: true }),
     };
     write(id, {
       ...current,
@@ -494,21 +506,9 @@ export function useReplyComposer({
   }
 
   function resendAsInterjection() {
-    if (
-      recoveryActionDisabled ||
-      draftActions.attaching.current ||
-      cache.isMutating({ mutationKey: key, exact: true })
-    )
-      return;
+    if (recoveryActionDisabled || draftActions.attaching.current || isMutatingReply()) return;
     const current = loadDraft(id);
-    if (
-      !current.text.trim() &&
-      !current.images?.length &&
-      !current.mentions?.length &&
-      !draftActions.readyAttachments.length
-    )
-      return;
-    commitSubmission(current, SETTINGS_CONFLICT_CODE);
+    if (hasDraftPayload(current)) commitSubmission(current, SETTINGS_CONFLICT_CODE);
   }
 
   const { livePermission, changeModel, changePermission } = useComposerSettingsControls({
@@ -558,6 +558,8 @@ export function useReplyComposer({
     retryRecovery,
     unlockRecovery,
     forceResend,
+    sendAsQueued,
+    activeFailedSend,
     dismissFailedSend,
     canConfirmUndelivered: recoveryState.canConfirmUndelivered,
     receiptStatus,

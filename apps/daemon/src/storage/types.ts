@@ -180,6 +180,12 @@ export interface JournalDispatchScope {
   sourceSession?: string;
   pierMcp?: PierMcpAccess;
   restrictedPluginId?: string;
+  /** Authenticated caller principal ID for active-operation ownership & redaction. */
+  principalId?: string;
+  /** True when the caller holds admin privileges for this request. */
+  isAdmin?: boolean;
+  /** True when the caller is acting under a session share grant. */
+  isShareGrant?: boolean;
 }
 
 export interface SessionProvidersHandle {

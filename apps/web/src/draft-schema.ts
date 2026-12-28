@@ -1,4 +1,5 @@
-import type { BrokerBlockingDetails, TurnDelivery } from '@ai-pier/core';
+import type { BrokerBlockingDetails, SendInProgressDetails, TurnDelivery } from '@ai-pier/core';
+import { parseSendInProgressDetails } from '@ai-pier/core';
 import type { ReplySettings, SessionMention } from '@ai-pier/sdk';
 import type { DraftImage } from './draft-images.ts';
 import { parseDraftAttachments, type PersistedDraftAttachment } from './draft-attachments.ts';
@@ -71,6 +72,8 @@ export interface FailedSendRecord {
   at: number;
   requestId?: string;
   details?: BrokerBlockingDetails;
+  sendInProgress?: SendInProgressDetails;
+  fromCancelledPending?: boolean;
   boundCwd?: string;
   agent?: string;
   deviceId?: string;
@@ -167,6 +170,8 @@ export function parseFailedSend(input: unknown): FailedSendRecord | undefined {
     typeof candidate.at === 'number' && Number.isFinite(candidate.at) ? candidate.at : undefined;
   if (at === undefined) return undefined;
   const details = parseBrokerBlockingDetails(candidate.details);
+  const sendInProgress = parseSendInProgressDetails(candidate.sendInProgress);
+  const fromCancelledPending = candidate.fromCancelledPending === true ? true : undefined;
   const boundCwd =
     typeof candidate.boundCwd === 'string' && candidate.boundCwd.trim()
       ? candidate.boundCwd.trim()
@@ -186,6 +191,8 @@ export function parseFailedSend(input: unknown): FailedSendRecord | undefined {
       ? { requestId: candidate.requestId }
       : {}),
     ...(details ? { details } : {}),
+    ...(sendInProgress ? { sendInProgress } : {}),
+    ...(fromCancelledPending ? { fromCancelledPending } : {}),
     ...(boundCwd ? { boundCwd } : {}),
     ...(agent ? { agent } : {}),
     ...(deviceId !== undefined ? { deviceId } : {}),

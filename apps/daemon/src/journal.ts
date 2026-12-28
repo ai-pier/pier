@@ -40,6 +40,13 @@ import {
   sqliteClaimSendForDispatch,
   sqliteReleaseTransientClaim,
 } from './storage/journal-claim.ts';
+import {
+  activeSendSnapshotFromRow,
+  buildSendInProgressError,
+  callerContextFromScope,
+  resolveScopeDeliveryMode,
+  type ActiveSendSnapshot,
+} from './storage/send-in-progress.ts';
 import type {
   IssuedShareSession,
   JournalDispatchScope,
@@ -176,6 +183,7 @@ export class SendJournal extends SqliteJournalAccess {
   private readonly operationReconciledListeners = new Set<
     (event: ReconciledOperationEvent) => void
   >();
+  private readonly inFlightSessionOps = new Map<string, ActiveSendSnapshot>();
   private closed = false;
 
   constructor(dir: string) {
@@ -487,9 +495,23 @@ export class SendJournal extends SqliteJournalAccess {
   private find(id: string): JournalSendEntry | undefined {
     return this.db
       .prepare(
-        'SELECT session,digest,state,result,cwd,kind,created,claim_token FROM sends WHERE id=?',
+        'SELECT session,digest,state,result,cwd,kind,created,claim_token,delivery_mode,principal_id FROM sends WHERE id=?',
       )
       .get(id) as unknown as JournalSendEntry | undefined;
+  }
+
+  private findActiveSessionSend(session: string): ActiveSendSnapshot | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT id,kind,created,delivery_mode,principal_id FROM sends WHERE session=? AND state='submitted' ORDER BY created DESC LIMIT 1",
+      )
+      .get(session) as
+      | (Pick<JournalSendEntry, 'kind' | 'created' | 'delivery_mode' | 'principal_id'> & {
+          id: string;
+        })
+      | undefined;
+    if (row) return activeSendSnapshotFromRow(row.id, row);
+    return this.inFlightSessionOps.get(session);
   }
 
   private trySessionLock(session: string) {
@@ -720,7 +742,12 @@ export class SendJournal extends SqliteJournalAccess {
     return this.find(id);
   }
 
-  private recall(id: string, session: string, digest: string): Receipt | undefined {
+  private recall(
+    id: string,
+    session: string,
+    digest: string,
+    scope: JournalDispatchScope,
+  ): Receipt | undefined {
     const saved = this.find(id);
     if (!saved) return;
     assertRecallMatches(saved, session, digest);
@@ -729,7 +756,7 @@ export class SendJournal extends SqliteJournalAccess {
     if (!row) return;
     assertRecallMatches(row, session, digest);
     if (isRetryableLegacyFailedEntry(row)) return;
-    return resolveRecalledEntry(row);
+    return resolveRecalledEntry(row, id, callerContextFromScope(id, scope));
   }
 
   private claimSend(id: string, session: string, digest: string, scope: JournalDispatchScope) {
@@ -753,26 +780,51 @@ export class SendJournal extends SqliteJournalAccess {
     scope: JournalDispatchScope,
   ): Promise<Receipt> {
     const digest = computeDispatchDigest(text, scope);
-    const saved = this.recall(id, session, digest);
+    const saved = this.recall(id, session, digest, scope);
     if (saved) return saved;
 
+    const caller = callerContextFromScope(id, scope);
     const lock = this.trySessionLock(session);
-    if (!lock) throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
+    if (!lock) throw buildSendInProgressError(this.findActiveSessionSend(session), caller);
+    const inFlightSnapshot: ActiveSendSnapshot = {
+      id,
+      kind: scope.kind,
+      deliveryMode: resolveScopeDeliveryMode(scope),
+      startedAt: new Date().toISOString(),
+      ...(scope.principalId ? { principalId: scope.principalId } : {}),
+    };
+    this.inFlightSessionOps.set(session, inFlightSnapshot);
     try {
       this.settleUnowned(session);
       const activeOther = this.db
-        .prepare("SELECT 1 FROM sends WHERE session=? AND state='submitted' AND id<>? LIMIT 1")
-        .get(session, id);
-      if (activeOther) throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
+        .prepare(
+          "SELECT id,kind,created,delivery_mode,principal_id FROM sends WHERE session=? AND state='submitted' AND id<>? ORDER BY created DESC LIMIT 1",
+        )
+        .get(session, id) as
+        | (Pick<JournalSendEntry, 'kind' | 'created' | 'delivery_mode' | 'principal_id'> & {
+            id: string;
+          })
+        | undefined;
+      if (activeOther) {
+        throw buildSendInProgressError(
+          activeSendSnapshotFromRow(activeOther.id, activeOther),
+          caller,
+        );
+      }
       let claimToken = this.claimSend(id, session, digest, scope);
       if (!claimToken) {
-        const recalled = this.recall(id, session, digest);
+        const recalled = this.recall(id, session, digest, scope);
         if (recalled) return recalled;
         claimToken = this.claimSend(id, session, digest, scope);
-        if (!claimToken) throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
+        if (!claimToken) {
+          throw buildSendInProgressError(this.findActiveSessionSend(session), caller);
+        }
       }
       return await deliverClaimedOperation(this, id, send, scope, claimToken);
     } finally {
+      if (this.inFlightSessionOps.get(session) === inFlightSnapshot) {
+        this.inFlightSessionOps.delete(session);
+      }
       lock.close();
     }
   }

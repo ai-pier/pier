@@ -252,13 +252,20 @@ export function useSubmissionPreviews(detail: Detail) {
       cache.getMutationCache().remove(send.mutation);
     }
     const current = loadDraft(session.id);
-    const nextDraft = buildRestoredComposerDraft(current, {
-      requestId: send.outgoing.requestId,
-      text: send.outgoing.rawText ?? send.outgoing.text,
-      mentions: send.outgoing.mentions,
-      images: send.outgoing.images,
-      attachments: send.outgoing.attachments,
-    });
+    // Preserve `requestId` so `useReplyComposer` reconciles `/api/operations/:id` before
+    // releasing the lock: if the server already claimed it (`submitted`), we inform the user
+    // and auto-clear once completed; if `operation_not_found`, the lock releases immediately.
+    const nextDraft = buildRestoredComposerDraft(
+      current,
+      {
+        requestId: send.outgoing.requestId,
+        text: send.outgoing.rawText ?? send.outgoing.text,
+        mentions: send.outgoing.mentions,
+        images: send.outgoing.images,
+        attachments: send.outgoing.attachments,
+      },
+      { preserveRequestId: true },
+    );
     writeComposerDraft(session.id, nextDraft);
     requestComposerFocus(session.id);
   }

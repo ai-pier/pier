@@ -19,6 +19,7 @@ import type { SessionQueueSendNowMode } from './SessionQueueBar.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { deriveComposerStatusText } from './composer-send-state.ts';
+import { SEND_IN_PROGRESS_CODE } from './send-in-progress-details.ts';
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
 
 const write = writeComposerDraft;
@@ -66,7 +67,10 @@ export function Composer(props: ComposerProps) {
     retryRecovery,
     unlockRecovery,
     forceResend,
+    sendAsQueued,
+    activeFailedSend,
     dismissFailedSend,
+    canQueue,
     canConfirmUndelivered,
     receiptStatus,
     livePermission,
@@ -109,10 +113,18 @@ export function Composer(props: ComposerProps) {
     !recoveryHardError &&
     !awaitingReceipt &&
     !canConfirmUndelivered;
+  const showSendInProgressBanner =
+    !showConflict &&
+    !delivered &&
+    !recoveryHardError &&
+    activeFailedSend?.code === SEND_IN_PROGRESS_CODE;
   const showRecoveryAlert =
-    !showConflict && ((errorText && draft.requestId) || awaitingReceipt || recoveryHardError);
+    !showConflict &&
+    !showSendInProgressBanner &&
+    ((errorText && draft.requestId) || awaitingReceipt || recoveryHardError);
   const showFailedSendBanner =
-    !showConflict && !showRecoveryAlert && !delivered && !!draft.failedSend;
+    showSendInProgressBanner ||
+    (!showConflict && !showRecoveryAlert && !delivered && !!activeFailedSend);
   const nonBlockingReadOnlyHint =
     !readOnly && !occupied && !forkContinueOnError && access.mode === 'read-only'
       ? escapeReasonText
@@ -234,15 +246,19 @@ export function Composer(props: ComposerProps) {
               onUnlockRecovery={() => unlockRecovery()}
               onForceResend={() => forceResend()}
             />
-          ) : showFailedSendBanner && draft.failedSend ? (
+          ) : showFailedSendBanner && activeFailedSend ? (
             <ComposerFailedSendBanner
               client={client}
               sessionId={id}
-              failedSend={draft.failedSend}
+              failedSend={activeFailedSend}
               retryDisabled={sendDisabled}
+              queueDisabled={busy || stale || connectionDisconnected || readOnly}
+              canQueue={canQueue}
               isEn={isEn}
               remoteDeviceId={remoteDeviceId}
               onRetry={submit}
+              onSendAsQueued={sendAsQueued}
+              onRefreshStatus={retryRecovery}
               onDismiss={dismissFailedSend}
             />
           ) : null}
