@@ -137,6 +137,26 @@ export interface RuntimeManagementIssue {
   readonly origin?: 'load' | 'catalog';
 }
 
+export type RuntimeLocalEnvironmentStatus = 'ready' | 'missing' | 'incompatible';
+
+export interface RuntimeLocalEnvironment {
+  readonly status: RuntimeLocalEnvironmentStatus;
+  readonly detectedVersion?: string;
+  readonly summary: string;
+  readonly summaryZh: string;
+  readonly hint?: string;
+  readonly hintZh?: string;
+}
+
+export interface RuntimeRemoteIssue {
+  readonly deviceId: string;
+  readonly deviceName: string;
+  readonly agent: string;
+  readonly code?: string;
+  readonly error: string;
+  readonly severity: 'error' | 'warning';
+}
+
 export interface RuntimeManagementEntry {
   id: string;
   label: string;
@@ -155,6 +175,7 @@ export interface RuntimeManagementEntry {
   sourceKind: RuntimeSourceKind;
   reinstallReason?: string;
   issue?: RuntimeManagementIssue;
+  localEnvironment?: RuntimeLocalEnvironment;
 }
 
 export interface RuntimeManagementInventory {
@@ -163,6 +184,7 @@ export interface RuntimeManagementInventory {
   /** Decorated by HTTP routes; the factory itself never reports the capability. */
   canSelfRestart?: boolean;
   issues?: RuntimeManagementIssue[];
+  remoteIssues?: RuntimeRemoteIssue[];
 }
 
 export type RuntimeChange =

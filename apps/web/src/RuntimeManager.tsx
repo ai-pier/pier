@@ -10,6 +10,7 @@ import type {
 } from '../../daemon/src/runtime-catalog.ts';
 import { RuntimeRow } from './RuntimeRow.tsx';
 import { RestartApplyBanner } from './RestartApplyBanner.tsx';
+import './runtime-readiness.css';
 
 export const runtimeQueryKey = ['runtime-management'];
 
@@ -161,6 +162,7 @@ export function RuntimeManager({ api }: { api: PierClient }) {
   const data = inventory.data.data;
   const installed = data.entries.filter(isInstalledLike);
   const available = data.entries.filter((entry) => !isInstalledLike(entry));
+  const remoteIssues = data.remoteIssues ?? [];
   // Soft catalog warnings (missing optional CLI) are rendered on their row only;
   // the global banner stays reserved for real load failures.
   const blockingIssues = (data.issues ?? []).filter((item) => item.severity !== 'warning');
@@ -210,6 +212,56 @@ export function RuntimeManager({ api }: { api: PierClient }) {
         canSelfRestart={data.canSelfRestart === true}
         restartRequired={data.restartRequired}
       />
+      <div className="runtime-readiness-notice" role="note" data-testid="runtime-readiness-notice">
+        <Icon name="info" size={16} />
+        <p>
+          {isZh
+            ? 'AI Pier 只会自动接入本机已安装且版本兼容的运行时；未安装或存在版本/握手异常的本地工具会被自动跳过。如需使用其他运行时，请先在本机安装或升级对应 CLI / 应用，再点击下方安装或重新安装。'
+            : 'AI Pier only auto-connects runtimes whose local CLI/app is installed and compatible; missing tools or version/handshake issues are skipped automatically. To use another runtime, install or upgrade its local CLI / app first, then click Install or Reinstall below.'}
+        </p>
+      </div>
+      {remoteIssues.length > 0 && (
+        <section
+          className="runtime-remote-issues"
+          aria-label={isZh ? '远端设备运行时提醒' : 'Remote device runtime notices'}
+          data-testid="runtime-remote-issues"
+        >
+          <div className="runtime-remote-issues__head">
+            <Icon name="alert" size={16} />
+            <h2>{isZh ? '远端设备运行时提醒' : 'Remote device runtime notices'}</h2>
+          </div>
+          <ul className="runtime-remote-issues__list">
+            {remoteIssues.map((item, idx) => (
+              <li
+                key={`${item.deviceId}:${item.agent}:${idx}`}
+                className="runtime-remote-issues__item"
+              >
+                <div className="runtime-remote-issues__item-head">
+                  <strong>
+                    {item.deviceName} · {item.agent}
+                  </strong>
+                  {item.code && <code className="runtime-meta">{item.code}</code>}
+                </div>
+                <span className="runtime-remote-issues__error">{item.error}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="runtime-remote-issues__hint">
+            {isZh ? (
+              <>
+                该异常来自远端已配对设备；请在该设备上升级对应的本地 CLI /
+                应用，或在不需要时于该设备执行 <code>pier runtime remove &lt;id&gt;</code> 移除。
+              </>
+            ) : (
+              <>
+                This issue originates from a paired remote device. Upgrade the corresponding local
+                CLI / app on that device, or run <code>pier runtime remove &lt;id&gt;</code> there
+                if unused.
+              </>
+            )}
+          </p>
+        </section>
+      )}
       {blockingIssues.length > 0 && (
         <div className="plugin-issue" role="alert">
           <Icon name="alert" size={15} />

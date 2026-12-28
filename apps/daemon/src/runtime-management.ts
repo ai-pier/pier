@@ -26,17 +26,22 @@ import {
   type BuiltinRuntimeCatalogItem,
   type RuntimeChange,
   type RuntimeFailure,
+  type RuntimeLocalEnvironment,
   type RuntimeManagement,
   type RuntimeManagementEntry,
   type RuntimeManagementInventory,
   type RuntimeManagementIssue,
+  type RuntimeRemoteIssue,
   type RuntimeSourceKind,
 } from './runtime-catalog.ts';
+import { createRuntimeLocalProber } from './runtime-local-probe.ts';
 
 export type {
   RuntimeManagement,
   RuntimeManagementEntry,
   RuntimeManagementInventory,
+  RuntimeLocalEnvironment,
+  RuntimeRemoteIssue,
   RuntimeChange,
   RuntimeFailure,
 } from './runtime-catalog.ts';
@@ -52,6 +57,10 @@ export interface RuntimeManagementDeps {
    * the matching runtime row without confusing optional-CLI gaps with load faults.
    */
   liveIssues?: () => readonly SourceIssue[] | Promise<readonly SourceIssue[]>;
+  /** Optional remote paired-device runtime issues surfaced on Hub management views. */
+  remoteIssues?: () => readonly RuntimeRemoteIssue[] | Promise<readonly RuntimeRemoteIssue[]>;
+  /** Test seam: replace the local environment prober for deterministic unit tests. */
+  probeLocalEnvironment?: (runtimeId: string) => Promise<RuntimeLocalEnvironment | undefined>;
   /** Test seam: replace the npm executor without touching the network. */
   npmRunner?: NpmRunner;
 }
@@ -103,6 +112,8 @@ export async function createRuntimeManagement(
   const env = deps.env ?? process.env;
   const { state } = deps;
   const npmRunner = deps.npmRunner;
+  const localProber = deps.probeLocalEnvironment ? undefined : createRuntimeLocalProber({ env });
+  const probeLocal = deps.probeLocalEnvironment ?? ((id: string) => localProber!.probe(id));
   const packagesRoot = runtimePackagesDir(state).replaceAll('\\', '/');
   const npmMarker = packagesRoot + '/node_modules/';
   const baseline = await configFingerprint(state, env);
@@ -238,9 +249,16 @@ export async function createRuntimeManagement(
     change: RuntimeChange | undefined,
     runtimeFailures: readonly RuntimeFailure[],
   ): Promise<RuntimeManagementInventory> {
-    if (change?.action === 'install') await applyInstall(change);
-    else if (change?.action === 'reinstall') await applyReinstall(change.id);
-    else if (change?.action === 'remove') await applyRemove(change.id);
+    if (change?.action === 'install') {
+      await applyInstall(change);
+      localProber?.invalidate();
+    } else if (change?.action === 'reinstall') {
+      await applyReinstall(change.id);
+      localProber?.invalidate();
+    } else if (change?.action === 'remove') {
+      await applyRemove(change.id);
+      localProber?.invalidate();
+    }
 
     const { entries: summaries } = await listRuntimeEntries(state, env);
     const metadata = await readRuntimePackageMetadata(state);
@@ -292,8 +310,15 @@ export async function createRuntimeManagement(
       indexAliases(entry, [id, summary.id, catalogItem?.id, catalogItem?.identityId]);
     }
 
-    for (const catalogItem of BUILTIN_RUNTIME_CATALOG) {
-      if (matchedCatalog.has(catalogItem.id)) continue;
+    const uninstalledBuiltins = BUILTIN_RUNTIME_CATALOG.filter(
+      (catalogItem) => !matchedCatalog.has(catalogItem.id),
+    );
+    const localEnvs = await Promise.all(
+      uninstalledBuiltins.map((catalogItem) => probeLocal(catalogItem.id).catch(() => undefined)),
+    );
+    for (let i = 0; i < uninstalledBuiltins.length; i += 1) {
+      const catalogItem = uninstalledBuiltins[i]!;
+      const localEnvironment = localEnvs[i];
       const entry: RuntimeManagementEntry = {
         id: catalogItem.id,
         label: catalogItem.label.en,
@@ -307,6 +332,7 @@ export async function createRuntimeManagement(
         managed: false,
         canReinstall: false,
         sourceKind: 'builtin',
+        ...(localEnvironment && { localEnvironment }),
       };
       result.push(entry);
       indexAliases(entry, [catalogItem.id, catalogItem.identityId]);
@@ -339,8 +365,10 @@ export async function createRuntimeManagement(
 
     // Attach live catalog source issues (P2 CLI-missing warnings and P1 partial
     // degradation) to their runtime row. Load failures below take precedence.
+    // Remote device issues carry `deviceId` and are surfaced separately in `remoteIssues`.
     const liveByEntry = new Map<RuntimeManagementEntry, SourceIssue[]>();
     for (const live of liveIssues) {
+      if (live.deviceId) continue;
       const target = aliasToEntry.get(live.agent);
       if (!target) continue;
       const bucket = liveByEntry.get(target) ?? [];
@@ -407,11 +435,13 @@ export async function createRuntimeManagement(
       return rank(a) - rank(b) || a.label.localeCompare(b.label);
     });
 
+    const remoteIssues = deps.remoteIssues ? [...(await deps.remoteIssues())] : [];
     const current = await configFingerprint(state, env);
     return {
       entries: result,
       restartRequired: current !== baseline,
       ...(issues.length > 0 && { issues }),
+      ...(remoteIssues.length > 0 && { remoteIssues }),
     };
   }
 

@@ -1,4 +1,9 @@
-export { maintenanceLabel, type DeviceMaintenance } from '@ai-pier/core';
+export {
+  maintenanceLabel,
+  type DeviceConnectionError,
+  type DeviceConnectionErrorCode,
+  type DeviceMaintenance,
+} from '@ai-pier/core';
 export type {
   PierPluginSummary,
   PluginAgentToolDescriptor,

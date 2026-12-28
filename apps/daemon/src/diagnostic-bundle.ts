@@ -1,5 +1,5 @@
 import { arch as osArch, platform as osPlatform } from 'node:os';
-import type { Detail, Session } from '@ai-pier/core';
+import type { Detail, DeviceConnectionError, Session } from '@ai-pier/core';
 import {
   clampSingleLine,
   collectFocusedLogSlices,
@@ -115,6 +115,7 @@ export interface DiagnosticDaemonInfo {
   role: 'hub' | 'node';
   online: boolean;
   connection?: string;
+  hubLastError?: DeviceConnectionError;
   daemonReachable?: boolean;
   daemonError?: string;
   daemonHttpError?: string;
@@ -143,6 +144,7 @@ export interface DiagnosticBundle {
     role: 'hub' | 'node';
     online: boolean;
     connection?: string;
+    hubLastError?: DeviceConnectionError;
     daemonReachable?: boolean;
     daemonError?: string;
     daemonHttpError?: string;
@@ -362,6 +364,20 @@ export async function buildDiagnosticBundle(
   const logs = logResult?.entries ?? [];
   const logSources = logResult?.sources;
 
+  const hubLastError = input.daemonInfo.hubLastError
+    ? {
+        code: input.daemonInfo.hubLastError.code,
+        message: clampSingleLine(redactDiagnosticText(input.daemonInfo.hubLastError.message), 240),
+        ...(input.daemonInfo.hubLastError.hint && {
+          hint: clampSingleLine(redactDiagnosticText(input.daemonInfo.hubLastError.hint), 240),
+        }),
+        at: input.daemonInfo.hubLastError.at,
+        ...(input.daemonInfo.hubLastError.httpStatus !== undefined && {
+          httpStatus: input.daemonInfo.hubLastError.httpStatus,
+        }),
+      }
+    : undefined;
+
   const environment: DiagnosticBundle['environment'] = {
     version: input.daemonInfo.version,
     platform: input.daemonInfo.platform ?? osPlatform(),
@@ -370,6 +386,7 @@ export async function buildDiagnosticBundle(
     role: input.daemonInfo.role,
     online: input.daemonInfo.online,
     ...(input.daemonInfo.connection && { connection: input.daemonInfo.connection }),
+    ...(hubLastError && { hubLastError }),
     ...(input.daemonInfo.daemonReachable !== undefined && {
       daemonReachable: input.daemonInfo.daemonReachable,
     }),

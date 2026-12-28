@@ -64,6 +64,7 @@ export function registerDeviceRoutes(
     const hubConnection: DeviceConnectionState | undefined = joined
       ? (node?.status() ?? 'disconnected')
       : undefined;
+    const hubLastError = joined ? node?.lastConnectionError() : undefined;
     const ownedIds = !isAdmin ? new Set(storedDevices.map((d) => d.id)) : undefined;
     const issues = isAdmin
       ? summary.issues
@@ -84,6 +85,7 @@ export function registerDeviceRoutes(
             origin: joined.origin,
             ...(joined.consoleUrl && { consoleUrl: joined.consoleUrl }),
             connection: hubConnection,
+            ...(hubLastError && { lastError: hubLastError }),
           },
         }),
       ...(uplinks !== undefined && { uplinks }),
@@ -125,6 +127,8 @@ export function registerDeviceRoutes(
         principal?.role === 'admin' && uplinkManager
           ? await uplinkManager.listSummaries()
           : undefined;
+      const currentPin =
+        (lanTls?.status().active ? lanTls.publicPin() : undefined) ?? hub.activePublicPin();
       return {
         maintenance: localNotice(journal.directory),
         id: hub.store.id,
@@ -141,12 +145,18 @@ export function registerDeviceRoutes(
             origin: joined.origin,
             ...(joined.consoleUrl && { consoleUrl: joined.consoleUrl }),
             connection: node?.status() ?? 'disconnected',
+            ...(node?.lastConnectionError() && { lastError: node.lastConnectionError() }),
           },
         }),
         ...(uplinks !== undefined && { uplinks }),
         devices: (await hub.store.list(ownerScope)).map((d) => {
           const online = hub.online(d.id);
           const devicePlugins = online ? hub.devicePlugins(d.id) : [];
+          const pinOutdated =
+            !online &&
+            Boolean(currentPin) &&
+            Boolean(d.lastVerifiedPin) &&
+            d.lastVerifiedPin !== currentPin;
           return {
             id: d.id,
             name: d.name,
@@ -155,6 +165,7 @@ export function registerDeviceRoutes(
             ...(d.nodeVersion && { nodeVersion: d.nodeVersion }),
             lastSeen: d.lastSeen,
             online,
+            ...(pinOutdated && { pinOutdated: true }),
             ...(d.maintenance && { maintenance: d.maintenance }),
             ...(devicePlugins.length > 0 && { plugins: devicePlugins }),
           };

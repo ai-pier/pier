@@ -13,6 +13,7 @@ import {
   mapDeviceRow,
   mergeDeviceSnapshot,
   normalizeDeviceMetadata,
+  normalizeVerifiedPin,
   parseEventCursorValue,
   selectOfflineDevicesToPrune,
   validateDeviceIdentity,
@@ -287,6 +288,15 @@ export class PostgresDevicesStorage implements DevicesStorage {
     );
   }
 
+  async setLastVerifiedPin(id: string, pin: string): Promise<void> {
+    const normalized = normalizeVerifiedPin(pin);
+    if (!normalized) return;
+    await this.runner.query(
+      `UPDATE ${this.tables.devices} SET last_verified_pin = $1 WHERE id = $2`,
+      [normalized, id],
+    );
+  }
+
   async pruneOffline(
     maxAgeMs: number,
     isOnline: (id: string) => boolean,
@@ -309,14 +319,14 @@ export class PostgresDevicesStorage implements DevicesStorage {
     const res =
       ownerId !== undefined
         ? await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-            `SELECT id, name, owner_id, platform, node_version, maintenance, last_seen, sessions, issues
+            `SELECT id, name, owner_id, platform, node_version, last_verified_pin, maintenance, last_seen, sessions, issues
                FROM ${this.tables.devices}
               WHERE owner_id = $1
               ORDER BY name, id`,
             [ownerId],
           )
         : await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-            `SELECT id, name, owner_id, platform, node_version, maintenance, last_seen, sessions, issues
+            `SELECT id, name, owner_id, platform, node_version, last_verified_pin, maintenance, last_seen, sessions, issues
                FROM ${this.tables.devices}
               ORDER BY name, id`,
           );
@@ -329,7 +339,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
 
   async get(id: string): Promise<PairedDevice | undefined> {
     const res = await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-      `SELECT id, name, owner_id, platform, node_version, maintenance, last_seen, sessions, issues
+      `SELECT id, name, owner_id, platform, node_version, last_verified_pin, maintenance, last_seen, sessions, issues
          FROM ${this.tables.devices}
         WHERE id = $1`,
       [id],

@@ -199,9 +199,19 @@ export class UplinkManager {
     return this.active.get(id)?.node.status() ?? 'disconnected';
   }
 
+  lastConnectionError(id: string) {
+    return this.active.get(id)?.node.lastConnectionError();
+  }
+
   async listSummaries(): Promise<HubUplinkSummary[]> {
     const stored = await this.deps.store.listUplinks();
-    return stored.map((uplink) => toHubUplinkSummary(uplink, this.connectionState(uplink.id)));
+    return stored.map((uplink) =>
+      toHubUplinkSummary(
+        uplink,
+        this.connectionState(uplink.id),
+        this.lastConnectionError(uplink.id),
+      ),
+    );
   }
 
   async pair(input: PairHubUplinkInput): Promise<HubUplinkSummary> {
@@ -222,7 +232,11 @@ export class UplinkManager {
       policy,
     });
     await this.reconcileUplink(stored, true);
-    return toHubUplinkSummary(stored, this.connectionState(stored.id));
+    return toHubUplinkSummary(
+      stored,
+      this.connectionState(stored.id),
+      this.lastConnectionError(stored.id),
+    );
   }
 
   async update(id: string, patch: UpdateHubUplinkInput): Promise<HubUplinkSummary> {
@@ -243,7 +257,11 @@ export class UplinkManager {
       ...(nextPolicy && { policy: nextPolicy }),
     });
     await this.reconcileUplink(updated);
-    return toHubUplinkSummary(updated, this.connectionState(updated.id));
+    return toHubUplinkSummary(
+      updated,
+      this.connectionState(updated.id),
+      this.lastConnectionError(updated.id),
+    );
   }
 
   async remove(id: string): Promise<void> {

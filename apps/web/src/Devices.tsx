@@ -6,6 +6,7 @@ import { problem } from './environment.ts';
 import { useConfirm } from './ConfirmDialog.tsx';
 import { useLocale } from './i18n.tsx';
 import { usePwaInstall, type PwaInstallTarget } from './pwa-install.ts';
+import { PairedDeviceRow } from './PairedDeviceRow.tsx';
 import { UplinkManagerSection } from './UplinkManagerSection.tsx';
 
 function isLoopbackOrigin(value: string): boolean {
@@ -51,6 +52,15 @@ async function copyText(value: string): Promise<boolean> {
   }
 }
 
+function nodeConnectionLabel(
+  state: 'disconnected' | 'connecting' | 'connected' | 'revoked' | undefined,
+): string {
+  if (state === 'connected') return '已连接';
+  if (state === 'connecting') return '连接中';
+  if (state === 'revoked') return '配对已被中心移除';
+  return '未连接';
+}
+
 export function Devices({
   client,
   close,
@@ -75,6 +85,7 @@ export function Devices({
   const [invitation, setInvitation] = useState('');
   const [copied, setCopied] = useState(false);
   const [copiedPairCmd, setCopiedPairCmd] = useState(false);
+  const [pairCodeReconnectPin, setPairCodeReconnectPin] = useState(false);
   const [editing, setEditing] = useState<{ id: string; name: string }>();
 
   const trimmedOrigin = origin.trim();
@@ -323,6 +334,7 @@ export function Devices({
                     onClick={() => {
                       if (!canIssuePairing) return;
                       setCopiedPairCmd(false);
+                      setPairCodeReconnectPin(false);
                       pairCode.mutate();
                     }}
                   >
@@ -331,6 +343,15 @@ export function Devices({
                 </div>
                 {pairCode.data && (
                   <div className="device-invitation" data-testid="devices-pair-command-box">
+                    {pairCodeReconnectPin && (
+                      <p
+                        className="device-pin-reconnect-hint"
+                        role="status"
+                        data-testid="devices-pin-reconnect-hint"
+                      >
+                        在离线设备上执行以下命令即可原地刷新证书指纹，保留原设备与所有会话，无需解绑。
+                      </p>
+                    )}
                     <label>
                       命令行一键接入（10 分钟内有效，适合无浏览器开发机）
                       <textarea
@@ -389,75 +410,42 @@ export function Devices({
                 {devices.data.devices.length ? (
                   <ul>
                     {devices.data.devices.map((d) => (
-                      <li key={d.id}>
-                        {editing?.id === d.id ? (
-                          <form
-                            className="device-rename"
-                            onSubmit={(event) => {
-                              event.preventDefault();
-                              if (editing.name.trim() && !rename.isPending) rename.mutate(editing);
-                            }}
-                          >
-                            <input
-                              aria-label="设备名称"
-                              value={editing.name}
-                              maxLength={128}
-                              onChange={(event) =>
-                                setEditing({ id: d.id, name: event.target.value })
-                              }
-                              disabled={rename.isPending}
-                            />
-                            <button
-                              type="submit"
-                              disabled={rename.isPending || !editing.name.trim()}
-                            >
-                              保存
-                            </button>
-                            <button
-                              type="button"
-                              disabled={rename.isPending}
-                              onClick={() => {
-                                rename.reset();
-                                setEditing(undefined);
-                              }}
-                            >
-                              取消
-                            </button>
-                          </form>
-                        ) : (
-                          <>
-                            <span className="paired-device-name">
-                              {d.name} ·{' '}
-                              {maintenanceLabel(d.maintenance) || (d.online ? '在线' : '离线')}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={!!editing}
-                              onClick={() => setEditing({ id: d.id, name: d.name })}
-                            >
-                              重命名
-                            </button>
-                            <button
-                              type="button"
-                              disabled={revoke.isPending}
-                              onClick={async () => {
-                                const accepted = await confirm({
-                                  title: `移除设备「${d.name}」？`,
-                                  description:
-                                    '移除后该设备将断开与当前工作区的配对连接，需要重新配对才能恢复同步。',
-                                  confirmLabel: '确认移除',
-                                  cancelLabel: '取消',
-                                  tone: 'danger',
-                                  testId: 'device-revoke-confirm-dialog',
-                                });
-                                if (accepted) revoke.mutate(d.id);
-                              }}
-                            >
-                              移除
-                            </button>
-                          </>
-                        )}
-                      </li>
+                      <PairedDeviceRow
+                        key={d.id}
+                        device={d}
+                        editing={editing}
+                        renamePending={rename.isPending}
+                        revokePending={revoke.isPending}
+                        canIssuePairing={canIssuePairing}
+                        pairCodePending={pairCode.isPending}
+                        onEditStart={(target) => setEditing(target)}
+                        onEditChange={(name) => setEditing({ id: d.id, name })}
+                        onEditSubmit={() => {
+                          if (editing) rename.mutate(editing);
+                        }}
+                        onEditCancel={() => {
+                          rename.reset();
+                          setEditing(undefined);
+                        }}
+                        onRequestReconnect={(isPinOutdated) => {
+                          if (!canIssuePairing) return;
+                          setCopiedPairCmd(false);
+                          setPairCodeReconnectPin(isPinOutdated);
+                          pairCode.mutate();
+                        }}
+                        onRevoke={async (target) => {
+                          const accepted = await confirm({
+                            title: `移除设备「${target.name}」？`,
+                            description:
+                              '移除后该设备将断开与当前工作区的配对连接，需要重新配对才能恢复同步。',
+                            confirmLabel: '确认移除',
+                            cancelLabel: '取消',
+                            tone: 'danger',
+                            testId: 'device-revoke-confirm-dialog',
+                          });
+                          if (accepted) revoke.mutate(target.id);
+                        }}
+                      />
                     ))}
                   </ul>
                 ) : (
@@ -466,14 +454,22 @@ export function Devices({
               </>
             ) : (
               <div>
-                <p>
+                <p data-testid="node-hub-connection-status">
                   已加入工作区：{devices.data.hub?.origin} ·{' '}
-                  {devices.data.hub?.connection === 'connected'
-                    ? '已连接'
-                    : devices.data.hub?.connection === 'revoked'
-                      ? '配对已被中心移除'
-                      : '连接中'}
+                  {nodeConnectionLabel(devices.data.hub?.connection)}
                 </p>
+                {devices.data.hub?.lastError && (
+                  <div
+                    role="alert"
+                    className="device-node-error"
+                    data-testid="node-connection-error"
+                  >
+                    <strong>{devices.data.hub.lastError.message}</strong>
+                    {devices.data.hub.lastError.hint && (
+                      <p className="device-node-error-hint">{devices.data.hub.lastError.hint}</p>
+                    )}
+                  </div>
+                )}
                 {devices.data.hub?.connection === 'revoked' && (
                   <button type="button" disabled={leave.isPending} onClick={() => leave.mutate()}>
                     解除本机配对

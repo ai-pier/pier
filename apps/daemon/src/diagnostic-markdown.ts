@@ -46,6 +46,16 @@ export function formatDiagnosticMarkdown(
     roleParts.push(`设备=${env.onlineDeviceCount ?? 0}/${env.deviceCount} 在线`);
   }
   lines.push(`- **运行态**: ${roleParts.join(' · ')}`);
+  if (env.hubLastError) {
+    const errParts = [`code=\`${env.hubLastError.code}\``, env.hubLastError.message];
+    if (env.hubLastError.httpStatus !== undefined) {
+      errParts.push(`httpStatus=${env.hubLastError.httpStatus}`);
+    }
+    if (env.hubLastError.hint) {
+      errParts.push(`建议: ${env.hubLastError.hint}`);
+    }
+    lines.push(`- **中心连接异常**: ${errParts.join(' · ')}`);
+  }
   if (env.daemonError) lines.push(`- **Daemon 状态异常**: \`${env.daemonError}\``);
   if (env.daemonHttpError) lines.push(`- **Daemon 接口异常**: \`${env.daemonHttpError}\``);
 

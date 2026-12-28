@@ -8,6 +8,7 @@ export interface PairedDevice {
   ownerId?: string;
   platform?: string;
   nodeVersion?: string;
+  lastVerifiedPin?: string;
   maintenance?: import('@ai-pier/core').DeviceMaintenance;
   lastSeen?: string;
   sessions: Session[];
@@ -73,6 +74,7 @@ export interface DevicesStorage extends UplinkStorageAsync {
   ): Promise<{ previous?: Session; ownerId?: string } | undefined>;
   setMaintenance(id: string, value?: PairedDevice['maintenance']): Promise<void>;
   updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }): Promise<void>;
+  setLastVerifiedPin?(id: string, pin: string): Promise<void>;
   pruneOffline(
     maxAgeMs: number,
     isOnline: (id: string) => boolean,
@@ -140,6 +142,7 @@ export type DevicesStoreInput =
         id: string,
         meta: { platform?: string; nodeVersion?: string },
       ): MaybePromise<void>;
+      setLastVerifiedPin?(id: string, pin: string): MaybePromise<void>;
       pruneOffline(
         maxAgeMs: number,
         isOnline: (id: string) => boolean,

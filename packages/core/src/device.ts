@@ -5,6 +5,23 @@ export type SuggestedOriginSource = 'configured' | 'lan-https' | 'forwarded' | '
 
 export type DeviceConnectionState = 'disconnected' | 'connecting' | 'connected' | 'revoked';
 
+export type DeviceConnectionErrorCode =
+  | 'hub_pin_mismatch'
+  | 'hub_tls_untrusted'
+  | 'hub_revoked'
+  | 'hub_unreachable'
+  | 'hub_timeout'
+  | 'hub_dns_failed'
+  | 'hub_connect_failed';
+
+export interface DeviceConnectionError {
+  code: DeviceConnectionErrorCode;
+  message: string;
+  hint?: string;
+  at: string;
+  httpStatus?: number;
+}
+
 export const uplinkAccessLevels = [
   'catalog_only',
   'read_only_fork',
@@ -33,6 +50,7 @@ export interface HubUplinkSummary {
   enabled: boolean;
   policy: UplinkPolicy;
   connection: DeviceConnectionState;
+  lastError?: DeviceConnectionError;
   createdAt: string;
   updatedAt: string;
 }
@@ -81,6 +99,7 @@ export interface DaemonStatus {
     origin: string;
     consoleUrl?: string;
     connection: DeviceConnectionState;
+    lastError?: DeviceConnectionError;
   };
   uplinks?: HubUplinkSummary[];
   hubOnline: boolean;

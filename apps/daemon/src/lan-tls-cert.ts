@@ -376,6 +376,26 @@ function keyMatchesCert(privateKey: KeyObject, cert: NodeX509Certificate): boole
   return derivedSpki.length === certSpki.length && timingSafeEqual(derivedSpki, certSpki);
 }
 
+function readManagedPrivateKey(keyPath: string, caPublicKey: KeyObject) {
+  try {
+    // Never follow a managed key symlink when reusing or repairing permissions.
+    if (!lstatSync(keyPath).isFile()) return undefined;
+    const keyPem = readFileSync(keyPath, 'utf8');
+    const privateKey = createPrivateKey(keyPem);
+    if (
+      privateKey.asymmetricKeyType !== 'rsa' ||
+      (privateKey.asymmetricKeyDetails?.modulusLength ?? 0) < 2048
+    ) {
+      return undefined;
+    }
+    const publicKey = createPublicKey(privateKey);
+    if (publicKey.equals(caPublicKey)) return undefined;
+    return { keyPem, privateKey, publicKey };
+  } catch {
+    return undefined;
+  }
+}
+
 function readManagedKeyPair(certPath: string, keyPath: string) {
   try {
     // Never follow a managed key symlink when repairing permissions.
@@ -634,12 +654,13 @@ export async function ensureLanCertificate(
     sanEntries.push({ type: 'dns', value: localHost });
   }
 
-  // Pairing pins the SPKI, so an upgrade or renewal for the same IP must keep the key.
-  const reuseKey = safeKey && !!managed.cert.checkIP(bindHost);
-  const leafKeys = (reuseKey
+  // Pairing pins the SPKI, so keep reusing any valid non-CA managed RSA leaf key even if
+  // tls.crt was missing, corrupted, expired, or bindHost changed.
+  const reusableKey = readManagedPrivateKey(defaultKeyPath, parsedCa.publicKey);
+  const leafKeys = (reusableKey
     ? {
-        publicKey: managed.cert.publicKey.toCryptoKey(RSA_SIGN_ALGORITHM, true, ['verify']),
-        privateKey: managed.privateKey.toCryptoKey(RSA_SIGN_ALGORITHM, false, ['sign']),
+        publicKey: reusableKey.publicKey.toCryptoKey(RSA_SIGN_ALGORITHM, true, ['verify']),
+        privateKey: reusableKey.privateKey.toCryptoKey(RSA_SIGN_ALGORITHM, false, ['sign']),
       }
     : await webcrypto.subtle.generateKey(RSA_KEY_ALGORITHM, true, [
         'sign',
@@ -670,8 +691,8 @@ export async function ensureLanCertificate(
   });
 
   const leafCertPem = `${leafCert.toString('pem').trimEnd()}\n`;
-  const leafKeyPem = reuseKey
-    ? managed.keyPem
+  const leafKeyPem = reusableKey
+    ? reusableKey.keyPem
     : formatPemBlock('PRIVATE KEY', await webcrypto.subtle.exportKey('pkcs8', leafKeys.privateKey));
 
   const verifiedLeaf = new NodeX509Certificate(leafCertPem);
@@ -679,7 +700,7 @@ export async function ensureLanCertificate(
     throw new PierError('lan_tls_cert_invalid', '本地局域网证书链校验失败。', 500);
   }
 
-  if (reuseKey) {
+  if (reusableKey) {
     if (process.platform !== 'win32') await chmod(defaultKeyPath, 0o600);
   } else {
     await writeFileAtomic(defaultKeyPath, leafKeyPem, 0o600);

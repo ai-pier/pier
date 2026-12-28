@@ -4,6 +4,8 @@ import WebSocket from 'ws';
 import { z } from 'zod';
 import {
   PierError,
+  type DeviceConnectionError,
+  type DeviceConnectionErrorCode,
   type DeviceMaintenance,
   type LocalQuotaService,
   type Session,
@@ -29,6 +31,10 @@ import {
   type DeviceLinkBinding,
 } from './device-node-wire-filter.ts';
 import { DEFAULT_MAX_STREAMS_PER_DEVICE, WebSocketDeviceStream } from './device-stream.ts';
+import {
+  classifyDeviceConnectionError,
+  deviceConnectionErrorFromHttpStatus,
+} from './device-connection-error.ts';
 import { pinnedAgent } from './device-tls.ts';
 import {
   connection,
@@ -127,6 +133,8 @@ export class DeviceNode {
   private attempts = 0;
   private modelCatalog?: ModelCatalogCache;
   private connectionState: 'disconnected' | 'connecting' | 'connected' | 'revoked' = 'disconnected';
+  private lastError?: DeviceConnectionError;
+  private lastLoggedErrorCode?: DeviceConnectionErrorCode;
   private readonly statusListeners = new Set<
     (state: 'disconnected' | 'connecting' | 'connected' | 'revoked') => void
   >();
@@ -369,6 +377,33 @@ export class DeviceNode {
     return this.connectionState;
   }
 
+  lastConnectionError(): DeviceConnectionError | undefined {
+    return this.lastError;
+  }
+
+  private recordConnectionError(
+    classified: DeviceConnectionError,
+    deviceId: string,
+    origin: string,
+  ) {
+    this.lastError = classified;
+    if (this.lastLoggedErrorCode !== classified.code) {
+      this.lastLoggedErrorCode = classified.code;
+      this.logFn?.('warn', 'pier.node.connect_failed', {
+        deviceId,
+        origin,
+        code: classified.code,
+        message: classified.message,
+        ...(classified.httpStatus !== undefined && { httpStatus: classified.httpStatus }),
+      });
+    }
+  }
+
+  private clearConnectionError() {
+    this.lastError = undefined;
+    this.lastLoggedErrorCode = undefined;
+  }
+
   onStatusChange(
     listener: (state: 'disconnected' | 'connecting' | 'connected' | 'revoked') => void,
   ): () => void {
@@ -407,6 +442,7 @@ export class DeviceNode {
     this.sessionUpsertSupported = false;
     this.started = false;
     this.teardownActiveStreams(4001, 'device leaving hub');
+    this.clearConnectionError();
     this.setConnectionState('disconnected');
     await closeSocketCleanly(old, 1000, 'device leaving hub');
     await this.store.leave();
@@ -478,20 +514,38 @@ export class DeviceNode {
         });
       },
     });
+    let handledUnexpectedResponse = false;
     socket.on('unexpected-response', (_request, response) => {
-      if (this.socket === socket && response.statusCode === 401) {
-        this.setConnectionState('revoked');
+      if (this.socket === socket) {
+        handledUnexpectedResponse = true;
+        const statusCode = response.statusCode ?? 0;
+        if (statusCode === 401) {
+          this.setConnectionState('revoked');
+        }
+        this.recordConnectionError(
+          deviceConnectionErrorFromHttpStatus(statusCode, target.origin),
+          target.deviceId,
+          target.origin,
+        );
       }
       response.resume();
       socket.terminate();
     });
-    socket.on('error', () => {});
+    socket.on('error', (error) => {
+      if (this.socket !== socket || handledUnexpectedResponse) return;
+      this.recordConnectionError(
+        classifyDeviceConnectionError(error, target.origin),
+        target.deviceId,
+        target.origin,
+      );
+    });
     socket.on('open', () => {
       if (this.closed || this.socket !== socket) {
         socket.close();
         return;
       }
       this.attempts = 0;
+      this.clearConnectionError();
       const rpc = connection(socket);
       this.rpc = rpc;
       this.handlers(rpc, target.hubId, target.deviceId);
@@ -662,6 +716,7 @@ export class DeviceNode {
         this.workspaceDiscovery = ready.data.workspaceDiscovery === true;
         this.workspaceSessionCreation = ready.data.workspaceSessionCreation === true;
         this.deviceStreams = ready.data.deviceStreams === true;
+        this.clearConnectionError();
         this.setConnectionState('connected');
         this.scheduleEvents(0);
         if (this.maintenanceSupported) {

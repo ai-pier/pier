@@ -429,6 +429,29 @@
   gap: 8px;
 }
 
+.node-connection-error {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.node-connection-error strong {
+  display: block;
+  color: var(--tone-attention);
+  font-weight: 600;
+}
+
+.node-connection-error p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
 @media (max-width: 480px) {
   .node-redirect-shell {
     padding: 14px 12px;

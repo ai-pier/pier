@@ -191,12 +191,17 @@ export interface HubPublicPinResolverOptions {
  * Prevents cross-origin pin mismatches when LAN HTTPS, Tailscale Serve, and
  * `PIER_PUBLIC_CERT` / `PIER_PUBLIC_ORIGIN` are combined on the same Hub.
  */
+export interface HubPublicPinResolver {
+  (origin: string, originSource?: SuggestedOriginSource): string | undefined;
+  activePin?: () => string | undefined;
+}
+
 export function createHubPublicPinResolver(
   options: HubPublicPinResolverOptions,
-): (origin: string, originSource?: SuggestedOriginSource) => string | undefined {
+): HubPublicPinResolver {
   const normalizedPublicOrigin = options.publicOrigin ? hubOrigin(options.publicOrigin) : undefined;
 
-  return (rawOrigin: string, originSource?: SuggestedOriginSource): string | undefined => {
+  const resolve = (rawOrigin: string, originSource?: SuggestedOriginSource): string | undefined => {
     let normalized: string;
     try {
       normalized = hubOrigin(rawOrigin);
@@ -234,4 +239,10 @@ export function createHubPublicPinResolver(
 
     return undefined;
   };
+
+  return Object.assign(resolve, {
+    activePin: () =>
+      (options.lanTls?.origin() ? options.lanTls.publicPin() : undefined) ??
+      options.staticPublicPin,
+  });
 }

@@ -1,5 +1,9 @@
 import { readFileSync } from 'node:fs';
-import type { SessionMcpProvider } from '@ai-pier/core';
+import {
+  normalizeSourceIssueSeverity,
+  type SessionMcpProvider,
+  type SourceIssue,
+} from '@ai-pier/core';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { pierMcpServers } from '@ai-pier/sdk';
 import {
@@ -10,7 +14,7 @@ import { resolveLiveCatalogIssues } from './catalog-live-issues.ts';
 import { projectPolicy } from './config.ts';
 import { restartBackgroundDaemon } from './daemon-restart.ts';
 import { DeviceHub } from './device-hub.ts';
-import { DeviceNode } from './device-node.ts';
+import { DeviceNode, type DeviceNodeOptions } from './device-node.ts';
 import { certificatePin } from './device-tls.ts';
 import { FederatedService } from './federated-service.ts';
 import { createHubPublicPinResolver } from './hub-origin-suggest.ts';
@@ -209,8 +213,29 @@ export async function runServeCommand({
       env: process.env,
       active: () => service.runtimeSources(),
       liveIssues: () => resolveLiveCatalogIssues(service, storage.events),
+      remoteIssues: async () => {
+        const issues = await resolveLiveCatalogIssues(service, storage.events);
+        const remote = issues.filter((issue): issue is SourceIssue & { deviceId: string } =>
+          Boolean(issue.deviceId),
+        );
+        if (!remote.length) return [];
+        const paired = await hub.store.list().catch(() => []);
+        const nameById = new Map(paired.map((device) => [device.id, device.name]));
+        return remote.map((issue) => ({
+          deviceId: issue.deviceId,
+          deviceName: nameById.get(issue.deviceId) ?? issue.deviceId,
+          agent: issue.agent,
+          ...(issue.code && { code: issue.code }),
+          error: issue.message,
+          severity: normalizeSourceIssueSeverity(issue.code, issue.severity),
+        }));
+      },
     });
-    const node = new DeviceNode(devices, service, journal, providers, { quota });
+    let nodeLog: DeviceNodeOptions['log'] | undefined;
+    const node = new DeviceNode(devices, service, journal, providers, {
+      quota,
+      log: (level, msg, fields) => nodeLog?.(level, msg, fields),
+    });
     const hasPolicyConfig = Boolean(
       config.allowedOrigins.length ||
       config.serviceTokens.length ||
@@ -278,6 +303,10 @@ export async function runServeCommand({
       webRoot,
     });
     lanTlsLog = app.log;
+    nodeLog = (level, msg, fields) => {
+      if (fields) app.log[level](fields, msg);
+      else app.log[level](msg);
+    };
     quotaDiagnosticLog = (fields) => app.log.warn(fields, 'pier.quota.read_failed');
     shutdownPhases.register(
       'afterTransport',

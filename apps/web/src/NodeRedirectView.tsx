@@ -294,6 +294,17 @@ export function NodeRedirectView({
               )}
             </p>
 
+            {workspace.hub?.lastError && (
+              <div
+                role="alert"
+                className="node-connection-error"
+                data-testid="node-connection-error"
+              >
+                <strong>{workspace.hub.lastError.message}</strong>
+                {workspace.hub.lastError.hint && <p>{workspace.hub.lastError.hint}</p>}
+              </div>
+            )}
+
             <dl className="node-meta-list">
               <div className="node-meta-row">
                 <dt>{pick('设备名称', 'Device')}</dt>

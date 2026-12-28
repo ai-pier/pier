@@ -1,5 +1,6 @@
 import type {
   Agent,
+  DeviceConnectionError,
   DeviceMaintenance,
   HubUplinkSummary,
   LanExposureStatus,
@@ -24,6 +25,7 @@ export interface PierDevice {
   nodeVersion?: string;
   lastSeen?: string;
   online: boolean;
+  pinOutdated?: boolean;
   maintenance?: DeviceMaintenance;
 }
 
@@ -43,6 +45,7 @@ export interface PierWorkspace {
     origin: string;
     consoleUrl?: string;
     connection: 'disconnected' | 'connecting' | 'connected' | 'revoked';
+    lastError?: DeviceConnectionError;
   };
   /** Configured outbound Multi-Hub uplinks (admin only). */
   uplinks?: HubUplinkSummary[];

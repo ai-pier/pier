@@ -87,6 +87,11 @@ export function normalizeDeviceMetadata(meta: {
   return { platform, nodeVersion };
 }
 
+export function normalizeVerifiedPin(pin: string): string | undefined {
+  const trimmed = pin.trim().slice(0, 128);
+  return trimmed || undefined;
+}
+
 export function mergeDeviceSnapshot(
   previousSessions: readonly Session[],
   incomingSessions: readonly Session[],
@@ -214,6 +219,7 @@ export interface RawDeviceRow {
   owner_id: unknown;
   platform: unknown;
   node_version: unknown;
+  last_verified_pin?: unknown;
   maintenance?: unknown;
   last_seen: unknown;
   sessions: unknown;
@@ -229,6 +235,7 @@ export function mapDeviceRow(row: RawDeviceRow): PairedDevice {
     ...(row.owner_id ? { ownerId: String(row.owner_id) } : {}),
     ...(row.platform ? { platform: String(row.platform) } : {}),
     ...(row.node_version ? { nodeVersion: String(row.node_version) } : {}),
+    ...(row.last_verified_pin ? { lastVerifiedPin: String(row.last_verified_pin) } : {}),
     ...(row.last_seen ? { lastSeen: String(row.last_seen) } : {}),
     sessions: JSON.parse(String(row.sessions)) as Session[],
     issues: JSON.parse(String(row.issues)) as SessionList['issues'],

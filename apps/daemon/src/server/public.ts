@@ -181,6 +181,8 @@ export function registerPublicRoutes({
           req.body.name,
           req.body.token,
         );
+        const activePin = hub.activePublicPin();
+        if (activePin) await hub.store.setLastVerifiedPin?.(req.body.deviceId, activePin);
         if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
         return result;
       },
@@ -222,6 +224,8 @@ export function registerPublicRoutes({
           req.body.token,
           ownerId,
         );
+        const activePin = hub.activePublicPin();
+        if (activePin) await hub.store.setLastVerifiedPin?.(req.body.deviceId, activePin);
         if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
         return {
           ...result,
@@ -248,6 +252,8 @@ export function registerPublicRoutes({
             if (await hub.store.joined())
               throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
             if (hub.busy(id)) throw new PierError('device_connected', '此设备已有连接。', 409);
+            const activePin = hub.activePublicPin();
+            if (activePin) await hub.store.setLastVerifiedPin?.(id, activePin);
           },
         },
         (socket, req) => {

@@ -69,6 +69,9 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async updateMetadata(id, meta) {
       store.updateMetadata(id, meta);
     },
+    async setLastVerifiedPin(id, pin) {
+      store.setLastVerifiedPin(id, pin);
+    },
     async pruneOffline(maxAgeMs, isOnline) {
       return store.pruneOffline(maxAgeMs, isOnline);
     },

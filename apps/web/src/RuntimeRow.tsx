@@ -45,6 +45,45 @@ export function RuntimeRow({
         : locale === 'zh'
           ? '加载异常'
           : 'Load failed';
+  const localEnv = !installedLike ? r.localEnvironment : undefined;
+  const localEnvBadge = localEnv
+    ? localEnv.status === 'ready'
+      ? {
+          className: 'plugin-badge is-active',
+          label:
+            locale === 'zh'
+              ? `本机已就绪${localEnv.detectedVersion ? ` ${localEnv.detectedVersion}` : ''}`
+              : `Local ready${localEnv.detectedVersion ? ` ${localEnv.detectedVersion}` : ''}`,
+        }
+      : localEnv.status === 'incompatible'
+        ? {
+            className: 'plugin-badge is-warning',
+            label: locale === 'zh' ? '需先升级本机工具' : 'Upgrade local tool first',
+            hint:
+              locale === 'zh'
+                ? '检测到本机工具异常或版本不兼容，建议先升级后再安装'
+                : 'Local tool probe failed or version is incompatible; upgrade it first before installing.',
+            isWarning: true,
+          }
+        : {
+            className: 'plugin-badge plugin-disabled',
+            label: locale === 'zh' ? '未检测到本机工具' : 'Local tool not detected',
+            hint:
+              locale === 'zh'
+                ? '请先在本机安装对应 CLI / 应用后再安装'
+                : 'Install the corresponding local CLI / app first before installing.',
+            isWarning: false,
+          }
+    : undefined;
+  const issueActionHint = r.issue
+    ? cliMissing
+      ? locale === 'zh'
+        ? '请先在本机安装对应 CLI，若不使用可直接点击右侧「移除」。'
+        : 'Install the corresponding CLI locally, or click Remove on the right if unused.'
+      : locale === 'zh'
+        ? '建议先升级对应本机 CLI / 应用后重新检测或重启，若不使用可直接点击右侧「移除」。'
+        : 'Upgrade the corresponding local CLI / app and recheck or restart, or click Remove on the right if unused.'
+    : undefined;
 
   if (confirmRemove) {
     return (
@@ -107,8 +146,21 @@ export function RuntimeRow({
                 {locale === 'zh' ? '本地路径' : 'Local path'}
               </span>
             )}
+            {localEnvBadge && (
+              <span className={localEnvBadge.className} data-testid="runtime-local-env-badge">
+                {localEnvBadge.label}
+              </span>
+            )}
           </div>
           {description ? <p>{description}</p> : null}
+          {localEnvBadge?.hint && (
+            <p
+              className={'runtime-env-hint' + (localEnvBadge.isWarning ? ' is-warning' : '')}
+              data-testid="runtime-local-env-hint"
+            >
+              {localEnvBadge.hint}
+            </p>
+          )}
           <p className="runtime-meta">
             {r.packageSpec && <code>{r.packageSpec}</code>}
             {r.registry && <span className="runtime-registry"> · {r.registry}</span>}
@@ -131,6 +183,11 @@ export function RuntimeRow({
               <div>
                 <span>{r.issue.error}</span>
                 {r.issue.hint && <small>{r.issue.hint}</small>}
+                {issueActionHint && (
+                  <small className="runtime-issue-action" data-testid="runtime-issue-action-hint">
+                    {issueActionHint}
+                  </small>
+                )}
               </div>
             </div>
           )}

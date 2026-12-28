@@ -1,4 +1,9 @@
-import type { DeviceConnectionState, HubUplinkSummary, UplinkPolicy } from '@ai-pier/core';
+import type {
+  DeviceConnectionError,
+  DeviceConnectionState,
+  HubUplinkSummary,
+  UplinkPolicy,
+} from '@ai-pier/core';
 import { parseStoredUplinkPolicy } from '../uplink-policy.ts';
 import type { MaybePromise } from './types.ts';
 
@@ -84,6 +89,7 @@ export function mapHubUplinkRow(row: RawHubUplinkRow): StoredHubUplink {
 export function toHubUplinkSummary(
   uplink: StoredHubUplink,
   connection: DeviceConnectionState,
+  lastError?: DeviceConnectionError,
 ): HubUplinkSummary {
   return {
     id: uplink.id,
@@ -95,6 +101,7 @@ export function toHubUplinkSummary(
     enabled: uplink.enabled,
     policy: uplink.policy,
     connection,
+    ...(lastError && { lastError }),
     createdAt: uplink.createdAt,
     updatedAt: uplink.updatedAt,
   };

@@ -225,6 +225,7 @@ export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: Se
       const joined = context.hub ? await context.hub.store.joined() : undefined;
       const role: 'hub' | 'node' = joined ? 'node' : 'hub';
       const connection = joined ? (context.node?.status() ?? 'disconnected') : undefined;
+      const hubLastError = joined ? context.node?.lastConnectionError() : undefined;
       const online = joined ? connection === 'connected' : true;
 
       let deviceCount: number | undefined;
@@ -263,6 +264,7 @@ export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: Se
           role,
           online,
           ...(connection && { connection }),
+          ...(hubLastError && { hubLastError }),
           daemonReachable: true,
           ...(deviceCount !== undefined && { deviceCount }),
           ...(onlineDeviceCount !== undefined && { onlineDeviceCount }),

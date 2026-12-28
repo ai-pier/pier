@@ -492,6 +492,14 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    version: 19,
+    name: '019_devices_last_verified_pin',
+    statements(rawSchema: string): readonly string[] {
+      const t = postgresTables(rawSchema);
+      return [`ALTER TABLE ${t.devices} ADD COLUMN IF NOT EXISTS last_verified_pin TEXT`];
+    },
+  },
 ];
 
 /**

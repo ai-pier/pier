@@ -343,13 +343,15 @@ test('ensureLanCertificate generates persistent Local Root CA + 395-day CA-signe
     assert.equal((await stat(join(managedDir, 'ca.key'))).mode & 0o777, 0o600);
   }
 
-  // Changed IP reissues leaf cert and updates SPKI pin, while keeping the SAME Local Root CA
+  // Changed IP reissues leaf cert for the new SAN IP while reusing the valid managed tls.key
+  // (keeping SPKI pin stable so paired nodes are not broken) and the SAME Local Root CA
   const rotated = await ensureLanCertificate(managedDir, '10.0.0.42', {
     certPath: first.certPath,
     keyPath: first.keyPath,
   });
   assert.equal(rotated.regenerated, true);
-  assert.notEqual(rotated.pin, first.pin);
+  assert.notEqual(rotated.certPem, first.certPem);
+  assert.equal(rotated.pin, first.pin);
   assert.equal(rotated.ca?.fingerprint, first.ca.fingerprint);
   const rotatedLeaf = new X509Certificate(rotated.certPem);
   assert.equal(rotatedLeaf.checkIP('10.0.0.42'), '10.0.0.42');

@@ -32,10 +32,17 @@ export function pinnedAgent(pin: string) {
     socket.once('secureConnect', () => {
       try {
         const raw = socket.getPeerCertificate().raw;
-        if (!raw) throw new Error('Missing peer certificate');
+        if (!raw) {
+          throw Object.assign(new Error('Missing peer certificate'), {
+            code: 'hub_missing_cert',
+          });
+        }
         const actual = Buffer.from(certificatePin(raw), 'base64url');
-        if (actual.length !== expected.length || !timingSafeEqual(actual, expected))
-          throw new Error('Hub certificate pin mismatch');
+        if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+          throw Object.assign(new Error('Hub certificate pin mismatch'), {
+            code: 'hub_pin_mismatch',
+          });
+        }
         finish(null);
       } catch (error) {
         finish(error instanceof Error ? error : new Error('Invalid hub certificate'));

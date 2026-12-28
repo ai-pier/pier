@@ -1,0 +1,122 @@
+/* Runtime readiness notice, remote device issue banner, and local environment hints */
+.runtime-readiness-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.runtime-readiness-notice > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--ink-muted);
+}
+
+.runtime-readiness-notice p {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.runtime-remote-issues {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--tone-attention-border);
+  border-radius: var(--radius-md);
+  background: var(--tone-attention-bg);
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+.runtime-remote-issues__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--tone-attention);
+}
+
+.runtime-remote-issues__head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.runtime-remote-issues__list {
+  display: grid;
+  gap: 8px;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  list-style: none;
+}
+
+.runtime-remote-issues__item {
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.runtime-remote-issues__item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.runtime-remote-issues__error {
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+
+.runtime-remote-issues__hint {
+  margin: 0 !important;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary) !important;
+}
+
+.runtime-remote-issues__hint code {
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.runtime-env-hint {
+  margin: 4px 0 0 !important;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.runtime-env-hint.is-warning {
+  color: var(--tone-attention);
+}
+
+.runtime-issue-action {
+  color: var(--ink-secondary);
+}
+
+@media (max-width: 480px) {
+  .runtime-readiness-notice,
+  .runtime-remote-issues {
+    padding: 10px 12px;
+  }
+}
