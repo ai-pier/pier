@@ -6,6 +6,7 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import type { DraftImage } from './draft-images.ts';
+import type { PersistedDraftAttachment } from './draft-attachments.ts';
 import { CLEARED_REQUEST_ENVELOPE, EMPTY_REQUEST_ENVELOPE, type Draft } from './draft-schema.ts';
 import { combineDraftText } from './draft-events.ts';
 
@@ -442,6 +443,21 @@ function mergeDraftImages(
   return merged.length ? merged : undefined;
 }
 
+function mergeDraftAttachments(
+  existing?: readonly PersistedDraftAttachment[],
+  restored?: readonly PersistedDraftAttachment[],
+): PersistedDraftAttachment[] | undefined {
+  if (!existing?.length && !restored?.length) return undefined;
+  const merged: PersistedDraftAttachment[] = [];
+  const seen = new Set<string>();
+  for (const item of [...(existing ?? []), ...(restored ?? [])]) {
+    if (seen.has(item.key)) continue;
+    seen.add(item.key);
+    merged.push(item);
+  }
+  return merged.length ? merged : undefined;
+}
+
 /**
  * Pure draft merge used by both "放回输入框" (restore unlinked/syncing copy) and "取消发送" (cancel pending).
  * Never overwrites newer text the user has already started typing.
@@ -453,16 +469,18 @@ export function buildRestoredComposerDraft(
     text: string;
     mentions?: readonly SessionMention[];
     images?: readonly DraftImage[];
+    attachments?: readonly PersistedDraftAttachment[];
   },
 ): Draft {
   // Pending send cancellation when the editable draft still owns this exact requestId:
-  // unlock the draft in place without duplicating its text.
+  // unlock the draft in place without duplicating its text or injecting formatted attachments.
   if (current.requestId === payload.requestId) {
     return {
       ...current,
       text: current.text || payload.text,
       mentions: mergeMentions(current.mentions, payload.mentions),
       images: mergeDraftImages(current.images, payload.images),
+      attachments: mergeDraftAttachments(current.attachments, payload.attachments),
       ...CLEARED_REQUEST_ENVELOPE,
     };
   }
@@ -481,6 +499,7 @@ export function buildRestoredComposerDraft(
     text: nextText,
     mentions: mergeMentions(current.mentions, payload.mentions),
     images: mergeDraftImages(current.images, payload.images),
+    attachments: mergeDraftAttachments(current.attachments, payload.attachments),
     ...EMPTY_REQUEST_ENVELOPE,
     ...(current.failedSend?.requestId === payload.requestId ? { failedSend: undefined } : {}),
   };

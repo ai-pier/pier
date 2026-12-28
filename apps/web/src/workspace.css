@@ -16,6 +16,7 @@
 @import './workspace/runtime-reload.css';
 @import './workspace/settings-conflict.css';
 @import './workspace/composer-actions.css';
+@import './workspace/attachments.css';
 @import './workspace/mentions.css';
 @import './workspace/control-chips.css';
 @import './workspace/execution-panel.css';

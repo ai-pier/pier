@@ -68,7 +68,7 @@ export async function verifyRemoteSubmission({
   );
   const preview = transcript.getByTestId('submission-preview');
   await hubPage.getByTestId('reply-input').fill(delayedInput);
-  await hubPage.getByLabel('选择回复图片').setInputFiles(photo);
+  await hubPage.getByLabel('选择图片或文件').setInputFiles(photo);
   const draftPhoto = hubPage.locator('.composer').getByAltText(photo.name, { exact: true });
   await draftPhoto.waitFor();
   await draftPhoto.evaluate((image: HTMLImageElement) => image.decode());

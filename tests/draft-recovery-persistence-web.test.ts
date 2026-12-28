@@ -1301,7 +1301,7 @@ test(
         '这是一段非常长的重要排查结论与修复要求，用户花费了很长时间输入，发送失败后刷新或重启绝对不能丢失。';
       const input = page.getByTestId('reply-input');
       await input.fill(longText);
-      await page.getByLabel('选择回复图片').setInputFiles({
+      await page.getByLabel('选择图片或文件').setInputFiles({
         name: 'evidence-a.png',
         mimeType: 'image/png',
         buffer: ONE_PIXEL_PNG,
@@ -1470,7 +1470,7 @@ test(
       sendBehavior = 'delivery-unknown';
       const unknownText = '待核对送达结果的重要消息';
       await input.fill(unknownText);
-      await page.getByLabel('选择回复图片').setInputFiles({
+      await page.getByLabel('选择图片或文件').setInputFiles({
         name: 'unknown-photo.png',
         mimeType: 'image/png',
         buffer: ONE_PIXEL_PNG,

@@ -1,9 +1,15 @@
 import type { MutableRefObject } from 'react';
 import type { QueryClient } from '@tanstack/react-query';
-import type { Agent, ReplySettings, SessionMention } from '@ai-pier/core';
+import {
+  appendAttachmentsToText,
+  type Agent,
+  type ReplySettings,
+  type SessionMention,
+} from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { buildFailedSendRecord, DELIVERY_UNKNOWN_CODE } from './composer-failed-send.ts';
-import type { DraftImage } from './draft-images.ts';
+import { discardImages, type DraftImage } from './draft-images.ts';
+import type { PersistedDraftAttachment } from './draft-attachments.ts';
 import { getDraftStorageNamespace, navigate, type FailedSendRecord } from './environment.ts';
 import {
   dispatchNewSessionCreation,
@@ -42,6 +48,7 @@ export interface CreationCompletionState {
   setUnknownCreationVerified: (value: boolean) => void;
   setText: (value: string) => void;
   setPhotos: (value: DraftImage[]) => void;
+  clearAttachments?: () => void;
   setMentions: (value: SessionMention[]) => void;
   closePicker: () => void;
   setPierMcp: (value: boolean) => void;
@@ -71,6 +78,7 @@ export function applyCreationCompletion(
   state.draftVersionRef.current = crypto.randomUUID();
   state.setText('');
   state.setPhotos([]);
+  state.clearAttachments?.();
   state.setMentions([]);
   state.closePicker();
   state.setPierMcp(false);
@@ -111,6 +119,7 @@ export function handleNewSessionSubmitFailure(input: {
   deviceId: string;
   pendingKey: string;
   homeDraftId: string;
+  persistHomeDraft?: boolean;
   creationSnapshot: PendingCreation;
   submitOwnership: CreationDraftOwnership;
   requestRef: MutableRefObject<string>;
@@ -127,6 +136,7 @@ export function handleNewSessionSubmitFailure(input: {
     deviceId,
     pendingKey,
     homeDraftId,
+    persistHomeDraft = true,
     creationSnapshot,
     submitOwnership,
     requestRef,
@@ -150,7 +160,10 @@ export function handleNewSessionSubmitFailure(input: {
     failedAt: failed.at,
   };
   pendingRef.current = persistedFailure;
-  if (!persistHomeCreationFailure(pendingKey, homeDraftId, persistedFailure, submitOwnership)) {
+  if (
+    persistHomeDraft &&
+    !persistHomeCreationFailure(pendingKey, homeDraftId, persistedFailure, submitOwnership)
+  ) {
     skipInitialDraftSyncRef.current = true;
   }
   setFailedSend(failed);
@@ -161,9 +174,11 @@ export async function executeNewSessionSubmit(input: {
   locale: 'zh' | 'en';
   pendingKey: string;
   homeDraftId: string;
+  persistHomeDraft?: boolean;
   submitCwd: string;
   text: string;
   photos: readonly DraftImage[];
+  attachments: readonly PersistedDraftAttachment[];
   mentions: readonly SessionMention[];
   pluginData: Record<string, unknown>;
   effectivePierMcp: boolean;
@@ -184,9 +199,11 @@ export async function executeNewSessionSubmit(input: {
     locale,
     pendingKey,
     homeDraftId,
+    persistHomeDraft = true,
     submitCwd,
     text,
     photos,
+    attachments,
     mentions,
     pluginData,
     effectivePierMcp,
@@ -224,6 +241,7 @@ export async function executeNewSessionSubmit(input: {
     cwd: submitCwd,
     text,
     images: [...photos],
+    ...(attachments.length ? { attachments: [...attachments] } : {}),
     requestId: submitRequestId,
     draftVersion: submitDraftVersion,
     draftUpdatedAt: submitDraftUpdatedAt,
@@ -238,7 +256,9 @@ export async function executeNewSessionSubmit(input: {
   };
   try {
     completion.pendingRef.current = creationSnapshot;
-    stageHomeCreationSubmission(pendingKey, homeDraftId, creationSnapshot);
+    if (persistHomeDraft) {
+      stageHomeCreationSubmission(pendingKey, homeDraftId, creationSnapshot);
+    }
     const cachedCatalog = readModelCatalog({
       client,
       deviceId: deviceId || undefined,
@@ -256,12 +276,13 @@ export async function executeNewSessionSubmit(input: {
       effectivePermissionMode,
       effectivePierMcp,
     });
+    const wireText = appendAttachmentsToText(text, attachments, locale);
     const receipt = await dispatchNewSessionCreation({
       client,
       deviceId,
       agent,
       cwd: submitCwd,
-      text,
+      text: wireText,
       requestId: submitRequestId,
       photos,
       mentions: submitMentions,
@@ -274,19 +295,16 @@ export async function executeNewSessionSubmit(input: {
     });
     if (getDraftStorageNamespace() !== submitNamespace) return;
     recordPreset?.(submitRequestId);
-    const { clearedHome } = await finalizeHomeCreationSuccess(
-      pendingKey,
-      homeDraftId,
-      submitOwnership,
-      photos,
-    );
+    const { clearedHome } = persistHomeDraft
+      ? await finalizeHomeCreationSuccess(pendingKey, homeDraftId, submitOwnership, photos)
+      : (photos.length && (await discardImages(photos)), { clearedHome: false });
     if (getDraftStorageNamespace() !== submitNamespace) return;
     applyCreationCompletion(completion, {
       sessionId: receipt.sessionId,
       nativeId: receipt.nativeId,
       requestId: submitRequestId,
       submitCwd,
-      submitText: text,
+      submitText: wireText,
       submitMentions,
       effectiveSettings,
       clearedHome,
@@ -301,6 +319,7 @@ export async function executeNewSessionSubmit(input: {
       deviceId,
       pendingKey,
       homeDraftId,
+      persistHomeDraft,
       creationSnapshot,
       submitOwnership,
       requestRef: completion.requestRef,

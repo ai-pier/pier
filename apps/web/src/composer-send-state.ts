@@ -19,6 +19,7 @@ export interface ComposerSendStateInput {
   choosing: boolean;
   connectionDisconnected: boolean;
   imagesNotAccepted: boolean;
+  attachmentsPending?: boolean;
 }
 
 export function deriveComposerSendDisabled(input: ComposerSendStateInput): boolean {
@@ -30,7 +31,8 @@ export function deriveComposerSendDisabled(input: ComposerSendStateInput): boole
     input.locked ||
     input.choosing ||
     input.connectionDisconnected ||
-    input.imagesNotAccepted
+    input.imagesNotAccepted ||
+    Boolean(input.attachmentsPending)
   );
 }
 

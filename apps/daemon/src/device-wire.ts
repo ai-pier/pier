@@ -82,6 +82,7 @@ export const deviceCapabilitiesSchema = z
     autoUpdateRpc: z.boolean().optional(),
     sessionUpsert: z.boolean().optional(),
     runtimeBoundCwdsRpc: z.boolean().optional(),
+    sessionAttachments: z.boolean().optional(),
   })
   .passthrough();
 export const pluginCallSchema = z

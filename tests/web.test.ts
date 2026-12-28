@@ -309,13 +309,13 @@ test(
           'base64',
         ),
       };
-      await page.getByLabel('选择回复图片').setInputFiles(photo);
+      await page.getByLabel('选择图片或文件').setInputFiles(photo);
       await page.getByAltText('report.png', { exact: true }).waitFor();
       await page.reload();
       await page.getByAltText('report.png', { exact: true }).waitFor();
       await page.getByRole('button', { name: '移除 report.png' }).click();
       await page.getByAltText('report.png', { exact: true }).waitFor({ state: 'detached' });
-      await page.getByLabel('选择回复图片').setInputFiles(photo);
+      await page.getByLabel('选择图片或文件').setInputFiles(photo);
       await page.getByAltText('report.png', { exact: true }).waitFor();
       await row('登录排查').click();
       await page.getByTestId('composer-access-notice').waitFor();

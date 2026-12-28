@@ -15,6 +15,8 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
 import { registerDeviceCatalogMetaHandlers } from './device-node-catalog-meta.ts';
+import { registerDeviceAttachmentHandlers } from './device-attachments-rpc.ts';
+import type { AttachmentUploadReceiver } from './session-attachments.ts';
 import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
@@ -64,6 +66,7 @@ export function registerDeviceSessionHandlers(
   node: {
     service: PierService;
     journal: JournalStorage;
+    attachmentReceiver?: AttachmentUploadReceiver;
     providers?: ProviderStore;
     readonly modelCatalog?: ModelCatalogCache;
     readonly events?: EventStorage;
@@ -234,6 +237,17 @@ export function registerDeviceSessionHandlers(
     return node.service.sessionPermissionModes(p.id);
   });
   registerDeviceCatalogMetaHandlers(serve, node);
+  if (node.attachmentReceiver) {
+    registerDeviceAttachmentHandlers(serve, {
+      stateDir: node.journal.directory,
+      service: node.service,
+      receiver: node.attachmentReceiver,
+      get guard() {
+        return node.guard;
+      },
+      assertSendSession,
+    });
+  }
   serve(
     'fork',
     session.extend({

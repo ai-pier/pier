@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from 'react';
 import type { Agent, ProviderProfile } from '@ai-pier/core';
-import { acceptImages, discardImages } from './draft-images.ts';
+import { discardImages } from './draft-images.ts';
+import { AttachmentChipList } from './AttachmentChipList.tsx';
 import { loadDraftSnapshot } from './environment.ts';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
@@ -54,9 +55,12 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     changePermission,
     choosing,
     draftPhotos,
+    draftAttachments,
     attach,
     removeMention,
     removePhoto,
+    removeAttachment,
+    retryAttachment,
     canSteer,
     canQueue,
     canInterruptSend,
@@ -132,17 +136,17 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     <form
       ref={formRef}
       onPaste={(e) => {
-        const images = Array.from(e.clipboardData.files);
-        if (detail.acceptsImages && images.length) {
+        const files = Array.from(e.clipboardData.files);
+        if (files.length) {
           e.preventDefault();
-          void attach(images);
+          void attach(files);
         }
       }}
       onDragOver={(e) => {
-        if (detail.acceptsImages && e.dataTransfer.types.includes('Files')) e.preventDefault();
+        if (e.dataTransfer.types.includes('Files')) e.preventDefault();
       }}
       onDrop={(e) => {
-        if (detail.acceptsImages && e.dataTransfer.files.length) {
+        if (e.dataTransfer.files.length) {
           e.preventDefault();
           void attach(Array.from(e.dataTransfer.files));
         }
@@ -167,6 +171,14 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
           images={draftPhotos}
           disabled={choosing}
           onRemove={(photo) => removePhoto(draft, photo, discardImages)}
+        />
+      )}
+      {!delivered && !!draftAttachments.length && (
+        <AttachmentChipList
+          attachments={draftAttachments}
+          disabled={busy || locked}
+          onRemove={removeAttachment}
+          onRetry={retryAttachment}
         />
       )}
       {!delivered && !!draft.mentions?.length && (
@@ -207,7 +219,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
         value={voice.text}
         readOnly={voice.active}
         disabled={false}
-        acceptsFiles={detail.acceptsImages}
+        acceptsFiles
         submitOnEnter
         mentionTitles={picker.mentionTitles}
         onChange={(nextText, caret) => {
@@ -222,32 +234,27 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
       {voice.notice}
       <div className="compose-actions">
         <div className="compose-controls">
-          {detail.acceptsImages && (
-            <>
-              <input
-                hidden
-                ref={fileInput}
-                type="file"
-                accept={acceptImages}
-                multiple
-                aria-label="选择回复图片"
-                onChange={(e) => {
-                  void attach(Array.from(e.currentTarget.files ?? []));
-                  e.currentTarget.value = '';
-                }}
-              />
-              <button
-                className="compose-attach"
-                type="button"
-                aria-label={isEn ? 'Attach image' : '添加图片'}
-                title={isEn ? 'Attach image' : '添加图片'}
-                disabled={busy || locked || choosing}
-                onClick={() => fileInput.current?.click()}
-              >
-                <Icon name="plus" size={15} />
-              </button>
-            </>
-          )}
+          <input
+            hidden
+            ref={fileInput}
+            type="file"
+            multiple
+            aria-label={isEn ? 'Choose images or files' : '选择图片或文件'}
+            onChange={(e) => {
+              void attach(Array.from(e.currentTarget.files ?? []));
+              e.currentTarget.value = '';
+            }}
+          />
+          <button
+            className="compose-attach"
+            type="button"
+            aria-label={isEn ? 'Attach images or files' : '添加图片或文件'}
+            title={isEn ? 'Attach images or files' : '添加图片或文件'}
+            disabled={busy || locked || choosing}
+            onClick={() => fileInput.current?.click()}
+          >
+            <Icon name="plus" size={15} />
+          </button>
           {picker.supported && (
             <button
               className={'compose-attach' + (picker.open ? ' is-active' : '')}
@@ -261,9 +268,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
               <Icon name="atSign" size={14} />
             </button>
           )}
-          {(detail.acceptsImages || picker.supported) && (
-            <span className="compose-sep" aria-hidden="true" />
-          )}
+          <span className="compose-sep" aria-hidden="true" />
 
           <ExecutionPanel
             mode="session"

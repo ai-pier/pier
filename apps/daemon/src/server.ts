@@ -66,6 +66,7 @@ import { registerWorkspaceSettingsRoutes } from './server/workspace-settings.ts'
 import { registerCatalogRoutes } from './server/catalog.ts';
 import { registerSessionResolveRoutes } from './server/session-resolve.ts';
 import { registerCreateRoutes } from './server/create.ts';
+import { registerAttachmentRoutes } from './server/attachments.ts';
 import { registerMessageRoutes } from './server/messages.ts';
 import { registerQueueRoutes } from './server/queue.ts';
 import { registerForkRoutes } from './server/fork.ts';
@@ -552,6 +553,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerQuotaAttributionRoutes(api, context);
       registerQuotaOverviewRoutes(api, context);
       registerCreateRoutes(api, context);
+      await registerAttachmentRoutes(api, context);
       registerMessageRoutes(api, context);
       registerQueueRoutes(api, context);
       registerForkRoutes(api, context);

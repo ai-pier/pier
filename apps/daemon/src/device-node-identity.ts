@@ -45,6 +45,7 @@ export function deviceNodeIdentity(
       sendDeliveryIdentity: true,
       sessionUpsert: true,
       runtimeBoundCwdsRpc: true,
+      sessionAttachments: true,
       pluginCall: allowPlugins,
       ...(allowPlugins && { quotaRequestTimeout: true }),
       deviceStream: allowPlugins,

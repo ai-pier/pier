@@ -1,4 +1,4 @@
-import type { Receipt } from '@ai-pier/core';
+import { appendAttachmentsToText, type Receipt } from '@ai-pier/core';
 import { getDraftStorageNamespace, loadDraft, sentDraftId } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
 
@@ -10,6 +10,7 @@ export function settleDraft(
   receipt?: Receipt,
   submittedAt?: number,
   expectedNamespace?: string,
+  locale: 'zh' | 'en' = 'zh',
 ) {
   if (expectedNamespace !== undefined && getDraftStorageNamespace() !== expectedNamespace) {
     return;
@@ -25,7 +26,10 @@ export function settleDraft(
       : current.requestDelivery?.mode === 'queue' ||
         receipt?.queued === true ||
         Boolean(receipt?.queuedId);
-  const { text, mentions, images } = current;
+  const { text, mentions, images, attachments } = current;
+  const settledText = attachments?.length
+    ? appendAttachmentsToText(text, attachments, locale)
+    : text;
   const effectiveSubmittedAt =
     typeof submittedAt === 'number' && Number.isFinite(submittedAt) && submittedAt > 0
       ? submittedAt
@@ -36,7 +40,8 @@ export function settleDraft(
         : Date.now();
   write(sentDraftId(id, requestId), {
     requestId,
-    text,
+    text: settledText,
+    ...(attachments?.length ? { rawText: text, attachments } : {}),
     mentions,
     images,
     receiptClientId: receipt?.clientMessageId,

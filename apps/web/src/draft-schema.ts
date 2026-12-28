@@ -1,6 +1,7 @@
 import type { BrokerBlockingDetails, TurnDelivery } from '@ai-pier/core';
 import type { ReplySettings, SessionMention } from '@ai-pier/sdk';
 import type { DraftImage } from './draft-images.ts';
+import { parseDraftAttachments, type PersistedDraftAttachment } from './draft-attachments.ts';
 import { parseBrokerBlockingDetails } from './runtime-reload-details.ts';
 
 export const DRAFT_PREFIX = 'ai-pier.draft.';
@@ -81,8 +82,11 @@ export interface Draft {
   queuedId?: string;
   submittedAt?: number;
   images?: DraftImage[];
+  attachments?: PersistedDraftAttachment[];
   mentions?: SessionMention[];
   text: string;
+  /** Original user-authored text before formatting attachments (used for sent-draft restore). */
+  rawText?: string;
   requestId?: string;
   forkRequestId?: string;
   requestSettings?: ReplySettings | null;
@@ -207,6 +211,7 @@ export function parseDraftRecord(raw: string): Draft | undefined {
         : undefined;
     return {
       text: parsed.text,
+      rawText: typeof parsed.rawText === 'string' ? parsed.rawText : undefined,
       receiptClientId:
         typeof parsed.receiptClientId === 'string' ? parsed.receiptClientId : undefined,
       queued: parsed.queued === true ? true : undefined,
@@ -218,6 +223,7 @@ export function parseDraftRecord(raw: string): Draft | undefined {
           ? parsed.submittedAt
           : undefined,
       images: parseDraftImages(parsed.images),
+      attachments: parseDraftAttachments(parsed.attachments),
       mentions: draftMentions(parsed.mentions),
       requestId,
       forkRequestId:
@@ -269,6 +275,7 @@ export function hasDraftContent(draft: Draft): boolean {
   return Boolean(
     draft.text ||
     draft.images?.length ||
+    draft.attachments?.length ||
     draft.mentions?.length ||
     draft.settings ||
     draft.failedSend,

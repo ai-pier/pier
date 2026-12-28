@@ -45,6 +45,7 @@ import { WorkspaceDialogs } from './workspace/WorkspaceDialogs.tsx';
 import { WorkspaceSidePane } from './workspace/WorkspaceSidePane.tsx';
 import {
   buildOpenNewSessionSeed,
+  newSessionKey,
   resolveWorkspaceViewNavigation,
   useWorkspaceAuthCleanup,
   useWorkspaceComposeVisible,
@@ -507,7 +508,7 @@ export function Workspace({
                   ) : showCompose ? (
                     <Suspense fallback={<ThreadSkeleton variant="compose" />}>
                       <NewSession
-                        key={homeResetKey}
+                        key={newSessionKey(homeResetKey, creationSeedKey, creationSeed?.text)}
                         mode="home"
                         seedNonce={creationSeedKey}
                         client={api}

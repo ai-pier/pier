@@ -20,6 +20,7 @@ import { deviceNodeIdentity } from './device-node-identity.ts';
 import { registerDevicePluginHandlers } from './device-node-plugins.ts';
 import { registerDeviceQuotaHandler } from './device-node-quota.ts';
 import { deviceRequestHandler, registerDeviceSessionHandlers } from './device-node-requests.ts';
+import { AttachmentUploadReceiver } from './session-attachments.ts';
 import {
   attachSilenceWatchdog,
   closeSocketCleanly,
@@ -100,6 +101,7 @@ export class DeviceNode {
   private policyGuard?: UplinkPolicyGuard;
   private readonly service: PierService;
   private readonly journal: JournalStorage;
+  private readonly attachmentReceiver: AttachmentUploadReceiver;
   private readonly providers?: ProviderStore;
   private readonly maxStreams: number;
   private readonly activityTimeoutMs: number;
@@ -155,6 +157,9 @@ export class DeviceNode {
     this.policyGuard = this.binding.policyGuard;
     this.service = service;
     this.journal = asJournalStorage(journal);
+    this.attachmentReceiver = new AttachmentUploadReceiver(this.journal.directory, undefined, {
+      log: (msg, fields) => this.logFn?.('warn', msg, fields),
+    });
     this.providers = providers;
     this.maxStreams = options?.maxStreams ?? DEFAULT_MAX_STREAMS_PER_DEVICE * 2;
     this.activityTimeoutMs =
@@ -560,6 +565,7 @@ export class DeviceNode {
       this.rpc = undefined;
       this.ready = false;
       this.sessionUpsertSupported = false;
+      void this.attachmentReceiver.disposeAll();
       this.teardownActiveStreams(4001, 'device link closed');
       clearTimeout(this.eventTimer);
       this.eventTimer = undefined;
@@ -799,6 +805,7 @@ export class DeviceNode {
       },
       service: this.service,
       journal: this.journal,
+      attachmentReceiver: this.attachmentReceiver,
       providers: this.providers,
       get guard() {
         return node.policyGuard;
@@ -823,6 +830,7 @@ export class DeviceNode {
     clearTimeout(this.timer);
     clearTimeout(this.eventTimer);
     this.teardownActiveStreams(1001, 'node stopping');
+    await this.attachmentReceiver.disposeAll();
     const socket = this.socket;
     this.socket = undefined;
     this.rpc?.dispose();

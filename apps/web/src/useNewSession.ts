@@ -21,20 +21,18 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import { focusInputIfDesktop } from '@ai-pier/react';
-import {
-  getDraftStorageNamespace,
-  loadDraft,
-  problem,
-  saveDraft,
-  type FailedSendRecord,
-} from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, type FailedSendRecord } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { discardImages, type DraftImage } from './draft-images.ts';
-import { readModelCatalog } from './model-catalog-cache.ts';
-import { attachHomeDraftImages, updatePluginDataRecord } from './new-session-submission.ts';
+import {
+  attachHomeDraftFiles,
+  useHomeDraftSync,
+  useNewSessionAttachments,
+} from './new-session-attachments.ts';
+import { updatePluginDataRecord } from './new-session-submission.ts';
 import { executeNewSessionSubmit, runNewSessionFailedRetry } from './useNewSessionRetry.ts';
 import {
   draftKey,
@@ -72,16 +70,16 @@ export function useNewSession({
   const cache = useQueryClient();
   const key = demo ? draftKey + '.demo' : draftKey;
   const homeDraftId = demo ? 'home-composer.demo' : 'home-composer';
+  const isSeededEntry = initialText !== undefined;
   const mountedNamespace = useRef(getDraftStorageNamespace());
   const initialState = useRef(
-    resolveInitialHomeCreationState(
-      pendingCreation(key),
-      initialText === undefined ? loadDraft(homeDraftId) : undefined,
-    ),
+    isSeededEntry
+      ? { pending: undefined, homeDraft: undefined }
+      : resolveInitialHomeCreationState(pendingCreation(key), loadDraft(homeDraftId)),
   );
   const pending = useRef(initialState.current.pending);
   const savedHomeDraft = useRef(initialState.current.homeDraft);
-  const skipInitialDraftSync = useRef(initialText !== undefined);
+  const skipInitialDraftSync = useRef(isSeededEntry);
   const [deviceId, setDeviceId] = useState(initialDeviceId ?? pending.current?.deviceId ?? '');
   const [selectedAgent, setAgent] = useState<Agent>(initialAgent ?? pending.current?.agent ?? '');
   const fallbackSessionCwd = useMemo(
@@ -217,6 +215,16 @@ export function useNewSession({
     },
   });
   const [error, setError] = useState('');
+  const fileAttachments = useNewSessionAttachments({
+    client,
+    isSeededEntry,
+    seedNonce,
+    deviceId,
+    homeDraftId,
+    pending: pending.current,
+    isEn,
+    onError: setError,
+  });
   const [failedSend, setFailedSend] = useState<FailedSendRecord | undefined>(() =>
     initialText === undefined
       ? (pending.current?.failedSend ?? savedHomeDraft.current?.failedSend)
@@ -239,7 +247,11 @@ export function useNewSession({
       picker.close();
       changed();
     },
-    busy || !!text.trim() || photos.length > 0 || mentions.length > 0,
+    busy ||
+      !!text.trim() ||
+      photos.length > 0 ||
+      fileAttachments.attachments.length > 0 ||
+      mentions.length > 0,
   );
 
   function pickMention(target: Session, mentionRange: ActiveMentionRange | null) {
@@ -275,7 +287,7 @@ export function useNewSession({
     request.current = crypto.randomUUID();
     draftVersion.current = crypto.randomUUID();
     pending.current = undefined;
-    if (ownedPending) {
+    if (ownedPending && !isSeededEntry) {
       clearPendingCreationIfOwned(key, {
         requestId: ownedPending.requestId,
         draftVersion: ownedPending.draftVersion,
@@ -284,7 +296,7 @@ export function useNewSession({
     }
     setFailedSend(undefined);
     setUnknownCreationVerified(false);
-  }, [key]);
+  }, [key, isSeededEntry]);
 
   const dismissFailedSend = useCallback(() => {
     setFailedSend(undefined);
@@ -292,32 +304,40 @@ export function useNewSession({
     if (pending.current) {
       const owned = pending.current;
       pending.current = { ...owned, failedSend: undefined };
-      savePendingCreationIfOwned(key, pending.current, {
-        requestId: owned.requestId,
-        draftVersion: owned.draftVersion,
-        storageNamespace: mountedNamespace.current,
-      });
+      if (!isSeededEntry) {
+        savePendingCreationIfOwned(key, pending.current, {
+          requestId: owned.requestId,
+          draftVersion: owned.draftVersion,
+          storageNamespace: mountedNamespace.current,
+        });
+      }
     }
-  }, [key]);
+  }, [key, isSeededEntry]);
 
-  useEffect(() => {
-    if (skipInitialDraftSync.current) {
-      skipInitialDraftSync.current = false;
-      return;
-    }
-    if (getDraftStorageNamespace() !== mountedNamespace.current) return;
-    try {
-      saveDraft(homeDraftId, {
-        text,
-        draftVersion: draftVersion.current,
-        ...(photos.length ? { images: photos } : {}),
-        ...(mentions.length ? { mentions } : {}),
-        ...(failedSend ? { failedSend } : {}),
-      });
-    } catch (storageError) {
-      console.warn('[ai-pier] Failed to persist home composer draft:', storageError);
-    }
-  }, [homeDraftId, text, photos, mentions, failedSend]);
+  const { consumeSuppressSeedChanged } = useHomeDraftSync({
+    isSeededEntry,
+    initialText,
+    pendingKey: key,
+    homeDraftId,
+    deviceId,
+    text,
+    photos,
+    attachmentScopeKey: fileAttachments.scopeKey,
+    persistedAttachments: fileAttachments.persistedAttachments,
+    mentions,
+    failedSend,
+    mountedNamespaceRef: mountedNamespace,
+    pendingRef: pending,
+    savedHomeDraftRef: savedHomeDraft,
+    requestRef: request,
+    draftVersionRef: draftVersion,
+    skipInitialDraftSyncRef: skipInitialDraftSync,
+    setText,
+    setPhotos,
+    setMentions,
+    setFailedSend,
+    setUnknownCreationVerified,
+  });
 
   const setScopedPluginData = useCallback(
     (id: string, value: unknown) => {
@@ -347,7 +367,9 @@ export function useNewSession({
     initialText,
     preserveForm,
     promptRef,
-    changed,
+    changed: () => {
+      if (!consumeSuppressSeedChanged()) changed();
+    },
     clearAutoBoundCwd,
     setData,
     setPierMcp,
@@ -379,16 +401,19 @@ export function useNewSession({
   }
 
   async function add(files: File[]) {
-    if (deviceId || !files.length || pendingFiles.current || busy) return;
+    if (!files.length || pendingFiles.current || busy) return;
     pendingFiles.current = true;
     try {
-      const next = await attachHomeDraftImages(photos, files);
-      if (!next) return;
-      setPhotos(next);
-      setError('');
-      changed();
-    } catch (cause) {
-      setError(problem(cause));
+      const result = await attachHomeDraftFiles({
+        existingPhotos: photos,
+        files,
+        allowImages: !deviceId,
+        isEn,
+        addAttachments: fileAttachments.addFiles,
+      });
+      if (result.nextPhotos) setPhotos(result.nextPhotos);
+      if (result.didAdd) changed();
+      setError(result.error);
     } finally {
       pendingFiles.current = false;
     }
@@ -413,6 +438,7 @@ export function useNewSession({
     setUnknownCreationVerified,
     setText,
     setPhotos,
+    clearAttachments: fileAttachments.clearAttachments,
     setMentions,
     closePicker: picker.close,
     setPierMcp,
@@ -423,6 +449,7 @@ export function useNewSession({
 
   async function submit(options?: { cwd?: string }) {
     const submitCwd = (options?.cwd ?? cwd).trim();
+    const hasReadyAttachments = fileAttachments.readyAttachments.length > 0;
     if (
       submittingRef.current ||
       voice.active ||
@@ -430,19 +457,24 @@ export function useNewSession({
       presets.applying ||
       !canCreate ||
       pendingFiles.current ||
+      fileAttachments.uploading ||
+      fileAttachments.hasError ||
       !submitCwd ||
-      (!text.trim() && !photos.length)
+      (!text.trim() && !photos.length && !hasReadyAttachments)
     )
       return;
-    if (deviceId && (!text.trim() || !remoteAgents?.includes(agent))) return;
+    if (deviceId && ((!text.trim() && !hasReadyAttachments) || !remoteAgents?.includes(agent)))
+      return;
     await executeNewSessionSubmit({
       client,
       locale,
       pendingKey: key,
       homeDraftId,
+      persistHomeDraft: !isSeededEntry,
       submitCwd,
       text,
       photos,
+      attachments: fileAttachments.readyPersistedAttachments,
       mentions,
       pluginData,
       effectivePierMcp: !deviceId && pierMcp && Boolean(capabilities.data?.pierMcp),
@@ -511,6 +543,19 @@ export function useNewSession({
     presets,
     photos,
     setPhotos,
+    attachments: fileAttachments.attachments,
+    attachmentsUploading: fileAttachments.uploading,
+    attachmentsHasError: fileAttachments.hasError,
+    readyAttachments: fileAttachments.readyAttachments,
+    removeAttachment: (attKey: string) => {
+      fileAttachments.removeAttachment(attKey);
+      setError('');
+      changed();
+    },
+    retryAttachment: (attKey: string) => {
+      setError('');
+      fileAttachments.retryAttachment(attKey);
+    },
     mentions,
     picker,
     busy,

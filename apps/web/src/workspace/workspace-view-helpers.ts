@@ -86,6 +86,16 @@ export function useWorkspacePwaInstallDialog({
   return { installDialog, openInstallDialog, closeInstallDialog };
 }
 
+export function newSessionKey(
+  homeResetKey: number,
+  creationSeedKey: number,
+  seededText: string | undefined,
+): string {
+  return seededText !== undefined
+    ? `${homeResetKey}:seeded:${creationSeedKey}`
+    : `${homeResetKey}:home`;
+}
+
 export function useWorkspaceComposeVisible(isMobileViewport: boolean, mobileLayer?: string) {
   const [composeMounted, setComposeMounted] = useState(
     () => !isMobileViewport || mobileLayer === 'compose',
