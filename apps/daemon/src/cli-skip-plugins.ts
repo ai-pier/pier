@@ -13,6 +13,7 @@ export const CORE_SKIP_PLUGIN_INIT_COMMANDS: ReadonlySet<string> = new Set([
   'start',
   'upgrade',
   'connect',
+  'autostart',
   'status',
   'disconnect',
   'expose',

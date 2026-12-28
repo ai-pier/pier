@@ -76,6 +76,9 @@ pier open --tailscale --print
 pier pair-code [--origin https://pier.example]
 pier invite-device [--origin https://pier.example]
 pier connect [--restart]           # 启动或无损重启本机后台守护进程（保留既有配对状态）
+pier autostart enable              # Linux 用户级 systemd 自启，下次启动时执行 pier connect
+pier autostart status              # 查看启动时机，开启 linger 时为开机，否则为登录后
+pier autostart disable             # 移除自启配置，保留当前进程
 pier connect --hub https://pier.example --pair ABCD-EFGH
 pier status
 pier disconnect --stop

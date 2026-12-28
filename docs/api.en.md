@@ -123,6 +123,9 @@ pier runtime add codex claude agy-app    # Install & register local runtimes (ag
 pier runtime list                        # List registered local runtimes
 pier runtime remove codex                # Remove a registered runtime
 pier connect [--restart]                 # Start or reload background daemon (keeps existing pairing)
+pier autostart enable                    # Run pier connect when the Linux systemd user manager starts
+pier autostart status                    # Check boot (linger enabled) or login startup
+pier autostart disable                   # Remove autostart and keep the current daemon running
 pier start                               # Start foreground workspace (use --no-open in SSH)
 pier open --print                        # Print loopback login link (forward port 4477 first over SSH)
 pier open --origin https://... --print   # Print a 10-minute one-time login link
