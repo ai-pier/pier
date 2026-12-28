@@ -14,6 +14,7 @@ import {
   isFocusVisibleSession,
   isLiveAttention,
   isLiveDelegation,
+  classifyDelegationStatus,
   isLiveRunning,
   maxTimestamp,
   type MatterModel,
@@ -496,25 +497,31 @@ export function ParallelMatterTree({
   function formatDelegationSummary(entries: readonly DelegatedChildEntry[]): string {
     let needsHuman = 0;
     let waitingApproval = 0;
+    let waitingInput = 0;
     let reviewing = 0;
     let running = 0;
     let activeIdle = 0;
     let completed = 0;
     for (const { session, delegation } of entries) {
-      if (delegation.status === 'needs-human') needsHuman += 1;
-      else if (delegation.status === 'waiting-approval') waitingApproval += 1;
-      else if (delegation.status === 'reviewing') reviewing += 1;
-      else if (isLiveRunning(session)) running += 1;
-      else if (delegation.status === 'active') activeIdle += 1;
-      else if (delegation.status === 'completed') completed += 1;
+      const status = classifyDelegationStatus(delegation, session);
+      if (status === 'needs-human') needsHuman += 1;
+      else if (status === 'waiting-approval') waitingApproval += 1;
+      else if (status === 'waiting-input') waitingInput += 1;
+      else if (status === 'running') running += 1;
+      else if (status === 'reviewing') reviewing += 1;
+      else if (status === 'managed-idle') activeIdle += 1;
+      else if (status === 'completed') completed += 1;
     }
     const parts: string[] = [];
     if (needsHuman > 0) parts.push(isEn ? `${needsHuman} decision` : `${needsHuman} 待拍板`);
     if (waitingApproval > 0) {
       parts.push(isEn ? `${waitingApproval} approval` : `${waitingApproval} 待审批`);
     }
-    if (reviewing > 0) parts.push(isEn ? `${reviewing} review` : `${reviewing} 待验收`);
+    if (waitingInput > 0) {
+      parts.push(isEn ? `${waitingInput} input` : `${waitingInput} 待输入`);
+    }
     if (running > 0) parts.push(isEn ? `${running} running` : `${running} 运行中`);
+    if (reviewing > 0) parts.push(isEn ? `${reviewing} review` : `${reviewing} 待验收`);
     if (activeIdle > 0) parts.push(isEn ? `${activeIdle} active` : `${activeIdle} 托管中`);
     if (completed > 0) parts.push(isEn ? `${completed} done` : `${completed} 已完成`);
     const head = isEn

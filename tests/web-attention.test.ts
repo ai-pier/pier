@@ -95,13 +95,11 @@ test(
       const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
       await page.goto(address + '/#token=' + encodeURIComponent(journal.token));
 
-      // Unified chronological list (no 协作会话 section split), with 可协作 tag
+      // Unified chronological list (no 协作会话 section split), without noisy sidebar 可协作 tag
       assert.equal(await page.getByRole('region', { name: '协作会话' }).count(), 0);
-      await page
-        .getByTestId('session-row')
-        .filter({ hasText: '近期失败任务 A' })
-        .getByText('可协作', { exact: true })
-        .waitFor();
+      const failedRow = page.getByTestId('session-row').filter({ hasText: '近期失败任务 A' });
+      await failedRow.waitFor();
+      assert.equal(await failedRow.getByTestId('session-collaboration').count(), 0);
       // Manually paused session still displays its own 已中断 badge in the full list
       await page
         .getByTestId('session-row')

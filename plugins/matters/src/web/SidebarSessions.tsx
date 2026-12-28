@@ -16,8 +16,9 @@ import {
 import {
   delegationShortLabel,
   delegationPillTone,
-  isLiveRunning,
+  isSessionBusy,
   isFocusVisibleSession,
+  summarizeSupervisedDelegations,
   type MatterModel,
 } from './sidebar-model.ts';
 import type { SessionActions } from './session-actions.ts';
@@ -184,6 +185,7 @@ function HostSessionRow({
 export function createSessionRows(
   matterModel: MatterModel,
   filteredById: ReadonlyMap<string, Session>,
+  allById: ReadonlyMap<string, Session>,
   { isEn, dismissals, dismiss, dismissible, mountSessionRow }: SidebarContext,
   actions: SessionActions,
 ) {
@@ -222,8 +224,13 @@ export function createSessionRows(
     if (extra?.role === 'coordinator') {
       pills.push({ label: isEn ? 'Lead' : '主控', tone: 'neutral' });
     }
-    // Deduplicate: when already displaying live green "执行中", omit redundant green "托管中".
-    const redundantActivePill = del?.status === 'active' && isLiveRunning(s);
+    // Deduplicate: when already displaying live green "执行中" (running or non-blocking waiting[]),
+    // omit redundant "托管中" and contradictory "待验收" pills on the child row.
+    const selfBlocking =
+      s.activity.state === 'waiting-approval' || s.activity.state === 'waiting-input';
+    const childShowsLiveRunning = isSessionBusy(s) && !selfBlocking;
+    const redundantActivePill =
+      (del?.status === 'active' || del?.status === 'reviewing') && childShowsLiveRunning;
     if (
       del &&
       del.status !== 'completed' &&
@@ -242,6 +249,59 @@ export function createSessionRows(
         tone: delegationPillTone(del.status),
         ...(pillTitle && { title: pillTitle }),
       });
+    }
+    if (!isSessionBusy(s) && !selfBlocking) {
+      const supSummary = summarizeSupervisedDelegations(matterModel, s.id, allById);
+      const formatTitles = (items: typeof supSummary.runningItems) =>
+        items.map((item) =>
+          cleanSessionTitle(
+            item.session?.title,
+            item.delegation.goal || item.delegation.childSessionId.slice(-12),
+          ),
+        );
+      if (supSummary.waitingApproval > 0) {
+        const titles = formatTitles(supSummary.waitingApprovalItems);
+        pills.push({
+          label: isEn
+            ? `${supSummary.waitingApproval} approval`
+            : `${supSummary.waitingApproval} 待审批`,
+          tone: 'warning',
+          title: isEn
+            ? `Subtasks awaiting approval: ${titles.join(', ')}`
+            : `待审批子任务：${titles.join('、')}`,
+        });
+      } else if (supSummary.waitingInput > 0) {
+        const titles = formatTitles(supSummary.waitingInputItems);
+        pills.push({
+          label: isEn ? `${supSummary.waitingInput} input` : `${supSummary.waitingInput} 待输入`,
+          tone: 'warning',
+          title: isEn
+            ? `Subtasks awaiting input: ${titles.join(', ')}`
+            : `待输入子任务：${titles.join('、')}`,
+        });
+      } else if (supSummary.running > 0) {
+        const titles = formatTitles(supSummary.runningItems);
+        pills.push({
+          label: isEn
+            ? supSummary.running === 1
+              ? '1 subtask running'
+              : `${supSummary.running} subtasks running`
+            : `${supSummary.running} 子任务运行中`,
+          tone: 'active',
+          title: isEn
+            ? `Running subtasks: ${titles.join(', ')}`
+            : `运行中子任务：${titles.join('、')}`,
+        });
+      } else if (supSummary.reviewing > 0) {
+        const titles = formatTitles(supSummary.reviewingItems);
+        pills.push({
+          label: isEn ? `${supSummary.reviewing} to review` : `${supSummary.reviewing} 待验收`,
+          tone: 'warning',
+          title: isEn
+            ? `Subtasks to review: ${titles.join(', ')}`
+            : `待验收子任务：${titles.join('、')}`,
+        });
+      }
     }
     const subtitle = primaryEsc ? escReason : extra?.replyPreview || undefined;
     const subtitleTitle = primaryEsc

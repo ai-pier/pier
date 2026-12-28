@@ -95,6 +95,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     clearFilters,
     hasActiveFilter,
     groupMode,
+    baseFiltered,
     filtered,
     matchedCommands,
     partition,
@@ -258,6 +259,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const treeContext = useMemo<SidebarTreeContext>(
     () => ({
       sessions: filtered,
+      scopedSessions: baseFiltered,
       selectedSessionId: selected,
       search: deferredSearch,
       triage,
@@ -272,6 +274,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     }),
     [
       filtered,
+      baseFiltered,
       selected,
       deferredSearch,
       triage,

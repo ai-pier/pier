@@ -119,7 +119,14 @@ export function SortableCoordinatorGroup({
             <Icon name="folder" size={12} />
           </span>
           <span className="matter-coord-group-title">{group.matter.title}</span>
-          {dotTone && <span className={`matter-dot-only is-${dotTone}`} aria-hidden="true" />}
+          {dotTone && (
+            <span
+              className={`matter-dot-only is-${dotTone}`}
+              data-testid="matter-coord-group-dot"
+              data-tone={dotTone}
+              aria-hidden="true"
+            />
+          )}
           <span className="matter-coord-group-count">{group.entries.length}</span>
         </button>
 

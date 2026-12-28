@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { Session } from '@ai-pier/core';
-import type { Matter, MatterSessionBinding, MatterSessionRole } from '../model.ts';
+import type { MatterSessionRole } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import { CoordinatorsByMatterList } from './CoordinatorsByMatterList.tsx';
 import {
@@ -10,18 +10,12 @@ import {
   findRootMatterId,
   isLiveAttention,
   isLiveRunning,
+  type ActiveCoordinatorEntry,
   type MatterModel,
 } from './sidebar-model.ts';
 import type { EffectiveFilterScope } from './sidebar-scope.ts';
 
-export interface ActiveCoordinatorEntry {
-  session: Session;
-  binding: MatterSessionBinding;
-  matter: Matter;
-  attention: boolean;
-  unread: boolean;
-  running: boolean;
-}
+export type { ActiveCoordinatorEntry };
 
 export interface SidebarFilteredViewProps {
   matterModel: MatterModel;

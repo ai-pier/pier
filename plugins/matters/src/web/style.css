@@ -10,6 +10,7 @@
 @import './styles/escalation.css';
 @import './styles/escalation-mobile.css';
 @import './styles/escalation-custom.css';
+@import './styles/supervisor-active-bar.css';
 @import './styles/error-toast.css';
 @import './styles/quick-promote-toast.css';
 @import './styles/bootstrap.css';

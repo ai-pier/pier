@@ -60,6 +60,10 @@ export function isLiveRunning(s: Session): boolean {
   return s.activity.state === 'running';
 }
 
+export function isSessionBusy(s: Session | undefined): boolean {
+  return Boolean(s && (isLiveRunning(s) || (s.activity.waiting?.length ?? 0) > 0));
+}
+
 export function isLiveAttention(
   s: Session,
   needsHumanIds: ReadonlySet<string>,
@@ -289,4 +293,255 @@ export function computeSubtreeStats(
     if (sub.matchesSearch) matchesSearch = true;
   }
   return { sessions, active, running, needsHuman, activeDelegations, matchesSearch };
+}
+
+export type DelegationEffectiveStatus =
+  | 'needs-human'
+  | 'waiting-approval'
+  | 'waiting-input'
+  | 'running'
+  | 'reviewing'
+  | 'managed-idle'
+  | 'completed'
+  | 'cancelled'
+  | 'paused-by-human';
+
+/**
+ * Single source of truth for classifying a delegation + its child session into a mutually exclusive
+ * effective status. Human-blocking states (`needs-human`, `waiting-approval`, `waiting-input`) always
+ * outrank `running`; only a present child session that is live-running or waiting counts as `running`
+ * (missing or idle children never produce ghost running indicators).
+ */
+export function classifyDelegationStatus(
+  d: MatterDelegation,
+  child: Session | undefined,
+): DelegationEffectiveStatus {
+  if (d.status === 'completed' || d.status === 'cancelled' || d.status === 'paused-by-human') {
+    return d.status;
+  }
+  if (d.status === 'needs-human') return 'needs-human';
+  if (d.status === 'waiting-approval' || child?.activity.state === 'waiting-approval') {
+    return 'waiting-approval';
+  }
+  if (child?.activity.state === 'waiting-input') return 'waiting-input';
+  if (child && isSessionBusy(child)) return 'running';
+  if (d.status === 'reviewing') return 'reviewing';
+  return 'managed-idle';
+}
+
+export type SupervisedDelegationCategory =
+  | 'running'
+  | 'reviewing'
+  | 'waiting-approval'
+  | 'waiting-input'
+  | 'managed-idle';
+
+export interface SupervisedDelegationItem {
+  delegation: MatterDelegation;
+  session?: Session;
+  category: SupervisedDelegationCategory;
+}
+
+export interface SupervisedDelegationSummary {
+  running: number;
+  reviewing: number;
+  waitingApproval: number;
+  waitingInput: number;
+  managedIdle: number;
+  needsHuman: number;
+  runningItems: readonly SupervisedDelegationItem[];
+  reviewingItems: readonly SupervisedDelegationItem[];
+  waitingApprovalItems: readonly SupervisedDelegationItem[];
+  waitingInputItems: readonly SupervisedDelegationItem[];
+  managedIdleItems: readonly SupervisedDelegationItem[];
+  nonEscalatedItems: readonly SupervisedDelegationItem[];
+}
+
+/**
+ * Single source of truth for aggregating non-terminal delegations supervised by a session.
+ * Deduplicates by `childSessionId` (highest priority status wins) and excludes terminal or
+ * human-paused delegations (`completed`, `cancelled`, `paused-by-human`).
+ * `needs-human` items are counted separately to align with `needsHumanBySupervisor` without
+ * double-counting them in `nonEscalatedItems`.
+ */
+export function summarizeSupervisedDelegations(
+  m: MatterModel,
+  supervisorSessionId: string,
+  sessionMap: ReadonlyMap<string, Session>,
+): SupervisedDelegationSummary {
+  const raw = m.delegationsBySupervisor.get(supervisorSessionId);
+  if (!raw || raw.length === 0) {
+    return {
+      running: 0,
+      reviewing: 0,
+      waitingApproval: 0,
+      waitingInput: 0,
+      managedIdle: 0,
+      needsHuman: 0,
+      runningItems: [],
+      reviewingItems: [],
+      waitingApprovalItems: [],
+      waitingInputItems: [],
+      managedIdleItems: [],
+      nonEscalatedItems: [],
+    };
+  }
+  const byChild = new Map<string, MatterDelegation>();
+  for (const d of raw) {
+    if (d.childSessionId === supervisorSessionId) continue;
+    if (d.status === 'completed' || d.status === 'cancelled' || d.status === 'paused-by-human') {
+      continue;
+    }
+    const prev = byChild.get(d.childSessionId);
+    if (!prev || delegationPriority[d.status] < delegationPriority[prev.status]) {
+      byChild.set(d.childSessionId, d);
+    }
+  }
+  const runningItems: SupervisedDelegationItem[] = [];
+  const reviewingItems: SupervisedDelegationItem[] = [];
+  const waitingApprovalItems: SupervisedDelegationItem[] = [];
+  const waitingInputItems: SupervisedDelegationItem[] = [];
+  const managedIdleItems: SupervisedDelegationItem[] = [];
+  let needsHuman = 0;
+  for (const d of byChild.values()) {
+    const child = sessionMap.get(d.childSessionId);
+    const status = classifyDelegationStatus(d, child);
+    if (status === 'needs-human') {
+      needsHuman += 1;
+    } else if (status === 'waiting-approval') {
+      waitingApprovalItems.push({ delegation: d, session: child, category: 'waiting-approval' });
+    } else if (status === 'waiting-input') {
+      waitingInputItems.push({ delegation: d, session: child, category: 'waiting-input' });
+    } else if (status === 'running') {
+      runningItems.push({ delegation: d, session: child, category: 'running' });
+    } else if (status === 'reviewing') {
+      reviewingItems.push({ delegation: d, session: child, category: 'reviewing' });
+    } else if (status === 'managed-idle' && child) {
+      // Only include present idle children as neutral managed items; missing children never emit ghost status.
+      managedIdleItems.push({ delegation: d, session: child, category: 'managed-idle' });
+    }
+  }
+  const nonEscalatedItems = [
+    ...waitingApprovalItems,
+    ...waitingInputItems,
+    ...runningItems,
+    ...reviewingItems,
+    ...managedIdleItems,
+  ];
+  return {
+    running: runningItems.length,
+    reviewing: reviewingItems.length,
+    waitingApproval: waitingApprovalItems.length,
+    waitingInput: waitingInputItems.length,
+    managedIdle: managedIdleItems.length,
+    needsHuman,
+    runningItems,
+    reviewingItems,
+    waitingApprovalItems,
+    waitingInputItems,
+    managedIdleItems,
+    nonEscalatedItems,
+  };
+}
+
+export interface ActiveCoordinatorEntry {
+  session: Session;
+  binding: MatterSessionBinding;
+  matter: Matter;
+  attention: boolean;
+  unread: boolean;
+  running: boolean;
+  supervisedRunningCount: number;
+  supervisedReviewingCount: number;
+  supervisedWaitingApprovalCount: number;
+  supervisedWaitingInputCount: number;
+  supervisedRunningChildIds: readonly string[];
+  supervisedAttentionChildIds: readonly string[];
+  supervisedRunningTitles: readonly string[];
+}
+
+export function buildActiveCoordinatorEntries(
+  matterModel: MatterModel,
+  allById: ReadonlyMap<string, Session>,
+  coordReadAt: Readonly<Record<string, string>>,
+  dismissals?: Readonly<Record<string, string>>,
+): ActiveCoordinatorEntry[] {
+  const active: ActiveCoordinatorEntry[] = [];
+  for (const b of matterModel.bindingBySession.values()) {
+    if (!isActiveCoordinatorSession(b)) continue;
+    const matter = matterModel.matterById.get(b.matterId);
+    const s = allById.get(b.sessionId);
+    if (!matter || !s) continue;
+    const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId) ?? [];
+    const summary = summarizeSupervisedDelegations(matterModel, b.sessionId, allById);
+    const attentionChildIdSet = new Set<string>();
+    for (const d of needsHumanSupervised) attentionChildIdSet.add(d.childSessionId);
+    for (const item of summary.waitingApprovalItems) {
+      attentionChildIdSet.add(item.delegation.childSessionId);
+    }
+    for (const item of summary.waitingInputItems) {
+      attentionChildIdSet.add(item.delegation.childSessionId);
+    }
+    const unread = isCoordinatorUnread(b, coordReadAt);
+    const attention =
+      isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) ||
+      attentionChildIdSet.size > 0;
+    const running = isSessionBusy(s) || summary.running > 0;
+    const supervisedRunningChildIds = summary.runningItems.map(
+      (item) => item.delegation.childSessionId,
+    );
+    const supervisedRunningTitles = summary.runningItems.map(
+      (item) => item.session?.title || item.delegation.goal || item.delegation.childSessionId,
+    );
+    active.push({
+      session: s,
+      binding: b,
+      matter,
+      attention,
+      unread,
+      running,
+      supervisedRunningCount: summary.running,
+      supervisedReviewingCount: summary.reviewing,
+      supervisedWaitingApprovalCount: summary.waitingApproval,
+      supervisedWaitingInputCount: summary.waitingInput,
+      supervisedRunningChildIds,
+      supervisedAttentionChildIds: [...attentionChildIdSet],
+      supervisedRunningTitles,
+    });
+  }
+  active.sort((a, b) => {
+    const tier = (entry: ActiveCoordinatorEntry) =>
+      entry.attention ? 0 : entry.unread ? 1 : entry.running ? 2 : 3;
+    const tierDiff = tier(a) - tier(b);
+    if (tierDiff !== 0) return tierDiff;
+    const timeA = maxTimestamp(a.binding.lastReplyAt, a.session.updatedAt);
+    const timeB = maxTimestamp(b.binding.lastReplyAt, b.session.updatedAt);
+    return compareMatterTimestamps(timeB, timeA) || a.session.id.localeCompare(b.session.id);
+  });
+  return active;
+}
+
+export function filterVisibleCoordinatorEntries(
+  entries: readonly ActiveCoordinatorEntry[],
+  filteredById: ReadonlyMap<string, Session>,
+  triage: string,
+  baseFilteredById?: ReadonlyMap<string, Session>,
+): ActiveCoordinatorEntry[] {
+  const scopeById = baseFilteredById ?? filteredById;
+  return entries.filter((entry) => {
+    if (filteredById.has(entry.session.id)) return true;
+    if (triage === 'running' && entry.running) {
+      return (
+        scopeById.has(entry.session.id) ||
+        entry.supervisedRunningChildIds.some((id) => scopeById.has(id))
+      );
+    }
+    if (triage === 'attention' && entry.attention) {
+      return (
+        scopeById.has(entry.session.id) ||
+        entry.supervisedAttentionChildIds.some((id) => scopeById.has(id))
+      );
+    }
+    return false;
+  });
 }

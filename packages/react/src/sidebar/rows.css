@@ -170,15 +170,25 @@
     align-items: center;
     gap: 3px;
     height: 17px;
+    max-width: 124px;
+    min-width: 0;
     padding: 0 5px;
     border-radius: 4px;
     font-size: 10.5px;
     font-weight: 600;
     font-style: normal;
     white-space: nowrap;
-    flex-shrink: 0;
+    overflow: hidden;
+    flex-shrink: 1;
     background: var(--bg-hover);
     color: var(--ink-secondary);
+  }
+
+  .sidebar-plugin-pill-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
 
   .sidebar-plugin-pill.is-neutral {
@@ -205,9 +215,7 @@
     border: 1px solid var(--border-subtle);
     color: var(--ink-secondary);
     font-weight: 550;
-    max-width: 112px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    max-width: 108px;
   }
 
   .session-row-actions {
@@ -381,6 +389,10 @@
     overflow: hidden;
     font-size: 11.5px;
     color: var(--ink-muted);
+  }
+
+  .row-meta > .activity {
+    flex-shrink: 0;
   }
 
   .row-project {

@@ -16,7 +16,7 @@ import type {
 import type { PierWebPluginRuntime } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
-import { ActivityBadge, DeviceBadge, CollaborationBadge } from './Badges.tsx';
+import { ActivityBadge, DeviceBadge } from './Badges.tsx';
 import { basenameOf } from '../primitives/shared.ts';
 import type { PierSessionSidebarProps } from './types.ts';
 import type { useRowMenu } from './RowMenu.tsx';
@@ -388,15 +388,14 @@ function SessionRowImpl({
             <span
               key={`${pill.label}-${index}`}
               className={'sidebar-plugin-pill is-' + (pill.tone ?? 'neutral')}
-              title={pill.title}
+              title={pill.title ?? pill.label}
             >
-              {pill.label}
+              <span className="sidebar-plugin-pill-label">{pill.label}</span>
             </span>
           ))}
           {(hasActiveStatus || hasWaiting) && (
-            <ActivityBadge locale={locale} activity={s.activity} compact />
+            <ActivityBadge locale={locale} activity={s.activity} compact simplifyWaiting />
           )}
-          {s.pierMcp && <CollaborationBadge locale={locale} access={s.pierMcp} />}
           {s.provider && s.provider !== 'native' && (
             <span className="provider-pill">{providerLabels?.get(s.provider) ?? s.provider}</span>
           )}
