@@ -13,6 +13,7 @@ import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  appendAttachmentsToText,
   nativeProviderId,
   sessionMentionLimits,
   type Agent,
@@ -33,8 +34,9 @@ import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { discardImages, type DraftImage } from './draft-images.ts';
-import { readModelCatalog } from './model-catalog-cache.ts';
-import { attachHomeDraftImages, updatePluginDataRecord } from './new-session-submission.ts';
+import type { PersistedDraftAttachment } from './draft-attachments.ts';
+import { useDraftAttachments } from './useDraftAttachments.ts';
+import { attachHomeDraftFiles, updatePluginDataRecord } from './new-session-submission.ts';
 import { executeNewSessionSubmit, runNewSessionFailedRetry } from './useNewSessionRetry.ts';
 import {
   draftKey,
@@ -171,6 +173,9 @@ export function useNewSession({
   const [photos, setPhotos] = useState<DraftImage[]>(
     pending.current?.images ?? savedHomeDraft.current?.images ?? [],
   );
+  const [persistedAttachments, setPersistedAttachments] = useState<
+    PersistedDraftAttachment[] | undefined
+  >(() => (deviceId ? undefined : savedHomeDraft.current?.attachments));
   const [mentions, setMentions] = useState<SessionMention[]>(
     pending.current?.mentions ?? savedHomeDraft.current?.mentions ?? [],
   );
@@ -217,6 +222,21 @@ export function useNewSession({
     },
   });
   const [error, setError] = useState('');
+  const uploadNewSessionFile = useCallback(
+    (file: File, signal: AbortSignal) =>
+      client.uploadAttachment(file, { ...(deviceId && { deviceId }), signal }),
+    [client, deviceId],
+  );
+  const fileAttachments = useDraftAttachments({
+    scopeKey: `new-session:${deviceId || 'local'}`,
+    initialPersisted: deviceId ? undefined : savedHomeDraft.current?.attachments,
+    isEn,
+    upload: uploadNewSessionFile,
+    onPersistedChange: (next) => {
+      setPersistedAttachments(next);
+    },
+    onError: setError,
+  });
   const [failedSend, setFailedSend] = useState<FailedSendRecord | undefined>(() =>
     initialText === undefined
       ? (pending.current?.failedSend ?? savedHomeDraft.current?.failedSend)
@@ -239,7 +259,11 @@ export function useNewSession({
       picker.close();
       changed();
     },
-    busy || !!text.trim() || photos.length > 0 || mentions.length > 0,
+    busy ||
+      !!text.trim() ||
+      photos.length > 0 ||
+      fileAttachments.attachments.length > 0 ||
+      mentions.length > 0,
   );
 
   function pickMention(target: Session, mentionRange: ActiveMentionRange | null) {
@@ -311,13 +335,14 @@ export function useNewSession({
         text,
         draftVersion: draftVersion.current,
         ...(photos.length ? { images: photos } : {}),
+        ...(!deviceId && persistedAttachments?.length ? { attachments: persistedAttachments } : {}),
         ...(mentions.length ? { mentions } : {}),
         ...(failedSend ? { failedSend } : {}),
       });
     } catch (storageError) {
       console.warn('[ai-pier] Failed to persist home composer draft:', storageError);
     }
-  }, [homeDraftId, text, photos, mentions, failedSend]);
+  }, [homeDraftId, deviceId, text, photos, persistedAttachments, mentions, failedSend]);
 
   const setScopedPluginData = useCallback(
     (id: string, value: unknown) => {
@@ -379,16 +404,19 @@ export function useNewSession({
   }
 
   async function add(files: File[]) {
-    if (deviceId || !files.length || pendingFiles.current || busy) return;
+    if (!files.length || pendingFiles.current || busy) return;
     pendingFiles.current = true;
     try {
-      const next = await attachHomeDraftImages(photos, files);
-      if (!next) return;
-      setPhotos(next);
-      setError('');
-      changed();
-    } catch (cause) {
-      setError(problem(cause));
+      const result = await attachHomeDraftFiles({
+        existingPhotos: photos,
+        files,
+        allowImages: !deviceId,
+        isEn,
+        addAttachments: fileAttachments.addFiles,
+      });
+      if (result.nextPhotos) setPhotos(result.nextPhotos);
+      if (result.didAdd) changed();
+      setError(result.error);
     } finally {
       pendingFiles.current = false;
     }
@@ -413,6 +441,7 @@ export function useNewSession({
     setUnknownCreationVerified,
     setText,
     setPhotos,
+    clearAttachments: fileAttachments.clearAttachments,
     setMentions,
     closePicker: picker.close,
     setPierMcp,
@@ -423,6 +452,7 @@ export function useNewSession({
 
   async function submit(options?: { cwd?: string }) {
     const submitCwd = (options?.cwd ?? cwd).trim();
+    const hasReadyAttachments = fileAttachments.readyAttachments.length > 0;
     if (
       submittingRef.current ||
       voice.active ||
@@ -430,18 +460,26 @@ export function useNewSession({
       presets.applying ||
       !canCreate ||
       pendingFiles.current ||
+      fileAttachments.uploading ||
+      fileAttachments.hasError ||
       !submitCwd ||
-      (!text.trim() && !photos.length)
+      (!text.trim() && !photos.length && !hasReadyAttachments)
     )
       return;
-    if (deviceId && (!text.trim() || !remoteAgents?.includes(agent))) return;
+    if (deviceId && ((!text.trim() && !hasReadyAttachments) || !remoteAgents?.includes(agent)))
+      return;
+    const submitText = appendAttachmentsToText(
+      text,
+      fileAttachments.readyAttachments,
+      isEn ? 'en' : 'zh',
+    );
     await executeNewSessionSubmit({
       client,
       locale,
       pendingKey: key,
       homeDraftId,
       submitCwd,
-      text,
+      text: submitText,
       photos,
       mentions,
       pluginData,
@@ -511,6 +549,19 @@ export function useNewSession({
     presets,
     photos,
     setPhotos,
+    attachments: fileAttachments.attachments,
+    attachmentsUploading: fileAttachments.uploading,
+    attachmentsHasError: fileAttachments.hasError,
+    readyAttachments: fileAttachments.readyAttachments,
+    removeAttachment: (attKey: string) => {
+      fileAttachments.removeAttachment(attKey);
+      setError('');
+      changed();
+    },
+    retryAttachment: (attKey: string) => {
+      setError('');
+      fileAttachments.retryAttachment(attKey);
+    },
     mentions,
     picker,
     busy,

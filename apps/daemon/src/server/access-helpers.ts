@@ -40,7 +40,11 @@ const replyShareGetRoutes = new Set([
   '/api/sessions/:id/models',
   '/api/sessions/:id/permission-modes',
 ]);
-const replySharePostRoutes = new Set(['/api/sessions/:id/messages', '/api/sessions/:id/interrupt']);
+const replySharePostRoutes = new Set([
+  '/api/sessions/:id/messages',
+  '/api/sessions/:id/attachments',
+  '/api/sessions/:id/interrupt',
+]);
 
 export function assertShareScope(
   grant: ShareGrant,
@@ -88,6 +92,7 @@ const sessionReadRoutes = new Set([
 ]);
 const sessionReplyRoutes = new Set([
   '/api/sessions/:id/messages',
+  '/api/sessions/:id/attachments',
   '/api/sessions/:id/queue/:queuedId',
   '/api/sessions/:id/queue/:queuedId/send-now',
   '/api/sessions/:id/interrupt',

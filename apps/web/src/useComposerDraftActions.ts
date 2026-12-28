@@ -1,20 +1,33 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Session } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
 import { CLEARED_REQUEST_ENVELOPE, type Draft } from './draft-schema.ts';
 import type { DraftImage } from './draft-images.ts';
-import { attachDraftImages, applyDraftMention, removeDraftMention } from './composer-draft.ts';
+import { partitionSelectedFiles, type PersistedDraftAttachment } from './draft-attachments.ts';
+import { useDraftAttachments } from './useDraftAttachments.ts';
+import {
+  applyDraftMention,
+  attachDraftImages,
+  removeDraftMention,
+  writeComposerDraft,
+} from './composer-draft.ts';
 import { loadDraft, loadDraftSnapshot, problem } from './environment.ts';
-import { writeComposerDraft } from './composer-draft.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
 import type { EditorHandle } from './MarkdownEditor.tsx';
-import type { Session } from '@ai-pier/core';
 
 export function useComposerDraftActions({
   id,
+  client,
+  isEn,
   acceptsImages,
+  persistedAttachments,
   editorRef,
 }: {
   id: string;
+  client: PierClient;
+  isEn: boolean;
   acceptsImages: boolean;
+  persistedAttachments?: readonly PersistedDraftAttachment[];
   editorRef: React.RefObject<EditorHandle | null>;
 }) {
   const attaching = useRef(false);
@@ -24,6 +37,37 @@ export function useComposerDraftActions({
   useEffect(() => {
     setFileError('');
   }, [id]);
+
+  const handlePersistedAttachments = useCallback(
+    (nextAttachments: PersistedDraftAttachment[] | undefined) => {
+      const current = loadDraft(id);
+      writeComposerDraft(id, {
+        ...current,
+        attachments: nextAttachments,
+        forkRequestId: undefined,
+        ...CLEARED_REQUEST_ENVELOPE,
+      });
+    },
+    [id],
+  );
+
+  const uploadSessionFile = useCallback(
+    (file: File, signal: AbortSignal) => client.uploadSessionAttachment(id, file, { signal }),
+    [client, id],
+  );
+
+  const fileAttachments = useDraftAttachments({
+    scopeKey: `session:${id}`,
+    initialPersisted: persistedAttachments,
+    isEn,
+    upload: uploadSessionFile,
+    onPersistedChange: handlePersistedAttachments,
+    onError: setFileError,
+  });
+
+  useEffect(() => {
+    fileAttachments.syncPersisted(persistedAttachments);
+  }, [persistedAttachments, fileAttachments.syncPersisted]);
 
   function updateText(text: string) {
     try {
@@ -45,14 +89,30 @@ export function useComposerDraftActions({
   }
 
   async function attach(files: File[], locked: boolean) {
-    if (!files.length || attaching.current || !acceptsImages || locked) return;
+    if (!files.length || attaching.current || locked) return;
     attaching.current = true;
     setChoosing(true);
     setFileError('');
     try {
-      await attachDraftImages(id, files);
-    } catch (err) {
-      setFileError(problem(err));
+      const { images, attachments } = partitionSelectedFiles(files, acceptsImages);
+      const errors: string[] = [];
+      if (images.length) {
+        try {
+          await attachDraftImages(id, images);
+        } catch (err) {
+          errors.push(problem(err, isEn ? 'en' : 'zh'));
+        }
+      }
+      if (attachments.length) {
+        try {
+          fileAttachments.addFiles(attachments);
+        } catch (err) {
+          errors.push(problem(err, isEn ? 'en' : 'zh'));
+        }
+      }
+      if (errors.length) {
+        setFileError(errors.join(' '));
+      }
     } finally {
       attaching.current = false;
       setChoosing(false);
@@ -82,15 +142,31 @@ export function useComposerDraftActions({
     setFileError('');
   }
 
+  function removeAttachment(key: string) {
+    fileAttachments.removeAttachment(key);
+    setFileError('');
+  }
+
+  function retryAttachment(key: string) {
+    setFileError('');
+    fileAttachments.retryAttachment(key);
+  }
+
   return {
     attaching,
     choosing,
     fileError,
     setFileError,
+    attachments: fileAttachments.attachments,
+    attachmentsUploading: fileAttachments.uploading,
+    attachmentsHasError: fileAttachments.hasError,
+    readyAttachments: fileAttachments.readyAttachments,
     updateText,
     attach,
     pickMention,
     removeMention,
     removePhoto,
+    removeAttachment,
+    retryAttachment,
   };
 }

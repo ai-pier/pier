@@ -1,6 +1,7 @@
 import { nativeProviderId } from '@ai-pier/core';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
-import { acceptImages, discardImages } from './draft-images.ts';
+import { AttachmentChipList } from './AttachmentChipList.tsx';
+import { discardImages } from './draft-images.ts';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
 import { DELIVERY_UNKNOWN_CODE } from './composer-failed-send.ts';
@@ -68,6 +69,12 @@ export function NewSession(props: NewSessionProps) {
     presets,
     photos,
     setPhotos,
+    attachments,
+    attachmentsUploading,
+    attachmentsHasError,
+    readyAttachments,
+    removeAttachment,
+    retryAttachment,
     mentions,
     picker,
     busy,
@@ -115,7 +122,9 @@ export function NewSession(props: NewSessionProps) {
     busy ||
     presets.applying ||
     !canCreate ||
-    (!text.trim() && !photos.length) ||
+    attachmentsUploading ||
+    attachmentsHasError ||
+    (!text.trim() && !photos.length && !readyAttachments.length) ||
     (Boolean(deviceId) && !remoteAgents?.includes(agent));
   const submitDisabled = payloadSubmitDisabled || !cwd.trim();
   const visibleFailedSend =
@@ -249,7 +258,7 @@ export function NewSession(props: NewSessionProps) {
               value={voice.text}
               readOnly={voice.active}
               disabled={busy}
-              acceptsFiles={!deviceId}
+              acceptsFiles
               submitOnEnter
               mentionTitles={picker.mentionTitles}
               placeholder={
@@ -284,29 +293,35 @@ export function NewSession(props: NewSessionProps) {
                 }}
               />
             )}
+            {!!attachments.length && (
+              <AttachmentChipList
+                attachments={attachments}
+                className="draft-attachments new-session-attachments"
+                disabled={busy}
+                onRemove={removeAttachment}
+                onRetry={retryAttachment}
+              />
+            )}
 
             {voice.notice}
             <div className="launch-control-strip">
               <div className="compose-controls">
-                {!deviceId && (
-                  <label
-                    className="compose-attach launch-attach-btn"
-                    title={isEn ? 'Add image' : '添加图片'}
-                    aria-label={isEn ? 'Add image' : '添加图片'}
-                  >
-                    <Icon name="plus" size={15} />
-                    <input
-                      type="file"
-                      accept={acceptImages}
-                      multiple
-                      disabled={busy}
-                      onChange={(event) => {
-                        void add(Array.from(event.currentTarget.files ?? []));
-                        event.currentTarget.value = '';
-                      }}
-                    />
-                  </label>
-                )}
+                <label
+                  className="compose-attach launch-attach-btn"
+                  title={isEn ? 'Attach images or files' : '添加图片或文件'}
+                  aria-label={isEn ? 'Attach images or files' : '添加图片或文件'}
+                >
+                  <Icon name="plus" size={15} />
+                  <input
+                    type="file"
+                    multiple
+                    disabled={busy}
+                    onChange={(event) => {
+                      void add(Array.from(event.currentTarget.files ?? []));
+                      event.currentTarget.value = '';
+                    }}
+                  />
+                </label>
                 {picker.supported && (
                   <button
                     className={'compose-attach' + (picker.open ? ' is-active' : '')}
@@ -320,9 +335,7 @@ export function NewSession(props: NewSessionProps) {
                     <Icon name="atSign" size={14} />
                   </button>
                 )}
-                {(!deviceId || picker.supported) && (
-                  <span className="compose-sep" aria-hidden="true" />
-                )}
+                <span className="compose-sep" aria-hidden="true" />
 
                 <ExecutionPanel
                   mode="create"

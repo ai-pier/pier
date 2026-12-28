@@ -1,4 +1,4 @@
-import type { Receipt } from '@ai-pier/core';
+import { appendAttachmentsToText, type Receipt } from '@ai-pier/core';
 import { getDraftStorageNamespace, loadDraft, sentDraftId } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
 
@@ -25,7 +25,8 @@ export function settleDraft(
       : current.requestDelivery?.mode === 'queue' ||
         receipt?.queued === true ||
         Boolean(receipt?.queuedId);
-  const { text, mentions, images } = current;
+  const { text, mentions, images, attachments } = current;
+  const settledText = attachments?.length ? appendAttachmentsToText(text, attachments) : text;
   const effectiveSubmittedAt =
     typeof submittedAt === 'number' && Number.isFinite(submittedAt) && submittedAt > 0
       ? submittedAt
@@ -36,7 +37,7 @@ export function settleDraft(
         : Date.now();
   write(sentDraftId(id, requestId), {
     requestId,
-    text,
+    text: settledText,
     mentions,
     images,
     receiptClientId: receipt?.clientMessageId,

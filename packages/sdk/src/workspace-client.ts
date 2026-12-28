@@ -44,6 +44,13 @@ import {
   readUsageOverviewRequest,
 } from './capabilities-client.ts';
 import { WorkspaceDeviceClient } from './workspace-device-client.ts';
+import {
+  uploadAttachmentRequest,
+  uploadSessionAttachmentRequest,
+  type AttachmentUploadSource,
+  type UploadAttachmentOptions,
+  type UploadGlobalAttachmentOptions,
+} from './attachments.ts';
 import type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
 import type {
   ConversationRead,
@@ -502,5 +509,22 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
       { sessionId: id, turns, ifRevision },
       signal,
     );
+  }
+
+  uploadSessionAttachment(
+    id: string,
+    file: AttachmentUploadSource,
+    options?: UploadAttachmentOptions,
+  ) {
+    return uploadSessionAttachmentRequest(
+      (path, init) => this.request(path, init),
+      id,
+      file,
+      options,
+    );
+  }
+
+  uploadAttachment(file: AttachmentUploadSource, options?: UploadGlobalAttachmentOptions) {
+    return uploadAttachmentRequest((path, init) => this.request(path, init), file, options);
   }
 }

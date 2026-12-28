@@ -77,6 +77,7 @@ interface Link {
   sendPermissionPolicy?: boolean;
   autoUpdateRpc?: boolean;
   runtimeBoundCwdsRpc?: boolean;
+  sessionAttachments?: boolean;
   artifacts?: boolean;
   creationSources?: z.infer<typeof pierCreationSource>[];
   runtimeWireApis?: Record<string, ProviderWireApi[]>;
@@ -203,6 +204,10 @@ export class DeviceHub {
   supportsAutoUpdateRpc(id: string) {
     const link = this.links.get(id);
     return link?.ready === true && link.autoUpdateRpc === true;
+  }
+  supportsSessionAttachments(id: string) {
+    const link = this.links.get(id);
+    return link?.ready === true && link.sessionAttachments === true;
   }
   deviceAutoUpdateStatus(deviceId: string, options?: DeviceCallOptions) {
     return callDeviceAutoUpdateStatus(this, deviceId, options);
@@ -496,6 +501,7 @@ export class DeviceHub {
       link.sendPermissionPolicy = hello.capabilities?.sendPermissionPolicy === true;
       link.autoUpdateRpc = hello.capabilities?.autoUpdateRpc === true;
       link.runtimeBoundCwdsRpc = hello.capabilities?.runtimeBoundCwdsRpc === true;
+      link.sessionAttachments = hello.capabilities?.sessionAttachments === true;
       if (
         hello.capabilities?.chunkedRpc ||
         link.sendPermissionPolicy ||

@@ -1,0 +1,89 @@
+import '../src/design-system.css';
+import '../src/app.css';
+import '../src/workspace.css';
+import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { PierClient } from '@ai-pier/sdk';
+import type { Detail, Operation } from '@ai-pier/core';
+import { LocaleProvider } from '../src/i18n.tsx';
+import { ConfirmDialogProvider } from '../src/ConfirmDialog.tsx';
+import { Composer } from '../src/Composer.tsx';
+import { NewSession } from '../src/NewSession.tsx';
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: { retry: false, staleTime: Infinity },
+    mutations: { retry: false },
+  },
+});
+
+const client = new PierClient({ baseUrl: window.location.origin, token: 'test-token' });
+
+const sessionId = 'sample.aaaaaaaaaaaaaaaaaaaaaaaa.attach-ui-1';
+
+const detail: Detail = {
+  session: {
+    id: sessionId,
+    nativeId: 'attach-ui-1',
+    agent: 'sample',
+    agentLabel: 'Sample',
+    title: 'Attachment UI Test',
+    cwd: '/tmp/pier-attach-ui',
+    updatedAt: '2026-12-28T00:00:00.000Z',
+    activity: { state: 'idle' },
+  },
+  access: { mode: 'reply' },
+  acceptsImages: true,
+  canConfigureReply: false,
+  messages: [],
+};
+
+const emptyOperationOptions = (_sid: string, _rid: string) => ({
+  queryKey: ['op', _sid, _rid] as const,
+  retry: false as const,
+  queryFn: async (): Promise<Operation> => {
+    throw new Error('operation_not_found');
+  },
+});
+
+const params = new URLSearchParams(window.location.search);
+const view = params.get('view') ?? 'composer';
+const theme = params.get('theme') ?? 'light';
+document.documentElement.setAttribute('data-theme', theme);
+
+function App() {
+  return (
+    <LocaleProvider syncTitle={false}>
+      <ConfirmDialogProvider>
+        <QueryClientProvider client={queryClient}>
+          {view === 'new-session' ? (
+            <NewSession
+              client={client}
+              editorMarkdown={false}
+              initialCwd="/tmp/pier-attach-ui"
+              initialAgent="sample"
+              sessions={[detail.session]}
+            />
+          ) : (
+            <Composer
+              id={sessionId}
+              detail={detail}
+              sessions={[detail.session]}
+              client={client}
+              editorMarkdown={false}
+              stale={false}
+              offline={false}
+              operationOptions={emptyOperationOptions}
+              photosInThread={new Set()}
+            />
+          )}
+        </QueryClientProvider>
+      </ConfirmDialogProvider>
+    </LocaleProvider>
+  );
+}
+
+const root = document.getElementById('root');
+if (root) {
+  createRoot(root).render(<App />);
+}

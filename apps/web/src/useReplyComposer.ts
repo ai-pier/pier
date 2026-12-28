@@ -5,7 +5,12 @@ import { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { useMentionPicker } from './useMentionPicker.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
-import { submissionObserved, submissionProgress, type ProviderProfile } from '@ai-pier/core';
+import {
+  appendAttachmentsToText,
+  submissionObserved,
+  submissionProgress,
+  type ProviderProfile,
+} from '@ai-pier/core';
 import { PierClientError } from '@ai-pier/sdk';
 import type { ComposerProps } from './composer-types.ts';
 export type { ComposerProps } from './composer-types.ts';
@@ -100,7 +105,10 @@ export function useReplyComposer({
   const preferredSendMode = onChangeSendMode ? sendMode : localSendMode;
   const draftActions = useComposerDraftActions({
     id,
+    client,
+    isEn,
     acceptsImages: detail.acceptsImages,
+    persistedAttachments: draft.attachments,
     editorRef,
   });
   const picker = useMentionPicker({
@@ -284,7 +292,11 @@ export function useReplyComposer({
   });
   const receiptStatus = recoveryState.needsVerification ? '送达结果待核对' : '等待确认送达';
   const hasPayload =
-    !delivered && (!!draft.text.trim() || !!draft.images?.length || !!draft.mentions?.length);
+    !delivered &&
+    (!!draft.text.trim() ||
+      !!draft.images?.length ||
+      !!draft.mentions?.length ||
+      !!draftActions.readyAttachments.length);
   const hasStagedSettings = !!compactReplySettings(draft.settings);
   const {
     occupied,
@@ -360,6 +372,7 @@ export function useReplyComposer({
     choosing: draftActions.choosing,
     connectionDisconnected,
     imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
+    attachmentsPending: draftActions.attachmentsUploading || draftActions.attachmentsHasError,
   });
   const conflictDecision = deriveSettingsConflict({
     error: errorDetail,
@@ -399,9 +412,14 @@ export function useReplyComposer({
       const current = loadDraft(id);
       const forkRequestId = current.forkRequestId || newForkRequestId();
       if (current.forkRequestId !== forkRequestId) write(id, { ...current, forkRequestId });
+      const forkText = appendAttachmentsToText(
+        current.text,
+        draftActions.readyAttachments,
+        isEn ? 'en' : 'zh',
+      );
       forkSendMutation.submitFork({
         ...activeFork,
-        text: current.text,
+        text: forkText,
         images: current.images,
         mentions: current.mentions,
         permissionMode: activeFork.permissionMode ?? current.settings?.permissionMode,
@@ -423,7 +441,13 @@ export function useReplyComposer({
     )
       return;
     const current = loadDraft(id);
-    if (!current.text.trim() && !current.images?.length && !current.mentions?.length) return;
+    if (
+      !current.text.trim() &&
+      !current.images?.length &&
+      !current.mentions?.length &&
+      !draftActions.readyAttachments.length
+    )
+      return;
     commitSubmission(clearDraftLock(current), undefined);
   }
 
@@ -447,7 +471,11 @@ export function useReplyComposer({
     });
     const outgoing: Outgoing = {
       storageNamespace: getDraftStorageNamespace(),
-      text: current.text,
+      text: appendAttachmentsToText(
+        current.text,
+        draftActions.readyAttachments,
+        isEn ? 'en' : 'zh',
+      ),
       images: current.images,
       mentions: current.mentions,
       requestId: decision.requestId,
@@ -474,7 +502,13 @@ export function useReplyComposer({
     )
       return;
     const current = loadDraft(id);
-    if (!current.text.trim() && !current.images?.length && !current.mentions?.length) return;
+    if (
+      !current.text.trim() &&
+      !current.images?.length &&
+      !current.mentions?.length &&
+      !draftActions.readyAttachments.length
+    )
+      return;
     commitSubmission(current, SETTINGS_CONFLICT_CODE);
   }
 
@@ -534,9 +568,12 @@ export function useReplyComposer({
     setFileError: draftActions.setFileError,
     settingsPending,
     draftPhotos,
+    draftAttachments: draftActions.attachments,
     attach: (files: File[]) => draftActions.attach(files, locked),
     removeMention: draftActions.removeMention,
     removePhoto: draftActions.removePhoto,
+    removeAttachment: draftActions.removeAttachment,
+    retryAttachment: draftActions.retryAttachment,
     canSteer,
     canQueue,
     canInterruptSend,

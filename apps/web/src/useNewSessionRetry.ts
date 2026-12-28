@@ -42,6 +42,7 @@ export interface CreationCompletionState {
   setUnknownCreationVerified: (value: boolean) => void;
   setText: (value: string) => void;
   setPhotos: (value: DraftImage[]) => void;
+  clearAttachments?: () => void;
   setMentions: (value: SessionMention[]) => void;
   closePicker: () => void;
   setPierMcp: (value: boolean) => void;
@@ -71,6 +72,7 @@ export function applyCreationCompletion(
   state.draftVersionRef.current = crypto.randomUUID();
   state.setText('');
   state.setPhotos([]);
+  state.clearAttachments?.();
   state.setMentions([]);
   state.closePicker();
   state.setPierMcp(false);

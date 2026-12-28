@@ -37,6 +37,10 @@ export {
   providerWireApis,
   queuedMessageSenderKinds,
   replyImageLimits,
+  attachmentLimits,
+  formatByteSize,
+  formatAttachmentBlock,
+  appendAttachmentsToText,
   resolveInheritedPermissionMode,
   resolveMentionSummaryNeed,
   resolvePermissionModeForCeiling,
@@ -64,6 +68,7 @@ export type {
   PeerMessageMeta,
   PermissionSemanticTier,
   ReplyImage,
+  UploadedAttachment,
   ResolvedSessionMention,
   SessionArtifact,
   SessionArtifactDirectoryEntry,
@@ -191,6 +196,11 @@ export type {
 } from '@ai-pier/core/agent-view';
 export { PierClientError, wrapWriteTransportError } from './transport.ts';
 export * from './client.ts';
+export type {
+  AttachmentUploadSource,
+  UploadAttachmentOptions,
+  UploadGlobalAttachmentOptions,
+} from './attachments.ts';
 export type {
   PierDevice,
   PierHealth,
