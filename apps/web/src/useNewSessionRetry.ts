@@ -8,7 +8,7 @@ import {
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { buildFailedSendRecord, DELIVERY_UNKNOWN_CODE } from './composer-failed-send.ts';
-import type { DraftImage } from './draft-images.ts';
+import { discardImages, type DraftImage } from './draft-images.ts';
 import type { PersistedDraftAttachment } from './draft-attachments.ts';
 import { getDraftStorageNamespace, navigate, type FailedSendRecord } from './environment.ts';
 import {
@@ -119,6 +119,7 @@ export function handleNewSessionSubmitFailure(input: {
   deviceId: string;
   pendingKey: string;
   homeDraftId: string;
+  persistHomeDraft?: boolean;
   creationSnapshot: PendingCreation;
   submitOwnership: CreationDraftOwnership;
   requestRef: MutableRefObject<string>;
@@ -135,6 +136,7 @@ export function handleNewSessionSubmitFailure(input: {
     deviceId,
     pendingKey,
     homeDraftId,
+    persistHomeDraft = true,
     creationSnapshot,
     submitOwnership,
     requestRef,
@@ -158,7 +160,10 @@ export function handleNewSessionSubmitFailure(input: {
     failedAt: failed.at,
   };
   pendingRef.current = persistedFailure;
-  if (!persistHomeCreationFailure(pendingKey, homeDraftId, persistedFailure, submitOwnership)) {
+  if (
+    persistHomeDraft &&
+    !persistHomeCreationFailure(pendingKey, homeDraftId, persistedFailure, submitOwnership)
+  ) {
     skipInitialDraftSyncRef.current = true;
   }
   setFailedSend(failed);
@@ -169,6 +174,7 @@ export async function executeNewSessionSubmit(input: {
   locale: 'zh' | 'en';
   pendingKey: string;
   homeDraftId: string;
+  persistHomeDraft?: boolean;
   submitCwd: string;
   text: string;
   photos: readonly DraftImage[];
@@ -193,6 +199,7 @@ export async function executeNewSessionSubmit(input: {
     locale,
     pendingKey,
     homeDraftId,
+    persistHomeDraft = true,
     submitCwd,
     text,
     photos,
@@ -249,7 +256,9 @@ export async function executeNewSessionSubmit(input: {
   };
   try {
     completion.pendingRef.current = creationSnapshot;
-    stageHomeCreationSubmission(pendingKey, homeDraftId, creationSnapshot);
+    if (persistHomeDraft) {
+      stageHomeCreationSubmission(pendingKey, homeDraftId, creationSnapshot);
+    }
     const cachedCatalog = readModelCatalog({
       client,
       deviceId: deviceId || undefined,
@@ -286,12 +295,9 @@ export async function executeNewSessionSubmit(input: {
     });
     if (getDraftStorageNamespace() !== submitNamespace) return;
     recordPreset?.(submitRequestId);
-    const { clearedHome } = await finalizeHomeCreationSuccess(
-      pendingKey,
-      homeDraftId,
-      submitOwnership,
-      photos,
-    );
+    const { clearedHome } = persistHomeDraft
+      ? await finalizeHomeCreationSuccess(pendingKey, homeDraftId, submitOwnership, photos)
+      : (photos.length && (await discardImages(photos)), { clearedHome: false });
     if (getDraftStorageNamespace() !== submitNamespace) return;
     applyCreationCompletion(completion, {
       sessionId: receipt.sessionId,
@@ -313,6 +319,7 @@ export async function executeNewSessionSubmit(input: {
       deviceId,
       pendingKey,
       homeDraftId,
+      persistHomeDraft,
       creationSnapshot,
       submitOwnership,
       requestRef: completion.requestRef,

@@ -127,7 +127,7 @@ test(
     async function sendPhotos() {
       await page.getByTestId('reply-input').fill(text);
       await page
-        .getByLabel('选择回复图片')
+        .getByLabel('选择图片或文件')
         .setInputFiles(
           ['one.png', 'two.png'].map((name) => ({ name, mimeType: 'image/png', buffer: png })),
         );

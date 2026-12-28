@@ -162,6 +162,8 @@ async function serveFixture(options?: { failFirstCreate?: boolean; delayMessages
     if (req.method === 'GET' && path === '/api/devices') {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(
         JSON.stringify({
+          id: 'local-hub',
+          name: 'Local Device',
           devices: [
             {
               id: 'device-R',
@@ -174,6 +176,29 @@ async function serveFixture(options?: { failFirstCreate?: boolean; delayMessages
         }),
       );
       return;
+    }
+
+    if (req.method === 'POST' && path === '/api/agent-tools') {
+      const raw = (await readBody(req)).toString('utf8');
+      const parsed = JSON.parse(raw) as { tool?: string };
+      if (parsed.tool === 'workspace_devices') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+          JSON.stringify({
+            changed: true,
+            revision: 'rev-1',
+            devices: [
+              {
+                id: 'device-R',
+                name: 'Remote Device R',
+                online: true,
+                creationAgents: ['sample'],
+                creationAgentLabels: { sample: 'Sample' },
+              },
+            ],
+          }),
+        );
+        return;
+      }
     }
 
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({}));
@@ -467,6 +492,154 @@ test('P1-2B & E3: Composer cancel restores rawText + attachment cleanly and Engl
     assert.ok(sentDraftRaw);
     assert.ok(sentDraftRaw.includes('Uploaded attachments:'));
     assert.equal(sentDraftRaw.includes('已上传附件：'), false);
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});
+
+test('R2-P1A: explicit initialText (switch runtime) never inherits home draft or pending attachments, even after switching devices', async () => {
+  const env = await serveFixture();
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+
+    // 1. Seed home draft with report.zip and leave it unsent, plus a stale pending creation with attachments.
+    await page.goto(`${env.url}/?view=new-session`, { waitUntil: 'networkidle' });
+    await page
+      .locator('input[type="file"]')
+      .setInputFiles([
+        { name: 'report.zip', mimeType: 'application/zip', buffer: Buffer.from('home-report') },
+      ]);
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'ai-pier.draft.new-session',
+        JSON.stringify({
+          agent: 'sample',
+          cwd: '/tmp/pier-attach-ui',
+          text: 'stale home text',
+          images: [],
+          attachments: [
+            {
+              key: 'att-pending-home',
+              id: 'att-pending',
+              name: 'pending-home.zip',
+              path: '/mock/state/attachments/scope123/pending-home.zip',
+              size: 42,
+              mediaType: 'application/zip',
+              sha256: 'b'.repeat(64),
+            },
+          ],
+          requestId: '11111111-1111-4111-8111-111111111111',
+        }),
+      );
+    });
+
+    // 2. Open switch-runtime NewSession with explicit initialText.
+    await page.goto(
+      `${env.url}/?view=new-session&initialText=${encodeURIComponent('switch runtime only')}&seedNonce=2`,
+      { waitUntil: 'networkidle' },
+    );
+    assert.equal(
+      await page.locator('[data-testid="home-prompt"]').inputValue(),
+      'switch runtime only',
+    );
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+
+    // Switch device to remote and back to local inside the seeded entry: must still not inherit report.zip.
+    await page.locator('[data-testid="home-env-summary"]').click();
+    await page.locator('[data-testid="new-session-device-select"]').click();
+    await page.locator('[role="option"]').nth(1).click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+    await page.locator('[data-testid="new-session-device-select"]').click();
+    await page.locator('[role="option"]').first().click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+
+    // Submit the switch-runtime session: request body must be clean initialText only.
+    await page.locator('[data-testid="home-send"]').click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="home-prompt"]') as HTMLTextAreaElement)?.value ===
+        '',
+    );
+    assert.equal(env.createdSessions.length, 1);
+    assert.equal(env.createdSessions[0]!.text, 'switch runtime only');
+    assert.equal(env.createdSessions[0]!.text.includes('Uploaded attachments:'), false);
+    assert.equal(env.createdSessions[0]!.text.includes('report.zip'), false);
+    assert.equal(env.createdSessions[0]!.text.includes('pending-home.zip'), false);
+
+    // 3. Return to normal Home NewSession: original home draft attachment remains intact.
+    await page.evaluate(() => localStorage.removeItem('ai-pier.draft.new-session'));
+    await page.goto(`${env.url}/?view=new-session`, { waitUntil: 'networkidle' });
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+    const chipText = await page.locator('[data-testid="attachment-chip"]').textContent();
+    assert.ok(chipText?.includes('report.zip'));
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});
+
+test('R2-P1B: seeded switch-runtime entry handles new attachment failure + removal without polluting home draft', async () => {
+  const env = await serveFixture({ failFirstCreate: true });
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+
+    // Seed home draft with home-keep.zip.
+    await page.goto(`${env.url}/?view=new-session`, { waitUntil: 'networkidle' });
+    await page
+      .locator('input[type="file"]')
+      .setInputFiles([
+        { name: 'home-keep.zip', mimeType: 'application/zip', buffer: Buffer.from('keep-me') },
+      ]);
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+
+    // Enter seeded switch-runtime page, attach switch-temp.zip, fail first submit, remove chip, then retry.
+    await page.goto(
+      `${env.url}/?view=new-session&initialText=${encodeURIComponent('switch with file')}&seedNonce=3`,
+      { waitUntil: 'networkidle' },
+    );
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+    await page.locator('input[type="file"]').setInputFiles([
+      {
+        name: 'switch-temp.zip',
+        mimeType: 'application/zip',
+        buffer: Buffer.from('temp-switch'),
+      },
+    ]);
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+
+    await page.locator('[data-testid="home-send"]').click();
+    await page.locator('.home-failed-send').waitFor();
+    assert.equal(
+      await page.locator('[data-testid="home-prompt"]').inputValue(),
+      'switch with file',
+    );
+
+    await page.locator('[data-testid="attachment-remove"]').click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+
+    await page.locator('[data-testid="home-send"]').click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="home-prompt"]') as HTMLTextAreaElement)?.value ===
+        '',
+    );
+    assert.equal(env.createdSessions.length, 1);
+    assert.equal(env.createdSessions[0]!.text, 'switch with file');
+    assert.equal(env.createdSessions[0]!.text.includes('switch-temp.zip'), false);
+    assert.equal(env.createdSessions[0]!.text.includes('home-keep.zip'), false);
+
+    // Home draft remains untouched and still has home-keep.zip.
+    await page.goto(`${env.url}/?view=new-session`, { waitUntil: 'networkidle' });
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+    const homeChipText = await page.locator('[data-testid="attachment-chip"]').textContent();
+    assert.ok(homeChipText?.includes('home-keep.zip'));
+    assert.equal(homeChipText?.includes('switch-temp.zip'), false);
   } finally {
     await browser.close();
     env.server.close();

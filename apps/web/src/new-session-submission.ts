@@ -8,8 +8,6 @@ import {
   validateImages,
   type DraftImage,
 } from './draft-images.ts';
-import { partitionSelectedFiles } from './draft-attachments.ts';
-import { problem } from './environment.ts';
 import { getDraftStorageNamespace, saveDraft } from './draft-persistence.ts';
 import { readModelCatalog } from './model-catalog-cache.ts';
 import {
@@ -111,39 +109,6 @@ export async function attachHomeDraftImages(
     return null;
   }
   return [...existing, ...added];
-}
-
-export async function attachHomeDraftFiles(input: {
-  existingPhotos: readonly DraftImage[];
-  files: readonly File[];
-  allowImages: boolean;
-  isEn: boolean;
-  addAttachments: (files: readonly File[]) => void;
-}): Promise<{ nextPhotos?: DraftImage[]; didAdd: boolean; error: string }> {
-  const { images, attachments } = partitionSelectedFiles(input.files, input.allowImages);
-  const errors: string[] = [];
-  let nextPhotos: DraftImage[] | undefined;
-  let didAdd = false;
-  if (images.length) {
-    try {
-      const next = await attachHomeDraftImages(input.existingPhotos, images);
-      if (next) {
-        nextPhotos = next;
-        didAdd = true;
-      }
-    } catch (cause) {
-      errors.push(problem(cause, input.isEn ? 'en' : 'zh'));
-    }
-  }
-  if (attachments.length) {
-    try {
-      input.addAttachments(attachments);
-      didAdd = true;
-    } catch (cause) {
-      errors.push(problem(cause, input.isEn ? 'en' : 'zh'));
-    }
-  }
-  return { nextPhotos, didAdd, error: errors.join(' ') };
 }
 
 export async function dispatchNewSessionCreation(input: {

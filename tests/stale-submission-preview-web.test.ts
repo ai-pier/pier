@@ -895,7 +895,7 @@ test(
 
     // Send a message with an image so SubmissionPreview stays visible as a full bubble after 15s grace
     await input.fill('运行中附带图片的消息');
-    await page.getByLabel('选择回复图片').setInputFiles({
+    await page.getByLabel('选择图片或文件').setInputFiles({
       name: 'shot.png',
       mimeType: 'image/png',
       buffer: ONE_PIXEL_PNG,

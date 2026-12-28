@@ -21,20 +21,18 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import { focusInputIfDesktop } from '@ai-pier/react';
-import {
-  getDraftStorageNamespace,
-  loadDraft,
-  problem,
-  saveDraft,
-  type FailedSendRecord,
-} from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, type FailedSendRecord } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { discardImages, type DraftImage } from './draft-images.ts';
-import { useDraftAttachments } from './useDraftAttachments.ts';
-import { attachHomeDraftFiles, updatePluginDataRecord } from './new-session-submission.ts';
+import {
+  attachHomeDraftFiles,
+  persistHomeComposerDraft,
+  useNewSessionAttachments,
+} from './new-session-attachments.ts';
+import { updatePluginDataRecord } from './new-session-submission.ts';
 import { executeNewSessionSubmit, runNewSessionFailedRetry } from './useNewSessionRetry.ts';
 import {
   draftKey,
@@ -72,16 +70,16 @@ export function useNewSession({
   const cache = useQueryClient();
   const key = demo ? draftKey + '.demo' : draftKey;
   const homeDraftId = demo ? 'home-composer.demo' : 'home-composer';
+  const isSeededEntry = initialText !== undefined;
   const mountedNamespace = useRef(getDraftStorageNamespace());
   const initialState = useRef(
-    resolveInitialHomeCreationState(
-      pendingCreation(key),
-      initialText === undefined ? loadDraft(homeDraftId) : undefined,
-    ),
+    isSeededEntry
+      ? { pending: undefined, homeDraft: undefined }
+      : resolveInitialHomeCreationState(pendingCreation(key), loadDraft(homeDraftId)),
   );
   const pending = useRef(initialState.current.pending);
   const savedHomeDraft = useRef(initialState.current.homeDraft);
-  const skipInitialDraftSync = useRef(initialText !== undefined);
+  const skipInitialDraftSync = useRef(isSeededEntry);
   const [deviceId, setDeviceId] = useState(initialDeviceId ?? pending.current?.deviceId ?? '');
   const [selectedAgent, setAgent] = useState<Agent>(initialAgent ?? pending.current?.agent ?? '');
   const fallbackSessionCwd = useMemo(
@@ -217,23 +215,14 @@ export function useNewSession({
     },
   });
   const [error, setError] = useState('');
-  const uploadNewSessionFile = useCallback(
-    (file: File, signal: AbortSignal) =>
-      client.uploadAttachment(file, { ...(deviceId && { deviceId }), signal }),
-    [client, deviceId],
-  );
-  const initialDeviceAttachments = useMemo(() => {
-    const pendingDeviceId = pending.current?.deviceId ?? '';
-    if (pending.current?.attachments?.length && pendingDeviceId === deviceId) {
-      return pending.current.attachments;
-    }
-    return deviceId ? undefined : loadDraft(homeDraftId).attachments;
-  }, [deviceId, homeDraftId]);
-  const fileAttachments = useDraftAttachments({
-    scopeKey: `new-session:${deviceId || 'local'}`,
-    initialPersisted: initialDeviceAttachments,
+  const fileAttachments = useNewSessionAttachments({
+    client,
+    isSeededEntry,
+    seedNonce,
+    deviceId,
+    homeDraftId,
+    pending: pending.current,
     isEn,
-    upload: uploadNewSessionFile,
     onError: setError,
   });
   const [failedSend, setFailedSend] = useState<FailedSendRecord | undefined>(() =>
@@ -298,7 +287,7 @@ export function useNewSession({
     request.current = crypto.randomUUID();
     draftVersion.current = crypto.randomUUID();
     pending.current = undefined;
-    if (ownedPending) {
+    if (ownedPending && !isSeededEntry) {
       clearPendingCreationIfOwned(key, {
         requestId: ownedPending.requestId,
         draftVersion: ownedPending.draftVersion,
@@ -307,7 +296,7 @@ export function useNewSession({
     }
     setFailedSend(undefined);
     setUnknownCreationVerified(false);
-  }, [key]);
+  }, [key, isSeededEntry]);
 
   const dismissFailedSend = useCallback(() => {
     setFailedSend(undefined);
@@ -315,13 +304,15 @@ export function useNewSession({
     if (pending.current) {
       const owned = pending.current;
       pending.current = { ...owned, failedSend: undefined };
-      savePendingCreationIfOwned(key, pending.current, {
-        requestId: owned.requestId,
-        draftVersion: owned.draftVersion,
-        storageNamespace: mountedNamespace.current,
-      });
+      if (!isSeededEntry) {
+        savePendingCreationIfOwned(key, pending.current, {
+          requestId: owned.requestId,
+          draftVersion: owned.draftVersion,
+          storageNamespace: mountedNamespace.current,
+        });
+      }
     }
-  }, [key]);
+  }, [key, isSeededEntry]);
 
   useEffect(() => {
     if (skipInitialDraftSync.current) {
@@ -329,23 +320,20 @@ export function useNewSession({
       return;
     }
     if (getDraftStorageNamespace() !== mountedNamespace.current) return;
-    try {
-      const localAttachments =
-        !deviceId && fileAttachments.scopeKey === 'new-session:local'
-          ? fileAttachments.persistedAttachments
-          : undefined;
-      saveDraft(homeDraftId, {
-        text,
-        draftVersion: draftVersion.current,
-        ...(photos.length ? { images: photos } : {}),
-        ...(localAttachments?.length ? { attachments: localAttachments } : {}),
-        ...(mentions.length ? { mentions } : {}),
-        ...(failedSend ? { failedSend } : {}),
-      });
-    } catch (storageError) {
-      console.warn('[ai-pier] Failed to persist home composer draft:', storageError);
-    }
+    persistHomeComposerDraft({
+      isSeededEntry,
+      homeDraftId,
+      deviceId,
+      text,
+      draftVersion: draftVersion.current,
+      photos,
+      attachmentScopeKey: fileAttachments.scopeKey,
+      persistedAttachments: fileAttachments.persistedAttachments,
+      mentions,
+      failedSend,
+    });
   }, [
+    isSeededEntry,
     homeDraftId,
     deviceId,
     text,
@@ -485,6 +473,7 @@ export function useNewSession({
       locale,
       pendingKey: key,
       homeDraftId,
+      persistHomeDraft: !isSeededEntry,
       submitCwd,
       text,
       photos,

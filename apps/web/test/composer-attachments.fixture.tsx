@@ -52,6 +52,8 @@ const view = params.get('view') ?? 'composer';
 const theme = params.get('theme') ?? 'light';
 const lang = params.get('lang');
 const initialDeviceId = params.get('deviceId') ?? undefined;
+const initialText = params.has('initialText') ? (params.get('initialText') ?? '') : undefined;
+const seedNonce = Number(params.get('seedNonce') ?? '0') || 0;
 if (lang === 'en' || lang === 'zh') {
   try {
     localStorage.setItem('ai-pier.locale', lang);
@@ -102,10 +104,12 @@ function App() {
           {view === 'new-session' ? (
             <NewSession
               client={client}
+              seedNonce={seedNonce}
               editorMarkdown={false}
               initialCwd="/tmp/pier-attach-ui"
               initialAgent="sample"
               initialDeviceId={initialDeviceId}
+              initialText={initialText}
               sessions={[detail.session]}
             />
           ) : (

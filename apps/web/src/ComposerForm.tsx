@@ -239,7 +239,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
             ref={fileInput}
             type="file"
             multiple
-            aria-label={isEn ? 'Attach images or files' : '添加图片或文件'}
+            aria-label={isEn ? 'Choose images or files' : '选择图片或文件'}
             onChange={(e) => {
               void attach(Array.from(e.currentTarget.files ?? []));
               e.currentTarget.value = '';
