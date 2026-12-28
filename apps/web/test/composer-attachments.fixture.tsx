@@ -1,6 +1,7 @@
 import '../src/design-system.css';
 import '../src/app.css';
 import '../src/workspace.css';
+import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { PierClient } from '@ai-pier/sdk';
@@ -10,6 +11,7 @@ import { ConfirmDialogProvider } from '../src/ConfirmDialog.tsx';
 import { Composer } from '../src/Composer.tsx';
 import { NewSession } from '../src/NewSession.tsx';
 import { useSubmissionPreviews } from '../src/useSessionSend.ts';
+import { newSessionKey } from '../src/workspace/workspace-view-helpers.ts';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -96,12 +98,66 @@ function ComposerHost() {
   );
 }
 
+function NewSessionSwitchHost({ reuseInstance }: { reuseInstance: boolean }) {
+  const [seededText, setSeededText] = useState<string | undefined>(undefined);
+  const [nonce, setNonce] = useState(0);
+  const mountKey = reuseInstance ? 'reused-instance' : newSessionKey(0, nonce, seededText);
+  return (
+    <>
+      <div>
+        <button
+          type="button"
+          data-testid="switch-to-seeded"
+          onClick={() => {
+            setSeededText('switch runtime only');
+            setNonce((n) => n + 1);
+          }}
+        >
+          Seeded
+        </button>
+        <button
+          type="button"
+          data-testid="switch-to-empty-seeded"
+          onClick={() => {
+            setSeededText('');
+            setNonce((n) => n + 1);
+          }}
+        >
+          Empty Seeded
+        </button>
+        <button
+          type="button"
+          data-testid="switch-to-home"
+          onClick={() => {
+            setSeededText(undefined);
+            setNonce((n) => n + 1);
+          }}
+        >
+          Home
+        </button>
+      </div>
+      <NewSession
+        key={mountKey}
+        client={client}
+        seedNonce={nonce}
+        editorMarkdown={false}
+        initialCwd="/tmp/pier-attach-ui"
+        initialAgent="sample"
+        initialText={seededText}
+        sessions={[detail.session]}
+      />
+    </>
+  );
+}
+
 function App() {
   return (
     <LocaleProvider syncTitle={false}>
       <ConfirmDialogProvider>
         <QueryClientProvider client={queryClient}>
-          {view === 'new-session' ? (
+          {view === 'new-session-switch' ? (
+            <NewSessionSwitchHost reuseInstance={params.get('reuse') === '1'} />
+          ) : view === 'new-session' ? (
             <NewSession
               client={client}
               seedNonce={seedNonce}

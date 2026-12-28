@@ -29,7 +29,7 @@ import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.
 import { discardImages, type DraftImage } from './draft-images.ts';
 import {
   attachHomeDraftFiles,
-  persistHomeComposerDraft,
+  useHomeDraftSync,
   useNewSessionAttachments,
 } from './new-session-attachments.ts';
 import { updatePluginDataRecord } from './new-session-submission.ts';
@@ -314,35 +314,30 @@ export function useNewSession({
     }
   }, [key, isSeededEntry]);
 
-  useEffect(() => {
-    if (skipInitialDraftSync.current) {
-      skipInitialDraftSync.current = false;
-      return;
-    }
-    if (getDraftStorageNamespace() !== mountedNamespace.current) return;
-    persistHomeComposerDraft({
-      isSeededEntry,
-      homeDraftId,
-      deviceId,
-      text,
-      draftVersion: draftVersion.current,
-      photos,
-      attachmentScopeKey: fileAttachments.scopeKey,
-      persistedAttachments: fileAttachments.persistedAttachments,
-      mentions,
-      failedSend,
-    });
-  }, [
+  const { consumeSuppressSeedChanged } = useHomeDraftSync({
     isSeededEntry,
+    initialText,
+    pendingKey: key,
     homeDraftId,
     deviceId,
     text,
     photos,
-    fileAttachments.scopeKey,
-    fileAttachments.persistedAttachments,
+    attachmentScopeKey: fileAttachments.scopeKey,
+    persistedAttachments: fileAttachments.persistedAttachments,
     mentions,
     failedSend,
-  ]);
+    mountedNamespaceRef: mountedNamespace,
+    pendingRef: pending,
+    savedHomeDraftRef: savedHomeDraft,
+    requestRef: request,
+    draftVersionRef: draftVersion,
+    skipInitialDraftSyncRef: skipInitialDraftSync,
+    setText,
+    setPhotos,
+    setMentions,
+    setFailedSend,
+    setUnknownCreationVerified,
+  });
 
   const setScopedPluginData = useCallback(
     (id: string, value: unknown) => {
@@ -372,7 +367,9 @@ export function useNewSession({
     initialText,
     preserveForm,
     promptRef,
-    changed,
+    changed: () => {
+      if (!consumeSuppressSeedChanged()) changed();
+    },
     clearAutoBoundCwd,
     setData,
     setPierMcp,

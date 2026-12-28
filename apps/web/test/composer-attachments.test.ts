@@ -645,3 +645,100 @@ test('R2-P1B: seeded switch-runtime entry handles new attachment failure + remov
     env.server.close();
   }
 });
+
+test('R3-P1A: in-page switch from switch-runtime back to Home via newSessionKey restores original home text and attachment', async () => {
+  const env = await serveFixture();
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+    await page.goto(`${env.url}/?view=new-session-switch`, { waitUntil: 'networkidle' });
+
+    // Save home draft text + report.zip without sending.
+    await page.locator('[data-testid="home-prompt"]').fill('original home');
+    await page
+      .locator('input[type="file"]')
+      .setInputFiles([
+        { name: 'report.zip', mimeType: 'application/zip', buffer: Buffer.from('home-report') },
+      ]);
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+
+    // Switch in-page to switch-runtime seeded entry (no reload).
+    await page.locator('[data-testid="switch-to-seeded"]').click();
+    assert.equal(
+      await page.locator('[data-testid="home-prompt"]').inputValue(),
+      'switch runtime only',
+    );
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+
+    // Switch back in-page to ordinary Home (simulating sidebar "New Chat").
+    await page.locator('[data-testid="switch-to-home"]').click();
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+    assert.equal(await page.locator('[data-testid="home-prompt"]').inputValue(), 'original home');
+    const chipText = await page.locator('[data-testid="attachment-chip"]').textContent();
+    assert.ok(chipText?.includes('report.zip'));
+
+    // Verify persisted home draft in localStorage was never overwritten.
+    const storedHome = await page.evaluate(() =>
+      localStorage.getItem('ai-pier.draft.home-composer'),
+    );
+    assert.ok(storedHome);
+    const parsedHome = JSON.parse(storedHome) as {
+      text: string;
+      attachments?: Array<{ name: string }>;
+    };
+    assert.equal(parsedHome.text, 'original home');
+    assert.equal(parsedHome.attachments?.[0]?.name, 'report.zip');
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});
+
+test('R3-P1B: reused NewSession instance toggling initialText (including empty string) back to undefined never wipes home draft', async () => {
+  const env = await serveFixture();
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+    await page.goto(`${env.url}/?view=new-session-switch&reuse=1`, { waitUntil: 'networkidle' });
+
+    // Save pure-text home draft without sending.
+    await page.locator('[data-testid="home-prompt"]').fill('keep my pure home draft');
+    await page.waitForFunction(() => {
+      const raw = localStorage.getItem('ai-pier.draft.home-composer');
+      return raw !== null && raw.includes('keep my pure home draft');
+    });
+
+    const waitPromptValue = (expected: string) =>
+      page.waitForFunction(
+        (exp) =>
+          (document.querySelector('[data-testid="home-prompt"]') as HTMLTextAreaElement)?.value ===
+          exp,
+        expected,
+      );
+
+    // Toggle to seeded text on the SAME component instance, then back to undefined.
+    await page.locator('[data-testid="switch-to-seeded"]').click();
+    await waitPromptValue('switch runtime only');
+    await page.locator('[data-testid="switch-to-home"]').click();
+    await waitPromptValue('keep my pure home draft');
+
+    // Toggle to empty-string initialText='' on the SAME instance, then back to undefined.
+    await page.locator('[data-testid="switch-to-empty-seeded"]').click();
+    await waitPromptValue('');
+    await page.locator('[data-testid="switch-to-home"]').click();
+    await waitPromptValue('keep my pure home draft');
+
+    // Confirm localStorage home draft remained intact throughout.
+    const storedHome = await page.evaluate(() =>
+      localStorage.getItem('ai-pier.draft.home-composer'),
+    );
+    assert.ok(storedHome);
+    const parsedHome = JSON.parse(storedHome) as { text: string };
+    assert.equal(parsedHome.text, 'keep my pure home draft');
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});
