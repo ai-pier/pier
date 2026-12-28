@@ -9,6 +9,7 @@ import { LocaleProvider } from '../src/i18n.tsx';
 import { ConfirmDialogProvider } from '../src/ConfirmDialog.tsx';
 import { Composer } from '../src/Composer.tsx';
 import { NewSession } from '../src/NewSession.tsx';
+import { useSubmissionPreviews } from '../src/useSessionSend.ts';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -49,7 +50,49 @@ const emptyOperationOptions = (_sid: string, _rid: string) => ({
 const params = new URLSearchParams(window.location.search);
 const view = params.get('view') ?? 'composer';
 const theme = params.get('theme') ?? 'light';
+const lang = params.get('lang');
+const initialDeviceId = params.get('deviceId') ?? undefined;
+if (lang === 'en' || lang === 'zh') {
+  try {
+    localStorage.setItem('ai-pier.locale', lang);
+  } catch {
+    /* ignore */
+  }
+}
 document.documentElement.setAttribute('data-theme', theme);
+
+function ComposerHost() {
+  const { pending, photosInThread } = useSubmissionPreviews(detail);
+  return (
+    <>
+      {pending.map((item) => (
+        <div key={item.outgoing.requestId} data-testid="pending-submission">
+          <span data-testid="pending-submission-text">{item.outgoing.text}</span>
+          {item.cancelSend && (
+            <button
+              type="button"
+              data-testid="cancel-pending-send"
+              onClick={() => item.cancelSend?.()}
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+      ))}
+      <Composer
+        id={sessionId}
+        detail={detail}
+        sessions={[detail.session]}
+        client={client}
+        editorMarkdown={false}
+        stale={false}
+        offline={false}
+        operationOptions={emptyOperationOptions}
+        photosInThread={photosInThread}
+      />
+    </>
+  );
+}
 
 function App() {
   return (
@@ -62,20 +105,11 @@ function App() {
               editorMarkdown={false}
               initialCwd="/tmp/pier-attach-ui"
               initialAgent="sample"
+              initialDeviceId={initialDeviceId}
               sessions={[detail.session]}
             />
           ) : (
-            <Composer
-              id={sessionId}
-              detail={detail}
-              sessions={[detail.session]}
-              client={client}
-              editorMarkdown={false}
-              stale={false}
-              offline={false}
-              operationOptions={emptyOperationOptions}
-              photosInThread={new Set()}
-            />
+            <ComposerHost />
           )}
         </QueryClientProvider>
       </ConfirmDialogProvider>

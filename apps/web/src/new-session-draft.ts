@@ -14,6 +14,7 @@ import { sanitizeModelSettingsForCatalog } from './execution-labels.ts';
 import type { PierClient } from '@ai-pier/sdk';
 import type { RecentDirectory } from './DirectoryPicker.tsx';
 import type { DraftImage } from './draft-images.ts';
+import { parseDraftAttachments, type PersistedDraftAttachment } from './draft-attachments.ts';
 import {
   DRAFT_PREFIX,
   defaultDraftStore,
@@ -243,6 +244,7 @@ export interface PendingCreation {
   cwd: string;
   text: string;
   images: DraftImage[];
+  attachments?: PersistedDraftAttachment[];
   requestId: string;
   draftVersion?: string;
   permissionMode?: string;
@@ -286,6 +288,7 @@ export function resolveInitialHomeCreationState(
     homeDraft &&
     (homeDraft.text ||
       homeDraft.images?.length ||
+      homeDraft.attachments?.length ||
       homeDraft.mentions?.length ||
       homeDraft.failedSend),
   );
@@ -331,6 +334,7 @@ export function pendingCreation(key: string): PendingCreation | undefined {
       return {
         ...draft,
         images: parseDraftImages(draft.images) ?? [],
+        attachments: parseDraftAttachments(draft.attachments),
         draftVersion:
           typeof draft.draftVersion === 'string' && draft.draftVersion.trim()
             ? draft.draftVersion

@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile, mkdir } from 'node:fs/promises';
+import {
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+  mkdir,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { Readable } from 'node:stream';
@@ -14,9 +24,11 @@ import { SendJournal } from '../src/journal.ts';
 import { FederatedService } from '../src/federated-service.ts';
 import {
   AttachmentUploadReceiver,
+  MAX_ATTACHMENT_FILENAME_UTF8_BYTES,
   cleanupExpiredAttachments,
   sanitizeAttachmentFilename,
   writeAttachmentStream,
+  type AttachmentFileOpener,
 } from '../src/session-attachments.ts';
 import {
   ATTACHMENT_RPC_CHUNK_BYTES,
@@ -319,5 +331,175 @@ test('remote device chunked upload writes multi-chunk file on remote node and re
   } finally {
     await receiver.disposeAll();
     await rm(remoteDir, { recursive: true, force: true });
+  }
+});
+
+function createPartialWriteOpener(mode: 'half' | 'zero'): AttachmentFileOpener {
+  return async (path, flags, fileMode) => {
+    const real = await open(path, flags, fileMode);
+    return {
+      async write(buffer, offset = 0, length = buffer.byteLength - offset) {
+        if (mode === 'zero') {
+          return { bytesWritten: 0 };
+        }
+        const sliceLen = Math.max(1, Math.floor(length / 2));
+        return real.write(buffer, offset, sliceLen);
+      },
+      close: () => real.close(),
+    };
+  };
+}
+
+test('P1-3: local and remote uploads loop through partial writes and fail+cleanup on zero-progress writes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-att-partial-'));
+  try {
+    const payload = randomBytes(4096);
+    const expectedHash = createHash('sha256').update(payload).digest('hex');
+
+    const localUploaded = await writeAttachmentStream({
+      stateDir: dir,
+      scopeId: 'session:partial-local',
+      filename: 'partial.bin',
+      stream: Readable.from([payload]),
+      openFile: createPartialWriteOpener('half'),
+    });
+    assert.equal(localUploaded.size, payload.byteLength);
+    assert.equal(localUploaded.sha256, expectedHash);
+    assert.deepEqual(await readFile(localUploaded.path), payload);
+
+    await assert.rejects(
+      () =>
+        writeAttachmentStream({
+          stateDir: dir,
+          scopeId: 'session:partial-local',
+          filename: 'zero.bin',
+          stream: Readable.from([payload]),
+          openFile: createPartialWriteOpener('zero'),
+        }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'attachment_write_failed' && err.status === 500,
+    );
+    const localFiles = await readdir(dirname(localUploaded.path));
+    assert.equal(
+      localFiles.some((f) => f.startsWith('.tmp-')),
+      false,
+    );
+
+    const halfReceiver = new AttachmentUploadReceiver(dir, undefined, {
+      openFile: createPartialWriteOpener('half'),
+    });
+    const uploadId = randomUUID();
+    await halfReceiver.begin({
+      uploadId,
+      scopeId: 'session:partial-remote',
+      filename: 'remote-partial.bin',
+    });
+    await halfReceiver.chunk({ uploadId, seq: 0, dataBase64: payload.toString('base64') });
+    const remoteUploaded = await halfReceiver.finish(uploadId);
+    assert.equal(remoteUploaded.size, payload.byteLength);
+    assert.equal(remoteUploaded.sha256, expectedHash);
+    assert.deepEqual(await readFile(remoteUploaded.path), payload);
+
+    const zeroReceiver = new AttachmentUploadReceiver(dir, undefined, {
+      openFile: createPartialWriteOpener('zero'),
+    });
+    const zeroId = randomUUID();
+    await zeroReceiver.begin({
+      uploadId: zeroId,
+      scopeId: 'session:partial-remote',
+      filename: 'remote-zero.bin',
+    });
+    await assert.rejects(
+      () =>
+        zeroReceiver.chunk({ uploadId: zeroId, seq: 0, dataBase64: payload.toString('base64') }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'attachment_write_failed' && err.status === 500,
+    );
+    assert.equal(zeroReceiver.activeCount, 0);
+    const remoteFiles = await readdir(dirname(remoteUploaded.path));
+    assert.equal(
+      remoteFiles.some((f) => f.startsWith('.tmp-')),
+      false,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('E1: sanitizeAttachmentFilename caps multi-byte CJK filenames by UTF-8 byte length and writes safely', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-att-utf8-'));
+  try {
+    const rawName = '测'.repeat(80) + '.zip';
+    const sanitized = sanitizeAttachmentFilename(rawName);
+    assert.ok(sanitized.endsWith('.zip'));
+    assert.ok(Buffer.byteLength(sanitized, 'utf8') <= MAX_ATTACHMENT_FILENAME_UTF8_BYTES);
+
+    const uploaded = await writeAttachmentStream({
+      stateDir: dir,
+      scopeId: 'session:utf8',
+      filename: rawName,
+      stream: Readable.from([Buffer.from('zip-bytes')]),
+    });
+    assert.ok(uploaded.name.endsWith('.zip'));
+    assert.ok(Buffer.byteLength(uploaded.name, 'utf8') <= MAX_ATTACHMENT_FILENAME_UTF8_BYTES);
+    assert.deepEqual(await readFile(uploaded.path), Buffer.from('zip-bytes'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2: disposeAll during concurrent begin() closes handle and removes temporary file immediately', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-att-begin-dispose-'));
+  try {
+    let releaseOpen!: () => void;
+    let enteredOpen!: () => void;
+    const openEntered = new Promise<void>((resolve) => {
+      enteredOpen = resolve;
+    });
+    const openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    let createdTmpPath = '';
+    let closedCount = 0;
+
+    const receiver = new AttachmentUploadReceiver(dir, undefined, {
+      openFile: async (path, flags, mode) => {
+        createdTmpPath = path;
+        enteredOpen();
+        await openGate;
+        const real = await open(path, flags, mode);
+        return {
+          write: (buf, off, len) => real.write(buf, off, len),
+          close: async () => {
+            closedCount += 1;
+            await real.close();
+          },
+        };
+      },
+    });
+
+    const uploadId = randomUUID();
+    const beginPromise = receiver.begin({
+      uploadId,
+      scopeId: 'session:concurrent-dispose',
+      filename: 'inflight.zip',
+    });
+    await openEntered;
+    assert.equal(receiver.pendingBeginCount, 1);
+
+    await receiver.disposeAll();
+    releaseOpen();
+
+    await assert.rejects(
+      () => beginPromise,
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'upload_aborted' && err.status === 499,
+    );
+    assert.equal(receiver.activeCount, 0);
+    assert.equal(receiver.pendingBeginCount, 0);
+    assert.equal(closedCount, 1);
+    await assert.rejects(() => stat(createdTmpPath), { code: 'ENOENT' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

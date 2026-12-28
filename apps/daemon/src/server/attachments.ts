@@ -149,6 +149,7 @@ export function registerAttachmentRoutes(
               totalBytes,
               stream,
               signal,
+              log: (msg, fields) => app.log.warn(fields, msg),
             });
           }
           await service.authorize(req.params.id, true);
@@ -159,6 +160,7 @@ export function registerAttachmentRoutes(
             mediaType,
             stream,
             signal,
+            log: (msg, fields) => app.log.warn(fields, msg),
           });
         } finally {
           cleanup();
@@ -215,6 +217,7 @@ export function registerAttachmentRoutes(
               totalBytes,
               stream,
               signal,
+              log: (msg, fields) => app.log.warn(fields, msg),
             });
           }
           return await writeAttachmentStream({
@@ -224,6 +227,7 @@ export function registerAttachmentRoutes(
             mediaType,
             stream,
             signal,
+            log: (msg, fields) => app.log.warn(fields, msg),
           });
         } finally {
           cleanup();

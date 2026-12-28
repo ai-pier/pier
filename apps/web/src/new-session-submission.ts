@@ -57,6 +57,9 @@ export function stageHomeCreationSubmission(
       requestId: snapshot.requestId,
       draftVersion: snapshot.draftVersion,
       ...(snapshot.images.length ? { images: snapshot.images } : {}),
+      ...(!snapshot.deviceId && snapshot.attachments?.length
+        ? { attachments: snapshot.attachments }
+        : {}),
       ...(snapshot.mentions?.length ? { mentions: snapshot.mentions } : {}),
     });
   } catch (storageError) {
@@ -390,6 +393,9 @@ export function persistHomeCreationFailure(
         requestId: persistedFailure.requestId,
         draftVersion: persistedFailure.draftVersion,
         ...(persistedFailure.images.length ? { images: persistedFailure.images } : {}),
+        ...(!persistedFailure.deviceId && persistedFailure.attachments?.length
+          ? { attachments: persistedFailure.attachments }
+          : {}),
         ...(persistedFailure.mentions?.length ? { mentions: persistedFailure.mentions } : {}),
         ...(persistedFailure.failedSend ? { failedSend: persistedFailure.failedSend } : {}),
       },

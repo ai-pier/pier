@@ -85,6 +85,8 @@ export interface Draft {
   attachments?: PersistedDraftAttachment[];
   mentions?: SessionMention[];
   text: string;
+  /** Original user-authored text before formatting attachments (used for sent-draft restore). */
+  rawText?: string;
   requestId?: string;
   forkRequestId?: string;
   requestSettings?: ReplySettings | null;
@@ -209,6 +211,7 @@ export function parseDraftRecord(raw: string): Draft | undefined {
         : undefined;
     return {
       text: parsed.text,
+      rawText: typeof parsed.rawText === 'string' ? parsed.rawText : undefined,
       receiptClientId:
         typeof parsed.receiptClientId === 'string' ? parsed.receiptClientId : undefined,
       queued: parsed.queued === true ? true : undefined,

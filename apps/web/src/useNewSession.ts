@@ -13,7 +13,6 @@ import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  appendAttachmentsToText,
   nativeProviderId,
   sessionMentionLimits,
   type Agent,
@@ -34,7 +33,6 @@ import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { discardImages, type DraftImage } from './draft-images.ts';
-import type { PersistedDraftAttachment } from './draft-attachments.ts';
 import { useDraftAttachments } from './useDraftAttachments.ts';
 import { attachHomeDraftFiles, updatePluginDataRecord } from './new-session-submission.ts';
 import { executeNewSessionSubmit, runNewSessionFailedRetry } from './useNewSessionRetry.ts';
@@ -173,9 +171,6 @@ export function useNewSession({
   const [photos, setPhotos] = useState<DraftImage[]>(
     pending.current?.images ?? savedHomeDraft.current?.images ?? [],
   );
-  const [persistedAttachments, setPersistedAttachments] = useState<
-    PersistedDraftAttachment[] | undefined
-  >(() => (deviceId ? undefined : savedHomeDraft.current?.attachments));
   const [mentions, setMentions] = useState<SessionMention[]>(
     pending.current?.mentions ?? savedHomeDraft.current?.mentions ?? [],
   );
@@ -227,14 +222,18 @@ export function useNewSession({
       client.uploadAttachment(file, { ...(deviceId && { deviceId }), signal }),
     [client, deviceId],
   );
+  const initialDeviceAttachments = useMemo(() => {
+    const pendingDeviceId = pending.current?.deviceId ?? '';
+    if (pending.current?.attachments?.length && pendingDeviceId === deviceId) {
+      return pending.current.attachments;
+    }
+    return deviceId ? undefined : loadDraft(homeDraftId).attachments;
+  }, [deviceId, homeDraftId]);
   const fileAttachments = useDraftAttachments({
     scopeKey: `new-session:${deviceId || 'local'}`,
-    initialPersisted: deviceId ? undefined : savedHomeDraft.current?.attachments,
+    initialPersisted: initialDeviceAttachments,
     isEn,
     upload: uploadNewSessionFile,
-    onPersistedChange: (next) => {
-      setPersistedAttachments(next);
-    },
     onError: setError,
   });
   const [failedSend, setFailedSend] = useState<FailedSendRecord | undefined>(() =>
@@ -331,18 +330,31 @@ export function useNewSession({
     }
     if (getDraftStorageNamespace() !== mountedNamespace.current) return;
     try {
+      const localAttachments =
+        !deviceId && fileAttachments.scopeKey === 'new-session:local'
+          ? fileAttachments.persistedAttachments
+          : undefined;
       saveDraft(homeDraftId, {
         text,
         draftVersion: draftVersion.current,
         ...(photos.length ? { images: photos } : {}),
-        ...(!deviceId && persistedAttachments?.length ? { attachments: persistedAttachments } : {}),
+        ...(localAttachments?.length ? { attachments: localAttachments } : {}),
         ...(mentions.length ? { mentions } : {}),
         ...(failedSend ? { failedSend } : {}),
       });
     } catch (storageError) {
       console.warn('[ai-pier] Failed to persist home composer draft:', storageError);
     }
-  }, [homeDraftId, deviceId, text, photos, persistedAttachments, mentions, failedSend]);
+  }, [
+    homeDraftId,
+    deviceId,
+    text,
+    photos,
+    fileAttachments.scopeKey,
+    fileAttachments.persistedAttachments,
+    mentions,
+    failedSend,
+  ]);
 
   const setScopedPluginData = useCallback(
     (id: string, value: unknown) => {
@@ -468,19 +480,15 @@ export function useNewSession({
       return;
     if (deviceId && ((!text.trim() && !hasReadyAttachments) || !remoteAgents?.includes(agent)))
       return;
-    const submitText = appendAttachmentsToText(
-      text,
-      fileAttachments.readyAttachments,
-      isEn ? 'en' : 'zh',
-    );
     await executeNewSessionSubmit({
       client,
       locale,
       pendingKey: key,
       homeDraftId,
       submitCwd,
-      text: submitText,
+      text,
       photos,
+      attachments: fileAttachments.readyPersistedAttachments,
       mentions,
       pluginData,
       effectivePierMcp: !deviceId && pierMcp && Boolean(capabilities.data?.pierMcp),

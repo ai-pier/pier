@@ -199,7 +199,7 @@ export function useReplyComposer({
           requestId,
         });
       }
-      settleDraft(id, requestId, receipt, at, storageNamespace);
+      settleDraft(id, requestId, receipt, at, storageNamespace, locale);
     },
     ({ requestId, storageNamespace }, error) => {
       recordDraftSendFailure(id, requestId, error, locale, storageNamespace);
@@ -261,7 +261,7 @@ export function useReplyComposer({
     if (getDraftStorageNamespace() !== namespace) return;
     if (draft.requestId && (deliveredByRequest || recorded?.state === 'completed')) {
       if (draft.requestSendNowIfBusy) setInterruptSendArmed(false);
-      settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt, namespace);
+      settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt, namespace, locale);
     } else if (deliveredFailedRequestId) {
       clearDeliveredFailedDraft(id, deliveredFailedRequestId, namespace);
     } else if (draft.requestId && recorded?.state === 'failed') {
@@ -469,14 +469,13 @@ export function useReplyComposer({
       errorCode: code,
       newRequestId: crypto.randomUUID(),
     });
+    const readyPersisted = draftActions.readyPersistedAttachments;
     const outgoing: Outgoing = {
       storageNamespace: getDraftStorageNamespace(),
-      text: appendAttachmentsToText(
-        current.text,
-        draftActions.readyAttachments,
-        isEn ? 'en' : 'zh',
-      ),
+      text: appendAttachmentsToText(current.text, readyPersisted, isEn ? 'en' : 'zh'),
+      rawText: current.text,
       images: current.images,
+      ...(readyPersisted.length ? { attachments: readyPersisted } : {}),
       mentions: current.mentions,
       requestId: decision.requestId,
       ...(decision.settings && { settings: decision.settings }),

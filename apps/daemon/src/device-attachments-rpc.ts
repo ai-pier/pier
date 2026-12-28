@@ -5,7 +5,7 @@ import type { PierService } from '@ai-pier/core/service';
 import type { DeviceHub } from './device-hub.ts';
 import type { DeviceRequestHandler } from './device-node-requests.ts';
 import { localSessionId, uuid } from './device-wire.ts';
-import { AttachmentUploadReceiver } from './session-attachments.ts';
+import { AttachmentUploadReceiver, type AttachmentLogFn } from './session-attachments.ts';
 import type { UplinkPolicyGuard } from './uplink-policy.ts';
 
 /**
@@ -105,6 +105,7 @@ export interface RemoteAttachmentUploadInput {
   stream: AsyncIterable<unknown>;
   maxBytes?: number;
   signal?: AbortSignal;
+  log?: AttachmentLogFn;
 }
 
 export async function uploadAttachmentToRemoteDevice(
@@ -233,7 +234,12 @@ export async function uploadAttachmentToRemoteDevice(
     if (started && hub.online(deviceId)) {
       await hub
         .call(deviceId, 'attachment.abort', { uploadId }, undefined, { timeoutMs: 5_000 })
-        .catch(() => {});
+        .catch((abortErr: unknown) => {
+          input.log?.('pier.attachments.remote_abort_failed', {
+            deviceId,
+            error: abortErr instanceof Error ? abortErr.message : String(abortErr),
+          });
+        });
     }
     throw error;
   }

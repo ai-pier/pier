@@ -10,6 +10,7 @@ export function settleDraft(
   receipt?: Receipt,
   submittedAt?: number,
   expectedNamespace?: string,
+  locale: 'zh' | 'en' = 'zh',
 ) {
   if (expectedNamespace !== undefined && getDraftStorageNamespace() !== expectedNamespace) {
     return;
@@ -26,7 +27,9 @@ export function settleDraft(
         receipt?.queued === true ||
         Boolean(receipt?.queuedId);
   const { text, mentions, images, attachments } = current;
-  const settledText = attachments?.length ? appendAttachmentsToText(text, attachments) : text;
+  const settledText = attachments?.length
+    ? appendAttachmentsToText(text, attachments, locale)
+    : text;
   const effectiveSubmittedAt =
     typeof submittedAt === 'number' && Number.isFinite(submittedAt) && submittedAt > 0
       ? submittedAt
@@ -38,6 +41,7 @@ export function settleDraft(
   write(sentDraftId(id, requestId), {
     requestId,
     text: settledText,
+    ...(attachments?.length ? { rawText: text, attachments } : {}),
     mentions,
     images,
     receiptClientId: receipt?.clientMessageId,

@@ -30,6 +30,98 @@ const DEFAULT_MEDIA_TYPE = 'application/octet-stream';
 const STALE_TMP_MS = 60 * 60 * 1000;
 const UPLOAD_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_CONCURRENT_UPLOADS = 16;
+/**
+ * POSIX NAME_MAX is 255 bytes. Prefix `<12-hex-id>-` uses 13 bytes; cap the
+ * sanitized filename to 200 UTF-8 bytes so `<id>-<sanitizedName>` stays well
+ * below 255 bytes even for multi-byte CJK/emoji filenames.
+ */
+export const MAX_ATTACHMENT_FILENAME_UTF8_BYTES = 200;
+
+export type AttachmentLogFn = (msg: string, fields: Record<string, unknown>) => void;
+
+export interface WritableFileHandle {
+  write(
+    buffer: Uint8Array,
+    offset?: number,
+    length?: number,
+    position?: number | null,
+  ): Promise<{ bytesWritten: number }>;
+  close(): Promise<void>;
+}
+
+export type AttachmentFileOpener = (
+  path: string,
+  flags: string,
+  mode: number,
+) => Promise<WritableFileHandle>;
+
+const defaultOpenFile: AttachmentFileOpener = (path, flags, mode) =>
+  open(path, flags, mode) as Promise<FileHandle>;
+
+function isEnoent(error: unknown): boolean {
+  return Boolean(
+    error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ENOENT',
+  );
+}
+
+async function safeCloseHandle(
+  handle: WritableFileHandle | undefined,
+  log?: AttachmentLogFn,
+): Promise<void> {
+  if (!handle) return;
+  try {
+    await handle.close();
+  } catch (error) {
+    log?.('pier.attachments.handle_close_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+async function safeUnlink(path: string, log?: AttachmentLogFn): Promise<void> {
+  try {
+    await unlink(path);
+  } catch (error) {
+    if (!isEnoent(error)) {
+      log?.('pier.attachments.temp_cleanup_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
+
+/**
+ * Write the full buffer to a FileHandle, handling POSIX partial writes.
+ * Throws immediately if the kernel/fd reports zero progress so truncated
+ * payloads can never be reported as HTTP 200.
+ */
+export async function writeAllBuffer(
+  handle: Pick<WritableFileHandle, 'write'>,
+  chunk: Uint8Array,
+): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.byteLength) {
+    const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
+    if (!Number.isInteger(bytesWritten) || bytesWritten <= 0) {
+      throw new PierError('attachment_write_failed', '附件写入磁盘中断，未能完成完整落盘。', 500);
+    }
+    offset += bytesWritten;
+  }
+}
+
+export function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !input) return '';
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
+  let used = 0;
+  let out = '';
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out;
+}
 
 export function attachmentScopeKey(scopeId: string): string {
   const normalized = scopeId.trim() || 'default';
@@ -79,10 +171,13 @@ export function sanitizeAttachmentFilename(raw?: string): string {
     .trim();
   if (!base) return 'attachment';
   const { stem, ext } = splitPreservedExtension(base);
-  const maxLen = attachmentLimits.maxFilenameLength;
+  const maxChars = attachmentLimits.maxFilenameLength;
   const safeStem = (stem || 'attachment').replace(/^\.+|\.+$/g, '') || 'attachment';
-  const allowedStemLen = Math.max(1, maxLen - ext.length);
-  const clippedStem = safeStem.slice(0, allowedStemLen).replace(/\.+$/g, '') || 'attachment';
+  const charClippedStem = safeStem.slice(0, Math.max(1, maxChars - ext.length));
+  const extBytes = Buffer.byteLength(ext, 'utf8');
+  const maxStemBytes = Math.max(1, MAX_ATTACHMENT_FILENAME_UTF8_BYTES - extBytes);
+  const clippedStem =
+    truncateUtf8Bytes(charClippedStem, maxStemBytes).replace(/\.+$/g, '') || 'attachment';
   const finalName = clippedStem + ext;
   if (finalName === '.' || finalName === '..') return 'attachment';
   return finalName;
@@ -122,12 +217,15 @@ export interface WriteAttachmentStreamOptions {
   stream: AsyncIterable<unknown>;
   maxBytes?: number;
   signal?: AbortSignal;
+  log?: AttachmentLogFn;
+  openFile?: AttachmentFileOpener;
 }
 
 export async function writeAttachmentStream(
   options: WriteAttachmentStreamOptions,
 ): Promise<UploadedAttachment> {
   const maxBytes = options.maxBytes ?? attachmentLimits.maxBytesPerFile;
+  const openFile = options.openFile ?? defaultOpenFile;
   const sanitizedName = sanitizeAttachmentFilename(options.filename);
   const mediaType = normalizeAttachmentMediaType(options.mediaType);
   const scopeDir = await ensureAttachmentDirs(options.stateDir, options.scopeId);
@@ -138,27 +236,27 @@ export async function writeAttachmentStream(
   );
   const finalPath = assertWithinDirectory(scopeDir, join(scopeDir, `${id}-${sanitizedName}`));
 
-  let handle: FileHandle | undefined;
+  let handle: WritableFileHandle | undefined;
   let size = 0;
   const hash = createHash('sha256');
   try {
-    handle = await open(tmpPath, 'wx', 0o600);
+    handle = await openFile(tmpPath, 'wx', 0o600);
     for await (const rawChunk of options.stream) {
       if (options.signal?.aborted) {
         throw new PierError('upload_aborted', '附件上传已取消。', 499);
       }
       const chunk = toUint8Array(rawChunk);
       if (chunk.byteLength === 0) continue;
-      size += chunk.byteLength;
-      if (size > maxBytes) {
+      if (size + chunk.byteLength > maxBytes) {
         throw new PierError(
           'attachment_too_large',
           `附件大小超过 ${Math.round(maxBytes / (1024 * 1024))} MiB 上限。`,
           413,
         );
       }
+      await writeAllBuffer(handle, chunk);
       hash.update(chunk);
-      await handle.write(chunk);
+      size += chunk.byteLength;
     }
     if (size === 0) {
       throw new PierError('invalid_attachment', '附件内容不能为空。', 400);
@@ -176,11 +274,9 @@ export async function writeAttachmentStream(
       sha256: hash.digest('hex'),
     };
   } catch (error) {
-    if (handle) {
-      await handle.close().catch(() => {});
-      handle = undefined;
-    }
-    await unlink(tmpPath).catch(() => {});
+    await safeCloseHandle(handle, options.log);
+    handle = undefined;
+    await safeUnlink(tmpPath, options.log);
     throw error;
   }
 }
@@ -188,7 +284,7 @@ export async function writeAttachmentStream(
 export interface CleanupExpiredAttachmentsOptions {
   retentionMs?: number;
   now?: number;
-  log?: (msg: string, fields: Record<string, unknown>) => void;
+  log?: AttachmentLogFn;
 }
 
 export async function cleanupExpiredAttachments(
@@ -204,7 +300,7 @@ export async function cleanupExpiredAttachments(
   try {
     scopeEntries = await readdir(rootDir);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+    if (isEnoent(error)) {
       return { removedFiles: 0, removedDirs: 0 };
     }
     options.log?.('pier.attachments.cleanup_failed', {
@@ -239,8 +335,16 @@ export async function cleanupExpiredAttachments(
         }
       }
       if (remaining <= 0) {
-        await rmdir(scopeDir).catch(() => {});
-        removedDirs += 1;
+        try {
+          await rmdir(scopeDir);
+          removedDirs += 1;
+        } catch (rmdirErr) {
+          if (!isEnoent(rmdirErr)) {
+            options.log?.('pier.attachments.cleanup_dir_failed', {
+              error: rmdirErr instanceof Error ? rmdirErr.message : String(rmdirErr),
+            });
+          }
+        }
       }
     } catch (dirErr) {
       options.log?.('pier.attachments.cleanup_dir_failed', {
@@ -258,13 +362,17 @@ interface ActiveChunkUpload {
   mediaType: string;
   tmpPath: string;
   finalPath: string;
-  handle: FileHandle;
+  handle: WritableFileHandle;
   hash: ReturnType<typeof createHash>;
   size: number;
   nextSeq: number;
   maxBytes: number;
   timer: NodeJS.Timeout;
   settled: boolean;
+}
+
+interface PendingBeginState {
+  aborted: boolean;
 }
 
 /**
@@ -274,15 +382,28 @@ interface ActiveChunkUpload {
 export class AttachmentUploadReceiver {
   private readonly stateDir: string;
   private readonly maxBytes: number;
+  private readonly log?: AttachmentLogFn;
+  private readonly openFile: AttachmentFileOpener;
   private readonly active = new Map<string, ActiveChunkUpload>();
+  private readonly pendingBegins = new Map<string, PendingBeginState>();
 
-  constructor(stateDir: string, maxBytes: number = attachmentLimits.maxBytesPerFile) {
+  constructor(
+    stateDir: string,
+    maxBytes: number = attachmentLimits.maxBytesPerFile,
+    options?: { log?: AttachmentLogFn; openFile?: AttachmentFileOpener },
+  ) {
     this.stateDir = stateDir;
     this.maxBytes = maxBytes;
+    this.log = options?.log;
+    this.openFile = options?.openFile ?? defaultOpenFile;
   }
 
   get activeCount(): number {
     return this.active.size;
+  }
+
+  get pendingBeginCount(): number {
+    return this.pendingBegins.size;
   }
 
   async begin(input: {
@@ -292,10 +413,10 @@ export class AttachmentUploadReceiver {
     mediaType?: string;
     totalBytes?: number;
   }): Promise<{ uploadId: string; name: string }> {
-    if (this.active.has(input.uploadId)) {
+    if (this.active.has(input.uploadId) || this.pendingBegins.has(input.uploadId)) {
       throw new PierError('upload_conflict', '上传会话标识已存在。', 409);
     }
-    if (this.active.size >= MAX_CONCURRENT_UPLOADS) {
+    if (this.active.size + this.pendingBegins.size >= MAX_CONCURRENT_UPLOADS) {
       throw new PierError('upload_limit_reached', '并发附件上传数量已达上限，请稍后重试。', 429);
     }
     if (input.totalBytes !== undefined && input.totalBytes > this.maxBytes) {
@@ -305,33 +426,53 @@ export class AttachmentUploadReceiver {
         413,
       );
     }
-    const sanitizedName = sanitizeAttachmentFilename(input.filename);
-    const mediaType = normalizeAttachmentMediaType(input.mediaType);
-    const scopeDir = await ensureAttachmentDirs(this.stateDir, input.scopeId);
-    const id = randomBytes(6).toString('hex');
-    const tmpPath = assertWithinDirectory(
-      scopeDir,
-      join(scopeDir, `${TMP_FILE_PREFIX}${randomUUID()}`),
-    );
-    const finalPath = assertWithinDirectory(scopeDir, join(scopeDir, `${id}-${sanitizedName}`));
-    const handle = await open(tmpPath, 'wx', 0o600);
-    const entry: ActiveChunkUpload = {
-      uploadId: input.uploadId,
-      id,
-      sanitizedName,
-      mediaType,
-      tmpPath,
-      finalPath,
-      handle,
-      hash: createHash('sha256'),
-      size: 0,
-      nextSeq: 0,
-      maxBytes: this.maxBytes,
-      timer: this.createIdleTimer(input.uploadId),
-      settled: false,
-    };
-    this.active.set(input.uploadId, entry);
-    return { uploadId: input.uploadId, name: sanitizedName };
+
+    const pendingState: PendingBeginState = { aborted: false };
+    this.pendingBegins.set(input.uploadId, pendingState);
+    let handle: WritableFileHandle | undefined;
+    let tmpPath: string | undefined;
+    try {
+      const sanitizedName = sanitizeAttachmentFilename(input.filename);
+      const mediaType = normalizeAttachmentMediaType(input.mediaType);
+      const scopeDir = await ensureAttachmentDirs(this.stateDir, input.scopeId);
+      if (pendingState.aborted) {
+        throw new PierError('upload_aborted', '附件上传已取消。', 499);
+      }
+      const id = randomBytes(6).toString('hex');
+      tmpPath = assertWithinDirectory(
+        scopeDir,
+        join(scopeDir, `${TMP_FILE_PREFIX}${randomUUID()}`),
+      );
+      const finalPath = assertWithinDirectory(scopeDir, join(scopeDir, `${id}-${sanitizedName}`));
+      handle = await this.openFile(tmpPath, 'wx', 0o600);
+      if (pendingState.aborted) {
+        throw new PierError('upload_aborted', '附件上传已取消。', 499);
+      }
+      const entry: ActiveChunkUpload = {
+        uploadId: input.uploadId,
+        id,
+        sanitizedName,
+        mediaType,
+        tmpPath,
+        finalPath,
+        handle,
+        hash: createHash('sha256'),
+        size: 0,
+        nextSeq: 0,
+        maxBytes: this.maxBytes,
+        timer: this.createIdleTimer(input.uploadId),
+        settled: false,
+      };
+      this.active.set(input.uploadId, entry);
+      handle = undefined;
+      return { uploadId: input.uploadId, name: sanitizedName };
+    } catch (error) {
+      await safeCloseHandle(handle, this.log);
+      if (tmpPath) await safeUnlink(tmpPath, this.log);
+      throw error;
+    } finally {
+      this.pendingBegins.delete(input.uploadId);
+    }
   }
 
   async chunk(input: {
@@ -362,7 +503,7 @@ export class AttachmentUploadReceiver {
     }
     this.resetIdleTimer(entry);
     try {
-      await entry.handle.write(bytes);
+      await writeAllBuffer(entry.handle, bytes);
       entry.hash.update(bytes);
       entry.size += bytes.byteLength;
       entry.nextSeq += 1;
@@ -382,8 +523,8 @@ export class AttachmentUploadReceiver {
     clearTimeout(entry.timer);
     this.active.delete(uploadId);
     if (entry.size === 0) {
-      await entry.handle.close().catch(() => {});
-      await unlink(entry.tmpPath).catch(() => {});
+      await safeCloseHandle(entry.handle, this.log);
+      await safeUnlink(entry.tmpPath, this.log);
       throw new PierError('invalid_attachment', '附件内容不能为空。', 400);
     }
     try {
@@ -399,23 +540,30 @@ export class AttachmentUploadReceiver {
         sha256: entry.hash.digest('hex'),
       };
     } catch (error) {
-      await entry.handle.close().catch(() => {});
-      await unlink(entry.tmpPath).catch(() => {});
+      await safeCloseHandle(entry.handle, this.log);
+      await safeUnlink(entry.tmpPath, this.log);
       throw error;
     }
   }
 
   async abort(uploadId: string): Promise<void> {
+    const pending = this.pendingBegins.get(uploadId);
+    if (pending) {
+      pending.aborted = true;
+    }
     const entry = this.active.get(uploadId);
     if (!entry || entry.settled) return;
     entry.settled = true;
     clearTimeout(entry.timer);
     this.active.delete(uploadId);
-    await entry.handle.close().catch(() => {});
-    await unlink(entry.tmpPath).catch(() => {});
+    await safeCloseHandle(entry.handle, this.log);
+    await safeUnlink(entry.tmpPath, this.log);
   }
 
   async disposeAll(): Promise<void> {
+    for (const pending of this.pendingBegins.values()) {
+      pending.aborted = true;
+    }
     const ids = [...this.active.keys()];
     await Promise.all(ids.map((id) => this.abort(id)));
   }

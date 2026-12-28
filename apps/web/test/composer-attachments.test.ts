@@ -29,7 +29,7 @@ async function readBody(req: import('node:http').IncomingMessage): Promise<Buffe
   return Buffer.concat(chunks);
 }
 
-async function serveFixture() {
+async function serveFixture(options?: { failFirstCreate?: boolean; delayMessagesMs?: number }) {
   const bundle = await build({
     entryPoints: {
       fixture: fileURLToPath(new URL('./composer-attachments.fixture.tsx', import.meta.url)),
@@ -49,10 +49,12 @@ async function serveFixture() {
   const sentMessages: Array<{ text: string; imagesCount: number }> = [];
   const createdSessions: Array<{ text: string; cwd: string; agent: string }> = [];
   const uploadedFiles: Array<{ url: string; filename: string; size: number }> = [];
+  let createAttempts = 0;
 
   const server = createServer(async (req, res) => {
     const url = req.url ?? '/';
-    const path = url.split('?')[0] ?? '/';
+    const parsedUrl = new URL(url, 'http://127.0.0.1');
+    const path = parsedUrl.pathname;
     if (path === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(html);
       return;
@@ -69,12 +71,16 @@ async function serveFixture() {
       const body = await readBody(req);
       const rawName = String(req.headers['x-pier-filename'] ?? 'attachment');
       const filename = decodeURIComponent(rawName);
-      uploadedFiles.push({ url: path, filename, size: body.byteLength });
+      const deviceId = parsedUrl.searchParams.get('deviceId');
+      uploadedFiles.push({ url, filename, size: body.byteLength });
+      const uploadPath = deviceId
+        ? `/${deviceId}/${filename}`
+        : `/mock/state/attachments/scope123/att123456789-${filename}`;
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(
         JSON.stringify({
           id: 'att123456789',
           name: filename,
-          path: `/mock/state/attachments/scope123/att123456789-${filename}`,
+          path: uploadPath,
           size: body.byteLength,
           mediaType: String(req.headers['x-pier-media-type'] ?? 'application/octet-stream'),
           sha256: 'a'.repeat(64),
@@ -86,6 +92,10 @@ async function serveFixture() {
     if (req.method === 'POST' && path.endsWith('/messages')) {
       const raw = (await readBody(req)).toString('utf8');
       const parsed = JSON.parse(raw) as { text: string; images?: unknown[] };
+      if (options?.delayMessagesMs) {
+        await new Promise((r) => setTimeout(r, options.delayMessagesMs));
+      }
+      if (res.writableEnded || res.destroyed) return;
       sentMessages.push({ text: parsed.text, imagesCount: parsed.images?.length ?? 0 });
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(
         JSON.stringify({
@@ -99,6 +109,15 @@ async function serveFixture() {
     if (req.method === 'POST' && path === '/api/sessions') {
       const raw = (await readBody(req)).toString('utf8');
       const parsed = JSON.parse(raw) as { text: string; cwd: string; agent: string };
+      createAttempts += 1;
+      if (options?.failFirstCreate && createAttempts === 1) {
+        res.writeHead(500, { 'Content-Type': 'application/json' }).end(
+          JSON.stringify({
+            error: { code: 'create_failed', message: 'Simulated create failure' },
+          }),
+        );
+        return;
+      }
       createdSessions.push(parsed);
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(
         JSON.stringify({
@@ -141,9 +160,19 @@ async function serveFixture() {
     }
 
     if (req.method === 'GET' && path === '/api/devices') {
-      res
-        .writeHead(200, { 'Content-Type': 'application/json' })
-        .end(JSON.stringify({ devices: [] }));
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+        JSON.stringify({
+          devices: [
+            {
+              id: 'device-R',
+              name: 'Remote Device R',
+              online: true,
+              creationAgents: ['sample'],
+              creationAgentLabels: { sample: 'Sample' },
+            },
+          ],
+        }),
+      );
       return;
     }
 
@@ -284,6 +313,160 @@ test('NewSession supports zip attachment upload, empty-file validation error, re
         '/mock/state/attachments/scope123/att123456789-my-skill.zip',
       ),
     );
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});
+
+test('P1-1: switching NewSession from remote device back to local never leaks remote attachment into local draft', async () => {
+  const env = await serveFixture();
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+    await page.goto(`${env.url}/?view=new-session&deviceId=device-R`, { waitUntil: 'networkidle' });
+
+    const fileInput = page.locator('input[type="file"]');
+    await fileInput.setInputFiles([
+      { name: 'report.zip', mimeType: 'application/zip', buffer: Buffer.from('remote-report') },
+    ]);
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+    assert.ok(env.uploadedFiles[0]!.url.includes('deviceId=device-R'));
+
+    // Expand environment panel and switch back to local device via SelectMenu.
+    await page.locator('[data-testid="home-env-summary"]').click();
+    await page.locator('[data-testid="new-session-device-select"]').click();
+    await page.locator('[role="option"]').first().click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+
+    // Remount NewSession on local device and verify local draft has no remote attachment.
+    await page.goto(`${env.url}/?view=new-session`, { waitUntil: 'networkidle' });
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+
+    const prompt = page.locator('[data-testid="home-prompt"]');
+    await prompt.fill('Local only prompt');
+    await page.locator('[data-testid="home-send"]').click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="home-prompt"]') as HTMLTextAreaElement)?.value ===
+        '',
+    );
+    assert.equal(env.createdSessions.length, 1);
+    assert.equal(env.createdSessions[0]!.text, 'Local only prompt');
+    assert.equal(env.createdSessions[0]!.text.includes('/device-R/report.zip'), false);
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});
+
+test('P1-2A: NewSession failed create preserves rawText + structured attachment; removing attachment prevents stale path', async () => {
+  const env = await serveFixture({ failFirstCreate: true });
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+    await page.goto(`${env.url}/?view=new-session`, { waitUntil: 'networkidle' });
+
+    await page.locator('input[type="file"]').setInputFiles([
+      {
+        name: 'remove-after-fail.zip',
+        mimeType: 'application/zip',
+        buffer: Buffer.from('fail-zip'),
+      },
+    ]);
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+
+    // First submit fails (500).
+    await page.locator('[data-testid="home-send"]').click();
+    await page.locator('.home-failed-send').waitFor();
+
+    // Input remains empty (rawText was not polluted) and chip is still removable.
+    assert.equal(await page.locator('[data-testid="home-prompt"]').inputValue(), '');
+    await page.locator('[data-testid="attachment-remove"]').click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+    const homeSendCount = await page.locator('[data-testid="home-send"]').count();
+    if (homeSendCount > 0) {
+      assert.equal(await page.locator('[data-testid="home-send"]').isDisabled(), true);
+    } else {
+      // Empty composer swaps send button for voice dictation button so submit is unavailable.
+      assert.equal(homeSendCount, 0);
+    }
+
+    // Typing fresh text and submitting must not include the removed attachment path.
+    await page.locator('[data-testid="home-prompt"]').fill('Fresh prompt without attachment');
+    await page.locator('[data-testid="home-send"]').click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="home-prompt"]') as HTMLTextAreaElement)?.value ===
+        '',
+    );
+    assert.equal(env.createdSessions.length, 1);
+    assert.equal(env.createdSessions[0]!.text, 'Fresh prompt without attachment');
+    assert.equal(env.createdSessions[0]!.text.includes('remove-after-fail.zip'), false);
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});
+
+test('P1-2B & E3: Composer cancel restores rawText + attachment cleanly and English settlement uses English header', async () => {
+  const env = await serveFixture({ delayMessagesMs: 400 });
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+    await page.goto(`${env.url}/?view=composer&lang=en`, { waitUntil: 'networkidle' });
+
+    await page
+      .locator('input[type="file"]')
+      .setInputFiles([
+        { name: 'cancel-me.zip', mimeType: 'application/zip', buffer: Buffer.from('cancel-zip') },
+      ]);
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+
+    // Submit pure attachment and cancel while pending.
+    await page.locator('[data-testid="send"]').click();
+    await page.locator('[data-testid="cancel-pending-send"]').waitFor();
+    await page.locator('[data-testid="cancel-pending-send"]').click();
+
+    // Restored draft keeps rawText empty and attachment chip intact.
+    assert.equal(await page.locator('[data-testid="reply-input"]').inputValue(), '');
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 1);
+
+    // Removing the attachment chip leaves empty input and send button disabled or replaced by voice button.
+    await page.locator('[data-testid="attachment-remove"]').click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+    assert.equal(await page.locator('[data-testid="reply-input"]').inputValue(), '');
+    const replySendCount = await page.locator('[data-testid="send"]').count();
+    if (replySendCount > 0) {
+      assert.equal(await page.locator('[data-testid="send"]').isDisabled(), true);
+    } else {
+      assert.equal(replySendCount, 0);
+    }
+
+    // Upload again and let it settle in English locale; verify English header in sent draft.
+    await page
+      .locator('input[type="file"]')
+      .setInputFiles([
+        { name: 'english-check.zip', mimeType: 'application/zip', buffer: Buffer.from('en-zip') },
+      ]);
+    await page.locator('[data-testid="attachment-chip"][data-status="ready"]').waitFor();
+    await page.locator('[data-testid="send"]').click();
+    await page.waitForFunction(
+      () => document.querySelectorAll('[data-testid="attachment-chip"]').length === 0,
+    );
+    const sentDraftRaw = await page.evaluate(() => {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.includes('sent:')) return localStorage.getItem(k);
+      }
+      return null;
+    });
+    assert.ok(sentDraftRaw);
+    assert.ok(sentDraftRaw.includes('Uploaded attachments:'));
+    assert.equal(sentDraftRaw.includes('已上传附件：'), false);
   } finally {
     await browser.close();
     env.server.close();

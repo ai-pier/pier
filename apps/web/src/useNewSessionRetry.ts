@@ -1,9 +1,15 @@
 import type { MutableRefObject } from 'react';
 import type { QueryClient } from '@tanstack/react-query';
-import type { Agent, ReplySettings, SessionMention } from '@ai-pier/core';
+import {
+  appendAttachmentsToText,
+  type Agent,
+  type ReplySettings,
+  type SessionMention,
+} from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { buildFailedSendRecord, DELIVERY_UNKNOWN_CODE } from './composer-failed-send.ts';
 import type { DraftImage } from './draft-images.ts';
+import type { PersistedDraftAttachment } from './draft-attachments.ts';
 import { getDraftStorageNamespace, navigate, type FailedSendRecord } from './environment.ts';
 import {
   dispatchNewSessionCreation,
@@ -166,6 +172,7 @@ export async function executeNewSessionSubmit(input: {
   submitCwd: string;
   text: string;
   photos: readonly DraftImage[];
+  attachments: readonly PersistedDraftAttachment[];
   mentions: readonly SessionMention[];
   pluginData: Record<string, unknown>;
   effectivePierMcp: boolean;
@@ -189,6 +196,7 @@ export async function executeNewSessionSubmit(input: {
     submitCwd,
     text,
     photos,
+    attachments,
     mentions,
     pluginData,
     effectivePierMcp,
@@ -226,6 +234,7 @@ export async function executeNewSessionSubmit(input: {
     cwd: submitCwd,
     text,
     images: [...photos],
+    ...(attachments.length ? { attachments: [...attachments] } : {}),
     requestId: submitRequestId,
     draftVersion: submitDraftVersion,
     draftUpdatedAt: submitDraftUpdatedAt,
@@ -258,12 +267,13 @@ export async function executeNewSessionSubmit(input: {
       effectivePermissionMode,
       effectivePierMcp,
     });
+    const wireText = appendAttachmentsToText(text, attachments, locale);
     const receipt = await dispatchNewSessionCreation({
       client,
       deviceId,
       agent,
       cwd: submitCwd,
-      text,
+      text: wireText,
       requestId: submitRequestId,
       photos,
       mentions: submitMentions,
@@ -288,7 +298,7 @@ export async function executeNewSessionSubmit(input: {
       nativeId: receipt.nativeId,
       requestId: submitRequestId,
       submitCwd,
-      submitText: text,
+      submitText: wireText,
       submitMentions,
       effectiveSettings,
       clearedHome,

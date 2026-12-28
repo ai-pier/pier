@@ -14,6 +14,11 @@ interface AttachmentFileRecord {
   controller?: AbortController;
 }
 
+interface ScopedAttachmentState {
+  scopeKey: string;
+  items: DraftAttachment[];
+}
+
 export interface UseDraftAttachmentsOptions {
   scopeKey: string;
   initialPersisted?: readonly PersistedDraftAttachment[];
@@ -37,9 +42,20 @@ export function useDraftAttachments({
   onPersistedChange,
   onError,
 }: UseDraftAttachmentsOptions) {
-  const [attachments, setAttachments] = useState<DraftAttachment[]>(() =>
-    toDraftAttachments(initialPersisted),
+  const [scopedState, setScopedState] = useState<ScopedAttachmentState>(() => ({
+    scopeKey,
+    items: toDraftAttachments(initialPersisted),
+  }));
+
+  // Synchronously derive the active items for the current scopeKey so a scope
+  // switch (e.g. remote device -> local) NEVER leaks even one frame of stale
+  // attachments into persistence effects or submit handlers.
+  const scopeMatched = scopedState.scopeKey === scopeKey;
+  const attachments = useMemo(
+    () => (scopeMatched ? scopedState.items : toDraftAttachments(initialPersisted)),
+    [scopeMatched, scopedState.items, initialPersisted],
   );
+
   const scopeRef = useRef(scopeKey);
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
@@ -62,16 +78,19 @@ export function useDraftAttachments({
     if (scopeRef.current === scopeKey) return;
     scopeRef.current = scopeKey;
     cancelAllInflight();
-    setAttachments(toDraftAttachments(initialPersisted));
+    const nextItems = toDraftAttachments(initialPersisted);
+    attachmentsRef.current = nextItems;
+    setScopedState({ scopeKey, items: nextItems });
   }, [scopeKey, initialPersisted, cancelAllInflight]);
 
   useEffect(() => cancelAllInflight, [cancelAllInflight]);
 
   const applyUpdate = useCallback(
     (updater: (prev: DraftAttachment[]) => DraftAttachment[], notifyPersisted = true) => {
+      const currentScope = scopeRef.current;
       const next = updater(attachmentsRef.current);
       attachmentsRef.current = next;
-      setAttachments(next);
+      setScopedState({ scopeKey: currentScope, items: next });
       if (notifyPersisted) {
         onPersistedChangeRef.current?.(toPersistedDraftAttachments(next));
       }
@@ -188,26 +207,33 @@ export function useDraftAttachments({
     if (hasInflight) return;
     const next = toDraftAttachments(persisted);
     attachmentsRef.current = next;
-    setAttachments(next);
+    setScopedState({ scopeKey: scopeRef.current, items: next });
   }, []);
 
   const summary = useMemo(() => {
     let uploading = false;
     let failed = false;
     const ready: UploadedAttachment[] = [];
+    const readyPersisted: PersistedDraftAttachment[] = [];
     for (const item of attachments) {
       if (item.status === 'uploading') uploading = true;
       else if (item.status === 'error') failed = true;
-      else if (item.uploaded) ready.push(item.uploaded);
+      else if (item.uploaded) {
+        ready.push(item.uploaded);
+        readyPersisted.push({ key: item.key, ...item.uploaded });
+      }
     }
-    return { uploading, failed, ready };
+    return { uploading, failed, ready, readyPersisted };
   }, [attachments]);
 
   return {
+    scopeKey,
     attachments,
     uploading: summary.uploading,
     hasError: summary.failed,
     readyAttachments: summary.ready,
+    readyPersistedAttachments: summary.readyPersisted,
+    persistedAttachments: summary.readyPersisted.length ? summary.readyPersisted : undefined,
     addFiles,
     removeAttachment,
     retryAttachment,

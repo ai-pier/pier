@@ -161,6 +161,7 @@ export function useComposerDraftActions({
     attachmentsUploading: fileAttachments.uploading,
     attachmentsHasError: fileAttachments.hasError,
     readyAttachments: fileAttachments.readyAttachments,
+    readyPersistedAttachments: fileAttachments.readyPersistedAttachments,
     updateText,
     attach,
     pickMention,

@@ -19,6 +19,7 @@ import {
   draftImageUrl,
   type DraftImage,
 } from './draft-images.ts';
+import type { PersistedDraftAttachment } from './draft-attachments.ts';
 import {
   buildRestoredComposerDraft,
   buildSubmissionMessageIndex,
@@ -34,9 +35,12 @@ export interface Outgoing {
   delivery?: TurnDelivery;
   sendNowIfBusy?: boolean;
   images?: DraftImage[];
+  attachments?: PersistedDraftAttachment[];
   mentions?: SessionMention[];
   requestId: string;
   text: string;
+  /** Original user-authored text before appending attachment blocks (for restore/cancel). */
+  rawText?: string;
   settings?: ReplySettings;
 }
 
@@ -144,11 +148,21 @@ export function useSubmissionPreviews(detail: Detail) {
   };
   const sends = new Map<string, Send>();
   for (const key of JSON.parse(keys) as string[]) {
-    const { requestId, text, images, mentions, receiptClientId, queued, queuedId, submittedAt } =
-      loadDraft(key);
+    const {
+      requestId,
+      text,
+      rawText,
+      images,
+      attachments,
+      mentions,
+      receiptClientId,
+      queued,
+      queuedId,
+      submittedAt,
+    } = loadDraft(key);
     if (requestId && key === sentDraftId(session.id, requestId))
       sends.set(requestId, {
-        outgoing: { requestId, text, images, mentions },
+        outgoing: { requestId, text, rawText, images, attachments, mentions },
         status: 'success',
         stored: true,
         at: submittedAt,
@@ -210,9 +224,10 @@ export function useSubmissionPreviews(detail: Detail) {
     const current = loadDraft(session.id);
     const nextDraft = buildRestoredComposerDraft(current, {
       requestId: send.outgoing.requestId,
-      text: send.outgoing.text,
+      text: send.outgoing.rawText ?? send.outgoing.text,
       mentions: send.outgoing.mentions,
       images: send.outgoing.images,
+      attachments: send.outgoing.attachments,
     });
     writeComposerDraft(session.id, nextDraft);
     release(send, { preserveImages: true });
@@ -239,9 +254,10 @@ export function useSubmissionPreviews(detail: Detail) {
     const current = loadDraft(session.id);
     const nextDraft = buildRestoredComposerDraft(current, {
       requestId: send.outgoing.requestId,
-      text: send.outgoing.text,
+      text: send.outgoing.rawText ?? send.outgoing.text,
       mentions: send.outgoing.mentions,
       images: send.outgoing.images,
+      attachments: send.outgoing.attachments,
     });
     writeComposerDraft(session.id, nextDraft);
     requestComposerFocus(session.id);

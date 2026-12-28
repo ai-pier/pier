@@ -148,7 +148,9 @@ export class DeviceNode {
     this.policyGuard = this.binding.policyGuard;
     this.service = service;
     this.journal = asJournalStorage(journal);
-    this.attachmentReceiver = new AttachmentUploadReceiver(this.journal.directory);
+    this.attachmentReceiver = new AttachmentUploadReceiver(this.journal.directory, undefined, {
+      log: (msg, fields) => this.logFn?.('warn', msg, fields),
+    });
     this.providers = providers;
     this.maxStreams = options?.maxStreams ?? DEFAULT_MAX_STREAMS_PER_DEVICE * 2;
     this.activityTimeoutMs =
