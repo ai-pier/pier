@@ -552,6 +552,9 @@ test(
     assert.deepEqual(manifest.display_override, ['standalone', 'minimal-ui']);
     assert.deepEqual(manifest.launch_handler, { client_mode: ['focus-existing', 'auto'] });
     assert.equal(manifest.prefer_related_applications, false);
+    assert.deepEqual(manifest.related_applications, [
+      { platform: 'webapp', url: './manifest.webmanifest' },
+    ]);
     assert.ok(Array.isArray(manifest.categories) && manifest.categories.includes('developer'));
     assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 5);
     for (const icon of manifest.icons) {

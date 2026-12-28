@@ -54,11 +54,32 @@ export interface PwaInstallSnapshot {
   readonly mobileBrowser?: MobileBrowserKind;
   readonly justTrustedCert?: boolean;
   readonly status: PwaInstallStatus;
+  readonly runningStandalone?: boolean;
   readonly certUntrusted?: boolean;
   readonly browserHint: PwaBrowserInstallHint;
   readonly clientPlatform: PwaClientPlatform;
   readonly prompting: boolean;
   readonly lastOutcome: 'accepted' | 'dismissed' | null;
+}
+
+export interface InstalledRelatedAppLike {
+  readonly id?: string;
+  readonly platform?: string;
+  readonly url?: string;
+  readonly version?: string;
+}
+
+export interface StandaloneWindowStateInput {
+  readonly directStandalone: boolean;
+  readonly isBrowserMode: boolean;
+  readonly isFullscreenMode: boolean;
+  readonly launchQueueTriggered: boolean;
+  readonly persistedStandalone: boolean;
+}
+
+export interface StandaloneWindowStateResult {
+  readonly runningStandalone: boolean;
+  readonly nextPersistedStandalone: boolean;
 }
 
 export interface PwaInstallController extends PwaInstallSnapshot {
@@ -88,15 +109,107 @@ const STANDALONE_MEDIA_QUERIES = [
   '(display-mode: standalone)',
   '(display-mode: window-controls-overlay)',
   '(display-mode: minimal-ui)',
+  '(display-mode: tabbed)',
+] as const;
+
+const FULLSCREEN_MEDIA_QUERY = '(display-mode: fullscreen)';
+const BROWSER_MEDIA_QUERY = '(display-mode: browser)';
+const DISPLAY_MODE_MEDIA_QUERIES = [
+  ...STANDALONE_MEDIA_QUERIES,
+  FULLSCREEN_MEDIA_QUERY,
+  BROWSER_MEDIA_QUERY,
 ] as const;
 
 const UNAVAILABLE_SNAPSHOT: PwaInstallSnapshot = Object.freeze({
   status: 'unavailable',
+  runningStandalone: false,
   browserHint: 'chromium-or-other',
   clientPlatform: 'macos',
   prompting: false,
   lastOutcome: null,
 });
+
+export interface ManifestIdentity {
+  readonly manifestUrl: string;
+  readonly manifestId: string;
+}
+
+/**
+ * Resolve the same-origin manifest URL and canonical manifest ID (`./` relative
+ * to the manifest) for matching `navigator.getInstalledRelatedApps()` results.
+ */
+export function resolveManifestIdentity(
+  manifestHref: string | null | undefined,
+  pageHref: string,
+): ManifestIdentity | null {
+  const target = resolveSwRegistrationTarget(manifestHref, pageHref);
+  if (!target || !manifestHref) return null;
+  const manifestUrl = new URL(manifestHref, pageHref).href;
+  const manifestId = new URL('./', manifestUrl).href;
+  return { manifestUrl, manifestId };
+}
+
+function canonicalizeAbsoluteUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    return new URL(raw).href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Check whether `navigator.getInstalledRelatedApps()` reports this same-origin
+ * PWA as installed (desktop Chrome/Edge 140+ returns `id === manifestId`,
+ * Android Chrome returns `url === manifestUrl`).
+ */
+export function hasInstalledRelatedWebApp(
+  apps: readonly InstalledRelatedAppLike[] | null | undefined,
+  identity: ManifestIdentity | null,
+): boolean {
+  if (!Array.isArray(apps) || apps.length === 0) return false;
+  for (const app of apps) {
+    if (!app || app.platform !== 'webapp') continue;
+    if (!identity) return true;
+    const rawId = typeof app.id === 'string' ? app.id.trim() : '';
+    const rawUrl = typeof app.url === 'string' ? app.url.trim() : '';
+    if (!rawId && !rawUrl) return true;
+    const idMatches = Boolean(rawId) && canonicalizeAbsoluteUrl(rawId) === identity.manifestId;
+    const resolvedUrl = canonicalizeAbsoluteUrl(rawUrl);
+    const urlMatches =
+      Boolean(rawUrl) &&
+      (resolvedUrl === identity.manifestUrl || resolvedUrl === identity.manifestId);
+    if (rawId && rawUrl) {
+      if (idMatches && urlMatches) return true;
+    } else if (idMatches || urlMatches) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Preserve standalone app detection when an installed PWA window transitions
+ * into OS fullscreen (`display-mode: fullscreen` overrides `standalone` in
+ * Chromium) without ever misclassifying an ordinary browser tab in fullscreen.
+ */
+export function resolveStandaloneWindowState(
+  input: StandaloneWindowStateInput,
+): StandaloneWindowStateResult {
+  if (input.directStandalone) {
+    return { runningStandalone: true, nextPersistedStandalone: true };
+  }
+  if (input.isBrowserMode) {
+    return { runningStandalone: false, nextPersistedStandalone: false };
+  }
+  if (input.launchQueueTriggered) {
+    return { runningStandalone: true, nextPersistedStandalone: true };
+  }
+  if (input.isFullscreenMode && input.persistedStandalone) {
+    return { runningStandalone: true, nextPersistedStandalone: true };
+  }
+  return { runningStandalone: false, nextPersistedStandalone: false };
+}
 
 /**
  * Resolve the same-origin Service Worker script URL and scope beside `<link rel="manifest">`,
@@ -315,6 +428,7 @@ export function derivePwaInstallState(input: {
   certUntrusted?: boolean;
   isStandalone: boolean;
   appInstalled: boolean;
+  relatedAppInstalled?: boolean;
   hasDeferredPrompt: boolean;
   prompting: boolean;
   lastOutcome: 'accepted' | 'dismissed' | null;
@@ -325,15 +439,17 @@ export function derivePwaInstallState(input: {
   if (input.isShowcase || !input.hasManifest) {
     return {
       status: 'unavailable',
+      runningStandalone: false,
       browserHint: input.browserHint,
       clientPlatform,
       prompting: false,
       lastOutcome: null,
     };
   }
-  if (input.isStandalone || input.appInstalled) {
+  if (input.isStandalone || input.appInstalled || input.relatedAppInstalled) {
     return {
       status: 'installed',
+      runningStandalone: input.isStandalone,
       browserHint: input.browserHint,
       clientPlatform,
       prompting: false,
@@ -343,6 +459,7 @@ export function derivePwaInstallState(input: {
   if (!input.isSecureContext) {
     return {
       status: 'insecure',
+      runningStandalone: false,
       browserHint: input.browserHint,
       clientPlatform,
       prompting: false,
@@ -352,6 +469,7 @@ export function derivePwaInstallState(input: {
   if (input.isHttps && input.certUntrusted) {
     return {
       status: 'cert-untrusted',
+      runningStandalone: false,
       browserHint: input.browserHint,
       clientPlatform,
       prompting: false,
@@ -360,6 +478,7 @@ export function derivePwaInstallState(input: {
   }
   return {
     status: input.hasDeferredPrompt ? 'prompt-ready' : 'manual',
+    runningStandalone: false,
     browserHint: input.browserHint,
     clientPlatform,
     prompting: input.prompting,
@@ -370,6 +489,11 @@ export function derivePwaInstallState(input: {
 let initialized = false;
 let deferredPrompt: BeforeInstallPromptEventLike | null = null;
 let appInstalled = false;
+let relatedAppInstalled = false;
+let relatedAppsInFlight: Promise<void> | null = null;
+let relatedAppsQuerySeq = 0;
+let launchQueueTriggered = false;
+let standaloneWindowMemory = false;
 let certUntrusted = false;
 let justTrustedCert = false;
 
@@ -379,13 +503,27 @@ let snapshot: PwaInstallSnapshot = UNAVAILABLE_SNAPSHOT;
 const listeners = new Set<() => void>();
 
 const CERT_PENDING_KEY = 'ai-pier.pwa.cert-untrusted';
+const STANDALONE_WINDOW_KEY = 'ai-pier.pwa.standalone-window';
 
-// Private browsing and storage quotas must not affect the live TLS warning.
+// Private browsing and storage quotas must not affect live PWA state.
 function certTrustMarker(action: 'read' | 'set' | 'clear') {
   try {
     if (action === 'read') return localStorage.getItem(CERT_PENDING_KEY) === '1';
     if (action === 'set') localStorage.setItem(CERT_PENDING_KEY, '1');
     else localStorage.removeItem(CERT_PENDING_KEY);
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error;
+  }
+  return false;
+}
+
+// Per-window marker: sessionStorage is isolated to a single window/tab, so an
+// ordinary browser tab entering fullscreen never inherits a PWA window marker.
+function standaloneWindowMarker(action: 'read' | 'set' | 'clear') {
+  try {
+    if (action === 'read') return sessionStorage.getItem(STANDALONE_WINDOW_KEY) === '1';
+    if (action === 'set') sessionStorage.setItem(STANDALONE_WINDOW_KEY, '1');
+    else sessionStorage.removeItem(STANDALONE_WINDOW_KEY);
   } catch (error) {
     if (!(error instanceof DOMException)) throw error;
   }
@@ -422,13 +560,24 @@ function readManifestHref(): string | null {
 
 function isRunningStandalone(): boolean {
   if (typeof window === 'undefined') return false;
-  if (
-    typeof navigator !== 'undefined' &&
-    (navigator as Navigator & { standalone?: boolean }).standalone === true
-  ) {
-    return true;
-  }
-  return STANDALONE_MEDIA_QUERIES.some((query) => window.matchMedia?.(query).matches === true);
+  const directStandalone =
+    (typeof navigator !== 'undefined' &&
+      (navigator as Navigator & { standalone?: boolean }).standalone === true) ||
+    STANDALONE_MEDIA_QUERIES.some((query) => window.matchMedia?.(query).matches === true);
+  const isBrowserMode = window.matchMedia?.(BROWSER_MEDIA_QUERY).matches === true;
+  const isFullscreenMode = window.matchMedia?.(FULLSCREEN_MEDIA_QUERY).matches === true;
+  const persistedStandalone = standaloneWindowMemory || standaloneWindowMarker('read');
+  const resolved = resolveStandaloneWindowState({
+    directStandalone,
+    isBrowserMode,
+    isFullscreenMode,
+    launchQueueTriggered,
+    persistedStandalone,
+  });
+  standaloneWindowMemory = resolved.nextPersistedStandalone;
+  if (resolved.nextPersistedStandalone) standaloneWindowMarker('set');
+  else if (persistedStandalone) standaloneWindowMarker('clear');
+  return resolved.runningStandalone;
 }
 
 function readBrowserHint(): PwaBrowserInstallHint {
@@ -462,6 +611,7 @@ function recomputeSnapshot() {
     certUntrusted,
     isStandalone: isRunningStandalone(),
     appInstalled,
+    relatedAppInstalled,
     hasDeferredPrompt: deferredPrompt !== null,
     prompting,
     lastOutcome,
@@ -477,6 +627,7 @@ function recomputeSnapshot() {
     justTrustedCert === snapshot.justTrustedCert &&
     certUntrusted === snapshot.certUntrusted &&
     next.status === snapshot.status &&
+    next.runningStandalone === snapshot.runningStandalone &&
     next.browserHint === snapshot.browserHint &&
     next.clientPlatform === snapshot.clientPlatform &&
     next.prompting === snapshot.prompting &&
@@ -520,6 +671,10 @@ function attachLaunchQueueConsumer(scopeHref: string) {
   if (!win.launchQueue || typeof win.launchQueue.setConsumer !== 'function') return;
   win.launchQueue.setConsumer((params) => {
     if (shareInUrl()) return;
+    if (!launchQueueTriggered) {
+      launchQueueTriggered = true;
+      recomputeSnapshot();
+    }
     const nextHref = resolveLaunchNavigation(params?.targetURL, location.href, scopeHref);
     if (!nextHref) return;
     const oldURL = location.href;
@@ -529,6 +684,44 @@ function attachLaunchQueueConsumer(scopeHref: string) {
     window.dispatchEvent(new PopStateEvent('popstate'));
     window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: nextHref }));
   });
+}
+
+type NavigatorWithRelatedApps = Navigator & {
+  getInstalledRelatedApps?: () => Promise<readonly InstalledRelatedAppLike[]>;
+};
+
+function refreshInstalledRelatedApps(manifestHref: string | null): void {
+  if (relatedAppsInFlight || typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return;
+  }
+  if (window.isSecureContext === false) return;
+  try {
+    if (window.self !== window.top) return;
+  } catch {
+    return;
+  }
+  const query = (navigator as NavigatorWithRelatedApps).getInstalledRelatedApps;
+  if (typeof query !== 'function') return;
+  const identity = resolveManifestIdentity(manifestHref, location.href);
+  if (!identity) return;
+  const startSeq = relatedAppsQuerySeq;
+  relatedAppsInFlight = Promise.resolve()
+    .then(() => query.call(navigator))
+    .then((apps) => {
+      if (startSeq !== relatedAppsQuerySeq) return;
+      const nextInstalled = hasInstalledRelatedWebApp(apps, identity);
+      if (nextInstalled !== relatedAppInstalled) {
+        relatedAppInstalled = nextInstalled;
+        if (nextInstalled) deferredPrompt = null;
+        recomputeSnapshot();
+      }
+    })
+    .catch(() => {
+      // Unsupported, embedded frame, or transient browser error: preserve live state.
+    })
+    .finally(() => {
+      relatedAppsInFlight = null;
+    });
 }
 
 function scheduleServiceWorkerRegistration(manifestHref: string) {
@@ -581,11 +774,15 @@ export function initPwaRuntime(): void {
   window.addEventListener('beforeinstallprompt', (event) => {
     if (shareInUrl() || !isBeforeInstallPromptEvent(event)) return;
     event.preventDefault();
+    relatedAppsQuerySeq += 1;
+    appInstalled = false;
+    relatedAppInstalled = false;
     deferredPrompt = event;
     recomputeSnapshot();
   });
 
   window.addEventListener('appinstalled', () => {
+    relatedAppsQuerySeq += 1;
     deferredPrompt = null;
     appInstalled = true;
     prompting = false;
@@ -593,9 +790,16 @@ export function initPwaRuntime(): void {
     recomputeSnapshot();
   });
 
-  for (const query of STANDALONE_MEDIA_QUERIES) {
+  for (const query of DISPLAY_MODE_MEDIA_QUERIES) {
     window.matchMedia?.(query)?.addEventListener?.('change', recomputeSnapshot);
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      recomputeSnapshot();
+      refreshInstalledRelatedApps(readManifestHref());
+    }
+  });
 
   const target = resolveSwRegistrationTarget(manifestHref, location.href);
   if (target) {
@@ -605,6 +809,7 @@ export function initPwaRuntime(): void {
 
   scheduleServiceWorkerRegistration(manifestHref);
   recomputeSnapshot();
+  refreshInstalledRelatedApps(manifestHref);
 }
 
 export async function triggerPwaInstall(): Promise<'accepted' | 'dismissed' | 'unavailable'> {
@@ -618,7 +823,10 @@ export async function triggerPwaInstall(): Promise<'accepted' | 'dismissed' | 'u
     const choice = await promptEvent.userChoice;
     const outcome = choice?.outcome === 'accepted' ? 'accepted' : 'dismissed';
     lastOutcome = outcome;
-    if (outcome === 'accepted') appInstalled = true;
+    if (outcome === 'accepted') {
+      relatedAppsQuerySeq += 1;
+      appInstalled = true;
+    }
     return outcome;
   } catch {
     return 'unavailable';

@@ -346,6 +346,51 @@ test('daemon static serving supports preCompressed br/gzip negotiation, per-asse
   assert.match(String(rootBr.headers['content-type']), /^text\/html\b/);
   assert.deepEqual(brotliDecompressSync(rootBr.rawPayload), indexHtmlRaw);
 
+  const manifestRes = await server.inject({
+    url: '/manifest.webmanifest',
+    headers: {
+      host: '10.37.192.228:4477',
+      'x-forwarded-proto': 'https',
+      'accept-encoding': 'br',
+    },
+  });
+  assert.equal(manifestRes.statusCode, 200);
+  assert.equal(manifestRes.headers['cache-control'], 'no-cache');
+  assert.equal(manifestRes.headers['content-encoding'], 'br');
+  assert.match(String(manifestRes.headers['content-type']), /^application\/manifest\+json\b/);
+  assert.match(String(manifestRes.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+  const manifestPayload = JSON.parse(
+    brotliDecompressSync(manifestRes.rawPayload).toString('utf8'),
+  ) as {
+    related_applications?: Array<{ platform: string; url?: string; id?: string }>;
+  };
+  assert.deepEqual(manifestPayload.related_applications, [
+    {
+      platform: 'webapp',
+      url: './manifest.webmanifest',
+      id: 'https://10.37.192.228:4477/',
+    },
+  ]);
+  const manifestEtag = String(manifestRes.headers['etag'] ?? '');
+  assert.ok(manifestEtag.length > 0, 'manifest response must emit ETag');
+  const manifest304 = await server.inject({
+    url: '/manifest.webmanifest',
+    headers: {
+      host: '10.37.192.228:4477',
+      'x-forwarded-proto': 'https',
+      'accept-encoding': 'br',
+      'if-none-match': manifestEtag,
+    },
+  });
+  assert.equal(manifest304.statusCode, 304);
+  assert.equal(manifest304.headers['cache-control'], 'no-cache');
+  const manifest406 = await server.inject({
+    url: '/manifest.webmanifest',
+    headers: { 'accept-encoding': '*;q=0' },
+  });
+  assert.equal(manifest406.statusCode, 406);
+  assert.equal(manifest406.headers['cache-control'], 'no-store');
+
   const swBr = await server.inject({ url: '/sw.js', headers: { 'accept-encoding': 'br' } });
   assert.equal(swBr.statusCode, 200);
   assert.equal(swBr.headers['content-encoding'], 'br');
@@ -737,6 +782,8 @@ test('manifest.webmanifest declares stable id, desktop launch/shortcuts metadata
     id?: string;
     start_url?: string;
     scope?: string;
+    prefer_related_applications?: boolean;
+    related_applications?: Array<{ platform: string; url?: string; id?: string }>;
     launch_handler?: { client_mode?: string[] };
     shortcuts?: Array<{ name: string; url: string }>;
     icons: Array<{ src: string; sizes: string; type: string; purpose?: string }>;
@@ -744,6 +791,10 @@ test('manifest.webmanifest declares stable id, desktop launch/shortcuts metadata
   assert.equal(manifest.id, './');
   assert.equal(manifest.start_url, './');
   assert.equal(manifest.scope, './');
+  assert.equal(manifest.prefer_related_applications, false);
+  assert.deepEqual(manifest.related_applications, [
+    { platform: 'webapp', url: './manifest.webmanifest' },
+  ]);
   assert.deepEqual(manifest.launch_handler?.client_mode, ['focus-existing', 'auto']);
   assert.deepEqual(
     manifest.shortcuts?.map((s) => s.url),

@@ -12,6 +12,12 @@
   },
   "categories": ["developer", "productivity", "utilities"],
   "prefer_related_applications": false,
+  "related_applications": [
+    {
+      "platform": "webapp",
+      "url": "./manifest.webmanifest"
+    }
+  ],
   "background_color": "#ffffff",
   "theme_color": "#ffffff",
   "icons": [

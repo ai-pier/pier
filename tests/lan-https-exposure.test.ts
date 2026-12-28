@@ -1807,7 +1807,7 @@ test(
     await control.getByTestId('install-pwa-btn').waitFor();
     await phoneTarget.waitFor();
     await otherPage.evaluate(() => window.dispatchEvent(new Event('appinstalled')));
-    await control.getByText(/已作为独立应用运行/).waitFor();
+    await control.getByText(/此设备已安装 AI Pier/).waitFor();
     await control.getByTestId('toggle-lan-ca-guide-btn').click();
     await control.getByTestId('download-lan-ca-btn').waitFor();
     await phoneTarget.click();

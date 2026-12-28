@@ -124,7 +124,9 @@ export function PwaInstallControl({
         )}
         {pwa.status === 'installed' && (
           <div className="lan-ca-strip is-trusted" role="status">
-            {pick('✓ 已作为独立应用运行', '✓ Running as a standalone app')}
+            {pwa.runningStandalone
+              ? pick('✓ 已作为独立应用运行', '✓ Running as a standalone app')
+              : pick('✓ 此设备已安装 AI Pier', '✓ AI Pier is installed on this device')}
           </div>
         )}
         {!mobile && target === 'phone' && !canScan && !devicesQuery.isPending && (

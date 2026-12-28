@@ -15,6 +15,10 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ensureLanCertificate, LanTlsManager } from '../apps/daemon/src/lan-tls.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
+  injectRelatedWebAppManifestId,
+  resolveManifestScopeId,
+} from '../apps/daemon/src/server/web-static.ts';
+import {
   derivePwaInstallState,
   detectAndroidBrand,
   detectMobileBrowser,
@@ -22,9 +26,12 @@ import {
   detectClientPlatform,
   getLanCaDesktopFilename,
   getLanCaTrustCommand,
+  hasInstalledRelatedWebApp,
   isTlsCertificateSwError,
   resolveLaunchNavigation,
   resolveLanCaStatus,
+  resolveManifestIdentity,
+  resolveStandaloneWindowState,
   resolveSwRegistrationTarget,
 } from '../apps/web/src/pwa-install.ts';
 import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
@@ -379,8 +386,15 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
   };
   assert.equal(derivePwaInstallState({ ...baseInput, hasManifest: false }).status, 'unavailable');
   assert.equal(derivePwaInstallState({ ...baseInput, isShowcase: true }).status, 'unavailable');
-  assert.equal(derivePwaInstallState({ ...baseInput, isStandalone: true }).status, 'installed');
-  assert.equal(derivePwaInstallState({ ...baseInput, appInstalled: true }).status, 'installed');
+  const standaloneState = derivePwaInstallState({ ...baseInput, isStandalone: true });
+  assert.equal(standaloneState.status, 'installed');
+  assert.equal(standaloneState.runningStandalone, true);
+  const appInstalledState = derivePwaInstallState({ ...baseInput, appInstalled: true });
+  assert.equal(appInstalledState.status, 'installed');
+  assert.equal(appInstalledState.runningStandalone, false);
+  const relatedInstalledState = derivePwaInstallState({ ...baseInput, relatedAppInstalled: true });
+  assert.equal(relatedInstalledState.status, 'installed');
+  assert.equal(relatedInstalledState.runningStandalone, false);
   assert.equal(derivePwaInstallState({ ...baseInput, isSecureContext: false }).status, 'insecure');
   assert.equal(
     derivePwaInstallState({ ...baseInput, isHttps: true, certUntrusted: true }).status,
@@ -395,6 +409,209 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
     'prompt-ready',
   );
   assert.equal(derivePwaInstallState(baseInput).status, 'manual');
+
+  // 6. Manifest identity & related-apps matching
+  const rootIdentity = resolveManifestIdentity(
+    './manifest.webmanifest',
+    'https://10.37.192.228:4477/#session=s1',
+  );
+  assert.deepEqual(rootIdentity, {
+    manifestUrl: 'https://10.37.192.228:4477/manifest.webmanifest',
+    manifestId: 'https://10.37.192.228:4477/',
+  });
+  const subpathIdentity = resolveManifestIdentity(
+    '/pier-hub/manifest.webmanifest',
+    'https://pier.example.com/pier-hub/?view=settings',
+  );
+  assert.deepEqual(subpathIdentity, {
+    manifestUrl: 'https://pier.example.com/pier-hub/manifest.webmanifest',
+    manifestId: 'https://pier.example.com/pier-hub/',
+  });
+  assert.equal(
+    resolveManifestIdentity(
+      'https://other.example.com/manifest.webmanifest',
+      'https://pier.example.com/',
+    ),
+    null,
+  );
+  assert.equal(
+    hasInstalledRelatedWebApp(
+      [{ platform: 'webapp', id: 'https://10.37.192.228:4477/' }],
+      rootIdentity,
+    ),
+    true,
+  );
+  assert.equal(
+    hasInstalledRelatedWebApp(
+      [{ platform: 'webapp', url: 'https://10.37.192.228:4477/manifest.webmanifest' }],
+      rootIdentity,
+    ),
+    true,
+  );
+  assert.equal(
+    hasInstalledRelatedWebApp(
+      [
+        {
+          platform: 'webapp',
+          id: 'https://pier.example.com/pier-hub/',
+          url: 'https://pier.example.com/pier-hub/manifest.webmanifest',
+        },
+      ],
+      subpathIdentity,
+    ),
+    true,
+  );
+  assert.equal(
+    hasInstalledRelatedWebApp(
+      [{ platform: 'webapp', id: 'https://other.example.com/' }],
+      rootIdentity,
+    ),
+    false,
+  );
+  assert.equal(
+    hasInstalledRelatedWebApp(
+      [{ platform: 'webapp', id: 'https://pier.example.com/' }],
+      subpathIdentity,
+    ),
+    false,
+  );
+  assert.equal(
+    hasInstalledRelatedWebApp([{ platform: 'play', id: 'com.example.app' }], rootIdentity),
+    false,
+  );
+  assert.equal(hasInstalledRelatedWebApp([], rootIdentity), false);
+
+  // 7. Standalone window continuity across OS fullscreen without misclassifying normal browser tabs
+  assert.deepEqual(
+    resolveStandaloneWindowState({
+      directStandalone: true,
+      isBrowserMode: false,
+      isFullscreenMode: false,
+      launchQueueTriggered: false,
+      persistedStandalone: false,
+    }),
+    { runningStandalone: true, nextPersistedStandalone: true },
+  );
+  assert.deepEqual(
+    resolveStandaloneWindowState({
+      directStandalone: false,
+      isBrowserMode: false,
+      isFullscreenMode: true,
+      launchQueueTriggered: false,
+      persistedStandalone: true,
+    }),
+    { runningStandalone: true, nextPersistedStandalone: true },
+  );
+  assert.deepEqual(
+    resolveStandaloneWindowState({
+      directStandalone: false,
+      isBrowserMode: false,
+      isFullscreenMode: true,
+      launchQueueTriggered: false,
+      persistedStandalone: false,
+    }),
+    { runningStandalone: false, nextPersistedStandalone: false },
+  );
+  assert.deepEqual(
+    resolveStandaloneWindowState({
+      directStandalone: false,
+      isBrowserMode: true,
+      isFullscreenMode: false,
+      launchQueueTriggered: true,
+      persistedStandalone: true,
+    }),
+    { runningStandalone: false, nextPersistedStandalone: false },
+  );
+  assert.deepEqual(
+    resolveStandaloneWindowState({
+      directStandalone: false,
+      isBrowserMode: false,
+      isFullscreenMode: true,
+      launchQueueTriggered: true,
+      persistedStandalone: false,
+    }),
+    { runningStandalone: true, nextPersistedStandalone: true },
+  );
+
+  // 8. Manifest dynamic related_applications[].id injection
+  const injected = JSON.parse(
+    injectRelatedWebAppManifestId(
+      JSON.stringify({
+        id: './',
+        related_applications: [
+          { platform: 'webapp', url: './manifest.webmanifest' },
+          { platform: 'play', id: 'com.example.app' },
+        ],
+      }),
+      'https://10.37.192.228:4477/',
+    ),
+  ) as { related_applications: Array<{ platform: string; url?: string; id?: string }> };
+  assert.deepEqual(injected.related_applications, [
+    {
+      platform: 'webapp',
+      url: './manifest.webmanifest',
+      id: 'https://10.37.192.228:4477/',
+    },
+    { platform: 'play', id: 'com.example.app' },
+  ]);
+  assert.equal(injectRelatedWebAppManifestId('{bad json', 'https://example.test/'), '{bad json');
+
+  // 9. Request-scoped manifest ID resolution respects proxy trust boundaries and subpaths
+  const fakeReq = (init: {
+    protocol?: string;
+    headers?: Record<string, string>;
+    remoteAddress?: string;
+  }) =>
+    ({
+      protocol: init.protocol ?? 'http',
+      headers: init.headers ?? {},
+      raw: { socket: { remoteAddress: init.remoteAddress ?? '127.0.0.1' } },
+    }) as Parameters<typeof resolveManifestScopeId>[0];
+  assert.equal(
+    resolveManifestScopeId(fakeReq({ headers: { host: '127.0.0.1:4477' } })),
+    'http://127.0.0.1:4477/',
+  );
+  assert.equal(
+    resolveManifestScopeId(
+      fakeReq({
+        headers: { host: '10.37.192.228:4477', 'x-forwarded-proto': 'https' },
+        remoteAddress: '127.0.0.1',
+      }),
+    ),
+    'https://10.37.192.228:4477/',
+  );
+  assert.equal(
+    resolveManifestScopeId(
+      fakeReq({
+        headers: { host: '10.37.192.228:4477', 'x-forwarded-proto': 'https' },
+        remoteAddress: '10.0.0.99',
+      }),
+    ),
+    'http://10.37.192.228:4477/',
+    'untrusted remote peer must not spoof x-forwarded-proto',
+  );
+  assert.equal(
+    resolveManifestScopeId(
+      fakeReq({
+        protocol: 'https',
+        headers: { ':authority': 'pier.example.com', 'x-forwarded-prefix': '/pier-hub' },
+        remoteAddress: '10.0.0.99',
+      }),
+      { publicBasePath: '/default', trustForwardedPrefix: true },
+    ),
+    'https://pier.example.com/pier-hub/',
+  );
+  assert.equal(
+    resolveManifestScopeId(
+      fakeReq({
+        protocol: 'https',
+        headers: { host: 'pier.example.com', 'x-forwarded-prefix': '/spoofed' },
+        remoteAddress: '10.0.0.99',
+      }),
+      { publicBasePath: '/pier-hub', trustForwardedPrefix: false },
+    ),
+    'https://pier.example.com/pier-hub/',
+  );
 });
 
 test('desktop CA filenames use the first eight hex digits and fall back to a safe base', () => {
@@ -630,7 +847,7 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
       await page.keyboard.press('Control+k');
       await page.getByTestId('command-palette-search').fill('装到手机');
       await page.locator('[data-command-id="install-guide"]').click();
-      await dialog.getByText(/已作为独立应用运行/).waitFor();
+      await dialog.getByText(/此设备已安装 AI Pier/).waitFor();
       await dialog.getByText(/手机浏览器登录工作区/).waitFor();
       await page.mouse.click(10, 10);
       await dialog.waitFor({ state: 'detached' });
@@ -695,6 +912,260 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
       await standalonePage.keyboard.press('Control+k');
       await standalonePage.locator('[data-command-id="install-guide"]').click();
       await standalonePage
+        .getByTestId('install-app-dialog')
+        .getByText(/已作为独立应用运行/)
+        .waitFor();
+    },
+  );
+
+  await t.test(
+    'fullscreen PWA stays installed while uninstalled fullscreen browser tab still shows install button',
+    async () => {
+      // 1. Daemon serves manifest.webmanifest with absolute same-origin webapp id for desktop Chrome 140+
+      const manifestRes = await fetch(`${base}/manifest.webmanifest`);
+      assert.equal(manifestRes.status, 200);
+      assert.equal(manifestRes.headers.get('cache-control'), 'no-cache');
+      const liveManifest = (await manifestRes.json()) as {
+        prefer_related_applications?: boolean;
+        related_applications?: Array<{ platform: string; url?: string; id?: string }>;
+      };
+      assert.equal(liveManifest.prefer_related_applications, false);
+      assert.deepEqual(liveManifest.related_applications, [
+        {
+          platform: 'webapp',
+          url: './manifest.webmanifest',
+          id: `${base}/`,
+        },
+      ]);
+
+      // 2. Installed PWA transitioning standalone -> fullscreen -> reload keeps installed status
+      const pwaFullscreenCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      t.after(() => pwaFullscreenCtx.close());
+      await pwaFullscreenCtx.addInitScript(() => {
+        const w = window as unknown as {
+          __displayMode?: string;
+          __setDisplayMode?: (next: string) => void;
+        };
+        const savedMode = sessionStorage.getItem('__test_display_mode');
+        w.__displayMode = savedMode || 'standalone';
+        const listeners = new Map<string, Set<() => void>>();
+        const origMatchMedia = window.matchMedia.bind(window);
+        window.matchMedia = (query: string) => {
+          const match = /^\(display-mode:\s*([a-z-]+)\)$/.exec(query);
+          if (!match) return origMatchMedia(query);
+          const mode = match[1];
+          let set = listeners.get(mode);
+          if (!set) {
+            set = new Set();
+            listeners.set(mode, set);
+          }
+          const mql = {
+            get matches() {
+              return w.__displayMode === mode;
+            },
+            media: query,
+            onchange: null,
+            addEventListener(_type: string, fn: () => void) {
+              set!.add(fn);
+            },
+            removeEventListener(_type: string, fn: () => void) {
+              set!.delete(fn);
+            },
+            addListener() {},
+            removeListener() {},
+            dispatchEvent: () => false,
+          };
+          return mql as unknown as MediaQueryList;
+        };
+        w.__setDisplayMode = (next: string) => {
+          const prev = w.__displayMode;
+          w.__displayMode = next;
+          sessionStorage.setItem('__test_display_mode', next);
+          for (const key of new Set([prev, next])) {
+            if (!key) continue;
+            for (const fn of listeners.get(key) ?? []) fn();
+          }
+        };
+        Object.defineProperty(navigator, 'getInstalledRelatedApps', {
+          configurable: true,
+          value: async () => [],
+        });
+      });
+      const pwaPage = await pwaFullscreenCtx.newPage();
+      await pwaPage.goto(thread);
+      await pwaPage.locator('.transcript [data-message-id]').first().waitFor();
+      assert.equal(await pwaPage.getByTestId('nav-install-guide-btn').count(), 0);
+      assert.equal(await pwaPage.getByTestId('nav-install-pwa-btn').count(), 0);
+
+      // Enter OS fullscreen (macOS green button / F11): standalone flips false, fullscreen flips true
+      await pwaPage.evaluate(() => {
+        (window as unknown as { __setDisplayMode?: (m: string) => void }).__setDisplayMode?.(
+          'fullscreen',
+        );
+      });
+      assert.equal(await pwaPage.getByTestId('nav-install-guide-btn').count(), 0);
+      assert.equal(await pwaPage.getByTestId('nav-install-pwa-btn').count(), 0);
+
+      // Reload inside fullscreen PWA: sessionStorage keeps standalone window identity
+      await pwaPage.reload();
+      await pwaPage.locator('.transcript [data-message-id]').first().waitFor();
+      assert.equal(await pwaPage.getByTestId('nav-install-guide-btn').count(), 0);
+      await pwaPage.keyboard.press('Control+k');
+      await pwaPage.locator('[data-command-id="install-guide"]').click();
+      await pwaPage
+        .getByTestId('install-app-dialog')
+        .getByText(/已作为独立应用运行/)
+        .waitFor();
+      await pwaPage.keyboard.press('Escape');
+      await pwaPage.getByTestId('install-app-dialog').waitFor({ state: 'detached' });
+
+      // Reparent back to browser tab: clears standalone window identity and restores install button
+      await pwaPage.evaluate(() => {
+        (window as unknown as { __setDisplayMode?: (m: string) => void }).__setDisplayMode?.(
+          'browser',
+        );
+      });
+      await pwaPage.getByTestId('nav-install-guide-btn').waitFor();
+
+      // 3. Uninstalled normal browser tab in OS fullscreen MUST still show install entry
+      const browserFullscreenCtx = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+      });
+      t.after(() => browserFullscreenCtx.close());
+      await browserFullscreenCtx.addInitScript(() => {
+        const origMatchMedia = window.matchMedia.bind(window);
+        window.matchMedia = (query: string) => {
+          const match = /^\(display-mode:\s*([a-z-]+)\)$/.exec(query);
+          if (!match) return origMatchMedia(query);
+          return {
+            matches: match[1] === 'fullscreen',
+            media: query,
+            onchange: null,
+            addEventListener() {},
+            removeEventListener() {},
+            addListener() {},
+            removeListener() {},
+            dispatchEvent: () => false,
+          } as MediaQueryList;
+        };
+        Object.defineProperty(navigator, 'getInstalledRelatedApps', {
+          configurable: true,
+          value: async () => [],
+        });
+      });
+      const browserFullscreenPage = await browserFullscreenCtx.newPage();
+      await browserFullscreenPage.goto(thread);
+      await browserFullscreenPage.locator('.transcript [data-message-id]').first().waitFor();
+      await browserFullscreenPage.getByTestId('nav-install-guide-btn').waitFor();
+      await browserFullscreenPage.evaluate(() => {
+        const evt = new Event('beforeinstallprompt', { cancelable: true }) as Event & {
+          prompt(): Promise<void>;
+          userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+        };
+        evt.prompt = async () => {};
+        evt.userChoice = Promise.resolve({ outcome: 'dismissed' });
+        window.dispatchEvent(evt);
+      });
+      await browserFullscreenPage.getByTestId('nav-install-pwa-btn').waitFor();
+
+      // 4. Cold fullscreen PWA & normal browser tab detect installed PWA via getInstalledRelatedApps
+      //    and recover when uninstalled on visibilitychange or beforeinstallprompt.
+      const relatedCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      t.after(() => relatedCtx.close());
+      await relatedCtx.addInitScript((originBase: string) => {
+        const w = window as unknown as { __relatedInstalled?: boolean };
+        w.__relatedInstalled = true;
+        const origMatchMedia = window.matchMedia.bind(window);
+        window.matchMedia = (query: string) => {
+          const match = /^\(display-mode:\s*([a-z-]+)\)$/.exec(query);
+          if (!match) return origMatchMedia(query);
+          return {
+            matches: match[1] === 'fullscreen',
+            media: query,
+            onchange: null,
+            addEventListener() {},
+            removeEventListener() {},
+            addListener() {},
+            removeListener() {},
+            dispatchEvent: () => false,
+          } as MediaQueryList;
+        };
+        Object.defineProperty(navigator, 'getInstalledRelatedApps', {
+          configurable: true,
+          value: async () =>
+            w.__relatedInstalled ? [{ platform: 'webapp', id: `${originBase}/` }] : [],
+        });
+      }, base);
+      const relatedPage = await relatedCtx.newPage();
+      await relatedPage.goto(thread);
+      await relatedPage.locator('.transcript [data-message-id]').first().waitFor();
+      await relatedPage.getByTestId('nav-install-guide-btn').waitFor({ state: 'detached' });
+      assert.equal(await relatedPage.getByTestId('nav-install-pwa-btn').count(), 0);
+      await relatedPage.keyboard.press('Control+k');
+      await relatedPage.locator('[data-command-id="install-guide"]').click();
+      await relatedPage
+        .getByTestId('install-app-dialog')
+        .getByText(/此设备已安装 AI Pier/)
+        .waitFor();
+      await relatedPage.keyboard.press('Escape');
+      await relatedPage.getByTestId('install-app-dialog').waitFor({ state: 'detached' });
+
+      // Simulate uninstall + tab returning to foreground: install entry reappears automatically
+      await relatedPage.evaluate(() => {
+        (window as unknown as { __relatedInstalled?: boolean }).__relatedInstalled = false;
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await relatedPage.getByTestId('nav-install-guide-btn').waitFor();
+
+      // 5. Cold fullscreen PWA on older Chromium (<140): launchQueue invocation marks window standalone
+      const launchCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      t.after(() => launchCtx.close());
+      await launchCtx.addInitScript(() => {
+        const w = window as unknown as {
+          launchQueue?: { setConsumer(fn: (params: { targetURL?: string }) => void): void };
+          __launchConsumer?: (params: { targetURL?: string }) => void;
+        };
+        const origMatchMedia = window.matchMedia.bind(window);
+        window.matchMedia = (query: string) => {
+          const match = /^\(display-mode:\s*([a-z-]+)\)$/.exec(query);
+          if (!match) return origMatchMedia(query);
+          return {
+            matches: match[1] === 'fullscreen',
+            media: query,
+            onchange: null,
+            addEventListener() {},
+            removeEventListener() {},
+            addListener() {},
+            removeListener() {},
+            dispatchEvent: () => false,
+          } as MediaQueryList;
+        };
+        Object.defineProperty(navigator, 'getInstalledRelatedApps', {
+          configurable: true,
+          value: async () => [],
+        });
+        Object.defineProperty(window, 'launchQueue', {
+          configurable: true,
+          value: {
+            setConsumer(fn: (params: { targetURL?: string }) => void) {
+              w.__launchConsumer = fn;
+            },
+          },
+        });
+      });
+      const launchPage = await launchCtx.newPage();
+      await launchPage.goto(thread);
+      await launchPage.locator('.transcript [data-message-id]').first().waitFor();
+      await launchPage.getByTestId('nav-install-guide-btn').waitFor();
+      await launchPage.evaluate((url) => {
+        (
+          window as unknown as { __launchConsumer?: (p: { targetURL: string }) => void }
+        ).__launchConsumer?.({ targetURL: url });
+      }, base + '/');
+      await launchPage.getByTestId('nav-install-guide-btn').waitFor({ state: 'detached' });
+      await launchPage.keyboard.press('Control+k');
+      await launchPage.locator('[data-command-id="install-guide"]').click();
+      await launchPage
         .getByTestId('install-app-dialog')
         .getByText(/已作为独立应用运行/)
         .waitFor();
