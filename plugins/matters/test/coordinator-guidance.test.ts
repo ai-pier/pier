@@ -12,17 +12,23 @@ test('coordinator weighs preferences and existing work before opening a child', 
       role: 'coordinator',
       hasMcp,
     });
-    assert.match(hint, /统筹推进与验收.*避免.*重活/);
-    assert.match(hint, /preferences[\s\S]*用户提及.*优先接力/);
-    assert.match(hint, /独立并行.*隔离目录.*可用/);
-    assert.match(hint, /持续可见.*优先用事项会话.*subagent/);
+    assert.match(hint, /保持轻量可响应[\s\S]*默认委派子会话异步执行[\s\S]*并行派发/);
+    assert.match(hint, /matter_context[\s\S]*preferences|pier matter show/);
+    assert.match(hint, /重调研\/写码、隔离目录或切设备模型时/);
+    assert.match(hint, /持续可见或协作接管的交付用事项会话[\s\S]*subagent/);
     assert.doesNotMatch(hint, /必须用|严禁|仅允许|主控直办/);
     if (hasMcp) {
-      assert.match(hint, /session_send.*matter_assign.*归入再续聊.*matter_dispatch/);
-      assert.match(hint, /matter_session_note.*workState="done".*仅用于已完结的成员子会话/);
+      assert.match(hint, /matter_dispatch[\s\S]*session_send[\s\S]*matter_assign/);
+      assert.match(
+        hint,
+        /matter_session_note[\s\S]*workState="done" 仅用于已完结成员，勿用于主控会话/,
+      );
     } else {
-      assert.match(hint, /pier send --as-agent.*pier matter assign.*pier matter dispatch/);
-      assert.match(hint, /pier matter note.*--state done.*仅用于已完结的成员子会话/);
+      assert.match(
+        hint,
+        /pier matter dispatch[\s\S]*pier send --as-agent[\s\S]*pier matter assign/,
+      );
+      assert.match(hint, /pier matter note[\s\S]*--state done 仅用于已完结成员，勿用于主控会话/);
     }
   }
 });

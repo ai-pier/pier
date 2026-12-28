@@ -416,7 +416,7 @@ test('Daemon surfaces Detail.lastFailure, EventStore session.failed, GET /api/cr
         status: 'failed',
         detail: {
           code: 'usage_limit_exceeded',
-          message: 'You’ve hit your usage limit. Try again at Dec 27th, 2026 11:47 AM UTC.',
+          message: 'You’ve hit your usage limit. Try again at Dec 27th, 2099 11:47 AM UTC.',
         },
       },
     },
@@ -566,7 +566,7 @@ test('Daemon surfaces Detail.lastFailure, EventStore session.failed, GET /api/cr
   const detail = (await detailRes.json()) as Detail;
   assert.equal(detail.lastFailure?.kind, 'quota_exhausted');
   assert.equal(detail.lastFailure?.code, 'usage_limit_exceeded');
-  assert.equal(detail.lastFailure?.resetsAt, '2026-12-27T11:47:00.000Z');
+  assert.equal(detail.lastFailure?.resetsAt, '2099-12-27T11:47:00.000Z');
   assert.equal(detail.session.lastFailure?.kind, 'quota_exhausted');
 
   // 2) EventStore emitted session.failed with structured lastFailure in payload.
@@ -577,7 +577,7 @@ test('Daemon surfaces Detail.lastFailure, EventStore session.failed, GET /api/cr
   assert.equal(failedEvent.lastFailure?.kind, 'quota_exhausted');
   assert.equal(
     (failedEvent.payload?.lastFailure as { resetsAt?: string } | undefined)?.resetsAt,
-    '2026-12-27T11:47:00.000Z',
+    '2099-12-27T11:47:00.000Z',
   );
 
   // 3) GET /api/create/catalog exposes codex/native exhaustion while backup-proxy & claude stay healthy.
@@ -593,7 +593,7 @@ test('Daemon surfaces Detail.lastFailure, EventStore session.failed, GET /api/cr
   const claudeNative = catalog.channels.find(
     (ch) => ch.agent === 'claude' && ch.providerId === 'native',
   );
-  assert.equal(codexNative?.exhaustion?.resetsAt, '2026-12-27T11:47:00.000Z');
+  assert.equal(codexNative?.exhaustion?.resetsAt, '2099-12-27T11:47:00.000Z');
   assert.equal(codexBackup?.exhaustion, undefined);
   assert.equal(claudeNative?.exhaustion, undefined);
 

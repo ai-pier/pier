@@ -37,6 +37,7 @@ export interface MarkdownEditorProps {
   readOnly?: boolean;
   disabled?: boolean;
   acceptsFiles?: boolean;
+  acceptsImages?: boolean;
   submitOnEnter: boolean;
   mentionTitles?: readonly string[];
   onChange(nextText: string, caret: number): void;

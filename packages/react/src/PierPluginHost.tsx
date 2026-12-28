@@ -44,12 +44,16 @@ export function usePluginTheme(theme?: PluginTheme) {
 const empty = () => undefined;
 const idle = () => empty;
 
-export function usePluginRuntime(override?: PierWebPluginRuntime) {
+function usePluginRuntimeSnapshot(override?: PierWebPluginRuntime) {
   const provided = useContext(Context);
   const host = override ?? provided;
-  const snapshot = host?.getSnapshot ?? empty;
-  useSyncExternalStore(host?.subscribe ?? idle, snapshot, snapshot);
-  return host;
+  const getSnapshot = host?.getSnapshot ?? empty;
+  const snapshot = useSyncExternalStore(host?.subscribe ?? idle, getSnapshot, getSnapshot);
+  return { host, version: snapshot?.version };
+}
+
+export function usePluginRuntime(override?: PierWebPluginRuntime) {
+  return usePluginRuntimeSnapshot(override).host;
 }
 
 export function usePierPluginHost(optional: true): PierWebPluginRuntime | undefined;
@@ -115,7 +119,11 @@ export function PierPluginHost({
 
 type Handle<C> = void | (() => void) | { update?(next: C): void; dispose?(): void };
 
-export function usePluginMount<C>(mount: (node: HTMLElement, context: C) => Handle<C>, context: C) {
+export function usePluginMount<C>(
+  mount: (node: HTMLElement, context: C) => Handle<C>,
+  context: C,
+  version?: number,
+) {
   const ref = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle<C>>(undefined);
   useLayoutEffect(() => {
@@ -130,7 +138,7 @@ export function usePluginMount<C>(mount: (node: HTMLElement, context: C) => Hand
   useLayoutEffect(() => {
     const current = handle.current;
     if (typeof current !== 'function') current?.update?.(context);
-  }, [context]);
+  }, [context, version]);
   return ref;
 }
 
@@ -138,12 +146,14 @@ function SlotMount({
   slot,
   context,
   theme,
+  version,
 }: {
   slot: RegisteredWebSlot;
   context: unknown;
   theme?: PluginTheme;
+  version?: number;
 }) {
-  const ref = usePluginMount(slot.mount, context);
+  const ref = usePluginMount(slot.mount, context, version);
   return (
     <div
       ref={ref}
@@ -175,7 +185,7 @@ export function PierPluginSlot<K extends PierWebSlot>({
   pluginId,
   context,
 }: PierPluginSlotProps<K>) {
-  const host = usePluginRuntime(override);
+  const { host, version } = usePluginRuntimeSnapshot(override);
   const slotTheme = usePluginTheme(theme);
   return (
     host?.slots
@@ -185,6 +195,7 @@ export function PierPluginSlot<K extends PierWebSlot>({
           key={slot.id}
           slot={slot}
           theme={slotTheme}
+          version={version}
           context={
             context && 'setPluginData' in context && typeof context.setPluginData === 'function'
               ? {

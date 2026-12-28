@@ -3,6 +3,7 @@ import { history } from '@codemirror/commands';
 import { Compartment, EditorState, Prec, Transaction } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { createMarkdownLiveExtensions, mentionTitlesFacet } from './markdown-live-preview.ts';
+import { extractPastedFiles } from './draft-attachments.ts';
 import type { EditorHandle, MarkdownEditorProps } from './MarkdownEditor.tsx';
 
 export interface EditorHandoff {
@@ -82,6 +83,7 @@ export function MarkdownEditorCodeMirror({
   readOnly = false,
   disabled = false,
   acceptsFiles = false,
+  acceptsImages,
   submitOnEnter,
   mentionTitles = emptyMentions,
   onChange,
@@ -116,6 +118,7 @@ export function MarkdownEditorCodeMirror({
     onMentionKeyDown,
     submitOnEnter,
     acceptsFiles,
+    acceptsImages,
     onHandoffConsumed,
   });
   callbacksRef.current = {
@@ -125,6 +128,7 @@ export function MarkdownEditorCodeMirror({
     onMentionKeyDown,
     submitOnEnter,
     acceptsFiles,
+    acceptsImages,
     onHandoffConsumed,
   };
 
@@ -187,7 +191,14 @@ export function MarkdownEditorCodeMirror({
               return callbacksRef.current.onMentionKeyDown?.(event) ?? false;
             },
             paste(event) {
-              if (callbacksRef.current.acceptsFiles && event.clipboardData?.files?.length) {
+              if (
+                callbacksRef.current.acceptsFiles &&
+                event.clipboardData &&
+                extractPastedFiles(
+                  event.clipboardData,
+                  callbacksRef.current.acceptsImages ?? callbacksRef.current.acceptsFiles,
+                ).length > 0
+              ) {
                 return true;
               }
               return false;

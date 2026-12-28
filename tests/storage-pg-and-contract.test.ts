@@ -895,6 +895,8 @@ test(
         { version: 16, name: '016_session_search_index' },
         { version: 17, name: '017_sends_claim_token_and_route_claims' },
         { version: 18, name: '018_session_search_monotonic_version_and_ordering' },
+        { version: 19, name: '019_devices_last_verified_pin' },
+        { version: 20, name: '020_devices_and_invitations_verified_endpoint' },
       ],
     );
 

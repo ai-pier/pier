@@ -2,6 +2,7 @@ import { useCallback, useMemo } from 'react';
 import type { Agent, ProviderProfile } from '@ai-pier/core';
 import { discardImages } from './draft-images.ts';
 import { AttachmentChipList } from './AttachmentChipList.tsx';
+import { extractPastedFiles } from './draft-attachments.ts';
 import { loadDraftSnapshot } from './environment.ts';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
@@ -136,7 +137,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     <form
       ref={formRef}
       onPaste={(e) => {
-        const files = Array.from(e.clipboardData.files);
+        const files = extractPastedFiles(e.clipboardData, detail.acceptsImages);
         if (files.length) {
           e.preventDefault();
           void attach(files);
@@ -220,6 +221,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
         readOnly={voice.active}
         disabled={false}
         acceptsFiles
+        acceptsImages={detail.acceptsImages}
         submitOnEnter
         mentionTitles={picker.mentionTitles}
         onChange={(nextText, caret) => {

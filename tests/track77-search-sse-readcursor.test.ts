@@ -676,9 +676,12 @@ test('P1-2: PostgreSQL v17 -> v18 migration backfills timestamps and message_seq
     ['s-pg-v17'],
   );
 
-  // Now apply v18 migration.
+  // Now apply v18+ migrations.
   const applied = await runPostgresMigrations(runTx, 'public', POSTGRES_MIGRATIONS);
-  assert.deepEqual(applied, [18]);
+  assert.deepEqual(
+    applied,
+    POSTGRES_MIGRATIONS.filter((m) => m.version > 17).map((m) => m.version),
+  );
 
   const pgStorage = new PostgresSessionSearchStorage(
     {

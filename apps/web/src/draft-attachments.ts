@@ -25,6 +25,23 @@ export function isSupportedReplyImage(file: Pick<File, 'type'>): boolean {
   return SUPPORTED_IMAGE_MIMES.has(file.type.toLowerCase());
 }
 
+/**
+ * Extract files from a paste event without swallowing rich-text plain text
+ * when a non-image session receives a mixed (text/plain + synthetic image) clipboard.
+ */
+export function extractPastedFiles(clipboardData: DataTransfer, acceptsImages: boolean): File[] {
+  const files = Array.from(clipboardData.files);
+  if (!files.length) return [];
+  if (
+    !acceptsImages &&
+    clipboardData.getData('text/plain').length > 0 &&
+    files.every((file) => file.type.startsWith('image/'))
+  ) {
+    return [];
+  }
+  return files;
+}
+
 export function partitionSelectedFiles(
   files: readonly File[],
   allowImages: boolean,

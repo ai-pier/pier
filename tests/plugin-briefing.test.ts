@@ -555,7 +555,7 @@ test('Deterministic overdue-backlog hint enforces >=2 independent tracks & >=30m
   const store = new SqliteBriefingStore(dir);
   t.after(() => store.close());
 
-  let nowMs = Date.parse('2026-12-24T12:00:00.000Z');
+  let nowMs = Date.now();
   let attentionItems: Array<{
     id: string;
     source: string;
@@ -1600,7 +1600,7 @@ test('Cold-start activateOverview immediately reconciles live /api/attention bac
   const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-reconcile-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  let nowMs = Date.parse('2026-12-24T12:00:00.000Z');
+  let nowMs = Date.now();
   const sessions: NativeSession[] = [
     {
       nativeId: 's-wait-1',

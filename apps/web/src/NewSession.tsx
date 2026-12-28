@@ -1,6 +1,7 @@
 import { nativeProviderId } from '@ai-pier/core';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { AttachmentChipList } from './AttachmentChipList.tsx';
+import { extractPastedFiles } from './draft-attachments.ts';
 import { discardImages } from './draft-images.ts';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
@@ -172,7 +173,7 @@ export function NewSession(props: NewSessionProps) {
             void (visibleFailedSend ? retryFailedSubmit() : submit());
           }}
           onPaste={(event) => {
-            const files = Array.from(event.clipboardData.files);
+            const files = extractPastedFiles(event.clipboardData, !deviceId);
             if (files.length) {
               event.preventDefault();
               void add(files);
@@ -259,6 +260,7 @@ export function NewSession(props: NewSessionProps) {
               readOnly={voice.active}
               disabled={busy}
               acceptsFiles
+              acceptsImages={!deviceId}
               submitOnEnter
               mentionTitles={picker.mentionTitles}
               placeholder={
