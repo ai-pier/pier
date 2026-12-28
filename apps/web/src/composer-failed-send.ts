@@ -18,6 +18,7 @@ import {
 import {
   SEND_IN_PROGRESS_CODE,
   formatSendInProgressSummary,
+  isSameOperationInFlightRecord,
   isSameOperationInProgressError,
   parseSendInProgressDetails,
 } from './send-in-progress-details.ts';
@@ -168,7 +169,8 @@ export function buildFailedSendRecord(
       ? parseBrokerBlockingDetails(error.details)
       : undefined;
   const sendInProgress =
-    code === SEND_IN_PROGRESS_CODE && error instanceof PierClientError
+    (code === SEND_IN_PROGRESS_CODE || code === DELIVERY_UNKNOWN_CODE) &&
+    error instanceof PierClientError
       ? parseSendInProgressDetails(error.details)
       : undefined;
   const boundCwd =
@@ -212,6 +214,7 @@ export function buildCancelledInProgressFailedSend(
     activeOperation: {
       operationId: requestId,
       sameOperation: true,
+      inFlight: true,
       kind: operation.kind,
       ...(startedAt ? { startedAt } : {}),
       ...(elapsedMs !== undefined ? { elapsedMs } : {}),
@@ -222,7 +225,7 @@ export function buildCancelledInProgressFailedSend(
       fromCancelledPending: true,
       elapsedMs,
     }),
-    code: SEND_IN_PROGRESS_CODE,
+    code: DELIVERY_UNKNOWN_CODE,
     at: nowMs,
     requestId,
     sendInProgress,
@@ -323,23 +326,30 @@ export function resolveActiveFailedSend(input: {
   draft: Draft;
   delivered: boolean;
   recorded?: Pick<Operation, 'state' | 'kind' | 'recordedAt'>;
+  needsVerification?: boolean;
+  pendingReconcileBanner?: FailedSendRecord;
   locale: 'zh' | 'en';
 }): FailedSendRecord | undefined {
-  const { draft, delivered, recorded, locale } = input;
-  if (delivered) return undefined;
+  const { draft, delivered, recorded, needsVerification, pendingReconcileBanner, locale } = input;
+  if (delivered) return pendingReconcileBanner;
+  if (needsVerification) {
+    // Once `/api/operations/:id` confirms `unknown`, never show an optimistic in-flight banner.
+    if (isSameOperationInFlightRecord(draft.failedSend)) return undefined;
+    return draft.failedSend;
+  }
   if (draft.requestId && recorded?.state === 'submitted') {
     const existing = draft.failedSend;
     if (
-      existing?.code === SEND_IN_PROGRESS_CODE &&
+      existing &&
       existing.requestId === draft.requestId &&
-      existing.sendInProgress?.activeOperation.sameOperation
+      isSameOperationInFlightRecord(existing)
     ) {
-      if (!existing.sendInProgress.activeOperation.startedAt && recorded.recordedAt) {
+      if (!existing.sendInProgress?.activeOperation.startedAt && recorded.recordedAt) {
         return {
           ...existing,
           sendInProgress: {
             activeOperation: {
-              ...existing.sendInProgress.activeOperation,
+              ...existing.sendInProgress!.activeOperation,
               startedAt: recorded.recordedAt,
             },
           },
@@ -349,7 +359,68 @@ export function resolveActiveFailedSend(input: {
     }
     return buildCancelledInProgressFailedSend(recorded, locale, draft.requestId);
   }
-  return draft.failedSend;
+  return draft.failedSend ?? pendingReconcileBanner;
+}
+
+/**
+ * When `/api/operations/:id` transitions an in-flight operation to `unknown`, overwrite any
+ * optimistic `inFlight` failedSend metadata with a plain `delivery_unknown` record so reloads
+ * and live UI immediately surface the standard verification recovery flow.
+ */
+export function downgradeInFlightToUnknown(
+  id: string,
+  requestId: string,
+  recordedError: { code?: string; message?: string } | undefined,
+  locale: 'zh' | 'en',
+  expectedNamespace?: string,
+): void {
+  if (!matchesStorageNamespace(expectedNamespace)) return;
+  const current = loadDraft(id);
+  if (current.requestId !== requestId) return;
+  if (
+    current.failedSend?.code === DELIVERY_UNKNOWN_CODE &&
+    current.failedSend.requestId === requestId &&
+    !current.failedSend.sendInProgress &&
+    !current.failedSend.fromCancelledPending
+  ) {
+    return;
+  }
+  const fallbackMessage =
+    locale === 'en'
+      ? 'Delivery outcome unknown. Verify before resending.'
+      : '未收到确切回执，请核对送达状态后再重试。';
+  safeWriteComposerDraft(
+    id,
+    {
+      ...current,
+      failedSend: {
+        message: recordedError?.message?.trim() || fallbackMessage,
+        code: DELIVERY_UNKNOWN_CODE,
+        at: Date.now(),
+        requestId,
+      },
+    },
+    'downgrade in-flight to delivery_unknown',
+  );
+}
+
+/** Clear an independent cancelled-request reconciliation marker without touching the user's draft. */
+export function clearPendingReconcile(
+  id: string,
+  requestId: string,
+  expectedNamespace?: string,
+): void {
+  if (!matchesStorageNamespace(expectedNamespace)) return;
+  const current = loadDraft(id);
+  if (current.pendingReconcile?.requestId !== requestId) return;
+  safeWriteComposerDraft(
+    id,
+    {
+      ...current,
+      pendingReconcile: undefined,
+    },
+    'pendingReconcile cleanup',
+  );
 }
 
 export function releaseMissingOperationLock(
@@ -360,11 +431,9 @@ export function releaseMissingOperationLock(
   if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
   if (current.requestId !== requestId) return;
-  if (current.failedSend?.code === DELIVERY_UNKNOWN_CODE) return;
-  const clearSameOpBanner =
-    current.failedSend?.code === SEND_IN_PROGRESS_CODE &&
-    current.failedSend.requestId === requestId &&
-    current.failedSend.sendInProgress?.activeOperation.sameOperation === true;
+  const isInFlightRecord = isSameOperationInFlightRecord(current.failedSend);
+  if (current.failedSend?.code === DELIVERY_UNKNOWN_CODE && !isInFlightRecord) return;
+  const clearSameOpBanner = isInFlightRecord && current.failedSend?.requestId === requestId;
   safeWriteComposerDraft(
     id,
     {

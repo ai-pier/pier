@@ -79,6 +79,12 @@ export interface FailedSendRecord {
   deviceId?: string;
 }
 
+export interface PendingReconcileRecord {
+  requestId: string;
+  at: number;
+  textPreview?: string;
+}
+
 export interface Draft {
   receiptClientId?: string;
   queued?: boolean;
@@ -91,6 +97,10 @@ export interface Draft {
   /** Original user-authored text before formatting attachments (used for sent-draft restore). */
   rawText?: string;
   requestId?: string;
+  /** Normalized content signature of the draft bound to `requestId`, guarding user edits on settle. */
+  requestDraftSignature?: string;
+  /** Cancelled in-flight request reconciled independently when the user already typed a new draft. */
+  pendingReconcile?: PendingReconcileRecord;
   forkRequestId?: string;
   requestSettings?: ReplySettings | null;
   requestDelivery?: TurnDelivery;
@@ -104,6 +114,7 @@ export interface Draft {
 /** Single source of truth for clearing transient send-request envelope fields on a Draft. */
 export const EMPTY_REQUEST_ENVELOPE = Object.freeze({
   requestId: undefined,
+  requestDraftSignature: undefined,
   requestSettings: undefined,
   requestDelivery: undefined,
   requestSendNowIfBusy: undefined,
@@ -199,6 +210,27 @@ export function parseFailedSend(input: unknown): FailedSendRecord | undefined {
   };
 }
 
+export function parsePendingReconcile(input: unknown): PendingReconcileRecord | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const candidate = input as Record<string, unknown>;
+  const requestId =
+    typeof candidate.requestId === 'string' && candidate.requestId.trim()
+      ? candidate.requestId.trim()
+      : undefined;
+  const at =
+    typeof candidate.at === 'number' && Number.isFinite(candidate.at) ? candidate.at : undefined;
+  if (!requestId || at === undefined) return undefined;
+  const textPreview =
+    typeof candidate.textPreview === 'string' && candidate.textPreview.trim()
+      ? candidate.textPreview.trim().slice(0, 120)
+      : undefined;
+  return {
+    requestId,
+    at,
+    ...(textPreview ? { textPreview } : {}),
+  };
+}
+
 export function parseDraftRecord(raw: string): Draft | undefined {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -233,6 +265,11 @@ export function parseDraftRecord(raw: string): Draft | undefined {
       attachments: parseDraftAttachments(parsed.attachments),
       mentions: draftMentions(parsed.mentions),
       requestId,
+      requestDraftSignature:
+        requestId && typeof parsed.requestDraftSignature === 'string'
+          ? parsed.requestDraftSignature
+          : undefined,
+      pendingReconcile: parsePendingReconcile(parsed.pendingReconcile),
       forkRequestId:
         typeof parsed.forkRequestId === 'string' && parsed.forkRequestId.trim()
           ? parsed.forkRequestId
@@ -285,7 +322,8 @@ export function hasDraftContent(draft: Draft): boolean {
     draft.attachments?.length ||
     draft.mentions?.length ||
     draft.settings ||
-    draft.failedSend,
+    draft.failedSend ||
+    draft.pendingReconcile,
   );
 }
 

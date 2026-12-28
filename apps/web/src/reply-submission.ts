@@ -208,12 +208,14 @@ export function resolveReplySubmission(
   };
 }
 
+/**
+ * Lock-escape queue delivery MUST use daemon-side `{ mode: 'queue' }` (no `turnId`) so the
+ * daemon hits `explicitDaemonQueue` and bypasses `journal.dispatch()` completely.
+ */
 export function resolveForcedQueueDelivery(input: {
-  canDaemonQueue: boolean;
-  queueableTurnId?: string;
+  canDaemonQueueEscape: boolean;
   fallback?: TurnDelivery;
 }): TurnDelivery | undefined {
-  if (input.canDaemonQueue) return { mode: 'queue' };
-  if (input.queueableTurnId) return { mode: 'queue', turnId: input.queueableTurnId };
+  if (input.canDaemonQueueEscape) return { mode: 'queue' };
   return input.fallback;
 }

@@ -9,6 +9,7 @@ import type { DraftImage } from './draft-images.ts';
 import type { PersistedDraftAttachment } from './draft-attachments.ts';
 import { CLEARED_REQUEST_ENVELOPE, EMPTY_REQUEST_ENVELOPE, type Draft } from './draft-schema.ts';
 import { combineDraftText } from './draft-events.ts';
+import { computeDraftContentSignature } from './send-in-progress-details.ts';
 
 /** After this grace period, even a `clientId === requestId` syncing copy gets manual controls. */
 export const SYNC_ACTION_GRACE_MS = 5_000;
@@ -475,15 +476,39 @@ export function buildRestoredComposerDraft(
 ): Draft {
   const preserveRequestId = options?.preserveRequestId === true;
   // Pending send cancellation when the editable draft still owns this exact requestId:
-  // unlock the draft in place without duplicating its text or injecting formatted attachments.
+  // unlock or keep locked in place without duplicating its text or injecting formatted attachments.
   if (current.requestId === payload.requestId) {
-    return {
+    const nextDraft: Draft = {
       ...current,
       text: current.text || payload.text,
       mentions: mergeMentions(current.mentions, payload.mentions),
       images: mergeDraftImages(current.images, payload.images),
       attachments: mergeDraftAttachments(current.attachments, payload.attachments),
       ...(preserveRequestId ? { failedSend: undefined } : CLEARED_REQUEST_ENVELOPE),
+    };
+    return preserveRequestId
+      ? { ...nextDraft, requestDraftSignature: computeDraftContentSignature(nextDraft) }
+      : nextDraft;
+  }
+
+  const hasCurrentPayload = Boolean(
+    current.text.trim() ||
+    current.images?.length ||
+    current.attachments?.length ||
+    current.mentions?.length,
+  );
+  // When cancelling an in-flight send while the user has ALREADY started typing an unrelated
+  // new draft in the composer, NEVER merge the cancelled text or bind the cancelled requestId
+  // onto the new draft — otherwise settling the cancelled operation would wipe the user's work.
+  if (preserveRequestId && hasCurrentPayload) {
+    const preview = payload.text.trim().slice(0, 120);
+    return {
+      ...current,
+      pendingReconcile: {
+        requestId: payload.requestId,
+        at: Date.now(),
+        ...(preview ? { textPreview: preview } : {}),
+      },
     };
   }
 
@@ -496,7 +521,7 @@ export function buildRestoredComposerDraft(
       ? existingText
       : combineDraftText(existingText, restoredText);
 
-  return {
+  const restoredDraft: Draft = {
     ...current,
     text: nextText,
     mentions: mergeMentions(current.mentions, payload.mentions),
@@ -505,4 +530,7 @@ export function buildRestoredComposerDraft(
     ...(preserveRequestId ? { requestId: payload.requestId } : EMPTY_REQUEST_ENVELOPE),
     ...(current.failedSend?.requestId === payload.requestId ? { failedSend: undefined } : {}),
   };
+  return preserveRequestId
+    ? { ...restoredDraft, requestDraftSignature: computeDraftContentSignature(restoredDraft) }
+    : restoredDraft;
 }

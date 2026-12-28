@@ -57,6 +57,12 @@ export function deriveComposerQueueState(input: {
     Boolean(detail.approvals?.some((approval) => !approval.outcome)) ||
     Boolean(detail.pendingQuestions?.length);
   const canSteer = Boolean(steerableTurnId) && !pendingFork;
+  /**
+   * True when the session supports durable daemon-side queuing (`delivery: { mode: 'queue' }`
+   * without `turnId`), independent of native `queueableTurnId`. Used by the 409 lock-escape
+   * button to bypass `journal.dispatch()` reliably even when both queue types exist.
+   */
+  const canDaemonQueueEscape = Boolean(detail.queueable && !pendingFork);
   const canDaemonQueue = Boolean(
     detail.queueable && !queueableTurnId && (busyActivity || occupied) && !pendingFork,
   );
@@ -103,6 +109,7 @@ export function deriveComposerQueueState(input: {
     hasPendingInteraction,
     canSteer,
     canDaemonQueue,
+    canDaemonQueueEscape,
     canQueue,
     canInterruptSend,
     canDirectInsert,

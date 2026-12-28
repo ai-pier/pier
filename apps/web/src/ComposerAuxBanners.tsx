@@ -7,8 +7,9 @@ import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
 import { SessionQueueBar, type SessionQueueBarProps } from './SessionQueueBar.tsx';
 import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
 import {
-  SEND_IN_PROGRESS_CODE,
   formatSendInProgressSummary,
+  isSameOperationInFlightRecord,
+  isSendInProgressBannerRecord,
   resolveLiveElapsedMs,
 } from './send-in-progress-details.ts';
 import type { FailedSendRecord } from './environment.ts';
@@ -232,9 +233,9 @@ export function ComposerFailedSendBanner({
   onRefreshStatus?(): void;
   onDismiss(): void;
 }) {
-  const isSendInProgress = failedSend.code === SEND_IN_PROGRESS_CODE;
+  const isSendInProgress = isSendInProgressBannerRecord(failedSend);
   const sendInProgress = failedSend.sendInProgress;
-  const sameOperation = isSendInProgress && sendInProgress?.activeOperation.sameOperation === true;
+  const sameOperation = isSameOperationInFlightRecord(failedSend);
   const liveElapsedMs = isSendInProgress
     ? resolveLiveElapsedMs(sendInProgress, failedSend.at)
     : undefined;

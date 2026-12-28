@@ -10,15 +10,10 @@ import type {
   SessionVisibility,
   ShareMode,
 } from '@ai-pier/core';
-import {
-  isPermissionModeWithinCeiling,
-  isSameOperationInProgressDetails,
-  PierError,
-  sessionTitleLimits,
-} from '@ai-pier/core';
+import { isPermissionModeWithinCeiling, PierError, sessionTitleLimits } from '@ai-pier/core';
 import {
   activeSendSnapshotFromRow,
-  buildSendInProgressError,
+  buildSameOperationInFlightError,
   type ActiveOperationCallerContext,
 } from './send-in-progress.ts';
 import { classifySendFailureCode } from './send-failure-diagnostics.ts';
@@ -41,6 +36,8 @@ export interface JournalSendEntry {
   claim_token?: string | null;
   delivery_mode?: string | null;
   principal_id?: string | null;
+  owner_instance_id?: string | null;
+  lease_expires_at?: number | string | null;
 }
 
 export const journalOperationChannel = channel('ai-pier.operation');
@@ -62,15 +59,7 @@ export const TRANSIENT_PRE_DELIVERY_JOURNAL_CODES: ReadonlySet<string> = new Set
 ]);
 
 export function isTransientPreDeliveryJournalError(error: unknown): boolean {
-  if (!(error instanceof PierError) || !TRANSIENT_PRE_DELIVERY_JOURNAL_CODES.has(error.code)) {
-    return false;
-  }
-  // A `send_in_progress` with `sameOperation: true` means this exact requestId is ALREADY
-  // durably claimed (`submitted`) on the server; never release its route or transient claim.
-  if (error.code === 'send_in_progress' && isSameOperationInProgressDetails(error.details)) {
-    return false;
-  }
-  return true;
+  return error instanceof PierError && TRANSIENT_PRE_DELIVERY_JOURNAL_CODES.has(error.code);
 }
 
 export function isRetryableLegacyFailedEntry(row: JournalSendEntry): boolean {
@@ -390,8 +379,11 @@ export function assertRecallMatches(
 
 export function resolveRecalledEntry(
   row: JournalSendEntry,
-  recalledId?: string,
-  caller?: ActiveOperationCallerContext,
+  options?: {
+    recalledId: string;
+    caller?: ActiveOperationCallerContext;
+    liveOwner: boolean;
+  },
 ): Receipt {
   if (row.state === 'completed') return JSON.parse(row.result!) as Receipt;
   if (row.state === 'failed' || row.state === 'unknown') {
@@ -403,10 +395,10 @@ export function resolveRecalledEntry(
     };
     throw new PierError(saved.code, saved.message, saved.status, undefined, saved.details);
   }
-  if (recalledId) {
-    throw buildSendInProgressError(
-      activeSendSnapshotFromRow(recalledId, row),
-      caller ?? { requestId: recalledId },
+  if (options?.liveOwner) {
+    throw buildSameOperationInFlightError(
+      activeSendSnapshotFromRow(options.recalledId, row),
+      options.caller ?? { requestId: options.recalledId },
     );
   }
   throw new PierError(

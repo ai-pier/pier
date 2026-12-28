@@ -9,7 +9,9 @@ export interface SendInProgressActiveOperation {
   operationId?: string;
   /** True when the incoming `requestId` matches the active `submitted` operation. */
   sameOperation: boolean;
-  /** Operation kind when known (e.g. `'message'`, `'create'`, `'fork'`). */
+  /** True when the active operation is verified live in-flight on a lock/lease holder. */
+  inFlight?: boolean;
+  /** Operation kind when known (e.g. `'message'`, `'fork'`, `'interrupt'`). */
   kind?: Operation['kind'];
   /** Delivery mode of the active send when known (`'start' | 'steer' | 'queue'`). */
   deliveryMode?: ActiveOperationDeliveryMode;
@@ -43,6 +45,7 @@ export function parseSendInProgressDetails(details: unknown): SendInProgressDeta
     typeof candidate.operationId === 'string' && candidate.operationId.trim()
       ? candidate.operationId.trim()
       : undefined;
+  const inFlight = typeof candidate.inFlight === 'boolean' ? candidate.inFlight : undefined;
   const kind =
     typeof candidate.kind === 'string' && VALID_KINDS.has(candidate.kind as Operation['kind'])
       ? (candidate.kind as Operation['kind'])
@@ -67,6 +70,7 @@ export function parseSendInProgressDetails(details: unknown): SendInProgressDeta
     activeOperation: {
       ...(operationId !== undefined ? { operationId } : {}),
       sameOperation: candidate.sameOperation,
+      ...(inFlight !== undefined ? { inFlight } : {}),
       ...(kind !== undefined ? { kind } : {}),
       ...(deliveryMode !== undefined ? { deliveryMode } : {}),
       ...(startedAt !== undefined ? { startedAt } : {}),
@@ -77,4 +81,9 @@ export function parseSendInProgressDetails(details: unknown): SendInProgressDeta
 
 export function isSameOperationInProgressDetails(details: unknown): boolean {
   return parseSendInProgressDetails(details)?.activeOperation.sameOperation === true;
+}
+
+export function isSameOperationInFlightDetails(details: unknown): boolean {
+  const active = parseSendInProgressDetails(details)?.activeOperation;
+  return active?.sameOperation === true && active.inFlight === true;
 }

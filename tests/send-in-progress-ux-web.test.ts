@@ -5,27 +5,40 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { type Adapter, type Message, type NativeSession } from '../packages/core/src/index.ts';
+import {
+  PierError,
+  type Adapter,
+  type Detail,
+  type Message,
+  type NativeSession,
+} from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
+  DELIVERY_UNKNOWN_CODE,
   buildCancelledInProgressFailedSend,
   buildFailedSendRecord,
   isDeliveryUnknownError,
   shouldKeepRequestIdOnFailure,
 } from '../apps/web/src/composer-failed-send.ts';
-import { parseFailedSend } from '../apps/web/src/draft-schema.ts';
+import { deriveComposerRecovery } from '../apps/web/src/composer-recovery.ts';
+import { deriveComposerQueueState } from '../apps/web/src/composer-send-state.ts';
+import { parseFailedSend, type Draft } from '../apps/web/src/draft-schema.ts';
+import { resolveForcedQueueDelivery } from '../apps/web/src/reply-submission.ts';
 import {
   SEND_IN_PROGRESS_CODE,
   formatSendInProgressSummary,
+  isSameOperationInFlightRecord,
   isSameOperationInProgressError,
 } from '../apps/web/src/send-in-progress-details.ts';
+import { buildRestoredComposerDraft } from '../apps/web/src/submission-reconcile.ts';
 
-test('frontend failure classification: sameOperation 409 send_in_progress retains requestId while other-operation 409 releases it', () => {
+test('frontend unit: sameOperation delivery_unknown, recovery state machine, non-destructive cancel, and dual-queue escape', () => {
+  // 1. Same-operation in-flight returns backward-compatible 409 delivery_unknown + activeOperation { sameOperation: true, inFlight: true }
   const sameOpErr = new PierClientError(
-    SEND_IN_PROGRESS_CODE,
+    DELIVERY_UNKNOWN_CODE,
     '这条消息正在等待引擎接收，请勿重复发送',
     409,
     'req-same-1',
@@ -33,6 +46,7 @@ test('frontend failure classification: sameOperation 409 send_in_progress retain
       activeOperation: {
         operationId: 'req-same-1',
         sameOperation: true,
+        inFlight: true,
         kind: 'message',
         deliveryMode: 'steer',
         startedAt: '2026-12-28T14:43:00.000Z',
@@ -41,15 +55,15 @@ test('frontend failure classification: sameOperation 409 send_in_progress retain
     },
   );
   assert.equal(isSameOperationInProgressError(sameOpErr), true);
-  assert.equal(isDeliveryUnknownError(sameOpErr), false);
+  assert.equal(isDeliveryUnknownError(sameOpErr), true);
   assert.equal(shouldKeepRequestIdOnFailure(sameOpErr), true);
 
   const sameRecord = buildFailedSendRecord(sameOpErr, 'zh', 'req-same-1');
-  assert.equal(sameRecord.code, SEND_IN_PROGRESS_CODE);
-  assert.equal(sameRecord.sendInProgress?.activeOperation.sameOperation, true);
+  assert.equal(sameRecord.code, DELIVERY_UNKNOWN_CODE);
+  assert.equal(isSameOperationInFlightRecord(sameRecord), true);
   assert.equal(sameRecord.sendInProgress?.activeOperation.deliveryMode, 'steer');
   const reparsed = parseFailedSend(JSON.parse(JSON.stringify(sameRecord)));
-  assert.equal(reparsed?.sendInProgress?.activeOperation.sameOperation, true);
+  assert.equal(isSameOperationInFlightRecord(reparsed), true);
   assert.equal(reparsed?.sendInProgress?.activeOperation.operationId, 'req-same-1');
 
   const zhSameSummary = formatSendInProgressSummary(sameRecord.sendInProgress, false);
@@ -59,6 +73,7 @@ test('frontend failure classification: sameOperation 409 send_in_progress retain
   assert.match(enSameSummary, /waiting for the engine to accept it/i);
   assert.match(enSameSummary, /42s/);
 
+  // 2. Other-operation contention returns 409 send_in_progress -> releases requestId for retry / queue escape
   const otherOpErr = new PierClientError(
     SEND_IN_PROGRESS_CODE,
     '这段会话正在处理另一次操作',
@@ -68,6 +83,7 @@ test('frontend failure classification: sameOperation 409 send_in_progress retain
       activeOperation: {
         operationId: 'req-old-1',
         sameOperation: false,
+        inFlight: true,
         kind: 'message',
         deliveryMode: 'steer',
         elapsedMs: 18_000,
@@ -81,18 +97,99 @@ test('frontend failure classification: sameOperation 409 send_in_progress retain
   assert.match(zhOtherSummary, /上一条消息正在等待引擎接收/);
   assert.match(zhOtherSummary, /18 秒/);
 
+  // 3. P1-6: Unified deriveComposerRecovery() locks send while `submitted`, flips immediately on `unknown`
+  const whileSubmitted = deriveComposerRecovery({
+    hasRequestId: true,
+    delivered: false,
+    hasLocalAttempt: true,
+    localUnknown: true,
+    sameOperationInFlight: true,
+    recordedState: 'submitted',
+    recoveryIsError: false,
+    recoveryIsFetching: false,
+    stale: false,
+  });
+  assert.equal(whileSubmitted.locked, true);
+  assert.equal(whileSubmitted.inFlightActive, true);
+  assert.equal(whileSubmitted.needsVerification, false);
+
+  const afterUnknown = deriveComposerRecovery({
+    hasRequestId: true,
+    delivered: false,
+    hasLocalAttempt: false,
+    localUnknown: true,
+    sameOperationInFlight: true,
+    recordedState: 'unknown',
+    recoveryIsError: false,
+    recoveryIsFetching: false,
+    stale: false,
+  });
+  assert.equal(afterUnknown.locked, true);
+  assert.equal(afterUnknown.inFlightActive, false);
+  assert.equal(afterUnknown.needsVerification, true);
+  assert.equal(afterUnknown.canConfirmUndelivered, true);
+
+  // 4. P1-2: Cancelling in-flight send when composer already has a newer unrelated draft NEVER merges or binds requestId
+  const currentWithNewDraft: Draft = { text: 'new unrelated draft' };
+  const afterCancel = buildRestoredComposerDraft(
+    currentWithNewDraft,
+    { requestId: 'req-cancelled-orig', text: 'review-original' },
+    { preserveRequestId: true },
+  );
+  assert.equal(afterCancel.text, 'new unrelated draft');
+  assert.equal(afterCancel.requestId, undefined);
+  assert.equal(afterCancel.pendingReconcile?.requestId, 'req-cancelled-orig');
+
   const cancelled = buildCancelledInProgressFailedSend(
     { kind: 'message', recordedAt: new Date(Date.now() - 12_000).toISOString() },
     'zh',
     'req-cancelled-1',
   );
+  assert.equal(cancelled.code, DELIVERY_UNKNOWN_CODE);
   assert.equal(cancelled.fromCancelledPending, true);
-  assert.equal(cancelled.sendInProgress?.activeOperation.sameOperation, true);
+  assert.equal(isSameOperationInFlightRecord(cancelled), true);
   assert.match(cancelled.message, /原消息已在服务端等待引擎接收/);
+
+  // 5. P1-7: Dual-queue capability (`queueable: true` + `queueableTurnId`) exposes `canDaemonQueueEscape: true`
+  //    and resolves forced queue delivery to `{ mode: 'queue' }` WITHOUT `turnId`.
+  const dualQueueDetail = {
+    session: {
+      id: 's1',
+      nativeId: 'n1',
+      agent: 'codex',
+      title: 't',
+      cwd: '/tmp',
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'running' },
+    },
+    messages: [],
+    access: { mode: 'reply' },
+    steerableTurnId: 'turn-1',
+    queueableTurnId: 'turn-1',
+    queueable: true,
+  } as unknown as Detail;
+  const dualState = deriveComposerQueueState({
+    detail: dualQueueDetail,
+    pendingFork: false,
+    preferredMode: 'steer',
+  });
+  assert.equal(dualState.canDaemonQueueEscape, true);
+  assert.deepEqual(
+    resolveForcedQueueDelivery({ canDaemonQueueEscape: dualState.canDaemonQueueEscape }),
+    { mode: 'queue' },
+  );
+
+  // Native-queue-only (`queueable: false`, `queueableTurnId: 'turn-1'`) MUST NOT promise lock-bypass queue escape
+  const nativeOnlyState = deriveComposerQueueState({
+    detail: { ...dualQueueDetail, queueable: false },
+    pendingFork: false,
+    preferredMode: 'steer',
+  });
+  assert.equal(nativeOnlyState.canDaemonQueueEscape, false);
 });
 
 test(
-  'Chromium E2E: cancelled long steer reconciles automatically without double-send, other-op 409 offers 1-click queue escape, and 390px light/dark renders without overflow',
+  'Chromium E2E: cancelled long steer preserves new draft & locks main send, unknown transitions immediately to standard recovery, dual-queue 1-click escape bypasses lock, and 390px light/dark renders cleanly',
   { timeout: 60_000 },
   async (t) => {
     const state = await mkdtemp(join(tmpdir(), 'pier-sip-web-'));
@@ -113,6 +210,7 @@ test(
     };
 
     let releaseHeldSend: (() => void) | undefined;
+    let rejectHeldSend: ((err: Error) => void) | undefined;
     let holdNextSend = false;
     const deliveredTexts: string[] = [];
 
@@ -133,14 +231,17 @@ test(
           messages: [...messages],
           access: { mode: 'reply' },
           steerableTurnId: 'turn-running-1',
+          // Exercise P1-7: BOTH native `queueableTurnId` AND daemon `queueable: true` are present!
+          queueableTurnId: 'turn-running-1',
         };
       },
       async send(id, text, _images, _settings, context) {
         deliveredTexts.push(text);
         if (holdNextSend) {
           holdNextSend = false;
-          await new Promise<void>((resolveSend) => {
+          await new Promise<void>((resolveSend, rejectSend) => {
             releaseHeldSend = resolveSend;
+            rejectHeldSend = rejectSend;
           });
         }
         messages.push({
@@ -192,36 +293,78 @@ test(
       `${base}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(publicId)}`,
     );
     const replyInput = page.getByTestId('reply-input');
+    const sendBtn = page.getByTestId('send');
     await replyInput.waitFor();
 
-    // ---- Scenario 1: Cancel an in-flight steer that is still `submitted` on the server ----
+    // ---- Scenario 1 (P1-6): Cancel in-flight steer (empty composer) -> submitted locks main send -> completes & clears ----
     holdNextSend = true;
     await replyInput.fill('oge 长耗时插入消息');
-    await page.getByTestId('send').click();
+    await sendBtn.click();
 
-    // Wait for pending preview and click Cancel while server holds the steer send
     const cancelBtn = page.getByTestId('submission-cancel');
     await cancelBtn.waitFor();
     await cancelBtn.click();
 
-    // Composer should reconcile `/api/operations/:id` -> `submitted`, show gentle info banner
-    // WITHOUT a blind retry button, and keep draft locked against double-send.
     const banner = page.getByTestId('failed-send-banner');
     await banner.waitFor();
-    await page.getByTestId('failed-send-reason').waitFor();
     const bannerText = await page.getByTestId('failed-send-reason').textContent();
     assert.match(bannerText ?? '', /等待引擎接收/);
     assert.equal(await page.getByTestId('failed-send-retry').count(), 0);
     await page.getByTestId('failed-send-refresh-status').waitFor();
+    // Main send button MUST stay disabled while server holds `submitted` (P1-6)
+    assert.equal(
+      await sendBtn.isDisabled(),
+      true,
+      'main send button must stay locked during submitted',
+    );
 
-    // Release the held server send -> polling reconciles `completed` and clears draft + banner automatically!
-    assert.ok(releaseHeldSend, 'server must have received the first steer send');
+    assert.ok(releaseHeldSend);
     releaseHeldSend();
     await banner.waitFor({ state: 'hidden' });
     assert.equal((await replyInput.textContent())?.trim() ?? '', '');
     assert.deepEqual(deliveredTexts, ['oge 长耗时插入消息']);
 
-    // ---- Scenario 2: Another operation holds the lock -> 409 send_in_progress -> 1-click "改为排队发送" ----
+    // ---- Scenario 2 (P1-2): Cancel in-flight steer while user already typed a NEW draft -> ZERO loss or merge ----
+    holdNextSend = true;
+    await replyInput.fill('review-original');
+    await sendBtn.click();
+    await cancelBtn.waitFor();
+    // Type unrelated new draft while first send is in-flight
+    await replyInput.fill('new unrelated draft');
+    await cancelBtn.click();
+    await banner.waitFor();
+    assert.equal((await replyInput.textContent())?.trim(), 'new unrelated draft');
+    // Release original send -> independent reconciliation clears banner and NEVER touches 'new unrelated draft'!
+    releaseHeldSend!();
+    await banner.waitFor({ state: 'hidden' });
+    assert.equal(
+      (await replyInput.textContent())?.trim(),
+      'new unrelated draft',
+      'settling cancelled operation MUST NOT wipe user new draft',
+    );
+    await replyInput.fill('');
+
+    // ---- Scenario 3 (P1-6): Submitted transitions to `unknown` -> immediately flips to standard recovery alert even after reload ----
+    holdNextSend = true;
+    await replyInput.fill('可能失联的消息');
+    await sendBtn.click();
+    await cancelBtn.waitFor();
+    await cancelBtn.click();
+    await banner.waitFor();
+    // Fail the held send with delivery_unknown so journal transitions `submitted` -> `unknown`
+    rejectHeldSend!(new PierError('delivery_unknown', '连接断开未获回执', 502));
+    const recoveryAlert = page.getByTestId('recovery-alert');
+    await recoveryAlert.waitFor();
+    assert.equal(await banner.count(), 0, 'optimistic in-flight banner must disappear on unknown');
+    // Reload page -> standard recovery alert remains (never reverts to optimistic in-flight banner)
+    await page.reload();
+    await recoveryAlert.waitFor();
+    assert.equal(await banner.count(), 0);
+    await page.getByRole('button', { name: '已核对未送达，重新编辑' }).click();
+    await recoveryAlert.waitFor({ state: 'hidden' });
+    await replyInput.fill('');
+
+    // ---- Scenario 4 (P1-7): Dual-queue session (`queueable: true` + `queueableTurnId`) -> 409 -> 1-click "改为排队发送" sends `{ mode: 'queue' }` without turnId ----
     holdNextSend = true;
     const backgroundReqId = randomUUID();
     const backgroundSteer = apiClient.send(publicId, '外部在途 steer', backgroundReqId, {
@@ -229,10 +372,9 @@ test(
     });
     await new Promise((resolveWait) => setTimeout(resolveWait, 60));
 
-    await replyInput.fill('需要排队脱困的消息');
-    await page.getByTestId('send').click();
+    await replyInput.fill('双队列下需要排队脱困的消息');
+    await sendBtn.click();
 
-    // Hits 409 send_in_progress (sameOperation: false) -> shows "改为排队发送" + "稍后重试"
     await banner.waitFor();
     const otherBannerText = await page.getByTestId('failed-send-reason').textContent();
     assert.match(otherBannerText ?? '', /上一条消息正在等待引擎接收/);
@@ -240,7 +382,7 @@ test(
     await queueBtn.waitFor();
     await page.getByTestId('failed-send-retry').waitFor();
 
-    // ---- Scenario 3: 390px narrow mobile layout in light & dark themes (zero horizontal overflow) ----
+    // ---- Scenario 5: 390px narrow mobile layout in light & dark themes (zero horizontal overflow) ----
     await page.setViewportSize({ width: 390, height: 844 });
     for (const theme of ['light', 'dark'] as const) {
       await page.evaluate((nextTheme) => {
@@ -297,21 +439,36 @@ test(
       }
     }
 
-    // Click "改为排队发送" -> bypasses journal lock -> 200 OK queued, draft & banner cleared!
+    // Intercept POST /messages to verify 1-click "改为排队发送" sends `{ mode: 'queue' }` WITHOUT `turnId`!
+    const queuedPayloads: Array<{ delivery?: { mode?: string; turnId?: string } }> = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes('/messages')) {
+        try {
+          queuedPayloads.push(JSON.parse(req.postData() ?? '{}'));
+        } catch {
+          // ignore non-JSON
+        }
+      }
+    });
+
     await queueBtn.click();
     await banner.waitFor({ state: 'hidden' });
     assert.equal((await replyInput.textContent())?.trim() ?? '', '');
+    assert.ok(
+      queuedPayloads.some(
+        (payload) => payload.delivery?.mode === 'queue' && payload.delivery.turnId === undefined,
+      ),
+      `1-click queue escape MUST send daemon-side { mode: 'queue' } without turnId, got: ${JSON.stringify(queuedPayloads)}`,
+    );
 
-    // Verify queued item exists in daemon queue
     const detailAfterQueue = await apiClient.read(publicId);
     assert.ok(
       (detailAfterQueue.queuedMessages ?? []).some((item) =>
-        item.text.includes('需要排队脱困的消息'),
+        item.text.includes('双队列下需要排队脱困的消息'),
       ),
       'queued message must appear in authoritative daemon queue',
     );
 
-    // Clean up background held steer
     releaseHeldSend?.();
     await backgroundSteer;
     assert.deepEqual(pageErrors, []);

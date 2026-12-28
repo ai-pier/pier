@@ -897,6 +897,7 @@ test(
         { version: 18, name: '018_session_search_monotonic_version_and_ordering' },
         { version: 19, name: '019_devices_last_verified_pin' },
         { version: 20, name: '020_devices_and_invitations_verified_endpoint' },
+        { version: 21, name: '021_sends_active_operation_meta' },
       ],
     );
 

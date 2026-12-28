@@ -14,6 +14,7 @@ import {
 import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
+import { PreClaimInFlightRegistry } from './pre-claim-inflight.ts';
 import { prepareReplyImages } from '../reply-images.ts';
 import { annotateSession } from '../session-annotations.ts';
 import { isBusyActivityState } from '../session-queue-dispatch.ts';
@@ -169,6 +170,8 @@ export function createSessionState({
     return { ...projected, replySelection, session };
   }
 
+  const preClaimInFlight = new PreClaimInFlightRegistry();
+
   async function readRecordedOperation(requestId: string) {
     if (service instanceof FederatedService) {
       const remote = await service.remoteOperation(requestId);
@@ -189,19 +192,28 @@ export function createSessionState({
           : service.authorizeRecord(id, cwd),
       );
     } catch (error) {
-      if (
-        !(error instanceof PierError) ||
-        error.code !== 'operation_not_found' ||
-        !journal.sessionQueue
-      ) {
+      if (!(error instanceof PierError) || error.code !== 'operation_not_found') {
         throw error;
       }
-      const queued = await journal.sessionQueue.findByRequestId(requestId);
-      if (!queued) throw error;
+      const queueStore = journal.sessionQueue;
+      const queued = queueStore ? await queueStore.findByRequestId(requestId) : undefined;
+      if (!queued || !queueStore) {
+        const preClaim = preClaimInFlight.get(requestId);
+        if (!preClaim) throw error;
+        await verifyShareableSession(preClaim.sessionId);
+        return {
+          requestId,
+          sessionId: preClaim.sessionId,
+          cwd: preClaim.cwd,
+          kind: preClaim.kind,
+          recordedAt: preClaim.recordedAt,
+          state: 'submitted' as const,
+        };
+      }
       await verifyShareableSession(queued.sessionId);
       const nativeId = extractNativeIdFromSessionId(queued.sessionId);
       if (queued.status === 'queued' || queued.status === 'dispatching') {
-        const active = await journal.sessionQueue.listActive(queued.sessionId);
+        const active = await queueStore.listActive(queued.sessionId);
         const idx = active.findIndex((item) => item.id === queued.id);
         return {
           requestId,
@@ -529,6 +541,7 @@ export function createSessionState({
     annotateSingleSession,
     withRememberedPermission,
     readRecordedOperation,
+    preClaimInFlight,
     sendSystemCallbackMessage,
     verifyShareableSession,
     resolveSessionForRename,

@@ -16,6 +16,8 @@ export interface ComposerRecoveryInput {
   hasLocalAttempt: boolean;
   /** The local send mutation ended with `delivery_unknown`. */
   localUnknown: boolean;
+  /** True when the error/persisted record reported this same requestId live in-flight. */
+  sameOperationInFlight?: boolean;
   /** `state` from the operation record returned by the recovery query. */
   recordedState?: 'submitted' | 'completed' | 'failed' | 'unknown' | string;
   /** Error code of the recovery lookup query. */
@@ -42,6 +44,8 @@ export interface ComposerRecoveryState {
    * stale gate already blocks sending until the detail recovers.
    */
   staleUnqueried: boolean;
+  /** True while the server reports this exact requestId live `submitted` (not `unknown`). */
+  inFlightActive: boolean;
   needsVerification: boolean;
   canConfirmUndelivered: boolean;
   awaitingReceipt: boolean;
@@ -49,14 +53,18 @@ export interface ComposerRecoveryState {
 }
 
 export function deriveComposerRecovery(input: ComposerRecoveryInput): ComposerRecoveryState {
+  const sameInFlight = Boolean(input.sameOperationInFlight);
   const recovering =
-    input.hasRequestId && !input.delivered && (!input.hasLocalAttempt || input.localUnknown);
+    input.hasRequestId &&
+    !input.delivered &&
+    (!input.hasLocalAttempt || input.localUnknown || sameInFlight);
   const settled = input.recordedState === 'completed' || input.recordedState === 'failed';
   const hardLookupError = input.recoveryIsError && input.lookupCode !== 'operation_not_found';
+  const confirmedUnknown =
+    input.recordedState === 'unknown' || input.lookupCode === 'delivery_unknown';
   const needsVerification =
-    input.recordedState === 'unknown' ||
-    input.lookupCode === 'delivery_unknown' ||
-    (input.localUnknown && input.lookupCode === 'operation_not_found');
+    confirmedUnknown ||
+    (input.localUnknown && !sameInFlight && input.lookupCode === 'operation_not_found');
   const canConfirmUndelivered = !input.stale && !input.recoveryIsFetching && needsVerification;
   // `enabled: recovering && !stale` means a stale session never runs the
   // query. Treat that absence as "no conclusion yet", not as an ambiguous
@@ -68,16 +76,25 @@ export function deriveComposerRecovery(input: ComposerRecoveryInput): ComposerRe
     input.lookupCode === undefined &&
     !input.recoveryIsFetching &&
     !input.recoveryIsError;
+  const inFlightActive =
+    recovering &&
+    !settled &&
+    !confirmedUnknown &&
+    !hardLookupError &&
+    !staleUnqueried &&
+    (input.recordedState === 'submitted' ||
+      (sameInFlight && input.lookupCode !== 'operation_not_found'));
   const awaitingReceipt =
     recovering &&
     !settled &&
     !staleUnqueried &&
-    (input.localUnknown || input.lookupCode !== 'operation_not_found');
+    (input.localUnknown || sameInFlight || input.lookupCode !== 'operation_not_found');
   return {
     recovering,
     settled,
     hardLookupError,
     staleUnqueried,
+    inFlightActive,
     needsVerification,
     canConfirmUndelivered,
     awaitingReceipt,

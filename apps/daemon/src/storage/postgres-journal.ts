@@ -35,10 +35,12 @@ import {
   resolveOperationAsync,
 } from './journal-claim.ts';
 import {
-  activeSendSnapshotFromRow,
   buildSendInProgressError,
   callerContextFromScope,
-  resolveScopeDeliveryMode,
+  createInFlightSnapshot,
+  isLivePostgresSubmittedOwner,
+  queryPostgresActiveSend,
+  resolveContendedDispatchError,
   type ActiveSendSnapshot,
 } from './send-in-progress.ts';
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
@@ -277,31 +279,10 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
 
   private async findSend(id: string): Promise<JournalSendEntry | undefined> {
     const res = await this.runner.query<JournalSendEntry & Record<string, unknown>>(
-      `SELECT session, digest, state, result, cwd, kind, created, claim_token, delivery_mode, principal_id FROM ${this.tables.sends} WHERE id = $1`,
+      `SELECT session, digest, state, result, cwd, kind, created, claim_token, delivery_mode, principal_id, owner_instance_id, lease_expires_at FROM ${this.tables.sends} WHERE id = $1`,
       [id],
     );
     return res.rows[0];
-  }
-
-  private async findActiveSessionSend(
-    session: string,
-    executor: SqlExecutor = this.runner,
-  ): Promise<ActiveSendSnapshot | undefined> {
-    const res = await executor.query<
-      Pick<JournalSendEntry, 'kind' | 'created' | 'delivery_mode' | 'principal_id'> & {
-        id: string;
-      } & Record<string, unknown>
-    >(
-      `SELECT id, kind, created, delivery_mode, principal_id
-         FROM ${this.tables.sends}
-        WHERE session = $1 AND state = 'submitted'
-        ORDER BY created DESC
-        LIMIT 1`,
-      [session],
-    );
-    const row = res.rows[0];
-    if (row) return activeSendSnapshotFromRow(row.id, row);
-    return this.inFlightSessionOps.get(session);
   }
 
   private async lockSendSessionInTx(session: string, tx: SqlExecutor): Promise<void> {
@@ -582,7 +563,19 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     if (!row) return undefined;
     assertRecallMatches(row, session, digest);
     if (isRetryableLegacyFailedEntry(row)) return undefined;
-    return resolveRecalledEntry(row, id, callerContextFromScope(id, scope));
+    return resolveRecalledEntry(row, {
+      recalledId: id,
+      caller: callerContextFromScope(id, scope),
+      liveOwner:
+        row.state === 'submitted' &&
+        isLivePostgresSubmittedOwner({
+          id,
+          row,
+          localInstanceId: this.leaseOwner.instanceId,
+          inFlightSessionOps: this.inFlightSessionOps,
+          isActive: this.isActive,
+        }),
+    });
   }
 
   private async tryClaimInTx(
@@ -597,22 +590,10 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     const claimToken = await this.runner.transaction(async (tx) => {
       await this.lockSendSessionInTx(session, tx);
       settled = await this.settleUnowned(session, tx);
-      const activeOther = await tx.query<
-        Pick<JournalSendEntry, 'kind' | 'created' | 'delivery_mode' | 'principal_id'> & {
-          id: string;
-        } & Record<string, unknown>
-      >(
-        `SELECT id, kind, created, delivery_mode, principal_id
-           FROM ${this.tables.sends}
-          WHERE session = $1 AND state = 'submitted' AND id <> $2
-          ORDER BY created DESC
-          LIMIT 1`,
-        [session, id],
-      );
-      if (activeOther.rows.length > 0) {
-        const row = activeOther.rows[0]!;
-        throw buildSendInProgressError(activeSendSnapshotFromRow(row.id, row), caller);
-      }
+      const activeOther = await queryPostgresActiveSend(tx, this.tables.sends, session, {
+        excludeId: id,
+      });
+      if (activeOther) throw buildSendInProgressError(activeOther, caller);
       const outcome = await pgClaimSendForDispatch(
         tx,
         this.tables,
@@ -645,17 +626,17 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     if (saved) return saved;
     const caller = callerContextFromScope(id, scope);
     if (this.activeSessionLocks.has(session)) {
-      throw buildSendInProgressError(await this.findActiveSessionSend(session), caller);
+      throw resolveContendedDispatchError({
+        inProcessActive: this.inFlightSessionOps.get(session),
+        persistedActive: await queryPostgresActiveSend(this.runner, this.tables.sends, session),
+        requestId: id,
+        digest,
+        caller,
+      });
     }
 
     this.activeSessionLocks.add(session);
-    const inFlightSnapshot: ActiveSendSnapshot = {
-      id,
-      kind: scope.kind,
-      deliveryMode: resolveScopeDeliveryMode(scope),
-      startedAt: new Date().toISOString(),
-      ...(scope.principalId ? { principalId: scope.principalId } : {}),
-    };
+    const inFlightSnapshot = createInFlightSnapshot(id, digest, scope);
     this.inFlightSessionOps.set(session, inFlightSnapshot);
     let heartbeat: { stop(): void } | undefined;
     let ownsLease = false;
@@ -666,7 +647,12 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         if (recalled) return recalled;
         claimToken = await this.tryClaimInTx(id, session, digest, scope);
         if (!claimToken) {
-          throw buildSendInProgressError(await this.findActiveSessionSend(session), caller);
+          throw buildSendInProgressError(
+            await queryPostgresActiveSend(this.runner, this.tables.sends, session, {
+              excludeId: id,
+            }),
+            caller,
+          );
         }
       }
 

@@ -3,7 +3,6 @@ import { sessionStream } from '../stream-callback.ts';
 import {
   PierError,
   formatPeerMessageEnvelope,
-  isSameOperationInProgressDetails,
   normalizeReplySettings,
   parsePeerMessageEnvelope,
   replyImageLimits,
@@ -46,6 +45,7 @@ export function registerMessageRoutes(
     localDeviceName,
     enforceMessagePermissionCeiling,
     verifyShareableSession,
+    preClaimInFlight,
     shareGrants,
     principals,
     archiveScopeForPrincipal,
@@ -72,7 +72,7 @@ export function registerMessageRoutes(
       schema: { params, body: messageBody },
       bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000,
     },
-    async (req) => {
+    async (req, reply) => {
       const {
         text: rawText,
         requestId,
@@ -125,476 +125,476 @@ export function registerMessageRoutes(
       if (!forwarded.text.trim() && !images?.length && !mentions?.length)
         throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
 
-      const isRemoteMessage =
-        service instanceof FederatedService && Boolean(parseRemote(targetSessionId));
-      const mcpCallerSessionId =
-        internal && typeof req.headers['x-pier-mcp-session-id'] === 'string'
-          ? req.headers['x-pier-mcp-session-id']
-          : undefined;
-      const contribute = !shareGrants.has(req) && sendPromptContributors.length > 0;
-      let sessions: readonly Session[] = [];
-      if (
-        fromSessionId ||
-        mcpCallerSessionId ||
-        mentions?.length ||
-        contribute ||
-        isRemoteMessage
-      ) {
-        try {
-          sessions = (await directory.read()).sessions;
-        } catch (error) {
-          req.log.warn(
-            {
-              operationId: requestId,
-              code: error instanceof PierError ? error.code : 'catalog_unavailable',
-            },
-            'pier.send.catalog_unavailable',
-          );
-        }
-      }
-      const receiver = sessions.find((s) => s.id === targetSessionId);
-      // Rebuild a forwarded header from authorized fields. Never reuse a supplied display title.
-      let envelopeText = forwarded.text;
-      if (peer) {
-        const sender = fromSessionId ? sessions.find((s) => s.id === fromSessionId) : undefined;
-        envelopeText = formatPeerMessageEnvelope(envelopeText, {
-          fromSessionId,
-          replyMode,
-          ...(sender && {
-            fromTitle: sender.title,
-            fromAgent: sender.agent,
-            fromDevice: sender.device?.name ?? localDeviceName,
-          }),
-        });
-      }
-      if (redirectedTarget) {
-        envelopeText = prependSessionRedirectNotice(envelopeText);
-      }
-      if (mentions?.length) {
-        const resolved = await resolveAndFormatMentions({
-          text: envelopeText,
-          catalog: sessions,
-          mentions,
-          receiverSessionId: targetSessionId,
-          receiverDeviceId: parseRemote(targetSessionId)?.device ?? receiver?.device?.id,
-          receiverHasMcp:
-            !!receiver?.pierMcp && !journal.sessionCredentials.isRestrictedSession(targetSessionId),
-          service,
-          directory,
-          authorizeMention:
-            principal?.role === 'user'
-              ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
-              : undefined,
-        });
-        envelopeText = resolved.text;
-      }
-
-      const isNativeTurnQueue = delivery?.mode === 'queue' && Boolean(delivery.turnId?.trim());
-      const explicitDaemonQueue = delivery?.mode === 'queue' && !isNativeTurnQueue;
-      const allowAutoQueue =
-        sessionQueue.enabled &&
-        !shareGrants.has(req) &&
-        delivery?.mode !== 'steer' &&
-        !isNativeTurnQueue &&
-        sendNowIfBusy !== true &&
-        queueIfBusy !== false;
-
-      let activeDelivery = delivery;
-      let activeEnforced = await enforceMessagePermissionCeiling(
-        targetSessionId,
-        settings,
-        explicitDaemonQueue ? undefined : activeDelivery,
-      );
-      let effectiveSettings = activeEnforced.settings;
-      if (!isRemoteMessage && effectiveSettings?.effort) {
-        effectiveSettings = await sanitizeLocalProxyEffort({
-          targetSessionId,
-          requestId,
-          settings: effectiveSettings,
-          service,
-          providerStore,
-          principal: principals.get(req),
-          warn: (fields, msg) => req.log.warn(fields, msg),
-        });
-      }
-      if (!shareGrants.has(req)) {
-        await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
-      }
-      if (effectiveSettings) {
-        sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
-      }
-
-      const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
-      const authoritativeSender = buildAuthoritativeQueuedSender({
-        fromSessionId,
-        replyMode,
-        actor: req.body.actor,
-        isInternalAgentTool: internal,
-        isInternalAutomation: isAutomation,
-        internalSenderMeta: internalSender,
-        mcpCallerSessionId,
-        sessions,
-        localDeviceName,
-        principal,
+      const preClaim = preClaimInFlight.register({
+        requestId,
+        sessionId: targetSessionId,
+        kind: 'message',
+        rawRequest: req.raw,
+        rawReply: reply.raw,
       });
-
-      const enqueueToDaemon = async (enqueueOptions?: {
-        skipAutoDrain?: boolean;
-      }): Promise<Receipt> => {
-        if (isRemoteMessage) {
-          if (envelopeText.length > 64_000)
-            throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
-          await verifyShareableSession(targetSessionId);
-        } else {
-          if (await hub?.store.operationRoute(requestId))
-            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-          // Validate target authorization, provider fork requirement, and disallowedTools fail-closed before queueing.
-          await service.prepareSend(
-            targetSessionId,
-            envelopeText,
-            preparedImages?.images,
-            settings,
-            requestId,
-          );
+      const callerAccess = {
+        ...(principal?.id && { principalId: principal.id }),
+        isAdmin: !shareGrants.has(req) && (!principal || principal.role === 'admin'),
+        isShareGrant: shareGrants.has(req),
+      };
+      const isBusyContention = (error: unknown) =>
+        error instanceof PierError &&
+        (error.code === 'send_in_progress' || error.code === 'session_in_use');
+      try {
+        const isRemoteMessage =
+          service instanceof FederatedService && Boolean(parseRemote(targetSessionId));
+        const mcpCallerSessionId =
+          internal && typeof req.headers['x-pier-mcp-session-id'] === 'string'
+            ? req.headers['x-pier-mcp-session-id']
+            : undefined;
+        const contribute = !shareGrants.has(req) && sendPromptContributors.length > 0;
+        let sessions: readonly Session[] = [];
+        if (
+          fromSessionId ||
+          mcpCallerSessionId ||
+          mentions?.length ||
+          contribute ||
+          isRemoteMessage
+        ) {
+          try {
+            sessions = (await directory.read()).sessions;
+          } catch (error) {
+            req.log.warn(
+              {
+                operationId: requestId,
+                code: error instanceof PierError ? error.code : 'catalog_unavailable',
+              },
+              'pier.send.catalog_unavailable',
+            );
+          }
         }
-        const digestInput = {
-          text: envelopeText,
-          imageFingerprints: preparedImages?.fingerprints,
+        const receiver = sessions.find((s) => s.id === targetSessionId);
+        // Rebuild a forwarded header from authorized fields. Never reuse a supplied display title.
+        let envelopeText = forwarded.text;
+        if (peer) {
+          const sender = fromSessionId ? sessions.find((s) => s.id === fromSessionId) : undefined;
+          envelopeText = formatPeerMessageEnvelope(envelopeText, {
+            fromSessionId,
+            replyMode,
+            ...(sender && {
+              fromTitle: sender.title,
+              fromAgent: sender.agent,
+              fromDevice: sender.device?.name ?? localDeviceName,
+            }),
+          });
+        }
+        if (redirectedTarget) {
+          envelopeText = prependSessionRedirectNotice(envelopeText);
+        }
+        if (mentions?.length) {
+          const resolved = await resolveAndFormatMentions({
+            text: envelopeText,
+            catalog: sessions,
+            mentions,
+            receiverSessionId: targetSessionId,
+            receiverDeviceId: parseRemote(targetSessionId)?.device ?? receiver?.device?.id,
+            receiverHasMcp:
+              !!receiver?.pierMcp &&
+              !journal.sessionCredentials.isRestrictedSession(targetSessionId),
+            service,
+            directory,
+            authorizeMention:
+              principal?.role === 'user'
+                ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
+                : undefined,
+          });
+          envelopeText = resolved.text;
+        }
+
+        const isNativeTurnQueue = delivery?.mode === 'queue' && Boolean(delivery.turnId?.trim());
+        const explicitDaemonQueue = delivery?.mode === 'queue' && !isNativeTurnQueue;
+        const allowAutoQueue =
+          sessionQueue.enabled &&
+          !shareGrants.has(req) &&
+          delivery?.mode !== 'steer' &&
+          !isNativeTurnQueue &&
+          sendNowIfBusy !== true &&
+          queueIfBusy !== false;
+
+        let activeDelivery = delivery;
+        let activeEnforced = await enforceMessagePermissionCeiling(
+          targetSessionId,
           settings,
+          explicitDaemonQueue ? undefined : activeDelivery,
+        );
+        let effectiveSettings = activeEnforced.settings;
+        if (!isRemoteMessage && effectiveSettings?.effort) {
+          effectiveSettings = await sanitizeLocalProxyEffort({
+            targetSessionId,
+            requestId,
+            settings: effectiveSettings,
+            service,
+            providerStore,
+            principal: principals.get(req),
+            warn: (fields, msg) => req.log.warn(fields, msg),
+          });
+        }
+        if (!shareGrants.has(req)) {
+          await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
+        }
+        if (effectiveSettings) {
+          sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+        }
+
+        const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
+        const authoritativeSender = buildAuthoritativeQueuedSender({
           fromSessionId,
           replyMode,
           actor: req.body.actor,
-        };
-        const digest = computeQueueRequestDigest(digestInput);
-        const legacyDigest = computeLegacyQueueRequestDigest(digestInput);
-        const { result: enqueueResult, receipt } = await sessionQueue.enqueue(
-          {
-            sessionId: targetSessionId,
-            requestId,
-            ...(principal?.role === 'user' && { ownerId: principal.id }),
-            legacyDigest,
-            payload: {
-              text: envelopeText,
-              submissionId: requestId,
-              ...(principal?.id && { principalId: principal.id }),
-              ...(images?.length && { images }),
-              ...(settings && { settings }),
-              ...(mentions?.length && { mentionCount: mentions.length }),
-              ...(req.body.actor && { actor: req.body.actor }),
-              ...(fromSessionId && { fromSessionId }),
-              ...(replyMode && { replyMode }),
-              isHumanSend,
-              ...(!shareGrants.has(req) && { archiveScope: archiveScopeForPrincipal(principal) }),
-              sender: authoritativeSender,
-              digest,
-            },
-          },
-          enqueueOptions,
-        );
-        if (isHumanSend && !enqueueResult.deduplicated) {
-          for (const listener of [...humanSendListeners]) listener(targetSessionId);
-          if (humanSendLifecycleListeners.size) {
-            const target = {
+          isInternalAgentTool: internal,
+          isInternalAutomation: isAutomation,
+          internalSenderMeta: internalSender,
+          mcpCallerSessionId,
+          sessions,
+          localDeviceName,
+          principal,
+        });
+
+        const enqueueToDaemon = async (enqueueOptions?: {
+          skipAutoDrain?: boolean;
+        }): Promise<Receipt> => {
+          if (isRemoteMessage) {
+            if (envelopeText.length > 64_000)
+              throw new PierError(
+                'invalid_request',
+                '附加上下文后超出远程设备的消息长度限制。',
+                400,
+              );
+            await verifyShareableSession(targetSessionId);
+          } else {
+            if (await hub?.store.operationRoute(requestId))
+              throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+            // Validate target authorization, provider fork requirement, and disallowedTools fail-closed before queueing.
+            await service.prepareSend(
+              targetSessionId,
+              envelopeText,
+              preparedImages?.images,
+              settings,
+              requestId,
+            );
+          }
+          const digestInput = {
+            text: envelopeText,
+            imageFingerprints: preparedImages?.fingerprints,
+            settings,
+            fromSessionId,
+            replyMode,
+            actor: req.body.actor,
+          };
+          const digest = computeQueueRequestDigest(digestInput);
+          const legacyDigest = computeLegacyQueueRequestDigest(digestInput);
+          preClaim.assertNotAborted();
+          const { result: enqueueResult, receipt } = await sessionQueue.enqueue(
+            {
               sessionId: targetSessionId,
               requestId,
-              submissionId: requestId,
-              ...(principal?.id && { principalId: principal.id }),
-            };
-            emitHumanSend({
-              ...target,
-              phase: 'dispatching',
-              delivery: 'queue',
-              textPreview: rawText.slice(0, 240),
-            });
-            emitHumanSend({ ...target, phase: 'delivered', delivery: 'queue', receipt });
+              ...(principal?.role === 'user' && { ownerId: principal.id }),
+              legacyDigest,
+              payload: {
+                text: envelopeText,
+                submissionId: requestId,
+                ...(principal?.id && { principalId: principal.id }),
+                ...(images?.length && { images }),
+                ...(settings && { settings }),
+                ...(mentions?.length && { mentionCount: mentions.length }),
+                ...(req.body.actor && { actor: req.body.actor }),
+                ...(fromSessionId && { fromSessionId }),
+                ...(replyMode && { replyMode }),
+                isHumanSend,
+                ...(!shareGrants.has(req) && { archiveScope: archiveScopeForPrincipal(principal) }),
+                sender: authoritativeSender,
+                digest,
+              },
+            },
+            enqueueOptions,
+          );
+          if (isHumanSend && !enqueueResult.deduplicated) {
+            for (const listener of [...humanSendListeners]) listener(targetSessionId);
+            if (humanSendLifecycleListeners.size) {
+              const target = {
+                sessionId: targetSessionId,
+                requestId,
+                submissionId: requestId,
+                ...(principal?.id && { principalId: principal.id }),
+              };
+              emitHumanSend({
+                ...target,
+                phase: 'dispatching',
+                delivery: 'queue',
+                textPreview: rawText.slice(0, 240),
+              });
+              emitHumanSend({ ...target, phase: 'delivered', delivery: 'queue', receipt });
+            }
+          }
+          req.log.info(
+            {
+              session: targetSessionId,
+              ...(redirectedTarget && { redirectedFromSessionId: requestedSessionId }),
+              operationId: requestId,
+              queuedId: receipt.queuedId,
+              queuePosition: receipt.queuePosition,
+              senderKind: authoritativeSender.kind,
+            },
+            'pier.queue.enqueued',
+          );
+          return redirectedTarget
+            ? annotateRedirectReceipt(receipt, requestedSessionId, targetSessionId)
+            : receipt;
+        };
+
+        // Idempotency: if this requestId already lives in the daemon queue, always resolve through it.
+        if (sessionQueue.enabled && !shareGrants.has(req)) {
+          const existingQueued = await sessionQueue.findByRequestId(requestId);
+          if (existingQueued) {
+            return await enqueueToDaemon();
           }
         }
+
+        if (explicitDaemonQueue) {
+          return await enqueueToDaemon();
+        }
+
+        if (sendNowIfBusy === true) {
+          const resolved = await resolveSendNowIfBusy({
+            targetSessionId,
+            requestedSessionId,
+            redirected: Boolean(redirectedTarget),
+            requestId,
+            delivery: activeDelivery,
+            explicitSettings: settings,
+            service,
+            hub,
+            journal,
+            sessionQueue,
+            enqueueToDaemon,
+          });
+          if (resolved.action === 'handled') return resolved.receipt;
+          if (resolved.delivery !== activeDelivery) {
+            activeDelivery = resolved.delivery;
+            activeEnforced = await enforceMessagePermissionCeiling(
+              targetSessionId,
+              settings,
+              activeDelivery,
+            );
+            effectiveSettings = activeEnforced.settings;
+          }
+        }
+
+        if (
+          allowAutoQueue &&
+          (await shouldAutoQueueBusyMessage({
+            targetSessionId,
+            requestId,
+            isRemoteMessage,
+            receiver,
+            peer,
+            actor: req.body.actor,
+            queueIfBusy,
+            internal,
+            isAutomation,
+            journal,
+            hub,
+            events,
+            service,
+            sessionQueue,
+          }))
+        ) {
+          return await enqueueToDaemon();
+        }
+
+        let text = envelopeText;
+        let onSendDelivered: Array<() => void | Promise<void>> = [];
+        if (contribute) {
+          const contributed = await applySendPromptContributors({
+            sessionId: targetSessionId,
+            text,
+            requestId,
+            pierMcp: receiver?.pierMcp,
+            isHumanSend,
+          });
+          text = contributed.text;
+          onSendDelivered = contributed.onDelivered;
+        }
+        if (isHumanSend) {
+          for (const listener of [...humanSendListeners]) {
+            listener(targetSessionId);
+          }
+        }
+        const commitDelivered = (executed: boolean) =>
+          commitMessageDelivered({
+            executed,
+            onSendDelivered,
+            requestId,
+            targetSessionId,
+            isShareGrant: shareGrants.has(req),
+            archiveScope: shareGrants.has(req)
+              ? undefined
+              : archiveScopeForPrincipal(principals.get(req)),
+            journal,
+            events,
+            log: req.log,
+          });
+        const dispatch = (send: (begin: () => void) => Promise<Receipt>) =>
+          runWithHumanSendLifecycle(
+            {
+              sessionId: targetSessionId,
+              requestId,
+              principalId: principal?.id,
+              mode: activeDelivery?.mode ?? 'start',
+              rawText,
+              isHumanSend,
+              humanSendLifecycleListeners,
+              emitHumanSend,
+            },
+            send,
+          );
+        if (service instanceof FederatedService && parseRemote(targetSessionId)) {
+          if (text.length > 64_000)
+            throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
+          let appliedPermission: string | undefined;
+          let remoteExecuted = false;
+          const existedRemoteBefore = Boolean(await hub?.store.operationRoute(requestId));
+          const remoteSettings =
+            effectiveSettings && !settings?.permissionMode
+              ? (() => {
+                  const { permissionMode: _inherited, ...rest } = effectiveSettings;
+                  return Object.keys(rest).length > 0 ? rest : undefined;
+                })()
+              : effectiveSettings;
+          let remoteReceipt: Receipt;
+          preClaim.assertNotAborted();
+          try {
+            remoteReceipt = await dispatch(async (begin) => {
+              begin();
+              const result = await dispatchRemoteMessage(
+                service,
+                targetSessionId,
+                requestId,
+                {
+                  text,
+                  ...(activeDelivery && { delivery: activeDelivery }),
+                  ...(images?.length && { images }),
+                  ...(remoteSettings && { settings: remoteSettings }),
+                },
+                effectiveSettings?.permissionMode,
+                {
+                  identityText: envelopeText,
+                  ...(sendNowIfBusy === true && !delivery ? { identityDelivery: null } : {}),
+                },
+              );
+              appliedPermission = result.appliedPermission;
+              remoteExecuted =
+                result.dispatched !== undefined ? result.dispatched : !existedRemoteBefore;
+              return result.receipt;
+            });
+          } catch (error) {
+            if (allowAutoQueue && isBusyContention(error)) return await enqueueToDaemon();
+            if (error instanceof PierError && error.code === 'send_in_progress') {
+              throw sanitizeSendInProgressErrorForCaller(error, { requestId, ...callerAccess });
+            }
+            throw error;
+          }
+          if (appliedPermission) {
+            await journal.rememberSessionPermissionMode(targetSessionId, appliedPermission, {
+              expectedRevision: activeEnforced.permissionRevision,
+            });
+          }
+          await commitDelivered(remoteExecuted);
+          sessionQueue.notifySessionIdleHint(targetSessionId);
+          return redirectedTarget
+            ? annotateRedirectReceipt(remoteReceipt, requestedSessionId, targetSessionId)
+            : remoteReceipt;
+        }
+
+        if (await hub?.store.operationRoute(requestId))
+          throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+        // Authorize before serving a retained receipt, including after a change of project scope.
+        const { cwd, agent, deliver } = await service.prepareSend(
+          targetSessionId,
+          text,
+          preparedImages?.images,
+          effectiveSettings,
+          requestId,
+          activeDelivery,
+        );
+        preClaim.assertNotAborted();
+        const fingerprints = preparedImages?.fingerprints;
+        let receipt: Receipt;
+        let localExecuted = false;
+        try {
+          receipt = await dispatch((begin) =>
+            journal.dispatch(
+              targetSessionId,
+              text,
+              requestId,
+              async () => {
+                // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
+                localExecuted = true;
+                begin();
+                if (isHumanSend && humanSendLifecycleListeners.size) {
+                  await journal.savePendingOperationSecurity(requestId, {
+                    humanSend: {
+                      delivery: activeDelivery?.mode ?? 'start',
+                      submissionId: requestId,
+                      ...(principal?.id && { principalId: principal.id }),
+                    },
+                  });
+                }
+                req.log.info(
+                  {
+                    session: targetSessionId,
+                    ...(redirectedTarget && { redirectedFromSessionId: requestedSessionId }),
+                    operationId: requestId,
+                  },
+                  'pier.send.dispatch',
+                );
+                return deliver(
+                  sessionStream(events, { id: targetSessionId, cwd, agent }, requestId),
+                );
+              },
+              {
+                cwd,
+                kind: 'message',
+                identityText: envelopeText,
+                images: fingerprints,
+                settings: effectiveSettings,
+                identitySettings: settings ?? null,
+                delivery: activeDelivery,
+                identityDelivery: delivery ?? null,
+                ...callerAccess,
+                ...(activeEnforced.permissionRevision !== undefined && {
+                  permissionRevision: activeEnforced.permissionRevision,
+                }),
+              },
+            ),
+          );
+        } catch (error) {
+          if (allowAutoQueue && isBusyContention(error)) return await enqueueToDaemon();
+          throw error;
+        }
+        await commitDelivered(localExecuted);
+        sessionQueue.notifySessionIdleHint(targetSessionId);
         req.log.info(
           {
             session: targetSessionId,
             ...(redirectedTarget && { redirectedFromSessionId: requestedSessionId }),
             operationId: requestId,
-            queuedId: receipt.queuedId,
-            queuePosition: receipt.queuePosition,
-            senderKind: authoritativeSender.kind,
+            nativeTurn: receipt.turnId,
+            turnStatus: receipt.turnStatus,
           },
-          'pier.queue.enqueued',
+          'pier.send.acknowledged',
         );
         return redirectedTarget
           ? annotateRedirectReceipt(receipt, requestedSessionId, targetSessionId)
           : receipt;
-      };
-
-      // Idempotency: if this requestId already lives in the daemon queue, always resolve through it.
-      if (sessionQueue.enabled && !shareGrants.has(req)) {
-        const existingQueued = await sessionQueue.findByRequestId(requestId);
-        if (existingQueued) {
-          return await enqueueToDaemon();
-        }
+      } finally {
+        preClaim.release();
       }
-
-      if (explicitDaemonQueue) {
-        return await enqueueToDaemon();
-      }
-
-      if (sendNowIfBusy === true) {
-        const resolved = await resolveSendNowIfBusy({
-          targetSessionId,
-          requestedSessionId,
-          redirected: Boolean(redirectedTarget),
-          requestId,
-          delivery: activeDelivery,
-          explicitSettings: settings,
-          service,
-          hub,
-          journal,
-          sessionQueue,
-          enqueueToDaemon,
-        });
-        if (resolved.action === 'handled') return resolved.receipt;
-        if (resolved.delivery !== activeDelivery) {
-          activeDelivery = resolved.delivery;
-          activeEnforced = await enforceMessagePermissionCeiling(
-            targetSessionId,
-            settings,
-            activeDelivery,
-          );
-          effectiveSettings = activeEnforced.settings;
-        }
-      }
-
-      if (
-        allowAutoQueue &&
-        (await shouldAutoQueueBusyMessage({
-          targetSessionId,
-          requestId,
-          isRemoteMessage,
-          receiver,
-          peer,
-          actor: req.body.actor,
-          queueIfBusy,
-          internal,
-          isAutomation,
-          journal,
-          hub,
-          events,
-          service,
-          sessionQueue,
-        }))
-      ) {
-        return await enqueueToDaemon();
-      }
-
-      let text = envelopeText;
-      let onSendDelivered: Array<() => void | Promise<void>> = [];
-      if (contribute) {
-        const contributed = await applySendPromptContributors({
-          sessionId: targetSessionId,
-          text,
-          requestId,
-          pierMcp: receiver?.pierMcp,
-          isHumanSend,
-        });
-        text = contributed.text;
-        onSendDelivered = contributed.onDelivered;
-      }
-      if (isHumanSend) {
-        for (const listener of [...humanSendListeners]) {
-          listener(targetSessionId);
-        }
-      }
-      const commitDelivered = (executed: boolean) =>
-        commitMessageDelivered({
-          executed,
-          onSendDelivered,
-          requestId,
-          targetSessionId,
-          isShareGrant: shareGrants.has(req),
-          archiveScope: shareGrants.has(req)
-            ? undefined
-            : archiveScopeForPrincipal(principals.get(req)),
-          journal,
-          events,
-          log: req.log,
-        });
-      const dispatch = (send: (begin: () => void) => Promise<Receipt>) =>
-        runWithHumanSendLifecycle(
-          {
-            sessionId: targetSessionId,
-            requestId,
-            principalId: principal?.id,
-            mode: activeDelivery?.mode ?? 'start',
-            rawText,
-            isHumanSend,
-            humanSendLifecycleListeners,
-            emitHumanSend,
-          },
-          send,
-        );
-      if (service instanceof FederatedService && parseRemote(targetSessionId)) {
-        if (text.length > 64_000)
-          throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
-        let appliedPermission: string | undefined;
-        let remoteExecuted = false;
-        const existedRemoteBefore = Boolean(await hub?.store.operationRoute(requestId));
-        const remoteSettings =
-          effectiveSettings && !settings?.permissionMode
-            ? (() => {
-                const { permissionMode: _inherited, ...rest } = effectiveSettings;
-                return Object.keys(rest).length > 0 ? rest : undefined;
-              })()
-            : effectiveSettings;
-        let remoteReceipt: Receipt;
-        try {
-          remoteReceipt = await dispatch(async (begin) => {
-            begin();
-            const result = await dispatchRemoteMessage(
-              service,
-              targetSessionId,
-              requestId,
-              {
-                text,
-                ...(activeDelivery && { delivery: activeDelivery }),
-                ...(images?.length && { images }),
-                ...(remoteSettings && { settings: remoteSettings }),
-              },
-              effectiveSettings?.permissionMode,
-              {
-                identityText: envelopeText,
-                ...(sendNowIfBusy === true && !delivery ? { identityDelivery: null } : {}),
-              },
-            );
-            appliedPermission = result.appliedPermission;
-            remoteExecuted =
-              result.dispatched !== undefined ? result.dispatched : !existedRemoteBefore;
-            return result.receipt;
-          });
-        } catch (error) {
-          const sameOperationBusy =
-            error instanceof PierError &&
-            error.code === 'send_in_progress' &&
-            isSameOperationInProgressDetails(error.details);
-          if (
-            allowAutoQueue &&
-            error instanceof PierError &&
-            !sameOperationBusy &&
-            (error.code === 'send_in_progress' || error.code === 'session_in_use')
-          ) {
-            return await enqueueToDaemon();
-          }
-          if (error instanceof PierError && error.code === 'send_in_progress') {
-            throw sanitizeSendInProgressErrorForCaller(error, {
-              requestId,
-              ...(principal?.id && { principalId: principal.id }),
-              isAdmin: !shareGrants.has(req) && (!principal || principal.role === 'admin'),
-              isShareGrant: shareGrants.has(req),
-            });
-          }
-          throw error;
-        }
-        if (appliedPermission) {
-          await journal.rememberSessionPermissionMode(targetSessionId, appliedPermission, {
-            expectedRevision: activeEnforced.permissionRevision,
-          });
-        }
-        await commitDelivered(remoteExecuted);
-        sessionQueue.notifySessionIdleHint(targetSessionId);
-        return redirectedTarget
-          ? annotateRedirectReceipt(remoteReceipt, requestedSessionId, targetSessionId)
-          : remoteReceipt;
-      }
-
-      if (await hub?.store.operationRoute(requestId))
-        throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-      // Authorize before serving a retained receipt, including after a change of project scope.
-      const { cwd, agent, deliver } = await service.prepareSend(
-        targetSessionId,
-        text,
-        preparedImages?.images,
-        effectiveSettings,
-        requestId,
-        activeDelivery,
-      );
-      const fingerprints = preparedImages?.fingerprints;
-      let receipt: Receipt;
-      let localExecuted = false;
-      try {
-        receipt = await dispatch((begin) =>
-          journal.dispatch(
-            targetSessionId,
-            text,
-            requestId,
-            async () => {
-              // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
-              localExecuted = true;
-              begin();
-              if (isHumanSend && humanSendLifecycleListeners.size) {
-                await journal.savePendingOperationSecurity(requestId, {
-                  humanSend: {
-                    delivery: activeDelivery?.mode ?? 'start',
-                    submissionId: requestId,
-                    ...(principal?.id && { principalId: principal.id }),
-                  },
-                });
-              }
-              req.log.info(
-                {
-                  session: targetSessionId,
-                  ...(redirectedTarget && { redirectedFromSessionId: requestedSessionId }),
-                  operationId: requestId,
-                },
-                'pier.send.dispatch',
-              );
-              return deliver(sessionStream(events, { id: targetSessionId, cwd, agent }, requestId));
-            },
-            {
-              cwd,
-              kind: 'message',
-              identityText: envelopeText,
-              images: fingerprints,
-              settings: effectiveSettings,
-              identitySettings: settings ?? null,
-              delivery: activeDelivery,
-              identityDelivery: delivery ?? null,
-              ...(principal?.id && { principalId: principal.id }),
-              isAdmin: !shareGrants.has(req) && (!principal || principal.role === 'admin'),
-              isShareGrant: shareGrants.has(req),
-              ...(activeEnforced.permissionRevision !== undefined && {
-                permissionRevision: activeEnforced.permissionRevision,
-              }),
-            },
-          ),
-        );
-      } catch (error) {
-        const sameOperationBusy =
-          error instanceof PierError &&
-          error.code === 'send_in_progress' &&
-          isSameOperationInProgressDetails(error.details);
-        if (
-          allowAutoQueue &&
-          error instanceof PierError &&
-          !sameOperationBusy &&
-          (error.code === 'send_in_progress' || error.code === 'session_in_use')
-        ) {
-          return await enqueueToDaemon();
-        }
-        throw error;
-      }
-      await commitDelivered(localExecuted);
-      sessionQueue.notifySessionIdleHint(targetSessionId);
-      req.log.info(
-        {
-          session: targetSessionId,
-          ...(redirectedTarget && { redirectedFromSessionId: requestedSessionId }),
-          operationId: requestId,
-          nativeTurn: receipt.turnId,
-          turnStatus: receipt.turnStatus,
-        },
-        'pier.send.acknowledged',
-      );
-      return redirectedTarget
-        ? annotateRedirectReceipt(receipt, requestedSessionId, targetSessionId)
-        : receipt;
     },
   );
 }

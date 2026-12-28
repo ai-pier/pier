@@ -41,10 +41,12 @@ import {
   sqliteReleaseTransientClaim,
 } from './storage/journal-claim.ts';
 import {
-  activeSendSnapshotFromRow,
   buildSendInProgressError,
   callerContextFromScope,
-  resolveScopeDeliveryMode,
+  createInFlightSnapshot,
+  isLiveSqliteSubmittedOwner,
+  querySqliteActiveSend,
+  resolveContendedDispatchError,
   type ActiveSendSnapshot,
 } from './storage/send-in-progress.ts';
 import type {
@@ -500,20 +502,6 @@ export class SendJournal extends SqliteJournalAccess {
       .get(id) as unknown as JournalSendEntry | undefined;
   }
 
-  private findActiveSessionSend(session: string): ActiveSendSnapshot | undefined {
-    const row = this.db
-      .prepare(
-        "SELECT id,kind,created,delivery_mode,principal_id FROM sends WHERE session=? AND state='submitted' ORDER BY created DESC LIMIT 1",
-      )
-      .get(session) as
-      | (Pick<JournalSendEntry, 'kind' | 'created' | 'delivery_mode' | 'principal_id'> & {
-          id: string;
-        })
-      | undefined;
-    if (row) return activeSendSnapshotFromRow(row.id, row);
-    return this.inFlightSessionOps.get(session);
-  }
-
   private trySessionLock(session: string) {
     const lockPath = join(this.locks, hashSecret(session) + '.sqlite');
     const lock = new DatabaseSync(lockPath, { timeout: 0 });
@@ -756,7 +744,19 @@ export class SendJournal extends SqliteJournalAccess {
     if (!row) return;
     assertRecallMatches(row, session, digest);
     if (isRetryableLegacyFailedEntry(row)) return;
-    return resolveRecalledEntry(row, id, callerContextFromScope(id, scope));
+    return resolveRecalledEntry(row, {
+      recalledId: id,
+      caller: callerContextFromScope(id, scope),
+      liveOwner:
+        row.state === 'submitted' &&
+        isLiveSqliteSubmittedOwner({
+          id,
+          session: row.session,
+          inFlightSessionOps: this.inFlightSessionOps,
+          isActive: this.isActive,
+          db: this.db,
+        }),
+    });
   }
 
   private claimSend(id: string, session: string, digest: string, scope: JournalDispatchScope) {
@@ -785,39 +785,28 @@ export class SendJournal extends SqliteJournalAccess {
 
     const caller = callerContextFromScope(id, scope);
     const lock = this.trySessionLock(session);
-    if (!lock) throw buildSendInProgressError(this.findActiveSessionSend(session), caller);
-    const inFlightSnapshot: ActiveSendSnapshot = {
-      id,
-      kind: scope.kind,
-      deliveryMode: resolveScopeDeliveryMode(scope),
-      startedAt: new Date().toISOString(),
-      ...(scope.principalId ? { principalId: scope.principalId } : {}),
-    };
+    if (!lock) {
+      throw resolveContendedDispatchError({
+        inProcessActive: this.inFlightSessionOps.get(session),
+        persistedActive: querySqliteActiveSend(this.db, session),
+        requestId: id,
+        digest,
+        caller,
+      });
+    }
+    const inFlightSnapshot = createInFlightSnapshot(id, digest, scope);
     this.inFlightSessionOps.set(session, inFlightSnapshot);
     try {
       this.settleUnowned(session);
-      const activeOther = this.db
-        .prepare(
-          "SELECT id,kind,created,delivery_mode,principal_id FROM sends WHERE session=? AND state='submitted' AND id<>? ORDER BY created DESC LIMIT 1",
-        )
-        .get(session, id) as
-        | (Pick<JournalSendEntry, 'kind' | 'created' | 'delivery_mode' | 'principal_id'> & {
-            id: string;
-          })
-        | undefined;
-      if (activeOther) {
-        throw buildSendInProgressError(
-          activeSendSnapshotFromRow(activeOther.id, activeOther),
-          caller,
-        );
-      }
+      const activeOther = querySqliteActiveSend(this.db, session, id);
+      if (activeOther) throw buildSendInProgressError(activeOther, caller);
       let claimToken = this.claimSend(id, session, digest, scope);
       if (!claimToken) {
         const recalled = this.recall(id, session, digest, scope);
         if (recalled) return recalled;
         claimToken = this.claimSend(id, session, digest, scope);
         if (!claimToken) {
-          throw buildSendInProgressError(this.findActiveSessionSend(session), caller);
+          throw buildSendInProgressError(querySqliteActiveSend(this.db, session, id), caller);
         }
       }
       return await deliverClaimedOperation(this, id, send, scope, claimToken);

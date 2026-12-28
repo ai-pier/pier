@@ -459,12 +459,15 @@ test('two independent services serialize concurrent sends per original and persi
   await assert.rejects(
     two.dispatch('s', 'first', requestId, async () => receipt, scope),
     (error: unknown) => {
-      assert.equal((error as PierError).code, 'send_in_progress');
+      assert.equal((error as PierError).code, 'delivery_unknown');
       assert.equal((error as PierError).status, 409);
       const details = (error as PierError).details as
-        | { activeOperation?: { operationId?: string; sameOperation?: boolean } }
+        | {
+            activeOperation?: { operationId?: string; sameOperation?: boolean; inFlight?: boolean };
+          }
         | undefined;
       assert.equal(details?.activeOperation?.sameOperation, true);
+      assert.equal(details?.activeOperation?.inFlight, true);
       assert.equal(details?.activeOperation?.operationId, requestId);
       return true;
     },

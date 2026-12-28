@@ -19,7 +19,10 @@ import type { SessionQueueSendNowMode } from './SessionQueueBar.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { deriveComposerStatusText } from './composer-send-state.ts';
-import { SEND_IN_PROGRESS_CODE } from './send-in-progress-details.ts';
+import {
+  isSameOperationInFlightRecord,
+  isSendInProgressBannerRecord,
+} from './send-in-progress-details.ts';
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
 
 const write = writeComposerDraft;
@@ -69,8 +72,10 @@ export function Composer(props: ComposerProps) {
     forceResend,
     sendAsQueued,
     activeFailedSend,
+    inFlightActive,
+    needsVerification,
     dismissFailedSend,
-    canQueue,
+    canDaemonQueueEscape,
     canConfirmUndelivered,
     receiptStatus,
     livePermission,
@@ -113,11 +118,14 @@ export function Composer(props: ComposerProps) {
     !recoveryHardError &&
     !awaitingReceipt &&
     !canConfirmUndelivered;
+  const isSameInFlightBanner = isSameOperationInFlightRecord(activeFailedSend);
   const showSendInProgressBanner =
     !showConflict &&
-    !delivered &&
     !recoveryHardError &&
-    activeFailedSend?.code === SEND_IN_PROGRESS_CODE;
+    isSendInProgressBannerRecord(activeFailedSend) &&
+    (isSameInFlightBanner
+      ? !needsVerification && (inFlightActive || activeFailedSend?.requestId !== draft.requestId)
+      : !delivered);
   const showRecoveryAlert =
     !showConflict &&
     !showSendInProgressBanner &&
@@ -253,7 +261,7 @@ export function Composer(props: ComposerProps) {
               failedSend={activeFailedSend}
               retryDisabled={sendDisabled}
               queueDisabled={busy || stale || connectionDisconnected || readOnly}
-              canQueue={canQueue}
+              canQueue={canDaemonQueueEscape}
               isEn={isEn}
               remoteDeviceId={remoteDeviceId}
               onRetry={submit}

@@ -4,7 +4,7 @@ import { presetSelection } from './execution-preset-selection.ts';
 import { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { useMentionPicker } from './useMentionPicker.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutationState, useQueryClient } from '@tanstack/react-query';
 import {
   appendAttachmentsToText,
   submissionObserved,
@@ -14,7 +14,7 @@ import {
 import { PierClientError } from '@ai-pier/sdk';
 import type { ComposerProps } from './composer-types.ts';
 export type { ComposerProps } from './composer-types.ts';
-import { getDraftStorageNamespace, loadDraft, loadDraftSnapshot, problem } from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, loadDraftSnapshot } from './environment.ts';
 import {
   subscribeComposerDraft,
   subscribeComposerFocus,
@@ -22,27 +22,14 @@ import {
 } from './composer-draft.ts';
 import { CLEARED_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { settleDraft } from './draft-settlement.ts';
-import {
-  DELIVERY_UNKNOWN_CODE,
-  clearDeliveredFailedDraft,
-  deriveComposerErrorFacts,
-  dismissDraftFailedSend,
-  isDeliveryUnknownError,
-  recordDraftSendFailure,
-  recordRecoveredOperationFailure,
-  releaseMissingOperationLock,
-  resolveActiveFailedSend,
-} from './composer-failed-send.ts';
-import {
-  SEND_IN_PROGRESS_CODE,
-  isSameOperationInProgressError,
-} from './send-in-progress-details.ts';
+import { dismissDraftFailedSend, recordDraftSendFailure } from './composer-failed-send.ts';
+import { computeDraftContentSignature } from './send-in-progress-details.ts';
+import { useComposerOperationRecovery } from './usePendingReconcile.ts';
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
-import { deriveComposerRecovery } from './composer-recovery.ts';
 import {
   deriveComposerQueueState,
   deriveComposerSendDisabled,
@@ -213,92 +200,49 @@ export function useReplyComposer({
   );
   const local = latest?.outgoing.requestId === draft.requestId ? latest : undefined;
   const localError = local?.status === 'error' ? local.error : undefined;
-  const persistedUnknown =
-    !!draft.requestId &&
-    draft.failedSend?.code === DELIVERY_UNKNOWN_CODE &&
-    draft.failedSend.requestId === draft.requestId;
-  const persistedSameInProgress =
-    !!draft.requestId &&
-    draft.failedSend?.code === SEND_IN_PROGRESS_CODE &&
-    draft.failedSend.requestId === draft.requestId &&
-    draft.failedSend.sendInProgress?.activeOperation.sameOperation === true;
-  const localUnknown =
-    (localError !== undefined && isDeliveryUnknownError(localError)) || persistedUnknown;
-  const sameOperationInProgress =
-    persistedSameInProgress ||
-    (localError !== undefined && isSameOperationInProgressError(localError));
-  const recovering =
-    !!draft.requestId && !delivered && (!local || localUnknown || sameOperationInProgress);
-  const recovery = useQuery({
-    ...operationOptions(id, draft.requestId ?? ''),
-    enabled: recovering && !stale,
-    refetchInterval: (query) =>
-      query.state.status === 'success' && query.state.data?.state === 'submitted' ? 1000 : false,
-  });
-  const recorded = recovery.data?.kind === 'message' ? recovery.data : undefined;
-  const lookupCode = recovery.error instanceof PierClientError ? recovery.error.code : undefined;
-  const recoveryState = deriveComposerRecovery({
-    hasRequestId: !!draft.requestId,
+  const clearInterruptArmed = useCallback(() => setInterruptSendArmed(false), []);
+  const {
+    recoveryState,
+    recoveryErrorText,
+    activeFailedSend,
+    showingPendingReconcileBanner,
+    errorCode,
+    errorText,
+    errorDetail,
+    retryRecovery,
+    dismissPendingReconcile,
+  } = useComposerOperationRecovery({
+    id,
+    draft,
+    messages: detail.messages,
     delivered,
+    deliveredByRequest,
+    deliveredFailedRequestId,
     hasLocalAttempt: !!local,
-    localUnknown,
-    recordedState: recorded?.state,
-    lookupCode,
-    recoveryIsError: recovery.isError,
-    recoveryIsFetching: recovery.isFetching,
+    localError,
+    localSubmittedAt: local?.submittedAt,
     stale,
+    locale,
+    mountedNamespace: mountedNamespace.current,
+    operationOptions,
+    onClearInterruptArmed: clearInterruptArmed,
   });
   const awaitingReceipt = recoveryState.awaitingReceipt;
   const locked = awaitingDelivery || recoveryState.locked;
   const recoveryHardError = recoveryState.hardLookupError;
-  const recoveryErrorText = recoveryHardError ? problem(recovery.error) : undefined;
   const clearDraftLock = (current: ReturnType<typeof loadDraft>) => {
     const unlocked = { ...current, ...CLEARED_REQUEST_ENVELOPE };
     write(id, unlocked);
     return unlocked;
   };
-  const retryRecovery = () => void recovery.refetch();
   const unlockRecovery = () => {
     const current = loadDraft(id);
     if (current.requestId === draft.requestId) clearDraftLock(current);
   };
-  const dismissFailedSend = () => dismissDraftFailedSend(id);
-  useEffect(() => {
-    const namespace = mountedNamespace.current;
-    if (getDraftStorageNamespace() !== namespace) return;
-    if (draft.requestId && (deliveredByRequest || recorded?.state === 'completed')) {
-      if (draft.requestSendNowIfBusy) setInterruptSendArmed(false);
-      settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt, namespace, locale);
-    } else if (deliveredFailedRequestId) {
-      clearDeliveredFailedDraft(id, deliveredFailedRequestId, namespace);
-    } else if (draft.requestId && recorded?.state === 'failed') {
-      recordRecoveredOperationFailure(id, draft.requestId, recorded.error, locale, namespace);
-    } else if (draft.requestId && lookupCode === 'operation_not_found' && !localUnknown) {
-      releaseMissingOperationLock(id, draft.requestId, namespace);
-    }
-  }, [
-    id,
-    locale,
-    deliveredByRequest,
-    deliveredFailedRequestId,
-    draft.requestId,
-    draft.requestSendNowIfBusy,
-    draft.failedSend,
-    localUnknown,
-    recorded?.state,
-    recorded?.receipt,
-    recorded?.error,
-    lookupCode,
-    local?.submittedAt,
-  ]);
-  const activeFailedSend = resolveActiveFailedSend({ draft, delivered, recorded, locale });
-  const { errorCode, errorText, errorDetail } = deriveComposerErrorFacts({
-    delivered,
-    draft,
-    recorded,
-    localError,
-    locale,
-  });
+  const dismissFailedSend = () => {
+    if (showingPendingReconcileBanner) dismissPendingReconcile();
+    else dismissDraftFailedSend(id);
+  };
   const receiptStatus = recoveryState.needsVerification ? '送达结果待核对' : '等待确认送达';
   const hasPayload =
     !delivered &&
@@ -313,6 +257,7 @@ export function useReplyComposer({
     hasPendingInteraction,
     canSteer,
     canDaemonQueue,
+    canDaemonQueueEscape,
     canQueue,
     canInterruptSend,
     canDirectInsert,
@@ -450,7 +395,7 @@ export function useReplyComposer({
     !isMutatingReply();
 
   function dispatchManual(forceQueue: boolean) {
-    if (!canRunManualDispatch() || (forceQueue && !canQueue)) return;
+    if (!canRunManualDispatch() || (forceQueue && !canDaemonQueueEscape)) return;
     const current = loadDraft(id);
     if (hasDraftPayload(current)) commitSubmission(clearDraftLock(current), undefined, forceQueue);
   }
@@ -479,7 +424,7 @@ export function useReplyComposer({
       newRequestId: crypto.randomUUID(),
     });
     const delivery = forceQueue
-      ? resolveForcedQueueDelivery({ canDaemonQueue, queueableTurnId, fallback: decision.delivery })
+      ? resolveForcedQueueDelivery({ canDaemonQueueEscape, fallback: decision.delivery })
       : decision.delivery;
     const readyPersisted = draftActions.readyPersistedAttachments;
     const outgoing: Outgoing = {
@@ -497,6 +442,7 @@ export function useReplyComposer({
     write(id, {
       ...current,
       requestId: outgoing.requestId,
+      requestDraftSignature: computeDraftContentSignature(current),
       requestSettings: outgoing.settings ?? null,
       requestDelivery: outgoing.delivery,
       requestSendNowIfBusy: outgoing.sendNowIfBusy,
@@ -560,6 +506,8 @@ export function useReplyComposer({
     forceResend,
     sendAsQueued,
     activeFailedSend,
+    inFlightActive: recoveryState.inFlightActive,
+    needsVerification: recoveryState.needsVerification,
     dismissFailedSend,
     canConfirmUndelivered: recoveryState.canConfirmUndelivered,
     receiptStatus,
@@ -576,6 +524,7 @@ export function useReplyComposer({
     removeAttachment: draftActions.removeAttachment,
     retryAttachment: draftActions.retryAttachment,
     canSteer,
+    canDaemonQueueEscape,
     canQueue,
     canInterruptSend,
     canDirectInsert,

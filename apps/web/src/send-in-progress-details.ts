@@ -1,23 +1,65 @@
 import {
   SEND_IN_PROGRESS_CODE,
+  isSameOperationInFlightDetails,
   isSameOperationInProgressDetails,
   parseSendInProgressDetails,
   type SendInProgressDetails,
 } from '@ai-pier/core';
 import { PierClientError } from '@ai-pier/sdk';
+import type { Draft, FailedSendRecord } from './draft-schema.ts';
 
-export { SEND_IN_PROGRESS_CODE, isSameOperationInProgressDetails, parseSendInProgressDetails };
+export {
+  SEND_IN_PROGRESS_CODE,
+  isSameOperationInFlightDetails,
+  isSameOperationInProgressDetails,
+  parseSendInProgressDetails,
+};
 export type { SendInProgressDetails };
 
 /** Show a gentle explanation when a steer send waits longer than this threshold. */
 export const LONG_STEER_WAIT_HINT_MS = 8_000;
 
+/**
+ * True when an error reports that THIS exact `requestId` is still live in-flight (`submitted`)
+ * on the server:
+ * - Current contract: `409 delivery_unknown` + `{ activeOperation: { sameOperation: true, inFlight: true } }`.
+ * - Forward/backward defensive support: `409 send_in_progress` + `{ activeOperation: { sameOperation: true } }`.
+ */
 export function isSameOperationInProgressError(error: unknown): boolean {
-  return (
-    error instanceof PierClientError &&
-    error.code === SEND_IN_PROGRESS_CODE &&
-    isSameOperationInProgressDetails(error.details)
-  );
+  if (!(error instanceof PierClientError)) return false;
+  if (error.code === 'delivery_unknown') {
+    return isSameOperationInFlightDetails(error.details);
+  }
+  if (error.code === SEND_IN_PROGRESS_CODE) {
+    return isSameOperationInProgressDetails(error.details);
+  }
+  return false;
+}
+
+export function isSameOperationInFlightRecord(failedSend: FailedSendRecord | undefined): boolean {
+  if (!failedSend?.sendInProgress) return false;
+  const active = failedSend.sendInProgress.activeOperation;
+  if (!active.sameOperation) return false;
+  if (failedSend.code === 'delivery_unknown') return active.inFlight === true;
+  if (failedSend.code === SEND_IN_PROGRESS_CODE) return active.inFlight !== false;
+  return false;
+}
+
+export function isSendInProgressBannerRecord(failedSend: FailedSendRecord | undefined): boolean {
+  if (!failedSend) return false;
+  return failedSend.code === SEND_IN_PROGRESS_CODE || isSameOperationInFlightRecord(failedSend);
+}
+
+/** Stable normalized signature of editable draft payload, used to protect user edits on settle. */
+export function computeDraftContentSignature(
+  draft: Pick<Draft, 'text' | 'images' | 'attachments' | 'mentions'>,
+): string {
+  return JSON.stringify([
+    draft.text.replace(/\r\n?/g, '\n').trim(),
+    (draft.images ?? []).map((item) => item.key),
+    (draft.attachments ?? []).map((item) => item.key),
+    (draft.mentions ?? []).map((item) => item.sessionId),
+  ]);
 }
 
 export function resolveLiveElapsedMs(
