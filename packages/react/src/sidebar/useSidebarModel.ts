@@ -155,27 +155,24 @@ export function useSidebarModel(
     return map;
   }, [partition.labels]);
 
-  const filtered = useMemo(() => {
+  const baseFiltered = useMemo(() => {
     const needle = deferredSearch.trim().toLowerCase();
     return sessions.filter((s) => {
       if (activeAgent && s.agent !== activeAgent) return false;
       if (activeDevice !== 'all' && (s.device?.id ?? 'center') !== activeDevice) return false;
-      if (triage === 'attention' && !isSessionAttention(s)) return false;
-      if (triage === 'running' && !isRunningSession(s)) return false;
       if (!needle) return true;
       return matchesSessionSearch(s, needle, centerLabel, lowerPartitionLabels.get(s.id));
     });
-  }, [
-    sessions,
-    activeAgent,
-    deferredSearch,
-    activeDevice,
-    triage,
-    dismissals,
-    centerLabel,
-    partition,
-    lowerPartitionLabels,
-  ]);
+  }, [sessions, activeAgent, deferredSearch, activeDevice, centerLabel, lowerPartitionLabels]);
+
+  const filtered = useMemo(() => {
+    if (triage === 'all') return baseFiltered;
+    return baseFiltered.filter((s) => {
+      if (triage === 'attention') return isSessionAttention(s);
+      if (triage === 'running') return isRunningSession(s);
+      return true;
+    });
+  }, [baseFiltered, triage, dismissals, partition]);
 
   const matchedCommands = useMemo(
     () => filterSidebarSearchCommands(searchCommands, deferredSearch),
@@ -291,6 +288,7 @@ export function useSidebarModel(
     partitioned,
     standaloneActive,
     archivedItems,
+    baseFiltered,
     filtered,
     matchedCommands,
     groups,

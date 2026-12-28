@@ -13,7 +13,10 @@ export interface SupervisorActiveBarProps {
 }
 
 export function formatSupervisorActiveSummary(
-  summary: Pick<SupervisedDelegationSummary, 'running' | 'reviewing' | 'waitingApproval'>,
+  summary: Pick<
+    SupervisedDelegationSummary,
+    'running' | 'reviewing' | 'waitingApproval' | 'waitingInput' | 'managedIdle'
+  >,
   isEn: boolean,
 ): string {
   const parts: string[] = [];
@@ -26,13 +29,21 @@ export function formatSupervisorActiveSummary(
         : `${summary.running} 个子任务运行中`,
     );
   }
-  if (summary.reviewing > 0) {
-    parts.push(isEn ? `${summary.reviewing} to review` : `${summary.reviewing} 个待验收`);
-  }
   if (summary.waitingApproval > 0) {
     parts.push(
       isEn ? `${summary.waitingApproval} awaiting approval` : `${summary.waitingApproval} 个待审批`,
     );
+  }
+  if (summary.waitingInput > 0) {
+    parts.push(
+      isEn ? `${summary.waitingInput} awaiting input` : `${summary.waitingInput} 个待输入`,
+    );
+  }
+  if (summary.reviewing > 0) {
+    parts.push(isEn ? `${summary.reviewing} to review` : `${summary.reviewing} 个待验收`);
+  }
+  if (summary.managedIdle > 0) {
+    parts.push(isEn ? `${summary.managedIdle} managed` : `${summary.managedIdle} 个托管中`);
   }
   return parts.join(' · ');
 }
@@ -40,7 +51,9 @@ export function formatSupervisorActiveSummary(
 function categoryBadgeLabel(category: SupervisedDelegationCategory, isEn: boolean): string {
   if (category === 'running') return isEn ? 'Running' : '执行中';
   if (category === 'reviewing') return isEn ? 'To review' : '待验收';
-  return isEn ? 'Approval' : '待审批';
+  if (category === 'waiting-approval') return isEn ? 'Approval' : '待审批';
+  if (category === 'waiting-input') return isEn ? 'Input' : '待输入';
+  return isEn ? 'Managed' : '托管中';
 }
 
 export function SupervisorActiveBar({
@@ -59,7 +72,14 @@ export function SupervisorActiveBar({
   if (summary.nonEscalatedItems.length === 0) return null;
 
   const summaryText = formatSupervisorActiveSummary(summary, isEn);
-  const dotTone = summary.running > 0 ? 'running' : 'warning';
+  const dotTone =
+    summary.waitingApproval > 0 || summary.waitingInput > 0
+      ? 'warning'
+      : summary.running > 0
+        ? 'running'
+        : summary.reviewing > 0
+          ? 'warning'
+          : 'neutral';
 
   return (
     <div

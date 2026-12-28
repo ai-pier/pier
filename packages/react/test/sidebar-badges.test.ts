@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 
 const reactDir = resolve(import.meta.dirname, '..');
 
-test('ActivityBadge compact mode humanizes waiting labels while prioritizing human-blocking states, and SessionRow omits CollaborationBadge', async (t) => {
+test('ActivityBadge simplifyWaiting isolates sidebar copy, preserves human-blocking tooltip diagnostics, and SessionRow omits CollaborationBadge', async (t) => {
   const workDir = await mkdtemp(join(tmpdir(), 'pier-sidebar-badges-'));
   t.after(() => rm(workDir, { recursive: true, force: true }));
 
@@ -54,10 +54,16 @@ test('ActivityBadge compact mode humanizes waiting labels while prioritizing hum
     };
 
     export function renderSamples() {
-      const compactWaitingZh = renderToStaticMarkup(
+      const sidebarSimplifiedZh = renderToStaticMarkup(
+        <ActivityBadge locale="zh" activity={baseSession.activity} compact simplifyWaiting />,
+      );
+      const sidebarSimplifiedEn = renderToStaticMarkup(
+        <ActivityBadge locale="en" activity={baseSession.activity} compact simplifyWaiting />,
+      );
+      const compactHeaderWaitingZh = renderToStaticMarkup(
         <ActivityBadge locale="zh" activity={baseSession.activity} compact />,
       );
-      const compactWaitingEn = renderToStaticMarkup(
+      const compactHeaderWaitingEn = renderToStaticMarkup(
         <ActivityBadge locale="en" activity={baseSession.activity} compact />,
       );
       const fullWaitingZh = renderToStaticMarkup(
@@ -67,6 +73,7 @@ test('ActivityBadge compact mode humanizes waiting labels while prioritizing hum
         <ActivityBadge
           locale="zh"
           compact
+          simplifyWaiting
           activity={{
             state: 'waiting-approval',
             waiting: baseSession.activity.waiting,
@@ -77,6 +84,7 @@ test('ActivityBadge compact mode humanizes waiting labels while prioritizing hum
         <ActivityBadge
           locale="en"
           compact
+          simplifyWaiting
           activity={{
             state: 'waiting-input',
             waiting: baseSession.activity.waiting,
@@ -96,8 +104,10 @@ test('ActivityBadge compact mode humanizes waiting labels while prioritizing hum
         <CollaborationBadge locale="zh" access="read-write" />,
       );
       return {
-        compactWaitingZh,
-        compactWaitingEn,
+        sidebarSimplifiedZh,
+        sidebarSimplifiedEn,
+        compactHeaderWaitingZh,
+        compactHeaderWaitingEn,
         fullWaitingZh,
         compactApprovalWithWaitingZh,
         compactInputWithWaitingEn,
@@ -128,26 +138,38 @@ test('ActivityBadge compact mode humanizes waiting labels while prioritizing hum
   };
   const html = harness.renderSamples();
 
-  // Compact waiting badge displays short "执行中" / "Running" while keeping data-activity="waiting", count, and full tooltip.
-  assert.match(html.compactWaitingZh, /class="activity activity-waiting"/);
-  assert.match(html.compactWaitingZh, /data-activity="waiting"/);
-  assert.match(html.compactWaitingZh, /data-waiting-count="1"/);
-  assert.match(html.compactWaitingZh, /title="等待后台任务 · npm run build/);
-  assert.match(html.compactWaitingZh, />执行中<\/span>/);
-  assert.doesNotMatch(html.compactWaitingZh, />等待后台任务/);
+  // Sidebar compact + simplifyWaiting displays short "执行中" / "Running" while keeping data-activity="waiting", count, and full tooltip.
+  assert.match(html.sidebarSimplifiedZh, /class="activity activity-waiting"/);
+  assert.match(html.sidebarSimplifiedZh, /data-activity="waiting"/);
+  assert.match(html.sidebarSimplifiedZh, /data-waiting-count="1"/);
+  assert.match(html.sidebarSimplifiedZh, /title="等待后台任务 · npm run build/);
+  assert.match(html.sidebarSimplifiedZh, />执行中<\/span>/);
+  assert.doesNotMatch(html.sidebarSimplifiedZh, />等待后台任务/);
 
-  assert.match(html.compactWaitingEn, /data-activity="waiting"/);
-  assert.match(html.compactWaitingEn, /title="Waiting for background task · npm run build/);
-  assert.match(html.compactWaitingEn, />Running<\/span>/);
+  assert.match(html.sidebarSimplifiedEn, /data-activity="waiting"/);
+  assert.match(html.sidebarSimplifiedEn, /title="Waiting for background task · npm run build/);
+  assert.match(html.sidebarSimplifiedEn, />Running<\/span>/);
+
+  // Non-simplified compact badges (e.g. thread header / shared page) preserve their existing copy untouched.
+  assert.match(html.compactHeaderWaitingZh, />等待后台任务<\/span>/);
+  assert.match(html.compactHeaderWaitingEn, />Waiting for background task<\/span>/);
 
   // Non-compact mode preserves full waiting headline.
   assert.match(html.fullWaitingZh, /等待后台任务 · npm run build/);
 
-  // Human-blocking states take priority over background waiting in compact mode.
+  // Human-blocking states take priority over background waiting and append waiting details into tooltip.
   assert.match(html.compactApprovalWithWaitingZh, /data-activity="waiting-approval"/);
   assert.match(html.compactApprovalWithWaitingZh, />等待审批<\/span>/);
+  assert.match(
+    html.compactApprovalWithWaitingZh,
+    /title="等待审批 · 等待后台任务 · npm run build"/,
+  );
   assert.match(html.compactInputWithWaitingEn, /data-activity="waiting-input"/);
   assert.match(html.compactInputWithWaitingEn, />Needs Input<\/span>/);
+  assert.match(
+    html.compactInputWithWaitingEn,
+    /title="Needs Input · Waiting for background task · npm run build"/,
+  );
 
   // Sidebar SessionRow omits CollaborationBadge even when session.pierMcp === 'read-write'.
   assert.doesNotMatch(html.sessionRowZh, /session-collaboration/);

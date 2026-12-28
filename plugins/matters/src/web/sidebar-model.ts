@@ -295,7 +295,46 @@ export function computeSubtreeStats(
   return { sessions, active, running, needsHuman, activeDelegations, matchesSearch };
 }
 
-export type SupervisedDelegationCategory = 'running' | 'reviewing' | 'waiting-approval';
+export type DelegationEffectiveStatus =
+  | 'needs-human'
+  | 'waiting-approval'
+  | 'waiting-input'
+  | 'running'
+  | 'reviewing'
+  | 'managed-idle'
+  | 'completed'
+  | 'cancelled'
+  | 'paused-by-human';
+
+/**
+ * Single source of truth for classifying a delegation + its child session into a mutually exclusive
+ * effective status. Human-blocking states (`needs-human`, `waiting-approval`, `waiting-input`) always
+ * outrank `running`; only a present child session that is live-running or waiting counts as `running`
+ * (missing or idle children never produce ghost running indicators).
+ */
+export function classifyDelegationStatus(
+  d: MatterDelegation,
+  child: Session | undefined,
+): DelegationEffectiveStatus {
+  if (d.status === 'completed' || d.status === 'cancelled' || d.status === 'paused-by-human') {
+    return d.status;
+  }
+  if (d.status === 'needs-human') return 'needs-human';
+  if (d.status === 'waiting-approval' || child?.activity.state === 'waiting-approval') {
+    return 'waiting-approval';
+  }
+  if (child?.activity.state === 'waiting-input') return 'waiting-input';
+  if (child && isSessionBusy(child)) return 'running';
+  if (d.status === 'reviewing') return 'reviewing';
+  return 'managed-idle';
+}
+
+export type SupervisedDelegationCategory =
+  | 'running'
+  | 'reviewing'
+  | 'waiting-approval'
+  | 'waiting-input'
+  | 'managed-idle';
 
 export interface SupervisedDelegationItem {
   delegation: MatterDelegation;
@@ -307,10 +346,14 @@ export interface SupervisedDelegationSummary {
   running: number;
   reviewing: number;
   waitingApproval: number;
+  waitingInput: number;
+  managedIdle: number;
   needsHuman: number;
   runningItems: readonly SupervisedDelegationItem[];
   reviewingItems: readonly SupervisedDelegationItem[];
   waitingApprovalItems: readonly SupervisedDelegationItem[];
+  waitingInputItems: readonly SupervisedDelegationItem[];
+  managedIdleItems: readonly SupervisedDelegationItem[];
   nonEscalatedItems: readonly SupervisedDelegationItem[];
 }
 
@@ -332,10 +375,14 @@ export function summarizeSupervisedDelegations(
       running: 0,
       reviewing: 0,
       waitingApproval: 0,
+      waitingInput: 0,
+      managedIdle: 0,
       needsHuman: 0,
       runningItems: [],
       reviewingItems: [],
       waitingApprovalItems: [],
+      waitingInputItems: [],
+      managedIdleItems: [],
       nonEscalatedItems: [],
     };
   }
@@ -353,34 +400,46 @@ export function summarizeSupervisedDelegations(
   const runningItems: SupervisedDelegationItem[] = [];
   const reviewingItems: SupervisedDelegationItem[] = [];
   const waitingApprovalItems: SupervisedDelegationItem[] = [];
+  const waitingInputItems: SupervisedDelegationItem[] = [];
+  const managedIdleItems: SupervisedDelegationItem[] = [];
   let needsHuman = 0;
   for (const d of byChild.values()) {
     const child = sessionMap.get(d.childSessionId);
-    if (d.status === 'needs-human') {
+    const status = classifyDelegationStatus(d, child);
+    if (status === 'needs-human') {
       needsHuman += 1;
-      continue;
-    }
-    if (d.status === 'waiting-approval' || child?.activity.state === 'waiting-approval') {
+    } else if (status === 'waiting-approval') {
       waitingApprovalItems.push({ delegation: d, session: child, category: 'waiting-approval' });
-      continue;
-    }
-    if (d.status === 'active' || (d.status === 'reviewing' && isSessionBusy(child))) {
+    } else if (status === 'waiting-input') {
+      waitingInputItems.push({ delegation: d, session: child, category: 'waiting-input' });
+    } else if (status === 'running') {
       runningItems.push({ delegation: d, session: child, category: 'running' });
-      continue;
-    }
-    if (d.status === 'reviewing') {
+    } else if (status === 'reviewing') {
       reviewingItems.push({ delegation: d, session: child, category: 'reviewing' });
+    } else if (status === 'managed-idle' && child) {
+      // Only include present idle children as neutral managed items; missing children never emit ghost status.
+      managedIdleItems.push({ delegation: d, session: child, category: 'managed-idle' });
     }
   }
-  const nonEscalatedItems = [...runningItems, ...reviewingItems, ...waitingApprovalItems];
+  const nonEscalatedItems = [
+    ...waitingApprovalItems,
+    ...waitingInputItems,
+    ...runningItems,
+    ...reviewingItems,
+    ...managedIdleItems,
+  ];
   return {
     running: runningItems.length,
     reviewing: reviewingItems.length,
     waitingApproval: waitingApprovalItems.length,
+    waitingInput: waitingInputItems.length,
+    managedIdle: managedIdleItems.length,
     needsHuman,
     runningItems,
     reviewingItems,
     waitingApprovalItems,
+    waitingInputItems,
+    managedIdleItems,
     nonEscalatedItems,
   };
 }
@@ -395,7 +454,9 @@ export interface ActiveCoordinatorEntry {
   supervisedRunningCount: number;
   supervisedReviewingCount: number;
   supervisedWaitingApprovalCount: number;
+  supervisedWaitingInputCount: number;
   supervisedRunningChildIds: readonly string[];
+  supervisedAttentionChildIds: readonly string[];
   supervisedRunningTitles: readonly string[];
 }
 
@@ -411,12 +472,20 @@ export function buildActiveCoordinatorEntries(
     const matter = matterModel.matterById.get(b.matterId);
     const s = allById.get(b.sessionId);
     if (!matter || !s) continue;
-    const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId);
-    const hasSupervisedAttention = (needsHumanSupervised?.length ?? 0) > 0;
+    const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId) ?? [];
+    const summary = summarizeSupervisedDelegations(matterModel, b.sessionId, allById);
+    const attentionChildIdSet = new Set<string>();
+    for (const d of needsHumanSupervised) attentionChildIdSet.add(d.childSessionId);
+    for (const item of summary.waitingApprovalItems) {
+      attentionChildIdSet.add(item.delegation.childSessionId);
+    }
+    for (const item of summary.waitingInputItems) {
+      attentionChildIdSet.add(item.delegation.childSessionId);
+    }
     const unread = isCoordinatorUnread(b, coordReadAt);
     const attention =
-      isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) || hasSupervisedAttention;
-    const summary = summarizeSupervisedDelegations(matterModel, b.sessionId, allById);
+      isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) ||
+      attentionChildIdSet.size > 0;
     const running = isSessionBusy(s) || summary.running > 0;
     const supervisedRunningChildIds = summary.runningItems.map(
       (item) => item.delegation.childSessionId,
@@ -434,7 +503,9 @@ export function buildActiveCoordinatorEntries(
       supervisedRunningCount: summary.running,
       supervisedReviewingCount: summary.reviewing,
       supervisedWaitingApprovalCount: summary.waitingApproval,
+      supervisedWaitingInputCount: summary.waitingInput,
       supervisedRunningChildIds,
+      supervisedAttentionChildIds: [...attentionChildIdSet],
       supervisedRunningTitles,
     });
   }
@@ -454,19 +525,23 @@ export function filterVisibleCoordinatorEntries(
   entries: readonly ActiveCoordinatorEntry[],
   filteredById: ReadonlyMap<string, Session>,
   triage: string,
-  search: string,
+  baseFilteredById?: ReadonlyMap<string, Session>,
 ): ActiveCoordinatorEntry[] {
-  const needle = search.trim().toLowerCase();
+  const scopeById = baseFilteredById ?? filteredById;
   return entries.filter((entry) => {
     if (filteredById.has(entry.session.id)) return true;
-    if (triage !== 'running' || !entry.running) return false;
-    if (entry.supervisedRunningChildIds.some((id) => filteredById.has(id))) return true;
-    if (!needle) return true;
-    return (
-      entry.session.title.toLowerCase().includes(needle) ||
-      entry.matter.title.toLowerCase().includes(needle) ||
-      (entry.session.cwd?.toLowerCase().includes(needle) ?? false) ||
-      entry.supervisedRunningTitles.some((title) => title.toLowerCase().includes(needle))
-    );
+    if (triage === 'running' && entry.running) {
+      return (
+        scopeById.has(entry.session.id) ||
+        entry.supervisedRunningChildIds.some((id) => filteredById.has(id))
+      );
+    }
+    if (triage === 'attention' && entry.attention) {
+      return (
+        scopeById.has(entry.session.id) ||
+        entry.supervisedAttentionChildIds.some((id) => filteredById.has(id))
+      );
+    }
+    return false;
   });
 }

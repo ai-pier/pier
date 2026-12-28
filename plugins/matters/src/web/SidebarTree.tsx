@@ -68,6 +68,7 @@ export function SidebarTree(props: SidebarProps) {
     openDirectory,
     openGlobalMemory,
     sessions: filtered,
+    scopedSessions,
     selectedSessionId,
     triage,
     isEn,
@@ -121,6 +122,10 @@ export function SidebarTree(props: SidebarProps) {
   const allSessions = hostState.sessions;
   const allById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
   const filteredById = useMemo(() => new Map(filtered.map((s) => [s.id, s])), [filtered]);
+  const scopedById = useMemo(
+    () => (scopedSessions ? new Map(scopedSessions.map((s) => [s.id, s])) : undefined),
+    [scopedSessions],
+  );
 
   const rootMatters = matterModel.childrenByParent.get('__root__') ?? [];
   const effectiveScope = resolveEffectiveScope(
@@ -207,8 +212,9 @@ export function SidebarTree(props: SidebarProps) {
   );
 
   const visibleCoordinatorEntries = useMemo(
-    () => filterVisibleCoordinatorEntries(activeCoordinatorEntries, filteredById, triage, search),
-    [activeCoordinatorEntries, filteredById, triage, search],
+    () =>
+      filterVisibleCoordinatorEntries(activeCoordinatorEntries, filteredById, triage, scopedById),
+    [activeCoordinatorEntries, filteredById, triage, scopedById],
   );
   const coordSignalSource = hasActiveFilter ? visibleCoordinatorEntries : activeCoordinatorEntries;
   const coordinatorsAttentionCount = useMemo(

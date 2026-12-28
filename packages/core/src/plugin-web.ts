@@ -331,6 +331,8 @@ export interface PierWebSlotContexts {
   'sidebar.banner': { isEn: boolean; locale: 'zh' | 'en'; hasActiveFilter: boolean };
   'sidebar.top': {
     sessions: readonly Session[];
+    /** Sessions passing non-triage host filters (device, runtime/agent, search) prior to triage narrowing. */
+    scopedSessions?: readonly Session[];
     selectedSessionId?: string;
     search: string;
     triage: string;

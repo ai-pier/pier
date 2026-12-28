@@ -246,15 +246,39 @@ export function createSessionRows(
         ...(pillTitle && { title: pillTitle }),
       });
     }
-    if (!isSessionBusy(s)) {
+    const selfBlocking =
+      s.activity.state === 'waiting-approval' || s.activity.state === 'waiting-input';
+    if (!isSessionBusy(s) && !selfBlocking) {
       const supSummary = summarizeSupervisedDelegations(matterModel, s.id, allById);
-      if (supSummary.running > 0) {
-        const titles = supSummary.runningItems.map((item) =>
+      const formatTitles = (items: typeof supSummary.runningItems) =>
+        items.map((item) =>
           cleanSessionTitle(
             item.session?.title,
             item.delegation.goal || item.delegation.childSessionId.slice(-12),
           ),
         );
+      if (supSummary.waitingApproval > 0) {
+        const titles = formatTitles(supSummary.waitingApprovalItems);
+        pills.push({
+          label: isEn
+            ? `${supSummary.waitingApproval} approval`
+            : `${supSummary.waitingApproval} 待审批`,
+          tone: 'warning',
+          title: isEn
+            ? `Subtasks awaiting approval: ${titles.join(', ')}`
+            : `待审批子任务：${titles.join('、')}`,
+        });
+      } else if (supSummary.waitingInput > 0) {
+        const titles = formatTitles(supSummary.waitingInputItems);
+        pills.push({
+          label: isEn ? `${supSummary.waitingInput} input` : `${supSummary.waitingInput} 待输入`,
+          tone: 'warning',
+          title: isEn
+            ? `Subtasks awaiting input: ${titles.join(', ')}`
+            : `待输入子任务：${titles.join('、')}`,
+        });
+      } else if (supSummary.running > 0) {
+        const titles = formatTitles(supSummary.runningItems);
         pills.push({
           label: isEn
             ? supSummary.running === 1
@@ -267,12 +291,7 @@ export function createSessionRows(
             : `运行中子任务：${titles.join('、')}`,
         });
       } else if (supSummary.reviewing > 0) {
-        const titles = supSummary.reviewingItems.map((item) =>
-          cleanSessionTitle(
-            item.session?.title,
-            item.delegation.goal || item.delegation.childSessionId.slice(-12),
-          ),
-        );
+        const titles = formatTitles(supSummary.reviewingItems);
         pills.push({
           label: isEn ? `${supSummary.reviewing} to review` : `${supSummary.reviewing} 待验收`,
           tone: 'warning',

@@ -1,7 +1,7 @@
 import { maintenanceLabel } from '@ai-pier/core';
 import type { Activity, PierMcpAccess, Session } from '@ai-pier/core';
 import type { PierLocale } from '../primitives/shared.ts';
-import { waitingPresentation } from '../flow/waiting-presentation.ts';
+import { waitingPresentation, waitKindLabel } from '../flow/waiting-presentation.ts';
 
 export const activityNames: Record<Activity['state'], string> = {
   running: '执行中',
@@ -31,18 +31,30 @@ export function ActivityBadge({
   activity,
   locale,
   compact = false,
+  simplifyWaiting = false,
 }: {
   activity?: Activity;
   locale: PierLocale;
   compact?: boolean;
+  simplifyWaiting?: boolean;
 }) {
   const state = activity?.state ?? 'unknown';
   const waiting = activity?.waiting?.length
     ? waitingPresentation(activity.waiting, locale)
     : undefined;
   const isHumanBlocking = state === 'waiting-approval' || state === 'waiting-input';
-  if (waiting && !(compact && isHumanBlocking)) {
-    const compactLabel = locale === 'en' ? 'Running' : '执行中';
+  if (waiting && !isHumanBlocking) {
+    const primary = waiting.groups[0];
+    const noun = waitKindLabel(primary.kind, locale, primary.count);
+    const label = simplifyWaiting
+      ? locale === 'en'
+        ? 'Running'
+        : '执行中'
+      : compact
+        ? locale === 'en'
+          ? `Waiting for ${noun}`
+          : `等待${noun}`
+        : waiting.headline;
     return (
       <span
         className="activity activity-waiting"
@@ -51,14 +63,15 @@ export function ActivityBadge({
         title={waiting.headline + (waiting.description ? ` · ${waiting.description}` : '')}
       >
         <i aria-hidden="true" />
-        {compact ? compactLabel : waiting.headline}
+        {label}
       </span>
     );
   }
   if (compact && (state === 'idle' || state === 'unknown')) return null;
   const label = activityLabel(state, locale);
+  const title = isHumanBlocking && waiting ? `${label} · ${waiting.headline}` : label;
   return (
-    <span className={'activity activity-' + state} data-activity={state} title={label}>
+    <span className={'activity activity-' + state} data-activity={state} title={title}>
       <i aria-hidden="true" />
       {label}
     </span>

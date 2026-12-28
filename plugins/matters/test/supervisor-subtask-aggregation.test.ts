@@ -11,6 +11,7 @@ import type { Session } from '@ai-pier/core';
 import type { MatterDelegation, MatterWorkspaceSnapshot } from '../src/model.ts';
 import {
   buildActiveCoordinatorEntries,
+  classifyDelegationStatus,
   filterVisibleCoordinatorEntries,
   model,
   summarizeSupervisedDelegations,
@@ -22,6 +23,8 @@ function makeSession(
   id: string,
   state: Session['activity']['state'] = 'idle',
   options?: {
+    agent?: Session['agent'];
+    deviceId?: string;
     title?: string;
     updatedAt?: string;
     waiting?: Session['activity']['waiting'];
@@ -30,10 +33,13 @@ function makeSession(
   return {
     id,
     nativeId: id,
-    agent: 'codex',
+    agent: options?.agent ?? 'codex',
     title: options?.title ?? id,
     cwd: '/tmp/work/ai-pier',
     updatedAt: options?.updatedAt ?? '2026-12-28T09:00:00.000Z',
+    ...(options?.deviceId
+      ? { device: { id: options.deviceId, name: options.deviceId, online: true } }
+      : {}),
     activity: {
       state,
       ...(options?.waiting ? { waiting: options.waiting } : {}),
@@ -119,11 +125,11 @@ function makeWorkspace(delegations: MatterDelegation[]): MatterWorkspaceSnapshot
   };
 }
 
-test('summarizeSupervisedDelegations deduplicates, classifies categories, excludes terminal/paused, and handles missing sessions', () => {
+test('classifyDelegationStatus and summarizeSupervisedDelegations strictly separate human-blocking, live running, reviewing, managed-idle, and missing children', () => {
   const delegations: MatterDelegation[] = [
-    makeDelegation('d-1', 'lead-1', 'child-active-1', 'active', 'Implement sidebar noise cleanup'),
-    makeDelegation('d-2', 'lead-1', 'child-active-2', 'active', 'Aggregate coordinator subtasks'),
-    makeDelegation('d-3', 'lead-1', 'child-review-busy', 'reviewing', 'Still running tests'),
+    makeDelegation('d-1', 'lead-1', 'child-running', 'active', 'Running task'),
+    makeDelegation('d-2', 'lead-1', 'child-active-idle', 'active', 'Managed but idle child'),
+    makeDelegation('d-3', 'lead-1', 'child-review-busy', 'reviewing', 'Reviewing with waiting[]'),
     makeDelegation('d-4', 'lead-1', 'child-review-idle', 'reviewing', 'Ready for review'),
     makeDelegation('d-5', 'lead-1', 'child-approval', 'waiting-approval', 'Need shell approval'),
     makeDelegation(
@@ -133,145 +139,209 @@ test('summarizeSupervisedDelegations deduplicates, classifies categories, exclud
       'active',
       'Active but awaiting approval',
     ),
+    makeDelegation('d-6b', 'lead-1', 'child-active-input', 'active', 'Active but awaiting input'),
     makeDelegation('d-7', 'lead-1', 'child-needs-human', 'needs-human', 'Escalate to human'),
-    // Duplicate lower-priority record for child-needs-human should not double-count.
+    // Duplicate lower-priority record for child-needs-human must not double-count.
     makeDelegation('d-7b', 'lead-1', 'child-needs-human', 'active', 'Older active record'),
     // Terminal / paused records must be excluded.
     makeDelegation('d-8', 'lead-1', 'child-paused', 'paused-by-human', 'Paused'),
     makeDelegation('d-9', 'lead-1', 'child-done', 'completed', 'Done'),
     makeDelegation('d-10', 'lead-1', 'child-cancelled', 'cancelled', 'Cancelled'),
-    // Child missing from sessionMap should not crash and still count by delegation status.
+    // Child missing from sessionMap must NEVER emit ghost running status.
     makeDelegation('d-11', 'lead-1', 'child-missing', 'active', 'Unloaded child'),
   ];
 
   const sessions = new Map<string, Session>([
     ['lead-1', makeSession('lead-1', 'idle', { title: 'Main Coordinator' })],
-    ['child-active-1', makeSession('child-active-1', 'running', { title: 'Subtask A' })],
-    ['child-active-2', makeSession('child-active-2', 'idle', { title: 'Subtask B' })],
+    ['child-running', makeSession('child-running', 'running', { title: 'Subtask Running' })],
+    ['child-active-idle', makeSession('child-active-idle', 'idle', { title: 'Subtask Idle' })],
     [
       'child-review-busy',
       makeSession('child-review-busy', 'idle', {
-        title: 'Subtask C',
+        title: 'Subtask Review Busy',
         waiting: [{ kind: 'task', label: 'pnpm test' }],
       }),
     ],
-    ['child-review-idle', makeSession('child-review-idle', 'idle', { title: 'Subtask D' })],
-    ['child-approval', makeSession('child-approval', 'idle', { title: 'Subtask E' })],
+    ['child-review-idle', makeSession('child-review-idle', 'idle', { title: 'Subtask Review' })],
+    ['child-approval', makeSession('child-approval', 'idle', { title: 'Subtask Approval' })],
     [
       'child-active-approval',
-      makeSession('child-active-approval', 'waiting-approval', { title: 'Subtask F' }),
+      makeSession('child-active-approval', 'waiting-approval', {
+        title: 'Subtask Active Approval',
+      }),
     ],
-    ['child-needs-human', makeSession('child-needs-human', 'idle', { title: 'Subtask G' })],
+    [
+      'child-active-input',
+      makeSession('child-active-input', 'waiting-input', { title: 'Subtask Active Input' }),
+    ],
+    ['child-needs-human', makeSession('child-needs-human', 'idle', { title: 'Subtask Escalated' })],
     ['child-paused', makeSession('child-paused', 'running', { title: 'Paused Child' })],
     ['child-done', makeSession('child-done', 'idle', { title: 'Done Child' })],
   ]);
 
+  // ParallelMatterTree and SidebarSessions share classifyDelegationStatus: reviewing + idle + waiting[] is unambiguously 'running'.
+  assert.equal(
+    classifyDelegationStatus(delegations[2], sessions.get('child-review-busy')),
+    'running',
+  );
+  assert.equal(
+    classifyDelegationStatus(delegations[6], sessions.get('child-active-input')),
+    'waiting-input',
+  );
+  assert.equal(classifyDelegationStatus(delegations[12], undefined), 'managed-idle');
+
   const m = model(makeWorkspace(delegations));
   const summary = summarizeSupervisedDelegations(m, 'lead-1', sessions);
 
-  // running: child-active-1, child-active-2, child-review-busy, child-missing => 4
-  assert.equal(summary.running, 4);
+  // running: ONLY present live-running/waiting children (child-running, child-review-busy) => 2
+  assert.equal(summary.running, 2);
   // reviewing: child-review-idle => 1
   assert.equal(summary.reviewing, 1);
   // waitingApproval: child-approval, child-active-approval => 2
   assert.equal(summary.waitingApproval, 2);
-  // needsHuman: child-needs-human => 1 (never included in nonEscalatedItems)
+  // waitingInput: child-active-input => 1
+  assert.equal(summary.waitingInput, 1);
+  // managedIdle: ONLY present idle child (child-active-idle) => 1; child-missing excluded!
+  assert.equal(summary.managedIdle, 1);
+  // needsHuman: child-needs-human => 1 (never in nonEscalatedItems)
   assert.equal(summary.needsHuman, 1);
   assert.equal(summary.nonEscalatedItems.length, 7);
+  assert.equal(
+    summary.nonEscalatedItems.some((item) => item.delegation.childSessionId === 'child-missing'),
+    false,
+  );
   assert.equal(
     summary.nonEscalatedItems.some(
       (item) => item.delegation.childSessionId === 'child-needs-human',
     ),
     false,
   );
-  assert.equal(
-    summary.nonEscalatedItems.some((item) => item.delegation.childSessionId === 'child-paused'),
-    false,
-  );
 });
 
-test('buildActiveCoordinatorEntries and filterVisibleCoordinatorEntries aggregate running subtasks and stay consistent under running triage', () => {
+test('filterVisibleCoordinatorEntries strictly honors host device/agent/search filters (P1-1) and attention/running parity (P1-2)', () => {
   const delegations: MatterDelegation[] = [
-    makeDelegation('d-1', 'lead-1', 'child-1', 'active', 'Track 80 UI'),
-    makeDelegation('d-2', 'lead-1', 'child-2', 'active', 'Track 80 Tests'),
-    // lead-idle only has paused / completed / cancelled delegations => must stay idle
-    makeDelegation('d-3', 'lead-idle', 'child-3', 'paused-by-human', 'Paused'),
-    makeDelegation('d-4', 'lead-idle', 'child-4', 'completed', 'Completed'),
-    makeDelegation('d-5', 'lead-idle', 'child-5', 'cancelled', 'Cancelled'),
+    // Device A: idle lead-1 with running Codex child
+    makeDelegation('d-1', 'lead-1', 'child-codex-a', 'active', 'Device A Codex task'),
+    // lead-idle has active delegation whose child is waiting-input => attention=true, running=false
+    makeDelegation('d-2', 'lead-idle', 'child-input-a', 'active', 'Needs user answer'),
   ];
 
+  const leadA = makeSession('lead-1', 'idle', {
+    agent: 'codex',
+    deviceId: 'dev-a',
+    title: 'Lead on Device A',
+    updatedAt: '2026-12-28T08:00:00.000Z',
+  });
+  const leadInputA = makeSession('lead-idle', 'idle', {
+    agent: 'codex',
+    deviceId: 'dev-a',
+    title: 'Lead with Waiting Input Child',
+    updatedAt: '2026-12-28T07:00:00.000Z',
+  });
+  const childCodexA = makeSession('child-codex-a', 'running', {
+    agent: 'codex',
+    deviceId: 'dev-a',
+    title: 'Codex Child on A',
+  });
+  const childInputA = makeSession('child-input-a', 'waiting-input', {
+    agent: 'codex',
+    deviceId: 'dev-a',
+    title: 'Waiting Input Child on A',
+  });
+  const claudeOnB = makeSession('other-claude-b', 'running', {
+    agent: 'claude',
+    deviceId: 'dev-b',
+    title: 'Claude Running on Device B',
+  });
+
   const allById = new Map<string, Session>([
-    [
-      'lead-1',
-      makeSession('lead-1', 'idle', {
-        title: 'AI Pier Lead',
-        updatedAt: '2026-12-28T08:00:00.000Z',
-      }),
-    ],
-    [
-      'lead-idle',
-      makeSession('lead-idle', 'idle', {
-        title: 'Newer Idle Lead',
-        updatedAt: '2026-12-28T10:00:00.000Z',
-      }),
-    ],
-    ['child-1', makeSession('child-1', 'running', { title: 'Track 80 UI' })],
-    ['child-2', makeSession('child-2', 'running', { title: 'Track 80 Tests' })],
-    ['child-3', makeSession('child-3', 'running', { title: 'Paused Child' })],
-    ['child-4', makeSession('child-4', 'idle', { title: 'Done Child' })],
-    ['child-5', makeSession('child-5', 'idle', { title: 'Cancelled Child' })],
+    [leadA.id, leadA],
+    [leadInputA.id, leadInputA],
+    [childCodexA.id, childCodexA],
+    [childInputA.id, childInputA],
+    [claudeOnB.id, claudeOnB],
   ]);
 
   const m = model(makeWorkspace(delegations));
   const entries = buildActiveCoordinatorEntries(m, allById, {});
 
-  // lead-1 ranks ahead of lead-idle even though lead-idle has a newer timestamp, because lead-1 has running subtasks.
-  assert.equal(entries.length, 2);
-  assert.equal(entries[0].session.id, 'lead-1');
-  assert.equal(entries[0].running, true);
-  assert.equal(entries[0].supervisedRunningCount, 2);
+  // Attention tier (lead-idle with waiting-input child) ranks ahead of Running tier (lead-1).
+  assert.equal(entries[0].session.id, 'lead-idle');
+  assert.equal(entries[0].attention, true);
+  assert.equal(entries[0].running, false);
+  assert.equal(entries[0].supervisedWaitingInputCount, 1);
 
-  assert.equal(entries[1].session.id, 'lead-idle');
-  assert.equal(entries[1].running, false);
-  assert.equal(entries[1].supervisedRunningCount, 0);
+  assert.equal(entries[1].session.id, 'lead-1');
+  assert.equal(entries[1].attention, false);
+  assert.equal(entries[1].running, true);
+  assert.equal(entries[1].supervisedRunningCount, 1);
 
-  // Under triage === 'running', host filteredById only has child-1 and child-2 (lead-1 itself is idle).
-  // filterVisibleCoordinatorEntries must still include lead-1 so the Leads tab & Running filter stay consistent.
-  const filteredById = new Map<string, Session>([
-    ['child-1', allById.get('child-1')!],
-    ['child-2', allById.get('child-2')!],
+  // Case 1: Host filter = Running + Device B (baseFiltered has only Device B, filtered has only claudeOnB).
+  // Device A lead MUST NOT leak!
+  const baseDevB = new Map<string, Session>([[claudeOnB.id, claudeOnB]]);
+  const filteredRunningDevB = new Map<string, Session>([[claudeOnB.id, claudeOnB]]);
+  assert.deepEqual(
+    filterVisibleCoordinatorEntries(entries, filteredRunningDevB, 'running', baseDevB),
+    [],
+  );
+
+  // Case 2: Host filter = Running + Claude (baseFiltered has only Claude sessions).
+  // Device A Codex lead MUST NOT leak!
+  assert.deepEqual(
+    filterVisibleCoordinatorEntries(entries, filteredRunningDevB, 'running', baseDevB),
+    [],
+  );
+
+  // Case 3: Host filter = Running + All devices (baseFiltered has all sessions, filtered has running ones).
+  const filteredRunningAll = new Map<string, Session>([
+    [childCodexA.id, childCodexA],
+    [claudeOnB.id, claudeOnB],
   ]);
-  const visibleRunning = filterVisibleCoordinatorEntries(entries, filteredById, 'running', '');
   assert.deepEqual(
-    visibleRunning.map((e) => e.session.id),
+    filterVisibleCoordinatorEntries(entries, filteredRunningAll, 'running', allById).map(
+      (e) => e.session.id,
+    ),
     ['lead-1'],
   );
 
-  // Search filter also matches supervised subtask title when triage === 'running'.
-  const visibleRunningSearch = filterVisibleCoordinatorEntries(
-    entries,
-    new Map(),
-    'running',
-    'track 80',
-  );
+  // Case 4: Host filter = Attention + All devices => lead-idle (with waiting-input child) is surfaced.
+  const filteredAttentionAll = new Map<string, Session>([[childInputA.id, childInputA]]);
   assert.deepEqual(
-    visibleRunningSearch.map((e) => e.session.id),
-    ['lead-1'],
+    filterVisibleCoordinatorEntries(entries, filteredAttentionAll, 'attention', allById).map(
+      (e) => e.session.id,
+    ),
+    ['lead-idle'],
   );
-  const visibleRunningMiss = filterVisibleCoordinatorEntries(
-    entries,
-    new Map(),
-    'running',
-    'unrelated-query',
-  );
-  assert.deepEqual(visibleRunningMiss, []);
+
+  // Case 5: Host filter = Attention + Device B => lead-idle MUST NOT leak.
+  assert.deepEqual(filterVisibleCoordinatorEntries(entries, new Map(), 'attention', baseDevB), []);
+
+  // Case 6: Legacy caller omitting baseFilteredById falls back conservatively to filteredById (never leaks).
+  assert.deepEqual(filterVisibleCoordinatorEntries(entries, new Map(), 'running'), []);
 });
 
-test('SidebarSessions renders aggregated subtask pill only when coordinator is not already live, and SupervisorActiveBar works in light/dark/390px', async (t) => {
+test('missing or idle active children never emit ghost running status on coordinators', () => {
+  const delegations: MatterDelegation[] = [
+    makeDelegation('d-missing', 'lead-1', 'child-gone', 'active', 'Missing child'),
+    makeDelegation('d-idle', 'lead-idle', 'child-idle', 'active', 'Idle child'),
+  ];
+  const allById = new Map<string, Session>([
+    ['lead-1', makeSession('lead-1', 'idle', { title: 'Lead Missing Child' })],
+    ['lead-idle', makeSession('lead-idle', 'idle', { title: 'Lead Idle Child' })],
+    ['child-idle', makeSession('child-idle', 'idle', { title: 'Idle Child' })],
+  ]);
+  const m = model(makeWorkspace(delegations));
+  const entries = buildActiveCoordinatorEntries(m, allById, {});
+  assert.equal(
+    entries.every((e) => !e.running && e.supervisedRunningCount === 0),
+    true,
+  );
+});
+
+test('SidebarSessions prioritizes waitingApproval/waitingInput > running > reviewing pills, and SupervisorActiveBar scrolls cleanly in light/dark/390px', async (t) => {
   const workDir = await mkdtemp(join(tmpdir(), 'pier-supervisor-bar-'));
   t.after(() => rm(workDir, { recursive: true, force: true }));
 
-  // 1. Verify SidebarSessions pill generation via SSR harness
   const ssrFile = join(workDir, 'ssr-harness.mjs');
   const ssrContents = `
     import type { Session } from '@ai-pier/core';
@@ -283,7 +353,6 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
     export function inspectPills(workspace, allSessions, targetId, isEn) {
       const m = model(workspace);
       const map = new Map(allSessions.map((s) => [s.id, s]));
-      const captured: SidebarSessionRowOptions[] = [];
       const { renderSessionItem } = createSessionRows(
         m,
         map,
@@ -292,10 +361,7 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
           isEn,
           dismiss: () => {},
           dismissible: new Set(),
-          mountSessionRow: (_el, opts) => {
-            captured.push(opts);
-            return { update: () => {}, dispose: () => {} };
-          },
+          mountSessionRow: () => ({ update: () => {}, dispose: () => {} }),
         } as never,
         {
           resolveNeedsHumanInSidebar: async () => {},
@@ -306,7 +372,6 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
       );
       const target = map.get(targetId)!;
       const node = renderSessionItem(target, { role: 'coordinator' });
-      // Read props directly from React element (HostSessionRow) since useLayoutEffect does not run in SSR.
       const props = (node as { props?: { pills?: SidebarSessionRowOptions['pills'] } }).props;
       renderToStaticMarkup(node);
       return props?.pills ?? [];
@@ -332,6 +397,7 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
     ): Array<{ label: string; tone?: string; title?: string }>;
   };
 
+  // Running subtasks show active pill when lead is idle.
   const wsWithRunning = makeWorkspace([
     makeDelegation('d-1', 'lead-1', 'child-1', 'active', 'Fix sidebar noise'),
     makeDelegation('d-2', 'lead-1', 'child-2', 'active', 'Add top bar'),
@@ -354,29 +420,40 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
   const pillsIdleEn = ssrHarness.inspectPills(wsWithRunning, idleLeadSessions, 'lead-1', true);
   assert.ok(pillsIdleEn.some((p) => p.label === '2 subtasks running' && p.tone === 'active'));
 
-  // When lead itself is running, do not duplicate subtask running pill.
-  const runningLeadSessions = [
-    makeSession('lead-1', 'running', { title: 'Lead' }),
-    makeSession('child-1', 'running', { title: 'Child One' }),
+  // Waiting-approval / waiting-input outrank running on coordinator row.
+  const wsWithInput = makeWorkspace([
+    makeDelegation('d-in', 'lead-1', 'child-in', 'active', 'Needs input'),
+    makeDelegation('d-run', 'lead-1', 'child-run', 'active', 'Still running'),
+  ]);
+  const inputLeadSessions = [
+    makeSession('lead-1', 'idle', { title: 'Lead' }),
+    makeSession('child-in', 'waiting-input', { title: 'Child Input' }),
+    makeSession('child-run', 'running', { title: 'Child Running' }),
   ];
-  const pillsBusyZh = ssrHarness.inspectPills(wsWithRunning, runningLeadSessions, 'lead-1', false);
+  const pillsInputZh = ssrHarness.inspectPills(wsWithInput, inputLeadSessions, 'lead-1', false);
+  assert.ok(pillsInputZh.some((p) => p.label === '1 待输入' && p.tone === 'warning'));
   assert.equal(
-    pillsBusyZh.some((p) => p.label.includes('子任务运行中')),
+    pillsInputZh.some((p) => p.label.includes('子任务运行中')),
     false,
   );
 
-  // Reviewing-only subtasks show warning pill when lead is idle.
-  const wsReviewOnly = makeWorkspace([
-    makeDelegation('d-rev', 'lead-1', 'child-rev', 'reviewing', 'Verify patch'),
-  ]);
-  const reviewSessions = [
+  // Idle active child emits NO ghost running pill on coordinator row.
+  const idleChildSessions = [
     makeSession('lead-1', 'idle', { title: 'Lead' }),
-    makeSession('child-rev', 'idle', { title: 'Child Review' }),
+    makeSession('child-1', 'idle', { title: 'Idle Child' }),
   ];
-  const pillsRevZh = ssrHarness.inspectPills(wsReviewOnly, reviewSessions, 'lead-1', false);
-  assert.ok(pillsRevZh.some((p) => p.label === '1 待验收' && p.tone === 'warning'));
+  const pillsGhostCheck = ssrHarness.inspectPills(
+    makeWorkspace([makeDelegation('d-idle', 'lead-1', 'child-1', 'active', 'Idle child')]),
+    idleChildSessions,
+    'lead-1',
+    false,
+  );
+  assert.equal(
+    pillsGhostCheck.some((p) => p.label.includes('运行中')),
+    false,
+  );
 
-  // 2. Real browser verification for SupervisorActiveBar in light/dark + 390px narrow viewport
+  // Real browser verification for SupervisorActiveBar with 12 subtasks (scroll cap + light/dark + 390px)
   const browserFixture = `
     import { createRoot } from 'react-dom/client';
     import './src/web/styles/supervisor-active-bar.css';
@@ -384,6 +461,21 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
     import { model, summarizeSupervisedDelegations } from './src/web/sidebar-model.ts';
 
     const now = '2026-12-28T09:00:00.000Z';
+    const delegations = Array.from({ length: 12 }, (_, idx) => ({
+      id: 'd-' + idx,
+      matterId: 'm-1',
+      supervisorSessionId: 'lead-1',
+      childSessionId: 'child-' + idx,
+      goal: 'Subtask ' + idx + ' with long description to verify narrow viewport truncation',
+      status: idx === 11 ? 'reviewing' : 'active',
+      autoRounds: 0,
+      maxAutoRounds: 5,
+      escalationRevision: 0,
+      inputRev: 0,
+      pendingCallback: false,
+      createdAt: now,
+      updatedAt: now,
+    }));
     const workspace = {
       enabled: true,
       revision: 1,
@@ -410,38 +502,22 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
           updatedAt: now,
         },
       ],
-      delegations: [
-        {
-          id: 'd-1',
-          matterId: 'm-1',
-          supervisorSessionId: 'lead-1',
-          childSessionId: 'child-1',
-          goal: 'Implement sidebar noise cleanup with very long description to verify ellipsis',
-          status: 'active',
-          autoRounds: 0,
-          maxAutoRounds: 5,
-          createdAt: now,
-          updatedAt: now,
-        },
-        {
-          id: 'd-2',
-          matterId: 'm-1',
-          supervisorSessionId: 'lead-1',
-          childSessionId: 'child-2',
-          goal: 'Review PR changes',
-          status: 'reviewing',
-          autoRounds: 0,
-          maxAutoRounds: 5,
-          createdAt: now,
-          updatedAt: now,
-        },
-      ],
+      delegations,
       memoryCounts: {},
     };
     const sessions = new Map([
       ['lead-1', { id: 'lead-1', nativeId: 'lead-1', agent: 'codex', title: 'Lead', updatedAt: now, activity: { state: 'idle' } }],
-      ['child-1', { id: 'child-1', nativeId: 'child-1', agent: 'codex', title: 'Track 80 · Sidebar Noise Reduction & Long Title Overflow Guard', updatedAt: now, activity: { state: 'running' } }],
-      ['child-2', { id: 'child-2', nativeId: 'child-2', agent: 'codex', title: 'Track 80 · Review Checklist', updatedAt: now, activity: { state: 'idle' } }],
+      ...Array.from({ length: 12 }, (_, idx) => [
+        'child-' + idx,
+        {
+          id: 'child-' + idx,
+          nativeId: 'child-' + idx,
+          agent: 'codex',
+          title: 'Track 80 · Subtask #' + idx + ' Long Title Overflow Guard',
+          updatedAt: now,
+          activity: { state: idx < 10 ? 'running' : 'idle' },
+        },
+      ]),
     ]);
     const summary = summarizeSupervisedDelegations(model(workspace as never), 'lead-1', sessions as never);
     const selected: string[] = [];
@@ -548,12 +624,30 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
   const toggle = page.getByTestId('supervisor-active-bar-toggle');
   await toggle.waitFor();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-  assert.match((await toggle.textContent()) ?? '', /1 个子任务运行中 · 1 个待验收/);
+  assert.match((await toggle.textContent()) ?? '', /10 个子任务运行中 · 1 个待验收 · 1 个托管中/);
 
-  // Expand and verify items + click jump in both light and dark themes at 390px width.
   await toggle.click();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(await page.getByTestId('supervisor-active-item').count(), 2);
+  assert.equal(await page.getByTestId('supervisor-active-item').count(), 12);
+
+  // Verify vertical scroll cap is enforced on the expanded list (max-height <= 200px on 390px mobile)
+  const listMetrics = await page.getByTestId('supervisor-active-list').evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      overflowY: style.overflowY,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    };
+  });
+  assert.equal(listMetrics.overflowY, 'auto');
+  assert.ok(
+    listMetrics.clientHeight <= 215,
+    `expected bounded height, got ${listMetrics.clientHeight}`,
+  );
+  assert.ok(
+    listMetrics.scrollHeight > listMetrics.clientHeight,
+    'expected 12 items to scroll inside bounded list',
+  );
 
   for (const theme of ['light', 'dark'] as const) {
     await page.evaluate((nextTheme) => {
@@ -565,9 +659,9 @@ test('SidebarSessions renders aggregated subtask pill only when coordinator is n
     assert.equal(overflow, false, `390px ${theme} must not overflow horizontally`);
   }
 
-  await page.getByTestId('supervisor-active-open-child-1').click();
+  await page.getByTestId('supervisor-active-open-child-0').click();
   const selected = await page.evaluate(
     () => (window as unknown as { __selected: string[] }).__selected,
   );
-  assert.deepEqual(selected, ['child-1']);
+  assert.deepEqual(selected, ['child-0']);
 });

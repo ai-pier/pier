@@ -394,7 +394,7 @@ function SessionRowImpl({
             </span>
           ))}
           {(hasActiveStatus || hasWaiting) && (
-            <ActivityBadge locale={locale} activity={s.activity} compact />
+            <ActivityBadge locale={locale} activity={s.activity} compact simplifyWaiting />
           )}
           {s.provider && s.provider !== 'native' && (
             <span className="provider-pill">{providerLabels?.get(s.provider) ?? s.provider}</span>
