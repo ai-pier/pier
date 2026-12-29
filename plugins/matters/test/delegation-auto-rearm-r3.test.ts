@@ -1261,4 +1261,90 @@ for (const backend of ['sqlite', 'pglite'] as const) {
     assert.match(h.wakes[1]!.text, /SECOND_ANSWER/);
     assert.doesNotMatch(h.wakes[1]!.text, /FIRST_ANSWER/);
   });
+
+  test(`[${backend}] R7 P1: requestId-only failure followed AFTER callback delivery by delayed u-2/t-2 history and same requestId+turnId failure merges idempotently`, async (t) => {
+    for (const maxAutoRounds of [2, 3] as const) {
+      const h = await createR3Harness(t, backend, { maxAutoRounds });
+      h.childState.activity = 'idle';
+      h.childState.messages = [
+        { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+        { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+      ];
+      h.childState.turns = [{ id: 't-1', status: 'completed' }];
+      await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+      await h.engine.flushSupervisor('sup');
+      await h.emit(h.engine, {
+        type: 'turn.completed',
+        sessionId: 'sup',
+        turnId: 'sup-turn-1',
+        requestId: h.wakes[0]!.requestId,
+      });
+      assert.equal((await h.store.requireDelegation(h.delegationId)).status, 'completed');
+
+      // Re-arm round 2
+      const req2 = randomUUID();
+      const hook = await prepareDelegationAutoRearm({
+        sessionId: 'child-a',
+        matterId: h.matterId,
+        text: 'Rework round 2',
+        requestId: req2,
+        isHumanSend: false,
+        store: h.store,
+        engine: h.engine,
+      });
+      assert.ok(hook);
+      await hook();
+
+      // Round 2 first failure carries ONLY requestId (no turnId), history still lags at t-1
+      h.childState.activity = 'failed';
+      const failure = {
+        kind: 'unknown' as const,
+        code: 'tool_crash',
+        detail: 'Command exited with status 137',
+        retryable: false,
+      };
+      await h.emit(h.engine, {
+        type: 'turn.failed',
+        sessionId: 'child-a',
+        requestId: req2,
+        lastFailure: failure,
+      });
+      // Deliver round-2 failure callback BEFORE history catches up
+      await h.engine.flushSupervisor('sup');
+      assert.equal(h.wakes.length, 2);
+      assert.doesNotMatch(h.wakes[1]!.text, /FIRST_ANSWER/);
+
+      // History catches up with u-2/t-2, then same requestId reports failure carrying turnId='t-2'
+      h.childState.messages = [
+        { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+        { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+        { id: 'u-2', turnId: 't-2', role: 'user', text: 'Rework round 2' },
+      ];
+      h.childState.turns = [
+        { id: 't-1', status: 'completed' },
+        { id: 't-2', status: 'failed' },
+      ];
+      await h.emit(h.engine, {
+        type: 'session.failed',
+        sessionId: 'child-a',
+        requestId: req2,
+        turnId: 't-2',
+        lastFailure: failure,
+      });
+
+      const current = await h.store.requireDelegation(h.delegationId);
+      assert.equal(
+        current.status,
+        'reviewing',
+        `maxAutoRounds=${maxAutoRounds} must stay reviewing (no false needs-human)`,
+      );
+      assert.equal(
+        current.autoRounds,
+        2,
+        `maxAutoRounds=${maxAutoRounds} must keep autoRounds=2 (no bump to 3)`,
+      );
+      await h.engine.flushSupervisor('sup');
+      assert.equal(h.wakes.length, 2);
+    }
+  });
 }

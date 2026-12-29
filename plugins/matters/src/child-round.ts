@@ -164,6 +164,12 @@ export function reviewOutput(
   const reply =
     state !== 'idle' && priorReplyId && rawReply?.id === priorReplyId ? undefined : rawReply;
   const sameInput = last && last.input === input?.id && last.historyTurn === historyTurn;
+  const distinctRequestFailure = Boolean(
+    state !== 'idle' &&
+    last &&
+    ((event?.requestId && event.requestId !== last.requestId) ||
+      (child?.start?.requestId && child.start.requestId !== last.requestId)),
+  );
   const failure: SessionTurnFailure | undefined =
     state === 'failed'
       ? (detail?.lastFailure ?? detail?.session.lastFailure ?? event?.lastFailure)
@@ -177,8 +183,9 @@ export function reviewOutput(
     turnId:
       event?.turnId ??
       child?.start?.turnId ??
-      historyTurn ??
-      (sameInput ? last?.turnId : undefined),
+      (distinctRequestFailure && historyTurn === last?.historyTurn
+        ? undefined
+        : (historyTurn ?? (sameInput ? last?.turnId : undefined))),
     requestId:
       event?.requestId ??
       child?.start?.requestId ??
@@ -217,14 +224,14 @@ export function reviewOutput(
   // snapshot and its native terminal may arrive in either order.
   if (state !== 'idle' && last.state !== state) return next;
   // Same failed/interrupted round identity: delayed history catch-up (e.g. user message
-  // and failed turn summary landing on a subsequent `session.failed` for the same turnId)
+  // and failed turn summary landing after initial failure, even when `turnId` arrives later)
   // MUST merge idempotently into the same round without bumping `autoRounds`.
   if (state !== 'idle' && last.state === state) {
-    const sameTurn = Boolean(next.turnId && last.turnId && next.turnId === last.turnId);
     const sameRequest = Boolean(
-      !next.turnId && next.requestId && last.requestId && next.requestId === last.requestId,
+      next.requestId && last.requestId && next.requestId === last.requestId,
     );
-    if (sameTurn || sameRequest) return undefined;
+    const sameTurn = Boolean(next.turnId && last.turnId && next.turnId === last.turnId);
+    if (sameRequest || sameTurn) return undefined;
   }
   if (next.reply && next.reply !== last.reply) return next;
   if (next.input && next.input !== last.input) return next;
