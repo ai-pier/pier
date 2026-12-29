@@ -327,7 +327,9 @@ export class ChildReviews {
           child?.last?.failure?.resetsAt !== failure?.resetsAt ||
           d.lastSummary !== failureSummary);
       const mergedFailureLast = !baseline
-        ? mergeSameRoundFailureIdentity(state, detail, child, event)
+        ? mergeSameRoundFailureIdentity(state, detail, child, event, {
+            activeRequestId: rearmMeta?.lastRearmRequestId,
+          })
         : undefined;
       const nextLast = mergedFailureLast ?? child?.last;
       const nextRearmMeta =

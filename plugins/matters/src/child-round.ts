@@ -164,11 +164,16 @@ export function reviewOutput(
   const reply =
     state !== 'idle' && priorReplyId && rawReply?.id === priorReplyId ? undefined : rawReply;
   const sameInput = last && last.input === input?.id && last.historyTurn === historyTurn;
+  const explicitTurn = event?.turnId ?? child?.start?.turnId;
+  const explicitRequest = event?.requestId ?? child?.start?.requestId;
+  const staleHistoryForExplicitTurn = Boolean(
+    explicitTurn && historyTurn && explicitTurn !== historyTurn,
+  );
+  const explicitTurnConflictsLast = Boolean(
+    explicitTurn && last?.turnId && explicitTurn !== last.turnId,
+  );
   const distinctRequestFailure = Boolean(
-    state !== 'idle' &&
-    last &&
-    ((event?.requestId && event.requestId !== last.requestId) ||
-      (child?.start?.requestId && child.start.requestId !== last.requestId)),
+    state !== 'idle' && last && explicitRequest && explicitRequest !== last.requestId,
   );
   const failure: SessionTurnFailure | undefined =
     state === 'failed'
@@ -181,15 +186,15 @@ export function reviewOutput(
     historyTurn,
     updatedAt: detail?.session.updatedAt ?? '',
     turnId:
-      event?.turnId ??
-      child?.start?.turnId ??
+      explicitTurn ??
       (distinctRequestFailure && historyTurn === last?.historyTurn
         ? undefined
         : (historyTurn ?? (sameInput ? last?.turnId : undefined))),
     requestId:
-      event?.requestId ??
-      child?.start?.requestId ??
-      (sameInput && !child?.start ? last?.requestId : undefined),
+      explicitRequest ??
+      (!staleHistoryForExplicitTurn && !explicitTurnConflictsLast && sameInput && !child?.start
+        ? last?.requestId
+        : undefined),
     ...(failure && { failure }),
   };
   if (!last) return next;
@@ -219,19 +224,40 @@ export function reviewOutput(
       if (hasReplyGuardContext) return undefined;
     }
   }
+  // A late failure/interrupted signal carrying the exact same `event.requestId` as the
+  // already-recorded failed round (without a conflicting explicit `event.turnId`) is
+  // always duplicate noise for that prior round — even if history or `child.start` has
+  // already moved on to a newer round.
+  if (
+    state !== 'idle' &&
+    last.state === state &&
+    event?.requestId &&
+    last.requestId &&
+    event.requestId === last.requestId &&
+    (!event.turnId || !last.turnId || event.turnId === last.turnId)
+  ) {
+    return undefined;
+  }
   if (child.start) return next;
   // Only compare native identifiers when both observations carry them. A
   // snapshot and its native terminal may arrive in either order.
   if (state !== 'idle' && last.state !== state) return next;
   // Same failed/interrupted round identity: delayed history catch-up (e.g. user message
   // and failed turn summary landing after initial failure, even when `turnId` arrives later)
-  // MUST merge idempotently into the same round without bumping `autoRounds`.
+  // MUST merge idempotently into the same round without bumping `autoRounds`. Never merge
+  // across explicitly conflicting `turnId` or `requestId`.
   if (state !== 'idle' && last.state === state) {
-    const sameRequest = Boolean(
-      next.requestId && last.requestId && next.requestId === last.requestId,
+    const conflictingTurn = Boolean(next.turnId && last.turnId && next.turnId !== last.turnId);
+    const conflictingRequest = Boolean(
+      explicitRequest && last.requestId && explicitRequest !== last.requestId,
     );
-    const sameTurn = Boolean(next.turnId && last.turnId && next.turnId === last.turnId);
-    if (sameRequest || sameTurn) return undefined;
+    if (!conflictingTurn && !conflictingRequest) {
+      const sameRequest = Boolean(
+        explicitRequest && last.requestId && explicitRequest === last.requestId,
+      );
+      const sameTurn = Boolean(next.turnId && last.turnId && next.turnId === last.turnId);
+      if (sameRequest || sameTurn) return undefined;
+    }
   }
   if (next.reply && next.reply !== last.reply) return next;
   if (next.input && next.input !== last.input) return next;
@@ -259,29 +285,112 @@ export function reviewOutput(
  * When a duplicate failure/interrupted signal matches the current failed round
  * (`sameRequest || sameTurn`) after delayed history catch-up, merge newly learned
  * identity fields (`turnId`, `requestId`, `input`, `historyTurn`) in place without
- * advancing `autoRounds` or touching `reply` (never replaying an earlier answer).
+ * advancing `autoRounds`, touching `reply`, or absorbing history that belongs to a
+ * newer round (`r3 / t-3`).
  */
 export function mergeSameRoundFailureIdentity(
   state: TerminalState,
   detail: Detail | undefined,
   child?: ChildRound,
   event?: ReviewEvent,
+  options?: { activeRequestId?: string },
 ): ChildRound['last'] | undefined {
   const last = child?.last;
   if (state === 'idle' || !last || last.state !== state) return undefined;
-  const input = detail?.messages.findLast((m) => m.role === 'user');
+  const eventTurnId = event?.turnId;
+  const eventRequestId = event?.requestId;
+  if (eventTurnId && last.turnId && eventTurnId !== last.turnId) return undefined;
+  if (eventRequestId && last.requestId && eventRequestId !== last.requestId) return undefined;
+
+  const targetRequestId = eventRequestId ?? last.requestId;
+  const userMessages = detail?.messages.filter((m) => m.role === 'user' && !m.provisional) ?? [];
+  const latestUser = userMessages.at(-1);
   const rawReply = detail?.messages.findLast(isFinalAssistantMessage);
-  const historyTurn = detail?.turns?.at(-1)?.id ?? rawReply?.turnId ?? input?.turnId;
-  const turnId = event?.turnId ?? historyTurn;
-  const requestId = event?.requestId;
-  const sameRequest = Boolean(requestId && last.requestId && requestId === last.requestId);
-  const sameTurn = Boolean(turnId && last.turnId && turnId === last.turnId);
+  const latestHistoryTurn = detail?.turns?.at(-1)?.id ?? rawReply?.turnId ?? latestUser?.turnId;
+
+  // Locate a history user message provably owned by `targetRequestId` or `eventTurnId / last.turnId`.
+  const matchedByRequest = targetRequestId
+    ? userMessages.findLast((m) => m.sourceMessageId === targetRequestId)
+    : undefined;
+  const targetTurnId = eventTurnId ?? last.turnId ?? matchedByRequest?.turnId;
+  const matchedByTurn = targetTurnId
+    ? userMessages.findLast((m) => m.turnId === targetTurnId)
+    : undefined;
+
+  const sameRequest = Boolean(
+    eventRequestId && last.requestId && eventRequestId === last.requestId,
+  );
+  const sameTurn = Boolean(
+    (eventTurnId ?? (matchedByRequest ? matchedByRequest.turnId : latestHistoryTurn)) &&
+    last.turnId &&
+    (eventTurnId ?? (matchedByRequest ? matchedByRequest.turnId : latestHistoryTurn)) ===
+      last.turnId,
+  );
   if (!sameRequest && !sameTurn) return undefined;
-  const nextTurnId =
-    sameRequest && turnId && turnId !== last.turnId ? turnId : (last.turnId ?? turnId);
-  const nextRequestId = last.requestId ?? requestId;
-  const nextInput = input?.id ?? last.input;
-  const nextHistoryTurn = historyTurn ?? last.historyTurn;
+
+  // Guard against polluting an older failed round (`r2`) with history that has already
+  // moved on to a newer round (`r3 / t-3`).
+  const startMovedOn = Boolean(
+    (child?.start?.requestId && targetRequestId && child.start.requestId !== targetRequestId) ||
+    (child?.start?.turnId && targetTurnId && child.start.turnId !== targetTurnId),
+  );
+  const rearmMovedOn = Boolean(
+    options?.activeRequestId && targetRequestId && options.activeRequestId !== targetRequestId,
+  );
+  const latestBelongsToOtherRequest = Boolean(
+    latestUser?.sourceMessageId &&
+    targetRequestId &&
+    latestUser.sourceMessageId !== targetRequestId,
+  );
+  const lastInputIdx = last.input ? userMessages.findIndex((m) => m.id === last.input) : -1;
+  const newUsersAfterLast = lastInputIdx >= 0 ? userMessages.slice(lastInputIdx + 1) : userMessages;
+  const lastTurnIdx =
+    last.historyTurn && detail?.turns
+      ? detail.turns.findIndex((t) => t.id === last.historyTurn)
+      : -1;
+  const newTurnsAfterLast =
+    lastTurnIdx >= 0 && detail?.turns ? detail.turns.slice(lastTurnIdx + 1) : (detail?.turns ?? []);
+  const ambiguousUnprovenLatest =
+    !matchedByRequest &&
+    !matchedByTurn &&
+    (startMovedOn ||
+      rearmMovedOn ||
+      latestBelongsToOtherRequest ||
+      newUsersAfterLast.length > 1 ||
+      newTurnsAfterLast.length > 1);
+
+  let nextTurnId = last.turnId;
+  let nextInput = last.input;
+  let nextHistoryTurn = last.historyTurn;
+
+  if (matchedByRequest) {
+    nextTurnId = eventTurnId ?? last.turnId ?? matchedByRequest.turnId;
+    nextInput = matchedByRequest.id;
+    nextHistoryTurn = matchedByRequest.turnId ?? last.historyTurn;
+  } else if (matchedByTurn) {
+    nextTurnId = targetTurnId;
+    nextInput = matchedByTurn.id;
+    nextHistoryTurn = targetTurnId;
+  } else if (eventTurnId) {
+    nextTurnId = last.turnId ?? eventTurnId;
+    if (!ambiguousUnprovenLatest && latestHistoryTurn === eventTurnId) {
+      nextInput = latestUser?.id ?? last.input;
+      nextHistoryTurn = eventTurnId;
+    }
+  } else if (!ambiguousUnprovenLatest) {
+    // Only adopt unproven latest history when no turnId conflict exists and history has
+    // not moved on to another round.
+    if (!last.turnId && latestHistoryTurn && latestHistoryTurn !== last.historyTurn) {
+      nextTurnId = latestHistoryTurn;
+      nextInput = latestUser?.id ?? last.input;
+      nextHistoryTurn = latestHistoryTurn;
+    } else if (last.turnId && latestHistoryTurn === last.turnId) {
+      nextInput = latestUser?.id ?? last.input;
+      nextHistoryTurn = latestHistoryTurn;
+    }
+  }
+
+  const nextRequestId = last.requestId ?? eventRequestId;
   if (
     nextTurnId === last.turnId &&
     nextRequestId === last.requestId &&

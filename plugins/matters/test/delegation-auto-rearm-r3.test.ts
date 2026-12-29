@@ -1390,4 +1390,224 @@ for (const backend of ['sqlite', 'pglite'] as const) {
       assert.equal(h.wakes.length, 2);
     }
   });
+
+  test(`[${backend}] R9 P1-A: explicit new turnId t-3 failing while history lags at u-2/t-2 never inherits r2 or gets swallowed`, async (t) => {
+    const h = await createR3Harness(t, backend, { maxAutoRounds: 3 });
+    h.childState.activity = 'idle';
+    h.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+    ];
+    h.childState.turns = [{ id: 't-1', status: 'completed' }];
+    await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    await h.engine.flushSupervisor('sup');
+    await h.emit(h.engine, {
+      type: 'turn.completed',
+      sessionId: 'sup',
+      turnId: 'sup-turn-1',
+      requestId: h.wakes[0]!.requestId,
+    });
+
+    // Round 2 (r2 / t-2) fails and delivers review callback
+    const req2 = randomUUID();
+    const hook2 = await prepareDelegationAutoRearm({
+      sessionId: 'child-a',
+      matterId: h.matterId,
+      text: 'Rework round 2',
+      requestId: req2,
+      isHumanSend: false,
+      store: h.store,
+      engine: h.engine,
+    });
+    assert.ok(hook2);
+    await hook2();
+
+    h.childState.activity = 'failed';
+    h.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+      { id: 'u-2', turnId: 't-2', role: 'user', sourceMessageId: req2, text: 'Rework round 2' },
+    ];
+    h.childState.turns = [
+      { id: 't-1', status: 'completed' },
+      { id: 't-2', status: 'failed' },
+    ];
+    const failure = {
+      kind: 'unknown' as const,
+      code: 'tool_crash',
+      detail: 'Command exited with status 137',
+      retryable: false,
+    };
+    await h.emit(h.engine, {
+      type: 'turn.failed',
+      sessionId: 'child-a',
+      requestId: req2,
+      turnId: 't-2',
+      lastFailure: failure,
+    });
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 2);
+
+    // Re-arm for Round 3, then Round 3 fails carrying ONLY explicit turnId='t-3' while history still lags at u-2/t-2
+    const req3 = randomUUID();
+    const hook3 = await prepareDelegationAutoRearm({
+      sessionId: 'child-a',
+      matterId: h.matterId,
+      text: 'Rework round 3',
+      requestId: req3,
+      isHumanSend: false,
+      store: h.store,
+      engine: h.engine,
+    });
+    assert.ok(hook3);
+    await hook3();
+    assert.equal((await h.store.requireDelegation(h.delegationId)).status, 'active');
+
+    await h.emit(h.engine, {
+      type: 'turn.failed',
+      sessionId: 'child-a',
+      turnId: 't-3',
+      lastFailure: failure,
+    });
+    const round3 = await h.store.requireDelegation(h.delegationId);
+    assert.equal(round3.status, 'reviewing', 'Round 3 must not stay stuck in active');
+    assert.equal(round3.autoRounds, 3, 'Round 3 must advance to autoRounds=3');
+    const last3 = callback(round3).child?.last;
+    assert.equal(last3?.turnId, 't-3');
+    assert.notEqual(last3?.requestId, req2, 'Round 3 must never inherit stale r2');
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 3);
+
+    // Delayed history catches up with u-3/t-3 + duplicate session.failed(t-3) + restart
+    h.childState.messages = [
+      ...h.childState.messages,
+      { id: 'u-3', turnId: 't-3', role: 'user', sourceMessageId: req3, text: 'Rework round 3' },
+    ];
+    h.childState.turns = [...h.childState.turns, { id: 't-3', status: 'failed' }];
+    await h.emit(h.engine, {
+      type: 'session.failed',
+      sessionId: 'child-a',
+      turnId: 't-3',
+      lastFailure: failure,
+    });
+    const fresh = h.spawnEngine();
+    await fresh.recoverCallbacks();
+    await fresh.flushSupervisor('sup');
+    const afterCatchup = await h.store.requireDelegation(h.delegationId);
+    assert.equal(afterCatchup.status, 'reviewing');
+    assert.equal(afterCatchup.autoRounds, 3);
+    assert.equal(callback(afterCatchup).child?.last?.input, 'u-3');
+    assert.equal(h.wakes.length, 3);
+  });
+
+  test(`[${backend}] R9 P1-B: late r2-only failure arriving after history moved to u-3/t-3 (r3) never pollutes last or swallows real r3/t-3`, async (t) => {
+    for (const windowMode of ['full_history', 'sliding_window'] as const) {
+      const h = await createR3Harness(t, backend, { maxAutoRounds: 3 });
+      h.childState.activity = 'idle';
+      h.childState.messages = [
+        { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+        { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+      ];
+      h.childState.turns = [{ id: 't-1', status: 'completed' }];
+      await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+      await h.engine.flushSupervisor('sup');
+      await h.emit(h.engine, {
+        type: 'turn.completed',
+        sessionId: 'sup',
+        turnId: 'sup-turn-1',
+        requestId: h.wakes[0]!.requestId,
+      });
+
+      // Round 2 fails carrying only r2 (turnId=undefined, history still at u-1/t-1)
+      const req2 = randomUUID();
+      const hook2 = await prepareDelegationAutoRearm({
+        sessionId: 'child-a',
+        matterId: h.matterId,
+        text: 'Rework round 2',
+        requestId: req2,
+        isHumanSend: false,
+        store: h.store,
+        engine: h.engine,
+      });
+      assert.ok(hook2);
+      await hook2();
+
+      h.childState.activity = 'failed';
+      const failure = {
+        kind: 'unknown' as const,
+        code: 'tool_crash',
+        detail: 'Command exited with status 137',
+        retryable: false,
+      };
+      await h.emit(h.engine, {
+        type: 'turn.failed',
+        sessionId: 'child-a',
+        requestId: req2,
+        lastFailure: failure,
+      });
+      await h.engine.flushSupervisor('sup');
+      assert.equal(h.wakes.length, 2);
+
+      // History advances to Round 3 (u-3/t-3 owned by r3), then a LATE r2-only failure arrives
+      const req3 = randomUUID();
+      if (windowMode === 'full_history') {
+        h.childState.messages = [
+          { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+          { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+          { id: 'u-2', turnId: 't-2', role: 'user', sourceMessageId: req2, text: 'Rework round 2' },
+          { id: 'u-3', turnId: 't-3', role: 'user', sourceMessageId: req3, text: 'Rework round 3' },
+        ];
+        h.childState.turns = [
+          { id: 't-1', status: 'completed' },
+          { id: 't-2', status: 'failed' },
+          { id: 't-3', status: 'failed' },
+        ];
+      } else {
+        // 1-turn sliding window: only Round 3's u-3/t-3 (with sourceMessageId=r3) is visible
+        h.childState.messages = [
+          { id: 'u-3', turnId: 't-3', role: 'user', sourceMessageId: req3, text: 'Rework round 3' },
+        ];
+        h.childState.turns = [{ id: 't-3', status: 'failed' }];
+      }
+      await h.emit(h.engine, {
+        type: 'session.failed',
+        sessionId: 'child-a',
+        requestId: req2,
+        lastFailure: failure,
+      });
+
+      const afterLateR2 = await h.store.requireDelegation(h.delegationId);
+      assert.equal(
+        afterLateR2.autoRounds,
+        2,
+        `windowMode=${windowMode}: late r2 must not advance autoRounds`,
+      );
+      assert.notEqual(
+        callback(afterLateR2).child?.last?.turnId,
+        't-3',
+        `windowMode=${windowMode}: late r2 must never absorb t-3 from Round 3 history`,
+      );
+      assert.notEqual(
+        callback(afterLateR2).child?.last?.input,
+        'u-3',
+        `windowMode=${windowMode}: late r2 must never absorb u-3 from Round 3 history`,
+      );
+
+      // Now the REAL Round 3 failure (r3 / t-3) arrives -> must advance to round 3 and wake supervisor!
+      await h.emit(h.engine, {
+        type: 'turn.failed',
+        sessionId: 'child-a',
+        requestId: req3,
+        turnId: 't-3',
+        lastFailure: failure,
+      });
+      const round3 = await h.store.requireDelegation(h.delegationId);
+      assert.equal(round3.status, 'reviewing');
+      assert.equal(round3.autoRounds, 3);
+      assert.equal(callback(round3).child?.last?.turnId, 't-3');
+      assert.equal(callback(round3).child?.last?.requestId, req3);
+      await h.engine.flushSupervisor('sup');
+      assert.equal(h.wakes.length, 3);
+    }
+  });
 }
