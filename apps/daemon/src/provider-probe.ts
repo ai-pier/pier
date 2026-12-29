@@ -2,9 +2,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import {
   normalizeEffortKinds,
+  normalizeModelServiceTiers,
   normalizeProviderCapabilities,
   normalizeReplyEffortId,
   normalizeReplyEfforts,
+  normalizeServiceTierId,
   PierError,
   providerWireApis,
   type ProbeProviderDraftInput,
@@ -252,12 +254,20 @@ export function normalizeExtensionCatalogModels(
           ? rawDefaultEffort
           : undefined;
       const effortKinds = normalizeEffortKinds(item.effortKinds, efforts);
+      const serviceTiers = normalizeModelServiceTiers(item.serviceTiers);
+      const rawDefaultTier = normalizeServiceTierId(item.defaultServiceTier);
+      const defaultServiceTier =
+        rawDefaultTier && serviceTiers?.some((entry) => entry.id === rawDefaultTier)
+          ? rawDefaultTier
+          : undefined;
       return {
         id: modelId,
         name: item.name?.trim() || modelId,
         ...(efforts.length > 0 && { efforts }),
         ...(defaultEffort && { defaultEffort }),
         ...(effortKinds && { effortKinds }),
+        ...(serviceTiers && { serviceTiers }),
+        ...(defaultServiceTier && { defaultServiceTier }),
         ...(item.acceptsImages !== undefined && { acceptsImages: item.acceptsImages }),
       };
     });

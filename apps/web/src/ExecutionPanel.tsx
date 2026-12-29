@@ -175,17 +175,18 @@ export const ExecutionPanel = memo(function ExecutionPanel({
     modelConfigurable && !modelDisabled && catalogData?.controls?.model !== false;
   const models = catalogData?.models ?? [];
   const selection = modelCurrent ?? catalogData?.current;
+  const effectiveModelValue = modelConfigurable && !modelDisabled ? modelValue : undefined;
   const nativeModel = selection?.model ?? providerDefaultModel;
   const nativeEffort = selection?.effort;
   const nativeServiceTier = selection?.serviceTier;
-  const modelId = modelValue?.model ?? nativeModel;
+  const modelId = effectiveModelValue?.model ?? nativeModel;
   const defaultCatalogModel = models.find((m) => m.isDefault);
   const selectedModel =
     findReplyModel(models, modelId) ?? (isProxy || proxyActive ? defaultCatalogModel : undefined);
   const implicitDefaultModelId =
     !modelId && (isProxy || proxyActive) ? selectedModel?.id : undefined;
   const showLastUsed =
-    !modelValue && !modelCurrent?.model && !providerDefaultModel && !!lastReplyModel;
+    !effectiveModelValue && !modelCurrent?.model && !providerDefaultModel && !!lastReplyModel;
   const visibleModelId = showLastUsed ? lastReplyModel : modelId;
   const modelLabel =
     findReplyModel(models, visibleModelId)?.name ??
@@ -197,8 +198,8 @@ export const ExecutionPanel = memo(function ExecutionPanel({
     isProxy: isProxy || proxyActive,
     catalog: catalogData,
     selectedModel,
-    explicitModel: modelValue?.model,
-    explicitEffort: modelValue?.effort,
+    explicitModel: effectiveModelValue?.model,
+    explicitEffort: effectiveModelValue?.effort,
     nativeEffort,
     showLastUsed,
   });
@@ -209,8 +210,8 @@ export const ExecutionPanel = memo(function ExecutionPanel({
       isProxy: isProxy || proxyActive,
       catalog: catalogData,
       selectedModel,
-      explicitModel: modelValue?.model,
-      explicitServiceTier: modelValue?.serviceTier,
+      explicitModel: effectiveModelValue?.model,
+      explicitServiceTier: effectiveModelValue?.serviceTier,
       nativeServiceTier,
       showLastUsed,
     });
@@ -286,7 +287,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
     modelConfigurable ||
     !!modelCurrent ||
     !!lastReplyModel ||
-    !!modelValue ||
+    !!effectiveModelValue ||
     !!providerDefaultModel;
   const showMiddleCol = showProviderSection || showModelSection;
   const showRightCol = showPermissions || canSelectEffort || canSelectServiceTier;
@@ -330,7 +331,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   const providerShort =
     activeProvider.mode === 'native' ? (isEn ? 'Native' : '原生') : activeProvider.label;
   const folderName = cwd ? cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd : undefined;
-  const hasAnyOverride = Boolean(modelValue || permissionMode);
+  const hasAnyOverride = Boolean(effectiveModelValue || permissionMode);
 
   const summaryTooltipParts = [
     runtimeLabel,
@@ -399,7 +400,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                 hasAnyOverride={hasAnyOverride}
                 catalog={modelCatalog}
                 reset={() => {
-                  if (modelValue) onChangeModel?.(undefined);
+                  if (effectiveModelValue) onChangeModel?.(undefined);
                   if (permissionMode) onChangePermission?.(undefined);
                 }}
                 close={() => setOpen(false)}
@@ -510,7 +511,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                         lastReplyModel={lastReplyModel}
                         modelCatalog={modelCatalog}
                         models={models}
-                        modelValue={modelValue}
+                        modelValue={effectiveModelValue}
                         selectedModel={selectedModel}
                         search={search}
                         setSearch={setSearch}
@@ -530,7 +531,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                       <ExecutionPanelEffort
                         canSelectModel={canSelectModel}
                         selectedModel={selectedModel}
-                        modelValue={modelValue}
+                        modelValue={effectiveModelValue}
                         inheritedEffort={inheritedEffort}
                         implicitDefaultModelId={implicitDefaultModelId}
                         onChangeModel={onChangeModel}
@@ -540,7 +541,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                     {canSelectServiceTier && (
                       <ExecutionPanelServiceTier
                         selectedModel={selectedModel}
-                        modelValue={modelValue}
+                        modelValue={effectiveModelValue}
                         inheritedServiceTier={inheritedServiceTier}
                         implicitDefaultModelId={implicitDefaultModelId}
                         hasDivider={canSelectEffort}

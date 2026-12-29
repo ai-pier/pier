@@ -65,6 +65,7 @@ import {
   type ResolveNativeSessionParams,
 } from './service-resolve.ts';
 import { assertAdapterSupportsDisallowedTools, normalizeReplySettings } from './tool-policy.ts';
+import { assertNativeServiceTierAllowed } from './service-settings-validation.ts';
 
 export interface PierServiceOptions {
   ownership?: SessionOwnershipStore;
@@ -1020,6 +1021,13 @@ export class PierService {
       !adapter.supportedWireApis?.length
     )
       throw new PierError('provider_unavailable', '当前运行时暂不支持切换代理模型通道。', 409);
+    await assertNativeServiceTierAllowed({
+      adapter,
+      kind: 'create',
+      settings: normalizedSettings,
+      provider: normalizedSettings?.provider,
+      cwd: directory,
+    });
     return {
       cwd: directory,
       session: source + '.' + requestId,
@@ -1114,6 +1122,19 @@ export class PierService {
     assertAdapterSupportsDisallowedTools(adapter, normalizedSettings);
     if (adapter.forkRequiresPrompt && !text?.trim() && !images?.length)
       throw new PierError('fork_prompt_required', '当前运行时 Fork 会话时需要提供首条消息。', 400);
+    await assertNativeServiceTierAllowed({
+      adapter,
+      kind: 'fork',
+      settings: normalizedSettings,
+      provider:
+        normalizedSettings?.provider ??
+        adapter.sessionProvider?.(nativeId) ??
+        ('provider' in session && typeof session.provider === 'string'
+          ? session.provider
+          : undefined),
+      cwd: session.cwd,
+      nativeId,
+    });
     return {
       cwd: session.cwd,
       agent: adapter.agent,
@@ -1169,13 +1190,24 @@ export class PierService {
     assertAdapterSupportsDisallowedTools(adapter, normalizedSettings);
     const currentProvider =
       adapter.sessionProvider?.(nativeId) ??
-      ('provider' in session && session.provider ? session.provider : nativeProviderId);
+      ('provider' in session && typeof session.provider === 'string' && session.provider
+        ? session.provider
+        : nativeProviderId);
     if (normalizedSettings?.provider && normalizedSettings.provider !== currentProvider) {
       throw new PierError(
         'fork_required',
         '切换已有会话的模型通道需要 Fork 为新会话，请确认后执行 Fork。',
         409,
       );
+    }
+    if (!delivery) {
+      await assertNativeServiceTierAllowed({
+        adapter,
+        kind: 'send',
+        settings: normalizedSettings,
+        provider: currentProvider,
+        nativeId,
+      });
     }
     return {
       cwd: session.cwd,

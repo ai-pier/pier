@@ -220,7 +220,7 @@ export function registerCreateRoutes(
               }),
             }
           : undefined;
-      if (effectiveSettings?.effort) {
+      if (effectiveSettings?.effort || effectiveSettings?.serviceTier) {
         const createRuntime = service
           .runtimeSources()
           .find((rt) => rt.id === rest.agent && rt.canCreate);

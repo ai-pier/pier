@@ -22,6 +22,7 @@ import {
 } from '../apps/web/src/draft-cache.ts';
 import { buildRestoredComposerDraft } from '../apps/web/src/submission-reconcile.ts';
 import {
+  resolveCatalogEffortState,
   resolveCatalogServiceTierState,
   resolveServiceTierForModelChange,
   sanitizeModelSettingsForCatalog,
@@ -416,7 +417,7 @@ test('serviceTier: compactReplySettings, buildModelSettings dedupe, running stee
   );
   assert.equal(compactReplySettings({ serviceTier: '   ' }), undefined);
 
-  // Deduplicate serviceTier matching effective selection; retain genuinely changed tier
+  // Deduplicate serviceTier matching effective selection on the SAME model; retain genuinely changed tier
   assert.equal(
     buildModelSettings({
       next: { model: 'gpt-5.4', serviceTier: 'fast' },
@@ -431,6 +432,35 @@ test('serviceTier: compactReplySettings, buildModelSettings dedupe, running stee
       retainedPermissionMode: 'default',
     }),
     { serviceTier: 'fast', permissionMode: 'default' },
+  );
+
+  // P1-3: Switching to a DIFFERENT model must NEVER strip explicit effort or serviceTier even when values match the old model!
+  assert.deepEqual(
+    buildModelSettings({
+      next: { model: 'gpt-5.4-pro', effort: 'high', serviceTier: 'fast' },
+      effective: { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
+    }),
+    { model: 'gpt-5.4-pro', effort: 'high', serviceTier: 'fast' },
+  );
+
+  // P2-1: When configurable=false (externally managed), stale explicit effort & serviceTier are ignored
+  assert.deepEqual(
+    resolveCatalogEffortState({
+      configurable: false,
+      isProxy: false,
+      explicitEffort: 'high',
+      nativeEffort: undefined,
+    }),
+    { canSelectEffort: false, inheritedEffort: undefined, effort: undefined },
+  );
+  assert.deepEqual(
+    resolveCatalogServiceTierState({
+      configurable: false,
+      isProxy: false,
+      explicitServiceTier: 'fast',
+      nativeServiceTier: undefined,
+    }),
+    { canSelectServiceTier: false, inheritedServiceTier: undefined, serviceTier: undefined },
   );
 
   // Running with canConfigureReply=true: steer withholds serviceTier; daemon-queue & sendNowIfBusy carry it

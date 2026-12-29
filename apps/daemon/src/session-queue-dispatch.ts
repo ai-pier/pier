@@ -194,7 +194,9 @@ export async function dispatchQueuedRow(
       delivery,
     );
     let effectiveSettings = enforced.settings;
-    if (!isRemote && effectiveSettings?.effort) {
+    if (!isRemote && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
+      let boundProvider: string | undefined;
+      let fallbackModel: string | undefined;
       try {
         const detail =
           probedDetail ??
@@ -202,16 +204,24 @@ export async function dispatchQueuedRow(
             recentTurns: 1,
             toolBodies: 'on-demand',
           }));
-        const boundProvider = detail.provider ?? detail.session.provider;
-        if (boundProvider) {
-          effectiveSettings = await deps.providerStore.sanitizeProxySettings(
-            boundProvider,
-            effectiveSettings,
-            detail.replySelection?.model,
+        boundProvider = detail.provider ?? detail.session.provider;
+        fallbackModel = detail.replySelection?.model;
+      } catch {
+        if (effectiveSettings.serviceTier) {
+          throw new PierError(
+            'reply_settings_unavailable',
+            '无法读取会话配置以校验速度档位，请稍后重试。',
+            409,
           );
         }
-      } catch {
         effectiveSettings = stripEffortSetting(effectiveSettings);
+      }
+      if (boundProvider && effectiveSettings) {
+        effectiveSettings = await deps.providerStore.sanitizeProxySettings(
+          boundProvider,
+          effectiveSettings,
+          fallbackModel,
+        );
       }
     }
 

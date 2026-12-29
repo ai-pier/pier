@@ -191,7 +191,11 @@ export function useNewSession({
     isEn,
     settings: {
       ...(usingProxy
-        ? { model: effectiveProxyModel.trim() || undefined, effort: effectiveModelSettings?.effort }
+        ? {
+            model: effectiveProxyModel.trim() || undefined,
+            effort: effectiveModelSettings?.effort,
+            serviceTier: effectiveModelSettings?.serviceTier,
+          }
         : effectiveModelSettings),
       permissionMode: effectivePermissionMode,
     },

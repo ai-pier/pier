@@ -128,13 +128,19 @@ export function createSessionSummaryProjector(deps: {
     const serviceTier = normalizeOptionalToken(selection.serviceTier);
     if (model === undefined && effort === undefined && serviceTier === undefined) return;
     const prev = selectionBySession.get(id);
+    const modelChanged = model !== undefined && model !== prev?.model;
     const merged: SessionSelectionSummary = {
-      ...(prev?.model !== undefined && { model: prev.model }),
-      ...(prev?.effort !== undefined && { effort: prev.effort }),
-      ...(prev?.serviceTier !== undefined && { serviceTier: prev.serviceTier }),
-      ...(model !== undefined && { model }),
-      ...(effort !== undefined && { effort }),
-      ...(serviceTier !== undefined && { serviceTier }),
+      ...(model !== undefined ? { model } : prev?.model !== undefined ? { model: prev.model } : {}),
+      ...(effort !== undefined
+        ? { effort }
+        : !modelChanged && prev?.effort !== undefined
+          ? { effort: prev.effort }
+          : {}),
+      ...(serviceTier !== undefined
+        ? { serviceTier }
+        : !modelChanged && prev?.serviceTier !== undefined
+          ? { serviceTier: prev.serviceTier }
+          : {}),
     };
     setBounded(selectionBySession, id, merged, MAX_TRACKED_SELECTIONS);
   }

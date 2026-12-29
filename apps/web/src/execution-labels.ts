@@ -111,11 +111,13 @@ export function resolveCatalogServiceTierState(input: {
   const inheritedServiceTier =
     !catalogAllowsServiceTier || (selectedModel && !selectedHasServiceTiers)
       ? undefined
-      : explicitModel
+      : configurable && !disabled && explicitModel
         ? selectedModel?.defaultServiceTier
         : (nativeServiceTier ??
           (selectedHasServiceTiers ? selectedModel?.defaultServiceTier : undefined));
-  const rawServiceTier = showLastUsed ? undefined : (explicitServiceTier ?? inheritedServiceTier);
+  const rawServiceTier = showLastUsed
+    ? undefined
+    : ((configurable && !disabled ? explicitServiceTier : undefined) ?? inheritedServiceTier);
   const tierValidForModel =
     !rawServiceTier ||
     !catalog ||
@@ -171,10 +173,12 @@ export function resolveCatalogEffortState(input: {
   const inheritedEffort =
     catalog?.controls?.effort === false || (selectedModel && !selectedHasEfforts)
       ? undefined
-      : explicitModel
+      : configurable && !disabled && explicitModel
         ? selectedModel?.defaultEffort
         : (nativeEffort ?? (selectedHasEfforts ? selectedModel?.defaultEffort : undefined));
-  const rawEffort = showLastUsed ? undefined : (explicitEffort ?? inheritedEffort);
+  const rawEffort = showLastUsed
+    ? undefined
+    : ((configurable && !disabled ? explicitEffort : undefined) ?? inheritedEffort);
   const effortValidForModel =
     !rawEffort ||
     !catalog ||

@@ -396,6 +396,58 @@ export function findReplyModel(models: readonly ReplyModel[], id?: string): Repl
   );
 }
 
+export function assertServiceTierAllowedInCatalog(
+  catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'>,
+  settings: Pick<ReplySettings, 'model' | 'serviceTier'>,
+  fallbackModel?: string,
+): void {
+  if (!settings.serviceTier) return;
+  const normalizedTier = normalizeServiceTierId(settings.serviceTier);
+  if (!normalizedTier) {
+    throw new PierError('invalid_request', 'serviceTier 包含非法档位标识。', 400);
+  }
+  if (catalog.controls?.serviceTier === false) {
+    throw new PierError(
+      'reply_settings_unavailable',
+      '该会话的速度档位由原生客户端管理。',
+      409,
+      undefined,
+      {
+        reason: 'serviceTier',
+        fields: ['serviceTier'],
+        requested: { ...settings, serviceTier: normalizedTier },
+      },
+    );
+  }
+  if (catalog.models.length === 0) {
+    if (catalog.controls?.serviceTier === true) return;
+    throw new PierError(
+      'reply_settings_invalid',
+      '当前模型目录未声明可用速度档位。',
+      409,
+      undefined,
+      {
+        reason: 'serviceTier',
+        fields: ['serviceTier'],
+        requested: { ...settings, serviceTier: normalizedTier },
+      },
+    );
+  }
+  const targetModelId =
+    settings.model ??
+    fallbackModel ??
+    catalog.current?.model ??
+    catalog.models.find((entry) => entry.isDefault)?.id;
+  const model = findReplyModel(catalog.models, targetModelId);
+  if (!model || !model.serviceTiers?.some(({ id }) => id === normalizedTier)) {
+    throw new PierError('reply_settings_invalid', '所选模型不支持该速度档位。', 409, undefined, {
+      reason: 'serviceTier',
+      fields: ['serviceTier'],
+      requested: { ...settings, serviceTier: normalizedTier },
+    });
+  }
+}
+
 export function validateReplySettings(
   catalog: ReplyModels,
   settings: ReplySettings,

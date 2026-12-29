@@ -288,6 +288,7 @@ export function EmbedComposer({
                     permissionModes={permissionModes}
                     currentSettings={detail?.replySelection}
                     value={replySettings}
+                    configurable={detail?.canConfigureReply !== false}
                     open={controlsOpen}
                     disabled={sending}
                     locale={locale}

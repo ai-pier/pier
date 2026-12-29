@@ -15,11 +15,8 @@ import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import {
-  computeLegacyQueueRequestDigest,
-  computeQueueRequestDigest,
-} from '../session-queue-types.ts';
-import {
   buildAuthoritativeQueuedSender,
+  buildQueueEnqueueInput,
   commitMessageDelivered,
   runWithHumanSendLifecycle,
   sanitizeLocalProxyEffort,
@@ -225,7 +222,7 @@ export function registerMessageRoutes(
           explicitDaemonQueue ? undefined : activeDelivery,
         );
         let effectiveSettings = activeEnforced.settings;
-        if (!isRemoteMessage && effectiveSettings?.effort) {
+        if (!isRemoteMessage && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
           effectiveSettings = await sanitizeLocalProxyEffort({
             targetSessionId,
             requestId,
@@ -277,39 +274,25 @@ export function registerMessageRoutes(
               requestId,
             );
           }
-          const digestInput = {
-            text: envelopeText,
+          const enqueueInput = buildQueueEnqueueInput({
+            sessionId: targetSessionId,
+            requestId,
+            envelopeText,
+            images,
             imageFingerprints: preparedImages?.fingerprints,
             settings,
+            mentionCount: mentions?.length,
+            actor: req.body.actor,
             fromSessionId,
             replyMode,
-            actor: req.body.actor,
-          };
-          const digest = computeQueueRequestDigest(digestInput);
-          const legacyDigest = computeLegacyQueueRequestDigest(digestInput);
+            isHumanSend,
+            archiveScope: shareGrants.has(req) ? undefined : archiveScopeForPrincipal(principal),
+            principal,
+            sender: authoritativeSender,
+          });
           preClaim.assertNotAborted();
           const { result: enqueueResult, receipt } = await sessionQueue.enqueue(
-            {
-              sessionId: targetSessionId,
-              requestId,
-              ...(principal?.role === 'user' && { ownerId: principal.id }),
-              legacyDigest,
-              payload: {
-                text: envelopeText,
-                submissionId: requestId,
-                ...(principal?.id && { principalId: principal.id }),
-                ...(images?.length && { images }),
-                ...(settings && { settings }),
-                ...(mentions?.length && { mentionCount: mentions.length }),
-                ...(req.body.actor && { actor: req.body.actor }),
-                ...(fromSessionId && { fromSessionId }),
-                ...(replyMode && { replyMode }),
-                isHumanSend,
-                ...(!shareGrants.has(req) && { archiveScope: archiveScopeForPrincipal(principal) }),
-                sender: authoritativeSender,
-                digest,
-              },
-            },
+            enqueueInput,
             enqueueOptions,
           );
           if (!enqueueResult.deduplicated && effectiveSettings) {

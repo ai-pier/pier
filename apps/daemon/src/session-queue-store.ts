@@ -73,6 +73,7 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
           input.sessionId,
           input.payload.digest,
           input.legacyDigest,
+          input.payload.settings,
         );
         const position =
           existing.status === 'delivered' ? 0 : this.computePosition(input.sessionId, existing.seq);

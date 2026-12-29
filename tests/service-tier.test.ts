@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  PierError,
   normalizeModelServiceTiers,
+  normalizeReplySettings,
   normalizeServiceTierId,
   validateReplySettings,
   type Adapter,
@@ -17,11 +19,14 @@ import { PierService, runtimeSourcePrefix } from '../packages/core/src/service.t
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { ModelCatalogCache } from '../apps/daemon/src/model-catalog-cache.ts';
 import { assembleProviderModels } from '../apps/daemon/src/provider-models.ts';
+import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { buildCliReplySettings } from '../apps/daemon/src/cli-session-helpers.ts';
 import { normalizeIdentitySettings } from '../apps/daemon/src/storage/message-identity.ts';
 import {
+  computeLegacyQueueRequestDigest,
   computeQueueRequestDigest,
   hasExplicitQueueReplySettings,
+  resolveLegacyQueueRequestDigest,
 } from '../apps/daemon/src/session-queue-types.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -31,6 +36,10 @@ test('Core serviceTier normalizers and validateReplySettings enforce contract wi
   assert.equal(normalizeServiceTierId('flex_v2'), 'flex_v2');
   assert.equal(normalizeServiceTierId(''), undefined);
   assert.equal(normalizeServiceTierId('bad tier!'), undefined);
+  assert.throws(() => normalizeReplySettings({ serviceTier: 'bad tier' }), {
+    code: 'invalid_request',
+  });
+  assert.deepEqual(normalizeReplySettings({ serviceTier: ' fast ' }), { serviceTier: 'fast' });
 
   assert.equal(normalizeModelServiceTiers(undefined), undefined);
   assert.equal(normalizeModelServiceTiers([]), undefined);
@@ -73,7 +82,6 @@ test('Core serviceTier normalizers and validateReplySettings enforce contract wi
     validateReplySettings(catalog, { model: 'gpt-5.4', serviceTier: 'fast' }, false),
   );
   assert.doesNotThrow(() => validateReplySettings(catalog, { serviceTier: 'flex' }, false));
-  // Legacy settings without serviceTier stay valid on models without serviceTiers.
   assert.doesNotThrow(() => validateReplySettings(catalog, { model: 'legacy-model' }, false));
   assert.throws(
     () => validateReplySettings(catalog, { model: 'gpt-5.4', serviceTier: 'unknown' }, false),
@@ -179,7 +187,7 @@ test('ModelCatalogCache persists serviceTiers/controls.serviceTier and loads leg
   assert.deepEqual(legacyIssues, []);
 });
 
-test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTier end-to-end', async (t) => {
+test('Daemon HTTP + SDK: serviceTier fail-closed validation across Create/Send/Queue/Fork (native + proxy), summary projector model switch & legacy SQLite queue digest', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-tier-http-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -194,13 +202,54 @@ test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTie
         activity: { state: 'idle' },
       },
     ],
+    [
+      's-proxy',
+      {
+        nativeId: 's-proxy',
+        title: 'Proxy Session',
+        cwd: dir,
+        updatedAt: '2026-12-29T00:00:00.000Z',
+        activity: { state: 'idle' },
+      },
+    ],
   ]);
+  const sessionProviders = new Map<string, string>([['s-proxy', 'relay-ext']]);
   const receivedSends: Array<{ nativeId: string; settings?: ReplySettings }> = [];
   const receivedCreates: Array<{ settings?: ReplySettings }> = [];
   const receivedForks: Array<{ nativeId: string; settings?: ReplySettings }> = [];
 
-  const adapter: Adapter = {
+  const nativeCatalog: ReplyModels = {
+    controls: { model: true, effort: true, serviceTier: true },
+    current: { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
+    models: [
+      {
+        id: 'gpt-5.4',
+        name: 'GPT-5.4',
+        isDefault: true,
+        efforts: [
+          { id: 'low', description: 'Low' },
+          { id: 'high', description: 'High' },
+        ],
+        serviceTiers: [
+          { id: 'fast', name: 'Fast', description: 'Fast Mode' },
+          { id: 'flex', name: 'Flex', description: 'Flex Mode' },
+        ],
+        defaultServiceTier: 'fast',
+      },
+      {
+        id: 'mini',
+        name: 'Mini',
+        efforts: [],
+      },
+    ],
+  };
+
+  const codexAdapter: Adapter = {
     agent: 'codex',
+    supportedWireApis: ['openai-responses'],
+    sessionProvider(nativeId) {
+      return sessionProviders.get(nativeId);
+    },
     async list() {
       return [...sessions.values()];
     },
@@ -208,35 +257,25 @@ test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTie
       return sessions.get(id)!;
     },
     async read(id) {
+      const boundProvider = sessionProviders.get(id);
       return {
         session: sessions.get(id)!,
         messages: [],
         access: { mode: 'reply' },
         canConfigureReply: true,
         canFork: true,
-        replySelection: { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
+        ...(boundProvider && { provider: boundProvider }),
+        replySelection:
+          id === 's-proxy'
+            ? { model: 'proxy-fast', provider: 'relay-ext' }
+            : { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
       };
     },
     async replyModels() {
-      return {
-        controls: { model: true, effort: true, serviceTier: true },
-        current: { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
-        models: [
-          {
-            id: 'gpt-5.4',
-            name: 'GPT-5.4',
-            efforts: [{ id: 'high', description: 'High' }],
-            serviceTiers: [
-              { id: 'fast', name: 'Fast', description: 'Fast Mode' },
-              { id: 'flex', name: 'Flex', description: 'Flex Mode' },
-            ],
-            defaultServiceTier: 'fast',
-          },
-        ],
-      };
+      return nativeCatalog;
     },
     async createModels() {
-      return this.replyModels!('s1');
+      return nativeCatalog;
     },
     async send(nativeId, _text, _images, settings) {
       receivedSends.push({ nativeId, settings });
@@ -244,7 +283,7 @@ test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTie
     },
     async create(_cwd, _text, _images, settings) {
       receivedCreates.push({ settings });
-      const nativeId = 's-created';
+      const nativeId = 's-created-' + receivedCreates.length;
       sessions.set(nativeId, {
         nativeId,
         title: 'Created',
@@ -252,11 +291,12 @@ test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTie
         updatedAt: '2026-12-29T00:01:00.000Z',
         activity: { state: 'idle' },
       });
+      if (settings?.provider) sessionProviders.set(nativeId, settings.provider);
       return { nativeId };
     },
     async fork(nativeId, options) {
       receivedForks.push({ nativeId, settings: options.settings });
-      const forkedId = 's-forked';
+      const forkedId = 's-forked-' + receivedForks.length;
       sessions.set(forkedId, {
         nativeId: forkedId,
         title: 'Forked',
@@ -268,13 +308,84 @@ test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTie
     },
   };
 
-  const service = new PierService([{ source: 'src', adapter }], () => true);
-  const journal = new SendJournal(join(dir, 'state'));
-  const app = buildServer({ service, journal });
+  // Second runtime without serviceTiers (for cross-runtime inherited strip vs explicit reject test)
+  const plainCreates: Array<{ settings?: ReplySettings }> = [];
+  const plainAdapter: Adapter = {
+    agent: 'plain',
+    async list() {
+      return [];
+    },
+    async lookup(id) {
+      return { nativeId: id, title: 'Plain', cwd: dir, updatedAt: '2026-12-29T00:00:00.000Z' };
+    },
+    async read(id) {
+      return {
+        session: {
+          nativeId: id,
+          title: 'Plain',
+          cwd: dir,
+          updatedAt: '2026-12-29T00:00:00.000Z',
+          activity: { state: 'idle' },
+        },
+        messages: [],
+        access: { mode: 'reply' },
+      };
+    },
+    async createModels() {
+      return {
+        controls: { model: true, effort: false },
+        models: [{ id: 'plain-1', name: 'Plain 1', isDefault: true, efforts: [] }],
+      };
+    },
+    async send(nativeId) {
+      return { nativeId };
+    },
+    async create(_cwd, _text, _images, settings) {
+      plainCreates.push({ settings });
+      return { nativeId: 'p-' + plainCreates.length };
+    },
+  };
+
+  const stateDir = join(dir, 'state');
+  const providers = new ProviderStore(stateDir, {});
+  providers.registerExtension('test-relay-ext', {
+    providers: [
+      {
+        id: 'relay-ext',
+        label: 'Relay Ext',
+        wireApi: 'openai-responses',
+        baseUrl: 'https://relay.example.test/v1',
+        defaultModel: 'proxy-fast',
+        listModels: async () => [
+          {
+            id: 'proxy-fast',
+            name: 'Proxy Fast',
+            serviceTiers: [{ id: 'fast', name: 'Fast' }],
+            defaultServiceTier: 'fast',
+          },
+          {
+            id: 'proxy-plain',
+            name: 'Proxy Plain',
+          },
+        ],
+      },
+    ],
+  });
+
+  const service = new PierService(
+    [
+      { source: 'src', adapter: codexAdapter },
+      { source: 'plain-src', adapter: plainAdapter },
+    ],
+    () => true,
+  );
+  const journal = new SendJournal(stateDir);
+  const app = buildServer({ service, journal, providers });
   t.after(() => app.close());
   const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
   const client = new PierClient({ baseUrl, token: journal.token });
   const sid = runtimeSourcePrefix('codex', 'src') + '.s1';
+  const proxySid = runtimeSourcePrefix('codex', 'src') + '.s-proxy';
 
   // 1. replyModels surfaces serviceTiers, defaultServiceTier, controls.serviceTier, current.serviceTier
   const catalog = await client.replyModels(sid);
@@ -286,39 +397,235 @@ test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTie
     ['fast', 'flex'],
   );
 
-  // 2. send with serviceTier only passes schema validation and reaches adapter
+  // 2. P1-1: Invalid syntax ("bad tier") rejected with 400 across Create / Send / Queue / Fork (0 adapter calls)
+  for (const attempt of [
+    () =>
+      client.create('codex', dir, 'bad syntax', randomUUID(), {
+        settings: { model: 'gpt-5.4', serviceTier: 'bad tier' },
+      }),
+    () =>
+      client.send(sid, 'bad syntax', randomUUID(), {
+        settings: { model: 'gpt-5.4', serviceTier: 'bad tier' },
+      }),
+    () =>
+      client.send(sid, 'bad syntax queue', randomUUID(), {
+        delivery: { mode: 'queue' },
+        settings: { model: 'gpt-5.4', serviceTier: 'bad tier' },
+      }),
+    () =>
+      client.fork(sid, randomUUID(), {
+        text: 'bad syntax fork',
+        settings: { model: 'gpt-5.4', serviceTier: 'bad tier' },
+      }),
+  ]) {
+    await assert.rejects(attempt, (err: unknown) => (err as { status?: number }).status === 400);
+  }
+  assert.equal(receivedCreates.length, 0);
+  assert.equal(receivedSends.length, 0);
+  assert.equal(receivedForks.length, 0);
+
+  // 3. P1-1: Unsupported native serviceTier (gpt-5.4+unknown, mini+fast) fails closed with 409 on Create/Send/Queue/Fork (0 adapter calls, 0 queued rows)
+  const invalidNativeCases: ReplySettings[] = [
+    { model: 'gpt-5.4', serviceTier: 'unknown' },
+    { model: 'mini', serviceTier: 'fast' },
+  ];
+  for (const badSettings of invalidNativeCases) {
+    await assert.rejects(
+      () => client.create('codex', dir, 'nope', randomUUID(), { settings: badSettings }),
+      (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+    );
+    await assert.rejects(
+      () => client.send(sid, 'nope', randomUUID(), { settings: badSettings }),
+      (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+    );
+    await assert.rejects(
+      () =>
+        client.send(sid, 'nope queue', randomUUID(), {
+          delivery: { mode: 'queue' },
+          settings: badSettings,
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+    );
+    await assert.rejects(
+      () => client.fork(sid, randomUUID(), { text: 'nope fork', settings: badSettings }),
+      (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+    );
+  }
+  assert.equal(receivedCreates.length, 0);
+  assert.equal(receivedSends.length, 0);
+  assert.equal(receivedForks.length, 0);
+  assert.equal((await journal.sessionQueue.listActive(sid)).length, 0);
+
+  // 4. P1-1: Proxy Create / Send / Queue / Fork reject unsupported serviceTier even WITHOUT effort!
+  for (const badProxy of [
+    { provider: 'relay-ext', model: 'proxy-fast', serviceTier: 'unknown' },
+    { provider: 'relay-ext', model: 'proxy-plain', serviceTier: 'fast' },
+  ] satisfies ReplySettings[]) {
+    await assert.rejects(
+      () => client.create('codex', dir, 'proxy nope', randomUUID(), { settings: badProxy }),
+      (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+    );
+    const { provider: _p, ...sendBadProxy } = badProxy;
+    await assert.rejects(
+      () => client.send(proxySid, 'proxy nope', randomUUID(), { settings: sendBadProxy }),
+      (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+    );
+    await assert.rejects(
+      () =>
+        client.send(proxySid, 'proxy nope queue', randomUUID(), {
+          delivery: { mode: 'queue' },
+          settings: sendBadProxy,
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+    );
+    await assert.rejects(
+      () => client.fork(proxySid, randomUUID(), { text: 'proxy nope fork', settings: badProxy }),
+      (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+    );
+  }
+  assert.equal(receivedCreates.length, 0);
+  assert.equal(receivedSends.length, 0);
+  assert.equal(receivedForks.length, 0);
+
+  // 5. Valid native & proxy sends / creates / forks pass cleanly
   const sendReqId = randomUUID();
-  await client.send(sid, 'hello fast', sendReqId, { settings: { serviceTier: 'fast' } });
-  assert.equal(receivedSends.length, 1);
-  assert.deepEqual(receivedSends[0]?.settings, { serviceTier: 'fast' });
-
-  // Idempotency digest rejects same requestId with a different serviceTier
-  await assert.rejects(
-    () => client.send(sid, 'hello fast', sendReqId, { settings: { serviceTier: 'flex' } }),
-    (err: unknown) => (err as { code?: string }).code === 'request_conflict',
-  );
-
-  // 3. SessionSummaryProjector exposes serviceTier on session catalog summary
-  const list = await client.list();
-  assert.equal(list.sessions.find((s) => s.id === sid)?.serviceTier, 'fast');
-
-  // 4. create and fork pass serviceTier cleanly
-  await client.create('codex', dir, 'start fast', randomUUID(), {
+  await client.send(sid, 'hello fast', sendReqId, {
     settings: { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
   });
-  assert.deepEqual(receivedCreates[0]?.settings, {
+  assert.equal(receivedSends.length, 1);
+  assert.deepEqual(receivedSends[0]?.settings, {
     model: 'gpt-5.4',
     effort: 'high',
     serviceTier: 'fast',
   });
 
+  // Idempotency digest rejects same requestId with a different serviceTier
+  await assert.rejects(
+    () =>
+      client.send(sid, 'hello fast', sendReqId, {
+        settings: { model: 'gpt-5.4', effort: 'high', serviceTier: 'flex' },
+      }),
+    (err: unknown) => (err as { code?: string }).code === 'request_conflict',
+  );
+
+  // 6. P1-2: SessionSummaryProjector clears stale effort & serviceTier when switching models!
+  const listAfterFast = await client.list();
+  const s1Fast = listAfterFast.sessions.find((s) => s.id === sid);
+  assert.equal(s1Fast?.model, 'gpt-5.4');
+  assert.equal(s1Fast?.effort, 'high');
+  assert.equal(s1Fast?.serviceTier, 'fast');
+
+  // Switch model to `mini` (no effort, no serviceTier) -> stale high/fast MUST be cleared!
+  await client.send(sid, 'switch to mini', randomUUID(), { settings: { model: 'mini' } });
+  const listAfterMini = await client.list();
+  const s1Mini = listAfterMini.sessions.find((s) => s.id === sid);
+  assert.equal(s1Mini?.model, 'mini');
+  assert.equal(s1Mini?.effort, undefined, 'switching model must clear stale effort');
+  assert.equal(s1Mini?.serviceTier, undefined, 'switching model must clear stale serviceTier');
+
+  // Same-model incremental update preserves model & serviceTier while updating effort
+  await client.send(sid, 'back to fast', randomUUID(), {
+    settings: { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
+  });
+  await client.send(sid, 'lower effort only', randomUUID(), { settings: { effort: 'low' } });
+  const listAfterSameModel = await client.list();
+  const s1Same = listAfterSameModel.sessions.find((s) => s.id === sid);
+  assert.equal(s1Same?.model, 'gpt-5.4');
+  assert.equal(s1Same?.effort, 'low');
+  assert.equal(s1Same?.serviceTier, 'fast');
+
+  // Valid proxy create + send + fork succeed
+  await client.create('codex', dir, 'start proxy fast', randomUUID(), {
+    settings: { provider: 'relay-ext', model: 'proxy-fast', serviceTier: 'fast' },
+  });
+  assert.deepEqual(receivedCreates[0]?.settings, {
+    provider: 'relay-ext',
+    model: 'proxy-fast',
+    serviceTier: 'fast',
+  });
+  await client.send(proxySid, 'proxy fast send', randomUUID(), {
+    settings: { model: 'proxy-fast', serviceTier: 'fast' },
+  });
   await client.fork(sid, randomUUID(), {
     text: 'fork flex',
     settings: { model: 'gpt-5.4', serviceTier: 'flex' },
   });
   assert.deepEqual(receivedForks[0]?.settings, { model: 'gpt-5.4', serviceTier: 'flex' });
 
-  // 5. Daemon queue digest + hasExplicitQueueReplySettings include serviceTier
+  // Cross-runtime fork: inherited sourceServiceTier ('fast') is cleanly stripped on plain runtime,
+  // while explicitly requesting an unrelated unsupported tier ('unknown') fails closed with 409!
+  await client.fork(sid, randomUUID(), {
+    agent: 'plain',
+    text: 'cross runtime inherit',
+    settings: { model: 'gpt-5.4', serviceTier: 'fast' },
+  });
+  assert.equal(plainCreates.length, 1);
+  assert.equal(plainCreates[0]?.settings?.serviceTier, undefined);
+  await assert.rejects(
+    () =>
+      client.fork(sid, randomUUID(), {
+        agent: 'plain',
+        text: 'cross runtime explicit bad',
+        settings: { serviceTier: 'unknown' },
+      }),
+    (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+  );
+  assert.equal(plainCreates.length, 1);
+
+  // 7. P1-4: Legacy v1 SQLite queue row without serviceTier must NEVER deduplicate a replay carrying serviceTier!
+  const legacyReqId = randomUUID();
+  const legacyBaseInput = { text: 'legacy queued msg', settings: { model: 'gpt-5.4' } };
+  const v1Digest = computeLegacyQueueRequestDigest(legacyBaseInput);
+  await journal.sessionQueue.enqueue({
+    sessionId: sid,
+    requestId: legacyReqId,
+    payload: {
+      text: legacyBaseInput.text,
+      settings: legacyBaseInput.settings,
+      isHumanSend: true,
+      sender: { kind: 'user' },
+      digest: v1Digest,
+    },
+  });
+  // Exact tier-less replay still hits idempotent dedupe (backward compatibility preserved)
+  const tierlessReplay = await journal.sessionQueue.enqueue({
+    sessionId: sid,
+    requestId: legacyReqId,
+    legacyDigest: resolveLegacyQueueRequestDigest(legacyBaseInput),
+    payload: {
+      text: legacyBaseInput.text,
+      settings: legacyBaseInput.settings,
+      isHumanSend: true,
+      sender: { kind: 'user' },
+      digest: computeQueueRequestDigest(legacyBaseInput),
+    },
+  });
+  assert.equal(tierlessReplay.deduplicated, true);
+
+  // Replay adding serviceTier: 'fast' MUST throw 409 request_conflict (both via resolveLegacyQueueRequestDigest and even if legacyDigest is forced!)
+  const withTierInput = {
+    text: legacyBaseInput.text,
+    settings: { model: 'gpt-5.4', serviceTier: 'fast' },
+  };
+  assert.equal(resolveLegacyQueueRequestDigest(withTierInput), undefined);
+  await assert.rejects(
+    () =>
+      journal.sessionQueue.enqueue({
+        sessionId: sid,
+        requestId: legacyReqId,
+        legacyDigest: computeLegacyQueueRequestDigest(withTierInput),
+        payload: {
+          text: withTierInput.text,
+          settings: withTierInput.settings,
+          isHumanSend: true,
+          sender: { kind: 'user' },
+          digest: computeQueueRequestDigest(withTierInput),
+        },
+      }),
+    (err: unknown) => err instanceof PierError && err.code === 'request_conflict',
+  );
+
+  // 8. Queue digest, provider assembly & CLI helpers
   assert.equal(hasExplicitQueueReplySettings({ serviceTier: 'fast' }), true);
   assert.deepEqual(normalizeIdentitySettings({ model: 'm', effort: 'high' }), {
     model: 'm',
@@ -328,22 +635,14 @@ test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTie
     computeQueueRequestDigest({ text: 'hi', settings: { serviceTier: 'fast' } }),
     computeQueueRequestDigest({ text: 'hi', settings: { serviceTier: 'flex' } }),
   );
-
-  // 6. Provider catalog assembly preserves serviceTiers only when declared
   const providerWithTiers = assembleProviderModels({ defaultModel: 'm1' }, [
-    {
-      id: 'm1',
-      serviceTiers: [{ id: 'fast', name: 'Fast' }],
-      defaultServiceTier: 'fast',
-    },
+    { id: 'm1', serviceTiers: [{ id: 'fast', name: 'Fast' }], defaultServiceTier: 'fast' },
   ]);
   assert.equal(providerWithTiers.controls?.serviceTier, true);
   assert.equal(providerWithTiers.models[0]?.defaultServiceTier, 'fast');
   const providerWithoutTiers = assembleProviderModels({ defaultModel: 'm2' }, [{ id: 'm2' }]);
   assert.equal(providerWithoutTiers.controls?.serviceTier, undefined);
   assert.equal(providerWithoutTiers.models[0]?.serviceTiers, undefined);
-
-  // 7. CLI reply settings builder includes serviceTier
   assert.deepEqual(buildCliReplySettings({ model: 'gpt-5.4', serviceTier: 'fast' }), {
     model: 'gpt-5.4',
     serviceTier: 'fast',
@@ -351,7 +650,7 @@ test('Daemon HTTP + SDK + SessionSummaryProjector + Queue + Fork pass serviceTie
   assert.equal(buildCliReplySettings({}), undefined);
 });
 
-test('PierService rejects serviceTier on native-managed adapter without replyModels/createModels', async () => {
+test('PierService rejects serviceTier immediately on native-managed adapter without replyModels/createModels', async () => {
   const managedAdapter: Adapter = {
     agent: 'managed',
     list: async () => [{ nativeId: 'n1', title: 'M', cwd: '/tmp', updatedAt: '' }],
@@ -367,9 +666,8 @@ test('PierService rejects serviceTier on native-managed adapter without replyMod
   const service = new PierService([{ source: 'm', adapter: managedAdapter }], () => true);
   const sid = runtimeSourcePrefix('managed', 'm') + '.n1';
 
-  const preparedSend = await service.prepareSend(sid, 'hi', undefined, { serviceTier: 'fast' });
   await assert.rejects(
-    () => preparedSend.deliver(),
+    () => service.prepareSend(sid, 'hi', undefined, { serviceTier: 'fast' }),
     (err: unknown) => {
       const e = err as { code?: string; details?: { reason?: string; fields?: string[] } };
       return (

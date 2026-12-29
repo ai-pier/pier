@@ -222,6 +222,24 @@ export function computeLegacyQueueRequestDigest(input: {
     .digest('hex');
 }
 
+/**
+ * Resolve the optional v1 legacy digest for backward-compatible idempotent replay
+ * of pre-upgrade queued rows. Returns `undefined` when the incoming request carries
+ * fields that v1 could not represent (such as `serviceTier`), preventing false hits
+ * against legacy tier-less rows.
+ */
+export function resolveLegacyQueueRequestDigest(input: {
+  text: string;
+  imageFingerprints?: ReadonlyArray<{ mediaType: string; sha256: string }>;
+  settings?: ReplySettings;
+  fromSessionId?: string;
+  replyMode?: PeerMessageReplyMode;
+  actor?: 'agent';
+}): string | undefined {
+  if (input.settings?.serviceTier) return undefined;
+  return computeLegacyQueueRequestDigest(input);
+}
+
 export function serializeQueuePayload(payload: StoredQueuedMessagePayload): {
   json: string;
   bytes: number;
@@ -314,10 +332,15 @@ export function assertExistingQueueRowMatches(
   sessionId: string,
   digest: string,
   legacyDigest?: string,
+  incomingSettings?: ReplySettings,
 ): void {
+  const legacyAllowed =
+    legacyDigest !== undefined &&
+    !existing.payload.settings?.serviceTier &&
+    !incomingSettings?.serviceTier;
   const digestMatches =
     existing.payload.digest === digest ||
-    (legacyDigest !== undefined && existing.payload.digest === legacyDigest);
+    (legacyAllowed && existing.payload.digest === legacyDigest);
   if (existing.sessionId !== sessionId || !digestMatches) {
     throw new PierError('request_conflict', '这个请求标识已用于另一次操作。', 409);
   }

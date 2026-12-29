@@ -310,6 +310,7 @@ export function registerForkRoutes(
               sourceId,
               sourceProviderId,
               sourceModel: cachedForkSource.replySelection?.model,
+              sourceServiceTier: cachedForkSource.replySelection?.serviceTier,
               targetAgent: resolvedTargetAgent,
               targetProviderId,
               targetCwd: resolvedSwitchCwd?.cwd ?? cachedForkSource.session.cwd,
@@ -324,6 +325,14 @@ export function registerForkRoutes(
             });
           }
         } catch (error) {
+          if (
+            error instanceof PierError &&
+            (error.code === 'reply_settings_invalid' ||
+              error.code === 'reply_settings_unavailable' ||
+              error.code === 'invalid_request')
+          ) {
+            throw error;
+          }
           req.log.warn(
             {
               sourceSession: sourceId,
@@ -333,7 +342,7 @@ export function registerForkRoutes(
             'pier.fork.proxy_effort_context_unavailable',
           );
           const explicitProvider = effectiveSettings?.provider;
-          if (!isRemoteSource && effectiveSettings?.effort) {
+          if (!isRemoteSource && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
             effectiveSettings =
               explicitProvider && explicitProvider !== nativeProviderId
                 ? await providerStore.sanitizeProxySettings(

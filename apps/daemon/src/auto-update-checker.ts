@@ -1,14 +1,30 @@
-import { lookup as dnsLookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
 import {
   DEFAULT_NPM_REGISTRY,
   discoverInstalledExtensions,
   resolvePackageRegistry,
 } from './auto-update-discovery.ts';
 import type { PendingExtensionUpdate } from './auto-update-config.ts';
-import { sanitizeRegistryUrl } from './plugin-packages.ts';
+import {
+  assertSafeRegistryUrl,
+  assertSafeRegistryUrlResolved,
+  assertSafeTarballUrl,
+  isBlockedMetadataOrLinkLocalHost,
+  isLoopbackHost,
+  isNonPublicOrReservedHost,
+  TarballSecurityError,
+  type LookupLike,
+} from './auto-update-ssrf.ts';
 
-export { DEFAULT_NPM_REGISTRY, resolvePackageRegistry };
+export {
+  DEFAULT_NPM_REGISTRY,
+  resolvePackageRegistry,
+  assertSafeRegistryUrl,
+  assertSafeRegistryUrlResolved,
+  assertSafeTarballUrl,
+  isBlockedMetadataOrLinkLocalHost,
+  isNonPublicOrReservedHost,
+  type LookupLike,
+};
 export const CLI_PACKAGE_NAME = '@ai-pier/cli';
 export const REGISTRY_QUERY_TIMEOUT_MS = 8_000;
 
@@ -65,83 +81,6 @@ export function isSafeAutoUpdateVersion(
   return true;
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return (
-    lower === 'localhost' ||
-    lower === '127.0.0.1' ||
-    lower === '::1' ||
-    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)
-  );
-}
-
-export type LookupLike = (
-  hostname: string,
-  options: { all: true; verbatim?: boolean },
-) => Promise<ReadonlyArray<{ address: string; family: number }>>;
-
-export function isBlockedMetadataOrLinkLocalHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    lower === '0.0.0.0' ||
-    lower === '::' ||
-    lower === 'metadata.google.internal' ||
-    lower === 'metadata.goog' ||
-    lower === 'instance-data' ||
-    lower === 'fd00:ec2::254'
-  ) {
-    return true;
-  }
-  const mappedV4 = lower.startsWith('::ffff:') ? lower.slice('::ffff:'.length) : lower;
-  if (mappedV4 === '0.0.0.0') return true;
-  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(mappedV4)) return true;
-  if (/^::ffff:a9fe:[0-9a-f]{1,4}$/.test(lower)) return true;
-  if (/^fe[89ab][0-9a-f]:/i.test(lower)) return true;
-  return false;
-}
-
-/**
- * Validates registry URLs against SSRF:
- * - Rejects link-local / cloud metadata addresses (e.g. 169.254.169.254, fe80::, ::ffff:169.254.169.254, metadata.google.internal).
- * - Requires HTTPS for remote registries; allows plain HTTP only for explicit loopback hosts.
- */
-export function assertSafeRegistryUrl(raw: string): string {
-  const safe = sanitizeRegistryUrl(raw);
-  const parsed = new URL(safe);
-  if (isBlockedMetadataOrLinkLocalHost(parsed.hostname)) {
-    throw new Error(`Unsafe registry host rejected: ${parsed.hostname}`);
-  }
-  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
-    throw new Error(`Insecure non-loopback HTTP registry rejected: ${parsed.origin}`);
-  }
-  return safe;
-}
-
-/**
- * Unified async registry SSRF guard shared by both version checking and extension
- * installation: validates the URL and resolves non-loopback hostnames via DNS to
- * block hostnames that resolve to cloud metadata / link-local addresses.
- */
-export async function assertSafeRegistryUrlResolved(
-  raw: string,
-  options: { lookupImpl?: LookupLike } = {},
-): Promise<string> {
-  const safe = assertSafeRegistryUrl(raw);
-  const parsed = new URL(safe);
-  const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (isLoopbackHost(bareHost) || isIP(bareHost) !== 0) return safe;
-
-  const lookupFn: LookupLike =
-    options.lookupImpl ?? ((host, opts) => dnsLookup(host, { all: true, verbatim: opts.verbatim }));
-  const records = await lookupFn(bareHost, { all: true, verbatim: true });
-  for (const record of records) {
-    if (isBlockedMetadataOrLinkLocalHost(record.address)) {
-      throw new Error(`Unsafe registry DNS resolution rejected for ${bareHost}: ${record.address}`);
-    }
-  }
-  return safe;
-}
-
 export type FetchLike = (
   input: string | URL,
   init?: RequestInit,
@@ -153,45 +92,34 @@ export type FetchLike = (
   body?: { cancel?(): Promise<unknown> | void } | null;
 }>;
 
-class TarballSecurityError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'TarballSecurityError';
-  }
-}
-
 async function cancelResponseBody(
   response: Awaited<ReturnType<FetchLike>> | undefined,
 ): Promise<void> {
   if (!response?.body?.cancel) return;
-  try {
-    await response.body.cancel();
-  } catch {
-    // Best-effort stream cancel; ignore already-closed or disturbed bodies.
-  }
+  await Promise.resolve(response.body.cancel()).catch((error: unknown) => {
+    // Expected when an underlying transport already closed/aborted the stream.
+    if (error instanceof Error && error.name === 'AbortError') return;
+    console.debug?.(
+      '[ai-pier] auto-update tarball stream cancel ignored:',
+      error instanceof Error ? error.message : String(error),
+    );
+  });
 }
 
-async function fetchWithSafeRedirects(input: {
+async function fetchRegistryWithSafeRedirects(input: {
   initialUrl: string;
   allowedOrigin: string;
   packageName: string;
-  label: 'Registry' | 'Tarball';
-  method?: 'GET' | 'HEAD';
   headers?: Record<string, string>;
   fetchImpl: FetchLike;
   shouldResolveDns: boolean;
   lookupImpl?: LookupLike;
   signal: AbortSignal;
 }): Promise<Awaited<ReturnType<FetchLike>>> {
-  const wrapSecurity = (error: unknown): Error => {
-    const message = error instanceof Error ? error.message : String(error);
-    return input.label === 'Tarball' ? new TarballSecurityError(message) : new Error(message);
-  };
   let url = input.initialUrl;
   let response: Awaited<ReturnType<FetchLike>> | undefined;
   for (let hop = 0; hop <= 2; hop++) {
     response = await input.fetchImpl(url, {
-      ...(input.method ? { method: input.method } : {}),
       ...(input.headers ? { headers: input.headers } : {}),
       redirect: 'manual',
       signal: input.signal,
@@ -200,23 +128,19 @@ async function fetchWithSafeRedirects(input: {
       await cancelResponseBody(response);
       const location = response.headers?.get?.('location');
       if (!location || hop === 2) {
-        throw wrapSecurity(
-          `${input.label} redirect rejected for ${input.packageName}: HTTP ${response.status}`,
+        throw new Error(
+          `Registry redirect rejected for ${input.packageName}: HTTP ${response.status}`,
         );
       }
       const nextUrl = new URL(location, url);
-      try {
-        if (input.shouldResolveDns) {
-          await assertSafeRegistryUrlResolved(nextUrl.href, { lookupImpl: input.lookupImpl });
-        } else {
-          assertSafeRegistryUrl(nextUrl.href);
-        }
-      } catch (error) {
-        throw wrapSecurity(error);
+      if (input.shouldResolveDns) {
+        await assertSafeRegistryUrlResolved(nextUrl.href, { lookupImpl: input.lookupImpl });
+      } else {
+        assertSafeRegistryUrl(nextUrl.href);
       }
       if (nextUrl.origin !== input.allowedOrigin) {
-        throw wrapSecurity(
-          `${input.label} cross-origin redirect rejected for ${input.packageName}: ${nextUrl.origin}`,
+        throw new Error(
+          `Registry cross-origin redirect rejected for ${input.packageName}: ${nextUrl.origin}`,
         );
       }
       url = nextUrl.href;
@@ -224,21 +148,71 @@ async function fetchWithSafeRedirects(input: {
     }
     return response;
   }
-  throw wrapSecurity(
-    `${input.label} redirect rejected for ${input.packageName}: HTTP ${response?.status ?? 0}`,
+  throw new Error(
+    `Registry redirect rejected for ${input.packageName}: HTTP ${response?.status ?? 0}`,
+  );
+}
+
+async function fetchTarballWithSafeRedirects(input: {
+  initialUrl: string;
+  registryOrigin: string;
+  registryIsLoopback: boolean;
+  packageName: string;
+  method: 'HEAD' | 'GET';
+  headers?: Record<string, string>;
+  fetchImpl: FetchLike;
+  shouldResolveDns: boolean;
+  lookupImpl?: LookupLike;
+  signal: AbortSignal;
+}): Promise<Awaited<ReturnType<FetchLike>>> {
+  let url = input.initialUrl;
+  let response: Awaited<ReturnType<FetchLike>> | undefined;
+  for (let hop = 0; hop <= 2; hop++) {
+    // Never attach Authorization/Cookie headers to tarball preflight probes.
+    response = await input.fetchImpl(url, {
+      method: input.method,
+      ...(input.headers ? { headers: input.headers } : {}),
+      redirect: 'manual',
+      signal: input.signal,
+    });
+    if (response.status >= 300 && response.status < 400) {
+      await cancelResponseBody(response);
+      const location = response.headers?.get?.('location');
+      if (!location || hop === 2) {
+        throw new TarballSecurityError(
+          `Tarball redirect rejected for ${input.packageName}: HTTP ${response.status}`,
+        );
+      }
+      const nextUrl = new URL(location, url);
+      url = await assertSafeTarballUrl(nextUrl.href, {
+        registryOrigin: input.registryOrigin,
+        registryIsLoopback: input.registryIsLoopback,
+        shouldResolveDns: input.shouldResolveDns,
+        lookupImpl: input.lookupImpl,
+        packageName: input.packageName,
+      });
+      continue;
+    }
+    return response;
+  }
+  throw new TarballSecurityError(
+    `Tarball redirect rejected for ${input.packageName}: HTTP ${response?.status ?? 0}`,
   );
 }
 
 /**
- * Preflight a packument's `dist.tarball` URL with SSRF & same-origin redirect guards.
- * Uses `HEAD` (falling back to `GET` with `Range: bytes=0-0` on `405`/`501` and
- * immediately cancelling the body stream) so mirror lag where metadata lands before
- * the `.tgz` artifact never advertises an uninstallable version into countdown or
- * `skippedVersions`.
+ * Preflight a packument's `dist.tarball` URL with SSRF & redirect guards:
+ * - Loopback registries enforce strict same-origin.
+ * - Remote HTTPS registries permit same-origin or external HTTPS CDN targets
+ *   while blocking protocol downgrades and any loopback/RFC1918/metadata/link-local
+ *   IPs on both initial URL and every redirect hop.
+ * - `HEAD` requires HTTP `200`; `405`/`501` falls back to `GET` with `Range: bytes=0-0`
+ *   (accepting `200`/`206`) and immediately cancels the response body stream.
  */
 async function verifyTarballAvailable(input: {
   tarballUrl: string;
-  allowedOrigin: string;
+  registryOrigin: string;
+  registryIsLoopback: boolean;
   packageName: string;
   fetchImpl: FetchLike;
   shouldResolveDns: boolean;
@@ -246,20 +220,13 @@ async function verifyTarballAvailable(input: {
   signal: AbortSignal;
   outerSignal?: AbortSignal;
 }): Promise<boolean> {
-  let safeTarball: string;
-  try {
-    safeTarball = input.shouldResolveDns
-      ? await assertSafeRegistryUrlResolved(input.tarballUrl, { lookupImpl: input.lookupImpl })
-      : assertSafeRegistryUrl(input.tarballUrl);
-  } catch (error) {
-    throw new TarballSecurityError(error instanceof Error ? error.message : String(error));
-  }
-  const tarballOrigin = new URL(safeTarball).origin;
-  if (tarballOrigin !== input.allowedOrigin) {
-    throw new TarballSecurityError(
-      `Tarball cross-origin URL rejected for ${input.packageName}: ${tarballOrigin}`,
-    );
-  }
+  const safeTarball = await assertSafeTarballUrl(input.tarballUrl, {
+    registryOrigin: input.registryOrigin,
+    registryIsLoopback: input.registryIsLoopback,
+    shouldResolveDns: input.shouldResolveDns,
+    lookupImpl: input.lookupImpl,
+    packageName: input.packageName,
+  });
 
   const probe = async (
     method: 'HEAD' | 'GET',
@@ -267,11 +234,11 @@ async function verifyTarballAvailable(input: {
   ): Promise<number | null> => {
     let response: Awaited<ReturnType<FetchLike>> | undefined;
     try {
-      response = await fetchWithSafeRedirects({
+      response = await fetchTarballWithSafeRedirects({
         initialUrl: safeTarball,
-        allowedOrigin: input.allowedOrigin,
+        registryOrigin: input.registryOrigin,
+        registryIsLoopback: input.registryIsLoopback,
         packageName: input.packageName,
-        label: 'Tarball',
         method,
         headers,
         fetchImpl: input.fetchImpl,
@@ -291,7 +258,7 @@ async function verifyTarballAvailable(input: {
 
   const headStatus = await probe('HEAD');
   if (headStatus === null) return false;
-  if (headStatus === 200 || headStatus === 206) return true;
+  if (headStatus === 200) return true;
   if (headStatus === 405 || headStatus === 501) {
     const rangeStatus = await probe('GET', { range: 'bytes=0-0' });
     return rangeStatus === 200 || rangeStatus === 206;
@@ -315,18 +282,19 @@ export async function fetchLatestRegistryVersion(
       ? await assertSafeRegistryUrlResolved(registry, { lookupImpl: options.lookupImpl })
       : assertSafeRegistryUrl(registry)
   ).replace(/\/+$/, '');
-  const initialOrigin = new URL(safeRegistry).origin;
+  const parsedRegistry = new URL(safeRegistry);
+  const initialOrigin = parsedRegistry.origin;
+  const registryIsLoopback = isLoopbackHost(parsedRegistry.hostname);
   const encoded = encodeURIComponent(packageName);
   const url = `${safeRegistry}/${encoded}/latest`;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? REGISTRY_QUERY_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 
-  const response = await fetchWithSafeRedirects({
+  const response = await fetchRegistryWithSafeRedirects({
     initialUrl: url,
     allowedOrigin: initialOrigin,
     packageName,
-    label: 'Registry',
     headers: { accept: 'application/json' },
     fetchImpl,
     shouldResolveDns,
@@ -359,7 +327,8 @@ export async function fetchLatestRegistryVersion(
   if (tarballRaw) {
     const available = await verifyTarballAvailable({
       tarballUrl: tarballRaw,
-      allowedOrigin: initialOrigin,
+      registryOrigin: initialOrigin,
+      registryIsLoopback,
       packageName,
       fetchImpl,
       shouldResolveDns,

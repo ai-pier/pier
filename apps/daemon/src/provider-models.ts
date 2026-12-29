@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import {
+  PierError,
+  assertServiceTierAllowedInCatalog,
   findReplyModel,
   normalizeEffortKinds,
   normalizeModelServiceTiers,
@@ -201,7 +203,11 @@ export function sanitizeProxyReplySettings(
   settings: ReplySettings | undefined,
   fallbackModel?: string,
 ): ReplySettings | undefined {
-  if (!settings?.effort) return settings;
+  if (!settings?.effort && !settings?.serviceTier) return settings;
+  if (settings.serviceTier) {
+    assertServiceTierAllowedInCatalog(catalog, settings, fallbackModel);
+  }
+  if (!settings.effort) return settings;
   const validEffort = resolveValidProviderEffort(
     catalog,
     settings.model ?? fallbackModel,
@@ -211,6 +217,29 @@ export function sanitizeProxyReplySettings(
   const base = stripEffortSetting(settings);
   if (!validEffort) return base;
   return { ...base, effort: validEffort };
+}
+
+export async function resolveSanitizedProxyReplySettings(input: {
+  loadCatalog: () => Promise<ReplyModels>;
+  settings: ReplySettings;
+  fallbackModel?: string;
+}): Promise<ReplySettings | undefined> {
+  let catalog: ReplyModels;
+  try {
+    catalog = await input.loadCatalog();
+  } catch {
+    if (input.settings.serviceTier) {
+      throw new PierError(
+        'reply_settings_unavailable',
+        '无法读取代理通道模型目录，已拒绝未校验的速度档位设置。',
+        409,
+        undefined,
+        { reason: 'serviceTier', fields: ['serviceTier'], requested: input.settings },
+      );
+    }
+    return stripEffortSetting(input.settings);
+  }
+  return sanitizeProxyReplySettings(catalog, input.settings, input.fallbackModel);
 }
 
 export function assembleProviderModels(

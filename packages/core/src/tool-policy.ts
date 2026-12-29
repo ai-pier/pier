@@ -1,6 +1,6 @@
 import { PierError } from './error.ts';
 import type { Adapter } from './adapter.ts';
-import type { ReplySettings } from './replies.ts';
+import { normalizeServiceTierId, type ReplySettings } from './replies.ts';
 
 export const disallowedToolsLimits = {
   maxItems: 32,
@@ -43,16 +43,26 @@ export function normalizeDisallowedTools(
 }
 
 /**
- * Normalize `ReplySettings`, validating and deduplicating `disallowedTools` and
- * collapsing an empty `disallowedTools` array to absent so empty lists never alter behavior.
+ * Normalize `ReplySettings`, validating `serviceTier` syntax and deduplicating
+ * `disallowedTools` (collapsing an empty `disallowedTools` array to absent).
  */
 export function normalizeReplySettings(
   settings: ReplySettings | undefined,
 ): ReplySettings | undefined {
   if (!settings) return undefined;
-  if (settings.disallowedTools === undefined) return settings;
-  const normalizedTools = normalizeDisallowedTools(settings.disallowedTools);
-  const { disallowedTools: _raw, ...rest } = settings;
+  let next: ReplySettings = settings;
+  if (settings.serviceTier !== undefined) {
+    const normalizedTier = normalizeServiceTierId(settings.serviceTier);
+    if (!normalizedTier) {
+      throw new PierError('invalid_request', 'serviceTier 包含非法档位标识。', 400);
+    }
+    if (normalizedTier !== settings.serviceTier) {
+      next = { ...next, serviceTier: normalizedTier };
+    }
+  }
+  if (next.disallowedTools === undefined) return next;
+  const normalizedTools = normalizeDisallowedTools(next.disallowedTools);
+  const { disallowedTools: _raw, ...rest } = next;
   if (normalizedTools) return { ...rest, disallowedTools: normalizedTools };
   return Object.keys(rest).length > 0 ? rest : undefined;
 }

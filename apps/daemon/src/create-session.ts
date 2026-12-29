@@ -57,7 +57,7 @@ export async function createNativeSession(
       effectiveSettings = { ...effectiveSettings, provider: defaultProvider };
     }
   }
-  if (effectiveSettings?.effort && providers) {
+  if ((effectiveSettings?.effort || effectiveSettings?.serviceTier) && providers) {
     effectiveSettings = await providers.sanitizeProxySettings(
       effectiveSettings.provider,
       effectiveSettings,

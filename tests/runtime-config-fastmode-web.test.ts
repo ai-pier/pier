@@ -17,6 +17,13 @@ interface RecordedSend {
   sendNowIfBusy?: boolean;
 }
 
+interface RecordedCreate {
+  agent: string;
+  cwd: string;
+  text: string;
+  settings?: Record<string, unknown>;
+}
+
 const browserSource = `
 import { createElement, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -24,6 +31,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { LocaleProvider } from './src/i18n.tsx';
 import { ConfirmDialogProvider } from './src/ConfirmDialog.tsx';
 import { Composer } from './src/Composer.tsx';
+import { NewSession } from './src/NewSession.tsx';
 import { EmbedComposer } from '../../packages/react/src/EmbedComposer.tsx';
 import { useEmbedActions } from '../../packages/react/src/useEmbedActions.ts';
 import './src/app.css';
@@ -52,6 +60,19 @@ const catalogResponse = {
       ],
     },
     {
+      id: 'gpt-5.4-pro',
+      name: 'GPT-5.4 Pro',
+      efforts: [
+        { id: 'medium', description: 'Balanced' },
+        { id: 'high', description: 'Deep' },
+      ],
+      defaultEffort: 'medium',
+      serviceTiers: [
+        { id: 'fast', name: 'Fast', description: 'Faster responses' },
+        { id: 'flex', name: 'Flex', description: 'Lower cost' },
+      ],
+    },
+    {
       id: 'gpt-5.4-mini',
       name: 'GPT-5.4 Mini',
       efforts: [
@@ -59,6 +80,26 @@ const catalogResponse = {
         { id: 'medium', description: 'Balanced' },
       ],
       defaultEffort: 'low',
+    },
+  ],
+};
+
+const proxyCatalogResponse = {
+  controls: { model: true, effort: true, serviceTier: true },
+  current: { model: 'proxy-pro' },
+  models: [
+    {
+      id: 'proxy-pro',
+      name: 'Proxy Pro',
+      isDefault: true,
+      efforts: [{ id: 'high', description: 'Deep' }],
+      serviceTiers: [{ id: 'fast', name: 'Fast', description: 'Fast Mode' }],
+    },
+    {
+      id: 'proxy-turbo',
+      name: 'Proxy Turbo',
+      efforts: [{ id: 'high', description: 'Deep' }],
+      serviceTiers: [{ id: 'fast', name: 'Fast', description: 'Fast Mode' }],
     },
   ],
 };
@@ -86,13 +127,27 @@ function makeDetail(mode) {
   };
   if (mode === 'steer-and-queue') {
     base.steerableTurnId = 'turn-live';
+  } else if (mode === 'cross-model-fast') {
+    base.steerableTurnId = 'turn-live';
+    base.replySelection = {
+      model: 'gpt-5.4',
+      effort: 'high',
+      serviceTier: 'fast',
+      permissionMode: 'default',
+    };
   } else if (mode === 'interrupt-and-queue') {
     base.interruptibleTurnId = 'turn-live';
+  } else if (mode === 'managed-idle') {
+    base.session.activity.state = 'idle';
+    base.canConfigureReply = false;
+    base.replySelection = { permissionMode: 'default' };
+    base.lastReplyModel = 'native-managed-model';
   }
   return base;
 }
 
 const sendLog = [];
+const createLog = [];
 const fakeClient = {
   baseUrl: 'http://127.0.0.1',
   send: async (sid, text, requestId, options) => {
@@ -110,10 +165,39 @@ const fakeClient = {
       turnId: options?.delivery?.turnId,
     };
   },
+  create: async (agent, cwd, text, requestId, options) => {
+    createLog.push({ agent, cwd, text, settings: options?.settings });
+    return { nativeId: 'created-proxy-1', sessionId: 'codex.000000000000000000000001.created-proxy-1' };
+  },
   replyModels: async () => catalogResponse,
   createModels: async () => catalogResponse,
-  runtimes: async () => [],
-  providers: async () => [],
+  providerModels: async () => proxyCatalogResponse,
+  runtimes: async () => [
+    {
+      id: 'codex',
+      label: 'Codex',
+      canCreate: true,
+      canListModels: true,
+      supportedWireApis: ['openai-responses'],
+    },
+  ],
+  providers: async () => [
+    { id: 'native', label: '原生（默认）', mode: 'native', hasCredentials: true },
+    {
+      id: 'relay',
+      label: 'Relay Proxy',
+      mode: 'proxy',
+      wireApi: 'openai-responses',
+      defaultModel: 'proxy-pro',
+      isDefault: true,
+      hasCredentials: true,
+    },
+  ],
+  devices: async () => ({ id: 'local', name: 'Local' }),
+  creationCapabilities: async () => ({ pierMcp: true }),
+  permissionModes: async () => [
+    { id: 'default', label: '默认（请求批准）', description: '每次操作请求批准', isDefault: true },
+  ],
   executionPresets: async () => ({ presets: [], recents: [] }),
   recordExecutionPreset: async () => ({ presets: [], recents: [] }),
   sessionPermissionModes: async () => [
@@ -126,8 +210,10 @@ const fakeClient = {
 
 window.__pierFast = {
   log: sendLog,
+  createLog,
   resetLog: () => {
     sendLog.length = 0;
+    createLog.length = 0;
   },
 };
 
@@ -191,19 +277,28 @@ function Harness() {
         null,
         view === 'embed'
           ? createElement(EmbedHarness, { detail })
-          : createElement(Composer, {
-              id: SID,
-              detail,
-              client: fakeClient,
-              stale: false,
-              offline: false,
-              editorMarkdown: false,
-              operationOptions: () => ({
-                queryKey: ['operation', SID],
-                queryFn: async () => ({ state: 'unknown' }),
+          : view === 'new-session'
+            ? createElement(NewSession, {
+                mode: 'home',
+                client: fakeClient,
+                initialCwd: '/isolated/project',
+                initialAgent: 'codex',
+                editorMarkdown: false,
+                onCreated: () => {},
+              })
+            : createElement(Composer, {
+                id: SID,
+                detail,
+                client: fakeClient,
+                stale: false,
+                offline: false,
+                editorMarkdown: false,
+                operationOptions: () => ({
+                  queryKey: ['operation', SID],
+                  queryFn: async () => ({ state: 'unknown' }),
+                }),
+                photosInThread: new Set(),
               }),
-              photosInThread: new Set(),
-            }),
       ),
     ),
   );
@@ -287,8 +382,8 @@ async function assertNoHorizontalOverflow(page: Page, label: string) {
 }
 
 test(
-  'Web Composer & React EmbedComposer: running-turn model/effort/Fast Mode staging, zero-noise hide, steer vs queue vs interrupt, light/dark + 390px',
-  { timeout: 120_000 },
+  'Web Composer, NewSession Proxy & React EmbedComposer: Fast Mode staging, cross-model dedupe, managed-state UX, steer vs queue vs interrupt, light/dark + 390px',
+  { timeout: 150_000 },
   async (t) => {
     const assets = await bundleHarness();
     const server = await startStaticServer(assets);
@@ -318,29 +413,21 @@ test(
       await page.goto(`${base}/?view=web&mode=steer-and-queue`);
       await page.getByTestId('composer-exec-trigger').waitFor();
 
-      // Open execution panel while turn is running
       await page.getByTestId('composer-exec-trigger').click();
       const panel = page.getByTestId('execution-panel');
       await panel.waitFor();
+      assert.doesNotMatch(await panel.innerText(), /由原生客户端管理模型/);
 
-      // Never falsely reports "由原生客户端管理模型" when canConfigureReply is true while running
-      const panelText = await panel.innerText();
-      assert.doesNotMatch(panelText, /由原生客户端管理模型/);
-
-      // Running staged notice is clearly visible
       const notice = panel.getByTestId('exec-running-staged-notice');
       await notice.waitFor();
       assert.match(await notice.innerText(), /当前轮次运行中/);
 
-      // Model, Effort, and Speed/Fast Mode controls are all visible and interactive
       await panel.getByTestId('exec-service-tier-fast').waitFor();
       await panel.getByRole('button', { name: '高', exact: true }).click();
       await panel.getByTestId('exec-service-tier-fast').click();
-
-      // Trigger capsule displays Fast badge
       assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
 
-      // Switching to a model without serviceTiers hides Speed / Fast Mode cleanly (zero noise)
+      // Zero-noise hide when model has no serviceTiers
       await panel.getByRole('button', { name: 'GPT-5.4 Mini' }).click();
       assert.equal(await panel.getByTestId('exec-service-tier-section').count(), 0);
       assert.equal(await page.getByTestId('exec-service-tier-tag').count(), 0);
@@ -351,7 +438,6 @@ test(
       await panel.getByTestId('exec-service-tier-fast').click();
       assert.match(await notice.innerText(), /新设置已暂存/);
 
-      // Light & dark + 1440px & 390px narrow-screen visual/layout verification with panel open
       for (const width of [1440, 390]) {
         for (const theme of ['light', 'dark'] as const) {
           await applyThemeAndViewport(page, width, theme);
@@ -368,14 +454,11 @@ test(
         }
       }
 
-      // Close panel and verify bottom composer status shows staged notice
       await applyThemeAndViewport(page, 1440, 'light');
       await panel.getByRole('button', { name: '完成配置' }).click();
       await panel.waitFor({ state: 'detached' });
-      const statusText = await page.locator('.compose-status').innerText();
-      assert.match(statusText, /新设置已暂存/);
+      assert.match(await page.locator('.compose-status').innerText(), /新设置已暂存/);
 
-      // Steer send MUST NOT attach settings, and MUST retain staged settings in draft
       await page.getByTestId('reply-input').fill('先看报错日志');
       await page.getByTestId('send').click();
       await page.waitForFunction(
@@ -386,11 +469,9 @@ test(
         () => (window as unknown as { __pierFast: { log: RecordedSend[] } }).__pierFast.log[0],
       );
       assert.deepEqual(steerSend.delivery, { mode: 'steer', turnId: 'turn-live' });
-      assert.equal(steerSend.settings, undefined, 'steer must never attach staged settings');
-      // Fast badge stays staged on trigger after steer!
+      assert.equal(steerSend.settings, undefined);
       assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
 
-      // Switch to daemon Queue mode -> sends staged effort + serviceTier!
       await page.getByTestId('composer-delivery-queue').click();
       assert.match(await page.locator('.compose-status').innerText(), /随排队轮次生效/);
       await page.getByTestId('reply-input').fill('下一轮用 Fast 模式修复');
@@ -408,7 +489,60 @@ test(
       await page.close();
     }
 
-    // ---- 2. Web Composer: running + interrupt-and-send (sendNowIfBusy) carries staged serviceTier ----
+    // ---- 2. P1-3: Cross-model switch preserving Fast + high when old model also had Fast + high ----
+    {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      page.setDefaultTimeout(10_000);
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+
+      await page.goto(`${base}/?view=web&mode=cross-model-fast`);
+      await page.getByTestId('composer-exec-trigger').click();
+      const panel = page.getByTestId('execution-panel');
+      await panel.waitFor();
+
+      await panel.getByRole('button', { name: 'GPT-5.4 Pro', exact: true }).click();
+      await panel.getByRole('button', { name: '高', exact: true }).click();
+      await panel.getByTestId('exec-service-tier-fast').click();
+      assert.equal(
+        await panel.getByTestId('exec-service-tier-fast').getAttribute('aria-pressed'),
+        'true',
+      );
+      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
+
+      await panel.getByRole('button', { name: '完成配置' }).click();
+      // Steer stays settings-free
+      await page.getByTestId('reply-input').fill('跨模型插话');
+      await page.getByTestId('send').click();
+      await page.waitForFunction(
+        () =>
+          (window as unknown as { __pierFast: { log: RecordedSend[] } }).__pierFast.log.length >= 1,
+      );
+      const steerSend = await page.evaluate(
+        () => (window as unknown as { __pierFast: { log: RecordedSend[] } }).__pierFast.log[0],
+      );
+      assert.equal(steerSend.settings, undefined);
+
+      // Queue carries full { model: 'gpt-5.4-pro', effort: 'high', serviceTier: 'fast' }!
+      await page.getByTestId('composer-delivery-queue').click();
+      await page.getByTestId('reply-input').fill('跨模型排队 Fast');
+      await page.getByTestId('send').click();
+      await page.waitForFunction(
+        () =>
+          (window as unknown as { __pierFast: { log: RecordedSend[] } }).__pierFast.log.length >= 2,
+      );
+      const queueSend = await page.evaluate(
+        () => (window as unknown as { __pierFast: { log: RecordedSend[] } }).__pierFast.log[1],
+      );
+      assert.deepEqual(queueSend.delivery, { mode: 'queue' });
+      assert.deepEqual(queueSend.settings, {
+        model: 'gpt-5.4-pro',
+        effort: 'high',
+        serviceTier: 'fast',
+      });
+      await page.close();
+    }
+
+    // ---- 3. Web Composer: interrupt-and-send (sendNowIfBusy) carries staged serviceTier ----
     {
       const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
       page.setDefaultTimeout(10_000);
@@ -423,7 +557,6 @@ test(
       await panel.getByTestId('exec-service-tier-fast').click();
       await panel.getByRole('button', { name: '完成配置' }).click();
 
-      // Arm interrupt-and-send
       await page.getByTestId('composer-delivery-interrupt').click();
       assert.match(await page.locator('.compose-status').innerText(), /随中断后的新轮次生效/);
       await assertNoHorizontalOverflow(page, 'web-interrupt-390-light');
@@ -446,7 +579,83 @@ test(
       await page.close();
     }
 
-    // ---- 3. React EmbedComposer: running + canConfigureReply=true + serviceTier + steer vs daemon-queue ----
+    // ---- 4. P1-5: NewSession proxy model preserves & submits serviceTier ----
+    {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      page.setDefaultTimeout(10_000);
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+
+      await page.goto(`${base}/?view=new-session`);
+      await page.getByTestId('new-session-exec-trigger').waitFor();
+      await page.getByTestId('new-session-exec-trigger').click();
+      const panel = page.getByTestId('execution-panel');
+      await panel.waitFor();
+      await panel.getByRole('button', { name: /Proxy Turbo/ }).click();
+      await panel.getByRole('button', { name: '高' }).click();
+      await panel.getByTestId('exec-service-tier-fast').click();
+      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
+      await panel.getByRole('button', { name: '完成配置' }).click();
+
+      await page.locator('#new-session-prompt').fill('用代理 Fast 新建会话');
+      await page.getByTestId('home-send').click();
+      await page.waitForFunction(
+        () =>
+          (window as unknown as { __pierFast: { createLog: RecordedCreate[] } }).__pierFast
+            .createLog.length >= 1,
+      );
+      const created = await page.evaluate(
+        () =>
+          (window as unknown as { __pierFast: { createLog: RecordedCreate[] } }).__pierFast
+            .createLog[0],
+      );
+      assert.deepEqual(created.settings, {
+        provider: 'relay',
+        model: 'proxy-turbo',
+        effort: 'high',
+        serviceTier: 'fast',
+      });
+      await page.close();
+    }
+
+    // ---- 5. P2-1 & P2-2: Externally managed (canConfigureReply=false) hides stale staged Fast/status & shows managed notice in EmbedComposer ----
+    {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      page.setDefaultTimeout(10_000);
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+      await page.addInitScript(() => {
+        window.localStorage.setItem(
+          'ai-pier.draft.codex.000000000000000000000001.fastmode-session',
+          JSON.stringify({
+            text: '',
+            settings: { model: 'gpt-5.4-pro', effort: 'high', serviceTier: 'fast' },
+          }),
+        );
+      });
+
+      await page.goto(`${base}/?view=web&mode=managed-idle`);
+      const trigger = page.getByTestId('composer-exec-trigger');
+      await trigger.waitFor();
+      const triggerText = await trigger.innerText();
+      assert.doesNotMatch(triggerText, /GPT-5\.4 Pro|Fast/);
+      assert.equal(await page.getByTestId('exec-service-tier-tag').count(), 0);
+      assert.equal(await page.locator('.compose-status').innerText(), '');
+      await page.close();
+
+      // React EmbedComposer managed state shows native-managed model label cleanly
+      const embedManaged = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      embedManaged.setDefaultTimeout(10_000);
+      embedManaged.on('pageerror', (err) => pageErrors.push(err.message));
+      await embedManaged.goto(`${base}/?view=embed&mode=managed-idle`);
+      await embedManaged.getByTestId('pier-embed-controls-toggle').click();
+      await embedManaged.getByTestId('pier-embed-controls-panel').waitFor();
+      assert.equal(
+        await embedManaged.getByTestId('pier-embed-model-managed').innerText(),
+        '由原生客户端管理',
+      );
+      await embedManaged.close();
+    }
+
+    // ---- 6. React EmbedComposer: running + canConfigureReply=true + serviceTier + steer vs daemon-queue ----
     {
       const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
       page.setDefaultTimeout(10_000);
@@ -460,13 +669,11 @@ test(
         /当前轮次运行中/,
       );
 
-      // Select Fast Mode via PierSelect in EmbedComposer
       await page.getByTestId('pier-embed-service-tier-select').click();
       await page.getByRole('option', { name: 'Fast' }).click();
       assert.equal(await page.getByTestId('pier-embed-tier-tag').innerText(), 'Fast');
       await assertNoHorizontalOverflow(page, 'embed-390-light');
 
-      // Steer send withholds settings
       await page.getByTestId('pier-embed-input').fill('嵌入式插话');
       await page.getByTestId('pier-embed-send-btn').click();
       await page.waitForFunction(
@@ -479,7 +686,6 @@ test(
       assert.deepEqual(embedSteer.delivery, { mode: 'steer', turnId: 'turn-live' });
       assert.equal(embedSteer.settings, undefined);
 
-      // Switch to daemon queue -> sends serviceTier: 'fast'
       await page.getByTestId('pier-embed-delivery-queue').click();
       await page.getByTestId('pier-embed-input').fill('嵌入式排队 Fast');
       await page.getByTestId('pier-embed-send-btn').click();

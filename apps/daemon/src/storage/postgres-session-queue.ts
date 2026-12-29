@@ -81,6 +81,7 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
           input.sessionId,
           input.payload.digest,
           input.legacyDigest,
+          input.payload.settings,
         );
         const position =
           existing.status === 'delivered'

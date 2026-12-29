@@ -302,8 +302,7 @@ export function useReplyComposer({
       sendNowIfBusy: interruptSend,
       activityState: detail.session.activity.state,
     });
-  const settingsPending =
-    hasStagedSettings && (!detail.canConfigureReply || settingsHeldForNextTurn);
+  const settingsPending = hasStagedSettings && settingsHeldForNextTurn;
   const runningTurnNotice = pendingFork
     ? undefined
     : deriveRunningTurnStagedNotice({

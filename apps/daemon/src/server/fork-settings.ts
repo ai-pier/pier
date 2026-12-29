@@ -1,13 +1,11 @@
-import { realpathSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
 import {
   PierError,
+  assertServiceTierAllowedInCatalog,
   findReplyModel,
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
   nativeProviderId,
   normalizeReplyEffortId,
-  normalizeServiceTierId,
   permissionPrivilegeRank,
   resolveInheritedPermissionMode,
   resolvePermissionModeForCeiling,
@@ -19,6 +17,9 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import type { ProviderStore } from '../provider-store.ts';
 import { sanitizeProxyReplySettings, stripEffortSetting } from '../provider-models.ts';
+import { resolveCrossRuntimeForkCwd } from './fork-cwd.ts';
+
+export { resolveCrossRuntimeForkCwd };
 
 function compactSettings(settings: ReplySettings | undefined): ReplySettings | undefined {
   if (!settings) return undefined;
@@ -214,6 +215,7 @@ function sanitizeNativeModelAndEffort(
   catalog: ReplyModels,
   settings: ReplySettings,
   allowModelFallback: boolean,
+  allowInheritedTierStrip = false,
 ): ReplySettings | undefined {
   let next: ReplySettings | undefined = settings;
   if (allowModelFallback && next.model && catalog.models.length > 0) {
@@ -240,20 +242,13 @@ function sanitizeNativeModelAndEffort(
     }
   }
   if (next?.serviceTier) {
-    if (catalog.controls?.serviceTier === false) {
-      next = stripServiceTierSetting(next);
-    } else if (activeModel) {
-      const normalizedTier = normalizeServiceTierId(next.serviceTier);
-      if (
-        normalizedTier &&
-        activeModel.serviceTiers?.some((entry) => entry.id === normalizedTier)
-      ) {
-        next =
-          normalizedTier === next.serviceTier ? next : { ...next, serviceTier: normalizedTier };
-      } else if (activeModel.defaultServiceTier) {
-        next = { ...next, serviceTier: activeModel.defaultServiceTier };
-      } else {
+    try {
+      assertServiceTierAllowedInCatalog(catalog, next);
+    } catch (error) {
+      if (allowInheritedTierStrip) {
         next = stripServiceTierSetting(next);
+      } else {
+        throw error;
       }
     }
   }
@@ -277,6 +272,7 @@ export async function sanitizeForkModelAndEffort(input: {
   sourceId: string;
   sourceProviderId: string;
   sourceModel?: string;
+  sourceServiceTier?: string;
   targetAgent: Agent;
   targetProviderId: string;
   targetCwd?: string;
@@ -290,6 +286,7 @@ export async function sanitizeForkModelAndEffort(input: {
     sourceId,
     sourceProviderId,
     sourceModel,
+    sourceServiceTier,
     targetAgent,
     targetProviderId,
     targetCwd,
@@ -301,21 +298,47 @@ export async function sanitizeForkModelAndEffort(input: {
 
   const switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
   const allowModelFallback = crossRuntime || switchedProvider;
+  const inheritedServiceTier = Boolean(
+    allowModelFallback &&
+    effective.serviceTier &&
+    sourceServiceTier &&
+    effective.serviceTier === sourceServiceTier,
+  );
 
   if (targetProviderId === nativeProviderId) {
     const targetRuntime = service.runtimeSources().find((rt) => rt.id === targetAgent);
     if (crossRuntime && targetRuntime && targetRuntime.canListModels !== true) {
+      if (effective.serviceTier && !inheritedServiceTier) {
+        throw new PierError(
+          'reply_settings_unavailable',
+          '目标运行时由原生客户端管理模型设置，不支持速度档位。',
+          409,
+          undefined,
+          { reason: 'managed', fields: ['serviceTier'], requested: effective },
+        );
+      }
       return stripModelAndEffort(effective);
     }
+    let catalog: ReplyModels;
     try {
-      const catalog = crossRuntime
+      catalog = crossRuntime
         ? await service.createModels(targetAgent, targetCwd)
         : await service
             .replyModels(sourceId, { refresh: false })
             .catch(() => service.createModels(targetAgent, targetCwd));
-      return sanitizeNativeModelAndEffort(catalog, effective, allowModelFallback);
     } catch (error) {
       const code = error instanceof PierError ? error.code : 'model_catalog_unavailable';
+      if (effective.serviceTier && !inheritedServiceTier) {
+        throw error instanceof PierError
+          ? error
+          : new PierError(
+              'reply_settings_unavailable',
+              '无法读取目标模型目录，已拒绝未校验的速度档位设置。',
+              409,
+              undefined,
+              { reason: 'serviceTier', fields: ['serviceTier'], requested: effective },
+            );
+      }
       if (code === 'reply_settings_unavailable') {
         return stripModelAndEffort(effective);
       }
@@ -328,12 +351,29 @@ export async function sanitizeForkModelAndEffort(input: {
       ) {
         effective = stripModelSetting(effective);
       }
+      if (inheritedServiceTier) effective = stripServiceTierSetting(effective);
       return allowModelFallback ? stripEffortSetting(effective) : effective;
     }
+    return sanitizeNativeModelAndEffort(
+      catalog,
+      effective,
+      allowModelFallback,
+      inheritedServiceTier,
+    );
   }
 
   if (!providerStore) {
-    return effective.effort ? stripEffortSetting(effective) : effective;
+    if (effective.serviceTier && !inheritedServiceTier) {
+      throw new PierError(
+        'reply_settings_unavailable',
+        '无法读取代理通道模型目录，已拒绝未校验的速度档位设置。',
+        409,
+        undefined,
+        { reason: 'serviceTier', fields: ['serviceTier'], requested: effective },
+      );
+    }
+    const stripped = inheritedServiceTier ? stripServiceTierSetting(effective) : effective;
+    return stripped?.effort ? stripEffortSetting(stripped) : stripped;
   }
 
   const profile = providerStore.get(targetProviderId);
@@ -344,31 +384,19 @@ export async function sanitizeForkModelAndEffort(input: {
 
   const fallbackModel =
     !crossRuntime && targetProviderId === sourceProviderId ? sourceModel : profile.defaultModel;
+  let catalog: ReplyModels;
   try {
-    const catalog = await providerStore.replyModels(targetProviderId, { refresh: false });
-    if (allowModelFallback && effective.model && catalog.models.length > 0) {
-      if (!findReplyModel(catalog.models, effective.model)) {
-        const defaultModel = profile.defaultModel?.trim();
-        effective = defaultModel
-          ? { ...effective, model: defaultModel }
-          : stripModelSetting(effective);
-      }
-    }
-    if (!effective?.effort) return effective;
-    const sanitized = sanitizeProxyReplySettings(catalog, effective, fallbackModel);
-    if (sanitized?.effort || !effective.effort) return sanitized;
-    // Try falling back to the target model's default effort before stripping.
-    const activeModelId =
-      sanitized?.model ??
-      fallbackModel ??
-      catalog.current?.model ??
-      catalog.models.find((m) => m.isDefault)?.id;
-    const activeModel = findReplyModel(catalog.models, activeModelId);
-    if (catalog.controls?.effort === true && activeModel?.defaultEffort) {
-      return { ...sanitized, effort: activeModel.defaultEffort };
-    }
-    return sanitized;
+    catalog = await providerStore.replyModels(targetProviderId, { refresh: false });
   } catch (error) {
+    if (effective.serviceTier && !inheritedServiceTier) {
+      throw new PierError(
+        'reply_settings_unavailable',
+        '无法读取代理通道模型目录，已拒绝未校验的速度档位设置。',
+        409,
+        undefined,
+        { reason: 'serviceTier', fields: ['serviceTier'], requested: effective },
+      );
+    }
     onWarn?.(error instanceof PierError ? error.code : 'provider_models_unavailable');
     if (allowModelFallback && effective?.model && sourceModel && effective.model === sourceModel) {
       const defaultModel = profile.defaultModel?.trim();
@@ -376,101 +404,42 @@ export async function sanitizeForkModelAndEffort(input: {
         ? { ...effective, model: defaultModel }
         : stripModelSetting(effective);
     }
+    if (inheritedServiceTier) effective = stripServiceTierSetting(effective);
     return stripEffortSetting(effective);
   }
-}
-
-function safeRealpath(path: string): string | undefined {
-  try {
-    return realpathSync(path);
-  } catch {
-    return undefined;
-  }
-}
-
-function normalizeLexicalPath(raw: string): string {
-  const unified = raw.trim().replace(/\\/g, '/');
-  if (!unified) return '';
-  const winDrive = /^[A-Za-z]:/.exec(unified);
-  const prefix = winDrive ? winDrive[0].toUpperCase() + '/' : unified.startsWith('/') ? '/' : '';
-  const body = winDrive ? unified.slice(2) : unified;
-  const parts: string[] = [];
-  for (const segment of body.split('/')) {
-    if (!segment || segment === '.') continue;
-    if (segment === '..') {
-      if (parts.length > 0) parts.pop();
-      continue;
+  if (allowModelFallback && effective.model && catalog.models.length > 0) {
+    if (!findReplyModel(catalog.models, effective.model)) {
+      const defaultModel = profile.defaultModel?.trim();
+      effective = defaultModel
+        ? { ...effective, model: defaultModel }
+        : stripModelSetting(effective);
     }
-    parts.push(segment);
   }
-  if (!prefix) return parts.join('/');
-  return parts.length > 0 ? prefix + parts.join('/') : prefix;
-}
-
-function isLexicallyWithin(candidate: string, bound: string): boolean {
-  const c = normalizeLexicalPath(candidate);
-  const b = normalizeLexicalPath(bound);
-  if (!c || !b) return false;
-  if (c === b) return true;
-  const prefix = b.endsWith('/') ? b : b + '/';
-  return c.startsWith(prefix);
-}
-
-/**
- * Resolve the effective working directory for a cross-runtime Fork.
- *
- * - Local targets normalize symlink-equivalent paths against `boundCwd` via
- *   `realpathSync` so sidecar runtimes never reject symlink aliases.
- * - Remote targets (`isRemote: true`) NEVER inspect the Hub filesystem; they
- *   use pure lexical containment and leave realpath validation to the remote node.
- * - When a target runtime is bound to a single workspace (`boundCwd`) and the
- *   source session lives outside it, aligns to `boundCwd` (once authorized) so
- *   switching runtimes does not fail with a 409 directory mismatch.
- */
-export function resolveCrossRuntimeForkCwd(input: {
-  requestedCwd?: string;
-  sourceCwd: string;
-  boundCwd?: string;
-  isRemote?: boolean;
-  authorizeDirectory?: (cwd: string) => void;
-}): { cwd: string; alignedToBoundCwd: boolean } {
-  const { requestedCwd, sourceCwd, boundCwd, isRemote = false, authorizeDirectory } = input;
-  const candidate = requestedCwd?.trim() || sourceCwd;
-  if (requestedCwd?.trim()) {
-    authorizeDirectory?.(candidate);
-  }
-  if (!boundCwd) {
-    return { cwd: candidate, alignedToBoundCwd: false };
-  }
-  if (isRemote) {
-    if (isLexicallyWithin(candidate, boundCwd)) {
-      return { cwd: candidate, alignedToBoundCwd: false };
+  if (effective?.serviceTier) {
+    try {
+      assertServiceTierAllowedInCatalog(catalog, effective, fallbackModel);
+    } catch (error) {
+      if (inheritedServiceTier) {
+        effective = stripServiceTierSetting(effective);
+      } else {
+        throw error;
+      }
     }
-    if (requestedCwd?.trim()) {
-      return { cwd: candidate, alignedToBoundCwd: false };
-    }
-    return { cwd: boundCwd, alignedToBoundCwd: true };
   }
-  const candidateReal = safeRealpath(candidate);
-  const boundReal = safeRealpath(boundCwd);
-  if (candidateReal && boundReal) {
-    if (candidateReal === boundReal) {
-      return { cwd: boundCwd, alignedToBoundCwd: false };
-    }
-    const prefix = boundReal.endsWith(sep) ? boundReal : boundReal + sep;
-    if (candidateReal.startsWith(prefix)) {
-      const rel = relative(boundReal, candidateReal);
-      return { cwd: join(boundCwd, rel), alignedToBoundCwd: false };
-    }
-  } else if (candidate === boundCwd) {
-    return { cwd: boundCwd, alignedToBoundCwd: false };
+  if (!effective?.effort) return effective;
+  const sanitized = sanitizeProxyReplySettings(catalog, effective, fallbackModel);
+  if (sanitized?.effort || !effective.effort) return sanitized;
+  // Try falling back to the target model's default effort before stripping.
+  const activeModelId =
+    sanitized?.model ??
+    fallbackModel ??
+    catalog.current?.model ??
+    catalog.models.find((m) => m.isDefault)?.id;
+  const activeModel = findReplyModel(catalog.models, activeModelId);
+  if (catalog.controls?.effort === true && activeModel?.defaultEffort) {
+    return { ...sanitized, effort: activeModel.defaultEffort };
   }
-  if (requestedCwd?.trim()) {
-    // Caller explicitly requested a directory outside boundCwd; let downstream validate/report it.
-    return { cwd: candidate, alignedToBoundCwd: false };
-  }
-  authorizeDirectory?.(boundCwd);
-  return { cwd: boundCwd, alignedToBoundCwd: true };
+  return sanitized;
 }
 
 /**
@@ -556,6 +525,7 @@ export async function prepareNodeCreateSettings(input: {
       sourceProviderId:
         sourceDetail?.provider ?? sourceDetail?.session.provider ?? nativeProviderId,
       sourceModel: sourceDetail?.replySelection?.model,
+      sourceServiceTier: sourceDetail?.replySelection?.serviceTier,
       targetAgent: agent,
       targetProviderId,
       targetCwd: effectiveCwd,

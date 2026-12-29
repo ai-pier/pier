@@ -21,6 +21,7 @@ export function ComposerReplyControlsTrigger({
   permissionModes,
   currentSettings,
   value,
+  configurable = true,
   open,
   disabled = false,
   locale = 'zh',
@@ -30,6 +31,7 @@ export function ComposerReplyControlsTrigger({
   permissionModes: readonly PermissionMode[];
   currentSettings?: ReplySettings;
   value: ReplySettings;
+  configurable?: boolean;
   open: boolean;
   disabled?: boolean;
   locale?: PierLocale;
@@ -37,16 +39,19 @@ export function ComposerReplyControlsTrigger({
 }) {
   const isEn = locale === 'en';
   const models = catalog?.models ?? [];
+  const effectiveValue = configurable ? value : {};
   const nativeModelId = currentSettings?.model ?? catalog?.current?.model;
   const nativeEffort = currentSettings?.effort ?? catalog?.current?.effort;
   const nativeServiceTier = currentSettings?.serviceTier ?? catalog?.current?.serviceTier;
-  const activeModelId = value.model ?? nativeModelId;
+  const activeModelId = effectiveValue.model ?? nativeModelId;
   const activeModel = findReplyModel(models, activeModelId);
   const activeEffort =
-    value.effort ?? (value.model ? activeModel?.defaultEffort : nativeEffort) ?? undefined;
+    effectiveValue.effort ??
+    (effectiveValue.model ? activeModel?.defaultEffort : nativeEffort) ??
+    undefined;
   const activeServiceTier =
-    value.serviceTier ??
-    (value.model ? activeModel?.defaultServiceTier : nativeServiceTier) ??
+    effectiveValue.serviceTier ??
+    (effectiveValue.model ? activeModel?.defaultServiceTier : nativeServiceTier) ??
     undefined;
 
   const defaultPermission = permissionModes.find((m) => m.isDefault);
@@ -226,56 +231,54 @@ export function ComposerReplyControlsDrawer({
         <div className="pier-empty-note">{isEn ? 'Loading options…' : '正在读取可用配置…'}</div>
       ) : (
         <div className="pier-reply-ctrl-grid">
-          {configurable && (
-            <label className="pier-field">
-              <span>{isEn ? 'Model' : '模型'}</span>
-              {canSelectModel ? (
-                <PierSelect
-                  ariaLabel={isEn ? 'Model' : '选择模型'}
-                  title={isEn ? 'Model' : '选择模型'}
-                  testId="pier-embed-model-select"
-                  locale={locale}
-                  value={value.model ?? ''}
-                  disabled={disabled}
-                  options={[
-                    {
-                      value: '',
-                      label: nativeModelId
-                        ? isEn
-                          ? `Session default (${findReplyModel(models, nativeModelId)?.name ?? nativeModelId})`
-                          : `沿用会话默认（${findReplyModel(models, nativeModelId)?.name ?? nativeModelId}）`
-                        : isEn
-                          ? 'Session default'
-                          : '沿用会话默认',
-                    },
-                    ...models.map((m) => ({
-                      value: m.id,
-                      label: m.name,
-                    })),
-                  ]}
-                  onChange={(nextRaw) => {
-                    const nextModelId = nextRaw || undefined;
-                    const nextModel = findReplyModel(models, nextModelId ?? nativeModelId);
-                    const nextTier =
-                      value.serviceTier &&
-                      nextModel?.serviceTiers?.some((t) => t.id === value.serviceTier)
-                        ? value.serviceTier
-                        : undefined;
-                    onChange({
-                      ...value,
-                      model: nextModelId,
-                      effort: undefined,
-                      serviceTier: nextTier,
-                    });
-                  }}
-                />
-              ) : (
-                <span className="pier-field-static">
-                  {isEn ? 'Managed by native runtime' : '由原生客户端管理'}
-                </span>
-              )}
-            </label>
-          )}
+          <label className="pier-field">
+            <span>{isEn ? 'Model' : '模型'}</span>
+            {canSelectModel ? (
+              <PierSelect
+                ariaLabel={isEn ? 'Model' : '选择模型'}
+                title={isEn ? 'Model' : '选择模型'}
+                testId="pier-embed-model-select"
+                locale={locale}
+                value={value.model ?? ''}
+                disabled={disabled}
+                options={[
+                  {
+                    value: '',
+                    label: nativeModelId
+                      ? isEn
+                        ? `Session default (${findReplyModel(models, nativeModelId)?.name ?? nativeModelId})`
+                        : `沿用会话默认（${findReplyModel(models, nativeModelId)?.name ?? nativeModelId}）`
+                      : isEn
+                        ? 'Session default'
+                        : '沿用会话默认',
+                  },
+                  ...models.map((m) => ({
+                    value: m.id,
+                    label: m.name,
+                  })),
+                ]}
+                onChange={(nextRaw) => {
+                  const nextModelId = nextRaw || undefined;
+                  const nextModel = findReplyModel(models, nextModelId ?? nativeModelId);
+                  const nextTier =
+                    value.serviceTier &&
+                    nextModel?.serviceTiers?.some((t) => t.id === value.serviceTier)
+                      ? value.serviceTier
+                      : undefined;
+                  onChange({
+                    ...value,
+                    model: nextModelId,
+                    effort: undefined,
+                    serviceTier: nextTier,
+                  });
+                }}
+              />
+            ) : (
+              <span className="pier-field-static" data-testid="pier-embed-model-managed">
+                {isEn ? 'Managed by native runtime' : '由原生客户端管理'}
+              </span>
+            )}
+          </label>
 
           {canSelectEffort && activeModel && activeModel.efforts.length > 0 && (
             <label className="pier-field">
