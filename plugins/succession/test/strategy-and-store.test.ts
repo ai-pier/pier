@@ -1829,3 +1829,147 @@ test('R4 P0 & P1 (SQLite + PGlite + restart): dismissed delivery_unknown/toSessi
     return pg2;
   });
 });
+
+test('R5 P0-1 & P0-2 (SQLite + PGlite): non-authoritative 404 never clears delivery_unknown, and direct execution of ordinary historical skipped proposal is rejected', async (t) => {
+  async function runR5Suite(label: string, store: SuccessionStoreLike) {
+    let fakeNow = 1_700_000_000_000;
+    let execMode: 'delivery_unknown' | 'archived_404' | 'complete' = 'delivery_unknown';
+    const seenReqIds: string[] = [];
+
+    const host = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async listSessions() {
+        return { sessions: [], issues: [] };
+      },
+      async listSuccessionCandidates(): Promise<readonly SessionSuccessionCandidate[]> {
+        return [
+          {
+            sessionId: 'r5-s',
+            groupId: 'g-r5',
+            groupTitle: 'R5 Group',
+            isCutoverBlocked: false,
+            openWorkCount: 1,
+          },
+        ];
+      },
+      async executeSessionSuccession(input: {
+        fromSessionId: string;
+        groupId?: string;
+        requestId: string;
+      }) {
+        seenReqIds.push(input.requestId);
+        if (execMode === 'delivery_unknown') {
+          throw new PierError('delivery_unknown', 'receipt lost', 502);
+        }
+        if (execMode === 'archived_404') {
+          // Non-authoritative 404 (no creationConfirmedFailed flag) must NEVER clear delivery_unknown!
+          throw new PierError('succession_candidate_not_found', 'matter archived', 404);
+        }
+        return {
+          fromSessionId: input.fromSessionId,
+          toSessionId: 'r5-gen2',
+          groupId: input.groupId ?? 'g-r5',
+          distilled: false,
+          transferredWorkCount: 1,
+        };
+      },
+      async verifySessionSuccession(input: { fromSessionId: string; toSessionId: string }) {
+        return {
+          fromSessionId: input.fromSessionId,
+          toSessionId: input.toSessionId,
+          verifiedAt: new Date(fakeNow).toISOString(),
+          ok: true,
+          checks: [],
+        };
+      },
+    } as unknown as PierPluginServerHost;
+
+    const engine = new SuccessionEngine(store, host, { sweepIntervalMs: 0, now: () => fakeNow });
+    await engine.start();
+
+    // P0-2 setup: ordinary historical proposal A is skipped (no toSessionId, no delivery_unknown)
+    const propA = await store.createProposal({
+      id: randomUUID(),
+      sessionId: 'r5-s',
+      groupId: 'g-r5',
+      groupTitle: 'R5 Group',
+      reason: 'auto_retirement',
+      triggeredReasons: ['old'],
+      remindedAt: new Date(fakeNow).toISOString(),
+      autoExecuteAt: null,
+      executionRequestId: randomUUID(),
+      createdAt: new Date(fakeNow).toISOString(),
+    });
+    await engine.skipProposal(propA.id);
+
+    // Proposal B triggers -> hits delivery_unknown -> dismissed to skipped
+    fakeNow += 10_000;
+    const propB = await engine.triggerSessionSuccession('r5-s', { distillBeforeCutover: false });
+    assert.equal(propB.status, 'failed');
+    assert.equal(propB.errorCode, 'delivery_unknown');
+    await engine.skipProposal(propB.id);
+
+    // P0-2: Direct executeProposalNow(propA.id) MUST be rejected with 409 AND raw SQL CAS rejects ordinary skipped!
+    await assert.rejects(
+      () => engine.executeProposalNow(propA.id, { distillBeforeCutover: false }),
+      (err: unknown) => err instanceof PierError && err.code === 'invalid_proposal_state',
+      `[${label}] ordinary historical skipped proposal must be rejected on direct execute`,
+    );
+    assert.equal(
+      await store.claimProposalForExecution(propA.id, ['skipped'], {
+        expectedExecutionRequestId: propA.executionRequestId,
+      }),
+      undefined,
+      `[${label}] SQL CAS must reject claiming ordinary skipped row without unsettled creation fact`,
+    );
+    assert.equal(seenReqIds.length, 1, `[${label}] rejected ordinary skipped must not execute`);
+
+    // P0-1: Retry propB while matter is archived (non-authoritative 404) -> MUST stay delivery_unknown!
+    execMode = 'archived_404';
+    fakeNow += 10_000;
+    const after404 = await engine.executeProposalNow(propB.id, { distillBeforeCutover: false });
+    assert.equal(after404.id, propB.id);
+    assert.equal(after404.status, 'failed');
+    assert.equal(
+      after404.errorCode,
+      'delivery_unknown',
+      `[${label}] non-authoritative 404 must NOT clear delivery_unknown`,
+    );
+    assert.equal(after404.executionRequestId, propB.executionRequestId);
+
+    // After unarchiving matter, triggerSessionSuccession still reuses propB & original executionRequestId!
+    execMode = 'complete';
+    fakeNow += 10_000;
+    const done = await engine.triggerSessionSuccession('r5-s', { distillBeforeCutover: false });
+    assert.equal(done.id, propB.id);
+    assert.equal(done.status, 'completed');
+    assert.equal(done.executionRequestId, propB.executionRequestId);
+    assert.deepEqual(
+      seenReqIds,
+      [propB.executionRequestId, propB.executionRequestId, propB.executionRequestId],
+      `[${label}] all attempts must preserve propB executionRequestId`,
+    );
+
+    engine.close();
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r5-dual-'));
+  const sqliteStore = new SqliteSuccessionStore(dir);
+  const pg = new PGlite();
+  const pgStore = new PostgresSuccessionStore(createPgliteDb(pg));
+  await pgStore.init();
+
+  t.after(async () => {
+    sqliteStore.close();
+    await pgStore.close();
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await runR5Suite('sqlite', sqliteStore);
+  await runR5Suite('pglite', pgStore);
+});

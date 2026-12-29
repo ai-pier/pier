@@ -490,6 +490,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
            updated_at = $2
        WHERE id = $3
          AND status = ANY($4::text[])
+         AND (status <> 'skipped' OR to_session_id IS NOT NULL OR COALESCE(error_code, '') = 'delivery_unknown')
          AND ($5::text IS NULL OR execution_request_id = $5::text)
        RETURNING *`,
       [resetReqId, now, id, [...expectedStatuses], expectedReqId],

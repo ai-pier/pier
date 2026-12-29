@@ -8,24 +8,8 @@ import type {
   SessionSuccessionVerificationReceipt,
 } from '@ai-pier/core/plugin';
 import type { SuccessionProposal, SuccessionProposalStatus } from './model.ts';
+import { isManuallyResumableProposal } from './store-helpers.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
-
-const TRANSIENT_RECONCILE_ERROR_CODES = new Set<string>([
-  'delivery_unknown',
-  'db_busy',
-  'sqlite_busy',
-  'timeout',
-  'request_timeout',
-  'upstream_timeout',
-  'service_unavailable',
-  'provider_unavailable',
-  'upstream_error',
-  'internal_error',
-  'succession_failed',
-  'network_error',
-  'econnreset',
-  'etimedout',
-]);
 
 function extractCreatedSessionId(error: unknown): string | undefined {
   if (!(error instanceof PierError) || !error.details || typeof error.details !== 'object') {
@@ -35,21 +19,19 @@ function extractCreatedSessionId(error: unknown): string | undefined {
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
 }
 
+/**
+ * Strictly trust ONLY the authoritative `creationConfirmedFailed: true` fact attached
+ * by the succession adapter after verifying SendJournal reconciled the create op as `failed`.
+ * Never infer creation failure from non-authoritative 4xx/404 errors (e.g. archived matter).
+ */
 function isCreationConfirmedFailed(error: unknown, rawErrorCode: string): boolean {
   if (rawErrorCode === 'delivery_unknown') return false;
-  if (error instanceof PierError) {
-    if (
-      error.details &&
-      typeof error.details === 'object' &&
-      (error.details as Record<string, unknown>).creationConfirmedFailed === true
-    ) {
-      return true;
-    }
-    if (error.status >= 500) return false;
-  } else {
-    return false;
-  }
-  return !TRANSIENT_RECONCILE_ERROR_CODES.has(rawErrorCode.trim().toLowerCase());
+  return Boolean(
+    error instanceof PierError &&
+    error.details &&
+    typeof error.details === 'object' &&
+    (error.details as Record<string, unknown>).creationConfirmedFailed === true,
+  );
 }
 
 export async function verifySuccessionSafe(
@@ -108,6 +90,27 @@ export async function executeSuccessionProposal(
   const { store, host, now, executingIds, armNextTimer } = deps;
   if (executingIds.has(proposal.id)) {
     return (await store.getProposal(proposal.id)) ?? proposal;
+  }
+  if (proposal.status === 'skipped' || proposal.status === 'failed') {
+    if (proposal.status === 'skipped' && !isManuallyResumableProposal(proposal)) {
+      throw new PierError('invalid_proposal_state', '已跳过的普通换代提案无法直接执行。', 409);
+    }
+    const [latest] = await store.listProposals({ sessionId: proposal.sessionId, limit: 1 });
+    if (
+      latest &&
+      latest.id !== proposal.id &&
+      (proposal.status === 'skipped' ||
+        latest.status === 'reminded' ||
+        latest.status === 'snoozed' ||
+        latest.status === 'executing' ||
+        isManuallyResumableProposal(latest))
+    ) {
+      throw new PierError(
+        'invalid_proposal_state',
+        '存在更新的活跃或未核销提案，无法执行历史提案。',
+        409,
+      );
+    }
   }
   // CAS claim against both live DB status and the snapshot's executionRequestId:
   // - Stale 'reminded'/'snoozed' snapshots can NEVER claim a row that already transitioned to 'failed'.

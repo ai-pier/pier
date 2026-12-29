@@ -1529,3 +1529,153 @@ test('R4 P0 & P1 Daemon restart adversarial: dismiss->restart->triggerSession ke
   assert.equal(p1Recovered.proposal.verificationReceipt?.ok, true);
   assert.equal(createCountReconcile, 1);
 });
+
+test('R5 P0-1 & P0-2 Daemon restart adversarial: archived-matter 404 keeps delivery_unknown (creates===1), and direct execute of ordinary skipped proposal A is rejected 409', async (t) => {
+  const { deterministicUuid } = await import('../plugins/matters/src/succession-adapter.ts');
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r5-daemon-'));
+  const mock = new SuccessionMockAdapter();
+
+  let createCount = 0;
+  let lostNativeId: string | undefined;
+  const origCreate = mock.create.bind(mock);
+  mock.create = async (cwd, text) => {
+    createCount += 1;
+    const created = await origCreate(cwd, text);
+    lostNativeId = created.nativeId;
+    throw new PierError('delivery_unknown', 'receipt lost after native commit', 502);
+  };
+  mock.seed('coord-r5', dir, 'R5 Guard Coord');
+
+  const service1 = new PierService([{ adapter: mock, source: dir }], () => true);
+  const journal1 = new SendJournal(dir);
+  const app1 = buildServer({
+    service: service1,
+    journal: journal1,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrl1 = await app1.listen({ host: '127.0.0.1', port: 0 });
+  const client1 = new PierClient({ baseUrl: baseUrl1, token: journal1.token });
+  const matters1 = new MattersClient(client1);
+  const succession1 = new SuccessionClient(client1);
+
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const coordId = (await service1.list()).sessions.find((s) => s.nativeId === 'coord-r5')!.id;
+  const matter = await matters1.createMatter({ title: 'R5 Guard Track' });
+  await matters1.assignSessionMatter(matter.id, {
+    sessionId: coordId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+
+  // Seed ordinary historical skipped proposal A on coordId
+  const seedStore = new SqliteSuccessionStore(dir);
+  const propA = seedStore.createProposal({
+    id: randomUUID(),
+    sessionId: coordId,
+    groupId: matter.id,
+    groupTitle: matter.title,
+    reason: 'auto_retirement',
+    triggeredReasons: ['old notice'],
+    remindedAt: '2026-12-28T01:00:00.000Z',
+    autoExecuteAt: null,
+    executionRequestId: randomUUID(),
+    createdAt: '2026-12-28T01:00:00.000Z',
+  });
+  seedStore.updateProposal(propA.id, {
+    status: 'skipped',
+    completedAt: '2026-12-28T01:05:00.000Z',
+  });
+  seedStore.close();
+
+  // Trigger proposal B -> native create succeeds (1), receipt lost -> failed/delivery_unknown -> dismiss B
+  const propB = await succession1.triggerSession(coordId, { distillBeforeCutover: false });
+  assert.equal(propB.proposal.status, 'failed');
+  assert.equal(propB.proposal.errorCode, 'delivery_unknown');
+  assert.equal(createCount, 1);
+  assert.ok(lostNativeId);
+  await succession1.skipProposal(propB.proposal.id);
+
+  // P0-2: Direct execute of ordinary historical skipped proposal A MUST fail with 409 & zero new creates!
+  await assert.rejects(
+    () => succession1.executeProposal(propA.id, { distillBeforeCutover: false }),
+    (err: unknown) =>
+      Boolean(
+        err &&
+        typeof err === 'object' &&
+        'code' in err &&
+        (err as { code?: string }).code === 'invalid_proposal_state',
+      ),
+    'direct executeProposal on ordinary historical skipped proposal must be rejected with 409',
+  );
+  assert.equal(createCount, 1);
+
+  // P0-1: Archive matter -> retry propB hits non-authoritative 404 -> MUST keep delivery_unknown!
+  await matters1.updateMatter(matter.id, { status: 'archived' });
+  const archivedRetry = await succession1.executeProposal(propB.proposal.id, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(archivedRetry.proposal.id, propB.proposal.id);
+  assert.equal(archivedRetry.proposal.status, 'failed');
+  assert.equal(
+    archivedRetry.proposal.errorCode,
+    'delivery_unknown',
+    'non-authoritative 404 while matter is archived must preserve delivery_unknown',
+  );
+  assert.equal(archivedRetry.proposal.executionRequestId, propB.proposal.executionRequestId);
+  assert.equal(createCount, 1);
+
+  // Restore matter, shut down daemon #1, and boot fresh daemon #2
+  await matters1.updateMatter(matter.id, { status: 'active' });
+  await app1.close();
+  journal1.close();
+
+  const service2 = new PierService([{ adapter: mock, source: dir }], () => true);
+  const journal2 = new SendJournal(dir);
+  const app2 = buildServer({
+    service: service2,
+    journal: journal2,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrl2 = await app2.listen({ host: '127.0.0.1', port: 0 });
+  const client2 = new PierClient({ baseUrl: baseUrl2, token: journal2.token });
+  const succession2 = new SuccessionClient(client2);
+  t.after(async () => {
+    await app2.close();
+    journal2.close();
+  });
+
+  // Reconcile the lost create receipt -> manual triggerSession completes handover with creates === 1!
+  const publicSuccessorId = (await service2.list()).sessions.find(
+    (s) => s.nativeId === lostNativeId,
+  )!.id;
+  const createReqId = deterministicUuid(
+    `succession-create:${propB.proposal.executionRequestId}:${coordId}`,
+  );
+  assert.equal(
+    journal2.reconcileOperation(createReqId, {
+      state: 'completed',
+      receipt: {
+        nativeId: lostNativeId!,
+        sessionId: publicSuccessorId,
+        turnId: 'turn-r5-p01',
+      },
+    }),
+    true,
+  );
+  const recovered = await succession2.triggerSession(coordId, { distillBeforeCutover: false });
+  assert.equal(recovered.proposal.id, propB.proposal.id);
+  assert.equal(recovered.proposal.executionRequestId, propB.proposal.executionRequestId);
+  assert.equal(recovered.proposal.status, 'completed');
+  assert.equal(recovered.proposal.toSessionId, publicSuccessorId);
+  assert.equal(recovered.proposal.verificationReceipt?.ok, true);
+  assert.equal(createCount, 1, 'restore matter + restart + trigger must keep creates === 1');
+});

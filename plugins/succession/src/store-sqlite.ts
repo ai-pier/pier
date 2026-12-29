@@ -509,6 +509,7 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
              updated_at = ?
          WHERE id = ?
            AND status IN (${placeholders})
+           AND (status <> 'skipped' OR to_session_id IS NOT NULL OR COALESCE(error_code, '') = 'delivery_unknown')
            AND (? IS NULL OR execution_request_id = ?)
          RETURNING *`,
       )
