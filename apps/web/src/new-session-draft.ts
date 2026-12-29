@@ -78,6 +78,8 @@ export interface NewSessionProps {
   demo?: boolean;
   initialPreset?: CreationPreset;
   initialPluginData?: Record<string, unknown>;
+  /** When true, requests a standalone session detached from automatic plugin grouping/binding. */
+  standalone?: boolean;
   /** Fork/runtime-switch lineage source; passed through to creation so generic lifecycle hooks can inherit lineage. */
   sourceSessionId?: string;
   lineageKind?: 'fork' | 'switch-runtime';

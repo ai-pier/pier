@@ -301,6 +301,7 @@ export function canAutoFocusNewSessionPrompt(): boolean {
 export function useCreationSeedSync(input: {
   seedNonce: number;
   initialPluginData?: Record<string, unknown>;
+  standalone?: boolean;
   initialPreset: string;
   initialDeviceId?: string;
   initialAgent?: Agent;
@@ -326,16 +327,21 @@ export function useCreationSeedSync(input: {
   setText: (v: string) => void;
 }): void {
   const appliedSeedRef = useRef(input.seedNonce);
+  const prevStandaloneRef = useRef(Boolean(input.standalone));
   useEffect(() => {
     if (appliedSeedRef.current === input.seedNonce) return;
     appliedSeedRef.current = input.seedNonce;
+    const wasStandalone = prevStandaloneRef.current;
+    const nextStandalone = Boolean(input.standalone);
+    prevStandaloneRef.current = nextStandalone;
     if (input.initialPluginData !== undefined) {
       input.setData(input.initialPluginData);
       input.setPierMcp(input.initialPreset !== 'standard');
     } else if (
-      input.initialText === undefined &&
-      input.initialAgent === undefined &&
-      input.initialDeviceId === undefined
+      wasStandalone !== nextStandalone ||
+      (input.initialText === undefined &&
+        input.initialAgent === undefined &&
+        input.initialDeviceId === undefined)
     ) {
       input.setData({});
       input.setPierMcp(input.initialPreset !== 'standard');
@@ -367,6 +373,7 @@ export function useCreationSeedSync(input: {
   }, [
     input.seedNonce,
     input.initialPluginData,
+    input.standalone,
     input.initialPreset,
     input.initialDeviceId,
     input.initialAgent,

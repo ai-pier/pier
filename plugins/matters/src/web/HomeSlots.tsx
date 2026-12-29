@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { PierWebPluginHost, PierWebSlotContexts } from '@ai-pier/core/plugin';
 import type { CreateMatterContext, MatterSessionRole, MatterWorkspaceSnapshot } from '../model.ts';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
@@ -53,8 +53,17 @@ export function HomeContextPillSlot({
   workspace: MatterWorkspaceSnapshot;
   context: PierWebSlotContexts['home.context-pills'];
 }) {
-  const { isEn, busy, pluginData, setPluginData, enableMcp, agent, deviceId, supportsPierMcp } =
-    context;
+  const {
+    isEn,
+    busy,
+    pluginData,
+    setPluginData,
+    enableMcp,
+    agent,
+    deviceId,
+    supportsPierMcp,
+    standalone,
+  } = context;
 
   const raw = isRecord(pluginData.matters) ? pluginData.matters : undefined;
   const explicitMatterId =
@@ -67,15 +76,40 @@ export function HomeContextPillSlot({
   const exp = workspace.experimental;
   const canAutoGroup = Boolean(!deviceId && exp?.enabled && exp.autoGroupEnabled && Boolean(agent));
 
-  // Sync default auto mode when experimental auto-grouping is enabled for a local session.
+  const autoAppliedStandaloneRef = useRef(false);
+  const userPickedScopeRef = useRef(false);
+  const prevStandaloneRef = useRef(Boolean(standalone));
+
+  // Respect explicit caller `standalone: true` requests (e.g. setup assist) so experimental
+  // auto-grouping never hijacks them into `mode: 'auto'`; restore cleanly once cleared.
   useEffect(() => {
-    if (busy || explicitMatterId || rawMode === 'standalone') return;
+    const isStandalone = Boolean(standalone);
+    if (isStandalone !== prevStandaloneRef.current) {
+      prevStandaloneRef.current = isStandalone;
+      userPickedScopeRef.current = false;
+    }
+    if (busy) return;
+    if (isStandalone && !userPickedScopeRef.current) {
+      if (explicitMatterId || rawMode !== 'standalone') {
+        autoAppliedStandaloneRef.current = true;
+        setPluginData({ mode: 'standalone' });
+      }
+      return;
+    }
+    if (!isStandalone && autoAppliedStandaloneRef.current) {
+      autoAppliedStandaloneRef.current = false;
+      if (!explicitMatterId && rawMode === 'standalone' && !userPickedScopeRef.current) {
+        setPluginData(canAutoGroup ? { mode: 'auto' } : undefined);
+        return;
+      }
+    }
+    if (explicitMatterId || rawMode === 'standalone') return;
     if (canAutoGroup && rawMode !== 'auto') {
       setPluginData({ mode: 'auto' });
     } else if (!canAutoGroup && rawMode === 'auto') {
       setPluginData(undefined);
     }
-  }, [busy, explicitMatterId, rawMode, canAutoGroup, setPluginData]);
+  }, [busy, standalone, explicitMatterId, rawMode, canAutoGroup, setPluginData]);
 
   const activeMatters = useMemo(
     () => workspace.matters.filter((m) => m.status === 'active'),
@@ -193,6 +227,8 @@ export function HomeContextPillSlot({
   const envTone = selectedMatter || isAuto ? 'bound' : 'standalone';
 
   const handleScopeChange = (next: string) => {
+    userPickedScopeRef.current = true;
+    autoAppliedStandaloneRef.current = false;
     if (next === '__auto__') {
       setPluginData({ mode: 'auto' });
       return;

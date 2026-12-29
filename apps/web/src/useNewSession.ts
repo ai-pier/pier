@@ -61,6 +61,7 @@ export function useNewSession({
   demo = false,
   initialPreset = 'standard',
   initialPluginData,
+  standalone = false,
   sourceSessionId,
   lineageKind,
   preserveForm = false,
@@ -362,6 +363,7 @@ export function useNewSession({
   useCreationSeedSync({
     seedNonce,
     initialPluginData,
+    standalone,
     initialPreset,
     initialDeviceId,
     initialAgent,

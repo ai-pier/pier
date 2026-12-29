@@ -461,6 +461,7 @@ export function NewSession(props: NewSessionProps) {
             text={text}
             photosCount={photos.length}
             pluginData={pluginData}
+            standalone={props.standalone}
             onChangeCwd={(nextCwd) => {
               clearAutoBoundCwd();
               setCwdTouched(true);

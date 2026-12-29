@@ -123,6 +123,7 @@ export interface OpenNewSessionInput {
   sourceSessionId?: string;
   deviceId?: string;
   loadFromHomeDraft?: boolean;
+  standalone?: boolean;
 }
 
 export function buildOpenNewSessionSeed(
@@ -132,13 +133,18 @@ export function buildOpenNewSessionSeed(
 ) {
   const forceDevice = opts?.deviceId !== undefined;
   const preserveForm =
-    !forceDevice && !opts?.loadFromHomeDraft && !opts?.sourceSessionId && !selectedSessionId;
+    !forceDevice &&
+    !opts?.loadFromHomeDraft &&
+    !opts?.standalone &&
+    !opts?.sourceSessionId &&
+    !selectedSessionId;
   return {
     ...(sourceContext ?? {}),
     ...(forceDevice ? { deviceId: opts?.deviceId } : {}),
     pluginData: opts?.pluginData,
     text: opts?.loadFromHomeDraft ? undefined : (opts?.initialText ?? opts?.titleHint),
     enableMcp: opts?.enableMcp,
+    standalone: opts?.standalone,
     ...(opts?.sourceSessionId && { sourceSessionId: opts.sourceSessionId }),
     preserveForm,
   };

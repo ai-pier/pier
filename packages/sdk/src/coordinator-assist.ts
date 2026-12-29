@@ -94,14 +94,20 @@ export const ADMIN_ONLY_COORDINATOR_CAPABILITIES: ReadonlySet<string> = new Set(
 const SECRET_ASSIGNMENT_PATTERN =
   /(?:^|[^A-Za-z0-9_])(?:["'])?(?:feishu[\s_-]?app[\s_-]?secret|app[\s_-]?secret|api[\s_-]?key|access[\s_-]?token|client[\s_-]?secret|secret[\s_-]?key|bot[\s_-]?token|private[\s_-]?key|auth[\s_-]?token|refresh[\s_-]?token|bearer[\s_-]?token|webhook[\s_-]?secret|signing[\s_-]?secret|session[\s_-]?token|personal[\s_-]?access[\s_-]?token)(?:["'])?\s*(?:=|:|：)\s*(?:["']([^"'\r\n]{8,})["']|([^\s"',;}\])]{8,}))/gi;
 
+const GENERIC_TOKEN_ASSIGNMENT_PATTERN =
+  /(?:^|[^A-Za-z0-9_-])(?:(["'])token\1|token)\s*(=|:|：)\s*(?:(["'])([^"'\r\n]{8,})\3|([^\s"',;}\])，。！？；、]{8,}))/gi;
+
 const SECRET_QUERY_PARAM_PATTERN =
   /[?&](?:access[_-]?token|api[_-]?key|private[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret|secret[_-]?key|token|secret)=([^\s&"'<>]{8,})/gi;
 
 const SECRET_CLI_FLAG_PATTERN =
-  /(?:^|\s)--(?:feishu-app-secret|app-secret|api-key|access-token|client-secret|secret-key|auth-token|private-key|webhook-secret)(?:=|\s+)(?:["']([^"'\r\n]{8,})["']|([^\s"']{8,}))/gi;
+  /(?:^|\s)--(?:feishu-app-secret|app-secret|api-key|access-token|client-secret|secret-key|auth-token|private-key|webhook-secret|token)(?:=|\s+)(?:["']([^"'\r\n]{8,})["']|([^\s"']{8,}))/gi;
 
 const PLACEHOLDER_SECRET_PATTERN =
   /^(?:x{4,}|\*{4,}|0{4,}|your[_-]?.*|example[_-]?.*|placeholder|redacted|changeme|dummy|test[_-]?only|disabled|required|optional|configured|unset|null|none|true|false)$/i;
+
+const GENERIC_TOKEN_CHARSET_PATTERN = /^[A-Za-z0-9._~+/=-]{8,}$/;
+const DIGITS_ONLY_PATTERN = /^\d+$/;
 
 function isNonPlaceholderSecretValue(raw: string): boolean {
   const value = raw.trim();
@@ -109,6 +115,21 @@ function isNonPlaceholderSecretValue(raw: string): boolean {
   if (value.startsWith('$') || value.startsWith('<')) return false;
   if (PLACEHOLDER_SECRET_PATTERN.test(value)) return false;
   return true;
+}
+
+function isLikelyGenericTokenValue(raw: string, explicitAssignment: boolean): boolean {
+  const value = raw.trim().replace(/\.+$/, '');
+  if (!isNonPlaceholderSecretValue(value)) return false;
+  if (!GENERIC_TOKEN_CHARSET_PATTERN.test(value)) return false;
+  if (DIGITS_ONLY_PATTERN.test(value)) return false;
+  if (explicitAssignment) return true;
+  // For prose-like `token: <value>` / `token： <value>`, require credential-like shape
+  // (digit, token delimiter/symbol, mixed case, or long opaque string) to avoid false
+  // positives on ordinary English words like "Token: configure usage limits".
+  const hasDigit = /\d/.test(value);
+  const hasSymbol = /[._~+/=-]/.test(value);
+  const hasMixedCase = /[a-z]/.test(value) && /[A-Z]/.test(value);
+  return hasDigit || hasSymbol || hasMixedCase || value.length >= 20;
 }
 
 /**
@@ -128,6 +149,17 @@ export function detectSensitiveSecret(text: string): SensitiveSecretMatch {
     const value = match[1] ?? match[2];
     if (value && isNonPlaceholderSecretValue(value)) {
       return { matched: true, kind: 'secret-assignment' };
+    }
+  }
+
+  for (const match of text.matchAll(GENERIC_TOKEN_ASSIGNMENT_PATTERN)) {
+    const keyQuoted = Boolean(match[1]);
+    const sep = match[2];
+    const valueQuoted = Boolean(match[3]);
+    const value = match[4] ?? match[5];
+    const explicitAssignment = sep === '=' || keyQuoted || valueQuoted;
+    if (value && isLikelyGenericTokenValue(value, explicitAssignment)) {
+      return { matched: true, kind: 'token-assignment' };
     }
   }
 
@@ -403,6 +435,7 @@ export async function executeDefaultCoordinatorAssist(
     }
     deps.openNewSession({
       enableMcp: true,
+      standalone: true,
       ...(request.title?.trim() ? { titleHint: request.title.trim() } : {}),
       ...(request.targetScope === 'hub-local' ? { deviceId: '' } : {}),
       initialText: promptText,

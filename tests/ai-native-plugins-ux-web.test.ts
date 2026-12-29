@@ -360,17 +360,28 @@ test(
       animations: 'disabled',
     });
 
-    // P1-03: Secret pasted into PierAssistBar is hard-blocked inline, preserves input, does not route/send.
+    // P1-03: Secrets (both vendor keys and plain `token=<secret>` assignments) pasted into PierAssistBar
+    // are hard-blocked inline, preserve input, and never open a session or write home draft.
     const sentBeforeSecret = fixture.sent.length;
-    const secretPrompt = '帮我配置定时任务 token=sk-ant-api03-1234567890abcdef';
-    await cronBar.locator('.pier-assist-input').fill(secretPrompt);
-    await cronBar.locator('.pier-assist-submit').click();
-    const secretAlert = cronBar.locator('[role="alert"]');
-    await secretAlert.waitFor({ state: 'visible' });
-    assert.match((await secretAlert.textContent()) ?? '', /疑似密钥/);
-    assert.equal(await cronBar.locator('.pier-assist-input').inputValue(), secretPrompt);
-    assert.equal(fixture.sent.length, sentBeforeSecret);
-    await cronBar.locator('.pier-assist-input').fill('');
+    for (const secretPrompt of [
+      '帮我配置定时任务 token=sk-ant-api03-1234567890abcdef',
+      '帮我配置定时任务 token=abc12345678',
+      '帮我配置定时任务 token: mySecretToken99',
+    ]) {
+      await cronBar.locator('.pier-assist-input').fill(secretPrompt);
+      await cronBar.locator('.pier-assist-submit').click();
+      const secretAlert = cronBar.locator('[role="alert"]');
+      await secretAlert.waitFor({ state: 'visible' });
+      assert.match((await secretAlert.textContent()) ?? '', /疑似密钥/);
+      assert.equal(await cronBar.locator('.pier-assist-input').inputValue(), secretPrompt);
+      assert.equal(fixture.sent.length, sentBeforeSecret);
+      const blockedHomeDraft = await page.evaluate(
+        (key) => localStorage.getItem(key),
+        hubDraftKey('home-composer'),
+      );
+      assert.equal(blockedHomeDraft, null);
+      await cronBar.locator('.pier-assist-input').fill('');
+    }
 
     // P1-06: Existing unconfirmed draft (failedSend) on home-composer is protected fail-closed!
     const existingReqId = 'req-unconfirmed-protected-1234';
@@ -433,8 +444,135 @@ test(
     assert.match(cronDraft, /当前状态：/);
     assert.match(
       (await page.getByTestId('coordinator-assist-toast').textContent()) ?? '',
-      /锁定 Hub 本机的独立配置会话/,
+      /默认预选 Hub 本机设备/,
     );
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
+
+    // P1-01: When Matters Pilot Mode (experimental.enabled + autoGroupEnabled) is enabled,
+    // default "Ask Agent" setup MUST force `pluginData.matters = { mode: 'standalone' }` (NOT 'auto'),
+    // while manually opening New Chat restores default Pilot Mode (`mode: 'auto'`).
+    await matters.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await page.goto(`${baseUrl}/?pilot=1#token=${encodeURIComponent(hub.masterToken)}`);
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.getByTestId('home-env-summary').click();
+    await page.getByTestId('new-session-matter-row').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="new-session-matter-row"]')
+          ?.getAttribute('data-pier-env-tone') === 'bound',
+      undefined,
+      { timeout: 10_000 },
+    );
+    assert.equal(
+      await page.getByTestId('new-session-auto-group-hint').isVisible(),
+      true,
+      'Manual home composer should default to Pilot Mode when autoGroupEnabled is on',
+    );
+
+    // Trigger Cron setup assist -> opens standalone setup session with `mode: 'standalone'`, never 'auto'.
+    await page.locator('[data-workspace-view-tab="automations"]').click();
+    await page.getByTestId('cron-assist-bar').waitFor({ state: 'visible', timeout: 10_000 });
+    await page
+      .getByTestId('cron-assist-bar')
+      .getByRole('button', { name: '每天早 9 点汇总进展' })
+      .click();
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.getByTestId('home-env-summary').click();
+    await page.getByTestId('new-session-matter-row').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="new-session-matter-row"]')
+          ?.getAttribute('data-pier-env-tone') === 'standalone',
+      undefined,
+      { timeout: 10_000 },
+    );
+    assert.equal(
+      await page.getByTestId('new-session-auto-group-hint').count(),
+      0,
+      'Standalone setup session must NOT render Pilot Mode auto-group hint',
+    );
+
+    // Without sending, clicking "+ New chat" resets standalone back to default Pilot Mode.
+    await page.getByTestId('home-env-summary').click();
+    await page
+      .getByRole('button', { name: /新对话|新建会话/ })
+      .first()
+      .click();
+    await page.getByTestId('home-env-summary').click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="new-session-matter-row"]')
+          ?.getAttribute('data-pier-env-tone') === 'bound',
+      undefined,
+      { timeout: 10_000 },
+    );
+    assert.equal(await page.getByTestId('new-session-auto-group-hint').isVisible(), true);
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
+
+    // Trigger Cron setup assist again and submit to verify actual POST /api/sessions payload carries `{ mode: 'standalone' }`.
+    const capturedCreates: Array<Record<string, unknown>> = [];
+    const onRequest = (req: import('playwright').Request) => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/sessions') {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        capturedCreates.push(body);
+      }
+    };
+    page.on('request', onRequest);
+    await page.locator('[data-workspace-view-tab="automations"]').click();
+    await page.getByTestId('cron-assist-bar').waitFor({ state: 'visible', timeout: 10_000 });
+    await page
+      .getByTestId('cron-assist-bar')
+      .getByRole('button', { name: '每天早 9 点汇总进展' })
+      .click();
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.getByTestId('home-env-summary').click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="new-session-matter-row"]')
+          ?.getAttribute('data-pier-env-tone') === 'standalone',
+      undefined,
+      { timeout: 10_000 },
+    );
+    await page.getByTestId('home-env-summary').click();
+    await page.getByTestId('home-send').click();
+    await page.waitForFunction(() => window.location.hash.includes('session='), undefined, {
+      timeout: 10_000,
+    });
+    page.off('request', onRequest);
+    assert.equal(capturedCreates.length, 1);
+    assert.deepEqual(
+      (capturedCreates[0]?.pluginData as Record<string, unknown> | undefined)?.matters,
+      { mode: 'standalone' },
+    );
+    assert.equal(
+      (fixture.sent.at(-1)?.text ?? '').includes('startIntake'),
+      false,
+      'Backend must not inject automatic grouping intake into standalone setup session',
+    );
+
+    // After sending, manually opening a new chat must cleanly restore Pilot Mode (`mode: 'auto'`).
+    await page
+      .getByRole('button', { name: /新对话|新建会话/ })
+      .first()
+      .click();
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.getByTestId('home-env-summary').click();
+    await page.getByTestId('new-session-matter-row').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="new-session-matter-row"]')
+          ?.getAttribute('data-pier-env-tone') === 'bound',
+      undefined,
+      { timeout: 10_000 },
+    );
+    assert.equal(await page.getByTestId('new-session-auto-group-hint').isVisible(), true);
+    await matters.updateExperimentalSettings({ enabled: false, autoGroupEnabled: false });
     await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 
     // 3. Settings page at Mobile 390x844 Light -> verify compact PierAssistBar + honest P2-06 preset + capture screenshot
@@ -675,7 +813,44 @@ test(
     assert.equal(persistedHome?.images?.[0]?.key, 'img-keep-safe-1');
     const toast = page.getByTestId('coordinator-assist-toast');
     await toast.waitFor({ state: 'visible' });
-    assert.match((await toast.textContent()) ?? '', /Hub 本机/);
+    assert.match((await toast.textContent()) ?? '', /默认预选 Hub 本机设备/);
+
+    // P1-02: Seed a pure file-attachment (PDF) Home draft with empty text & zero images/mentions
+    // and verify setup assist preserves `attachments` via shared `hasDraftContent`!
+    const purePdfAttachmentDraft = {
+      text: '',
+      attachments: [
+        {
+          key: 'att-pdf-keep-1',
+          id: 'upl-pdf-1',
+          name: 'architecture-spec.pdf',
+          path: '/tmp/uploads/architecture-spec.pdf',
+          size: 2048,
+          mediaType: 'application/pdf',
+          sha256: 'a'.repeat(64),
+        },
+      ],
+    };
+    await page.goto(`${baseUrl}/?view=plugins#token=${encodeURIComponent(journal.token)}`);
+    await page.getByTestId('plugins-assist-bar').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.evaluate((draft) => {
+      localStorage.setItem('ai-pier.draft.home-composer', JSON.stringify(draft));
+    }, purePdfAttachmentDraft);
+    await page
+      .getByTestId('plugins-assist-bar')
+      .getByRole('button', { name: '帮我安装或更新指定插件' })
+      .click();
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.waitForTimeout(150);
+    const pdfPrefilled = await readEditorText(page, 'home-prompt');
+    assert.match(pdfPrefilled, /pier plugin/);
+    const persistedPdfHome = await page.evaluate(() => {
+      const raw = localStorage.getItem('ai-pier.draft.home-composer');
+      return raw ? JSON.parse(raw) : null;
+    });
+    assert.equal(persistedPdfHome?.attachments?.length, 1);
+    assert.equal(persistedPdfHome?.attachments?.[0]?.key, 'att-pdf-keep-1');
+    assert.equal(persistedPdfHome?.attachments?.[0]?.name, 'architecture-spec.pdf');
 
     // Standalone setup does NOT depend on /api/sessions catalog; even when /api/sessions returns 503,
     // clicking a default assist preset opens home-composer and preserves existing Home draft text!
@@ -710,7 +885,7 @@ test(
     await failedCatalogPage.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
     assert.match(
       (await failedCatalogPage.getByTestId('coordinator-assist-toast').textContent()) ?? '',
-      /锁定 Hub 本机的独立配置会话/,
+      /默认预选 Hub 本机设备/,
     );
     const mergedHomeDraft = await readEditorText(failedCatalogPage, 'home-prompt');
     assert.match(mergedHomeDraft, /切勿被覆盖的既有首页草稿/);

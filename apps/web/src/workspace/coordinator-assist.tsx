@@ -28,6 +28,7 @@ import {
   writeComposerDraft,
 } from '../composer-draft.ts';
 import { buildFailedSendRecord, DELIVERY_UNKNOWN_CODE } from '../composer-failed-send.ts';
+import { hasDraftContent } from '../draft-schema.ts';
 import { loadDraft, type Draft } from '../environment.ts';
 import { Icon } from '../Icon.tsx';
 import { draftKey, pendingCreation } from '../new-session-draft.ts';
@@ -48,6 +49,7 @@ export interface CoordinatorOpenNewSessionOptions {
   sourceSessionId?: string;
   deviceId?: string;
   loadFromHomeDraft?: boolean;
+  standalone?: boolean;
 }
 
 const TOAST_DURATION_MS = 5500;
@@ -59,14 +61,7 @@ function isLoopbackHost(): boolean {
 }
 
 function isEmptyDraft(draft: Draft): boolean {
-  return (
-    draft.text.trim().length === 0 &&
-    (draft.images?.length ?? 0) === 0 &&
-    (draft.mentions?.length ?? 0) === 0 &&
-    !draft.settings &&
-    !draft.requestId &&
-    !draft.failedSend
-  );
+  return !hasDraftContent(draft) && !draft.requestId;
 }
 
 function isUncertainSendError(error: unknown): boolean {
@@ -252,15 +247,11 @@ export function useCoordinatorAssist({
           return { outcome: 'cancelled', reason: 'composer-has-unconfirmed-send' };
         }
 
-        // Preserve ANY existing home draft — including pure-image or mention-only drafts —
-        // without ever discarding the user's IndexedDB attachments.
-        const hasExistingHomeDraft =
-          existingHome.text.trim().length > 0 ||
-          (existingHome.images?.length ?? 0) > 0 ||
-          (existingHome.mentions?.length ?? 0) > 0;
+        // Preserve ANY existing home draft — including pure-image, file-attachment (e.g. PDF),
+        // or mention-only drafts — via the shared `hasDraftContent` single source of truth.
         writeComposerDraft(
           homeDraftId,
-          hasExistingHomeDraft
+          hasDraftContent(existingHome)
             ? {
                 ...existingHome,
                 text: combineDraftText(existingHome.text, promptText),
@@ -270,6 +261,7 @@ export function useCoordinatorAssist({
 
         openNewSession({
           enableMcp: true,
+          standalone: true,
           ...(request.title?.trim() ? { titleHint: request.title.trim() } : {}),
           ...(request.targetScope === 'hub-local' ? { deviceId: '' } : {}),
           loadFromHomeDraft: true,
@@ -281,15 +273,15 @@ export function useCoordinatorAssist({
           targetUnavailable
             ? isHubLocal
               ? isEn
-                ? 'Target session is unavailable. Opened a standalone Hub-local setup session with your request prefilled — press Send to start.'
-                : '指定会话当前不可用，已为你打开锁定 Hub 本机的独立配置会话并预填需求，确认后点发送即可开始。'
+                ? 'Target session is unavailable. Opened a standalone setup session (preselected for the Hub local device) with your request prefilled — press Send to start.'
+                : '指定会话当前不可用，已为你打开独立配置会话（默认预选 Hub 本机设备）并预填需求，确认后点发送即可开始。'
               : isEn
                 ? 'Target session is unavailable. Opened a standalone setup session with your request prefilled — press Send to start.'
                 : '指定会话当前不可用，已为你打开独立配置会话并预填需求，确认后点发送即可开始。'
             : isHubLocal
               ? isEn
-                ? 'Opened a standalone Hub-local setup session with your request prefilled — press Send to start.'
-                : '已为你打开锁定 Hub 本机的独立配置会话并预填需求，确认后点发送即可开始。'
+                ? 'Opened a standalone setup session (preselected for the Hub local device) with your request prefilled — press Send to start.'
+                : '已为你打开独立配置会话（默认预选 Hub 本机设备）并预填需求，确认后点发送即可开始。'
               : isEn
                 ? 'Opened a standalone setup session with your request prefilled — press Send to start.'
                 : '已为你打开独立配置会话并预填需求，确认后点发送即可开始。',

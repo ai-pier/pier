@@ -24,6 +24,7 @@ type CreationSeed = {
   cwd?: string;
   text?: string;
   pluginData?: Record<string, unknown>;
+  standalone?: boolean;
   preserveForm?: boolean;
   sourceSessionId?: string;
   lineageKind?: 'fork' | 'switch-runtime';
@@ -120,6 +121,7 @@ export function useWorkspaceNavigation({
           ? {
               ...prev,
               pluginData: seed.pluginData,
+              standalone: seed.standalone,
               ...(seed.text !== undefined ? { text: seed.text } : {}),
               ...(seed.sourceSessionId !== undefined
                 ? { sourceSessionId: seed.sourceSessionId }
@@ -136,6 +138,7 @@ export function useWorkspaceNavigation({
                 cwd: seed.cwd,
                 text: seed.text,
                 pluginData: seed.pluginData,
+                standalone: seed.standalone,
                 sourceSessionId: seed.sourceSessionId,
                 lineageKind: seed.lineageKind,
                 preserveForm: false,

@@ -28,6 +28,7 @@ export interface NewSessionEnvironmentProps {
   text: string;
   photosCount: number;
   pluginData: Record<string, unknown>;
+  standalone?: boolean;
   onChangeCwd(nextCwd: string): void;
   onChangeDevice(nextId: string): void;
   onToggleMcp(): void;
@@ -55,6 +56,7 @@ export function NewSessionEnvironment({
   text,
   photosCount,
   pluginData,
+  standalone,
   onChangeCwd,
   onChangeDevice,
   onToggleMcp,
@@ -274,6 +276,7 @@ export function NewSessionEnvironment({
                   supportsPierMcp,
                   deviceId: deviceId || undefined,
                   text,
+                  standalone,
                   enableMcp,
                   disableMcp,
                   setPluginData,
@@ -284,6 +287,7 @@ export function NewSessionEnvironment({
                 context={{
                   pluginData,
                   busy,
+                  standalone,
                   enableMcp,
                   setPluginData,
                 }}

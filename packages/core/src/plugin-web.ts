@@ -322,6 +322,8 @@ export interface PierWebSlotContexts {
     agent?: Agent;
     deviceId?: string;
     text?: string;
+    /** When true, the caller explicitly requested a standalone session detached from automatic grouping/binding. */
+    standalone?: boolean;
   };
   'settings.plugin': {
     isEn: boolean;
@@ -377,6 +379,8 @@ export interface PierWebSlotContexts {
     setPluginData(value: unknown): void;
     busy: boolean;
     enableMcp(): void;
+    /** When true, the caller explicitly requested a standalone session detached from automatic grouping/binding. */
+    standalone?: boolean;
   };
   'session-escape-actions': SessionEscapeActionsContext;
   'workbench.sidePane': PierSidePaneContext;
@@ -444,6 +448,8 @@ export interface PierWebPluginHost {
     enableMcp?: boolean;
     sourceSessionId?: string;
     deviceId?: string;
+    /** When true, requests a standalone session detached from automatic plugin grouping/binding. */
+    standalone?: boolean;
   }): void;
   refreshCatalog(): void;
   invalidate(): void;
@@ -463,13 +469,19 @@ export interface PierWebPluginHost {
   openView?: (view: PierHostViewTarget) => void;
   /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
   appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
-  /** Route a configuration or assist intent to the best available coordinator session (or open a new MCP-enabled session). Optional for backward compatibility with older Web hosts. */
+  /**
+   * Launch a setup/assist flow with an Agent. By default (when `targetSessionId` is omitted),
+   * opens a standalone new MCP-enabled session prefilled with the request instead of routing into
+   * an existing coordinator. Only when `targetSessionId` is explicitly supplied does it target
+   * that specific session (falling back to a standalone new session if unavailable). Optional for
+   * backward compatibility with older Web hosts.
+   */
   configureWithCoordinator?(
     request: PierCoordinatorAssistRequest,
   ): Promise<PierCoordinatorAssistResult>;
-  /** Register a priority coordinator session resolver (e.g. active orchestration session). Returns a disposer. Optional for backward compatibility with older Web hosts. */
+  /** Register a priority coordinator session resolver (kept for backward compatibility and explicit helpers). Returns a disposer. Optional for backward compatibility with older Web hosts. */
   registerCoordinatorResolver?(resolver: PierCoordinatorResolver): () => void;
-  /** Register a candidate eligibility filter that excludes sessions (e.g. archived bindings or managed child sessions) before priority ranking. Optional for backward compatibility with older Web hosts. */
+  /** Register a candidate eligibility filter applied when validating an explicitly targeted session (e.g. excluding archived bindings or managed child sessions). Optional for backward compatibility with older Web hosts. */
   registerCoordinatorCandidateFilter?(filter: PierCoordinatorCandidateFilter): () => void;
   /** Register a global workspace command available to the CommandBar palette and shortcut dispatcher. */
   registerCommand(command: PierWebCommand): () => void;

@@ -340,6 +340,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     });
     assert.equal(openedNew.length, 1);
     assert.equal(openedNew[0]?.enableMcp, true);
+    assert.equal(openedNew[0]?.standalone, true);
     assert.match(String(openedNew[0]?.initialText), /帮我配置飞书通知/);
     assert.match(String(openedNew[0]?.initialText), /当前状态：飞书尚未绑定/);
     assert.equal(drafts.length, 1);
@@ -424,6 +425,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
   assert.deepEqual(standaloneDefaultRes, { outcome: 'opened-new-session', delivery: 'draft' });
   assert.equal(defaultOpenedNew.length, 1);
   assert.equal(defaultOpenedNew[0]?.enableMcp, true);
+  assert.equal(defaultOpenedNew[0]?.standalone, true);
   assert.equal(fallbackDrafts.length, 0);
 
   const directRes = await executeDefaultCoordinatorAssist(
@@ -520,6 +522,23 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
   assert.equal(detectSensitiveSecret('App Secret: abcdef123456').matched, true);
   assert.equal(detectSensitiveSecret('access-token=tok_real_12345678').matched, true);
   assert.equal(detectSensitiveSecret('api key: secretVal9999').matched, true);
+  // Generic `token=` / `token:` credential assignments must also be blocked across prose & JSON/CLI.
+  assert.equal(detectSensitiveSecret('token=sk_1234567890abcdef').matched, true);
+  assert.equal(detectSensitiveSecret('请帮我配置 token=abc12345678，然后测试').matched, true);
+  assert.equal(detectSensitiveSecret('token: mySecretToken99').matched, true);
+  assert.equal(detectSensitiveSecret('token：abc12345678。').matched, true);
+  assert.equal(detectSensitiveSecret('{"token": "mySecretToken123"}').matched, true);
+  assert.equal(detectSensitiveSecret('pier auth --token mySecretToken123').matched, true);
+  // Normal natural-language mentions of "token" budgets/limits must NOT be false-flagged.
+  assert.equal(detectSensitiveSecret('请帮我配置 token 预算和提醒上限').matched, false);
+  assert.equal(detectSensitiveSecret('max tokens: 4096').matched, false);
+  assert.equal(detectSensitiveSecret('请帮我配置 token 限制').matched, false);
+  assert.equal(detectSensitiveSecret('Token: configure monthly usage limit').matched, false);
+  assert.equal(detectSensitiveSecret('token：请帮我检查每月消耗预算上限').matched, false);
+  assert.equal(detectSensitiveSecret('token: 10000000').matched, false);
+  assert.equal(detectSensitiveSecret('token=placeholder').matched, false);
+  assert.equal(detectSensitiveSecret('token=<your-token>').matched, false);
+  assert.equal(detectSensitiveSecret('token=$API_TOKEN').matched, false);
   assert.equal(
     detectSensitiveSecret('注意：API Key 和 App Secret 我会直接在本地页面表单填写，不发进聊天框')
       .matched,
@@ -658,6 +677,28 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
     assert.equal(resolverCalls, 0);
     assert.equal(drafts.length, 0);
 
+    const blockedGenericTokenIntent = await host.configureWithCoordinator({
+      capability: 'cron',
+      intent: '帮我配置定时任务 token=abc12345678',
+    });
+    assert.deepEqual(blockedGenericTokenIntent, { outcome: 'cancelled', reason: 'secret-blocked' });
+    const blockedGenericTokenTitle = await host.configureWithCoordinator({
+      capability: 'cron',
+      title: '配置 token: mySecretToken99',
+      intent: '帮我查看定时任务',
+    });
+    assert.deepEqual(blockedGenericTokenTitle, { outcome: 'cancelled', reason: 'secret-blocked' });
+    const blockedGenericTokenSummary = await host.configureWithCoordinator({
+      capability: 'cron',
+      intent: '帮我查看定时任务',
+      stateSummary: '{"token":"mySecretToken123"}',
+    });
+    assert.deepEqual(blockedGenericTokenSummary, {
+      outcome: 'cancelled',
+      reason: 'secret-blocked',
+    });
+    assert.equal(guardOpenedNew.length, 0);
+
     // Explicit targetSessionId routes directly to hubLocal and skips global plugin resolvers.
     const explicit = await host.configureWithCoordinator({
       capability: 'cron',
@@ -690,6 +731,7 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
     assert.deepEqual(defaultStandalone, { outcome: 'opened-new-session', delivery: 'draft' });
     assert.equal(guardOpenedNew.length, 2);
     assert.equal(guardOpenedNew.at(-1)?.deviceId, '');
+    assert.equal(guardOpenedNew.at(-1)?.standalone, true);
     assert.equal(drafts.length, 1);
   } finally {
     host.dispose();
