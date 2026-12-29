@@ -245,8 +245,8 @@ function errorMessageOf(error: unknown, isEn: boolean): string {
     if (typeof raw === 'string' && raw.trim()) return raw;
   }
   return isEn
-    ? 'Could not hand off to the coordinator right now.'
-    : '暂时无法交给主控处理，请稍后再试。';
+    ? 'Could not open an Agent setup session right now.'
+    : '暂时无法打开 Agent 配置会话，请稍后再试。';
 }
 
 export function PierAssistBar({
@@ -284,13 +284,13 @@ export function PierAssistBar({
 
   const resolvedTitle =
     title?.trim() ||
-    (isEn ? 'Let your coordinator configure this for you' : '告诉主控帮你配置，无需手填表单');
+    (isEn ? 'Configure with a new Agent session' : '用独立会话让 Agent 帮你配置，无需手填表单');
   const resolvedPlaceholder =
     placeholder?.trim() ||
     (isEn
       ? 'Describe what you want set up in plain language…'
       : '直接说想怎么配，例如：帮我检查并调整这里的默认设置…');
-  const resolvedSubmitLabel = submitLabel?.trim() || (isEn ? 'Ask Coordinator' : '交给主控');
+  const resolvedSubmitLabel = submitLabel?.trim() || (isEn ? 'Ask Agent' : '让 Agent 帮我配');
   const effectiveStateSummary = stateSummary ?? statusSummary;
   const controlsDisabled = disabled || pending;
   const invokeAssist =
@@ -329,8 +329,8 @@ export function PierAssistBar({
         } else if (result.reason === 'unavailable') {
           setError(
             isEn
-              ? 'Coordinator assist is unavailable in this host. Please use the manual controls.'
-              : '当前宿主暂不支持主控协助，请使用手动配置。',
+              ? 'Agent setup assist is unavailable in this host. Please use the manual controls.'
+              : '当前宿主暂不支持 Agent 协助配置，请使用手动配置。',
           );
         }
         return;
@@ -464,7 +464,9 @@ export function PierAssistBar({
 
       <form className="pier-assist-form" onSubmit={handleSubmit}>
         <label className="pier-assist-sr-only" htmlFor={inputId}>
-          {isEn ? 'Tell your coordinator what to configure' : '用自然语言描述你想怎么配置'}
+          {isEn
+            ? 'Describe what you want the Agent to configure'
+            : '用自然语言描述你想让 Agent 怎么配置'}
         </label>
         <input
           id={inputId}
@@ -485,7 +487,9 @@ export function PierAssistBar({
           disabled={controlsDisabled || !canInvoke || !inputText.trim()}
         >
           <AssistGlyph name="sparkles" />
-          <span>{pending ? (isEn ? 'Handing off…' : '正在交给主控…') : resolvedSubmitLabel}</span>
+          <span>
+            {pending ? (isEn ? 'Opening session…' : '正在打开会话…') : resolvedSubmitLabel}
+          </span>
         </button>
       </form>
 

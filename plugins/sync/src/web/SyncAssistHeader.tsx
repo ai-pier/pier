@@ -120,8 +120,8 @@ export function SyncAssistHeader({
       locale={isEn ? 'en' : 'zh'}
       title={
         isEn
-          ? 'Manage cross-device sync, conflicts, and Git backup with your coordinator'
-          : '告诉主控同步哪些配置、处理冲突或开启 Git 备份'
+          ? 'Manage cross-device sync, conflicts, and Git backup with a new Agent session'
+          : '用独立会话让 Agent 帮你同步配置、处理冲突或开启 Git 备份'
       }
       statusSummary={statusSummary}
       presets={presets}
@@ -130,7 +130,7 @@ export function SyncAssistHeader({
           ? 'e.g. Sync coding-style only to macOS devices'
           : '例：只把 coding-style 规则同步到 Mac 设备'
       }
-      submitLabel={isEn ? 'Ask Coordinator' : '交给主控'}
+      submitLabel={isEn ? 'Ask Agent' : '让 Agent 帮我配'}
       inputDelivery={isAdmin ? 'send-if-ready' : 'draft'}
       host={host}
       manualAction={

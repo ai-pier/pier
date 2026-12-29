@@ -396,16 +396,8 @@ export async function executeDefaultCoordinatorAssist(
     return { outcome: 'cancelled', reason: 'secret-blocked' };
   }
 
-  const resolved = resolveCoordinatorSession({
-    sessions: deps.sessions,
-    selectedSessionId: deps.selectedSessionId,
-    targetSessionId: request.targetSessionId,
-    targetScope: request.targetScope,
-    resolverCandidates: deps.resolverCandidates,
-    candidateFilters: deps.candidateFilters,
-  });
-
-  if (resolved.kind === 'cold-start') {
+  const explicitTargetId = request.targetSessionId?.trim();
+  const openStandaloneSession = (): PierCoordinatorAssistResult => {
     if (!deps.openNewSession) {
       return { outcome: 'cancelled', reason: 'unavailable' };
     }
@@ -416,9 +408,28 @@ export async function executeDefaultCoordinatorAssist(
       initialText: promptText,
     });
     return { outcome: 'opened-new-session', delivery: 'draft' };
+  };
+
+  // Default path: without an explicit targetSessionId, always open a standalone
+  // setup session instead of guessing or polluting an existing coordinator.
+  if (!explicitTargetId) {
+    return openStandaloneSession();
   }
 
-  const { session, tier } = resolved;
+  const explicitSession = deps.sessions.find(
+    (session) =>
+      session.id === explicitTargetId &&
+      isEligibleCoordinatorSession(session, {
+        targetScope: request.targetScope,
+        candidateFilters: deps.candidateFilters,
+      }),
+  );
+  if (!explicitSession) {
+    return openStandaloneSession();
+  }
+
+  const session = explicitSession;
+  const tier: CoordinatorResolutionTier = 'explicit';
   const sessionTitle = sessionDisplayTitle(session);
   const effectiveDelivery =
     requestedDelivery === 'send-if-ready' &&

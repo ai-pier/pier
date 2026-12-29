@@ -603,8 +603,8 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
               {filteredAssets.length === 0 && (
                 <div>
                   {t(
-                    '暂无纳管资产。可以在上方直接让主控帮你扫描并同步本机配置，或点右上角「手动新增资产」。',
-                    'No managed assets yet. Ask your coordinator above to scan and sync local configs, or click "Manual Add Asset".',
+                    '暂无纳管资产。可以在上方直接用独立会话让 Agent 帮你扫描并同步本机配置，或点右上角「手动新增资产」。',
+                    'No managed assets yet. Ask an Agent above to scan and sync local configs in a new session, or click "Manual Add Asset".',
                   )}
                 </div>
               )}

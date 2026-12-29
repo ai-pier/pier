@@ -237,7 +237,7 @@ export function createPierWebPluginHost(
     return executeDefaultCoordinatorAssist(normalized, {
       sessions: current.sessions,
       selectedSessionId: current.selectedSessionId,
-      resolverCandidates: registry.methods.resolveCoordinatorCandidates(normalized),
+      resolverCandidates: [],
       candidateFilters: [registry.methods.filterCoordinatorCandidate],
       principalRole: current.principalRole,
       locale: sidePaneContext?.locale,

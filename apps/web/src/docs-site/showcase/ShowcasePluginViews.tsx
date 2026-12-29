@@ -45,7 +45,9 @@ export function ShowcaseCronView({ ctx }: { ctx: PierWorkspaceViewContext }) {
     setJobs((prev) => [
       {
         id: newId,
-        name: isEn ? 'AI-Assisted Schedule (Created in 1 Line)' : '主控代配定时任务（一句话创建）',
+        name: isEn
+          ? 'AI-Assisted Schedule (Created in 1 Line)'
+          : 'Agent 辅助定时任务（一句话创建）',
         kind: 'cron',
         schedule: '0 9 * * 1-5',
         timezone: 'Asia/Shanghai',
@@ -54,20 +56,20 @@ export function ShowcaseCronView({ ctx }: { ctx: PierWorkspaceViewContext }) {
         prompt: request.intent,
         enabled: true,
         lastStatus: 'scheduled',
-        lastRunAt: isEn ? 'Just created' : '刚由主控代配',
+        lastRunAt: isEn ? 'Just created' : '刚由 Agent 创建',
         nextRunAt: isEn ? 'Tomorrow 09:00' : '明天 09:00',
       },
       ...prev,
     ]);
     setAssistNotice(
       isEn
-        ? 'Coordinator parsed your sentence and added the schedule without a form.'
-        : '主控已根据你的大白话自动落盘定时任务，无需手填 Cron 表单。',
+        ? 'Agent parsed your sentence and added the schedule without a form.'
+        : 'Agent 已根据你的大白话自动落盘定时任务，无需手填 Cron 表单。',
     );
     return {
       outcome: 'routed' as const,
       sessionId: SHOWCASE_MATTER_A_LEAD_ID,
-      message: isEn ? 'Schedule added by coordinator.' : '已由主控代配新增定时任务。',
+      message: isEn ? 'Schedule added by Agent.' : '已由 Agent 新增定时任务。',
     };
   };
 
@@ -112,8 +114,8 @@ export function ShowcaseCronView({ ctx }: { ctx: PierWorkspaceViewContext }) {
           locale={ctx.locale}
           title={
             isEn
-              ? 'Tell your coordinator what to schedule in plain language — zero form wall'
-              : '一句话加定时任务：用大白话描述巡检需求，告别复杂 Cron 表单'
+              ? 'Describe what to schedule in plain language — configure with a new Agent session'
+              : '用独立会话让 Agent 帮你加定时任务，告别复杂 Cron 表单'
           }
           presets={assistPresets}
           placeholder={
@@ -121,7 +123,7 @@ export function ShowcaseCronView({ ctx }: { ctx: PierWorkspaceViewContext }) {
               ? 'e.g. Summarize active matters every weekday at 9am'
               : '例：每天早 9 点汇总所有事项进展并发给我'
           }
-          submitLabel={isEn ? 'Ask Coordinator' : '交给主控代配'}
+          submitLabel={isEn ? 'Ask Agent' : '让 Agent 帮我配'}
           onAssist={handleSimulatedAssist}
         />
         {assistNotice && (

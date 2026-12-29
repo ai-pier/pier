@@ -219,17 +219,10 @@ test(
     const errors: string[] = [];
     const nativeDialogs: string[] = [];
     const unexpectedHttpErrors: string[] = [];
-    let allowSimulated502 = false;
-    const simulatedOperationLookups: string[] = [];
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
     page.on('response', (res) => {
       if (res.status() < 400) return;
       const pathname = new URL(res.url()).pathname;
-      if (allowSimulated502 && res.status() === 502) return;
-      if (allowSimulated502 && res.status() === 404 && pathname.startsWith('/api/operations/')) {
-        simulatedOperationLookups.push(pathname.slice('/api/operations/'.length));
-        return;
-      }
       if (
         res.status() === 404 &&
         (pathname === '/api/plugin-management' || pathname === '/api/runtime-management')
@@ -241,7 +234,7 @@ test(
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
       const text = msg.text();
-      if (text.includes('404 (Not Found)') || (allowSimulated502 && text.includes('502'))) return;
+      if (text.includes('404 (Not Found)')) return;
       errors.push(`console.error: ${text}`);
     });
     page.on('dialog', (dialog) => {
@@ -261,7 +254,8 @@ test(
       .locator('[data-testid="matter-focus-head"]', { hasText: 'Q1 架构升级' })
       .waitFor({ timeout: 10_000 });
 
-    // 1. Matters one-line quick create -> includes explicit selected sessionId, sends directly & closes drawer.
+    // 1. Matters one-line quick create -> opens a standalone new setup session with explicit selected
+    // sessionId in context, closes drawer, and NEVER pollutes the active matter coordinator.
     await page.getByTestId('create-matter-btn').click();
     const drawer = page.getByTestId('matter-drawer');
     await drawer.waitFor({ state: 'visible' });
@@ -272,16 +266,24 @@ test(
     await matterQuickAssist
       .locator('.pier-assist-input')
       .fill('帮我推进 Q1 性能优化，拆解目标并挂上当前会话');
-    await matterQuickAssist.getByRole('button', { name: '交给主控来建' }).click();
+    await matterQuickAssist.getByRole('button', { name: '让 Agent 帮我建' }).click();
     await drawer.waitFor({ state: 'detached', timeout: 8_000 });
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
     await page.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
-    assert.equal(fixture.sent.length, sentBeforeMatter + 1);
-    assert.equal(fixture.sent.at(-1)?.nativeId, 'matter-lead');
-    assert.match(fixture.sent.at(-1)?.text ?? '', /帮我推进 Q1 性能优化/);
-    assert.ok(
-      (fixture.sent.at(-1)?.text ?? '').includes(matterLeadId),
-      'Matter quick-create assist should pass explicit selected sessionId',
+    assert.match(
+      (await page.getByTestId('coordinator-assist-toast').textContent()) ?? '',
+      /独立配置会话/,
     );
+    assert.equal(fixture.sent.length, sentBeforeMatter);
+    const matterDraft = await readEditorText(page, 'home-prompt');
+    assert.match(matterDraft, /帮我推进 Q1 性能优化/);
+    assert.ok(
+      matterDraft.includes(matterLeadId),
+      'Matter quick-create assist should include selected sessionId in standalone draft context',
+    );
+    const hubDraftKey = (id: string) =>
+      `ai-pier.draft.acct:${encodeURIComponent(`${hub.hubId}/admin:admin`)}:${id}`;
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 
     // 2. Cron view: Desktop 1280x860 Light + Mobile 390x844 Dark screenshots, visual layout assertions,
     // secret hard-block, unconfirmed draft protection, and preset routing.
@@ -370,17 +372,14 @@ test(
     assert.equal(fixture.sent.length, sentBeforeSecret);
     await cronBar.locator('.pier-assist-input').fill('');
 
-    const hubDraftKey = (id: string) =>
-      `ai-pier.draft.acct:${encodeURIComponent(`${hub.hubId}/admin:admin`)}:${id}`;
-
-    // P1-06: Existing unconfirmed draft (requestId + failedSend) on target coordinator is protected fail-closed!
+    // P1-06: Existing unconfirmed draft (failedSend) on home-composer is protected fail-closed!
     const existingReqId = 'req-unconfirmed-protected-1234';
     await page.evaluate(
       ({ key, reqId }) => {
         localStorage.setItem(
           key,
           JSON.stringify({
-            text: '待核对的原消息',
+            text: '待核对的新建会话消息',
             requestId: reqId,
             failedSend: {
               message: '投递结果未确认',
@@ -391,121 +390,29 @@ test(
           }),
         );
       },
-      { key: hubDraftKey(matterLeadId), reqId: existingReqId },
+      { key: hubDraftKey('home-composer'), reqId: existingReqId },
     );
     await cronBar.locator('.pier-assist-input').fill('每天晚上 8 点检查构建');
     await cronBar.locator('.pier-assist-submit').click();
     await page.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
     assert.match(
       (await page.getByTestId('coordinator-assist-toast').textContent()) ?? '',
-      /未确认投递/,
+      /未确认的发送记录/,
     );
-    // Input must remain intact and target session's unconfirmed requestId must NOT be wiped!
+    // Input must remain intact and home-composer's unconfirmed requestId must NOT be wiped!
     assert.equal(await cronBar.locator('.pier-assist-input').inputValue(), '每天晚上 8 点检查构建');
     const preservedDraft = await page.evaluate((key) => {
       const raw = localStorage.getItem(key);
       return raw ? JSON.parse(raw) : null;
-    }, hubDraftKey(matterLeadId));
+    }, hubDraftKey('home-composer'));
     assert.equal(preservedDraft?.requestId, existingReqId);
     assert.equal(preservedDraft?.failedSend?.code, 'delivery_unknown');
-    assert.equal(preservedDraft?.text, '待核对的原消息');
+    assert.equal(preservedDraft?.text, '待核对的新建会话消息');
 
-    // Clear the seeded unconfirmed draft before testing delivery_unknown retention and preset routing.
-    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterLeadId));
+    // Clear the seeded unconfirmed draft before testing standalone Hub-local preset routing.
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 
-    // P1-05: Direct send hitting 502/delivery_unknown retains original requestId + failedSend (never plain draft).
-    allowSimulated502 = true;
-    await page.route(
-      `**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`,
-      async (route) => {
-        await route.fulfill({
-          status: 502,
-          contentType: 'application/json',
-          body: JSON.stringify({ code: 'delivery_unknown', message: '上游连接中断，结果未知' }),
-        });
-      },
-    );
-    await cronBar.getByRole('button', { name: '帮我梳理当前定时任务' }).click();
-    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
-    const recoveredDraft = await page.evaluate((key) => {
-      const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : null;
-    }, hubDraftKey(matterLeadId));
-    assert.ok(
-      typeof recoveredDraft?.requestId === 'string' && recoveredDraft.requestId.length >= 16,
-      `delivery_unknown must preserve original requestId in persisted draft (${JSON.stringify(recoveredDraft)})`,
-    );
-    assert.equal(recoveredDraft?.failedSend?.code, 'delivery_unknown');
-    assert.equal(recoveredDraft?.failedSend?.requestId, recoveredDraft?.requestId);
-    // Wait briefly so native composer recovery lookup finishes under allowSimulated502.
-    await page.waitForTimeout(150);
-    await page.unroute(`**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`);
-    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterLeadId));
-    allowSimulated502 = false;
-    assert.ok(
-      simulatedOperationLookups.includes(recoveredDraft.requestId),
-      `Expected native composer recovery to query /api/operations/${recoveredDraft.requestId}, got ${JSON.stringify(simulatedOperationLookups)}`,
-    );
-
-    // P1-4 (R2): Async direct-send ownership guard — if another tab writes a brand-new draft & requestId
-    // while api.send is in flight, direct send completion MUST NOT wipe the other tab's draft/requestId!
-    await page.setViewportSize({ width: 1280, height: 860 });
-    await page.locator('[data-workspace-view-tab="automations"]').click();
-    await page.getByTestId('cron-assist-bar').waitFor({ state: 'visible', timeout: 10_000 });
-    const otherTabReqId = randomUUID();
-    allowSimulated502 = true;
-    let interceptedSendCount = 0;
-    await page.route(
-      `**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`,
-      async (route) => {
-        interceptedSendCount += 1;
-        // Verify placeholder requestId was already persisted before network I/O settled!
-        const inFlightDraft = await page.evaluate((key) => {
-          const raw = localStorage.getItem(key);
-          return raw ? JSON.parse(raw) : null;
-        }, hubDraftKey(matterLeadId));
-        assert.ok(
-          typeof inFlightDraft?.requestId === 'string' && inFlightDraft.requestId.length >= 16,
-          'Expected persistent requestId placeholder before api.send settles',
-        );
-        // Simulate another browser tab overwriting the draft with a new user message + requestId mid-flight.
-        await page.evaluate(
-          ({ key, reqId }) => {
-            localStorage.setItem(
-              key,
-              JSON.stringify({ text: '另一标签页正在编辑的新草稿', requestId: reqId }),
-            );
-          },
-          { key: hubDraftKey(matterLeadId), reqId: otherTabReqId },
-        );
-        await route.continue();
-      },
-    );
-    await page
-      .getByTestId('cron-assist-bar')
-      .getByRole('button', { name: '帮我梳理当前定时任务' })
-      .click();
-    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
-    await page.waitForTimeout(150);
-    assert.equal(interceptedSendCount, 1);
-    const draftAfterRace = await page.evaluate((key) => {
-      const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : null;
-    }, hubDraftKey(matterLeadId));
-    assert.equal(draftAfterRace?.requestId, otherTabReqId);
-    assert.equal(draftAfterRace?.text, '另一标签页正在编辑的新草稿');
-    await page.unroute(`**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`);
-    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterLeadId));
-    allowSimulated502 = false;
-
-    // P1-08: Stale localStorage pointing to Matter A must NOT hijack URL deep-link to Matter B's coordinator!
-    await page.evaluate(
-      ({ staleMatterId }) => {
-        localStorage.setItem('pier.matters.sidebar.scope.v1', staleMatterId);
-        localStorage.setItem('pier.matters.sidebar.drill.v1', staleMatterId);
-      },
-      { staleMatterId: seededMatter.id },
-    );
+    // Clicking a Cron preset opens a standalone Hub-local setup session without touching matterLeadId or matterBLeadId.
     await page.setViewportSize({ width: 1280, height: 860 });
     await page.goto(
       `${baseUrl}/#token=${encodeURIComponent(hub.masterToken)}&session=${encodeURIComponent(matterBLeadId)}`,
@@ -513,22 +420,22 @@ test(
     await page.waitForSelector('[data-testid="reply-input"]', { timeout: 10_000 });
     await page.locator('[data-workspace-view-tab="automations"]').click();
     await page.getByTestId('cron-assist-bar').waitFor({ state: 'visible', timeout: 10_000 });
+    const sentBeforeCron = fixture.sent.length;
     await page
       .getByTestId('cron-assist-bar')
       .getByRole('button', { name: '每天早 9 点汇总进展' })
       .click();
-    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
-    assert.ok(
-      page.url().includes(encodeURIComponent(matterBLeadId)),
-      `Expected URL deep-linked Matter B coordinator (${matterBLeadId}) to win over stale localStorage Matter A, got ${page.url()}`,
-    );
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
     await page.waitForTimeout(120);
-    const cronDraft = await readEditorText(page, 'reply-input');
+    assert.equal(fixture.sent.length, sentBeforeCron);
+    const cronDraft = await readEditorText(page, 'home-prompt');
     assert.match(cronDraft, /每天早上 9 点汇总项目进展/);
     assert.match(cronDraft, /当前状态：/);
-    assert.equal(await isEditorFocused(page, 'reply-input'), true);
-
-    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterBLeadId));
+    assert.match(
+      (await page.getByTestId('coordinator-assist-toast').textContent()) ?? '',
+      /锁定 Hub 本机的独立配置会话/,
+    );
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 
     // 3. Settings page at Mobile 390x844 Light -> verify compact PierAssistBar + honest P2-06 preset + capture screenshot
     await page.setViewportSize({ width: 390, height: 844 });
@@ -577,13 +484,12 @@ test(
     );
     await assertCleanViewport(page, 'notify-desktop-light');
 
-    // Click Notify preset -> switches back to active Matter coordinator with prefilled draft
+    // Click Notify preset -> opens a standalone Hub-local setup session with prefilled draft
     await notifyBar.getByRole('button', { name: '只提醒审批和提问' }).click();
-    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
-    assert.ok(page.url().includes(encodeURIComponent(matterLeadId)));
-    const notifyDraft = await readEditorText(page, 'reply-input');
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    const notifyDraft = await readEditorText(page, 'home-prompt');
     assert.match(notifyDraft, /pier notify config set/);
-    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterLeadId));
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 
     // 5. Sync settings panel at Desktop 1280x860 Dark -> screenshot, P2-08 collapse preserves editor draft,
     // and P1-09 pausing device clears active plan!
@@ -771,8 +677,8 @@ test(
     await toast.waitFor({ state: 'visible' });
     assert.match((await toast.textContent()) ?? '', /Hub 本机/);
 
-    // P2-9 (R2): When initial /api/sessions fails (catalog.data === undefined), MUST NOT enter
-    // 0-session cold start and MUST NOT modify existing Home draft!
+    // Standalone setup does NOT depend on /api/sessions catalog; even when /api/sessions returns 503,
+    // clicking a default assist preset opens home-composer and preserves existing Home draft text!
     const failedCatalogPage = await browser.newPage({
       viewport: { width: 1280, height: 860 },
       locale: 'zh-CN',
@@ -791,26 +697,24 @@ test(
     await failedCatalogPage.evaluate(() => {
       localStorage.setItem(
         'ai-pier.draft.home-composer',
-        JSON.stringify({ text: '切勿被失败目录覆盖的首页草稿' }),
+        JSON.stringify({ text: '切勿被覆盖的既有首页草稿' }),
       );
     });
     const failedPluginsBar = failedCatalogPage.getByTestId('plugins-assist-bar');
     await failedPluginsBar.waitFor({ state: 'visible', timeout: 10_000 });
     await failedCatalogPage.waitForTimeout(200);
     await failedPluginsBar.getByRole('button', { name: '帮我安装或更新指定插件' }).click();
+    await failedCatalogPage
+      .getByTestId('home-composer')
+      .waitFor({ state: 'visible', timeout: 10_000 });
     await failedCatalogPage.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
     assert.match(
       (await failedCatalogPage.getByTestId('coordinator-assist-toast').textContent()) ?? '',
-      /正在加载会话列表/,
+      /锁定 Hub 本机的独立配置会话/,
     );
-    // Home composer stays hidden inside <Activity mode="hidden"> — view remains on ?view=plugins!
-    assert.equal(await failedCatalogPage.getByTestId('home-composer').isVisible(), false);
-    assert.ok(failedCatalogPage.url().includes('view=plugins'));
-    const untouchedHomeDraft = await failedCatalogPage.evaluate(() => {
-      const raw = localStorage.getItem('ai-pier.draft.home-composer');
-      return raw ? JSON.parse(raw) : null;
-    });
-    assert.equal(untouchedHomeDraft?.text, '切勿被失败目录覆盖的首页草稿');
+    const mergedHomeDraft = await readEditorText(failedCatalogPage, 'home-prompt');
+    assert.match(mergedHomeDraft, /切勿被覆盖的既有首页草稿/);
+    assert.match(mergedHomeDraft, /pier plugin/);
 
     assert.deepEqual(errors, []);
   },

@@ -12,10 +12,11 @@ import {
   canDirectSendForTier,
   detectSensitiveSecretInRequest,
   formatCoordinatorAssistPrompt,
+  isEligibleCoordinatorSession,
   isSessionIdleForDirectSend,
   PierClientError,
-  resolveCoordinatorSession,
   sessionDisplayTitle,
+  type CoordinatorResolutionTier,
   type PierClient,
   type PierWorkspace,
 } from '@ai-pier/sdk';
@@ -92,7 +93,6 @@ export function useCoordinatorAssist({
   lifecycle,
   sessions,
   catalogLoaded = true,
-  selectedSessionId,
   demo = false,
   workspaceInfo,
   locale,
@@ -179,17 +179,19 @@ export function useCoordinatorAssist({
       const trimmedIntent = request.intent.trim();
       if (!trimmedIntent) return { outcome: 'cancelled' };
 
-      // 1. Hard-block secrets across ALL request fields before touching resolvers, drafts, overlays, or network.
+      // 1. Hard-block secrets across ALL request fields before touching drafts, overlays, or network.
       if (detectSensitiveSecretInRequest({ ...request, intent: trimmedIntent }).matched) {
         return { outcome: 'cancelled', reason: 'secret-blocked' };
       }
 
-      // 2. Host locks delivery before invoking any plugin resolver.
+      // 2. Host locks delivery before resolving target session.
       const requestedDelivery: 'draft' | 'send-if-ready' =
         request.delivery === 'send-if-ready' ? 'send-if-ready' : 'draft';
+      const explicitTargetId = request.targetSessionId?.trim();
 
-      // 3. Avoid misclassifying an uninitialized or failed catalog fetch as 0-session cold start.
-      if (!catalogLoaded && sessions.length === 0) {
+      // 3. Only wait for the session catalog when targeting an explicit session ID;
+      // default standalone setup sessions do not depend on existing session listings.
+      if (explicitTargetId && !catalogLoaded && sessions.length === 0) {
         showNotice(
           'info',
           isEn
@@ -236,22 +238,7 @@ export function useCoordinatorAssist({
         return { outcome: 'cancelled', reason: 'secret-blocked' };
       }
 
-      const candidateFilters = context.filterCoordinatorCandidate
-        ? [context.filterCoordinatorCandidate]
-        : undefined;
-
-      const resolved = resolveCoordinatorSession({
-        sessions,
-        selectedSessionId,
-        targetSessionId: request.targetSessionId,
-        targetScope: request.targetScope,
-        resolverCandidates: request.targetSessionId?.trim()
-          ? []
-          : context.resolveCoordinatorCandidates(request),
-        candidateFilters,
-      });
-
-      if (resolved.kind === 'cold-start') {
+      const openStandaloneSession = (targetUnavailable: boolean): PierCoordinatorAssistResult => {
         const homeDraftId = demo ? 'home-composer.demo' : 'home-composer';
         const pendingKey = demo ? draftKey + '.demo' : draftKey;
         const existingHome = loadDraft(homeDraftId);
@@ -288,20 +275,51 @@ export function useCoordinatorAssist({
           loadFromHomeDraft: true,
         });
         closeOverlays();
+        const isHubLocal = request.targetScope === 'hub-local';
         showNotice(
           'info',
-          request.targetScope === 'hub-local'
-            ? isEn
-              ? 'No eligible Hub-local session yet. Opened a Hub-local coordinator chat with your request prefilled — press Send to start.'
-              : '当前 Hub 本机暂无合格会话，已为你打开锁定 Hub 本机的新主控对话并预填需求，确认后点发送即可开始。'
-            : isEn
-              ? 'No active session yet. Opened a new coordinator chat with your request prefilled — press Send to start.'
-              : '尚未创建会话，已为你打开支持主控的新对话并预填需求，确认后点发送即可开始。',
+          targetUnavailable
+            ? isHubLocal
+              ? isEn
+                ? 'Target session is unavailable. Opened a standalone Hub-local setup session with your request prefilled — press Send to start.'
+                : '指定会话当前不可用，已为你打开锁定 Hub 本机的独立配置会话并预填需求，确认后点发送即可开始。'
+              : isEn
+                ? 'Target session is unavailable. Opened a standalone setup session with your request prefilled — press Send to start.'
+                : '指定会话当前不可用，已为你打开独立配置会话并预填需求，确认后点发送即可开始。'
+            : isHubLocal
+              ? isEn
+                ? 'Opened a standalone Hub-local setup session with your request prefilled — press Send to start.'
+                : '已为你打开锁定 Hub 本机的独立配置会话并预填需求，确认后点发送即可开始。'
+              : isEn
+                ? 'Opened a standalone setup session with your request prefilled — press Send to start.'
+                : '已为你打开独立配置会话并预填需求，确认后点发送即可开始。',
         );
         return { outcome: 'opened-new-session', delivery: 'draft' };
+      };
+
+      // Default path: open a standalone new session unless caller explicitly specifies targetSessionId.
+      if (!explicitTargetId) {
+        return openStandaloneSession(false);
       }
 
-      const { session, tier } = resolved;
+      const candidateFilters = context.filterCoordinatorCandidate
+        ? [context.filterCoordinatorCandidate]
+        : undefined;
+      const explicitSession = sessions.find(
+        (session) =>
+          session.id === explicitTargetId &&
+          isEligibleCoordinatorSession(session, {
+            targetScope: request.targetScope,
+            candidateFilters,
+          }),
+      );
+
+      if (!explicitSession) {
+        return openStandaloneSession(true);
+      }
+
+      const session = explicitSession;
+      const tier: CoordinatorResolutionTier = 'explicit';
       const sessionTitle = sessionDisplayTitle(session);
 
       // 5. Fail closed if the target composer holds an unconfirmed/recovering message.
@@ -466,7 +484,6 @@ export function useCoordinatorAssist({
       isEn,
       locale,
       openNewSession,
-      selectedSessionId,
       selectSession,
       sessions,
       showNotice,

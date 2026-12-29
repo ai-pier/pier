@@ -318,8 +318,8 @@ function PluginManagerPanel({
           skillHint="ai-pier"
           locale={locale}
           title={pick(
-            '告诉主控想要什么能力，帮你挑插件并一键安装启用',
-            'Tell your coordinator what you need — it picks and installs plugins for you',
+            '用独立会话让 Agent 帮你挑插件并一键安装启用',
+            'Tell an Agent what you need — configure and install plugins in a new session',
           )}
           statusSummary={pluginAssistSummary}
           presets={pluginAssistPresets}
@@ -327,7 +327,7 @@ function PluginManagerPanel({
             '例：帮我挑并安装适合当前项目的扩展插件',
             'e.g. Pick and install a plugin for my workflow',
           )}
-          submitLabel={pick('交给主控', 'Ask Coordinator')}
+          submitLabel={pick('让 Agent 帮我配', 'Ask Agent')}
           inputDelivery="send-if-ready"
           onAssist={handleAssist}
         />

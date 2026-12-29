@@ -311,7 +311,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
   try {
     await host.ready;
 
-    // Level 1: explicit targetSessionId wins over resolver.
+    // Level 1: explicit targetSessionId routes directly to the specified session.
     const r1 = await pluginBridge.configureWithCoordinator!({
       capability: 'notify',
       intent: '帮我检查通知配置',
@@ -327,38 +327,39 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     assert.equal(drafts.at(-1)?.sessionId, explicitTarget.id);
     assert.equal(drafts.at(-1)?.focus, true);
 
-    // Level 2: registered resolver wins over recent read-write; broken resolver is isolated.
+    // Default (no targetSessionId): opens a standalone new session even when active coordinators
+    // and registered resolvers exist, never polluting existing sessions or invoking resolvers.
     const r2 = await pluginBridge.configureWithCoordinator!({
       capability: 'notify',
       intent: '帮我配置飞书通知',
       stateSummary: '飞书尚未绑定',
     });
     assert.deepEqual(r2, {
-      outcome: 'routed',
+      outcome: 'opened-new-session',
       delivery: 'draft',
-      sessionId: olderRw.id,
-      sessionTitle: olderRw.title,
     });
-    assert.ok(
-      host.failures.some(
-        (f) => f.pluginId === 'broken-resolver' && f.phase === 'coordinatorResolver',
-      ),
-    );
+    assert.equal(openedNew.length, 1);
+    assert.equal(openedNew[0]?.enableMcp, true);
+    assert.match(String(openedNew[0]?.initialText), /帮我配置飞书通知/);
+    assert.match(String(openedNew[0]?.initialText), /当前状态：飞书尚未绑定/);
+    assert.equal(drafts.length, 1);
 
-    // After disposing resolver, Level 3 picks most recently active read-write session.
+    // Explicit archived/ineligible targetSessionId falls back safely to a standalone new session
+    // instead of guessing another unrelated session.
     releaseResolver();
     const r3 = await host.configureWithCoordinator({
       capability: 'notify',
+      targetSessionId: archived.id,
       intent: '只开启审批通知',
     });
     assert.deepEqual(r3, {
-      outcome: 'routed',
+      outcome: 'opened-new-session',
       delivery: 'draft',
-      sessionId: newerRw.id,
-      sessionTitle: 'Active Lead',
     });
+    assert.equal(openedNew.length, 2);
+    assert.equal(drafts.length, 1);
 
-    // Level 4: 0 eligible sessions -> smoothly opens new MCP-enabled session with prefilled intent.
+    // 0 eligible sessions -> smoothly opens new MCP-enabled session with prefilled intent.
     state = { ...state, sessions: [archived], selectedSessionId: undefined };
     const r4 = await host.configureWithCoordinator({
       capability: 'sync',
@@ -367,11 +368,11 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
       stateSummary: '尚未添加同步资产',
     });
     assert.deepEqual(r4, { outcome: 'opened-new-session', delivery: 'draft' });
-    assert.equal(openedNew.length, 1);
-    assert.equal(openedNew[0]?.enableMcp, true);
-    assert.equal(openedNew[0]?.titleHint, '配置跨设备同步');
-    assert.match(String(openedNew[0]?.initialText), /帮我开启 Mac 和 Linux 之间的记忆同步/);
-    assert.match(String(openedNew[0]?.initialText), /当前状态：尚未添加同步资产/);
+    assert.equal(openedNew.length, 3);
+    assert.equal(openedNew[2]?.enableMcp, true);
+    assert.equal(openedNew[2]?.titleHint, '配置跨设备同步');
+    assert.match(String(openedNew[2]?.initialText), /帮我开启 Mac 和 Linux 之间的记忆同步/);
+    assert.match(String(openedNew[2]?.initialText), /当前状态：尚未添加同步资产/);
 
     // Blank intent returns cancelled without touching UI.
     assert.deepEqual(await host.configureWithCoordinator({ capability: 'sync', intent: '   ' }), {
@@ -381,10 +382,12 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     host.dispose();
   }
 
-  // delivery='send-if-ready': sends directly ONLY for explicit or resolver-selected idle coordinators;
-  // generic recent-rw fallback always downgrades to draft so unrelated sessions are never interrupted.
+  // Without targetSessionId, executeDefaultCoordinatorAssist ALWAYS opens a standalone new session
+  // (never auto-sends to an existing session). With explicit targetSessionId, delivery='send-if-ready'
+  // sends directly to an idle target and falls back to draft when busy or when send fails.
   const sentMessages: Array<{ sessionId: string; text: string }> = [];
   const fallbackDrafts: PierComposerContextPayload[] = [];
+  const defaultOpenedNew: Array<Record<string, unknown>> = [];
   const idleSession = makeSession({
     id: 'sess-idle',
     title: 'Idle Coordinator',
@@ -398,36 +401,41 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     activity: { state: 'running' },
   });
 
-  const genericDowngradeRes = await executeDefaultCoordinatorAssist(
+  const standaloneDefaultRes = await executeDefaultCoordinatorAssist(
     {
       capability: 'notify',
-      intent: '通用会话应降级草稿',
+      intent: '未指定目标会话应走独立新建会话',
       delivery: 'send-if-ready',
     },
     {
       sessions: [idleSession],
-      resolverCandidates: [],
+      resolverCandidates: [idleSession.id],
+      openNewSession: (opts) => {
+        defaultOpenedNew.push((opts ?? {}) as Record<string, unknown>);
+      },
       sendMessage: async () => {
-        throw new Error('generic recent-rw fallback must not auto-send');
+        throw new Error('default standalone assist must not auto-send to an existing session');
       },
       appendComposerContext: (payload) => {
         fallbackDrafts.push(payload);
       },
     },
   );
-  assert.equal(genericDowngradeRes.outcome, 'routed');
-  assert.equal(genericDowngradeRes.delivery, 'draft');
-  assert.equal(fallbackDrafts.length, 1);
+  assert.deepEqual(standaloneDefaultRes, { outcome: 'opened-new-session', delivery: 'draft' });
+  assert.equal(defaultOpenedNew.length, 1);
+  assert.equal(defaultOpenedNew[0]?.enableMcp, true);
+  assert.equal(fallbackDrafts.length, 0);
 
   const directRes = await executeDefaultCoordinatorAssist(
     {
       capability: 'notify',
+      targetSessionId: idleSession.id,
       intent: '检查通知状态',
       delivery: 'send-if-ready',
     },
     {
       sessions: [idleSession],
-      resolverCandidates: [idleSession.id],
+      resolverCandidates: [],
       sendMessage: async (sessionId, text) => {
         sentMessages.push({ sessionId, text });
       },
@@ -440,18 +448,19 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
   assert.equal(directRes.delivery, 'sent');
   assert.equal(sentMessages.length, 1);
   assert.equal(sentMessages[0]?.sessionId, 'sess-idle');
-  assert.equal(fallbackDrafts.length, 1);
+  assert.equal(fallbackDrafts.length, 0);
 
-  // Busy target falls back to draft without losing text.
+  // Busy explicit target falls back to draft without losing text.
   const busyRes = await executeDefaultCoordinatorAssist(
     {
       capability: 'notify',
+      targetSessionId: busySession.id,
       intent: '忙碌时不要丢文案',
       delivery: 'send-if-ready',
     },
     {
       sessions: [busySession],
-      resolverCandidates: [busySession.id],
+      resolverCandidates: [],
       sendMessage: async () => {
         throw new Error('should not be called while running');
       },
@@ -462,20 +471,21 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
   );
   assert.equal(busyRes.outcome, 'routed');
   assert.equal(busyRes.delivery, 'draft');
-  assert.equal(fallbackDrafts.length, 2);
-  assert.equal(fallbackDrafts[1]?.sessionId, 'sess-busy');
-  assert.equal(fallbackDrafts[1]?.text, '忙碌时不要丢文案');
+  assert.equal(fallbackDrafts.length, 1);
+  assert.equal(fallbackDrafts[0]?.sessionId, 'sess-busy');
+  assert.equal(fallbackDrafts[0]?.text, '忙碌时不要丢文案');
 
-  // Send failure also falls back safely to composer draft.
+  // Send failure on explicit target also falls back safely to composer draft.
   const failFallbackRes = await executeDefaultCoordinatorAssist(
     {
       capability: 'notify',
+      targetSessionId: idleSession.id,
       intent: '发送失败回退草稿',
       delivery: 'send-if-ready',
     },
     {
       sessions: [idleSession],
-      resolverCandidates: [idleSession.id],
+      resolverCandidates: [],
       sendMessage: async () => {
         throw new Error('session read-only');
       },
@@ -486,8 +496,8 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
   );
   assert.equal(failFallbackRes.outcome, 'routed');
   assert.equal(failFallbackRes.delivery, 'draft');
-  assert.equal(fallbackDrafts.length, 3);
-  assert.equal(fallbackDrafts[2]?.text, '发送失败回退草稿');
+  assert.equal(fallbackDrafts.length, 2);
+  assert.equal(fallbackDrafts[1]?.text, '发送失败回退草稿');
 });
 
 test('Coordinator assist security & boundary invariants: hub-local scope, secret blocking, frozen resolver context, candidate filters, and honest SDK unavailability', async () => {
@@ -578,11 +588,11 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
     { kind: 'cold-start', tier: 'cold-start' },
   );
 
-  // 3. Frozen minimal resolver context, skip resolver when targetSessionId is explicit,
-  // candidate filter excludes managed child sessions, and secret hard-blocks BEFORE resolver runs.
+  // 3. Default standalone routing skips global resolvers, candidate filter excludes managed child
+  // sessions even when explicitly targeted, and secret hard-blocks BEFORE any action runs.
   let resolverCalls = 0;
-  let capturedResolverCtx: Record<string, unknown> | undefined;
   const drafts: PierComposerContextPayload[] = [];
+  const guardOpenedNew: Array<Record<string, unknown>> = [];
   const client = new PierClient({ fetch: async () => Response.json([]) });
   const host = createPierWebPluginHost(client, {
     actions: {
@@ -595,6 +605,9 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
       appendComposerContext: (payload) => {
         drafts.push(payload);
       },
+      openNewSession: (opts) => {
+        guardOpenedNew.push((opts ?? {}) as Record<string, unknown>);
+      },
       selectSession: () => {},
     },
     builtinPlugins: [
@@ -604,7 +617,6 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
           plugin.registerCoordinatorCandidateFilter?.((s) => s.id !== managedChild.id);
           plugin.registerCoordinatorResolver?.((ctx) => {
             resolverCalls += 1;
-            capturedResolverCtx = ctx as Record<string, unknown>;
             assert.equal(Object.isFrozen(ctx), true);
             assert.equal('intent' in ctx, false);
             assert.equal('stateSummary' in ctx, false);
@@ -646,7 +658,7 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
     assert.equal(resolverCalls, 0);
     assert.equal(drafts.length, 0);
 
-    // Explicit targetSessionId skips global plugin resolvers entirely.
+    // Explicit targetSessionId routes directly to hubLocal and skips global plugin resolvers.
     const explicit = await host.configureWithCoordinator({
       capability: 'cron',
       targetScope: 'hub-local',
@@ -654,18 +666,31 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
       intent: '查看定时任务',
     });
     assert.equal(explicit.outcome, 'routed');
+    assert.equal(explicit.sessionId, hubLocal.id);
     assert.equal(resolverCalls, 0);
 
-    // Candidate filter excludes managedChild even if resolver returns it, routing cleanly to hubLocal.
-    const filtered = await host.configureWithCoordinator({
+    // Explicit target excluded by candidate filter falls back cleanly to standalone Hub-local session.
+    const filteredExplicit = await host.configureWithCoordinator({
+      capability: 'cron',
+      targetScope: 'hub-local',
+      targetSessionId: managedChild.id,
+      intent: '列出所有定时任务',
+    });
+    assert.equal(resolverCalls, 0);
+    assert.deepEqual(filteredExplicit, { outcome: 'opened-new-session', delivery: 'draft' });
+    assert.equal(guardOpenedNew.at(-1)?.deviceId, '');
+
+    // Default (no targetSessionId) opens a standalone Hub-local session without touching hubLocal.
+    const defaultStandalone = await host.configureWithCoordinator({
       capability: 'cron',
       targetScope: 'hub-local',
       intent: '列出所有定时任务',
     });
-    assert.equal(resolverCalls, 1);
-    assert.deepEqual(capturedResolverCtx, { capability: 'cron', targetScope: 'hub-local' });
-    assert.equal(filtered.outcome, 'routed');
-    assert.equal(filtered.sessionId, hubLocal.id);
+    assert.equal(resolverCalls, 0);
+    assert.deepEqual(defaultStandalone, { outcome: 'opened-new-session', delivery: 'draft' });
+    assert.equal(guardOpenedNew.length, 2);
+    assert.equal(guardOpenedNew.at(-1)?.deviceId, '');
+    assert.equal(drafts.length, 1);
   } finally {
     host.dispose();
   }
@@ -707,6 +732,7 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
     assert.deepEqual(
       await hostWithoutComposer.configureWithCoordinator({
         capability: 'sync',
+        targetSessionId: hubLocal.id,
         intent: '帮我检查同步状态',
       }),
       { outcome: 'cancelled', reason: 'unavailable' },
@@ -1103,7 +1129,7 @@ test('PierAssistBar renders cleanly, handles presets/input/manual slot, and pass
   // Custom natural-language input submit emits send-if-ready and clears on success.
   const input = page.getByPlaceholder('直接说想怎么配，例如：只在需要我审批时发飞书通知…');
   await input.fill('每天提醒我审批和飞书消息');
-  await page.getByRole('button', { name: '交给主控' }).click();
+  await page.getByRole('button', { name: '让 Agent 帮我配' }).click();
   assert.equal(await input.inputValue(), '');
 
   // Failed assist keeps user input intact and surfaces role="alert".
@@ -1121,7 +1147,7 @@ test('PierAssistBar renders cleanly, handles presets/input/manual slot, and pass
     (window as unknown as { __setNextOutcome(v: string): void }).__setNextOutcome('routed'),
   );
   await input.fill('帮我用 key sk-proj-1234567890abcdefghij 配置');
-  await page.getByRole('button', { name: '交给主控' }).click();
+  await page.getByRole('button', { name: '让 Agent 帮我配' }).click();
   await page.getByRole('alert').waitFor();
   assert.match((await page.getByRole('alert').textContent()) ?? '', /疑似密钥/);
   assert.equal(await input.inputValue(), '帮我用 key sk-proj-1234567890abcdefghij 配置');

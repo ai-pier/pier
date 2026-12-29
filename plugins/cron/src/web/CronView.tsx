@@ -610,8 +610,8 @@ export function CronView({
             <h1 className="pier-cron-title">{isEn ? 'Automations' : '定时任务'}</h1>
             <p className="pier-cron-subtitle">
               {isEn
-                ? 'Review scheduled tasks, toggle them in one click, or let your coordinator set up new schedules in plain language.'
-                : '一眼掌控所有定时任务状态与一键启停，复杂周期与目标直接交给主控代配。'}
+                ? 'Review scheduled tasks, toggle them in one click, or open a new Agent session to set up schedules in plain language.'
+                : '一眼掌控所有定时任务状态与一键启停，复杂周期与目标直接用独立会话让 Agent 帮你配好。'}
             </p>
           </div>
           <div className="pier-cron-header-actions">
@@ -723,8 +723,8 @@ export function CronView({
             <p className="pier-cron-empty-desc">
               {jobs.length === 0
                 ? isEn
-                  ? 'Pick a quick scenario above or tell your coordinator in plain language — or open the manual editor anytime.'
-                  : '在上方点选常用场景或直接一句话告诉主控即可设好，也可以随时打开手动表单精细配置。'
+                  ? 'Pick a quick scenario above or tell an Agent in plain language — or open the manual editor anytime.'
+                  : '在上方点选常用场景或直接一句话告诉 Agent 即可设好，也可以随时打开手动表单精细配置。'
                 : isEn
                   ? 'Try switching the status filter above to view paused or active tasks.'
                   : '切换上方状态筛选即可查看全部定时任务。'}

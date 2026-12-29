@@ -116,15 +116,15 @@ export function NotifyAssistHeader({
       locale={isEn ? 'en' : 'zh'}
       title={
         isEn
-          ? 'Configure alerts and anti-disturbance rules with your coordinator'
-          : '告诉主控怎么发提醒，免打扰与通知渠道一键代配'
+          ? 'Configure alerts and anti-disturbance rules with a new Agent session'
+          : '用独立会话让 Agent 帮你配置提醒、免打扰与通知渠道'
       }
       statusSummary={statusSummary}
       presets={presets}
       placeholder={
         isEn ? 'e.g. Only ping me for approvals and escalations' : '例：只在审批或升级拍板时提醒我'
       }
-      submitLabel={isEn ? 'Ask Coordinator' : '交给主控'}
+      submitLabel={isEn ? 'Ask Agent' : '让 Agent 帮我配'}
       inputDelivery="draft"
       host={host}
     />
