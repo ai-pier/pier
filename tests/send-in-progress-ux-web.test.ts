@@ -25,7 +25,14 @@ import {
 } from '../apps/web/src/composer-failed-send.ts';
 import { deriveComposerRecovery } from '../apps/web/src/composer-recovery.ts';
 import { deriveComposerQueueState } from '../apps/web/src/composer-send-state.ts';
-import { parseFailedSend, type Draft } from '../apps/web/src/draft-schema.ts';
+import {
+  parseDraftRecord,
+  parseFailedSend,
+  parsePendingReconciles,
+  upsertPendingReconcile,
+  type Draft,
+  type PendingReconcileRecord,
+} from '../apps/web/src/draft-schema.ts';
 import { resolveForcedQueueDelivery } from '../apps/web/src/reply-submission.ts';
 import {
   SEND_IN_PROGRESS_CODE,
@@ -146,6 +153,24 @@ test('frontend unit: sameOperation delivery_unknown, recovery state machine, non
     afterCancel.pendingReconciles?.map((item) => item.requestId),
     ['req-earlier-unknown', 'req-cancelled-orig'],
   );
+
+  // 4b. R4 regression: NEVER silently evict earlier unacknowledged unknown records on the 21st+ cancellation
+  let many: PendingReconcileRecord[] = Array.from({ length: 20 }, (_, idx) => ({
+    requestId: `req-u-${String(idx + 1).padStart(2, '0')}`,
+    at: 1000 + idx,
+    state: 'unknown',
+  }));
+  many = upsertPendingReconcile(many, { requestId: 'req-21', at: 2000, state: 'submitted' });
+  assert.equal(many.length, 21);
+  assert.equal(many[0]?.requestId, 'req-u-01');
+  const reparsedMany = parsePendingReconciles(JSON.parse(JSON.stringify(many)));
+  assert.equal(reparsedMany?.length, 21);
+  assert.equal(reparsedMany?.[0]?.requestId, 'req-u-01');
+  const reparsedDraft = parseDraftRecord(
+    JSON.stringify({ text: 'keep me', pendingReconciles: many }),
+  );
+  assert.equal(reparsedDraft?.pendingReconciles?.length, 21);
+  assert.equal(reparsedDraft?.pendingReconciles?.[0]?.requestId, 'req-u-01');
 
   const cancelled = buildCancelledInProgressFailedSend(
     { kind: 'message', recordedAt: new Date(Date.now() - 12_000).toISOString() },
@@ -473,6 +498,151 @@ test(
       releaseHeldSend?.();
       await replyInput.fill('');
     }
+
+    // ---- Scenario 2d (R4 #1): 20 pre-existing unknown records + 21st cancel & settle -> ZERO silent eviction across reload ----
+    const twentyUnknownIds = Array.from(
+      { length: 20 },
+      (_, idx) => `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+    );
+    await page.evaluate(
+      ({ sessionId, ids }) => {
+        const key = `ai-pier.draft.${sessionId}`;
+        localStorage.setItem(
+          key,
+          JSON.stringify({
+            text: 'draft-with-20-unknowns',
+            pendingReconciles: ids.map((reqId, idx) => ({
+              requestId: reqId,
+              at: Date.now() - (20 - idx) * 1000,
+              state: 'unknown',
+              errorMessage: `历史未确认记录 #${idx + 1}`,
+            })),
+            updatedAt: Date.now(),
+          }),
+        );
+      },
+      { sessionId: publicId, ids: twentyUnknownIds },
+    );
+    await page.reload();
+    const summaryBanner = page.getByTestId('pending-reconcile-unknown-summary');
+    await summaryBanner.waitFor();
+    assert.match((await summaryBanner.textContent()) ?? '', /共 20 条待核对记录/);
+
+    // Send 21st message, type new draft, cancel 21st, let 21st complete, reload -> ALL 20 earlier unknowns (incl. #1) MUST survive!
+    holdNextSend = true;
+    await replyInput.fill('message-21-will-complete');
+    await sendBtn.click();
+    await cancelBtn.waitFor();
+    await replyInput.fill('draft-after-21st-cancel');
+    await cancelBtn.click();
+    await banner.waitFor();
+    releaseHeldSend!();
+    await banner.waitFor({ state: 'hidden' });
+
+    await page.reload();
+    await summaryBanner.waitFor();
+    assert.match((await summaryBanner.textContent()) ?? '', /共 20 条待核对记录/);
+    await page.getByTestId('pending-reconcile-toggle').click();
+    const expandedAlerts = page.getByTestId('pending-reconcile-unknown-alert');
+    assert.equal(await expandedAlerts.count(), 20);
+    assert.equal(
+      await expandedAlerts.first().getAttribute('data-request-id'),
+      twentyUnknownIds[0],
+      'earliest unacknowledged unknown record #1 must NEVER be evicted on 21st cancel',
+    );
+    await page.getByTestId('pending-reconcile-dismiss-all').click();
+    await summaryBanner.waitFor({ state: 'hidden' });
+    assert.equal((await replyInput.textContent())?.trim(), 'draft-after-21st-cancel');
+    await replyInput.fill('');
+
+    // ---- Scenario 2e (R4 #2): 390x844 light & dark with 3 consecutive long (~280-char) unknown alerts -> input & send stay inside viewport and usable ----
+    await page.setViewportSize({ width: 390, height: 844 });
+    const longReason =
+      '长错误详情：服务端在等待底层引擎确认插入消息期间发生上下文压缩与连接中断，请核对原会话最新对话记录确认该条消息是否已真实入库。'.repeat(
+        5,
+      );
+    for (let i = 1; i <= 3; i += 1) {
+      holdNextSend = true;
+      await replyInput.fill(`long-unknown-msg-${i}`);
+      await sendBtn.click();
+      await cancelBtn.waitFor();
+      await replyInput.fill(`draft-kept-on-mobile-${i}`);
+      await cancelBtn.click();
+      await banner.waitFor();
+      rejectHeldSend!(new PierError('delivery_unknown', `[#${i}] ${longReason}`, 502));
+      await banner.waitFor({ state: 'hidden' });
+    }
+
+    await summaryBanner.waitFor();
+    assert.match((await summaryBanner.textContent()) ?? '', /共 3 条待核对记录/);
+
+    for (const theme of ['light', 'dark'] as const) {
+      await page.evaluate((nextTheme) => {
+        document.documentElement.dataset.theme = nextTheme;
+      }, theme);
+      // Verify both collapsed and expanded states keep reply-input & send button inside 390x844 viewport with zero horizontal overflow
+      for (const mode of ['collapsed', 'expanded'] as const) {
+        const toggle = page.getByTestId('pending-reconcile-toggle');
+        const isExpanded = (await toggle.getAttribute('aria-expanded')) === 'true';
+        if ((mode === 'expanded') !== isExpanded) {
+          await toggle.click();
+        }
+        const inputBox = await replyInput.boundingBox();
+        const sendBox = await sendBtn.boundingBox();
+        assert.ok(inputBox, `390x844 ${theme}/${mode}: reply-input must have boundingBox`);
+        assert.ok(sendBox, `390x844 ${theme}/${mode}: send button must have boundingBox`);
+        assert.ok(
+          inputBox.y >= 0 && inputBox.y + inputBox.height <= 844,
+          `390x844 ${theme}/${mode}: reply-input must stay inside 844px viewport (bottom=${inputBox.y + inputBox.height})`,
+        );
+        assert.ok(
+          sendBox.y >= 0 && sendBox.y + sendBox.height <= 844,
+          `390x844 ${theme}/${mode}: send button must stay inside 844px viewport (bottom=${sendBox.y + sendBox.height})`,
+        );
+        const panelMetrics = await page
+          .getByTestId('pending-reconcile-unknown-panel')
+          .evaluate((el) => ({
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            right: el.getBoundingClientRect().right,
+            viewportWidth: window.innerWidth,
+          }));
+        assert.ok(
+          panelMetrics.scrollWidth <= panelMetrics.clientWidth + 1 &&
+            panelMetrics.right <= panelMetrics.viewportWidth + 1,
+          `390x844 ${theme}/${mode}: unknown panel must not horizontally overflow`,
+        );
+        if (mode === 'expanded') {
+          const scrollMetrics = await page
+            .getByTestId('pending-reconcile-unknown-scroll')
+            .evaluate((el) => ({
+              height: el.getBoundingClientRect().height,
+              scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight,
+              overflowY: getComputedStyle(el).overflowY,
+            }));
+          assert.ok(
+            scrollMetrics.height <= 210,
+            `390x844 ${theme}: expanded scroll container height must be capped (got ${scrollMetrics.height}px)`,
+          );
+          assert.equal(scrollMetrics.overflowY, 'auto');
+          assert.ok(scrollMetrics.scrollHeight > scrollMetrics.clientHeight);
+          assert.equal(await page.getByTestId('pending-reconcile-unknown-alert').count(), 3);
+        }
+      }
+    }
+
+    // With 3 long unknown alerts still expanded on 390x844, user can directly type & send a new message!
+    await replyInput.fill('mobile-new-send-with-3-unknowns');
+    await sendBtn.click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="reply-input"]')?.textContent ?? '').trim() === '',
+    );
+    assert.ok(deliveredTexts.includes('mobile-new-send-with-3-unknowns'));
+    await page.getByTestId('pending-reconcile-dismiss-all').click();
+    await summaryBanner.waitFor({ state: 'hidden' });
+    await page.setViewportSize({ width: 1280, height: 860 });
 
     // ---- Scenario 3 (P1-6): Submitted transitions to `unknown` -> immediately flips to standard recovery alert even after reload ----
     holdNextSend = true;

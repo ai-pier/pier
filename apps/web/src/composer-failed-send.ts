@@ -5,6 +5,7 @@ import {
   EMPTY_REQUEST_ENVELOPE,
   readDraftPendingReconciles,
   removePendingReconcile,
+  removePendingReconciles,
   upsertPendingReconcile,
 } from './draft-schema.ts';
 import { writeComposerDraft } from './draft-events.ts';
@@ -441,6 +442,28 @@ export function markPendingReconcileUnknown(
       }),
     },
     'pendingReconcile unknown state',
+  );
+}
+
+/** Clear a batch of independent cancelled-request entries by exact requestIds without touching others or the user's draft. */
+export function clearPendingReconciles(
+  id: string,
+  requestIds: readonly string[],
+  expectedNamespace?: string,
+): void {
+  if (!matchesStorageNamespace(expectedNamespace) || requestIds.length === 0) return;
+  const current = loadDraft(id);
+  const list = readDraftPendingReconciles(current);
+  const targets = new Set(requestIds);
+  if (!list.some((item) => targets.has(item.requestId))) return;
+  safeWriteComposerDraft(
+    id,
+    {
+      ...current,
+      pendingReconcile: undefined,
+      pendingReconciles: removePendingReconciles(list, targets),
+    },
+    'pendingReconciles batch cleanup',
   );
 }
 

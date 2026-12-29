@@ -243,8 +243,6 @@ export function parsePendingReconcile(input: unknown): PendingReconcileRecord | 
   };
 }
 
-const MAX_PENDING_RECONCILES = 20;
-
 export function parsePendingReconciles(
   listInput: unknown,
   legacySingleInput?: unknown,
@@ -259,7 +257,7 @@ export function parsePendingReconciles(
     }
   }
   if (!byId.size) return undefined;
-  return [...byId.values()].slice(-MAX_PENDING_RECONCILES);
+  return [...byId.values()];
 }
 
 export function readDraftPendingReconciles(draft: Draft): readonly PendingReconcileRecord[] {
@@ -272,7 +270,7 @@ export function upsertPendingReconcile(
   entry: PendingReconcileRecord,
 ): PendingReconcileRecord[] {
   const filtered = current.filter((item) => item.requestId !== entry.requestId);
-  return [...filtered, entry].slice(-MAX_PENDING_RECONCILES);
+  return [...filtered, entry];
 }
 
 export function removePendingReconcile(
@@ -280,6 +278,14 @@ export function removePendingReconcile(
   requestId: string,
 ): PendingReconcileRecord[] | undefined {
   const next = current.filter((item) => item.requestId !== requestId);
+  return next.length ? next : undefined;
+}
+
+export function removePendingReconciles(
+  current: readonly PendingReconcileRecord[],
+  requestIds: ReadonlySet<string>,
+): PendingReconcileRecord[] | undefined {
+  const next = current.filter((item) => !requestIds.has(item.requestId));
   return next.length ? next : undefined;
 }
 

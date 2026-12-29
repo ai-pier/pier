@@ -14,6 +14,7 @@ import {
   buildCancelledInProgressFailedSend,
   clearDeliveredFailedDraft,
   clearPendingReconcile,
+  clearPendingReconciles,
   deriveComposerErrorFacts,
   downgradeInFlightToUnknown,
   isDeliveryUnknownError,
@@ -154,6 +155,14 @@ export function usePendingReconciles(input: {
   return {
     submittedBanner,
     unknownNotices,
+    dismissAllUnknown: () => {
+      if (unknownNotices.length === 0) return;
+      clearPendingReconciles(
+        id,
+        unknownNotices.map((notice) => notice.requestId),
+        mountedNamespace,
+      );
+    },
     refreshSubmitted: () => {
       if (!submittedBannerRequestId) return;
       const target = evaluated.find((item) => item.entry.requestId === submittedBannerRequestId);
@@ -348,6 +357,7 @@ export function useComposerOperationRecovery(input: {
     activeFailedSend,
     showingPendingReconcileBanner,
     pendingReconcileUnknowns: pendingReconciles.unknownNotices,
+    dismissAllPendingReconcileUnknowns: pendingReconciles.dismissAllUnknown,
     errorCode,
     errorText,
     errorDetail,

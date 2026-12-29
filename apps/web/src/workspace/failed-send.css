@@ -133,3 +133,57 @@
     padding: 6px 12px;
   }
 }
+
+.pending-reconcile-unknown-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.pending-reconcile-unknown-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin: 0;
+  padding: 7px 11px;
+  min-width: 0;
+}
+
+.pending-reconcile-unknown-summary-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 550;
+}
+
+.pending-reconcile-unknown-summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pending-reconcile-unknown-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: min(28vh, 196px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.pending-reconcile-unknown-scroll .problem {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}

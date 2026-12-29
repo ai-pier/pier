@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { Detail } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { DiagnosticCopyButton, ProblemDiagnosticAlert } from './DiagnosticCopyButton.tsx';
@@ -259,6 +260,89 @@ export function PendingReconcileUnknownAlert({
           {isEn ? 'Acknowledge & dismiss' : '已知晓并关闭'}
         </button>
       </div>
+    </div>
+  );
+}
+
+export function PendingReconcileUnknownList({
+  client,
+  sessionId,
+  notices,
+  isEn,
+  onDismissAll,
+}: {
+  client: PierClient;
+  sessionId: string;
+  notices: readonly PendingReconcileUnknownNotice[];
+  isEn: boolean;
+  onDismissAll(): void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (notices.length === 0) return null;
+  if (notices.length === 1) {
+    return (
+      <div
+        className="pending-reconcile-unknown-panel"
+        data-testid="pending-reconcile-unknown-panel"
+      >
+        <div className="pending-reconcile-unknown-scroll">
+          <PendingReconcileUnknownAlert
+            client={client}
+            sessionId={sessionId}
+            notice={notices[0]!}
+            isEn={isEn}
+          />
+        </div>
+      </div>
+    );
+  }
+  const summaryLabel = isEn
+    ? `${notices.length} cancelled sends need verification (draft untouched)`
+    : `共 ${notices.length} 条待核对记录（新草稿不受影响）`;
+  return (
+    <div className="pending-reconcile-unknown-panel" data-testid="pending-reconcile-unknown-panel">
+      <div
+        role="alert"
+        className="problem pending-reconcile-unknown-summary"
+        data-testid="pending-reconcile-unknown-summary"
+      >
+        <span className="pending-reconcile-unknown-summary-text">{summaryLabel}</span>
+        <div className="pending-reconcile-unknown-summary-actions">
+          <button
+            type="button"
+            className="text-button"
+            data-testid="pending-reconcile-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((current) => !current)}
+          >
+            {expanded ? (isEn ? 'Collapse' : '收起') : isEn ? 'Expand' : '展开查看'}
+          </button>
+          <button
+            type="button"
+            className="text-button"
+            data-testid="pending-reconcile-dismiss-all"
+            onClick={onDismissAll}
+          >
+            {isEn ? 'Acknowledge all' : '全部已知晓并关闭'}
+          </button>
+        </div>
+      </div>
+      {expanded && (
+        <div
+          className="pending-reconcile-unknown-scroll"
+          data-testid="pending-reconcile-unknown-scroll"
+        >
+          {notices.map((notice) => (
+            <PendingReconcileUnknownAlert
+              key={notice.requestId}
+              client={client}
+              sessionId={sessionId}
+              notice={notice}
+              isEn={isEn}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
