@@ -13,6 +13,7 @@ import {
 import {
   rowToItem,
   type BriefingItemRow,
+  type CountBriefingItemsQuery,
   type ListBriefingItemsQuery,
   type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
@@ -197,9 +198,16 @@ export class SqliteBriefingItemsRepo {
       clauses.push('session_id = ?');
       params.push(query.sessionId);
     }
-    params.push(Math.max(1, Math.min(briefingLimits.maxListLimit, query.limit ?? 100)));
+    if (query.visibleSessionIds) {
+      if (query.visibleSessionIds.length === 0) return [];
+      clauses.push(`session_id IN (${query.visibleSessionIds.map(() => '?').join(', ')})`);
+      params.push(...query.visibleSessionIds);
+    }
+    const safeLimit = Math.max(1, Math.min(briefingLimits.maxListLimit, query.limit ?? 100));
+    const safeOffset = Math.max(0, query.offset ?? 0);
+    params.push(safeLimit, safeOffset);
     return this.queryAll<BriefingItemRow>(
-      `SELECT * FROM briefing_items WHERE ${clauses.join(' AND ')} ORDER BY ${BUCKET_ORDER_SQL} ASC, updated_at DESC LIMIT ?`,
+      `SELECT * FROM briefing_items WHERE ${clauses.join(' AND ')} ORDER BY ${BUCKET_ORDER_SQL} ASC, updated_at DESC LIMIT ? OFFSET ?`,
       ...params,
     ).map(rowToItem);
   }
@@ -321,11 +329,24 @@ export class SqliteBriefingItemsRepo {
   }
 
   countItems(ownerId: string, options?: { source?: BriefingSource }): BriefingCounts {
+    return this.countItemsScoped({ ownerId, ...(options?.source && { source: options.source }) });
+  }
+
+  countItemsScoped(query: CountBriefingItemsQuery): BriefingCounts {
     const clauses = ['owner_id = ?'];
-    const params: SQLInputValue[] = [ownerId];
-    if (options?.source) {
+    const params: SQLInputValue[] = [query.ownerId];
+    if (query.coordinatorIds && query.coordinatorIds.length > 0) {
+      clauses.push(`coordinator_id IN (${query.coordinatorIds.map(() => '?').join(', ')})`);
+      params.push(...query.coordinatorIds);
+    }
+    if (query.source) {
       clauses.push('source = ?');
-      params.push(options.source);
+      params.push(query.source);
+    }
+    if (query.visibleSessionIds) {
+      if (query.visibleSessionIds.length === 0) return createEmptyBriefingCounts();
+      clauses.push(`session_id IN (${query.visibleSessionIds.map(() => '?').join(', ')})`);
+      params.push(...query.visibleSessionIds);
     }
     const rows = this.queryAll<{
       status: string;

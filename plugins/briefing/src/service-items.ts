@@ -6,6 +6,7 @@ import {
   briefingMemoryKeyPattern,
   bucketToPriority,
   GLOBAL_COORDINATOR_ID,
+  parseDirectTargetSessionId,
   priorityToBucket,
   type BriefingAuditRecord,
   type BriefingBucket,
@@ -14,7 +15,7 @@ import {
   type BriefingMemoryEntry,
   type BriefingPriority,
 } from './model.ts';
-import { itemMatchesCoordinator, resolveCoordinatorForRequest } from './service-coordinators.ts';
+import { resolveCoordinatorForRequest } from './service-coordinators.ts';
 import type { BriefingStoreLike, ListBriefingItemsQuery } from './store-schema.ts';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -41,34 +42,124 @@ export interface ItemServiceDeps {
   ) => Promise<void>;
 }
 
+function resolveTrustedAgentCallerSessionId(
+  host: PierPluginServerHost,
+  request: unknown,
+): { isAgentRequest: boolean; callerSessionId?: string } {
+  const trusted = host.getTrustedCallerSession?.(request);
+  const mcpCaller = host.getMcpCaller?.(request);
+  const isAgentRequest = Boolean(trusted || mcpCaller);
+  const callerSessionId = trusted?.sessionId ?? mcpCaller?.sessionId;
+  return { isAgentRequest, callerSessionId };
+}
+
+async function assertAgentAutoReplyAuthorized(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  item: BriefingItem,
+  forceAgentAuth: boolean,
+): Promise<boolean> {
+  const { isAgentRequest, callerSessionId } = resolveTrustedAgentCallerSessionId(
+    deps.host,
+    request,
+  );
+  if (!forceAgentAuth && !isAgentRequest) return false;
+
+  if (!callerSessionId) {
+    throw new PierError(
+      'auto_reply_forbidden',
+      '缺少可信的 Agent 会话身份，禁止执行自动代回。',
+      403,
+    );
+  }
+
+  let effectiveCoord: BriefingCoordinator | undefined;
+  const directTarget = item.coordinatorId
+    ? parseDirectTargetSessionId(item.coordinatorId)
+    : undefined;
+
+  if (directTarget) {
+    if (directTarget !== callerSessionId) {
+      throw new PierError('auto_reply_forbidden', '调用者会话与消息定向路由目标不匹配。', 403);
+    }
+    const prefs = await deps.store.getOwnerPrefs(ownerId);
+    effectiveCoord =
+      (prefs.defaultCoordinatorId
+        ? await deps.store.getCoordinator(ownerId, prefs.defaultCoordinatorId)
+        : undefined) ?? (await deps.store.listCoordinators(ownerId))[0];
+  } else if (item.coordinatorId) {
+    effectiveCoord = await deps.store.getCoordinator(ownerId, item.coordinatorId);
+    if (!effectiveCoord || effectiveCoord.coordinatorSessionId !== callerSessionId) {
+      throw new PierError('auto_reply_forbidden', '调用者会话与消息所属总控不匹配。', 403);
+    }
+  } else {
+    const bound = await deps.store.findCoordinatorsBySessionId(callerSessionId);
+    effectiveCoord = bound.find((c) => c.ownerId === ownerId);
+    if (!effectiveCoord) {
+      throw new PierError('auto_reply_forbidden', '当前会话未绑定为该收件箱总控。', 403);
+    }
+  }
+
+  if (!effectiveCoord?.allowAutoReply) {
+    throw new PierError(
+      'auto_reply_disabled',
+      '当前总控未开启自动代回（allowAutoReply=false），禁止通过 Agent 工具代回原会话。',
+      403,
+    );
+  }
+
+  if (item.matchedRuleId) {
+    const rule = await deps.store.getInboxRule(ownerId, item.matchedRuleId);
+    if (rule && (!rule.enabled || rule.corrupted)) {
+      throw new PierError(
+        'auto_reply_forbidden',
+        '该消息命中的过滤规则已停用或损坏，拒绝自动代回。',
+        403,
+      );
+    }
+  }
+
+  return true;
+}
+
 export async function listScopedBriefingItems(
   deps: ItemServiceDeps,
   request: unknown,
   ownerId: string,
-  query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds'>,
+  query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds' | 'visibleSessionIds'>,
 ): Promise<BriefingItem[]> {
   await deps.store.wakeSnoozedItems(ownerId, new Date().toISOString());
 
   const visible = await deps.host.listSessionsForRequest(request);
-  const visibleMap = new Map(visible.sessions.map((s) => [s.id, s]));
   const principal = deps.host.getRequestPrincipal(request);
+  const visibleSessionIds =
+    principal?.role === 'user' ? visible.sessions.map((s) => s.id) : undefined;
 
-  let scopedCoord: BriefingCoordinator | undefined;
+  let coordinatorIds: string[] | undefined;
   if (query.coordinatorId) {
-    scopedCoord = await deps.store.getCoordinator(ownerId, query.coordinatorId);
-    if (!scopedCoord) {
-      throw new PierError('not_found', `总控实例不存在（${query.coordinatorId}）。`, 404);
+    if (parseDirectTargetSessionId(query.coordinatorId)) {
+      coordinatorIds = [query.coordinatorId];
+    } else {
+      const scopedCoord = await deps.store.getCoordinator(ownerId, query.coordinatorId);
+      if (!scopedCoord) {
+        throw new PierError('not_found', `总控实例不存在（${query.coordinatorId}）。`, 404);
+      }
+      coordinatorIds = [GLOBAL_COORDINATOR_ID, scopedCoord.id];
     }
   } else if (!query.source) {
-    const mcpSession = deps.host.getMcpCaller?.(request)?.sessionId;
-    if (mcpSession) {
-      const bound = await deps.store.findCoordinatorsBySessionId(mcpSession);
-      scopedCoord = bound.find((c) => c.ownerId === ownerId);
+    const { callerSessionId } = resolveTrustedAgentCallerSessionId(deps.host, request);
+    if (callerSessionId) {
+      const bound = await deps.store.findCoordinatorsBySessionId(callerSessionId);
+      const owned = bound.find((c) => c.ownerId === ownerId);
+      if (owned) coordinatorIds = [GLOBAL_COORDINATOR_ID, owned.id];
     }
   }
 
-  const storeQuery: ListBriefingItemsQuery = {
+  return deps.store.listItems({
     ownerId,
+    ...(coordinatorIds && { coordinatorIds }),
+    ...(visibleSessionIds && { visibleSessionIds }),
     statuses: query.statuses,
     bucket: query.bucket,
     buckets: query.buckets,
@@ -76,18 +167,9 @@ export async function listScopedBriefingItems(
     source: query.source,
     groupId: query.groupId,
     sessionId: query.sessionId,
-    limit: scopedCoord ? briefingLimits.maxListLimit : query.limit,
-  };
-
-  let items = await deps.store.listItems(storeQuery);
-  if (scopedCoord) {
-    items = items.filter((item) => itemMatchesCoordinator(item, scopedCoord));
-    if (query.limit) items = items.slice(0, query.limit);
-  }
-  if (principal?.role === 'user') {
-    return items.filter((item) => visibleMap.has(item.sessionId));
-  }
-  return items;
+    limit: query.limit,
+    offset: query.offset,
+  });
 }
 
 export async function replyToBriefingItem(
@@ -97,9 +179,18 @@ export async function replyToBriefingItem(
   id: string,
   text: string,
   requestId?: string,
+  options?: { forceAgentAuth?: boolean },
 ): Promise<{ item: BriefingItem; receipt: Receipt; requestId: string }> {
   const item = await deps.store.getItem(ownerId, id);
   if (!item) throw new PierError('not_found', '收件箱消息不存在。', 404);
+
+  const isAgentAutoReply = await assertAgentAutoReplyAuthorized(
+    deps,
+    request,
+    ownerId,
+    item,
+    Boolean(options?.forceAgentAuth),
+  );
   await deps.assertSessionAccess(request, 'reply', item.sessionId);
 
   const stableRequestId = normalizeUuidRequestId(requestId);
@@ -108,24 +199,44 @@ export async function replyToBriefingItem(
     ? await deps.host.requestAs<Receipt>(subject, {
         method: 'POST',
         url: `/api/sessions/${encodeURIComponent(item.sessionId)}/messages`,
-        origin: 'human',
+        origin: isAgentAutoReply ? 'automation' : 'human',
         payload: { text, requestId: stableRequestId },
       })
     : await deps.host.sendSystemMessage(item.sessionId, text, stableRequestId);
 
   const nowIso = new Date().toISOString();
-  const updated =
-    (await deps.store.updateItemStatus(ownerId, item.id, {
+  let updated: BriefingItem | undefined;
+  if (isAgentAutoReply) {
+    updated = await deps.store.updateItemTriage(ownerId, item.id, {
+      bucket: 'auto_handled',
+      priority: bucketToPriority('auto_handled', false),
+      triageStatus: 'triaged',
+      status: 'resolved',
+      resolvedAt: nowIso,
+      resolvedBy: 'coordinator_auto_reply',
+    });
+    await deps.store.recordAudit({
+      ownerId,
+      coordinatorId: item.coordinatorId || GLOBAL_COORDINATOR_ID,
+      sessionId: item.sessionId,
+      sessionTitle: item.sessionTitle,
+      action: 'auto_reply_dispatched',
+      summary: text.slice(0, 240),
+      requestId: stableRequestId,
+    });
+  } else {
+    updated = await deps.store.updateItemStatus(ownerId, item.id, {
       status: 'resolved',
       snoozedUntil: null,
       resolvedAt: nowIso,
       resolvedBy: 'inline_reply',
       lastRequestId: stableRequestId,
-    })) ?? item;
+    });
+  }
   await deps.store.skipQueuedTriageByItem(ownerId, item.id, nowIso);
 
   deps.host.notifyWorkspaceChange();
-  return { item: updated, receipt, requestId: stableRequestId };
+  return { item: updated ?? item, receipt, requestId: stableRequestId };
 }
 
 export async function updateScopedItemBucket(
@@ -306,6 +417,7 @@ export async function recordScopedAudit(
     summary: string;
     requestId?: string;
   },
+  options?: { forceAgentAuth?: boolean },
 ): Promise<BriefingAuditRecord> {
   if (input.sessionId) await deps.assertSessionAccess(request, 'read', input.sessionId);
   const coord = await resolveCoordinatorForRequest({
@@ -315,6 +427,29 @@ export async function recordScopedAudit(
     ownerId,
     explicitCoordinatorId: input.coordinatorId,
   });
+  const { isAgentRequest, callerSessionId } = resolveTrustedAgentCallerSessionId(
+    deps.host,
+    request,
+  );
+  if (options?.forceAgentAuth || isAgentRequest) {
+    if (!callerSessionId) {
+      throw new PierError(
+        'auto_reply_forbidden',
+        '缺少可信调用者会话身份，拒绝写入代办审计。',
+        403,
+      );
+    }
+    if (!coord?.allowAutoReply) {
+      throw new PierError(
+        'auto_reply_disabled',
+        '当前总控未开启自动代回（allowAutoReply=false），禁止写入自动代办审计。',
+        403,
+      );
+    }
+    if (coord.coordinatorSessionId && coord.coordinatorSessionId !== callerSessionId) {
+      throw new PierError('auto_reply_forbidden', '调用者会话与目标总控不匹配。', 403);
+    }
+  }
   return deps.store.recordAudit({
     ownerId,
     coordinatorId: coord?.id ?? GLOBAL_COORDINATOR_ID,

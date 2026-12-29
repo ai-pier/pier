@@ -2,11 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
-  briefingLimits,
   bucketToPriority,
   createDefaultBriefingCoordinator,
   parseDirectTargetSessionId,
-  type BriefingBucket,
   type BriefingCoordinator,
   type BriefingDigestState,
   type BriefingDigestTrigger,
@@ -14,10 +12,15 @@ import {
   type TriageBatchPayload,
 } from './model.ts';
 import { extractLastAssistantConclusion } from './collector.ts';
+import {
+  applyTriagePayloadRecord,
+  type ActiveBatchRecord,
+  type ApplyTriagePayloadOptions,
+} from './digest-apply.ts';
 import { buildTriageBatchPrompt, parseTriageBatchPayload } from './digest-prompt.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 
-export { buildTriageBatchPrompt, parseTriageBatchPayload };
+export { buildTriageBatchPrompt, parseTriageBatchPayload, type ApplyTriagePayloadOptions };
 
 export interface DigestRunResult {
   ok: boolean;
@@ -49,6 +52,7 @@ export class BriefingDigestRunner {
   private readonly digestTimeoutMs: number;
   private readonly pendingTurns = new Map<string, PendingCoordinatorTurn>();
   private readonly appliedByBatch = new Map<string, Set<string>>();
+  private readonly activeBatches = new Map<string, ActiveBatchRecord>();
   private closed = false;
 
   constructor(
@@ -69,6 +73,7 @@ export class BriefingDigestRunner {
     }
     this.pendingTurns.clear();
     this.appliedByBatch.clear();
+    this.activeBatches.clear();
   }
 
   async notifyCoordinatorTurnCompleted(
@@ -119,7 +124,18 @@ export class BriefingDigestRunner {
           };
         }
         if (coord) {
-          await this.applyTriagePayload(ownerId, coord, payload);
+          await this.applyTriagePayload(ownerId, coord, payload, {
+            strictBatchCheck: Boolean(payload.batchId),
+            isAgentCaller: false,
+            callerSessionId: sessionId,
+          }).catch((err) => {
+            this.host.log('warn', 'pier.briefing.passive_triage_apply_rejected', {
+              ownerId,
+              coordinatorId,
+              sessionId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
         }
       }
     }
@@ -149,6 +165,7 @@ export class BriefingDigestRunner {
     ownerId: string;
     coordinator: BriefingCoordinator;
     batchId: string;
+    dispatchRequestId?: string;
     items: readonly BriefingItem[];
     trigger?: BriefingDigestTrigger;
   }): Promise<{
@@ -230,27 +247,39 @@ export class BriefingDigestRunner {
     }
     const memories = await this.store.listMemories(ownerId, memoryCoordId);
     const prompt = buildTriageBatchPrompt({ coordinator, batchId, memories, items });
-    const requestId = `briefing-triage-${randomUUID()}`;
+    const requestId = input.dispatchRequestId || `briefing-triage-${randomUUID()}`;
     const key = `${coordinator.id}:${sessionId}`;
     this.appliedByBatch.set(batchId, new Set());
+    this.activeBatches.set(batchId, {
+      ownerId,
+      routeId: coordinator.id,
+      targetSessionId: sessionId,
+      itemIds: new Set(items.map((item) => item.id)),
+    });
     let replyText = '';
 
-    try {
-      const waitReply = new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.pendingTurns.delete(key);
-          reject(
-            new PierError(
-              'digest_timeout',
-              `总控「${coordinator.name}」分拣超时（超过 ${Math.round(this.digestTimeoutMs / 1000)} 秒未返回结果），请检查模型通道或重试。`,
-              504,
-            ),
-          );
-        }, this.digestTimeoutMs);
-        timer.unref?.();
-        this.pendingTurns.set(key, { resolve, reject, timer });
-      });
+    const waitReply = new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingTurns.delete(key);
+        reject(
+          new PierError(
+            'digest_timeout',
+            `总控「${coordinator.name}」分拣超时（超过 ${Math.round(this.digestTimeoutMs / 1000)} 秒未返回结果），请检查模型通道或重试。`,
+            504,
+          ),
+        );
+      }, this.digestTimeoutMs);
+      timer.unref?.();
+      this.pendingTurns.set(key, { resolve, reject, timer });
+    });
+    // Synchronously observe waitReply BEFORE awaiting sendSystemMessage so an early
+    // timeout or turn_failed rejection can never escape as an unhandledRejection.
+    const replyOutcome = waitReply.then(
+      (text) => ({ ok: true as const, text }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
 
+    try {
       await this.host.sendSystemMessage(sessionId, prompt, requestId);
 
       try {
@@ -276,14 +305,18 @@ export class BriefingDigestRunner {
         });
       }
 
-      replyText = await waitReply;
+      const settled = await replyOutcome;
+      if (!settled.ok) throw settled.error;
+      replyText = settled.text;
     } catch (err) {
       const existing = this.pendingTurns.get(key);
       if (existing) {
         this.pendingTurns.delete(key);
         clearTimeout(existing.timer);
+        existing.resolve('');
       }
       this.appliedByBatch.delete(batchId);
+      this.activeBatches.delete(batchId);
       const code = err instanceof PierError ? err.code : 'coordinator_triage_failed';
       const msg = err instanceof Error ? err.message : '总控分拣失败，请检查模型通道或重试。';
       await this.recordFailureState(
@@ -309,16 +342,22 @@ export class BriefingDigestRunner {
     let autoHandledCount = 0;
     const payload = parseTriageBatchPayload(replyText);
     if (payload) {
-      const res = await this.applyTriagePayload(ownerId, coordinator, {
-        ...payload,
-        batchId: payload.batchId ?? batchId,
-      });
+      const res = await this.applyTriagePayload(
+        ownerId,
+        coordinator,
+        {
+          ...payload,
+          batchId: payload.batchId ?? batchId,
+        },
+        { strictBatchCheck: false, isAgentCaller: false, callerSessionId: sessionId },
+      );
       appliedCount += res.appliedCount;
       autoHandledCount += res.autoHandledCount;
     }
 
     const covered = this.appliedByBatch.get(batchId) ?? new Set<string>();
     this.appliedByBatch.delete(batchId);
+    this.activeBatches.delete(batchId);
 
     // Zero-drop safety net: any messageId omitted by the coordinator stays in action_needed with fail-visible marker.
     let missedCount = 0;
@@ -352,85 +391,22 @@ export class BriefingDigestRunner {
     return { ok: true, appliedCount: covered.size, missedCount, autoHandledCount };
   }
 
-  async applyTriagePayload(
+  applyTriagePayload(
     ownerId: string,
     coordinator: BriefingCoordinator,
     payload: TriageBatchPayload,
+    options: ApplyTriagePayloadOptions = {},
   ): Promise<{ appliedCount: number; autoHandledCount: number; skippedIds: string[] }> {
-    const batchTracker = payload.batchId ? this.appliedByBatch.get(payload.batchId) : undefined;
-    let appliedCount = 0;
-    let autoHandledCount = 0;
-    const skippedIds: string[] = [];
-    const nowIso = new Date().toISOString();
-
-    for (const decision of payload.decisions) {
-      const item = await this.store.getItem(ownerId, decision.messageId);
-      if (!item) {
-        skippedIds.push(decision.messageId);
-        continue;
-      }
-
-      let bucket: BriefingBucket = decision.bucket;
-      let triageReason = decision.reason?.trim() || undefined;
-      if (bucket === 'auto_handled' && !coordinator.allowAutoReply) {
-        bucket = 'action_needed';
-        triageReason = triageReason
-          ? `${triageReason}（未开启自动代回，已降级为待你处理）`
-          : '未开启自动代回，已降级为待你处理';
-      }
-
-      const isFailed = item.reason === 'turn.failed';
-      const isAutoHandled = bucket === 'auto_handled';
-      await this.store.updateItemTriage(ownerId, item.id, {
-        bucket,
-        priority: bucketToPriority(bucket, isFailed),
-        ...(decision.title && { title: decision.title.slice(0, briefingLimits.titleMaxChars) }),
-        ...(decision.summary && {
-          summary: decision.summary.slice(0, briefingLimits.summaryMaxChars),
-        }),
-        triageStatus: 'triaged',
-        triageReason: triageReason ?? null,
-        triageError: null,
-        ...(decision.suggestedOptions !== undefined && {
-          suggestedOptions: decision.suggestedOptions,
-        }),
-        ...(isAutoHandled && {
-          status: 'resolved',
-          resolvedAt: nowIso,
-          resolvedBy: 'coordinator_auto_reply',
-        }),
-      });
-      await this.store.skipQueuedTriageByItem(ownerId, item.id, nowIso);
-      batchTracker?.add(item.id);
-      appliedCount += 1;
-
-      if (isAutoHandled) {
-        autoHandledCount += 1;
-        await this.store.recordAudit({
-          ownerId,
-          coordinatorId: coordinator.id,
-          sessionId: item.sessionId,
-          sessionTitle: item.sessionTitle,
-          action: 'auto_handled',
-          summary: triageReason || decision.summary || item.summary,
-        });
-      }
-    }
-
-    for (const audit of payload.autoHandled ?? []) {
-      await this.store.recordAudit({
-        ownerId,
-        coordinatorId: coordinator.id,
-        ...(audit.sessionId && { sessionId: audit.sessionId }),
-        action: audit.action,
-        summary: audit.summary,
-        ...(audit.requestId && { requestId: audit.requestId }),
-      });
-      autoHandledCount += 1;
-    }
-
-    this.host.notifyWorkspaceChange();
-    return { appliedCount, autoHandledCount, skippedIds };
+    return applyTriagePayloadRecord({
+      host: this.host,
+      store: this.store,
+      activeBatches: this.activeBatches,
+      appliedByBatch: this.appliedByBatch,
+      ownerId,
+      coordinator,
+      payload,
+      options,
+    });
   }
 
   private async recordFailureState(

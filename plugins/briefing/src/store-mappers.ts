@@ -175,15 +175,33 @@ function readStringList(val: unknown): string[] | undefined {
 
 export function rowToInboxRule(row: BriefingInboxRuleRow): InboxFilterRule {
   let cfg: Record<string, unknown> = {};
+  let corrupted = false;
   if (row.config_json) {
     try {
       const parsed = JSON.parse(row.config_json) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         cfg = parsed as Record<string, unknown>;
+      } else {
+        corrupted = true;
       }
     } catch {
-      cfg = {};
+      corrupted = true;
     }
+  }
+  if (corrupted) {
+    return {
+      id: row.id,
+      ownerId: row.owner_id,
+      name: row.name,
+      enabled: false,
+      corrupted: true,
+      priority: Number(row.priority),
+      sourceMode: (row.source_mode || 'leads') as InboxRuleSourceMode,
+      action: (row.action || 'triage') as InboxRuleAction,
+      coordinatorId: row.coordinator_id || 'global',
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
   }
   const rawRoles = readStringList(cfg.sourceRoles)?.filter((r): r is InboxSourceRole =>
     (inboxSourceRoles as readonly string[]).includes(r),
@@ -259,6 +277,7 @@ export function inboxRuleToConfigJson(rule: InboxFilterRule): string {
 export function rowToTriageQueueEntry(row: BriefingTriageQueueRow): BriefingTriageQueueEntry {
   return {
     id: row.id,
+    seq: Number(row.seq ?? 0),
     ownerId: row.owner_id,
     coordinatorId: row.coordinator_id,
     itemId: row.item_id,
@@ -268,6 +287,7 @@ export function rowToTriageQueueEntry(row: BriefingTriageQueueRow): BriefingTria
     availableAt: row.available_at,
     enqueuedAt: row.enqueued_at,
     ...(row.batch_id ? { batchId: row.batch_id } : {}),
+    ...(row.dispatch_request_id ? { dispatchRequestId: row.dispatch_request_id } : {}),
     attempts: Number(row.attempts ?? 0),
     ...(row.last_error ? { lastError: row.last_error } : {}),
     updatedAt: row.updated_at,

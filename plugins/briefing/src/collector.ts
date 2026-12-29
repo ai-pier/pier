@@ -9,6 +9,7 @@ import {
   evaluateInboxRules,
   GLOBAL_COORDINATOR_ID,
   makeDirectTargetRouteId,
+  matchesCoordinatorScope,
   truncateUtf8,
   type BriefingBucket,
   type BriefingCoordinator,
@@ -126,18 +127,6 @@ export class BriefingCollector {
     );
 
     this.unsubscribes.push(
-      this.host.onHumanSend((sessionId) => {
-        if (this.closed) return;
-        void this.handleHumanSend(sessionId).catch((err) => {
-          this.host.log('warn', 'pier.briefing.human_send_resolve_failed', {
-            sessionId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        });
-      }),
-    );
-
-    this.unsubscribes.push(
       this.host.onHumanSendLifecycle((ev) => {
         if (this.closed || ev.phase !== 'delivered') return;
         void this.handleHumanSend(ev.sessionId).catch((err) => {
@@ -159,6 +148,20 @@ export class BriefingCollector {
     hasProvider: boolean;
     items: ReadonlyMap<string, SessionTopologyInfo>;
   }> {
+    if (this.host.readSessionTopologyOverview) {
+      try {
+        const overview = await this.host.readSessionTopologyOverview();
+        return {
+          hasProvider: overview.hasProvider,
+          items: overview.items,
+        };
+      } catch (err) {
+        this.host.log('warn', 'pier.briefing.topology_overview_failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return { hasProvider: false, items: new Map() };
+      }
+    }
     if (!this.host.readSessionTopology) {
       return { hasProvider: false, items: new Map() };
     }
@@ -259,20 +262,49 @@ export class BriefingCollector {
   private async resolveTargetCoordinator(
     ownerId: string,
     ruleCoordinatorId: string | undefined,
-  ): Promise<{ coordinatorId: string; coordinator?: BriefingCoordinator }> {
+    topo: SessionTopologyInfo | undefined,
+  ): Promise<{
+    coordinatorId: string;
+    coordinator?: BriefingCoordinator;
+    missingExplicit?: boolean;
+    outOfScope?: boolean;
+  }> {
+    const scopeTarget = {
+      ...(topo?.groupId && { groupId: topo.groupId }),
+      ...(topo?.ancestorGroupIds && { ancestorGroupIds: topo.ancestorGroupIds }),
+    };
     const target = ruleCoordinatorId?.trim();
     if (target && target !== DEFAULT_RULE_COORDINATOR_ID) {
       const explicit = await this.store.getCoordinator(ownerId, target);
-      if (explicit) return { coordinatorId: explicit.id, coordinator: explicit };
+      if (!explicit) {
+        return { coordinatorId: target, missingExplicit: true };
+      }
+      if (!matchesCoordinatorScope(explicit.scope, scopeTarget)) {
+        return { coordinatorId: explicit.id, coordinator: explicit, outOfScope: true };
+      }
+      return { coordinatorId: explicit.id, coordinator: explicit };
     }
+
     const prefs = await this.store.getOwnerPrefs(ownerId);
-    if (prefs.defaultCoordinatorId) {
-      const def = await this.store.getCoordinator(ownerId, prefs.defaultCoordinatorId);
-      if (def) return { coordinatorId: def.id, coordinator: def };
-    }
     const all = await this.store.listCoordinators(ownerId);
-    if (all[0]) return { coordinatorId: all[0].id, coordinator: all[0] };
-    return { coordinatorId: GLOBAL_COORDINATOR_ID };
+    const ordered: BriefingCoordinator[] = [];
+    if (prefs.defaultCoordinatorId) {
+      const def = all.find((c) => c.id === prefs.defaultCoordinatorId);
+      if (def) ordered.push(def);
+    }
+    for (const c of all) {
+      if (!ordered.some((o) => o.id === c.id)) ordered.push(c);
+    }
+
+    if (ordered.length === 0) {
+      return { coordinatorId: GLOBAL_COORDINATOR_ID };
+    }
+
+    const matched = ordered.find((c) => c.enabled && matchesCoordinatorScope(c.scope, scopeTarget));
+    if (matched) {
+      return { coordinatorId: matched.id, coordinator: matched };
+    }
+    return { coordinatorId: GLOBAL_COORDINATOR_ID, outOfScope: true };
   }
 
   async handleHumanSend(sessionId: string, ownerId?: string): Promise<number> {
@@ -348,6 +380,13 @@ export class BriefingCollector {
     }
 
     const rules = await this.ensureDefaultRules(ownerId);
+    const corruptedRules = rules.filter((r) => r.corrupted);
+    if (corruptedRules.length > 0) {
+      this.host.log('warn', 'pier.briefing.corrupted_rules_skipped', {
+        ownerId,
+        ruleIds: corruptedRules.map((r) => r.id),
+      });
+    }
     const evaluation = evaluateInboxRules(rules, {
       sessionId,
       sessionTitle: title,
@@ -364,20 +403,40 @@ export class BriefingCollector {
 
     if (!evaluation.matched || evaluation.action === 'drop') return;
 
-    const resolvedDefault = await this.resolveTargetCoordinator(ownerId, evaluation.coordinatorId);
-    const routeCoordinatorId = evaluation.targetSessionId
-      ? makeDirectTargetRouteId(evaluation.targetSessionId)
-      : resolvedDefault.coordinatorId;
+    let routeCoordinatorId: string;
+    let routeFailureError: string | undefined;
+    let shouldEnqueue = evaluation.action === 'triage';
+
+    if (evaluation.targetSessionId) {
+      routeCoordinatorId = makeDirectTargetRouteId(evaluation.targetSessionId);
+    } else {
+      const resolved = await this.resolveTargetCoordinator(ownerId, evaluation.coordinatorId, topo);
+      if (resolved.missingExplicit) {
+        routeCoordinatorId = resolved.coordinatorId;
+        shouldEnqueue = false;
+        routeFailureError = `规则指向的目标总控（${resolved.coordinatorId}）不存在，已停止投递，请检查并更新规则配置。`;
+      } else if (resolved.outOfScope) {
+        // Enforce coordinator scope: never route out-of-scope sessions to a restricted coordinator.
+        if (evaluation.coordinatorId && evaluation.coordinatorId !== DEFAULT_RULE_COORDINATOR_ID) {
+          return;
+        }
+        return;
+      } else {
+        routeCoordinatorId = resolved.coordinatorId;
+      }
+    }
 
     const dedupeKey = `inbox:${sessionId}:${turnId}`;
-    const existing = await this.store.getItemByDedupeKey?.(ownerId, routeCoordinatorId, dedupeKey);
-    if (existing) return;
 
     let bucket: BriefingBucket = 'action_needed';
     let triageStatus: BriefingTriageStatus = 'queued';
     let triageReason: string | undefined;
 
-    if (evaluation.action === 'filter_out') {
+    if (routeFailureError) {
+      bucket = 'action_needed';
+      triageStatus = 'failed';
+      triageReason = routeFailureError;
+    } else if (evaluation.action === 'filter_out') {
       bucket = 'filtered';
       triageStatus = 'triaged';
       triageReason = evaluation.ignoredKeyword
@@ -396,53 +455,53 @@ export class BriefingCollector {
       ? `${title} · 执行异常`.slice(0, briefingLimits.titleMaxChars)
       : title.slice(0, briefingLimits.titleMaxChars);
     const summary = buildPreviewSummary(rawText, title);
+    const nowIso = new Date(this.now()).toISOString();
 
-    const item = await this.store.upsertItem({
-      ownerId,
-      coordinatorId: routeCoordinatorId,
-      dedupeKey,
-      sessionId,
-      sessionTitle: title,
-      ...(topo?.groupId && { groupId: topo.groupId }),
-      ...(topo?.groupTitle && { groupTitle: topo.groupTitle }),
-      turnId,
-      source: 'lead_inbox',
-      bucket,
-      priority: bucketToPriority(bucket, isFailed),
-      reason: isFailed ? 'turn.failed' : 'session_reply',
-      title: displayTitle,
-      summary,
-      rawText: rawText || summary,
-      triageStatus,
-      ...(triageReason && { triageReason }),
-      ...(evaluation.ruleId && { matchedRuleId: evaluation.ruleId }),
-      suggestedOptions: [],
-      metadata: buildAncestorMetadata(topo, {
-        eventType: event.type,
-        ruleAction: evaluation.action,
-        ...(evaluation.targetSessionId && { targetSessionId: evaluation.targetSessionId }),
-      }),
-      reopenIfClosed: false,
-    });
-
-    if (evaluation.action === 'triage') {
-      const nowMs = this.now();
-      const debounceSec =
-        resolvedDefault.coordinator?.debounceSeconds ?? briefingLimits.defaultDebounceSeconds;
-      const nowIso = new Date(nowMs).toISOString();
-      const availableAt = new Date(nowMs + debounceSec * 1000).toISOString();
-      const enqueued = await this.store.enqueueTriageItem({
+    const ingested = await this.store.ingestInboxMessage(
+      {
         ownerId,
         coordinatorId: routeCoordinatorId,
-        itemId: item.id,
+        dedupeKey,
         sessionId,
+        sessionTitle: title,
+        ...(topo?.groupId && { groupId: topo.groupId }),
+        ...(topo?.groupTitle && { groupTitle: topo.groupTitle }),
         turnId,
-        availableAt,
-        enqueuedAt: nowIso,
-      });
-      if (enqueued.inserted) {
-        this.hooks.onInboxMessageQueued?.(ownerId, routeCoordinatorId, item.id);
-      }
+        source: 'lead_inbox',
+        bucket,
+        priority: bucketToPriority(bucket, isFailed),
+        reason: isFailed ? 'turn.failed' : 'session_reply',
+        title: displayTitle,
+        summary,
+        rawText: rawText || summary,
+        triageStatus,
+        ...(triageReason && { triageReason }),
+        ...(routeFailureError && { triageError: routeFailureError }),
+        ...(evaluation.ruleId && { matchedRuleId: evaluation.ruleId }),
+        suggestedOptions: [],
+        metadata: buildAncestorMetadata(topo, {
+          eventType: event.type,
+          ruleAction: evaluation.action,
+          ...(evaluation.targetSessionId && { targetSessionId: evaluation.targetSessionId }),
+        }),
+        reopenIfClosed: false,
+      },
+      shouldEnqueue
+        ? {
+            ownerId,
+            coordinatorId: routeCoordinatorId,
+            sessionId,
+            turnId,
+            availableAt: nowIso,
+            enqueuedAt: nowIso,
+          }
+        : undefined,
+    );
+
+    if (!ingested.inserted) return;
+
+    if (shouldEnqueue && ingested.queueEntry) {
+      this.hooks.onInboxMessageQueued?.(ownerId, routeCoordinatorId, ingested.item.id);
     }
 
     this.hooks.onQueueChanged?.(ownerId);

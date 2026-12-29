@@ -1,5 +1,5 @@
 import { PierError, type Receipt } from '@ai-pier/core';
-import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
+import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import * as M from './model.ts';
 import { BriefingCollector, DEFAULT_OWNER_ID } from './collector.ts';
 import { BriefingDigestRunner, type DigestRunResult } from './digest-runner.ts';
@@ -7,6 +7,7 @@ import { BriefingScheduler } from './scheduler.ts';
 import * as coordOps from './service-coordinators.ts';
 import * as itemOps from './service-items.ts';
 import * as ruleOps from './service-rules.ts';
+import * as statusOps from './service-status.ts';
 import type { BriefingStoreLike, ListBriefingItemsQuery } from './store-schema.ts';
 import { TriageQueueRunner } from './triage-queue.ts';
 
@@ -46,6 +47,7 @@ export class BriefingService {
             ownerId: ctx.ownerId,
             coordinator: ctx.coordinator,
             batchId: ctx.batchId,
+            dispatchRequestId: ctx.dispatchRequestId,
             items: ctx.items,
             trigger: 'debounce',
           });
@@ -55,6 +57,8 @@ export class BriefingService {
             ...(res.errorCode && { errorCode: res.errorCode }),
           };
         },
+        reconcileStaleDispatch: (info) =>
+          ruleOps.reconcileStaleTriageDispatch(this.host, this.store, info),
         onQueueStateChanged: () => this.host.notifyWorkspaceChange(),
         onError: (ownerId, coordinatorId, error) =>
           this.host.log('warn', 'pier.briefing.triage_queue_error', {
@@ -114,7 +118,7 @@ export class BriefingService {
     return {
       host: this.host,
       store: this.store,
-      readTopologySafe: () => this.readTopologySafe(),
+      readTopologySafe: async () => (await statusOps.readTopologyOverviewSafe(this.host)).items,
       assertSessionAccess: (req, action, sessionId) =>
         this.assertSessionAccess(req, action, sessionId),
     };
@@ -129,7 +133,7 @@ export class BriefingService {
       triageQueue: this.triageQueue,
       scheduler: this.scheduler,
       now: this.now,
-      readTopologySafe: () => this.readTopologySafe(),
+      readTopologyOverviewSafe: () => statusOps.readTopologyOverviewSafe(this.host),
       assertSessionAccess: (req, action, sessionId) =>
         this.assertSessionAccess(req, action, sessionId),
     };
@@ -196,29 +200,22 @@ export class BriefingService {
     if (!allowed) throw new PierError('forbidden', `无权访问目标会话（${sessionId}）。`, 403);
   }
 
-  private async readTopologySafe(): Promise<ReadonlyMap<string, SessionTopologyInfo>> {
-    if (!this.host.readSessionTopology) return new Map();
-    try {
-      return await this.host.readSessionTopology();
-    } catch {
-      return new Map();
-    }
-  }
-
   getStatus(request: unknown, coordinatorId?: string): Promise<M.BriefingStatusSnapshot> {
-    return this.withOwner(request, 'read', async (ownerId) =>
-      coordOps.buildBriefingStatusSnapshot({
+    return this.withOwner(request, 'read', async (ownerId) => {
+      const topo = await statusOps.readTopologyOverviewSafe(this.host);
+      return statusOps.buildBriefingStatusSnapshot({
         host: this.host,
         store: this.store,
         triageQueue: this.triageQueue,
         request,
         ownerId,
         coordinatorId,
-        topology: await this.readTopologySafe(),
+        topology: topo.items,
+        hasTopologyProvider: topo.hasProvider,
         nowMs: this.now(),
         onboardingBacklogMs: this.onboardingBacklogMs,
-      }),
-    );
+      });
+    });
   }
 
   listCoordinators(request: unknown): Promise<{ coordinators: M.BriefingCoordinator[] }> {
@@ -386,7 +383,7 @@ export class BriefingService {
 
   listItems(
     request: unknown,
-    query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds'>,
+    query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds' | 'visibleSessionIds'>,
   ): Promise<M.BriefingItem[]> {
     return this.withOwner(request, 'read', (ownerId) =>
       itemOps.listScopedBriefingItems(this.itemDeps(), request, ownerId, query),
@@ -398,9 +395,10 @@ export class BriefingService {
     id: string,
     text: string,
     requestId?: string,
+    options?: { forceAgentAuth?: boolean },
   ): Promise<{ item: M.BriefingItem; receipt: Receipt; requestId: string }> {
     return this.withOwner(request, 'write', (ownerId) =>
-      itemOps.replyToBriefingItem(this.itemDeps(), request, ownerId, id, text, requestId),
+      itemOps.replyToBriefingItem(this.itemDeps(), request, ownerId, id, text, requestId, options),
     );
   }
 
@@ -581,9 +579,10 @@ export class BriefingService {
       summary: string;
       requestId?: string;
     },
+    options?: { forceAgentAuth?: boolean },
   ): Promise<M.BriefingAuditRecord> {
     return this.withOwner(request, 'write', (ownerId) =>
-      itemOps.recordScopedAudit(this.itemDeps(), request, ownerId, input),
+      itemOps.recordScopedAudit(this.itemDeps(), request, ownerId, input, options),
     );
   }
 }

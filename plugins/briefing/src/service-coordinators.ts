@@ -1,78 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { PierError, type Receipt, type Session } from '@ai-pier/core';
-import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
+import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import { BriefingScheduleError, parseCronExpression, validateTimezone } from './cron-schedule.ts';
 import {
-  briefingLimits,
   coordinatorToBriefingConfig,
-  createDefaultBriefingConfig,
   createDefaultBriefingCoordinator,
-  createDefaultDigestState,
-  createDefaultQueueSnapshot,
-  createEmptyBriefingCounts,
   DEFAULT_BRIEFING_PROMPT,
-  deriveAvailableGroups,
   GLOBAL_COORDINATOR_ID,
   normalizeCoordinatorScope,
-  parseDirectTargetSessionId,
   type BriefingConfig,
   type BriefingCoordinator,
   type BriefingCoordinatorCreateInput,
   type BriefingCoordinatorPatch,
   type BriefingCoordinatorSessionInfo,
-  type BriefingCoordinatorSummary,
-  type BriefingCounts,
-  type BriefingItem,
-  type BriefingOnboardingHint,
-  type BriefingOwnerPrefs,
-  type BriefingQueueSnapshot,
-  type BriefingStatusSnapshot,
 } from './model.ts';
 import type { BriefingScheduler } from './scheduler.ts';
 import { normalizeUuidRequestId } from './service-items.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 import type { TriageQueueRunner } from './triage-queue.ts';
-
-export function itemMatchesCoordinator(item: BriefingItem, coord: BriefingCoordinator): boolean {
-  return (
-    !item.coordinatorId ||
-    item.coordinatorId === coord.id ||
-    Boolean(parseDirectTargetSessionId(item.coordinatorId))
-  );
-}
-
-export function countBriefingItems(items: readonly BriefingItem[]): BriefingCounts {
-  const counts = createEmptyBriefingCounts();
-  for (const item of items) {
-    if (item.status === 'resolved' || item.status === 'dismissed') {
-      counts.done += 1;
-      if (item.bucket === 'auto_handled') counts.autoHandled += 1;
-      continue;
-    }
-    if (item.status === 'snoozed') {
-      counts.snoozed += 1;
-      continue;
-    }
-    if (item.triageStatus === 'queued' || item.triageStatus === 'triaging') {
-      counts.pendingTriage += 1;
-    }
-    if (item.bucket === 'action_needed') {
-      counts.actionNeeded += 1;
-      if (item.priority === 'failed') counts.failed += 1;
-      else counts.urgent += 1;
-    } else if (item.bucket === 'review') {
-      counts.review += 1;
-    } else if (item.bucket === 'filtered') {
-      counts.filtered += 1;
-      counts.digest += 1;
-    } else if (item.bucket === 'auto_handled') {
-      counts.autoHandled += 1;
-    }
-  }
-  counts.actionable = counts.actionNeeded;
-  return counts;
-}
 
 export async function buildCoordinatorSessionInfo(
   sessionId: string | undefined,
@@ -99,21 +45,6 @@ export async function buildCoordinatorSessionInfo(
     agent: 'unknown',
     activityState: 'unknown',
     available: false,
-  };
-}
-
-function buildSilentOnboardingHint(
-  prefs: BriefingOwnerPrefs,
-  thresholdMs: number,
-): BriefingOnboardingHint {
-  return {
-    shouldShow: false,
-    dismissed: Boolean(prefs.hintDismissedAt),
-    ...(prefs.hintDismissedAt && { dismissedAt: prefs.hintDismissedAt }),
-    waitingCount: 0,
-    waitingSessionCount: 0,
-    oldestWaitingMs: 0,
-    thresholdMs,
   };
 }
 
@@ -267,147 +198,6 @@ export async function createCoordinatorRecord(input: {
   await input.scheduler.rescheduleCoordinator(input.ownerId, saved.id);
   input.host.notifyWorkspaceChange();
   return saved;
-}
-
-export async function buildCoordinatorSummaries(input: {
-  host: PierPluginServerHost;
-  store: BriefingStoreLike;
-  triageQueue: TriageQueueRunner;
-  request: unknown;
-  ownerId: string;
-  coordinators: readonly BriefingCoordinator[];
-  allItems: readonly BriefingItem[];
-  visibleById: ReadonlyMap<string, Session>;
-}): Promise<BriefingCoordinatorSummary[]> {
-  const summaries: BriefingCoordinatorSummary[] = [];
-  const readFallback = async (sessionId: string) => {
-    const principal = input.host.getRequestPrincipal(input.request);
-    if (principal?.role === 'user') {
-      const allowed = await input.host.authorizeSession(input.request, 'read', sessionId);
-      if (!allowed) return undefined;
-    }
-    const detail = await input.host.readSession(sessionId, 1);
-    return detail.session;
-  };
-  for (const coord of input.coordinators) {
-    const [digest, queue] = await Promise.all([
-      input.store.getDigestState(input.ownerId, coord.id),
-      input.triageQueue.getSnapshot(input.ownerId, coord),
-    ]);
-    const scopedItems = input.allItems.filter((item) => itemMatchesCoordinator(item, coord));
-    const coordinatorSession = await buildCoordinatorSessionInfo(
-      coord.coordinatorSessionId,
-      input.visibleById,
-      readFallback,
-    );
-    summaries.push({
-      ...coord,
-      digest: { ...digest, coordinatorId: coord.id, pendingBufferCount: queue.queuedCount },
-      queue,
-      counts: countBriefingItems(scopedItems),
-      coordinatorSession,
-    });
-  }
-  return summaries;
-}
-
-export async function buildBriefingStatusSnapshot(input: {
-  host: PierPluginServerHost;
-  store: BriefingStoreLike;
-  triageQueue: TriageQueueRunner;
-  request: unknown;
-  ownerId: string;
-  coordinatorId?: string;
-  topology: ReadonlyMap<string, SessionTopologyInfo>;
-  nowMs?: number;
-  onboardingBacklogMs?: number;
-}): Promise<BriefingStatusSnapshot> {
-  const nowMs = input.nowMs ?? Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  await input.store.wakeSnoozedItems(input.ownerId, nowIso);
-
-  const [coordinators, prefs, visible, allItems] = await Promise.all([
-    input.store.listCoordinators(input.ownerId),
-    input.store.getOwnerPrefs(input.ownerId),
-    input.host.listSessionsForRequest(input.request),
-    input.store.listItems({ ownerId: input.ownerId, limit: briefingLimits.maxListLimit }),
-  ]);
-
-  const principal = input.host.getRequestPrincipal(input.request);
-  const visibleById = new Map<string, Session>(visible.sessions.map((s) => [s.id, s]));
-
-  const visibleItems =
-    principal?.role === 'user'
-      ? allItems.filter((item) => visibleById.has(item.sessionId))
-      : allItems;
-
-  const totalCounts = countBriefingItems(visibleItems);
-  const summaries = await buildCoordinatorSummaries({
-    host: input.host,
-    store: input.store,
-    triageQueue: input.triageQueue,
-    request: input.request,
-    ownerId: input.ownerId,
-    coordinators,
-    allItems: visibleItems,
-    visibleById,
-  });
-
-  let activeSummary = input.coordinatorId
-    ? summaries.find((s) => s.id === input.coordinatorId)
-    : undefined;
-  if (input.coordinatorId && !activeSummary) {
-    throw new PierError('not_found', `总控实例不存在（${input.coordinatorId}）。`, 404);
-  }
-  if (!activeSummary) {
-    const mcpCaller = input.host.getMcpCaller?.(input.request)?.sessionId;
-    if (mcpCaller) activeSummary = summaries.find((s) => s.coordinatorSessionId === mcpCaller);
-    if (!activeSummary && prefs.defaultCoordinatorId) {
-      activeSummary = summaries.find((s) => s.id === prefs.defaultCoordinatorId);
-    }
-    if (!activeSummary && summaries.length > 0) activeSummary = summaries[0];
-  }
-
-  const onboardingHint = buildSilentOnboardingHint(
-    prefs,
-    input.onboardingBacklogMs ?? briefingLimits.defaultOnboardingBacklogMs,
-  );
-
-  const visibleSessionIds = new Set(visible.sessions.filter((s) => !s.archived).map((s) => s.id));
-  const availableGroups = deriveAvailableGroups(
-    input.topology,
-    principal?.role === 'user' ? visibleSessionIds : undefined,
-  );
-
-  const config = activeSummary
-    ? coordinatorToBriefingConfig(activeSummary)
-    : createDefaultBriefingConfig(input.ownerId, nowIso, { deterministicOnly: false });
-  const digest = activeSummary
-    ? activeSummary.digest
-    : createDefaultDigestState(input.ownerId, nowIso);
-  const queue: BriefingQueueSnapshot = activeSummary
-    ? activeSummary.queue
-    : await input.triageQueue.getSnapshot(input.ownerId, undefined);
-
-  return {
-    ownerId: input.ownerId,
-    overviewEnabled: prefs.overviewEnabled,
-    counts: input.coordinatorId && activeSummary ? activeSummary.counts : totalCounts,
-    deterministicCounts: createEmptyBriefingCounts(),
-    config,
-    digest,
-    queue: queue ?? createDefaultQueueSnapshot(),
-    ...(activeSummary?.coordinatorSession && {
-      coordinatorSession: activeSummary.coordinatorSession,
-    }),
-    ...(activeSummary && { activeCoordinatorId: activeSummary.id }),
-    ...(prefs.defaultCoordinatorId && { defaultCoordinatorId: prefs.defaultCoordinatorId }),
-    coordinators: summaries,
-    onboardingHint,
-    availableGroups,
-    hasTopologyProvider: input.topology.size > 0,
-    defaultPromptTemplate: DEFAULT_BRIEFING_PROMPT,
-  };
 }
 
 export async function sendCoordinatorChatMessage(input: {

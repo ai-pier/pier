@@ -14,6 +14,7 @@ import {
   SQLITE_V2_SCHEMA_SQL,
 } from './store-migrations.ts';
 import { SQLITE_MIGRATE_V3_TO_V4_STATEMENTS } from './store-migrations-v4.ts';
+import { SQLITE_MIGRATE_V4_TO_V5_STATEMENTS } from './store-migrations-v5.ts';
 import {
   rowToAudit,
   rowToCoordinator,
@@ -68,6 +69,23 @@ export function initSqliteBriefingSchema(db: DatabaseSync): void {
     db.exec('BEGIN');
     try {
       for (const stmt of SQLITE_MIGRATE_V3_TO_V4_STATEMENTS) {
+        db.exec(stmt);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  const queueCols = db.prepare('PRAGMA table_info(briefing_triage_queue)').all() as Array<{
+    name?: string;
+  }>;
+  const hasSeq = queueCols.some((c) => c.name === 'seq');
+  if (!hasSeq) {
+    db.exec('BEGIN');
+    try {
+      for (const stmt of SQLITE_MIGRATE_V4_TO_V5_STATEMENTS) {
         db.exec(stmt);
       }
       db.exec('COMMIT');

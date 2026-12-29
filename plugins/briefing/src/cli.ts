@@ -27,9 +27,16 @@ function parseBool(raw: string, flag: string): boolean {
   );
 }
 
-function parseIntOpt(raw: string, flag: string): number {
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n) || n < 0) {
+export function parseIntOpt(raw: string, flag: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new PierPluginCliError('invalid_argument', `${flag} must be a non-negative integer`, {
+      exitCode: 2,
+      recoverable: true,
+    });
+  }
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(n) || n < 0) {
     throw new PierPluginCliError('invalid_argument', `${flag} must be a non-negative integer`, {
       exitCode: 2,
       recoverable: true,
@@ -310,6 +317,8 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--session <sessionId>', '绑定总控会话 ID（传空字符串解绑）')
     .option('--deterministic-only <bool>', '是否开启仅确定性队列（0 模型）模式')
     .option('--debounce <seconds>', '静默防抖秒数（0 表示关闭）')
+    .option('--max-wait <seconds>', '合批最大等待秒数（5-600）')
+    .option('--max-batch <count>', '单批最大条数（1-30）')
     .option('--morning <bool>', '是否开启每日早上定时整理')
     .option('--morning-time <hhmm>', '每日早上整理时间（HH:MM）')
     .option('--evening <bool>', '是否开启每日晚上定时整理')
@@ -326,6 +335,8 @@ export function registerCli(ctx: PierPluginCliContext): void {
         session?: string;
         deterministicOnly?: string;
         debounce?: string;
+        maxWait?: string;
+        maxBatch?: string;
         morning?: string;
         morningTime?: string;
         evening?: string;
@@ -347,6 +358,12 @@ export function registerCli(ctx: PierPluginCliContext): void {
         }
         if (opts.debounce !== undefined) {
           patch.debounceSeconds = parseIntOpt(opts.debounce, '--debounce');
+        }
+        if (opts.maxWait !== undefined) {
+          patch.maxWaitSeconds = parseIntOpt(opts.maxWait, '--max-wait');
+        }
+        if (opts.maxBatch !== undefined) {
+          patch.maxBatchSize = parseIntOpt(opts.maxBatch, '--max-batch');
         }
         if (opts.morning !== undefined) patch.morningEnabled = parseBool(opts.morning, '--morning');
         if (opts.morningTime !== undefined) patch.morningTime = opts.morningTime;

@@ -73,7 +73,22 @@ export interface ListBriefingItemsQuery {
   source?: BriefingSource;
   groupId?: string;
   sessionId?: string;
+  visibleSessionIds?: readonly string[];
   limit?: number;
+  offset?: number;
+}
+
+export interface CountBriefingItemsQuery {
+  ownerId: string;
+  coordinatorIds?: readonly string[];
+  source?: BriefingSource;
+  visibleSessionIds?: readonly string[];
+}
+
+export interface IngestInboxMessageResult {
+  inserted: boolean;
+  item: BriefingItem;
+  queueEntry?: BriefingTriageQueueEntry;
 }
 
 export interface AppendBufferInput {
@@ -179,6 +194,11 @@ export interface BriefingStoreLike {
   markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): MaybePromise<number>;
   wakeSnoozedItems(ownerId: string, nowIso: string): MaybePromise<number>;
   countItems(ownerId: string, options?: { source?: BriefingSource }): MaybePromise<BriefingCounts>;
+  countItemsScoped(query: CountBriefingItemsQuery): MaybePromise<BriefingCounts>;
+  ingestInboxMessage(
+    itemInput: UpsertBriefingItemInput,
+    queueInput?: Omit<EnqueueTriageInput, 'itemId'>,
+  ): MaybePromise<IngestInboxMessageResult>;
 
   // Inbox filter rules
   listInboxRules(ownerId: string): MaybePromise<InboxFilterRule[]>;
@@ -199,12 +219,19 @@ export interface BriefingStoreLike {
   ): MaybePromise<BriefingTriageQueueEntry[]>;
   getTriageQueueCounts(ownerId: string, coordinatorId: string): MaybePromise<TriageQueueCounts>;
   listDistinctQueuedCoordinators(): MaybePromise<Array<{ ownerId: string; coordinatorId: string }>>;
+  listTriageBatchByBatchId(
+    ownerId: string,
+    batchId: string,
+  ): MaybePromise<BriefingTriageQueueEntry[]>;
+  listStaleProcessingEntries(): MaybePromise<BriefingTriageQueueEntry[]>;
   claimTriageBatch(
     ownerId: string,
     coordinatorId: string,
     batchId: string,
+    dispatchRequestId: string,
     limit: number,
     nowIso: string,
+    options?: { ignoreAvailableAt?: boolean },
   ): MaybePromise<BriefingTriageQueueEntry[]>;
   completeTriageBatch(
     ownerId: string,
@@ -385,6 +412,7 @@ export interface BriefingInboxRuleRow {
 
 export interface BriefingTriageQueueRow {
   id: string;
+  seq?: number | string | null;
   owner_id: string;
   coordinator_id: string;
   item_id: string;
@@ -394,6 +422,7 @@ export interface BriefingTriageQueueRow {
   available_at: string;
   enqueued_at: string;
   batch_id: string | null;
+  dispatch_request_id?: string | null;
   attempts: number | string;
   last_error: string | null;
   updated_at: string;

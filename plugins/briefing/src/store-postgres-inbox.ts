@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import {
   GLOBAL_COORDINATOR_ID,
+  priorityToBucket,
   type BriefingQueueItemStatus,
   type BriefingTriageQueueEntry,
   type InboxFilterRule,
@@ -10,11 +11,15 @@ import type { PostgresBriefingV4Tables } from './store-migrations-v4.ts';
 import {
   inboxRuleToConfigJson,
   rowToInboxRule,
+  rowToItem,
   rowToTriageQueueEntry,
   type BriefingInboxRuleRow,
+  type BriefingItemRow,
   type BriefingTriageQueueRow,
   type EnqueueTriageInput,
+  type IngestInboxMessageResult,
   type TriageQueueCounts,
+  type UpsertBriefingItemInput,
 } from './store-schema.ts';
 
 export class PostgresBriefingInboxRepo {
@@ -133,9 +138,31 @@ export class PostgresBriefingInboxRepo {
     const res = await this.db.query<BriefingTriageQueueRow & Record<string, unknown>>(
       `SELECT * FROM ${this.t.triageQueue}
         WHERE ${clauses.join(' AND ')}
-        ORDER BY enqueued_at ASC, id ASC
+        ORDER BY enqueued_at ASC, seq ASC, id ASC
         LIMIT $${params.length}`,
       params,
+    );
+    return res.rows.map(rowToTriageQueueEntry);
+  }
+
+  async listTriageBatchByBatchId(
+    ownerId: string,
+    batchId: string,
+  ): Promise<BriefingTriageQueueEntry[]> {
+    const res = await this.db.query<BriefingTriageQueueRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.triageQueue}
+        WHERE owner_id = $1 AND batch_id = $2
+        ORDER BY enqueued_at ASC, seq ASC, id ASC`,
+      [ownerId, batchId],
+    );
+    return res.rows.map(rowToTriageQueueEntry);
+  }
+
+  async listStaleProcessingEntries(): Promise<BriefingTriageQueueEntry[]> {
+    const res = await this.db.query<BriefingTriageQueueRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.triageQueue}
+        WHERE status = 'processing'
+        ORDER BY enqueued_at ASC, seq ASC, id ASC`,
     );
     return res.rows.map(rowToTriageQueueEntry);
   }
@@ -159,7 +186,7 @@ export class PostgresBriefingInboxRepo {
       oldest_enqueued: string | null;
       earliest_available: string | null;
     }>(
-      `SELECT MIN(enqueued_at) AS oldest_enqueued, MAX(available_at) AS earliest_available
+      `SELECT MIN(enqueued_at) AS oldest_enqueued, MIN(available_at) AS earliest_available
          FROM ${this.t.triageQueue}
         WHERE owner_id = $1 AND coordinator_id = $2 AND status = 'queued'`,
       [ownerId, coordinatorId],
@@ -187,32 +214,47 @@ export class PostgresBriefingInboxRepo {
     ownerId: string,
     coordinatorId: string,
     batchId: string,
+    dispatchRequestId: string,
     limit: number,
     nowIso: string,
+    options?: { ignoreAvailableAt?: boolean },
   ): Promise<BriefingTriageQueueEntry[]> {
     const safeLimit = Math.max(1, Math.min(50, limit));
+    const ignoreAvailable = Boolean(options?.ignoreAvailableAt);
     return this.db.transaction(async (tx) => {
-      const candidates = await tx.query<BriefingTriageQueueRow & Record<string, unknown>>(
-        `SELECT * FROM ${this.t.triageQueue}
-          WHERE owner_id = $1 AND coordinator_id = $2 AND status = 'queued'
-          ORDER BY enqueued_at ASC, id ASC
-          LIMIT $3
-          FOR UPDATE SKIP LOCKED`,
-        [ownerId, coordinatorId, safeLimit],
-      );
+      const candidates = ignoreAvailable
+        ? await tx.query<BriefingTriageQueueRow & Record<string, unknown>>(
+            `SELECT * FROM ${this.t.triageQueue}
+              WHERE owner_id = $1 AND coordinator_id = $2 AND status = 'queued'
+              ORDER BY enqueued_at ASC, seq ASC, id ASC
+              LIMIT $3
+              FOR UPDATE SKIP LOCKED`,
+            [ownerId, coordinatorId, safeLimit],
+          )
+        : await tx.query<BriefingTriageQueueRow & Record<string, unknown>>(
+            `SELECT * FROM ${this.t.triageQueue}
+              WHERE owner_id = $1 AND coordinator_id = $2 AND status = 'queued' AND available_at <= $3
+              ORDER BY enqueued_at ASC, seq ASC, id ASC
+              LIMIT $4
+              FOR UPDATE SKIP LOCKED`,
+            [ownerId, coordinatorId, nowIso, safeLimit],
+          );
       if (candidates.rows.length === 0) return [];
       const ids = candidates.rows.map((c) => c.id);
-      const ph = ids.map((_, idx) => `$${idx + 3}`).join(', ');
+      const ph = ids.map((_, idx) => `$${idx + 4}`).join(', ');
       const updated = await tx.query<BriefingTriageQueueRow & Record<string, unknown>>(
         `UPDATE ${this.t.triageQueue}
-            SET status = 'processing', batch_id = $1, attempts = attempts + 1, updated_at = $2
+            SET status = 'processing', batch_id = $1, dispatch_request_id = $2, attempts = attempts + 1, updated_at = $3
           WHERE id IN (${ph})
           RETURNING *`,
-        [batchId, nowIso, ...ids],
+        [batchId, dispatchRequestId, nowIso, ...ids],
       );
       return updated.rows
         .map(rowToTriageQueueEntry)
-        .sort((a, b) => a.enqueuedAt.localeCompare(b.enqueuedAt) || a.id.localeCompare(b.id));
+        .sort(
+          (a, b) =>
+            a.enqueuedAt.localeCompare(b.enqueuedAt) || a.seq - b.seq || a.id.localeCompare(b.id),
+        );
     });
   }
 
@@ -362,11 +404,97 @@ export class PostgresBriefingInboxRepo {
     if (!existing) return false;
     await this.db.query(
       `UPDATE ${this.t.triageQueue}
-          SET coordinator_id = $1, status = 'queued', batch_id = NULL, attempts = 0,
+          SET coordinator_id = $1, status = 'queued', batch_id = NULL, dispatch_request_id = NULL, attempts = 0,
               available_at = $2, enqueued_at = $2, last_error = NULL, updated_at = $2
         WHERE id = $3`,
       [coordinatorId, nowIso, existing.id],
     );
     return true;
+  }
+
+  async ingestInboxMessage(
+    itemInput: UpsertBriefingItemInput,
+    queueInput?: Omit<EnqueueTriageInput, 'itemId'>,
+  ): Promise<IngestInboxMessageResult> {
+    return this.db.transaction(async (tx) => {
+      const coordId = itemInput.coordinatorId ?? '';
+      const existingRes = await tx.query<BriefingItemRow & Record<string, unknown>>(
+        `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2 AND dedupe_key = $3`,
+        [itemInput.ownerId, coordId, itemInput.dedupeKey],
+      );
+      if (existingRes.rows[0]) {
+        return { inserted: false, item: rowToItem(existingRes.rows[0]) };
+      }
+      const now = new Date().toISOString();
+      const bucket = itemInput.bucket ?? priorityToBucket(itemInput.priority);
+      const triageStatus = itemInput.triageStatus ?? 'triaged';
+      const ins = await tx.query<BriefingItemRow & Record<string, unknown>>(
+        `INSERT INTO ${this.t.items} (
+          id, owner_id, coordinator_id, dedupe_key, session_id, session_title, group_id, group_title, turn_id,
+          source, bucket, priority, reason, title, summary, raw_text, triage_status, triage_reason,
+          matched_rule_id, triage_error, suggested_options_json, recommended_action, status,
+          metadata_json, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'open',$23,$24,$24)
+        ON CONFLICT (owner_id, coordinator_id, dedupe_key) DO NOTHING
+        RETURNING *`,
+        [
+          randomUUID(),
+          itemInput.ownerId,
+          coordId,
+          itemInput.dedupeKey,
+          itemInput.sessionId,
+          itemInput.sessionTitle,
+          itemInput.groupId ?? null,
+          itemInput.groupTitle ?? null,
+          itemInput.turnId ?? null,
+          itemInput.source,
+          bucket,
+          itemInput.priority,
+          itemInput.reason,
+          itemInput.title,
+          itemInput.summary,
+          itemInput.rawText ?? null,
+          triageStatus,
+          itemInput.triageReason ?? null,
+          itemInput.matchedRuleId ?? null,
+          itemInput.triageError ?? null,
+          JSON.stringify(itemInput.suggestedOptions ?? []),
+          itemInput.recommendedAction ?? null,
+          itemInput.metadata ? JSON.stringify(itemInput.metadata) : null,
+          now,
+        ],
+      );
+      if (!ins.rows[0]) {
+        const raced = await tx.query<BriefingItemRow & Record<string, unknown>>(
+          `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2 AND dedupe_key = $3`,
+          [itemInput.ownerId, coordId, itemInput.dedupeKey],
+        );
+        return { inserted: false, item: rowToItem(raced.rows[0]!) };
+      }
+      const item = rowToItem(ins.rows[0]);
+      let queueEntry: BriefingTriageQueueEntry | undefined;
+      if (queueInput) {
+        const qRes = await tx.query<BriefingTriageQueueRow & Record<string, unknown>>(
+          `INSERT INTO ${this.t.triageQueue} (
+            id, owner_id, coordinator_id, item_id, session_id, turn_id,
+            status, available_at, enqueued_at, attempts, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,'queued',$7,$8,0,$8)
+          ON CONFLICT (owner_id, coordinator_id, item_id) DO NOTHING
+          RETURNING *`,
+          [
+            randomUUID(),
+            queueInput.ownerId,
+            queueInput.coordinatorId,
+            item.id,
+            queueInput.sessionId,
+            queueInput.turnId,
+            queueInput.availableAt,
+            queueInput.enqueuedAt,
+          ],
+        );
+        if (qRes.rows[0]) queueEntry = rowToTriageQueueEntry(qRes.rows[0]);
+      }
+      return { inserted: true, item, ...(queueEntry && { queueEntry }) };
+    });
   }
 }

@@ -83,6 +83,7 @@ export interface BriefingItem {
 
 export interface BriefingTriageQueueEntry {
   id: string;
+  seq: number;
   ownerId: string;
   coordinatorId: string;
   itemId: string;
@@ -92,6 +93,7 @@ export interface BriefingTriageQueueEntry {
   availableAt: string;
   enqueuedAt: string;
   batchId?: string;
+  dispatchRequestId?: string;
   attempts: number;
   lastError?: string;
   updatedAt: string;

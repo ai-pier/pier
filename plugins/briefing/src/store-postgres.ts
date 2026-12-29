@@ -35,7 +35,9 @@ import {
   type BriefingMemoryRow,
   type BriefingStoreLike,
   type BriefingWatermarkRow,
+  type CountBriefingItemsQuery,
   type EnqueueTriageInput,
+  type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
   type RecordAuditInput,
   type TriageQueueCounts,
@@ -239,6 +241,17 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.items.countItems(ownerId, options);
   }
+  countItemsScoped(query: CountBriefingItemsQuery): Promise<BriefingCounts> {
+    this.ensureOpen();
+    return this.items.countItemsScoped(query);
+  }
+  ingestInboxMessage(
+    itemInput: UpsertBriefingItemInput,
+    queueInput?: Omit<EnqueueTriageInput, 'itemId'>,
+  ): Promise<IngestInboxMessageResult> {
+    this.ensureOpen();
+    return this.inbox.ingestInboxMessage(itemInput, queueInput);
+  }
 
   listInboxRules(ownerId: string): Promise<InboxFilterRule[]> {
     this.ensureOpen();
@@ -283,15 +296,33 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.inbox.listDistinctQueuedCoordinators();
   }
+  listTriageBatchByBatchId(ownerId: string, batchId: string): Promise<BriefingTriageQueueEntry[]> {
+    this.ensureOpen();
+    return this.inbox.listTriageBatchByBatchId(ownerId, batchId);
+  }
+  listStaleProcessingEntries(): Promise<BriefingTriageQueueEntry[]> {
+    this.ensureOpen();
+    return this.inbox.listStaleProcessingEntries();
+  }
   claimTriageBatch(
     ownerId: string,
     coordinatorId: string,
     batchId: string,
+    dispatchRequestId: string,
     limit: number,
     nowIso: string,
+    options?: { ignoreAvailableAt?: boolean },
   ): Promise<BriefingTriageQueueEntry[]> {
     this.ensureOpen();
-    return this.inbox.claimTriageBatch(ownerId, coordinatorId, batchId, limit, nowIso);
+    return this.inbox.claimTriageBatch(
+      ownerId,
+      coordinatorId,
+      batchId,
+      dispatchRequestId,
+      limit,
+      nowIso,
+      options,
+    );
   }
   completeTriageBatch(
     ownerId: string,

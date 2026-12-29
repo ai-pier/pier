@@ -152,6 +152,21 @@ test(
     });
     const filteredItemId = upFiltered.json<{ item: { id: string } }>().item.id;
 
+    const upAutoHandled = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        dedupeKey: 'inbox:beta:t3',
+        sessionId: betaId,
+        bucket: 'auto_handled',
+        priority: 'digest',
+        title: '已自动确认环境健康检查',
+        summary: '总控按授权策略已代回原会话。',
+      },
+    });
+    const autoHandledItemId = upAutoHandled.json<{ item: { id: string } }>().item.id;
+
     const browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
     });
@@ -244,6 +259,10 @@ test(
     await desktop.getByTestId(`briefing-card-${filteredItemId}`).waitFor();
     await desktop.getByTestId(`briefing-rescue-${filteredItemId}`).click();
     await desktop.getByTestId(`briefing-card-${filteredItemId}`).waitFor({ state: 'hidden' });
+
+    // Switch to independent Auto-Handled tab -> verify auto_handled card renders cleanly
+    await desktop.getByTestId('briefing-tab-auto_handled').click();
+    await desktop.getByTestId(`briefing-card-${autoHandledItemId}`).waitFor();
 
     // Back to Action Needed -> click suggested option chip -> send inline reply -> clears card
     await desktop.getByTestId('briefing-tab-action_needed').click();

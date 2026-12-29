@@ -14,16 +14,42 @@ import {
   type InboxFilterRule,
   type InboxFilterRuleCreateInput,
   type InboxFilterRulePatch,
+  type InboxTab,
 } from './types.ts';
+
+function buildItemsQueryForTab(tab: InboxTab, coordId: string | null): string {
+  const params = new URLSearchParams();
+  params.set('limit', '100');
+  if (tab === 'action_needed') {
+    params.set('bucket', 'action_needed');
+    params.set('status', 'open');
+  } else if (tab === 'review') {
+    params.set('bucket', 'review');
+    params.set('status', 'open');
+  } else if (tab === 'filtered') {
+    params.set('bucket', 'filtered');
+    params.set('status', 'open');
+  } else if (tab === 'auto_handled') {
+    params.set('bucket', 'auto_handled');
+    params.set('status', 'all');
+  } else {
+    params.set('status', 'all');
+  }
+  if (coordId) params.set('coordinatorId', coordId);
+  return `/api/plugins/briefing/items?${params.toString()}`;
+}
 
 export function useBriefingInbox(input: {
   client: PierSidePaneClient;
   isEn: boolean;
+  activeTab: InboxTab;
   catalogRevision?: number;
   onBadgeCountChange(count: number): void;
   onStatusChange?(status: BriefingStatusSnapshot): void;
 }) {
-  const { client, isEn, catalogRevision, onBadgeCountChange, onStatusChange } = input;
+  const { client, isEn, activeTab, catalogRevision, onBadgeCountChange, onStatusChange } = input;
+  const activeTabRef = useRef<InboxTab>(activeTab);
+  activeTabRef.current = activeTab;
   const [status, setStatus] = useState<BriefingStatusSnapshot | null>(null);
   const [selectedCoordId, setSelectedCoordId] = useState<string | null>(null);
   const selectedCoordIdRef = useRef<string | null>(null);
@@ -64,11 +90,9 @@ export function useBriefingInbox(input: {
         }
         if (activeId !== selectedCoordIdRef.current) selectCoord(activeId);
 
-        const coordQs = activeId ? `&coordinatorId=${encodeURIComponent(activeId)}` : '';
+        const itemsUrl = buildItemsQueryForTab(activeTabRef.current, activeId);
         const [nextItems, nextRules, nextMemories, nextAudits] = await Promise.all([
-          client.request<{ items: BriefingItem[] }>(
-            `/api/plugins/briefing/items?status=all&limit=200${coordQs}`,
-          ),
+          client.request<{ items: BriefingItem[] }>(itemsUrl),
           client.request<{ rules: InboxFilterRule[] }>('/api/plugins/briefing/rules'),
           activeId
             ? client.request<{ memories: BriefingMemoryEntry[] }>(
@@ -106,7 +130,7 @@ export function useBriefingInbox(input: {
 
   useEffect(() => {
     void refresh();
-  }, [refresh, catalogRevision]);
+  }, [refresh, catalogRevision, activeTab]);
 
   const activeCoordinator = useMemo(
     () => status?.coordinators.find((c) => c.id === selectedCoordId) ?? null,

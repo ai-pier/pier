@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { PGlite } from '@electric-sql/pglite';
@@ -26,6 +27,7 @@ import {
   createDefaultBriefingCoordinator,
   createDefaultInboxRule,
   evaluateInboxRules,
+  makeDirectTargetRouteId,
   parseTriageBatchPayload,
   PostgresBriefingStore,
   SqliteBriefingStore,
@@ -33,6 +35,7 @@ import {
   type BriefingItem,
   type InboxFilterRule,
 } from '../plugins/briefing/src/index.ts';
+import { parseIntOpt } from '../plugins/briefing/src/cli.ts';
 
 function createPgliteDbContext(pglite: PGlite, schema = 'public'): PluginPostgresDatabaseContext {
   const executor: PluginSqlExecutor = {
@@ -80,10 +83,14 @@ function makeStubHost(opts: {
     }>
   >;
   topology?: Map<string, SessionTopologyInfo>;
+  hasTopologyProvider?: boolean;
   onSendSystemMessage?: (sessionId: string, text: string, requestId: string) => Promise<void>;
 }) {
   const eventHandlers: Array<(event: PierEvent) => void> = [];
   const humanSendHandlers: Array<(sessionId: string) => void> = [];
+  const humanLifecycleHandlers: Array<
+    (ev: { sessionId: string; phase: 'dispatching' | 'delivered' | 'failed' }) => void
+  > = [];
   const sentSystemMessages: Array<{ sessionId: string; text: string; requestId: string }> = [];
 
   const host = {
@@ -98,11 +105,24 @@ function makeStubHost(opts: {
       humanSendHandlers.push(fn);
       return () => {};
     },
-    onHumanSendLifecycle() {
+    onHumanSendLifecycle(
+      fn: (ev: { sessionId: string; phase: 'dispatching' | 'delivered' | 'failed' }) => void,
+    ) {
+      humanLifecycleHandlers.push(fn);
       return () => {};
     },
     async readSessionTopology() {
       return opts.topology ?? new Map<string, SessionTopologyInfo>();
+    },
+    async readSessionTopologyOverview() {
+      const items = opts.topology ?? new Map<string, SessionTopologyInfo>();
+      const hasProvider = opts.hasTopologyProvider ?? items.size > 0;
+      return {
+        available: hasProvider,
+        hasProvider,
+        providerCount: hasProvider ? 1 : 0,
+        items,
+      };
     },
     async listSessions() {
       return {
@@ -161,6 +181,12 @@ function makeStubHost(opts: {
     },
     emitHumanSend: (sessionId: string) => {
       for (const h of humanSendHandlers) h(sessionId);
+    },
+    emitHumanSendLifecycle: (ev: {
+      sessionId: string;
+      phase: 'dispatching' | 'delivered' | 'failed';
+    }) => {
+      for (const h of humanLifecycleHandlers) h(ev);
     },
     sentSystemMessages,
   };
@@ -679,6 +705,8 @@ test('SQLite + PGlite symmetry: debounced batching, strict single-flight FIFO, m
     CREATE TABLE briefing_audits (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, coordinator_id TEXT NOT NULL DEFAULT '', session_id TEXT, session_title TEXT, action TEXT NOT NULL, summary TEXT NOT NULL, request_id TEXT, created_at TEXT NOT NULL);
     INSERT INTO briefing_items (id, owner_id, coordinator_id, dedupe_key, session_id, session_title, source, priority, reason, title, summary, status, created_at, updated_at)
     VALUES ('old-det', 'admin', '', 'det:approval:s1', 's1', 'S1', 'deterministic', 'urgent', 'approval.requested', 'Old noise', 'Noise', 'open', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');
+    INSERT INTO briefing_buffer (id, owner_id, coordinator_id, session_id, session_title, turn_id, excerpt, event_at, consumed_at, created_at)
+    VALUES ('buf-legacy-v3', 'admin', '', 's1', 'S1', 't0', 'old unconsumed', '2026-12-20T00:00:00Z', NULL, '2026-12-20T00:00:00Z');
   `);
   legacyDb.close();
 
@@ -690,6 +718,11 @@ test('SQLite + PGlite symmetry: debounced batching, strict single-flight FIFO, m
     'Legacy deterministic attention noise must be auto-archived during v4 migration',
   );
   assert.equal(oldItem.resolvedBy, 'migrated_v2_cleanup');
+  assert.equal(
+    migratedStore.countUnconsumedBuffer('admin', ''),
+    0,
+    'v5 migration must archive unconsumed legacy buffer rows',
+  );
   migratedStore.close();
 
   // 2. Run identical FIFO batching + single-flight + crash-recovery suite on BOTH SQLite and PGlite
@@ -803,7 +836,14 @@ test('SQLite + PGlite symmetry: debounced batching, strict single-flight FIFO, m
       availableAt: nowIso,
       enqueuedAt: nowIso,
     });
-    await store.claimTriageBatch('admin', coord.id, 'stale-batch', 10, nowIso);
+    await store.claimTriageBatch(
+      'admin',
+      coord.id,
+      'stale-batch',
+      'briefing-stale-batch',
+      10,
+      nowIso,
+    );
     assert.equal((await store.getTriageQueueCounts('admin', coord.id)).processing, 1);
 
     let recoveredRan = false;
@@ -1134,4 +1174,736 @@ test('HTTP routes & MCP contract: rules CRUD + explain, triage/apply, bucket swi
     headers,
   });
   assert.equal(statusAfter.json<{ counts: { actionNeeded: number } }>().counts.actionNeeded, 0);
+});
+
+test('P0-1 adversarial child process: slow sendSystemMessage timeout & mid-send turn_failed produce 0 unhandledRejection and exit 0', () => {
+  const runnerPath = resolve('plugins/briefing/src/digest-runner.ts');
+  const storePath = resolve('plugins/briefing/src/store-sqlite.ts');
+  const modelPath = resolve('plugins/briefing/src/model.ts');
+  const script = `
+    import { mkdtempSync, rmSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { join } from 'node:path';
+    import { BriefingDigestRunner } from ${JSON.stringify(runnerPath)};
+    import { SqliteBriefingStore } from ${JSON.stringify(storePath)};
+    import { createDefaultBriefingCoordinator } from ${JSON.stringify(modelPath)};
+
+    const dir = mkdtempSync(join(tmpdir(), 'pier-p0-1-'));
+    const store = new SqliteBriefingStore(dir);
+    try {
+      const coord = store.saveCoordinator({
+        ...createDefaultBriefingCoordinator({ id: 'c1', ownerId: 'admin', nowIso: new Date().toISOString() }),
+        coordinatorSessionId: 'sess-c',
+      });
+      const item = store.upsertItem({
+        ownerId: 'admin', coordinatorId: 'c1', dedupeKey: 'k1', sessionId: 's1', sessionTitle: 'S1',
+        source: 'lead_inbox', bucket: 'action_needed', priority: 'urgent', reason: 'session_reply',
+        title: 'T', summary: 'S', triageStatus: 'queued',
+      });
+
+      // Scenario A: sendSystemMessage slower than digestTimeoutMs (200ms vs 350ms)
+      let runner;
+      const slowHost = {
+        log() {}, notifyWorkspaceChange() {},
+        async readSession() { return { session: { id: 'sess-c', activity: { state: 'idle' } }, messages: [] }; },
+        async sendSystemMessage() { await new Promise((r) => setTimeout(r, 350)); return { requestId: 'r1', sessionId: 'sess-c', status: 'delivered', createdAt: new Date().toISOString() }; },
+      };
+      runner = new BriefingDigestRunner(slowHost, store, { digestTimeoutMs: 200 });
+      const resA = await runner.runTriageBatch({ ownerId: 'admin', coordinator: coord, batchId: 'b-timeout', items: [item] });
+      if (resA.ok !== false || resA.errorCode !== 'digest_timeout') throw new Error('Expected digest_timeout');
+      runner.close();
+
+      // Scenario B: turn_failed arrives while sendSystemMessage is still pending
+      let runnerB;
+      const failMidSendHost = {
+        log() {}, notifyWorkspaceChange() {},
+        async readSession() { return { session: { id: 'sess-c', activity: { state: 'idle' } }, messages: [] }; },
+        async sendSystemMessage() {
+          setTimeout(() => runnerB.notifyCoordinatorTurnFailed('admin', 'c1', 'sess-c', 'Model crashed mid-send'), 30);
+          await new Promise((r) => setTimeout(r, 150));
+          return { requestId: 'r2', sessionId: 'sess-c', status: 'delivered', createdAt: new Date().toISOString() };
+        },
+      };
+      runnerB = new BriefingDigestRunner(failMidSendHost, store, { digestTimeoutMs: 2000 });
+      const resB = await runnerB.runTriageBatch({ ownerId: 'admin', coordinator: coord, batchId: 'b-fail', items: [item] });
+      if (resB.ok !== false || resB.errorCode !== 'coordinator_turn_failed') throw new Error('Expected coordinator_turn_failed');
+      runnerB.close();
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  `;
+  const proc = spawnSync(
+    process.execPath,
+    ['--experimental-strip-types', '--input-type=module', '-e', script],
+    {
+      encoding: 'utf8',
+      timeout: 15_000,
+    },
+  );
+  assert.equal(proc.status, 0, `Child process crashed (status=${proc.status}):\n${proc.stderr}`);
+  assert.doesNotMatch(proc.stderr, /UnhandledPromiseRejection|ERR_UNHANDLED_REJECTION/);
+});
+
+test('P0-2, P0-3, P1-6, P1-7, P1-8, P1-9, P2-1 HTTP/MCP security, scope enforcement, direct routes, SQL counts, and strict validation', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-r1-http-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let failSendBusy = false;
+  const delivered: Array<{ nativeId: string; text: string }> = [];
+  const sessions: NativeSession[] = [
+    {
+      nativeId: 'lead-a',
+      title: 'Lead A',
+      cwd: dir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    },
+    {
+      nativeId: 'coord-1',
+      title: 'Coord 1',
+      cwd: dir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    },
+    {
+      nativeId: 'coord-2',
+      title: 'Coord 2',
+      cwd: dir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    },
+    {
+      nativeId: 'direct-z',
+      title: 'Direct Z',
+      cwd: dir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    },
+  ];
+  const adapter: Adapter = {
+    agent: 'codex',
+    supportsPierMcp: true,
+    async list() {
+      return [...sessions];
+    },
+    async lookup(nativeId) {
+      const f = sessions.find((s) => s.nativeId === nativeId);
+      if (!f) throw new PierError('not_found', 'Not found', 404);
+      return f;
+    },
+    async read(nativeId) {
+      return { session: await this.lookup(nativeId), access: { mode: 'reply' }, messages: [] };
+    },
+    async send(nativeId, text) {
+      if (failSendBusy) throw new PierError('session_busy', 'Session is busy', 409);
+      delivered.push({ nativeId, text });
+      return { nativeId };
+    },
+  };
+
+  const journal = new SendJournal(dir);
+  const server = buildServer({
+    journal,
+    service: new PierService([{ adapter, source: 'codex.dddddddddddddddddddddddd' }], () => true),
+    plugins: [createBriefingPlugin({ digestTimeoutMs: 1000 })],
+  });
+  t.after(() => server.close());
+
+  const headers = { authorization: `Bearer ${journal.token}` };
+  const sList = (await server.inject({ method: 'GET', url: '/api/sessions', headers })).json<{
+    sessions: Array<{ id: string; title: string }>;
+  }>().sessions;
+  const leadAId = sList.find((s) => s.title === 'Lead A')!.id;
+  const coord1SessId = sList.find((s) => s.title === 'Coord 1')!.id;
+  const coord2SessId = sList.find((s) => s.title === 'Coord 2')!.id;
+  const directZSessId = sList.find((s) => s.title === 'Direct Z')!.id;
+
+  const coord1Id = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/coordinators',
+      headers,
+      payload: { name: 'C1', coordinatorSessionId: coord1SessId, allowAutoReply: false },
+    })
+  ).json<{ coordinator: { id: string } }>().coordinator.id;
+
+  const coord2Id = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/coordinators',
+      headers,
+      payload: { name: 'C2', coordinatorSessionId: coord2SessId, allowAutoReply: false },
+    })
+  ).json<{ coordinator: { id: string } }>().coordinator.id;
+
+  // P0-3: Reject nonexistent coordinatorId on rule create/update with 400
+  const badRule = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/rules',
+    headers,
+    payload: { name: 'Bad Target', coordinatorId: 'nonexistent-coord' },
+  });
+  assert.equal(badRule.statusCode, 400);
+
+  // Create item owned by coord1
+  const item1Id = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        coordinatorId: coord1Id,
+        dedupeKey: 'inbox:lead-a:r1',
+        sessionId: leadAId,
+        priority: 'urgent',
+        bucket: 'action_needed',
+        title: 'Approve deploy',
+        summary: 'Need approval',
+      },
+    })
+  ).json<{ item: BriefingItem }>().item.id;
+
+  // P0-2: Agent auto-reply & audit endpoints MUST return 403 when allowAutoReply=false (0 adapter send, 0 audit write)
+  const agentReplyBlocked = await server.inject({
+    method: 'POST',
+    url: `/api/plugins/briefing/items/${encodeURIComponent(item1Id)}/agent-reply`,
+    headers: { ...headers, 'x-pier-mcp-session': coord1SessId },
+    payload: { text: 'Unauthorized auto reply' },
+  });
+  assert.equal(agentReplyBlocked.statusCode, 403);
+  assert.equal(delivered.length, 0, 'Must NOT dispatch adapter send when allowAutoReply=false');
+
+  const agentAuditBlocked = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/audits/agent',
+    headers: { ...headers, 'x-pier-mcp-session': coord1SessId },
+    payload: { coordinatorId: coord1Id, action: 'auto_reply', summary: 'Sneaky audit' },
+  });
+  assert.equal(agentAuditBlocked.statusCode, 403);
+
+  // P0-2 positive + wrong-caller check: enabling allowAutoReply allows matching caller session, rejects mismatched caller
+  await server.inject({
+    method: 'PATCH',
+    url: `/api/plugins/briefing/coordinators/${encodeURIComponent(coord1Id)}`,
+    headers,
+    payload: { allowAutoReply: true },
+  });
+  const wrongCallerBlocked = await server.inject({
+    method: 'POST',
+    url: `/api/plugins/briefing/items/${encodeURIComponent(item1Id)}/agent-reply`,
+    headers: { ...headers, 'x-pier-mcp-session': coord2SessId },
+    payload: { text: 'Wrong caller auto reply' },
+  });
+  assert.equal(wrongCallerBlocked.statusCode, 403);
+  assert.equal(delivered.length, 0);
+  // Restore allowAutoReply=false before remaining assertions
+  await server.inject({
+    method: 'PATCH',
+    url: `/api/plugins/briefing/coordinators/${encodeURIComponent(coord1Id)}`,
+    headers,
+    payload: { allowAutoReply: false },
+  });
+
+  // P1-6 & P2-1: /triage/apply forged batchId -> 404, missing itemId -> 404, cross-coordinator -> 403, unknown fields -> 400
+  const forgedBatch = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/triage/apply',
+    headers,
+    payload: {
+      coordinatorId: coord1Id,
+      batchId: 'forged-batch-id',
+      decisions: [{ messageId: item1Id, bucket: 'review' }],
+    },
+  });
+  assert.equal(forgedBatch.statusCode, 404);
+
+  const missingItem = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/triage/apply',
+    headers,
+    payload: {
+      coordinatorId: coord1Id,
+      decisions: [{ messageId: 'does-not-exist', bucket: 'review' }],
+    },
+  });
+  assert.equal(missingItem.statusCode, 404);
+
+  const crossCoord = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/triage/apply',
+    headers,
+    payload: {
+      coordinatorId: coord2Id,
+      decisions: [{ messageId: item1Id, bucket: 'filtered' }],
+    },
+  });
+  assert.equal(crossCoord.statusCode, 403);
+
+  const unknownFieldFlush = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/triage/flush',
+    headers,
+    payload: { coordinatorId: coord1Id, extraBogus: true },
+  });
+  assert.equal(unknownFieldFlush.statusCode, 400);
+
+  // P2-1: Duplicate query parameters & non-integer limit rejected with 400
+  assert.equal(
+    (
+      await server.inject({
+        method: 'GET',
+        url: '/api/plugins/briefing/items?bucket=review&bucket=filtered',
+        headers,
+      })
+    ).statusCode,
+    400,
+  );
+  assert.equal(
+    (
+      await server.inject({
+        method: 'GET',
+        url: '/api/plugins/briefing/items?status=open&status=all',
+        headers,
+      })
+    ).statusCode,
+    400,
+  );
+  assert.equal(
+    (await server.inject({ method: 'GET', url: '/api/plugins/briefing/items?limit=2xx', headers }))
+      .statusCode,
+    400,
+  );
+  assert.equal(
+    (
+      await server.inject({
+        method: 'GET',
+        url: '/api/plugins/briefing/status?coordinatorId=a&coordinatorId=b',
+        headers,
+      })
+    ).statusCode,
+    400,
+  );
+
+  // P1-7: Reply failure (409 session_busy) MUST keep item open and badge = 1
+  failSendBusy = true;
+  const busyRes = await server.inject({
+    method: 'POST',
+    url: `/api/plugins/briefing/items/${encodeURIComponent(item1Id)}/reply`,
+    headers,
+    payload: { text: 'Proceed now' },
+  });
+  assert.equal(busyRes.statusCode, 409);
+  const statusAfterBusy = (
+    await server.inject({ method: 'GET', url: '/api/plugins/briefing/status', headers })
+  ).json<{ counts: { actionNeeded: number } }>();
+  assert.equal(statusAfterBusy.counts.actionNeeded, 1, 'Failed reply must NOT clear badge');
+  failSendBusy = false;
+
+  // P1-8: Direct session:<id> route status, retry, and triage/apply
+  const directRouteId = makeDirectTargetRouteId(directZSessId);
+  const directRuleRes = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/rules',
+    headers,
+    payload: { name: 'Direct Z', priority: 5, targetSessionId: directZSessId, action: 'triage' },
+  });
+  assert.equal(directRuleRes.statusCode, 200);
+  const directStatus = await server.inject({
+    method: 'GET',
+    url: `/api/plugins/briefing/status?coordinatorId=${encodeURIComponent(directRouteId)}`,
+    headers,
+  });
+  assert.equal(directStatus.statusCode, 200);
+  assert.notEqual(directStatus.json<{ queue: { state: string } }>().queue.state, 'unbound');
+
+  // P1-9: 210 resolved items do NOT push 2 older open action_needed items out of counts or bucket query
+  for (let i = 0; i < 205; i += 1) {
+    const r = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        coordinatorId: coord1Id,
+        dedupeKey: `hist:${i}`,
+        sessionId: leadAId,
+        priority: 'digest',
+        bucket: 'filtered',
+        title: `Hist ${i}`,
+        summary: `Hist ${i}`,
+      },
+    });
+    const hid = r.json<{ item: { id: string } }>().item.id;
+    await server.inject({
+      method: 'POST',
+      url: `/api/plugins/briefing/items/${encodeURIComponent(hid)}/resolve`,
+      headers,
+      payload: {},
+    });
+  }
+  const countsAfter205 = (
+    await server.inject({ method: 'GET', url: '/api/plugins/briefing/status', headers })
+  ).json<{ counts: { actionNeeded: number; done: number } }>().counts;
+  assert.equal(
+    countsAfter205.actionNeeded,
+    1,
+    'SQL GROUP BY count must preserve actionNeeded despite >200 done items',
+  );
+  assert.equal(countsAfter205.done, 205);
+
+  const openActionItems = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/items?bucket=action_needed&status=open&limit=20',
+      headers,
+    })
+  ).json<{ items: BriefingItem[] }>().items;
+  assert.equal(openActionItems.length, 1);
+  assert.equal(openActionItems[0]!.id, item1Id);
+
+  // P2-1 CLI strict integer validation
+  assert.equal(parseIntOpt('0', '--debounce'), 0);
+  assert.equal(parseIntOpt('15', '--priority'), 15);
+  assert.throws(() => parseIntOpt('1abc', '--priority'), /non-negative integer/);
+  assert.throws(() => parseIntOpt('8.7', '--debounce'), /non-negative integer/);
+  assert.throws(() => parseIntOpt('-1', '--max-batch'), /non-negative integer/);
+});
+
+test('P0-3, P1-1, P1-2, P1-4, P1-5, P1-7, P2-3, P2-4 storage + collector + queue hardening on SQLite & PGlite', async (t) => {
+  // P0-3 + P1-7 + P2-3 Collector checks
+  const colDir = await mkdtemp(join(tmpdir(), 'pier-briefing-r1-col-'));
+  t.after(() => rm(colDir, { recursive: true, force: true }));
+  const colStore = new SqliteBriefingStore(colDir);
+  t.after(() => colStore.close());
+
+  const nowIso = '2026-12-29T12:00:00.000Z';
+  const scopedCoord = colStore.saveCoordinator({
+    ...createDefaultBriefingCoordinator({
+      id: 'coord-grp-a',
+      ownerId: 'admin',
+      scope: { kind: 'groups', groupIds: ['grp-A'], includeDescendants: true },
+      nowIso,
+    }),
+    coordinatorSessionId: 'sess-coord-a',
+  });
+  colStore.saveOwnerPrefs({
+    ownerId: 'admin',
+    overviewEnabled: true,
+    defaultCoordinatorId: scopedCoord.id,
+    updatedAt: nowIso,
+  });
+
+  // 1) P2-3: hasProvider=true with empty topology map MUST NOT degrade to standalone capture
+  const emptyTopoHost = makeStubHost({
+    sessions: [{ id: 'plain-1', title: 'Plain Session' }],
+    messagesBySession: {
+      'plain-1': [{ id: 'm1', turnId: 't1', role: 'assistant', text: 'Hello plain' }],
+    },
+    topology: new Map(),
+    hasTopologyProvider: true,
+  });
+  const colEmptyTopo = new BriefingCollector(emptyTopoHost.host, colStore);
+  await colEmptyTopo.handleNativeEvent({
+    cursor: 1,
+    type: 'turn.completed',
+    sessionId: 'plain-1',
+    agent: 'codex',
+    source: 'native',
+    observedAt: nowIso,
+    payload: { turnId: 't1' },
+  });
+  assert.equal(colStore.listItems({ ownerId: 'admin' }).length, 0);
+
+  // 2) P0-3: Group-scoped coordinator must ONLY receive grp-A, NOT grp-B
+  const scopedHost = makeStubHost({
+    sessions: [
+      { id: 'lead-grp-a', title: 'Lead A' },
+      { id: 'lead-grp-b', title: 'Lead B' },
+    ],
+    messagesBySession: {
+      'lead-grp-a': [{ id: 'ma', turnId: 'ta', role: 'assistant', text: 'Group A update' }],
+      'lead-grp-b': [{ id: 'mb', turnId: 'tb', role: 'assistant', text: 'Group B update' }],
+    },
+    topology: new Map<string, SessionTopologyInfo>([
+      ['lead-grp-a', { groupId: 'grp-A', groupTitle: 'A', role: 'lead', isManagedChild: false }],
+      ['lead-grp-b', { groupId: 'grp-B', groupTitle: 'B', role: 'lead', isManagedChild: false }],
+    ]),
+  });
+  const colScoped = new BriefingCollector(scopedHost.host, colStore);
+  colScoped.start();
+  t.after(() => colScoped.stop());
+
+  await colScoped.handleNativeEvent({
+    cursor: 2,
+    type: 'turn.completed',
+    sessionId: 'lead-grp-b',
+    agent: 'codex',
+    source: 'native',
+    observedAt: nowIso,
+    payload: { turnId: 'tb' },
+  });
+  await colScoped.handleNativeEvent({
+    cursor: 3,
+    type: 'turn.completed',
+    sessionId: 'lead-grp-a',
+    agent: 'codex',
+    source: 'native',
+    observedAt: nowIso,
+    payload: { turnId: 'ta' },
+  });
+  const scopedItems = colStore.listItems({ ownerId: 'admin' });
+  assert.equal(scopedItems.length, 1);
+  assert.equal(scopedItems[0]!.sessionId, 'lead-grp-a');
+
+  // 3) P1-7: onHumanSendLifecycle({ phase: 'failed' }) must NOT resolve; phase='delivered' resolves
+  scopedHost.emitHumanSend('lead-grp-a');
+  scopedHost.emitHumanSendLifecycle({ sessionId: 'lead-grp-a', phase: 'failed' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(colStore.listItems({ ownerId: 'admin', statuses: ['open'] }).length, 1);
+  scopedHost.emitHumanSendLifecycle({ sessionId: 'lead-grp-a', phase: 'delivered' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(colStore.listItems({ ownerId: 'admin', statuses: ['open'] }).length, 0);
+
+  // 4) P2-3: Corrupted config_json in DB fails closed (enabled=false, corrupted=true, never matches)
+  colStore.close();
+  const rawDb = new DatabaseSync(join(colDir, 'plugins', 'briefing', 'briefing.sqlite'));
+  rawDb.exec(`
+    INSERT INTO briefing_inbox_rules (id, owner_id, name, enabled, priority, source_mode, config_json, action, coordinator_id, created_at, updated_at)
+    VALUES ('corrupt-1', 'admin', 'Broken Rule', 1, 1, 'leads', '{invalid-json', 'inbox_direct', 'global', '${nowIso}', '${nowIso}');
+  `);
+  rawDb.close();
+
+  const reopened = new SqliteBriefingStore(colDir);
+  t.after(() => reopened.close());
+  const corruptRule = reopened.getInboxRule('admin', 'corrupt-1')!;
+  assert.equal(corruptRule.corrupted, true);
+  assert.equal(corruptRule.enabled, false);
+
+  // P0-3: Deleting a coordinator referenced by a rule must mark incoming item triageStatus=failed (no silent fallback)
+  reopened.saveInboxRule({
+    ...createDefaultInboxRule('admin', nowIso),
+    id: 'rule-deleted-coord',
+    priority: 5,
+    coordinatorId: 'deleted-coord-xyz',
+  });
+  const colDeletedTarget = new BriefingCollector(scopedHost.host, reopened);
+  await colDeletedTarget.handleNativeEvent({
+    cursor: 99,
+    type: 'turn.completed',
+    sessionId: 'lead-grp-a',
+    agent: 'codex',
+    source: 'native',
+    observedAt: nowIso,
+    payload: { turnId: 'ta-deleted-target' },
+  });
+  const failedMissingTarget = reopened
+    .listItems({ ownerId: 'admin', statuses: ['open'] })
+    .find((i) => i.turnId === 'ta-deleted-target');
+  assert.ok(failedMissingTarget, 'Message must still be preserved in inbox');
+  assert.equal(failedMissingTarget!.triageStatus, 'failed');
+  assert.equal(failedMissingTarget!.coordinatorId, 'deleted-coord-xyz');
+  assert.equal(
+    reopened.getTriageQueueCounts('admin', scopedCoord.id).queued,
+    0,
+    'Must NOT silently enqueue into another coordinator',
+  );
+
+  // 5) P1-1 + P1-2 + P1-4 + P1-5 + P2-4 on BOTH SQLite and PGlite
+  const pglite = new PGlite();
+  t.after(() => pglite.close());
+  const pgStore = new PostgresBriefingStore(createPgliteDbContext(pglite, 'briefing_r1_sym'));
+  await pgStore.init();
+
+  const sqlDir2 = await mkdtemp(join(tmpdir(), 'pier-briefing-r1-sym-'));
+  t.after(() => rm(sqlDir2, { recursive: true, force: true }));
+  const sqlStore2 = new SqliteBriefingStore(sqlDir2);
+  t.after(() => sqlStore2.close());
+
+  for (const [label, store] of [
+    ['sqlite', sqlStore2],
+    ['postgres', pgStore],
+  ] as const) {
+    const coord = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({ id: `sym-${label}`, ownerId: 'admin', nowIso }),
+      coordinatorSessionId: 'sess-sym',
+      debounceSeconds: 0,
+      maxWaitSeconds: 5,
+      maxBatchSize: 5,
+    });
+
+    // P2-4: upsertItem triageError parity (undefined preserves, null clears)
+    await store.upsertItem({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: 'parity-1',
+      sessionId: 's1',
+      sessionTitle: 'S1',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'T1',
+      summary: 'S1',
+      triageError: 'err-initial',
+    });
+    const kept = await store.upsertItem({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: 'parity-1',
+      sessionId: 's1',
+      sessionTitle: 'S1',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'T1-updated',
+      summary: 'S1',
+    });
+    assert.equal(
+      kept.triageError,
+      'err-initial',
+      `[${label}] omitted triageError must preserve existing value`,
+    );
+    const cleared = await store.upsertItem({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: 'parity-1',
+      sessionId: 's1',
+      sessionTitle: 'S1',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'T1-cleared',
+      summary: 'S1',
+      triageError: null,
+    });
+    assert.equal(
+      cleared.triageError,
+      undefined,
+      `[${label}] explicit null triageError must clear value`,
+    );
+
+    // P1-5: Same-millisecond monotonic seq FIFO + available_at enforcement
+    const sameTs = '2026-12-29T12:10:00.000Z';
+    const ingestedIds: string[] = [];
+    for (let i = 1; i <= 4; i += 1) {
+      const res = await store.ingestInboxMessage(
+        {
+          ownerId: 'admin',
+          coordinatorId: coord.id,
+          dedupeKey: `fifo-same-ms-${i}`,
+          sessionId: `lead-${i}`,
+          sessionTitle: `Lead ${i}`,
+          turnId: `t${i}`,
+          source: 'lead_inbox',
+          bucket: 'action_needed',
+          priority: 'urgent',
+          reason: 'session_reply',
+          title: `SameMs ${i}`,
+          summary: `Body ${i}`,
+          triageStatus: 'queued',
+        },
+        {
+          ownerId: 'admin',
+          coordinatorId: coord.id,
+          sessionId: `lead-${i}`,
+          turnId: `t${i}`,
+          availableAt: sameTs,
+          enqueuedAt: sameTs,
+        },
+      );
+      assert.equal(res.inserted, true);
+      ingestedIds.push(res.item.id);
+    }
+
+    // P1-1 & P1-4: Concurrent flushNow single-flight + thrown exception releases lock & sets future backoff
+    let inFlightCount = 0;
+    let maxConcurrent = 0;
+    const seenOrder: string[] = [];
+    let shouldThrow = true;
+    const runner = new TriageQueueRunner(store, {
+      async executeBatch(ctx) {
+        inFlightCount += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlightCount);
+        if (seenOrder.length === 0) seenOrder.push(...ctx.items.map((x) => x.id));
+        await new Promise((r) => setTimeout(r, 30));
+        inFlightCount -= 1;
+        if (shouldThrow) {
+          shouldThrow = false;
+          throw new Error('Synthetic batch crash');
+        }
+        return { ok: true };
+      },
+    });
+    const [f1, f2] = await Promise.all([
+      runner.flushNow('admin', coord.id),
+      runner.flushNow('admin', coord.id),
+    ]);
+    runner.stop();
+    assert.equal(
+      maxConcurrent,
+      1,
+      `[${label}] concurrent flushNow must stay strictly single-flight`,
+    );
+    assert.deepEqual(seenOrder, ingestedIds, `[${label}] same-ms FIFO must follow monotonic seq`);
+    assert.equal(f1.ok && f2.ok, false);
+    assert.equal(
+      runner.isInFlight('admin', coord.id),
+      false,
+      `[${label}] thrown error must release inFlight lock`,
+    );
+
+    // Backoff available_at is in the future -> non-manual claim MUST NOT claim prematurely
+    const prematureClaim = await store.claimTriageBatch(
+      'admin',
+      coord.id,
+      'premature',
+      'briefing-premature',
+      10,
+      new Date().toISOString(),
+      { ignoreAvailableAt: false },
+    );
+    assert.equal(
+      prematureClaim.length,
+      0,
+      `[${label}] future available_at backoff must block premature claim`,
+    );
+
+    // P1-2: Crash recovery reconciles persisted dispatchRequestId without duplicate resend when already delivered
+    const claimedForCrash = await store.claimTriageBatch(
+      'admin',
+      coord.id,
+      'crash-dup-batch',
+      'briefing-crash-dup-batch',
+      10,
+      new Date().toISOString(),
+      { ignoreAvailableAt: true },
+    );
+    assert.equal(claimedForCrash.length, 4);
+    assert.equal(claimedForCrash[0]!.dispatchRequestId, 'briefing-crash-dup-batch');
+
+    let resentCount = 0;
+    const noDupRunner = new TriageQueueRunner(store, {
+      async reconcileStaleDispatch(info) {
+        assert.equal(info.dispatchRequestId, 'briefing-crash-dup-batch');
+        return 'already_sent_uncertain';
+      },
+      async executeBatch() {
+        resentCount += 1;
+        return { ok: true };
+      },
+    });
+    await noDupRunner.start();
+    await new Promise((r) => setTimeout(r, 40));
+    noDupRunner.stop();
+    assert.equal(
+      resentCount,
+      0,
+      `[${label}] restart must NOT resend when host operation was already dispatched`,
+    );
+    const countsAfterReconcile = await store.getTriageQueueCounts('admin', coord.id);
+    assert.equal(countsAfterReconcile.failed, 4);
+    assert.equal(countsAfterReconcile.processing, 0);
+  }
 });

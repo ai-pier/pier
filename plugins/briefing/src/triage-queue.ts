@@ -19,6 +19,7 @@ export interface TriageBatchExecutionContext {
   ownerId: string;
   coordinator: BriefingCoordinator;
   batchId: string;
+  dispatchRequestId: string;
   queueEntries: readonly BriefingTriageQueueEntry[];
   items: readonly BriefingItem[];
 }
@@ -29,8 +30,20 @@ export interface TriageBatchExecutionResult {
   errorCode?: string;
 }
 
+export type StaleDispatchReconcileResult =
+  | 'not_sent'
+  | 'already_applied'
+  | 'already_sent_uncertain';
+
 export interface TriageQueueRunnerCallbacks {
   executeBatch(ctx: TriageBatchExecutionContext): Promise<TriageBatchExecutionResult>;
+  reconcileStaleDispatch?(info: {
+    ownerId: string;
+    coordinatorId: string;
+    batchId: string;
+    dispatchRequestId: string;
+    entries: readonly BriefingTriageQueueEntry[];
+  }): Promise<StaleDispatchReconcileResult>;
   onQueueStateChanged?(ownerId: string, coordinatorId: string): void;
   onError?(ownerId: string, coordinatorId: string, error: unknown): void;
 }
@@ -108,6 +121,61 @@ export class TriageQueueRunner {
   async start(): Promise<void> {
     if (this.closed) return;
     const nowIso = new Date(this.now()).toISOString();
+
+    if (this.callbacks.reconcileStaleDispatch) {
+      const staleEntries = await this.store.listStaleProcessingEntries();
+      const byBatch = new Map<string, BriefingTriageQueueEntry[]>();
+      for (const entry of staleEntries) {
+        if (!entry.batchId || !entry.dispatchRequestId) continue;
+        const groupKey = `${entry.ownerId}::${entry.coordinatorId}::${entry.batchId}`;
+        const list = byBatch.get(groupKey) ?? [];
+        list.push(entry);
+        byBatch.set(groupKey, list);
+      }
+
+      for (const entries of byBatch.values()) {
+        const first = entries[0]!;
+        let verdict: StaleDispatchReconcileResult = 'not_sent';
+        try {
+          verdict = await this.callbacks.reconcileStaleDispatch({
+            ownerId: first.ownerId,
+            coordinatorId: first.coordinatorId,
+            batchId: first.batchId!,
+            dispatchRequestId: first.dispatchRequestId!,
+            entries,
+          });
+        } catch {
+          verdict = 'already_sent_uncertain';
+        }
+        if (verdict === 'already_applied') {
+          await this.store.completeTriageBatch(
+            first.ownerId,
+            first.coordinatorId,
+            entries.map((e) => e.id),
+            nowIso,
+          );
+        } else if (verdict === 'already_sent_uncertain') {
+          const msg =
+            '重启前该批次已派发至目标会话，为防止重复发送已暂停自动重发，请核对目标会话或点击重试。';
+          await this.store.requeueOrFailTriageBatch(
+            first.ownerId,
+            first.coordinatorId,
+            entries.map((e) => e.id),
+            msg,
+            0,
+            nowIso,
+            nowIso,
+          );
+          for (const entry of entries) {
+            await this.store.updateItemTriage(first.ownerId, entry.itemId, {
+              triageStatus: 'failed',
+              triageError: msg,
+            });
+          }
+        }
+      }
+    }
+
     const recovered = await this.store.recoverStaleProcessingTriage(
       briefingLimits.maxTriageAttempts,
       nowIso,
@@ -156,7 +224,7 @@ export class TriageQueueRunner {
       this.recheckAfterFinish.add(k);
       return { started: false, ok: true };
     }
-    const result = await this.drainOneBatch(ownerId, coordinatorId);
+    const result = await this.drainOneBatch(ownerId, coordinatorId, true);
     return {
       started: result.claimed > 0,
       ok: result.ok,
@@ -224,22 +292,22 @@ export class TriageQueueRunner {
     }
 
     const nowMs = this.now();
+    const earliestAvailableMs = counts.earliestAvailableAt
+      ? Date.parse(counts.earliestAvailableAt)
+      : nowMs;
+    const backoffFloorMs = Number.isFinite(earliestAvailableMs)
+      ? Math.max(nowMs, earliestAvailableMs)
+      : nowMs;
+
     let targetMs: number;
     if (counts.queued >= coord.maxBatchSize) {
-      targetMs = nowMs;
+      targetMs = backoffFloorMs;
     } else {
       const debounceDeadline = nowMs + Math.max(0, coord.debounceSeconds) * 1000;
       const oldestMs = counts.oldestEnqueuedAt ? Date.parse(counts.oldestEnqueuedAt) : nowMs;
       const maxWaitDeadline =
         (Number.isFinite(oldestMs) ? oldestMs : nowMs) + Math.max(1, coord.maxWaitSeconds) * 1000;
-      const availableMs = counts.earliestAvailableAt
-        ? Date.parse(counts.earliestAvailableAt)
-        : nowMs;
-      const effectiveDebounce = Math.max(
-        debounceDeadline,
-        Number.isFinite(availableMs) ? availableMs : nowMs,
-      );
-      targetMs = Math.min(effectiveDebounce, maxWaitDeadline);
+      targetMs = Math.max(backoffFloorMs, Math.min(debounceDeadline, maxWaitDeadline));
     }
 
     const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(0, targetMs - nowMs));
@@ -249,7 +317,7 @@ export class TriageQueueRunner {
     const timer = setTimeout(() => {
       this.timers.delete(k);
       if (this.closed) return;
-      void this.drainOneBatch(ownerId, coordinatorId).catch((err) => {
+      void this.drainOneBatch(ownerId, coordinatorId, false).catch((err) => {
         this.callbacks.onError?.(ownerId, coordinatorId, err);
       });
     }, delayMs);
@@ -260,30 +328,35 @@ export class TriageQueueRunner {
   private async drainOneBatch(
     ownerId: string,
     coordinatorId: string,
+    isManualFlush: boolean,
   ): Promise<{ claimed: number; ok: boolean; error?: string }> {
     const k = this.key(ownerId, coordinatorId);
     if (this.closed || this.inFlight.has(k)) return { claimed: 0, ok: true };
     if (!coordinatorId) return { claimed: 0, ok: false, error: 'Target session not configured.' };
 
-    const coord = await this.resolveExecutionCoordinator(ownerId, coordinatorId);
-    if (!coord || !coord.enabled || coord.deterministicOnly || !coord.coordinatorSessionId) {
-      return {
-        claimed: 0,
-        ok: false,
-        error: 'Target triage session is not configured or disabled.',
-      };
-    }
-
+    // Acquire single-flight lock synchronously BEFORE the first await to eliminate races.
     this.inFlight.add(k);
     try {
+      const coord = await this.resolveExecutionCoordinator(ownerId, coordinatorId);
+      if (!coord || !coord.enabled || coord.deterministicOnly || !coord.coordinatorSessionId) {
+        return {
+          claimed: 0,
+          ok: false,
+          error: 'Target triage session is not configured or disabled.',
+        };
+      }
+
       const nowIso = new Date(this.now()).toISOString();
       const batchId = `triage-${randomUUID()}`;
+      const dispatchRequestId = `briefing-${batchId}`;
       const claimed = await this.store.claimTriageBatch(
         ownerId,
         coordinatorId,
         batchId,
+        dispatchRequestId,
         coord.maxBatchSize,
         nowIso,
+        { ignoreAvailableAt: isManualFlush },
       );
       if (claimed.length === 0) return { claimed: 0, ok: true };
 
@@ -319,13 +392,24 @@ export class TriageQueueRunner {
       this.lastBatchByKey.set(k, { batchId });
       this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
 
-      const execResult = await this.callbacks.executeBatch({
-        ownerId,
-        coordinator: coord,
-        batchId,
-        queueEntries: activeEntries,
-        items: activeItems,
-      });
+      let execResult: TriageBatchExecutionResult;
+      try {
+        execResult = await this.callbacks.executeBatch({
+          ownerId,
+          coordinator: coord,
+          batchId,
+          dispatchRequestId,
+          queueEntries: activeEntries,
+          items: activeItems,
+        });
+      } catch (err) {
+        this.callbacks.onError?.(ownerId, coordinatorId, err);
+        execResult = {
+          ok: false,
+          error: err instanceof Error ? err.message : '目标会话分拣执行异常，请稍后重试。',
+          errorCode: 'triage_execution_exception',
+        };
+      }
 
       const finishedIso = new Date(this.now()).toISOString();
       if (execResult.ok) {

@@ -238,7 +238,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
       const id = String(args.id);
       return ctx.request({
         method: 'POST',
-        url: `/api/plugins/briefing/items/${encodeURIComponent(id)}/reply`,
+        url: `/api/plugins/briefing/items/${encodeURIComponent(id)}/agent-reply`,
         payload: {
           text: String(args.text),
           ...(typeof args.requestId === 'string' && { requestId: args.requestId }),
@@ -302,7 +302,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
     async handler(args, ctx) {
       return ctx.request({
         method: 'POST',
-        url: '/api/plugins/briefing/audits',
+        url: '/api/plugins/briefing/audits/agent',
         payload: args,
       });
     },

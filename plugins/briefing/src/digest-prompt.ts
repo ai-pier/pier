@@ -84,12 +84,15 @@ export function buildTriageBatchPrompt(input: {
     );
   }
 
+  const bucketEnum = input.coordinator.allowAutoReply
+    ? 'action_needed|review|filtered|auto_handled'
+    : 'action_needed|review|filtered';
   sections.push(
     '',
     '## 输出契约',
     `请优先调用 MCP 工具 \`briefing_triage_apply\`（传入 batchId="${input.batchId}" 与 decisions 数组），或在回复末尾输出一个 \`\`\`json 代码块：`,
     '```json',
-    `{"batchId":"${input.batchId}","decisions":[{"messageId":"<id>","bucket":"action_needed|review|filtered|auto_handled","title":"简短标题(<=80字)","summary":"一句话背景提炼(<=240字)","reason":"分类依据","suggestedOptions":["建议回复1","建议回复2"]}]}`,
+    `{"batchId":"${input.batchId}","decisions":[{"messageId":"<id>","bucket":"${bucketEnum}","title":"简短标题(<=80字)","summary":"一句话背景提炼(<=240字)","reason":"分类依据","suggestedOptions":["建议回复1","建议回复2"]}]}`,
     '```',
   );
 

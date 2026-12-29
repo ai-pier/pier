@@ -14,6 +14,7 @@ import {
   buildPostgresV3ToV4MigrationStatements,
   type PostgresBriefingV4Tables,
 } from './store-migrations-v4.ts';
+import { buildPostgresV4ToV5MigrationStatements } from './store-migrations-v5.ts';
 import {
   rowToCoordinator,
   rowToDigestState,
@@ -75,6 +76,18 @@ export async function runPostgresBriefingMigrations(
     await tx.query(
       `INSERT INTO ${migrationsTable} (plugin_id, version, name)
        VALUES ('briefing', 4, '004_briefing_coordinator_inbox_v2')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+    versions.add(4);
+  }
+
+  if (!versions.has(5)) {
+    for (const stmt of buildPostgresV4ToV5MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 5, '005_briefing_triage_queue_seq_idempotency')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   }

@@ -22,13 +22,48 @@ import {
   inboxFilterRuleCreateSchema,
   inboxFilterRulePatchSchema,
   inboxRuleExplainRequestSchema,
+  markReviewDoneRequestSchema,
   triageBatchPayloadSchema,
+  triageFlushRequestSchema,
   type BriefingBucket,
   type BriefingItemStatus,
   type BriefingPriority,
   type BriefingSource,
 } from './model.ts';
 import type { BriefingService } from './service.ts';
+
+const STRICT_INT_RE = /^\d+$/;
+
+function singleQueryString(raw: unknown, field: string): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (Array.isArray(raw)) {
+    throw new PierError('invalid_request', `Duplicate query parameter: ${field}`, 400);
+  }
+  if (typeof raw !== 'string') {
+    throw new PierError('invalid_request', `Invalid query parameter: ${field}`, 400);
+  }
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+}
+
+function parseStrictQueryInt(
+  raw: unknown,
+  field: string,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const s = singleQueryString(raw, field);
+  if (s === undefined) return fallback;
+  if (!STRICT_INT_RE.test(s)) {
+    throw new PierError('invalid_request', `Invalid ${field} parameter`, 400);
+  }
+  const num = Number.parseInt(s, 10);
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
+    throw new PierError('invalid_request', `Invalid ${field} parameter`, 400);
+  }
+  return num;
+}
 
 function parseBody<T>(
   schema: {
@@ -49,8 +84,8 @@ function parseBody<T>(
 }
 
 export function registerBriefingRoutes(api: FastifyInstance, service: BriefingService): void {
-  api.get<{ Querystring: { coordinatorId?: string } }>('/plugins/briefing/status', async (req) => {
-    const coordinatorId = req.query.coordinatorId?.trim() || undefined;
+  api.get<{ Querystring: Record<string, unknown> }>('/plugins/briefing/status', async (req) => {
+    const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
     return service.getStatus(req, coordinatorId);
   });
 
@@ -97,12 +132,9 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
   });
 
   // Triage queue controls
-  api.post<{ Body?: { coordinatorId?: string } }>('/plugins/briefing/triage/flush', async (req) => {
-    const coordId =
-      req.body && typeof req.body === 'object' && 'coordinatorId' in req.body
-        ? String((req.body as { coordinatorId?: unknown }).coordinatorId ?? '').trim() || undefined
-        : undefined;
-    return service.flushTriageQueue(req, coordId);
+  api.post('/plugins/briefing/triage/flush', async (req) => {
+    const data = parseBody(triageFlushRequestSchema, req.body);
+    return service.flushTriageQueue(req, data.coordinatorId);
   });
 
   api.post('/plugins/briefing/triage/apply', async (req) => {
@@ -129,19 +161,8 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     service.resetOnboardingHint(req),
   );
 
-  api.get<{
-    Querystring: {
-      coordinatorId?: string;
-      status?: string;
-      bucket?: string;
-      priority?: string;
-      source?: string;
-      groupId?: string;
-      sessionId?: string;
-      limit?: string;
-    };
-  }>('/plugins/briefing/items', async (req) => {
-    const rawStatus = req.query.status?.trim();
+  api.get<{ Querystring: Record<string, unknown> }>('/plugins/briefing/items', async (req) => {
+    const rawStatus = singleQueryString(req.query.status, 'status');
     let statuses: BriefingItemStatus[] = ['open', 'snoozed'];
     if (rawStatus) {
       if (rawStatus === 'all') {
@@ -159,7 +180,7 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
         statuses = parsed as BriefingItemStatus[];
       }
     }
-    const rawBucket = req.query.bucket?.trim();
+    const rawBucket = singleQueryString(req.query.bucket, 'bucket');
     let buckets: BriefingBucket[] | undefined;
     if (rawBucket && rawBucket !== 'all') {
       const parsed = rawBucket
@@ -173,28 +194,30 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
       }
       buckets = parsed as BriefingBucket[];
     }
-    const priority = req.query.priority?.trim();
+    const priority = singleQueryString(req.query.priority, 'priority');
     if (priority && !briefingPriorities.includes(priority as BriefingPriority)) {
       throw new PierError('invalid_request', `Invalid priority filter: ${priority}`, 400);
     }
-    const source = req.query.source?.trim();
+    const source = singleQueryString(req.query.source, 'source');
     if (source && !briefingSources.includes(source as BriefingSource)) {
       throw new PierError('invalid_request', `Invalid source filter: ${source}`, 400);
     }
-    const limit = req.query.limit ? Number.parseInt(req.query.limit, 10) : 100;
-    if (!Number.isFinite(limit) || limit < 1) {
-      throw new PierError('invalid_request', 'Invalid limit parameter', 400);
-    }
+    const limit = parseStrictQueryInt(req.query.limit, 'limit', 1, 200, 100);
+    const offset = parseStrictQueryInt(req.query.offset, 'offset', 0, 100_000, 0);
+    const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
+    const groupId = singleQueryString(req.query.groupId, 'groupId');
+    const sessionId = singleQueryString(req.query.sessionId, 'sessionId');
 
     const items = await service.listItems(req, {
-      ...(req.query.coordinatorId?.trim() && { coordinatorId: req.query.coordinatorId.trim() }),
+      ...(coordinatorId && { coordinatorId }),
       statuses,
       ...(buckets && { buckets }),
       ...(priority && { priority: priority as BriefingPriority }),
       ...(source && { source: source as BriefingSource }),
-      ...(req.query.groupId?.trim() && { groupId: req.query.groupId.trim() }),
-      ...(req.query.sessionId?.trim() && { sessionId: req.query.sessionId.trim() }),
+      ...(groupId && { groupId }),
+      ...(sessionId && { sessionId }),
       limit,
+      ...(offset > 0 && { offset }),
     });
     return { items };
   });
@@ -205,17 +228,10 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     return { item };
   });
 
-  api.post<{ Body?: { coordinatorId?: string } }>(
-    '/plugins/briefing/items/mark-review-done',
-    async (req) => {
-      const coordId =
-        req.body && typeof req.body === 'object' && 'coordinatorId' in req.body
-          ? String((req.body as { coordinatorId?: unknown }).coordinatorId ?? '').trim() ||
-            undefined
-          : undefined;
-      return service.markReviewDone(req, coordId);
-    },
-  );
+  api.post('/plugins/briefing/items/mark-review-done', async (req) => {
+    const data = parseBody(markReviewDoneRequestSchema, req.body);
+    return service.markReviewDone(req, data.coordinatorId);
+  });
 
   api.patch<{ Params: { id: string } }>('/plugins/briefing/items/:id/bucket', async (req) => {
     const data = parseBody(briefingBucketPatchSchema, req.body);
@@ -226,6 +242,13 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
   api.post<{ Params: { id: string } }>('/plugins/briefing/items/:id/reply', async (req) => {
     const data = parseBody(briefingReplySchema, req.body);
     return service.replyToItem(req, req.params.id, data.text, data.requestId);
+  });
+
+  api.post<{ Params: { id: string } }>('/plugins/briefing/items/:id/agent-reply', async (req) => {
+    const data = parseBody(briefingReplySchema, req.body);
+    return service.replyToItem(req, req.params.id, data.text, data.requestId, {
+      forceAgentAuth: true,
+    });
   });
 
   api.post<{ Params: { id: string } }>('/plugins/briefing/items/:id/resolve', async (req) => {
@@ -266,8 +289,8 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     return service.createCoordinatorSession(req, data);
   });
 
-  api.get<{ Querystring: { coordinatorId?: string } }>('/plugins/briefing/config', async (req) => {
-    const coordinatorId = req.query.coordinatorId?.trim() || undefined;
+  api.get<{ Querystring: Record<string, unknown> }>('/plugins/briefing/config', async (req) => {
+    const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
     return service.getConfig(req, coordinatorId);
   });
 
@@ -277,20 +300,18 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     return { config };
   });
 
-  api.get<{ Querystring: { coordinatorId?: string } }>(
-    '/plugins/briefing/memories',
-    async (req) => {
-      const coordinatorId = req.query.coordinatorId?.trim() || undefined;
-      const memories = await service.listMemories(req, coordinatorId);
-      return { memories };
-    },
-  );
+  api.get<{ Querystring: Record<string, unknown> }>('/plugins/briefing/memories', async (req) => {
+    const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
+    const memories = await service.listMemories(req, coordinatorId);
+    return { memories };
+  });
 
-  api.put<{ Params: { key: string }; Querystring: { coordinatorId?: string } }>(
+  api.put<{ Params: { key: string }; Querystring: Record<string, unknown> }>(
     '/plugins/briefing/memories/:key',
     async (req) => {
       const data = parseBody(briefingMemoryUpsertSchema, req.body);
-      const coordinatorId = data.coordinatorId ?? (req.query.coordinatorId?.trim() || undefined);
+      const coordinatorId =
+        data.coordinatorId ?? singleQueryString(req.query.coordinatorId, 'coordinatorId');
       const memory = await service.upsertMemory(req, req.params.key, {
         ...data,
         ...(coordinatorId && { coordinatorId }),
@@ -299,31 +320,30 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     },
   );
 
-  api.delete<{ Params: { key: string }; Querystring: { coordinatorId?: string } }>(
+  api.delete<{ Params: { key: string }; Querystring: Record<string, unknown> }>(
     '/plugins/briefing/memories/:key',
     async (req) => {
-      const coordinatorId = req.query.coordinatorId?.trim() || undefined;
+      const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
       return service.deleteMemory(req, req.params.key, coordinatorId);
     },
   );
 
-  api.get<{ Querystring: { limit?: string; coordinatorId?: string } }>(
-    '/plugins/briefing/audits',
-    async (req) => {
-      const limit = req.query.limit ? Number.parseInt(req.query.limit, 10) : 50;
-      const coordinatorId = req.query.coordinatorId?.trim() || undefined;
-      const audits = await service.listAudits(
-        req,
-        Number.isFinite(limit) && limit > 0 ? limit : 50,
-        coordinatorId,
-      );
-      return { audits };
-    },
-  );
+  api.get<{ Querystring: Record<string, unknown> }>('/plugins/briefing/audits', async (req) => {
+    const limit = parseStrictQueryInt(req.query.limit, 'limit', 1, 200, 50);
+    const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
+    const audits = await service.listAudits(req, limit, coordinatorId);
+    return { audits };
+  });
 
   api.post('/plugins/briefing/audits', async (req) => {
     const data = parseBody(briefingAuditCreateSchema, req.body);
     const audit = await service.recordAudit(req, data);
+    return { audit };
+  });
+
+  api.post('/plugins/briefing/audits/agent', async (req) => {
+    const data = parseBody(briefingAuditCreateSchema, req.body);
+    const audit = await service.recordAudit(req, data, { forceAgentAuth: true });
     return { audit };
   });
 }

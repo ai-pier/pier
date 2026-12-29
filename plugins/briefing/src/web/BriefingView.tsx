@@ -64,15 +64,16 @@ export function BriefingView({
   const isEn = locale === 'en';
   const isMobile = useIsMobileWidth();
 
+  const [activeTab, setActiveTab] = useState<InboxTab>('action_needed');
   const inbox = useBriefingInbox({
     client,
     isEn,
+    activeTab,
     catalogRevision,
     onBadgeCountChange,
     onStatusChange,
   });
 
-  const [activeTab, setActiveTab] = useState<InboxTab>('action_needed');
   const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -119,6 +120,17 @@ export function BriefingView({
     return remoteRuntimesState?.deviceId === targetDeviceId ? remoteRuntimesState.runtimes : [];
   }, [targetDeviceId, runtimes, remoteRuntimesState]);
 
+  const derivedDevices = useMemo<readonly BriefingDeviceInfo[]>(() => {
+    if (devices && devices.length > 0) return devices;
+    const map = new Map<string, BriefingDeviceInfo>();
+    for (const s of sessions) {
+      const id = s.device?.id?.trim();
+      if (!id || map.has(id)) continue;
+      map.set(id, { id, name: s.device?.name || id, online: s.device?.online !== false });
+    }
+    return [...map.values()];
+  }, [devices, sessions]);
+
   const visibleItems = useMemo(() => {
     if (activeTab === 'action_needed') {
       return inbox.items.filter((i) => i.status === 'open' && i.bucket === 'action_needed');
@@ -129,21 +141,27 @@ export function BriefingView({
     if (activeTab === 'filtered') {
       return inbox.items.filter((i) => i.status === 'open' && i.bucket === 'filtered');
     }
+    if (activeTab === 'auto_handled') {
+      return inbox.items.filter((i) => i.bucket === 'auto_handled');
+    }
     return inbox.items;
   }, [inbox.items, activeTab]);
 
   const tabCounts = useMemo(() => {
-    let actionNeeded = 0;
-    let review = 0;
-    let filtered = 0;
-    for (const item of inbox.items) {
-      if (item.status !== 'open') continue;
-      if (item.bucket === 'action_needed') actionNeeded += 1;
-      else if (item.bucket === 'review') review += 1;
-      else if (item.bucket === 'filtered') filtered += 1;
+    const counts = inbox.activeCoordinator?.counts ?? inbox.status?.counts;
+    if (counts) {
+      const all =
+        counts.actionNeeded + counts.review + counts.filtered + counts.snoozed + counts.done;
+      return {
+        actionNeeded: counts.actionNeeded,
+        review: counts.review,
+        filtered: counts.filtered,
+        autoHandled: counts.autoHandled,
+        all,
+      };
     }
-    return { actionNeeded, review, filtered, all: inbox.items.length };
-  }, [inbox.items]);
+    return { actionNeeded: 0, review: 0, filtered: 0, autoHandled: 0, all: inbox.items.length };
+  }, [inbox.activeCoordinator, inbox.status, inbox.items.length]);
 
   const handleMobileReplySubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -213,6 +231,7 @@ export function BriefingView({
               ],
               ['review', pick(isEn, '待过目', 'Review'), tabCounts.review, false],
               ['filtered', pick(isEn, '已过滤', 'Filtered'), tabCounts.filtered, false],
+              ['auto_handled', pick(isEn, '已代办', 'Auto-Handled'), tabCounts.autoHandled, false],
               ['all', pick(isEn, '全部 / 已处理', 'All / Done'), tabCounts.all, false],
             ] as const
           ).map(([tabKey, label, count, isDanger]) => (
@@ -359,7 +378,7 @@ export function BriefingView({
         availableGroups={inbox.status?.availableGroups ?? []}
         hasTopologyProvider={inbox.status?.hasTopologyProvider}
         sessions={sessions}
-        devices={devices}
+        devices={derivedDevices}
         activeCoordinator={inbox.activeCoordinator}
         onClose={() => setRulesOpen(false)}
         onCreateRule={inbox.createRule}

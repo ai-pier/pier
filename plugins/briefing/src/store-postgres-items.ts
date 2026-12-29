@@ -14,6 +14,7 @@ import type { PostgresBriefingV4Tables } from './store-migrations-v4.ts';
 import {
   rowToItem,
   type BriefingItemRow,
+  type CountBriefingItemsQuery,
   type ListBriefingItemsQuery,
   type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
@@ -53,7 +54,7 @@ export class PostgresBriefingItemsRepo {
         triage_status = EXCLUDED.triage_status,
         triage_reason = COALESCE(EXCLUDED.triage_reason, ${this.t.items}.triage_reason),
         matched_rule_id = COALESCE(EXCLUDED.matched_rule_id, ${this.t.items}.matched_rule_id),
-        triage_error = EXCLUDED.triage_error,
+        triage_error = CASE WHEN $26::boolean THEN EXCLUDED.triage_error ELSE ${this.t.items}.triage_error END,
         suggested_options_json = EXCLUDED.suggested_options_json,
         recommended_action = EXCLUDED.recommended_action,
         status = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN 'open' ELSE ${this.t.items}.status END,
@@ -89,6 +90,7 @@ export class PostgresBriefingItemsRepo {
         input.metadata ? JSON.stringify(input.metadata) : null,
         now,
         Boolean(input.reopenIfClosed),
+        input.triageError !== undefined,
       ],
     );
     return rowToItem(res.rows[0]!);
@@ -140,11 +142,16 @@ export class PostgresBriefingItemsRepo {
     if (query.source) clauses.push(`source = ${addParam(query.source)}`);
     if (query.groupId) clauses.push(`group_id = ${addParam(query.groupId)}`);
     if (query.sessionId) clauses.push(`session_id = ${addParam(query.sessionId)}`);
+    if (query.visibleSessionIds) {
+      if (query.visibleSessionIds.length === 0) return [];
+      clauses.push(`session_id IN (${query.visibleSessionIds.map((s) => addParam(s)).join(', ')})`);
+    }
     const limitParam = addParam(
       Math.max(1, Math.min(briefingLimits.maxListLimit, query.limit ?? 100)),
     );
+    const offsetParam = addParam(Math.max(0, query.offset ?? 0));
     const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
-      `SELECT * FROM ${this.t.items} WHERE ${clauses.join(' AND ')} ORDER BY ${BUCKET_ORDER_SQL} ASC, updated_at DESC LIMIT ${limitParam}`,
+      `SELECT * FROM ${this.t.items} WHERE ${clauses.join(' AND ')} ORDER BY ${BUCKET_ORDER_SQL} ASC, updated_at DESC LIMIT ${limitParam} OFFSET ${offsetParam}`,
       params,
     );
     return res.rows.map(rowToItem);
@@ -266,11 +273,27 @@ export class PostgresBriefingItemsRepo {
     ownerId: string,
     options?: { source?: BriefingSource },
   ): Promise<BriefingCounts> {
-    const params: unknown[] = [ownerId];
+    return this.countItemsScoped({ ownerId, ...(options?.source && { source: options.source }) });
+  }
+
+  async countItemsScoped(query: CountBriefingItemsQuery): Promise<BriefingCounts> {
+    const params: unknown[] = [query.ownerId];
     const clauses = ['owner_id = $1'];
-    if (options?.source) {
-      params.push(options.source);
-      clauses.push(`source = $${params.length}`);
+    const addParam = (v: unknown) => {
+      params.push(v);
+      return `$${params.length}`;
+    };
+    if (query.coordinatorIds && query.coordinatorIds.length > 0) {
+      clauses.push(
+        `coordinator_id IN (${query.coordinatorIds.map((c) => addParam(c)).join(', ')})`,
+      );
+    }
+    if (query.source) {
+      clauses.push(`source = ${addParam(query.source)}`);
+    }
+    if (query.visibleSessionIds) {
+      if (query.visibleSessionIds.length === 0) return createEmptyBriefingCounts();
+      clauses.push(`session_id IN (${query.visibleSessionIds.map((s) => addParam(s)).join(', ')})`);
     }
     const res = await this.db.query<{
       status: string;

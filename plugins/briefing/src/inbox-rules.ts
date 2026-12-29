@@ -52,6 +52,8 @@ export interface InboxFilterRule {
   coordinatorId: string;
   /** Optional direct routing override: send matched batch straight to any target Pier session. */
   targetSessionId?: string;
+  /** True when stored config_json was corrupted; rule is fail-closed (disabled) until repaired. */
+  corrupted?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -308,7 +310,7 @@ export function evaluateInboxRules(
   const hasTopology = candidate.hasTopologyProvider ?? Boolean(topo);
   const deviceKey = candidate.deviceId?.trim() || 'local';
   const sorted = [...rules]
-    .filter((r) => r.enabled)
+    .filter((r) => r.enabled && !r.corrupted)
     .sort((a, b) => {
       if (a.priority !== b.priority) return a.priority - b.priority;
       if (a.createdAt !== b.createdAt) return a.createdAt.localeCompare(b.createdAt);

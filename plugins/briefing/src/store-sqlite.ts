@@ -26,7 +26,9 @@ import {
   type BriefingBufferRow,
   type BriefingStoreLike,
   type BriefingWatermarkRow,
+  type CountBriefingItemsQuery,
   type EnqueueTriageInput,
+  type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
   type RecordAuditInput,
   type TriageQueueCounts,
@@ -189,6 +191,40 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.items.countItems(ownerId, options);
   }
+  countItemsScoped(query: CountBriefingItemsQuery): BriefingCounts {
+    this.ensureOpen();
+    return this.items.countItemsScoped(query);
+  }
+  ingestInboxMessage(
+    itemInput: UpsertBriefingItemInput,
+    queueInput?: Omit<EnqueueTriageInput, 'itemId'>,
+  ): IngestInboxMessageResult {
+    this.ensureOpen();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const coordId = itemInput.coordinatorId ?? '';
+      const existing = this.items.getItemByDedupeKey(
+        itemInput.ownerId,
+        coordId,
+        itemInput.dedupeKey,
+      );
+      if (existing) {
+        this.db.exec('COMMIT');
+        return { inserted: false, item: existing };
+      }
+      const item = this.items.upsertItem(itemInput);
+      let queueEntry: BriefingTriageQueueEntry | undefined;
+      if (queueInput) {
+        const enq = this.inbox.enqueueTriageItem({ ...queueInput, itemId: item.id });
+        queueEntry = enq.entry;
+      }
+      this.db.exec('COMMIT');
+      return { inserted: true, item, ...(queueEntry && { queueEntry }) };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
 
   listInboxRules(ownerId: string): InboxFilterRule[] {
     this.ensureOpen();
@@ -234,15 +270,33 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.inbox.listDistinctQueuedCoordinators();
   }
+  listTriageBatchByBatchId(ownerId: string, batchId: string): BriefingTriageQueueEntry[] {
+    this.ensureOpen();
+    return this.inbox.listTriageBatchByBatchId(ownerId, batchId);
+  }
+  listStaleProcessingEntries(): BriefingTriageQueueEntry[] {
+    this.ensureOpen();
+    return this.inbox.listStaleProcessingEntries();
+  }
   claimTriageBatch(
     ownerId: string,
     coordinatorId: string,
     batchId: string,
+    dispatchRequestId: string,
     limit: number,
     nowIso: string,
+    options?: { ignoreAvailableAt?: boolean },
   ): BriefingTriageQueueEntry[] {
     this.ensureOpen();
-    return this.inbox.claimTriageBatch(ownerId, coordinatorId, batchId, limit, nowIso);
+    return this.inbox.claimTriageBatch(
+      ownerId,
+      coordinatorId,
+      batchId,
+      dispatchRequestId,
+      limit,
+      nowIso,
+      options,
+    );
   }
   completeTriageBatch(
     ownerId: string,

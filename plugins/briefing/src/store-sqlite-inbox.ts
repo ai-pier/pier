@@ -97,15 +97,20 @@ export class SqliteBriefingInboxRepo {
     entry?: BriefingTriageQueueEntry;
   } {
     const id = randomUUID();
+    const nextSeqRow = this.queryOne<{ next_seq: number }>(
+      'SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM briefing_triage_queue',
+    );
+    const seq = Number(nextSeqRow?.next_seq ?? 1);
     const res = this.db
       .prepare(
         `INSERT OR IGNORE INTO briefing_triage_queue (
-          id, owner_id, coordinator_id, item_id, session_id, turn_id,
+          id, seq, owner_id, coordinator_id, item_id, session_id, turn_id,
           status, available_at, enqueued_at, attempts, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, ?)`,
       )
       .run(
         id,
+        seq,
         input.ownerId,
         input.coordinatorId,
         input.itemId,
@@ -139,9 +144,27 @@ export class SqliteBriefingInboxRepo {
     return this.queryAll<BriefingTriageQueueRow>(
       `SELECT * FROM briefing_triage_queue
         WHERE ${clauses.join(' AND ')}
-        ORDER BY enqueued_at ASC, id ASC
+        ORDER BY enqueued_at ASC, seq ASC, id ASC
         LIMIT ?`,
       ...params,
+    ).map(rowToTriageQueueEntry);
+  }
+
+  listTriageBatchByBatchId(ownerId: string, batchId: string): BriefingTriageQueueEntry[] {
+    return this.queryAll<BriefingTriageQueueRow>(
+      `SELECT * FROM briefing_triage_queue
+        WHERE owner_id = ? AND batch_id = ?
+        ORDER BY enqueued_at ASC, seq ASC, id ASC`,
+      ownerId,
+      batchId,
+    ).map(rowToTriageQueueEntry);
+  }
+
+  listStaleProcessingEntries(): BriefingTriageQueueEntry[] {
+    return this.queryAll<BriefingTriageQueueRow>(
+      `SELECT * FROM briefing_triage_queue
+        WHERE status = 'processing'
+        ORDER BY enqueued_at ASC, seq ASC, id ASC`,
     ).map(rowToTriageQueueEntry);
   }
 
@@ -165,7 +188,7 @@ export class SqliteBriefingInboxRepo {
       oldest_enqueued: string | null;
       earliest_available: string | null;
     }>(
-      `SELECT MIN(enqueued_at) AS oldest_enqueued, MAX(available_at) AS earliest_available
+      `SELECT MIN(enqueued_at) AS oldest_enqueued, MIN(available_at) AS earliest_available
          FROM briefing_triage_queue
         WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued'`,
       ownerId,
@@ -190,21 +213,35 @@ export class SqliteBriefingInboxRepo {
     ownerId: string,
     coordinatorId: string,
     batchId: string,
+    dispatchRequestId: string,
     limit: number,
     nowIso: string,
+    options?: { ignoreAvailableAt?: boolean },
   ): BriefingTriageQueueEntry[] {
     const safeLimit = Math.max(1, Math.min(50, limit));
+    const ignoreAvailable = Boolean(options?.ignoreAvailableAt);
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const candidates = this.queryAll<BriefingTriageQueueRow>(
-        `SELECT * FROM briefing_triage_queue
-          WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued'
-          ORDER BY enqueued_at ASC, id ASC
-          LIMIT ?`,
-        ownerId,
-        coordinatorId,
-        safeLimit,
-      );
+      const candidates = ignoreAvailable
+        ? this.queryAll<BriefingTriageQueueRow>(
+            `SELECT * FROM briefing_triage_queue
+              WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued'
+              ORDER BY enqueued_at ASC, seq ASC, id ASC
+              LIMIT ?`,
+            ownerId,
+            coordinatorId,
+            safeLimit,
+          )
+        : this.queryAll<BriefingTriageQueueRow>(
+            `SELECT * FROM briefing_triage_queue
+              WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued' AND available_at <= ?
+              ORDER BY enqueued_at ASC, seq ASC, id ASC
+              LIMIT ?`,
+            ownerId,
+            coordinatorId,
+            nowIso,
+            safeLimit,
+          );
       if (candidates.length === 0) {
         this.db.exec('COMMIT');
         return [];
@@ -214,14 +251,14 @@ export class SqliteBriefingInboxRepo {
       this.db
         .prepare(
           `UPDATE briefing_triage_queue
-              SET status = 'processing', batch_id = ?, attempts = attempts + 1, updated_at = ?
+              SET status = 'processing', batch_id = ?, dispatch_request_id = ?, attempts = attempts + 1, updated_at = ?
             WHERE id IN (${placeholders})`,
         )
-        .run(batchId, nowIso, ...ids);
+        .run(batchId, dispatchRequestId, nowIso, ...ids);
       const claimed = this.queryAll<BriefingTriageQueueRow>(
         `SELECT * FROM briefing_triage_queue
           WHERE id IN (${placeholders})
-          ORDER BY enqueued_at ASC, id ASC`,
+          ORDER BY enqueued_at ASC, seq ASC, id ASC`,
         ...ids,
       ).map(rowToTriageQueueEntry);
       this.db.exec('COMMIT');

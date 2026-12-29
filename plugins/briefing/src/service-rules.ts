@@ -32,7 +32,7 @@ import {
   resolveCoordinatorForRequest,
 } from './service-coordinators.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
-import type { TriageQueueRunner } from './triage-queue.ts';
+import type { StaleDispatchReconcileResult, TriageQueueRunner } from './triage-queue.ts';
 
 export interface RulesServiceDeps {
   host: PierPluginServerHost;
@@ -42,12 +42,53 @@ export interface RulesServiceDeps {
   triageQueue: TriageQueueRunner;
   scheduler: BriefingScheduler;
   now: () => number;
-  readTopologySafe: () => Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  readTopologyOverviewSafe: () => Promise<{
+    hasProvider: boolean;
+    items: ReadonlyMap<string, SessionTopologyInfo>;
+  }>;
   assertSessionAccess: (
     request: unknown,
     action: 'read' | 'reply',
     sessionId: string,
   ) => Promise<void>;
+}
+
+async function assertTargetCoordinatorExists(
+  store: BriefingStoreLike,
+  ownerId: string,
+  coordinatorId: string | undefined,
+): Promise<void> {
+  const target = coordinatorId?.trim();
+  if (!target || target === DEFAULT_RULE_COORDINATOR_ID) return;
+  const found = await store.getCoordinator(ownerId, target);
+  if (!found) {
+    throw new PierError('invalid_request', `规则指向的目标总控实例不存在（${target}）。`, 400);
+  }
+}
+
+export async function reconcileStaleTriageDispatch(
+  host: PierPluginServerHost,
+  store: BriefingStoreLike,
+  info: {
+    ownerId: string;
+    coordinatorId: string;
+    batchId: string;
+    dispatchRequestId: string;
+    entries: readonly { itemId: string }[];
+  },
+): Promise<StaleDispatchReconcileResult> {
+  const op = host.readOperation ? await host.readOperation(info.dispatchRequestId) : undefined;
+  if (!op || op.state === 'failed') return 'not_sent';
+
+  let allResolvedOrTriaged = info.entries.length > 0;
+  for (const entry of info.entries) {
+    const item = await store.getItem(info.ownerId, entry.itemId);
+    if (item && item.status === 'open' && item.triageStatus !== 'triaged') {
+      allResolvedOrTriaged = false;
+      break;
+    }
+  }
+  return allResolvedOrTriaged ? 'already_applied' : 'already_sent_uncertain';
 }
 
 export async function createScopedInboxRule(
@@ -59,6 +100,7 @@ export async function createScopedInboxRule(
   if (input.targetSessionId?.trim()) {
     await deps.assertSessionAccess(request, 'reply', input.targetSessionId.trim());
   }
+  await assertTargetCoordinatorExists(deps.store, ownerId, input.coordinatorId);
   await deps.collector.ensureDefaultRules(ownerId);
   const nowIso = new Date(deps.now()).toISOString();
   const rule: InboxFilterRule = {
@@ -102,6 +144,9 @@ export async function updateScopedInboxRule(
 ): Promise<InboxFilterRule> {
   if (patch.targetSessionId && patch.targetSessionId.trim()) {
     await deps.assertSessionAccess(request, 'reply', patch.targetSessionId.trim());
+  }
+  if (patch.coordinatorId !== undefined) {
+    await assertTargetCoordinatorExists(deps.store, ownerId, patch.coordinatorId);
   }
   await deps.collector.ensureDefaultRules(ownerId);
   const prev = await deps.store.getInboxRule(ownerId, id);
@@ -155,15 +200,18 @@ export async function explainScopedInboxRule(
   ownerId: string,
   input: InboxRuleExplainRequest,
 ): Promise<InboxRuleEvaluation> {
-  const [rules, allRules, bound, topology, sessionList] = await Promise.all([
+  const [rules, allRules, bound, topoOverview, sessionList] = await Promise.all([
     deps.collector.ensureDefaultRules(ownerId),
     deps.store.listAllInboxRules(),
     deps.store.findCoordinatorsBySessionId(input.sessionId),
-    deps.readTopologySafe(),
+    deps.readTopologyOverviewSafe(),
     deps.host.listSessions().catch(() => ({ sessions: [] })),
   ]);
+  const topology = topoOverview.items;
   const session = sessionList.sessions.find((s) => s.id === input.sessionId);
-  const isRuleTarget = allRules.some((r) => r.enabled && r.targetSessionId === input.sessionId);
+  const isRuleTarget = allRules.some(
+    (r) => r.enabled && !r.corrupted && r.targetSessionId === input.sessionId,
+  );
   const topo =
     input.role || input.groupId || input.isManagedChild !== undefined
       ? {
@@ -184,7 +232,7 @@ export async function explainScopedInboxRule(
     archived: input.archived ?? session?.archived,
     isCoordinatorSession: bound.length > 0 || isRuleTarget,
     topology: topo,
-    hasTopologyProvider: Boolean(topo) || topology.size > 0,
+    hasTopologyProvider: Boolean(topo) || topoOverview.hasProvider,
   });
 }
 
@@ -247,28 +295,61 @@ export async function applyScopedTriageDecisions(
   ownerId: string,
   payload: TriageBatchPayload,
 ): Promise<{ appliedCount: number; autoHandledCount: number; skippedIds: string[] }> {
-  let coord = await resolveCoordinatorForRequest({
-    host: deps.host,
-    store: deps.store,
-    request,
-    ownerId,
-    explicitCoordinatorId: payload.coordinatorId,
-  });
+  const trusted = deps.host.getTrustedCallerSession?.(request);
+  const mcpCaller = deps.host.getMcpCaller?.(request);
+  const isAgentCaller = Boolean(trusted || mcpCaller);
+  const callerSessionId = trusted?.sessionId ?? mcpCaller?.sessionId;
+
+  let coord: BriefingCoordinator | undefined;
+  if (payload.coordinatorId && parseDirectTargetSessionId(payload.coordinatorId)) {
+    coord = await deps.triageQueue.resolveExecutionCoordinator(ownerId, payload.coordinatorId);
+  } else if (payload.coordinatorId) {
+    coord = await resolveCoordinatorForRequest({
+      host: deps.host,
+      store: deps.store,
+      request,
+      ownerId,
+      explicitCoordinatorId: payload.coordinatorId,
+    });
+  } else if (isAgentCaller && callerSessionId) {
+    const bound = await deps.store.findCoordinatorsBySessionId(callerSessionId);
+    coord = bound.find((c) => c.ownerId === ownerId);
+    if (!coord) {
+      const directRouteId = makeDirectTargetRouteId(callerSessionId);
+      const rules = await deps.store.listInboxRules(ownerId);
+      const isDirectRuleTarget = rules.some(
+        (r) => r.enabled && !r.corrupted && r.targetSessionId === callerSessionId,
+      );
+      if (isDirectRuleTarget) {
+        coord = await deps.triageQueue.resolveExecutionCoordinator(ownerId, directRouteId);
+      } else {
+        throw new PierError('forbidden', '当前会话未绑定任何分拣总控或定向路由。', 403);
+      }
+    }
+  } else {
+    coord = await resolveCoordinatorForRequest({
+      host: deps.host,
+      store: deps.store,
+      request,
+      ownerId,
+    });
+  }
+
   if (!coord) {
-    const mcpSession = deps.host.getMcpCaller?.(request)?.sessionId;
-    const directRouteId =
-      (payload.coordinatorId && parseDirectTargetSessionId(payload.coordinatorId)
-        ? payload.coordinatorId
-        : undefined) ?? (mcpSession ? makeDirectTargetRouteId(mcpSession) : undefined);
     coord = createDefaultBriefingCoordinator({
-      id: directRouteId ?? GLOBAL_COORDINATOR_ID,
+      id: GLOBAL_COORDINATOR_ID,
       ownerId,
       name: '定向处理会话',
       nowIso: new Date(deps.now()).toISOString(),
     });
-    if (mcpSession) coord = { ...coord, coordinatorSessionId: mcpSession };
   }
-  return deps.digestRunner.applyTriagePayload(ownerId, coord, payload);
+
+  return deps.digestRunner.applyTriagePayload(ownerId, coord, payload, {
+    strictBatchCheck: true,
+    rejectNotFound: true,
+    isAgentCaller,
+    callerSessionId,
+  });
 }
 
 export async function retryScopedTriageItem(
@@ -279,13 +360,19 @@ export async function retryScopedTriageItem(
 ): Promise<{ ok: boolean }> {
   const item = await deps.store.getItem(ownerId, itemId);
   if (!item) throw new PierError('not_found', '收件箱消息不存在。', 404);
-  const coord = await resolveCoordinatorForRequest({
-    host: deps.host,
-    store: deps.store,
-    request,
-    ownerId,
-    explicitCoordinatorId: item.coordinatorId || undefined,
-  });
+
+  let coord: BriefingCoordinator | undefined;
+  if (item.coordinatorId && parseDirectTargetSessionId(item.coordinatorId)) {
+    coord = await deps.triageQueue.resolveExecutionCoordinator(ownerId, item.coordinatorId);
+  } else {
+    coord = await resolveCoordinatorForRequest({
+      host: deps.host,
+      store: deps.store,
+      request,
+      ownerId,
+      explicitCoordinatorId: item.coordinatorId || undefined,
+    });
+  }
   const coordId = coord?.id ?? GLOBAL_COORDINATOR_ID;
   const nowIso = new Date(deps.now()).toISOString();
   const retried = await deps.store.retryTriageItem(ownerId, item.id, coordId, nowIso);

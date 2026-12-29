@@ -212,7 +212,7 @@ export const briefingAuditCreateSchema = z.strictObject({
   requestId: z.string().trim().max(128).optional(),
 });
 
-export const triageDecisionSchema = z.object({
+export const triageDecisionSchema = z.strictObject({
   messageId: z.string().trim().min(1).max(128),
   bucket: z.enum(briefingBuckets),
   title: z.string().trim().min(1).max(briefingLimits.titleMaxChars).optional(),
@@ -225,13 +225,13 @@ export const triageDecisionSchema = z.object({
 });
 export type TriageDecision = z.infer<typeof triageDecisionSchema>;
 
-export const triageBatchPayloadSchema = z.object({
+export const triageBatchPayloadSchema = z.strictObject({
   coordinatorId: z.string().trim().min(1).max(128).optional(),
   batchId: z.string().trim().min(1).max(128).optional(),
   decisions: z.array(triageDecisionSchema).min(1).max(50),
   autoHandled: z
     .array(
-      z.object({
+      z.strictObject({
         messageId: z.string().trim().max(128).optional(),
         sessionId: z.string().trim().max(256).optional(),
         action: z.string().trim().min(1).max(120),
@@ -242,3 +242,11 @@ export const triageBatchPayloadSchema = z.object({
     .optional(),
 });
 export type TriageBatchPayload = z.infer<typeof triageBatchPayloadSchema>;
+
+export const triageFlushRequestSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(256).optional(),
+});
+
+export const markReviewDoneRequestSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(256).optional(),
+});
