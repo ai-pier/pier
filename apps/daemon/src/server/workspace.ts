@@ -361,7 +361,7 @@ export function registerWorkspaceRoutes(
             ...(trimmedDelegated && { delegatedOwnerId: trimmedDelegated }),
           }
         : undefined;
-    if (!isTargetRemote && effectiveSettings?.effort) {
+    if (!isTargetRemote && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
       const createRuntime = service
         .runtimeSources()
         .find((rt) => rt.id === creation.agent && rt.canCreate);

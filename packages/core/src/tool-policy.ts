@@ -59,8 +59,13 @@ export function normalizeReplySettings(
     if (normalizedTier !== settings.serviceTier) {
       next = { ...next, serviceTier: normalizedTier };
     }
+  } else if (Object.prototype.hasOwnProperty.call(settings, 'serviceTier')) {
+    const { serviceTier: _omitted, ...rest } = next;
+    next = rest;
   }
-  if (next.disallowedTools === undefined) return next;
+  if (next.disallowedTools === undefined) {
+    return Object.keys(next).length > 0 ? next : undefined;
+  }
   const normalizedTools = normalizeDisallowedTools(next.disallowedTools);
   const { disallowedTools: _raw, ...rest } = next;
   if (normalizedTools) return { ...rest, disallowedTools: normalizedTools };

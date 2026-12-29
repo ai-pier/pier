@@ -12,6 +12,7 @@ import {
 import { sanitizeSendInProgressErrorForCaller } from '../storage/send-in-progress.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
+import { validateRemoteQueuedReplySettings } from '../device-node-reply-validation.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import {
@@ -262,6 +263,13 @@ export function registerMessageRoutes(
                 400,
               );
             await verifyShareableSession(targetSessionId);
+            if (effectiveSettings?.serviceTier) {
+              await validateRemoteQueuedReplySettings({
+                service,
+                targetSessionId,
+                settings: effectiveSettings,
+              });
+            }
           } else {
             if (await hub?.store.operationRoute(requestId))
               throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
