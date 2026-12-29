@@ -23,12 +23,35 @@ export function parseTriageBatchPayload(rawText: string): TriageBatchPayload | u
   if (!trimmed) return undefined;
 
   const candidates: string[] = [];
-  const fencePattern = /```(?:json)?\s*([\s\S]*?)```/gi;
-  for (const match of trimmed.matchAll(fencePattern)) {
-    if (match[1]?.trim()) candidates.push(match[1].trim());
+  const closedRanges: Array<{ start: number; end: number }> = [];
+  const closedFencePattern = /```([a-zA-Z0-9_-]*)(?:[ \t]*\r?\n|[ \t]+)([\s\S]*?)```/g;
+  for (const match of trimmed.matchAll(closedFencePattern)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    closedRanges.push({ start, end });
+    const lang = (match[1] ?? '').trim().toLowerCase();
+    const body = (match[2] ?? '').trim();
+    if (!body) continue;
+    if (lang === 'json' || (lang === '' && body.startsWith('{'))) {
+      candidates.push(body);
+    }
   }
+
+  // Capture a truncated (unclosed) ```json fence (or unclosed bare fence starting with '{')
+  // strictly after the last closed fence so closed fences are never double-counted.
+  const searchFrom = closedRanges.length > 0 ? closedRanges[closedRanges.length - 1]!.end : 0;
+  const tail = trimmed.slice(searchFrom);
+  const unclosedFenceMatch = /```([a-zA-Z0-9_-]*)(?:[ \t]*\r?\n|[ \t]+)([\s\S]+)$/.exec(tail);
+  if (unclosedFenceMatch) {
+    const lang = (unclosedFenceMatch[1] ?? '').trim().toLowerCase();
+    const body = (unclosedFenceMatch[2] ?? '').trim();
+    if (body && (lang === 'json' || (lang === '' && body.startsWith('{')))) {
+      candidates.push(body);
+    }
+  }
+
   candidates.reverse();
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+  if (trimmed.startsWith('{')) {
     candidates.push(trimmed);
   }
 

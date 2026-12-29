@@ -2006,32 +2006,63 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
   });
   assert.match(promptEnabled, /auto_handled/);
 
-  // R6: Malformed fenced JSON triggers sanitized warning (candidatesTried + errorName) without leaking sensitive body
-  const capturedWarns: string[] = [];
-  const origWarn = console.warn;
-  console.warn = (...args: unknown[]) => {
-    capturedWarns.push(args.map((a) => String(a)).join(' '));
+  // R6 + R7: JSON candidate boundary checks (malformed/unclosed fenced JSON, truncated bare JSON, non-JSON fences, plain text)
+  const runParseAndCaptureWarns = (input: string) => {
+    const warns: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warns.push(args.map((a) => String(a)).join(' '));
+    };
+    let parsed: ReturnType<typeof parseTriageBatchPayload>;
+    try {
+      parsed = parseTriageBatchPayload(input);
+    } finally {
+      console.warn = origWarn;
+    }
+    return { parsed, warns };
   };
-  try {
-    const parsedBroken = parseTriageBatchPayload(
-      '分拣说明如下：\n```json\n{"secret": "SUPER_SENSITIVE_LEAK_999", broken\n```',
-    );
-    assert.equal(parsedBroken, undefined);
-  } finally {
-    console.warn = origWarn;
-  }
-  assert.equal(
-    capturedWarns.length,
-    1,
-    'Malformed fenced JSON must emit exactly 1 sanitized warning',
+
+  // 1) Malformed closed fenced JSON -> 1 sanitized warning, 0 body leak
+  const malformedClosed = runParseAndCaptureWarns(
+    '分拣说明如下：\n```json\n{"secret": "SUPER_SENSITIVE_LEAK_999", broken\n```',
   );
-  assert.match(capturedWarns[0]!, /candidatesTried=1/);
-  assert.match(capturedWarns[0]!, /errorName=SyntaxError/);
-  assert.doesNotMatch(
-    capturedWarns[0]!,
-    /SUPER_SENSITIVE_LEAK_999|secret/,
-    'Sanitized parse warning must NEVER leak raw input text or err.message excerpts',
+  assert.equal(malformedClosed.parsed, undefined);
+  assert.equal(malformedClosed.warns.length, 1);
+  assert.match(malformedClosed.warns[0]!, /candidatesTried=1/);
+  assert.match(malformedClosed.warns[0]!, /errorName=SyntaxError/);
+  assert.doesNotMatch(malformedClosed.warns[0]!, /SUPER_SENSITIVE_LEAK_999|secret/);
+
+  // 2) Truncated bare JSON (missing trailing '}') -> 1 sanitized warning, 0 body leak
+  const truncatedBare = runParseAndCaptureWarns(
+    '{"secret": "BARE_TRUNCATED_SECRET_777", "decisions": [{"messageId": "m1"',
   );
+  assert.equal(truncatedBare.parsed, undefined);
+  assert.equal(truncatedBare.warns.length, 1);
+  assert.match(truncatedBare.warns[0]!, /candidatesTried=1/);
+  assert.match(truncatedBare.warns[0]!, /errorName=SyntaxError/);
+  assert.doesNotMatch(truncatedBare.warns[0]!, /BARE_TRUNCATED_SECRET_777|secret/);
+
+  // 3) Unclosed ```json fence (truncated reply) -> 1 sanitized warning, 0 body leak
+  const unclosedJsonFence = runParseAndCaptureWarns(
+    '部分结果：\n```json\n{"secret": "UNCLOSED_SECRET_888", "decisions": [',
+  );
+  assert.equal(unclosedJsonFence.parsed, undefined);
+  assert.equal(unclosedJsonFence.warns.length, 1);
+  assert.match(unclosedJsonFence.warns[0]!, /candidatesTried=1/);
+  assert.match(unclosedJsonFence.warns[0]!, /errorName=SyntaxError/);
+  assert.doesNotMatch(unclosedJsonFence.warns[0]!, /UNCLOSED_SECRET_888|secret/);
+
+  // 4) Non-JSON language fences (text / bash) and bare non-JSON fence -> 0 warnings
+  const nonJsonFence = runParseAndCaptureWarns(
+    '参考输出：\n```text\n{"not_triage": broken}\n```\n```bash\necho "{bad}"\n```\n```\njust plain logs\n```',
+  );
+  assert.equal(nonJsonFence.parsed, undefined);
+  assert.equal(nonJsonFence.warns.length, 0, 'Non-JSON fences must emit 0 warnings');
+
+  // 5) Plain conversational text -> 0 warnings
+  const plainText = runParseAndCaptureWarns('好的，已经收到你的反馈，稍后处理。');
+  assert.equal(plainText.parsed, undefined);
+  assert.equal(plainText.warns.length, 0, 'Plain text replies must emit 0 warnings');
 
   // Dual-store (SQLite + PGlite) tests for P0-A, P0-B, P1-A, P1-B
   const pglite = new PGlite();
