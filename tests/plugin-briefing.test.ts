@@ -2064,6 +2064,50 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
   assert.equal(plainText.parsed, undefined);
   assert.equal(plainText.warns.length, 0, 'Plain text replies must emit 0 warnings');
 
+  // 6) R8 CommonMark mixed fences: c++ / c# / text/plain before valid json, old json -> c++ -> new json,
+  //    and 4-backtick markdown fence embedding broken json (0 false warnings)
+  const validDecisionA = JSON.stringify({
+    batchId: 'b-old',
+    decisions: [{ messageId: 'm-old', bucket: 'filtered', reason: 'old' }],
+  });
+  const validDecisionB = JSON.stringify({
+    batchId: 'b-new',
+    decisions: [{ messageId: 'm-new', bucket: 'action_needed', reason: 'new' }],
+  });
+
+  const cppThenJson = runParseAndCaptureWarns(
+    `示例代码：\n\`\`\`c++\nint main() { return 0; }\n\`\`\`\n\`\`\`json\n${validDecisionB}\n\`\`\``,
+  );
+  assert.equal(cppThenJson.warns.length, 0);
+  assert.equal(cppThenJson.parsed?.batchId, 'b-new');
+  assert.equal(cppThenJson.parsed?.decisions[0]?.messageId, 'm-new');
+
+  const csharpAndMimeThenJson = runParseAndCaptureWarns(
+    `\`\`\`c#\nConsole.WriteLine("hi");\n\`\`\`\n\`\`\`text/plain\n{not json}\n\`\`\`\n\`\`\`json title="triage"\n${validDecisionB}\n\`\`\``,
+  );
+  assert.equal(csharpAndMimeThenJson.warns.length, 0);
+  assert.equal(csharpAndMimeThenJson.parsed?.batchId, 'b-new');
+
+  const oldJsonCppNewJson = runParseAndCaptureWarns(
+    `\`\`\`json\n${validDecisionA}\n\`\`\`\n\`\`\`c++\nauto x = 1;\n\`\`\`\n\`\`\`json\n${validDecisionB}\n\`\`\``,
+  );
+  assert.equal(oldJsonCppNewJson.warns.length, 0);
+  assert.equal(
+    oldJsonCppNewJson.parsed?.batchId,
+    'b-new',
+    'Must select the latest valid json block after c++ fence, never fall back to old json',
+  );
+
+  const fourBacktickMarkdown = runParseAndCaptureWarns(
+    '说明：\n````markdown\n示例：\n```json\n{"secret": "NESTED_SECRET_555", broken\n```\n````',
+  );
+  assert.equal(fourBacktickMarkdown.parsed, undefined);
+  assert.equal(
+    fourBacktickMarkdown.warns.length,
+    0,
+    '4-backtick markdown fence containing nested broken json must emit 0 warnings',
+  );
+
   // Dual-store (SQLite + PGlite) tests for P0-A, P0-B, P1-A, P1-B
   const pglite = new PGlite();
   t.after(() => pglite.close());

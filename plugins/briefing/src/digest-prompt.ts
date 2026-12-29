@@ -14,6 +14,42 @@ export function readStoredAncestors(item: BriefingItem): readonly string[] | und
   return raw.filter((v): v is string => typeof v === 'string');
 }
 
+function extractFencedCodeBlocks(rawText: string): Array<{ lang: string; body: string }> {
+  const lines = rawText.split(/\r?\n/);
+  const blocks: Array<{ lang: string; body: string }> = [];
+  let openFence: { char: '`' | '~'; len: number; lang: string; lines: string[] } | null = null;
+
+  for (const line of lines) {
+    if (!openFence) {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (!openMatch) continue;
+      const marker = openMatch[1]!;
+      const info = openMatch[2] ?? '';
+      const char = marker[0] as '`' | '~';
+      // Per CommonMark spec, backtick fence info strings cannot contain backticks.
+      if (char === '`' && info.includes('`')) continue;
+      const lang = info.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+      openFence = { char, len: marker.length, lang, lines: [] };
+      continue;
+    }
+
+    const closePattern = openFence.char === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
+    const closeMatch = closePattern.exec(line);
+    if (closeMatch && closeMatch[1]!.length >= openFence.len) {
+      blocks.push({ lang: openFence.lang, body: openFence.lines.join('\n') });
+      openFence = null;
+    } else {
+      openFence.lines.push(line);
+    }
+  }
+
+  // EOF-truncated (unclosed) fence block is still collected as the final block.
+  if (openFence) {
+    blocks.push({ lang: openFence.lang, body: openFence.lines.join('\n') });
+  }
+  return blocks;
+}
+
 /**
  * Extracts and validates the last ```json ... ``` fenced block (or raw JSON object)
  * matching TriageBatchPayload from a coordinator reply.
@@ -23,36 +59,25 @@ export function parseTriageBatchPayload(rawText: string): TriageBatchPayload | u
   if (!trimmed) return undefined;
 
   const candidates: string[] = [];
-  const closedRanges: Array<{ start: number; end: number }> = [];
-  const closedFencePattern = /```([a-zA-Z0-9_-]*)(?:[ \t]*\r?\n|[ \t]+)([\s\S]*?)```/g;
-  for (const match of trimmed.matchAll(closedFencePattern)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    closedRanges.push({ start, end });
-    const lang = (match[1] ?? '').trim().toLowerCase();
-    const body = (match[2] ?? '').trim();
+  const seen = new Set<string>();
+  const addCandidate = (candidate: string) => {
+    if (!candidate || seen.has(candidate)) return;
+    seen.add(candidate);
+    candidates.push(candidate);
+  };
+
+  const fencedBlocks = extractFencedCodeBlocks(trimmed);
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const block = fencedBlocks[i]!;
+    const body = block.body.trim();
     if (!body) continue;
-    if (lang === 'json' || (lang === '' && body.startsWith('{'))) {
-      candidates.push(body);
+    if (block.lang === 'json' || (block.lang === '' && body.startsWith('{'))) {
+      addCandidate(body);
     }
   }
 
-  // Capture a truncated (unclosed) ```json fence (or unclosed bare fence starting with '{')
-  // strictly after the last closed fence so closed fences are never double-counted.
-  const searchFrom = closedRanges.length > 0 ? closedRanges[closedRanges.length - 1]!.end : 0;
-  const tail = trimmed.slice(searchFrom);
-  const unclosedFenceMatch = /```([a-zA-Z0-9_-]*)(?:[ \t]*\r?\n|[ \t]+)([\s\S]+)$/.exec(tail);
-  if (unclosedFenceMatch) {
-    const lang = (unclosedFenceMatch[1] ?? '').trim().toLowerCase();
-    const body = (unclosedFenceMatch[2] ?? '').trim();
-    if (body && (lang === 'json' || (lang === '' && body.startsWith('{')))) {
-      candidates.push(body);
-    }
-  }
-
-  candidates.reverse();
   if (trimmed.startsWith('{')) {
-    candidates.push(trimmed);
+    addCandidate(trimmed);
   }
 
   let lastErrorName: string | undefined;
