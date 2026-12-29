@@ -7,26 +7,26 @@ import {
   type SessionTurnFailure,
 } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
+import { isTransientCallbackFailure } from './callback-errors.ts';
 import { isSupervisorBusy } from './child-round.ts';
-import { formatCallbackFailureFields, formatDelegationFailureSummary } from './failure-format.ts';
+import {
+  formatFailureMetadataDigest,
+  formatMemberAnomalyBatchEnvelope,
+  type MemberAnomalyKind,
+} from './member-anomaly-format.ts';
 import type { MattersStoreLike } from './store-types.ts';
+
+export {
+  formatMemberAnomalyBatchEnvelope,
+  formatMemberAnomalyEnvelope,
+  type MemberAnomalyEnvelopeInput,
+  type MemberAnomalyKind,
+} from './member-anomaly-format.ts';
 
 export const DEFAULT_MEMBER_ANOMALY_DEBOUNCE_MS = 10_000;
 const MAX_DEDUPE_ENTRIES = 2048;
-const MAX_DEFERRED_PER_SUPERVISOR = 64;
-
-export type MemberAnomalyKind = 'member_failed' | 'member_interrupted';
-
-export interface MemberAnomalyEnvelopeInput {
-  eventKind: MemberAnomalyKind;
-  matterId: string;
-  matterTitle: string;
-  sessionId: string;
-  sessionTitle: string;
-  digest: string;
-  lastFailure?: SessionTurnFailure;
-  coalescedCount?: number;
-}
+const MAX_DEFERRED_ENTRIES = 256;
+const MAX_IDLE_SEQ_ENTRIES = 2048;
 
 export interface MemberAnomalyNotifierOptions {
   debounceMs?: number;
@@ -47,42 +47,16 @@ interface PendingMemberAnomaly {
   coalescedCount: number;
 }
 
-function cleanInline(value: string, maxChars: number): string {
-  const cleaned = value
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\|/g, '／')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  return cleaned.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+interface ReadyMemberAnomaly {
+  entry: PendingMemberAnomaly;
+  matterTitle: string;
+  sessionTitle: string;
+  digest: string;
+  lastFailure?: SessionTurnFailure;
 }
 
-/**
- * Format a compact single-line `<pier-matter-events>` notification for an unmanaged active
- * matter member that failed or was manually interrupted.
- */
-export function formatMemberAnomalyEnvelope(input: MemberAnomalyEnvelopeInput): string {
-  const parts = [
-    `- event=${input.eventKind}`,
-    `child=${cleanInline(input.sessionTitle, 80)}`,
-    `sessionId=${input.sessionId}`,
-    `matter=${cleanInline(input.matterTitle, 60)}`,
-    `matterId=${input.matterId}`,
-    `digest=${JSON.stringify(cleanInline(input.digest, 240))}`,
-  ];
-  if (input.lastFailure) {
-    parts.push(...formatCallbackFailureFields(input.lastFailure));
-  }
-  if (input.coalescedCount && input.coalescedCount > 1) {
-    parts.push(`coalesced=${input.coalescedCount}`);
-  }
-  const hint =
-    input.eventKind === 'member_failed'
-      ? '成员异常：非托管活跃成员执行失败，可排查原因或标记为 done/archived 收尾。'
-      : '人工中断：非托管活跃成员已被人工中断；仅感知状态，可按需静默留存或与用户确认暂停原因及关联会话处理，绝不自动重启该子会话。';
-  return `<pier-matter-events>\n${parts.join(' | ')}\n</pier-matter-events>\n\n${hint}`;
+function makeDebounceKey(matterId: string, sessionId: string): string {
+  return `${matterId}\0${sessionId}`;
 }
 
 /**
@@ -94,8 +68,10 @@ export function formatMemberAnomalyEnvelope(input: MemberAnomalyEnvelopeInput): 
  * - Zero cold-start replay: only invoked on live `engine.handleEvent`, never `handleTerminalReplayEvent`.
  * - Strict `(matterId, sessionId)` isolation across multi-matter bindings.
  * - Strict mutual exclusion with open delegations (`onlyOpen: true`).
- * - Per-`(matterId, sessionId)` debounce coalescing + bounded LRU `(matterId, sessionId, kind, turnId)` dedupe.
- * - Zero leaked timers or late sends after `close()`.
+ * - Post-catalog TOCTOU re-verification + coordinator catalog existence & non-archived checks.
+ * - Coordinator-agnostic `(matterId, sessionId)` deferred queue + monotonic `idleSeqBySession` race guard.
+ * - Per-coordinator batched single-message delivery to avoid back-to-back send self-preemption.
+ * - Zero leaked timers, deferred entries, or late sends after `close()`.
  */
 export class MemberAnomalyNotifier {
   private readonly store: MattersStoreLike;
@@ -105,7 +81,8 @@ export class MemberAnomalyNotifier {
   private readonly maxDedupeEntries: number;
   private readonly pending = new Map<string, PendingMemberAnomaly>();
   private readonly timers = new Map<string, NodeJS.Timeout>();
-  private readonly deferredBySupervisor = new Map<string, Map<string, PendingMemberAnomaly>>();
+  private readonly deferred = new Map<string, PendingMemberAnomaly>();
+  private readonly idleSeqBySession = new Map<string, number>();
   private readonly seenKeys = new Map<string, true>();
   private closed = false;
 
@@ -125,6 +102,10 @@ export class MemberAnomalyNotifier {
     return this.timers.size > 0;
   }
 
+  deferredCount(): number {
+    return this.deferred.size;
+  }
+
   close(): void {
     this.closed = true;
     for (const timer of this.timers.values()) {
@@ -132,12 +113,29 @@ export class MemberAnomalyNotifier {
     }
     this.timers.clear();
     this.pending.clear();
-    this.deferredBySupervisor.clear();
+    this.deferred.clear();
+    this.idleSeqBySession.clear();
     this.seenKeys.clear();
   }
 
   private isStopped(): boolean {
     return this.closed || this.options.stopped();
+  }
+
+  private getIdleSeq(sessionId: string): number {
+    return this.idleSeqBySession.get(sessionId) ?? 0;
+  }
+
+  private bumpIdleSeq(sessionId: string): number {
+    const next = this.getIdleSeq(sessionId) + 1;
+    if (this.idleSeqBySession.has(sessionId)) {
+      this.idleSeqBySession.delete(sessionId);
+    } else if (this.idleSeqBySession.size >= MAX_IDLE_SEQ_ENTRIES) {
+      const oldest = this.idleSeqBySession.keys().next().value;
+      if (oldest !== undefined) this.idleSeqBySession.delete(oldest);
+    }
+    this.idleSeqBySession.set(sessionId, next);
+    return next;
   }
 
   private rememberDedupeKey(key: string): boolean {
@@ -152,6 +150,25 @@ export class MemberAnomalyNotifier {
     }
     this.seenKeys.set(key, true);
     return true;
+  }
+
+  private deferEntry(entry: PendingMemberAnomaly): void {
+    if (this.isStopped()) return;
+    const key = makeDebounceKey(entry.matterId, entry.sessionId);
+    const existing = this.deferred.get(key);
+    if (existing) {
+      this.deferred.delete(key);
+      this.deferred.set(key, {
+        ...entry,
+        coalescedCount: existing.coalescedCount + entry.coalescedCount,
+      });
+      return;
+    }
+    if (this.deferred.size >= MAX_DEFERRED_ENTRIES) {
+      const oldest = this.deferred.keys().next().value;
+      if (oldest !== undefined) this.deferred.delete(oldest);
+    }
+    this.deferred.set(key, entry);
   }
 
   private async resolveActiveCoordinator(
@@ -222,7 +239,7 @@ export class MemberAnomalyNotifier {
         }
       }
 
-      const debounceKey = `${binding.matterId}\0${sessionId}`;
+      const debounceKey = makeDebounceKey(binding.matterId, sessionId);
       const existing = this.pending.get(debounceKey);
       const nextEntry: PendingMemberAnomaly = {
         matterId: binding.matterId,
@@ -258,154 +275,234 @@ export class MemberAnomalyNotifier {
     }
   }
 
-  async onSupervisorIdle(supervisorSessionId: string): Promise<void> {
+  async onSupervisorIdle(idleSessionId: string): Promise<void> {
     if (this.isStopped()) return;
-    const deferred = this.deferredBySupervisor.get(supervisorSessionId);
-    if (!deferred || deferred.size === 0) return;
-    this.deferredBySupervisor.delete(supervisorSessionId);
-    for (const [debounceKey, entry] of deferred) {
-      if (this.isStopped()) return;
-      await this.deliverEntry(debounceKey, entry);
-    }
-  }
+    // Synchronously bump the monotonic idle sequence BEFORE any await so concurrent
+    // in-flight catalog lookups immediately detect stale `busy` snapshots.
+    this.bumpIdleSeq(idleSessionId);
+    if (this.deferred.size === 0) return;
 
-  private deferForSupervisor(
-    supervisorSessionId: string,
-    debounceKey: string,
-    entry: PendingMemberAnomaly,
-  ): void {
-    let queue = this.deferredBySupervisor.get(supervisorSessionId);
-    if (!queue) {
-      queue = new Map();
-      this.deferredBySupervisor.set(supervisorSessionId, queue);
+    const bindings = await this.store.sessionBindings(idleSessionId);
+    if (this.isStopped()) return;
+    const activeCoordinatorMatters = new Set(
+      bindings
+        .filter((b) => b.role === 'coordinator' && b.workState === 'active' && !b.handedOverTo)
+        .map((b) => b.matterId),
+    );
+    if (activeCoordinatorMatters.size === 0) return;
+
+    const matched: PendingMemberAnomaly[] = [];
+    for (const [key, entry] of this.deferred) {
+      if (!activeCoordinatorMatters.has(entry.matterId)) continue;
+      this.deferred.delete(key);
+      matched.push(entry);
     }
-    if (!queue.has(debounceKey) && queue.size >= MAX_DEFERRED_PER_SUPERVISOR) {
-      const oldest = queue.keys().next().value;
-      if (oldest !== undefined) queue.delete(oldest);
-    }
-    queue.set(debounceKey, entry);
+    if (matched.length === 0) return;
+    await this.deliverEntries(matched);
   }
 
   private async flushKey(debounceKey: string): Promise<void> {
+    if (this.isStopped()) return;
     const entry = this.pending.get(debounceKey);
     if (!entry) return;
     this.pending.delete(debounceKey);
-    await this.deliverEntry(debounceKey, entry);
+
+    const priorDeferred = this.deferred.get(debounceKey);
+    if (priorDeferred) {
+      this.deferred.delete(debounceKey);
+      await this.deliverEntries([
+        {
+          ...entry,
+          coalescedCount: priorDeferred.coalescedCount + entry.coalescedCount,
+        },
+      ]);
+      return;
+    }
+    await this.deliverEntries([entry]);
   }
 
-  private async deliverEntry(debounceKey: string, entry: PendingMemberAnomaly): Promise<void> {
-    if (this.isStopped()) return;
+  private async deliverEntries(entries: readonly PendingMemberAnomaly[]): Promise<void> {
+    if (this.isStopped() || entries.length === 0) return;
 
-    // Re-verify all guards immediately before delivery to eliminate TOCTOU races.
-    const binding = await this.store.getBinding(entry.sessionId, entry.matterId);
-    if (
-      this.isStopped() ||
-      !binding ||
-      binding.role !== 'member' ||
-      binding.workState !== 'active' ||
-      binding.focused === false
-    ) {
-      return;
-    }
-    const matter = await this.store.getMatter(entry.matterId);
-    if (
-      this.isStopped() ||
-      !matter ||
-      matter.status !== 'active' ||
-      !matter.policy.autoWakeSupervisors
-    ) {
-      return;
-    }
-    const openDelegations = await this.store.listDelegations({
-      matterId: entry.matterId,
-      childSessionId: entry.sessionId,
-      onlyOpen: true,
-    });
-    if (this.isStopped() || openDelegations.length > 0) {
-      return;
-    }
-
-    const coordinatorSessionId = await this.resolveActiveCoordinator(
-      entry.matterId,
-      entry.sessionId,
-    );
-    if (this.isStopped()) return;
-    if (!coordinatorSessionId) {
-      this.host.log('debug', 'pier.matters.member_anomaly_no_coordinator', {
-        matterId: entry.matterId,
-        sessionId: entry.sessionId,
-        eventKind: entry.eventKind,
-      });
-      return;
-    }
-
-    if (isSupervisorBusy(this.options.getActivity(coordinatorSessionId))) {
-      this.deferForSupervisor(coordinatorSessionId, debounceKey, entry);
-      return;
-    }
-
-    let childSession: Session | undefined;
+    // Capture monotonic idle sequence BEFORE awaiting catalog so an `onSupervisorIdle`
+    // arriving during `listSessions()` invalidates stale `busy` snapshots.
+    const idleSeqBeforeList = new Map(this.idleSeqBySession);
+    let sessionsById: Map<string, Session>;
     try {
       const listed = await this.host.listSessions();
-      childSession = listed.sessions.find((s) => s.id === entry.sessionId);
-      const liveCoordinator = listed.sessions.find((s) => s.id === coordinatorSessionId);
-      if (liveCoordinator && isSupervisorBusy(liveCoordinator.activity)) {
-        this.deferForSupervisor(coordinatorSessionId, debounceKey, entry);
-        return;
-      }
+      if (this.isStopped()) return;
+      sessionsById = new Map(listed.sessions.map((s) => [s.id, s]));
     } catch (error) {
+      if (this.isStopped()) return;
+      const code = error instanceof PierError ? error.code : 'catalog_failed';
       this.host.log('warn', 'pier.matters.member_anomaly_catalog_unavailable', {
-        matterId: entry.matterId,
-        sessionId: entry.sessionId,
-        coordinatorSessionId,
-        code: error instanceof PierError ? error.code : 'catalog_failed',
+        entryCount: entries.length,
+        code,
       });
+      return;
     }
     if (this.isStopped()) return;
 
-    const effectiveFailure =
-      entry.eventKind === 'member_failed'
-        ? (entry.lastFailure ??
-          childSession?.lastFailure ??
-          this.options.getCachedFailure?.(entry.sessionId))
-        : undefined;
-    const digest =
-      entry.eventKind === 'member_failed'
-        ? effectiveFailure
-          ? formatDelegationFailureSummary(effectiveFailure)
-          : '本轮执行失败'
-        : '本轮已被人工中断';
+    // Perform ALL final eligibility & guard checks AFTER `await host.listSessions()`
+    // to eliminate TOCTOU races (member marked done/archived, delegation opened, matter closed,
+    // coordinator handed over, or coordinator missing/archived in catalog).
+    const readyByCoordinator = new Map<string, ReadyMemberAnomaly[]>();
 
-    const text = formatMemberAnomalyEnvelope({
-      eventKind: entry.eventKind,
-      matterId: matter.id,
-      matterTitle: matter.title,
-      sessionId: entry.sessionId,
-      sessionTitle: childSession?.title || entry.sessionId,
-      digest,
-      lastFailure: effectiveFailure,
-      coalescedCount: entry.coalescedCount,
-    });
-    const requestId = randomUUID();
-    try {
-      await this.host.sendSystemMessage(coordinatorSessionId, text, requestId);
-      this.host.log('info', 'pier.matters.member_anomaly_notified', {
-        matterId: matter.id,
-        sessionId: entry.sessionId,
-        coordinatorSessionId,
-        eventKind: entry.eventKind,
-        requestId,
-        coalescedCount: entry.coalescedCount,
+    for (const entry of entries) {
+      if (this.isStopped()) return;
+      const binding = await this.store.getBinding(entry.sessionId, entry.matterId);
+      if (this.isStopped()) return;
+      if (
+        !binding ||
+        binding.role !== 'member' ||
+        binding.workState !== 'active' ||
+        binding.focused === false
+      ) {
+        continue;
+      }
+      const matter = await this.store.getMatter(entry.matterId);
+      if (this.isStopped()) return;
+      if (!matter || matter.status !== 'active' || !matter.policy.autoWakeSupervisors) {
+        continue;
+      }
+      const openDelegations = await this.store.listDelegations({
+        matterId: entry.matterId,
+        childSessionId: entry.sessionId,
+        onlyOpen: true,
       });
-    } catch (error) {
-      this.host.log('warn', 'pier.matters.member_anomaly_send_failed', {
-        matterId: matter.id,
-        sessionId: entry.sessionId,
-        coordinatorSessionId,
-        eventKind: entry.eventKind,
-        requestId,
-        code: error instanceof PierError ? error.code : 'send_failed',
-      });
+      if (this.isStopped()) return;
+      if (openDelegations.length > 0) {
+        continue;
+      }
+      const coordinatorSessionId = await this.resolveActiveCoordinator(
+        entry.matterId,
+        entry.sessionId,
+      );
+      if (this.isStopped()) return;
+      if (!coordinatorSessionId) {
+        this.host.log('debug', 'pier.matters.member_anomaly_no_coordinator', {
+          matterId: entry.matterId,
+          sessionId: entry.sessionId,
+          eventKind: entry.eventKind,
+        });
+        continue;
+      }
+
+      const liveCoordinator = sessionsById.get(coordinatorSessionId);
+      if (!liveCoordinator || liveCoordinator.archived === true) {
+        this.host.log('debug', 'pier.matters.member_anomaly_coordinator_unavailable', {
+          matterId: entry.matterId,
+          sessionId: entry.sessionId,
+          coordinatorSessionId,
+          reason: !liveCoordinator ? 'missing_in_catalog' : 'archived',
+        });
+        continue;
+      }
+
+      const seqBefore = idleSeqBeforeList.get(coordinatorSessionId) ?? 0;
+      const idleArrivedDuringList = this.getIdleSeq(coordinatorSessionId) !== seqBefore;
+      const cachedActivity = this.options.getActivity(coordinatorSessionId);
+      const supervisorBusy = idleArrivedDuringList
+        ? isSupervisorBusy(cachedActivity)
+        : isSupervisorBusy(cachedActivity) || isSupervisorBusy(liveCoordinator.activity);
+      if (supervisorBusy) {
+        this.deferEntry(entry);
+        continue;
+      }
+
+      const childSession = sessionsById.get(entry.sessionId);
+      const effectiveFailure =
+        entry.eventKind === 'member_failed'
+          ? (entry.lastFailure ??
+            childSession?.lastFailure ??
+            this.options.getCachedFailure?.(entry.sessionId))
+          : undefined;
+      const digest =
+        entry.eventKind === 'member_failed'
+          ? effectiveFailure
+            ? formatFailureMetadataDigest(effectiveFailure)
+            : '本轮执行失败'
+          : '本轮已被人工中断';
+
+      const readyItem: ReadyMemberAnomaly = {
+        entry,
+        matterTitle: matter.title,
+        sessionTitle: childSession?.title || entry.sessionId,
+        digest,
+        lastFailure: effectiveFailure,
+      };
+      const bucket = readyByCoordinator.get(coordinatorSessionId);
+      if (bucket) bucket.push(readyItem);
+      else readyByCoordinator.set(coordinatorSessionId, [readyItem]);
+    }
+
+    if (this.isStopped() || readyByCoordinator.size === 0) return;
+
+    // Coalesce all ready items for the same coordinator into a single `<pier-matter-events>`
+    // delivery so back-to-back sends never self-preempt.
+    for (const [coordinatorSessionId, readyItems] of readyByCoordinator) {
+      if (this.isStopped()) return;
+      if (isSupervisorBusy(this.options.getActivity(coordinatorSessionId))) {
+        for (const item of readyItems) this.deferEntry(item.entry);
+        continue;
+      }
+
+      const text = formatMemberAnomalyBatchEnvelope(
+        readyItems.map((item) => ({
+          eventKind: item.entry.eventKind,
+          matterId: item.entry.matterId,
+          matterTitle: item.matterTitle,
+          sessionId: item.entry.sessionId,
+          sessionTitle: item.sessionTitle,
+          digest: item.digest,
+          lastFailure: item.lastFailure,
+          coalescedCount: item.entry.coalescedCount,
+        })),
+      );
+      const requestId = randomUUID();
+      const seqBeforeSend = this.getIdleSeq(coordinatorSessionId);
+      try {
+        await this.host.sendSystemMessage(coordinatorSessionId, text, requestId);
+        if (this.isStopped()) return;
+        this.host.log('info', 'pier.matters.member_anomaly_notified', {
+          coordinatorSessionId,
+          requestId,
+          eventCount: readyItems.length,
+          matterIds: [...new Set(readyItems.map((item) => item.entry.matterId))],
+          sessionIds: readyItems.map((item) => item.entry.sessionId),
+        });
+      } catch (error) {
+        if (this.isStopped()) return;
+        const code = error instanceof PierError ? error.code : 'send_failed';
+        this.host.log('warn', 'pier.matters.member_anomaly_send_failed', {
+          coordinatorSessionId,
+          requestId,
+          eventCount: readyItems.length,
+          code,
+        });
+        if (isTransientCallbackFailure(code)) {
+          for (const item of readyItems) this.deferEntry(item.entry);
+          // If the coordinator became idle while this transient rejection was in flight,
+          // schedule an immediate microtask re-check so entries never strand in `deferred`.
+          if (
+            this.getIdleSeq(coordinatorSessionId) !== seqBeforeSend &&
+            !isSupervisorBusy(this.options.getActivity(coordinatorSessionId))
+          ) {
+            queueMicrotask(() => {
+              if (!this.isStopped()) {
+                void this.onSupervisorIdle(coordinatorSessionId).catch((retryError) => {
+                  if (!this.isStopped()) {
+                    this.host.log('warn', 'pier.matters.member_anomaly_retry_failed', {
+                      coordinatorSessionId,
+                      code: retryError instanceof PierError ? retryError.code : 'retry_failed',
+                    });
+                  }
+                });
+              }
+            });
+          }
+        }
+      }
     }
   }
 }

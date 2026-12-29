@@ -225,6 +225,10 @@ export class RecursiveDelegationEngine {
     return this.memberAnomalyNotifier.hasPendingTimers();
   }
 
+  memberAnomalyDeferredCount() {
+    return this.memberAnomalyNotifier.deferredCount();
+  }
+
   async checkStallWatchdogNow() {
     await this.watchdog.checkDueNow();
   }
