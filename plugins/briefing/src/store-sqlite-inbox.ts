@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import {
   GLOBAL_COORDINATOR_ID,
+  matchesCoordinatorScope,
+  type BriefingCoordinatorScope,
   type BriefingQueueItemStatus,
   type BriefingTriageQueueEntry,
   type InboxFilterRule,
@@ -357,22 +359,93 @@ export class SqliteBriefingInboxRepo {
     ownerId: string,
     targetCoordinatorId: string,
     nowIso: string,
+    scope?: BriefingCoordinatorScope,
   ): number {
-    const res = this.db
-      .prepare(
-        `UPDATE briefing_triage_queue
-            SET coordinator_id = ?, updated_at = ?
-          WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued'`,
-      )
-      .run(targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID);
-    this.db
-      .prepare(
-        `UPDATE briefing_items
-            SET coordinator_id = ?, updated_at = ?
-          WHERE owner_id = ? AND coordinator_id = ? AND source = 'lead_inbox'`,
-      )
-      .run(targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID);
-    return Number(res.changes ?? 0);
+    if (!scope || scope.kind === 'all') {
+      const res = this.db
+        .prepare(
+          `UPDATE briefing_triage_queue
+              SET coordinator_id = ?, updated_at = ?
+            WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued'`,
+        )
+        .run(targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID);
+      this.db
+        .prepare(
+          `UPDATE briefing_items
+              SET coordinator_id = ?, updated_at = ?
+            WHERE owner_id = ? AND coordinator_id = ? AND source = 'lead_inbox'`,
+        )
+        .run(targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID);
+      return Number(res.changes ?? 0);
+    }
+
+    const unassignedItems = this.queryAll<{
+      id: string;
+      group_id: string | null;
+      metadata_json: string | null;
+    }>(
+      `SELECT id, group_id, metadata_json
+         FROM briefing_items
+        WHERE owner_id = ? AND coordinator_id = ? AND source = 'lead_inbox'`,
+      ownerId,
+      GLOBAL_COORDINATOR_ID,
+    );
+    const matchedItemIds: string[] = [];
+    for (const row of unassignedItems) {
+      let ancestorGroupIds: string[] | undefined;
+      if (row.metadata_json) {
+        try {
+          const parsed = JSON.parse(row.metadata_json) as { ancestorGroupIds?: unknown };
+          if (Array.isArray(parsed.ancestorGroupIds)) {
+            ancestorGroupIds = parsed.ancestorGroupIds.filter(
+              (v): v is string => typeof v === 'string',
+            );
+          }
+        } catch (err) {
+          void err;
+        }
+      }
+      if (
+        matchesCoordinatorScope(scope, {
+          ...(row.group_id ? { groupId: row.group_id } : {}),
+          ...(ancestorGroupIds?.length ? { ancestorGroupIds } : {}),
+        })
+      ) {
+        matchedItemIds.push(row.id);
+      }
+    }
+    if (matchedItemIds.length === 0) return 0;
+
+    let reboundQueue = 0;
+    const updateQueueStmt = this.db.prepare(
+      `UPDATE briefing_triage_queue
+          SET coordinator_id = ?, updated_at = ?
+        WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued' AND item_id = ?`,
+    );
+    const updateItemStmt = this.db.prepare(
+      `UPDATE briefing_items
+          SET coordinator_id = ?, updated_at = ?
+        WHERE owner_id = ? AND coordinator_id = ? AND id = ?`,
+    );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const itemId of matchedItemIds) {
+        const qr = updateQueueStmt.run(
+          targetCoordinatorId,
+          nowIso,
+          ownerId,
+          GLOBAL_COORDINATOR_ID,
+          itemId,
+        );
+        reboundQueue += Number(qr.changes ?? 0);
+        updateItemStmt.run(targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID, itemId);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return reboundQueue;
   }
 
   recoverStaleProcessingTriage(

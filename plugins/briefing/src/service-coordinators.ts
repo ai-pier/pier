@@ -130,7 +130,10 @@ export async function applyCoordinatorPatch(input: {
     ...base,
     ...(patch.name !== undefined && { name: patch.name.trim() || base.name }),
     ...(patch.enabled !== undefined && { enabled: patch.enabled }),
-    ...(patch.scope !== undefined && { scope: normalizeCoordinatorScope(patch.scope) }),
+    ...(patch.scope !== undefined && {
+      scope: normalizeCoordinatorScope(patch.scope),
+      scopeCorrupted: undefined,
+    }),
     ...(patch.coordinatorSessionId !== undefined && {
       coordinatorSessionId: patch.coordinatorSessionId?.trim() || undefined,
     }),
@@ -191,7 +194,9 @@ export async function createCoordinatorRecord(input: {
     });
   }
 
-  const rebound = await input.store.rebindUnassignedTriageQueue(input.ownerId, saved.id, nowIso);
+  const rebound = saved.scopeCorrupted
+    ? 0
+    : await input.store.rebindUnassignedTriageQueue(input.ownerId, saved.id, nowIso, saved.scope);
   if (rebound > 0 && saved.coordinatorSessionId) {
     await input.triageQueue.scheduleCoordinator(input.ownerId, saved.id);
   }
@@ -303,8 +308,10 @@ export async function createCoordinatorSessionForInstance(input: {
     coordinatorSessionId: sessionId,
     updatedAt: nowIso,
   });
-  await input.store.rebindUnassignedTriageQueue(input.ownerId, updated.id, nowIso);
-  await input.triageQueue.scheduleCoordinator(input.ownerId, updated.id);
+  if (!updated.scopeCorrupted) {
+    await input.store.rebindUnassignedTriageQueue(input.ownerId, updated.id, nowIso, updated.scope);
+    await input.triageQueue.scheduleCoordinator(input.ownerId, updated.id);
+  }
   await input.scheduler.rescheduleCoordinator(input.ownerId, updated.id);
   input.host.notifyWorkspaceChange();
   return {

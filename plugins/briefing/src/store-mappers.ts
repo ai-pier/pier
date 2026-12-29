@@ -1,6 +1,7 @@
+import { z } from 'zod';
 import {
   briefingLimits,
-  parseCoordinatorScopeJson,
+  parseCoordinatorScopeJsonStrict,
   priorityToBucket,
   type BriefingAuditRecord,
   type BriefingBucket,
@@ -21,7 +22,6 @@ import {
   type InboxFilterRule,
   type InboxRuleAction,
   type InboxRuleSourceMode,
-  type InboxSourceRole,
   inboxSourceRoles,
 } from './model.ts';
 import type {
@@ -52,12 +52,15 @@ export function rowToOwnerPrefs(row: BriefingOwnerPrefsRow): BriefingOwnerPrefs 
 }
 
 export function rowToCoordinator(row: BriefingCoordinatorRow): BriefingCoordinator {
+  const parsedScope = parseCoordinatorScopeJsonStrict(row.scope_json);
+  const scopeCorrupted = parsedScope.corrupted;
   return {
     id: row.id,
     ownerId: row.owner_id,
     name: row.name,
-    enabled: asBool(row.enabled),
-    scope: parseCoordinatorScopeJson(row.scope_json),
+    enabled: scopeCorrupted ? false : asBool(row.enabled),
+    scope: parsedScope.scope,
+    ...(scopeCorrupted ? { scopeCorrupted: true } : {}),
     ...(row.coordinator_session_id ? { coordinatorSessionId: row.coordinator_session_id } : {}),
     deterministicOnly: asBool(row.deterministic_only),
     defaultPrompt: row.default_prompt,
@@ -167,60 +170,76 @@ export function rowToItem(row: BriefingItemRow): BriefingItem {
   };
 }
 
-function readStringList(val: unknown): string[] | undefined {
-  if (!Array.isArray(val)) return undefined;
-  const out = val.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-  return out.length > 0 ? out : undefined;
+const nonEmptyStrArraySchema = z.array(z.string().trim().min(1)).optional();
+
+const storedInboxRuleConfigSchema = z.strictObject({
+  sourceRoles: z.array(z.enum(inboxSourceRoles)).optional(),
+  agents: nonEmptyStrArraySchema,
+  deviceIds: nonEmptyStrArraySchema,
+  cwdPrefixes: nonEmptyStrArraySchema,
+  includeSessionIds: nonEmptyStrArraySchema,
+  groupIds: nonEmptyStrArraySchema,
+  includeSubgroups: z.boolean().optional(),
+  excludeGroupIds: nonEmptyStrArraySchema,
+  excludeSessionIds: nonEmptyStrArraySchema,
+  extraSessionIds: nonEmptyStrArraySchema,
+  matchKeywords: nonEmptyStrArraySchema,
+  ignoreKeywords: nonEmptyStrArraySchema,
+  includeTurnFailed: z.boolean().optional(),
+  includeStandaloneWhenNoTopology: z.boolean().optional(),
+  targetSessionId: z.string().trim().min(1).optional(),
+});
+
+function nonEmptyList<T>(arr?: readonly T[]): T[] | undefined {
+  return arr && arr.length > 0 ? [...arr] : undefined;
+}
+
+function makeCorruptedRule(row: BriefingInboxRuleRow): InboxFilterRule {
+  return {
+    id: row.id,
+    ownerId: row.owner_id,
+    name: row.name,
+    enabled: false,
+    corrupted: true,
+    priority: Number(row.priority),
+    sourceMode: (row.source_mode || 'leads') as InboxRuleSourceMode,
+    action: (row.action || 'triage') as InboxRuleAction,
+    coordinatorId: row.coordinator_id || 'global',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 export function rowToInboxRule(row: BriefingInboxRuleRow): InboxFilterRule {
-  let cfg: Record<string, unknown> = {};
-  let corrupted = false;
-  if (row.config_json) {
+  if (typeof row.config_json === 'string' && row.config_json.trim() === '') {
+    return makeCorruptedRule(row);
+  }
+  let rawParsed: unknown = {};
+  if (typeof row.config_json === 'string') {
     try {
-      const parsed = JSON.parse(row.config_json) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        cfg = parsed as Record<string, unknown>;
-      } else {
-        corrupted = true;
-      }
-    } catch {
-      corrupted = true;
+      rawParsed = JSON.parse(row.config_json) as unknown;
+    } catch (err) {
+      void err;
+      return makeCorruptedRule(row);
     }
   }
-  if (corrupted) {
-    return {
-      id: row.id,
-      ownerId: row.owner_id,
-      name: row.name,
-      enabled: false,
-      corrupted: true,
-      priority: Number(row.priority),
-      sourceMode: (row.source_mode || 'leads') as InboxRuleSourceMode,
-      action: (row.action || 'triage') as InboxRuleAction,
-      coordinatorId: row.coordinator_id || 'global',
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
+  const validated = storedInboxRuleConfigSchema.safeParse(rawParsed);
+  if (!validated.success) {
+    return makeCorruptedRule(row);
   }
-  const rawRoles = readStringList(cfg.sourceRoles)?.filter((r): r is InboxSourceRole =>
-    (inboxSourceRoles as readonly string[]).includes(r),
-  );
-  const sourceRoles = rawRoles && rawRoles.length > 0 ? rawRoles : undefined;
-  const agents = readStringList(cfg.agents);
-  const deviceIds = readStringList(cfg.deviceIds);
-  const cwdPrefixes = readStringList(cfg.cwdPrefixes);
-  const includeSessionIds = readStringList(cfg.includeSessionIds);
-  const groupIds = readStringList(cfg.groupIds);
-  const excludeGroupIds = readStringList(cfg.excludeGroupIds);
-  const excludeSessionIds = readStringList(cfg.excludeSessionIds);
-  const extraSessionIds = readStringList(cfg.extraSessionIds);
-  const matchKeywords = readStringList(cfg.matchKeywords);
-  const ignoreKeywords = readStringList(cfg.ignoreKeywords);
-  const targetSessionId =
-    typeof cfg.targetSessionId === 'string' && cfg.targetSessionId.trim()
-      ? cfg.targetSessionId.trim()
-      : undefined;
+  const cfg = validated.data;
+  const sourceRoles = nonEmptyList(cfg.sourceRoles);
+  const agents = nonEmptyList(cfg.agents);
+  const deviceIds = nonEmptyList(cfg.deviceIds);
+  const cwdPrefixes = nonEmptyList(cfg.cwdPrefixes);
+  const includeSessionIds = nonEmptyList(cfg.includeSessionIds);
+  const groupIds = nonEmptyList(cfg.groupIds);
+  const excludeGroupIds = nonEmptyList(cfg.excludeGroupIds);
+  const excludeSessionIds = nonEmptyList(cfg.excludeSessionIds);
+  const extraSessionIds = nonEmptyList(cfg.extraSessionIds);
+  const matchKeywords = nonEmptyList(cfg.matchKeywords);
+  const ignoreKeywords = nonEmptyList(cfg.ignoreKeywords);
+  const targetSessionId = cfg.targetSessionId;
 
   return {
     id: row.id,
@@ -235,17 +254,14 @@ export function rowToInboxRule(row: BriefingInboxRuleRow): InboxFilterRule {
     ...(cwdPrefixes && { cwdPrefixes }),
     ...(includeSessionIds && { includeSessionIds }),
     ...(groupIds && { groupIds }),
-    includeSubgroups: typeof cfg.includeSubgroups === 'boolean' ? cfg.includeSubgroups : true,
+    includeSubgroups: cfg.includeSubgroups ?? true,
     ...(excludeGroupIds && { excludeGroupIds }),
     ...(excludeSessionIds && { excludeSessionIds }),
     ...(extraSessionIds && { extraSessionIds }),
     ...(matchKeywords && { matchKeywords }),
     ...(ignoreKeywords && { ignoreKeywords }),
-    includeTurnFailed: typeof cfg.includeTurnFailed === 'boolean' ? cfg.includeTurnFailed : true,
-    includeStandaloneWhenNoTopology:
-      typeof cfg.includeStandaloneWhenNoTopology === 'boolean'
-        ? cfg.includeStandaloneWhenNoTopology
-        : true,
+    includeTurnFailed: cfg.includeTurnFailed ?? true,
+    includeStandaloneWhenNoTopology: cfg.includeStandaloneWhenNoTopology ?? true,
     action: (row.action || 'triage') as InboxRuleAction,
     coordinatorId: row.coordinator_id || 'global',
     ...(targetSessionId && { targetSessionId }),

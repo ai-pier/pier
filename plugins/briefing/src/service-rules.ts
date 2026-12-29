@@ -77,7 +77,11 @@ export async function reconcileStaleTriageDispatch(
     entries: readonly { itemId: string }[];
   },
 ): Promise<StaleDispatchReconcileResult> {
-  const op = host.readOperation ? await host.readOperation(info.dispatchRequestId) : undefined;
+  // Fail-closed: if the host cannot read prior operation state, never blindly re-dispatch.
+  if (!host.readOperation) {
+    return 'reconciliation_unavailable';
+  }
+  const op = await host.readOperation(info.dispatchRequestId);
   if (!op || op.state === 'failed') return 'not_sent';
 
   let allResolvedOrTriaged = info.entries.length > 0;
@@ -423,11 +427,11 @@ export async function updateScopedCoordinator(
       updatedAt: nowIso,
     });
   }
-  if (!saved.enabled || saved.deterministicOnly) {
+  if (!saved.enabled || saved.scopeCorrupted || saved.deterministicOnly) {
     deps.scheduler.cancelDebounce(saved.id);
     deps.triageQueue.cancelCoordinator(ownerId, saved.id);
   } else if (saved.coordinatorSessionId) {
-    await deps.store.rebindUnassignedTriageQueue(ownerId, saved.id, nowIso);
+    await deps.store.rebindUnassignedTriageQueue(ownerId, saved.id, nowIso, saved.scope);
     await deps.triageQueue.scheduleCoordinator(ownerId, saved.id);
   }
   await deps.scheduler.rescheduleCoordinator(ownerId, saved.id);

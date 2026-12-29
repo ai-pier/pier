@@ -3,6 +3,7 @@ import type {
   BriefingBucket,
   BriefingBufferEntry,
   BriefingCoordinator,
+  BriefingCoordinatorScope,
   BriefingCounts,
   BriefingDigestState,
   BriefingItem,
@@ -258,6 +259,7 @@ export interface BriefingStoreLike {
     ownerId: string,
     targetCoordinatorId: string,
     nowIso: string,
+    scope?: BriefingCoordinatorScope,
   ): MaybePromise<number>;
   recoverStaleProcessingTriage(
     maxAttempts: number,

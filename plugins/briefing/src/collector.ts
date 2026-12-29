@@ -267,6 +267,7 @@ export class BriefingCollector {
     coordinatorId: string;
     coordinator?: BriefingCoordinator;
     missingExplicit?: boolean;
+    scopeCorrupted?: boolean;
     outOfScope?: boolean;
   }> {
     const scopeTarget = {
@@ -278,6 +279,9 @@ export class BriefingCollector {
       const explicit = await this.store.getCoordinator(ownerId, target);
       if (!explicit) {
         return { coordinatorId: target, missingExplicit: true };
+      }
+      if (explicit.scopeCorrupted) {
+        return { coordinatorId: explicit.id, coordinator: explicit, scopeCorrupted: true };
       }
       if (!matchesCoordinatorScope(explicit.scope, scopeTarget)) {
         return { coordinatorId: explicit.id, coordinator: explicit, outOfScope: true };
@@ -300,7 +304,9 @@ export class BriefingCollector {
       return { coordinatorId: GLOBAL_COORDINATOR_ID };
     }
 
-    const matched = ordered.find((c) => c.enabled && matchesCoordinatorScope(c.scope, scopeTarget));
+    const matched = ordered.find(
+      (c) => c.enabled && !c.scopeCorrupted && matchesCoordinatorScope(c.scope, scopeTarget),
+    );
     if (matched) {
       return { coordinatorId: matched.id, coordinator: matched };
     }
@@ -415,6 +421,10 @@ export class BriefingCollector {
         routeCoordinatorId = resolved.coordinatorId;
         shouldEnqueue = false;
         routeFailureError = `规则指向的目标总控（${resolved.coordinatorId}）不存在，已停止投递，请检查并更新规则配置。`;
+      } else if (resolved.scopeCorrupted) {
+        routeCoordinatorId = resolved.coordinatorId;
+        shouldEnqueue = false;
+        routeFailureError = `coordinator_scope_corrupted: 目标总控（${resolved.coordinatorId}）的作用域配置损坏，已 fail-closed 阻断自动派发。`;
       } else if (resolved.outOfScope) {
         // Enforce coordinator scope: never route out-of-scope sessions to a restricted coordinator.
         if (evaluation.coordinatorId && evaluation.coordinatorId !== DEFAULT_RULE_COORDINATOR_ID) {

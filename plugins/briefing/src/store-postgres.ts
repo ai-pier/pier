@@ -5,6 +5,7 @@ import type {
   BriefingAuditRecord,
   BriefingBufferEntry,
   BriefingCoordinator,
+  BriefingCoordinatorScope,
   BriefingCounts,
   BriefingDigestState,
   BriefingItem,
@@ -365,9 +366,10 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     ownerId: string,
     targetCoordinatorId: string,
     nowIso: string,
+    scope?: BriefingCoordinatorScope,
   ): Promise<number> {
     this.ensureOpen();
-    return this.inbox.rebindUnassignedTriageQueue(ownerId, targetCoordinatorId, nowIso);
+    return this.inbox.rebindUnassignedTriageQueue(ownerId, targetCoordinatorId, nowIso, scope);
   }
   recoverStaleProcessingTriage(
     maxAttempts: number,

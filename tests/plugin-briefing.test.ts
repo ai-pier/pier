@@ -23,10 +23,12 @@ import { PierService } from '../packages/core/src/service.ts';
 import {
   BriefingCollector,
   BriefingDigestRunner,
+  buildTriageBatchPrompt,
   createBriefingPlugin,
   createDefaultBriefingCoordinator,
   createDefaultInboxRule,
   evaluateInboxRules,
+  GLOBAL_COORDINATOR_ID,
   makeDirectTargetRouteId,
   parseTriageBatchPayload,
   PostgresBriefingStore,
@@ -36,6 +38,7 @@ import {
   type InboxFilterRule,
 } from '../plugins/briefing/src/index.ts';
 import { parseIntOpt } from '../plugins/briefing/src/cli.ts';
+import { reconcileStaleTriageDispatch } from '../plugins/briefing/src/service-rules.ts';
 
 function createPgliteDbContext(pglite: PGlite, schema = 'public'): PluginPostgresDatabaseContext {
   const executor: PluginSqlExecutor = {
@@ -1364,25 +1367,44 @@ test('P0-2, P0-3, P1-6, P1-7, P1-8, P1-9, P2-1 HTTP/MCP security, scope enforcem
     })
   ).json<{ item: BriefingItem }>().item.id;
 
-  // P0-2: Agent auto-reply & audit endpoints MUST return 403 when allowAutoReply=false (0 adapter send, 0 audit write)
+  // P0-2: Real MCP tool calls via /api/agent/tools/* with authentic x-pier-mcp-session-id header:
+  //       MUST return 403 when allowAutoReply=false (0 adapter send, 0 audit write)
   const agentReplyBlocked = await server.inject({
     method: 'POST',
-    url: `/api/plugins/briefing/items/${encodeURIComponent(item1Id)}/agent-reply`,
-    headers: { ...headers, 'x-pier-mcp-session': coord1SessId },
-    payload: { text: 'Unauthorized auto reply' },
+    url: '/api/agent/tools/briefing_dispatch_reply',
+    headers: { ...headers, 'x-pier-mcp-session-id': coord1SessId },
+    payload: { id: item1Id, text: 'Unauthorized auto reply' },
   });
   assert.equal(agentReplyBlocked.statusCode, 403);
   assert.equal(delivered.length, 0, 'Must NOT dispatch adapter send when allowAutoReply=false');
 
   const agentAuditBlocked = await server.inject({
     method: 'POST',
-    url: '/api/plugins/briefing/audits/agent',
-    headers: { ...headers, 'x-pier-mcp-session': coord1SessId },
+    url: '/api/agent/tools/briefing_audit_record',
+    headers: { ...headers, 'x-pier-mcp-session-id': coord1SessId },
     payload: { coordinatorId: coord1Id, action: 'auto_reply', summary: 'Sneaky audit' },
   });
   assert.equal(agentAuditBlocked.statusCode, 403);
 
-  // P0-2 positive + wrong-caller check: enabling allowAutoReply allows matching caller session, rejects mismatched caller
+  // P0-2 positive + negative caller comparison:
+  //   allowAutoReply=true rejects mismatched caller (coord2SessId -> 403) and allows matching caller (coord1SessId -> 200)
+  const itemAutoId = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        coordinatorId: coord1Id,
+        dedupeKey: 'inbox:lead-a:auto-ok',
+        sessionId: leadAId,
+        priority: 'urgent',
+        bucket: 'action_needed',
+        title: 'Auto reply test',
+        summary: 'Test authorized auto reply',
+      },
+    })
+  ).json<{ item: BriefingItem }>().item.id;
+
   await server.inject({
     method: 'PATCH',
     url: `/api/plugins/briefing/coordinators/${encodeURIComponent(coord1Id)}`,
@@ -1391,12 +1413,31 @@ test('P0-2, P0-3, P1-6, P1-7, P1-8, P1-9, P2-1 HTTP/MCP security, scope enforcem
   });
   const wrongCallerBlocked = await server.inject({
     method: 'POST',
-    url: `/api/plugins/briefing/items/${encodeURIComponent(item1Id)}/agent-reply`,
-    headers: { ...headers, 'x-pier-mcp-session': coord2SessId },
-    payload: { text: 'Wrong caller auto reply' },
+    url: '/api/agent/tools/briefing_dispatch_reply',
+    headers: { ...headers, 'x-pier-mcp-session-id': coord2SessId },
+    payload: { id: itemAutoId, text: 'Wrong caller auto reply' },
   });
   assert.equal(wrongCallerBlocked.statusCode, 403);
   assert.equal(delivered.length, 0);
+
+  const matchingCallerAllowed = await server.inject({
+    method: 'POST',
+    url: '/api/agent/tools/briefing_dispatch_reply',
+    headers: { ...headers, 'x-pier-mcp-session-id': coord1SessId },
+    payload: { id: itemAutoId, text: 'Authorized routine ack' },
+  });
+  assert.equal(matchingCallerAllowed.statusCode, 200);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0]!.text, 'Authorized routine ack');
+
+  const matchingAuditAllowed = await server.inject({
+    method: 'POST',
+    url: '/api/agent/tools/briefing_audit_record',
+    headers: { ...headers, 'x-pier-mcp-session-id': coord1SessId },
+    payload: { coordinatorId: coord1Id, action: 'auto_reply', summary: 'Authorized audit' },
+  });
+  assert.equal(matchingAuditAllowed.statusCode, 200);
+
   // Restore allowAutoReply=false before remaining assertions
   await server.inject({
     method: 'PATCH',
@@ -1549,7 +1590,7 @@ test('P0-2, P0-3, P1-6, P1-7, P1-8, P1-9, P2-1 HTTP/MCP security, scope enforcem
     1,
     'SQL GROUP BY count must preserve actionNeeded despite >200 done items',
   );
-  assert.equal(countsAfter205.done, 205);
+  assert.equal(countsAfter205.done, 206);
 
   const openActionItems = (
     await server.inject({
@@ -1905,5 +1946,416 @@ test('P0-3, P1-1, P1-2, P1-4, P1-5, P1-7, P2-3, P2-4 storage + collector + queue
     const countsAfterReconcile = await store.getTriageQueueCounts('admin', coord.id);
     assert.equal(countsAfterReconcile.failed, 4);
     assert.equal(countsAfterReconcile.processing, 0);
+  }
+});
+
+test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope narrowing block, corrupted scope_json & config_json fail-closed, missing readOperation no-resend, and zero auto_handled in prompt', async (t) => {
+  const nowIso = '2026-12-29T13:00:00.000Z';
+
+  // P2: allowAutoReply=false full prompt MUST have 0 occurrences of auto_handled (even if legacy defaultPrompt contained it)
+  const legacyPromptWithAuto = '旧模板：允许 auto_handled（已代办）并输出 autoHandled 字段。';
+  const promptDisabled = buildTriageBatchPrompt({
+    coordinator: {
+      id: 'c-prompt',
+      name: 'Strict Coord',
+      scope: { kind: 'all' },
+      defaultPrompt: legacyPromptWithAuto,
+      allowAutoReply: false,
+    },
+    batchId: 'b-prompt-1',
+    memories: [],
+    items: [
+      {
+        id: 'm1',
+        ownerId: 'admin',
+        dedupeKey: 'k1',
+        sessionId: 's1',
+        sessionTitle: 'Lead 1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Title',
+        summary: 'Summary',
+        rawText: 'Need decision',
+        triageStatus: 'queued',
+        suggestedOptions: [],
+        status: 'open',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    ],
+  });
+  assert.equal(
+    (promptDisabled.match(/auto_handled/g) ?? []).length,
+    0,
+    'Full rendered prompt must contain 0 occurrences of auto_handled when allowAutoReply=false',
+  );
+  const promptEnabled = buildTriageBatchPrompt({
+    coordinator: {
+      id: 'c-prompt',
+      name: 'Auto Coord',
+      scope: { kind: 'all' },
+      defaultPrompt: '',
+      allowAutoReply: true,
+    },
+    batchId: 'b-prompt-2',
+    memories: [],
+    items: [],
+  });
+  assert.match(promptEnabled, /auto_handled/);
+
+  // Dual-store (SQLite + PGlite) tests for P0-A, P0-B, P1-A, P1-B
+  const pglite = new PGlite();
+  t.after(() => pglite.close());
+  const pgSchema = 'briefing_r2_hardening';
+  const pgDb = createPgliteDbContext(pglite, pgSchema);
+  const pgStore = new PostgresBriefingStore(pgDb);
+  await pgStore.init();
+
+  const sqlDir = await mkdtemp(join(tmpdir(), 'pier-briefing-r2-hardening-'));
+  t.after(() => rm(sqlDir, { recursive: true, force: true }));
+  const sqlStore = new SqliteBriefingStore(sqlDir);
+  t.after(() => sqlStore.close());
+
+  for (const [label, store] of [
+    ['sqlite', sqlStore],
+    ['postgres', pgStore],
+  ] as const) {
+    // 1) P0-A Scenario 1: Group B & Group A enter unassigned queue BEFORE creating a Group A-only coordinator.
+    //    Scoped rebind must bind ONLY Group A and NEVER bind Group B to Group A coordinator!
+    const unassignedB = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: GLOBAL_COORDINATOR_ID,
+        dedupeKey: `rebind-b-${label}`,
+        sessionId: 'lead-b',
+        sessionTitle: 'Lead B',
+        groupId: 'grp-B',
+        groupTitle: 'Group B',
+        turnId: 'tb1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Group B Secret',
+        summary: 'Group B payload',
+        rawText: 'Confidential B',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: GLOBAL_COORDINATOR_ID,
+        sessionId: 'lead-b',
+        turnId: 'tb1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const unassignedA = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: GLOBAL_COORDINATOR_ID,
+        dedupeKey: `rebind-a-${label}`,
+        sessionId: 'lead-a',
+        sessionTitle: 'Lead A',
+        groupId: 'grp-A',
+        groupTitle: 'Group A',
+        turnId: 'ta1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Group A Task',
+        summary: 'Group A payload',
+        rawText: 'Normal A',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: GLOBAL_COORDINATOR_ID,
+        sessionId: 'lead-a',
+        turnId: 'ta1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    const coordA = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `coord-a-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'groups', groupIds: ['grp-A'], includeDescendants: true },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord-a',
+      debounceSeconds: 0,
+      maxBatchSize: 10,
+    });
+
+    const reboundCount = await store.rebindUnassignedTriageQueue(
+      'admin',
+      coordA.id,
+      nowIso,
+      coordA.scope,
+    );
+    assert.equal(
+      reboundCount,
+      1,
+      `[${label}] Only Group A queue item may be rebound to Group A coordinator`,
+    );
+    const itemBAfterRebind = (await store.getItem('admin', unassignedB.item.id))!;
+    const itemAAfterRebind = (await store.getItem('admin', unassignedA.item.id))!;
+    assert.equal(
+      itemBAfterRebind.coordinatorId ?? '',
+      GLOBAL_COORDINATOR_ID,
+      `[${label}] Group B item must NOT be rebound to Group A coordinator`,
+    );
+    assert.equal(itemAAfterRebind.coordinatorId, coordA.id);
+
+    // 2) P0-A Scenario 2: Coordinator starts with scope=all, receives Group A + Group B into its queue,
+    //    then narrows scope to Group A BEFORE dispatch. Pre-dispatch check MUST block Group B!
+    const coordNarrow = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `coord-narrow-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-narrow',
+      debounceSeconds: 0,
+      maxBatchSize: 10,
+    });
+    const narrowItemA = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coordNarrow.id,
+        dedupeKey: `narrow-a-${label}`,
+        sessionId: 'lead-a',
+        sessionTitle: 'Lead A',
+        groupId: 'grp-A',
+        turnId: 'tna',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Allowed A',
+        summary: 'Allowed A',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coordNarrow.id,
+        sessionId: 'lead-a',
+        turnId: 'tna',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const narrowItemB = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coordNarrow.id,
+        dedupeKey: `narrow-b-${label}`,
+        sessionId: 'lead-b',
+        sessionTitle: 'Lead B',
+        groupId: 'grp-B',
+        turnId: 'tnb',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Forbidden B',
+        summary: 'Forbidden B',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coordNarrow.id,
+        sessionId: 'lead-b',
+        turnId: 'tnb',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    // Narrow scope to Group A right before flushing
+    await store.saveCoordinator({
+      ...coordNarrow,
+      scope: { kind: 'groups', groupIds: ['grp-A'], includeDescendants: true },
+    });
+
+    const dispatchedIds: string[] = [];
+    const narrowRunner = new TriageQueueRunner(store, {
+      async executeBatch(ctx) {
+        dispatchedIds.push(...ctx.items.map((x) => x.id));
+        return { ok: true };
+      },
+    });
+    await narrowRunner.flushNow('admin', coordNarrow.id);
+    narrowRunner.stop();
+
+    assert.deepEqual(
+      dispatchedIds,
+      [narrowItemA.item.id],
+      `[${label}] Pre-dispatch scope enforcement must block Group B and dispatch only Group A`,
+    );
+    const blockedB = (await store.getItem('admin', narrowItemB.item.id))!;
+    assert.equal(blockedB.triageStatus, 'failed');
+    assert.equal(blockedB.triageError, 'coordinator_scope_mismatch');
+
+    // 3) P0-B + P1-B: Corrupted scope_json (invalid JSON / empty string / wrong types) &
+    //    corrupted rule config_json ("" / {"groupIds": 42}) MUST fail closed with 0 matches!
+    const badScopeId = `coord-bad-scope-${label}`;
+    await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({ id: badScopeId, ownerId: 'admin', nowIso }),
+      coordinatorSessionId: 'sess-bad-scope',
+    });
+    await store.saveInboxRule({
+      ...createDefaultInboxRule('admin', nowIso),
+      id: `rule-empty-cfg-${label}`,
+      priority: 1,
+      groupIds: ['grp-A'],
+    });
+    await store.saveInboxRule({
+      ...createDefaultInboxRule('admin', nowIso),
+      id: `rule-bad-type-${label}`,
+      priority: 2,
+      groupIds: ['grp-A'],
+    });
+
+    if (label === 'sqlite') {
+      const raw = new DatabaseSync(join(sqlDir, 'plugins', 'briefing', 'briefing.sqlite'));
+      raw.exec(`
+        UPDATE briefing_coordinators SET scope_json = '{corrupted-scope' WHERE id = '${badScopeId}';
+        UPDATE briefing_inbox_rules SET config_json = '' WHERE id = 'rule-empty-cfg-sqlite';
+        UPDATE briefing_inbox_rules SET config_json = '{"groupIds": 42}' WHERE id = 'rule-bad-type-sqlite';
+      `);
+      raw.close();
+    } else {
+      await pgDb.query(
+        `UPDATE "${pgSchema}"."pier_briefing_coordinators" SET scope_json = $1 WHERE id = $2`,
+        ['{corrupted-scope', badScopeId],
+      );
+      await pgDb.query(
+        `UPDATE "${pgSchema}"."pier_briefing_inbox_rules" SET config_json = $1 WHERE id = $2`,
+        ['', 'rule-empty-cfg-postgres'],
+      );
+      await pgDb.query(
+        `UPDATE "${pgSchema}"."pier_briefing_inbox_rules" SET config_json = $1 WHERE id = $2`,
+        ['{"groupIds": 42}', 'rule-bad-type-postgres'],
+      );
+    }
+
+    const loadedBadCoord = (await store.getCoordinator('admin', badScopeId))!;
+    assert.equal(
+      loadedBadCoord.scopeCorrupted,
+      true,
+      `[${label}] Corrupted scope_json must set scopeCorrupted=true`,
+    );
+    assert.equal(
+      loadedBadCoord.enabled,
+      false,
+      `[${label}] Corrupted scope_json must disable coordinator`,
+    );
+    assert.notEqual(
+      loadedBadCoord.scope.kind,
+      'all',
+      `[${label}] Corrupted scope_json must NOT widen to kind='all'`,
+    );
+
+    const loadedEmptyRule = (await store.getInboxRule('admin', `rule-empty-cfg-${label}`))!;
+    const loadedBadTypeRule = (await store.getInboxRule('admin', `rule-bad-type-${label}`))!;
+    assert.equal(
+      loadedEmptyRule.corrupted,
+      true,
+      `[${label}] Empty config_json "" must fail closed`,
+    );
+    assert.equal(loadedEmptyRule.enabled, false);
+    assert.equal(
+      loadedBadTypeRule.corrupted,
+      true,
+      `[${label}] Wrong-type {"groupIds": 42} must fail closed`,
+    );
+    assert.equal(loadedBadTypeRule.enabled, false);
+
+    // Neither corrupted rule may match Group B!
+    const evalCorrupt = evaluateInboxRules([loadedEmptyRule, loadedBadTypeRule], {
+      sessionId: 'lead-b',
+      sessionTitle: 'Lead B',
+      eventType: 'turn.completed',
+      text: 'Group B message',
+      topology: { groupId: 'grp-B', role: 'lead', isManagedChild: false },
+      hasTopologyProvider: true,
+    });
+    assert.equal(evalCorrupt.matched, false, `[${label}] Corrupted rules must produce 0 matches`);
+
+    // 4) P1-A: Missing host.readOperation during startup recovery MUST fail-closed with 0 auto-resends!
+    const coordNoReadOp = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `coord-noreadop-${label}`,
+        ownerId: 'admin',
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-noreadop',
+      debounceSeconds: 0,
+    });
+    const stuckItem = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coordNoReadOp.id,
+        dedupeKey: `stuck-noreadop-${label}`,
+        sessionId: 'lead-s',
+        sessionTitle: 'Lead S',
+        turnId: 'ts1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'In-flight before crash',
+        summary: 'In-flight',
+        triageStatus: 'triaging',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coordNoReadOp.id,
+        sessionId: 'lead-s',
+        turnId: 'ts1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    await store.claimTriageBatch(
+      'admin',
+      coordNoReadOp.id,
+      `batch-noreadop-${label}`,
+      `briefing-batch-noreadop-${label}`,
+      10,
+      nowIso,
+      { ignoreAvailableAt: true },
+    );
+
+    const hostWithoutReadOp = {} as Parameters<typeof reconcileStaleTriageDispatch>[0];
+    let resendCalls = 0;
+    const noReadOpRunner = new TriageQueueRunner(store, {
+      reconcileStaleDispatch: (info) =>
+        reconcileStaleTriageDispatch(hostWithoutReadOp, store, info),
+      async executeBatch() {
+        resendCalls += 1;
+        return { ok: true };
+      },
+    });
+    await noReadOpRunner.start();
+    await new Promise((r) => setTimeout(r, 40));
+    noReadOpRunner.stop();
+
+    assert.equal(
+      resendCalls,
+      0,
+      `[${label}] Missing host.readOperation must fail-closed with 0 duplicate resends`,
+    );
+    const stuckAfter = (await store.getItem('admin', stuckItem.item.id))!;
+    assert.equal(stuckAfter.triageStatus, 'failed');
+    assert.match(stuckAfter.triageError ?? '', /dispatch_reconciliation_unavailable/);
   }
 });

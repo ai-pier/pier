@@ -4,6 +4,7 @@ import {
   createDefaultBriefingCoordinator,
   createDefaultQueueSnapshot,
   GLOBAL_COORDINATOR_ID,
+  matchesCoordinatorScope,
   parseDirectTargetSessionId,
   type BriefingCoordinator,
   type BriefingItem,
@@ -33,7 +34,8 @@ export interface TriageBatchExecutionResult {
 export type StaleDispatchReconcileResult =
   | 'not_sent'
   | 'already_applied'
-  | 'already_sent_uncertain';
+  | 'already_sent_uncertain'
+  | 'reconciliation_unavailable';
 
 export interface TriageQueueRunnerCallbacks {
   executeBatch(ctx: TriageBatchExecutionContext): Promise<TriageBatchExecutionResult>;
@@ -154,9 +156,14 @@ export class TriageQueueRunner {
             entries.map((e) => e.id),
             nowIso,
           );
-        } else if (verdict === 'already_sent_uncertain') {
+        } else if (
+          verdict === 'already_sent_uncertain' ||
+          verdict === 'reconciliation_unavailable'
+        ) {
           const msg =
-            '重启前该批次已派发至目标会话，为防止重复发送已暂停自动重发，请核对目标会话或点击重试。';
+            verdict === 'reconciliation_unavailable'
+              ? 'dispatch_reconciliation_unavailable: 宿主缺少操作对账能力，重启恢复已暂停自动重发，请核对目标会话后手动重试。'
+              : '重启前该批次已派发至目标会话，为防止重复发送已暂停自动重发，请核对目标会话或点击重试。';
           await this.store.requeueOrFailTriageBatch(
             first.ownerId,
             first.coordinatorId,
@@ -244,7 +251,12 @@ export class TriageQueueRunner {
     const base = createDefaultQueueSnapshot(coordinator);
 
     let state: BriefingQueueSnapshot['state'] = 'idle';
-    if (!coordinator || !coordinator.coordinatorSessionId) {
+    let scopeError: string | undefined;
+    if (coordinator?.scopeCorrupted) {
+      state = 'error';
+      scopeError =
+        'coordinator_scope_corrupted: 总控作用域配置（scope_json）已损坏，已 fail-closed 阻断自动派发，请重新保存作用域。';
+    } else if (!coordinator || !coordinator.coordinatorSessionId) {
       state = 'unbound';
     } else if (this.inFlight.has(k) || counts.processing > 0) {
       state = 'triaging';
@@ -262,11 +274,13 @@ export class TriageQueueRunner {
       failedCount: counts.failed,
       ...(timer && { nextFlushAt: new Date(timer.fireAtMs).toISOString() }),
       ...(last?.batchId && { lastBatchId: last.batchId }),
-      ...(last?.lastError
-        ? { lastError: last.lastError }
-        : coordinator?.lastDigestError
-          ? { lastError: coordinator.lastDigestError }
-          : {}),
+      ...(scopeError
+        ? { lastError: scopeError }
+        : last?.lastError
+          ? { lastError: last.lastError }
+          : coordinator?.lastDigestError
+            ? { lastError: coordinator.lastDigestError }
+            : {}),
     };
   }
 
@@ -280,7 +294,13 @@ export class TriageQueueRunner {
 
     if (!coordinatorId) return;
     const coord = await this.resolveExecutionCoordinator(ownerId, coordinatorId);
-    if (!coord || !coord.enabled || coord.deterministicOnly || !coord.coordinatorSessionId) {
+    if (
+      !coord ||
+      coord.scopeCorrupted ||
+      !coord.enabled ||
+      coord.deterministicOnly ||
+      !coord.coordinatorSessionId
+    ) {
       this.cancelCoordinator(ownerId, coordinatorId);
       return;
     }
@@ -337,12 +357,21 @@ export class TriageQueueRunner {
     // Acquire single-flight lock synchronously BEFORE the first await to eliminate races.
     this.inFlight.add(k);
     try {
+      const isDirectRoute = Boolean(parseDirectTargetSessionId(coordinatorId));
       const coord = await this.resolveExecutionCoordinator(ownerId, coordinatorId);
-      if (!coord || !coord.enabled || coord.deterministicOnly || !coord.coordinatorSessionId) {
+      if (
+        !coord ||
+        coord.scopeCorrupted ||
+        !coord.enabled ||
+        coord.deterministicOnly ||
+        !coord.coordinatorSessionId
+      ) {
         return {
           claimed: 0,
           ok: false,
-          error: 'Target triage session is not configured or disabled.',
+          error: coord?.scopeCorrupted
+            ? 'coordinator_scope_corrupted: 总控作用域配置已损坏，已 fail-closed 阻断派发。'
+            : 'Target triage session is not configured or disabled.',
         };
       }
 
@@ -360,15 +389,60 @@ export class TriageQueueRunner {
       );
       if (claimed.length === 0) return { claimed: 0, ok: true };
 
+      // Pre-dispatch authoritative check: re-read latest persisted coordinator config so
+      // narrowing scope, corruption, or deletion after enqueue can NEVER leak out-of-scope items.
+      const freshCoord = isDirectRoute
+        ? coord
+        : await this.store.getCoordinator(ownerId, coordinatorId);
+      if (!freshCoord || freshCoord.scopeCorrupted) {
+        const blockReason = freshCoord?.scopeCorrupted
+          ? 'coordinator_scope_corrupted'
+          : 'coordinator_deleted';
+        await this.store.requeueOrFailTriageBatch(
+          ownerId,
+          coordinatorId,
+          claimed.map((e) => e.id),
+          blockReason,
+          0,
+          nowIso,
+          nowIso,
+        );
+        for (const entry of claimed) {
+          await this.store.updateItemTriage(ownerId, entry.itemId, {
+            triageStatus: 'failed',
+            triageError: blockReason,
+          });
+        }
+        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+        return { claimed: claimed.length, ok: false, error: blockReason };
+      }
+
       const activeEntries: BriefingTriageQueueEntry[] = [];
       const activeItems: BriefingItem[] = [];
       const skippedQueueIds: string[] = [];
+      const scopeMismatchQueueIds: string[] = [];
+      const scopeMismatchItemIds: string[] = [];
 
       for (const entry of claimed) {
         const item = await this.store.getItem(ownerId, entry.itemId);
         if (!item || item.status !== 'open') {
           skippedQueueIds.push(entry.id);
           continue;
+        }
+        if (!isDirectRoute) {
+          const rawAncestors = item.metadata?.ancestorGroupIds;
+          const ancestorGroupIds = Array.isArray(rawAncestors)
+            ? rawAncestors.filter((v): v is string => typeof v === 'string')
+            : undefined;
+          const allowed = matchesCoordinatorScope(freshCoord.scope, {
+            ...(item.groupId ? { groupId: item.groupId } : {}),
+            ...(ancestorGroupIds?.length ? { ancestorGroupIds } : {}),
+          });
+          if (!allowed) {
+            scopeMismatchQueueIds.push(entry.id);
+            scopeMismatchItemIds.push(item.id);
+            continue;
+          }
         }
         activeEntries.push(entry);
         activeItems.push(item);
@@ -377,10 +451,31 @@ export class TriageQueueRunner {
       if (skippedQueueIds.length > 0) {
         await this.store.completeTriageBatch(ownerId, coordinatorId, skippedQueueIds, nowIso);
       }
+      if (scopeMismatchQueueIds.length > 0) {
+        await this.store.requeueOrFailTriageBatch(
+          ownerId,
+          coordinatorId,
+          scopeMismatchQueueIds,
+          'coordinator_scope_mismatch',
+          0,
+          nowIso,
+          nowIso,
+        );
+        for (const itemId of scopeMismatchItemIds) {
+          await this.store.updateItemTriage(ownerId, itemId, {
+            triageStatus: 'failed',
+            triageError: 'coordinator_scope_mismatch',
+          });
+        }
+      }
 
       if (activeEntries.length === 0) {
         this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
-        return { claimed: claimed.length, ok: true };
+        return {
+          claimed: claimed.length,
+          ok: scopeMismatchQueueIds.length === 0,
+          ...(scopeMismatchQueueIds.length > 0 && { error: 'coordinator_scope_mismatch' }),
+        };
       }
 
       for (const item of activeItems) {
@@ -396,7 +491,7 @@ export class TriageQueueRunner {
       try {
         execResult = await this.callbacks.executeBatch({
           ownerId,
-          coordinator: coord,
+          coordinator: freshCoord,
           batchId,
           dispatchRequestId,
           queueEntries: activeEntries,

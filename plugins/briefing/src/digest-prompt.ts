@@ -1,4 +1,5 @@
 import {
+  buildDefaultBriefingPrompt,
   formatCoordinatorScopeLabel,
   triageBatchPayloadSchema,
   type BriefingCoordinator,
@@ -53,12 +54,22 @@ export function buildTriageBatchPrompt(input: {
   items: readonly BriefingItem[];
 }): string {
   const scopeLabel = formatCoordinatorScopeLabel(input.coordinator.scope, false);
-  const autoReplyNote = input.coordinator.allowAutoReply
+  const allowAutoReply = Boolean(input.coordinator.allowAutoReply);
+  const rawSystemPrompt = input.coordinator.defaultPrompt.trim();
+  const systemPrompt =
+    !allowAutoReply &&
+    (!rawSystemPrompt ||
+      rawSystemPrompt.includes('auto_handled') ||
+      rawSystemPrompt.includes('autoHandled'))
+      ? buildDefaultBriefingPrompt(false)
+      : rawSystemPrompt || buildDefaultBriefingPrompt(allowAutoReply);
+
+  const autoReplyNote = allowAutoReply
     ? 'allowAutoReply=true（仅当策略记忆明确授权某类低风险例行回复时，方可代回原主控并归入 auto_handled）'
-    : 'allowAutoReply=false（严格只分类，严禁自动代回原主控！所有消息只能分为 action_needed / review / filtered）';
+    : 'allowAutoReply=false（严格只分类，严禁自动代回原会话！所有消息只能分为 action_needed / review / filtered）';
 
   const sections: string[] = [
-    input.coordinator.defaultPrompt.trim(),
+    systemPrompt,
     '',
     `## 当前分拣目标：${input.coordinator.name}（id=${input.coordinator.id}，作用域=${scopeLabel}）`,
     `## 分拣批次：${input.batchId}（共 ${input.items.length} 条来源会话新回复）`,

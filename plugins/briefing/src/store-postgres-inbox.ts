@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import {
   GLOBAL_COORDINATOR_ID,
+  matchesCoordinatorScope,
   priorityToBucket,
+  type BriefingCoordinatorScope,
   type BriefingQueueItemStatus,
   type BriefingTriageQueueEntry,
   type InboxFilterRule,
@@ -343,20 +345,76 @@ export class PostgresBriefingInboxRepo {
     ownerId: string,
     targetCoordinatorId: string,
     nowIso: string,
+    scope?: BriefingCoordinatorScope,
   ): Promise<number> {
-    const res = await this.db.query(
-      `UPDATE ${this.t.triageQueue}
-          SET coordinator_id = $1, updated_at = $2
-        WHERE owner_id = $3 AND coordinator_id = $4 AND status = 'queued'`,
-      [targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID],
-    );
-    await this.db.query(
-      `UPDATE ${this.t.items}
-          SET coordinator_id = $1, updated_at = $2
-        WHERE owner_id = $3 AND coordinator_id = $4 AND source = 'lead_inbox'`,
-      [targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID],
-    );
-    return res.rowCount ?? 0;
+    if (!scope || scope.kind === 'all') {
+      const res = await this.db.query(
+        `UPDATE ${this.t.triageQueue}
+            SET coordinator_id = $1, updated_at = $2
+          WHERE owner_id = $3 AND coordinator_id = $4 AND status = 'queued'`,
+        [targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID],
+      );
+      await this.db.query(
+        `UPDATE ${this.t.items}
+            SET coordinator_id = $1, updated_at = $2
+          WHERE owner_id = $3 AND coordinator_id = $4 AND source = 'lead_inbox'`,
+        [targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID],
+      );
+      return res.rowCount ?? 0;
+    }
+
+    return this.db.transaction(async (tx) => {
+      const itemsRes = await tx.query<{
+        id: string;
+        group_id: string | null;
+        metadata_json: string | null;
+      }>(
+        `SELECT id, group_id, metadata_json
+           FROM ${this.t.items}
+          WHERE owner_id = $1 AND coordinator_id = $2 AND source = 'lead_inbox'`,
+        [ownerId, GLOBAL_COORDINATOR_ID],
+      );
+      const matchedItemIds: string[] = [];
+      for (const row of itemsRes.rows) {
+        let ancestorGroupIds: string[] | undefined;
+        if (row.metadata_json) {
+          try {
+            const parsed = JSON.parse(row.metadata_json) as { ancestorGroupIds?: unknown };
+            if (Array.isArray(parsed.ancestorGroupIds)) {
+              ancestorGroupIds = parsed.ancestorGroupIds.filter(
+                (v): v is string => typeof v === 'string',
+              );
+            }
+          } catch (err) {
+            void err;
+          }
+        }
+        if (
+          matchesCoordinatorScope(scope, {
+            ...(row.group_id ? { groupId: row.group_id } : {}),
+            ...(ancestorGroupIds?.length ? { ancestorGroupIds } : {}),
+          })
+        ) {
+          matchedItemIds.push(row.id);
+        }
+      }
+      if (matchedItemIds.length === 0) return 0;
+
+      const placeholders = matchedItemIds.map((_, idx) => `$${idx + 5}`).join(', ');
+      const qr = await tx.query(
+        `UPDATE ${this.t.triageQueue}
+            SET coordinator_id = $1, updated_at = $2
+          WHERE owner_id = $3 AND coordinator_id = $4 AND status = 'queued' AND item_id IN (${placeholders})`,
+        [targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID, ...matchedItemIds],
+      );
+      await tx.query(
+        `UPDATE ${this.t.items}
+            SET coordinator_id = $1, updated_at = $2
+          WHERE owner_id = $3 AND coordinator_id = $4 AND id IN (${placeholders})`,
+        [targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID, ...matchedItemIds],
+      );
+      return qr.rowCount ?? 0;
+    });
   }
 
   async recoverStaleProcessingTriage(
