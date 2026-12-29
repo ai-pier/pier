@@ -184,6 +184,15 @@ export const briefingMemoryUpsertSchema = z.strictObject({
   title: z.string().trim().min(1).max(briefingLimits.memoryTitleMaxChars),
   content: z.string().trim().min(1).max(briefingLimits.memoryContentMaxChars),
   updatedBy: z.string().trim().min(1).max(64).optional(),
+  createOnly: z.boolean().optional(),
+});
+export const briefingMemoryCreateSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(128).optional(),
+  key: z.string().trim().min(1).max(64).optional(),
+  title: z.string().trim().min(1).max(briefingLimits.memoryTitleMaxChars),
+  content: z.string().trim().min(1).max(briefingLimits.memoryContentMaxChars),
+  updatedBy: z.string().trim().min(1).max(64).optional(),
+  createOnly: z.boolean().optional(),
 });
 export const briefingUpsertItemSchema = z.strictObject({
   coordinatorId: z.string().trim().min(1).max(128).optional(),

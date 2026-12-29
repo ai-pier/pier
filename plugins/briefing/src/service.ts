@@ -543,7 +543,13 @@ export class BriefingService {
   upsertMemory(
     request: unknown,
     key: string,
-    input: { coordinatorId?: string; title: string; content: string; updatedBy?: string },
+    input: {
+      coordinatorId?: string;
+      title: string;
+      content: string;
+      updatedBy?: string;
+      createOnly?: boolean;
+    },
   ): Promise<M.BriefingMemoryEntry> {
     return this.withOwner(request, 'write', (ownerId) =>
       itemOps.upsertScopedMemory(this.itemDeps(), request, ownerId, key, input),

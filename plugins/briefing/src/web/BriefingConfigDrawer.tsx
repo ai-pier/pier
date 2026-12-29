@@ -42,7 +42,12 @@ export interface BriefingConfigDrawerProps {
   onCreateRule(input: InboxFilterRuleCreateInput): Promise<void>;
   onUpdateRule(id: string, patch: InboxFilterRulePatch): Promise<void>;
   onDeleteRule(id: string): Promise<void>;
-  onUpsertMemory(key: string, title: string, content: string): Promise<void>;
+  onUpsertMemory(
+    key: string,
+    title: string,
+    content: string,
+    options?: { createOnly?: boolean },
+  ): Promise<void>;
   onDeleteMemory(key: string): Promise<void>;
   onUpdateCoordinator?(id: string, patch: BriefingCoordinatorPatch): Promise<void>;
   onSelectSession(sessionId: string): void;

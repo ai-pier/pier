@@ -17,7 +17,12 @@ export interface ConfigPrefsSectionProps {
   stateSummary: string;
   onAssist?: PierWebPluginHost['configureWithCoordinator'];
   onAfterRouted(): void;
-  onUpsertMemory(key: string, title: string, content: string): Promise<void>;
+  onUpsertMemory(
+    key: string,
+    title: string,
+    content: string,
+    options?: { createOnly?: boolean },
+  ): Promise<void>;
   onDeleteMemory(key: string): Promise<void>;
   onSelectSession(sessionId: string): void;
 }
@@ -60,8 +65,9 @@ export function ConfigPrefsSection({
     setError(null);
     try {
       const existingKeys = new Set(memories.map((m) => m.key));
+      const isCreate = editingKey === null;
       const targetKey = editingKey ?? deriveMemoryKey(cleanTitle, existingKeys);
-      await onUpsertMemory(targetKey, cleanTitle, cleanContent);
+      await onUpsertMemory(targetKey, cleanTitle, cleanContent, { createOnly: isCreate });
       resetForm();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

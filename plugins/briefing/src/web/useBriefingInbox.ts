@@ -274,12 +274,28 @@ export function useBriefingInbox(input: {
       });
       await refresh();
     },
-    async upsertMemory(key: string, title: string, content: string) {
-      await jsonReq(`/api/plugins/briefing/memories/${encodeURIComponent(key)}`, 'PUT', {
-        ...(activeCoordinator && { coordinatorId: activeCoordinator.id }),
-        title,
-        content,
-      });
+    async upsertMemory(
+      key: string,
+      title: string,
+      content: string,
+      options?: { createOnly?: boolean },
+    ) {
+      if (options?.createOnly) {
+        await jsonReq('/api/plugins/briefing/memories', 'POST', {
+          ...(activeCoordinator && { coordinatorId: activeCoordinator.id }),
+          key,
+          title,
+          content,
+          createOnly: true,
+        });
+      } else {
+        await jsonReq(`/api/plugins/briefing/memories/${encodeURIComponent(key)}`, 'PUT', {
+          ...(activeCoordinator && { coordinatorId: activeCoordinator.id }),
+          title,
+          content,
+          createOnly: false,
+        });
+      }
       await refresh();
     },
     async deleteMemory(key: string) {

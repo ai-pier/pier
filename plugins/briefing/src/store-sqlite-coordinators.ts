@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { PierError } from '@ai-pier/core';
 import {
   createDefaultDigestState,
   type BriefingAuditRecord,
@@ -16,6 +17,7 @@ import {
 import { SQLITE_MIGRATE_V3_TO_V4_STATEMENTS } from './store-migrations-v4.ts';
 import { SQLITE_MIGRATE_V4_TO_V5_STATEMENTS } from './store-migrations-v5.ts';
 import {
+  memoryCreateCandidateKey,
   rowToAudit,
   rowToCoordinator,
   rowToDigestState,
@@ -390,6 +392,33 @@ export class SqliteBriefingCoordinatorRepo {
 
   upsertMemory(input: UpsertMemoryInput): BriefingMemoryEntry {
     const now = new Date().toISOString();
+    if (input.createOnly) {
+      const stmt = this.db.prepare(
+        `INSERT OR IGNORE INTO briefing_memories (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (let attempt = 0; attempt < 64; attempt += 1) {
+        const candidateKey = memoryCreateCandidateKey(input.key, attempt);
+        const id = randomUUID();
+        const res = stmt.run(
+          id,
+          input.ownerId,
+          input.coordinatorId,
+          candidateKey,
+          input.title,
+          input.content,
+          input.updatedBy,
+          now,
+          now,
+        );
+        if (Number(res.changes ?? 0) > 0) {
+          return rowToMemory(
+            this.queryOne<BriefingMemoryRow>('SELECT * FROM briefing_memories WHERE id = ?', id)!,
+          );
+        }
+      }
+      throw new PierError('conflict', 'Unable to allocate a unique memory key.', 409);
+    }
     const existing = this.queryOne<BriefingMemoryRow>(
       'SELECT * FROM briefing_memories WHERE owner_id = ? AND coordinator_id = ? AND key = ?',
       input.ownerId,

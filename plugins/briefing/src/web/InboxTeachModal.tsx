@@ -5,7 +5,12 @@ export interface InboxTeachModalProps {
   item: BriefingItem | null;
   isEn: boolean;
   onClose(): void;
-  onSaveMemory(key: string, title: string, content: string): Promise<void>;
+  onSaveMemory(
+    key: string,
+    title: string,
+    content: string,
+    options?: { createOnly?: boolean },
+  ): Promise<void>;
   onCreateRule(input: InboxFilterRuleCreateInput): Promise<void>;
 }
 
@@ -49,7 +54,7 @@ export function InboxTeachModal({
           (direction === 'filter'
             ? `类似来自「${item.sessionTitle}」的「${item.title}」这类消息请直接归入 filtered，无需打扰。`
             : `类似来自「${item.sessionTitle}」的「${item.title}」这类消息必须归入 action_needed 提醒我处理。`);
-        await onSaveMemory(key, title.slice(0, 120), content.slice(0, 4000));
+        await onSaveMemory(key, title.slice(0, 120), content.slice(0, 4000), { createOnly: true });
       } else {
         const kw = keyword.trim();
         if (!kw) {

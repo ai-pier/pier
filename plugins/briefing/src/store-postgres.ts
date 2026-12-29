@@ -26,6 +26,7 @@ import {
 import { PostgresBriefingInboxRepo } from './store-postgres-inbox.ts';
 import { PostgresBriefingItemsRepo } from './store-postgres-items.ts';
 import {
+  memoryCreateCandidateKey,
   rowToAudit,
   rowToBuffer,
   rowToMemory,
@@ -501,6 +502,28 @@ export class PostgresBriefingStore implements BriefingStoreLike {
   async upsertMemory(input: UpsertMemoryInput): Promise<BriefingMemoryEntry> {
     this.ensureOpen();
     const now = new Date().toISOString();
+    if (input.createOnly) {
+      for (let attempt = 0; attempt < 64; attempt += 1) {
+        const candidateKey = memoryCreateCandidateKey(input.key, attempt);
+        const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
+          `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+           ON CONFLICT (owner_id, coordinator_id, key) DO NOTHING RETURNING *`,
+          [
+            randomUUID(),
+            input.ownerId,
+            input.coordinatorId,
+            candidateKey,
+            input.title,
+            input.content,
+            input.updatedBy,
+            now,
+          ],
+        );
+        if (res.rows[0]) return rowToMemory(res.rows[0]);
+      }
+      throw new PierError('conflict', 'Unable to allocate a unique memory key.', 409);
+    }
     const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
       `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)

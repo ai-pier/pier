@@ -3709,5 +3709,148 @@ test('Track 95C R1 P1-1 & P1-2: unique preference keys & SQLite/PGlite SQL activ
       new Set(activeCombined.map((i) => i.id)),
       new Set([activeA.id, activeB.id, autoHandled.id]),
     );
+
+    // P1-1 R2: Atomic createOnly on SQLite & Postgres prevents stale-client silent overwrite
+    const seededApi4 = await store.upsertMemory({
+      ownerId: 'admin',
+      coordinatorId: GLOBAL_COORDINATOR_ID,
+      key: 'api-4',
+      title: 'Original API-4',
+      content: 'Must never be overwritten by concurrent createOnly',
+      updatedBy: 'user',
+      createOnly: true,
+    });
+    assert.equal(seededApi4.key, 'api-4');
+
+    const concurrentCreate = await store.upsertMemory({
+      ownerId: 'admin',
+      coordinatorId: GLOBAL_COORDINATOR_ID,
+      key: 'api-4',
+      title: 'Concurrent API Create',
+      content: 'Stale client submitted colliding key api-4',
+      updatedBy: 'user',
+      createOnly: true,
+    });
+    assert.equal(
+      concurrentCreate.key,
+      'api-5',
+      `[${label}] createOnly collision on api-4 must atomically allocate api-5`,
+    );
+
+    const allMems = await store.listMemories('admin', GLOBAL_COORDINATOR_ID);
+    const origCheck = allMems.find((m) => m.key === 'api-4');
+    const newCheck = allMems.find((m) => m.key === 'api-5');
+    assert.equal(origCheck?.title, 'Original API-4', `[${label}] Original api-4 must stay intact`);
+    assert.equal(newCheck?.title, 'Concurrent API Create', `[${label}] New api-5 must be saved`);
+
+    // Explicit edit (createOnly: false) still updates api-4 in place
+    const edited = await store.upsertMemory({
+      ownerId: 'admin',
+      coordinatorId: GLOBAL_COORDINATOR_ID,
+      key: 'api-4',
+      title: 'Edited API-4',
+      content: 'Intentional edit',
+      updatedBy: 'user',
+      createOnly: false,
+    });
+    assert.equal(edited.key, 'api-4');
+    assert.equal(edited.title, 'Edited API-4');
+  }
+
+  // P1-1 + P1-2 R2 HTTP contract across both SQLite & Postgres servers
+  for (const driver of ['sqlite', 'postgres'] as const) {
+    const httpDir = await mkdtemp(join(tmpdir(), `pier-briefing-r2-http-${driver}-`));
+    t.after(() => rm(httpDir, { recursive: true, force: true }));
+    const journal = new SendJournal(httpDir);
+    let pgCtx: PluginPostgresDatabaseContext | undefined;
+    if (driver === 'postgres') {
+      const pgl = new PGlite();
+      t.after(() => pgl.close());
+      pgCtx = createPgliteDbContext(pgl, 'briefing_r2_http');
+    }
+    const stubAdapter: Adapter = {
+      agent: 'codex',
+      supportsPierMcp: true,
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new PierError('not_found', 'Not found', 404);
+      },
+      async read() {
+        throw new PierError('not_found', 'Not found', 404);
+      },
+      async send() {
+        throw new PierError('not_found', 'Not found', 404);
+      },
+    };
+    const srv = buildServer({
+      journal,
+      service: new PierService(
+        [{ adapter: stubAdapter, source: 'codex.cccccccccccccccccccccccc' }],
+        () => true,
+      ),
+      plugins: [createBriefingPlugin({ digestTimeoutMs: 500 })],
+      ...(pgCtx && { pluginPostgres: pgCtx }),
+    });
+    t.after(() => srv.close());
+    const authHeaders = { authorization: `Bearer ${journal.token}` };
+
+    // P1-1 HTTP: POST /memories with colliding key allocates unique suffix and keeps original intact
+    const firstPost = await srv.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/memories',
+      headers: authHeaders,
+      payload: { key: 'api-4', title: 'HTTP Original', content: 'Keep me' },
+    });
+    assert.equal(firstPost.statusCode, 200);
+    assert.equal(firstPost.json<{ memory: { key: string } }>().memory.key, 'api-4');
+
+    const secondPost = await srv.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/memories',
+      headers: authHeaders,
+      payload: { key: 'api-4', title: 'HTTP Concurrent', content: 'Allocate new key' },
+    });
+    assert.equal(secondPost.statusCode, 200);
+    assert.equal(secondPost.json<{ memory: { key: string } }>().memory.key, 'api-5');
+
+    const listMemsRes = await srv.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/memories',
+      headers: authHeaders,
+    });
+    const mems = listMemsRes.json<{ memories: Array<{ key: string; title: string }> }>().memories;
+    assert.equal(mems.find((m) => m.key === 'api-4')?.title, 'HTTP Original');
+    assert.equal(mems.find((m) => m.key === 'api-5')?.title, 'HTTP Concurrent');
+
+    // P1-2 HTTP: Invalid or empty-CSV status / bucket filters strictly return HTTP 400
+    for (const badUrl of [
+      '/api/plugins/briefing/items?status=,,',
+      '/api/plugins/briefing/items?status=%20,%20',
+      '/api/plugins/briefing/items?status=',
+      '/api/plugins/briefing/items?status=open,,',
+      '/api/plugins/briefing/items?status=bogus',
+      '/api/plugins/briefing/items?bucket=,,',
+    ]) {
+      const badRes = await srv.inject({ method: 'GET', url: badUrl, headers: authHeaders });
+      assert.equal(
+        badRes.statusCode,
+        400,
+        `[${driver}] Expected HTTP 400 for malformed query ${badUrl}, got ${badRes.statusCode}`,
+      );
+    }
+
+    for (const goodUrl of [
+      '/api/plugins/briefing/items?status=active',
+      '/api/plugins/briefing/items?status=open,snoozed',
+    ]) {
+      const goodRes = await srv.inject({ method: 'GET', url: goodUrl, headers: authHeaders });
+      assert.equal(
+        goodRes.statusCode,
+        200,
+        `[${driver}] Expected HTTP 200 for valid query ${goodUrl}, got ${goodRes.statusCode}`,
+      );
+    }
   }
 });

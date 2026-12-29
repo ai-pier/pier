@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type {
   BriefingAuditRecord,
   BriefingBucket,
@@ -126,6 +127,22 @@ export interface UpsertMemoryInput {
   title: string;
   content: string;
   updatedBy: string;
+  /** When true, inserts atomically and auto-allocates a unique suffix on collision instead of overwriting. */
+  createOnly?: boolean;
+}
+
+export function memoryCreateCandidateKey(requestedKey: string, attempt: number): string {
+  if (attempt === 0) return requestedKey;
+  if (attempt <= 50) {
+    const match = requestedKey.match(/^(.*?)-(\d+)$/);
+    const stem = (match && match[1] ? match[1] : requestedKey) || 'pref';
+    const startNum = match ? Number.parseInt(match[2]!, 10) : 1;
+    const tag = `-${startNum + attempt}`;
+    return `${stem.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
+  }
+  const stem = requestedKey.replace(/-\d+$/, '') || requestedKey || 'pref';
+  const tag = `-${randomBytes(3).toString('hex')}`;
+  return `${stem.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
 }
 
 export interface RecordAuditInput {

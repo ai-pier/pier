@@ -344,7 +344,13 @@ export async function upsertScopedMemory(
   request: unknown,
   ownerId: string,
   key: string,
-  input: { coordinatorId?: string; title: string; content: string; updatedBy?: string },
+  input: {
+    coordinatorId?: string;
+    title: string;
+    content: string;
+    updatedBy?: string;
+    createOnly?: boolean;
+  },
 ): Promise<BriefingMemoryEntry> {
   if (!briefingMemoryKeyPattern.test(key)) {
     throw new PierError(
@@ -367,6 +373,7 @@ export async function upsertScopedMemory(
     title: input.title,
     content: input.content,
     updatedBy: input.updatedBy || ownerId,
+    ...(input.createOnly && { createOnly: true }),
   });
 }
 

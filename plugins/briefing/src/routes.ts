@@ -11,6 +11,7 @@ import {
   briefingCoordinatorInstancePatchSchema,
   briefingDigestTriggerSchema,
   briefingItemStatuses,
+  briefingMemoryCreateSchema,
   briefingMemoryUpsertSchema,
   briefingPriorities,
   briefingReplySchema,
@@ -44,6 +45,72 @@ function singleQueryString(raw: unknown, field: string): string | undefined {
   }
   const trimmed = raw.trim();
   return trimmed || undefined;
+}
+
+function parseStatusQuery(raw: unknown): {
+  statuses?: BriefingItemStatus[];
+  activeOnly: boolean;
+} {
+  if (raw === undefined || raw === null) {
+    return { statuses: ['open', 'snoozed'], activeOnly: false };
+  }
+  if (Array.isArray(raw)) {
+    throw new PierError('invalid_request', 'Duplicate query parameter: status', 400);
+  }
+  if (typeof raw !== 'string') {
+    throw new PierError('invalid_request', 'Invalid query parameter: status', 400);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new PierError('invalid_request', 'Invalid status filter: cannot be empty', 400);
+  }
+  if (trimmed === 'active') return { activeOnly: true };
+  if (trimmed === 'all') return { statuses: [...briefingItemStatuses], activeOnly: false };
+  const parts = raw.split(',').map((s) => s.trim());
+  if (parts.length === 0 || parts.some((s) => !s)) {
+    throw new PierError('invalid_request', `Invalid status filter: ${raw}`, 400);
+  }
+  for (const s of parts) {
+    if (!briefingItemStatuses.includes(s as BriefingItemStatus)) {
+      throw new PierError('invalid_request', `Invalid status filter: ${s}`, 400);
+    }
+  }
+  return { statuses: [...new Set(parts)] as BriefingItemStatus[], activeOnly: false };
+}
+
+function parseBucketQuery(raw: unknown): BriefingBucket[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (Array.isArray(raw)) {
+    throw new PierError('invalid_request', 'Duplicate query parameter: bucket', 400);
+  }
+  if (typeof raw !== 'string') {
+    throw new PierError('invalid_request', 'Invalid query parameter: bucket', 400);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new PierError('invalid_request', 'Invalid bucket filter: cannot be empty', 400);
+  }
+  if (trimmed === 'all') return undefined;
+  const parts = raw.split(',').map((s) => s.trim());
+  if (parts.length === 0 || parts.some((s) => !s)) {
+    throw new PierError('invalid_request', `Invalid bucket filter: ${raw}`, 400);
+  }
+  for (const b of parts) {
+    if (!briefingBuckets.includes(b as BriefingBucket)) {
+      throw new PierError('invalid_request', `Invalid bucket filter: ${b}`, 400);
+    }
+  }
+  return [...new Set(parts)] as BriefingBucket[];
+}
+
+function deriveInitialMemoryKey(title: string): string {
+  const slug = title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return slug.length >= 2 ? slug : `pref-${Date.now().toString(36).slice(-6)}`;
 }
 
 function parseStrictQueryInt(
@@ -162,42 +229,8 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
   );
 
   api.get<{ Querystring: Record<string, unknown> }>('/plugins/briefing/items', async (req) => {
-    const rawStatus = singleQueryString(req.query.status, 'status');
-    let statuses: BriefingItemStatus[] | undefined = ['open', 'snoozed'];
-    let activeOnly = false;
-    if (rawStatus) {
-      if (rawStatus === 'active') {
-        statuses = undefined;
-        activeOnly = true;
-      } else if (rawStatus === 'all') {
-        statuses = [...briefingItemStatuses];
-      } else {
-        const parsed = rawStatus
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        for (const s of parsed) {
-          if (!briefingItemStatuses.includes(s as BriefingItemStatus)) {
-            throw new PierError('invalid_request', `Invalid status filter: ${s}`, 400);
-          }
-        }
-        statuses = parsed as BriefingItemStatus[];
-      }
-    }
-    const rawBucket = singleQueryString(req.query.bucket, 'bucket');
-    let buckets: BriefingBucket[] | undefined;
-    if (rawBucket && rawBucket !== 'all') {
-      const parsed = rawBucket
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      for (const b of parsed) {
-        if (!briefingBuckets.includes(b as BriefingBucket)) {
-          throw new PierError('invalid_request', `Invalid bucket filter: ${b}`, 400);
-        }
-      }
-      buckets = parsed as BriefingBucket[];
-    }
+    const { statuses, activeOnly } = parseStatusQuery(req.query.status);
+    const buckets = parseBucketQuery(req.query.bucket);
     const priority = singleQueryString(req.query.priority, 'priority');
     if (priority && !briefingPriorities.includes(priority as BriefingPriority)) {
       throw new PierError('invalid_request', `Invalid priority filter: ${priority}`, 400);
@@ -309,6 +342,21 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
     const memories = await service.listMemories(req, coordinatorId);
     return { memories };
+  });
+
+  api.post<{ Querystring: Record<string, unknown> }>('/plugins/briefing/memories', async (req) => {
+    const data = parseBody(briefingMemoryCreateSchema, req.body);
+    const coordinatorId =
+      data.coordinatorId ?? singleQueryString(req.query.coordinatorId, 'coordinatorId');
+    const key = data.key ? data.key.toLowerCase() : deriveInitialMemoryKey(data.title);
+    const memory = await service.upsertMemory(req, key, {
+      title: data.title,
+      content: data.content,
+      ...(data.updatedBy && { updatedBy: data.updatedBy }),
+      ...(coordinatorId && { coordinatorId }),
+      createOnly: data.createOnly ?? true,
+    });
+    return { memory };
   });
 
   api.put<{ Params: { key: string }; Querystring: Record<string, unknown> }>(

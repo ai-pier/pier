@@ -336,8 +336,15 @@
   background: color-mix(in srgb, var(--bg-hover, #eceef1) 48%, transparent);
 }
 
-.pier-inbox-row.is-done {
-  opacity: 0.68;
+.pier-inbox-row.is-done .pier-inbox-row-title {
+  color: var(--ink-secondary, #4b5563);
+  font-weight: 500;
+  text-decoration: line-through;
+  text-decoration-color: var(--border-strong, rgba(17, 24, 39, 0.24));
+}
+
+.pier-inbox-row.is-done .pier-inbox-row-summary {
+  color: var(--briefing-ink-muted, #596170);
 }
 
 .pier-inbox-row-meta {

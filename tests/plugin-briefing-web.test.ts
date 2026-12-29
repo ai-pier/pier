@@ -93,11 +93,23 @@ async function assertReadableContrast(page: Page, label: string): Promise<void> 
       const [hi, lo] = l1 > l2 ? [l1, l2] : [l2, l1];
       return (hi + 0.05) / (lo + 0.05);
     };
+    const effectiveOpacityOf = (el: Element | null): number => {
+      let op = 1;
+      let cur: Element | null = el;
+      while (cur) {
+        const val = Number.parseFloat(getComputedStyle(cur).opacity);
+        if (Number.isFinite(val)) op *= val;
+        cur = cur.parentElement;
+      }
+      return op;
+    };
     const measureEl = (el: Element | null, pseudo?: string) => {
       if (!el) return null;
       const bg = resolveBg(el);
       const style = pseudo ? getComputedStyle(el, pseudo) : getComputedStyle(el);
-      const fg = compositeOver(parseColor(style.color), bg);
+      const rawFg = parseColor(style.color);
+      const op = effectiveOpacityOf(el);
+      const fg = compositeOver([rawFg[0], rawFg[1], rawFg[2], rawFg[3] * op], bg);
       return Number(ratio(fg, bg).toFixed(2));
     };
 
@@ -109,6 +121,11 @@ async function assertReadableContrast(page: Page, label: string): Promise<void> 
     const cmdInput = document.querySelector('.pier-cmdbar-input');
     const cmdHelper = document.querySelector('.pier-cmdbar-helper');
     const cmdLink = document.querySelector('.pier-cmdbar-link');
+    const doneRow = document.querySelector('.pier-inbox-row.is-done');
+    const doneRowTitle = doneRow?.querySelector('.pier-inbox-row-title') ?? null;
+    const doneRowSummary = doneRow?.querySelector('.pier-inbox-row-summary') ?? null;
+    const doneRowTime = doneRow?.querySelector('.pier-inbox-row-time') ?? null;
+    const doneRowLabel = doneRow?.querySelector('.pier-inbox-done-label') ?? null;
 
     return {
       primary: measureEl(title),
@@ -117,6 +134,11 @@ async function assertReadableContrast(page: Page, label: string): Promise<void> 
       cmdPlaceholder: measureEl(cmdInput, '::placeholder'),
       cmdHelper: measureEl(cmdHelper),
       cmdLink: measureEl(cmdLink),
+      doneRowOpacity: doneRow ? effectiveOpacityOf(doneRow) : null,
+      doneRowTitle: measureEl(doneRowTitle),
+      doneRowSummary: measureEl(doneRowSummary),
+      doneRowTime: measureEl(doneRowTime),
+      doneRowLabel: measureEl(doneRowLabel),
     };
   });
 
@@ -153,6 +175,26 @@ async function assertReadableContrast(page: Page, label: string): Promise<void> 
       results.cmdLink >= 4.5,
       `[${label}] Expected command bar link contrast >= 4.5 (WCAG AA), got ${results.cmdLink}`,
     );
+  }
+  if (results.doneRowOpacity !== null) {
+    assert.equal(
+      results.doneRowOpacity,
+      1,
+      `[${label}] Done row must not dim text via ancestor opacity (got ${results.doneRowOpacity})`,
+    );
+  }
+  for (const [field, val] of [
+    ['doneRowTitle', results.doneRowTitle],
+    ['doneRowSummary', results.doneRowSummary],
+    ['doneRowTime', results.doneRowTime],
+    ['doneRowLabel', results.doneRowLabel],
+  ] as const) {
+    if (val !== null) {
+      assert.ok(
+        val >= 4.5,
+        `[${label}] Expected ${field} composited contrast >= 4.5 (WCAG AA), got ${val}`,
+      );
+    }
   }
 }
 
@@ -641,10 +683,14 @@ test(
     await desktop.getByTestId('briefing-teach-save-btn').click();
     await desktop.getByTestId('briefing-teach-modal').waitFor({ state: 'hidden' });
 
-    // Done tab shows completed action item
+    // Done tab shows completed action item — assert WCAG AA composited contrast in both light & dark
     await desktop.getByTestId('briefing-tab-done').click();
     await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor();
     await desktop.getByTestId(`briefing-done-label-${actionItemId}`).waitFor();
+    await assertReadableContrast(desktop, 'desktop 1440 light done tab');
+    await desktop.getByRole('button', { name: /深色模式/ }).click();
+    await assertReadableContrast(desktop, 'desktop 1440 dark done tab');
+    await desktop.getByRole('button', { name: /浅色模式/ }).click();
     await desktop.close();
 
     // --- 2. Mobile 390px Light & Dark ---
@@ -717,12 +763,19 @@ test(
     }
     await mobile.getByTestId('briefing-config-drawer-close').click();
 
-    // Mobile Bottom Sheet reply -> clears urgent item cleanly
+    // Mobile Bottom Sheet reply -> clears urgent item cleanly -> verify mobile Done tab contrast (light & dark)
     await mobile.getByTestId(`briefing-reply-toggle-${mobileUrgentId}`).click();
     await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor();
     await mobile.getByTestId('briefing-mobile-reply-input').fill('收到，同意合入');
     await mobile.getByTestId('briefing-mobile-reply-send').click();
     await mobile.getByTestId(`briefing-card-${mobileUrgentId}`).waitFor({ state: 'hidden' });
+    await mobile.getByTestId('briefing-tab-done').click();
+    await mobile.getByTestId(`briefing-card-${mobileUrgentId}`).waitFor();
+    await assertReadableContrast(mobile, 'mobile 390 dark done tab');
+    await mobile.evaluate(() => {
+      document.documentElement.dataset.theme = 'light';
+    });
+    await assertReadableContrast(mobile, 'mobile 390 light done tab');
     await mobile.close();
 
     assert.deepEqual(errors, [], `Unexpected browser errors:\n${errors.join('\n')}`);
