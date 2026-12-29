@@ -43,7 +43,7 @@ export function HistorySection({
             ? 'psuc-badge-success'
             : 'psuc-neutral';
         const at = item.completedAt ?? item.updatedAt;
-        const target = item.toSessionId;
+        const target = item.status === 'completed' ? item.toSessionId : undefined;
         return (
           <div key={item.id} className="psuc-box psuc-record" data-testid="succession-history-item">
             <div className="psuc-head">

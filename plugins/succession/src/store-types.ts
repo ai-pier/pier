@@ -54,14 +54,30 @@ export interface UpdateProposalPatch {
   verificationReceipt?: SuccessionProposal['verificationReceipt'];
   errorCode?: string | null;
   errorMessage?: string | null;
+  failureCount?: number;
   updatedAt?: string;
   completedAt?: string | null;
 }
 
 export interface ClaimProposalOptions {
   nowIso?: string;
+  /** CAS guard: only claim if the DB row's current execution_request_id matches. */
+  expectedExecutionRequestId?: string;
+  /** Rotates execution_request_id atomically ONLY when DB row is `failed` with `to_session_id IS NULL`. */
   resetExecutionRequestId?: string;
 }
+
+export interface CreateAutoProposalOptions {
+  nowMs: number;
+  lookbackLimit?: number;
+  isBackoffActive: (recentProposals: readonly SuccessionProposal[], nowMs: number) => boolean;
+}
+
+export type CreateAutoProposalResult =
+  | { status: 'created'; proposal: SuccessionProposal }
+  | { status: 'active_exists'; proposal: SuccessionProposal }
+  | { status: 'skipped_recently' }
+  | { status: 'backoff_active' };
 
 export interface SuccessionStoreLike {
   init?(): MaybePromise<void>;
@@ -72,11 +88,19 @@ export interface SuccessionStoreLike {
   getActiveProposalForSession(sessionId: string): MaybePromise<SuccessionProposal | undefined>;
   listProposals(filter?: ListProposalsFilter): MaybePromise<SuccessionProposal[]>;
   createProposal(input: CreateProposalInput): MaybePromise<SuccessionProposal>;
+  /**
+   * Atomically enforce single active proposal per session, skip guard, and failure backoff
+   * before inserting a new auto-retirement proposal.
+   */
+  createAutoProposalIfEligible(
+    input: CreateProposalInput,
+    options: CreateAutoProposalOptions,
+  ): MaybePromise<CreateAutoProposalResult>;
   updateProposal(
     id: string,
     patch: UpdateProposalPatch,
   ): MaybePromise<SuccessionProposal | undefined>;
-  /** Atomically transition a proposal from expected statuses into 'executing' for single-flight safety. */
+  /** Atomically transition a proposal from expected statuses into 'executing' with CAS safety. */
   claimProposalForExecution(
     id: string,
     expectedStatuses: readonly SuccessionProposalStatus[],

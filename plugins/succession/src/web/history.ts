@@ -205,6 +205,14 @@ const failureReasons = new Map<string, [string, string]>([
   ],
 ]);
 
+export function extractErrorCode(err: unknown): string | undefined {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const raw = (err as { code?: unknown }).code;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim().toLowerCase();
+  }
+  return undefined;
+}
+
 export function failureNote(
   item: Pick<SuccessionProposal, 'errorCode' | 'errorMessage'>,
   isEn: boolean,
@@ -215,6 +223,15 @@ export function failureNote(
   return isEn
     ? 'Automatic handover could not be completed. Click Retry to try again, or dismiss this notice.'
     : '自动换代未能完成，可点击「重试换代」再次尝试，或先忽略此提示。';
+}
+
+export function actionErrorNote(err: unknown, isEn: boolean): string {
+  const code = extractErrorCode(err) ?? '';
+  const mapped = failureReasons.get(code)?.[isEn ? 1 : 0];
+  if (mapped) return mapped;
+  return isEn
+    ? 'The action could not be completed. Please try again later.'
+    : '操作未能完成，请稍后重试。';
 }
 
 export function historyDegradation(

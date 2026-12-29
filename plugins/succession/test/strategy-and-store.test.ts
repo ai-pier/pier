@@ -39,19 +39,30 @@ function createPgliteDb(pg: PGlite, schema = 'public'): PluginPostgresDatabaseCo
       } as never;
     },
   };
+  let txTail = Promise.resolve();
   return {
     driver: 'postgres',
     schema,
     query: exec.query,
     async transaction(fn) {
-      await pg.exec('BEGIN');
+      const previous = txTail;
+      let release!: () => void;
+      txTail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
       try {
-        const result = await fn(exec);
-        await pg.exec('COMMIT');
-        return result;
-      } catch (err) {
-        await pg.exec('ROLLBACK');
-        throw err;
+        await pg.exec('BEGIN');
+        try {
+          const result = await fn(exec);
+          await pg.exec('COMMIT');
+          return result;
+        } catch (err) {
+          await pg.exec('ROLLBACK');
+          throw err;
+        }
+      } finally {
+        release();
       }
     },
     async ping() {
@@ -834,4 +845,375 @@ test('Failure backoff prevents 1-minute repeat distillation loop, scales exponen
 
   await runBackoffScenario('sqlite', sqliteStore);
   await runBackoffScenario('pglite', pgStore);
+});
+
+test('P1-1, P1-2, P1-5 adversarial (SQLite + PGlite): concurrent evaluateSession atomic uniqueness, CAS stale-snapshot rejection, same-ms seq ordering, and cumulative failureCount', async (t) => {
+  const { executeSuccessionProposal } = await import('../src/engine-executor.ts');
+
+  async function runAdversarialStoreSuite(
+    label: string,
+    store: SuccessionStoreLike,
+    reopenStore: () => Promise<SuccessionStoreLike>,
+  ) {
+    // --- P1-5: Same-millisecond ordering with UUID 'z-...' inserted BEFORE 'a-...' ---
+    const sameTs = '2026-12-29T10:00:00.000Z';
+    await store.createProposal({
+      id: 'z-first',
+      sessionId: 'ord-session',
+      groupId: 'g-ord',
+      groupTitle: 'Ordering',
+      reason: 'auto_retirement',
+      triggeredReasons: ['first'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: randomUUID(),
+      createdAt: sameTs,
+    });
+    await store.updateProposal('z-first', {
+      status: 'failed',
+      errorCode: 'timeout',
+      errorMessage: 'first failed',
+      failureCount: 1,
+      updatedAt: sameTs,
+      completedAt: sameTs,
+    });
+    await store.createProposal({
+      id: 'a-second',
+      sessionId: 'ord-session',
+      groupId: 'g-ord',
+      groupTitle: 'Ordering',
+      reason: 'auto_retirement',
+      triggeredReasons: ['second'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: randomUUID(),
+      createdAt: sameTs,
+    });
+    const orderedBeforeRestart = await store.listProposals({ sessionId: 'ord-session', limit: 10 });
+    assert.deepEqual(
+      orderedBeforeRestart.map((p) => p.id),
+      ['a-second', 'z-first'],
+      `[${label}] same-ms proposals must order strictly by monotonic seq DESC`,
+    );
+    const reopened = await reopenStore();
+    const orderedAfterRestart = await reopened.listProposals({
+      sessionId: 'ord-session',
+      limit: 10,
+    });
+    assert.deepEqual(
+      orderedAfterRestart.map((p) => p.id),
+      ['a-second', 'z-first'],
+      `[${label}] same-ms seq ordering must survive restart`,
+    );
+
+    // --- P1-1: Concurrent evaluateSession produces strictly 1 active proposal & enforces backoff ---
+    let fakeNow = 1_700_000_000_000;
+    let execCalls = 0;
+    const host = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async listSessions() {
+        return {
+          sessions: [
+            {
+              id: 'race-coord',
+              nativeId: 'race-coord',
+              agent: 'agy-app',
+              title: 'Race Coord',
+              cwd: '/tmp',
+              updatedAt: new Date(fakeNow).toISOString(),
+              activity: { state: 'idle' },
+            },
+          ],
+          issues: [],
+        };
+      },
+      async readSessionConfiguration(id: string) {
+        return {
+          session: {
+            id,
+            nativeId: id,
+            agent: 'agy-app',
+            title: 'Race Coord',
+            cwd: '/tmp',
+            updatedAt: new Date(fakeNow).toISOString(),
+            activity: { state: 'idle' },
+          },
+          replySelection: { model: 'Gemini Neon (High)' },
+        };
+      },
+      async listSuccessionCandidates(): Promise<readonly SessionSuccessionCandidate[]> {
+        return [
+          {
+            sessionId: 'race-coord',
+            groupId: 'g-race',
+            groupTitle: 'Race Group',
+            isCutoverBlocked: false,
+            openWorkCount: 1,
+          },
+        ];
+      },
+      async readSessionHealth(id: string) {
+        return id === 'race-coord'
+          ? {
+              sessionId: id,
+              level: 'retire_recommended' as const,
+              activeContextTokens: 350_000,
+              contextWindowTokens: 1_000_000,
+              agent: 'agy-app',
+              reasons: ['context high'],
+            }
+          : undefined;
+      },
+      async executeSessionSuccession() {
+        execCalls += 1;
+        throw new PierError('timeout', 'transient upstream timeout', 504);
+      },
+    } as unknown as PierPluginServerHost;
+
+    const engine = new SuccessionEngine(reopened, host, {
+      sweepIntervalMs: 0,
+      now: () => fakeNow,
+    });
+    await engine.start();
+
+    const concurrentResults = await Promise.all([
+      engine.evaluateSession('race-coord'),
+      engine.evaluateSession('race-coord'),
+      engine.evaluateSession('race-coord'),
+    ]);
+    const createdCount = concurrentResults.filter(Boolean).length;
+    assert.equal(
+      createdCount,
+      1,
+      `[${label}] concurrent evaluateSession must create only 1 proposal`,
+    );
+    const activeAll = await reopened.listProposals({
+      sessionId: 'race-coord',
+      statuses: ['reminded', 'snoozed', 'executing'],
+    });
+    assert.equal(activeAll.length, 1, `[${label}] strictly 1 active proposal in DB`);
+
+    // --- P1-2: Stale 'reminded' snapshot CANNOT claim a proposal after it transitioned to 'failed' ---
+    const staleSnapshot = await reopened.getProposal(activeAll[0]!.id);
+    assert.ok(staleSnapshot && staleSnapshot.status === 'reminded');
+
+    // Worker B executes -> fails (failureCount = 1)
+    fakeNow += 35 * 60_000;
+    await engine.processDueProposals();
+    assert.equal(execCalls, 1);
+    const failedOnce = await reopened.getProposal(staleSnapshot.id);
+    assert.equal(failedOnce?.status, 'failed');
+    assert.equal(failedOnce?.failureCount, 1);
+
+    // Worker A resumes with stale 'reminded' snapshot -> CAS MUST reject without calling executeSessionSuccession
+    await executeSuccessionProposal(
+      {
+        store: reopened,
+        host,
+        now: () => fakeNow,
+        executingIds: new Set(),
+        armNextTimer: async () => {},
+      },
+      staleSnapshot,
+      { distillBeforeCutover: false, distillTimeoutMs: 5_000 },
+    );
+    assert.equal(execCalls, 1, `[${label}] stale reminded snapshot must never claim failed row`);
+    assert.equal(
+      (await reopened.getProposal(staleSnapshot.id))?.executionRequestId,
+      staleSnapshot.executionRequestId,
+    );
+
+    // Explicit manual retry of failed proposal fails again -> failureCount increments to 2 & backoff doubles to 2h
+    fakeNow += 5 * 60_000;
+    const failedTwice = await engine.executeProposalNow(staleSnapshot.id);
+    assert.equal(execCalls, 2);
+    assert.equal(failedTwice.status, 'failed');
+    assert.equal(
+      failedTwice.failureCount,
+      2,
+      `[${label}] repeated same-code failure increments failureCount`,
+    );
+    assert.notEqual(
+      failedTwice.executionRequestId,
+      staleSnapshot.executionRequestId,
+      `[${label}] retry without toSessionId rotates executionRequestId`,
+    );
+
+    // At +90m (< 2h doubled backoff), sweep MUST NOT recreate reminded
+    fakeNow += 90 * 60_000;
+    assert.equal(
+      await engine.evaluateSession('race-coord'),
+      undefined,
+      `[${label}] doubled 2h backoff must hold at +90m`,
+    );
+
+    // --- P0-1 store-level CAS: failed proposal WITH toSessionId MUST preserve executionRequestId ---
+    const withCreatedId = randomUUID();
+    const preservedReqId = randomUUID();
+    await reopened.createProposal({
+      id: withCreatedId,
+      sessionId: 'resume-session',
+      groupId: 'g-resume',
+      groupTitle: 'Resume',
+      reason: 'manual',
+      triggeredReasons: ['manual'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: preservedReqId,
+      createdAt: sameTs,
+    });
+    await reopened.updateProposal(withCreatedId, {
+      status: 'failed',
+      toSessionId: 'coord-already-created',
+      errorCode: 'db_busy',
+      errorMessage: 'busy',
+      failureCount: 1,
+    });
+    // Wrong expectedExecutionRequestId rejected by CAS
+    const badCas = await reopened.claimProposalForExecution(withCreatedId, ['failed'], {
+      expectedExecutionRequestId: randomUUID(),
+      resetExecutionRequestId: randomUUID(),
+    });
+    assert.equal(badCas, undefined, `[${label}] mismatched executionRequestId CAS must fail`);
+    // Correct expectedExecutionRequestId preserves preservedReqId because to_session_id IS NOT NULL
+    const goodClaim = await reopened.claimProposalForExecution(withCreatedId, ['failed'], {
+      expectedExecutionRequestId: preservedReqId,
+      resetExecutionRequestId: randomUUID(),
+    });
+    assert.equal(
+      goodClaim?.executionRequestId,
+      preservedReqId,
+      `[${label}] failed proposal with toSessionId must preserve executionRequestId`,
+    );
+
+    engine.close();
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r1-adv-'));
+  const sqlite1 = new SqliteSuccessionStore(dir);
+  let sqlite2: SqliteSuccessionStore | undefined;
+  const pg = new PGlite();
+  const pgDb = createPgliteDb(pg);
+  const pg1 = new PostgresSuccessionStore(pgDb);
+  await pg1.init();
+
+  t.after(async () => {
+    sqlite1.close();
+    sqlite2?.close();
+    await pg1.close();
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await runAdversarialStoreSuite('sqlite', sqlite1, async () => {
+    sqlite1.close();
+    sqlite2 = new SqliteSuccessionStore(dir);
+    return sqlite2;
+  });
+  await runAdversarialStoreSuite('pglite', pg1, async () => {
+    const pg2 = new PostgresSuccessionStore(pgDb);
+    await pg2.init();
+    return pg2;
+  });
+});
+
+test('Legacy SQLite & PGlite migration deduplicates historical active proposals and backfills seq/failure_count cleanly', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdir } = await import('node:fs/promises');
+  const { resolveSuccessionDataDir, successionDatabaseFile } =
+    await import('../src/store-sqlite.ts');
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-legacy-mig-'));
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. Legacy SQLite schema (without seq, failure_count, or partial unique index) with 2 active rows for same session
+  await mkdir(resolveSuccessionDataDir(dir), { recursive: true });
+  const rawSqlite = new DatabaseSync(successionDatabaseFile(dir));
+  rawSqlite.exec(`
+    CREATE TABLE succession_proposals (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      group_id TEXT NOT NULL,
+      group_title TEXT NOT NULL,
+      owner_id TEXT,
+      status TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      triggered_reasons_json TEXT NOT NULL,
+      health_snapshot_json TEXT,
+      reminded_at TEXT NOT NULL,
+      auto_execute_at TEXT,
+      snoozed_until TEXT,
+      execution_request_id TEXT NOT NULL,
+      to_session_id TEXT,
+      distilled INTEGER,
+      transferred_work_count INTEGER,
+      rebound_directory_count INTEGER,
+      verification_receipt_json TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+    INSERT INTO succession_proposals (id, session_id, group_id, group_title, status, reason, triggered_reasons_json, reminded_at, auto_execute_at, execution_request_id, created_at, updated_at)
+    VALUES
+      ('old-reminded', 'dup-s', 'g1', 'G1', 'reminded', 'auto_retirement', '[]', '2026-12-28T00:00:00.000Z', '2026-12-28T00:30:00.000Z', 'req-1', '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z'),
+      ('new-reminded', 'dup-s', 'g1', 'G1', 'reminded', 'auto_retirement', '[]', '2026-12-28T01:00:00.000Z', '2026-12-28T01:30:00.000Z', 'req-2', '2026-12-28T01:00:00.000Z', '2026-12-28T01:00:00.000Z'),
+      ('legacy-failed', 'fail-s', 'g1', 'G1', 'failed', 'auto_retirement', '[]', '2026-12-28T00:00:00.000Z', '2026-12-28T00:30:00.000Z', 'req-3', '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z');
+  `);
+  rawSqlite.close();
+
+  const migratedSqlite = new SqliteSuccessionStore(dir);
+  t.after(() => migratedSqlite.close());
+  assert.equal(migratedSqlite.getProposal('new-reminded')?.status, 'reminded');
+  assert.equal(migratedSqlite.getProposal('old-reminded')?.status, 'cancelled');
+  assert.equal(migratedSqlite.getProposal('legacy-failed')?.failureCount, 1);
+
+  // 2. Legacy Postgres schema with duplicate active rows & missing seq/failure_count
+  await pg.exec(`
+    CREATE TABLE "public"."succession_proposals" (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      group_id TEXT NOT NULL,
+      group_title TEXT NOT NULL,
+      owner_id TEXT,
+      status TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      triggered_reasons_json TEXT NOT NULL,
+      health_snapshot_json TEXT,
+      reminded_at TEXT NOT NULL,
+      auto_execute_at TEXT,
+      snoozed_until TEXT,
+      execution_request_id TEXT NOT NULL,
+      to_session_id TEXT,
+      distilled BOOLEAN,
+      transferred_work_count INTEGER,
+      rebound_directory_count INTEGER,
+      verification_receipt_json TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+    INSERT INTO "public"."succession_proposals" (id, session_id, group_id, group_title, status, reason, triggered_reasons_json, reminded_at, auto_execute_at, execution_request_id, created_at, updated_at)
+    VALUES
+      ('old-reminded', 'dup-s', 'g1', 'G1', 'reminded', 'auto_retirement', '[]', '2026-12-28T00:00:00.000Z', '2026-12-28T00:30:00.000Z', 'req-1', '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z'),
+      ('new-reminded', 'dup-s', 'g1', 'G1', 'reminded', 'auto_retirement', '[]', '2026-12-28T01:00:00.000Z', '2026-12-28T01:30:00.000Z', 'req-2', '2026-12-28T01:00:00.000Z', '2026-12-28T01:00:00.000Z'),
+      ('legacy-failed', 'fail-s', 'g1', 'G1', 'failed', 'auto_retirement', '[]', '2026-12-28T00:00:00.000Z', '2026-12-28T00:30:00.000Z', 'req-3', '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z');
+  `);
+
+  const migratedPg = new PostgresSuccessionStore(createPgliteDb(pg));
+  await migratedPg.init();
+  assert.equal((await migratedPg.getProposal('new-reminded'))?.status, 'reminded');
+  assert.equal((await migratedPg.getProposal('old-reminded'))?.status, 'cancelled');
+  assert.equal((await migratedPg.getProposal('legacy-failed'))?.failureCount, 1);
 });

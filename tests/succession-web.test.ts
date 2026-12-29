@@ -495,3 +495,185 @@ test('Succession Web UI: failed handover banner renders friendly reason + retry/
   assert.deepEqual(consoleErrors, []);
   assert.deepEqual(pageErrors, []);
 });
+
+test('P1-3 & P1-4 Chromium adversarial: 502 raw path/token never leaks into banner, and delayed Session A execute never hijacks switched Session B', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-succession-web-r1-adv-'));
+  const mock = createAdapter(stateDir);
+  mock.addSession('coord-a', 'Session A Coord');
+  mock.addSession('coord-b', 'Session B Coord');
+
+  const service = new PierService([{ adapter: mock.adapter, source: stateDir }], () => true);
+  const journal = new SendJournal(stateDir);
+  const app = buildServer({
+    service,
+    journal,
+    webRoot: webDistDir,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const api = new PierClient({ baseUrl, token: journal.token });
+  const matters = new MattersClient(api);
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+
+  t.after(async () => {
+    await browser.close();
+    await app.close();
+    journal.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const listed = (await service.list()).sessions;
+  const sessionAId = listed.find((s) => s.nativeId === 'coord-a')!.id;
+  const sessionBId = listed.find((s) => s.nativeId === 'coord-b')!.id;
+
+  // Disable distillation in mock adapter without native event stream so Retry completes immediately
+  await api.requestJson('/api/plugins/succession/policy', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ distillBeforeCutover: false }),
+  });
+
+  const mA = await matters.createMatter({ title: 'Track A' });
+  await matters.assignSessionMatter(mA.id, {
+    sessionId: sessionAId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  const mB = await matters.createMatter({ title: 'Track B' });
+  await matters.assignSessionMatter(mB.id, {
+    sessionId: sessionBId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+
+  mock.failNextCreate(new PierError('timeout', 'timed out A', 504));
+  const failA = await api.requestJson<{ proposal: { id: string; status: string } }>(
+    `/api/plugins/succession/sessions/${encodeURIComponent(sessionAId)}/trigger`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ distillBeforeCutover: false }),
+    },
+  );
+  assert.equal(failA.proposal.status, 'failed');
+
+  mock.failNextCreate(new PierError('rate_limited', 'rate limited B', 429));
+  const failB = await api.requestJson<{ proposal: { id: string; status: string } }>(
+    `/api/plugins/succession/sessions/${encodeURIComponent(sessionBId)}/trigger`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ distillBeforeCutover: false }),
+    },
+  );
+  assert.equal(failB.proposal.status, 'failed');
+
+  const ctx = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    colorScheme: 'light',
+  });
+  const page = await ctx.newPage();
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  await page.addInitScript(() => localStorage.setItem('pier.theme', 'light'));
+
+  // --- P1-3: Intercept /execute with 502 containing secret path & token -> banner MUST NOT leak them ---
+  let interceptMode: '502' | 'delay-a' = '502';
+  let releaseDelayedA!: () => void;
+  let delayedAHit!: () => void;
+  const delayedAGate = new Promise<void>((resolve) => {
+    releaseDelayedA = resolve;
+  });
+  const delayedAReached = new Promise<void>((resolve) => {
+    delayedAHit = resolve;
+  });
+
+  await page.route(
+    `**/api/plugins/succession/proposals/${failA.proposal.id}/execute`,
+    async (route) => {
+      if (interceptMode === '502') {
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            code: 'bad_gateway_internal',
+            message: 'Upstream failed at /var/lib/pier/secret.key?token=topsecret_502_leak',
+          }),
+        });
+        return;
+      }
+      delayedAHit();
+      await delayedAGate;
+      await route.continue();
+    },
+  );
+
+  await page.goto(
+    `${baseUrl}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(sessionAId)}`,
+    { waitUntil: 'domcontentloaded' },
+  );
+  await page
+    .locator('[data-testid="succession-failed-banner"]')
+    .waitFor({ state: 'visible', timeout: 10_000 });
+  await page.locator('[data-testid="succession-retry-failed"]').click();
+
+  const actionError = page.locator('[data-testid="succession-action-error"]');
+  await actionError.waitFor({ state: 'visible', timeout: 10_000 });
+  const errorText = (await actionError.textContent()) ?? '';
+  assert.ok(errorText.trim().length > 0, 'safe localized action error should be rendered');
+  assert.doesNotMatch(
+    errorText,
+    /\/var\/lib\/pier|secret\.key|topsecret_502_leak|bad_gateway_internal/,
+    '502 raw path/token/internal code must never leak into UI banner',
+  );
+
+  // --- P1-4: Click Retry on Session A (paused in flight) -> switch to Session B -> release A -> must stay on B ---
+  interceptMode = 'delay-a';
+  const execAResponse = page.waitForResponse(
+    (res) => res.url().includes(`/proposals/${failA.proposal.id}/execute`) && res.status() === 200,
+  );
+  await page.locator('[data-testid="succession-retry-failed"]').click();
+  await delayedAReached;
+
+  // Switch to Session B via hash navigation inside the same SPA instance
+  await page.evaluate((targetSession) => {
+    const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    params.set('session', targetSession);
+    window.location.hash = `#${params.toString()}`;
+  }, sessionBId);
+
+  const bannerB = page.locator('[data-testid="succession-failed-banner"]');
+  await bannerB.waitFor({ state: 'visible', timeout: 10_000 });
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="succession-failed-banner"]')
+        ?.getAttribute('data-error-code') === 'rate_limited',
+    null,
+    { timeout: 10_000 },
+  );
+
+  // Release Session A's delayed /execute -> succeeds on backend, but MUST NOT hijack Session B!
+  releaseDelayedA();
+  await execAResponse;
+  await page.waitForTimeout(300);
+
+  const currentHash = await page.evaluate(() => window.location.hash);
+  assert.ok(
+    currentHash.includes(encodeURIComponent(sessionBId)) || currentHash.includes(sessionBId),
+    `Delayed Session A execute must not hijack Session B; hash=${currentHash}`,
+  );
+  assert.equal(
+    await bannerB.getAttribute('data-error-code'),
+    'rate_limited',
+    'Session B failed banner must remain visible after delayed Session A execute settles',
+  );
+
+  await ctx.close();
+  assert.deepEqual(pageErrors, []);
+});

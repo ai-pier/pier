@@ -1,4 +1,4 @@
-import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   DEFAULT_SUCCESSION_THRESHOLDS,
   cloneDefaultProfiles,
@@ -9,32 +9,37 @@ import {
   type SuccessionProposal,
   type SuccessionProposalStatus,
 } from './model.ts';
-import { mapProposalRow, mergePolicyPatch } from './store-sqlite.ts';
+import { mapProposalRow, mergePolicyPatch, type ProposalRow } from './store-helpers.ts';
 import type {
   ClaimProposalOptions,
+  CreateAutoProposalOptions,
+  CreateAutoProposalResult,
   CreateProposalInput,
   ListProposalsFilter,
   SuccessionStoreLike,
   UpdateProposalPatch,
 } from './store-types.ts';
 
-function q(schema: string, table: string): string {
-  return `"${schema.replaceAll('"', '""')}"."${table}"`;
+function q(schema: string, name: string): string {
+  return `"${schema.replaceAll('"', '""')}"."${name}"`;
 }
 
 export class PostgresSuccessionStore implements SuccessionStoreLike {
   private readonly db: PluginPostgresDatabaseContext;
   private readonly policyTable: string;
   private readonly proposalsTable: string;
+  private readonly proposalsSeq: string;
 
   constructor(db: PluginPostgresDatabaseContext) {
     this.db = db;
     this.policyTable = q(db.schema, 'succession_policy');
     this.proposalsTable = q(db.schema, 'succession_proposals');
+    this.proposalsSeq = q(db.schema, 'succession_proposals_seq');
   }
 
   async init(): Promise<void> {
     await this.db.transaction(async (tx) => {
+      await tx.query(`CREATE SEQUENCE IF NOT EXISTS ${this.proposalsSeq}`);
       await tx.query(`
         CREATE TABLE IF NOT EXISTS ${this.policyTable} (
           id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -45,6 +50,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
       await tx.query(`
         CREATE TABLE IF NOT EXISTS ${this.proposalsTable} (
           id TEXT PRIMARY KEY,
+          seq BIGINT NOT NULL DEFAULT nextval('${this.proposalsSeq}'),
           session_id TEXT NOT NULL,
           group_id TEXT NOT NULL,
           group_title TEXT NOT NULL,
@@ -70,6 +76,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
           verification_receipt_json TEXT,
           error_code TEXT,
           error_message TEXT,
+          failure_count INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           completed_at TEXT
@@ -77,16 +84,68 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
       `);
       await tx.query(`
         ALTER TABLE ${this.proposalsTable}
+          ADD COLUMN IF NOT EXISTS seq BIGINT,
           ADD COLUMN IF NOT EXISTS profile_id TEXT,
           ADD COLUMN IF NOT EXISTS profile_mode TEXT,
           ADD COLUMN IF NOT EXISTS calibration_status TEXT,
           ADD COLUMN IF NOT EXISTS distill_status TEXT,
           ADD COLUMN IF NOT EXISTS degraded_reason TEXT,
-          ADD COLUMN IF NOT EXISTS fallback_summary_used BOOLEAN
+          ADD COLUMN IF NOT EXISTS fallback_summary_used BOOLEAN,
+          ADD COLUMN IF NOT EXISTS failure_count INTEGER NOT NULL DEFAULT 0
       `);
       await tx.query(`
         ALTER TABLE ${this.proposalsTable}
           ALTER COLUMN auto_execute_at DROP NOT NULL
+      `);
+      await tx.query(`
+        WITH ordered AS (
+          SELECT id, nextval('${this.proposalsSeq}') AS next_seq
+          FROM (
+            SELECT id FROM ${this.proposalsTable}
+            WHERE seq IS NULL OR seq <= 0
+            ORDER BY created_at ASC, id ASC
+          ) s
+        )
+        UPDATE ${this.proposalsTable} t
+        SET seq = ordered.next_seq
+        FROM ordered
+        WHERE t.id = ordered.id
+      `);
+      await tx.query(`
+        ALTER TABLE ${this.proposalsTable}
+          ALTER COLUMN seq SET DEFAULT nextval('${this.proposalsSeq}'),
+          ALTER COLUMN seq SET NOT NULL
+      `);
+      await tx.query(`
+        SELECT setval(
+          '${this.proposalsSeq}',
+          GREATEST(COALESCE((SELECT MAX(seq) FROM ${this.proposalsTable}), 0), 1),
+          (SELECT COUNT(*) > 0 FROM ${this.proposalsTable})
+        )
+      `);
+      await tx.query(`
+        UPDATE ${this.proposalsTable}
+        SET failure_count = 1
+        WHERE status = 'failed' AND COALESCE(failure_count, 0) = 0
+      `);
+      await tx.query(`
+        UPDATE ${this.proposalsTable}
+        SET status = 'cancelled',
+            completed_at = COALESCE(completed_at, updated_at)
+        WHERE status IN ('reminded', 'snoozed', 'executing')
+          AND id NOT IN (
+            SELECT id FROM (
+              SELECT id,
+                     ROW_NUMBER() OVER (
+                       PARTITION BY session_id
+                       ORDER BY CASE status WHEN 'executing' THEN 0 WHEN 'reminded' THEN 1 ELSE 2 END,
+                                updated_at DESC, seq DESC
+                     ) AS rn
+              FROM ${this.proposalsTable}
+              WHERE status IN ('reminded', 'snoozed', 'executing')
+            ) ranked
+            WHERE rn = 1
+          )
       `);
       await tx.query(`
         CREATE INDEX IF NOT EXISTS idx_succession_proposals_session_status
@@ -96,11 +155,55 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
         CREATE INDEX IF NOT EXISTS idx_succession_proposals_status_due
           ON ${this.proposalsTable}(status, auto_execute_at ASC)
       `);
+      await tx.query(`
+        CREATE INDEX IF NOT EXISTS idx_succession_proposals_order
+          ON ${this.proposalsTable}(created_at DESC, seq DESC)
+      `);
+      await tx.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_succession_proposals_one_active_per_session
+          ON ${this.proposalsTable}(session_id)
+          WHERE status IN ('reminded', 'snoozed', 'executing')
+      `);
     });
   }
 
   async close(): Promise<void> {
     // Pool lifecycle is owned by the Hub.
+  }
+
+  private async insertProposalWithExecutor(
+    exec: PluginSqlExecutor,
+    input: CreateProposalInput,
+  ): Promise<SuccessionProposal> {
+    const now = input.createdAt ?? new Date().toISOString();
+    const res = await exec.query<ProposalRow>(
+      `INSERT INTO ${this.proposalsTable} (
+         id, session_id, group_id, group_title, owner_id, status, reason,
+         profile_id, profile_mode, calibration_status,
+         triggered_reasons_json, health_snapshot_json, reminded_at, auto_execute_at,
+         execution_request_id, failure_count, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, 'reminded', $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, $16)
+       RETURNING *`,
+      [
+        input.id,
+        input.sessionId,
+        input.groupId,
+        input.groupTitle,
+        input.ownerId ?? null,
+        input.reason,
+        input.profileId ?? null,
+        input.profileMode ?? null,
+        input.calibrationStatus ?? null,
+        JSON.stringify(input.triggeredReasons),
+        input.healthSnapshot ? JSON.stringify(input.healthSnapshot) : null,
+        input.remindedAt,
+        input.autoExecuteAt,
+        input.executionRequestId,
+        now,
+        now,
+      ],
+    );
+    return mapProposalRow(res.rows[0]!);
   }
 
   async getPolicy(): Promise<SuccessionPolicy> {
@@ -146,7 +249,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   }
 
   async getProposal(id: string): Promise<SuccessionProposal | undefined> {
-    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+    const res = await this.db.query<ProposalRow>(
       `SELECT * FROM ${this.proposalsTable} WHERE id = $1`,
       [id],
     );
@@ -154,10 +257,10 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   }
 
   async getActiveProposalForSession(sessionId: string): Promise<SuccessionProposal | undefined> {
-    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+    const res = await this.db.query<ProposalRow>(
       `SELECT * FROM ${this.proposalsTable}
        WHERE session_id = $1 AND status IN ('reminded', 'snoozed', 'executing')
-       ORDER BY updated_at DESC
+       ORDER BY updated_at DESC, seq DESC
        LIMIT 1`,
       [sessionId],
     );
@@ -182,10 +285,10 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(200, filter.limit ?? 100));
     params.push(limit);
-    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+    const res = await this.db.query<ProposalRow>(
       `SELECT * FROM ${this.proposalsTable}
        ${where}
-       ORDER BY created_at DESC, id DESC
+       ORDER BY created_at DESC, seq DESC
        LIMIT $${params.length}`,
       params,
     );
@@ -193,35 +296,52 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   }
 
   async createProposal(input: CreateProposalInput): Promise<SuccessionProposal> {
-    const now = input.createdAt ?? new Date().toISOString();
-    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
-      `INSERT INTO ${this.proposalsTable} (
-         id, session_id, group_id, group_title, owner_id, status, reason,
-         profile_id, profile_mode, calibration_status,
-         triggered_reasons_json, health_snapshot_json, reminded_at, auto_execute_at,
-         execution_request_id, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, 'reminded', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-       RETURNING *`,
-      [
-        input.id,
-        input.sessionId,
-        input.groupId,
-        input.groupTitle,
-        input.ownerId ?? null,
-        input.reason,
-        input.profileId ?? null,
-        input.profileMode ?? null,
-        input.calibrationStatus ?? null,
-        JSON.stringify(input.triggeredReasons),
-        input.healthSnapshot ? JSON.stringify(input.healthSnapshot) : null,
-        input.remindedAt,
-        input.autoExecuteAt,
-        input.executionRequestId,
-        now,
-        now,
-      ],
-    );
-    return mapProposalRow(res.rows[0]!);
+    return this.insertProposalWithExecutor(this.db, input);
+  }
+
+  async createAutoProposalIfEligible(
+    input: CreateProposalInput,
+    options: CreateAutoProposalOptions,
+  ): Promise<CreateAutoProposalResult> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [input.sessionId]);
+
+      const activeRes = await tx.query<ProposalRow>(
+        `SELECT * FROM ${this.proposalsTable}
+         WHERE session_id = $1 AND status IN ('reminded', 'snoozed', 'executing')
+         ORDER BY updated_at DESC, seq DESC
+         LIMIT 1`,
+        [input.sessionId],
+      );
+      if (activeRes.rows[0]) {
+        return { status: 'active_exists', proposal: mapProposalRow(activeRes.rows[0]) };
+      }
+
+      const skippedRes = await tx.query<{ found: number }>(
+        `SELECT 1 AS found FROM ${this.proposalsTable}
+         WHERE session_id = $1 AND status = 'skipped'
+         LIMIT 1`,
+        [input.sessionId],
+      );
+      if (skippedRes.rows.length > 0) {
+        return { status: 'skipped_recently' };
+      }
+
+      const lookback = Math.max(1, Math.min(200, options.lookbackLimit ?? 20));
+      const recentRes = await tx.query<ProposalRow>(
+        `SELECT * FROM ${this.proposalsTable}
+         WHERE session_id = $1
+         ORDER BY created_at DESC, seq DESC
+         LIMIT $2`,
+        [input.sessionId, lookback],
+      );
+      const recent = recentRes.rows.map(mapProposalRow);
+      if (options.isBackoffActive(recent, options.nowMs)) {
+        return { status: 'backoff_active' };
+      }
+
+      return { status: 'created', proposal: await this.insertProposalWithExecutor(tx, input) };
+    });
   }
 
   async updateProposal(
@@ -231,7 +351,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
     const existing = await this.getProposal(id);
     if (!existing) return undefined;
     const now = patch.updatedAt ?? new Date().toISOString();
-    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+    const res = await this.db.query<ProposalRow>(
       `UPDATE ${this.proposalsTable}
        SET status = $1,
            profile_id = $2,
@@ -251,9 +371,10 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
            verification_receipt_json = $16,
            error_code = $17,
            error_message = $18,
-           updated_at = $19,
-           completed_at = $20
-       WHERE id = $21
+           failure_count = $19,
+           updated_at = $20,
+           completed_at = $21
+       WHERE id = $22
        RETURNING *`,
       [
         patch.status ?? existing.status,
@@ -290,6 +411,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
             : null,
         patch.errorCode === null ? null : (patch.errorCode ?? existing.errorCode ?? null),
         patch.errorMessage === null ? null : (patch.errorMessage ?? existing.errorMessage ?? null),
+        patch.failureCount ?? existing.failureCount ?? 0,
         now,
         patch.completedAt === null ? null : (patch.completedAt ?? existing.completedAt ?? null),
         id,
@@ -305,21 +427,22 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   ): Promise<SuccessionProposal | undefined> {
     if (expectedStatuses.length === 0) return undefined;
     const now = options?.nowIso ?? new Date().toISOString();
-    const res = options?.resetExecutionRequestId
-      ? await this.db.query<Parameters<typeof mapProposalRow>[0]>(
-          `UPDATE ${this.proposalsTable}
-           SET status = 'executing', execution_request_id = $1, updated_at = $2
-           WHERE id = $3 AND status = ANY($4::text[])
-           RETURNING *`,
-          [options.resetExecutionRequestId, now, id, [...expectedStatuses]],
-        )
-      : await this.db.query<Parameters<typeof mapProposalRow>[0]>(
-          `UPDATE ${this.proposalsTable}
-           SET status = 'executing', updated_at = $1
-           WHERE id = $2 AND status = ANY($3::text[])
-           RETURNING *`,
-          [now, id, [...expectedStatuses]],
-        );
+    const resetReqId = options?.resetExecutionRequestId ?? null;
+    const expectedReqId = options?.expectedExecutionRequestId ?? null;
+    const res = await this.db.query<ProposalRow>(
+      `UPDATE ${this.proposalsTable}
+       SET status = 'executing',
+           execution_request_id = CASE
+             WHEN status = 'failed' AND to_session_id IS NULL AND $1::text IS NOT NULL THEN $1::text
+             ELSE execution_request_id
+           END,
+           updated_at = $2
+       WHERE id = $3
+         AND status = ANY($4::text[])
+         AND ($5::text IS NULL OR execution_request_id = $5::text)
+       RETURNING *`,
+      [resetReqId, now, id, [...expectedStatuses], expectedReqId],
+    );
     return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
   }
 }

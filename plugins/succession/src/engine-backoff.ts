@@ -63,7 +63,7 @@ export function evaluateSessionFailureBackoff(
   for (const proposal of recentProposals) {
     if (proposal.status !== 'failed') break;
     if (normalizeFailureCode(proposal.errorCode) !== errorCode) break;
-    consecutiveFailures += 1;
+    consecutiveFailures += Math.max(1, proposal.failureCount ?? 1);
   }
 
   const deterministic = DETERMINISTIC_FAILURE_CODES.has(errorCode);
@@ -322,4 +322,83 @@ export async function readSessionActivityMap(
     });
     return new Map();
   }
+}
+
+export async function refreshActiveProposalRecord(params: {
+  store: SuccessionStoreLike;
+  host: PierPluginServerHost;
+  existing: SuccessionProposal;
+  resolved: {
+    profile: { id: string };
+    mode: SuccessionProposal['profileMode'];
+    calibrationStatus: SuccessionProposal['calibrationStatus'];
+  };
+  evaluation: { reasons: string[] };
+  autoExecuteAt: string | null;
+  healthSnapshot: SuccessionProposal['healthSnapshot'];
+  nowMs: number;
+  nowIso: string;
+}): Promise<SuccessionProposal | undefined> {
+  const {
+    store,
+    host,
+    existing,
+    resolved,
+    evaluation,
+    autoExecuteAt,
+    healthSnapshot,
+    nowMs,
+    nowIso,
+  } = params;
+  const reopen = existing.status === 'snoozed';
+  if (reopen && existing.snoozedUntil && Date.parse(existing.snoozedUntil) > nowMs) {
+    return undefined;
+  }
+  const updated = await store.updateProposal(existing.id, {
+    ...(reopen && { status: 'reminded', snoozedUntil: null }),
+    profileId: resolved.profile.id,
+    profileMode: resolved.mode,
+    calibrationStatus: resolved.calibrationStatus,
+    autoExecuteAt:
+      !reopen && autoExecuteAt ? (existing.autoExecuteAt ?? autoExecuteAt) : autoExecuteAt,
+    triggeredReasons: evaluation.reasons,
+    healthSnapshot,
+    updatedAt: nowIso,
+  });
+  if (reopen && updated) {
+    emitRetirementRemindedEvent(host, updated);
+    host.notifyWorkspaceChange();
+    return updated;
+  }
+  return undefined;
+}
+
+export function findEarliestDueTimestamp(open: readonly SuccessionProposal[]): number | undefined {
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const proposal of open) {
+    const targetIso =
+      proposal.status === 'snoozed' ? proposal.snoozedUntil : proposal.autoExecuteAt;
+    if (!targetIso) continue;
+    const ms = Date.parse(targetIso);
+    if (!Number.isNaN(ms) && ms < earliest) earliest = ms;
+  }
+  return Number.isFinite(earliest) ? earliest : undefined;
+}
+
+export async function isDueProposalBlockedByBackoff(
+  store: SuccessionStoreLike,
+  proposal: SuccessionProposal,
+  nowMs: number,
+  lookbackLimit: number,
+): Promise<boolean> {
+  const recentForSession = await store.listProposals({
+    sessionId: proposal.sessionId,
+    limit: lookbackLimit,
+  });
+  return Boolean(
+    evaluateSessionFailureBackoff(
+      recentForSession.filter((p) => p.id !== proposal.id),
+      nowMs,
+    )?.active,
+  );
 }

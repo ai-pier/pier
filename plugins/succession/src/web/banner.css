@@ -95,7 +95,7 @@
 
 .psuc-badge-danger {
   background: var(--pier-danger-bg);
-  color: var(--pier-danger);
+  color: color-mix(in srgb, var(--pier-danger) 82%, var(--pier-text));
   border: 1px solid var(--pier-danger-border);
 }
 
@@ -151,7 +151,7 @@
 
 .psuc-btn-ghost {
   background: transparent;
-  color: var(--pier-muted);
+  color: var(--pier-work-ink, var(--pier-text));
   border-color: transparent;
 }
 
@@ -159,11 +159,11 @@
   padding: 6px 10px;
   border-radius: var(--pier-radius-sm);
   background: var(--pier-danger-bg);
-  color: var(--pier-danger);
+  color: color-mix(in srgb, var(--pier-danger) 82%, var(--pier-text));
   border: 1px solid var(--pier-danger-border);
   font-size: 12px;
 }
 
 .psuc-note-danger {
-  color: var(--pier-danger);
+  color: color-mix(in srgb, var(--pier-danger) 82%, var(--pier-text));
 }

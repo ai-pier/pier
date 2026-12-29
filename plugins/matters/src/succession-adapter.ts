@@ -255,6 +255,20 @@ export function registerMatterSuccessionHooks(
       }
       if (binding.role !== 'coordinator') return undefined;
 
+      // Step 0: Resume from an already-committed successor creation for this requestId
+      // (e.g. retry after handover failure or process crash after createSession succeeded).
+      const createReqId = deterministicUuid(
+        `succession-create:${input.requestId}:${input.fromSessionId}`,
+      );
+      let existingCreatedSessionId: string | undefined;
+      if (typeof host.readOperation === 'function') {
+        const existingOp = await host.readOperation(createReqId);
+        if (existingOp?.state === 'completed' && existingOp.receipt?.sessionId) {
+          await host.readSession(existingOp.receipt.sessionId, 1);
+          existingCreatedSessionId = existingOp.receipt.sessionId;
+        }
+      }
+
       // Step 1: Bounded pre-retirement memory distillation (fail-open with structured fallback summary).
       const externalObserved = input.externalInputObserved === true;
       let distilled = false;
@@ -264,7 +278,7 @@ export function registerMatterSuccessionHooks(
       let fallbackSummary: string | undefined;
       let fallbackSummaryUsed = false;
 
-      if (input.distillBeforeCutover !== false) {
+      if (!existingCreatedSessionId && input.distillBeforeCutover !== false) {
         const distillRes = await runBoundedDistillation(
           host,
           input.fromSessionId,
@@ -288,114 +302,137 @@ export function registerMatterSuccessionHooks(
         }
       }
 
-      // Step 2: Create clean Gen-N+1 session inheriting runtime configuration and capabilities.
-      const config = await host.readSessionConfiguration(input.fromSessionId);
-      const targetOverride = input.targetOverride;
-      const agent = targetOverride?.agent ?? config.session.agent;
-      const cwd = targetOverride?.cwd ?? config.session.cwd;
-      const deviceId = targetOverride?.deviceId ?? config.session.device?.id;
-      const inheritedSettings: ReplySettings = {
-        ...(config.replySelection?.model && { model: config.replySelection.model }),
-        ...(config.replySelection?.effort && { effort: config.replySelection.effort }),
-        ...(config.replySelection?.permissionMode && {
-          permissionMode: config.replySelection.permissionMode,
-        }),
-        ...(config.provider && { provider: config.provider }),
-        ...(targetOverride?.provider && { provider: targetOverride.provider }),
-        ...(targetOverride?.model && { model: targetOverride.model }),
-        ...(targetOverride?.effort && { effort: targetOverride.effort }),
-        ...(targetOverride?.permissionMode && { permissionMode: targetOverride.permissionMode }),
-      };
-      const settings = Object.keys(inheritedSettings).length > 0 ? inheritedSettings : undefined;
-      const nextTitle = formatNextGenerationTitle(config.session.title, matter.title);
-
-      const { pierMcp, supportsPierMcp } = await resolveSuccessorPierMcp(
-        host,
-        agent,
-        deviceId,
-        config.session.pierMcp,
-      );
-
-      const subtreeIds = await collectSubtreeIds(store, matter.id);
-      const [effectiveMemory, allOpen, allBindings, listed] = await Promise.all([
-        store.effectiveMemory(matter.id),
-        store.listDelegations({ onlyOpen: true }),
-        store.listBindings(matter.id),
-        host.listSessions().catch((error) => {
-          host.log?.('warn', 'pier.matters.succession_catalog_unavailable', {
-            matterId: matter.id,
-            code: error instanceof PierError ? error.code : 'catalog_failed',
-          });
-          return { sessions: [] as Session[], issues: [] };
-        }),
-      ]);
-      const sessionsById = new Map(listed.sessions.map((s) => [s.id, s]));
-      const childReceipts = new Map<string, DeliveryReceipt>();
-      for (const b of allBindings) {
-        if (b.receipt) childReceipts.set(b.sessionId, b.receipt);
-      }
-      const openDelegations = allOpen.filter(
-        (d) => d.supervisorSessionId === input.fromSessionId && subtreeIds.has(d.matterId),
-      );
-      const initialPrompt = buildSuccessorInitialPrompt({
-        matter,
-        fromSessionId: input.fromSessionId,
-        nextTitle,
-        toSessionHint: nextTitle,
-        memoryKeys: memoryPointers(effectiveMemory).memoryKeys,
-        memorySummaries: selectTopMemories(effectiveMemory),
-        openDelegations,
-        sessionsById,
-        childReceipts,
-        supportsPierMcp,
-        note: input.note,
-        ...(distillStatus === 'degraded' && {
-          degradedDistill: {
-            reason: degradedReason ?? 'distill_failed',
-            ...(fallbackSummary && { summary: fallbackSummary }),
-            externalInputObserved: externalObserved,
-          },
-        }),
-      });
-
-      const createReqId = deterministicUuid(
-        `succession-create:${input.requestId}:${input.fromSessionId}`,
-      );
-      const receipt = await host.createSession({
-        ...(deviceId && { deviceId }),
-        agent,
-        cwd,
-        text: initialPrompt,
-        requestId: createReqId,
-        ...(pierMcp && { pierMcp }),
-        ...(settings && { settings }),
-        pluginData: {
-          matters: {
-            matterId: matter.id,
-            role: 'coordinator',
-            contextMode: 'collaborate',
-          },
-        },
-        ...(input.request !== undefined && { request: input.request }),
-        callerSessionId: input.fromSessionId,
-      });
-      const toSessionId = receipt.sessionId;
+      // Step 2: Create clean Gen-N+1 session inheriting runtime configuration and capabilities,
+      // unless a successor was already durably created for this execution request.
+      let toSessionId = existingCreatedSessionId;
       if (!toSessionId) {
-        throw new PierError(
-          'succession_create_failed',
-          '创建新一代主控会话失败，未返回有效会话 ID。',
-          500,
+        const config = await host.readSessionConfiguration(input.fromSessionId);
+        const targetOverride = input.targetOverride;
+        const agent = targetOverride?.agent ?? config.session.agent;
+        const cwd = targetOverride?.cwd ?? config.session.cwd;
+        const deviceId = targetOverride?.deviceId ?? config.session.device?.id;
+        const inheritedSettings: ReplySettings = {
+          ...(config.replySelection?.model && { model: config.replySelection.model }),
+          ...(config.replySelection?.effort && { effort: config.replySelection.effort }),
+          ...(config.replySelection?.permissionMode && {
+            permissionMode: config.replySelection.permissionMode,
+          }),
+          ...(config.provider && { provider: config.provider }),
+          ...(targetOverride?.provider && { provider: targetOverride.provider }),
+          ...(targetOverride?.model && { model: targetOverride.model }),
+          ...(targetOverride?.effort && { effort: targetOverride.effort }),
+          ...(targetOverride?.permissionMode && { permissionMode: targetOverride.permissionMode }),
+        };
+        const settings = Object.keys(inheritedSettings).length > 0 ? inheritedSettings : undefined;
+        const nextTitle = formatNextGenerationTitle(config.session.title, matter.title);
+
+        const { pierMcp, supportsPierMcp } = await resolveSuccessorPierMcp(
+          host,
+          agent,
+          deviceId,
+          config.session.pierMcp,
         );
+
+        const subtreeIds = await collectSubtreeIds(store, matter.id);
+        const [effectiveMemory, allOpen, allBindings, listed] = await Promise.all([
+          store.effectiveMemory(matter.id),
+          store.listDelegations({ onlyOpen: true }),
+          store.listBindings(matter.id),
+          host.listSessions().catch((error) => {
+            host.log?.('warn', 'pier.matters.succession_catalog_unavailable', {
+              matterId: matter.id,
+              code: error instanceof PierError ? error.code : 'catalog_failed',
+            });
+            return { sessions: [] as Session[], issues: [] };
+          }),
+        ]);
+        const sessionsById = new Map(listed.sessions.map((s) => [s.id, s]));
+        const childReceipts = new Map<string, DeliveryReceipt>();
+        for (const b of allBindings) {
+          if (b.receipt) childReceipts.set(b.sessionId, b.receipt);
+        }
+        const openDelegations = allOpen.filter(
+          (d) => d.supervisorSessionId === input.fromSessionId && subtreeIds.has(d.matterId),
+        );
+        const initialPrompt = buildSuccessorInitialPrompt({
+          matter,
+          fromSessionId: input.fromSessionId,
+          nextTitle,
+          toSessionHint: nextTitle,
+          memoryKeys: memoryPointers(effectiveMemory).memoryKeys,
+          memorySummaries: selectTopMemories(effectiveMemory),
+          openDelegations,
+          sessionsById,
+          childReceipts,
+          supportsPierMcp,
+          note: input.note,
+          ...(distillStatus === 'degraded' && {
+            degradedDistill: {
+              reason: degradedReason ?? 'distill_failed',
+              ...(fallbackSummary && { summary: fallbackSummary }),
+              externalInputObserved: externalObserved,
+            },
+          }),
+        });
+
+        const receipt = await host.createSession({
+          ...(deviceId && { deviceId }),
+          agent,
+          cwd,
+          text: initialPrompt,
+          requestId: createReqId,
+          ...(pierMcp && { pierMcp }),
+          ...(settings && { settings }),
+          pluginData: {
+            matters: {
+              matterId: matter.id,
+              role: 'coordinator',
+              contextMode: 'collaborate',
+            },
+          },
+          ...(input.request !== undefined && { request: input.request }),
+          callerSessionId: input.fromSessionId,
+        });
+        toSessionId = receipt.sessionId;
+        if (!toSessionId) {
+          throw new PierError(
+            'succession_create_failed',
+            '创建新一代主控会话失败，未返回有效会话 ID。',
+            500,
+          );
+        }
       }
 
       // Step 3: Atomic coordinator handover (notify: false because Gen-N+1 already got its handover card).
-      const handoverResult = await executeCoordinatorHandover({ store, host, wake }, matter.id, {
-        toSessionId,
-        fromSessionId: input.fromSessionId,
-        note: input.note,
-        notify: false,
-        requestId: input.requestId,
-      });
+      // Preserve createdSessionId on any handover failure so retries resume handover without duplicating createSession.
+      let handoverResult: Awaited<ReturnType<typeof executeCoordinatorHandover>>;
+      try {
+        handoverResult = await executeCoordinatorHandover({ store, host, wake }, matter.id, {
+          toSessionId,
+          fromSessionId: input.fromSessionId,
+          note: input.note,
+          notify: false,
+          requestId: input.requestId,
+        });
+      } catch (error) {
+        const existingDetails =
+          error instanceof PierError && error.details && typeof error.details === 'object'
+            ? (error.details as Record<string, unknown>)
+            : {};
+        if (error instanceof PierError) {
+          throw new PierError(error.code, error.message, error.status, error.severity, {
+            ...existingDetails,
+            createdSessionId: toSessionId,
+          });
+        }
+        throw new PierError(
+          'succession_handover_failed',
+          error instanceof Error ? error.message : String(error),
+          500,
+          undefined,
+          { createdSessionId: toSessionId },
+        );
+      }
 
       return {
         fromSessionId: input.fromSessionId,

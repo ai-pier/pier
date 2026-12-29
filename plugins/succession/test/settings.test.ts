@@ -4,6 +4,7 @@ import { defaultSuccessionPolicy, policyPatchSchema } from '../src/model.ts';
 import { mergePolicyPatch } from '../src/store-sqlite.ts';
 import { resolveSuccessionProfile } from '../src/strategy.ts';
 import {
+  actionErrorNote,
   degradedNote,
   failureNote,
   historyDegradation,
@@ -267,4 +268,14 @@ test('failureNote formats known handover error codes in ZH/EN and never leaks st
   );
   assert.doesNotMatch(unknownZh, /sk-123456|\/data00\/|unexpected_internal_boom/);
   assert.doesNotMatch(unknownEn, /sk-123456|\/data00\/|unexpected_internal_boom|[\u4e00-\u9fff]/);
+
+  // P1-3: actionErrorNote only uses whitelisted error codes and never renders raw Error.message
+  const leaked = new Error('HTTP 502 Bad Gateway at /var/lib/pier/secret.key?token=abc_secret_999');
+  const safeZh = actionErrorNote(leaked, false);
+  const safeEn = actionErrorNote(leaked, true);
+  assert.doesNotMatch(safeZh, /502|\/var\/lib|secret\.key|abc_secret_999/);
+  assert.doesNotMatch(safeEn, /502|\/var\/lib|secret\.key|abc_secret_999|[\u4e00-\u9fff]/);
+  const knownErr = Object.assign(new Error('raw /internal/path'), { code: 'forbidden' });
+  assert.match(actionErrorNote(knownErr, false), /无权/);
+  assert.doesNotMatch(actionErrorNote(knownErr, false), /\/internal\/path/);
 });

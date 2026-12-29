@@ -10,9 +10,12 @@ import {
   clearProposalSchedule,
   emitRetirementRemindedEvent,
   evaluateSessionFailureBackoff,
+  findEarliestDueTimestamp,
+  isDueProposalBlockedByBackoff,
   readSessionActivityMap,
   readSessionUpdatedAtMap,
   recoverStuckExecutingProposals,
+  refreshActiveProposalRecord,
   resolveCandidateIdentity,
   reviewProposalSchedule,
 } from './engine-backoff.ts';
@@ -32,6 +35,7 @@ export { resolveCandidateIdentity };
 
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 const MIN_TIMER_DELAY_MS = 25;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const FAILURE_BACKOFF_LOOKBACK = 20;
 
 export class SuccessionEngine {
@@ -106,7 +110,10 @@ export class SuccessionEngine {
 
   private scheduleTimerAt(dueAtMs: number): void {
     if (this.closed) return;
-    const delayMs = Math.max(MIN_TIMER_DELAY_MS, dueAtMs - this.now());
+    const delayMs = Math.min(
+      MAX_TIMER_DELAY_MS,
+      Math.max(MIN_TIMER_DELAY_MS, dueAtMs - this.now()),
+    );
     if (this.nextTimer && this.nextTimerDueAt !== null && this.nextTimerDueAt <= dueAtMs) {
       return;
     }
@@ -129,18 +136,8 @@ export class SuccessionEngine {
   async armNextTimer(): Promise<void> {
     if (this.closed) return;
     const open = await this.store.listProposals({ statuses: ['reminded', 'snoozed'] });
-    if (open.length === 0) {
-      this.clearNextTimer();
-      return;
-    }
-    let earliest = Number.POSITIVE_INFINITY;
-    for (const p of open) {
-      const targetIso = p.status === 'snoozed' ? p.snoozedUntil : p.autoExecuteAt;
-      if (!targetIso) continue;
-      const ms = Date.parse(targetIso);
-      if (!Number.isNaN(ms) && ms < earliest) earliest = ms;
-    }
-    if (Number.isFinite(earliest)) {
+    const earliest = findEarliestDueTimestamp(open);
+    if (earliest !== undefined) {
       this.clearNextTimer();
       this.scheduleTimerAt(earliest);
     } else {
@@ -264,66 +261,64 @@ export class SuccessionEngine {
         : null;
 
     if (existing) {
-      const reopen = existing.status === 'snoozed';
-      if (reopen && existing.snoozedUntil && Date.parse(existing.snoozedUntil) > nowMs) {
-        return undefined;
-      }
-      const updated = await this.store.updateProposal(existing.id, {
-        ...(reopen && { status: 'reminded', snoozedUntil: null }),
+      return refreshActiveProposalRecord({
+        store: this.store,
+        host: this.host,
+        existing,
+        resolved,
+        evaluation,
+        autoExecuteAt,
+        healthSnapshot,
+        nowMs,
+        nowIso,
+      });
+    }
+
+    // Atomically enforce single active proposal per session, skip guard, and failure backoff
+    // inside the store transaction so concurrent evaluateSession calls never create duplicates.
+    const created = await this.store.createAutoProposalIfEligible(
+      {
+        id: randomUUID(),
+        sessionId: candidate.sessionId,
+        groupId: candidate.groupId,
+        groupTitle: candidate.groupTitle,
+        ...(candidate.ownerId && { ownerId: candidate.ownerId }),
+        reason: 'auto_retirement',
         profileId: resolved.profile.id,
         profileMode: resolved.mode,
         calibrationStatus: resolved.calibrationStatus,
-        autoExecuteAt:
-          !reopen && autoExecuteAt ? (existing.autoExecuteAt ?? autoExecuteAt) : autoExecuteAt,
         triggeredReasons: evaluation.reasons,
         healthSnapshot,
-        updatedAt: nowIso,
+        remindedAt: nowIso,
+        autoExecuteAt,
+        executionRequestId: randomUUID(),
+        createdAt: nowIso,
+      },
+      {
+        nowMs,
+        lookbackLimit: FAILURE_BACKOFF_LOOKBACK,
+        isBackoffActive: (recent, ts) => Boolean(evaluateSessionFailureBackoff(recent, ts)?.active),
+      },
+    );
+    if (created.status === 'active_exists') {
+      if (created.proposal.status === 'executing') return undefined;
+      return refreshActiveProposalRecord({
+        store: this.store,
+        host: this.host,
+        existing: created.proposal,
+        resolved,
+        evaluation,
+        autoExecuteAt,
+        healthSnapshot,
+        nowMs,
+        nowIso,
       });
-      if (reopen && updated) {
-        emitRetirementRemindedEvent(this.host, updated);
-        this.host.notifyWorkspaceChange();
-        return updated;
-      }
-      return undefined;
     }
+    if (created.status !== 'created') return undefined;
 
-    // Do not spam a new proposal if the user already explicitly skipped this session recently.
-    const recentSkipped = await this.store.listProposals({
-      sessionId: candidate.sessionId,
-      statuses: ['skipped'],
-      limit: 1,
-    });
-    if (recentSkipped.length > 0) return undefined;
-
-    // Respect persistent failure backoff so a failed cutover stays visible in the UI
-    // instead of being overwritten 1 minute later by a fresh `reminded` proposal loop.
-    const recentForSession = await this.store.listProposals({
-      sessionId: candidate.sessionId,
-      limit: FAILURE_BACKOFF_LOOKBACK,
-    });
-    const backoff = evaluateSessionFailureBackoff(recentForSession, nowMs);
-    if (backoff?.active) return undefined;
-
-    const proposal = await this.store.createProposal({
-      id: randomUUID(),
-      sessionId: candidate.sessionId,
-      groupId: candidate.groupId,
-      groupTitle: candidate.groupTitle,
-      ...(candidate.ownerId && { ownerId: candidate.ownerId }),
-      reason: 'auto_retirement',
-      profileId: resolved.profile.id,
-      profileMode: resolved.mode,
-      calibrationStatus: resolved.calibrationStatus,
-      triggeredReasons: evaluation.reasons,
-      healthSnapshot,
-      remindedAt: nowIso,
-      autoExecuteAt,
-      executionRequestId: randomUUID(),
-      createdAt: nowIso,
-    });
-    emitRetirementRemindedEvent(this.host, proposal);
+    emitRetirementRemindedEvent(this.host, created.proposal);
     this.host.notifyWorkspaceChange();
-    return proposal;
+    return created.proposal;
   }
 
   async processDueProposals(): Promise<void> {
@@ -420,6 +415,13 @@ export class SuccessionEngine {
         continue;
       }
 
+      // Re-verify persisted session backoff & state before executing unattended.
+      if (
+        await isDueProposalBlockedByBackoff(this.store, proposal, nowMs, FAILURE_BACKOFF_LOOKBACK)
+      ) {
+        continue;
+      }
+
       await this.executeProposalInternal(proposal, {
         distillBeforeCutover: resolved.distillBeforeCutover,
         distillTimeoutMs: policy.distillTimeoutMs,
@@ -477,8 +479,16 @@ export class SuccessionEngine {
     }
     const nowIso = new Date(this.now()).toISOString();
     const existing = await this.store.getActiveProposalForSession(sessionId);
+    let resumableFailed: SuccessionProposal | undefined;
+    if (!existing) {
+      const [latest] = await this.store.listProposals({ sessionId, limit: 1 });
+      if (latest?.status === 'failed' && latest.toSessionId) {
+        resumableFailed = latest;
+      }
+    }
     const proposal =
       existing ??
+      resumableFailed ??
       (await this.store.createProposal({
         id: randomUUID(),
         sessionId: candidate.sessionId,

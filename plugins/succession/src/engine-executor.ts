@@ -7,8 +7,16 @@ import type {
   SessionSuccessionTargetOverride,
   SessionSuccessionVerificationReceipt,
 } from '@ai-pier/core/plugin';
-import type { SuccessionProposal } from './model.ts';
+import type { SuccessionProposal, SuccessionProposalStatus } from './model.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
+
+function extractCreatedSessionId(error: unknown): string | undefined {
+  if (!(error instanceof PierError) || !error.details || typeof error.details !== 'object') {
+    return undefined;
+  }
+  const raw = (error.details as Record<string, unknown>).createdSessionId;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
 
 export async function verifySuccessionSafe(
   host: PierPluginServerHost,
@@ -67,15 +75,17 @@ export async function executeSuccessionProposal(
   if (executingIds.has(proposal.id)) {
     return (await store.getProposal(proposal.id)) ?? proposal;
   }
-  const retryingFailed = proposal.status === 'failed';
-  const claimed = await store.claimProposalForExecution(
-    proposal.id,
-    ['reminded', 'snoozed', 'failed'],
-    {
-      nowIso: new Date(now()).toISOString(),
-      ...(retryingFailed && { resetExecutionRequestId: randomUUID() }),
-    },
-  );
+  // CAS claim against both live DB status and the snapshot's executionRequestId:
+  // - Stale 'reminded'/'snoozed' snapshots can NEVER claim a row that already transitioned to 'failed'.
+  // - Explicit retries of a 'failed' proposal rotate executionRequestId in SQL ONLY when to_session_id IS NULL,
+  //   so a handover failure after createSession resumes the already-created successor without duplicating it.
+  const expectedStatuses: readonly SuccessionProposalStatus[] =
+    proposal.status === 'failed' ? ['failed'] : ['reminded', 'snoozed'];
+  const claimed = await store.claimProposalForExecution(proposal.id, expectedStatuses, {
+    nowIso: new Date(now()).toISOString(),
+    expectedExecutionRequestId: proposal.executionRequestId,
+    ...(proposal.status === 'failed' && { resetExecutionRequestId: randomUUID() }),
+  });
   if (!claimed) {
     return (await store.getProposal(proposal.id)) ?? proposal;
   }
@@ -174,11 +184,18 @@ export async function executeSuccessionProposal(
   } catch (error) {
     const errorCode = error instanceof PierError ? error.code : 'succession_failed';
     const errorMessage = error instanceof Error ? error.message : String(error);
+    const createdSessionId = extractCreatedSessionId(error) ?? claimed.toSessionId;
+    const prevCode = (claimed.errorCode ?? '').trim().toLowerCase();
+    const nextCode = errorCode.trim().toLowerCase();
+    const nextFailureCount =
+      prevCode && prevCode === nextCode ? (claimed.failureCount ?? 0) + 1 : 1;
     const failedAt = new Date(now()).toISOString();
     const failed = await store.updateProposal(claimed.id, {
       status: 'failed',
+      ...(createdSessionId && { toSessionId: createdSessionId }),
       errorCode,
       errorMessage,
+      failureCount: nextFailureCount,
       updatedAt: failedAt,
       completedAt: failedAt,
     });
@@ -186,6 +203,7 @@ export async function executeSuccessionProposal(
       proposalId: claimed.id,
       sessionId: claimed.sessionId,
       code: errorCode,
+      failureCount: nextFailureCount,
     });
     host.notifyWorkspaceChange();
     return failed ?? claimed;

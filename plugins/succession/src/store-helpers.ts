@@ -1,0 +1,167 @@
+import { join } from 'node:path';
+import type { SessionSuccessionDistillStatus } from '@ai-pier/core/plugin';
+import {
+  DEFAULT_SUCCESSION_THRESHOLDS,
+  cloneDefaultProfiles,
+  cloneGroupOverrides,
+  type SuccessionCalibrationStatus,
+  type SuccessionPolicy,
+  type SuccessionPolicyPatch,
+  type SuccessionProfileMode,
+  type SuccessionProposal,
+  type SuccessionProposalStatus,
+} from './model.ts';
+
+export type ProposalRow = {
+  id: string;
+  seq?: number | string | null;
+  session_id: string;
+  group_id: string;
+  group_title: string;
+  owner_id: string | null;
+  status: string;
+  reason: string;
+  profile_id?: string | null;
+  profile_mode?: string | null;
+  calibration_status?: string | null;
+  triggered_reasons_json: string;
+  health_snapshot_json: string | null;
+  reminded_at: string;
+  auto_execute_at: string | null;
+  snoozed_until: string | null;
+  execution_request_id: string;
+  to_session_id: string | null;
+  distilled: number | boolean | null;
+  distill_status?: string | null;
+  degraded_reason?: string | null;
+  fallback_summary_used?: number | boolean | null;
+  transferred_work_count: number | null;
+  rebound_directory_count: number | null;
+  verification_receipt_json: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  failure_count?: number | string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+};
+
+export function resolveSuccessionDataDir(stateDir: string): string {
+  return join(stateDir, 'plugins', 'succession');
+}
+
+export function successionDatabaseFile(stateDir: string): string {
+  return join(resolveSuccessionDataDir(stateDir), 'succession.sqlite');
+}
+
+export function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function mergePolicyPatch(
+  current: SuccessionPolicy,
+  patch: SuccessionPolicyPatch,
+  nowIso: string,
+): SuccessionPolicy {
+  return {
+    autoEnabled: patch.autoEnabled ?? current.autoEnabled,
+    graceMinutes: patch.graceMinutes ?? current.graceMinutes,
+    quietWindowMinutes: patch.quietWindowMinutes ?? current.quietWindowMinutes,
+    distillBeforeCutover: patch.distillBeforeCutover ?? current.distillBeforeCutover,
+    distillTimeoutMs: patch.distillTimeoutMs ?? current.distillTimeoutMs,
+    snoozeDefaultMinutes: patch.snoozeDefaultMinutes ?? current.snoozeDefaultMinutes,
+    exemptGroupIds: patch.exemptGroupIds
+      ? [...new Set(patch.exemptGroupIds.map((g) => g.trim()).filter(Boolean))]
+      : [...current.exemptGroupIds],
+    thresholds: {
+      ...DEFAULT_SUCCESSION_THRESHOLDS,
+      ...current.thresholds,
+      ...(patch.thresholds ?? {}),
+    },
+    profiles: patch.profiles
+      ? patch.profiles.map((p) => ({
+          ...p,
+          ...(p.thresholds && { thresholds: { ...p.thresholds } }),
+        }))
+      : current.profiles.length > 0
+        ? current.profiles.map((p) => ({
+            ...p,
+            ...(p.thresholds && { thresholds: { ...p.thresholds } }),
+          }))
+        : cloneDefaultProfiles(),
+    groupOverrides: patch.groupOverrides
+      ? cloneGroupOverrides(patch.groupOverrides)
+      : cloneGroupOverrides(current.groupOverrides),
+    updatedAt: nowIso,
+  };
+}
+
+export function mapProposalRow(row: ProposalRow): SuccessionProposal {
+  const failureCount =
+    row.failure_count !== null && row.failure_count !== undefined
+      ? Number(row.failure_count)
+      : undefined;
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    groupId: row.group_id,
+    groupTitle: row.group_title,
+    ...(row.owner_id ? { ownerId: row.owner_id } : {}),
+    status: row.status as SuccessionProposalStatus,
+    reason: row.reason as SuccessionProposal['reason'],
+    ...(row.profile_id ? { profileId: row.profile_id } : {}),
+    ...(row.profile_mode ? { profileMode: row.profile_mode as SuccessionProfileMode } : {}),
+    ...(row.calibration_status
+      ? { calibrationStatus: row.calibration_status as SuccessionCalibrationStatus }
+      : {}),
+    triggeredReasons: parseJsonSafe<string[]>(row.triggered_reasons_json, []),
+    ...(row.health_snapshot_json
+      ? {
+          healthSnapshot: parseJsonSafe<SuccessionProposal['healthSnapshot']>(
+            row.health_snapshot_json,
+            undefined,
+          ),
+        }
+      : {}),
+    remindedAt: row.reminded_at,
+    autoExecuteAt: row.auto_execute_at ?? null,
+    ...(row.snoozed_until ? { snoozedUntil: row.snoozed_until } : {}),
+    executionRequestId: row.execution_request_id,
+    ...(row.to_session_id ? { toSessionId: row.to_session_id } : {}),
+    ...(row.distilled !== null && row.distilled !== undefined
+      ? { distilled: Boolean(row.distilled) }
+      : {}),
+    ...(row.distill_status
+      ? { distillStatus: row.distill_status as SessionSuccessionDistillStatus }
+      : {}),
+    ...(row.degraded_reason ? { degradedReason: row.degraded_reason } : {}),
+    ...(row.fallback_summary_used !== null && row.fallback_summary_used !== undefined
+      ? { fallbackSummaryUsed: Boolean(row.fallback_summary_used) }
+      : {}),
+    ...(row.transferred_work_count !== null && row.transferred_work_count !== undefined
+      ? { transferredWorkCount: Number(row.transferred_work_count) }
+      : {}),
+    ...(row.rebound_directory_count !== null && row.rebound_directory_count !== undefined
+      ? { reboundDirectoryCount: Number(row.rebound_directory_count) }
+      : {}),
+    ...(row.verification_receipt_json
+      ? {
+          verificationReceipt: parseJsonSafe<SuccessionProposal['verificationReceipt']>(
+            row.verification_receipt_json,
+            undefined,
+          ),
+        }
+      : {}),
+    ...(row.error_code ? { errorCode: row.error_code } : {}),
+    ...(row.error_message ? { errorMessage: row.error_message } : {}),
+    ...(failureCount !== undefined && failureCount > 0 ? { failureCount } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    ...(row.completed_at ? { completedAt: row.completed_at } : {}),
+  };
+}
