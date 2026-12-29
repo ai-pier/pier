@@ -2,6 +2,7 @@ import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import * as M from './model.ts';
 import { BriefingCollector, DEFAULT_OWNER_ID } from './collector.ts';
+import { CoordinatorMutex } from './coordinator-mutex.ts';
 import { BriefingDigestRunner, type DigestRunResult } from './digest-runner.ts';
 import { BriefingScheduler } from './scheduler.ts';
 import * as coordOps from './service-coordinators.ts';
@@ -24,6 +25,7 @@ export class BriefingService {
   readonly digestRunner: BriefingDigestRunner;
   readonly triageQueue: TriageQueueRunner;
   readonly scheduler: BriefingScheduler;
+  private readonly coordinatorMutex = new CoordinatorMutex();
   private readonly onboardingBacklogMs?: number;
   private readonly now: () => number;
 
@@ -38,6 +40,7 @@ export class BriefingService {
     this.now = options.now ?? (() => Date.now());
     this.digestRunner = new BriefingDigestRunner(host, store, {
       digestTimeoutMs: options.digestTimeoutMs,
+      coordinatorMutex: this.coordinatorMutex,
     });
     this.triageQueue = new TriageQueueRunner(
       store,
@@ -53,6 +56,9 @@ export class BriefingService {
           });
           return {
             ok: res.ok,
+            ...(res.terminalBlocked && { terminalBlocked: true }),
+            ...(res.blockedItemIds && { blockedItemIds: res.blockedItemIds }),
+            ...(res.blockedError && { blockedError: res.blockedError }),
             ...(res.error && { error: res.error }),
             ...(res.errorCode && { errorCode: res.errorCode }),
           };
@@ -132,6 +138,7 @@ export class BriefingService {
       digestRunner: this.digestRunner,
       triageQueue: this.triageQueue,
       scheduler: this.scheduler,
+      coordinatorMutex: this.coordinatorMutex,
       now: this.now,
       readTopologyOverviewSafe: () => statusOps.readTopologyOverviewSafe(this.host),
       assertSessionAccess: (req, action, sessionId) =>
@@ -338,47 +345,40 @@ export class BriefingService {
     );
   }
 
-  private async updateOwnerPrefs(
+  private updateOwnerPrefs(
     request: unknown,
-    mutate: (
-      prefs: Awaited<ReturnType<BriefingStoreLike['getOwnerPrefs']>>,
-      nowIso: string,
-    ) => { overviewEnabled?: boolean; hintDismissedAt?: string | undefined },
+    mutate: (p: M.BriefingOwnerPrefs, nowIso: string) => Partial<M.BriefingOwnerPrefs>,
   ): Promise<void> {
-    await this.withOwner(request, 'write', async (ownerId) => {
-      const nowIso = new Date(this.now()).toISOString();
-      const prefs = await this.store.getOwnerPrefs(ownerId);
-      await this.store.saveOwnerPrefs({ ...prefs, ...mutate(prefs, nowIso), updatedAt: nowIso });
-      this.host.notifyWorkspaceChange();
-    });
+    return this.withOwner(request, 'write', (ownerId) =>
+      statusOps.mutateOwnerPrefs({
+        host: this.host,
+        store: this.store,
+        ownerId,
+        nowIso: new Date(this.now()).toISOString(),
+        mutate,
+      }),
+    );
   }
 
-  async dismissOnboardingHint(
-    request: unknown,
-  ): Promise<{ onboardingHint: M.BriefingOnboardingHint }> {
-    await this.updateOwnerPrefs(request, (p, nowIso) => ({
+  async dismissOnboardingHint(req: unknown): Promise<{ onboardingHint: M.BriefingOnboardingHint }> {
+    await this.updateOwnerPrefs(req, (p, nowIso) => ({
       hintDismissedAt: p.hintDismissedAt ?? nowIso,
     }));
-    return { onboardingHint: (await this.getStatus(request)).onboardingHint };
+    return { onboardingHint: (await this.getStatus(req)).onboardingHint };
   }
 
-  activateOverview(request: unknown): Promise<M.BriefingStatusSnapshot> {
-    return this.setOverviewVisibility(request, true);
+  activateOverview(req: unknown): Promise<M.BriefingStatusSnapshot> {
+    return this.setOverviewVisibility(req, true);
   }
 
-  async setOverviewVisibility(
-    request: unknown,
-    enabled: boolean,
-  ): Promise<M.BriefingStatusSnapshot> {
-    await this.updateOwnerPrefs(request, () => ({ overviewEnabled: enabled }));
-    return this.getStatus(request);
+  async setOverviewVisibility(req: unknown, enabled: boolean): Promise<M.BriefingStatusSnapshot> {
+    await this.updateOwnerPrefs(req, () => ({ overviewEnabled: enabled }));
+    return this.getStatus(req);
   }
 
-  async resetOnboardingHint(
-    request: unknown,
-  ): Promise<{ onboardingHint: M.BriefingOnboardingHint }> {
-    await this.updateOwnerPrefs(request, () => ({ hintDismissedAt: undefined }));
-    return { onboardingHint: (await this.getStatus(request)).onboardingHint };
+  async resetOnboardingHint(req: unknown): Promise<{ onboardingHint: M.BriefingOnboardingHint }> {
+    await this.updateOwnerPrefs(req, () => ({ hintDismissedAt: undefined }));
+    return { onboardingHint: (await this.getStatus(req)).onboardingHint };
   }
 
   listItems(

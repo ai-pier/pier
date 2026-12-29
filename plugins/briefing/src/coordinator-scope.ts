@@ -62,6 +62,7 @@ const FAIL_CLOSED_SCOPE: BriefingCoordinatorScope = {
 export interface ParsedCoordinatorScopeResult {
   scope: BriefingCoordinatorScope;
   corrupted: boolean;
+  parseError?: string;
 }
 
 /**
@@ -77,18 +78,29 @@ export function parseCoordinatorScopeJsonStrict(raw?: string | null): ParsedCoor
   }
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] }, corrupted: true };
+    return {
+      scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] },
+      corrupted: true,
+      parseError: 'empty_scope_json',
+    };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed) as unknown;
   } catch (err) {
-    void err;
-    return { scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] }, corrupted: true };
+    return {
+      scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] },
+      corrupted: true,
+      parseError: err instanceof Error ? err.message : String(err),
+    };
   }
   const validated = briefingCoordinatorScopeSchema.safeParse(parsed);
   if (!validated.success) {
-    return { scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] }, corrupted: true };
+    return {
+      scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] },
+      corrupted: true,
+      parseError: validated.error.issues.map((i) => i.message).join('; '),
+    };
   }
   return { scope: validated.data, corrupted: false };
 }

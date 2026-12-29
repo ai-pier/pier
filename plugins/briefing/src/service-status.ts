@@ -148,6 +148,25 @@ function mergeQueueSnapshots(
   };
 }
 
+export async function mutateOwnerPrefs(input: {
+  host: PierPluginServerHost;
+  store: BriefingStoreLike;
+  ownerId: string;
+  nowIso: string;
+  mutate: (
+    prefs: BriefingOwnerPrefs,
+    nowIso: string,
+  ) => { overviewEnabled?: boolean; hintDismissedAt?: string | undefined };
+}): Promise<void> {
+  const prefs = await input.store.getOwnerPrefs(input.ownerId);
+  await input.store.saveOwnerPrefs({
+    ...prefs,
+    ...input.mutate(prefs, input.nowIso),
+    updatedAt: input.nowIso,
+  });
+  input.host.notifyWorkspaceChange();
+}
+
 export async function buildBriefingStatusSnapshot(input: {
   host: PierPluginServerHost;
   store: BriefingStoreLike;

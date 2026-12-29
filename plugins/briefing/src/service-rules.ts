@@ -24,6 +24,7 @@ import {
   type TriageBatchPayload,
 } from './model.ts';
 import type { BriefingCollector } from './collector.ts';
+import type { CoordinatorMutex } from './coordinator-mutex.ts';
 import type { BriefingDigestRunner, DigestRunResult } from './digest-runner.ts';
 import type { BriefingScheduler } from './scheduler.ts';
 import {
@@ -41,6 +42,7 @@ export interface RulesServiceDeps {
   digestRunner: BriefingDigestRunner;
   triageQueue: TriageQueueRunner;
   scheduler: BriefingScheduler;
+  coordinatorMutex: CoordinatorMutex;
   now: () => number;
   readTopologyOverviewSafe: () => Promise<{
     hasProvider: boolean;
@@ -409,34 +411,36 @@ export async function updateScopedCoordinator(
   id: string,
   patch: BriefingCoordinatorPatch,
 ): Promise<BriefingCoordinator> {
-  const prev = await deps.store.getCoordinator(ownerId, id);
-  if (!prev) throw new PierError('not_found', `总控实例不存在（${id}）。`, 404);
-  const next = await applyCoordinatorPatch({
-    base: prev,
-    patch,
-    assertSessionAccess: (sessionId) => deps.assertSessionAccess(request, 'reply', sessionId),
-  });
-  const saved = await deps.store.saveCoordinator(next);
-  const nowIso = new Date(deps.now()).toISOString();
-  const prefs = await deps.store.getOwnerPrefs(ownerId);
-  if (patch.setAsDefault || (saved.enabled && !prefs.overviewEnabled)) {
-    await deps.store.saveOwnerPrefs({
-      ...prefs,
-      ...(saved.enabled && { overviewEnabled: true }),
-      ...(patch.setAsDefault && { defaultCoordinatorId: saved.id }),
-      updatedAt: nowIso,
+  return deps.coordinatorMutex.runExclusive(`${ownerId}::${id}`, async () => {
+    const prev = await deps.store.getCoordinator(ownerId, id);
+    if (!prev) throw new PierError('not_found', `总控实例不存在（${id}）。`, 404);
+    const next = await applyCoordinatorPatch({
+      base: prev,
+      patch,
+      assertSessionAccess: (sessionId) => deps.assertSessionAccess(request, 'reply', sessionId),
     });
-  }
-  if (!saved.enabled || saved.scopeCorrupted || saved.deterministicOnly) {
-    deps.scheduler.cancelDebounce(saved.id);
-    deps.triageQueue.cancelCoordinator(ownerId, saved.id);
-  } else if (saved.coordinatorSessionId) {
-    await deps.store.rebindUnassignedTriageQueue(ownerId, saved.id, nowIso, saved.scope);
-    await deps.triageQueue.scheduleCoordinator(ownerId, saved.id);
-  }
-  await deps.scheduler.rescheduleCoordinator(ownerId, saved.id);
-  deps.host.notifyWorkspaceChange();
-  return saved;
+    const saved = await deps.store.saveCoordinator(next);
+    const nowIso = new Date(deps.now()).toISOString();
+    const prefs = await deps.store.getOwnerPrefs(ownerId);
+    if (patch.setAsDefault || (saved.enabled && !prefs.overviewEnabled)) {
+      await deps.store.saveOwnerPrefs({
+        ...prefs,
+        ...(saved.enabled && { overviewEnabled: true }),
+        ...(patch.setAsDefault && { defaultCoordinatorId: saved.id }),
+        updatedAt: nowIso,
+      });
+    }
+    if (!saved.enabled || saved.scopeCorrupted || saved.deterministicOnly) {
+      deps.scheduler.cancelDebounce(saved.id);
+      deps.triageQueue.cancelCoordinator(ownerId, saved.id);
+    } else if (saved.coordinatorSessionId) {
+      await deps.store.rebindUnassignedTriageQueue(ownerId, saved.id, nowIso, saved.scope);
+      await deps.triageQueue.scheduleCoordinator(ownerId, saved.id);
+    }
+    await deps.scheduler.rescheduleCoordinator(ownerId, saved.id);
+    deps.host.notifyWorkspaceChange();
+    return saved;
+  });
 }
 
 export async function deleteScopedCoordinator(
@@ -444,21 +448,23 @@ export async function deleteScopedCoordinator(
   ownerId: string,
   id: string,
 ): Promise<{ deleted: boolean }> {
-  const deleted = await deps.store.deleteCoordinator(ownerId, id);
-  if (!deleted) throw new PierError('not_found', `总控实例不存在（${id}）。`, 404);
-  deps.scheduler.removeCoordinator(id);
-  deps.triageQueue.cancelCoordinator(ownerId, id);
-  const remaining = await deps.store.listCoordinators(ownerId);
-  const prefs = await deps.store.getOwnerPrefs(ownerId);
-  if (!prefs.defaultCoordinatorId && remaining[0]) {
-    await deps.store.saveOwnerPrefs({
-      ...prefs,
-      defaultCoordinatorId: remaining[0].id,
-      updatedAt: new Date(deps.now()).toISOString(),
-    });
-  }
-  deps.host.notifyWorkspaceChange();
-  return { deleted: true };
+  return deps.coordinatorMutex.runExclusive(`${ownerId}::${id}`, async () => {
+    const deleted = await deps.store.deleteCoordinator(ownerId, id);
+    if (!deleted) throw new PierError('not_found', `总控实例不存在（${id}）。`, 404);
+    deps.scheduler.removeCoordinator(id);
+    deps.triageQueue.cancelCoordinator(ownerId, id);
+    const remaining = await deps.store.listCoordinators(ownerId);
+    const prefs = await deps.store.getOwnerPrefs(ownerId);
+    if (!prefs.defaultCoordinatorId && remaining[0]) {
+      await deps.store.saveOwnerPrefs({
+        ...prefs,
+        defaultCoordinatorId: remaining[0].id,
+        updatedAt: new Date(deps.now()).toISOString(),
+      });
+    }
+    deps.host.notifyWorkspaceChange();
+    return { deleted: true };
+  });
 }
 
 export async function triggerScopedDigest(

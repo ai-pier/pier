@@ -12,6 +12,7 @@ import {
   type BriefingTriageQueueEntry,
 } from './model.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
+import { recoverStaleTriageQueueEntries } from './triage-queue-recovery.ts';
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const RETRY_BACKOFF_MS = [5_000, 15_000, 30_000] as const;
@@ -27,6 +28,9 @@ export interface TriageBatchExecutionContext {
 
 export interface TriageBatchExecutionResult {
   ok: boolean;
+  terminalBlocked?: boolean;
+  blockedItemIds?: string[];
+  blockedError?: string;
   error?: string;
   errorCode?: string;
 }
@@ -123,76 +127,11 @@ export class TriageQueueRunner {
   async start(): Promise<void> {
     if (this.closed) return;
     const nowIso = new Date(this.now()).toISOString();
-
-    if (this.callbacks.reconcileStaleDispatch) {
-      const staleEntries = await this.store.listStaleProcessingEntries();
-      const byBatch = new Map<string, BriefingTriageQueueEntry[]>();
-      for (const entry of staleEntries) {
-        if (!entry.batchId || !entry.dispatchRequestId) continue;
-        const groupKey = `${entry.ownerId}::${entry.coordinatorId}::${entry.batchId}`;
-        const list = byBatch.get(groupKey) ?? [];
-        list.push(entry);
-        byBatch.set(groupKey, list);
-      }
-
-      for (const entries of byBatch.values()) {
-        const first = entries[0]!;
-        let verdict: StaleDispatchReconcileResult = 'not_sent';
-        try {
-          verdict = await this.callbacks.reconcileStaleDispatch({
-            ownerId: first.ownerId,
-            coordinatorId: first.coordinatorId,
-            batchId: first.batchId!,
-            dispatchRequestId: first.dispatchRequestId!,
-            entries,
-          });
-        } catch {
-          verdict = 'already_sent_uncertain';
-        }
-        if (verdict === 'already_applied') {
-          await this.store.completeTriageBatch(
-            first.ownerId,
-            first.coordinatorId,
-            entries.map((e) => e.id),
-            nowIso,
-          );
-        } else if (
-          verdict === 'already_sent_uncertain' ||
-          verdict === 'reconciliation_unavailable'
-        ) {
-          const msg =
-            verdict === 'reconciliation_unavailable'
-              ? 'dispatch_reconciliation_unavailable: 宿主缺少操作对账能力，重启恢复已暂停自动重发，请核对目标会话后手动重试。'
-              : '重启前该批次已派发至目标会话，为防止重复发送已暂停自动重发，请核对目标会话或点击重试。';
-          await this.store.requeueOrFailTriageBatch(
-            first.ownerId,
-            first.coordinatorId,
-            entries.map((e) => e.id),
-            msg,
-            0,
-            nowIso,
-            nowIso,
-          );
-          for (const entry of entries) {
-            await this.store.updateItemTriage(first.ownerId, entry.itemId, {
-              triageStatus: 'failed',
-              triageError: msg,
-            });
-          }
-        }
-      }
-    }
-
-    const recovered = await this.store.recoverStaleProcessingTriage(
-      briefingLimits.maxTriageAttempts,
+    await recoverStaleTriageQueueEntries({
+      store: this.store,
       nowIso,
-    );
-    for (const failed of recovered.failedItemIds) {
-      await this.store.updateItemTriage(failed.ownerId, failed.itemId, {
-        triageStatus: 'failed',
-        triageError: '重启恢复后超过最大重试次数，请点击重试分拣。',
-      });
-    }
+      reconcileStaleDispatch: this.callbacks.reconcileStaleDispatch,
+    });
     const distinct = await this.store.listDistinctQueuedCoordinators();
     for (const { ownerId, coordinatorId } of distinct) {
       await this.scheduleCoordinator(ownerId, coordinatorId);
@@ -507,27 +446,74 @@ export class TriageQueueRunner {
       }
 
       const finishedIso = new Date(this.now()).toISOString();
-      if (execResult.ok) {
-        await this.store.completeTriageBatch(
+      const blockedSet = new Set(execResult.blockedItemIds ?? []);
+      const blockedQueueIds = activeEntries
+        .filter((e) => blockedSet.has(e.itemId))
+        .map((e) => e.id);
+      const remainingEntries = activeEntries.filter((e) => !blockedSet.has(e.itemId));
+
+      if (blockedQueueIds.length > 0) {
+        const blockErr =
+          execResult.blockedError || execResult.error || 'coordinator_scope_mismatch';
+        await this.store.requeueOrFailTriageBatch(
           ownerId,
           coordinatorId,
-          activeEntries.map((e) => e.id),
+          blockedQueueIds,
+          blockErr,
+          0,
+          finishedIso,
           finishedIso,
         );
+      }
+
+      if (execResult.terminalBlocked) {
+        const termErr = execResult.errorCode || execResult.error || 'coordinator_scope_mismatch';
+        if (remainingEntries.length > 0) {
+          await this.store.requeueOrFailTriageBatch(
+            ownerId,
+            coordinatorId,
+            remainingEntries.map((e) => e.id),
+            termErr,
+            0,
+            finishedIso,
+            finishedIso,
+          );
+          for (const entry of remainingEntries) {
+            await this.store.updateItemTriage(ownerId, entry.itemId, {
+              triageStatus: 'failed',
+              triageError: termErr,
+            });
+          }
+        }
+        this.lastBatchByKey.set(k, { batchId, lastError: termErr });
+        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+        return { claimed: activeEntries.length, ok: false, error: termErr };
+      }
+
+      if (execResult.ok) {
+        if (remainingEntries.length > 0) {
+          await this.store.completeTriageBatch(
+            ownerId,
+            coordinatorId,
+            remainingEntries.map((e) => e.id),
+            finishedIso,
+          );
+        }
         this.lastBatchByKey.set(k, { batchId });
         this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
         return { claimed: activeEntries.length, ok: true };
       }
 
       const errMsg = execResult.error || '目标会话分拣失败，请稍后重试。';
-      const maxAttemptsSeen = Math.max(...activeEntries.map((e) => e.attempts));
+      const retryEntries = remainingEntries.length > 0 ? remainingEntries : activeEntries;
+      const maxAttemptsSeen = Math.max(...retryEntries.map((e) => e.attempts));
       const backoffMs =
         RETRY_BACKOFF_MS[Math.min(Math.max(0, maxAttemptsSeen - 1), RETRY_BACKOFF_MS.length - 1)]!;
       const nextAvailableAt = new Date(this.now() + backoffMs).toISOString();
       const outcome = await this.store.requeueOrFailTriageBatch(
         ownerId,
         coordinatorId,
-        activeEntries.map((e) => e.id),
+        retryEntries.map((e) => e.id),
         errMsg,
         briefingLimits.maxTriageAttempts,
         nextAvailableAt,

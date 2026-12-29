@@ -23,6 +23,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import {
   BriefingCollector,
   BriefingDigestRunner,
+  BriefingService,
   buildTriageBatchPrompt,
   createBriefingPlugin,
   createDefaultBriefingCoordinator,
@@ -2357,5 +2358,462 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
     const stuckAfter = (await store.getItem('admin', stuckItem.item.id))!;
     assert.equal(stuckAfter.triageStatus, 'failed');
     assert.match(stuckAfter.triageError ?? '', /dispatch_reconciliation_unavailable/);
+  }
+});
+
+test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupting scope_json, or deleting coordinator during async readSession blocks B-group leak with 0 sends', async (t) => {
+  const nowIso = '2026-12-29T14:00:00.000Z';
+
+  const pglite = new PGlite();
+  t.after(() => pglite.close());
+  const pgSchema = 'briefing_r3_send_boundary';
+  const pgDb = createPgliteDbContext(pglite, pgSchema);
+  const pgStore = new PostgresBriefingStore(pgDb);
+  await pgStore.init();
+
+  const sqlDir = await mkdtemp(join(tmpdir(), 'pier-briefing-r3-boundary-'));
+  t.after(() => rm(sqlDir, { recursive: true, force: true }));
+  const sqlStore = new SqliteBriefingStore(sqlDir);
+  t.after(() => sqlStore.close());
+
+  for (const [label, store] of [
+    ['sqlite', sqlStore],
+    ['postgres', pgStore],
+  ] as const) {
+    let gateReadSession: (() => Promise<void>) | null = null;
+    let onReadSessionEntered: (() => void) | null = null;
+    const sentPrompts: Array<{ sessionId: string; text: string; requestId: string }> = [];
+    const repliesBySession: Record<
+      string,
+      Array<{ id: string; turnId: string; role: 'user' | 'assistant'; text: string }>
+    > = {
+      'sess-coord': [{ id: 'm0', turnId: 't0', role: 'assistant', text: 'ready' }],
+    };
+
+    let svcRef: BriefingService | null = null;
+    const stubHost = {
+      stateDir: sqlDir,
+      log() {},
+      notifyWorkspaceChange() {},
+      onEvent() {
+        return () => {};
+      },
+      onHumanSend() {
+        return () => {};
+      },
+      onHumanSendLifecycle() {
+        return () => {};
+      },
+      registerAttentionProvider() {},
+      getRequestPrincipal() {
+        return { role: 'admin' as const, id: 'admin' };
+      },
+      async authorizeResource() {
+        return true;
+      },
+      async authorizeSession() {
+        return true;
+      },
+      captureSubject() {
+        return undefined;
+      },
+      async listSessions() {
+        return {
+          sessions: [
+            {
+              id: 'sess-coord',
+              nativeId: 'sess-coord',
+              agent: 'codex' as const,
+              title: 'Coord',
+              cwd: '/tmp',
+              updatedAt: nowIso,
+              activity: { state: 'idle' as const },
+              archived: false,
+            },
+          ],
+        };
+      },
+      async listSessionsForRequest() {
+        return this.listSessions();
+      },
+      async readSession(sessionId: string) {
+        if (gateReadSession) {
+          const gate = gateReadSession;
+          gateReadSession = null;
+          onReadSessionEntered?.();
+          await gate();
+        }
+        return {
+          session: {
+            id: sessionId,
+            nativeId: sessionId,
+            agent: 'codex' as const,
+            title: 'Coord',
+            cwd: '/tmp',
+            updatedAt: nowIso,
+            activity: { state: 'idle' as const },
+            archived: false,
+          },
+          access: { mode: 'reply' as const },
+          messages: repliesBySession[sessionId] ?? [],
+        };
+      },
+      async sendSystemMessage(sessionId: string, text: string, requestId: string) {
+        sentPrompts.push({ sessionId, text, requestId });
+        const batchMatch = text.match(/分拣批次：(triage-[^\s（]+)/);
+        const msgIds = [...text.matchAll(/### messageId=([^\s|]+)/g)].map((m) => m[1]!);
+        const replyPayload = JSON.stringify({
+          ...(batchMatch ? { batchId: batchMatch[1] } : {}),
+          decisions: msgIds.map((messageId) => ({
+            messageId,
+            bucket: 'review',
+            reason: 'Triaged allowed items',
+          })),
+        });
+        const turnId = `turn-${sentPrompts.length}`;
+        repliesBySession[sessionId]!.push({
+          id: `reply-${sentPrompts.length}`,
+          turnId,
+          role: 'assistant',
+          text: '```json\n' + replyPayload + '\n```',
+        });
+        queueMicrotask(() => {
+          const coordId =
+            svcRef && text.match(/id=([^，）]+)/)?.[1] ? text.match(/id=([^，）]+)/)![1]! : '';
+          void svcRef?.digestRunner.notifyCoordinatorTurnCompleted(
+            'admin',
+            coordId,
+            sessionId,
+            turnId,
+          );
+        });
+        return { requestId, sessionId, status: 'delivered' as const, createdAt: nowIso };
+      },
+    };
+
+    const service = new BriefingService(
+      stubHost as unknown as ConstructorParameters<typeof BriefingService>[0],
+      store,
+      { digestTimeoutMs: 2000 },
+    );
+    svcRef = service;
+    t.after(() => {
+      service.scheduler.stop();
+      service.triageQueue.stop();
+      service.collector.stop();
+      service.digestRunner.close();
+    });
+
+    const fakeReq = {};
+
+    // Scenario 1: B-only batch blocked mid-readSession when PATCH narrows scope from all -> Group A
+    const coord1 = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `race-c1-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 0,
+      maxBatchSize: 10,
+    });
+    const itemB1 = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord1.id,
+        dedupeKey: `race-b1-${label}`,
+        sessionId: 'lead-b',
+        sessionTitle: 'Lead B',
+        groupId: 'grp-B',
+        turnId: 'tb-r1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Secret B1',
+        summary: 'Secret B1',
+        rawText: 'TOP_SECRET_GROUP_B_PAYLOAD_1',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord1.id,
+        sessionId: 'lead-b',
+        turnId: 'tb-r1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    let releaseRead!: () => void;
+    const enteredRead = new Promise<void>((resolve) => {
+      onReadSessionEntered = resolve;
+    });
+    gateReadSession = () =>
+      new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+
+    const flushP1 = service.triageQueue.flushNow('admin', coord1.id);
+    await enteredRead;
+    // Concurrently narrow scope to Group A ONLY while readSession is suspended!
+    await service.updateCoordinator(fakeReq, coord1.id, {
+      scope: { kind: 'groups', groupIds: ['grp-A'], includeDescendants: true },
+    });
+    releaseRead();
+    const flushRes1 = await flushP1;
+
+    assert.equal(flushRes1.ok, false);
+    assert.equal(
+      sentPrompts.length,
+      0,
+      `[${label}] B-group payload must NEVER reach sendSystemMessage after mid-flight scope narrowing`,
+    );
+    const b1After = (await store.getItem('admin', itemB1.item.id))!;
+    assert.equal(b1After.triageStatus, 'failed');
+    assert.equal(b1After.triageError, 'coordinator_scope_mismatch');
+    const q1After = await store.listTriageQueue('admin', coord1.id);
+    assert.equal(q1After[0]!.status, 'failed');
+
+    // Scenario 2: Mixed batch (A + B) narrowed to A mid-readSession -> ONLY A sent, B stripped & failed
+    const coord2 = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `race-c2-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 0,
+      maxBatchSize: 10,
+    });
+    const itemA2 = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord2.id,
+        dedupeKey: `race-a2-${label}`,
+        sessionId: 'lead-a',
+        sessionTitle: 'Lead A',
+        groupId: 'grp-A',
+        turnId: 'ta-r2',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Allowed A2',
+        summary: 'Allowed A2',
+        rawText: 'ALLOWED_GROUP_A_PAYLOAD_2',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord2.id,
+        sessionId: 'lead-a',
+        turnId: 'ta-r2',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const itemB2 = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord2.id,
+        dedupeKey: `race-b2-${label}`,
+        sessionId: 'lead-b',
+        sessionTitle: 'Lead B',
+        groupId: 'grp-B',
+        turnId: 'tb-r2',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Forbidden B2',
+        summary: 'Forbidden B2',
+        rawText: 'TOP_SECRET_GROUP_B_PAYLOAD_2',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord2.id,
+        sessionId: 'lead-b',
+        turnId: 'tb-r2',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    const enteredRead2 = new Promise<void>((resolve) => {
+      onReadSessionEntered = resolve;
+    });
+    gateReadSession = () =>
+      new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+
+    const flushP2 = service.triageQueue.flushNow('admin', coord2.id);
+    await enteredRead2;
+    await service.updateCoordinator(fakeReq, coord2.id, {
+      scope: { kind: 'groups', groupIds: ['grp-A'], includeDescendants: true },
+    });
+    releaseRead();
+    const flushRes2 = await flushP2;
+
+    assert.equal(flushRes2.ok, true);
+    assert.equal(sentPrompts.length, 1);
+    assert.match(sentPrompts[0]!.text, /ALLOWED_GROUP_A_PAYLOAD_2/);
+    assert.doesNotMatch(
+      sentPrompts[0]!.text,
+      /TOP_SECRET_GROUP_B_PAYLOAD_2/,
+      `[${label}] B-group text must be stripped before sendSystemMessage in mixed batch`,
+    );
+    assert.equal((await store.getItem('admin', itemA2.item.id))!.triageStatus, 'triaged');
+    const b2After = (await store.getItem('admin', itemB2.item.id))!;
+    assert.equal(b2After.triageStatus, 'failed');
+    assert.equal(b2After.triageError, 'coordinator_scope_mismatch');
+    const q2All = await store.listTriageQueue('admin', coord2.id);
+    assert.equal(q2All.find((q) => q.itemId === itemA2.item.id)!.status, 'done');
+    assert.equal(q2All.find((q) => q.itemId === itemB2.item.id)!.status, 'failed');
+
+    // Scenario 3: scope_json corrupted in DB mid-readSession -> 0 sends, failed/coordinator_scope_corrupted
+    const coord3 = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `race-c3-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 0,
+      maxBatchSize: 10,
+    });
+    const itemB3 = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord3.id,
+        dedupeKey: `race-b3-${label}`,
+        sessionId: 'lead-b',
+        sessionTitle: 'Lead B',
+        groupId: 'grp-B',
+        turnId: 'tb-r3',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Secret B3',
+        summary: 'Secret B3',
+        rawText: 'TOP_SECRET_GROUP_B_PAYLOAD_3',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord3.id,
+        sessionId: 'lead-b',
+        turnId: 'tb-r3',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    const enteredRead3 = new Promise<void>((resolve) => {
+      onReadSessionEntered = resolve;
+    });
+    gateReadSession = () =>
+      new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+    const sentBefore3 = sentPrompts.length;
+    const flushP3 = service.triageQueue.flushNow('admin', coord3.id);
+    await enteredRead3;
+    if (label === 'sqlite') {
+      const raw = new DatabaseSync(join(sqlDir, 'plugins', 'briefing', 'briefing.sqlite'));
+      raw.exec(
+        `UPDATE briefing_coordinators SET scope_json = '{broken-mid-flight' WHERE id = '${coord3.id}'`,
+      );
+      raw.close();
+    } else {
+      await pgDb.query(
+        `UPDATE "${pgSchema}"."pier_briefing_coordinators" SET scope_json = $1 WHERE id = $2`,
+        ['{broken-mid-flight', coord3.id],
+      );
+    }
+    releaseRead();
+    const flushRes3 = await flushP3;
+
+    assert.equal(flushRes3.ok, false);
+    assert.equal(
+      sentPrompts.length,
+      sentBefore3,
+      `[${label}] Corrupted scope_json mid-flight must produce 0 sends`,
+    );
+    const b3After = (await store.getItem('admin', itemB3.item.id))!;
+    assert.equal(b3After.triageStatus, 'failed');
+    assert.equal(b3After.triageError, 'coordinator_scope_corrupted');
+    assert.equal((await store.listTriageQueue('admin', coord3.id))[0]!.status, 'failed');
+
+    // Scenario 4: coordinator deleted mid-readSession -> 0 sends, failed/coordinator_not_found
+    const coord4 = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `race-c4-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 0,
+      maxBatchSize: 10,
+    });
+    const itemB4 = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord4.id,
+        dedupeKey: `race-b4-${label}`,
+        sessionId: 'lead-b',
+        sessionTitle: 'Lead B',
+        groupId: 'grp-B',
+        turnId: 'tb-r4',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Secret B4',
+        summary: 'Secret B4',
+        rawText: 'TOP_SECRET_GROUP_B_PAYLOAD_4',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord4.id,
+        sessionId: 'lead-b',
+        turnId: 'tb-r4',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    const enteredRead4 = new Promise<void>((resolve) => {
+      onReadSessionEntered = resolve;
+    });
+    gateReadSession = () =>
+      new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+    const sentBefore4 = sentPrompts.length;
+    const flushP4 = service.triageQueue.flushNow('admin', coord4.id);
+    await enteredRead4;
+    await service.deleteCoordinator(fakeReq, coord4.id);
+    releaseRead();
+    const flushRes4 = await flushP4;
+
+    assert.equal(flushRes4.ok, false);
+    assert.equal(
+      sentPrompts.length,
+      sentBefore4,
+      `[${label}] Deleted coordinator mid-flight must produce 0 sends`,
+    );
+    const b4After = (await store.getItem('admin', itemB4.item.id))!;
+    assert.equal(b4After.triageStatus, 'failed');
+    assert.equal(b4After.triageError, 'coordinator_not_found');
+    assert.equal((await store.listTriageQueue('admin', coord4.id))[0]!.status, 'failed');
   }
 });

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { parseAncestorGroupIdsFromMetadataJson } from './coordinator-mutex.ts';
 import {
   GLOBAL_COORDINATOR_ID,
   matchesCoordinatorScope,
@@ -392,23 +393,17 @@ export class SqliteBriefingInboxRepo {
     );
     const matchedItemIds: string[] = [];
     for (const row of unassignedItems) {
-      let ancestorGroupIds: string[] | undefined;
-      if (row.metadata_json) {
-        try {
-          const parsed = JSON.parse(row.metadata_json) as { ancestorGroupIds?: unknown };
-          if (Array.isArray(parsed.ancestorGroupIds)) {
-            ancestorGroupIds = parsed.ancestorGroupIds.filter(
-              (v): v is string => typeof v === 'string',
-            );
-          }
-        } catch (err) {
-          void err;
-        }
+      const meta = parseAncestorGroupIdsFromMetadataJson(row.metadata_json);
+      if (meta.parseError) {
+        console.warn(
+          `[pier.briefing] Skipped rebind for item=${row.id} due to malformed metadata_json: ${meta.parseError}`,
+        );
+        continue;
       }
       if (
         matchesCoordinatorScope(scope, {
           ...(row.group_id ? { groupId: row.group_id } : {}),
-          ...(ancestorGroupIds?.length ? { ancestorGroupIds } : {}),
+          ...(meta.ancestorGroupIds ? { ancestorGroupIds: meta.ancestorGroupIds } : {}),
         })
       ) {
         matchedItemIds.push(row.id);

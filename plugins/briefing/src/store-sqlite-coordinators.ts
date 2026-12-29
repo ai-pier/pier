@@ -254,13 +254,29 @@ export class SqliteBriefingCoordinatorRepo {
   deleteCoordinator(ownerId: string, id: string): boolean {
     const existing = this.getCoordinator(ownerId, id);
     if (!existing) return false;
+    const nowIso = new Date().toISOString();
     this.db.exec('BEGIN');
     try {
       this.db
-        .prepare('DELETE FROM briefing_triage_queue WHERE owner_id = ? AND coordinator_id = ?')
-        .run(ownerId, id);
+        .prepare(
+          `UPDATE briefing_triage_queue
+              SET status = 'failed', last_error = 'coordinator_not_found', updated_at = ?
+            WHERE owner_id = ? AND coordinator_id = ? AND status IN ('queued', 'processing')`,
+        )
+        .run(nowIso, ownerId, id);
       this.db
-        .prepare('DELETE FROM briefing_items WHERE owner_id = ? AND coordinator_id = ?')
+        .prepare(
+          `UPDATE briefing_items
+              SET triage_status = 'failed', triage_error = 'coordinator_not_found', updated_at = ?
+            WHERE owner_id = ? AND coordinator_id = ? AND source = 'lead_inbox'
+              AND status = 'open' AND triage_status IN ('pending', 'queued', 'triaging')`,
+        )
+        .run(nowIso, ownerId, id);
+      this.db
+        .prepare(
+          `DELETE FROM briefing_items
+            WHERE owner_id = ? AND coordinator_id = ? AND source != 'lead_inbox'`,
+        )
         .run(ownerId, id);
       this.db
         .prepare('DELETE FROM briefing_watermarks WHERE owner_id = ? AND coordinator_id = ?')
@@ -286,7 +302,7 @@ export class SqliteBriefingCoordinatorRepo {
               SET default_coordinator_id = NULL, updated_at = ?
             WHERE owner_id = ? AND default_coordinator_id = ?`,
         )
-        .run(new Date().toISOString(), ownerId, id);
+        .run(nowIso, ownerId, id);
       this.db.exec('COMMIT');
       return true;
     } catch (err) {

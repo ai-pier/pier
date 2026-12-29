@@ -243,6 +243,7 @@ export class PostgresBriefingCoordinatorRepo {
   }
 
   async deleteCoordinator(ownerId: string, id: string): Promise<boolean> {
+    const nowIso = new Date().toISOString();
     return this.db.transaction(async (tx) => {
       const check = await tx.query<{ id: string }>(
         `SELECT id FROM ${this.t.coordinators} WHERE owner_id = $1 AND id = $2`,
@@ -250,13 +251,23 @@ export class PostgresBriefingCoordinatorRepo {
       );
       if (check.rows.length === 0) return false;
       await tx.query(
-        `DELETE FROM ${this.t.triageQueue} WHERE owner_id = $1 AND coordinator_id = $2`,
+        `UPDATE ${this.t.triageQueue}
+            SET status = 'failed', last_error = 'coordinator_not_found', updated_at = $1
+          WHERE owner_id = $2 AND coordinator_id = $3 AND status IN ('queued', 'processing')`,
+        [nowIso, ownerId, id],
+      );
+      await tx.query(
+        `UPDATE ${this.t.items}
+            SET triage_status = 'failed', triage_error = 'coordinator_not_found', updated_at = $1
+          WHERE owner_id = $2 AND coordinator_id = $3 AND source = 'lead_inbox'
+            AND status = 'open' AND triage_status IN ('pending', 'queued', 'triaging')`,
+        [nowIso, ownerId, id],
+      );
+      await tx.query(
+        `DELETE FROM ${this.t.items}
+          WHERE owner_id = $1 AND coordinator_id = $2 AND source != 'lead_inbox'`,
         [ownerId, id],
       );
-      await tx.query(`DELETE FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2`, [
-        ownerId,
-        id,
-      ]);
       await tx.query(
         `DELETE FROM ${this.t.watermarks} WHERE owner_id = $1 AND coordinator_id = $2`,
         [ownerId, id],

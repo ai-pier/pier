@@ -219,7 +219,10 @@ export function rowToInboxRule(row: BriefingInboxRuleRow): InboxFilterRule {
     try {
       rawParsed = JSON.parse(row.config_json) as unknown;
     } catch (err) {
-      void err;
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[pier.briefing] Corrupted inbox rule config_json for rule=${row.id} owner=${row.owner_id}: ${reason}`,
+      );
       return makeCorruptedRule(row);
     }
   }

@@ -12,6 +12,7 @@ import {
   type TriageBatchPayload,
 } from './model.ts';
 import { extractLastAssistantConclusion } from './collector.ts';
+import { CoordinatorMutex, verifyLiveCoordinatorForSend } from './coordinator-mutex.ts';
 import {
   applyTriagePayloadRecord,
   type ActiveBatchRecord,
@@ -38,6 +39,7 @@ export interface DigestRunResult {
 
 export interface DigestRunnerOptions {
   digestTimeoutMs?: number;
+  coordinatorMutex?: CoordinatorMutex;
 }
 
 interface PendingCoordinatorTurn {
@@ -50,6 +52,7 @@ export class BriefingDigestRunner {
   private readonly host: PierPluginServerHost;
   private readonly store: BriefingStoreLike;
   private readonly digestTimeoutMs: number;
+  private readonly coordinatorMutex: CoordinatorMutex;
   private readonly pendingTurns = new Map<string, PendingCoordinatorTurn>();
   private readonly appliedByBatch = new Map<string, Set<string>>();
   private readonly activeBatches = new Map<string, ActiveBatchRecord>();
@@ -63,6 +66,7 @@ export class BriefingDigestRunner {
     this.host = host;
     this.store = store;
     this.digestTimeoutMs = Math.max(200, options.digestTimeoutMs ?? 60_000);
+    this.coordinatorMutex = options.coordinatorMutex ?? new CoordinatorMutex();
   }
 
   close(): void {
@@ -173,6 +177,9 @@ export class BriefingDigestRunner {
     appliedCount: number;
     missedCount: number;
     autoHandledCount: number;
+    terminalBlocked?: boolean;
+    blockedItemIds?: string[];
+    blockedError?: string;
     error?: string;
     errorCode?: string;
   }> {
@@ -246,77 +253,108 @@ export class BriefingDigestRunner {
         prefs.defaultCoordinatorId ?? (await this.store.listCoordinators(ownerId))[0]?.id ?? '';
     }
     const memories = await this.store.listMemories(ownerId, memoryCoordId);
-    const prompt = buildTriageBatchPrompt({ coordinator, batchId, memories, items });
     const requestId = input.dispatchRequestId || `briefing-triage-${randomUUID()}`;
-    const key = `${coordinator.id}:${sessionId}`;
-    this.appliedByBatch.set(batchId, new Set());
-    this.activeBatches.set(batchId, {
-      ownerId,
-      routeId: coordinator.id,
-      targetSessionId: sessionId,
-      itemIds: new Set(items.map((item) => item.id)),
-    });
-    let replyText = '';
 
-    const waitReply = new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingTurns.delete(key);
-        reject(
-          new PierError(
-            'digest_timeout',
-            `总控「${coordinator.name}」分拣超时（超过 ${Math.round(this.digestTimeoutMs / 1000)} 秒未返回结果），请检查模型通道或重试。`,
-            504,
-          ),
-        );
-      }, this.digestTimeoutMs);
-      timer.unref?.();
-      this.pendingTurns.set(key, { resolve, reject, timer });
-    });
-    // Synchronously observe waitReply BEFORE awaiting sendSystemMessage so an early
-    // timeout or turn_failed rejection can never escape as an unhandledRejection.
-    const replyOutcome = waitReply.then(
-      (text) => ({ ok: true as const, text }),
-      (error: unknown) => ({ ok: false as const, error }),
-    );
+    type BoundaryOutcome =
+      | {
+          aborted: true;
+          code: string;
+          blockedItemIds: string[];
+        }
+      | {
+          aborted: false;
+          liveCoord: BriefingCoordinator;
+          liveSessionId: string;
+          key: string;
+          allowedItems: BriefingItem[];
+          blockedItemIds: string[];
+          replyOutcome: Promise<{ ok: true; text: string } | { ok: false; error: unknown }>;
+        };
 
-    try {
-      await this.host.sendSystemMessage(sessionId, prompt, requestId);
+    const runSendBoundary = async (): Promise<BoundaryOutcome> => {
+      const check = await verifyLiveCoordinatorForSend({
+        store: this.store,
+        ownerId,
+        coordinator,
+        items,
+        isDirectTarget,
+      });
+      if (!check.allowed) {
+        return { aborted: true, code: check.code, blockedItemIds: check.blockedItemIds };
+      }
+      const { liveCoord, allowedItems, blockedItemIds } = check;
+
+      const liveSessionId = liveCoord.coordinatorSessionId!;
+      const prompt = buildTriageBatchPrompt({
+        coordinator: liveCoord,
+        batchId,
+        memories,
+        items: allowedItems,
+      });
+      const key = `${liveCoord.id}:${liveSessionId}`;
+      this.appliedByBatch.set(batchId, new Set());
+      this.activeBatches.set(batchId, {
+        ownerId,
+        routeId: liveCoord.id,
+        targetSessionId: liveSessionId,
+        itemIds: new Set(allowedItems.map((item) => item.id)),
+      });
+
+      const waitReply = new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingTurns.delete(key);
+          reject(
+            new PierError(
+              'digest_timeout',
+              `总控「${liveCoord.name}」分拣超时（超过 ${Math.round(this.digestTimeoutMs / 1000)} 秒未返回结果），请检查模型通道或重试。`,
+              504,
+            ),
+          );
+        }, this.digestTimeoutMs);
+        timer.unref?.();
+        this.pendingTurns.set(key, { resolve, reject, timer });
+      });
+      // Synchronously observe waitReply BEFORE awaiting sendSystemMessage so an early
+      // timeout or turn_failed rejection can never escape as an unhandledRejection.
+      const replyOutcome = waitReply.then(
+        (text) => ({ ok: true as const, text }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
 
       try {
-        const afterDetail = await this.host.readSession(sessionId, 1);
-        const latestMsg = afterDetail.messages.at(-1);
-        if (
-          latestMsg &&
-          latestMsg.id !== baselineMessageId &&
-          latestMsg.role === 'assistant' &&
-          afterDetail.session.activity.state === 'idle'
-        ) {
-          const pending = this.pendingTurns.get(key);
-          if (pending) {
-            this.pendingTurns.delete(key);
-            clearTimeout(pending.timer);
-            pending.resolve(extractLastAssistantConclusion(afterDetail.messages));
-          }
-        }
+        await this.host.sendSystemMessage(liveSessionId, prompt, requestId);
       } catch (err) {
-        this.host.log('warn', 'pier.briefing.triage_poll_failed', {
-          coordinatorId: coordinator.id,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        const existing = this.pendingTurns.get(key);
+        if (existing) {
+          this.pendingTurns.delete(key);
+          clearTimeout(existing.timer);
+          existing.resolve('');
+        }
+        this.appliedByBatch.delete(batchId);
+        this.activeBatches.delete(batchId);
+        throw err;
       }
 
-      const settled = await replyOutcome;
-      if (!settled.ok) throw settled.error;
-      replyText = settled.text;
+      return {
+        aborted: false,
+        liveCoord,
+        liveSessionId,
+        key,
+        allowedItems,
+        blockedItemIds,
+        replyOutcome,
+      };
+    };
+
+    let boundary: BoundaryOutcome;
+    try {
+      boundary = isDirectTarget
+        ? await runSendBoundary()
+        : await this.coordinatorMutex.runExclusive(
+            `${ownerId}::${coordinator.id}`,
+            runSendBoundary,
+          );
     } catch (err) {
-      const existing = this.pendingTurns.get(key);
-      if (existing) {
-        this.pendingTurns.delete(key);
-        clearTimeout(existing.timer);
-        existing.resolve('');
-      }
-      this.appliedByBatch.delete(batchId);
-      this.activeBatches.delete(batchId);
       const code = err instanceof PierError ? err.code : 'coordinator_triage_failed';
       const msg = err instanceof Error ? err.message : '总控分拣失败，请检查模型通道或重试。';
       await this.recordFailureState(
@@ -338,18 +376,120 @@ export class BriefingDigestRunner {
       };
     }
 
+    if (boundary.aborted) {
+      for (const itemId of boundary.blockedItemIds) {
+        await this.store.updateItemTriage(ownerId, itemId, {
+          triageStatus: 'failed',
+          triageError: boundary.code,
+        });
+      }
+      if (boundary.code !== 'coordinator_not_found') {
+        await this.recordFailureState(
+          ownerId,
+          coordinator.id,
+          prevState,
+          trigger,
+          items.length,
+          boundary.code,
+          boundary.code,
+        );
+      }
+      return {
+        ok: false,
+        terminalBlocked: true,
+        blockedItemIds: boundary.blockedItemIds,
+        blockedError: boundary.code,
+        appliedCount: 0,
+        missedCount: 0,
+        autoHandledCount: 0,
+        error: boundary.code,
+        errorCode: boundary.code,
+      };
+    }
+
+    for (const itemId of boundary.blockedItemIds) {
+      await this.store.updateItemTriage(ownerId, itemId, {
+        triageStatus: 'failed',
+        triageError: 'coordinator_scope_mismatch',
+      });
+    }
+
+    const { liveCoord, liveSessionId, key, allowedItems, blockedItemIds, replyOutcome } = boundary;
+    let replyText = '';
+
+    try {
+      try {
+        const afterDetail = await this.host.readSession(liveSessionId, 1);
+        const latestMsg = afterDetail.messages.at(-1);
+        if (
+          latestMsg &&
+          latestMsg.id !== baselineMessageId &&
+          latestMsg.role === 'assistant' &&
+          afterDetail.session.activity.state === 'idle'
+        ) {
+          const pending = this.pendingTurns.get(key);
+          if (pending) {
+            this.pendingTurns.delete(key);
+            clearTimeout(pending.timer);
+            pending.resolve(extractLastAssistantConclusion(afterDetail.messages));
+          }
+        }
+      } catch (err) {
+        this.host.log('warn', 'pier.briefing.triage_poll_failed', {
+          coordinatorId: liveCoord.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      const settled = await replyOutcome;
+      if (!settled.ok) throw settled.error;
+      replyText = settled.text;
+    } catch (err) {
+      const existing = this.pendingTurns.get(key);
+      if (existing) {
+        this.pendingTurns.delete(key);
+        clearTimeout(existing.timer);
+        existing.resolve('');
+      }
+      this.appliedByBatch.delete(batchId);
+      this.activeBatches.delete(batchId);
+      const code = err instanceof PierError ? err.code : 'coordinator_triage_failed';
+      const msg = err instanceof Error ? err.message : '总控分拣失败，请检查模型通道或重试。';
+      await this.recordFailureState(
+        ownerId,
+        liveCoord.id,
+        prevState,
+        trigger,
+        allowedItems.length,
+        code,
+        msg,
+      );
+      return {
+        ok: false,
+        ...(blockedItemIds.length > 0 && {
+          blockedItemIds,
+          blockedError: 'coordinator_scope_mismatch',
+        }),
+        appliedCount: 0,
+        missedCount: 0,
+        autoHandledCount: 0,
+        error: msg,
+        errorCode: code,
+      };
+    }
+
     let appliedCount = 0;
     let autoHandledCount = 0;
     const payload = parseTriageBatchPayload(replyText);
     if (payload) {
       const res = await this.applyTriagePayload(
         ownerId,
-        coordinator,
+        liveCoord,
         {
           ...payload,
           batchId: payload.batchId ?? batchId,
         },
-        { strictBatchCheck: false, isAgentCaller: false, callerSessionId: sessionId },
+        { strictBatchCheck: false, isAgentCaller: false, callerSessionId: liveSessionId },
       );
       appliedCount += res.appliedCount;
       autoHandledCount += res.autoHandledCount;
@@ -359,9 +499,9 @@ export class BriefingDigestRunner {
     this.appliedByBatch.delete(batchId);
     this.activeBatches.delete(batchId);
 
-    // Zero-drop safety net: any messageId omitted by the coordinator stays in action_needed with fail-visible marker.
+    // Zero-drop safety net: any allowed messageId omitted by the coordinator stays in action_needed with fail-visible marker.
     let missedCount = 0;
-    for (const item of items) {
+    for (const item of allowedItems) {
       if (covered.has(item.id)) continue;
       missedCount += 1;
       await this.store.updateItemTriage(ownerId, item.id, {
@@ -373,10 +513,10 @@ export class BriefingDigestRunner {
     }
 
     const finishedIso = new Date().toISOString();
-    const queueCounts = await this.store.getTriageQueueCounts(ownerId, coordinator.id);
-    await this.store.saveDigestState(coordinator.id, {
+    const queueCounts = await this.store.getTriageQueueCounts(ownerId, liveCoord.id);
+    await this.store.saveDigestState(liveCoord.id, {
       ...prevState,
-      coordinatorId: coordinator.id,
+      coordinatorId: liveCoord.id,
       status: 'ok',
       lastRunAt: nowIso,
       lastSuccessAt: finishedIso,
@@ -388,7 +528,16 @@ export class BriefingDigestRunner {
       updatedAt: finishedIso,
     });
 
-    return { ok: true, appliedCount: covered.size, missedCount, autoHandledCount };
+    return {
+      ok: true,
+      appliedCount: covered.size,
+      missedCount,
+      autoHandledCount,
+      ...(blockedItemIds.length > 0 && {
+        blockedItemIds,
+        blockedError: 'coordinator_scope_mismatch',
+      }),
+    };
   }
 
   applyTriagePayload(
