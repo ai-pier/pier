@@ -157,10 +157,10 @@ export async function recoverStaleTriageQueueEntries(input: {
           entries,
         });
       } catch (err) {
-        if (isClosed?.()) return;
         console.warn(
           `[pier.briefing] Stale dispatch reconciliation error for batch=${first.batchId}: ${err instanceof Error ? err.message : String(err)}`,
         );
+        if (isClosed?.()) return;
         verdict = 'already_sent_uncertain';
       }
       if (isClosed?.()) return;
@@ -186,7 +186,6 @@ export async function recoverStaleTriageQueueEntries(input: {
           nowIso,
         );
         for (const entry of entries) {
-          if (isClosed?.()) return;
           await store.updateItemTriage(first.ownerId, entry.itemId, {
             triageStatus: 'failed',
             triageError: msg,
@@ -203,7 +202,6 @@ export async function recoverStaleTriageQueueEntries(input: {
     nowIso,
   );
   for (const failed of recovered.failedItemIds) {
-    if (isClosed?.()) return;
     await store.updateItemTriage(failed.ownerId, failed.itemId, {
       triageStatus: 'failed',
       triageError: '重启恢复后超过最大重试次数，请点击重试分拣。',

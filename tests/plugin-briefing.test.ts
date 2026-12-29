@@ -5638,6 +5638,222 @@ test('Track 95D R4 shutdown race hardening (SQLite + PGlite): close() during sus
       [],
       `[${driver}] Case 2 must produce 0 "Briefing store is already closed" / "database is not open" errors`,
     );
+
+    // Case 3 (R5 P1): suspend requeueOrFailTriageBatch() right after it commits during startup
+    // stale-processing recovery, call service.close(), then release & reopen a fresh store ->
+    // queue failed count and item.triageStatus MUST stay paired (never stuck in 'triaging').
+    let reopenStore3: () => Promise<SqliteBriefingStore | PostgresBriefingStore>;
+    let store3: SqliteBriefingStore | PostgresBriefingStore;
+    if (driver === 'sqlite') {
+      const dir3 = await mkdtemp(join(tmpdir(), 'pier-briefing-r5-pair-'));
+      t.after(() => rm(dir3, { recursive: true, force: true }));
+      store3 = new SqliteBriefingStore(dir3);
+      reopenStore3 = async () => new SqliteBriefingStore(dir3);
+    } else {
+      const pg3 = new PGlite();
+      t.after(() => pg3.close());
+      const pgCtx3 = createPgliteDbContext(pg3, 'pier_briefing_r5_pair');
+      store3 = new PostgresBriefingStore(pgCtx3);
+      await store3.init();
+      reopenStore3 = async () => {
+        const fresh = new PostgresBriefingStore(pgCtx3);
+        await fresh.init();
+        return fresh;
+      };
+    }
+
+    const coord3 = await store3.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `r5-coord-pair-${driver}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 60,
+      maxWaitSeconds: 120,
+      maxBatchSize: 10,
+    });
+    const ingested3 = await store3.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord3.id,
+        dedupeKey: `r5:pair:${driver}`,
+        sessionId: 's-r5-pair',
+        sessionTitle: 'R5 Pair',
+        turnId: 'r5-p1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Stale processing item',
+        summary: 'Stale processing item',
+        triageStatus: 'triaging',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord3.id,
+        sessionId: 's-r5-pair',
+        turnId: 'r5-p1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const claimed3 = await store3.claimTriageBatch(
+      'admin',
+      coord3.id,
+      `stale-batch-${driver}`,
+      `briefing-stale-batch-${driver}`,
+      10,
+      nowIso,
+      { ignoreAvailableAt: true },
+    );
+    assert.equal(claimed3.length, 1);
+
+    let requeueDoneResolve!: () => void;
+    const requeueDone = new Promise<void>((resolve) => {
+      requeueDoneResolve = resolve;
+    });
+    let releaseRequeue!: () => void;
+    const requeueGate = new Promise<void>((resolve) => {
+      releaseRequeue = resolve;
+    });
+    const origRequeue = store3.requeueOrFailTriageBatch.bind(store3);
+    let interceptedRequeue = false;
+    store3.requeueOrFailTriageBatch = (async (
+      ownerId: string,
+      coordinatorId: string,
+      ids: readonly string[],
+      error: string,
+      maxAttempts: number,
+      nextAvailableAt: string,
+      updatedAt: string,
+    ) => {
+      const res = await origRequeue(
+        ownerId,
+        coordinatorId,
+        ids,
+        error,
+        maxAttempts,
+        nextAvailableAt,
+        updatedAt,
+      );
+      if (!interceptedRequeue) {
+        interceptedRequeue = true;
+        requeueDoneResolve();
+        await requeueGate;
+      }
+      return res;
+    }) as typeof store3.requeueOrFailTriageBatch;
+
+    const logs3: Array<{ level: string; event: string; fields?: Record<string, unknown> }> = [];
+    const service3 = new BriefingService(
+      makeHost(logs3) as unknown as ConstructorParameters<typeof BriefingService>[0],
+      store3,
+    );
+    await service3.start();
+    await requeueDone;
+
+    const closePromise3 = service3.close();
+    releaseRequeue();
+    await closePromise3;
+
+    const reopened3 = await reopenStore3();
+    t.after(() => reopened3.close());
+    const countsAfterReopen = await reopened3.getTriageQueueCounts('admin', coord3.id);
+    const itemAfterReopen = await reopened3.getItem('admin', ingested3.item.id);
+    assert.equal(countsAfterReopen.failed, 1, `[${driver}] Reopened store must preserve failed=1`);
+    assert.equal(
+      countsAfterReopen.processing,
+      0,
+      `[${driver}] Reopened store must have processing=0`,
+    );
+    assert.equal(
+      itemAfterReopen?.triageStatus,
+      'failed',
+      `[${driver}] Reopened item.triageStatus must be paired as 'failed' (never stuck in 'triaging')`,
+    );
+
+    // Case 4 (R5 P2): suspend pre-dispatch reconcile, call service.close(), then inject a real I/O
+    // error -> real error MUST be logged via onError (never silently swallowed during shutdown).
+    const store4 = await createFreshStore('ioerr');
+    const coord4 = await store4.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `r5-coord-ioerr-${driver}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 60,
+      maxWaitSeconds: 120,
+      maxBatchSize: 10,
+    });
+    await store4.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord4.id,
+        dedupeKey: `r5:ioerr:${driver}`,
+        sessionId: 's-r5-ioerr',
+        sessionTitle: 'R5 IOErr',
+        turnId: 'r5-i1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Reconcile IO error item',
+        summary: 'Reconcile IO error item',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord4.id,
+        sessionId: 's-r5-ioerr',
+        turnId: 'r5-i1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    const logs4: Array<{ level: string; event: string; fields?: Record<string, unknown> }> = [];
+    const service4 = new BriefingService(
+      makeHost(logs4) as unknown as ConstructorParameters<typeof BriefingService>[0],
+      store4,
+    );
+    let enteredIoReconcileResolve!: () => void;
+    const enteredIoReconcile = new Promise<void>((resolve) => {
+      enteredIoReconcileResolve = resolve;
+    });
+    let rejectIoReconcile!: (err: Error) => void;
+    const ioReconcileGate = new Promise<never>((_resolve, reject) => {
+      rejectIoReconcile = reject;
+    });
+    service4.stateSync.reconcileInboxState = async () => {
+      enteredIoReconcileResolve();
+      return ioReconcileGate;
+    };
+
+    const flushPromise4 = service4.triageQueue.flushNow('admin', coord4.id);
+    await enteredIoReconcile;
+    const closePromise4 = service4.close();
+    const ioErrMsg = `EIO: disk read failed during reconcile (${driver})`;
+    rejectIoReconcile(new Error(ioErrMsg));
+    await Promise.all([flushPromise4, closePromise4]);
+
+    assert.ok(
+      logs4.length > 0 &&
+        logs4.some(
+          (entry) =>
+            entry.event === 'pier.briefing.triage_queue_error' &&
+            String(entry.fields?.error ?? '').includes(ioErrMsg),
+        ),
+      `[${driver}] Real I/O error during shutdown reconcile must be faithfully logged (got ${JSON.stringify(logs4)})`,
+    );
+    const closedErrors4 = logs4.filter((entry) => {
+      const msg = JSON.stringify(entry.fields ?? {}).toLowerCase();
+      return msg.includes('already closed') || msg.includes('database is not open');
+    });
+    assert.deepEqual(closedErrors4, [], `[${driver}] Case 4 must produce 0 closed-store errors`);
   }
 
   assert.deepEqual(unhandled, [], 'Zero unhandledRejection allowed during R4 shutdown race tests');

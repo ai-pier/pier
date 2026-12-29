@@ -235,7 +235,7 @@ export class TriageQueueRunner {
         this.timers.delete(k);
         if (this.closed) return;
         void this.drainOneBatch(ownerId, coordinatorId, false).catch((err) => {
-          if (!this.closed) this.callbacks.onError?.(ownerId, coordinatorId, err);
+          this.callbacks.onError?.(ownerId, coordinatorId, err);
         });
       }, delayMs);
       timer.unref?.();
@@ -250,7 +250,6 @@ export class TriageQueueRunner {
     triageError: string | null,
   ): Promise<void> {
     for (const itemId of itemIds) {
-      if (this.closed) return;
       await this.store.updateItemTriage(ownerId, itemId, {
         triageStatus,
         triageError,
@@ -297,7 +296,7 @@ export class TriageQueueRunner {
           try {
             await this.callbacks.reconcileBeforeDispatch(ownerId, coordinatorId);
           } catch (err) {
-            if (!this.closed) this.callbacks.onError?.(ownerId, coordinatorId, err);
+            this.callbacks.onError?.(ownerId, coordinatorId, err);
           }
           if (this.closed) return { ...CLOSED_BATCH_RESULT };
         }
@@ -336,7 +335,6 @@ export class TriageQueueRunner {
             nowIso,
             nowIso,
           );
-          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
           await this.markActiveItemsTriage(
             ownerId,
             claimed.map((e) => e.itemId),
@@ -401,7 +399,6 @@ export class TriageQueueRunner {
             nowIso,
             nowIso,
           );
-          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
           await this.markActiveItemsTriage(
             ownerId,
             scopeMismatchItemIds,
@@ -451,7 +448,6 @@ export class TriageQueueRunner {
             ts,
           );
           for (const entry of toFail) terminatedEarlyIds.add(entry.id);
-          if (this.closed) return;
           await this.markActiveItemsTriage(
             ownerId,
             toFail.map((e) => e.itemId),
@@ -474,7 +470,7 @@ export class TriageQueueRunner {
               terminateBlockedEntries(itemIds, reason, new Date(this.now()).toISOString()),
           });
         } catch (err) {
-          if (!this.closed) this.callbacks.onError?.(ownerId, coordinatorId, err);
+          this.callbacks.onError?.(ownerId, coordinatorId, err);
           execResult = {
             ok: false,
             error: err instanceof Error ? err.message : '目标会话分拣执行异常，请稍后重试。',
@@ -508,7 +504,6 @@ export class TriageQueueRunner {
               finishedIso,
               finishedIso,
             );
-            if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: activeEntries.length };
             await this.markActiveItemsTriage(
               ownerId,
               remainingEntries.map((e) => e.itemId),
@@ -556,9 +551,7 @@ export class TriageQueueRunner {
           nextAvailableAt,
           finishedIso,
         );
-        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: activeEntries.length };
         await this.markActiveItemsTriage(ownerId, outcome.requeued, 'queued', errMsg);
-        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: activeEntries.length };
         await this.markActiveItemsTriage(ownerId, outcome.failed, 'failed', errMsg);
         this.lastBatchByKey.set(k, { batchId, lastError: errMsg });
         if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
