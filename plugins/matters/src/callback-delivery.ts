@@ -1,10 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { selectExchanges } from '@ai-pier/core/timeline';
-import { PierError, type Detail, type Receipt, type Session } from '@ai-pier/core';
+import {
+  extractMentionDigest,
+  PierError,
+  type Detail,
+  type Receipt,
+  type Session,
+} from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
   callback,
   childBusy,
+  delegationRearmMeta,
   isRecoverableSupervisorUnavailable,
   type CallbackCandidate,
   type CallbackSignal,
@@ -14,7 +21,29 @@ import { emitTransition } from './events.ts';
 import { formatMatterCallbackEnvelope, type MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
-export function fullReply(detail: Detail) {
+export function fullReply(detail: Detail, anchoredReplyId?: string) {
+  const isFinalAssistant = (m: Detail['messages'][number]) =>
+    m.role === 'assistant' &&
+    !m.provisional &&
+    !m.presentation &&
+    m.phase !== 'commentary' &&
+    Boolean(m.text.trim());
+  if (anchoredReplyId) {
+    const anchored = detail.messages.find((m) => m.id === anchoredReplyId && isFinalAssistant(m));
+    if (!anchored) return undefined;
+    if (anchored.turnId) {
+      const sameTurn = detail.messages.filter(
+        (m) => m.turnId === anchored.turnId && isFinalAssistant(m),
+      );
+      if (sameTurn.length) return sameTurn.map((m) => m.text).join('\n\n');
+    }
+    const exchange = selectExchanges(detail.messages).find((ex) =>
+      ex.answer.some((m) => m.id === anchoredReplyId),
+    );
+    const exchangeAnswers = exchange?.answer.filter(isFinalAssistant);
+    if (exchangeAnswers?.length) return exchangeAnswers.map((m) => m.text).join('\n\n');
+    return anchored.text;
+  }
   const turn = detail.turns?.at(-1);
   if (turn && turn.status !== 'completed') return;
   const turnMessages = turn && detail.messages.filter((m) => m.turnId === turn.id);
@@ -23,16 +52,46 @@ export function fullReply(detail: Detail) {
     : selectExchanges(detail.messages).at(-1)?.answer;
   if (!latest || (turn && !turnMessages?.length && latest.some((m) => m.turnId))) return;
   return latest
-    .filter(
-      (m) =>
-        m.role === 'assistant' &&
-        !m.provisional &&
-        !m.presentation &&
-        m.phase !== 'commentary' &&
-        m.text.trim(),
-    )
+    .filter(isFinalAssistant)
     .map((m) => m.text)
     .join('\n\n');
+}
+
+export function resolveAnchoredReviewReply(
+  detail: Detail | undefined,
+  delegation: MatterDelegation,
+): { finalReply?: string; digest?: string; anchored: boolean } {
+  const anchoredId = callback(delegation).child?.last?.reply;
+  if (delegation.status !== 'reviewing' || !anchoredId) {
+    return {
+      finalReply: detail && delegation.status === 'reviewing' ? fullReply(detail) : undefined,
+      anchored: false,
+    };
+  }
+  const fromDetail = detail ? fullReply(detail, anchoredId) : undefined;
+  const persisted = delegationRearmMeta(delegation)?.anchoredReply;
+  const text = fromDetail ?? (persisted?.id === anchoredId ? persisted.text : undefined);
+  if (text) {
+    let digest: string;
+    if (fromDetail && detail) {
+      const idx = detail.messages.findIndex((m) => m.id === anchoredId);
+      const slicedDetail: Detail =
+        idx >= 0 ? { ...detail, messages: detail.messages.slice(0, idx + 1) } : detail;
+      digest = extractMentionDigest(slicedDetail) ?? text.trim().slice(0, 600);
+    } else {
+      digest = text.trim().slice(0, 600);
+    }
+    return {
+      finalReply: text,
+      digest,
+      anchored: true,
+    };
+  }
+  return {
+    finalReply: undefined,
+    digest: delegation.lastSummary,
+    anchored: true,
+  };
 }
 
 interface Options {
@@ -300,7 +359,13 @@ export class CallbackDelivery {
       Boolean(liveSupervisor.handedOverTo)
     ) {
       for (const d of claimed) {
-        await this.record(d, { kind: 'abort_ineligible' });
+        const claimedDelivery = callback(d).delivery;
+        if (!claimedDelivery) continue;
+        await this.record(d, {
+          kind: 'abort_ineligible',
+          requestId: claimedDelivery.requestId,
+          attempt: claimedDelivery.attempt,
+        });
       }
       if (liveSupervisor?.handedOverTo) {
         let liveTarget = liveSupervisor.handedOverTo;

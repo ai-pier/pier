@@ -5,7 +5,6 @@ import { isTransientCallbackFailure } from './callback-errors.ts';
 import { childRound, type ChildRound } from './child-round.ts';
 import { advanceStallProgress } from './stall-watchdog.ts';
 import {
-  appendHandledRequestIds,
   closeReasonSchema,
   encodeRearmMeta,
   parseRearmMeta,
@@ -13,9 +12,9 @@ import {
   type DelegationRearmMeta,
 } from './rearm-meta.ts';
 export {
-  appendHandledRequestIds,
   delegationCloseReasons,
   encodeRearmMeta,
+  MAX_ANCHORED_REPLY_CHARS,
   rearmMetaSchema,
   type DelegationCloseReason,
   type DelegationRearmMeta,
@@ -276,7 +275,7 @@ export type CallbackSignal =
   | { kind: 'terminal'; event: ReviewTerminal }
   | { kind: 'unconfirmed'; code: string }
   | { kind: 'failure'; code: string; busyLimit?: number }
-  | { kind: 'abort_ineligible' };
+  | { kind: 'abort_ineligible'; requestId: string; attempt: number };
 
 function matches(delivery: Delivery, event: ReviewTerminal) {
   if (event.requestId && event.requestId !== delivery.requestId) return false;
@@ -343,7 +342,13 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
     return { delivery: { ...delivery, early: event }, patch: {} };
   }
   if (signal.kind === 'abort_ineligible') {
-    if (delivery.phase !== 'sending') return;
+    if (
+      delivery.requestId !== signal.requestId ||
+      delivery.attempt !== signal.attempt ||
+      (delivery.phase !== 'sending' && delivery.phase !== 'unconfirmed')
+    ) {
+      return;
+    }
     return { delivery: undefined, patch: { pendingCallback: true } };
   }
   if (delivery.phase === 'delivered') return;
@@ -522,15 +527,6 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
       ...nextRearmMeta,
       restorableAutoIdle: undefined,
       ...(status !== 'active' && { pendingReplyTurnId: undefined }),
-    };
-  }
-  if (patch.consumedInputs?.length && nextRearmMeta) {
-    nextRearmMeta = {
-      ...nextRearmMeta,
-      handledRequestIds: appendHandledRequestIds(
-        nextRearmMeta.handledRequestIds,
-        patch.consumedInputs,
-      ),
     };
   }
   const completedAt =

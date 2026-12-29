@@ -539,6 +539,12 @@ export class MattersStore {
         request_id TEXT NOT NULL, state TEXT NOT NULL, delivery TEXT, turn_id TEXT,
         queued_id TEXT, client_message_id TEXT, text_preview TEXT, updated_at TEXT NOT NULL,
         PRIMARY KEY(delegation_id, request_id)
+      );
+      CREATE TABLE IF NOT EXISTS matter_delegation_handled_requests (
+        delegation_id TEXT NOT NULL REFERENCES matter_delegations(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        handled_at TEXT NOT NULL,
+        PRIMARY KEY(delegation_id, request_id)
       );`);
     // Safe idempotent migration for pre-existing matters.sqlite databases.
     const intakeCols = this.db.prepare("PRAGMA table_info('matter_intakes')").all();
@@ -2222,12 +2228,41 @@ export class MattersStore {
     this.db.prepare('DELETE FROM matter_delegation_inputs WHERE delegation_id=?').run(id);
   }
 
+  hasHandledDelegationRequest(delegationId: string, requestId: string): boolean {
+    const row = this.db
+      .prepare(
+        'SELECT 1 FROM matter_delegation_handled_requests WHERE delegation_id = ? AND request_id = ?',
+      )
+      .get(delegationId, requestId);
+    return Boolean(row);
+  }
+
+  private recordHandledRequests(delegationId: string, requestIds: readonly string[], now: string) {
+    if (!requestIds.length) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO matter_delegation_handled_requests (delegation_id, request_id, handled_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(delegation_id, request_id) DO NOTHING`,
+    );
+    for (const reqId of requestIds) {
+      if (reqId) stmt.run(delegationId, reqId, now);
+    }
+  }
+
   transitionDelegation(id: string, patch: DelegationTransitionPatch): MatterDelegation | undefined {
     let result: MatterDelegation;
     let released: string | undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const current = this.getDelegation(id);
+      if (
+        current &&
+        patch.rejectIfHandledRequestId &&
+        this.hasHandledDelegationRequest(id, patch.rejectIfHandledRequestId)
+      ) {
+        this.db.exec('COMMIT');
+        return;
+      }
       if (current && patch.requireCoordinatorSupervisor) {
         const supRow = this.db
           .prepare(
@@ -2298,6 +2333,16 @@ export class MattersStore {
           Number(!!patch.bumpInputRev),
           id,
         ) as unknown as DelegationRow;
+      const handledToRecord: string[] = [
+        ...(patch.consumedInputs ?? []),
+        ...(patch.recordHandledRequestIds ?? []),
+      ];
+      if (patch.clearInputs) {
+        const existingInputRows = this.db
+          .prepare('SELECT request_id FROM matter_delegation_inputs WHERE delegation_id = ?')
+          .all(id) as Array<{ request_id: string }>;
+        for (const r of existingInputRows) handledToRecord.push(r.request_id);
+      }
       if (patch.consumedInputs?.length)
         this.db
           .prepare(
@@ -2317,6 +2362,7 @@ export class MattersStore {
           .prepare("DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state='unknown'")
           .run(id);
       if (patch.input) this.upsertDelegationInput(id, patch.input);
+      if (handledToRecord.length) this.recordHandledRequests(id, handledToRecord, v.now);
       result = mapDelegation(row);
       released = v.released;
       if (patch.observation && result.status === 'completed') {

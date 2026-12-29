@@ -237,6 +237,8 @@ export interface DelegationTransitionPatch {
   completedAt?: string | null;
   restoreMemberWorkState?: MatterSessionBinding['workState'];
   requireCoordinatorSupervisor?: boolean;
+  rejectIfHandledRequestId?: string;
+  recordHandledRequestIds?: readonly string[];
   stallWatchdog?: DelegationStallWatchdogState | null;
 }
 
@@ -323,6 +325,7 @@ export interface MattersStoreLike {
   listDelegationInputs(id: string): MaybePromise<DelegationInput[]>;
   upsertDelegationInput(id: string, input: DelegationInput): MaybePromise<void>;
   clearDelegationInputs(id: string): MaybePromise<void>;
+  hasHandledDelegationRequest(delegationId: string, requestId: string): MaybePromise<boolean>;
   listMatters(options?: {
     parentId?: string | null;
     includeArchived?: boolean;

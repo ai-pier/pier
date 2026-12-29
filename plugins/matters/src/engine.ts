@@ -1,6 +1,6 @@
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
 import { callback, delegationRearmMeta } from './callback-state.ts';
-import { CallbackDelivery, fullReply } from './callback-delivery.ts';
+import { CallbackDelivery, resolveAnchoredReviewReply } from './callback-delivery.ts';
 import {
   CallbackFlushScheduler,
   groupPendingBySupervisor,
@@ -493,7 +493,12 @@ export class RecursiveDelegationEngine {
       }
       const dispatchMeta = this.humanDispatchMeta.get(dispatchKey);
       if (event.phase !== 'dispatching') this.humanDispatchMeta.delete(dispatchKey);
+      if (incoming.every((d) => d.status === 'reviewing' && d.autoRounds >= d.maxAutoRounds)) {
+        this.humanSendPendingSince.delete(sessionId);
+        return;
+      }
       for (const d of incoming) {
+        if (d.status === 'reviewing' && d.autoRounds >= d.maxAutoRounds) continue;
         const inputs = await this.store.listDelegationInputs(d.id);
         const previous = inputs.find((i) => i.requestId === requestId);
         const child = callback(d).child;
@@ -961,6 +966,18 @@ export class RecursiveDelegationEngine {
       if (await this.store.hasOpenChildDelegations(d.childSessionId)) continue;
       await this.children.recover(d);
     }
+    const initialCallbacks = await this.store.listDelegations({ onlyCallbacks: true });
+    for (const d of initialCallbacks) {
+      if (this.closed) return;
+      if (
+        d.status === 'reviewing' &&
+        d.autoRounds >= d.maxAutoRounds &&
+        d.pendingCallback &&
+        (d.lastChildActivity === 'running' || callback(d).child?.waiting)
+      ) {
+        await this.children.recover(d);
+      }
+    }
     const work = await this.store.listDelegations({ onlyCallbacks: true });
     await this.callbacks.reconcile(work);
     for (const [supervisor, pending] of groupPendingBySupervisor(work)) {
@@ -1030,6 +1047,11 @@ export class RecursiveDelegationEngine {
       // Filter out busy/grace-blocked children FIRST so a busy child inside a deferred
       // `busy` group never starves unrelated ready delegations waiting on the same supervisor.
       const eligibleBatch = batch.filter((d) => {
+        const sealedFinalReview =
+          d.status === 'reviewing' &&
+          d.autoRounds >= d.maxAutoRounds &&
+          Boolean(callback(d).child?.last?.reply);
+        if (sealedFinalReview) return true;
         if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return false;
         const catalogFresh =
           this.sessionEventSequence(d.childSessionId) ===
@@ -1096,23 +1118,32 @@ export class RecursiveDelegationEngine {
       }
       const candidates = selectedBatch.flatMap((d, i) => {
         const detail = details[i];
-        if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return [];
-        const currentChildSeq = this.sessionEventSequence(d.childSessionId);
-        const catalogFresh = currentChildSeq === (childSeqBeforeList.get(d.childSessionId) ?? 0);
-        const detailFresh = currentChildSeq === (childSeqBeforeRead.get(d.childSessionId) ?? 0);
-        const blockedByCatalog =
-          catalogFresh &&
-          blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity);
-        const blockedByCache = blocksReview(this.activityBySession.get(d.childSessionId));
-        const blockedByDetail =
-          detailFresh && blocksReview(detail?.session.activity, d.lastChildActivity);
-        if (d.status === 'reviewing' && (blockedByCatalog || blockedByCache || blockedByDetail)) {
-          if (detailFresh && detail?.session.activity && blockedByDetail) {
-            this.activityBySession.set(d.childSessionId, detail.session.activity);
+        const sealedFinalReview =
+          d.status === 'reviewing' &&
+          d.autoRounds >= d.maxAutoRounds &&
+          Boolean(callback(d).child?.last?.reply);
+        if (!sealedFinalReview) {
+          if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return [];
+          const currentChildSeq = this.sessionEventSequence(d.childSessionId);
+          const catalogFresh = currentChildSeq === (childSeqBeforeList.get(d.childSessionId) ?? 0);
+          const detailFresh = currentChildSeq === (childSeqBeforeRead.get(d.childSessionId) ?? 0);
+          const blockedByCatalog =
+            catalogFresh &&
+            blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity);
+          const blockedByCache = blocksReview(this.activityBySession.get(d.childSessionId));
+          const blockedByDetail =
+            detailFresh && blocksReview(detail?.session.activity, d.lastChildActivity);
+          if (d.status === 'reviewing' && (blockedByCatalog || blockedByCache || blockedByDetail)) {
+            if (detailFresh && detail?.session.activity && blockedByDetail) {
+              this.activityBySession.set(d.childSessionId, detail.session.activity);
+            }
+            return [];
           }
-          return [];
         }
-        const rawDigest = detail && extractMentionDigest(detail);
+        const anchored = resolveAnchoredReviewReply(detail, d);
+        const rawDigest = anchored.anchored
+          ? (anchored.digest ?? (detail && extractMentionDigest(detail)))
+          : detail && extractMentionDigest(detail);
         const lastFailure = resolveActiveChildFailure({
           lastChildActivity: d.lastChildActivity,
           detail,
@@ -1128,7 +1159,7 @@ export class RecursiveDelegationEngine {
           {
             delegation: d,
             digest,
-            finalReply: detail && d.status === 'reviewing' ? fullReply(detail) : undefined,
+            finalReply: anchored.finalReply,
             ...(lastFailure && { lastFailure }),
           },
         ];

@@ -1,7 +1,6 @@
 import { PierError, parsePeerMessageEnvelope, type Activity, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import {
-  appendHandledRequestIds,
   callback,
   delegationCloseReason,
   delegationRearmMeta,
@@ -218,7 +217,8 @@ export async function rearmDelegationOnSend(
   const existingMeta = delegationRearmMeta(latest);
   if (
     existingMeta?.lastRearmRequestId === requestId ||
-    existingMeta?.handledRequestIds?.includes(requestId)
+    existingMeta?.handledRequestIds?.includes(requestId) ||
+    (await deps.store.hasHandledDelegationRequest(latest.id, requestId))
   ) {
     return undefined;
   }
@@ -239,13 +239,9 @@ export async function rearmDelegationOnSend(
     latest.status === 'completed' &&
     senderKind === 'human' &&
     (!humanInput || Boolean(humanInput.input.queuedId));
-  const handledRequestIds = humanInput
-    ? appendHandledRequestIds(existingMeta?.handledRequestIds, [requestId])
-    : existingMeta?.handledRequestIds;
   const nextRearmMeta: DelegationRearmMeta = {
     lastRearmRequestId: requestId,
     rearmedBaseRounds: latest.autoRounds,
-    ...(handledRequestIds && { handledRequestIds }),
     ...(keepRestorable && {
       restorableAutoIdle: {
         completedAt: latest.completedAt ?? new Date().toISOString(),
@@ -263,8 +259,10 @@ export async function rearmDelegationOnSend(
       rearmRequestId: requestId,
       rearmMeta: nextRearmMeta,
       requireCoordinatorSupervisor: true,
+      rejectIfHandledRequestId: requestId,
       ...(humanInput && {
         bumpInputRev: true,
+        recordHandledRequestIds: [requestId],
         ...(!humanInput.terminalDelivery && { input: humanInput.input }),
       }),
       child: {
@@ -421,7 +419,12 @@ export async function backfillRearmedHumanInput(
   if (callback(delegation).delivery) return undefined;
   const meta = delegationRearmMeta(delegation);
   if (!meta || meta.lastRearmRequestId !== params.requestId) return undefined;
-  if (meta.handledRequestIds?.includes(params.requestId)) return undefined;
+  if (
+    meta.handledRequestIds?.includes(params.requestId) ||
+    (await deps.store.hasHandledDelegationRequest(delegation.id, params.requestId))
+  ) {
+    return undefined;
+  }
   if (meta.rearmedBaseRounds !== undefined && delegation.autoRounds > meta.rearmedBaseRounds) {
     return undefined;
   }
@@ -439,12 +442,13 @@ export async function backfillRearmedHumanInput(
   };
   const nextMeta: DelegationRearmMeta = {
     ...meta,
-    handledRequestIds: appendHandledRequestIds(meta.handledRequestIds, [params.requestId]),
     ...(!params.receipt.queuedId && { restorableAutoIdle: undefined }),
   };
   const updated = await deps.store.transitionDelegation(delegation.id, {
     expected: delegation,
     progressOnly: true,
+    rejectIfHandledRequestId: params.requestId,
+    recordHandledRequestIds: [params.requestId],
     ...(!terminalDelivery && { input }),
     bumpInputRev: true,
     clearUnknown: true,

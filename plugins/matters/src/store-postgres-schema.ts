@@ -20,6 +20,7 @@ export interface PostgresMattersTables {
   readonly intakes: string;
   readonly intakeRoots: string;
   readonly delegationInputs: string;
+  readonly delegationHandledRequests: string;
   readonly delegations: string;
   readonly habitLearning: string;
   readonly externalCoordinators: string;
@@ -46,6 +47,7 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     intakes: q('pier_matters_intakes'),
     intakeRoots: q('pier_matters_intake_roots'),
     delegationInputs: q('pier_matters_delegation_inputs'),
+    delegationHandledRequests: q('pier_matters_delegation_handled_requests'),
     delegations: q('pier_matters_delegations'),
     habitLearning: q('pier_matters_habit_learning'),
     externalCoordinators: q('matter_external_coordinators'),
@@ -494,6 +496,16 @@ export async function migrateMattersPostgresSchema(
         18,
         '018_matters_delegation_close_reason_and_rearm_meta',
         `ALTER TABLE ${tables.delegations} ADD COLUMN IF NOT EXISTS close_reason TEXT, ADD COLUMN IF NOT EXISTS rearm_meta_json TEXT`,
+      ],
+      [
+        19,
+        '019_matters_delegation_handled_requests',
+        `CREATE TABLE IF NOT EXISTS ${tables.delegationHandledRequests} (
+          delegation_id TEXT NOT NULL REFERENCES ${tables.delegations}(id) ON DELETE CASCADE,
+          request_id TEXT NOT NULL,
+          handled_at TEXT NOT NULL,
+          PRIMARY KEY (delegation_id, request_id)
+        )`,
       ],
     ] as const) {
       const applied = await tx.query(

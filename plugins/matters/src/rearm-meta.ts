@@ -10,9 +10,13 @@ export const delegationCloseReasons = [
 export type DelegationCloseReason = (typeof delegationCloseReasons)[number];
 export const closeReasonSchema = z.enum(delegationCloseReasons);
 
+export const MAX_ANCHORED_REPLY_CHARS = 8000;
+
 export const rearmMetaSchema = z.object({
   lastRearmRequestId: z.string().min(1).optional(),
   rearmedBaseRounds: z.int().nonnegative().optional(),
+  // Retained read-only for backward compatibility with rows written before the dedicated
+  // `matter_delegation_handled_requests` table existed; new writes persist in that table.
   handledRequestIds: z.array(z.string().min(1)).max(32).optional(),
   restorableAutoIdle: z
     .object({
@@ -21,33 +25,28 @@ export const rearmMetaSchema = z.object({
     })
     .optional(),
   pendingReplyTurnId: z.string().min(1).optional(),
+  anchoredReply: z
+    .object({
+      id: z.string().min(1),
+      text: z.string().min(1),
+    })
+    .optional(),
 });
 export type DelegationRearmMeta = z.infer<typeof rearmMetaSchema>;
 
-export function appendHandledRequestIds(
-  existing: readonly string[] | undefined,
-  ids: readonly (string | undefined)[],
-): string[] | undefined {
-  const next = [...(existing ?? [])];
-  for (const id of ids) {
-    if (!id) continue;
-    const idx = next.indexOf(id);
-    if (idx !== -1) next.splice(idx, 1);
-    next.push(id);
-  }
-  if (!next.length) return undefined;
-  return next.slice(-32);
-}
-
 export function encodeRearmMeta(meta?: DelegationRearmMeta | null): string | null {
   if (!meta) return null;
-  const handled = meta.handledRequestIds?.length ? meta.handledRequestIds.slice(-32) : undefined;
   const clean: DelegationRearmMeta = {
     ...(meta.lastRearmRequestId && { lastRearmRequestId: meta.lastRearmRequestId }),
     ...(meta.rearmedBaseRounds !== undefined && { rearmedBaseRounds: meta.rearmedBaseRounds }),
-    ...(handled && { handledRequestIds: handled }),
     ...(meta.restorableAutoIdle && { restorableAutoIdle: meta.restorableAutoIdle }),
     ...(meta.pendingReplyTurnId && { pendingReplyTurnId: meta.pendingReplyTurnId }),
+    ...(meta.anchoredReply && {
+      anchoredReply: {
+        id: meta.anchoredReply.id,
+        text: meta.anchoredReply.text.slice(0, MAX_ANCHORED_REPLY_CHARS),
+      },
+    }),
   };
   return Object.keys(clean).length ? JSON.stringify(clean) : null;
 }

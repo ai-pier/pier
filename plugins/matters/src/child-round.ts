@@ -178,26 +178,29 @@ export function reviewOutput(
     ...(failure && { failure }),
   };
   if (!last) return next;
-  // History-lag protection: when a previous round already recorded a final assistant
-  // reply ID, an idle turn whose snapshot still ends at that exact same reply ID has
-  // not persisted the new round's answer yet. Apply to both auto-rearmed rounds and
-  // any structured turn-backed history (including reviewing -> turn.started -> turn.completed
-  // arriving before the re-arm hook).
-  const hasStructuredTurnHistory = Boolean(
-    reply?.turnId ||
-    last.historyTurn ||
-    detail?.turns?.length ||
-    (input &&
-      Boolean(event?.turnId || child?.start?.turnId) &&
-      (!reply || detail!.messages.indexOf(input) > detail!.messages.indexOf(reply))),
-  );
-  if (
-    state === 'idle' &&
-    last.reply &&
-    next.reply === last.reply &&
-    (options?.requireFreshReply || hasStructuredTurnHistory)
-  ) {
-    return undefined;
+  // Separate "new dispatch observed" from "new final answer persisted":
+  // When a previous round already produced a final assistant reply (`last.reply`),
+  // never advance rounds or replay the stale reply while the snapshot either:
+  //   1. contains only the new round's user prompt with no assistant answer yet (e.g.
+  //      `readSession(id, 1)` returning only round 2's user message), OR
+  //   2. still ends at the exact previous `last.reply` ID (regardless of whether the
+  //      adapter emits native `turnId` / `detail.turns`).
+  if (state === 'idle' && last.reply) {
+    if (!reply && Boolean(input)) return undefined;
+    if (next.reply === last.reply) {
+      const targetTurnId = event?.turnId ?? child?.start?.turnId;
+      const hasReplyGuardContext = Boolean(
+        options?.requireFreshReply ||
+        last.input ||
+        reply?.turnId ||
+        last.historyTurn ||
+        detail?.turns?.length ||
+        (input &&
+          Boolean(targetTurnId) &&
+          detail!.messages.indexOf(input) > detail!.messages.indexOf(reply!)),
+      );
+      if (hasReplyGuardContext) return undefined;
+    }
   }
   if (child.start) return next;
   // Only compare native identifiers when both observations carry them. A

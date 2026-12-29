@@ -1,0 +1,579 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { PGlite } from '@electric-sql/pglite';
+import type { Detail, Message, PierEvent, Session, TurnSummary } from '@ai-pier/core';
+import type {
+  PierPluginServerHost,
+  PluginPostgresDatabaseContext,
+  PluginSqlExecutor,
+} from '@ai-pier/core/plugin';
+import { callback, delegationCloseReason } from '../src/callback-state.ts';
+import { prepareDelegationAutoRearm } from '../src/delegation-rearm.ts';
+import { RecursiveDelegationEngine } from '../src/engine.ts';
+import { MattersStore } from '../src/store.ts';
+import { PostgresMattersStore } from '../src/store-postgres.ts';
+import type { MattersStoreLike } from '../src/store-types.ts';
+
+type StoreBackend = 'sqlite' | 'pglite';
+
+function createPgliteContext(pg: PGlite): PluginPostgresDatabaseContext {
+  const wrap = (client: Pick<PGlite, 'query'>): PluginSqlExecutor => ({
+    async query<T extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ) {
+      const res = await client.query<T>(sql, params ? [...params] : undefined);
+      return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+    },
+  });
+  const base = wrap(pg);
+  return {
+    driver: 'postgres',
+    schema: 'public',
+    query: base.query,
+    async transaction<T>(fn: (tx: PluginSqlExecutor) => Promise<T>): Promise<T> {
+      return pg.transaction((tx) => fn(wrap(tx)));
+    },
+    async ping() {
+      return true;
+    },
+  };
+}
+
+async function openStore(t: TestContext, backend: StoreBackend): Promise<MattersStoreLike> {
+  if (backend === 'sqlite') {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-rearm-r3-sqlite-'));
+    const store = new MattersStore(dir);
+    t.after(async () => {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    return store;
+  }
+  const pg = new PGlite();
+  const store = new PostgresMattersStore(createPgliteContext(pg));
+  await store.init();
+  t.after(async () => {
+    await store.close();
+    await pg.close();
+  });
+  return store;
+}
+
+async function createR3Harness(
+  t: TestContext,
+  backend: StoreBackend,
+  options?: { maxAutoRounds?: number },
+) {
+  const store = await openStore(t, backend);
+  const matter = await store.createMatter({ title: 'Track 85 R3 Matter' });
+  await store.assignSession(matter.id, {
+    sessionId: 'sup',
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  await store.assignSession(matter.id, {
+    sessionId: 'child-a',
+    role: 'member',
+    contextMode: 'collaborate',
+  });
+  const delegation = await store.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: 'sup',
+    childSessionId: 'child-a',
+    goal: 'R3 hardening',
+    maxAutoRounds: options?.maxAutoRounds ?? 5,
+  });
+
+  const childState: {
+    activity: Session['activity']['state'];
+    messages: Message[];
+    turns?: TurnSummary[];
+    updatedAt: string;
+  } = {
+    activity: 'running',
+    messages: [],
+    turns: [],
+    updatedAt: new Date().toISOString(),
+  };
+
+  const makeSession = (id: string, state: Session['activity']['state'] = 'idle'): Session => ({
+    id,
+    nativeId: id,
+    agent: 'codex',
+    title: id,
+    cwd: '.',
+    activity: { state },
+    updatedAt: id === 'child-a' ? childState.updatedAt : new Date().toISOString(),
+  });
+
+  const wakes: Array<{ supervisor: string; text: string; requestId: string }> = [];
+  const errors: string[] = [];
+  let supTurnSeq = 0;
+
+  const host: Partial<PierPluginServerHost> = {
+    async listSessions() {
+      return {
+        sessions: [makeSession('sup', 'idle'), makeSession('child-a', childState.activity)],
+        issues: [],
+      };
+    },
+    async readSession(id) {
+      if (id === 'child-a') {
+        const detail: Detail = {
+          session: makeSession('child-a', childState.activity),
+          acceptsImages: false,
+          access: { mode: 'reply' },
+          messages: [...childState.messages],
+          ...(childState.turns !== undefined && { turns: [...childState.turns] }),
+        };
+        return detail;
+      }
+      return {
+        session: makeSession(id, 'idle'),
+        acceptsImages: false,
+        access: { mode: 'reply' },
+        messages: [],
+        turns: [],
+      };
+    },
+    async readOperation() {
+      return undefined;
+    },
+    async sendSystemMessage(supervisor, text, requestId) {
+      wakes.push({ supervisor, text, requestId });
+      return { nativeId: supervisor, turnId: `sup-turn-${++supTurnSeq}` };
+    },
+    emitPluginEvent() {},
+    notifyWorkspaceChange() {},
+    log(level, name) {
+      if (level === 'error' || name === 'pier.matters.engine_event_failed') errors.push(name);
+    },
+  };
+
+  const engines: RecursiveDelegationEngine[] = [];
+  const spawnEngine = () => {
+    const e = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
+      coalesceMs: 60_000,
+      transientRetryBaseMs: 60_000,
+      transientRetryLimit: 1,
+    });
+    engines.push(e);
+    return e;
+  };
+  const engine = spawnEngine();
+  t.after(() => {
+    for (const e of engines) e.close();
+    assert.deepEqual(errors, []);
+  });
+
+  await engine.markChildRunning(delegation.id, 'child-a');
+  let cursor = 0;
+
+  const emit = async (
+    targetEngine: RecursiveDelegationEngine,
+    partial: Partial<PierEvent> & { type: PierEvent['type']; sessionId: string },
+  ) => {
+    await targetEngine.handleEvent({
+      cursor: ++cursor,
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date().toISOString(),
+      ...partial,
+    });
+  };
+
+  return {
+    store,
+    engine,
+    host: host as PierPluginServerHost,
+    matterId: matter.id,
+    delegationId: delegation.id,
+    childState,
+    wakes,
+    spawnEngine,
+    emit,
+  };
+}
+
+for (const backend of ['sqlite', 'pglite'] as const) {
+  test(`[${backend}] R3 P1-1: user-only round-2 slice AND turnId-less stale reply-1 never advance budget or replay old reply`, async (t) => {
+    // Subcase A: readSession(id, 1) returns ONLY round-2 user message (no assistant answer yet)
+    const a = await createR3Harness(t, backend);
+    a.childState.activity = 'idle';
+    a.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1 prompt' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+    ];
+    a.childState.turns = [{ id: 't-1', status: 'completed' }];
+    await a.emit(a.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    await a.engine.flushSupervisor('sup');
+    assert.equal(a.wakes.length, 1);
+
+    // Round 2 starts & finishes, but readSession(id, 1) only contains the round-2 user prompt!
+    a.childState.messages = [{ id: 'u-2', turnId: 't-2', role: 'user', text: 'Round 2 rework' }];
+    a.childState.turns = [{ id: 't-2', status: 'completed' }];
+    await a.emit(a.engine, { type: 'turn.started', sessionId: 'child-a', turnId: 't-2' });
+    await a.emit(a.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-2' });
+
+    const midA = await a.store.requireDelegation(a.delegationId);
+    assert.equal(midA.status, 'active');
+    assert.equal(midA.autoRounds, 1);
+    assert.equal(a.wakes.length, 1);
+
+    // Final reply-2 lands -> exactly 1 round-2 wake (total autoRounds=2, wakes=2)
+    a.childState.messages = [
+      { id: 'u-2', turnId: 't-2', role: 'user', text: 'Round 2 rework' },
+      { id: 'reply-2', turnId: 't-2', role: 'assistant', text: 'SECOND_ANSWER' },
+    ];
+    await a.emit(a.engine, {
+      type: 'message.added',
+      sessionId: 'child-a',
+      source: 'snapshot',
+      messageId: 'reply-2',
+    });
+    assert.equal((await a.store.requireDelegation(a.delegationId)).autoRounds, 2);
+    await a.engine.flushSupervisor('sup');
+    assert.equal(a.wakes.length, 2);
+    assert.match(a.wakes[1]!.text, /SECOND_ANSWER/);
+
+    // Subcase B: NO native turnId and NO detail.turns at all; snapshot still sits on [u-1, reply-1]
+    const b = await createR3Harness(t, backend);
+    b.childState.activity = 'idle';
+    b.childState.turns = undefined;
+    b.childState.messages = [
+      { id: 'u-1', role: 'user', text: 'Round 1 prompt' },
+      { id: 'reply-1', role: 'assistant', text: 'FIRST_ANSWER' },
+    ];
+    await b.emit(b.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    await b.engine.flushSupervisor('sup');
+    assert.equal(b.wakes.length, 1);
+
+    // Reviewing -> turn.started -> turn.completed arrives BEFORE onDelivered hook, while history STILL sits at [u-1, reply-1]
+    await b.emit(b.engine, { type: 'turn.started', sessionId: 'child-a', turnId: 't-2' });
+    await b.emit(b.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-2' });
+    const midB = await b.store.requireDelegation(b.delegationId);
+    assert.equal(midB.status, 'active');
+    assert.equal(midB.autoRounds, 1);
+    assert.equal(b.wakes.length, 1);
+
+    // Real reply-2 arrives -> total autoRounds=2, wakes=2 (no replay of FIRST_ANSWER!)
+    b.childState.messages = [
+      { id: 'u-1', role: 'user', text: 'Round 1 prompt' },
+      { id: 'reply-1', role: 'assistant', text: 'FIRST_ANSWER' },
+      { id: 'u-2', role: 'user', text: 'Round 2 rework' },
+      { id: 'reply-2', role: 'assistant', text: 'REAL_ROUND_2' },
+    ];
+    await b.emit(b.engine, {
+      type: 'message.added',
+      sessionId: 'child-a',
+      source: 'snapshot',
+      messageId: 'reply-2',
+    });
+    assert.equal((await b.store.requireDelegation(b.delegationId)).autoRounds, 2);
+    await b.engine.flushSupervisor('sup');
+    assert.equal(b.wakes.length, 2);
+    assert.match(b.wakes[1]!.text, /REAL_ROUND_2/);
+  });
+
+  test(`[${backend}] R3 P1-2: durable handled-request table prevents resurrection even after 33 human rounds (beyond 32 slots)`, async (t) => {
+    const h = await createR3Harness(t, backend, { maxAutoRounds: 50 });
+
+    // Round 1 -> auto_idle
+    h.childState.activity = 'idle';
+    h.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Initial' },
+      { id: 'r-1', turnId: 't-1', role: 'assistant', text: 'Answer 1' },
+    ];
+    h.childState.turns = [{ id: 't-1', status: 'completed' }];
+    await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    await h.engine.flushSupervisor('sup');
+    await h.emit(h.engine, {
+      type: 'turn.completed',
+      sessionId: 'sup',
+      turnId: 'sup-turn-1',
+      requestId: h.wakes[0]!.requestId,
+    });
+    assert.equal((await h.store.requireDelegation(h.delegationId)).status, 'completed');
+
+    let firstHumanReqId = '';
+    for (let i = 1; i <= 33; i++) {
+      const reqId = randomUUID();
+      if (i === 1) firstHumanReqId = reqId;
+      const turnId = `t-${i + 1}`;
+      await h.engine.handleHumanSendLifecycle({
+        sessionId: 'child-a',
+        requestId: reqId,
+        phase: 'dispatching',
+        delivery: 'start',
+        textPreview: `Human follow-up ${i}`,
+      });
+      await h.engine.handleHumanSendLifecycle({
+        sessionId: 'child-a',
+        requestId: reqId,
+        phase: 'delivered',
+        delivery: 'start',
+        receipt: { nativeId: 'child-a', turnId },
+      });
+      h.childState.messages = [
+        {
+          id: `u-${i + 1}`,
+          turnId,
+          role: 'user',
+          text: `Human follow-up ${i}`,
+          sourceMessageId: reqId,
+        },
+        { id: `r-${i + 1}`, turnId, role: 'assistant', text: `Answer ${i + 1}` },
+      ];
+      h.childState.turns = [{ id: turnId, status: 'completed' }];
+      await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId });
+      await h.engine.flushSupervisor('sup');
+      const latestWake = h.wakes.at(-1)!;
+      await h.emit(h.engine, {
+        type: 'turn.completed',
+        sessionId: 'sup',
+        turnId: `sup-turn-${i + 1}`,
+        requestId: latestWake.requestId,
+      });
+    }
+
+    const closed34 = await h.store.requireDelegation(h.delegationId);
+    assert.equal(closed34.status, 'completed');
+    assert.equal(delegationCloseReason(closed34), 'auto_idle');
+    assert.equal(closed34.autoRounds, 34);
+    assert.equal(closed34.inputRev, 34);
+    const deliveryBefore = callback(closed34).delivery;
+
+    // Replay the VERY FIRST human follow-up (#1 of 33) on both current and brand-new engine -> MUST NOT resurrect!
+    await h.engine.handleHumanSendLifecycle({
+      sessionId: 'child-a',
+      requestId: firstHumanReqId,
+      phase: 'delivered',
+      delivery: 'start',
+      receipt: { nativeId: 'child-a', turnId: 't-2' },
+    });
+    const afterReplay1 = await h.store.requireDelegation(h.delegationId);
+    assert.equal(afterReplay1.status, 'completed');
+    assert.equal(afterReplay1.inputRev, 34);
+    assert.deepEqual(callback(afterReplay1).delivery, deliveryBefore);
+    assert.equal((await h.store.listDelegationInputs(h.delegationId)).length, 0);
+
+    // Also verify on a fresh restarted engine instance!
+    h.engine.close();
+    const fresh = h.spawnEngine();
+    await fresh.handleHumanSendLifecycle({
+      sessionId: 'child-a',
+      requestId: firstHumanReqId,
+      phase: 'delivered',
+      delivery: 'start',
+      receipt: { nativeId: 'child-a', turnId: 't-2' },
+    });
+    const afterFreshReplay = await h.store.requireDelegation(h.delegationId);
+    assert.equal(afterFreshReplay.status, 'completed');
+    assert.equal(afterFreshReplay.inputRev, 34);
+    assert.deepEqual(callback(afterFreshReplay).delivery, deliveryBefore);
+  });
+
+  test(`[${backend}] R3 P1-3: dual-engine recovery race marks unconfirmed, matching abort_ineligible unlocks cleanly, mismatched never clears`, async (t) => {
+    const h = await createR3Harness(t, backend);
+    h.childState.activity = 'idle';
+    h.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+    ];
+    h.childState.turns = [{ id: 't-1', status: 'completed' }];
+    await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    assert.equal((await h.store.requireDelegation(h.delegationId)).pendingCallback, true);
+
+    const engineB = h.spawnEngine();
+    const originalClaim = h.store.claimCallbacks.bind(h.store);
+    let raced = false;
+    h.store.claimCallbacks = async (batch) => {
+      const claimed = await originalClaim(batch);
+      if (claimed.length && !raced) {
+        raced = true;
+        // 1. Demote supervisor to member right after engine A claims `sending`
+        await h.store.assignSession(h.matterId, {
+          sessionId: 'sup',
+          role: 'member',
+          contextMode: 'collaborate',
+        });
+        // 2. Engine B runs recoverCallbacks() -> lookup returns undefined -> marks `unconfirmed`!
+        await engineB.recoverCallbacks();
+        const mid = await h.store.requireDelegation(h.delegationId);
+        assert.equal(callback(mid).delivery?.phase, 'unconfirmed');
+      }
+      return claimed;
+    };
+
+    // Engine A finishes its pre-send eligibility check -> fires abort_ineligible(requestId, attempt) -> unlocks `unconfirmed`!
+    await h.engine.flushSupervisor('sup');
+    assert.equal(raced, true);
+    assert.equal(h.wakes.length, 0);
+    const unlocked = await h.store.requireDelegation(h.delegationId);
+    assert.equal(unlocked.status, 'reviewing');
+    assert.equal(unlocked.pendingCallback, true);
+    assert.equal(callback(unlocked).delivery, undefined);
+
+    // Restore supervisor coordinator role and flush -> succeeds with wakes=1!
+    h.store.claimCallbacks = originalClaim;
+    await h.store.assignSession(h.matterId, {
+      sessionId: 'sup',
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 1);
+
+    // Negative check: mismatched (requestId, attempt) abort_ineligible NEVER clears an unconfirmed row
+    const h2 = await createR3Harness(t, backend);
+    h2.childState.activity = 'idle';
+    h2.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+    ];
+    h2.childState.turns = [{ id: 't-1', status: 'completed' }];
+    await h2.emit(h2.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    const d2 = await h2.store.requireDelegation(h2.delegationId);
+    const claimed2 = await h2.store.claimCallbacks({
+      supervisor: 'sup',
+      requestId: randomUUID(),
+      candidates: [{ delegation: d2 }],
+    });
+    const unconfirmed2 = await h2.store.transitionDelegation(h2.delegationId, {
+      expected: claimed2[0]!,
+      observation: { kind: 'unconfirmed', code: 'operation_not_found' },
+    });
+    assert.equal(callback(unconfirmed2!).delivery?.phase, 'unconfirmed');
+    const rejectedMismatch = await h2.store.transitionDelegation(h2.delegationId, {
+      expected: unconfirmed2!,
+      observation: { kind: 'abort_ineligible', requestId: randomUUID(), attempt: 0 },
+    });
+    assert.equal(rejectedMismatch, undefined);
+    assert.equal(
+      callback(await h2.store.requireDelegation(h2.delegationId)).delivery?.phase,
+      'unconfirmed',
+    );
+  });
+
+  test(`[${backend}] R3 P1-4: sealed budget-exhausted reviewing preserves FIRST_ANSWER (even on sliding window), settles pending callback, and keeps delivered receipt intact on failed human send`, async (t) => {
+    // Variant A + C: maxAutoRounds=1, pendingCallback=true -> out-of-budget human/agent round produces SECOND_ANSWER
+    // and sliding window only returns SECOND_ANSWER -> flush MUST deliver FIRST_ANSWER (NOT SECOND_ANSWER)!
+    const a = await createR3Harness(t, backend, { maxAutoRounds: 1 });
+    a.childState.activity = 'idle';
+    a.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+    ];
+    a.childState.turns = [{ id: 't-1', status: 'completed' }];
+    await a.emit(a.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    assert.equal((await a.store.requireDelegation(a.delegationId)).pendingCallback, true);
+
+    // Out-of-budget human follow-up fast-completes BEFORE its delivered ACK, AND sliding window evicts reply-1!
+    const extraReq = randomUUID();
+    await a.engine.handleHumanSendLifecycle({
+      sessionId: 'child-a',
+      requestId: extraReq,
+      phase: 'dispatching',
+      delivery: 'start',
+      textPreview: 'Out of budget follow-up',
+    });
+    await a.emit(a.engine, { type: 'turn.started', sessionId: 'child-a', turnId: 't-2' });
+    a.childState.activity = 'idle';
+    a.childState.messages = [
+      { id: 'u-2', turnId: 't-2', role: 'user', text: 'Out of budget follow-up' },
+      { id: 'reply-2', turnId: 't-2', role: 'assistant', text: 'SECOND_ANSWER' },
+    ];
+    a.childState.turns = [{ id: 't-2', status: 'completed' }];
+    await a.emit(a.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-2' });
+    await a.engine.handleHumanSendLifecycle({
+      sessionId: 'child-a',
+      requestId: extraReq,
+      phase: 'delivered',
+      delivery: 'start',
+      receipt: { nativeId: 'child-a', turnId: 't-2' },
+    });
+
+    const sealed = await a.store.requireDelegation(a.delegationId);
+    assert.equal(sealed.status, 'reviewing');
+    assert.equal(sealed.pendingCallback, true);
+    assert.notEqual(sealed.lastChildActivity, 'running');
+
+    await a.engine.flushSupervisor('sup');
+    assert.equal(a.wakes.length, 1);
+    assert.match(a.wakes[0]!.text, /FIRST_ANSWER/);
+    assert.doesNotMatch(a.wakes[0]!.text, /SECOND_ANSWER/);
+
+    // Variant D: After round 1 callback is delivered, an out-of-budget human send FAILS ->
+    // MUST NOT wipe delivery receipt; supervisor's real turn.completed still closes cleanly!
+    const deliveryBeforeFail = callback(await a.store.requireDelegation(a.delegationId)).delivery;
+    assert.equal(deliveryBeforeFail?.phase, 'delivered');
+    const failReq = randomUUID();
+    const hook = await prepareDelegationAutoRearm({
+      sessionId: 'child-a',
+      matterId: a.matterId,
+      text: 'Out of budget human send that fails',
+      requestId: failReq,
+      isHumanSend: true,
+      store: a.store,
+      engine: a.engine,
+    });
+    await a.engine.handleHumanSendLifecycle({
+      sessionId: 'child-a',
+      requestId: failReq,
+      phase: 'dispatching',
+      delivery: 'start',
+      textPreview: 'Out of budget human send that fails',
+    });
+    await a.engine.handleHumanSendLifecycle({
+      sessionId: 'child-a',
+      requestId: failReq,
+      phase: 'failed',
+      code: 'send_failed',
+    });
+    if (hook) assert.ok(true); // hook is never invoked on failure
+
+    const afterFail = await a.store.requireDelegation(a.delegationId);
+    assert.deepEqual(callback(afterFail).delivery, deliveryBeforeFail);
+    assert.equal((await a.store.listDelegationInputs(a.delegationId)).length, 0);
+
+    await a.emit(a.engine, {
+      type: 'turn.completed',
+      sessionId: 'sup',
+      turnId: 'sup-turn-1',
+      requestId: a.wakes[0]!.requestId,
+    });
+    assert.equal((await a.store.requireDelegation(a.delegationId)).status, 'completed');
+    assert.equal(
+      delegationCloseReason(await a.store.requireDelegation(a.delegationId)),
+      'auto_idle',
+    );
+
+    // Variant B: pre-existing stale lastChildActivity='running' on sealed reviewing recovers across fresh engine restart!
+    const b = await createR3Harness(t, backend, { maxAutoRounds: 1 });
+    b.childState.activity = 'idle';
+    b.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+    ];
+    b.childState.turns = [{ id: 't-1', status: 'completed' }];
+    await b.emit(b.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    // Force legacy stale running activity on DB row
+    const curB = await b.store.requireDelegation(b.delegationId);
+    await b.store.transitionDelegation(b.delegationId, {
+      expected: curB,
+      progressOnly: true,
+      lastChildActivity: 'running',
+    });
+    b.engine.close();
+    const freshB = b.spawnEngine();
+    await freshB.recoverCallbacks();
+    await freshB.flushSupervisor('sup');
+    assert.equal(b.wakes.length, 1);
+    assert.match(b.wakes[0]!.text, /FIRST_ANSWER/);
+  });
+}

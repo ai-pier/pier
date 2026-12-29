@@ -772,6 +772,35 @@ export abstract class PostgresMattersDelegationsBase {
     await tx.query(`DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1`, [id]);
   }
 
+  async hasHandledDelegationRequest(
+    delegationId: string,
+    requestId: string,
+    tx: PluginSqlExecutor = this.db,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    const res = await tx.query<{ ok: number }>(
+      `SELECT 1 AS ok FROM ${this.tables.delegationHandledRequests} WHERE delegation_id = $1 AND request_id = $2`,
+      [delegationId, requestId],
+    );
+    return res.rows.length > 0;
+  }
+
+  private async recordHandledRequests(
+    delegationId: string,
+    requestIds: readonly string[],
+    now: string,
+    tx: PluginSqlExecutor,
+  ) {
+    const unique = [...new Set(requestIds.filter(Boolean))];
+    if (!unique.length) return;
+    await tx.query(
+      `INSERT INTO ${this.tables.delegationHandledRequests} (delegation_id, request_id, handled_at)
+       SELECT $1, req_id, $3 FROM unnest($2::text[]) AS req_id
+       ON CONFLICT (delegation_id, request_id) DO NOTHING`,
+      [delegationId, unique, now],
+    );
+  }
+
   async transitionDelegation(
     id: string,
     patch: DelegationTransitionPatch,
@@ -783,6 +812,13 @@ export abstract class PostgresMattersDelegationsBase {
         [id],
       );
       const current = rows[0] ? mapDelegation(rows[0]) : undefined;
+      if (
+        current &&
+        patch.rejectIfHandledRequestId &&
+        (await this.hasHandledDelegationRequest(id, patch.rejectIfHandledRequestId, tx))
+      ) {
+        return;
+      }
       if (current && patch.requireCoordinatorSupervisor) {
         const supRes = await tx.query<{
           matter_id: string;
@@ -853,6 +889,17 @@ export abstract class PostgresMattersDelegationsBase {
           Number(!!patch.bumpInputRev),
         ],
       );
+      const handledToRecord: string[] = [
+        ...(patch.consumedInputs ?? []),
+        ...(patch.recordHandledRequestIds ?? []),
+      ];
+      if (patch.clearInputs) {
+        const existingInputRows = await tx.query<{ request_id: string }>(
+          `SELECT request_id FROM ${this.tables.delegationInputs} WHERE delegation_id = $1`,
+          [id],
+        );
+        for (const r of existingInputRows.rows) handledToRecord.push(r.request_id);
+      }
       if (patch.consumedInputs?.length)
         await tx.query(
           `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state IN ('dispatching','delivered','unknown')
@@ -871,6 +918,7 @@ export abstract class PostgresMattersDelegationsBase {
           [id],
         );
       if (patch.input) await this.upsertDelegationInput(id, patch.input, tx);
+      if (handledToRecord.length) await this.recordHandledRequests(id, handledToRecord, v.now, tx);
       const result = mapDelegation(res.rows[0]);
       if (patch.observation && result.status === 'completed') {
         await tx.query(
