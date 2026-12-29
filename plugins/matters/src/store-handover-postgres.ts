@@ -266,13 +266,15 @@ export async function handoverCoordinatorPostgres(
                 pending_since = NULL,
                 callback_revision = $1,
                 callback_json = $2,
+                close_reason = 'explicit',
+                rearm_meta_json = NULL,
                 last_summary = COALESCE(last_summary, $3),
                 updated_at = $4,
                 completed_at = COALESCE(completed_at, $5)
           WHERE id = $6`,
         [
           callback(delegation).revision + 1,
-          encodePreservingChildOnly(delegation, 'explicit'),
+          encodePreservingChildOnly(delegation),
           SELF_LOOP_CLOSURE_SUMMARY,
           now,
           now,

@@ -1,11 +1,24 @@
-import { parsePeerMessageEnvelope, type Activity } from '@ai-pier/core';
+import { PierError, parsePeerMessageEnvelope, type Activity, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
-import { callback, delegationCloseReason } from './callback-state.ts';
+import {
+  callback,
+  delegationCloseReason,
+  delegationRearmMeta,
+  type DelegationRearmMeta,
+} from './callback-state.ts';
 import { isTerminalActivityState, type ReviewEvent } from './child-round.ts';
-import type { DelegationInput, MatterDelegation } from './model.ts';
-import type { MattersStoreLike } from './store-types.ts';
+import type { DelegationInput, MatterDelegation, MatterSessionBinding } from './model.ts';
+import type { DelegationTransitionPatch, MattersStoreLike } from './store-types.ts';
 
 export type DelegationRearmSenderKind = 'agent' | 'human';
+
+export interface DelegationRearmGeneration {
+  delegationId: string;
+  status: MatterDelegation['status'];
+  autoRounds: number;
+  lastReplyId?: string;
+  deliveryRequestId?: string;
+}
 
 export interface DelegationAutoRearmEngine {
   sessionEventSequence(sessionId: string): number;
@@ -15,6 +28,7 @@ export interface DelegationAutoRearmEngine {
     requestId: string;
     seqBeforeSend: number;
     senderKind: DelegationRearmSenderKind;
+    captured?: DelegationRearmGeneration;
   }): Promise<MatterDelegation | undefined>;
 }
 
@@ -42,7 +56,9 @@ export function shouldAttemptDelegationAutoRearm(input: {
   text: string;
   isHumanSend: boolean;
 }): boolean {
-  if (input.text.includes('<pier-matter-events')) return false;
+  // Only skip genuine top-level Matters callback envelopes; plain references to
+  // `<pier-matter-events>` inside rework instructions must still auto-rearm.
+  if (input.text.trimStart().startsWith('<pier-matter-events')) return false;
   const peer = parsePeerMessageEnvelope(input.text).meta;
   if (peer?.replyMode === 'send-back') return false;
   if (peer?.fromSessionId && peer.fromSessionId === input.sessionId) return false;
@@ -61,17 +77,33 @@ export function composeDeliveredHooks(
   };
 }
 
-export function prepareDelegationAutoRearm(input: {
+export async function prepareDelegationAutoRearm(input: {
   sessionId: string;
   matterId: string;
   text: string;
   requestId: string;
   isHumanSend: boolean;
+  store: MattersStoreLike;
   engine: DelegationAutoRearmEngine;
-}): (() => Promise<void>) | undefined {
+}): Promise<(() => Promise<void>) | undefined> {
   if (!shouldAttemptDelegationAutoRearm(input)) return undefined;
   const seqBeforeSend = input.engine.sessionEventSequence(input.sessionId);
   const senderKind: DelegationRearmSenderKind = input.isHumanSend ? 'human' : 'agent';
+  const latest = (
+    await input.store.listDelegations({
+      matterId: input.matterId,
+      childSessionId: input.sessionId,
+    })
+  )[0];
+  const captured: DelegationRearmGeneration | undefined = latest
+    ? {
+        delegationId: latest.id,
+        status: latest.status,
+        autoRounds: latest.autoRounds,
+        lastReplyId: callback(latest).child?.last?.reply,
+        deliveryRequestId: callback(latest).delivery?.requestId,
+      }
+    : undefined;
   return async () => {
     await input.engine.rearmDelegationAfterSend({
       sessionId: input.sessionId,
@@ -79,8 +111,28 @@ export function prepareDelegationAutoRearm(input: {
       requestId: input.requestId,
       seqBeforeSend,
       senderKind,
+      captured,
     });
   };
+}
+
+function hasNewerReviewGeneration(
+  latest: MatterDelegation,
+  captured?: DelegationRearmGeneration,
+): boolean {
+  if (!captured || captured.delegationId !== latest.id) return false;
+  if (latest.autoRounds > captured.autoRounds) return true;
+  const latestCb = callback(latest);
+  const latestReplyId = latestCb.child?.last?.reply;
+  if (latestReplyId && latestReplyId !== captured.lastReplyId) return true;
+  if (
+    captured.status === 'reviewing' &&
+    latest.pendingCallback &&
+    latestCb.delivery?.requestId !== captured.deliveryRequestId
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -89,9 +141,8 @@ export function prepareDelegationAutoRearm(input: {
  * child whose latest delegation in the active matter is `reviewing` or was auto-closed
  * by `supervisor_review_turn_idle` (`auto_idle`).
  *
- * Strictly ignores explicit closures (`explicit`), archive/done/unassign closures,
- * cancelled/paused-by-human/needs-human rows, exhausted auto-round budgets,
- * self-loops, archived/handed-over supervisors, inactive matters, and replayed requestIds.
+ * Enforces real-time coordinator eligibility, round budgets, generation protection,
+ * DAG cycle prevention, reversible queued human re-arm metadata, and replay idempotency.
  */
 export async function rearmDelegationOnSend(
   deps: DelegationAutoRearmDeps,
@@ -101,13 +152,22 @@ export async function rearmDelegationOnSend(
     requestId: string;
     seqBeforeSend: number;
     senderKind: DelegationRearmSenderKind;
+    captured?: DelegationRearmGeneration;
     onlyAutoIdle?: boolean;
     humanInput?: DelegationRearmHumanInput;
   },
 ): Promise<MatterDelegation | undefined> {
   if (deps.stopped()) return undefined;
-  const { sessionId, matterId, requestId, seqBeforeSend, senderKind, onlyAutoIdle, humanInput } =
-    params;
+  const {
+    sessionId,
+    matterId,
+    requestId,
+    seqBeforeSend,
+    senderKind,
+    captured,
+    onlyAutoIdle,
+    humanInput,
+  } = params;
   const matter = await deps.store.getMatter(matterId);
   if (!matter || matter.status !== 'active') return undefined;
 
@@ -128,6 +188,7 @@ export async function rearmDelegationOnSend(
   if (
     !supervisorBinding ||
     supervisorBinding.matterId !== matter.id ||
+    supervisorBinding.role !== 'coordinator' ||
     supervisorBinding.workState === 'archived' ||
     supervisorBinding.handedOverTo
   ) {
@@ -135,39 +196,68 @@ export async function rearmDelegationOnSend(
   }
 
   const latestCallback = callback(latest);
-  if (latestCallback.lastRearmRequestId === requestId) return undefined;
+  const existingMeta = delegationRearmMeta(latest);
+  if (existingMeta?.lastRearmRequestId === requestId) return undefined;
+
+  // Unified round-budget gate across both `reviewing` and `completed (auto_idle)`.
+  if (latest.autoRounds >= latest.maxAutoRounds) return undefined;
 
   if (latest.status === 'reviewing') {
     if (onlyAutoIdle) return undefined;
-    // Fast-completion guard: if the child already produced a new round during send
-    // and ChildReviews already queued a fresh callback, never overwrite it back to active.
-    if (deps.sessionEventSequence(sessionId) > seqBeforeSend && latest.pendingCallback) {
-      return undefined;
-    }
+    if (hasNewerReviewGeneration(latest, captured)) return undefined;
   } else if (latest.status === 'completed') {
     if (delegationCloseReason(latest) !== 'auto_idle') return undefined;
-    if (latest.autoRounds >= latest.maxAutoRounds) return undefined;
   } else {
     return undefined;
   }
 
-  const rearmed = await deps.store.transitionDelegation(latest.id, {
-    expected: latest,
-    status: 'active',
-    pendingCallback: false,
-    rearmRequestId: requestId,
-    ...(humanInput && {
-      bumpInputRev: true,
-      ...(!humanInput.terminalDelivery && { input: humanInput.input }),
+  const keepRestorable =
+    latest.status === 'completed' &&
+    senderKind === 'human' &&
+    (!humanInput || Boolean(humanInput.input.queuedId));
+  const nextRearmMeta: DelegationRearmMeta = {
+    lastRearmRequestId: requestId,
+    ...(keepRestorable && {
+      restorableAutoIdle: {
+        completedAt: latest.completedAt ?? new Date().toISOString(),
+        previousWorkState: binding.workState,
+      },
     }),
-    child: {
-      ...latestCallback.child,
-      waiting: true,
-      start: undefined,
-      deferredReview: undefined,
-      terminalDuringSend: undefined,
-    },
-  });
+  };
+
+  let rearmed: MatterDelegation | undefined;
+  try {
+    rearmed = await deps.store.transitionDelegation(latest.id, {
+      expected: latest,
+      status: 'active',
+      pendingCallback: false,
+      rearmRequestId: requestId,
+      rearmMeta: nextRearmMeta,
+      ...(humanInput && {
+        bumpInputRev: true,
+        ...(!humanInput.terminalDelivery && { input: humanInput.input }),
+      }),
+      child: {
+        ...latestCallback.child,
+        waiting: true,
+        start: undefined,
+        deferredReview: undefined,
+        terminalDuringSend: undefined,
+      },
+    });
+  } catch (error) {
+    if (error instanceof PierError && error.code === 'delegation_cycle') {
+      deps.host.log('warn', 'pier.matters.delegation_auto_rearm_skipped_cycle', {
+        matterId: matter.id,
+        delegationId: latest.id,
+        childSessionId: sessionId,
+        supervisorSessionId: latest.supervisorSessionId,
+        requestId,
+      });
+      return undefined;
+    }
+    throw error;
+  }
   if (!rearmed) return undefined;
 
   if (latest.status === 'completed' && binding.role === 'member' && binding.workState === 'done') {
@@ -191,6 +281,25 @@ export async function rearmDelegationOnSend(
   deps.armWatchdog();
   deps.host.notifyWorkspaceChange();
 
+  return reconcileAfterRearm(deps, rearmed, {
+    sessionId,
+    requestId,
+    seqBeforeSend,
+    humanInput,
+  });
+}
+
+async function reconcileAfterRearm(
+  deps: DelegationAutoRearmDeps,
+  rearmed: MatterDelegation,
+  params: {
+    sessionId: string;
+    requestId: string;
+    seqBeforeSend: number;
+    humanInput?: DelegationRearmHumanInput;
+  },
+): Promise<MatterDelegation> {
+  const { sessionId, requestId, seqBeforeSend, humanInput } = params;
   if (humanInput?.terminalDelivery && !(await deps.store.hasOpenChildDelegations(sessionId))) {
     return deps.reconcileChild(
       rearmed,
@@ -202,11 +311,6 @@ export async function rearmDelegationOnSend(
       },
     );
   }
-
-  // Fast-completion reconciliation: if the child already reached a terminal state
-  // while the send was in flight (before this delivered hook ran), reconcile now
-  // against the preserved `child.last` checkpoint so the new reply is never missed
-  // and the previous round's reply is never re-delivered.
   if (humanInput?.input.queuedId) return rearmed;
   const activity = deps.getActivity(sessionId);
   if (
@@ -218,4 +322,134 @@ export async function rearmDelegationOnSend(
     return deps.reconcileChild(rearmed, activity);
   }
   return rearmed;
+}
+
+/**
+ * Entry point used by `handleHumanSendLifecycle` when no open delegation exists for
+ * the child session: on `delivered`, re-arm an `auto_idle` completed delegation if eligible.
+ */
+export async function handleClosedDelegationHumanDelivered(
+  deps: DelegationAutoRearmDeps,
+  params: {
+    sessionId: string;
+    requestId: string;
+    rawRequestId: string;
+    delivery?: DelegationInput['delivery'];
+    textPreview?: string;
+    receipt: Receipt;
+    seqBeforeSend: number;
+  },
+): Promise<MatterDelegation | undefined> {
+  const binding = await deps.store.getBinding(params.sessionId);
+  if (!binding) return undefined;
+  const terminalDelivery = params.receipt.turnStatus === 'failed' && !params.receipt.queuedId;
+  return rearmDelegationOnSend(deps, {
+    sessionId: params.sessionId,
+    matterId: binding.matterId,
+    requestId: params.requestId,
+    seqBeforeSend: params.seqBeforeSend,
+    senderKind: 'human',
+    onlyAutoIdle: true,
+    humanInput: {
+      terminalDelivery,
+      input: {
+        requestId: params.requestId,
+        state: 'delivered',
+        delivery: params.delivery,
+        textPreview: params.textPreview,
+        turnId: params.receipt.turnId,
+        queuedId: params.receipt.queuedId,
+        clientMessageId:
+          params.receipt.clientMessageId ??
+          (params.rawRequestId !== params.requestId ? params.rawRequestId : undefined),
+      },
+    },
+  });
+}
+
+/**
+ * Order-independent backfill: if `SendPromptContributor.onDelivered` re-armed a delegation
+ * to `active` BEFORE `handleHumanSendLifecycle(delivered)` entered the queue for the same
+ * `requestId`, persist the missing `delegation_inputs` record idempotently and settle any
+ * terminal delivery or queued rollback voucher.
+ */
+export async function backfillRearmedHumanInput(
+  deps: DelegationAutoRearmDeps,
+  delegation: MatterDelegation,
+  params: {
+    sessionId: string;
+    requestId: string;
+    rawRequestId: string;
+    delivery?: DelegationInput['delivery'];
+    textPreview?: string;
+    receipt: Receipt;
+    seqBeforeSend: number;
+  },
+): Promise<MatterDelegation | undefined> {
+  const meta = delegationRearmMeta(delegation);
+  if (meta?.lastRearmRequestId !== params.requestId) return undefined;
+  const terminalDelivery = params.receipt.turnStatus === 'failed' && !params.receipt.queuedId;
+  const input: DelegationInput = {
+    requestId: params.requestId,
+    state: 'delivered',
+    delivery: params.delivery,
+    textPreview: params.textPreview,
+    turnId: params.receipt.turnId,
+    queuedId: params.receipt.queuedId,
+    clientMessageId:
+      params.receipt.clientMessageId ??
+      (params.rawRequestId !== params.requestId ? params.rawRequestId : undefined),
+  };
+  const nextMeta: DelegationRearmMeta = {
+    ...meta,
+    ...(!params.receipt.queuedId && { restorableAutoIdle: undefined }),
+  };
+  const updated = await deps.store.transitionDelegation(delegation.id, {
+    expected: delegation,
+    ...(!terminalDelivery && { input }),
+    bumpInputRev: true,
+    clearUnknown: true,
+    rearmMeta: nextMeta,
+  });
+  if (!updated) return undefined;
+  deps.host.notifyWorkspaceChange();
+  return reconcileAfterRearm(deps, updated, {
+    sessionId: params.sessionId,
+    requestId: params.requestId,
+    seqBeforeSend: params.seqBeforeSend,
+    humanInput: { input, terminalDelivery },
+  });
+}
+
+/**
+ * When a queued human send that re-armed an `auto_idle` delegation is cancelled or fails
+ * definitively before any turn starts, build the atomic rollback patch to restore the
+ * original `completed (auto_idle)` state, `completedAt`, and member `workState`.
+ */
+export function buildAutoIdleRollbackPatch(
+  delegation: MatterDelegation,
+  inputs: readonly DelegationInput[],
+  nextInput: DelegationInput,
+  requestId: string,
+): Partial<DelegationTransitionPatch> | undefined {
+  if (nextInput.state !== 'failed' || delegation.status !== 'active') return undefined;
+  const meta = delegationRearmMeta(delegation);
+  const restorable = meta?.restorableAutoIdle;
+  if (!restorable) return undefined;
+  if (callback(delegation).child?.start) return undefined;
+  if (!inputs.every((item) => item.requestId === requestId || item.state === 'failed')) {
+    return undefined;
+  }
+  const restoreMemberWorkState: MatterSessionBinding['workState'] | undefined =
+    restorable.previousWorkState === 'done' || restorable.previousWorkState === 'archived'
+      ? restorable.previousWorkState
+      : undefined;
+  return {
+    status: 'completed',
+    closeReason: 'auto_idle',
+    completedAt: restorable.completedAt,
+    pendingCallback: false,
+    ...(restoreMemberWorkState && { restoreMemberWorkState }),
+    rearmMeta: { ...meta, restorableAutoIdle: undefined, pendingReplyTurnId: undefined },
+  };
 }

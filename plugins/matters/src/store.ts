@@ -16,7 +16,6 @@ import {
   CallbackReleases,
   callbackAfterEdit,
   claimable,
-  encodeCloseReason,
   transition,
   type CallbackBatch,
 } from './callback-state.ts';
@@ -703,6 +702,8 @@ export class MattersStore {
         worktree_base_branch: 'TEXT',
         worktree_base_commit: 'TEXT',
         input_rev: 'INTEGER NOT NULL DEFAULT 1',
+        close_reason: 'TEXT',
+        rearm_meta_json: 'TEXT',
       })) {
         if (!columns.some((c) => c.name === name))
           this.db.exec(`ALTER TABLE matter_delegations ADD COLUMN ${name} ${type}`);
@@ -1562,7 +1563,8 @@ export class MattersStore {
             .prepare(
               `UPDATE matter_delegations
                SET status = 'cancelled',
-                   pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = ?,
+                   pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+                   close_reason = 'session_unassigned', rearm_meta_json = NULL,
                    escalation_claim_request_id = NULL,
                    last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                    updated_at = ?,
@@ -1571,15 +1573,21 @@ export class MattersStore {
                  AND (child_session_id = ? OR supervisor_session_id = ?)
                  AND status NOT IN ('completed', 'cancelled')`,
             )
-            .run(
-              encodeCloseReason('session_unassigned'),
-              now,
-              now,
-              binding.matterId,
-              sessionId,
-              sessionId,
-            );
+            .run(now, now, binding.matterId, sessionId, sessionId);
         }
+        this.db
+          .prepare(
+            `UPDATE matter_delegations
+             SET close_reason = 'session_unassigned',
+                 rearm_meta_json = NULL,
+                 callback_revision = callback_revision + 1,
+                 updated_at = ?
+             WHERE matter_id = ?
+               AND (child_session_id = ? OR supervisor_session_id = ?)
+               AND status = 'completed'
+               AND close_reason = 'auto_idle'`,
+          )
+          .run(now, binding.matterId, sessionId, sessionId);
       }
       this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, binding.matterId);
       this.db.exec('COMMIT');
@@ -2019,7 +2027,8 @@ export class MattersStore {
              stall_timeout_ms = ?, stall_watchdog_json = ?, status = ?,
              auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, receipt_json = ?, escalation_json = ?,
              escalation_revision = ?, escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?,
+             close_reason = ?, rearm_meta_json = ?
          WHERE id = ?`,
         )
         .run(
@@ -2043,8 +2052,26 @@ export class MattersStore {
           completedAt,
           edited.revision,
           edited.json,
+          edited.closeReason,
+          edited.rearmMetaJson,
           id,
         );
+      if (supervisorChanged && activeDelegationSet.has(finalStatus)) {
+        const supBinding = this.getBinding(supervisor);
+        if (!supBinding) {
+          this.assignSession(current.matterId, {
+            sessionId: supervisor,
+            role: 'coordinator',
+            contextMode: 'collaborate',
+          });
+        } else if (supBinding.role !== 'coordinator' && supBinding.workState !== 'archived') {
+          this.assignSession(supBinding.matterId, {
+            sessionId: supervisor,
+            role: 'coordinator',
+            contextMode: 'collaborate',
+          });
+        }
+      }
       if (current.status !== 'active' && status === 'active') {
         this.db
           .prepare(
@@ -2190,13 +2217,25 @@ export class MattersStore {
         this.db.exec('COMMIT');
         return;
       }
+      if (
+        !activeDelegationSet.has(current.status) &&
+        activeDelegationSet.has(v.status) &&
+        this.wouldCreateDelegationCycle(current.supervisorSessionId, current.childSessionId, id)
+      ) {
+        throw new PierError(
+          'delegation_cycle',
+          '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
+          409,
+        );
+      }
       const row = this.db
         .prepare(
           `UPDATE matter_delegations
          SET status = ?, auto_rounds = ?, last_child_activity = ?, last_summary = ?,
              escalation_json = ?, escalation_revision = ?,
              escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?, stall_watchdog_json = ?, input_rev = input_rev + ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?,
+             close_reason = ?, rearm_meta_json = ?, stall_watchdog_json = ?, input_rev = input_rev + ?
          WHERE id = ? RETURNING *`,
         )
         .get(
@@ -2213,6 +2252,8 @@ export class MattersStore {
           v.completedAt,
           v.revision,
           v.json,
+          v.closeReason,
+          v.rearmMetaJson,
           v.stallWatchdogJson,
           Number(!!patch.bumpInputRev),
           id,
@@ -2246,6 +2287,14 @@ export class MattersStore {
           AND NOT EXISTS(SELECT 1 FROM matter_delegations WHERE child_session_id=? AND status NOT IN ('completed','cancelled'))`,
           )
           .run(v.now, result.childSessionId, result.childSessionId);
+      } else if (patch.restoreMemberWorkState && result.status === 'completed') {
+        this.db
+          .prepare(
+            `UPDATE matter_sessions SET work_state=?,updated_at=?
+          WHERE session_id=? AND role='member' AND work_state='active'
+          AND NOT EXISTS(SELECT 1 FROM matter_delegations WHERE child_session_id=? AND status NOT IN ('completed','cancelled'))`,
+          )
+          .run(patch.restoreMemberWorkState, v.now, result.childSessionId, result.childSessionId);
       }
       this.db.exec('COMMIT');
     } catch (error) {

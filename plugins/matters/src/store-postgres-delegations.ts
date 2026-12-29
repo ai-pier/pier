@@ -3,7 +3,6 @@ import {
   CallbackReleases,
   callbackAfterEdit,
   claimable,
-  encodeCloseReason,
   transition,
   type CallbackBatch,
 } from './callback-state.ts';
@@ -402,7 +401,7 @@ export abstract class PostgresMattersDelegationsBase {
     this.ensureOpen();
     let completedChildSessionId: string | undefined;
     let completedLastSummary: string | null = null;
-    const released = await this.db.transaction(async (tx) => {
+    const txResult = await this.db.transaction(async (tx) => {
       const rowRes = await tx.query<DelegationRow>(
         `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
         [id],
@@ -575,8 +574,8 @@ export abstract class PostgresMattersDelegationsBase {
                 receipt_json = $11, escalation_json = $12, escalation_revision = $13,
                 escalation_claim_request_id = CASE WHEN $14 THEN NULL ELSE escalation_claim_request_id END,
                 pending_callback = $15, pending_since = $16, updated_at = $17, completed_at = $18,
-                callback_revision = $19, callback_json = $20
-          WHERE id = $21`,
+                callback_revision = $19, callback_json = $20, close_reason = $21, rearm_meta_json = $22
+          WHERE id = $23`,
         [
           supervisor,
           goal,
@@ -598,6 +597,8 @@ export abstract class PostgresMattersDelegationsBase {
           completedAt,
           edited.revision,
           edited.json,
+          edited.closeReason,
+          edited.rearmMetaJson,
           id,
         ],
       );
@@ -611,9 +612,31 @@ export abstract class PostgresMattersDelegationsBase {
         completedChildSessionId = current.childSessionId;
         completedLastSummary = input.lastSummary ? lastSummary : null;
       }
-      return edited.released;
+      return {
+        released: edited.released,
+        promoteSupervisor:
+          supervisorChanged && activeDelegationStatusSet.has(finalStatus)
+            ? { sessionId: supervisor, matterId: current.matterId }
+            : undefined,
+      };
     });
-    this.callbackReleases.committed(released);
+    this.callbackReleases.committed(txResult.released);
+    if (txResult.promoteSupervisor) {
+      const supBinding = await this.getBinding(txResult.promoteSupervisor.sessionId);
+      if (!supBinding) {
+        await this.assignSession(txResult.promoteSupervisor.matterId, {
+          sessionId: txResult.promoteSupervisor.sessionId,
+          role: 'coordinator',
+          contextMode: 'collaborate',
+        });
+      } else if (supBinding.role !== 'coordinator' && supBinding.workState !== 'archived') {
+        await this.assignSession(supBinding.matterId, {
+          sessionId: txResult.promoteSupervisor.sessionId,
+          role: 'coordinator',
+          contextMode: 'collaborate',
+        });
+      }
+    }
     if (completedChildSessionId) {
       if (completedLastSummary) {
         await this.recordSessionDigest(completedChildSessionId, completedLastSummary);
@@ -742,17 +765,34 @@ export abstract class PostgresMattersDelegationsBase {
         `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
         [id],
       );
-      const v = rows[0] && transition(mapDelegation(rows[0]), patch);
-      if (!v) return;
+      const current = rows[0] ? mapDelegation(rows[0]) : undefined;
+      const v = current && transition(current, patch);
+      if (!current || !v) return;
+      if (
+        !activeDelegationStatusSet.has(current.status) &&
+        activeDelegationStatusSet.has(v.status)
+      ) {
+        const open = await this.listDelegationsWith(tx, { onlyOpen: true });
+        if (
+          current.supervisorSessionId === current.childSessionId ||
+          hasDelegationCycleFromEdges(open, current.supervisorSessionId, current.childSessionId, id)
+        ) {
+          throw new PierError(
+            'delegation_cycle',
+            '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
+            409,
+          );
+        }
+      }
       const res = await tx.query<DelegationRow>(
         `UPDATE ${this.tables.delegations}
             SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
                 escalation_json = $5, escalation_revision = $6,
                 escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
                 pending_callback = $8, pending_since = $9, updated_at = $10, completed_at = $11,
-                callback_revision = $12, callback_json = $13, stall_watchdog_json = $14,
-                input_rev = input_rev + $16
-          WHERE id = $15
+                callback_revision = $12, callback_json = $13, close_reason = $14, rearm_meta_json = $15,
+                stall_watchdog_json = $16, input_rev = input_rev + $18
+          WHERE id = $17
          RETURNING *`,
         [
           v.status,
@@ -768,6 +808,8 @@ export abstract class PostgresMattersDelegationsBase {
           v.completedAt,
           v.revision,
           v.json,
+          v.closeReason,
+          v.rearmMetaJson,
           v.stallWatchdogJson,
           id,
           Number(!!patch.bumpInputRev),
@@ -798,6 +840,13 @@ export abstract class PostgresMattersDelegationsBase {
           WHERE session_id=$2 AND role='member' AND work_state='active'
           AND NOT EXISTS(SELECT 1 FROM ${this.tables.delegations} WHERE child_session_id=$2 AND status NOT IN ('completed','cancelled'))`,
           [v.now, result.childSessionId],
+        );
+      } else if (patch.restoreMemberWorkState && result.status === 'completed') {
+        await tx.query(
+          `UPDATE ${this.tables.sessions} SET work_state=$1,updated_at=$2
+          WHERE session_id=$3 AND role='member' AND work_state='active'
+          AND NOT EXISTS(SELECT 1 FROM ${this.tables.delegations} WHERE child_session_id=$3 AND status NOT IN ('completed','cancelled'))`,
+          [patch.restoreMemberWorkState, v.now, result.childSessionId],
         );
       }
       return { result, released: v.released };
@@ -1093,7 +1142,8 @@ export abstract class PostgresMattersDelegationsBase {
         const openRes = await tx.query<{ id: string }>(
           `UPDATE ${this.tables.delegations}
               SET status = 'cancelled',
-                  pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = $4,
+                  pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+                  close_reason = 'session_unassigned', rearm_meta_json = NULL,
                   escalation_claim_request_id = NULL,
                   last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                   updated_at = $1,
@@ -1102,9 +1152,21 @@ export abstract class PostgresMattersDelegationsBase {
               AND (child_session_id = $3 OR supervisor_session_id = $3)
               AND status NOT IN ('completed', 'cancelled')
            RETURNING id`,
-          [now, binding.matterId, sessionId, encodeCloseReason('session_unassigned')],
+          [now, binding.matterId, sessionId],
         );
         ids = openRes.rows.map((r) => r.id);
+        await tx.query(
+          `UPDATE ${this.tables.delegations}
+              SET close_reason = 'session_unassigned',
+                  rearm_meta_json = NULL,
+                  callback_revision = callback_revision + 1,
+                  updated_at = $1
+            WHERE matter_id = $2
+              AND (child_session_id = $3 OR supervisor_session_id = $3)
+              AND status = 'completed'
+              AND close_reason = 'auto_idle'`,
+          [now, binding.matterId, sessionId],
+        );
       }
       await tx.query(`UPDATE ${this.tables.matters} SET updated_at = $1 WHERE id = $2`, [
         now,

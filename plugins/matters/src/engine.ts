@@ -1,5 +1,5 @@
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
-import { callback } from './callback-state.ts';
+import { callback, delegationRearmMeta } from './callback-state.ts';
 import { CallbackDelivery, fullReply } from './callback-delivery.ts';
 import {
   CallbackFlushScheduler,
@@ -37,7 +37,14 @@ import type { MattersStoreLike } from './store-types.ts';
 import { emitFollowup, emitTransition } from './events.ts';
 import { StallWatchdog, advanceStallProgress, type StallProgressKind } from './stall-watchdog.ts';
 import { SupervisorRecovery } from './supervisor-recovery.ts';
-import { rearmDelegationOnSend, type DelegationRearmSenderKind } from './delegation-rearm.ts';
+import {
+  backfillRearmedHumanInput,
+  buildAutoIdleRollbackPatch,
+  handleClosedDelegationHumanDelivered,
+  rearmDelegationOnSend,
+  type DelegationRearmGeneration,
+  type DelegationRearmSenderKind,
+} from './delegation-rearm.ts';
 
 const HUMAN_SEND_BUSY_GRACE_MS = 1200;
 const CALLBACK_BATCH_LIMIT = 32;
@@ -264,6 +271,7 @@ export class RecursiveDelegationEngine {
     requestId: string;
     seqBeforeSend: number;
     senderKind: DelegationRearmSenderKind;
+    captured?: DelegationRearmGeneration;
   }): Promise<MatterDelegation | undefined> {
     if (this.closed) return undefined;
     let result: MatterDelegation | undefined;
@@ -469,37 +477,21 @@ export class RecursiveDelegationEngine {
         }
         if (event.phase === 'delivered') {
           const dispatchMeta = this.humanDispatchMeta.get(dispatchKey);
-          const seqBeforeSend = dispatchMeta?.seq ?? this.sessionEventSequence(sessionId);
           this.humanDispatchMeta.delete(dispatchKey);
           this.humanSendPendingSince.delete(sessionId);
-          const binding = await this.store.getBinding(sessionId);
-          if (!binding) return;
-          const terminalDelivery = event.receipt.turnStatus === 'failed' && !event.receipt.queuedId;
-          await rearmDelegationOnSend(this.autoRearmDeps(), {
+          await handleClosedDelegationHumanDelivered(this.autoRearmDeps(), {
             sessionId,
-            matterId: binding.matterId,
             requestId,
-            seqBeforeSend,
-            senderKind: 'human',
-            onlyAutoIdle: true,
-            humanInput: {
-              terminalDelivery,
-              input: {
-                requestId,
-                state: 'delivered',
-                delivery: event.delivery,
-                textPreview: dispatchMeta?.textPreview,
-                turnId: event.receipt.turnId,
-                queuedId: event.receipt.queuedId,
-                clientMessageId:
-                  event.receipt.clientMessageId ??
-                  (event.requestId !== requestId ? event.requestId : undefined),
-              },
-            },
+            rawRequestId: event.requestId,
+            delivery: event.delivery,
+            textPreview: dispatchMeta?.textPreview,
+            receipt: event.receipt,
+            seqBeforeSend: dispatchMeta?.seq ?? this.sessionEventSequence(sessionId),
           });
         }
         return;
       }
+      const dispatchMeta = this.humanDispatchMeta.get(dispatchKey);
       if (event.phase !== 'dispatching') this.humanDispatchMeta.delete(dispatchKey);
       for (const d of incoming) {
         const inputs = await this.store.listDelegationInputs(d.id);
@@ -507,6 +499,7 @@ export class RecursiveDelegationEngine {
         const child = callback(d).child;
         if (event.phase === 'dispatching') {
           if (previous && previous.state !== 'failed') continue;
+          const canDeferReview = d.status === 'reviewing' && d.autoRounds < d.maxAutoRounds;
           await this.store.transitionDelegation(d.id, {
             expected: d,
             input: {
@@ -515,11 +508,28 @@ export class RecursiveDelegationEngine {
               delivery: event.delivery,
               textPreview: event.textPreview,
             },
-            ...(d.status === 'reviewing' && {
+            ...(canDeferReview && {
               status: 'active',
               pendingCallback: false,
               child: { ...child, deferredReview: d.pendingCallback },
             }),
+          });
+          continue;
+        }
+        if (
+          event.phase === 'delivered' &&
+          !previous &&
+          delegationRearmMeta(d)?.lastRearmRequestId === requestId
+        ) {
+          this.humanSendPendingSince.delete(sessionId);
+          await backfillRearmedHumanInput(this.autoRearmDeps(), d, {
+            sessionId,
+            requestId,
+            rawRequestId: event.requestId,
+            delivery: event.delivery,
+            textPreview: dispatchMeta?.textPreview,
+            receipt: event.receipt,
+            seqBeforeSend: dispatchMeta?.seq ?? this.sessionEventSequence(sessionId),
           });
           continue;
         }
@@ -549,12 +559,14 @@ export class RecursiveDelegationEngine {
           // Preserve the queued delegation input so review cannot complete before the item drains.
           continue;
         }
+        const drainedToDirect =
+          queuedDrainUpdate && event.phase === 'delivered' && !event.receipt.queuedId;
         const input: DelegationInput =
           event.phase === 'delivered'
             ? {
                 ...previous,
                 state: 'delivered',
-                delivery: event.delivery ?? previous.delivery,
+                delivery: event.delivery ?? (drainedToDirect ? 'start' : previous.delivery),
                 turnId: event.receipt.turnId,
                 queuedId: event.receipt.queuedId,
                 clientMessageId:
@@ -575,6 +587,12 @@ export class RecursiveDelegationEngine {
           child?.deferredReview !== undefined &&
           d.status === 'active' &&
           inputs.every((i) => i.requestId === requestId || i.state === 'failed');
+        const rollbackAutoIdle = buildAutoIdleRollbackPatch(d, inputs, input, requestId);
+        const currentRearmMeta = delegationRearmMeta(d);
+        const clearRestorable =
+          drainedToDirect && Boolean(currentRearmMeta?.restorableAutoIdle)
+            ? { ...currentRearmMeta, restorableAutoIdle: undefined }
+            : undefined;
         const delivered = input.state === 'delivered' && !queuedDrainUpdate;
         const updated = await this.store.transitionDelegation(d.id, {
           expected: d,
@@ -582,6 +600,8 @@ export class RecursiveDelegationEngine {
           bumpInputRev: delivered,
           clearUnknown: delivered,
           ...(restore && { status: 'reviewing', pendingCallback: child.deferredReview }),
+          ...(rollbackAutoIdle ?? {}),
+          ...(clearRestorable && !rollbackAutoIdle && { rearmMeta: clearRestorable }),
           ...(input.state === 'unknown' &&
             d.status === 'active' && {
               lastSummary: '人工消息送达状态未知，请核对子会话后接管并恢复托管。',
@@ -593,8 +613,9 @@ export class RecursiveDelegationEngine {
             }),
           child: {
             ...child,
+            ...(rollbackAutoIdle && { waiting: false }),
             terminalDuringSend: undefined,
-            ...((restore || delivered) && { deferredReview: undefined }),
+            ...((restore || delivered || rollbackAutoIdle) && { deferredReview: undefined }),
           },
         });
         if (!updated) continue;
@@ -628,9 +649,17 @@ export class RecursiveDelegationEngine {
             }
           }
         }
+        const liveActivity = this.activityBySession.get(sessionId);
+        const drainedTerminal =
+          drainedToDirect &&
+          !terminalDelivery &&
+          Boolean(liveActivity && isTerminalActivityState(liveActivity.state));
         if (
           updated.status === 'active' &&
-          (child?.terminalDuringSend || (recovering && delivered) || terminalDelivery) &&
+          (child?.terminalDuringSend ||
+            (recovering && delivered) ||
+            terminalDelivery ||
+            drainedTerminal) &&
           !(await this.store.hasOpenChildDelegations(sessionId))
         ) {
           if (recovering && delivered)
@@ -651,6 +680,24 @@ export class RecursiveDelegationEngine {
               { state: child.terminalDuringSend.state },
               child.terminalDuringSend,
             );
+          else if (drainedTerminal && liveActivity) {
+            await this.children.reconcile(
+              updated,
+              liveActivity,
+              event.receipt.turnId
+                ? {
+                    type:
+                      liveActivity.state === 'failed'
+                        ? 'turn.failed'
+                        : liveActivity.state === 'interrupted'
+                          ? 'turn.interrupted'
+                          : 'turn.completed',
+                    requestId: event.requestId,
+                    turnId: event.receipt.turnId,
+                  }
+                : undefined,
+            );
+          }
         }
       }
       if (event.phase === 'failed') this.humanSendPendingSince.delete(sessionId);

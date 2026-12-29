@@ -6,6 +6,7 @@ import type {
   CallbackReleases,
   CallbackSignal,
   DelegationCloseReason,
+  DelegationRearmMeta,
 } from './callback-state.ts';
 import type { AtomicUndoDeleteGuard, AtomicUndoDeleteResult } from './store-undo-delete.ts';
 import type {
@@ -161,6 +162,8 @@ export type DelegationRow = {
   pending_since?: string | null;
   callback_revision: number | string;
   callback_json: string | null;
+  close_reason?: string | null;
+  rearm_meta_json?: string | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -230,6 +233,9 @@ export interface DelegationTransitionPatch {
   pendingCallback?: boolean;
   closeReason?: DelegationCloseReason;
   rearmRequestId?: string;
+  rearmMeta?: DelegationRearmMeta | null;
+  completedAt?: string | null;
+  restoreMemberWorkState?: MatterSessionBinding['workState'];
   stallWatchdog?: DelegationStallWatchdogState | null;
 }
 

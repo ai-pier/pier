@@ -288,17 +288,17 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           const binding = await store.getBinding(sessionId);
           const matter = binding && (await store.getMatter(binding.matterId));
           if (!binding || !matter || matter.status !== 'active') return { text };
-          const onRearmDelivered = prepareDelegationAutoRearm({
+          const onRearmDelivered = await prepareDelegationAutoRearm({
             sessionId,
             matterId: matter.id,
             text,
             requestId,
             isHumanSend,
+            store,
             engine,
           });
-          if (binding.contextMode !== 'collaborate') {
+          if (binding.contextMode !== 'collaborate')
             return onRearmDelivered ? { text, onDelivered: onRearmDelivered } : { text };
-          }
           const targetSig = `${binding.matterId}:${binding.role}`;
           const intro = await store.getIntroductionState(sessionId);
           const needsIntro = !(intro.signature === targetSig && intro.requestId !== requestId);

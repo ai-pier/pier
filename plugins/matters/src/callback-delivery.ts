@@ -251,13 +251,7 @@ export class CallbackDelivery {
             return phase === undefined || phase === 'retry_wait';
           })
     ).slice(0, 32);
-    const claimed = await this.store.claimCallbacks({
-      supervisor,
-      requestId,
-      candidates: selected,
-    });
-    if (!claimed.length || this.options.stopped()) return false;
-    // Double-check supervisor has not been demoted/handed over right before sending.
+    if (!selected.length || this.options.stopped()) return false;
     const supervisorBinding = await this.store.getBinding(supervisor);
     if (supervisorBinding?.handedOverTo) {
       let liveTarget = supervisorBinding.handedOverTo;
@@ -271,11 +265,30 @@ export class CallbackDelivery {
       this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
         supervisorSessionId: supervisor,
         redirectedToSessionId: liveTarget,
-        delegationCount: claimed.length,
+        delegationCount: selected.length,
       });
       this.options.scheduleImmediate?.(liveTarget);
       return false;
     }
+    if (
+      !supervisorBinding ||
+      supervisorBinding.role !== 'coordinator' ||
+      supervisorBinding.workState === 'archived'
+    ) {
+      this.host.log('info', 'pier.matters.callback_aborted_ineligible_supervisor', {
+        supervisorSessionId: supervisor,
+        role: supervisorBinding?.role ?? 'unbound',
+        workState: supervisorBinding?.workState ?? 'unbound',
+        delegationCount: selected.length,
+      });
+      return false;
+    }
+    const claimed = await this.store.claimCallbacks({
+      supervisor,
+      requestId,
+      candidates: selected,
+    });
+    if (!claimed.length || this.options.stopped()) return false;
     const reports = new Map(selected.map((c) => [c.delegation.id, c]));
     const text = formatMatterCallbackEnvelope(
       claimed.map((d) => ({

@@ -147,6 +147,7 @@ export function reviewOutput(
   detail: Detail | undefined,
   child?: ChildRound,
   event?: ReviewEvent,
+  options?: { requireFreshReply?: boolean },
 ) {
   const reply = detail?.messages.findLast(
     (m) => m.role === 'assistant' && !m.provisional && !m.presentation && m.text.trim(),
@@ -176,7 +177,14 @@ export function reviewOutput(
       (sameInput && !child?.start ? last?.requestId : undefined),
     ...(failure && { failure }),
   };
-  if (!last || child.start) return next;
+  if (!last) return next;
+  // History-lag protection for auto-rearmed follow-up rounds: when a previous round
+  // already recorded a final assistant reply ID, an idle turn whose snapshot still
+  // ends at that exact same reply ID has not persisted the new round's answer yet.
+  if (options?.requireFreshReply && state === 'idle' && last.reply && next.reply === last.reply) {
+    return undefined;
+  }
+  if (child.start) return next;
   // Only compare native identifiers when both observations carry them. A
   // snapshot and its native terminal may arrive in either order.
   if (state !== 'idle' && last.state !== state) return next;

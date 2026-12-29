@@ -489,14 +489,29 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
-    const appliedV17 = await tx.query(
-      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 17`,
-    );
-    if (!appliedV17.rows.length) {
-      await tx.query(`ALTER TABLE ${tables.matters} ADD COLUMN IF NOT EXISTS sort_order INTEGER`);
-      await tx.query(
-        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters', 17, '017_matters_sort_order') ON CONFLICT (plugin_id, version) DO NOTHING`,
+    for (const [version, name, ddl] of [
+      [
+        17,
+        '017_matters_sort_order',
+        `ALTER TABLE ${tables.matters} ADD COLUMN IF NOT EXISTS sort_order INTEGER`,
+      ],
+      [
+        18,
+        '018_matters_delegation_close_reason_and_rearm_meta',
+        `ALTER TABLE ${tables.delegations} ADD COLUMN IF NOT EXISTS close_reason TEXT, ADD COLUMN IF NOT EXISTS rearm_meta_json TEXT`,
+      ],
+    ] as const) {
+      const applied = await tx.query(
+        `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = $1`,
+        [version],
       );
+      if (!applied.rows.length) {
+        await tx.query(ddl);
+        await tx.query(
+          `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters', $1, $2) ON CONFLICT (plugin_id, version) DO NOTHING`,
+          [version, name],
+        );
+      }
     }
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,

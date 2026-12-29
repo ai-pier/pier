@@ -12,6 +12,7 @@ import {
   type CreateMatterMemoryInput,
 } from '../model.ts';
 import { emitMemoryUpserted, emitTransition } from '../events.ts';
+import { delegationCloseReason } from '../callback-state.ts';
 import { deliveryReceiptJsonSchema } from '../delivery-receipt.ts';
 import type { MatterRouteContext } from './context.ts';
 import {
@@ -99,6 +100,8 @@ export function registerSessionRoutes(
         await engine.recordExternalProgress(sessionId, 'note');
       }
       if (input.workState === 'done' || input.workState === 'archived') {
+        const closeReason =
+          input.workState === 'archived' ? 'session_archived' : 'session_marked_done';
         const reviewingDelegations = await store.listDelegations({
           matterId: binding.matterId,
           childSessionId: sessionId,
@@ -109,8 +112,8 @@ export function registerSessionRoutes(
             expected: del,
             status: 'completed',
             pendingCallback: false,
-            closeReason:
-              input.workState === 'archived' ? 'session_archived' : 'session_marked_done',
+            closeReason,
+            rearmMeta: null,
             lastSummary:
               del.lastSummary ??
               (input.workState === 'archived'
@@ -118,14 +121,23 @@ export function registerSessionRoutes(
                 : '会话已标为已完成，同步收口待验收托管单。'),
           });
           if (completed) {
-            await emitTransition(
-              host,
-              store,
-              'delegation.completed',
-              completed,
-              input.workState === 'archived' ? 'session_archived' : 'session_marked_done',
-            );
+            await emitTransition(host, store, 'delegation.completed', completed, closeReason);
           }
+        }
+        const autoIdleCompleted = await store.listDelegations({
+          matterId: binding.matterId,
+          childSessionId: sessionId,
+          statuses: ['completed'],
+        });
+        for (const del of autoIdleCompleted) {
+          if (delegationCloseReason(del) !== 'auto_idle') continue;
+          await store.transitionDelegation(del.id, {
+            expected: del,
+            status: 'completed',
+            pendingCallback: false,
+            closeReason,
+            rearmMeta: null,
+          });
         }
       }
       host.notifyWorkspaceChange();

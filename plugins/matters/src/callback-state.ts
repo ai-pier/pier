@@ -27,6 +27,18 @@ export const delegationCloseReasons = [
 export type DelegationCloseReason = (typeof delegationCloseReasons)[number];
 const closeReasonSchema = z.enum(delegationCloseReasons);
 
+export const rearmMetaSchema = z.object({
+  lastRearmRequestId: z.string().min(1).optional(),
+  restorableAutoIdle: z
+    .object({
+      completedAt: z.string().min(1),
+      previousWorkState: z.enum(['active', 'done', 'archived']).optional(),
+    })
+    .optional(),
+  pendingReplyTurnId: z.string().min(1).optional(),
+});
+export type DelegationRearmMeta = z.infer<typeof rearmMetaSchema>;
+
 const deliverySchema = z.object({
   requestId: z.uuid(),
   attempt: z.int().nonnegative(),
@@ -54,56 +66,65 @@ type Callback = {
   deferredDelivery?: Delivery;
   child?: ChildRound;
   closeReason?: DelegationCloseReason;
-  lastRearmRequestId?: string;
+  rearmMeta?: DelegationRearmMeta;
 };
 // Both stores write the child checkpoint and the callback in one locked update.
 // Existing delivery records predate child checkpoints and remain readable.
+// Keep `callback_json` strictly compatible with legacy strictObject readers;
+// new metadata lives in dedicated nullable columns (`close_reason`, `rearm_meta_json`).
 const stored = z.union([
   deliverySchema
-    .extend({
-      child: childRound.optional(),
-      closeReason: closeReasonSchema.optional(),
-      lastRearmRequestId: z.string().min(1).optional(),
-    })
-    .transform(({ child, closeReason, lastRearmRequestId, ...delivery }) => ({
-      child,
-      closeReason,
-      lastRearmRequestId,
-      delivery,
-    })),
-  z.strictObject({
-    child: childRound.optional(),
-    deferredDelivery: deliverySchema.optional(),
-    closeReason: closeReasonSchema.optional(),
-    lastRearmRequestId: z.string().min(1).optional(),
-  }),
+    .extend({ child: childRound.optional() })
+    .transform(({ child, ...delivery }) => ({ child, delivery })),
+  z.strictObject({ child: childRound, deferredDelivery: deliverySchema.optional() }),
 ]);
-function encode(
-  delivery?: Delivery,
-  child?: ChildRound,
-  deferredDelivery?: Delivery,
-  closeReason?: DelegationCloseReason,
-  lastRearmRequestId?: string,
-) {
-  return delivery || child || deferredDelivery || closeReason || lastRearmRequestId
-    ? JSON.stringify({ ...delivery, child, deferredDelivery, closeReason, lastRearmRequestId })
-    : null;
+function encode(delivery?: Delivery, child?: ChildRound, deferredDelivery?: Delivery) {
+  return delivery || child ? JSON.stringify({ ...delivery, child, deferredDelivery }) : null;
 }
 
-export function encodeCloseReason(closeReason: DelegationCloseReason, child?: ChildRound): string {
-  return encode(undefined, child, undefined, closeReason)!;
+export function encodeRearmMeta(meta?: DelegationRearmMeta | null): string | null {
+  if (!meta) return null;
+  const clean: DelegationRearmMeta = {
+    ...(meta.lastRearmRequestId && { lastRearmRequestId: meta.lastRearmRequestId }),
+    ...(meta.restorableAutoIdle && { restorableAutoIdle: meta.restorableAutoIdle }),
+    ...(meta.pendingReplyTurnId && { pendingReplyTurnId: meta.pendingReplyTurnId }),
+  };
+  return Object.keys(clean).length ? JSON.stringify(clean) : null;
+}
+
+function parseRearmMeta(raw: string | null | undefined): DelegationRearmMeta | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = rearmMetaSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function delegationCloseReason(d: MatterDelegation): DelegationCloseReason | undefined {
   return callback(d).closeReason;
 }
 
+export function delegationRearmMeta(d: MatterDelegation): DelegationRearmMeta | undefined {
+  return callback(d).rearmMeta;
+}
+
 export function storedDelegation(row: DelegationRow, delegation: MatterDelegation) {
   const revision = z.int().nonnegative().parse(Number(row.callback_revision));
   const record =
     row.callback_json === null ? undefined : stored.parse(JSON.parse(row.callback_json));
+  const parsedCloseReason =
+    row.close_reason != null ? closeReasonSchema.safeParse(row.close_reason) : undefined;
+  const closeReason = parsedCloseReason?.success ? parsedCloseReason.data : undefined;
+  const rearmMeta = parseRearmMeta(row.rearm_meta_json);
   return Object.defineProperty(delegation, metadata, {
-    value: { revision, ...record },
+    value: {
+      revision,
+      ...record,
+      ...(closeReason && { closeReason }),
+      ...(rearmMeta && { rearmMeta }),
+    },
   });
 }
 
@@ -153,7 +174,7 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
     deferredDelivery,
     child,
     closeReason: currentCloseReason,
-    lastRearmRequestId,
+    rearmMeta: currentRearmMeta,
   } = callback(current);
   const supervisorChanged =
     input.supervisorSessionId !== undefined &&
@@ -186,6 +207,15 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
     input.status === undefined &&
     input.escalation === undefined &&
     isRecoverableSupervisorUnavailable(current);
+  const nextRearmMeta: DelegationRearmMeta | undefined =
+    input.resetAutoRounds || finalStatus === 'completed' || finalStatus === 'cancelled'
+      ? undefined
+      : currentRearmMeta
+        ? {
+            ...currentRearmMeta,
+            ...(changed && { restorableAutoIdle: undefined, pendingReplyTurnId: undefined }),
+          }
+        : undefined;
   return {
     released: recoverOnRebind
       ? input.supervisorSessionId!.trim()
@@ -197,9 +227,9 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
       changed && !preserveRecoverable ? undefined : delivery,
       input.resetAutoRounds ? undefined : child,
       changed ? undefined : deferredDelivery,
-      nextCloseReason,
-      input.resetAutoRounds ? undefined : lastRearmRequestId,
     ),
+    closeReason: nextCloseReason ?? null,
+    rearmMetaJson: encodeRearmMeta(nextRearmMeta),
     ...(recoverOnRebind && { recoveredStatus: delivery!.resumeStatus! }),
   };
 }
@@ -409,10 +439,10 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     revision,
     deferredDelivery,
     closeReason: currentCloseReason,
-    lastRearmRequestId: currentRearmRequestId,
+    rearmMeta: currentRearmMeta,
   } = callback(current);
   // Replay idempotency: never re-apply the same auto-rearm requestId twice.
-  if (input.rearmRequestId && currentRearmRequestId === input.rearmRequestId) return;
+  if (input.rearmRequestId && currentRearmMeta?.lastRearmRequestId === input.rearmRequestId) return;
   // Both stores call this with the current row locked. A resolution claim
   // can arrive without changing the callback revision read by the route.
   if (
@@ -491,7 +521,35 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     status === 'completed'
       ? (patch.closeReason ?? (current.status === 'completed' ? currentCloseReason : undefined))
       : undefined;
-  const lastRearmRequestId = patch.rearmRequestId ?? currentRearmRequestId;
+  let nextRearmMeta: DelegationRearmMeta | undefined =
+    patch.rearmMeta === null
+      ? undefined
+      : patch.rearmMeta !== undefined
+        ? patch.rearmMeta
+        : currentRearmMeta;
+  if (patch.rearmRequestId) {
+    nextRearmMeta = { ...nextRearmMeta, lastRearmRequestId: patch.rearmRequestId };
+  }
+  // Once a genuine turn starts, finishes to review, or cancels, drop any queued rollback voucher.
+  if (
+    nextRearmMeta &&
+    (status === 'reviewing' ||
+      status === 'cancelled' ||
+      status === 'needs-human' ||
+      status === 'paused-by-human' ||
+      Boolean(patch.child?.start))
+  ) {
+    nextRearmMeta = {
+      ...nextRearmMeta,
+      restorableAutoIdle: undefined,
+      ...(status !== 'active' && { pendingReplyTurnId: undefined }),
+    };
+  }
+  const completedAt =
+    status === 'completed' || status === 'cancelled'
+      ? (patch.completedAt ?? current.completedAt ?? now)
+      : null;
+  const closeReasonChanged = closeReason !== currentCloseReason;
   return {
     status,
     autoRounds: patch.autoRounds ?? current.autoRounds,
@@ -503,14 +561,15 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     pending,
     pendingSince,
     now,
-    completedAt:
-      status === 'completed' || status === 'cancelled' ? (current.completedAt ?? now) : null,
+    completedAt,
     released: input.observation || input.progressOnly ? undefined : blockingSupervisor(current),
     revision:
-      (input.observation || input.progressOnly) && current.status === status
+      (input.observation || input.progressOnly) && current.status === status && !closeReasonChanged
         ? revision
         : revision + 1,
-    json: encode(delivery, child, suspended, closeReason, lastRearmRequestId),
+    json: encode(delivery, child, suspended),
+    closeReason: closeReason ?? null,
+    rearmMetaJson: encodeRearmMeta(nextRearmMeta),
     stallWatchdogJson: stallWatchdog ? JSON.stringify(stallWatchdog) : null,
   };
 }

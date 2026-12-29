@@ -2,7 +2,7 @@ import type { Activity, Detail, PierEvent, SessionTurnFailure } from '@ai-pier/c
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
-import { callback } from './callback-state.ts';
+import { callback, delegationRearmMeta } from './callback-state.ts';
 import { formatDelegationFailureSummary } from './failure-format.ts';
 import {
   consumed,
@@ -44,8 +44,11 @@ export class ChildReviews {
     let read: Promise<Detail | undefined> | undefined;
     for (const d of reviews) {
       const { child } = callback(d);
-      if (d.status === 'active' ? d.inputRev === 1 : !child?.last) continue;
-      if (child?.waiting || child?.last?.reply === messageId) continue;
+      const rearmMeta = delegationRearmMeta(d);
+      if (d.status === 'active' ? d.inputRev === 1 && !child?.last : !child?.last) continue;
+      if ((child?.waiting && !rearmMeta?.pendingReplyTurnId) || child?.last?.reply === messageId) {
+        continue;
+      }
       const detail = await (read ??= this.options.read(sessionId));
       if (!detail || detail.session.activity.state !== 'idle' || this.options.stopped()) return;
       if (await this.store.hasOpenChildDelegations(sessionId)) return;
@@ -70,8 +73,10 @@ export class ChildReviews {
     for (const d of incoming) {
       if (this.options.stopped()) return;
       const child = callback(d).child;
+      const rearmMeta = delegationRearmMeta(d);
       const sawWork =
         (d.status === 'active' && d.inputRev > 1) ||
+        Boolean(rearmMeta?.pendingReplyTurnId) ||
         event.type.startsWith('turn.') ||
         event.type === 'session.failed' ||
         previous === 'running' ||
@@ -220,12 +225,30 @@ export class ChildReviews {
         ? (detail?.lastFailure ?? detail?.session.lastFailure ?? event?.lastFailure)
         : undefined;
     const failureSummary = failure ? formatDelegationFailureSummary(failure) : undefined;
-    const last = reviewOutput(state, detail, child, event);
+    const rearmMeta = delegationRearmMeta(d);
+    const last = reviewOutput(state, detail, child, event, {
+      requireFreshReply: Boolean(rearmMeta?.lastRearmRequestId),
+    });
     if (event?.type === 'message.added' && (!last?.reply || last.reply !== event.messageId)) return;
     // Existing reviews created without a checkpoint already consumed their
     // round. Record the first observed output without claiming it a second time.
     const baseline = d.status === 'reviewing' && !child?.last && state === 'idle';
     if (!last || baseline) {
+      const latestReplyId = detail?.messages.findLast(
+        (m) => m.role === 'assistant' && !m.provisional && !m.presentation && m.text.trim(),
+      )?.id;
+      const laggedReplyTurnId =
+        !baseline &&
+        state === 'idle' &&
+        d.status === 'active' &&
+        Boolean(rearmMeta?.lastRearmRequestId) &&
+        Boolean(child?.last?.reply) &&
+        latestReplyId === child?.last?.reply
+          ? (event?.turnId ??
+            detail?.turns?.at(-1)?.id ??
+            rearmMeta?.pendingReplyTurnId ??
+            'pending')
+          : undefined;
       const enrichFailure =
         state === 'failed' &&
         Boolean(failure) &&
@@ -234,17 +257,23 @@ export class ChildReviews {
           child?.last?.failure?.detail !== failure?.detail ||
           child?.last?.failure?.resetsAt !== failure?.resetsAt ||
           d.lastSummary !== failureSummary);
+      const nextRearmMeta =
+        laggedReplyTurnId && laggedReplyTurnId !== rearmMeta?.pendingReplyTurnId
+          ? { ...rearmMeta, pendingReplyTurnId: laggedReplyTurnId }
+          : undefined;
       const progress =
         baseline ||
         child?.waiting ||
         d.lastChildActivity !== state ||
         consumedInputs.length ||
-        enrichFailure
+        enrichFailure ||
+        Boolean(nextRearmMeta)
           ? await this.store.transitionDelegation(d.id, {
               expected: d,
               lastChildActivity: state,
               progressOnly: true,
               consumedInputs,
+              ...(nextRearmMeta && { rearmMeta: nextRearmMeta }),
               ...(enrichFailure && failureSummary ? { lastSummary: failureSummary } : {}),
               child: baseline
                 ? { last }
