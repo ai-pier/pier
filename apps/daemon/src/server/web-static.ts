@@ -177,9 +177,8 @@ export function resolveManifestScopeId(
 }
 
 /**
- * Populate an absolute `id` on any `platform: "webapp"` entry in
- * `related_applications` that does not already carry one, keeping the static
- * relative `url` and all other manifest members intact.
+ * Chromium resolves the top-level id against the start URL's origin. Give it
+ * the same absolute scope ID as the self-reference, including any base path.
  */
 export function injectRelatedWebAppManifestId(
   rawManifest: string,
@@ -206,7 +205,7 @@ export function injectRelatedWebAppManifestId(
     return { ...item, id: manifestId };
   });
   if (!changed) return rawManifest;
-  return JSON.stringify({ ...record, related_applications: nextRelated });
+  return JSON.stringify({ ...record, id: manifestId, related_applications: nextRelated });
 }
 
 function stripWeakEtagPrefix(tag: string): string {

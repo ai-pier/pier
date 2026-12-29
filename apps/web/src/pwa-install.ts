@@ -135,8 +135,7 @@ export interface ManifestIdentity {
 }
 
 /**
- * Resolve the same-origin manifest URL and canonical manifest ID (`./` relative
- * to the manifest) for matching `navigator.getInstalledRelatedApps()` results.
+ * The daemon sets both webapp IDs to the manifest directory's absolute URL.
  */
 export function resolveManifestIdentity(
   manifestHref: string | null | undefined,

@@ -533,27 +533,26 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
     { runningStandalone: true, nextPersistedStandalone: true },
   );
 
-  // 8. Manifest dynamic related_applications[].id injection
-  const injected = JSON.parse(
-    injectRelatedWebAppManifestId(
-      JSON.stringify({
-        id: './',
-        related_applications: [
-          { platform: 'webapp', url: './manifest.webmanifest' },
-          { platform: 'play', id: 'com.example.app' },
-        ],
-      }),
-      'https://10.37.192.228:4477/',
-    ),
-  ) as { related_applications: Array<{ platform: string; url?: string; id?: string }> };
-  assert.deepEqual(injected.related_applications, [
-    {
-      platform: 'webapp',
-      url: './manifest.webmanifest',
-      id: 'https://10.37.192.228:4477/',
-    },
-    { platform: 'play', id: 'com.example.app' },
-  ]);
+  // 8. Chromium resolves the top-level id against the start URL's origin.
+  const rawManifest = JSON.stringify({
+    id: './',
+    start_url: './',
+    related_applications: [
+      { platform: 'webapp', url: './manifest.webmanifest' },
+      { platform: 'play', id: 'com.example.app' },
+    ],
+  });
+  for (const identity of [rootIdentity, subpathIdentity]) {
+    const manifest = JSON.parse(injectRelatedWebAppManifestId(rawManifest, identity.manifestId));
+    const startUrlOrigin = new URL(manifest.start_url, identity.manifestUrl).origin;
+    const installedId = new URL(manifest.id, startUrlOrigin).href;
+    assert.equal(installedId, identity.manifestId);
+    assert.deepEqual(manifest.related_applications, [
+      { platform: 'webapp', url: './manifest.webmanifest', id: installedId },
+      { platform: 'play', id: 'com.example.app' },
+    ]);
+    assert.ok(hasInstalledRelatedWebApp([{ platform: 'webapp', id: installedId }], identity));
+  }
   assert.equal(injectRelatedWebAppManifestId('{bad json', 'https://example.test/'), '{bad json');
 
   // 9. Request-scoped manifest ID resolution respects proxy trust boundaries and subpaths
@@ -926,9 +925,11 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
       assert.equal(manifestRes.status, 200);
       assert.equal(manifestRes.headers.get('cache-control'), 'no-cache');
       const liveManifest = (await manifestRes.json()) as {
+        id: string;
         prefer_related_applications?: boolean;
         related_applications?: Array<{ platform: string; url?: string; id?: string }>;
       };
+      assert.equal(liveManifest.id, `${base}/`);
       assert.equal(liveManifest.prefer_related_applications, false);
       assert.deepEqual(liveManifest.related_applications, [
         {
