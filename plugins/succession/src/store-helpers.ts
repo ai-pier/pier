@@ -178,6 +178,44 @@ export function latestProposalNotExistsSql(tableExpr: string, targetAlias: strin
   )`;
 }
 
+/**
+ * Clamp a new proposal timestamp monotonically against the latest persisted proposal
+ * timestamp for the same session so `(created_at, seq)` is always strictly increasing
+ * even under concurrent delayed callers or slight clock skew.
+ */
+export function clampMonotonicCreatedAt(
+  candidateIso: string,
+  latestCreatedAt: string | undefined,
+): string {
+  if (latestCreatedAt && candidateIso < latestCreatedAt) {
+    return latestCreatedAt;
+  }
+  return candidateIso;
+}
+
+/**
+ * Shared in-transaction pre-claim eligibility check used before healing strictly older
+ * legacy zombie `reminded`/`snoozed` rows, guaranteeing SQLite and PostgreSQL evaluate
+ * identical claim conditions.
+ */
+export function isClaimTargetEligible(
+  row: Pick<ProposalRow, 'status' | 'to_session_id' | 'error_code' | 'execution_request_id'>,
+  expectedStatuses: readonly SuccessionProposalStatus[],
+  expectedExecutionRequestId: string | null,
+): boolean {
+  if (!expectedStatuses.includes(row.status as SuccessionProposalStatus)) return false;
+  if (row.status === 'skipped' && !row.to_session_id && row.error_code !== 'delivery_unknown') {
+    return false;
+  }
+  if (
+    expectedExecutionRequestId !== null &&
+    row.execution_request_id !== expectedExecutionRequestId
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function mapProposalRow(row: ProposalRow): SuccessionProposal {
   const failureCount =
     row.failure_count !== null && row.failure_count !== undefined

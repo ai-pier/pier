@@ -28,7 +28,6 @@ import type {
   SuccessionProposal,
   TriggerSuccessionInput,
 } from './model.ts';
-import { isManuallyResumableProposal } from './store-helpers.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
 import { evaluateAutoCutoverGate } from './strategy.ts';
 
@@ -255,28 +254,15 @@ export class SuccessionEngine {
       return undefined;
     }
     const { resolved, evaluation } = assessment;
-    const nowIso = new Date(nowMs).toISOString();
+    const writeNowMs = this.now();
+    const nowIso = new Date(writeNowMs).toISOString();
     const autoExecuteAt =
       resolved.mode === 'auto' && policy.autoEnabled
-        ? new Date(nowMs + resolved.graceMinutes * 60_000).toISOString()
+        ? new Date(writeNowMs + resolved.graceMinutes * 60_000).toISOString()
         : null;
 
-    if (existing) {
-      return refreshActiveProposalRecord({
-        store: this.store,
-        host: this.host,
-        existing,
-        resolved,
-        evaluation,
-        autoExecuteAt,
-        healthSnapshot,
-        nowMs,
-        nowIso,
-      });
-    }
-
-    // Atomically enforce single active proposal per session, skip guard, and failure backoff
-    // inside the store transaction so concurrent evaluateSession calls never create duplicates.
+    // Atomically enforce single active proposal per session, skip guard, failure backoff,
+    // unsettled-creation reuse, and monotonic createdAt clamping inside the store transaction.
     const created = await this.store.createAutoProposalIfEligible(
       {
         id: randomUUID(),
@@ -296,9 +282,10 @@ export class SuccessionEngine {
         createdAt: nowIso,
       },
       {
-        nowMs,
+        nowMs: writeNowMs,
         lookbackLimit: FAILURE_BACKOFF_LOOKBACK,
         isBackoffActive: (recent, ts) => Boolean(evaluateSessionFailureBackoff(recent, ts)?.active),
+        resolveNowIso: () => new Date(this.now()).toISOString(),
       },
     );
     if (created.status === 'active_exists') {
@@ -311,7 +298,7 @@ export class SuccessionEngine {
         evaluation,
         autoExecuteAt,
         healthSnapshot,
-        nowMs,
+        nowMs: writeNowMs,
         nowIso,
       });
     }
@@ -478,19 +465,10 @@ export class SuccessionEngine {
         404,
       );
     }
-    const nowIso = new Date(this.now()).toISOString();
-    const existing = await this.store.getActiveProposalForSession(sessionId);
-    let resumableFailed: SuccessionProposal | undefined;
-    if (!existing) {
-      const [latest] = await this.store.listProposals({ sessionId, limit: 1 });
-      if (latest && isManuallyResumableProposal(latest)) {
-        resumableFailed = latest;
-      }
-    }
-    const proposal =
-      existing ??
-      resumableFailed ??
-      (await this.store.createProposal({
+    const healthSnapshot = await this.fallbackHealth.collect(this.host, sessionId, this.now());
+    const writeNowIso = new Date(this.now()).toISOString();
+    const proposal = await this.store.createOrReuseManualProposal(
+      {
         id: randomUUID(),
         sessionId: candidate.sessionId,
         groupId: candidate.groupId,
@@ -498,12 +476,14 @@ export class SuccessionEngine {
         ...(candidate.ownerId && { ownerId: candidate.ownerId }),
         reason: 'manual',
         triggeredReasons: ['用户主动触发主控换代交接'],
-        healthSnapshot: await this.fallbackHealth.collect(this.host, sessionId, this.now()),
-        remindedAt: nowIso,
-        autoExecuteAt: nowIso,
+        healthSnapshot,
+        remindedAt: writeNowIso,
+        autoExecuteAt: writeNowIso,
         executionRequestId: randomUUID(),
-        createdAt: nowIso,
-      }));
+        createdAt: writeNowIso,
+      },
+      { resolveNowIso: () => new Date(this.now()).toISOString() },
+    );
 
     return this.executeProposalInternal(proposal, {
       note: input.note,

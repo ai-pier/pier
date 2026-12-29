@@ -11,9 +11,6 @@ import {
   type SuccessionProposalStatus,
 } from './model.ts';
 import {
-  isActiveProposalUniqueViolation,
-  isResumableFailedProposal,
-  latestProposalNotExistsSql,
   mapProposalRow,
   mergePolicyPatch,
   parseJsonSafe,
@@ -21,10 +18,20 @@ import {
   successionDatabaseFile,
   type ProposalRow,
 } from './store-helpers.ts';
+import {
+  claimSqliteProposalForExecution,
+  createSqliteAutoProposalIfEligible,
+  createSqliteOrReuseManualProposal,
+  insertSqliteProposalRow,
+  runSqliteInTransaction,
+  skipSqliteProposal,
+  snoozeSqliteProposal,
+} from './store-sqlite-proposals.ts';
 import type {
   ClaimProposalOptions,
   CreateAutoProposalOptions,
   CreateAutoProposalResult,
+  CreateManualProposalOptions,
   CreateProposalInput,
   ListProposalsFilter,
   SuccessionStoreLike,
@@ -184,60 +191,6 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
     this.db.close();
   }
 
-  private runInTransaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
-  }
-
-  private nextSeq(): number {
-    const row = this.db
-      .prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM succession_proposals')
-      .get() as { next_seq: number } | undefined;
-    return Number(row?.next_seq ?? 1);
-  }
-
-  private insertProposalRow(input: CreateProposalInput): SuccessionProposal {
-    const now = input.createdAt ?? new Date().toISOString();
-    const seq = this.nextSeq();
-    const row = this.db
-      .prepare(
-        `INSERT INTO succession_proposals (
-           id, seq, session_id, group_id, group_title, owner_id, status, reason,
-           profile_id, profile_mode, calibration_status,
-           triggered_reasons_json, health_snapshot_json, reminded_at, auto_execute_at,
-           execution_request_id, failure_count, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'reminded', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-         RETURNING *`,
-      )
-      .get(
-        input.id,
-        seq,
-        input.sessionId,
-        input.groupId,
-        input.groupTitle,
-        input.ownerId ?? null,
-        input.reason,
-        input.profileId ?? null,
-        input.profileMode ?? null,
-        input.calibrationStatus ?? null,
-        JSON.stringify(input.triggeredReasons),
-        input.healthSnapshot ? JSON.stringify(input.healthSnapshot) : null,
-        input.remindedAt,
-        input.autoExecuteAt,
-        input.executionRequestId,
-        now,
-        now,
-      ) as unknown as ProposalRow;
-    return mapProposalRow(row);
-  }
-
   getPolicy(): SuccessionPolicy {
     const row = this.db
       .prepare('SELECT id, policy_json, updated_at FROM succession_policy WHERE id = 1')
@@ -323,79 +276,21 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
   }
 
   createProposal(input: CreateProposalInput): SuccessionProposal {
-    return this.runInTransaction(() => this.insertProposalRow(input));
+    return runSqliteInTransaction(this.db, () => insertSqliteProposalRow(this.db, input));
   }
 
   createAutoProposalIfEligible(
     input: CreateProposalInput,
     options: CreateAutoProposalOptions,
   ): CreateAutoProposalResult {
-    return this.runInTransaction(() => {
-      const active = this.getActiveProposalForSession(input.sessionId);
-      if (active) return { status: 'active_exists', proposal: active };
+    return createSqliteAutoProposalIfEligible(this.db, input, options);
+  }
 
-      const skipped = this.db
-        .prepare(
-          `SELECT 1 FROM succession_proposals
-           WHERE session_id = ? AND status = 'skipped'
-           LIMIT 1`,
-        )
-        .get(input.sessionId);
-      if (skipped) return { status: 'skipped_recently' };
-
-      const recent = this.listProposals({
-        sessionId: input.sessionId,
-        limit: options.lookbackLimit ?? 20,
-      });
-      if (options.isBackoffActive(recent, options.nowMs)) {
-        return { status: 'backoff_active' };
-      }
-
-      // P0-A: If the latest failed proposal already persisted a created successor (toSessionId),
-      // reopen it in place (preserving id, executionRequestId, toSessionId, and failureCount)
-      // instead of creating a new proposal that would trigger a second createSession!
-      const latest = recent[0];
-      if (latest && isResumableFailedProposal(latest)) {
-        const now = input.createdAt ?? new Date().toISOString();
-        const reopened = this.db
-          .prepare(
-            `UPDATE succession_proposals
-             SET status = 'reminded',
-                 profile_id = ?,
-                 profile_mode = ?,
-                 calibration_status = ?,
-                 triggered_reasons_json = ?,
-                 health_snapshot_json = ?,
-                 reminded_at = ?,
-                 auto_execute_at = ?,
-                 snoozed_until = NULL,
-                 updated_at = ?,
-                 completed_at = NULL
-             WHERE id = ? AND status = 'failed'
-             RETURNING *`,
-          )
-          .get(
-            input.profileId ?? latest.profileId ?? null,
-            input.profileMode ?? latest.profileMode ?? null,
-            input.calibrationStatus ?? latest.calibrationStatus ?? null,
-            JSON.stringify(input.triggeredReasons),
-            input.healthSnapshot
-              ? JSON.stringify(input.healthSnapshot)
-              : latest.healthSnapshot
-                ? JSON.stringify(latest.healthSnapshot)
-                : null,
-            input.remindedAt,
-            input.autoExecuteAt,
-            now,
-            latest.id,
-          ) as unknown as ProposalRow | undefined;
-        if (reopened) {
-          return { status: 'created', proposal: mapProposalRow(reopened) };
-        }
-      }
-
-      return { status: 'created', proposal: this.insertProposalRow(input) };
-    });
+  createOrReuseManualProposal(
+    input: CreateProposalInput,
+    options?: CreateManualProposalOptions,
+  ): SuccessionProposal {
+    return createSqliteOrReuseManualProposal(this.db, input, options);
   }
 
   updateProposal(id: string, patch: UpdateProposalPatch): SuccessionProposal | undefined {
@@ -491,92 +386,17 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
     expectedStatuses: readonly SuccessionProposalStatus[],
     options?: ClaimProposalOptions,
   ): SuccessionProposal | undefined {
-    if (expectedStatuses.length === 0) return undefined;
-    const now = options?.nowIso ?? new Date().toISOString();
-    const placeholders = expectedStatuses.map(() => '?').join(', ');
-    const resetReqId = options?.resetExecutionRequestId ?? null;
-    const expectedReqId = options?.expectedExecutionRequestId ?? null;
-    try {
-      const row = this.db
-        .prepare(
-          `UPDATE succession_proposals
-           SET status = 'executing',
-               execution_request_id = CASE
-                 WHEN status = 'failed'
-                   AND to_session_id IS NULL
-                   AND COALESCE(error_code, '') <> 'delivery_unknown'
-                   AND ? IS NOT NULL
-                 THEN ?
-                 ELSE execution_request_id
-               END,
-               updated_at = ?
-           WHERE id = ?
-             AND status IN (${placeholders})
-             AND (
-               status <> 'skipped'
-               OR to_session_id IS NOT NULL
-               OR COALESCE(error_code, '') = 'delivery_unknown'
-             )
-             AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
-             AND (? IS NULL OR execution_request_id = ?)
-           RETURNING *`,
-        )
-        .get(
-          resetReqId,
-          resetReqId,
-          now,
-          id,
-          ...expectedStatuses,
-          expectedReqId,
-          expectedReqId,
-        ) as unknown as ProposalRow | undefined;
-      return row ? mapProposalRow(row) : undefined;
-    } catch (error) {
-      if (isActiveProposalUniqueViolation(error)) return undefined;
-      throw error;
-    }
+    return claimSqliteProposalForExecution(this.db, id, expectedStatuses, options);
   }
 
   snoozeProposal(
     id: string,
     input: { snoozedUntil: string; nowIso?: string },
   ): SuccessionProposal | undefined {
-    const now = input.nowIso ?? new Date().toISOString();
-    try {
-      const row = this.db
-        .prepare(
-          `UPDATE succession_proposals
-           SET status = 'snoozed',
-               snoozed_until = ?,
-               auto_execute_at = CASE WHEN auto_execute_at IS NOT NULL THEN ? ELSE NULL END,
-               updated_at = ?
-           WHERE id = ?
-             AND status IN ('reminded', 'snoozed')
-             AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
-           RETURNING *`,
-        )
-        .get(input.snoozedUntil, input.snoozedUntil, now, id) as unknown as ProposalRow | undefined;
-      return row ? mapProposalRow(row) : undefined;
-    } catch (error) {
-      if (isActiveProposalUniqueViolation(error)) return undefined;
-      throw error;
-    }
+    return snoozeSqliteProposal(this.db, id, input);
   }
 
   skipProposal(id: string, input?: { nowIso?: string }): SuccessionProposal | undefined {
-    const now = input?.nowIso ?? new Date().toISOString();
-    const row = this.db
-      .prepare(
-        `UPDATE succession_proposals
-         SET status = 'skipped',
-             updated_at = ?,
-             completed_at = COALESCE(completed_at, ?)
-         WHERE id = ?
-           AND status IN ('reminded', 'snoozed', 'failed', 'skipped')
-           AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
-         RETURNING *`,
-      )
-      .get(now, now, id) as unknown as ProposalRow | undefined;
-    return row ? mapProposalRow(row) : undefined;
+    return skipSqliteProposal(this.db, id, input);
   }
 }

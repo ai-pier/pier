@@ -71,6 +71,13 @@ export interface CreateAutoProposalOptions {
   nowMs: number;
   lookbackLimit?: number;
   isBackoffActive: (recentProposals: readonly SuccessionProposal[], nowMs: number) => boolean;
+  /** Optional clock callback evaluated inside the serialized store transaction. */
+  resolveNowIso?: () => string;
+}
+
+export interface CreateManualProposalOptions {
+  /** Optional clock callback evaluated inside the serialized store transaction. */
+  resolveNowIso?: () => string;
 }
 
 export type CreateAutoProposalResult =
@@ -89,13 +96,23 @@ export interface SuccessionStoreLike {
   listProposals(filter?: ListProposalsFilter): MaybePromise<SuccessionProposal[]>;
   createProposal(input: CreateProposalInput): MaybePromise<SuccessionProposal>;
   /**
-   * Atomically enforce single active proposal per session, skip guard, and failure backoff
-   * before inserting a new auto-retirement proposal.
+   * Atomically enforce single active proposal per session, skip guard, failure backoff,
+   * unsettled-creation reuse, and monotonic createdAt clamping inside a serialized transaction.
    */
   createAutoProposalIfEligible(
     input: CreateProposalInput,
     options: CreateAutoProposalOptions,
   ): MaybePromise<CreateAutoProposalResult>;
+  /**
+   * Atomically create or reuse a manual succession proposal inside a serialized per-session
+   * transaction: reuses the latest active proposal or latest unsettled creation fact
+   * (failed/skipped with toSessionId or delivery_unknown), heals strictly older zombie
+   * reminded/snoozed rows, and clamps createdAt monotonically before inserting.
+   */
+  createOrReuseManualProposal(
+    input: CreateProposalInput,
+    options?: CreateManualProposalOptions,
+  ): MaybePromise<SuccessionProposal>;
   updateProposal(
     id: string,
     patch: UpdateProposalPatch,

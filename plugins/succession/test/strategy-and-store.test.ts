@@ -2116,6 +2116,7 @@ test('R6b P1 (SQLite + PGlite): SQL NOT EXISTS atomically blocks claiming supers
       listProposals: (f) => store.listProposals(f),
       createProposal: (i) => store.createProposal(i),
       createAutoProposalIfEligible: (i, o) => store.createAutoProposalIfEligible(i, o),
+      createOrReuseManualProposal: (i, o) => store.createOrReuseManualProposal(i, o),
       updateProposal: (id, p) => store.updateProposal(id, p),
       snoozeProposal: (id, i) => store.snoozeProposal(id, i),
       skipProposal: (id, i) => store.skipProposal(id, i),
@@ -2386,6 +2387,7 @@ test('R7 P1-1 & P1-2 (SQLite + PGlite): outer NOT EXISTS blocks superseded faile
       listProposals: (f) => store.listProposals(f),
       createProposal: (i) => store.createProposal(i),
       createAutoProposalIfEligible: (i, o) => store.createAutoProposalIfEligible(i, o),
+      createOrReuseManualProposal: (i, o) => store.createOrReuseManualProposal(i, o),
       updateProposal: (id, p) => store.updateProposal(id, p),
       claimProposalForExecution: (id, s, o) => store.claimProposalForExecution(id, s, o),
       skipProposal: (id, i) => store.skipProposal(id, i),
@@ -2476,6 +2478,7 @@ test('R7 P1-1 & P1-2 (SQLite + PGlite): outer NOT EXISTS blocks superseded faile
         listProposals: (f) => store.listProposals(f),
         createProposal: (i) => store.createProposal(i),
         createAutoProposalIfEligible: (i, o) => store.createAutoProposalIfEligible(i, o),
+        createOrReuseManualProposal: (i, o) => store.createOrReuseManualProposal(i, o),
         updateProposal: (id, p) => store.updateProposal(id, p),
         snoozeProposal: (id, i) => store.snoozeProposal(id, i),
         skipProposal: (id, i) => store.skipProposal(id, i),
@@ -2560,4 +2563,474 @@ test('R7 P1-1 & P1-2 (SQLite + PGlite): outer NOT EXISTS blocks superseded faile
 
   await runR7Suite('sqlite', sqliteStore);
   await runR7Suite('pglite', pgStore);
+});
+
+test('R8 P1 (SQLite + PGlite): atomic manual create/reuse prevents delayed-health deadlock & same-ms dual execution, and auto-heals legacy zombie active rows across restart', async (t) => {
+  async function runR8Suite(
+    label: string,
+    store1: SuccessionStoreLike,
+    reopenStore: () => Promise<SuccessionStoreLike>,
+  ) {
+    let nowMs = Date.parse('2026-12-29T14:00:00.000Z');
+
+    // --- Scenario 1: Delayed health read concurrent deadlock regression ---
+    // A enters triggerSessionSuccession at T0 and stalls in readSessionHealth;
+    // +10ms later B runs triggerSessionSuccession -> creates B (T1) -> fails with delivery_unknown;
+    // A resumes (even with clock still near T0 or advanced) -> MUST reuse B with 0 older reminded rows,
+    // unique executionRequestId, and clean retry recovery after store restart!
+    const s1 = 'r8-delayed-health-s';
+    let releaseHealthA!: () => void;
+    let healthAEntered!: () => void;
+    const healthAEnteredPromise = new Promise<void>((resolve) => {
+      healthAEntered = resolve;
+    });
+    let healthCallCount = 0;
+    const s1SeenReqIds: string[] = [];
+    let s1ShouldSucceed = false;
+
+    const host1 = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async listSuccessionCandidates() {
+        return [
+          {
+            sessionId: s1,
+            groupId: 'g-r8',
+            groupTitle: 'R8',
+            agent: 'codex',
+            model: 'gpt-5',
+          },
+          {
+            sessionId: 'r8-same-ms-single',
+            groupId: 'g-r8',
+            groupTitle: 'R8',
+            agent: 'codex',
+            model: 'gpt-5',
+          },
+          {
+            sessionId: 'r8-same-ms-cross',
+            groupId: 'g-r8',
+            groupTitle: 'R8',
+            agent: 'codex',
+            model: 'gpt-5',
+          },
+        ];
+      },
+      async readSessionHealth(sessionId: string) {
+        if (sessionId === s1) {
+          healthCallCount += 1;
+          if (healthCallCount === 1) {
+            healthAEntered();
+            await new Promise<void>((resolve) => {
+              releaseHealthA = resolve;
+            });
+          }
+        }
+        return {
+          sessionId,
+          level: 'recommend',
+          humanTurns: 20,
+          totalChars: 80_000,
+          compactionCount: 2,
+          observedAt: new Date(nowMs).toISOString(),
+          reasons: ['r8'],
+        };
+      },
+      async executeSessionSuccession(input: {
+        fromSessionId: string;
+        groupId: string;
+        requestId: string;
+      }) {
+        if (input.fromSessionId === s1) {
+          s1SeenReqIds.push(input.requestId);
+          if (!s1ShouldSucceed) {
+            throw new PierError('delivery_unknown', 'inject receipt lost', 503);
+          }
+          return {
+            fromSessionId: input.fromSessionId,
+            toSessionId: 'r8-s1-next',
+            groupId: input.groupId,
+            distilled: false,
+            transferredWorkCount: 1,
+          };
+        }
+        throw new Error(`unexpected session ${input.fromSessionId}`);
+      },
+    } as unknown as PierPluginServerHost;
+
+    const engine1 = new SuccessionEngine(store1, host1, {
+      sweepIntervalMs: 0,
+      now: () => nowMs,
+    });
+    const reqA = engine1.triggerSessionSuccession(s1, { distillBeforeCutover: false });
+    await healthAEnteredPromise;
+
+    // Advance 10ms while A is paused in readSessionHealth, then run B to failed/delivery_unknown
+    nowMs += 10;
+    const resB = await engine1.triggerSessionSuccession(s1, { distillBeforeCutover: false });
+    assert.equal(resB.status, 'failed');
+    assert.equal(resB.errorCode, 'delivery_unknown');
+
+    // Even if clock skewed slightly backward when A resumes, atomic store reuses B (0 older rows!)
+    nowMs -= 10;
+    releaseHealthA();
+    const resA = await reqA;
+    assert.equal(resA.id, resB.id, `[${label}] delayed caller A must reuse proposal B`);
+    assert.equal(
+      resA.executionRequestId,
+      resB.executionRequestId,
+      `[${label}] delayed caller A must keep B's executionRequestId`,
+    );
+    const s1Proposals = await store1.listProposals({ sessionId: s1 });
+    assert.equal(
+      s1Proposals.length,
+      1,
+      `[${label}] delayed health read must NEVER insert an older-timestamp reminded row`,
+    );
+    assert.equal(
+      new Set(s1SeenReqIds).size,
+      1,
+      `[${label}] all execution attempts must share a single executionRequestId`,
+    );
+
+    // Also verify monotonic createdAt clamping directly when latest is confirmed failed (create_unsupported)
+    // and caller attempts to insert with an older timestamp T0 < T1:
+    const clampSid = 'r8-monotonic-clamp';
+    const newerTs = '2026-12-29T14:00:10.000Z';
+    const olderTs = '2026-12-29T14:00:00.000Z';
+    const confirmedOld = await store1.createProposal({
+      id: randomUUID(),
+      sessionId: clampSid,
+      groupId: 'g-r8',
+      groupTitle: 'R8',
+      reason: 'manual',
+      triggeredReasons: ['confirmed fail'],
+      remindedAt: newerTs,
+      autoExecuteAt: newerTs,
+      executionRequestId: randomUUID(),
+      createdAt: newerTs,
+    });
+    await store1.updateProposal(confirmedOld.id, {
+      status: 'failed',
+      errorCode: 'create_unsupported',
+      failureCount: 1,
+      completedAt: newerTs,
+      updatedAt: newerTs,
+    });
+    const clampedManual = await store1.createOrReuseManualProposal({
+      id: randomUUID(),
+      sessionId: clampSid,
+      groupId: 'g-r8',
+      groupTitle: 'R8',
+      reason: 'manual',
+      triggeredReasons: ['older clock caller'],
+      remindedAt: olderTs,
+      autoExecuteAt: olderTs,
+      executionRequestId: randomUUID(),
+      createdAt: olderTs,
+    });
+    assert.notEqual(clampedManual.id, confirmedOld.id);
+    assert.equal(
+      clampedManual.createdAt,
+      newerTs,
+      `[${label}] manual insert must clamp createdAt monotonically >= latest.createdAt`,
+    );
+    const [latestClamp] = await store1.listProposals({ sessionId: clampSid, limit: 1 });
+    assert.equal(
+      latestClamp?.id,
+      clampedManual.id,
+      `[${label}] clamped manual proposal must sort strictly newest by (created_at, seq)`,
+    );
+
+    // --- Scenario 2: Same-millisecond concurrent dual manual trigger (single-engine & cross-engine) ---
+    nowMs = Date.parse('2026-12-29T14:05:00.000Z');
+    for (const mode of ['single', 'cross'] as const) {
+      const sid = mode === 'single' ? 'r8-same-ms-single' : 'r8-same-ms-cross';
+      const seenReqIds: string[] = [];
+      let execCalls = 0;
+      let releaseExec!: () => void;
+      const execBlock = new Promise<void>((resolve) => {
+        releaseExec = resolve;
+      });
+      const concHost = {
+        stateDir: '/tmp',
+        options: {},
+        log() {},
+        notifyWorkspaceChange() {},
+        emitPluginEvent() {},
+        async listSuccessionCandidates() {
+          return [{ sessionId: sid, groupId: 'g-r8', groupTitle: 'R8', agent: 'codex' }];
+        },
+        async readSessionHealth() {
+          return {
+            sessionId: sid,
+            level: 'recommend',
+            humanTurns: 20,
+            totalChars: 80_000,
+            compactionCount: 2,
+            observedAt: new Date(nowMs).toISOString(),
+            reasons: ['r8'],
+          };
+        },
+        async executeSessionSuccession(input: {
+          fromSessionId: string;
+          groupId: string;
+          requestId: string;
+        }) {
+          execCalls += 1;
+          seenReqIds.push(input.requestId);
+          await execBlock;
+          return {
+            fromSessionId: input.fromSessionId,
+            toSessionId: `${sid}-next`,
+            groupId: input.groupId,
+            distilled: false,
+            transferredWorkCount: 1,
+          };
+        },
+      } as unknown as PierPluginServerHost;
+
+      const engA = new SuccessionEngine(store1, concHost, {
+        sweepIntervalMs: 0,
+        now: () => nowMs,
+      });
+      const engB =
+        mode === 'single'
+          ? engA
+          : new SuccessionEngine(store1, concHost, {
+              sweepIntervalMs: 0,
+              now: () => nowMs,
+            });
+      const pA = engA.triggerSessionSuccession(sid, { distillBeforeCutover: false });
+      const pB = engB.triggerSessionSuccession(sid, { distillBeforeCutover: false });
+      // Release once execution has entered
+      setTimeout(() => releaseExec(), 25);
+      const [outA, outB] = await Promise.all([pA, pB]);
+      assert.equal(
+        outA.id,
+        outB.id,
+        `[${label}/${mode}] concurrent same-ms triggers must share single proposal`,
+      );
+      assert.equal(
+        outA.executionRequestId,
+        outB.executionRequestId,
+        `[${label}/${mode}] concurrent same-ms triggers must share single executionRequestId`,
+      );
+      const rows = await store1.listProposals({ sessionId: sid });
+      assert.equal(rows.length, 1, `[${label}/${mode}] DB must contain strictly 1 proposal`);
+      assert.equal(
+        execCalls,
+        1,
+        `[${label}/${mode}] executeSessionSuccession must run strictly once`,
+      );
+      assert.equal(seenReqIds.length, 1, `[${label}/${mode}] strictly 1 requestId observed`);
+      engA.close();
+      if (engB !== engA) engB.close();
+    }
+
+    // --- Scenario 3: Legacy anomalous DB state (older zombie active T0 + newer failed/delivery_unknown T1) ---
+    // Seed 3 anomalous sessions BEFORE reopening fresh instance:
+    //   3a: executeProposalNow(B) directly
+    //   3b: triggerSessionSuccession(S) manually
+    //   3c: evaluateSession(S) automatically after backoff expiry (with toSessionId)
+    const zombieT0 = '2026-12-29T10:00:00.000Z';
+    const newerT1 = '2026-12-29T10:00:10.000Z';
+    const seedLegacyDeadlock = async (
+      sessionId: string,
+      newerPatch: { errorCode?: string; toSessionId?: string },
+    ) => {
+      // Insert newer B first, transition B to failed (frees unique active index),
+      // then insert older zombie A with createdAt = zombieT0 < newerT1 (occupies active unique index).
+      const newerId = randomUUID();
+      const newerReqId = randomUUID();
+      await store1.createProposal({
+        id: newerId,
+        sessionId,
+        groupId: 'g-r8-heal',
+        groupTitle: 'R8 Heal',
+        reason: 'manual',
+        triggeredReasons: ['newer unsettled'],
+        remindedAt: newerT1,
+        autoExecuteAt: newerT1,
+        executionRequestId: newerReqId,
+        createdAt: newerT1,
+      });
+      await store1.updateProposal(newerId, {
+        status: 'failed',
+        ...(newerPatch.errorCode && { errorCode: newerPatch.errorCode }),
+        ...(newerPatch.toSessionId && { toSessionId: newerPatch.toSessionId }),
+        failureCount: 1,
+        completedAt: newerT1,
+        updatedAt: newerT1,
+      });
+      const zombieId = randomUUID();
+      await store1.createProposal({
+        id: zombieId,
+        sessionId,
+        groupId: 'g-r8-heal',
+        groupTitle: 'R8 Heal',
+        reason: 'manual',
+        triggeredReasons: ['older zombie reminded'],
+        remindedAt: zombieT0,
+        autoExecuteAt: zombieT0,
+        executionRequestId: randomUUID(),
+        createdAt: zombieT0,
+      });
+      return { zombieId, newerId, newerReqId };
+    };
+
+    const healA = await seedLegacyDeadlock('r8-heal-exec', { errorCode: 'delivery_unknown' });
+    const healB = await seedLegacyDeadlock('r8-heal-trigger', { errorCode: 'delivery_unknown' });
+    const healC = await seedLegacyDeadlock('r8-heal-auto', {
+      errorCode: 'db_busy',
+      toSessionId: 'r8-heal-auto-created',
+    });
+
+    engine1.close();
+    await store1.close();
+
+    // Reopen fresh store + engine instance (restart!)
+    const store2 = await reopenStore();
+    const restartNowMs = Date.parse('2026-12-29T14:30:00.000Z');
+    const executedBySession = new Map<string, string[]>();
+    s1ShouldSucceed = true;
+
+    const host2 = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async listSuccessionCandidates() {
+        return [
+          { sessionId: s1, groupId: 'g-r8', groupTitle: 'R8', agent: 'codex' },
+          {
+            sessionId: 'r8-heal-exec',
+            groupId: 'g-r8-heal',
+            groupTitle: 'R8 Heal',
+            agent: 'codex',
+          },
+          {
+            sessionId: 'r8-heal-trigger',
+            groupId: 'g-r8-heal',
+            groupTitle: 'R8 Heal',
+            agent: 'codex',
+          },
+          {
+            sessionId: 'r8-heal-auto',
+            groupId: 'g-r8-heal',
+            groupTitle: 'R8 Heal',
+            agent: 'agy',
+            model: 'Gemini Neon (High)',
+          },
+        ];
+      },
+      async readSessionHealth(sessionId: string) {
+        return {
+          sessionId,
+          level: 'recommend',
+          humanTurns: 25,
+          totalChars: 120_000,
+          compactionCount: 3,
+          observedAt: new Date(restartNowMs).toISOString(),
+          reasons: ['r8'],
+        };
+      },
+      async executeSessionSuccession(input: {
+        fromSessionId: string;
+        groupId: string;
+        requestId: string;
+      }) {
+        const arr = executedBySession.get(input.fromSessionId) ?? [];
+        arr.push(input.requestId);
+        executedBySession.set(input.fromSessionId, arr);
+        return {
+          fromSessionId: input.fromSessionId,
+          toSessionId: `${input.fromSessionId}-next`,
+          groupId: input.groupId,
+          distilled: false,
+          transferredWorkCount: 1,
+        };
+      },
+    } as unknown as PierPluginServerHost;
+
+    const engine2 = new SuccessionEngine(store2, host2, {
+      sweepIntervalMs: 0,
+      now: () => restartNowMs,
+    });
+
+    // Scenario 1 post-restart retry: B recovers cleanly with same requestId, zero deadlock!
+    const s1Done = await engine2.triggerSessionSuccession(s1, { distillBeforeCutover: false });
+    assert.equal(s1Done.status, 'completed', `[${label}] S1 must complete cleanly after restart`);
+    assert.equal(s1Done.id, resB.id);
+    assert.equal(s1Done.executionRequestId, resB.executionRequestId);
+    assert.deepEqual(executedBySession.get(s1), [resB.executionRequestId]);
+
+    // Scenario 3a: executeProposalNow(B) atomically heals older zombie A to skipped & completes B!
+    const healedA = await engine2.executeProposalNow(healA.newerId, {
+      distillBeforeCutover: false,
+    });
+    assert.equal(
+      healedA.status,
+      'completed',
+      `[${label}] executeProposalNow must auto-heal older zombie row and complete newer proposal`,
+    );
+    assert.equal(healedA.executionRequestId, healA.newerReqId);
+    assert.equal(
+      (await store2.getProposal(healA.zombieId))?.status,
+      'skipped',
+      `[${label}] older zombie row A must be closed as skipped`,
+    );
+    assert.deepEqual(executedBySession.get('r8-heal-exec'), [healA.newerReqId]);
+
+    // Scenario 3b: triggerSessionSuccession(S) atomically heals older zombie A2 & reuses/completes B2!
+    const healedB = await engine2.triggerSessionSuccession('r8-heal-trigger', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(
+      healedB.status,
+      'completed',
+      `[${label}] triggerSessionSuccession must auto-heal older zombie row and complete newer proposal`,
+    );
+    assert.equal(healedB.id, healB.newerId);
+    assert.equal(healedB.executionRequestId, healB.newerReqId);
+    assert.equal((await store2.getProposal(healB.zombieId))?.status, 'skipped');
+    assert.equal((await store2.listProposals({ sessionId: 'r8-heal-trigger' })).length, 2);
+    assert.deepEqual(executedBySession.get('r8-heal-trigger'), [healB.newerReqId]);
+
+    // Scenario 3c: auto evaluateSession after backoff expiry heals older zombie A3 & reopens B3 in place!
+    const healedC = await engine2.evaluateSession('r8-heal-auto');
+    assert.ok(healedC, `[${label}] evaluateSession must heal older zombie row and reopen B3`);
+    assert.equal(healedC.id, healC.newerId);
+    assert.equal(healedC.status, 'reminded');
+    assert.equal(healedC.executionRequestId, healC.newerReqId);
+    assert.equal(healedC.toSessionId, 'r8-heal-auto-created');
+    assert.equal((await store2.getProposal(healC.zombieId))?.status, 'skipped');
+
+    engine2.close();
+    await store2.close();
+  }
+
+  // SQLite with real restart
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-succession-r8-sqlite-'));
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+    await rm(sqliteDir, { recursive: true, force: true });
+  });
+
+  const sqliteStore1 = new SqliteSuccessionStore(sqliteDir);
+  await runR8Suite('sqlite', sqliteStore1, async () => new SqliteSuccessionStore(sqliteDir));
+
+  // PGlite with real store re-init (fresh instance against persisted schema)
+  const pgStore1 = new PostgresSuccessionStore(createPgliteDb(pg));
+  await pgStore1.init();
+  await runR8Suite('pglite', pgStore1, async () => {
+    const next = new PostgresSuccessionStore(createPgliteDb(pg));
+    await next.init();
+    return next;
+  });
 });
