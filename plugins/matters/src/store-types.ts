@@ -1,7 +1,12 @@
 import type { ChildRound } from './child-round.ts';
 import type { MatterEventCursor } from './store-event-cursor.ts';
 import type { DelegationStallWatchdogState } from './stall-watchdog.ts';
-import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
+import type {
+  CallbackBatch,
+  CallbackReleases,
+  CallbackSignal,
+  DelegationCloseReason,
+} from './callback-state.ts';
 import type { AtomicUndoDeleteGuard, AtomicUndoDeleteResult } from './store-undo-delete.ts';
 import type {
   StoreHandoverCoordinatorInput,
@@ -223,6 +228,8 @@ export interface DelegationTransitionPatch {
   escalation?: MatterEscalation | null;
   bumpEscalationRevision?: boolean;
   pendingCallback?: boolean;
+  closeReason?: DelegationCloseReason;
+  rearmRequestId?: string;
   stallWatchdog?: DelegationStallWatchdogState | null;
 }
 

@@ -37,6 +37,7 @@ import type { MattersStoreLike } from './store-types.ts';
 import { emitFollowup, emitTransition } from './events.ts';
 import { StallWatchdog, advanceStallProgress, type StallProgressKind } from './stall-watchdog.ts';
 import { SupervisorRecovery } from './supervisor-recovery.ts';
+import { rearmDelegationOnSend, type DelegationRearmSenderKind } from './delegation-rearm.ts';
 
 const HUMAN_SEND_BUSY_GRACE_MS = 1200;
 const CALLBACK_BATCH_LIMIT = 32;
@@ -65,6 +66,7 @@ export class RecursiveDelegationEngine {
   private readonly watchdog: StallWatchdog;
   private readonly supervisorRecovery: SupervisorRecovery;
   private readonly humanSendPendingSince = new Map<string, number>();
+  private readonly humanDispatchMeta = new Map<string, { seq: number; textPreview: string }>();
   private readonly closeAbort = new AbortController();
   private eventQueue: Promise<void> = Promise.resolve();
   private closed = false;
@@ -184,6 +186,7 @@ export class RecursiveDelegationEngine {
     this.watchdog.close();
     this.supervisorRecovery.close();
     this.humanSendPendingSince.clear();
+    this.humanDispatchMeta.clear();
     this.sessionEventSeq.clear();
     this.activityBySession.clear();
     this.failureBySession.clear();
@@ -237,6 +240,40 @@ export class RecursiveDelegationEngine {
 
   sessionEventSequence(sessionId: string): number {
     return this.sessionEventSeq.get(sessionId) ?? 0;
+  }
+
+  private autoRearmDeps() {
+    return {
+      store: this.store,
+      host: this.host,
+      sessionEventSequence: (id: string) => this.sessionEventSequence(id),
+      getActivity: (id: string) => this.activityBySession.get(id),
+      reconcileChild: (
+        delegation: MatterDelegation,
+        activity: Activity,
+        event?: Parameters<ChildReviews['reconcile']>[2],
+      ) => this.children.reconcile(delegation, activity, event),
+      armWatchdog: () => this.watchdog.arm(),
+      stopped: () => this.closed,
+    };
+  }
+
+  async rearmDelegationAfterSend(params: {
+    sessionId: string;
+    matterId: string;
+    requestId: string;
+    seqBeforeSend: number;
+    senderKind: DelegationRearmSenderKind;
+  }): Promise<MatterDelegation | undefined> {
+    if (this.closed) return undefined;
+    let result: MatterDelegation | undefined;
+    await this.enqueueEventWork(
+      async () => {
+        result = await rearmDelegationOnSend(this.autoRearmDeps(), params);
+      },
+      { propagateError: true },
+    );
+    return result;
   }
 
   /**
@@ -407,12 +444,63 @@ export class RecursiveDelegationEngine {
     if (this.closed) return;
     const { sessionId } = event;
     const requestId = event.submissionId ?? event.requestId;
-    if (event.phase === 'dispatching') this.humanSendPendingSince.set(sessionId, Date.now());
+    const dispatchKey = `${sessionId}:${requestId}`;
+    if (event.phase === 'dispatching') {
+      this.humanSendPendingSince.set(sessionId, Date.now());
+      if (this.humanDispatchMeta.size >= 2048) {
+        const oldestKey = this.humanDispatchMeta.keys().next().value;
+        if (oldestKey !== undefined) this.humanDispatchMeta.delete(oldestKey);
+      }
+      this.humanDispatchMeta.set(dispatchKey, {
+        seq: this.sessionEventSequence(sessionId),
+        textPreview: event.textPreview,
+      });
+    }
     return this.enqueueEventWork(async () => {
       const incoming = await this.store.listDelegations({
         childSessionId: sessionId,
         onlyOpen: true,
       });
+      if (!incoming.length) {
+        if (event.phase === 'failed') {
+          this.humanDispatchMeta.delete(dispatchKey);
+          this.humanSendPendingSince.delete(sessionId);
+          return;
+        }
+        if (event.phase === 'delivered') {
+          const dispatchMeta = this.humanDispatchMeta.get(dispatchKey);
+          const seqBeforeSend = dispatchMeta?.seq ?? this.sessionEventSequence(sessionId);
+          this.humanDispatchMeta.delete(dispatchKey);
+          this.humanSendPendingSince.delete(sessionId);
+          const binding = await this.store.getBinding(sessionId);
+          if (!binding) return;
+          const terminalDelivery = event.receipt.turnStatus === 'failed' && !event.receipt.queuedId;
+          await rearmDelegationOnSend(this.autoRearmDeps(), {
+            sessionId,
+            matterId: binding.matterId,
+            requestId,
+            seqBeforeSend,
+            senderKind: 'human',
+            onlyAutoIdle: true,
+            humanInput: {
+              terminalDelivery,
+              input: {
+                requestId,
+                state: 'delivered',
+                delivery: event.delivery,
+                textPreview: dispatchMeta?.textPreview,
+                turnId: event.receipt.turnId,
+                queuedId: event.receipt.queuedId,
+                clientMessageId:
+                  event.receipt.clientMessageId ??
+                  (event.requestId !== requestId ? event.requestId : undefined),
+              },
+            },
+          });
+        }
+        return;
+      }
+      if (event.phase !== 'dispatching') this.humanDispatchMeta.delete(dispatchKey);
       for (const d of incoming) {
         const inputs = await this.store.listDelegationInputs(d.id);
         const previous = inputs.find((i) => i.requestId === requestId);

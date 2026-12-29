@@ -1,5 +1,10 @@
 import { PierError } from '@ai-pier/core';
-import { callback, isRecoverableSupervisorUnavailable } from './callback-state.ts';
+import {
+  callback,
+  encodeCloseReason,
+  isRecoverableSupervisorUnavailable,
+  type DelegationCloseReason,
+} from './callback-state.ts';
 import type { StoreHandoverCoordinatorInput } from './handover-types.ts';
 import type { MatterContextMode, MatterDelegation } from './model.ts';
 import { cleanRequired } from './store-logic.ts';
@@ -7,8 +12,12 @@ import type { BindingRow } from './store-types.ts';
 
 export const SELF_LOOP_CLOSURE_SUMMARY = '该会话已接任事项主控，原下级托管单自动收口。';
 
-export function encodePreservingChildOnly(d: MatterDelegation): string | null {
+export function encodePreservingChildOnly(
+  d: MatterDelegation,
+  closeReason?: DelegationCloseReason,
+): string | null {
   const child = callback(d).child;
+  if (closeReason) return encodeCloseReason(closeReason, child);
   return child ? JSON.stringify({ child }) : null;
 }
 

@@ -16,6 +16,7 @@ import {
   CallbackReleases,
   callbackAfterEdit,
   claimable,
+  encodeCloseReason,
   transition,
   type CallbackBatch,
 } from './callback-state.ts';
@@ -1561,7 +1562,7 @@ export class MattersStore {
             .prepare(
               `UPDATE matter_delegations
                SET status = 'cancelled',
-                   pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+                   pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = ?,
                    escalation_claim_request_id = NULL,
                    last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                    updated_at = ?,
@@ -1570,7 +1571,14 @@ export class MattersStore {
                  AND (child_session_id = ? OR supervisor_session_id = ?)
                  AND status NOT IN ('completed', 'cancelled')`,
             )
-            .run(now, now, binding.matterId, sessionId, sessionId);
+            .run(
+              encodeCloseReason('session_unassigned'),
+              now,
+              now,
+              binding.matterId,
+              sessionId,
+              sessionId,
+            );
         }
       }
       this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, binding.matterId);

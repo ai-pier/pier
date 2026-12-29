@@ -272,7 +272,7 @@ export async function handoverCoordinatorPostgres(
           WHERE id = $6`,
         [
           callback(delegation).revision + 1,
-          encodePreservingChildOnly(delegation),
+          encodePreservingChildOnly(delegation, 'explicit'),
           SELF_LOOP_CLOSURE_SUMMARY,
           now,
           now,

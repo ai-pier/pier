@@ -17,6 +17,16 @@ export type ReviewTerminal = z.infer<typeof terminal>;
 const resumeStatusSchema = z.enum(['reviewing', 'waiting-approval']);
 export type CallbackResumeStatus = z.infer<typeof resumeStatusSchema>;
 
+export const delegationCloseReasons = [
+  'auto_idle',
+  'explicit',
+  'session_archived',
+  'session_marked_done',
+  'session_unassigned',
+] as const;
+export type DelegationCloseReason = (typeof delegationCloseReasons)[number];
+const closeReasonSchema = z.enum(delegationCloseReasons);
+
 const deliverySchema = z.object({
   requestId: z.uuid(),
   attempt: z.int().nonnegative(),
@@ -43,17 +53,49 @@ type Callback = {
   delivery?: Delivery;
   deferredDelivery?: Delivery;
   child?: ChildRound;
+  closeReason?: DelegationCloseReason;
+  lastRearmRequestId?: string;
 };
 // Both stores write the child checkpoint and the callback in one locked update.
 // Existing delivery records predate child checkpoints and remain readable.
 const stored = z.union([
   deliverySchema
-    .extend({ child: childRound.optional() })
-    .transform(({ child, ...delivery }) => ({ child, delivery })),
-  z.strictObject({ child: childRound, deferredDelivery: deliverySchema.optional() }),
+    .extend({
+      child: childRound.optional(),
+      closeReason: closeReasonSchema.optional(),
+      lastRearmRequestId: z.string().min(1).optional(),
+    })
+    .transform(({ child, closeReason, lastRearmRequestId, ...delivery }) => ({
+      child,
+      closeReason,
+      lastRearmRequestId,
+      delivery,
+    })),
+  z.strictObject({
+    child: childRound.optional(),
+    deferredDelivery: deliverySchema.optional(),
+    closeReason: closeReasonSchema.optional(),
+    lastRearmRequestId: z.string().min(1).optional(),
+  }),
 ]);
-function encode(delivery?: Delivery, child?: ChildRound, deferredDelivery?: Delivery) {
-  return delivery || child ? JSON.stringify({ ...delivery, child, deferredDelivery }) : null;
+function encode(
+  delivery?: Delivery,
+  child?: ChildRound,
+  deferredDelivery?: Delivery,
+  closeReason?: DelegationCloseReason,
+  lastRearmRequestId?: string,
+) {
+  return delivery || child || deferredDelivery || closeReason || lastRearmRequestId
+    ? JSON.stringify({ ...delivery, child, deferredDelivery, closeReason, lastRearmRequestId })
+    : null;
+}
+
+export function encodeCloseReason(closeReason: DelegationCloseReason, child?: ChildRound): string {
+  return encode(undefined, child, undefined, closeReason)!;
+}
+
+export function delegationCloseReason(d: MatterDelegation): DelegationCloseReason | undefined {
+  return callback(d).closeReason;
 }
 
 export function storedDelegation(row: DelegationRow, delegation: MatterDelegation) {
@@ -105,7 +147,14 @@ export class CallbackReleases extends EventEmitter<{ released: [supervisor: stri
 // Progress notes and limit edits do not reassign the work or invalidate
 // evidence. Resetting the round counter is a new generation even at zero.
 export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelegationInput) {
-  const { revision, delivery, deferredDelivery, child } = callback(current);
+  const {
+    revision,
+    delivery,
+    deferredDelivery,
+    child,
+    closeReason: currentCloseReason,
+    lastRearmRequestId,
+  } = callback(current);
   const supervisorChanged =
     input.supervisorSessionId !== undefined &&
     input.supervisorSessionId.trim() !== current.supervisorSessionId;
@@ -114,9 +163,18 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
     input.status === undefined &&
     input.escalation === undefined &&
     isRecoverableSupervisorUnavailable(current);
+  const finalStatus = recoverOnRebind ? delivery!.resumeStatus! : (input.status ?? current.status);
+  const nextCloseReason: DelegationCloseReason | undefined =
+    finalStatus !== 'completed'
+      ? undefined
+      : input.status === 'completed'
+        ? 'explicit'
+        : currentCloseReason;
+  const closeReasonChanged = nextCloseReason !== currentCloseReason;
   const changed =
     supervisorChanged ||
     (input.status !== undefined && input.status !== current.status) ||
+    closeReasonChanged ||
     (input.goal !== undefined && input.goal.trim() !== current.goal) ||
     (input.acceptanceCriteria !== undefined &&
       input.acceptanceCriteria.trim() !== (current.acceptanceCriteria ?? '')) ||
@@ -139,6 +197,8 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
       changed && !preserveRecoverable ? undefined : delivery,
       input.resetAutoRounds ? undefined : child,
       changed ? undefined : deferredDelivery,
+      nextCloseReason,
+      input.resetAutoRounds ? undefined : lastRearmRequestId,
     ),
     ...(recoverOnRebind && { recoveredStatus: delivery!.resumeStatus! }),
   };
@@ -231,7 +291,10 @@ function finish(d: MatterDelegation, delivery: Delivery, event: ReviewTerminal):
   }
   const review = { ...delivery, early: undefined, turnId: delivery.turnId ?? event.turnId };
   if (event.type === 'turn.completed') {
-    return { delivery: review, patch: { status: 'completed', pendingCallback: false } };
+    return {
+      delivery: review,
+      patch: { status: 'completed', pendingCallback: false, closeReason: 'auto_idle' },
+    };
   }
   return {
     delivery: { ...review, phase: 'stopped' },
@@ -342,7 +405,14 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
 // Called under the delegation write lock. A normal state transition starts a new
 // generation. An observation belongs only to the exact claimed generation.
 export function transition(current: MatterDelegation, input: DelegationTransitionPatch) {
-  const { revision, deferredDelivery } = callback(current);
+  const {
+    revision,
+    deferredDelivery,
+    closeReason: currentCloseReason,
+    lastRearmRequestId: currentRearmRequestId,
+  } = callback(current);
+  // Replay idempotency: never re-apply the same auto-rearm requestId twice.
+  if (input.rearmRequestId && currentRearmRequestId === input.rearmRequestId) return;
   // Both stores call this with the current row locked. A resolution claim
   // can arrive without changing the callback revision read by the route.
   if (
@@ -417,6 +487,11 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
   } else if (status === 'reviewing' && patch.child?.last) {
     stallWatchdog = advanceStallProgress(current.stallWatchdog, now, 'turn_completed');
   }
+  const closeReason: DelegationCloseReason | undefined =
+    status === 'completed'
+      ? (patch.closeReason ?? (current.status === 'completed' ? currentCloseReason : undefined))
+      : undefined;
+  const lastRearmRequestId = patch.rearmRequestId ?? currentRearmRequestId;
   return {
     status,
     autoRounds: patch.autoRounds ?? current.autoRounds,
@@ -435,7 +510,7 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
       (input.observation || input.progressOnly) && current.status === status
         ? revision
         : revision + 1,
-    json: encode(delivery, child, suspended),
+    json: encode(delivery, child, suspended, closeReason, lastRearmRequestId),
     stallWatchdogJson: stallWatchdog ? JSON.stringify(stallWatchdog) : null,
   };
 }

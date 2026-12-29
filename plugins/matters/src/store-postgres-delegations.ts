@@ -3,6 +3,7 @@ import {
   CallbackReleases,
   callbackAfterEdit,
   claimable,
+  encodeCloseReason,
   transition,
   type CallbackBatch,
 } from './callback-state.ts';
@@ -1092,7 +1093,7 @@ export abstract class PostgresMattersDelegationsBase {
         const openRes = await tx.query<{ id: string }>(
           `UPDATE ${this.tables.delegations}
               SET status = 'cancelled',
-                  pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+                  pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = $4,
                   escalation_claim_request_id = NULL,
                   last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                   updated_at = $1,
@@ -1101,7 +1102,7 @@ export abstract class PostgresMattersDelegationsBase {
               AND (child_session_id = $3 OR supervisor_session_id = $3)
               AND status NOT IN ('completed', 'cancelled')
            RETURNING id`,
-          [now, binding.matterId, sessionId],
+          [now, binding.matterId, sessionId, encodeCloseReason('session_unassigned')],
         );
         ids = openRes.rows.map((r) => r.id);
       }

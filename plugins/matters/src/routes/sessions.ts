@@ -109,6 +109,8 @@ export function registerSessionRoutes(
             expected: del,
             status: 'completed',
             pendingCallback: false,
+            closeReason:
+              input.workState === 'archived' ? 'session_archived' : 'session_marked_done',
             lastSummary:
               del.lastSummary ??
               (input.workState === 'archived'

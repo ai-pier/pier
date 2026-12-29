@@ -280,7 +280,7 @@ export function handoverCoordinatorSqlite(
       if (blocked) releasedSet.add(blocked);
       closeSelfLoopStmt.run(
         callback(delegation).revision + 1,
-        encodePreservingChildOnly(delegation),
+        encodePreservingChildOnly(delegation, 'explicit'),
         SELF_LOOP_CLOSURE_SUMMARY,
         now,
         now,
