@@ -907,14 +907,12 @@ export class MattersStore {
     return this.db.prepare(sql.wakeups).all().map(mapIntake);
   }
   startIntake(requestId: string, cwd: string, initialRoleVersion?: string) {
-    this.db
-      .prepare(sql.start)
-      .run({
-        $1: requestId,
-        $2: cwd,
-        $3: new Date().toISOString(),
-        $4: initialRoleVersion ?? null,
-      });
+    this.db.prepare(sql.start).run({
+      $1: requestId,
+      $2: cwd,
+      $3: new Date().toISOString(),
+      $4: initialRoleVersion ?? null,
+    });
     const record = this.getIntake(requestId)!;
     if (record.cwd !== cwd) stale();
     return record;
