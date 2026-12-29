@@ -6,6 +6,8 @@ import type { LandingPerspective } from './build-ade-data.ts';
 import { BuildAdeLanding } from './BuildAdeLanding.tsx';
 import {
   journeyCards,
+  mergeJourneyCards,
+  mergeShowcaseFeatures,
   packageMatrix,
   quickStartTabs,
   resolveDocImageUrl,
@@ -25,7 +27,7 @@ export function DocsLanding({
   locale,
   isEn,
   base,
-  perspective,
+  perspective = 'use',
   onSelectPerspective,
   overlay,
   imagesBasePending = false,
@@ -38,8 +40,8 @@ export function DocsLanding({
   locale: UiLocale;
   isEn: boolean;
   base: string;
-  perspective: LandingPerspective;
-  onSelectPerspective: (next: LandingPerspective) => void;
+  perspective?: LandingPerspective;
+  onSelectPerspective?: (next: LandingPerspective) => void;
   overlay: DocsOverlayManifest | null;
   imagesBasePending?: boolean;
   mergedCatalog: readonly DocNavItem[];
@@ -84,6 +86,11 @@ export function DocsLanding({
   const quickTabNote = quickTab.note?.[locale]?.trim() ?? '';
   const quickTabDocSlug = quickTab.docSlug;
   const quickTabExternalLink = quickTab.externalLink;
+  const visibleJourneyCards = useMemo(() => mergeJourneyCards(journeyCards, overlay), [overlay]);
+  const visibleShowcaseFeatures = useMemo(
+    () => mergeShowcaseFeatures(showcaseFeatures, overlay),
+    [overlay],
+  );
 
   const jumpToQuickStart = () => {
     document.getElementById('quick-start-tabs')?.scrollIntoView({ behavior: 'smooth' });
@@ -96,7 +103,7 @@ export function DocsLanding({
           perspective={perspective}
           locale={locale}
           isEn={isEn}
-          onSelect={onSelectPerspective}
+          onSelect={onSelectPerspective ?? (() => {})}
         />
 
         {perspective === 'build' ? (
@@ -229,9 +236,10 @@ export function DocsLanding({
                   : '1 分钟上手 — 发给 Agent 或 1 行开箱'}
               </h2>
               <p>
-                {isEn
-                  ? 'Auto-adapts to local Macs, Linux boxes, and SSH remote devboxes with zero nvm juggling or memorized port-forward flags — plus zero-server Tailscale and team platform embedding.'
-                  : '本机与 SSH 开发机自动适配，免手切 Node 24 与死记端口转发命令；同时覆盖多机与手机直连及团队平台嵌入。'}
+                {overlay?.landingOverrides?.quickStartSubtitle?.[locale] ??
+                  (isEn
+                    ? 'Auto-adapts to local Macs, Linux boxes, and SSH remote devboxes with zero nvm juggling or memorized port-forward flags — plus zero-server Tailscale and team platform embedding.'
+                    : '本机与 SSH 开发机自动适配，免手切 Node 24 与死记端口转发命令；同时覆盖多机与手机直连及团队平台嵌入。')}
               </p>
             </div>
 
@@ -295,14 +303,15 @@ export function DocsLanding({
                   : '六大核心场景指南 — 从 1 分钟开箱、并行与插件到 2.5D 游戏化与平台化'}
               </h2>
               <p>
-                {isEn
-                  ? 'Jump straight to what you need: 1-line setup, parallel Matters, 10 official plugins & 2-step custom plugins, optional 2.5D Pier World, multi-device & Tailscale access, and team platform hosting.'
-                  : '按需直达每一环：1 行开箱、多 Agent 并行事项、10 大官方插件与 2 步造纯前端插件、可选 Pier World 2.5D 工作台、多机与 Tailscale 直连，以及团队平台化托管。'}
+                {overlay?.landingOverrides?.journeySubtitle?.[locale] ??
+                  (isEn
+                    ? 'Jump straight to what you need: 1-line setup, parallel Matters, 10 official plugins & 2-step custom plugins, optional 2.5D Pier World, multi-device & Tailscale access, and team platform hosting.'
+                    : '按需直达每一环：1 行开箱、多 Agent 并行事项、10 大官方插件与 2 步造纯前端插件、可选 Pier World 2.5D 工作台、多机与 Tailscale 直连，以及团队平台化托管。')}
               </p>
             </div>
 
             <div className="journey-grid">
-              {journeyCards.map((card) => {
+              {visibleJourneyCards.map((card) => {
                 const cardId = card.id ?? card.slug;
                 return (
                   <button
@@ -348,7 +357,7 @@ export function DocsLanding({
             </div>
 
             <div className="gallery-stack">
-              {showcaseFeatures.map((feature) => {
+              {visibleShowcaseFeatures.map((feature) => {
                 const { shotTarget, secondaryCta } = feature;
                 const shotHref =
                   shotTarget.kind === 'demo'

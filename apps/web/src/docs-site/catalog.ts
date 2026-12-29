@@ -19,17 +19,28 @@ export {
   type ShowcaseFeature,
 };
 export {
+  mergeJourneyCards,
+  mergeShowcaseFeatures,
+  mergeTopologyFlowHops,
+  mergeTopologyNodes,
   resolveDocImageUrl,
   sanitizeDocsOverlay,
+  sanitizeHiddenDocSlugs,
   sanitizeImagesBaseUrl,
+  sanitizeLandingOverrides,
   type DocsOverlayManifest,
   type OverlayDocGroup,
   type OverlayDocItem,
   type OverlayExternalLink,
+  type OverlayJourneyCardPatch,
+  type OverlayLandingOverrides,
   type OverlayLiveWorkbenchConfig,
   type OverlayLiveWorkbenchRule,
   type OverlayPosition,
   type OverlayQuickStartTab,
+  type OverlayShowcaseFeaturePatch,
+  type OverlayTopologyHopPatch,
+  type OverlayTopologyNodePatch,
   type TrustCardId,
 } from './docs-overlay-sanitize.ts';
 
@@ -278,17 +289,16 @@ export const mdFilenameToSlug: Record<string, DocSlug> = {
   'development.en.md': 'development',
 };
 
-export function mergeDocGroups(overlay?: DocsOverlayManifest | null): readonly DocGroup[] {
-  const extraGroups = overlay?.extraGroups ?? [];
-  if (!extraGroups.length) return docGroups;
-  const startGroups = extraGroups.filter((group) => (group.position ?? 'start') !== 'end');
-  const endGroups = extraGroups.filter((group) => group.position === 'end');
-  return [...startGroups, ...docGroups, ...endGroups];
-}
-
 export function mergeDocCatalog(overlay?: DocsOverlayManifest | null): readonly DocNavItem[] {
   const extraDocs = overlay?.extraDocs ?? [];
-  if (!extraDocs.length) return docCatalog;
+  const hiddenSet = new Set(overlay?.hiddenDocSlugs ?? []);
+  if (!extraDocs.length && hiddenSet.size === 0) return docCatalog;
+  const visibleBuiltins =
+    hiddenSet.size > 0 ? docCatalog.filter((doc) => !hiddenSet.has(doc.slug)) : docCatalog;
+  const visibleExtraDocs =
+    hiddenSet.size > 0 ? extraDocs.filter((doc) => !hiddenSet.has(doc.slug)) : extraDocs;
+  if (!visibleExtraDocs.length) return visibleBuiltins;
+
   const extraGroups = overlay?.extraGroups ?? [];
   const startGroupOrder = extraGroups
     .filter((group) => (group.position ?? 'start') !== 'end')
@@ -300,15 +310,27 @@ export function mergeDocCatalog(overlay?: DocsOverlayManifest | null): readonly 
   const endGroupSet = new Set(endGroupOrder);
 
   const startDocs = startGroupOrder.flatMap((groupId) =>
-    extraDocs.filter((doc) => doc.group === groupId),
+    visibleExtraDocs.filter((doc) => doc.group === groupId),
   );
-  const builtinGroupExtraDocs = extraDocs.filter(
+  const builtinGroupExtraDocs = visibleExtraDocs.filter(
     (doc) => !startGroupSet.has(doc.group) && !endGroupSet.has(doc.group),
   );
   const endDocs = endGroupOrder.flatMap((groupId) =>
-    extraDocs.filter((doc) => doc.group === groupId),
+    visibleExtraDocs.filter((doc) => doc.group === groupId),
   );
-  return [...startDocs, ...docCatalog, ...builtinGroupExtraDocs, ...endDocs];
+  return [...startDocs, ...visibleBuiltins, ...builtinGroupExtraDocs, ...endDocs];
+}
+
+export function mergeDocGroups(overlay?: DocsOverlayManifest | null): readonly DocGroup[] {
+  const extraGroups = overlay?.extraGroups ?? [];
+  const hiddenCount = overlay?.hiddenDocSlugs?.length ?? 0;
+  if (!extraGroups.length && hiddenCount === 0) return docGroups;
+  const startGroups = extraGroups.filter((group) => (group.position ?? 'start') !== 'end');
+  const endGroups = extraGroups.filter((group) => group.position === 'end');
+  const combined = [...startGroups, ...docGroups, ...endGroups];
+  if (hiddenCount === 0) return combined;
+  const visibleGroupIds = new Set(mergeDocCatalog(overlay).map((doc) => doc.group));
+  return combined.filter((group) => visibleGroupIds.has(group.id));
 }
 
 export function mergeQuickStartTabs(

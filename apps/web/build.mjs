@@ -116,8 +116,10 @@ try {
     if (docsOverlay?.imagesDir) {
       await cp(docsOverlay.imagesDir, staging + '/images', { recursive: true, force: true });
     }
+    const hiddenDocSlugs = new Set(docsOverlay?.manifest?.hiddenDocSlugs ?? []);
     const docsBundle = {};
     for (const [slug, files] of Object.entries(BUILTIN_DOC_SOURCES)) {
+      if (hiddenDocSlugs.has(slug)) continue;
       docsBundle[slug] = {
         zh: await readFile(join(repoRoot, files.zh), 'utf8'),
         en: await readFile(join(repoRoot, files.en), 'utf8'),

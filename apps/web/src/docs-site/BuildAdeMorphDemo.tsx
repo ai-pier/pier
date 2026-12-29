@@ -39,24 +39,34 @@ export function BuildAdeMorphDemo({
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const kanbanShellRef = useRef<HTMLDivElement | null>(null);
   const approvalTargetSessionIdRef = useRef<string>(APPROVAL_SESSION_ID);
+  const approvalTriggerKindRef = useRef<'button' | 'card'>('button');
+  const isDraggingCardRef = useRef(false);
   const wasOverlayOpenRef = useRef(false);
 
   const closeOverlay = useCallback(() => {
     setOverlayOpen(false);
   }, []);
 
-  const openOverlay = useCallback((sessionId: string = APPROVAL_SESSION_ID) => {
-    approvalTargetSessionIdRef.current = sessionId;
-    setOverlayOpen(true);
-  }, []);
+  const openOverlay = useCallback(
+    (sessionId: string = APPROVAL_SESSION_ID, triggerKind: 'button' | 'card' = 'button') => {
+      approvalTargetSessionIdRef.current = sessionId;
+      approvalTriggerKindRef.current = triggerKind;
+      setOverlayOpen(true);
+    },
+    [],
+  );
 
   useLayoutEffect(() => {
     if (wasOverlayOpenRef.current && !overlayOpen) {
       const targetId = approvalTargetSessionIdRef.current;
       const shell = kanbanShellRef.current;
-      const cardButton = shell?.querySelector<HTMLElement>(`[data-morph-card-id="${targetId}"]`);
-      if (cardButton && cardButton.isConnected) {
-        cardButton.focus();
+      const preferredTarget =
+        approvalTriggerKindRef.current === 'card'
+          ? (shell?.querySelector<HTMLElement>(`[data-testid="ade-kb-card-${targetId}"]`) ??
+            shell?.querySelector<HTMLElement>(`[data-morph-card-id="${targetId}"]`))
+          : shell?.querySelector<HTMLElement>(`[data-morph-card-id="${targetId}"]`);
+      if (preferredTarget && preferredTarget.isConnected) {
+        preferredTarget.focus();
       } else {
         shell
           ?.querySelector<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])')
@@ -142,19 +152,53 @@ export function BuildAdeMorphDemo({
     return (
       <div
         key={item.id}
-        className={'ade-kb-card' + (isWaiting ? ' is-waiting' : '')}
+        className={
+          'ade-kb-card' + (isWaiting ? ' is-waiting' : '') + (isApprovalCard ? ' is-clickable' : '')
+        }
         data-testid={`ade-kb-card-${item.id}`}
         data-session-status={item.status}
+        role={isApprovalCard ? 'button' : undefined}
+        tabIndex={isApprovalCard ? 0 : undefined}
         draggable={isWaiting}
+        onClick={
+          isApprovalCard
+            ? (e) => {
+                if (isDraggingCardRef.current) return;
+                if (
+                  e.target instanceof Element &&
+                  e.target !== e.currentTarget &&
+                  e.target.closest('button, a, input, select, textarea')
+                ) {
+                  return;
+                }
+                openOverlay(item.id, 'card');
+              }
+            : undefined
+        }
+        onKeyDown={
+          isApprovalCard
+            ? (e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  openOverlay(item.id, 'card');
+                }
+              }
+            : undefined
+        }
         onDragStart={
           isWaiting
             ? (e) => {
+                isDraggingCardRef.current = true;
                 e.dataTransfer.setData('text/plain', item.id);
                 e.dataTransfer.effectAllowed = 'move';
               }
             : undefined
         }
-        onDragEnd={() => setDragOverWorking(false)}
+        onDragEnd={() => {
+          isDraggingCardRef.current = false;
+          setDragOverWorking(false);
+        }}
       >
         <div className="ade-kb-card-top">
           <span className="ade-kb-matter">{item.matterTitle[locale]}</span>
@@ -178,7 +222,10 @@ export function BuildAdeMorphDemo({
             className={'btn ade-kb-approve-btn' + (isWaiting ? ' btn-primary' : '')}
             data-testid="ade-kb-open-overlay"
             data-morph-card-id={item.id}
-            onClick={() => openOverlay(item.id)}
+            onClick={(e) => {
+              e.stopPropagation();
+              openOverlay(item.id, 'button');
+            }}
           >
             <Icon name={isWaiting ? 'shield' : 'check'} size={12} />
             <span>

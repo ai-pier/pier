@@ -4,7 +4,13 @@ import type { UiLocale } from '../../i18n.tsx';
 import type { DocSlug } from '../catalog.ts';
 import { archLayers, officialPlugins } from '../arch-data-layers.ts';
 import { topologyFlowHops, topologyNodes } from '../arch-data-topology.ts';
-import type { ArchLayerItem, LayerId, TopologyNode, TopologyNodeId } from '../arch-types.ts';
+import type {
+  ArchLayerItem,
+  LayerId,
+  TopologyHop,
+  TopologyNode,
+  TopologyNodeId,
+} from '../arch-types.ts';
 
 export function LayersCanvas({
   locale,
@@ -205,16 +211,20 @@ export function LayerInspector({
 
 export function TopologyCanvas({
   locale,
+  nodes = topologyNodes,
+  flowHops = topologyFlowHops,
   selectedNodeId,
   onSelectNode,
 }: {
   locale: UiLocale;
+  nodes?: readonly TopologyNode[];
+  flowHops?: readonly TopologyHop[];
   selectedNodeId: TopologyNodeId;
   onSelectNode: (nodeId: TopologyNodeId) => void;
 }) {
   const isEn = locale === 'en';
-  const activeIndex = topologyNodes.findIndex((item) => item.id === selectedNodeId);
-  const activeHop = topologyFlowHops[Math.max(0, activeIndex)] ?? topologyFlowHops[0];
+  const activeIndex = nodes.findIndex((item) => item.id === selectedNodeId);
+  const activeHop = flowHops[Math.max(0, activeIndex)] ?? flowHops[0];
 
   const isReached = (index: number) => index <= activeIndex;
 
@@ -281,8 +291,8 @@ export function TopologyCanvas({
         </span>
         <span className="arch-meta-pill">
           {isEn
-            ? `Hop ${activeIndex + 1} / ${topologyNodes.length}`
-            : `第 ${activeIndex + 1} / ${topologyNodes.length} 跳`}
+            ? `Hop ${activeIndex + 1} / ${nodes.length}`
+            : `第 ${activeIndex + 1} / ${nodes.length} 跳`}
         </span>
       </div>
 
@@ -291,7 +301,7 @@ export function TopologyCanvas({
         role="group"
         aria-label={isEn ? 'Request path steps' : '请求路径步骤'}
       >
-        {topologyFlowHops.map((hop, idx) => (
+        {flowHops.map((hop, idx) => (
           <button
             key={hop.id}
             type="button"
@@ -316,14 +326,14 @@ export function TopologyCanvas({
       </div>
 
       <div className="arch-topo-diagram">
-        {nodeButton(topologyNodes[0]!, 0)}
+        {nodeButton(nodes[0]!, 0)}
         {edgeStrip(0, 'HTTP / SSE / WebSocket')}
-        {nodeButton(topologyNodes[1]!, 1)}
+        {nodeButton(nodes[1]!, 1)}
         {edgeStrip(1, isEn ? 'Outbound Pinned WSS' : '出站证书固定 WSS')}
-        {nodeButton(topologyNodes[2]!, 2)}
+        {nodeButton(nodes[2]!, 2)}
         {edgeStrip(2, isEn ? 'JSON-RPC + Streams' : 'JSON-RPC + 双向数据流')}
         {nodeButton(
-          topologyNodes[3]!,
+          nodes[3]!,
           3,
           <div className="arch-sub-grid">
             <div className="arch-sub-box">
@@ -337,10 +347,10 @@ export function TopologyCanvas({
           </div>,
         )}
         {edgeStrip(3, '0600 Unix Socket (runtime-broker.sock)')}
-        {nodeButton(topologyNodes[4]!, 4)}
+        {nodeButton(nodes[4]!, 4)}
         {edgeStrip(4, isEn ? 'Per-Runtime Adapter Boundary' : '按运行时隔离适配器边界')}
         {nodeButton(
-          topologyNodes[5]!,
+          nodes[5]!,
           5,
           <div className="arch-agent-strip">
             <span>Codex CLI</span>

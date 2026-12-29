@@ -431,6 +431,40 @@ test(
     );
     assert.equal(restoredTestId, 'ade-kb-open-overlay', 'Escape must restore focus to trigger');
 
+    // Verify clicking the waiting card body (title area, outside the button) opens the overlay
+    // and Escape restores focus to the card itself
+    const waitingCard = desktopPage.getByTestId('ade-kb-card-starlight-approval');
+    assert.equal(
+      await waitingCard.evaluate((el) => getComputedStyle(el).cursor),
+      'pointer',
+      'Waiting approval card must show pointer cursor',
+    );
+    await waitingCard.locator('.ade-kb-title').click();
+    await desktopPage.getByTestId('ade-kb-overlay').waitFor();
+    assert.equal(await desktopPage.locator('[role="dialog"]').count(), 1);
+    await desktopPage.keyboard.press('Escape');
+    await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
+    assert.equal(
+      await desktopPage.evaluate(() => document.activeElement?.getAttribute('data-testid')),
+      'ade-kb-card-starlight-approval',
+      'Escape after card-body click must restore focus to the card',
+    );
+
+    // Verify keyboard Enter & Space on the focused waiting card both open the dialog
+    for (const key of ['Enter', 'Space'] as const) {
+      await waitingCard.focus();
+      await desktopPage.keyboard.press(key);
+      await desktopPage.getByTestId('ade-kb-overlay').waitFor();
+      assert.equal(await desktopPage.locator('[role="dialog"]').count(), 1);
+      await desktopPage.keyboard.press('Escape');
+      await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
+      assert.equal(
+        await desktopPage.evaluate(() => document.activeElement?.getAttribute('data-testid')),
+        'ade-kb-card-starlight-approval',
+        `Escape after keyboard ${key} must restore focus to the card`,
+      );
+    }
+
     // Simulate dragging waiting card into working column -> opens approval overlay
     // Verify focus restores to the session card button (never BODY) on both cancel and approve close
     const triggerDragDropToWorking = async () => {

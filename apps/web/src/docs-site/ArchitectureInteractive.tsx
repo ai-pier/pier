@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
-import type { DocSlug } from './catalog.ts';
+import {
+  mergeTopologyFlowHops,
+  mergeTopologyNodes,
+  type DocSlug,
+  type DocsOverlayManifest,
+} from './catalog.ts';
 import { archLayers, archViews } from './arch-data-layers.ts';
-import { topologyNodes } from './arch-data-topology.ts';
+import { topologyFlowHops, topologyNodes } from './arch-data-topology.ts';
 import { engineeringInvariants, intrusionModes } from './arch-data-deep.ts';
 import type {
   ArchViewId,
@@ -34,12 +39,14 @@ export function isArchViewId(value: string | undefined): value is ArchViewId {
 export function ArchitectureInteractive({
   locale,
   activeView,
+  overlay,
   onSelectView,
   onNavigateHome,
   onNavigateDoc,
 }: {
   locale: UiLocale;
   activeView: ArchViewId;
+  overlay?: DocsOverlayManifest | null;
   onSelectView: (view: ArchViewId) => void;
   onNavigateHome: () => void;
   onNavigateDoc: (slug: DocSlug) => void;
@@ -100,9 +107,15 @@ export function ArchitectureInteractive({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [stepView]);
 
+  const visibleTopologyNodes = useMemo(() => mergeTopologyNodes(topologyNodes, overlay), [overlay]);
+  const visibleTopologyFlowHops = useMemo(
+    () => mergeTopologyFlowHops(topologyFlowHops, overlay),
+    [overlay],
+  );
+
   const activeLayer = archLayers.find((item) => item.id === selectedLayerId) ?? archLayers[0]!;
   const activeTopoNode =
-    topologyNodes.find((item) => item.id === selectedTopoNodeId) ?? topologyNodes[0]!;
+    visibleTopologyNodes.find((item) => item.id === selectedTopoNodeId) ?? visibleTopologyNodes[0]!;
   const activeIntrusionMode =
     intrusionModes.find((item) => item.id === intrusionModeId) ?? intrusionModes[0]!;
   const activeIntrusionStage =
@@ -189,6 +202,8 @@ export function ArchitectureInteractive({
           {currentView.id === 'topology' && (
             <TopologyCanvas
               locale={locale}
+              nodes={visibleTopologyNodes}
+              flowHops={visibleTopologyFlowHops}
               selectedNodeId={selectedTopoNodeId}
               onSelectNode={setSelectedTopoNodeId}
             />

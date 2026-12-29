@@ -1,6 +1,7 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseDemoChannelTab } from './build-overlay-demo.mjs';
+import { parseHiddenDocSlugs, parseLandingOverrides } from './build-overlay-landing.mjs';
 
 export const BUILTIN_DOC_SOURCES = {
   'quick-start': { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
@@ -401,7 +402,12 @@ export async function loadDocsOverlay(overlayInput) {
     }
   }
 
-  const validDocSlugs = new Set([...Object.keys(BUILTIN_DOC_SOURCES), ...seenSlugs]);
+  const hiddenDocSlugs = parseHiddenDocSlugs(raw.hiddenDocSlugs, seenSlugs);
+  const hiddenDocSlugSet = new Set(hiddenDocSlugs ?? []);
+  const validDocSlugs = new Set([
+    ...Object.keys(BUILTIN_DOC_SOURCES).filter((slug) => !hiddenDocSlugSet.has(slug)),
+    ...seenSlugs,
+  ]);
   const extraQuickStartTabs = [];
   const seenTabIds = new Set();
   if (raw.extraQuickStartTabs !== undefined) {
@@ -505,6 +511,11 @@ export async function loadDocsOverlay(overlayInput) {
   const liveWorkbenchOverlay = parseLiveWorkbenchOverlay(raw.liveWorkbenchOverlay);
   const demoChannelTab = parseDemoChannelTab(raw.demoChannelTab, parseLocalizedText);
   const trustCardNotes = parseTrustCardNotes(raw.trustCardNotes);
+  const landingOverrides = parseLandingOverrides(
+    raw.landingOverrides,
+    validDocSlugs,
+    parseLocalizedText,
+  );
 
   let imagesDir;
   if (raw.extraImagesDir !== undefined) {
@@ -537,12 +548,14 @@ export async function loadDocsOverlay(overlayInput) {
       ...(headerLinks ? { headerLinks } : {}),
       extraGroups,
       extraDocs,
+      ...(hiddenDocSlugs ? { hiddenDocSlugs } : {}),
       extraQuickStartTabs,
       ...(hiddenQuickStartTabIds ? { hiddenQuickStartTabIds } : {}),
       ...(replaceQuickStartTabs ? { replaceQuickStartTabs } : {}),
       ...(liveWorkbenchOverlay ? { liveWorkbenchOverlay } : {}),
       ...(demoChannelTab ? { demoChannelTab } : {}),
       ...(trustCardNotes ? { trustCardNotes } : {}),
+      ...(landingOverrides ? { landingOverrides } : {}),
     },
     extraBundle,
     imagesDir,

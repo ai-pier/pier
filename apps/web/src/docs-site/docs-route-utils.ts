@@ -32,6 +32,7 @@ export function readImagesBaseMeta(): string | undefined {
 export function parseHashRoute(
   knownDocs: ReadonlyMap<DocSlug, DocNavItem> = docBySlug,
   allowPendingSlug = false,
+  hiddenDocSlugs?: readonly DocSlug[],
 ): RouteState {
   const raw = location.hash.replace(/^#/, '');
   if (!raw || raw === 'home' || raw === '/') {
@@ -52,6 +53,12 @@ export function parseHashRoute(
     const resolvedSlug = allowPendingSlug ? rawSlug : resolveDocSlugAlias(rawSlug, knownDocs);
     if (knownDocs.has(resolvedSlug) || allowPendingSlug) {
       return { page: 'docs', slug: resolvedSlug, archTab: 'layers', anchor: match[2] };
+    }
+    if (hiddenDocSlugs?.includes(rawSlug)) {
+      const firstVisibleSlug = knownDocs.keys().next().value as DocSlug | undefined;
+      if (firstVisibleSlug) {
+        return { page: 'docs', slug: firstVisibleSlug, archTab: 'layers' };
+      }
     }
   }
   return { page: 'home', slug: 'quick-start', archTab: 'layers' };

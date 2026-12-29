@@ -108,7 +108,9 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
 
   useEffect(() => {
     const syncRoute = () => {
-      setRoute(parseHashRoute(mergedDocBySlug, overlayStatus === 'loading'));
+      setRoute(
+        parseHashRoute(mergedDocBySlug, overlayStatus === 'loading', overlay?.hiddenDocSlugs),
+      );
       setPerspective(readPerspectiveFromUrl());
     };
     window.addEventListener('hashchange', syncRoute);
@@ -117,7 +119,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
       window.removeEventListener('hashchange', syncRoute);
       window.removeEventListener('popstate', syncRoute);
     };
-  }, [mergedDocBySlug, overlayStatus]);
+  }, [mergedDocBySlug, overlayStatus, overlay?.hiddenDocSlugs]);
 
   useEffect(() => {
     if (overlayStatus === 'loading') return;
@@ -126,10 +128,10 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
       if (resolved !== route.slug && mergedDocBySlug.has(resolved)) {
         setRoute((prev) => ({ ...prev, slug: resolved }));
       } else if (!mergedDocBySlug.has(route.slug)) {
-        setRoute(parseHashRoute(mergedDocBySlug, false));
+        setRoute(parseHashRoute(mergedDocBySlug, false, overlay?.hiddenDocSlugs));
       }
     }
-  }, [overlayStatus, route.page, route.slug, mergedDocBySlug]);
+  }, [overlayStatus, route.page, route.slug, mergedDocBySlug, overlay?.hiddenDocSlugs]);
 
   useEffect(() => {
     if (route.page === 'architecture') {
@@ -413,6 +415,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
         <ArchitectureInteractive
           locale={locale}
           activeView={route.archTab}
+          overlay={effectiveOverlay}
           onSelectView={(tab) => navigateArchitecture(tab)}
           onNavigateHome={navigateHome}
           onNavigateDoc={navigateDoc}

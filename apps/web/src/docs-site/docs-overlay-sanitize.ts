@@ -1,5 +1,23 @@
 import type { UiLocale } from '../i18n.tsx';
 import type { DocGroup, DocGroupId, DocSlug, QuickStartTab } from './catalog.ts';
+import {
+  sanitizeHiddenDocSlugs,
+  sanitizeLandingOverrides,
+  type OverlayLandingOverrides,
+} from './docs-overlay-landing.ts';
+export {
+  mergeJourneyCards,
+  mergeShowcaseFeatures,
+  mergeTopologyFlowHops,
+  mergeTopologyNodes,
+  sanitizeHiddenDocSlugs,
+  sanitizeLandingOverrides,
+  type OverlayJourneyCardPatch,
+  type OverlayLandingOverrides,
+  type OverlayShowcaseFeaturePatch,
+  type OverlayTopologyHopPatch,
+  type OverlayTopologyNodePatch,
+} from './docs-overlay-landing.ts';
 
 export type OverlayPosition = 'start' | 'end';
 export type OverlayMatterScope = 'matter_a' | 'matter_b';
@@ -110,12 +128,14 @@ export interface DocsOverlayManifest {
   headerLinks?: OverlayExternalLink[];
   extraGroups?: OverlayDocGroup[];
   extraDocs?: OverlayDocItem[];
+  hiddenDocSlugs?: string[];
   extraQuickStartTabs?: OverlayQuickStartTab[];
   hiddenQuickStartTabIds?: string[];
   replaceQuickStartTabs?: boolean;
   liveWorkbenchOverlay?: OverlayLiveWorkbenchConfig;
   demoChannelTab?: OverlayDemoChannelTab;
   trustCardNotes?: Partial<Record<TrustCardId, Record<UiLocale, string>>>;
+  landingOverrides?: OverlayLandingOverrides;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -538,10 +558,12 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     }
   }
   const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
+  const hiddenDocSlugs = sanitizeHiddenDocSlugs(input.hiddenDocSlugs);
   const headerLinks = sanitizeHeaderLinks(input.headerLinks);
   const liveWorkbenchOverlay = sanitizeLiveWorkbenchOverlay(input.liveWorkbenchOverlay);
   const demoChannelTab = sanitizeDemoChannelTab(input.demoChannelTab);
   const trustCardNotes = sanitizeTrustCardNotes(input.trustCardNotes);
+  const landingOverrides = sanitizeLandingOverrides(input.landingOverrides);
 
   return {
     ...(siteBadge ? { siteBadge } : {}),
@@ -549,11 +571,13 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     ...(headerLinks ? { headerLinks } : {}),
     extraGroups,
     extraDocs,
+    ...(hiddenDocSlugs ? { hiddenDocSlugs } : {}),
     extraQuickStartTabs,
     ...(hiddenQuickStartTabIds.length ? { hiddenQuickStartTabIds } : {}),
     ...(replaceQuickStartTabs ? { replaceQuickStartTabs: true } : {}),
     ...(liveWorkbenchOverlay ? { liveWorkbenchOverlay } : {}),
     ...(demoChannelTab ? { demoChannelTab } : {}),
     ...(trustCardNotes ? { trustCardNotes } : {}),
+    ...(landingOverrides ? { landingOverrides } : {}),
   };
 }
