@@ -18,6 +18,7 @@ import { SQLITE_MIGRATE_V3_TO_V4_STATEMENTS } from './store-migrations-v4.ts';
 import {
   SQLITE_MIGRATE_V4_TO_V5_STATEMENTS,
   SQLITE_MIGRATE_V5_TO_V6_STATEMENTS,
+  SQLITE_MIGRATE_V6_TO_V7_STATEMENTS,
 } from './store-migrations-v5.ts';
 import {
   memoryCreateCandidateKey,
@@ -116,6 +117,10 @@ export function initSqliteBriefingSchema(db: DatabaseSync): void {
       db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  for (const stmt of SQLITE_MIGRATE_V6_TO_V7_STATEMENTS) {
+    db.exec(stmt);
   }
 }
 

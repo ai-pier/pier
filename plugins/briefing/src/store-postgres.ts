@@ -35,6 +35,7 @@ import {
   type BriefingWatermarkRow,
   type CountBriefingItemsQuery,
   type EnqueueTriageInput,
+  type ExpectedActiveItemTarget,
   type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
   type MarkReviewItemsDoneResult,
@@ -94,6 +95,7 @@ export class PostgresBriefingStore implements BriefingStoreLike {
       audits: qt(this.schema, 'pier_briefing_audits'),
       inboxRules: qt(this.schema, 'pier_briefing_inbox_rules'),
       triageQueue: qt(this.schema, 'pier_briefing_triage_queue'),
+      sessionWatermarks: qt(this.schema, 'pier_briefing_session_watermarks'),
     };
     this.coords = new PostgresBriefingCoordinatorRepo(db, this.t);
     this.items = new PostgresBriefingItemsRepo(db, this.t);
@@ -245,12 +247,12 @@ export class PostgresBriefingStore implements BriefingStoreLike {
   }
   resolveItemsByIds(
     ownerId: string,
-    ids: readonly string[],
+    targets: readonly ExpectedActiveItemTarget[],
     resolvedBy: string,
     resolvedAt: string,
   ): Promise<{ resolved: number; skippedQueue: number }> {
     this.ensureOpen();
-    return this.sync.resolveItemsByIds(ownerId, ids, resolvedBy, resolvedAt);
+    return this.sync.resolveItemsByIds(ownerId, targets, resolvedBy, resolvedAt);
   }
   progressSessionTurn(
     ownerId: string,
@@ -258,7 +260,7 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     newTurnId: string,
     resolvedBy: string,
     nowIso: string,
-    options?: { eventCursor?: number },
+    options?: { eventCursor?: number; eventAt?: string },
   ): Promise<{ resolved: number; skippedQueue: number }> {
     this.ensureOpen();
     return this.sync.progressSessionTurn(

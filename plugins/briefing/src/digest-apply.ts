@@ -153,6 +153,9 @@ export async function applyTriagePayloadRecord(input: {
   }
 
   const batchTracker = payload.batchId ? appliedByBatch.get(payload.batchId) : undefined;
+  const actuallyAppliedIds = new Set<string>();
+  const actuallyAppliedAutoIds = new Set<string>();
+  const actuallyAppliedAutoSessionIds = new Set<string>();
   let appliedCount = 0;
   let autoHandledCount = 0;
   const nowIso = new Date().toISOString();
@@ -193,11 +196,14 @@ export async function applyTriagePayloadRecord(input: {
       skippedIds.push(item.id);
       continue;
     }
+    actuallyAppliedIds.add(item.id);
     await store.skipQueuedTriageByItem(ownerId, item.id, nowIso, { onlyQueued: true });
     batchTracker?.add(item.id);
     appliedCount += 1;
 
     if (isAutoHandled) {
+      actuallyAppliedAutoIds.add(item.id);
+      actuallyAppliedAutoSessionIds.add(item.sessionId);
       autoHandledCount += 1;
       await store.recordAudit({
         ownerId,
@@ -210,8 +216,14 @@ export async function applyTriagePayloadRecord(input: {
     }
   }
 
-  if (coordinator.allowAutoReply && (appliedCount > 0 || payload.decisions.length === 0)) {
+  if (coordinator.allowAutoReply) {
     for (const audit of payload.autoHandled ?? []) {
+      const linked = audit.messageId
+        ? actuallyAppliedIds.has(audit.messageId)
+        : audit.sessionId
+          ? actuallyAppliedAutoSessionIds.has(audit.sessionId)
+          : actuallyAppliedAutoIds.size > 0;
+      if (!linked) continue;
       await store.recordAudit({
         ownerId,
         coordinatorId: coordinator.id,

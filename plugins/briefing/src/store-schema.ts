@@ -183,6 +183,11 @@ export interface SkipQueuedTriageBySessionOptions {
   excludeTurnId?: string;
 }
 
+export interface ExpectedActiveItemTarget {
+  id: string;
+  expectedActiveSince: string;
+}
+
 export interface MarkReviewItemsDoneResult {
   updated: number;
   sessionIds: string[];
@@ -247,7 +252,7 @@ export interface BriefingStoreLike {
   ): MaybePromise<number>;
   resolveItemsByIds(
     ownerId: string,
-    ids: readonly string[],
+    targets: readonly ExpectedActiveItemTarget[],
     resolvedBy: string,
     resolvedAt: string,
   ): MaybePromise<{ resolved: number; skippedQueue: number }>;
@@ -257,7 +262,7 @@ export interface BriefingStoreLike {
     newTurnId: string,
     resolvedBy: string,
     nowIso: string,
-    options?: { eventCursor?: number },
+    options?: { eventCursor?: number; eventAt?: string },
   ): MaybePromise<{ resolved: number; skippedQueue: number }>;
   markReviewItemsDone(
     ownerId: string,

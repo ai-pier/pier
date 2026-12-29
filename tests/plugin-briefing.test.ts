@@ -4338,10 +4338,11 @@ test('Track 95D R1 adversarial regressions (SQLite + PGlite): P1-1..P1-7 & P1-9'
   // P1-1: Generic token=/token:/JSON/"--token" secret blocking with zero false positives on natural language
   for (const leaky of [
     '把 token=abc12345secret 填到配置里',
-    '请使用 token: my_secret_val_99 连接',
+    '请使用 token=abc12345secret，帮我配置',
+    '请使用 token: my_secret_val_99。谢谢',
     '{"token":"tok_9f8e7d6c5b"}',
-    '运行 cli --token secret_xyz_1234',
-    'password=MyStrongPass99',
+    '运行 cli --token secret_xyz_1234）然后保存',
+    'password=MyStrongPass99，切勿外泄',
   ]) {
     assert.equal(
       detectBriefingSensitiveSecretText(leaky).matched,
@@ -4398,6 +4399,7 @@ test('Track 95D R1 adversarial regressions (SQLite + PGlite): P1-1..P1-7 & P1-9'
     const markReadCalls: Array<readonly string[]> = [];
     let coordinatorSends = 0;
     let cursorReadHook: (() => Promise<void>) | null = null;
+    let listSessionsHook: (() => Promise<void>) | null = null;
 
     const stubHost = {
       log() {},
@@ -4425,6 +4427,11 @@ test('Track 95D R1 adversarial regressions (SQLite + PGlite): P1-1..P1-7 & P1-9'
         return undefined;
       },
       async listSessions() {
+        if (listSessionsHook) {
+          const fn = listSessionsHook;
+          listSessionsHook = null;
+          await fn();
+        }
         return { sessions: [] };
       },
       async listSessionsForRequest() {
@@ -4885,6 +4892,250 @@ test('Track 95D R1 adversarial regressions (SQLite + PGlite): P1-1..P1-7 & P1-9'
       (await store.getItem('admin', tailItems[0]!.id))!.resolvedBy,
       'session_read',
       `[${label}] P1-9: Tail item beyond 2,000 active rows must be reconciled`,
+    );
+
+    // R2 P1-2: Persistent session watermark blocks late turn.failed(cursor=29) arriving after turn.started(cursor=30)
+    await service.collector.handleNativeEvent({
+      cursor: 30,
+      type: 'turn.started',
+      sessionId: 's-wm-cursor',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'wm-new' },
+    });
+    await service.collector.handleNativeEvent({
+      cursor: 29,
+      type: 'turn.failed',
+      sessionId: 's-wm-cursor',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'wm-old', message: 'Late stale failure' },
+    });
+    assert.equal(
+      (await store.listItems({ ownerId: 'admin', sessionId: 's-wm-cursor', statuses: ['open'] }))
+        .length,
+      0,
+      `[${label}] R2 P1-2: Late turn.failed(cursor=29) after turn.started(cursor=30) must NOT reopen/insert`,
+    );
+    await service.collector.handleNativeEvent({
+      cursor: 31,
+      type: 'turn.completed',
+      sessionId: 's-wm-cursor',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'wm-new' },
+    });
+    const wmOpenAfter31 = await store.listItems({
+      ownerId: 'admin',
+      sessionId: 's-wm-cursor',
+      statuses: ['open'],
+    });
+    assert.equal(wmOpenAfter31.length, 1);
+    assert.equal(wmOpenAfter31[0]!.turnId, 'wm-new');
+
+    // Also verify timestamp watermark when cursor is absent (0)
+    const futureObsIso = new Date(Date.now() + 60_000).toISOString();
+    const pastObsIso = new Date(Date.now() - 60_000).toISOString();
+    await service.collector.handleNativeEvent({
+      cursor: 0,
+      type: 'turn.started',
+      sessionId: 's-wm-ts',
+      agent: 'codex',
+      source: 'native',
+      observedAt: futureObsIso,
+      payload: { turnId: 'wm-ts-new' },
+    });
+    await service.collector.handleNativeEvent({
+      cursor: 0,
+      type: 'turn.failed',
+      sessionId: 's-wm-ts',
+      agent: 'codex',
+      source: 'native',
+      observedAt: pastObsIso,
+      payload: { turnId: 'wm-ts-old', message: 'Stale no-cursor failure' },
+    });
+    assert.equal(
+      (await store.listItems({ ownerId: 'admin', sessionId: 's-wm-ts', statuses: ['open'] }))
+        .length,
+      0,
+      `[${label}] R2 P1-2: Late no-cursor event older than watermark last_event_at must be skipped`,
+    );
+
+    // R2 P1-5: Mixed batch (A already terminal, B still active) must NOT credit A's autoHandled audit
+    await store.skipQueuedTriageBySession('admin', 's-wm-cursor', new Date().toISOString());
+    const mixA = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        dedupeKey: `r2:mix-a:${label}`,
+        sessionId: 's-mix-a',
+        sessionTitle: 'Mix A',
+        turnId: 'ma-1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Mix A',
+        summary: 'Mix A',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        sessionId: 's-mix-a',
+        turnId: 'ma-1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const mixB = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        dedupeKey: `r2:mix-b:${label}`,
+        sessionId: 's-mix-b',
+        sessionTitle: 'Mix B',
+        turnId: 'mb-1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Mix B',
+        summary: 'Mix B',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        sessionId: 's-mix-b',
+        turnId: 'mb-1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const mixBatchId = `batch-mix-${label}`;
+    const claimedMix = await store.claimTriageBatch(
+      'admin',
+      coord.id,
+      mixBatchId,
+      `req-mix-${label}`,
+      10,
+      new Date().toISOString(),
+      { ignoreAvailableAt: true },
+    );
+    assert.equal(claimedMix.length, 2);
+    // A progresses to a new turn while batch is in-flight; B remains open & processing
+    await service.collector.handleNativeEvent({
+      cursor: 600,
+      type: 'turn.started',
+      sessionId: 's-mix-a',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'ma-2' },
+    });
+    const mixAuditsBefore = (await store.listAudits('admin', coord.id)).length;
+    const mixApply = await service.applyTriageDecisions(fakeReq, {
+      batchId: mixBatchId,
+      coordinatorId: coord.id,
+      decisions: [
+        { messageId: mixA.item.id, bucket: 'auto_handled', reason: 'Stale A auto' },
+        { messageId: mixB.item.id, bucket: 'review', reason: 'Valid B review' },
+      ],
+      autoHandled: [
+        {
+          messageId: mixA.item.id,
+          sessionId: 's-mix-a',
+          action: 'late_mix_a_msg',
+          summary: 'Must not credit A by messageId',
+        },
+        {
+          sessionId: 's-mix-a',
+          action: 'late_mix_a_sess',
+          summary: 'Must not credit A by sessionId',
+        },
+      ],
+    });
+    assert.equal(mixApply.appliedCount, 1, `[${label}] R2 P1-5: Only active B should apply`);
+    assert.equal(
+      mixApply.autoHandledCount,
+      0,
+      `[${label}] R2 P1-5: Settled A must yield autoHandledCount=0 in mixed batch`,
+    );
+    assert.deepEqual(mixApply.skippedIds, [mixA.item.id]);
+    assert.equal(
+      (await store.listAudits('admin', coord.id)).length,
+      mixAuditsBefore,
+      `[${label}] R2 P1-5: Settled A must add 0 audit records in mixed batch`,
+    );
+    assert.equal((await store.getItem('admin', mixA.item.id))!.resolvedBy, 'session_progressed');
+    assert.equal((await store.getItem('admin', mixB.item.id))!.bucket, 'review');
+
+    // R2 P1-6: Stale concurrent reconcile snapshot must carry active_since optimistic version guard
+    const optItem = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        dedupeKey: `r2:opt-lock:${label}`,
+        sessionId: 's-opt-lock',
+        sessionTitle: 'Optimistic Lock',
+        turnId: 'ol-1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Optimistic Lock',
+        summary: 'Optimistic Lock',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        sessionId: 's-opt-lock',
+        turnId: 'ol-1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    // Mark s-opt-lock read so the frozen reconcile snapshot plans to resolve optItem
+    readCursors['s-opt-lock'] = new Date(Date.parse(optItem.item.createdAt) + 5_000).toISOString();
+    let releaseFrozenReconcile!: () => void;
+    const frozenEntered = new Promise<void>((resolve) => {
+      listSessionsHook = async () => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseFrozenReconcile = r;
+        });
+      };
+    });
+    const frozenReconcile = service.reconcileInboxState('admin');
+    await frozenEntered;
+    // While stale snapshot is paused, user resolves then manually reopens optItem (updating active_since)
+    // and re-queues triage
+    await service.resolveItem(fakeReq, optItem.item.id);
+    await service.updateItemBucket(fakeReq, optItem.item.id, 'action_needed');
+    await store.retryTriageItem('admin', optItem.item.id, coord.id, new Date().toISOString());
+
+    // Release stale reconcile snapshot -> optimistic COALESCE(active_since, created_at) guard rejects stale write!
+    releaseFrozenReconcile();
+    await frozenReconcile;
+
+    const optAfter = (await store.getItem('admin', optItem.item.id))!;
+    assert.equal(
+      optAfter.status,
+      'open',
+      `[${label}] R2 P1-6: Stale reconcile snapshot must NOT overwrite newly reopened item`,
+    );
+    const optQueueAfter = (await store.listTriageQueue('admin', coord.id)).find(
+      (q) => q.itemId === optItem.item.id,
+    )!;
+    assert.equal(
+      optQueueAfter.status,
+      'queued',
+      `[${label}] R2 P1-6: Stale reconcile snapshot must NOT skip queue row of un-updated reopened item`,
     );
   }
 });

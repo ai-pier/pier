@@ -501,8 +501,8 @@ test(
     const homeCmdSubmit = desktop.getByTestId('briefing-home-command-bar-submit');
     for (const leakyInput of [
       '把 API Key sk-proj-1234567890abcdef1234567890abcdef 写进收件箱配置',
-      '帮我用 token=abc12345secret 配置连接',
-      '执行 --token my_secret_token_99 完成同步',
+      '请使用 token=abc12345secret，帮我配置',
+      '执行 --token my_secret_token_99）完成同步',
     ]) {
       await homeCmdInput.fill(leakyInput);
       await homeCmdSubmit.click();
@@ -1416,14 +1416,168 @@ test(
 
       mounted.dispose();
       disposePlugin();
+
+      // R2 P1-1: Verify Chinese punctuation adjacent to credential ("请使用 token=abc12345secret，帮我配置")
+      // is blocked across free input, preset click, AND stateSummary (via memory title) with 0 openNewSession calls
+      const leakyOpenCalls: unknown[] = [];
+      type RegisteredViewHandle = {
+        getBadgeCount(): number;
+        mount(el: HTMLElement, ctx: unknown): { dispose(): void };
+      };
+      let leakyView: RegisteredViewHandle | null = null;
+      const leakyClient = {
+        async request(path: string) {
+          if (path.includes('/status')) {
+            return {
+              ...makeStatus(0),
+              activeCoordinatorId: 'c-leak',
+              coordinators: [
+                {
+                  id: 'c-leak',
+                  ownerId: 'admin',
+                  name: '全局总控',
+                  coordinatorSessionId: 's-leak',
+                  coordinatorSession: {
+                    id: 's-leak',
+                    title: '请使用 token=abc12345secret，帮我配置',
+                    online: true,
+                  },
+                  enabled: true,
+                  scope: { kind: 'all' },
+                  deterministicOnly: false,
+                  defaultPrompt: '',
+                  debounceSeconds: 10,
+                  maxWaitSeconds: 30,
+                  maxBatchSize: 10,
+                  allowAutoReply: false,
+                  morningEnabled: false,
+                  morningTime: '09:30',
+                  eveningEnabled: false,
+                  eveningTime: '21:30',
+                  timezone: 'UTC',
+                  notifyDigestEnabled: false,
+                  lastDigestStatus: 'idle',
+                  consecutiveFailures: 0,
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  digest: {
+                    ownerId: 'admin',
+                    coordinatorId: 'c-leak',
+                    status: 'idle',
+                    consecutiveFailures: 0,
+                    pendingBufferCount: 0,
+                    updatedAt: new Date().toISOString(),
+                  },
+                  queue: {
+                    state: 'idle',
+                    queuedCount: 0,
+                    processingCount: 0,
+                    failedCount: 0,
+                    debounceSeconds: 10,
+                    maxWaitSeconds: 30,
+                    maxBatchSize: 10,
+                  },
+                  counts: makeStatus(0).counts,
+                },
+              ],
+            };
+          }
+          return { items: [], rules: [], memories: [], audits: [] };
+        },
+      };
+      const leakyHost = {
+        request: leakyClient.request,
+        getState: () => ({
+          sessions: [],
+          runtimes: [],
+          devices: [],
+          principalRole: 'admin',
+          catalogRevision: 1,
+        }),
+        subscribe: () => () => {},
+        openNewSession(opts: unknown) {
+          leakyOpenCalls.push(opts);
+        },
+        selectSession() {},
+        refreshCatalog() {},
+        invalidate() {},
+        invalidateSidePaneTabs() {},
+        registerSlot: () => () => {},
+        registerSidePaneTab: () => () => {},
+        openSidePaneTab() {},
+        registerWorkspaceView(v: typeof registeredView) {
+          leakyView = v;
+          return () => {};
+        },
+        openWorkspaceView() {},
+        registerCommand: () => () => {},
+        appendComposerContext: async () => {},
+      };
+      const disposeLeaky = mod.register(leakyHost);
+      const containerC = document.createElement('div');
+      document.body.appendChild(containerC);
+      const mountedLeaky = leakyView!.mount(containerC, {
+        client: leakyClient,
+        locale: 'zh',
+        theme: 'light',
+        selectSession() {},
+        openSidePaneTab() {},
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      (
+        containerC.querySelector('[data-testid="briefing-assist-toggle-btn"]') as HTMLButtonElement
+      ).click();
+      await new Promise((r) => setTimeout(r, 40));
+      // 1) Preset click while stateSummary embeds "请使用 token=abc12345secret，帮我配置" -> blocked!
+      (containerC.querySelector('[data-preset-id="by-project-cwd"]') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 30));
+      const presetBlockedErr = Boolean(containerC.querySelector('.pier-briefing-form-error'));
+      // 2) Benign free input while stateSummary embeds "请使用 token=abc12345secret，帮我配置" -> blocked!
+      const inputC = containerC.querySelector(
+        '[data-testid="briefing-home-command-bar-input"]',
+      ) as HTMLInputElement;
+      const submitC = containerC.querySelector(
+        '[data-testid="briefing-home-command-bar-submit"]',
+      ) as HTMLButtonElement;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(inputC, '帮我整理当前规则');
+      inputC.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+      submitC.click();
+      await new Promise((r) => setTimeout(r, 30));
+      const summaryBlockedErr = Boolean(containerC.querySelector('.pier-briefing-form-error'));
+
+      mountedLeaky.dispose();
+      disposeLeaky();
+      containerC.remove();
+
       return {
         badgeBeforeSlowResolves,
         badgeAfterSlowResolves,
         viewEventSubscribeCount,
         viewRefreshDelta: viewRefreshAfterReadCursor - viewRefreshAfterMount,
         openCalls,
+        presetBlockedErr,
+        summaryBlockedErr,
+        leakyOpenCallsCount: leakyOpenCalls.length,
       };
     });
+
+    assert.equal(
+      p2Result.presetBlockedErr,
+      true,
+      'R2 P1-1: Preset with leaky stateSummary must be blocked',
+    );
+    assert.equal(
+      p2Result.summaryBlockedErr,
+      true,
+      'R2 P1-1: Free submit with leaky stateSummary must be blocked',
+    );
+    assert.equal(
+      p2Result.leakyOpenCallsCount,
+      0,
+      'R2 P1-1: 0 openNewSession calls when Chinese punctuation borders token=',
+    );
 
     assert.equal(p2Result.badgeBeforeSlowResolves, 2);
     assert.equal(

@@ -1,6 +1,6 @@
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { BriefingItem } from './model.ts';
-import type { BriefingStoreLike } from './store-schema.ts';
+import type { BriefingStoreLike, ExpectedActiveItemTarget } from './store-schema.ts';
 
 const READ_CURSOR_CHUNK_SIZE = 200;
 
@@ -124,6 +124,7 @@ export async function progressSessionTurnAcrossOwners(input: {
   resolvedBy: string;
   nowIso: string;
   eventCursor?: number;
+  eventAt?: string;
   defaultOwnerId?: string;
   explicitOwner?: string;
   onOwnerChanged?(ownerId: string): void;
@@ -146,7 +147,10 @@ export async function progressSessionTurnAcrossOwners(input: {
       trimmed,
       input.resolvedBy,
       input.nowIso,
-      { ...(input.eventCursor !== undefined && { eventCursor: input.eventCursor }) },
+      {
+        ...(input.eventCursor !== undefined && { eventCursor: input.eventCursor }),
+        ...(input.eventAt && { eventAt: input.eventAt }),
+      },
     );
     if (res.resolved > 0 || res.skippedQueue > 0) {
       totalResolved += res.resolved;
@@ -311,20 +315,24 @@ export class BriefingStateSynchronizer {
       }
     }
 
-    const readIdsByTimestamp = new Map<string, string[]>();
-    const archivedIds: string[] = [];
+    const readTargetsByTimestamp = new Map<string, ExpectedActiveItemTarget[]>();
+    const archivedTargets: ExpectedActiveItemTarget[] = [];
 
     for (const item of activeItems) {
+      const target: ExpectedActiveItemTarget = {
+        id: item.id,
+        expectedActiveSince: item.activeSince ?? item.createdAt,
+      };
       const readAtMs = parseValidTimestampMs(cursors[item.sessionId]);
       if (readAtMs !== undefined && isItemReadByCursor(item, readAtMs)) {
         const readAtIso = new Date(readAtMs).toISOString();
-        const group = readIdsByTimestamp.get(readAtIso);
-        if (group) group.push(item.id);
-        else readIdsByTimestamp.set(readAtIso, [item.id]);
+        const group = readTargetsByTimestamp.get(readAtIso);
+        if (group) group.push(target);
+        else readTargetsByTimestamp.set(readAtIso, [target]);
         continue;
       }
       if (archivedSessions.has(item.sessionId)) {
-        archivedIds.push(item.id);
+        archivedTargets.push(target);
       }
     }
 
@@ -333,16 +341,16 @@ export class BriefingStateSynchronizer {
     let resolvedByArchive = 0;
     let skippedQueueCount = 0;
 
-    for (const [readAtIso, ids] of readIdsByTimestamp) {
-      const res = await this.store.resolveItemsByIds(ownerId, ids, 'session_read', readAtIso);
+    for (const [readAtIso, targets] of readTargetsByTimestamp) {
+      const res = await this.store.resolveItemsByIds(ownerId, targets, 'session_read', readAtIso);
       resolvedByRead += res.resolved;
       skippedQueueCount += res.skippedQueue;
     }
 
-    if (archivedIds.length > 0) {
+    if (archivedTargets.length > 0) {
       const res = await this.store.resolveItemsByIds(
         ownerId,
-        archivedIds,
+        archivedTargets,
         'session_archived',
         nowIso,
       );

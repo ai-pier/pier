@@ -44,3 +44,29 @@ export function buildPostgresV5ToV6MigrationStatements(t: PostgresBriefingV4Tabl
       ON ${t.items} (owner_id, status, session_id)`,
   ];
 }
+
+export const SQLITE_MIGRATE_V6_TO_V7_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS briefing_session_watermarks (
+    owner_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    last_cursor INTEGER,
+    last_event_at TEXT,
+    last_turn_id TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, session_id)
+  )`,
+];
+
+export function buildPostgresV6ToV7MigrationStatements(t: PostgresBriefingV4Tables): string[] {
+  return [
+    `CREATE TABLE IF NOT EXISTS ${t.sessionWatermarks} (
+      owner_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      last_cursor BIGINT,
+      last_event_at TEXT,
+      last_turn_id TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (owner_id, session_id)
+    )`,
+  ];
+}

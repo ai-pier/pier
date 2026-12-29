@@ -2,10 +2,10 @@ import type { PierCoordinatorAssistRequest } from '@ai-pier/core/plugin';
 import { detectSensitiveSecret, detectSensitiveSecretInRequest } from '@ai-pier/sdk';
 
 const GENERIC_CREDENTIAL_ASSIGNMENT_PATTERN =
-  /(?:^|[^A-Za-z0-9_])(?:["'])?(?:token|secret|password|passwd|pwd)(?:["'])?\s*(?:=|:|：)\s*(?:["']([^"'\r\n]{8,})["']|([^\s"',;}\])]{8,}))/gi;
+  /(?:^|[^A-Za-z0-9_])(?:["'])?(?:token|secret|password|passwd|pwd)(?:["'])?\s*(?:=|:|：)\s*(?:["']([^"'\r\n]{8,})["']|([A-Za-z0-9._~+/=-]{8,}))/gi;
 
 const GENERIC_CREDENTIAL_CLI_FLAG_PATTERN =
-  /(?:^|\s)--(?:token|secret|password|passwd)(?:=|\s+)(?:["']([^"'\r\n]{8,})["']|([^\s"']{8,}))/gi;
+  /(?:^|\s)--(?:token|secret|password|passwd)(?:=|\s+)(?:["']([^"'\r\n]{8,})["']|([A-Za-z0-9._~+/=-]{8,}))/gi;
 
 const PLACEHOLDER_CREDENTIAL_PATTERN =
   /^(?:x{4,}|\*{4,}|0{4,}|your[_-]?.*|example[_-]?.*|placeholder|redacted|changeme|dummy|test[_-]?only|disabled|required|optional|configured|unset|null|none|true|false)$/i;

@@ -29,6 +29,7 @@ import {
   type BriefingWatermarkRow,
   type CountBriefingItemsQuery,
   type EnqueueTriageInput,
+  type ExpectedActiveItemTarget,
   type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
   type MarkReviewItemsDoneResult,
@@ -196,12 +197,12 @@ export class SqliteBriefingStore implements BriefingStoreLike {
   }
   resolveItemsByIds(
     ownerId: string,
-    ids: readonly string[],
+    targets: readonly ExpectedActiveItemTarget[],
     resolvedBy: string,
     resolvedAt: string,
   ): { resolved: number; skippedQueue: number } {
     this.ensureOpen();
-    return this.sync.resolveItemsByIds(ownerId, ids, resolvedBy, resolvedAt);
+    return this.sync.resolveItemsByIds(ownerId, targets, resolvedBy, resolvedAt);
   }
   progressSessionTurn(
     ownerId: string,
@@ -209,7 +210,7 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     newTurnId: string,
     resolvedBy: string,
     nowIso: string,
-    options?: { eventCursor?: number },
+    options?: { eventCursor?: number; eventAt?: string },
   ): { resolved: number; skippedQueue: number } {
     this.ensureOpen();
     return this.sync.progressSessionTurn(

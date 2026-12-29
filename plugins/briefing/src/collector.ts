@@ -375,6 +375,7 @@ export class BriefingCollector {
         ...(typeof event.cursor === 'number' &&
           Number.isFinite(event.cursor) &&
           event.cursor > 0 && { eventCursor: event.cursor }),
+        ...(event.observedAt && { eventAt: event.observedAt }),
         defaultOwnerId: DEFAULT_OWNER_ID,
         explicitOwner: pickString(payload, 'ownerId'),
         onOwnerChanged: (owner) => this.hooks.onQueueChanged?.(owner),

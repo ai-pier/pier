@@ -65,6 +65,7 @@ export const SQLITE_MIGRATE_V3_TO_V4_STATEMENTS: readonly string[] = [
 export interface PostgresBriefingV4Tables extends PostgresBriefingTables {
   inboxRules: string;
   triageQueue: string;
+  sessionWatermarks: string;
 }
 
 export function buildPostgresV3ToV4MigrationStatements(t: PostgresBriefingV4Tables): string[] {
