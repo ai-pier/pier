@@ -406,8 +406,8 @@ export function SettingsPage({
                     locale={locale}
                     theme={theme === 'dark' ? 'dark' : undefined}
                     title={pick(
-                      '告诉主控帮你管理插件、通道或默认权限',
-                      'Ask your coordinator to manage plugins, gateways, or permissions',
+                      '用独立会话让 Agent 帮你管理插件、通道或默认权限',
+                      'Configure plugins, gateways, or permissions with a new Agent session',
                     )}
                     statusSummary={assistStatusSummary}
                     presets={assistPresets}
@@ -415,7 +415,7 @@ export function SettingsPage({
                       '例：将默认权限设为请求批准',
                       'e.g. Set default permission to Ask',
                     )}
-                    submitLabel={pick('交给主控', 'Ask Coordinator')}
+                    submitLabel={pick('让 Agent 帮我配', 'Ask Agent')}
                     inputDelivery="send-if-ready"
                     onAssist={handleAssist}
                   />

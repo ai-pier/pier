@@ -113,6 +113,10 @@ export interface Draft {
   requestSendNowIfBusy?: boolean;
   settings?: ReplySettings;
   failedSend?: FailedSendRecord;
+  /** When true, the home composer draft requests a standalone session detached from automatic grouping/binding. */
+  standalone?: boolean;
+  /** When true, the home composer draft requests Pier MCP enabled on creation. */
+  enableMcp?: boolean;
   draftVersion?: string;
   updatedAt?: number;
 }
@@ -348,6 +352,8 @@ export function parseDraftRecord(raw: string): Draft | undefined {
         parsed.requestSettings === null ? null : draftSettings(parsed.requestSettings),
       settings: draftSettings(parsed.settings),
       failedSend: parseFailedSend(parsed.failedSend),
+      standalone: parsed.standalone === true ? true : undefined,
+      enableMcp: parsed.enableMcp === true ? true : undefined,
       draftVersion:
         typeof parsed.draftVersion === 'string' && parsed.draftVersion.trim()
           ? parsed.draftVersion

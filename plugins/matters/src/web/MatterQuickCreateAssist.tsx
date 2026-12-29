@@ -44,11 +44,11 @@ export function MatterQuickCreateAssist({
 
   const statusSummary = selectedParentPath
     ? isEn
-      ? `Under “${selectedParentPath}” — describe your goal and let your coordinator create and link the sub-matter.`
-      : `将在「${selectedParentPath}」下由主控帮你拆解子事项并自动挂接会话`
+      ? `Under “${selectedParentPath}” — describe your goal to open a new Agent session that creates and links the sub-matter.`
+      : `将在「${selectedParentPath}」下打开独立会话，让 Agent 帮你拆解子事项并自动挂接会话`
     : isEn
-      ? 'Say what you want to accomplish — your coordinator creates the matter, breaks down milestones, and links sessions.'
-      : '说一句想推进的事，主控帮你建好事项、拆解目标并挂接当前会话';
+      ? 'Say what you want to accomplish — a new Agent session will create the matter, break down milestones, and link sessions.'
+      : '说一句想推进的事，打开独立会话让 Agent 帮你建好事项、拆解目标并挂接当前会话';
 
   const parentClauseZh = selectedParentId
     ? `（挂在父事项 parentMatterId=${selectedParentId} 下）`
@@ -118,7 +118,7 @@ export function MatterQuickCreateAssist({
       targetScope="any-online"
       skillHint="pier-matters"
       locale={isEn ? 'en' : 'zh'}
-      title={isEn ? 'One-line create with coordinator' : '一句话交给主控拆解建事项'}
+      title={isEn ? 'One-line create with a new Agent session' : '一句话让 Agent 帮我拆解建事项'}
       statusSummary={statusSummary}
       stateSummary={stateSummary || statusSummary}
       presets={presets}
@@ -127,7 +127,7 @@ export function MatterQuickCreateAssist({
           ? 'e.g. Drive Q1 performance tuning and break down milestones'
           : '例：推进 Q1 性能优化，拆解目标并挂上当前会话'
       }
-      submitLabel={isEn ? 'Ask Coordinator' : '交给主控来建'}
+      submitLabel={isEn ? 'Ask Agent' : '让 Agent 帮我建'}
       inputDelivery="send-if-ready"
       onAssist={handleAssist}
     />

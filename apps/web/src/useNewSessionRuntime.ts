@@ -301,6 +301,8 @@ export function canAutoFocusNewSessionPrompt(): boolean {
 export function useCreationSeedSync(input: {
   seedNonce: number;
   initialPluginData?: Record<string, unknown>;
+  standalone?: boolean;
+  currentStandalone: boolean;
   initialPreset: string;
   initialDeviceId?: string;
   initialAgent?: Agent;
@@ -313,6 +315,7 @@ export function useCreationSeedSync(input: {
   changed: () => void;
   clearAutoBoundCwd: () => void;
   setData: (v: Record<string, unknown>) => void;
+  setStandaloneSession: (v: boolean) => void;
   setPierMcp: (v: boolean) => void;
   setDeviceId: (v: string) => void;
   setAgent: (v: Agent) => void;
@@ -326,16 +329,22 @@ export function useCreationSeedSync(input: {
   setText: (v: string) => void;
 }): void {
   const appliedSeedRef = useRef(input.seedNonce);
+  const prevStandaloneRef = useRef(Boolean(input.standalone));
   useEffect(() => {
     if (appliedSeedRef.current === input.seedNonce) return;
     appliedSeedRef.current = input.seedNonce;
+    const wasStandalone = prevStandaloneRef.current || input.currentStandalone;
+    const nextStandalone = Boolean(input.standalone);
+    prevStandaloneRef.current = nextStandalone;
+    input.setStandaloneSession(nextStandalone);
     if (input.initialPluginData !== undefined) {
       input.setData(input.initialPluginData);
       input.setPierMcp(input.initialPreset !== 'standard');
     } else if (
-      input.initialText === undefined &&
-      input.initialAgent === undefined &&
-      input.initialDeviceId === undefined
+      wasStandalone !== nextStandalone ||
+      (input.initialText === undefined &&
+        input.initialAgent === undefined &&
+        input.initialDeviceId === undefined)
     ) {
       input.setData({});
       input.setPierMcp(input.initialPreset !== 'standard');
@@ -367,6 +376,7 @@ export function useCreationSeedSync(input: {
   }, [
     input.seedNonce,
     input.initialPluginData,
+    input.standalone,
     input.initialPreset,
     input.initialDeviceId,
     input.initialAgent,

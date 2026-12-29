@@ -525,6 +525,7 @@ export function Workspace({
                       preferredPermissionMode: creationSeed?.preferredPermissionMode,
                       initialText: creationSeed?.text,
                       initialPluginData: creationSeed?.pluginData,
+                      standalone: creationSeed?.standalone,
                       initialCwd: creationSeed?.cwd,
                       sourceSessionId: creationSeed?.sourceSessionId,
                       lineageKind: creationSeed?.lineageKind,
@@ -587,7 +588,6 @@ export function Workspace({
             showProviders={showProviders}
             onCloseProviders={() => setShowProviders(false)}
           />
-
           <CoordinatorAssistToast
             notice={coordinatorAssist.notice}
             isEn={isEn}

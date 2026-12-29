@@ -61,8 +61,8 @@ export function ProvidersAssistHeader({
       locale={locale}
       disabled={disabled}
       title={pick(
-        '不知怎么填通道参数？让主控帮你探测并配好',
-        'Not sure about gateway parameters? Let your coordinator probe & set it up',
+        '不知怎么填通道参数？用独立会话让 Agent 帮你探测并配好',
+        'Not sure about gateway parameters? Configure with a new Agent session',
       )}
       statusSummary={statusSummary}
       presets={presets}
@@ -70,7 +70,7 @@ export function ProvidersAssistHeader({
         '例：探测本机 4000 端口代理并核对路径（密钥不贴聊天框）',
         'e.g. Probe local proxy on port 4000 (keep keys in dialog)',
       )}
-      submitLabel={pick('交给主控', 'Ask Coordinator')}
+      submitLabel={pick('让 Agent 帮我配', 'Ask Agent')}
       inputDelivery="draft"
       onAssist={onAssist}
     />

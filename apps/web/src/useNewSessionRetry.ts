@@ -52,6 +52,8 @@ export interface CreationCompletionState {
   setMentions: (value: SessionMention[]) => void;
   closePicker: () => void;
   setPierMcp: (value: boolean) => void;
+  setStandaloneSession?: (value: boolean) => void;
+  setData?: (value: Record<string, unknown>) => void;
   onCreated?: (handoff: CreatedSessionHandoff) => void;
   close?: () => void;
   cache: QueryClient;
@@ -82,6 +84,8 @@ export function applyCreationCompletion(
   state.setMentions([]);
   state.closePicker();
   state.setPierMcp(false);
+  state.setStandaloneSession?.(false);
+  state.setData?.({});
   rememberCreatedSessionDefaults({
     demo: state.demo,
     agent: state.agent,

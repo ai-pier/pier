@@ -35,8 +35,8 @@ export function CronAssistHeader({
   const statusSummary =
     counts.total === 0
       ? isEn
-        ? 'No scheduled tasks yet — pick any scenario below and let your coordinator set up the schedule and target.'
-        : '还没有定时任务，点下面任意场景，直接让主控帮你设好周期和目标'
+        ? 'No scheduled tasks yet — pick any scenario below to open a new Agent session and set up the schedule.'
+        : '还没有定时任务，点下面任意场景，直接用独立会话让 Agent 帮你设好周期和目标'
       : isEn
         ? [
             `${counts.total} scheduled ${counts.total === 1 ? 'job' : 'jobs'}`,
@@ -107,15 +107,15 @@ export function CronAssistHeader({
       theme={theme === 'dark' ? 'dark' : undefined}
       title={
         isEn
-          ? 'Describe when and what to run — your coordinator sets up the schedule'
-          : '告诉主控什么时候做什么，无需手写 Cron 表达式'
+          ? 'Describe when and what to run — configure with a new Agent session'
+          : '用独立会话让 Agent 帮你设定时任务，无需手写 Cron 表达式'
       }
       statusSummary={statusSummary}
       presets={presets}
       placeholder={
         isEn ? 'e.g. Every Fri 17:00, summarize progress' : '例：每周五 17:00 总结进展并提醒我'
       }
-      submitLabel={isEn ? 'Ask Coordinator' : '交给主控'}
+      submitLabel={isEn ? 'Ask Agent' : '让 Agent 帮我配'}
       inputDelivery="send-if-ready"
       onAssist={onAssist}
       manualAction={

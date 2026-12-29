@@ -44,6 +44,8 @@ export function persistHomeComposerDraft(input: {
   persistedAttachments?: readonly PersistedDraftAttachment[];
   mentions: readonly SessionMention[];
   failedSend?: FailedSendRecord;
+  standalone?: boolean;
+  enableMcp?: boolean;
 }): void {
   if (input.isSeededEntry) return;
   try {
@@ -58,6 +60,8 @@ export function persistHomeComposerDraft(input: {
       ...(localAttachments?.length ? { attachments: [...localAttachments] } : {}),
       ...(input.mentions.length ? { mentions: [...input.mentions] } : {}),
       ...(input.failedSend ? { failedSend: input.failedSend } : {}),
+      ...(input.standalone ? { standalone: true } : {}),
+      ...(input.enableMcp ? { enableMcp: true } : {}),
     });
   } catch (storageError) {
     console.warn('[ai-pier] Failed to persist home composer draft:', storageError);
@@ -154,6 +158,8 @@ export function useHomeDraftSync(input: {
   persistedAttachments?: readonly PersistedDraftAttachment[];
   mentions: readonly SessionMention[];
   failedSend?: FailedSendRecord;
+  standalone: boolean;
+  enableMcp: boolean;
   mountedNamespaceRef: MutableRefObject<string>;
   pendingRef: MutableRefObject<PendingCreation | undefined>;
   savedHomeDraftRef: MutableRefObject<Draft | undefined>;
@@ -165,6 +171,8 @@ export function useHomeDraftSync(input: {
   setMentions: (value: SessionMention[]) => void;
   setFailedSend: (value: FailedSendRecord | undefined) => void;
   setUnknownCreationVerified: (value: boolean) => void;
+  setStandaloneSession: (value: boolean) => void;
+  setPierMcp: (value: boolean) => void;
 }): {
   consumeSuppressSeedChanged: () => boolean;
 } {
@@ -193,6 +201,10 @@ export function useHomeDraftSync(input: {
       input.setPhotos(restored.pending?.images ?? restored.homeDraft?.images ?? []);
       input.setMentions(restored.pending?.mentions ?? restored.homeDraft?.mentions ?? []);
       input.setFailedSend(restored.pending?.failedSend ?? restored.homeDraft?.failedSend);
+      input.setStandaloneSession(Boolean(restored.homeDraft?.standalone));
+      input.setPierMcp(
+        Boolean(restored.pending?.pierMcp === true || restored.homeDraft?.enableMcp === true),
+      );
       input.setUnknownCreationVerified(false);
     } else {
       input.pendingRef.current = undefined;
@@ -224,6 +236,8 @@ export function useHomeDraftSync(input: {
       persistedAttachments: input.persistedAttachments,
       mentions: input.mentions,
       failedSend: input.failedSend,
+      standalone: input.standalone,
+      enableMcp: input.enableMcp,
     });
   }, [
     blockHomeDraftPersist,
@@ -235,6 +249,8 @@ export function useHomeDraftSync(input: {
     input.persistedAttachments,
     input.mentions,
     input.failedSend,
+    input.standalone,
+    input.enableMcp,
   ]);
 
   const consumeSuppressSeedChanged = useCallback(() => {
