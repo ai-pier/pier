@@ -35,7 +35,9 @@ export const matterDispatchInputSchema = z.strictObject({
   worktree: z
     .enum(worktreePolicies)
     .optional()
-    .describe('auto 自动隔离本机执行，create 要求新建 Git 工作副本，none 复用目录。'),
+    .describe(
+      '领航主控派发本机可写任务时默认 auto 自动隔离，其余默认 none 复用目录。create 要求新建 Git 工作副本。',
+    ),
   branch: z
     .string()
     .min(1)

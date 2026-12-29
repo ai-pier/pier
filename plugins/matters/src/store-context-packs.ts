@@ -1,4 +1,4 @@
-import { manualOverrideSQL } from './store-intake.ts';
+import { manualOverrideSQL, requireSingle } from './store-intake.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
@@ -273,6 +273,7 @@ export async function assignSessionPostgres(
       `SELECT * FROM ${tables.sessions} WHERE session_id = $1 FOR UPDATE`,
       [sessionId],
     );
+    requireSingle(prevRes.rows.length);
     const prevRow = prevRes.rows[0];
     const existing = prevRow ? mapBinding(prevRow) : undefined;
     const { role, contextMode } = resolveAssignSessionBinding(matterId, existing, input);
@@ -296,7 +297,7 @@ export async function assignSessionPostgres(
          session_id, matter_id, role, context_mode, introduced_signature,
          introduced_request_id, pending_hint_addon, handed_over_to, receipt_json, joined_at, updated_at
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10)
-       ON CONFLICT (session_id) DO UPDATE SET
+       ON CONFLICT (session_id) WHERE focused DO UPDATE SET
          matter_id = EXCLUDED.matter_id,
          role = EXCLUDED.role,
          context_mode = EXCLUDED.context_mode,

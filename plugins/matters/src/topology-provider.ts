@@ -133,6 +133,7 @@ export function createMatterTopologyProvider(
     const topology = new Map<string, SessionTopologyInfo>();
 
     for (const binding of snapshot.bindings) {
+      if (binding.focused === false) continue;
       const matter = matterById.get(binding.matterId);
       if (!matter || matter.status === 'archived') continue;
       if (!(await canReadMatter(matter))) continue;

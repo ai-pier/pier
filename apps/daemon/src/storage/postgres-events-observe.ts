@@ -13,6 +13,7 @@ import {
   waitingSignature,
 } from '@ai-pier/core';
 import {
+  compactionEvent,
   detailCapabilitiesHash,
   EVENT_RETENTION_LIMIT,
   extractStoredSessionFailure,
@@ -496,6 +497,10 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           continue;
         }
         if (!coarseResync && (announce || tool?.status === 'running')) {
+          if (observed.seen && !before && !work?.rewritten) {
+            const compacted = compactionEvent(m, detail, history);
+            if (compacted) await this.emitInTx(tx, batch, session, compacted);
+          }
           const type = tool
             ? before?.status === tool.status
               ? 'tool.updated'

@@ -75,7 +75,11 @@ const policyInputSchema = z
   .optional();
 
 const inputs = {
-  matter_intake_candidates: z.strictObject({ intakeId: z.uuid() }),
+  matter_intake_candidates: z.strictObject({
+    guide: z.boolean().optional().describe('传 true 只读取派发、验收和异常处理流程。'),
+    intakeId: z.uuid().optional(),
+    projectPaths: intakeRouteSchema.shape.projectPaths,
+  }),
   matter_route: intakeRouteSchema.extend({ intakeId: z.uuid() }),
   matters_list: z.strictObject({
     parentId: z
@@ -346,12 +350,14 @@ const inputs = {
 const metadata = {
   matter_intake_candidates: {
     title: '查询自动归组候选',
-    description: '用首条消息中的公开 intakeId 查询项目、同仓需求主控与在办会话。',
+    description:
+      '领航模式已开启时，按当前主控或指引中的入口 ID 查项目、在途工作和待确认项。使用返回的 intakeId 办理本次需求。',
     annotations: readOnly,
   },
   matter_route: {
     title: '提交自动归组决定',
-    description: '按需求新建事项或作为并行主控加入。发现重复或不确定时上报并停手，等待用户确认。',
+    description:
+      '按需求新建事项或作为并行主控加入。多个独立目标分别传 itemKey。仅暂停待确认目标。临时操作用 skip_task。',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -478,11 +484,13 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
 
   let request: Parameters<PluginAgentToolContext['request']>[0];
   switch (call.tool) {
-    case 'matter_intake_candidates':
-      return {
-        method: 'GET',
-        url: '/api/matters/intake/candidates?intakeId=' + encodeURIComponent(call.args.intakeId),
-      };
+    case 'matter_intake_candidates': {
+      if (call.args.guide) return { method: 'GET', url: '/api/matters/intake/guidance' };
+      const query = new URLSearchParams();
+      if (call.args.intakeId) query.set('intakeId', call.args.intakeId);
+      for (const path of call.args.projectPaths ?? []) query.append('projectPaths', path);
+      return { method: 'GET', url: '/api/matters/intake/candidates?' + query };
+    }
     case 'matter_route':
       return { method: 'POST', url: '/api/matters/intake/route', payload: call.args };
     case 'matters_list': {

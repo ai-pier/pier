@@ -77,9 +77,10 @@ export function handoverCoordinatorSqlite(
       }
     }
 
-    const toRow = db
-      .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
-      .get(toSessionId) as unknown as BindingRow | undefined;
+    const targets = db
+      .prepare('SELECT * FROM matter_sessions WHERE session_id=?')
+      .all(toSessionId) as unknown as BindingRow[];
+    const toRow = targets.find((r) => r.matter_id === matterId) ?? targets.find((r) => r.focused);
     if (toRow && toRow.matter_id === matterId && toRow.work_state === 'archived') {
       throw new PierError('invalid_handover_target', '目标会话已归档，无法接任事项主控。', 409);
     }
@@ -97,8 +98,8 @@ export function handoverCoordinatorSqlite(
       const fromRow = existingCoords.find((row) => row.session_id === fromSessionId);
       if (!fromRow) {
         const currentFrom = db
-          .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
-          .get(fromSessionId) as unknown as BindingRow | undefined;
+          .prepare('SELECT * FROM matter_sessions WHERE session_id = ? AND matter_id=?')
+          .get(fromSessionId, matterId) as unknown as BindingRow | undefined;
         const remainingFrom = db
           .prepare(
             `SELECT 1 FROM matter_delegations
@@ -225,15 +226,15 @@ export function handoverCoordinatorSqlite(
              introduced_request_id = ?,
              handed_over_to = NULL,
              updated_at = ?
-         WHERE session_id = ?`,
-      ).run(targetContextMode, introSig, introReq, now, toSessionId);
+         WHERE session_id = ? AND matter_id=?`,
+      ).run(targetContextMode, introSig, introReq, now, toSessionId, matterId);
     } else {
       db.prepare(
         `INSERT INTO matter_sessions(
            session_id, matter_id, role, context_mode, work_state,
-           introduced_signature, introduced_request_id, handed_over_to, joined_at, updated_at
-         ) VALUES(?, ?, 'coordinator', ?, 'active', NULL, NULL, NULL, ?, ?)
-         ON CONFLICT(session_id) DO UPDATE SET
+           introduced_signature, introduced_request_id, handed_over_to, joined_at, updated_at, focused
+         ) VALUES(?, ?, 'coordinator', ?, 'active', NULL, NULL, NULL, ?, ?, ?)
+         ON CONFLICT(session_id) WHERE focused DO UPDATE SET
            matter_id = excluded.matter_id,
            role = 'coordinator',
            context_mode = excluded.context_mode,
@@ -243,7 +244,14 @@ export function handoverCoordinatorSqlite(
            handed_over_to = NULL,
            joined_at = excluded.joined_at,
            updated_at = excluded.updated_at`,
-      ).run(toSessionId, matterId, targetContextMode, now, now);
+      ).run(
+        toSessionId,
+        matterId,
+        targetContextMode,
+        now,
+        now,
+        (input.preserveFocus || targets.length > 1) && toRow ? 0 : 1,
+      );
     }
 
     const demoteStmt = db.prepare(
@@ -259,6 +267,19 @@ export function handoverCoordinatorSqlite(
     );
     for (const oldId of demotedCoordinatorIds) {
       demoteStmt.run(toSessionId, now, oldId, matterId);
+      const other = db
+        .prepare(
+          "SELECT matter_id FROM matter_sessions WHERE session_id=? AND role='coordinator' AND work_state='active' ORDER BY focused DESC, joined_at DESC LIMIT 1",
+        )
+        .get(oldId);
+      if (other) {
+        db.prepare(
+          'UPDATE matter_sessions SET focused=FALSE WHERE session_id=? AND matter_id=?',
+        ).run(oldId, matterId);
+        db.prepare(
+          'UPDATE matter_sessions SET focused=TRUE WHERE session_id=? AND matter_id=?',
+        ).run(oldId, other.matter_id);
+      }
     }
 
     const releasedSet = new Set<string>();
@@ -340,8 +361,14 @@ export function handoverCoordinatorSqlite(
       for (const row of dirRows) reboundDirectoryIds.push(row.id);
     }
 
-    const override = db.prepare(manualOverrideSQL(sqliteTables.intakes));
-    for (const id of [toSessionId, ...demotedCoordinatorIds]) override.run({ $1: id });
+    const override = db.prepare(
+      manualOverrideSQL(
+        sqliteTables.intakes,
+        'session_id=$1 AND (target_matter_id=$2 OR target_matter_id IS NULL)',
+      ),
+    );
+    for (const id of [toSessionId, ...demotedCoordinatorIds])
+      override.run({ $1: id, $2: matterId });
     db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
     db.exec('COMMIT');
 

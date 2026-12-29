@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { collaborationPrompt, type DispatchPrompt } from '../prompts.ts';
+import { isPilotCoordinator } from '../coordinator.ts';
 import { emitMemoryInjected, memoryPointers } from '../events.ts';
 import { PierError, type Agent, type PierMcpAccess } from '@ai-pier/core';
 import {
@@ -177,6 +178,7 @@ export function createMatterRouteContext(
         summary: a.summary,
       }));
     const allBindings = await store.listBindings();
+    const multi = new Set(allBindings.filter((b) => b.focused === false).map((b) => b.sessionId));
     const allDelegations = await store.listDelegations();
 
     const rawScope = filters.includeDescendants
@@ -215,7 +217,7 @@ export function createMatterRouteContext(
     const members: MatterMemberSummary[] = allBindings
       .filter((b) => scope.has(b.matterId))
       .map((b) => {
-        const live = sessionsById.get(b.sessionId);
+        const live = multi.has(b.sessionId) ? undefined : sessionsById.get(b.sessionId);
         return {
           matterId: b.matterId,
           matterTitle: titles.get(b.matterId),
@@ -243,7 +245,9 @@ export function createMatterRouteContext(
       });
 
     const delegations = allDelegations.filter((d) => d.matterId === matterId);
-    const focusBinding = focusSessionId ? await store.getBinding(focusSessionId) : undefined;
+    const focusBinding = focusSessionId
+      ? await store.getBinding(focusSessionId, matterId)
+      : undefined;
     const focusAllowed =
       focusBinding &&
       readableMatterIds.has(focusBinding.matterId) &&
@@ -264,10 +268,16 @@ export function createMatterRouteContext(
             contextMode: focusBinding.contextMode,
             ...(focusBinding.handedOverTo && { handedOverTo: focusBinding.handedOverTo }),
             supervisedBy: allDelegations.filter(
-              (d) => d.childSessionId === focusSessionId && readableMatterIds.has(d.matterId),
+              (d) =>
+                d.childSessionId === focusSessionId &&
+                readableMatterIds.has(d.matterId) &&
+                (!multi.has(focusSessionId) || d.matterId === matterId),
             ),
             supervising: allDelegations.filter(
-              (d) => d.supervisorSessionId === focusSessionId && readableMatterIds.has(d.matterId),
+              (d) =>
+                d.supervisorSessionId === focusSessionId &&
+                readableMatterIds.has(d.matterId) &&
+                (!multi.has(focusSessionId) || d.matterId === matterId),
             ),
           },
         }),
@@ -370,6 +380,10 @@ export function createMatterRouteContext(
         }),
       )
       .map((entry) => entry.key);
+    const briefCoordinator =
+      experimental.enabled &&
+      experimental.autoGroupEnabled &&
+      isPilotCoordinator(await store.getCoordinator(sessionId));
     const instruction = collaborationPrompt(
       '你已升级为本事项主控，请立即按以下协议与角色要求推进（先查询事项上下文，再按分工原则统筹派发与验收）：',
       {
@@ -382,7 +396,7 @@ export function createMatterRouteContext(
         coordinatorHintAddon: options.addon,
         hasMcp,
       },
-      { experimental },
+      { experimental, briefCoordinator },
       false,
     );
     // Mark introduced immediately only when the caller IS the promoted session itself

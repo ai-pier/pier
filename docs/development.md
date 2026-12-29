@@ -42,7 +42,7 @@ pnpm --filter @ai-pier/vue pack:portable
 
 `pnpm pack:local` 仅面向本机自用部署：始终先构建全部插件前端产物，再将 `cli`（内联 `core/sdk/react/vue` 源码与最新 Web 前端）及全部 10 个官方插件打包到独立目录 `dist/local-packages/`（每次打包前自动清理旧 `.tgz` 残留），跳过对外库包（`core/sdk/hub/react/vue/setup`）与 `.d.ts` 类型声明生成。由于该模式会跳过 React/Vue 导出与 `external` 门禁，它在 `CI=true` / `GITHUB_ACTIONS=true` 下会被显式拒绝；改动公共包导出或发版前仍需执行完整 `pnpm pack:distribution`。
 
-自动归组、分工预设、角色提示词与 Git Worktree 隔离已内置在 `matters` 插件中。实验性增强默认关闭，可在插件设置中开启。
+`matters` 插件提供领航模式、分工预设和角色提示词。实验性增强默认关闭。启用领航模式后，领航主控派发本机可写任务时默认使用 Git Worktree 隔离。
 
 如需构建可部署到 GitHub Pages 的纯静态样板间与文档站（在仓库 Settings → Pages 选择 GitHub Actions 后由 `.github/workflows/pages.yml` 自动发布）：
 

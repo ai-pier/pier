@@ -22,6 +22,7 @@ import {
   type MarkPruneResult,
 } from '../mark-baseline-cache.ts';
 import {
+  compactionEvent,
   detailCapabilitiesHash,
   extractStoredSessionFailure,
   isStaleCatalogUpsert,
@@ -550,6 +551,10 @@ export class SqliteEventObservations {
           continue;
         }
         if (!coarseResync && (announce || tool?.status === 'running')) {
+          if (observed.seen && !before && !duplicate && !work?.rewritten) {
+            const compacted = compactionEvent(m, detail, history);
+            if (compacted) this.context.emit(session, compacted);
+          }
           const type = tool
             ? before?.status === tool.status
               ? 'tool.updated'

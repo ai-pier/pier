@@ -30,9 +30,9 @@ export function Header({
 }) {
   const matterMenu = useRef<HTMLDetailsElement>(null);
   const activeMatters = mattersWorkspace.matters.filter((m) => m.status === 'active');
-  const sessionBinding = session
-    ? mattersWorkspace.bindings.find((b) => b.sessionId === session.id)
-    : undefined;
+  const links = mattersWorkspace.bindings.filter((b) => b.sessionId === session.id);
+  const sessionBinding = links.find((b) => b.focused !== false);
+  const multiple = links.length > 1;
   const sessionMatter = sessionBinding
     ? activeMatters.find((m) => m.id === sessionBinding.matterId)
     : undefined;
@@ -75,7 +75,7 @@ export function Header({
           <span className="matter-entry-label">{mc(isEn).headerEntry}</span>
         </summary>
         <nav aria-label={isEn ? 'Matter actions' : '事项归属'}>
-          {!sessionMatter && (
+          {!sessionMatter && !multiple && (
             <>
               <button
                 type="button"
@@ -104,7 +104,7 @@ export function Header({
               </button>
             </>
           )}
-          {sessionMatter && (
+          {sessionMatter && !multiple && (
             <>
               <button
                 type="button"
@@ -156,23 +156,43 @@ export function Header({
               </button>
             </>
           )}
-          {activeMatters.map((m) => (
-            <button
-              type="button"
-              key={m.id}
-              disabled={sessionMatter?.id === m.id}
-              onClick={() => {
-                matterMenu.current!.open = false;
-                void onAssignMatter(session.id, m.id);
-              }}
-            >
-              <small>
-                {sessionMatter?.id === m.id ? (isEn ? 'Here' : '当前') : isEn ? 'Move' : '归入'}
-              </small>
-              <span>{m.title}</span>
-            </button>
-          ))}
-          {sessionMatter && (
+          {multiple &&
+            links.map((link) => (
+              <button
+                type="button"
+                key={link.matterId}
+                onClick={() => {
+                  matterMenu.current!.open = false;
+                  onOpenMatter(link.matterId);
+                }}
+              >
+                <small>
+                  {link.focused === false ? (isEn ? 'Open' : '查看') : isEn ? 'Here' : '当前'}
+                </small>
+                <span>
+                  {mattersWorkspace.matters.find((m) => m.id === link.matterId)?.title ??
+                    link.matterId}
+                </span>
+              </button>
+            ))}
+          {!multiple &&
+            activeMatters.map((m) => (
+              <button
+                type="button"
+                key={m.id}
+                disabled={sessionMatter?.id === m.id}
+                onClick={() => {
+                  matterMenu.current!.open = false;
+                  void onAssignMatter(session.id, m.id);
+                }}
+              >
+                <small>
+                  {sessionMatter?.id === m.id ? (isEn ? 'Here' : '当前') : isEn ? 'Move' : '归入'}
+                </small>
+                <span>{m.title}</span>
+              </button>
+            ))}
+          {sessionMatter && !multiple && (
             <button
               type="button"
               onClick={() => {

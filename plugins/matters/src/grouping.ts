@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { opendir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -16,10 +16,24 @@ import {
   type MatterIntakeResult,
   type MatterIntakeRouteInput,
 } from './model.ts';
-import { collaborationPrompt, DEFAULT_ROLE_PROMPTS } from './prompts.ts';
+import { formatMatterEnvelope } from './model.ts';
+import { acknowledge, eligible, prepareCoordinator, roleVersion } from './coordinator.ts';
+import { coordinatorGuide } from './intake.ts';
 import { stale } from './store-intake.ts';
 import type { IntakePlacement, MattersStoreLike } from './store-types.ts';
 
+function itemId(inputId: string, key: string) {
+  const hash = createHash('sha256')
+    .update(inputId + '\\0' + key)
+    .digest('hex');
+  return [
+    hash.slice(0, 8),
+    hash.slice(8, 12),
+    '5' + hash.slice(13, 16),
+    '8' + hash.slice(17, 20),
+    hash.slice(20, 32),
+  ].join('-');
+}
 const git = promisify(execFile);
 type Root = { rootKey: string; displayPath: string; repoRoot?: string; projectName: string };
 
@@ -102,7 +116,7 @@ function result(i: MatterIntakeRecord): MatterIntakeResult {
     ? {
         ...i,
         status: 'waiting_user_confirmation',
-        instruction: '请立刻停手，不要修改代码或派发子任务，简述原因等待用户点击卡片或回复。',
+        instruction: '暂停本需求的修改和派发，说明需确认的选择，等待用户确认。其他工作正常继续。',
       }
     : i;
 }
@@ -137,7 +151,7 @@ function backgroundMemoryHint(matterId: string, hasMcp: boolean, joinedExisting:
   const write = hasMcp
     ? `matter_memory_upsert({ matterId: "${matterId}", key: "<key>", title: "...", content: "..." })`
     : `pier matter memory ${matterId} --set <key> --title ... --content ...`;
-  return `背景记忆（按需）：仅当升级前已有实质调研/讨论，并形成已确认目标、核实事实、范围或约束时才沉淀；首轮直接开工或尚无明确结论则跳过，不复读 title/goal。先用 ${read} 查上下文，避免与父事项/已有记忆重复，再按需用 ${write} 记录。${
+  return `背景记忆（按需）：仅当归组前已有实质调研/讨论，并形成已确认目标、核实事实、范围或约束时才沉淀；首轮直接开工或尚无明确结论则跳过，不复读 title/goal。先用 ${read} 查上下文，避免与父事项/已有记忆重复，再按需用 ${write} 记录。${
     joinedExisting ? '加入已有事项时，仅增量补充本轮新增的已确认结论，不覆盖已有记忆。' : ''
   }仅记录客观事实与已定结论，不堆聊天流水账；准备派 plan 盲出方案前，勿将主控个人草案或倾向写入共享记忆。`;
 }
@@ -172,6 +186,41 @@ export class Grouping {
       if (this.jobs.get(id) === job) this.jobs.delete(id);
     }
   }
+  async enabled() {
+    const exp = await this.store.getExperimentalSettings();
+    return exp.enabled && exp.autoGroupEnabled;
+  }
+
+  async prepare(
+    input: Parameters<typeof prepareCoordinator>[1],
+    binding: Parameters<typeof prepareCoordinator>[2],
+  ) {
+    if (
+      !input.isHumanSend ||
+      !input.localAdminInput ||
+      input.pierMcp === 'read' ||
+      !eligible(binding)
+    )
+      return;
+    const exp = await this.store.getExperimentalSettings();
+    if (!exp.enabled || !exp.autoGroupEnabled) return;
+    const { sessionId, requestId } = input;
+    const text = await this.run(sessionId, () =>
+      prepareCoordinator(this.store, input, binding, exp),
+    );
+    if (text === undefined) return;
+    return {
+      text,
+      onDelivered: () =>
+        this.run(sessionId, async () => {
+          const state = await this.store.getCoordinator(sessionId);
+          if (!state || state.optedOut) return;
+          acknowledge(state, requestId);
+          await this.store.putCoordinator(state);
+        }),
+    };
+  }
+
   async close() {
     this.closed = true;
     for (const timer of this.timers.values()) clearTimeout(timer);
@@ -191,7 +240,7 @@ export class Grouping {
   }
   private async bySession(sessionId: string) {
     const i = await this.store.getSessionIntake(sessionId);
-    if (!i) throw new PierError('intake_not_found', '会话未启用自动归组。', 404);
+    if (!i) throw new PierError('intake_not_found', '会话未启用领航模式。', 404);
     return i;
   }
   async show(sessionId: string) {
@@ -260,20 +309,76 @@ export class Grouping {
       matched: [...matched.values()],
     };
   }
-  async candidates(intakeId: string): Promise<MatterIntakeCandidates> {
-    const i = await this.byId(intakeId);
+  private async input(
+    ref: string,
+    current: boolean,
+    caller?: { sessionId?: string; requestId?: string },
+  ) {
+    const state = await this.store.getCoordinator(ref);
+    const id =
+      current && state && (state.entryId === ref || state.sessionId === ref)
+        ? (state.inputId ?? ref)
+        : ref;
+    const existing = await this.store.getIntake(id);
+    const owner =
+      state ??
+      (existing?.sessionId ? await this.store.getCoordinator(existing.sessionId) : undefined);
+    if (caller?.requestId && owner && caller.requestId !== owner.entryId) {
+      // A resumed native chat can still use the credential of its initial creation.
+      const op = await this.host.readOperation(caller.requestId);
+      if (op?.state !== 'completed' || op.receipt?.sessionId !== owner.sessionId) stale();
+    }
     if (
-      (!observing(i) && !needsConfirmation(i)) ||
-      (i.sessionId && (await this.store.getBinding(i.sessionId)))
+      owner?.optedOut ||
+      (caller?.sessionId && caller.sessionId !== (existing?.sessionId ?? owner?.sessionId)) ||
+      (caller?.requestId && !owner && caller.requestId !== id)
     )
       stale();
-    const roots = await this.roots(i.cwd, i.suggestion?.projectPaths, true);
+    if (existing) return existing;
+    if (!owner || owner.inputId !== id)
+      throw new PierError('intake_not_found', '未找到已送达的主控输入。', 404);
+    return {
+      sessionId: owner.sessionId,
+      requestId: id,
+      cwd: owner.cwd,
+      lockedStandalone: false,
+      manualOverride: false,
+      inputRev: 0,
+      createdAt: '',
+      updatedAt: '',
+    } satisfies MatterIntakeRecord;
+  }
+
+  async candidates(
+    ref: string,
+    options?: { caller?: { sessionId?: string; requestId?: string }; projectPaths?: string[] },
+  ): Promise<MatterIntakeCandidates> {
+    const i: MatterIntakeRecord = await this.input(ref, true, options?.caller);
+    const intakeId = i.requestId;
+    if (
+      i.manualOverride ||
+      i.lockedStandalone ||
+      i.undoneAt ||
+      (i.sessionId && !eligible(await this.store.getBinding(i.sessionId)))
+    )
+      stale();
+    const links = i.sessionId ? await this.store.sessionBindings(i.sessionId) : [];
+    const pending = i.sessionId
+      ? (await this.store.sessionIntakes(i.sessionId, true))
+          .filter(needsConfirmation)
+          .map((s) => ({ intakeId: s.requestId, version: s.updatedAt, title: s.suggestion?.title }))
+      : [];
+    const roots = await this.roots(
+      i.cwd,
+      options?.projectPaths ?? i.suggestion?.projectPaths,
+      !options?.projectPaths?.length,
+    );
     const { rootKey, repoRoot, projectName } = roots[0];
     const { parentProjectMatter, candidateParentMatters, matched } = await this.matches(roots);
     const matchingMatters: MatterIntakeCandidates['matchingMatters'] = [];
     const rosters = [];
     const ids = new Set<string>();
-    for (const m of matched) {
+    for (const m of matched.slice(0, 8)) {
       const members = await this.store.listIntakeMembers(m.id);
       rosters.push({ m, members });
       for (const b of members) ids.add(b.sessionId);
@@ -304,6 +409,13 @@ export class Grouping {
     }
     return {
       intakeId,
+      ...(links.length && {
+        focusMatterId: links.find((b) => b.focused !== false)?.matterId,
+        linkedMatters: links.filter(eligible).map((b) => b.matterId),
+      }),
+      ...(pending.length && { pending }),
+      instruction:
+        '新需求用 create_matter 和 title、goal，已有需求用 join_as_coordinator 和 matterId。多个独立目标分别传 itemKey。发现重复用 duplicate_in_progress，归属不明用 suggest_only。只暂停待确认目标。临时操作用 skip_task。跨仓传 projectPaths。',
       cwd: i.cwd,
       rootKey,
       repoRoot,
@@ -327,7 +439,8 @@ export class Grouping {
       if (error instanceof PierError && error.status === 404) throw invalid;
       throw error;
     });
-    const binding = await this.store.getBinding(id);
+    const binding =
+      (await this.store.getBinding(id, choice.matterId)) ?? (await this.store.getBinding(id));
     if (
       session.id !== id ||
       session.device?.online === false ||
@@ -354,6 +467,10 @@ export class Grouping {
     sessionId?: string,
     session?: { agent?: string; device?: { id?: string } },
   ) {
+    if (sessionId) {
+      const state = await this.store.getCoordinator(sessionId);
+      if (state?.hasMcp !== undefined) return state.hasMcp;
+    }
     if (typeof this.host.creationCapabilities !== 'function') return false;
     let agent = session?.agent;
     const deviceId = session?.device?.id;
@@ -375,31 +492,76 @@ export class Grouping {
   ): Promise<{ prompt: string; counts: MemoryCounts } | undefined> {
     const matter = await this.store.getMatter(matterId);
     if (!matter || matter.status !== 'active') return undefined;
-    const [ancestors, memory, experimental] = await Promise.all([
+    const [ancestors, memory, open] = await Promise.all([
       this.store.ancestorChain(matter.id),
       this.store.effectiveMemory(matter.id),
-      this.store.getExperimentalSettings(),
+      this.store.listDelegations({ matterId, onlyOpen: true }),
     ]);
     const { memoryKeys, counts } = memoryPointers(memory);
-    const prompt = collaborationPrompt(
+    const lines = [coordinatorGuide(hasMcp)];
+    if (open.length)
+      lines.push(
+        '在途任务 ' +
+          open
+            .slice(0, 5)
+            .map((d) => d.id + ' ' + d.status)
+            .join(', ') +
+          '。先核对当前进度，避免重复派发。',
+      );
+    const prompt = formatMatterEnvelope(
       baseText,
       {
         matterId: matter.id,
         matterTitle: matter.title,
+        goal: matter.summary,
         ancestorTitles: ancestors.map((a) => a.title),
         role: 'coordinator',
         memoryKeys,
         hasMcp,
       },
-      { experimental },
-      false,
+      { lines },
     );
     return { prompt, counts };
   }
-  async route(intakeId: string, input: unknown, options?: { hasMcp?: boolean }) {
+  async route(
+    intakeId: string,
+    input: unknown,
+    options?: { hasMcp?: boolean; caller?: { sessionId?: string; requestId?: string } },
+  ) {
     const choice = parseChoice(input);
-    return this.run(intakeId, async () => {
-      const i = await this.byId(intakeId);
+    const origin = await this.input(intakeId, false, options?.caller);
+    const id =
+      choice.itemKey && choice.itemKey !== '1' ? itemId(intakeId, choice.itemKey) : intakeId;
+    return this.run(id, async () => {
+      let i = await this.store.getIntake(id);
+      if (!i) {
+        if (
+          !origin.sessionId ||
+          (await this.store.getCoordinator(origin.sessionId))?.inputId !== intakeId
+        )
+          stale();
+        const started = await this.store.startIntake(id, origin.cwd);
+        i = await this.store.saveIntake({ ...started, sessionId: origin.sessionId });
+      }
+      if (choice.expectedVersion && choice.expectedVersion !== i.updatedAt) stale();
+      if (
+        (!i.manualOverride ||
+          (i.sessionId &&
+            choice.decision === 'join_as_coordinator' &&
+            (await this.store.getBinding(i.sessionId, choice.matterId)))) &&
+        !i.undoneAt &&
+        i.decision === choice.decision &&
+        ((choice.decision === 'create_matter' &&
+          i.createdTitle === choice.title &&
+          i.createdSummary === (choice.goal ?? '')) ||
+          (choice.decision === 'join_as_coordinator' && i.targetMatterId === choice.matterId) ||
+          choice.decision === 'skip_task')
+      )
+        return result(i);
+      if (i.sessionId && observing(i)) {
+        const state = await this.store.getCoordinator(i.sessionId);
+        if (state && state.inputId !== intakeId) stale();
+      }
       if (i.pending || (choice.intakeId && choice.intakeId !== intakeId)) stale();
       if (!observing(i) && (!needsConfirmation(i) || !(await this.humanReplied(i)))) stale();
       return this.decide(i, choice, 'agent', options);
@@ -407,18 +569,38 @@ export class Grouping {
   }
   async apply(sessionId: string, input: unknown) {
     const choice = parseChoice(input);
-    if (choice.decision !== 'join_as_coordinator' && choice.decision !== 'create_matter')
+    if (
+      choice.decision !== 'join_as_coordinator' &&
+      choice.decision !== 'create_matter' &&
+      choice.decision !== 'skip_task'
+    )
       throw new PierError('invalid_request', '请选择创建事项或加入事项担任主控。', 400);
     return this.confirm(sessionId, choice);
   }
-  async dismiss(sessionId: string) {
-    return this.confirm(sessionId, { decision: 'standalone' });
+  async dismiss(
+    sessionId: string,
+    ref?: Pick<MatterIntakeRouteInput, 'intakeId' | 'expectedVersion'>,
+  ) {
+    return this.confirm(sessionId, { ...ref, decision: 'standalone' });
+  }
+  private async target(sessionId: string, id?: string) {
+    if (id) {
+      const target = await this.byId(id);
+      if (target.sessionId !== sessionId) stale();
+      return target;
+    }
+    const records = (await this.store.sessionIntakes(sessionId)).filter(
+      (i) => !i.manualOverride && !i.undoneAt && i.decision && i.decision !== 'skip_task',
+    );
+    if (records.length > 1) stale();
+    return records[0] ?? (await this.bySession(sessionId));
   }
   private async confirm(sessionId: string, choice: MatterIntakeRouteInput) {
-    const { requestId } = await this.bySession(sessionId);
+    const { requestId } = await this.target(sessionId, choice.intakeId);
     return this.run(requestId, async () => {
       const i = await this.byId(requestId);
       if (
+        (choice.expectedVersion && choice.expectedVersion !== i.updatedAt) ||
         !needsConfirmation(i) ||
         !i.suggestionShownAt ||
         (await this.humanReplied(i)) ||
@@ -428,8 +610,12 @@ export class Grouping {
       return this.decide(i, choice, 'card');
     });
   }
-  async undo(sessionId: string) {
-    const i = await this.bySession(sessionId);
+  async undo(
+    sessionId: string,
+    ref?: Pick<MatterIntakeRouteInput, 'intakeId' | 'expectedVersion'>,
+  ) {
+    const i = await this.target(sessionId, ref?.intakeId);
+    if (ref?.expectedVersion && ref.expectedVersion !== i.updatedAt) stale();
     return this.run(i.requestId, async () => {
       const saved = await this.store.undoIntake(i);
       this.host.notifyWorkspaceChange();
@@ -442,7 +628,7 @@ export class Grouping {
     source: 'agent' | 'card' | 'after_turn' | 'pending',
     options?: { hasMcp?: boolean },
   ) {
-    if (i.sessionId && (await this.store.getBinding(i.sessionId))) stale();
+    if (i.sessionId && !eligible(await this.store.getBinding(i.sessionId))) stale();
     const { decision } = choice;
     const suggested = i.suggestion;
     const title = choice.title ?? suggested?.title;
@@ -459,23 +645,11 @@ export class Grouping {
     if (decision === 'suggest_only') for (const id of choice.matterIds ?? []) await this.active(id);
     if (!i.sessionId) {
       const pending = await this.store.saveIntake({ ...i, pending: choice });
-      if (source === 'agent' && decision === 'join_as_coordinator' && matterId) {
-        const intro = await this.coordinatorPrompt(
-          matterId,
-          Boolean(options?.hasMcp),
-          '已登记加入本事项担任主控（会话初始化完成后自动落库），请立即按以下协议与角色要求推进：',
-        );
-        if (intro) return { ...pending, instruction: intro.prompt };
-      }
-      if (source === 'agent' && decision === 'create_matter') {
-        const exp = await this.store.getExperimentalSettings();
-        const rolePrompt =
-          (exp.enabled && exp.rolePrompts.coordinator?.trim()) || DEFAULT_ROLE_PROMPTS.coordinator;
+      if (decision === 'join_as_coordinator' || decision === 'create_matter')
         return {
           ...pending,
-          instruction: `已登记创建事项「${title}」并由你担任主控（会话初始化完成后自动落库），请立即按以下主控角色要求推进：\n\n${rolePrompt}`,
+          instruction: '主控归组已登记。请等原生会话创建回执确认后，再查询事项和派发。',
         };
-      }
       return result(pending);
     }
     const now = new Date().toISOString();
@@ -488,7 +662,9 @@ export class Grouping {
       targetMatterId: undefined,
     };
     let placement: IntakePlacement | undefined;
-    if (decision === 'standalone') {
+    if (decision === 'skip_task') {
+      next.suggestionDismissedAt = now;
+    } else if (decision === 'standalone') {
       next.lockedStandalone = true;
       next.suggestionDismissedAt = now;
     } else {
@@ -536,20 +712,33 @@ export class Grouping {
           next.createdSummary = (goal ?? '').slice(0, matterLimits.summaryChars);
         }
         next.targetMatterId = matterId;
-        placement = {
-          parentId,
-          roots,
-          summary: (goal ?? title ?? '').slice(0, matterLimits.sessionSummaryChars),
-        };
+        if (
+          decision === 'join_as_coordinator' &&
+          matterId &&
+          (await this.store.getBinding(i.sessionId, matterId))
+        ) {
+          placement = { reuse: true, roots: [], summary: '' };
+          next.manualOverride = true; // Reusing a prior membership cannot be undone as a new link.
+        } else
+          placement = {
+            parentId,
+            roots,
+            summary: (goal ?? title ?? '').slice(0, matterLimits.sessionSummaryChars),
+          };
       }
     }
-    if (source === 'card' && suggested?.initiatedBy === 'agent')
+    if (source === 'card' && suggested?.initiatedBy === 'agent' && !placement?.reuse)
       next.pendingWakeup = {
         requestId: randomUUID(),
         inputRev: i.inputRev,
-        mode: decision === 'standalone' ? 'dismiss' : 'apply',
+        mode: decision === 'standalone' || decision === 'skip_task' ? 'dismiss' : 'apply',
       };
     const saved = await this.store.saveIntake(next, placement);
+    if (decision === 'standalone')
+      await this.run(i.sessionId, async () => {
+        const state = await this.store.getCoordinator(i.sessionId!);
+        if (state) await this.store.putCoordinator({ ...state, optedOut: true, claim: undefined });
+      });
     if (
       source === 'agent' &&
       !saved.pendingWakeup &&
@@ -560,7 +749,7 @@ export class Grouping {
       const intro = await this.coordinatorPrompt(
         matterId,
         hasMcp,
-        '你已升级为本事项主控，请立即按以下协议与角色要求推进（先查询事项上下文，再按分工原则统筹派发与验收）：\n\n' +
+        '已关联事项。请核对上下文，按需组织执行和验收。\n\n' +
           backgroundMemoryHint(matterId, hasMcp, decision === 'join_as_coordinator'),
       );
       if (intro) {
@@ -578,12 +767,27 @@ export class Grouping {
     return result(saved.pendingWakeup ? await this.flush(saved) : saved);
   }
 
-  async created(requestId: string, sessionId: string) {
+  async created(requestId: string, sessionId: string, hasMcp?: boolean) {
     await this.run(requestId, async () => {
       let i = await this.store.getIntake(requestId);
       if (!i || i.manualOverride || i.undoneAt || i.lockedStandalone) return;
       if (i.sessionId && i.sessionId !== sessionId) stale();
       if (!i.sessionId) i = await this.store.saveIntake({ ...i, sessionId });
+      const settings = await this.store.getExperimentalSettings();
+      if (
+        settings.enabled &&
+        settings.autoGroupEnabled &&
+        !(await this.store.getCoordinator(sessionId))
+      )
+        await this.store.putCoordinator({
+          sessionId,
+          entryId: requestId,
+          inputId: requestId,
+          cwd: i.cwd,
+          // Settings may have changed while the runtime was starting.
+          version: i.initialRoleVersion ?? roleVersion(settings),
+          hasMcp,
+        });
       if (await this.store.getBinding(sessionId)) {
         if (i.pending || !i.decision) await this.store.markIntakeManualOverride(sessionId);
         return;
@@ -604,6 +808,16 @@ export class Grouping {
   }
 
   async recover() {
+    if (!(await this.enabled())) return;
+    for (const state of await this.store.claimedCoordinators()) {
+      const requestId = state.claim?.requestId;
+      if (!requestId) continue;
+      const op = await this.host.readOperation(requestId);
+      if (op?.state === 'completed') acknowledge(state, requestId);
+      else if (op?.state === 'failed' && op.error?.code !== 'delivery_unknown') delete state.claim;
+      else continue;
+      await this.store.putCoordinator(state);
+    }
     for (const i of await this.store.listPendingIntakes()) {
       try {
         const op = i.sessionId ? undefined : await this.host.readOperation(i.requestId);
@@ -665,6 +879,7 @@ export class Grouping {
     return saved;
   }
   private async flush(i: MatterIntakeRecord) {
+    if (!(await this.enabled())) return i;
     const wake = i.pendingWakeup;
     const { sessionId, requestId } = i;
     if (
@@ -710,7 +925,7 @@ export class Grouping {
     )
       return this.finishWake(i, false);
     if (wake.mode === 'apply') {
-      const b = await this.store.getBinding(sessionId);
+      const b = await this.store.getBinding(sessionId, i.targetMatterId);
       if (b?.role !== 'coordinator' || b.matterId !== i.targetMatterId || b.workState !== 'active')
         return this.finishWake(i);
     }
@@ -724,7 +939,7 @@ export class Grouping {
       wake.mode === 'apply'
         ? `用户已确认，你是事项 ${i.targetMatterId} 的主控。请先查询事项上下文，继续完成上一轮任务。\n\n` +
           backgroundMemoryHint(i.targetMatterId!, hasMcp, i.decision === 'join_as_coordinator')
-        : '用户已确认在这里独立继续，请继续完成上一轮任务，无需再次归组。';
+        : '用户已确认本次无需归组，请继续完成对应任务。';
     let body = baseText;
     let intro: { prompt: string; counts: MemoryCounts } | undefined;
     if (wake.mode === 'apply' && i.targetMatterId) {
@@ -768,11 +983,25 @@ export class Grouping {
       return;
     }
     try {
+      if (!(await this.enabled())) return;
+      if (event.phase === 'failed' && !event.deliveryUnknown && event.code !== 'delivery_unknown')
+        await this.run(sessionId, async () => {
+          const state = await this.store.getCoordinator(sessionId);
+          if (state?.claim?.requestId === requestId)
+            await this.store.putCoordinator({ ...state, claim: undefined });
+        });
       const record = await this.store.getSessionIntake(sessionId);
-      if (!record) return;
+      if (!record || (!needsConfirmation(record) && !record.pendingWakeup && !record.decision))
+        return;
       await this.run(record.requestId, async () => {
         const i = await this.byId(record.requestId);
-        if (i.manualOverride || i.undoneAt) return;
+        if (
+          i.manualOverride ||
+          i.undoneAt ||
+          i.decision === 'skip_task' ||
+          (i.suggestionDismissedAt && !i.pendingWakeup)
+        )
+          return;
         if (event.phase === 'failed') {
           if (i.pendingWakeup && (event.deliveryUnknown || event.code === 'delivery_unknown'))
             await this.finishWake(i, true);
@@ -807,6 +1036,25 @@ export class Grouping {
   async handleEvent(event: PierEvent) {
     const { sessionId, turnId, type } = event;
     const state = eventActivityState(event);
+    if (
+      type === 'context.compacted' &&
+      event.source !== 'plugin' &&
+      (event.itemId || event.messageId)
+    ) {
+      if (!(await this.enabled())) return;
+      return this.run(sessionId, async () => {
+        const current = await this.store.getCoordinator(sessionId);
+        const boundary = event.itemId ?? event.messageId;
+        if (
+          !current ||
+          current.optedOut ||
+          event.cursor <= (current.compacted ?? 0) ||
+          current.boundary === boundary
+        )
+          return;
+        await this.store.putCoordinator({ ...current, compacted: event.cursor, boundary });
+      });
+    }
     if (type === 'session.removed') {
       this.writes.delete(sessionId);
       return;
@@ -817,10 +1065,19 @@ export class Grouping {
       (writeTool(event.tool?.name) || writeTool(event.nativeType));
     if (!write && (!isTerminalActivityState(state) || type === 'session.discovered')) return;
     try {
-      const record = await this.store.getSessionIntake(sessionId);
-      if (!record) return;
+      if (!(await this.enabled())) return;
+      const coordinator = await this.store.getCoordinator(sessionId);
+      if (!coordinator) return;
+      let record = await this.store.getSessionIntake(sessionId);
+      if (coordinator.optedOut && !record?.pendingWakeup) return;
+      const fresh =
+        coordinator.inputId &&
+        coordinator.inputId !== record?.requestId &&
+        !needsConfirmation(record) &&
+        !record?.pendingWakeup;
+      if (fresh && (await this.store.getBinding(sessionId))) return;
       if (write) {
-        if (observing(record)) {
+        if (fresh || (record && observing(record))) {
           if (this.writes.size >= 2048) this.writes.delete(this.writes.keys().next().value!);
           this.writes.set(sessionId, turnId);
         }
@@ -830,7 +1087,13 @@ export class Grouping {
         this.writes.has(sessionId) &&
         (!turnId || !this.writes.get(sessionId) || turnId === this.writes.get(sessionId));
       this.writes.delete(sessionId);
-      if (!record.pendingWakeup && !observing(record)) return;
+      if (fresh && coordinator.inputId) {
+        if (!wrote || state !== 'idle') return;
+        const initial = await this.store.startIntake(coordinator.inputId, coordinator.cwd);
+        if (!observing(initial)) return;
+        record = await this.store.saveIntake({ ...initial, sessionId });
+      }
+      if (!record || (!record.pendingWakeup && !observing(record))) return;
       await this.run(record.requestId, async () => {
         const i = await this.byId(record.requestId);
         if (i.pendingWakeup) {
@@ -840,7 +1103,8 @@ export class Grouping {
         if (state !== 'idle' || !observing(i) || i.inputRev !== record.inputRev) return;
         const settings = await this.store.getExperimentalSettings();
         if (!settings.enabled || !settings.autoGroupEnabled) return;
-        if (!wrote && !wroteFiles(await this.host.readSession(sessionId, 1), turnId)) return;
+        if (!wrote && (!turnId || !wroteFiles(await this.host.readSession(sessionId, 1), turnId)))
+          return;
         if (!this.closed) await this.decide(i, { decision: 'suggest_only' }, 'after_turn');
       });
     } catch (error) {

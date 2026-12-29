@@ -63,7 +63,8 @@ export async function handoverCoordinatorPostgres(
       `SELECT * FROM ${tables.sessions} WHERE session_id = $1 FOR UPDATE`,
       [toSessionId],
     );
-    const toRow = toRes.rows[0];
+    const toRow =
+      toRes.rows.find((r) => r.matter_id === matterId) ?? toRes.rows.find((r) => r.focused);
     if (toRow && toRow.matter_id === matterId && toRow.work_state === 'archived') {
       throw new PierError('invalid_handover_target', '目标会话已归档，无法接任事项主控。', 409);
     }
@@ -83,8 +84,8 @@ export async function handoverCoordinatorPostgres(
       if (!fromRow) {
         const currentFrom = (
           await tx.query<BindingRow>(
-            `SELECT * FROM ${tables.sessions} WHERE session_id = $1 FOR UPDATE`,
-            [fromSessionId],
+            `SELECT * FROM ${tables.sessions} WHERE session_id = $1 AND matter_id=$2 FOR UPDATE`,
+            [fromSessionId, matterId],
           )
         ).rows[0];
         const remainingFrom = (
@@ -216,16 +217,16 @@ export async function handoverCoordinatorPostgres(
                 introduced_request_id = $3,
                 handed_over_to = NULL,
                 updated_at = $4
-          WHERE session_id = $5`,
-        [targetContextMode, introSig, introReq, now, toSessionId],
+          WHERE session_id = $5 AND matter_id=$6`,
+        [targetContextMode, introSig, introReq, now, toSessionId, matterId],
       );
     } else {
       await tx.query(
         `INSERT INTO ${tables.sessions} (
            session_id, matter_id, role, context_mode, work_state,
-           introduced_signature, introduced_request_id, handed_over_to, joined_at, updated_at
-         ) VALUES ($1, $2, 'coordinator', $3, 'active', NULL, NULL, NULL, $4, $5)
-         ON CONFLICT (session_id) DO UPDATE SET
+           introduced_signature, introduced_request_id, handed_over_to, joined_at, updated_at, focused
+         ) VALUES ($1, $2, 'coordinator', $3, 'active', NULL, NULL, NULL, $4, $5, $6)
+         ON CONFLICT (session_id) WHERE focused DO UPDATE SET
            matter_id = EXCLUDED.matter_id,
            role = 'coordinator',
            context_mode = EXCLUDED.context_mode,
@@ -235,7 +236,14 @@ export async function handoverCoordinatorPostgres(
            handed_over_to = NULL,
            joined_at = EXCLUDED.joined_at,
            updated_at = EXCLUDED.updated_at`,
-        [toSessionId, matterId, targetContextMode, now, now],
+        [
+          toSessionId,
+          matterId,
+          targetContextMode,
+          now,
+          now,
+          !((input.preserveFocus || toRes.rows.length > 1) && toRow),
+        ],
       );
     }
 
@@ -252,6 +260,22 @@ export async function handoverCoordinatorPostgres(
           WHERE session_id = $3 AND matter_id = $4`,
         [toSessionId, now, oldId, matterId],
       );
+      const other = (
+        await tx.query<{ matter_id: string }>(
+          `SELECT matter_id FROM ${tables.sessions} WHERE session_id=$1 AND role='coordinator' AND work_state='active' ORDER BY focused DESC, joined_at DESC LIMIT 1`,
+          [oldId],
+        )
+      ).rows[0];
+      if (other) {
+        await tx.query(
+          `UPDATE ${tables.sessions} SET focused=FALSE WHERE session_id=$1 AND matter_id=$2`,
+          [oldId, matterId],
+        );
+        await tx.query(
+          `UPDATE ${tables.sessions} SET focused=TRUE WHERE session_id=$1 AND matter_id=$2`,
+          [oldId, other.matter_id],
+        );
+      }
     }
 
     const releasedSet = new Set<string>();
@@ -332,9 +356,13 @@ export async function handoverCoordinatorPostgres(
       for (const row of dirRes.rows) reboundDirectoryIds.push(row.id);
     }
 
-    await tx.query(manualOverrideSQL(tables.intakes, 'session_id=ANY($1::text[])'), [
-      [toSessionId, ...demotedCoordinatorIds],
-    ]);
+    await tx.query(
+      manualOverrideSQL(
+        tables.intakes,
+        'session_id=ANY($1::text[]) AND (target_matter_id=$2 OR target_matter_id IS NULL)',
+      ),
+      [[toSessionId, ...demotedCoordinatorIds], matterId],
+    );
     await tx.query(`UPDATE ${tables.matters} SET updated_at = $1 WHERE id = $2`, [now, matterId]);
 
     return {

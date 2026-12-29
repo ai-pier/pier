@@ -15,6 +15,19 @@ import {
 import { liveHistory } from '@ai-pier/core/live';
 import type { ObservationWork, PluginEventPublishInput, StoredEventRow } from './event-types.ts';
 
+// Historical backfill and the initial snapshot cannot establish a new boundary.
+export function compactionEvent(
+  message: Message,
+  detail: Detail,
+  history?: HistoryObservation,
+): EventEmission | undefined {
+  if (!message.contextCompacted || !message.id || !message.turnId || message.provisional) return;
+  const latest =
+    history?.turns.at(-1)?.id ?? detail.turns?.at(-1)?.id ?? detail.messages.at(-1)?.turnId;
+  if (message.turnId !== latest) return;
+  return { type: 'context.compacted', messageId: message.id, turnId: message.turnId };
+}
+
 export type StoredObservedSession = {
   id: string;
   cwd: string;

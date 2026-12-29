@@ -744,3 +744,26 @@ test('maintainMarks is non-reentrant and stops promptly when the store closes', 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('compaction is observed only for new adapter-confirmed boundaries on the current turn', () => {
+  withStore((store, dir) => {
+    const session = sessionFor('compact', dir);
+    seedKnownAgent(dir);
+    store.catalog({ sessions: [session], issues: [] }, () => true, ['codex']);
+    const observed: string[] = [];
+    store.subscribe(({ event }) => {
+      if (event.type === 'context.compacted') observed.push(event.messageId!);
+    });
+    const messages: Message[] = [{ ...message('baseline', 't1'), contextCompacted: true }];
+    const read = () =>
+      store.detail({ session, messages, access: { mode: 'reply' }, acceptsImages: false });
+    read();
+    messages.unshift({ ...message('old', 't0'), contextCompacted: true });
+    messages.push(message('plain', 't2', '上下文已压缩'));
+    read();
+    messages.push({ ...message('new', 't2'), contextCompacted: true });
+    read();
+    read();
+    assert.deepEqual(observed, ['new']);
+  });
+});

@@ -157,7 +157,7 @@ function IntakeSuggestionCard({
             disabled={busy}
             onClick={() => onSubmit('dismiss')}
           >
-            {isEn ? 'Continue here (standalone)' : '仍在这里做（独立）'}
+            {isEn ? 'Continue and leave Pilot Mode' : '继续并退出领航模式'}
           </button>
         </div>
       ) : (
@@ -204,9 +204,9 @@ function IntakeSuggestionCard({
                 type="button"
                 className="matter-intake-btn"
                 disabled={busy}
-                onClick={() => onSubmit('dismiss')}
+                onClick={() => onSubmit('apply', { decision: 'skip_task' })}
               >
-                {isEn ? 'Dismiss' : '忽略（保持独立）'}
+                {isEn ? 'Skip once' : '仅忽略本次'}
               </button>
             </>
           ) : (
@@ -255,7 +255,7 @@ function IntakeSuggestionCard({
                 type="button"
                 className="matter-intake-btn"
                 disabled={busy}
-                onClick={() => onSubmit('dismiss')}
+                onClick={() => onSubmit('apply', { decision: 'skip_task' })}
               >
                 {isEn ? 'Dismiss' : '忽略'}
               </button>
@@ -284,7 +284,10 @@ export function ComposerIntakeDock({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  const intake = workspace.intakes?.find((item) => item.sessionId === session.id);
+  const matching = workspace.intakes?.filter((item) => item.sessionId === session.id);
+  const intake =
+    matching?.find((item) => item.suggestion || item.pendingWakeup) ??
+    matching?.find((item) => item.canUndo);
   if (!intake || intake.manualOverride || intake.undoneAt) return null;
 
   const isOpenSuggestion =
@@ -305,17 +308,18 @@ export function ComposerIntakeDock({
     ? workspace.matters.find((m) => m.id === intake.targetMatterId)
     : undefined;
 
+  const ref = { intakeId: intake.requestId, expectedVersion: intake.updatedAt };
   async function run(action: 'apply' | 'dismiss' | 'undo', input?: MatterIntakeRouteInput) {
     if (busy) return;
     setBusy(true);
     setError('');
     try {
       if (action === 'apply' && input) {
-        await client.applyIntake(session.id, input);
+        await client.applyIntake(session.id, { ...input, ...ref });
       } else if (action === 'dismiss') {
-        await client.dismissIntake(session.id);
+        await client.dismissIntake(session.id, ref);
       } else if (action === 'undo') {
-        await client.undoIntake(session.id);
+        await client.undoIntake(session.id, ref);
       }
       await refreshWorkspaceNow();
     } catch (err) {
@@ -332,6 +336,7 @@ export function ComposerIntakeDock({
           workspace={workspace}
           host={host}
           context={context}
+          key={intake.requestId}
           intake={intake}
           busy={busy}
           onSubmit={(action, input) => void run(action, input)}

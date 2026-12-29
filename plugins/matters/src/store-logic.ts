@@ -45,15 +45,17 @@ import type {
 export function parseExperimentalSettings(raw?: string): MatterExperimentalSettings {
   if (raw) {
     try {
-      return experimentalSettingsSchema.parse(JSON.parse(raw));
+      const saved = JSON.parse(raw);
+      // Retire the old switch without invalidating unrelated presets in the strict schema.
+      if (saved && typeof saved === 'object') delete saved.autoWorktreeEnabled;
+      return experimentalSettingsSchema.parse(saved);
     } catch {
       // Invalid or incomplete settings must never opt a workspace in.
     }
   }
   return {
     enabled: false,
-    autoGroupEnabled: true,
-    autoWorktreeEnabled: false,
+    autoGroupEnabled: false,
     dispatchProfiles: {},
     rolePrompts: {},
   };
@@ -357,6 +359,7 @@ export function mapBinding(row: BindingRow): MatterSessionBinding {
   const receipt = parseStoredDeliveryReceipt(row.receipt_json);
   return {
     sessionId: row.session_id,
+    ...(row.focused != null && !row.focused && { focused: false as const }),
     matterId: row.matter_id,
     role: (matterSessionRoles.includes(row.role as MatterSessionRole)
       ? row.role

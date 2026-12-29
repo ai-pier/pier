@@ -35,7 +35,7 @@ pier skill install --target all
 | `sync`          | `@ai-pier/plugin-sync`     | 跨设备记忆/技能/规则/MCP 双向同步（Hub 中心库 + 可选私有 Git 单向备份、三方合并、零污染局部投影、零明文密钥校验与一键回滚）                                                        | `pier sync`     | 2 个只读 MCP（`sync_status`/`sync_plan_get`，写操作走 Web/CLI）；合并入 Skill                                                      | 支持本地与跨设备（同构 `node()` RPC）；设置页 `settings.plugin`                                                           |
 | `world`（可选） | `@ai-pier/plugin-world`    | 模拟经营可视化工作台（赛博工坊 / 阳光田园 / 海上方舟三皮肤 + 原地对话审批浮层 + 通用能力地标联动与无插件双玩法降级 + 未知扩展识别，默认关闭，对主控说「帮我打开 Pier World」秒开） | `pier world`    | `world_status` 只读 MCP；独立 `pier-world` Skill                                                                                   | 消费 Core 通用只读能力投影（零插件硬编码）；左栏主导航视图（启用后可见，卸载零残留）                                      |
 
-自动归组、分工预设、角色提示词与 Git Worktree 隔离已内置在 `matters` 插件中。实验性增强默认关闭，可在插件设置中开启。
+`matters` 插件提供领航模式、分工预设和角色提示词。实验性增强默认关闭。启用领航模式后，领航主控派发本机可写任务时默认使用 Git Worktree 隔离。
 
 ## 安装与迁移
 

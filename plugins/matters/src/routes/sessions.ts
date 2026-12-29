@@ -11,6 +11,7 @@ import {
   type UpdateMatterSessionIndexInput,
   type CreateMatterMemoryInput,
 } from '../model.ts';
+import { isPilotCoordinator } from '../coordinator.ts';
 import { emitMemoryUpserted, emitTransition } from '../events.ts';
 import { delegationCloseReason } from '../callback-state.ts';
 import { deliveryReceiptJsonSchema } from '../delivery-receipt.ts';
@@ -166,7 +167,21 @@ export function registerSessionRoutes(
     { schema: { params: sessionIdParams } },
     async (req) => {
       const binding = await readableBinding(req, req.params.sessionId);
-      if (!binding) return { role: 'standalone' as const };
+      const settings = await store.getExperimentalSettings();
+      const state =
+        settings.enabled &&
+        settings.autoGroupEnabled &&
+        host.getRequestPrincipal(req)?.role === 'admin'
+          ? await store.getCoordinator(req.params.sessionId)
+          : undefined;
+      const info = isPilotCoordinator(state, binding)
+        ? {
+            autoCoordinator: true,
+            focusMatterId: binding?.matterId,
+            linkedCount: (await store.sessionBindings(req.params.sessionId)).length,
+          }
+        : {};
+      if (!binding) return { role: 'standalone' as const, ...info };
       const delegated =
         (
           await store.listDelegations({
@@ -176,6 +191,7 @@ export function registerSessionRoutes(
         ).length > 0;
       return {
         role: binding.role === 'coordinator' ? 'coordinator' : 'member',
+        ...info,
         ...(delegated && { delegated: true }),
       };
     },
@@ -265,7 +281,7 @@ export function registerSessionRoutes(
 
   api.delete<{
     Params: { sessionId: string };
-    Querystring: { cancelDelegations?: string };
+    Querystring: { cancelDelegations?: string; matterId?: string };
   }>(
     '/matters/sessions/:sessionId',
     {
@@ -276,12 +292,13 @@ export function registerSessionRoutes(
           additionalProperties: false,
           properties: {
             cancelDelegations: flag,
+            matterId: uuidParam,
           },
         },
       },
     },
     async (req) => {
-      const existingBinding = await store.getBinding(req.params.sessionId);
+      const existingBinding = await store.getBinding(req.params.sessionId, req.query.matterId);
       if (existingBinding) {
         await assertMatterAccess(req, 'write', await store.requireMatter(existingBinding.matterId));
       } else {
@@ -293,10 +310,14 @@ export function registerSessionRoutes(
           : !['0', 'false'].includes(req.query.cancelDelegations);
       const result = await store.unassignSessionWithDetails(req.params.sessionId, {
         cancelDelegations,
+        matterId: req.query.matterId,
       });
       for (const cancelled of result.cancelledDelegations) {
         await emitTransition(host, store, 'delegation.cancelled', cancelled, 'session_unassigned');
       }
+      const state = await store.getCoordinator(req.params.sessionId);
+      if (state && result.unbound && !(await store.sessionBindings(req.params.sessionId)).length)
+        await store.putCoordinator({ ...state, optedOut: true, claim: undefined });
       if (result.unbound) host.notifyWorkspaceChange();
       return {
         unbound: result.unbound,

@@ -362,7 +362,12 @@ export function registerCli(ctx: PierPluginCliContext) {
     )
     .addOption(new Option('--mode <mode>', '执行、只读方案或只读审查').choices([...dispatchModes]))
     .option('--target-delegation <id>', '审查关联的执行或方案托管单')
-    .addOption(new Option('--worktree <policy>', 'Git 工作副本策略').choices([...worktreePolicies]))
+    .addOption(
+      new Option(
+        '--worktree <policy>',
+        'Git 工作副本策略（领航主控派发本机可写任务默认 auto，其余默认 none）',
+      ).choices([...worktreePolicies]),
+    )
     .option(
       '--branch <name>',
       '新建工作副本的语义分支名（如 feat/table-batch-import，服务端统一加 pier/ 前缀）',
@@ -527,11 +532,13 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('unassign <sessionId>')
-    .description('将会话移出事项，恢复为独立会话（默认级联取消原事项下该会话未完结的托管单）')
+    .description('解除会话与事项的关联，默认取消该事项下未完成的托管任务')
+    .option('--matter-id <id>', '目标事项，多关联时必填')
     .option('--keep-delegations', '保留原事项下未完结的托管单，不自动取消', false)
-    .action(async (sessionId: string, opts: { keepDelegations?: boolean }) =>
+    .action(async (sessionId: string, opts: { keepDelegations?: boolean; matterId?: string }) =>
       output(
         await client().unassignSessionMatter(sessionId, {
+          matterId: opts.matterId,
           ...(opts.keepDelegations && { cancelDelegations: false }),
         }),
       ),

@@ -7,6 +7,7 @@ import type {
 } from '@ai-pier/core/plugin';
 import type { MatterExperimentalSettings } from '../model.ts';
 import type { MattersClient } from '../client.ts';
+import { DEFAULT_PILOT_BEHAVIOR } from '../intake.ts';
 import { Icon } from './Icon.tsx';
 import {
   readParallelTreeEnabled,
@@ -21,8 +22,7 @@ type MatterDispatchProfile = NonNullable<MatterExperimentalSettings['dispatchPro
 function defaultExperimentalSettings(): MatterExperimentalSettings {
   return {
     enabled: false,
-    autoGroupEnabled: true,
-    autoWorktreeEnabled: false,
+    autoGroupEnabled: false,
     dispatchProfiles: {},
     rolePrompts: {},
   };
@@ -73,8 +73,9 @@ const ROLE_PROMPT_ITEMS: Array<{
     key: 'coordinator',
     zh: '主控 (coordinator)',
     en: 'Coordinator (lead)',
-    hintZh: '统筹拆解、查重派活、方案剪枝与验收纪律',
-    hintEn: 'Decomposition, delegation, design pruning and acceptance discipline',
+    hintZh: '沟通习惯、决策原则与验收要求。领航主控从首轮起遵循，协作细则按需读取。',
+    hintEn:
+      'Communication, decisions and acceptance. Pilot leads get these from the first turn and read the workflow on demand.',
   },
   {
     key: 'work',
@@ -255,8 +256,7 @@ export function SettingsPanel({
         const data = res as SettingsResponse;
         setDraft({
           enabled: Boolean(data.enabled),
-          autoGroupEnabled: data.autoGroupEnabled !== false,
-          autoWorktreeEnabled: Boolean(data.autoWorktreeEnabled),
+          autoGroupEnabled: data.autoGroupEnabled === true,
           dispatchProfiles: { ...(data.dispatchProfiles ?? {}) },
           rolePrompts: { ...(data.rolePrompts ?? {}) },
         });
@@ -302,7 +302,6 @@ export function SettingsPanel({
       const saved = await client.updateExperimentalSettings({
         enabled: next.enabled,
         autoGroupEnabled: next.autoGroupEnabled,
-        autoWorktreeEnabled: next.autoWorktreeEnabled,
         dispatchProfiles: {
           work: cleanProfile(next.dispatchProfiles.work) ?? {},
           review: cleanProfile(next.dispatchProfiles.review) ?? {},
@@ -317,8 +316,7 @@ export function SettingsPanel({
       });
       setDraft({
         enabled: Boolean(saved.enabled),
-        autoGroupEnabled: saved.autoGroupEnabled !== false,
-        autoWorktreeEnabled: Boolean(saved.autoWorktreeEnabled),
+        autoGroupEnabled: saved.autoGroupEnabled === true,
         dispatchProfiles: { ...(saved.dispatchProfiles ?? {}) },
         rolePrompts: { ...(saved.rolePrompts ?? {}) },
       });
@@ -394,13 +392,8 @@ export function SettingsPanel({
             <strong>{isEn ? 'Experimental enhancements' : '实验性增强开关'}</strong>
             <p>
               {isEn
-                ? 'Off by default. Enables requirement-level auto-grouping across runtimes, mode dispatch presets, role prompts, and optional Git worktree isolation.'
-                : '默认关闭。开启后可启用全运行时自动归组（按需求粒度）、分工派发预设、角色提示词与可选 Git 工作副本隔离。'}
-            </p>
-            <p className="matter-settings-note">
-              {isEn
-                ? 'Note: when auto-grouping is on, new local chats on MCP-capable runtimes receive standard lead collaboration access (same as manually enabling Cross-device MCP).'
-                : '提示：开启自动归组后，支持 MCP 的本机新对话会默认启用跨设备协作能力，与手动新建主控权限一致。'}
+                ? 'Off by default. Enable to configure Pilot Mode, dispatch presets and role prompts.'
+                : '默认关闭。开启后可分别配置领航模式、子会话派发预设和角色提示词。'}
             </p>
           </div>
           <button
@@ -429,11 +422,16 @@ export function SettingsPanel({
           <section className="matter-settings-card">
             <div className="matter-settings-switch-row">
               <div className="matter-settings-copy">
-                <strong>{isEn ? 'Auto-group new chats' : '新对话自动归组'}</strong>
+                <strong>{isEn ? 'Pilot Mode' : '领航模式'}</strong>
                 <p>
                   {isEn
-                    ? 'Pure Q&A stays standalone. Real tasks create a requirement matter (automatically nested under any manually bound parent project matter) and check for duplicate active work.'
-                    : '纯问答保持独立；进入实际工作自动按需求建事项担任主控（若该仓库已手动绑定父项目事项则自动挂成子事项继承记忆），发现重复任务停手等你确认。'}
+                    ? 'New local chats in Pier act as leads. They answer questions directly and coordinate tasks through review. Local coding tasks dispatched by a Pilot lead use Git worktree isolation by default. Existing standalone chats stay independent.'
+                    : '通过 Pier 新建的本机普通对话默认担任主控。问答直接处理，独立需求按需归组、派发和验收。领航主控派发本机可写任务时，默认使用 Git Worktree 隔离。已有独立会话保持原样。'}
+                </p>
+                <p className="matter-settings-note">
+                  {isEn
+                    ? 'On supported runtimes, starting a Pilot Mode chat in the web app enables read-write Pier MCP access for cross-device collaboration by default.'
+                    : '在网页端新建领航会话时，支持 Pier MCP 的运行时默认开启跨设备协作读写权限。'}
                 </p>
               </div>
               <button
@@ -442,45 +440,10 @@ export function SettingsPanel({
                 className="settings-switch matter-settings-switch"
                 data-testid="matters-exp-autogroup"
                 aria-checked={draft.autoGroupEnabled}
-                aria-label={isEn ? 'Auto-group new chats' : '新对话自动归组'}
+                aria-label={isEn ? 'Pilot Mode' : '领航模式'}
                 disabled={saving}
                 onClick={() => {
                   setDraft({ ...draft, autoGroupEnabled: !draft.autoGroupEnabled });
-                  setNotice('');
-                }}
-              >
-                <span
-                  className="settings-switch-thumb matter-settings-switch-thumb"
-                  aria-hidden="true"
-                />
-              </button>
-            </div>
-
-            <div className="matter-settings-divider" />
-
-            <div className="matter-settings-switch-row">
-              <div className="matter-settings-copy">
-                <strong>
-                  {isEn ? 'Auto Git worktree isolation' : '自动创建独立代码副本（Git Worktree）'}
-                </strong>
-                <p>
-                  {isEn
-                    ? 'Off by default. When enabled, local writable work dispatches automatically isolate into a dedicated Git worktree branch.'
-                    : '默认关闭。开启后，主控在本机 Git 仓库派发可写干活子会话时自动创建独立分支与目录副本，避免多路并行改重文件。'}
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                className="settings-switch matter-settings-switch"
-                data-testid="matters-exp-worktree"
-                aria-checked={draft.autoWorktreeEnabled}
-                aria-label={
-                  isEn ? 'Auto Git worktree isolation' : '自动创建独立代码副本（Git Worktree）'
-                }
-                disabled={saving}
-                onClick={() => {
-                  setDraft({ ...draft, autoWorktreeEnabled: !draft.autoWorktreeEnabled });
                   setNotice('');
                 }}
               >
@@ -588,7 +551,10 @@ export function SettingsPanel({
                 </p>
                 {ROLE_PROMPT_ITEMS.map((item) => {
                   const val = draft.rolePrompts[item.key] ?? '';
-                  const builtIn = defaultRolePrompts[item.key] ?? '';
+                  const builtIn =
+                    item.key === 'coordinator' && draft.autoGroupEnabled
+                      ? DEFAULT_PILOT_BEHAVIOR
+                      : (defaultRolePrompts[item.key] ?? '');
                   return (
                     <div key={item.key} className="matter-settings-prompt-field">
                       <div className="matter-settings-prompt-head">

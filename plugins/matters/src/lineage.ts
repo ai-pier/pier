@@ -1,6 +1,7 @@
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { SessionCreatedInfo } from '@ai-pier/core/plugin';
 import type { MattersStoreLike } from './store-types.ts';
+import { isPilotCoordinator } from './coordinator.ts';
 
 export interface LineageWake {
   scheduleFlush(supervisorSessionId: string): void;
@@ -24,9 +25,8 @@ export interface LineageInheritanceResult {
 /**
  * Generic source-session lineage inheritance for matters. Core only carries
  * `sourceSessionId`; this module decides how a fork/runtime-switch successor
- * inherits grouping and open delegation chains. It is a no-op when the source
- * belongs to no matter, and every mutation is idempotent so synchronous
- * notification and durable journal replay can both run.
+ * inherits grouping and open delegation chains. A Pilot can also switch
+ * runtimes before joining a matter. Replaying a notification is idempotent.
  */
 export async function inheritSessionLineage(
   deps: LineageInheritanceDeps,
@@ -43,11 +43,68 @@ export async function inheritSessionLineage(
   };
   if (!sourceSessionId || !newSessionId || sourceSessionId === newSessionId) return empty;
 
+  // Only an actual Pilot handoff enrolls a successor. A manual coordinator
+  // binding alone must not change worktree defaults on the next human turn.
+  async function inheritPilot() {
+    if (
+      info.deviceId ||
+      info.pierMcp === 'read' ||
+      info.pluginData?.matters ||
+      !info.sourceSessionId
+    )
+      return;
+    const settings = await store.getExperimentalSettings();
+    if (!settings.enabled || !settings.autoGroupEnabled) return;
+    const source = await store.getCoordinator(info.sourceSessionId);
+    if (!isPilotCoordinator(source) || (await store.getCoordinator(newSessionId))) return;
+    await store.putCoordinator({
+      sessionId: newSessionId,
+      entryId: info.requestId,
+      cwd: info.cwd,
+      hasMcp: !!info.pierMcp,
+    });
+    return true;
+  }
+
   const sourceBinding = await store.getBinding(sourceSessionId);
-  // Source is not part of any matter: no membership or delegation to inherit.
-  if (!sourceBinding) return empty;
+  if (!sourceBinding) {
+    if (info.lineageKind === 'switch-runtime' && (await inheritPilot()))
+      return { ...empty, inherited: true, role: 'coordinator' };
+    return empty;
+  }
 
   const existingBinding = await store.getBinding(newSessionId);
+  const links = await store.sessionBindings(sourceSessionId);
+  const transferable = links.filter((b) => b.role === 'coordinator' && b.workState === 'active');
+  // Transfer the focused link first. A retry continues after the last committed handover.
+  if (
+    links.length > 1 &&
+    transferable.length &&
+    (!existingBinding || links.some((b) => b.handedOverTo === newSessionId))
+  ) {
+    let supervisorDelegations = 0;
+    for (const link of transferable) {
+      if ((await store.requireMatter(link.matterId)).status !== 'active') continue;
+      const moved = await store.handoverCoordinator(link.matterId, {
+        fromSessionId: sourceSessionId,
+        toSessionId: newSessionId,
+        contextMode: link.contextMode,
+        preserveFocus: true,
+      });
+      supervisorDelegations += moved.transferredDelegations.length;
+    }
+    if ((await store.getBinding(newSessionId))?.role === 'coordinator') await inheritPilot();
+    await wakeOpenSupervisors(store, wake, newSessionId);
+    host.notifyWorkspaceChange();
+    return {
+      ...empty,
+      inherited: true,
+      replayed: Boolean(existingBinding),
+      role: 'coordinator',
+      matterId: sourceBinding.matterId,
+      supervisorDelegations,
+    };
+  }
   if (existingBinding) {
     // Either a previous sync/replay run completed the handoff, or pluginData
     // bound the successor explicitly. Rebinding is a conditional no-op once the
@@ -77,6 +134,7 @@ export async function inheritSessionLineage(
       contextMode,
     });
     handoverSupervisorDelegations = handover.transferredDelegations.length;
+    await inheritPilot();
   } else {
     role = 'member';
     await store.assignSession(sourceBinding.matterId, {

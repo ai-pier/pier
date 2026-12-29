@@ -217,6 +217,7 @@ async function runCronStoreContract(
 }
 
 async function groupingContract(store: MattersStoreLike) {
+  await store.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const project = await store.createMatter({ title: 'Project' });
   const id = project.id;
   await store.addProjectRoot(id, 'manual', '/manual');
@@ -1594,6 +1595,8 @@ test(
         { plugin_id: 'matters', version: 18 },
         { plugin_id: 'matters', version: 19 },
         { plugin_id: 'matters', version: 20 },
+        { plugin_id: 'matters', version: 21 },
+        { plugin_id: 'matters', version: 22 },
         { plugin_id: 'usage', version: 1 },
         { plugin_id: 'usage', version: 2 },
       ],

@@ -294,6 +294,8 @@ export interface TurnSummary {
   durationMs?: number;
 }
 export interface Message {
+  /** Set only by an adapter for a completed, identifiable native compaction. */
+  contextCompacted?: boolean;
   completedAt?: string;
   sourceMessageId?: string;
   /** Native completion phase, never a text-importance or disclosure hint. Missing phase stays unknown. */
@@ -392,6 +394,7 @@ export type EventKind =
   | 'approval.updated'
   | 'approval.resolved'
   | 'tool.started'
+  | 'context.compacted'
   | 'tool.completed'
   | 'tool.failed'
   | 'tool.interrupted'

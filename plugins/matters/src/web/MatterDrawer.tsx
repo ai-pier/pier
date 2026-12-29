@@ -422,7 +422,7 @@ export function MatterDrawer({
   });
 
   const unassignMutation = useMutation({
-    mutationFn: (sessionId: string) => client.unassignSessionMatter(sessionId),
+    mutationFn: (sessionId: string) => client.unassignSessionMatter(sessionId, { matterId }),
     onSuccess: () => {
       setError('');
       invalidate();

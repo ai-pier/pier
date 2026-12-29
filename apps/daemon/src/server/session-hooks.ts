@@ -23,6 +23,7 @@ export function createSessionHooks({
   app,
   principals,
   isInternalAgentToolRequest,
+  isInternalAutomationRequest,
 }: StreamContext) {
   const humanSendListeners = new Set<(sessionId: string) => void>();
   const humanSendLifecycleListeners = new Set<(event: HumanSendLifecycleEvent) => void>();
@@ -65,9 +66,10 @@ export function createSessionHooks({
     pluginData?: Record<string, unknown>,
   ) {
     if (
-      !pluginData ||
+      !creationHooks.length ||
       principals.get(req)?.role !== 'admin' ||
-      isInternalAgentToolRequest(req.headers)
+      isInternalAgentToolRequest(req.headers) ||
+      isInternalAutomationRequest(req.headers)
     )
       return;
     validatePluginData(pluginData);
@@ -117,6 +119,7 @@ export function createSessionHooks({
       requestId: string;
       pierMcp?: PierMcpAccess;
       isHumanSend: boolean;
+      localAdminInput?: boolean;
     }) =>
       | Promise<{ text: string; onDelivered?(): void | Promise<void> }>
       | { text: string; onDelivered?(): void | Promise<void> }
@@ -163,6 +166,7 @@ export function createSessionHooks({
     requestId: string;
     pierMcp?: PierMcpAccess;
     isHumanSend: boolean;
+    localAdminInput?: boolean;
   }): Promise<{ text: string; onDelivered: Array<() => void | Promise<void>> }> {
     if (!sendPromptContributors.length) return { text: input.text, onDelivered: [] };
     let next = input.text;

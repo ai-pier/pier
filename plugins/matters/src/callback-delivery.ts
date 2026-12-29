@@ -405,11 +405,26 @@ export class CallbackDelivery {
       });
       return false;
     }
-    const claimed = await this.store.claimCallbacks({
+    const batch = await this.store.claimCallbacks({
       supervisor,
       requestId,
       candidates: selected,
     });
+    if (!batch.length || this.options.stopped()) return false;
+    // A handover can transfer only part of a multi-matter batch.
+    const current = await this.store.listDelegations({
+      supervisorSessionId: supervisor,
+      onlyCallbacks: true,
+    });
+    const live = new Set(
+      current.filter((d) => callback(d).delivery?.requestId === requestId).map((d) => d.id),
+    );
+    const claimed = batch.filter((d) => live.has(d.id));
+    for (const d of batch) {
+      if (live.has(d.id)) continue;
+      const target = (await this.store.getDelegation(d.id))?.supervisorSessionId;
+      if (target && target !== supervisor) this.options.scheduleImmediate?.(target);
+    }
     if (!claimed.length || this.options.stopped()) return false;
     // Final boundary re-check immediately before invoking sendSystemMessage: if the
     // supervisor was demoted, archived, or handed over between claim and send, release

@@ -160,7 +160,9 @@ export function createSaveMemoryController({
   const unregister = host.registerMessageActionProvider((ctx) => {
     const workspace = getWorkspace();
     if (!workspace || !ctx.excerpts.length) return [];
-    const binding = workspace.bindings.find((item) => item.sessionId === ctx.session.id);
+    const binding = workspace.bindings.find(
+      (item) => item.focused !== false && item.sessionId === ctx.session.id,
+    );
     if (!binding) return [];
     const matter = workspace.matters.find((item) => item.id === binding.matterId);
     if (!matter || matter.status !== 'active') return [];

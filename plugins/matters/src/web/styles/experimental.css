@@ -214,10 +214,6 @@
     transition: none;
   }
 }
-.matter-settings-divider {
-  height: 1px;
-  background: var(--border-subtle);
-}
 .matter-settings-modes {
   display: flex;
   flex-direction: column;

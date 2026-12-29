@@ -81,6 +81,8 @@ export type HandoverCoordinatorInput = {
 };
 
 export interface StoreHandoverCoordinatorInput {
+  /** Internal lineage replay can transfer another link after the focused one. */
+  preserveFocus?: boolean;
   toSessionId: string;
   fromSessionId?: string;
   contextMode?: MatterContextMode;

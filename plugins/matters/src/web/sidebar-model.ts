@@ -147,7 +147,7 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   const bindingsByMatter = new Map<string, MatterSessionBinding[]>();
   for (const b of mattersWorkspace?.bindings ?? []) {
     if (!matterById.has(b.matterId)) continue;
-    bindingBySession.set(b.sessionId, b);
+    if (b.focused !== false) bindingBySession.set(b.sessionId, b);
     const list = bindingsByMatter.get(b.matterId) ?? [];
     list.push(b);
     bindingsByMatter.set(b.matterId, list);

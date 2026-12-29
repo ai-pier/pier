@@ -196,7 +196,7 @@ export function assignSessionIfEligibleSqlite(
       .prepare(
         `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, joined_at, updated_at)
          VALUES(?, ?, ?, ?, ?, ?)
-         ON CONFLICT(session_id) DO NOTHING
+         ON CONFLICT DO NOTHING
          RETURNING *`,
       )
       .get(sessionId, matterId, role, contextMode, now, now) as BindingRow | undefined;
@@ -359,7 +359,7 @@ export async function assignSessionIfEligiblePostgres(
       `INSERT INTO ${tables.sessions}
          (session_id, matter_id, role, context_mode, joined_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (session_id) DO NOTHING
+       ON CONFLICT DO NOTHING
        RETURNING *`,
       [sessionId, matterId, role, contextMode, now, now],
     );

@@ -84,6 +84,7 @@ const matterUpdateInputSchema = z.strictObject({
 });
 
 const matterUnassignInputSchema = z.strictObject({
+  matterId: z.uuid().optional(),
   sessionId: z.string().min(1).max(200).describe('要移出事项的完整会话 ID。'),
   cancelDelegations: z
     .boolean()
@@ -155,9 +156,9 @@ export const matterManagementTools: PluginAgentToolDefinition[] = [
   },
   {
     name: 'matter_unassign',
-    title: '将会话移出事项恢复为独立会话',
+    title: '解除会话与指定事项的关联',
     description:
-      '解除指定会话与事项的绑定并恢复为独立会话；默认级联取消原事项下该会话未完结的托管单（传 cancelDelegations: false 可保留）。',
+      '关联多个事项时需要指定 matterId。默认取消该事项下未完成的托管任务，传 cancelDelegations=false 可保留。',
     access: 'read-write',
     annotations: {
       readOnlyHint: false,
@@ -169,7 +170,10 @@ export const matterManagementTools: PluginAgentToolDefinition[] = [
     handler(args, ctx) {
       const parsed = matterUnassignInputSchema.safeParse(args);
       if (!parsed.success) throw new PierError('invalid_request', 'Invalid tool arguments', 400);
-      const query = parsed.data.cancelDelegations === false ? '?cancelDelegations=0' : '';
+      const params = new URLSearchParams();
+      if (parsed.data.matterId) params.set('matterId', parsed.data.matterId);
+      if (parsed.data.cancelDelegations === false) params.set('cancelDelegations', '0');
+      const query = params.size ? '?' + params : '';
       return ctx.request({
         method: 'DELETE',
         url: '/api/matters/sessions/' + encodeURIComponent(parsed.data.sessionId) + query,

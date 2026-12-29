@@ -2,6 +2,7 @@ import { prepareReplyImages } from '../reply-images.ts';
 import { sessionStream } from '../stream-callback.ts';
 import {
   PierError,
+  isReadOnlyPermissionMode,
   formatPeerMessageEnvelope,
   normalizeReplySettings,
   parsePeerMessageEnvelope,
@@ -257,6 +258,12 @@ export function registerMessageRoutes(
           principal,
         });
 
+        const localAdminInput =
+          isHumanSend &&
+          principal?.role === 'admin' &&
+          !shareGrants.has(req) &&
+          !isRemoteMessage &&
+          !journal.sessionCredentials.isRestrictedSession(targetSessionId);
         const enqueueToDaemon = async (enqueueOptions?: {
           skipAutoDrain?: boolean;
         }): Promise<Receipt> => {
@@ -308,6 +315,7 @@ export function registerMessageRoutes(
                 ...(fromSessionId && { fromSessionId }),
                 ...(replyMode && { replyMode }),
                 isHumanSend,
+                ...(localAdminInput && { localAdminInput }),
                 ...(!shareGrants.has(req) && { archiveScope: archiveScopeForPrincipal(principal) }),
                 sender: authoritativeSender,
                 digest,
@@ -418,6 +426,8 @@ export function registerMessageRoutes(
             requestId,
             pierMcp: receiver?.pierMcp,
             isHumanSend,
+            localAdminInput:
+              localAdminInput && !isReadOnlyPermissionMode(effectiveSettings?.permissionMode),
           });
           text = contributed.text;
           onSendDelivered = contributed.onDelivered;

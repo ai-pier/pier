@@ -103,16 +103,16 @@ export function HomeContextPillSlot({
       ? [
           {
             value: '__auto__',
-            label: isEn ? 'Auto-group (Experimental)' : '自动归组（实验）',
+            label: isEn ? 'Pilot Mode (Experimental)' : '领航模式（实验）',
             description: supportsPierMcp
               ? isEn
-                ? 'Automatically route real tasks via Pier MCP (same permissions as lead)'
-                : '进入干活后通过 Pier MCP 自动归组（与主控权限一致）'
+                ? 'Coordinate tasks via Pier MCP with read-write access'
+                : '通过 Pier MCP 统筹需求，默认开启协作读写权限'
               : isEn
-                ? 'Automatically route real tasks via local Pier CLI'
-                : '进入干活后通过本机 Pier CLI 自动归组',
+                ? 'Coordinate tasks via the local Pier CLI'
+                : '通过本机 Pier CLI 统筹需求',
             badge: supportsPierMcp ? 'MCP' : 'CLI',
-            group: isEn ? 'Smart routing' : '智能归组',
+            group: isEn ? 'Coordination' : '任务统筹',
           },
         ]
       : []),
@@ -185,8 +185,8 @@ export function HomeContextPillSlot({
     ? selectedMatter.title
     : isAuto
       ? isEn
-        ? 'Auto-group'
-        : '自动归组'
+        ? 'Pilot Mode'
+        : '领航模式'
       : isEn
         ? 'Standalone'
         : '独立会话';
@@ -273,11 +273,11 @@ export function HomeContextPillSlot({
         <small className="launch-matter-hint" data-testid="new-session-auto-group-hint">
           {supportsPierMcp
             ? isEn
-              ? 'Via Pier MCP · pure Q&A stays standalone'
-              : '走 Pier MCP 通道 · 纯问答保持独立，干活自动按需求归组'
+              ? 'MCP · Coordinate tasks here. Questions create no matter.'
+              : '使用 Pier MCP · 在当前对话统筹需求，普通问答不建事项'
             : isEn
-              ? 'Via local Pier CLI · pure Q&A stays standalone'
-              : '走本机 CLI 通道 · 纯问答保持独立，干活自动按需求归组'}
+              ? 'CLI · Coordinate tasks here. Questions create no matter.'
+              : '使用本机 CLI · 在当前对话统筹需求，普通问答不建事项'}
         </small>
       )}
       {selectedMatter && (membershipMode === 'coordinator' || isCollaboratingMember) && (

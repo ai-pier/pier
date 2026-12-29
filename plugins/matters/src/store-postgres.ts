@@ -1,5 +1,9 @@
 import {
   intakeSQL,
+  coordinatorValues,
+  readCoordinator,
+  requireSingle,
+  type CoordinatorState,
   manualOverrideSQL,
   mapIntake,
   mapRoot,
@@ -203,11 +207,24 @@ export class PostgresMattersStore
     );
     return rows[0] && mapIntake(rows[0]);
   }
+  async getCoordinator(ref: string) {
+    return readCoordinator((await this.db.query(this.sql.coordinator, [ref])).rows[0]);
+  }
+  async putCoordinator(state: CoordinatorState) {
+    await this.db.query(this.sql.putCoordinator, coordinatorValues(state));
+  }
+  async claimedCoordinators() {
+    return (await this.db.query(this.sql.claimed)).rows.map((row) => readCoordinator(row)!);
+  }
+  async sessionIntakes(sessionId: string, pendingOnly = false) {
+    return (
+      await this.db.query(pendingOnly ? this.sql.activePending : this.sql.sessionIntakes, [
+        sessionId,
+      ])
+    ).rows.map(mapIntake);
+  }
   async getSessionIntake(sessionId: string): Promise<MatterIntakeRecord | undefined> {
-    const { rows } = await this.db.query(
-      `SELECT * FROM ${this.tables.intakes} WHERE session_id=$1`,
-      [sessionId],
-    );
+    const { rows } = await this.db.query(this.sql.sessionIntakes + ' LIMIT 1', [sessionId]);
     return rows[0] && mapIntake(rows[0]);
   }
   async listActiveIntakes() {
@@ -222,8 +239,13 @@ export class PostgresMattersStore
   async listPendingWakeupIntakes() {
     return (await this.db.query(this.sql.wakeups)).rows.map(mapIntake);
   }
-  async startIntake(requestId: string, cwd: string) {
-    await this.db.query(this.sql.start, [requestId, cwd, new Date().toISOString()]);
+  async startIntake(requestId: string, cwd: string, initialRoleVersion?: string) {
+    await this.db.query(this.sql.start, [
+      requestId,
+      cwd,
+      new Date().toISOString(),
+      initialRoleVersion ?? null,
+    ]);
     const record = (await this.getIntake(requestId))!;
     if (record.cwd !== cwd) stale();
     return record;
@@ -267,6 +289,11 @@ export class PostgresMattersStore
             placement.parentId ?? null,
             updatedAt,
           ]);
+        await tx.query(this.sql.unfocus, [sessionId]);
+        if (placement.reuse) {
+          if (!(await tx.query(this.sql.focus, [sessionId, targetMatterId])).rows.length) stale();
+          return i;
+        }
         const bound = await tx.query(this.sql.bind, [
           sessionId,
           targetMatterId,
@@ -308,7 +335,14 @@ export class PostgresMattersStore
         ids,
       );
       const i = requireUndoable((await tx.query(this.sql.canUndo, ids)).rows[0]);
-      await tx.query(`DELETE FROM ${sessions} WHERE session_id=$1`, [i.sessionId]);
+      await tx.query(`DELETE FROM ${sessions} WHERE session_id=$1 AND matter_id=$2`, [
+        i.sessionId,
+        i.targetMatterId,
+      ]);
+      await tx.query(
+        `UPDATE ${sessions} SET focused=TRUE WHERE session_id=$1 AND matter_id=(SELECT matter_id FROM ${sessions} WHERE session_id=$1 ORDER BY focused DESC, joined_at DESC LIMIT 1)`,
+        [i.sessionId],
+      );
       await tx.query(this.sql.unlink, ids);
       await tx.query(this.sql.transfer, [i.requestId, i.targetMatterId]);
       await tx.query(this.sql.cleanup, [i.requestId, i.targetMatterId]);
@@ -611,6 +645,8 @@ export class PostgresMattersStore
           [id],
         );
         assertArchivable(open.rows.length > 0);
+        for (const row of (await tx.query(this.sql.archivedFocus, [id])).rows)
+          await tx.query(this.sql.refocus, [row.session_id, id]);
       }
       const now = new Date().toISOString();
       const res = await tx.query<MatterRow>(
@@ -715,11 +751,22 @@ export class PostgresMattersStore
     return result;
   }
 
-  async getBinding(sessionId: string): Promise<MatterSessionBinding | undefined> {
+  async sessionBindings(sessionId: string) {
+    return (
+      await this.db.query<BindingRow>(
+        `SELECT * FROM ${this.tables.sessions} WHERE session_id=$1 ORDER BY focused DESC, joined_at DESC`,
+        [sessionId],
+      )
+    ).rows.map(mapBinding);
+  }
+  async getBinding(
+    sessionId: string,
+    matterId?: string,
+  ): Promise<MatterSessionBinding | undefined> {
     this.ensureOpen();
     const res = await this.db.query<BindingRow>(
-      `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1`,
-      [sessionId],
+      `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1 AND ${matterId ? 'matter_id=$2' : 'focused'}`,
+      matterId ? [sessionId, matterId] : [sessionId],
     );
     return res.rows[0] ? mapBinding(res.rows[0]) : undefined;
   }
@@ -757,6 +804,7 @@ export class PostgresMattersStore
         `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1 FOR UPDATE`,
         [sessionId],
       );
+      requireSingle(curRes.rows.length);
       if (!curRes.rows[0]) {
         throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
       }
@@ -824,7 +872,7 @@ export class PostgresMattersStore
   async recordSessionDigest(sessionId: string, digest: string): Promise<void> {
     this.ensureOpen();
     const res = await this.db.query(
-      `UPDATE ${this.tables.sessions} SET last_digest = $1, updated_at = $2 WHERE session_id = $3`,
+      `UPDATE ${this.tables.sessions} SET last_digest = $1, updated_at = $2 WHERE session_id = $3 AND focused`,
       [digest.slice(0, matterLimits.sessionDigestChars), new Date().toISOString(), sessionId],
     );
     if (res.rowCount) this.touch();
@@ -832,7 +880,9 @@ export class PostgresMattersStore
 
   async recordSessionReply(sessionId: string, replyAt: string, preview: string): Promise<boolean> {
     this.ensureOpen();
-    const existing = await this.getBinding(sessionId);
+    const links = await this.sessionBindings(sessionId);
+    if (links.length > 1) return false;
+    const existing = links[0];
     if (!existing) return false;
     const cleanAt = replyAt.trim();
     const cleanPreview = preview.trim().slice(0, matterLimits.replyPreviewChars);
@@ -866,7 +916,7 @@ export class PostgresMattersStore
     }>(
       `SELECT introduced_signature, introduced_request_id, pending_hint_addon
          FROM ${this.tables.sessions}
-        WHERE session_id = $1`,
+        WHERE session_id = $1 AND focused`,
       [sessionId],
     );
     const row = res.rows[0];
@@ -886,8 +936,8 @@ export class PostgresMattersStore
     const res = await this.db.query(
       `UPDATE ${this.tables.sessions}
           SET introduced_signature = $1, introduced_request_id = $2, pending_hint_addon = NULL, updated_at = $3
-        WHERE session_id = $4`,
-      [signature, requestId, new Date().toISOString(), sessionId],
+        WHERE session_id = $4 AND matter_id=$5`,
+      [signature, requestId, new Date().toISOString(), sessionId, signature.split(':')[0]],
     );
     if ((res.rowCount ?? 0) > 0) this.touch();
   }

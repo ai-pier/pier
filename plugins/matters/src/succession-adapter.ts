@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   PierError,
   isPierTurnTerminal,
+  isReadOnlyPermissionMode,
   type Detail,
   type ReplySettings,
   type Session,
@@ -15,6 +16,9 @@ import type {
   SessionSuccessionVerificationCheck,
 } from '@ai-pier/core/plugin';
 import { memoryPointers } from './events.ts';
+import { isPilotCoordinator, roleVersion } from './coordinator.ts';
+import { formatIntakePrompt } from './intake.ts';
+import type { DispatchPrompt } from './prompts.ts';
 import { executeCoordinatorHandover, type HandoverWake } from './handover.ts';
 import { formatHandoverCard, type HandoverMemorySummary } from './handover-types.ts';
 import type { DeliveryReceipt } from './delivery-receipt.ts';
@@ -397,6 +401,7 @@ export function registerMatterSuccessionHooks(
   host: PierPluginServerHost,
   store: MattersStoreLike,
   wake: HandoverWake,
+  dispatchPrompts: WeakMap<object, DispatchPrompt>,
 ): void {
   // 1. Durable target redirect resolver backed by persisted matter_sessions.handed_over_to.
   host.registerSessionTargetResolver?.(async (sessionId) => {
@@ -561,21 +566,35 @@ export function registerMatterSuccessionHooks(
       const createReqId = deterministicUuid(
         `succession-create:${input.requestId}:${input.fromSessionId}`,
       );
+      const pluginData = {
+        matters: { matterId: matter.id, role: 'coordinator', contextMode: 'collaborate' },
+      };
+      const pierMcp = config.session.pierMcp ?? 'read-write';
+      const experimental = await store.getExperimentalSettings();
+      const pilot =
+        experimental.enabled &&
+        experimental.autoGroupEnabled &&
+        !deviceId &&
+        pierMcp !== 'read' &&
+        !isReadOnlyPermissionMode(settings?.permissionMode) &&
+        isPilotCoordinator(await store.getCoordinator(input.fromSessionId), binding);
+      // The creation contributor should add the matter brief only. The handoff
+      // carries the same role instruction as a fresh local Pilot chat.
+      if (pilot) dispatchPrompts.set(pluginData, { experimental, briefCoordinator: true });
       const receipt = await host.createSession({
         ...(deviceId && { deviceId }),
         agent,
         cwd,
-        text: initialPrompt,
+        text: pilot
+          ? formatIntakePrompt(initialPrompt, createReqId, {
+              hasMcp: true,
+              behavior: experimental.rolePrompts.coordinator,
+            })
+          : initialPrompt,
         requestId: createReqId,
-        pierMcp: config.session.pierMcp ?? 'read-write',
+        pierMcp,
         ...(settings && { settings }),
-        pluginData: {
-          matters: {
-            matterId: matter.id,
-            role: 'coordinator',
-            contextMode: 'collaborate',
-          },
-        },
+        pluginData,
         ...(input.request !== undefined && { request: input.request }),
         callerSessionId: input.fromSessionId,
       });
@@ -586,6 +605,16 @@ export function registerMatterSuccessionHooks(
           '创建新一代主控会话失败，未返回有效会话 ID。',
           500,
         );
+      }
+
+      if (pilot && !(await store.getCoordinator(toSessionId))) {
+        await store.putCoordinator({
+          sessionId: toSessionId,
+          entryId: createReqId,
+          cwd,
+          hasMcp: true,
+          version: roleVersion(experimental),
+        });
       }
 
       // Step 3: Atomic coordinator handover (notify: false because Gen-N+1 already got its handover card).

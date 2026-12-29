@@ -6,6 +6,7 @@ import test from 'node:test';
 import type { Detail, PierEvent } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionSuccessionAdapter } from '@ai-pier/core/plugin';
 import { MattersStore } from '../src/store.ts';
+import { collaborationPrompt, type DispatchPrompt } from '../src/prompts.ts';
 import {
   DISTILL_PROMPT,
   DISTILL_PROMPT_EXTERNAL_ISOLATED,
@@ -39,6 +40,7 @@ async function setupAdapterHarness(
   const eventListeners = new Set<(event: PierEvent) => void>();
   const sentDistillPrompts: string[] = [];
   const createdInitialPrompts: string[] = [];
+  const dispatchPrompts = new WeakMap<object, DispatchPrompt>();
   const readCalls: Array<{ sessionId: string; recentTurns?: number }> = [];
   let registeredAdapter: SessionSuccessionAdapter | undefined;
 
@@ -131,19 +133,42 @@ async function setupAdapterHarness(
     async listSessions() {
       return { sessions: [], issues: [] };
     },
-    async createSession(input: { text: string }) {
-      createdInitialPrompts.push(input.text);
+    async createSession(input: { text: string; pluginData: object }) {
+      const prompt = dispatchPrompts.get(input.pluginData);
+      createdInitialPrompts.push(
+        prompt
+          ? collaborationPrompt(
+              input.text,
+              {
+                matterId: matter.id,
+                matterTitle: matter.title,
+                role: 'coordinator',
+                hasMcp: true,
+                ancestorTitles: [],
+                memoryKeys: [],
+              },
+              prompt,
+              false,
+            )
+          : input.text,
+      );
       return { sessionId: 'coord-2', turnId: 'turn-create' };
     },
   } as unknown as PierPluginServerHost;
 
-  registerMatterSuccessionHooks(host, store, {
-    scheduleFlush() {},
-  });
+  registerMatterSuccessionHooks(
+    host,
+    store,
+    {
+      scheduleFlush() {},
+    },
+    dispatchPrompts,
+  );
 
   assert.ok(registeredAdapter, 'matters succession adapter must be registered');
   return {
     matter,
+    store,
     adapter: registeredAdapter,
     sentDistillPrompts,
     createdInitialPrompts,
@@ -218,6 +243,30 @@ test('matters succession adapter sends isolated distill prompt when externalInpu
   assert.equal(res.fallbackSummaryUsed, false);
   assert.equal(h.sentDistillPrompts.length, 1);
   assert.equal(h.sentDistillPrompts[0], DISTILL_PROMPT_EXTERNAL_ISOLATED);
+});
+
+test('Pilot succession includes the current role once and keeps the successor enrolled', async (t) => {
+  const h = await setupAdapterHarness(t, { distillBehavior: 'complete' });
+  h.store.updateExperimentalSettings({
+    enabled: true,
+    autoGroupEnabled: true,
+    rolePrompts: { coordinator: '接班后继续简短汇报' },
+  });
+  h.store.putCoordinator({ sessionId: 'coord-1', entryId: 'previous', cwd: '/tmp', version: '1' });
+  const result = await h.adapter.execute({
+    fromSessionId: 'coord-1',
+    groupId: h.matter.id,
+    reason: 'manual',
+    requestId: 'pilot-succession',
+    distillBeforeCutover: false,
+  });
+  const successor = h.store.getCoordinator(result!.toSessionId);
+  const prompt = h.createdInitialPrompts[0]!;
+  assert.match(prompt, /你是用户主控/);
+  assert.equal(prompt.split('接班后继续简短汇报').length, 2);
+  assert.match(prompt, /guide:true/);
+  assert.ok(successor?.version);
+  assert.ok(prompt.includes(successor.entryId));
 });
 
 test('matters succession adapter returns skipped when distillBeforeCutover=false', async (t) => {

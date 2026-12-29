@@ -32,6 +32,7 @@ import {
   MattersClient,
   parseMatterEnvelope,
 } from '../plugins/matters/src/index.ts';
+import { parseExperimentalSettings } from '../plugins/matters/src/store-logic.ts';
 import { resolveReadOnlyDispatchPermissionMode } from '../plugins/matters/src/routes/dispatch.ts';
 
 async function git(cwd: string, ...args: string[]) {
@@ -210,7 +211,7 @@ test('unsupported explicit MCP fails before creating a managed worktree', async 
 test('disabled experiments keep ordinary prompts and inheritance, explicit modes are always read-only', async (t) => {
   const { repo, client, dispatch, launches, lead } = await fixture(t);
   await client.updateExperimentalSettings({
-    autoWorktreeEnabled: true,
+    autoGroupEnabled: true,
     dispatchProfiles: { work: { agent: 'other', provider: 'override' } },
     rolePrompts: { work: 'ignored' },
   });
@@ -533,6 +534,46 @@ for (const backend of ['SQLite', 'PGlite']) {
   });
 }
 
+test('retired worktree preference does not reset the other saved settings', () => {
+  const settings = {
+    enabled: true,
+    autoGroupEnabled: false,
+    dispatchProfiles: { review: { model: 'custom' } },
+    rolePrompts: { coordinator: 'Keep this' },
+  };
+  const old = JSON.stringify({ ...settings, autoWorktreeEnabled: true });
+  assert.deepEqual(parseExperimentalSettings(old), settings);
+});
+
+test('only an active Pilot Mode supervisor defaults to automatic worktree isolation', async (t) => {
+  const { repo, api, input, client, dispatch } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+  const entry = randomUUID();
+  const { sessionId } = await api.create('source', repo, 'Pilot', entry);
+  const { targetMatterId } = await client.routeIntake(entry, {
+    decision: 'create_matter',
+    title: 'Pilot',
+  });
+  const pilot = { matterId: targetMatterId!, supervisorSessionId: sessionId! };
+  const inferred = await dispatch({ matterId: pilot.matterId, supervisorSessionId: undefined });
+  assert.equal(inferred.delegation.supervisorSessionId, sessionId);
+  assert.equal(inferred.delegation.worktreeManaged, true);
+  assert.equal((await dispatch(pilot)).delegation.worktreeManaged, true);
+  assert.equal((await dispatch({ ...pilot, worktree: 'none' })).launch.cwd, repo);
+  assert.equal((await dispatch({ ...pilot, mode: 'plan' })).launch.cwd, repo);
+  assert.equal((await dispatch()).launch.cwd, repo);
+  await api.send(input.supervisorSessionId, 'Continue manually', randomUUID());
+  assert.equal((await dispatch()).launch.cwd, repo);
+  await client.updateExperimentalSettings({ autoGroupEnabled: false });
+  assert.equal((await dispatch(pilot)).launch.cwd, repo);
+  assert.equal((await dispatch({ ...pilot, worktree: 'create' })).delegation.worktreeManaged, true);
+  await client.updateExperimentalSettings({ autoGroupEnabled: true });
+  const exit = randomUUID();
+  await api.send(pilot.supervisorSessionId, 'Leave Pilot Mode', exit);
+  await client.routeIntake(exit, { decision: 'standalone' });
+  assert.equal((await dispatch(pilot)).launch.cwd, repo);
+});
+
 test('automatic copies isolate committed code, preserve subdirectories, and stay alive while a review uses them', async (t) => {
   const { repo, worktreeBase, client, dispatch } = await fixture(t);
   await mkdir(join(repo, 'sub'));
@@ -540,8 +581,7 @@ test('automatic copies isolate committed code, preserve subdirectories, and stay
   await git(repo, 'add', '.');
   await git(repo, 'commit', '-m', 'add subdirectory');
   await writeFile(join(repo, 'file.txt'), 'uncommitted');
-  await client.updateExperimentalSettings({ enabled: true, autoWorktreeEnabled: true });
-  const task = await dispatch({ cwd: join(repo, 'sub') });
+  const task = await dispatch({ cwd: join(repo, 'sub'), worktree: 'auto' });
   const d = task.delegation;
   assert.equal(d.worktreeManaged, true);
   assert.match(task.worktree!.warning!, /未提交改动/);
@@ -554,7 +594,7 @@ test('automatic copies isolate committed code, preserve subdirectories, and stay
   assert.equal(task.launch.cwd, d.cwd);
   assert.equal(await git(path, 'status', '--porcelain'), '');
   assert.equal((await dispatch({ worktree: 'none' })).launch.cwd, repo);
-  const nested = await dispatch({ cwd: path });
+  const nested = await dispatch({ cwd: path, worktree: 'auto' });
   assert.equal(nested.delegation.worktreeManaged, false);
   assert.equal(nested.launch.cwd, path);
   await client.cancelDelegation(nested.delegation.id);
@@ -726,8 +766,7 @@ test('uncertain delivery and failed binding preserve a potentially live checkout
 
 test('Web delegation bar starts collapsed, supports takeover and resume, then cleans up a completed worktree', async (t) => {
   const { baseUrl, journal, client, dispatch, repo } = await fixture(t);
-  await client.updateExperimentalSettings({ enabled: true, autoWorktreeEnabled: true });
-  const { delegation } = await dispatch();
+  const { delegation } = await dispatch({ worktree: 'auto' });
   const browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
   });

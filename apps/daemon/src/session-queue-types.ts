@@ -47,6 +47,7 @@ export interface StoredQueuedMessagePayload {
   fromSessionId?: string;
   replyMode?: PeerMessageReplyMode;
   isHumanSend: boolean;
+  localAdminInput?: boolean;
   archiveScope?: string;
   sender: QueuedMessageSender;
   digest: string;
@@ -287,6 +288,7 @@ export function parseQueuePayload(raw: string): StoredQueuedMessagePayload {
     ...(typeof parsed.fromSessionId === 'string' && { fromSessionId: parsed.fromSessionId }),
     ...(parsed.replyMode && { replyMode: parsed.replyMode }),
     isHumanSend: parsed.isHumanSend === true,
+    ...(parsed.localAdminInput === true && { localAdminInput: true }),
     ...(typeof parsed.archiveScope === 'string' && { archiveScope: parsed.archiveScope }),
     sender: parsed.sender ?? { kind: 'system' },
     digest: typeof parsed.digest === 'string' ? parsed.digest : '',

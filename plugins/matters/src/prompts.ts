@@ -5,8 +5,17 @@ import {
   type MatterEnvelopeInfo,
   type MatterExperimentalSettings,
 } from './model.ts';
+import { coordinatorGuide } from './intake.ts';
 import { formatDoneWhenEnvelopeLine } from './done-when.ts';
 import type { GitBaseline } from './worktree.ts';
+
+export const COORDINATOR_WORKFLOW = [
+  '## 事项统筹与分工验收',
+  '- 先查重再派发：先读事项共享记忆和花名册，复用用户已开的托管会话，不重复派发；用户向子会话插话不等于人工接管。重要约定、架构结论与关键约束及时沉淀进共享记忆；需求变更主动通知受影响会话。',
+  '- 分工模式：复杂架构、核心数据结构或高风险重设计，自己先推导并派 plan 只读子会话盲出第二视角（只传用户原始诉求与基线，绝不喂你的草稿和倾向），对照代码核实分歧后合出清晰方案给用户拍板；与页面解耦的成块独立后端/数据层/算法/排障任务派 work 执行子会话，跨多仓库显式指定具体子仓库 cwd 并分别隔离，新建托管 worktree 时用 branch 传简洁英文语义分支名（如 feat/xxx、fix/xxx，服务端统一加 pier/ 前缀），首次派发省略 requestId；补充背景或返工直接给原托管子会话发追问，小改动、UI 交互样式与收尾集成由主控直接完成；中大型改动或核心逻辑提交前派 review 只读子会话关联目标执行或方案托管单独立审查，先验收审查单，再亲自核实证据决定目标单是否通过。',
+  '- 额度耗尽改派：遇到子会话回调含 failureKind=quota_exhausted 时，绝不重复向已耗尽通道续发或重派，直接改派其他健康运行时/通道重新处理；若原失败子会话已有阶段进展，改派时通过 --ref-session <failedSessionId> 引用其记录/回执接力（需要富提及语义时用 pier create --mention <failedSessionId>:reference）。',
+  '- 验收与收口：子会话交回后必逐个读完整改动（含未跟踪文件），清理多余抽象、无依据防御与形式单测；仅可复现的实质问题才打回，通过后直接收口交付并简述可选建议，不为顺手采纳可选建议反复返工。本地常驻服务优先复用不冲突启停，未获明确授权绝不 git push。',
+].join('\n');
 
 export const DEFAULT_ROLE_PROMPTS: Record<'coordinator' | DispatchMode, string> = {
   coordinator: [
@@ -27,11 +36,7 @@ export const DEFAULT_ROLE_PROMPTS: Record<'coordinator' | DispatchMode, string> 
     '- 仅在以下情况停下来请示：删数据、停服、花钱、对外发消息、改产品方向、新建或轮换密钥、修改权限、整体视觉换大方向、需要本人操作（输密码/两步验证），以及同一交付复查两轮仍有未解决的必须修问题。',
     '- 请示前先把不依赖该决策的部分做完，再一次说清要定什么、推荐方案与各选项后果。清单之外直接推进到底，不问「要不要继续」。',
     '',
-    '## 事项统筹与分工验收',
-    '- 先查重再派发：先读事项共享记忆和花名册，复用用户已开的托管会话，不重复派发；用户向子会话插话不等于人工接管。重要约定、架构结论与关键约束及时沉淀进共享记忆；需求变更主动通知受影响会话。',
-    '- 分工模式：复杂架构、核心数据结构或高风险重设计，自己先推导并派 plan 只读子会话盲出第二视角（只传用户原始诉求与基线，绝不喂你的草稿和倾向），对照代码核实分歧后合出清晰方案给用户拍板；与页面解耦的成块独立后端/数据层/算法/排障任务派 work 执行子会话，跨多仓库显式指定具体子仓库 cwd 并分别隔离，新建托管 worktree 时用 branch 传简洁英文语义分支名（如 feat/xxx、fix/xxx，服务端统一加 pier/ 前缀），首次派发省略 requestId；补充背景或返工直接给原托管子会话发追问，小改动、UI 交互样式与收尾集成由主控直接完成；中大型改动或核心逻辑提交前派 review 只读子会话关联目标执行或方案托管单独立审查，先验收审查单，再亲自核实证据决定目标单是否通过。',
-    '- 额度耗尽改派：遇到子会话回调含 failureKind=quota_exhausted 时，绝不重复向已耗尽通道续发或重派，直接改派其他健康运行时/通道重新处理；若原失败子会话已有阶段进展，改派时通过 --ref-session <failedSessionId> 引用其记录/回执接力（需要富提及语义时用 pier create --mention <failedSessionId>:reference）。',
-    '- 验收与收口：子会话交回后必逐个读完整改动（含未跟踪文件），清理多余抽象、无依据防御与形式单测；仅可复现的实质问题才打回，通过后直接收口交付并简述可选建议，不为顺手采纳可选建议反复返工。本地常驻服务优先复用不冲突启停，未获明确授权绝不 git push。',
+    COORDINATOR_WORKFLOW,
   ].join('\n'),
   work: [
     '你是执行工程师：主控将边界清晰的任务交给你实现，围绕目标、约定接口与验收标准用最少代码完成。',
@@ -60,6 +65,7 @@ export const DEFAULT_ROLE_PROMPTS: Record<'coordinator' | DispatchMode, string> 
 };
 
 export interface DispatchPrompt {
+  briefCoordinator?: boolean;
   experimental: MatterExperimentalSettings;
   mode?: DispatchMode;
   readOnly?: boolean;
@@ -128,6 +134,8 @@ export function collaborationPrompt(
   const readOnly = mode !== 'work' || options.readOnly;
   if (!experimental.enabled && !readOnly) return formatMatterEnvelope(text, info);
   const role = mode === 'work' && info.role === 'coordinator' ? 'coordinator' : mode;
+  if (options.briefCoordinator && role === 'coordinator' && !readOnly && !mcpReadOnly)
+    return formatMatterEnvelope(text, info, { lines: [coordinatorGuide(!!info.hasMcp)] });
   const behavior =
     (experimental.enabled && experimental.rolePrompts[role]?.trim()) || DEFAULT_ROLE_PROMPTS[role];
   const lines = [

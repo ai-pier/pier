@@ -90,6 +90,7 @@ export type MatterGrantRow = {
 };
 
 export type BindingRow = {
+  focused?: boolean | number;
   session_id: string;
   matter_id: string;
   role: string;
@@ -277,6 +278,7 @@ export interface MatterMemoryStoreLike {
 }
 
 export interface IntakePlacement {
+  reuse?: boolean;
   parentId?: string | null;
   summary: string;
   roots: Pick<MatterProjectRoot, 'rootKey' | 'displayPath'>[];
@@ -298,12 +300,23 @@ export interface MattersStoreLike {
   removeProjectRoot(matterId: string, rootKey: string): MaybePromise<boolean>;
   listRootBindingsByRootKey(rootKey: string): MaybePromise<MatterRootBinding[]>;
   getIntake(requestId: string): MaybePromise<MatterIntakeRecord | undefined>;
+  getCoordinator(
+    ref: string,
+  ): MaybePromise<import('./store-intake.ts').CoordinatorState | undefined>;
+  putCoordinator(state: import('./store-intake.ts').CoordinatorState): MaybePromise<void>;
+  claimedCoordinators(): MaybePromise<import('./store-intake.ts').CoordinatorState[]>;
+  sessionBindings(sessionId: string): MaybePromise<MatterSessionBinding[]>;
+  sessionIntakes(sessionId: string, pendingOnly?: boolean): MaybePromise<MatterIntakeRecord[]>;
   getSessionIntake(sessionId: string): MaybePromise<MatterIntakeRecord | undefined>;
   listActiveIntakes(): MaybePromise<MatterIntakeRecord[]>;
   removeEmptyIntake(requestId: string, updatedAt: string): MaybePromise<void>;
   listPendingIntakes(): MaybePromise<MatterIntakeRecord[]>;
   listPendingWakeupIntakes(): MaybePromise<MatterIntakeRecord[]>;
-  startIntake(requestId: string, cwd: string): MaybePromise<MatterIntakeRecord>;
+  startIntake(
+    requestId: string,
+    cwd: string,
+    initialRoleVersion?: string,
+  ): MaybePromise<MatterIntakeRecord>;
   saveIntake(
     record: MatterIntakeRecord,
     placement?: IntakePlacement,
@@ -354,7 +367,7 @@ export interface MattersStoreLike {
     id: string,
     guard: AtomicUndoDeleteGuard,
   ): MaybePromise<AtomicUndoDeleteResult>;
-  getBinding(sessionId: string): MaybePromise<MatterSessionBinding | undefined>;
+  getBinding(sessionId: string, matterId?: string): MaybePromise<MatterSessionBinding | undefined>;
   listBindings(matterId?: string): MaybePromise<MatterSessionBinding[]>;
   assignSession(
     matterId: string,
@@ -417,7 +430,7 @@ export interface MattersStoreLike {
   revokeMatterGrant(matterId: string, grantId: string): MaybePromise<boolean>;
   unassignSessionWithDetails(
     sessionId: string,
-    options?: { cancelDelegations?: boolean },
+    options?: { cancelDelegations?: boolean; matterId?: string },
   ): MaybePromise<{
     unbound: boolean;
     matterId?: string;
@@ -425,7 +438,7 @@ export interface MattersStoreLike {
   }>;
   unassignSession(
     sessionId: string,
-    options?: { cancelDelegations?: boolean },
+    options?: { cancelDelegations?: boolean; matterId?: string },
   ): MaybePromise<boolean>;
   effectiveMemory(matterId: string): MaybePromise<EffectiveMatterMemory>;
   createMemory(matterId: string, input: CreateMatterMemoryInput): MaybePromise<MatterMemoryEntry>;

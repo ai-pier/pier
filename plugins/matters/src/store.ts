@@ -1,5 +1,10 @@
 import {
   intakeSQL,
+  coordinatorColumns,
+  coordinatorValues,
+  readCoordinator,
+  requireSingle,
+  type CoordinatorState,
   manualOverrideSQL,
   mapIntake,
   mapRoot,
@@ -422,6 +427,43 @@ export class SqliteMatterMemoryStore implements MatterMemoryStore {
   }
 }
 
+// SQLite cannot drop an inline UNIQUE or replace a primary key. Preserve every
+// column (including older installations' column order), index and root reference.
+function migrateCoordinatorKeys(db: DatabaseSync) {
+  db.exec('PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE');
+  try {
+    for (const name of ['matter_sessions', 'matter_intakes']) {
+      const schema = db
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE tbl_name=? AND sql IS NOT NULL ORDER BY (type='table') DESC",
+        )
+        .all(name);
+      const [table, ...indexes] = schema;
+      const ddl = String(table.sql).replace(name, name + '_new');
+      const next =
+        name === 'matter_sessions'
+          ? ddl
+              .replace(/\bsession_id\s+TEXT\s+PRIMARY KEY/i, 'session_id TEXT NOT NULL')
+              .replace(/\)\s*$/, ', PRIMARY KEY(session_id,matter_id))')
+          : ddl.replace(/\bsession_id\s+TEXT\s+UNIQUE/i, 'session_id TEXT');
+      if (next === ddl && name === 'matter_intakes') continue;
+      if (next === ddl) throw new Error('Unexpected schema for ' + name);
+      db.exec(next);
+      db.exec(`INSERT INTO ${name}_new SELECT * FROM ${name};
+        DROP TABLE ${name}; ALTER TABLE ${name}_new RENAME TO ${name};`);
+      for (const index of indexes) db.exec(String(index.sql));
+    }
+    db.exec('ALTER TABLE matter_sessions ADD COLUMN focused INTEGER NOT NULL DEFAULT 1');
+    if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Invalid matter references');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  } finally {
+    db.exec('PRAGMA foreign_keys=ON');
+  }
+}
+
 export class MattersStore {
   readonly callbackReleases = new CallbackReleases();
   private readonly db: DatabaseSync;
@@ -467,15 +509,16 @@ export class MattersStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS matter_grants_matter ON matter_grants(matter_id);
+      CREATE TABLE IF NOT EXISTS matter_coordinators (${coordinatorColumns});
       CREATE TABLE IF NOT EXISTS matter_sessions (
-        session_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL, focused INTEGER NOT NULL DEFAULT 1,
         matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
         role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('member','coordinator')),
         context_mode TEXT NOT NULL DEFAULT 'organize' CHECK(context_mode IN ('organize','collaborate')),
         introduced_signature TEXT,
         introduced_request_id TEXT,
         joined_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL, PRIMARY KEY(session_id,matter_id)
       );
       CREATE INDEX IF NOT EXISTS matter_sessions_matter ON matter_sessions(matter_id);
       CREATE TABLE IF NOT EXISTS matter_memory (
@@ -519,7 +562,7 @@ export class MattersStore {
       );
       CREATE INDEX IF NOT EXISTS matter_root_lookup ON matter_project_roots(root_key);
       CREATE TABLE IF NOT EXISTS matter_intakes (
-        request_id TEXT PRIMARY KEY, session_id TEXT UNIQUE, cwd TEXT NOT NULL, root_key TEXT,
+        request_id TEXT PRIMARY KEY, session_id TEXT, cwd TEXT NOT NULL, root_key TEXT, initial_role_version TEXT,
         decision TEXT, pending_json TEXT, target_matter_id TEXT, duplicate_session_id TEXT,
         created_matter_id TEXT, created_title TEXT, created_summary TEXT, suggestion_json TEXT, suggestion_shown_at TEXT,
         suggestion_dismissed_at TEXT, undone_at TEXT, locked_standalone INTEGER NOT NULL DEFAULT 0,
@@ -549,6 +592,8 @@ export class MattersStore {
       );`);
     // Safe idempotent migration for pre-existing matters.sqlite databases.
     const intakeCols = this.db.prepare("PRAGMA table_info('matter_intakes')").all();
+    if (!intakeCols.some((c) => c.name === 'initial_role_version'))
+      this.db.exec('ALTER TABLE matter_intakes ADD COLUMN initial_role_version TEXT');
     if (!intakeCols.some((c) => c.name === 'created_summary')) {
       this.db.exec('ALTER TABLE matter_intakes ADD COLUMN created_summary TEXT');
     }
@@ -641,6 +686,11 @@ export class MattersStore {
       if (!bindingCols.has(name))
         this.db.exec(`ALTER TABLE matter_sessions ADD COLUMN ${name} ${type}`);
     }
+    if (!bindingCols.has('focused')) migrateCoordinatorKeys(this.db);
+    this.db
+      .exec(`CREATE UNIQUE INDEX IF NOT EXISTS matter_session_focus ON matter_sessions(session_id) WHERE focused;
+      CREATE INDEX IF NOT EXISTS matter_coordinator_claim ON matter_coordinators(claim_id) WHERE claim_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS matter_intakes_session ON matter_intakes(session_id,created_at DESC)`);
     this.db
       .prepare(
         `UPDATE matter_sessions
@@ -811,8 +861,29 @@ export class MattersStore {
     const row = this.db.prepare('SELECT * FROM matter_intakes WHERE request_id=?').get(requestId);
     return row && mapIntake(row);
   }
+  getCoordinator(ref: string) {
+    return readCoordinator(this.db.prepare(sql.coordinator).get({ $1: ref }));
+  }
+  putCoordinator(state: CoordinatorState) {
+    const [session, entry, input, claim, json] = coordinatorValues(state);
+    this.db
+      .prepare(sql.putCoordinator)
+      .run({ $1: session, $2: entry, $3: input, $4: claim, $5: json });
+  }
+  claimedCoordinators() {
+    return this.db
+      .prepare(sql.claimed)
+      .all()
+      .map((row) => readCoordinator(row)!);
+  }
+  sessionIntakes(sessionId: string, pendingOnly = false) {
+    return this.db
+      .prepare(pendingOnly ? sql.activePending : sql.sessionIntakes)
+      .all({ $1: sessionId })
+      .map(mapIntake);
+  }
   getSessionIntake(sessionId: string) {
-    const row = this.db.prepare('SELECT * FROM matter_intakes WHERE session_id=?').get(sessionId);
+    const row = this.db.prepare(sql.sessionIntakes + ' LIMIT 1').get({ $1: sessionId });
     return row && mapIntake(row);
   }
   listActiveIntakes() {
@@ -827,8 +898,15 @@ export class MattersStore {
   listPendingWakeupIntakes() {
     return this.db.prepare(sql.wakeups).all().map(mapIntake);
   }
-  startIntake(requestId: string, cwd: string) {
-    this.db.prepare(sql.start).run({ $1: requestId, $2: cwd, $3: new Date().toISOString() });
+  startIntake(requestId: string, cwd: string, initialRoleVersion?: string) {
+    this.db
+      .prepare(sql.start)
+      .run({
+        $1: requestId,
+        $2: cwd,
+        $3: new Date().toISOString(),
+        $4: initialRoleVersion ?? null,
+      });
     const record = this.getIntake(requestId)!;
     if (record.cwd !== cwd) stale();
     return record;
@@ -865,6 +943,11 @@ export class MattersStore {
             $4: placement.parentId ?? null,
             $5: updatedAt,
           });
+        this.db.prepare(sql.unfocus).run({ $1: sessionId! });
+        if (placement.reuse) {
+          if (!this.db.prepare(sql.focus).get({ $1: sessionId!, $2: targetMatterId! })) stale();
+          return saved;
+        }
         if (
           !this.db
             .prepare(sql.bind)
@@ -886,7 +969,14 @@ export class MattersStore {
   undoIntake(record: MatterIntakeRecord) {
     return this.transaction(() => {
       const i = requireUndoable(this.db.prepare(sql.canUndo).get({ $1: record.requestId }));
-      this.db.prepare('DELETE FROM matter_sessions WHERE session_id=?').run(i.sessionId!);
+      this.db
+        .prepare('DELETE FROM matter_sessions WHERE session_id=? AND matter_id=?')
+        .run(i.sessionId!, i.targetMatterId!);
+      this.db
+        .prepare(
+          `UPDATE matter_sessions SET focused=TRUE WHERE session_id=? AND matter_id=(SELECT matter_id FROM matter_sessions WHERE session_id=? ORDER BY focused DESC, joined_at DESC LIMIT 1)`,
+        )
+        .run(i.sessionId!, i.sessionId!);
       this.db.prepare(sql.unlink).run({ $1: i.requestId });
       this.db.prepare(sql.transfer).run({ $1: i.requestId, $2: i.targetMatterId! });
       this.db.prepare(sql.cleanup).run({ $1: i.requestId, $2: i.targetMatterId! });
@@ -1128,6 +1218,9 @@ export class MattersStore {
             .get(id),
         );
       }
+      if (current.status !== 'archived' && input.status === 'archived')
+        for (const row of this.db.prepare(sql.archivedFocus).all({ $1: id }))
+          this.db.prepare(sql.refocus).run({ $1: row.session_id, $2: id });
       const v = prepareUpdateMatterValues(current, input);
       const reparented = v.parentId !== current.parentId;
       if (reparented) {
@@ -1217,10 +1310,25 @@ export class MattersStore {
     return result;
   }
 
-  getBinding(sessionId: string): MatterSessionBinding | undefined {
-    const row = this.db
-      .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
-      .get(sessionId) as BindingRow | undefined;
+  sessionBindings(sessionId: string) {
+    return (
+      this.db
+        .prepare(
+          'SELECT * FROM matter_sessions WHERE session_id=? ORDER BY focused DESC, joined_at DESC',
+        )
+        .all(sessionId) as unknown as BindingRow[]
+    ).map(mapBinding);
+  }
+  getBinding(sessionId: string, matterId?: string): MatterSessionBinding | undefined {
+    const row = (
+      matterId
+        ? this.db
+            .prepare('SELECT * FROM matter_sessions WHERE session_id=? AND matter_id=?')
+            .get(sessionId, matterId)
+        : this.db
+            .prepare('SELECT * FROM matter_sessions WHERE session_id=? AND focused')
+            .get(sessionId)
+    ) as BindingRow | undefined;
     return row ? mapBinding(row) : undefined;
   }
 
@@ -1243,6 +1351,7 @@ export class MattersStore {
     this.db.exec(ownTx ? 'BEGIN IMMEDIATE' : 'SAVEPOINT matters_assign_session');
     try {
       this.requireMatter(matterId);
+      requireSingle(this.sessionBindings(sessionId).length);
       this.markIntakeManualOverride(sessionId);
       const prevRow = this.db
         .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
@@ -1268,7 +1377,7 @@ export class MattersStore {
         .prepare(
           `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, pending_hint_addon, handed_over_to, receipt_json, joined_at, updated_at)
            VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-           ON CONFLICT(session_id) DO UPDATE SET
+           ON CONFLICT(session_id) WHERE focused DO UPDATE SET
              matter_id = excluded.matter_id,
              role = excluded.role,
              context_mode = excluded.context_mode,
@@ -1323,6 +1432,7 @@ export class MattersStore {
     const ownTx = !this.db.isTransaction;
     this.db.exec(ownTx ? 'BEGIN IMMEDIATE' : 'SAVEPOINT matters_session_index');
     try {
+      requireSingle(this.sessionBindings(sessionId).length);
       const binding = this.getBinding(sessionId);
       if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
       if (input.expectedMatterId && binding.matterId !== input.expectedMatterId) {
@@ -1394,13 +1504,17 @@ export class MattersStore {
 
   recordSessionDigest(sessionId: string, digest: string) {
     const result = this.db
-      .prepare('UPDATE matter_sessions SET last_digest=?,updated_at=? WHERE session_id=?')
+      .prepare(
+        'UPDATE matter_sessions SET last_digest=?,updated_at=? WHERE session_id=? AND focused',
+      )
       .run(digest.slice(0, matterLimits.sessionDigestChars), new Date().toISOString(), sessionId);
     if (result.changes) this.touch();
   }
 
   recordSessionReply(sessionId: string, replyAt: string, preview: string): boolean {
-    const existing = this.getBinding(sessionId);
+    const links = this.sessionBindings(sessionId);
+    if (links.length > 1) return false;
+    const existing = links[0];
     if (!existing) return false;
     const cleanAt = replyAt.trim();
     const cleanPreview = preview.trim().slice(0, matterLimits.replyPreviewChars);
@@ -1429,7 +1543,7 @@ export class MattersStore {
   } {
     const row = this.db
       .prepare(
-        'SELECT introduced_signature, introduced_request_id, pending_hint_addon FROM matter_sessions WHERE session_id = ?',
+        'SELECT introduced_signature, introduced_request_id, pending_hint_addon FROM matter_sessions WHERE session_id = ? AND focused',
       )
       .get(sessionId) as
       | {
@@ -1450,9 +1564,9 @@ export class MattersStore {
       .prepare(
         `UPDATE matter_sessions
          SET introduced_signature = ?, introduced_request_id = ?, pending_hint_addon = NULL, updated_at = ?
-         WHERE session_id = ?`,
+         WHERE session_id = ? AND matter_id = ?`,
       )
-      .run(signature, requestId, new Date().toISOString(), sessionId);
+      .run(signature, requestId, new Date().toISOString(), sessionId, signature.split(':')[0]);
     if (Number(res.changes) > 0) this.touch();
   }
 
@@ -1554,22 +1668,29 @@ export class MattersStore {
 
   unassignSessionWithDetails(
     sessionId: string,
-    options: { cancelDelegations?: boolean } = {},
+    options: { cancelDelegations?: boolean; matterId?: string } = {},
   ): { unbound: boolean; matterId?: string; cancelledDelegations: MatterDelegation[] } {
     const cancelDelegations = options.cancelDelegations !== false;
-    const binding = this.getBinding(sessionId);
+    const binding = this.getBinding(sessionId, options.matterId);
     if (!binding) {
-      this.markIntakeManualOverride(sessionId);
+      if (!options.matterId) this.markIntakeManualOverride(sessionId);
       return { unbound: false, cancelledDelegations: [] };
     }
     const now = new Date().toISOString();
     let cancelledIds: string[] = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.markIntakeManualOverride(sessionId);
+      const count = this.sessionBindings(sessionId).length;
+      if (!options.matterId) requireSingle(count);
+      if (count === 1) this.markIntakeManualOverride(sessionId);
+      else
+        this.db
+          .prepare(manualOverrideSQL(sqliteTables.intakes, 'session_id=$1 AND target_matter_id=$2'))
+          .run({ $1: sessionId, $2: binding.matterId });
       const res = this.db
-        .prepare('DELETE FROM matter_sessions WHERE session_id = ?')
-        .run(sessionId);
+        .prepare('DELETE FROM matter_sessions WHERE session_id=? AND matter_id=?')
+        .run(sessionId, binding.matterId);
+      if (count > 1) this.db.prepare(sql.refocus).run({ $1: sessionId, $2: binding.matterId });
       if (Number(res.changes) === 0) {
         this.db.exec('COMMIT');
         return { unbound: false, cancelledDelegations: [] };
@@ -1628,7 +1749,10 @@ export class MattersStore {
     return { unbound: true, matterId: binding.matterId, cancelledDelegations };
   }
 
-  unassignSession(sessionId: string, options?: { cancelDelegations?: boolean }): boolean {
+  unassignSession(
+    sessionId: string,
+    options?: { cancelDelegations?: boolean; matterId?: string },
+  ): boolean {
     return this.unassignSessionWithDetails(sessionId, options).unbound;
   }
 
@@ -1850,7 +1974,7 @@ export class MattersStore {
         ...dispatchValues(input),
       );
     // Ensure supervisor is marked coordinator in its matter (if unbound, bind to this matter as coordinator).
-    const supBinding = this.getBinding(supervisor);
+    const supBinding = this.getBinding(supervisor, matter.id) ?? this.getBinding(supervisor);
     if (!supBinding) {
       this.assignSession(matter.id, {
         sessionId: supervisor,
@@ -2180,7 +2304,7 @@ export class MattersStore {
     try {
       const supRow = this.db
         .prepare(
-          'SELECT role, work_state, handed_over_to FROM matter_sessions WHERE session_id = ?',
+          'SELECT role, work_state, handed_over_to FROM matter_sessions WHERE session_id = ? AND focused',
         )
         .get(batch.supervisor) as
         | { role: string; work_state: string; handed_over_to: string | null }

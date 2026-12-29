@@ -6,6 +6,7 @@ import { mapMatter } from './store-logic.ts';
 
 export const sqliteTables = {
   intakes: 'matter_intakes',
+  coordinators: 'matter_coordinators',
   projectRoots: 'matter_project_roots',
   intakeRoots: 'matter_intake_roots',
   matters: 'matters',
@@ -14,6 +15,39 @@ export const sqliteTables = {
   grants: 'matter_grants',
   delegations: 'matter_delegations',
 };
+// One bounded record per human-facing session. No transcript or prompt text is stored.
+export interface CoordinatorState {
+  sessionId: string;
+  entryId: string;
+  cwd: string;
+  inputId?: string;
+  optedOut?: boolean;
+  hasMcp?: boolean;
+  version?: string;
+  compacted?: number;
+  boundary?: string;
+  covered?: number;
+  reminded?: string;
+  claim?: { requestId: string; version?: string; through?: number; reminder?: string };
+}
+export const coordinatorColumns = `session_id TEXT PRIMARY KEY, entry_id TEXT NOT NULL UNIQUE,
+  input_id TEXT UNIQUE, claim_id TEXT, state_json TEXT NOT NULL`;
+export function coordinatorValues(state: CoordinatorState) {
+  return [
+    state.sessionId,
+    state.entryId,
+    state.inputId ?? null,
+    state.claim?.requestId ?? null,
+    JSON.stringify(state),
+  ];
+}
+export function readCoordinator(row?: Row): CoordinatorState | undefined {
+  return row && JSON.parse(String(row.state_json));
+}
+export function requireSingle(count: number) {
+  if (count > 1)
+    throw new PierError('ambiguous_binding', '该会话已关联多个事项，请指定目标事项。', 409);
+}
 type Tables = typeof sqliteTables;
 type Row = Record<string, unknown>;
 export function mapRoot(row: Row): MatterProjectRoot {
@@ -48,6 +82,7 @@ export function mapIntake(row: Row): MatterIntakeRecord {
   };
   for (const [field, column] of Object.entries({
     sessionId: 'session_id',
+    initialRoleVersion: 'initial_role_version',
     rootKey: 'root_key',
     decision: 'decision',
     targetMatterId: 'target_matter_id',
@@ -90,7 +125,7 @@ function undoable(t: Tables) {
       WHERE s.session_id=i.session_id AND s.matter_id=i.target_matter_id AND m.status='active'
         AND s.role='coordinator' AND s.context_mode='collaborate' AND s.work_state='active'
         AND s.handed_over_to IS NULL AND s.indexed_by='intake' AND s.indexed_at=s.joined_at)
-    AND NOT EXISTS(SELECT 1 FROM ${t.delegations} d WHERE d.supervisor_session_id=i.session_id OR d.child_session_id=i.session_id)
+    AND NOT EXISTS(SELECT 1 FROM ${t.delegations} d WHERE d.matter_id=i.target_matter_id AND (d.supervisor_session_id=i.session_id OR d.child_session_id=i.session_id))
     AND NOT EXISTS(SELECT 1 FROM ${t.memory} e WHERE e.matter_id=i.target_matter_id AND (e.updated_by=i.session_id OR (e.updated_by IS NULL AND e.updated_at>=i.created_at)))
     AND ((i.decision='join_as_coordinator' AND i.created_matter_id IS NULL) OR
       (i.decision='create_matter' AND i.created_matter_id=i.target_matter_id
@@ -108,6 +143,23 @@ function undoable(t: Tables) {
 export function intakeSQL(t: Tables) {
   const eligible = undoable(t);
   return {
+    coordinator: `SELECT state_json FROM ${t.coordinators} WHERE session_id=$1 OR entry_id=$1 OR input_id=$1`,
+    putCoordinator: `INSERT INTO ${t.coordinators} (session_id,entry_id,input_id,claim_id,state_json)
+      VALUES ($1,$2,$3,$4,$5) ON CONFLICT(session_id) DO UPDATE SET entry_id=excluded.entry_id,input_id=excluded.input_id,claim_id=excluded.claim_id,state_json=excluded.state_json`,
+    claimed: `SELECT state_json FROM ${t.coordinators} WHERE claim_id IS NOT NULL`,
+    sessionIntakes: `SELECT * FROM ${t.intakes} WHERE session_id=$1 ORDER BY created_at DESC, updated_at DESC`,
+    activePending: `SELECT * FROM ${t.intakes} WHERE session_id=$1 AND NOT manual_override AND NOT locked_standalone AND undone_at IS NULL AND suggestion_dismissed_at IS NULL AND decision IN ('suggest_only','duplicate_in_progress') ORDER BY created_at DESC`,
+    archivedFocus: `UPDATE ${t.sessions} SET focused=FALSE WHERE matter_id=$1 AND focused AND EXISTS(
+       SELECT 1 FROM ${t.sessions} s JOIN ${t.matters} m ON m.id=s.matter_id
+       WHERE s.session_id=${t.sessions}.session_id AND s.matter_id<>$1 AND s.role='coordinator' AND s.work_state='active' AND m.status='active') RETURNING session_id`,
+    refocus: `UPDATE ${t.sessions} SET focused=TRUE WHERE session_id=$1 AND matter_id=(
+       SELECT s.matter_id FROM ${t.sessions} s JOIN ${t.matters} m ON m.id=s.matter_id
+       WHERE s.session_id=$1 AND s.matter_id<>$2 AND s.role='coordinator' AND s.work_state='active' AND m.status='active'
+       ORDER BY s.focused DESC,s.joined_at DESC LIMIT 1)`,
+    unfocus: `UPDATE ${t.sessions} SET focused=FALSE WHERE session_id=$1 AND focused`,
+    focus: `UPDATE ${t.sessions} SET focused=TRUE WHERE session_id=$1 AND matter_id=$2
+      AND role='coordinator' AND work_state='active' AND context_mode='collaborate'
+      AND EXISTS(SELECT 1 FROM ${t.matters} WHERE id=$2 AND status='active') RETURNING *`,
     members: `SELECT * FROM ${t.sessions} WHERE matter_id=$1 AND work_state='active' AND context_mode='collaborate'
       ORDER BY role ASC, updated_at DESC LIMIT 50`,
     roots: `SELECT * FROM ${t.projectRoots} WHERE matter_id=$1 ORDER BY added_at,root_key`,
@@ -121,7 +173,7 @@ export function intakeSQL(t: Tables) {
     bindings: `SELECT m.*,r.added_by_request_id, EXISTS(SELECT 1 FROM ${t.intakes} i WHERE i.created_matter_id=m.id) AS created_by_intake
       FROM ${t.projectRoots} r JOIN ${t.matters} m ON m.id=r.matter_id WHERE r.root_key=$1 AND m.status='active'
       ORDER BY (r.added_by_request_id IS NULL) DESC, created_by_intake ASC, m.updated_at DESC LIMIT 21`,
-    start: `INSERT INTO ${t.intakes} (request_id,cwd,created_at,updated_at) VALUES ($1,$2,$3,$3) ON CONFLICT DO NOTHING`,
+    start: `INSERT INTO ${t.intakes} (request_id,cwd,created_at,updated_at,initial_role_version) VALUES ($1,$2,$3,$3,$4) ON CONFLICT DO NOTHING`,
     active: `SELECT i.*, (${eligible}) AS can_undo FROM ${t.intakes} i WHERE NOT i.manual_override AND i.undone_at IS NULL AND i.decision IS NOT NULL
       AND (i.pending_wakeup_json IS NOT NULL OR (i.session_id IS NOT NULL
         AND NOT i.locked_standalone AND i.suggestion_dismissed_at IS NULL
@@ -143,7 +195,7 @@ export function intakeSQL(t: Tables) {
         SELECT 1 FROM ${t.matters} WHERE id=$4 AND status='active')`,
     bind: `INSERT INTO ${t.sessions} (session_id,matter_id,role,context_mode,summary,indexed_by,indexed_at,indexed_session_updated_at,joined_at,updated_at)
       SELECT $1,id,'coordinator','collaborate',$3,'intake',$4,$4,$4,$4 FROM ${t.matters} WHERE id=$2 AND status='active'
-      ON CONFLICT(session_id) DO NOTHING RETURNING session_id`,
+      ON CONFLICT DO NOTHING RETURNING session_id`,
     unlink: `DELETE FROM ${t.intakeRoots} WHERE request_id=$1`,
     // Transfer provenance when another intake still uses this root. A manual root has no owner.
     transfer: `UPDATE ${t.projectRoots} AS r SET added_by_request_id=COALESCE(

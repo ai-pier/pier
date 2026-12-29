@@ -1,4 +1,5 @@
 import {
+  isReadOnlyPermissionMode,
   PierError,
   type Detail,
   type QueuedMessage,
@@ -46,6 +47,7 @@ export interface QueuedDispatchDeps {
     requestId: string;
     pierMcp?: Detail['session']['pierMcp'];
     isHumanSend: boolean;
+    localAdminInput?: boolean;
   }): Promise<{ text: string; onDelivered: Array<() => void | Promise<void>> }>;
   emitHumanSend(event: HumanSendLifecycleEvent): void;
   humanSendLifecycleListeners: ReadonlySet<(event: HumanSendLifecycleEvent) => void>;
@@ -223,6 +225,12 @@ export async function dispatchQueuedRow(
       requestId,
       pierMcp: probedDetail?.session.pierMcp,
       isHumanSend: payload.isHumanSend,
+      localAdminInput:
+        payload.localAdminInput === true &&
+        !row.ownerId &&
+        !isRemote &&
+        !deps.journal.sessionCredentials.isRestrictedSession(sessionId) &&
+        !isReadOnlyPermissionMode(effectiveSettings?.permissionMode),
     });
     const finalText = contributed.text;
 

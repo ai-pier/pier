@@ -14,14 +14,15 @@
 | **Context & Prompt Cache** | Re-injects framework rules every turn, busting KV-Cache     | Standalone & `organize` = **strictly 0 bytes**, **95.1%–96.7%** cache hit rate |
 | **Multi-Agent Callbacks**  | Prompt-coached callbacks that drift or fall back to polling | External `matters.sqlite` state machine + runtime events + pull-first reads    |
 
-### Four-Tier Context Injection Boundaries
+### Context Injection Boundaries
 
-| Session Mode                            | Hidden Prompt Overhead / Turn | Native Files | How Context & Collaboration Work                                                              |
-| --------------------------------------- | ----------------------------- | ------------ | --------------------------------------------------------------------------------------------- |
-| **Standalone native session** (default) | **Strictly 0 bytes**          | Untouched    | Verbatim passthrough to Codex, Claude Code, Agy, or ACP                                       |
-| **Matter `organize` mode** (default)    | **Strictly 0 bytes**          | Untouched    | Grouping lives only in isolated `matters.sqlite`; 0 bytes in context                          |
-| **Matter `collaborate` mode** (opt-in)  | **One-time compact pointer**  | Untouched    | Turn 1 adds a compact `<pier-matter>` pointer (or `coordinatorHint`); turns 2..N = 0          |
-| **Cross-session `@mention`** (explicit) | **Only when you type `@`**    | Untouched    | Controlled by `mode` (`auto` / `reference` / `summary`); lightweight ref on same-device / MCP |
+| Session Mode                            | Hidden Prompt Overhead / Turn       | Native Files | How Context & Collaboration Work                                                                         |
+| --------------------------------------- | ----------------------------------- | ------------ | -------------------------------------------------------------------------------------------------------- |
+| **Standalone native session** (default) | **Strictly 0 bytes**                | Untouched    | Verbatim passthrough to Codex, Claude Code, Agy, or ACP                                                  |
+| **Matter `organize` mode** (default)    | **Strictly 0 bytes**                | Untouched    | Grouping lives only in isolated `matters.sqlite`; 0 bytes in context                                     |
+| **Pilot Mode** (opt-in)                 | **No repetition on ordinary turns** | Untouched    | New Pilot leads receive their role and behavior at creation. Existing standalone chats stay independent. |
+| **Matter `collaborate` mode** (opt-in)  | **One-time compact pointer**        | Untouched    | Turn 1 adds a compact `<pier-matter>` pointer (or `coordinatorHint`); turns 2..N = 0                     |
+| **Cross-session `@mention`** (explicit) | **Only when you type `@`**          | Untouched    | Controlled by `mode` (`auto` / `reference` / `summary`); lightweight ref on same-device / MCP            |
 
 > **Verified Telemetry**: Across 182,196 measured local calls, standalone and `organize` sessions sustain **95.1%–96.7%** Prompt Cache read hit rates — matching direct native CLI usage.
 

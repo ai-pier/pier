@@ -148,7 +148,15 @@ export async function executeCoordinatorHandover(
   });
 
   if (!storeResult.alreadySoleCoordinator) {
+    const replaced: string[] = [];
     for (const oldId of storeResult.demotedCoordinatorIds) {
+      if (
+        (await store.sessionBindings(oldId)).some(
+          (b) => b.role === 'coordinator' && b.workState === 'active',
+        )
+      )
+        continue;
+      replaced.push(oldId);
       wake?.cancelSupervisorTimers?.(oldId);
     }
     host.emitPluginEvent({
@@ -167,7 +175,7 @@ export async function executeCoordinatorHandover(
         ...(input.requestId && { requestId: input.requestId }),
       },
     });
-    for (const oldId of storeResult.demotedCoordinatorIds) {
+    for (const oldId of replaced) {
       host.emitPluginEvent({
         type: 'session.succeeded',
         resourceId: matterId,

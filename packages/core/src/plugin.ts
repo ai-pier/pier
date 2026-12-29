@@ -514,6 +514,8 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
       requestId: string;
       pierMcp?: PierMcpAccess;
       isHumanSend: boolean;
+      /** Verified local administrator sending a writable human turn. */
+      localAdminInput?: boolean;
     }) =>
       | Promise<{ text: string; onDelivered?(): void | Promise<void> }>
       | { text: string; onDelivered?(): void | Promise<void> },

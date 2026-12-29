@@ -57,7 +57,6 @@ const prompt = z.string().max(4000).optional();
 export const experimentalSettingsSchema = z.strictObject({
   enabled: z.boolean(),
   autoGroupEnabled: z.boolean(),
-  autoWorktreeEnabled: z.boolean(),
   dispatchProfiles: z.strictObject({ work: profile, plan: profile, review: profile }),
   rolePrompts: z.strictObject({ coordinator: prompt, work: prompt, plan: prompt, review: prompt }),
 });
@@ -282,6 +281,7 @@ interface MatterSessionIndex {
 }
 
 export interface MatterSessionBinding extends MatterSessionIndex {
+  focused?: false;
   indexedBy?: string;
   sessionId: string;
   matterId: string;
@@ -531,11 +531,14 @@ export const intakeDecisions = [
   'join_as_coordinator',
   'duplicate_in_progress',
   'suggest_only',
+  'skip_task',
   'standalone',
 ] as const;
 export type MatterIntakeDecision = (typeof intakeDecisions)[number];
 export const intakeRouteSchema = z.strictObject({
   intakeId: z.uuid().optional(),
+  itemKey: z.string().trim().min(1).max(64).optional(),
+  expectedVersion: z.string().optional(),
   decision: z.enum(intakeDecisions),
   matterId: z.uuid().optional(),
   matterIds: z.array(z.uuid()).max(20).optional(),
@@ -561,6 +564,7 @@ export interface PendingIntakeWakeup {
 }
 export interface MatterIntakeRecord {
   requestId: string;
+  initialRoleVersion?: string;
   sessionId?: string;
   cwd: string;
   rootKey?: string;
@@ -585,6 +589,10 @@ export interface MatterIntakeRecord {
   projectName?: string;
 }
 export interface MatterIntakeCandidates {
+  instruction?: string;
+  focusMatterId?: string;
+  linkedMatters?: string[];
+  pending?: Array<{ intakeId: string; version: string; title?: string }>;
   intakeId: string;
   cwd: string;
   projectName?: string;

@@ -1,3 +1,4 @@
+import { coordinatorColumns } from './store-intake.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { matterLimits } from './model.ts';
@@ -18,6 +19,7 @@ export interface PostgresMattersTables {
   readonly sessions: string;
   readonly memory: string;
   readonly projectRoots: string;
+  readonly coordinators: string;
   readonly intakes: string;
   readonly intakeRoots: string;
   readonly delegationInputs: string;
@@ -45,6 +47,7 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     sessions: q('pier_matters_sessions'),
     memory: q('pier_matters_memory'),
     projectRoots: q('pier_matters_project_roots'),
+    coordinators: q('pier_matters_coordinators'),
     intakes: q('pier_matters_intakes'),
     intakeRoots: q('pier_matters_intake_roots'),
     delegationInputs: q('pier_matters_delegation_inputs'),
@@ -541,6 +544,40 @@ export async function migrateMattersPostgresSchema(
       }
       await tx.query(
         `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters', 20, '020_matters_backfill_legacy_handled_requests') ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    const appliedV21 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 21`,
+    );
+    if (!appliedV21.rows.length) {
+      await tx.query(`CREATE TABLE ${tables.coordinators} (${coordinatorColumns})`);
+      await tx.query(
+        `CREATE INDEX pier_matters_coordinator_claim ON ${tables.coordinators}(claim_id) WHERE claim_id IS NOT NULL`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.intakes} DROP CONSTRAINT IF EXISTS pier_matters_intakes_session_id_key`,
+      );
+      await tx.query(
+        `CREATE INDEX pier_matters_intakes_session ON ${tables.intakes}(session_id, created_at DESC)`,
+      );
+      await tx.query(`ALTER TABLE ${tables.sessions} DROP CONSTRAINT pier_matters_sessions_pkey,
+        ADD COLUMN focused BOOLEAN NOT NULL DEFAULT TRUE, ADD PRIMARY KEY(session_id, matter_id)`);
+      await tx.query(
+        `CREATE UNIQUE INDEX pier_matters_session_focus ON ${tables.sessions}(session_id) WHERE focused`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters',21,'021_coordinator_sessions')`,
+      );
+    }
+    const appliedV22 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 22`,
+    );
+    if (!appliedV22.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.intakes} ADD COLUMN IF NOT EXISTS initial_role_version TEXT`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters',22,'022_intake_role_version')`,
       );
     }
     await tx.query(

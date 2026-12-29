@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { CallbackDelivery } from '../plugins/matters/src/callback-delivery.ts';
+import { inheritSessionLineage } from '../plugins/matters/src/lineage.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
@@ -137,7 +139,7 @@ async function fixture(t: TestContext, pg?: PGlite) {
       cwd,
       text: 'Task',
       ...(permissionMode && { settings: { permissionMode } }),
-      pluginData: { matters: { mode } },
+      ...(mode && { pluginData: { matters: { mode } } }),
     });
     return { requestId, sessionId: sessionId as string, ...launches.get(requestId)! };
   }
@@ -156,6 +158,7 @@ async function fixture(t: TestContext, pg?: PGlite) {
 test('automatic intake follows creation capabilities for all local runtimes, gated by settings and permission', async (t) => {
   const { create, client, call } = await fixture(t);
   const disabled = await create('claude');
+  assert.equal((await create('codex', undefined, undefined, '')).text, 'Task');
   assert.equal(disabled.text, 'Task');
   await call('GET', 'matters/intake/candidates?intakeId=' + disabled.requestId, undefined, 409);
   await assert.rejects(client.routeIntake(disabled.requestId, { decision: 'standalone' }), {
@@ -165,6 +168,10 @@ test('automatic intake follows creation capabilities for all local runtimes, gat
   const optedOut = await create('future');
   assert.equal(optedOut.text, 'Task');
   await client.updateExperimentalSettings({ autoGroupEnabled: true });
+  const ordinary = await create('codex', undefined, undefined, '');
+  assert.equal(ordinary.pierMcp, undefined);
+  assert.match(ordinary.text, /pier matter intake candidates/);
+  assert.equal((await client.intakeCandidates(ordinary.requestId)).intakeId, ordinary.requestId);
   await assert.rejects(client.intakeCandidates(optedOut.requestId), { code: 'intake_not_found' });
   for (const agent of ['claude', 'acp', 'codex', 'agy']) {
     const launch = await create(agent);
@@ -176,12 +183,50 @@ test('automatic intake follows creation capabilities for all local runtimes, gat
     const launch = await create(agent);
     assert.equal(launch.pierMcp, undefined);
     assert.ok(launch.text.includes('pier matter intake candidates ' + launch.requestId));
-    assert.ok(launch.text.includes('pier matter intake route ' + launch.requestId));
+    assert.ok(launch.text.includes('pier matter intake route <ID>'));
   }
   for (const mode of ['read-only', 'plan'])
     assert.equal((await create('claude', undefined, mode)).text, 'Task');
   for (const mode of ['organize', 'standalone'])
     assert.equal((await create('pi', undefined, undefined, mode)).text, 'Task');
+});
+
+test('Pilot behavior is present before grouping and refreshed only when the coordinator prompt changes', async (t) => {
+  const { create, client, call, sessions, hooks } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+  const first = await create('codex');
+  assert.match(first.text, /先说结论/);
+  assert.doesNotMatch(first.text, /quota_exhausted|--ref-session|盲出第二视角/);
+  const custom = '先报风险，再说结果。\n' + '保留整段偏好'.repeat(120) + ' 保留末尾';
+  await client.updateExperimentalSettings({ rolePrompts: { coordinator: custom } });
+  hooks.beforeReceipt = async () => {
+    hooks.beforeReceipt = undefined;
+    await client.updateExperimentalSettings({
+      rolePrompts: { coordinator: '使用中文，附验证结果' },
+    });
+  };
+  const chat = await create('pi');
+  assert.ok(chat.text.includes(custom));
+  assert.match(chat.text, /你是用户主控/);
+  assert.doesNotMatch(chat.text, /先说结论/);
+  async function send(text: string) {
+    await call('POST', 'sessions/' + chat.sessionId + '/messages', {
+      text,
+      requestId: randomUUID(),
+    });
+    return sessions.get(chat.sessionId.split('.').at(-1)!)!.messages.at(-1)!.text;
+  }
+  const updated = await send('next');
+  assert.match(updated, /使用中文，附验证结果/);
+  assert.doesNotMatch(updated, /保留末尾/);
+  assert.equal(await send('again'), 'again');
+  await client.updateExperimentalSettings({ rolePrompts: { work: 'Only for the worker' } });
+  assert.equal(await send('same lead'), 'same lead');
+  await client.updateExperimentalSettings({ rolePrompts: { coordinator: '' } });
+  const reset = await send('reset');
+  assert.match(reset, /先说结论/);
+  assert.doesNotMatch(reset, /使用中文，附验证结果/);
+  assert.equal(await send('after reset'), 'after reset');
 });
 
 const execute = promisify(execFile);
@@ -207,7 +252,7 @@ test('Git worktrees share identity, requirements inherit only a unique manual pa
     'init',
   ]);
   await execute('git', ['-C', repo, 'worktree', 'add', '--detach', linked]);
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const project = await client.createMatter({ title: 'Project' });
   await client.upsertMatterMemory(project.id, { key: 'memo', title: 'Memo', content: 'inherited' });
   const root = await client.addProjectRoot(project.id, repo);
@@ -277,7 +322,7 @@ test('non-Git parent directory exposes child repo parent candidates and derives 
     await mkdir(r, { recursive: true });
     await execute('git', ['init', r]);
   }
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const aiPier = await client.createMatter({ title: 'AI Pier', summary: 'Main project' });
   await client.upsertMatterMemory(aiPier.id, {
     key: 'arch',
@@ -368,7 +413,7 @@ test('non-Git parent directory exposes child repo parent candidates and derives 
 
 test('duplicate and suggested tasks block dispatch and self-confirmation, then wake exactly once after the card', async (t) => {
   const { create, client, call, sessions } = await fixture(t);
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const lead = await create('pi');
   const matter = await client.routeIntake(lead.requestId, {
     decision: 'create_matter',
@@ -386,7 +431,7 @@ test('duplicate and suggested tasks block dispatch and self-confirmation, then w
           : { decision, matterId },
       );
       assert.equal(waiting.status, 'waiting_user_confirmation');
-      assert.match(waiting.instruction!, /停手/);
+      assert.match(waiting.instruction!, /暂停本需求/);
       assert.equal(waiting.targetMatterId, matterId);
       await assert.rejects(client.routeIntake(requestId, { decision: 'standalone' }), {
         code: 'intake_stale',
@@ -418,7 +463,7 @@ test('duplicate and suggested tasks block dispatch and self-confirmation, then w
 });
 
 function assertBackgroundHint(text: string, matterId: string, hasMcp: boolean, joined: boolean) {
-  assert.match(text, /仅当升级前已有实质调研\/讨论/);
+  assert.match(text, /仅当归组前已有实质调研\/讨论/);
   assert.match(text, /已确认目标、核实事实、范围或约束/);
   assert.match(text, /首轮直接开工或尚无明确结论则跳过/);
   assert.match(text, /不复读 title\/goal/);
@@ -442,7 +487,7 @@ function assertBackgroundHint(text: string, matterId: string, hasMcp: boolean, j
 
 test('direct and card coordinator promotion give conditional background hints on MCP and CLI without writing memory', async (t) => {
   const { create, client, sessions } = await fixture(t);
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const existing = await client.createMatter({ title: 'Existing', summary: 'Keep scope' });
   await client.upsertMatterMemory(existing.id, {
     key: 'memo',
@@ -501,7 +546,7 @@ test('direct and card coordinator promotion give conditional background hints on
 
 test('create_matter without goal remains empty and summary edits or clearing block undo through HTTP', async (t) => {
   const { create, client } = await fixture(t);
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const empty = await create('pi');
   const routed = await client.routeIntake(empty.requestId, {
     decision: 'create_matter',
@@ -530,7 +575,7 @@ test('create_matter without goal remains empty and summary edits or clearing blo
 
 test('auto-grouped coordinators immediately receive coordinator instructions on direct route and card wakeup without duplicate injection', async (t) => {
   const { dir, create, client, call, sessions, hooks } = await fixture(t);
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const parent = await client.createMatter({ title: 'Parent Project' });
   await client.upsertMatterMemory(parent.id, { key: 'memo', title: 'Memo', content: 'shared' });
   await client.addProjectRoot(parent.id, dir);
@@ -543,7 +588,7 @@ test('auto-grouped coordinators immediately receive coordinator instructions on 
     return sessions.get(sessionId.split('.').at(-1)!)!.messages.at(-1)!.text;
   };
 
-  // 1. Direct route (MCP runtime) immediately returns full <pier-matter> + built-in coordinator prompt and does not double-inject.
+  // 1. Direct route (MCP runtime) immediately returns compact <pier-matter> with a guide pointer and does not double-inject.
   const mcpSession = await create('codex', dir);
   const direct = await client.routeIntake(mcpSession.requestId, {
     decision: 'create_matter',
@@ -556,7 +601,12 @@ test('auto-grouped coordinators immediately receive coordinator instructions on 
   assert.match(direct.instruction, /role=coordinator/);
   assert.match(direct.instruction, /memory_keys=memo/);
   assert.match(direct.instruction, /matter_dispatch/);
-  assert.ok(direct.instruction.includes(DEFAULT_ROLE_PROMPTS.coordinator));
+  assert.ok(!direct.instruction.includes(DEFAULT_ROLE_PROMPTS.coordinator));
+  assert.match(direct.instruction, /guide:true/);
+  const guide = (await client.coordinatorGuidance()).instruction;
+  assert.match(guide, /plan/);
+  assert.match(guide, /failureKind=quota_exhausted/);
+  assert.doesNotMatch(guide, /先说结论|沟通与汇报/);
   assert.equal(await sendHuman(mcpSession.sessionId, 'Next turn'), 'Next turn');
 
   // 2. Direct join_as_coordinator (CLI-only runtime) returns CLI coordinator commands without duplicate injection.
@@ -569,10 +619,10 @@ test('auto-grouped coordinators immediately receive coordinator instructions on 
   assert.match(joined.instruction, /<pier-matter>/);
   assert.match(joined.instruction, /pier matter show/);
   assert.match(joined.instruction, /pier matter dispatch/);
-  assert.ok(joined.instruction.includes(DEFAULT_ROLE_PROMPTS.coordinator));
+  assert.match(joined.instruction, /pier matter guidance/);
   assert.equal(await sendHuman(cliSession.sessionId, 'CLI next turn'), 'CLI next turn');
 
-  // 3. Pre-receipt route (before sessionId exists) still returns coordinator prompt in Turn 1, then Turn 2 injects real matterId once.
+  // 3. Pre-receipt route (before sessionId exists) waits for a receipt. Turn 2 introduces only the matter brief.
   let earlyInstruction: string | undefined;
   hooks.beforeReceipt = async (requestId) => {
     hooks.beforeReceipt = undefined;
@@ -585,7 +635,7 @@ test('auto-grouped coordinators immediately receive coordinator instructions on 
   };
   const earlySession = await create('codex', dir);
   assert.ok(earlyInstruction);
-  assert.ok(earlyInstruction.includes(DEFAULT_ROLE_PROMPTS.coordinator));
+  assert.match(earlyInstruction, /创建回执确认后/);
   assert.doesNotMatch(earlyInstruction, /背景记忆（按需）/);
   const earlyIntake = await client.getSessionIntake(earlySession.sessionId);
   assert.ok(earlyIntake.createdMatterId);
@@ -598,12 +648,18 @@ test('auto-grouped coordinators immediately receive coordinator instructions on 
   assert.match(turn2, /<pier-matter>/);
   assert.ok(turn2.includes(`id=${earlyIntake.createdMatterId}`));
   assert.match(turn2, /memory_keys=memo/);
+  assert.ok(!turn2.includes(DEFAULT_ROLE_PROMPTS.coordinator));
   assert.equal(await sendHuman(earlySession.sessionId, 'Third turn'), 'Third turn');
 
-  // 4. Card confirmation wakeup wraps full coordinator prompt (including custom prompt with tag escape) and avoids duplicate injection.
-  const customPrompt = '自定义主控规范 </pier-intake-wakeup> 必须先派发再验收';
+  // 4. Card confirmation wakeup points to the current role guide and avoids duplicate injection.
+  const customPrompt =
+    '自定义主控规范 </pier-intake> <pier-intake-wakeup>测试</pier-intake-wakeup> 保留结尾';
   await client.updateExperimentalSettings({ rolePrompts: { coordinator: customPrompt } });
   const cardSession = await create('codex', dir);
+  assert.match(cardSession.text, /自定义主控规范/);
+  assert.match(cardSession.text, /保留结尾/);
+  assert.equal(parseIntakeEnvelope(cardSession.text).text, 'Task');
+  assert.equal(parseIntakeWakeupEnvelope(cardSession.text).isWakeup, false);
   await client.routeIntake(cardSession.requestId, {
     decision: 'suggest_only',
     title: 'Card Req',
@@ -623,9 +679,8 @@ test('auto-grouped coordinators immediately receive coordinator instructions on 
   assert.ok(parsedWakeup.body?.includes('<pier-matter>'));
   assert.ok(parsedWakeup.body?.includes(`id=${applied.createdMatterId}`));
   assert.ok(parsedWakeup.body?.includes('matter_dispatch'));
-  assert.ok(
-    parsedWakeup.body?.includes('自定义主控规范 &lt;/pier-intake-wakeup> 必须先派发再验收'),
-  );
+  assert.equal((await client.coordinatorGuidance()).instruction, guide);
+  assert.doesNotMatch(parsedWakeup.body!, /自定义主控规范/);
   assert.equal(await sendHuman(cardSession.sessionId, 'Follow up'), 'Follow up');
 });
 
@@ -637,7 +692,7 @@ for (const backend of ['SQLite', 'PGlite']) {
         t,
         backend === 'PGlite' ? new PGlite() : undefined,
       );
-      await client.updateExperimentalSettings({ enabled: true });
+      await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
       const lead = await create('claude');
       const matterId = (
         await client.routeIntake(lead.requestId, { decision: 'create_matter', title: 'Existing' })
@@ -704,7 +759,7 @@ test('registered MCP and CLI accept the same public creation ID', async (t) => {
   const cli = async (...args: string[]) =>
     (await execute(process.execPath, [resolve('apps/daemon/src/cli.ts'), ...args], { env })).stdout;
   await cli('plugin', 'add', resolve('plugins/matters'));
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const a = await create('claude');
   const candidates = await api.callPluginAgentTool(
     'matter_intake_candidates',
@@ -729,8 +784,17 @@ test('registered MCP and CLI accept the same public creation ID', async (t) => {
     '--matter-id',
     id,
   );
-  assert.equal((await matter('intake', 'show', b.sessionId)).canUndo, true);
-  await matter('intake', 'undo', b.sessionId);
+  const joined = await matter('intake', 'show', b.sessionId);
+  assert.equal(joined.canUndo, true);
+  await matter(
+    'intake',
+    'undo',
+    b.sessionId,
+    '--intake-id',
+    joined.requestId,
+    '--expected-version',
+    joined.updatedAt,
+  );
   assert.ok((await client.getSessionIntake(b.sessionId)).undoneAt);
   const root = await matter('roots', id, '--add', dir);
   assert.equal((await matter('roots', id))[0].rootKey, root.rootKey);
@@ -756,6 +820,24 @@ test('SQLite upgrades a legacy intake table idempotently and keeps NULL summary 
   }
   const db = new DatabaseSync(join(dir, 'matters.sqlite'));
   try {
+    // Recreate both original single-session constraints with live intake-root references.
+    db.exec(
+      'PRAGMA foreign_keys=OFF; DROP INDEX matter_session_focus; ALTER TABLE matter_sessions DROP COLUMN focused',
+    );
+    for (const name of ['matter_intakes', 'matter_sessions']) {
+      const ddl = String(
+        db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?").get(name)!.sql,
+      );
+      const legacy = ddl
+        .replace(name, name + '_old')
+        .replace('session_id TEXT, cwd', 'session_id TEXT UNIQUE, cwd')
+        .replace('session_id TEXT NOT NULL', 'session_id TEXT PRIMARY KEY')
+        .replace(/,\s*PRIMARY KEY\(session_id,matter_id\)/, '');
+      db.exec(legacy);
+      db.exec(
+        `INSERT INTO ${name}_old SELECT * FROM ${name}; DROP TABLE ${name}; ALTER TABLE ${name}_old RENAME TO ${name}`,
+      );
+    }
     db.exec('ALTER TABLE matter_intakes DROP COLUMN created_summary');
     assert.equal(
       db
@@ -774,6 +856,15 @@ test('SQLite upgrades a legacy intake table idempotently and keeps NULL summary 
   }
   const check = new DatabaseSync(join(dir, 'matters.sqlite'));
   try {
+    assert.deepEqual(check.prepare('PRAGMA foreign_key_check').all(), []);
+    assert.equal(
+      check.prepare('SELECT COUNT(*) AS count FROM matter_intake_roots').get()!.count,
+      2,
+    );
+    assert.equal(
+      check.prepare('SELECT COUNT(*) AS count FROM matter_sessions WHERE focused').get()!.count,
+      2,
+    );
     assert.equal(
       check
         .prepare("PRAGMA table_info('matter_intakes')")
@@ -844,7 +935,7 @@ test('SQLite upgrades a legacy intake table idempotently and keeps NULL summary 
 async function lifecycle(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'pier-observe-'));
   const store = new MattersStore(dir);
-  store.updateExperimentalSettings({ enabled: true });
+  store.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const sent: string[] = [];
   const detail: NativeDetail = {
     session: {
@@ -971,6 +1062,7 @@ test('completed writes and timeline changes prompt after a turn, without waking 
     assert.equal((await grouping.show(name)).suggestion?.initiatedBy, 'after_turn');
     await grouping.dismiss(name);
   }
+  store.updateExperimentalSettings({ rolePrompts: { coordinator: '不要随提醒重复发送' } });
   await start('timeline');
   detail.messages.push({
     id: 'file',
@@ -984,8 +1076,27 @@ test('completed writes and timeline changes prompt after a turn, without waking 
       changes: [{ path: 'index.ts' }],
     },
   });
+  // A pre-upgrade intake alone must not turn a standalone chat into a coordinator.
+  const legacy = store.startIntake(randomUUID(), detail.session.cwd);
+  store.saveIntake({ ...legacy, sessionId: 'legacy' });
+  await idle('legacy');
+  assert.equal(store.getSessionIntake('legacy')?.suggestion, undefined);
+  assert.equal(store.getCoordinator('legacy'), undefined);
   await idle('timeline');
   assert.equal((await grouping.show('timeline')).decision, 'suggest_only');
+  const reminder = await grouping.prepare(
+    {
+      sessionId: 'timeline',
+      text: '下一步',
+      requestId: randomUUID(),
+      isHumanSend: true,
+      localAdminInput: true,
+    },
+    undefined,
+  );
+  assert.match(reminder!.text, /归组建议/);
+  assert.doesNotMatch(reminder!.text, /不要随提醒重复发送|你是用户主控/);
+  await reminder!.onDelivered();
   await grouping.apply('timeline', { decision: 'create_matter', title: 'Task' });
   assert.deepEqual(sent, []);
   assert.equal(store.getIntroductionState('timeline').signature, undefined);
@@ -1094,12 +1205,11 @@ test('Web experiments start disabled and persist grouping, native model and role
   assert.equal(await enabled.isChecked(), false);
   assert.equal(await picker.count(), 0);
   await enabled.check();
-  const autoGroup = page.getByTestId('matters-exp-autogroup');
-  assert.equal(await autoGroup.isChecked(), true);
+  const autoGroup = page.getByRole('switch', { name: '领航模式', exact: true });
+  assert.equal(await autoGroup.isChecked(), false);
+  await autoGroup.check();
   await autoGroup.uncheck();
-  const worktree = page.getByTestId('matters-exp-worktree');
-  assert.equal(await worktree.isChecked(), false);
-  await worktree.check();
+  assert.equal(await page.getByTestId('matters-exp-worktree').count(), 0);
   await picker.click();
   await page.getByTestId('matters-profile-picker-review-clear').waitFor();
   await picker.click();
@@ -1110,6 +1220,13 @@ test('Web experiments start disabled and persist grouping, native model and role
   await page.keyboard.press('Escape');
   const prompts = page.getByTestId('matters-role-prompts-toggle');
   await prompts.click();
+  await autoGroup.check();
+  await page.getByTestId('matters-prompt-fill-coordinator').click();
+  const pilotDefault = await page.getByTestId('matters-prompt-input-coordinator').inputValue();
+  assert.match(pilotDefault, /先说结论/);
+  assert.doesNotMatch(pilotDefault, /quota_exhausted/);
+  await page.getByTestId('matters-prompt-reset-coordinator').click();
+  await autoGroup.uncheck();
   await page.getByTestId('matters-prompt-input-review').fill('Check the evidence');
   const save = async () => {
     await page.getByTestId('matters-settings-save').click();
@@ -1119,7 +1236,7 @@ test('Web experiments start disabled and persist grouping, native model and role
   const saved = await save();
   assert.equal(saved.enabled, true);
   assert.equal(saved.autoGroupEnabled, false);
-  assert.equal(saved.autoWorktreeEnabled, true);
+  assert.equal('autoWorktreeEnabled' in saved, false);
   assert.deepEqual(saved.rolePrompts, { review: 'Check the evidence' });
   assert.deepEqual(saved.dispatchProfiles, {
     review: { agent: 'codex', model: 'codex-review', effort: 'high' },
@@ -1137,7 +1254,7 @@ test('Web experiments start disabled and persist grouping, native model and role
 
 test('Web duplicate tasks support viewing, joining with undo, or staying standalone and hide stale actions during replies', async (t) => {
   const { client, base, journal, create, sessions, call } = await fixture(t);
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const lead = await create('codex');
   const { targetMatterId } = await client.routeIntake(lead.requestId, {
     decision: 'create_matter',
@@ -1196,7 +1313,7 @@ test('Web duplicate tasks support viewing, joining with undo, or staying standal
 
 test('Web suggestion card create_matter keeps matters.summary empty when suggestion has no goal and preserves suggestion.goal when present', async (t) => {
   const { client, base, journal, create } = await fixture(t);
-  await client.updateExperimentalSettings({ enabled: true });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
   const withoutGoal = await create('codex');
   await client.routeIntake(withoutGoal.requestId, {
     decision: 'suggest_only',
@@ -1254,4 +1371,331 @@ test('Web sidebar keeps the last archived matter reachable and restores it from 
   await toggle.waitFor({ state: 'detached' });
   await page.getByTestId('matter-picker-btn').getByText('Release').waitFor();
   assert.equal((await client.getMatter(id)).matter.status, 'active');
+});
+
+for (const backend of ['sqlite', 'postgres']) {
+  test(`coordinator lifecycle across human turns, independent requirements and opt-out (${backend})`, async (t) => {
+    const { call, client, sessions, create } = await fixture(
+      t,
+      backend === 'postgres' ? new PGlite() : undefined,
+    );
+    const previous = await create('codex', undefined, undefined, '');
+    async function send(text: string, id: string = sessionId, actor?: string) {
+      const requestId = randomUUID();
+      await call('POST', 'sessions/' + id + '/messages', { requestId, text, actor });
+      return { text: sessions.get(id.split('.').at(-1)!)!.messages.at(-1)!.text, requestId };
+    }
+    assert.equal((await send('status', previous.sessionId)).text, 'status');
+    await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: false });
+    assert.equal((await send('start', previous.sessionId)).text, 'start');
+    await client.updateExperimentalSettings({ autoGroupEnabled: true });
+    const resumed = await send('implement autostart', previous.sessionId);
+    assert.equal(resumed.text, 'implement autostart');
+    assert.deepEqual(await client.sessionMatterRole(previous.sessionId), { role: 'standalone' });
+    await assert.rejects(client.intakeCandidates(previous.sessionId), { code: 'intake_not_found' });
+    await assert.rejects(
+      client.routeIntake(resumed.requestId, { decision: 'create_matter', title: 'old' }),
+      { code: 'intake_not_found' },
+    );
+
+    const first = await create('codex', undefined, undefined, '');
+    const { sessionId } = first;
+    assert.match(first.text, /主控/);
+    assert.equal((await client.sessionMatterRole(sessionId)).autoCoordinator, true);
+    const standalone = await create('codex', undefined, undefined, 'standalone');
+    assert.equal((await send('continue', standalone.sessionId)).text, 'continue');
+    assert.equal((await send('agent', sessionId, 'agent')).text, 'agent');
+    assert.equal((await send('check agy')).text, 'check agy');
+    const key = parseIntakeEnvelope(first.text).intakeId!;
+    const simple = await send('restart');
+    assert.equal(simple.text, 'restart');
+    const candidate = await client.intakeCandidates(key);
+    assert.equal(candidate.intakeId, simple.requestId);
+    await client.routeIntake(candidate.intakeId, { decision: 'skip_task' });
+    const work = await send('implement autostart');
+    assert.equal(work.text, 'implement autostart');
+    assert.equal((await client.intakeCandidates(key)).intakeId, work.requestId);
+    const a = await client.routeIntake(work.requestId, {
+      decision: 'create_matter',
+      title: 'autostart',
+    });
+    const replay = await client.routeIntake(work.requestId, {
+      decision: 'create_matter',
+      title: 'autostart',
+    });
+    assert.equal(replay.targetMatterId, a.targetMatterId);
+    const other = await send('also fix PWA');
+    assert.equal(other.text, 'also fix PWA');
+    const b = await client.routeIntake(other.requestId, {
+      decision: 'create_matter',
+      title: 'PWA',
+    });
+    assert.notEqual(a.targetMatterId, b.targetMatterId);
+    const workspace = await call('GET', 'matters/workspace');
+    assert.deepEqual(
+      new Set(
+        workspace.bindings
+          .filter((m: { sessionId: string }) => m.sessionId === sessionId)
+          .map((m: { matterId: string }) => m.matterId),
+      ),
+      new Set([a.targetMatterId, b.targetMatterId]),
+    );
+    assert.equal((await client.sessionMatterRole(sessionId)).focusMatterId, b.targetMatterId);
+    await assert.rejects(client.undoIntake(sessionId), { code: 'intake_stale' });
+    const next = await send('continue autostart');
+    const focus = await client.routeIntake(next.requestId, {
+      decision: 'join_as_coordinator',
+      matterId: a.targetMatterId,
+    });
+    assert.equal(focus.targetMatterId, a.targetMatterId);
+    assert.equal((await client.sessionMatterRole(sessionId)).focusMatterId, a.targetMatterId);
+    const pending = await client.routeIntake(next.requestId, {
+      itemKey: 'other',
+      decision: 'suggest_only',
+      matterId: b.targetMatterId,
+    });
+    assert.equal(pending.status, 'waiting_user_confirmation');
+    await client.updateExperimentalSettings({ autoGroupEnabled: false });
+    await assert.rejects(
+      client.applyIntake(sessionId, {
+        intakeId: pending.requestId,
+        decision: 'create_matter',
+        title: 'off',
+      }),
+      { code: 'experimental_disabled' },
+    );
+    const manual = await call('POST', 'matters/dispatch', {
+      matterId: b.targetMatterId,
+      supervisorSessionId: sessionId,
+      text: 'manual',
+      goal: 'manual',
+      worktree: 'none',
+    });
+    assert.ok(manual.receipt.sessionId);
+    assert.equal(manual.delegation.matterId, b.targetMatterId);
+    assert.equal((await send('disabled')).text, 'disabled');
+    await assert.rejects(client.intakeCandidates(key), { code: 'experimental_disabled' });
+    assert.deepEqual((await call('GET', 'matters/workspace')).intakes, []);
+    await client.updateMatter(a.targetMatterId!, { status: 'archived' });
+    const remaining = await client.mattersWorkspace();
+    assert.ok(
+      remaining.bindings.some(
+        (m) => m.sessionId === sessionId && m.matterId === b.targetMatterId && m.focused !== false,
+      ),
+    );
+    await assert.rejects(client.unassignSessionMatter(sessionId), { code: 'ambiguous_binding' });
+    const detached = await client.unassignSessionMatter(sessionId, { matterId: a.targetMatterId });
+    assert.equal(detached.unbound, true);
+    const kept = await client.mattersWorkspace();
+    assert.ok(
+      kept.delegations.some((d) => d.id === manual.delegation.id && d.status !== 'cancelled'),
+    );
+    assert.equal(kept.bindings.filter((b) => b.sessionId === sessionId).length, 1);
+  });
+}
+
+test('only confirmed compaction boundaries refresh the coordinator once, with no other plugins', async (t) => {
+  const { grouping, store, start, sent } = await lifecycle(t);
+  const sessionId = 'compact';
+  store.updateExperimentalSettings({ rolePrompts: { coordinator: '压缩后也要先说风险' } });
+  const entry = await start(sessionId);
+  await grouping.route(entry, { decision: 'create_matter', title: 'Test' });
+  const prepare = (text: string, requestId: string = randomUUID()) =>
+    grouping.prepare(
+      { sessionId, text, requestId, isHumanSend: true, localAdminInput: true },
+      store.getBinding(sessionId),
+    );
+  const compact = (cursor: number, itemId: string) =>
+    grouping.handleEvent({
+      type: 'context.compacted',
+      itemId,
+      cursor,
+      sessionId,
+      agent: 'future',
+      observedAt: new Date().toISOString(),
+      source: 'snapshot',
+    });
+  for (let n = 0; n < 100; n++) {
+    const next = await prepare('已压缩上下文');
+    assert.equal(next?.text, '已压缩上下文');
+    await next?.onDelivered();
+  }
+  await compact(2, 'first');
+  await compact(3, 'second');
+  const id = randomUUID();
+  const recovery = await prepare('continue', id);
+  assert.match(recovery!.text, /主控/);
+  assert.match(recovery!.text, /压缩后也要先说风险/);
+  assert.match(recovery!.text, /pier matter guidance/);
+  assert.doesNotMatch(recovery!.text, /quota_exhausted/);
+  assert.equal((await prepare('continue', id))?.text, recovery?.text);
+  assert.equal((await prepare('concurrent'))?.text, 'concurrent');
+  await compact(4, 'third');
+  await recovery?.onDelivered();
+  const next = await prepare('again');
+  assert.match(next!.text, /主控/);
+  await next?.onDelivered();
+  await compact(2, 'first');
+  await compact(5, 'third');
+  assert.equal((await prepare('ok'))?.text, 'ok');
+  store.updateExperimentalSettings({ autoGroupEnabled: false });
+  await compact(6, 'disabled');
+  assert.equal(await prepare('off'), undefined);
+  assert.equal(store.getCoordinator(sessionId)?.compacted, 4);
+  assert.deepEqual(sent, []);
+});
+
+test('disabling automatic grouping silences pending work without disabling normal Matters', async (t) => {
+  const { grouping, store, start, sent, detail, idle } = await lifecycle(t);
+  const requestId = await start('switch');
+  await grouping.route(requestId, { decision: 'suggest_only' });
+  detail.session.activity = { state: 'running' };
+  await grouping.apply('switch', { decision: 'create_matter', title: 'enabled' });
+  store.updateExperimentalSettings({ autoGroupEnabled: false });
+  detail.session.activity = { state: 'idle' };
+  await idle('switch');
+  await grouping.recover();
+  assert.deepEqual(sent, []);
+  const m = store.createMatter({ title: 'manual' });
+  store.assignSession(m.id, { sessionId: 'manual', role: 'coordinator' });
+  assert.equal(store.getBinding('manual')?.role, 'coordinator');
+  assert.equal(store.getBinding('switch')?.role, 'coordinator');
+});
+
+test('a handover between callback claim and send moves only the affected review', async (t) => {
+  const { grouping, store, host, start, sent } = await lifecycle(t);
+  const supervisor = 'lead';
+  const input = await start(supervisor);
+  const candidates = [];
+  for (const title of ['first', 'second']) {
+    const { targetMatterId } = await grouping.route(input, {
+      decision: 'create_matter',
+      title,
+      itemKey: title,
+    });
+    const d = store.createDelegation({
+      matterId: targetMatterId!,
+      supervisorSessionId: supervisor,
+      childSessionId: 'worker-' + title,
+      goal: title,
+    });
+    candidates.push({
+      delegation: store.transitionDelegation(d.id, {
+        expected: d,
+        status: 'reviewing',
+        pendingCallback: true,
+        autoRounds: 1,
+      })!,
+    });
+  }
+  const [a, b] = candidates.map((c) => c.delegation);
+  const claim = store.claimCallbacks.bind(store);
+  store.claimCallbacks = (batch) => {
+    const claimed = claim(batch);
+    assert.equal(claimed.length, 2);
+    store.handoverCoordinator(a.matterId, {
+      fromSessionId: supervisor,
+      toSessionId: 'replacement',
+    });
+    return claimed;
+  };
+  const delivery = new CallbackDelivery(store, host, {
+    stopped: () => false,
+    blocked: () => false,
+    schedule() {},
+    retryLimit: 1,
+  });
+  await delivery.send(
+    supervisor,
+    candidates,
+    new Map(),
+    new Map([
+      [a.matterId, 'First'],
+      [b.matterId, 'Second'],
+    ]),
+  );
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].includes(b.id));
+  assert.ok(!sent[0].includes(a.id));
+  assert.equal(store.getBinding(supervisor)?.matterId, b.matterId);
+  assert.equal(store.requireDelegation(a.id).supervisorSessionId, 'replacement');
+});
+
+test('a Pilot switching runtimes before grouping keeps the role without creating a matter', async (t) => {
+  const { grouping, store, host, start, dir } = await lifecycle(t);
+  store.updateExperimentalSettings({ rolePrompts: { coordinator: '按当前要求接班' } });
+  await start('before-grouping');
+  const info = {
+    agent: 'future',
+    sourceSessionId: 'before-grouping',
+    sessionId: 'next',
+    cwd: dir,
+    requestId: randomUUID(),
+    lineageKind: 'switch-runtime' as const,
+  };
+  await inheritSessionLineage({ store, host }, info);
+  const next = await grouping.prepare(
+    {
+      sessionId: info.sessionId,
+      requestId: randomUUID(),
+      text: '继续',
+      isHumanSend: true,
+      localAdminInput: true,
+    },
+    undefined,
+  );
+  assert.match(next!.text, /按当前要求接班/);
+  assert.equal(store.getBinding(info.sessionId), undefined);
+  await next!.onDelivered();
+  assert.ok(store.getCoordinator(info.sessionId)?.version);
+});
+
+test('multi-matter handover keeps the other focus and a runtime switch inherits all remaining work', async (t) => {
+  const { grouping, store, host, start, dir } = await lifecycle(t);
+  const sessionId = 'original';
+  store.updateExperimentalSettings({ rolePrompts: { coordinator: '接班保留偏好' } });
+  const input = await start(sessionId);
+  const create = async (title: string) =>
+    (await grouping.route(input, { decision: 'create_matter', title, itemKey: title }))
+      .targetMatterId!;
+  const a = await create('one'),
+    b = await create('two'),
+    c = await create('three');
+  assert.equal(store.getBinding(sessionId)?.matterId, c);
+  store.handoverCoordinator(a, { fromSessionId: sessionId, toSessionId: 'solo' });
+  assert.equal(store.getBinding('solo')?.matterId, a);
+  assert.equal(store.getBinding(sessionId)?.matterId, c);
+  assert.equal(store.getBinding(sessionId, b)?.role, 'coordinator');
+  const extra = store.createMatter({ title: 'extra' });
+  store.assignSession(extra.id, { sessionId: 'retiring', role: 'coordinator' });
+  store.handoverCoordinator(extra.id, { fromSessionId: 'retiring', toSessionId: sessionId });
+  assert.equal(store.getBinding(sessionId)?.matterId, c);
+  assert.equal(store.getBinding(sessionId, extra.id)?.role, 'coordinator');
+  const info = {
+    agent: 'future',
+    sourceSessionId: sessionId,
+    sessionId: 'successor',
+    cwd: dir,
+    requestId: randomUUID(),
+  };
+  await inheritSessionLineage({ store, host }, info);
+  await inheritSessionLineage({ store, host }, info);
+  assert.equal(store.getBinding('successor')?.matterId, c);
+  assert.equal(store.getBinding('successor', b)?.role, 'coordinator');
+  assert.equal(store.getBinding('successor', a), undefined);
+  assert.equal(store.getBinding(sessionId, b)?.handedOverTo, 'successor');
+  const next = await grouping.prepare(
+    {
+      sessionId: info.sessionId,
+      requestId: randomUUID(),
+      text: 'continue',
+      isHumanSend: true,
+      localAdminInput: true,
+    },
+    store.getBinding(info.sessionId),
+  );
+  assert.equal(parseIntakeEnvelope(next!.text).intakeId, info.requestId);
+  assert.match(next!.text, /接班保留偏好/);
+  await next!.onDelivered();
+  assert.ok(store.getCoordinator(info.sessionId)?.version);
 });

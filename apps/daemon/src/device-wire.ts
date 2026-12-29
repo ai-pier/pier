@@ -296,6 +296,7 @@ const eventType = z.enum([
   'approval.updated',
   'approval.resolved',
   'tool.started',
+  'context.compacted',
   'tool.completed',
   'tool.failed',
   'tool.interrupted',

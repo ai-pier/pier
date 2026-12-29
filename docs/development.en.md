@@ -42,7 +42,7 @@ pnpm --filter @ai-pier/vue pack:portable
 
 `pnpm pack:local` is strictly for local machine deploys: it always builds all plugin web assets first, then bundles `cli` (inlining `core/sdk/react/vue` sources and fresh Web assets) plus all 10 official plugins into an isolated `dist/local-packages/` directory (clearing stale `.tgz` archives before writing), while skipping external library packages (`core/sdk/hub/react/vue/setup`) and `.d.ts` declaration bundling. Because `--local` bypasses the React/Vue export and external dependency gates, it fails closed when `CI=true` or `GITHUB_ACTIONS=true`; run the full `pnpm pack:distribution` before releasing or changing public package exports.
 
-The `matters` plugin includes automatic grouping, dispatch presets, role prompts and Git worktree isolation. These experimental features are off by default. Enable them in the plugin settings.
+The `matters` plugin includes Pilot Mode, dispatch presets and role prompts. Experimental features are off by default. In Pilot Mode, Pilot leads use Git worktree isolation by default when dispatching writable tasks on the local device.
 
 ## Automated OIDC Releases and Collaborator Publishing
 

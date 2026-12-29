@@ -42,7 +42,9 @@ export function buildCandidates(
   workspace: MatterWorkspaceSnapshot,
 ): CandidateSession[] {
   const matterById = new Map(workspace.matters.map((m) => [m.id, m]));
-  const bindingBySession = new Map(workspace.bindings.map((b) => [b.sessionId, b]));
+  const bindingBySession = new Map(
+    workspace.bindings.filter((b) => b.focused !== false).map((b) => [b.sessionId, b]),
+  );
   const currentDevice = deviceKey(current);
   return sessions
     .filter((s) => s.id !== current.id && !s.archived)

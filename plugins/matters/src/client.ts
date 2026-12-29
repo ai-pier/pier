@@ -87,11 +87,18 @@ export class MattersClient {
     const path = `/api/matters/${encodeURIComponent(matterId)}/roots?rootKey=${encodeURIComponent(rootKey)}`;
     return this.api.requestJson<{ deleted: boolean }>(path, { ...options, method: 'DELETE' });
   }
-  intakeCandidates(intakeId: string, options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<MatterIntakeCandidates>(
-      '/api/matters/intake/candidates?intakeId=' + encodeURIComponent(intakeId),
-      options,
-    );
+  coordinatorGuidance() {
+    return this.api.requestJson<{ instruction: string }>('/api/matters/intake/guidance');
+  }
+  intakeCandidates(
+    intakeId: string,
+    options: { signal?: AbortSignal; projectPaths?: string[] } = {},
+  ) {
+    const query = new URLSearchParams({ intakeId });
+    for (const path of options.projectPaths ?? []) query.append('projectPaths', path);
+    return this.api.requestJson<MatterIntakeCandidates>('/api/matters/intake/candidates?' + query, {
+      signal: options.signal,
+    });
   }
   routeIntake(
     intakeId: string,
@@ -123,16 +130,28 @@ export class MattersClient {
       options,
     );
   }
-  dismissIntake(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<MatterIntakeRecord>(
+  dismissIntake(
+    sessionId: string,
+    options: { signal?: AbortSignal; intakeId?: string; expectedVersion?: string } = {},
+  ) {
+    const { signal, ...ref } = options;
+    return this.json<MatterIntakeRecord>(
+      'POST',
       '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/intake/dismiss',
-      { ...options, method: 'POST' },
+      ref,
+      { signal },
     );
   }
-  undoIntake(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<MatterIntakeRecord>(
+  undoIntake(
+    sessionId: string,
+    options: { signal?: AbortSignal; intakeId?: string; expectedVersion?: string } = {},
+  ) {
+    const { signal, ...ref } = options;
+    return this.json<MatterIntakeRecord>(
+      'POST',
       '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/intake/undo',
-      { ...options, method: 'POST' },
+      ref,
+      { signal },
     );
   }
   getExperimentalSettings(options: { signal?: AbortSignal } = {}) {
@@ -263,9 +282,13 @@ export class MattersClient {
     );
   }
   sessionMatterRole(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<
-      { role: 'standalone' } | { role: 'member' | 'coordinator'; delegated?: true }
-    >('/api/matters/sessions/' + encodeURIComponent(sessionId) + '/role', options);
+    return this.api.requestJson<{
+      role: 'standalone' | 'member' | 'coordinator';
+      delegated?: true;
+      autoCoordinator?: true;
+      focusMatterId?: string;
+      linkedCount?: number;
+    }>('/api/matters/sessions/' + encodeURIComponent(sessionId) + '/role', options);
   }
   assignSessionMatter(
     matterId: string,
@@ -315,9 +338,12 @@ export class MattersClient {
   }
   unassignSessionMatter(
     sessionId: string,
-    options: { cancelDelegations?: boolean; signal?: AbortSignal } = {},
+    options: { cancelDelegations?: boolean; matterId?: string; signal?: AbortSignal } = {},
   ) {
-    const query = options.cancelDelegations === false ? '?cancelDelegations=0' : '';
+    const params = new URLSearchParams();
+    if (options.matterId) params.set('matterId', options.matterId);
+    if (options.cancelDelegations === false) params.set('cancelDelegations', '0');
+    const query = params.size ? '?' + params : '';
     return this.api.requestJson<{
       unbound: boolean;
       sessionId: string;

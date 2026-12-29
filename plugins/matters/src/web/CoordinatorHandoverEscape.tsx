@@ -42,7 +42,9 @@ export function CoordinatorHandoverEscape({
 
   const activeLead = useMemo<{ matter: Matter; openDelegations: MatterDelegation[] } | null>(() => {
     if (!workspace) return null;
-    const binding = workspace.bindings.find((b) => b.sessionId === context.sessionId);
+    const binding = workspace.bindings.find(
+      (b) => b.focused !== false && b.sessionId === context.sessionId,
+    );
     if (!binding || binding.role !== 'coordinator' || binding.workState === 'archived') {
       return null;
     }

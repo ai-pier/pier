@@ -310,8 +310,7 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
 
   assert.deepEqual(await adminMatters.getExperimentalSettings(), {
     enabled: false,
-    autoGroupEnabled: true,
-    autoWorktreeEnabled: false,
+    autoGroupEnabled: false,
     dispatchProfiles: {},
     rolePrompts: {},
     defaultRolePrompts: DEFAULT_ROLE_PROMPTS,

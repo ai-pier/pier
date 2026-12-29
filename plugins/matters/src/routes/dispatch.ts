@@ -8,6 +8,7 @@ import {
   prepareWorktree,
 } from '../worktree.ts';
 import { needsConfirmation } from '../grouping.ts';
+import { isPilotCoordinator } from '../coordinator.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -272,9 +273,22 @@ export function registerDispatchRoute(
       } = req.body;
       const trustedCaller = host.getTrustedCallerSession?.(req);
       const caller = trustedCaller ?? host.getMcpCaller?.(req);
+      const experimental = await store.getExperimentalSettings();
+      const pilotEnabled = experimental.enabled && experimental.autoGroupEnabled;
       async function checkConfirmation(id: string, creation = false) {
+        if (!pilotEnabled) return;
+        const first = creation ? await store.getIntake(id) : undefined;
+        const sessionId = creation ? first?.sessionId : id;
+        const pending = sessionId ? await store.sessionIntakes(sessionId, true) : [first];
+        const associated = sessionId && (await store.getBinding(sessionId, matterId));
         if (
-          needsConfirmation(creation ? await store.getIntake(id) : await store.getSessionIntake(id))
+          pending.some(
+            (i) =>
+              needsConfirmation(i) &&
+              (!associated ||
+                i?.targetMatterId === matterId ||
+                i?.suggestion?.matterIds?.includes(matterId)),
+          )
         )
           throw new PierError(
             'intake_confirmation_required',
@@ -291,6 +305,30 @@ export function registerDispatchRoute(
         ),
       ];
       for (const id of candidateCallerIds) await checkConfirmation(id);
+      if (pilotEnabled) {
+        const ref = caller?.sessionId ?? caller?.requestId ?? callerSessionId;
+        const owner = ref ? await store.getCoordinator(ref) : undefined;
+        if (owner && !owner.optedOut) {
+          const link = await store.getBinding(owner.sessionId, matterId);
+          if (
+            !link ||
+            link.role !== 'coordinator' ||
+            link.workState !== 'active' ||
+            link.contextMode !== 'collaborate'
+          )
+            throw new PierError(
+              'intake_required',
+              '请先查询候选并确认当前需求所属事项，再派发任务。',
+              409,
+            );
+          if (!candidateCallerIds.includes(owner.sessionId))
+            await checkConfirmation(owner.sessionId);
+        } else if (caller?.requestId) {
+          const pending = await store.getIntake(caller.requestId);
+          if (pending && !pending.sessionId)
+            throw new PierError('intake_pending', '请等待会话创建回执。', 409);
+        }
+      }
       const effectiveRole = routingRole ?? mode;
       const normalizedNeeds = needs?.length ? [...new Set(needs)] : undefined;
       const matter = await store.requireMatter(matterId);
@@ -321,7 +359,6 @@ export function registerDispatchRoute(
       }
       if (effectiveSupervisorId && !candidateCallerIds.includes(effectiveSupervisorId))
         await checkConfirmation(effectiveSupervisorId);
-      const experimental = await store.getExperimentalSettings();
       const { agent: presetAgent, ...preset } =
         (experimental.enabled && experimental.dispatchProfiles[mode]) || {};
       const agent = req.body.agent ?? presetAgent;
@@ -338,10 +375,6 @@ export function registerDispatchRoute(
       }
       if (!effectiveSupervisorId && req.body.worktree === 'create')
         throw new PierError('invalid_request', '创建托管工作副本需要关联主控托管单。', 400);
-      const worktreePolicy = !effectiveSupervisorId
-        ? 'none'
-        : (req.body.worktree ??
-          (experimental.enabled && experimental.autoWorktreeEnabled ? 'auto' : 'none'));
       let review: MatterDelegation | undefined;
       if (targetDelegationId) {
         if (mode !== 'review')
@@ -493,6 +526,22 @@ export function registerDispatchRoute(
           callerAccess: trustedCaller?.access,
         });
         target.settings = { ...target.settings, permissionMode };
+      }
+      let worktreePolicy = effectiveSupervisorId ? (req.body.worktree ?? 'none') : 'none';
+      if (
+        pilotEnabled &&
+        effectiveSupervisorId &&
+        !req.body.worktree &&
+        mode === 'work' &&
+        !readOnly &&
+        !remote
+      ) {
+        const binding = bindings.find((b) => b.sessionId === effectiveSupervisorId);
+        if (
+          binding &&
+          isPilotCoordinator(await store.getCoordinator(effectiveSupervisorId), binding)
+        )
+          worktreePolicy = 'auto';
       }
       if (
         !readOnly &&

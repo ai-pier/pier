@@ -35,7 +35,7 @@ pier skill install --target all
 | `sync`           | `@ai-pier/plugin-sync`     | Cross-device bidirectional sync for memories, skills, rules & typed MCP configs (Hub canonical store + optional private Git one-way backup, 3-way merge, zero-pollution surgical writers & lossless rollback)                                                      | `pier sync`     | 2 read-only MCP (`sync_status`/`sync_plan_get`, writes via Web/CLI); merged into Skill                                                | Local & cross-device (isomorphic `node()` RPC); **Settings → Plugins** (`settings.plugin`)                                                             |
 | `world` (opt-in) | `@ai-pier/plugin-world`    | Interactive simulation workspace (Cyber Foundry, Sunny Cafe & Farm, Ocean Ark skins + in-place chat & approval overlay + generic capability landmarks, dual ON/OFF fallback & unknown extension discovery; off by default — say `"Turn on Pier World"` to enable)  | `pier world`    | `world_status` read-only MCP; standalone `pier-world` Skill                                                                           | Consumes Core generic read-only capability projections (zero hardcoded plugin IDs); primary left-rail view once enabled, zero trace when removed       |
 
-The `matters` plugin includes automatic grouping, dispatch presets, role prompts and Git worktree isolation. These experimental features are off by default. Enable them in the plugin settings.
+The `matters` plugin includes Pilot Mode, dispatch presets and role prompts. Experimental features are off by default. In Pilot Mode, Pilot leads use Git worktree isolation by default when dispatching writable tasks on the local device.
 
 ## Install and migrate
 

@@ -451,9 +451,21 @@ pier matter handover "$MATTER_ID" \
 - **只读（`read` / `read-write`）**：`matters_list`、`matter_context`、`matter_intake_candidates`、`matter_context_pack_get`、`matter_native_groups_list`
 - **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_assign`、`matter_dispatch`、`matter_delegate`、`matter_escalate`、`matter_handover`、`matter_route`、`matter_context_pack_set`、`matter_import_groups`、`matter_learn_habits`
 
-自动归组时用 `matter_intake_candidates` 查询候选，再用 `matter_route` 提交归组决定。遇到 `waiting_user_confirmation` 时，等待用户确认后再派发。新增共享记忆可向 `POST /api/matters/:matterId/memory` 提交标题和内容，由服务端分配唯一键。指定键编辑仍用 `PUT /api/matters/:matterId/memory/:key`。
+### 领航模式（Pilot Mode）
 
-自动归组的 `create_matter` 会将 `goal`（输入上限 1000 字）写入事项简介 `matters.summary`（省略时为空，不复读标题），会话摘要仍限 500 字；直接归组、回执前 pending 重放与卡片确认均一致。SQLite 幂等补列与 PostgreSQL v13 迁移保存初始简介，未改动时可安全撤销，修改或清空初始简介后拒绝撤销，历史空简介仍兼容。直接升级主控或卡片确认时，仅当此前实质调研/讨论已形成确认目标、核实事实、范围或约束才引导沉淀共享记忆，首轮直接开工或未定结论则跳过，不复读 `title`/`goal`；先用 `matter_context`（CLI：`pier matter show <matterId>`）去重父事项/已有记忆，再按需用 `matter_memory_upsert`（CLI：`pier matter memory <matterId> --set <key> --title ... --content ...`）记录。加入已有事项仅增量补充本轮新增的已确认结论，不覆盖已有记忆；仅写客观事实与已定结论，不堆聊天流水账，派 `plan` 盲出方案前勿写入主控个人草案或倾向。
+新配置默认关闭。在 Matters 设置里同时启用「实验性增强」和「领航模式」，或执行 `pier matter settings --experimental on --auto-group on`。关闭领航模式时，手动绑定、原有角色提示、派发和托管回调照常工作。已有事项和原生历史会保留。
+
+- 网页端新建领航会话时，支持 Pier MCP 的运行时默认开启跨设备协作读写权限。未挂载 MCP 时，主控通过本机 Pier CLI 协作。子会话派发预设和角色提示词可单独配置。
+- 领航主控派发本机可写的 `work` 任务时，默认使用 `worktree=auto`。在 Git 主工作区，Pier 从已提交的代码创建独立工作树，不带入未提交的改动。如果当前目录已在独立工作树中，Pier 会复用它。普通主控或关闭领航模式时默认使用 `none`。单次派发可用 `--worktree none|auto|create` 覆盖默认值。
+- 开启后，本机管理员通过 Pier 新建的普通对话默认担任主控。已有独立会话和原生客户端创建的独立会话在续聊时保持独立，仍可手动指定为事项主控。明确独立、仅整理、只读、受派发和代理消息不触发自动接入。
+- 主控先回答问题。确认独立交付目标后，通过 `matter_intake_candidates` 或 `pier matter intake candidates --current` 查询候选。CLI 的 `--current` 读取 `PIER_SESSION_ID`，也可以传入指引中的入口 ID。使用**候选返回的本次 intakeId** 调用 `matter_route`。同一条消息里有多个独立需求时，用不同的 `itemKey` 或 `--item-key`。
+- 用 `join_as_coordinator` 加入或切回某个事项。后台回调按托管单处理。遇到 `waiting_user_confirmation` 只暂停对应需求。`skip_task` 只忽略本次操作，`standalone` 表示该会话退出领航模式。
+- 领航主控在首轮就收到核心职责和行为要求。自定义主控提示词会完整替换内置的简短行为要求，保留主控职责和权限限制。留空恢复默认。普通续聊和切换事项不重复附加。修改提示词或运行时确认上下文已压缩后，Pier 在下一次可投递的用户消息中附上最新要求。领航主控接班时也会收到这些要求。
+- 首次派发或验收前，主控可通过 `pier matter guidance` 或 `matter_intake_candidates({guide:true})` 读取分工、验收和异常处理流程。`pier-matters` Skill 提供操作示例。未安装 Skill 时仍可直接读取流程。普通事项主控及执行、方案、审查子会话沿用原有的角色提示词。
+
+新增共享记忆可向 `POST /api/matters/:matterId/memory` 提交标题和内容，由服务端分配唯一键。指定键编辑仍用 `PUT /api/matters/:matterId/memory/:key`。
+
+自动归组的 `create_matter` 会将 `goal`（输入上限 1000 字）写入事项简介 `matters.summary`（省略时为空，不复读标题），会话摘要仍限 500 字；直接归组、回执前 pending 重放与卡片确认均一致。SQLite 幂等补列与 PostgreSQL v13 迁移保存初始简介，未改动时可安全撤销，修改或清空初始简介后拒绝撤销，历史空简介仍兼容。直接完成归组或卡片确认时，仅当此前实质调研/讨论已形成确认目标、核实事实、范围或约束才引导沉淀共享记忆，首轮直接开工或未定结论则跳过，不复读 `title`/`goal`；先用 `matter_context`（CLI：`pier matter show <matterId>`）去重父事项/已有记忆，再按需用 `matter_memory_upsert`（CLI：`pier matter memory <matterId> --set <key> --title ... --content ...`）记录。加入已有事项仅增量补充本轮新增的已确认结论，不覆盖已有记忆；仅写客观事实与已定结论，不堆聊天流水账，派 `plan` 盲出方案前勿写入主控个人草案或倾向。
 
 所有 HTTP 接口挂载在鉴权保护的 `/api/matters/*` 命名空间下（包含统一自举端点 `POST /api/matters/bootstrap` 与原子主控交接端点 `POST /api/matters/:matterId/handover`，受管理员与多租户资源 ACL 保护，单会话分享访客默认拒绝 `403`）；`needs-human` 托管单自动接入统一注意力接口 `GET /api/attention`。通过 `POST /api/sessions` 或 `POST /api/workspace/sessions` 创建会话时，也可传入 `pluginData.matters` 直接将新会话归入指定事项。
 

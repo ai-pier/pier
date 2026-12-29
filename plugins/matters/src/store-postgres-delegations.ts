@@ -1,4 +1,4 @@
-import { manualOverrideSQL } from './store-intake.ts';
+import { requireSingle, intakeSQL, manualOverrideSQL } from './store-intake.ts';
 import {
   CallbackReleases,
   callbackAfterEdit,
@@ -100,7 +100,10 @@ export abstract class PostgresMattersDelegationsBase {
   }
 
   abstract requireMatter(id: string): Promise<Matter>;
-  abstract getBinding(sessionId: string): Promise<MatterSessionBinding | undefined>;
+  abstract getBinding(
+    sessionId: string,
+    matterId?: string,
+  ): Promise<MatterSessionBinding | undefined>;
   abstract assignSession(
     matterId: string,
     input: AssignMatterSessionInput,
@@ -367,7 +370,8 @@ export abstract class PostgresMattersDelegationsBase {
         ...dispatchValues(input, { booleanManaged: true }),
       ],
     );
-    const supBinding = await this.getBinding(supervisor);
+    const supBinding =
+      (await this.getBinding(supervisor, matter.id)) ?? (await this.getBinding(supervisor));
     if (!supBinding) {
       await this.assignSession(matter.id, {
         sessionId: supervisor,
@@ -695,7 +699,7 @@ export abstract class PostgresMattersDelegationsBase {
         work_state: string;
         handed_over_to: string | null;
       }>(
-        `SELECT role, work_state, handed_over_to FROM ${this.tables.sessions} WHERE session_id = $1 FOR SHARE`,
+        `SELECT role, work_state, handed_over_to FROM ${this.tables.sessions} WHERE session_id = $1 AND focused FOR SHARE`,
         [batch.supervisor],
       );
       const supRow = supRes.rows[0];
@@ -1207,22 +1211,36 @@ export abstract class PostgresMattersDelegationsBase {
 
   async unassignSessionWithDetails(
     sessionId: string,
-    options: { cancelDelegations?: boolean } = {},
+    options: { cancelDelegations?: boolean; matterId?: string } = {},
   ): Promise<{ unbound: boolean; matterId?: string; cancelledDelegations: MatterDelegation[] }> {
     this.ensureOpen();
     const cancelDelegations = options.cancelDelegations !== false;
-    const binding = await this.getBinding(sessionId);
+    const binding = await this.getBinding(sessionId, options.matterId);
     if (!binding) {
-      await this.db.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
+      if (!options.matterId)
+        await this.db.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
       return { unbound: false, cancelledDelegations: [] };
     }
     const now = new Date().toISOString();
     const cancelledIds = await this.db.transaction(async (tx) => {
-      await tx.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
-      const del = await tx.query(`DELETE FROM ${this.tables.sessions} WHERE session_id = $1`, [
-        sessionId,
-      ]);
+      const count = (
+        await tx.query(`SELECT 1 FROM ${this.tables.sessions} WHERE session_id=$1 FOR UPDATE`, [
+          sessionId,
+        ])
+      ).rows.length;
+      if (!options.matterId) requireSingle(count);
+      if (count === 1) await tx.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
+      else
+        await tx.query(
+          manualOverrideSQL(this.tables.intakes, 'session_id=$1 AND target_matter_id=$2'),
+          [sessionId, binding.matterId],
+        );
+      const del = await tx.query(
+        `DELETE FROM ${this.tables.sessions} WHERE session_id = $1 AND matter_id = $2`,
+        [sessionId, binding.matterId],
+      );
       if ((del.rowCount ?? 0) === 0) return null;
+      if (count > 1) await tx.query(intakeSQL(this.tables).refocus, [sessionId, binding.matterId]);
       let ids: string[] = [];
       if (cancelDelegations) {
         const openRes = await tx.query<{ id: string }>(
@@ -1272,7 +1290,7 @@ export abstract class PostgresMattersDelegationsBase {
 
   async unassignSession(
     sessionId: string,
-    options?: { cancelDelegations?: boolean },
+    options?: { cancelDelegations?: boolean; matterId?: string },
   ): Promise<boolean> {
     return (await this.unassignSessionWithDetails(sessionId, options)).unbound;
   }

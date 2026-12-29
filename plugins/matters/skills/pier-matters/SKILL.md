@@ -7,12 +7,16 @@ description: 'Manage AI Pier Matters (`pier matter`/`matter_*`): start matters &
 
 Matters provide arbitrary-depth recursive grouping (`parentId`), ancestor-inherited shared memory, and non-blocking multi-coordinator delegation in an isolated `matters.sqlite` database.
 
-## Automatic grouping for local sessions
+## Pilot Mode and automatic grouping for local sessions
 
-Only follow this flow when the first message contains a `<pier-intake>` envelope. Its public `intakeId` identifies the creation request. Answer questions and research requests directly. When work begins, query `matter_intake_candidates({ intakeId })` and submit `matter_route({ intakeId, decision, ... })`. Without session MCP, use the same ID with the CLI.
+Use automatic grouping only when Pier has enabled Pilot Mode for this session. New local chats receive `<pier-intake>` at creation. Resuming a standalone chat never enrolls it. The first message includes the current coordinator behavior, including any custom instructions. Follow it from the first reply. A new version replaces earlier behavioral preferences within the same role and permission boundaries. Pier can refresh it after a settings change, compaction or handoff. You are the user's coordinator even before the first matter exists. Answer questions and perform authorized routine operations directly. Discuss proposals until the user authorizes implementation.
+
+When an independent deliverable appears, query `matter_intake_candidates({ intakeId })` with the stable entry ID in the instruction. A session-scoped MCP caller can omit the ID. Always pass the **returned** `intakeId` to `matter_route`. For separate requirements in one user message pass distinct stable `itemKey` values. Use `matter_intake_candidates({ guide: true })` or `pier matter guidance` before the first dispatch or review for operational steps. Follow the current coordinator preferences when applying those steps. Use the original chat to report progress and accept or return each delivery.
 
 ```sh
-pier matter intake candidates "$INTAKE_ID"
+pier matter intake candidates "$ENTRY_ID"
+# With PIER_SESSION_ID set, pier matter intake candidates --current also works.
+# Use the returned intakeId below.
 pier matter intake route "$INTAKE_ID" --decision create_matter --title "$REQUIREMENT" --goal "$GOAL"
 pier matter intake show "$SESSION_ID"
 ```
@@ -20,10 +24,10 @@ pier matter intake show "$SESSION_ID"
 - Create one matter per requirement. A unique manually bound project becomes the parent. Supply additional repositories via `projectPaths` or `--project-paths`.
 - `create_matter` stores `goal` (up to 1000 characters) as the matter summary (omitted means empty, never a repeated title). The session summary keeps its 500-character limit. Direct routing, pending receipt replay and card confirmation share this behavior; editing or clearing the initial matter summary prevents safe undo.
 - On direct coordinator promotion or card confirmation, preserve background memory only if earlier substantive research/discussion yielded confirmed goals, verified facts, scope or constraints; skip first-turn work or unsettled discussion and do not repeat `title`/`goal`. Read `matter_context` (CLI: `pier matter show <matterId>`) first to avoid duplicating parent/existing memory, then use `matter_memory_upsert` (CLI: `pier matter memory <matterId> --set <key> --title ... --content ...`) only as needed. When joining, add only newly confirmed conclusions without overwriting existing memory. Record facts and settled conclusions, not chat logs or the coordinator's personal draft/preferences before a blind `plan` dispatch.
-- Choose `join_as_coordinator` with `matterId` for parallel work on an existing requirement, or `standalone` to stay independent.
-- Report a running duplicate with `duplicate_in_progress` and `duplicateSessionId`. Use `suggest_only` with candidate `matterIds` when unsure. On `waiting_user_confirmation`, stop editing and dispatching, explain briefly and wait for the user's reply or a `<pier-intake-wakeup>` confirmation.
+- Choose `join_as_coordinator` with `matterId` to associate or refocus existing work. Check current progress before dispatch. Scope callbacks to their matter and delegation. Use `skip_task` to ignore a one-off change. Reserve `standalone` for an explicit request to leave automatic coordination.
+- Report a running duplicate with `duplicate_in_progress` and `duplicateSessionId`. Use `suggest_only` with candidate `matterIds` when unsure. On `waiting_user_confirmation`, pause only the affected work. Associate an explicit user decision with its pending ID and `expectedVersion`. Other tasks can continue.
 
-Admins can manage project bindings with `pier matter roots <matterId> [--add <path>] [--remove <rootKey>]` and undo an untouched grouping with `pier matter intake undo <sessionId>`.
+Admins can manage project bindings with `pier matter roots <matterId> [--add <path>] [--remove <rootKey>]` and undo an untouched grouping with `pier matter intake undo <sessionId> --intake-id <id> --expected-version <updatedAt>`. For a session with multiple links, `pier matter unassign <sessionId> --matter-id <id>` removes just that membership.
 
 ## Playbook 0: Zero-Friction Bootstrap from Any Session
 
@@ -77,9 +81,11 @@ pier matter cancel "$TASK_ID"
 pier matter cleanup "$TASK_ID" --target-branch main
 ```
 
+With Pilot Mode enabled, Pilot leads default to `auto` for writable local `work` tasks. Other dispatches default to `none`. Override the policy per dispatch with `worktree` or `--worktree`. New worktrees exclude uncommitted edits from the original checkout.
+
 Check `collisionWarning` and `worktree.warning` before starting parallel edits. `worktree: "none"` reuses the directory. `auto` isolates writable local work in a Git main checkout, starting from committed code. `create` requires a local repository and a supervisor. Without delegation, `auto` reuses the directory and `create` is rejected. Pass a concise semantic `branch` / `--branch` (e.g. `feat/table-batch-import`, `fix/doorgod-500`) so Pier creates `pier/<branch>` (appending a short hash only on name/ref collisions; omitting `branch` falls back to `pier/<goal-slug>-<hash>` or `pier/<hash>`). Omit `requestId` on initial dispatch so the server generates a true random UUID; only reuse the same `requestId` when retrying an uncertain dispatch to reuse its checkout. Cancellation removes only a clean, unused copy still at its starting commit. If `worktreePreserved` is true, report the path and branch. After completion or cancellation, manual cleanup requires a clean, unused copy merged into the base branch or the specified target.
 
-Admins can inspect defaults with `pier matter settings`. Experiments and automatic worktrees start disabled. With experiments enabled, explicit selections override per-mode `dispatchProfiles` (agent, provider, model, effort), followed by compatible supervisor settings. Use `pier matter settings --role-prompts '{"plan":"Compare two options and cite evidence."}'` to replace role guidance for `coordinator`, `work`, `plan` or `review`. An empty string restores built-in guidance. The protocol and read-only rules always apply.
+Admins can inspect defaults with `pier matter settings`. Experimental enhancements start disabled. With experiments enabled, explicit selections override per-mode `dispatchProfiles` (agent, provider, model, effort), followed by compatible supervisor settings. Use `pier matter settings --role-prompts '{"plan":"Compare two options and cite evidence."}'` to replace role guidance for `coordinator`, `work`, `plan` or `review`. An empty string restores built-in guidance. The protocol and read-only rules always apply.
 
 ## Common `pier matter` Commands
 

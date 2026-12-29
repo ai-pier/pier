@@ -18,21 +18,40 @@ export function registerMatterOpsCli(
       else output(await client().listProjectRoots(id));
     });
 
-  const intake = matterCommand.command('intake').description('查询或决定新会话自动归组');
+  matterCommand
+    .command('guidance')
+    .description('查看领航模式的主控协作规范')
+    .action(async () => output(await client().coordinatorGuidance()));
+  const intake = matterCommand.command('intake').description('查询主控当前工作或按需求归组');
   intake
-    .command('candidates <intakeId>')
-    .action(async (id: string) => output(await client().intakeCandidates(id)));
+    .command('candidates [intakeId]')
+    .option('--current', '使用 PIER_SESSION_ID 对应的主控会话')
+    .option('--project-paths <paths...>', '目标项目目录')
+    .action(
+      async (id: string | undefined, opts: { current?: boolean; projectPaths?: string[] }) => {
+        const ref = opts.current ? process.env.PIER_SESSION_ID?.trim() : id;
+        if (!ref)
+          throw new Error('请传入主控入口 ID，或在已有 PIER_SESSION_ID 的会话中使用 --current。');
+        output(await client().intakeCandidates(ref, { projectPaths: opts.projectPaths }));
+      },
+    );
   intake
     .command('show <sessionId>')
     .action(async (id: string) => output(await client().getSessionIntake(id)));
   intake
     .command('undo <sessionId>')
-    .action(async (id: string) => output(await client().undoIntake(id)));
+    .option('--intake-id <id>', '只撤销指定的归组决定')
+    .option('--expected-version <version>', '归组决定的更新时间')
+    .action(async (id: string, opts: { intakeId?: string; expectedVersion?: string }) =>
+      output(await client().undoIntake(id, opts)),
+    );
   intake
     .command('route <intakeId>')
     .addOption(
       new Option('--decision <decision>').choices([...intakeDecisions]).makeOptionMandatory(),
     )
+    .option('--item-key <key>', '同一条输入中独立需求的稳定序号')
+    .option('--expected-version <version>', '待确认决定的版本')
     .option('--matter-id <id>', '目标事项')
     .option('--matter-ids <ids...>', '候选事项')
     .option('--parent-id <id>', '父项目事项')
@@ -50,8 +69,7 @@ export function registerMatterOpsCli(
     .command('settings')
     .description('读取或更新事项实验设置（仅管理员）')
     .addOption(new Option('--experimental <mode>', '实验功能总开关').choices(['on', 'off']))
-    .addOption(new Option('--auto-group <mode>', '自动归组').choices(['on', 'off']))
-    .addOption(new Option('--auto-worktree <mode>', '自动代码副本').choices(['on', 'off']))
+    .addOption(new Option('--auto-group <mode>', '领航模式').choices(['on', 'off']))
     .option('--set <json>', '部分更新实验设置，可传 rolePrompts 和 dispatchProfiles')
     .option(
       '--role-prompts <json>',
@@ -61,7 +79,6 @@ export function registerMatterOpsCli(
       async (opts: {
         experimental?: string;
         autoGroup?: string;
-        autoWorktree?: string;
         set?: string;
         rolePrompts?: string;
       }) => {
@@ -76,7 +93,6 @@ export function registerMatterOpsCli(
         }
         if (opts.experimental) patch.enabled = opts.experimental === 'on';
         if (opts.autoGroup) patch.autoGroupEnabled = opts.autoGroup === 'on';
-        if (opts.autoWorktree) patch.autoWorktreeEnabled = opts.autoWorktree === 'on';
         output(
           Object.keys(patch).length
             ? await client().updateExperimentalSettings(patch)

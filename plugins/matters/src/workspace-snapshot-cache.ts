@@ -203,7 +203,10 @@ export class WorkspaceSnapshotCache {
     if (stillFreshAfterExp && !this.cachedExperimental) {
       this.cachedExperimental = experimental;
     }
-    const intakes: MatterIntakeRecord[] = await this.store.listActiveIntakes();
+    const intakes: MatterIntakeRecord[] =
+      experimental.enabled && experimental.autoGroupEnabled
+        ? await this.store.listActiveIntakes()
+        : [];
     const stillFresh = stillFreshAfterExp && this.store.revision === revision;
     const intakesDigest =
       intakes.length === 0 ? '0' : sha256Hex(JSON.stringify(intakes)).slice(0, 16);

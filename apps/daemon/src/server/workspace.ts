@@ -384,13 +384,14 @@ export function registerWorkspaceRoutes(
       model: effectiveSettings?.model,
       effort: effectiveSettings?.effort,
     });
-    const prepared = !isTargetRemote
-      ? await localCreation(
-          req,
-          { ...creation, ...(effectiveSettings && { settings: effectiveSettings }) },
-          pluginData,
-        )
-      : undefined;
+    const prepared =
+      !isTargetRemote && !sourceSessionId && !chainSupervisorSessionId && !trimmedDelegated
+        ? await localCreation(
+            req,
+            { ...creation, ...(effectiveSettings && { settings: effectiveSettings }) },
+            pluginData,
+          )
+        : undefined;
     const pierMcp = prepared?.pierMcp ?? creation.pierMcp;
     const resolved = mentions?.length
       ? await resolveAndFormatMentions({

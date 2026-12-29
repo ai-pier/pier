@@ -1,5 +1,6 @@
 import { collaborationPrompt } from './prompts.ts';
 import { Grouping } from './grouping.ts';
+import { roleVersion } from './coordinator.ts';
 import { formatIntakePrompt } from './intake.ts';
 import { registerGroupingRoutes } from './routes/grouping.ts';
 import { fileURLToPath } from 'node:url';
@@ -125,19 +126,31 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       const grouping = new Grouping(store, host);
       host.registerSessionCreationHook?.(
         async ({ text, requestId, cwd, pluginData, settings, supportsPierMcp, pierMcp }) => {
-          if (!automatic(pluginData) || isReadOnlyPermissionMode(settings?.permissionMode)) return;
+          if (
+            (pluginData?.matters && !automatic(pluginData)) ||
+            isReadOnlyPermissionMode(settings?.permissionMode) ||
+            pierMcp === 'read'
+          )
+            return;
           const exp = await store.getExperimentalSettings();
           if (!exp.enabled || !exp.autoGroupEnabled) return;
-          await store.startIntake(requestId, cwd);
+          await store.startIntake(requestId, cwd, roleVersion(exp));
           return {
-            text: formatIntakePrompt(text, requestId, { hasMcp: supportsPierMcp }),
-            ...(supportsPierMcp && { pierMcp: pierMcp ?? 'read-write' }),
+            text: formatIntakePrompt(text, requestId, {
+              behavior: exp.rolePrompts.coordinator,
+              hasMcp: supportsPierMcp && (!!pierMcp || automatic(pluginData)),
+            }),
+            ...(automatic(pluginData) && supportsPierMcp && { pierMcp: pierMcp ?? 'read-write' }),
           };
         },
       );
       unsubscribes.push(
         host.onEvent((event) => {
-          void grouping.handleEvent(event);
+          void grouping
+            .handleEvent(event)
+            .catch(() =>
+              host.log('warn', 'Matter observation failed', { sessionId: event.sessionId }),
+            );
         }),
       );
       unsubscribes.push(
@@ -180,7 +193,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // Register read-only session topology contributor so generic consumers can
       // group sessions and skip managed child sessions without coupling to Matters.
       host.registerSessionTopologyProvider?.(createMatterTopologyProvider(host, store));
-      registerMatterSuccessionHooks(host, store, engine);
+      registerMatterSuccessionHooks(host, store, engine, context.dispatchPrompts);
       // Register plugin attention provider: surface needs-human delegations into GET /api/attention
       // while strictly respecting multi-tenant resource isolation.
       host.registerAttentionProvider(createMatterAttentionProvider(host, store));
@@ -282,66 +295,70 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 
       // 2b. One-time lazy introduction for existing sessions explicitly switched to collaborate mode,
       //     plus passive watermark-gated next-turn delta hints for workspace global shared memory.
-      //     Standalone & organize-only sessions return unmodified text with ZERO injection.
-      host.registerSendPromptContributor(
-        async ({ sessionId, text, requestId, pierMcp, isHumanSend }) => {
-          const binding = await store.getBinding(sessionId);
-          const matter = binding && (await store.getMatter(binding.matterId));
-          if (!binding || !matter || matter.status !== 'active') return { text };
-          const onRearmDelivered = await prepareDelegationAutoRearm({
-            sessionId,
-            matterId: matter.id,
+      //     Only enrolled Pilot sessions can receive an unbound coordinator prompt.
+      host.registerSendPromptContributor(async (input) => {
+        const { sessionId, requestId, pierMcp, isHumanSend } = input;
+        const binding = await store.getBinding(sessionId);
+        const auto = await grouping.prepare(input, binding);
+        const text = auto?.text ?? input.text;
+        const matter = binding && (await store.getMatter(binding.matterId));
+        if (!binding || !matter || matter.status !== 'active') return auto ?? { text };
+        const onRearmDelivered = await prepareDelegationAutoRearm({
+          sessionId,
+          matterId: matter.id,
+          text: input.text,
+          requestId,
+          isHumanSend,
+          store,
+          engine,
+        });
+        if (binding.contextMode !== 'collaborate')
+          return onRearmDelivered ? { text, onDelivered: onRearmDelivered } : { text };
+        const targetSig = `${binding.matterId}:${binding.role}`;
+        const intro = await store.getIntroductionState(sessionId);
+        const needsIntro = !(intro.signature === targetSig && intro.requestId !== requestId);
+        if (needsIntro) {
+          const ancestors = await store.ancestorChain(matter.id);
+          const effMem = await store.effectiveMemory(matter.id);
+          const { memoryKeys, counts } = memoryPointers(effMem);
+          const globalMemoryKeys = (effMem.global ?? [])
+            .filter((entry) => matchesGlobalMemoryAudience(entry.audience, binding))
+            .map((entry) => entry.key);
+          const latestGlobalRev = await store.getGlobalMemoryRevision();
+          const openSupervised = (
+            await store.listDelegations({
+              childSessionId: sessionId,
+              onlyOpen: true,
+            })
+          )[0];
+          const enriched = collaborationPrompt(
             text,
-            requestId,
-            isHumanSend,
-            store,
-            engine,
-          });
-          if (binding.contextMode !== 'collaborate')
-            return onRearmDelivered ? { text, onDelivered: onRearmDelivered } : { text };
-          const targetSig = `${binding.matterId}:${binding.role}`;
-          const intro = await store.getIntroductionState(sessionId);
-          const needsIntro = !(intro.signature === targetSig && intro.requestId !== requestId);
-          if (needsIntro) {
-            const ancestors = await store.ancestorChain(matter.id);
-            const effMem = await store.effectiveMemory(matter.id);
-            const { memoryKeys, counts } = memoryPointers(effMem);
-            const globalMemoryKeys = (effMem.global ?? [])
-              .filter((entry) => matchesGlobalMemoryAudience(entry.audience, binding))
-              .map((entry) => entry.key);
-            const latestGlobalRev = await store.getGlobalMemoryRevision();
-            const openSupervised = (
-              await store.listDelegations({
-                childSessionId: sessionId,
-                onlyOpen: true,
-              })
-            )[0];
-            const enriched = collaborationPrompt(
-              text,
-              {
-                matterId: matter.id,
-                matterTitle: matter.title,
-                ancestorTitles: ancestors.map((a) => a.title),
-                role: binding.role,
-                supervisorSessionId: openSupervised?.supervisorSessionId,
-                goal: openSupervised?.goal,
-                acceptanceCriteria: openSupervised?.acceptanceCriteria,
-                doneWhen: openSupervised?.doneWhen,
-                memoryKeys,
-                ...(globalMemoryKeys.length ? { globalMemoryKeys } : {}),
-                coordinatorHintAddon:
-                  binding.role === 'coordinator' ? intro.pendingHintAddon : undefined,
-                hasMcp: !!pierMcp,
-              },
-              {
-                experimental: await store.getExperimentalSettings(),
-                mode: openSupervised?.dispatchMode,
-              },
-              pierMcp === 'read',
-            );
-            return {
-              text: enriched,
-              onDelivered: composeDeliveredHooks(async () => {
+            {
+              matterId: matter.id,
+              matterTitle: matter.title,
+              ancestorTitles: ancestors.map((a) => a.title),
+              role: binding.role,
+              supervisorSessionId: openSupervised?.supervisorSessionId,
+              goal: openSupervised?.goal,
+              acceptanceCriteria: openSupervised?.acceptanceCriteria,
+              doneWhen: openSupervised?.doneWhen,
+              memoryKeys,
+              ...(globalMemoryKeys.length ? { globalMemoryKeys } : {}),
+              coordinatorHintAddon:
+                binding.role === 'coordinator' ? intro.pendingHintAddon : undefined,
+              hasMcp: !!pierMcp,
+            },
+            {
+              experimental: await store.getExperimentalSettings(),
+              mode: openSupervised?.dispatchMode,
+              briefCoordinator: !!auto,
+            },
+            pierMcp === 'read',
+          );
+          return {
+            text: enriched,
+            onDelivered: composeDeliveredHooks(
+              async () => {
                 await store.markSessionIntroduced(sessionId, targetSig, requestId);
                 if (latestGlobalRev > 0) {
                   await store.markSessionGlobalMemorySeen(
@@ -354,35 +371,46 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 if (intro.signature !== targetSig)
                   emitMemoryInjected(host, sessionId, matter.id, binding.role, counts);
                 host.notifyWorkspaceChange();
-              }, onRearmDelivered),
-            };
-          }
+              },
+              auto?.onDelivered,
+              onRearmDelivered,
+            ),
+          };
+        }
 
-          const delta = await contributeGlobalMemoryDelta({
-            store,
-            host,
-            binding,
-            matter,
-            sessionId,
-            text,
-            requestId,
-            pierMcp,
-          });
-          const onDelivered = composeDeliveredHooks(delta.onDelivered, onRearmDelivered);
-          return onDelivered ? { text: delta.text, onDelivered } : { text: delta.text };
-        },
-      );
+        const delta = await contributeGlobalMemoryDelta({
+          store,
+          host,
+          binding,
+          matter,
+          sessionId,
+          text,
+          requestId,
+          pierMcp,
+        });
+        const onDelivered = composeDeliveredHooks(
+          delta.onDelivered,
+          auto?.onDelivered,
+          onRearmDelivered,
+        );
+        return onDelivered ? { text: delta.text, onDelivered } : { text: delta.text };
+      });
 
       // 3. After session creation, persist binding & optional delegation automatically.
       unsubscribes.push(
         host.onSessionCreated(async (info) => {
           const { sessionId, requestId, agent, pluginData, cwd, deviceId } = info;
-          if (automatic(pluginData)) {
-            await grouping.created(requestId, sessionId);
+          const matterContext = readMatterContext(pluginData);
+          if (!matterContext) {
+            if (
+              !info.sourceSessionId &&
+              !deviceId &&
+              (!pluginData?.matters || automatic(pluginData)) &&
+              (await grouping.enabled())
+            )
+              await grouping.created(requestId, sessionId, !!info.pierMcp);
             return;
           }
-          const matterContext = readMatterContext(pluginData);
-          if (!matterContext) return;
           const role = matterContext.role ?? 'member';
           const contextMode = matterContext.contextMode ?? defaultMatterContextMode(role);
           const goal = matterContext.goal?.trim();
