@@ -1,0 +1,378 @@
+/* ==========================================================================
+   Module 2: BuildAdeMorphDemo (Shell + 01 Workbench + 03 World + Contract)
+   Strictly tokenized against design-system.css for light/dark parity
+   ========================================================================== */
+
+.ade-morph-shell {
+  border: 1px solid var(--border-default);
+  border-radius: 16px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ade-morph-head {
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ade-morph-head-copy h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.ade-morph-head-copy p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.ade-morph-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ade-morph-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.ade-morph-tab:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+}
+
+.ade-morph-tab.is-active {
+  background: var(--accent);
+  color: var(--ink-inverse);
+  border-color: var(--accent);
+  font-weight: 650;
+}
+
+.ade-morph-tab-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ade-morph-stage {
+  padding: 18px 20px;
+  background: var(--bg-canvas);
+  position: relative;
+}
+
+/* Status Dots */
+.ade-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.ade-status-dot.is-working {
+  background: var(--dot-running);
+}
+.ade-status-dot.is-waiting {
+  background: var(--dot-attention);
+}
+.ade-status-dot.is-done {
+  background: var(--dot-mesh);
+}
+
+/* Morph 01: Compact Default Two-Column Workbench */
+.ade-wb-preview {
+  display: grid;
+  grid-template-columns: minmax(230px, 0.85fr) minmax(0, 1.45fr);
+  gap: 14px;
+}
+
+.ade-wb-rail {
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-rail);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ade-wb-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.ade-live-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--tone-running-bg);
+  color: var(--tone-running);
+}
+
+.ade-wb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-wb-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 8px;
+  padding: 8px 9px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.ade-wb-item:hover {
+  background: var(--bg-hover);
+}
+
+.ade-wb-item.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-xs);
+}
+
+.ade-wb-item .ade-status-dot {
+  margin-top: 5px;
+}
+
+.ade-wb-item-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ade-wb-item-text strong {
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ade-wb-item-text small {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.ade-wb-main {
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ade-wb-main-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ade-wb-matter-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.ade-wb-main-top h3 {
+  margin: 2px 0 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.ade-wb-device-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+.ade-wb-bubble {
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-wb-bubble-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+}
+
+.ade-wb-bubble-head span:last-child {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.ade-wb-bubble p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.ade-wb-memory-card {
+  border: 1px dashed var(--border-default);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--bg-canvas);
+}
+
+.ade-wb-memory-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin-bottom: 6px;
+}
+
+.ade-wb-memory-card ul {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+/* Morph 03: Pier World 2.5D Official Plugin Example */
+.ade-world-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ade-world-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--ink-primary);
+}
+
+.ade-world-callout p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  font-weight: 550;
+}
+
+.ade-world-shot {
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.ade-world-shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Shared Contract Footer Strip */
+.ade-contract-bar {
+  padding: 12px 20px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ade-contract-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.ade-contract-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ade-contract-pills code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+@media (max-width: 960px) {
+  .ade-wb-preview {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .ade-morph-head,
+  .ade-morph-stage,
+  .ade-contract-bar {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .ade-morph-tab {
+    flex: 1 1 auto;
+    justify-content: center;
+    font-size: 12px;
+    padding: 6px 10px;
+  }
+}

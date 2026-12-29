@@ -236,6 +236,22 @@ export const docCatalog: readonly DocNavItem[] = [
 
 export const docBySlug = new Map<DocSlug, DocNavItem>(docCatalog.map((item) => [item.slug, item]));
 
+/** Canonical slug aliases that preserve explicit overlay overrides while supporting stable doc links. */
+export const docSlugAliases: Readonly<Record<string, DocSlug>> = {
+  integration: 'architecture',
+};
+
+export function resolveDocSlugAlias(
+  slug: DocSlug,
+  knownDocs: ReadonlyMap<DocSlug, DocNavItem> = docBySlug,
+): DocSlug {
+  const normalized = slug.toLowerCase();
+  if (knownDocs.has(normalized)) return normalized;
+  const alias = docSlugAliases[normalized];
+  if (alias && knownDocs.has(alias)) return alias;
+  return normalized;
+}
+
 /** Map repository markdown filenames to internal docs portal slugs. */
 export const mdFilenameToSlug: Record<string, DocSlug> = {
   'zero-intrusion.md': 'zero-intrusion',

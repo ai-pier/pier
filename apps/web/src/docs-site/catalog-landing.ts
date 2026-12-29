@@ -393,8 +393,8 @@ export const packageMatrix: Array<{
   {
     pkg: '@ai-pier/plugin-notify',
     role: {
-      zh: '防打扰主动触达与移动闭环（PWA 推送与飞书长连接交互卡片）',
-      en: 'Proactive notifications & mobile decision loop (Web Push & Feishu interactive cards)',
+      zh: '防打扰主动触达与移动闭环（PWA 推送与即时通讯交互卡片）',
+      en: 'Proactive notifications & mobile decision loop (Web Push & chat bot interactive cards)',
     },
     slug: 'plugins',
   },
