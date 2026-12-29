@@ -1006,12 +1006,14 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
   const hasFailure = items.some(
     (item) => Boolean(item.lastFailure) || item.lastChildActivity === 'failed',
   );
+  const hasInterrupted = items.some((item) => item.lastChildActivity === 'interrupted');
   const hasNoProgress = items.some((item) => item.eventType === 'no_progress');
   const hasUnverifiedDoneWhen = items.some((item) => hasPendingDoneWhen(item.doneWhen));
   const allCleanReceipts =
     !hasWaitingApproval &&
     !hasEscalation &&
     !hasFailure &&
+    !hasInterrupted &&
     !hasNoProgress &&
     !hasUnverifiedDoneWhen &&
     items.length > 0 &&
@@ -1020,7 +1022,15 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
   const alerts: string[] = [];
   if (hasNoProgress) {
     alerts.push(
-      'no_progress 巡检告警：子会话已持续无实质进展，请用 session_read 检查是否卡死，决定追问（session_send）、接管（takeover）、取消或改派；若下一窗口仍无进展将自动升级至人工待介入。',
+      'no_progress 巡检告警：子会话已持续无实质进展，可重试/改派，或用 pier matter cancel <id> 取消并回收；若下一窗口仍无进展将自动升级至人工待介入。',
+    );
+  }
+  if (hasFailure) {
+    alerts.push('异常处置：子会话执行失败，可重试/改派，或用 pier matter cancel <id> 取消并回收。');
+  }
+  if (hasInterrupted) {
+    alerts.push(
+      '人工中断：子会话已被人工中断，可静默留存或视需要与用户确认原因及关联会话处理，勿擅自重启。',
     );
   }
   if (hasUnverifiedDoneWhen) {
