@@ -805,12 +805,20 @@ export class PostgresMattersStore
     input: UpdateMatterSessionIndexInput,
   ): Promise<MatterSessionBinding> {
     this.ensureOpen();
+    const targetMatterId = input.matterId?.trim() || undefined;
     const row = await this.db.transaction(async (tx) => {
-      const curRes = await tx.query<BindingRow>(
-        `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1 FOR UPDATE`,
-        [sessionId],
-      );
-      requireSingle(curRes.rows.length);
+      const curRes = targetMatterId
+        ? await tx.query<BindingRow>(
+            `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1 AND matter_id = $2 FOR UPDATE`,
+            [sessionId, targetMatterId],
+          )
+        : await tx.query<BindingRow>(
+            `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1 FOR UPDATE`,
+            [sessionId],
+          );
+      if (!targetMatterId) {
+        requireSingle(curRes.rows.length);
+      }
       if (!curRes.rows[0]) {
         throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
       }
@@ -824,7 +832,7 @@ export class PostgresMattersStore
         `UPDATE ${this.tables.sessions}
             SET summary = $1, tags_json = $2, receipt_json = $3, work_state = $4,
                 indexed_session_updated_at = $5, indexed_at = $6, indexed_by = $7, updated_at = $8
-          WHERE session_id = $9
+          WHERE session_id = $9 AND matter_id = $10
          RETURNING *`,
         [
           v.summary,
@@ -836,6 +844,7 @@ export class PostgresMattersStore
           v.indexedBy,
           now,
           sessionId,
+          binding.matterId,
         ],
       );
       if (input.receipt !== undefined) {

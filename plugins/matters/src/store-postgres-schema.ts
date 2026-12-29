@@ -5,6 +5,7 @@ import { matterLimits } from './model.ts';
 import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
 import { migrateDirectoryPostgresV14 } from './store-directory-postgres.ts';
 import { migrateGlobalMemoryPostgresV15 } from './store-global-memory-postgres.ts';
+import { migrateSettlementEpochIndexesPostgresV24 } from './store-delegation-settlement.ts';
 
 export { PostgresMatterMemoryStore } from './store-postgres-memory.ts';
 
@@ -30,6 +31,7 @@ export interface PostgresMattersTables {
   readonly directoryCalls: string;
   readonly globalMemory: string;
   readonly globalMemorySync: string;
+  readonly isoEpochMsFn: string;
 }
 
 export function postgresMattersTables(rawSchema: string): PostgresMattersTables {
@@ -58,6 +60,7 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     directoryCalls: q('matter_directory_calls'),
     globalMemory: q('matter_global_memory'),
     globalMemorySync: q('matter_global_memory_sync'),
+    isoEpochMsFn: q('pier_matters_iso_epoch_ms'),
   };
 }
 
@@ -606,6 +609,7 @@ export async function migrateMattersPostgresSchema(
          VALUES ('matters', 23, '023_delegations_settlement_indexes')`,
       );
     }
+    await migrateSettlementEpochIndexesPostgresV24(tx, tables);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

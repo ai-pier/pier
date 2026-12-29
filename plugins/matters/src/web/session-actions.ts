@@ -2,6 +2,7 @@ import type { Session } from '@ai-pier/core';
 import type { SidebarSessionMenuItem } from '@ai-pier/core/plugin';
 import {
   type DelegationStatus,
+  type MatterSessionBinding,
   type MatterSessionRole,
   type MatterSessionWorkState,
   type MatterWorkspaceSnapshot,
@@ -100,9 +101,16 @@ export function createSessionActions({
       );
     }
   }
-  async function setSessionWorkState(sessionId: string, workState: MatterSessionWorkState) {
+  async function setSessionWorkState(
+    sessionId: string,
+    workState: MatterSessionWorkState,
+    matterId?: string,
+  ) {
     try {
-      await client.updateMatterSessionIndex(sessionId, { workState });
+      await client.updateMatterSessionIndex(sessionId, {
+        workState,
+        ...(matterId && { matterId }),
+      });
       clearActionError();
       await refreshWorkspaceNow();
     } catch (err) {
@@ -154,7 +162,10 @@ export function createSessionActions({
           ),
         );
       }
-      await client.updateMatterSessionIndex(sessionId, { workState });
+      await client.updateMatterSessionIndex(sessionId, {
+        workState,
+        ...(targetMatterId && { matterId: targetMatterId }),
+      });
       clearActionError();
       await refreshWorkspaceNow();
     } catch (err) {
@@ -214,10 +225,10 @@ export function createSessionActions({
   function buildSessionMenuItems(
     m: MatterModel,
     s: Session,
-    opts: { isEn: boolean; isMuted?: boolean },
+    opts: { isEn: boolean; isMuted?: boolean; binding?: MatterSessionBinding },
   ): SidebarSessionMenuItem[] {
     const { isEn, isMuted = false } = opts;
-    const binding = m.bindingBySession.get(s.id);
+    const binding = opts.binding ?? m.bindingBySession.get(s.id);
     if (!binding && m.coordinatorIds.has(s.id)) {
       const targets = buildMatterTargetMenuItems(m, undefined, (id) => {
         void setSessionRole(id, s.id, 'coordinator');
@@ -292,7 +303,7 @@ export function createSessionActions({
         id: 'restore',
         label: isEn ? 'Restore to Active' : '恢复活跃',
         icon: 'restore',
-        onSelect: () => void setSessionWorkState(s.id, 'active'),
+        onSelect: () => void setSessionWorkState(s.id, 'active', binding.matterId),
       });
     } else {
       const isCoordinator = binding.role === 'coordinator';
@@ -301,14 +312,14 @@ export function createSessionActions({
           id: 'archive',
           label: isEn ? 'Accept & Archive' : '验收通过并归档',
           icon: 'archive',
-          onSelect: () => void setSessionWorkState(s.id, 'archived'),
+          onSelect: () => void setSessionWorkState(s.id, 'archived', binding.matterId),
         });
         if (!isCoordinator) {
           items.push({
             id: 'mark-done',
             label: isEn ? 'Accept & Mark Done' : '验收通过并标为已完成',
             icon: 'check',
-            onSelect: () => void setSessionWorkState(s.id, 'done'),
+            onSelect: () => void setSessionWorkState(s.id, 'done', binding.matterId),
           });
         }
       } else if (isActiveOrApproval || isNeedsHuman) {
@@ -346,14 +357,14 @@ export function createSessionActions({
           id: 'archive',
           label: isEn ? 'Archive' : '归档',
           icon: 'archive',
-          onSelect: () => void setSessionWorkState(s.id, 'archived'),
+          onSelect: () => void setSessionWorkState(s.id, 'archived', binding.matterId),
         });
         if (!isCoordinator) {
           items.push({
             id: 'mark-done',
             label: isEn ? 'Mark as Done' : '标为已完成',
             icon: 'check',
-            onSelect: () => void setSessionWorkState(s.id, 'done'),
+            onSelect: () => void setSessionWorkState(s.id, 'done', binding.matterId),
           });
         }
       }

@@ -17,13 +17,13 @@ import {
   delegationShortLabel,
   delegationPillTone,
   getDelegationForBinding,
-  getNeedsHumanForBinding,
   isSessionBusy,
   isFocusVisibleSession,
   summarizeSupervisedDelegations,
   type MatterModel,
 } from './sidebar-model.ts';
 import type { SessionActions } from './session-actions.ts';
+import { resolveSessionRowControls } from './session-row-model.ts';
 import { cleanSessionTitle, stripMarkdownInline } from './escalation-format.ts';
 type SidebarContext = PierWebSlotContexts['sidebar.top'];
 function serializeMenuItems(items?: readonly SidebarSessionMenuItem[]): string {
@@ -192,15 +192,11 @@ export function createSessionRows(
   actions: SessionActions,
   nowMs = Date.now(),
 ) {
-  const {
-    resolveNeedsHumanInSidebar,
-    setSessionWorkState,
-    settleAndSetWorkState,
-    buildSessionMenuItems,
-  } = actions;
+  const { buildSessionMenuItems } = actions;
   function renderSessionItem(
     s: Session,
     extra?: {
+      binding?: MatterSessionBinding;
       role?: MatterSessionRole;
       delegation?: MatterDelegation;
       indent?: number;
@@ -211,10 +207,24 @@ export function createSessionRows(
       onRowClick?: () => void;
     },
   ) {
-    const binding = matterModel.bindingBySession.get(s.id);
-    const del = extra?.delegation ?? getDelegationForBinding(matterModel, binding, s.id);
+    const {
+      binding,
+      delegation: del,
+      escalatedList,
+      action,
+      quickAction,
+    } = resolveSessionRowControls({
+      matterModel,
+      session: s,
+      binding: extra?.binding,
+      delegation: extra?.delegation,
+      muted: extra?.muted,
+      isEn,
+      dismissible,
+      dismiss,
+      actions,
+    });
     const delLabel = del ? delegationShortLabel[del.status][isEn ? 'en' : 'zh'] : undefined;
-    const escalatedList = getNeedsHumanForBinding(matterModel, binding, s.id);
     const primaryEsc = escalatedList[0];
     const escReason =
       cleanSessionTitle(
@@ -313,63 +323,9 @@ export function createSessionRows(
         ? `Decision needed: ${escReason}`
         : `待人工拍板：${escReason}`
       : extra?.replyPreview || undefined;
-    const action: SidebarSessionAction | undefined = primaryEsc
-      ? {
-          label: isEn ? 'Clear decision alert' : '解除待拍板告警',
-          title: isEn
-            ? 'Acknowledge and clear from Attention (pauses delegation)'
-            : '一键解除待拍板告警（转为人工接管并移出待介入）',
-          icon: 'close',
-          onClick: () => {
-            void resolveNeedsHumanInSidebar(
-              s,
-              dismissible.has(s.id) ? dismiss : undefined,
-              binding?.matterId ?? primaryEsc.matterId,
-            );
-          },
-        }
-      : undefined;
     const isStandalone = !binding;
     const isMuted = Boolean(extra?.muted);
-    const isBlockingDelegation = del?.status === 'active' || del?.status === 'waiting-approval';
-    const quickAction: SidebarSessionAction | undefined =
-      !isStandalone && !action && (isMuted || !isBlockingDelegation)
-        ? isMuted
-          ? {
-              label: isEn ? 'Restore to active' : '恢复活跃',
-              title: isEn ? 'Restore back to active list' : '一键恢复到活跃列表',
-              icon: 'restore',
-              testId: 'session-quick-restore-btn',
-              onClick: () => void setSessionWorkState(s.id, 'active'),
-            }
-          : del?.status === 'reviewing'
-            ? {
-                label: isEn ? 'Accept & Archive' : '验收通过并归档',
-                title: isEn
-                  ? 'Complete review and archive to Completed & History'
-                  : '验收通过并归档到「已完成与历史」',
-                icon: 'archive',
-                testId: 'session-quick-archive-btn',
-                onClick: () => void setSessionWorkState(s.id, 'archived'),
-              }
-            : del?.status === 'paused-by-human'
-              ? {
-                  label: isEn ? 'Archive' : '归档',
-                  title: isEn ? 'Archive to Completed & History' : '一键归档到「已完成与历史」',
-                  icon: 'archive',
-                  testId: 'session-quick-archive-btn',
-                  onClick: () =>
-                    void settleAndSetWorkState(s.id, 'archived', 'cancel', binding.matterId),
-                }
-              : {
-                  label: isEn ? 'Archive' : '归档',
-                  title: isEn ? 'Archive to Completed & History' : '一键归档到「已完成与历史」',
-                  icon: 'archive',
-                  testId: 'session-quick-archive-btn',
-                  onClick: () => void setSessionWorkState(s.id, 'archived'),
-                }
-        : undefined;
-    const menuItems = buildSessionMenuItems(matterModel, s, { isEn, isMuted });
+    const menuItems = buildSessionMenuItems(matterModel, s, { isEn, isMuted, binding });
     return (
       <HostSessionRow
         key={s.id}
@@ -459,7 +415,7 @@ export function createSessionRows(
         rendered.add(sessionId);
         const b = bindingMap.get(sessionId);
         const out: ReactNode[] = [
-          renderSessionItem(s, { role: b?.role, delegation, indent, muted }),
+          renderSessionItem(s, { binding: b, role: b?.role, delegation, indent, muted }),
         ];
         for (const child of childrenBySup.get(sessionId) ?? []) {
           out.push(...renderBranch(child.session.id, indent + 1, child.delegation));

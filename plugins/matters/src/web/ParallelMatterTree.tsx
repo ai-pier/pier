@@ -714,6 +714,7 @@ export function ParallelMatterTree({
             <div key={s.id} className="matter-pt-session-cluster">
               <ul className="session-list">
                 {renderSessionItem(s, {
+                  binding: b,
                   role: b.role,
                   replyPreview: isCoord ? b.lastReplyPreview : undefined,
                   unread,
@@ -744,6 +745,7 @@ export function ParallelMatterTree({
                     <ul className="session-list">
                       {delEntries.map(({ session: child, binding: cb, delegation, muted }) =>
                         renderSessionItem(child, {
+                          binding: cb,
                           role: cb?.role,
                           delegation,
                           muted,
@@ -782,7 +784,7 @@ export function ParallelMatterTree({
                     {nonDelegatedHistory.map((b) => {
                       const s = filteredById.get(b.sessionId);
                       if (!s) return null;
-                      return renderSessionItem(s, { role: b.role, muted: true });
+                      return renderSessionItem(s, { binding: b, role: b.role, muted: true });
                     })}
                   </ul>
                 )}

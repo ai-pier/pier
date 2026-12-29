@@ -743,14 +743,15 @@ export class MattersStore {
          ON matter_delegations(matter_id, child_session_id)
          WHERE status NOT IN ('completed', 'cancelled')`,
     );
+    this.db.exec('DROP INDEX IF EXISTS matter_delegations_matter_child_terminal');
     this.db.exec(
-      `CREATE INDEX IF NOT EXISTS matter_delegations_matter_child_terminal
+      `CREATE INDEX IF NOT EXISTS matter_delegations_matter_child_terminal_epoch
          ON matter_delegations(
            matter_id,
            child_session_id,
-           COALESCE(NULLIF(completed_at, ''), updated_at) DESC,
-           updated_at DESC,
-           created_at DESC,
+           unixepoch(COALESCE(NULLIF(completed_at, ''), updated_at), 'subsec') DESC,
+           unixepoch(updated_at, 'subsec') DESC,
+           unixepoch(created_at, 'subsec') DESC,
            id ASC
          )
          WHERE status IN ('completed', 'cancelled')`,
@@ -1457,20 +1458,25 @@ export class MattersStore {
     sessionId: string,
     input: UpdateMatterSessionIndexInput,
   ): MatterSessionBinding {
+    const targetMatterId = input.matterId?.trim() || undefined;
     const ownTx = !this.db.isTransaction;
+    let resolvedMatterId = targetMatterId;
     this.db.exec(ownTx ? 'BEGIN IMMEDIATE' : 'SAVEPOINT matters_session_index');
     try {
-      requireSingle(this.sessionBindings(sessionId).length);
-      const binding = this.getBinding(sessionId);
+      if (!targetMatterId) {
+        requireSingle(this.sessionBindings(sessionId).length);
+      }
+      const binding = this.getBinding(sessionId, targetMatterId);
       if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
       if (input.expectedMatterId && binding.matterId !== input.expectedMatterId) {
         throw new PierError('matter_session_changed', '会话所属事项已变更，请刷新后重试。', 409);
       }
+      resolvedMatterId = binding.matterId;
       const v = prepareSessionIndexUpdateValues(binding, input);
       const now = new Date().toISOString();
       this.db
         .prepare(
-          'UPDATE matter_sessions SET summary=?,tags_json=?,receipt_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=?',
+          'UPDATE matter_sessions SET summary=?,tags_json=?,receipt_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=? AND matter_id=?',
         )
         .run(
           v.summary,
@@ -1482,6 +1488,7 @@ export class MattersStore {
           v.indexedBy,
           now,
           sessionId,
+          binding.matterId,
         );
       if (input.receipt !== undefined) {
         if (v.delegationId) {
@@ -1527,7 +1534,7 @@ export class MattersStore {
       throw error;
     }
     this.touch();
-    return this.getBinding(sessionId)!;
+    return this.getBinding(sessionId, resolvedMatterId)!;
   }
 
   recordSessionDigest(sessionId: string, digest: string) {

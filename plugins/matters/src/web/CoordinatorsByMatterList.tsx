@@ -14,7 +14,12 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import type { Session } from '@ai-pier/core';
-import { compareMatterTimestamps, type Matter, type MatterSessionRole } from '../model.ts';
+import {
+  compareMatterTimestamps,
+  type Matter,
+  type MatterSessionBinding,
+  type MatterSessionRole,
+} from '../model.ts';
 import { findRootMatterId, maxTimestamp, type MatterModel } from './sidebar-model.ts';
 import { subscribeStorageKey } from './sidebar-storage.ts';
 import {
@@ -55,6 +60,7 @@ export interface CoordinatorsByMatterListProps {
   renderSessionItem(
     s: Session,
     extra?: {
+      binding?: MatterSessionBinding;
       role?: MatterSessionRole;
       muted?: boolean;
       matterTag?: string;
@@ -305,6 +311,7 @@ export function CoordinatorsByMatterList({
         <ul className="session-list" data-testid="matter-coord-flat-list">
           {flatEntries.map(({ session, binding, matter, unread }) =>
             renderSessionItem(session, {
+              binding,
               matterTag: matter.title,
               replyPreview: binding.lastReplyPreview,
               unread,
