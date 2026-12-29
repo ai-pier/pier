@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import {
   derivePluginIdFromDir,
   initPluginScaffold,
   resolvePierDepRange,
+  shellQuote,
   validatePluginId,
 } from '../apps/daemon/src/plugin-init.ts';
 
@@ -29,7 +30,7 @@ function runPluginInitCli(args: string[], cwd: string, stateDir: string) {
   });
 }
 
-test('plugin-init helpers derive and validate kebab-case IDs and semver ranges', () => {
+test('plugin-init helpers derive/validate kebab-case IDs, shellQuote paths, and map dev versions to latest', () => {
   assert.equal(derivePluginIdFromDir('/tmp/my-studio-board'), 'my-studio-board');
   assert.equal(derivePluginIdFromDir('/tmp/pier-plugin-ops-deck'), 'ops-deck');
   assert.equal(derivePluginIdFromDir('/tmp/My_Custom Board 2'), 'my-custom-board-2');
@@ -40,22 +41,32 @@ test('plugin-init helpers derive and validate kebab-case IDs and semver ranges',
     assert.throws(() => validatePluginId(bad), /Invalid plugin ID/, `expected failure for ${bad}`);
   }
 
-  assert.equal(resolvePierDepRange('0.17.3'), '^0.17.3');
-  assert.equal(resolvePierDepRange('0.1.0'), '^0.1.0');
+  // Dev placeholder versions must resolve to "latest", real releases to "^x.y.z"
+  assert.equal(resolvePierDepRange('0.1.0'), 'latest');
+  assert.equal(resolvePierDepRange('0.0.0'), 'latest');
   assert.equal(resolvePierDepRange('0.0.0-dev'), 'latest');
+  assert.equal(resolvePierDepRange('not-a-semver'), 'latest');
+  assert.equal(resolvePierDepRange(''), 'latest');
   assert.equal(resolvePierDepRange(undefined), 'latest');
+  assert.equal(resolvePierDepRange('0.16.46'), '^0.16.46');
+  assert.equal(resolvePierDepRange('0.17.3'), '^0.17.3');
+  assert.equal(resolvePierDepRange('1.2.0'), '^1.2.0');
+
+  assert.equal(shellQuote('./my-board'), './my-board');
+  assert.equal(shellQuote('./my custom board'), "'./my custom board'");
+  assert.equal(shellQuote("./bob's board"), "'./bob'\\''s board'");
 });
 
-test('pier plugin init scaffolds 5-file WorkspaceView plugin with --json, custom --id/--title, and plain output', async (t) => {
+test('pier plugin init scaffolds 5-file WorkspaceView plugin with --json, custom --id/--title, and quoted nextSteps', async (t) => {
   const workDir = await mkdtemp(join(tmpdir(), 'ai-pier-plugin-init-'));
   const stateDir = join(workDir, 'state');
   await mkdir(stateDir, { recursive: true });
   t.after(() => rm(workDir, { recursive: true, force: true }));
 
-  // 1) --json with custom --id and --title
+  // 1) --json with custom --id, --title, and directory containing spaces
   const jsonRun = runPluginInitCli(
     [
-      './my-board',
+      './my ops board',
       '--template',
       'workspace-view',
       '--id',
@@ -77,7 +88,7 @@ test('pier plugin init scaffolds 5-file WorkspaceView plugin with --json, custom
     files: string[];
     nextSteps: string[];
   };
-  assert.equal(receipt.dir, resolve(workDir, 'my-board'));
+  assert.equal(receipt.dir, resolve(workDir, 'my ops board'));
   assert.equal(receipt.pluginId, 'ops-radar');
   assert.equal(receipt.packageName, 'pier-plugin-ops-radar');
   assert.equal(receipt.title, 'Ops Radar');
@@ -91,8 +102,19 @@ test('pier plugin init scaffolds 5-file WorkspaceView plugin with --json, custom
     '.gitignore',
   ]);
   assert.equal(receipt.nextSteps.length, 3);
+  assert.equal(receipt.nextSteps[0], "cd './my ops board' && npm install && npm run build");
+  assert.equal(receipt.nextSteps[1], 'pier plugin add ./ && pier restart --yes');
 
-  // Verify generated files & contracts
+  // Verify executing step 1's cd command lands directly in receipt.dir where ./index.js lives
+  const cdPart = receipt.nextSteps[0]!.split(' && ')[0]!;
+  const cdCheck = spawnSync('sh', ['-c', `${cdPart} && test -f ./index.js && pwd`], {
+    cwd: workDir,
+    encoding: 'utf8',
+  });
+  assert.equal(cdCheck.status, 0, cdCheck.stderr);
+  assert.equal(cdCheck.stdout.trim(), receipt.dir);
+
+  // Verify generated files & contracts (dev checkout 0.1.0 must emit "latest", never "^0.1.0")
   const pkgJson = JSON.parse(await readFile(join(receipt.dir, 'package.json'), 'utf8')) as {
     name: string;
     type: string;
@@ -104,9 +126,9 @@ test('pier plugin init scaffolds 5-file WorkspaceView plugin with --json, custom
   assert.equal(pkgJson.name, 'pier-plugin-ops-radar');
   assert.equal(pkgJson.type, 'module');
   assert.equal(pkgJson.exports, './index.js');
-  assert.ok(pkgJson.dependencies['@ai-pier/core']);
-  assert.ok(pkgJson.dependencies['@ai-pier/react']);
-  assert.ok(pkgJson.dependencies['@ai-pier/sdk']);
+  assert.equal(pkgJson.dependencies['@ai-pier/core'], 'latest');
+  assert.equal(pkgJson.dependencies['@ai-pier/react'], 'latest');
+  assert.equal(pkgJson.dependencies['@ai-pier/sdk'], 'latest');
   assert.ok(pkgJson.dependencies.react);
   assert.ok(pkgJson.dependencies['react-dom']);
   assert.ok(pkgJson.devDependencies.esbuild);
@@ -156,12 +178,12 @@ test('pier plugin init scaffolds 5-file WorkspaceView plugin with --json, custom
   assert.equal(plainRun.status, 0, plainRun.stderr);
   assert.ok(plainRun.stdout.includes('studio-deck'));
   assert.ok(plainRun.stdout.includes('Studio Deck'));
-  assert.ok(plainRun.stdout.includes('npm install && npm run build'));
-  assert.ok(plainRun.stdout.includes('pier plugin add ./studio-deck && pier restart'));
+  assert.ok(plainRun.stdout.includes('cd ./studio-deck && npm install && npm run build'));
+  assert.ok(plainRun.stdout.includes('pier plugin add ./ && pier restart --yes'));
   assert.ok(plainRun.stdout.includes('⌘K'));
 });
 
-test('pier plugin init guards non-empty directories unless --force is passed and rejects bad inputs', async (t) => {
+test('pier plugin init guards non-empty dirs, rejects symlinks and EISDIR atomically with zero partial writes', async (t) => {
   const workDir = await mkdtemp(join(tmpdir(), 'ai-pier-plugin-init-guards-'));
   const stateDir = join(workDir, 'state');
   await mkdir(stateDir, { recursive: true });
@@ -176,7 +198,7 @@ test('pier plugin init guards non-empty directories unless --force is passed and
   assert.notEqual(blocked.status, 0);
   assert.match(blocked.stderr, /not empty/i);
 
-  // Succeeds with --force
+  // Succeeds with --force on normal non-empty directory
   const forced = runPluginInitCli(['./existing-board', '--force', '--json'], workDir, stateDir);
   assert.equal(forced.status, 0, forced.stderr);
   await access(join(nonEmptyDir, 'src/web.tsx'));
@@ -194,16 +216,57 @@ test('pier plugin init guards non-empty directories unless --force is passed and
   const badId = runPluginInitCli(['./bad-id', '--id', '../escape'], workDir, stateDir);
   assert.notEqual(badId.status, 0);
   assert.match(badId.stderr, /Invalid plugin ID/i);
+
+  // Rejects symlinked `src` subdirectory even with --force (0 writes outside target)
+  const outsideSrcDir = join(workDir, 'outside-src');
+  await mkdir(outsideSrcDir, { recursive: true });
+  const symlinkSrcTarget = join(workDir, 'symlink-src-board');
+  await mkdir(symlinkSrcTarget, { recursive: true });
+  await symlink(outsideSrcDir, join(symlinkSrcTarget, 'src'));
+  const symlinkSrcRun = runPluginInitCli(['./symlink-src-board', '--force'], workDir, stateDir);
+  assert.notEqual(symlinkSrcRun.status, 0);
+  assert.match(symlinkSrcRun.stderr, /symlink/i);
+  await assert.rejects(access(join(outsideSrcDir, 'web.tsx')), { code: 'ENOENT' });
+  await assert.rejects(access(join(symlinkSrcTarget, 'package.json')), { code: 'ENOENT' });
+
+  // Rejects symlinked `index.js` even with --force (0 writes to external sentinel or sibling files)
+  const externalSentinel = join(workDir, 'outside-secret.txt');
+  await writeFile(externalSentinel, 'DO-NOT-TOUCH', 'utf8');
+  const symlinkFileTarget = join(workDir, 'symlink-file-board');
+  await mkdir(symlinkFileTarget, { recursive: true });
+  await symlink(externalSentinel, join(symlinkFileTarget, 'index.js'));
+  const symlinkFileRun = runPluginInitCli(['./symlink-file-board', '--force'], workDir, stateDir);
+  assert.notEqual(symlinkFileRun.status, 0);
+  assert.match(symlinkFileRun.stderr, /symlink/i);
+  assert.equal(await readFile(externalSentinel, 'utf8'), 'DO-NOT-TOUCH');
+  await assert.rejects(access(join(symlinkFileTarget, 'package.json')), { code: 'ENOENT' });
+
+  // Rejects EISDIR conflict (`index.js` is a directory) atomically: existing `package.json` untouched & `src/` not created
+  const eisdirTarget = join(workDir, 'eisdir-board');
+  await mkdir(join(eisdirTarget, 'index.js'), { recursive: true });
+  await writeFile(join(eisdirTarget, 'package.json'), '{"sentinel":true}\n', 'utf8');
+  const eisdirRun = runPluginInitCli(['./eisdir-board', '--force'], workDir, stateDir);
+  assert.notEqual(eisdirRun.status, 0);
+  assert.match(eisdirRun.stderr, /non-file target/i);
+  assert.equal(await readFile(join(eisdirTarget, 'package.json'), 'utf8'), '{"sentinel":true}\n');
+  await assert.rejects(access(join(eisdirTarget, 'src')), { code: 'ENOENT' });
 });
 
-test('generated WorkspaceView scaffold bundles cleanly with esbuild minify + production NODE_ENV', async (t) => {
+test('generated WorkspaceView scaffold pins real release semver and bundles cleanly with esbuild minify + production NODE_ENV', async (t) => {
   const workDir = await mkdtemp(join(tmpdir(), 'ai-pier-plugin-init-esbuild-'));
   t.after(() => rm(workDir, { recursive: true, force: true }));
 
   const scaffold = await initPluginScaffold({
     dir: join(workDir, 'live-board'),
-    cliVersion: '0.17.0',
+    cliVersion: '0.16.46',
   });
+
+  const pkgJson = JSON.parse(await readFile(join(scaffold.dir, 'package.json'), 'utf8')) as {
+    dependencies: Record<string, string>;
+  };
+  assert.equal(pkgJson.dependencies['@ai-pier/core'], '^0.16.46');
+  assert.equal(pkgJson.dependencies['@ai-pier/react'], '^0.16.46');
+  assert.equal(pkgJson.dependencies['@ai-pier/sdk'], '^0.16.46');
 
   const workspaceNodePaths = [
     join(repoRoot, 'apps/web/node_modules'),

@@ -128,7 +128,13 @@ try {
       await writeFile(staging + '/docs-overlay.json', JSON.stringify(docsOverlay.manifest));
     }
     await writeFile(staging + '/docs-bundle.json', JSON.stringify(docsBundle));
-    await emitMachineReadableDocs({ staging, basePrefix, docsBundle, docsOverlay });
+    await emitMachineReadableDocs({
+      staging,
+      basePrefix,
+      docsBundle,
+      docsOverlay,
+      builtinDocSources: BUILTIN_DOC_SOURCES,
+    });
 
     const baseMeta = [
       `<meta name="pier-base" content="${basePrefix}" />`,

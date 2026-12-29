@@ -1,5 +1,10 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import {
+  buildPublishedRepoPathMap,
+  formatStaticPath,
+  rewriteStaticMarkdownContent,
+} from './build-llms-links.mjs';
 
 const SAFE_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -77,7 +82,6 @@ export const BUILTIN_DOC_METADATA = [
     titleEn: 'Architecture, SDK & UI Embedding',
     summaryZh: '原生归属边界、同 turnId 多回复时间线与 React 19 / Vue 3 嵌入式组件。',
     summaryEn: 'Origin ownership, multi-answer timelines & React 19 / Vue 3 embeddable components.',
-    aliases: [{ path: 'docs/integration.md', label: 'zh alias' }],
   },
   {
     slug: 'runtime-extensions',
@@ -111,12 +115,16 @@ export const BUILTIN_DOC_METADATA = [
   },
 ];
 
-function formatDocPath(basePrefix, relPath) {
-  const normalizedBase = basePrefix.endsWith('/') ? basePrefix : `${basePrefix}/`;
-  return `${normalizedBase}${relPath.replace(/^\/+/, '')}`;
+function hasExplicitIntegrationDoc(docsBundle) {
+  if (!Object.hasOwn(docsBundle, 'integration')) return false;
+  const entry = docsBundle.integration;
+  return Boolean(
+    (typeof entry?.zh === 'string' && entry.zh.trim()) ||
+    (typeof entry?.en === 'string' && entry.en.trim()),
+  );
 }
 
-function buildLlmsTxt({ basePrefix, docsBundle, docsOverlay }) {
+function buildLlmsTxt({ basePrefix, docsBundle, docsOverlay, emitIntegrationAlias }) {
   const metadataBySlug = new Map(BUILTIN_DOC_METADATA.map((item) => [item.slug, item]));
   const overlayBySlug = new Map(
     (docsOverlay?.manifest?.extraDocs ?? []).map((doc) => [
@@ -161,8 +169,8 @@ function buildLlmsTxt({ basePrefix, docsBundle, docsOverlay }) {
     'pier plugin add ./ && pier restart --yes',
     '```',
     '',
-    `- Plugin standard & 5-file starter (中文): ${formatDocPath(basePrefix, 'docs/plugins.md')}`,
-    `- Plugin standard & 5-file starter (English): ${formatDocPath(basePrefix, 'docs/plugins.en.md')}`,
+    `- Plugin standard & 5-file starter (中文): ${formatStaticPath(basePrefix, 'docs/plugins.md')}`,
+    `- Plugin standard & 5-file starter (English): ${formatStaticPath(basePrefix, 'docs/plugins.en.md')}`,
     '',
     '## Machine-Readable Documentation Index',
     '',
@@ -179,8 +187,8 @@ function buildLlmsTxt({ basePrefix, docsBundle, docsOverlay }) {
         summaryZh: '',
         summaryEn: '',
       };
-    const zhPath = formatDocPath(basePrefix, `docs/${slug}.md`);
-    const enPath = formatDocPath(basePrefix, `docs/${slug}.en.md`);
+    const zhPath = formatStaticPath(basePrefix, `docs/${slug}.md`);
+    const enPath = formatStaticPath(basePrefix, `docs/${slug}.en.md`);
     lines.push(`- **${slug}** — ${meta.titleEn} / ${meta.titleZh}`);
     if (meta.summaryEn || meta.summaryZh) {
       const summary =
@@ -190,10 +198,8 @@ function buildLlmsTxt({ basePrefix, docsBundle, docsOverlay }) {
       lines.push(`  - Summary: ${summary}`);
     }
     const pathParts = [`zh: \`${zhPath}\``, `en: \`${enPath}\``];
-    if (meta.aliases) {
-      for (const alias of meta.aliases) {
-        pathParts.push(`${alias.label}: \`${formatDocPath(basePrefix, alias.path)}\``);
-      }
+    if (slug === 'architecture' && emitIntegrationAlias) {
+      pathParts.push(`zh alias: \`${formatStaticPath(basePrefix, 'docs/integration.md')}\``);
     }
     lines.push(`  - Raw Markdown: ${pathParts.join(' · ')}`);
   }
@@ -205,31 +211,79 @@ function buildLlmsTxt({ basePrefix, docsBundle, docsOverlay }) {
 /**
  * Emit machine-readable `/llms.txt` and raw `/docs/<slug>.md` (+ `.en.md`) files
  * alongside `docs-bundle.json` so headless agents can fetch every document without
- * executing the client-side SPA.
+ * executing the client-side SPA. All relative links & images outside code blocks
+ * are rewritten to valid site-relative paths or canonical public repository URLs.
  */
-export async function emitMachineReadableDocs({ staging, basePrefix, docsBundle, docsOverlay }) {
+export async function emitMachineReadableDocs({
+  staging,
+  basePrefix,
+  docsBundle,
+  docsOverlay,
+  builtinDocSources = {},
+}) {
   const docsOutDir = join(staging, 'docs');
   await mkdir(docsOutDir, { recursive: true });
 
-  const writes = [];
+  const emitIntegrationAlias =
+    !hasExplicitIntegrationDoc(docsBundle) && typeof docsBundle.architecture?.zh === 'string';
+  const publishedByRepoPath = buildPublishedRepoPathMap(builtinDocSources, docsBundle);
+
+  // Deduplicate output paths in a single map so no file is ever written concurrently twice.
+  const outputFiles = new Map();
+  const scheduleWrite = (relPath, content) => {
+    if (outputFiles.has(relPath)) {
+      throw new Error(`Duplicate static docs output path "${relPath}".`);
+    }
+    outputFiles.set(relPath, content);
+  };
+
+  let rewrittenArchitectureZh = '';
+
   for (const [slug, entry] of Object.entries(docsBundle)) {
     if (!SAFE_SLUG_PATTERN.test(slug)) {
       throw new Error(`Refusing to emit static markdown for invalid doc slug "${slug}".`);
     }
-    const zhText = typeof entry?.zh === 'string' ? entry.zh : '';
-    const enText = typeof entry?.en === 'string' ? entry.en : zhText;
-    writes.push(writeFile(join(docsOutDir, `${slug}.md`), zhText, 'utf8'));
-    writes.push(writeFile(join(docsOutDir, `${slug}.en.md`), enText, 'utf8'));
+    const sources = builtinDocSources[slug];
+    const zhRaw = typeof entry?.zh === 'string' ? entry.zh : '';
+    const enRaw = typeof entry?.en === 'string' ? entry.en : zhRaw;
+
+    const zhRewritten = rewriteStaticMarkdownContent(zhRaw, {
+      basePrefix,
+      lang: 'zh',
+      sourceRepoPath: sources?.zh,
+      publishedByRepoPath,
+      docsBundle,
+      emitIntegrationAlias,
+    });
+    const enRewritten = rewriteStaticMarkdownContent(enRaw, {
+      basePrefix,
+      lang: 'en',
+      sourceRepoPath: sources?.en,
+      publishedByRepoPath,
+      docsBundle,
+      emitIntegrationAlias,
+    });
+
+    if (slug === 'architecture') {
+      rewrittenArchitectureZh = zhRewritten;
+    }
+
+    scheduleWrite(`docs/${slug}.md`, zhRewritten);
+    scheduleWrite(`docs/${slug}.en.md`, enRewritten);
   }
 
-  // Emit `/docs/integration.md` alias for the Chinese architecture & embedding guide
-  // so direct links (`docs/integration.md`) and agent fetches resolve without 404.
-  if (typeof docsBundle.architecture?.zh === 'string') {
-    writes.push(writeFile(join(docsOutDir, 'integration.md'), docsBundle.architecture.zh, 'utf8'));
+  // Only emit `/docs/integration.md` as an alias for Chinese architecture docs when no
+  // explicit `integration` overlay doc is present in `docsBundle`.
+  if (emitIntegrationAlias) {
+    scheduleWrite('docs/integration.md', rewrittenArchitectureZh);
   }
 
-  const llmsTxt = buildLlmsTxt({ basePrefix, docsBundle, docsOverlay });
-  writes.push(writeFile(join(staging, 'llms.txt'), llmsTxt, 'utf8'));
+  const llmsTxt = buildLlmsTxt({ basePrefix, docsBundle, docsOverlay, emitIntegrationAlias });
+  scheduleWrite('llms.txt', llmsTxt);
 
-  await Promise.all(writes);
+  await Promise.all(
+    [...outputFiles.entries()].map(([relPath, content]) =>
+      writeFile(join(staging, relPath), content, 'utf8'),
+    ),
+  );
 }

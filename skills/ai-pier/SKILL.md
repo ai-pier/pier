@@ -152,7 +152,7 @@ pier plugin init <dir> --template workspace-view [--id <id>] [--title <title>] [
 cd <dir> && npm install && npm run build && pier plugin add ./ && pier restart --yes
 ```
 
-After restarting the daemon and refreshing the workbench, open the new view from the left rail (if all 3 primary left-rail slots are occupied, open it from the bottom-left **More / 更多** menu or via `⌘K`).
+Keep `--minify --define:process.env.NODE_ENV='"production"'` on the `esbuild` script and `flex-shrink: 0` on the `<PierLeadQuickDock>` wrapper for 390px narrow viewports. After restarting the daemon and refreshing the workbench, open the new view from the left rail (if all 3 primary left-rail slots are occupied, open it from the bottom-left **More / 更多** menu or via `⌘K`).
 
 ## 4. MCP vs. CLI Selection & Assisted Configuration
 
