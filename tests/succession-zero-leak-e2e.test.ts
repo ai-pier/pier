@@ -7,8 +7,10 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   PierError,
+  historyLimits,
   parsePeerMessageEnvelope,
   type Adapter,
+  type DetailReadOptions,
   type NativeChange,
   type NativeSession,
   type ReplySettings,
@@ -25,8 +27,15 @@ import {
   createMattersPlugin,
   ExternalDirectoryClient,
   MattersClient,
+  MattersStore,
 } from '../plugins/matters/src/index.ts';
-import { createSuccessionPlugin, SuccessionClient } from '../plugins/succession/src/index.ts';
+import { DISTILL_PROMPT_EXTERNAL_ISOLATED } from '../plugins/matters/src/succession-adapter.ts';
+import {
+  createSuccessionPlugin,
+  SqliteSuccessionStore,
+  SuccessionClient,
+  SuccessionEngine,
+} from '../plugins/succession/src/index.ts';
 
 class SuccessionMockAdapter implements Adapter {
   readonly agent = 'codex';
@@ -135,6 +144,91 @@ class SuccessionMockAdapter implements Adapter {
     return { nativeId, turnId: `turn-${this.sent.length}` };
   }
 }
+
+test('daily fallback respects the daemon history window and keeps external isolation across refresh and snooze', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-daily-history-'));
+  let now = new Date(2026, 11, 25, 5).getTime();
+  let external = true;
+  const windows: number[] = [];
+  const mock = new SuccessionMockAdapter();
+  mock.seed('daily', dir, 'Daily coordinator');
+  const history = Array.from({ length: historyLimits.maxTurns + 1 }, (_, i) => ({
+    id: String(i),
+    role: 'user' as const,
+    text: i === 0 ? 'outside window' : 'hi',
+    at: new Date(now - (i === historyLimits.maxTurns ? 0 : 7_200_000)).toISOString(),
+  }));
+  const read = mock.read.bind(mock);
+  mock.read = async (id, options?: DetailReadOptions) => {
+    const detail = await read(id);
+    if (id !== 'daily') return detail;
+    const count = options?.recentTurns ?? 1;
+    if (count > 1) windows.push(count);
+    const page = history.slice(-count);
+    return {
+      ...detail,
+      messages: page.map((m) => ({ ...m, turnId: m.id })),
+      turns: page.map((m) => ({ id: m.id, status: 'completed' as const })),
+      history: { before: page[0]!.id },
+    };
+  };
+  const service = new PierService([{ adapter: mock, source: dir }], () => true);
+  const sessionId = (await service.list()).sessions[0]!.id;
+  const matters = new MattersStore(dir);
+  const group = matters.createMatter({ title: 'Daily' });
+  matters.assignSession(group.id, { sessionId, role: 'coordinator' });
+  matters.close();
+  const journal = new SendJournal(dir);
+  const store = new SqliteSuccessionStore(dir);
+  let engine!: SuccessionEngine;
+  const app = buildServer({
+    service,
+    journal,
+    plugins: [
+      createMattersPlugin(),
+      {
+        id: 'daily-test',
+        name: 'Daily test',
+        protocolVersion: 1,
+        server(host) {
+          host.registerSessionHealthProvider?.((id) =>
+            external
+              ? { sessionId: id, level: 'healthy', reasons: [], externalInputObserved: true }
+              : undefined,
+          );
+          engine = new SuccessionEngine(store, host, { now: () => now, sweepIntervalMs: 0 });
+        },
+      },
+    ],
+  });
+  t.after(async () => {
+    engine?.close();
+    await app.close();
+    store.close();
+    journal.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await app.ready();
+  await engine.updatePolicy({
+    groupOverrides: { [group.id]: { preset: 'lightweight_daily' } },
+    distillTimeoutMs: 1_000,
+  });
+  const proposal = await engine.evaluateSession(sessionId);
+  assert.ok(proposal);
+  assert.equal(proposal.healthSnapshot?.humanTurns, historyLimits.maxTurns);
+  assert.equal(proposal.healthSnapshot?.totalChars, 2 * historyLimits.maxTurns);
+  assert.match(proposal.triggeredReasons.join(' '), /跨逻辑日/);
+  external = false;
+  await engine.evaluateSession(sessionId);
+  assert.equal(store.getProposal(proposal.id)?.healthSnapshot?.externalInputObserved, true);
+  await engine.snoozeProposal(proposal.id, 1);
+  now += 60_001;
+  await engine.processDueProposals();
+  assert.equal(store.getProposal(proposal.id)?.status, 'reminded');
+  assert.deepEqual(windows, [historyLimits.maxTurns], 'no older page or redundant history read');
+  await engine.executeProposalNow(proposal.id);
+  assert.ok(mock.sent.some((m) => m.text.includes(DISTILL_PROMPT_EXTERNAL_ISOLATED)));
+});
 
 test('resolveSessionTargetChain handles multi-hop A->B->C and cycle protection (max 8 hops)', async () => {
   const hops = new Map<string, string>([

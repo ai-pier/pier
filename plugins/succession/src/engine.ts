@@ -216,6 +216,10 @@ export class SuccessionEngine {
 
   async updatePolicy(patch: SuccessionPolicyPatch): Promise<SuccessionPolicy> {
     const next = await this.store.updatePolicy(patch);
+    const open = await this.store.listProposals({ statuses: ['reminded', 'snoozed'] });
+    for (const proposal of open) {
+      await this.reviewSchedule(proposal, next, this.now());
+    }
     this.host.notifyWorkspaceChange();
     await this.armNextTimer();
     return next;
@@ -256,11 +260,11 @@ export class SuccessionEngine {
     return proposal;
   }
 
-  private async evaluateCandidate(
+  private async assessCandidate(
     candidate: SessionSuccessionCandidate,
+    policy: SuccessionPolicy,
     knownUpdatedAt?: string,
-  ): Promise<SuccessionProposal | undefined> {
-    const policy = await this.store.getPolicy();
+  ) {
     if (policy.exemptGroupIds.includes(candidate.groupId)) return undefined;
 
     const providerHealth = await this.host.readSessionHealth?.(candidate.sessionId);
@@ -310,50 +314,69 @@ export class SuccessionEngine {
         ...(resolved.dailyRollover && { dailyRollover: resolved.dailyRollover }),
       },
     );
-    if (!evaluation.shouldPropose) return undefined;
+    return { health, resolved, evaluation };
+  }
 
-    const computeAutoExecuteAt = (nowMs: number): string | null =>
+  private async clearSchedule(
+    proposal: SuccessionProposal,
+    nowMs: number,
+    healthSnapshot?: SuccessionProposal['healthSnapshot'],
+  ) {
+    const expired = proposal.snoozedUntil && Date.parse(proposal.snoozedUntil) <= nowMs;
+    if (proposal.autoExecuteAt !== null || expired) {
+      await this.store.updateProposal(proposal.id, {
+        autoExecuteAt: null,
+        ...(healthSnapshot && { healthSnapshot }),
+        ...(expired && { snoozedUntil: null }),
+      });
+    }
+  }
+
+  private async evaluateCandidate(
+    candidate: SessionSuccessionCandidate,
+    knownUpdatedAt?: string,
+  ): Promise<SuccessionProposal | undefined> {
+    const policy = await this.store.getPolicy();
+    const assessment = await this.assessCandidate(candidate, policy, knownUpdatedAt);
+    const existing = await this.store.getActiveProposalForSession(candidate.sessionId);
+    if (existing?.status === 'executing') return undefined;
+    const nowMs = this.now();
+    const health = assessment?.health;
+    const healthSnapshot =
+      health && existing?.healthSnapshot?.externalInputObserved
+        ? { ...health, externalInputObserved: true }
+        : health;
+    if (!assessment?.evaluation.shouldPropose) {
+      // A later policy edit must not restart the countdown from stale evidence.
+      if (existing) await this.clearSchedule(existing, nowMs, healthSnapshot);
+      return undefined;
+    }
+    const { resolved, evaluation } = assessment;
+    const autoExecuteAt =
       resolved.mode === 'auto' && policy.autoEnabled
         ? new Date(nowMs + resolved.graceMinutes * 60_000).toISOString()
         : null;
 
-    const existing = await this.store.getActiveProposalForSession(candidate.sessionId);
     if (existing) {
-      if (existing.status === 'snoozed') {
-        const untilMs = existing.snoozedUntil ? Date.parse(existing.snoozedUntil) : Number.NaN;
-        if (!Number.isNaN(untilMs) && untilMs > this.now()) {
-          return undefined;
-        }
-        const nowMs = this.now();
-        const reopened = await this.store.updateProposal(existing.id, {
-          status: 'reminded',
-          snoozedUntil: null,
-          profileId: resolved.profile.id,
-          profileMode: resolved.mode,
-          calibrationStatus: resolved.calibrationStatus,
-          autoExecuteAt: computeAutoExecuteAt(nowMs),
-          triggeredReasons: evaluation.reasons,
-          healthSnapshot: health,
-        });
-        if (reopened) {
-          this.emitRemindedEvent(reopened);
-          this.host.notifyWorkspaceChange();
-        }
-        return reopened;
+      const reopen = existing.status === 'snoozed';
+      if (reopen && existing.snoozedUntil && Date.parse(existing.snoozedUntil) > nowMs) {
+        return undefined;
       }
-      // Refresh snapshot/reasons & align autoExecuteAt with live profile mode without resetting active countdown.
-      const nextAutoAt =
-        resolved.mode === 'auto' && policy.autoEnabled
-          ? (existing.autoExecuteAt ?? computeAutoExecuteAt(this.now()))
-          : null;
-      await this.store.updateProposal(existing.id, {
+      const updated = await this.store.updateProposal(existing.id, {
+        ...(reopen && { status: 'reminded', snoozedUntil: null }),
         profileId: resolved.profile.id,
         profileMode: resolved.mode,
         calibrationStatus: resolved.calibrationStatus,
-        autoExecuteAt: nextAutoAt,
+        autoExecuteAt:
+          !reopen && autoExecuteAt ? (existing.autoExecuteAt ?? autoExecuteAt) : autoExecuteAt,
         triggeredReasons: evaluation.reasons,
-        healthSnapshot: health,
+        healthSnapshot,
       });
+      if (reopen && updated) {
+        this.emitRemindedEvent(updated);
+        this.host.notifyWorkspaceChange();
+        return updated;
+      }
       return undefined;
     }
 
@@ -365,7 +388,6 @@ export class SuccessionEngine {
     });
     if (recentSkipped.length > 0) return undefined;
 
-    const nowMs = this.now();
     const remindedAt = new Date(nowMs).toISOString();
     const proposal = await this.store.createProposal({
       id: randomUUID(),
@@ -378,9 +400,9 @@ export class SuccessionEngine {
       profileMode: resolved.mode,
       calibrationStatus: resolved.calibrationStatus,
       triggeredReasons: evaluation.reasons,
-      healthSnapshot: health,
+      healthSnapshot,
       remindedAt,
-      autoExecuteAt: computeAutoExecuteAt(nowMs),
+      autoExecuteAt,
       executionRequestId: randomUUID(),
     });
     this.emitRemindedEvent(proposal);
@@ -404,6 +426,49 @@ export class SuccessionEngine {
     });
   }
 
+  // Recheck the persisted evidence against the live policy on both policy edits and timer delivery.
+  private async reviewSchedule(
+    proposal: SuccessionProposal,
+    policy: SuccessionPolicy,
+    nowMs: number,
+  ) {
+    const health = proposal.healthSnapshot;
+    if (
+      !health ||
+      policy.exemptGroupIds.includes(proposal.groupId) ||
+      (proposal.status === 'snoozed' && !proposal.snoozedUntil)
+    ) {
+      await this.clearSchedule(proposal, nowMs);
+      return;
+    }
+    const identity = await resolveCandidateIdentity(this.host, proposal.sessionId, health.agent);
+    const resolved = resolveSuccessionProfile(policy, { ...identity, groupId: proposal.groupId });
+    const evaluation = evaluateRetirementThresholds(
+      { ...health, ...(identity.agent && { agent: identity.agent }) },
+      resolved.thresholds,
+      { nowMs, dailyRollover: resolved.dailyRollover },
+    );
+    if (resolved.mode === 'disabled' || !evaluation.shouldPropose) {
+      await this.clearSchedule(proposal, nowMs);
+      return;
+    }
+    const automatic = policy.autoEnabled && resolved.mode === 'auto';
+    const autoExecuteAt = automatic
+      ? (proposal.autoExecuteAt ??
+        proposal.snoozedUntil ??
+        new Date(nowMs + resolved.graceMinutes * 60_000).toISOString())
+      : null;
+    if (autoExecuteAt !== proposal.autoExecuteAt || resolved.mode !== proposal.profileMode) {
+      await this.store.updateProposal(proposal.id, {
+        profileId: resolved.profile.id,
+        profileMode: resolved.mode,
+        calibrationStatus: resolved.calibrationStatus,
+        autoExecuteAt,
+      });
+    }
+    if (automatic) return { resolved, isDailyRollover: evaluation.hasDailyRolloverFinding };
+  }
+
   async processDueProposals(): Promise<void> {
     if (this.closed) return;
     const nowMs = this.now();
@@ -423,7 +488,8 @@ export class SuccessionEngine {
     for (const proposal of open) {
       if (this.closed) return;
       if (proposal.status === 'snoozed') {
-        const untilMs = proposal.snoozedUntil ? Date.parse(proposal.snoozedUntil) : Number.NaN;
+        if (!proposal.snoozedUntil) continue;
+        const untilMs = Date.parse(proposal.snoozedUntil);
         if (!Number.isNaN(untilMs) && untilMs > nowMs) {
           if (untilMs < earliestNext) earliestNext = untilMs;
           continue;
@@ -456,24 +522,9 @@ export class SuccessionEngine {
         continue;
       }
 
-      const identity = await resolveCandidateIdentity(
-        this.host,
-        proposal.sessionId,
-        proposal.healthSnapshot?.agent,
-      );
-      const resolved = resolveSuccessionProfile(policy, {
-        ...identity,
-        groupId: proposal.groupId,
-      });
-      if (resolved.mode !== 'auto') {
-        await this.store.updateProposal(proposal.id, {
-          profileId: resolved.profile.id,
-          profileMode: resolved.mode,
-          calibrationStatus: resolved.calibrationStatus,
-          autoExecuteAt: null,
-        });
-        continue;
-      }
+      const schedule = await this.reviewSchedule(proposal, policy, nowMs);
+      if (!schedule) continue;
+      const { resolved, isDailyRollover } = schedule;
 
       if (!sessionsById) {
         try {
@@ -485,15 +536,6 @@ export class SuccessionEngine {
       }
       const activity =
         sessionsById.get(proposal.sessionId) ?? this.activityBySession.get(proposal.sessionId);
-      const isDailyRollover = Boolean(
-        resolved.dailyRollover &&
-        ((proposal.healthSnapshot &&
-          evaluateRetirementThresholds(proposal.healthSnapshot, resolved.thresholds, {
-            nowMs,
-            dailyRollover: resolved.dailyRollover,
-          }).hasDailyRolloverFinding) ||
-          proposal.triggeredReasons.some((r) => r.includes('跨逻辑日'))),
-      );
       const gate = evaluateAutoCutoverGate({
         policy,
         candidate,

@@ -1,4 +1,4 @@
-import type { Detail, Message } from '@ai-pier/core';
+import { historyLimits, type Detail, type Message } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionHealthSnapshot } from '@ai-pier/core/plugin';
 
 const MAX_FALLBACK_CACHE_ENTRIES = 512;
@@ -147,7 +147,9 @@ export class FallbackHealthCollector {
 
     if (!stats) {
       try {
-        const detail = await host.readSession(sessionId);
+        // One bounded page. With history.before, counts are lower bounds and
+        // the earliest visible timestamp may be later than session creation.
+        const detail = await host.readSession(sessionId, historyLimits.maxTurns);
         stats = extractFallbackSessionHealth(detail);
         const cacheUpdatedAt = detail.session.updatedAt || knownUpdatedAt || '';
         this.setCache(sessionId, cacheUpdatedAt, stats);

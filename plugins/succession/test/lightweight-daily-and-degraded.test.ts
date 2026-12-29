@@ -562,6 +562,121 @@ test('SuccessionEngine fallback collector caches by updatedAt, propagates extern
   assert.equal(completedEv.payload?.fallbackSummaryUsed, true);
 });
 
+async function dailyProposal(t: test.TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-daily-'));
+  const store = new SqliteSuccessionStore(dir);
+  let now = localMs(2026, 12, 25, 5);
+  const health: SessionHealthSnapshot = {
+    sessionId: 'daily',
+    sessionCreatedAt: new Date(localMs(2026, 12, 24, 10)).toISOString(),
+    humanTurns: 15,
+    compactionCount: 0,
+    totalChars: 100,
+    level: 'healthy',
+    reasons: [],
+  };
+  const executed: ExecuteSessionSuccessionInput[] = [];
+  const host = {
+    notifyWorkspaceChange() {},
+    emitPluginEvent() {},
+    listSuccessionCandidates: async () => [
+      {
+        sessionId: 'daily',
+        groupId: 'g',
+        groupTitle: 'Daily',
+        isCutoverBlocked: false,
+        openWorkCount: 0,
+      },
+    ],
+    readSessionConfiguration: async () => ({
+      session: { agent: 'agy' },
+      replySelection: { model: 'neon' },
+    }),
+    readSessionHealth: async () => health,
+    listSessions: async () => ({ sessions: [{ id: 'daily', activity: { state: 'idle' } }] }),
+    async executeSessionSuccession(input: ExecuteSessionSuccessionInput) {
+      executed.push(input);
+      return {
+        fromSessionId: 'daily',
+        toSessionId: 'next',
+        groupId: 'g',
+        distilled: false,
+        transferredWorkCount: 0,
+      };
+    },
+  } as unknown as PierPluginServerHost;
+  const engine = new SuccessionEngine(store, host, { now: () => now, sweepIntervalMs: 0 });
+  t.after(async () => {
+    engine.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await engine.updatePolicy({ groupOverrides: { g: { preset: 'lightweight_daily' } } });
+  const proposal = await engine.evaluateSession('daily');
+  assert.ok(proposal?.autoExecuteAt);
+  return { engine, store, health, executed, id: proposal.id, advance: () => (now += 31 * 60_000) };
+}
+
+test('daily proposal loses its countdown immediately on switching to coding but remains actionable', async (t) => {
+  const { engine, store, executed, id, advance } = await dailyProposal(t);
+  await engine.updatePolicy({ groupOverrides: { g: { preset: 'coding' } } });
+  assert.equal(store.getProposal(id)?.autoExecuteAt, null);
+  advance();
+  await engine.processDueProposals();
+  assert.equal(executed.length, 0);
+  assert.equal((await engine.executeProposalNow(id)).status, 'completed');
+  assert.equal(executed.length, 1);
+});
+
+test('due daily proposal checks the persisted policy even without a local update or sweep', async (t) => {
+  const { engine, store, executed, id, advance } = await dailyProposal(t);
+  store.updatePolicy({ groupOverrides: { g: { preset: 'coding' } } });
+  advance();
+  await engine.processDueProposals();
+  assert.equal(executed.length, 0);
+  assert.equal(store.getProposal(id)?.autoExecuteAt, null);
+});
+
+test('daily proposal stops scheduling when the latest health no longer qualifies', async (t) => {
+  const { engine, store, health, id } = await dailyProposal(t);
+  health.humanTurns = 14;
+  await engine.evaluateSession('daily');
+  assert.equal(store.getProposal(id)?.autoExecuteAt, null);
+  await engine.updatePolicy({ graceMinutes: 25 });
+  assert.equal(store.getProposal(id)?.autoExecuteAt, null, 'an edit cannot revive stale evidence');
+});
+
+test('daily proposal requires health evidence, not the prior reminder text, to execute unattended', async (t) => {
+  const { engine, store, id, advance, executed } = await dailyProposal(t);
+  const proposal = store.getProposal(id)!;
+  await engine.skipProposal(id);
+  const legacy = store.createProposal({
+    ...proposal,
+    id: randomUUID(),
+    executionRequestId: randomUUID(),
+    healthSnapshot: undefined,
+  });
+  advance();
+  await engine.processDueProposals();
+  assert.equal(executed.length, 0);
+  assert.equal(store.getProposal(legacy.id)?.autoExecuteAt, null);
+});
+
+for (const preset of ['disabled', 'exempt', 'coding'] as const) {
+  test(`expired daily snooze leaves no pending timer when ${preset}`, async (t) => {
+    const { engine, store, executed, id, advance } = await dailyProposal(t);
+    await engine.snoozeProposal(id, 10);
+    await engine.updatePolicy(
+      preset === 'exempt' ? { exemptGroupIds: ['g'] } : { groupOverrides: { g: { preset } } },
+    );
+    advance();
+    await engine.processDueProposals();
+    assert.equal(store.getProposal(id)?.snoozedUntil, undefined);
+    assert.equal(store.getProposal(id)?.autoExecuteAt, null);
+    assert.equal(executed.length, 0);
+  });
+}
+
 test('SQLite legacy migration and Postgres persistence preserve groupOverrides and degraded proposal columns', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-succession-migrate-'));
   const pg = new PGlite();
