@@ -46,6 +46,8 @@ export function compactReplySettings(settings?: ReplySettings | null): ReplySett
     next.provider = settings.provider;
   if (typeof settings.model === 'string' && settings.model.trim()) next.model = settings.model;
   if (typeof settings.effort === 'string' && settings.effort.trim()) next.effort = settings.effort;
+  if (typeof settings.serviceTier === 'string' && settings.serviceTier.trim())
+    next.serviceTier = settings.serviceTier.trim();
   if (typeof settings.permissionMode === 'string' && settings.permissionMode.trim())
     next.permissionMode = settings.permissionMode;
   return Object.keys(next).length > 0 ? next : undefined;
@@ -148,6 +150,8 @@ export function buildModelSettings(input: BuildModelSettingsInput): ReplySetting
   const effective = compactReplySettings(input.effective);
   if (merged.model && effective?.model === merged.model) delete merged.model;
   if (merged.effort && effective?.effort === merged.effort) delete merged.effort;
+  if (merged.serviceTier && effective?.serviceTier === merged.serviceTier)
+    delete merged.serviceTier;
   return compactReplySettings(merged);
 }
 

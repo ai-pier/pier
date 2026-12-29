@@ -12,6 +12,7 @@ import {
   addMentionItem,
   compactReplySettings,
   insertMentionIntoText,
+  isEmbedActiveTurnInput,
   readComposerImages,
   resolveTurnDelivery,
   toReplyImages,
@@ -279,6 +280,41 @@ export function useEmbedActions(
     draft.trim() || (enableImages && images.length > 0) || (enableMentions && mentions.length > 0),
   );
 
+  const hasStagedSettings = Boolean(compactReplySettings(replySettings));
+  const isActiveTurn = isEmbedActiveTurnInput({ activeDelivery, isRunning });
+  const runningTurnNotice =
+    enableReplyControls && detail?.canConfigureReply && isRunning
+      ? !hasStagedSettings
+        ? isEn
+          ? 'Turn running — you can pre-select model, effort, or speed tier for the next turn.'
+          : '当前轮次运行中，可提前选择模型、思考深度或速度档位，将暂存并于下一轮生效。'
+        : isActiveTurn
+          ? canQueue
+            ? isEn
+              ? 'Turn running — new settings staged for next turn (or switch to Queue to apply on next turn).'
+              : '当前轮次运行中，新设置已暂存，将于下一轮生效（或切为排队发送）。'
+            : isEn
+              ? 'Turn running — new settings staged and will apply on the next turn.'
+              : '当前轮次运行中，新设置已暂存，将于下一轮生效。'
+          : isEn
+            ? 'New settings staged — will apply automatically when this queued turn starts.'
+            : '新设置已暂存，排队发送启动新轮次时将自动生效。'
+      : undefined;
+  const stagedSettingsStatusText =
+    enableReplyControls && detail?.canConfigureReply && isRunning && hasStagedSettings
+      ? isActiveTurn
+        ? canQueue
+          ? isEn
+            ? 'Settings staged for next turn (or Queue)'
+            : '新设置已暂存，将于下一轮生效（或切为排队发送）'
+          : isEn
+            ? 'Settings staged for next turn'
+            : '新设置已暂存，将于下一轮生效'
+        : isEn
+          ? 'Staged settings will apply on queued turn'
+          : '新设置将随排队轮次生效'
+      : undefined;
+
   const handleSend = async () => {
     const text = draft.trim();
     if (!canSendPayload || sending || !canCompose) return;
@@ -301,17 +337,15 @@ export function useEmbedActions(
       }
       if (activeDelivery) {
         sendOptions.delivery = activeDelivery;
-        if (
-          enableReplyControls &&
-          activeDelivery.mode === 'queue' &&
-          !activeDelivery.turnId &&
-          detail?.canConfigureReply
-        ) {
-          const compact = compactReplySettings(replySettings);
-          if (compact) sendOptions.settings = compact;
-        }
-      } else if (enableReplyControls) {
-        const compact = compactReplySettings(replySettings);
+      }
+      if (enableReplyControls && !isActiveTurn) {
+        const allowModelSettings = activeDelivery
+          ? detail?.canConfigureReply === true
+          : detail?.canConfigureReply !== false;
+        const candidate: ReplySettings = allowModelSettings
+          ? replySettings
+          : { permissionMode: replySettings.permissionMode };
+        const compact = compactReplySettings(candidate);
         if (compact) sendOptions.settings = compact;
       }
       const hasOptions = Object.keys(sendOptions).length > 0;
@@ -452,6 +486,8 @@ export function useEmbedActions(
     handleSend,
     handleInterrupt,
     handleDecision,
+    runningTurnNotice,
+    stagedSettingsStatusText,
     composerPlaceholder,
     sendButtonLabel,
   };

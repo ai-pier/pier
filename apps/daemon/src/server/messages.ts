@@ -239,9 +239,6 @@ export function registerMessageRoutes(
         if (!shareGrants.has(req)) {
           await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
         }
-        if (effectiveSettings) {
-          sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
-        }
 
         const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
         const authoritativeSender = buildAuthoritativeQueuedSender({
@@ -315,6 +312,9 @@ export function registerMessageRoutes(
             },
             enqueueOptions,
           );
+          if (!enqueueResult.deduplicated && effectiveSettings) {
+            sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+          }
           if (isHumanSend && !enqueueResult.deduplicated) {
             for (const listener of [...humanSendListeners]) listener(targetSessionId);
             if (humanSendLifecycleListeners.size) {
@@ -427,8 +427,11 @@ export function registerMessageRoutes(
             listener(targetSessionId);
           }
         }
-        const commitDelivered = (executed: boolean) =>
-          commitMessageDelivered({
+        const commitDelivered = (executed: boolean) => {
+          if (executed && effectiveSettings) {
+            sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+          }
+          return commitMessageDelivered({
             executed,
             onSendDelivered,
             requestId,
@@ -441,6 +444,7 @@ export function registerMessageRoutes(
             events,
             log: req.log,
           });
+        };
         const dispatch = (send: (begin: () => void) => Promise<Receipt>) =>
           runWithHumanSendLifecycle(
             {

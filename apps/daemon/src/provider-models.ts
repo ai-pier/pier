@@ -3,8 +3,10 @@ import { statSync } from 'node:fs';
 import {
   findReplyModel,
   normalizeEffortKinds,
+  normalizeModelServiceTiers,
   normalizeReplyEffortId,
   normalizeReplyEfforts,
+  normalizeServiceTierId,
   type EffortKind,
   type ReplyEffort,
   type ReplyModel,
@@ -227,12 +229,20 @@ export function assembleProviderModels(
     const defaultEffort =
       rawDefault && efforts.some((entry) => entry.id === rawDefault) ? rawDefault : undefined;
     const effortKinds = normalizeEffortKinds(input.effortKinds, efforts);
+    const serviceTiers = normalizeModelServiceTiers(input.serviceTiers);
+    const rawDefaultTier = normalizeServiceTierId(input.defaultServiceTier);
+    const defaultServiceTier =
+      rawDefaultTier && serviceTiers?.some((entry) => entry.id === rawDefaultTier)
+        ? rawDefaultTier
+        : undefined;
     merged.set(id, {
       id,
       name,
       efforts,
       ...(defaultEffort && { defaultEffort }),
       ...(effortKinds && { effortKinds }),
+      ...(serviceTiers && { serviceTiers }),
+      ...(defaultServiceTier && { defaultServiceTier }),
       acceptsImages: input.acceptsImages ?? true,
       ...(provider.defaultModel === id && { isDefault: true }),
     });
@@ -244,10 +254,15 @@ export function assembleProviderModels(
   const models = [...merged.values()];
   if (models.length && !models.some((model) => model.isDefault)) models[0].isDefault = true;
   const hasEffort = models.some((model) => model.efforts.length > 0);
+  const hasServiceTier = models.some((model) => (model.serviceTiers?.length ?? 0) > 0);
   const active = currentModel ?? provider.defaultModel;
   const catalog: ReplyModels = {
     models,
-    controls: { model: true, effort: hasEffort },
+    controls: {
+      model: true,
+      effort: hasEffort,
+      ...(hasServiceTier && { serviceTier: true }),
+    },
   };
   const validCurrentEffort = resolveValidProviderEffort(catalog, active, currentEffort);
   return {

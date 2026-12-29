@@ -18,6 +18,7 @@ function fieldLabel(field: string, isEn: boolean): string {
         permissionMode: 'permission mode',
         model: 'model',
         effort: 'thinking effort',
+        serviceTier: 'speed tier',
         provider: 'model provider',
       }[field] ?? field
     );
@@ -27,6 +28,7 @@ function fieldLabel(field: string, isEn: boolean): string {
       permissionMode: '权限模式',
       model: '模型',
       effort: '思考深度',
+      serviceTier: '速度档位',
       provider: '模型通道',
     }[field] ?? field
   );

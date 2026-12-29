@@ -278,6 +278,8 @@ export interface Session extends NativeSession {
   model?: string;
   /** Last known reasoning effort selected for this session, when observed by the host. */
   effort?: string;
+  /** Last known service tier (e.g. Fast Mode) selected for this session, when observed by the host. */
+  serviceTier?: string;
   id: string;
   agent: Agent;
   agentLabel?: string;

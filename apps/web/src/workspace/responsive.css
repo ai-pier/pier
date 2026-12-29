@@ -178,7 +178,8 @@
   .exec-model-name {
     max-width: 92px;
   }
-  .exec-effort-tag {
+  .exec-effort-tag,
+  .exec-tier-tag {
     max-width: 56px;
     overflow: hidden;
     text-overflow: ellipsis;

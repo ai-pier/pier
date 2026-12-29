@@ -264,15 +264,22 @@ export function useRememberedCreationModel(input: {
     if (demo || !agent || modelTouched) return;
     const { stored, resolved } = rememberedModelState;
     if (!stored) return;
-    if (stored.model !== resolved?.model || stored.effort !== resolved?.effort) {
+    if (
+      stored.model !== resolved?.model ||
+      stored.effort !== resolved?.effort ||
+      stored.serviceTier !== resolved?.serviceTier
+    ) {
       saveLastUsedModel(agent, resolved, activeProviderId);
     }
   }, [demo, agent, activeProviderId, modelTouched, rememberedModelState]);
   const effectiveModelSettings = modelTouched
     ? modelSettings
     : usingProxy
-      ? rememberedModel?.effort
-        ? { effort: rememberedModel.effort }
+      ? rememberedModel?.effort || rememberedModel?.serviceTier
+        ? {
+            ...(rememberedModel.effort && { effort: rememberedModel.effort }),
+            ...(rememberedModel.serviceTier && { serviceTier: rememberedModel.serviceTier }),
+          }
         : undefined
       : rememberedModel;
   const effectiveProxyModel = modelTouched ? proxyModel : (rememberedModel?.model ?? '');

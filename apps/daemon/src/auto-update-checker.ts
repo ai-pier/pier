@@ -150,7 +150,154 @@ export type FetchLike = (
   status: number;
   headers?: { get?(name: string): string | null };
   json(): Promise<unknown>;
+  body?: { cancel?(): Promise<unknown> | void } | null;
 }>;
+
+class TarballSecurityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TarballSecurityError';
+  }
+}
+
+async function cancelResponseBody(
+  response: Awaited<ReturnType<FetchLike>> | undefined,
+): Promise<void> {
+  if (!response?.body?.cancel) return;
+  try {
+    await response.body.cancel();
+  } catch {
+    // Best-effort stream cancel; ignore already-closed or disturbed bodies.
+  }
+}
+
+async function fetchWithSafeRedirects(input: {
+  initialUrl: string;
+  allowedOrigin: string;
+  packageName: string;
+  label: 'Registry' | 'Tarball';
+  method?: 'GET' | 'HEAD';
+  headers?: Record<string, string>;
+  fetchImpl: FetchLike;
+  shouldResolveDns: boolean;
+  lookupImpl?: LookupLike;
+  signal: AbortSignal;
+}): Promise<Awaited<ReturnType<FetchLike>>> {
+  const wrapSecurity = (error: unknown): Error => {
+    const message = error instanceof Error ? error.message : String(error);
+    return input.label === 'Tarball' ? new TarballSecurityError(message) : new Error(message);
+  };
+  let url = input.initialUrl;
+  let response: Awaited<ReturnType<FetchLike>> | undefined;
+  for (let hop = 0; hop <= 2; hop++) {
+    response = await input.fetchImpl(url, {
+      ...(input.method ? { method: input.method } : {}),
+      ...(input.headers ? { headers: input.headers } : {}),
+      redirect: 'manual',
+      signal: input.signal,
+    });
+    if (response.status >= 300 && response.status < 400) {
+      await cancelResponseBody(response);
+      const location = response.headers?.get?.('location');
+      if (!location || hop === 2) {
+        throw wrapSecurity(
+          `${input.label} redirect rejected for ${input.packageName}: HTTP ${response.status}`,
+        );
+      }
+      const nextUrl = new URL(location, url);
+      try {
+        if (input.shouldResolveDns) {
+          await assertSafeRegistryUrlResolved(nextUrl.href, { lookupImpl: input.lookupImpl });
+        } else {
+          assertSafeRegistryUrl(nextUrl.href);
+        }
+      } catch (error) {
+        throw wrapSecurity(error);
+      }
+      if (nextUrl.origin !== input.allowedOrigin) {
+        throw wrapSecurity(
+          `${input.label} cross-origin redirect rejected for ${input.packageName}: ${nextUrl.origin}`,
+        );
+      }
+      url = nextUrl.href;
+      continue;
+    }
+    return response;
+  }
+  throw wrapSecurity(
+    `${input.label} redirect rejected for ${input.packageName}: HTTP ${response?.status ?? 0}`,
+  );
+}
+
+/**
+ * Preflight a packument's `dist.tarball` URL with SSRF & same-origin redirect guards.
+ * Uses `HEAD` (falling back to `GET` with `Range: bytes=0-0` on `405`/`501` and
+ * immediately cancelling the body stream) so mirror lag where metadata lands before
+ * the `.tgz` artifact never advertises an uninstallable version into countdown or
+ * `skippedVersions`.
+ */
+async function verifyTarballAvailable(input: {
+  tarballUrl: string;
+  allowedOrigin: string;
+  packageName: string;
+  fetchImpl: FetchLike;
+  shouldResolveDns: boolean;
+  lookupImpl?: LookupLike;
+  signal: AbortSignal;
+  outerSignal?: AbortSignal;
+}): Promise<boolean> {
+  let safeTarball: string;
+  try {
+    safeTarball = input.shouldResolveDns
+      ? await assertSafeRegistryUrlResolved(input.tarballUrl, { lookupImpl: input.lookupImpl })
+      : assertSafeRegistryUrl(input.tarballUrl);
+  } catch (error) {
+    throw new TarballSecurityError(error instanceof Error ? error.message : String(error));
+  }
+  const tarballOrigin = new URL(safeTarball).origin;
+  if (tarballOrigin !== input.allowedOrigin) {
+    throw new TarballSecurityError(
+      `Tarball cross-origin URL rejected for ${input.packageName}: ${tarballOrigin}`,
+    );
+  }
+
+  const probe = async (
+    method: 'HEAD' | 'GET',
+    headers?: Record<string, string>,
+  ): Promise<number | null> => {
+    let response: Awaited<ReturnType<FetchLike>> | undefined;
+    try {
+      response = await fetchWithSafeRedirects({
+        initialUrl: safeTarball,
+        allowedOrigin: input.allowedOrigin,
+        packageName: input.packageName,
+        label: 'Tarball',
+        method,
+        headers,
+        fetchImpl: input.fetchImpl,
+        shouldResolveDns: input.shouldResolveDns,
+        lookupImpl: input.lookupImpl,
+        signal: input.signal,
+      });
+      return response.status;
+    } catch (error) {
+      if (error instanceof TarballSecurityError) throw error;
+      if (input.outerSignal?.aborted) throw error;
+      return null;
+    } finally {
+      await cancelResponseBody(response);
+    }
+  };
+
+  const headStatus = await probe('HEAD');
+  if (headStatus === null) return false;
+  if (headStatus === 200 || headStatus === 206) return true;
+  if (headStatus === 405 || headStatus === 501) {
+    const rangeStatus = await probe('GET', { range: 'bytes=0-0' });
+    return rangeStatus === 200 || rangeStatus === 206;
+  }
+  return false;
+}
 
 export async function fetchLatestRegistryVersion(
   packageName: string,
@@ -170,53 +317,60 @@ export async function fetchLatestRegistryVersion(
   ).replace(/\/+$/, '');
   const initialOrigin = new URL(safeRegistry).origin;
   const encoded = encodeURIComponent(packageName);
-  let url = `${safeRegistry}/${encoded}/latest`;
+  const url = `${safeRegistry}/${encoded}/latest`;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? REGISTRY_QUERY_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 
-  let response: Awaited<ReturnType<FetchLike>> | undefined;
-  for (let hop = 0; hop <= 2; hop++) {
-    response = await fetchImpl(url, {
-      headers: { accept: 'application/json' },
-      redirect: 'manual',
-      signal,
-    });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers?.get?.('location');
-      if (!location || hop === 2) {
-        throw new Error(`Registry redirect rejected for ${packageName}: HTTP ${response.status}`);
-      }
-      const nextUrl = new URL(location, url);
-      if (shouldResolveDns) {
-        await assertSafeRegistryUrlResolved(nextUrl.href, { lookupImpl: options.lookupImpl });
-      } else {
-        assertSafeRegistryUrl(nextUrl.href);
-      }
-      if (nextUrl.origin !== initialOrigin) {
-        throw new Error(
-          `Registry cross-origin redirect rejected for ${packageName}: ${nextUrl.origin}`,
-        );
-      }
-      url = nextUrl.href;
-      continue;
-    }
-    break;
-  }
-  if (!response || !response.ok) {
-    throw new Error(`Registry query failed for ${packageName}: HTTP ${response?.status ?? 0}`);
+  const response = await fetchWithSafeRedirects({
+    initialUrl: url,
+    allowedOrigin: initialOrigin,
+    packageName,
+    label: 'Registry',
+    headers: { accept: 'application/json' },
+    fetchImpl,
+    shouldResolveDns,
+    lookupImpl: options.lookupImpl,
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`Registry query failed for ${packageName}: HTTP ${response.status}`);
   }
   const body = (await response.json()) as Record<string, unknown> | null;
   if (!body || typeof body !== 'object') return null;
+
+  let version: string | null = null;
   if (typeof body.version === 'string' && body.version.trim()) {
-    return body.version.trim();
+    version = body.version.trim();
+  } else {
+    const distTags = body['dist-tags'];
+    if (distTags && typeof distTags === 'object' && !Array.isArray(distTags)) {
+      const latest = (distTags as Record<string, unknown>).latest;
+      if (typeof latest === 'string' && latest.trim()) version = latest.trim();
+    }
   }
-  const distTags = body['dist-tags'];
-  if (distTags && typeof distTags === 'object' && !Array.isArray(distTags)) {
-    const latest = (distTags as Record<string, unknown>).latest;
-    if (typeof latest === 'string' && latest.trim()) return latest.trim();
+  if (!version) return null;
+
+  const dist =
+    body.dist && typeof body.dist === 'object' && !Array.isArray(body.dist)
+      ? (body.dist as Record<string, unknown>)
+      : null;
+  const tarballRaw = typeof dist?.tarball === 'string' ? dist.tarball.trim() : '';
+  if (tarballRaw) {
+    const available = await verifyTarballAvailable({
+      tarballUrl: tarballRaw,
+      allowedOrigin: initialOrigin,
+      packageName,
+      fetchImpl,
+      shouldResolveDns,
+      lookupImpl: options.lookupImpl,
+      signal,
+      outerSignal: options.signal,
+    });
+    if (!available) return null;
   }
-  return null;
+
+  return version;
 }
 
 export interface CheckUpdatesOptions {

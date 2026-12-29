@@ -1027,7 +1027,9 @@ export class PierService {
         const label = this.labels.get(adapter.agent);
         await validatePermission(adapter, normalizedSettings?.permissionMode, undefined, label);
         if (
-          (normalizedSettings?.model || normalizedSettings?.effort) &&
+          (normalizedSettings?.model ||
+            normalizedSettings?.effort ||
+            normalizedSettings?.serviceTier) &&
           !adapter.createModels &&
           (!normalizedSettings?.provider || normalizedSettings.provider === nativeProviderId)
         )
@@ -1041,6 +1043,7 @@ export class PierService {
               fields: [
                 ...(normalizedSettings.model ? ['model'] : []),
                 ...(normalizedSettings.effort ? ['effort'] : []),
+                ...(normalizedSettings.serviceTier ? ['serviceTier'] : []),
               ],
               requested: normalizedSettings,
             },
@@ -1198,7 +1201,9 @@ export class PierService {
         if (images?.length && !adapter.supportsImageInput)
           throw new PierError('image_input_unavailable', '此原生来源不支持图片续聊。', 409);
         if (
-          (normalizedSettings?.model || normalizedSettings?.effort) &&
+          (normalizedSettings?.model ||
+            normalizedSettings?.effort ||
+            normalizedSettings?.serviceTier) &&
           !adapter.replyModels &&
           currentProvider === nativeProviderId
         )
@@ -1212,6 +1217,7 @@ export class PierService {
               fields: [
                 ...(normalizedSettings.model ? ['model'] : []),
                 ...(normalizedSettings.effort ? ['effort'] : []),
+                ...(normalizedSettings.serviceTier ? ['serviceTier'] : []),
               ],
               requested: normalizedSettings,
             },

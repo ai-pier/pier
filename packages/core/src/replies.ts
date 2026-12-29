@@ -82,6 +82,7 @@ export interface ReplyImage {
 export interface ReplySettings {
   model?: string;
   effort?: string;
+  serviceTier?: string;
   permissionMode?: string;
   /** Model provider profile ID ('native' or a configured proxy gateway ID). */
   provider?: string;
@@ -96,6 +97,7 @@ export interface ReplySettingsConflictDetails {
     | 'active_turn'
     | 'model'
     | 'effort'
+    | 'serviceTier'
     | 'provider'
     | 'permission'
     | 'managed'
@@ -217,10 +219,62 @@ export function resolveInheritedPermissionMode(
 export interface ReplyControls {
   model: boolean;
   effort: boolean;
+  serviceTier?: boolean;
 }
 export type EffortKind = 'standard' | 'auto-delegate' | 'persistent';
 export type ModelDefaultSource = 'native' | 'inferred';
 export const replyEffortIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+export const serviceTierIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+
+export interface ModelServiceTier {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
+export function normalizeServiceTierId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || !serviceTierIdPattern.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+export function normalizeModelServiceTiers(
+  raw:
+    | readonly (Pick<ModelServiceTier, 'id'> & { name?: unknown; description?: unknown })[]
+    | undefined,
+): ModelServiceTier[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const byId = new Map<string, ModelServiceTier>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const id = normalizeServiceTierId(entry.id);
+    if (!id) continue;
+    const name =
+      typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : undefined;
+    const description =
+      typeof entry.description === 'string' && entry.description.trim()
+        ? entry.description.trim()
+        : undefined;
+    const existing = byId.get(id);
+    if (existing) {
+      byId.set(id, {
+        id,
+        ...(existing.name || name ? { name: existing.name ?? name } : {}),
+        ...(existing.description || description
+          ? { description: existing.description ?? description }
+          : {}),
+      });
+      continue;
+    }
+    byId.set(id, {
+      id,
+      ...(name ? { name } : {}),
+      ...(description ? { description } : {}),
+    });
+  }
+  return byId.size > 0 ? [...byId.values()] : undefined;
+}
 const validEffortKinds = new Set<EffortKind>(['standard', 'auto-delegate', 'persistent']);
 
 const canonicalReplyEffortOrder: Readonly<Record<string, number>> = {
@@ -314,6 +368,8 @@ export interface ReplyModel {
   isDefault?: boolean;
   efforts: ReplyEffort[];
   defaultEffort?: string;
+  serviceTiers?: readonly ModelServiceTier[];
+  defaultServiceTier?: string;
   acceptsImages?: boolean;
   effortKinds?: Record<string, EffortKind>;
   defaultSource?: ModelDefaultSource;
@@ -347,14 +403,23 @@ export function validateReplySettings(
 ) {
   if (
     (settings.model && catalog.controls?.model === false) ||
-    (settings.effort && catalog.controls?.effort === false)
+    (settings.effort && catalog.controls?.effort === false) ||
+    (settings.serviceTier && catalog.controls?.serviceTier === false)
   ) {
     throw new PierError('reply_settings_unavailable', '该会话的这项设置由原生客户端管理。', 409);
   }
-  if (!settings.model && !settings.effort) return;
+  if (!settings.model && !settings.effort && !settings.serviceTier) return;
   const model = findReplyModel(catalog.models, settings.model ?? catalog.current?.model);
-  if (!model || (settings.effort && !model.efforts.some(({ id }) => id === settings.effort))) {
-    throw new PierError('reply_settings_invalid', '原生客户端当前不支持所选模型或思考深度。', 409);
+  if (
+    !model ||
+    (settings.effort && !model.efforts.some(({ id }) => id === settings.effort)) ||
+    (settings.serviceTier && !model.serviceTiers?.some(({ id }) => id === settings.serviceTier))
+  ) {
+    throw new PierError(
+      'reply_settings_invalid',
+      '原生客户端当前不支持所选模型、思考深度或速度档位。',
+      409,
+    );
   }
   if (hasImages && model.acceptsImages === false)
     throw new PierError('image_input_unavailable', '所选模型不支持图片输入。', 409);

@@ -26,6 +26,7 @@ export interface ComposerForkPlan {
   boundCwd?: string;
   model?: string;
   effort?: string;
+  serviceTier?: string;
   permissionMode?: string;
 }
 
@@ -44,6 +45,7 @@ function forkAttemptSignature(sessionId: string, plan: ComposerForkPayload): str
     plan.boundCwd ?? '',
     plan.model ?? '',
     plan.effort ?? '',
+    plan.serviceTier ?? '',
     plan.permissionMode ?? '',
     plan.text,
     plan.images?.map((i) => i.key) ?? [],
@@ -103,6 +105,7 @@ export function useComposerFork({
       const validated = await resolveValidatedForkSettings({
         model: plan.model,
         effort: plan.effort,
+        serviceTier: plan.serviceTier,
         provider: plan.provider,
         allowModelFallback: isCrossRuntime || plan.provider.id !== currentProviderId,
         canListModels: plan.canListModels,
@@ -127,6 +130,7 @@ export function useComposerFork({
           provider: plan.provider.id,
           ...(validated.model && { model: validated.model }),
           ...(validated.effort && { effort: validated.effort }),
+          ...(validated.serviceTier && { serviceTier: validated.serviceTier }),
           ...(plan.permissionMode && { permissionMode: plan.permissionMode }),
         },
       });

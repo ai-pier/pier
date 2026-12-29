@@ -19,6 +19,9 @@ export function normalizeIdentitySettings(settings?: ReplySettings | null) {
   return {
     model: settings.model,
     effort: settings.effort,
+    ...(settings.serviceTier && {
+      serviceTier: settings.serviceTier,
+    }),
     ...(settings.permissionMode && {
       permissionMode: settings.permissionMode,
     }),

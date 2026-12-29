@@ -1,6 +1,7 @@
 import {
   replyImageLimits,
   sessionMentionLimits,
+  type ModelServiceTier,
   type PermissionMode,
   type Question,
   type ReplyImage,
@@ -322,6 +323,33 @@ export function formatEffortLabel(effort: string, locale: PierLocale = 'zh'): st
   return map[effort] ?? effort;
 }
 
+const serviceTierLabelsZh: Record<string, string> = {
+  fast: 'Fast',
+  flex: 'Flex',
+  standard: '标准',
+  priority: '优先',
+  default: '标准',
+};
+
+const serviceTierLabelsEn: Record<string, string> = {
+  fast: 'Fast',
+  flex: 'Flex',
+  standard: 'Standard',
+  priority: 'Priority',
+  default: 'Standard',
+};
+
+export function formatServiceTierLabel(
+  tierId: string,
+  tiers?: readonly ModelServiceTier[],
+  locale: PierLocale = 'zh',
+): string {
+  const matched = tiers?.find((entry) => entry.id === tierId);
+  if (matched?.name?.trim()) return matched.name.trim();
+  const map = locale === 'en' ? serviceTierLabelsEn : serviceTierLabelsZh;
+  return map[tierId.toLowerCase()] ?? tierId;
+}
+
 const permissionLabelsZh: Record<string, string> = {
   dontAsk: '自动拒绝',
   'read-only': '只读',
@@ -366,11 +394,28 @@ export function formatPermissionLabel(
 export function compactReplySettings(settings?: ReplySettings): ReplySettings | undefined {
   if (!settings) return undefined;
   const next: ReplySettings = {};
-  if (settings.provider) next.provider = settings.provider;
-  if (settings.model) next.model = settings.model;
-  if (settings.effort) next.effort = settings.effort;
-  if (settings.permissionMode) next.permissionMode = settings.permissionMode;
+  if (settings.provider?.trim()) next.provider = settings.provider.trim();
+  if (settings.model?.trim()) next.model = settings.model.trim();
+  if (settings.effort?.trim()) next.effort = settings.effort.trim();
+  if (settings.serviceTier?.trim()) next.serviceTier = settings.serviceTier.trim();
+  if (settings.permissionMode?.trim()) next.permissionMode = settings.permissionMode.trim();
   return Object.keys(next).length > 0 ? next : undefined;
+}
+
+/**
+ * True when an outbound embed message will attach to the currently running turn
+ * (native steer/queue or implicit running send) rather than starting a fresh turn.
+ * Daemon-side queue entries (`mode: 'queue'` without a native `turnId`) start a
+ * fresh turn once idle, so staged settings may travel with them.
+ */
+export function isEmbedActiveTurnInput(input: {
+  activeDelivery?: TurnDelivery;
+  isRunning?: boolean;
+}): boolean {
+  if (input.activeDelivery) {
+    return !(input.activeDelivery.mode === 'queue' && !input.activeDelivery.turnId);
+  }
+  return Boolean(input.isRunning);
 }
 
 /** Resolve the effective in-flight turn delivery target from runtime capabilities and user preference. */

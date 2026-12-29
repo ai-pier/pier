@@ -81,6 +81,7 @@ export function replySettingsEqual(
   return (
     a.model === b.model &&
     a.effort === b.effort &&
+    a.serviceTier === b.serviceTier &&
     a.permissionMode === b.permissionMode &&
     a.provider === b.provider
   );

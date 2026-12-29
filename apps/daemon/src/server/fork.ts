@@ -270,7 +270,10 @@ export function registerForkRoutes(
       let switchedProvider = false;
       const needsSourceContext = Boolean(
         (!isRemoteSource &&
-          (effectiveSettings?.model || effectiveSettings?.effort || effectiveSettings?.provider)) ||
+          (effectiveSettings?.model ||
+            effectiveSettings?.effort ||
+            effectiveSettings?.serviceTier ||
+            effectiveSettings?.provider)) ||
         (isRemoteSource && !crossRuntime && effectiveSettings?.provider),
       );
       if (needsSourceContext) {
@@ -295,7 +298,12 @@ export function registerForkRoutes(
                 nativeProviderId)
               : sourceProviderId);
           switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
-          if (!isRemoteSource && (effectiveSettings?.model || effectiveSettings?.effort)) {
+          if (
+            !isRemoteSource &&
+            (effectiveSettings?.model ||
+              effectiveSettings?.effort ||
+              effectiveSettings?.serviceTier)
+          ) {
             effectiveSettings = await sanitizeForkModelAndEffort({
               service,
               providerStore,

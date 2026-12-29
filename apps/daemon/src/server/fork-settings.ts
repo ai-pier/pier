@@ -7,6 +7,7 @@ import {
   isReadOnlyPermissionMode,
   nativeProviderId,
   normalizeReplyEffortId,
+  normalizeServiceTierId,
   permissionPrivilegeRank,
   resolveInheritedPermissionMode,
   resolvePermissionModeForCeiling,
@@ -25,6 +26,7 @@ function compactSettings(settings: ReplySettings | undefined): ReplySettings | u
   if (settings.provider) next.provider = settings.provider;
   if (settings.model) next.model = settings.model;
   if (settings.effort) next.effort = settings.effort;
+  if (settings.serviceTier) next.serviceTier = settings.serviceTier;
   if (settings.permissionMode) next.permissionMode = settings.permissionMode;
   if (settings.disallowedTools?.length) next.disallowedTools = settings.disallowedTools;
   return Object.keys(next).length > 0 ? next : undefined;
@@ -37,8 +39,14 @@ function stripPermissionMode(settings: ReplySettings | undefined): ReplySettings
 }
 
 function stripModelAndEffort(settings: ReplySettings | undefined): ReplySettings | undefined {
-  if (!settings?.model && !settings?.effort) return settings;
-  const { model: _m, effort: _e, ...rest } = settings;
+  if (!settings?.model && !settings?.effort && !settings?.serviceTier) return settings;
+  const { model: _m, effort: _e, serviceTier: _s, ...rest } = settings;
+  return compactSettings(rest);
+}
+
+function stripServiceTierSetting(settings: ReplySettings | undefined): ReplySettings | undefined {
+  if (!settings?.serviceTier) return settings;
+  const { serviceTier: _s, ...rest } = settings;
   return compactSettings(rest);
 }
 
@@ -213,23 +221,43 @@ function sanitizeNativeModelAndEffort(
       next = stripModelSetting(next);
     }
   }
-  if (!next?.effort) return next;
-  if (catalog.controls?.effort === false) {
-    return stripEffortSetting(next);
-  }
-  if (catalog.models.length === 0) return next;
   const activeModelId =
-    next.model ?? catalog.current?.model ?? catalog.models.find((m) => m.isDefault)?.id;
-  const activeModel = findReplyModel(catalog.models, activeModelId);
-  if (!activeModel) return next;
-  const normalizedEffort = normalizeReplyEffortId(next.effort);
-  if (normalizedEffort && activeModel.efforts.some((entry) => entry.id === normalizedEffort)) {
-    return normalizedEffort === next.effort ? next : { ...next, effort: normalizedEffort };
+    next?.model ?? catalog.current?.model ?? catalog.models.find((m) => m.isDefault)?.id;
+  const activeModel =
+    catalog.models.length > 0 ? findReplyModel(catalog.models, activeModelId) : undefined;
+  if (next?.effort) {
+    if (catalog.controls?.effort === false) {
+      next = stripEffortSetting(next);
+    } else if (activeModel) {
+      const normalizedEffort = normalizeReplyEffortId(next.effort);
+      if (normalizedEffort && activeModel.efforts.some((entry) => entry.id === normalizedEffort)) {
+        next = normalizedEffort === next.effort ? next : { ...next, effort: normalizedEffort };
+      } else if (activeModel.defaultEffort) {
+        next = { ...next, effort: activeModel.defaultEffort };
+      } else {
+        next = stripEffortSetting(next);
+      }
+    }
   }
-  if (activeModel.defaultEffort) {
-    return { ...next, effort: activeModel.defaultEffort };
+  if (next?.serviceTier) {
+    if (catalog.controls?.serviceTier === false) {
+      next = stripServiceTierSetting(next);
+    } else if (activeModel) {
+      const normalizedTier = normalizeServiceTierId(next.serviceTier);
+      if (
+        normalizedTier &&
+        activeModel.serviceTiers?.some((entry) => entry.id === normalizedTier)
+      ) {
+        next =
+          normalizedTier === next.serviceTier ? next : { ...next, serviceTier: normalizedTier };
+      } else if (activeModel.defaultServiceTier) {
+        next = { ...next, serviceTier: activeModel.defaultServiceTier };
+      } else {
+        next = stripServiceTierSetting(next);
+      }
+    }
   }
-  return stripEffortSetting(next);
+  return next;
 }
 
 /**
@@ -269,7 +297,7 @@ export async function sanitizeForkModelAndEffort(input: {
     onWarn,
   } = input;
   let effective = input.settings;
-  if (!effective?.model && !effective?.effort) return effective;
+  if (!effective?.model && !effective?.effort && !effective?.serviceTier) return effective;
 
   const switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
   const allowModelFallback = crossRuntime || switchedProvider;
@@ -508,7 +536,10 @@ export async function prepareNodeCreateSettings(input: {
     effectiveMaxMode = resolvedPerms.effectiveMaxPermissionMode;
   }
 
-  if (isSwitchRuntime && (effectiveSettings?.model || effectiveSettings?.effort)) {
+  if (
+    isSwitchRuntime &&
+    (effectiveSettings?.model || effectiveSettings?.effort || effectiveSettings?.serviceTier)
+  ) {
     const sourceDetail = localSourceId
       ? await service
           .read(localSourceId, { recentTurns: 1, toolBodies: 'on-demand' })

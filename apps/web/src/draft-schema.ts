@@ -155,14 +155,20 @@ function draftMentions(input: unknown): SessionMention[] | undefined {
 
 function draftSettings(input: unknown): ReplySettings | undefined {
   if (!input || typeof input !== 'object') return undefined;
-  const { model, effort, permissionMode, provider } = input as Record<string, unknown>;
+  const { model, effort, serviceTier, permissionMode, provider } = input as Record<string, unknown>;
   const settings = {
     ...(typeof model === 'string' && model.trim() && { model }),
     ...(typeof effort === 'string' && effort.trim() && { effort }),
+    ...(typeof serviceTier === 'string' &&
+      serviceTier.trim() && { serviceTier: serviceTier.trim() }),
     ...(typeof permissionMode === 'string' && permissionMode.trim() && { permissionMode }),
     ...(typeof provider === 'string' && provider.trim() && { provider }),
   };
-  return settings.model || settings.effort || settings.permissionMode || settings.provider
+  return settings.model ||
+    settings.effort ||
+    settings.serviceTier ||
+    settings.permissionMode ||
+    settings.provider
     ? settings
     : undefined;
 }

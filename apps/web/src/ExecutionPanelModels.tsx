@@ -2,7 +2,10 @@ import { useRef } from 'react';
 import type { ReplyModel, ReplySettings } from '@ai-pier/core';
 import { Icon } from './Icon.tsx';
 import { problem } from './environment.ts';
-import { resolveEffortForModelChange } from './execution-labels.ts';
+import {
+  resolveEffortForModelChange,
+  resolveServiceTierForModelChange,
+} from './execution-labels.ts';
 
 export function ExecutionPanelModels({
   needsCwd,
@@ -156,11 +159,20 @@ export function ExecutionPanelModels({
                     title={model.id}
                     onClick={() => {
                       const nextEffort = resolveEffortForModelChange(modelValue?.effort, model);
-                      if (modelValue?.model === model.id && modelValue?.effort === nextEffort)
+                      const nextTier = resolveServiceTierForModelChange(
+                        modelValue?.serviceTier,
+                        model,
+                      );
+                      if (
+                        modelValue?.model === model.id &&
+                        modelValue?.effort === nextEffort &&
+                        modelValue?.serviceTier === nextTier
+                      )
                         return;
                       onChangeModel?.({
                         model: model.id,
                         ...(nextEffort && { effort: nextEffort }),
+                        ...(nextTier && { serviceTier: nextTier }),
                       });
                     }}
                   >

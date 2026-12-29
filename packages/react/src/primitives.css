@@ -1052,6 +1052,18 @@
   gap: 10px;
 }
 
+:where([data-pier-ui]) .pier-ctrl-tier {
+  font-weight: 600;
+  color: var(--pier-accent, var(--pier-text));
+}
+
+:where([data-pier-ui]) .pier-reply-staged-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--pier-muted);
+}
+
 /* Elevated Permission Guard Banner */
 :where([data-pier-ui]) .pier-perm-guard {
   display: flex;

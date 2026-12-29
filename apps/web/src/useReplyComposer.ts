@@ -33,6 +33,7 @@ import { useLocale } from './i18n.tsx';
 import {
   deriveComposerQueueState,
   deriveComposerSendDisabled,
+  deriveRunningTurnStagedNotice,
   type ComposerEffectiveDeliveryMode,
 } from './composer-send-state.ts';
 import { deriveSettingsConflict } from './composer-conflict.ts';
@@ -303,6 +304,18 @@ export function useReplyComposer({
     });
   const settingsPending =
     hasStagedSettings && (!detail.canConfigureReply || settingsHeldForNextTurn);
+  const runningTurnNotice = pendingFork
+    ? undefined
+    : deriveRunningTurnStagedNotice({
+        canConfigureReply: detail.canConfigureReply,
+        isRunning: detail.session.activity.state === 'running',
+        hasStagedSettings,
+        settingsHeldForNextTurn,
+        canQueue,
+        canInterruptSend,
+        effectiveDeliveryMode,
+        isEn,
+      });
   const draftPhotos = draft.images?.filter((photo) => !photosInThread.has(photo.key));
   const forkContinueOnError = !pendingFork && canForkContinueOnError(detail, offline);
   const forkMode = Boolean(pendingFork || forkContinueOnError);
@@ -520,7 +533,10 @@ export function useReplyComposer({
     changePermission,
     choosing: draftActions.choosing,
     setFileError: draftActions.setFileError,
+    hasStagedSettings,
+    settingsHeldForNextTurn,
     settingsPending,
+    runningTurnNotice,
     draftPhotos,
     draftAttachments: draftActions.attachments,
     attach: (files: File[]) => draftActions.attach(files, locked),

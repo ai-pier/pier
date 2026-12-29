@@ -355,6 +355,7 @@ export function hasExplicitQueueReplySettings(settings?: ReplySettings): boolean
   return Boolean(
     settings.model ||
     settings.effort ||
+    settings.serviceTier ||
     settings.permissionMode ||
     settings.provider ||
     settings.disallowedTools?.length,

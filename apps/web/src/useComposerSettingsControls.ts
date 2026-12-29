@@ -42,13 +42,19 @@ export function useComposerSettingsControls({
   const changeModel = useCallback(
     (settings?: ReplySettings) => {
       if (pendingFork) {
-        setPendingFork({ ...pendingFork, model: settings?.model, effort: settings?.effort });
+        setPendingFork({
+          ...pendingFork,
+          model: settings?.model,
+          effort: settings?.effort,
+          serviceTier: settings?.serviceTier,
+        });
         return;
       }
       const current = loadDraft(id);
       if (
         settings?.model === current.settings?.model &&
-        settings?.effort === current.settings?.effort
+        settings?.effort === current.settings?.effort &&
+        settings?.serviceTier === current.settings?.serviceTier
       )
         return;
       const nextSettings = buildModelSettings({

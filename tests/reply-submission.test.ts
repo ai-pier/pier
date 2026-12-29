@@ -15,8 +15,21 @@ import {
   parseDraftRecord,
   type Draft,
 } from '../apps/web/src/draft-schema.ts';
-import { isCriticalDraftChange, stabilizeDraftSnapshot } from '../apps/web/src/draft-cache.ts';
+import {
+  isCriticalDraftChange,
+  replySettingsEqual,
+  stabilizeDraftSnapshot,
+} from '../apps/web/src/draft-cache.ts';
 import { buildRestoredComposerDraft } from '../apps/web/src/submission-reconcile.ts';
+import {
+  resolveCatalogServiceTierState,
+  resolveServiceTierForModelChange,
+  sanitizeModelSettingsForCatalog,
+} from '../apps/web/src/execution-labels.ts';
+import {
+  compactReplySettings as compactEmbedReplySettings,
+  isEmbedActiveTurnInput,
+} from '../packages/react/src/composer/headless.ts';
 
 const NEW_ID = 'req-new';
 
@@ -394,4 +407,157 @@ test('P1-3: deriveSettingsConflict distinguishes daemon FIFO queue from native t
   assert.equal(nativeQueueConflict.active, true);
   assert.equal(nativeQueueConflict.holdsSettings, true);
   assert.equal(nativeQueueConflict.action, 'queue');
+});
+
+test('serviceTier: compactReplySettings, buildModelSettings dedupe, running steer/queue/sendNow, draft cache & React helpers', () => {
+  assert.deepEqual(
+    compactReplySettings({ model: 'gpt-5.4', effort: 'high', serviceTier: ' fast ' }),
+    { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
+  );
+  assert.equal(compactReplySettings({ serviceTier: '   ' }), undefined);
+
+  // Deduplicate serviceTier matching effective selection; retain genuinely changed tier
+  assert.equal(
+    buildModelSettings({
+      next: { model: 'gpt-5.4', serviceTier: 'fast' },
+      effective: { model: 'gpt-5.4', serviceTier: 'fast' },
+    }),
+    undefined,
+  );
+  assert.deepEqual(
+    buildModelSettings({
+      next: { model: 'gpt-5.4', serviceTier: 'fast' },
+      effective: { model: 'gpt-5.4', serviceTier: 'flex' },
+      retainedPermissionMode: 'default',
+    }),
+    { serviceTier: 'fast', permissionMode: 'default' },
+  );
+
+  // Running with canConfigureReply=true: steer withholds serviceTier; daemon-queue & sendNowIfBusy carry it
+  const staged = { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' };
+  const steerOut = resolveReplySubmission({
+    newRequestId: NEW_ID,
+    activityState: 'running',
+    steerableTurnId: 'turn-live',
+    canDaemonQueue: true,
+    preferQueue: false,
+    canConfigureReply: true,
+    stagedSettings: staged,
+  });
+  assert.deepEqual(steerOut.delivery, { mode: 'steer', turnId: 'turn-live' });
+  assert.equal(steerOut.settings, undefined);
+  assert.deepEqual(steerOut.heldSettings, staged);
+
+  const queueOut = resolveReplySubmission({
+    newRequestId: NEW_ID,
+    activityState: 'running',
+    steerableTurnId: 'turn-live',
+    canDaemonQueue: true,
+    preferQueue: true,
+    canConfigureReply: true,
+    stagedSettings: staged,
+  });
+  assert.deepEqual(queueOut.delivery, { mode: 'queue' });
+  assert.deepEqual(queueOut.settings, staged);
+  assert.equal(queueOut.heldSettings, undefined);
+
+  const interruptOut = resolveReplySubmission({
+    newRequestId: NEW_ID,
+    activityState: 'running',
+    canDaemonQueue: true,
+    sendNowIfBusy: true,
+    canConfigureReply: true,
+    stagedSettings: staged,
+  });
+  assert.equal(interruptOut.delivery, undefined);
+  assert.equal(interruptOut.sendNowIfBusy, true);
+  assert.deepEqual(interruptOut.settings, staged);
+  assert.equal(interruptOut.heldSettings, undefined);
+
+  // Draft schema + cache equality detect serviceTier
+  const parsedDraft = parseDraftRecord(
+    JSON.stringify({ text: 'hi', settings: { model: 'gpt-5.4', serviceTier: 'fast' } }),
+  );
+  assert.deepEqual(parsedDraft?.settings, { model: 'gpt-5.4', serviceTier: 'fast' });
+  assert.equal(replySettingsEqual({ serviceTier: 'fast' }, { serviceTier: 'flex' }), false);
+  assert.equal(replySettingsEqual({ serviceTier: 'fast' }, { serviceTier: 'fast' }), true);
+
+  // Conflict derivation recognizes serviceTier
+  const tierConflict = deriveSettingsConflict({
+    error: {
+      code: SETTINGS_CONFLICT_CODE,
+      details: { reason: 'serviceTier', fields: ['serviceTier'] },
+    },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: false,
+    activityState: 'running',
+    canConfigureReply: true,
+    stagedSettings: { serviceTier: 'fast' },
+  });
+  assert.equal(tierConflict?.reason, 'serviceTier');
+  assert.deepEqual(tierConflict?.fields, ['serviceTier']);
+
+  // Catalog serviceTier resolution & zero-noise hiding when model omits serviceTiers
+  const fastModel = {
+    id: 'gpt-5.4',
+    name: 'GPT-5.4',
+    efforts: [],
+    serviceTiers: [
+      { id: 'fast', name: 'Fast' },
+      { id: 'flex', name: 'Flex' },
+    ],
+    defaultServiceTier: 'fast',
+  };
+  const plainModel = { id: 'plain', name: 'Plain', efforts: [] };
+  assert.equal(resolveServiceTierForModelChange('fast', fastModel), 'fast');
+  assert.equal(resolveServiceTierForModelChange('fast', plainModel), undefined);
+  assert.deepEqual(
+    resolveCatalogServiceTierState({
+      configurable: true,
+      isProxy: false,
+      catalog: { controls: { model: true, effort: true, serviceTier: true } },
+      selectedModel: fastModel,
+      explicitServiceTier: 'flex',
+    }),
+    { canSelectServiceTier: true, inheritedServiceTier: 'fast', serviceTier: 'flex' },
+  );
+  assert.deepEqual(
+    resolveCatalogServiceTierState({
+      configurable: true,
+      isProxy: false,
+      catalog: { controls: { model: true, effort: true, serviceTier: true } },
+      selectedModel: plainModel,
+      explicitServiceTier: 'fast',
+    }),
+    { canSelectServiceTier: false, inheritedServiceTier: undefined, serviceTier: undefined },
+  );
+  assert.equal(
+    sanitizeModelSettingsForCatalog({
+      catalog: {
+        controls: { model: true, effort: true, serviceTier: true },
+        models: [plainModel],
+      },
+      isProxy: false,
+      selectedModel: plainModel,
+      value: { serviceTier: 'fast' },
+    }),
+    undefined,
+  );
+
+  // React embed headless helpers
+  assert.deepEqual(compactEmbedReplySettings({ model: 'gpt-5.4', serviceTier: ' fast ' }), {
+    model: 'gpt-5.4',
+    serviceTier: 'fast',
+  });
+  assert.equal(isEmbedActiveTurnInput({ isRunning: true }), true);
+  assert.equal(
+    isEmbedActiveTurnInput({ isRunning: true, activeDelivery: { mode: 'steer', turnId: 't1' } }),
+    true,
+  );
+  assert.equal(
+    isEmbedActiveTurnInput({ isRunning: true, activeDelivery: { mode: 'queue' } }),
+    false,
+  );
+  assert.equal(isEmbedActiveTurnInput({ isRunning: false }), false);
 });

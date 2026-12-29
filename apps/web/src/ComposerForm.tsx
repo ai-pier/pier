@@ -69,6 +69,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     selectDeliveryMode,
     forkContinueOnError,
     forkMode,
+    runningTurnNotice,
     updateText,
     voice,
     queue,
@@ -119,12 +120,22 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     [currentProviderId, setPendingFork, setForkError, setForkTarget],
   );
   const executionModelValue = useMemo(() => {
-    if (pendingFork) return { model: pendingFork.model, effort: pendingFork.effort };
-    if (draft.settings?.model || draft.settings?.effort) {
-      return { model: draft.settings.model, effort: draft.settings.effort };
+    if (pendingFork) {
+      return {
+        model: pendingFork.model,
+        effort: pendingFork.effort,
+        ...(pendingFork.serviceTier && { serviceTier: pendingFork.serviceTier }),
+      };
+    }
+    if (draft.settings?.model || draft.settings?.effort || draft.settings?.serviceTier) {
+      return {
+        model: draft.settings.model,
+        effort: draft.settings.effort,
+        ...(draft.settings.serviceTier && { serviceTier: draft.settings.serviceTier }),
+      };
     }
     return undefined;
-  }, [pendingFork, draft.settings?.model, draft.settings?.effort]);
+  }, [pendingFork, draft.settings?.model, draft.settings?.effort, draft.settings?.serviceTier]);
 
   const sendButtonMeta = deriveComposerSendButtonMeta({
     pendingFork: forkMode,
@@ -312,6 +323,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
             onChangePermission={changePermission}
             disabled={busy || stale}
             testId="composer-exec-trigger"
+            runningTurnNotice={forkMode ? undefined : runningTurnNotice}
           />
         </div>
 

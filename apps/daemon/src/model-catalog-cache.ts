@@ -26,11 +26,27 @@ export const replyModelsCatalogSchema = z.object({
       acceptsImages: z.boolean().optional(),
       efforts: z.array(z.object({ id: text, description: text })),
       effortKinds: effortKindsSchema.optional(),
+      serviceTiers: z
+        .array(
+          z.object({
+            id: text,
+            name: text.optional(),
+            description: text.optional(),
+          }),
+        )
+        .optional(),
+      defaultServiceTier: text.optional(),
       defaultSource: modelDefaultSourceSchema.optional(),
       quotaGroupRef: text.optional(),
     }),
   ),
-  controls: z.object({ model: z.boolean(), effort: z.boolean() }).optional(),
+  controls: z
+    .object({
+      model: z.boolean(),
+      effort: z.boolean(),
+      serviceTier: z.boolean().optional(),
+    })
+    .optional(),
 });
 const catalogSchema = replyModelsCatalogSchema;
 const snapshotSchema = z.object({
