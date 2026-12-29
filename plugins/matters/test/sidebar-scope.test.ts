@@ -560,3 +560,90 @@ test('P1-6: bumping newSessionEpoch or leaving console cancels pending autoSelec
 
   scope.dispose();
 });
+
+test('R2-P1-5: 20 new bound sessions in unrelated matter within 290ms trigger at most 1 refresh under 5s cooldown', () => {
+  const initialSessions = [
+    makeSession('s-alpha-lead', 'running'),
+    makeSession('s-alpha-member', 'idle'),
+  ];
+  let workspace = makeWorkspace();
+  let nowMs = 80_000;
+  let refreshCount = 0;
+
+  const fake = createFakeHost({
+    sessions: initialSessions,
+    selectedSessionId: 's-alpha-lead',
+    catalogRevision: 1,
+    devices: [],
+    runtimes: [],
+  });
+  const scope = createSidebarScope(
+    fake.host,
+    () => workspace,
+    () => {
+      refreshCount += 1;
+    },
+    { cooldownMs: 5_000, now: () => nowMs },
+  );
+  scope.setScope('m-alpha', '');
+  assert.equal(refreshCount, 0);
+
+  // 20 consecutive new bound sessions added to unrelated matter m-beta across ~290ms:
+  // first passive bump runs (lastRefreshAt === 0), remaining 19 stay throttled by 5s cooldown!
+  let currentSessions = [...initialSessions];
+  for (let i = 1; i <= 20; i++) {
+    nowMs += 14;
+    const sid = `s-beta-burst-${i}`;
+    workspace = {
+      ...workspace,
+      revision: i + 1,
+      bindings: [
+        ...workspace.bindings,
+        {
+          sessionId: sid,
+          matterId: 'm-beta',
+          role: 'member',
+          contextMode: 'collaborate',
+          workState: 'active',
+          joinedAt: '2026-12-22T02:00:00.000Z',
+          updatedAt: '2026-12-22T02:00:00.000Z',
+        },
+      ],
+    };
+    currentSessions = [...currentSessions, makeSession(sid, 'running')];
+    fake.setState({ sessions: currentSessions, catalogRevision: i + 1 });
+  }
+  assert.equal(
+    refreshCount,
+    1,
+    '20 new bound sessions in unrelated matter within 290ms must trigger at most 1 refresh',
+  );
+
+  // Adding 1 new bound session inside focused matter m-alpha's subtree DOES bypass cooldown immediately.
+  nowMs += 14;
+  workspace = {
+    ...workspace,
+    revision: 22,
+    bindings: [
+      ...workspace.bindings,
+      {
+        sessionId: 's-alpha-new-sub',
+        matterId: 'm-alpha-sub',
+        role: 'member',
+        contextMode: 'collaborate',
+        workState: 'active',
+        joinedAt: '2026-12-22T02:01:00.000Z',
+        updatedAt: '2026-12-22T02:01:00.000Z',
+      },
+    ],
+  };
+  currentSessions = [...currentSessions, makeSession('s-alpha-new-sub', 'running')];
+  fake.setState({ sessions: currentSessions, catalogRevision: 22 });
+  assert.equal(
+    refreshCount,
+    2,
+    'new bound session inside focused matter subtree must bypass 5s cooldown immediately',
+  );
+
+  scope.dispose();
+});

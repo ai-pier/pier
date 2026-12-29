@@ -81,6 +81,21 @@ export interface Binding {
   /** Stable identity for the storage family. Compatible runtimes can keep existing public IDs. */
   identityNamespace?: Agent;
 }
+
+export interface SessionVisibilityFence {
+  readonly sessionId: string;
+  readonly scopeToken: number;
+  readonly positiveSeq: number;
+  readonly ownershipGeneration: number | undefined;
+  readonly scanRevision: number;
+}
+
+export type SessionSummaryLookupResult =
+  | { readonly status: 'found'; readonly session: Session }
+  | { readonly status: 'excluded' }
+  | { readonly status: 'stale' }
+  | { readonly status: 'missing' };
+
 type Scope = (session: Pick<NativeSession, 'cwd'>) => boolean;
 // Runtime v1 adapters can call the provider without forwarding scope. Preserve the identity
 // across asynchronous adapter calls without sharing mutable state between concurrent turns.
@@ -506,14 +521,45 @@ export class PierService {
     return (await this.localCatalogScan(scan)).list;
   }
 
-  /** Look up and authorize a single local session summary by public ID without scanning `list()`. */
-  async lookupSessionSummary(id: string): Promise<Session | undefined> {
-    const scopeToken = this.observeScopes.token(id);
-    const positiveSeq = this.observeScopes.currentPositiveSeq();
-    const ownershipGeneration = this.ownership.generation;
-    const scanRevision = this.observeScopes.currentRevision();
-    const { adapter, nativeId } = this.target(id);
-    const full = await adapter.lookup(nativeId);
+  /** Capture a point-in-time visibility and ownership fence for an asynchronous read/lookup. */
+  captureVisibilityFence(id: string): SessionVisibilityFence {
+    return {
+      sessionId: id,
+      scopeToken: this.observeScopes.token(id),
+      positiveSeq: this.observeScopes.currentPositiveSeq(),
+      ownershipGeneration: this.ownership.generation,
+      scanRevision: this.observeScopes.currentRevision(),
+    };
+  }
+
+  /** Verify that no visibility exclusion or ownership generation shift invalidated `fence`. */
+  isVisibilityFenceValid(fence: SessionVisibilityFence, sessionId: string, cwd: string): boolean {
+    if (fence.sessionId !== sessionId) return false;
+    if (this.observeScopes.token(sessionId) !== fence.scopeToken) return false;
+    if (this.ownership.generation !== fence.ownershipGeneration) return false;
+    if (this.visibilityExcluded.has(sessionId)) return false;
+    return this.visibleRecord(sessionId, cwd);
+  }
+
+  /**
+   * Look up and authorize a single local session summary by public ID without scanning `list()`,
+   * distinguishing confirmed exclusions from concurrent fence staleness and transient misses.
+   */
+  async lookupSessionSummaryStatus(id: string): Promise<SessionSummaryLookupResult> {
+    const fence = this.captureVisibilityFence(id);
+    let target: ReturnType<PierService['target']>;
+    try {
+      target = this.target(id);
+    } catch {
+      return { status: 'missing' };
+    }
+    const { adapter, nativeId } = target;
+    let full: NativeSession;
+    try {
+      full = await adapter.lookup(nativeId);
+    } catch {
+      return { status: 'missing' };
+    }
     if (full.nativeId !== nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(full)) {
@@ -521,43 +567,53 @@ export class PierService {
         this.observeScopes.invalidateAndRememberFailure(
           id,
           this.ownership.generation,
-          scopeToken,
-          positiveSeq,
+          fence.scopeToken,
+          fence.positiveSeq,
         )
       ) {
         this.visibilityExcluded.add(id);
       }
-      return notFound();
+      return { status: 'excluded' };
     }
-    // Fence before ownership/cache side effects if invalidated or excluded while lookup was suspended.
+    if (this.visibilityExcluded.has(id)) return { status: 'excluded' };
     if (
-      this.ownership.generation !== ownershipGeneration ||
-      this.observeScopes.token(id) !== scopeToken ||
-      this.visibilityExcluded.has(id)
+      this.ownership.generation !== fence.ownershipGeneration ||
+      this.observeScopes.token(id) !== fence.scopeToken
     ) {
-      return undefined;
+      return { status: 'stale' };
     }
-    await this.ownership.authorize(id, adapter, full, false);
+    try {
+      await this.ownership.authorize(id, adapter, full, false);
+    } catch (error) {
+      if (error instanceof PierError && error.code === 'session_not_found') {
+        return { status: 'excluded' };
+      }
+      throw error;
+    }
     if (this.ownershipEnabled) {
       await this.ownership.published([id]);
-      if (!this.ownership.visible(id)) return notFound();
+      if (!this.ownership.visible(id)) return { status: 'excluded' };
     }
-    // Second atomic fence right before committing scope cache and returning the summary.
-    if (
-      this.observeScopes.token(id) !== scopeToken ||
-      this.visibilityExcluded.has(id) ||
-      !this.visible(full)
-    ) {
-      return undefined;
+    if (!this.visible(full) || this.visibilityExcluded.has(id)) {
+      return { status: 'excluded' };
+    }
+    if (this.observeScopes.token(id) !== fence.scopeToken) {
+      return { status: 'stale' };
     }
     const remembered = this.observeScopes.rememberIfUnchangedSince(
       { id, cwd: full.cwd, agent: adapter.agent },
       this.ownership.generation,
-      scanRevision,
+      fence.scanRevision,
     );
-    if (!remembered) return undefined;
+    if (!remembered) return { status: 'stale' };
     this.visibilityExcluded.delete(id);
-    return this.summary(id, adapter, full);
+    return { status: 'found', session: this.summary(id, adapter, full) };
+  }
+
+  /** Look up and authorize a single local session summary by public ID without scanning `list()`. */
+  async lookupSessionSummary(id: string): Promise<Session | undefined> {
+    const result = await this.lookupSessionSummaryStatus(id);
+    return result.status === 'found' ? result.session : undefined;
   }
 
   /** Resolve a single native session directly by nativeId or adapter hint without scanning `list()`. */

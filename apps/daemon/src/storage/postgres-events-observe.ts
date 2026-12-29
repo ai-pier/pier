@@ -16,6 +16,7 @@ import {
   detailCapabilitiesHash,
   EVENT_RETENTION_LIMIT,
   extractStoredSessionFailure,
+  isStaleCatalogUpsert,
   isWorkingActivityState,
   sessionFailedEmission,
   sessionSummaryHash,
@@ -403,10 +404,11 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       // message as synthetic message.added events (mirrors the SQLite store).
       const coarseResync = Number(obsRes.rows[0].marks_resync ?? 0) === 1;
       const priorCat = await tx.query<{ payload: unknown }>(
-        `SELECT payload FROM ${this.tables.localCatalog} WHERE id = $1`,
+        `SELECT payload FROM ${this.tables.localCatalog} WHERE id = $1 FOR UPDATE`,
         [session.id],
       );
       const priorPayload = priorCat.rows[0]?.payload;
+      const staleSummary = isStaleCatalogUpsert(session, priorPayload);
       const priorFailure = extractStoredSessionFailure(priorPayload);
       const summarySession = withStoredSessionMetadata(
         session,
@@ -415,12 +417,14 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         detail,
       );
       const activity = summarySession.activity;
-      if (!summarySession.device && (await this.saveSummaryInTx(tx, summarySession))) {
-        await this.bumpCatalogInTx(tx, batch);
-      }
       const signature = sessionSummaryHash(summarySession);
       const waitSig = waitingSignature(activity.waiting);
-      await this.announceSummaryInTx(tx, batch, summarySession, observed, signature, waitSig);
+      if (!staleSummary) {
+        if (!summarySession.device && (await this.saveSummaryInTx(tx, summarySession))) {
+          await this.bumpCatalogInTx(tx, batch);
+        }
+        await this.announceSummaryInTx(tx, batch, summarySession, observed, signature, waitSig);
+      }
       const failedEvent = sessionFailedEmission(detail, priorFailure);
       if (failedEvent) await this.emitInTx(tx, batch, summarySession, failedEvent);
 
@@ -542,13 +546,22 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           [session.id, turnId, revision],
         );
       }
-      await tx.query(
-        `UPDATE ${this.tables.observed}
-            SET seen = TRUE, pending = FALSE, fresh = FALSE, state = $1,
-                wait_signature = $2, cwd = $3, summary = $4, marks_resync = 0
-          WHERE id = $5`,
-        [activity.state, waitSig, session.cwd, signature, session.id],
-      );
+      if (staleSummary) {
+        await tx.query(
+          `UPDATE ${this.tables.observed}
+              SET seen = TRUE, pending = FALSE, fresh = FALSE, marks_resync = 0
+            WHERE id = $1`,
+          [session.id],
+        );
+      } else {
+        await tx.query(
+          `UPDATE ${this.tables.observed}
+              SET seen = TRUE, pending = FALSE, fresh = FALSE, state = $1,
+                  wait_signature = $2, cwd = $3, summary = $4, marks_resync = 0
+            WHERE id = $5`,
+          [activity.state, waitSig, session.cwd, signature, session.id],
+        );
+      }
       return true;
     });
     // Native text writes lock the item before the event sequence.

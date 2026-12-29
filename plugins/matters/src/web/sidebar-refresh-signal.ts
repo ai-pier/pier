@@ -29,22 +29,25 @@ export function createPassiveRefreshSignalTracker(
   let knownSessionIds = new Set<string>(initialSessions.map((s) => s.id));
   let lastFocusedMatterKey = '';
   let lastFocusedVisibleCount: number | undefined;
+  let lastMissingIds = new Set<string>();
   let lastMissingSignature = '';
   let lastEmptyMatterKey = '';
 
   return {
     observe({ sessions, workspace, effectiveScope, drillMatterId }) {
       const currentIds = new Set<string>();
-      let hasNewSessionId = false;
+      const newSessionIds: string[] = [];
       for (const s of sessions) {
         currentIds.add(s.id);
         if (!knownSessionIds.has(s.id)) {
-          hasNewSessionId = true;
+          newSessionIds.push(s.id);
         }
       }
       knownSessionIds = currentIds;
 
+      let relevantNewSession = false;
       let missingBindingNeedsRefresh = false;
+      let missingBindingRecovered = false;
       let emptyMatterNeedsRefresh = false;
       let recoveredFromZeroVisible = false;
 
@@ -63,6 +66,17 @@ export function createPassiveRefreshSignalTracker(
               ? drillMatterId
               : effectiveScope;
           const subtreeIds = collectActiveSubtreeIds(m, targetMatterId);
+
+          // In focused-matter mode, only bypass cooldown for new sessions bound inside
+          // the focused matter's subtree so bursts in unrelated matters stay throttled.
+          for (const id of newSessionIds) {
+            const binding = m.bindingBySession.get(id);
+            if (binding && binding.workState !== 'archived' && subtreeIds.has(binding.matterId)) {
+              relevantNewSession = true;
+              break;
+            }
+          }
+
           const missingIds: string[] = [];
           let visibleCount = 0;
           for (const mid of subtreeIds) {
@@ -75,13 +89,22 @@ export function createPassiveRefreshSignalTracker(
               }
             }
           }
-          const prevVisible =
-            lastFocusedMatterKey === targetMatterId ? lastFocusedVisibleCount : undefined;
+          const sameMatter = lastFocusedMatterKey === targetMatterId;
+          const prevVisible = sameMatter ? lastFocusedVisibleCount : undefined;
           if (prevVisible === 0 && visibleCount > 0) {
             recoveredFromZeroVisible = true;
           }
+          if (sameMatter) {
+            for (const prevMissingId of lastMissingIds) {
+              if (currentIds.has(prevMissingId)) {
+                missingBindingRecovered = true;
+                break;
+              }
+            }
+          }
           lastFocusedMatterKey = targetMatterId;
           lastFocusedVisibleCount = visibleCount;
+          lastMissingIds = new Set(missingIds);
 
           // Deduplicate strictly by focused matter + exact sorted missing binding IDs so
           // unrelated matter updates bumping `workspace.revision` never reset the cooldown guard.
@@ -105,12 +128,22 @@ export function createPassiveRefreshSignalTracker(
             lastEmptyMatterKey = '';
           }
         }
+      } else if (workspace && effectiveScope === COORDINATORS_SCOPE) {
+        const m = model(workspace);
+        for (const id of newSessionIds) {
+          const binding = m.bindingBySession.get(id);
+          if (binding?.role === 'coordinator' && binding.workState !== 'archived') {
+            relevantNewSession = true;
+            break;
+          }
+        }
       }
 
       return {
         bypassCooldown:
-          hasNewSessionId ||
+          relevantNewSession ||
           missingBindingNeedsRefresh ||
+          missingBindingRecovered ||
           emptyMatterNeedsRefresh ||
           recoveredFromZeroVisible,
       };

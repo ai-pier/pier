@@ -24,6 +24,7 @@ import {
 import {
   detailCapabilitiesHash,
   extractStoredSessionFailure,
+  isStaleCatalogUpsert,
   isWorkingActivityState as working,
   sessionFailedEmission,
   sessionSummaryHash as summaryHash,
@@ -34,6 +35,7 @@ import {
 import type { CatalogScanOptions, EventStoreListener, ObservationWork } from './event-types.ts';
 import type { SqliteEventContext } from './sqlite-event-context.ts';
 import {
+  finishSqliteObservedDetail,
   purgeSqliteInvisibleSession,
   upsertSqliteCatalogSession,
   type StoredSqliteObservedSession as StoredSession,
@@ -473,6 +475,7 @@ export class SqliteEventObservations {
       // message as synthetic `message.added` events.
       const coarseResync = Number(observed.marks_resync ?? 0) === 1;
       const priorPayload = this.readStoredPayload(session.id);
+      const staleSummary = isStaleCatalogUpsert(session, priorPayload);
       const priorFailure = extractStoredSessionFailure(priorPayload);
       const summarySession = withStoredSessionMetadata(
         session,
@@ -481,10 +484,12 @@ export class SqliteEventObservations {
         detail,
       );
       const activity = summarySession.activity;
-      if (!summarySession.device && this.saveSummary(summarySession)) this.bumpCatalog();
       const signature = summaryHash(summarySession);
       const waitSig = waitingSignature(activity.waiting);
-      this.announceSummary(summarySession, observed, signature, waitSig);
+      if (!staleSummary) {
+        if (!summarySession.device && this.saveSummary(summarySession)) this.bumpCatalog();
+        this.announceSummary(summarySession, observed, signature, waitSig);
+      }
       const failedEvent = sessionFailedEmission(detail, priorFailure);
       if (failedEvent) this.context.emit(summarySession, failedEvent);
       const caps = detailCapabilitiesHash(detail);
@@ -583,11 +588,7 @@ export class SqliteEventObservations {
       );
       for (const { turnId, revision } of work?.pending ?? [])
         consumed.run(session.id, turnId, revision);
-      this.db
-        .prepare(
-          'UPDATE observed SET seen=1,pending=0,fresh=0,state=?,wait_signature=?,cwd=?,summary=?,marks_resync=0 WHERE id=?',
-        )
-        .run(activity.state, waitSig, session.cwd, signature, session.id);
+      finishSqliteObservedDetail(this.db, summarySession, staleSummary, waitSig, signature);
       return true;
     });
     if (recorded) this.reconcileLiveItems(detail);

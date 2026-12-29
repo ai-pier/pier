@@ -61,6 +61,16 @@ test('PierSessionSidebar forwards loading to sidebar.top and Matters renders loa
           createdAt: now,
           updatedAt: now,
         },
+        {
+          id: 'm-leaf',
+          title: 'Nested Leaf Matter',
+          summary: '',
+          status: 'active',
+          parentId: 'm-child',
+          policy,
+          createdAt: now,
+          updatedAt: now,
+        },
       ],
       bindings: [
         {
@@ -74,7 +84,7 @@ test('PierSessionSidebar forwards loading to sidebar.top and Matters renders loa
         },
         {
           sessionId: 's-nested-lead',
-          matterId: 'm-child',
+          matterId: 'm-leaf',
           role: 'coordinator',
           contextMode: 'collaborate',
           workState: 'active',
@@ -317,10 +327,14 @@ test('PierSessionSidebar forwards loading to sidebar.top and Matters renders loa
   assert.doesNotMatch(samples.coordListEmptyEn, /data-testid="matter-sessions-loading"/);
   assert.match(samples.coordListEmptyEn, /No active coordinator sessions yet/);
 
-  // ParallelMatterTree expanded root loading vs empty.
+  // ParallelMatterTree expanded root + 3-level nested Mid (only Leaf bound) loading vs empty.
   assert.match(samples.parallelLoadingZh, /data-testid="matter-sessions-loading"/);
   assert.match(samples.parallelLoadingZh, /正在加载会话…/);
   assert.doesNotMatch(samples.parallelLoadingZh, /暂无会话/);
+  assert.match(
+    samples.parallelLoadingZh,
+    /data-parallel-matter-id="m-parent"[\s\S]*?data-testid="matter-sessions-loading"/,
+  );
   assert.doesNotMatch(samples.parallelEmptyZh, /data-testid="matter-sessions-loading"/);
   assert.match(samples.parallelEmptyZh, /暂无会话/);
 });

@@ -10,7 +10,6 @@ import {
 import { Icon } from './Icon.tsx';
 import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
-  collectActiveSubtreeIds,
   getMatterAncestors,
   isCoordinatorUnread,
   isFocusVisibleSession,
@@ -75,6 +74,7 @@ interface MatterTreeMeta {
   recencyTs: string;
   directHot: boolean;
   subtreeHot: boolean;
+  hasSubtreeBindings: boolean;
 }
 
 interface DelegatedChildEntry {
@@ -221,6 +221,7 @@ export function ParallelMatterTree({
           recencyTs: '',
           directHot: false,
           subtreeHot: false,
+          hasSubtreeBindings: false,
         };
       }
       stack.add(matterId);
@@ -276,6 +277,7 @@ export function ParallelMatterTree({
       let containsSelected = directSelected;
       let recencyTs = directRecencyTs;
       let childHot = false;
+      let hasSubtreeBindings = directBindings.length > 0;
       for (const child of matterModel.childrenByParent.get(matterId) ?? []) {
         const cm = visit(child.id, stack);
         sessions += cm.stats.sessions;
@@ -287,6 +289,7 @@ export function ParallelMatterTree({
         if (cm.containsSelected) containsSelected = true;
         recencyTs = maxTimestamp(recencyTs, cm.recencyTs);
         if (cm.subtreeHot) childHot = true;
+        if (cm.hasSubtreeBindings) hasSubtreeBindings = true;
       }
 
       // Omit `directSelected` so opening a cold matter inside a collapsed fold highlights it in-place
@@ -311,6 +314,7 @@ export function ParallelMatterTree({
         recencyTs,
         directHot,
         subtreeHot: directHot || childHot || needsHuman > 0 || running > 0,
+        hasSubtreeBindings,
       };
       map.set(matterId, meta);
       stack.delete(matterId);
@@ -958,8 +962,7 @@ export function ParallelMatterTree({
             )}
             {!directSessions &&
               (catalogLoading
-                ? (childMatters.length === 0 ||
-                    (matterModel.bindingsByMatter.get(sub.id)?.length ?? 0) > 0) && (
+                ? (childMatters.length === 0 || Boolean(meta?.hasSubtreeBindings)) && (
                     <MatterSessionsLoading isEn={isEn} compact />
                   )
                 : childMatters.length === 0 && (
@@ -984,12 +987,6 @@ export function ParallelMatterTree({
     const coldSub = childMatters.filter((c) => !metaById.get(c.id)?.subtreeHot);
     const coldOpen = !!coldExpandedByParent[matter.id];
     const directSessions = expanded ? renderDirectSessions(matter.id) : null;
-    const hasSubtreeBindings = (rootId: string): boolean => {
-      for (const mid of collectActiveSubtreeIds(matterModel, rootId)) {
-        if ((matterModel.bindingsByMatter.get(mid)?.length ?? 0) > 0) return true;
-      }
-      return false;
-    };
 
     return (
       <section
@@ -1062,7 +1059,7 @@ export function ParallelMatterTree({
               )}
               {!directSessions &&
                 (catalogLoading
-                  ? (childMatters.length === 0 || hasSubtreeBindings(matter.id)) && (
+                  ? (childMatters.length === 0 || Boolean(meta?.hasSubtreeBindings)) && (
                       <MatterSessionsLoading isEn={isEn} compact />
                     )
                   : childMatters.length === 0 && (

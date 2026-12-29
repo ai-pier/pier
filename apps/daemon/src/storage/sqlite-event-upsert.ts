@@ -149,3 +149,21 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
     bumpCatalog();
   });
 }
+
+export function finishSqliteObservedDetail(
+  db: DatabaseSync,
+  session: Session,
+  staleSummary: boolean,
+  waitSig: string,
+  signature: string,
+): void {
+  if (staleSummary) {
+    db.prepare('UPDATE observed SET seen=1,pending=0,fresh=0,marks_resync=0 WHERE id=?').run(
+      session.id,
+    );
+    return;
+  }
+  db.prepare(
+    'UPDATE observed SET seen=1,pending=0,fresh=0,state=?,wait_signature=?,cwd=?,summary=?,marks_resync=0 WHERE id=?',
+  ).run(session.activity.state, waitSig, session.cwd, signature, session.id);
+}

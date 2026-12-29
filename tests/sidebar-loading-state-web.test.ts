@@ -119,9 +119,13 @@ test(
       title: 'Nested Child',
       parentId: nestedParent.id,
     });
+    const nestedLeaf = await matters.createMatter({
+      title: 'Nested Leaf',
+      parentId: nestedChild.id,
+    });
     const extraSession: NativeSession = {
       nativeId: 'nested-lead',
-      title: 'Nested Child Coordinator',
+      title: 'Nested Leaf Coordinator',
       cwd: join(dir, 'nested'),
       updatedAt: now,
       activity: { state: 'idle' },
@@ -130,7 +134,7 @@ test(
     await sdk.refreshCatalog();
     await waitFor(async () => (await sdk.list()).sessions.length === 3);
     const nestedLeadId = (await sdk.list()).sessions.find((s) => s.nativeId === 'nested-lead')!.id;
-    await matters.assignSessionMatter(nestedChild.id, {
+    await matters.assignSessionMatter(nestedLeaf.id, {
       sessionId: nestedLeadId,
       role: 'coordinator',
     });
@@ -313,6 +317,38 @@ test(
       true,
       'home-composer must remain open after catalog resolves when user clicked New Chat',
     );
+
+    // 7. 3-level ParallelMatterTree (Parent -> Mid -> Leaf, only Leaf bound):
+    //    expand Parent and Mid while Leaf stays collapsed & /api/sessions is pending
+    //    -> intermediate node Mid MUST display matter-sessions-loading placeholder!
+    gateEnabled = true;
+    catalogGate = new Promise<void>((r) => {
+      releaseCatalog = r;
+    });
+    await page.evaluate(
+      ({ parentId, midId, leafId }) => {
+        localStorage.setItem('pier.matters.sidebar.parallelTree.v1', '1');
+        localStorage.setItem('pier.matters.sidebar.scope.v1', parentId);
+        localStorage.setItem(
+          'pier.matters.sidebar.treeExpanded.v1',
+          JSON.stringify({ [parentId]: true, [midId]: true, [leafId]: false }),
+        );
+      },
+      { parentId: nestedParent.id, midId: nestedChild.id, leafId: nestedLeaf.id },
+    );
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    const midNode = page.locator(`[data-parallel-matter-id="${nestedChild.id}"]`);
+    await midNode.waitFor({ state: 'visible', timeout: 10_000 });
+    await midNode.locator('[data-testid="matter-sessions-loading"]').first().waitFor({
+      state: 'visible',
+      timeout: 5_000,
+    });
+    gateEnabled = false;
+    releaseCatalog();
+    await midNode.locator('[data-testid="matter-sessions-loading"]').first().waitFor({
+      state: 'detached',
+      timeout: 10_000,
+    });
 
     await context.close();
   },
