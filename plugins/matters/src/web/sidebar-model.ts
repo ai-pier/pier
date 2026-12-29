@@ -1,4 +1,4 @@
-import { isAttentionSession, type Session } from '@ai-pier/core';
+import type { Session } from '@ai-pier/core';
 import type { SidebarSessionPill } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
@@ -8,10 +8,30 @@ import {
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
+import { pickPreferredDelegation } from '../delegation-precedence.ts';
 import { compareMattersFixed } from './matter-order.ts';
+import {
+  isActiveCoordinatorSession,
+  isFocusVisibleSession,
+  isLiveAttention,
+  isLiveDelegation,
+  isLiveRunning,
+  isMatterSessionAttention,
+  isSessionBusy,
+} from './session-visibility.ts';
+export {
+  isActiveBlockingAttention,
+  isActiveCoordinatorSession,
+  isExplicitlySettledMember,
+  isFocusVisibleSession,
+  isLiveAttention,
+  isLiveDelegation,
+  isLiveRunning,
+  isMatterSessionAttention,
+  isSessionBusy,
+} from './session-visibility.ts';
 export const STANDALONE_SCOPE = '__standalone__';
 export const COORDINATORS_SCOPE = '__coordinators__';
-const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 export function maxTimestamp(a?: string, b?: string): string {
   if (!a) return b ?? '';
   if (!b) return a;
@@ -38,96 +58,12 @@ export const delegationShortLabel: Record<DelegationStatus, { zh: string; en: st
   cancelled: { zh: '已取消', en: 'Cancelled' },
 };
 
-const delegationPriority: Record<DelegationStatus, number> = {
-  'needs-human': 0,
-  'waiting-approval': 1,
-  reviewing: 2,
-  active: 3,
-  'paused-by-human': 4,
-  completed: 5,
-  cancelled: 6,
-};
-
 export function delegationPillTone(status: DelegationStatus): SidebarSessionPill['tone'] {
   if (status === 'active') return 'active';
   if (status === 'reviewing' || status === 'waiting-approval') return 'warning';
   if (status === 'needs-human') return 'danger';
   if (status === 'completed' || status === 'cancelled') return 'muted';
   return 'neutral';
-}
-
-export function isLiveRunning(s: Session): boolean {
-  return s.activity.state === 'running';
-}
-
-export function isSessionBusy(s: Session | undefined): boolean {
-  return Boolean(s && (isLiveRunning(s) || (s.activity.waiting?.length ?? 0) > 0));
-}
-
-export function isLiveAttention(
-  s: Session,
-  needsHumanIds: ReadonlySet<string>,
-  dismissals?: Readonly<Record<string, string>>,
-): boolean {
-  return needsHumanIds.has(s.id) || isAttentionSession(s, dismissals);
-}
-
-export function isLiveDelegation(del: MatterDelegation | undefined): boolean {
-  return !!del && del.status !== 'completed' && del.status !== 'cancelled';
-}
-
-export function isFocusVisibleSession(
-  s: Session,
-  binding: MatterSessionBinding | undefined,
-  delegation: MatterDelegation | undefined,
-  needsHumanIds: ReadonlySet<string>,
-  dismissals?: Readonly<Record<string, string>>,
-): boolean {
-  // Unarchived coordinators are never auto-relegated to Completed & History,
-  // regardless of legacy workState='done', historical completed delegations, or idle status.
-  if (binding?.role === 'coordinator' && binding.workState !== 'archived') return true;
-  if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds, dismissals)) return true;
-  if (isLiveDelegation(delegation)) return true;
-  if (binding?.workState === 'done' || binding?.workState === 'archived') {
-    return false;
-  }
-  if (delegation && (delegation.status === 'completed' || delegation.status === 'cancelled')) {
-    const delEnd = delegation.completedAt || delegation.updatedAt || '';
-    const restoredAfterCompletion =
-      binding?.workState === 'active' &&
-      Boolean(binding.updatedAt) &&
-      Boolean(delEnd) &&
-      binding.updatedAt > delEnd;
-    if (!restoredAfterCompletion) return false;
-  }
-  return true;
-}
-
-/**
- * Whether a coordinator binding belongs in the primary active Leads view.
- * Every unarchived coordinator (`role === 'coordinator' && workState !== 'archived'`)
- * remains unconditionally visible in the active Leads view; handed-over leads are demoted
- * to `role === 'member'` by handover, and explicitly archived leads have `workState === 'archived'`.
- */
-export function isActiveCoordinatorSession(binding: MatterSessionBinding | undefined): boolean {
-  return Boolean(binding && binding.role === 'coordinator' && binding.workState !== 'archived');
-}
-
-export function isIdleArchivableSession(
-  s: Session,
-  binding: MatterSessionBinding | undefined,
-  delegation: MatterDelegation | undefined,
-  needsHumanIds: ReadonlySet<string>,
-  dismissals: Readonly<Record<string, string>> | undefined,
-  nowMs: number,
-): boolean {
-  if (!binding || binding.role === 'coordinator') return false;
-  if (!isFocusVisibleSession(s, binding, delegation, needsHumanIds, dismissals)) return false;
-  if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds, dismissals)) return false;
-  if (isLiveDelegation(delegation)) return false;
-  if (s.activity.state !== 'idle' && s.activity.state !== 'unknown') return false;
-  const updatedMs = Date.parse(s.updatedAt);
-  return Number.isNaN(updatedMs) || nowMs - updatedMs >= IDLE_ARCHIVE_MS;
 }
 
 export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
@@ -161,32 +97,44 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     list.push(b);
     bindingsByMatter.set(b.matterId, list);
   }
-  const liveDelegations = (mattersWorkspace?.delegations ?? []).filter(
-    (d) => d.status !== 'cancelled',
-  );
+  const allDelegations = mattersWorkspace?.delegations ?? [];
   const needsHumanSessionIds = new Set<string>();
+  const needsHumanMatterChildKeys = new Set<string>();
   const needsHumanByChild = new Map<string, MatterDelegation[]>();
+  const needsHumanByMatterChild = new Map<string, MatterDelegation[]>();
   const needsHumanBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationsBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationByChild = new Map<string, MatterDelegation>();
-  for (const d of liveDelegations) {
-    if (d.status === 'needs-human') {
-      // Attribute a needs-human delegation strictly once to its childSessionId, never double-counting supervisorSessionId.
-      needsHumanSessionIds.add(d.childSessionId);
-      const childList = needsHumanByChild.get(d.childSessionId) ?? [];
-      childList.push(d);
-      needsHumanByChild.set(d.childSessionId, childList);
-      const supList = needsHumanBySupervisor.get(d.supervisorSessionId) ?? [];
-      supList.push(d);
-      needsHumanBySupervisor.set(d.supervisorSessionId, supList);
+  const delegationByMatterChild = new Map<string, MatterDelegation>();
+  for (const d of allDelegations) {
+    const matterChildKey = `${d.matterId}\0${d.childSessionId}`;
+    if (d.status !== 'cancelled') {
+      if (d.status === 'needs-human') {
+        // Attribute a needs-human delegation strictly once to its childSessionId, never double-counting supervisorSessionId.
+        needsHumanSessionIds.add(d.childSessionId);
+        needsHumanMatterChildKeys.add(matterChildKey);
+        const childList = needsHumanByChild.get(d.childSessionId) ?? [];
+        childList.push(d);
+        needsHumanByChild.set(d.childSessionId, childList);
+        const scopedChildList = needsHumanByMatterChild.get(matterChildKey) ?? [];
+        scopedChildList.push(d);
+        needsHumanByMatterChild.set(matterChildKey, scopedChildList);
+        const supList = needsHumanBySupervisor.get(d.supervisorSessionId) ?? [];
+        supList.push(d);
+        needsHumanBySupervisor.set(d.supervisorSessionId, supList);
+      }
+      const list = delegationsBySupervisor.get(d.supervisorSessionId) ?? [];
+      list.push(d);
+      delegationsBySupervisor.set(d.supervisorSessionId, list);
     }
-    const list = delegationsBySupervisor.get(d.supervisorSessionId) ?? [];
-    list.push(d);
-    delegationsBySupervisor.set(d.supervisorSessionId, list);
-    const prev = delegationByChild.get(d.childSessionId);
-    if (!prev || delegationPriority[d.status] < delegationPriority[prev.status]) {
-      delegationByChild.set(d.childSessionId, d);
-    }
+    delegationByChild.set(
+      d.childSessionId,
+      pickPreferredDelegation(delegationByChild.get(d.childSessionId), d),
+    );
+    delegationByMatterChild.set(
+      matterChildKey,
+      pickPreferredDelegation(delegationByMatterChild.get(matterChildKey), d),
+    );
   }
   return {
     activeMatters,
@@ -197,15 +145,62 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     nonStandaloneIds,
     bindingsByMatter,
     needsHumanSessionIds,
+    needsHumanMatterChildKeys,
     needsHumanByChild,
+    needsHumanByMatterChild,
     needsHumanBySupervisor,
     delegationsBySupervisor,
     delegationByChild,
+    delegationByMatterChild,
     memoryCounts: mattersWorkspace?.memoryCounts ?? {},
   };
 }
 
 export type MatterModel = ReturnType<typeof model>;
+
+/**
+ * Resolves `needs-human` delegations for a session strictly scoped to its current matter binding
+ * when available, avoiding cross-matter escalation bleed.
+ */
+export function getNeedsHumanForBinding(
+  m: Pick<MatterModel, 'needsHumanByChild'> & {
+    needsHumanByMatterChild?: ReadonlyMap<string, MatterDelegation[]>;
+  },
+  binding: Pick<MatterSessionBinding, 'matterId' | 'sessionId'> | undefined,
+  fallbackSessionId?: string,
+): readonly MatterDelegation[] {
+  if (binding) {
+    if (m.needsHumanByMatterChild) {
+      return m.needsHumanByMatterChild.get(`${binding.matterId}\0${binding.sessionId}`) ?? [];
+    }
+    return (m.needsHumanByChild.get(binding.sessionId) ?? []).filter(
+      (d) => d.matterId === binding.matterId,
+    );
+  }
+  return fallbackSessionId ? (m.needsHumanByChild.get(fallbackSessionId) ?? []) : [];
+}
+
+/**
+ * Resolves the canonical delegation for a session strictly scoped to its current matter binding
+ * (`(binding.matterId, binding.sessionId)`), preventing delegations from another matter from
+ * masking or overriding the current matter's terminal/live state.
+ */
+export function getDelegationForBinding(
+  m: Pick<MatterModel, 'delegationByChild'> & {
+    delegationByMatterChild?: ReadonlyMap<string, MatterDelegation>;
+  },
+  binding: Pick<MatterSessionBinding, 'matterId' | 'sessionId'> | undefined,
+  fallbackSessionId?: string,
+): MatterDelegation | undefined {
+  if (binding) {
+    if (m.delegationByMatterChild) {
+      return m.delegationByMatterChild.get(`${binding.matterId}\0${binding.sessionId}`);
+    }
+    const del = m.delegationByChild.get(binding.sessionId);
+    return del && del.matterId === binding.matterId ? del : undefined;
+  }
+  return fallbackSessionId ? m.delegationByChild.get(fallbackSessionId) : undefined;
+}
 
 export function findRootMatterId(m: MatterModel, matterId: string): string | undefined {
   if (!m.matterById.has(matterId)) return undefined;
@@ -264,6 +259,7 @@ export function computeSubtreeStats(
   dismissals?: Readonly<Record<string, string>>,
   searchNeedle = '',
   seen = new Set<string>(),
+  nowMs = Date.now(),
 ): SubtreeStats {
   if (seen.has(matterId)) {
     return {
@@ -288,14 +284,18 @@ export function computeSubtreeStats(
     const s = sessionMap.get(b.sessionId);
     if (!s) continue;
     sessions += 1;
-    const del = m.delegationByChild.get(b.sessionId);
+    const del = getDelegationForBinding(m, b);
     if (isLiveRunning(s)) running += 1;
-    if (isLiveAttention(s, m.needsHumanSessionIds, dismissals)) needsHuman += 1;
+    if (isMatterSessionAttention(s, b, del, m.needsHumanMatterChildKeys, dismissals)) {
+      needsHuman += 1;
+    }
     if (isLiveDelegation(del)) activeDelegations += 1;
-    if (isFocusVisibleSession(s, b, del, m.needsHumanSessionIds, dismissals)) active += 1;
+    if (isFocusVisibleSession(s, b, del, m.needsHumanMatterChildKeys, dismissals, nowMs)) {
+      active += 1;
+    }
   }
   for (const child of m.childrenByParent.get(matterId) ?? []) {
-    const sub = computeSubtreeStats(m, child.id, sessionMap, dismissals, searchNeedle, seen);
+    const sub = computeSubtreeStats(m, child.id, sessionMap, dismissals, searchNeedle, seen, nowMs);
     sessions += sub.sessions;
     active += sub.active;
     running += sub.running;
@@ -403,10 +403,7 @@ export function summarizeSupervisedDelegations(
     if (d.status === 'completed' || d.status === 'cancelled' || d.status === 'paused-by-human') {
       continue;
     }
-    const prev = byChild.get(d.childSessionId);
-    if (!prev || delegationPriority[d.status] < delegationPriority[prev.status]) {
-      byChild.set(d.childSessionId, d);
-    }
+    byChild.set(d.childSessionId, pickPreferredDelegation(byChild.get(d.childSessionId), d));
   }
   const runningItems: SupervisedDelegationItem[] = [];
   const reviewingItems: SupervisedDelegationItem[] = [];
@@ -483,7 +480,9 @@ export function buildActiveCoordinatorEntries(
     const matter = matterModel.matterById.get(b.matterId);
     const s = allById.get(b.sessionId);
     if (!matter || !s) continue;
-    const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId) ?? [];
+    const needsHumanSupervised = (matterModel.needsHumanBySupervisor.get(b.sessionId) ?? []).filter(
+      (d) => d.matterId === b.matterId,
+    );
     const summary = summarizeSupervisedDelegations(matterModel, b.sessionId, allById);
     const attentionChildIdSet = new Set<string>();
     for (const d of needsHumanSupervised) attentionChildIdSet.add(d.childSessionId);
@@ -495,8 +494,13 @@ export function buildActiveCoordinatorEntries(
     }
     const unread = isCoordinatorUnread(b, coordReadAt);
     const attention =
-      isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) ||
-      attentionChildIdSet.size > 0;
+      isMatterSessionAttention(
+        s,
+        b,
+        getDelegationForBinding(matterModel, b),
+        matterModel.needsHumanMatterChildKeys,
+        dismissals,
+      ) || attentionChildIdSet.size > 0;
     const running = isSessionBusy(s) || summary.running > 0;
     const supervisedRunningChildIds = summary.runningItems.map(
       (item) => item.delegation.childSessionId,

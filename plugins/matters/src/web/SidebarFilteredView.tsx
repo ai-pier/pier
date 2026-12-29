@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { Session } from '@ai-pier/core';
-import type { MatterSessionRole } from '../model.ts';
+import type { MatterSessionBinding, MatterSessionRole } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import { CoordinatorsByMatterList } from './CoordinatorsByMatterList.tsx';
 import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
@@ -9,8 +9,10 @@ import {
   COORDINATORS_SCOPE,
   collectActiveSubtreeIds,
   findRootMatterId,
-  isLiveAttention,
+  getDelegationForBinding,
+  isFocusVisibleSession,
   isLiveRunning,
+  isMatterSessionAttention,
   type ActiveCoordinatorEntry,
   type MatterModel,
 } from './sidebar-model.ts';
@@ -26,6 +28,7 @@ export interface SidebarFilteredViewProps {
   isEn: boolean;
   catalogLoading?: boolean;
   dismissals?: Readonly<Record<string, string>>;
+  nowMs?: number;
   activeFilter: EffectiveFilterScope;
   standaloneFilteredCount: number;
   visibleCoordinatorEntries: readonly ActiveCoordinatorEntry[];
@@ -36,6 +39,7 @@ export interface SidebarFilteredViewProps {
   renderSessionItem(
     s: Session,
     extra?: {
+      binding?: MatterSessionBinding;
       role?: MatterSessionRole;
       muted?: boolean;
       matterTag?: string;
@@ -61,6 +65,7 @@ export function SidebarFilteredView({
   isEn,
   catalogLoading = false,
   dismissals,
+  nowMs = Date.now(),
   activeFilter,
   standaloneFilteredCount,
   visibleCoordinatorEntries,
@@ -181,20 +186,44 @@ export function SidebarFilteredView({
     const targetMatter = matterModel.matterById.get(targetId);
     if (targetMatter) {
       const subtreeIds = collectActiveSubtreeIds(matterModel, targetMatter.id);
+      const subtreeBindingBySession = new Map<string, MatterSessionBinding>();
+      for (const mid of subtreeIds) {
+        for (const b of matterModel.bindingsByMatter.get(mid) ?? []) {
+          const prev = subtreeBindingBySession.get(b.sessionId);
+          if (!prev || b.focused !== false) {
+            subtreeBindingBySession.set(b.sessionId, b);
+          }
+        }
+      }
       const matterMatches = filtered
-        .filter((s) => {
-          const b = matterModel.bindingBySession.get(s.id);
-          return !!b && subtreeIds.has(b.matterId);
-        })
+        .filter((s) => subtreeBindingBySession.has(s.id))
         .sort((a, b) => {
-          const aAlert = isLiveAttention(a, matterModel.needsHumanSessionIds, dismissals) ? 1 : 0;
-          const bAlert = isLiveAttention(b, matterModel.needsHumanSessionIds, dismissals) ? 1 : 0;
+          const ba = subtreeBindingBySession.get(a.id);
+          const bb = subtreeBindingBySession.get(b.id);
+          const aAlert = isMatterSessionAttention(
+            a,
+            ba,
+            getDelegationForBinding(matterModel, ba, a.id),
+            matterModel.needsHumanMatterChildKeys,
+            dismissals,
+          )
+            ? 1
+            : 0;
+          const bAlert = isMatterSessionAttention(
+            b,
+            bb,
+            getDelegationForBinding(matterModel, bb, b.id),
+            matterModel.needsHumanMatterChildKeys,
+            dismissals,
+          )
+            ? 1
+            : 0;
           if (aAlert !== bAlert) return bAlert - aAlert;
           const aRun = isLiveRunning(a) ? 1 : 0;
           const bRun = isLiveRunning(b) ? 1 : 0;
           if (aRun !== bRun) return bRun - aRun;
-          const aRole = matterModel.bindingBySession.get(a.id)?.role === 'coordinator' ? 1 : 0;
-          const bRole = matterModel.bindingBySession.get(b.id)?.role === 'coordinator' ? 1 : 0;
+          const aRole = ba?.role === 'coordinator' ? 1 : 0;
+          const bRole = bb?.role === 'coordinator' ? 1 : 0;
           if (aRole !== bRole) return bRole - aRole;
           return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
         });
@@ -211,10 +240,23 @@ export function SidebarFilteredView({
           {matterMatches.length > 0 ? (
             <ul className="session-list">
               {matterMatches.map((s) => {
-                const b = matterModel.bindingBySession.get(s.id);
+                const b = subtreeBindingBySession.get(s.id);
                 const m = b ? matterModel.matterById.get(b.matterId) : undefined;
+                const del = getDelegationForBinding(matterModel, b, s.id);
+                const muted =
+                  Boolean(b) &&
+                  !isFocusVisibleSession(
+                    s,
+                    b,
+                    del,
+                    matterModel.needsHumanMatterChildKeys,
+                    dismissals,
+                    nowMs,
+                  );
                 return renderSessionItem(s, {
+                  binding: b,
                   role: b?.role,
+                  muted,
                   matterTag: m && m.id !== targetMatter.id ? m.title : undefined,
                 });
               })}
@@ -242,8 +284,26 @@ export function SidebarFilteredView({
   const boundMatches = filtered
     .filter((s) => matterModel.bindingBySession.has(s.id))
     .sort((a, b) => {
-      const aAlert = isLiveAttention(a, matterModel.needsHumanSessionIds, dismissals) ? 1 : 0;
-      const bAlert = isLiveAttention(b, matterModel.needsHumanSessionIds, dismissals) ? 1 : 0;
+      const ba = matterModel.bindingBySession.get(a.id);
+      const bb = matterModel.bindingBySession.get(b.id);
+      const aAlert = isMatterSessionAttention(
+        a,
+        ba,
+        getDelegationForBinding(matterModel, ba, a.id),
+        matterModel.needsHumanMatterChildKeys,
+        dismissals,
+      )
+        ? 1
+        : 0;
+      const bAlert = isMatterSessionAttention(
+        b,
+        bb,
+        getDelegationForBinding(matterModel, bb, b.id),
+        matterModel.needsHumanMatterChildKeys,
+        dismissals,
+      )
+        ? 1
+        : 0;
       if (aAlert !== bAlert) return bAlert - aAlert;
       const aRun = isLiveRunning(a) ? 1 : 0;
       const bRun = isLiveRunning(b) ? 1 : 0;
@@ -292,8 +352,21 @@ export function SidebarFilteredView({
           {boundMatches.map((s) => {
             const b = matterModel.bindingBySession.get(s.id);
             const m = b ? matterModel.matterById.get(b.matterId) : undefined;
+            const del = getDelegationForBinding(matterModel, b, s.id);
+            const muted =
+              Boolean(b) &&
+              !isFocusVisibleSession(
+                s,
+                b,
+                del,
+                matterModel.needsHumanMatterChildKeys,
+                dismissals,
+                nowMs,
+              );
             return renderSessionItem(s, {
+              binding: b,
               role: b?.role,
+              muted,
               matterTag: m?.title,
             });
           })}

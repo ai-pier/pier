@@ -462,6 +462,7 @@ export {
   computeSessionAttention,
   isAttentionSession,
   isDismissibleAttention,
+  isEffectiveAttentionSession,
   isRecentFailedSession,
   isSessionAttentionDismissed,
   sortAttentionItems,

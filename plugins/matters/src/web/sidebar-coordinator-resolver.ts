@@ -12,6 +12,7 @@ import {
   type MatterModel,
   getMatterAncestors,
   collectActiveSubtreeIds,
+  getDelegationForBinding,
   isLiveDelegation,
 } from './sidebar-model.ts';
 
@@ -81,7 +82,7 @@ export function createCoordinatorResolver(
         for (const binding of m.bindingsByMatter.get(mid) ?? []) {
           if (binding.role !== 'coordinator' || binding.workState === 'archived') continue;
           const session = onlineById.get(binding.sessionId);
-          if (session && !isLiveDelegation(m.delegationByChild.get(session.id))) {
+          if (session && !isLiveDelegation(getDelegationForBinding(m, binding))) {
             candidates.push({ binding, session });
           }
         }

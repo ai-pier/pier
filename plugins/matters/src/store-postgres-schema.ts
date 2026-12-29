@@ -5,6 +5,11 @@ import { matterLimits } from './model.ts';
 import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
 import { migrateDirectoryPostgresV14 } from './store-directory-postgres.ts';
 import { migrateGlobalMemoryPostgresV15 } from './store-global-memory-postgres.ts';
+import {
+  migrateSettlementEpochIndexesPostgresV24,
+  migrateSettlementEpochIndexesPostgresV25,
+  migrateSettlementEpochIndexesPostgresV26,
+} from './store-delegation-settlement.ts';
 
 export { PostgresMatterMemoryStore } from './store-postgres-memory.ts';
 
@@ -30,6 +35,7 @@ export interface PostgresMattersTables {
   readonly directoryCalls: string;
   readonly globalMemory: string;
   readonly globalMemorySync: string;
+  readonly isoEpochMsFn: string;
 }
 
 export function postgresMattersTables(rawSchema: string): PostgresMattersTables {
@@ -58,6 +64,7 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     directoryCalls: q('matter_directory_calls'),
     globalMemory: q('matter_global_memory'),
     globalMemorySync: q('matter_global_memory_sync'),
+    isoEpochMsFn: q('pier_matters_iso_epoch_ms'),
   };
 }
 
@@ -580,6 +587,35 @@ export async function migrateMattersPostgresSchema(
         `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters',22,'022_intake_role_version')`,
       );
     }
+    const appliedV23 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 23`,
+    );
+    if (!appliedV23.rows.length) {
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_matter_child_open
+           ON ${tables.delegations}(matter_id, child_session_id)
+           WHERE status NOT IN ('completed', 'cancelled')`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_matter_child_terminal
+           ON ${tables.delegations}(
+             matter_id,
+             child_session_id,
+             COALESCE(NULLIF(completed_at, ''), updated_at) DESC,
+             updated_at DESC,
+             created_at DESC,
+             id ASC
+           )
+           WHERE status IN ('completed', 'cancelled')`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 23, '023_delegations_settlement_indexes')`,
+      );
+    }
+    await migrateSettlementEpochIndexesPostgresV24(tx, tables);
+    await migrateSettlementEpochIndexesPostgresV25(tx, tables);
+    await migrateSettlementEpochIndexesPostgresV26(tx, tables);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

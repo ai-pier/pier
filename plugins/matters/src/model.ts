@@ -189,6 +189,8 @@ export function defaultMatterContextMode(role: MatterSessionRole = 'member'): Ma
 }
 
 export interface UpdateMatterSessionIndexInput {
+  /** Optional target matter ID when a session has bindings in multiple matters. */
+  matterId?: string;
   summary?: string | null;
   tags?: string[];
   workState?: MatterSessionWorkState;

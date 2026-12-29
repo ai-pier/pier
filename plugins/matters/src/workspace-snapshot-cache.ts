@@ -6,6 +6,7 @@ import type {
   MatterWorkspaceSnapshot,
 } from './model.ts';
 import { isPilotCoordinator } from './coordinator.ts';
+import { pickPreferredDelegation } from './delegation-precedence.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 const COMPACT_TERMINAL_GOAL_CHARS = 200;
@@ -57,15 +58,16 @@ function compactBinding(b: MatterSessionBinding): MatterSessionBinding {
 /**
  * Produces a UI-safe compact projection of `MatterWorkspaceSnapshot` for the sidebar/home
  * workbench (`?compact=1`). Every non-terminal delegation and every `worktreeManaged` delegation
- * is preserved, and the latest `completed` delegation per `(supervisorSessionId, childSessionId)`
- * is retained so sidebar tree nesting, badges, escalations, and worktree actions stay identical.
+ * is preserved, and the winning terminal delegation per `(matterId, supervisorSessionId, childSessionId)`
+ * is selected via {@link pickPreferredDelegation} so sidebar tree nesting, badges, escalations,
+ * matter-scoped history folding, and worktree actions stay 100% identical to the full snapshot.
  */
 export function compactWorkspaceSnapshot(
   snapshot: MatterWorkspaceSnapshot,
 ): MatterWorkspaceSnapshot {
   const openDelegations: MatterDelegation[] = [];
-  const worktreeTerminal: MatterDelegation[] = [];
-  const latestCompletedByPair = new Map<string, MatterDelegation>();
+  const worktreeTerminalById = new Map<string, MatterDelegation>();
+  const bestTerminalByTuple = new Map<string, MatterDelegation>();
 
   for (const d of snapshot.delegations) {
     if (!isTerminalDelegation(d.status)) {
@@ -73,22 +75,24 @@ export function compactWorkspaceSnapshot(
       continue;
     }
     if (d.worktreeManaged) {
-      worktreeTerminal.push(compactTerminalDelegation(d));
-      continue;
+      worktreeTerminalById.set(d.id, compactTerminalDelegation(d));
     }
-    if (d.status === 'cancelled') continue;
-    const pairKey = `${d.supervisorSessionId}\0${d.childSessionId}`;
-    const prev = latestCompletedByPair.get(pairKey);
-    if (!prev || d.updatedAt > prev.updatedAt) {
-      latestCompletedByPair.set(pairKey, d);
-    }
+    const tupleKey = `${d.matterId}\0${d.supervisorSessionId}\0${d.childSessionId}`;
+    bestTerminalByTuple.set(
+      tupleKey,
+      pickPreferredDelegation(bestTerminalByTuple.get(tupleKey), d),
+    );
   }
 
   const compactDelegations: MatterDelegation[] = [
     ...openDelegations,
-    ...worktreeTerminal,
-    ...[...latestCompletedByPair.values()].map(compactTerminalDelegation),
+    ...worktreeTerminalById.values(),
   ];
+  for (const best of bestTerminalByTuple.values()) {
+    if (!worktreeTerminalById.has(best.id)) {
+      compactDelegations.push(compactTerminalDelegation(best));
+    }
+  }
 
   return {
     ...snapshot,

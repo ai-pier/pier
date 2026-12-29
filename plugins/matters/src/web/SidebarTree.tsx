@@ -35,6 +35,7 @@ import { SidebarFilteredView } from './SidebarFilteredView.tsx';
 import { ParallelMatterTree } from './ParallelMatterTree.tsx';
 import { StandaloneMatterHint, countActiveStandaloneSessions } from './StandaloneMatterHint.tsx';
 import { useFocusedMatter } from './useFocusedMatter.tsx';
+import { useIdleFoldClock } from './useIdleFoldClock.ts';
 import { useMatterPicker } from './useMatterPicker.tsx';
 
 type SidebarContext = PierWebSlotContexts['sidebar.top'];
@@ -126,6 +127,7 @@ export function SidebarTree(props: SidebarProps) {
   const catalogLoading = Boolean(loading) && allSessions.length === 0;
   const allById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
   const filteredById = useMemo(() => new Map(filtered.map((s) => [s.id, s])), [filtered]);
+  const nowMs = useIdleFoldClock(matterModel, allById);
   const scopedById = useMemo(
     () => (scopedSessions ? new Map(scopedSessions.map((s) => [s.id, s])) : undefined),
     [scopedSessions],
@@ -153,19 +155,25 @@ export function SidebarTree(props: SidebarProps) {
   const rootStatsMap = useMemo(() => {
     const map = new Map<string, SubtreeStats>();
     for (const r of rootMatters) {
-      map.set(r.id, computeSubtreeStats(matterModel, r.id, allById, dismissals));
+      map.set(
+        r.id,
+        computeSubtreeStats(matterModel, r.id, allById, dismissals, '', new Set(), nowMs),
+      );
     }
     return map;
-  }, [rootMatters, matterModel, allById, dismissals]);
+  }, [rootMatters, matterModel, allById, dismissals, nowMs]);
 
   const signalRootStatsMap = useMemo(() => {
     if (!hasActiveFilter) return rootStatsMap;
     const map = new Map<string, SubtreeStats>();
     for (const r of rootMatters) {
-      map.set(r.id, computeSubtreeStats(matterModel, r.id, filteredById, dismissals));
+      map.set(
+        r.id,
+        computeSubtreeStats(matterModel, r.id, filteredById, dismissals, '', new Set(), nowMs),
+      );
     }
     return map;
-  }, [hasActiveFilter, rootStatsMap, rootMatters, matterModel, filteredById, dismissals]);
+  }, [hasActiveFilter, rootStatsMap, rootMatters, matterModel, filteredById, dismissals, nowMs]);
 
   // Default fixed mode keeps root matters in stable custom/createdAt order; recent mode surfaces live/recent matters first.
   const orderedRoots = useMemo(() => {
@@ -274,6 +282,7 @@ export function SidebarTree(props: SidebarProps) {
     openGlobalMemory,
     globalMemoryCount: workspace.globalMemoryCount ?? 0,
     showDirectory: canAccessDirectory,
+    nowMs,
   });
 
   const { renderSessionItem, buildMatterSessionLists } = createSessionRows(
@@ -282,6 +291,7 @@ export function SidebarTree(props: SidebarProps) {
     allById,
     props,
     actions,
+    nowMs,
   );
   const renderFocusedMatter = useFocusedMatter(
     props,
@@ -290,6 +300,7 @@ export function SidebarTree(props: SidebarProps) {
     effectiveScope,
     buildMatterSessionLists,
     catalogLoading,
+    nowMs,
   );
 
   if (grouped) return null;
@@ -769,6 +780,7 @@ export function SidebarTree(props: SidebarProps) {
           isEn={isEn}
           catalogLoading={catalogLoading}
           dismissals={dismissals}
+          nowMs={nowMs}
           activeFilter={activeFilter}
           standaloneFilteredCount={standaloneFilteredCount}
           visibleCoordinatorEntries={visibleCoordinatorEntries}
@@ -804,6 +816,7 @@ export function SidebarTree(props: SidebarProps) {
           coordReadAt={coordReadAt}
           isEn={isEn}
           catalogLoading={catalogLoading}
+          nowMs={nowMs}
           revealRequest={revealRequest}
           onRevealConsumed={() => setRevealRequest(null)}
           open={open}

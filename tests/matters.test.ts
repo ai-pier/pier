@@ -3002,7 +3002,7 @@ test(
 );
 
 test(
-  'Matters sidebar v2: fixed zero-scroll switcher with 10+ matters & Ctrl+J, hover 1-click archive/restore, row ellipsis & right-click menus, standalone assign, and bulk archive idle with undo',
+  'Matters sidebar v2: fixed zero-scroll switcher with 10+ matters & Ctrl+J, hover 1-click archive/restore, row ellipsis & right-click menus, standalone assign, and >24h idle auto-history with restore/message wake',
   { timeout: 90_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'pier-matters-sidebar-v2-'));
@@ -3289,33 +3289,91 @@ test(
       async () => (await page.locator(`[data-session-id="${standaloneId}"]`).count()) === 0,
     );
 
-    // 7. Matter Focus Header 「清理 2」 bulk archives ONLY >24h ordinary idle sessions (keeps lead, running, active delegation) + Undo restores them
+    // 7. >24h idle ordinary members auto-fold into 「已完成与历史」 (no manual Clean button);
+    //    unarchived lead (10d idle), running, and active delegation stay in main list;
+    //    clicking Restore or sending a new message immediately brings a folded member back.
     await pickerBtn.click();
     await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${alpha.id}"]`).click();
     await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === alpha.id);
-    const archiveIdleBtn = page.getByTestId('matter-archive-idle-btn');
-    await archiveIdleBtn.getByText('清理 2').waitFor();
-    await archiveIdleBtn.click();
+    assert.equal(await page.getByTestId('matter-archive-idle-btn').count(), 0);
 
-    await page.getByTestId('matter-archive-toast').waitFor();
-    await waitFor(async () => {
-      const ws = await matters.mattersWorkspace();
-      const s1 = ws.bindings.find((b) => b.sessionId === alphaStale1Id)?.workState;
-      const s2 = ws.bindings.find((b) => b.sessionId === alphaStale2Id)?.workState;
-      return s1 === 'archived' && s2 === 'archived';
+    // Age binding.updated_at for stale1 (36h), stale2 (72h), and lead (240h) to simulate >24h inactivity.
+    const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+    db.prepare('UPDATE matter_sessions SET updated_at = ? WHERE session_id = ?').run(
+      hoursAgo(36),
+      alphaStale1Id,
+    );
+    db.prepare('UPDATE matter_sessions SET updated_at = ? WHERE session_id = ?').run(
+      hoursAgo(72),
+      alphaStale2Id,
+    );
+    db.prepare('UPDATE matter_sessions SET updated_at = ? WHERE session_id = ?').run(
+      hoursAgo(240),
+      alphaLeadId,
+    );
+    db.close();
+    await matters.updateMatter(alpha.id, { summary: 'Main workspace (aged bindings)' });
+    // Collapse history drawer (left expanded from step 4) before reload so we verify both folded & expanded states.
+    await page.evaluate(() => {
+      window.localStorage.removeItem('pier.matters.sidebar.historyExpanded.v1');
     });
-    // Protected sessions remain active (not archived)
+    await page.reload();
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await pickerBtn.click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${alpha.id}"]`).click();
+    await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === alpha.id);
+
+    // Protected sessions stay in main list (including 10d-idle unarchived coordinator).
     await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
     await page.locator(`[data-session-id="${alphaRunningId}"]`).waitFor();
     await page.locator(`[data-session-id="${alphaDelegatedId}"]`).waitFor();
+    // Both >24h idle ordinary members are auto-folded into 「已完成与历史」.
+    assert.equal(await page.locator(`[data-session-id="${alphaStale1Id}"]`).count(), 0);
+    assert.equal(await page.locator(`[data-session-id="${alphaStale2Id}"]`).count(), 0);
     assert.equal(await page.getByTestId('matter-archive-idle-btn').count(), 0);
+    const autoHistToggle = page.getByTestId('matter-history-toggle');
+    await autoHistToggle.getByText('2', { exact: true }).waitFor();
 
-    // Click Undo in toast -> both stale sessions return to active list
-    await page.getByTestId('matter-archive-undo-btn').click();
-    await waitFor(async () => (await page.getByTestId('matter-archive-toast').count()) === 0);
+    // Expand 「已完成与历史」 and click Restore on stale1 -> returns immediately to main list (binding.updatedAt refreshed).
+    await autoHistToggle.click();
+    const stale1MutedRow = page.locator('.session-item.is-muted-session').filter({
+      hasText: 'Alpha Stale Idle Session 1',
+    });
+    await stale1MutedRow.waitFor();
+    await stale1MutedRow.hover();
+    await stale1MutedRow.getByTestId('session-quick-restore-btn').click();
+    await waitFor(
+      async () =>
+        (await page
+          .locator('.session-item.is-muted-session')
+          .filter({ hasText: 'Alpha Stale Idle Session 1' })
+          .count()) === 0,
+    );
     await page.locator(`[data-session-id="${alphaStale1Id}"]`).waitFor();
-    await page.locator(`[data-session-id="${alphaStale2Id}"]`).waitFor();
-    await page.getByTestId('matter-archive-idle-btn').getByText('清理 2').waitFor();
+    await autoHistToggle.getByText('1', { exact: true }).waitFor();
+
+    // Sending a new message to stale2 refreshes s.updatedAt -> automatically returns to main list.
+    await client.send(alphaStale2Id, 'Resume stale member task', randomUUID());
+    await waitFor(
+      async () => (await page.locator(`[data-session-id="${alphaStale2Id}"]`).count()) === 1,
+    );
+    await waitFor(async () => (await page.getByTestId('matter-history-toggle').count()) === 0);
+
+    // 8. Verify dark/light themes & narrow viewport (390px) have zero horizontal overflow on matter scope bar.
+    for (const theme of ['dark', 'light'] as const) {
+      await page.evaluate((nextTheme) => {
+        document.documentElement.dataset.theme = nextTheme;
+      }, theme);
+      await page.setViewportSize({ width: 390, height: 844 });
+      const narrowOverflow = await page.getByTestId('matter-scope-bar').evaluate((el) => ({
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      }));
+      assert.ok(
+        narrowOverflow.scrollWidth <= narrowOverflow.clientWidth + 1,
+        `Scope bar must not overflow at 390px in ${theme} theme (${narrowOverflow.scrollWidth} > ${narrowOverflow.clientWidth})`,
+      );
+    }
   },
 );
 
@@ -6617,5 +6675,293 @@ test(
 
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+  },
+);
+
+test(
+  'Track 98 R1 E2E: cancelled+failed member has zero ghost alert in /api/attention and global Attention tab, search view shows Restore menu on folded members, and 24h reactive clock auto-folds without reload',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-track98-r1-e2e-'));
+    const mock = createReactiveMockAdapter(dir);
+    const nowIso = new Date().toISOString();
+    const soonExpiringIso = new Date(Date.now() - (24 * 60 * 60 * 1000 - 2500)).toISOString();
+
+    const leadRec = mock.addSession('R1 Lead Coordinator', { updatedAt: nowIso });
+    const cancelledFailedRec = mock.addSession('Cancelled Ghost Failed Member', {
+      activity: 'failed',
+      since: nowIso,
+      updatedAt: nowIso,
+    });
+    const activeFailedRec = mock.addSession('Active Live Failed Member', {
+      activity: 'failed',
+      since: nowIso,
+      updatedAt: nowIso,
+    });
+    const approvalRec = mock.addSession('Done Waiting Approval Member', {
+      activity: 'waiting-approval',
+      since: nowIso,
+      updatedAt: nowIso,
+    });
+    const expiringRec = mock.addSession('Soon Expiring 24h Member', {
+      activity: 'idle',
+      updatedAt: soonExpiringIso,
+    });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nid: string) => allSessions.find((s) => s.nativeId === nid)!.id;
+
+    const leadId = byNative(leadRec.nativeId);
+    const cancelledFailedId = byNative(cancelledFailedRec.nativeId);
+    const activeFailedId = byNative(activeFailedRec.nativeId);
+    const approvalId = byNative(approvalRec.nativeId);
+    const expiringId = byNative(expiringRec.nativeId);
+
+    const matter = await matters.createMatter({ title: 'Track 98 R1 Workspace' });
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: leadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    for (const id of [cancelledFailedId, activeFailedId, approvalId, expiringId]) {
+      await matters.assignSessionMatter(matter.id, {
+        sessionId: id,
+        role: 'member',
+        contextMode: 'collaborate',
+      });
+    }
+
+    const cancelDel = await matters.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: leadId,
+      childSessionId: cancelledFailedId,
+      goal: 'Cancelled task with failed native turn',
+    });
+    await matters.updateDelegation(cancelDel.id, { status: 'cancelled' });
+    await matters.updateMatterSessionIndex(approvalId, { workState: 'done' });
+
+    // Age expiring member's binding updated_at to ~2.5s before the 24h fold threshold.
+    const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+    db.prepare('UPDATE matter_sessions SET updated_at = ? WHERE session_id = ?').run(
+      soonExpiringIso,
+      expiringId,
+    );
+    db.close();
+    await matters.updateMatter(matter.id, { summary: 'Prepared R1 clock test' });
+
+    // 1. Daemon GET /api/attention must suppress cancelled+failed while keeping active failed & waiting-approval.
+    const attn = await client.attention();
+    assert.equal(attn.total, 2);
+    assert.equal(
+      attn.items.some((item) => item.sessionId === cancelledFailedId),
+      false,
+    );
+    assert.equal(
+      attn.items.some((item) => item.sessionId === activeFailedId),
+      true,
+    );
+    assert.equal(
+      attn.items.some((item) => item.sessionId === approvalId),
+      true,
+    );
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    const pickerBtn = page.getByTestId('matter-picker-btn');
+    await waitFor(
+      async () => (await pickerBtn.getAttribute('data-active-matter-id')) === matter.id,
+    );
+
+    // 2. Expiring member starts visible in main list, then auto-folds into Completed & History
+    //    within ~3s via the reactive 24h clock without reloading or clicking!
+    await page.locator(`[data-session-id="${expiringId}"]`).waitFor();
+    const histToggle = page.getByTestId('matter-history-toggle');
+    await histToggle.getByText('1', { exact: true }).waitFor();
+    await waitFor(
+      async () => (await page.locator(`[data-session-id="${expiringId}"]`).count()) === 0,
+      6_000,
+    );
+    await histToggle.getByText('2', { exact: true }).waitFor();
+
+    // 3. Global Attention triage tab must show exactly 2 alerts (excluding cancelled+failed ghost).
+    const attentionTab = page.locator('.triage-tab', { hasText: '待介入' });
+    await attentionTab.getByText('2', { exact: true }).waitFor();
+    await attentionTab.click();
+    await page.locator(`[data-session-id="${activeFailedId}"]`).waitFor();
+    await page.locator(`[data-session-id="${approvalId}"]`).waitFor();
+    assert.equal(await page.locator(`[data-session-id="${cancelledFailedId}"]`).count(), 0);
+
+    // 4. Search view on folded history member must derive muted state & show 「恢复活跃」 menu item.
+    await page.locator('.triage-tab', { hasText: '全部' }).click();
+    const searchInput = page.getByRole('searchbox', { name: '搜索会话' });
+    await searchInput.fill('Cancelled Ghost Failed');
+    const searchRow = page
+      .locator('.matter-global-results .session-item.is-muted-session')
+      .filter({ hasText: 'Cancelled Ghost Failed Member' });
+    await searchRow.waitFor();
+    await searchRow.hover();
+    await searchRow.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-restore').waitFor();
+    assert.equal(await page.getByTestId('session-menu-item-mark-done').count(), 0);
+    assert.equal(await page.getByTestId('session-menu-item-archive').count(), 0);
+  },
+);
+
+test(
+  'Track 98 R2 E2E: cross-matter newer delegation never masks current matter cancelled+failed state (zero alerts across /api/attention, global Attention tab, desktop rail dot, and 390px mobile badge)',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-track98-r2-cross-matter-'));
+    const mock = createReactiveMockAdapter(dir);
+    const nowIso = new Date().toISOString();
+
+    const leadRec = mock.addSession('R2 Cross-Matter Lead', { updatedAt: nowIso });
+    const crossMemberRec = mock.addSession('R2 Cross-Matter Cancelled Failed Member', {
+      activity: 'failed',
+      since: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const listed = (await client.list()).sessions;
+    const byNative = (nid: string) => listed.find((s) => s.nativeId === nid)!.id;
+
+    const leadId = byNative(leadRec.nativeId);
+    const crossMemberId = byNative(crossMemberRec.nativeId);
+
+    const matterA = await matters.createMatter({ title: 'R2 Previous Matter A' });
+    const matterB = await matters.createMatter({ title: 'R2 Current Matter B' });
+    await matters.assignSessionMatter(matterA.id, {
+      sessionId: leadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: crossMemberId,
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+
+    // Create a cancelled delegation in Matter B (at T0) and a NEWER completed delegation in Matter A (at T0 + 10m),
+    // and force Matter B's binding work_state='active' with binding.updated_at earlier than B's cancellation
+    // so the UI MUST resolve Matter B's cancelled delegation rather than being masked by Matter A's newer row.
+    const delB = await matters.createDelegation({
+      matterId: matterB.id,
+      supervisorSessionId: leadId,
+      childSessionId: crossMemberId,
+      goal: 'Matter B cancelled task',
+    });
+    await matters.updateDelegation(delB.id, { status: 'cancelled' });
+    const delA = await matters.createDelegation({
+      matterId: matterA.id,
+      supervisorSessionId: leadId,
+      childSessionId: crossMemberId,
+      goal: 'Matter A newer historical task',
+    });
+    await matters.updateDelegation(delA.id, { status: 'completed' });
+
+    const tBind = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const tCancelB = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    const tCompleteA = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+    db.prepare(
+      "UPDATE matter_sessions SET work_state = 'active', updated_at = ? WHERE session_id = ? AND matter_id = ?",
+    ).run(tBind, crossMemberId, matterB.id);
+    db.prepare('UPDATE matter_delegations SET updated_at = ?, completed_at = ? WHERE id = ?').run(
+      tCancelB,
+      tCancelB,
+      delB.id,
+    );
+    db.prepare('UPDATE matter_delegations SET updated_at = ?, completed_at = ? WHERE id = ?').run(
+      tCompleteA,
+      tCompleteA,
+      delA.id,
+    );
+    db.close();
+    await matters.updateMatter(matterB.id, { summary: 'Trigger workspace revision after DB seed' });
+
+    // 1. Daemon GET /api/attention must be 0.
+    const attn = await client.attention();
+    assert.equal(attn.total, 0);
+
+    // 2. Desktop Web UI: zero global Attention tab badge, zero desktop rail attention dot, folded in Matter B history.
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await page.getByTestId('matter-picker-btn').click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterB.id}"]`)
+      .click();
+    await waitFor(
+      async () =>
+        (await page.getByTestId('matter-picker-btn').getAttribute('data-active-matter-id')) ===
+        matterB.id,
+    );
+
+    // Member is folded in Matter B Completed & History, with zero alert badge anywhere on desktop.
+    await page.getByTestId('matter-history-toggle').getByText('1', { exact: true }).waitFor();
+    assert.equal(await page.locator(`[data-session-id="${crossMemberId}"]`).count(), 0);
+    assert.equal(await page.locator('.triage-tab', { hasText: '待介入' }).count(), 0);
+    assert.equal(await page.locator('.rail-dot.is-alert, .triage-dot.is-alert').count(), 0);
+
+    // 3. Mobile 390px viewport: zero alert badge on MobileTabBar.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(150);
+    assert.equal(
+      await page
+        .locator(
+          '[aria-label*="待处理"], [aria-label*="need attention"], .mobile-tab-badge.is-alert',
+        )
+        .count(),
+      0,
+    );
   },
 );

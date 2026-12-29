@@ -10,11 +10,12 @@ import {
 import { Icon } from './Icon.tsx';
 import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
+  getDelegationForBinding,
   getMatterAncestors,
   isCoordinatorUnread,
   isFocusVisibleSession,
-  isLiveAttention,
   isLiveDelegation,
+  isMatterSessionAttention,
   classifyDelegationStatus,
   isLiveRunning,
   maxTimestamp,
@@ -57,6 +58,7 @@ export interface ParallelMatterTreeProps {
   coordReadAt: Readonly<Record<string, string>>;
   isEn: boolean;
   catalogLoading?: boolean;
+  nowMs?: number;
   revealRequest: { matterId: string; nonce: number } | null;
   onRevealConsumed?(): void;
   open(matterId: string): void;
@@ -103,6 +105,7 @@ export function ParallelMatterTree({
   coordReadAt,
   isEn,
   catalogLoading = false,
+  nowMs = Date.now(),
   revealRequest,
   onRevealConsumed,
   open,
@@ -166,8 +169,6 @@ export function ParallelMatterTree({
     return map;
   }, [pinnedIds]);
 
-  const nowMs = Date.now();
-
   const standaloneHot = useMemo(
     () =>
       selectHotStandaloneSessions({
@@ -184,6 +185,7 @@ export function ParallelMatterTree({
       matterModel.needsHumanSessionIds,
       dismissals,
       selectedSessionId,
+      nowMs,
     ],
   );
 
@@ -248,14 +250,22 @@ export function ParallelMatterTree({
           continue;
         }
         sessions += 1;
-        const del = matterModel.delegationByChild.get(b.sessionId);
+        const del = getDelegationForBinding(matterModel, b);
         const sRunning = isLiveRunning(s);
-        const sAttention = isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals);
+        const sAttention = isMatterSessionAttention(
+          s,
+          b,
+          del,
+          matterModel.needsHumanMatterChildKeys,
+          dismissals,
+        );
         const sLiveDel = isLiveDelegation(del);
         if (sRunning) running += 1;
         if (sAttention) needsHuman += 1;
         if (sLiveDel) activeDelegations += 1;
-        if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals)) {
+        if (
+          isFocusVisibleSession(s, b, del, matterModel.needsHumanMatterChildKeys, dismissals, nowMs)
+        ) {
           active += 1;
         }
         if (s.id === selectedSessionId) directSelected = true;
@@ -332,6 +342,7 @@ export function ParallelMatterTree({
     coordReadAt,
     pinnedOrder,
     catalogLoading,
+    nowMs,
   ]);
 
   // Stable navigation order: pinned first (explicit order), then latest turn-start recency DESC.
@@ -565,8 +576,10 @@ export function ParallelMatterTree({
     for (const b of bindings) {
       const s = filteredById.get(b.sessionId);
       if (!s) continue;
-      const del = matterModel.delegationByChild.get(b.sessionId);
-      if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals)) {
+      const del = getDelegationForBinding(matterModel, b);
+      if (
+        isFocusVisibleSession(s, b, del, matterModel.needsHumanMatterChildKeys, dismissals, nowMs)
+      ) {
         activeBindings.push(b);
         focusVisibleIds.add(b.sessionId);
       } else {
@@ -574,14 +587,14 @@ export function ParallelMatterTree({
       }
     }
 
-    // Resolve at most ONE canonical parent delegation per child session:
-    // `delegationByChild` already prioritizes live delegations over historical completed ones.
+    // Resolve at most ONE canonical parent delegation per child session within this matter:
+    // `delegationByMatterChild` already prioritizes live delegations over historical terminal ones.
     // Apply live edges first, then historical completed edges only if they never introduce a cycle.
     const parentEdgeByChild = new Map<string, MatterDelegation>();
     const candidateEdges: MatterDelegation[] = [];
     for (const b of bindings) {
-      const del = matterModel.delegationByChild.get(b.sessionId);
-      if (!del) continue;
+      const del = getDelegationForBinding(matterModel, b);
+      if (!del || del.status === 'cancelled') continue;
       if (del.supervisorSessionId === b.sessionId) continue;
       if (!bindingById.has(del.supervisorSessionId)) continue;
       // Only attach under an active supervisor so archived/history supervisors never swallow live work.
@@ -701,6 +714,7 @@ export function ParallelMatterTree({
             <div key={s.id} className="matter-pt-session-cluster">
               <ul className="session-list">
                 {renderSessionItem(s, {
+                  binding: b,
                   role: b.role,
                   replyPreview: isCoord ? b.lastReplyPreview : undefined,
                   unread,
@@ -731,6 +745,7 @@ export function ParallelMatterTree({
                     <ul className="session-list">
                       {delEntries.map(({ session: child, binding: cb, delegation, muted }) =>
                         renderSessionItem(child, {
+                          binding: cb,
                           role: cb?.role,
                           delegation,
                           muted,
@@ -769,7 +784,7 @@ export function ParallelMatterTree({
                     {nonDelegatedHistory.map((b) => {
                       const s = filteredById.get(b.sessionId);
                       if (!s) return null;
-                      return renderSessionItem(s, { role: b.role, muted: true });
+                      return renderSessionItem(s, { binding: b, role: b.role, muted: true });
                     })}
                   </ul>
                 )}

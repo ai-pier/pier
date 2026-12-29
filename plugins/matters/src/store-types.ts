@@ -288,6 +288,12 @@ export interface MatterRootBinding {
   addedByRequestId?: string;
   createdByIntake: boolean;
 }
+export interface SessionSettlementInputs {
+  matters: Matter[];
+  bindings: MatterSessionBinding[];
+  delegations: MatterDelegation[];
+}
+
 export interface MattersStoreLike {
   listIntakeMembers(matterId: string): MaybePromise<MatterSessionBinding[]>;
   listProjectRoots(matterId: string): MaybePromise<MatterProjectRoot[]>;
@@ -553,4 +559,11 @@ export interface MattersStoreLike {
     previousRevision?: number,
   ): MaybePromise<GlobalMemorySyncState>;
   workspaceSnapshot(): MaybePromise<MatterWorkspaceSnapshot>;
+  /**
+   * Targeted O(k) read of focused bindings, active matters, and child delegations for a specific
+   * candidate session set (used by attention filtering to avoid full workspace scans).
+   */
+  loadSettlementInputsForSessions(
+    sessionIds: readonly string[],
+  ): MaybePromise<SessionSettlementInputs>;
 }

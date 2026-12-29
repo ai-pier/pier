@@ -29,6 +29,7 @@ export function useMatterPicker(
     openGlobalMemory,
     globalMemoryCount,
     showDirectory,
+    nowMs = Date.now(),
   }: {
     matterModel: MatterModel;
     allById: ReadonlyMap<string, Session>;
@@ -43,6 +44,7 @@ export function useMatterPicker(
     openGlobalMemory(): void;
     globalMemoryCount: number;
     showDirectory: boolean;
+    nowMs?: number;
   },
 ) {
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -76,7 +78,7 @@ export function useMatterPicker(
       const childRows = children.flatMap((child) => collectBranch(child, depth + 1));
       const selfMatches = !q || m.title.toLowerCase().includes(q);
       if (!selfMatches && childRows.length === 0) return [];
-      const st = computeSubtreeStats(matterModel, m.id, allById, dismissals);
+      const st = computeSubtreeStats(matterModel, m.id, allById, dismissals, '', new Set(), nowMs);
       const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
       const isSelected =
         Boolean(selectedScope) &&
@@ -111,7 +113,16 @@ export function useMatterPicker(
       });
     }
     return out;
-  }, [pickerSearch, orderedRoots, matterModel, allById, dismissals, selectedScope, selectedDrill]);
+  }, [
+    pickerSearch,
+    orderedRoots,
+    matterModel,
+    allById,
+    dismissals,
+    selectedScope,
+    selectedDrill,
+    nowMs,
+  ]);
 
   function togglePicker(byKeyboard: boolean) {
     const rect = scopeBarRef.current?.getBoundingClientRect();

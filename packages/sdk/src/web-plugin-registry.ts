@@ -449,6 +449,7 @@ export function createPluginRegistry(
       ) {
         const hidden = new Set<string>(),
           attention = new Set<string>(),
+          suppressedFailureAttention = new Set<string>(),
           labels = new Map<string, string>(),
           pills = new Map<string, readonly SidebarSessionPill[]>();
         let groups = false;
@@ -459,6 +460,9 @@ export function createPluginRegistry(
           const result = fn(sessions, context);
           for (const id of result.hiddenSessionIds) hidden.add(id);
           for (const id of result.attentionSessionIds ?? []) attention.add(id);
+          for (const id of result.suppressedFailureAttentionIds ?? []) {
+            suppressedFailureAttention.add(id);
+          }
           for (const [id, label] of result.searchLabels ?? []) labels.set(id, label);
           for (const [id, items] of result.sessionPills ?? []) {
             const previous = pills.get(id);
@@ -472,6 +476,7 @@ export function createPluginRegistry(
         return {
           hidden,
           attention,
+          suppressedFailureAttention,
           labels,
           ...(pills.size && { pills }),
           groups: groups || !!hidden.size,

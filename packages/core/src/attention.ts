@@ -114,6 +114,27 @@ export function isAttentionSession(
   return false;
 }
 
+/**
+ * Evaluates whether a session requires attention after merging plugin-provided attention IDs
+ * and plugin-declared failure-suppression IDs (which only silence historical `failed` remnants,
+ * never live `waiting-approval`, `waiting-input`, or plugin attention signals).
+ */
+export function isEffectiveAttentionSession(
+  session: Pick<Session, 'id' | 'activity' | 'updatedAt' | 'archived'>,
+  options?: {
+    dismissals?: Readonly<Record<string, string>>;
+    pluginAttentionIds?: ReadonlySet<string>;
+    suppressedFailureIds?: ReadonlySet<string>;
+    now?: number;
+  },
+): boolean {
+  if (options?.pluginAttentionIds?.has(session.id)) return true;
+  if (session.activity.state === 'failed' && options?.suppressedFailureIds?.has(session.id)) {
+    return false;
+  }
+  return isAttentionSession(session, options?.dismissals, options?.now);
+}
+
 const severityRank: Record<AttentionSeverity, number> = {
   urgent: 0,
   warning: 1,

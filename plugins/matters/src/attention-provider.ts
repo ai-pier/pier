@@ -1,6 +1,36 @@
 import type { AttentionItem } from '@ai-pier/core';
-import type { PierPluginServerHost, PluginAttentionProvider } from '@ai-pier/core/plugin';
+import type {
+  PierPluginServerHost,
+  PluginAttentionContext,
+  PluginAttentionFilter,
+  PluginAttentionProvider,
+} from '@ai-pier/core/plugin';
+import { isExplicitlySettledMember, pickPreferredDelegation } from './delegation-precedence.ts';
+import type { Matter, MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
+
+async function canReadMatter(
+  host: Pick<PierPluginServerHost, 'authorizeResource'>,
+  ctx: PluginAttentionContext,
+  matter: Matter,
+  accessCache: Map<string, boolean>,
+): Promise<boolean> {
+  const cached = accessCache.get(matter.id);
+  if (cached !== undefined) return cached;
+  let allowed = true;
+  if (ctx.principal?.role === 'user') {
+    allowed = ctx.request
+      ? await host.authorizeResource(ctx.request, 'read', {
+          type: 'matter',
+          id: matter.id,
+          ...(matter.ownerId !== undefined && { ownerId: matter.ownerId }),
+          ...(matter.scopeKey !== undefined && { scopeKey: matter.scopeKey }),
+        })
+      : matter.ownerId === ctx.principal.id;
+  }
+  accessCache.set(matter.id, allowed);
+  return allowed;
+}
 
 /**
  * Surfaces `needs-human` delegations into `GET /api/attention` while strictly
@@ -13,6 +43,7 @@ export function createMatterAttentionProvider(
   return async (ctx) => {
     const needingHuman = await store.listDelegations({ statuses: ['needs-human'] });
     const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
+    const accessCache = new Map<string, boolean>();
     const items: AttentionItem[] = [];
     for (const delegation of needingHuman) {
       if (filterSet && !filterSet.has(delegation.childSessionId)) {
@@ -20,17 +51,7 @@ export function createMatterAttentionProvider(
       }
       const matter = await store.getMatter(delegation.matterId);
       if (!matter) continue;
-      if (ctx.principal?.role === 'user') {
-        const allowed = ctx.request
-          ? await host.authorizeResource(ctx.request, 'read', {
-              type: 'matter',
-              id: matter.id,
-              ...(matter.ownerId !== undefined && { ownerId: matter.ownerId }),
-              ...(matter.scopeKey !== undefined && { scopeKey: matter.scopeKey }),
-            })
-          : matter.ownerId === ctx.principal.id;
-        if (!allowed) continue;
-      }
+      if (!(await canReadMatter(host, ctx, matter, accessCache))) continue;
       items.push({
         id: `plugin:matters:delegation:${delegation.id}`,
         source: 'matters',
@@ -58,5 +79,55 @@ export function createMatterAttentionProvider(
       });
     }
     return items;
+  };
+}
+
+/**
+ * Declares explicitly settled matter member sessions (`done`, `archived`, or terminal
+ * `completed`/`cancelled` delegation without subsequent restoration) whose historical native
+ * `failed` alerts should be suppressed from `GET /api/attention` and internal attention lists.
+ */
+export function createMatterAttentionFilter(
+  host: Pick<PierPluginServerHost, 'authorizeResource'>,
+  store: MattersStoreLike,
+): PluginAttentionFilter {
+  return async (ctx) => {
+    if (ctx.sessionIds !== undefined && ctx.sessionIds.length === 0) {
+      return { suppressedFailureSessionIds: new Set<string>() };
+    }
+    const source =
+      ctx.sessionIds !== undefined
+        ? await store.loadSettlementInputsForSessions(ctx.sessionIds)
+        : await store.workspaceSnapshot();
+    const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
+    const activeMatterById = new Map<string, Matter>(
+      source.matters.filter((m) => m.status === 'active').map((m) => [m.id, m]),
+    );
+    if (activeMatterById.size === 0 || source.bindings.length === 0) {
+      return { suppressedFailureSessionIds: new Set<string>() };
+    }
+    const accessCache = new Map<string, boolean>();
+    const delegationByPair = new Map<string, MatterDelegation>();
+
+    for (const delegation of source.delegations) {
+      if (!activeMatterById.has(delegation.matterId)) continue;
+      if (filterSet && !filterSet.has(delegation.childSessionId)) continue;
+      const key = `${delegation.matterId}\0${delegation.childSessionId}`;
+      delegationByPair.set(key, pickPreferredDelegation(delegationByPair.get(key), delegation));
+    }
+
+    const suppressedFailureSessionIds = new Set<string>();
+    for (const binding of source.bindings) {
+      if (binding.focused === false) continue;
+      if (filterSet && !filterSet.has(binding.sessionId)) continue;
+      const matter = activeMatterById.get(binding.matterId);
+      if (!matter) continue;
+      const canonicalDel = delegationByPair.get(`${binding.matterId}\0${binding.sessionId}`);
+      if (!isExplicitlySettledMember(binding, canonicalDel)) continue;
+      if (!(await canReadMatter(host, ctx, matter, accessCache))) continue;
+      suppressedFailureSessionIds.add(binding.sessionId);
+    }
+
+    return { suppressedFailureSessionIds };
   };
 }

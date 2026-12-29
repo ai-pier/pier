@@ -133,6 +133,7 @@ export {
   attentionEventStamp,
   isAttentionSession,
   isDismissibleAttention,
+  isEffectiveAttentionSession,
   isRecentFailedSession,
   isSessionAttentionDismissed,
 } from '@ai-pier/core';

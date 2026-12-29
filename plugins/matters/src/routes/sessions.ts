@@ -50,6 +50,7 @@ export function registerSessionRoutes(
           additionalProperties: false,
           minProperties: 1,
           properties: {
+            matterId: uuidParam,
             summary: {
               anyOf: [
                 { type: 'string', maxLength: matterLimits.sessionSummaryChars },
@@ -76,7 +77,8 @@ export function registerSessionRoutes(
     },
     async (req) => {
       const { sessionId } = req.params;
-      const existingBinding = await store.getBinding(sessionId);
+      const requestedMatterId = req.body.matterId;
+      const existingBinding = await store.getBinding(sessionId, requestedMatterId);
       if (!existingBinding) {
         assertNoMatterGrant(req);
         throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
@@ -95,10 +97,12 @@ export function registerSessionRoutes(
       }
       const binding = await store.updateSessionIndex(sessionId, {
         ...input,
-        expectedMatterId: existingBinding.matterId,
+        ...(requestedMatterId
+          ? { matterId: existingBinding.matterId }
+          : { expectedMatterId: existingBinding.matterId }),
       });
       if (input.summary?.trim() || input.receipt) {
-        await engine.recordExternalProgress(sessionId, 'note');
+        await engine.recordExternalProgress(sessionId, 'note', binding.matterId);
       }
       if (input.workState === 'done' || input.workState === 'archived') {
         const closeReason =

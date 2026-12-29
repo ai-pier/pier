@@ -13,7 +13,13 @@ import { MattersClient } from '../client.ts';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
-import { isFocusVisibleSession, model, STANDALONE_SCOPE } from './sidebar-model.ts';
+import {
+  getDelegationForBinding,
+  isExplicitlySettledMember,
+  isFocusVisibleSession,
+  model,
+  STANDALONE_SCOPE,
+} from './sidebar-model.ts';
 import { createMatterReorderController } from './matter-reorder-controller.ts';
 import { subscribeParallelTreeEnabled } from './sidebar-storage.ts';
 import { createQuickPromoteController } from './quick-promote-controller.ts';
@@ -389,9 +395,17 @@ export function register(host: PierWebPluginHost) {
     const m = model(current);
     const { suppressStandalone, standaloneFocused, suppressEmptyState } =
       scope.resolveSidebarPartition(m, allSessions, filterCtx);
+    const suppressedFailureAttentionIds = new Set<string>();
+    for (const [id, binding] of m.bindingBySession) {
+      const scopedDel = getDelegationForBinding(m, binding);
+      if (isExplicitlySettledMember(binding, scopedDel)) {
+        suppressedFailureAttentionIds.add(id);
+      }
+    }
     return {
       hiddenSessionIds: m.nonStandaloneIds,
       attentionSessionIds: m.needsHumanSessionIds,
+      suppressedFailureAttentionIds,
       sessionPills: m.coordinatorIds.size
         ? new Map([...m.coordinatorIds].map((id) => [id, leadPills[filterCtx?.isEn ? 'en' : 'zh']]))
         : undefined,
@@ -409,14 +423,14 @@ export function register(host: PierWebPluginHost) {
     if (!workspace) return [];
     const m = model(workspace);
     const binding = m.bindingBySession.get(session.id);
-    const del = m.delegationByChild.get(session.id);
+    const del = getDelegationForBinding(m, binding, session.id);
     const isMuted =
       !!binding &&
       !isFocusVisibleSession(
         session,
         binding,
         del,
-        m.needsHumanSessionIds,
+        m.needsHumanMatterChildKeys,
         host.getState().dismissals,
       );
     return buildSessionMenuItems(m, session, { isEn, isMuted });

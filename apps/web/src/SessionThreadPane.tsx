@@ -27,7 +27,7 @@ import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
 import { ThreadSkeleton } from './ThreadSkeleton.tsx';
 import { useThreadMessageActions } from './workspace/useThreadMessageActions.tsx';
 import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
-import { isAttentionSession, isSessionAttentionDismissed } from './orchestration.ts';
+import { isEffectiveAttentionSession, isSessionAttentionDismissed } from './orchestration.ts';
 import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
 import type {
   DemoSource,
@@ -150,10 +150,15 @@ export function SessionThreadPane({
   const mobile = useMobileViewport();
   const attentionCount = useMemo(() => {
     if (!mobile || !onOpenSidebar) return 0;
-    const { attention } = plugins.partition(catalogSessions);
+    const { attention, suppressedFailureAttention } = plugins.partition(catalogSessions);
     return catalogSessions.reduce(
       (count, item) =>
-        item.id !== selected && (isAttentionSession(item, dismissals) || attention.has(item.id))
+        item.id !== selected &&
+        isEffectiveAttentionSession(item, {
+          dismissals,
+          pluginAttentionIds: attention,
+          suppressedFailureIds: suppressedFailureAttention,
+        })
           ? count + 1
           : count,
       0,

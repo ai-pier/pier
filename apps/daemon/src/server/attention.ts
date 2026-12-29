@@ -19,6 +19,7 @@ export function registerAttentionRoutes(
     filterCatalogForPrincipal,
     authorizePrincipalSession,
     attentionProviders,
+    attentionFilters,
   }: ServerContext,
 ) {
   api.get<{ Querystring: { sessionIds?: string } }>(
@@ -101,7 +102,53 @@ export function registerAttentionRoutes(
           );
         }
       }
-      const items = sortAttentionItems([...coreItems, ...pluginItems]);
+      const candidateFailedSessionIds = [
+        ...new Set(
+          coreItems
+            .filter(
+              (item): item is AttentionItem & { sessionId: string } =>
+                item.reason === 'failed' && Boolean(item.sessionId),
+            )
+            .map((item) => item.sessionId),
+        ),
+      ];
+      const suppressedFailureIds = new Set<string>();
+      if (candidateFailedSessionIds.length > 0 && attentionFilters.length > 0) {
+        const candidateFailedSet = new Set(candidateFailedSessionIds);
+        for (const { pluginId, filter } of attentionFilters) {
+          try {
+            const result = await filter({
+              principal,
+              request: req,
+              sessionIds: candidateFailedSessionIds,
+            });
+            for (const sessionId of result?.suppressedFailureSessionIds ?? []) {
+              if (candidateFailedSet.has(sessionId)) {
+                suppressedFailureIds.add(sessionId);
+              }
+            }
+          } catch (err) {
+            req.log.warn(
+              {
+                plugin: pluginId,
+                code: err instanceof PierError ? err.code : 'attention_filter_failed',
+              },
+              'pier.plugin.attention_filter_failed',
+            );
+          }
+        }
+      }
+      const effectiveCoreItems = suppressedFailureIds.size
+        ? coreItems.filter(
+            (item) =>
+              !(
+                item.reason === 'failed' &&
+                item.sessionId &&
+                suppressedFailureIds.has(item.sessionId)
+              ),
+          )
+        : coreItems;
+      const items = sortAttentionItems([...effectiveCoreItems, ...pluginItems]);
       return {
         generatedAt: new Date().toISOString(),
         total: items.length,

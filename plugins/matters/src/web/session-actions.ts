@@ -2,12 +2,13 @@ import type { Session } from '@ai-pier/core';
 import type { SidebarSessionMenuItem } from '@ai-pier/core/plugin';
 import {
   type DelegationStatus,
+  type MatterSessionBinding,
   type MatterSessionRole,
   type MatterSessionWorkState,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import { MattersClient } from '../client.ts';
-import type { MatterModel } from './sidebar-model.ts';
+import { getDelegationForBinding, type MatterModel } from './sidebar-model.ts';
 import type { MatterErrorTitle } from './web-errors.ts';
 
 export type SessionActions = ReturnType<typeof createSessionActions>;
@@ -36,9 +37,20 @@ export function createSessionActions({
   function isRoleUpdating(sessionId: string): boolean {
     return pendingRoleSessionIds.has(sessionId);
   }
-  async function resolveNeedsHumanInSidebar(session: Session, dismissCore?: (s: Session) => void) {
-    const targets = (getWorkspace()?.delegations ?? []).filter(
-      (d) => d.status === 'needs-human' && d.childSessionId === session.id,
+  async function resolveNeedsHumanInSidebar(
+    session: Session,
+    dismissCore?: (s: Session) => void,
+    matterId?: string,
+  ) {
+    const workspace = getWorkspace();
+    const targetMatterId =
+      matterId ??
+      workspace?.bindings.find((b) => b.sessionId === session.id && b.focused !== false)?.matterId;
+    const targets = (workspace?.delegations ?? []).filter(
+      (d) =>
+        d.status === 'needs-human' &&
+        d.childSessionId === session.id &&
+        (!targetMatterId || d.matterId === targetMatterId),
     );
     const now = new Date().toISOString();
     try {
@@ -89,9 +101,16 @@ export function createSessionActions({
       );
     }
   }
-  async function setSessionWorkState(sessionId: string, workState: MatterSessionWorkState) {
+  async function setSessionWorkState(
+    sessionId: string,
+    workState: MatterSessionWorkState,
+    matterId?: string,
+  ) {
     try {
-      await client.updateMatterSessionIndex(sessionId, { workState });
+      await client.updateMatterSessionIndex(sessionId, {
+        workState,
+        ...(matterId && { matterId }),
+      });
       clearActionError();
       await refreshWorkspaceNow();
     } catch (err) {
@@ -105,11 +124,19 @@ export function createSessionActions({
     sessionId: string,
     workState: MatterSessionWorkState,
     delegationAction: 'complete' | 'cancel',
+    matterId?: string,
   ) {
     try {
-      const openForChild = (getWorkspace()?.delegations ?? []).filter(
+      const workspace = getWorkspace();
+      const targetMatterId =
+        matterId ??
+        workspace?.bindings.find((b) => b.sessionId === sessionId && b.focused !== false)?.matterId;
+      const openForChild = (workspace?.delegations ?? []).filter(
         (d) =>
-          d.childSessionId === sessionId && d.status !== 'completed' && d.status !== 'cancelled',
+          d.childSessionId === sessionId &&
+          (!targetMatterId || d.matterId === targetMatterId) &&
+          d.status !== 'completed' &&
+          d.status !== 'cancelled',
       );
       if (openForChild.length > 0) {
         const now = new Date().toISOString();
@@ -135,7 +162,10 @@ export function createSessionActions({
           ),
         );
       }
-      await client.updateMatterSessionIndex(sessionId, { workState });
+      await client.updateMatterSessionIndex(sessionId, {
+        workState,
+        ...(targetMatterId && { matterId: targetMatterId }),
+      });
       clearActionError();
       await refreshWorkspaceNow();
     } catch (err) {
@@ -167,24 +197,6 @@ export function createSessionActions({
       onStateChange?.();
     }
   }
-  async function bulkSetSessionWorkState(
-    sessionIds: readonly string[],
-    workState: MatterSessionWorkState,
-  ) {
-    if (!sessionIds.length) return false;
-    try {
-      await Promise.all(sessionIds.map((id) => client.updateMatterSessionIndex(id, { workState })));
-      clearActionError();
-      await refreshWorkspaceNow();
-      return true;
-    } catch (err) {
-      showActionError(err, {
-        zh: '批量更新会话失败',
-        en: 'Failed to update sessions',
-      });
-      return false;
-    }
-  }
 
   function buildMatterTargetMenuItems(
     m: MatterModel,
@@ -213,10 +225,10 @@ export function createSessionActions({
   function buildSessionMenuItems(
     m: MatterModel,
     s: Session,
-    opts: { isEn: boolean; isMuted?: boolean },
+    opts: { isEn: boolean; isMuted?: boolean; binding?: MatterSessionBinding },
   ): SidebarSessionMenuItem[] {
     const { isEn, isMuted = false } = opts;
-    const binding = m.bindingBySession.get(s.id);
+    const binding = opts.binding ?? m.bindingBySession.get(s.id);
     if (!binding && m.coordinatorIds.has(s.id)) {
       const targets = buildMatterTargetMenuItems(m, undefined, (id) => {
         void setSessionRole(id, s.id, 'coordinator');
@@ -277,7 +289,7 @@ export function createSessionActions({
       return items;
     }
 
-    const del = m.delegationByChild.get(s.id);
+    const del = getDelegationForBinding(m, binding);
     const isReviewing = del?.status === 'reviewing';
     const isActiveOrApproval = del?.status === 'active' || del?.status === 'waiting-approval';
     const isNeedsHuman = del?.status === 'needs-human';
@@ -291,7 +303,7 @@ export function createSessionActions({
         id: 'restore',
         label: isEn ? 'Restore to Active' : '恢复活跃',
         icon: 'restore',
-        onSelect: () => void setSessionWorkState(s.id, 'active'),
+        onSelect: () => void setSessionWorkState(s.id, 'active', binding.matterId),
       });
     } else {
       const isCoordinator = binding.role === 'coordinator';
@@ -300,14 +312,14 @@ export function createSessionActions({
           id: 'archive',
           label: isEn ? 'Accept & Archive' : '验收通过并归档',
           icon: 'archive',
-          onSelect: () => void setSessionWorkState(s.id, 'archived'),
+          onSelect: () => void setSessionWorkState(s.id, 'archived', binding.matterId),
         });
         if (!isCoordinator) {
           items.push({
             id: 'mark-done',
             label: isEn ? 'Accept & Mark Done' : '验收通过并标为已完成',
             icon: 'check',
-            onSelect: () => void setSessionWorkState(s.id, 'done'),
+            onSelect: () => void setSessionWorkState(s.id, 'done', binding.matterId),
           });
         }
       } else if (isActiveOrApproval || isNeedsHuman) {
@@ -315,14 +327,14 @@ export function createSessionActions({
           id: 'archive',
           label: isEn ? 'Cancel Delegation & Archive' : '取消托管并归档',
           icon: 'archive',
-          onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
+          onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel', binding.matterId),
         });
         if (!isCoordinator && del?.status !== 'waiting-approval') {
           items.push({
             id: 'mark-done',
             label: isEn ? 'Accept & Mark Done' : '验收通过并标为已完成',
             icon: 'check',
-            onSelect: () => void settleAndSetWorkState(s.id, 'done', 'complete'),
+            onSelect: () => void settleAndSetWorkState(s.id, 'done', 'complete', binding.matterId),
           });
         }
       } else if (isPaused) {
@@ -330,14 +342,14 @@ export function createSessionActions({
           id: 'archive',
           label: isEn ? 'Archive' : '归档',
           icon: 'archive',
-          onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
+          onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel', binding.matterId),
         });
         if (!isCoordinator) {
           items.push({
             id: 'mark-done',
             label: isEn ? 'Mark as Done' : '标为已完成',
             icon: 'check',
-            onSelect: () => void settleAndSetWorkState(s.id, 'done', 'complete'),
+            onSelect: () => void settleAndSetWorkState(s.id, 'done', 'complete', binding.matterId),
           });
         }
       } else {
@@ -345,14 +357,14 @@ export function createSessionActions({
           id: 'archive',
           label: isEn ? 'Archive' : '归档',
           icon: 'archive',
-          onSelect: () => void setSessionWorkState(s.id, 'archived'),
+          onSelect: () => void setSessionWorkState(s.id, 'archived', binding.matterId),
         });
         if (!isCoordinator) {
           items.push({
             id: 'mark-done',
             label: isEn ? 'Mark as Done' : '标为已完成',
             icon: 'check',
-            onSelect: () => void setSessionWorkState(s.id, 'done'),
+            onSelect: () => void setSessionWorkState(s.id, 'done', binding.matterId),
           });
         }
       }
@@ -432,6 +444,5 @@ export function createSessionActions({
     isRoleUpdating,
     setSessionWorkState,
     settleAndSetWorkState,
-    bulkSetSessionWorkState,
   };
 }

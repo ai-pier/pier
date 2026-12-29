@@ -215,9 +215,14 @@ export class RecursiveDelegationEngine {
     await this.watchdog.checkDueNow();
   }
 
-  async recordExternalProgress(childSessionId: string, kind: StallProgressKind = 'note') {
+  async recordExternalProgress(
+    childSessionId: string,
+    kind: StallProgressKind = 'note',
+    matterId?: string,
+  ) {
     if (this.closed) return;
     const active = await this.store.listDelegations({
+      ...(matterId && { matterId }),
       childSessionId,
       statuses: ['active'],
     });

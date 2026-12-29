@@ -261,6 +261,9 @@ export function pluginServer(
             registerAttentionProvider(provider) {
               bindings.registerAttentionProvider(id, provider);
             },
+            registerAttentionFilter(filter) {
+              bindings.registerAttentionFilter(id, filter);
+            },
             listAttention(ctx) {
               return bindings.listAttention(ctx);
             },

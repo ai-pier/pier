@@ -1,7 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import type { Session } from '@ai-pier/core';
-import type { Matter, MatterSessionRole } from '../model.ts';
+import type { Matter, MatterSessionBinding, MatterSessionRole } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import type { ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
 
@@ -25,6 +25,7 @@ export interface SortableCoordinatorGroupProps {
   renderSessionItem(
     s: Session,
     extra?: {
+      binding?: MatterSessionBinding;
       role?: MatterSessionRole;
       muted?: boolean;
       matterTag?: string;
@@ -150,6 +151,7 @@ export function SortableCoordinatorGroup({
         <ul className="session-list">
           {group.entries.map(({ session, binding, matter, unread }) =>
             renderSessionItem(session, {
+              binding,
               matterTag: matter.id !== group.matter.id ? matter.title : undefined,
               replyPreview: binding.lastReplyPreview,
               unread,
