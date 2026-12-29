@@ -31,7 +31,7 @@ pier skill install --target all
 | `screen`        | `@ai-pier/plugin-screen`   | 跨设备只读 / 交互式远程桌面观测（VNC over 出站 WSS，兼容 RFB 3.3/3.7/3.8，loopback-only 防 SSRF，服务端只读过滤，截图进草稿）                                                      | `pier screen`   | 独立 `pier-screen` Skill                                                                                                           | 支持本地与跨设备（`node()` + 出站 `openDeviceStream`）；右侧工作台「工具」                                                |
 | `cron`          | `@ai-pier/plugin-cron`     | 零依赖 5 字段 Cron（支持 IANA 时区/DST）与一次性定时任务，SQLite 持久化、防重入锁、支持唤醒已有或安全新建会话                                                                      | `pier cron`     | 6 个 `cron_*` MCP 工具（2 读 + 4 写）；独立 `pier-cron` Skill                                                                      | 支持唤醒/派发任意在线设备会话；左栏主导航视图（`placement: 'primary'`）                                                   |
 | `usage`         | `@ai-pier/plugin-usage`    | 覆盖 Claude Code / Codex / Agy 的统一用量 + 额度 HUD + 每周性能与缓存观测大看板（按周缓存命中率、单次输入膨胀、跨通道同模型对照，零密钥/正文读取，SQLite + PostgreSQL 时区对齐）   | `pier usage`    | 5 个只读 MCP（`usage_summary`/`usage_timeseries`/`usage_session`/`quota_read` + 按需延迟发现 `usage_observability`）；合并入 Skill | 支持本地与跨设备增量联邦（`node()` RPC）；左栏「更多」与 `⌘K`（`placement: 'secondary'`）+ React `/ui` 与 Vue `/vue` 看板 |
-| `notify`        | `@ai-pier/plugin-notify`   | 防打扰主动触达与移动闭环（审批/提问/事项拍板/主控与独立会话终态回复 4 类推送、全 Pier 聚焦静默、PWA Web Push + 飞书长连接交互卡片）                                                | `pier notify`   | 1 个只读 MCP（`notify_status`）；合并入 `ai-pier` Skill                                                                            | 仅在 Hub 激活消费事件与通道推送；设置页 `settings.plugin` + 全工作区聚焦心跳                                              |
+| `notify`        | `@ai-pier/plugin-notify`   | 防打扰主动触达与移动闭环（审批/提问/事项拍板/主控与独立会话终态回复 4 类推送、全 Pier 聚焦静默、PWA Web Push + IM 长连接交互卡片）                                                 | `pier notify`   | 1 个只读 MCP（`notify_status`）；合并入 `ai-pier` Skill                                                                            | 仅在 Hub 激活消费事件与通道推送；设置页 `settings.plugin` + 全工作区聚焦心跳                                              |
 | `sync`          | `@ai-pier/plugin-sync`     | 跨设备记忆/技能/规则/MCP 双向同步（Hub 中心库 + 可选私有 Git 单向备份、三方合并、零污染局部投影、零明文密钥校验与一键回滚）                                                        | `pier sync`     | 2 个只读 MCP（`sync_status`/`sync_plan_get`，写操作走 Web/CLI）；合并入 Skill                                                      | 支持本地与跨设备（同构 `node()` RPC）；设置页 `settings.plugin`                                                           |
 | `world`（可选） | `@ai-pier/plugin-world`    | 模拟经营可视化工作台（赛博工坊 / 阳光田园 / 海上方舟三皮肤 + 原地对话审批浮层 + 通用能力地标联动与无插件双玩法降级 + 未知扩展识别，默认关闭，对主控说「帮我打开 Pier World」秒开） | `pier world`    | `world_status` 只读 MCP；独立 `pier-world` Skill                                                                                   | 消费 Core 通用只读能力投影（零插件硬编码）；左栏主导航视图（启用后可见，卸载零残留）                                      |
 
@@ -317,12 +317,18 @@ const workspace = await new MattersClient(client).mattersWorkspace();
 
 ### 4. 纯前端自定义 WorkspaceView 完整可构建 Starter 模板（5 文件）
 
-无需编写任何后端代码，仅需以下 5 个文件即可直接 `npm install && npm run build` 并在本地安装运行：
+无需编写任何后端代码，直接运行 CLI 一键脚手架即可生成完整 5 文件项目（也支持无浏览器 Agent 直接拉取文档站的机器可读入口 `/llms.txt` 与 `/docs/plugins.md`）：
 
-- `package.json`：标准 ESM 入口 `"exports": "./index.js"`、完整依赖与 `esbuild` 打包脚本（含 `--jsx=automatic` 与独立 CSS 打包）
+```sh
+pier plugin init ./my-studio-board --template workspace-view
+```
+
+生成目录包含以下 5 个核心文件（另附 `.gitignore`），可直接 `npm install && npm run build` 并在本地安装运行：
+
+- `package.json`：标准 ESM 入口 `"exports": "./index.js"`、完整依赖与开启 `--minify --define:process.env.NODE_ENV='"production"'` 的 `esbuild` 生产打包脚本（避免未压缩开发态 React 导致产物膨胀至 ~11 MB）
 - `tsconfig.json`：独立 JSX 与 NodeNext 类型检查配置
 - `index.js`：真实 `PierPlugin v1` 清单入口，使用 `fileURLToPath(new URL(..., import.meta.url))` 导出绝对路径 `entryFile` / `cssFile`
-- `src/style.css`：首行 `@import '@ai-pier/react/primitives.css';` 保证独立插件样式完整自包含
+- `src/style.css`：首行 `@import '@ai-pier/react/primitives.css';` 保证独立插件样式完整自包含，并为 `<PierLeadQuickDock>` 容器设置 `flex-shrink: 0` 防止 390px 窄屏纵向挤压裁切
 - `src/web.tsx`：完整交互示例（点击卡片/Dock 统一自动标已读 + `<PierSessionOverlay>` 默认原生提问卡 + `expectedRevision` 409 冲突合并重试 + `readSessionDailyActivity` 按日完成统计）
 
 ```json
@@ -342,12 +348,12 @@ const workspace = await new MattersClient(client).mattersWorkspace();
   "devDependencies": {
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.27.0",
     "typescript": "^5.8.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --jsx=automatic --outfile=dist/web.js && esbuild src/style.css --bundle --outfile=dist/style.css"
+    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --jsx=automatic --minify --define:process.env.NODE_ENV='\"production\"' --outfile=dist/web.js && esbuild src/style.css --bundle --minify --outfile=dist/style.css"
   }
 }
 ```
@@ -389,15 +395,25 @@ export default {
 @import '@ai-pier/react/primitives.css';
 
 .studio-board-root {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
   padding: 16px;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-x: hidden;
   --pier-hud-radius-md: 14px;
+}
+
+/* 390px 窄屏 flex 布局下务必给 Dock 容器加 flex-shrink: 0，防止被纵向挤压裁切 */
+.studio-board-dock {
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .studio-board-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 10px;
 }
 ```
@@ -523,22 +539,24 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
 
   return (
     <div data-pier-hud="" data-pier-theme={ctx.theme} className="studio-board-root">
-      {/* 7) 移动端一键折叠 Dock + 拓扑能力感知降级 */}
-      <PierLeadQuickDock
-        entries={roster.entries}
-        counts={roster.counts}
-        topologyHasProvider={roster.topologyHasProvider}
-        topologyEmptyReason={roster.topologyEmptyReason}
-        selectedSessionId={activeId ?? undefined}
-        collapsible
-        collapsed={collapsed}
-        onCollapsedChange={handleCollapsedChange}
-        onSelectSession={openSession}
-        onMarkRead={(id) => roster.markRead(id)}
-        onMarkAllRead={(ids) => roster.markAllRead(ids)}
-        locale={ctx.locale}
-        theme={ctx.theme}
-      />
+      {/* 7) 移动端一键折叠 Dock + 拓扑能力感知降级（外层 .studio-board-dock 设 flex-shrink: 0 防 390px 窄屏裁切） */}
+      <div className="studio-board-dock">
+        <PierLeadQuickDock
+          entries={roster.entries}
+          counts={roster.counts}
+          topologyHasProvider={roster.topologyHasProvider}
+          topologyEmptyReason={roster.topologyEmptyReason}
+          selectedSessionId={activeId ?? undefined}
+          collapsible
+          collapsed={collapsed}
+          onCollapsedChange={handleCollapsedChange}
+          onSelectSession={openSession}
+          onMarkRead={(id) => roster.markRead(id)}
+          onMarkAllRead={(ids) => roster.markAllRead(ids)}
+          locale={ctx.locale}
+          theme={ctx.theme}
+        />
+      </div>
 
       {/* 8) 近 14 天完成统计摘要 */}
       {daily ? (
@@ -623,13 +641,17 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-本地构建与安装调试命令：
+本地构建、安装与重载命令：
 
 ```bash
 npm install && npm run build
 pier plugin add ./
-pier connect --restart
+pier restart --yes   # 或 pier connect --restart
 ```
+
+- **重启生效**：`pier plugin add ./` 仅登记本地插件，带 `web`/`server` 资源的插件必须重启守护进程（`pier restart --yes` 或 `pier connect --restart`）并刷新工作台后才会加载。
+- **左栏槽位规则**：左栏 `primary` 主视图区最多展示 **3** 个槽位；当主槽占满时，新注册的视图会自动收纳至左下角「**更多 / More**」菜单，也可随时通过 `⌘K` / `Ctrl+K` 命令面板直达。
+- **窄屏布局提示**：在 `display: flex; flex-direction: column` 根容器下，务必为 `<PierLeadQuickDock>` 外层包裹容器设置 `flex-shrink: 0`，避免在 390px 移动端窄屏下发生纵向裁切。
 
 > **关键防坑提示**：务必将 `<PierSessionOverlay />` 挂载在视图根组件（如上例 `StudioBoardApp` 顶层），**不要**挂在会随 `roster.entries` 快照排序重排或筛选切换而被卸载的子卡片组件内部；否则会话状态变化触发卡片重排时，浮层会意外销毁并丢失草稿输入与返回栈状态。
 

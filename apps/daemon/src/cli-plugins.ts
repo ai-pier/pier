@@ -150,6 +150,41 @@ export function registerPluginsCommands(cli: CliContext) {
     const result = await removePluginEntry(config.state, target);
     await reportChange(result, { mode: 'remove', removedPluginId: result.id });
   });
+  pluginCommand
+    .command('init <dir>')
+    .description('初始化纯前端 WorkspaceView ADE 插件脚手架')
+    .option('--template <template>', '插件模板（当前支持 workspace-view）', 'workspace-view')
+    .option('--id <id>', '插件 ID（kebab-case，默认由目标目录名推导）')
+    .option('--title <title>', '工作区视图标题（默认由插件 ID 推导）')
+    .option('--force', '允许写入非空目标目录并覆盖同名脚手架文件')
+    .option('--json', '以 JSON 格式输出结构化回执')
+    .action(
+      async (
+        dir: string,
+        opts: {
+          template?: string;
+          id?: string;
+          title?: string;
+          force?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        const { formatPluginInitSummary, initPluginScaffold } = await import('./plugin-init.ts');
+        const result = await initPluginScaffold({
+          dir,
+          template: opts.template,
+          id: opts.id,
+          title: opts.title,
+          force: opts.force,
+          cliVersion: cli.cliVersion,
+        });
+        if (opts.json) {
+          output(result);
+        } else {
+          console.log(formatPluginInitSummary(result));
+        }
+      },
+    );
   const skillCommand = program
     .command('skill')
     .description('输出或安装内置的 ai-pier Agent Skill（帮助其他 Agent 零摸索掌握 pier CLI）');

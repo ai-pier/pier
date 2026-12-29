@@ -31,7 +31,7 @@ pier skill install --target all
 | `screen`         | `@ai-pier/plugin-screen`   | Cross-device read-only / interactive remote desktop (VNC over outbound WSS, RFB 3.3/3.7/3.8, loopback-only anti-SSRF, server-enforced View-Only filter, screenshot capture)                                                                                        | `pier screen`   | Standalone `pier-screen` Skill                                                                                                        | Local & cross-device (`node()` + outbound `openDeviceStream`); right workbench **Tools** menu                                                          |
 | `cron`           | `@ai-pier/plugin-cron`     | Zero-dependency 5-field Cron (IANA timezone/DST) & one-shot scheduler with SQLite persistence & reentrancy lock; wakes existing or safely spawns new sessions                                                                                                      | `pier cron`     | 6 `cron_*` MCP tools (2 read + 4 write); standalone `pier-cron` Skill                                                                 | Targets local or paired online devices; primary left-rail view (`placement: 'primary'`)                                                                |
 | `usage`          | `@ai-pier/plugin-usage`    | Unified Usage + Quota HUD + Weekly Performance & Cache Observability dashboard across Claude Code, Codex & Agy (weekly cache hit rates, per-call input bloat, 7-day cross-channel model comparison, zero secrets/transcripts, SQLite + PostgreSQL timezone parity) | `pier usage`    | 5 read-only MCP (`usage_summary`/`usage_timeseries`/`usage_session`/`quota_read` + deferred `usage_observability`); merged into Skill | Local & cross-device incremental federation (`node()` RPC); left-rail **More** & `⌘K` (`placement: 'secondary'`) + React `/ui` & Vue `/vue` dashboards |
-| `notify`         | `@ai-pier/plugin-notify`   | Anti-disturbance proactive notifications & mobile decision loop (approvals, questions, Matter escalations & coordinator/standalone terminal replies, app-wide Pier focus silencing, PWA Web Push + Feishu interactive cards)                                       | `pier notify`   | 1 read-only MCP (`notify_status`); merged into `ai-pier` Skill                                                                        | Active on Hub only; **Settings → Plugins** (`settings.plugin`) + app-wide focus presence heartbeat                                                     |
+| `notify`         | `@ai-pier/plugin-notify`   | Anti-disturbance proactive notifications & mobile decision loop (approvals, questions, Matter escalations & coordinator/standalone terminal replies, app-wide Pier focus silencing, PWA Web Push + IM interactive cards)                                           | `pier notify`   | 1 read-only MCP (`notify_status`); merged into `ai-pier` Skill                                                                        | Active on Hub only; **Settings → Plugins** (`settings.plugin`) + app-wide focus presence heartbeat                                                     |
 | `sync`           | `@ai-pier/plugin-sync`     | Cross-device bidirectional sync for memories, skills, rules & typed MCP configs (Hub canonical store + optional private Git one-way backup, 3-way merge, zero-pollution surgical writers & lossless rollback)                                                      | `pier sync`     | 2 read-only MCP (`sync_status`/`sync_plan_get`, writes via Web/CLI); merged into Skill                                                | Local & cross-device (isomorphic `node()` RPC); **Settings → Plugins** (`settings.plugin`)                                                             |
 | `world` (opt-in) | `@ai-pier/plugin-world`    | Interactive simulation workspace (Cyber Foundry, Sunny Cafe & Farm, Ocean Ark skins + in-place chat & approval overlay + generic capability landmarks, dual ON/OFF fallback & unknown extension discovery; off by default — say `"Turn on Pier World"` to enable)  | `pier world`    | `world_status` read-only MCP; standalone `pier-world` Skill                                                                           | Consumes Core generic read-only capability projections (zero hardcoded plugin IDs); primary left-rail view once enabled, zero trace when removed       |
 
@@ -317,12 +317,18 @@ Override any of these variables on your `[data-pier-hud]` container to theme eve
 
 ### 4. Complete Buildable Pure-Frontend WorkspaceView Starter (5 Files)
 
-No backend code is required. The 5 files below build directly with `npm install && npm run build` and install locally into your Pier daemon:
+No backend code is required. Scaffold a complete 5-file project in one command (headless Agents can also fetch machine-readable docs directly from `/llms.txt` and `/docs/plugins.en.md` / `/docs/plugins.md`):
 
-- `package.json`: standard ESM `"exports": "./index.js"`, full dependencies, and `esbuild` build script (with `--jsx=automatic` and CSS bundling)
+```sh
+pier plugin init ./my-studio-board --template workspace-view
+```
+
+The generated directory contains the 5 core files below (plus `.gitignore`) and builds directly with `npm install && npm run build`:
+
+- `package.json`: standard ESM `"exports": "./index.js"`, full dependencies, and a production `esbuild` script with `--minify --define:process.env.NODE_ENV='"production"'` (prevents ~11 MB unminified dev React bundles)
 - `tsconfig.json`: standalone JSX (`"react-jsx"`) and `NodeNext` type-checking config
 - `index.js`: real `PierPlugin v1` ESM entry exporting absolute `web.entryFile` and `web.cssFile` paths via `fileURLToPath(new URL(..., import.meta.url))`
-- `src/style.css`: starts with `@import '@ai-pier/react/primitives.css';` so standalone plugin styles are self-contained
+- `src/style.css`: starts with `@import '@ai-pier/react/primitives.css';` so standalone plugin styles are self-contained, and sets `flex-shrink: 0` on the `<PierLeadQuickDock>` wrapper to prevent vertical clipping on 390px mobile viewports
 - `src/web.tsx`: complete interactive example (unified `openSession` marking read on custom card & dock clicks + `<PierSessionOverlay>` with native question cards enabled by default + `expectedRevision` 409 OCC merge-and-retry + `readSessionDailyActivity`)
 
 ```json
@@ -342,12 +348,12 @@ No backend code is required. The 5 files below build directly with `npm install 
   "devDependencies": {
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.27.0",
     "typescript": "^5.8.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --jsx=automatic --outfile=dist/web.js && esbuild src/style.css --bundle --outfile=dist/style.css"
+    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --jsx=automatic --minify --define:process.env.NODE_ENV='\"production\"' --outfile=dist/web.js && esbuild src/style.css --bundle --minify --outfile=dist/style.css"
   }
 }
 ```
@@ -389,15 +395,25 @@ export default {
 @import '@ai-pier/react/primitives.css';
 
 .studio-board-root {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
   padding: 16px;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-x: hidden;
   --pier-hud-radius-md: 14px;
+}
+
+/* Always set flex-shrink: 0 on the Dock wrapper to prevent vertical clipping on 390px viewports */
+.studio-board-dock {
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .studio-board-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 10px;
 }
 ```
@@ -523,22 +539,24 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
 
   return (
     <div data-pier-hud="" data-pier-theme={ctx.theme} className="studio-board-root">
-      {/* 7) Mobile collapsible dock + topology-aware graceful degradation */}
-      <PierLeadQuickDock
-        entries={roster.entries}
-        counts={roster.counts}
-        topologyHasProvider={roster.topologyHasProvider}
-        topologyEmptyReason={roster.topologyEmptyReason}
-        selectedSessionId={activeId ?? undefined}
-        collapsible
-        collapsed={collapsed}
-        onCollapsedChange={handleCollapsedChange}
-        onSelectSession={openSession}
-        onMarkRead={(id) => roster.markRead(id)}
-        onMarkAllRead={(ids) => roster.markAllRead(ids)}
-        locale={ctx.locale}
-        theme={ctx.theme}
-      />
+      {/* 7) Mobile collapsible dock + topology-aware graceful degradation (.studio-board-dock sets flex-shrink: 0 for 390px viewports) */}
+      <div className="studio-board-dock">
+        <PierLeadQuickDock
+          entries={roster.entries}
+          counts={roster.counts}
+          topologyHasProvider={roster.topologyHasProvider}
+          topologyEmptyReason={roster.topologyEmptyReason}
+          selectedSessionId={activeId ?? undefined}
+          collapsible
+          collapsed={collapsed}
+          onCollapsedChange={handleCollapsedChange}
+          onSelectSession={openSession}
+          onMarkRead={(id) => roster.markRead(id)}
+          onMarkAllRead={(ids) => roster.markAllRead(ids)}
+          locale={ctx.locale}
+          theme={ctx.theme}
+        />
+      </div>
 
       {/* 8) Trailing 14-day completed activity summary */}
       {daily ? (
@@ -624,13 +642,17 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-Local build and install commands:
+Local build, install, and reload commands:
 
 ```bash
 npm install && npm run build
 pier plugin add ./
-pier connect --restart
+pier restart --yes   # or pier connect --restart
 ```
+
+- **Restart required**: `pier plugin add ./` registers the local plugin manifest; plugins providing `web` or `server` hooks take effect after restarting the daemon (`pier restart --yes` or `pier connect --restart`) and refreshing the workbench.
+- **Left-rail slot limit**: The primary left-rail area displays at most **3** `primary` views. When all 3 slots are occupied, newly added views appear under the bottom-left **More / 更多** menu and remain directly reachable via `⌘K` / `Ctrl+K`.
+- **Narrow viewport tip**: Inside a `display: flex; flex-direction: column` root container, wrap `<PierLeadQuickDock>` in a container with `flex-shrink: 0` so it never clips vertically on 390px mobile screens.
 
 > **Important best practice**: Always mount `<PierSessionOverlay />` at a stable top-level container (like `StudioBoardApp` above) — **never** inside a session card subtree that can unmount or reorder when HUD snapshots update, or the overlay will lose draft input and overlay-stack state during live refreshes.
 
