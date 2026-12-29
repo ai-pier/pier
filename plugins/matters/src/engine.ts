@@ -36,6 +36,7 @@ import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MattersStoreLike } from './store-types.ts';
 import { emitFollowup, emitTransition } from './events.ts';
 import { StallWatchdog, advanceStallProgress, type StallProgressKind } from './stall-watchdog.ts';
+import { MemberAnomalyNotifier } from './member-anomaly-notifier.ts';
 import { SupervisorRecovery } from './supervisor-recovery.ts';
 import {
   backfillRearmedHumanInput,
@@ -71,6 +72,7 @@ export class RecursiveDelegationEngine {
     this.scheduleCallbackFlush(supervisor);
   private readonly callbacks: CallbackDelivery;
   private readonly watchdog: StallWatchdog;
+  private readonly memberAnomalyNotifier: MemberAnomalyNotifier;
   private readonly supervisorRecovery: SupervisorRecovery;
   private readonly humanSendPendingSince = new Map<string, number>();
   private readonly humanDispatchMeta = new Map<string, { seq: number; textPreview: string }>();
@@ -88,6 +90,7 @@ export class RecursiveDelegationEngine {
       transientRetryLimit?: number;
       stallEscalationAlerts?: number;
       supervisorRecoverySweepMs?: number;
+      memberAnomalyDebounceMs?: number;
     },
   ) {
     this.store = store;
@@ -148,6 +151,12 @@ export class RecursiveDelegationEngine {
       stopped: () => this.closed,
       defaultEscalationAlerts: options?.stallEscalationAlerts,
     });
+    this.memberAnomalyNotifier = new MemberAnomalyNotifier(store, host, {
+      debounceMs: options?.memberAnomalyDebounceMs,
+      getActivity: (id) => this.activityBySession.get(id),
+      getCachedFailure: (id) => this.failureBySession.get(id),
+      stopped: () => this.closed,
+    });
   }
 
   private bumpSessionEventSeq(sessionId: string) {
@@ -191,6 +200,7 @@ export class RecursiveDelegationEngine {
     this.store.callbackReleases.off('released', this.onCallbackReleased);
     this.flushScheduler.clear();
     this.watchdog.close();
+    this.memberAnomalyNotifier.close();
     this.supervisorRecovery.close();
     this.humanSendPendingSince.clear();
     this.humanDispatchMeta.clear();
@@ -209,6 +219,10 @@ export class RecursiveDelegationEngine {
 
   hasSupervisorRecoveryTimer() {
     return this.supervisorRecovery.hasSweepTimer();
+  }
+
+  hasMemberAnomalyTimers() {
+    return this.memberAnomalyNotifier.hasPendingTimers();
   }
 
   async checkStallWatchdogNow() {
@@ -807,6 +821,7 @@ export class RecursiveDelegationEngine {
       // 1b. If this session is a supervisor with queued child callbacks, flush once it becomes idle.
       if (nextState === 'idle') {
         await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
+        await this.memberAnomalyNotifier.onSupervisorIdle(sessionId);
         const queued = await this.store.listDelegations({
           supervisorSessionId: sessionId,
           onlyPendingCallbacks: true,
@@ -828,6 +843,9 @@ export class RecursiveDelegationEngine {
       await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
     }
     await this.children.observe(event, activity, prevState);
+    if (event.type === 'turn.failed' || event.type === 'turn.interrupted') {
+      await this.memberAnomalyNotifier.observe(event);
+    }
     this.watchdog.arm();
   }
 
