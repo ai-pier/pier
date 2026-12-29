@@ -1,12 +1,10 @@
 import { lazy, type LazyExoticComponent } from 'react';
 import { PierClientError } from '@ai-pier/sdk';
-import { appBase } from './environment.ts';
+import { flushPendingDrafts, hasUnsavedEphemeralDrafts } from './environment.ts';
 
 export const WEB_BUILD_META_NAME = 'pier-web-build';
 export const CHUNK_RELOAD_GUARD_KEY = 'ai-pier.chunk-reload-guard';
-export const DEFAULT_RELOAD_COOLDOWN_MS = 30_000;
-const MIN_ANY_RELOAD_INTERVAL_MS = 5_000;
-const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 350;
+export const DEFAULT_RELOAD_TIMEOUT_MS = 2_500;
 
 const BUILD_ID_PATTERN = /^[A-Za-z0-9._-]{4,64}$/;
 const META_TAG_PATTERN = /<meta\b[^>]*>/gi;
@@ -15,8 +13,16 @@ const META_CONTENT_ATTR_PATTERN = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>
 const ENTRY_SCRIPT_PATTERN = /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi;
 const MAIN_ASSET_PATTERN = /assets\/(main-[A-Za-z0-9._-]+\.js)(?:[?#]|$)/i;
 
-const CHUNK_ERROR_MESSAGE_PATTERN =
-  /failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module|loading (?:css )?chunk [^\s]+ failed|unable to preload css|dynamically imported module/i;
+// Exact browser dynamic-import TypeError prefixes (Chromium, Safari/WebKit, Firefox)
+// plus explicit bundler chunk-load failure prefixes. Never matches ordinary app Errors.
+const BROWSER_IMPORT_TYPE_ERROR_PATTERNS: readonly RegExp[] = [
+  /^Failed to fetch dynamically imported module(?::|\s|$)/i,
+  /^Importing a module script failed\.?$/i,
+  /^Failed to load module script\b/i,
+  /^error loading dynamically imported module(?::|\s|$)/i,
+];
+const EXPLICIT_CHUNK_MESSAGE_PATTERN =
+  /^(?:Loading (?:CSS )?chunk [^\s]+ failed|Unable to preload CSS)\b/i;
 
 export type ChunkRecoveryErrorKind = 'stale-build' | 'chunk-load';
 
@@ -24,18 +30,25 @@ export class ChunkStaleError extends Error {
   readonly kind: ChunkRecoveryErrorKind;
   readonly currentBuildId?: string;
   readonly latestBuildId?: string;
+  readonly hasUnsavedDrafts: boolean;
   readonly cause?: unknown;
 
   constructor(
     kind: ChunkRecoveryErrorKind,
     message: string,
-    options?: { currentBuildId?: string; latestBuildId?: string; cause?: unknown },
+    options?: {
+      currentBuildId?: string;
+      latestBuildId?: string;
+      hasUnsavedDrafts?: boolean;
+      cause?: unknown;
+    },
   ) {
     super(message);
     this.name = 'ChunkStaleError';
     this.kind = kind;
     this.currentBuildId = options?.currentBuildId;
     this.latestBuildId = options?.latestBuildId;
+    this.hasUnsavedDrafts = options?.hasUnsavedDrafts === true;
     this.cause = options?.cause;
   }
 }
@@ -43,27 +56,22 @@ export class ChunkStaleError extends Error {
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 export interface ReloadGuardOptions {
   storage?: StorageLike | null;
-  now?: () => number;
-  cooldownMs?: number;
 }
 
 export interface ChunkRecoveryOptions extends ReloadGuardOptions {
-  /** Whether a confirmed server build change may trigger a single guarded page reload. */
   allowAutoReload?: boolean;
-  /** Override index HTML URL (defaults to `appBase()`). */
   indexUrl?: string;
-  /** Override current page build ID (defaults to reading `<meta name="pier-web-build">`). */
   currentBuildId?: string;
-  /** Override `fetch` for unit tests. */
   fetchImpl?: typeof fetch;
-  /** Override `window.location.reload` for unit tests. */
   reload?: () => void;
-  /** Delay before retrying a transient chunk failure (ms). */
-  retryDelayMs?: number;
+  reloadTimeoutMs?: number;
+  hasUnsavedDrafts?: () => boolean;
+  flushDrafts?: () => void;
 }
 
 /** Extract `<meta name="pier-web-build">` or fallback `main-<hash>.js` from HTML. */
@@ -97,14 +105,28 @@ export function readCurrentWebBuildId(doc?: Document): string | undefined {
   if (content && BUILD_ID_PATTERN.test(content)) return content;
   const scripts = target.querySelectorAll<HTMLScriptElement>('script[type="module"][src]');
   for (const script of scripts) {
-    const src = script.getAttribute('src') ?? '';
-    const assetMatch = MAIN_ASSET_PATTERN.exec(src);
+    const assetMatch = MAIN_ASSET_PATTERN.exec(script.getAttribute('src') ?? '');
     if (assetMatch?.[1]) return assetMatch[1];
   }
   return undefined;
 }
 
-/** True only for dynamic module/chunk load failures; never masks ordinary app errors. */
+/** Resolve the current document URL (origin + pathname, preserving sub-paths like `/pier/demo/`). */
+export function resolveCurrentDocumentUrl(loc?: Pick<Location, 'origin' | 'pathname'>): string {
+  const target = loc ?? (typeof window !== 'undefined' ? window.location : undefined);
+  if (!target) return '/';
+  const pathname = target.pathname || '/';
+  if (target.origin && target.origin !== 'null') {
+    try {
+      return new URL(pathname, target.origin).href;
+    } catch {
+      return pathname;
+    }
+  }
+  return pathname;
+}
+
+/** True only for real browser dynamic-import / chunk failures; never masks ordinary app errors. */
 export function isChunkLoadError(error: unknown): boolean {
   if (error instanceof ChunkStaleError) return true;
   if (error instanceof PierClientError) return false;
@@ -114,11 +136,15 @@ export function isChunkLoadError(error: unknown): boolean {
   if (name === 'ChunkLoadError') return true;
   const message =
     error instanceof Error
-      ? error.message
+      ? error.message.trim()
       : typeof candidate.message === 'string'
-        ? candidate.message
+        ? candidate.message.trim()
         : '';
-  return message.length > 0 && CHUNK_ERROR_MESSAGE_PATTERN.test(message);
+  if (!message) return false;
+  if (EXPLICIT_CHUNK_MESSAGE_PATTERN.test(message)) return true;
+  const isTypeError = error instanceof TypeError || name === 'TypeError';
+  if (!isTypeError) return false;
+  return BROWSER_IMPORT_TYPE_ERROR_PATTERNS.some((pattern) => pattern.test(message));
 }
 
 function defaultStorage(): StorageLike | null {
@@ -129,17 +155,17 @@ function defaultStorage(): StorageLike | null {
   }
 }
 
-interface ReloadGuardRecord {
-  buildId: string;
-  at: number;
+interface ReloadTransitionRecord {
+  fromBuild: string;
+  toBuild: string;
 }
 
-function parseReloadGuardRecord(raw: string | null): ReloadGuardRecord | undefined {
+function parseTransition(raw: string | null): ReloadTransitionRecord | undefined {
   if (!raw) return undefined;
   try {
-    const parsed = JSON.parse(raw) as { buildId?: unknown; at?: unknown };
-    if (typeof parsed.buildId === 'string' && typeof parsed.at === 'number') {
-      return { buildId: parsed.buildId, at: parsed.at };
+    const parsed = JSON.parse(raw) as { fromBuild?: unknown; toBuild?: unknown };
+    if (typeof parsed.fromBuild === 'string' && typeof parsed.toBuild === 'string') {
+      return { fromBuild: parsed.fromBuild, toBuild: parsed.toBuild };
     }
   } catch {
     return undefined;
@@ -147,26 +173,42 @@ function parseReloadGuardRecord(raw: string | null): ReloadGuardRecord | undefin
   return undefined;
 }
 
-/** Guarded reload lock in `sessionStorage`; fails closed when storage is unavailable. */
+/** Persistent `fromBuild -> toBuild` reload lock (no TTL expiry); fails closed without storage. */
 export function tryAcquireAutoReloadLock(
-  latestBuildId: string,
+  fromBuild: string,
+  toBuild: string,
   options?: ReloadGuardOptions,
 ): boolean {
   const storage = options?.storage !== undefined ? options.storage : defaultStorage();
   if (!storage) return false;
-  const now = (options?.now ?? Date.now)();
-  const cooldownMs = options?.cooldownMs ?? DEFAULT_RELOAD_COOLDOWN_MS;
   try {
-    const prev = parseReloadGuardRecord(storage.getItem(CHUNK_RELOAD_GUARD_KEY));
-    if (prev) {
-      const elapsed = now - prev.at;
-      if (elapsed >= 0 && elapsed < MIN_ANY_RELOAD_INTERVAL_MS) return false;
-      if (prev.buildId === latestBuildId && elapsed >= 0 && elapsed < cooldownMs) return false;
-    }
-    storage.setItem(CHUNK_RELOAD_GUARD_KEY, JSON.stringify({ buildId: latestBuildId, at: now }));
+    const prev = parseTransition(storage.getItem(CHUNK_RELOAD_GUARD_KEY));
+    if (prev && prev.fromBuild === fromBuild && prev.toBuild === toBuild) return false;
+    storage.setItem(CHUNK_RELOAD_GUARD_KEY, JSON.stringify({ fromBuild, toBuild }));
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Clear the transition lock on boot only after the page actually moved off `fromBuild`. */
+export function clearAutoReloadLockOnBoot(
+  currentBuildId?: string,
+  options?: ReloadGuardOptions,
+): void {
+  const activeBuildId = currentBuildId ?? readCurrentWebBuildId();
+  if (!activeBuildId) return;
+  const storage = options?.storage !== undefined ? options.storage : defaultStorage();
+  if (!storage) return;
+  try {
+    const prev = parseTransition(storage.getItem(CHUNK_RELOAD_GUARD_KEY));
+    if (!prev) return;
+    if (activeBuildId === prev.toBuild || activeBuildId !== prev.fromBuild) {
+      if (typeof storage.removeItem === 'function') storage.removeItem(CHUNK_RELOAD_GUARD_KEY);
+      else storage.setItem(CHUNK_RELOAD_GUARD_KEY, '');
+    }
+  } catch {
+    /* ignore restricted storage during boot */
   }
 }
 
@@ -180,27 +222,24 @@ async function fetchLatestWebBuildId(
       headers: { Accept: 'text/html' },
     });
     if (!response.ok) return { reachable: false };
-    const html = await response.text();
-    return { reachable: true, buildId: extractWebBuildIdFromHtml(html) };
+    return { reachable: true, buildId: extractWebBuildIdFromHtml(await response.text()) };
   } catch {
     return { reachable: false };
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+function triggerDefaultReload(): void {
+  if (typeof window !== 'undefined') window.location.reload();
+}
+
+function waitForReloadOrReject(ms: number, fallbackError: ChunkStaleError): Promise<never> {
+  return new Promise<never>((_resolve, reject) => {
+    const timer = setTimeout(() => reject(fallbackError), Math.max(1, ms));
+    if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref();
   });
 }
 
-function triggerDefaultReload(): void {
-  if (typeof window !== 'undefined') {
-    window.location.reload();
-  }
-}
-
-/** Run dynamic `import()` with build-upgrade single reload and transient retry. */
+/** Run dynamic `import()` with build-upgrade single reload, draft protection, and reload timeout. */
 export async function loadWithChunkRecovery<T>(
   importer: () => Promise<T>,
   options?: ChunkRecoveryOptions,
@@ -209,59 +248,53 @@ export async function loadWithChunkRecovery<T>(
     return await importer();
   } catch (error) {
     if (!isChunkLoadError(error)) throw error;
-
     const currentBuildId = options?.currentBuildId ?? readCurrentWebBuildId();
-    const indexUrl = options?.indexUrl ?? appBase();
+    const indexUrl = options?.indexUrl ?? resolveCurrentDocumentUrl();
     const fetchImpl = options?.fetchImpl ?? fetch;
     const allowAutoReload = options?.allowAutoReload ?? true;
     const reload = options?.reload ?? triggerDefaultReload;
-    const retryDelayMs = options?.retryDelayMs ?? DEFAULT_TRANSIENT_RETRY_DELAY_MS;
+    const reloadTimeoutMs = options?.reloadTimeoutMs ?? DEFAULT_RELOAD_TIMEOUT_MS;
+    const checkUnsavedDrafts = options?.hasUnsavedDrafts ?? (() => hasUnsavedEphemeralDrafts());
+    const flushDrafts = options?.flushDrafts ?? flushPendingDrafts;
 
-    const checkUpgradeAndMaybeReload = (
-      latestBuildId: string | undefined,
-    ): Promise<never> | null => {
-      if (!latestBuildId || !currentBuildId || latestBuildId === currentBuildId) return null;
-      if (allowAutoReload && tryAcquireAutoReloadLock(latestBuildId, options)) {
-        reload();
-        // Keep the Suspense boundary pending while the browser navigates to the
-        // reloaded document so the user never sees a brief error flash.
-        return new Promise<never>(() => {});
+    const probe = await fetchLatestWebBuildId(indexUrl, fetchImpl);
+    const latestBuildId = probe.buildId;
+    if (latestBuildId && currentBuildId && latestBuildId !== currentBuildId) {
+      if (allowAutoReload) {
+        try {
+          flushDrafts();
+        } catch (flushError) {
+          console.debug('[ai-pier] Draft flush skipped before reload:', flushError);
+        }
+        if (checkUnsavedDrafts()) {
+          throw new ChunkStaleError(
+            'stale-build',
+            `Web build changed from ${currentBuildId} to ${latestBuildId}; auto-reload skipped due to unsaved drafts.`,
+            { currentBuildId, latestBuildId, hasUnsavedDrafts: true, cause: error },
+          );
+        }
+        if (tryAcquireAutoReloadLock(currentBuildId, latestBuildId, options)) {
+          reload();
+          return waitForReloadOrReject(
+            reloadTimeoutMs,
+            new ChunkStaleError(
+              'stale-build',
+              `Web build changed from ${currentBuildId} to ${latestBuildId}; automatic reload did not complete.`,
+              { currentBuildId, latestBuildId, cause: error },
+            ),
+          );
+        }
       }
       throw new ChunkStaleError(
         'stale-build',
         `Web build changed from ${currentBuildId} to ${latestBuildId}; manual refresh required.`,
         { currentBuildId, latestBuildId, cause: error },
       );
-    };
-
-    let probe = await fetchLatestWebBuildId(indexUrl, fetchImpl);
-    const upgradeHold = checkUpgradeAndMaybeReload(probe.buildId);
-    if (upgradeHold) return upgradeHold;
-
-    await sleep(retryDelayMs);
-    if (!probe.reachable) {
-      probe = await fetchLatestWebBuildId(indexUrl, fetchImpl);
-      const retryUpgradeHold = checkUpgradeAndMaybeReload(probe.buildId);
-      if (retryUpgradeHold) return retryUpgradeHold;
     }
-
-    if (probe.reachable) {
-      try {
-        return await importer();
-      } catch (retryError) {
-        if (!isChunkLoadError(retryError)) throw retryError;
-        throw new ChunkStaleError(
-          'chunk-load',
-          retryError instanceof Error ? retryError.message : 'Failed to load view module.',
-          { currentBuildId, latestBuildId: probe.buildId, cause: retryError },
-        );
-      }
-    }
-
     throw new ChunkStaleError(
       'chunk-load',
       error instanceof Error ? error.message : 'Failed to load view module.',
-      { currentBuildId, latestBuildId: probe.buildId, cause: error },
+      { currentBuildId, latestBuildId, cause: error },
     );
   }
 }
@@ -279,10 +312,7 @@ export function lazyWithChunkRecovery<T extends LazyComponentConstraint>(
   return lazy(() => loadWithChunkRecovery(importer));
 }
 
-/**
- * Safely prewarm a lazy module during idle time or hover without surfacing
- * unhandled promise rejections or forcing reloads when assets rotate.
- */
+/** Safely prewarm a lazy module without unhandled rejections or forced reloads. */
 export function prewarmSafe(loader: () => Promise<unknown>): void {
   void loader().catch((error: unknown) => {
     if (typeof console !== 'undefined' && typeof console.debug === 'function') {

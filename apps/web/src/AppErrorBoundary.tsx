@@ -1,18 +1,22 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Component, type ErrorInfo, type MouseEvent, type ReactNode } from 'react';
 import { ChunkStaleError, isChunkLoadError } from './chunk-recovery.ts';
 import { useLocale, type UiLocale } from './i18n.tsx';
 
-export type ErrorBoundaryVariant = 'fullscreen' | 'view' | 'inline';
+export type ErrorBoundaryVariant = 'fullscreen' | 'view' | 'modal' | 'side-pane' | 'inline';
 export type ErrorBoundaryKind = 'stale-build' | 'chunk-load' | 'runtime';
 
 export interface AppErrorBoundaryProps {
   children: ReactNode;
-  /** Visual layout scope: fullscreen (root), view (main pane / page), or inline (dialog / side pane). */
+  /** Visual layout scope: fullscreen (root), view (main pane), modal (overlay), side-pane, or inline. */
   variant?: ErrorBoundaryVariant;
   /** When this key changes, any captured error is automatically cleared. */
   resetKey?: string | number;
-  /** Optional custom handler invoked when the user clicks Retry. */
+  /** Optional custom handler invoked when the user clicks Retry (runtime errors). */
   onReset?: () => void;
+  /** Optional handler to close a failing modal or side pane without disturbing the main workspace. */
+  onDismiss?: () => void;
+  /** Optional custom label for the dismiss button. */
+  dismissLabel?: string;
   /** Optional label identifying the failed section in technical details. */
   section?: string;
 }
@@ -46,12 +50,14 @@ function formatTechnicalDetail(error: Error, section?: string): string {
   if (error instanceof ChunkStaleError) {
     if (error.currentBuildId) lines.push(`Page build: ${error.currentBuildId}`);
     if (error.latestBuildId) lines.push(`Server build: ${error.latestBuildId}`);
+    if (error.hasUnsavedDrafts) lines.push('Auto-reload skipped: unsaved ephemeral draft detected');
   }
   return lines.join('\n');
 }
 
 class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
   state: CoreState = { error: null };
+  private keydownAttached = false;
 
   static getDerivedStateFromError(rawError: unknown): CoreState {
     if (rawError instanceof Error) return { error: rawError };
@@ -59,6 +65,7 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
+    this.syncEscapeListener();
     if (typeof console !== 'undefined' && typeof console.error === 'function') {
       console.error(
         '[ai-pier] View boundary caught error:',
@@ -73,6 +80,38 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
     if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
       this.setState({ error: null });
     }
+    this.syncEscapeListener();
+  }
+
+  componentWillUnmount(): void {
+    this.detachEscapeListener();
+  }
+
+  private handleKeyDown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape' || !this.state.error || !this.props.onDismiss) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.handleDismiss();
+  };
+
+  private syncEscapeListener(): void {
+    const shouldListen =
+      Boolean(this.state.error) &&
+      Boolean(this.props.onDismiss) &&
+      (this.props.variant === 'modal' || this.props.variant === 'side-pane');
+    if (shouldListen && !this.keydownAttached && typeof window !== 'undefined') {
+      window.addEventListener('keydown', this.handleKeyDown, true);
+      this.keydownAttached = true;
+    } else if (!shouldListen && this.keydownAttached) {
+      this.detachEscapeListener();
+    }
+  }
+
+  private detachEscapeListener(): void {
+    if (this.keydownAttached && typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this.handleKeyDown, true);
+      this.keydownAttached = false;
+    }
   }
 
   private handleReset = (): void => {
@@ -80,9 +119,24 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
     this.props.onReset?.();
   };
 
+  private handleDismiss = (): void => {
+    this.setState({ error: null });
+    this.props.onDismiss?.();
+  };
+
   private handleReload = (): void => {
     if (typeof window !== 'undefined') {
       window.location.reload();
+    }
+  };
+
+  private handleBackdropClick = (event: MouseEvent<HTMLDivElement>): void => {
+    if (
+      this.props.variant === 'modal' &&
+      this.props.onDismiss &&
+      event.target === event.currentTarget
+    ) {
+      this.handleDismiss();
     }
   };
 
@@ -92,12 +146,19 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
 
     const variant = this.props.variant ?? 'view';
     const kind = classifyError(error);
+    const hasUnsavedDrafts = error instanceof ChunkStaleError && error.hasUnsavedDrafts;
     const isEn = resolveDocumentLocale(this.props.locale) === 'en';
     const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 
     let title: string;
     let description: string;
-    if (kind === 'stale-build') {
+    if (kind === 'stale-build' && hasUnsavedDrafts) {
+      title = pick('服务已升级，检测到未保存草稿', 'New version available — unsaved draft');
+      description = pick(
+        '服务已升级到新版本，当前标签页存在未保存的临时草稿，已取消自动刷新以免丢失内容。请先保存或复制草稿内容，再点击刷新页面。',
+        'The server has been upgraded while this tab holds an unsaved draft. Auto-refresh was skipped to protect your work. Copy or save your draft first, then refresh the page.',
+      );
+    } else if (kind === 'stale-build') {
       title = pick('页面版本已更新', 'New version available');
       description = pick(
         '服务已升级到新版本，当前页面仍停留在旧版资源。请刷新页面以同步最新界面。',
@@ -106,8 +167,8 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
     } else if (kind === 'chunk-load') {
       title = pick('页面模块暂时无法加载', 'Unable to load this view');
       description = pick(
-        '可能是服务正在重启或网络短暂波动。你可以点击重试，或刷新页面恢复。',
-        'The service may be restarting or the network fluctuated. Retry loading or refresh the page.',
+        '可能是服务正在重启或网络短暂波动。请刷新页面重新加载该模块。',
+        'The service may be restarting or the network fluctuated. Refresh the page to reload this view.',
       );
     } else {
       title = pick('当前视图遇到意外错误', 'Something went wrong');
@@ -123,17 +184,23 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
             );
     }
 
-    const preferReload = kind === 'stale-build';
+    // Dynamic import / ESM negative cache failures require a full page reload to clear
+    // the browser module map and React.lazy cache; in-place Retry is reserved for runtime errors.
+    const isModuleLoadFailure = kind === 'stale-build' || kind === 'chunk-load';
     const detailText = formatTechnicalDetail(error, this.props.section);
+    const dismissText = this.props.dismissLabel ?? pick('关闭', 'Close');
 
     return (
       <div
         className={`pier-error-boundary is-${variant} is-${kind}`}
         role="alert"
         aria-live="assertive"
+        aria-modal={variant === 'modal' ? 'true' : undefined}
         data-testid="app-error-boundary"
         data-boundary-variant={variant}
         data-error-kind={kind}
+        data-unsaved-drafts={hasUnsavedDrafts ? 'true' : undefined}
+        onClick={this.handleBackdropClick}
       >
         <div className="pier-error-card">
           <div className="pier-error-badge" aria-hidden="true">
@@ -142,7 +209,7 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
           <h2 className="pier-error-title">{title}</h2>
           <p className="pier-error-description">{description}</p>
           <div className="pier-error-actions">
-            {preferReload ? (
+            {isModuleLoadFailure ? (
               <>
                 <button
                   type="button"
@@ -150,16 +217,18 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
                   data-testid="app-error-boundary-reload"
                   onClick={this.handleReload}
                 >
-                  {pick('立即刷新', 'Refresh page')}
+                  {pick('刷新页面', 'Refresh page')}
                 </button>
-                <button
-                  type="button"
-                  className="btn pier-error-btn"
-                  data-testid="app-error-boundary-retry"
-                  onClick={this.handleReset}
-                >
-                  {pick('重试', 'Retry')}
-                </button>
+                {this.props.onDismiss && (
+                  <button
+                    type="button"
+                    className="btn pier-error-btn"
+                    data-testid="app-error-boundary-dismiss"
+                    onClick={this.handleDismiss}
+                  >
+                    {dismissText}
+                  </button>
+                )}
               </>
             ) : (
               <>
@@ -179,6 +248,16 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
                 >
                   {pick('刷新页面', 'Refresh page')}
                 </button>
+                {this.props.onDismiss && (
+                  <button
+                    type="button"
+                    className="btn pier-error-btn"
+                    data-testid="app-error-boundary-dismiss"
+                    onClick={this.handleDismiss}
+                  >
+                    {dismissText}
+                  </button>
+                )}
               </>
             )}
           </div>

@@ -7,9 +7,11 @@ import { PierClientError } from '@ai-pier/sdk';
 import {
   CHUNK_RELOAD_GUARD_KEY,
   ChunkStaleError,
+  clearAutoReloadLockOnBoot,
   extractWebBuildIdFromHtml,
   isChunkLoadError,
   loadWithChunkRecovery,
+  resolveCurrentDocumentUrl,
   tryAcquireAutoReloadLock,
   type StorageLike,
 } from '../src/chunk-recovery.ts';
@@ -22,6 +24,9 @@ function memoryStorage(): StorageLike {
     setItem: (key, value) => {
       map.set(key, value);
     },
+    removeItem: (key) => {
+      map.delete(key);
+    },
   };
 }
 
@@ -33,10 +38,13 @@ function throwingStorage(): StorageLike {
     setItem() {
       throw new Error('SecurityError: storage disabled');
     },
+    removeItem() {
+      throw new Error('SecurityError: storage disabled');
+    },
   };
 }
 
-test('isChunkLoadError matches dynamic import errors and rejects ordinary app errors', () => {
+test('isChunkLoadError matches only real browser dynamic-import / chunk failures (P1-6)', () => {
   assert.equal(
     isChunkLoadError(
       new TypeError(
@@ -59,7 +67,19 @@ test('isChunkLoadError matches dynamic import errors and rejects ordinary app er
   assert.equal(isChunkLoadError(chunkErr), true);
   assert.equal(isChunkLoadError(new ChunkStaleError('stale-build', 'stale')), true);
 
-  // Ordinary synchronous business errors must never be swallowed or classified as chunk errors.
+  // Ordinary business errors — even those containing the phrase "dynamically imported module" — must NOT match.
+  assert.equal(
+    isChunkLoadError(new Error('Invalid dynamically imported module configuration')),
+    false,
+  );
+  assert.equal(
+    isChunkLoadError(new TypeError('Invalid dynamically imported module configuration')),
+    false,
+  );
+  assert.equal(
+    isChunkLoadError(new Error('Failed to fetch dynamically imported module: not a TypeError')),
+    false,
+  );
   assert.equal(isChunkLoadError(new Error('Invalid session payload')), false);
   assert.equal(
     isChunkLoadError(new TypeError("Cannot read properties of undefined (reading 'id')")),
@@ -70,7 +90,7 @@ test('isChunkLoadError matches dynamic import errors and rejects ordinary app er
   assert.equal(isChunkLoadError(null), false);
 });
 
-test('extractWebBuildIdFromHtml reads meta tag and falls back to main asset hash', () => {
+test('extractWebBuildIdFromHtml and resolveCurrentDocumentUrl handle sub-paths and demos (P1-5)', () => {
   assert.equal(
     extractWebBuildIdFromHtml(
       '<html><head><meta name="pier-web-build" content="69c3981f8d60" /></head></html>',
@@ -96,36 +116,47 @@ test('extractWebBuildIdFromHtml reads meta tag and falls back to main asset hash
     'main-XYZ98765.js',
   );
   assert.equal(extractWebBuildIdFromHtml('<html><body>empty</body></html>'), undefined);
+
+  assert.equal(
+    resolveCurrentDocumentUrl({ origin: 'http://127.0.0.1:4477', pathname: '/pier/' }),
+    'http://127.0.0.1:4477/pier/',
+  );
+  assert.equal(
+    resolveCurrentDocumentUrl({ origin: 'https://example.test', pathname: '/pier/demo/' }),
+    'https://example.test/pier/demo/',
+  );
 });
 
-test('tryAcquireAutoReloadLock enforces cooldown, burst guard, and storage failure fallback', () => {
+test('tryAcquireAutoReloadLock enforces permanent per-transition lock until boot clears it (P1-4)', () => {
   const storage = memoryStorage();
-  let clock = 100_000;
-  const now = () => clock;
 
-  assert.equal(tryAcquireAutoReloadLock('build-v2', { storage, now }), true);
+  assert.equal(tryAcquireAutoReloadLock('build-v1', 'build-v2', { storage }), true);
   assert.ok(storage.getItem(CHUNK_RELOAD_GUARD_KEY));
-  // Same build within 30s cooldown is blocked.
-  clock += 10_000;
-  assert.equal(tryAcquireAutoReloadLock('build-v2', { storage, now }), false);
-  // Different build after 5s minimum burst guard is allowed.
-  assert.equal(tryAcquireAutoReloadLock('build-v3', { storage, now }), true);
-  // Immediate back-to-back reload within 5s burst guard is blocked even for another buildId.
-  clock += 2_000;
-  assert.equal(tryAcquireAutoReloadLock('build-v4', { storage, now }), false);
-  // Same build after 30s cooldown expires is allowed again.
-  clock += 31_000;
-  assert.equal(tryAcquireAutoReloadLock('build-v3', { storage, now }), true);
+  // Repeated attempts for the same v1 -> v2 transition stay blocked permanently (no TTL expiry).
+  assert.equal(tryAcquireAutoReloadLock('build-v1', 'build-v2', { storage }), false);
+  assert.equal(tryAcquireAutoReloadLock('build-v1', 'build-v2', { storage }), false);
+
+  // Booting while STILL stuck on old build-v1 must NOT clear the transition lock.
+  clearAutoReloadLockOnBoot('build-v1', { storage });
+  assert.equal(tryAcquireAutoReloadLock('build-v1', 'build-v2', { storage }), false);
+
+  // Once the browser genuinely boots into build-v2, clearAutoReloadLockOnBoot clears the lock.
+  clearAutoReloadLockOnBoot('build-v2', { storage });
+  assert.equal(storage.getItem(CHUNK_RELOAD_GUARD_KEY), null);
+  assert.equal(tryAcquireAutoReloadLock('build-v2', 'build-v3', { storage }), true);
 
   // Disabled/unavailable storage fails closed to prevent reload loops.
-  assert.equal(tryAcquireAutoReloadLock('build-v5', { storage: null, now }), false);
-  assert.equal(tryAcquireAutoReloadLock('build-v5', { storage: throwingStorage(), now }), false);
+  assert.equal(tryAcquireAutoReloadLock('build-v3', 'build-v4', { storage: null }), false);
+  assert.equal(
+    tryAcquireAutoReloadLock('build-v3', 'build-v4', { storage: throwingStorage() }),
+    false,
+  );
 });
 
-test('loadWithChunkRecovery rethrows non-chunk errors untouched without fetching', async () => {
+test('loadWithChunkRecovery rethrows ordinary app errors untouched without fetching (P1-6)', async () => {
   let fetchCalls = 0;
   let reloadCalls = 0;
-  const appError = new TypeError("Cannot read properties of null (reading 'title')");
+  const appError = new Error('Invalid dynamically imported module configuration');
   await assert.rejects(
     loadWithChunkRecovery(
       async () => {
@@ -141,7 +172,8 @@ test('loadWithChunkRecovery rethrows non-chunk errors untouched without fetching
         reload: () => {
           reloadCalls += 1;
         },
-        retryDelayMs: 0,
+        hasUnsavedDrafts: () => false,
+        flushDrafts: () => {},
       },
     ),
     (err: unknown) => err === appError,
@@ -150,43 +182,14 @@ test('loadWithChunkRecovery rethrows non-chunk errors untouched without fetching
   assert.equal(reloadCalls, 0);
 });
 
-test('loadWithChunkRecovery reloads once on confirmed upgrade, then surfaces stale-build error', async () => {
+test('loadWithChunkRecovery skips auto-reload when unsaved ephemeral drafts exist (P1-1)', async () => {
   const storage = memoryStorage();
-  let clock = 50_000;
-  const now = () => clock;
   let reloadCalls = 0;
+  let flushed = 0;
   const upgradedHtml =
     '<html><head><meta name="pier-web-build" content="build-v2" /></head></html>';
   const fetchImpl = (async () => new Response(upgradedHtml, { status: 200 })) as typeof fetch;
 
-  // First hit triggers a single reload and stays pending so ErrorBoundary does not flash.
-  let settled = false;
-  const pending = loadWithChunkRecovery(
-    async () => {
-      throw new TypeError('Failed to fetch dynamically imported module: /assets/chunk-OLD.js');
-    },
-    {
-      currentBuildId: 'build-v1',
-      indexUrl: '/',
-      storage,
-      now,
-      fetchImpl,
-      reload: () => {
-        reloadCalls += 1;
-      },
-      retryDelayMs: 0,
-    },
-  ).finally(() => {
-    settled = true;
-  });
-
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(reloadCalls, 1);
-  assert.equal(settled, false);
-  void pending;
-
-  // Second hit within cooldown window must NOT reload again; it throws ChunkStaleError('stale-build').
-  clock += 5_000;
   await assert.rejects(
     loadWithChunkRecovery(
       async () => {
@@ -196,12 +199,81 @@ test('loadWithChunkRecovery reloads once on confirmed upgrade, then surfaces sta
         currentBuildId: 'build-v1',
         indexUrl: '/',
         storage,
-        now,
         fetchImpl,
         reload: () => {
           reloadCalls += 1;
         },
-        retryDelayMs: 0,
+        flushDrafts: () => {
+          flushed += 1;
+        },
+        hasUnsavedDrafts: () => true,
+      },
+    ),
+    (err: unknown) => {
+      assert.ok(err instanceof ChunkStaleError);
+      assert.equal(err.kind, 'stale-build');
+      assert.equal(err.hasUnsavedDrafts, true);
+      assert.equal(err.currentBuildId, 'build-v1');
+      assert.equal(err.latestBuildId, 'build-v2');
+      return true;
+    },
+  );
+  assert.equal(flushed, 1);
+  assert.equal(reloadCalls, 0);
+  assert.equal(storage.getItem(CHUNK_RELOAD_GUARD_KEY), null);
+});
+
+test('loadWithChunkRecovery reloads once, rejects if navigation is cancelled, and never loops (P1-4, P2-2)', async () => {
+  const storage = memoryStorage();
+  let reloadCalls = 0;
+  const upgradedHtml =
+    '<html><head><meta name="pier-web-build" content="build-v2" /></head></html>';
+  const fetchImpl = (async () => new Response(upgradedHtml, { status: 200 })) as typeof fetch;
+
+  // First hit triggers reload; if browser/beforeunload cancels navigation, timeout rejects cleanly.
+  await assert.rejects(
+    loadWithChunkRecovery(
+      async () => {
+        throw new TypeError('Failed to fetch dynamically imported module: /assets/chunk-OLD.js');
+      },
+      {
+        currentBuildId: 'build-v1',
+        indexUrl: '/',
+        storage,
+        fetchImpl,
+        reload: () => {
+          reloadCalls += 1;
+        },
+        reloadTimeoutMs: 25,
+        hasUnsavedDrafts: () => false,
+        flushDrafts: () => {},
+      },
+    ),
+    (err: unknown) => {
+      assert.ok(err instanceof ChunkStaleError);
+      assert.equal(err.kind, 'stale-build');
+      return true;
+    },
+  );
+  assert.equal(reloadCalls, 1);
+
+  // Second hit on the same v1 -> v2 transition must NEVER reload again (even after arbitrary time).
+  await assert.rejects(
+    loadWithChunkRecovery(
+      async () => {
+        throw new TypeError('Failed to fetch dynamically imported module: /assets/chunk-OLD.js');
+      },
+      {
+        currentBuildId: 'build-v1',
+        indexUrl: '/',
+        storage,
+        fetchImpl,
+        reload: () => {
+          reloadCalls += 1;
+        },
+        reloadTimeoutMs: 25,
+        hasUnsavedDrafts: () => false,
+        flushDrafts: () => {},
       },
     ),
     (err: unknown) => {
@@ -215,40 +287,17 @@ test('loadWithChunkRecovery reloads once on confirmed upgrade, then surfaces sta
   assert.equal(reloadCalls, 1);
 });
 
-test('loadWithChunkRecovery retries transient same-build failure once and never reloads', async () => {
+test('loadWithChunkRecovery surfaces chunk-load immediately on same-build failure without futile ESM retry (P1-2)', async () => {
   const storage = memoryStorage();
   let reloadCalls = 0;
   let attempts = 0;
   const sameHtml = '<html><head><meta name="pier-web-build" content="build-v1" /></head></html>';
   const fetchImpl = (async () => new Response(sameHtml, { status: 200 })) as typeof fetch;
 
-  const result = await loadWithChunkRecovery(
-    async () => {
-      attempts += 1;
-      if (attempts === 1) {
-        throw new TypeError('Failed to fetch dynamically imported module: /assets/chunk-TEMP.js');
-      }
-      return { ok: true };
-    },
-    {
-      currentBuildId: 'build-v1',
-      indexUrl: '/',
-      storage,
-      fetchImpl,
-      reload: () => {
-        reloadCalls += 1;
-      },
-      retryDelayMs: 0,
-    },
-  );
-  assert.deepEqual(result, { ok: true });
-  assert.equal(attempts, 2);
-  assert.equal(reloadCalls, 0);
-
-  // Persistent same-build failure surfaces ChunkStaleError('chunk-load') without reloading.
   await assert.rejects(
     loadWithChunkRecovery(
       async () => {
+        attempts += 1;
         throw new TypeError('Failed to fetch dynamically imported module: /assets/chunk-BROKEN.js');
       },
       {
@@ -259,7 +308,8 @@ test('loadWithChunkRecovery retries transient same-build failure once and never 
         reload: () => {
           reloadCalls += 1;
         },
-        retryDelayMs: 0,
+        hasUnsavedDrafts: () => false,
+        flushDrafts: () => {},
       },
     ),
     (err: unknown) => {
@@ -268,6 +318,7 @@ test('loadWithChunkRecovery retries transient same-build failure once and never 
       return true;
     },
   );
+  assert.equal(attempts, 1);
   assert.equal(reloadCalls, 0);
 });
 
@@ -293,10 +344,8 @@ test('daemon extractWebBuildId and createWebBuildIdReader cache and invalidate o
     '<html><head><meta name="pier-web-build" content="gen-0001" /></head></html>',
   );
   assert.equal(await reader(), 'gen-0001');
-  // Second read hits mtime/size cache.
   assert.equal(await reader(), 'gen-0001');
 
-  // Rebuilt index.html with updated content & mtime invalidates cache automatically.
   await writeFile(
     indexFile,
     '<html><head><meta name="pier-web-build" content="gen-0002-new" /></head></html>',
@@ -305,7 +354,6 @@ test('daemon extractWebBuildId and createWebBuildIdReader cache and invalidate o
   await utimes(indexFile, future, future);
   assert.equal(await reader(), 'gen-0002-new');
 
-  // Deleting index.html clears cached fingerprint.
   await rm(indexFile);
   assert.equal(await reader(), undefined);
 });

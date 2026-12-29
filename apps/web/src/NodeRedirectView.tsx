@@ -482,9 +482,10 @@ export function NodeRedirectView({
 
       {showProviders && (
         <AppErrorBoundary
-          variant="inline"
+          variant="modal"
           section="node-providers"
           resetKey={showProviders ? 1 : 0}
+          onDismiss={() => setShowProviders(false)}
         >
           <Suspense fallback={null}>
             <ProvidersDialog client={api} close={() => setShowProviders(false)} />

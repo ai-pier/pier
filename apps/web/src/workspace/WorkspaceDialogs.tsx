@@ -64,9 +64,21 @@ export function WorkspaceDialogs({
   const bridgeAssist = useCoordinatorAssistBridge();
   const resolvedAssist = onAssist ?? bridgeAssist;
   const dialogResetKey = `${shareTarget?.id ?? ''}:${showProtocol ? 1 : 0}:${showDevices ? 1 : 0}:${installDialog ?? ''}:${showProviders ? 1 : 0}`;
+  const dismissActiveDialog = () => {
+    if (shareTarget) onCloseShare();
+    if (showProtocol) onCloseProtocol();
+    if (showDevices) onCloseDevices();
+    if (installDialog) onCloseInstall();
+    if (showProviders) onCloseProviders();
+  };
   return (
     <>
-      <AppErrorBoundary variant="inline" section="workspace-dialogs" resetKey={dialogResetKey}>
+      <AppErrorBoundary
+        variant="modal"
+        section="workspace-dialogs"
+        resetKey={dialogResetKey}
+        onDismiss={dismissActiveDialog}
+      >
         <Suspense fallback={null}>
           {shareTarget && <ShareDialog client={api} session={shareTarget} close={onCloseShare} />}
 

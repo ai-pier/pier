@@ -16,7 +16,7 @@ import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { Approvals } from './Approvals.tsx';
 import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { Composer } from './Composer.tsx';
-import { preloadMarkdownEditor } from './MarkdownEditor.tsx';
+import { prewarmMarkdownEditor } from './MarkdownEditor.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { useLocale } from './i18n.tsx';
 import { useSessionMessageJump } from './useSessionMessageJump.ts';
@@ -75,7 +75,7 @@ export function SessionThreadPane({
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   useEffect(() => {
-    if (editorMarkdown && !deferRichEditor) void preloadMarkdownEditor();
+    if (editorMarkdown && !deferRichEditor) prewarmMarkdownEditor();
   }, [editorMarkdown, deferRichEditor]);
 
   const detail = useQuery({

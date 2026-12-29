@@ -225,16 +225,23 @@ try {
     );
     await writeFile(staging + '/.nojekyll', '');
   } else {
-    await writeFile(staging + '/index.html', page('src/main.tsx', 'src/app.css', iconHead));
+    const standardExtraHead =
+      basePrefix !== '/'
+        ? [iconHead, `<meta name="pier-base" content="${basePrefix}" />`].join('\n    ')
+        : iconHead;
+    await writeFile(
+      staging + '/index.html',
+      page('src/main.tsx', 'src/app.css', standardExtraHead),
+    );
     await mkdir(staging + '/vue', { recursive: true });
     await writeFile(
       staging + '/vue/index.html',
-      page('src/vue-preview.ts', 'src/vue-preview.css', iconHead),
+      page('src/vue-preview.ts', 'src/vue-preview.css', standardExtraHead),
     );
     await mkdir(staging + '/examples', { recursive: true });
     await writeFile(
       staging + '/examples/index.html',
-      page('src/main.tsx', 'src/app.css', iconHead).replace(
+      page('src/main.tsx', 'src/app.css', standardExtraHead).replace(
         /<title>.*?<\/title>/,
         '<title>AI Pier · 能力样板间</title>',
       ),
@@ -244,7 +251,7 @@ try {
       await mkdir(directory, { recursive: true });
       await writeFile(
         directory + '/index.html',
-        '<!doctype html><meta http-equiv="refresh" content="0;url=/examples/"><a href="/examples/">打开功能示例</a>',
+        `<!doctype html><meta http-equiv="refresh" content="0;url=${basePrefix}examples/"><a href="${basePrefix}examples/">打开功能示例</a>`,
       );
     }
   }

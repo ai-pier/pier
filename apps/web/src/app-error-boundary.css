@@ -109,6 +109,28 @@
   padding: 16px 12px;
 }
 
+/* Modal overlay boundary stays outside the .app-frame flex flow so .app-main is never compressed. */
+.pier-error-boundary.is-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  width: auto;
+  padding: 20px 16px;
+  background: var(--bg-overlay);
+}
+
+/* Docked side-pane boundary stays constrained to the right pane width and never squeezes the main thread. */
+.pier-error-boundary.is-side-pane {
+  flex: 0 0 clamp(300px, 34vw, 440px);
+  width: clamp(300px, 34vw, 440px);
+  max-width: 100%;
+  min-height: 0;
+  align-self: stretch;
+  padding: 20px 16px;
+  background: var(--bg-elevated);
+  border-left: 1px solid var(--border-default);
+}
+
 .pier-error-card {
   width: 100%;
   max-width: 440px;
@@ -200,6 +222,18 @@
   word-break: break-word;
   max-height: 160px;
   overflow: auto;
+}
+
+@media (max-width: 760px) {
+  .pier-error-boundary.is-side-pane {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    flex: none;
+    width: auto;
+    border-left: 0;
+    background: var(--bg-canvas);
+  }
 }
 
 @media (max-width: 640px) {

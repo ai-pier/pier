@@ -9,7 +9,7 @@ import {
   type Ref,
 } from 'react';
 import type { EditorHandoff, MarkdownEditorCodeMirrorProps } from './MarkdownEditorCodeMirror.tsx';
-import { loadWithChunkRecovery } from './chunk-recovery.ts';
+import { loadWithChunkRecovery, prewarmSafe } from './chunk-recovery.ts';
 
 export interface EditorHandle {
   focus(): void;
@@ -68,6 +68,11 @@ export function preloadMarkdownEditor(): Promise<CodeMirrorComponent> {
     },
   );
   return loadingCodeMirror;
+}
+
+/** Fire-and-forget prewarm for the CodeMirror chunk that never leaks unhandled rejections. */
+export function prewarmMarkdownEditor(): void {
+  prewarmSafe(preloadMarkdownEditor);
 }
 
 export function MarkdownEditor(props: MarkdownEditorProps) {

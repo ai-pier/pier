@@ -85,8 +85,14 @@ export function WorkspaceSidePane({
     onActivateSidePane(): void;
   }) {
   if (!open || entries.length === 0) return null;
+  const sidePaneResetKey = `${activeTabId ?? ''}:${currentSession?.id ?? ''}:${entries.length}`;
   return (
-    <AppErrorBoundary variant="inline" section="side-pane" resetKey={activeTabId ?? ''}>
+    <AppErrorBoundary
+      variant="side-pane"
+      section="side-pane"
+      resetKey={sidePaneResetKey}
+      onDismiss={onClose}
+    >
       <Suspense fallback={null}>
         <SidePaneHost
           open={open}

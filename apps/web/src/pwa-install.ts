@@ -511,7 +511,7 @@ function certTrustMarker(action: 'read' | 'set' | 'clear') {
     if (action === 'set') localStorage.setItem(CERT_PENDING_KEY, '1');
     else localStorage.removeItem(CERT_PENDING_KEY);
   } catch (error) {
-    if (!(error instanceof DOMException)) throw error;
+    console.debug('[ai-pier] PWA cert marker storage unavailable:', error);
   }
   return false;
 }
@@ -524,7 +524,7 @@ function standaloneWindowMarker(action: 'read' | 'set' | 'clear') {
     if (action === 'set') sessionStorage.setItem(STANDALONE_WINDOW_KEY, '1');
     else sessionStorage.removeItem(STANDALONE_WINDOW_KEY);
   } catch (error) {
-    if (!(error instanceof DOMException)) throw error;
+    console.debug('[ai-pier] PWA standalone marker storage unavailable:', error);
   }
   return false;
 }
