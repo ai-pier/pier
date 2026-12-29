@@ -14,6 +14,7 @@ import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import {
+  getDelegationForBinding,
   isExplicitlySettledMember,
   isFocusVisibleSession,
   model,
@@ -396,8 +397,7 @@ export function register(host: PierWebPluginHost) {
       scope.resolveSidebarPartition(m, allSessions, filterCtx);
     const suppressedFailureAttentionIds = new Set<string>();
     for (const [id, binding] of m.bindingBySession) {
-      const del = m.delegationByChild.get(id);
-      const scopedDel = del && del.matterId === binding.matterId ? del : undefined;
+      const scopedDel = getDelegationForBinding(m, binding);
       if (isExplicitlySettledMember(binding, scopedDel)) {
         suppressedFailureAttentionIds.add(id);
       }
@@ -423,7 +423,7 @@ export function register(host: PierWebPluginHost) {
     if (!workspace) return [];
     const m = model(workspace);
     const binding = m.bindingBySession.get(session.id);
-    const del = m.delegationByChild.get(session.id);
+    const del = getDelegationForBinding(m, binding, session.id);
     const isMuted =
       !!binding &&
       !isFocusVisibleSession(

@@ -10,6 +10,7 @@ import {
 import { Icon } from './Icon.tsx';
 import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
+  getDelegationForBinding,
   getMatterAncestors,
   isCoordinatorUnread,
   isFocusVisibleSession,
@@ -249,7 +250,7 @@ export function ParallelMatterTree({
           continue;
         }
         sessions += 1;
-        const del = matterModel.delegationByChild.get(b.sessionId);
+        const del = getDelegationForBinding(matterModel, b);
         const sRunning = isLiveRunning(s);
         const sAttention = isMatterSessionAttention(
           s,
@@ -573,7 +574,7 @@ export function ParallelMatterTree({
     for (const b of bindings) {
       const s = filteredById.get(b.sessionId);
       if (!s) continue;
-      const del = matterModel.delegationByChild.get(b.sessionId);
+      const del = getDelegationForBinding(matterModel, b);
       if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals, nowMs)) {
         activeBindings.push(b);
         focusVisibleIds.add(b.sessionId);
@@ -582,13 +583,13 @@ export function ParallelMatterTree({
       }
     }
 
-    // Resolve at most ONE canonical parent delegation per child session:
-    // `delegationByChild` already prioritizes live delegations over historical completed ones.
+    // Resolve at most ONE canonical parent delegation per child session within this matter:
+    // `delegationByMatterChild` already prioritizes live delegations over historical terminal ones.
     // Apply live edges first, then historical completed edges only if they never introduce a cycle.
     const parentEdgeByChild = new Map<string, MatterDelegation>();
     const candidateEdges: MatterDelegation[] = [];
     for (const b of bindings) {
-      const del = matterModel.delegationByChild.get(b.sessionId);
+      const del = getDelegationForBinding(matterModel, b);
       if (!del || del.status === 'cancelled') continue;
       if (del.supervisorSessionId === b.sessionId) continue;
       if (!bindingById.has(del.supervisorSessionId)) continue;

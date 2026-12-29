@@ -8,7 +8,7 @@ import {
   isLiveRunning,
   maxValidTimestampMs,
 } from './session-visibility.ts';
-import type { MatterModel } from './sidebar-model.ts';
+import { getDelegationForBinding, type MatterModel } from './sidebar-model.ts';
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const TIMER_EPSILON_MS = 50;
@@ -34,7 +34,7 @@ export function computeNextIdleFoldDelayMs(
     ) {
       continue;
     }
-    const del = matterModel.delegationByChild.get(sessionId);
+    const del = getDelegationForBinding(matterModel, binding);
     if (isLiveDelegation(del) || isExplicitlySettledMember(binding, del)) continue;
     const lastActivityMs = maxValidTimestampMs(session.updatedAt, binding.updatedAt);
     if (!Number.isFinite(lastActivityMs)) continue;

@@ -1,4 +1,5 @@
 import {
+  loadSettlementInputsSqlite,
   settleDelegationChildInSqliteTx,
   UNASSIGN_CANCEL_DEFAULT_SUMMARY,
 } from './store-delegation-settlement.ts';
@@ -2972,5 +2973,9 @@ export class MattersStore {
       globalMemoryCount: activeGlobal.length,
       globalMemoryRevision: this.getGlobalMemoryRevision(),
     };
+  }
+
+  loadSettlementInputsForSessions(sessionIds: readonly string[]) {
+    return loadSettlementInputsSqlite(this.db, sessionIds);
   }
 }

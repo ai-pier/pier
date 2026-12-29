@@ -9,6 +9,7 @@ import {
   COORDINATORS_SCOPE,
   collectActiveSubtreeIds,
   findRootMatterId,
+  getDelegationForBinding,
   isFocusVisibleSession,
   isLiveRunning,
   isMatterSessionAttention,
@@ -195,7 +196,7 @@ export function SidebarFilteredView({
           const aAlert = isMatterSessionAttention(
             a,
             ba,
-            matterModel.delegationByChild.get(a.id),
+            getDelegationForBinding(matterModel, ba, a.id),
             matterModel.needsHumanSessionIds,
             dismissals,
           )
@@ -204,7 +205,7 @@ export function SidebarFilteredView({
           const bAlert = isMatterSessionAttention(
             b,
             bb,
-            matterModel.delegationByChild.get(b.id),
+            getDelegationForBinding(matterModel, bb, b.id),
             matterModel.needsHumanSessionIds,
             dismissals,
           )
@@ -234,7 +235,7 @@ export function SidebarFilteredView({
               {matterMatches.map((s) => {
                 const b = matterModel.bindingBySession.get(s.id);
                 const m = b ? matterModel.matterById.get(b.matterId) : undefined;
-                const del = matterModel.delegationByChild.get(s.id);
+                const del = getDelegationForBinding(matterModel, b, s.id);
                 const muted =
                   Boolean(b) &&
                   !isFocusVisibleSession(
@@ -275,10 +276,12 @@ export function SidebarFilteredView({
   const boundMatches = filtered
     .filter((s) => matterModel.bindingBySession.has(s.id))
     .sort((a, b) => {
+      const ba = matterModel.bindingBySession.get(a.id);
+      const bb = matterModel.bindingBySession.get(b.id);
       const aAlert = isMatterSessionAttention(
         a,
-        matterModel.bindingBySession.get(a.id),
-        matterModel.delegationByChild.get(a.id),
+        ba,
+        getDelegationForBinding(matterModel, ba, a.id),
         matterModel.needsHumanSessionIds,
         dismissals,
       )
@@ -286,8 +289,8 @@ export function SidebarFilteredView({
         : 0;
       const bAlert = isMatterSessionAttention(
         b,
-        matterModel.bindingBySession.get(b.id),
-        matterModel.delegationByChild.get(b.id),
+        bb,
+        getDelegationForBinding(matterModel, bb, b.id),
         matterModel.needsHumanSessionIds,
         dismissals,
       )
@@ -341,7 +344,7 @@ export function SidebarFilteredView({
           {boundMatches.map((s) => {
             const b = matterModel.bindingBySession.get(s.id);
             const m = b ? matterModel.matterById.get(b.matterId) : undefined;
-            const del = matterModel.delegationByChild.get(s.id);
+            const del = getDelegationForBinding(matterModel, b, s.id);
             const muted =
               Boolean(b) &&
               !isFocusVisibleSession(

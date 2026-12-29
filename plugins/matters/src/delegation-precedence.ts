@@ -1,16 +1,46 @@
 import type { DelegationStatus, MatterDelegation, MatterSessionBinding } from './model.ts';
 
-const ISO_TIMESTAMP_PREFIX = /^\d{4}-\d{2}-\d{2}(?:T|$)/;
+const STRICT_ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):(\d{2}))?)?$/;
 
 /**
  * Parses an ISO-8601 timestamp strictly into epoch milliseconds.
- * Rejects non-ISO or malformed strings (returning `NaN`) so comparisons never silently degrade
- * into lexicographical string ordering.
+ * Rejects non-ISO strings, malformed components, and calendar overflows (such as `2026-02-30`
+ * or `2025-02-29`, which V8's `Date.parse` would silently roll forward into March) by
+ * round-tripping the parsed year/month/day through `Date.UTC`.
  */
 export function parseValidMatterTimestampMs(ts?: string | null): number {
   if (typeof ts !== 'string') return Number.NaN;
   const trimmed = ts.trim();
-  if (!ISO_TIMESTAMP_PREFIX.test(trimmed)) return Number.NaN;
+  const match = STRICT_ISO_TIMESTAMP_RE.exec(trimmed);
+  if (!match) return Number.NaN;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return Number.NaN;
+
+  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return Number.NaN;
+  }
+
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) return Number.NaN;
+    if (match[8] !== undefined) {
+      const tzHour = Number(match[8]);
+      const tzMinute = Number(match[9]);
+      if (tzHour > 23 || tzMinute > 59) return Number.NaN;
+    }
+  }
+
   const ms = Date.parse(trimmed);
   return Number.isFinite(ms) ? ms : Number.NaN;
 }

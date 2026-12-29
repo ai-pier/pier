@@ -58,16 +58,16 @@ function compactBinding(b: MatterSessionBinding): MatterSessionBinding {
 /**
  * Produces a UI-safe compact projection of `MatterWorkspaceSnapshot` for the sidebar/home
  * workbench (`?compact=1`). Every non-terminal delegation and every `worktreeManaged` delegation
- * is preserved, and the winning terminal delegation per `(supervisorSessionId, childSessionId)`
+ * is preserved, and the winning terminal delegation per `(matterId, supervisorSessionId, childSessionId)`
  * is selected via {@link pickPreferredDelegation} so sidebar tree nesting, badges, escalations,
- * history folding, and worktree actions stay 100% identical to the full snapshot.
+ * matter-scoped history folding, and worktree actions stay 100% identical to the full snapshot.
  */
 export function compactWorkspaceSnapshot(
   snapshot: MatterWorkspaceSnapshot,
 ): MatterWorkspaceSnapshot {
   const openDelegations: MatterDelegation[] = [];
   const worktreeTerminalById = new Map<string, MatterDelegation>();
-  const bestTerminalByPair = new Map<string, MatterDelegation>();
+  const bestTerminalByTuple = new Map<string, MatterDelegation>();
 
   for (const d of snapshot.delegations) {
     if (!isTerminalDelegation(d.status)) {
@@ -77,15 +77,18 @@ export function compactWorkspaceSnapshot(
     if (d.worktreeManaged) {
       worktreeTerminalById.set(d.id, compactTerminalDelegation(d));
     }
-    const pairKey = `${d.supervisorSessionId}\0${d.childSessionId}`;
-    bestTerminalByPair.set(pairKey, pickPreferredDelegation(bestTerminalByPair.get(pairKey), d));
+    const tupleKey = `${d.matterId}\0${d.supervisorSessionId}\0${d.childSessionId}`;
+    bestTerminalByTuple.set(
+      tupleKey,
+      pickPreferredDelegation(bestTerminalByTuple.get(tupleKey), d),
+    );
   }
 
   const compactDelegations: MatterDelegation[] = [
     ...openDelegations,
     ...worktreeTerminalById.values(),
   ];
-  for (const best of bestTerminalByPair.values()) {
+  for (const best of bestTerminalByTuple.values()) {
     if (!worktreeTerminalById.has(best.id)) {
       compactDelegations.push(compactTerminalDelegation(best));
     }

@@ -1,3 +1,4 @@
+import { loadSettlementInputsPostgres } from './store-delegation-settlement.ts';
 import {
   intakeSQL,
   coordinatorValues,
@@ -1158,6 +1159,11 @@ export class PostgresMattersStore
       globalMemoryCount: activeGlobal.length,
       globalMemoryRevision: await this.getGlobalMemoryRevision(),
     };
+  }
+
+  async loadSettlementInputsForSessions(sessionIds: readonly string[]) {
+    this.ensureOpen();
+    return loadSettlementInputsPostgres(this.db, this.tables, sessionIds);
   }
 
   async handoverCoordinator(

@@ -16,6 +16,7 @@ import {
 import {
   delegationShortLabel,
   delegationPillTone,
+  getDelegationForBinding,
   isSessionBusy,
   isFocusVisibleSession,
   summarizeSupervisedDelegations,
@@ -209,7 +210,8 @@ export function createSessionRows(
       onRowClick?: () => void;
     },
   ) {
-    const del = extra?.delegation ?? matterModel.delegationByChild.get(s.id);
+    const binding = matterModel.bindingBySession.get(s.id);
+    const del = extra?.delegation ?? getDelegationForBinding(matterModel, binding, s.id);
     const delLabel = del ? delegationShortLabel[del.status][isEn ? 'en' : 'zh'] : undefined;
     const escalatedList = matterModel.needsHumanByChild.get(s.id) ?? [];
     const primaryEsc = escalatedList[0];
@@ -322,7 +324,6 @@ export function createSessionRows(
           },
         }
       : undefined;
-    const binding = matterModel.bindingBySession.get(s.id);
     const isStandalone = !binding;
     const isMuted = Boolean(extra?.muted);
     const isBlockingDelegation = del?.status === 'active' || del?.status === 'waiting-approval';
@@ -394,7 +395,7 @@ export function createSessionRows(
     for (const b of visibleBindings) {
       const s = filteredById.get(b.sessionId);
       if (!s) continue;
-      const del = matterModel.delegationByChild.get(b.sessionId);
+      const del = getDelegationForBinding(matterModel, b);
       if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals, nowMs)) {
         activeBindings.push(b);
       } else {

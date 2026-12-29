@@ -92,15 +92,24 @@ export function createMatterAttentionFilter(
   store: MattersStoreLike,
 ): PluginAttentionFilter {
   return async (ctx) => {
-    const snapshot = await store.workspaceSnapshot();
+    if (ctx.sessionIds !== undefined && ctx.sessionIds.length === 0) {
+      return { suppressedFailureSessionIds: new Set<string>() };
+    }
+    const source =
+      ctx.sessionIds !== undefined
+        ? await store.loadSettlementInputsForSessions(ctx.sessionIds)
+        : await store.workspaceSnapshot();
     const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
     const activeMatterById = new Map<string, Matter>(
-      snapshot.matters.filter((m) => m.status === 'active').map((m) => [m.id, m]),
+      source.matters.filter((m) => m.status === 'active').map((m) => [m.id, m]),
     );
+    if (activeMatterById.size === 0 || source.bindings.length === 0) {
+      return { suppressedFailureSessionIds: new Set<string>() };
+    }
     const accessCache = new Map<string, boolean>();
     const delegationByPair = new Map<string, MatterDelegation>();
 
-    for (const delegation of snapshot.delegations) {
+    for (const delegation of source.delegations) {
       if (!activeMatterById.has(delegation.matterId)) continue;
       if (filterSet && !filterSet.has(delegation.childSessionId)) continue;
       const key = `${delegation.matterId}\0${delegation.childSessionId}`;
@@ -108,7 +117,7 @@ export function createMatterAttentionFilter(
     }
 
     const suppressedFailureSessionIds = new Set<string>();
-    for (const binding of snapshot.bindings) {
+    for (const binding of source.bindings) {
       if (binding.focused === false) continue;
       if (filterSet && !filterSet.has(binding.sessionId)) continue;
       const matter = activeMatterById.get(binding.matterId);

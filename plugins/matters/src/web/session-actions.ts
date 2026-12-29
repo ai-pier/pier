@@ -7,7 +7,7 @@ import {
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import { MattersClient } from '../client.ts';
-import type { MatterModel } from './sidebar-model.ts';
+import { getDelegationForBinding, type MatterModel } from './sidebar-model.ts';
 import type { MatterErrorTitle } from './web-errors.ts';
 
 export type SessionActions = ReturnType<typeof createSessionActions>;
@@ -259,7 +259,7 @@ export function createSessionActions({
       return items;
     }
 
-    const del = m.delegationByChild.get(s.id);
+    const del = getDelegationForBinding(m, binding);
     const isReviewing = del?.status === 'reviewing';
     const isActiveOrApproval = del?.status === 'active' || del?.status === 'waiting-approval';
     const isNeedsHuman = del?.status === 'needs-human';

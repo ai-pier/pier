@@ -102,27 +102,40 @@ export function registerAttentionRoutes(
           );
         }
       }
+      const candidateFailedSessionIds = [
+        ...new Set(
+          coreItems
+            .filter(
+              (item): item is AttentionItem & { sessionId: string } =>
+                item.reason === 'failed' && Boolean(item.sessionId),
+            )
+            .map((item) => item.sessionId),
+        ),
+      ];
       const suppressedFailureIds = new Set<string>();
-      for (const { pluginId, filter } of attentionFilters) {
-        try {
-          const result = await filter({
-            principal,
-            request: req,
-            ...(requestedIds !== undefined && { sessionIds: requestedIds }),
-          });
-          for (const sessionId of result?.suppressedFailureSessionIds ?? []) {
-            if (!requestedSet || requestedSet.has(sessionId)) {
-              suppressedFailureIds.add(sessionId);
+      if (candidateFailedSessionIds.length > 0 && attentionFilters.length > 0) {
+        const candidateFailedSet = new Set(candidateFailedSessionIds);
+        for (const { pluginId, filter } of attentionFilters) {
+          try {
+            const result = await filter({
+              principal,
+              request: req,
+              sessionIds: candidateFailedSessionIds,
+            });
+            for (const sessionId of result?.suppressedFailureSessionIds ?? []) {
+              if (candidateFailedSet.has(sessionId)) {
+                suppressedFailureIds.add(sessionId);
+              }
             }
+          } catch (err) {
+            req.log.warn(
+              {
+                plugin: pluginId,
+                code: err instanceof PierError ? err.code : 'attention_filter_failed',
+              },
+              'pier.plugin.attention_filter_failed',
+            );
           }
-        } catch (err) {
-          req.log.warn(
-            {
-              plugin: pluginId,
-              code: err instanceof PierError ? err.code : 'attention_filter_failed',
-            },
-            'pier.plugin.attention_filter_failed',
-          );
         }
       }
       const effectiveCoreItems = suppressedFailureIds.size

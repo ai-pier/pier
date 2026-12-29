@@ -6831,3 +6831,137 @@ test(
     assert.equal(await page.getByTestId('session-menu-item-archive').count(), 0);
   },
 );
+
+test(
+  'Track 98 R2 E2E: cross-matter newer delegation never masks current matter cancelled+failed state (zero alerts across /api/attention, global Attention tab, desktop rail dot, and 390px mobile badge)',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-track98-r2-cross-matter-'));
+    const mock = createReactiveMockAdapter(dir);
+    const nowIso = new Date().toISOString();
+
+    const leadRec = mock.addSession('R2 Cross-Matter Lead', { updatedAt: nowIso });
+    const crossMemberRec = mock.addSession('R2 Cross-Matter Cancelled Failed Member', {
+      activity: 'failed',
+      since: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const listed = (await client.list()).sessions;
+    const byNative = (nid: string) => listed.find((s) => s.nativeId === nid)!.id;
+
+    const leadId = byNative(leadRec.nativeId);
+    const crossMemberId = byNative(crossMemberRec.nativeId);
+
+    const matterA = await matters.createMatter({ title: 'R2 Previous Matter A' });
+    const matterB = await matters.createMatter({ title: 'R2 Current Matter B' });
+    await matters.assignSessionMatter(matterA.id, {
+      sessionId: leadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: crossMemberId,
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+
+    // Create a cancelled delegation in Matter B (at T0) and a NEWER completed delegation in Matter A (at T0 + 10m),
+    // and force Matter B's binding work_state='active' with binding.updated_at earlier than B's cancellation
+    // so the UI MUST resolve Matter B's cancelled delegation rather than being masked by Matter A's newer row.
+    const delB = await matters.createDelegation({
+      matterId: matterB.id,
+      supervisorSessionId: leadId,
+      childSessionId: crossMemberId,
+      goal: 'Matter B cancelled task',
+    });
+    await matters.updateDelegation(delB.id, { status: 'cancelled' });
+    const delA = await matters.createDelegation({
+      matterId: matterA.id,
+      supervisorSessionId: leadId,
+      childSessionId: crossMemberId,
+      goal: 'Matter A newer historical task',
+    });
+    await matters.updateDelegation(delA.id, { status: 'completed' });
+
+    const tBind = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const tCancelB = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    const tCompleteA = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+    db.prepare(
+      "UPDATE matter_sessions SET work_state = 'active', updated_at = ? WHERE session_id = ? AND matter_id = ?",
+    ).run(tBind, crossMemberId, matterB.id);
+    db.prepare('UPDATE matter_delegations SET updated_at = ?, completed_at = ? WHERE id = ?').run(
+      tCancelB,
+      tCancelB,
+      delB.id,
+    );
+    db.prepare('UPDATE matter_delegations SET updated_at = ?, completed_at = ? WHERE id = ?').run(
+      tCompleteA,
+      tCompleteA,
+      delA.id,
+    );
+    db.close();
+    await matters.updateMatter(matterB.id, { summary: 'Trigger workspace revision after DB seed' });
+
+    // 1. Daemon GET /api/attention must be 0.
+    const attn = await client.attention();
+    assert.equal(attn.total, 0);
+
+    // 2. Desktop Web UI: zero global Attention tab badge, zero desktop rail attention dot, folded in Matter B history.
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await page.getByTestId('matter-picker-btn').click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterB.id}"]`)
+      .click();
+    await waitFor(
+      async () =>
+        (await page.getByTestId('matter-picker-btn').getAttribute('data-active-matter-id')) ===
+        matterB.id,
+    );
+
+    // Member is folded in Matter B Completed & History, with zero alert badge anywhere on desktop.
+    await page.getByTestId('matter-history-toggle').getByText('1', { exact: true }).waitFor();
+    assert.equal(await page.locator(`[data-session-id="${crossMemberId}"]`).count(), 0);
+    assert.equal(await page.locator('.triage-tab', { hasText: '待介入' }).count(), 0);
+    assert.equal(await page.locator('.rail-dot.is-alert, .triage-dot.is-alert').count(), 0);
+
+    // 3. Mobile 390px viewport: zero alert badge on MobileTabBar.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(150);
+    assert.equal(
+      await page
+        .locator(
+          '[aria-label*="待处理"], [aria-label*="need attention"], .mobile-tab-badge.is-alert',
+        )
+        .count(),
+      0,
+    );
+  },
+);

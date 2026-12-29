@@ -103,6 +103,7 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   const needsHumanBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationsBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationByChild = new Map<string, MatterDelegation>();
+  const delegationByMatterChild = new Map<string, MatterDelegation>();
   for (const d of allDelegations) {
     if (d.status !== 'cancelled') {
       if (d.status === 'needs-human') {
@@ -123,6 +124,11 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
       d.childSessionId,
       pickPreferredDelegation(delegationByChild.get(d.childSessionId), d),
     );
+    const matterChildKey = `${d.matterId}\0${d.childSessionId}`;
+    delegationByMatterChild.set(
+      matterChildKey,
+      pickPreferredDelegation(delegationByMatterChild.get(matterChildKey), d),
+    );
   }
   return {
     activeMatters,
@@ -137,11 +143,34 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     needsHumanBySupervisor,
     delegationsBySupervisor,
     delegationByChild,
+    delegationByMatterChild,
     memoryCounts: mattersWorkspace?.memoryCounts ?? {},
   };
 }
 
 export type MatterModel = ReturnType<typeof model>;
+
+/**
+ * Resolves the canonical delegation for a session strictly scoped to its current matter binding
+ * (`(binding.matterId, binding.sessionId)`), preventing delegations from another matter from
+ * masking or overriding the current matter's terminal/live state.
+ */
+export function getDelegationForBinding(
+  m: Pick<MatterModel, 'delegationByChild'> & {
+    delegationByMatterChild?: ReadonlyMap<string, MatterDelegation>;
+  },
+  binding: Pick<MatterSessionBinding, 'matterId' | 'sessionId'> | undefined,
+  fallbackSessionId?: string,
+): MatterDelegation | undefined {
+  if (binding) {
+    if (m.delegationByMatterChild) {
+      return m.delegationByMatterChild.get(`${binding.matterId}\0${binding.sessionId}`);
+    }
+    const del = m.delegationByChild.get(binding.sessionId);
+    return del && del.matterId === binding.matterId ? del : undefined;
+  }
+  return fallbackSessionId ? m.delegationByChild.get(fallbackSessionId) : undefined;
+}
 
 export function findRootMatterId(m: MatterModel, matterId: string): string | undefined {
   if (!m.matterById.has(matterId)) return undefined;
@@ -225,7 +254,7 @@ export function computeSubtreeStats(
     const s = sessionMap.get(b.sessionId);
     if (!s) continue;
     sessions += 1;
-    const del = m.delegationByChild.get(b.sessionId);
+    const del = getDelegationForBinding(m, b);
     if (isLiveRunning(s)) running += 1;
     if (isMatterSessionAttention(s, b, del, m.needsHumanSessionIds, dismissals)) needsHuman += 1;
     if (isLiveDelegation(del)) activeDelegations += 1;
