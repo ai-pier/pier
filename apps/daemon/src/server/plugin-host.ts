@@ -151,6 +151,9 @@ export function createPluginHost(context: RoutingContext) {
       );
       return withRememberedPermission(sessionId, detail);
     },
+    readToolBody(sessionId, ref) {
+      return service.readToolBody(sessionId, ref);
+    },
     async readSessionConfiguration(sessionId) {
       const { session, provider, replySelection, canConfigureReply } = await service.read(
         sessionId,

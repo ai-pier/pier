@@ -3,6 +3,7 @@ import type { Session } from '@ai-pier/core';
 import type { MatterSessionRole } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import { CoordinatorsByMatterList } from './CoordinatorsByMatterList.tsx';
+import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
   STANDALONE_SCOPE,
   COORDINATORS_SCOPE,
@@ -23,6 +24,7 @@ export interface SidebarFilteredViewProps {
   search: string;
   triage: string;
   isEn: boolean;
+  catalogLoading?: boolean;
   dismissals?: Readonly<Record<string, string>>;
   activeFilter: EffectiveFilterScope;
   standaloneFilteredCount: number;
@@ -56,6 +58,7 @@ export function SidebarFilteredView({
   search,
   triage,
   isEn,
+  catalogLoading = false,
   dismissals,
   activeFilter,
   standaloneFilteredCount,
@@ -118,11 +121,15 @@ export function SidebarFilteredView({
       >
         {renderScopeBanner(summary, 'standalone')}
         {standaloneFilteredCount === 0 &&
-          renderScopeEmpty(
-            isEn
-              ? `No standalone sessions under ${filterLabel}.`
-              : `当前「${filterLabel}」下暂无独立会话`,
-          )}
+          (catalogLoading ? (
+            <MatterSessionsLoading isEn={isEn} />
+          ) : (
+            renderScopeEmpty(
+              isEn
+                ? `No standalone sessions under ${filterLabel}.`
+                : `当前「${filterLabel}」下暂无独立会话`,
+            )
+          ))}
       </div>
     );
   }
@@ -145,12 +152,15 @@ export function SidebarFilteredView({
             entries={visibleCoordinatorEntries}
             matterModel={matterModel}
             isEn={isEn}
+            loading={catalogLoading}
             showTopDivider={false}
             allowReorder={false}
             onMarkCoordinatorRead={onMarkCoordinatorRead}
             onJumpToMatter={onJumpToMatter}
             renderSessionItem={renderSessionItem}
           />
+        ) : catalogLoading ? (
+          <MatterSessionsLoading isEn={isEn} />
         ) : (
           renderScopeEmpty(
             isEn
@@ -206,6 +216,8 @@ export function SidebarFilteredView({
                 });
               })}
             </ul>
+          ) : catalogLoading ? (
+            <MatterSessionsLoading isEn={isEn} />
           ) : (
             renderScopeEmpty(
               isEn

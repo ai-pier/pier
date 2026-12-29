@@ -33,6 +33,7 @@ import {
   type MatterOrderMode,
 } from './matter-order.ts';
 import { CoordinatorSectionHeader } from './CoordinatorSectionHeader.tsx';
+import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
   SortableCoordinatorGroup,
   type CoordinatorMatterGroup,
@@ -44,6 +45,7 @@ export interface CoordinatorsByMatterListProps {
   rootMatters?: readonly Matter[];
   matterModel: MatterModel;
   isEn: boolean;
+  loading?: boolean;
   showTopDivider?: boolean;
   allowReorder?: boolean;
   onReorderMatters?(orderedIds: readonly string[]): Promise<void> | void;
@@ -78,6 +80,7 @@ export function CoordinatorsByMatterList({
   rootMatters,
   matterModel,
   isEn,
+  loading = false,
   showTopDivider = true,
   allowReorder = true,
   onReorderMatters,
@@ -258,9 +261,13 @@ export function CoordinatorsByMatterList({
       )}
 
       {entries.length === 0 ? (
-        <p className="matter-node-empty" data-testid="matter-coordinators-empty">
-          {isEn ? 'No active coordinator sessions yet.' : '当前各活跃事项暂无活跃主控会话'}
-        </p>
+        loading ? (
+          <MatterSessionsLoading isEn={isEn} />
+        ) : (
+          <p className="matter-node-empty" data-testid="matter-coordinators-empty">
+            {isEn ? 'No active coordinator sessions yet.' : '当前各活跃事项暂无活跃主控会话'}
+          </p>
+        )
       ) : groupByMatter ? (
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
           <SortableContext

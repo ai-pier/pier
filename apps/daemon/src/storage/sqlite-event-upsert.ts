@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { waitingSignature, type Agent, type Session } from '@ai-pier/core';
 import type { MarkBaselineCache } from '../mark-baseline-cache.ts';
 import {
+  isStaleCatalogUpsert,
   isWorkingActivityState as working,
   sessionSummaryHash as summaryHash,
   withStoredSessionMetadata,
@@ -101,6 +102,7 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
     const priorPayload = db
       .prepare('SELECT payload FROM local_catalog WHERE id=?')
       .get(session.id)?.payload;
+    if (isStaleCatalogUpsert(session, priorPayload)) return;
     const summarySession = withStoredSessionMetadata(session, priorPayload, old?.state);
     saveSummary(summarySession);
     const knownSource = Boolean(
@@ -146,4 +148,22 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
     ).run(new Date().toISOString());
     bumpCatalog();
   });
+}
+
+export function finishSqliteObservedDetail(
+  db: DatabaseSync,
+  session: Session,
+  staleSummary: boolean,
+  waitSig: string,
+  signature: string,
+): void {
+  if (staleSummary) {
+    db.prepare('UPDATE observed SET seen=1,pending=0,fresh=0,marks_resync=0 WHERE id=?').run(
+      session.id,
+    );
+    return;
+  }
+  db.prepare(
+    'UPDATE observed SET seen=1,pending=0,fresh=0,state=?,wait_signature=?,cwd=?,summary=?,marks_resync=0 WHERE id=?',
+  ).run(session.activity.state, waitSig, session.cwd, signature, session.id);
 }

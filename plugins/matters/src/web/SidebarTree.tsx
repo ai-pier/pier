@@ -29,6 +29,7 @@ import type { SidebarScope } from './sidebar-scope.ts';
 import type { SessionActions } from './session-actions.ts';
 import { createSessionRows } from './SidebarSessions.tsx';
 import { CoordinatorsByMatterList } from './CoordinatorsByMatterList.tsx';
+import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import { SidebarFilteredView } from './SidebarFilteredView.tsx';
 import { ParallelMatterTree } from './ParallelMatterTree.tsx';
 import { StandaloneMatterHint, countActiveStandaloneSessions } from './StandaloneMatterHint.tsx';
@@ -73,6 +74,7 @@ export function SidebarTree(props: SidebarProps) {
     triage,
     isEn,
     hasActiveFilter,
+    loading,
     clearFilters,
     search,
     grouped,
@@ -120,6 +122,7 @@ export function SidebarTree(props: SidebarProps) {
   const hostState = host.getState();
   const canAccessDirectory = hostState.principalRole !== 'user';
   const allSessions = hostState.sessions;
+  const catalogLoading = Boolean(loading) && allSessions.length === 0;
   const allById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
   const filteredById = useMemo(() => new Map(filtered.map((s) => [s.id, s])), [filtered]);
   const scopedById = useMemo(
@@ -274,6 +277,7 @@ export function SidebarTree(props: SidebarProps) {
     filteredById,
     effectiveScope,
     buildMatterSessionLists,
+    catalogLoading,
   );
 
   if (grouped) return null;
@@ -423,6 +427,9 @@ export function SidebarTree(props: SidebarProps) {
 
   function renderCoordinatorsView() {
     if (visibleCoordinatorEntries.length === 0) {
+      if (catalogLoading) {
+        return <MatterSessionsLoading isEn={isEn} />;
+      }
       return (
         <p className="matter-node-empty" data-testid="matter-coordinators-empty">
           {isEn ? 'No active coordinator sessions yet.' : '当前各活跃事项暂无主控会话'}
@@ -435,6 +442,7 @@ export function SidebarTree(props: SidebarProps) {
         rootMatters={rootMatters}
         matterModel={matterModel}
         isEn={isEn}
+        loading={catalogLoading}
         onReorderMatters={reorderMatters}
         onMarkCoordinatorRead={markCoordinatorRead}
         onJumpToMatter={handleJumpToMatter}
@@ -746,6 +754,7 @@ export function SidebarTree(props: SidebarProps) {
           search={search}
           triage={triage}
           isEn={isEn}
+          catalogLoading={catalogLoading}
           dismissals={dismissals}
           activeFilter={activeFilter}
           standaloneFilteredCount={standaloneFilteredCount}
@@ -757,9 +766,13 @@ export function SidebarTree(props: SidebarProps) {
         />
       ) : effectiveScope === STANDALONE_SCOPE ? (
         standaloneFilteredCount === 0 ? (
-          <p className="matter-node-empty">
-            {isEn ? 'No standalone sessions.' : '当前没有未归属事项的独立会话'}
-          </p>
+          catalogLoading ? (
+            <MatterSessionsLoading isEn={isEn} />
+          ) : (
+            <p className="matter-node-empty">
+              {isEn ? 'No standalone sessions.' : '当前没有未归属事项的独立会话'}
+            </p>
+          )
         ) : null
       ) : effectiveScope === COORDINATORS_SCOPE ? (
         renderCoordinatorsView()
@@ -776,6 +789,7 @@ export function SidebarTree(props: SidebarProps) {
           dismissals={dismissals}
           coordReadAt={coordReadAt}
           isEn={isEn}
+          catalogLoading={catalogLoading}
           revealRequest={revealRequest}
           onRevealConsumed={() => setRevealRequest(null)}
           open={open}

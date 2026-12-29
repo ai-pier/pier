@@ -268,6 +268,7 @@ export function register(host: PierWebPluginHost) {
     scope.focusCreated(result);
   }
   function createSession(matterId: string, role: MatterSessionRole) {
+    scope.cancelPendingAutoSelect();
     open('');
     host.openNewSession({
       enableMcp: true,
@@ -592,6 +593,8 @@ export function register(host: PierWebPluginHost) {
       const currentSelected = host.getState().selectedSessionId;
       if (currentSelected) {
         recordSessionForScope(currentSelected);
+      } else {
+        scope.flushPendingAutoSelect();
       }
       syncCoordReadCursors();
     }

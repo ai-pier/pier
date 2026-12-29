@@ -1,6 +1,7 @@
 import type { Session } from '@ai-pier/core';
 import { waitingSignature } from '@ai-pier/core';
 import {
+  isStaleCatalogUpsert,
   isWorkingActivityState,
   sessionSummaryHash,
   withStoredSessionMetadata,
@@ -47,15 +48,7 @@ export async function upsertPostgresCatalogSessionInTx(
   deps: PostgresUpsertCatalogDeps,
   session: Session,
 ): Promise<void> {
-  const {
-    tx,
-    batch,
-    tables,
-    isSessionVisible,
-    saveSummaryInTx,
-    announceSummaryInTx,
-    bumpCatalogInTx,
-  } = deps;
+  const { tx, batch, tables, isSessionVisible, announceSummaryInTx, bumpCatalogInTx } = deps;
   if (!isSessionVisible(session.id, session.cwd)) return;
   const prevRes = await tx.query<ObservedRow>(
     `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh
@@ -79,11 +72,35 @@ export async function upsertPostgresCatalogSessionInTx(
       }
     : undefined;
   const priorCat = await tx.query<{ payload: unknown }>(
-    `SELECT payload FROM ${tables.localCatalog} WHERE id = $1`,
+    `SELECT payload FROM ${tables.localCatalog} WHERE id = $1 FOR UPDATE`,
     [session.id],
   );
+  if (isStaleCatalogUpsert(session, priorCat.rows[0]?.payload)) return;
   const summarySession = withStoredSessionMetadata(session, priorCat.rows[0]?.payload, old?.state);
-  await saveSummaryInTx(tx, summarySession);
+  // Atomic monotonic conditional upsert eliminates first-insert concurrency races when
+  // two transactions simultaneously observe zero prior rows for the same session ID.
+  const upsertRes = await tx.query(
+    `INSERT INTO ${tables.localCatalog} (id, payload) VALUES ($1, $2::jsonb)
+     ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload
+     WHERE ${tables.localCatalog}.payload <> EXCLUDED.payload
+       AND (
+         CASE
+           WHEN (${tables.localCatalog}.payload->>'updatedAt') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+            AND (EXCLUDED.payload->>'updatedAt') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+           THEN (${tables.localCatalog}.payload->>'updatedAt')::timestamptz
+                <= (EXCLUDED.payload->>'updatedAt')::timestamptz
+           ELSE TRUE
+         END
+       )`,
+    [summarySession.id, JSON.stringify(summarySession)],
+  );
+  if ((upsertRes.rowCount ?? 0) === 0) {
+    const currentCat = await tx.query<{ payload: unknown }>(
+      `SELECT payload FROM ${tables.localCatalog} WHERE id = $1`,
+      [session.id],
+    );
+    if (isStaleCatalogUpsert(session, currentCat.rows[0]?.payload)) return;
+  }
   const sourceRes = await tx.query<{ agent: string }>(
     `SELECT agent FROM ${tables.sources} WHERE agent = $1`,
     [summarySession.agent],

@@ -32,6 +32,7 @@ export function registerCreateRoutes(
     providerStore,
     events,
     directory,
+    observer,
     principals,
     requireAdmin,
     localCreation,
@@ -263,16 +264,20 @@ export function registerCreateRoutes(
         if (effectiveSettings) {
           sessionSummaryProjector.recordSelection(receipt.sessionId, effectiveSettings);
         }
-        await notifySessionCreated({
-          sessionId: receipt.sessionId,
-          agent: rest.agent,
-          cwd: rest.cwd,
-          requestId: rest.requestId,
-          pierMcp,
-          pluginData,
-          ...(sourceSessionId && { sourceSessionId }),
-          ...(lineageKind && { lineageKind }),
-        });
+        try {
+          await notifySessionCreated({
+            sessionId: receipt.sessionId,
+            agent: rest.agent,
+            cwd: rest.cwd,
+            requestId: rest.requestId,
+            pierMcp,
+            pluginData,
+            ...(sourceSessionId && { sourceSessionId }),
+            ...(lineageKind && { lineageKind }),
+          });
+        } finally {
+          observer.hintSession(receipt.sessionId);
+        }
       }
       return receipt;
     },

@@ -12,11 +12,16 @@ import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 
 const catalogReconciliationInterval = 120_000;
+const lockContentionBackoffMs = 150;
 
 /** Reconcile independent native writers even when nobody has a browser tab open. */
 export class NativeObserver {
   private readonly hints = new Set<string>();
+  private readonly createdHints = new Set<string>();
   private readonly liveHints = new Map<string, 'session' | 'messages'>();
+  private urgentHint = false;
+  private lockBackoffUntil = 0;
+  private initialReconcilePublished = false;
   private hintTimer?: NodeJS.Timeout;
   private timer?: NodeJS.Timeout;
   private scheduledFor = 0;
@@ -135,6 +140,15 @@ export class NativeObserver {
   wake() {
     this.schedule(0);
   }
+  /** Hint that a local session was just created or updated so the observer publishes it immediately. */
+  hintSession(sessionId: string) {
+    if (this.closed || !sessionId || parseRemote(sessionId)) return;
+    this.hints.add(sessionId);
+    this.createdHints.add(sessionId);
+    this.urgentHint = true;
+    const backoff = Math.max(0, this.lockBackoffUntil - Date.now());
+    this.schedule(backoff);
+  }
   private async recordText(id: string, sample: NativeLiveText) {
     try {
       const source = await this.service.resolveObservedScope(id);
@@ -171,31 +185,64 @@ export class NativeObserver {
                 needsScan = false;
               }
             }
-            this.schedule(needsScan ? 150 : Math.max(200, this.catalogDue - Date.now()));
+            const backoff = Math.max(0, this.lockBackoffUntil - Date.now());
+            const delayMs =
+              backoff > 0
+                ? backoff
+                : this.urgentHint
+                  ? 0
+                  : needsScan
+                    ? 150
+                    : Math.max(200, this.catalogDue - Date.now());
+            this.schedule(delayMs);
           })();
         });
     }, delay);
     this.timer.unref();
   }
+  private isCatalogReady(work: { reconciledAt: number }): boolean {
+    return (
+      this.initialReconcilePublished &&
+      work.reconciledAt > 0 &&
+      (typeof this.service.hasCompletedCatalogScan !== 'function' ||
+        this.service.hasCompletedCatalogScan())
+    );
+  }
   private async collect() {
     const locked = await this.store.withCollectorLock(async () => {
+      this.lockBackoffUntil = 0;
       const hints = new Set(this.hints);
+      const createdHints = new Set(this.createdHints);
       this.hints.clear();
+      this.createdHints.clear();
+      this.urgentHint = false;
       const initialWork = await this.store.catalogWork();
       const initialNow = Date.now();
+      const needsInitialReconcileForHints =
+        !this.initialReconcilePublished && createdHints.size > 0;
       const initialDue =
+        needsInitialReconcileForHints ||
         initialWork.requested > initialWork.completed ||
         initialNow - initialWork.reconciledAt >= catalogReconciliationInterval ||
         initialNow >= this.catalogDue;
-      // Ownership inventory is a publication fence, not a later catalog clean-up.
-      // Run it before publishing native updates whenever a catalog scan is actually due,
-      // without forcing a full cross-source scan on every 150ms known-session hint.
+      // Cold-start full reconcile (when hints arrive before the first reconcile of this instance)
+      // and ownership inventory are publication fences, not later clean-ups.
+      // Normal warm restarts without created hints still reuse durable `reconciledAt` ('indexed').
       let initialExcluded: ReadonlySet<string> | undefined;
       let catalogRan = false;
-      if (this.service.ownershipEnabled && initialDue) {
-        initialExcluded = await this.publishCatalog(initialWork);
+      if (
+        (needsInitialReconcileForHints ||
+          initialWork.reconciledAt === 0 ||
+          this.service.ownershipEnabled) &&
+        initialDue
+      ) {
+        initialExcluded = await this.publishCatalog(initialWork, {
+          forceReconcile: needsInitialReconcileForHints || initialWork.reconciledAt === 0,
+        });
         catalogRan = true;
       }
+      const postInitialWork = catalogRan ? await this.store.catalogWork() : initialWork;
+      let catalogReady = this.isCatalogReady(postInitialWork);
       // When a catalog scan is already due (even with ownership disabled), defer publishNative
       // until after publishCatalog refreshes observed visibility/cwd so moved-out sessions
       // cannot leak queued transitions, while still letting known-session hints (which verify
@@ -204,18 +251,57 @@ export class NativeObserver {
         await this.store.publishNative();
       }
       const attempted = new Set<string>();
+      const unknownHints: string[] = [];
       let hasUnknownHint = false;
+      let forceReconcileHint = false;
       let hasExcludedHint = false;
       for (const id of hints) {
         if (this.closed) return;
         if (parseRemote(id)) continue;
         if (!(await this.store.known(id))) {
-          if (!initialExcluded?.has(id)) hasUnknownHint = true;
+          if (!initialExcluded?.has(id)) unknownHints.push(id);
           continue;
         }
         attempted.add(id);
-        await this.collectSession(id);
+        await this.collectSession(id, catalogReady);
         if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
+      }
+      for (const id of unknownHints) {
+        if (this.closed) return;
+        if (!catalogReady) {
+          hasUnknownHint = true;
+          if (createdHints.has(id) || !this.initialReconcilePublished) forceReconcileHint = true;
+          continue;
+        }
+        const outcome = await this.upsertHintedSession(id);
+        if (outcome === 'upserted') {
+          attempted.add(id);
+          await this.collectSession(id, catalogReady);
+          if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
+        } else if (outcome === 'excluded') {
+          // Confirmed excluded: skip collectSession (no 2nd lookup).
+          // Only trigger reconcile purge if a stale visible entry was previously known in the store.
+          attempted.add(id);
+          if (await this.store.known(id)) {
+            hasExcludedHint = true;
+            forceReconcileHint = true;
+          }
+        } else if (outcome === 'stale') {
+          if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
+          if (createdHints.has(id)) {
+            hasUnknownHint = true;
+            forceReconcileHint = true;
+          }
+        } else if (this.service.hasPendingVisibilityExclusion(id)) {
+          attempted.add(id);
+          if (await this.store.known(id)) {
+            hasExcludedHint = true;
+            forceReconcileHint = true;
+          }
+        } else {
+          hasUnknownHint = true;
+          if (createdHints.has(id)) forceReconcileHint = true;
+        }
       }
       const work = await this.store.catalogWork();
       const now = Date.now();
@@ -230,7 +316,8 @@ export class NativeObserver {
         newRequest ||
         (!catalogRan && (initialDue || dueAfterHints))
       ) {
-        await this.publishCatalog(work);
+        await this.publishCatalog(work, { forceReconcile: forceReconcileHint });
+        catalogReady = this.isCatalogReady(await this.store.catalogWork());
       }
       // Catalog discovery may have made queued transitions for a new session publishable.
       await this.store.publishNative();
@@ -241,19 +328,26 @@ export class NativeObserver {
       );
       for (const id of pending) {
         if (this.closed) return;
-        await this.collectSession(id);
+        await this.collectSession(id, catalogReady);
       }
     });
     if (!locked.acquired) {
+      // Keep pending hints intact so nothing is lost while backing off cleanly instead of 0ms spinning.
+      this.urgentHint = false;
+      this.lockBackoffUntil = Date.now() + lockContentionBackoffMs;
       this.catalogDue = Date.now() + this.interval;
     }
   }
-  private async publishCatalog(work: {
-    requested: number;
-    completed: number;
-    reconciledAt: number;
-  }): Promise<ReadonlySet<string>> {
+  private async publishCatalog(
+    work: {
+      requested: number;
+      completed: number;
+      reconciledAt: number;
+    },
+    options?: { forceReconcile?: boolean },
+  ): Promise<ReadonlySet<string>> {
     const reconcile =
+      options?.forceReconcile === true ||
       work.requested > work.completed ||
       Date.now() - work.reconciledAt >= catalogReconciliationInterval;
     const mode = reconcile ? 'reconcile' : 'indexed';
@@ -304,6 +398,9 @@ export class NativeObserver {
         isRevoked: (id, cwd) => this.service.revokedRecord(id, cwd),
       },
     );
+    if (mode === 'reconcile') {
+      this.initialReconcilePublished = true;
+    }
     this.log.debug(
       {
         mode,
@@ -316,11 +413,81 @@ export class NativeObserver {
     );
     return excludedIds;
   }
-  private async collectSession(id: string) {
+  private isWriteFenceValid(
+    fence: ReturnType<PierService['captureVisibilityFence']> | undefined,
+    id: string,
+    cwd: string,
+  ): boolean {
+    if (this.closed) return false;
+    if (
+      fence &&
+      typeof this.service.isVisibilityFenceValid === 'function' &&
+      !this.service.isVisibilityFenceValid(fence, id, cwd)
+    ) {
+      return false;
+    }
+    return !this.service.hasPendingVisibilityExclusion(id) && this.service.visibleRecord(id, cwd);
+  }
+  private async upsertHintedSession(
+    id: string,
+  ): Promise<'upserted' | 'excluded' | 'stale' | 'missing'> {
+    const hasStatusApi = typeof this.service.lookupSessionSummaryStatus === 'function';
+    if (!hasStatusApi && typeof this.service.lookupSessionSummary !== 'function') {
+      return 'missing';
+    }
+    try {
+      const fence =
+        typeof this.service.captureVisibilityFence === 'function'
+          ? this.service.captureVisibilityFence(id)
+          : undefined;
+      const result = hasStatusApi
+        ? await this.service.lookupSessionSummaryStatus(id)
+        : await this.service
+            .lookupSessionSummary(id)
+            .then((session) =>
+              session ? ({ status: 'found', session } as const) : ({ status: 'stale' } as const),
+            );
+      if (result.status !== 'found') return result.status;
+      const { session } = result;
+      if (this.closed) return 'upserted';
+      // Zero-await write boundary right before upsertCatalogSession.
+      if (
+        (!this.service.ownershipEnabled && !this.isWriteFenceValid(fence, id, session.cwd)) ||
+        this.service.hasPendingVisibilityExclusion(id) ||
+        !this.service.visibleRecord(session.id, session.cwd)
+      ) {
+        return 'excluded';
+      }
+      await this.store.upsertCatalogSession(session);
+      return 'upserted';
+    } catch (error) {
+      this.log.debug(
+        { session: id, code: failureCode(error) },
+        'pier.events.hint_lookup_unavailable',
+      );
+      return 'missing';
+    }
+  }
+  private async collectSession(id: string, catalogReady = false) {
     try {
       const started = performance.now();
       const work = await this.store.historyWork(id);
+      const fence =
+        typeof this.service.captureVisibilityFence === 'function'
+          ? this.service.captureVisibilityFence(id)
+          : undefined;
       const { detail, history } = await this.service.readObserved(id, work);
+      if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+      if (catalogReady) {
+        const alreadyKnown = await this.store.known(id);
+        // Zero-await boundary right before upsertCatalogSession after `await store.known(id)`.
+        if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+        if (!alreadyKnown) {
+          await this.store.upsertCatalogSession(detail.session);
+          // Zero-await boundary right before store.detail after `await upsertCatalogSession`.
+          if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+        }
+      }
       await this.store.detail(detail, history, work);
       this.log.debug(
         {
