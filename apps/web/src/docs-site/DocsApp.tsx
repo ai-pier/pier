@@ -13,6 +13,7 @@ import {
   mergeDocCatalog,
   mergeDocGroups,
   mergeQuickStartTabs,
+  resolveDocSlugAlias,
   sanitizeDocsOverlay,
   sanitizeImagesBaseUrl,
   type DocNavItem,
@@ -65,9 +66,10 @@ function parseHashRoute(
   }
   const match = /^docs\/([a-z0-9-]+)(?:#(.+))?$/i.exec(raw);
   if (match) {
-    const candidate = match[1].toLowerCase() as DocSlug;
-    if (knownDocs.has(candidate) || allowPendingSlug) {
-      return { page: 'docs', slug: candidate, archTab: 'layers', anchor: match[2] };
+    const rawSlug = match[1].toLowerCase() as DocSlug;
+    const resolvedSlug = allowPendingSlug ? rawSlug : resolveDocSlugAlias(rawSlug, knownDocs);
+    if (knownDocs.has(resolvedSlug) || allowPendingSlug) {
+      return { page: 'docs', slug: resolvedSlug, archTab: 'layers', anchor: match[2] };
     }
   }
   return { page: 'home', slug: 'quick-start', archTab: 'layers' };
@@ -155,8 +157,13 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
 
   useEffect(() => {
     if (overlayStatus === 'loading') return;
-    if (route.page === 'docs' && !mergedDocBySlug.has(route.slug)) {
-      setRoute(parseHashRoute(mergedDocBySlug, false));
+    if (route.page === 'docs') {
+      const resolved = resolveDocSlugAlias(route.slug, mergedDocBySlug);
+      if (resolved !== route.slug && mergedDocBySlug.has(resolved)) {
+        setRoute((prev) => ({ ...prev, slug: resolved }));
+      } else if (!mergedDocBySlug.has(route.slug)) {
+        setRoute(parseHashRoute(mergedDocBySlug, false));
+      }
     }
   }, [overlayStatus, route.page, route.slug, mergedDocBySlug]);
 
@@ -211,11 +218,12 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   const navigateDoc = useCallback(
     (slug: DocSlug, anchor?: string) => {
       setMobileNavOpen(false);
+      const resolvedSlug = resolveDocSlugAlias(slug, mergedDocBySlug);
       const nextHash = `#docs/${slug}${anchor ? `#${anchor}` : ''}`;
       history.pushState(null, '', `${base}?lang=${locale}${nextHash}`);
-      setRoute({ page: 'docs', slug, archTab: 'layers', anchor });
+      setRoute({ page: 'docs', slug: resolvedSlug, archTab: 'layers', anchor });
     },
-    [base, locale],
+    [base, locale, mergedDocBySlug],
   );
 
   const isPendingOverlayDoc =

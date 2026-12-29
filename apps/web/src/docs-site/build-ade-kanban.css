@@ -10,11 +10,12 @@
 }
 
 .ade-kb-toolbar,
-.ade-kb-toolbar-left {
+.ade-kb-toolbar-left,
+.ade-kb-toolbar-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   flex-wrap: wrap;
 }
 
@@ -30,7 +31,7 @@
 
 .ade-kb-count {
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 
 .ade-kb-filter-btn {
@@ -74,6 +75,11 @@
   background: var(--tone-attention-bg);
 }
 
+.ade-kb-col.is-drop-target {
+  border-color: var(--dot-running);
+  box-shadow: 0 0 0 2px var(--tone-running-bg);
+}
+
 .ade-kb-col-head {
   display: flex;
   align-items: center;
@@ -86,7 +92,8 @@
   margin-left: auto;
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--ink-muted);
+  font-weight: 600;
+  color: var(--ink-secondary);
 }
 
 .ade-kb-col-body {
@@ -115,7 +122,7 @@
   justify-content: space-between;
   gap: 6px;
   font-size: 11px;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 
 .ade-kb-runtime {
@@ -123,6 +130,7 @@
   padding: 1px 6px;
   border-radius: 5px;
   background: var(--bg-subtle);
+  color: var(--ink-primary);
 }
 
 .ade-kb-title {
@@ -158,7 +166,7 @@
   gap: 5px;
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 
 .ade-kb-approve-btn {
@@ -173,7 +181,7 @@
   padding: 16px 10px;
   text-align: center;
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 
 .ade-kb-health {
@@ -246,7 +254,7 @@
 .ade-overlay-tag {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 
 .ade-overlay-head h4 {

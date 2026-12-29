@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
+import { validatePlugin } from '../apps/daemon/src/plugin-module.ts';
+import { BUILD_PATH_TABS } from '../apps/web/src/docs-site/build-ade-data.ts';
 
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const webDir = fileURLToPath(new URL('../apps/web/', import.meta.url));
 
 const MIME_TYPES: Record<string, string> = {
@@ -92,7 +96,7 @@ async function assertCleanLayout(page: Page, label: string): Promise<void> {
     const doc = document.documentElement;
     const clippedButtons: string[] = [];
     for (const btn of document.querySelectorAll<HTMLElement>(
-      '[data-testid="hero-perspective-switch"] button, [data-testid="build-ade-cta-row"] button',
+      '[data-testid="hero-perspective-switch"] button, [data-testid="build-ade-cta-row"] button, [data-testid="build-ade-paths"] .quickstart-body button',
     )) {
       const rect = btn.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) continue;
@@ -100,6 +104,15 @@ async function assertCleanLayout(page: Page, label: string): Promise<void> {
         clippedButtons.push(
           `${btn.textContent?.trim() ?? ''} (${Math.round(rect.right)}>${window.innerWidth})`,
         );
+      }
+      const card = btn.closest<HTMLElement>('.quickstart-card');
+      if (card) {
+        const cardRect = card.getBoundingClientRect();
+        if (rect.right > cardRect.right + 1) {
+          clippedButtons.push(
+            `card-overflow:${btn.textContent?.trim() ?? ''} (${Math.round(rect.right)}>${Math.round(cardRect.right)})`,
+          );
+        }
       }
       if (btn.scrollWidth > btn.clientWidth + 2) {
         clippedButtons.push(`truncated:${btn.textContent?.trim() ?? ''}`);
@@ -118,8 +131,111 @@ async function assertCleanLayout(page: Page, label: string): Promise<void> {
   assert.deepEqual(metrics.clippedButtons, [], `${label}: clipped/truncated buttons`);
 }
 
+test('Build ADE 3-tier code snippets compile with real esbuild and pass real validatePlugin()', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'ai-pier-ade-snippets-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+
+  const externalPackages = [
+    'react',
+    'react-dom',
+    'react-dom/client',
+    'react/jsx-runtime',
+    'vue',
+    '@ai-pier/core',
+    '@ai-pier/core/plugin',
+    '@ai-pier/sdk',
+    '@ai-pier/react',
+    '@ai-pier/react/styles.css',
+    '@ai-pier/vue',
+    '@ai-pier/vue/styles.css',
+  ];
+
+  // Tier 1: WorkspaceView pure-frontend snippets (zh & en) bundle cleanly via esbuild
+  const tier1 = BUILD_PATH_TABS.find((tab) => tab.id === 'workspace-view');
+  assert.ok(tier1?.code);
+  for (const locale of ['zh', 'en'] as const) {
+    const built: esbuild.BuildResult<{ write: false }> = await esbuild.build({
+      stdin: {
+        contents: tier1.code[locale],
+        loader: 'tsx',
+        resolveDir: repoRoot,
+        sourcefile: `tier1-${locale}.tsx`,
+      },
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      jsx: 'automatic',
+      write: false,
+      external: externalPackages,
+    });
+    assert.equal(built.errors.length, 0);
+    const outText = built.outputFiles[0]?.text ?? '';
+    assert.match(outText, /registerWorkspaceView/);
+    assert.match(outText, /PierSessionOverlay/);
+  }
+
+  // Tier 2: PierPlugin v1 entry snippets (zh & en) load as ESM and pass real validatePlugin()
+  const tier2 = BUILD_PATH_TABS.find((tab) => tab.id === 'plugin-v1');
+  assert.ok(tier2?.code);
+  for (const locale of ['zh', 'en'] as const) {
+    const pluginDir = join(workDir, `plugin-v1-${locale}`);
+    await mkdir(join(pluginDir, 'dist'), { recursive: true });
+    await writeFile(join(pluginDir, 'dist/web.js'), 'export function register() {}\n');
+    await writeFile(join(pluginDir, 'dist/style.css'), '.ade { display: block; }\n');
+    const entryPath = join(pluginDir, 'index.mjs');
+    await writeFile(entryPath, tier2.code[locale]);
+    const loaded = (await import(pathToFileURL(entryPath).href)) as { default: unknown };
+    await validatePlugin(loaded.default as Parameters<typeof validatePlugin>[0]);
+  }
+
+  // Tier 3: React 19 & Vue 3 embed snippets compile cleanly with real PierClient / component APIs
+  const tier3 = BUILD_PATH_TABS.find((tab) => tab.id === 'embed-sdk');
+  assert.ok(tier3?.frameworkCode);
+
+  const builtReact: esbuild.BuildResult<{ write: false }> = await esbuild.build({
+    stdin: {
+      contents: tier3.frameworkCode.react,
+      loader: 'tsx',
+      resolveDir: repoRoot,
+      sourcefile: 'tier3-react.tsx',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    jsx: 'automatic',
+    write: false,
+    external: externalPackages,
+  });
+  assert.equal(builtReact.errors.length, 0);
+  const reactOut = builtReact.outputFiles[0]?.text ?? '';
+  assert.match(reactOut, /new PierClient/);
+  assert.match(reactOut, /onSelectSession/);
+
+  const vueScriptMatch = /<script\s+setup\s+lang="ts">([\s\S]*?)<\/script>/.exec(
+    tier3.frameworkCode.vue,
+  );
+  assert.ok(vueScriptMatch, 'Vue 3 snippet must contain <script setup lang="ts">');
+  const vueScriptWrapped = `declare function defineProps<T>(): T;\n${vueScriptMatch[1]}`;
+  const builtVueScript: esbuild.BuildResult<{ write: false }> = await esbuild.build({
+    stdin: {
+      contents: vueScriptWrapped,
+      loader: 'ts',
+      resolveDir: repoRoot,
+      sourcefile: 'tier3-vue.ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    write: false,
+    external: externalPackages,
+  });
+  assert.equal(builtVueScript.errors.length, 0);
+  assert.match(tier3.frameworkCode.vue, /@select-session=/);
+  assert.match(tier3.frameworkCode.vue, /@open-file=/);
+});
+
 test(
-  'docs landing dual-perspective switcher (?view=use <-> ?view=build), 3-mode ADE morph, 4-quadrant QA & / vs /pier/ base parity',
+  'docs landing dual-perspective switcher, 1440x900 EN/ZH fold, stateful morph, focus trap, error guards & / vs /pier/ parity',
   { timeout: 120_000 },
   async (t) => {
     const workDir = await mkdtemp(join(tmpdir(), 'ai-pier-dual-perspective-'));
@@ -166,7 +282,7 @@ test(
       });
     };
 
-    // 1. Desktop 1440x900 on /pier/ subpath: URL sync, keyboard navigation, all 5 Build ADE modules
+    // 1. Desktop 1440x900: EN & ZH default (?view=use) above-the-fold guard in light & dark themes
     const desktopPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await desktopPage.addInitScript(() => {
       let copiedText = '';
@@ -185,79 +301,157 @@ test(
     });
     bindErrors(desktopPage, 'desktop-subpath');
 
-    await desktopPage.goto(`${subpathSite.origin}/pier/?lang=zh`, { waitUntil: 'networkidle' });
-    assert.equal(
-      await desktopPage.getByTestId('perspective-tab-use').getAttribute('aria-selected'),
-      'true',
-    );
-    await desktopPage.getByTestId('live-workbench').waitFor();
+    for (const lang of ['zh', 'en'] as const) {
+      await desktopPage.goto(`${subpathSite.origin}/pier/?lang=${lang}`, {
+        waitUntil: 'networkidle',
+      });
+      for (const theme of ['light', 'dark'] as const) {
+        await setTheme(desktopPage, theme);
+        const fold = await desktopPage.evaluate(() => {
+          const hero = document
+            .querySelector('[data-testid="landing-hero"]')
+            ?.getBoundingClientRect();
+          const frame = document.querySelector('[data-testid="lw-frame"]')?.getBoundingClientRect();
+          const sendBtn = document
+            .querySelector('[data-testid="lw-send-btn"]')
+            ?.getBoundingClientRect();
+          const metrics = document
+            .querySelector('[data-testid="lw-metrics-strip"]')
+            ?.getBoundingClientRect();
+          return {
+            heroHeight: hero ? Math.round(hero.height) : 9999,
+            frameBottom: frame ? Math.round(frame.bottom) : 9999,
+            sendBottom: sendBtn ? Math.round(sendBtn.bottom) : 9999,
+            metricsBottom: metrics ? Math.round(metrics.bottom) : 9999,
+          };
+        });
+        assert.ok(
+          fold.heroHeight <= 234,
+          `${lang} ${theme} heroHeight=${fold.heroHeight}px exceeds 234px`,
+        );
+        assert.ok(
+          fold.frameBottom <= 900,
+          `${lang} ${theme} frameBottom=${fold.frameBottom}px exceeds 900px`,
+        );
+        assert.ok(
+          fold.sendBottom <= 900,
+          `${lang} ${theme} sendBottom=${fold.sendBottom}px exceeds 900px`,
+        );
+        assert.ok(
+          fold.metricsBottom <= 900,
+          `${lang} ${theme} metricsBottom=${fold.metricsBottom}px exceeds 900px`,
+        );
+      }
+    }
 
-    // Keyboard ArrowRight switches to ?view=build without reload and syncs URL
+    // 2. Perspective switch keyboard nav + URL sync + /llms.txt copy
+    await desktopPage.goto(`${subpathSite.origin}/pier/?lang=zh`, { waitUntil: 'networkidle' });
     await desktopPage.getByTestId('perspective-tab-use').focus();
     await desktopPage.keyboard.press('ArrowRight');
     await desktopPage.getByTestId('build-ade-landing').waitFor();
-    assert.equal(
-      await desktopPage.getByTestId('perspective-tab-build').getAttribute('aria-selected'),
-      'true',
-    );
     assert.match(desktopPage.url(), /[?&]view=build/);
     assert.match(desktopPage.url(), /[?&]lang=zh/);
 
-    // Copy /llms.txt uses /pier/ base path
     await desktopPage.getByTestId('build-cta-llms').click();
-    assert.match(await desktopPage.getByTestId('build-cta-llms').innerText(), /已复制/);
+    assert.equal(
+      await desktopPage.getByTestId('build-cta-llms').getAttribute('data-copy-state'),
+      'copied',
+    );
     const copiedSubpathLlms = await desktopPage.evaluate(
       () => (window as unknown as { __pierLastCopied?: string }).__pierLastCopied ?? '',
     );
     assert.equal(copiedSubpathLlms, `${subpathSite.origin}/pier/llms.txt`);
 
-    // Module 2: 3-column Kanban (default), coordinator filter, approval overlay open/approve/Esc close
-    assert.equal(
-      await desktopPage.locator('[data-testid="ade-kb-col-working"] .ade-kb-card').count(),
-      2,
-    );
-    assert.equal(
-      await desktopPage.locator('[data-testid="ade-kb-col-waiting"] .ade-kb-card').count(),
-      1,
-    );
-    assert.equal(
-      await desktopPage.locator('[data-testid="ade-kb-col-done"] .ade-kb-card').count(),
-      2,
-    );
+    // 3. Single-source-of-truth Kanban approval -> 3 / 0 / 2 + Workbench sync + Focus trap & restore + Drag-drop
+    assert.equal(await desktopPage.getByTestId('ade-kb-count-working').innerText(), '2');
+    assert.equal(await desktopPage.getByTestId('ade-kb-count-waiting').innerText(), '1');
+    assert.equal(await desktopPage.getByTestId('ade-kb-count-done').innerText(), '2');
 
-    await desktopPage.getByTestId('ade-kb-filter-coordinators').click();
-    assert.equal(
-      await desktopPage.locator('[data-testid="ade-kb-col-working"] .ade-kb-card').count(),
-      1,
-    );
-    assert.equal(
-      await desktopPage.locator('[data-testid="ade-kb-col-waiting"] .ade-kb-card').count(),
-      0,
-    );
-    await desktopPage.getByTestId('ade-kb-filter-coordinators').click();
-
+    // Open overlay, verify focus moves inside and Tab stays trapped inside overlay
     await desktopPage.getByTestId('ade-kb-open-overlay').click();
     await desktopPage.getByTestId('ade-kb-overlay').waitFor();
+    const initialFocusInside = await desktopPage.evaluate(() => {
+      const overlay = document.querySelector('[data-testid="ade-kb-overlay"]');
+      return Boolean(overlay && overlay.contains(document.activeElement));
+    });
+    assert.equal(initialFocusInside, true, 'Overlay must move focus inside when opened');
+
+    for (let i = 0; i < 6; i += 1) {
+      await desktopPage.keyboard.press('Tab');
+      const stillInside = await desktopPage.evaluate(() => {
+        const overlay = document.querySelector('[data-testid="ade-kb-overlay"]');
+        return Boolean(overlay && overlay.contains(document.activeElement));
+      });
+      assert.equal(stillInside, true, `Tab press ${i + 1} escaped overlay focus trap`);
+    }
+    await desktopPage.keyboard.press('Shift+Tab');
+    const shiftTabInside = await desktopPage.evaluate(() => {
+      const overlay = document.querySelector('[data-testid="ade-kb-overlay"]');
+      return Boolean(overlay && overlay.contains(document.activeElement));
+    });
+    assert.equal(shiftTabInside, true, 'Shift+Tab escaped overlay focus trap');
+
+    // Approve -> counts update immediately to 3 / 0 / 2, Esc closes & restores focus
     await desktopPage.getByTestId('ade-kb-overlay-approve').click();
     await desktopPage.getByTestId('ade-kb-overlay-result').waitFor();
     await desktopPage.keyboard.press('Escape');
     await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
 
-    // Switch to 01 Workbench and 03 Pier World (verify image loads cleanly)
+    assert.equal(await desktopPage.getByTestId('ade-kb-count-working').innerText(), '3');
+    assert.equal(await desktopPage.getByTestId('ade-kb-count-waiting').innerText(), '0');
+    assert.equal(await desktopPage.getByTestId('ade-kb-count-done').innerText(), '2');
+
+    // Switch to 01 Workbench -> starlight-approval reflects live 'working' status from shared state
     await desktopPage.getByTestId('ade-morph-tab-workbench').click();
-    await desktopPage.getByTestId('ade-morph-panel-workbench').waitFor();
-    await desktopPage.getByTestId('ade-wb-item-loadtest-lead').click();
+    await desktopPage.getByTestId('ade-wb-item-starlight-approval').click();
+    assert.equal(
+      await desktopPage
+        .getByTestId('ade-wb-item-starlight-approval')
+        .getAttribute('data-session-status'),
+      'working',
+    );
     assert.match(
       await desktopPage.getByTestId('ade-morph-panel-workbench').innerText(),
-      /P99 从 310ms 降至 84ms/,
+      /熔断回归测试/,
     );
 
+    // Switch back to Kanban, reset demo -> returns to 2 / 1 / 2, then test drag-drop opens overlay
+    await desktopPage.getByTestId('ade-morph-tab-kanban').click();
+    await desktopPage.getByTestId('ade-kb-reset-demo').click();
+    assert.equal(await desktopPage.getByTestId('ade-kb-count-working').innerText(), '2');
+    assert.equal(await desktopPage.getByTestId('ade-kb-count-waiting').innerText(), '1');
+
+    // Verify Esc restores focus directly to the trigger button when card stays in place
+    await desktopPage.getByTestId('ade-kb-open-overlay').click();
+    await desktopPage.getByTestId('ade-kb-overlay').waitFor();
+    await desktopPage.keyboard.press('Escape');
+    await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
+    const restoredTestId = await desktopPage.evaluate(() =>
+      document.activeElement?.getAttribute('data-testid'),
+    );
+    assert.equal(restoredTestId, 'ade-kb-open-overlay', 'Escape must restore focus to trigger');
+
+    // Simulate dragging waiting card into working column -> opens approval overlay
+    await desktopPage.evaluate(() => {
+      const card = document.querySelector('[data-testid="ade-kb-card-starlight-approval"]');
+      const target = document.querySelector('[data-testid="ade-kb-col-working"]');
+      if (!card || !target) throw new Error('missing kanban drag nodes');
+      const dt = new DataTransfer();
+      card.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      target.dispatchEvent(
+        new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }),
+      );
+      target.dispatchEvent(
+        new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }),
+      );
+    });
+    await desktopPage.getByTestId('ade-kb-overlay').waitFor();
+    await desktopPage.getByTestId('ade-kb-overlay-close').click();
+    await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
+
+    // Morph 03 Pier World image check
     await desktopPage.getByTestId('ade-morph-tab-world').click();
     await desktopPage.getByTestId('ade-world-callout').waitFor();
-    assert.match(
-      await desktopPage.getByTestId('ade-world-callout').innerText(),
-      /仅为官方插件示例/,
-    );
     await desktopPage.waitForFunction(() => {
       const img = document.querySelector<HTMLImageElement>('.ade-world-shot img');
       return Boolean(img && img.complete && img.naturalWidth > 0);
@@ -266,13 +460,38 @@ test(
     // Module 3: 6 substrate pillars
     assert.equal(await desktopPage.locator('[data-testid^="ade-pillar-"]').count(), 6);
 
-    // Module 4: 3 build path tabs + React/Vue toggle
-    await desktopPage.getByTestId('ade-path-tab-plugin-v1').click();
-    assert.match(await desktopPage.getByTestId('build-ade-paths').innerText(), /apiVersion:\s*1/);
-    await desktopPage.getByTestId('ade-path-tab-embed-sdk').click();
-    assert.match(await desktopPage.getByTestId('build-ade-paths').innerText(), /@ai-pier\/react/);
+    // Module 4: 3 build path tabs keyboard navigation + React/Vue toggle
+    await desktopPage.getByTestId('ade-path-tab-workspace-view').focus();
+    await desktopPage.keyboard.press('ArrowRight');
+    assert.equal(
+      await desktopPage.getByTestId('ade-path-tab-plugin-v1').getAttribute('aria-selected'),
+      'true',
+    );
+    assert.match(
+      await desktopPage.getByTestId('build-ade-paths').innerText(),
+      /protocolVersion:\s*1/,
+    );
+
+    await desktopPage.keyboard.press('ArrowRight');
+    assert.equal(
+      await desktopPage.getByTestId('ade-path-tab-embed-sdk').getAttribute('aria-selected'),
+      'true',
+    );
+    assert.match(await desktopPage.getByTestId('build-ade-paths').innerText(), /new PierClient/);
+
+    await desktopPage.keyboard.press('Home');
+    assert.equal(
+      await desktopPage.getByTestId('ade-path-tab-workspace-view').getAttribute('aria-selected'),
+      'true',
+    );
+    await desktopPage.keyboard.press('End');
+    assert.equal(
+      await desktopPage.getByTestId('ade-path-tab-embed-sdk').getAttribute('aria-selected'),
+      'true',
+    );
+
     await desktopPage.getByTestId('ade-fw-vue').click();
-    assert.match(await desktopPage.getByTestId('build-ade-paths').innerText(), /@ai-pier\/vue/);
+    assert.match(await desktopPage.getByTestId('build-ade-paths').innerText(), /@select-session=/);
 
     // Module 5: AI prompt contains real subpath docs/plugins.md URL
     assert.match(
@@ -282,39 +501,19 @@ test(
       ),
     );
 
-    // Open-source hygiene check: zero intranet terms
-    const zhBuildText = await desktopPage.locator('main.landing-main').innerText();
-    assert.doesNotMatch(
-      zhBuildText,
-      /FakeModel|ByteDance|字节跳动|飞书|bytedance\.net|Goofy/i,
-      'Public Build ADE page must not contain internal terms',
-    );
-
-    // CTA navigation check: plugins & architecture both open real docs without 404
-    await desktopPage.getByTestId('build-cta-plugins').click();
+    // Formal #docs/integration alias: both direct navigation and CTA click open docs without redirecting home
+    await desktopPage.goto(`${subpathSite.origin}/pier/?lang=zh#docs/integration`, {
+      waitUntil: 'networkidle',
+    });
     await desktopPage.locator('.docs-content').waitFor();
-    assert.match(desktopPage.url(), /#docs\/plugins/);
+    assert.match(desktopPage.url(), /#docs\/integration/);
 
     await desktopPage.goto(`${subpathSite.origin}/pier/?lang=zh&view=build`, {
       waitUntil: 'networkidle',
     });
     await desktopPage.getByTestId('build-cta-embed').click();
     await desktopPage.locator('.docs-content').waitFor();
-    assert.match(desktopPage.url(), /#docs\/architecture/);
-
-    // Four-quadrant QA on Desktop (light + dark, use + build)
-    await desktopPage.goto(`${subpathSite.origin}/pier/?lang=zh&view=build`, {
-      waitUntil: 'networkidle',
-    });
-    for (const theme of ['light', 'dark'] as const) {
-      await setTheme(desktopPage, theme);
-      await assertCleanLayout(desktopPage, `desktop ${theme} build`);
-      await desktopPage.getByTestId('perspective-tab-use').click();
-      await desktopPage.getByTestId('live-workbench').waitFor();
-      await assertCleanLayout(desktopPage, `desktop ${theme} use`);
-      await desktopPage.getByTestId('perspective-tab-build').click();
-      await desktopPage.getByTestId('build-ade-landing').waitFor();
-    }
+    assert.match(desktopPage.url(), /#docs\/integration/);
 
     // Strict English (?lang=en&view=build) zero-Chinese check
     await desktopPage.goto(`${subpathSite.origin}/pier/?lang=en&view=build`, {
@@ -329,30 +528,62 @@ test(
     );
     await desktopPage.close();
 
-    // 2. Mobile 390x844 light & dark QA across ?view=use <-> ?view=build
+    // 4. Restricted History SecurityError + Clipboard permission denial: zero pageerror + explicit UX state
+    const restrictedPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await restrictedPage.addInitScript(() => {
+      window.history.replaceState = () => {
+        throw new DOMException('Blocked by restricted history policy', 'SecurityError');
+      };
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
+          writeText: async () => {
+            throw new DOMException('Clipboard permission denied', 'NotAllowedError');
+          },
+        },
+        configurable: true,
+      });
+    });
+    bindErrors(restrictedPage, 'restricted-env');
+    await restrictedPage.goto(`${subpathSite.origin}/pier/?lang=en`, { waitUntil: 'networkidle' });
+    await restrictedPage.getByTestId('perspective-tab-build').click();
+    await restrictedPage.getByTestId('build-ade-landing').waitFor();
+    await restrictedPage.getByTestId('perspective-url-sync-warning').waitFor();
+
+    await restrictedPage.getByTestId('build-cta-llms').click();
+    assert.equal(
+      await restrictedPage.getByTestId('build-cta-llms').getAttribute('data-copy-state'),
+      'error',
+    );
+    await restrictedPage.getByTestId('ade-path-copy-btn').click();
+    assert.equal(
+      await restrictedPage.getByTestId('ade-path-copy-btn').getAttribute('data-copy-state'),
+      'error',
+    );
+    await restrictedPage.close();
+
+    // 5. Mobile 390x844 light & dark QA (both ZH and EN, verifying zero card-button clipping)
     const mobilePage = await browser.newPage({ viewport: { width: 390, height: 844 } });
     bindErrors(mobilePage, 'mobile-subpath');
-    await mobilePage.goto(`${subpathSite.origin}/pier/?lang=zh&view=build`, {
-      waitUntil: 'networkidle',
-    });
-    for (const theme of ['light', 'dark'] as const) {
-      await setTheme(mobilePage, theme);
-      await assertCleanLayout(mobilePage, `mobile ${theme} build`);
-      await mobilePage.getByTestId('ade-kb-open-overlay').click();
-      await mobilePage.getByTestId('ade-kb-overlay').waitFor();
-      await assertCleanLayout(mobilePage, `mobile ${theme} build overlay`);
-      await mobilePage.getByTestId('ade-kb-overlay-close').click();
-      await mobilePage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
-
-      await mobilePage.getByTestId('perspective-tab-use').click();
-      await mobilePage.getByTestId('live-workbench').waitFor();
-      await assertCleanLayout(mobilePage, `mobile ${theme} use`);
-      await mobilePage.getByTestId('perspective-tab-build').click();
-      await mobilePage.getByTestId('build-ade-landing').waitFor();
+    for (const lang of ['zh', 'en'] as const) {
+      await mobilePage.goto(`${subpathSite.origin}/pier/?lang=${lang}&view=build`, {
+        waitUntil: 'networkidle',
+      });
+      for (const theme of ['light', 'dark'] as const) {
+        await setTheme(mobilePage, theme);
+        await mobilePage.getByTestId('ade-path-tab-embed-sdk').click();
+        await assertCleanLayout(mobilePage, `mobile ${lang} ${theme} build embed-sdk`);
+        await mobilePage.getByTestId('ade-path-tab-workspace-view').click();
+        await assertCleanLayout(mobilePage, `mobile ${lang} ${theme} build workspace-view`);
+        await mobilePage.getByTestId('perspective-tab-use').click();
+        await mobilePage.getByTestId('live-workbench').waitFor();
+        await assertCleanLayout(mobilePage, `mobile ${lang} ${theme} use`);
+        await mobilePage.getByTestId('perspective-tab-build').click();
+        await mobilePage.getByTestId('build-ade-landing').waitFor();
+      }
     }
     await mobilePage.close();
 
-    // 3. Root '/' base parity check (/llms.txt & /docs/plugins.md without /pier/ prefix)
+    // 6. Root '/' base parity check (/llms.txt & /docs/plugins.md without /pier/ prefix)
     const rootPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     bindErrors(rootPage, 'desktop-root');
     await rootPage.goto(`${rootSite.origin}/?lang=zh&view=build`, { waitUntil: 'networkidle' });

@@ -1,22 +1,12 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UiLocale } from '../i18n.tsx';
 import { PERSPECTIVE_TABS, type LandingPerspective } from './build-ade-data.ts';
+import { syncUrlSearchParam } from './docs-browser-utils.ts';
 
 export function readPerspectiveFromUrl(): LandingPerspective {
   if (typeof window === 'undefined') return 'use';
   const raw = new URLSearchParams(window.location.search).get('view')?.trim().toLowerCase();
   return raw === 'build' ? 'build' : 'use';
-}
-
-export function syncPerspectiveToUrl(next: LandingPerspective): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const url = new URL(window.location.href);
-    url.searchParams.set('view', next);
-    window.history.replaceState(null, '', url);
-  } catch {
-    /* ignore history restrictions */
-  }
 }
 
 export function HeroPerspectiveSwitcher({
@@ -31,12 +21,25 @@ export function HeroPerspectiveSwitcher({
   onSelect: (next: LandingPerspective) => void;
 }) {
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [urlSyncError, setUrlSyncError] = useState<string | null>(null);
 
   useEffect(() => {
-    const onPopState = () => onSelect(readPerspectiveFromUrl());
+    const onPopState = () => {
+      setUrlSyncError(null);
+      onSelect(readPerspectiveFromUrl());
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, [onSelect]);
+
+  const commitSelection = useCallback(
+    (next: LandingPerspective) => {
+      onSelect(next);
+      const syncResult = syncUrlSearchParam('view', next);
+      setUrlSyncError(syncResult.ok ? null : syncResult.reason);
+    },
+    [onSelect],
+  );
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent, index: number) => {
@@ -49,11 +52,10 @@ export function HeroPerspectiveSwitcher({
       if (nextIdx === null) return;
       event.preventDefault();
       const next = PERSPECTIVE_TABS[nextIdx].id;
-      onSelect(next);
-      syncPerspectiveToUrl(next);
+      commitSelection(next);
       tabRefs.current[nextIdx]?.focus();
     },
-    [onSelect],
+    [commitSelection],
   );
 
   return (
@@ -79,10 +81,7 @@ export function HeroPerspectiveSwitcher({
               tabIndex={active ? 0 : -1}
               data-testid={`perspective-tab-${tab.id}`}
               className={'hero-perspective-tab' + (active ? ' is-active' : '')}
-              onClick={() => {
-                onSelect(tab.id);
-                syncPerspectiveToUrl(tab.id);
-              }}
+              onClick={() => commitSelection(tab.id)}
               onKeyDown={(e) => handleKeyDown(e, idx)}
             >
               <span className="hero-perspective-tab-full">{tab.label[locale]}</span>
@@ -91,6 +90,17 @@ export function HeroPerspectiveSwitcher({
           );
         })}
       </div>
+      {urlSyncError && (
+        <p
+          className="hero-perspective-sync-note"
+          role="status"
+          data-testid="perspective-url-sync-warning"
+        >
+          {isEn
+            ? 'URL sync unavailable in this restricted context; switched in-page.'
+            : '当前受限环境无法写入地址栏参数，已在页内完成视角切换。'}
+        </p>
+      )}
     </div>
   );
 }

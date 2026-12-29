@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
 import {
@@ -8,7 +8,10 @@ import {
   type MorphModeId,
   type MorphSessionItem,
 } from './build-ade-data.ts';
+import { BuildAdeApprovalOverlay } from './BuildAdeApprovalOverlay.tsx';
 import { resolveDocImageUrl, type DocsOverlayManifest } from './catalog.ts';
+
+const APPROVAL_SESSION_ID = 'starlight-approval';
 
 export function BuildAdeMorphDemo({
   locale,
@@ -25,25 +28,70 @@ export function BuildAdeMorphDemo({
 }) {
   const [mode, setMode] = useState<MorphModeId>('kanban');
   const [onlyCoordinators, setOnlyCoordinators] = useState(false);
+  const [sessions, setSessions] = useState<readonly MorphSessionItem[]>(() => MORPH_SESSIONS);
   const [selectedWbId, setSelectedWbId] = useState<string>(MORPH_SESSIONS[0].id);
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [approvalOutcome, setApprovalOutcome] = useState<'pending' | 'approved' | 'followed-up'>(
     'pending',
   );
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [dragOverWorking, setDragOverWorking] = useState(false);
 
-  useEffect(() => {
-    if (!overlayOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOverlayOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastTriggerRef = useRef<HTMLElement | null>(null);
+  const wasOverlayOpenRef = useRef(false);
+
+  const closeOverlay = useCallback(() => {
+    setOverlayOpen(false);
+  }, []);
+
+  const openOverlay = useCallback((trigger?: HTMLElement | null) => {
+    lastTriggerRef.current =
+      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    setOverlayOpen(true);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (wasOverlayOpenRef.current && !overlayOpen) {
+      const target = lastTriggerRef.current;
+      if (target && target.isConnected) {
+        target.focus();
+      } else {
+        document.querySelector<HTMLElement>('[data-testid="ade-kb-open-overlay"]')?.focus();
+      }
+    }
+    wasOverlayOpenRef.current = overlayOpen;
   }, [overlayOpen]);
 
+  const applyApprovalDecision = useCallback((outcome: 'approved' | 'followed-up') => {
+    setApprovalOutcome(outcome);
+    setSessions((prev) =>
+      prev.map((item) => {
+        if (item.id !== APPROVAL_SESSION_ID || !item.approvalDetail) return item;
+        return {
+          ...item,
+          status: 'working',
+          stageLabel:
+            outcome === 'approved'
+              ? item.approvalDetail.approvedStageLabel
+              : item.approvalDetail.followUpStageLabel,
+          summary:
+            outcome === 'approved'
+              ? item.approvalDetail.approvedReply
+              : item.approvalDetail.followUpReply,
+          updatedAgo: { zh: '刚刚', en: 'just now' },
+        };
+      }),
+    );
+  }, []);
+
+  const resetDemoState = useCallback(() => {
+    setApprovalOutcome('pending');
+    setSessions(MORPH_SESSIONS);
+  }, []);
+
   const filteredSessions = useMemo(
-    () => (onlyCoordinators ? MORPH_SESSIONS.filter((s) => s.isCoordinator) : MORPH_SESSIONS),
-    [onlyCoordinators],
+    () => (onlyCoordinators ? sessions.filter((s) => s.isCoordinator) : sessions),
+    [onlyCoordinators, sessions],
   );
 
   const columns = useMemo(() => {
@@ -53,8 +101,17 @@ export function BuildAdeMorphDemo({
     return { working, waiting, done };
   }, [filteredSessions]);
 
-  const selectedWbSession = MORPH_SESSIONS.find((s) => s.id === selectedWbId) ?? MORPH_SESSIONS[0];
-  const approvalSession = MORPH_SESSIONS.find((s) => s.status === 'waiting') ?? MORPH_SESSIONS[2];
+  const totalCounts = useMemo(
+    () => ({
+      working: sessions.filter((s) => s.status === 'working').length,
+      waiting: sessions.filter((s) => s.status === 'waiting').length,
+      done: sessions.filter((s) => s.status === 'done').length,
+    }),
+    [sessions],
+  );
+
+  const selectedWbSession = sessions.find((s) => s.id === selectedWbId) ?? sessions[0];
+  const approvalSession = sessions.find((s) => s.id === APPROVAL_SESSION_ID) ?? sessions[2];
 
   const worldImageUrl = resolveDocImageUrl(
     `plugins-matters-vs-world${isEn ? '.en.png' : '.png'}`,
@@ -76,12 +133,24 @@ export function BuildAdeMorphDemo({
   };
 
   const renderKanbanCard = (item: MorphSessionItem) => {
+    const isApprovalCard = item.id === APPROVAL_SESSION_ID;
     const isWaiting = item.status === 'waiting';
     return (
       <div
         key={item.id}
         className={'ade-kb-card' + (isWaiting ? ' is-waiting' : '')}
         data-testid={`ade-kb-card-${item.id}`}
+        data-session-status={item.status}
+        draggable={isWaiting}
+        onDragStart={
+          isWaiting
+            ? (e) => {
+                e.dataTransfer.setData('text/plain', item.id);
+                e.dataTransfer.effectAllowed = 'move';
+              }
+            : undefined
+        }
+        onDragEnd={() => setDragOverWorking(false)}
       >
         <div className="ade-kb-card-top">
           <span className="ade-kb-matter">{item.matterTitle[locale]}</span>
@@ -99,22 +168,22 @@ export function BuildAdeMorphDemo({
           <span>·</span>
           <span>{item.updatedAgo[locale]}</span>
         </div>
-        {isWaiting && (
+        {isApprovalCard && (
           <button
             type="button"
-            className="btn btn-primary ade-kb-approve-btn"
+            className={'btn ade-kb-approve-btn' + (isWaiting ? ' btn-primary' : '')}
             data-testid="ade-kb-open-overlay"
-            onClick={() => setOverlayOpen(true)}
+            onClick={(e) => openOverlay(e.currentTarget)}
           >
-            <Icon name="shield" size={12} />
+            <Icon name={isWaiting ? 'shield' : 'check'} size={12} />
             <span>
-              {approvalOutcome === 'pending'
+              {isWaiting
                 ? isEn
                   ? 'Open <PierSessionOverlay /> to Approve'
                   : '点开原生浮层拍板 / 追问'
                 : isEn
-                  ? 'Inspect Overlay Decision'
-                  : '查看浮层拍板结果'}
+                  ? 'Approved · View Overlay'
+                  : '已放行 · 查看审批记录'}
             </span>
           </button>
         )}
@@ -181,11 +250,15 @@ export function BuildAdeMorphDemo({
           <div className="ade-wb-preview">
             <aside className="ade-wb-rail">
               <div className="ade-wb-rail-head">
-                <span>{isEn ? 'Matters & Live Sessions (5)' : '事项树与实时会话（5）'}</span>
+                <span>
+                  {isEn
+                    ? `Matters & Live Sessions (${sessions.length})`
+                    : `事项树与实时会话（${sessions.length}）`}
+                </span>
                 <span className="ade-live-pill">SSE</span>
               </div>
               <div className="ade-wb-list">
-                {MORPH_SESSIONS.map((item) => (
+                {sessions.map((item) => (
                   <button
                     key={item.id}
                     type="button"
@@ -193,6 +266,7 @@ export function BuildAdeMorphDemo({
                       'ade-wb-item' + (item.id === selectedWbSession.id ? ' is-active' : '')
                     }
                     data-testid={`ade-wb-item-${item.id}`}
+                    data-session-status={item.status}
                     onClick={() => setSelectedWbId(item.id)}
                   >
                     <span className={`ade-status-dot is-${item.status}`} aria-hidden="true" />
@@ -206,7 +280,7 @@ export function BuildAdeMorphDemo({
                 ))}
               </div>
             </aside>
-            <div className="ade-wb-main">
+            <div className="ade-wb-main" data-selected-status={selectedWbSession.status}>
               <div className="ade-wb-main-top">
                 <div>
                   <span className="ade-wb-matter-tag">{selectedWbSession.matterTitle[locale]}</span>
@@ -268,24 +342,56 @@ export function BuildAdeMorphDemo({
                     : `当前展示 ${filteredSessions.length} 条会话`}
                 </span>
               </div>
-              <button
-                type="button"
-                className={'ade-kb-filter-btn' + (onlyCoordinators ? ' is-active' : '')}
-                aria-pressed={onlyCoordinators}
-                data-testid="ade-kb-filter-coordinators"
-                onClick={() => setOnlyCoordinators((v) => !v)}
-              >
-                <Icon name="filter" size={12} />
-                <span>{isEn ? 'Coordinators only' : '仅看主控'}</span>
-              </button>
+              <div className="ade-kb-toolbar-actions">
+                {approvalOutcome !== 'pending' && (
+                  <button
+                    type="button"
+                    className="quiet-link-btn"
+                    data-testid="ade-kb-reset-demo"
+                    onClick={resetDemoState}
+                  >
+                    <Icon name="refresh" size={12} />
+                    <span>{isEn ? 'Reset demo' : '重置演示'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={'ade-kb-filter-btn' + (onlyCoordinators ? ' is-active' : '')}
+                  aria-pressed={onlyCoordinators}
+                  data-testid="ade-kb-filter-coordinators"
+                  onClick={() => setOnlyCoordinators((v) => !v)}
+                >
+                  <Icon name="filter" size={12} />
+                  <span>{isEn ? 'Coordinators only' : '仅看主控'}</span>
+                </button>
+              </div>
             </div>
 
             <div className="ade-kb-columns">
-              <div className="ade-kb-col" data-testid="ade-kb-col-working">
+              <div
+                className={'ade-kb-col' + (dragOverWorking ? ' is-drop-target' : '')}
+                data-testid="ade-kb-col-working"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  setDragOverWorking(true);
+                }}
+                onDragLeave={() => setDragOverWorking(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOverWorking(false);
+                  const droppedId = e.dataTransfer.getData('text/plain');
+                  if (droppedId === APPROVAL_SESSION_ID && approvalOutcome === 'pending') {
+                    openOverlay();
+                  }
+                }}
+              >
                 <div className="ade-kb-col-head">
                   <span className="ade-status-dot is-working" />
                   <strong>{isEn ? 'Working' : '干活中'}</strong>
-                  <span className="ade-kb-col-num">{columns.working.length}</span>
+                  <span className="ade-kb-col-num" data-testid="ade-kb-count-working">
+                    {columns.working.length}
+                  </span>
                 </div>
                 <div className="ade-kb-col-body">
                   {columns.working.length > 0 ? (
@@ -302,14 +408,22 @@ export function BuildAdeMorphDemo({
                 <div className="ade-kb-col-head">
                   <span className="ade-status-dot is-waiting" />
                   <strong>{isEn ? 'Waiting for Decision' : '待拍板'}</strong>
-                  <span className="ade-kb-col-num">{columns.waiting.length}</span>
+                  <span className="ade-kb-col-num" data-testid="ade-kb-count-waiting">
+                    {columns.waiting.length}
+                  </span>
                 </div>
                 <div className="ade-kb-col-body">
                   {columns.waiting.length > 0 ? (
                     columns.waiting.map(renderKanbanCard)
                   ) : (
                     <div className="ade-kb-empty">
-                      {isEn ? 'No coordinator waiting' : '无主控待拍板（取消过滤可看子会话）'}
+                      {approvalOutcome !== 'pending'
+                        ? isEn
+                          ? 'All approvals cleared — moved to Working.'
+                          : '待拍板已清零，会话已切入「干活中」。'
+                        : isEn
+                          ? 'No coordinator waiting'
+                          : '无主控待拍板（取消过滤可看子会话）'}
                     </div>
                   )}
                 </div>
@@ -319,7 +433,9 @@ export function BuildAdeMorphDemo({
                 <div className="ade-kb-col-head">
                   <span className="ade-status-dot is-done" />
                   <strong>{isEn ? 'Done Today' : '今日已完工'}</strong>
-                  <span className="ade-kb-col-num">{columns.done.length}</span>
+                  <span className="ade-kb-col-num" data-testid="ade-kb-count-done">
+                    {columns.done.length}
+                  </span>
                 </div>
                 <div className="ade-kb-col-body">
                   {columns.done.length > 0 ? (
@@ -345,83 +461,17 @@ export function BuildAdeMorphDemo({
               <span>{isEn ? 'Cache hit: 94%' : 'Prompt 缓存命中：94%'}</span>
             </div>
 
-            {overlayOpen && approvalSession.approvalDetail && (
-              <div
-                className="ade-overlay-backdrop"
-                role="dialog"
-                aria-modal="true"
-                aria-label={isEn ? 'PierSessionOverlay approval preview' : '原生审批浮层演示'}
-                data-testid="ade-kb-overlay"
-                onClick={(e) => {
-                  if (e.target === e.currentTarget) setOverlayOpen(false);
-                }}
-              >
-                <div className="ade-overlay-card">
-                  <div className="ade-overlay-head">
-                    <div>
-                      <span className="ade-overlay-tag">&lt;PierSessionOverlay /&gt;</span>
-                      <h4>{approvalSession.title[locale]}</h4>
-                    </div>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label={isEn ? 'Close overlay' : '关闭浮层'}
-                      data-testid="ade-kb-overlay-close"
-                      onClick={() => setOverlayOpen(false)}
-                    >
-                      <Icon name="close" size={14} />
-                    </button>
-                  </div>
-                  <p className="ade-overlay-diff">
-                    {approvalSession.approvalDetail.diffSummary[locale]}
-                  </p>
-                  <pre className="ade-overlay-cmd">
-                    <code>$ {approvalSession.approvalDetail.command}</code>
-                  </pre>
-                  {approvalOutcome !== 'pending' ? (
-                    <div className="ade-overlay-result" data-testid="ade-kb-overlay-result">
-                      <Icon name="check" size={14} />
-                      <span>
-                        {approvalOutcome === 'approved'
-                          ? approvalSession.approvalDetail.approvedReply[locale]
-                          : approvalSession.approvalDetail.followUpReply[locale]}
-                      </span>
-                    </div>
-                  ) : (
-                    <p className="ade-overlay-hint">
-                      {isEn ? 'Optional follow-up: ' : '可附带一句追问：'}“
-                      {approvalSession.approvalDetail.promptHint[locale]}”
-                    </p>
-                  )}
-                  <div className="ade-overlay-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      data-testid="ade-kb-overlay-approve"
-                      onClick={() => setApprovalOutcome('approved')}
-                    >
-                      {isEn ? 'Approve & Resume' : '批准并继续执行'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      data-testid="ade-kb-overlay-followup"
-                      onClick={() => setApprovalOutcome('followed-up')}
-                    >
-                      {isEn ? 'Approve with Follow-up' : '带追问一起放行'}
-                    </button>
-                    {approvalOutcome !== 'pending' && (
-                      <button
-                        type="button"
-                        className="quiet-link-btn"
-                        onClick={() => setApprovalOutcome('pending')}
-                      >
-                        {isEn ? 'Reset demo' : '重置演示'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
+            {overlayOpen && (
+              <BuildAdeApprovalOverlay
+                session={approvalSession}
+                locale={locale}
+                isEn={isEn}
+                outcome={approvalOutcome}
+                onApprove={() => applyApprovalDecision('approved')}
+                onFollowUp={() => applyApprovalDecision('followed-up')}
+                onReset={resetDemoState}
+                onClose={closeOverlay}
+              />
             )}
           </div>
         )}
@@ -432,8 +482,8 @@ export function BuildAdeMorphDemo({
               <Icon name="sparkles" size={15} />
               <p>
                 {isEn
-                  ? 'Official plugin example only — on the exact same open substrate, you can build a spaceship cockpit, pixel cafe, maritime radar, or any UI you imagine.'
-                  : '仅为官方插件示例——基于同一套开放底座，你可以做成太空舱、像素咖啡馆、航海雷达或任何你想要的界面。'}
+                  ? `Official plugin example only (${totalCounts.working} working · ${totalCounts.waiting} waiting · ${totalCounts.done} done) — on the exact same open substrate, you can build a spaceship cockpit, pixel cafe, maritime radar, or any UI you imagine.`
+                  : `仅为官方插件示例（当前同步：干活中 ${totalCounts.working} · 待拍板 ${totalCounts.waiting} · 已完工 ${totalCounts.done}）——基于同一套开放底座，你可以做成太空舱、像素咖啡馆、航海雷达或任何你想要的界面。`}
               </p>
             </div>
             <div className="ade-world-shot">

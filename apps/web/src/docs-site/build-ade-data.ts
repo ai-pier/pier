@@ -24,6 +24,8 @@ export interface MorphSessionItem {
     command: string;
     diffSummary: Record<UiLocale, string>;
     promptHint: Record<UiLocale, string>;
+    approvedStageLabel: Record<UiLocale, string>;
+    followUpStageLabel: Record<UiLocale, string>;
     approvedReply: Record<UiLocale, string>;
     followUpReply: Record<UiLocale, string>;
   };
@@ -155,6 +157,14 @@ export const MORPH_SESSIONS: readonly MorphSessionItem[] = [
       promptHint: {
         zh: '保留半开探测，同时补充超时指标单测。',
         en: 'Keep half-open probing and add a timeout-metric unit test.',
+      },
+      approvedStageLabel: {
+        zh: '运行中 · 正在执行熔断回归测试',
+        en: 'Running · circuit-breaker regression',
+      },
+      followUpStageLabel: {
+        zh: '运行中 · 补充超时指标单测后回报',
+        en: 'Running · adding timeout-metric test',
       },
       approvedReply: {
         zh: '已批准执行：子会话恢复运行，正在执行 circuit-breaker 回归测试。',
@@ -293,33 +303,101 @@ export const BUILD_PATH_TABS: readonly BuildPathTab[] = [
       en: '1. Pure-Frontend WorkspaceView (5 Files)',
     },
     summary: {
-      zh: '一条脚手架命令生成 5 文件纯前端插件，直接接管全屏主视图，复现看板、大屏或任意交互形态。',
-      en: 'Scaffold a 5-file pure-frontend plugin in one command and mount a custom full-screen ADE over the live substrate.',
+      zh: '运行 `pier plugin init ./my-ade --template workspace-view` 生成 5 文件纯前端插件，直接注册全屏自定义主视图。',
+      en: 'Run `pier plugin init ./my-ade --template workspace-view` to scaffold a 5-file pure-frontend plugin and mount a custom ADE view.',
     },
     docSlug: 'plugins',
     docLabel: { zh: '阅读插件开发文档 →', en: 'Read Plugin Guide →' },
     code: {
-      zh: `# 1. 一键生成 5 文件纯前端 WorkspaceView 模板
-pier plugin init ./my-ade --template workspace-view
+      zh: `// 脚手架：pier plugin init ./my-ade --template workspace-view
+import { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { PierWebPluginHost, PierWorkspaceViewContext } from '@ai-pier/core/plugin';
+import { PierSessionOverlay, usePierLeadRoster } from '@ai-pier/react';
 
-// 2. web.tsx — 订阅实时事件 + 复用原生对话与审批浮层
-import { PierSessionOverlay } from '@ai-pier/react/workbench';
+function KanbanAde({ ctx }: { ctx: PierWorkspaceViewContext }) {
+  const [client] = useState(() => ctx.createSdkClient!());
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const roster = usePierLeadRoster({ client, onEvent: ctx.onEvent });
+  return (
+    <>
+      {roster.entries.map((entry) => (
+        <button key={entry.id} type="button" onClick={() => setActiveId(entry.id)}>
+          {entry.session.title}
+        </button>
+      ))}
+      <PierSessionOverlay
+        open={activeId !== null}
+        sessionId={activeId ?? ''}
+        client={client}
+        pushOverlayLayer={ctx.pushOverlayLayer}
+        theme={ctx.theme}
+        locale={ctx.locale}
+        onClose={() => setActiveId(null)}
+      />
+    </>
+  );
+}
 
-export function mountWorkspaceView(ctx) {
-  const sdk = ctx.createSdkClient();
-  const stop = ctx.onEvent((ev) => refreshBoard(ev));
-  return { unmount: stop, render: () => <KanbanBoard sdk={sdk} Overlay={PierSessionOverlay} /> };
+export function register(host: PierWebPluginHost) {
+  return host.registerWorkspaceView({
+    id: 'my-ade',
+    title: 'Command Board',
+    placement: 'primary',
+    mount(container, ctx) {
+      const root = createRoot(container);
+      root.render(<KanbanAde ctx={ctx} />);
+      return {
+        update: (next) => root.render(<KanbanAde ctx={next} />),
+        dispose: () => root.unmount(),
+      };
+    },
+  });
 }`,
-      en: `# 1. Scaffold a 5-file pure-frontend WorkspaceView starter
-pier plugin init ./my-ade --template workspace-view
+      en: `// Scaffold: pier plugin init ./my-ade --template workspace-view
+import { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { PierWebPluginHost, PierWorkspaceViewContext } from '@ai-pier/core/plugin';
+import { PierSessionOverlay, usePierLeadRoster } from '@ai-pier/react';
 
-// 2. web.tsx — subscribe to live SSE events & reuse native overlay
-import { PierSessionOverlay } from '@ai-pier/react/workbench';
+function KanbanAde({ ctx }: { ctx: PierWorkspaceViewContext }) {
+  const [client] = useState(() => ctx.createSdkClient!());
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const roster = usePierLeadRoster({ client, onEvent: ctx.onEvent });
+  return (
+    <>
+      {roster.entries.map((entry) => (
+        <button key={entry.id} type="button" onClick={() => setActiveId(entry.id)}>
+          {entry.session.title}
+        </button>
+      ))}
+      <PierSessionOverlay
+        open={activeId !== null}
+        sessionId={activeId ?? ''}
+        client={client}
+        pushOverlayLayer={ctx.pushOverlayLayer}
+        theme={ctx.theme}
+        locale={ctx.locale}
+        onClose={() => setActiveId(null)}
+      />
+    </>
+  );
+}
 
-export function mountWorkspaceView(ctx) {
-  const sdk = ctx.createSdkClient();
-  const stop = ctx.onEvent((ev) => refreshBoard(ev));
-  return { unmount: stop, render: () => <KanbanBoard sdk={sdk} Overlay={PierSessionOverlay} /> };
+export function register(host: PierWebPluginHost) {
+  return host.registerWorkspaceView({
+    id: 'my-ade',
+    title: 'Command Board',
+    placement: 'primary',
+    mount(container, ctx) {
+      const root = createRoot(container);
+      root.render(<KanbanAde ctx={ctx} />);
+      return {
+        update: (next) => root.render(<KanbanAde ctx={next} />),
+        dispose: () => root.unmount(),
+      };
+    },
+  });
 }`,
     },
   },
@@ -331,34 +409,38 @@ export function mountWorkspaceView(ctx) {
       en: '2. Standard PierPlugin v1 Extension',
     },
     summary: {
-      zh: '在保留默认工作台的同时，向「工具 ⌄」侧栏、消息快捷动作或外部通知通道挂载自定义模块。',
-      en: 'Keep the default workbench while mounting custom side-pane tools, message quick actions, or external bridges.',
+      zh: '通过真实 PierPlugin v1 入口（protocolVersion: 1 + 绝对路径 web 资源），按需挂载前端视图、服务端路由与 MCP 工具。',
+      en: 'Export a real PierPlugin v1 module (protocolVersion: 1 with absolute web asset paths) for views, routes, or MCP tools.',
     },
     docSlug: 'plugins',
     docLabel: { zh: '查看 PierPlugin v1 规范 →', en: 'Explore PierPlugin v1 Spec →' },
     code: {
-      zh: `// index.js — PierPlugin v1 清单与按主体隔离存档
+      zh: `// index.js — 标准 PierPlugin v1 入口（web.entryFile / cssFile 须为绝对路径）
+import { fileURLToPath } from 'node:url';
+
 export default {
-  apiVersion: 1,
+  protocolVersion: 1,
   id: 'my-team-ade',
-  displayName: 'Team ADE Tools',
-  webEntry: './dist/web.js',
-  contributes: {
-    workspaceViews: [{ id: 'kanban', label: 'Command Board' }],
-    sidePanels: [{ id: 'metrics', label: 'Live Telemetry' }],
-    composerActions: [{ id: 'verify', label: 'Run Gate' }],
+  name: 'Team ADE Tools',
+  version: '0.1.0',
+  description: '团队专属指挥看板与侧栏工具扩展',
+  web: {
+    entryFile: fileURLToPath(new URL('./dist/web.js', import.meta.url)),
+    cssFile: fileURLToPath(new URL('./dist/style.css', import.meta.url)),
   },
 };`,
-      en: `// index.js — PierPlugin v1 manifest with principal-scoped state
+      en: `// index.js — Standard PierPlugin v1 entry (web.entryFile / cssFile must be absolute paths)
+import { fileURLToPath } from 'node:url';
+
 export default {
-  apiVersion: 1,
+  protocolVersion: 1,
   id: 'my-team-ade',
-  displayName: 'Team ADE Tools',
-  webEntry: './dist/web.js',
-  contributes: {
-    workspaceViews: [{ id: 'kanban', label: 'Command Board' }],
-    sidePanels: [{ id: 'metrics', label: 'Live Telemetry' }],
-    composerActions: [{ id: 'verify', label: 'Run Gate' }],
+  name: 'Team ADE Tools',
+  version: '0.1.0',
+  description: 'Custom command board & side-pane telemetry extension',
+  web: {
+    entryFile: fileURLToPath(new URL('./dist/web.js', import.meta.url)),
+    cssFile: fileURLToPath(new URL('./dist/style.css', import.meta.url)),
   },
 };`,
     },
@@ -374,36 +456,48 @@ export default {
       zh: '无需重写对话流与审批卡片，几行组件即可将多机 Agent 会话与待拍板队列嵌进你的内部研发平台。',
       en: 'Drop multi-device sessions and approval queues straight into your existing portal in a few lines — no chat rewrite.',
     },
-    docSlug: 'architecture',
+    docSlug: 'integration',
     docLabel: { zh: '查看 React / Vue 嵌入指南 →', en: 'Read React / Vue Embed Guide →' },
     frameworkCode: {
       react: `import '@ai-pier/react/styles.css';
-import { createPierClient } from '@ai-pier/sdk';
+import { useState } from 'react';
+import { PierClient } from '@ai-pier/sdk';
 import { PierAttentionList, PierSessionEmbed } from '@ai-pier/react';
 
-const client = createPierClient({ baseUrl: '/pier-api' });
+const client = new PierClient({ baseUrl: '/pier-api' });
 
-export function DevPortalAde({ sessionId }: { sessionId: string }) {
+export function DevPortalAde({ initialSessionId }: { initialSessionId: string }) {
+  const [sessionId, setSessionId] = useState(initialSessionId);
   return (
     <div className="portal-grid">
-      <PierAttentionList client={client} onSelect={(s) => openThread(s.id)} />
-      <PierSessionEmbed client={client} sessionId={sessionId} onOpenFile={openInEditor} />
+      <PierAttentionList
+        client={client}
+        selectedId={sessionId}
+        onSelectSession={(id) => setSessionId(id)}
+      />
+      <PierSessionEmbed client={client} sessionId={sessionId} onOpenFile={() => {}} />
     </div>
   );
 }`,
       vue: `<script setup lang="ts">
 import '@ai-pier/vue/styles.css';
-import { createPierClient } from '@ai-pier/sdk';
+import { ref } from 'vue';
+import { PierClient } from '@ai-pier/sdk';
 import { PierAttentionList, PierSessionEmbed } from '@ai-pier/vue';
 
-const client = createPierClient({ baseUrl: '/pier-api' });
-defineProps<{ sessionId: string }>();
+const props = defineProps<{ initialSessionId: string }>();
+const client = new PierClient({ baseUrl: '/pier-api' });
+const sessionId = ref(props.initialSessionId);
 </script>
 
 <template>
   <div class="portal-grid">
-    <PierAttentionList :client="client" @select="(s) => openThread(s.id)" />
-    <PierSessionEmbed :client="client" :session-id="sessionId" @open-file="openInEditor" />
+    <PierAttentionList
+      :client="client"
+      :selected-id="sessionId"
+      @select-session="(id: string) => (sessionId = id)"
+    />
+    <PierSessionEmbed :client="client" :session-id="sessionId" @open-file="() => {}" />
   </div>
 </template>`,
     },

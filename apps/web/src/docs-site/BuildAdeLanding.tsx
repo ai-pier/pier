@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
 import {
@@ -11,6 +11,9 @@ import {
 import { BuildAdeMorphDemo } from './BuildAdeMorphDemo.tsx';
 import type { DocSlug, DocsOverlayManifest } from './catalog.ts';
 import { CopySnippetBox } from './CopySnippetBox.tsx';
+import { copyTextSafely } from './docs-browser-utils.ts';
+
+type LlmsCopyState = 'idle' | 'copied' | 'error';
 
 export function BuildAdeLanding({
   locale,
@@ -27,9 +30,17 @@ export function BuildAdeLanding({
   imagesBasePending?: boolean;
   onNavigateDoc: (slug: DocSlug) => void;
 }) {
-  const [llmsCopied, setLlmsCopied] = useState(false);
+  const [llmsCopyState, setLlmsCopyState] = useState<LlmsCopyState>('idle');
   const [activePath, setActivePath] = useState<BuildPathId>('workspace-view');
   const [embedFramework, setEmbedFramework] = useState<EmbedFramework>('react');
+  const pathTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const siteOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const llmsUrl = `${siteOrigin}${base}llms.txt`;
@@ -40,12 +51,41 @@ export function BuildAdeLanding({
     ? selectedPath.frameworkCode[embedFramework]
     : (selectedPath.code?.[locale] ?? '');
 
-  const handleCopyLlms = () => {
-    void navigator.clipboard?.writeText(llmsUrl).then(() => {
-      setLlmsCopied(true);
-      setTimeout(() => setLlmsCopied(false), 1800);
-    });
+  const handleCopyLlms = async () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    const result = await copyTextSafely(llmsUrl);
+    setLlmsCopyState(result.ok ? 'copied' : 'error');
+    copyTimerRef.current = window.setTimeout(() => {
+      setLlmsCopyState('idle');
+      copyTimerRef.current = null;
+    }, 2000);
   };
+
+  const handlePathTabKeyDown = (event: React.KeyboardEvent, index: number) => {
+    let nextIdx: number | null = null;
+    if (event.key === 'ArrowRight') nextIdx = (index + 1) % BUILD_PATH_TABS.length;
+    else if (event.key === 'ArrowLeft')
+      nextIdx = (index - 1 + BUILD_PATH_TABS.length) % BUILD_PATH_TABS.length;
+    else if (event.key === 'Home') nextIdx = 0;
+    else if (event.key === 'End') nextIdx = BUILD_PATH_TABS.length - 1;
+    if (nextIdx === null) return;
+    event.preventDefault();
+    setActivePath(BUILD_PATH_TABS[nextIdx].id);
+    pathTabRefs.current[nextIdx]?.focus();
+  };
+
+  const llmsBtnLabel =
+    llmsCopyState === 'copied'
+      ? isEn
+        ? 'Copied /llms.txt'
+        : '已复制 /llms.txt'
+      : llmsCopyState === 'error'
+        ? isEn
+          ? 'Copy blocked — select URL'
+          : '复制受限，请手动复制'
+        : isEn
+          ? 'Copy /llms.txt for AI Lead'
+          : '复制 /llms.txt 给 AI 主控';
 
   return (
     <div className="ade-build-root" data-testid="build-ade-landing">
@@ -75,28 +115,28 @@ export function BuildAdeLanding({
             type="button"
             className="btn hero-btn-lg"
             data-testid="build-cta-embed"
-            onClick={() => onNavigateDoc('architecture')}
+            onClick={() => onNavigateDoc('integration')}
           >
             <Icon name="code" size={14} />
             <span>{isEn ? 'Embed in React / Vue Apps' : '嵌进现有 React / Vue 平台'}</span>
           </button>
           <button
             type="button"
-            className="btn hero-btn-lg ade-llms-btn"
+            className={
+              'btn hero-btn-lg ade-llms-btn' + (llmsCopyState === 'error' ? ' is-copy-error' : '')
+            }
             data-testid="build-cta-llms"
             data-llms-url={llmsUrl}
-            onClick={handleCopyLlms}
+            data-copy-state={llmsCopyState}
+            onClick={() => void handleCopyLlms()}
           >
-            <Icon name={llmsCopied ? 'check' : 'copy'} size={13} />
-            <span>
-              {llmsCopied
-                ? isEn
-                  ? 'Copied /llms.txt'
-                  : '已复制 /llms.txt'
-                : isEn
-                  ? 'Copy /llms.txt for AI Lead'
-                  : '复制 /llms.txt 给 AI 主控'}
-            </span>
+            <Icon
+              name={
+                llmsCopyState === 'copied' ? 'check' : llmsCopyState === 'error' ? 'alert' : 'copy'
+              }
+              size={13}
+            />
+            <span>{llmsBtnLabel}</span>
           </button>
         </div>
       </section>
@@ -159,28 +199,41 @@ export function BuildAdeLanding({
         </div>
 
         <div className="quickstart-card">
-          <div className="quickstart-tabs" role="tablist">
-            {BUILD_PATH_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                data-testid={`ade-path-tab-${tab.id}`}
-                aria-selected={tab.id === selectedPath.id}
-                className={'qs-tab' + (tab.id === selectedPath.id ? ' is-active' : '')}
-                onClick={() => setActivePath(tab.id)}
-              >
-                {tab.label[locale]}
-              </button>
-            ))}
+          <div
+            className="quickstart-tabs"
+            role="tablist"
+            aria-label={isEn ? 'ADE build paths' : 'ADE 打造路径'}
+          >
+            {BUILD_PATH_TABS.map((tab, idx) => {
+              const active = tab.id === selectedPath.id;
+              return (
+                <button
+                  key={tab.id}
+                  ref={(el) => {
+                    pathTabRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  id={`ade-path-tab-${tab.id}`}
+                  aria-selected={active}
+                  tabIndex={active ? 0 : -1}
+                  data-testid={`ade-path-tab-${tab.id}`}
+                  className={'qs-tab' + (active ? ' is-active' : '')}
+                  onClick={() => setActivePath(tab.id)}
+                  onKeyDown={(e) => handlePathTabKeyDown(e, idx)}
+                >
+                  {tab.label[locale]}
+                </button>
+              );
+            })}
           </div>
           <div className="quickstart-body">
-            <div className="quickstart-note-row">
+            <div className="quickstart-note-row ade-path-note-row">
               <div className="ade-path-meta">
                 <span className="journey-tag">{selectedPath.badge[locale]}</span>
                 <p>{selectedPath.summary[locale]}</p>
               </div>
-              <div className="quickstart-note-actions">
+              <div className="quickstart-note-actions ade-path-actions">
                 {selectedPath.frameworkCode && (
                   <div
                     className="ade-fw-switch"
@@ -207,7 +260,7 @@ export function BuildAdeLanding({
                 )}
                 <button
                   type="button"
-                  className="quiet-link-btn"
+                  className="quiet-link-btn ade-path-doc-btn"
                   data-testid={`ade-path-doc-${selectedPath.id}`}
                   onClick={() => onNavigateDoc(selectedPath.docSlug)}
                 >
