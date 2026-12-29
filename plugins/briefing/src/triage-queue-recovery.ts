@@ -1,12 +1,85 @@
 import {
   briefingLimits,
   createDefaultBriefingCoordinator,
+  createDefaultQueueSnapshot,
   parseDirectTargetSessionId,
   type BriefingCoordinator,
+  type BriefingQueueSnapshot,
   type BriefingTriageQueueEntry,
 } from './model.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 import type { StaleDispatchReconcileResult } from './triage-queue.ts';
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+export function computeTriageFlushDelayMs(
+  counts: { queued: number; earliestAvailableAt?: string; oldestEnqueuedAt?: string },
+  coord: Pick<BriefingCoordinator, 'maxBatchSize' | 'debounceSeconds' | 'maxWaitSeconds'>,
+  nowMs: number,
+): number {
+  const earliestAvailableMs = counts.earliestAvailableAt
+    ? Date.parse(counts.earliestAvailableAt)
+    : nowMs;
+  const backoffFloorMs = Number.isFinite(earliestAvailableMs)
+    ? Math.max(nowMs, earliestAvailableMs)
+    : nowMs;
+
+  let targetMs: number;
+  if (counts.queued >= coord.maxBatchSize) {
+    targetMs = backoffFloorMs;
+  } else {
+    const debounceDeadline = nowMs + Math.max(0, coord.debounceSeconds) * 1000;
+    const oldestMs = counts.oldestEnqueuedAt ? Date.parse(counts.oldestEnqueuedAt) : nowMs;
+    const maxWaitDeadline =
+      (Number.isFinite(oldestMs) ? oldestMs : nowMs) + Math.max(1, coord.maxWaitSeconds) * 1000;
+    targetMs = Math.max(backoffFloorMs, Math.min(debounceDeadline, maxWaitDeadline));
+  }
+  return Math.min(MAX_TIMEOUT_MS, Math.max(0, targetMs - nowMs));
+}
+
+export function buildTriageQueueSnapshot(input: {
+  coordinator: BriefingCoordinator | undefined;
+  counts: { queued: number; processing: number; failed: number };
+  isInFlight: boolean;
+  nextFlushAtMs?: number;
+  lastBatch?: { batchId: string; lastError?: string };
+}): BriefingQueueSnapshot {
+  const { coordinator, counts, isInFlight, nextFlushAtMs, lastBatch } = input;
+  const base = createDefaultQueueSnapshot(coordinator);
+
+  let state: BriefingQueueSnapshot['state'] = 'idle';
+  let scopeError: string | undefined;
+  if (coordinator?.scopeCorrupted) {
+    state = 'error';
+    scopeError =
+      'coordinator_scope_corrupted: 总控作用域配置（scope_json）已损坏，已 fail-closed 阻断自动派发，请重新保存作用域。';
+  } else if (!coordinator || !coordinator.coordinatorSessionId) {
+    state = 'unbound';
+  } else if (isInFlight || counts.processing > 0) {
+    state = 'triaging';
+  } else if (counts.queued > 0) {
+    state = 'debouncing';
+  } else if (counts.failed > 0 || coordinator.lastDigestStatus === 'error') {
+    state = 'error';
+  }
+
+  return {
+    ...base,
+    state,
+    queuedCount: counts.queued,
+    processingCount: Math.max(counts.processing, isInFlight ? 1 : 0),
+    failedCount: counts.failed,
+    ...(nextFlushAtMs !== undefined && { nextFlushAt: new Date(nextFlushAtMs).toISOString() }),
+    ...(lastBatch?.batchId && { lastBatchId: lastBatch.batchId }),
+    ...(scopeError
+      ? { lastError: scopeError }
+      : lastBatch?.lastError
+        ? { lastError: lastBatch.lastError }
+        : coordinator?.lastDigestError
+          ? { lastError: coordinator.lastDigestError }
+          : {}),
+  };
+}
 
 /**
  * Resolves execution target configuration for either a persisted Coordinator instance
@@ -48,6 +121,7 @@ export async function resolveTriageExecutionCoordinator(
 export async function recoverStaleTriageQueueEntries(input: {
   store: BriefingStoreLike;
   nowIso: string;
+  isClosed?: () => boolean;
   reconcileStaleDispatch?: (info: {
     ownerId: string;
     coordinatorId: string;
@@ -56,9 +130,11 @@ export async function recoverStaleTriageQueueEntries(input: {
     entries: readonly BriefingTriageQueueEntry[];
   }) => Promise<StaleDispatchReconcileResult>;
 }): Promise<void> {
-  const { store, nowIso, reconcileStaleDispatch } = input;
+  const { store, nowIso, isClosed, reconcileStaleDispatch } = input;
+  if (isClosed?.()) return;
   if (reconcileStaleDispatch) {
     const staleEntries = await store.listStaleProcessingEntries();
+    if (isClosed?.()) return;
     const byBatch = new Map<string, BriefingTriageQueueEntry[]>();
     for (const entry of staleEntries) {
       if (!entry.batchId || !entry.dispatchRequestId) continue;
@@ -69,6 +145,7 @@ export async function recoverStaleTriageQueueEntries(input: {
     }
 
     for (const entries of byBatch.values()) {
+      if (isClosed?.()) return;
       const first = entries[0]!;
       let verdict: StaleDispatchReconcileResult = 'not_sent';
       try {
@@ -80,11 +157,13 @@ export async function recoverStaleTriageQueueEntries(input: {
           entries,
         });
       } catch (err) {
+        if (isClosed?.()) return;
         console.warn(
           `[pier.briefing] Stale dispatch reconciliation error for batch=${first.batchId}: ${err instanceof Error ? err.message : String(err)}`,
         );
         verdict = 'already_sent_uncertain';
       }
+      if (isClosed?.()) return;
       if (verdict === 'already_applied') {
         await store.completeTriageBatch(
           first.ownerId,
@@ -107,6 +186,7 @@ export async function recoverStaleTriageQueueEntries(input: {
           nowIso,
         );
         for (const entry of entries) {
+          if (isClosed?.()) return;
           await store.updateItemTriage(first.ownerId, entry.itemId, {
             triageStatus: 'failed',
             triageError: msg,
@@ -117,11 +197,13 @@ export async function recoverStaleTriageQueueEntries(input: {
     }
   }
 
+  if (isClosed?.()) return;
   const recovered = await store.recoverStaleProcessingTriage(
     briefingLimits.maxTriageAttempts,
     nowIso,
   );
   for (const failed of recovered.failedItemIds) {
+    if (isClosed?.()) return;
     await store.updateItemTriage(failed.ownerId, failed.itemId, {
       triageStatus: 'failed',
       triageError: '重启恢复后超过最大重试次数，请点击重试分拣。',

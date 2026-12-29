@@ -188,7 +188,7 @@ export class BriefingService {
     this.triageQueue.stop();
     this.collector.stop();
     this.digestRunner.close();
-    await this.stateSync.drain();
+    await Promise.all([this.stateSync.drain(), this.triageQueue.drain()]);
     await this.store.close();
   }
 

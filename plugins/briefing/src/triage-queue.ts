@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
   briefingLimits,
-  createDefaultQueueSnapshot,
   GLOBAL_COORDINATOR_ID,
   matchesCoordinatorScope,
   parseDirectTargetSessionId,
@@ -12,12 +11,14 @@ import {
 } from './model.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 import {
+  buildTriageQueueSnapshot,
+  computeTriageFlushDelayMs,
   recoverStaleTriageQueueEntries,
   resolveTriageExecutionCoordinator,
 } from './triage-queue-recovery.ts';
 
-const MAX_TIMEOUT_MS = 2_147_483_647;
 const RETRY_BACKOFF_MS = [5_000, 15_000, 30_000] as const;
+const CLOSED_BATCH_RESULT = { claimed: 0, ok: false, error: 'Triage queue is closed.' } as const;
 
 export interface TriageBatchExecutionContext {
   ownerId: string;
@@ -75,6 +76,7 @@ export class TriageQueueRunner {
     { timer: ReturnType<typeof setTimeout>; fireAtMs: number }
   >();
   private readonly inFlight = new Set<string>();
+  private readonly inFlightTasks = new Set<Promise<unknown>>();
   private readonly recheckAfterFinish = new Set<string>();
   private readonly lastBatchByKey = new Map<string, { batchId: string; lastError?: string }>();
   private closed = false;
@@ -100,18 +102,35 @@ export class TriageQueueRunner {
     return resolveTriageExecutionCoordinator(this.store, ownerId, coordinatorId, this.now);
   }
 
+  private track<T>(fn: () => Promise<T>): Promise<T> {
+    const task = fn();
+    this.inFlightTasks.add(task);
+    task.then(
+      () => this.inFlightTasks.delete(task),
+      () => this.inFlightTasks.delete(task),
+    );
+    return task;
+  }
+
   async start(): Promise<void> {
     if (this.closed) return;
-    const nowIso = new Date(this.now()).toISOString();
-    await recoverStaleTriageQueueEntries({
-      store: this.store,
-      nowIso,
-      reconcileStaleDispatch: this.callbacks.reconcileStaleDispatch,
+    await this.track(async () => {
+      if (this.closed) return;
+      const nowIso = new Date(this.now()).toISOString();
+      await recoverStaleTriageQueueEntries({
+        store: this.store,
+        nowIso,
+        isClosed: () => this.closed,
+        reconcileStaleDispatch: this.callbacks.reconcileStaleDispatch,
+      });
+      if (this.closed) return;
+      const distinct = await this.store.listDistinctQueuedCoordinators();
+      if (this.closed) return;
+      for (const { ownerId, coordinatorId } of distinct) {
+        if (this.closed) return;
+        await this.scheduleCoordinator(ownerId, coordinatorId);
+      }
     });
-    const distinct = await this.store.listDistinctQueuedCoordinators();
-    for (const { ownerId, coordinatorId } of distinct) {
-      await this.scheduleCoordinator(ownerId, coordinatorId);
-    }
   }
 
   stop(): void {
@@ -119,6 +138,12 @@ export class TriageQueueRunner {
     for (const entry of this.timers.values()) clearTimeout(entry.timer);
     this.timers.clear();
     this.recheckAfterFinish.clear();
+  }
+
+  async drain(): Promise<void> {
+    while (this.inFlightTasks.size > 0) {
+      await Promise.allSettled([...this.inFlightTasks]);
+    }
   }
 
   cancelCoordinator(ownerId: string, coordinatorId: string): void {
@@ -161,103 +186,61 @@ export class TriageQueueRunner {
     const coordId = coordinator?.id ?? GLOBAL_COORDINATOR_ID;
     const counts = await this.store.getTriageQueueCounts(ownerId, coordId);
     const k = this.key(ownerId, coordId);
-    const timer = this.timers.get(k);
-    const last = this.lastBatchByKey.get(k);
-    const base = createDefaultQueueSnapshot(coordinator);
-
-    let state: BriefingQueueSnapshot['state'] = 'idle';
-    let scopeError: string | undefined;
-    if (coordinator?.scopeCorrupted) {
-      state = 'error';
-      scopeError =
-        'coordinator_scope_corrupted: 总控作用域配置（scope_json）已损坏，已 fail-closed 阻断自动派发，请重新保存作用域。';
-    } else if (!coordinator || !coordinator.coordinatorSessionId) {
-      state = 'unbound';
-    } else if (this.inFlight.has(k) || counts.processing > 0) {
-      state = 'triaging';
-    } else if (counts.queued > 0) {
-      state = 'debouncing';
-    } else if (counts.failed > 0 || coordinator.lastDigestStatus === 'error') {
-      state = 'error';
-    }
-
-    return {
-      ...base,
-      state,
-      queuedCount: counts.queued,
-      processingCount: Math.max(counts.processing, this.inFlight.has(k) ? 1 : 0),
-      failedCount: counts.failed,
-      ...(timer && { nextFlushAt: new Date(timer.fireAtMs).toISOString() }),
-      ...(last?.batchId && { lastBatchId: last.batchId }),
-      ...(scopeError
-        ? { lastError: scopeError }
-        : last?.lastError
-          ? { lastError: last.lastError }
-          : coordinator?.lastDigestError
-            ? { lastError: coordinator.lastDigestError }
-            : {}),
-    };
+    return buildTriageQueueSnapshot({
+      coordinator,
+      counts,
+      isInFlight: this.inFlight.has(k),
+      nextFlushAtMs: this.timers.get(k)?.fireAtMs,
+      lastBatch: this.lastBatchByKey.get(k),
+    });
   }
 
   async scheduleCoordinator(ownerId: string, coordinatorId: string): Promise<void> {
     if (this.closed) return;
-    const k = this.key(ownerId, coordinatorId);
-    if (this.inFlight.has(k)) {
-      this.recheckAfterFinish.add(k);
-      return;
-    }
-
-    if (!coordinatorId) return;
-    const coord = await this.resolveExecutionCoordinator(ownerId, coordinatorId);
-    if (
-      !coord ||
-      coord.scopeCorrupted ||
-      !coord.enabled ||
-      coord.deterministicOnly ||
-      !coord.coordinatorSessionId
-    ) {
-      this.cancelCoordinator(ownerId, coordinatorId);
-      return;
-    }
-
-    const counts = await this.store.getTriageQueueCounts(ownerId, coordinatorId);
-    if (counts.queued === 0) {
-      this.cancelCoordinator(ownerId, coordinatorId);
-      return;
-    }
-
-    const nowMs = this.now();
-    const earliestAvailableMs = counts.earliestAvailableAt
-      ? Date.parse(counts.earliestAvailableAt)
-      : nowMs;
-    const backoffFloorMs = Number.isFinite(earliestAvailableMs)
-      ? Math.max(nowMs, earliestAvailableMs)
-      : nowMs;
-
-    let targetMs: number;
-    if (counts.queued >= coord.maxBatchSize) {
-      targetMs = backoffFloorMs;
-    } else {
-      const debounceDeadline = nowMs + Math.max(0, coord.debounceSeconds) * 1000;
-      const oldestMs = counts.oldestEnqueuedAt ? Date.parse(counts.oldestEnqueuedAt) : nowMs;
-      const maxWaitDeadline =
-        (Number.isFinite(oldestMs) ? oldestMs : nowMs) + Math.max(1, coord.maxWaitSeconds) * 1000;
-      targetMs = Math.max(backoffFloorMs, Math.min(debounceDeadline, maxWaitDeadline));
-    }
-
-    const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(0, targetMs - nowMs));
-    this.cancelCoordinator(ownerId, coordinatorId);
-
-    const fireAtMs = nowMs + delayMs;
-    const timer = setTimeout(() => {
-      this.timers.delete(k);
+    await this.track(async () => {
       if (this.closed) return;
-      void this.drainOneBatch(ownerId, coordinatorId, false).catch((err) => {
-        this.callbacks.onError?.(ownerId, coordinatorId, err);
-      });
-    }, delayMs);
-    timer.unref?.();
-    this.timers.set(k, { timer, fireAtMs });
+      const k = this.key(ownerId, coordinatorId);
+      if (this.inFlight.has(k)) {
+        this.recheckAfterFinish.add(k);
+        return;
+      }
+      if (!coordinatorId) return;
+      const coord = await this.resolveExecutionCoordinator(ownerId, coordinatorId);
+      if (this.closed) return;
+      if (
+        !coord ||
+        coord.scopeCorrupted ||
+        !coord.enabled ||
+        coord.deterministicOnly ||
+        !coord.coordinatorSessionId
+      ) {
+        this.cancelCoordinator(ownerId, coordinatorId);
+        return;
+      }
+
+      const counts = await this.store.getTriageQueueCounts(ownerId, coordinatorId);
+      if (this.closed) return;
+      if (counts.queued === 0) {
+        this.cancelCoordinator(ownerId, coordinatorId);
+        return;
+      }
+
+      const nowMs = this.now();
+      const delayMs = computeTriageFlushDelayMs(counts, coord, nowMs);
+      this.cancelCoordinator(ownerId, coordinatorId);
+      if (this.closed) return;
+
+      const fireAtMs = nowMs + delayMs;
+      const timer = setTimeout(() => {
+        this.timers.delete(k);
+        if (this.closed) return;
+        void this.drainOneBatch(ownerId, coordinatorId, false).catch((err) => {
+          if (!this.closed) this.callbacks.onError?.(ownerId, coordinatorId, err);
+        });
+      }, delayMs);
+      timer.unref?.();
+      this.timers.set(k, { timer, fireAtMs });
+    });
   }
 
   private async markActiveItemsTriage(
@@ -267,6 +250,7 @@ export class TriageQueueRunner {
     triageError: string | null,
   ): Promise<void> {
     for (const itemId of itemIds) {
+      if (this.closed) return;
       await this.store.updateItemTriage(ownerId, itemId, {
         triageStatus,
         triageError,
@@ -275,296 +259,321 @@ export class TriageQueueRunner {
     }
   }
 
-  private async drainOneBatch(
+  private drainOneBatch(
     ownerId: string,
     coordinatorId: string,
     isManualFlush: boolean,
   ): Promise<{ claimed: number; ok: boolean; error?: string }> {
     const k = this.key(ownerId, coordinatorId);
-    if (this.closed || this.inFlight.has(k)) return { claimed: 0, ok: true };
-    if (!coordinatorId) return { claimed: 0, ok: false, error: 'Target session not configured.' };
+    if (this.closed || this.inFlight.has(k)) return Promise.resolve({ claimed: 0, ok: true });
+    if (!coordinatorId) {
+      return Promise.resolve({ claimed: 0, ok: false, error: 'Target session not configured.' });
+    }
 
     // Acquire single-flight lock synchronously BEFORE the first await to eliminate races.
     this.inFlight.add(k);
-    try {
-      const isDirectRoute = Boolean(parseDirectTargetSessionId(coordinatorId));
-      const coord = await this.resolveExecutionCoordinator(ownerId, coordinatorId);
-      if (
-        !coord ||
-        coord.scopeCorrupted ||
-        !coord.enabled ||
-        coord.deterministicOnly ||
-        !coord.coordinatorSessionId
-      ) {
-        return {
-          claimed: 0,
-          ok: false,
-          error: coord?.scopeCorrupted
-            ? 'coordinator_scope_corrupted: 总控作用域配置已损坏，已 fail-closed 阻断派发。'
-            : 'Target triage session is not configured or disabled.',
-        };
-      }
-
-      if (this.callbacks.reconcileBeforeDispatch) {
-        try {
-          await this.callbacks.reconcileBeforeDispatch(ownerId, coordinatorId);
-        } catch (err) {
-          this.callbacks.onError?.(ownerId, coordinatorId, err);
-        }
-      }
-
-      const nowIso = new Date(this.now()).toISOString();
-      const batchId = `triage-${randomUUID()}`;
-      const dispatchRequestId = `briefing-${batchId}`;
-      const claimed = await this.store.claimTriageBatch(
-        ownerId,
-        coordinatorId,
-        batchId,
-        dispatchRequestId,
-        coord.maxBatchSize,
-        nowIso,
-        { ignoreAvailableAt: isManualFlush },
-      );
-      if (claimed.length === 0) return { claimed: 0, ok: true };
-
-      // Pre-dispatch authoritative check: re-read latest persisted coordinator config so
-      // narrowing scope, corruption, or deletion after enqueue can NEVER leak out-of-scope items.
-      const freshCoord = isDirectRoute
-        ? coord
-        : await this.store.getCoordinator(ownerId, coordinatorId);
-      if (!freshCoord || freshCoord.scopeCorrupted) {
-        const blockReason = freshCoord?.scopeCorrupted
-          ? 'coordinator_scope_corrupted'
-          : 'coordinator_deleted';
-        await this.store.requeueOrFailTriageBatch(
-          ownerId,
-          coordinatorId,
-          claimed.map((e) => e.id),
-          blockReason,
-          0,
-          nowIso,
-          nowIso,
-        );
-        await this.markActiveItemsTriage(
-          ownerId,
-          claimed.map((e) => e.itemId),
-          'failed',
-          blockReason,
-        );
-        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
-        return { claimed: claimed.length, ok: false, error: blockReason };
-      }
-
-      const activeEntries: BriefingTriageQueueEntry[] = [];
-      const activeItems: BriefingItem[] = [];
-      const skippedQueueIds: string[] = [];
-      const scopeMismatchQueueIds: string[] = [];
-      const scopeMismatchItemIds: string[] = [];
-
-      for (const entry of claimed) {
-        const item = await this.store.getItem(ownerId, entry.itemId);
-        if (!item || item.status !== 'open') {
-          skippedQueueIds.push(entry.id);
-          continue;
-        }
-        if (!isDirectRoute) {
-          const rawAncestors = item.metadata?.ancestorGroupIds;
-          const ancestorGroupIds = Array.isArray(rawAncestors)
-            ? rawAncestors.filter((v): v is string => typeof v === 'string')
-            : undefined;
-          const allowed = matchesCoordinatorScope(freshCoord.scope, {
-            ...(item.groupId ? { groupId: item.groupId } : {}),
-            ...(ancestorGroupIds?.length ? { ancestorGroupIds } : {}),
-          });
-          if (!allowed) {
-            scopeMismatchQueueIds.push(entry.id);
-            scopeMismatchItemIds.push(item.id);
-            continue;
-          }
-        }
-        activeEntries.push(entry);
-        activeItems.push(item);
-      }
-
-      if (skippedQueueIds.length > 0) {
-        await this.store.completeTriageBatch(
-          ownerId,
-          coordinatorId,
-          skippedQueueIds,
-          nowIso,
-          'skipped',
-        );
-      }
-      if (scopeMismatchQueueIds.length > 0) {
-        await this.store.requeueOrFailTriageBatch(
-          ownerId,
-          coordinatorId,
-          scopeMismatchQueueIds,
-          'coordinator_scope_mismatch',
-          0,
-          nowIso,
-          nowIso,
-        );
-        await this.markActiveItemsTriage(
-          ownerId,
-          scopeMismatchItemIds,
-          'failed',
-          'coordinator_scope_mismatch',
-        );
-      }
-
-      if (activeEntries.length === 0) {
-        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
-        return {
-          claimed: claimed.length,
-          ok: scopeMismatchQueueIds.length === 0,
-          ...(scopeMismatchQueueIds.length > 0 && { error: 'coordinator_scope_mismatch' }),
-        };
-      }
-
-      await this.markActiveItemsTriage(
-        ownerId,
-        activeItems.map((i) => i.id),
-        'triaging',
-        null,
-      );
-      this.lastBatchByKey.set(k, { batchId });
-      this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
-
-      const terminatedEarlyIds = new Set<string>();
-      const terminateBlockedEntries = async (
-        itemIds: readonly string[],
-        reason: string,
-        ts: string,
-      ): Promise<void> => {
-        const toFail = activeEntries.filter(
-          (e) => itemIds.includes(e.itemId) && !terminatedEarlyIds.has(e.id),
-        );
-        if (toFail.length === 0) return;
-        await this.store.requeueOrFailTriageBatch(
-          ownerId,
-          coordinatorId,
-          toFail.map((e) => e.id),
-          reason,
-          0,
-          ts,
-          ts,
-        );
-        for (const entry of toFail) terminatedEarlyIds.add(entry.id);
-        await this.markActiveItemsTriage(
-          ownerId,
-          toFail.map((e) => e.itemId),
-          'failed',
-          reason,
-        );
-        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
-      };
-
-      let execResult: TriageBatchExecutionResult;
+    return this.track(async () => {
       try {
-        execResult = await this.callbacks.executeBatch({
+        const isDirectRoute = Boolean(parseDirectTargetSessionId(coordinatorId));
+        const coord = await this.resolveExecutionCoordinator(ownerId, coordinatorId);
+        if (this.closed) return { ...CLOSED_BATCH_RESULT };
+        if (
+          !coord ||
+          coord.scopeCorrupted ||
+          !coord.enabled ||
+          coord.deterministicOnly ||
+          !coord.coordinatorSessionId
+        ) {
+          return {
+            claimed: 0,
+            ok: false,
+            error: coord?.scopeCorrupted
+              ? 'coordinator_scope_corrupted: 总控作用域配置已损坏，已 fail-closed 阻断派发。'
+              : 'Target triage session is not configured or disabled.',
+          };
+        }
+
+        if (this.callbacks.reconcileBeforeDispatch) {
+          try {
+            await this.callbacks.reconcileBeforeDispatch(ownerId, coordinatorId);
+          } catch (err) {
+            if (!this.closed) this.callbacks.onError?.(ownerId, coordinatorId, err);
+          }
+          if (this.closed) return { ...CLOSED_BATCH_RESULT };
+        }
+
+        const nowIso = new Date(this.now()).toISOString();
+        const batchId = `triage-${randomUUID()}`;
+        const dispatchRequestId = `briefing-${batchId}`;
+        const claimed = await this.store.claimTriageBatch(
           ownerId,
-          coordinator: freshCoord,
+          coordinatorId,
           batchId,
           dispatchRequestId,
-          queueEntries: activeEntries,
-          items: activeItems,
-          onBlockedItems: (itemIds, reason) =>
-            terminateBlockedEntries(itemIds, reason, new Date(this.now()).toISOString()),
-        });
-      } catch (err) {
-        this.callbacks.onError?.(ownerId, coordinatorId, err);
-        execResult = {
-          ok: false,
-          error: err instanceof Error ? err.message : '目标会话分拣执行异常，请稍后重试。',
-          errorCode: 'triage_execution_exception',
-        };
-      }
+          coord.maxBatchSize,
+          nowIso,
+          { ignoreAvailableAt: isManualFlush },
+        );
+        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
+        if (claimed.length === 0) return { claimed: 0, ok: true };
 
-      const finishedIso = new Date(this.now()).toISOString();
-      const blockedSet = new Set(execResult.blockedItemIds ?? []);
-      const remainingEntries = activeEntries.filter(
-        (e) => !blockedSet.has(e.itemId) && !terminatedEarlyIds.has(e.id),
-      );
-
-      if (blockedSet.size > 0) {
-        const blockErr =
-          execResult.blockedError || execResult.error || 'coordinator_scope_mismatch';
-        await terminateBlockedEntries([...blockedSet], blockErr, finishedIso);
-      }
-
-      if (execResult.terminalBlocked) {
-        const termErr = execResult.errorCode || execResult.error || 'coordinator_scope_mismatch';
-        if (remainingEntries.length > 0) {
+        // Pre-dispatch authoritative check: re-read latest persisted coordinator config so
+        // narrowing scope, corruption, or deletion after enqueue can NEVER leak out-of-scope items.
+        const freshCoord = isDirectRoute
+          ? coord
+          : await this.store.getCoordinator(ownerId, coordinatorId);
+        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
+        if (!freshCoord || freshCoord.scopeCorrupted) {
+          const blockReason = freshCoord?.scopeCorrupted
+            ? 'coordinator_scope_corrupted'
+            : 'coordinator_deleted';
           await this.store.requeueOrFailTriageBatch(
             ownerId,
             coordinatorId,
-            remainingEntries.map((e) => e.id),
-            termErr,
+            claimed.map((e) => e.id),
+            blockReason,
             0,
-            finishedIso,
-            finishedIso,
+            nowIso,
+            nowIso,
           );
+          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
           await this.markActiveItemsTriage(
             ownerId,
-            remainingEntries.map((e) => e.itemId),
+            claimed.map((e) => e.itemId),
             'failed',
-            termErr,
+            blockReason,
           );
+          if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+          return { claimed: claimed.length, ok: false, error: blockReason };
         }
-        this.lastBatchByKey.set(k, { batchId, lastError: termErr });
-        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
-        return { claimed: activeEntries.length, ok: false, error: termErr };
-      }
 
-      if (execResult.ok) {
-        if (remainingEntries.length > 0) {
+        const activeEntries: BriefingTriageQueueEntry[] = [];
+        const activeItems: BriefingItem[] = [];
+        const skippedQueueIds: string[] = [];
+        const scopeMismatchQueueIds: string[] = [];
+        const scopeMismatchItemIds: string[] = [];
+
+        for (const entry of claimed) {
+          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
+          const item = await this.store.getItem(ownerId, entry.itemId);
+          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
+          if (!item || item.status !== 'open') {
+            skippedQueueIds.push(entry.id);
+            continue;
+          }
+          if (!isDirectRoute) {
+            const rawAncestors = item.metadata?.ancestorGroupIds;
+            const ancestorGroupIds = Array.isArray(rawAncestors)
+              ? rawAncestors.filter((v): v is string => typeof v === 'string')
+              : undefined;
+            const allowed = matchesCoordinatorScope(freshCoord.scope, {
+              ...(item.groupId ? { groupId: item.groupId } : {}),
+              ...(ancestorGroupIds?.length ? { ancestorGroupIds } : {}),
+            });
+            if (!allowed) {
+              scopeMismatchQueueIds.push(entry.id);
+              scopeMismatchItemIds.push(item.id);
+              continue;
+            }
+          }
+          activeEntries.push(entry);
+          activeItems.push(item);
+        }
+
+        if (skippedQueueIds.length > 0) {
+          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
           await this.store.completeTriageBatch(
             ownerId,
             coordinatorId,
-            remainingEntries.map((e) => e.id),
-            finishedIso,
+            skippedQueueIds,
+            nowIso,
+            'skipped',
           );
         }
+        if (scopeMismatchQueueIds.length > 0) {
+          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
+          await this.store.requeueOrFailTriageBatch(
+            ownerId,
+            coordinatorId,
+            scopeMismatchQueueIds,
+            'coordinator_scope_mismatch',
+            0,
+            nowIso,
+            nowIso,
+          );
+          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
+          await this.markActiveItemsTriage(
+            ownerId,
+            scopeMismatchItemIds,
+            'failed',
+            'coordinator_scope_mismatch',
+          );
+        }
+
+        if (activeEntries.length === 0) {
+          if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+          return {
+            claimed: claimed.length,
+            ok: scopeMismatchQueueIds.length === 0,
+            ...(scopeMismatchQueueIds.length > 0 && { error: 'coordinator_scope_mismatch' }),
+          };
+        }
+
+        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
+        await this.markActiveItemsTriage(
+          ownerId,
+          activeItems.map((i) => i.id),
+          'triaging',
+          null,
+        );
+        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: claimed.length };
         this.lastBatchByKey.set(k, { batchId });
         this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
-        return { claimed: activeEntries.length, ok: true };
-      }
 
-      const errMsg = execResult.error || '目标会话分拣失败，请稍后重试。';
-      if (remainingEntries.length === 0) {
+        const terminatedEarlyIds = new Set<string>();
+        const terminateBlockedEntries = async (
+          itemIds: readonly string[],
+          reason: string,
+          ts: string,
+        ): Promise<void> => {
+          if (this.closed) return;
+          const toFail = activeEntries.filter(
+            (e) => itemIds.includes(e.itemId) && !terminatedEarlyIds.has(e.id),
+          );
+          if (toFail.length === 0) return;
+          await this.store.requeueOrFailTriageBatch(
+            ownerId,
+            coordinatorId,
+            toFail.map((e) => e.id),
+            reason,
+            0,
+            ts,
+            ts,
+          );
+          for (const entry of toFail) terminatedEarlyIds.add(entry.id);
+          if (this.closed) return;
+          await this.markActiveItemsTriage(
+            ownerId,
+            toFail.map((e) => e.itemId),
+            'failed',
+            reason,
+          );
+          if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+        };
+
+        let execResult: TriageBatchExecutionResult;
+        try {
+          execResult = await this.callbacks.executeBatch({
+            ownerId,
+            coordinator: freshCoord,
+            batchId,
+            dispatchRequestId,
+            queueEntries: activeEntries,
+            items: activeItems,
+            onBlockedItems: (itemIds, reason) =>
+              terminateBlockedEntries(itemIds, reason, new Date(this.now()).toISOString()),
+          });
+        } catch (err) {
+          if (!this.closed) this.callbacks.onError?.(ownerId, coordinatorId, err);
+          execResult = {
+            ok: false,
+            error: err instanceof Error ? err.message : '目标会话分拣执行异常，请稍后重试。',
+            errorCode: 'triage_execution_exception',
+          };
+        }
+        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: activeEntries.length };
+
+        const finishedIso = new Date(this.now()).toISOString();
+        const blockedSet = new Set(execResult.blockedItemIds ?? []);
+        const remainingEntries = activeEntries.filter(
+          (e) => !blockedSet.has(e.itemId) && !terminatedEarlyIds.has(e.id),
+        );
+
+        if (blockedSet.size > 0) {
+          const blockErr =
+            execResult.blockedError || execResult.error || 'coordinator_scope_mismatch';
+          await terminateBlockedEntries([...blockedSet], blockErr, finishedIso);
+          if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: activeEntries.length };
+        }
+
+        if (execResult.terminalBlocked) {
+          const termErr = execResult.errorCode || execResult.error || 'coordinator_scope_mismatch';
+          if (remainingEntries.length > 0) {
+            await this.store.requeueOrFailTriageBatch(
+              ownerId,
+              coordinatorId,
+              remainingEntries.map((e) => e.id),
+              termErr,
+              0,
+              finishedIso,
+              finishedIso,
+            );
+            if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: activeEntries.length };
+            await this.markActiveItemsTriage(
+              ownerId,
+              remainingEntries.map((e) => e.itemId),
+              'failed',
+              termErr,
+            );
+          }
+          this.lastBatchByKey.set(k, { batchId, lastError: termErr });
+          if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+          return { claimed: activeEntries.length, ok: false, error: termErr };
+        }
+
+        if (execResult.ok) {
+          if (remainingEntries.length > 0) {
+            await this.store.completeTriageBatch(
+              ownerId,
+              coordinatorId,
+              remainingEntries.map((e) => e.id),
+              finishedIso,
+            );
+          }
+          this.lastBatchByKey.set(k, { batchId });
+          if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+          return { claimed: activeEntries.length, ok: true };
+        }
+
+        const errMsg = execResult.error || '目标会话分拣失败，请稍后重试。';
+        if (remainingEntries.length === 0) {
+          this.lastBatchByKey.set(k, { batchId, lastError: errMsg });
+          if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+          return { claimed: activeEntries.length, ok: false, error: errMsg };
+        }
+        const maxAttemptsSeen = Math.max(...remainingEntries.map((e) => e.attempts));
+        const backoffMs =
+          RETRY_BACKOFF_MS[
+            Math.min(Math.max(0, maxAttemptsSeen - 1), RETRY_BACKOFF_MS.length - 1)
+          ]!;
+        const nextAvailableAt = new Date(this.now() + backoffMs).toISOString();
+        const outcome = await this.store.requeueOrFailTriageBatch(
+          ownerId,
+          coordinatorId,
+          remainingEntries.map((e) => e.id),
+          errMsg,
+          briefingLimits.maxTriageAttempts,
+          nextAvailableAt,
+          finishedIso,
+        );
+        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: activeEntries.length };
+        await this.markActiveItemsTriage(ownerId, outcome.requeued, 'queued', errMsg);
+        if (this.closed) return { ...CLOSED_BATCH_RESULT, claimed: activeEntries.length };
+        await this.markActiveItemsTriage(ownerId, outcome.failed, 'failed', errMsg);
         this.lastBatchByKey.set(k, { batchId, lastError: errMsg });
-        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+        if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
         return { claimed: activeEntries.length, ok: false, error: errMsg };
-      }
-      const maxAttemptsSeen = Math.max(...remainingEntries.map((e) => e.attempts));
-      const backoffMs =
-        RETRY_BACKOFF_MS[Math.min(Math.max(0, maxAttemptsSeen - 1), RETRY_BACKOFF_MS.length - 1)]!;
-      const nextAvailableAt = new Date(this.now() + backoffMs).toISOString();
-      const outcome = await this.store.requeueOrFailTriageBatch(
-        ownerId,
-        coordinatorId,
-        remainingEntries.map((e) => e.id),
-        errMsg,
-        briefingLimits.maxTriageAttempts,
-        nextAvailableAt,
-        finishedIso,
-      );
-      await this.markActiveItemsTriage(ownerId, outcome.requeued, 'queued', errMsg);
-      await this.markActiveItemsTriage(ownerId, outcome.failed, 'failed', errMsg);
-      this.lastBatchByKey.set(k, { batchId, lastError: errMsg });
-      this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
-      return { claimed: activeEntries.length, ok: false, error: errMsg };
-    } finally {
-      this.inFlight.delete(k);
-      const shouldRecheck = this.recheckAfterFinish.delete(k);
-      if (!this.closed) {
-        const remaining = await this.store.getTriageQueueCounts(ownerId, coordinatorId);
-        if (remaining.queued > 0 || shouldRecheck) {
-          await this.scheduleCoordinator(ownerId, coordinatorId);
+      } finally {
+        this.inFlight.delete(k);
+        const shouldRecheck = this.recheckAfterFinish.delete(k);
+        if (!this.closed) {
+          const remaining = await this.store.getTriageQueueCounts(ownerId, coordinatorId);
+          if (!this.closed && (remaining.queued > 0 || shouldRecheck)) {
+            await this.scheduleCoordinator(ownerId, coordinatorId);
+          }
         }
       }
-    }
+    });
   }
 
   activeTimerCount(): number {

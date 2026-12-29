@@ -5411,3 +5411,234 @@ test('Track 95D P0 cold-start & shutdown hardening (SQLite + PGlite): hanging li
 
   assert.deepEqual(unhandled, [], 'Zero unhandledRejection allowed during hang/close scenarios');
 });
+
+test('Track 95D R4 shutdown race hardening (SQLite + PGlite): close() during suspended getTriageQueueCounts() registers 0 timers, and close() during suspended flushNow() reconcileBeforeDispatch() drains cleanly with 0 closed-store errors', async (t) => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  for (const driver of ['sqlite', 'pglite'] as const) {
+    const createFreshStore = async (suffix: string) => {
+      if (driver === 'sqlite') {
+        const dir = await mkdtemp(join(tmpdir(), `pier-briefing-r4-${suffix}-`));
+        t.after(() => rm(dir, { recursive: true, force: true }));
+        return new SqliteBriefingStore(dir);
+      }
+      const pg = new PGlite();
+      t.after(() => pg.close());
+      const pgStore = new PostgresBriefingStore(
+        createPgliteDbContext(pg, `pier_briefing_r4_${suffix}`),
+      );
+      await pgStore.init();
+      return pgStore;
+    };
+
+    const makeHost = (
+      logs: Array<{ level: string; event: string; fields?: Record<string, unknown> }>,
+    ) => ({
+      log(level: string, event: string, fields?: Record<string, unknown>) {
+        logs.push({ level, event, fields });
+      },
+      notifyWorkspaceChange() {},
+      onEvent: () => () => {},
+      onHumanSend: () => () => {},
+      onHumanSendLifecycle: () => () => {},
+      registerAttentionProvider() {},
+      getRequestPrincipal: () => ({ id: 'admin', role: 'admin' as const }),
+      authorizeResource: async () => true,
+      authorizeSession: async () => true,
+      captureSubject: () => undefined,
+      async listSessions() {
+        return { sessions: [] };
+      },
+      async listSessionsForRequest() {
+        return { sessions: [] };
+      },
+      async readSessionReadCursors() {
+        return {};
+      },
+    });
+
+    const nowIso = new Date().toISOString();
+
+    // Case 1 (P1-1): suspend getTriageQueueCounts() during cold-start scheduleCoordinator(),
+    // call service.close(), then release -> activeTimerCount() MUST remain 0.
+    const store1 = await createFreshStore('counts');
+    const coord1 = await store1.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `r4-coord-counts-${driver}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 60,
+      maxWaitSeconds: 120,
+      maxBatchSize: 10,
+    });
+    await store1.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord1.id,
+        dedupeKey: `r4:counts:${driver}`,
+        sessionId: 's-r4-counts',
+        sessionTitle: 'R4 Counts',
+        turnId: 'r4-c1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Pending item',
+        summary: 'Pending item',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord1.id,
+        sessionId: 's-r4-counts',
+        turnId: 'r4-c1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    let enteredCountsResolve!: () => void;
+    const enteredCounts = new Promise<void>((resolve) => {
+      enteredCountsResolve = resolve;
+    });
+    let releaseCounts!: () => void;
+    const countsGate = new Promise<void>((resolve) => {
+      releaseCounts = resolve;
+    });
+    const origGetCounts = store1.getTriageQueueCounts.bind(store1);
+    let interceptedCounts = false;
+    store1.getTriageQueueCounts = (async (ownerId: string, coordinatorId: string) => {
+      const counts = await origGetCounts(ownerId, coordinatorId);
+      if (!interceptedCounts) {
+        interceptedCounts = true;
+        enteredCountsResolve();
+        await countsGate;
+      }
+      return counts;
+    }) as typeof store1.getTriageQueueCounts;
+
+    const logs1: Array<{ level: string; event: string; fields?: Record<string, unknown> }> = [];
+    const service1 = new BriefingService(
+      makeHost(logs1) as unknown as ConstructorParameters<typeof BriefingService>[0],
+      store1,
+    );
+    await service1.start();
+    await enteredCounts;
+
+    const closePromise1 = service1.close();
+    releaseCounts();
+    await closePromise1;
+
+    assert.equal(
+      service1.triageQueue.activeTimerCount(),
+      0,
+      `[${driver}] close() during suspended getTriageQueueCounts() must leave 0 active timers`,
+    );
+    const closedErrors1 = logs1.filter((entry) => {
+      const msg = JSON.stringify(entry.fields ?? {}).toLowerCase();
+      return msg.includes('already closed') || msg.includes('database is not open');
+    });
+    assert.deepEqual(closedErrors1, [], `[${driver}] Case 1 must produce 0 closed-store errors`);
+
+    // Case 2 (P1-2): suspend flushNow()'s reconcileBeforeDispatch(), call service.close(),
+    // verify close() drains before closing store, then release -> 0 closed-store errors & 0 unhandled rejections.
+    const store2 = await createFreshStore('reconcile');
+    const coord2 = await store2.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `r4-coord-reconcile-${driver}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 60,
+      maxWaitSeconds: 120,
+      maxBatchSize: 10,
+    });
+    await store2.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord2.id,
+        dedupeKey: `r4:reconcile:${driver}`,
+        sessionId: 's-r4-reconcile',
+        sessionTitle: 'R4 Reconcile',
+        turnId: 'r4-r1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Pending flush item',
+        summary: 'Pending flush item',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord2.id,
+        sessionId: 's-r4-reconcile',
+        turnId: 'r4-r1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    const logs2: Array<{ level: string; event: string; fields?: Record<string, unknown> }> = [];
+    const service2 = new BriefingService(
+      makeHost(logs2) as unknown as ConstructorParameters<typeof BriefingService>[0],
+      store2,
+    );
+
+    let enteredReconcileResolve!: () => void;
+    const enteredReconcile = new Promise<void>((resolve) => {
+      enteredReconcileResolve = resolve;
+    });
+    let releaseReconcile!: () => void;
+    const reconcileGate = new Promise<void>((resolve) => {
+      releaseReconcile = resolve;
+    });
+    service2.stateSync.reconcileInboxState = async () => {
+      enteredReconcileResolve();
+      await reconcileGate;
+      return { resolvedByRead: 0, resolvedByArchive: 0, skippedQueueCount: 0, changed: false };
+    };
+
+    const flushPromise = service2.triageQueue.flushNow('admin', coord2.id);
+    await enteredReconcile;
+
+    const closePromise2 = service2.close();
+    const closeStateBeforeRelease = await Promise.race([
+      closePromise2.then(() => 'closed' as const),
+      new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 25)),
+    ]);
+    assert.equal(
+      closeStateBeforeRelease,
+      'pending',
+      `[${driver}] service.close() must wait for triageQueue.drain() before closing store`,
+    );
+
+    releaseReconcile();
+    const [flushResult] = await Promise.all([flushPromise, closePromise2]);
+    assert.equal(flushResult.started, false);
+    assert.equal(flushResult.ok, false);
+    assert.equal(service2.triageQueue.activeTimerCount(), 0);
+
+    const closedErrors2 = logs2.filter((entry) => {
+      const msg = JSON.stringify(entry.fields ?? {}).toLowerCase();
+      return msg.includes('already closed') || msg.includes('database is not open');
+    });
+    assert.deepEqual(
+      closedErrors2,
+      [],
+      `[${driver}] Case 2 must produce 0 "Briefing store is already closed" / "database is not open" errors`,
+    );
+  }
+
+  assert.deepEqual(unhandled, [], 'Zero unhandledRejection allowed during R4 shutdown race tests');
+});
