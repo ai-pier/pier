@@ -1,47 +1,14 @@
 import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
-import { buildBriefingAttentionItems } from './attention-sync.ts';
-import {
-  coordinatorToBriefingConfig,
-  createDefaultBriefingConfig,
-  DEFAULT_BRIEFING_PROMPT,
-  type BriefingAuditRecord,
-  type BriefingConfig,
-  type BriefingConfigPatch,
-  type BriefingCoordinator,
-  type BriefingCoordinatorCreateInput,
-  type BriefingCoordinatorPatch,
-  type BriefingItem,
-  type BriefingItemStatus,
-  type BriefingMemoryEntry,
-  type BriefingOnboardingHint,
-  type BriefingPriority,
-  type BriefingSource,
-  type BriefingStatusSnapshot,
-} from './model.ts';
+import * as M from './model.ts';
 import { BriefingCollector, DEFAULT_OWNER_ID } from './collector.ts';
 import { BriefingDigestRunner, type DigestRunResult } from './digest-runner.ts';
 import { BriefingScheduler } from './scheduler.ts';
-import {
-  applyCoordinatorPatch,
-  buildBriefingStatusSnapshot,
-  createCoordinatorRecord,
-  createCoordinatorSessionForInstance,
-  resolveCoordinatorForRequest,
-  sendCoordinatorChatMessage,
-} from './service-coordinators.ts';
-import {
-  deleteScopedMemory,
-  listScopedAudits,
-  listScopedBriefingItems,
-  listScopedMemories,
-  recordScopedAudit,
-  replyToBriefingItem,
-  upsertScopedCoordinatorItem,
-  upsertScopedMemory,
-  type ItemServiceDeps,
-} from './service-items.ts';
+import * as coordOps from './service-coordinators.ts';
+import * as itemOps from './service-items.ts';
+import * as ruleOps from './service-rules.ts';
 import type { BriefingStoreLike, ListBriefingItemsQuery } from './store-schema.ts';
+import { TriageQueueRunner } from './triage-queue.ts';
 
 export interface BriefingServiceOptions {
   digestTimeoutMs?: number;
@@ -54,6 +21,7 @@ export class BriefingService {
   readonly store: BriefingStoreLike;
   readonly collector: BriefingCollector;
   readonly digestRunner: BriefingDigestRunner;
+  readonly triageQueue: TriageQueueRunner;
   readonly scheduler: BriefingScheduler;
   private readonly onboardingBacklogMs?: number;
   private readonly now: () => number;
@@ -67,50 +35,82 @@ export class BriefingService {
     this.store = store;
     this.onboardingBacklogMs = options.onboardingBacklogMs;
     this.now = options.now ?? (() => Date.now());
-    this.collector = new BriefingCollector(host, store, {
-      onBufferAppended: (ownerId, coordinatorId) => {
-        void this.scheduler.notifyBufferAppended(ownerId, coordinatorId);
-        this.host.notifyWorkspaceChange();
-      },
-      onCoordinatorTurnCompleted: (ownerId, coordinatorId, sessionId, turnId) => {
-        void this.digestRunner.notifyCoordinatorTurnCompleted(
-          ownerId,
-          coordinatorId,
-          sessionId,
-          turnId,
-        );
-      },
-      onCoordinatorTurnFailed: (ownerId, coordinatorId, sessionId, errorMessage) => {
-        this.digestRunner.notifyCoordinatorTurnFailed(
-          ownerId,
-          coordinatorId,
-          sessionId,
-          errorMessage,
-        );
-      },
-      onQueueChanged: () => {
-        this.host.notifyWorkspaceChange();
-      },
-    });
-    this.digestRunner = new BriefingDigestRunner(host, store, this.collector, {
+    this.digestRunner = new BriefingDigestRunner(host, store, {
       digestTimeoutMs: options.digestTimeoutMs,
     });
-    this.scheduler = new BriefingScheduler(store, {
-      onTriggerDigest: async (ownerId, coordinatorId, trigger) => {
-        await this.digestRunner.runDigest(ownerId, coordinatorId, trigger);
-        this.host.notifyWorkspaceChange();
+    this.triageQueue = new TriageQueueRunner(
+      store,
+      {
+        executeBatch: async (ctx) => {
+          const res = await this.digestRunner.runTriageBatch({
+            ownerId: ctx.ownerId,
+            coordinator: ctx.coordinator,
+            batchId: ctx.batchId,
+            items: ctx.items,
+            trigger: 'debounce',
+          });
+          return {
+            ok: res.ok,
+            ...(res.error && { error: res.error }),
+            ...(res.errorCode && { errorCode: res.errorCode }),
+          };
+        },
+        onQueueStateChanged: () => this.host.notifyWorkspaceChange(),
+        onError: (ownerId, coordinatorId, error) =>
+          this.host.log('warn', 'pier.briefing.triage_queue_error', {
+            ownerId,
+            coordinatorId,
+            error: error instanceof Error ? error.message : String(error),
+          }),
       },
-      onError: (ownerId, coordinatorId, error) => {
-        this.host.log('warn', 'pier.briefing.scheduler_error', {
-          ownerId,
-          coordinatorId,
-          error: error instanceof Error ? error.message : String(error),
-        });
+      this.now,
+    );
+    this.collector = new BriefingCollector(
+      host,
+      store,
+      {
+        onInboxMessageQueued: (ownerId, coordinatorId) => {
+          void this.triageQueue.notifyEnqueued(ownerId, coordinatorId);
+        },
+        onCoordinatorTurnCompleted: (ownerId, coordinatorId, sessionId, turnId) => {
+          void this.digestRunner.notifyCoordinatorTurnCompleted(
+            ownerId,
+            coordinatorId,
+            sessionId,
+            turnId,
+          );
+        },
+        onCoordinatorTurnFailed: (ownerId, coordinatorId, sessionId, errorMessage) => {
+          this.digestRunner.notifyCoordinatorTurnFailed(
+            ownerId,
+            coordinatorId,
+            sessionId,
+            errorMessage,
+          );
+        },
+        onQueueChanged: () => this.host.notifyWorkspaceChange(),
       },
-    });
+      this.now,
+    );
+    this.scheduler = new BriefingScheduler(
+      store,
+      {
+        onTriggerDigest: async (ownerId, coordinatorId) => {
+          await this.triageQueue.flushNow(ownerId, coordinatorId);
+          this.host.notifyWorkspaceChange();
+        },
+        onError: (ownerId, coordinatorId, error) =>
+          this.host.log('warn', 'pier.briefing.scheduler_error', {
+            ownerId,
+            coordinatorId,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+      },
+      this.now,
+    );
   }
 
-  private itemDeps(): ItemServiceDeps {
+  private itemDeps(): itemOps.ItemServiceDeps {
     return {
       host: this.host,
       store: this.store,
@@ -120,20 +120,49 @@ export class BriefingService {
     };
   }
 
+  private rulesDeps(): ruleOps.RulesServiceDeps {
+    return {
+      host: this.host,
+      store: this.store,
+      collector: this.collector,
+      digestRunner: this.digestRunner,
+      triageQueue: this.triageQueue,
+      scheduler: this.scheduler,
+      now: this.now,
+      readTopologySafe: () => this.readTopologySafe(),
+      assertSessionAccess: (req, action, sessionId) =>
+        this.assertSessionAccess(req, action, sessionId),
+    };
+  }
+
+  private async withOwner<T>(
+    request: unknown,
+    action: 'read' | 'write',
+    fn: (ownerId: string) => Promise<T>,
+  ): Promise<T> {
+    const ownerId = this.resolveOwner(request);
+    await this.assertOwnerAccess(request, ownerId, action);
+    return fn(ownerId);
+  }
+
   async start(): Promise<void> {
     this.collector.start();
+    await this.triageQueue.start();
     await this.scheduler.start();
-    this.host.registerAttentionProvider(async (ctx) => {
+    this.host.registerAttentionProvider((ctx) => {
       const ownerId = ctx.principal?.role === 'user' ? ctx.principal.id : DEFAULT_OWNER_ID;
-      await this.store.wakeSnoozedItems(ownerId, new Date(this.now()).toISOString());
-      const items = await this.store.listItems({ ownerId, statuses: ['open'], limit: 100 });
-      const filterSet = ctx.sessionIds ? new Set(ctx.sessionIds) : undefined;
-      return buildBriefingAttentionItems(items, filterSet);
+      return itemOps.buildActionNeededAttentionItems(
+        this.store,
+        ownerId,
+        new Date(this.now()).toISOString(),
+        ctx.sessionIds,
+      );
     });
   }
 
   async close(): Promise<void> {
     this.scheduler.stop();
+    this.triageQueue.stop();
     this.collector.stop();
     this.digestRunner.close();
     await this.store.close();
@@ -141,9 +170,7 @@ export class BriefingService {
 
   resolveOwner(request: unknown): string {
     const principal = this.host.getRequestPrincipal(request);
-    if (!principal) {
-      throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
-    }
+    if (!principal) throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
     return principal.role === 'user' ? principal.id : DEFAULT_OWNER_ID;
   }
 
@@ -157,9 +184,7 @@ export class BriefingService {
       id: ownerId,
       ...(ownerId !== DEFAULT_OWNER_ID && { ownerId }),
     });
-    if (!allowed) {
-      throw new PierError('forbidden', '无权访问该待办队列资源。', 403);
-    }
+    if (!allowed) throw new PierError('forbidden', '无权访问该收件箱资源。', 403);
   }
 
   async assertSessionAccess(
@@ -168,9 +193,7 @@ export class BriefingService {
     sessionId: string,
   ): Promise<void> {
     const allowed = await this.host.authorizeSession(request, action, sessionId);
-    if (!allowed) {
-      throw new PierError('forbidden', `无权访问目标会话（${sessionId}）。`, 403);
-    }
+    if (!allowed) throw new PierError('forbidden', `无权访问目标会话（${sessionId}）。`, 403);
   }
 
   private async readTopologySafe(): Promise<ReadonlyMap<string, SessionTopologyInfo>> {
@@ -182,106 +205,140 @@ export class BriefingService {
     }
   }
 
-  async getStatus(request: unknown, coordinatorId?: string): Promise<BriefingStatusSnapshot> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'read');
-    return buildBriefingStatusSnapshot({
-      host: this.host,
-      store: this.store,
-      request,
-      ownerId,
-      coordinatorId,
-      topology: await this.readTopologySafe(),
-      nowMs: this.now(),
-      onboardingBacklogMs: this.onboardingBacklogMs,
-      reconcileAttention: (args) =>
-        this.collector.reconcileAttention(ownerId, request, { ...args, notify: false }),
+  getStatus(request: unknown, coordinatorId?: string): Promise<M.BriefingStatusSnapshot> {
+    return this.withOwner(request, 'read', async (ownerId) =>
+      coordOps.buildBriefingStatusSnapshot({
+        host: this.host,
+        store: this.store,
+        triageQueue: this.triageQueue,
+        request,
+        ownerId,
+        coordinatorId,
+        topology: await this.readTopologySafe(),
+        nowMs: this.now(),
+        onboardingBacklogMs: this.onboardingBacklogMs,
+      }),
+    );
+  }
+
+  listCoordinators(request: unknown): Promise<{ coordinators: M.BriefingCoordinator[] }> {
+    return this.withOwner(request, 'read', async (ownerId) => ({
+      coordinators: await this.store.listCoordinators(ownerId),
+    }));
+  }
+
+  getCoordinator(request: unknown, id: string): Promise<{ coordinator: M.BriefingCoordinator }> {
+    return this.withOwner(request, 'read', async (ownerId) => {
+      const coordinator = await this.store.getCoordinator(ownerId, id);
+      if (!coordinator) throw new PierError('not_found', `总控实例不存在（${id}）。`, 404);
+      return { coordinator };
     });
   }
 
-  async listCoordinators(request: unknown): Promise<{ coordinators: BriefingCoordinator[] }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'read');
-    return { coordinators: await this.store.listCoordinators(ownerId) };
+  createCoordinator(
+    request: unknown,
+    input: M.BriefingCoordinatorCreateInput,
+  ): Promise<{ coordinator: M.BriefingCoordinator }> {
+    return this.withOwner(request, 'write', async (ownerId) => ({
+      coordinator: await coordOps.createCoordinatorRecord({
+        store: this.store,
+        scheduler: this.scheduler,
+        triageQueue: this.triageQueue,
+        host: this.host,
+        ownerId,
+        data: input,
+        assertSessionAccess: (sessionId) => this.assertSessionAccess(request, 'reply', sessionId),
+      }),
+    }));
   }
 
-  async getCoordinator(
+  updateCoordinator(
     request: unknown,
     id: string,
-  ): Promise<{ coordinator: BriefingCoordinator }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'read');
-    const coordinator = await this.store.getCoordinator(ownerId, id);
-    if (!coordinator) throw new PierError('not_found', `总控实例不存在（${id}）。`, 404);
-    return { coordinator };
+    patch: M.BriefingCoordinatorPatch,
+  ): Promise<{ coordinator: M.BriefingCoordinator }> {
+    return this.withOwner(request, 'write', async (ownerId) => ({
+      coordinator: await ruleOps.updateScopedCoordinator(
+        this.rulesDeps(),
+        request,
+        ownerId,
+        id,
+        patch,
+      ),
+    }));
   }
 
-  async createCoordinator(
+  deleteCoordinator(request: unknown, id: string): Promise<{ deleted: boolean }> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      ruleOps.deleteScopedCoordinator(this.rulesDeps(), ownerId, id),
+    );
+  }
+
+  listInboxRules(request: unknown): Promise<{ rules: M.InboxFilterRule[] }> {
+    return this.withOwner(request, 'read', async (ownerId) => ({
+      rules: await this.collector.ensureDefaultRules(ownerId),
+    }));
+  }
+
+  createInboxRule(
     request: unknown,
-    input: BriefingCoordinatorCreateInput,
-  ): Promise<{ coordinator: BriefingCoordinator }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const coordinator = await createCoordinatorRecord({
-      store: this.store,
-      scheduler: this.scheduler,
-      host: this.host,
-      ownerId,
-      data: input,
-      assertSessionAccess: (sessionId) => this.assertSessionAccess(request, 'reply', sessionId),
-    });
-    return { coordinator };
+    input: M.InboxFilterRuleCreateInput,
+  ): Promise<{ rule: M.InboxFilterRule }> {
+    return this.withOwner(request, 'write', async (ownerId) => ({
+      rule: await ruleOps.createScopedInboxRule(this.rulesDeps(), request, ownerId, input),
+    }));
   }
 
-  async updateCoordinator(
+  updateInboxRule(
     request: unknown,
     id: string,
-    patch: BriefingCoordinatorPatch,
-  ): Promise<{ coordinator: BriefingCoordinator }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const prev = await this.store.getCoordinator(ownerId, id);
-    if (!prev) throw new PierError('not_found', `总控实例不存在（${id}）。`, 404);
-
-    const next = await applyCoordinatorPatch({
-      base: prev,
-      patch,
-      assertSessionAccess: (sessionId) => this.assertSessionAccess(request, 'reply', sessionId),
-    });
-    const saved = await this.store.saveCoordinator(next);
-
-    const prefs = await this.store.getOwnerPrefs(ownerId);
-    if (patch.setAsDefault || (saved.enabled && !prefs.overviewEnabled)) {
-      await this.store.saveOwnerPrefs({
-        ...prefs,
-        ...(saved.enabled && { overviewEnabled: true }),
-        ...(patch.setAsDefault && { defaultCoordinatorId: saved.id }),
-        updatedAt: new Date().toISOString(),
-      });
-    }
-    if (!saved.enabled || saved.deterministicOnly) this.scheduler.cancelDebounce(saved.id);
-    await this.scheduler.rescheduleCoordinator(ownerId, saved.id);
-    this.host.notifyWorkspaceChange();
-    return { coordinator: saved };
+    patch: M.InboxFilterRulePatch,
+  ): Promise<{ rule: M.InboxFilterRule }> {
+    return this.withOwner(request, 'write', async (ownerId) => ({
+      rule: await ruleOps.updateScopedInboxRule(this.rulesDeps(), request, ownerId, id, patch),
+    }));
   }
 
-  async deleteCoordinator(request: unknown, id: string): Promise<{ deleted: boolean }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const deleted = await this.store.deleteCoordinator(ownerId, id);
-    if (!deleted) throw new PierError('not_found', `总控实例不存在（${id}）。`, 404);
-    this.scheduler.removeCoordinator(id);
-    const remaining = await this.store.listCoordinators(ownerId);
-    const prefs = await this.store.getOwnerPrefs(ownerId);
-    if (!prefs.defaultCoordinatorId && remaining[0]) {
-      await this.store.saveOwnerPrefs({
-        ...prefs,
-        defaultCoordinatorId: remaining[0].id,
-        updatedAt: new Date().toISOString(),
-      });
-    }
-    this.host.notifyWorkspaceChange();
-    return { deleted: true };
+  deleteInboxRule(request: unknown, id: string): Promise<{ deleted: boolean }> {
+    return this.withOwner(request, 'write', async (ownerId) => {
+      const deleted = await this.store.deleteInboxRule(ownerId, id);
+      if (!deleted) throw new PierError('not_found', `过滤规则不存在（${id}）。`, 404);
+      this.host.notifyWorkspaceChange();
+      return { deleted: true };
+    });
+  }
+
+  explainInboxRule(
+    request: unknown,
+    input: M.InboxRuleExplainRequest,
+  ): Promise<{ evaluation: M.InboxRuleEvaluation }> {
+    return this.withOwner(request, 'read', async (ownerId) => ({
+      evaluation: await ruleOps.explainScopedInboxRule(this.rulesDeps(), ownerId, input),
+    }));
+  }
+
+  flushTriageQueue(
+    request: unknown,
+    coordinatorId?: string,
+  ): Promise<{ started: boolean; ok: boolean; coordinatorId?: string; error?: string }> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      ruleOps.flushScopedTriageQueue(this.rulesDeps(), request, ownerId, coordinatorId),
+    );
+  }
+
+  applyTriageDecisions(
+    request: unknown,
+    payload: M.TriageBatchPayload,
+  ): Promise<{ appliedCount: number; autoHandledCount: number; skippedIds: string[] }> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      ruleOps.applyScopedTriageDecisions(this.rulesDeps(), request, ownerId, payload),
+    );
+  }
+
+  retryTriageItem(request: unknown, itemId: string): Promise<{ ok: boolean }> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      ruleOps.retryScopedTriageItem(this.rulesDeps(), request, ownerId, itemId),
+    );
   }
 
   private async updateOwnerPrefs(
@@ -289,171 +346,152 @@ export class BriefingService {
     mutate: (
       prefs: Awaited<ReturnType<BriefingStoreLike['getOwnerPrefs']>>,
       nowIso: string,
-    ) => {
-      overviewEnabled?: boolean;
-      hintDismissedAt?: string | undefined;
-    },
+    ) => { overviewEnabled?: boolean; hintDismissedAt?: string | undefined },
   ): Promise<void> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const nowIso = new Date(this.now()).toISOString();
-    const prefs = await this.store.getOwnerPrefs(ownerId);
-    await this.store.saveOwnerPrefs({ ...prefs, ...mutate(prefs, nowIso), updatedAt: nowIso });
-    this.host.notifyWorkspaceChange();
+    await this.withOwner(request, 'write', async (ownerId) => {
+      const nowIso = new Date(this.now()).toISOString();
+      const prefs = await this.store.getOwnerPrefs(ownerId);
+      await this.store.saveOwnerPrefs({ ...prefs, ...mutate(prefs, nowIso), updatedAt: nowIso });
+      this.host.notifyWorkspaceChange();
+    });
   }
 
   async dismissOnboardingHint(
     request: unknown,
-  ): Promise<{ onboardingHint: BriefingOnboardingHint }> {
-    await this.updateOwnerPrefs(request, (prefs, nowIso) => ({
-      hintDismissedAt: prefs.hintDismissedAt ?? nowIso,
+  ): Promise<{ onboardingHint: M.BriefingOnboardingHint }> {
+    await this.updateOwnerPrefs(request, (p, nowIso) => ({
+      hintDismissedAt: p.hintDismissedAt ?? nowIso,
     }));
     return { onboardingHint: (await this.getStatus(request)).onboardingHint };
   }
 
-  async activateOverview(request: unknown): Promise<BriefingStatusSnapshot> {
+  activateOverview(request: unknown): Promise<M.BriefingStatusSnapshot> {
     return this.setOverviewVisibility(request, true);
   }
 
-  async setOverviewVisibility(request: unknown, enabled: boolean): Promise<BriefingStatusSnapshot> {
+  async setOverviewVisibility(
+    request: unknown,
+    enabled: boolean,
+  ): Promise<M.BriefingStatusSnapshot> {
     await this.updateOwnerPrefs(request, () => ({ overviewEnabled: enabled }));
     return this.getStatus(request);
   }
 
-  async resetOnboardingHint(request: unknown): Promise<{ onboardingHint: BriefingOnboardingHint }> {
+  async resetOnboardingHint(
+    request: unknown,
+  ): Promise<{ onboardingHint: M.BriefingOnboardingHint }> {
     await this.updateOwnerPrefs(request, () => ({ hintDismissedAt: undefined }));
     return { onboardingHint: (await this.getStatus(request)).onboardingHint };
   }
 
-  async listItems(
+  listItems(
     request: unknown,
     query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds'>,
-  ): Promise<BriefingItem[]> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'read');
-    if (query.source !== 'coordinator') {
-      await this.collector.reconcileAttention(ownerId, request, {
-        nowIso: new Date(this.now()).toISOString(),
-        notify: false,
-      });
-    }
-    return listScopedBriefingItems(this.itemDeps(), request, ownerId, query);
+  ): Promise<M.BriefingItem[]> {
+    return this.withOwner(request, 'read', (ownerId) =>
+      itemOps.listScopedBriefingItems(this.itemDeps(), request, ownerId, query),
+    );
   }
 
-  async replyToItem(
+  replyToItem(
     request: unknown,
     id: string,
     text: string,
     requestId?: string,
-  ): Promise<{ item: BriefingItem; receipt: Receipt; requestId: string }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    return replyToBriefingItem(this.itemDeps(), request, ownerId, id, text, requestId);
+  ): Promise<{ item: M.BriefingItem; receipt: Receipt; requestId: string }> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.replyToBriefingItem(this.itemDeps(), request, ownerId, id, text, requestId),
+    );
   }
 
-  private async updateItemStatusOrThrow(
+  updateItemBucket(
     request: unknown,
     id: string,
-    patch: Parameters<BriefingStoreLike['updateItemStatus']>[2],
-  ): Promise<BriefingItem> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const updated = await this.store.updateItemStatus(ownerId, id, patch);
-    if (!updated) throw new PierError('not_found', '待办条目不存在。', 404);
-    this.host.notifyWorkspaceChange();
-    return updated;
+    bucket: M.BriefingBucket,
+    reason?: string,
+  ): Promise<M.BriefingItem> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.updateScopedItemBucket(this.itemDeps(), ownerId, id, bucket, reason),
+    );
   }
 
-  async resolveItem(request: unknown, id: string, note?: string): Promise<BriefingItem> {
-    return this.updateItemStatusOrThrow(request, id, {
-      status: 'resolved',
-      snoozedUntil: null,
-      resolvedAt: new Date(this.now()).toISOString(),
-      resolvedBy: note?.trim() ? `manual:${note.trim().slice(0, 80)}` : 'manual',
+  markReviewDone(request: unknown, coordinatorId?: string): Promise<{ updated: number }> {
+    return this.withOwner(request, 'write', async (ownerId) => {
+      const updated = await this.store.markReviewItemsDone(
+        ownerId,
+        coordinatorId ? [M.GLOBAL_COORDINATOR_ID, coordinatorId] : undefined,
+      );
+      if (updated > 0) this.host.notifyWorkspaceChange();
+      return { updated };
     });
   }
 
-  async snoozeItem(
+  resolveItem(request: unknown, id: string, note?: string): Promise<M.BriefingItem> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.resolveScopedItem(
+        this.itemDeps(),
+        ownerId,
+        id,
+        new Date(this.now()).toISOString(),
+        note,
+      ),
+    );
+  }
+
+  snoozeItem(
     request: unknown,
     id: string,
     input: { minutes?: number; until?: string },
-  ): Promise<BriefingItem> {
-    const untilIso = input.until
-      ? new Date(input.until).toISOString()
-      : new Date(this.now() + (input.minutes ?? 30) * 60_000).toISOString();
-    return this.updateItemStatusOrThrow(request, id, {
-      status: 'snoozed',
-      snoozedUntil: untilIso,
-      resolvedAt: null,
-      resolvedBy: null,
-    });
+  ): Promise<M.BriefingItem> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.snoozeScopedItem(this.itemDeps(), ownerId, id, this.now(), input),
+    );
   }
 
-  async dismissItem(request: unknown, id: string): Promise<BriefingItem> {
-    return this.updateItemStatusOrThrow(request, id, {
-      status: 'dismissed',
-      snoozedUntil: null,
-      resolvedAt: new Date(this.now()).toISOString(),
-      resolvedBy: 'dismissed',
-    });
+  dismissItem(request: unknown, id: string): Promise<M.BriefingItem> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.dismissScopedItem(this.itemDeps(), ownerId, id, new Date(this.now()).toISOString()),
+    );
   }
 
-  async upsertCoordinatorItem(
+  upsertCoordinatorItem(
     request: unknown,
-    input: Parameters<typeof upsertScopedCoordinatorItem>[3],
-  ): Promise<BriefingItem> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    return upsertScopedCoordinatorItem(this.itemDeps(), request, ownerId, input);
+    input: Parameters<typeof itemOps.upsertScopedCoordinatorItem>[3],
+  ): Promise<M.BriefingItem> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.upsertScopedCoordinatorItem(this.itemDeps(), request, ownerId, input),
+    );
   }
 
-  async triggerDigest(
+  triggerDigest(
     request: unknown,
     options?: { force?: boolean; coordinatorId?: string },
   ): Promise<DigestRunResult> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const coord = await resolveCoordinatorForRequest({
-      host: this.host,
-      store: this.store,
-      request,
-      ownerId,
-      explicitCoordinatorId: options?.coordinatorId,
-    });
-    if (!coord) {
-      const result = await this.digestRunner.runDeterministicRefresh(ownerId, request);
-      this.host.notifyWorkspaceChange();
-      return result;
-    }
-    this.scheduler.cancelDebounce(coord.id);
-    const result = await this.digestRunner.runDigest(ownerId, coord.id, 'manual', {
-      force: options?.force ?? true,
-      request,
-    });
-    this.host.notifyWorkspaceChange();
-    return result;
+    return this.withOwner(request, 'write', (ownerId) =>
+      ruleOps.triggerScopedDigest(this.rulesDeps(), request, ownerId, options?.coordinatorId),
+    );
   }
 
-  async sendCoordinatorChat(
+  sendCoordinatorChat(
     request: unknown,
     text: string,
     options?: { requestId?: string; coordinatorId?: string },
   ): Promise<{ coordinatorId: string; sessionId: string; receipt: Receipt; requestId: string }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    return sendCoordinatorChatMessage({
-      host: this.host,
-      store: this.store,
-      request,
-      ownerId,
-      text,
-      requestId: options?.requestId,
-      coordinatorId: options?.coordinatorId,
-      assertSessionAccess: (sessionId) => this.assertSessionAccess(request, 'reply', sessionId),
-    });
+    return this.withOwner(request, 'write', (ownerId) =>
+      coordOps.sendCoordinatorChatMessage({
+        host: this.host,
+        store: this.store,
+        request,
+        ownerId,
+        text,
+        requestId: options?.requestId,
+        coordinatorId: options?.coordinatorId,
+        assertSessionAccess: (sessionId) => this.assertSessionAccess(request, 'reply', sessionId),
+      }),
+    );
   }
 
-  async createCoordinatorSession(
+  createCoordinatorSession(
     request: unknown,
     input: {
       coordinatorId?: string;
@@ -463,106 +501,77 @@ export class BriefingService {
       initialText?: string;
     },
   ): Promise<{
-    coordinator: BriefingCoordinator;
-    config: BriefingConfig;
+    coordinator: M.BriefingCoordinator;
+    config: M.BriefingConfig;
     receipt: Receipt;
     sessionId: string;
   }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    return createCoordinatorSessionForInstance({
-      host: this.host,
-      store: this.store,
-      scheduler: this.scheduler,
-      request,
-      ownerId,
-      ...input,
-      assertSessionAccess: (sessionId) => this.assertSessionAccess(request, 'reply', sessionId),
-    });
-  }
-
-  async getConfig(
-    request: unknown,
-    coordinatorId?: string,
-  ): Promise<{ config: BriefingConfig; defaultPromptTemplate: string }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'read');
-    const coord = await resolveCoordinatorForRequest({
-      host: this.host,
-      store: this.store,
-      request,
-      ownerId,
-      explicitCoordinatorId: coordinatorId,
-    });
-    const config = coord
-      ? coordinatorToBriefingConfig(coord)
-      : createDefaultBriefingConfig(ownerId, new Date().toISOString(), { deterministicOnly: true });
-    return { config, defaultPromptTemplate: DEFAULT_BRIEFING_PROMPT };
-  }
-
-  async updateConfig(request: unknown, patch: BriefingConfigPatch): Promise<BriefingConfig> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const coord = await resolveCoordinatorForRequest({
-      host: this.host,
-      store: this.store,
-      request,
-      ownerId,
-      explicitCoordinatorId: patch.coordinatorId,
-    });
-    const { coordinatorId: _ignored, ...rest } = patch;
-    if (!coord) {
-      const created = await createCoordinatorRecord({
+    return this.withOwner(request, 'write', (ownerId) =>
+      coordOps.createCoordinatorSessionForInstance({
+        host: this.host,
         store: this.store,
         scheduler: this.scheduler,
-        host: this.host,
+        triageQueue: this.triageQueue,
+        request,
         ownerId,
-        data: { name: '全局总控', scope: { kind: 'all' }, enabled: true, ...rest },
+        ...input,
         assertSessionAccess: (sessionId) => this.assertSessionAccess(request, 'reply', sessionId),
-      });
-      return coordinatorToBriefingConfig(created);
-    }
-    const { coordinator } = await this.updateCoordinator(request, coord.id, rest);
-    return coordinatorToBriefingConfig(coordinator);
+      }),
+    );
   }
 
-  async listMemories(request: unknown, coordinatorId?: string): Promise<BriefingMemoryEntry[]> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'read');
-    return listScopedMemories(this.itemDeps(), request, ownerId, coordinatorId);
+  getConfig(
+    request: unknown,
+    coordinatorId?: string,
+  ): Promise<{ config: M.BriefingConfig; defaultPromptTemplate: string }> {
+    return this.withOwner(request, 'read', (ownerId) =>
+      ruleOps.getScopedConfig(this.rulesDeps(), request, ownerId, coordinatorId),
+    );
   }
 
-  async upsertMemory(
+  updateConfig(request: unknown, patch: M.BriefingConfigPatch): Promise<M.BriefingConfig> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      ruleOps.updateScopedConfig(this.rulesDeps(), request, ownerId, patch),
+    );
+  }
+
+  listMemories(request: unknown, coordinatorId?: string): Promise<M.BriefingMemoryEntry[]> {
+    return this.withOwner(request, 'read', (ownerId) =>
+      itemOps.listScopedMemories(this.itemDeps(), request, ownerId, coordinatorId),
+    );
+  }
+
+  upsertMemory(
     request: unknown,
     key: string,
     input: { coordinatorId?: string; title: string; content: string; updatedBy?: string },
-  ): Promise<BriefingMemoryEntry> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    return upsertScopedMemory(this.itemDeps(), request, ownerId, key, input);
+  ): Promise<M.BriefingMemoryEntry> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.upsertScopedMemory(this.itemDeps(), request, ownerId, key, input),
+    );
   }
 
-  async deleteMemory(
+  deleteMemory(
     request: unknown,
     key: string,
     coordinatorId?: string,
   ): Promise<{ deleted: boolean }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    return deleteScopedMemory(this.itemDeps(), request, ownerId, key, coordinatorId);
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.deleteScopedMemory(this.itemDeps(), request, ownerId, key, coordinatorId),
+    );
   }
 
-  async listAudits(
+  listAudits(
     request: unknown,
     limit = 50,
     coordinatorId?: string,
-  ): Promise<BriefingAuditRecord[]> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'read');
-    return listScopedAudits(this.itemDeps(), request, ownerId, limit, coordinatorId);
+  ): Promise<M.BriefingAuditRecord[]> {
+    return this.withOwner(request, 'read', (ownerId) =>
+      itemOps.listScopedAudits(this.itemDeps(), request, ownerId, limit, coordinatorId),
+    );
   }
 
-  async recordAudit(
+  recordAudit(
     request: unknown,
     input: {
       coordinatorId?: string;
@@ -572,11 +581,14 @@ export class BriefingService {
       summary: string;
       requestId?: string;
     },
-  ): Promise<BriefingAuditRecord> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    return recordScopedAudit(this.itemDeps(), request, ownerId, input);
+  ): Promise<M.BriefingAuditRecord> {
+    return this.withOwner(request, 'write', (ownerId) =>
+      itemOps.recordScopedAudit(this.itemDeps(), request, ownerId, input),
+    );
   }
 }
 
-export type { BriefingItemStatus, BriefingPriority, BriefingSource };
+export type BriefingBucket = M.BriefingBucket;
+export type BriefingItemStatus = M.BriefingItemStatus;
+export type BriefingPriority = M.BriefingPriority;
+export type BriefingSource = M.BriefingSource;

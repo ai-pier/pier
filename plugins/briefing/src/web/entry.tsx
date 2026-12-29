@@ -34,10 +34,11 @@ export function register(host: PierWebPluginHost) {
       overviewEnabled = nextEnabled;
       changed = true;
     }
-    const safeBadge =
-      Number.isFinite(snap.counts.actionable) && snap.counts.actionable > 0
-        ? Math.trunc(snap.counts.actionable)
-        : 0;
+    const rawBadge =
+      typeof snap.counts.actionNeeded === 'number'
+        ? snap.counts.actionNeeded
+        : snap.counts.actionable;
+    const safeBadge = Number.isFinite(rawBadge) && rawBadge > 0 ? Math.trunc(rawBadge) : 0;
     if (safeBadge !== actionableCount) {
       actionableCount = safeBadge;
       changed = true;

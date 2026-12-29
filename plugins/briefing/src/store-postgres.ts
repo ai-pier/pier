@@ -1,48 +1,50 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
-import {
-  briefingLimits,
-  GLOBAL_COORDINATOR_ID,
-  type BriefingAuditRecord,
-  type BriefingBufferEntry,
-  type BriefingCoordinator,
-  type BriefingCounts,
-  type BriefingDigestState,
-  type BriefingItem,
-  type BriefingItemStatus,
-  type BriefingMemoryEntry,
-  type BriefingOwnerPrefs,
-  type BriefingSource,
-  type BriefingWatermark,
+import type {
+  BriefingAuditRecord,
+  BriefingBufferEntry,
+  BriefingCoordinator,
+  BriefingCounts,
+  BriefingDigestState,
+  BriefingItem,
+  BriefingItemStatus,
+  BriefingMemoryEntry,
+  BriefingOwnerPrefs,
+  BriefingQueueItemStatus,
+  BriefingSource,
+  BriefingTriageQueueEntry,
+  BriefingWatermark,
+  InboxFilterRule,
 } from './model.ts';
-import type { PostgresBriefingTables } from './store-migrations.ts';
+import type { PostgresBriefingV4Tables } from './store-migrations-v4.ts';
 import {
   PostgresBriefingCoordinatorRepo,
   runPostgresBriefingMigrations,
 } from './store-postgres-coordinators.ts';
+import { PostgresBriefingInboxRepo } from './store-postgres-inbox.ts';
+import { PostgresBriefingItemsRepo } from './store-postgres-items.ts';
 import {
   rowToAudit,
   rowToBuffer,
-  rowToItem,
   rowToMemory,
   rowToWatermark,
   type AppendBufferInput,
   type BriefingAuditRow,
   type BriefingBufferRow,
-  type BriefingItemRow,
   type BriefingMemoryRow,
   type BriefingStoreLike,
   type BriefingWatermarkRow,
+  type EnqueueTriageInput,
   type ListBriefingItemsQuery,
   type RecordAuditInput,
+  type TriageQueueCounts,
+  type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
   type UpsertMemoryInput,
 } from './store-schema.ts';
 
 const VALID_SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/i;
-const PRIORITY_ORDER_SQL =
-  "CASE priority WHEN 'urgent' THEN 0 WHEN 'failed' THEN 1 WHEN 'review' THEN 2 ELSE 3 END";
 
 function validateSchema(raw: string): string {
   const trimmed = raw.trim();
@@ -65,8 +67,10 @@ export class PostgresBriefingStore implements BriefingStoreLike {
   private readonly db: PluginPostgresDatabaseContext;
   private readonly schema: string;
   private readonly migrationsTable: string;
-  private readonly t: PostgresBriefingTables;
+  private readonly t: PostgresBriefingV4Tables;
   private readonly coords: PostgresBriefingCoordinatorRepo;
+  private readonly items: PostgresBriefingItemsRepo;
+  private readonly inbox: PostgresBriefingInboxRepo;
   private initialized = false;
   private closed = false;
 
@@ -84,8 +88,12 @@ export class PostgresBriefingStore implements BriefingStoreLike {
       buffer: qt(this.schema, 'pier_briefing_buffer'),
       memories: qt(this.schema, 'pier_briefing_memories'),
       audits: qt(this.schema, 'pier_briefing_audits'),
+      inboxRules: qt(this.schema, 'pier_briefing_inbox_rules'),
+      triageQueue: qt(this.schema, 'pier_briefing_triage_queue'),
     };
     this.coords = new PostgresBriefingCoordinatorRepo(db, this.t);
+    this.items = new PostgresBriefingItemsRepo(db, this.t);
+    this.inbox = new PostgresBriefingInboxRepo(db, this.t);
   }
 
   private ensureOpen(): void {
@@ -110,11 +118,8 @@ export class PostgresBriefingStore implements BriefingStoreLike {
       }
       await tx.query(
         `CREATE TABLE IF NOT EXISTS ${this.migrationsTable} (
-          plugin_id TEXT NOT NULL,
-          version INTEGER NOT NULL,
-          name TEXT NOT NULL,
-          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          PRIMARY KEY (plugin_id, version)
+          plugin_id TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL,
+          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (plugin_id, version)
         )`,
       );
       await runPostgresBriefingMigrations(tx, this.migrationsTable, this.t);
@@ -130,180 +135,68 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.coords.getOwnerPrefs(ownerId);
   }
-
   saveOwnerPrefs(prefs: BriefingOwnerPrefs): Promise<BriefingOwnerPrefs> {
     this.ensureOpen();
     return this.coords.saveOwnerPrefs(prefs);
   }
-
   listKnownOwners(): Promise<string[]> {
     this.ensureOpen();
     return this.coords.listKnownOwners();
   }
-
   listCoordinators(ownerId: string): Promise<BriefingCoordinator[]> {
     this.ensureOpen();
     return this.coords.listCoordinators(ownerId);
   }
-
   listAllCoordinators(): Promise<BriefingCoordinator[]> {
     this.ensureOpen();
     return this.coords.listAllCoordinators();
   }
-
   getCoordinator(ownerId: string, id: string): Promise<BriefingCoordinator | undefined> {
     this.ensureOpen();
     return this.coords.getCoordinator(ownerId, id);
   }
-
   findCoordinatorsBySessionId(sessionId: string): Promise<BriefingCoordinator[]> {
     this.ensureOpen();
     return this.coords.findCoordinatorsBySessionId(sessionId);
   }
-
   saveCoordinator(coord: BriefingCoordinator): Promise<BriefingCoordinator> {
     this.ensureOpen();
     return this.coords.saveCoordinator(coord);
   }
-
   deleteCoordinator(ownerId: string, id: string): Promise<boolean> {
     this.ensureOpen();
     return this.coords.deleteCoordinator(ownerId, id);
   }
-
   getDigestState(ownerId: string, coordinatorId: string): Promise<BriefingDigestState> {
     this.ensureOpen();
     return this.coords.getDigestState(ownerId, coordinatorId);
   }
-
   saveDigestState(coordinatorId: string, state: BriefingDigestState): Promise<BriefingDigestState> {
     this.ensureOpen();
     return this.coords.saveDigestState(coordinatorId, state);
   }
 
-  async upsertItem(input: UpsertBriefingItemInput): Promise<BriefingItem> {
+  upsertItem(input: UpsertBriefingItemInput): Promise<BriefingItem> {
     this.ensureOpen();
-    const now = new Date().toISOString();
-    const coordId =
-      input.source === 'deterministic'
-        ? GLOBAL_COORDINATOR_ID
-        : (input.coordinatorId ?? GLOBAL_COORDINATOR_ID);
-    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
-      `INSERT INTO ${this.t.items} (
-        id, owner_id, coordinator_id, dedupe_key, session_id, session_title, group_id, group_title,
-        source, priority, reason, title, summary, suggested_options_json,
-        recommended_action, status, metadata_json, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'open', $16, $17, $17)
-      ON CONFLICT (owner_id, coordinator_id, dedupe_key) DO UPDATE SET
-        session_id = EXCLUDED.session_id,
-        session_title = EXCLUDED.session_title,
-        group_id = EXCLUDED.group_id,
-        group_title = EXCLUDED.group_title,
-        source = EXCLUDED.source,
-        priority = EXCLUDED.priority,
-        reason = EXCLUDED.reason,
-        title = EXCLUDED.title,
-        summary = EXCLUDED.summary,
-        suggested_options_json = EXCLUDED.suggested_options_json,
-        recommended_action = EXCLUDED.recommended_action,
-        status = CASE WHEN $18::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN 'open' ELSE ${this.t.items}.status END,
-        snoozed_until = CASE WHEN $18::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.snoozed_until END,
-        resolved_at = CASE WHEN $18::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.resolved_at END,
-        resolved_by = CASE WHEN $18::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.resolved_by END,
-        metadata_json = COALESCE(EXCLUDED.metadata_json, ${this.t.items}.metadata_json),
-        updated_at = EXCLUDED.updated_at
-      RETURNING *`,
-      [
-        randomUUID(),
-        input.ownerId,
-        coordId,
-        input.dedupeKey,
-        input.sessionId,
-        input.sessionTitle,
-        input.groupId ?? null,
-        input.groupTitle ?? null,
-        input.source,
-        input.priority,
-        input.reason,
-        input.title,
-        input.summary,
-        JSON.stringify(input.suggestedOptions ?? []),
-        input.recommendedAction ?? null,
-        input.metadata ? JSON.stringify(input.metadata) : null,
-        now,
-        Boolean(input.reopenIfClosed),
-      ],
-    );
-    return rowToItem(res.rows[0]!);
+    return this.items.upsertItem(input);
   }
-
-  async getItem(ownerId: string, id: string): Promise<BriefingItem | undefined> {
+  getItem(ownerId: string, id: string): Promise<BriefingItem | undefined> {
     this.ensureOpen();
-    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
-      `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND id = $2`,
-      [ownerId, id],
-    );
-    return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+    return this.items.getItem(ownerId, id);
   }
-
-  async getItemByDedupeKey(
+  getItemByDedupeKey(
     ownerId: string,
     coordinatorId: string,
     dedupeKey: string,
   ): Promise<BriefingItem | undefined> {
     this.ensureOpen();
-    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
-      `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2 AND dedupe_key = $3`,
-      [ownerId, coordinatorId, dedupeKey],
-    );
-    return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+    return this.items.getItemByDedupeKey(ownerId, coordinatorId, dedupeKey);
   }
-
-  async listActiveDeterministicItems(ownerId: string): Promise<BriefingItem[]> {
+  listItems(query: ListBriefingItemsQuery): Promise<BriefingItem[]> {
     this.ensureOpen();
-    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
-      `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2 AND source = 'deterministic' AND status IN ('open', 'snoozed') ORDER BY updated_at DESC`,
-      [ownerId, GLOBAL_COORDINATOR_ID],
-    );
-    return res.rows.map(rowToItem);
+    return this.items.listItems(query);
   }
-
-  async listItems(query: ListBriefingItemsQuery): Promise<BriefingItem[]> {
-    this.ensureOpen();
-    const params: unknown[] = [query.ownerId];
-    const clauses = ['owner_id = $1'];
-    const addParam = (v: unknown) => {
-      params.push(v);
-      return `$${params.length}`;
-    };
-    if (query.coordinatorId !== undefined) {
-      clauses.push(`coordinator_id = ${addParam(query.coordinatorId)}`);
-    } else if (query.coordinatorIds?.length) {
-      clauses.push(
-        `coordinator_id IN (${query.coordinatorIds.map((c) => addParam(c)).join(', ')})`,
-      );
-    }
-    if (query.statuses?.length) {
-      clauses.push(`status IN (${query.statuses.map((s) => addParam(s)).join(', ')})`);
-    }
-    if (query.priority) clauses.push(`priority = ${addParam(query.priority)}`);
-    if (query.source) clauses.push(`source = ${addParam(query.source)}`);
-    if (query.groupId) clauses.push(`group_id = ${addParam(query.groupId)}`);
-    if (query.sessionId) clauses.push(`session_id = ${addParam(query.sessionId)}`);
-    const limitParam = addParam(
-      Math.max(1, Math.min(briefingLimits.maxListLimit, query.limit ?? 100)),
-    );
-    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
-      `SELECT * FROM ${this.t.items}
-        WHERE ${clauses.join(' AND ')}
-        ORDER BY ${PRIORITY_ORDER_SQL} ASC, updated_at DESC
-        LIMIT ${limitParam}`,
-      params,
-    );
-    return res.rows.map(rowToItem);
-  }
-
-  async updateItemStatus(
+  updateItemStatus(
     ownerId: string,
     id: string,
     patch: {
@@ -315,98 +208,151 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     },
   ): Promise<BriefingItem | undefined> {
     this.ensureOpen();
-    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
-      `UPDATE ${this.t.items} SET
-        status = $1, snoozed_until = $2, resolved_at = $3, resolved_by = $4,
-        last_request_id = COALESCE($5, last_request_id), updated_at = $6
-      WHERE owner_id = $7 AND id = $8 RETURNING *`,
-      [
-        patch.status,
-        patch.snoozedUntil ?? null,
-        patch.resolvedAt ?? null,
-        patch.resolvedBy ?? null,
-        patch.lastRequestId ?? null,
-        new Date().toISOString(),
-        ownerId,
-        id,
-      ],
-    );
-    return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+    return this.items.updateItemStatus(ownerId, id, patch);
   }
-
-  async resolveItemsBySession(
+  updateItemTriage(
+    ownerId: string,
+    id: string,
+    patch: UpdateItemTriagePatch,
+  ): Promise<BriefingItem | undefined> {
+    this.ensureOpen();
+    return this.items.updateItemTriage(ownerId, id, patch);
+  }
+  resolveItemsBySession(
     ownerId: string,
     sessionId: string,
     resolvedBy: string,
     options?: { reasons?: readonly string[]; onlySource?: BriefingSource },
   ): Promise<number> {
     this.ensureOpen();
-    const params: unknown[] = [new Date().toISOString(), resolvedBy, ownerId, sessionId];
-    const clauses = ['owner_id = $3', 'session_id = $4', "status IN ('open', 'snoozed')"];
-    const addParam = (v: unknown) => {
-      params.push(v);
-      return `$${params.length}`;
-    };
-    if (options?.onlySource) clauses.push(`source = ${addParam(options.onlySource)}`);
-    if (options?.reasons?.length) {
-      clauses.push(`reason IN (${options.reasons.map((r) => addParam(r)).join(', ')})`);
-    }
-    const res = await this.db.query(
-      `UPDATE ${this.t.items}
-          SET status = 'resolved', snoozed_until = NULL, resolved_at = $1, resolved_by = $2, updated_at = $1
-        WHERE ${clauses.join(' AND ')}`,
-      params,
-    );
-    return res.rowCount ?? 0;
+    return this.items.resolveItemsBySession(ownerId, sessionId, resolvedBy, options);
   }
-
-  async wakeSnoozedItems(ownerId: string, nowIso: string): Promise<number> {
+  markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): Promise<number> {
     this.ensureOpen();
-    const res = await this.db.query(
-      `UPDATE ${this.t.items}
-          SET status = 'open', snoozed_until = NULL, updated_at = $1
-        WHERE owner_id = $2 AND status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= $1`,
-      [nowIso, ownerId],
-    );
-    return res.rowCount ?? 0;
+    return this.items.markReviewItemsDone(ownerId, coordinatorIds);
+  }
+  wakeSnoozedItems(ownerId: string, nowIso: string): Promise<number> {
+    this.ensureOpen();
+    return this.items.wakeSnoozedItems(ownerId, nowIso);
+  }
+  countItems(ownerId: string, options?: { source?: BriefingSource }): Promise<BriefingCounts> {
+    this.ensureOpen();
+    return this.items.countItems(ownerId, options);
   }
 
-  async countItems(
+  listInboxRules(ownerId: string): Promise<InboxFilterRule[]> {
+    this.ensureOpen();
+    return this.inbox.listInboxRules(ownerId);
+  }
+  listAllInboxRules(): Promise<InboxFilterRule[]> {
+    this.ensureOpen();
+    return this.inbox.listAllInboxRules();
+  }
+  getInboxRule(ownerId: string, id: string): Promise<InboxFilterRule | undefined> {
+    this.ensureOpen();
+    return this.inbox.getInboxRule(ownerId, id);
+  }
+  saveInboxRule(rule: InboxFilterRule): Promise<InboxFilterRule> {
+    this.ensureOpen();
+    return this.inbox.saveInboxRule(rule);
+  }
+  deleteInboxRule(ownerId: string, id: string): Promise<boolean> {
+    this.ensureOpen();
+    return this.inbox.deleteInboxRule(ownerId, id);
+  }
+  enqueueTriageItem(
+    input: EnqueueTriageInput,
+  ): Promise<{ inserted: boolean; entry?: BriefingTriageQueueEntry }> {
+    this.ensureOpen();
+    return this.inbox.enqueueTriageItem(input);
+  }
+  listTriageQueue(
     ownerId: string,
-    options?: { source?: BriefingSource },
-  ): Promise<BriefingCounts> {
+    coordinatorId: string,
+    statuses?: readonly BriefingQueueItemStatus[],
+    limit?: number,
+  ): Promise<BriefingTriageQueueEntry[]> {
     this.ensureOpen();
-    const params: unknown[] = [ownerId];
-    const clauses = ['owner_id = $1', "status IN ('open', 'snoozed')"];
-    if (options?.source) {
-      params.push(options.source);
-      clauses.push(`source = $${params.length}`);
-    }
-    const res = await this.db.query<{ status: string; priority: string; cnt: string | number }>(
-      `SELECT status, priority, COUNT(*) AS cnt
-         FROM ${this.t.items}
-        WHERE ${clauses.join(' AND ')}
-        GROUP BY status, priority`,
-      params,
+    return this.inbox.listTriageQueue(ownerId, coordinatorId, statuses, limit);
+  }
+  getTriageQueueCounts(ownerId: string, coordinatorId: string): Promise<TriageQueueCounts> {
+    this.ensureOpen();
+    return this.inbox.getTriageQueueCounts(ownerId, coordinatorId);
+  }
+  listDistinctQueuedCoordinators(): Promise<Array<{ ownerId: string; coordinatorId: string }>> {
+    this.ensureOpen();
+    return this.inbox.listDistinctQueuedCoordinators();
+  }
+  claimTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    batchId: string,
+    limit: number,
+    nowIso: string,
+  ): Promise<BriefingTriageQueueEntry[]> {
+    this.ensureOpen();
+    return this.inbox.claimTriageBatch(ownerId, coordinatorId, batchId, limit, nowIso);
+  }
+  completeTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    ids: readonly string[],
+    nowIso: string,
+  ): Promise<number> {
+    this.ensureOpen();
+    return this.inbox.completeTriageBatch(ownerId, coordinatorId, ids, nowIso);
+  }
+  requeueOrFailTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    ids: readonly string[],
+    error: string,
+    maxAttempts: number,
+    nextAvailableAt: string,
+    nowIso: string,
+  ): Promise<{ requeued: string[]; failed: string[] }> {
+    this.ensureOpen();
+    return this.inbox.requeueOrFailTriageBatch(
+      ownerId,
+      coordinatorId,
+      ids,
+      error,
+      maxAttempts,
+      nextAvailableAt,
+      nowIso,
     );
-    const counts: BriefingCounts = {
-      urgent: 0,
-      review: 0,
-      failed: 0,
-      digest: 0,
-      snoozed: 0,
-      actionable: 0,
-    };
-    for (const row of res.rows) {
-      const n = Number(row.cnt);
-      if (row.status === 'snoozed') counts.snoozed += n;
-      else if (row.priority === 'urgent') counts.urgent += n;
-      else if (row.priority === 'review') counts.review += n;
-      else if (row.priority === 'failed') counts.failed += n;
-      else if (row.priority === 'digest') counts.digest += n;
-    }
-    counts.actionable = counts.urgent + counts.review + counts.failed;
-    return counts;
+  }
+  skipQueuedTriageBySession(ownerId: string, sessionId: string, nowIso: string): Promise<number> {
+    this.ensureOpen();
+    return this.inbox.skipQueuedTriageBySession(ownerId, sessionId, nowIso);
+  }
+  skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): Promise<number> {
+    this.ensureOpen();
+    return this.inbox.skipQueuedTriageByItem(ownerId, itemId, nowIso);
+  }
+  rebindUnassignedTriageQueue(
+    ownerId: string,
+    targetCoordinatorId: string,
+    nowIso: string,
+  ): Promise<number> {
+    this.ensureOpen();
+    return this.inbox.rebindUnassignedTriageQueue(ownerId, targetCoordinatorId, nowIso);
+  }
+  recoverStaleProcessingTriage(
+    maxAttempts: number,
+    nowIso: string,
+  ): Promise<{ recovered: number; failedItemIds: Array<{ ownerId: string; itemId: string }> }> {
+    this.ensureOpen();
+    return this.inbox.recoverStaleProcessingTriage(maxAttempts, nowIso);
+  }
+  retryTriageItem(
+    ownerId: string,
+    itemId: string,
+    coordinatorId: string,
+    nowIso: string,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    return this.inbox.retryTriageItem(ownerId, itemId, coordinatorId, nowIso);
   }
 
   async getWatermark(
@@ -432,13 +378,10 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     const res = await this.db.query<BriefingWatermarkRow & Record<string, unknown>>(
       `INSERT INTO ${this.t.watermarks} (owner_id, coordinator_id, session_id, last_processed_turn_id, last_event_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6)
+       VALUES ($1,$2,$3,$4,$5,$6)
        ON CONFLICT (coordinator_id, session_id) DO UPDATE SET
-         owner_id = EXCLUDED.owner_id,
-         last_processed_turn_id = EXCLUDED.last_processed_turn_id,
-         last_event_at = EXCLUDED.last_event_at,
-         updated_at = EXCLUDED.updated_at
-       RETURNING *`,
+         owner_id = EXCLUDED.owner_id, last_processed_turn_id = EXCLUDED.last_processed_turn_id,
+         last_event_at = EXCLUDED.last_event_at, updated_at = EXCLUDED.updated_at RETURNING *`,
       [
         ownerId,
         coordinatorId,
@@ -456,11 +399,8 @@ export class PostgresBriefingStore implements BriefingStoreLike {
   ): Promise<{ inserted: boolean; entry?: BriefingBufferEntry }> {
     this.ensureOpen();
     const res = await this.db.query<BriefingBufferRow & Record<string, unknown>>(
-      `INSERT INTO ${this.t.buffer} (
-        id, owner_id, coordinator_id, session_id, session_title, group_id, group_title,
-        turn_id, excerpt, event_at, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-      ON CONFLICT (coordinator_id, session_id, turn_id) DO NOTHING RETURNING *`,
+      `INSERT INTO ${this.t.buffer} (id, owner_id, coordinator_id, session_id, session_title, group_id, group_title, turn_id, excerpt, event_at, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (coordinator_id, session_id, turn_id) DO NOTHING RETURNING *`,
       [
         randomUUID(),
         input.ownerId,
@@ -485,9 +425,7 @@ export class PostgresBriefingStore implements BriefingStoreLike {
   ): Promise<BriefingBufferEntry[]> {
     this.ensureOpen();
     const res = await this.db.query<BriefingBufferRow & Record<string, unknown>>(
-      `SELECT * FROM ${this.t.buffer}
-        WHERE owner_id = $1 AND coordinator_id = $2 AND consumed_at IS NULL
-        ORDER BY created_at ASC LIMIT $3`,
+      `SELECT * FROM ${this.t.buffer} WHERE owner_id = $1 AND coordinator_id = $2 AND consumed_at IS NULL ORDER BY created_at ASC LIMIT $3`,
       [ownerId, coordinatorId, Math.max(1, Math.min(200, limit))],
     );
     return res.rows.map(rowToBuffer);
@@ -510,10 +448,9 @@ export class PostgresBriefingStore implements BriefingStoreLike {
   ): Promise<number> {
     this.ensureOpen();
     if (ids.length === 0) return 0;
-    const placeholders = ids.map((_, idx) => `$${idx + 4}`).join(', ');
+    const ph = ids.map((_, idx) => `$${idx + 4}`).join(', ');
     const res = await this.db.query(
-      `UPDATE ${this.t.buffer} SET consumed_at = $1
-        WHERE owner_id = $2 AND coordinator_id = $3 AND consumed_at IS NULL AND id IN (${placeholders})`,
+      `UPDATE ${this.t.buffer} SET consumed_at = $1 WHERE owner_id = $2 AND coordinator_id = $3 AND consumed_at IS NULL AND id IN (${ph})`,
       [consumedAt, ownerId, coordinatorId, ...ids],
     );
     return res.rowCount ?? 0;
@@ -533,11 +470,9 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     const now = new Date().toISOString();
     const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
       `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
        ON CONFLICT (owner_id, coordinator_id, key) DO UPDATE SET
-         title = EXCLUDED.title, content = EXCLUDED.content,
-         updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
-       RETURNING *`,
+         title = EXCLUDED.title, content = EXCLUDED.content, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at RETURNING *`,
       [
         randomUUID(),
         input.ownerId,
@@ -565,7 +500,7 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     const res = await this.db.query<BriefingAuditRow & Record<string, unknown>>(
       `INSERT INTO ${this.t.audits} (id, owner_id, coordinator_id, session_id, session_title, action, summary, request_id, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
       [
         randomUUID(),
         input.ownerId,

@@ -13,6 +13,7 @@ import {
   SQLITE_MIGRATE_V2_TO_V3_SQL,
   SQLITE_V2_SCHEMA_SQL,
 } from './store-migrations.ts';
+import { SQLITE_MIGRATE_V3_TO_V4_STATEMENTS } from './store-migrations-v4.ts';
 import {
   rowToAudit,
   rowToCoordinator,
@@ -52,6 +53,23 @@ export function initSqliteBriefingSchema(db: DatabaseSync): void {
     db.exec('BEGIN');
     try {
       db.exec(SQLITE_MIGRATE_V2_TO_V3_SQL);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  const itemCols = db.prepare('PRAGMA table_info(briefing_items)').all() as Array<{
+    name?: string;
+  }>;
+  const hasBucket = itemCols.some((c) => c.name === 'bucket');
+  if (!hasBucket) {
+    db.exec('BEGIN');
+    try {
+      for (const stmt of SQLITE_MIGRATE_V3_TO_V4_STATEMENTS) {
+        db.exec(stmt);
+      }
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -153,11 +171,12 @@ export class SqliteBriefingCoordinatorRepo {
         `INSERT INTO briefing_coordinators (
           id, owner_id, name, enabled, scope_json, coordinator_session_id,
           deterministic_only, default_prompt, debounce_seconds,
+          max_wait_seconds, max_batch_size, allow_auto_reply,
           morning_enabled, morning_time, evening_enabled, evening_time,
           custom_cron, timezone, notify_digest_enabled,
           last_digest_at, last_digest_status, last_digest_error, last_digest_error_code,
           consecutive_failures, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           enabled = excluded.enabled,
@@ -166,6 +185,9 @@ export class SqliteBriefingCoordinatorRepo {
           deterministic_only = excluded.deterministic_only,
           default_prompt = excluded.default_prompt,
           debounce_seconds = excluded.debounce_seconds,
+          max_wait_seconds = excluded.max_wait_seconds,
+          max_batch_size = excluded.max_batch_size,
+          allow_auto_reply = excluded.allow_auto_reply,
           morning_enabled = excluded.morning_enabled,
           morning_time = excluded.morning_time,
           evening_enabled = excluded.evening_enabled,
@@ -190,6 +212,9 @@ export class SqliteBriefingCoordinatorRepo {
         coord.deterministicOnly ? 1 : 0,
         coord.defaultPrompt,
         coord.debounceSeconds,
+        coord.maxWaitSeconds,
+        coord.maxBatchSize,
+        coord.allowAutoReply ? 1 : 0,
         coord.morningEnabled ? 1 : 0,
         coord.morningTime,
         coord.eveningEnabled ? 1 : 0,
@@ -213,6 +238,9 @@ export class SqliteBriefingCoordinatorRepo {
     if (!existing) return false;
     this.db.exec('BEGIN');
     try {
+      this.db
+        .prepare('DELETE FROM briefing_triage_queue WHERE owner_id = ? AND coordinator_id = ?')
+        .run(ownerId, id);
       this.db
         .prepare('DELETE FROM briefing_items WHERE owner_id = ? AND coordinator_id = ?')
         .run(ownerId, id);

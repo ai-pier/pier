@@ -2,6 +2,8 @@ import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import {
   briefingAuditCreateSchema,
+  briefingBucketPatchSchema,
+  briefingBuckets,
   briefingChatSchema,
   briefingConfigPatchSchema,
   briefingCoordinatorCreateSchema,
@@ -17,6 +19,11 @@ import {
   briefingSources,
   briefingUpsertItemSchema,
   briefingVisibilitySchema,
+  inboxFilterRuleCreateSchema,
+  inboxFilterRulePatchSchema,
+  inboxRuleExplainRequestSchema,
+  triageBatchPayloadSchema,
+  type BriefingBucket,
   type BriefingItemStatus,
   type BriefingPriority,
   type BriefingSource,
@@ -47,49 +54,86 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     return service.getStatus(req, coordinatorId);
   });
 
-  api.get('/plugins/briefing/coordinators', async (req) => {
-    return service.listCoordinators(req);
-  });
+  api.get('/plugins/briefing/coordinators', async (req) => service.listCoordinators(req));
 
   api.post('/plugins/briefing/coordinators', async (req) => {
     const data = parseBody(briefingCoordinatorInstanceCreateSchema, req.body);
     return service.createCoordinator(req, data);
   });
 
-  api.get<{ Params: { id: string } }>('/plugins/briefing/coordinators/:id', async (req) => {
-    return service.getCoordinator(req, req.params.id);
-  });
+  api.get<{ Params: { id: string } }>('/plugins/briefing/coordinators/:id', async (req) =>
+    service.getCoordinator(req, req.params.id),
+  );
 
   api.patch<{ Params: { id: string } }>('/plugins/briefing/coordinators/:id', async (req) => {
     const data = parseBody(briefingCoordinatorInstancePatchSchema, req.body);
     return service.updateCoordinator(req, req.params.id, data);
   });
 
-  api.delete<{ Params: { id: string } }>('/plugins/briefing/coordinators/:id', async (req) => {
-    return service.deleteCoordinator(req, req.params.id);
+  api.delete<{ Params: { id: string } }>('/plugins/briefing/coordinators/:id', async (req) =>
+    service.deleteCoordinator(req, req.params.id),
+  );
+
+  // Inbox filter rules
+  api.get('/plugins/briefing/rules', async (req) => service.listInboxRules(req));
+
+  api.post('/plugins/briefing/rules', async (req) => {
+    const data = parseBody(inboxFilterRuleCreateSchema, req.body);
+    return service.createInboxRule(req, data);
   });
 
-  api.post('/plugins/briefing/onboarding/dismiss', async (req) => {
-    return service.dismissOnboardingHint(req);
+  api.patch<{ Params: { id: string } }>('/plugins/briefing/rules/:id', async (req) => {
+    const data = parseBody(inboxFilterRulePatchSchema, req.body);
+    return service.updateInboxRule(req, req.params.id, data);
   });
 
-  api.post('/plugins/briefing/onboarding/activate', async (req) => {
-    return service.activateOverview(req);
+  api.delete<{ Params: { id: string } }>('/plugins/briefing/rules/:id', async (req) =>
+    service.deleteInboxRule(req, req.params.id),
+  );
+
+  api.post('/plugins/briefing/rules/explain', async (req) => {
+    const data = parseBody(inboxRuleExplainRequestSchema, req.body);
+    return service.explainInboxRule(req, data);
   });
+
+  // Triage queue controls
+  api.post<{ Body?: { coordinatorId?: string } }>('/plugins/briefing/triage/flush', async (req) => {
+    const coordId =
+      req.body && typeof req.body === 'object' && 'coordinatorId' in req.body
+        ? String((req.body as { coordinatorId?: unknown }).coordinatorId ?? '').trim() || undefined
+        : undefined;
+    return service.flushTriageQueue(req, coordId);
+  });
+
+  api.post('/plugins/briefing/triage/apply', async (req) => {
+    const data = parseBody(triageBatchPayloadSchema, req.body);
+    return service.applyTriageDecisions(req, data);
+  });
+
+  api.post<{ Params: { id: string } }>('/plugins/briefing/triage/retry/:id', async (req) =>
+    service.retryTriageItem(req, req.params.id),
+  );
+
+  api.post('/plugins/briefing/onboarding/dismiss', async (req) =>
+    service.dismissOnboardingHint(req),
+  );
+
+  api.post('/plugins/briefing/onboarding/activate', async (req) => service.activateOverview(req));
 
   api.post('/plugins/briefing/onboarding/visibility', async (req) => {
     const data = parseBody(briefingVisibilitySchema, req.body);
     return service.setOverviewVisibility(req, data.enabled);
   });
 
-  api.post('/plugins/briefing/onboarding/reset-hint', async (req) => {
-    return service.resetOnboardingHint(req);
-  });
+  api.post('/plugins/briefing/onboarding/reset-hint', async (req) =>
+    service.resetOnboardingHint(req),
+  );
 
   api.get<{
     Querystring: {
       coordinatorId?: string;
       status?: string;
+      bucket?: string;
       priority?: string;
       source?: string;
       groupId?: string;
@@ -115,6 +159,20 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
         statuses = parsed as BriefingItemStatus[];
       }
     }
+    const rawBucket = req.query.bucket?.trim();
+    let buckets: BriefingBucket[] | undefined;
+    if (rawBucket && rawBucket !== 'all') {
+      const parsed = rawBucket
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const b of parsed) {
+        if (!briefingBuckets.includes(b as BriefingBucket)) {
+          throw new PierError('invalid_request', `Invalid bucket filter: ${b}`, 400);
+        }
+      }
+      buckets = parsed as BriefingBucket[];
+    }
     const priority = req.query.priority?.trim();
     if (priority && !briefingPriorities.includes(priority as BriefingPriority)) {
       throw new PierError('invalid_request', `Invalid priority filter: ${priority}`, 400);
@@ -131,6 +189,7 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     const items = await service.listItems(req, {
       ...(req.query.coordinatorId?.trim() && { coordinatorId: req.query.coordinatorId.trim() }),
       statuses,
+      ...(buckets && { buckets }),
       ...(priority && { priority: priority as BriefingPriority }),
       ...(source && { source: source as BriefingSource }),
       ...(req.query.groupId?.trim() && { groupId: req.query.groupId.trim() }),
@@ -143,6 +202,24 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
   api.post('/plugins/briefing/items/upsert', async (req) => {
     const data = parseBody(briefingUpsertItemSchema, req.body);
     const item = await service.upsertCoordinatorItem(req, data);
+    return { item };
+  });
+
+  api.post<{ Body?: { coordinatorId?: string } }>(
+    '/plugins/briefing/items/mark-review-done',
+    async (req) => {
+      const coordId =
+        req.body && typeof req.body === 'object' && 'coordinatorId' in req.body
+          ? String((req.body as { coordinatorId?: unknown }).coordinatorId ?? '').trim() ||
+            undefined
+          : undefined;
+      return service.markReviewDone(req, coordId);
+    },
+  );
+
+  api.patch<{ Params: { id: string } }>('/plugins/briefing/items/:id/bucket', async (req) => {
+    const data = parseBody(briefingBucketPatchSchema, req.body);
+    const item = await service.updateItemBucket(req, req.params.id, data.bucket, data.reason);
     return { item };
   });
 

@@ -3,7 +3,9 @@ import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plu
 import type { PierClient } from '@ai-pier/sdk';
 import { BriefingClient } from './client.ts';
 import { registerCoordinatorAndOnboardingCli } from './cli-coordinators.ts';
+import { registerRulesAndFlushCli } from './cli-rules.ts';
 import {
+  briefingBuckets,
   briefingPriorities,
   briefingSources,
   type BriefingConfigPatch,
@@ -71,12 +73,11 @@ export function registerCli(ctx: PierPluginCliContext): void {
       const enabledCount = data.coordinators.filter((c) => c.enabled).length;
       const lines = [
         `总览主导航入口: ${data.overviewEnabled ? '已开启' : '已隐藏（可 pier briefing visibility --show 开启）'}`,
-        `总览待处理总数: ${data.counts.actionable}（🔴待拍板 ${data.counts.urgent} / ⚠️异常 ${data.counts.failed} / 🟡待验收 ${data.counts.review} / 📋简报 ${data.counts.digest} / 暂缓 ${data.counts.snoozed}）`,
+        `收件箱统计: 🔴待我处理 ${data.counts.actionNeeded} / 🟡待过目 ${data.counts.review} / ⚪已过滤 ${data.counts.filtered} / 🤖已代办 ${data.counts.autoHandled} / 排队分拣 ${data.queue.queuedCount}`,
         `总控实例: ${data.coordinators.length} 个（已启用 ${enabledCount} 个）${data.activeCoordinatorId ? ` | 当前=${data.activeCoordinatorId}` : ''}`,
-        `模式: ${data.config.deterministicOnly ? '仅确定性队列（0 模型）' : '确定性底座 + AI 总控归纳'}`,
+        `队列状态: ${data.queue.state}（防抖 ${data.queue.debounceSeconds}s / 最大等待 ${data.queue.maxWaitSeconds}s / 批量上限 ${data.queue.maxBatchSize}）`,
         `总控会话: ${data.config.coordinatorSessionId ?? '未绑定'}`,
-        `最近整理状态: ${data.digest.status}${data.digest.lastRunAt ? ` @ ${data.digest.lastRunAt}` : ''}${data.digest.lastError ? ` | 错误: ${data.digest.lastError}` : ''}`,
-        `待处理增量缓冲: ${data.digest.pendingBufferCount} 条${data.digest.nextScheduledAt ? ` | 下次定时: ${data.digest.nextScheduledAt}` : ''}`,
+        `最近分拣状态: ${data.digest.status}${data.digest.lastRunAt ? ` @ ${data.digest.lastRunAt}` : ''}${data.digest.lastError ? ` | 错误: ${data.digest.lastError}` : ''}`,
       ];
       emitResult(ctx, program, opts, data, lines.join('\n'));
     });
@@ -86,6 +87,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .description('列出总览待处理队列条目')
     .option('--coordinator <id>', '按指定总控实例作用域过滤')
     .option('--status <status>', '状态过滤（open,snoozed,resolved,dismissed,all）', 'open,snoozed')
+    .option('--bucket <bucket>', `分类桶过滤（${briefingBuckets.join('|')}|all）`)
     .option('--priority <priority>', `优先级过滤（${briefingPriorities.join('|')}）`)
     .option('--source <source>', `来源过滤（${briefingSources.join('|')}）`)
     .option('--group <groupId>', '按所属分组/事项 ID 过滤')
@@ -96,6 +98,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
       async (opts: {
         coordinator?: string;
         status?: string;
+        bucket?: string;
         priority?: string;
         source?: string;
         group?: string;
@@ -117,6 +120,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
         }
         const data = await createClient(ctx).listItems({
           coordinatorId: opts.coordinator,
+          bucket: opts.bucket,
           status: opts.status,
           priority: opts.priority as BriefingPriority | undefined,
           source: opts.source as BriefingSource | undefined,
@@ -279,6 +283,12 @@ export function registerCli(ctx: PierPluginCliContext): void {
     createClient,
     emitResult,
     parseBool,
+    parseIntOpt,
+  });
+
+  registerRulesAndFlushCli(ctx, program, briefing, {
+    createClient,
+    emitResult,
     parseIntOpt,
   });
 

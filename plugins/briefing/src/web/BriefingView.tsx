@@ -1,24 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { RuntimeSource, Session } from '@ai-pier/core';
 import type { PierSidePaneClient } from '@ai-pier/core/plugin';
-import { BriefingItemList } from './BriefingItemList.tsx';
 import { BriefingMemoryModal } from './BriefingMemoryModal.tsx';
-import { CoordinatorBar } from './CoordinatorBar.tsx';
 import { CoordinatorEditorModal } from './CoordinatorEditorModal.tsx';
-import { CoordinatorInstanceBar } from './CoordinatorInstanceBar.tsx';
-import { OverviewQuickCoordinatorCard } from './OverviewQuickCoordinatorCard.tsx';
+import { InboxCard } from './InboxCard.tsx';
+import { InboxRulesModal } from './InboxRulesModal.tsx';
+import { InboxTeachModal } from './InboxTeachModal.tsx';
+import { InboxTopBar } from './InboxTopBar.tsx';
+import { InboxUnboundBanner } from './InboxUnboundBanner.tsx';
+import { useBriefingInbox } from './useBriefingInbox.ts';
 import {
-  makeRequestId,
   pick,
   resolveQuickCreateTarget,
-  type BriefingAuditRecord,
-  type BriefingCoordinator,
-  type BriefingCoordinatorCreateInput,
-  type BriefingCoordinatorPatch,
   type BriefingDeviceInfo,
   type BriefingItem,
-  type BriefingMemoryEntry,
   type BriefingStatusSnapshot,
+  type InboxTab,
 } from './types.ts';
 
 export interface BriefingViewProps {
@@ -61,38 +58,25 @@ export function BriefingView({
   principalRole,
   catalogRevision,
   onSelectSession,
-  onOpenSidePaneTab,
   onBadgeCountChange,
   onStatusChange,
 }: BriefingViewProps) {
   const isEn = locale === 'en';
   const isMobile = useIsMobileWidth();
 
-  const [status, setStatus] = useState<BriefingStatusSnapshot | null>(null);
-  const [selectedCoordId, setSelectedCoordId] = useState<string | null>(null);
-  const selectedCoordIdRef = useRef<string | null>(null);
-  const initializedSelection = useRef(false);
-  const refreshSeqRef = useRef(0);
+  const inbox = useBriefingInbox({
+    client,
+    isEn,
+    catalogRevision,
+    onBadgeCountChange,
+    onStatusChange,
+  });
 
-  const selectCoord = useCallback((nextId: string | null) => {
-    selectedCoordIdRef.current = nextId;
-    setSelectedCoordId(nextId);
-  }, []);
-
-  const [items, setItems] = useState<BriefingItem[]>([]);
-  const [memories, setMemories] = useState<BriefingMemoryEntry[]>([]);
-  const [audits, setAudits] = useState<BriefingAuditRecord[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-
-  const [digesting, setDigesting] = useState(false);
-  const [sendingChat, setSendingChat] = useState(false);
-  const [chatFeedback, setChatFeedback] = useState<string | null>(null);
-  const [busyItemId, setBusyItemId] = useState<string | null>(null);
-
+  const [activeTab, setActiveTab] = useState<InboxTab>('action_needed');
   const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [teachItem, setTeachItem] = useState<BriefingItem | null>(null);
   const [mobileReplyItem, setMobileReplyItem] = useState<BriefingItem | null>(null);
   const [mobileReplyText, setMobileReplyText] = useState('');
   const [remoteRuntimesState, setRemoteRuntimesState] = useState<{
@@ -123,9 +107,7 @@ export function BriefingView({
         }
       })
       .catch(() => {
-        if (!cancelled) {
-          setRemoteRuntimesState({ deviceId: targetDeviceId, runtimes: [] });
-        }
+        if (!cancelled) setRemoteRuntimesState({ deviceId: targetDeviceId, runtimes: [] });
       });
     return () => {
       cancelled = true;
@@ -137,246 +119,31 @@ export function BriefingView({
     return remoteRuntimesState?.deviceId === targetDeviceId ? remoteRuntimesState.runtimes : [];
   }, [targetDeviceId, runtimes, remoteRuntimesState]);
 
-  const refresh = useCallback(
-    async (explicitCoordId?: string | null) => {
-      const seq = ++refreshSeqRef.current;
-      setRefreshing(true);
-      try {
-        const nextStatus = await client.request<BriefingStatusSnapshot>(
-          '/api/plugins/briefing/status',
-        );
-        if (seq !== refreshSeqRef.current) return;
-        let activeId = explicitCoordId !== undefined ? explicitCoordId : selectedCoordIdRef.current;
-        if (!initializedSelection.current && explicitCoordId === undefined) {
-          initializedSelection.current = true;
-          activeId = nextStatus.activeCoordinatorId ?? null;
-        }
-        if (activeId && !nextStatus.coordinators.some((c) => c.id === activeId)) {
-          activeId = nextStatus.coordinators[0]?.id ?? null;
-        }
-        if (activeId !== selectedCoordIdRef.current) selectCoord(activeId);
-
-        const itemsUrl = activeId
-          ? `/api/plugins/briefing/items?status=open,snoozed&limit=150&coordinatorId=${encodeURIComponent(activeId)}`
-          : '/api/plugins/briefing/items?status=open,snoozed&limit=150';
-        const [nextItems, nextMemories, nextAudits] = await Promise.all([
-          client.request<{ items: BriefingItem[] }>(itemsUrl),
-          activeId
-            ? client.request<{ memories: BriefingMemoryEntry[] }>(
-                `/api/plugins/briefing/memories?coordinatorId=${encodeURIComponent(activeId)}`,
-              )
-            : Promise.resolve({ memories: [] }),
-          activeId
-            ? client.request<{ audits: BriefingAuditRecord[] }>(
-                `/api/plugins/briefing/audits?limit=30&coordinatorId=${encodeURIComponent(activeId)}`,
-              )
-            : Promise.resolve({ audits: [] }),
-        ]);
-        if (seq !== refreshSeqRef.current) return;
-
-        setStatus(nextStatus);
-        setItems(nextItems.items);
-        setMemories(nextMemories.memories);
-        setAudits(nextAudits.audits);
-        setLoadError(null);
-        onBadgeCountChange(nextStatus.counts.actionable);
-        onStatusChange?.(nextStatus);
-      } catch (err) {
-        if (seq !== refreshSeqRef.current) return;
-        setLoadError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (seq === refreshSeqRef.current) {
-          setLoading(false);
-          setRefreshing(false);
-        }
-      }
-    },
-    [client, onBadgeCountChange, onStatusChange, selectCoord],
-  );
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh, catalogRevision]);
-
-  const activeCoordinator = useMemo(
-    () => status?.coordinators.find((c) => c.id === selectedCoordId) ?? null,
-    [status, selectedCoordId],
-  );
-
-  const handleSelectTab = (coordId: string | null) => {
-    setChatFeedback(null);
-    selectCoord(coordId);
-    void refresh(coordId);
-  };
-
-  const handleCreateCoordinator = async (input: BriefingCoordinatorCreateInput) => {
-    const res = await client.request<{ coordinator: BriefingCoordinator }>(
-      '/api/plugins/briefing/coordinators',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(input),
-      },
-    );
-    selectCoord(res.coordinator.id);
-    await refresh(res.coordinator.id);
-  };
-
-  const handleUpdateCoordinator = async (id: string, patch: BriefingCoordinatorPatch) => {
-    await client.request(`/api/plugins/briefing/coordinators/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    await refresh(id);
-  };
-
-  const handleDeleteCoordinator = async (id: string) => {
-    await client.request(`/api/plugins/briefing/coordinators/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-    selectCoord(null);
-    await refresh(null);
-  };
-
-  const handleCreateSession = async (input: {
-    coordinatorId?: string;
-    agent: string;
-    cwd?: string;
-    deviceId?: string;
-  }) => {
-    const res = await client.request<{ coordinator: BriefingCoordinator }>(
-      '/api/plugins/briefing/coordinator/create',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(input),
-      },
-    );
-    selectCoord(res.coordinator.id);
-    await refresh(res.coordinator.id);
-  };
-
-  const handleQuickBindSession = async (sessionId: string) => {
-    await handleCreateCoordinator({
-      name: pick(isEn, '全局总控', 'Global Coordinator'),
-      scope: { kind: 'all' },
-      enabled: true,
-      coordinatorSessionId: sessionId,
-      deterministicOnly: false,
-      setAsDefault: true,
-    });
-  };
-
-  const handleTriggerDigest = async () => {
-    if (!activeCoordinator) return;
-    setDigesting(true);
-    try {
-      await client.request('/api/plugins/briefing/digest', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ coordinatorId: activeCoordinator.id, force: true }),
-      });
-      await refresh(activeCoordinator.id);
-    } finally {
-      setDigesting(false);
+  const visibleItems = useMemo(() => {
+    if (activeTab === 'action_needed') {
+      return inbox.items.filter((i) => i.status === 'open' && i.bucket === 'action_needed');
     }
-  };
-
-  const handleSendChat = async (text: string): Promise<boolean> => {
-    if (!activeCoordinator) return false;
-    setSendingChat(true);
-    setChatFeedback(null);
-    try {
-      await client.request('/api/plugins/briefing/coordinator/chat', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          coordinatorId: activeCoordinator.id,
-          text,
-          requestId: makeRequestId(),
-        }),
-      });
-      setChatFeedback(pick(isEn, '已发往总控会话处理。', 'Sent to coordinator session.'));
-      await refresh(activeCoordinator.id);
-      return true;
-    } catch (err) {
-      setChatFeedback(err instanceof Error ? err.message : String(err));
-      return false;
-    } finally {
-      setSendingChat(false);
+    if (activeTab === 'review') {
+      return inbox.items.filter((i) => i.status === 'open' && i.bucket === 'review');
     }
-  };
-
-  const handleReplyItem = async (item: BriefingItem, text: string) => {
-    setBusyItemId(item.id);
-    try {
-      await client.request(`/api/plugins/briefing/items/${encodeURIComponent(item.id)}/reply`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text, requestId: makeRequestId() }),
-      });
-      await refresh();
-    } finally {
-      setBusyItemId(null);
+    if (activeTab === 'filtered') {
+      return inbox.items.filter((i) => i.status === 'open' && i.bucket === 'filtered');
     }
-  };
+    return inbox.items;
+  }, [inbox.items, activeTab]);
 
-  const handleSnoozeItem = async (item: BriefingItem, minutes: number) => {
-    setBusyItemId(item.id);
-    try {
-      await client.request(`/api/plugins/briefing/items/${encodeURIComponent(item.id)}/snooze`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ minutes }),
-      });
-      await refresh();
-    } finally {
-      setBusyItemId(null);
+  const tabCounts = useMemo(() => {
+    let actionNeeded = 0;
+    let review = 0;
+    let filtered = 0;
+    for (const item of inbox.items) {
+      if (item.status !== 'open') continue;
+      if (item.bucket === 'action_needed') actionNeeded += 1;
+      else if (item.bucket === 'review') review += 1;
+      else if (item.bucket === 'filtered') filtered += 1;
     }
-  };
-
-  const handleDismissItem = async (item: BriefingItem) => {
-    setBusyItemId(item.id);
-    try {
-      await client.request(`/api/plugins/briefing/items/${encodeURIComponent(item.id)}/dismiss`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      await refresh();
-    } finally {
-      setBusyItemId(null);
-    }
-  };
-
-  const handleUpsertMemory = async (key: string, title: string, content: string) => {
-    await client.request(`/api/plugins/briefing/memories/${encodeURIComponent(key)}`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        ...(activeCoordinator && { coordinatorId: activeCoordinator.id }),
-        title,
-        content,
-      }),
-    });
-    await refresh();
-  };
-
-  const handleDeleteMemory = async (key: string) => {
-    const qs = activeCoordinator
-      ? `?coordinatorId=${encodeURIComponent(activeCoordinator.id)}`
-      : '';
-    await client.request(`/api/plugins/briefing/memories/${encodeURIComponent(key)}${qs}`, {
-      method: 'DELETE',
-    });
-    await refresh();
-  };
-
-  const handlePreviewSession = (sessionId: string) => {
-    onSelectSession(sessionId);
-    onOpenSidePaneTab('preview');
-  };
+    return { actionNeeded, review, filtered, all: inbox.items.length };
+  }, [inbox.items]);
 
   const handleMobileReplySubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -385,128 +152,159 @@ export function BriefingView({
     const text = mobileReplyText.trim();
     setMobileReplyItem(null);
     setMobileReplyText('');
-    await handleReplyItem(target, text);
+    await inbox.replyItem(target, text);
   };
 
-  const coordinators = status?.coordinators ?? [];
-  const allActionable = status?.counts.actionable ?? 0;
-  const currentSnoozedCount = activeCoordinator
-    ? activeCoordinator.counts.snoozed
-    : (status?.counts.snoozed ?? 0);
+  const queue = inbox.activeCoordinator?.queue ??
+    inbox.status?.queue ?? {
+      state: 'unbound' as const,
+      queuedCount: 0,
+      processingCount: 0,
+      failedCount: 0,
+      debounceSeconds: 10,
+      maxWaitSeconds: 30,
+      maxBatchSize: 10,
+    };
+  const showUnboundBanner = !inbox.loading && !inbox.activeCoordinator?.coordinatorSessionId;
 
   return (
     <div className="pier-briefing-root" data-testid="briefing-view-root">
       <div className="pier-briefing-container">
-        <CoordinatorInstanceBar
-          coordinators={coordinators}
-          selectedCoordinatorId={selectedCoordId}
-          totalCounts={status?.counts}
-          availableGroups={status?.availableGroups ?? []}
+        <InboxTopBar
           isEn={isEn}
-          onSelectDeterministic={() => handleSelectTab(null)}
-          onSelectCoordinator={(id) => handleSelectTab(id)}
+          coordinators={inbox.status?.coordinators ?? []}
+          activeCoordinator={inbox.activeCoordinator}
+          queue={queue}
+          flushing={inbox.flushing}
+          refreshing={inbox.refreshing}
+          onSelectCoordinator={(id) => {
+            inbox.selectCoord(id);
+            void inbox.refresh(id);
+          }}
+          onFlushNow={() => void inbox.flushNow()}
+          onOpenRules={() => setRulesOpen(true)}
+          onOpenMemory={() => setMemoryOpen(true)}
+          onOpenSettings={() => setEditorMode('edit')}
+          onOpenCoordinatorSession={onSelectSession}
           onCreateCoordinator={() => setEditorMode('create')}
+          onRefresh={() => void inbox.refresh()}
         />
 
-        {activeCoordinator ? (
-          <CoordinatorBar
-            coordinator={activeCoordinator}
-            availableGroups={status?.availableGroups ?? []}
-            runtimes={targetRuntimes}
-            createTarget={createTarget}
+        {showUnboundBanner && (
+          <InboxUnboundBanner
             isEn={isEn}
-            digesting={digesting}
-            sendingChat={sendingChat}
-            chatFeedback={chatFeedback}
-            onTriggerDigest={() => void handleTriggerDigest()}
-            onToggleEnabled={(next) =>
-              void handleUpdateCoordinator(activeCoordinator.id, { enabled: next })
-            }
-            onToggleDeterministicOnly={(next) =>
-              void handleUpdateCoordinator(activeCoordinator.id, { deterministicOnly: next })
-            }
-            onOpenMemory={() => setMemoryOpen(true)}
-            onOpenSettings={() => setEditorMode('edit')}
-            onCreateSession={handleCreateSession}
-            onDeleteCoordinator={() => handleDeleteCoordinator(activeCoordinator.id)}
-            onSendChat={handleSendChat}
-            onSelectSession={onSelectSession}
-          />
-        ) : (
-          <header className="pier-briefing-hero" data-testid="briefing-deterministic-header">
-            <div className="pier-briefing-hero-left">
-              <h1 className="pier-briefing-title">{pick(isEn, '总览', 'Overview')}</h1>
-              {status && (
-                <span
-                  className={`pier-briefing-hero-pill${allActionable > 0 ? ' is-pending' : ' is-clear'}`}
-                  data-testid="briefing-actionable-count"
-                >
-                  <span className="pier-briefing-status-dot" aria-hidden="true" />
-                  {allActionable > 0
-                    ? pick(isEn, `${allActionable} 项待处理`, `${allActionable} pending`)
-                    : pick(isEn, '已清空', 'All clear')}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              className="pier-briefing-btn is-ghost is-sm"
-              disabled={refreshing}
-              onClick={() => void refresh()}
-              aria-label={pick(isEn, '刷新', 'Refresh')}
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                <path d="M21 3v6h-6" />
-              </svg>
-              <span>{pick(isEn, '刷新', 'Refresh')}</span>
-            </button>
-          </header>
-        )}
-
-        {!loading && coordinators.length === 0 && (
-          <OverviewQuickCoordinatorCard
-            isEn={isEn}
-            theme={theme}
-            compact={allActionable > 0}
             runtimes={targetRuntimes}
             sessions={sessions}
             createTarget={createTarget}
-            onQuickCreateWithRuntime={(input) => handleCreateSession(input)}
-            onQuickBindSession={handleQuickBindSession}
+            onQuickCreate={inbox.createSession}
+            onBindSession={inbox.quickBindSession}
             onOpenCustomModal={() => setEditorMode('create')}
           />
         )}
 
-        <BriefingItemList
-          items={items}
-          loading={loading}
-          loadError={loadError}
-          snoozedCount={currentSnoozedCount}
-          isEn={isEn}
-          isMobile={isMobile}
-          busyItemId={busyItemId}
-          onRefresh={() => void refresh()}
-          onReply={handleReplyItem}
-          onOpenMobileReply={(target) => {
-            setMobileReplyItem(target);
-            setMobileReplyText('');
-          }}
-          onSnooze={handleSnoozeItem}
-          onDismiss={handleDismissItem}
-          onSelectSession={onSelectSession}
-          onPreviewSession={handlePreviewSession}
-        />
+        <nav className="pier-inbox-tabs" role="tablist" data-testid="briefing-inbox-tabs">
+          {(
+            [
+              [
+                'action_needed',
+                pick(isEn, '待我处理', 'Action Needed'),
+                tabCounts.actionNeeded,
+                true,
+              ],
+              ['review', pick(isEn, '待过目', 'Review'), tabCounts.review, false],
+              ['filtered', pick(isEn, '已过滤', 'Filtered'), tabCounts.filtered, false],
+              ['all', pick(isEn, '全部 / 已处理', 'All / Done'), tabCounts.all, false],
+            ] as const
+          ).map(([tabKey, label, count, isDanger]) => (
+            <button
+              key={tabKey}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tabKey}
+              className={`pier-inbox-tab${activeTab === tabKey ? ' is-active' : ''}`}
+              data-testid={`briefing-tab-${tabKey}`}
+              onClick={() => setActiveTab(tabKey)}
+            >
+              <span>{label}</span>
+              {count > 0 && (
+                <span className={`pier-inbox-tab-badge${isDanger ? ' is-danger' : ''}`}>
+                  {count}
+                </span>
+              )}
+            </button>
+          ))}
+          {activeTab === 'review' && tabCounts.review > 0 && (
+            <button
+              type="button"
+              className="pier-briefing-btn is-sm is-ghost pier-inbox-mark-all"
+              data-testid="briefing-mark-review-done-btn"
+              onClick={() => void inbox.markReviewDone()}
+            >
+              {pick(isEn, '全部已阅', 'Mark All Read')}
+            </button>
+          )}
+        </nav>
+
+        {inbox.loadError && (
+          <div className="pier-briefing-error-banner" role="alert">
+            <div className="pier-briefing-error-copy">
+              <strong>{pick(isEn, '加载失败', 'Load failed')}</strong>
+              <p>{inbox.loadError}</p>
+            </div>
+            <button
+              type="button"
+              className="pier-briefing-btn is-sm"
+              onClick={() => void inbox.refresh()}
+            >
+              {pick(isEn, '重试', 'Retry')}
+            </button>
+          </div>
+        )}
+
+        <main className="pier-inbox-list" data-testid="briefing-inbox-list">
+          {inbox.loading ? (
+            <div className="pier-inbox-empty">{pick(isEn, '加载中…', 'Loading…')}</div>
+          ) : visibleItems.length === 0 ? (
+            <div className="pier-inbox-empty" data-testid="briefing-empty-state">
+              <strong>
+                {activeTab === 'action_needed'
+                  ? pick(
+                      isEn,
+                      '太棒了，当前没有需要你处理的会话消息',
+                      'All clear — no session messages need your action',
+                    )
+                  : pick(isEn, '该分类下暂无消息', 'No messages in this tab')}
+              </strong>
+              <span>
+                {pick(
+                  isEn,
+                  '来源会话发出新回复时，会按你的路由规则自动入箱并由目标会话智能分拣。',
+                  'New replies matching your routing rules will appear here and be triaged automatically.',
+                )}
+              </span>
+            </div>
+          ) : (
+            visibleItems.map((item) => (
+              <InboxCard
+                key={item.id}
+                item={item}
+                isEn={isEn}
+                isMobile={isMobile}
+                busy={inbox.busyItemId === item.id}
+                onReply={inbox.replyItem}
+                onOpenMobileReply={(target) => {
+                  setMobileReplyItem(target);
+                  setMobileReplyText('');
+                }}
+                onResolve={(target) => void inbox.resolveItem(target)}
+                onChangeBucket={(target, bucket) => void inbox.changeBucket(target, bucket)}
+                onRetryTriage={(target) => void inbox.retryTriage(target)}
+                onTeachRule={(target) => setTeachItem(target)}
+                onSelectSession={onSelectSession}
+              />
+            ))
+          )}
+        </main>
       </div>
 
       {mobileReplyItem && (
@@ -538,8 +336,8 @@ export function BriefingView({
               onChange={(e) => setMobileReplyText(e.target.value)}
               placeholder={pick(
                 isEn,
-                '输入回复并直接发往原会话，自动消单…',
-                'Reply directly to the session and auto-resolve…',
+                '输入回复并直接发回原主控，自动消红点…',
+                'Reply directly to the lead session and clear badge…',
               )}
             />
             <button
@@ -548,36 +346,60 @@ export function BriefingView({
               data-testid="briefing-mobile-reply-send"
               disabled={!mobileReplyText.trim()}
             >
-              {pick(isEn, '发送并消单', 'Send & Resolve')}
+              {pick(isEn, '发送并消红点', 'Send & Clear')}
             </button>
           </form>
         </div>
       )}
+
+      <InboxRulesModal
+        open={rulesOpen}
+        isEn={isEn}
+        rules={inbox.rules}
+        availableGroups={inbox.status?.availableGroups ?? []}
+        hasTopologyProvider={inbox.status?.hasTopologyProvider}
+        sessions={sessions}
+        devices={devices}
+        activeCoordinator={inbox.activeCoordinator}
+        onClose={() => setRulesOpen(false)}
+        onCreateRule={inbox.createRule}
+        onUpdateRule={inbox.updateRule}
+        onDeleteRule={inbox.deleteRule}
+        onUpdateCoordinator={inbox.updateCoordinator}
+      />
+
+      <InboxTeachModal
+        item={teachItem}
+        isEn={isEn}
+        onClose={() => setTeachItem(null)}
+        onSaveMemory={inbox.upsertMemory}
+        onCreateRule={inbox.createRule}
+      />
 
       <CoordinatorEditorModal
         open={editorMode !== null}
         mode={editorMode ?? 'create'}
         isEn={isEn}
         theme={theme}
-        coordinator={editorMode === 'edit' ? activeCoordinator : null}
-        defaultPromptTemplate={status?.defaultPromptTemplate ?? ''}
-        availableGroups={status?.availableGroups ?? []}
+        coordinator={editorMode === 'edit' ? inbox.activeCoordinator : null}
+        defaultPromptTemplate={inbox.status?.defaultPromptTemplate ?? ''}
+        availableGroups={inbox.status?.availableGroups ?? []}
         sessions={sessions}
         runtimes={runtimes}
         onClose={() => setEditorMode(null)}
-        onCreate={handleCreateCoordinator}
-        onUpdate={handleUpdateCoordinator}
-        onCreateSession={handleCreateSession}
+        onCreate={inbox.createCoordinator}
+        onUpdate={inbox.updateCoordinator}
+        onCreateSession={inbox.createSession}
       />
 
       <BriefingMemoryModal
         open={memoryOpen}
         isEn={isEn}
-        memories={memories}
-        audits={audits}
+        memories={inbox.memories}
+        audits={inbox.audits}
         onClose={() => setMemoryOpen(false)}
-        onUpsertMemory={handleUpsertMemory}
-        onDeleteMemory={handleDeleteMemory}
+        onUpsertMemory={inbox.upsertMemory}
+        onDeleteMemory={inbox.deleteMemory}
         onSelectSession={onSelectSession}
       />
     </div>

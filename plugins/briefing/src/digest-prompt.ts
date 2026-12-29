@@ -1,12 +1,10 @@
 import {
-  coordinatorDigestPayloadSchema,
   formatCoordinatorScopeLabel,
-  type BriefingBufferEntry,
+  triageBatchPayloadSchema,
   type BriefingCoordinator,
-  type BriefingDigestTrigger,
   type BriefingItem,
   type BriefingMemoryEntry,
-  type CoordinatorDigestPayload,
+  type TriageBatchPayload,
 } from './model.ts';
 
 export function readStoredAncestors(item: BriefingItem): readonly string[] | undefined {
@@ -17,11 +15,9 @@ export function readStoredAncestors(item: BriefingItem): readonly string[] | und
 
 /**
  * Extracts and validates the last ```json ... ``` fenced block (or raw JSON object)
- * matching CoordinatorDigestPayload from a coordinator reply.
+ * matching TriageBatchPayload from a coordinator reply.
  */
-export function parseCoordinatorDigestPayload(
-  rawText: string,
-): CoordinatorDigestPayload | undefined {
+export function parseTriageBatchPayload(rawText: string): TriageBatchPayload | undefined {
   const trimmed = rawText.trim();
   if (!trimmed) return undefined;
 
@@ -38,28 +34,35 @@ export function parseCoordinatorDigestPayload(
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate) as unknown;
-      const validated = coordinatorDigestPayloadSchema.safeParse(parsed);
+      const validated = triageBatchPayloadSchema.safeParse(parsed);
       if (validated.success) return validated.data;
     } catch {
-      /* try next candidate */
+      continue;
     }
   }
   return undefined;
 }
 
-export function buildDigestPrompt(input: {
-  coordinator: Pick<BriefingCoordinator, 'id' | 'name' | 'scope' | 'defaultPrompt'>;
-  trigger: BriefingDigestTrigger;
+export function buildTriageBatchPrompt(input: {
+  coordinator: Pick<
+    BriefingCoordinator,
+    'id' | 'name' | 'scope' | 'defaultPrompt' | 'allowAutoReply'
+  >;
+  batchId: string;
   memories: readonly BriefingMemoryEntry[];
-  openDeterministicItems: readonly BriefingItem[];
-  bufferEntries: readonly BriefingBufferEntry[];
+  items: readonly BriefingItem[];
 }): string {
   const scopeLabel = formatCoordinatorScopeLabel(input.coordinator.scope, false);
+  const autoReplyNote = input.coordinator.allowAutoReply
+    ? 'allowAutoReply=true（仅当策略记忆明确授权某类低风险例行回复时，方可代回原主控并归入 auto_handled）'
+    : 'allowAutoReply=false（严格只分类，严禁自动代回原主控！所有消息只能分为 action_needed / review / filtered）';
+
   const sections: string[] = [
     input.coordinator.defaultPrompt.trim(),
     '',
-    `## 当前总控实例：${input.coordinator.name}（id=${input.coordinator.id}，作用域=${scopeLabel}）`,
-    `## 本次整理触发来源：${input.trigger}`,
+    `## 当前分拣目标：${input.coordinator.name}（id=${input.coordinator.id}，作用域=${scopeLabel}）`,
+    `## 分拣批次：${input.batchId}（共 ${input.items.length} 条来源会话新回复）`,
+    `## 自动代回权限：${autoReplyNote}`,
   ];
 
   if (input.memories.length > 0) {
@@ -68,39 +71,25 @@ export function buildDigestPrompt(input: {
       sections.push(`- [${mem.key}] ${mem.title}: ${mem.content}`);
     }
   } else {
-    sections.push('', '## 总控策略记忆', '（暂无自定义策略，请严格按默认保守策略执行）');
+    sections.push('', '## 总控策略记忆', '（暂无自定义策略，请严格按默认保守策略分拣）');
   }
 
-  if (input.openDeterministicItems.length > 0) {
-    sections.push('', '## 当前确定性事件队列（本作用域内实时捕获）');
-    for (const item of input.openDeterministicItems) {
-      const groupTag = item.groupTitle ? ` [${item.groupTitle}]` : '';
-      const opts =
-        item.suggestedOptions.length > 0 ? ` | 候选: ${item.suggestedOptions.join(' / ')}` : '';
-      sections.push(
-        `- (${item.priority}/${item.reason})${groupTag} session=${item.sessionId} (${item.sessionTitle}): ${item.title} — ${item.summary}${opts}`,
-      );
-    }
-  }
-
-  if (input.bufferEntries.length > 0) {
-    sections.push('', '## 新增会话回合结论增量（每条已截断至 ≤2KB）');
-    for (const entry of input.bufferEntries) {
-      const groupTag = entry.groupTitle ? ` [${entry.groupTitle}]` : '';
-      sections.push(
-        `- session=${entry.sessionId}${groupTag} (${entry.sessionTitle}, turn=${entry.turnId}, at=${entry.eventAt}):\n  ${entry.excerpt.replace(/\n/g, '\n  ')}`,
-      );
-    }
-  } else {
-    sections.push('', '## 新增会话回合结论增量', '（本次无新增软事件结论，仅需复核确定性队列）');
+  sections.push('', '## 待分拣来源会话消息列表（请务必覆盖每一条 messageId）');
+  for (const item of input.items) {
+    const groupTag = item.groupTitle ? ` | 分组=${item.groupTitle}` : '';
+    const body = (item.rawText || item.summary || '').replace(/\n/g, '\n  ');
+    sections.push(
+      `### messageId=${item.id}${groupTag} | 来源会话=${item.sessionTitle} (${item.sessionId}) | 时间=${item.createdAt}`,
+      `  ${body}`,
+    );
   }
 
   sections.push(
     '',
     '## 输出契约',
-    '请提炼精简结论，并在回复末尾输出一个 ```json 代码块（或直接调用 briefing_* MCP 工具）：',
+    `请优先调用 MCP 工具 \`briefing_triage_apply\`（传入 batchId="${input.batchId}" 与 decisions 数组），或在回复末尾输出一个 \`\`\`json 代码块：`,
     '```json',
-    '{"items":[{"dedupeKey":"coord:<sessionId>:<topic>","sessionId":"<id>","priority":"urgent|review|failed|digest","reason":"coordinator_digest","title":"一句话标题","summary":"背景与建议","suggestedOptions":["方案 A","方案 B"],"recommendedAction":"推荐动作"}],"autoHandled":[{"sessionId":"<id>","action":"动作名","summary":"按哪条策略记忆自动推进的说明"}]}',
+    `{"batchId":"${input.batchId}","decisions":[{"messageId":"<id>","bucket":"action_needed|review|filtered|auto_handled","title":"简短标题(<=80字)","summary":"一句话背景提炼(<=240字)","reason":"分类依据","suggestedOptions":["建议回复1","建议回复2"]}]}`,
     '```',
   );
 

@@ -1,7 +1,6 @@
 @import './modals.css';
-@import './cards.css';
+@import './inbox.css';
 @import './coordinators.css';
-@import './setup.css';
 
 .pier-briefing-root {
   height: 100%;

@@ -9,8 +9,11 @@ import {
   buildPostgresV1ToV2MigrationStatements,
   buildPostgresV2Statements,
   buildPostgresV2ToV3MigrationStatements,
-  type PostgresBriefingTables,
 } from './store-migrations.ts';
+import {
+  buildPostgresV3ToV4MigrationStatements,
+  type PostgresBriefingV4Tables,
+} from './store-migrations-v4.ts';
 import {
   rowToCoordinator,
   rowToDigestState,
@@ -23,7 +26,7 @@ import {
 export async function runPostgresBriefingMigrations(
   tx: PluginSqlExecutor,
   migrationsTable: string,
-  tables: PostgresBriefingTables,
+  tables: PostgresBriefingV4Tables,
 ): Promise<void> {
   const applied = await tx.query<{ version: number | string }>(
     `SELECT version FROM ${migrationsTable} WHERE plugin_id = 'briefing' ORDER BY version ASC`,
@@ -62,14 +65,26 @@ export async function runPostgresBriefingMigrations(
        VALUES ('briefing', 3, '003_briefing_overview_enabled')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
+    versions.add(3);
+  }
+
+  if (!versions.has(4)) {
+    for (const stmt of buildPostgresV3ToV4MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 4, '004_briefing_coordinator_inbox_v2')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
   }
 }
 
 export class PostgresBriefingCoordinatorRepo {
   private readonly db: PluginPostgresDatabaseContext;
-  private readonly t: PostgresBriefingTables;
+  private readonly t: PostgresBriefingV4Tables;
 
-  constructor(db: PluginPostgresDatabaseContext, tables: PostgresBriefingTables) {
+  constructor(db: PluginPostgresDatabaseContext, tables: PostgresBriefingV4Tables) {
     this.db = db;
     this.t = tables;
   }
@@ -152,11 +167,12 @@ export class PostgresBriefingCoordinatorRepo {
       `INSERT INTO ${this.t.coordinators} (
         id, owner_id, name, enabled, scope_json, coordinator_session_id,
         deterministic_only, default_prompt, debounce_seconds,
+        max_wait_seconds, max_batch_size, allow_auto_reply,
         morning_enabled, morning_time, evening_enabled, evening_time,
         custom_cron, timezone, notify_digest_enabled,
         last_digest_at, last_digest_status, last_digest_error, last_digest_error_code,
         consecutive_failures, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
       ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
         enabled = EXCLUDED.enabled,
@@ -165,6 +181,9 @@ export class PostgresBriefingCoordinatorRepo {
         deterministic_only = EXCLUDED.deterministic_only,
         default_prompt = EXCLUDED.default_prompt,
         debounce_seconds = EXCLUDED.debounce_seconds,
+        max_wait_seconds = EXCLUDED.max_wait_seconds,
+        max_batch_size = EXCLUDED.max_batch_size,
+        allow_auto_reply = EXCLUDED.allow_auto_reply,
         morning_enabled = EXCLUDED.morning_enabled,
         morning_time = EXCLUDED.morning_time,
         evening_enabled = EXCLUDED.evening_enabled,
@@ -188,6 +207,9 @@ export class PostgresBriefingCoordinatorRepo {
         coord.deterministicOnly,
         coord.defaultPrompt,
         coord.debounceSeconds,
+        coord.maxWaitSeconds,
+        coord.maxBatchSize,
+        coord.allowAutoReply,
         coord.morningEnabled,
         coord.morningTime,
         coord.eveningEnabled,
@@ -214,6 +236,10 @@ export class PostgresBriefingCoordinatorRepo {
         [ownerId, id],
       );
       if (check.rows.length === 0) return false;
+      await tx.query(
+        `DELETE FROM ${this.t.triageQueue} WHERE owner_id = $1 AND coordinator_id = $2`,
+        [ownerId, id],
+      );
       await tx.query(`DELETE FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2`, [
         ownerId,
         id,

@@ -8,7 +8,6 @@ import { PierError, type Adapter, type NativeSession } from '../packages/core/sr
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { PierService } from '../packages/core/src/service.ts';
-import { PierClient } from '../packages/sdk/src/index.ts';
 import { createBriefingPlugin } from '../plugins/briefing/src/index.ts';
 
 async function assertNoHorizontalOverflow(page: Page, label: string): Promise<void> {
@@ -23,34 +22,26 @@ async function assertNoHorizontalOverflow(page: Page, label: string): Promise<vo
 }
 
 test(
-  'plugin-briefing Web E2E: cold-start backlog closure on Activate (0 pre-seeding), 1-click Coordinator quick-setup + starter prompts, multi-instance CRUD, desktop 1440px + mobile 390px light & dark, zero native select',
+  'plugin-briefing v2 Web E2E: Coordinator Inbox 4 tabs, raw text expand, inline reply clears badge, rules drawer CRUD + batching config, teach rule, light & dark at 1440px & 390px',
   { timeout: 90_000 },
   async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-web-'));
+    const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-web-v2-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
-    let nowMs = Date.parse('2026-12-24T12:00:00.000Z');
     const delivered: Array<{ nativeId: string; text: string }> = [];
     const sessions: NativeSession[] = [
       {
-        nativeId: 'sess-alpha',
+        nativeId: 'lead-alpha',
         title: 'API Gateway Lead',
         cwd: dir,
-        updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
-        activity: { state: 'waiting-approval' },
+        updatedAt: new Date().toISOString(),
+        activity: { state: 'idle' },
       },
       {
-        nativeId: 'sess-beta',
-        title: 'Docs Pipeline',
+        nativeId: 'lead-beta',
+        title: 'Release Pipeline Lead',
         cwd: dir,
-        updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
-        activity: { state: 'waiting-input' },
-      },
-      {
-        nativeId: 'sess-coord',
-        title: 'Existing Workspace Lead',
-        cwd: dir,
-        updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+        updatedAt: new Date().toISOString(),
         activity: { state: 'idle' },
       },
     ];
@@ -67,15 +58,7 @@ test(
         return found;
       },
       async read(nativeId) {
-        const session = await this.lookup(nativeId);
-        return {
-          session,
-          access: { mode: 'reply' },
-          messages: [
-            { id: 'm1', turnId: 't1', role: 'user', text: 'Init' },
-            { id: 'm2', turnId: 't1', role: 'assistant', text: 'Waiting for instruction' },
-          ],
-        };
+        return { session: await this.lookup(nativeId), access: { mode: 'reply' }, messages: [] };
       },
       async send(nativeId, text) {
         await this.lookup(nativeId);
@@ -86,9 +69,9 @@ test(
         const nativeId = `created-coord-${sessions.length + 1}`;
         sessions.push({
           nativeId,
-          title: '总览总控会话',
+          title: '收件箱总控会话',
           cwd,
-          updatedAt: new Date(nowMs).toISOString(),
+          updatedAt: new Date().toISOString(),
           activity: { state: 'idle' },
         });
         delivered.push({ nativeId, text });
@@ -99,15 +82,9 @@ test(
     const journal = new SendJournal(dir);
     const server = buildServer({
       journal,
-      service: new PierService([{ adapter, source: 'codex.aaaaaaaaaaaaaaaaaaaaaaaa' }], () => true),
+      service: new PierService([{ adapter, source: 'codex.cccccccccccccccccccccccc' }], () => true),
       webRoot: resolve('apps/web/dist'),
-      plugins: [
-        createBriefingPlugin({
-          digestTimeoutMs: 1000,
-          onboardingBacklogMs: 30 * 60_000,
-          now: () => nowMs,
-        }),
-      ],
+      plugins: [createBriefingPlugin({ digestTimeoutMs: 1000 })],
     });
     t.after(() => server.close());
 
@@ -117,10 +94,64 @@ test(
     const listRes = await server.inject({ method: 'GET', url: '/api/sessions', headers });
     const sessionList = listRes.json<{ sessions: Array<{ id: string; title: string }> }>().sessions;
     const alphaId = sessionList.find((s) => s.title === 'API Gateway Lead')!.id;
-    const betaId = sessionList.find((s) => s.title === 'Docs Pipeline')!.id;
+    const betaId = sessionList.find((s) => s.title === 'Release Pipeline Lead')!.id;
 
-    // IMPORTANT: Do NOT pre-seed briefing_items or call POST /digest here!
-    // We verify true cold-start closure when clicking "一键开启".
+    // Activate Overview & seed 3 inbox messages across action_needed / review / filtered
+    await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/onboarding/activate',
+      headers,
+      payload: {},
+    });
+
+    const upAction = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        dedupeKey: 'inbox:alpha:t1',
+        sessionId: alphaId,
+        groupTitle: 'API 网关重构',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        title: '确认是否切换新限流阈值',
+        summary: '灰度压测已通过，是否全量切换到新阈值？',
+        suggestedOptions: ['同意全量切换', '先灰度 20%'],
+      },
+    });
+    const actionItemId = upAction.json<{ item: { id: string } }>().item.id;
+
+    const upReview = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        dedupeKey: 'inbox:beta:t1',
+        sessionId: betaId,
+        groupTitle: '发布流水线',
+        bucket: 'review',
+        priority: 'review',
+        title: '夜间回归测试全绿',
+        summary: '128 条集成测试全部通过。',
+      },
+    });
+    const reviewItemId = upReview.json<{ item: { id: string } }>().item.id;
+
+    const upFiltered = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        dedupeKey: 'inbox:beta:t2',
+        sessionId: betaId,
+        bucket: 'filtered',
+        priority: 'digest',
+        title: '例行心跳同步',
+        summary: '定时心跳正常。',
+      },
+    });
+    const filteredItemId = upFiltered.json<{ item: { id: string } }>().item.id;
+
     const browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
     });
@@ -146,12 +177,10 @@ test(
           errors.push(`[${label}] console.error: ${msg.text()}`);
         }
       });
-      page.on('pageerror', (err) => {
-        errors.push(`[${label}] pageerror: ${err.message}`);
-      });
+      page.on('pageerror', (err) => errors.push(`[${label}] pageerror: ${err.message}`));
     };
 
-    // --- 1. Fresh user (<30m backlog): Overview hidden in desktop rail & mobile tabbar, NO sidebar hint ---
+    // --- 1. Desktop 1440px Light & Dark ---
     const desktop = await browser.newPage({
       locale: 'zh-CN',
       viewport: { width: 1440, height: 900 },
@@ -160,212 +189,81 @@ test(
     bindErrors(desktop, 'desktop');
 
     await desktop.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
-    await desktop.getByText('API Gateway Lead').waitFor();
-    assert.equal(
-      await desktop.locator('[data-workspace-view-tab="briefing"]').count(),
-      0,
-      'Fresh user must NOT see Overview tab in desktop left rail',
-    );
-    assert.equal(
-      await desktop.getByTestId('briefing-sidebar-onboarding-hint').count(),
-      0,
-      'Backlog <30m must NOT render sidebar onboarding hint',
-    );
-
-    const mobileFresh = await browser.newPage({
-      locale: 'zh-CN',
-      viewport: { width: 390, height: 844 },
-    });
-    mobileFresh.setDefaultTimeout(8000);
-    bindErrors(mobileFresh, 'mobile-fresh');
-    await mobileFresh.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
-    await mobileFresh.getByTestId('mobile-tabbar').waitFor();
-    assert.equal(
-      await mobileFresh
-        .locator('[data-testid="mobile-tabbar"] [data-workspace-view-tab="briefing"]')
-        .count(),
-      0,
-      'Fresh user must NOT see Overview tab in mobile bottom bar',
-    );
-    await mobileFresh.close();
-
-    // --- 2. Advance clock by 40m (>=30m overdue backlog for 2 sessions) -> sidebar banner stays SILENT ---
-    nowMs += 40 * 60_000;
-    await desktop.reload();
-    await desktop.getByText('API Gateway Lead').waitFor();
-    assert.equal(
-      await desktop.getByTestId('briefing-sidebar-onboarding-hint').count(),
-      0,
-      'Proactive sidebar onboarding hint must stay disabled even when >=2 sessions are overdue',
-    );
-    assert.equal(
-      await desktop.locator('[data-workspace-view-tab="briefing"]').count(),
-      0,
-      'Overview tab must remain hidden until explicitly enabled by the user',
-    );
-
-    // --- 3. Plugin Manager -> manual opt-in via Settings -> TRUE COLD-START CLOSURE ---
-    await desktop.getByRole('tab', { name: '插件管理' }).click();
-    const briefingPluginRow = desktop.getByTestId('plugin-briefing');
-    await briefingPluginRow.waitFor();
-    await briefingPluginRow.getByRole('button', { name: '配置' }).click();
-    await desktop.getByTestId('briefing-settings-panel').waitFor();
-    assert.equal(await desktop.getByTestId('briefing-settings-reset-hint-btn').count(), 0);
-    await desktop.getByTestId('briefing-settings-enable-btn').click();
-
     const briefingTab = desktop.locator('[data-workspace-view-tab="briefing"]');
     await briefingTab.waitFor();
-    assert.match(await briefingTab.innerText(), /总览/);
     const railBadge = desktop.getByTestId('rail-view-badge-briefing');
     await railBadge.waitFor();
-    assert.equal((await railBadge.innerText()).trim(), '2');
-
-    await desktop.getByTestId('briefing-view-root').waitFor();
-    await desktop.getByTestId('briefing-deterministic-header').waitFor();
-    await desktop.getByTestId('briefing-quick-coordinator-card').waitFor();
     assert.equal(
-      await desktop.getByTestId('briefing-instance-bar').count(),
-      0,
-      'Instance tab bar stays hidden until at least one coordinator exists',
+      (await railBadge.innerText()).trim(),
+      '1',
+      'Left rail badge counts ONLY action_needed items',
     );
 
-    // Both backlog items MUST appear immediately with zero pre-seeding!
-    const detItems = (
-      await server.inject({
-        method: 'GET',
-        url: '/api/plugins/briefing/items?source=deterministic&status=open',
-        headers,
-      })
-    ).json<{ items: Array<{ id: string; sessionId: string }> }>().items;
-    assert.equal(
-      detItems.length,
-      2,
-      'Activating Overview must immediately reconcile both backlog sessions',
-    );
-    const alphaDetId = detItems.find((i) => i.sessionId === alphaId)!.id;
-    const betaDetId = detItems.find((i) => i.sessionId === betaId)!.id;
-    await desktop.getByTestId(`briefing-card-${alphaDetId}`).waitFor();
-    await desktop.getByTestId(`briefing-card-${betaDetId}`).waitFor();
-
-    // Ensure zero developer jargon leaks into user-facing Overview text
-    const rootCopy = await desktop.getByTestId('briefing-view-root').innerText();
-    assert.doesNotMatch(rootCopy, /0 模型确定性|确定性事件底座/);
-    await assertNoHorizontalOverflow(desktop, 'desktop 0-coord light');
-
-    // Verify zero AI coordinators were auto-created by activating Overview!
-    const coordsAfterActivate = (
-      await server.inject({ method: 'GET', url: '/api/plugins/briefing/coordinators', headers })
-    ).json<{ coordinators: unknown[] }>().coordinators;
-    assert.equal(coordsAfterActivate.length, 0);
-
-    // --- 4. Plugin Settings zero-restart hide & re-enable ---
-    await desktop.getByRole('tab', { name: '插件管理' }).click();
-    await desktop.getByTestId('plugin-briefing').getByRole('button', { name: '配置' }).click();
-    await desktop.getByTestId('briefing-settings-hide-btn').click();
-    await briefingTab.waitFor({ state: 'hidden' });
-    await desktop.getByTestId('briefing-settings-enable-btn').click();
-    await briefingTab.waitFor();
+    await briefingTab.click();
     await desktop.getByTestId('briefing-view-root').waitFor();
+    await desktop.getByTestId('briefing-unbound-banner').waitFor();
+    await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor();
+    await assertNoHorizontalOverflow(desktop, 'desktop light');
 
-    // --- 5. 1-Click "一键安排总控" -> creates & binds live coordinator session + starter prompt chips ---
+    // Quick-create coordinator session from unbound banner
     await desktop.getByTestId('briefing-quick-setup-btn').click();
-    await desktop.getByTestId('briefing-coordinator-bar').waitFor();
-    assert.match(
-      await desktop.getByTestId('briefing-coordinator-bar').innerText(),
-      /总览总控会话/,
-      'Newly created coordinator session must immediately display its live title (not offline raw ID)',
-    );
-    await desktop.getByTestId('briefing-instance-bar').waitFor();
-    await desktop.getByTestId('briefing-starter-chip-0').click();
-    const filledInput = await desktop.getByTestId('briefing-coordinator-input').inputValue();
-    assert.ok(
-      filledInput.length > 0,
-      'Clicking starter chip must populate coordinator command input',
-    );
-    await desktop.getByTestId('briefing-coordinator-send-btn').click();
-    await desktop.getByTestId('briefing-chat-feedback').waitFor();
-    assert.ok(
-      delivered.some((d) => d.nativeId.startsWith('created-coord-') && d.text.includes('汇总')),
-      'Command must be delivered to the newly created coordinator session',
-    );
+    await desktop.getByTestId('briefing-unbound-banner').waitFor({ state: 'hidden' });
+    await desktop.getByTestId('briefing-open-coord-session-btn').waitFor();
 
-    const firstCoordId = (
-      await server.inject({ method: 'GET', url: '/api/plugins/briefing/coordinators', headers })
-    ).json<{ coordinators: Array<{ id: string }> }>().coordinators[0]!.id;
-
-    // --- 6. Create 2nd coordinator via modal (verify ZERO native <select>) + fail-visible + more menu ---
-    await desktop.getByTestId('briefing-new-coordinator-btn').click();
-    await desktop.getByTestId('briefing-settings-modal').waitFor();
+    // Rules modal: verify topology group picker is hidden when no topology provider, add general rule (agent + cwd + targetSessionId) + batching config (0 native <select>)
+    await desktop.getByTestId('briefing-rules-btn').click();
+    await desktop.getByTestId('briefing-rules-modal').waitFor();
+    assert.equal(await desktop.locator('select').count(), 0, 'Zero native <select> in Inbox UI');
     assert.equal(
-      await desktop.locator('select').count(),
+      await desktop.getByTestId('briefing-rule-groups-section').count(),
       0,
-      'Overview UI must never render native <select>',
+      'Topology group picker must stay hidden when no topology provider is active',
     );
-    await desktop.getByTestId('briefing-coord-name-input').fill('独立线总控');
-    await desktop.getByTestId('briefing-save-settings-btn').click();
-    await desktop.getByTestId('briefing-settings-modal').waitFor({ state: 'hidden' });
+    await desktop.getByTestId('briefing-rule-name-input').fill('路由项目目录到指定会话');
+    await desktop.getByTestId('briefing-rule-agents-input').fill('codex');
+    await desktop.getByTestId('briefing-rule-cwd-input').fill('/workspace/app');
+    await desktop.getByTestId(`briefing-rule-target-${betaId}`).click();
+    await desktop.getByTestId('briefing-rule-save-btn').click();
+    await desktop.getByText('路由项目目录到指定会话').waitFor();
 
-    const allCoords = (
-      await server.inject({ method: 'GET', url: '/api/plugins/briefing/coordinators', headers })
-    ).json<{ coordinators: Array<{ id: string; name: string }> }>().coordinators;
-    const secondCoordId = allCoords.find((c) => c.name === '独立线总控')!.id;
+    await desktop.getByTestId('briefing-rules-tab-batching').click();
+    await desktop.getByTestId('briefing-debounce-input').fill('15');
+    await desktop.getByTestId('briefing-maxbatch-input').fill('8');
+    await desktop.getByTestId('briefing-batch-save-btn').click();
+    await desktop.getByTestId('briefing-batch-saved-hint').waitFor();
+    await desktop.getByTestId('briefing-rules-modal').getByRole('button', { name: '关闭' }).click();
 
-    // Unbound 2nd coordinator shows inline setup strip AND fail-visible error on Digest
-    await desktop.getByTestId('briefing-unbound-strip').waitFor();
-    await desktop.getByTestId('briefing-digest-btn').click();
-    const errBanner = desktop.getByTestId('briefing-digest-error-banner');
-    await errBanner.waitFor();
-    assert.match(await errBanner.innerText(), /尚未绑定会话/);
-    await desktop.getByTestId(`briefing-card-${alphaDetId}`).waitFor();
+    // Switch to Review tab -> Mark All Read
+    await desktop.getByTestId('briefing-tab-review').click();
+    await desktop.getByTestId(`briefing-card-${reviewItemId}`).waitFor();
+    await desktop.getByTestId('briefing-mark-review-done-btn').click();
+    await desktop.getByTestId(`briefing-card-${reviewItemId}`).waitFor({ state: 'hidden' });
 
-    // Toggle Queue-Only (0-Model) inside clean ⋯ menu -> clears error banner
-    await desktop.getByTestId('briefing-coord-more-btn').click();
-    await desktop.getByTestId('briefing-deterministic-toggle').click();
-    await desktop.waitForFunction(
-      () => document.querySelector('[data-testid="briefing-digest-error-banner"]') === null,
-    );
+    // Switch to Filtered tab -> Rescue to Action Needed
+    await desktop.getByTestId('briefing-tab-filtered').click();
+    await desktop.getByTestId(`briefing-card-${filteredItemId}`).waitFor();
+    await desktop.getByTestId(`briefing-rescue-${filteredItemId}`).click();
+    await desktop.getByTestId(`briefing-card-${filteredItemId}`).waitFor({ state: 'hidden' });
 
-    // Delete 2nd coordinator via ⋯ menu non-native inline confirmation (zero window.confirm!)
-    await desktop.getByTestId('briefing-coord-more-btn').click();
-    await desktop.getByTestId('briefing-delete-coord-btn').click();
-    await desktop.getByTestId('briefing-delete-coord-confirm').click();
-    await desktop.getByTestId(`briefing-tab-coord-${secondCoordId}`).waitFor({ state: 'hidden' });
+    // Back to Action Needed -> click suggested option chip -> send inline reply -> clears card
+    await desktop.getByTestId('briefing-tab-action_needed').click();
+    await desktop.getByTestId(`briefing-option-${actionItemId}-0`).click();
+    await desktop.getByTestId(`briefing-reply-send-${actionItemId}`).click();
+    await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor({ state: 'hidden' });
+    assert.ok(delivered.some((d) => d.nativeId === 'lead-alpha' && d.text === '同意全量切换'));
 
-    // Switch back to 1st coordinator, save memory, inline-reply alphaDetId!
-    await desktop.getByTestId(`briefing-tab-coord-${firstCoordId}`).click();
-    await desktop.getByTestId('briefing-memory-btn').click();
-    await desktop.getByTestId('briefing-memory-modal').waitFor();
-    await desktop.getByTestId('briefing-memory-key-input').fill('docs-auto');
-    await desktop.getByTestId('briefing-memory-title-input').fill('文档自动推进');
-    await desktop.getByTestId('briefing-memory-content-input').fill('纯文档同步可直接自动推进。');
-    await desktop.getByTestId('briefing-memory-save-btn').click();
-    await desktop.getByTestId('briefing-memory-item-docs-auto').waitFor();
-    await desktop
-      .getByTestId('briefing-memory-modal')
-      .getByRole('button', { name: '关闭' })
-      .click();
+    // Teach Coordinator rule modal on rescued card
+    await desktop.getByTestId(`briefing-teach-${filteredItemId}`).click();
+    await desktop.getByTestId('briefing-teach-modal').waitFor();
+    await desktop.getByTestId('briefing-teach-save-btn').click();
+    await desktop.getByTestId('briefing-teach-modal').waitFor({ state: 'hidden' });
 
-    await desktop.getByTestId(`briefing-reply-toggle-${alphaDetId}`).click();
-    await desktop.getByTestId(`briefing-reply-input-${alphaDetId}`).fill('批准执行');
-    await desktop.getByTestId(`briefing-reply-send-${alphaDetId}`).click();
-    await desktop.getByTestId(`briefing-card-${alphaDetId}`).waitFor({ state: 'hidden' });
-    // sess-alpha is in waiting-approval so the universal queue holds the reply until idle, then auto-drains it.
-    const apiClient = new PierClient({ baseUrl: base, token: journal.token });
-    sessions[0]!.activity = { state: 'idle' };
-    await apiClient.refreshCatalog();
-    const drainDeadline = Date.now() + 5_000;
-    while (!delivered.some((d) => d.nativeId === 'sess-alpha' && d.text === '批准执行')) {
-      if (Date.now() >= drainDeadline) break;
-      await new Promise((r) => setTimeout(r, 30));
-    }
-    assert.ok(delivered.some((d) => d.nativeId === 'sess-alpha' && d.text === '批准执行'));
-
-    // Toggle Dark Theme on desktop & verify zero horizontal overflow
+    // Dark mode check on desktop
     await desktop.getByRole('button', { name: /深色模式/ }).click();
     await assertNoHorizontalOverflow(desktop, 'desktop dark');
     await desktop.close();
 
-    // --- 7. Mobile 390x844 (Light & Dark) ---
+    // --- 2. Mobile 390px Light & Dark ---
     const mobile = await browser.newPage({
       locale: 'zh-CN',
       viewport: { width: 390, height: 844 },
@@ -378,35 +276,17 @@ test(
       '[data-testid="mobile-tabbar"] [data-workspace-view-tab="briefing"]',
     );
     await mobileTab.waitFor();
-    assert.match(await mobileTab.innerText(), /总览/);
     await mobileTab.click();
     await mobile.getByTestId('briefing-view-root').waitFor();
-    await mobile.getByTestId(`briefing-card-${betaDetId}`).waitFor();
+    await mobile.getByTestId(`briefing-card-${filteredItemId}`).waitFor();
     await assertNoHorizontalOverflow(mobile, 'mobile light');
 
-    // Verify mobile touch targets >= 44px
-    const replyBtnHeight = await mobile
-      .getByTestId(`briefing-reply-toggle-${betaDetId}`)
-      .evaluate((el) => el.getBoundingClientRect().height);
-    assert.ok(
-      replyBtnHeight >= 43.5,
-      `Expected mobile touch button >= 44px, got ${replyBtnHeight}`,
-    );
-
-    // Mobile Bottom Sheet reply -> auto-resolves card -> calm empty state
-    await mobile.getByTestId(`briefing-reply-toggle-${betaDetId}`).click();
+    // Mobile Bottom Sheet reply -> resolves rescued card -> calm empty state
+    await mobile.getByTestId(`briefing-reply-toggle-${filteredItemId}`).click();
     await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor();
-    await mobile.getByTestId('briefing-mobile-reply-input').fill('已确认继续');
+    await mobile.getByTestId('briefing-mobile-reply-input').fill('收到，继续');
     await mobile.getByTestId('briefing-mobile-reply-send').click();
-    await mobile.getByTestId(`briefing-card-${betaDetId}`).waitFor({ state: 'hidden' });
-    sessions[1]!.activity = { state: 'idle' };
-    await apiClient.refreshCatalog();
-    const betaDeadline = Date.now() + 5_000;
-    while (!delivered.some((d) => d.nativeId === 'sess-beta' && d.text === '已确认继续')) {
-      if (Date.now() >= betaDeadline) break;
-      await new Promise((r) => setTimeout(r, 30));
-    }
-    assert.ok(delivered.some((d) => d.nativeId === 'sess-beta' && d.text === '已确认继续'));
+    await mobile.getByTestId(`briefing-card-${filteredItemId}`).waitFor({ state: 'hidden' });
     await mobile.getByTestId('briefing-empty-state').waitFor();
 
     await mobile.evaluate(() => {

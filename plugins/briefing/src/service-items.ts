@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { PierError, type Receipt } from '@ai-pier/core';
+import { PierError, type AttentionItem, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
 import {
   briefingLimits,
   briefingMemoryKeyPattern,
+  bucketToPriority,
   GLOBAL_COORDINATOR_ID,
+  priorityToBucket,
   type BriefingAuditRecord,
+  type BriefingBucket,
   type BriefingCoordinator,
   type BriefingItem,
   type BriefingMemoryEntry,
@@ -46,10 +49,7 @@ export async function listScopedBriefingItems(
 ): Promise<BriefingItem[]> {
   await deps.store.wakeSnoozedItems(ownerId, new Date().toISOString());
 
-  const [visible, topology] = await Promise.all([
-    deps.host.listSessionsForRequest(request),
-    deps.readTopologySafe(),
-  ]);
+  const visible = await deps.host.listSessionsForRequest(request);
   const visibleMap = new Map(visible.sessions.map((s) => [s.id, s]));
   const principal = deps.host.getRequestPrincipal(request);
 
@@ -70,17 +70,18 @@ export async function listScopedBriefingItems(
   const storeQuery: ListBriefingItemsQuery = {
     ownerId,
     statuses: query.statuses,
+    bucket: query.bucket,
+    buckets: query.buckets,
     priority: query.priority,
     source: query.source,
     groupId: query.groupId,
     sessionId: query.sessionId,
     limit: scopedCoord ? briefingLimits.maxListLimit : query.limit,
-    ...(scopedCoord && { coordinatorIds: [GLOBAL_COORDINATOR_ID, scopedCoord.id] }),
   };
 
   let items = await deps.store.listItems(storeQuery);
   if (scopedCoord) {
-    items = items.filter((item) => itemMatchesCoordinator(item, scopedCoord, topology));
+    items = items.filter((item) => itemMatchesCoordinator(item, scopedCoord));
     if (query.limit) items = items.slice(0, query.limit);
   }
   if (principal?.role === 'user') {
@@ -98,7 +99,7 @@ export async function replyToBriefingItem(
   requestId?: string,
 ): Promise<{ item: BriefingItem; receipt: Receipt; requestId: string }> {
   const item = await deps.store.getItem(ownerId, id);
-  if (!item) throw new PierError('not_found', '待办条目不存在。', 404);
+  if (!item) throw new PierError('not_found', '收件箱消息不存在。', 404);
   await deps.assertSessionAccess(request, 'reply', item.sessionId);
 
   const stableRequestId = normalizeUuidRequestId(requestId);
@@ -112,17 +113,44 @@ export async function replyToBriefingItem(
       })
     : await deps.host.sendSystemMessage(item.sessionId, text, stableRequestId);
 
+  const nowIso = new Date().toISOString();
   const updated =
     (await deps.store.updateItemStatus(ownerId, item.id, {
       status: 'resolved',
       snoozedUntil: null,
-      resolvedAt: new Date().toISOString(),
+      resolvedAt: nowIso,
       resolvedBy: 'inline_reply',
       lastRequestId: stableRequestId,
     })) ?? item;
+  await deps.store.skipQueuedTriageByItem(ownerId, item.id, nowIso);
 
   deps.host.notifyWorkspaceChange();
   return { item: updated, receipt, requestId: stableRequestId };
+}
+
+export async function updateScopedItemBucket(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  bucket: BriefingBucket,
+  reason?: string,
+): Promise<BriefingItem> {
+  const existing = await deps.store.getItem(ownerId, id);
+  if (!existing) throw new PierError('not_found', '收件箱消息不存在。', 404);
+  const nowIso = new Date().toISOString();
+  const updated = await deps.store.updateItemTriage(ownerId, id, {
+    bucket,
+    priority: bucketToPriority(bucket, existing.reason === 'turn.failed'),
+    triageStatus: 'triaged',
+    ...(reason !== undefined && { triageReason: reason || null }),
+    triageError: null,
+    ...(bucket === 'action_needed' && existing.status !== 'open'
+      ? { status: 'open', resolvedAt: null, resolvedBy: null }
+      : {}),
+  });
+  await deps.store.skipQueuedTriageByItem(ownerId, id, nowIso);
+  deps.host.notifyWorkspaceChange();
+  return updated ?? existing;
 }
 
 export async function upsertScopedCoordinatorItem(
@@ -136,6 +164,7 @@ export async function upsertScopedCoordinatorItem(
     sessionTitle?: string;
     groupId?: string;
     groupTitle?: string;
+    bucket?: BriefingBucket;
     priority: BriefingPriority;
     reason: string;
     title: string;
@@ -155,6 +184,7 @@ export async function upsertScopedCoordinatorItem(
   const visible = await deps.host.listSessionsForRequest(request);
   const session = visible.sessions.find((s) => s.id === input.sessionId);
   const topo = (await deps.readTopologySafe()).get(input.sessionId);
+  const bucket = input.bucket ?? priorityToBucket(input.priority);
   const item = await deps.store.upsertItem({
     ownerId,
     coordinatorId: coord?.id ?? GLOBAL_COORDINATOR_ID,
@@ -164,10 +194,12 @@ export async function upsertScopedCoordinatorItem(
     groupId: input.groupId ?? topo?.groupId,
     groupTitle: input.groupTitle ?? topo?.groupTitle,
     source: 'coordinator',
+    bucket,
     priority: input.priority,
     reason: input.reason,
     title: input.title.slice(0, briefingLimits.titleMaxChars),
     summary: input.summary.slice(0, briefingLimits.summaryMaxChars),
+    triageStatus: 'triaged',
     suggestedOptions: input.suggestedOptions ?? [],
     ...(input.recommendedAction && { recommendedAction: input.recommendedAction }),
     ...(topo?.ancestorGroupIds?.length && {
@@ -291,5 +323,100 @@ export async function recordScopedAudit(
     action: input.action,
     summary: input.summary,
     requestId: input.requestId,
+  });
+}
+
+export async function buildActionNeededAttentionItems(
+  store: BriefingStoreLike,
+  ownerId: string,
+  nowIso: string,
+  sessionIds?: readonly string[],
+): Promise<AttentionItem[]> {
+  await store.wakeSnoozedItems(ownerId, nowIso);
+  const items = await store.listItems({
+    ownerId,
+    statuses: ['open'],
+    bucket: 'action_needed',
+    limit: 100,
+  });
+  const filterSet = sessionIds ? new Set(sessionIds) : undefined;
+  const out: AttentionItem[] = [];
+  for (const item of items) {
+    if (filterSet && !filterSet.has(item.sessionId)) continue;
+    out.push({
+      id: `plugin:briefing:${item.id}`,
+      source: 'briefing',
+      sessionId: item.sessionId,
+      reason: item.priority === 'failed' ? 'failed' : 'waiting-input',
+      severity: item.priority === 'failed' ? 'warning' : 'urgent',
+      title: item.title,
+      summary: item.summary,
+      at: item.updatedAt,
+      resourceId: item.id,
+    });
+  }
+  return out;
+}
+
+export async function updateScopedItemStatus(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  nowIso: string,
+  patch: Parameters<BriefingStoreLike['updateItemStatus']>[2],
+): Promise<BriefingItem> {
+  const updated = await deps.store.updateItemStatus(ownerId, id, patch);
+  if (!updated) throw new PierError('not_found', '收件箱消息不存在。', 404);
+  if (patch.status === 'resolved' || patch.status === 'dismissed') {
+    await deps.store.skipQueuedTriageByItem(ownerId, id, nowIso);
+  }
+  deps.host.notifyWorkspaceChange();
+  return updated;
+}
+
+export function resolveScopedItem(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  nowIso: string,
+  note?: string,
+): Promise<BriefingItem> {
+  return updateScopedItemStatus(deps, ownerId, id, nowIso, {
+    status: 'resolved',
+    snoozedUntil: null,
+    resolvedAt: nowIso,
+    resolvedBy: note?.trim() ? `manual:${note.trim().slice(0, 80)}` : 'manual',
+  });
+}
+
+export function snoozeScopedItem(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  nowMs: number,
+  input: { minutes?: number; until?: string },
+): Promise<BriefingItem> {
+  const untilIso = input.until
+    ? new Date(input.until).toISOString()
+    : new Date(nowMs + (input.minutes ?? 30) * 60_000).toISOString();
+  return updateScopedItemStatus(deps, ownerId, id, new Date(nowMs).toISOString(), {
+    status: 'snoozed',
+    snoozedUntil: untilIso,
+    resolvedAt: null,
+    resolvedBy: null,
+  });
+}
+
+export function dismissScopedItem(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  nowIso: string,
+): Promise<BriefingItem> {
+  return updateScopedItemStatus(deps, ownerId, id, nowIso, {
+    status: 'dismissed',
+    snoozedUntil: null,
+    resolvedAt: nowIso,
+    resolvedBy: 'dismissed',
   });
 }

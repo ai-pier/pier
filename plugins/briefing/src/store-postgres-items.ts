@@ -1,0 +1,316 @@
+import { randomUUID } from 'node:crypto';
+import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import {
+  briefingLimits,
+  createEmptyBriefingCounts,
+  GLOBAL_COORDINATOR_ID,
+  priorityToBucket,
+  type BriefingCounts,
+  type BriefingItem,
+  type BriefingItemStatus,
+  type BriefingSource,
+} from './model.ts';
+import type { PostgresBriefingV4Tables } from './store-migrations-v4.ts';
+import {
+  rowToItem,
+  type BriefingItemRow,
+  type ListBriefingItemsQuery,
+  type UpdateItemTriagePatch,
+  type UpsertBriefingItemInput,
+} from './store-schema.ts';
+
+const BUCKET_ORDER_SQL =
+  "CASE bucket WHEN 'action_needed' THEN 0 WHEN 'review' THEN 1 WHEN 'filtered' THEN 2 ELSE 3 END";
+
+export class PostgresBriefingItemsRepo {
+  private readonly db: PluginPostgresDatabaseContext;
+  private readonly t: PostgresBriefingV4Tables;
+
+  constructor(db: PluginPostgresDatabaseContext, tables: PostgresBriefingV4Tables) {
+    this.db = db;
+    this.t = tables;
+  }
+
+  async upsertItem(input: UpsertBriefingItemInput): Promise<BriefingItem> {
+    const now = new Date().toISOString();
+    const coordId = input.coordinatorId ?? GLOBAL_COORDINATOR_ID;
+    const bucket = input.bucket ?? priorityToBucket(input.priority);
+    const triageStatus = input.triageStatus ?? 'triaged';
+    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+      `INSERT INTO ${this.t.items} (
+        id, owner_id, coordinator_id, dedupe_key, session_id, session_title, group_id, group_title, turn_id,
+        source, bucket, priority, reason, title, summary, raw_text, triage_status, triage_reason,
+        matched_rule_id, triage_error, suggested_options_json, recommended_action, status,
+        metadata_json, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'open',$23,$24,$24)
+      ON CONFLICT (owner_id, coordinator_id, dedupe_key) DO UPDATE SET
+        session_id = EXCLUDED.session_id, session_title = EXCLUDED.session_title,
+        group_id = EXCLUDED.group_id, group_title = EXCLUDED.group_title,
+        turn_id = COALESCE(EXCLUDED.turn_id, ${this.t.items}.turn_id),
+        source = EXCLUDED.source, bucket = EXCLUDED.bucket, priority = EXCLUDED.priority,
+        reason = EXCLUDED.reason, title = EXCLUDED.title, summary = EXCLUDED.summary,
+        raw_text = COALESCE(EXCLUDED.raw_text, ${this.t.items}.raw_text),
+        triage_status = EXCLUDED.triage_status,
+        triage_reason = COALESCE(EXCLUDED.triage_reason, ${this.t.items}.triage_reason),
+        matched_rule_id = COALESCE(EXCLUDED.matched_rule_id, ${this.t.items}.matched_rule_id),
+        triage_error = EXCLUDED.triage_error,
+        suggested_options_json = EXCLUDED.suggested_options_json,
+        recommended_action = EXCLUDED.recommended_action,
+        status = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN 'open' ELSE ${this.t.items}.status END,
+        snoozed_until = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.snoozed_until END,
+        resolved_at = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.resolved_at END,
+        resolved_by = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.resolved_by END,
+        metadata_json = COALESCE(EXCLUDED.metadata_json, ${this.t.items}.metadata_json),
+        updated_at = EXCLUDED.updated_at
+      RETURNING *`,
+      [
+        randomUUID(),
+        input.ownerId,
+        coordId,
+        input.dedupeKey,
+        input.sessionId,
+        input.sessionTitle,
+        input.groupId ?? null,
+        input.groupTitle ?? null,
+        input.turnId ?? null,
+        input.source,
+        bucket,
+        input.priority,
+        input.reason,
+        input.title,
+        input.summary,
+        input.rawText ?? null,
+        triageStatus,
+        input.triageReason ?? null,
+        input.matchedRuleId ?? null,
+        input.triageError ?? null,
+        JSON.stringify(input.suggestedOptions ?? []),
+        input.recommendedAction ?? null,
+        input.metadata ? JSON.stringify(input.metadata) : null,
+        now,
+        Boolean(input.reopenIfClosed),
+      ],
+    );
+    return rowToItem(res.rows[0]!);
+  }
+
+  async getItem(ownerId: string, id: string): Promise<BriefingItem | undefined> {
+    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND id = $2`,
+      [ownerId, id],
+    );
+    return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+  }
+
+  async getItemByDedupeKey(
+    ownerId: string,
+    coordinatorId: string,
+    dedupeKey: string,
+  ): Promise<BriefingItem | undefined> {
+    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2 AND dedupe_key = $3`,
+      [ownerId, coordinatorId, dedupeKey],
+    );
+    return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+  }
+
+  async listItems(query: ListBriefingItemsQuery): Promise<BriefingItem[]> {
+    const params: unknown[] = [query.ownerId];
+    const clauses = ['owner_id = $1'];
+    const addParam = (v: unknown) => {
+      params.push(v);
+      return `$${params.length}`;
+    };
+    if (query.coordinatorId !== undefined) {
+      clauses.push(`coordinator_id = ${addParam(query.coordinatorId)}`);
+    } else if (query.coordinatorIds?.length) {
+      clauses.push(
+        `coordinator_id IN (${query.coordinatorIds.map((c) => addParam(c)).join(', ')})`,
+      );
+    }
+    if (query.statuses?.length) {
+      clauses.push(`status IN (${query.statuses.map((s) => addParam(s)).join(', ')})`);
+    }
+    if (query.bucket) {
+      clauses.push(`bucket = ${addParam(query.bucket)}`);
+    } else if (query.buckets?.length) {
+      clauses.push(`bucket IN (${query.buckets.map((b) => addParam(b)).join(', ')})`);
+    }
+    if (query.priority) clauses.push(`priority = ${addParam(query.priority)}`);
+    if (query.source) clauses.push(`source = ${addParam(query.source)}`);
+    if (query.groupId) clauses.push(`group_id = ${addParam(query.groupId)}`);
+    if (query.sessionId) clauses.push(`session_id = ${addParam(query.sessionId)}`);
+    const limitParam = addParam(
+      Math.max(1, Math.min(briefingLimits.maxListLimit, query.limit ?? 100)),
+    );
+    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.items} WHERE ${clauses.join(' AND ')} ORDER BY ${BUCKET_ORDER_SQL} ASC, updated_at DESC LIMIT ${limitParam}`,
+      params,
+    );
+    return res.rows.map(rowToItem);
+  }
+
+  async updateItemStatus(
+    ownerId: string,
+    id: string,
+    patch: {
+      status: BriefingItemStatus;
+      snoozedUntil?: string | null;
+      resolvedAt?: string | null;
+      resolvedBy?: string | null;
+      lastRequestId?: string | null;
+    },
+  ): Promise<BriefingItem | undefined> {
+    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+      `UPDATE ${this.t.items} SET
+        status = $1, snoozed_until = $2, resolved_at = $3, resolved_by = $4,
+        last_request_id = COALESCE($5, last_request_id), updated_at = $6
+      WHERE owner_id = $7 AND id = $8 RETURNING *`,
+      [
+        patch.status,
+        patch.snoozedUntil ?? null,
+        patch.resolvedAt ?? null,
+        patch.resolvedBy ?? null,
+        patch.lastRequestId ?? null,
+        new Date().toISOString(),
+        ownerId,
+        id,
+      ],
+    );
+    return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+  }
+
+  async updateItemTriage(
+    ownerId: string,
+    id: string,
+    patch: UpdateItemTriagePatch,
+  ): Promise<BriefingItem | undefined> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    const push = (col: string, val: unknown) => {
+      params.push(val);
+      sets.push(`${col} = $${params.length}`);
+    };
+    if (patch.bucket !== undefined) push('bucket', patch.bucket);
+    if (patch.priority !== undefined) push('priority', patch.priority);
+    if (patch.title !== undefined) push('title', patch.title);
+    if (patch.summary !== undefined) push('summary', patch.summary);
+    if (patch.triageStatus !== undefined) push('triage_status', patch.triageStatus);
+    if (patch.triageReason !== undefined) push('triage_reason', patch.triageReason);
+    if (patch.triageError !== undefined) push('triage_error', patch.triageError);
+    if (patch.suggestedOptions !== undefined) {
+      push('suggested_options_json', JSON.stringify(patch.suggestedOptions));
+    }
+    if (patch.status !== undefined) push('status', patch.status);
+    if (patch.resolvedAt !== undefined) push('resolved_at', patch.resolvedAt);
+    if (patch.resolvedBy !== undefined) push('resolved_by', patch.resolvedBy);
+    if (sets.length === 0) return this.getItem(ownerId, id);
+    push('updated_at', new Date().toISOString());
+    params.push(ownerId, id);
+    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+      `UPDATE ${this.t.items} SET ${sets.join(', ')} WHERE owner_id = $${params.length - 1} AND id = $${params.length} RETURNING *`,
+      params,
+    );
+    return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+  }
+
+  async resolveItemsBySession(
+    ownerId: string,
+    sessionId: string,
+    resolvedBy: string,
+    options?: { reasons?: readonly string[]; onlySource?: BriefingSource },
+  ): Promise<number> {
+    const params: unknown[] = [new Date().toISOString(), resolvedBy, ownerId, sessionId];
+    const clauses = ['owner_id = $3', 'session_id = $4', "status IN ('open', 'snoozed')"];
+    const addParam = (v: unknown) => {
+      params.push(v);
+      return `$${params.length}`;
+    };
+    if (options?.onlySource) clauses.push(`source = ${addParam(options.onlySource)}`);
+    if (options?.reasons?.length) {
+      clauses.push(`reason IN (${options.reasons.map((r) => addParam(r)).join(', ')})`);
+    }
+    const res = await this.db.query(
+      `UPDATE ${this.t.items} SET status = 'resolved', snoozed_until = NULL, resolved_at = $1, resolved_by = $2, updated_at = $1 WHERE ${clauses.join(' AND ')}`,
+      params,
+    );
+    return res.rowCount ?? 0;
+  }
+
+  async markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): Promise<number> {
+    const params: unknown[] = [new Date().toISOString(), ownerId];
+    const clauses = ['owner_id = $2', "bucket = 'review'", "status = 'open'"];
+    if (coordinatorIds && coordinatorIds.length > 0) {
+      const ph = coordinatorIds.map((c) => {
+        params.push(c);
+        return `$${params.length}`;
+      });
+      clauses.push(`coordinator_id IN (${ph.join(', ')})`);
+    }
+    const res = await this.db.query(
+      `UPDATE ${this.t.items} SET status = 'resolved', resolved_at = $1, resolved_by = 'mark_review_done', updated_at = $1 WHERE ${clauses.join(' AND ')}`,
+      params,
+    );
+    return res.rowCount ?? 0;
+  }
+
+  async wakeSnoozedItems(ownerId: string, nowIso: string): Promise<number> {
+    const res = await this.db.query(
+      `UPDATE ${this.t.items} SET status = 'open', snoozed_until = NULL, updated_at = $1 WHERE owner_id = $2 AND status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= $1`,
+      [nowIso, ownerId],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  async countItems(
+    ownerId: string,
+    options?: { source?: BriefingSource },
+  ): Promise<BriefingCounts> {
+    const params: unknown[] = [ownerId];
+    const clauses = ['owner_id = $1'];
+    if (options?.source) {
+      params.push(options.source);
+      clauses.push(`source = $${params.length}`);
+    }
+    const res = await this.db.query<{
+      status: string;
+      bucket: string;
+      priority: string;
+      triage_status: string;
+      cnt: string | number;
+    }>(
+      `SELECT status, bucket, priority, triage_status, COUNT(*) AS cnt FROM ${this.t.items} WHERE ${clauses.join(' AND ')} GROUP BY status, bucket, priority, triage_status`,
+      params,
+    );
+    const counts = createEmptyBriefingCounts();
+    for (const row of res.rows) {
+      const n = Number(row.cnt);
+      if (row.status === 'resolved' || row.status === 'dismissed') {
+        counts.done += n;
+        if (row.bucket === 'auto_handled') counts.autoHandled += n;
+        continue;
+      }
+      if (row.status === 'snoozed') {
+        counts.snoozed += n;
+        continue;
+      }
+      if (row.triage_status === 'queued' || row.triage_status === 'triaging') {
+        counts.pendingTriage += n;
+      }
+      if (row.bucket === 'action_needed') {
+        counts.actionNeeded += n;
+        if (row.priority === 'failed') counts.failed += n;
+        else counts.urgent += n;
+      } else if (row.bucket === 'review') {
+        counts.review += n;
+      } else if (row.bucket === 'filtered') {
+        counts.filtered += n;
+        counts.digest += n;
+      } else if (row.bucket === 'auto_handled') {
+        counts.autoHandled += n;
+      }
+    }
+    counts.actionable = counts.actionNeeded;
+    return counts;
+  }
+}

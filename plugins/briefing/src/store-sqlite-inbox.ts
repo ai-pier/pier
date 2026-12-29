@@ -1,0 +1,393 @@
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import {
+  GLOBAL_COORDINATOR_ID,
+  type BriefingQueueItemStatus,
+  type BriefingTriageQueueEntry,
+  type InboxFilterRule,
+} from './model.ts';
+import {
+  inboxRuleToConfigJson,
+  rowToInboxRule,
+  rowToTriageQueueEntry,
+  type BriefingInboxRuleRow,
+  type BriefingTriageQueueRow,
+  type EnqueueTriageInput,
+  type TriageQueueCounts,
+} from './store-schema.ts';
+
+export class SqliteBriefingInboxRepo {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  private queryOne<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
+    return this.db.prepare(sql).get(...params) as unknown as T | undefined;
+  }
+
+  private queryAll<T>(sql: string, ...params: SQLInputValue[]): T[] {
+    return this.db.prepare(sql).all(...params) as unknown as T[];
+  }
+
+  listInboxRules(ownerId: string): InboxFilterRule[] {
+    return this.queryAll<BriefingInboxRuleRow>(
+      'SELECT * FROM briefing_inbox_rules WHERE owner_id = ? ORDER BY priority ASC, created_at ASC, id ASC',
+      ownerId,
+    ).map(rowToInboxRule);
+  }
+
+  listAllInboxRules(): InboxFilterRule[] {
+    return this.queryAll<BriefingInboxRuleRow>(
+      'SELECT * FROM briefing_inbox_rules ORDER BY owner_id ASC, priority ASC, created_at ASC, id ASC',
+    ).map(rowToInboxRule);
+  }
+
+  getInboxRule(ownerId: string, id: string): InboxFilterRule | undefined {
+    const row = this.queryOne<BriefingInboxRuleRow>(
+      'SELECT * FROM briefing_inbox_rules WHERE owner_id = ? AND id = ?',
+      ownerId,
+      id,
+    );
+    return row ? rowToInboxRule(row) : undefined;
+  }
+
+  saveInboxRule(rule: InboxFilterRule): InboxFilterRule {
+    this.db
+      .prepare(
+        `INSERT INTO briefing_inbox_rules (
+          id, owner_id, name, enabled, priority, source_mode, config_json, action, coordinator_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id, id) DO UPDATE SET
+          name = excluded.name,
+          enabled = excluded.enabled,
+          priority = excluded.priority,
+          source_mode = excluded.source_mode,
+          config_json = excluded.config_json,
+          action = excluded.action,
+          coordinator_id = excluded.coordinator_id,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        rule.id,
+        rule.ownerId,
+        rule.name,
+        rule.enabled ? 1 : 0,
+        rule.priority,
+        rule.sourceMode,
+        inboxRuleToConfigJson(rule),
+        rule.action,
+        rule.coordinatorId,
+        rule.createdAt,
+        rule.updatedAt,
+      );
+    return this.getInboxRule(rule.ownerId, rule.id)!;
+  }
+
+  deleteInboxRule(ownerId: string, id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM briefing_inbox_rules WHERE owner_id = ? AND id = ?')
+      .run(ownerId, id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  enqueueTriageItem(input: EnqueueTriageInput): {
+    inserted: boolean;
+    entry?: BriefingTriageQueueEntry;
+  } {
+    const id = randomUUID();
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO briefing_triage_queue (
+          id, owner_id, coordinator_id, item_id, session_id, turn_id,
+          status, available_at, enqueued_at, attempts, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, ?)`,
+      )
+      .run(
+        id,
+        input.ownerId,
+        input.coordinatorId,
+        input.itemId,
+        input.sessionId,
+        input.turnId,
+        input.availableAt,
+        input.enqueuedAt,
+        input.enqueuedAt,
+      );
+    if (!res.changes) return { inserted: false };
+    const row = this.queryOne<BriefingTriageQueueRow>(
+      'SELECT * FROM briefing_triage_queue WHERE id = ?',
+      id,
+    )!;
+    return { inserted: true, entry: rowToTriageQueueEntry(row) };
+  }
+
+  listTriageQueue(
+    ownerId: string,
+    coordinatorId: string,
+    statuses?: readonly BriefingQueueItemStatus[],
+    limit = 50,
+  ): BriefingTriageQueueEntry[] {
+    const clauses = ['owner_id = ?', 'coordinator_id = ?'];
+    const params: SQLInputValue[] = [ownerId, coordinatorId];
+    if (statuses && statuses.length > 0) {
+      clauses.push(`status IN (${statuses.map(() => '?').join(', ')})`);
+      params.push(...statuses);
+    }
+    params.push(Math.max(1, Math.min(200, limit)));
+    return this.queryAll<BriefingTriageQueueRow>(
+      `SELECT * FROM briefing_triage_queue
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY enqueued_at ASC, id ASC
+        LIMIT ?`,
+      ...params,
+    ).map(rowToTriageQueueEntry);
+  }
+
+  getTriageQueueCounts(ownerId: string, coordinatorId: string): TriageQueueCounts {
+    const rows = this.queryAll<{ status: string; cnt: number }>(
+      `SELECT status, COUNT(*) AS cnt FROM briefing_triage_queue
+        WHERE owner_id = ? AND coordinator_id = ? AND status IN ('queued', 'processing', 'failed')
+        GROUP BY status`,
+      ownerId,
+      coordinatorId,
+    );
+    let queued = 0;
+    let processing = 0;
+    let failed = 0;
+    for (const r of rows) {
+      if (r.status === 'queued') queued = Number(r.cnt);
+      else if (r.status === 'processing') processing = Number(r.cnt);
+      else if (r.status === 'failed') failed = Number(r.cnt);
+    }
+    const agg = this.queryOne<{
+      oldest_enqueued: string | null;
+      earliest_available: string | null;
+    }>(
+      `SELECT MIN(enqueued_at) AS oldest_enqueued, MAX(available_at) AS earliest_available
+         FROM briefing_triage_queue
+        WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued'`,
+      ownerId,
+      coordinatorId,
+    );
+    return {
+      queued,
+      processing,
+      failed,
+      ...(agg?.oldest_enqueued ? { oldestEnqueuedAt: agg.oldest_enqueued } : {}),
+      ...(agg?.earliest_available ? { earliestAvailableAt: agg.earliest_available } : {}),
+    };
+  }
+
+  listDistinctQueuedCoordinators(): Array<{ ownerId: string; coordinatorId: string }> {
+    return this.queryAll<{ owner_id: string; coordinator_id: string }>(
+      `SELECT DISTINCT owner_id, coordinator_id FROM briefing_triage_queue WHERE status = 'queued'`,
+    ).map((r) => ({ ownerId: r.owner_id, coordinatorId: r.coordinator_id }));
+  }
+
+  claimTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    batchId: string,
+    limit: number,
+    nowIso: string,
+  ): BriefingTriageQueueEntry[] {
+    const safeLimit = Math.max(1, Math.min(50, limit));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const candidates = this.queryAll<BriefingTriageQueueRow>(
+        `SELECT * FROM briefing_triage_queue
+          WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued'
+          ORDER BY enqueued_at ASC, id ASC
+          LIMIT ?`,
+        ownerId,
+        coordinatorId,
+        safeLimit,
+      );
+      if (candidates.length === 0) {
+        this.db.exec('COMMIT');
+        return [];
+      }
+      const ids = candidates.map((c) => c.id);
+      const placeholders = ids.map(() => '?').join(', ');
+      this.db
+        .prepare(
+          `UPDATE briefing_triage_queue
+              SET status = 'processing', batch_id = ?, attempts = attempts + 1, updated_at = ?
+            WHERE id IN (${placeholders})`,
+        )
+        .run(batchId, nowIso, ...ids);
+      const claimed = this.queryAll<BriefingTriageQueueRow>(
+        `SELECT * FROM briefing_triage_queue
+          WHERE id IN (${placeholders})
+          ORDER BY enqueued_at ASC, id ASC`,
+        ...ids,
+      ).map(rowToTriageQueueEntry);
+      this.db.exec('COMMIT');
+      return claimed;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  completeTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    ids: readonly string[],
+    nowIso: string,
+  ): number {
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => '?').join(', ');
+    const res = this.db
+      .prepare(
+        `UPDATE briefing_triage_queue
+            SET status = 'done', last_error = NULL, updated_at = ?
+          WHERE owner_id = ? AND coordinator_id = ? AND id IN (${placeholders})`,
+      )
+      .run(nowIso, ownerId, coordinatorId, ...ids);
+    return Number(res.changes ?? 0);
+  }
+
+  requeueOrFailTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    ids: readonly string[],
+    error: string,
+    maxAttempts: number,
+    nextAvailableAt: string,
+    nowIso: string,
+  ): { requeued: string[]; failed: string[] } {
+    if (ids.length === 0) return { requeued: [], failed: [] };
+    const placeholders = ids.map(() => '?').join(', ');
+    const rows = this.queryAll<BriefingTriageQueueRow>(
+      `SELECT * FROM briefing_triage_queue
+        WHERE owner_id = ? AND coordinator_id = ? AND id IN (${placeholders})`,
+      ownerId,
+      coordinatorId,
+      ...ids,
+    );
+    const requeued: string[] = [];
+    const failed: string[] = [];
+    for (const row of rows) {
+      if (Number(row.attempts) >= maxAttempts) {
+        this.db
+          .prepare(
+            `UPDATE briefing_triage_queue
+                SET status = 'failed', last_error = ?, updated_at = ?
+              WHERE id = ?`,
+          )
+          .run(error, nowIso, row.id);
+        failed.push(row.item_id);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE briefing_triage_queue
+                SET status = 'queued', batch_id = NULL, available_at = ?, last_error = ?, updated_at = ?
+              WHERE id = ?`,
+          )
+          .run(nextAvailableAt, error, nowIso, row.id);
+        requeued.push(row.item_id);
+      }
+    }
+    return { requeued, failed };
+  }
+
+  skipQueuedTriageBySession(ownerId: string, sessionId: string, nowIso: string): number {
+    const res = this.db
+      .prepare(
+        `UPDATE briefing_triage_queue
+            SET status = 'done', updated_at = ?
+          WHERE owner_id = ? AND session_id = ? AND status = 'queued'`,
+      )
+      .run(nowIso, ownerId, sessionId);
+    return Number(res.changes ?? 0);
+  }
+
+  skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): number {
+    const res = this.db
+      .prepare(
+        `UPDATE briefing_triage_queue
+            SET status = 'done', updated_at = ?
+          WHERE owner_id = ? AND item_id = ? AND status = 'queued'`,
+      )
+      .run(nowIso, ownerId, itemId);
+    return Number(res.changes ?? 0);
+  }
+
+  rebindUnassignedTriageQueue(
+    ownerId: string,
+    targetCoordinatorId: string,
+    nowIso: string,
+  ): number {
+    const res = this.db
+      .prepare(
+        `UPDATE briefing_triage_queue
+            SET coordinator_id = ?, updated_at = ?
+          WHERE owner_id = ? AND coordinator_id = ? AND status = 'queued'`,
+      )
+      .run(targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID);
+    this.db
+      .prepare(
+        `UPDATE briefing_items
+            SET coordinator_id = ?, updated_at = ?
+          WHERE owner_id = ? AND coordinator_id = ? AND source = 'lead_inbox'`,
+      )
+      .run(targetCoordinatorId, nowIso, ownerId, GLOBAL_COORDINATOR_ID);
+    return Number(res.changes ?? 0);
+  }
+
+  recoverStaleProcessingTriage(
+    maxAttempts: number,
+    nowIso: string,
+  ): { recovered: number; failedItemIds: Array<{ ownerId: string; itemId: string }> } {
+    const stale = this.queryAll<BriefingTriageQueueRow>(
+      `SELECT * FROM briefing_triage_queue WHERE status = 'processing'`,
+    );
+    let recovered = 0;
+    const failedItemIds: Array<{ ownerId: string; itemId: string }> = [];
+    for (const row of stale) {
+      if (Number(row.attempts) >= maxAttempts) {
+        this.db
+          .prepare(
+            `UPDATE briefing_triage_queue
+                SET status = 'failed', last_error = 'Recovered after restart: max attempts exceeded', updated_at = ?
+              WHERE id = ?`,
+          )
+          .run(nowIso, row.id);
+        failedItemIds.push({ ownerId: row.owner_id, itemId: row.item_id });
+      } else {
+        this.db
+          .prepare(
+            `UPDATE briefing_triage_queue
+                SET status = 'queued', batch_id = NULL, available_at = ?, updated_at = ?
+              WHERE id = ?`,
+          )
+          .run(nowIso, nowIso, row.id);
+        recovered += 1;
+      }
+    }
+    return { recovered, failedItemIds };
+  }
+
+  retryTriageItem(ownerId: string, itemId: string, coordinatorId: string, nowIso: string): boolean {
+    const existing = this.queryOne<BriefingTriageQueueRow>(
+      `SELECT * FROM briefing_triage_queue WHERE owner_id = ? AND item_id = ? ORDER BY updated_at DESC LIMIT 1`,
+      ownerId,
+      itemId,
+    );
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE briefing_triage_queue
+              SET coordinator_id = ?, status = 'queued', batch_id = NULL, attempts = 0,
+                  available_at = ?, enqueued_at = ?, last_error = NULL, updated_at = ?
+            WHERE id = ?`,
+        )
+        .run(coordinatorId, nowIso, nowIso, nowIso, existing.id);
+      return true;
+    }
+    return false;
+  }
+}
