@@ -161,6 +161,7 @@ export async function listScopedBriefingItems(
     ...(coordinatorIds && { coordinatorIds }),
     ...(visibleSessionIds && { visibleSessionIds }),
     statuses: query.statuses,
+    ...(query.activeOnly && { activeOnly: true }),
     bucket: query.bucket,
     buckets: query.buckets,
     priority: query.priority,

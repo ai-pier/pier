@@ -50,12 +50,11 @@ export function BriefingCommandBar({
   const [error, setError] = useState('');
   const [targetSessionId, setTargetSessionId] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [targetQuery, setTargetQuery] = useState('');
 
   const localCandidates = useMemo(() => {
     if (!sessions || sessions.length === 0) return [];
-    return sessions
-      .filter((s) => !s.archived && s.visibility !== 'hidden' && !s.device)
-      .slice(0, 12);
+    return sessions.filter((s) => !s.archived && s.visibility !== 'hidden' && !s.device);
   }, [sessions]);
 
   const effectiveTargetId =
@@ -68,6 +67,27 @@ export function BriefingCommandBar({
   const boundLocalSession = boundSessionId
     ? localCandidates.find((s) => s.id === boundSessionId)
     : undefined;
+
+  const filteredCandidates = useMemo(() => {
+    const needle = targetQuery.trim().toLowerCase();
+    const pinnedIds = new Set<string>();
+    const pinned: Session[] = [];
+    if (selectedSession) {
+      pinnedIds.add(selectedSession.id);
+      pinned.push(selectedSession);
+    }
+    if (boundLocalSession && !pinnedIds.has(boundLocalSession.id)) {
+      pinnedIds.add(boundLocalSession.id);
+      pinned.push(boundLocalSession);
+    }
+    const rest = localCandidates.filter((s) => !pinnedIds.has(s.id));
+    const ordered = [...pinned, ...rest];
+    if (!needle) return ordered;
+    return ordered.filter((s) => {
+      const hay = `${sessionLabel(s)} ${s.id} ${s.cwd ?? ''}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }, [localCandidates, selectedSession, boundLocalSession, targetQuery]);
 
   const secretBlockedMsg = pick(
     isEn,
@@ -282,69 +302,76 @@ export function BriefingCommandBar({
 
           <BriefingMenu
             open={pickerOpen}
-            onClose={() => setPickerOpen(false)}
+            onClose={() => {
+              setPickerOpen(false);
+              setTargetQuery('');
+            }}
             align="right"
             testId={`${testId}-target-picker`}
           >
-            <button
-              type="button"
-              role="menuitemradio"
-              aria-checked={!effectiveTargetId}
-              className={`pier-briefing-popover-item${!effectiveTargetId ? ' is-selected' : ''}`}
-              data-testid={`${testId}-target-auto`}
-              onClick={() => {
-                setTargetSessionId('');
-                setPickerOpen(false);
-              }}
-            >
-              <span>{pick(isEn, '自动选（主控或普通会话）', 'Auto (any session)')}</span>
-              {!effectiveTargetId && <span className="pier-briefing-check-mark">✓</span>}
-            </button>
-            {boundLocalSession && (
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={effectiveTargetId === boundLocalSession.id}
-                className={`pier-briefing-popover-item${effectiveTargetId === boundLocalSession.id ? ' is-selected' : ''}`}
-                data-testid={`${testId}-target-bound`}
-                onClick={() => {
-                  setTargetSessionId(boundLocalSession.id);
-                  setPickerOpen(false);
-                }}
-              >
-                <span>
-                  {pick(
-                    isEn,
-                    `当前分拣：${sessionLabel(boundLocalSession)}`,
-                    `Bound: ${sessionLabel(boundLocalSession)}`,
-                  )}
-                </span>
-                {effectiveTargetId === boundLocalSession.id && (
-                  <span className="pier-briefing-check-mark">✓</span>
-                )}
-              </button>
+            {localCandidates.length > 6 && (
+              <div className="pier-cmdbar-target-search-wrap">
+                <input
+                  type="text"
+                  className="pier-cmdbar-target-search"
+                  data-testid={`${testId}-target-search`}
+                  value={targetQuery}
+                  onChange={(e) => setTargetQuery(e.currentTarget.value)}
+                  placeholder={pick(isEn, '筛选会话…', 'Filter sessions…')}
+                  aria-label={pick(isEn, '筛选代配会话', 'Filter target sessions')}
+                />
+              </div>
             )}
-            {localCandidates
-              .filter((s) => s.id !== boundLocalSession?.id)
-              .map((s) => (
+            <div className="pier-cmdbar-target-scroll">
+              {!targetQuery.trim() && (
                 <button
-                  key={s.id}
                   type="button"
                   role="menuitemradio"
-                  aria-checked={effectiveTargetId === s.id}
-                  className={`pier-briefing-popover-item${effectiveTargetId === s.id ? ' is-selected' : ''}`}
-                  data-testid={`${testId}-target-${s.id}`}
+                  aria-checked={!effectiveTargetId}
+                  className={`pier-briefing-popover-item${!effectiveTargetId ? ' is-selected' : ''}`}
+                  data-testid={`${testId}-target-auto`}
                   onClick={() => {
-                    setTargetSessionId(s.id);
+                    setTargetSessionId('');
                     setPickerOpen(false);
+                    setTargetQuery('');
                   }}
                 >
-                  <span className="pier-briefing-popover-ellipsis">{sessionLabel(s)}</span>
-                  {effectiveTargetId === s.id && (
-                    <span className="pier-briefing-check-mark">✓</span>
-                  )}
+                  <span>{pick(isEn, '自动选（主控或普通会话）', 'Auto (any session)')}</span>
+                  {!effectiveTargetId && <span className="pier-briefing-check-mark">✓</span>}
                 </button>
-              ))}
+              )}
+              {filteredCandidates.map((s) => {
+                const isBound = boundLocalSession?.id === s.id;
+                const isSelected = effectiveTargetId === s.id;
+                const label = isBound
+                  ? pick(isEn, `当前分拣：${sessionLabel(s)}`, `Bound: ${sessionLabel(s)}`)
+                  : sessionLabel(s);
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    className={`pier-briefing-popover-item${isSelected ? ' is-selected' : ''}`}
+                    data-testid={isBound ? `${testId}-target-bound` : `${testId}-target-${s.id}`}
+                    data-session-id={s.id}
+                    onClick={() => {
+                      setTargetSessionId(s.id);
+                      setPickerOpen(false);
+                      setTargetQuery('');
+                    }}
+                  >
+                    <span className="pier-briefing-popover-ellipsis">{label}</span>
+                    {isSelected && <span className="pier-briefing-check-mark">✓</span>}
+                  </button>
+                );
+              })}
+              {filteredCandidates.length === 0 && (
+                <div className="pier-briefing-popover-label">
+                  {pick(isEn, '无匹配会话', 'No matching sessions')}
+                </div>
+              )}
+            </div>
           </BriefingMenu>
         </div>
       </div>

@@ -32,10 +32,53 @@ async function assertSingleRowTopbar(page: Page, label: string): Promise<void> {
 }
 
 async function assertReadableContrast(page: Page, label: string): Promise<void> {
-  const contrast = await page.evaluate(() => {
-    const parseRgb = (raw: string): [number, number, number] => {
-      const m = raw.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [128, 128, 128];
+  const results = await page.evaluate(() => {
+    const parseColor = (raw: string): [number, number, number, number] => {
+      const rgb = raw.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (rgb) {
+        return [
+          Number(rgb[1]),
+          Number(rgb[2]),
+          Number(rgb[3]),
+          rgb[4] === undefined ? 1 : Number(rgb[4]),
+        ];
+      }
+      const srgb = raw.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)/);
+      if (srgb) {
+        return [
+          Math.round(Number(srgb[1]) * 255),
+          Math.round(Number(srgb[2]) * 255),
+          Math.round(Number(srgb[3]) * 255),
+          srgb[4] === undefined ? 1 : Number(srgb[4]),
+        ];
+      }
+      return [128, 128, 128, 1];
+    };
+    const compositeOver = (
+      fg: [number, number, number, number],
+      bg: [number, number, number],
+    ): [number, number, number] => {
+      const a = fg[3];
+      return [
+        Math.round(fg[0] * a + bg[0] * (1 - a)),
+        Math.round(fg[1] * a + bg[1] * (1 - a)),
+        Math.round(fg[2] * a + bg[2] * (1 - a)),
+      ];
+    };
+    const resolveBg = (el: Element | null): [number, number, number] => {
+      const chain: Array<[number, number, number, number]> = [];
+      let cur: Element | null = el;
+      while (cur) {
+        const bg = parseColor(getComputedStyle(cur).backgroundColor);
+        if (bg[3] > 0) chain.push(bg);
+        if (bg[3] >= 1) break;
+        cur = cur.parentElement;
+      }
+      let rgb: [number, number, number] = [255, 255, 255];
+      for (let i = chain.length - 1; i >= 0; i -= 1) {
+        rgb = compositeOver(chain[i]!, rgb);
+      }
+      return rgb;
     };
     const luminance = ([r, g, b]: [number, number, number]) => {
       const f = (v: number) => {
@@ -44,18 +87,73 @@ async function assertReadableContrast(page: Page, label: string): Promise<void> 
       };
       return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
     };
-    const root = document.querySelector('[data-testid="briefing-view-root"]');
+    const ratio = (fg: [number, number, number], bg: [number, number, number]) => {
+      const l1 = luminance(fg);
+      const l2 = luminance(bg);
+      const [hi, lo] = l1 > l2 ? [l1, l2] : [l2, l1];
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    const measureEl = (el: Element | null, pseudo?: string) => {
+      if (!el) return null;
+      const bg = resolveBg(el);
+      const style = pseudo ? getComputedStyle(el, pseudo) : getComputedStyle(el);
+      const fg = compositeOver(parseColor(style.color), bg);
+      return Number(ratio(fg, bg).toFixed(2));
+    };
+
     const title = document.querySelector('.pier-inbox-title');
-    if (!root || !title) return null;
-    const bg = luminance(parseRgb(getComputedStyle(root).backgroundColor));
-    const fg = luminance(parseRgb(getComputedStyle(title).color));
-    const [hi, lo] = bg > fg ? [bg, fg] : [fg, bg];
-    return (hi + 0.05) / (lo + 0.05);
+    const rowTime = document.querySelector('.pier-inbox-row-time');
+    const inactiveTabCount = document.querySelector(
+      '.pier-inbox-tab:not(.is-active) .pier-tab-count',
+    );
+    const cmdInput = document.querySelector('.pier-cmdbar-input');
+    const cmdHelper = document.querySelector('.pier-cmdbar-helper');
+    const cmdLink = document.querySelector('.pier-cmdbar-link');
+
+    return {
+      primary: measureEl(title),
+      rowTime: measureEl(rowTime),
+      inactiveTabCount: measureEl(inactiveTabCount),
+      cmdPlaceholder: measureEl(cmdInput, '::placeholder'),
+      cmdHelper: measureEl(cmdHelper),
+      cmdLink: measureEl(cmdLink),
+    };
   });
+
   assert.ok(
-    contrast !== null && contrast >= 7,
-    `[${label}] Expected crisp primary text contrast >= 7, got ${contrast}`,
+    results.primary !== null && results.primary >= 7,
+    `[${label}] Expected primary text contrast >= 7, got ${results.primary}`,
   );
+  if (results.rowTime !== null) {
+    assert.ok(
+      results.rowTime >= 4.5,
+      `[${label}] Expected row timestamp contrast >= 4.5 (WCAG AA), got ${results.rowTime}`,
+    );
+  }
+  if (results.inactiveTabCount !== null) {
+    assert.ok(
+      results.inactiveTabCount >= 4.5,
+      `[${label}] Expected inactive tab count contrast >= 4.5 (WCAG AA), got ${results.inactiveTabCount}`,
+    );
+  }
+  if (results.cmdPlaceholder !== null) {
+    assert.ok(
+      results.cmdPlaceholder >= 4.5,
+      `[${label}] Expected command bar placeholder contrast >= 4.5 (WCAG AA), got ${results.cmdPlaceholder}`,
+    );
+  }
+  if (results.cmdHelper !== null) {
+    assert.ok(
+      results.cmdHelper >= 4.5,
+      `[${label}] Expected command bar helper contrast >= 4.5 (WCAG AA), got ${results.cmdHelper}`,
+    );
+  }
+  if (results.cmdLink !== null) {
+    assert.ok(
+      results.cmdLink >= 4.5,
+      `[${label}] Expected command bar link contrast >= 4.5 (WCAG AA), got ${results.cmdLink}`,
+    );
+  }
 }
 
 test(
@@ -69,28 +167,37 @@ test(
     if (qaDir) await mkdir(qaDir, { recursive: true });
 
     const delivered: Array<{ nativeId: string; text: string }> = [];
+    const baseTime = Date.now();
     const sessions: NativeSession[] = [
       {
         nativeId: 'lead-alpha',
         title: 'API Gateway Lead',
         cwd: dir,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(baseTime).toISOString(),
         activity: { state: 'idle' },
       },
       {
         nativeId: 'lead-beta',
         title: 'Release Pipeline Lead',
         cwd: dir,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(baseTime - 1000).toISOString(),
         activity: { state: 'idle' },
       },
       {
         nativeId: 'coord-wukong',
         title: '悟空',
         cwd: dir,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(baseTime - 2000).toISOString(),
         activity: { state: 'idle' },
       },
+      // Add 12 extra local sessions (total 15) to verify P1-3 full picker & reorder preservation
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        nativeId: `extra-worker-${idx + 1}`,
+        title: idx === 11 ? 'Session Fifteen Target' : `Extra Local Session ${idx + 1}`,
+        cwd: dir,
+        updatedAt: new Date(baseTime - (idx + 3) * 1000).toISOString(),
+        activity: { state: 'idle' as const },
+      })),
     ];
 
     const adapter: Adapter = {
@@ -143,6 +250,7 @@ test(
     const alphaId = sessionList.find((s) => s.title === 'API Gateway Lead')!.id;
     const betaId = sessionList.find((s) => s.title === 'Release Pipeline Lead')!.id;
     const wukongId = sessionList.find((s) => s.title === '悟空')!.id;
+    const fifteenthId = sessionList.find((s) => s.title === 'Session Fifteen Target')!.id;
 
     // Activate Overview & seed 4 messages spanning action_needed, review, filtered, auto_handled
     await server.inject({
@@ -311,17 +419,46 @@ test(
       await desktop.screenshot({ path: join(qaDir, '01-desktop-light-inbox.png') });
     }
 
-    // Expand collapsible top Agent command bar -> verify 3 link presets & target picker
+    // Expand collapsible top Agent command bar -> verify 3 link presets, P2-1 AA contrast, & P1-3 15-session picker + reorder preservation
     await desktop.getByTestId('briefing-assist-toggle-btn').click();
     await desktop.getByTestId('briefing-home-command-bar').waitFor();
+    await assertReadableContrast(desktop, 'desktop light top command bar');
     assert.equal(
       await desktop.locator('[data-testid="briefing-home-command-bar-presets"] button').count(),
       3,
     );
     await desktop.getByTestId('briefing-home-command-bar-target-toggle').click();
     await desktop.getByTestId('briefing-home-command-bar-target-picker').waitFor();
-    await desktop.getByTestId(`briefing-home-command-bar-target-${alphaId}`).click();
-    await desktop.getByTestId('briefing-assist-toggle-btn').click();
+    await desktop.getByTestId('briefing-home-command-bar-target-search').fill('Session Fifteen');
+    await desktop.getByTestId(`briefing-home-command-bar-target-${fifteenthId}`).click();
+    assert.match(
+      await desktop.getByTestId('briefing-home-command-bar-target-toggle').innerText(),
+      /Session Fifteen Target/,
+      'P1-3: 15th session must be selectable in target picker',
+    );
+    // Reorder sessions so 15th stays at the bottom and trigger a catalog refresh; selected target must NOT reset!
+    sessions.reverse();
+    await desktop.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    assert.match(
+      await desktop.getByTestId('briefing-home-command-bar-target-toggle').innerText(),
+      /Session Fifteen Target/,
+      'P1-3: Selected target session must persist across catalog reorder',
+    );
+    await desktop
+      .getByTestId('briefing-home-command-bar-presets')
+      .locator('[data-preset-id="by-project-cwd"]')
+      .click();
+    await assistToast.waitFor({ state: 'visible' });
+    assert.match(
+      await assistToast.innerText(),
+      /Session Fifteen Target/,
+      'P1-3: Assist handoff must route to the preserved 15th targetSessionId instead of falling back to Auto',
+    );
+    await composer.fill('');
+    await assistToast.locator('button').click();
+    await briefingTab.click();
     await desktop.getByTestId('briefing-home-command-bar').waitFor({ state: 'hidden' });
 
     // Open unified Configure drawer -> Rules tab
@@ -362,9 +499,29 @@ test(
     await desktop.getByTestId('briefing-rule-delete-default-all-leads').waitFor();
     await desktop.keyboard.press('Escape');
 
-    // Switch to Preferences tab -> add preference without exposing technical key
+    // Switch to Preferences tab -> add preferences without exposing technical key or overwriting colliding slugs (P1-1)
     await desktop.getByTestId('briefing-config-tab-prefs').click();
     assert.equal(await desktop.getByTestId('briefing-memory-manual-form').count(), 0);
+    await desktop.getByTestId('briefing-memory-manual-toggle').click();
+    await desktop.getByTestId('briefing-memory-title-input').fill('API 发布审批');
+    await desktop
+      .getByTestId('briefing-memory-content-input')
+      .fill('所有 API 发布必须留给我拍板。');
+    await desktop.getByTestId('briefing-memory-save-btn').click();
+    await desktop.getByText('API 发布审批').waitFor();
+
+    await desktop.getByTestId('briefing-memory-manual-toggle').click();
+    await desktop.getByTestId('briefing-memory-title-input').fill('API 心跳过滤');
+    await desktop.getByTestId('briefing-memory-content-input').fill('API 例行心跳自动过滤。');
+    await desktop.getByTestId('briefing-memory-save-btn').click();
+    await desktop.getByText('API 心跳过滤').waitFor();
+    await desktop.getByText('API 发布审批').waitFor();
+    assert.equal(
+      await desktop.locator('[data-testid="briefing-memory-list"] > div').count(),
+      2,
+      'P1-1: Adding two preferences with colliding ASCII prefix ("API ...") must preserve both',
+    );
+
     await desktop.getByTestId('briefing-memory-manual-toggle').click();
     await desktop.getByTestId('briefing-memory-title-input').fill('夜间免打扰');
     await desktop
@@ -391,8 +548,10 @@ test(
 
     // Verify Agent handoff from Prefs overflow menu
     await desktop.getByTestId('briefing-config-tab-prefs').click();
-    const firstPrefMore = desktop.locator('[data-testid^="briefing-memory-more-"]').first();
-    await firstPrefMore.click();
+    const quietPrefRow = desktop
+      .locator('[data-testid^="briefing-memory-item-"]', { hasText: '夜间免打扰' })
+      .first();
+    await quietPrefRow.locator('[data-testid^="briefing-memory-more-"]').click();
     await desktop.locator('[data-testid^="briefing-memory-ask-agent-"]').first().click();
     await desktop.getByTestId('briefing-config-drawer').waitFor({ state: 'hidden' });
     await assistToast.waitFor({ state: 'visible' });
@@ -403,15 +562,43 @@ test(
     await composer.fill('');
     await assistToast.locator('button').click();
 
-    // Return to Overview, test Dark Mode & capture Screenshot 03 before mutating items
+    // Return to Overview, test Dark Mode contrast (including expanded command bar) & capture Screenshot 03
     await briefingTab.click();
     await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor();
     await desktop.getByRole('button', { name: /深色模式/ }).click();
     await desktop.mouse.move(10, 10);
     await assertNoHorizontalOverflow(desktop, 'desktop dark home');
-    await assertReadableContrast(desktop, 'desktop dark');
+    await assertReadableContrast(desktop, 'desktop dark home');
     if (qaDir) {
       await desktop.screenshot({ path: join(qaDir, '03-desktop-dark-inbox.png') });
+    }
+    await desktop.getByTestId('briefing-assist-toggle-btn').click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor();
+    await assertReadableContrast(desktop, 'desktop dark top command bar');
+    await desktop.getByTestId('briefing-assist-toggle-btn').click();
+
+    // P1-2: Seed 100 resolved filtered historical items and verify Filtered tab still returns active items!
+    for (let i = 0; i < 100; i += 1) {
+      const histRes = await server.inject({
+        method: 'POST',
+        url: '/api/plugins/briefing/items/upsert',
+        headers,
+        payload: {
+          dedupeKey: `inbox:hist-filtered:${i}`,
+          sessionId: betaId,
+          bucket: 'filtered',
+          priority: 'digest',
+          title: `历史过滤消息 #${i}`,
+          summary: '已关闭历史记录',
+        },
+      });
+      const histId = histRes.json<{ item: { id: string } }>().item.id;
+      await server.inject({
+        method: 'POST',
+        url: `/api/plugins/briefing/items/${encodeURIComponent(histId)}/resolve`,
+        headers,
+        payload: {},
+      });
     }
 
     // Switch back to light mode and test 3 tabs, inline reply, overflow menu, and Done tab
@@ -419,6 +606,11 @@ test(
     await desktop.getByTestId('briefing-tab-filtered').click();
     await desktop.getByTestId(`briefing-card-${filteredItemId}`).waitFor();
     await desktop.getByTestId(`briefing-card-${autoHandledItemId}`).waitFor();
+    assert.equal(
+      await desktop.locator('article[data-testid^="briefing-card-"]').count(),
+      2,
+      'P1-2: Filtered tab must show exactly the 2 active items (1 open filtered + 1 auto_handled) despite 100 closed filtered items',
+    );
     assert.match(
       await desktop.getByTestId(`briefing-card-sub-${filteredItemId}`).innerText(),
       /已过滤/,

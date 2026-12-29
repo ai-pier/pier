@@ -163,9 +163,13 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
 
   api.get<{ Querystring: Record<string, unknown> }>('/plugins/briefing/items', async (req) => {
     const rawStatus = singleQueryString(req.query.status, 'status');
-    let statuses: BriefingItemStatus[] = ['open', 'snoozed'];
+    let statuses: BriefingItemStatus[] | undefined = ['open', 'snoozed'];
+    let activeOnly = false;
     if (rawStatus) {
-      if (rawStatus === 'all') {
+      if (rawStatus === 'active') {
+        statuses = undefined;
+        activeOnly = true;
+      } else if (rawStatus === 'all') {
         statuses = [...briefingItemStatuses];
       } else {
         const parsed = rawStatus
@@ -210,7 +214,8 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
 
     const items = await service.listItems(req, {
       ...(coordinatorId && { coordinatorId }),
-      statuses,
+      ...(statuses && { statuses }),
+      ...(activeOnly && { activeOnly: true }),
       ...(buckets && { buckets }),
       ...(priority && { priority: priority as BriefingPriority }),
       ...(source && { source: source as BriefingSource }),

@@ -3,6 +3,7 @@ import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import { buildEditMemoryIntent } from './briefing-assist-presets.ts';
 import { BriefingMenu } from './BriefingMenu.tsx';
 import {
+  deriveMemoryKey,
   formatShortTime,
   pick,
   type BriefingAuditRecord,
@@ -19,17 +20,6 @@ export interface ConfigPrefsSectionProps {
   onUpsertMemory(key: string, title: string, content: string): Promise<void>;
   onDeleteMemory(key: string): Promise<void>;
   onSelectSession(sessionId: string): void;
-}
-
-function deriveMemoryKey(title: string): string {
-  const slug = title
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 32);
-  if (slug.length >= 2) return slug;
-  return `pref-${Date.now().toString(36).slice(-6)}`;
 }
 
 export function ConfigPrefsSection({
@@ -69,7 +59,8 @@ export function ConfigPrefsSection({
     setSaving(true);
     setError(null);
     try {
-      const targetKey = editingKey ?? deriveMemoryKey(cleanTitle);
+      const existingKeys = new Set(memories.map((m) => m.key));
+      const targetKey = editingKey ?? deriveMemoryKey(cleanTitle, existingKeys);
       await onUpsertMemory(targetKey, cleanTitle, cleanContent);
       resetForm();
     } catch (err) {

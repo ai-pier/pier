@@ -109,6 +109,25 @@ export function bucketMeta(
   }
 }
 
+export function deriveMemoryKey(title: string, existingKeys: ReadonlySet<string>): string {
+  const slug = title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  const base = slug.length >= 2 ? slug : `pref-${Date.now().toString(36).slice(-6)}`;
+  if (!existingKeys.has(base)) return base;
+  let suffix = 2;
+  while (suffix < 10_000) {
+    const tag = `-${suffix}`;
+    const candidate = `${base.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
+    if (!existingKeys.has(candidate)) return candidate;
+    suffix += 1;
+  }
+  return `pref-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
 export function makeRequestId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();

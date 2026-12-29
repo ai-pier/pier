@@ -26,6 +26,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import {
   BriefingCollector,
   BriefingDigestRunner,
+  briefingMemoryKeyPattern,
   BriefingService,
   buildTriageBatchPrompt,
   createBriefingPlugin,
@@ -52,6 +53,7 @@ import {
   getRulesAssistPresets,
   getUnboundAssistPresets,
 } from '../plugins/briefing/src/web/briefing-assist-presets.ts';
+import { deriveMemoryKey } from '../plugins/briefing/src/web/types.ts';
 
 function createPgliteDbContext(pglite: PGlite, schema = 'public'): PluginPostgresDatabaseContext {
   const executor: PluginSqlExecutor = {
@@ -3312,6 +3314,66 @@ test('Track 95B CLI end-to-end ordinary-agent configuration loop (status, rules 
   assert.equal(updatedRule.rule.ignoreKeywords, undefined);
   assert.equal(updatedRule.rule.targetSessionId, undefined);
 
+  // 4b. P1-4 & P2-2: Reject malformed CSV (e.g. ',,') and empty --priority without mutating existing rule
+  const expectCliReject = async (args: string[], label: string) => {
+    await assert.rejects(
+      () => runCliJson(args),
+      (err: unknown) => {
+        const cliErr = err as { code?: string; exitCode?: number };
+        assert.equal(cliErr.code, 'invalid_argument', `[${label}] expected invalid_argument`);
+        assert.equal(cliErr.exitCode, 2, `[${label}] expected non-zero exitCode 2`);
+        return true;
+      },
+      `[${label}] should reject invalid CLI args`,
+    );
+  };
+
+  await expectCliReject(['rules', 'update', added.rule.id, '--agents', ',,'], 'update agents ,,');
+  await expectCliReject(['rules', 'update', added.rule.id, '--agents', ' , '], 'update agents ws');
+  await expectCliReject(
+    ['rules', 'update', added.rule.id, '--cwd-prefixes', ',,'],
+    'update cwd ,,',
+  );
+  await expectCliReject(['rules', 'update', added.rule.id, '--roles', ',,'], 'update roles ,,');
+  await expectCliReject(
+    ['rules', 'update', added.rule.id, '--match-keywords', ',,'],
+    'update match-keywords ,,',
+  );
+  await expectCliReject(
+    ['rules', 'update', added.rule.id, '--target-session', '   '],
+    'update target-session whitespace',
+  );
+  await expectCliReject(['rules', 'update', added.rule.id, '--priority', ''], 'update priority ""');
+  await expectCliReject(
+    ['rules', 'add', '--name', '空优先级测试', '--priority', ''],
+    'add priority ""',
+  );
+  await expectCliReject(
+    ['rules', 'add', '--name', '非法CSV测试', '--agents', ',,'],
+    'add agents ,,',
+  );
+  await expectCliReject(['rules', 'add', '--name', '空CSV测试', '--agents', ''], 'add agents ""');
+
+  // Verify the existing rule's agents restriction was NOT cleared by the rejected update
+  const afterRejected = await runCliJson<{ rules: InboxFilterRule[] }>(['rules', 'list']);
+  const preserved = afterRejected.rules.find((r) => r.id === added.rule.id);
+  assert.ok(preserved, 'Rule must still exist after rejected update');
+  assert.deepEqual(
+    preserved.agents,
+    ['codex'],
+    'Malformed CSV must not silently clear existing agents restriction',
+  );
+
+  // Explicit empty string "" IS still allowed on update to intentionally clear an optional field
+  const clearedAgents = await runCliJson<{ rule: InboxFilterRule }>([
+    'rules',
+    'update',
+    added.rule.id,
+    '--agents',
+    '',
+  ]);
+  assert.equal(clearedAgents.rule.agents, undefined);
+
   // 5. Delete rule
   const delRule = await runCliJson<{ deleted: boolean }>(['rules', 'delete', added.rule.id]);
   assert.equal(delRule.deleted, true);
@@ -3510,5 +3572,142 @@ test('Track 95B assist presets & plain-language rule/state summaries are concise
       assert.ok(p.intent.trim().length > 0);
       assert.equal(detectSensitiveSecret(p.intent).matched, false, `Preset ${p.id} tripped secret`);
     }
+  }
+});
+
+test('Track 95C R1 P1-1 & P1-2: unique preference keys & SQLite/PGlite SQL activeOnly filtering before LIMIT', async (t) => {
+  // P1-1: Unique preference key derivation prevents silent overwrite on colliding slugs
+  const keys = new Set<string>();
+  const k1 = deriveMemoryKey('API 发布审批', keys);
+  keys.add(k1);
+  const k2 = deriveMemoryKey('API 心跳过滤', keys);
+  keys.add(k2);
+  const k3 = deriveMemoryKey('API 告警归档', keys);
+  keys.add(k3);
+  assert.equal(k1, 'api');
+  assert.equal(k2, 'api-2');
+  assert.equal(k3, 'api-3');
+  assert.equal(keys.size, 3);
+  for (const k of keys) {
+    assert.match(k, briefingMemoryKeyPattern, `Derived key "${k}" must match key schema`);
+  }
+
+  // P1-2: SQLite & PGlite symmetry — 100 resolved/dismissed filtered items + 2 open filtered items
+  // + 1 resolved auto_handled item must return exactly the 3 active items before LIMIT 100.
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-briefing-r1-sqlite-'));
+  t.after(() => rm(sqliteDir, { recursive: true, force: true }));
+  const sqliteStore = new SqliteBriefingStore(sqliteDir);
+  t.after(() => sqliteStore.close());
+
+  const pglite = new PGlite();
+  t.after(() => pglite.close());
+  const pgStore = new PostgresBriefingStore(createPgliteDbContext(pglite, 'briefing_r1'));
+  await pgStore.init();
+
+  for (const [label, store] of [
+    ['sqlite', sqliteStore],
+    ['postgres', pgStore],
+  ] as const) {
+    const activeA = await store.upsertItem({
+      ownerId: 'admin',
+      coordinatorId: GLOBAL_COORDINATOR_ID,
+      dedupeKey: `r1:${label}:active-1`,
+      sessionId: 'codex.aaa.s1',
+      sessionTitle: 'Lead 1',
+      source: 'lead_inbox',
+      bucket: 'filtered',
+      priority: 'digest',
+      reason: 'triage',
+      title: 'Active filtered 1',
+      summary: 'Still open',
+    });
+    const activeB = await store.upsertItem({
+      ownerId: 'admin',
+      coordinatorId: GLOBAL_COORDINATOR_ID,
+      dedupeKey: `r1:${label}:active-2`,
+      sessionId: 'codex.aaa.s1',
+      sessionTitle: 'Lead 1',
+      source: 'lead_inbox',
+      bucket: 'filtered',
+      priority: 'digest',
+      reason: 'triage',
+      title: 'Active filtered 2',
+      summary: 'Still open',
+    });
+    const autoHandled = await store.upsertItem({
+      ownerId: 'admin',
+      coordinatorId: GLOBAL_COORDINATOR_ID,
+      dedupeKey: `r1:${label}:auto-1`,
+      sessionId: 'codex.aaa.s1',
+      sessionTitle: 'Lead 1',
+      source: 'lead_inbox',
+      bucket: 'auto_handled',
+      priority: 'digest',
+      reason: 'triage',
+      title: 'Auto handled 1',
+      summary: 'Handled automatically',
+    });
+    await store.updateItemStatus('admin', autoHandled.id, {
+      status: 'resolved',
+      resolvedAt: new Date().toISOString(),
+      resolvedBy: 'coordinator',
+    });
+
+    for (let i = 0; i < 100; i += 1) {
+      const hist = await store.upsertItem({
+        ownerId: 'admin',
+        coordinatorId: GLOBAL_COORDINATOR_ID,
+        dedupeKey: `r1:${label}:hist-${i}`,
+        sessionId: 'codex.aaa.s1',
+        sessionTitle: 'Lead 1',
+        source: 'lead_inbox',
+        bucket: 'filtered',
+        priority: 'digest',
+        reason: 'triage',
+        title: `Historical filtered ${i}`,
+        summary: 'Already closed',
+      });
+      await store.updateItemStatus('admin', hist.id, {
+        status: i % 2 === 0 ? 'resolved' : 'dismissed',
+        resolvedAt: new Date().toISOString(),
+        resolvedBy: 'user',
+      });
+    }
+
+    const counts = await store.countItemsScoped({ ownerId: 'admin' });
+    assert.equal(counts.filtered, 2, `[${label}] countItemsScoped must report 2 open filtered`);
+    assert.equal(counts.autoHandled, 1, `[${label}] countItemsScoped must report 1 autoHandled`);
+
+    const activeFilteredOnly = await store.listItems({
+      ownerId: 'admin',
+      buckets: ['filtered'],
+      activeOnly: true,
+      limit: 100,
+    });
+    assert.equal(
+      activeFilteredOnly.length,
+      2,
+      `[${label}] activeOnly=true on filtered must return exactly 2 open items despite 100 closed items`,
+    );
+    assert.deepEqual(
+      new Set(activeFilteredOnly.map((i) => i.id)),
+      new Set([activeA.id, activeB.id]),
+    );
+
+    const activeCombined = await store.listItems({
+      ownerId: 'admin',
+      buckets: ['filtered', 'auto_handled'],
+      activeOnly: true,
+      limit: 100,
+    });
+    assert.equal(
+      activeCombined.length,
+      3,
+      `[${label}] activeOnly=true on filtered+auto_handled must return 2 open filtered + 1 auto_handled`,
+    );
+    assert.deepEqual(
+      new Set(activeCombined.map((i) => i.id)),
+      new Set([activeA.id, activeB.id, autoHandled.id]),
+    );
   }
 });

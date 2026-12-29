@@ -8,6 +8,8 @@
    ========================================================================== */
 
 .pier-briefing-root {
+  --briefing-ink-muted: #596170;
+  --briefing-ink-placeholder: #5c6473;
   height: 100%;
   width: 100%;
   overflow-y: auto;
@@ -15,6 +17,11 @@
   background: var(--bg-canvas, #ffffff);
   color: var(--ink-primary, #111827);
   box-sizing: border-box;
+}
+
+[data-theme='dark'] .pier-briefing-root {
+  --briefing-ink-muted: #a1a9b8;
+  --briefing-ink-placeholder: #9ca3af;
 }
 
 .pier-briefing-root *,
@@ -156,7 +163,7 @@
 
 .pier-briefing-input::placeholder,
 .pier-briefing-textarea::placeholder {
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-placeholder, #5c6473);
 }
 
 .pier-briefing-input:focus,
@@ -256,7 +263,7 @@
 }
 
 .pier-briefing-popover-hint {
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
   flex-shrink: 0;
 }
 
@@ -276,7 +283,7 @@
   padding: 4px 10px 2px;
   font-size: 11px;
   font-weight: 500;
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
 }
 
 .pier-briefing-popover-error {

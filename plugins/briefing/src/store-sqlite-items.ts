@@ -171,7 +171,11 @@ export class SqliteBriefingItemsRepo {
       clauses.push(`coordinator_id IN (${query.coordinatorIds.map(() => '?').join(', ')})`);
       params.push(...query.coordinatorIds);
     }
-    if (query.statuses && query.statuses.length > 0) {
+    if (query.activeOnly) {
+      clauses.push(
+        "((bucket = 'auto_handled' AND status IN ('open', 'resolved', 'dismissed')) OR (bucket != 'auto_handled' AND status = 'open'))",
+      );
+    } else if (query.statuses && query.statuses.length > 0) {
       clauses.push(`status IN (${query.statuses.map(() => '?').join(', ')})`);
       params.push(...query.statuses);
     }

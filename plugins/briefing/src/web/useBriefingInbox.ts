@@ -22,10 +22,10 @@ function buildItemsQueryForTab(tab: InboxTab, coordId: string | null): string {
   params.set('limit', '100');
   if (tab === 'pending') {
     params.set('bucket', 'action_needed,review');
-    params.set('status', 'open');
+    params.set('status', 'active');
   } else if (tab === 'filtered') {
     params.set('bucket', 'filtered,auto_handled');
-    params.set('status', 'all');
+    params.set('status', 'active');
   } else {
     params.set('status', 'resolved,dismissed');
   }

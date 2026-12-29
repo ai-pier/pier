@@ -19,7 +19,7 @@
 
 .pier-cmdbar.is-drawer {
   padding: 14px 20px 12px;
-  background: color-mix(in srgb, var(--bg-subtle, #f3f4f6) 55%, transparent);
+  background: var(--bg-subtle, #f3f4f6);
   border-bottom: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.065));
 }
 
@@ -45,7 +45,7 @@
 .pier-cmdbar-input-icon {
   position: absolute;
   left: 10px;
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
   pointer-events: none;
   flex-shrink: 0;
 }
@@ -65,7 +65,8 @@
 }
 
 .pier-cmdbar-input::placeholder {
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-placeholder, #5c6473);
+  opacity: 1;
 }
 
 .pier-cmdbar-input:focus {
@@ -95,7 +96,7 @@
 
 .pier-cmdbar-submit:disabled {
   background: var(--bg-hover, #eceef1);
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
   opacity: 1;
   cursor: not-allowed;
 }
@@ -126,7 +127,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--ink-muted, #6b7280);
+  color: var(--briefing-ink-muted, #596170);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
@@ -140,14 +141,14 @@
 }
 
 .pier-cmdbar-sep {
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
   font-size: 12px;
 }
 
 .pier-cmdbar-helper {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--ink-muted, #6b7280);
+  color: var(--briefing-ink-muted, #596170);
 }
 
 .pier-cmdbar-target-btn {
@@ -158,7 +159,7 @@
   border: 0;
   border-radius: var(--radius-xs, 5px);
   background: transparent;
-  color: var(--ink-muted, #6b7280);
+  color: var(--briefing-ink-muted, #596170);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
@@ -174,6 +175,41 @@
 .pier-cmdbar-target-btn:hover {
   background: var(--bg-hover, #eceef1);
   color: var(--ink-primary, #111827);
+}
+
+.pier-cmdbar-target-search-wrap {
+  padding: 4px 4px 6px;
+  border-bottom: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.065));
+  margin-bottom: 2px;
+}
+
+.pier-cmdbar-target-search {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs, 5px);
+  border: 1px solid var(--border-default, rgba(17, 24, 39, 0.1));
+  background: var(--bg-canvas, #ffffff);
+  color: var(--ink-primary, #111827);
+  font: inherit;
+  font-size: 12px;
+}
+
+.pier-cmdbar-target-search::placeholder {
+  color: var(--briefing-ink-placeholder, #636b7a);
+}
+
+.pier-cmdbar-target-search:focus {
+  outline: none;
+  border-color: var(--border-strong, rgba(17, 24, 39, 0.24));
+}
+
+.pier-cmdbar-target-scroll {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 
 @media (max-width: 760px) {

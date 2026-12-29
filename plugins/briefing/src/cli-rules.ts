@@ -24,18 +24,79 @@ export interface RulesCliHelpers {
   parseIntOpt(raw: string, flag: string): number;
 }
 
-function splitCsv(raw?: string): string[] | undefined {
-  if (!raw?.trim()) return undefined;
+function parseCsvOpt(
+  raw: string | undefined,
+  flag: string,
+  allowClear: false,
+): string[] | undefined;
+function parseCsvOpt(
+  raw: string | undefined,
+  flag: string,
+  allowClear: true,
+): string[] | null | undefined;
+function parseCsvOpt(
+  raw: string | undefined,
+  flag: string,
+  allowClear: boolean,
+): string[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === '') {
+    if (allowClear) return null;
+    throw new PierPluginCliError('invalid_argument', `${flag} cannot be empty`, {
+      exitCode: 2,
+      recoverable: true,
+    });
+  }
   const list = raw
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  return list.length > 0 ? list : undefined;
+  if (list.length === 0) {
+    throw new PierPluginCliError(
+      'invalid_argument',
+      allowClear
+        ? `${flag} must contain at least one non-empty value (pass "" to clear)`
+        : `${flag} must contain at least one non-empty value`,
+      {
+        exitCode: 2,
+        recoverable: true,
+      },
+    );
+  }
+  return list;
 }
 
-function parseOptionalNullableCsv(raw: string | undefined): string[] | null | undefined {
+function parseOptionalTargetSession(raw: string | undefined, allowClear: false): string | undefined;
+function parseOptionalTargetSession(
+  raw: string | undefined,
+  allowClear: true,
+): string | null | undefined;
+function parseOptionalTargetSession(
+  raw: string | undefined,
+  allowClear: boolean,
+): string | null | undefined {
   if (raw === undefined) return undefined;
-  return splitCsv(raw) ?? null;
+  if (raw === '') {
+    if (allowClear) return null;
+    throw new PierPluginCliError('invalid_argument', '--target-session cannot be empty', {
+      exitCode: 2,
+      recoverable: true,
+    });
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new PierPluginCliError(
+      'invalid_argument',
+      allowClear
+        ? '--target-session must be non-empty (pass "" to clear)'
+        : '--target-session must be non-empty',
+      {
+        exitCode: 2,
+        recoverable: true,
+      },
+    );
+  }
+  return trimmed;
 }
 
 function validateRoles(roles: readonly string[] | undefined): InboxSourceRole[] | undefined {
@@ -170,29 +231,30 @@ export function registerRulesAndFlushCli(
       .requiredOption('--name <name>', '规则名称'),
     false,
   ).action(async (opts: RuleFlagOpts & { name: string }) => {
-    const roles = validateRoles(splitCsv(opts.roles));
+    const roles = validateRoles(parseCsvOpt(opts.roles, '--roles', false));
     const sourceMode = validateSourceMode(opts.source ?? 'leads')!;
     const action = validateAction(opts.action ?? 'triage')!;
+    const targetSessionId = parseOptionalTargetSession(opts.targetSession, false);
     const data = await helpers.createClient(ctx).createRule({
       name: opts.name,
       ...(opts.enabled !== undefined && {
         enabled: helpers.parseBool(opts.enabled, '--enabled'),
       }),
-      priority: opts.priority ? helpers.parseIntOpt(opts.priority, '--priority') : 50,
+      priority: opts.priority !== undefined ? helpers.parseIntOpt(opts.priority, '--priority') : 50,
       ...(roles && { sourceRoles: roles }),
       sourceMode,
-      agents: splitCsv(opts.agents),
-      deviceIds: splitCsv(opts.devices),
-      cwdPrefixes: splitCsv(opts.cwdPrefixes),
-      includeSessionIds: splitCsv(opts.includeSessions),
-      groupIds: splitCsv(opts.groups),
-      excludeGroupIds: splitCsv(opts.excludeGroups),
-      excludeSessionIds: splitCsv(opts.excludeSessions),
-      matchKeywords: splitCsv(opts.matchKeywords),
-      ignoreKeywords: splitCsv(opts.ignoreKeywords),
+      agents: parseCsvOpt(opts.agents, '--agents', false),
+      deviceIds: parseCsvOpt(opts.devices, '--devices', false),
+      cwdPrefixes: parseCsvOpt(opts.cwdPrefixes, '--cwd-prefixes', false),
+      includeSessionIds: parseCsvOpt(opts.includeSessions, '--include-sessions', false),
+      groupIds: parseCsvOpt(opts.groups, '--groups', false),
+      excludeGroupIds: parseCsvOpt(opts.excludeGroups, '--exclude-groups', false),
+      excludeSessionIds: parseCsvOpt(opts.excludeSessions, '--exclude-sessions', false),
+      matchKeywords: parseCsvOpt(opts.matchKeywords, '--match-keywords', false),
+      ignoreKeywords: parseCsvOpt(opts.ignoreKeywords, '--ignore-keywords', false),
       action,
       coordinatorId: opts.coordinator ?? 'global',
-      ...(opts.targetSession?.trim() && { targetSessionId: opts.targetSession.trim() }),
+      ...(targetSessionId !== undefined && { targetSessionId }),
     });
     helpers.emitResult(ctx, program, opts, data, `已创建规则 ${data.rule.id}: ${data.rule.name}`);
   });
@@ -210,36 +272,35 @@ export function registerRulesAndFlushCli(
     if (opts.priority !== undefined) {
       patch.priority = helpers.parseIntOpt(opts.priority, '--priority');
     }
-    if (opts.roles !== undefined) {
-      const parsedRoles = splitCsv(opts.roles);
+    const parsedRoles = parseCsvOpt(opts.roles, '--roles', true);
+    if (parsedRoles !== undefined) {
       patch.sourceRoles = parsedRoles ? validateRoles(parsedRoles)! : null;
     }
     const sourceMode = validateSourceMode(opts.source);
     if (sourceMode !== undefined) patch.sourceMode = sourceMode;
-    const agents = parseOptionalNullableCsv(opts.agents);
+    const agents = parseCsvOpt(opts.agents, '--agents', true);
     if (agents !== undefined) patch.agents = agents;
-    const deviceIds = parseOptionalNullableCsv(opts.devices);
+    const deviceIds = parseCsvOpt(opts.devices, '--devices', true);
     if (deviceIds !== undefined) patch.deviceIds = deviceIds;
-    const cwdPrefixes = parseOptionalNullableCsv(opts.cwdPrefixes);
+    const cwdPrefixes = parseCsvOpt(opts.cwdPrefixes, '--cwd-prefixes', true);
     if (cwdPrefixes !== undefined) patch.cwdPrefixes = cwdPrefixes;
-    const includeSessions = parseOptionalNullableCsv(opts.includeSessions);
+    const includeSessions = parseCsvOpt(opts.includeSessions, '--include-sessions', true);
     if (includeSessions !== undefined) patch.includeSessionIds = includeSessions;
-    const groupIds = parseOptionalNullableCsv(opts.groups);
+    const groupIds = parseCsvOpt(opts.groups, '--groups', true);
     if (groupIds !== undefined) patch.groupIds = groupIds;
-    const excludeGroupIds = parseOptionalNullableCsv(opts.excludeGroups);
+    const excludeGroupIds = parseCsvOpt(opts.excludeGroups, '--exclude-groups', true);
     if (excludeGroupIds !== undefined) patch.excludeGroupIds = excludeGroupIds;
-    const excludeSessionIds = parseOptionalNullableCsv(opts.excludeSessions);
+    const excludeSessionIds = parseCsvOpt(opts.excludeSessions, '--exclude-sessions', true);
     if (excludeSessionIds !== undefined) patch.excludeSessionIds = excludeSessionIds;
-    const matchKeywords = parseOptionalNullableCsv(opts.matchKeywords);
+    const matchKeywords = parseCsvOpt(opts.matchKeywords, '--match-keywords', true);
     if (matchKeywords !== undefined) patch.matchKeywords = matchKeywords;
-    const ignoreKeywords = parseOptionalNullableCsv(opts.ignoreKeywords);
+    const ignoreKeywords = parseCsvOpt(opts.ignoreKeywords, '--ignore-keywords', true);
     if (ignoreKeywords !== undefined) patch.ignoreKeywords = ignoreKeywords;
     const action = validateAction(opts.action);
     if (action !== undefined) patch.action = action;
     if (opts.coordinator !== undefined) patch.coordinatorId = opts.coordinator;
-    if (opts.targetSession !== undefined) {
-      patch.targetSessionId = opts.targetSession.trim() ? opts.targetSession.trim() : null;
-    }
+    const targetSessionId = parseOptionalTargetSession(opts.targetSession, true);
+    if (targetSessionId !== undefined) patch.targetSessionId = targetSessionId;
 
     const data = await helpers.createClient(ctx).updateRule(id, patch);
     helpers.emitResult(ctx, program, opts, data, `已更新规则 ${data.rule.id}: ${data.rule.name}`);

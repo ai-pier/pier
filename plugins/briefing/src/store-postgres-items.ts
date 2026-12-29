@@ -130,7 +130,11 @@ export class PostgresBriefingItemsRepo {
         `coordinator_id IN (${query.coordinatorIds.map((c) => addParam(c)).join(', ')})`,
       );
     }
-    if (query.statuses?.length) {
+    if (query.activeOnly) {
+      clauses.push(
+        "((bucket = 'auto_handled' AND status IN ('open', 'resolved', 'dismissed')) OR (bucket != 'auto_handled' AND status = 'open'))",
+      );
+    } else if (query.statuses?.length) {
       clauses.push(`status IN (${query.statuses.map((s) => addParam(s)).join(', ')})`);
     }
     if (query.bucket) {

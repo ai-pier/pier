@@ -290,12 +290,12 @@
 .pier-tab-count {
   font-size: 12px;
   font-weight: 500;
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
   font-variant-numeric: tabular-nums;
 }
 
 .pier-inbox-tab.is-active .pier-tab-count {
-  color: var(--ink-muted, #6b7280);
+  color: var(--briefing-ink-muted, #596170);
 }
 
 /* Linear Inbox Divider List */
@@ -379,11 +379,11 @@
 }
 
 .pier-inbox-meta-sep {
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
 }
 
 .pier-inbox-meta-text {
-  color: var(--ink-muted, #6b7280);
+  color: var(--briefing-ink-muted, #596170);
 }
 
 .pier-inbox-meta-text.is-error {
@@ -392,7 +392,7 @@
 
 .pier-inbox-row-time {
   font-size: 12px;
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -491,7 +491,7 @@
 
 .pier-inbox-done-label {
   font-size: 12px;
-  color: var(--ink-faint, #9ca3af);
+  color: var(--briefing-ink-muted, #596170);
 }
 
 .pier-inbox-more-btn {

@@ -155,7 +155,9 @@ export function BriefingView({
     }
     if (activeTab === 'filtered') {
       return inbox.items.filter(
-        (i) => (i.bucket === 'filtered' && i.status === 'open') || i.bucket === 'auto_handled',
+        (i) =>
+          (i.bucket === 'filtered' && i.status === 'open') ||
+          (i.bucket === 'auto_handled' && i.status !== 'snoozed'),
       );
     }
     return inbox.items.filter((i) => i.status === 'resolved' || i.status === 'dismissed');

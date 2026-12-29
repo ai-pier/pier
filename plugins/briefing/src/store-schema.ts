@@ -68,6 +68,11 @@ export interface ListBriefingItemsQuery {
   coordinatorId?: string;
   coordinatorIds?: readonly string[];
   statuses?: readonly BriefingItemStatus[];
+  /**
+   * Matches active inbox view semantics in SQL before LIMIT/OFFSET:
+   * open items for action_needed/review/filtered, plus non-snoozed auto_handled items.
+   */
+  activeOnly?: boolean;
   bucket?: BriefingBucket;
   buckets?: readonly BriefingBucket[];
   priority?: BriefingPriority;
