@@ -66,6 +66,7 @@ export function createPluginBindings({
   extensionHost,
   createPromptContributors,
   sendPromptContributors,
+  peerMessageContributors,
   applyCreatePromptContributors,
   notifySessionCreated,
   attentionProviders,
@@ -536,6 +537,7 @@ export function createPluginBindings({
       const scopeAuthorizerCount = routingScopeAuthorizers.length;
       const createCount = createPromptContributors.length;
       const sendCount = sendPromptContributors.length;
+      const peerCount = peerMessageContributors.length;
       return () => {
         creationHooks.length = hookCount;
         permissionDefaultResolvers.length = resolverCount;
@@ -543,6 +545,7 @@ export function createPluginBindings({
         routingScopeAuthorizers.length = scopeAuthorizerCount;
         createPromptContributors.length = Math.min(createPromptContributors.length, createCount);
         sendPromptContributors.length = Math.min(sendPromptContributors.length, sendCount);
+        peerMessageContributors.length = Math.min(peerMessageContributors.length, peerCount);
         for (let i = extensionRouteRegistrations.length - 1; i >= 0; i--) {
           if (extensionRouteRegistrations[i].pluginId === pluginId) {
             extensionRouteRegistrations.splice(i, 1);

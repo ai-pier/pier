@@ -9,6 +9,7 @@ import {
 import type {
   DefaultPermissionModeResolver,
   HumanSendLifecycleEvent,
+  PeerMessageContributor,
   PluginQuotaOverviewProvider,
   PluginRoutingScopeAuthorizer,
   SessionCreationHook,
@@ -112,6 +113,7 @@ export function createSessionHooks({
       request?: unknown;
     }) => Promise<string> | string
   > = [];
+  const peerMessageContributors: PeerMessageContributor[] = [];
   const sendPromptContributors: Array<
     (input: {
       sessionId: string;
@@ -301,6 +303,7 @@ export function createSessionHooks({
     localCreation,
     createPromptContributors,
     sendPromptContributors,
+    peerMessageContributors,
     applyCreatePromptContributors,
     applySendPromptContributors,
     notifySessionCreated,

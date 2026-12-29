@@ -58,6 +58,7 @@ export function registerMessageRoutes(
     humanSendLifecycleListeners,
     emitHumanSend,
     sendPromptContributors,
+    peerMessageContributors,
     applySendPromptContributors,
     providerStore,
     routingService,
@@ -239,6 +240,36 @@ export function registerMessageRoutes(
           await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
         }
 
+        // Preserve the caller's canonical text for replay even when plugin state later changes.
+        let preparedText = envelopeText;
+        const onPeerAccepted: Array<() => void> = [];
+        if (
+          fromSessionId &&
+          !shareGrants.has(req) &&
+          !redirectedTarget &&
+          !isRemoteMessage &&
+          peerMessageContributors.length
+        ) {
+          const original = parsePeerMessageEnvelope(envelopeText);
+          if (original.meta?.fromSessionId === fromSessionId) {
+            let body = forwarded.text;
+            for (const contributePeer of peerMessageContributors) {
+              const result = contributePeer({
+                sessionId: targetSessionId,
+                fromSessionId,
+                requestId,
+                replyMode: replyMode ?? 'caller-waits',
+                text: body,
+              });
+              body = result.text;
+              if (result.onAccepted) onPeerAccepted.push(result.onAccepted);
+            }
+            if (body !== forwarded.text) {
+              const mentionsSuffix = original.text.slice(forwarded.text.length);
+              preparedText = formatPeerMessageEnvelope(body + mentionsSuffix, original.meta);
+            }
+          }
+        }
         const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
         const authoritativeSender = buildAuthoritativeQueuedSender({
           fromSessionId,
@@ -283,7 +314,7 @@ export function registerMessageRoutes(
             // Validate target authorization, provider fork requirement, and disallowedTools fail-closed before queueing.
             await service.prepareSend(
               targetSessionId,
-              envelopeText,
+              preparedText,
               preparedImages?.images,
               settings,
               requestId,
@@ -292,7 +323,8 @@ export function registerMessageRoutes(
           const enqueueInput = buildQueueEnqueueInput({
             sessionId: targetSessionId,
             requestId,
-            envelopeText,
+            envelopeText: preparedText,
+            identityText: envelopeText,
             images,
             imageFingerprints: preparedImages?.fingerprints,
             settings,
@@ -311,8 +343,9 @@ export function registerMessageRoutes(
             enqueueInput,
             enqueueOptions,
           );
-          if (!enqueueResult.deduplicated && effectiveSettings) {
-            sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+          if (!enqueueResult.deduplicated) {
+            if (effectiveSettings) sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+            for (const accept of onPeerAccepted) accept();
           }
           if (isHumanSend && !enqueueResult.deduplicated) {
             for (const listener of [...humanSendListeners]) listener(targetSessionId);
@@ -408,7 +441,7 @@ export function registerMessageRoutes(
           return await enqueueToDaemon();
         }
 
-        let text = envelopeText;
+        let text = preparedText;
         let onSendDelivered: Array<() => void | Promise<void>> = [];
         if (contribute) {
           const contributed = await applySendPromptContributors({
@@ -434,7 +467,7 @@ export function registerMessageRoutes(
           }
           return commitMessageDelivered({
             executed,
-            onSendDelivered,
+            onSendDelivered: [...onPeerAccepted, ...onSendDelivered],
             requestId,
             targetSessionId,
             isShareGrant: shareGrants.has(req),

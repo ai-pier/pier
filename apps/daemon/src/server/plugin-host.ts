@@ -36,6 +36,7 @@ export function createPluginHost(context: RoutingContext) {
     sessionCreatedListeners,
     createPromptContributors,
     sendPromptContributors,
+    peerMessageContributors,
   } = context;
   const requests = createPluginRequests(context);
   const subscriptions = createPluginSubscriptions(context);
@@ -130,6 +131,9 @@ export function createPluginHost(context: RoutingContext) {
     },
     registerCreatePromptContributor(contributor) {
       createPromptContributors.push(contributor);
+    },
+    registerPeerMessageContributor(contributor) {
+      peerMessageContributors.push(contributor);
     },
     registerSendPromptContributor(contributor) {
       sendPromptContributors.push(contributor);

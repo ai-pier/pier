@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildCoordinatorColdStartPrompt } from '../src/cold-start.ts';
 import { formatMatterEnvelope } from '../src/model.ts';
+import { DEFAULT_PILOT_BEHAVIOR } from '../src/intake.ts';
+import { DEFAULT_ROLE_PROMPTS } from '../src/prompts.ts';
 import { matterTools } from '../src/tools.ts';
 
 test('coordinator weighs preferences and existing work before opening a child', () => {
@@ -92,4 +94,12 @@ test('cold start asks about reuse, parallel execution and review in both languag
     buildCoordinatorColdStartPrompt({ title: 'Test', locale });
   assert.match(prompt('zh'), /复用已有会话.*新开？.*并行？\n.*验收？/);
   assert.match(prompt('en'), /resume related sessions.*one per task\?.*worktrees\?\n.*review\?/);
+});
+
+test('default coordinators separate in-context replies from new external actions', () => {
+  for (const prompt of [DEFAULT_ROLE_PROMPTS.coordinator, DEFAULT_PILOT_BEHAVIOR]) {
+    assert.match(prompt, /原对话或原话题.*脱敏.*无需.*请示/);
+    assert.match(prompt, /主动外发.*另行核对授权/);
+    assert.doesNotMatch(prompt, /花钱、对外发消息|付费、对外发送/);
+  }
 });

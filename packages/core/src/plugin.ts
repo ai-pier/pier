@@ -4,6 +4,7 @@ import type {
   Detail,
   Operation,
   PermissionMode,
+  PeerMessageReplyMode,
   ProviderProfile,
   PierEvent,
   PierMcpAccess,
@@ -316,6 +317,14 @@ export interface DefaultPermissionModeContext {
 export type DefaultPermissionModeResolver = (
   context: DefaultPermissionModeContext,
 ) => string | undefined | Promise<string | undefined>;
+export type PeerMessageContributor = (input: {
+  sessionId: string;
+  fromSessionId: string;
+  requestId: string;
+  replyMode: PeerMessageReplyMode;
+  text: string;
+}) => { text: string; onAccepted?(): void };
+
 export interface PierPluginServerHost extends PierPluginCapabilityHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
@@ -520,6 +529,8 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
       | Promise<{ text: string; onDelivered?(): void | Promise<void> }>
       | { text: string; onDelivered?(): void | Promise<void> },
   ): void;
+  /** Enrich structured peer messages before queueing. Commit only on a new delivery or durable enqueue. */
+  registerPeerMessageContributor?(contributor: PeerMessageContributor): void;
   /** Optional catalog revision bump so connected SSE clients refresh extension metadata cleanly. */
   notifyWorkspaceChange(): void;
   listSessions(): Promise<SessionList>;
