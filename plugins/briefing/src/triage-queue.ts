@@ -464,6 +464,13 @@ export class TriageQueueRunner {
           finishedIso,
           finishedIso,
         );
+        for (const entry of activeEntries) {
+          if (!blockedSet.has(entry.itemId)) continue;
+          await this.store.updateItemTriage(ownerId, entry.itemId, {
+            triageStatus: 'failed',
+            triageError: blockErr,
+          });
+        }
       }
 
       if (execResult.terminalBlocked) {
@@ -505,15 +512,19 @@ export class TriageQueueRunner {
       }
 
       const errMsg = execResult.error || '目标会话分拣失败，请稍后重试。';
-      const retryEntries = remainingEntries.length > 0 ? remainingEntries : activeEntries;
-      const maxAttemptsSeen = Math.max(...retryEntries.map((e) => e.attempts));
+      if (remainingEntries.length === 0) {
+        this.lastBatchByKey.set(k, { batchId, lastError: errMsg });
+        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+        return { claimed: activeEntries.length, ok: false, error: errMsg };
+      }
+      const maxAttemptsSeen = Math.max(...remainingEntries.map((e) => e.attempts));
       const backoffMs =
         RETRY_BACKOFF_MS[Math.min(Math.max(0, maxAttemptsSeen - 1), RETRY_BACKOFF_MS.length - 1)]!;
       const nextAvailableAt = new Date(this.now() + backoffMs).toISOString();
       const outcome = await this.store.requeueOrFailTriageBatch(
         ownerId,
         coordinatorId,
-        retryEntries.map((e) => e.id),
+        remainingEntries.map((e) => e.id),
         errMsg,
         briefingLimits.maxTriageAttempts,
         nextAvailableAt,

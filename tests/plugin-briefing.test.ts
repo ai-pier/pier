@@ -2382,6 +2382,7 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
   ] as const) {
     let gateReadSession: (() => Promise<void>) | null = null;
     let onReadSessionEntered: (() => void) | null = null;
+    let failNextSendWith: string | null = null;
     const sentPrompts: Array<{ sessionId: string; text: string; requestId: string }> = [];
     const repliesBySession: Record<
       string,
@@ -2459,6 +2460,9 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
         };
       },
       async sendSystemMessage(sessionId: string, text: string, requestId: string) {
+        if (failNextSendWith) {
+          throw new PierError('session_busy', failNextSendWith, 409);
+        }
         sentPrompts.push({ sessionId, text, requestId });
         const batchMatch = text.match(/分拣批次：(triage-[^\s（]+)/);
         const msgIds = [...text.matchAll(/### messageId=([^\s|]+)/g)].map((m) => m[1]!);
@@ -2815,5 +2819,140 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
     assert.equal(b4After.triageStatus, 'failed');
     assert.equal(b4After.triageError, 'coordinator_not_found');
     assert.equal((await store.listTriageQueue('admin', coord4.id))[0]!.status, 'failed');
+
+    // Scenario 5 (R4): Mixed batch (A + B) narrowed to A mid-readSession + sendSystemMessage fails ("simulated-busy"):
+    //   B must IMMEDIATELY become terminal failed/coordinator_scope_mismatch (0 retries),
+    //   while ONLY A retries and on final attempt fails with "simulated-busy".
+    const coord5 = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `race-c5-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 0,
+      maxBatchSize: 10,
+    });
+    const itemA5 = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord5.id,
+        dedupeKey: `race-a5-${label}`,
+        sessionId: 'lead-a',
+        sessionTitle: 'Lead A',
+        groupId: 'grp-A',
+        turnId: 'ta-r5',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Allowed A5',
+        summary: 'Allowed A5',
+        rawText: 'ALLOWED_GROUP_A_PAYLOAD_5',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord5.id,
+        sessionId: 'lead-a',
+        turnId: 'ta-r5',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const itemB5 = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord5.id,
+        dedupeKey: `race-b5-${label}`,
+        sessionId: 'lead-b',
+        sessionTitle: 'Lead B',
+        groupId: 'grp-B',
+        turnId: 'tb-r5',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Forbidden B5',
+        summary: 'Forbidden B5',
+        rawText: 'TOP_SECRET_GROUP_B_PAYLOAD_5',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord5.id,
+        sessionId: 'lead-b',
+        turnId: 'tb-r5',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    const enteredRead5 = new Promise<void>((resolve) => {
+      onReadSessionEntered = resolve;
+    });
+    gateReadSession = () =>
+      new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+    failNextSendWith = 'simulated-busy';
+    const sentBefore5 = sentPrompts.length;
+
+    const flushP5 = service.triageQueue.flushNow('admin', coord5.id);
+    await enteredRead5;
+    await service.updateCoordinator(fakeReq, coord5.id, {
+      scope: { kind: 'groups', groupIds: ['grp-A'], includeDescendants: true },
+    });
+    releaseRead();
+    const flushRes5 = await flushP5;
+
+    assert.equal(flushRes5.ok, false);
+    assert.equal(
+      sentPrompts.length,
+      sentBefore5,
+      `[${label}] Failed send must not record delivered prompt`,
+    );
+
+    // After attempt 1: B is already terminal failed/coordinator_scope_mismatch (attempts=1, status=failed),
+    // while ONLY A is queued for retry with triageError='simulated-busy'.
+    const q5AfterFirst = await store.listTriageQueue('admin', coord5.id);
+    const q5B = q5AfterFirst.find((q) => q.itemId === itemB5.item.id)!;
+    const q5A = q5AfterFirst.find((q) => q.itemId === itemA5.item.id)!;
+    assert.equal(
+      q5B.status,
+      'failed',
+      `[${label}] B must terminate immediately as failed, never requeued`,
+    );
+    assert.equal(q5B.lastError, 'coordinator_scope_mismatch');
+    assert.equal(q5A.status, 'queued', `[${label}] Only A should be requeued for backoff retry`);
+    assert.equal(q5A.lastError, 'simulated-busy');
+    const b5First = (await store.getItem('admin', itemB5.item.id))!;
+    const a5First = (await store.getItem('admin', itemA5.item.id))!;
+    assert.equal(b5First.triageStatus, 'failed');
+    assert.equal(b5First.triageError, 'coordinator_scope_mismatch');
+    assert.equal(a5First.triageStatus, 'queued');
+    assert.equal(a5First.triageError, 'simulated-busy');
+
+    // Exhaust A's remaining attempts (attempt 2 & attempt 3) -> A ends as failed/simulated-busy,
+    // while B remains untouched with attempts=1 and coordinator_scope_mismatch!
+    await service.triageQueue.flushNow('admin', coord5.id);
+    await service.triageQueue.flushNow('admin', coord5.id);
+    failNextSendWith = null;
+
+    const q5Final = await store.listTriageQueue('admin', coord5.id);
+    const q5BFinal = q5Final.find((q) => q.itemId === itemB5.item.id)!;
+    const q5AFinal = q5Final.find((q) => q.itemId === itemA5.item.id)!;
+    assert.equal(q5BFinal.status, 'failed');
+    assert.equal(q5BFinal.attempts, 1, `[${label}] B must have 0 retries after scope block`);
+    assert.equal(q5BFinal.lastError, 'coordinator_scope_mismatch');
+    assert.equal(q5AFinal.status, 'failed');
+    assert.equal(q5AFinal.attempts, 3);
+    assert.equal(q5AFinal.lastError, 'simulated-busy');
+    const b5Final = (await store.getItem('admin', itemB5.item.id))!;
+    const a5Final = (await store.getItem('admin', itemA5.item.id))!;
+    assert.equal(b5Final.triageError, 'coordinator_scope_mismatch');
+    assert.equal(a5Final.triageStatus, 'failed');
+    assert.equal(a5Final.triageError, 'simulated-busy');
   }
 });

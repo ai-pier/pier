@@ -256,13 +256,10 @@ export class BriefingDigestRunner {
     const requestId = input.dispatchRequestId || `briefing-triage-${randomUUID()}`;
 
     type BoundaryOutcome =
+      | { kind: 'aborted'; code: string; blockedItemIds: string[] }
+      | { kind: 'send_failed'; sendError: unknown; blockedItemIds: string[] }
       | {
-          aborted: true;
-          code: string;
-          blockedItemIds: string[];
-        }
-      | {
-          aborted: false;
+          kind: 'sent';
           liveCoord: BriefingCoordinator;
           liveSessionId: string;
           key: string;
@@ -280,7 +277,7 @@ export class BriefingDigestRunner {
         isDirectTarget,
       });
       if (!check.allowed) {
-        return { aborted: true, code: check.code, blockedItemIds: check.blockedItemIds };
+        return { kind: 'aborted', code: check.code, blockedItemIds: check.blockedItemIds };
       }
       const { liveCoord, allowedItems, blockedItemIds } = check;
 
@@ -332,11 +329,11 @@ export class BriefingDigestRunner {
         }
         this.appliedByBatch.delete(batchId);
         this.activeBatches.delete(batchId);
-        throw err;
+        return { kind: 'send_failed', sendError: err, blockedItemIds };
       }
 
       return {
-        aborted: false,
+        kind: 'sent',
         liveCoord,
         liveSessionId,
         key,
@@ -355,55 +352,55 @@ export class BriefingDigestRunner {
             runSendBoundary,
           );
     } catch (err) {
-      const code = err instanceof PierError ? err.code : 'coordinator_triage_failed';
-      const msg = err instanceof Error ? err.message : '总控分拣失败，请检查模型通道或重试。';
-      await this.recordFailureState(
-        ownerId,
-        coordinator.id,
-        prevState,
-        trigger,
-        items.length,
-        code,
-        msg,
-      );
-      return {
-        ok: false,
-        appliedCount: 0,
-        missedCount: 0,
-        autoHandledCount: 0,
-        error: msg,
-        errorCode: code,
-      };
+      boundary = { kind: 'send_failed', sendError: err, blockedItemIds: [] };
     }
 
-    if (boundary.aborted) {
+    if (boundary.kind !== 'sent') {
+      const isAborted = boundary.kind === 'aborted';
+      const err = boundary.kind === 'send_failed' ? boundary.sendError : undefined;
+      const code =
+        boundary.kind === 'aborted'
+          ? boundary.code
+          : err instanceof PierError
+            ? err.code
+            : 'coordinator_triage_failed';
+      const msg =
+        boundary.kind === 'aborted'
+          ? boundary.code
+          : err instanceof Error
+            ? err.message
+            : '总控分拣失败，请检查模型通道或重试。';
+      const blockReason =
+        boundary.kind === 'aborted' ? boundary.code : 'coordinator_scope_mismatch';
       for (const itemId of boundary.blockedItemIds) {
         await this.store.updateItemTriage(ownerId, itemId, {
           triageStatus: 'failed',
-          triageError: boundary.code,
+          triageError: blockReason,
         });
       }
-      if (boundary.code !== 'coordinator_not_found') {
+      if (boundary.kind !== 'aborted' || boundary.code !== 'coordinator_not_found') {
         await this.recordFailureState(
           ownerId,
           coordinator.id,
           prevState,
           trigger,
-          items.length,
-          boundary.code,
-          boundary.code,
+          items.length - (isAborted ? 0 : boundary.blockedItemIds.length),
+          code,
+          msg,
         );
       }
       return {
         ok: false,
-        terminalBlocked: true,
-        blockedItemIds: boundary.blockedItemIds,
-        blockedError: boundary.code,
+        ...(isAborted && { terminalBlocked: true }),
+        ...(boundary.blockedItemIds.length > 0 && {
+          blockedItemIds: boundary.blockedItemIds,
+          blockedError: blockReason,
+        }),
         appliedCount: 0,
         missedCount: 0,
         autoHandledCount: 0,
-        error: boundary.code,
-        errorCode: boundary.code,
+        error: msg,
+        errorCode: code,
       };
     }
 
