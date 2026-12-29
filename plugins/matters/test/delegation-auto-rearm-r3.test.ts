@@ -1345,6 +1345,49 @@ for (const backend of ['sqlite', 'pglite'] as const) {
       );
       await h.engine.flushSupervisor('sup');
       assert.equal(h.wakes.length, 2);
+
+      // R8 P1: Event 3 — realistic sessionFailedEmission carrying ONLY turnId='t-2' (no requestId)
+      // must ALSO dedupe because Event 2 persisted turnId='t-2', input='u-2', historyTurn='t-2'.
+      const persistedLast = callback(current).child?.last;
+      assert.equal(persistedLast?.turnId, 't-2');
+      assert.equal(persistedLast?.input, 'u-2');
+      assert.equal(persistedLast?.historyTurn, 't-2');
+      assert.equal(persistedLast?.reply, undefined);
+
+      await h.emit(h.engine, {
+        type: 'session.failed',
+        sessionId: 'child-a',
+        turnId: 't-2',
+        lastFailure: failure,
+      });
+      const afterEvent3 = await h.store.requireDelegation(h.delegationId);
+      assert.equal(
+        afterEvent3.status,
+        'reviewing',
+        `maxAutoRounds=${maxAutoRounds} must stay reviewing after turnId-only session.failed`,
+      );
+      assert.equal(
+        afterEvent3.autoRounds,
+        2,
+        `maxAutoRounds=${maxAutoRounds} must keep autoRounds=2 after turnId-only session.failed`,
+      );
+      await h.engine.flushSupervisor('sup');
+      assert.equal(h.wakes.length, 2);
+
+      // Fresh engine restart + recovery + replay of turnId-only failure still never re-sends
+      const fresh = h.spawnEngine();
+      await fresh.recoverCallbacks();
+      await h.emit(fresh, {
+        type: 'session.failed',
+        sessionId: 'child-a',
+        turnId: 't-2',
+        lastFailure: failure,
+      });
+      await fresh.flushSupervisor('sup');
+      const afterRestart = await h.store.requireDelegation(h.delegationId);
+      assert.equal(afterRestart.status, 'reviewing');
+      assert.equal(afterRestart.autoRounds, 2);
+      assert.equal(h.wakes.length, 2);
     }
   });
 }

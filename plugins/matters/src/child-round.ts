@@ -254,3 +254,47 @@ export function reviewOutput(
   )
     return next;
 }
+
+/**
+ * When a duplicate failure/interrupted signal matches the current failed round
+ * (`sameRequest || sameTurn`) after delayed history catch-up, merge newly learned
+ * identity fields (`turnId`, `requestId`, `input`, `historyTurn`) in place without
+ * advancing `autoRounds` or touching `reply` (never replaying an earlier answer).
+ */
+export function mergeSameRoundFailureIdentity(
+  state: TerminalState,
+  detail: Detail | undefined,
+  child?: ChildRound,
+  event?: ReviewEvent,
+): ChildRound['last'] | undefined {
+  const last = child?.last;
+  if (state === 'idle' || !last || last.state !== state) return undefined;
+  const input = detail?.messages.findLast((m) => m.role === 'user');
+  const rawReply = detail?.messages.findLast(isFinalAssistantMessage);
+  const historyTurn = detail?.turns?.at(-1)?.id ?? rawReply?.turnId ?? input?.turnId;
+  const turnId = event?.turnId ?? historyTurn;
+  const requestId = event?.requestId;
+  const sameRequest = Boolean(requestId && last.requestId && requestId === last.requestId);
+  const sameTurn = Boolean(turnId && last.turnId && turnId === last.turnId);
+  if (!sameRequest && !sameTurn) return undefined;
+  const nextTurnId =
+    sameRequest && turnId && turnId !== last.turnId ? turnId : (last.turnId ?? turnId);
+  const nextRequestId = last.requestId ?? requestId;
+  const nextInput = input?.id ?? last.input;
+  const nextHistoryTurn = historyTurn ?? last.historyTurn;
+  if (
+    nextTurnId === last.turnId &&
+    nextRequestId === last.requestId &&
+    nextInput === last.input &&
+    nextHistoryTurn === last.historyTurn
+  ) {
+    return undefined;
+  }
+  return {
+    ...last,
+    ...(nextTurnId !== undefined && { turnId: nextTurnId }),
+    ...(nextRequestId !== undefined && { requestId: nextRequestId }),
+    ...(nextInput !== undefined && { input: nextInput }),
+    ...(nextHistoryTurn !== undefined && { historyTurn: nextHistoryTurn }),
+  };
+}

@@ -9,6 +9,7 @@ import {
   consumed,
   isFinalAssistantMessage,
   isTerminalActivityState,
+  mergeSameRoundFailureIdentity,
   newDispatch,
   reviewOutput,
   waitingOnActors,
@@ -325,6 +326,10 @@ export class ChildReviews {
           child?.last?.failure?.detail !== failure?.detail ||
           child?.last?.failure?.resetsAt !== failure?.resetsAt ||
           d.lastSummary !== failureSummary);
+      const mergedFailureLast = !baseline
+        ? mergeSameRoundFailureIdentity(state, detail, child, event)
+        : undefined;
+      const nextLast = mergedFailureLast ?? child?.last;
       const nextRearmMeta =
         laggedReplyTurnId && laggedReplyTurnId !== rearmMeta?.pendingReplyTurnId
           ? { ...rearmMeta, pendingReplyTurnId: laggedReplyTurnId }
@@ -335,6 +340,7 @@ export class ChildReviews {
         d.lastChildActivity !== state ||
         consumedInputs.length ||
         enrichFailure ||
+        Boolean(mergedFailureLast) ||
         Boolean(nextRearmMeta)
           ? await this.store.transitionDelegation(d.id, {
               expected: d,
@@ -345,8 +351,12 @@ export class ChildReviews {
               ...(enrichFailure && failureSummary ? { lastSummary: failureSummary } : {}),
               child: baseline
                 ? { last }
-                : enrichFailure && child?.last
-                  ? { ...child, waiting: false, last: { ...child.last, failure } }
+                : (enrichFailure || mergedFailureLast) && nextLast
+                  ? {
+                      ...child,
+                      waiting: false,
+                      last: enrichFailure ? { ...nextLast, failure } : nextLast,
+                    }
                   : { ...child, waiting: false },
             })
           : undefined;
