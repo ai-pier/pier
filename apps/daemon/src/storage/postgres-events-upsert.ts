@@ -1,6 +1,7 @@
 import type { Session } from '@ai-pier/core';
 import { waitingSignature } from '@ai-pier/core';
 import {
+  isStaleCatalogUpsert,
   isWorkingActivityState,
   sessionSummaryHash,
   withStoredSessionMetadata,
@@ -79,9 +80,10 @@ export async function upsertPostgresCatalogSessionInTx(
       }
     : undefined;
   const priorCat = await tx.query<{ payload: unknown }>(
-    `SELECT payload FROM ${tables.localCatalog} WHERE id = $1`,
+    `SELECT payload FROM ${tables.localCatalog} WHERE id = $1 FOR UPDATE`,
     [session.id],
   );
+  if (isStaleCatalogUpsert(session, priorCat.rows[0]?.payload)) return;
   const summarySession = withStoredSessionMetadata(session, priorCat.rows[0]?.payload, old?.state);
   await saveSummaryInTx(tx, summarySession);
   const sourceRes = await tx.query<{ agent: string }>(

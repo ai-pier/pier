@@ -348,6 +348,7 @@ export function Workspace({
               ? (catalogData?.catalog?.revision ?? 0) + manualRefreshEpoch
               : undefined,
           manualRefreshEpoch,
+          newSessionEpoch: creationSeedKey,
           dismissals,
           disconnected,
           principalRole,

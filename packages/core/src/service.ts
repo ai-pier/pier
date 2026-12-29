@@ -507,9 +507,11 @@ export class PierService {
   }
 
   /** Look up and authorize a single local session summary by public ID without scanning `list()`. */
-  async lookupSessionSummary(id: string): Promise<Session> {
+  async lookupSessionSummary(id: string): Promise<Session | undefined> {
     const scopeToken = this.observeScopes.token(id);
     const positiveSeq = this.observeScopes.currentPositiveSeq();
+    const ownershipGeneration = this.ownership.generation;
+    const scanRevision = this.observeScopes.currentRevision();
     const { adapter, nativeId } = this.target(id);
     const full = await adapter.lookup(nativeId);
     if (full.nativeId !== nativeId)
@@ -527,17 +529,34 @@ export class PierService {
       }
       return notFound();
     }
+    // Fence before ownership/cache side effects if invalidated or excluded while lookup was suspended.
+    if (
+      this.ownership.generation !== ownershipGeneration ||
+      this.observeScopes.token(id) !== scopeToken ||
+      this.visibilityExcluded.has(id)
+    ) {
+      return undefined;
+    }
     await this.ownership.authorize(id, adapter, full, false);
     if (this.ownershipEnabled) {
       await this.ownership.published([id]);
       if (!this.ownership.visible(id)) return notFound();
     }
-    this.visibilityExcluded.delete(id);
-    this.observeScopes.remember(
+    // Second atomic fence right before committing scope cache and returning the summary.
+    if (
+      this.observeScopes.token(id) !== scopeToken ||
+      this.visibilityExcluded.has(id) ||
+      !this.visible(full)
+    ) {
+      return undefined;
+    }
+    const remembered = this.observeScopes.rememberIfUnchangedSince(
       { id, cwd: full.cwd, agent: adapter.agent },
       this.ownership.generation,
-      scopeToken,
+      scanRevision,
     );
+    if (!remembered) return undefined;
+    this.visibilityExcluded.delete(id);
     return this.summary(id, adapter, full);
   }
 

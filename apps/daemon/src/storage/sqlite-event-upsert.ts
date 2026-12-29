@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { waitingSignature, type Agent, type Session } from '@ai-pier/core';
 import type { MarkBaselineCache } from '../mark-baseline-cache.ts';
 import {
+  isStaleCatalogUpsert,
   isWorkingActivityState as working,
   sessionSummaryHash as summaryHash,
   withStoredSessionMetadata,
@@ -101,6 +102,7 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
     const priorPayload = db
       .prepare('SELECT payload FROM local_catalog WHERE id=?')
       .get(session.id)?.payload;
+    if (isStaleCatalogUpsert(session, priorPayload)) return;
     const summarySession = withStoredSessionMetadata(session, priorPayload, old?.state);
     saveSummary(summarySession);
     const knownSource = Boolean(

@@ -21,6 +21,8 @@ export interface PierWebState {
   catalogRevision?: number;
   /** Monotonic counter bumped on explicit user-triggered workspace refreshes. */
   manualRefreshEpoch?: number;
+  /** Monotonic counter bumped whenever the user explicitly opens the new-session composer. */
+  newSessionEpoch?: number;
   runtimes: readonly RuntimeSource[];
   dismissals?: Readonly<Record<string, string>>;
   /**

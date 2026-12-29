@@ -123,6 +123,18 @@ export function extractStoredSessionRecency(payload: unknown): string | undefine
   return typeof value === 'string' && value ? value : undefined;
 }
 
+/**
+ * Return true when an incoming single-session catalog upsert carries a strictly
+ * older `updatedAt` than the session already stored in `local_catalog`.
+ */
+export function isStaleCatalogUpsert(incoming: Session, priorPayload: unknown): boolean {
+  const prior = parseStoredCatalogPayload(priorPayload);
+  const priorUpdated = validIsoTimestamp(prior?.updatedAt);
+  const incomingUpdated = validIsoTimestamp(incoming.updatedAt);
+  if (!priorUpdated || !incomingUpdated) return false;
+  return compareIsoTimestamps(incomingUpdated, priorUpdated) < 0;
+}
+
 function validIsoTimestamp(value?: string): string | undefined {
   if (!value || typeof value !== 'string') return undefined;
   return Number.isNaN(Date.parse(value)) ? undefined : value;

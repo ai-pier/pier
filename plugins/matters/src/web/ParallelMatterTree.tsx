@@ -10,6 +10,7 @@ import {
 import { Icon } from './Icon.tsx';
 import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
+  collectActiveSubtreeIds,
   getMatterAncestors,
   isCoordinatorUnread,
   isFocusVisibleSession,
@@ -983,6 +984,12 @@ export function ParallelMatterTree({
     const coldSub = childMatters.filter((c) => !metaById.get(c.id)?.subtreeHot);
     const coldOpen = !!coldExpandedByParent[matter.id];
     const directSessions = expanded ? renderDirectSessions(matter.id) : null;
+    const hasSubtreeBindings = (rootId: string): boolean => {
+      for (const mid of collectActiveSubtreeIds(matterModel, rootId)) {
+        if ((matterModel.bindingsByMatter.get(mid)?.length ?? 0) > 0) return true;
+      }
+      return false;
+    };
 
     return (
       <section
@@ -1055,8 +1062,7 @@ export function ParallelMatterTree({
               )}
               {!directSessions &&
                 (catalogLoading
-                  ? (childMatters.length === 0 ||
-                      (matterModel.bindingsByMatter.get(matter.id)?.length ?? 0) > 0) && (
+                  ? (childMatters.length === 0 || hasSubtreeBindings(matter.id)) && (
                       <MatterSessionsLoading isEn={isEn} compact />
                     )
                   : childMatters.length === 0 && (

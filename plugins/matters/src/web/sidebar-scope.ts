@@ -58,6 +58,7 @@ export function createSidebarScope(
   const now = options?.now ?? Date.now;
   let revision = host.getState().catalogRevision;
   let manualRefreshEpoch = host.getState().manualRefreshEpoch ?? 0;
+  let newSessionEpoch = host.getState().newSessionEpoch ?? 0;
   let wasDisconnected = host.getState().disconnected === true;
   let lastRefreshAt = 0;
   let pendingRefreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -241,10 +242,20 @@ export function createSidebarScope(
     return true;
   }
 
+  function cancelPendingAutoSelect() {
+    pendingAutoSelectTarget = '';
+  }
+
   function flushPendingAutoSelect() {
     if (!pendingAutoSelectTarget || filterActive) return false;
     const state = host.getState();
-    if (state.selectedSessionId) {
+    const currentNewSessionEpoch = state.newSessionEpoch ?? 0;
+    if (
+      state.selectedSessionId ||
+      state.consoleActive === false ||
+      currentNewSessionEpoch !== newSessionEpoch
+    ) {
+      newSessionEpoch = currentNewSessionEpoch;
       pendingAutoSelectTarget = '';
       return false;
     }
@@ -267,9 +278,10 @@ export function createSidebarScope(
         const targetKey = nextDrill || nextScope;
         const workspace = getWorkspace();
         const state = host.getState();
+        newSessionEpoch = state.newSessionEpoch ?? 0;
         if (workspace && state.sessions.length > 0) {
           applyAutoSelectForTarget(targetKey, workspace);
-        } else {
+        } else if (state.consoleActive !== false) {
           pendingAutoSelectTarget = targetKey;
         }
       }
@@ -330,6 +342,14 @@ export function createSidebarScope(
 
   const unsubscribeHost = host.subscribe(() => {
     const state = host.getState();
+    const nextNewSessionEpoch = state.newSessionEpoch ?? 0;
+    if (nextNewSessionEpoch !== newSessionEpoch) {
+      newSessionEpoch = nextNewSessionEpoch;
+      pendingAutoSelectTarget = '';
+    }
+    if (state.consoleActive === false) {
+      pendingAutoSelectTarget = '';
+    }
     const nextDisconnected = state.disconnected === true;
     if (wasDisconnected && !nextDisconnected) {
       readCursors.refreshFromServer();
@@ -524,6 +544,7 @@ export function createSidebarScope(
     resolveEffectiveFilterScope,
     resolveSidebarPartition,
     focusCreated,
+    cancelPendingAutoSelect,
     flushPendingAutoSelect,
     syncCoordReadCursors,
     markCoordinatorRead,

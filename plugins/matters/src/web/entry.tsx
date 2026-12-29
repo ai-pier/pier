@@ -268,6 +268,7 @@ export function register(host: PierWebPluginHost) {
     scope.focusCreated(result);
   }
   function createSession(matterId: string, role: MatterSessionRole) {
+    scope.cancelPendingAutoSelect();
     open('');
     host.openNewSession({
       enableMcp: true,

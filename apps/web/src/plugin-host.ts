@@ -124,6 +124,7 @@ export function PluginProvider({
     | 'selectedSessionId'
     | 'catalogRevision'
     | 'manualRefreshEpoch'
+    | 'newSessionEpoch'
     | 'dismissals'
     | 'disconnected'
     | 'principalRole'
@@ -179,6 +180,7 @@ export function PluginProvider({
       state.selectedSessionId,
       state.catalogRevision,
       state.manualRefreshEpoch,
+      state.newSessionEpoch,
       state.dismissals,
       state.disconnected,
       state.principalRole,

@@ -30,7 +30,7 @@ export function createPassiveRefreshSignalTracker(
   let lastFocusedMatterKey = '';
   let lastFocusedVisibleCount: number | undefined;
   let lastMissingSignature = '';
-  let lastEmptySignature = '';
+  let lastEmptyMatterKey = '';
 
   return {
     observe({ sessions, workspace, effectiveScope, drillMatterId }) {
@@ -63,13 +63,16 @@ export function createPassiveRefreshSignalTracker(
               ? drillMatterId
               : effectiveScope;
           const subtreeIds = collectActiveSubtreeIds(m, targetMatterId);
-          let boundCount = 0;
+          const missingIds: string[] = [];
           let visibleCount = 0;
           for (const mid of subtreeIds) {
             for (const b of m.bindingsByMatter.get(mid) ?? []) {
               if (b.workState === 'archived') continue;
-              boundCount += 1;
-              if (currentIds.has(b.sessionId)) visibleCount += 1;
+              if (currentIds.has(b.sessionId)) {
+                visibleCount += 1;
+              } else {
+                missingIds.push(b.sessionId);
+              }
             }
           }
           const prevVisible =
@@ -80,8 +83,11 @@ export function createPassiveRefreshSignalTracker(
           lastFocusedMatterKey = targetMatterId;
           lastFocusedVisibleCount = visibleCount;
 
-          if (boundCount > visibleCount) {
-            const sig = `${workspace.revision}:${targetMatterId}:${boundCount - visibleCount}`;
+          // Deduplicate strictly by focused matter + exact sorted missing binding IDs so
+          // unrelated matter updates bumping `workspace.revision` never reset the cooldown guard.
+          if (missingIds.length > 0) {
+            missingIds.sort();
+            const sig = `${targetMatterId}:${missingIds.join(',')}`;
             if (sig !== lastMissingSignature) {
               lastMissingSignature = sig;
               missingBindingNeedsRefresh = true;
@@ -91,13 +97,12 @@ export function createPassiveRefreshSignalTracker(
           }
 
           if (visibleCount === 0) {
-            const emptySig = `${workspace.revision}:${targetMatterId}`;
-            if (emptySig !== lastEmptySignature) {
-              lastEmptySignature = emptySig;
+            if (targetMatterId !== lastEmptyMatterKey) {
+              lastEmptyMatterKey = targetMatterId;
               emptyMatterNeedsRefresh = true;
             }
           } else {
-            lastEmptySignature = '';
+            lastEmptyMatterKey = '';
           }
         }
       }

@@ -440,3 +440,123 @@ test('setScope autoSelect defers cleanly while catalog is empty and selects coor
 
   scope.dispose();
 });
+
+test('P1-5: permanently missing binding on focused matter stays throttled across 20 unrelated workspace mutations within 2s', () => {
+  const sessions = [makeSession('s-alpha-lead', 'running')];
+  let workspace = makeWorkspace();
+  let nowMs = 50_000;
+  let refreshCount = 0;
+
+  const fake = createFakeHost({
+    sessions,
+    selectedSessionId: 's-alpha-lead',
+    catalogRevision: 1,
+    devices: [],
+    runtimes: [],
+  });
+  const scope = createSidebarScope(
+    fake.host,
+    () => workspace,
+    () => {
+      refreshCount += 1;
+    },
+    { cooldownMs: 5_000, now: () => nowMs },
+  );
+  scope.setScope('m-alpha', '');
+  scope.markRefreshed();
+
+  // First catalog bump sees missing binding `s-alpha-member` -> bypasses cooldown once.
+  nowMs += 100;
+  fake.setState({ catalogRevision: 2 });
+  assert.equal(refreshCount, 1);
+
+  // Next 19 unrelated matter edits (bumping workspace.revision 2..20) + 19 catalogRevision bumps within 2s:
+  // focused matter's missing binding ID set (`s-alpha-member`) is unchanged -> strictly throttled!
+  for (let i = 2; i <= 20; i++) {
+    nowMs += 100;
+    workspace = {
+      ...workspace,
+      revision: i,
+      matters: workspace.matters.map((m) =>
+        m.id === 'm-beta' ? { ...m, summary: `unrelated-edit-${i}` } : m,
+      ),
+    };
+    fake.setState({ catalogRevision: i + 1 });
+  }
+  assert.equal(
+    refreshCount,
+    1,
+    'unrelated workspace mutations must not cause a refresh storm for unchanged missing bindings',
+  );
+
+  // Adding a genuinely NEW missing binding to the focused matter DOES bypass cooldown immediately.
+  nowMs += 100;
+  workspace = {
+    ...workspace,
+    revision: 21,
+    bindings: [
+      ...workspace.bindings,
+      {
+        sessionId: 's-alpha-new-missing',
+        matterId: 'm-alpha',
+        role: 'member',
+        contextMode: 'collaborate',
+        workState: 'active',
+        joinedAt: '2026-12-22T01:05:00.000Z',
+        updatedAt: '2026-12-22T01:05:00.000Z',
+      },
+    ],
+  };
+  fake.setState({ catalogRevision: 22 });
+  assert.equal(refreshCount, 2, 'new missing binding ID in focused matter must bypass cooldown');
+
+  scope.dispose();
+});
+
+test('P1-6: bumping newSessionEpoch or leaving console cancels pending autoSelect before catalog arrives', () => {
+  const workspace = makeWorkspace();
+  const fake = createFakeHost({
+    sessions: [],
+    selectedSessionId: undefined,
+    catalogRevision: undefined,
+    newSessionEpoch: 0,
+    consoleActive: true,
+    devices: [],
+    runtimes: [],
+  });
+  const scope = createSidebarScope(
+    fake.host,
+    () => workspace,
+    () => {},
+  );
+
+  // 1. User selects Beta while sessions are empty, then manually clicks "New Chat" (newSessionEpoch++).
+  scope.setScope('m-beta', '', { autoSelect: true });
+  fake.setState({ newSessionEpoch: 1 });
+  fake.setState({
+    sessions: [makeSession('s-alpha-lead', 'idle'), makeSession('s-beta-lead', 'running')],
+    catalogRevision: 1,
+  });
+  assert.deepEqual(
+    fake.selectedCalls,
+    [],
+    'clicking New Chat while catalog loads must cancel deferred autoSelect',
+  );
+
+  // 2. Leaving console (consoleActive: false) also cancels deferred autoSelect.
+  fake.setState({ sessions: [], catalogRevision: 2 });
+  scope.setScope('m-alpha', '', { autoSelect: true });
+  fake.setState({ consoleActive: false });
+  fake.setState({
+    consoleActive: true,
+    sessions: [makeSession('s-alpha-lead', 'running')],
+    catalogRevision: 3,
+  });
+  assert.deepEqual(
+    fake.selectedCalls,
+    [],
+    'leaving console view while catalog loads must cancel deferred autoSelect',
+  );
+
+  scope.dispose();
+});

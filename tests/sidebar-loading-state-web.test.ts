@@ -114,6 +114,27 @@ test(
     await matters.assignSessionMatter(created.id, { sessionId: leadId, role: 'coordinator' });
     await matters.assignSessionMatter(created.id, { sessionId: workerId, role: 'member' });
 
+    const nestedParent = await matters.createMatter({ title: 'Nested Parent' });
+    const nestedChild = await matters.createMatter({
+      title: 'Nested Child',
+      parentId: nestedParent.id,
+    });
+    const extraSession: NativeSession = {
+      nativeId: 'nested-lead',
+      title: 'Nested Child Coordinator',
+      cwd: join(dir, 'nested'),
+      updatedAt: now,
+      activity: { state: 'idle' },
+    };
+    nativeSessions.push(extraSession);
+    await sdk.refreshCatalog();
+    await waitFor(async () => (await sdk.list()).sessions.length === 3);
+    const nestedLeadId = (await sdk.list()).sessions.find((s) => s.nativeId === 'nested-lead')!.id;
+    await matters.assignSessionMatter(nestedChild.id, {
+      sessionId: nestedLeadId,
+      role: 'coordinator',
+    });
+
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
 
@@ -238,6 +259,61 @@ test(
       state: 'visible',
       timeout: 10_000,
     });
+
+    // 6. P1-6 + Nested sub-matter: block /api/sessions -> focus nested parent (verify loading placeholder, no '0' badge)
+    //    -> pick Messages Hub (arms pendingAutoSelect) -> manually click New Chat (home-composer) -> release /api/sessions
+    //    -> assert home-composer remains visible and is NOT hijacked to Channel Coordinator!
+    gateEnabled = true;
+    catalogGate = new Promise<void>((r) => {
+      releaseCatalog = r;
+    });
+    await page.evaluate(
+      ({ parentId }) => {
+        localStorage.setItem('pier.matters.sidebar.parallelTree.v1', '0');
+        localStorage.setItem('pier.matters.sidebar.scope.v1', parentId);
+      },
+      { parentId: nestedParent.id },
+    );
+    await page.goto(`${baseUrl}/#token=${encodeURIComponent(journal.token)}`, {
+      waitUntil: 'domcontentloaded',
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('[data-testid="matter-sessions-loading"]').first().waitFor({
+      state: 'visible',
+      timeout: 10_000,
+    });
+    assert.equal(
+      await page.locator('[data-testid="matter-tree"] .matter-node-count').count(),
+      0,
+      'nested child matter must not display misleading 0 count while catalog is loading',
+    );
+
+    // Pick Messages Hub via picker while /api/sessions is still pending (arms deferred autoSelect).
+    await page.getByTestId('matter-picker-btn').click();
+    await page
+      .getByRole('button', { name: /Messages Hub/ })
+      .first()
+      .click();
+
+    // Manually click New Chat -> opens home-composer and must cancel deferred autoSelect.
+    const newSessionBtn = page.getByRole('button', { name: /新对话|新建会话/ }).first();
+    await newSessionBtn.click();
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 5_000 });
+
+    // Release /api/sessions -> sessions appear in sidebar, but home-composer stays open (zero hijack!).
+    gateEnabled = false;
+    releaseCatalog();
+    await page.getByText('Channel Coordinator').first().waitFor({
+      state: 'visible',
+      timeout: 10_000,
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(
+      await page.getByTestId('home-composer').isVisible(),
+      true,
+      'home-composer must remain open after catalog resolves when user clicked New Chat',
+    );
+
     await context.close();
   },
 );

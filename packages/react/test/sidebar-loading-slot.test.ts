@@ -41,11 +41,40 @@ test('PierSessionSidebar forwards loading to sidebar.top and Matters renders loa
           createdAt: now,
           updatedAt: now,
         },
+        {
+          id: 'm-parent',
+          title: 'Parent Only Container',
+          summary: '',
+          status: 'active',
+          parentId: null,
+          policy,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 'm-child',
+          title: 'Nested Sub Matter',
+          summary: '',
+          status: 'active',
+          parentId: 'm-parent',
+          policy,
+          createdAt: now,
+          updatedAt: now,
+        },
       ],
       bindings: [
         {
           sessionId: 's-chat-lead',
           matterId: 'm-chat',
+          role: 'coordinator',
+          contextMode: 'collaborate',
+          workState: 'active',
+          joinedAt: now,
+          updatedAt: now,
+        },
+        {
+          sessionId: 's-nested-lead',
+          matterId: 'm-child',
           role: 'coordinator',
           contextMode: 'collaborate',
           workState: 'active',
@@ -141,6 +170,12 @@ test('PierSessionSidebar forwards loading to sidebar.top and Matters renders loa
         focusedLoadingZh: renderTree({ loading: true, isEn: false, scopeTarget: 'm-chat' }),
         focusedLoadingEn: renderTree({ loading: true, isEn: true, scopeTarget: 'm-chat' }),
         focusedEmptyZh: renderTree({ loading: false, isEn: false, scopeTarget: 'm-chat' }),
+        nestedParentLoadingZh: renderTree({ loading: true, isEn: false, scopeTarget: 'm-parent' }),
+        nestedParentLoadedEmptyZh: renderTree({
+          loading: false,
+          isEn: false,
+          scopeTarget: 'm-parent',
+        }),
         coordinatorsLoadingZh: renderTree({
           loading: true,
           isEn: false,
@@ -257,6 +292,12 @@ test('PierSessionSidebar forwards loading to sidebar.top and Matters renders loa
   // Focused matter after loading finishes: normal empty state resumes.
   assert.doesNotMatch(samples.focusedEmptyZh, /data-testid="matter-sessions-loading"/);
   assert.match(samples.focusedEmptyZh, /暂无会话/);
+
+  // Nested sub-matter parent (0 direct bindings, child holds bindings): shows loading placeholder and hides misleading 0 count.
+  assert.match(samples.nestedParentLoadingZh, /data-testid="matter-sessions-loading"/);
+  assert.doesNotMatch(samples.nestedParentLoadingZh, /class="matter-node-count">0<\/span>/);
+  assert.doesNotMatch(samples.nestedParentLoadedEmptyZh, /data-testid="matter-sessions-loading"/);
+  assert.match(samples.nestedParentLoadedEmptyZh, /class="matter-node-count">0<\/span>/);
 
   // Coordinators view loading vs empty.
   assert.match(samples.coordinatorsLoadingZh, /data-testid="matter-sessions-loading"/);
