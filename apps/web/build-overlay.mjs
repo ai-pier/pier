@@ -402,7 +402,8 @@ export async function loadDocsOverlay(overlayInput) {
     }
   }
 
-  const hiddenDocSlugs = parseHiddenDocSlugs(raw.hiddenDocSlugs, seenSlugs);
+  const builtinDocSlugSet = new Set(Object.keys(BUILTIN_DOC_SOURCES));
+  const hiddenDocSlugs = parseHiddenDocSlugs(raw.hiddenDocSlugs, builtinDocSlugSet, seenSlugs);
   const hiddenDocSlugSet = new Set(hiddenDocSlugs ?? []);
   const validDocSlugs = new Set([
     ...Object.keys(BUILTIN_DOC_SOURCES).filter((slug) => !hiddenDocSlugSet.has(slug)),

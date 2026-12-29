@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  buildBuiltinDocLookup,
   buildPublishedRepoPathMap,
   formatStaticPath,
   rewriteStaticMarkdownContent,
@@ -169,9 +170,13 @@ function buildLlmsTxt({ basePrefix, docsBundle, docsOverlay, emitIntegrationAlia
     'pier plugin add ./ && pier restart --yes',
     '```',
     '',
-    `- Plugin standard & 5-file starter (中文): ${formatStaticPath(basePrefix, 'docs/plugins.md')}`,
-    `- Plugin standard & 5-file starter (English): ${formatStaticPath(basePrefix, 'docs/plugins.en.md')}`,
-    '',
+    ...(Object.hasOwn(docsBundle, 'plugins')
+      ? [
+          `- Plugin standard & 5-file starter (中文): ${formatStaticPath(basePrefix, 'docs/plugins.md')}`,
+          `- Plugin standard & 5-file starter (English): ${formatStaticPath(basePrefix, 'docs/plugins.en.md')}`,
+          '',
+        ]
+      : []),
     '## Machine-Readable Documentation Index',
     '',
     'All documents below are emitted as raw plain-text Markdown (no SPA HTML shell) so headless agents and CLI tools can fetch them directly:',
@@ -227,6 +232,7 @@ export async function emitMachineReadableDocs({
   const emitIntegrationAlias =
     !hasExplicitIntegrationDoc(docsBundle) && typeof docsBundle.architecture?.zh === 'string';
   const publishedByRepoPath = buildPublishedRepoPathMap(builtinDocSources, docsBundle);
+  const builtinDocLookup = buildBuiltinDocLookup(builtinDocSources);
 
   // Deduplicate output paths in a single map so no file is ever written concurrently twice.
   const outputFiles = new Map();
@@ -252,6 +258,7 @@ export async function emitMachineReadableDocs({
       lang: 'zh',
       sourceRepoPath: sources?.zh,
       publishedByRepoPath,
+      builtinDocLookup,
       docsBundle,
       emitIntegrationAlias,
     });
@@ -260,6 +267,7 @@ export async function emitMachineReadableDocs({
       lang: 'en',
       sourceRepoPath: sources?.en,
       publishedByRepoPath,
+      builtinDocLookup,
       docsBundle,
       emitIntegrationAlias,
     });

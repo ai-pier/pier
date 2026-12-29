@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
 import {
+  docBySlug,
   mergeTopologyFlowHops,
   mergeTopologyNodes,
+  type DocNavItem,
   type DocSlug,
   type DocsOverlayManifest,
 } from './catalog.ts';
@@ -40,6 +42,7 @@ export function ArchitectureInteractive({
   locale,
   activeView,
   overlay,
+  visibleDocBySlug,
   onSelectView,
   onNavigateHome,
   onNavigateDoc,
@@ -47,6 +50,7 @@ export function ArchitectureInteractive({
   locale: UiLocale;
   activeView: ArchViewId;
   overlay?: DocsOverlayManifest | null;
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>;
   onSelectView: (view: ArchViewId) => void;
   onNavigateHome: () => void;
   onNavigateDoc: (slug: DocSlug) => void;
@@ -137,14 +141,26 @@ export function ArchitectureInteractive({
             <kbd>→</kbd>
             <span>{isEn ? 'Switch views' : '切换章节'}</span>
           </span>
-          <button
-            type="button"
-            className="quiet-link-btn"
-            data-testid="arch-full-doc-link"
-            onClick={() => onNavigateDoc('architecture')}
-          >
-            {isEn ? 'Full Architecture Docs →' : '完整架构与嵌入文档 →'}
-          </button>
+          {!visibleDocBySlug || visibleDocBySlug.has('architecture') ? (
+            <button
+              type="button"
+              className="quiet-link-btn"
+              data-testid="arch-full-doc-link"
+              onClick={() => onNavigateDoc('architecture')}
+            >
+              {isEn ? 'Full Architecture Docs →' : '完整架构与嵌入文档 →'}
+            </button>
+          ) : docBySlug.get('architecture')?.githubPath?.[locale] ? (
+            <a
+              className="quiet-link-btn"
+              data-testid="arch-full-doc-link"
+              href={`https://github.com/ai-pier/pier/blob/main/${docBySlug.get('architecture')!.githubPath![locale]}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {isEn ? 'Full Architecture Docs ↗' : '完整架构与嵌入文档 ↗'}
+            </a>
+          ) : null}
         </div>
       </div>
 
@@ -236,6 +252,7 @@ export function ArchitectureInteractive({
               locale={locale}
               layer={activeLayer}
               selectedPackageId={selectedPackageId}
+              visibleDocBySlug={visibleDocBySlug}
               onNavigateDoc={onNavigateDoc}
             />
           )}
@@ -243,6 +260,7 @@ export function ArchitectureInteractive({
             <TopologyInspector
               locale={locale}
               node={activeTopoNode}
+              visibleDocBySlug={visibleDocBySlug}
               onNavigateDoc={onNavigateDoc}
             />
           )}

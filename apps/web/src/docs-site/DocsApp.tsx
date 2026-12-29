@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BrandMark } from '../AgentLogo.tsx';
 import { appBase } from '../environment.ts';
 import { Icon } from '../Icon.tsx';
 import { useLocale, type UiLocale } from '../i18n.tsx';
@@ -20,10 +19,16 @@ import {
   type DocSlug,
   type DocsOverlayManifest,
 } from './catalog.ts';
+import { DocsHeader } from './DocsHeader.tsx';
 import {
+  formatDocMismatchMessage,
   hasDocsOverlayMeta,
+  isHiddenDocHash,
   parseHashRoute,
+  readDocsVersionMeta,
   readImagesBaseMeta,
+  replaceUrlForHiddenDoc,
+  withDocsVersionQuery,
   type RouteState,
 } from './docs-route-utils.ts';
 import { DocsLanding } from './DocsLanding.tsx';
@@ -38,12 +43,14 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   const { theme, toggle: toggleTheme } = useTheme();
   const overlayEnabled = useMemo(() => hasDocsOverlayMeta(), []);
   const metaImagesBaseUrl = useMemo(() => readImagesBaseMeta(), []);
+  const docsVersion = useMemo(() => readDocsVersionMeta(), []);
   const [overlay, setOverlay] = useState<DocsOverlayManifest | null>(() =>
     initialOverlay ? sanitizeDocsOverlay(initialOverlay) : null,
   );
   const [overlayStatus, setOverlayStatus] = useState<'none' | 'loading' | 'ready' | 'error'>(
     overlayEnabled ? 'loading' : 'none',
   );
+  const [overlayError, setOverlayError] = useState('');
   const effectiveOverlay = useMemo<DocsOverlayManifest | null>(() => {
     if (overlay) {
       return overlay.imagesBaseUrl || !metaImagesBaseUrl
@@ -71,7 +78,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   useEffect(() => {
     if (!overlayEnabled) return;
     let alive = true;
-    fetch(`${base}docs-overlay.json`)
+    fetch(withDocsVersionQuery(`${base}docs-overlay.json`, docsVersion))
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json() as Promise<unknown>;
@@ -88,15 +95,18 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
           }
         }
         setOverlay(parsed);
+        setOverlayError('');
         setOverlayStatus('ready');
       })
-      .catch(() => {
-        if (alive) setOverlayStatus('error');
+      .catch((err) => {
+        if (!alive) return;
+        setOverlayError(err instanceof Error ? err.message : String(err));
+        setOverlayStatus('error');
       });
     return () => {
       alive = false;
     };
-  }, [overlayEnabled, base]);
+  }, [overlayEnabled, base, docsVersion]);
 
   const mergedGroups = useMemo(() => mergeDocGroups(overlay), [overlay]);
   const mergedCatalog = useMemo(() => mergeDocCatalog(overlay), [overlay]);
@@ -105,12 +115,25 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
     [mergedCatalog],
   );
   const mergedQuickStartTabs = useMemo(() => mergeQuickStartTabs(overlay), [overlay]);
+  const firstVisibleSlug = mergedCatalog[0]?.slug ?? 'quick-start';
+  const quickStartNavSlug = mergedDocBySlug.has('quick-start') ? 'quick-start' : firstVisibleSlug;
+  const docsCenterNavSlug = mergedDocBySlug.has('multi-device') ? 'multi-device' : firstVisibleSlug;
 
   useEffect(() => {
     const syncRoute = () => {
-      setRoute(
-        parseHashRoute(mergedDocBySlug, overlayStatus === 'loading', overlay?.hiddenDocSlugs),
+      const nextRoute = parseHashRoute(
+        mergedDocBySlug,
+        overlayStatus === 'loading',
+        overlay?.hiddenDocSlugs,
       );
+      setRoute(nextRoute);
+      if (
+        overlayStatus !== 'loading' &&
+        nextRoute.page === 'docs' &&
+        isHiddenDocHash(location.hash, overlay?.hiddenDocSlugs)
+      ) {
+        replaceUrlForHiddenDoc(base, locale, nextRoute.slug);
+      }
       setPerspective(readPerspectiveFromUrl());
     };
     window.addEventListener('hashchange', syncRoute);
@@ -119,7 +142,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
       window.removeEventListener('hashchange', syncRoute);
       window.removeEventListener('popstate', syncRoute);
     };
-  }, [mergedDocBySlug, overlayStatus, overlay?.hiddenDocSlugs]);
+  }, [mergedDocBySlug, overlayStatus, overlay?.hiddenDocSlugs, base, locale]);
 
   useEffect(() => {
     if (overlayStatus === 'loading') return;
@@ -128,10 +151,22 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
       if (resolved !== route.slug && mergedDocBySlug.has(resolved)) {
         setRoute((prev) => ({ ...prev, slug: resolved }));
       } else if (!mergedDocBySlug.has(route.slug)) {
-        setRoute(parseHashRoute(mergedDocBySlug, false, overlay?.hiddenDocSlugs));
+        const nextRoute = parseHashRoute(mergedDocBySlug, false, overlay?.hiddenDocSlugs);
+        setRoute(nextRoute);
+        if (nextRoute.page === 'docs') {
+          replaceUrlForHiddenDoc(base, locale, nextRoute.slug);
+        }
       }
     }
-  }, [overlayStatus, route.page, route.slug, mergedDocBySlug, overlay?.hiddenDocSlugs]);
+  }, [
+    overlayStatus,
+    route.page,
+    route.slug,
+    mergedDocBySlug,
+    overlay?.hiddenDocSlugs,
+    base,
+    locale,
+  ]);
 
   useEffect(() => {
     if (route.page === 'architecture') {
@@ -149,7 +184,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   useEffect(() => {
     if (route.page !== 'docs' || bundle) return;
     let alive = true;
-    fetch(`${base}docs-bundle.json`)
+    fetch(withDocsVersionQuery(`${base}docs-bundle.json`, docsVersion))
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json() as Promise<DocsBundle>;
@@ -163,7 +198,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
     return () => {
       alive = false;
     };
-  }, [route.page, bundle, base]);
+  }, [route.page, bundle, base, docsVersion]);
 
   const navigateHome = useCallback(() => {
     setMobileNavOpen(false);
@@ -186,11 +221,15 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
     (slug: DocSlug, anchor?: string) => {
       setMobileNavOpen(false);
       const resolvedSlug = resolveDocSlugAlias(slug, mergedDocBySlug);
-      const nextHash = `#docs/${slug}${anchor ? `#${anchor}` : ''}`;
+      const missingVisible = overlayStatus !== 'loading' && !mergedDocBySlug.has(resolvedSlug);
+      const targetSlug = missingVisible ? firstVisibleSlug : resolvedSlug;
+      const hashSlug = missingVisible ? targetSlug : slug;
+      const nextAnchor = missingVisible ? undefined : anchor;
+      const nextHash = `#docs/${hashSlug}${nextAnchor ? `#${nextAnchor}` : ''}`;
       history.pushState(null, '', `${base}?lang=${locale}${nextHash}`);
-      setRoute({ page: 'docs', slug: resolvedSlug, archTab: 'layers', anchor });
+      setRoute({ page: 'docs', slug: targetSlug, archTab: 'layers', anchor: nextAnchor });
     },
-    [base, locale, mergedDocBySlug],
+    [base, locale, mergedDocBySlug, overlayStatus, firstVisibleSlug],
   );
 
   const isPendingOverlayDoc =
@@ -207,7 +246,18 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
       ? mergedCatalog[currentDocIndex + 1]
       : undefined;
 
-  const currentMarkdown = currentDoc ? (bundle?.[currentDoc.slug]?.[locale] ?? '') : '';
+  const hasBundleDoc = Boolean(bundle && currentDoc && Object.hasOwn(bundle, currentDoc.slug));
+  const currentMarkdown =
+    hasBundleDoc && currentDoc ? (bundle?.[currentDoc.slug]?.[locale] ?? '') : '';
+  const docMismatchError =
+    bundle && currentDoc && !hasBundleDoc
+      ? formatDocMismatchMessage({
+          slug: currentDoc.slug,
+          isEn,
+          overlayFailed: overlayStatus === 'error',
+          overlayError,
+        })
+      : '';
   const currentDocSourceDir = useMemo(() => {
     const githubPath = currentDoc?.githubPath?.[locale];
     if (!githubPath) return '';
@@ -231,7 +281,6 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
     }
   }, [route, currentMarkdown]);
 
-  const overlayBadge = overlay?.siteBadge?.[locale];
   const sourceHref = currentDoc?.sourceUrl?.[locale]
     ? currentDoc.sourceUrl[locale]
     : currentDoc?.githubPath?.[locale]
@@ -247,154 +296,23 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
 
   return (
     <div className="site-shell">
-      <header className="site-header">
-        <div className="site-header-inner">
-          <div className="site-header-left">
-            {route.page === 'docs' && (
-              <button
-                type="button"
-                className="icon-button mobile-docs-toggle"
-                aria-label={isEn ? 'Toggle documentation sidebar' : '切换文档目录'}
-                onClick={() => setMobileNavOpen((v) => !v)}
-              >
-                <Icon name="list" size={16} />
-              </button>
-            )}
-            <a
-              href={`${base}?lang=${locale}`}
-              className="site-brand"
-              data-testid="site-brand-home"
-              onClick={(e) => {
-                e.preventDefault();
-                navigateHome();
-              }}
-            >
-              <BrandMark size={24} />
-              <strong>AI Pier</strong>
-              <span className="site-badge">MIT</span>
-              {overlayBadge && (
-                <span
-                  className="site-badge-overlay"
-                  data-testid="site-overlay-badge"
-                  title={overlayBadge}
-                >
-                  {overlayBadge}
-                </span>
-              )}
-            </a>
-
-            <nav className="site-nav" aria-label={isEn ? 'Primary navigation' : '主导航'}>
-              <a
-                href={`${base}?lang=${locale}`}
-                data-testid="nav-overview"
-                className={route.page === 'home' ? 'is-active' : undefined}
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigateHome();
-                }}
-              >
-                {isEn ? 'Overview' : '概览'}
-              </a>
-              <a
-                href={`${base}?lang=${locale}#docs/quick-start`}
-                className={
-                  route.page === 'docs' && route.slug === 'quick-start' ? 'is-active' : undefined
-                }
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigateDoc('quick-start');
-                }}
-              >
-                {isEn ? 'Quick Start' : '快速开始'}
-              </a>
-              <a
-                href={`${base}?lang=${locale}#architecture`}
-                data-testid="nav-architecture"
-                className={route.page === 'architecture' ? 'is-active' : undefined}
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigateArchitecture(route.page === 'architecture' ? route.archTab : 'layers');
-                }}
-              >
-                {isEn ? 'Architecture' : '架构总览'}
-              </a>
-              <a
-                href={`${base}?lang=${locale}#docs/multi-device`}
-                className={
-                  route.page === 'docs' && route.slug !== 'quick-start' ? 'is-active' : undefined
-                }
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigateDoc(route.page === 'docs' ? route.slug : 'multi-device');
-                }}
-              >
-                {isEn ? 'Docs' : '文档中心'}
-              </a>
-              <a href={demoHref()} className="site-nav-demo" data-testid="nav-live-demo">
-                <Icon name="sparkles" size={13} />
-                <span>{isEn ? 'Live Demo' : '在线 Demo'}</span>
-              </a>
-              {overlay?.headerLinks?.map((link, idx) => (
-                <a
-                  key={`${idx}-${link.url[locale]}`}
-                  href={link.url[locale]}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="site-nav-ext"
-                  data-testid={`nav-overlay-link-${idx}`}
-                >
-                  {link.label[locale]}
-                </a>
-              ))}
-            </nav>
-          </div>
-
-          <div className="site-header-right">
-            <div
-              className="lang-switch"
-              role="group"
-              aria-label={isEn ? 'Language' : '切换语言'}
-              data-testid="site-locale-switch"
-            >
-              <button
-                type="button"
-                data-testid="site-locale-zh"
-                aria-pressed={locale === 'zh'}
-                onClick={() => setLocale('zh')}
-              >
-                中文
-              </button>
-              <button
-                type="button"
-                data-testid="site-locale-en"
-                aria-pressed={locale === 'en'}
-                onClick={() => setLocale('en')}
-              >
-                EN
-              </button>
-            </div>
-
-            <button
-              type="button"
-              className="icon-button"
-              data-testid="site-theme-toggle"
-              aria-label={theme === 'dark' ? 'Light mode' : 'Dark mode'}
-              onClick={toggleTheme}
-            >
-              <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
-            </button>
-
-            <a
-              className="btn site-gh-btn"
-              href="https://github.com/ai-pier/pier"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              GitHub
-            </a>
-          </div>
-        </div>
-      </header>
+      <DocsHeader
+        base={base}
+        locale={locale}
+        isEn={isEn}
+        theme={theme}
+        route={route}
+        overlay={overlay}
+        quickStartNavSlug={quickStartNavSlug}
+        docsCenterNavSlug={docsCenterNavSlug}
+        demoHref={demoHref}
+        onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
+        onNavigateHome={navigateHome}
+        onNavigateDoc={navigateDoc}
+        onNavigateArchitecture={navigateArchitecture}
+        onSetLocale={setLocale}
+        onToggleTheme={toggleTheme}
+      />
 
       {route.page === 'home' ? (
         <DocsLanding
@@ -416,6 +334,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
           locale={locale}
           activeView={route.archTab}
           overlay={effectiveOverlay}
+          visibleDocBySlug={mergedDocBySlug}
           onSelectView={(tab) => navigateArchitecture(tab)}
           onNavigateHome={navigateHome}
           onNavigateDoc={navigateDoc}
@@ -487,12 +406,24 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
               onOpenArchitecture={navigateArchitecture}
             />
 
-            {bundleError ? (
-              <p role="alert" className="problem">
-                {isEn
-                  ? `Failed to load documentation: ${bundleError}`
-                  : `文档加载失败：${bundleError}`}
-              </p>
+            {bundleError || docMismatchError ? (
+              <div role="alert" className="problem" data-testid="docs-asset-error">
+                <p>
+                  {bundleError
+                    ? isEn
+                      ? `Failed to load documentation: ${bundleError}`
+                      : `文档加载失败：${bundleError}`
+                    : docMismatchError}
+                </p>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="docs-reload-btn"
+                  onClick={() => window.location.reload()}
+                >
+                  {isEn ? 'Reload page' : '刷新页面'}
+                </button>
+              </div>
             ) : !bundle || !currentDoc || imagesBasePending ? (
               <p className="docs-loading">{isEn ? 'Loading documentation…' : '正在加载文档…'}</p>
             ) : (
@@ -503,6 +434,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
                 base={base}
                 sourceDir={currentDocSourceDir}
                 overlay={effectiveOverlay}
+                visibleDocBySlug={mergedDocBySlug}
                 onNavigateDoc={navigateDoc}
               />
             )}

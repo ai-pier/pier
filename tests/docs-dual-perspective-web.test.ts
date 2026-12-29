@@ -431,28 +431,39 @@ test(
     );
     assert.equal(restoredTestId, 'ade-kb-open-overlay', 'Escape must restore focus to trigger');
 
-    // Verify clicking the waiting card body (title area, outside the button) opens the overlay
-    // and Escape restores focus to the card itself
+    // Verify single native button stretched across the entire waiting card (zero nested buttons)
     const waitingCard = desktopPage.getByTestId('ade-kb-card-starlight-approval');
-    assert.equal(
-      await waitingCard.evaluate((el) => getComputedStyle(el).cursor),
-      'pointer',
-      'Waiting approval card must show pointer cursor',
+    const cardA11y = await waitingCard.evaluate((el) => ({
+      outerRole: el.getAttribute('role'),
+      outerTabIndex: el.getAttribute('tabindex'),
+      cursor: getComputedStyle(el).cursor,
+      interactiveCount: el.querySelectorAll('button, [role="button"], a[href]').length,
+    }));
+    assert.equal(cardA11y.outerRole, null, 'Outer card must not have nested role="button"');
+    assert.equal(cardA11y.outerTabIndex, null, 'Outer card must not create a duplicate Tab stop');
+    assert.equal(cardA11y.cursor, 'pointer', 'Waiting approval card must show pointer cursor');
+    assert.equal(cardA11y.interactiveCount, 1, 'Card must contain exactly one native button');
+
+    // Clicking the card title/header area (outside button bounds) activates the stretched native button
+    const titleBox = await waitingCard.locator('.ade-kb-title').boundingBox();
+    assert.ok(titleBox, 'Waiting card title must be visible');
+    await desktopPage.mouse.click(
+      titleBox.x + titleBox.width / 2,
+      titleBox.y + titleBox.height / 2,
     );
-    await waitingCard.locator('.ade-kb-title').click();
     await desktopPage.getByTestId('ade-kb-overlay').waitFor();
     assert.equal(await desktopPage.locator('[role="dialog"]').count(), 1);
     await desktopPage.keyboard.press('Escape');
     await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
     assert.equal(
       await desktopPage.evaluate(() => document.activeElement?.getAttribute('data-testid')),
-      'ade-kb-card-starlight-approval',
-      'Escape after card-body click must restore focus to the card',
+      'ade-kb-open-overlay',
+      'Escape after card-body click must restore focus to the single native card button',
     );
 
-    // Verify keyboard Enter & Space on the focused waiting card both open the dialog
+    // Verify keyboard Enter & Space on the focused native card button both open the dialog
     for (const key of ['Enter', 'Space'] as const) {
-      await waitingCard.focus();
+      await desktopPage.getByTestId('ade-kb-open-overlay').focus();
       await desktopPage.keyboard.press(key);
       await desktopPage.getByTestId('ade-kb-overlay').waitFor();
       assert.equal(await desktopPage.locator('[role="dialog"]').count(), 1);
@@ -460,8 +471,8 @@ test(
       await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
       assert.equal(
         await desktopPage.evaluate(() => document.activeElement?.getAttribute('data-testid')),
-        'ade-kb-card-starlight-approval',
-        `Escape after keyboard ${key} must restore focus to the card`,
+        'ade-kb-open-overlay',
+        `Escape after keyboard ${key} must restore focus to the card button`,
       );
     }
 

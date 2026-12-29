@@ -1,5 +1,6 @@
 import { buildHtmlRuntime } from '@ai-pier/react/build-html-runtime';
 import { build } from 'esbuild';
+import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -125,11 +126,20 @@ try {
         en: await readFile(join(repoRoot, files.en), 'utf8'),
       };
     }
+    let docsOverlayJson = '';
     if (docsOverlay) {
       Object.assign(docsBundle, docsOverlay.extraBundle);
-      await writeFile(staging + '/docs-overlay.json', JSON.stringify(docsOverlay.manifest));
+      docsOverlayJson = JSON.stringify(docsOverlay.manifest);
+      await writeFile(staging + '/docs-overlay.json', docsOverlayJson);
     }
-    await writeFile(staging + '/docs-bundle.json', JSON.stringify(docsBundle));
+    const docsBundleJson = JSON.stringify(docsBundle);
+    await writeFile(staging + '/docs-bundle.json', docsBundleJson);
+    const docsVersion = createHash('sha256')
+      .update(docsBundleJson)
+      .update('\0')
+      .update(docsOverlayJson)
+      .digest('hex')
+      .slice(0, 12);
     await emitMachineReadableDocs({
       staging,
       basePrefix,
@@ -148,17 +158,20 @@ try {
         .replace(/"/g, '&quot;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
-    const portalMeta = docsOverlay
-      ? [
-          baseMeta,
-          `<meta name="pier-docs-overlay" content="1" />`,
-          ...(docsOverlay.manifest?.imagesBaseUrl
-            ? [
-                `<meta name="pier-images-base" content="${escapeMetaAttr(docsOverlay.manifest.imagesBaseUrl)}" />`,
-              ]
-            : []),
-        ].join('\n    ')
-      : baseMeta;
+    const portalMeta = [
+      baseMeta,
+      `<meta name="pier-docs-version" content="${docsVersion}" />`,
+      ...(docsOverlay
+        ? [
+            `<meta name="pier-docs-overlay" content="1" />`,
+            ...(docsOverlay.manifest?.imagesBaseUrl
+              ? [
+                  `<meta name="pier-images-base" content="${escapeMetaAttr(docsOverlay.manifest.imagesBaseUrl)}" />`,
+                ]
+              : []),
+          ]
+        : []),
+    ].join('\n    ');
     const portalHtml = page(
       'src/docs-site/main.tsx',
       'src/docs-site/docs.css',

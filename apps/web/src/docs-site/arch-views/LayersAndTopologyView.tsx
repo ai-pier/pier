@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { Icon } from '../../Icon.tsx';
 import type { UiLocale } from '../../i18n.tsx';
-import type { DocSlug } from '../catalog.ts';
+import { docBySlug, type DocNavItem, type DocSlug } from '../catalog.ts';
 import { archLayers, officialPlugins } from '../arch-data-layers.ts';
 import { topologyFlowHops, topologyNodes } from '../arch-data-topology.ts';
 import type {
@@ -123,15 +123,57 @@ export function LayersCanvas({
   );
 }
 
+function ArchDocAction({
+  slug,
+  label,
+  locale,
+  visibleDocBySlug,
+  onNavigateDoc,
+}: {
+  slug: DocSlug;
+  label: string;
+  locale: UiLocale;
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>;
+  onNavigateDoc: (slug: DocSlug) => void;
+}) {
+  if (!visibleDocBySlug || visibleDocBySlug.has(slug)) {
+    return (
+      <button
+        type="button"
+        className="btn arch-doc-link-btn"
+        data-testid="arch-doc-link-btn"
+        onClick={() => onNavigateDoc(slug)}
+      >
+        <span>{label}</span>
+      </button>
+    );
+  }
+  const ghPath = docBySlug.get(slug)?.githubPath?.[locale];
+  if (!ghPath) return null;
+  return (
+    <a
+      className="btn arch-doc-link-btn"
+      data-testid="arch-doc-external-link"
+      href={`https://github.com/ai-pier/pier/blob/main/${ghPath}`}
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      <span>{label.replace(/→\s*$/, '↗')}</span>
+    </a>
+  );
+}
+
 export function LayerInspector({
   locale,
   layer,
   selectedPackageId,
+  visibleDocBySlug,
   onNavigateDoc,
 }: {
   locale: UiLocale;
   layer: ArchLayerItem;
   selectedPackageId: string | null;
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>;
   onNavigateDoc: (slug: DocSlug) => void;
 }) {
   const isEn = locale === 'en';
@@ -197,13 +239,13 @@ export function LayerInspector({
       )}
 
       <div className="arch-inspector-footer">
-        <button
-          type="button"
-          className="btn arch-doc-link-btn"
-          onClick={() => onNavigateDoc(layer.docSlug)}
-        >
-          <span>{layer.docLabel[locale]}</span>
-        </button>
+        <ArchDocAction
+          slug={layer.docSlug}
+          label={layer.docLabel[locale]}
+          locale={locale}
+          visibleDocBySlug={visibleDocBySlug}
+          onNavigateDoc={onNavigateDoc}
+        />
       </div>
     </div>
   );
@@ -367,10 +409,12 @@ export function TopologyCanvas({
 export function TopologyInspector({
   locale,
   node,
+  visibleDocBySlug,
   onNavigateDoc,
 }: {
   locale: UiLocale;
   node: TopologyNode;
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>;
   onNavigateDoc: (slug: DocSlug) => void;
 }) {
   const isEn = locale === 'en';
@@ -427,13 +471,13 @@ export function TopologyInspector({
       </section>
 
       <div className="arch-inspector-footer">
-        <button
-          type="button"
-          className="btn arch-doc-link-btn"
-          onClick={() => onNavigateDoc(node.docSlug)}
-        >
-          <span>{node.docLabel[locale]}</span>
-        </button>
+        <ArchDocAction
+          slug={node.docSlug}
+          label={node.docLabel[locale]}
+          locale={locale}
+          visibleDocBySlug={visibleDocBySlug}
+          onNavigateDoc={onNavigateDoc}
+        />
       </div>
     </div>
   );

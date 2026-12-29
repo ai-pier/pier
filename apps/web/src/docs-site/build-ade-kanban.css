@@ -117,11 +117,23 @@
 }
 
 .ade-kb-card.is-clickable {
+  position: relative;
   cursor: pointer;
   transition:
     border-color 140ms ease,
     box-shadow 140ms ease,
     transform 140ms ease;
+}
+
+.ade-kb-card.is-clickable .ade-kb-approve-btn {
+  position: static;
+}
+
+.ade-kb-card.is-clickable .ade-kb-approve-btn::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
 }
 
 .ade-kb-card.is-clickable:hover {
@@ -134,11 +146,15 @@
   border-color: var(--tone-attention);
 }
 
-.ade-kb-card.is-clickable:focus-visible {
+.ade-kb-card.is-clickable:has(.ade-kb-approve-btn:focus-visible) {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-color: var(--accent);
   box-shadow: var(--shadow-sm);
+}
+
+.ade-kb-card.is-clickable .ade-kb-approve-btn:focus-visible {
+  outline: none;
 }
 
 .ade-kb-card-top {

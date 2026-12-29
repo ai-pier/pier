@@ -4,8 +4,10 @@ import type { UiLocale } from '../i18n.tsx';
 import { Icon } from '../Icon.tsx';
 import type { ThemeMode } from '../orchestration.ts';
 import {
+  docBySlug,
   mdFilenameToSlug,
   resolveDocImageUrl,
+  type DocNavItem,
   type DocSlug,
   type DocsOverlayManifest,
 } from './catalog.ts';
@@ -107,6 +109,7 @@ export function resolveHref(
   rawHref: string,
   onNavigateDoc: (slug: DocSlug, hash?: string) => void,
   sourceDir = '',
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>,
 ): { href: string; external: boolean; onClick?: (e: React.MouseEvent) => void } {
   const href = rawHref.trim();
   if (/^https?:\/\//i.test(href)) {
@@ -127,13 +130,26 @@ export function resolveHref(
   const filename = pathPart.split('/').pop() ?? '';
   const mapped = mdFilenameToSlug[filename];
   if (mapped) {
+    if (!visibleDocBySlug || visibleDocBySlug.has(mapped)) {
+      return {
+        href: `#docs/${mapped}${hashPart ? `#${hashPart}` : ''}`,
+        external: false,
+        onClick: (e) => {
+          e.preventDefault();
+          onNavigateDoc(mapped, hashPart);
+        },
+      };
+    }
+    const hiddenDoc = docBySlug.get(mapped);
+    const isEnFile = filename.endsWith('.en.md') || filename === 'architecture.md';
+    const ghPath = hiddenDoc?.githubPath
+      ? isEnFile
+        ? hiddenDoc.githubPath.en
+        : hiddenDoc.githubPath.zh
+      : resolveDocRelativePath(sourceDir, pathPart);
     return {
-      href: `#docs/${mapped}${hashPart ? `#${hashPart}` : ''}`,
-      external: false,
-      onClick: (e) => {
-        e.preventDefault();
-        onNavigateDoc(mapped, hashPart);
-      },
+      href: `https://github.com/ai-pier/pier/blob/main/${ghPath}${hashPart ? `#${hashPart}` : ''}`,
+      external: true,
     };
   }
   const cleanRel = resolveDocRelativePath(sourceDir, pathPart);
@@ -187,10 +203,11 @@ interface InlineRenderCtx {
   onZoomImage: (src: string, alt: string) => void;
   resolveImageSrc: (rawSrc: string) => string;
   sourceDir: string;
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>;
 }
 
 function renderInline(text: string, ctx: InlineRenderCtx, keyPrefix = 'in'): ReactNode[] {
-  const { onNavigateDoc, locale, onZoomImage, resolveImageSrc, sourceDir } = ctx;
+  const { onNavigateDoc, locale, onZoomImage, resolveImageSrc, sourceDir, visibleDocBySlug } = ctx;
   const nodes: ReactNode[] = [];
   const pattern =
     /(`[^`]+`|<(https?:\/\/[^\s<>]+)>|!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*|(?<![\p{L}\p{N}_])_((?:[^_\n]|(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}]))+)_(?![\p{L}\p{N}_]))/gu;
@@ -223,7 +240,7 @@ function renderInline(text: string, ctx: InlineRenderCtx, keyPrefix = 'in'): Rea
       }
     } else if (token.startsWith('[')) {
       const label = match[5];
-      const target = resolveHref(match[6], onNavigateDoc, sourceDir);
+      const target = resolveHref(match[6], onNavigateDoc, sourceDir, visibleDocBySlug);
       nodes.push(
         <a
           key={key}
@@ -280,6 +297,7 @@ export function MarkdownView({
   base,
   sourceDir = '',
   overlay = null,
+  visibleDocBySlug,
   onNavigateDoc,
 }: {
   markdown: string;
@@ -288,6 +306,7 @@ export function MarkdownView({
   base?: string;
   sourceDir?: string;
   overlay?: DocsOverlayManifest | null;
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>;
   onNavigateDoc(slug: DocSlug, hash?: string): void;
 }) {
   const [lightboxMedia, setLightboxMedia] = useState<LightboxMedia | null>(null);
@@ -307,6 +326,7 @@ export function MarkdownView({
     onZoomImage: openImageLightbox,
     resolveImageSrc,
     sourceDir,
+    visibleDocBySlug,
   };
 
   const lines = markdown.split(/\r?\n/);

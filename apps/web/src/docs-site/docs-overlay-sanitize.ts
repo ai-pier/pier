@@ -1,6 +1,7 @@
 import type { UiLocale } from '../i18n.tsx';
 import type { DocGroup, DocGroupId, DocSlug, QuickStartTab } from './catalog.ts';
 import {
+  BUILTIN_DOC_SLUG_SET,
   sanitizeHiddenDocSlugs,
   sanitizeLandingOverrides,
   type OverlayLandingOverrides,
@@ -558,12 +559,18 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     }
   }
   const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
-  const hiddenDocSlugs = sanitizeHiddenDocSlugs(input.hiddenDocSlugs);
+  const extraDocSlugSet = new Set(extraDocs.map((doc) => doc.slug));
+  const hiddenDocSlugs = sanitizeHiddenDocSlugs(input.hiddenDocSlugs, extraDocSlugSet);
+  const hiddenDocSlugSet = new Set(hiddenDocSlugs ?? []);
+  const visibleDocSlugs = new Set<string>([
+    ...[...BUILTIN_DOC_SLUG_SET].filter((slug) => !hiddenDocSlugSet.has(slug)),
+    ...extraDocSlugSet,
+  ]);
   const headerLinks = sanitizeHeaderLinks(input.headerLinks);
   const liveWorkbenchOverlay = sanitizeLiveWorkbenchOverlay(input.liveWorkbenchOverlay);
   const demoChannelTab = sanitizeDemoChannelTab(input.demoChannelTab);
   const trustCardNotes = sanitizeTrustCardNotes(input.trustCardNotes);
-  const landingOverrides = sanitizeLandingOverrides(input.landingOverrides);
+  const landingOverrides = sanitizeLandingOverrides(input.landingOverrides, visibleDocSlugs);
 
   return {
     ...(siteBadge ? { siteBadge } : {}),
