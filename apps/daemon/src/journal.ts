@@ -45,7 +45,7 @@ import {
   callerContextFromScope,
   createInFlightSnapshot,
   isLiveSqliteSubmittedOwner,
-  querySqliteActiveSend,
+  querySqliteVerifiedActiveSend,
   resolveContendedDispatchError,
   type ActiveSendSnapshot,
 } from './storage/send-in-progress.ts';
@@ -787,7 +787,7 @@ export class SendJournal extends SqliteJournalAccess {
     if (!lock) {
       throw resolveContendedDispatchError({
         inProcessActive: this.inFlightSessionOps.get(session),
-        persistedActive: querySqliteActiveSend(this.db, session),
+        persistedActive: querySqliteVerifiedActiveSend(this.db, session, this.isActive),
         requestId: id,
         digest,
         caller,
@@ -796,7 +796,7 @@ export class SendJournal extends SqliteJournalAccess {
     let inFlightSnapshot: ActiveSendSnapshot | undefined;
     try {
       this.settleUnowned(session);
-      const activeOther = querySqliteActiveSend(this.db, session, id);
+      const activeOther = querySqliteVerifiedActiveSend(this.db, session, this.isActive, id);
       if (activeOther) throw buildSendInProgressError(activeOther, caller);
       let claimToken = this.claimSend(id, session, digest, scope);
       if (!claimToken) {
@@ -804,7 +804,10 @@ export class SendJournal extends SqliteJournalAccess {
         if (recalled) return recalled;
         claimToken = this.claimSend(id, session, digest, scope);
         if (!claimToken) {
-          throw buildSendInProgressError(querySqliteActiveSend(this.db, session, id), caller);
+          throw buildSendInProgressError(
+            querySqliteVerifiedActiveSend(this.db, session, this.isActive, id),
+            caller,
+          );
         }
       }
       // Publish in-flight snapshot ONLY after claimSend() durably claims this operation.

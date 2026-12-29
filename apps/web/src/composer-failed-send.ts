@@ -1,6 +1,12 @@
 import { PierClientError } from '@ai-pier/sdk';
 import { discardImages } from './draft-images.ts';
-import { CLEARED_REQUEST_ENVELOPE, EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
+import {
+  CLEARED_REQUEST_ENVELOPE,
+  EMPTY_REQUEST_ENVELOPE,
+  readDraftPendingReconciles,
+  removePendingReconcile,
+  upsertPendingReconcile,
+} from './draft-schema.ts';
 import { writeComposerDraft } from './draft-events.ts';
 import {
   getDraftStorageNamespace,
@@ -416,29 +422,29 @@ export function markPendingReconcileUnknown(
 ): void {
   if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
-  if (current.pendingReconcile?.requestId !== requestId) return;
+  const list = readDraftPendingReconciles(current);
+  const existing = list.find((item) => item.requestId === requestId);
+  if (!existing) return;
   const trimmed = errorMessage?.trim() || undefined;
-  if (
-    current.pendingReconcile.state === 'unknown' &&
-    current.pendingReconcile.errorMessage === trimmed
-  ) {
+  if (existing.state === 'unknown' && existing.errorMessage === trimmed) {
     return;
   }
   safeWriteComposerDraft(
     id,
     {
       ...current,
-      pendingReconcile: {
-        ...current.pendingReconcile,
+      pendingReconcile: undefined,
+      pendingReconciles: upsertPendingReconcile(list, {
+        ...existing,
         state: 'unknown',
         ...(trimmed ? { errorMessage: trimmed } : {}),
-      },
+      }),
     },
     'pendingReconcile unknown state',
   );
 }
 
-/** Clear an independent cancelled-request reconciliation marker without touching the user's draft. */
+/** Clear one independent cancelled-request reconciliation entry by exact requestId without touching other entries or the user's draft. */
 export function clearPendingReconcile(
   id: string,
   requestId: string,
@@ -446,12 +452,14 @@ export function clearPendingReconcile(
 ): void {
   if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
-  if (current.pendingReconcile?.requestId !== requestId) return;
+  const list = readDraftPendingReconciles(current);
+  if (!list.some((item) => item.requestId === requestId)) return;
   safeWriteComposerDraft(
     id,
     {
       ...current,
       pendingReconcile: undefined,
+      pendingReconciles: removePendingReconcile(list, requestId),
     },
     'pendingReconcile cleanup',
   );

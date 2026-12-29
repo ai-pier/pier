@@ -7,7 +7,13 @@ import {
 } from '@ai-pier/core';
 import type { DraftImage } from './draft-images.ts';
 import type { PersistedDraftAttachment } from './draft-attachments.ts';
-import { CLEARED_REQUEST_ENVELOPE, EMPTY_REQUEST_ENVELOPE, type Draft } from './draft-schema.ts';
+import {
+  CLEARED_REQUEST_ENVELOPE,
+  EMPTY_REQUEST_ENVELOPE,
+  readDraftPendingReconciles,
+  upsertPendingReconcile,
+  type Draft,
+} from './draft-schema.ts';
 import { combineDraftText } from './draft-events.ts';
 import { computeDraftContentSignature } from './send-in-progress-details.ts';
 
@@ -504,11 +510,12 @@ export function buildRestoredComposerDraft(
     const preview = payload.text.trim().slice(0, 120);
     return {
       ...current,
-      pendingReconcile: {
+      pendingReconcile: undefined,
+      pendingReconciles: upsertPendingReconcile(readDraftPendingReconciles(current), {
         requestId: payload.requestId,
         at: Date.now(),
         ...(preview ? { textPreview: preview } : {}),
-      },
+      }),
     };
   }
 

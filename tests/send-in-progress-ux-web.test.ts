@@ -129,8 +129,12 @@ test('frontend unit: sameOperation delivery_unknown, recovery state machine, non
   assert.equal(afterUnknown.needsVerification, true);
   assert.equal(afterUnknown.canConfirmUndelivered, true);
 
-  // 4. P1-2: Cancelling in-flight send when composer already has a newer unrelated draft NEVER merges or binds requestId
-  const currentWithNewDraft: Draft = { text: 'new unrelated draft' };
+  // 4. P1-2 & P1-E1: Cancelling in-flight send when composer already has a newer unrelated draft NEVER merges or binds requestId,
+  //    and consecutive cancellations preserve earlier unacknowledged unknown records by requestId.
+  const currentWithNewDraft: Draft = {
+    text: 'new unrelated draft',
+    pendingReconciles: [{ requestId: 'req-earlier-unknown', at: 1000, state: 'unknown' }],
+  };
   const afterCancel = buildRestoredComposerDraft(
     currentWithNewDraft,
     { requestId: 'req-cancelled-orig', text: 'review-original' },
@@ -138,7 +142,10 @@ test('frontend unit: sameOperation delivery_unknown, recovery state machine, non
   );
   assert.equal(afterCancel.text, 'new unrelated draft');
   assert.equal(afterCancel.requestId, undefined);
-  assert.equal(afterCancel.pendingReconcile?.requestId, 'req-cancelled-orig');
+  assert.deepEqual(
+    afterCancel.pendingReconciles?.map((item) => item.requestId),
+    ['req-earlier-unknown', 'req-cancelled-orig'],
+  );
 
   const cancelled = buildCancelledInProgressFailedSend(
     { kind: 'message', recordedAt: new Date(Date.now() - 12_000).toISOString() },
@@ -344,40 +351,128 @@ test(
     );
     await replyInput.fill('');
 
-    // ---- Scenario 2b (P1-E): Independent cancelled reconcile turns `unknown` -> keeps user's new draft AND persists verification alert across reload ----
+    // ---- Scenario 2b (P1-E1): Cancel A (-> unknown, left open) -> Send B -> type draft C -> Cancel B (B completes) -> reload -> A's unknown alert AND draft C survive ----
     holdNextSend = true;
-    await replyInput.fill('cancelled-will-become-unknown');
+    await replyInput.fill('cancelled-A-becomes-unknown');
     await sendBtn.click();
     await cancelBtn.waitFor();
-    await replyInput.fill('new unrelated draft kept across unknown');
+    await replyInput.fill('message-B-will-succeed');
     await cancelBtn.click();
     await banner.waitFor();
-    rejectHeldSend!(new PierError('delivery_unknown', '断连未收到最终回执', 502));
-    const independentUnknownAlert = page.getByTestId('pending-reconcile-unknown-alert');
-    await independentUnknownAlert.waitFor();
+    rejectHeldSend!(new PierError('delivery_unknown', 'A 断连未收到最终回执', 502));
+    const independentUnknownAlerts = page.getByTestId('pending-reconcile-unknown-alert');
+    await independentUnknownAlerts.first().waitFor();
+    const unknownRequestIdA = await independentUnknownAlerts
+      .first()
+      .getAttribute('data-request-id');
+    assert.ok(unknownRequestIdA, 'expected requestId on unknown alert for A');
     assert.equal(
-      (await replyInput.textContent())?.trim(),
-      'new unrelated draft kept across unknown',
-      'independent unknown reconciliation MUST NOT touch user new draft',
+      await banner.count(),
+      0,
+      'submitted banner must not coexist with unknown alert for A',
     );
-    await page.getByTestId('pending-reconcile-check').waitFor();
-    // Reload page -> both user's new draft and independent unknown verification alert persist!
+
+    // Now send B (leaving A's unknown alert unacknowledged!), type draft C, cancel B, and let B complete
+    holdNextSend = true;
+    await sendBtn.click();
+    await cancelBtn.waitFor();
+    await replyInput.fill('draft-C-must-stay-intact');
+    await cancelBtn.click();
+    await banner.waitFor();
+    releaseHeldSend!();
+    await banner.waitFor({ state: 'hidden' });
+
+    // Reload page -> A's unknown verification alert MUST still be present, AND draft C MUST be untouched!
     await page.reload();
-    await independentUnknownAlert.waitFor();
+    await independentUnknownAlerts.first().waitFor();
     assert.equal(
-      (await replyInput.textContent())?.trim(),
-      'new unrelated draft kept across unknown',
-      'user new draft must survive reload alongside independent unknown alert',
+      await independentUnknownAlerts.first().getAttribute('data-request-id'),
+      unknownRequestIdA,
+      'earlier unacknowledged unknown alert A must survive consecutive cancel+completion of B across reload',
     );
-    // Explicitly dismiss independent unknown alert -> clears alert while preserving user's new draft
-    await page.getByTestId('pending-reconcile-dismiss').click();
-    await independentUnknownAlert.waitFor({ state: 'hidden' });
     assert.equal(
       (await replyInput.textContent())?.trim(),
-      'new unrelated draft kept across unknown',
-      'dismissing independent unknown alert MUST preserve user new draft',
+      'draft-C-must-stay-intact',
+      'user draft C must survive reload alongside unknown alert A',
+    );
+    await page.getByTestId('pending-reconcile-dismiss').click();
+    await independentUnknownAlerts.first().waitFor({ state: 'hidden' });
+    assert.equal(
+      (await replyInput.textContent())?.trim(),
+      'draft-C-must-stay-intact',
+      'dismissing unknown alert A MUST preserve user draft C',
     );
     await replyInput.fill('');
+
+    // ---- Scenario 2c (P1-E2): Operation lookup returns `submitted` first, then 409 `delivery_unknown` -> strictly renders ONLY unknown alert (0 submitted banners), persists across reload ----
+    let simulated409ReqId: string | undefined;
+    let simulated409Hits = 0;
+    const opRouteHandler = async (route: import('playwright').Route) => {
+      const url = route.request().url();
+      const match = url.match(/\/api\/operations\/([0-9a-f-]+)$/i);
+      if (match) {
+        const reqId = match[1]!;
+        if (!simulated409ReqId) simulated409ReqId = reqId;
+        if (reqId === simulated409ReqId) {
+          simulated409Hits += 1;
+          if (simulated409Hits === 1) {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                requestId: reqId,
+                sessionId: publicId,
+                cwd: state,
+                kind: 'message',
+                recordedAt: new Date().toISOString(),
+                state: 'submitted',
+              }),
+            });
+            return;
+          }
+          await route.fulfill({
+            status: 409,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: {
+                code: 'delivery_unknown',
+                message: '远端节点失联，投递结果待核对',
+              },
+            }),
+          });
+          return;
+        }
+      }
+      await route.continue();
+    };
+    await page.route('**/api/operations/*', opRouteHandler);
+    try {
+      holdNextSend = true;
+      await replyInput.fill('cancelled-transitions-to-409-delivery-unknown');
+      await sendBtn.click();
+      await cancelBtn.waitFor();
+      await replyInput.fill('draft-during-409-transition');
+      await cancelBtn.click();
+      // Poll #1 returns 200 submitted -> shows submitted banner; Poll #2 (1s later) returns 409 delivery_unknown
+      await independentUnknownAlerts.first().waitFor({ timeout: 8000 });
+      assert.equal(
+        await banner.count(),
+        0,
+        'stale cached submitted banner MUST NOT coexist with 409 delivery_unknown alert',
+      );
+      assert.equal((await replyInput.textContent())?.trim(), 'draft-during-409-transition');
+      await page.reload();
+      await independentUnknownAlerts.first().waitFor();
+      assert.equal(await banner.count(), 0);
+      assert.equal((await replyInput.textContent())?.trim(), 'draft-during-409-transition');
+      await page.getByTestId('pending-reconcile-dismiss').click();
+      await independentUnknownAlerts.first().waitFor({ state: 'hidden' });
+      assert.equal((await replyInput.textContent())?.trim(), 'draft-during-409-transition');
+    } finally {
+      await page.unroute('**/api/operations/*', opRouteHandler);
+      releaseHeldSend?.();
+      await replyInput.fill('');
+    }
 
     // ---- Scenario 3 (P1-6): Submitted transitions to `unknown` -> immediately flips to standard recovery alert even after reload ----
     holdNextSend = true;

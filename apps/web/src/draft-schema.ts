@@ -101,8 +101,10 @@ export interface Draft {
   requestId?: string;
   /** Normalized content signature of the draft bound to `requestId`, guarding user edits on settle. */
   requestDraftSignature?: string;
-  /** Cancelled in-flight request reconciled independently when the user already typed a new draft. */
+  /** Legacy single-slot cancelled request (read-compatible, migrated into `pendingReconciles`). */
   pendingReconcile?: PendingReconcileRecord;
+  /** Cancelled in-flight requests reconciled independently by `requestId` when user has a new draft. */
+  pendingReconciles?: PendingReconcileRecord[];
   forkRequestId?: string;
   requestSettings?: ReplySettings | null;
   requestDelivery?: TurnDelivery;
@@ -241,6 +243,46 @@ export function parsePendingReconcile(input: unknown): PendingReconcileRecord | 
   };
 }
 
+const MAX_PENDING_RECONCILES = 20;
+
+export function parsePendingReconciles(
+  listInput: unknown,
+  legacySingleInput?: unknown,
+): PendingReconcileRecord[] | undefined {
+  const byId = new Map<string, PendingReconcileRecord>();
+  const legacy = parsePendingReconcile(legacySingleInput);
+  if (legacy) byId.set(legacy.requestId, legacy);
+  if (Array.isArray(listInput)) {
+    for (const item of listInput) {
+      const parsed = parsePendingReconcile(item);
+      if (parsed) byId.set(parsed.requestId, parsed);
+    }
+  }
+  if (!byId.size) return undefined;
+  return [...byId.values()].slice(-MAX_PENDING_RECONCILES);
+}
+
+export function readDraftPendingReconciles(draft: Draft): readonly PendingReconcileRecord[] {
+  if (draft.pendingReconciles?.length) return draft.pendingReconciles;
+  return draft.pendingReconcile ? [draft.pendingReconcile] : [];
+}
+
+export function upsertPendingReconcile(
+  current: readonly PendingReconcileRecord[],
+  entry: PendingReconcileRecord,
+): PendingReconcileRecord[] {
+  const filtered = current.filter((item) => item.requestId !== entry.requestId);
+  return [...filtered, entry].slice(-MAX_PENDING_RECONCILES);
+}
+
+export function removePendingReconcile(
+  current: readonly PendingReconcileRecord[],
+  requestId: string,
+): PendingReconcileRecord[] | undefined {
+  const next = current.filter((item) => item.requestId !== requestId);
+  return next.length ? next : undefined;
+}
+
 export function parseDraftRecord(raw: string): Draft | undefined {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -279,7 +321,7 @@ export function parseDraftRecord(raw: string): Draft | undefined {
         requestId && typeof parsed.requestDraftSignature === 'string'
           ? parsed.requestDraftSignature
           : undefined,
-      pendingReconcile: parsePendingReconcile(parsed.pendingReconcile),
+      pendingReconciles: parsePendingReconciles(parsed.pendingReconciles, parsed.pendingReconcile),
       forkRequestId:
         typeof parsed.forkRequestId === 'string' && parsed.forkRequestId.trim()
           ? parsed.forkRequestId
@@ -333,7 +375,8 @@ export function hasDraftContent(draft: Draft): boolean {
     draft.mentions?.length ||
     draft.settings ||
     draft.failedSend ||
-    draft.pendingReconcile,
+    draft.pendingReconcile ||
+    draft.pendingReconciles?.length,
   );
 }
 

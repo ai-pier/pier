@@ -182,9 +182,12 @@ export function buildSendInProgressError(
   caller: ActiveOperationCallerContext,
   nowMs = Date.now(),
 ): PierError {
+  if (!active) {
+    return new PierError(SEND_IN_PROGRESS_CODE, '这段会话正在处理另一次操作', 409);
+  }
   const details = buildActiveOperationDetails(active, caller, {
     sameOperation: false,
-    inFlight: Boolean(active),
+    inFlight: true,
     nowMs,
   });
   return new PierError(
@@ -264,25 +267,35 @@ export function isLivePostgresSubmittedOwner(input: {
   return Number.isFinite(expiresAt) && expiresAt > nowMs;
 }
 
-export function querySqliteActiveSend(
+/**
+ * Return a SQLite `submitted` row ONLY when the live broker probe confirms it is actively
+ * owned (`isActive(row.id) === true`). Unverified historical/cross-instance rows MUST NEVER
+ * be surfaced as `inFlight: true` or expose an orphan `operationId`.
+ */
+export function querySqliteVerifiedActiveSend(
   db: DatabaseSync,
   session: string,
+  isActive?: (requestId: string) => boolean,
   excludeId?: string,
 ): ActiveSendSnapshot | undefined {
-  const row = (
+  if (!isActive) return undefined;
+  const rows = (
     excludeId !== undefined
       ? db
           .prepare(
-            "SELECT id,kind,created,delivery_mode,principal_id,digest FROM sends WHERE session=? AND state='submitted' AND id<>? ORDER BY created DESC LIMIT 1",
+            "SELECT id,kind,created,delivery_mode,principal_id,digest FROM sends WHERE session=? AND state='submitted' AND id<>? ORDER BY created DESC",
           )
-          .get(session, excludeId)
+          .all(session, excludeId)
       : db
           .prepare(
-            "SELECT id,kind,created,delivery_mode,principal_id,digest FROM sends WHERE session=? AND state='submitted' ORDER BY created DESC LIMIT 1",
+            "SELECT id,kind,created,delivery_mode,principal_id,digest FROM sends WHERE session=? AND state='submitted' ORDER BY created DESC",
           )
-          .get(session)
-  ) as ActiveRowFields | undefined;
-  return row ? activeSendSnapshotFromRow(row.id, row) : undefined;
+          .all(session)
+  ) as ActiveRowFields[];
+  for (const row of rows) {
+    if (isActive(row.id)) return activeSendSnapshotFromRow(row.id, row);
+  }
+  return undefined;
 }
 
 export async function queryPostgresActiveSend(

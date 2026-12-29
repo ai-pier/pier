@@ -73,7 +73,7 @@ export function Composer(props: ComposerProps) {
     forceResend,
     sendAsQueued,
     activeFailedSend,
-    pendingReconcileUnknown,
+    pendingReconcileUnknowns,
     inFlightActive,
     needsVerification,
     dismissFailedSend,
@@ -225,14 +225,15 @@ export function Composer(props: ComposerProps) {
               onReloaded={() => setForkError('')}
             />
           )}
-          {pendingReconcileUnknown && (
+          {pendingReconcileUnknowns.map((notice) => (
             <PendingReconcileUnknownAlert
+              key={notice.requestId}
               client={client}
               sessionId={id}
-              notice={pendingReconcileUnknown}
+              notice={notice}
               isEn={isEn}
             />
-          )}
+          ))}
           {showConflict ? (
             <SettingsConflictRecovery
               decision={conflictDecision}

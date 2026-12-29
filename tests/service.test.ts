@@ -475,11 +475,9 @@ test('two independent services serialize concurrent sends per original and persi
     (error: unknown) => {
       assert.equal((error as PierError).code, 'send_in_progress');
       assert.equal((error as PierError).status, 409);
-      const details = (error as PierError).details as
-        | { activeOperation?: { operationId?: string; sameOperation?: boolean } }
-        | undefined;
-      assert.equal(details?.activeOperation?.sameOperation, false);
-      assert.equal(details?.activeOperation?.operationId, requestId);
+      // Cross-instance SQLite has no verified live-owner probe: MUST NOT fabricate
+      // `inFlight: true` or expose an unverified historical `operationId`.
+      assert.equal((error as PierError).details, undefined);
       return true;
     },
   );

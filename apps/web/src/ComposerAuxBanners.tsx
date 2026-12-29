@@ -223,7 +223,12 @@ export function PendingReconcileUnknownAlert({
     ? `Previously cancelled send needs verification (request ${shortId}): ${notice.message}. Please check the transcript — your current draft is untouched.`
     : `此前取消的发送结果待核对（请求 ${shortId}）：${notice.message}。请先核对原会话记录，当前输入框中的新草稿不受影响。`;
   return (
-    <div role="alert" className="problem" data-testid="pending-reconcile-unknown-alert">
+    <div
+      role="alert"
+      className="problem"
+      data-testid="pending-reconcile-unknown-alert"
+      data-request-id={notice.requestId}
+    >
       <div className="problem-with-diagnostic">
         <span>{summary}</span>
         <DiagnosticCopyButton

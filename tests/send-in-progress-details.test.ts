@@ -282,7 +282,7 @@ test('SQLite and PGlite journals emit backward-compatible 409 delivery_unknown (
 });
 
 test('P1-3 regression: unverified pre-claim contention and orphaned expired Postgres submitted rows never fabricate sameOperation/inFlight', async () => {
-  // 1. Pre-claim contention without verified digest cannot fabricate sameOperation: true
+  // 1. Pre-claim contention without verified digest cannot fabricate sameOperation: true or inFlight: true
   const unverified = resolveContendedDispatchError({
     inProcessActive: undefined,
     persistedActive: { id: 'req-1', kind: 'message', deliveryMode: 'steer' },
@@ -291,10 +291,7 @@ test('P1-3 regression: unverified pre-claim contention and orphaned expired Post
     caller: { requestId: 'req-1', isAdmin: true },
   });
   assert.equal(unverified.code, 'send_in_progress');
-  assert.equal(
-    parseSendInProgressDetails(unverified.details)?.activeOperation.sameOperation,
-    false,
-  );
+  assert.equal(unverified.details, undefined);
 
   // 2. Same-process contention with mismatched digest throws 409 request_conflict
   const mismatch = resolveContendedDispatchError({
@@ -971,10 +968,7 @@ test('P1-C & P1-D regression: pre-claim lock contention never fabricates sameOpe
         assert.ok(error instanceof PierError);
         assert.equal(error.code, 'send_in_progress');
         assert.equal(isSameOperationInFlightDetails(error.details), false);
-        assert.equal(
-          parseSendInProgressDetails(error.details)?.activeOperation.sameOperation,
-          false,
-        );
+        assert.equal(error.details, undefined);
         return true;
       },
     );
@@ -1056,8 +1050,32 @@ test('P1-C & P1-D regression: pre-claim lock contention never fabricates sameOpe
       },
     );
 
+    // P1-D (different-ID cross-instance lock contention): MUST NOT fabricate inFlight: true
+    // or expose the unverified historical orphan's operationId!
+    const freshOtherId = randomUUID();
+    await assert.rejects(
+      journalB.dispatch(
+        sessionId,
+        'different-id contention',
+        freshOtherId,
+        async () => ({ nativeId: sessionId }),
+        scope,
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof PierError);
+        assert.equal(error.code, 'send_in_progress');
+        assert.equal(error.status, 409);
+        assert.equal(
+          error.details,
+          undefined,
+          'SQLite cross-instance different-ID contention must NOT fabricate activeOperation/inFlight or leak orphan operationId',
+        );
+        return true;
+      },
+    );
+
     // Also verify P1-C on SQLite: when a fresh request hits the held lock before claimSend(),
-    // same-requestId contention returns send_in_progress (sameOperation: false), never inFlight: true
+    // contention returns plain 409 send_in_progress without fabricating activeOperation details.
     const preClaimId = randomUUID();
     await assert.rejects(
       journalA.dispatch(
@@ -1071,10 +1089,7 @@ test('P1-C & P1-D regression: pre-claim lock contention never fabricates sameOpe
         assert.ok(error instanceof PierError);
         assert.equal(error.code, 'send_in_progress');
         assert.equal(isSameOperationInFlightDetails(error.details), false);
-        assert.equal(
-          parseSendInProgressDetails(error.details)?.activeOperation.sameOperation,
-          false,
-        );
+        assert.equal(error.details, undefined);
         return true;
       },
     );

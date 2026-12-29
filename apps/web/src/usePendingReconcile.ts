@@ -1,9 +1,14 @@
 import { useEffect } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import { submissionObserved, type Detail } from '@ai-pier/core';
 import { PierClientError } from '@ai-pier/sdk';
 import type { ComposerProps } from './composer-types.ts';
-import type { Draft, FailedSendRecord, PendingReconcileRecord } from './draft-schema.ts';
+import {
+  readDraftPendingReconciles,
+  type Draft,
+  type FailedSendRecord,
+  type PendingReconcileRecord,
+} from './draft-schema.ts';
 import {
   DELIVERY_UNKNOWN_CODE,
   buildCancelledInProgressFailedSend,
@@ -34,107 +39,138 @@ export interface PendingReconcileUnknownNotice {
 }
 
 /**
- * Reconciles a cancelled in-flight request independently of the user's editable draft
- * (when the user had already typed a new unrelated draft before clicking Cancel).
- * - Terminal `completed` / `failed` / transcript observation (or pre-unknown `404`) clears ONLY
- *   `draft.pendingReconcile` and NEVER touches the editable draft.
- * - `unknown` / `delivery_unknown` persists `pendingReconcile.state = 'unknown'` so the
- *   verification alert survives reloads until settled or explicitly dismissed by the user.
+ * Reconciles all cancelled in-flight requests independently of the user's editable draft
+ * (keyed by exact `requestId` so consecutive cancellations never overwrite an earlier
+ * unacknowledged `unknown` record).
+ *
+ * Strictly enforces `unknown` > cached `submitted`: once an entry observes `unknown` or
+ * `409 delivery_unknown`, any stale React Query cached `submitted` data for that `requestId`
+ * is suppressed so conflicting banners never render simultaneously.
  */
-export function usePendingReconcile(input: {
+export function usePendingReconciles(input: {
   id: string;
-  pendingReconcile?: PendingReconcileRecord;
+  entries: readonly PendingReconcileRecord[];
   messages: Detail['messages'];
   stale: boolean;
   locale: 'zh' | 'en';
   mountedNamespace: string;
   operationOptions: ComposerProps['operationOptions'];
 }) {
-  const { id, pendingReconcile, messages, stale, locale, mountedNamespace, operationOptions } =
-    input;
-  const requestId = pendingReconcile?.requestId;
-  const observedInTranscript = Boolean(requestId && submissionObserved(messages, requestId));
-  const query = useQuery({
-    ...operationOptions(id, requestId ?? ''),
-    enabled: Boolean(requestId) && !observedInTranscript && !stale,
-    refetchInterval: (q) =>
-      q.state.status === 'success' && q.state.data?.state === 'submitted' ? 1000 : false,
+  const { id, entries, messages, stale, locale, mountedNamespace, operationOptions } = input;
+  const queries = useQueries({
+    queries: entries.map((entry) => {
+      const observed = submissionObserved(messages, entry.requestId);
+      const persistedUnknown = entry.state === 'unknown';
+      return {
+        ...operationOptions(id, entry.requestId),
+        enabled: !observed && !stale,
+        refetchInterval: (q: { state: { status: string; data?: { state?: string } } }) =>
+          !persistedUnknown && q.state.status === 'success' && q.state.data?.state === 'submitted'
+            ? 1000
+            : false,
+      };
+    }),
   });
-  const recorded = query.data?.kind === 'message' ? query.data : undefined;
-  const lookupCode = query.error instanceof PierClientError ? query.error.code : undefined;
-  const isConfirmedUnknown = recorded?.state === 'unknown' || lookupCode === DELIVERY_UNKNOWN_CODE;
-  const isUnknownPersisted = pendingReconcile?.state === 'unknown';
+
+  const evaluated = entries.map((entry, index) => {
+    const query = queries[index];
+    const observedInTranscript = submissionObserved(messages, entry.requestId);
+    const recorded = query?.data?.kind === 'message' ? query.data : undefined;
+    const lookupError = query?.error instanceof PierClientError ? query.error : undefined;
+    const lookupCode = lookupError?.code;
+    const queryFailed = Boolean(query?.isError);
+    // `unknown` / `409 delivery_unknown` ALWAYS overrides stale cached `submitted` data.
+    const isConfirmedUnknown =
+      recorded?.state === 'unknown' || (queryFailed && lookupCode === DELIVERY_UNKNOWN_CODE);
+    const isUnknownPersisted = entry.state === 'unknown';
+    const isEffectiveUnknown = isConfirmedUnknown || isUnknownPersisted;
+    const isLiveSubmitted =
+      !observedInTranscript &&
+      !isEffectiveUnknown &&
+      !queryFailed &&
+      recorded?.state === 'submitted';
+    const isTerminalCleared =
+      observedInTranscript ||
+      (!queryFailed && (recorded?.state === 'completed' || recorded?.state === 'failed')) ||
+      (!isEffectiveUnknown && queryFailed && lookupCode === 'operation_not_found');
+    const unknownReason =
+      (queryFailed && lookupCode === DELIVERY_UNKNOWN_CODE ? lookupError?.message : undefined) ??
+      recorded?.error?.message;
+    return {
+      entry,
+      query,
+      observedInTranscript,
+      recorded,
+      isConfirmedUnknown,
+      isEffectiveUnknown,
+      isLiveSubmitted,
+      isTerminalCleared,
+      unknownReason,
+    };
+  });
+
+  const effectSignature = evaluated
+    .map(
+      (item) =>
+        `${item.entry.requestId}:${item.isTerminalCleared ? 'clear' : item.isConfirmedUnknown ? 'unk' : 'keep'}:${item.unknownReason ?? ''}`,
+    )
+    .join('|');
 
   useEffect(() => {
-    if (!requestId) return;
     if (getDraftStorageNamespace() !== mountedNamespace) return;
-    if (
-      observedInTranscript ||
-      recorded?.state === 'completed' ||
-      recorded?.state === 'failed' ||
-      (!isUnknownPersisted && lookupCode === 'operation_not_found')
-    ) {
-      clearPendingReconcile(id, requestId, mountedNamespace);
-    } else if (isConfirmedUnknown) {
-      markPendingReconcileUnknown(id, requestId, recorded?.error?.message, mountedNamespace);
+    for (const item of evaluated) {
+      if (item.isTerminalCleared) {
+        clearPendingReconcile(id, item.entry.requestId, mountedNamespace);
+      } else if (item.isConfirmedUnknown) {
+        markPendingReconcileUnknown(id, item.entry.requestId, item.unknownReason, mountedNamespace);
+      }
     }
-  }, [
-    id,
-    requestId,
-    mountedNamespace,
-    observedInTranscript,
-    recorded?.state,
-    recorded?.error?.message,
-    lookupCode,
-    isConfirmedUnknown,
-    isUnknownPersisted,
-  ]);
-
-  const refresh = () => {
-    if (requestId) void query.refetch();
-  };
-  const dismiss = () => {
-    if (requestId) clearPendingReconcile(id, requestId, mountedNamespace);
-  };
-
-  const banner: FailedSendRecord | undefined =
-    requestId && !observedInTranscript && recorded?.state === 'submitted'
-      ? buildCancelledInProgressFailedSend(recorded, locale, requestId)
-      : undefined;
+  }, [id, mountedNamespace, effectSignature]);
 
   const isEn = locale === 'en';
   const defaultUnknownReason = isEn ? 'delivery outcome unconfirmed' : '未取得最终送达回执';
-  const unknownNotice: PendingReconcileUnknownNotice | undefined =
-    requestId &&
-    !observedInTranscript &&
-    recorded?.state !== 'completed' &&
-    recorded?.state !== 'failed' &&
-    (isConfirmedUnknown || isUnknownPersisted)
-      ? {
-          requestId,
-          message:
-            recorded?.error?.message?.trim() ||
-            pendingReconcile?.errorMessage?.trim() ||
-            defaultUnknownReason,
-          textPreview: pendingReconcile?.textPreview,
-          onRefresh: refresh,
-          onDismiss: dismiss,
-        }
-      : undefined;
+  const unknownNotices: PendingReconcileUnknownNotice[] = [];
+  let submittedBanner: FailedSendRecord | undefined;
+  let submittedBannerRequestId: string | undefined;
+
+  for (const item of evaluated) {
+    const reqId = item.entry.requestId;
+    if (item.isTerminalCleared) continue;
+    if (item.isEffectiveUnknown) {
+      unknownNotices.push({
+        requestId: reqId,
+        message:
+          item.unknownReason?.trim() || item.entry.errorMessage?.trim() || defaultUnknownReason,
+        textPreview: item.entry.textPreview,
+        onRefresh: () => void item.query?.refetch(),
+        onDismiss: () => clearPendingReconcile(id, reqId, mountedNamespace),
+      });
+    } else if (item.isLiveSubmitted && item.recorded) {
+      submittedBanner = buildCancelledInProgressFailedSend(item.recorded, locale, reqId);
+      submittedBannerRequestId = reqId;
+    }
+  }
 
   return {
-    banner,
-    unknownNotice,
-    refresh,
-    dismiss,
+    submittedBanner,
+    unknownNotices,
+    refreshSubmitted: () => {
+      if (!submittedBannerRequestId) return;
+      const target = evaluated.find((item) => item.entry.requestId === submittedBannerRequestId);
+      void target?.query?.refetch();
+    },
+    dismissSubmitted: () => {
+      if (!submittedBannerRequestId) return;
+      clearPendingReconcile(id, submittedBannerRequestId, mountedNamespace);
+    },
   };
 }
 
 /**
  * Unified composer operation recovery & reconciliation hook:
  * owns `/api/operations/:requestId` polling, `deriveComposerRecovery()` state derivation,
- * `unknown` downgrade (clearing stale optimistic in-flight banners), and independent
- * `pendingReconcile` tracking.
+ * `unknown` downgrade (clearing stale optimistic in-flight banners), and multi-entry
+ * independent `pendingReconciles` tracking.
  */
 export function useComposerOperationRecovery(input: {
   id: string;
@@ -198,22 +234,24 @@ export function useComposerOperationRecovery(input: {
       query.state.status === 'success' && query.state.data?.state === 'submitted' ? 1000 : false,
   });
   const recorded = recovery.data?.kind === 'message' ? recovery.data : undefined;
-  const lookupCode = recovery.error instanceof PierClientError ? recovery.error.code : undefined;
+  const lookupError = recovery.error instanceof PierClientError ? recovery.error : undefined;
+  const lookupCode = lookupError?.code;
+  const isLookupDeliveryUnknown = recovery.isError && lookupCode === DELIVERY_UNKNOWN_CODE;
   const recoveryState = deriveComposerRecovery({
     hasRequestId: !!draft.requestId,
     delivered,
     hasLocalAttempt,
     localUnknown,
     sameOperationInFlight,
-    recordedState: recorded?.state,
+    recordedState: isLookupDeliveryUnknown ? 'unknown' : recorded?.state,
     lookupCode,
     recoveryIsError: recovery.isError,
     recoveryIsFetching: recovery.isFetching,
     stale,
   });
-  const pendingReconcile = usePendingReconcile({
+  const pendingReconciles = usePendingReconciles({
     id,
-    pendingReconcile: draft.pendingReconcile,
+    entries: readDraftPendingReconciles(draft),
     messages,
     stale,
     locale,
@@ -223,7 +261,10 @@ export function useComposerOperationRecovery(input: {
 
   useEffect(() => {
     if (getDraftStorageNamespace() !== mountedNamespace) return;
-    if (draft.requestId && (deliveredByRequest || recorded?.state === 'completed')) {
+    if (
+      draft.requestId &&
+      (deliveredByRequest || (!recovery.isError && recorded?.state === 'completed'))
+    ) {
       if (draft.requestSendNowIfBusy) onClearInterruptArmed();
       settleDraft(
         id,
@@ -235,9 +276,17 @@ export function useComposerOperationRecovery(input: {
       );
     } else if (deliveredFailedRequestId) {
       clearDeliveredFailedDraft(id, deliveredFailedRequestId, mountedNamespace);
-    } else if (draft.requestId && recorded?.state === 'unknown') {
-      downgradeInFlightToUnknown(id, draft.requestId, recorded.error, locale, mountedNamespace);
-    } else if (draft.requestId && recorded?.state === 'failed') {
+    } else if (draft.requestId && (recorded?.state === 'unknown' || isLookupDeliveryUnknown)) {
+      downgradeInFlightToUnknown(
+        id,
+        draft.requestId,
+        isLookupDeliveryUnknown
+          ? { code: DELIVERY_UNKNOWN_CODE, message: lookupError?.message }
+          : recorded?.error,
+        locale,
+        mountedNamespace,
+      );
+    } else if (draft.requestId && !recovery.isError && recorded?.state === 'failed') {
       recordRecoveredOperationFailure(
         id,
         draft.requestId,
@@ -263,6 +312,9 @@ export function useComposerOperationRecovery(input: {
     draft.failedSend,
     localUnknown,
     sameOperationInFlight,
+    recovery.isError,
+    isLookupDeliveryUnknown,
+    lookupError?.message,
     recorded?.state,
     recorded?.receipt,
     recorded?.error,
@@ -274,17 +326,18 @@ export function useComposerOperationRecovery(input: {
   const activeFailedSend = resolveActiveFailedSend({
     draft,
     delivered,
-    recorded,
+    recorded: recovery.isError ? undefined : recorded,
     needsVerification: recoveryState.needsVerification,
-    pendingReconcileBanner: pendingReconcile.banner,
+    pendingReconcileBanner: pendingReconciles.submittedBanner,
     locale,
   });
   const showingPendingReconcileBanner =
-    Boolean(pendingReconcile.banner) && activeFailedSend === pendingReconcile.banner;
+    Boolean(pendingReconciles.submittedBanner) &&
+    activeFailedSend === pendingReconciles.submittedBanner;
   const { errorCode, errorText, errorDetail } = deriveComposerErrorFacts({
     delivered,
     draft,
-    recorded,
+    recorded: recovery.isError ? undefined : recorded,
     localError,
     locale,
   });
@@ -294,14 +347,14 @@ export function useComposerOperationRecovery(input: {
     recoveryErrorText: recoveryState.hardLookupError ? problem(recovery.error) : undefined,
     activeFailedSend,
     showingPendingReconcileBanner,
-    pendingReconcileUnknown: pendingReconcile.unknownNotice,
+    pendingReconcileUnknowns: pendingReconciles.unknownNotices,
     errorCode,
     errorText,
     errorDetail,
     retryRecovery: () => {
-      if (showingPendingReconcileBanner) pendingReconcile.refresh();
+      if (showingPendingReconcileBanner) pendingReconciles.refreshSubmitted();
       else void recovery.refetch();
     },
-    dismissPendingReconcile: pendingReconcile.dismiss,
+    dismissPendingReconcile: pendingReconciles.dismissSubmitted,
   };
 }

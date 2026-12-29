@@ -1,7 +1,11 @@
 import { appendAttachmentsToText, type Receipt } from '@ai-pier/core';
 import { getDraftStorageNamespace, loadDraft, sentDraftId } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
-import { CLEARED_REQUEST_ENVELOPE } from './draft-schema.ts';
+import {
+  CLEARED_REQUEST_ENVELOPE,
+  readDraftPendingReconciles,
+  removePendingReconcile,
+} from './draft-schema.ts';
 import { computeDraftContentSignature } from './send-in-progress-details.ts';
 
 const write = writeComposerDraft;
@@ -18,13 +22,19 @@ export function settleDraft(
     return;
   }
   const current = loadDraft(id);
-  // Independent cancelled-request reconciliation: clear ONLY the pendingReconcile marker and
-  // NEVER touch the user's newer editable draft text/attachments/mentions.
-  if (current.pendingReconcile?.requestId === requestId && current.requestId !== requestId) {
-    write(id, { ...current, pendingReconcile: undefined });
+  const reconciles = readDraftPendingReconciles(current);
+  // Independent cancelled-request reconciliation: remove ONLY the matching requestId entry
+  // and NEVER touch other pendingReconciles or the user's newer editable draft.
+  if (current.requestId !== requestId && reconciles.some((item) => item.requestId === requestId)) {
+    write(id, {
+      ...current,
+      pendingReconcile: undefined,
+      pendingReconciles: removePendingReconcile(reconciles, requestId),
+    });
     return;
   }
   if (current.requestId !== requestId) return;
+  const remainingReconciles = removePendingReconcile(reconciles, requestId);
   // If the user edited the draft away from the payload bound to `requestId` while reconciliation
   // was running, release the stale request lock/banner without wiping their new input.
   if (
@@ -34,7 +44,8 @@ export function settleDraft(
     write(id, {
       ...current,
       ...CLEARED_REQUEST_ENVELOPE,
-      ...(current.pendingReconcile?.requestId === requestId ? { pendingReconcile: undefined } : {}),
+      pendingReconcile: undefined,
+      pendingReconciles: remainingReconciles,
     });
     return;
   }
@@ -73,8 +84,6 @@ export function settleDraft(
   write(id, {
     text: '',
     settings: current.settings,
-    ...(current.pendingReconcile && current.pendingReconcile.requestId !== requestId
-      ? { pendingReconcile: current.pendingReconcile }
-      : {}),
+    ...(remainingReconciles ? { pendingReconciles: remainingReconciles } : {}),
   });
 }
