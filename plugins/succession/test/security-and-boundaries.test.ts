@@ -235,6 +235,12 @@ test('P2-4 & P2-5: restart recovery keeps remind_only autoExecuteAt=null and isC
     profileMode: 'auto',
     calibrationStatus: 'verified',
     triggeredReasons: ['context high'],
+    healthSnapshot: {
+      sessionId: 's-auto',
+      level: 'retire_recommended',
+      activeContextTokens: 155_000,
+      reasons: ['context high'],
+    },
     remindedAt: nowIso,
     autoExecuteAt: nowIso,
     executionRequestId: randomUUID(),
@@ -336,6 +342,7 @@ test('P2-4 & P2-5: restart recovery keeps remind_only autoExecuteAt=null and isC
   fakeNow += 10 * 60_000;
   await engine.processDueProposals();
   assert.equal(executedCount, 0, 'isCutoverBlocked must defer unattended cutover');
+  assert.ok(store.getProposal(autoId)?.autoExecuteAt);
 
   // Once unblocked, auto-cutover proceeds cleanly
   blocked = false;

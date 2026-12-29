@@ -2,6 +2,7 @@ import { PierError, type Receipt } from '@ai-pier/core';
 import type {
   ExecuteSessionSuccessionInput,
   ExecuteSessionSuccessionResult,
+  SessionHealthLevel,
   SessionHealthProvider,
   SessionHealthSnapshot,
   SessionSuccessionAdapter,
@@ -123,6 +124,123 @@ export function annotateRedirectReceipt(
   };
 }
 
+const HEALTH_LEVEL_RANK: Record<SessionHealthLevel, number> = {
+  healthy: 0,
+  notice: 1,
+  retire_recommended: 2,
+};
+
+function maxDefined(a: number | undefined, b: number | undefined): number | undefined {
+  const bValid = typeof b === 'number' && Number.isFinite(b);
+  if (!bValid) return a;
+  if (a === undefined) return b;
+  return Math.max(a, b);
+}
+
+function firstValidNumber(a: number | undefined, b: number | undefined): number | undefined {
+  if (a !== undefined) return a;
+  return typeof b === 'number' && Number.isFinite(b) ? b : undefined;
+}
+
+function pickIsoByOrder(
+  current: string | undefined,
+  candidate: string | undefined,
+  order: 'earliest' | 'latest',
+): string | undefined {
+  const trimmed = candidate?.trim();
+  if (!trimmed) return current;
+  const candMs = Date.parse(trimmed);
+  if (Number.isNaN(candMs)) return current;
+  if (!current) return trimmed;
+  const curMs = Date.parse(current);
+  if (Number.isNaN(curMs)) return trimmed;
+  return order === 'earliest'
+    ? candMs < curMs
+      ? trimmed
+      : current
+    : candMs > curMs
+      ? trimmed
+      : current;
+}
+
+export function mergeSessionHealthSnapshots(
+  sessionId: string,
+  snapshots: readonly SessionHealthSnapshot[],
+): SessionHealthSnapshot | undefined {
+  if (snapshots.length === 0) return undefined;
+
+  let level: SessionHealthLevel = 'healthy';
+  let activeContextTokens: number | undefined;
+  let contextWindowTokens: number | undefined;
+  let postCompactFloorTokens: number | undefined;
+  let agent: string | undefined;
+
+  let compactionCount: number | undefined;
+  let humanTurns: number | undefined;
+  let callCount: number | undefined;
+  let diskBytes: number | undefined;
+  let totalChars: number | undefined;
+  let distinctScopes: number | undefined;
+
+  let externalInputObserved: boolean | undefined;
+  let sessionCreatedAt: string | undefined;
+  let observedAt: string | undefined;
+  const reasonsSet = new Set<string>();
+
+  for (const snap of snapshots) {
+    if ((HEALTH_LEVEL_RANK[snap.level] ?? 0) > (HEALTH_LEVEL_RANK[level] ?? 0)) {
+      level = snap.level;
+    }
+
+    activeContextTokens = firstValidNumber(activeContextTokens, snap.activeContextTokens);
+    contextWindowTokens = firstValidNumber(contextWindowTokens, snap.contextWindowTokens);
+    postCompactFloorTokens = firstValidNumber(postCompactFloorTokens, snap.postCompactFloorTokens);
+    if (!agent && typeof snap.agent === 'string' && snap.agent.trim()) {
+      agent = snap.agent.trim();
+    }
+
+    compactionCount = maxDefined(compactionCount, snap.compactionCount);
+    humanTurns = maxDefined(humanTurns, snap.humanTurns);
+    callCount = maxDefined(callCount, snap.callCount);
+    diskBytes = maxDefined(diskBytes, snap.diskBytes);
+    totalChars = maxDefined(totalChars, snap.totalChars);
+    distinctScopes = maxDefined(distinctScopes, snap.distinctScopes);
+
+    if (snap.externalInputObserved === true) {
+      externalInputObserved = true;
+    } else if (snap.externalInputObserved === false && externalInputObserved === undefined) {
+      externalInputObserved = false;
+    }
+
+    sessionCreatedAt = pickIsoByOrder(sessionCreatedAt, snap.sessionCreatedAt, 'earliest');
+    observedAt = pickIsoByOrder(observedAt, snap.observedAt, 'latest');
+
+    for (const reason of snap.reasons ?? []) {
+      const trimmed = typeof reason === 'string' ? reason.trim() : '';
+      if (trimmed) reasonsSet.add(trimmed);
+    }
+  }
+
+  return {
+    sessionId,
+    level,
+    ...(activeContextTokens !== undefined && { activeContextTokens }),
+    ...(contextWindowTokens !== undefined && { contextWindowTokens }),
+    ...(compactionCount !== undefined && { compactionCount }),
+    ...(postCompactFloorTokens !== undefined && { postCompactFloorTokens }),
+    ...(diskBytes !== undefined && { diskBytes }),
+    ...(callCount !== undefined && { callCount }),
+    ...(humanTurns !== undefined && { humanTurns }),
+    ...(totalChars !== undefined && { totalChars }),
+    ...(distinctScopes !== undefined && { distinctScopes }),
+    ...(externalInputObserved !== undefined && { externalInputObserved }),
+    ...(sessionCreatedAt && { sessionCreatedAt }),
+    ...(agent && { agent }),
+    ...(observedAt && { observedAt }),
+    reasons: [...reasonsSet],
+  };
+}
+
 export function createSessionSuccessionRegistry(
   logWarn: (fields: Record<string, unknown>, message: string) => void,
 ): SessionSuccessionRegistry {
@@ -156,10 +274,11 @@ export function createSessionSuccessionRegistry(
     },
 
     async readSessionHealth(sessionId) {
+      const snapshots: SessionHealthSnapshot[] = [];
       for (const { pluginId, item: provider } of healthProviders) {
         try {
           const snapshot = await provider(sessionId);
-          if (snapshot) return snapshot;
+          if (snapshot) snapshots.push(snapshot);
         } catch (error) {
           logWarn(
             {
@@ -170,7 +289,7 @@ export function createSessionSuccessionRegistry(
           );
         }
       }
-      return undefined;
+      return mergeSessionHealthSnapshots(sessionId, snapshots);
     },
 
     async listSuccessionCandidates() {
@@ -237,6 +356,8 @@ export function createSessionSuccessionRegistry(
         verifiedAt,
         ok,
         checks,
+        ...(input.distillStatus && { distillStatus: input.distillStatus }),
+        ...(input.degradedReason && { degradedReason: input.degradedReason }),
       };
     },
 

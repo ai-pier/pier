@@ -1,9 +1,13 @@
+import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { extname, relative, resolve, sep } from 'node:path';
+import { extname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import serveStatic from '@fastify/static';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { normalizePublicBasePath } from '../config.ts';
+import { firstHeaderValue, isLoopbackTcpAddress, normalizeHttpOrigin } from '../origin-policy.ts';
+import { resolveCookieBasePath } from '../plugin-asset-auth.ts';
 import { negotiateEncoding, parseAcceptEncoding, type SupportedEncoding } from './compression.ts';
 
 const brotliAsync = promisify(brotliCompress);
@@ -23,15 +27,28 @@ const COMPRESSIBLE_STATIC_EXTENSIONS = new Set([
 
 const MIN_PLUGIN_COMPRESS_BYTES = 1024;
 const MAX_PLUGIN_COMPRESSED_CACHE_ENTRIES = 64;
+const MAX_MANIFEST_CACHE_ENTRIES = 16;
 
 export type SupportedCompressionEncoding = SupportedEncoding;
+
+export interface WebStaticOptions {
+  publicBasePath?: string;
+  trustForwardedPrefix?: boolean;
+}
 
 interface StaticHeaderPlan {
   cacheControl: string;
   varyAcceptEncoding: boolean;
 }
 
+interface CachedManifestVariant {
+  readonly etag: string;
+  readonly body: Buffer;
+  readonly contentEncoding?: SupportedEncoding;
+}
+
 const pluginCompressedCache = new Map<string, Buffer>();
+const manifestVariantCache = new Map<string, CachedManifestVariant>();
 
 export function stripPrecompressedSuffix(relPath: string): {
   canonicalPath: string;
@@ -116,6 +133,99 @@ function cacheCompressedBuffer(key: string, value: Buffer): void {
   pluginCompressedCache.set(key, value);
 }
 
+function cacheManifestVariant(key: string, value: CachedManifestVariant): void {
+  if (manifestVariantCache.has(key)) {
+    manifestVariantCache.delete(key);
+  } else if (manifestVariantCache.size >= MAX_MANIFEST_CACHE_ENTRIES) {
+    const oldestKey = manifestVariantCache.keys().next().value;
+    if (oldestKey !== undefined) manifestVariantCache.delete(oldestKey);
+  }
+  manifestVariantCache.set(key, value);
+}
+
+/**
+ * Derive the absolute manifest ID (`<origin><scopePath>`) for the current HTTP
+ * request so desktop Chromium's `navigator.getInstalledRelatedApps()` can match
+ * the installed PWA by its resolved `manifest_id` (Chromium parses
+ * `related_applications[].id` strictly as an absolute `GURL`, unlike `url`).
+ */
+export function resolveManifestScopeId(
+  req: FastifyRequest,
+  options?: WebStaticOptions,
+): string | undefined {
+  const fromLoopbackProxy = isLoopbackTcpAddress(req.raw.socket?.remoteAddress);
+  const trustedProxy = options?.trustForwardedPrefix === true || fromLoopbackProxy;
+  const forwardedProto = firstHeaderValue(req.headers['x-forwarded-proto'])?.toLowerCase();
+  const protocol =
+    req.protocol === 'https' || (trustedProxy && forwardedProto === 'https') ? 'https' : 'http';
+  const directHost = firstHeaderValue(req.headers[':authority'] ?? req.headers.host);
+  const forwardedHost = trustedProxy
+    ? firstHeaderValue(req.headers['x-forwarded-host'])
+    : undefined;
+  const host = directHost ?? forwardedHost;
+  if (!host) return undefined;
+  const origin = normalizeHttpOrigin(`${protocol}://${host}`);
+  if (!origin) return undefined;
+  const staticBasePath = normalizePublicBasePath(options?.publicBasePath);
+  const basePath = resolveCookieBasePath(
+    req,
+    staticBasePath,
+    options?.trustForwardedPrefix === true,
+  );
+  const scopePath = basePath ? `${basePath}/` : '/';
+  return `${origin}${scopePath}`;
+}
+
+/**
+ * Chromium resolves the top-level id against the start URL's origin. Give it
+ * the same absolute scope ID as the self-reference, including any base path.
+ */
+export function injectRelatedWebAppManifestId(
+  rawManifest: string,
+  manifestId: string | undefined,
+): string {
+  if (!manifestId) return rawManifest;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawManifest);
+  } catch {
+    return rawManifest;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return rawManifest;
+  const record = parsed as Record<string, unknown>;
+  if (!Array.isArray(record.related_applications)) return rawManifest;
+  let changed = false;
+  const nextRelated = record.related_applications.map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+    const item = entry as Record<string, unknown>;
+    if (item.platform !== 'webapp' || (typeof item.id === 'string' && item.id.trim().length > 0)) {
+      return entry;
+    }
+    changed = true;
+    return { ...item, id: manifestId };
+  });
+  if (!changed) return rawManifest;
+  return JSON.stringify({ ...record, id: manifestId, related_applications: nextRelated });
+}
+
+function stripWeakEtagPrefix(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
+}
+
+function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  const normalizedTarget = stripWeakEtagPrefix(etag);
+  for (const part of raw.split(',')) {
+    const candidate = part.trim();
+    if (candidate === '*' || stripWeakEtagPrefix(candidate) === normalizedTarget) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Serve authenticated plugin static JS/CSS bundles with optional Brotli/Gzip transfer compression
  * while strictly preserving `Cache-Control: no-store` and auth isolation.
@@ -168,17 +278,93 @@ export async function sendCompressedPluginAsset(
  * (`preCompressed: true`) and per-asset `Cache-Control` / `Vary: Accept-Encoding` headers.
  * Non-static routes and 404/error responses retain the default `Cache-Control: no-store`.
  */
-export function registerWebStatic(app: FastifyInstance, webRoot: string): void {
+export function registerWebStatic(
+  app: FastifyInstance,
+  webRoot: string,
+  options?: WebStaticOptions,
+): void {
   const resolvedRoot = resolve(webRoot);
+  const manifestFile = join(resolvedRoot, 'manifest.webmanifest');
   app.register(async (staticScope) => {
     const headerPlans = new WeakMap<object, StaticHeaderPlan>();
     const rejectIdentity = new WeakSet<object>();
     staticScope.addHook('onRequest', async (req, reply) => {
+      if (req.url.split('?', 1)[0] === '/manifest.webmanifest') return;
       if (req.headers['accept-encoding'] !== undefined) {
         const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
         if (!prefs.identityAcceptable) rejectIdentity.add(reply.raw);
         req.headers['accept-encoding'] = formatStaticAcceptEncoding(prefs.accepted);
       }
+    });
+    staticScope.get('/manifest.webmanifest', async (req, reply) => {
+      let fileStat: Awaited<ReturnType<typeof stat>>;
+      let rawText: string;
+      try {
+        [fileStat, rawText] = await Promise.all([
+          stat(manifestFile),
+          readFile(manifestFile, 'utf8'),
+        ]);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          reply.header('Cache-Control', 'no-store');
+          return reply.code(404).send();
+        }
+        throw error;
+      }
+      const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
+      if (prefs.accepted.length === 0 && !prefs.identityAcceptable) {
+        reply.header('Cache-Control', 'no-store');
+        appendVaryHeader(reply, 'Accept-Encoding');
+        return reply.code(406).send();
+      }
+      const manifestId = resolveManifestScopeId(req, options);
+      const encoding = prefs.accepted[0];
+      const cacheKey = `${manifestFile}\0${manifestId ?? ''}\0${encoding ?? 'identity'}\0${prefs.identityAcceptable ? '1' : '0'}\0${fileStat.mtimeMs}\0${fileStat.size}`;
+      let variant = manifestVariantCache.get(cacheKey);
+      if (!variant) {
+        const rendered = injectRelatedWebAppManifestId(rawText, manifestId);
+        const rawBody = Buffer.from(rendered, 'utf8');
+        const hash = createHash('sha256').update(rawBody).digest('hex').slice(0, 16);
+        let body = rawBody;
+        let contentEncoding: SupportedEncoding | undefined;
+        if (encoding) {
+          const compressed =
+            encoding === 'br'
+              ? await brotliAsync(rawBody, {
+                  params: {
+                    [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+                    [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+                    [zlibConstants.BROTLI_PARAM_SIZE_HINT]: rawBody.byteLength,
+                  },
+                })
+              : await gzipAsync(rawBody, { level: 6 });
+          if (compressed.byteLength < rawBody.byteLength || !prefs.identityAcceptable) {
+            body = compressed;
+            contentEncoding = encoding;
+          }
+        }
+        const etag = contentEncoding ? `"${hash}-${contentEncoding}"` : `"${hash}"`;
+        variant = { etag, body, ...(contentEncoding && { contentEncoding }) };
+        cacheManifestVariant(cacheKey, variant);
+      }
+      reply
+        .type('application/manifest+json; charset=utf-8')
+        .header('Cache-Control', 'no-cache')
+        .header('ETag', variant.etag);
+      appendVaryHeader(reply, 'Accept-Encoding');
+      appendVaryHeader(reply, 'Host');
+      appendVaryHeader(reply, 'X-Forwarded-Proto');
+      if (options?.trustForwardedPrefix) {
+        appendVaryHeader(reply, 'X-Forwarded-Host');
+        appendVaryHeader(reply, 'X-Forwarded-Prefix');
+      }
+      if (matchesIfNoneMatch(req.headers['if-none-match'], variant.etag)) {
+        return reply.code(304).send();
+      }
+      if (variant.contentEncoding) {
+        reply.header('Content-Encoding', variant.contentEncoding);
+      }
+      return reply.send(variant.body);
     });
     staticScope.addHook('onSend', async (_req, reply, payload) => {
       if (

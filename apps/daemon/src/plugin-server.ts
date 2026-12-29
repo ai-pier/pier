@@ -474,24 +474,41 @@ export function pluginServer(
               requireAdmin(req);
             if (!plugin.validate(req.body))
               throw new PierError('invalid_request', 'Invalid tool arguments', 400);
+            // Only the daemon workspace credential may attest a standard MCP
+            // origin. Never promote a browser, service or plugin principal.
+            const isTrustedMasterMcpCaller = (() => {
+              if (caller || bindings.getRequestPrincipal(req)?.role !== 'admin') return false;
+              const auth = Buffer.from(req.headers.authorization ?? '');
+              const master = Buffer.from('Bearer ' + token);
+              return auth.length === master.length && timingSafeEqual(auth, master);
+            })();
+            let callerSessionId: string | undefined;
+            if (caller) {
+              callerSessionId = caller.sessionId;
+            } else if (isTrustedMasterMcpCaller) {
+              const raw = req.headers['x-pier-mcp-session-id'];
+              if (typeof raw === 'string') {
+                const trimmed = raw.trim();
+                if (trimmed.length > 0 && trimmed.length <= 200) {
+                  callerSessionId = trimmed;
+                }
+              }
+            }
             try {
               return await plugin.handler(req.body as Record<string, unknown>, {
                 access,
+                ...(callerSessionId !== undefined && { callerSessionId }),
                 async request({ method, url, payload }) {
                   if (!url.startsWith('/api/') || (access === 'read' && method !== 'GET'))
                     throw new PierError('forbidden', 'Invalid tool request', 403);
                   const forwarded = bindings.forwardInternalAuth(req);
-                  // Only the daemon workspace credential may attest a standard MCP
-                  // origin. Never promote a browser, service or plugin principal.
-                  if (!caller && bindings.getRequestPrincipal(req)?.role === 'admin') {
-                    const auth = Buffer.from(req.headers.authorization ?? '');
-                    const master = Buffer.from('Bearer ' + token);
-                    if (auth.length === master.length && timingSafeEqual(auth, master)) {
-                      for (const key of ['x-pier-mcp-session-id', 'x-pier-mcp-request-id']) {
-                        const value = req.headers[key];
-                        if (typeof value === 'string' && value.length <= 200)
-                          forwarded.headers[key] = value;
-                      }
+                  if (isTrustedMasterMcpCaller) {
+                    if (callerSessionId !== undefined) {
+                      forwarded.headers['x-pier-mcp-session-id'] = callerSessionId;
+                    }
+                    const requestId = req.headers['x-pier-mcp-request-id'];
+                    if (typeof requestId === 'string' && requestId.length <= 200) {
+                      forwarded.headers['x-pier-mcp-request-id'] = requestId;
                     }
                   }
                   try {

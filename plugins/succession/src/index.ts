@@ -12,6 +12,7 @@ import { registerSuccessionServer } from './server.ts';
 export * from './model.ts';
 export * from './strategy.ts';
 export * from './client.ts';
+export { extractFallbackSessionHealth } from './health-fallback.ts';
 export {
   SqliteSuccessionStore,
   resolveSuccessionDataDir,

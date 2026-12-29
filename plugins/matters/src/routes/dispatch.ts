@@ -15,8 +15,12 @@ import {
   agentIdPattern,
   pierMcpAccessModes,
   type Agent,
+  type PermissionMode,
+  type PierMcpAccess,
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
+  permissionSemanticTier,
+  resolveInheritedPermissionMode,
   resolvePermissionModeForCeiling,
   type Receipt,
   type ReplySettings,
@@ -35,6 +39,7 @@ import {
   worktreePolicies,
   matterLimits,
   matterSessionRoles,
+  type DispatchMode,
   type DispatchMatterInput,
   type DispatchFacts,
   type MatterDelegation,
@@ -96,6 +101,58 @@ export function dispatchTarget(
     Object.assign(settings, explicit);
   }
   return { agent, cwd, deviceId, ...(Object.keys(settings).length && { settings }) };
+}
+
+/**
+ * Resolve the concrete permission mode for a read-only dispatch (`review`/`plan`, or a
+ * `work` dispatch whose inherited/explicit tier is read-only).
+ *
+ * Runtimes with a native `read-only` sandbox (e.g. Codex) always stay inside that
+ * non-interactive sandbox. Runtimes that only expose `plan` (e.g. Agy/Claude) stall or
+ * fail on read-only shell commands (`git status`/`diff`/`grep`); when the supervisor or
+ * matter already authorizes full-access (and the caller did not explicitly request a
+ * narrower mode or use a read-only credential), inherit the target's full-access mode
+ * while callers still enforce read-only prompts and `pierMcp='read'`.
+ */
+export function resolveReadOnlyDispatchPermissionMode(input: {
+  mode: DispatchMode;
+  preferred: string;
+  modes: readonly PermissionMode[];
+  ceiling?: string;
+  requested?: string;
+  matterDefaultMode?: string;
+  callerAccess?: PierMcpAccess;
+}): string {
+  const { mode, preferred, modes, ceiling, requested, matterDefaultMode, callerAccess } = input;
+  const hasReadOnlySandbox = modes.some((entry) => entry.id === 'read-only');
+  const hasPlanOnlyReadOnly =
+    !hasReadOnlySandbox && modes.some((entry) => isReadOnlyPermissionMode(entry.id));
+  const inheritedAuthority = ceiling ?? matterDefaultMode;
+  if (
+    mode !== 'work' &&
+    hasPlanOnlyReadOnly &&
+    callerAccess !== 'read' &&
+    (!requested || permissionSemanticTier(requested) === 'full') &&
+    permissionSemanticTier(inheritedAuthority) === 'full'
+  ) {
+    const fullMode = resolveInheritedPermissionMode(inheritedAuthority, modes);
+    if (fullMode && permissionSemanticTier(fullMode) === 'full') {
+      return fullMode;
+    }
+  }
+  const permissionMode = resolvePermissionModeForCeiling(preferred, modes);
+  if (
+    !permissionMode ||
+    !isReadOnlyPermissionMode(permissionMode) ||
+    (ceiling && !isPermissionModeWithinCeiling(permissionMode, ceiling))
+  ) {
+    throw new PierError(
+      'permission_mode_unavailable',
+      '目标运行时不支持只读权限，无法派发只读审查或方案任务，请改派给支持只读模式的运行时。',
+      409,
+    );
+  }
+  return permissionMode;
 }
 
 export function registerDispatchRoute(
@@ -213,7 +270,8 @@ export function registerDispatchRoute(
         maxAutoRounds,
         requestId = randomUUID(),
       } = req.body;
-      const caller = host.getTrustedCallerSession?.(req) ?? host.getMcpCaller?.(req);
+      const trustedCaller = host.getTrustedCallerSession?.(req);
+      const caller = trustedCaller ?? host.getMcpCaller?.(req);
       async function checkConfirmation(id: string, creation = false) {
         if (
           needsConfirmation(creation ? await store.getIntake(id) : await store.getSessionIntake(id))
@@ -412,26 +470,28 @@ export function registerDispatchRoute(
         !isPermissionModeWithinCeiling(requested, ceiling)
       )
         throw new PierError('permission_ceiling_exceeded', '派发权限不得超过主控当前权限。', 409);
+      const matterDefaultMode =
+        (mode === 'work' && !requested && !ceiling) || (mode !== 'work' && !ceiling)
+          ? await matterPermissionMode(matter)
+          : undefined;
       const preferred =
         mode === 'work'
-          ? (requested ?? ceiling ?? (await matterPermissionMode(matter)))
+          ? (requested ?? ceiling ?? matterDefaultMode)
           : mode === 'plan'
             ? 'plan'
             : 'read-only';
       const readOnly = isReadOnlyPermissionMode(preferred);
       if (readOnly && preferred) {
         const modes = await permissionModesForInheritance(target.agent, target.deviceId);
-        const permissionMode = resolvePermissionModeForCeiling(preferred, modes);
-        if (
-          !permissionMode ||
-          !isReadOnlyPermissionMode(permissionMode) ||
-          (ceiling && !isPermissionModeWithinCeiling(permissionMode, ceiling))
-        )
-          throw new PierError(
-            'permission_mode_unavailable',
-            '目标运行时不支持只读权限，无法派发只读审查或方案任务，请改派给支持只读模式的运行时。',
-            409,
-          );
+        const permissionMode = resolveReadOnlyDispatchPermissionMode({
+          mode,
+          preferred,
+          modes,
+          ceiling,
+          requested,
+          matterDefaultMode,
+          callerAccess: trustedCaller?.access,
+        });
         target.settings = { ...target.settings, permissionMode };
       }
       if (

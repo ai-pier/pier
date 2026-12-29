@@ -178,6 +178,8 @@ pier runtime status                                   # Inspect detached runtime
 pier runtime reload [--force]                         # Gracefully (or forcefully) reload drifted runtime broker without restarting the whole daemon
 pier runtime stop [--force]                           # Stop idle (or active with --force) detached runtime broker process
 pier connect [--restart]                              # Start or reload background daemon without unpairing
+pier autostart status                                 # Linux systemd user unit, boot with linger or otherwise login
+pier autostart enable|disable                         # Configure future starts without restarting the current daemon
 pier restart --yes [--json]                           # Trigger managed daemon self-restart via HTTP API
 pier upgrade [--target-version <version>] [--entry <path>] # Guarded CLI upgrade with automatic rollback on failed startup
 pier auto-update status [--device "$DEVICE_ID"]       # Inspect local or paired remote node auto-update state & version

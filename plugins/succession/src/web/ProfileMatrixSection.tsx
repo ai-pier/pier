@@ -7,15 +7,11 @@ export interface ProfileMatrixSectionProps {
   onChangeMode(profileId: string, mode: SuccessionProfileMode): void;
 }
 
-const MODE_OPTIONS: ReadonlyArray<{
-  value: SuccessionProfileMode;
-  en: string;
-  zh: string;
-}> = [
-  { value: 'auto', en: 'Auto-switch', zh: '自动换代' },
-  { value: 'remind_only', en: 'Remind only', zh: '仅提醒' },
-  { value: 'disabled', en: 'Disabled', zh: '关闭' },
-];
+const modes = [
+  ['auto', '自动换班', 'Automatic'],
+  ['remind_only', '仅提醒', 'Remind only'],
+  ['disabled', '关闭', 'Off'],
+] as const;
 
 export function ProfileMatrixSection({
   profiles,
@@ -24,68 +20,60 @@ export function ProfileMatrixSection({
   onChangeMode,
 }: ProfileMatrixSectionProps) {
   return (
-    <div className="psuc-profiles" data-testid="succession-profile-matrix">
-      <h5 className="psuc-subtitle">
-        {isEn ? 'Runtime × Model Strategy Profiles' : '分（运行时 × 模型）换代策略矩阵'}
-      </h5>
+    <div data-testid="succession-profile-matrix">
+      <h5>{isEn ? 'Automatic handovers by tool and model' : '按工具与模型控制自动换班'}</h5>
       <p className="psuc-muted">
         {isEn
-          ? 'Only empirically verified profiles default to unattended auto-switch; experimental models default to remind-only.'
-          : '仅已实测校准的组合默认启用静默自动换代；待实测校准组合默认仅提醒（不自动执行），可按需显式调整。'}
+          ? 'Only verified combinations switch automatically by default. You can enable others here.'
+          : '仅已验证可用的组合默认自动换班，其余默认仅提醒，可按需手动开启。'}
       </p>
-      <div className="psuc-profile-list">
+      <div className="psuc-box">
         {profiles.map((profile) => {
-          const isVerified = profile.calibrationStatus === 'verified';
-          const matcher = `${profile.agent ?? '*'} × ${profile.modelPattern ?? '*'}`;
+          const verified = profile.calibrationStatus === 'verified';
+          const label =
+            profile.label === '默认兜底（未实测运行时/模型）'
+              ? isEn
+                ? 'Other tools and models'
+                : '其他未列出工具 / 模型'
+              : profile.label.replace('（参考阈值）', '').replace(' × ', ' · ');
           return (
             <div
               key={profile.id}
-              className="psuc-profile-row"
+              className="psuc-row psuc-wrap"
               data-testid={`succession-profile-${profile.id}`}
             >
-              <div className="psuc-profile-info">
-                <div className="psuc-profile-head">
-                  <span className="psuc-history-group">{profile.label}</span>
-                  <span
-                    className={`psuc-badge ${isVerified ? 'psuc-badge-success' : 'psuc-badge-info'}`}
-                  >
-                    {isVerified
-                      ? isEn
-                        ? 'Verified'
-                        : '已实测校准 (verified)'
-                      : isEn
-                        ? 'Experimental'
-                        : '待实测校准 (experimental)'}
-                  </span>
-                </div>
-                <div className="psuc-profile-meta">{matcher}</div>
+              <div className="psuc-actions">
+                <strong>{label}</strong>
+                <span className={`psuc-badge ${verified ? 'psuc-badge-success' : 'psuc-neutral'}`}>
+                  {verified
+                    ? isEn
+                      ? 'Verified'
+                      : '已验证可用'
+                    : isEn
+                      ? 'Experimental · Reminders by default'
+                      : '实验性 · 默认仅提醒'}
+                </span>
               </div>
               <div
                 className="psuc-mode-group"
                 role="radiogroup"
-                aria-label={profile.label}
+                aria-label={label}
                 data-testid={`succession-profile-mode-${profile.id}`}
                 data-value={profile.mode}
               >
-                {MODE_OPTIONS.map((option) => {
-                  const active = profile.mode === option.value;
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      disabled={!canEdit}
-                      className={`psuc-mode-btn${active ? ' is-active' : ''}`}
-                      data-testid={`succession-profile-mode-${profile.id}-${option.value}`}
-                      onClick={() => {
-                        if (!active) onChangeMode(profile.id, option.value);
-                      }}
-                    >
-                      {isEn ? option.en : option.zh}
-                    </button>
-                  );
-                })}
+                {modes.map(([mode, zh, en]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={profile.mode === mode}
+                    disabled={!canEdit}
+                    data-testid={`succession-profile-mode-${profile.id}-${mode}`}
+                    onClick={() => onChangeMode(profile.id, mode)}
+                  >
+                    {isEn ? en : zh}
+                  </button>
+                ))}
               </div>
             </div>
           );

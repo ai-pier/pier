@@ -577,7 +577,10 @@ export function buildServer(dependencies: ServerDependencies) {
   if (webRoot) {
     if (!existsSync(join(webRoot, 'index.html')))
       throw new Error('缺少 Web 构建产物，请先运行 pnpm build');
-    registerWebStatic(app, webRoot);
+    registerWebStatic(app, webRoot, {
+      publicBasePath: context.publicBasePath,
+      trustForwardedPrefix: context.trustForwardedPrefix,
+    });
   }
   registerServerShutdown(context);
   return app;

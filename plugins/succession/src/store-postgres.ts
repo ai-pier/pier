@@ -2,6 +2,7 @@ import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import {
   DEFAULT_SUCCESSION_THRESHOLDS,
   cloneDefaultProfiles,
+  cloneGroupOverrides,
   defaultSuccessionPolicy,
   type SuccessionPolicy,
   type SuccessionPolicyPatch,
@@ -60,6 +61,9 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
           execution_request_id TEXT NOT NULL,
           to_session_id TEXT,
           distilled BOOLEAN,
+          distill_status TEXT,
+          degraded_reason TEXT,
+          fallback_summary_used BOOLEAN,
           transferred_work_count INTEGER,
           rebound_directory_count INTEGER,
           verification_receipt_json TEXT,
@@ -74,7 +78,10 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
         ALTER TABLE ${this.proposalsTable}
           ADD COLUMN IF NOT EXISTS profile_id TEXT,
           ADD COLUMN IF NOT EXISTS profile_mode TEXT,
-          ADD COLUMN IF NOT EXISTS calibration_status TEXT
+          ADD COLUMN IF NOT EXISTS calibration_status TEXT,
+          ADD COLUMN IF NOT EXISTS distill_status TEXT,
+          ADD COLUMN IF NOT EXISTS degraded_reason TEXT,
+          ADD COLUMN IF NOT EXISTS fallback_summary_used BOOLEAN
       `);
       await tx.query(`
         ALTER TABLE ${this.proposalsTable}
@@ -117,6 +124,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
         Array.isArray(parsed.profiles) && parsed.profiles.length > 0
           ? parsed.profiles
           : cloneDefaultProfiles(),
+      groupOverrides: cloneGroupOverrides(parsed.groupOverrides),
       updatedAt: row.updated_at,
     };
   }
@@ -234,14 +242,17 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
            health_snapshot_json = $8,
            to_session_id = $9,
            distilled = $10,
-           transferred_work_count = $11,
-           rebound_directory_count = $12,
-           verification_receipt_json = $13,
-           error_code = $14,
-           error_message = $15,
-           updated_at = $16,
-           completed_at = $17
-       WHERE id = $18
+           distill_status = $11,
+           degraded_reason = $12,
+           fallback_summary_used = $13,
+           transferred_work_count = $14,
+           rebound_directory_count = $15,
+           verification_receipt_json = $16,
+           error_code = $17,
+           error_message = $18,
+           updated_at = $19,
+           completed_at = $20
+       WHERE id = $21
        RETURNING *`,
       [
         patch.status ?? existing.status,
@@ -258,6 +269,17 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
             : null,
         patch.toSessionId ?? existing.toSessionId ?? null,
         patch.distilled !== undefined ? patch.distilled : (existing.distilled ?? null),
+        patch.distillStatus === null
+          ? null
+          : (patch.distillStatus ?? existing.distillStatus ?? null),
+        patch.degradedReason === null
+          ? null
+          : (patch.degradedReason ?? existing.degradedReason ?? null),
+        patch.fallbackSummaryUsed === null
+          ? null
+          : patch.fallbackSummaryUsed !== undefined
+            ? patch.fallbackSummaryUsed
+            : (existing.fallbackSummaryUsed ?? null),
         patch.transferredWorkCount ?? existing.transferredWorkCount ?? null,
         patch.reboundDirectoryCount ?? existing.reboundDirectoryCount ?? null,
         patch.verificationReceipt !== undefined

@@ -1,16 +1,20 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError, type AttentionItem } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { PierPluginServerHost, PluginPrincipal } from '@ai-pier/core/plugin';
 import {
   policyPatchSchema,
   snoozeRequestSchema,
   successionProposalStatuses,
   triggerSuccessionSchema,
+  type SuccessionGroupSummary,
+  type SuccessionPolicy,
+  type SuccessionProfileMode,
   type SuccessionPluginOptions,
   type SuccessionProposal,
   type SuccessionProposalStatus,
 } from './model.ts';
-import { SuccessionEngine } from './engine.ts';
+import { resolveCandidateIdentity, SuccessionEngine } from './engine.ts';
+import { resolveSuccessionProfile } from './strategy.ts';
 import { SqliteSuccessionStore } from './store-sqlite.ts';
 import { PostgresSuccessionStore } from './store-postgres.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
@@ -51,6 +55,105 @@ async function authorizeProposalAccess(
   });
   if (!resourceOk) return false;
   return host.authorizeSession(req, action === 'write' ? 'reply' : 'read', proposal.sessionId);
+}
+
+async function readPolicyGroups(
+  host: PierPluginServerHost,
+  req: FastifyRequest,
+  principal: PluginPrincipal,
+  policy: SuccessionPolicy,
+  store: SuccessionStoreLike,
+) {
+  const admin = principal.role === 'admin';
+  // Group visibility and access to a coordinator's session are independent.
+  const topology = admin
+    ? undefined
+    : await host.readSessionTopology?.({ principal, request: req });
+  const visible = new Map<string, { groupTitle: string; sessionIds: Set<string> }>();
+  const identities = new Map<string, { agent?: string; model?: string }>();
+  for (const c of (await host.listSuccessionCandidates?.()) ?? []) {
+    if (
+      !admin &&
+      (topology?.get(c.sessionId)?.groupId !== c.groupId ||
+        !(await host.authorizeSession(req, 'read', c.sessionId)))
+    ) {
+      continue;
+    }
+    const group = visible.get(c.groupId) ?? {
+      groupTitle: c.groupTitle.trim() || c.groupId,
+      sessionIds: new Set<string>(),
+    };
+    group.sessionIds.add(c.sessionId);
+    visible.set(c.groupId, group);
+    identities.set(c.sessionId, {});
+  }
+
+  // Read each authorized session once, with bounded concurrency. Only the current
+  // reply selection can identify a model, even when the catalog has a prior model.
+  const ids = [...identities.keys()];
+  const batchSize = 4;
+  for (let i = 0; i < ids.length; i += batchSize) {
+    await Promise.all(
+      ids.slice(i, i + batchSize).map(async (id) => {
+        const { agent, model } = await resolveCandidateIdentity(host, id);
+        identities.set(id, { agent, model });
+      }),
+    );
+  }
+  if (ids.some((id) => !identities.get(id)?.agent)) {
+    const catalog = await host.listSessionsForRequest(req).catch(() => {
+      host.log('warn', 'pier.succession.policy_catalog_unavailable');
+    });
+    for (const session of catalog?.sessions ?? []) {
+      const identity = identities.get(session.id);
+      if (identity && !identity.agent) identity.agent = session.agent;
+    }
+  }
+
+  const exempt = new Set(policy.exemptGroupIds);
+  if (admin) {
+    for (const groupId of new Set([...Object.keys(policy.groupOverrides), ...exempt])) {
+      if (visible.has(groupId)) continue;
+      const [latest] = await store.listProposals({ groupId, limit: 1 });
+      visible.set(groupId, {
+        groupTitle: latest?.groupTitle.trim() || groupId,
+        sessionIds: new Set(),
+      });
+    }
+  }
+
+  const groups = new Map<string, SuccessionGroupSummary>();
+  for (const [groupId, { groupTitle, sessionIds }] of visible) {
+    const effectivePreset = exempt.has(groupId)
+      ? 'disabled'
+      : (policy.groupOverrides[groupId]?.preset ?? 'coding');
+    const summarize = (sessionId?: string) => {
+      const identity = sessionId ? identities.get(sessionId) : undefined;
+      const { mode, calibrationStatus } = resolveSuccessionProfile(policy, {
+        groupId,
+        ...identity,
+      });
+      const effectiveMode: SuccessionProfileMode =
+        effectivePreset === 'disabled'
+          ? 'disabled'
+          : !policy.autoEnabled && mode === 'auto'
+            ? 'remind_only'
+            : mode;
+      return { ...identity, calibrationStatus, effectiveMode };
+    };
+    const coordinators = [...sessionIds].map((sessionId) => ({
+      sessionId,
+      ...summarize(sessionId),
+    }));
+    groups.set(groupId, {
+      groupId,
+      groupTitle,
+      active: coordinators.length > 0,
+      effectivePreset,
+      ...(coordinators.length > 1 ? { coordinators } : (coordinators[0] ?? summarize())),
+    });
+  }
+  return groups;
 }
 
 export async function registerSuccessionServer(
@@ -128,9 +231,20 @@ export async function registerSuccessionServer(
           throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
         }
         const policy = await engine.getPolicy();
+        const groups = await readPolicyGroups(host, req, principal, policy, store);
+        const canEdit = principal.role === 'admin';
         return {
-          policy,
-          canEdit: principal.role === 'admin',
+          policy: canEdit
+            ? policy
+            : {
+                ...policy,
+                groupOverrides: Object.fromEntries(
+                  Object.entries(policy.groupOverrides).filter(([id]) => groups.has(id)),
+                ),
+                exemptGroupIds: policy.exemptGroupIds.filter((id) => groups.has(id)),
+              },
+          canEdit,
+          groups: [...groups.values()],
         };
       });
 

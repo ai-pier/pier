@@ -6,6 +6,7 @@ import type {
   SessionSuccessionTargetOverride,
 } from '@ai-pier/core/plugin';
 import { executeSuccessionProposal, verifySuccessionSafe } from './engine-executor.ts';
+import { FallbackHealthCollector } from './health-fallback.ts';
 import type {
   SuccessionPluginOptions,
   SuccessionPolicy,
@@ -23,6 +24,26 @@ import {
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 const MIN_TIMER_DELAY_MS = 25;
 
+export async function resolveCandidateIdentity(
+  host: PierPluginServerHost,
+  sessionId: string,
+  fallbackAgent?: string,
+): Promise<{ agent?: string; model?: string; updatedAt?: string }> {
+  try {
+    const cfg = await host.readSessionConfiguration?.(sessionId);
+    if (cfg) {
+      return {
+        agent: cfg.session.agent || fallbackAgent,
+        model: cfg.replySelection?.model,
+        updatedAt: cfg.session.updatedAt,
+      };
+    }
+  } catch {
+    // Fail-closed on model lookup: unknown model never matches a verified auto pattern.
+  }
+  return { agent: fallbackAgent, model: undefined };
+}
+
 export class SuccessionEngine {
   private readonly store: SuccessionStoreLike;
   private readonly host: PierPluginServerHost;
@@ -30,6 +51,7 @@ export class SuccessionEngine {
   private readonly sweepIntervalMs: number;
   private readonly lastActivityAt = new Map<string, number>();
   private readonly activityBySession = new Map<string, Activity>();
+  private readonly fallbackHealth = new FallbackHealthCollector();
   private readonly executingIds = new Set<string>();
   private nextTimer: NodeJS.Timeout | null = null;
   private nextTimerDueAt: number | null = null;
@@ -100,6 +122,7 @@ export class SuccessionEngine {
     }
     this.lastActivityAt.clear();
     this.activityBySession.clear();
+    this.fallbackHealth.clear();
   }
 
   private clearNextTimer(): void {
@@ -157,6 +180,7 @@ export class SuccessionEngine {
   handleHumanSend(sessionId: string): void {
     if (this.closed) return;
     this.lastActivityAt.set(sessionId, this.now());
+    this.fallbackHealth.invalidate(sessionId);
   }
 
   handleEvent(event: PierEvent): void {
@@ -172,6 +196,7 @@ export class SuccessionEngine {
       event.type === 'message.added'
     ) {
       this.lastActivityAt.set(sid, this.now());
+      this.fallbackHealth.invalidate(sid);
     }
     if (isPierTurnTerminal(event.type) || event.activity?.state === 'idle') {
       void this.evaluateSession(sid).catch((error) => {
@@ -191,6 +216,10 @@ export class SuccessionEngine {
 
   async updatePolicy(patch: SuccessionPolicyPatch): Promise<SuccessionPolicy> {
     const next = await this.store.updatePolicy(patch);
+    const open = await this.store.listProposals({ statuses: ['reminded', 'snoozed'] });
+    for (const proposal of open) {
+      await this.reviewSchedule(proposal, next, this.now());
+    }
     this.host.notifyWorkspaceChange();
     await this.armNextTimer();
     return next;
@@ -199,10 +228,22 @@ export class SuccessionEngine {
   async evaluateAllCandidates(): Promise<SuccessionProposal[]> {
     if (this.closed) return [];
     const candidates = (await this.host.listSuccessionCandidates?.()) ?? [];
+    let updatedAtBySession: Map<string, string> | undefined;
+    if (candidates.length > 0 && typeof this.host.listSessions === 'function') {
+      try {
+        const listed = await this.host.listSessions();
+        updatedAtBySession = new Map(listed.sessions.map((s) => [s.id, s.updatedAt]));
+      } catch {
+        // Fail-safe: proceed without cached updatedAt hints.
+      }
+    }
     const created: SuccessionProposal[] = [];
     for (const candidate of candidates) {
       if (this.closed) break;
-      const proposal = await this.evaluateCandidate(candidate);
+      const proposal = await this.evaluateCandidate(
+        candidate,
+        updatedAtBySession?.get(candidate.sessionId),
+      );
       if (proposal) created.push(proposal);
     }
     await this.armNextTimer();
@@ -219,85 +260,123 @@ export class SuccessionEngine {
     return proposal;
   }
 
-  private async resolveCandidateIdentity(
-    sessionId: string,
-    fallbackAgent?: string,
-  ): Promise<{ agent?: string; model?: string }> {
-    try {
-      const cfg = await this.host.readSessionConfiguration?.(sessionId);
-      if (cfg) {
-        return {
-          agent: cfg.session.agent || fallbackAgent,
-          model: cfg.replySelection?.model,
-        };
-      }
-    } catch {
-      // Fail-closed on model lookup: unknown model never matches a verified auto pattern.
-    }
-    return { agent: fallbackAgent, model: undefined };
-  }
-
-  private async evaluateCandidate(
+  private async assessCandidate(
     candidate: SessionSuccessionCandidate,
-  ): Promise<SuccessionProposal | undefined> {
-    const policy = await this.store.getPolicy();
+    policy: SuccessionPolicy,
+    knownUpdatedAt?: string,
+  ) {
     if (policy.exemptGroupIds.includes(candidate.groupId)) return undefined;
 
-    const health = await this.host.readSessionHealth?.(candidate.sessionId);
+    const providerHealth = await this.host.readSessionHealth?.(candidate.sessionId);
+    let identity = await resolveCandidateIdentity(
+      this.host,
+      candidate.sessionId,
+      providerHealth?.agent,
+    );
+    let resolved = resolveSuccessionProfile(policy, {
+      ...identity,
+      groupId: candidate.groupId,
+    });
+    if (resolved.mode === 'disabled') return undefined;
+
+    const requireVolumeOrCreatedAt = Boolean(
+      resolved.dailyRollover ||
+      resolved.thresholds.totalCharsNotice !== undefined ||
+      resolved.thresholds.totalCharsRetire !== undefined,
+    );
+    const health = await this.fallbackHealth.collect(
+      this.host,
+      candidate.sessionId,
+      this.now(),
+      knownUpdatedAt ?? identity.updatedAt,
+      {
+        providerHealth,
+        hasProviderHealth: true,
+        requireVolumeOrCreatedAt,
+      },
+    );
     if (!health) return undefined;
 
-    const identity = await this.resolveCandidateIdentity(candidate.sessionId, health.agent);
-    const resolved = resolveSuccessionProfile(policy, identity);
-    if (resolved.mode === 'disabled') return undefined;
+    if (!identity.agent && health.agent) {
+      identity = { ...identity, agent: health.agent };
+      resolved = resolveSuccessionProfile(policy, {
+        ...identity,
+        groupId: candidate.groupId,
+      });
+      if (resolved.mode === 'disabled') return undefined;
+    }
 
     const evaluation = evaluateRetirementThresholds(
       { ...health, ...(identity.agent && { agent: identity.agent }) },
       resolved.thresholds,
+      {
+        nowMs: this.now(),
+        ...(resolved.dailyRollover && { dailyRollover: resolved.dailyRollover }),
+      },
     );
-    if (!evaluation.shouldPropose) return undefined;
+    return { health, resolved, evaluation };
+  }
 
-    const computeAutoExecuteAt = (nowMs: number): string | null =>
+  private async clearSchedule(
+    proposal: SuccessionProposal,
+    nowMs: number,
+    healthSnapshot?: SuccessionProposal['healthSnapshot'],
+  ) {
+    const expired = proposal.snoozedUntil && Date.parse(proposal.snoozedUntil) <= nowMs;
+    if (proposal.autoExecuteAt !== null || expired) {
+      await this.store.updateProposal(proposal.id, {
+        autoExecuteAt: null,
+        ...(healthSnapshot && { healthSnapshot }),
+        ...(expired && { snoozedUntil: null }),
+      });
+    }
+  }
+
+  private async evaluateCandidate(
+    candidate: SessionSuccessionCandidate,
+    knownUpdatedAt?: string,
+  ): Promise<SuccessionProposal | undefined> {
+    const policy = await this.store.getPolicy();
+    const assessment = await this.assessCandidate(candidate, policy, knownUpdatedAt);
+    const existing = await this.store.getActiveProposalForSession(candidate.sessionId);
+    if (existing?.status === 'executing') return undefined;
+    const nowMs = this.now();
+    const health = assessment?.health;
+    const healthSnapshot =
+      health && existing?.healthSnapshot?.externalInputObserved
+        ? { ...health, externalInputObserved: true }
+        : health;
+    if (!assessment?.evaluation.shouldPropose) {
+      // A later policy edit must not restart the countdown from stale evidence.
+      if (existing) await this.clearSchedule(existing, nowMs, healthSnapshot);
+      return undefined;
+    }
+    const { resolved, evaluation } = assessment;
+    const autoExecuteAt =
       resolved.mode === 'auto' && policy.autoEnabled
         ? new Date(nowMs + resolved.graceMinutes * 60_000).toISOString()
         : null;
 
-    const existing = await this.store.getActiveProposalForSession(candidate.sessionId);
     if (existing) {
-      if (existing.status === 'snoozed') {
-        const untilMs = existing.snoozedUntil ? Date.parse(existing.snoozedUntil) : Number.NaN;
-        if (!Number.isNaN(untilMs) && untilMs > this.now()) {
-          return undefined;
-        }
-        const nowMs = this.now();
-        const reopened = await this.store.updateProposal(existing.id, {
-          status: 'reminded',
-          snoozedUntil: null,
-          profileId: resolved.profile.id,
-          profileMode: resolved.mode,
-          calibrationStatus: resolved.calibrationStatus,
-          autoExecuteAt: computeAutoExecuteAt(nowMs),
-          triggeredReasons: evaluation.reasons,
-          healthSnapshot: health,
-        });
-        if (reopened) {
-          this.emitRemindedEvent(reopened);
-          this.host.notifyWorkspaceChange();
-        }
-        return reopened;
+      const reopen = existing.status === 'snoozed';
+      if (reopen && existing.snoozedUntil && Date.parse(existing.snoozedUntil) > nowMs) {
+        return undefined;
       }
-      // Refresh snapshot/reasons & align autoExecuteAt with live profile mode without resetting active countdown.
-      const nextAutoAt =
-        resolved.mode === 'auto' && policy.autoEnabled
-          ? (existing.autoExecuteAt ?? computeAutoExecuteAt(this.now()))
-          : null;
-      await this.store.updateProposal(existing.id, {
+      const updated = await this.store.updateProposal(existing.id, {
+        ...(reopen && { status: 'reminded', snoozedUntil: null }),
         profileId: resolved.profile.id,
         profileMode: resolved.mode,
         calibrationStatus: resolved.calibrationStatus,
-        autoExecuteAt: nextAutoAt,
+        autoExecuteAt:
+          !reopen && autoExecuteAt ? (existing.autoExecuteAt ?? autoExecuteAt) : autoExecuteAt,
         triggeredReasons: evaluation.reasons,
-        healthSnapshot: health,
+        healthSnapshot,
       });
+      if (reopen && updated) {
+        this.emitRemindedEvent(updated);
+        this.host.notifyWorkspaceChange();
+        return updated;
+      }
       return undefined;
     }
 
@@ -309,7 +388,6 @@ export class SuccessionEngine {
     });
     if (recentSkipped.length > 0) return undefined;
 
-    const nowMs = this.now();
     const remindedAt = new Date(nowMs).toISOString();
     const proposal = await this.store.createProposal({
       id: randomUUID(),
@@ -322,9 +400,9 @@ export class SuccessionEngine {
       profileMode: resolved.mode,
       calibrationStatus: resolved.calibrationStatus,
       triggeredReasons: evaluation.reasons,
-      healthSnapshot: health,
+      healthSnapshot,
       remindedAt,
-      autoExecuteAt: computeAutoExecuteAt(nowMs),
+      autoExecuteAt,
       executionRequestId: randomUUID(),
     });
     this.emitRemindedEvent(proposal);
@@ -348,6 +426,49 @@ export class SuccessionEngine {
     });
   }
 
+  // Recheck the persisted evidence against the live policy on both policy edits and timer delivery.
+  private async reviewSchedule(
+    proposal: SuccessionProposal,
+    policy: SuccessionPolicy,
+    nowMs: number,
+  ) {
+    const health = proposal.healthSnapshot;
+    if (
+      !health ||
+      policy.exemptGroupIds.includes(proposal.groupId) ||
+      (proposal.status === 'snoozed' && !proposal.snoozedUntil)
+    ) {
+      await this.clearSchedule(proposal, nowMs);
+      return;
+    }
+    const identity = await resolveCandidateIdentity(this.host, proposal.sessionId, health.agent);
+    const resolved = resolveSuccessionProfile(policy, { ...identity, groupId: proposal.groupId });
+    const evaluation = evaluateRetirementThresholds(
+      { ...health, ...(identity.agent && { agent: identity.agent }) },
+      resolved.thresholds,
+      { nowMs, dailyRollover: resolved.dailyRollover },
+    );
+    if (resolved.mode === 'disabled' || !evaluation.shouldPropose) {
+      await this.clearSchedule(proposal, nowMs);
+      return;
+    }
+    const automatic = policy.autoEnabled && resolved.mode === 'auto';
+    const autoExecuteAt = automatic
+      ? (proposal.autoExecuteAt ??
+        proposal.snoozedUntil ??
+        new Date(nowMs + resolved.graceMinutes * 60_000).toISOString())
+      : null;
+    if (autoExecuteAt !== proposal.autoExecuteAt || resolved.mode !== proposal.profileMode) {
+      await this.store.updateProposal(proposal.id, {
+        profileId: resolved.profile.id,
+        profileMode: resolved.mode,
+        calibrationStatus: resolved.calibrationStatus,
+        autoExecuteAt,
+      });
+    }
+    if (automatic) return { resolved, isDailyRollover: evaluation.hasDailyRolloverFinding };
+  }
+
   async processDueProposals(): Promise<void> {
     if (this.closed) return;
     const nowMs = this.now();
@@ -367,7 +488,8 @@ export class SuccessionEngine {
     for (const proposal of open) {
       if (this.closed) return;
       if (proposal.status === 'snoozed') {
-        const untilMs = proposal.snoozedUntil ? Date.parse(proposal.snoozedUntil) : Number.NaN;
+        if (!proposal.snoozedUntil) continue;
+        const untilMs = Date.parse(proposal.snoozedUntil);
         if (!Number.isNaN(untilMs) && untilMs > nowMs) {
           if (untilMs < earliestNext) earliestNext = untilMs;
           continue;
@@ -400,20 +522,9 @@ export class SuccessionEngine {
         continue;
       }
 
-      const identity = await this.resolveCandidateIdentity(
-        proposal.sessionId,
-        proposal.healthSnapshot?.agent,
-      );
-      const resolved = resolveSuccessionProfile(policy, identity);
-      if (resolved.mode !== 'auto') {
-        await this.store.updateProposal(proposal.id, {
-          profileId: resolved.profile.id,
-          profileMode: resolved.mode,
-          calibrationStatus: resolved.calibrationStatus,
-          autoExecuteAt: null,
-        });
-        continue;
-      }
+      const schedule = await this.reviewSchedule(proposal, policy, nowMs);
+      if (!schedule) continue;
+      const { resolved, isDailyRollover } = schedule;
 
       if (!sessionsById) {
         try {
@@ -433,6 +544,8 @@ export class SuccessionEngine {
         nowMs,
         profileMode: resolved.mode,
         quietWindowMinutes: resolved.quietWindowMinutes,
+        isDailyRollover,
+        ...(resolved.dailyRollover && { dailyIdleMinutes: resolved.dailyRollover.idleMinutes }),
       });
 
       if (!gate.allowed) {
@@ -509,7 +622,7 @@ export class SuccessionEngine {
         ...(candidate.ownerId && { ownerId: candidate.ownerId }),
         reason: 'manual',
         triggeredReasons: ['用户主动触发主控换代交接'],
-        healthSnapshot: await this.host.readSessionHealth?.(sessionId),
+        healthSnapshot: await this.fallbackHealth.collect(this.host, sessionId, this.now()),
         remindedAt: new Date(this.now()).toISOString(),
         autoExecuteAt: new Date(this.now()).toISOString(),
         executionRequestId: randomUUID(),

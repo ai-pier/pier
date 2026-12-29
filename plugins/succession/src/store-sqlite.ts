@@ -1,9 +1,11 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { SessionSuccessionDistillStatus } from '@ai-pier/core/plugin';
 import {
   DEFAULT_SUCCESSION_THRESHOLDS,
   cloneDefaultProfiles,
+  cloneGroupOverrides,
   defaultSuccessionPolicy,
   type SuccessionCalibrationStatus,
   type SuccessionPolicy,
@@ -44,6 +46,9 @@ export type ProposalRow = {
   execution_request_id: string;
   to_session_id: string | null;
   distilled: number | null;
+  distill_status?: string | null;
+  degraded_reason?: string | null;
+  fallback_summary_used?: number | boolean | null;
   transferred_work_count: number | null;
   rebound_directory_count: number | null;
   verification_receipt_json: string | null;
@@ -102,6 +107,9 @@ export function mergePolicyPatch(
             ...(p.thresholds && { thresholds: { ...p.thresholds } }),
           }))
         : cloneDefaultProfiles(),
+    groupOverrides: patch.groupOverrides
+      ? cloneGroupOverrides(patch.groupOverrides)
+      : cloneGroupOverrides(current.groupOverrides),
     updatedAt: nowIso,
   };
 }
@@ -136,6 +144,13 @@ export function mapProposalRow(row: ProposalRow): SuccessionProposal {
     ...(row.to_session_id ? { toSessionId: row.to_session_id } : {}),
     ...(row.distilled !== null && row.distilled !== undefined
       ? { distilled: Boolean(row.distilled) }
+      : {}),
+    ...(row.distill_status
+      ? { distillStatus: row.distill_status as SessionSuccessionDistillStatus }
+      : {}),
+    ...(row.degraded_reason ? { degradedReason: row.degraded_reason } : {}),
+    ...(row.fallback_summary_used !== null && row.fallback_summary_used !== undefined
+      ? { fallbackSummaryUsed: Boolean(row.fallback_summary_used) }
       : {}),
     ...(row.transferred_work_count !== null && row.transferred_work_count !== undefined
       ? { transferredWorkCount: Number(row.transferred_work_count) }
@@ -197,6 +212,9 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
         execution_request_id TEXT NOT NULL,
         to_session_id TEXT,
         distilled INTEGER,
+        distill_status TEXT,
+        degraded_reason TEXT,
+        fallback_summary_used INTEGER,
         transferred_work_count INTEGER,
         rebound_directory_count INTEGER,
         verification_receipt_json TEXT,
@@ -224,6 +242,15 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
     if (!names.has('calibration_status')) {
       this.db.exec('ALTER TABLE succession_proposals ADD COLUMN calibration_status TEXT');
     }
+    if (!names.has('distill_status')) {
+      this.db.exec('ALTER TABLE succession_proposals ADD COLUMN distill_status TEXT');
+    }
+    if (!names.has('degraded_reason')) {
+      this.db.exec('ALTER TABLE succession_proposals ADD COLUMN degraded_reason TEXT');
+    }
+    if (!names.has('fallback_summary_used')) {
+      this.db.exec('ALTER TABLE succession_proposals ADD COLUMN fallback_summary_used INTEGER');
+    }
   }
 
   close(): void {
@@ -248,6 +275,7 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
         Array.isArray(parsed.profiles) && parsed.profiles.length > 0
           ? parsed.profiles
           : cloneDefaultProfiles(),
+      groupOverrides: cloneGroupOverrides(parsed.groupOverrides),
       updatedAt: row.updated_at,
     };
   }
@@ -365,6 +393,9 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
              health_snapshot_json = ?,
              to_session_id = ?,
              distilled = ?,
+             distill_status = ?,
+             degraded_reason = ?,
+             fallback_summary_used = ?,
              transferred_work_count = ?,
              rebound_directory_count = ?,
              verification_receipt_json = ?,
@@ -398,6 +429,23 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
               ? 1
               : 0
             : null,
+        patch.distillStatus === null
+          ? null
+          : (patch.distillStatus ?? existing.distillStatus ?? null),
+        patch.degradedReason === null
+          ? null
+          : (patch.degradedReason ?? existing.degradedReason ?? null),
+        patch.fallbackSummaryUsed === null
+          ? null
+          : patch.fallbackSummaryUsed !== undefined
+            ? patch.fallbackSummaryUsed
+              ? 1
+              : 0
+            : existing.fallbackSummaryUsed !== undefined
+              ? existing.fallbackSummaryUsed
+                ? 1
+                : 0
+              : null,
         patch.transferredWorkCount ?? existing.transferredWorkCount ?? null,
         patch.reboundDirectoryCount ?? existing.reboundDirectoryCount ?? null,
         patch.verificationReceipt !== undefined

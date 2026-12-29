@@ -13,6 +13,7 @@ import { registerPluginsCommands } from './cli-plugins.ts';
 import { registerRouteCommands } from './cli-route.ts';
 import { registerDoctorCommand } from './cli-doctor-report.ts';
 import { registerAutoUpdateCommands } from './cli-auto-update.ts';
+import { registerAutostartCommands } from './cli-autostart.ts';
 import { attachIdempotentJsonOption } from './cli-options.ts';
 export { CORE_SKIP_PLUGIN_INIT_COMMANDS } from './cli-skip-plugins.ts';
 
@@ -31,6 +32,7 @@ export interface CliContext {
 
 export function registerCoreCliCommands(cli: CliContext, entryScript?: string): void {
   registerWorkspaceCommands(cli);
+  registerAutostartCommands(cli, entryScript);
   registerSessionsCommands(cli);
   registerQueueCommands(cli);
   registerSessionOpsCommands(cli);

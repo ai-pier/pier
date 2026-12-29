@@ -10,6 +10,9 @@ pier runtime add codex claude agy-app           # Install & register local runti
 pier runtime list                               # Inspect registered runtimes
 pier connect                                    # Start standalone background daemon (SSH-friendly)
 pier connect --restart                          # Reload background daemon after adding runtimes/providers (keeps pairing)
+pier autostart enable                           # Run pier connect on the next Linux systemd user manager start
+pier autostart status                           # Check whether Pier starts at boot or login
+pier autostart disable                          # Remove autostart while keeping the current daemon running
 pier start                                      # Start foreground local hub or pair interactively
 pier start --no-open                            # Headless foreground start
 pier expose tailscale                           # Zero-server private HTTPS via Tailscale Serve + pair command
@@ -72,6 +75,14 @@ pier mcp --access read-write                    # Start stdio MCP server (16 cor
 
 Run `pier --help` for the full command tree. Programmatic Node.js tools can reuse the same local credentials via `@ai-pier/sdk/local`.
 
+### Linux autostart
+
+`pier autostart enable` installs one `ai-pier.service` per user under `$XDG_CONFIG_HOME/systemd/user` (normally `~/.config/systemd/user`). It runs `pier connect` once when the systemd user manager starts. Pier continues to handle daemon restarts and upgrades. Run `pier connect` separately for an immediate start.
+
+With lingering enabled, the user manager starts at boot. Otherwise it starts at login. Check `pier autostart status` for `startsAt`. To opt in to boot-time startup for all your user services, run `loginctl enable-linger`. Pier leaves this account setting unchanged.
+
+Re-run `enable` after moving Node or the CLI, or changing the state directory, port, host or project roots. The unit records these settings and a minimal PATH. Supply any other required environment through the user manager.
+
 ### Lightweight status probes for managed desktop apps
 
 For embedded Electron desktop hosts, menu-bar monitors, or high-frequency local health checks, avoid spawning `pier status` on a tight loop or fetching the full `/api/sessions` catalog just to check daemon/pairing health:
@@ -100,6 +111,7 @@ Older records can conflate an explicit permission with a default injected by eit
 **AI Pier** 的主命令行、HTTP/SSE/WSS 服务、多设备汇总/采集节点、按需安装的事项插件、stdio MCP 服务（16 个核心工具）、内置 `ai-pier` Agent Skill 与内置 Web 样板间（需要 Node.js `>= 24.12`，开发机默认 Node 20/22 时可先 `nvm install 24 && nvm use 24` 或使用 [`@ai-pier/setup`](../../packages/setup/README.md)）。
 
 - `pier runtime add codex claude agy-app` / `pier connect --restart`：一键安装并注册本机运行时，若守护进程已运行可用 `--restart` 无损重载（保留既有配对）；`agy-app` 需本机或桌面端开启对应 Sidecar 才能读写活跃会话。
+- Linux 上运行 `pier autostart enable` 可安装当前用户的 `ai-pier.service`，在 systemd 用户管理器下次启动时执行一次 `pier connect`。用 `pier autostart status` 查看启动时机。已开启 linger 的机器会在开机时启动，其他机器会在登录后启动。运行 `pier autostart disable` 可移除配置，正在运行的 Pier 会继续运行。
 - `pier start` / `pier connect --hub ... --pair <短配对码>` / `pier status [--fast]` / `pier disconnect --stop`：开箱即用启动本机工作台，或一条命令后台接入汇总中心；嵌入式 Electron 桌面宿主或高频本地健康探测推荐直接使用携带本机 Bearer Token 的 `GET /api/daemon/status`（~1–2ms 纯内存零子进程，或 SDK `client.daemonStatus()`），命令行场景可用 `pier status --fast`。
 - `pier open --print`：输出 10 分钟一次性本机登录链接；SSH 远程开发机打开前请先将 `4477` 端口转发到本地（`ssh -N -L 4477:127.0.0.1:4477 <user>@<host>` 或开启 IDE 端口转发）。
 - `pier expose tailscale` / `pier expose status` / `pier expose off` / `pier open --tailscale`：零服务器个人多机方案，通过 Tailscale Serve 自动暴露受信任私有 HTTPS 入口（免端口转发）并让 `pair-code` / `invite-device` 自动探测地址（详见[零服务器 Tailscale 指南](../../docs/zero-server-tailscale.md)）。
