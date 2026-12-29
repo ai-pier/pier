@@ -1,5 +1,14 @@
-import type { PierAssistPreset } from '../../../../packages/react/src/primitives/PierAssistBar.tsx';
+import type { PierCoordinatorAssistRequest } from '@ai-pier/core/plugin';
 import { pick, type BriefingMemoryEntry, type InboxFilterRule } from './types.ts';
+
+export interface BriefingAssistPreset {
+  id: string;
+  label: string;
+  intent: string;
+  description?: string;
+  icon?: string;
+  delivery?: PierCoordinatorAssistRequest['delivery'];
+}
 
 export {
   buildBriefingStateSummary,
@@ -9,7 +18,7 @@ export {
   type BriefingAssistSummaryInput,
 } from './briefing-rule-summary.ts';
 
-export function getHomeAssistPresets(isEn: boolean): readonly PierAssistPreset[] {
+export function getHomeAssistPresets(isEn: boolean): readonly BriefingAssistPreset[] {
   return [
     {
       id: 'by-project-cwd',
@@ -80,7 +89,7 @@ export function getHomeAssistPresets(isEn: boolean): readonly PierAssistPreset[]
   ];
 }
 
-export function getUnboundAssistPresets(isEn: boolean): readonly PierAssistPreset[] {
+export function getUnboundAssistPresets(isEn: boolean): readonly BriefingAssistPreset[] {
   return [
     {
       id: 'setup-inbox-all',
@@ -118,7 +127,7 @@ export function getUnboundAssistPresets(isEn: boolean): readonly PierAssistPrese
   ];
 }
 
-export function getRulesAssistPresets(isEn: boolean): readonly PierAssistPreset[] {
+export function getRulesAssistPresets(isEn: boolean): readonly BriefingAssistPreset[] {
   return [
     {
       id: 'rule-by-cwd',
@@ -167,7 +176,7 @@ export function getRulesAssistPresets(isEn: boolean): readonly PierAssistPreset[
   ];
 }
 
-export function getBatchingAssistPresets(isEn: boolean): readonly PierAssistPreset[] {
+export function getBatchingAssistPresets(isEn: boolean): readonly BriefingAssistPreset[] {
   return [
     {
       id: 'batch-faster',
@@ -205,7 +214,7 @@ export function getBatchingAssistPresets(isEn: boolean): readonly PierAssistPres
   ];
 }
 
-export function getMemoryAssistPresets(isEn: boolean): readonly PierAssistPreset[] {
+export function getMemoryAssistPresets(isEn: boolean): readonly BriefingAssistPreset[] {
   return [
     {
       id: 'mem-filter-progress',

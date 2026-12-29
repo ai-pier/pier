@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { RuntimeSource, Session } from '@ai-pier/core';
 import type { PierSidePaneClient, PierWebPluginHost } from '@ai-pier/core/plugin';
-import { BriefingAssistBar } from './BriefingAssistBar.tsx';
-import { buildBriefingStateSummary, getHomeAssistPresets } from './briefing-assist-presets.ts';
-import { BriefingMemoryModal } from './BriefingMemoryModal.tsx';
+import {
+  buildBriefingStateSummary,
+  getHomeAssistPresets,
+  type BriefingAssistPreset,
+} from './briefing-assist-presets.ts';
+import { BriefingCommandBar } from './BriefingCommandBar.tsx';
+import { BriefingConfigDrawer } from './BriefingConfigDrawer.tsx';
 import { CoordinatorEditorModal } from './CoordinatorEditorModal.tsx';
 import { InboxCard } from './InboxCard.tsx';
-import { InboxRulesModal } from './InboxRulesModal.tsx';
 import { InboxTeachModal } from './InboxTeachModal.tsx';
 import { InboxTopBar } from './InboxTopBar.tsx';
 import { InboxUnboundBanner } from './InboxUnboundBanner.tsx';
@@ -68,7 +71,7 @@ export function BriefingView({
   const isEn = locale === 'en';
   const isMobile = useIsMobileWidth();
 
-  const [activeTab, setActiveTab] = useState<InboxTab>('action_needed');
+  const [activeTab, setActiveTab] = useState<InboxTab>('pending');
   const inbox = useBriefingInbox({
     client,
     isEn,
@@ -79,9 +82,8 @@ export function BriefingView({
   });
 
   const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
-  const [rulesOpen, setRulesOpen] = useState(false);
-  const [memoryOpen, setMemoryOpen] = useState(false);
-  const [homeAssistExpanded, setHomeAssistExpanded] = useState<boolean | null>(null);
+  const [configOpen, setConfigOpen] = useState(false);
+  const [assistOpen, setAssistOpen] = useState(false);
   const [teachItem, setTeachItem] = useState<BriefingItem | null>(null);
   const [mobileReplyItem, setMobileReplyItem] = useState<BriefingItem | null>(null);
   const [mobileReplyText, setMobileReplyText] = useState('');
@@ -141,36 +143,36 @@ export function BriefingView({
   }, [devices, sessions]);
 
   const visibleItems = useMemo(() => {
-    if (activeTab === 'action_needed') {
-      return inbox.items.filter((i) => i.status === 'open' && i.bucket === 'action_needed');
-    }
-    if (activeTab === 'review') {
-      return inbox.items.filter((i) => i.status === 'open' && i.bucket === 'review');
+    if (activeTab === 'pending') {
+      const list = inbox.items.filter(
+        (i) => i.status === 'open' && (i.bucket === 'action_needed' || i.bucket === 'review'),
+      );
+      return [...list].sort((a, b) => {
+        const aUrgent = a.bucket === 'action_needed' ? 0 : 1;
+        const bUrgent = b.bucket === 'action_needed' ? 0 : 1;
+        return aUrgent - bUrgent;
+      });
     }
     if (activeTab === 'filtered') {
-      return inbox.items.filter((i) => i.status === 'open' && i.bucket === 'filtered');
+      return inbox.items.filter(
+        (i) => (i.bucket === 'filtered' && i.status === 'open') || i.bucket === 'auto_handled',
+      );
     }
-    if (activeTab === 'auto_handled') {
-      return inbox.items.filter((i) => i.bucket === 'auto_handled');
-    }
-    return inbox.items;
+    return inbox.items.filter((i) => i.status === 'resolved' || i.status === 'dismissed');
   }, [inbox.items, activeTab]);
 
   const tabCounts = useMemo(() => {
     const counts = inbox.activeCoordinator?.counts ?? inbox.status?.counts;
     if (counts) {
-      const all =
-        counts.actionNeeded + counts.review + counts.filtered + counts.snoozed + counts.done;
       return {
-        actionNeeded: counts.actionNeeded,
+        pending: counts.actionNeeded + counts.review,
         review: counts.review,
-        filtered: counts.filtered,
-        autoHandled: counts.autoHandled,
-        all,
+        filtered: counts.filtered + counts.autoHandled,
+        done: counts.done,
       };
     }
-    return { actionNeeded: 0, review: 0, filtered: 0, autoHandled: 0, all: inbox.items.length };
-  }, [inbox.activeCoordinator, inbox.status, inbox.items.length]);
+    return { pending: 0, review: 0, filtered: 0, done: 0 };
+  }, [inbox.activeCoordinator, inbox.status]);
 
   const handleMobileReplySubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -206,8 +208,25 @@ export function BriefingView({
       }),
     [isEn, inbox.rules, inbox.memories, inbox.activeCoordinator, sessions, queue],
   );
-  const homeAssistPresets = useMemo(() => getHomeAssistPresets(isEn), [isEn]);
-  const isHomeAssistOpen = homeAssistExpanded ?? !isMobile;
+
+  const topCommandPresets = useMemo<readonly BriefingAssistPreset[]>(() => {
+    const all = getHomeAssistPresets(isEn);
+    const byId = new Map(all.map((p) => [p.id, p]));
+    return [
+      {
+        ...(byId.get('by-project-cwd') ?? all[0]!),
+        label: pick(isEn, '只收指定项目', 'Watch a project'),
+      },
+      {
+        ...(byId.get('mute-session-keyword') ?? all[2]!),
+        label: pick(isEn, '屏蔽噪音会话', 'Mute noisy sessions'),
+      },
+      {
+        ...(byId.get('review-config') ?? all[all.length - 1]!),
+        label: pick(isEn, '梳理当前配置', 'Review setup'),
+      },
+    ];
+  }, [isEn]);
 
   return (
     <div className="pier-briefing-root" data-testid="briefing-view-root">
@@ -216,26 +235,45 @@ export function BriefingView({
           isEn={isEn}
           coordinators={inbox.status?.coordinators ?? []}
           activeCoordinator={inbox.activeCoordinator}
+          sessions={sessions}
           queue={queue}
           flushing={inbox.flushing}
-          refreshing={inbox.refreshing}
+          assistOpen={assistOpen}
+          onToggleAssist={() => setAssistOpen((v) => !v)}
+          onOpenConfig={() => setConfigOpen(true)}
           onSelectCoordinator={(id) => {
             inbox.selectCoord(id);
             void inbox.refresh(id);
           }}
-          onFlushNow={() => void inbox.flushNow()}
-          onOpenRules={() => setRulesOpen(true)}
-          onOpenMemory={() => setMemoryOpen(true)}
-          onOpenSettings={() => setEditorMode('edit')}
           onOpenCoordinatorSession={onSelectSession}
+          onBindSession={inbox.quickBindSession}
           onCreateCoordinator={() => setEditorMode('create')}
-          onRefresh={() => void inbox.refresh()}
+          onFlushNow={() => void inbox.flushNow()}
         />
 
-        {showUnboundBanner ? (
+        {assistOpen && (
+          <BriefingCommandBar
+            testId="briefing-home-command-bar"
+            locale={locale}
+            surface="top"
+            stateSummary={stateSummary}
+            placeholder={pick(
+              isEn,
+              '告诉 Agent 你想怎么配，如：只收 AI Pier 的主控消息…',
+              'Tell Agent how to configure your inbox, e.g. only watch AI Pier leads…',
+            )}
+            submitLabel={pick(isEn, '发送', 'Send')}
+            presets={topCommandPresets}
+            sessions={sessions}
+            boundSessionId={inbox.activeCoordinator?.coordinatorSessionId}
+            onAssist={onAssist}
+            onAfterRouted={() => setAssistOpen(false)}
+          />
+        )}
+
+        {showUnboundBanner && (
           <InboxUnboundBanner
             locale={locale}
-            theme={theme}
             runtimes={targetRuntimes}
             sessions={sessions}
             createTarget={createTarget}
@@ -245,78 +283,16 @@ export function BriefingView({
             onBindSession={inbox.quickBindSession}
             onOpenCustomModal={() => setEditorMode('create')}
           />
-        ) : (
-          !inbox.loading && (
-            <section
-              className="pier-briefing-home-assist-section"
-              data-testid="briefing-home-assist-section"
-            >
-              {isHomeAssistOpen ? (
-                <BriefingAssistBar
-                  testId="briefing-home-assist-bar"
-                  locale={locale}
-                  theme={theme}
-                  variant="compact"
-                  title={pick(
-                    isEn,
-                    '让 Agent 帮你调整收件箱规则、合批或分拣习惯',
-                    'Ask any agent to configure rules, batching, or triage habits',
-                  )}
-                  statusSummary={stateSummary}
-                  stateSummary={stateSummary}
-                  presets={homeAssistPresets}
-                  sessions={sessions}
-                  boundSessionId={inbox.activeCoordinator?.coordinatorSessionId}
-                  onAssist={onAssist}
-                  manualAction={
-                    <button
-                      type="button"
-                      className="pier-assist-manual-btn"
-                      data-testid="briefing-home-assist-collapse"
-                      onClick={() => setHomeAssistExpanded(false)}
-                    >
-                      <span>{pick(isEn, '收起', 'Hide')}</span>
-                    </button>
-                  }
-                />
-              ) : (
-                <div
-                  className="pier-briefing-home-assist-strip"
-                  data-testid="briefing-home-assist-strip"
-                >
-                  <div className="pier-briefing-home-assist-strip-copy">
-                    <strong>{pick(isEn, 'Agent 对话代配', 'Agent-Assisted Setup')}</strong>
-                    <span>{stateSummary}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="pier-briefing-btn is-sm is-primary"
-                    data-testid="briefing-home-assist-expand"
-                    onClick={() => setHomeAssistExpanded(true)}
-                  >
-                    {pick(isEn, '让 Agent 帮我配', 'Configure with Agent')}
-                  </button>
-                </div>
-              )}
-            </section>
-          )
         )}
 
         <nav className="pier-inbox-tabs" role="tablist" data-testid="briefing-inbox-tabs">
           {(
             [
-              [
-                'action_needed',
-                pick(isEn, '待我处理', 'Action Needed'),
-                tabCounts.actionNeeded,
-                true,
-              ],
-              ['review', pick(isEn, '待过目', 'Review'), tabCounts.review, false],
-              ['filtered', pick(isEn, '已过滤', 'Filtered'), tabCounts.filtered, false],
-              ['auto_handled', pick(isEn, '已代办', 'Auto-Handled'), tabCounts.autoHandled, false],
-              ['all', pick(isEn, '全部 / 已处理', 'All / Done'), tabCounts.all, false],
+              ['pending', pick(isEn, '待处理', 'Pending'), tabCounts.pending],
+              ['filtered', pick(isEn, '已过滤', 'Filtered'), tabCounts.filtered],
+              ['done', pick(isEn, '已完成', 'Done'), tabCounts.done],
             ] as const
-          ).map(([tabKey, label, count, isDanger]) => (
+          ).map(([tabKey, label, count]) => (
             <button
               key={tabKey}
               type="button"
@@ -327,34 +303,20 @@ export function BriefingView({
               onClick={() => setActiveTab(tabKey)}
             >
               <span>{label}</span>
-              {count > 0 && (
-                <span className={`pier-inbox-tab-badge${isDanger ? ' is-danger' : ''}`}>
-                  {count}
-                </span>
-              )}
+              {count > 0 && <span className="pier-tab-count">{count}</span>}
             </button>
           ))}
-          {activeTab === 'review' && tabCounts.review > 0 && (
-            <button
-              type="button"
-              className="pier-briefing-btn is-sm is-ghost pier-inbox-mark-all"
-              data-testid="briefing-mark-review-done-btn"
-              onClick={() => void inbox.markReviewDone()}
-            >
-              {pick(isEn, '全部已阅', 'Mark All Read')}
-            </button>
-          )}
         </nav>
 
         {inbox.loadError && (
-          <div className="pier-briefing-error-banner" role="alert">
-            <div className="pier-briefing-error-copy">
-              <strong>{pick(isEn, '加载失败', 'Load failed')}</strong>
-              <p>{inbox.loadError}</p>
-            </div>
+          <div className="pier-inbox-inline-notice is-error" role="alert">
+            <span className="pier-inbox-inline-notice-text">
+              {pick(isEn, '加载失败：', 'Load failed: ')}
+              {inbox.loadError}
+            </span>
             <button
               type="button"
-              className="pier-briefing-btn is-sm"
+              className="pier-inbox-text-action"
               onClick={() => void inbox.refresh()}
             >
               {pick(isEn, '重试', 'Retry')}
@@ -368,19 +330,17 @@ export function BriefingView({
           ) : visibleItems.length === 0 ? (
             <div className="pier-inbox-empty" data-testid="briefing-empty-state">
               <strong>
-                {activeTab === 'action_needed'
-                  ? pick(
-                      isEn,
-                      '太棒了，当前没有需要你处理的会话消息',
-                      'All clear — no session messages need your action',
-                    )
-                  : pick(isEn, '该分类下暂无消息', 'No messages in this tab')}
+                {activeTab === 'pending'
+                  ? pick(isEn, '一切清爽，暂无待处理消息', 'Inbox zero — nothing pending')
+                  : activeTab === 'filtered'
+                    ? pick(isEn, '暂无已过滤或已代办消息', 'No filtered or auto-handled items')
+                    : pick(isEn, '暂无已完成记录', 'No completed items yet')}
               </strong>
               <span>
                 {pick(
                   isEn,
-                  '来源会话发出新回复时，会按你的路由规则自动入箱并由目标会话智能分拣。',
-                  'New replies matching your routing rules will appear here and be triaged automatically.',
+                  '命中规则的新会话消息会按你的偏好自动汇总于此。',
+                  'New session replies matching your rules will arrive here automatically.',
                 )}
               </span>
             </div>
@@ -389,6 +349,7 @@ export function BriefingView({
               <InboxCard
                 key={item.id}
                 item={item}
+                activeTab={activeTab}
                 isEn={isEn}
                 isMobile={isMobile}
                 busy={inbox.busyItemId === item.id}
@@ -423,12 +384,27 @@ export function BriefingView({
               <h3>{mobileReplyItem.title}</h3>
               <button
                 type="button"
-                className="pier-briefing-btn is-ghost"
+                className="pier-drawer-close"
+                aria-label={pick(isEn, '关闭', 'Close')}
                 onClick={() => setMobileReplyItem(null)}
               >
-                ✕
+                ×
               </button>
             </div>
+            {mobileReplyItem.suggestedOptions.length > 0 && (
+              <div className="pier-inbox-suggestions">
+                {mobileReplyItem.suggestedOptions.map((opt, idx) => (
+                  <button
+                    key={`${idx}-${opt}`}
+                    type="button"
+                    className="pier-inbox-suggestion-link"
+                    onClick={() => setMobileReplyText(opt)}
+                  >
+                    {opt}
+                  </button>
+                ))}
+              </div>
+            )}
             <textarea
               className="pier-briefing-textarea"
               data-testid="briefing-mobile-reply-input"
@@ -437,8 +413,8 @@ export function BriefingView({
               onChange={(e) => setMobileReplyText(e.target.value)}
               placeholder={pick(
                 isEn,
-                '输入回复并直接发回原主控，自动消红点…',
-                'Reply directly to the lead session and clear badge…',
+                '直接回复原会话并自动完成…',
+                'Reply to source session and mark done…',
               )}
             />
             <button
@@ -447,17 +423,18 @@ export function BriefingView({
               data-testid="briefing-mobile-reply-send"
               disabled={!mobileReplyText.trim()}
             >
-              {pick(isEn, '发送并消红点', 'Send & Clear')}
+              {pick(isEn, '发送并完成', 'Send & Done')}
             </button>
           </form>
         </div>
       )}
 
-      <InboxRulesModal
-        open={rulesOpen}
+      <BriefingConfigDrawer
+        open={configOpen}
         locale={locale}
-        theme={theme}
         rules={inbox.rules}
+        memories={inbox.memories}
+        audits={inbox.audits}
         availableGroups={inbox.status?.availableGroups ?? []}
         hasTopologyProvider={inbox.status?.hasTopologyProvider}
         sessions={sessions}
@@ -465,11 +442,14 @@ export function BriefingView({
         activeCoordinator={inbox.activeCoordinator}
         stateSummary={stateSummary}
         onAssist={onAssist}
-        onClose={() => setRulesOpen(false)}
+        onClose={() => setConfigOpen(false)}
         onCreateRule={inbox.createRule}
         onUpdateRule={inbox.updateRule}
         onDeleteRule={inbox.deleteRule}
+        onUpsertMemory={inbox.upsertMemory}
+        onDeleteMemory={inbox.deleteMemory}
         onUpdateCoordinator={inbox.updateCoordinator}
+        onSelectSession={onSelectSession}
       />
 
       <InboxTeachModal
@@ -494,22 +474,6 @@ export function BriefingView({
         onCreate={inbox.createCoordinator}
         onUpdate={inbox.updateCoordinator}
         onCreateSession={inbox.createSession}
-      />
-
-      <BriefingMemoryModal
-        open={memoryOpen}
-        locale={locale}
-        theme={theme}
-        memories={inbox.memories}
-        audits={inbox.audits}
-        sessions={sessions}
-        boundSessionId={inbox.activeCoordinator?.coordinatorSessionId}
-        stateSummary={stateSummary}
-        onAssist={onAssist}
-        onClose={() => setMemoryOpen(false)}
-        onUpsertMemory={inbox.upsertMemory}
-        onDeleteMemory={inbox.deleteMemory}
-        onSelectSession={onSelectSession}
       />
     </div>
   );

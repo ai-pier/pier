@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -21,12 +21,52 @@ async function assertNoHorizontalOverflow(page: Page, label: string): Promise<vo
   );
 }
 
+async function assertSingleRowTopbar(page: Page, label: string): Promise<void> {
+  const height = await page
+    .locator('.pier-inbox-topbar-row')
+    .evaluate((el) => el.getBoundingClientRect().height);
+  assert.ok(
+    height <= 46,
+    `[${label}] Top bar wrapped onto multiple rows: height=${height.toFixed(1)}px`,
+  );
+}
+
+async function assertReadableContrast(page: Page, label: string): Promise<void> {
+  const contrast = await page.evaluate(() => {
+    const parseRgb = (raw: string): [number, number, number] => {
+      const m = raw.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [128, 128, 128];
+    };
+    const luminance = ([r, g, b]: [number, number, number]) => {
+      const f = (v: number) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const root = document.querySelector('[data-testid="briefing-view-root"]');
+    const title = document.querySelector('.pier-inbox-title');
+    if (!root || !title) return null;
+    const bg = luminance(parseRgb(getComputedStyle(root).backgroundColor));
+    const fg = luminance(parseRgb(getComputedStyle(title).color));
+    const [hi, lo] = bg > fg ? [bg, fg] : [fg, bg];
+    return (hi + 0.05) / (lo + 0.05);
+  });
+  assert.ok(
+    contrast !== null && contrast >= 7,
+    `[${label}] Expected crisp primary text contrast >= 7, got ${contrast}`,
+  );
+}
+
 test(
-  'plugin-briefing v2 Web E2E: Agent-First PierAssistBar handoff, collapsible manual forms, Coordinator Inbox 4 tabs, inline reply, rules/batching/memory modals, light & dark at 1440px & 390px',
+  'plugin-briefing v2 Minimalist Web E2E: Linear Inbox 3 tabs, single-row topbar, unified Configure drawer, overflow menus, Agent command bar, light & dark at 1440px & 390px',
   { timeout: 120_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-web-v2-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
+
+    const qaDir = process.env.BRIEFING_QA_SCREENSHOT_DIR?.trim();
+    if (qaDir) await mkdir(qaDir, { recursive: true });
 
     const delivered: Array<{ nativeId: string; text: string }> = [];
     const sessions: NativeSession[] = [
@@ -40,6 +80,13 @@ test(
       {
         nativeId: 'lead-beta',
         title: 'Release Pipeline Lead',
+        cwd: dir,
+        updatedAt: new Date().toISOString(),
+        activity: { state: 'idle' },
+      },
+      {
+        nativeId: 'coord-wukong',
+        title: '悟空',
         cwd: dir,
         updatedAt: new Date().toISOString(),
         activity: { state: 'idle' },
@@ -69,7 +116,7 @@ test(
         const nativeId = `created-coord-${sessions.length + 1}`;
         sessions.push({
           nativeId,
-          title: '收件箱总控会话',
+          title: '分拣助手',
           cwd,
           updatedAt: new Date().toISOString(),
           activity: { state: 'idle' },
@@ -95,8 +142,9 @@ test(
     const sessionList = listRes.json<{ sessions: Array<{ id: string; title: string }> }>().sessions;
     const alphaId = sessionList.find((s) => s.title === 'API Gateway Lead')!.id;
     const betaId = sessionList.find((s) => s.title === 'Release Pipeline Lead')!.id;
+    const wukongId = sessionList.find((s) => s.title === '悟空')!.id;
 
-    // Activate Overview & seed 4 inbox messages across action_needed / review / filtered / auto_handled
+    // Activate Overview & seed 4 messages spanning action_needed, review, filtered, auto_handled
     await server.inject({
       method: 'POST',
       url: '/api/plugins/briefing/onboarding/activate',
@@ -114,8 +162,8 @@ test(
         groupTitle: 'API 网关重构',
         bucket: 'action_needed',
         priority: 'urgent',
-        title: '确认是否切换新限流阈值',
-        summary: '灰度压测已通过，是否全量切换到新阈值？',
+        title: '确认是否全量切换新限流阈值',
+        summary: '灰度压测 p99 稳定在 18ms，核心指标无异常，是否全量切流？',
         suggestedOptions: ['同意全量切换', '先灰度 20%'],
       },
     });
@@ -132,7 +180,7 @@ test(
         bucket: 'review',
         priority: 'review',
         title: '夜间回归测试全绿',
-        summary: '128 条集成测试全部通过。',
+        summary: '128 条端到端集成测试全部通过，构建产物已准备就绪。',
       },
     });
     const reviewItemId = upReview.json<{ item: { id: string } }>().item.id;
@@ -147,7 +195,7 @@ test(
         bucket: 'filtered',
         priority: 'digest',
         title: '例行心跳同步',
-        summary: '定时心跳正常。',
+        summary: '定时心跳正常，无需关注。',
       },
     });
     const filteredItemId = upFiltered.json<{ item: { id: string } }>().item.id;
@@ -162,7 +210,7 @@ test(
         bucket: 'auto_handled',
         priority: 'digest',
         title: '已自动确认环境健康检查',
-        summary: '总控按授权策略已代回原会话。',
+        summary: '分拣助手按授权偏好已代回原会话。',
       },
     });
     const autoHandledItemId = upAutoHandled.json<{ item: { id: string } }>().item.id;
@@ -217,160 +265,215 @@ test(
     await briefingTab.click();
     await desktop.getByTestId('briefing-view-root').waitFor();
     await desktop.getByTestId('briefing-unbound-banner').waitFor();
-    await desktop.getByTestId('briefing-unbound-assist-bar').waitFor();
-    await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor();
+    await assertSingleRowTopbar(desktop, 'desktop light unbound');
     await assertNoHorizontalOverflow(desktop, 'desktop light unbound');
+    await assertReadableContrast(desktop, 'desktop light');
 
-    // Unbound Agent-First handoff: clicking preset routes to an ordinary session with skillHint + stateSummary
-    const qaDir = process.env.BRIEFING_QA_SCREENSHOT_DIR?.trim();
-    if (qaDir) {
-      await desktop.screenshot({ path: join(qaDir, 'desktop-light-unbound.png') });
-    }
-    await desktop
-      .locator('[data-testid="briefing-unbound-assist-bar"] [data-preset-id="setup-inbox-all"]')
-      .click();
-    await desktop.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
+    // Verify 3-tab layout & pending aggregates action_needed + review
+    assert.equal(
+      await desktop.locator('[data-testid="briefing-inbox-tabs"] [role="tab"]').count(),
+      3,
+    );
+    await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor();
+    await desktop.getByTestId(`briefing-card-${reviewItemId}`).waitFor();
+    await desktop.getByTestId(`briefing-urgent-dot-${actionItemId}`).waitFor();
+    assert.equal(
+      await desktop.getByTestId(`briefing-urgent-dot-${reviewItemId}`).count(),
+      0,
+      'Review items must not display urgent coral dot',
+    );
+    // Default list state hides suggestion chips & top command bar
+    assert.equal(await desktop.getByTestId(`briefing-options-${actionItemId}`).count(), 0);
+    assert.equal(await desktop.getByTestId('briefing-home-command-bar').count(), 0);
+
+    // Unbound Agent handoff works with pier-briefing skillHint + stateSummary
+    await desktop.getByTestId('briefing-unbound-assist-btn').click();
+    const assistToast = desktop.getByTestId('coordinator-assist-toast');
+    await assistToast.waitFor({ state: 'visible' });
     const composer = desktop.getByTestId('reply-input');
     await composer.waitFor({ state: 'visible' });
     const draftAfterUnbound = await composer.innerText();
-    assert.match(draftAfterUnbound, /pier-briefing/, 'Draft must include pier-briefing skillHint');
-    assert.match(
-      draftAfterUnbound,
-      /未绑默认分拣会话/,
-      'Draft must include plain-language unbound stateSummary',
-    );
+    assert.match(draftAfterUnbound, /pier-briefing/);
+    assert.match(draftAfterUnbound, /未绑默认分拣会话/);
     await composer.fill('');
+    await assistToast.locator('button').click();
 
-    // Return to Overview and quick-create triage session
+    // Return and bind existing session ("悟空") via 1-line unbound bar
     await briefingTab.click();
-    await desktop.getByTestId('briefing-quick-setup-btn').click();
+    await desktop.getByTestId('briefing-bind-existing-toggle').click();
+    await desktop.getByTestId(`briefing-unbound-bind-${wukongId}`).click();
     await desktop.getByTestId('briefing-unbound-banner').waitFor({ state: 'hidden' });
-    await desktop.getByTestId('briefing-open-coord-session-btn').waitFor();
-    await desktop.getByTestId('briefing-home-assist-bar').waitFor();
-    assert.equal(
-      await desktop.locator('[data-testid="briefing-home-assist-bar"] .pier-assist-preset').count(),
-      6,
-      'Bound home assist bar exposes 6 scenario presets',
-    );
+    assert.match(await desktop.getByTestId('briefing-status-trigger').innerText(), /悟空/);
+    await desktop.mouse.move(10, 10);
 
-    // Rules modal: Agent-First top bar + readable rule cards + manual long form COLLAPSED by default
-    await desktop.getByTestId('briefing-rules-btn').click();
-    await desktop.getByTestId('briefing-rules-modal').waitFor();
+    // Capture Screenshot 01: Desktop 1440px Light Main Inbox
+    if (qaDir) {
+      await desktop.screenshot({ path: join(qaDir, '01-desktop-light-inbox.png') });
+    }
+
+    // Expand collapsible top Agent command bar -> verify 3 link presets & target picker
+    await desktop.getByTestId('briefing-assist-toggle-btn').click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor();
+    assert.equal(
+      await desktop.locator('[data-testid="briefing-home-command-bar-presets"] button').count(),
+      3,
+    );
+    await desktop.getByTestId('briefing-home-command-bar-target-toggle').click();
+    await desktop.getByTestId('briefing-home-command-bar-target-picker').waitFor();
+    await desktop.getByTestId(`briefing-home-command-bar-target-${alphaId}`).click();
+    await desktop.getByTestId('briefing-assist-toggle-btn').click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor({ state: 'hidden' });
+
+    // Open unified Configure drawer -> Rules tab
+    await desktop.getByTestId('briefing-config-btn').click();
+    await desktop.getByTestId('briefing-config-drawer').waitFor();
     assert.equal(await desktop.locator('select').count(), 0, 'Zero native <select> in Inbox UI');
-    await desktop.getByTestId('briefing-rules-assist-bar').waitFor();
-    await desktop.getByTestId('briefing-rules-assist-bar-capabilities').waitFor();
-    await desktop.getByTestId('briefing-rule-item-default-all-leads').waitFor();
     assert.equal(
       await desktop.getByTestId('briefing-rule-manual-form').count(),
       0,
-      'Manual rule form must be collapsed by default',
+      'Manual rule form must stay collapsed by default',
     );
-    assert.equal(
-      await desktop.getByTestId('briefing-rule-groups-section').count(),
-      0,
-      'Topology group picker must stay hidden when no topology provider is active',
-    );
-    if (qaDir) {
-      await desktop.screenshot({ path: join(qaDir, 'desktop-light-rules-modal.png') });
-    }
+    await desktop.getByTestId('briefing-drawer-command-bar').waitFor();
+    await desktop.getByTestId('briefing-drawer-command-bar-helper').waitFor();
+    await desktop.getByTestId('briefing-rule-item-default-all-leads').waitFor();
+    await desktop.getByTestId('briefing-rule-toggle-default-all-leads').waitFor();
 
-    // Expand manual rule form -> add rule -> verify readable summary card appears
+    // Add one extra rule so the rules drawer looks realistic in screenshots
     await desktop.getByTestId('briefing-rules-manual-toggle').click();
     await desktop.getByTestId('briefing-rule-manual-form').waitFor();
     await desktop.getByTestId('briefing-rule-name-input').fill('路由项目目录到指定会话');
     await desktop.getByTestId('briefing-rule-agents-input').fill('codex');
     await desktop.getByTestId('briefing-rule-cwd-input').fill('/workspace/app');
-    await desktop.getByTestId(`briefing-rule-target-${betaId}`).click();
+    await desktop.getByTestId(`briefing-rule-target-${wukongId}`).click();
     await desktop.getByTestId('briefing-rule-save-btn').click();
     await desktop.getByText('路由项目目录到指定会话').waitFor();
     await desktop.getByTestId('briefing-rule-manual-form').waitFor({ state: 'hidden' });
 
-    // Batching tab: Agent-First assist bar + 4-metric summary first, manual inputs COLLAPSED by default
-    await desktop.getByTestId('briefing-rules-tab-batching').click();
-    await desktop.getByTestId('briefing-batching-assist-bar').waitFor();
-    await desktop.getByTestId('briefing-batching-summary').waitFor();
-    assert.equal(
-      await desktop.getByTestId('briefing-batching-manual-form').count(),
-      0,
-      'Manual batching form must be collapsed by default',
+    // Capture Screenshot 02: Desktop 1440px Light Configure Drawer - Rules
+    if (qaDir) {
+      await desktop.screenshot({ path: join(qaDir, '02-desktop-light-drawer-rules.png') });
+    }
+
+    // Rule overflow menu (`···`) exposes Agent edit / manual edit / delete
+    await desktop.getByTestId('briefing-rule-more-default-all-leads').click();
+    await desktop.getByTestId('briefing-rule-menu-default-all-leads').waitFor();
+    await desktop.getByTestId('briefing-rule-ask-agent-default-all-leads').waitFor();
+    await desktop.getByTestId('briefing-rule-edit-default-all-leads').waitFor();
+    await desktop.getByTestId('briefing-rule-delete-default-all-leads').waitFor();
+    await desktop.keyboard.press('Escape');
+
+    // Switch to Preferences tab -> add preference without exposing technical key
+    await desktop.getByTestId('briefing-config-tab-prefs').click();
+    assert.equal(await desktop.getByTestId('briefing-memory-manual-form').count(), 0);
+    await desktop.getByTestId('briefing-memory-manual-toggle').click();
+    await desktop.getByTestId('briefing-memory-title-input').fill('夜间免打扰');
+    await desktop
+      .getByTestId('briefing-memory-content-input')
+      .fill('晚上 22 点后非紧急进度自动过滤，仅线上发版与阻塞留给我拍板。');
+    await desktop.getByTestId('briefing-memory-save-btn').click();
+    await desktop.getByText('夜间免打扰').waitFor();
+    const prefsText = await desktop.getByTestId('briefing-memory-list').innerText();
+    assert.doesNotMatch(
+      prefsText,
+      /pref-[a-z0-9]{4,}/,
+      'Preferences must never expose pref-xxx keys',
     );
+
+    // Switch to Batching tab -> verify key-value rows & manual form stays open after save
+    await desktop.getByTestId('briefing-config-tab-batching').click();
+    await desktop.getByTestId('briefing-batching-summary').waitFor();
+    assert.equal(await desktop.getByTestId('briefing-batching-manual-form').count(), 0);
     await desktop.getByTestId('briefing-batching-manual-toggle').click();
     await desktop.getByTestId('briefing-debounce-input').fill('15');
     await desktop.getByTestId('briefing-maxbatch-input').fill('8');
     await desktop.getByTestId('briefing-batch-save-btn').click();
     await desktop.getByTestId('briefing-batch-saved-hint').waitFor();
-    await desktop.getByTestId('briefing-rules-modal').getByRole('button', { name: '关闭' }).click();
 
-    // Policy Memory modal: Agent-First top bar + 3 presets, manual key/title form COLLAPSED by default
-    await desktop.getByTestId('briefing-memory-btn').click();
-    await desktop.getByTestId('briefing-memory-modal').waitFor();
-    await desktop.getByTestId('briefing-memory-assist-bar').waitFor();
-    assert.equal(
-      await desktop
-        .locator('[data-testid="briefing-memory-assist-bar"] .pier-assist-preset')
-        .count(),
-      3,
-      'Memory assist bar exposes 3 high-frequency presets',
-    );
-    assert.equal(
-      await desktop.getByTestId('briefing-memory-manual-form').count(),
-      0,
-      'Manual policy memory key/title form must be collapsed by default',
-    );
-    await desktop.getByTestId('briefing-memory-manual-toggle').click();
-    await desktop.getByTestId('briefing-memory-key-input').fill('quiet-hours');
-    await desktop.getByTestId('briefing-memory-title-input').fill('夜间免打扰');
-    await desktop.getByTestId('briefing-memory-content-input').fill('晚上 22 点后仅紧急阻塞提醒');
-    await desktop.getByTestId('briefing-memory-save-btn').click();
-    await desktop.getByTestId('briefing-memory-item-quiet-hours').waitFor();
-
-    // Click "让 Agent 修改" on memory card -> routes via configureWithCoordinator with skillHint + stateSummary
-    await desktop.getByTestId('briefing-memory-ask-agent-quiet-hours').click();
-    await desktop.getByTestId('briefing-memory-modal').waitFor({ state: 'hidden' });
-    await desktop.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
+    // Verify Agent handoff from Prefs overflow menu
+    await desktop.getByTestId('briefing-config-tab-prefs').click();
+    const firstPrefMore = desktop.locator('[data-testid^="briefing-memory-more-"]').first();
+    await firstPrefMore.click();
+    await desktop.locator('[data-testid^="briefing-memory-ask-agent-"]').first().click();
+    await desktop.getByTestId('briefing-config-drawer').waitFor({ state: 'hidden' });
+    await assistToast.waitFor({ state: 'visible' });
     await composer.waitFor({ state: 'visible' });
     const draftAfterMem = await composer.innerText();
-    assert.match(draftAfterMem, /quiet-hours/);
     assert.match(draftAfterMem, /pier-briefing/);
-    assert.match(draftAfterMem, /1 条策略记忆/);
+    assert.match(draftAfterMem, /夜间免打扰/);
     await composer.fill('');
+    await assistToast.locator('button').click();
 
-    // Return to Overview and verify tabs + inline reply + teach modal
+    // Return to Overview, test Dark Mode & capture Screenshot 03 before mutating items
     await briefingTab.click();
-    await desktop.getByTestId('briefing-tab-review').click();
-    await desktop.getByTestId(`briefing-card-${reviewItemId}`).waitFor();
-    await desktop.getByTestId('briefing-mark-review-done-btn').click();
-    await desktop.getByTestId(`briefing-card-${reviewItemId}`).waitFor({ state: 'hidden' });
+    await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor();
+    await desktop.getByRole('button', { name: /深色模式/ }).click();
+    await desktop.mouse.move(10, 10);
+    await assertNoHorizontalOverflow(desktop, 'desktop dark home');
+    await assertReadableContrast(desktop, 'desktop dark');
+    if (qaDir) {
+      await desktop.screenshot({ path: join(qaDir, '03-desktop-dark-inbox.png') });
+    }
 
+    // Switch back to light mode and test 3 tabs, inline reply, overflow menu, and Done tab
+    await desktop.getByRole('button', { name: /浅色模式/ }).click();
     await desktop.getByTestId('briefing-tab-filtered').click();
     await desktop.getByTestId(`briefing-card-${filteredItemId}`).waitFor();
+    await desktop.getByTestId(`briefing-card-${autoHandledItemId}`).waitFor();
+    assert.match(
+      await desktop.getByTestId(`briefing-card-sub-${filteredItemId}`).innerText(),
+      /已过滤/,
+    );
+    assert.match(
+      await desktop.getByTestId(`briefing-card-sub-${autoHandledItemId}`).innerText(),
+      /已代办/,
+    );
+
+    // Rescue filtered item via `···` overflow menu
+    await desktop.getByTestId(`briefing-more-${filteredItemId}`).click();
     await desktop.getByTestId(`briefing-rescue-${filteredItemId}`).click();
     await desktop.getByTestId(`briefing-card-${filteredItemId}`).waitFor({ state: 'hidden' });
 
-    await desktop.getByTestId('briefing-tab-auto_handled').click();
-    await desktop.getByTestId(`briefing-card-${autoHandledItemId}`).waitFor();
-
-    await desktop.getByTestId('briefing-tab-action_needed').click();
+    // Back to Pending: click Reply -> suggestion links appear -> send reply -> moves to Done
+    await desktop.getByTestId('briefing-tab-pending').click();
+    await desktop.getByTestId(`briefing-reply-toggle-${actionItemId}`).click();
+    await desktop.getByTestId(`briefing-options-${actionItemId}`).waitFor();
     await desktop.getByTestId(`briefing-option-${actionItemId}-0`).click();
     await desktop.getByTestId(`briefing-reply-send-${actionItemId}`).click();
     await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor({ state: 'hidden' });
     assert.ok(delivered.some((d) => d.nativeId === 'lead-alpha' && d.text === '同意全量切换'));
 
+    // Teach rule via `···` overflow menu
+    await desktop.getByTestId(`briefing-more-${filteredItemId}`).click();
     await desktop.getByTestId(`briefing-teach-${filteredItemId}`).click();
     await desktop.getByTestId('briefing-teach-modal').waitFor();
     await desktop.getByTestId('briefing-teach-save-btn').click();
     await desktop.getByTestId('briefing-teach-modal').waitFor({ state: 'hidden' });
 
-    // Dark mode check on desktop (home + rules modal)
-    await desktop.getByRole('button', { name: /深色模式/ }).click();
-    await assertNoHorizontalOverflow(desktop, 'desktop dark home');
-    await desktop.getByTestId('briefing-rules-btn').click();
-    await desktop.getByTestId('briefing-rules-modal').waitFor();
-    await assertNoHorizontalOverflow(desktop, 'desktop dark rules modal');
-    await desktop.getByTestId('briefing-rules-modal').getByRole('button', { name: '关闭' }).click();
+    // Done tab shows completed action item
+    await desktop.getByTestId('briefing-tab-done').click();
+    await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor();
+    await desktop.getByTestId(`briefing-done-label-${actionItemId}`).waitFor();
     await desktop.close();
 
     // --- 2. Mobile 390px Light & Dark ---
+    // Seed a fresh urgent item so mobile inbox screenshot has rich realistic rows
+    const upMobileUrgent = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        dedupeKey: 'inbox:alpha:mobile1',
+        sessionId: alphaId,
+        groupTitle: 'AI Pier 发布',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        title: '确认是否合并 Briefing v2 极简改版',
+        summary: '单测与多端回归已通过，是否合入发布分支？',
+        suggestedOptions: ['同意合入', '先看截图'],
+      },
+    });
+    const mobileUrgentId = upMobileUrgent.json<{ item: { id: string } }>().item.id;
+
     const mobile = await browser.newPage({
       locale: 'zh-CN',
       viewport: { width: 390, height: 844 },
@@ -385,69 +488,49 @@ test(
     await mobileTab.waitFor();
     await mobileTab.click();
     await mobile.getByTestId('briefing-view-root').waitFor();
-    await mobile.getByTestId('briefing-home-assist-strip').waitFor();
-    await mobile.getByTestId(`briefing-card-${filteredItemId}`).waitFor();
-    await assertNoHorizontalOverflow(mobile, 'mobile light home');
+    await mobile.getByTestId(`briefing-card-${mobileUrgentId}`).waitFor();
+    await assertSingleRowTopbar(mobile, 'mobile 390 light inbox');
+    await assertNoHorizontalOverflow(mobile, 'mobile 390 light inbox');
+    await assertReadableContrast(mobile, 'mobile 390 light');
 
-    // Expand home assist bar on mobile -> 0 horizontal overflow
-    await mobile.getByTestId('briefing-home-assist-expand').click();
-    await mobile.getByTestId('briefing-home-assist-bar').waitFor();
-    await assertNoHorizontalOverflow(mobile, 'mobile light home assist expanded');
-    await mobile.getByTestId('briefing-home-assist-collapse').click();
+    // Capture Screenshot 04: Mobile 390px Light Main Inbox
+    if (qaDir) {
+      await mobile.screenshot({ path: join(qaDir, '04-mobile-390-light-inbox.png') });
+    }
 
-    // Mobile Rules modal: Agent-First first screen, manual form collapsed, target picker works, 0 overflow
-    await mobile.getByTestId('briefing-rules-btn').click();
-    await mobile.getByTestId('briefing-rules-modal').waitFor();
-    await mobile.getByTestId('briefing-rules-assist-bar').waitFor();
+    // Mobile unified Configure drawer -> Rules tab (full-width, 0 overflow)
+    await mobile.getByTestId('briefing-config-btn').click();
+    await mobile.getByTestId('briefing-config-drawer').waitFor();
+    await mobile.getByTestId('briefing-drawer-command-bar').waitFor();
     assert.equal(await mobile.getByTestId('briefing-rule-manual-form').count(), 0);
+    await assertNoHorizontalOverflow(mobile, 'mobile 390 light drawer rules');
+
+    // Capture Screenshot 05: Mobile 390px Light Configure Drawer - Rules
     if (qaDir) {
-      await mobile.screenshot({ path: join(qaDir, 'mobile-390-light-rules-modal.png') });
+      await mobile.screenshot({ path: join(qaDir, '05-mobile-390-light-drawer-rules.png') });
     }
-    await mobile.getByTestId('briefing-rules-assist-bar-target-toggle').click();
-    await mobile.getByTestId('briefing-rules-assist-bar-target-picker').waitFor();
-    await mobile.getByTestId(`briefing-rules-assist-bar-target-${alphaId}`).click();
-    await assertNoHorizontalOverflow(mobile, 'mobile light rules modal');
-    await mobile.getByTestId('briefing-rules-modal').getByRole('button', { name: '关闭' }).click();
 
-    // Mobile Memory modal: Agent-First first screen, manual form collapsed, 0 overflow
-    await mobile.getByTestId('briefing-memory-btn').click();
-    await mobile.getByTestId('briefing-memory-modal').waitFor();
-    await mobile.getByTestId('briefing-memory-assist-bar').waitFor();
-    assert.equal(await mobile.getByTestId('briefing-memory-manual-form').count(), 0);
-    if (qaDir) {
-      await mobile.screenshot({ path: join(qaDir, 'mobile-390-light-memory-modal.png') });
-    }
-    await assertNoHorizontalOverflow(mobile, 'mobile light memory modal');
-    await mobile.getByTestId('briefing-memory-modal').getByRole('button', { name: '关闭' }).click();
-
-    // Mobile Bottom Sheet reply -> resolves rescued card -> calm empty state
-    await mobile.getByTestId(`briefing-reply-toggle-${filteredItemId}`).click();
-    await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor();
-    await mobile.getByTestId('briefing-mobile-reply-input').fill('收到，继续');
-    await mobile.getByTestId('briefing-mobile-reply-send').click();
-    await mobile.getByTestId(`briefing-card-${filteredItemId}`).waitFor({ state: 'hidden' });
-    await mobile.getByTestId('briefing-empty-state').waitFor();
-
-    // Mobile dark mode across home, rules modal, and memory modal
+    // Switch to Dark Mode on Mobile -> Preferences tab -> Capture Screenshot 06
     await mobile.evaluate(() => {
       document.documentElement.dataset.theme = 'dark';
     });
-    await assertNoHorizontalOverflow(mobile, 'mobile dark home');
-    await mobile.getByTestId('briefing-rules-btn').click();
-    await mobile.getByTestId('briefing-rules-modal').waitFor();
-    if (qaDir) {
-      await mobile.screenshot({ path: join(qaDir, 'mobile-390-dark-rules-modal.png') });
-    }
-    await assertNoHorizontalOverflow(mobile, 'mobile dark rules modal');
-    await mobile.getByTestId('briefing-rules-modal').getByRole('button', { name: '关闭' }).click();
+    await mobile.getByTestId('briefing-config-tab-prefs').click();
+    await mobile.getByTestId('briefing-memory-list').waitFor();
+    assert.equal(await mobile.getByTestId('briefing-memory-manual-form').count(), 0);
+    await assertNoHorizontalOverflow(mobile, 'mobile 390 dark drawer prefs');
+    await assertReadableContrast(mobile, 'mobile 390 dark');
 
-    await mobile.getByTestId('briefing-memory-btn').click();
-    await mobile.getByTestId('briefing-memory-modal').waitFor();
     if (qaDir) {
-      await mobile.screenshot({ path: join(qaDir, 'mobile-390-dark-memory-modal.png') });
+      await mobile.screenshot({ path: join(qaDir, '06-mobile-390-dark-drawer-prefs.png') });
     }
-    await assertNoHorizontalOverflow(mobile, 'mobile dark memory modal');
-    await mobile.getByTestId('briefing-memory-modal').getByRole('button', { name: '关闭' }).click();
+    await mobile.getByTestId('briefing-config-drawer-close').click();
+
+    // Mobile Bottom Sheet reply -> clears urgent item cleanly
+    await mobile.getByTestId(`briefing-reply-toggle-${mobileUrgentId}`).click();
+    await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor();
+    await mobile.getByTestId('briefing-mobile-reply-input').fill('收到，同意合入');
+    await mobile.getByTestId('briefing-mobile-reply-send').click();
+    await mobile.getByTestId(`briefing-card-${mobileUrgentId}`).waitFor({ state: 'hidden' });
     await mobile.close();
 
     assert.deepEqual(errors, [], `Unexpected browser errors:\n${errors.join('\n')}`);

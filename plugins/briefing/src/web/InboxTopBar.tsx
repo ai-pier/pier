@@ -1,223 +1,316 @@
-import { useEffect, useState } from 'react';
+import { useMemo, useState } from 'react';
+import type { Session } from '@ai-pier/core';
+import { BriefingMenu } from './BriefingMenu.tsx';
 import { pick, type BriefingCoordinatorSummary, type BriefingQueueSnapshot } from './types.ts';
 
 export interface InboxTopBarProps {
   isEn: boolean;
   coordinators: readonly BriefingCoordinatorSummary[];
   activeCoordinator: BriefingCoordinatorSummary | null;
+  sessions: readonly Session[];
   queue: BriefingQueueSnapshot;
   flushing: boolean;
-  refreshing: boolean;
+  assistOpen: boolean;
+  onToggleAssist(): void;
+  onOpenConfig(): void;
   onSelectCoordinator(id: string): void;
-  onFlushNow(): void;
-  onOpenRules(): void;
-  onOpenMemory(): void;
-  onOpenSettings(): void;
   onOpenCoordinatorSession(sessionId: string): void;
+  onBindSession(sessionId: string): Promise<void>;
   onCreateCoordinator(): void;
-  onRefresh(): void;
+  onFlushNow(): void;
 }
 
-function useCountdownSeconds(targetIso?: string): number | null {
-  const [secs, setSecs] = useState<number | null>(() => {
-    if (!targetIso) return null;
-    const diff = Math.ceil((Date.parse(targetIso) - Date.now()) / 1000);
-    return Number.isFinite(diff) && diff > 0 ? diff : 0;
-  });
-
-  useEffect(() => {
-    if (!targetIso) {
-      setSecs(null);
-      return;
-    }
-    const update = () => {
-      const diff = Math.ceil((Date.parse(targetIso) - Date.now()) / 1000);
-      setSecs(Number.isFinite(diff) && diff > 0 ? diff : 0);
-    };
-    update();
-    const id = setInterval(update, 1000);
-    return () => clearInterval(id);
-  }, [targetIso]);
-
-  return secs;
+function sessionDisplayName(session: Session): string {
+  return session.customTitle?.trim() || session.title?.trim() || session.id;
 }
 
 export function InboxTopBar({
   isEn,
   coordinators,
   activeCoordinator,
+  sessions,
   queue,
   flushing,
-  refreshing,
+  assistOpen,
+  onToggleAssist,
+  onOpenConfig,
   onSelectCoordinator,
-  onFlushNow,
-  onOpenRules,
-  onOpenMemory,
-  onOpenSettings,
   onOpenCoordinatorSession,
+  onBindSession,
   onCreateCoordinator,
-  onRefresh,
+  onFlushNow,
 }: InboxTopBarProps) {
-  const countdown = useCountdownSeconds(
-    queue.state === 'debouncing' ? queue.nextFlushAt : undefined,
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [switchingSession, setSwitchingSession] = useState(false);
+  const [bindingBusy, setBindingBusy] = useState(false);
+  const [bindError, setBindError] = useState<string | null>(null);
+
+  const boundId = activeCoordinator?.coordinatorSessionId;
+  const boundSessionTitle = useMemo(() => {
+    if (!boundId) return '';
+    const fromCoord = activeCoordinator?.coordinatorSession?.title?.trim();
+    if (fromCoord) return fromCoord;
+    const match = sessions.find((s) => s.id === boundId);
+    return match ? sessionDisplayName(match) : boundId;
+  }, [boundId, activeCoordinator, sessions]);
+
+  const candidateSessions = useMemo(
+    () => sessions.filter((s) => !s.archived && s.visibility !== 'hidden').slice(0, 10),
+    [sessions],
   );
 
-  let statusLabel: string;
-  let statusTone: 'ready' | 'debouncing' | 'triaging' | 'unbound' | 'error' = 'ready';
+  let dotTone: 'ready' | 'active' | 'unbound' | 'error' = 'ready';
+  let statusText = boundSessionTitle || pick(isEn, '未绑定', 'Unbound');
 
-  if (queue.state === 'unbound') {
-    statusTone = 'unbound';
-    statusLabel = pick(isEn, '未绑定目标会话', 'Target Session Unbound');
-  } else if (queue.state === 'triaging') {
-    statusTone = 'triaging';
-    statusLabel = pick(
-      isEn,
-      `队列分拣中 (${queue.processingCount}条)`,
-      `Triaging (${queue.processingCount})`,
-    );
-  } else if (queue.state === 'debouncing') {
-    statusTone = 'debouncing';
-    const secText = countdown !== null && countdown > 0 ? `${countdown}s ` : '';
-    statusLabel = pick(
-      isEn,
-      `节流合批中 ${secText}(${queue.queuedCount}条)`,
-      `Batching ${secText}(${queue.queuedCount})`,
-    );
+  if (!boundId || queue.state === 'unbound') {
+    dotTone = 'unbound';
+    statusText = pick(isEn, '未绑定', 'Unbound');
   } else if (queue.state === 'error') {
-    statusTone = 'error';
-    statusLabel = pick(
-      isEn,
-      `分拣异常${queue.failedCount > 0 ? ` (${queue.failedCount})` : ''}`,
-      `Triage Error${queue.failedCount > 0 ? ` (${queue.failedCount})` : ''}`,
-    );
-  } else {
-    statusTone = 'ready';
-    statusLabel = pick(isEn, '分拣已就绪', 'Triage Ready');
+    dotTone = 'error';
+  } else if (queue.state === 'triaging' || queue.state === 'debouncing') {
+    dotTone = 'active';
   }
+
+  const handleCloseMenu = () => {
+    setMenuOpen(false);
+    setSwitchingSession(false);
+    setBindError(null);
+  };
+
+  const handleBind = async (sessionId: string) => {
+    if (bindingBusy) return;
+    setBindingBusy(true);
+    setBindError(null);
+    try {
+      await onBindSession(sessionId);
+      handleCloseMenu();
+    } catch (err) {
+      setBindError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBindingBusy(false);
+    }
+  };
 
   return (
     <header className="pier-inbox-topbar" data-testid="briefing-inbox-topbar">
-      <div className="pier-inbox-topbar-main">
-        <div className="pier-inbox-title-group">
-          <h1 className="pier-briefing-title">{pick(isEn, '会话收件箱', 'Session Inbox')}</h1>
-          <span
-            className={`pier-inbox-queue-pill is-${statusTone}`}
-            data-testid="briefing-queue-status-pill"
-            title={queue.lastError || undefined}
-          >
-            <span className="pier-briefing-status-dot" aria-hidden="true" />
-            {statusLabel}
-          </span>
-          {activeCoordinator?.coordinatorSessionId && queue.queuedCount > 0 && (
+      <div className="pier-inbox-topbar-row">
+        <div className="pier-inbox-topbar-left">
+          <h1 className="pier-inbox-title">{pick(isEn, '总览', 'Overview')}</h1>
+
+          <div className="pier-briefing-menu-anchor">
             <button
               type="button"
-              className="pier-briefing-btn is-sm is-primary"
-              data-testid="briefing-flush-now-btn"
-              disabled={flushing}
-              onClick={onFlushNow}
+              className={`pier-inbox-status-trigger is-${dotTone}`}
+              data-testid="briefing-status-trigger"
+              aria-expanded={menuOpen}
+              aria-haspopup="menu"
+              title={queue.lastError || statusText}
+              onClick={() => {
+                setMenuOpen((v) => !v);
+                setSwitchingSession(false);
+                setBindError(null);
+              }}
             >
-              {flushing ? pick(isEn, '分拣中…', 'Flushing…') : pick(isEn, '立即分拣', 'Flush Now')}
+              <span className={`pier-inbox-status-dot is-${dotTone}`} aria-hidden="true" />
+              <span className="pier-inbox-status-label">{statusText}</span>
             </button>
-          )}
+
+            <BriefingMenu
+              open={menuOpen}
+              onClose={handleCloseMenu}
+              align="left"
+              testId="briefing-status-menu"
+            >
+              {!switchingSession ? (
+                <>
+                  {boundId && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pier-briefing-popover-item"
+                      data-testid="briefing-menu-open-session"
+                      onClick={() => {
+                        handleCloseMenu();
+                        onOpenCoordinatorSession(boundId);
+                      }}
+                    >
+                      <span>{pick(isEn, '查看该会话', 'Open Triage Session')}</span>
+                    </button>
+                  )}
+
+                  {boundId && queue.queuedCount > 0 && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pier-briefing-popover-item"
+                      data-testid="briefing-flush-now-btn"
+                      disabled={flushing}
+                      onClick={() => {
+                        handleCloseMenu();
+                        onFlushNow();
+                      }}
+                    >
+                      <span>
+                        {flushing
+                          ? pick(isEn, '分拣中…', 'Flushing…')
+                          : pick(
+                              isEn,
+                              `立即分拣 (${queue.queuedCount})`,
+                              `Flush Now (${queue.queuedCount})`,
+                            )}
+                      </span>
+                    </button>
+                  )}
+
+                  {candidateSessions.length > 0 && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pier-briefing-popover-item"
+                      data-testid="briefing-menu-switch-session"
+                      onClick={() => setSwitchingSession(true)}
+                    >
+                      <span>{pick(isEn, '切换绑定会话', 'Switch Bound Session')}</span>
+                      <span className="pier-briefing-popover-hint" aria-hidden="true">
+                        ›
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="pier-briefing-popover-item"
+                    data-testid="briefing-menu-new-session"
+                    onClick={() => {
+                      handleCloseMenu();
+                      onCreateCoordinator();
+                    }}
+                  >
+                    <span>{pick(isEn, '新建分拣会话', 'New Triage Session')}</span>
+                  </button>
+
+                  {coordinators.length > 1 && (
+                    <>
+                      <div className="pier-briefing-popover-divider" />
+                      <div className="pier-briefing-popover-label">
+                        {pick(isEn, '切换总控实例', 'Coordinators')}
+                      </div>
+                      {coordinators.map((coord) => {
+                        const active = activeCoordinator?.id === coord.id;
+                        return (
+                          <button
+                            key={coord.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            className={`pier-briefing-popover-item${active ? ' is-selected' : ''}`}
+                            data-testid={`briefing-tab-coord-${coord.id}`}
+                            onClick={() => {
+                              handleCloseMenu();
+                              onSelectCoordinator(coord.id);
+                            }}
+                          >
+                            <span className="pier-briefing-popover-ellipsis">{coord.name}</span>
+                            {active && <span className="pier-briefing-check-mark">✓</span>}
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="pier-briefing-popover-item is-back"
+                    onClick={() => setSwitchingSession(false)}
+                  >
+                    <span>‹ {pick(isEn, '选择绑定会话', 'Select Session')}</span>
+                  </button>
+                  <div className="pier-briefing-popover-divider" />
+                  {candidateSessions.map((s) => {
+                    const isCurrent = s.id === boundId;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isCurrent}
+                        className={`pier-briefing-popover-item${isCurrent ? ' is-selected' : ''}`}
+                        data-testid={`briefing-bind-option-${s.id}`}
+                        disabled={bindingBusy}
+                        onClick={() => void handleBind(s.id)}
+                      >
+                        <span className="pier-briefing-popover-ellipsis">
+                          {sessionDisplayName(s)}
+                        </span>
+                        {isCurrent && <span className="pier-briefing-check-mark">✓</span>}
+                      </button>
+                    );
+                  })}
+                  {bindError && <p className="pier-briefing-popover-error">{bindError}</p>}
+                </>
+              )}
+            </BriefingMenu>
+          </div>
         </div>
 
         <div className="pier-inbox-topbar-actions">
           <button
             type="button"
-            className="pier-briefing-btn is-sm"
-            data-testid="briefing-rules-btn"
-            onClick={onOpenRules}
+            className={`pier-inbox-top-btn is-ghost${assistOpen ? ' is-active' : ''}`}
+            data-testid="briefing-assist-toggle-btn"
+            aria-expanded={assistOpen}
+            onClick={onToggleAssist}
           >
-            {pick(isEn, '路由规则', 'Routing Rules')}
+            <svg
+              className="pier-briefing-sparkle-icon"
+              viewBox="0 0 16 16"
+              width="14"
+              height="14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.45"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M8 2.25 9.2 5.8 12.75 7 9.2 8.2 8 11.75 6.8 8.2 3.25 7 6.8 5.8 8 2.25Z" />
+              <path d="M12.5 10.6 13 12l1.4.5-1.4.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5.5-1.4Z" />
+            </svg>
+            <span>{pick(isEn, '让 Agent 配', 'Ask Agent')}</span>
           </button>
           <button
             type="button"
-            className="pier-briefing-btn is-sm"
-            data-testid="briefing-memory-btn"
-            onClick={onOpenMemory}
+            className="pier-inbox-top-btn is-subtle"
+            data-testid="briefing-config-btn"
+            onClick={onOpenConfig}
           >
-            {pick(isEn, '策略记忆', 'Memory')}
-          </button>
-          {activeCoordinator?.coordinatorSessionId && (
-            <button
-              type="button"
-              className="pier-briefing-btn is-sm"
-              data-testid="briefing-open-coord-session-btn"
-              onClick={() => onOpenCoordinatorSession(activeCoordinator.coordinatorSessionId!)}
-            >
-              {pick(isEn, '打开目标会话', 'Open Target Session')}
-            </button>
-          )}
-          {activeCoordinator && (
-            <button
-              type="button"
-              className="pier-briefing-btn is-sm is-ghost"
-              data-testid="briefing-coord-settings-btn"
-              onClick={onOpenSettings}
-            >
-              {pick(isEn, '分拣设置', 'Settings')}
-            </button>
-          )}
-          <button
-            type="button"
-            className="pier-briefing-btn is-sm is-ghost"
-            disabled={refreshing}
-            onClick={onRefresh}
-            aria-label={pick(isEn, '刷新', 'Refresh')}
-          >
-            {pick(isEn, '刷新', 'Refresh')}
+            {pick(isEn, '配置', 'Configure')}
           </button>
         </div>
       </div>
 
-      {coordinators.length > 1 && (
-        <div className="pier-inbox-coord-switcher" data-testid="briefing-coord-switcher">
-          {coordinators.map((coord) => {
-            const active = activeCoordinator?.id === coord.id;
-            return (
-              <button
-                key={coord.id}
-                type="button"
-                className={`pier-inbox-coord-chip${active ? ' is-active' : ''}`}
-                data-testid={`briefing-tab-coord-${coord.id}`}
-                onClick={() => onSelectCoordinator(coord.id)}
-              >
-                <span>{coord.name}</span>
-                {coord.counts.actionNeeded > 0 && (
-                  <span className="pier-inbox-tab-badge">{coord.counts.actionNeeded}</span>
-                )}
-              </button>
-            );
-          })}
-          <button
-            type="button"
-            className="pier-inbox-coord-chip is-add"
-            data-testid="briefing-new-coordinator-btn"
-            onClick={onCreateCoordinator}
-          >
-            + {pick(isEn, '新增总控', 'New')}
-          </button>
-        </div>
-      )}
-
       {queue.state === 'error' && queue.lastError && (
-        <div className="pier-briefing-error-banner" data-testid="briefing-digest-error-banner">
-          <div className="pier-briefing-error-copy">
-            <strong>{pick(isEn, '总控分拣遇到异常', 'Coordinator triage failed')}</strong>
-            <p>{queue.lastError}</p>
-          </div>
-          <div className="pier-briefing-error-actions">
-            {activeCoordinator?.coordinatorSessionId && (
-              <button
-                type="button"
-                className="pier-briefing-btn is-sm is-primary"
-                disabled={flushing}
-                onClick={onFlushNow}
-              >
-                {pick(isEn, '重试分拣', 'Retry')}
-              </button>
-            )}
-          </div>
+        <div
+          className="pier-inbox-inline-notice is-error"
+          data-testid="briefing-digest-error-banner"
+        >
+          <span className="pier-inbox-inline-notice-text">
+            {pick(isEn, '分拣异常：', 'Triage error: ')}
+            {queue.lastError}
+          </span>
+          {boundId && (
+            <button
+              type="button"
+              className="pier-inbox-text-action"
+              disabled={flushing}
+              onClick={onFlushNow}
+            >
+              {pick(isEn, '重试', 'Retry')}
+            </button>
+          )}
         </div>
       )}
     </header>

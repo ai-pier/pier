@@ -25,7 +25,7 @@ import type {
 } from '../model.ts';
 import { formatCoordinatorScopeLabel } from '../coordinator-scope.ts';
 
-export type InboxTab = 'action_needed' | 'review' | 'filtered' | 'auto_handled' | 'all';
+export type InboxTab = 'pending' | 'filtered' | 'done';
 
 export { formatCoordinatorScopeLabel };
 

@@ -20,20 +20,14 @@ import {
 function buildItemsQueryForTab(tab: InboxTab, coordId: string | null): string {
   const params = new URLSearchParams();
   params.set('limit', '100');
-  if (tab === 'action_needed') {
-    params.set('bucket', 'action_needed');
-    params.set('status', 'open');
-  } else if (tab === 'review') {
-    params.set('bucket', 'review');
+  if (tab === 'pending') {
+    params.set('bucket', 'action_needed,review');
     params.set('status', 'open');
   } else if (tab === 'filtered') {
-    params.set('bucket', 'filtered');
-    params.set('status', 'open');
-  } else if (tab === 'auto_handled') {
-    params.set('bucket', 'auto_handled');
+    params.set('bucket', 'filtered,auto_handled');
     params.set('status', 'all');
   } else {
-    params.set('status', 'all');
+    params.set('status', 'resolved,dismissed');
   }
   if (coordId) params.set('coordinatorId', coordId);
   return `/api/plugins/briefing/items?${params.toString()}`;
