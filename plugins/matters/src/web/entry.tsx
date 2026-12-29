@@ -13,7 +13,12 @@ import { MattersClient } from '../client.ts';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
-import { isFocusVisibleSession, model, STANDALONE_SCOPE } from './sidebar-model.ts';
+import {
+  isExplicitlySettledMember,
+  isFocusVisibleSession,
+  model,
+  STANDALONE_SCOPE,
+} from './sidebar-model.ts';
 import { createMatterReorderController } from './matter-reorder-controller.ts';
 import { subscribeParallelTreeEnabled } from './sidebar-storage.ts';
 import { createQuickPromoteController } from './quick-promote-controller.ts';
@@ -389,9 +394,18 @@ export function register(host: PierWebPluginHost) {
     const m = model(current);
     const { suppressStandalone, standaloneFocused, suppressEmptyState } =
       scope.resolveSidebarPartition(m, allSessions, filterCtx);
+    const suppressedFailureAttentionIds = new Set<string>();
+    for (const [id, binding] of m.bindingBySession) {
+      const del = m.delegationByChild.get(id);
+      const scopedDel = del && del.matterId === binding.matterId ? del : undefined;
+      if (isExplicitlySettledMember(binding, scopedDel)) {
+        suppressedFailureAttentionIds.add(id);
+      }
+    }
     return {
       hiddenSessionIds: m.nonStandaloneIds,
       attentionSessionIds: m.needsHumanSessionIds,
+      suppressedFailureAttentionIds,
       sessionPills: m.coordinatorIds.size
         ? new Map([...m.coordinatorIds].map((id) => [id, leadPills[filterCtx?.isEn ? 'en' : 'zh']]))
         : undefined,

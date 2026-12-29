@@ -492,6 +492,7 @@ export interface PierWebPluginHost {
     ) => {
       hiddenSessionIds: Iterable<string>;
       attentionSessionIds?: Iterable<string>;
+      suppressedFailureAttentionIds?: Iterable<string>;
       searchLabels?: ReadonlyMap<string, string>;
       sessionPills?: ReadonlyMap<string, readonly SidebarSessionPill[]>;
       hasGroups?: boolean;

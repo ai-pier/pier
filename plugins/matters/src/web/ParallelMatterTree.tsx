@@ -57,6 +57,7 @@ export interface ParallelMatterTreeProps {
   coordReadAt: Readonly<Record<string, string>>;
   isEn: boolean;
   catalogLoading?: boolean;
+  nowMs?: number;
   revealRequest: { matterId: string; nonce: number } | null;
   onRevealConsumed?(): void;
   open(matterId: string): void;
@@ -103,6 +104,7 @@ export function ParallelMatterTree({
   coordReadAt,
   isEn,
   catalogLoading = false,
+  nowMs = Date.now(),
   revealRequest,
   onRevealConsumed,
   open,
@@ -166,8 +168,6 @@ export function ParallelMatterTree({
     return map;
   }, [pinnedIds]);
 
-  const nowMs = Date.now();
-
   const standaloneHot = useMemo(
     () =>
       selectHotStandaloneSessions({
@@ -184,6 +184,7 @@ export function ParallelMatterTree({
       matterModel.needsHumanSessionIds,
       dismissals,
       selectedSessionId,
+      nowMs,
     ],
   );
 
@@ -338,6 +339,7 @@ export function ParallelMatterTree({
     coordReadAt,
     pinnedOrder,
     catalogLoading,
+    nowMs,
   ]);
 
   // Stable navigation order: pinned first (explicit order), then latest turn-start recency DESC.
@@ -572,7 +574,7 @@ export function ParallelMatterTree({
       const s = filteredById.get(b.sessionId);
       if (!s) continue;
       const del = matterModel.delegationByChild.get(b.sessionId);
-      if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals)) {
+      if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals, nowMs)) {
         activeBindings.push(b);
         focusVisibleIds.add(b.sessionId);
       } else {

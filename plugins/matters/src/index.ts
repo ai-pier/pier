@@ -41,7 +41,10 @@ import {
   type MatterStarterTemplateOverlay,
 } from './starter-templates.ts';
 import { BUILTIN_STARTER_TEMPLATES } from './starter-templates-data.ts';
-import { createMatterAttentionProvider } from './attention-provider.ts';
+import {
+  createMatterAttentionFilter,
+  createMatterAttentionProvider,
+} from './attention-provider.ts';
 import { createMatterTopologyProvider } from './topology-provider.ts';
 import { registerMatterSuccessionHooks } from './succession-adapter.ts';
 
@@ -194,9 +197,11 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // group sessions and skip managed child sessions without coupling to Matters.
       host.registerSessionTopologyProvider?.(createMatterTopologyProvider(host, store));
       registerMatterSuccessionHooks(host, store, engine, context.dispatchPrompts);
-      // Register plugin attention provider: surface needs-human delegations into GET /api/attention
+      // Register plugin attention provider & filter: surface needs-human delegations into
+      // GET /api/attention and suppress historical failure remnants on settled member sessions
       // while strictly respecting multi-tenant resource isolation.
       host.registerAttentionProvider(createMatterAttentionProvider(host, store));
+      host.registerAttentionFilter?.(createMatterAttentionFilter(host, store));
 
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
       unsubscribes.push(

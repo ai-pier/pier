@@ -1,4 +1,8 @@
 import {
+  settleDelegationChildInSqliteTx,
+  UNASSIGN_CANCEL_DEFAULT_SUMMARY,
+} from './store-delegation-settlement.ts';
+import {
   intakeSQL,
   coordinatorColumns,
   coordinatorValues,
@@ -1704,12 +1708,16 @@ export class MattersStore {
       if (cancelDelegations) {
         const openRows = this.db
           .prepare(
-            `SELECT id FROM matter_delegations
+            `SELECT id, child_session_id, last_summary FROM matter_delegations
              WHERE matter_id = ?
                AND (child_session_id = ? OR supervisor_session_id = ?)
                AND status NOT IN ('completed', 'cancelled')`,
           )
-          .all(binding.matterId, sessionId, sessionId) as Array<{ id: string }>;
+          .all(binding.matterId, sessionId, sessionId) as Array<{
+          id: string;
+          child_session_id: string;
+          last_summary: string | null;
+        }>;
         cancelledIds = openRows.map((row) => row.id);
         if (cancelledIds.length) {
           this.db
@@ -1719,14 +1727,30 @@ export class MattersStore {
                    pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                    close_reason = 'session_unassigned', rearm_meta_json = NULL,
                    escalation_claim_request_id = NULL,
-                   last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
+                   last_summary = COALESCE(last_summary, ?),
                    updated_at = ?,
                    completed_at = COALESCE(completed_at, ?)
                WHERE matter_id = ?
                  AND (child_session_id = ? OR supervisor_session_id = ?)
                  AND status NOT IN ('completed', 'cancelled')`,
             )
-            .run(now, now, binding.matterId, sessionId, sessionId);
+            .run(UNASSIGN_CANCEL_DEFAULT_SUMMARY, now, now, binding.matterId, sessionId, sessionId);
+          const summaryByChild = new Map<string, string>();
+          for (const row of openRows) {
+            if (row.child_session_id === sessionId) continue;
+            summaryByChild.set(
+              row.child_session_id,
+              row.last_summary?.trim() || UNASSIGN_CANCEL_DEFAULT_SUMMARY,
+            );
+          }
+          for (const [childSessionId, summary] of summaryByChild) {
+            settleDelegationChildInSqliteTx(this.db, {
+              matterId: binding.matterId,
+              childSessionId,
+              summary,
+              now,
+            });
+          }
         }
         this.db
           .prepare(
@@ -2239,14 +2263,12 @@ export class MattersStore {
         (finalStatus === 'completed' || finalStatus === 'cancelled') &&
         current.status !== finalStatus
       ) {
-        const childSessionId = current.childSessionId;
-        if (input.lastSummary && lastSummary) this.recordSessionDigest(childSessionId, lastSummary);
-        if (
-          this.getBinding(childSessionId)?.role === 'member' &&
-          !this.listDelegations({ childSessionId, onlyOpen: true }).length
-        ) {
-          this.updateSessionIndex(childSessionId, { workState: 'done' });
-        }
+        settleDelegationChildInSqliteTx(this.db, {
+          matterId: current.matterId,
+          childSessionId: current.childSessionId,
+          summary: lastSummary,
+          now,
+        });
       }
       this.db.exec('COMMIT');
     } catch (error) {

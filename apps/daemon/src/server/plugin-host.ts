@@ -1,6 +1,10 @@
 import type { FastifyRequest } from 'fastify';
 import { PierError, type ReplySettings } from '@ai-pier/core';
-import type { PluginAttentionProvider, PluginSessionTopologyProvider } from '@ai-pier/core/plugin';
+import type {
+  PluginAttentionFilter,
+  PluginAttentionProvider,
+  PluginSessionTopologyProvider,
+} from '@ai-pier/core/plugin';
 import { type PluginServerHost } from '../plugin-server.ts';
 import { FederatedService } from '../federated-service.ts';
 import type { RoutingContext } from '../server.ts';
@@ -40,6 +44,7 @@ export function createPluginHost(context: RoutingContext) {
   const requests = createPluginRequests(context);
   const subscriptions = createPluginSubscriptions(context);
   const attentionProviders: Array<{ pluginId: string; provider: PluginAttentionProvider }> = [];
+  const attentionFilters: Array<{ pluginId: string; filter: PluginAttentionFilter }> = [];
   const sessionTopologyProviders: Array<{
     pluginId: string;
     provider: PluginSessionTopologyProvider;
@@ -229,6 +234,7 @@ export function createPluginHost(context: RoutingContext) {
 
   return {
     attentionProviders,
+    attentionFilters,
     sessionTopologyProviders,
     successionRegistry,
     extensionHost,

@@ -26,6 +26,7 @@ import type {
   PierPluginServerHost,
   PierPluginWebSocketHandler,
   PluginAttentionContext,
+  PluginAttentionFilter,
   PluginAttentionProvider,
   PluginCapabilityReadOptions,
   PluginChannelOverviewProvider,
@@ -84,6 +85,7 @@ export type PluginServerHost = Omit<
   | 'authorizeSession'
   | 'listSessionsForRequest'
   | 'registerAttentionProvider'
+  | 'registerAttentionFilter'
   | 'listAttention'
   | 'registerSessionTopologyProvider'
   | 'readSessionTopology'
@@ -202,6 +204,7 @@ export interface PluginHostBindings {
   ): Promise<boolean>;
   listSessionsForRequest(request: unknown): Promise<SessionList>;
   registerAttentionProvider(pluginId: string, provider: PluginAttentionProvider): void;
+  registerAttentionFilter(pluginId: string, filter: PluginAttentionFilter): void;
   listAttention(ctx?: PluginAttentionContext): Promise<readonly AttentionItem[]>;
   registerSessionTopologyProvider(
     pluginId: string,

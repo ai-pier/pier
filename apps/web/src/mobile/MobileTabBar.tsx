@@ -4,7 +4,7 @@ import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
 import { useLocale } from '../i18n.tsx';
 import { hasIconName, Icon } from '../Icon.tsx';
 import { usePlugins } from '../plugin-host.ts';
-import { isAttentionSession, isRunningSession } from '../orchestration.ts';
+import { isEffectiveAttentionSession, isRunningSession } from '../orchestration.ts';
 import { localizedText } from '../useWorkspaceViewPartition.ts';
 import { useMobileOverlayActive } from './overlay-presence.ts';
 import type { MobileLayer } from './useMobileNavStack.ts';
@@ -38,7 +38,13 @@ function useAttentionCounts(
     let attention = 0;
     let running = 0;
     for (const session of sessions) {
-      if (isAttentionSession(session, dismissals) || partition.attention.has(session.id)) {
+      if (
+        isEffectiveAttentionSession(session, {
+          dismissals,
+          pluginAttentionIds: partition.attention,
+          suppressedFailureIds: partition.suppressedFailureAttention,
+        })
+      ) {
         attention += 1;
       } else if (isRunningSession(session)) {
         running += 1;

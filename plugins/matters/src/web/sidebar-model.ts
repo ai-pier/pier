@@ -8,6 +8,7 @@ import {
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
+import { pickPreferredDelegation } from '../delegation-precedence.ts';
 import { compareMattersFixed } from './matter-order.ts';
 import {
   isActiveCoordinatorSession,
@@ -55,16 +56,6 @@ export const delegationShortLabel: Record<DelegationStatus, { zh: string; en: st
   'paused-by-human': { zh: '人工接管', en: 'Paused' },
   completed: { zh: '已完成', en: 'Done' },
   cancelled: { zh: '已取消', en: 'Cancelled' },
-};
-
-const delegationPriority: Record<DelegationStatus, number> = {
-  'needs-human': 0,
-  'waiting-approval': 1,
-  reviewing: 2,
-  active: 3,
-  'paused-by-human': 4,
-  completed: 5,
-  cancelled: 6,
 };
 
 export function delegationPillTone(status: DelegationStatus): SidebarSessionPill['tone'] {
@@ -128,15 +119,10 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
       list.push(d);
       delegationsBySupervisor.set(d.supervisorSessionId, list);
     }
-    const prev = delegationByChild.get(d.childSessionId);
-    if (
-      !prev ||
-      delegationPriority[d.status] < delegationPriority[prev.status] ||
-      (delegationPriority[d.status] === delegationPriority[prev.status] &&
-        compareMatterTimestamps(d.updatedAt, prev.updatedAt) > 0)
-    ) {
-      delegationByChild.set(d.childSessionId, d);
-    }
+    delegationByChild.set(
+      d.childSessionId,
+      pickPreferredDelegation(delegationByChild.get(d.childSessionId), d),
+    );
   }
   return {
     activeMatters,
@@ -354,10 +340,7 @@ export function summarizeSupervisedDelegations(
     if (d.status === 'completed' || d.status === 'cancelled' || d.status === 'paused-by-human') {
       continue;
     }
-    const prev = byChild.get(d.childSessionId);
-    if (!prev || delegationPriority[d.status] < delegationPriority[prev.status]) {
-      byChild.set(d.childSessionId, d);
-    }
+    byChild.set(d.childSessionId, pickPreferredDelegation(byChild.get(d.childSessionId), d));
   }
   const runningItems: SupervisedDelegationItem[] = [];
   const reviewingItems: SupervisedDelegationItem[] = [];

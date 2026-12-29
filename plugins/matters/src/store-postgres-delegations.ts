@@ -27,6 +27,10 @@ import {
   type UpdateMatterSessionIndexInput,
 } from './model.ts';
 import {
+  settleDelegationChildInPostgresTx,
+  UNASSIGN_CANCEL_DEFAULT_SUMMARY,
+} from './store-delegation-settlement.ts';
+import {
   activeDelegationStatusSet,
   buildEscalationClaimToken,
   clampRounds,
@@ -403,8 +407,6 @@ export abstract class PostgresMattersDelegationsBase {
     unknownClaim?: MatterDelegation['pendingEscalationClaim'],
   ): Promise<MatterDelegation> {
     this.ensureOpen();
-    let completedChildSessionId: string | undefined;
-    let completedLastSummary: string | null = null;
     const txResult = await this.db.transaction(async (tx) => {
       const rowRes = await tx.query<DelegationRow>(
         `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
@@ -616,8 +618,12 @@ export abstract class PostgresMattersDelegationsBase {
         (finalStatus === 'completed' || finalStatus === 'cancelled') &&
         current.status !== finalStatus
       ) {
-        completedChildSessionId = current.childSessionId;
-        completedLastSummary = input.lastSummary ? lastSummary : null;
+        await settleDelegationChildInPostgresTx(tx, this.tables, {
+          matterId: current.matterId,
+          childSessionId: current.childSessionId,
+          summary: lastSummary,
+          now,
+        });
       }
       return {
         released: edited.released,
@@ -642,19 +648,6 @@ export abstract class PostgresMattersDelegationsBase {
           role: 'coordinator',
           contextMode: 'collaborate',
         });
-      }
-    }
-    if (completedChildSessionId) {
-      if (completedLastSummary) {
-        await this.recordSessionDigest(completedChildSessionId, completedLastSummary);
-      }
-      const binding = await this.getBinding(completedChildSessionId);
-      const openForChild = await this.listDelegations({
-        childSessionId: completedChildSessionId,
-        onlyOpen: true,
-      });
-      if (binding?.role === 'member' && !openForChild.length) {
-        await this.updateSessionIndex(completedChildSessionId, { workState: 'done' });
       }
     }
     this.touch();
@@ -1246,22 +1239,42 @@ export abstract class PostgresMattersDelegationsBase {
       if (count > 1) await tx.query(intakeSQL(this.tables).refocus, [sessionId, binding.matterId]);
       let ids: string[] = [];
       if (cancelDelegations) {
-        const openRes = await tx.query<{ id: string }>(
+        const openRes = await tx.query<{
+          id: string;
+          child_session_id: string;
+          last_summary: string | null;
+        }>(
           `UPDATE ${this.tables.delegations}
               SET status = 'cancelled',
                   pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                   close_reason = 'session_unassigned', rearm_meta_json = NULL,
                   escalation_claim_request_id = NULL,
-                  last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
+                  last_summary = COALESCE(last_summary, $4),
                   updated_at = $1,
                   completed_at = COALESCE(completed_at, $1)
             WHERE matter_id = $2
               AND (child_session_id = $3 OR supervisor_session_id = $3)
               AND status NOT IN ('completed', 'cancelled')
-           RETURNING id`,
-          [now, binding.matterId, sessionId],
+           RETURNING id, child_session_id, last_summary`,
+          [now, binding.matterId, sessionId, UNASSIGN_CANCEL_DEFAULT_SUMMARY],
         );
         ids = openRes.rows.map((r) => r.id);
+        const summaryByChild = new Map<string, string>();
+        for (const row of openRes.rows) {
+          if (row.child_session_id === sessionId) continue;
+          summaryByChild.set(
+            row.child_session_id,
+            row.last_summary?.trim() || UNASSIGN_CANCEL_DEFAULT_SUMMARY,
+          );
+        }
+        for (const [childSessionId, summary] of summaryByChild) {
+          await settleDelegationChildInPostgresTx(tx, this.tables, {
+            matterId: binding.matterId,
+            childSessionId,
+            summary,
+            now,
+          });
+        }
         await tx.query(
           `UPDATE ${this.tables.delegations}
               SET close_reason = 'session_unassigned',

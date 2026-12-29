@@ -69,6 +69,7 @@ export function createPluginBindings({
   applyCreatePromptContributors,
   notifySessionCreated,
   attentionProviders,
+  attentionFilters,
   sessionTopologyProviders,
   registry,
   successionRegistry,
@@ -407,6 +408,9 @@ export function createPluginBindings({
     registerAttentionProvider(pluginId, provider) {
       attentionProviders.push({ pluginId, provider });
     },
+    registerAttentionFilter(pluginId, filter) {
+      attentionFilters.push({ pluginId, filter });
+    },
     async listAttention(ctx) {
       const principal =
         ctx?.principal ??
@@ -453,7 +457,40 @@ export function createPluginBindings({
           );
         }
       }
-      return sortAttentionItems([...coreItems, ...pluginItems]);
+      const suppressedFailureIds = new Set<string>();
+      for (const { pluginId, filter } of attentionFilters) {
+        try {
+          const result = await filter({
+            ...(principal && { principal }),
+            ...(ctx?.request !== undefined && { request: ctx.request }),
+            ...(requestedIds !== undefined && { sessionIds: requestedIds }),
+          });
+          for (const sessionId of result?.suppressedFailureSessionIds ?? []) {
+            if (!requestedSet || requestedSet.has(sessionId)) {
+              suppressedFailureIds.add(sessionId);
+            }
+          }
+        } catch (err) {
+          app.log.warn(
+            {
+              plugin: pluginId,
+              code: err instanceof PierError ? err.code : 'attention_filter_failed',
+            },
+            'pier.plugin.attention_filter_failed',
+          );
+        }
+      }
+      const effectiveCoreItems = suppressedFailureIds.size
+        ? coreItems.filter(
+            (item) =>
+              !(
+                item.reason === 'failed' &&
+                item.sessionId &&
+                suppressedFailureIds.has(item.sessionId)
+              ),
+          )
+        : coreItems;
+      return sortAttentionItems([...effectiveCoreItems, ...pluginItems]);
     },
     registerSessionTopologyProvider(pluginId, provider) {
       return capabilityProviders.registerSessionTopologyProvider(pluginId, provider);
@@ -556,6 +593,11 @@ export function createPluginBindings({
         for (let i = attentionProviders.length - 1; i >= 0; i--) {
           if (attentionProviders[i].pluginId === pluginId) {
             attentionProviders.splice(i, 1);
+          }
+        }
+        for (let i = attentionFilters.length - 1; i >= 0; i--) {
+          if (attentionFilters[i].pluginId === pluginId) {
+            attentionFilters.splice(i, 1);
           }
         }
         capabilityProviders.unregisterPlugin(pluginId);

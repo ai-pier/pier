@@ -1,11 +1,14 @@
 import { isAttentionSession, type Session } from '@ai-pier/core';
 import {
-  compareMatterTimestamps,
-  type MatterDelegation,
-  type MatterSessionBinding,
-} from '../model.ts';
+  isExplicitlySettledMember,
+  isLiveDelegation,
+  parseValidMatterTimestampMs,
+} from '../delegation-precedence.ts';
+import type { MatterDelegation, MatterSessionBinding } from '../model.ts';
 
-const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
+export { isExplicitlySettledMember, isLiveDelegation, parseValidMatterTimestampMs };
+
+export const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 
 export function isLiveRunning(s: Session): boolean {
   return s.activity.state === 'running';
@@ -23,10 +26,6 @@ export function isLiveAttention(
   return needsHumanIds.has(s.id) || isAttentionSession(s, dismissals);
 }
 
-export function isLiveDelegation(del: MatterDelegation | undefined): boolean {
-  return !!del && del.status !== 'completed' && del.status !== 'cancelled';
-}
-
 /**
  * True only for live human-blocking states (`needs-human`, `waiting-approval`, `waiting-input`,
  * or non-empty `activity.waiting`), excluding historical `failed` / `interrupted` remnants.
@@ -38,29 +37,6 @@ export function isActiveBlockingAttention(s: Session, needsHumanIds: ReadonlySet
     s.activity.state === 'waiting-input' ||
     (s.activity.waiting?.length ?? 0) > 0
   );
-}
-
-/**
- * Whether a non-coordinator member binding has explicitly reached a terminal state
- * (`workState` is `done` / `archived`, or its latest delegation is `completed` / `cancelled`
- * without being explicitly restored to `active` afterward).
- */
-export function isExplicitlySettledMember(
-  binding: MatterSessionBinding | undefined,
-  delegation: MatterDelegation | undefined,
-): boolean {
-  if (!binding || binding.role === 'coordinator') return false;
-  if (binding.workState === 'done' || binding.workState === 'archived') return true;
-  if (delegation && (delegation.status === 'completed' || delegation.status === 'cancelled')) {
-    const delEnd = delegation.completedAt || delegation.updatedAt || '';
-    const restoredAfterCompletion =
-      binding.workState === 'active' &&
-      Boolean(binding.updatedAt) &&
-      Boolean(delEnd) &&
-      compareMatterTimestamps(binding.updatedAt, delEnd) > 0;
-    return !restoredAfterCompletion;
-  }
-  return false;
 }
 
 /**
@@ -81,9 +57,9 @@ export function isMatterSessionAttention(
   return isLiveAttention(s, needsHumanIds, dismissals);
 }
 
-function maxValidTimestampMs(a?: string, b?: string): number {
-  const ta = a ? Date.parse(a) : Number.NaN;
-  const tb = b ? Date.parse(b) : Number.NaN;
+export function maxValidTimestampMs(a?: string, b?: string): number {
+  const ta = parseValidMatterTimestampMs(a);
+  const tb = parseValidMatterTimestampMs(b);
   if (Number.isFinite(ta) && Number.isFinite(tb)) return Math.max(ta, tb);
   if (Number.isFinite(ta)) return ta;
   if (Number.isFinite(tb)) return tb;

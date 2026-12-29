@@ -22,6 +22,7 @@ export function useFocusedMatter(
   effectiveScope: string,
   buildMatterSessionLists: ReturnType<typeof createSessionRows>['buildMatterSessionLists'],
   catalogLoading = false,
+  nowMs = Date.now(),
 ) {
   const [subExpanded, setSubExpanded] = useState<Record<string, boolean>>(() =>
     readStorageMap(SUB_EXPANDED_STORAGE_KEY),
@@ -161,7 +162,15 @@ export function useFocusedMatter(
               ))}
 
         {childMatters.map((sub) => {
-          const subStats = computeSubtreeStats(matterModel, sub.id, filteredById, dismissals);
+          const subStats = computeSubtreeStats(
+            matterModel,
+            sub.id,
+            filteredById,
+            dismissals,
+            '',
+            new Set(),
+            nowMs,
+          );
           const isLive =
             subStats.needsHuman > 0 || subStats.running > 0 || subStats.activeDelegations > 0;
           const isExpanded = subExpanded[sub.id] !== undefined ? subExpanded[sub.id] : isLive;
@@ -260,6 +269,9 @@ export function useFocusedMatter(
                       gc.id,
                       filteredById,
                       dismissals,
+                      '',
+                      new Set(),
+                      nowMs,
                     );
                     return (
                       <button

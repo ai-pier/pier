@@ -1,8 +1,8 @@
 import { useCallback, useDeferredValue, useMemo, useRef, useState, useEffect } from 'react';
 import {
   agentName,
-  isAttentionSession,
   isDismissibleAttention,
+  isEffectiveAttentionSession,
   isRecentFailedSession,
   isSessionAttentionDismissed,
   type Agent,
@@ -36,6 +36,7 @@ const EMPTY_LABEL_MAP: ReadonlyMap<string, string> = new Map();
 const unpartitioned = {
   hidden: new Set<string>(),
   attention: new Set<string>(),
+  suppressedFailureAttention: new Set<string>(),
   labels: new Map<string, string>(),
   pills: undefined,
   groups: false,
@@ -122,9 +123,14 @@ export function useSidebarModel(
   );
 
   const attentionSet = useStableIdSet(partition.attention);
+  const suppressedFailureSet = useStableIdSet(partition.suppressedFailureAttention);
 
   const isSessionAttention = (s: Session) =>
-    isAttentionSession(s, dismissals) || partition.attention.has(s.id);
+    isEffectiveAttentionSession(s, {
+      dismissals,
+      pluginAttentionIds: attentionSet,
+      suppressedFailureIds: suppressedFailureSet,
+    });
 
   // Three counters in one O(n) pass; each predicate is unchanged from the
   // previous separate filters.
@@ -133,7 +139,15 @@ export function useSidebarModel(
     let dismissed = 0;
     let running = 0;
     for (const s of sessions) {
-      if (isAttentionSession(s, dismissals) || attentionSet.has(s.id)) attention += 1;
+      if (
+        isEffectiveAttentionSession(s, {
+          dismissals,
+          pluginAttentionIds: attentionSet,
+          suppressedFailureIds: suppressedFailureSet,
+        })
+      ) {
+        attention += 1;
+      }
       if (isRunningSession(s)) running += 1;
       if (
         !isEffectivelyArchived(s) &&
@@ -144,7 +158,7 @@ export function useSidebarModel(
       }
     }
     return { attentionCount: attention, dismissedCount: dismissed, runningCount: running };
-  }, [sessions, dismissals, attentionSet]);
+  }, [sessions, dismissals, attentionSet, suppressedFailureSet]);
   const { attentionCount, dismissedCount, runningCount } = counts;
 
   const lowerPartitionLabels = useMemo<ReadonlyMap<string, string>>(() => {
@@ -187,10 +201,11 @@ export function useSidebarModel(
             (s) =>
               isRecentFailedSession(s) &&
               isDismissibleAttention(s) &&
+              !suppressedFailureSet.has(s.id) &&
               !isSessionAttentionDismissed(s, dismissals),
           )
         : [],
-    [triage, filtered, dismissals],
+    [triage, filtered, dismissals, suppressedFailureSet],
   );
 
   const pinnedOrder = useMemo(() => {
@@ -255,7 +270,15 @@ export function useSidebarModel(
         return b.items.length - a.items.length;
       })
       .map(([key, value]) => ({ key, title: value.title, items: value.items }));
-  }, [standaloneActive, groupMode, dismissals, partition.attention, isEn, centerLabel]);
+  }, [
+    standaloneActive,
+    groupMode,
+    dismissals,
+    attentionSet,
+    suppressedFailureSet,
+    isEn,
+    centerLabel,
+  ]);
 
   const clearFilters = useCallback(() => {
     setSearch('');

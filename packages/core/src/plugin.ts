@@ -165,6 +165,17 @@ export interface PluginAttentionContext {
 export type PluginAttentionProvider = (
   ctx: PluginAttentionContext,
 ) => Promise<AttentionItem[]> | AttentionItem[];
+export interface PluginAttentionFilterResult {
+  /**
+   * Session IDs whose native historical `failed` attention alerts should be suppressed
+   * because the plugin considers them settled. Live blocking states (`waiting-approval`,
+   * `waiting-input`) and plugin-emitted items are never suppressed.
+   */
+  suppressedFailureSessionIds?: Iterable<string>;
+}
+export type PluginAttentionFilter = (
+  ctx: PluginAttentionContext,
+) => Promise<PluginAttentionFilterResult> | PluginAttentionFilterResult;
 export interface PluginEventInput {
   type: string;
   resourceId?: string;
@@ -413,6 +424,8 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
   listRuntimeRoots(): PluginRuntimeRoot[];
   /** Register an attention provider merged into the unified `GET /api/attention` feed. */
   registerAttentionProvider(provider: PluginAttentionProvider): void;
+  /** Optional generic attention filter hook (e.g. suppressing historical failure alerts on settled sessions). */
+  registerAttentionFilter?(filter: PluginAttentionFilter): void;
   /** Read-only merged view of current attention items across core and registered attention providers. */
   listAttention?(ctx?: PluginAttentionContext): Promise<readonly AttentionItem[]>;
   /** Register a generic read-only session topology contributor (groups, lead/member roles, managed children). */

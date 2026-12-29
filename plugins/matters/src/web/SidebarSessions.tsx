@@ -188,6 +188,7 @@ export function createSessionRows(
   allById: ReadonlyMap<string, Session>,
   { isEn, dismissals, dismiss, dismissible, mountSessionRow }: SidebarContext,
   actions: SessionActions,
+  nowMs = Date.now(),
 ) {
   const {
     resolveNeedsHumanInSidebar,
@@ -394,7 +395,7 @@ export function createSessionRows(
       const s = filteredById.get(b.sessionId);
       if (!s) continue;
       const del = matterModel.delegationByChild.get(b.sessionId);
-      if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals)) {
+      if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals, nowMs)) {
         activeBindings.push(b);
       } else {
         historyBindings.push(b);

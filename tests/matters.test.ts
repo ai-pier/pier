@@ -6677,3 +6677,157 @@ test(
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
   },
 );
+
+test(
+  'Track 98 R1 E2E: cancelled+failed member has zero ghost alert in /api/attention and global Attention tab, search view shows Restore menu on folded members, and 24h reactive clock auto-folds without reload',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-track98-r1-e2e-'));
+    const mock = createReactiveMockAdapter(dir);
+    const nowIso = new Date().toISOString();
+    const soonExpiringIso = new Date(Date.now() - (24 * 60 * 60 * 1000 - 2500)).toISOString();
+
+    const leadRec = mock.addSession('R1 Lead Coordinator', { updatedAt: nowIso });
+    const cancelledFailedRec = mock.addSession('Cancelled Ghost Failed Member', {
+      activity: 'failed',
+      since: nowIso,
+      updatedAt: nowIso,
+    });
+    const activeFailedRec = mock.addSession('Active Live Failed Member', {
+      activity: 'failed',
+      since: nowIso,
+      updatedAt: nowIso,
+    });
+    const approvalRec = mock.addSession('Done Waiting Approval Member', {
+      activity: 'waiting-approval',
+      since: nowIso,
+      updatedAt: nowIso,
+    });
+    const expiringRec = mock.addSession('Soon Expiring 24h Member', {
+      activity: 'idle',
+      updatedAt: soonExpiringIso,
+    });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nid: string) => allSessions.find((s) => s.nativeId === nid)!.id;
+
+    const leadId = byNative(leadRec.nativeId);
+    const cancelledFailedId = byNative(cancelledFailedRec.nativeId);
+    const activeFailedId = byNative(activeFailedRec.nativeId);
+    const approvalId = byNative(approvalRec.nativeId);
+    const expiringId = byNative(expiringRec.nativeId);
+
+    const matter = await matters.createMatter({ title: 'Track 98 R1 Workspace' });
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: leadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    for (const id of [cancelledFailedId, activeFailedId, approvalId, expiringId]) {
+      await matters.assignSessionMatter(matter.id, {
+        sessionId: id,
+        role: 'member',
+        contextMode: 'collaborate',
+      });
+    }
+
+    const cancelDel = await matters.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: leadId,
+      childSessionId: cancelledFailedId,
+      goal: 'Cancelled task with failed native turn',
+    });
+    await matters.updateDelegation(cancelDel.id, { status: 'cancelled' });
+    await matters.updateMatterSessionIndex(approvalId, { workState: 'done' });
+
+    // Age expiring member's binding updated_at to ~2.5s before the 24h fold threshold.
+    const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+    db.prepare('UPDATE matter_sessions SET updated_at = ? WHERE session_id = ?').run(
+      soonExpiringIso,
+      expiringId,
+    );
+    db.close();
+    await matters.updateMatter(matter.id, { summary: 'Prepared R1 clock test' });
+
+    // 1. Daemon GET /api/attention must suppress cancelled+failed while keeping active failed & waiting-approval.
+    const attn = await client.attention();
+    assert.equal(attn.total, 2);
+    assert.equal(
+      attn.items.some((item) => item.sessionId === cancelledFailedId),
+      false,
+    );
+    assert.equal(
+      attn.items.some((item) => item.sessionId === activeFailedId),
+      true,
+    );
+    assert.equal(
+      attn.items.some((item) => item.sessionId === approvalId),
+      true,
+    );
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    const pickerBtn = page.getByTestId('matter-picker-btn');
+    await waitFor(
+      async () => (await pickerBtn.getAttribute('data-active-matter-id')) === matter.id,
+    );
+
+    // 2. Expiring member starts visible in main list, then auto-folds into Completed & History
+    //    within ~3s via the reactive 24h clock without reloading or clicking!
+    await page.locator(`[data-session-id="${expiringId}"]`).waitFor();
+    const histToggle = page.getByTestId('matter-history-toggle');
+    await histToggle.getByText('1', { exact: true }).waitFor();
+    await waitFor(
+      async () => (await page.locator(`[data-session-id="${expiringId}"]`).count()) === 0,
+      6_000,
+    );
+    await histToggle.getByText('2', { exact: true }).waitFor();
+
+    // 3. Global Attention triage tab must show exactly 2 alerts (excluding cancelled+failed ghost).
+    const attentionTab = page.locator('.triage-tab', { hasText: '待介入' });
+    await attentionTab.getByText('2', { exact: true }).waitFor();
+    await attentionTab.click();
+    await page.locator(`[data-session-id="${activeFailedId}"]`).waitFor();
+    await page.locator(`[data-session-id="${approvalId}"]`).waitFor();
+    assert.equal(await page.locator(`[data-session-id="${cancelledFailedId}"]`).count(), 0);
+
+    // 4. Search view on folded history member must derive muted state & show 「恢复活跃」 menu item.
+    await page.locator('.triage-tab', { hasText: '全部' }).click();
+    const searchInput = page.getByRole('searchbox', { name: '搜索会话' });
+    await searchInput.fill('Cancelled Ghost Failed');
+    const searchRow = page
+      .locator('.matter-global-results .session-item.is-muted-session')
+      .filter({ hasText: 'Cancelled Ghost Failed Member' });
+    await searchRow.waitFor();
+    await searchRow.hover();
+    await searchRow.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-restore').waitFor();
+    assert.equal(await page.getByTestId('session-menu-item-mark-done').count(), 0);
+    assert.equal(await page.getByTestId('session-menu-item-archive').count(), 0);
+  },
+);

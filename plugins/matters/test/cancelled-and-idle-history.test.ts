@@ -285,7 +285,9 @@ test('sidebar-model & compactWorkspaceSnapshot: cancelled delegations populate d
     assert.equal(m.delegationByChild.get('s-cancelled-legacy')?.id, 'd-new-cancel', label);
     assert.equal(m.delegationByChild.get('s-cancelled-legacy')?.status, 'cancelled', label);
     assert.equal(m.delegationByChild.get('s-cancelled-then-active')?.status, 'active', label);
-    assert.equal(m.delegationByChild.get('s-cancelled-and-completed')?.status, 'completed', label);
+    // Terminal completed & cancelled share the terminal tier; newer terminal timestamp (1h ago) wins over older (3h ago).
+    assert.equal(m.delegationByChild.get('s-cancelled-and-completed')?.id, 'd-c3', label);
+    assert.equal(m.delegationByChild.get('s-cancelled-and-completed')?.status, 'cancelled', label);
 
     // Cancelled delegations must not pollute supervisor lists or needs-human sets.
     const supList = m.delegationsBySupervisor.get('s-lead') ?? [];
