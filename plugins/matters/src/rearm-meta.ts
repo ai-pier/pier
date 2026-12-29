@@ -60,3 +60,14 @@ export function parseRearmMeta(raw: string | null | undefined): DelegationRearmM
     return undefined;
   }
 }
+
+/**
+ * Extracts legacy `handledRequestIds` stored inside `rearm_meta_json` prior to the
+ * dedicated `matter_delegation_handled_requests` table so startup migrations can
+ * idempotently backfill them without losing replay protection.
+ */
+export function extractLegacyHandledRequestIds(raw: string | null | undefined): string[] {
+  const parsed = parseRearmMeta(raw);
+  if (!parsed?.handledRequestIds?.length) return [];
+  return [...new Set(parsed.handledRequestIds.filter((id) => id.length > 0))];
+}

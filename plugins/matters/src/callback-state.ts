@@ -232,11 +232,16 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
     const { delivery, revision } = callback(d);
     if (blockingSupervisor(d) !== undefined) return [];
     const candidate = candidates.get(d.id);
+    const sealedBudgetPending =
+      d.status === 'reviewing' &&
+      d.pendingCallback &&
+      d.autoRounds >= d.maxAutoRounds &&
+      Boolean(callback(d).child?.last?.reply);
     if (
       !candidate ||
       d.supervisorSessionId !== batch.supervisor ||
       !d.pendingCallback ||
-      childBusy(d) ||
+      (childBusy(d) && !sealedBudgetPending) ||
       (d.status !== 'reviewing' && d.status !== 'waiting-approval') ||
       candidate.delegation.inputRev !== d.inputRev ||
       callback(candidate.delegation).revision !== revision

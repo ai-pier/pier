@@ -7,6 +7,7 @@ import { fullReply } from './callback-delivery.ts';
 import { formatDelegationFailureSummary } from './failure-format.ts';
 import {
   consumed,
+  isFinalAssistantMessage,
   isTerminalActivityState,
   newDispatch,
   reviewOutput,
@@ -107,29 +108,37 @@ export class ChildReviews {
         await this.approval(d);
       } else if (state === 'running') {
         if (d.status === 'reviewing' && d.autoRounds >= d.maxAutoRounds) {
-          // Sealed review generation (budget exhausted): never reopen to `active` and
-          // never overwrite `lastChildActivity` to `'running'` (which would block claiming
-          // the undelivered final-round callback).
-          continue;
+          // Budget exhausted: record live `lastChildActivity = 'running'` via `progressOnly`
+          // so a delivered round-1 review cannot prematurely auto-close while the child is
+          // actively running a rework turn (preserving needs-human circuit breaker), while
+          // never reopening to `active` or wiping `pendingCallback`/`delivery`.
+          if (d.lastChildActivity !== state) {
+            await this.store.transitionDelegation(d.id, {
+              expected: d,
+              progressOnly: true,
+              lastChildActivity: state,
+            });
+          } else continue;
+        } else {
+          const start = newDispatch(event, child);
+          if (start || d.status === 'waiting-approval') {
+            await this.store.transitionDelegation(d.id, {
+              expected: d,
+              status: 'active',
+              lastChildActivity: state,
+              pendingCallback: false,
+              child: { ...child, start: start ?? child?.start },
+            });
+          } else if (d.lastChildActivity !== state) {
+            // A running snapshot has no dispatch identity. Retain the pending
+            // review and its exact claim until new work is actually observed.
+            await this.store.transitionDelegation(d.id, {
+              expected: d,
+              progressOnly: true,
+              lastChildActivity: state,
+            });
+          } else continue;
         }
-        const start = newDispatch(event, child);
-        if (start || d.status === 'waiting-approval') {
-          await this.store.transitionDelegation(d.id, {
-            expected: d,
-            status: 'active',
-            lastChildActivity: state,
-            pendingCallback: false,
-            child: { ...child, start: start ?? child?.start },
-          });
-        } else if (d.lastChildActivity !== state) {
-          // A running snapshot has no dispatch identity. Retain the pending
-          // review and its exact claim until new work is actually observed.
-          await this.store.transitionDelegation(d.id, {
-            expected: d,
-            progressOnly: true,
-            lastChildActivity: state,
-          });
-        } else continue;
       } else {
         if (!sawWork && state === 'idle' && !child?.last) continue;
         const result = await this.finish(
@@ -278,17 +287,17 @@ export class ChildReviews {
     // round. Record the first observed output without claiming it a second time.
     const baseline = d.status === 'reviewing' && !child?.last && state === 'idle';
     if (!last || baseline) {
-      const latestReplyId = detail?.messages.findLast(
-        (m) => m.role === 'assistant' && !m.provisional && !m.presentation && m.text.trim(),
-      )?.id;
-      const hasUserInput = Boolean(detail?.messages.some((m) => m.role === 'user'));
+      const latestReplyId = detail?.messages.findLast(isFinalAssistantMessage)?.id;
       const laggedReplyTurnId =
         !baseline &&
         state === 'idle' &&
         d.status === 'active' &&
         Boolean(child?.last?.reply) &&
-        (latestReplyId === child?.last?.reply || (!latestReplyId && hasUserInput))
+        (!latestReplyId || latestReplyId === child?.last?.reply)
           ? (event?.turnId ??
+            event?.requestId ??
+            child?.start?.turnId ??
+            child?.start?.requestId ??
             detail?.turns?.at(-1)?.id ??
             rearmMeta?.pendingReplyTurnId ??
             'pending')
@@ -337,22 +346,32 @@ export class ChildReviews {
     const matter = await this.store.requireMatter(d.matterId);
     const autoWake = matter.policy.autoWakeSupervisors;
     const pendingCallback = autoWake && d.autoRounds < d.maxAutoRounds;
-    const anchoredText = last.reply && detail ? fullReply(detail, last.reply) : undefined;
+    const anchoredText =
+      state === 'idle' && last.reply && detail ? fullReply(detail, last.reply) : undefined;
+    const settledSummary =
+      failureSummary ??
+      (state === 'failed' && !last.reply
+        ? '[执行失败] 本轮执行失败'
+        : state === 'interrupted' && !last.reply
+          ? '[已中断] 本轮执行已中断'
+          : undefined);
     const settledRearmMeta =
-      rearmMeta || (last.reply && anchoredText)
+      rearmMeta || (state === 'idle' && last.reply && anchoredText)
         ? {
             ...rearmMeta,
             restorableAutoIdle: undefined,
             pendingReplyTurnId: undefined,
-            ...(last.reply &&
-              anchoredText && { anchoredReply: { id: last.reply, text: anchoredText } }),
+            anchoredReply:
+              state === 'idle' && last.reply && anchoredText
+                ? { id: last.reply, text: anchoredText }
+                : undefined,
           }
         : undefined;
     const updated = await this.store.transitionDelegation(d.id, {
       expected: d,
       status: 'reviewing',
       lastChildActivity: state,
-      ...(failureSummary ? { lastSummary: failureSummary } : {}),
+      ...(settledSummary ? { lastSummary: settledSummary } : {}),
       pendingCallback,
       autoRounds: d.autoRounds + Number(pendingCallback),
       clearInputs: inputs.length > 0,

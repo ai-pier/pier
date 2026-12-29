@@ -478,8 +478,7 @@ export class RecursiveDelegationEngine {
         if (event.phase === 'delivered') {
           const dispatchMeta = this.humanDispatchMeta.get(dispatchKey);
           this.humanDispatchMeta.delete(dispatchKey);
-          this.humanSendPendingSince.delete(sessionId);
-          await handleClosedDelegationHumanDelivered(this.autoRearmDeps(), {
+          const rearmed = await handleClosedDelegationHumanDelivered(this.autoRearmDeps(), {
             sessionId,
             requestId,
             rawRequestId: event.requestId,
@@ -488,13 +487,14 @@ export class RecursiveDelegationEngine {
             receipt: event.receipt,
             seqBeforeSend: dispatchMeta?.seq ?? this.sessionEventSequence(sessionId),
           });
+          if (rearmed) this.humanSendPendingSince.delete(sessionId);
         }
         return;
       }
       const dispatchMeta = this.humanDispatchMeta.get(dispatchKey);
       if (event.phase !== 'dispatching') this.humanDispatchMeta.delete(dispatchKey);
       if (incoming.every((d) => d.status === 'reviewing' && d.autoRounds >= d.maxAutoRounds)) {
-        this.humanSendPendingSince.delete(sessionId);
+        if (event.phase === 'failed') this.humanSendPendingSince.delete(sessionId);
         return;
       }
       for (const d of incoming) {
@@ -1142,7 +1142,7 @@ export class RecursiveDelegationEngine {
         }
         const anchored = resolveAnchoredReviewReply(detail, d);
         const rawDigest = anchored.anchored
-          ? (anchored.digest ?? (detail && extractMentionDigest(detail)))
+          ? anchored.digest
           : detail && extractMentionDigest(detail);
         const lastFailure = resolveActiveChildFailure({
           lastChildActivity: d.lastChildActivity,

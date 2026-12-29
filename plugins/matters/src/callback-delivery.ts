@@ -29,15 +29,17 @@ export function fullReply(detail: Detail, anchoredReplyId?: string) {
     m.phase !== 'commentary' &&
     Boolean(m.text.trim());
   if (anchoredReplyId) {
-    const anchored = detail.messages.find((m) => m.id === anchoredReplyId && isFinalAssistant(m));
-    if (!anchored) return undefined;
+    const idx = detail.messages.findIndex((m) => m.id === anchoredReplyId && isFinalAssistant(m));
+    if (idx < 0) return undefined;
+    const anchored = detail.messages[idx]!;
+    // Strictly bound to messages AT OR BEFORE `anchoredReplyId` so messages appended later
+    // to the same turn after this round was sealed never leak into the anchored reply.
+    const bounded = detail.messages.slice(0, idx + 1);
     if (anchored.turnId) {
-      const sameTurn = detail.messages.filter(
-        (m) => m.turnId === anchored.turnId && isFinalAssistant(m),
-      );
+      const sameTurn = bounded.filter((m) => m.turnId === anchored.turnId && isFinalAssistant(m));
       if (sameTurn.length) return sameTurn.map((m) => m.text).join('\n\n');
     }
-    const exchange = selectExchanges(detail.messages).find((ex) =>
+    const exchange = selectExchanges(bounded).find((ex) =>
       ex.answer.some((m) => m.id === anchoredReplyId),
     );
     const exchangeAnswers = exchange?.answer.filter(isFinalAssistant);
@@ -61,13 +63,43 @@ export function resolveAnchoredReviewReply(
   detail: Detail | undefined,
   delegation: MatterDelegation,
 ): { finalReply?: string; digest?: string; anchored: boolean } {
-  const anchoredId = callback(delegation).child?.last?.reply;
-  if (delegation.status !== 'reviewing' || !anchoredId) {
+  const childLast = callback(delegation).child?.last;
+  const isFailedOrInterrupted =
+    delegation.lastChildActivity === 'failed' ||
+    delegation.lastChildActivity === 'interrupted' ||
+    childLast?.state === 'failed' ||
+    childLast?.state === 'interrupted';
+  const anchoredId = childLast?.reply;
+
+  if (delegation.status !== 'reviewing') {
+    return { finalReply: undefined, anchored: false };
+  }
+
+  // A failed/interrupted round without its own fresh reply MUST NOT inherit or replay
+  // a previous round's completed answer (`FIRST_ANSWER`) in either `finalReply` or `digest`.
+  if (isFailedOrInterrupted && !anchoredId) {
+    const safeFailureDigest =
+      delegation.lastSummary &&
+      (delegation.lastSummary.startsWith('[执行失败]') ||
+        delegation.lastSummary.startsWith('[已中断]'))
+        ? delegation.lastSummary
+        : delegation.lastChildActivity === 'failed' || childLast?.state === 'failed'
+          ? '[执行失败] 本轮执行失败'
+          : '[已中断] 本轮执行已中断';
     return {
-      finalReply: detail && delegation.status === 'reviewing' ? fullReply(detail) : undefined,
+      finalReply: undefined,
+      digest: safeFailureDigest,
+      anchored: true,
+    };
+  }
+
+  if (!anchoredId) {
+    return {
+      finalReply: detail ? fullReply(detail) : undefined,
       anchored: false,
     };
   }
+
   const fromDetail = detail ? fullReply(detail, anchoredId) : undefined;
   const persisted = delegationRearmMeta(delegation)?.anchoredReply;
   const text = fromDetail ?? (persisted?.id === anchoredId ? persisted.text : undefined);
@@ -87,6 +119,9 @@ export function resolveAnchoredReviewReply(
       anchored: true,
     };
   }
+  // Legacy row whose anchored reply slid out of the history window and has no persisted
+  // `anchoredReply`: fall back ONLY to the persisted delegation summary (never extract a
+  // newer generation's answer from `detail`).
   return {
     finalReply: undefined,
     digest: delegation.lastSummary,

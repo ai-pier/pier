@@ -19,6 +19,7 @@ import {
   transition,
   type CallbackBatch,
 } from './callback-state.ts';
+import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
 import type {
   AtomicAssignSessionResult,
   DelegationRow,
@@ -720,6 +721,25 @@ export class MattersStore {
           ALTER TABLE matter_delegations ADD COLUMN callback_json TEXT;
           CREATE INDEX matter_callbacks ON matter_delegations(supervisor_session_id)
           WHERE status IN ('reviewing','waiting-approval') AND (pending_callback = 1 OR callback_json IS NOT NULL);`);
+      }
+      // Idempotently backfill legacy `rearm_meta_json.handledRequestIds` into the durable table.
+      const legacyRearmRows = this.db
+        .prepare(
+          'SELECT id, rearm_meta_json FROM matter_delegations WHERE rearm_meta_json IS NOT NULL',
+        )
+        .all() as Array<{ id: string; rearm_meta_json: string }>;
+      if (legacyRearmRows.length) {
+        const nowIso = new Date().toISOString();
+        const backfillStmt = this.db.prepare(
+          `INSERT INTO matter_delegation_handled_requests (delegation_id, request_id, handled_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(delegation_id, request_id) DO NOTHING`,
+        );
+        for (const row of legacyRearmRows) {
+          for (const reqId of extractLegacyHandledRequestIds(row.rearm_meta_json)) {
+            backfillStmt.run(row.id, reqId, nowIso);
+          }
+        }
       }
       this.db.exec('COMMIT');
     } catch (error) {

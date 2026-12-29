@@ -99,14 +99,18 @@ export function newDispatch(event: PierEvent, child?: ChildRound) {
   return { turnId: event.turnId, requestId: event.requestId };
 }
 
-function finalAnswer(m: Detail['messages'][number]) {
+export function isFinalAssistantMessage(m: Detail['messages'][number]): boolean {
   return (
     m.role === 'assistant' &&
     !m.provisional &&
     !m.presentation &&
     m.phase !== 'commentary' &&
-    !!m.text.trim()
+    Boolean(m.text.trim())
   );
+}
+
+function finalAnswer(m: Detail['messages'][number]) {
+  return isFinalAssistantMessage(m);
 }
 
 // A queue receipt may refer to the currently running (older) turn. Only
@@ -149,12 +153,14 @@ export function reviewOutput(
   event?: ReviewEvent,
   options?: { requireFreshReply?: boolean },
 ) {
-  const reply = detail?.messages.findLast(
-    (m) => m.role === 'assistant' && !m.provisional && !m.presentation && m.text.trim(),
-  );
+  const rawReply = detail?.messages.findLast(isFinalAssistantMessage);
   const input = detail?.messages.findLast((m) => m.role === 'user');
-  const historyTurn = detail?.turns?.at(-1)?.id ?? reply?.turnId ?? input?.turnId;
+  const historyTurn = detail?.turns?.at(-1)?.id ?? rawReply?.turnId ?? input?.turnId;
   const last = child?.last;
+  // A failed/interrupted round that produced no new final answer MUST NOT inherit the
+  // previous round's completed reply ID (`FIRST_ANSWER`) as its own output.
+  const reply =
+    state !== 'idle' && last?.reply && rawReply?.id === last.reply ? undefined : rawReply;
   const sameInput = last && last.input === input?.id && last.historyTurn === historyTurn;
   const failure: SessionTurnFailure | undefined =
     state === 'failed'
@@ -181,16 +187,18 @@ export function reviewOutput(
   // Separate "new dispatch observed" from "new final answer persisted":
   // When a previous round already produced a final assistant reply (`last.reply`),
   // never advance rounds or replay the stale reply while the snapshot either:
-  //   1. contains only the new round's user prompt with no assistant answer yet (e.g.
-  //      `readSession(id, 1)` returning only round 2's user message), OR
-  //   2. still ends at the exact previous `last.reply` ID (regardless of whether the
-  //      adapter emits native `turnId` / `detail.turns`).
+  //   1. has NO final assistant message at all (empty snapshot, commentary-only, or
+  //      user-only sliding window slice), OR
+  //   2. still ends at the exact previous `last.reply` ID under any real dispatch/history
+  //      signal (requestId, re-arm, user input, or structured turn history).
   if (state === 'idle' && last.reply) {
-    if (!reply && Boolean(input)) return undefined;
+    if (detail && !reply) return undefined;
     if (next.reply === last.reply) {
       const targetTurnId = event?.turnId ?? child?.start?.turnId;
+      const hasRequestIdDispatch = Boolean(event?.requestId || child?.start?.requestId);
       const hasReplyGuardContext = Boolean(
         options?.requireFreshReply ||
+        hasRequestIdDispatch ||
         last.input ||
         reply?.turnId ||
         last.historyTurn ||

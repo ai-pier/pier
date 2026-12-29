@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { matterLimits } from './model.ts';
+import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
 import { migrateDirectoryPostgresV14 } from './store-directory-postgres.ts';
 import { migrateGlobalMemoryPostgresV15 } from './store-global-memory-postgres.ts';
 
@@ -519,6 +520,28 @@ export async function migrateMattersPostgresSchema(
           [version, name],
         );
       }
+    }
+    const appliedV20 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 20`,
+    );
+    if (!appliedV20.rows.length) {
+      const legacyRows = await tx.query<{ id: string; rearm_meta_json: string }>(
+        `SELECT id, rearm_meta_json FROM ${tables.delegations} WHERE rearm_meta_json IS NOT NULL`,
+      );
+      const nowIso = new Date().toISOString();
+      for (const row of legacyRows.rows) {
+        const ids = extractLegacyHandledRequestIds(row.rearm_meta_json);
+        if (!ids.length) continue;
+        await tx.query(
+          `INSERT INTO ${tables.delegationHandledRequests} (delegation_id, request_id, handled_at)
+           SELECT $1, req_id, $3 FROM unnest($2::text[]) AS req_id
+           ON CONFLICT (delegation_id, request_id) DO NOTHING`,
+          [row.id, ids, nowIso],
+        );
+      }
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters', 20, '020_matters_backfill_legacy_handled_requests') ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
     }
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
