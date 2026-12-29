@@ -3824,6 +3824,53 @@ test('Track 95C R1 P1-1 & P1-2: unique preference keys & SQLite/PGlite SQL activ
     assert.equal(mems.find((m) => m.key === 'api-4')?.title, 'HTTP Original');
     assert.equal(mems.find((m) => m.key === 'api-5')?.title, 'HTTP Concurrent');
 
+    // R3 edge case: 64-char key with 62 trailing 9s must never overflow to scientific notation ("1e+62")
+    const hugeDigitsKey = `a-${'9'.repeat(62)}`;
+    assert.equal(hugeDigitsKey.length, 64);
+    const hugeFirst = await srv.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/memories',
+      headers: authHeaders,
+      payload: { key: hugeDigitsKey, title: 'Huge 1', content: 'First huge key', createOnly: true },
+    });
+    assert.equal(hugeFirst.statusCode, 200);
+    assert.equal(hugeFirst.json<{ memory: { key: string } }>().memory.key, hugeDigitsKey);
+
+    const hugeSecond = await srv.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/memories',
+      headers: authHeaders,
+      payload: {
+        key: hugeDigitsKey,
+        title: 'Huge 2',
+        content: 'Second huge key',
+        createOnly: true,
+      },
+    });
+    assert.equal(hugeSecond.statusCode, 200);
+    const allocatedHugeKey = hugeSecond.json<{ memory: { key: string } }>().memory.key;
+    assert.notEqual(allocatedHugeKey, hugeDigitsKey);
+    assert.ok(allocatedHugeKey.length <= 64, `[${driver}] Allocated key length must be <= 64`);
+    assert.match(
+      allocatedHugeKey,
+      briefingMemoryKeyPattern,
+      `[${driver}] Allocated key "${allocatedHugeKey}" must match briefingMemoryKeyPattern`,
+    );
+    assert.equal(allocatedHugeKey.includes('+'), false, `[${driver}] Key must not contain '+'`);
+
+    // Subsequent PUT against the newly allocated key must succeed with HTTP 200
+    const putAllocated = await srv.inject({
+      method: 'PUT',
+      url: `/api/plugins/briefing/memories/${encodeURIComponent(allocatedHugeKey)}`,
+      headers: authHeaders,
+      payload: { title: 'Huge 2 Updated', content: 'Updated cleanly' },
+    });
+    assert.equal(
+      putAllocated.statusCode,
+      200,
+      `[${driver}] PUT on allocated key "${allocatedHugeKey}" must return HTTP 200`,
+    );
+
     // P1-2 HTTP: Invalid or empty-CSV status / bucket filters strictly return HTTP 400
     for (const badUrl of [
       '/api/plugins/briefing/items?status=,,',

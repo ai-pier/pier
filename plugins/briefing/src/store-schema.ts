@@ -134,15 +134,17 @@ export interface UpsertMemoryInput {
 export function memoryCreateCandidateKey(requestedKey: string, attempt: number): string {
   if (attempt === 0) return requestedKey;
   if (attempt <= 50) {
-    const match = requestedKey.match(/^(.*?)-(\d+)$/);
-    const stem = (match && match[1] ? match[1] : requestedKey) || 'pref';
+    const match = requestedKey.match(/^(.*?)-(\d{1,12})$/);
+    const rawStem = match && match[1] ? match[1] : requestedKey;
     const startNum = match ? Number.parseInt(match[2]!, 10) : 1;
     const tag = `-${startNum + attempt}`;
-    return `${stem.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
+    const stem = rawStem.slice(0, Math.max(1, 64 - tag.length)) || 'pref';
+    return `${stem}${tag}`;
   }
-  const stem = requestedKey.replace(/-\d+$/, '') || requestedKey || 'pref';
+  const rawStem = requestedKey.replace(/-\d{1,12}$/, '') || requestedKey;
   const tag = `-${randomBytes(3).toString('hex')}`;
-  return `${stem.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
+  const stem = rawStem.slice(0, Math.max(1, 64 - tag.length)) || 'pref';
+  return `${stem}${tag}`;
 }
 
 export interface RecordAuditInput {
