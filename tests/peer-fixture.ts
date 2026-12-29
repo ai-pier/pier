@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
+import type { PierPlugin } from '../packages/core/src/plugin.ts';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 
@@ -41,13 +42,14 @@ export function peerAdapter(cwd: string) {
   };
   return { adapter, history };
 }
-export async function peerFixture(t: TestContext, web = false) {
+export async function peerFixture(t: TestContext, web = false, plugins: PierPlugin[] = []) {
   const stateDir = await mkdtemp(join(tmpdir(), 'peer-'));
   const { adapter, history } = peerAdapter(stateDir);
   const start = async () => {
     const hub = await createPierHub({
       stateDir,
       name: 'Center',
+      plugins,
       env: {},
       bindings: [{ adapter, source: stateDir }],
       webRoot: web ? resolve('apps/web/dist') : undefined,

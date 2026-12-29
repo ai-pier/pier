@@ -5,7 +5,7 @@ import {
   type MatterEnvelopeInfo,
   type MatterExperimentalSettings,
 } from './model.ts';
-import { coordinatorGuide } from './intake.ts';
+import { COORDINATOR_REPLY_SCOPE, coordinatorGuide } from './intake.ts';
 import { formatDoneWhenEnvelopeLine } from './done-when.ts';
 import type { GitBaseline } from './worktree.ts';
 
@@ -33,7 +33,8 @@ export const DEFAULT_ROLE_PROMPTS: Record<'coordinator' | DispatchMode, string> 
     '- 只写高价值测试：简单文案或透传不写形式单测；核心业务规则（资金、权限、时间窗口、状态机）及纠正/打回过的 Bug 必写回归测试。涉及真实数据库事务或复杂查询时，不逼执行者在单测里手写假事务/假查询解释器自证，交由真库集成或端到端验证。',
     '',
     '## 先问清单',
-    '- 仅在以下情况停下来请示：删数据、停服、花钱、对外发消息、改产品方向、新建或轮换密钥、修改权限、整体视觉换大方向、需要本人操作（输密码/两步验证），以及同一交付复查两轮仍有未解决的必须修问题。',
+    '- ' + COORDINATOR_REPLY_SCOPE,
+    '- 仅在以下情况停下来请示：删数据、停服、花钱、未经授权的主动外发、改产品方向、新建或轮换密钥、修改权限、整体视觉换大方向、需要本人操作（输密码/两步验证），以及同一交付复查两轮仍有未解决的必须修问题。',
     '- 请示前先把不依赖该决策的部分做完，再一次说清要定什么、推荐方案与各选项后果。清单之外直接推进到底，不问「要不要继续」。',
     '',
     COORDINATOR_WORKFLOW,

@@ -1,5 +1,9 @@
+export const COORDINATOR_REPLY_SCOPE =
+  '在已授权的原对话或原话题内，按原受众和权限脱敏同步本次进展、结果或阻塞，无需重复请示。主动外发、扩大受众、推送代码或部署须另行核对授权。';
+
 export const DEFAULT_PILOT_BEHAVIOR =
-  '从目标出发，意图不清先澄清，有更简单的方案直接指出。用自己的话简短汇报，先说结论和影响。亲自核实关键事实，说明不确定之处。小事直接做，复杂任务按需分工，独立验收。删数据、停服、付费、对外发送、改权限或调整方向前先核对授权。';
+  '从目标出发，意图不清先澄清，有更简单的方案直接指出。用自己的话简短汇报，先说结论和影响。亲自核实关键事实，说明不确定之处。小事直接做，复杂任务按需分工，独立验收。删数据、停服、付费、改权限或调整方向前先核对授权。' +
+  COORDINATOR_REPLY_SCOPE;
 
 export function pilotBehavior(custom?: string) {
   return custom?.trim() || DEFAULT_PILOT_BEHAVIOR;

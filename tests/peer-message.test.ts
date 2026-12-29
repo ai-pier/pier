@@ -359,3 +359,45 @@ test('paired node MCP qualifies a local sender and the hub can address the respo
     await app.close();
   }
 });
+
+test('peer contributors see structured transfers only and commit once on direct or queued acceptance', async (t) => {
+  const accepted: string[] = [];
+  let active = true;
+  const f = await peerFixture(t, false, [
+    {
+      id: 'peer-probe',
+      name: 'Peer probe',
+      protocolVersion: 1,
+      server(host) {
+        host.registerPeerMessageContributor?.((input) => ({
+          text: active ? input.text + '\nreceipt requested' : input.text,
+          onAccepted: () => {
+            accepted.push(input.requestId);
+          },
+        }));
+      },
+    },
+  ]);
+  await f.client.send(f.target, 'human', randomUUID());
+  assert.equal(f.history.target[0].text, 'human');
+  for (const queued of [false, true]) {
+    const id = randomUUID();
+    const send = () => f.client.send(f.target, 'task', id, {
+      fromSessionId: f.source,
+      replyMode: 'send-back',
+      mentions: [{ sessionId: f.ref }],
+      ...(queued && { delivery: { mode: 'queue' as const } }),
+    });
+    active = true;
+    await send();
+    active = false;
+    await send();
+    assert.deepEqual(accepted.splice(0), [id]);
+    if (!queued) {
+      const parsed = parsePromptEnvelopes(f.history.target.at(-1)!.text);
+      assert.equal(parsed.peer?.fromSessionId, f.source);
+      assert.equal(parsed.mentions[0]?.sessionId, f.ref);
+      assert.equal(parsed.text, 'task\nreceipt requested');
+    }
+  }
+});

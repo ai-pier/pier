@@ -238,6 +238,7 @@ export function buildQueueEnqueueInput(input: {
   sessionId: string;
   requestId: string;
   envelopeText: string;
+  identityText?: string;
   images?: ReplyImage[];
   imageFingerprints?: ReadonlyArray<{ mediaType: string; sha256: string }>;
   settings?: ReplySettings;
@@ -252,7 +253,7 @@ export function buildQueueEnqueueInput(input: {
   sender: QueuedMessageSender;
 }): EnqueueSessionMessageInput {
   const digestInput = {
-    text: input.envelopeText,
+    text: input.identityText ?? input.envelopeText,
     imageFingerprints: input.imageFingerprints,
     settings: input.settings,
     fromSessionId: input.fromSessionId,
