@@ -1,41 +1,47 @@
 ---
 name: pier-briefing
-description: Operate the AI Pier Session Inbox & rule-based AI triage router (general session rule routing by role/agent/device/cwd/optional-group/keywords, persistent FIFO debounced/batched triage queue, target session sorting, inline reply, policy memory) via `pier briefing` CLI and `briefing_*` MCP tools.
+description: Operate and configure the AI Pier Session Inbox & rule-based AI triage router (general session rule routing by role/agent/device/cwd/optional-group/keywords, persistent FIFO debounced/batched triage queue, target session binding, inline reply, policy memory) via `pier briefing` CLI and `briefing_*` MCP tools.
 ---
 
 # Session Inbox & Rule-Based AI Triage (`@ai-pier/plugin-briefing`)
 
-## Core Architecture
+## Agent-Assisted Configuration Workflow
 
-- **General Session Rule Routing (Topology-Optional)**:
-  - Works out of the box with or without any topology plugin: when a topology provider is present, the default rule matches `lead` sessions and ignores managed children; when no topology provider is active, it gracefully falls back to matching normal (`standalone`) sessions.
-  - Supports composable first-match-wins conditions: `sourceRoles` (`lead` / `member` / `standalone` / `any_non_child`), `agents`, `deviceIds`, `cwdPrefixes`, `includeSessionIds`, `excludeSessionIds`, optional `groupIds` / `excludeGroupIds`, `matchKeywords`, and zero-token `ignoreKeywords`.
-  - Flexible routing target per rule: route to a configured triage coordinator (`coordinatorId`) OR override directly to any Pier session via `targetSessionId`. Every target session (`coordinator.coordinatorSessionId` and any enabled rule's `targetSessionId`) is globally excluded from inbox capture to guarantee zero self-trigger or A↔B ping-pong loops.
-- **Instant Inbox + Persistent FIFO Triage Queue**: Matched replies are stored immediately with full original text (up to 8KB) and replyable right away. `triage` items enter a persistent single-flight FIFO queue per target route with `debounceSeconds` (default 10s), `maxWaitSeconds` (default 30s), and `maxBatchSize` (default 10).
-- **Conservative AI Triage**: By default (`allowAutoReply: false`), the target triage session strictly classifies each `messageId` into `action_needed`, `review`, or `filtered` without auto-replying to source sessions.
+Any ordinary session can inspect and configure the user's Session Inbox end-to-end via `pier briefing` CLI (run `pier briefing <subcommand> --help` for full flags):
 
-## CLI Quick Reference
+1. **Inspect current state first** (`--json`):
+   - `pier briefing status --json`
+   - `pier briefing rules list --json`
+   - `pier briefing config get --json`
+   - `pier briefing memory list --json`
+2. **Configure routing rules** (first-match-wins by ascending `priority`):
+   - Supports `sourceRoles` (`lead` / `member` / `standalone` / `any_non_child`), `agents`, `deviceIds`, `cwdPrefixes`, `includeSessionIds`, `excludeSessionIds`, optional `groupIds` / `excludeGroupIds`, `matchKeywords`, zero-token `ignoreKeywords`, `action` (`triage` / `inbox_direct` / `filter_out`), and direct per-rule `targetSessionId`.
+   - Create / update / test / delete:
+     - `pier briefing rules add --name "<name>" --priority 50 --agents codex --cwd-prefixes /workspace/app --target-session <sid> --json`
+     - `pier briefing rules update <id> --priority 30 --ignore-keywords "heartbeat,ping" --json` (pass `""` to clear optional lists or `--target-session ""`)
+     - `pier briefing rules explain --session <sid> --agent codex --cwd /workspace/app --text "<sample>" --json`
+     - `pier briefing rules delete <id> --json`
+3. **Bind triage session & tune batching / auto-reply**:
+   - `pier briefing config set --session <sid> --debounce 10 --max-wait 30 --max-batch 10 --allow-auto-reply false --json`
+   - Or manage named instances via `pier briefing coordinator list|create|update|create-session|delete`.
+4. **Save user habits as policy memory** (pick a clean kebab-case slug key like `quiet-hours` or `filter-progress` automatically — never ask users to invent keys):
+   - `pier briefing memory set <key> --title "<title>" --content "<policy>" --json`
+   - `pier briefing memory delete <key> --json`
+
+## Core Safety Invariants
+
+- **Topology-Optional**: Works with or without a topology plugin (defaults to `lead` when topology is active, normal `standalone` sessions otherwise).
+- **Zero Ping-Pong Loops**: Every bound coordinator session and every enabled rule's `targetSessionId` is globally excluded from inbox capture.
+- **Conservative Default**: `allowAutoReply` defaults to `false`; only classify into `action_needed` / `review` / `filtered` unless explicitly enabled and authorized by policy memory.
+
+## CLI & MCP Quick Reference
 
 ```bash
-pier briefing status [--coordinator <id>] [--json]
-pier briefing list [--bucket action_needed|review|filtered|auto_handled|all] [--status open|all]
-pier briefing reply <id> "<text>"
-pier briefing resolve <id> [--note "<note>"]
-pier briefing flush [--coordinator <id>]
-pier briefing rules list
-pier briefing rules create --name "<name>" --priority 50 --agents codex --cwd-prefixes /workspace/app --target-session <sid>
-pier briefing rules explain --session <sessionId> --agent codex --cwd /workspace/app --text "<sample>"
-pier briefing rules delete <id>
-pier briefing coordinator list|create|update|delete
-pier briefing memory list|upsert|delete
-pier briefing visibility --show|--hide
+pier briefing status|list|reply|resolve|flush|visibility --help
+pier briefing rules list|add|create|update|delete|explain --help
+pier briefing config get|set --help
+pier briefing coordinator list|show|create|update|delete|create-session --help
+pier briefing memory list|set|upsert|delete --help
 ```
 
-## MCP Tools
-
-- `briefing_triage_apply`: Submit structured triage classifications for a batch of `messageId`s (`action_needed` / `review` / `filtered` / `auto_handled`).
-- `briefing_triage_flush`: Flush queued messages immediately.
-- `briefing_rules_list` / `briefing_rules_explain`: Inspect and test session routing rules.
-- `briefing_status` / `briefing_list` / `briefing_dispatch_reply` / `briefing_resolve`.
-- `briefing_memory_list` / `briefing_memory_upsert` / `briefing_memory_delete`.
-- `briefing_audit_record`: Record explicit auto-handled actions.
+- **MCP tools**: `briefing_status`, `briefing_list`, `briefing_triage_apply`, `briefing_triage_flush`, `briefing_rules_list`, `briefing_rules_explain`, `briefing_dispatch_reply`, `briefing_resolve`, `briefing_memory_list`, `briefing_memory_upsert`, `briefing_memory_delete`, `briefing_audit_record`.

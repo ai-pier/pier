@@ -1,6 +1,15 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Session } from '@ai-pier/core';
+import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import { BriefingAssistBar } from './BriefingAssistBar.tsx';
+import {
+  buildEditRuleIntent,
+  describeRuleSummary,
+  getRuleCapabilityLabels,
+  getRulesAssistPresets,
+} from './briefing-assist-presets.ts';
 import { InboxBatchingTab } from './InboxBatchingTab.tsx';
+import { InboxRuleForm } from './InboxRuleForm.tsx';
 import {
   pick,
   type BriefingAvailableGroup,
@@ -10,19 +19,20 @@ import {
   type InboxFilterRule,
   type InboxFilterRuleCreateInput,
   type InboxFilterRulePatch,
-  type InboxRuleAction,
-  type InboxSourceRole,
 } from './types.ts';
 
 export interface InboxRulesModalProps {
   open: boolean;
-  isEn: boolean;
+  locale: 'zh' | 'en';
+  theme: 'light' | 'dark';
   rules: readonly InboxFilterRule[];
   availableGroups: readonly BriefingAvailableGroup[];
   hasTopologyProvider?: boolean;
   sessions: readonly Session[];
   devices?: readonly BriefingDeviceInfo[];
   activeCoordinator: BriefingCoordinatorSummary | null;
+  stateSummary: string;
+  onAssist?: PierWebPluginHost['configureWithCoordinator'];
   onClose(): void;
   onCreateRule(input: InboxFilterRuleCreateInput): Promise<void>;
   onUpdateRule(id: string, patch: InboxFilterRulePatch): Promise<void>;
@@ -30,167 +40,87 @@ export interface InboxRulesModalProps {
   onUpdateCoordinator?(id: string, patch: BriefingCoordinatorPatch): Promise<void>;
 }
 
-function parseList(raw: string): string[] | undefined {
-  const list = raw
-    .split(/[,，\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return list.length > 0 ? [...new Set(list)] : undefined;
-}
-
 export function InboxRulesModal({
   open,
-  isEn,
+  locale,
+  theme,
   rules,
   availableGroups,
   hasTopologyProvider,
   sessions,
   devices,
   activeCoordinator,
+  stateSummary,
+  onAssist,
   onClose,
   onCreateRule,
   onUpdateRule,
   onDeleteRule,
   onUpdateCoordinator,
 }: InboxRulesModalProps) {
+  const isEn = locale === 'en';
   const [tab, setTab] = useState<'rules' | 'batching'>('rules');
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [name, setName] = useState('');
-  const [priority, setPriority] = useState('50');
-  const [sourceRoles, setSourceRoles] = useState<InboxSourceRole[]>([]);
-  const [agentsInput, setAgentsInput] = useState('');
-  const [deviceIds, setDeviceIds] = useState<string[]>([]);
-  const [cwdPrefixesInput, setCwdPrefixesInput] = useState('');
-  const [includeSessionIds, setIncludeSessionIds] = useState<string[]>([]);
-  const [excludeSessionIds, setExcludeSessionIds] = useState<string[]>([]);
-  const [groupIds, setGroupIds] = useState<string[]>([]);
-  const [matchKeywords, setMatchKeywords] = useState('');
-  const [ignoreKeywords, setIgnoreKeywords] = useState('');
-  const [action, setAction] = useState<InboxRuleAction>('triage');
-  const [targetSessionId, setTargetSessionId] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [editingRule, setEditingRule] = useState<InboxFilterRule | null>(null);
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [ruleActionError, setRuleActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setManualOpen(false);
+      setEditingRule(null);
+      setRuleActionError(null);
+    }
+  }, [open]);
+
+  const sessionTitleById = useMemo(
+    () => new Map(sessions.map((s) => [s.id, s.customTitle?.trim() || s.title?.trim() || s.id])),
+    [sessions],
+  );
+  const groupTitleById = useMemo(
+    () => new Map(availableGroups.map((g) => [g.id, g.title])),
+    [availableGroups],
+  );
+  const deviceNameById = useMemo(
+    () => new Map((devices ?? []).map((d) => [d.id, d.name || d.id])),
+    [devices],
+  );
+
+  const showTopologyFields = Boolean(hasTopologyProvider) || availableGroups.length > 0;
+  const presets = useMemo(() => getRulesAssistPresets(isEn), [isEn]);
+  const capabilityTags = useMemo(
+    () => getRuleCapabilityLabels(isEn, Boolean(hasTopologyProvider), availableGroups),
+    [isEn, hasTopologyProvider, availableGroups],
+  );
 
   if (!open) return null;
 
-  const showTopologyFields = Boolean(hasTopologyProvider) || availableGroups.length > 0;
-  const activeSessions = sessions.filter((s) => !s.archived).slice(0, 12);
-  const sessionTitleById = new Map(sessions.map((s) => [s.id, s.title || s.id]));
+  const enabledCount = rules.filter((r) => r.enabled).length;
 
-  const resetForm = () => {
-    setEditingId(null);
-    setName('');
-    setPriority('50');
-    setSourceRoles([]);
-    setAgentsInput('');
-    setDeviceIds([]);
-    setCwdPrefixesInput('');
-    setIncludeSessionIds([]);
-    setExcludeSessionIds([]);
-    setGroupIds([]);
-    setMatchKeywords('');
-    setIgnoreKeywords('');
-    setAction('triage');
-    setTargetSessionId('');
-    setError(null);
-  };
-
-  const startEdit = (rule: InboxFilterRule) => {
-    setEditingId(rule.id);
-    setName(rule.name);
-    setPriority(String(rule.priority));
-    setSourceRoles(rule.sourceRoles ? [...rule.sourceRoles] : []);
-    setAgentsInput(rule.agents?.join(', ') ?? '');
-    setDeviceIds(rule.deviceIds ? [...rule.deviceIds] : []);
-    setCwdPrefixesInput(rule.cwdPrefixes?.join(', ') ?? '');
-    setIncludeSessionIds(rule.includeSessionIds ? [...rule.includeSessionIds] : []);
-    setExcludeSessionIds(rule.excludeSessionIds ? [...rule.excludeSessionIds] : []);
-    setGroupIds(rule.groupIds ? [...rule.groupIds] : []);
-    setMatchKeywords(rule.matchKeywords?.join(', ') ?? '');
-    setIgnoreKeywords(rule.ignoreKeywords?.join(', ') ?? '');
-    setAction(rule.action);
-    setTargetSessionId(rule.targetSessionId ?? '');
-    setError(null);
-  };
-
-  const toggleItem = <T extends string>(list: T[], val: T, setList: (next: T[]) => void) => {
-    setList(list.includes(val) ? list.filter((x) => x !== val) : [...list, val]);
-  };
-
-  const handleSaveRule = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) return;
-    const prio = Number.parseInt(priority, 10);
-    if (!Number.isFinite(prio) || prio < 0) {
-      setError(pick(isEn, '优先级须为非负整数。', 'Priority must be a non-negative integer.'));
-      return;
-    }
-    setSaving(true);
-    setError(null);
+  const handleAskAgentEditRule = async (rule: InboxFilterRule, summaryText: string) => {
+    if (!onAssist) return;
+    setActionBusyId(rule.id);
+    setRuleActionError(null);
     try {
-      const agents = parseList(agentsInput);
-      const cwdPrefixes = parseList(cwdPrefixesInput);
-      const mKw = parseList(matchKeywords);
-      const iKw = parseList(ignoreKeywords);
-      const cleanTarget = targetSessionId.trim();
-
-      if (editingId) {
-        await onUpdateRule(editingId, {
-          name: name.trim(),
-          priority: prio,
-          sourceRoles: sourceRoles.length > 0 ? sourceRoles : null,
-          agents: agents ?? null,
-          deviceIds: deviceIds.length > 0 ? deviceIds : null,
-          cwdPrefixes: cwdPrefixes ?? null,
-          includeSessionIds: includeSessionIds.length > 0 ? includeSessionIds : null,
-          excludeSessionIds: excludeSessionIds.length > 0 ? excludeSessionIds : null,
-          groupIds: groupIds.length > 0 ? groupIds : null,
-          matchKeywords: mKw ?? null,
-          ignoreKeywords: iKw ?? null,
-          action,
-          targetSessionId: cleanTarget || null,
-        });
-      } else {
-        await onCreateRule({
-          name: name.trim(),
-          priority: prio,
-          ...(sourceRoles.length > 0 && { sourceRoles }),
-          ...(agents && { agents }),
-          ...(deviceIds.length > 0 && { deviceIds }),
-          ...(cwdPrefixes && { cwdPrefixes }),
-          ...(includeSessionIds.length > 0 && { includeSessionIds }),
-          ...(excludeSessionIds.length > 0 && { excludeSessionIds }),
-          ...(groupIds.length > 0 && { groupIds }),
-          ...(mKw && { matchKeywords: mKw }),
-          ...(iKw && { ignoreKeywords: iKw }),
-          action,
-          ...(cleanTarget && { targetSessionId: cleanTarget }),
-        });
+      const result = await onAssist({
+        capability: 'briefing.inbox',
+        pluginId: 'briefing',
+        targetScope: 'hub-local',
+        skillHint: 'pier-briefing',
+        title: pick(isEn, `修改路由规则：${rule.name}`, `Edit routing rule: ${rule.name}`),
+        intent: buildEditRuleIntent(rule, isEn, summaryText),
+        stateSummary,
+        delivery: 'draft',
+      });
+      if (result?.outcome === 'routed' || result?.outcome === 'opened-new-session') {
+        onClose();
       }
-      resetForm();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setRuleActionError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
+      setActionBusyId(null);
     }
   };
-
-  const roleChoices: ReadonlyArray<readonly [InboxSourceRole, string]> = showTopologyFields
-    ? [
-        ['lead', pick(isEn, '主控会话 (lead)', 'Lead')],
-        ['member', pick(isEn, '成员会话 (member)', 'Member')],
-        ['standalone', pick(isEn, '独立会话', 'Standalone')],
-        ['any_non_child', pick(isEn, '全部非子会话', 'All Non-Child')],
-      ]
-    : [
-        ['standalone', pick(isEn, '普通会话', 'Normal Sessions')],
-        ['any_non_child', pick(isEn, '全部会话', 'All Sessions')],
-      ];
-
-  const deviceChoices: Array<{ id: string; label: string }> = [
-    { id: 'local', label: pick(isEn, '本机 (local)', 'Local') },
-    ...(devices ?? []).map((d) => ({ id: d.id, label: d.name || d.id })),
-  ];
 
   return (
     <div
@@ -241,306 +171,206 @@ export function InboxRulesModal({
         <div className="pier-briefing-modal-body">
           {tab === 'rules' ? (
             <>
-              <form className="pier-briefing-form" onSubmit={handleSaveRule}>
-                <div className="pier-briefing-form-row">
-                  <input
-                    type="text"
-                    className="pier-briefing-input"
-                    data-testid="briefing-rule-name-input"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder={pick(
-                      isEn,
-                      '规则名称（如 路由某项目目录到指定会话）',
-                      'Rule name (e.g. Route project cwd to target session)',
-                    )}
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    max={10000}
-                    className="pier-briefing-input pier-inbox-num-input"
-                    data-testid="briefing-rule-priority-input"
-                    value={priority}
-                    onChange={(e) => setPriority(e.target.value)}
-                    placeholder={pick(isEn, '优先级', 'Priority')}
-                  />
-                </div>
+              <BriefingAssistBar
+                testId="briefing-rules-assist-bar"
+                locale={locale}
+                theme={theme}
+                variant="compact"
+                title={pick(
+                  isEn,
+                  '让 Agent 帮你配规则，无需手填长表单',
+                  'Tell an agent how to route messages — no long form needed',
+                )}
+                statusSummary={pick(
+                  isEn,
+                  `当前共 ${rules.length} 条规则（${enabledCount} 条生效），按优先级从小到大首条命中生效。`,
+                  `${rules.length} ${rules.length === 1 ? 'rule' : 'rules'} (${enabledCount} active), evaluated first-match-wins by priority.`,
+                )}
+                stateSummary={stateSummary}
+                presets={presets}
+                capabilityTags={capabilityTags}
+                sessions={sessions}
+                boundSessionId={activeCoordinator?.coordinatorSessionId}
+                placeholder={pick(
+                  isEn,
+                  '例：把 /workspace/app 的 codex 会话交给发布主控分拣，忽略「心跳」消息…',
+                  'e.g. Route codex sessions in /workspace/app to my release lead, mute "heartbeat"…',
+                )}
+                onAssist={onAssist}
+                onAfterRouted={onClose}
+              />
 
-                <div className="pier-inbox-seg-group">
-                  <span className="pier-inbox-field-label">
+              {ruleActionError && (
+                <p className="pier-briefing-form-error" role="alert">
+                  {ruleActionError}
+                </p>
+              )}
+
+              <section className="pier-briefing-section-block">
+                <div className="pier-briefing-section-head">
+                  <h3>
                     {pick(
                       isEn,
-                      '① 来源会话角色（不选则自动：有拓扑收主控、无拓扑收普通会话）',
-                      '1. Source Session Roles (empty = smart default)',
+                      `当前已生效路由规则 (${rules.length})`,
+                      `Current Routing Rules (${rules.length})`,
                     )}
-                  </span>
-                  <div className="pier-inbox-chip-picker">
-                    {roleChoices.map(([val, label]) => (
-                      <button
-                        key={val}
-                        type="button"
-                        className={`pier-inbox-pick-chip${sourceRoles.includes(val) ? ' is-selected' : ''}`}
-                        data-testid={`briefing-rule-role-${val}`}
-                        onClick={() => toggleItem(sourceRoles, val, setSourceRoles)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  </h3>
                 </div>
 
-                <div className="pier-briefing-form-row">
-                  <input
-                    type="text"
-                    className="pier-briefing-input"
-                    data-testid="briefing-rule-agents-input"
-                    value={agentsInput}
-                    onChange={(e) => setAgentsInput(e.target.value)}
-                    placeholder={pick(
-                      isEn,
-                      '限定 Agent（如 codex, claude，可选）',
-                      'Agents (e.g. codex, claude, optional)',
-                    )}
-                  />
-                  <input
-                    type="text"
-                    className="pier-briefing-input"
-                    data-testid="briefing-rule-cwd-input"
-                    value={cwdPrefixesInput}
-                    onChange={(e) => setCwdPrefixesInput(e.target.value)}
-                    placeholder={pick(
-                      isEn,
-                      '工作目录前缀（如 /workspace/app，逗号分隔）',
-                      'CWD prefixes (e.g. /workspace/app)',
-                    )}
-                  />
-                </div>
-
-                {deviceChoices.length > 1 && (
-                  <div className="pier-inbox-seg-group">
-                    <span className="pier-inbox-field-label">
-                      {pick(isEn, '限定设备（不选为全部）', 'Devices (empty = all)')}
-                    </span>
-                    <div className="pier-inbox-chip-picker">
-                      {deviceChoices.map((d) => (
-                        <button
-                          key={d.id}
-                          type="button"
-                          className={`pier-inbox-pick-chip${deviceIds.includes(d.id) ? ' is-selected' : ''}`}
-                          onClick={() => toggleItem(deviceIds, d.id, setDeviceIds)}
-                        >
-                          {d.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {showTopologyFields && availableGroups.length > 0 && (
-                  <div className="pier-inbox-seg-group" data-testid="briefing-rule-groups-section">
-                    <span className="pier-inbox-field-label">
-                      {pick(isEn, '可选拓扑分组（不选为全部）', 'Optional Topology Groups')}
-                    </span>
-                    <div className="pier-inbox-chip-picker">
-                      {availableGroups.map((g) => (
-                        <button
-                          key={g.id}
-                          type="button"
-                          className={`pier-inbox-pick-chip${groupIds.includes(g.id) ? ' is-selected' : ''}`}
-                          onClick={() => toggleItem(groupIds, g.id, setGroupIds)}
-                        >
-                          {g.title}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="pier-briefing-form-row">
-                  <input
-                    type="text"
-                    className="pier-briefing-input"
-                    data-testid="briefing-rule-match-kw-input"
-                    value={matchKeywords}
-                    onChange={(e) => setMatchKeywords(e.target.value)}
-                    placeholder={pick(
-                      isEn,
-                      '命中关键词（逗号分隔，可选）',
-                      'Match keywords (comma-separated)',
-                    )}
-                  />
-                  <input
-                    type="text"
-                    className="pier-briefing-input"
-                    data-testid="briefing-rule-ignore-kw-input"
-                    value={ignoreKeywords}
-                    onChange={(e) => setIgnoreKeywords(e.target.value)}
-                    placeholder={pick(
-                      isEn,
-                      '忽略关键词（零 Token 直接静音，逗号分隔）',
-                      'Ignore keywords (0-token mute)',
-                    )}
-                  />
-                </div>
-
-                <div className="pier-inbox-seg-group">
-                  <span className="pier-inbox-field-label">
-                    {pick(isEn, '② 处理方式', '2. Action')}
-                  </span>
-                  <div className="pier-inbox-seg-row">
-                    {(
-                      [
-                        ['triage', pick(isEn, '打包队列交给目标会话分拣', 'Queue for AI Triage')],
-                        ['inbox_direct', pick(isEn, '直接入待处理', 'Direct to Action')],
-                        ['filter_out', pick(isEn, '直接静音过滤 (0 Token)', 'Mute / Filter Out')],
-                      ] as const
-                    ).map(([val, label]) => (
-                      <button
-                        key={val}
-                        type="button"
-                        className={`pier-briefing-btn is-sm${action === val ? ' is-active-mode' : ''}`}
-                        data-testid={`briefing-rule-action-${val}`}
-                        onClick={() => setAction(val)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {action === 'triage' && (
-                  <div className="pier-inbox-seg-group" data-testid="briefing-rule-target-section">
-                    <span className="pier-inbox-field-label">
+                <div className="pier-briefing-memory-list" data-testid="briefing-rules-list">
+                  {rules.length === 0 ? (
+                    <p className="pier-briefing-empty-hint">
                       {pick(
                         isEn,
-                        '③ 目标处理会话（默认交给总控会话，或直接指定任意已有会话）',
-                        '3. Target Triage Session (default coordinator or override any session)',
+                        '暂无路由规则。直接点上方快捷场景让 Agent 帮你建立第一条规则。',
+                        'No routing rules yet. Pick a preset above to let an agent create your first rule.',
                       )}
-                    </span>
-                    <div className="pier-inbox-chip-picker">
-                      <button
-                        type="button"
-                        className={`pier-inbox-pick-chip${!targetSessionId ? ' is-selected' : ''}`}
-                        data-testid="briefing-rule-target-default"
-                        onClick={() => setTargetSessionId('')}
-                      >
-                        {pick(isEn, '默认分拣会话', 'Default Triage Session')}
-                      </button>
-                      {activeSessions.map((s) => (
-                        <button
-                          key={s.id}
-                          type="button"
-                          className={`pier-inbox-pick-chip${targetSessionId === s.id ? ' is-selected' : ''}`}
-                          data-testid={`briefing-rule-target-${s.id}`}
-                          onClick={() => setTargetSessionId(s.id)}
+                    </p>
+                  ) : (
+                    rules.map((rule, idx) => {
+                      const summaryText = describeRuleSummary(rule, {
+                        isEn,
+                        sessionTitleById,
+                        groupTitleById,
+                        deviceNameById,
+                      });
+                      return (
+                        <article
+                          key={rule.id}
+                          className={`pier-briefing-memory-card pier-briefing-rule-card${rule.enabled ? '' : ' is-disabled'}`}
+                          data-testid={`briefing-rule-item-${rule.id}`}
                         >
-                          {s.title || s.id}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                          <div className="pier-briefing-memory-head">
+                            <div className="pier-briefing-rule-title-row">
+                              <span className="pier-briefing-order-badge">#{idx + 1}</span>
+                              <strong>{rule.name}</strong>
+                              <span className="pier-inbox-triage-pill">
+                                {pick(isEn, `优先级 ${rule.priority}`, `P${rule.priority}`)}
+                              </span>
+                              <span
+                                className={`pier-inbox-triage-pill${rule.enabled ? ' is-done' : ''}`}
+                              >
+                                {rule.enabled
+                                  ? pick(isEn, '生效中', 'Active')
+                                  : pick(isEn, '已停用', 'Disabled')}
+                              </span>
+                            </div>
+                          </div>
 
-                {error && <p className="pier-briefing-form-error">{error}</p>}
+                          <p className="pier-briefing-rule-summary">{summaryText}</p>
 
-                <div className="pier-inbox-form-actions">
-                  <button
-                    type="submit"
-                    className="pier-briefing-btn is-primary"
-                    data-testid="briefing-rule-save-btn"
-                    disabled={saving || !name.trim()}
-                  >
-                    {saving
-                      ? pick(isEn, '保存中…', 'Saving…')
-                      : editingId
-                        ? pick(isEn, '更新规则', 'Update Rule')
-                        : pick(isEn, '添加规则', 'Add Rule')}
-                  </button>
-                  {editingId && (
-                    <button
-                      type="button"
-                      className="pier-briefing-btn is-ghost"
-                      onClick={resetForm}
-                    >
-                      {pick(isEn, '取消编辑', 'Cancel')}
-                    </button>
+                          <div className="pier-briefing-rule-footer">
+                            <div className="pier-briefing-memory-actions">
+                              <button
+                                type="button"
+                                className="pier-briefing-btn is-sm is-ghost"
+                                onClick={() =>
+                                  void onUpdateRule(rule.id, { enabled: !rule.enabled })
+                                }
+                              >
+                                {rule.enabled
+                                  ? pick(isEn, '停用', 'Disable')
+                                  : pick(isEn, '启用', 'Enable')}
+                              </button>
+                              {onAssist && (
+                                <button
+                                  type="button"
+                                  className="pier-briefing-btn is-sm is-subtle"
+                                  data-testid={`briefing-rule-ask-agent-${rule.id}`}
+                                  disabled={actionBusyId === rule.id}
+                                  onClick={() => void handleAskAgentEditRule(rule, summaryText)}
+                                >
+                                  {pick(isEn, '让 Agent 改这条', 'Edit via Agent')}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="pier-briefing-btn is-sm is-ghost"
+                                data-testid={`briefing-rule-edit-${rule.id}`}
+                                onClick={() => {
+                                  setEditingRule(rule);
+                                  setManualOpen(true);
+                                }}
+                              >
+                                {pick(isEn, '手动改', 'Manual')}
+                              </button>
+                              <button
+                                type="button"
+                                className="pier-briefing-btn is-sm is-ghost"
+                                data-testid={`briefing-rule-delete-${rule.id}`}
+                                onClick={() => void onDeleteRule(rule.id)}
+                              >
+                                {pick(isEn, '删除', 'Delete')}
+                              </button>
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })
                   )}
                 </div>
-              </form>
+              </section>
 
-              <div className="pier-briefing-memory-list">
-                {rules.map((rule) => {
-                  const tags: string[] = [];
-                  if (rule.sourceRoles?.length) tags.push(`roles=${rule.sourceRoles.join(',')}`);
-                  if (rule.agents?.length) tags.push(`agents=${rule.agents.join(',')}`);
-                  if (rule.cwdPrefixes?.length) tags.push(`cwd=${rule.cwdPrefixes.join(',')}`);
-                  if (rule.matchKeywords?.length)
-                    tags.push(`match=${rule.matchKeywords.join(',')}`);
-                  if (rule.ignoreKeywords?.length)
-                    tags.push(`ignore=${rule.ignoreKeywords.join(',')}`);
-                  if (rule.targetSessionId) {
-                    tags.push(
-                      `→ ${sessionTitleById.get(rule.targetSessionId) ?? rule.targetSessionId}`,
-                    );
-                  }
-                  return (
-                    <div
-                      key={rule.id}
-                      className="pier-briefing-memory-card"
-                      data-testid={`briefing-rule-item-${rule.id}`}
-                    >
-                      <div className="pier-briefing-memory-head">
-                        <div>
-                          <code>P{rule.priority}</code> <strong>{rule.name}</strong>{' '}
-                          <span className="pier-inbox-triage-pill">{rule.action}</span>
-                        </div>
-                        <div className="pier-briefing-memory-actions">
-                          <button
-                            type="button"
-                            className="pier-briefing-btn is-sm is-ghost"
-                            onClick={() => void onUpdateRule(rule.id, { enabled: !rule.enabled })}
-                          >
-                            {rule.enabled
-                              ? pick(isEn, '停用', 'Disable')
-                              : pick(isEn, '启用', 'Enable')}
-                          </button>
-                          <button
-                            type="button"
-                            className="pier-briefing-btn is-sm is-ghost"
-                            onClick={() => startEdit(rule)}
-                          >
-                            {pick(isEn, '编辑', 'Edit')}
-                          </button>
-                          <button
-                            type="button"
-                            className="pier-briefing-btn is-sm is-ghost"
-                            data-testid={`briefing-rule-delete-${rule.id}`}
-                            onClick={() => void onDeleteRule(rule.id)}
-                          >
-                            {pick(isEn, '删除', 'Delete')}
-                          </button>
-                        </div>
-                      </div>
-                      <p>
-                        {tags.length > 0
-                          ? tags.join(' · ')
-                          : pick(
-                              isEn,
-                              '默认智能匹配（有拓扑收主控、无拓扑收普通会话）',
-                              'Smart default (leads with topology, normal sessions without)',
-                            )}
-                      </p>
-                    </div>
-                  );
-                })}
+              <div className="pier-briefing-collapsible">
+                <button
+                  type="button"
+                  className="pier-briefing-collapse-trigger"
+                  data-testid="briefing-rules-manual-toggle"
+                  aria-expanded={manualOpen}
+                  onClick={() => {
+                    if (manualOpen) {
+                      setManualOpen(false);
+                      setEditingRule(null);
+                    } else {
+                      setEditingRule(null);
+                      setManualOpen(true);
+                    }
+                  }}
+                >
+                  <span>
+                    {editingRule
+                      ? pick(
+                          isEn,
+                          `高级：正在手动编辑「${editingRule.name}」`,
+                          `Advanced: Editing "${editingRule.name}"`,
+                        )
+                      : pick(
+                          isEn,
+                          '高级：手动新建 / 精细编辑规则',
+                          'Advanced: Manual rule create / fine edit',
+                        )}
+                  </span>
+                  <span aria-hidden="true">{manualOpen ? '▴' : '▾'}</span>
+                </button>
+
+                {manualOpen && (
+                  <InboxRuleForm
+                    isEn={isEn}
+                    editingRule={editingRule}
+                    availableGroups={availableGroups}
+                    showTopologyFields={showTopologyFields}
+                    sessions={sessions}
+                    devices={devices}
+                    onCreateRule={onCreateRule}
+                    onUpdateRule={onUpdateRule}
+                    onDone={() => {
+                      setEditingRule(null);
+                      setManualOpen(false);
+                    }}
+                  />
+                )}
               </div>
             </>
           ) : (
             <InboxBatchingTab
               open={open}
-              isEn={isEn}
+              locale={locale}
+              theme={theme}
+              sessions={sessions}
               activeCoordinator={activeCoordinator}
+              stateSummary={stateSummary}
+              onAssist={onAssist}
+              onAfterRouted={onClose}
               onUpdateCoordinator={onUpdateCoordinator}
             />
           )}

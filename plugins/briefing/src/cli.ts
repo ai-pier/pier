@@ -296,6 +296,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
   registerRulesAndFlushCli(ctx, program, briefing, {
     createClient,
     emitResult,
+    parseBool,
     parseIntOpt,
   });
 
@@ -319,6 +320,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--debounce <seconds>', '静默防抖秒数（0 表示关闭）')
     .option('--max-wait <seconds>', '合批最大等待秒数（5-600）')
     .option('--max-batch <count>', '单批最大条数（1-30）')
+    .option('--allow-auto-reply <bool>', '是否允许分拣会话按策略记忆授权自动代回（默认 false）')
     .option('--morning <bool>', '是否开启每日早上定时整理')
     .option('--morning-time <hhmm>', '每日早上整理时间（HH:MM）')
     .option('--evening <bool>', '是否开启每日晚上定时整理')
@@ -337,6 +339,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
         debounce?: string;
         maxWait?: string;
         maxBatch?: string;
+        allowAutoReply?: string;
         morning?: string;
         morningTime?: string;
         evening?: string;
@@ -364,6 +367,9 @@ export function registerCli(ctx: PierPluginCliContext): void {
         }
         if (opts.maxBatch !== undefined) {
           patch.maxBatchSize = parseIntOpt(opts.maxBatch, '--max-batch');
+        }
+        if (opts.allowAutoReply !== undefined) {
+          patch.allowAutoReply = parseBool(opts.allowAutoReply, '--allow-auto-reply');
         }
         if (opts.morning !== undefined) patch.morningEnabled = parseBool(opts.morning, '--morning');
         if (opts.morningTime !== undefined) patch.morningTime = opts.morningTime;
@@ -399,6 +405,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   memoryCmd
     .command('upsert <key>')
+    .alias('set')
     .description('新增或更新一条总控策略记忆')
     .option('--coordinator <id>', '目标总控实例 ID')
     .requiredOption('--title <title>', '策略标题')

@@ -1,6 +1,8 @@
+@import '../../../../packages/react/src/primitives/pier-assist-bar.css';
 @import './modals.css';
 @import './inbox.css';
 @import './coordinators.css';
+@import './assist.css';
 
 .pier-briefing-root {
   height: 100%;

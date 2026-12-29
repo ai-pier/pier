@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { RuntimeSource, Session } from '@ai-pier/core';
-import type { PierSidePaneClient } from '@ai-pier/core/plugin';
+import type { PierSidePaneClient, PierWebPluginHost } from '@ai-pier/core/plugin';
+import { BriefingAssistBar } from './BriefingAssistBar.tsx';
+import { buildBriefingStateSummary, getHomeAssistPresets } from './briefing-assist-presets.ts';
 import { BriefingMemoryModal } from './BriefingMemoryModal.tsx';
 import { CoordinatorEditorModal } from './CoordinatorEditorModal.tsx';
 import { InboxCard } from './InboxCard.tsx';
@@ -31,6 +33,7 @@ export interface BriefingViewProps {
   onOpenSidePaneTab(tabId: string): void;
   onBadgeCountChange(count: number): void;
   onStatusChange?(status: BriefingStatusSnapshot): void;
+  onAssist?: PierWebPluginHost['configureWithCoordinator'];
 }
 
 function useIsMobileWidth(): boolean {
@@ -60,6 +63,7 @@ export function BriefingView({
   onSelectSession,
   onBadgeCountChange,
   onStatusChange,
+  onAssist,
 }: BriefingViewProps) {
   const isEn = locale === 'en';
   const isMobile = useIsMobileWidth();
@@ -77,6 +81,7 @@ export function BriefingView({
   const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [homeAssistExpanded, setHomeAssistExpanded] = useState<boolean | null>(null);
   const [teachItem, setTeachItem] = useState<BriefingItem | null>(null);
   const [mobileReplyItem, setMobileReplyItem] = useState<BriefingItem | null>(null);
   const [mobileReplyText, setMobileReplyText] = useState('');
@@ -189,6 +194,21 @@ export function BriefingView({
     };
   const showUnboundBanner = !inbox.loading && !inbox.activeCoordinator?.coordinatorSessionId;
 
+  const stateSummary = useMemo(
+    () =>
+      buildBriefingStateSummary({
+        isEn,
+        rules: inbox.rules,
+        memories: inbox.memories,
+        activeCoordinator: inbox.activeCoordinator,
+        sessions,
+        queue,
+      }),
+    [isEn, inbox.rules, inbox.memories, inbox.activeCoordinator, sessions, queue],
+  );
+  const homeAssistPresets = useMemo(() => getHomeAssistPresets(isEn), [isEn]);
+  const isHomeAssistOpen = homeAssistExpanded ?? !isMobile;
+
   return (
     <div className="pier-briefing-root" data-testid="briefing-view-root">
       <div className="pier-briefing-container">
@@ -212,16 +232,74 @@ export function BriefingView({
           onRefresh={() => void inbox.refresh()}
         />
 
-        {showUnboundBanner && (
+        {showUnboundBanner ? (
           <InboxUnboundBanner
-            isEn={isEn}
+            locale={locale}
+            theme={theme}
             runtimes={targetRuntimes}
             sessions={sessions}
             createTarget={createTarget}
+            stateSummary={stateSummary}
+            onAssist={onAssist}
             onQuickCreate={inbox.createSession}
             onBindSession={inbox.quickBindSession}
             onOpenCustomModal={() => setEditorMode('create')}
           />
+        ) : (
+          !inbox.loading && (
+            <section
+              className="pier-briefing-home-assist-section"
+              data-testid="briefing-home-assist-section"
+            >
+              {isHomeAssistOpen ? (
+                <BriefingAssistBar
+                  testId="briefing-home-assist-bar"
+                  locale={locale}
+                  theme={theme}
+                  variant="compact"
+                  title={pick(
+                    isEn,
+                    '让 Agent 帮你调整收件箱规则、合批或分拣习惯',
+                    'Ask any agent to configure rules, batching, or triage habits',
+                  )}
+                  statusSummary={stateSummary}
+                  stateSummary={stateSummary}
+                  presets={homeAssistPresets}
+                  sessions={sessions}
+                  boundSessionId={inbox.activeCoordinator?.coordinatorSessionId}
+                  onAssist={onAssist}
+                  manualAction={
+                    <button
+                      type="button"
+                      className="pier-assist-manual-btn"
+                      data-testid="briefing-home-assist-collapse"
+                      onClick={() => setHomeAssistExpanded(false)}
+                    >
+                      <span>{pick(isEn, '收起', 'Hide')}</span>
+                    </button>
+                  }
+                />
+              ) : (
+                <div
+                  className="pier-briefing-home-assist-strip"
+                  data-testid="briefing-home-assist-strip"
+                >
+                  <div className="pier-briefing-home-assist-strip-copy">
+                    <strong>{pick(isEn, 'Agent 对话代配', 'Agent-Assisted Setup')}</strong>
+                    <span>{stateSummary}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="pier-briefing-btn is-sm is-primary"
+                    data-testid="briefing-home-assist-expand"
+                    onClick={() => setHomeAssistExpanded(true)}
+                  >
+                    {pick(isEn, '让 Agent 帮我配', 'Configure with Agent')}
+                  </button>
+                </div>
+              )}
+            </section>
+          )
         )}
 
         <nav className="pier-inbox-tabs" role="tablist" data-testid="briefing-inbox-tabs">
@@ -377,13 +455,16 @@ export function BriefingView({
 
       <InboxRulesModal
         open={rulesOpen}
-        isEn={isEn}
+        locale={locale}
+        theme={theme}
         rules={inbox.rules}
         availableGroups={inbox.status?.availableGroups ?? []}
         hasTopologyProvider={inbox.status?.hasTopologyProvider}
         sessions={sessions}
         devices={derivedDevices}
         activeCoordinator={inbox.activeCoordinator}
+        stateSummary={stateSummary}
+        onAssist={onAssist}
         onClose={() => setRulesOpen(false)}
         onCreateRule={inbox.createRule}
         onUpdateRule={inbox.updateRule}
@@ -417,9 +498,14 @@ export function BriefingView({
 
       <BriefingMemoryModal
         open={memoryOpen}
-        isEn={isEn}
+        locale={locale}
+        theme={theme}
         memories={inbox.memories}
         audits={inbox.audits}
+        sessions={sessions}
+        boundSessionId={inbox.activeCoordinator?.coordinatorSessionId}
+        stateSummary={stateSummary}
+        onAssist={onAssist}
         onClose={() => setMemoryOpen(false)}
         onUpsertMemory={inbox.upsertMemory}
         onDeleteMemory={inbox.deleteMemory}

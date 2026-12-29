@@ -187,6 +187,11 @@ export function register(host: PierWebPluginHost) {
             onOpenSidePaneTab={(tabId) => currentCtx.openSidePaneTab(tabId)}
             onBadgeCountChange={updateBadge}
             onStatusChange={applyStatus}
+            onAssist={
+              host.configureWithCoordinator
+                ? (request) => host.configureWithCoordinator!(request)
+                : undefined
+            }
           />,
         );
       };

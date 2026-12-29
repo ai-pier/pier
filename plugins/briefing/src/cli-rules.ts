@@ -5,6 +5,7 @@ import {
   inboxRuleActions,
   inboxRuleSourceModes,
   inboxSourceRoles,
+  type InboxFilterRulePatch,
   type InboxRuleAction,
   type InboxRuleSourceMode,
   type InboxSourceRole,
@@ -19,6 +20,7 @@ export interface RulesCliHelpers {
     data: unknown,
     humanText: string,
   ): void;
+  parseBool(raw: string, flag: string): boolean;
   parseIntOpt(raw: string, flag: string): number;
 }
 
@@ -29,6 +31,94 @@ function splitCsv(raw?: string): string[] | undefined {
     .map((s) => s.trim())
     .filter(Boolean);
   return list.length > 0 ? list : undefined;
+}
+
+function parseOptionalNullableCsv(raw: string | undefined): string[] | null | undefined {
+  if (raw === undefined) return undefined;
+  return splitCsv(raw) ?? null;
+}
+
+function validateRoles(roles: readonly string[] | undefined): InboxSourceRole[] | undefined {
+  if (!roles) return undefined;
+  for (const r of roles) {
+    if (!inboxSourceRoles.includes(r as InboxSourceRole)) {
+      throw new PierPluginCliError('invalid_argument', `Invalid role: ${r}`, {
+        exitCode: 2,
+      });
+    }
+  }
+  return roles as InboxSourceRole[];
+}
+
+function validateSourceMode(source: string | undefined): InboxRuleSourceMode | undefined {
+  if (source === undefined) return undefined;
+  if (!inboxRuleSourceModes.includes(source as InboxRuleSourceMode)) {
+    throw new PierPluginCliError('invalid_argument', `Invalid source mode: ${source}`, {
+      exitCode: 2,
+    });
+  }
+  return source as InboxRuleSourceMode;
+}
+
+function validateAction(action: string | undefined): InboxRuleAction | undefined {
+  if (action === undefined) return undefined;
+  if (!inboxRuleActions.includes(action as InboxRuleAction)) {
+    throw new PierPluginCliError('invalid_argument', `Invalid action: ${action}`, {
+      exitCode: 2,
+    });
+  }
+  return action as InboxRuleAction;
+}
+
+interface RuleFlagOpts {
+  name?: string;
+  enabled?: string;
+  priority?: string;
+  roles?: string;
+  source?: string;
+  agents?: string;
+  devices?: string;
+  cwdPrefixes?: string;
+  includeSessions?: string;
+  groups?: string;
+  excludeGroups?: string;
+  excludeSessions?: string;
+  matchKeywords?: string;
+  ignoreKeywords?: string;
+  action?: string;
+  coordinator?: string;
+  targetSession?: string;
+  json?: boolean;
+}
+
+function attachSharedRuleFlags(cmd: Command, isUpdate: boolean): Command {
+  const clearHint = isUpdate ? '（传空字符串清除）' : '';
+  return cmd
+    .option('--enabled <bool>', '是否启用（true|false）')
+    .option('--priority <n>', '优先级（数字越小越优先）', isUpdate ? undefined : '50')
+    .option('--roles <csv>', `会话角色（${inboxSourceRoles.join('|')}）${clearHint}`)
+    .option(
+      '--source <mode>',
+      `兼容信源模式（${inboxRuleSourceModes.join('|')}）`,
+      isUpdate ? undefined : 'leads',
+    )
+    .option('--agents <csv>', `限定 Agent（如 codex,claude）${clearHint}`)
+    .option('--devices <csv>', `限定设备 ID（local 或远程设备 ID）${clearHint}`)
+    .option('--cwd-prefixes <csv>', `按工作目录前缀匹配（逗号分隔）${clearHint}`)
+    .option('--include-sessions <csv>', `指定包含会话 ID（逗号分隔）${clearHint}`)
+    .option('--groups <csv>', `可选拓扑分组 ID（逗号分隔）${clearHint}`)
+    .option('--exclude-groups <csv>', `排除拓扑分组 ID（逗号分隔）${clearHint}`)
+    .option('--exclude-sessions <csv>', `排除会话 ID（逗号分隔）${clearHint}`)
+    .option('--match-keywords <csv>', `命中关键词（逗号分隔）${clearHint}`)
+    .option('--ignore-keywords <csv>', `零 Token 忽略关键词（逗号分隔）${clearHint}`)
+    .option(
+      '--action <action>',
+      `命中动作（${inboxRuleActions.join('|')}）`,
+      isUpdate ? undefined : 'triage',
+    )
+    .option('--coordinator <id>', '目标分拣实例 ID', isUpdate ? undefined : 'global')
+    .option('--target-session <sessionId>', `可选直接覆写目标处理会话 ID${clearHint}`)
+    .option('--json', '以 JSON 格式输出');
 }
 
 export function registerRulesAndFlushCli(
@@ -72,93 +162,88 @@ export function registerRulesAndFlushCli(
       helpers.emitResult(ctx, program, opts, data, text);
     });
 
-  rulesCmd
-    .command('create')
-    .description('创建一条通用会话消息路由过滤规则')
-    .requiredOption('--name <name>', '规则名称')
-    .option('--priority <n>', '优先级（数字越小越优先）', '50')
-    .option('--roles <csv>', `会话角色（${inboxSourceRoles.join('|')}）`)
-    .option('--source <mode>', `兼容信源模式（${inboxRuleSourceModes.join('|')}）`, 'leads')
-    .option('--agents <csv>', '限定 Agent（如 codex,claude）')
-    .option('--devices <csv>', '限定设备 ID（local 或远程设备 ID）')
-    .option('--cwd-prefixes <csv>', '按工作目录前缀匹配（逗号分隔）')
-    .option('--include-sessions <csv>', '指定包含会话 ID（逗号分隔）')
-    .option('--groups <csv>', '可选拓扑分组 ID（逗号分隔）')
-    .option('--exclude-groups <csv>', '排除拓扑分组 ID（逗号分隔）')
-    .option('--exclude-sessions <csv>', '排除会话 ID（逗号分隔）')
-    .option('--match-keywords <csv>', '命中关键词（逗号分隔）')
-    .option('--ignore-keywords <csv>', '零 Token 忽略关键词（逗号分隔）')
-    .option('--action <action>', `命中动作（${inboxRuleActions.join('|')}）`, 'triage')
-    .option('--coordinator <id>', '目标分拣实例 ID', 'global')
-    .option('--target-session <sessionId>', '可选直接覆写目标处理会话 ID')
-    .option('--json', '以 JSON 格式输出')
-    .action(
-      async (opts: {
-        name: string;
-        priority?: string;
-        roles?: string;
-        source?: string;
-        agents?: string;
-        devices?: string;
-        cwdPrefixes?: string;
-        includeSessions?: string;
-        groups?: string;
-        excludeGroups?: string;
-        excludeSessions?: string;
-        matchKeywords?: string;
-        ignoreKeywords?: string;
-        action?: string;
-        coordinator?: string;
-        targetSession?: string;
-        json?: boolean;
-      }) => {
-        const rawRoles = splitCsv(opts.roles);
-        if (rawRoles) {
-          for (const r of rawRoles) {
-            if (!inboxSourceRoles.includes(r as InboxSourceRole)) {
-              throw new PierPluginCliError('invalid_argument', `Invalid role: ${r}`, {
-                exitCode: 2,
-              });
-            }
-          }
-        }
-        if (opts.source && !inboxRuleSourceModes.includes(opts.source as InboxRuleSourceMode)) {
-          throw new PierPluginCliError('invalid_argument', `Invalid source mode: ${opts.source}`, {
-            exitCode: 2,
-          });
-        }
-        if (opts.action && !inboxRuleActions.includes(opts.action as InboxRuleAction)) {
-          throw new PierPluginCliError('invalid_argument', `Invalid action: ${opts.action}`, {
-            exitCode: 2,
-          });
-        }
-        const data = await helpers.createClient(ctx).createRule({
-          name: opts.name,
-          priority: opts.priority ? helpers.parseIntOpt(opts.priority, '--priority') : 50,
-          ...(rawRoles && { sourceRoles: rawRoles as InboxSourceRole[] }),
-          sourceMode: (opts.source ?? 'leads') as InboxRuleSourceMode,
-          agents: splitCsv(opts.agents),
-          deviceIds: splitCsv(opts.devices),
-          cwdPrefixes: splitCsv(opts.cwdPrefixes),
-          includeSessionIds: splitCsv(opts.includeSessions),
-          groupIds: splitCsv(opts.groups),
-          excludeGroupIds: splitCsv(opts.excludeGroups),
-          excludeSessionIds: splitCsv(opts.excludeSessions),
-          matchKeywords: splitCsv(opts.matchKeywords),
-          ignoreKeywords: splitCsv(opts.ignoreKeywords),
-          action: (opts.action ?? 'triage') as InboxRuleAction,
-          coordinatorId: opts.coordinator ?? 'global',
-          ...(opts.targetSession?.trim() && { targetSessionId: opts.targetSession.trim() }),
-        });
-        helpers.emitResult(
-          ctx,
-          program,
-          opts,
-          data,
-          `已创建规则 ${data.rule.id}: ${data.rule.name}`,
-        );
-      },
-    );
+  attachSharedRuleFlags(
+    rulesCmd
+      .command('create')
+      .alias('add')
+      .description('创建一条通用会话消息路由过滤规则')
+      .requiredOption('--name <name>', '规则名称'),
+    false,
+  ).action(async (opts: RuleFlagOpts & { name: string }) => {
+    const roles = validateRoles(splitCsv(opts.roles));
+    const sourceMode = validateSourceMode(opts.source ?? 'leads')!;
+    const action = validateAction(opts.action ?? 'triage')!;
+    const data = await helpers.createClient(ctx).createRule({
+      name: opts.name,
+      ...(opts.enabled !== undefined && {
+        enabled: helpers.parseBool(opts.enabled, '--enabled'),
+      }),
+      priority: opts.priority ? helpers.parseIntOpt(opts.priority, '--priority') : 50,
+      ...(roles && { sourceRoles: roles }),
+      sourceMode,
+      agents: splitCsv(opts.agents),
+      deviceIds: splitCsv(opts.devices),
+      cwdPrefixes: splitCsv(opts.cwdPrefixes),
+      includeSessionIds: splitCsv(opts.includeSessions),
+      groupIds: splitCsv(opts.groups),
+      excludeGroupIds: splitCsv(opts.excludeGroups),
+      excludeSessionIds: splitCsv(opts.excludeSessions),
+      matchKeywords: splitCsv(opts.matchKeywords),
+      ignoreKeywords: splitCsv(opts.ignoreKeywords),
+      action,
+      coordinatorId: opts.coordinator ?? 'global',
+      ...(opts.targetSession?.trim() && { targetSessionId: opts.targetSession.trim() }),
+    });
+    helpers.emitResult(ctx, program, opts, data, `已创建规则 ${data.rule.id}: ${data.rule.name}`);
+  });
+
+  attachSharedRuleFlags(
+    rulesCmd
+      .command('update <id>')
+      .description('更新一条现有路由过滤规则（可选字段传空字符串可清除）')
+      .option('--name <name>', '规则名称'),
+    true,
+  ).action(async (id: string, opts: RuleFlagOpts) => {
+    const patch: InboxFilterRulePatch = {};
+    if (opts.name !== undefined) patch.name = opts.name;
+    if (opts.enabled !== undefined) patch.enabled = helpers.parseBool(opts.enabled, '--enabled');
+    if (opts.priority !== undefined) {
+      patch.priority = helpers.parseIntOpt(opts.priority, '--priority');
+    }
+    if (opts.roles !== undefined) {
+      const parsedRoles = splitCsv(opts.roles);
+      patch.sourceRoles = parsedRoles ? validateRoles(parsedRoles)! : null;
+    }
+    const sourceMode = validateSourceMode(opts.source);
+    if (sourceMode !== undefined) patch.sourceMode = sourceMode;
+    const agents = parseOptionalNullableCsv(opts.agents);
+    if (agents !== undefined) patch.agents = agents;
+    const deviceIds = parseOptionalNullableCsv(opts.devices);
+    if (deviceIds !== undefined) patch.deviceIds = deviceIds;
+    const cwdPrefixes = parseOptionalNullableCsv(opts.cwdPrefixes);
+    if (cwdPrefixes !== undefined) patch.cwdPrefixes = cwdPrefixes;
+    const includeSessions = parseOptionalNullableCsv(opts.includeSessions);
+    if (includeSessions !== undefined) patch.includeSessionIds = includeSessions;
+    const groupIds = parseOptionalNullableCsv(opts.groups);
+    if (groupIds !== undefined) patch.groupIds = groupIds;
+    const excludeGroupIds = parseOptionalNullableCsv(opts.excludeGroups);
+    if (excludeGroupIds !== undefined) patch.excludeGroupIds = excludeGroupIds;
+    const excludeSessionIds = parseOptionalNullableCsv(opts.excludeSessions);
+    if (excludeSessionIds !== undefined) patch.excludeSessionIds = excludeSessionIds;
+    const matchKeywords = parseOptionalNullableCsv(opts.matchKeywords);
+    if (matchKeywords !== undefined) patch.matchKeywords = matchKeywords;
+    const ignoreKeywords = parseOptionalNullableCsv(opts.ignoreKeywords);
+    if (ignoreKeywords !== undefined) patch.ignoreKeywords = ignoreKeywords;
+    const action = validateAction(opts.action);
+    if (action !== undefined) patch.action = action;
+    if (opts.coordinator !== undefined) patch.coordinatorId = opts.coordinator;
+    if (opts.targetSession !== undefined) {
+      patch.targetSessionId = opts.targetSession.trim() ? opts.targetSession.trim() : null;
+    }
+
+    const data = await helpers.createClient(ctx).updateRule(id, patch);
+    helpers.emitResult(ctx, program, opts, data, `已更新规则 ${data.rule.id}: ${data.rule.name}`);
+  });
 
   rulesCmd
     .command('delete <id>')

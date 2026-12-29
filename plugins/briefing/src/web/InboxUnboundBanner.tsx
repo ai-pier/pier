@@ -1,32 +1,43 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { RuntimeSource, Session } from '@ai-pier/core';
+import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import { BriefingAssistBar } from './BriefingAssistBar.tsx';
+import { getUnboundAssistPresets } from './briefing-assist-presets.ts';
 import { pick, type QuickCreateTarget } from './types.ts';
 
 export interface InboxUnboundBannerProps {
-  isEn: boolean;
+  locale: 'zh' | 'en';
+  theme: 'light' | 'dark';
   runtimes: readonly RuntimeSource[];
   sessions: readonly Session[];
   createTarget: QuickCreateTarget;
+  stateSummary: string;
+  onAssist?: PierWebPluginHost['configureWithCoordinator'];
   onQuickCreate(input: { agent: string; cwd?: string; deviceId?: string }): Promise<void>;
   onBindSession(sessionId: string): Promise<void>;
   onOpenCustomModal(): void;
 }
 
 export function InboxUnboundBanner({
-  isEn,
+  locale,
+  theme,
   runtimes,
   sessions,
   createTarget,
+  stateSummary,
+  onAssist,
   onQuickCreate,
   onBindSession,
   onOpenCustomModal,
 }: InboxUnboundBannerProps) {
+  const isEn = locale === 'en';
   const [busy, setBusy] = useState(false);
   const [showPicker, setShowPicker] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const preferredRuntime = runtimes.find((r) => r.canCreate) ?? runtimes[0];
   const candidateSessions = sessions.filter((s) => !s.archived).slice(0, 12);
+  const unboundPresets = useMemo(() => getUnboundAssistPresets(isEn), [isEn]);
 
   const handleQuickCreate = async () => {
     if (!preferredRuntime || !createTarget.canCreate) {
@@ -63,23 +74,36 @@ export function InboxUnboundBanner({
 
   return (
     <section className="pier-inbox-unbound-banner" data-testid="briefing-unbound-banner">
+      <BriefingAssistBar
+        testId="briefing-unbound-assist-bar"
+        locale={locale}
+        theme={theme}
+        variant="compact"
+        title={pick(
+          isEn,
+          '尚未绑定默认分拣会话 — 直接让任意会话帮你一键配好',
+          'No triage session bound — let any agent session configure your inbox',
+        )}
+        statusSummary={pick(
+          isEn,
+          '未绑定期间，命中规则的会话消息仍会实时展示在下方，可直接阅读与回复。',
+          'Matched replies still appear below in real time and can be replied to directly.',
+        )}
+        stateSummary={stateSummary}
+        presets={unboundPresets}
+        sessions={sessions}
+        placeholder={pick(
+          isEn,
+          '例：帮我选一个会话负责收件箱分拣，只收 /workspace/app 的消息…',
+          'e.g. Pick a session to triage my inbox and only collect /workspace/app…',
+        )}
+        onAssist={onAssist}
+      />
+
       <div className="pier-inbox-unbound-row">
-        <div className="pier-inbox-unbound-copy">
-          <strong>
-            {pick(
-              isEn,
-              '尚未绑定默认分拣会话 — 绑定任意会话（或一键新建）开始自动分拣',
-              'No default triage session bound — bind any session or create one for AI triage',
-            )}
-          </strong>
-          <span>
-            {pick(
-              isEn,
-              '未绑定期间，命中规则的会话新回复仍会实时展示在下方，可直接阅读与回复；也可在规则中为单条规则直接指定目标会话。',
-              'Matched replies still appear below in real time and can be replied to directly, or routed per-rule to any target session.',
-            )}
-          </span>
-        </div>
+        <span className="pier-inbox-unbound-quick-label">
+          {pick(isEn, '或直接快速绑定：', 'Or bind directly:')}
+        </span>
         <div className="pier-inbox-unbound-actions">
           <button
             type="button"

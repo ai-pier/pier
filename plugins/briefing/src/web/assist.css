@@ -1,0 +1,330 @@
+/* Track 95B: Agent-First Assist Bar, Readable Config Summaries & Collapsible Manual Forms */
+
+.pier-briefing-assist-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pier-briefing-assist-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-briefing-cap-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pier-briefing-cap-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary, #4b5563);
+  white-space: nowrap;
+}
+
+.pier-briefing-cap-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.08));
+  background: var(--bg-subtle, #f3f4f6);
+  color: var(--ink-secondary, #4b5563);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.pier-briefing-target-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pier-briefing-target-toggle {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default, rgba(17, 24, 39, 0.1));
+  background: var(--bg-canvas, #ffffff);
+  color: var(--ink-secondary, #4b5563);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pier-briefing-target-toggle:hover {
+  background: var(--bg-hover, #eceef1);
+  color: var(--ink-primary, #111827);
+}
+
+.pier-briefing-target-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.08));
+  background: var(--bg-subtle, #f3f4f6);
+}
+
+.pier-briefing-assist-fallback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px dashed var(--border-default, rgba(17, 24, 39, 0.14));
+  background: var(--bg-subtle, #f3f4f6);
+}
+
+.pier-briefing-assist-fallback-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.pier-briefing-assist-fallback-copy strong {
+  font-size: 13.5px;
+  color: var(--ink-primary, #111827);
+}
+
+.pier-briefing-assist-fallback-copy span {
+  font-size: 12.5px;
+  color: var(--ink-secondary, #4b5563);
+}
+
+/* Home Collapsed Strip */
+.pier-briefing-home-assist-section {
+  min-width: 0;
+}
+
+.pier-briefing-home-assist-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--border-default, rgba(17, 24, 39, 0.1));
+  background: var(--bg-elevated, #ffffff);
+  min-width: 0;
+}
+
+.pier-briefing-home-assist-strip-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.pier-briefing-home-assist-strip-copy strong {
+  font-size: 13.5px;
+  color: var(--ink-primary, #111827);
+}
+
+.pier-briefing-home-assist-strip-copy span {
+  font-size: 12px;
+  color: var(--ink-secondary, #4b5563);
+  overflow-wrap: anywhere;
+}
+
+.pier-inbox-unbound-quick-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-secondary, #4b5563);
+}
+
+/* Readable Rule & Memory Cards */
+.pier-briefing-section-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-briefing-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pier-briefing-section-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary, #4b5563);
+}
+
+.pier-briefing-rule-card.is-disabled {
+  opacity: 0.68;
+}
+
+.pier-briefing-rule-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pier-briefing-order-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--bg-subtle, #f3f4f6);
+  color: var(--ink-secondary, #4b5563);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.pier-briefing-key-pill {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--bg-subtle, #f3f4f6);
+  color: var(--ink-secondary, #4b5563);
+  font-size: 11.5px;
+}
+
+.pier-briefing-rule-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-secondary, #374151);
+  overflow-wrap: anywhere;
+}
+
+.pier-briefing-rule-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.065));
+}
+
+.pier-briefing-rule-action-hint {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-tertiary, #6b7280);
+  overflow-wrap: anywhere;
+}
+
+/* Batching Readable Metric Summary Grid */
+.pier-briefing-batching-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.pier-briefing-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pier-briefing-metric-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-default, rgba(17, 24, 39, 0.1));
+  background: var(--bg-canvas, #ffffff);
+  min-width: 0;
+}
+
+.pier-briefing-metric-label {
+  font-size: 11.5px;
+  color: var(--ink-secondary, #4b5563);
+}
+
+.pier-briefing-metric-value {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-primary, #111827);
+  overflow-wrap: anywhere;
+}
+
+/* Collapsible Advanced Manual Section */
+.pier-briefing-collapsible {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.08));
+}
+
+.pier-briefing-collapse-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 12px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px dashed var(--border-default, rgba(17, 24, 39, 0.14));
+  background: var(--bg-subtle, #f3f4f6);
+  color: var(--ink-secondary, #4b5563);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.pier-briefing-collapse-trigger:hover {
+  background: var(--bg-hover, #eceef1);
+  color: var(--ink-primary, #111827);
+}
+
+.pier-briefing-manual-panel {
+  padding: 12px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-default, rgba(17, 24, 39, 0.1));
+  background: var(--bg-subtle, #f3f4f6);
+}
+
+@media (max-width: 760px) {
+  .pier-briefing-metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pier-briefing-memory-actions {
+    flex-wrap: wrap;
+  }
+
+  .pier-briefing-collapse-trigger,
+  .pier-briefing-target-toggle {
+    min-height: 38px;
+  }
+}

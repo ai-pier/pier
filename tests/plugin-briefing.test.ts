@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { PGlite } from '@electric-sql/pglite';
 import {
@@ -11,7 +12,9 @@ import {
   type Adapter,
   type NativeSession,
   type PierEvent,
+  type Session,
 } from '../packages/core/src/index.ts';
+import { detectSensitiveSecret, PierClient } from '../packages/sdk/src/index.ts';
 import type {
   PluginPostgresDatabaseContext,
   PluginSqlExecutor,
@@ -38,8 +41,17 @@ import {
   type BriefingItem,
   type InboxFilterRule,
 } from '../plugins/briefing/src/index.ts';
-import { parseIntOpt } from '../plugins/briefing/src/cli.ts';
+import { parseIntOpt, registerCli } from '../plugins/briefing/src/cli.ts';
 import { reconcileStaleTriageDispatch } from '../plugins/briefing/src/service-rules.ts';
+import {
+  buildBriefingStateSummary,
+  describeRuleSummary,
+  getBatchingAssistPresets,
+  getHomeAssistPresets,
+  getMemoryAssistPresets,
+  getRulesAssistPresets,
+  getUnboundAssistPresets,
+} from '../plugins/briefing/src/web/briefing-assist-presets.ts';
 
 function createPgliteDbContext(pglite: PGlite, schema = 'public'): PluginPostgresDatabaseContext {
   const executor: PluginSqlExecutor = {
@@ -3132,5 +3144,371 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
     assert.equal(b5Final.triageError, 'coordinator_scope_mismatch');
     assert.equal(a5Final.triageStatus, 'failed');
     assert.equal(a5Final.triageError, 'simulated-busy');
+  }
+});
+
+test('Track 95B CLI end-to-end ordinary-agent configuration loop (status, rules add/update/explain/delete, config set, coordinator update, memory set/list/delete)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-cli-95b-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const nowIso = new Date().toISOString();
+  const sessions: NativeSession[] = [
+    {
+      nativeId: 'sess-alpha',
+      title: 'Alpha Worker',
+      cwd: '/workspace/app',
+      updatedAt: nowIso,
+      activity: { state: 'idle' },
+    },
+    {
+      nativeId: 'sess-beta',
+      title: 'Beta Triage',
+      cwd: '/workspace/ops',
+      updatedAt: nowIso,
+      activity: { state: 'idle' },
+    },
+  ];
+  const adapter: Adapter = {
+    agent: 'codex',
+    supportsPierMcp: true,
+    async list() {
+      return [...sessions];
+    },
+    async lookup(nativeId) {
+      const found = sessions.find((s) => s.nativeId === nativeId);
+      if (!found) throw new PierError('not_found', 'Not found', 404);
+      return found;
+    },
+    async read(nativeId) {
+      return { session: await this.lookup(nativeId), access: { mode: 'reply' }, messages: [] };
+    },
+    async send(nativeId) {
+      await this.lookup(nativeId);
+      return { nativeId };
+    },
+  };
+
+  const journal = new SendJournal(dir);
+  const server = buildServer({
+    journal,
+    service: new PierService([{ adapter, source: 'codex.cccccccccccccccccccccccc' }], () => true),
+    plugins: [createBriefingPlugin({ digestTimeoutMs: 1000 })],
+  });
+  t.after(() => server.close());
+
+  const base = await server.listen({ host: '127.0.0.1', port: 0 });
+  const httpClient = new PierClient({ baseUrl: base, token: journal.token });
+  const listed = await httpClient.list();
+  const alphaId = listed.sessions.find((s) => s.title === 'Alpha Worker')!.id;
+  const betaId = listed.sessions.find((s) => s.title === 'Beta Triage')!.id;
+
+  const briefingRequire = createRequire(resolve('plugins/briefing/package.json'));
+  const { Command: CommanderCommand } = briefingRequire('commander') as {
+    Command: new () => {
+      exitOverride(): void;
+      parseAsync(argv: readonly string[], options?: { from?: 'user' }): Promise<unknown>;
+    };
+  };
+
+  const runCliJson = async <T>(argv: string[]): Promise<T> => {
+    const program = new CommanderCommand();
+    program.exitOverride();
+    let captured: unknown = undefined;
+    registerCli({
+      program,
+      client: () => httpClient,
+      config: { port: 0, state: dir, baseUrl: base },
+      output: (data) => {
+        captured = data;
+      },
+      pluginDataDir: () => dir,
+      env: process.env,
+      options: {},
+    });
+    await program.parseAsync(['briefing', ...argv, '--json'], { from: 'user' });
+    return captured as T;
+  };
+
+  // 1. Inspect initial status & rules
+  const status0 = await runCliJson<{ counts: { actionNeeded: number }; coordinators: unknown[] }>([
+    'status',
+  ]);
+  assert.equal(status0.counts.actionNeeded, 0);
+
+  const rules0 = await runCliJson<{ rules: InboxFilterRule[] }>(['rules', 'list']);
+  assert.ok(rules0.rules.length >= 1, 'Default rule should exist');
+
+  // 2. Add rule via `rules add` alias with all dimensions + targetSessionId
+  const added = await runCliJson<{ rule: InboxFilterRule }>([
+    'rules',
+    'add',
+    '--name',
+    '按项目目录分流',
+    '--priority',
+    '25',
+    '--roles',
+    'standalone',
+    '--agents',
+    'codex',
+    '--devices',
+    'local',
+    '--cwd-prefixes',
+    '/workspace/app',
+    '--match-keywords',
+    'deploy,release',
+    '--ignore-keywords',
+    'heartbeat',
+    '--action',
+    'triage',
+    '--target-session',
+    betaId,
+  ]);
+  assert.equal(added.rule.priority, 25);
+  assert.deepEqual(added.rule.sourceRoles, ['standalone']);
+  assert.deepEqual(added.rule.agents, ['codex']);
+  assert.deepEqual(added.rule.deviceIds, ['local']);
+  assert.deepEqual(added.rule.cwdPrefixes, ['/workspace/app']);
+  assert.equal(added.rule.targetSessionId, betaId);
+
+  // 3. Explain rule match
+  const explained = await runCliJson<{
+    evaluation: { matched: boolean; ruleId?: string; targetSessionId?: string; action: string };
+  }>([
+    'rules',
+    'explain',
+    '--session',
+    alphaId,
+    '--agent',
+    'codex',
+    '--cwd',
+    '/workspace/app/api',
+    '--text',
+    'ready to deploy v2',
+  ]);
+  assert.equal(explained.evaluation.matched, true);
+  assert.equal(explained.evaluation.ruleId, added.rule.id);
+  assert.equal(explained.evaluation.targetSessionId, betaId);
+  assert.equal(explained.evaluation.action, 'triage');
+
+  // 4. Update rule via `rules update <id>` including clearing optional fields with ""
+  const updatedRule = await runCliJson<{ rule: InboxFilterRule }>([
+    'rules',
+    'update',
+    added.rule.id,
+    '--name',
+    '已更新目录规则',
+    '--priority',
+    '15',
+    '--enabled',
+    'false',
+    '--ignore-keywords',
+    '',
+    '--target-session',
+    '',
+  ]);
+  assert.equal(updatedRule.rule.name, '已更新目录规则');
+  assert.equal(updatedRule.rule.priority, 15);
+  assert.equal(updatedRule.rule.enabled, false);
+  assert.equal(updatedRule.rule.ignoreKeywords, undefined);
+  assert.equal(updatedRule.rule.targetSessionId, undefined);
+
+  // 5. Delete rule
+  const delRule = await runCliJson<{ deleted: boolean }>(['rules', 'delete', added.rule.id]);
+  assert.equal(delRule.deleted, true);
+
+  // 6. Bind triage session + batching + allowAutoReply via `config set` and verify `config get`
+  await runCliJson([
+    'config',
+    'set',
+    '--session',
+    alphaId,
+    '--debounce',
+    '15',
+    '--max-wait',
+    '45',
+    '--max-batch',
+    '6',
+    '--allow-auto-reply',
+    'true',
+  ]);
+  const cfg = await runCliJson<{
+    config: {
+      coordinatorId?: string;
+      coordinatorSessionId?: string;
+      debounceSeconds: number;
+      maxWaitSeconds: number;
+      maxBatchSize: number;
+      allowAutoReply: boolean;
+    };
+  }>(['config', 'get']);
+  assert.equal(cfg.config.coordinatorSessionId, alphaId);
+  assert.equal(cfg.config.debounceSeconds, 15);
+  assert.equal(cfg.config.maxWaitSeconds, 45);
+  assert.equal(cfg.config.maxBatchSize, 6);
+  assert.equal(cfg.config.allowAutoReply, true);
+
+  // 7. Update allowAutoReply back to false via `coordinator update`
+  assert.ok(cfg.config.coordinatorId);
+  const coordUpd = await runCliJson<{ coordinator: { allowAutoReply: boolean } }>([
+    'coordinator',
+    'update',
+    cfg.config.coordinatorId,
+    '--allow-auto-reply',
+    'false',
+  ]);
+  assert.equal(coordUpd.coordinator.allowAutoReply, false);
+
+  // 8. Policy memory via `memory set` alias + `memory list` + `memory delete`
+  const memSet = await runCliJson<{ memory: { key: string; title: string; content: string } }>([
+    'memory',
+    'set',
+    'quiet-hours',
+    '--title',
+    '夜间免打扰',
+    '--content',
+    '晚上 22 点后仅紧急异常进入待处理',
+  ]);
+  assert.equal(memSet.memory.key, 'quiet-hours');
+  const memList = await runCliJson<{ memories: Array<{ key: string }> }>(['memory', 'list']);
+  assert.ok(memList.memories.some((m) => m.key === 'quiet-hours'));
+  const memDel = await runCliJson<{ deleted: boolean }>(['memory', 'delete', 'quiet-hours']);
+  assert.equal(memDel.deleted, true);
+});
+
+test('Track 95B assist presets & plain-language rule/state summaries are concise, bilingual, and secret-free', () => {
+  const nowIso = new Date().toISOString();
+  const sampleSessions: Session[] = [
+    {
+      id: 'codex.aaa.s1',
+      nativeId: 's1',
+      agent: 'codex',
+      title: '发布主控',
+      cwd: '/workspace/app',
+      updatedAt: nowIso,
+      activity: { state: 'idle' },
+    },
+  ];
+  const defaultRule = createDefaultInboxRule('admin', nowIso);
+  const targetedRule: InboxFilterRule = {
+    ...defaultRule,
+    id: 'rule-cwd',
+    name: '项目目录分流',
+    priority: 20,
+    agents: ['codex'],
+    cwdPrefixes: ['/workspace/app'],
+    targetSessionId: 'codex.aaa.s1',
+  };
+
+  const zhUnbound = buildBriefingStateSummary({
+    isEn: false,
+    rules: [defaultRule],
+    memories: [],
+    activeCoordinator: null,
+    sessions: sampleSessions,
+    queue: {
+      state: 'unbound',
+      queuedCount: 0,
+      processingCount: 0,
+      failedCount: 0,
+      debounceSeconds: 10,
+      maxWaitSeconds: 30,
+      maxBatchSize: 10,
+    },
+  });
+  assert.ok(zhUnbound.length <= 220, `zhUnbound too long: ${zhUnbound.length}`);
+  assert.match(zhUnbound, /1 条生效规则/);
+  assert.match(zhUnbound, /未绑默认分拣会话/);
+
+  const enBound = buildBriefingStateSummary({
+    isEn: true,
+    rules: [defaultRule, targetedRule],
+    memories: [
+      {
+        id: 'm1',
+        ownerId: 'admin',
+        key: 'quiet-hours',
+        title: 'Quiet Hours',
+        content: 'Mute after 22:00',
+        updatedBy: 'user',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    ],
+    activeCoordinator: {
+      ...createDefaultBriefingCoordinator({ id: 'c1', ownerId: 'admin', nowIso }),
+      coordinatorSessionId: 'codex.aaa.s1',
+      digest: {
+        ownerId: 'admin',
+        status: 'idle',
+        consecutiveFailures: 0,
+        pendingBufferCount: 0,
+        updatedAt: nowIso,
+      },
+      queue: {
+        state: 'idle',
+        queuedCount: 0,
+        processingCount: 0,
+        failedCount: 0,
+        debounceSeconds: 10,
+        maxWaitSeconds: 30,
+        maxBatchSize: 10,
+      },
+      counts: {
+        actionNeeded: 0,
+        review: 0,
+        filtered: 0,
+        autoHandled: 0,
+        done: 0,
+        pendingTriage: 0,
+        urgent: 0,
+        failed: 0,
+        digest: 0,
+        snoozed: 0,
+        actionable: 0,
+      },
+    },
+    sessions: sampleSessions,
+    queue: {
+      state: 'idle',
+      queuedCount: 0,
+      processingCount: 0,
+      failedCount: 0,
+      debounceSeconds: 10,
+      maxWaitSeconds: 30,
+      maxBatchSize: 10,
+    },
+  });
+  assert.ok(enBound.length <= 220);
+  assert.match(enBound, /2 active rules/);
+  assert.match(enBound, /发布主控/);
+  assert.match(enBound, /1 memory/);
+
+  const titleMap = new Map([['codex.aaa.s1', '发布主控']]);
+  const defaultDesc = describeRuleSummary(defaultRule, { isEn: false, sessionTitleById: titleMap });
+  assert.match(defaultDesc, /有拓扑收主控、无拓扑收普通会话/);
+  assert.match(defaultDesc, /默认分拣会话/);
+
+  const targetedDesc = describeRuleSummary(targetedRule, {
+    isEn: false,
+    sessionTitleById: titleMap,
+  });
+  assert.match(targetedDesc, /\/workspace\/app/);
+  assert.match(targetedDesc, /发布主控/);
+
+  for (const isEn of [false, true]) {
+    const allPresets = [
+      ...getHomeAssistPresets(isEn),
+      ...getUnboundAssistPresets(isEn),
+      ...getRulesAssistPresets(isEn),
+      ...getBatchingAssistPresets(isEn),
+      ...getMemoryAssistPresets(isEn),
+    ];
+    assert.ok(allPresets.length >= 19);
+    for (const p of allPresets) {
+      assert.ok(p.id.trim().length > 0);
+      assert.ok(p.label.trim().length > 0);
+      assert.ok(p.intent.trim().length > 0);
+      assert.equal(detectSensitiveSecret(p.intent).matched, false, `Preset ${p.id} tripped secret`);
+    }
   }
 });
