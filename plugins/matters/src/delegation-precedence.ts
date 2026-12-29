@@ -3,15 +3,26 @@ import type { DelegationStatus, MatterDelegation, MatterSessionBinding } from '.
 const STRICT_ISO_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):(\d{2}))?)?$/;
 
+const ASCII_EDGE_WHITESPACE_RE = /^[ \t\r\n]+|[ \t\r\n]+$/g;
+
+/**
+ * Strips only ASCII whitespace (`' '`, `\t`, `\r`, `\n`) from both ends so JS, SQLite
+ * (`trim(x, char(32, 9, 10, 13))`), and PostgreSQL (`btrim(x, E' \t\r\n')`) share an
+ * identical whitespace character set and reject exotic Unicode spaces (e.g. `\u00a0`, `\u3000`).
+ */
+export function trimAsciiWhitespace(value: string): string {
+  return value.replace(ASCII_EDGE_WHITESPACE_RE, '');
+}
+
 /**
  * Parses an ISO-8601 timestamp strictly into epoch milliseconds.
- * Rejects non-ISO strings, malformed components, and calendar overflows (such as `2026-02-30`
- * or `2025-02-29`, which V8's `Date.parse` would silently roll forward into March) by
- * round-tripping the parsed year/month/day through `Date.UTC`.
+ * Rejects non-ISO strings, malformed components, exotic Unicode whitespace, and calendar
+ * overflows (such as `2026-02-30` or `2025-02-29`, which V8's `Date.parse` would silently roll
+ * forward into March) by round-tripping the parsed year/month/day through `setUTCFullYear`.
  */
 export function parseValidMatterTimestampMs(ts?: string | null): number {
   if (typeof ts !== 'string') return Number.NaN;
-  const trimmed = ts.trim();
+  const trimmed = trimAsciiWhitespace(ts);
   const match = STRICT_ISO_TIMESTAMP_RE.exec(trimmed);
   if (!match) return Number.NaN;
 
@@ -87,8 +98,8 @@ export function compareDelegationPrecedence(a: MatterDelegation, b: MatterDelega
 
   if (delegationPrecedenceRank[a.status] === 5) {
     const endDiff = compareTimestampDesc(
-      a.completedAt?.trim() || a.updatedAt,
-      b.completedAt?.trim() || b.updatedAt,
+      trimAsciiWhitespace(a.completedAt ?? '') || a.updatedAt,
+      trimAsciiWhitespace(b.completedAt ?? '') || b.updatedAt,
     );
     if (endDiff !== 0) return endDiff;
   }
@@ -135,7 +146,7 @@ export function isExplicitlySettledMember(
   ) {
     const bindingUpdatedMs = parseValidMatterTimestampMs(binding.updatedAt);
     const delEndMs = parseValidMatterTimestampMs(
-      scopedDelegation.completedAt?.trim() || scopedDelegation.updatedAt,
+      trimAsciiWhitespace(scopedDelegation.completedAt ?? '') || scopedDelegation.updatedAt,
     );
     const restoredAfterCompletion =
       binding.workState === 'active' &&

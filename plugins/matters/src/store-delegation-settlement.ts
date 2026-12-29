@@ -1,6 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { PluginSqlExecutor } from '@ai-pier/core/plugin';
-import { parseValidMatterTimestampMs, pickPreferredDelegation } from './delegation-precedence.ts';
+import {
+  parseValidMatterTimestampMs,
+  pickPreferredDelegation,
+  trimAsciiWhitespace,
+} from './delegation-precedence.ts';
 import {
   matterLimits,
   type Matter,
@@ -126,23 +130,9 @@ export async function settleDelegationChildInPostgresTx(
   );
 }
 
-/**
- * Idempotent PostgreSQL migration v24: installs a schema-scoped IMMUTABLE strict ISO-8601 to
- * UTC epoch-ms helper (matching `parseValidMatterTimestampMs`, rejecting calendar overflows such
- * as `2026-02-30` as NULL) and replaces the text-sorted terminal partial index with a true
- * UTC-epoch expression partial index.
- */
-export async function migrateSettlementEpochIndexesPostgresV24(
-  tx: PluginSqlExecutor,
-  tables: { schema: string; migrations: string; delegations: string; isoEpochMsFn: string },
-): Promise<void> {
-  const applied = await tx.query(
-    `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 24`,
-  );
-  if (applied.rows.length) return;
-
-  await tx.query(`
-    CREATE OR REPLACE FUNCTION ${tables.isoEpochMsFn}(raw_ts TEXT)
+function buildIsoEpochMsFnSql(isoEpochMsFn: string): string {
+  return `
+    CREATE OR REPLACE FUNCTION ${isoEpochMsFn}(raw_ts TEXT)
     RETURNS DOUBLE PRECISION
     LANGUAGE plpgsql
     IMMUTABLE
@@ -165,7 +155,7 @@ export async function migrateSettlementEpochIndexesPostgresV24(
       base_ts TIMESTAMP;
       epoch_sec DOUBLE PRECISION;
     BEGIN
-      trimmed := btrim(raw_ts);
+      trimmed := btrim(raw_ts, E' \\t\\r\\n');
       m := regexp_match(
         trimmed,
         '^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:T([0-9]{2}):([0-9]{2})(?::([0-9]{2})(\\.[0-9]+)?)?(Z|([+-])([0-9]{2}):([0-9]{2}))?)?$'
@@ -206,7 +196,25 @@ export async function migrateSettlementEpochIndexesPostgresV24(
       RETURN NULL;
     END;
     $fn$;
-  `);
+  `;
+}
+
+/**
+ * Idempotent PostgreSQL migration v24: installs a schema-scoped IMMUTABLE strict ISO-8601 to
+ * UTC epoch-ms helper (matching `parseValidMatterTimestampMs`, rejecting calendar overflows such
+ * as `2026-02-30` as NULL) and replaces the text-sorted terminal partial index with a true
+ * UTC-epoch expression partial index.
+ */
+export async function migrateSettlementEpochIndexesPostgresV24(
+  tx: PluginSqlExecutor,
+  tables: { schema: string; migrations: string; delegations: string; isoEpochMsFn: string },
+): Promise<void> {
+  const applied = await tx.query(
+    `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 24`,
+  );
+  if (applied.rows.length) return;
+
+  await tx.query(buildIsoEpochMsFnSql(tables.isoEpochMsFn));
 
   await tx.query(
     `DROP INDEX IF EXISTS "${tables.schema}"."idx_pier_matters_delegations_matter_child_terminal"`,
@@ -231,8 +239,7 @@ export async function migrateSettlementEpochIndexesPostgresV24(
 
 /**
  * Idempotent PostgreSQL migration v25: normalizes whitespace via `btrim()` in the terminal
- * epoch partial index expression so blank/whitespace-padded `completed_at` / `updated_at` match
- * `parseValidMatterTimestampMs` and SQLite's `trim()` expression index identically.
+ * epoch partial index expression.
  */
 export async function migrateSettlementEpochIndexesPostgresV25(
   tx: PluginSqlExecutor,
@@ -261,6 +268,42 @@ export async function migrateSettlementEpochIndexesPostgresV25(
   await tx.query(
     `INSERT INTO ${tables.migrations} (plugin_id, version, name)
      VALUES ('matters', 25, '025_delegations_terminal_epoch_trim_index')`,
+  );
+}
+
+/**
+ * Idempotent PostgreSQL migration v26: aligns ASCII whitespace trimming (`E' \\t\\r\\n'`) across
+ * `pier_matters_iso_epoch_ms` and the terminal epoch partial index so JS, SQLite, and PostgreSQL
+ * share the exact same `[ \\t\\r\\n]` normalization set.
+ */
+export async function migrateSettlementEpochIndexesPostgresV26(
+  tx: PluginSqlExecutor,
+  tables: { schema: string; migrations: string; delegations: string; isoEpochMsFn: string },
+): Promise<void> {
+  const applied = await tx.query(
+    `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 26`,
+  );
+  if (applied.rows.length) return;
+
+  await tx.query(buildIsoEpochMsFnSql(tables.isoEpochMsFn));
+  await tx.query(
+    `DROP INDEX IF EXISTS "${tables.schema}"."idx_pier_matters_delegations_matter_child_terminal_epoch_v2"`,
+  );
+  await tx.query(
+    `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_matter_child_terminal_epoch_v3
+       ON ${tables.delegations}(
+         matter_id,
+         child_session_id,
+         ${tables.isoEpochMsFn}(COALESCE(NULLIF(btrim(completed_at, E' \\t\\r\\n'), ''), btrim(updated_at, E' \\t\\r\\n'))) DESC NULLS LAST,
+         ${tables.isoEpochMsFn}(btrim(updated_at, E' \\t\\r\\n')) DESC NULLS LAST,
+         ${tables.isoEpochMsFn}(btrim(created_at, E' \\t\\r\\n')) DESC NULLS LAST,
+         id ASC
+       )
+       WHERE status IN ('completed', 'cancelled')`,
+  );
+  await tx.query(
+    `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+     VALUES ('matters', 26, '026_delegations_terminal_epoch_ascii_trim_index')`,
   );
 }
 
@@ -346,9 +389,15 @@ export function loadSettlementInputsSqlite(
     `SELECT * FROM matter_delegations
       WHERE matter_id = ? AND child_session_id = ?
         AND status IN ('completed', 'cancelled')
-      ORDER BY unixepoch(COALESCE(NULLIF(trim(completed_at), ''), trim(updated_at)), 'subsec') DESC,
-               unixepoch(trim(updated_at), 'subsec') DESC,
-               unixepoch(trim(created_at), 'subsec') DESC,
+      ORDER BY unixepoch(
+                 COALESCE(
+                   NULLIF(trim(completed_at, char(32, 9, 10, 13)), ''),
+                   trim(updated_at, char(32, 9, 10, 13))
+                 ),
+                 'subsec'
+               ) DESC,
+               unixepoch(trim(updated_at, char(32, 9, 10, 13)), 'subsec') DESC,
+               unixepoch(trim(created_at, char(32, 9, 10, 13)), 'subsec') DESC,
                id ASC
       LIMIT ? OFFSET ?`,
   );
@@ -379,7 +428,9 @@ export function loadSettlementInputsSqlite(
 
       for (const row of pageRows) {
         const mapped = mapDelegation(row);
-        const endMs = parseValidMatterTimestampMs(mapped.completedAt?.trim() || mapped.updatedAt);
+        const endMs = parseValidMatterTimestampMs(
+          trimAsciiWhitespace(mapped.completedAt ?? '') || mapped.updatedAt,
+        );
         if (Number.isFinite(endMs)) {
           // Rows arrive strictly ordered by exact UTC epoch DESC; the first valid calendar ISO
           // row is guaranteed to hold the maximum valid terminal timestamp, so short-circuit
@@ -462,9 +513,9 @@ export async function loadSettlementInputsPostgres(
       `SELECT * FROM ${tables.delegations}
         WHERE matter_id = $1 AND child_session_id = $2
           AND status IN ('completed', 'cancelled')
-        ORDER BY ${tables.isoEpochMsFn}(COALESCE(NULLIF(btrim(completed_at), ''), btrim(updated_at))) DESC NULLS LAST,
-                 ${tables.isoEpochMsFn}(btrim(updated_at)) DESC NULLS LAST,
-                 ${tables.isoEpochMsFn}(btrim(created_at)) DESC NULLS LAST,
+        ORDER BY ${tables.isoEpochMsFn}(COALESCE(NULLIF(btrim(completed_at, E' \\t\\r\\n'), ''), btrim(updated_at, E' \\t\\r\\n'))) DESC NULLS LAST,
+                 ${tables.isoEpochMsFn}(btrim(updated_at, E' \\t\\r\\n')) DESC NULLS LAST,
+                 ${tables.isoEpochMsFn}(btrim(created_at, E' \\t\\r\\n')) DESC NULLS LAST,
                  id ASC
         LIMIT 1`,
       [binding.matterId, binding.sessionId],

@@ -353,3 +353,118 @@ test('R5 P1-2: whitespace-padded ISO timestamps and 9,999 equal-UTC rows + 1 cal
     `[matters-r5-9999-equal-overflow] sqlite max=${Math.max(...sqEqRuns).toFixed(2)}ms | pglite max=${Math.max(...pgEqRuns).toFixed(2)}ms`,
   );
 });
+
+test('R6 ASCII whitespace isomorphism: JS, SQLite, and PGlite treat [ \\t\\r\\n] identically and uniformly reject \\u00a0 under competing records (< 15ms)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r6-ascii-ws-iso-'));
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sqlite = new MattersStore(dir);
+  const postgres = new PostgresMattersStore(makePgliteContext(pg));
+  await postgres.init();
+  t.after(async () => {
+    sqlite.close();
+    await postgres.close();
+  });
+
+  const filterHost = { authorizeResource: async () => true };
+  const oldTs = '2026-01-01T10:00:00.000Z';
+  const bindAt11 = '2026-01-01T11:00:00.000Z';
+
+  // Each case has a competing 10:00 completed row, an 11:00 active binding (restored past 10:00),
+  // and a 12:00 cancelled row padded with the tested whitespace character(s).
+  // ASCII [ \t\r\n] must parse as 12:00 -> settled (suppressed=true);
+  // Unicode NBSP \u00a0 must be rejected as invalid in all 3 layers -> 10:00 wins -> restored (suppressed=false).
+  const cases = [
+    { id: 'ws-space', ts: ' 2026-01-01T12:00:00Z ', expectedSuppressed: true },
+    { id: 'ws-tab', ts: '\t2026-01-01T12:00:00Z\t', expectedSuppressed: true },
+    { id: 'ws-lf', ts: '\n2026-01-01T12:00:00Z\n', expectedSuppressed: true },
+    { id: 'ws-crlf', ts: '\r\n2026-01-01T12:00:00Z\r\n', expectedSuppressed: true },
+    { id: 'ws-nbsp', ts: '\u00a02026-01-01T12:00:00Z', expectedSuppressed: false },
+  ] as const;
+
+  const sqMatter = sqlite.createMatter({ title: 'SQLite R6 WS' });
+  const pgMatter = await postgres.createMatter({ title: 'PGlite R6 WS' });
+  const rawDb = new DatabaseSync(join(dir, 'matters.sqlite'));
+
+  for (const c of cases) {
+    sqlite.assignSession(sqMatter.id, { sessionId: c.id, role: 'member' });
+    rawDb
+      .prepare(
+        "UPDATE matter_sessions SET work_state = 'active', updated_at = ? WHERE session_id = ?",
+      )
+      .run(bindAt11, c.id);
+    rawDb
+      .prepare(
+        `INSERT INTO matter_delegations(id, matter_id, supervisor_session_id, child_session_id, goal, status, auto_rounds, max_auto_rounds, created_at, updated_at, completed_at)
+         VALUES(?, ?, 'sup-r6', ?, 'Old 10:00', 'completed', 0, 5, ?, ?, ?),
+               (?, ?, 'sup-r6', ?, 'New 12:00 padded', 'cancelled', 0, 5, ?, ?, ?)`,
+      )
+      .run(
+        `sq-old-${c.id}`,
+        sqMatter.id,
+        c.id,
+        oldTs,
+        oldTs,
+        oldTs,
+        `sq-new-${c.id}`,
+        sqMatter.id,
+        c.id,
+        c.ts,
+        c.ts,
+        c.ts,
+      );
+
+    await postgres.assignSession(pgMatter.id, { sessionId: c.id, role: 'member' });
+    await pg.query(
+      "UPDATE public.pier_matters_sessions SET work_state = 'active', updated_at = $1 WHERE session_id = $2",
+      [bindAt11, c.id],
+    );
+    await pg.query(
+      `INSERT INTO public.pier_matters_delegations
+         (id, matter_id, supervisor_session_id, child_session_id, goal, status, auto_rounds, max_auto_rounds, created_at, updated_at, completed_at)
+       VALUES
+         ($1, $2, 'sup-r6', $3, 'Old 10:00', 'completed', 0, 5, $4, $4, $4),
+         ($5, $2, 'sup-r6', $3, 'New 12:00 padded', 'cancelled', 0, 5, $6, $6, $6)`,
+      [`pg-old-${c.id}`, pgMatter.id, c.id, oldTs, `pg-new-${c.id}`, c.ts],
+    );
+  }
+  rawDb.close();
+
+  const sqFilter = createMatterAttentionFilter(filterHost, sqlite);
+  const pgFilter = createMatterAttentionFilter(filterHost, postgres);
+  const sqFull = new Set((await sqFilter({})).suppressedFailureSessionIds ?? []);
+  const pgFull = new Set((await pgFilter({})).suppressedFailureSessionIds ?? []);
+
+  for (const c of cases) {
+    const tSq0 = performance.now();
+    const sqTargeted = new Set(
+      (await sqFilter({ sessionIds: [c.id] })).suppressedFailureSessionIds ?? [],
+    );
+    const sqMs = performance.now() - tSq0;
+
+    const tPg0 = performance.now();
+    const pgTargeted = new Set(
+      (await pgFilter({ sessionIds: [c.id] })).suppressedFailureSessionIds ?? [],
+    );
+    const pgMs = performance.now() - tPg0;
+
+    assert.equal(
+      sqTargeted.has(c.id),
+      c.expectedSuppressed,
+      `SQLite targeted mismatch for ${c.id}`,
+    );
+    assert.equal(sqFull.has(c.id), c.expectedSuppressed, `SQLite full mismatch for ${c.id}`);
+    assert.equal(
+      pgTargeted.has(c.id),
+      c.expectedSuppressed,
+      `PGlite targeted mismatch for ${c.id}`,
+    );
+    assert.equal(pgFull.has(c.id), c.expectedSuppressed, `PGlite full mismatch for ${c.id}`);
+    assert.ok(sqMs < 15, `SQLite ${c.id} took ${sqMs.toFixed(2)}ms`);
+    assert.ok(pgMs < 15, `PGlite ${c.id} took ${pgMs.toFixed(2)}ms`);
+  }
+});

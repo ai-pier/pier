@@ -745,14 +745,21 @@ export class MattersStore {
     );
     this.db.exec('DROP INDEX IF EXISTS matter_delegations_matter_child_terminal');
     this.db.exec('DROP INDEX IF EXISTS matter_delegations_matter_child_terminal_epoch');
+    this.db.exec('DROP INDEX IF EXISTS matter_delegations_matter_child_terminal_epoch_v2');
     this.db.exec(
-      `CREATE INDEX IF NOT EXISTS matter_delegations_matter_child_terminal_epoch_v2
+      `CREATE INDEX IF NOT EXISTS matter_delegations_matter_child_terminal_epoch_v3
          ON matter_delegations(
            matter_id,
            child_session_id,
-           unixepoch(COALESCE(NULLIF(trim(completed_at), ''), trim(updated_at)), 'subsec') DESC,
-           unixepoch(trim(updated_at), 'subsec') DESC,
-           unixepoch(trim(created_at), 'subsec') DESC,
+           unixepoch(
+             COALESCE(
+               NULLIF(trim(completed_at, char(32, 9, 10, 13)), ''),
+               trim(updated_at, char(32, 9, 10, 13))
+             ),
+             'subsec'
+           ) DESC,
+           unixepoch(trim(updated_at, char(32, 9, 10, 13)), 'subsec') DESC,
+           unixepoch(trim(created_at, char(32, 9, 10, 13)), 'subsec') DESC,
            id ASC
          )
          WHERE status IN ('completed', 'cancelled')`,
