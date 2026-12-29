@@ -33,6 +33,18 @@ export const successionGroupPresets = [
 ] as const;
 export type SuccessionGroupPreset = (typeof successionGroupPresets)[number];
 
+export interface SuccessionGroupSummary {
+  groupId: string;
+  groupTitle: string;
+  active: boolean;
+  sessionId?: string;
+  agent?: string;
+  model?: string;
+  calibrationStatus?: SuccessionCalibrationStatus;
+  effectiveMode?: SuccessionProfileMode;
+  effectivePreset?: SuccessionGroupPreset;
+}
+
 export interface SuccessionThresholds {
   /** 200k-class context window (<= 250k) */
   context200kNoticeTokens: number;
@@ -216,6 +228,11 @@ export function cloneDefaultProfiles(): SuccessionStrategyProfile[] {
 }
 
 const FORBIDDEN_GROUP_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const MAX_GROUP_OVERRIDES = 500;
+
+export function isGroupOverrideKey(id: string): boolean {
+  return Boolean(id) && !FORBIDDEN_GROUP_OVERRIDE_KEYS.has(id);
+}
 
 export function cloneGroupOverrides(
   overrides?: Readonly<Record<string, SuccessionGroupOverride>>,
@@ -224,7 +241,7 @@ export function cloneGroupOverrides(
   const result: Record<string, SuccessionGroupOverride> = {};
   for (const [rawKey, value] of Object.entries(overrides)) {
     const key = rawKey.trim();
-    if (!key || FORBIDDEN_GROUP_OVERRIDE_KEYS.has(key) || !value || typeof value !== 'object') {
+    if (!isGroupOverrideKey(key) || !value || typeof value !== 'object') {
       continue;
     }
     if (!successionGroupPresets.includes(value.preset)) continue;
@@ -369,7 +386,10 @@ export const policyPatchSchema = z.strictObject({
   profiles: z.array(strategyProfileSchema).min(1).max(64).optional(),
   groupOverrides: z
     .record(z.string().trim().min(1).max(200), groupOverrideSchema)
-    .refine((v) => Object.keys(v).length <= 500, 'groupOverrides count must be <= 500')
+    .refine(
+      (v) => Object.keys(v).length <= MAX_GROUP_OVERRIDES,
+      `groupOverrides count must be <= ${MAX_GROUP_OVERRIDES}`,
+    )
     .optional(),
 });
 

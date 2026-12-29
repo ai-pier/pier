@@ -1,539 +1,209 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import { SuccessionClient } from '../client.ts';
-import {
-  successionGroupPresets,
-  type SuccessionGroupPreset,
-  type SuccessionPolicy,
-  type SuccessionProfileMode,
-  type SuccessionProposal,
-} from '../model.ts';
-import { ProfileMatrixSection } from './ProfileMatrixSection.tsx';
+import type { SuccessionGroupSummary, SuccessionPolicy, SuccessionProposal } from '../model.ts';
+import { AdvancedSettings } from './AdvancedSettings.tsx';
+import { GroupOverrides } from './GroupOverrides.tsx';
+import { HistorySection } from './HistorySection.tsx';
+import { UnitField } from './UnitField.tsx';
+import { editablePolicy, policyPatch } from './settings.ts';
 
 export interface SettingsPanelProps {
   host: PierWebPluginHost;
   isEn: boolean;
 }
 
-const MB = 1024 * 1024;
-
 export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
-  const [policy, setPolicy] = useState<SuccessionPolicy | null>(null);
+  const [original, setOriginal] = useState<SuccessionPolicy>();
+  const [policy, setPolicy] = useState<SuccessionPolicy>();
   const [canEdit, setCanEdit] = useState(false);
+  const [groups, setGroups] = useState<SuccessionGroupSummary[]>([]);
   const [history, setHistory] = useState<SuccessionProposal[]>([]);
-  const [exemptInput, setExemptInput] = useState('');
-  const [newGroupId, setNewGroupId] = useState('');
-  const [newGroupPreset, setNewGroupPreset] = useState<SuccessionGroupPreset>('lightweight_daily');
-  const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    try {
-      const client = new SuccessionClient(host);
-      const [policyRes, historyRes] = await Promise.all([
-        client.getPolicy(),
-        client.listHistory(20),
-      ]);
-      setPolicy(policyRes.policy);
-      setCanEdit(policyRes.canEdit);
-      setExemptInput(policyRes.policy.exemptGroupIds.join(', '));
-      setHistory(historyRes.history);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [host]);
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 
   useEffect(() => {
-    void load();
-  }, [load]);
-
-  const handleSave = async () => {
-    if (!policy) return;
-    setSaving(true);
-    setMessage(null);
-    setError(null);
-    try {
-      const client = new SuccessionClient(host);
-      const exemptGroupIds = exemptInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const res = await client.updatePolicy({
-        autoEnabled: policy.autoEnabled,
-        graceMinutes: policy.graceMinutes,
-        quietWindowMinutes: policy.quietWindowMinutes,
-        distillBeforeCutover: policy.distillBeforeCutover,
-        exemptGroupIds,
-        thresholds: policy.thresholds,
-        profiles: policy.profiles,
-        groupOverrides: policy.groupOverrides,
+    let active = true;
+    const client = new SuccessionClient(host);
+    Promise.all([client.getPolicy(), client.listHistory()])
+      .then(([res, records]) => {
+        if (!active) return;
+        const draft = editablePolicy(res.policy);
+        setOriginal(draft);
+        setPolicy(draft);
+        setCanEdit(res.canEdit);
+        setGroups(res.groups ?? []);
+        setHistory(
+          records.history.sort(
+            (a, b) =>
+              Date.parse(b.completedAt ?? b.updatedAt) - Date.parse(a.completedAt ?? a.updatedAt),
+          ),
+        );
+        setStatus('idle');
+      })
+      .catch(() => {
+        if (active) setStatus('error');
       });
-      setPolicy(res.policy);
-      setExemptInput(res.policy.exemptGroupIds.join(', '));
-      setMessage(isEn ? 'Policy saved.' : '策略已持久化保存。');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
-  };
+    return () => {
+      active = false;
+    };
+  }, [host]);
 
-  if (!policy) {
+  if (!policy || !original) {
     return (
       <div className="psuc-settings" data-testid="succession-settings-panel">
-        <div className="psuc-muted">
-          {error ?? (isEn ? 'Loading succession settings…' : '正在加载主控自动换代策略…')}
-        </div>
+        {status === 'error'
+          ? isEn
+            ? 'Could not load settings. Reopen this page to try again.'
+            : '设置加载失败，请重新打开此页。'
+          : isEn
+            ? 'Loading settings…'
+            : '正在加载换班设置…'}
       </div>
     );
   }
 
-  const updateThreshold = (key: keyof SuccessionPolicy['thresholds'], value: number) => {
-    if (!Number.isFinite(value)) return;
-    setPolicy({
-      ...policy,
-      thresholds: { ...policy.thresholds, [key]: Math.trunc(value) },
-    });
+  const saving = status === 'saving';
+  const dirty = JSON.stringify(policy) !== JSON.stringify(original);
+  const update = (patch: Partial<SuccessionPolicy>) => {
+    setPolicy({ ...policy, ...patch });
+    setStatus('idle');
   };
 
-  const updateProfileMode = (profileId: string, mode: SuccessionProfileMode) => {
-    setPolicy({
-      ...policy,
-      profiles: policy.profiles.map((p) => (p.id === profileId ? { ...p, mode } : p)),
-    });
-  };
-
-  const addGroupOverride = () => {
-    const gid = newGroupId.trim();
-    if (!gid) return;
-    setPolicy({
-      ...policy,
-      groupOverrides: {
-        ...policy.groupOverrides,
-        [gid]: {
-          ...(policy.groupOverrides[gid] ?? {}),
-          preset: newGroupPreset,
-        },
-      },
-    });
-    setNewGroupId('');
-  };
-
-  const updateGroupOverridePreset = (groupId: string, preset: SuccessionGroupPreset) => {
-    setPolicy({
-      ...policy,
-      groupOverrides: {
-        ...policy.groupOverrides,
-        [groupId]: {
-          ...(policy.groupOverrides[groupId] ?? {}),
-          preset,
-        },
-      },
-    });
-  };
-
-  const removeGroupOverride = (groupId: string) => {
-    const next = { ...policy.groupOverrides };
-    delete next[groupId];
-    setPolicy({ ...policy, groupOverrides: next });
-  };
-
-  const presetLabel = (preset: SuccessionGroupPreset): string => {
-    if (isEn) {
-      if (preset === 'coding') return 'Standard (Coding)';
-      if (preset === 'lightweight_daily') return 'Lightweight Daily';
-      if (preset === 'remind_only') return 'Remind Only';
-      return 'Disabled';
+  const save = async () => {
+    setStatus('saving');
+    try {
+      const res = await new SuccessionClient(host).updatePolicy(policyPatch(original, policy));
+      const saved = editablePolicy(res.policy);
+      setOriginal(saved);
+      setPolicy(saved);
+      setStatus('saved');
+    } catch {
+      setStatus('error');
     }
-    if (preset === 'coding') return '研发统筹档 (coding)';
-    if (preset === 'lightweight_daily') return '轻量跨天档 (lightweight_daily)';
-    if (preset === 'remind_only') return '仅提醒 (remind_only)';
-    return '关闭 (disabled)';
   };
 
-  const groupOverrideEntries = Object.entries(policy.groupOverrides ?? {});
-
+  const switches = [
+    {
+      key: 'autoEnabled',
+      label: isEn ? 'Switch automatically when idle' : '空闲时自动换班',
+      hint: isEn
+        ? 'After a reminder, wait for the conversation to go quiet before switching. Turn this off to decide each time.'
+        : '提醒后若你没有手动干预，等对话空闲后自动交接。关闭后只提醒，由你决定是否切换。',
+    },
+    {
+      key: 'distillBeforeCutover',
+      label: isEn ? 'Update shared memory before switching' : '换班前自动整理记忆',
+      hint: isEn
+        ? 'Give the outgoing coordinator up to a minute to save recent progress. If time runs out, use a redacted summary.'
+        : '交接前给旧主控最多 1 分钟，把最新进展写入共享记忆。超时自动改用脱敏摘要，不耽误换班。',
+    },
+  ] as const;
+  const props = { policy, isEn, canEdit, onChange: update };
   return (
     <div className="psuc-settings" data-testid="succession-settings-panel">
-      <div className="psuc-settings-header">
-        <div>
-          <h4 className="psuc-title">
-            {isEn ? 'Coordinator Auto-Succession' : '主控自动退休换代策略'}
-          </h4>
-          <p className="psuc-muted">
-            {isEn
-              ? '4-dimension health thresholds with non-blocking grace countdown and KV-cache quiet-window cutover.'
-              : '四维正交健康阈值 + 非阻塞宽限倒计时 + KV-Cache 静默期自动切换（全链路零漏报）。'}
-          </p>
-        </div>
-        {canEdit && (
-          <button
-            type="button"
-            className="psuc-btn psuc-btn-primary"
-            disabled={saving}
-            data-testid="succession-save-policy"
-            onClick={() => void handleSave()}
-          >
-            {saving ? (isEn ? 'Saving…' : '保存中…') : isEn ? 'Save Policy' : '保存策略'}
-          </button>
-        )}
-      </div>
-
-      {message && <div className="psuc-notice-ok">{message}</div>}
-      {error && <div className="psuc-error">{error}</div>}
-
-      <div className="psuc-grid">
-        <label className="psuc-field psuc-toggle">
-          <input
-            type="checkbox"
-            checked={policy.autoEnabled}
-            disabled={!canEdit}
-            onChange={(e) => setPolicy({ ...policy, autoEnabled: e.target.checked })}
-          />
-          <span>{isEn ? 'Enable automatic retirement cutover' : '启用到期静默期自动换代'}</span>
-        </label>
-
-        <label className="psuc-field psuc-toggle">
-          <input
-            type="checkbox"
-            checked={policy.distillBeforeCutover}
-            disabled={!canEdit}
-            onChange={(e) => setPolicy({ ...policy, distillBeforeCutover: e.target.checked })}
-          />
-          <span>
-            {isEn ? 'Pre-retirement memory distillation (<=60s)' : '退位前有界记忆精馏（≤60s）'}
-          </span>
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">{isEn ? 'Grace period (min)' : '提醒宽限时长（分钟）'}</span>
-          <input
-            className="psuc-input"
-            type="number"
-            min={1}
-            max={1440}
-            disabled={!canEdit}
-            value={policy.graceMinutes}
-            onChange={(e) => setPolicy({ ...policy, graceMinutes: Number(e.target.value) })}
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">
-            {isEn ? 'KV-Cache quiet window (min)' : 'KV-Cache 静默窗口（分钟）'}
-          </span>
-          <input
-            className="psuc-input"
-            type="number"
-            min={0}
-            max={120}
-            disabled={!canEdit}
-            value={policy.quietWindowMinutes}
-            onChange={(e) => setPolicy({ ...policy, quietWindowMinutes: Number(e.target.value) })}
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">
-            {isEn ? '200k retire context (tokens)' : '200k 档退休上下文（tokens）'}
-          </span>
-          <input
-            className="psuc-input"
-            type="number"
-            step={10000}
-            disabled={!canEdit}
-            value={policy.thresholds.context200kRetireTokens}
-            onChange={(e) => updateThreshold('context200kRetireTokens', Number(e.target.value))}
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">
-            {isEn ? 'Codex retire context (tokens)' : 'Codex 档退休上下文（tokens）'}
-          </span>
-          <input
-            className="psuc-input"
-            type="number"
-            step={10000}
-            disabled={!canEdit}
-            value={policy.thresholds.contextMediumRetireTokens}
-            onChange={(e) => updateThreshold('contextMediumRetireTokens', Number(e.target.value))}
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">
-            {isEn ? 'Large-window retire context' : '大窗档退休上下文（tokens）'}
-          </span>
-          <input
-            className="psuc-input"
-            type="number"
-            step={10000}
-            disabled={!canEdit}
-            value={policy.thresholds.contextLargeRetireTokens}
-            onChange={(e) => updateThreshold('contextLargeRetireTokens', Number(e.target.value))}
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">
-            {isEn ? 'Post-compact floor retire' : '压后地板退休线（tokens）'}
-          </span>
-          <input
-            className="psuc-input"
-            type="number"
-            step={5000}
-            disabled={!canEdit}
-            value={policy.thresholds.postCompactFloorRetireTokens}
-            onChange={(e) =>
-              updateThreshold('postCompactFloorRetireTokens', Number(e.target.value))
-            }
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">
-            {isEn ? 'JSONL disk retire (MB)' : 'JSONL 磁盘退休线（MB）'}
-          </span>
-          <input
-            className="psuc-input"
-            type="number"
-            min={5}
-            disabled={!canEdit}
-            value={Math.round(policy.thresholds.diskJsonlRetireBytes / MB)}
-            onChange={(e) => updateThreshold('diskJsonlRetireBytes', Number(e.target.value) * MB)}
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">
-            {isEn ? 'SQLite disk retire (MB)' : 'SQLite 磁盘退休线（MB）'}
-          </span>
-          <input
-            className="psuc-input"
-            type="number"
-            min={10}
-            disabled={!canEdit}
-            value={Math.round(policy.thresholds.diskSqliteRetireBytes / MB)}
-            onChange={(e) => updateThreshold('diskSqliteRetireBytes', Number(e.target.value) * MB)}
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">{isEn ? 'Human turns retire' : '人机轮次退休线'}</span>
-          <input
-            className="psuc-input"
-            type="number"
-            min={10}
-            disabled={!canEdit}
-            value={policy.thresholds.humanTurnsRetire}
-            onChange={(e) => updateThreshold('humanTurnsRetire', Number(e.target.value))}
-          />
-        </label>
-
-        <label className="psuc-field">
-          <span className="psuc-label">{isEn ? 'Model calls retire' : '调用次数退休线'}</span>
-          <input
-            className="psuc-input"
-            type="number"
-            min={20}
-            disabled={!canEdit}
-            value={policy.thresholds.callCountRetire}
-            onChange={(e) => updateThreshold('callCountRetire', Number(e.target.value))}
-          />
-        </label>
-      </div>
-
-      <label className="psuc-field psuc-field-full">
-        <span className="psuc-label">
-          {isEn
-            ? 'Exempt group/matter IDs (comma-separated)'
-            : '按事项/群组豁免自动换代（逗号分隔 ID）'}
-        </span>
-        <input
-          className="psuc-input"
-          type="text"
-          disabled={!canEdit}
-          placeholder="matter-id-1, matter-id-2"
-          value={exemptInput}
-          onChange={(e) => setExemptInput(e.target.value)}
-        />
-      </label>
-
-      <ProfileMatrixSection
-        profiles={policy.profiles}
-        canEdit={canEdit}
-        isEn={isEn}
-        onChangeMode={updateProfileMode}
-      />
-
-      <div className="psuc-profiles" data-testid="succession-group-overrides">
-        <h5 className="psuc-subtitle">
-          {isEn ? 'Per-Group Strategy Overrides (Opt-In)' : '按事项/主控分组策略覆盖（默认关闭）'}
-        </h5>
-        <p className="psuc-muted">
-          {isEn
-            ? 'Optionally assign lightweight daily rollover or remind-only overrides per group/matter ID. Uncalibrated runtimes always remain remind-only.'
-            : '按需为指定事项/主控分组启用轻量跨天档（04:00 逻辑日切点 + 最低活跃门槛）或仅提醒；未实测校准的运行时仍保持仅提醒。'}
-        </p>
-        {canEdit && (
-          <div className="psuc-override-add">
-            <input
-              className="psuc-input"
-              type="text"
-              placeholder={isEn ? 'Group / matter ID' : '事项 / 分组 ID'}
-              value={newGroupId}
-              onChange={(e) => setNewGroupId(e.target.value)}
-            />
-            <select
-              className="psuc-input"
-              value={newGroupPreset}
-              onChange={(e) => setNewGroupPreset(e.target.value as SuccessionGroupPreset)}
-            >
-              {successionGroupPresets.map((preset) => (
-                <option key={preset} value={preset}>
-                  {presetLabel(preset)}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className="psuc-btn psuc-btn-secondary"
-              disabled={!newGroupId.trim()}
-              onClick={addGroupOverride}
-            >
-              {isEn ? 'Add Override' : '添加覆盖'}
-            </button>
-          </div>
-        )}
-        {groupOverrideEntries.length === 0 ? (
-          <div className="psuc-muted">
-            {isEn
-              ? 'No per-group overrides configured (all default).'
-              : '暂无分组覆盖（全部沿用默认策略）。'}
-          </div>
-        ) : (
-          <div className="psuc-profile-list">
-            {groupOverrideEntries.map(([groupId, override]) => (
-              <div key={groupId} className="psuc-profile-row">
-                <div className="psuc-profile-info">
-                  <span className="psuc-history-group">{groupId}</span>
-                  {override.preset === 'lightweight_daily' && (
-                    <span className="psuc-profile-meta">
-                      {isEn
-                        ? `rollover ${String(override.dailyRolloverHour ?? 4).padStart(2, '0')}:00 · idle >= ${override.dailyIdleMinutes ?? 30}m`
-                        : `切点 ${String(override.dailyRolloverHour ?? 4).padStart(2, '0')}:00 · 安静窗 ≥ ${override.dailyIdleMinutes ?? 30} 分钟`}
+      <fieldset className="psuc-editor" disabled={saving}>
+        <section className="psuc-card">
+          <div className="psuc-head">
+            <div className="psuc-copy">
+              <h4>{isEn ? 'Automatic coordinator handover' : '主控自动换班'}</h4>
+              <p className="psuc-muted">
+                {isEn
+                  ? 'When a conversation gets long, slows down or spans several days, pass recent progress to a new coordinator without interrupting ongoing work.'
+                  : '当主控对话过长、变慢或跨天积累消息后，自动整理记忆并交接给新主控，不打断正在进行的工作。'}
+              </p>
+            </div>
+            {canEdit && (
+              <div className="psuc-actions">
+                <span role="status">
+                  {dirty && (
+                    <span className="psuc-dirty" data-testid="succession-dirty">
+                      {isEn ? 'Unsaved changes' : '有未保存修改'}
                     </span>
                   )}
-                </div>
-                <div className="psuc-banner-actions">
-                  <select
-                    className="psuc-input"
-                    disabled={!canEdit}
-                    value={override.preset}
-                    onChange={(e) =>
-                      updateGroupOverridePreset(groupId, e.target.value as SuccessionGroupPreset)
-                    }
-                  >
-                    {successionGroupPresets.map((preset) => (
-                      <option key={preset} value={preset}>
-                        {presetLabel(preset)}
-                      </option>
-                    ))}
-                  </select>
-                  {canEdit && (
-                    <button
-                      type="button"
-                      className="psuc-btn psuc-btn-ghost"
-                      onClick={() => removeGroupOverride(groupId)}
-                    >
-                      {isEn ? 'Remove' : '移除'}
-                    </button>
+                  {status === 'saved' && (
+                    <span className="psuc-saved">{isEn ? 'Saved' : '已保存'}</span>
                   )}
+                </span>
+                <button
+                  type="button"
+                  className="psuc-btn psuc-btn-primary"
+                  data-testid="succession-save-policy"
+                  disabled={saving}
+                  onClick={save}
+                >
+                  {saving ? (isEn ? 'Saving…' : '保存中…') : isEn ? 'Save changes' : '保存修改'}
+                </button>
+              </div>
+            )}
+          </div>
+          {status === 'error' && (
+            <div className="psuc-error" role="alert">
+              {isEn
+                ? 'Could not save changes. Check the settings and try again.'
+                : '未能保存修改，请检查设置后重试。'}
+            </div>
+          )}
+          <div className="psuc-box">
+            {switches.map(({ key, label, hint }) => (
+              <div key={key} className="psuc-row">
+                <div>
+                  <strong>{label}</strong>
+                  <p className="psuc-muted">{hint}</p>
                 </div>
+                <button
+                  type="button"
+                  role="switch"
+                  className="psuc-switch"
+                  data-testid={`succession-${key}`}
+                  aria-label={label}
+                  aria-checked={policy[key]}
+                  disabled={!canEdit}
+                  onClick={() => update({ [key]: !policy[key] })}
+                />
               </div>
             ))}
-          </div>
-        )}
-      </div>
-
-      <div className="psuc-history">
-        <h5 className="psuc-subtitle">
-          {isEn ? 'Recent Succession & Verification Receipts' : '历史换代与完整性核验回执'}
-        </h5>
-        {history.length === 0 ? (
-          <div className="psuc-muted">
-            {isEn ? 'No completed or skipped successions yet.' : '暂无历史换代记录。'}
-          </div>
-        ) : (
-          <div className="psuc-history-list">
-            {history.map((item) => {
-              const receipt = item.verificationReceipt;
-              const distillStatus = item.distillStatus ?? receipt?.distillStatus;
-              const degradedReason = item.degradedReason ?? receipt?.degradedReason;
-              return (
-                <div key={item.id} className="psuc-history-row">
-                  <div className="psuc-history-head">
-                    <span className="psuc-history-group">{item.groupTitle}</span>
-                    <div className="psuc-banner-actions">
-                      {distillStatus === 'degraded' && (
-                        <span
-                          className="psuc-badge psuc-badge-warning"
-                          title={degradedReason ?? undefined}
-                        >
-                          {isEn ? 'Distill Degraded' : '精馏降级'}
-                        </span>
-                      )}
-                      <span
-                        className={`psuc-badge ${
-                          item.status === 'completed'
-                            ? receipt?.ok === false
-                              ? 'psuc-badge-warning'
-                              : 'psuc-badge-success'
-                            : 'psuc-badge-info'
-                        }`}
-                      >
-                        {item.status === 'completed'
-                          ? receipt
-                            ? receipt.ok
-                              ? isEn
-                                ? `Verified (${receipt.checks.length}/${receipt.checks.length})`
-                                : `核验全绿 (${receipt.checks.length}/${receipt.checks.length})`
-                              : isEn
-                                ? 'Verify Warning'
-                                : '核验异常'
-                            : isEn
-                              ? 'Completed'
-                              : '已完成'
-                          : item.status}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="psuc-history-meta">
-                    <span>
-                      {item.triggeredReasons.join(' · ') || item.reason}
-                      {distillStatus === 'degraded' && degradedReason
-                        ? ` · ${isEn ? 'degraded' : '降级原因'}: ${degradedReason}`
-                        : ''}
-                    </span>
-                    {item.toSessionId && (
-                      <button
-                        type="button"
-                        className="psuc-link-btn"
-                        onClick={() => host.selectSession(item.toSessionId!)}
-                      >
-                        {isEn ? 'Open successor' : '查看接班主控'}
-                      </button>
-                    )}
-                  </div>
+            <div className="psuc-rhythm">
+              <div className={`psuc-actions${policy.autoEnabled ? '' : ' is-dim'}`}>
+                <UnitField
+                  name="graceMinutes"
+                  label={isEn ? 'Wait after reminder' : '提醒后等待'}
+                  unit={isEn ? 'min' : '分钟'}
+                  min={1}
+                  max={1440}
+                  value={policy.graceMinutes}
+                  disabled={!canEdit}
+                  onChange={(graceMinutes) => update({ graceMinutes })}
+                />
+                <div className="psuc-actions">
+                  <UnitField
+                    name="quietWindowMinutes"
+                    label={isEn ? 'Stay idle for at least' : '至少空闲'}
+                    unit={isEn ? 'min' : '分钟'}
+                    min={0}
+                    max={120}
+                    value={policy.quietWindowMinutes}
+                    disabled={!canEdit}
+                    onChange={(quietWindowMinutes) => update({ quietWindowMinutes })}
+                  />
+                  {isEn ? 'before switching' : '后再自动切换'}
                 </div>
-              );
-            })}
+              </div>
+              <p className="psuc-muted">
+                {policy.autoEnabled
+                  ? isEn
+                    ? 'You can snooze or skip during the wait. Switching only happens when the conversation is idle.'
+                    : '留出时间给你点「暂缓 / 跳过」，等对话空闲后再切换，避免打断手头的任务。'
+                  : isEn
+                    ? 'Automatic switching is off. You will only see a reminder at the top of the conversation.'
+                    : '已关闭自动换班，触发条件后仅在会话顶部弹出提醒，不会自动切换。'}
+              </p>
+            </div>
           </div>
-        )}
-      </div>
+        </section>
+        <GroupOverrides {...props} groups={groups} />
+        <AdvancedSettings {...props} />
+      </fieldset>
+      <HistorySection host={host} isEn={isEn} history={history} />
     </div>
   );
 }

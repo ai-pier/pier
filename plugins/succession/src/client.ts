@@ -1,4 +1,5 @@
 import type {
+  SuccessionGroupSummary,
   SuccessionPolicy,
   SuccessionPolicyPatch,
   SuccessionProposal,
@@ -41,7 +42,11 @@ export class SuccessionClient {
     );
   }
 
-  getPolicy(): Promise<{ policy: SuccessionPolicy; canEdit: boolean }> {
+  getPolicy(): Promise<{
+    policy: SuccessionPolicy;
+    canEdit: boolean;
+    groups?: SuccessionGroupSummary[];
+  }> {
     return this.send('/api/plugins/succession/policy');
   }
 

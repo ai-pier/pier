@@ -1,16 +1,19 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError, type AttentionItem } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { PierPluginServerHost, PluginPrincipal } from '@ai-pier/core/plugin';
 import {
   policyPatchSchema,
   snoozeRequestSchema,
   successionProposalStatuses,
   triggerSuccessionSchema,
+  type SuccessionGroupSummary,
+  type SuccessionPolicy,
   type SuccessionPluginOptions,
   type SuccessionProposal,
   type SuccessionProposalStatus,
 } from './model.ts';
 import { SuccessionEngine } from './engine.ts';
+import { resolveSuccessionProfile } from './strategy.ts';
 import { SqliteSuccessionStore } from './store-sqlite.ts';
 import { PostgresSuccessionStore } from './store-postgres.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
@@ -51,6 +54,82 @@ async function authorizeProposalAccess(
   });
   if (!resourceOk) return false;
   return host.authorizeSession(req, action === 'write' ? 'reply' : 'read', proposal.sessionId);
+}
+
+async function readPolicyGroups(
+  host: PierPluginServerHost,
+  req: FastifyRequest,
+  principal: PluginPrincipal,
+  policy: SuccessionPolicy,
+  store: SuccessionStoreLike,
+) {
+  const groups = new Map<string, SuccessionGroupSummary>();
+  const admin = principal.role === 'admin';
+  for (const c of (await host.listSuccessionCandidates?.()) ?? []) {
+    if (groups.has(c.groupId)) continue;
+    if (
+      !admin &&
+      c.ownerId !== principal.id &&
+      !(await host.authorizeSession(req, 'read', c.sessionId))
+    ) {
+      continue;
+    }
+    groups.set(c.groupId, {
+      groupId: c.groupId,
+      groupTitle: c.groupTitle.trim() || c.groupId,
+      active: true,
+      sessionId: c.sessionId,
+    });
+  }
+
+  if (groups.size) {
+    const catalog = await host.listSessions?.().catch(() => {
+      host.log('warn', 'pier.succession.policy_catalog_unavailable');
+    });
+    const active = new Set([...groups.values()].map((group) => group.sessionId));
+    const sessions = new Map(
+      catalog?.sessions.filter((s) => active.has(s.id)).map((s) => [s.id, s]),
+    );
+    for (const group of groups.values()) {
+      const id = group.sessionId!;
+      const session = sessions.get(id);
+      group.agent = session?.agent;
+      group.model = session?.model;
+      if (!group.agent || !group.model) {
+        // Offline sessions can still be configured by group, without assuming a model.
+        const cfg = await host.readSessionConfiguration?.(id).catch(() => {
+          host.log('debug', 'pier.succession.policy_configuration_unavailable', { sessionId: id });
+        });
+        group.agent = cfg?.session.agent ?? group.agent;
+        group.model = cfg?.replySelection?.model ?? cfg?.session.model ?? group.model;
+      }
+    }
+  }
+
+  const exempt = new Set(policy.exemptGroupIds);
+  if (admin) {
+    for (const groupId of new Set([...Object.keys(policy.groupOverrides), ...exempt])) {
+      if (groups.has(groupId)) continue;
+      const [latest] = await store.listProposals({ groupId, limit: 1 });
+      groups.set(groupId, {
+        groupId,
+        groupTitle: latest?.groupTitle.trim() || groupId,
+        active: false,
+      });
+    }
+  }
+  for (const group of groups.values()) {
+    const { mode, preset, calibrationStatus } = resolveSuccessionProfile(policy, group);
+    group.calibrationStatus = calibrationStatus;
+    group.effectivePreset = exempt.has(group.groupId) ? 'disabled' : preset;
+    group.effectiveMode =
+      group.effectivePreset === 'disabled'
+        ? 'disabled'
+        : !policy.autoEnabled && mode === 'auto'
+          ? 'remind_only'
+          : mode;
+  }
+  return groups;
 }
 
 export async function registerSuccessionServer(
@@ -128,9 +207,20 @@ export async function registerSuccessionServer(
           throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
         }
         const policy = await engine.getPolicy();
+        const groups = await readPolicyGroups(host, req, principal, policy, store);
+        const canEdit = principal.role === 'admin';
         return {
-          policy,
-          canEdit: principal.role === 'admin',
+          policy: canEdit
+            ? policy
+            : {
+                ...policy,
+                groupOverrides: Object.fromEntries(
+                  Object.entries(policy.groupOverrides).filter(([id]) => groups.has(id)),
+                ),
+                exemptGroupIds: policy.exemptGroupIds.filter((id) => groups.has(id)),
+              },
+          canEdit,
+          groups: [...groups.values()],
         };
       });
 
