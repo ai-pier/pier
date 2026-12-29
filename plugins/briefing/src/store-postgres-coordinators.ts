@@ -1,8 +1,12 @@
+import { randomUUID } from 'node:crypto';
+import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   createDefaultDigestState,
+  type BriefingAuditRecord,
   type BriefingCoordinator,
   type BriefingDigestState,
+  type BriefingMemoryEntry,
   type BriefingOwnerPrefs,
 } from './model.ts';
 import {
@@ -14,14 +18,24 @@ import {
   buildPostgresV3ToV4MigrationStatements,
   type PostgresBriefingV4Tables,
 } from './store-migrations-v4.ts';
-import { buildPostgresV4ToV5MigrationStatements } from './store-migrations-v5.ts';
 import {
+  buildPostgresV4ToV5MigrationStatements,
+  buildPostgresV5ToV6MigrationStatements,
+} from './store-migrations-v5.ts';
+import {
+  memoryCreateCandidateKey,
+  rowToAudit,
   rowToCoordinator,
   rowToDigestState,
+  rowToMemory,
   rowToOwnerPrefs,
+  type BriefingAuditRow,
   type BriefingCoordinatorRow,
   type BriefingDigestRow,
+  type BriefingMemoryRow,
   type BriefingOwnerPrefsRow,
+  type RecordAuditInput,
+  type UpsertMemoryInput,
 } from './store-schema.ts';
 
 export async function runPostgresBriefingMigrations(
@@ -88,6 +102,17 @@ export async function runPostgresBriefingMigrations(
     await tx.query(
       `INSERT INTO ${migrationsTable} (plugin_id, version, name)
        VALUES ('briefing', 5, '005_briefing_triage_queue_seq_idempotency')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  }
+
+  if (!versions.has(6)) {
+    for (const stmt of buildPostgresV5ToV6MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 6, '006_briefing_active_since_event_cursor')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   }
@@ -369,5 +394,95 @@ export class PostgresBriefingCoordinatorRepo {
       ],
     );
     return this.getDigestState(state.ownerId, coordinatorId);
+  }
+
+  async listMemories(ownerId: string, coordinatorId: string): Promise<BriefingMemoryEntry[]> {
+    const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.memories} WHERE owner_id = $1 AND coordinator_id = $2 ORDER BY updated_at DESC, key ASC`,
+      [ownerId, coordinatorId],
+    );
+    return res.rows.map(rowToMemory);
+  }
+
+  async upsertMemory(input: UpsertMemoryInput): Promise<BriefingMemoryEntry> {
+    const now = new Date().toISOString();
+    if (input.createOnly) {
+      for (let attempt = 0; attempt < 64; attempt += 1) {
+        const candidateKey = memoryCreateCandidateKey(input.key, attempt);
+        const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
+          `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+           ON CONFLICT (owner_id, coordinator_id, key) DO NOTHING RETURNING *`,
+          [
+            randomUUID(),
+            input.ownerId,
+            input.coordinatorId,
+            candidateKey,
+            input.title,
+            input.content,
+            input.updatedBy,
+            now,
+          ],
+        );
+        if (res.rows[0]) return rowToMemory(res.rows[0]);
+      }
+      throw new PierError('conflict', 'Unable to allocate a unique memory key.', 409);
+    }
+    const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
+      `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+       ON CONFLICT (owner_id, coordinator_id, key) DO UPDATE SET
+         title = EXCLUDED.title, content = EXCLUDED.content, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at RETURNING *`,
+      [
+        randomUUID(),
+        input.ownerId,
+        input.coordinatorId,
+        input.key,
+        input.title,
+        input.content,
+        input.updatedBy,
+        now,
+      ],
+    );
+    return rowToMemory(res.rows[0]!);
+  }
+
+  async deleteMemory(ownerId: string, coordinatorId: string, key: string): Promise<boolean> {
+    const res = await this.db.query(
+      `DELETE FROM ${this.t.memories} WHERE owner_id = $1 AND coordinator_id = $2 AND key = $3`,
+      [ownerId, coordinatorId, key],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async recordAudit(input: RecordAuditInput): Promise<BriefingAuditRecord> {
+    const res = await this.db.query<BriefingAuditRow & Record<string, unknown>>(
+      `INSERT INTO ${this.t.audits} (id, owner_id, coordinator_id, session_id, session_title, action, summary, request_id, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [
+        randomUUID(),
+        input.ownerId,
+        input.coordinatorId,
+        input.sessionId ?? null,
+        input.sessionTitle ?? null,
+        input.action,
+        input.summary,
+        input.requestId ?? null,
+        new Date().toISOString(),
+      ],
+    );
+    return rowToAudit(res.rows[0]!);
+  }
+
+  async listAudits(
+    ownerId: string,
+    coordinatorId: string,
+    limit = 50,
+  ): Promise<BriefingAuditRecord[]> {
+    const res = await this.db.query<BriefingAuditRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.audits} WHERE owner_id = $1 AND coordinator_id = $2 ORDER BY created_at DESC LIMIT $3`,
+      [ownerId, coordinatorId, Math.max(1, Math.min(200, limit))],
+    );
+    return res.rows.map(rowToAudit);
   }
 }

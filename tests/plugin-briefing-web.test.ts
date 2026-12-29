@@ -496,27 +496,34 @@ test(
     );
     await desktop.keyboard.press('Escape');
 
-    // Secret blocking must still block before calling openNewSession in default "New session" mode
+    // Secret blocking must block BOTH SDK tokens (sk-proj-...) AND generic token=/--token credentials before openNewSession
     const homeCmdInput = desktop.getByTestId('briefing-home-command-bar-input');
     const homeCmdSubmit = desktop.getByTestId('briefing-home-command-bar-submit');
-    await homeCmdInput.fill('把 API Key sk-proj-1234567890abcdef1234567890abcdef 写进收件箱配置');
-    await homeCmdSubmit.click();
-    await desktop
-      .locator('[data-testid="briefing-home-command-bar"] .pier-briefing-form-error')
-      .waitFor({ state: 'visible' });
-    assert.equal(
-      await desktop.getByTestId('home-composer').count(),
-      0,
-      'Secret-blocked submission must not call openNewSession',
-    );
-    assert.equal(
-      await assistToast.count(),
-      0,
-      'Secret-blocked submission must not call configureWithCoordinator',
-    );
-    assert.equal(delivered.length, 0);
+    for (const leakyInput of [
+      '把 API Key sk-proj-1234567890abcdef1234567890abcdef 写进收件箱配置',
+      '帮我用 token=abc12345secret 配置连接',
+      '执行 --token my_secret_token_99 完成同步',
+    ]) {
+      await homeCmdInput.fill(leakyInput);
+      await homeCmdSubmit.click();
+      await desktop
+        .locator('[data-testid="briefing-home-command-bar"] .pier-briefing-form-error')
+        .waitFor({ state: 'visible' });
+      assert.equal(
+        await desktop.getByTestId('home-composer').count(),
+        0,
+        `Secret-blocked submission must not call openNewSession (${leakyInput})`,
+      );
+      assert.equal(
+        await assistToast.count(),
+        0,
+        'Secret-blocked submission must not call configureWithCoordinator',
+      );
+      assert.equal(delivered.length, 0);
+    }
 
-    // Default direct submit opens a new MCP-enabled session (0 calls to configureWithCoordinator)
+    // Default direct submit (with natural language "token 预算" & "max tokens: 4096" — zero false positive!)
+    // opens a new MCP-enabled session (0 calls to configureWithCoordinator)
     const homePrompt = desktop.getByTestId('home-prompt');
     const readHomePromptText = async () =>
       homePrompt.evaluate((el) =>
@@ -524,7 +531,9 @@ test(
           ? el.value
           : (el.textContent ?? ''),
       );
-    await homeCmdInput.fill('只收 AI Pier 仓库的紧急阻塞消息');
+    await homeCmdInput.fill(
+      '只收 AI Pier 仓库的紧急阻塞消息，注意控制 token 预算（max tokens: 4096）',
+    );
     await homeCmdSubmit.click();
     await desktop.getByTestId('home-composer').waitFor({ state: 'visible' });
     await desktop.getByTestId('home-env-mcp-badge').waitFor({ state: 'visible' });
@@ -952,5 +961,497 @@ test(
     await mobile.close();
 
     assert.deepEqual(errors, [], `Unexpected browser errors:\n${errors.join('\n')}`);
+  },
+);
+
+test(
+  'plugin-briefing R1 Web host contract: P1-8 no silent fallback without openNewSession, P1-10 stale badge response guard, P2-1 explicit deviceId="" + standalone, P2-2 stable event subscription',
+  { timeout: 60_000 },
+  async (t) => {
+    const { readFile } = await import('node:fs/promises');
+    const bundleSource = await readFile(resolve('plugins/briefing/dist/web/entry.js'), 'utf8');
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    page.setDefaultTimeout(8000);
+    await page.setContent(
+      '<!doctype html><html><body><div id="mount-a"></div><div id="mount-b"></div></body></html>',
+    );
+    await page.addScriptTag({
+      type: 'module',
+      content: `
+        const blob = new Blob([${JSON.stringify(bundleSource)}], { type: 'text/javascript' });
+        const url = URL.createObjectURL(blob);
+        window.__briefingMod = await import(url);
+        URL.revokeObjectURL(url);
+      `,
+    });
+    await page.waitForFunction(() =>
+      Boolean((window as unknown as { __briefingMod?: unknown }).__briefingMod),
+    );
+
+    // Scenario 1 (P1-8): Host without openNewSession must disable default submit/presets and NEVER auto-route to configureWithCoordinator
+    const p18Result = await page.evaluate(async () => {
+      const mod = (window as unknown as { __briefingMod: { register(h: unknown): () => void } })
+        .__briefingMod;
+      const assistCalls: unknown[] = [];
+      let registeredView: {
+        mount(el: HTMLElement, ctx: unknown): { dispose(): void };
+      } | null = null;
+      const state = {
+        sessions: [
+          {
+            id: 'local-1',
+            nativeId: 'local-1',
+            agent: 'codex',
+            title: 'Explicit Local Session',
+            cwd: '/tmp',
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+            archived: false,
+          },
+        ],
+        runtimes: [],
+        devices: [],
+        principalRole: 'admin',
+        catalogRevision: 1,
+      };
+      const emptyStatus = {
+        ownerId: 'admin',
+        overviewEnabled: true,
+        counts: {
+          actionNeeded: 0,
+          review: 0,
+          filtered: 0,
+          autoHandled: 0,
+          done: 0,
+          snoozed: 0,
+          pendingTriage: 0,
+          urgent: 0,
+          failed: 0,
+          digest: 0,
+          actionable: 0,
+        },
+        deterministicCounts: {
+          actionNeeded: 0,
+          review: 0,
+          filtered: 0,
+          autoHandled: 0,
+          done: 0,
+          snoozed: 0,
+          pendingTriage: 0,
+          urgent: 0,
+          failed: 0,
+          digest: 0,
+          actionable: 0,
+        },
+        config: {
+          ownerId: 'admin',
+          enabled: true,
+          deterministicOnly: false,
+          defaultPrompt: '',
+          debounceSeconds: 10,
+          maxWaitSeconds: 30,
+          maxBatchSize: 10,
+          allowAutoReply: false,
+          morningEnabled: false,
+          morningTime: '09:30',
+          eveningEnabled: false,
+          eveningTime: '21:30',
+          timezone: 'UTC',
+          notifyDigestEnabled: false,
+          updatedAt: new Date().toISOString(),
+        },
+        digest: {
+          ownerId: 'admin',
+          status: 'idle',
+          consecutiveFailures: 0,
+          pendingBufferCount: 0,
+          updatedAt: new Date().toISOString(),
+        },
+        queue: {
+          state: 'idle',
+          queuedCount: 0,
+          processingCount: 0,
+          failedCount: 0,
+          debounceSeconds: 10,
+          maxWaitSeconds: 30,
+          maxBatchSize: 10,
+        },
+        coordinators: [],
+        onboardingHint: {
+          shouldShow: false,
+          dismissed: false,
+          waitingCount: 0,
+          waitingSessionCount: 0,
+          oldestWaitingMs: 0,
+          thresholdMs: 1000,
+        },
+        availableGroups: [],
+        hasTopologyProvider: false,
+        defaultPromptTemplate: '',
+      };
+      const client = {
+        async request(path: string) {
+          if (path.includes('/status')) return emptyStatus;
+          if (path.includes('/items')) return { items: [] };
+          if (path.includes('/rules')) return { rules: [] };
+          return { memories: [], audits: [] };
+        },
+      };
+      const host = {
+        request: client.request,
+        getState: () => state,
+        subscribe: () => () => {},
+        selectSession() {},
+        refreshCatalog() {},
+        invalidate() {},
+        invalidateSidePaneTabs() {},
+        registerSlot: () => () => {},
+        registerSidePaneTab: () => () => {},
+        openSidePaneTab() {},
+        registerWorkspaceView(v: typeof registeredView) {
+          registeredView = v;
+          return () => {};
+        },
+        openWorkspaceView() {},
+        registerCommand: () => () => {},
+        appendComposerContext: async () => {},
+        configureWithCoordinator: async (req: unknown) => {
+          assistCalls.push(req);
+          return { outcome: 'routed' };
+        },
+      };
+      const disposePlugin = mod.register(host);
+      const container = document.getElementById('mount-a')!;
+      const mounted = registeredView!.mount(container, {
+        client,
+        locale: 'zh',
+        theme: 'light',
+        selectSession() {},
+        openSidePaneTab() {},
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      (
+        container.querySelector('[data-testid="briefing-assist-toggle-btn"]') as HTMLButtonElement
+      ).click();
+      await new Promise((r) => setTimeout(r, 50));
+      const input = container.querySelector(
+        '[data-testid="briefing-home-command-bar-input"]',
+      ) as HTMLInputElement;
+      const submitBtn = container.querySelector(
+        '[data-testid="briefing-home-command-bar-submit"]',
+      ) as HTMLButtonElement;
+      const hint = container.querySelector(
+        '[data-testid="briefing-home-command-bar-target-required"]',
+      );
+      const toggleTextBefore =
+        container.querySelector('[data-testid="briefing-home-command-bar-target-toggle"]')
+          ?.textContent ?? '';
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, '配置只收高优消息');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 30));
+      const disabledBeforePick = submitBtn.disabled;
+      submitBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+      const callsBeforePick = assistCalls.length;
+
+      // Manually select Explicit Local Session -> submit becomes enabled & routes with targetSessionId
+      (
+        container.querySelector(
+          '[data-testid="briefing-home-command-bar-target-toggle"]',
+        ) as HTMLButtonElement
+      ).click();
+      await new Promise((r) => setTimeout(r, 30));
+      (
+        container.querySelector(
+          '[data-testid="briefing-home-command-bar-target-local-1"]',
+        ) as HTMLButtonElement
+      ).click();
+      await new Promise((r) => setTimeout(r, 30));
+      const disabledAfterPick = submitBtn.disabled;
+      submitBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      mounted.dispose();
+      disposePlugin();
+      return {
+        hasHint: Boolean(hint),
+        toggleTextBefore,
+        disabledBeforePick,
+        callsBeforePick,
+        disabledAfterPick,
+        assistCalls,
+      };
+    });
+
+    assert.equal(p18Result.hasHint, true, 'P1-8: Must show manual session selection guidance');
+    assert.match(p18Result.toggleTextBefore, /请选择会话/);
+    assert.equal(
+      p18Result.disabledBeforePick,
+      true,
+      'P1-8: Default submit must be disabled without openNewSession',
+    );
+    assert.equal(
+      p18Result.callsBeforePick,
+      0,
+      'P1-8: Must never auto-route to configureWithCoordinator',
+    );
+    assert.equal(p18Result.disabledAfterPick, false);
+    assert.equal(p18Result.assistCalls.length, 1);
+    assert.equal(
+      (p18Result.assistCalls[0] as { targetSessionId?: string }).targetSessionId,
+      'local-1',
+    );
+
+    // Scenario 2 (P1-10 + P2-1 + P2-2): Stale badge response guard, explicit deviceId:"" + standalone:true, stable onEvent subscription across re-renders
+    const p2Result = await page.evaluate(async () => {
+      const mod = (window as unknown as { __briefingMod: { register(h: unknown): () => void } })
+        .__briefingMod;
+      const openCalls: unknown[] = [];
+      const hostListeners = new Set<() => void>();
+      const eventListeners = new Set<(ev: unknown) => void>();
+      let viewEventSubscribeCount = 0;
+      let statusFetchCount = 0;
+      let resolveSlowStatus!: (v: unknown) => void;
+      let slowIssued = false;
+      let registeredView: {
+        getBadgeCount(): number;
+        mount(el: HTMLElement, ctx: unknown): { dispose(): void };
+      } | null = null;
+      let rev = 1;
+      const makeStatus = (actionNeeded: number) => ({
+        ownerId: 'admin',
+        overviewEnabled: true,
+        counts: {
+          actionNeeded,
+          review: 0,
+          filtered: 0,
+          autoHandled: 0,
+          done: 0,
+          snoozed: 0,
+          pendingTriage: 0,
+          urgent: actionNeeded,
+          failed: 0,
+          digest: 0,
+          actionable: actionNeeded,
+        },
+        deterministicCounts: {
+          actionNeeded: 0,
+          review: 0,
+          filtered: 0,
+          autoHandled: 0,
+          done: 0,
+          snoozed: 0,
+          pendingTriage: 0,
+          urgent: 0,
+          failed: 0,
+          digest: 0,
+          actionable: 0,
+        },
+        config: {
+          ownerId: 'admin',
+          enabled: true,
+          deterministicOnly: false,
+          defaultPrompt: '',
+          debounceSeconds: 10,
+          maxWaitSeconds: 30,
+          maxBatchSize: 10,
+          allowAutoReply: false,
+          morningEnabled: false,
+          morningTime: '09:30',
+          eveningEnabled: false,
+          eveningTime: '21:30',
+          timezone: 'UTC',
+          notifyDigestEnabled: false,
+          updatedAt: new Date().toISOString(),
+        },
+        digest: {
+          ownerId: 'admin',
+          status: 'idle',
+          consecutiveFailures: 0,
+          pendingBufferCount: 0,
+          updatedAt: new Date().toISOString(),
+        },
+        queue: {
+          state: 'idle',
+          queuedCount: 0,
+          processingCount: 0,
+          failedCount: 0,
+          debounceSeconds: 10,
+          maxWaitSeconds: 30,
+          maxBatchSize: 10,
+        },
+        coordinators: [],
+        onboardingHint: {
+          shouldShow: false,
+          dismissed: false,
+          waitingCount: 0,
+          waitingSessionCount: 0,
+          oldestWaitingMs: 0,
+          thresholdMs: 1000,
+        },
+        availableGroups: [],
+        hasTopologyProvider: false,
+        defaultPromptTemplate: '',
+      });
+
+      const host = {
+        async request(path: string) {
+          if (path.includes('/status')) {
+            statusFetchCount += 1;
+            if (statusFetchCount === 2 && !slowIssued) {
+              slowIssued = true;
+              return new Promise((r) => {
+                resolveSlowStatus = r;
+              });
+            }
+            if (statusFetchCount === 3) return makeStatus(2);
+            return makeStatus(1);
+          }
+          return { items: [], rules: [], memories: [], audits: [] };
+        },
+        getState: () => ({
+          sessions: [],
+          runtimes: [],
+          devices: [],
+          principalRole: 'admin',
+          catalogRevision: rev,
+        }),
+        subscribe(fn: () => void) {
+          hostListeners.add(fn);
+          return () => hostListeners.delete(fn);
+        },
+        onEvent(fn: (ev: unknown) => void) {
+          eventListeners.add(fn);
+          if (registeredView) viewEventSubscribeCount += 1;
+          return () => eventListeners.delete(fn);
+        },
+        openNewSession(opts: unknown) {
+          openCalls.push(opts);
+        },
+        selectSession() {},
+        refreshCatalog() {},
+        invalidate() {},
+        invalidateSidePaneTabs() {},
+        registerSlot: () => () => {},
+        registerSidePaneTab: () => () => {},
+        openSidePaneTab() {},
+        registerWorkspaceView(v: typeof registeredView) {
+          registeredView = v;
+          return () => {};
+        },
+        openWorkspaceView() {},
+        registerCommand: () => () => {},
+        appendComposerContext: async () => {},
+      };
+
+      const disposePlugin = mod.register(host);
+      await new Promise((r) => setTimeout(r, 30));
+      // Trigger slow poll #2 (will later resolve with stale badge=9)
+      rev = 2;
+      for (const fn of hostListeners) fn();
+      await new Promise((r) => setTimeout(r, 10));
+      // Trigger newer fast poll #3 (resolves immediately with badge=2)
+      rev = 3;
+      for (const fn of hostListeners) fn();
+      await new Promise((r) => setTimeout(r, 30));
+      const badgeBeforeSlowResolves = registeredView!.getBadgeCount();
+      // Now resolve older slow poll #2 with stale badge=9 -> MUST be ignored by statusSeq guard!
+      resolveSlowStatus(makeStatus(9));
+      await new Promise((r) => setTimeout(r, 30));
+      const badgeAfterSlowResolves = registeredView!.getBadgeCount();
+
+      // Mount view & verify P2-1 (deviceId: '' + standalone: true) and P2-2 (stable onEvent across re-renders)
+      let viewRefreshCount = 0;
+      const viewClient = {
+        async request(path: string) {
+          if (path.includes('/status')) {
+            viewRefreshCount += 1;
+            return makeStatus(2);
+          }
+          return { items: [], rules: [], memories: [], audits: [] };
+        },
+      };
+      const container = document.getElementById('mount-b')!;
+      const mounted = registeredView!.mount(container, {
+        client: viewClient,
+        locale: 'zh',
+        theme: 'light',
+        selectSession() {},
+        openSidePaneTab() {},
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const viewRefreshAfterMount = viewRefreshCount;
+
+      // Emit read_cursors update, then trigger 3 host re-renders WITHIN the 120ms debounce window!
+      for (const fn of eventListeners) {
+        fn({
+          type: 'session.read_cursors.updated',
+          sessionId: 's1',
+          cursor: 0,
+          agent: 'pier',
+          source: 'snapshot',
+          observedAt: new Date().toISOString(),
+        });
+      }
+      for (let i = 0; i < 3; i += 1) {
+        for (const fn of hostListeners) fn();
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      const viewRefreshAfterReadCursor = viewRefreshCount;
+
+      // Click assist toggle & preset -> inspect openNewSession options (P2-1)
+      (
+        container.querySelector('[data-testid="briefing-assist-toggle-btn"]') as HTMLButtonElement
+      ).click();
+      await new Promise((r) => setTimeout(r, 40));
+      (container.querySelector('[data-preset-id="by-project-cwd"]') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      mounted.dispose();
+      disposePlugin();
+      return {
+        badgeBeforeSlowResolves,
+        badgeAfterSlowResolves,
+        viewEventSubscribeCount,
+        viewRefreshDelta: viewRefreshAfterReadCursor - viewRefreshAfterMount,
+        openCalls,
+      };
+    });
+
+    assert.equal(p2Result.badgeBeforeSlowResolves, 2);
+    assert.equal(
+      p2Result.badgeAfterSlowResolves,
+      2,
+      'P1-10: Stale slow /status response must NOT overwrite newer badge count',
+    );
+    assert.equal(
+      p2Result.viewEventSubscribeCount,
+      1,
+      'P2-2: BriefingView must subscribe to onEvent once without re-subscribing on re-renders',
+    );
+    assert.ok(
+      p2Result.viewRefreshDelta >= 1,
+      'P2-2: Re-renders during 120ms debounce window must NOT cancel read_cursors refresh timer',
+    );
+    assert.equal(p2Result.openCalls.length, 1);
+    const openArg = p2Result.openCalls[0] as {
+      deviceId?: string;
+      enableMcp?: boolean;
+      standalone?: boolean;
+      titleHint?: string;
+      initialText?: string;
+    };
+    assert.equal(openArg.deviceId, '', 'P2-1: openNewSession must explicitly pass deviceId: ""');
+    assert.equal(openArg.enableMcp, true);
+    assert.equal(openArg.standalone, true, 'P2-1: openNewSession should pass standalone: true');
+    assert.equal(openArg.titleHint, '总览配置助手');
+    assert.match(openArg.initialText ?? '', /pier-briefing/);
   },
 );

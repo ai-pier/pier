@@ -1,6 +1,49 @@
-import { briefingLimits, type BriefingTriageQueueEntry } from './model.ts';
+import {
+  briefingLimits,
+  createDefaultBriefingCoordinator,
+  parseDirectTargetSessionId,
+  type BriefingCoordinator,
+  type BriefingTriageQueueEntry,
+} from './model.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 import type { StaleDispatchReconcileResult } from './triage-queue.ts';
+
+/**
+ * Resolves execution target configuration for either a persisted Coordinator instance
+ * or a direct rule-override target session (`session:<sessionId>`).
+ */
+export async function resolveTriageExecutionCoordinator(
+  store: BriefingStoreLike,
+  ownerId: string,
+  coordinatorId: string,
+  now: () => number,
+): Promise<BriefingCoordinator | undefined> {
+  if (!coordinatorId) return undefined;
+  const directSessionId = parseDirectTargetSessionId(coordinatorId);
+  if (directSessionId) {
+    const prefs = await store.getOwnerPrefs(ownerId);
+    const base =
+      (prefs.defaultCoordinatorId
+        ? await store.getCoordinator(ownerId, prefs.defaultCoordinatorId)
+        : undefined) ??
+      (await store.listCoordinators(ownerId))[0] ??
+      createDefaultBriefingCoordinator({
+        id: coordinatorId,
+        ownerId,
+        name: '定向处理会话',
+        nowIso: new Date(now()).toISOString(),
+      });
+    return {
+      ...base,
+      id: coordinatorId,
+      name: base.name || '定向处理会话',
+      enabled: true,
+      deterministicOnly: false,
+      coordinatorSessionId: directSessionId,
+    };
+  }
+  return store.getCoordinator(ownerId, coordinatorId);
+}
 
 export async function recoverStaleTriageQueueEntries(input: {
   store: BriefingStoreLike;
@@ -67,6 +110,7 @@ export async function recoverStaleTriageQueueEntries(input: {
           await store.updateItemTriage(first.ownerId, entry.itemId, {
             triageStatus: 'failed',
             triageError: msg,
+            onlyIfActive: true,
           });
         }
       }
@@ -81,6 +125,7 @@ export async function recoverStaleTriageQueueEntries(input: {
     await store.updateItemTriage(failed.ownerId, failed.itemId, {
       triageStatus: 'failed',
       triageError: '重启恢复后超过最大重试次数，请点击重试分拣。',
+      onlyIfActive: true,
     });
   }
 }

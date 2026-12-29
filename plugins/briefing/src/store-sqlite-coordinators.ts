@@ -15,7 +15,10 @@ import {
   SQLITE_V2_SCHEMA_SQL,
 } from './store-migrations.ts';
 import { SQLITE_MIGRATE_V3_TO_V4_STATEMENTS } from './store-migrations-v4.ts';
-import { SQLITE_MIGRATE_V4_TO_V5_STATEMENTS } from './store-migrations-v5.ts';
+import {
+  SQLITE_MIGRATE_V4_TO_V5_STATEMENTS,
+  SQLITE_MIGRATE_V5_TO_V6_STATEMENTS,
+} from './store-migrations-v5.ts';
 import {
   memoryCreateCandidateKey,
   rowToAudit,
@@ -90,6 +93,24 @@ export function initSqliteBriefingSchema(db: DatabaseSync): void {
       for (const stmt of SQLITE_MIGRATE_V4_TO_V5_STATEMENTS) {
         db.exec(stmt);
       }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  const itemColsV6 = db.prepare('PRAGMA table_info(briefing_items)').all() as Array<{
+    name?: string;
+  }>;
+  const hasActiveSince = itemColsV6.some((c) => c.name === 'active_since');
+  const hasEventCursor = itemColsV6.some((c) => c.name === 'event_cursor');
+  if (!hasActiveSince || !hasEventCursor) {
+    db.exec('BEGIN');
+    try {
+      if (!hasActiveSince) db.exec(SQLITE_MIGRATE_V5_TO_V6_STATEMENTS[0]!);
+      if (!hasEventCursor) db.exec(SQLITE_MIGRATE_V5_TO_V6_STATEMENTS[1]!);
+      db.exec(SQLITE_MIGRATE_V5_TO_V6_STATEMENTS[2]!);
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');

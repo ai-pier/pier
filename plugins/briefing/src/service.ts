@@ -48,7 +48,8 @@ export class BriefingService {
     this.triageQueue = new TriageQueueRunner(
       store,
       {
-        reconcileBeforeDispatch: (ownerId) => this.stateSync.reconcileInboxState(ownerId),
+        reconcileBeforeDispatch: (ownerId) =>
+          this.stateSync.reconcileInboxState(ownerId, { requireFresh: true }),
         executeBatch: async (ctx) => {
           const res = await this.digestRunner.runTriageBatch({
             ownerId: ctx.ownerId,
@@ -436,14 +437,9 @@ export class BriefingService {
   }
 
   markReviewDone(request: unknown, coordinatorId?: string): Promise<{ updated: number }> {
-    return this.withOwner(request, 'write', async (ownerId) => {
-      const updated = await this.store.markReviewItemsDone(
-        ownerId,
-        coordinatorId ? [M.GLOBAL_COORDINATOR_ID, coordinatorId] : undefined,
-      );
-      if (updated > 0) this.host.notifyWorkspaceChange();
-      return { updated };
-    });
+    return this.withOwner(request, 'write', (o) =>
+      itemOps.markScopedReviewDone(this.itemDeps(), o, coordinatorId),
+    );
   }
 
   resolveItem(request: unknown, id: string, note?: string): Promise<M.BriefingItem> {

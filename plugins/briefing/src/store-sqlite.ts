@@ -31,6 +31,7 @@ import {
   type EnqueueTriageInput,
   type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
+  type MarkReviewItemsDoneResult,
   type RecordAuditInput,
   type ResolveItemsBySessionOptions,
   type SkipQueuedTriageBySessionOptions,
@@ -45,12 +46,14 @@ import {
 } from './store-sqlite-coordinators.ts';
 import { SqliteBriefingInboxRepo } from './store-sqlite-inbox.ts';
 import { SqliteBriefingItemsRepo } from './store-sqlite-items.ts';
+import { SqliteBriefingSyncRepo } from './store-sqlite-sync.ts';
 
 export class SqliteBriefingStore implements BriefingStoreLike {
   private readonly db: DatabaseSync;
   private readonly coords: SqliteBriefingCoordinatorRepo;
   private readonly items: SqliteBriefingItemsRepo;
   private readonly inbox: SqliteBriefingInboxRepo;
+  private readonly sync: SqliteBriefingSyncRepo;
   private closed = false;
 
   constructor(stateDir: string) {
@@ -64,6 +67,7 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.coords = new SqliteBriefingCoordinatorRepo(this.db);
     this.items = new SqliteBriefingItemsRepo(this.db);
     this.inbox = new SqliteBriefingInboxRepo(this.db);
+    this.sync = new SqliteBriefingSyncRepo(this.db, this.items, this.inbox);
   }
 
   private ensureOpen(): void {
@@ -151,6 +155,14 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.items.listItems(query);
   }
+  listActiveSessionIds(ownerId: string): string[] {
+    this.ensureOpen();
+    return this.items.listActiveSessionIds(ownerId);
+  }
+  listActiveItemsBySessionIds(ownerId: string, sessionIds: readonly string[]): BriefingItem[] {
+    this.ensureOpen();
+    return this.items.listActiveItemsBySessionIds(ownerId, sessionIds);
+  }
   updateItemStatus(
     ownerId: string,
     id: string,
@@ -182,7 +194,37 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.items.resolveItemsBySession(ownerId, sessionId, resolvedBy, options);
   }
-  markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): number {
+  resolveItemsByIds(
+    ownerId: string,
+    ids: readonly string[],
+    resolvedBy: string,
+    resolvedAt: string,
+  ): { resolved: number; skippedQueue: number } {
+    this.ensureOpen();
+    return this.sync.resolveItemsByIds(ownerId, ids, resolvedBy, resolvedAt);
+  }
+  progressSessionTurn(
+    ownerId: string,
+    sessionId: string,
+    newTurnId: string,
+    resolvedBy: string,
+    nowIso: string,
+    options?: { eventCursor?: number },
+  ): { resolved: number; skippedQueue: number } {
+    this.ensureOpen();
+    return this.sync.progressSessionTurn(
+      ownerId,
+      sessionId,
+      newTurnId,
+      resolvedBy,
+      nowIso,
+      options,
+    );
+  }
+  markReviewItemsDone(
+    ownerId: string,
+    coordinatorIds?: readonly string[],
+  ): MarkReviewItemsDoneResult {
     this.ensureOpen();
     return this.items.markReviewItemsDone(ownerId, coordinatorIds);
   }
@@ -203,30 +245,7 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     queueInput?: Omit<EnqueueTriageInput, 'itemId'>,
   ): IngestInboxMessageResult {
     this.ensureOpen();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const coordId = itemInput.coordinatorId ?? '';
-      const existing = this.items.getItemByDedupeKey(
-        itemInput.ownerId,
-        coordId,
-        itemInput.dedupeKey,
-      );
-      if (existing) {
-        this.db.exec('COMMIT');
-        return { inserted: false, item: existing };
-      }
-      const item = this.items.upsertItem(itemInput);
-      let queueEntry: BriefingTriageQueueEntry | undefined;
-      if (queueInput) {
-        const enq = this.inbox.enqueueTriageItem({ ...queueInput, itemId: item.id });
-        queueEntry = enq.entry;
-      }
-      this.db.exec('COMMIT');
-      return { inserted: true, item, ...(queueEntry && { queueEntry }) };
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    return this.sync.ingestInboxMessage(itemInput, queueInput);
   }
 
   listInboxRules(ownerId: string): InboxFilterRule[] {
@@ -340,9 +359,14 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.inbox.skipQueuedTriageBySession(ownerId, sessionId, nowIso, options);
   }
-  skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): number {
+  skipQueuedTriageByItem(
+    ownerId: string,
+    itemId: string,
+    nowIso: string,
+    options?: { onlyQueued?: boolean },
+  ): number {
     this.ensureOpen();
-    return this.inbox.skipQueuedTriageByItem(ownerId, itemId, nowIso);
+    return this.inbox.skipQueuedTriageByItem(ownerId, itemId, nowIso, options);
   }
   rebindUnassignedTriageQueue(
     ownerId: string,

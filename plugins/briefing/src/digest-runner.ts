@@ -377,6 +377,7 @@ export class BriefingDigestRunner {
         await this.store.updateItemTriage(ownerId, itemId, {
           triageStatus: 'failed',
           triageError: blockReason,
+          onlyIfActive: true,
         });
       }
       if (boundary.kind !== 'aborted' || boundary.code !== 'coordinator_not_found') {
@@ -413,6 +414,7 @@ export class BriefingDigestRunner {
           await this.store.updateItemTriage(ownerId, itemId, {
             triageStatus: 'failed',
             triageError: 'coordinator_scope_mismatch',
+            onlyIfActive: true,
           });
         }
       }
@@ -507,13 +509,14 @@ export class BriefingDigestRunner {
     let missedCount = 0;
     for (const item of allowedItems) {
       if (covered.has(item.id)) continue;
-      missedCount += 1;
-      await this.store.updateItemTriage(ownerId, item.id, {
+      const marked = await this.store.updateItemTriage(ownerId, item.id, {
         bucket: 'action_needed',
         priority: bucketToPriority('action_needed', item.reason === 'turn.failed'),
         triageStatus: 'failed',
         triageError: '总控未覆盖该条消息的分拣结果，已保底留在待处理区。',
+        onlyIfActive: true,
       });
+      if (marked) missedCount += 1;
     }
 
     const finishedIso = new Date().toISOString();

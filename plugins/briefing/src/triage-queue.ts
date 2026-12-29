@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
   briefingLimits,
-  createDefaultBriefingCoordinator,
   createDefaultQueueSnapshot,
   GLOBAL_COORDINATOR_ID,
   matchesCoordinatorScope,
@@ -12,7 +11,10 @@ import {
   type BriefingTriageQueueEntry,
 } from './model.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
-import { recoverStaleTriageQueueEntries } from './triage-queue-recovery.ts';
+import {
+  recoverStaleTriageQueueEntries,
+  resolveTriageExecutionCoordinator,
+} from './triage-queue-recovery.ts';
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const RETRY_BACKOFF_MS = [5_000, 15_000, 30_000] as const;
@@ -91,39 +93,11 @@ export class TriageQueueRunner {
     return `${ownerId}::${coordinatorId}`;
   }
 
-  /**
-   * Resolves execution target configuration for either a persisted Coordinator instance
-   * or a direct rule-override target session (`session:<sessionId>`).
-   */
-  async resolveExecutionCoordinator(
+  resolveExecutionCoordinator(
     ownerId: string,
     coordinatorId: string,
   ): Promise<BriefingCoordinator | undefined> {
-    if (!coordinatorId) return undefined;
-    const directSessionId = parseDirectTargetSessionId(coordinatorId);
-    if (directSessionId) {
-      const prefs = await this.store.getOwnerPrefs(ownerId);
-      const base =
-        (prefs.defaultCoordinatorId
-          ? await this.store.getCoordinator(ownerId, prefs.defaultCoordinatorId)
-          : undefined) ??
-        (await this.store.listCoordinators(ownerId))[0] ??
-        createDefaultBriefingCoordinator({
-          id: coordinatorId,
-          ownerId,
-          name: '定向处理会话',
-          nowIso: new Date(this.now()).toISOString(),
-        });
-      return {
-        ...base,
-        id: coordinatorId,
-        name: base.name || '定向处理会话',
-        enabled: true,
-        deterministicOnly: false,
-        coordinatorSessionId: directSessionId,
-      };
-    }
-    return this.store.getCoordinator(ownerId, coordinatorId);
+    return resolveTriageExecutionCoordinator(this.store, ownerId, coordinatorId, this.now);
   }
 
   async start(): Promise<void> {
@@ -286,6 +260,21 @@ export class TriageQueueRunner {
     this.timers.set(k, { timer, fireAtMs });
   }
 
+  private async markActiveItemsTriage(
+    ownerId: string,
+    itemIds: readonly string[],
+    triageStatus: 'queued' | 'triaging' | 'failed',
+    triageError: string | null,
+  ): Promise<void> {
+    for (const itemId of itemIds) {
+      await this.store.updateItemTriage(ownerId, itemId, {
+        triageStatus,
+        triageError,
+        onlyIfActive: true,
+      });
+    }
+  }
+
   private async drainOneBatch(
     ownerId: string,
     coordinatorId: string,
@@ -356,12 +345,12 @@ export class TriageQueueRunner {
           nowIso,
           nowIso,
         );
-        for (const entry of claimed) {
-          await this.store.updateItemTriage(ownerId, entry.itemId, {
-            triageStatus: 'failed',
-            triageError: blockReason,
-          });
-        }
+        await this.markActiveItemsTriage(
+          ownerId,
+          claimed.map((e) => e.itemId),
+          'failed',
+          blockReason,
+        );
         this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
         return { claimed: claimed.length, ok: false, error: blockReason };
       }
@@ -416,12 +405,12 @@ export class TriageQueueRunner {
           nowIso,
           nowIso,
         );
-        for (const itemId of scopeMismatchItemIds) {
-          await this.store.updateItemTriage(ownerId, itemId, {
-            triageStatus: 'failed',
-            triageError: 'coordinator_scope_mismatch',
-          });
-        }
+        await this.markActiveItemsTriage(
+          ownerId,
+          scopeMismatchItemIds,
+          'failed',
+          'coordinator_scope_mismatch',
+        );
       }
 
       if (activeEntries.length === 0) {
@@ -433,12 +422,12 @@ export class TriageQueueRunner {
         };
       }
 
-      for (const item of activeItems) {
-        await this.store.updateItemTriage(ownerId, item.id, {
-          triageStatus: 'triaging',
-          triageError: null,
-        });
-      }
+      await this.markActiveItemsTriage(
+        ownerId,
+        activeItems.map((i) => i.id),
+        'triaging',
+        null,
+      );
       this.lastBatchByKey.set(k, { batchId });
       this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
 
@@ -461,13 +450,13 @@ export class TriageQueueRunner {
           ts,
           ts,
         );
-        for (const entry of toFail) {
-          terminatedEarlyIds.add(entry.id);
-          await this.store.updateItemTriage(ownerId, entry.itemId, {
-            triageStatus: 'failed',
-            triageError: reason,
-          });
-        }
+        for (const entry of toFail) terminatedEarlyIds.add(entry.id);
+        await this.markActiveItemsTriage(
+          ownerId,
+          toFail.map((e) => e.itemId),
+          'failed',
+          reason,
+        );
         this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
       };
 
@@ -516,12 +505,12 @@ export class TriageQueueRunner {
             finishedIso,
             finishedIso,
           );
-          for (const entry of remainingEntries) {
-            await this.store.updateItemTriage(ownerId, entry.itemId, {
-              triageStatus: 'failed',
-              triageError: termErr,
-            });
-          }
+          await this.markActiveItemsTriage(
+            ownerId,
+            remainingEntries.map((e) => e.itemId),
+            'failed',
+            termErr,
+          );
         }
         this.lastBatchByKey.set(k, { batchId, lastError: termErr });
         this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
@@ -561,18 +550,8 @@ export class TriageQueueRunner {
         nextAvailableAt,
         finishedIso,
       );
-      for (const itemId of outcome.requeued) {
-        await this.store.updateItemTriage(ownerId, itemId, {
-          triageStatus: 'queued',
-          triageError: errMsg,
-        });
-      }
-      for (const itemId of outcome.failed) {
-        await this.store.updateItemTriage(ownerId, itemId, {
-          triageStatus: 'failed',
-          triageError: errMsg,
-        });
-      }
+      await this.markActiveItemsTriage(ownerId, outcome.requeued, 'queued', errMsg);
+      await this.markActiveItemsTriage(ownerId, outcome.failed, 'failed', errMsg);
       this.lastBatchByKey.set(k, { batchId, lastError: errMsg });
       this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
       return { claimed: activeEntries.length, ok: false, error: errMsg };

@@ -46,6 +46,10 @@ export interface UpsertBriefingItemInput {
   triageError?: string | null;
   suggestedOptions?: readonly string[];
   recommendedAction?: string;
+  activeSince?: string;
+  eventCursor?: number;
+  eventAt?: string;
+  supersedeEarlierTurns?: boolean;
   metadata?: Record<string, unknown>;
   reopenIfClosed?: boolean;
 }
@@ -62,6 +66,9 @@ export interface UpdateItemTriagePatch {
   status?: BriefingItemStatus;
   resolvedAt?: string | null;
   resolvedBy?: string | null;
+  activeSince?: string | null;
+  /** Atomic guard: only apply the update when the item is still open or snoozed. */
+  onlyIfActive?: boolean;
 }
 
 export interface ListBriefingItemsQuery {
@@ -169,13 +176,17 @@ export interface ResolveItemsBySessionOptions {
   reasons?: readonly string[];
   onlySource?: BriefingSource;
   excludeTurnId?: string;
-  upToIso?: string;
   resolvedAt?: string;
 }
 
 export interface SkipQueuedTriageBySessionOptions {
   excludeTurnId?: string;
-  upToIso?: string;
+}
+
+export interface MarkReviewItemsDoneResult {
+  updated: number;
+  sessionIds: string[];
+  itemIds: string[];
 }
 
 export interface BriefingStoreLike {
@@ -207,6 +218,11 @@ export interface BriefingStoreLike {
     dedupeKey: string,
   ): MaybePromise<BriefingItem | undefined>;
   listItems(query: ListBriefingItemsQuery): MaybePromise<BriefingItem[]>;
+  listActiveSessionIds(ownerId: string): MaybePromise<string[]>;
+  listActiveItemsBySessionIds(
+    ownerId: string,
+    sessionIds: readonly string[],
+  ): MaybePromise<BriefingItem[]>;
   updateItemStatus(
     ownerId: string,
     id: string,
@@ -229,7 +245,24 @@ export interface BriefingStoreLike {
     resolvedBy: string,
     options?: ResolveItemsBySessionOptions,
   ): MaybePromise<number>;
-  markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): MaybePromise<number>;
+  resolveItemsByIds(
+    ownerId: string,
+    ids: readonly string[],
+    resolvedBy: string,
+    resolvedAt: string,
+  ): MaybePromise<{ resolved: number; skippedQueue: number }>;
+  progressSessionTurn(
+    ownerId: string,
+    sessionId: string,
+    newTurnId: string,
+    resolvedBy: string,
+    nowIso: string,
+    options?: { eventCursor?: number },
+  ): MaybePromise<{ resolved: number; skippedQueue: number }>;
+  markReviewItemsDone(
+    ownerId: string,
+    coordinatorIds?: readonly string[],
+  ): MaybePromise<MarkReviewItemsDoneResult>;
   wakeSnoozedItems(ownerId: string, nowIso: string): MaybePromise<number>;
   countItems(ownerId: string, options?: { source?: BriefingSource }): MaybePromise<BriefingCounts>;
   countItemsScoped(query: CountBriefingItemsQuery): MaybePromise<BriefingCounts>;
@@ -293,7 +326,12 @@ export interface BriefingStoreLike {
     nowIso: string,
     options?: SkipQueuedTriageBySessionOptions,
   ): MaybePromise<number>;
-  skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): MaybePromise<number>;
+  skipQueuedTriageByItem(
+    ownerId: string,
+    itemId: string,
+    nowIso: string,
+    options?: { onlyQueued?: boolean },
+  ): MaybePromise<number>;
   rebindUnassignedTriageQueue(
     ownerId: string,
     targetCoordinatorId: string,
@@ -432,6 +470,8 @@ export interface BriefingItemRow {
   resolved_at: string | null;
   resolved_by: string | null;
   last_request_id: string | null;
+  active_since?: string | null;
+  event_cursor?: number | string | null;
   metadata_json: string | null;
   created_at: string;
   updated_at: string;

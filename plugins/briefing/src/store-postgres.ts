@@ -25,22 +25,19 @@ import {
 } from './store-postgres-coordinators.ts';
 import { PostgresBriefingInboxRepo } from './store-postgres-inbox.ts';
 import { PostgresBriefingItemsRepo } from './store-postgres-items.ts';
+import { PostgresBriefingSyncRepo } from './store-postgres-sync.ts';
 import {
-  memoryCreateCandidateKey,
-  rowToAudit,
   rowToBuffer,
-  rowToMemory,
   rowToWatermark,
   type AppendBufferInput,
-  type BriefingAuditRow,
   type BriefingBufferRow,
-  type BriefingMemoryRow,
   type BriefingStoreLike,
   type BriefingWatermarkRow,
   type CountBriefingItemsQuery,
   type EnqueueTriageInput,
   type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
+  type MarkReviewItemsDoneResult,
   type RecordAuditInput,
   type ResolveItemsBySessionOptions,
   type SkipQueuedTriageBySessionOptions,
@@ -77,6 +74,7 @@ export class PostgresBriefingStore implements BriefingStoreLike {
   private readonly coords: PostgresBriefingCoordinatorRepo;
   private readonly items: PostgresBriefingItemsRepo;
   private readonly inbox: PostgresBriefingInboxRepo;
+  private readonly sync: PostgresBriefingSyncRepo;
   private initialized = false;
   private closed = false;
 
@@ -100,6 +98,7 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.coords = new PostgresBriefingCoordinatorRepo(db, this.t);
     this.items = new PostgresBriefingItemsRepo(db, this.t);
     this.inbox = new PostgresBriefingInboxRepo(db, this.t);
+    this.sync = new PostgresBriefingSyncRepo(db, this.t);
   }
 
   private ensureOpen(): void {
@@ -202,6 +201,17 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.items.listItems(query);
   }
+  listActiveSessionIds(ownerId: string): Promise<string[]> {
+    this.ensureOpen();
+    return this.items.listActiveSessionIds(ownerId);
+  }
+  listActiveItemsBySessionIds(
+    ownerId: string,
+    sessionIds: readonly string[],
+  ): Promise<BriefingItem[]> {
+    this.ensureOpen();
+    return this.items.listActiveItemsBySessionIds(ownerId, sessionIds);
+  }
   updateItemStatus(
     ownerId: string,
     id: string,
@@ -233,7 +243,37 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.items.resolveItemsBySession(ownerId, sessionId, resolvedBy, options);
   }
-  markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): Promise<number> {
+  resolveItemsByIds(
+    ownerId: string,
+    ids: readonly string[],
+    resolvedBy: string,
+    resolvedAt: string,
+  ): Promise<{ resolved: number; skippedQueue: number }> {
+    this.ensureOpen();
+    return this.sync.resolveItemsByIds(ownerId, ids, resolvedBy, resolvedAt);
+  }
+  progressSessionTurn(
+    ownerId: string,
+    sessionId: string,
+    newTurnId: string,
+    resolvedBy: string,
+    nowIso: string,
+    options?: { eventCursor?: number },
+  ): Promise<{ resolved: number; skippedQueue: number }> {
+    this.ensureOpen();
+    return this.sync.progressSessionTurn(
+      ownerId,
+      sessionId,
+      newTurnId,
+      resolvedBy,
+      nowIso,
+      options,
+    );
+  }
+  markReviewItemsDone(
+    ownerId: string,
+    coordinatorIds?: readonly string[],
+  ): Promise<MarkReviewItemsDoneResult> {
     this.ensureOpen();
     return this.items.markReviewItemsDone(ownerId, coordinatorIds);
   }
@@ -254,7 +294,7 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     queueInput?: Omit<EnqueueTriageInput, 'itemId'>,
   ): Promise<IngestInboxMessageResult> {
     this.ensureOpen();
-    return this.inbox.ingestInboxMessage(itemInput, queueInput);
+    return this.sync.ingestInboxMessage(itemInput, queueInput);
   }
 
   listInboxRules(ownerId: string): Promise<InboxFilterRule[]> {
@@ -367,9 +407,14 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.inbox.skipQueuedTriageBySession(ownerId, sessionId, nowIso, options);
   }
-  skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): Promise<number> {
+  skipQueuedTriageByItem(
+    ownerId: string,
+    itemId: string,
+    nowIso: string,
+    options?: { onlyQueued?: boolean },
+  ): Promise<number> {
     this.ensureOpen();
-    return this.inbox.skipQueuedTriageByItem(ownerId, itemId, nowIso);
+    return this.inbox.skipQueuedTriageByItem(ownerId, itemId, nowIso, options);
   }
   rebindUnassignedTriageQueue(
     ownerId: string,
@@ -498,98 +543,24 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     return res.rowCount ?? 0;
   }
 
-  async listMemories(ownerId: string, coordinatorId: string): Promise<BriefingMemoryEntry[]> {
+  listMemories(ownerId: string, coordinatorId: string): Promise<BriefingMemoryEntry[]> {
     this.ensureOpen();
-    const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
-      `SELECT * FROM ${this.t.memories} WHERE owner_id = $1 AND coordinator_id = $2 ORDER BY updated_at DESC, key ASC`,
-      [ownerId, coordinatorId],
-    );
-    return res.rows.map(rowToMemory);
+    return this.coords.listMemories(ownerId, coordinatorId);
   }
-
-  async upsertMemory(input: UpsertMemoryInput): Promise<BriefingMemoryEntry> {
+  upsertMemory(input: UpsertMemoryInput): Promise<BriefingMemoryEntry> {
     this.ensureOpen();
-    const now = new Date().toISOString();
-    if (input.createOnly) {
-      for (let attempt = 0; attempt < 64; attempt += 1) {
-        const candidateKey = memoryCreateCandidateKey(input.key, attempt);
-        const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
-          `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
-           ON CONFLICT (owner_id, coordinator_id, key) DO NOTHING RETURNING *`,
-          [
-            randomUUID(),
-            input.ownerId,
-            input.coordinatorId,
-            candidateKey,
-            input.title,
-            input.content,
-            input.updatedBy,
-            now,
-          ],
-        );
-        if (res.rows[0]) return rowToMemory(res.rows[0]);
-      }
-      throw new PierError('conflict', 'Unable to allocate a unique memory key.', 409);
-    }
-    const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
-      `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
-       ON CONFLICT (owner_id, coordinator_id, key) DO UPDATE SET
-         title = EXCLUDED.title, content = EXCLUDED.content, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at RETURNING *`,
-      [
-        randomUUID(),
-        input.ownerId,
-        input.coordinatorId,
-        input.key,
-        input.title,
-        input.content,
-        input.updatedBy,
-        now,
-      ],
-    );
-    return rowToMemory(res.rows[0]!);
+    return this.coords.upsertMemory(input);
   }
-
-  async deleteMemory(ownerId: string, coordinatorId: string, key: string): Promise<boolean> {
+  deleteMemory(ownerId: string, coordinatorId: string, key: string): Promise<boolean> {
     this.ensureOpen();
-    const res = await this.db.query(
-      `DELETE FROM ${this.t.memories} WHERE owner_id = $1 AND coordinator_id = $2 AND key = $3`,
-      [ownerId, coordinatorId, key],
-    );
-    return (res.rowCount ?? 0) > 0;
+    return this.coords.deleteMemory(ownerId, coordinatorId, key);
   }
-
-  async recordAudit(input: RecordAuditInput): Promise<BriefingAuditRecord> {
+  recordAudit(input: RecordAuditInput): Promise<BriefingAuditRecord> {
     this.ensureOpen();
-    const res = await this.db.query<BriefingAuditRow & Record<string, unknown>>(
-      `INSERT INTO ${this.t.audits} (id, owner_id, coordinator_id, session_id, session_title, action, summary, request_id, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-      [
-        randomUUID(),
-        input.ownerId,
-        input.coordinatorId,
-        input.sessionId ?? null,
-        input.sessionTitle ?? null,
-        input.action,
-        input.summary,
-        input.requestId ?? null,
-        new Date().toISOString(),
-      ],
-    );
-    return rowToAudit(res.rows[0]!);
+    return this.coords.recordAudit(input);
   }
-
-  async listAudits(
-    ownerId: string,
-    coordinatorId: string,
-    limit = 50,
-  ): Promise<BriefingAuditRecord[]> {
+  listAudits(ownerId: string, coordinatorId: string, limit = 50): Promise<BriefingAuditRecord[]> {
     this.ensureOpen();
-    const res = await this.db.query<BriefingAuditRow & Record<string, unknown>>(
-      `SELECT * FROM ${this.t.audits} WHERE owner_id = $1 AND coordinator_id = $2 ORDER BY created_at DESC LIMIT $3`,
-      [ownerId, coordinatorId, Math.max(1, Math.min(200, limit))],
-    );
-    return res.rows.map(rowToAudit);
+    return this.coords.listAudits(ownerId, coordinatorId, limit);
   }
 }

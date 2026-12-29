@@ -13,6 +13,7 @@ export function register(host: PierWebPluginHost) {
   let overviewEnabled = false;
   let onboardingHint: BriefingOnboardingHint | null = null;
   let lastCatalogRevision: number | undefined;
+  let statusSeq = 0;
   const stateListeners = new Set<() => void>();
 
   const notifyListeners = () => {
@@ -49,10 +50,15 @@ export function register(host: PierWebPluginHost) {
   };
 
   const pollStatus = () => {
+    const seq = ++statusSeq;
     void host
       .request<BriefingStatusSnapshot>('/api/plugins/briefing/status')
-      .then(applyStatus)
+      .then((snap) => {
+        if (seq !== statusSeq) return;
+        applyStatus(snap);
+      })
       .catch((err) => {
+        if (seq !== statusSeq) return;
         console.warn(
           '[pier.briefing] Background status poll failed:',
           err instanceof Error ? err.message : String(err),
@@ -61,6 +67,7 @@ export function register(host: PierWebPluginHost) {
   };
 
   const activateOverview = async (openAfter = true) => {
+    const seq = ++statusSeq;
     const snap = await host.request<BriefingStatusSnapshot>(
       '/api/plugins/briefing/onboarding/activate',
       {
@@ -69,11 +76,12 @@ export function register(host: PierWebPluginHost) {
         body: JSON.stringify({}),
       },
     );
-    applyStatus(snap);
+    if (seq === statusSeq) applyStatus(snap);
     if (openAfter) host.openWorkspaceView('briefing');
   };
 
   const setOverviewVisibility = async (enabled: boolean) => {
+    const seq = ++statusSeq;
     const snap = await host.request<BriefingStatusSnapshot>(
       '/api/plugins/briefing/onboarding/visibility',
       {
@@ -82,7 +90,7 @@ export function register(host: PierWebPluginHost) {
         body: JSON.stringify({ enabled }),
       },
     );
-    applyStatus(snap);
+    if (seq === statusSeq) applyStatus(snap);
   };
 
   let pollDebounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -186,6 +194,24 @@ export function register(host: PierWebPluginHost) {
       let currentState: PierWebState = host.getState();
       let disposed = false;
 
+      const stableOnSelectSession = (sessionId: string) => currentCtx.selectSession(sessionId);
+      const stableOnOpenSidePaneTab = (tabId: string) => currentCtx.openSidePaneTab(tabId);
+      const stableOnStatusChange = (snap: BriefingStatusSnapshot) => {
+        statusSeq += 1;
+        applyStatus(snap);
+      };
+      const stableOnAssist: PierWebPluginHost['configureWithCoordinator'] | undefined =
+        host.configureWithCoordinator
+          ? (request) => host.configureWithCoordinator!(request)
+          : undefined;
+      const stableOnOpenNewSession: PierWebPluginHost['openNewSession'] | undefined =
+        host.openNewSession ? (opts) => host.openNewSession(opts) : undefined;
+      const stableOnEvent: PierWebPluginHost['onEvent'] | undefined = host.onEvent
+        ? (listener) => host.onEvent!(listener)
+        : initialCtx.onEvent
+          ? (listener) => (currentCtx.onEvent ?? initialCtx.onEvent)!(listener)
+          : undefined;
+
       const render = () => {
         if (disposed) return;
         root.render(
@@ -198,17 +224,13 @@ export function register(host: PierWebPluginHost) {
             devices={currentState.devices}
             principalRole={currentState.principalRole}
             catalogRevision={currentState.catalogRevision}
-            onSelectSession={(sessionId) => currentCtx.selectSession(sessionId)}
-            onOpenSidePaneTab={(tabId) => currentCtx.openSidePaneTab(tabId)}
+            onSelectSession={stableOnSelectSession}
+            onOpenSidePaneTab={stableOnOpenSidePaneTab}
             onBadgeCountChange={updateBadge}
-            onStatusChange={applyStatus}
-            onAssist={
-              host.configureWithCoordinator
-                ? (request) => host.configureWithCoordinator!(request)
-                : undefined
-            }
-            onOpenNewSession={host.openNewSession ? (opts) => host.openNewSession(opts) : undefined}
-            onEvent={host.onEvent ? (listener) => host.onEvent!(listener) : currentCtx.onEvent}
+            onStatusChange={stableOnStatusChange}
+            onAssist={stableOnAssist}
+            onOpenNewSession={stableOnOpenNewSession}
+            onEvent={stableOnEvent}
           />,
         );
       };

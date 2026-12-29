@@ -28,3 +28,19 @@ export function buildPostgresV4ToV5MigrationStatements(t: PostgresBriefingV4Tabl
       WHERE consumed_at IS NULL`,
   ];
 }
+
+export const SQLITE_MIGRATE_V5_TO_V6_STATEMENTS: readonly string[] = [
+  `ALTER TABLE briefing_items ADD COLUMN active_since TEXT`,
+  `ALTER TABLE briefing_items ADD COLUMN event_cursor INTEGER`,
+  `CREATE INDEX IF NOT EXISTS idx_briefing_items_owner_status_session
+    ON briefing_items (owner_id, status, session_id)`,
+];
+
+export function buildPostgresV5ToV6MigrationStatements(t: PostgresBriefingV4Tables): string[] {
+  return [
+    `ALTER TABLE ${t.items} ADD COLUMN IF NOT EXISTS active_since TEXT`,
+    `ALTER TABLE ${t.items} ADD COLUMN IF NOT EXISTS event_cursor BIGINT`,
+    `CREATE INDEX IF NOT EXISTS idx_pier_briefing_items_owner_status_session
+      ON ${t.items} (owner_id, status, session_id)`,
+  ];
+}

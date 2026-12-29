@@ -124,6 +124,9 @@ export function useBriefingInbox(input: {
     [client, onBadgeCountChange, onStatusChange, selectCoord],
   );
 
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
   useEffect(() => {
     void refresh();
   }, [refresh, catalogRevision, activeTab]);
@@ -136,14 +139,14 @@ export function useBriefingInbox(input: {
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = undefined;
-        void refresh();
+        void refreshRef.current();
       }, 120);
     });
     return () => {
       if (timer !== undefined) clearTimeout(timer);
       unsubscribe();
     };
-  }, [onEvent, refresh]);
+  }, [onEvent]);
 
   const activeCoordinator = useMemo(
     () => status?.coordinators.find((c) => c.id === selectedCoordId) ?? null,

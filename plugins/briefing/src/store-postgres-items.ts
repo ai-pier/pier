@@ -16,6 +16,7 @@ import {
   type BriefingItemRow,
   type CountBriefingItemsQuery,
   type ListBriefingItemsQuery,
+  type MarkReviewItemsDoneResult,
   type ResolveItemsBySessionOptions,
   type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
@@ -43,8 +44,8 @@ export class PostgresBriefingItemsRepo {
         id, owner_id, coordinator_id, dedupe_key, session_id, session_title, group_id, group_title, turn_id,
         source, bucket, priority, reason, title, summary, raw_text, triage_status, triage_reason,
         matched_rule_id, triage_error, suggested_options_json, recommended_action, status,
-        metadata_json, created_at, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'open',$23,$24,$24)
+        active_since, event_cursor, metadata_json, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'open',$27,$28,$23,$24,$24)
       ON CONFLICT (owner_id, coordinator_id, dedupe_key) DO UPDATE SET
         session_id = EXCLUDED.session_id, session_title = EXCLUDED.session_title,
         group_id = EXCLUDED.group_id, group_title = EXCLUDED.group_title,
@@ -62,6 +63,8 @@ export class PostgresBriefingItemsRepo {
         snoozed_until = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.snoozed_until END,
         resolved_at = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.resolved_at END,
         resolved_by = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN NULL ELSE ${this.t.items}.resolved_by END,
+        active_since = CASE WHEN $25::boolean AND ${this.t.items}.status IN ('resolved', 'dismissed') THEN COALESCE(EXCLUDED.active_since, EXCLUDED.updated_at) ELSE COALESCE(EXCLUDED.active_since, ${this.t.items}.active_since) END,
+        event_cursor = COALESCE(EXCLUDED.event_cursor, ${this.t.items}.event_cursor),
         metadata_json = COALESCE(EXCLUDED.metadata_json, ${this.t.items}.metadata_json),
         updated_at = EXCLUDED.updated_at
       RETURNING *`,
@@ -92,6 +95,8 @@ export class PostgresBriefingItemsRepo {
         now,
         Boolean(input.reopenIfClosed),
         input.triageError !== undefined,
+        input.activeSince ?? null,
+        input.eventCursor ?? null,
       ],
     );
     return rowToItem(res.rows[0]!);
@@ -115,6 +120,32 @@ export class PostgresBriefingItemsRepo {
       [ownerId, coordinatorId, dedupeKey],
     );
     return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+  }
+
+  async listActiveSessionIds(ownerId: string): Promise<string[]> {
+    const res = await this.db.query<{ session_id: string }>(
+      `SELECT DISTINCT session_id FROM ${this.t.items} WHERE owner_id = $1 AND status IN ('open', 'snoozed')`,
+      [ownerId],
+    );
+    return res.rows.map((r) => r.session_id);
+  }
+
+  async listActiveItemsBySessionIds(
+    ownerId: string,
+    sessionIds: readonly string[],
+  ): Promise<BriefingItem[]> {
+    if (sessionIds.length === 0) return [];
+    const out: BriefingItem[] = [];
+    for (let i = 0; i < sessionIds.length; i += 200) {
+      const chunk = sessionIds.slice(i, i + 200);
+      const ph = chunk.map((_, idx) => `$${idx + 2}`).join(', ');
+      const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+        `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND status IN ('open', 'snoozed') AND session_id IN (${ph})`,
+        [ownerId, ...chunk],
+      );
+      for (const row of res.rows) out.push(rowToItem(row));
+    }
+    return out;
   }
 
   async listItems(query: ListBriefingItemsQuery): Promise<BriefingItem[]> {
@@ -216,11 +247,24 @@ export class PostgresBriefingItemsRepo {
     if (patch.status !== undefined) push('status', patch.status);
     if (patch.resolvedAt !== undefined) push('resolved_at', patch.resolvedAt);
     if (patch.resolvedBy !== undefined) push('resolved_by', patch.resolvedBy);
-    if (sets.length === 0) return this.getItem(ownerId, id);
+    if (patch.activeSince !== undefined) push('active_since', patch.activeSince);
+    if (sets.length === 0) {
+      const existing = await this.getItem(ownerId, id);
+      if (
+        patch.onlyIfActive &&
+        existing &&
+        existing.status !== 'open' &&
+        existing.status !== 'snoozed'
+      ) {
+        return undefined;
+      }
+      return existing;
+    }
     push('updated_at', new Date().toISOString());
     params.push(ownerId, id);
+    const guardSql = patch.onlyIfActive ? " AND status IN ('open', 'snoozed')" : '';
     const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
-      `UPDATE ${this.t.items} SET ${sets.join(', ')} WHERE owner_id = $${params.length - 1} AND id = $${params.length} RETURNING *`,
+      `UPDATE ${this.t.items} SET ${sets.join(', ')} WHERE owner_id = $${params.length - 1} AND id = $${params.length}${guardSql} RETURNING *`,
       params,
     );
     return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
@@ -247,9 +291,6 @@ export class PostgresBriefingItemsRepo {
     if (options?.excludeTurnId) {
       clauses.push(`(turn_id IS NULL OR turn_id != ${addParam(options.excludeTurnId)})`);
     }
-    if (options?.upToIso) {
-      clauses.push(`created_at <= ${addParam(options.upToIso)}`);
-    }
     const res = await this.db.query(
       `UPDATE ${this.t.items} SET status = 'resolved', snoozed_until = NULL, resolved_at = $1, resolved_by = $2, updated_at = $3 WHERE ${clauses.join(' AND ')}`,
       params,
@@ -257,9 +298,13 @@ export class PostgresBriefingItemsRepo {
     return res.rowCount ?? 0;
   }
 
-  async markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): Promise<number> {
-    const params: unknown[] = [new Date().toISOString(), ownerId];
-    const clauses = ['owner_id = $2', "bucket = 'review'", "status = 'open'"];
+  async markReviewItemsDone(
+    ownerId: string,
+    coordinatorIds?: readonly string[],
+  ): Promise<MarkReviewItemsDoneResult> {
+    const now = new Date().toISOString();
+    const params: unknown[] = [ownerId];
+    const clauses = ['owner_id = $1', "bucket = 'review'", "status = 'open'"];
     if (coordinatorIds && coordinatorIds.length > 0) {
       const ph = coordinatorIds.map((c) => {
         params.push(c);
@@ -267,11 +312,34 @@ export class PostgresBriefingItemsRepo {
       });
       clauses.push(`coordinator_id IN (${ph.join(', ')})`);
     }
-    const res = await this.db.query(
-      `UPDATE ${this.t.items} SET status = 'resolved', resolved_at = $1, resolved_by = 'mark_review_done', updated_at = $1 WHERE ${clauses.join(' AND ')}`,
-      params,
-    );
-    return res.rowCount ?? 0;
+    return this.db.transaction(async (tx) => {
+      const targets = await tx.query<{ id: string; session_id: string }>(
+        `SELECT id, session_id FROM ${this.t.items} WHERE ${clauses.join(' AND ')}`,
+        params,
+      );
+      if (targets.rows.length === 0) return { updated: 0, sessionIds: [], itemIds: [] };
+      const itemIds = targets.rows.map((r) => r.id);
+      const sessionIds = [...new Set(targets.rows.map((r) => r.session_id))];
+      let updated = 0;
+      for (let i = 0; i < itemIds.length; i += 200) {
+        const chunk = itemIds.slice(i, i + 200);
+        const ph = chunk.map((_, idx) => `$${idx + 3}`).join(', ');
+        const r1 = await tx.query(
+          `UPDATE ${this.t.items}
+              SET status = 'resolved', resolved_at = $1, resolved_by = 'mark_review_done', updated_at = $1
+            WHERE owner_id = $2 AND status = 'open' AND id IN (${ph})`,
+          [now, ownerId, ...chunk],
+        );
+        updated += r1.rowCount ?? 0;
+        await tx.query(
+          `UPDATE ${this.t.triageQueue}
+              SET status = 'skipped', updated_at = $1
+            WHERE owner_id = $2 AND status IN ('queued', 'processing') AND item_id IN (${ph})`,
+          [now, ownerId, ...chunk],
+        );
+      }
+      return { updated, sessionIds, itemIds };
+    });
   }
 
   async wakeSnoozedItems(ownerId: string, nowIso: string): Promise<number> {

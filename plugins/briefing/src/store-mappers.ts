@@ -170,6 +170,12 @@ export function rowToItem(row: BriefingItemRow): BriefingItem {
     ...(row.resolved_at ? { resolvedAt: row.resolved_at } : {}),
     ...(row.resolved_by ? { resolvedBy: row.resolved_by } : {}),
     ...(row.last_request_id ? { lastRequestId: row.last_request_id } : {}),
+    ...(row.active_since ? { activeSince: row.active_since } : {}),
+    ...(row.event_cursor !== undefined &&
+    row.event_cursor !== null &&
+    Number.isFinite(Number(row.event_cursor))
+      ? { eventCursor: Number(row.event_cursor) }
+      : {}),
     ...(metadata ? { metadata } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,

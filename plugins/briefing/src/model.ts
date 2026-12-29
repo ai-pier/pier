@@ -92,6 +92,8 @@ export interface BriefingItem {
   resolvedAt?: string;
   resolvedBy?: string;
   lastRequestId?: string;
+  activeSince?: string;
+  eventCursor?: number;
   metadata?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;

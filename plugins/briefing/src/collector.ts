@@ -16,7 +16,11 @@ import {
   type BriefingTriageStatus,
   type InboxFilterRule,
 } from './model.ts';
-import { isSessionArchivedInEvent, resolveSessionItemsAcrossOwners } from './state-sync.ts';
+import {
+  isSessionArchivedInEvent,
+  progressSessionTurnAcrossOwners,
+  resolveSessionItemsAcrossOwners,
+} from './state-sync.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 
 export const DEFAULT_OWNER_ID = 'admin';
@@ -361,14 +365,18 @@ export class BriefingCollector {
     if (event.type === 'turn.started') {
       const targetRoutes = await this.findTargetRoutesForSession(sessionId);
       if (targetRoutes.length > 0) return;
-      await resolveSessionItemsAcrossOwners({
+      if (!explicitTurnId) return;
+      await progressSessionTurnAcrossOwners({
         store: this.store,
         sessionId,
+        newTurnId: explicitTurnId,
         resolvedBy: 'session_progressed',
         nowIso: new Date(this.now()).toISOString(),
+        ...(typeof event.cursor === 'number' &&
+          Number.isFinite(event.cursor) &&
+          event.cursor > 0 && { eventCursor: event.cursor }),
         defaultOwnerId: DEFAULT_OWNER_ID,
         explicitOwner: pickString(payload, 'ownerId'),
-        excludeTurnId: explicitTurnId,
         onOwnerChanged: (owner) => this.hooks.onQueueChanged?.(owner),
       });
       return;
@@ -505,19 +513,10 @@ export class BriefingCollector {
       : title.slice(0, briefingLimits.titleMaxChars);
     const summary = buildPreviewSummary(rawText, title);
     const nowIso = new Date(this.now()).toISOString();
-
-    const supersededResolved = await this.store.resolveItemsBySession(
-      ownerId,
-      sessionId,
-      'superseded_by_newer_turn',
-      { excludeTurnId: turnId, resolvedAt: nowIso },
-    );
-    const supersededSkipped = await this.store.skipQueuedTriageBySession(
-      ownerId,
-      sessionId,
-      nowIso,
-      { excludeTurnId: turnId },
-    );
+    const eventCursor =
+      typeof event.cursor === 'number' && Number.isFinite(event.cursor) && event.cursor > 0
+        ? event.cursor
+        : undefined;
 
     const ingested = await this.store.ingestInboxMessage(
       {
@@ -541,6 +540,9 @@ export class BriefingCollector {
         ...(routeFailureError && { triageError: routeFailureError }),
         ...(evaluation.ruleId && { matchedRuleId: evaluation.ruleId }),
         suggestedOptions: [],
+        ...(eventCursor !== undefined && { eventCursor }),
+        ...(event.observedAt && { eventAt: event.observedAt }),
+        supersedeEarlierTurns: true,
         metadata: buildAncestorMetadata(topo, {
           eventType: event.type,
           ruleAction: evaluation.action,
@@ -560,10 +562,7 @@ export class BriefingCollector {
         : undefined,
     );
 
-    if (!ingested.inserted) {
-      if (supersededResolved > 0 || supersededSkipped > 0) this.hooks.onQueueChanged?.(ownerId);
-      return;
-    }
+    if (!ingested.inserted) return;
 
     if (shouldEnqueue && ingested.queueEntry) {
       this.hooks.onInboxMessageQueued?.(ownerId, routeCoordinatorId, ingested.item.id);

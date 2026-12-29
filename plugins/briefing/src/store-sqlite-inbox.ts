@@ -282,11 +282,13 @@ export class SqliteBriefingInboxRepo {
   ): number {
     if (ids.length === 0) return 0;
     const placeholders = ids.map(() => '?').join(', ');
+    const guardSql =
+      status === 'done' ? "status = 'processing'" : "status IN ('queued', 'processing')";
     const res = this.db
       .prepare(
         `UPDATE briefing_triage_queue
             SET status = ?, last_error = NULL, updated_at = ?
-          WHERE owner_id = ? AND coordinator_id = ? AND id IN (${placeholders})`,
+          WHERE owner_id = ? AND coordinator_id = ? AND ${guardSql} AND id IN (${placeholders})`,
       )
       .run(status, nowIso, ownerId, coordinatorId, ...ids);
     return Number(res.changes ?? 0);
@@ -305,7 +307,7 @@ export class SqliteBriefingInboxRepo {
     const placeholders = ids.map(() => '?').join(', ');
     const rows = this.queryAll<BriefingTriageQueueRow>(
       `SELECT * FROM briefing_triage_queue
-        WHERE owner_id = ? AND coordinator_id = ? AND id IN (${placeholders})`,
+        WHERE owner_id = ? AND coordinator_id = ? AND status = 'processing' AND id IN (${placeholders})`,
       ownerId,
       coordinatorId,
       ...ids,
@@ -314,23 +316,23 @@ export class SqliteBriefingInboxRepo {
     const failed: string[] = [];
     for (const row of rows) {
       if (Number(row.attempts) >= maxAttempts) {
-        this.db
+        const res = this.db
           .prepare(
             `UPDATE briefing_triage_queue
                 SET status = 'failed', last_error = ?, updated_at = ?
-              WHERE id = ?`,
+              WHERE id = ? AND status = 'processing'`,
           )
           .run(error, nowIso, row.id);
-        failed.push(row.item_id);
+        if (Number(res.changes ?? 0) > 0) failed.push(row.item_id);
       } else {
-        this.db
+        const res = this.db
           .prepare(
             `UPDATE briefing_triage_queue
                 SET status = 'queued', batch_id = NULL, available_at = ?, last_error = ?, updated_at = ?
-              WHERE id = ?`,
+              WHERE id = ? AND status = 'processing'`,
           )
           .run(nextAvailableAt, error, nowIso, row.id);
-        requeued.push(row.item_id);
+        if (Number(res.changes ?? 0) > 0) requeued.push(row.item_id);
       }
     }
     return { requeued, failed };
@@ -342,15 +344,11 @@ export class SqliteBriefingInboxRepo {
     nowIso: string,
     options?: SkipQueuedTriageBySessionOptions,
   ): number {
-    const clauses = ['owner_id = ?', 'session_id = ?', "status = 'queued'"];
+    const clauses = ['owner_id = ?', 'session_id = ?', "status IN ('queued', 'processing')"];
     const params: SQLInputValue[] = [nowIso, ownerId, sessionId];
     if (options?.excludeTurnId) {
       clauses.push('turn_id != ?');
       params.push(options.excludeTurnId);
-    }
-    if (options?.upToIso) {
-      clauses.push('enqueued_at <= ?');
-      params.push(options.upToIso);
     }
     const res = this.db
       .prepare(
@@ -362,12 +360,20 @@ export class SqliteBriefingInboxRepo {
     return Number(res.changes ?? 0);
   }
 
-  skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): number {
+  skipQueuedTriageByItem(
+    ownerId: string,
+    itemId: string,
+    nowIso: string,
+    options?: { onlyQueued?: boolean },
+  ): number {
+    const statusSql = options?.onlyQueued
+      ? "status = 'queued'"
+      : "status IN ('queued', 'processing')";
     const res = this.db
       .prepare(
         `UPDATE briefing_triage_queue
             SET status = 'skipped', updated_at = ?
-          WHERE owner_id = ? AND item_id = ? AND status = 'queued'`,
+          WHERE owner_id = ? AND item_id = ? AND ${statusSql}`,
       )
       .run(nowIso, ownerId, itemId);
     return Number(res.changes ?? 0);

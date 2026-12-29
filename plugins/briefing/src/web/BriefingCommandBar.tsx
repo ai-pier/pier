@@ -1,10 +1,17 @@
 import { Fragment, useId, useMemo, useState, type FormEvent } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierCoordinatorAssistRequest, PierWebPluginHost } from '@ai-pier/core/plugin';
-import { detectSensitiveSecretInRequest, formatCoordinatorAssistPrompt } from '@ai-pier/sdk';
+import { formatCoordinatorAssistPrompt } from '@ai-pier/sdk';
 import type { BriefingAssistPreset } from './briefing-assist-presets.ts';
+import { detectBriefingSensitiveSecret } from './briefing-secret-guard.ts';
 import { BriefingMenu } from './BriefingMenu.tsx';
 import { pick } from './types.ts';
+
+type OpenNewSessionOptions = NonNullable<
+  Parameters<NonNullable<PierWebPluginHost['openNewSession']>>[0]
+> & {
+  standalone?: boolean;
+};
 
 export interface BriefingCommandBarProps {
   locale: 'zh' | 'en';
@@ -92,6 +99,13 @@ export function BriefingCommandBar({
     });
   }, [localCandidates, selectedSession, boundLocalSession, targetQuery]);
 
+  const needsManualTarget = !effectiveTargetId && !onOpenNewSession;
+  const manualTargetRequiredMsg = pick(
+    isEn,
+    '当前宿主不支持新建独立会话，请先在右侧下拉菜单中手动选择一个已有会话。',
+    'This host cannot open a new session. Pick an existing session from the target menu first.',
+  );
+
   const secretBlockedMsg = pick(
     isEn,
     '检测到疑似密钥或 Token，已拦截发送。请删除敏感信息后再试。',
@@ -115,19 +129,26 @@ export function BriefingCommandBar({
       ...(effectiveTargetId ? { targetSessionId: effectiveTargetId } : {}),
       delivery,
     };
-    if (detectSensitiveSecretInRequest(request).matched) {
+    const promptText = formatCoordinatorAssistPrompt(request, { locale });
+    if (detectBriefingSensitiveSecret(request, promptText).matched) {
       setError(secretBlockedMsg);
       return;
     }
 
-    if (!effectiveTargetId && onOpenNewSession) {
+    if (!effectiveTargetId) {
+      if (!onOpenNewSession) {
+        setError(manualTargetRequiredMsg);
+        return;
+      }
       setError('');
-      const promptText = formatCoordinatorAssistPrompt(request, { locale });
-      onOpenNewSession({
+      const openOpts: OpenNewSessionOptions = {
         titleHint: pick(isEn, '总览配置助手', 'Briefing Setup'),
         initialText: promptText,
         enableMcp: true,
-      });
+        deviceId: '',
+        standalone: true,
+      };
+      onOpenNewSession(openOpts);
       if (clearOnSuccess) setInputText('');
       onAfterRouted?.();
       return;
@@ -233,7 +254,7 @@ export function BriefingCommandBar({
           type="submit"
           className="pier-cmdbar-submit"
           data-testid={`${testId}-submit`}
-          disabled={pending || !inputText.trim()}
+          disabled={pending || !inputText.trim() || needsManualTarget}
         >
           {pending ? pick(isEn, '发送中…', 'Sending…') : resolvedSubmit}
         </button>
@@ -252,7 +273,7 @@ export function BriefingCommandBar({
                 type="button"
                 className="pier-cmdbar-link"
                 data-preset-id={preset.id}
-                disabled={pending}
+                disabled={pending || needsManualTarget}
                 onClick={() =>
                   void dispatchAssist(preset.intent, preset.delivery ?? 'draft', false)
                 }
@@ -279,7 +300,7 @@ export function BriefingCommandBar({
                     type="button"
                     className="pier-cmdbar-link"
                     data-preset-id={preset.id}
-                    disabled={pending}
+                    disabled={pending || needsManualTarget}
                     onClick={() =>
                       void dispatchAssist(preset.intent, preset.delivery ?? 'draft', false)
                     }
@@ -313,7 +334,9 @@ export function BriefingCommandBar({
                     `代配：${sessionLabel(selectedSession)}`,
                     `Via: ${sessionLabel(selectedSession)}`,
                   )
-                : pick(isEn, '代配：新建独立会话', 'Via: New session')}
+                : onOpenNewSession
+                  ? pick(isEn, '代配：新建独立会话', 'Via: New session')
+                  : pick(isEn, '代配：请选择会话', 'Via: Select session')}
             </span>
             <span aria-hidden="true">▾</span>
           </button>
@@ -341,7 +364,7 @@ export function BriefingCommandBar({
               </div>
             )}
             <div className="pier-cmdbar-target-scroll">
-              {!targetQuery.trim() && (
+              {!targetQuery.trim() && onOpenNewSession && (
                 <button
                   type="button"
                   role="menuitemradio"
@@ -393,6 +416,12 @@ export function BriefingCommandBar({
           </BriefingMenu>
         </div>
       </div>
+
+      {needsManualTarget && !error && (
+        <p className="pier-cmdbar-helper" data-testid={`${testId}-target-required`} role="status">
+          {manualTargetRequiredMsg}
+        </p>
+      )}
 
       {error && (
         <p className="pier-briefing-form-error" role="alert">

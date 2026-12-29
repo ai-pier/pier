@@ -16,7 +16,7 @@ import {
   type BriefingPriority,
 } from './model.ts';
 import { resolveCoordinatorForRequest } from './service-coordinators.ts';
-import { markSessionsReadSafe } from './state-sync.ts';
+import { markSessionsReadIfNoPendingItems, resolveReopenActiveSinceIso } from './state-sync.ts';
 import type { BriefingStoreLike, ListBriefingItemsQuery } from './store-schema.ts';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -122,22 +122,6 @@ async function assertAgentAutoReplyAuthorized(
   }
 
   return true;
-}
-
-async function markSessionReadIfNoPendingItems(
-  deps: ItemServiceDeps,
-  ownerId: string,
-  sessionId: string,
-): Promise<void> {
-  const remaining = await deps.store.listItems({
-    ownerId,
-    sessionId,
-    statuses: ['open', 'snoozed'],
-    limit: 1,
-  });
-  if (remaining.length === 0) {
-    await markSessionsReadSafe(deps.host, [sessionId], ownerId);
-  }
 }
 
 export async function listScopedBriefingItems(
@@ -252,7 +236,9 @@ export async function replyToBriefingItem(
     });
   }
   await deps.store.skipQueuedTriageByItem(ownerId, item.id, nowIso);
-  if (!isAgentAutoReply) await markSessionReadIfNoPendingItems(deps, ownerId, item.sessionId);
+  if (!isAgentAutoReply) {
+    await markSessionsReadIfNoPendingItems(deps.host, deps.store, ownerId, [item.sessionId]);
+  }
 
   deps.host.notifyWorkspaceChange();
   return { item: updated ?? item, receipt, requestId: stableRequestId };
@@ -267,20 +253,41 @@ export async function updateScopedItemBucket(
 ): Promise<BriefingItem> {
   const existing = await deps.store.getItem(ownerId, id);
   if (!existing) throw new PierError('not_found', '收件箱消息不存在。', 404);
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const isReopening = bucket === 'action_needed' && existing.status !== 'open';
+  const activeSinceIso = isReopening
+    ? await resolveReopenActiveSinceIso(deps.host, ownerId, existing.sessionId, nowMs)
+    : undefined;
   const updated = await deps.store.updateItemTriage(ownerId, id, {
     bucket,
     priority: bucketToPriority(bucket, existing.reason === 'turn.failed'),
     triageStatus: 'triaged',
     ...(reason !== undefined && { triageReason: reason || null }),
     triageError: null,
-    ...(bucket === 'action_needed' && existing.status !== 'open'
-      ? { status: 'open', resolvedAt: null, resolvedBy: null }
+    ...(isReopening
+      ? { status: 'open', resolvedAt: null, resolvedBy: null, activeSince: activeSinceIso }
       : {}),
   });
   await deps.store.skipQueuedTriageByItem(ownerId, id, nowIso);
   deps.host.notifyWorkspaceChange();
   return updated ?? existing;
+}
+
+export async function markScopedReviewDone(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  coordinatorId?: string,
+): Promise<{ updated: number }> {
+  const res = await deps.store.markReviewItemsDone(
+    ownerId,
+    coordinatorId ? [GLOBAL_COORDINATOR_ID, coordinatorId] : undefined,
+  );
+  if (res.sessionIds.length > 0) {
+    await markSessionsReadIfNoPendingItems(deps.host, deps.store, ownerId, res.sessionIds);
+  }
+  if (res.updated > 0) deps.host.notifyWorkspaceChange();
+  return { updated: res.updated };
 }
 
 export async function upsertScopedCoordinatorItem(
@@ -530,7 +537,7 @@ export async function updateScopedItemStatus(
   if (!updated) throw new PierError('not_found', '收件箱消息不存在。', 404);
   if (patch.status === 'resolved' || patch.status === 'dismissed') {
     await deps.store.skipQueuedTriageByItem(ownerId, id, nowIso);
-    await markSessionReadIfNoPendingItems(deps, ownerId, updated.sessionId);
+    await markSessionsReadIfNoPendingItems(deps.host, deps.store, ownerId, [updated.sessionId]);
   }
   deps.host.notifyWorkspaceChange();
   return updated;

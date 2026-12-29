@@ -62,15 +62,21 @@ export async function applyTriagePayloadRecord(input: {
   }
 
   let allowedBatchItemIds: Set<string> | undefined;
+  let processingBatchItemIds: Set<string> | undefined;
   if (payload.batchId) {
+    const dbEntries = await store.listTriageBatchByBatchId(ownerId, payload.batchId);
     const active = activeBatches.get(payload.batchId);
     if (active) {
       if (active.ownerId !== ownerId || active.routeId !== coordinator.id) {
         throw new PierError('forbidden', '分拣批次不属于当前路由目标。', 403);
       }
       allowedBatchItemIds = active.itemIds;
+      if (dbEntries.length > 0) {
+        processingBatchItemIds = new Set(
+          dbEntries.filter((e) => e.status === 'processing').map((e) => e.itemId),
+        );
+      }
     } else if (strict) {
-      const dbEntries = await store.listTriageBatchByBatchId(ownerId, payload.batchId);
       if (dbEntries.length === 0) {
         throw new PierError('not_found', `未找到分拣批次（${payload.batchId}）。`, 404);
       }
@@ -78,9 +84,23 @@ export async function applyTriagePayloadRecord(input: {
         throw new PierError('forbidden', '分拣批次不属于当前路由目标。', 403);
       }
       if (!dbEntries.some((entry) => entry.status === 'processing')) {
+        if (dbEntries.every((entry) => entry.status === 'skipped')) {
+          return {
+            appliedCount: 0,
+            autoHandledCount: 0,
+            skippedIds: payload.decisions.map((d) => d.messageId),
+          };
+        }
         throw new PierError('invalid_request', '该分拣批次已结束，不再接受回调写入。', 409);
       }
       allowedBatchItemIds = new Set(dbEntries.map((entry) => entry.itemId));
+      processingBatchItemIds = new Set(
+        dbEntries.filter((e) => e.status === 'processing').map((e) => e.itemId),
+      );
+    } else if (dbEntries.length > 0) {
+      processingBatchItemIds = new Set(
+        dbEntries.filter((e) => e.status === 'processing').map((e) => e.itemId),
+      );
     }
   }
 
@@ -121,6 +141,14 @@ export async function applyTriagePayloadRecord(input: {
       skippedIds.push(decision.messageId);
       continue;
     }
+    if (item.status !== 'open' && item.status !== 'snoozed') {
+      skippedIds.push(decision.messageId);
+      continue;
+    }
+    if (processingBatchItemIds && !processingBatchItemIds.has(item.id)) {
+      skippedIds.push(decision.messageId);
+      continue;
+    }
     resolvedDecisions.push({ decision, item });
   }
 
@@ -141,7 +169,7 @@ export async function applyTriagePayloadRecord(input: {
 
     const isFailed = item.reason === 'turn.failed';
     const isAutoHandled = bucket === 'auto_handled';
-    await store.updateItemTriage(ownerId, item.id, {
+    const updatedItem = await store.updateItemTriage(ownerId, item.id, {
       bucket,
       priority: bucketToPriority(bucket, isFailed),
       ...(decision.title && { title: decision.title.slice(0, briefingLimits.titleMaxChars) }),
@@ -159,8 +187,13 @@ export async function applyTriagePayloadRecord(input: {
         resolvedAt: nowIso,
         resolvedBy: 'coordinator_auto_reply',
       }),
+      onlyIfActive: true,
     });
-    await store.skipQueuedTriageByItem(ownerId, item.id, nowIso);
+    if (!updatedItem) {
+      skippedIds.push(item.id);
+      continue;
+    }
+    await store.skipQueuedTriageByItem(ownerId, item.id, nowIso, { onlyQueued: true });
     batchTracker?.add(item.id);
     appliedCount += 1;
 
@@ -177,7 +210,7 @@ export async function applyTriagePayloadRecord(input: {
     }
   }
 
-  if (coordinator.allowAutoReply) {
+  if (coordinator.allowAutoReply && (appliedCount > 0 || payload.decisions.length === 0)) {
     for (const audit of payload.autoHandled ?? []) {
       await store.recordAudit({
         ownerId,
@@ -191,6 +224,6 @@ export async function applyTriagePayloadRecord(input: {
     }
   }
 
-  host.notifyWorkspaceChange();
+  if (appliedCount > 0 || autoHandledCount > 0) host.notifyWorkspaceChange();
   return { appliedCount, autoHandledCount, skippedIds };
 }

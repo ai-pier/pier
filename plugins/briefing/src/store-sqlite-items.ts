@@ -15,6 +15,7 @@ import {
   type BriefingItemRow,
   type CountBriefingItemsQuery,
   type ListBriefingItemsQuery,
+  type MarkReviewItemsDoneResult,
   type ResolveItemsBySessionOptions,
   type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
@@ -52,10 +53,15 @@ export class SqliteBriefingItemsRepo {
     const optionsJson = JSON.stringify(input.suggestedOptions ?? []);
     const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
     if (existing) {
-      const nextStatus =
-        input.reopenIfClosed && (existing.status === 'resolved' || existing.status === 'dismissed')
-          ? 'open'
-          : existing.status;
+      const reopened =
+        Boolean(input.reopenIfClosed) &&
+        (existing.status === 'resolved' || existing.status === 'dismissed');
+      const nextStatus = reopened ? 'open' : existing.status;
+      const nextActiveSince = reopened
+        ? (input.activeSince ?? now)
+        : (input.activeSince ?? existing.active_since ?? null);
+      const nextEventCursor =
+        input.eventCursor !== undefined ? input.eventCursor : (existing.event_cursor ?? null);
       this.db
         .prepare(
           `UPDATE briefing_items SET
@@ -67,6 +73,7 @@ export class SqliteBriefingItemsRepo {
             snoozed_until = CASE WHEN ? = 'open' AND status != 'open' THEN NULL ELSE snoozed_until END,
             resolved_at = CASE WHEN ? = 'open' THEN NULL ELSE resolved_at END,
             resolved_by = CASE WHEN ? = 'open' THEN NULL ELSE resolved_by END,
+            active_since = ?, event_cursor = ?,
             metadata_json = COALESCE(?, metadata_json), updated_at = ?
           WHERE id = ?`,
         )
@@ -93,6 +100,8 @@ export class SqliteBriefingItemsRepo {
           nextStatus,
           nextStatus,
           nextStatus,
+          nextActiveSince,
+          nextEventCursor,
           metadataJson,
           now,
           existing.id,
@@ -106,8 +115,8 @@ export class SqliteBriefingItemsRepo {
           id, owner_id, coordinator_id, dedupe_key, session_id, session_title, group_id, group_title, turn_id,
           source, bucket, priority, reason, title, summary, raw_text, triage_status, triage_reason,
           matched_rule_id, triage_error, suggested_options_json, recommended_action, status,
-          metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+          active_since, event_cursor, metadata_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -132,6 +141,8 @@ export class SqliteBriefingItemsRepo {
         input.triageError ?? null,
         optionsJson,
         input.recommendedAction ?? null,
+        input.activeSince ?? null,
+        input.eventCursor ?? null,
         metadataJson,
         now,
         now,
@@ -160,6 +171,38 @@ export class SqliteBriefingItemsRepo {
       dedupeKey,
     );
     return row ? rowToItem(row) : undefined;
+  }
+
+  getItemByOwnerDedupeKey(ownerId: string, dedupeKey: string): BriefingItem | undefined {
+    const row = this.queryOne<BriefingItemRow>(
+      'SELECT * FROM briefing_items WHERE owner_id = ? AND dedupe_key = ? ORDER BY updated_at DESC LIMIT 1',
+      ownerId,
+      dedupeKey,
+    );
+    return row ? rowToItem(row) : undefined;
+  }
+
+  listActiveSessionIds(ownerId: string): string[] {
+    return this.queryAll<{ session_id: string }>(
+      "SELECT DISTINCT session_id FROM briefing_items WHERE owner_id = ? AND status IN ('open', 'snoozed')",
+      ownerId,
+    ).map((r) => r.session_id);
+  }
+
+  listActiveItemsBySessionIds(ownerId: string, sessionIds: readonly string[]): BriefingItem[] {
+    if (sessionIds.length === 0) return [];
+    const out: BriefingItem[] = [];
+    for (let i = 0; i < sessionIds.length; i += 200) {
+      const chunk = sessionIds.slice(i, i + 200);
+      const ph = chunk.map(() => '?').join(', ');
+      const rows = this.queryAll<BriefingItemRow>(
+        `SELECT * FROM briefing_items WHERE owner_id = ? AND status IN ('open', 'snoozed') AND session_id IN (${ph})`,
+        ownerId,
+        ...chunk,
+      );
+      for (const row of rows) out.push(rowToItem(row));
+    }
+    return out;
   }
 
   listItems(query: ListBriefingItemsQuery): BriefingItem[] {
@@ -274,12 +317,22 @@ export class SqliteBriefingItemsRepo {
     if (patch.status !== undefined) push('status', patch.status);
     if (patch.resolvedAt !== undefined) push('resolved_at', patch.resolvedAt);
     if (patch.resolvedBy !== undefined) push('resolved_by', patch.resolvedBy);
-    if (sets.length === 0) return existing;
+    if (patch.activeSince !== undefined) push('active_since', patch.activeSince);
+    if (sets.length === 0) {
+      if (patch.onlyIfActive && existing.status !== 'open' && existing.status !== 'snoozed') {
+        return undefined;
+      }
+      return existing;
+    }
     push('updated_at', new Date().toISOString());
     params.push(ownerId, id);
-    this.db
-      .prepare(`UPDATE briefing_items SET ${sets.join(', ')} WHERE owner_id = ? AND id = ?`)
+    const guardSql = patch.onlyIfActive ? " AND status IN ('open', 'snoozed')" : '';
+    const res = this.db
+      .prepare(
+        `UPDATE briefing_items SET ${sets.join(', ')} WHERE owner_id = ? AND id = ?${guardSql}`,
+      )
       .run(...params);
+    if (Number(res.changes ?? 0) === 0) return undefined;
     return this.getItem(ownerId, id);
   }
 
@@ -305,10 +358,6 @@ export class SqliteBriefingItemsRepo {
       clauses.push('(turn_id IS NULL OR turn_id != ?)');
       params.push(options.excludeTurnId);
     }
-    if (options?.upToIso) {
-      clauses.push('created_at <= ?');
-      params.push(options.upToIso);
-    }
     const res = this.db
       .prepare(
         `UPDATE briefing_items SET status = 'resolved', snoozed_until = NULL, resolved_at = ?, resolved_by = ?, updated_at = ? WHERE ${clauses.join(' AND ')}`,
@@ -317,20 +366,64 @@ export class SqliteBriefingItemsRepo {
     return Number(res.changes ?? 0);
   }
 
-  markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): number {
+  getLatestItemForSession(ownerId: string, sessionId: string): BriefingItem | undefined {
+    const row = this.queryOne<BriefingItemRow>(
+      'SELECT * FROM briefing_items WHERE owner_id = ? AND session_id = ? ORDER BY COALESCE(event_cursor, -1) DESC, created_at DESC LIMIT 1',
+      ownerId,
+      sessionId,
+    );
+    return row ? rowToItem(row) : undefined;
+  }
+
+  markReviewItemsDone(
+    ownerId: string,
+    coordinatorIds?: readonly string[],
+  ): MarkReviewItemsDoneResult {
     const now = new Date().toISOString();
     const clauses = ['owner_id = ?', "bucket = 'review'", "status = 'open'"];
-    const params: SQLInputValue[] = [now, now, ownerId];
+    const params: SQLInputValue[] = [ownerId];
     if (coordinatorIds && coordinatorIds.length > 0) {
       clauses.push(`coordinator_id IN (${coordinatorIds.map(() => '?').join(', ')})`);
       params.push(...coordinatorIds);
     }
-    const res = this.db
-      .prepare(
-        `UPDATE briefing_items SET status = 'resolved', resolved_at = ?, resolved_by = 'mark_review_done', updated_at = ? WHERE ${clauses.join(' AND ')}`,
-      )
-      .run(...params);
-    return Number(res.changes ?? 0);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const targets = this.queryAll<{ id: string; session_id: string }>(
+        `SELECT id, session_id FROM briefing_items WHERE ${clauses.join(' AND ')}`,
+        ...params,
+      );
+      if (targets.length === 0) {
+        this.db.exec('COMMIT');
+        return { updated: 0, sessionIds: [], itemIds: [] };
+      }
+      const itemIds = targets.map((t) => t.id);
+      const sessionIds = [...new Set(targets.map((t) => t.session_id))];
+      let updated = 0;
+      for (let i = 0; i < itemIds.length; i += 200) {
+        const chunk = itemIds.slice(i, i + 200);
+        const ph = chunk.map(() => '?').join(', ');
+        const r1 = this.db
+          .prepare(
+            `UPDATE briefing_items
+                SET status = 'resolved', resolved_at = ?, resolved_by = 'mark_review_done', updated_at = ?
+              WHERE owner_id = ? AND status = 'open' AND id IN (${ph})`,
+          )
+          .run(now, now, ownerId, ...chunk);
+        updated += Number(r1.changes ?? 0);
+        this.db
+          .prepare(
+            `UPDATE briefing_triage_queue
+                SET status = 'skipped', updated_at = ?
+              WHERE owner_id = ? AND status IN ('queued', 'processing') AND item_id IN (${ph})`,
+          )
+          .run(now, ownerId, ...chunk);
+      }
+      this.db.exec('COMMIT');
+      return { updated, sessionIds, itemIds };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   wakeSnoozedItems(ownerId: string, nowIso: string): number {

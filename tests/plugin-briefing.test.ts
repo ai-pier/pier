@@ -14,7 +14,11 @@ import {
   type PierEvent,
   type Session,
 } from '../packages/core/src/index.ts';
-import { detectSensitiveSecret, PierClient } from '../packages/sdk/src/index.ts';
+import {
+  detectSensitiveSecret,
+  formatCoordinatorAssistPrompt,
+  PierClient,
+} from '../packages/sdk/src/index.ts';
 import type {
   PluginPostgresDatabaseContext,
   PluginSqlExecutor,
@@ -43,6 +47,10 @@ import {
   type InboxFilterRule,
 } from '../plugins/briefing/src/index.ts';
 import { parseIntOpt, registerCli } from '../plugins/briefing/src/cli.ts';
+import {
+  detectBriefingSensitiveSecret,
+  detectBriefingSensitiveSecretText,
+} from '../plugins/briefing/src/web/briefing-secret-guard.ts';
 import { reconcileStaleTriageDispatch } from '../plugins/briefing/src/service-rules.ts';
 import {
   buildBriefingStateSummary,
@@ -4322,6 +4330,561 @@ test('Track 95D Part 2 (SQLite + PGlite): bidirectional state sync (read cursors
         .slice(warnCountBefore)
         .some((l) => l.event === 'pier.briefing.mark_sessions_read_failed'),
       `[${label}] Failed markSessionsRead must log a warning without swallowing silently`,
+    );
+  }
+});
+
+test('Track 95D R1 adversarial regressions (SQLite + PGlite): P1-1..P1-7 & P1-9', async (t) => {
+  // P1-1: Generic token=/token:/JSON/"--token" secret blocking with zero false positives on natural language
+  for (const leaky of [
+    '把 token=abc12345secret 填到配置里',
+    '请使用 token: my_secret_val_99 连接',
+    '{"token":"tok_9f8e7d6c5b"}',
+    '运行 cli --token secret_xyz_1234',
+    'password=MyStrongPass99',
+  ]) {
+    assert.equal(
+      detectBriefingSensitiveSecretText(leaky).matched,
+      true,
+      `P1-1: Must block plaintext credential in "${leaky}"`,
+    );
+    const req = {
+      capability: 'briefing.inbox',
+      pluginId: 'briefing',
+      skillHint: 'pier-briefing',
+      targetScope: 'hub-local' as const,
+      stateSummary: '当前状态正常',
+      intent: leaky,
+      delivery: 'draft' as const,
+    };
+    assert.equal(
+      detectBriefingSensitiveSecret(req, formatCoordinatorAssistPrompt(req, { locale: 'zh' }))
+        .matched,
+      true,
+      `P1-1: Must block credential in request/prompt for "${leaky}"`,
+    );
+  }
+  for (const benign of [
+    '只收 AI Pier 高优消息，注意节省 token 预算',
+    '请把回复限制在 max tokens: 4096 以内',
+    '使用环境变量 token=${PIER_API_TOKEN} 即可',
+    '示例配置 token=placeholder',
+  ]) {
+    assert.equal(
+      detectBriefingSensitiveSecretText(benign).matched,
+      false,
+      `P1-1: Must NOT false-positive on natural language "${benign}"`,
+    );
+  }
+
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-briefing-r1-sqlite-'));
+  t.after(() => rm(sqliteDir, { recursive: true, force: true }));
+  const sqliteStore = new SqliteBriefingStore(sqliteDir);
+  t.after(() => sqliteStore.close());
+
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  const pgCtx = createPgliteDbContext(pg, 'pier_briefing_r1_95d');
+  const pgStore = new PostgresBriefingStore(pgCtx);
+  await pgStore.init();
+  t.after(() => pgStore.close());
+
+  for (const [label, store] of [
+    ['sqlite', sqliteStore],
+    ['pglite', pgStore],
+  ] as const) {
+    const nowIso = new Date().toISOString();
+    const readCursors: Record<string, string> = {};
+    const markReadCalls: Array<readonly string[]> = [];
+    let coordinatorSends = 0;
+    let cursorReadHook: (() => Promise<void>) | null = null;
+
+    const stubHost = {
+      log() {},
+      notifyWorkspaceChange() {},
+      onEvent() {
+        return () => {};
+      },
+      onHumanSend() {
+        return () => {};
+      },
+      onHumanSendLifecycle() {
+        return () => {};
+      },
+      registerAttentionProvider() {},
+      getRequestPrincipal() {
+        return { id: 'admin', role: 'admin' as const };
+      },
+      async authorizeResource() {
+        return true;
+      },
+      async authorizeSession() {
+        return true;
+      },
+      captureSubject() {
+        return undefined;
+      },
+      async listSessions() {
+        return { sessions: [] };
+      },
+      async listSessionsForRequest() {
+        return { sessions: [] };
+      },
+      async readSession(sessionId: string) {
+        return {
+          session: {
+            id: sessionId,
+            nativeId: sessionId,
+            agent: 'codex' as const,
+            title: sessionId,
+            cwd: '/tmp',
+            updatedAt: nowIso,
+            activity: { state: 'idle' as const },
+            archived: false,
+          },
+          access: { mode: 'reply' as const },
+          messages: [{ id: 'm1', role: 'assistant' as const, text: `Reply from ${sessionId}` }],
+        };
+      },
+      async readSessionReadCursors(options?: {
+        principalId?: string;
+        sessionIds?: readonly string[];
+      }) {
+        if (cursorReadHook) {
+          const fn = cursorReadHook;
+          cursorReadHook = null;
+          await fn();
+        }
+        const out: Record<string, string> = {};
+        for (const id of options?.sessionIds ?? Object.keys(readCursors)) {
+          if (Object.hasOwn(readCursors, id)) out[id] = readCursors[id]!;
+        }
+        return out;
+      },
+      async markSessionsRead(sessionIds: readonly string[]) {
+        markReadCalls.push([...sessionIds]);
+        const ts = new Date().toISOString();
+        for (const id of sessionIds) readCursors[id] = ts;
+        return { ...readCursors };
+      },
+      async sendSystemMessage(sessionId: string, _text: string, requestId: string) {
+        if (sessionId === 'sess-coord') coordinatorSends += 1;
+        return { requestId, sessionId, status: 'delivered' as const, createdAt: nowIso };
+      },
+    };
+
+    const service = new BriefingService(
+      stubHost as unknown as ConstructorParameters<typeof BriefingService>[0],
+      store,
+      { digestTimeoutMs: 1000 },
+    );
+    t.after(() => {
+      service.scheduler.stop();
+      service.triageQueue.stop();
+      service.collector.stop();
+      service.digestRunner.close();
+    });
+
+    const coord = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `r1-coord-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      allowAutoReply: true,
+      debounceSeconds: 30,
+      maxBatchSize: 10,
+    });
+    const fakeReq = {};
+
+    // P1-2: Old event replay (cursor=21 after cursor=22) & blank turn.started.turnId must NOT clear newer open item
+    await service.collector.handleNativeEvent({
+      cursor: 21,
+      type: 'turn.completed',
+      sessionId: 's-replay',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'turn-A' },
+    });
+    await service.collector.handleNativeEvent({
+      cursor: 22,
+      type: 'turn.failed',
+      sessionId: 's-replay',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'turn-B', message: 'Boom' },
+    });
+    // Replay older event A (cursor=21) AND an unseen older event A0 (cursor=20)
+    await service.collector.handleNativeEvent({
+      cursor: 21,
+      type: 'turn.completed',
+      sessionId: 's-replay',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'turn-A' },
+    });
+    await service.collector.handleNativeEvent({
+      cursor: 20,
+      type: 'turn.completed',
+      sessionId: 's-replay',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'turn-A0' },
+    });
+    // Blank turn.started & stale cursor turn.started must NOT clear turn-B
+    await service.collector.handleNativeEvent({
+      cursor: 23,
+      type: 'turn.started',
+      sessionId: 's-replay',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: '   ' },
+    });
+    await service.collector.handleNativeEvent({
+      cursor: 19,
+      type: 'turn.started',
+      sessionId: 's-replay',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'turn-stale' },
+    });
+    const openReplay = await store.listItems({
+      ownerId: 'admin',
+      sessionId: 's-replay',
+      statuses: ['open'],
+    });
+    assert.equal(openReplay.length, 1, `[${label}] P1-2: turn-B must stay open after replays`);
+    assert.equal(openReplay[0]!.turnId, 'turn-B');
+
+    // P1-3: Timezone-offset read cursors (+02:00 earlier than UTC, -02:00 later than UTC)
+    const tzEarlierItem = await store.ingestInboxMessage({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: `r1:tz-keep:${label}`,
+      sessionId: 's-tz-keep',
+      sessionTitle: 'TZ Keep',
+      turnId: 'tz1',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'TZ Keep',
+      summary: 'TZ Keep',
+      triageStatus: 'triaged',
+    });
+    const tzResolveItem = await store.ingestInboxMessage({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: `r1:tz-close:${label}`,
+      sessionId: 's-tz-close',
+      sessionTitle: 'TZ Close',
+      turnId: 'tz2',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'TZ Close',
+      summary: 'TZ Close',
+      triageStatus: 'triaged',
+    });
+    // Format a timestamp 30m EARLIER in UTC but +02:00 wall-clock (lexicographically LARGER than createdAt!)
+    const earlierUtcMs = Date.parse(tzEarlierItem.item.createdAt) - 30 * 60_000;
+    const plus2 = new Date(earlierUtcMs + 2 * 3600_000).toISOString().replace('Z', '+02:00');
+    assert.ok(plus2 > tzEarlierItem.item.createdAt);
+    assert.ok(Date.parse(plus2) < Date.parse(tzEarlierItem.item.createdAt));
+    readCursors['s-tz-keep'] = plus2;
+
+    // Format a timestamp 30m LATER in UTC but -02:00 wall-clock (lexicographically SMALLER than createdAt!)
+    const laterUtcMs = Date.parse(tzResolveItem.item.createdAt) + 30 * 60_000;
+    const minus2 = new Date(laterUtcMs - 2 * 3600_000).toISOString().replace('Z', '-02:00');
+    assert.ok(minus2 < tzResolveItem.item.createdAt);
+    assert.ok(Date.parse(minus2) > Date.parse(tzResolveItem.item.createdAt));
+    readCursors['s-tz-close'] = minus2;
+
+    await service.reconcileInboxState('admin');
+    assert.equal(
+      (await store.getItem('admin', tzEarlierItem.item.id))!.status,
+      'open',
+      `[${label}] P1-3: +02:00 cursor earlier in UTC must NOT close item`,
+    );
+    assert.equal(
+      (await store.getItem('admin', tzResolveItem.item.id))!.status,
+      'resolved',
+      `[${label}] P1-3: -02:00 cursor later in UTC MUST close item`,
+    );
+
+    // P1-4: Pre-dispatch reconcile must NOT reuse a stale in-flight reconcile started before user read
+    await store.resolveItemsBySession('admin', 's-replay', 'cleanup');
+    await store.skipQueuedTriageBySession('admin', 's-replay', new Date().toISOString());
+    const freshItem = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        dedupeKey: `r1:fresh:${label}`,
+        sessionId: 's-fresh-race',
+        sessionTitle: 'Fresh Race',
+        turnId: 'fr1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Fresh Race',
+        summary: 'Fresh Race',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        sessionId: 's-fresh-race',
+        turnId: 'fr1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    let releaseFirstReconcile!: () => void;
+    const firstEntered = new Promise<void>((r) => {
+      cursorReadHook = async () => {
+        r();
+        await new Promise<void>((res) => {
+          releaseFirstReconcile = res;
+        });
+      };
+    });
+    const staleReconcilePromise = service.reconcileInboxState('admin');
+    await firstEntered;
+    // User reads the session while the older reconcile is still suspended with empty cursor snapshot
+    readCursors['s-fresh-race'] = new Date(
+      Date.parse(freshItem.item.createdAt) + 5_000,
+    ).toISOString();
+    coordinatorSends = 0;
+    const flushPromise = service.triageQueue.flushNow('admin', coord.id);
+    releaseFirstReconcile();
+    await staleReconcilePromise;
+    const flushRes = await flushPromise;
+    assert.equal(flushRes.ok, true);
+    assert.equal(
+      coordinatorSends,
+      0,
+      `[${label}] P1-4: Pre-dispatch reconcile must run fresh check and invoke 0 LLM sends`,
+    );
+    assert.equal((await store.getItem('admin', freshItem.item.id))!.resolvedBy, 'session_read');
+
+    // P1-5: Terminal items reject late triage callbacks (0 overwrite, 0 audit) & late failure requeues (0 requeue)
+    const termItem = await store.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        dedupeKey: `r1:term:${label}`,
+        sessionId: 's-term',
+        sessionTitle: 'Terminal Lock',
+        turnId: 'tm-1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Terminal Lock',
+        summary: 'Terminal Lock',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        sessionId: 's-term',
+        turnId: 'tm-1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const claimedTerm = await store.claimTriageBatch(
+      'admin',
+      coord.id,
+      `batch-term-${label}`,
+      `req-term-${label}`,
+      5,
+      new Date().toISOString(),
+      { ignoreAvailableAt: true },
+    );
+    assert.equal(claimedTerm.length, 1);
+    // While batch is processing, turn.started resolves the item and skips the processing queue row
+    await service.collector.handleNativeEvent({
+      cursor: 500,
+      type: 'turn.started',
+      sessionId: 's-term',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'tm-2' },
+    });
+    const auditsBefore = (await store.listAudits('admin', coord.id)).length;
+    const lateApply = await service.applyTriageDecisions(fakeReq, {
+      batchId: `batch-term-${label}`,
+      coordinatorId: coord.id,
+      decisions: [
+        { messageId: termItem.item.id, bucket: 'auto_handled', reason: 'Late auto reply' },
+      ],
+      autoHandled: [{ sessionId: 's-term', action: 'late_reply', summary: 'Should not record' }],
+    });
+    assert.equal(
+      lateApply.appliedCount,
+      0,
+      `[${label}] P1-5: Late callback appliedCount must be 0`,
+    );
+    assert.equal(lateApply.autoHandledCount, 0);
+    assert.deepEqual(lateApply.skippedIds, [termItem.item.id]);
+    assert.equal((await store.listAudits('admin', coord.id)).length, auditsBefore);
+    assert.equal(
+      (await store.getItem('admin', termItem.item.id))!.resolvedBy,
+      'session_progressed',
+    );
+    // Late failure path must NOT requeue or fail the already-skipped queue row
+    const lateFail = await store.requeueOrFailTriageBatch(
+      'admin',
+      coord.id,
+      claimedTerm.map((e) => e.id),
+      'timeout',
+      3,
+      new Date().toISOString(),
+      new Date().toISOString(),
+    );
+    assert.deepEqual(lateFail, { requeued: [], failed: [] });
+    const termQ = (await store.listTriageQueue('admin', coord.id)).find(
+      (q) => q.itemId === termItem.item.id,
+    )!;
+    assert.equal(termQ.status, 'skipped');
+
+    // P1-6: Reopening a resolved item persists active_since so immediate refresh does NOT re-close it
+    const reopenItem = await store.ingestInboxMessage({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: `r1:reopen:${label}`,
+      sessionId: 's-reopen',
+      sessionTitle: 'Reopen Session',
+      turnId: 'ro-1',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'Reopen me',
+      summary: 'Reopen me',
+      triageStatus: 'triaged',
+    });
+    await service.resolveItem(fakeReq, reopenItem.item.id);
+    assert.ok(readCursors['s-reopen'], `[${label}] P1-6: resolveItem must persist read cursor`);
+    const reopened = await service.updateItemBucket(fakeReq, reopenItem.item.id, 'action_needed');
+    assert.equal(reopened.status, 'open');
+    assert.ok(reopened.activeSince, `[${label}] P1-6: reopening must persist activeSince`);
+    await service.getStatus(fakeReq);
+    assert.equal(
+      (await store.getItem('admin', reopenItem.item.id))!.status,
+      'open',
+      `[${label}] P1-6: Reopened item must survive subsequent getStatus reconciliation`,
+    );
+    // Once a strictly newer read cursor arrives, the reopened item closes normally
+    readCursors['s-reopen'] = new Date(Date.parse(reopened.activeSince!) + 2_000).toISOString();
+    await service.reconcileInboxState('admin');
+    assert.equal((await store.getItem('admin', reopenItem.item.id))!.resolvedBy, 'session_read');
+
+    // P1-7: markReviewDone writes back markSessionsRead for sessions with no remaining open items
+    markReadCalls.length = 0;
+    await store.ingestInboxMessage({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: `r1:rev-only:${label}`,
+      sessionId: 's-rev-only',
+      sessionTitle: 'Review Only',
+      turnId: 'rv1',
+      source: 'lead_inbox',
+      bucket: 'review',
+      priority: 'review',
+      reason: 'session_reply',
+      title: 'Review Only',
+      summary: 'Review Only',
+      triageStatus: 'triaged',
+    });
+    await store.ingestInboxMessage({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: `r1:rev-mixed-r:${label}`,
+      sessionId: 's-rev-mixed',
+      sessionTitle: 'Review Mixed',
+      turnId: 'rvm1',
+      source: 'lead_inbox',
+      bucket: 'review',
+      priority: 'review',
+      reason: 'session_reply',
+      title: 'Mixed Review',
+      summary: 'Mixed Review',
+      triageStatus: 'triaged',
+    });
+    await store.ingestInboxMessage({
+      ownerId: 'admin',
+      coordinatorId: coord.id,
+      dedupeKey: `r1:rev-mixed-a:${label}`,
+      sessionId: 's-rev-mixed',
+      sessionTitle: 'Review Mixed',
+      turnId: 'rvm2',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'Mixed Action',
+      summary: 'Mixed Action',
+      triageStatus: 'triaged',
+    });
+    const reviewRes = await service.markReviewDone(fakeReq, coord.id);
+    assert.equal(reviewRes.updated, 2);
+    const writtenSessions = markReadCalls.flat();
+    assert.equal(
+      writtenSessions.includes('s-rev-only'),
+      true,
+      `[${label}] P1-7: Fully cleared review session must write back markSessionsRead`,
+    );
+    assert.equal(
+      writtenSessions.includes('s-rev-mixed'),
+      false,
+      `[${label}] P1-7: Session still having open action_needed must NOT be marked fully read`,
+    );
+
+    // P1-9: >2,000 active items — tail item beyond old 2,000-row cap must still reconcile cleanly
+    for (let i = 0; i < 2050; i += 1) {
+      await store.upsertItem({
+        ownerId: 'admin',
+        coordinatorId: coord.id,
+        dedupeKey: `r1:bulk:${label}:${i}`,
+        sessionId: i === 2049 ? 's-tail-2050' : `s-bulk-${i % 25}`,
+        sessionTitle: `Bulk ${i}`,
+        turnId: `b-${i}`,
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: `Bulk ${i}`,
+        summary: `Bulk ${i}`,
+        triageStatus: 'triaged',
+      });
+    }
+    const tailItems = await store.listItems({
+      ownerId: 'admin',
+      sessionId: 's-tail-2050',
+      statuses: ['open'],
+    });
+    assert.equal(tailItems.length, 1);
+    readCursors['s-tail-2050'] = new Date(
+      Date.parse(tailItems[0]!.createdAt) + 5_000,
+    ).toISOString();
+    await service.reconcileInboxState('admin');
+    assert.equal(
+      (await store.getItem('admin', tailItems[0]!.id))!.resolvedBy,
+      'session_read',
+      `[${label}] P1-9: Tail item beyond 2,000 active rows must be reconciled`,
     );
   }
 });

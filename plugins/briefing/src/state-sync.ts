@@ -1,8 +1,8 @@
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
-import { briefingLimits, type BriefingItem } from './model.ts';
+import type { BriefingItem } from './model.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 
-const MAX_RECONCILE_PAGES = 10;
+const READ_CURSOR_CHUNK_SIZE = 200;
 
 export interface ReconcileInboxStateResult {
   resolvedByRead: number;
@@ -20,7 +20,7 @@ export function parseValidTimestampMs(raw?: string): number | undefined {
 }
 
 /**
- * Best-effort write-back to Core's persistent read cursors after an inbox item is
+ * Best-effort write-back to Core's persistent read cursors after inbox items are
  * resolved/dismissed/replied by the user. Never rolls back the already-persisted inbox action.
  */
 export async function markSessionsReadSafe(
@@ -31,20 +31,44 @@ export async function markSessionsReadSafe(
   if (!host.markSessionsRead || sessionIds.length === 0) return;
   const unique = [...new Set(sessionIds.map((id) => id.trim()).filter(Boolean))];
   if (unique.length === 0) return;
-  try {
-    await host.markSessionsRead(unique, { principalId: ownerId });
-  } catch (err) {
-    host.log('warn', 'pier.briefing.mark_sessions_read_failed', {
-      ownerId,
-      sessionIds: unique,
-      error: err instanceof Error ? err.message : String(err),
-    });
+  for (let i = 0; i < unique.length; i += READ_CURSOR_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + READ_CURSOR_CHUNK_SIZE);
+    try {
+      await host.markSessionsRead(chunk, { principalId: ownerId });
+    } catch (err) {
+      host.log('warn', 'pier.briefing.mark_sessions_read_failed', {
+        ownerId,
+        sessionIds: chunk,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 }
 
 /**
- * Resolves open/snoozed items and skips queued triage entries for a session across all known
- * owners (optionally excluding the active turnId so current-turn items are never touched).
+ * Writes back read cursors ONLY for candidate sessions that no longer have any open/snoozed items,
+ * preventing premature session-wide read cursors from closing sibling active items on the same session.
+ */
+export async function markSessionsReadIfNoPendingItems(
+  host: PierPluginServerHost,
+  store: BriefingStoreLike,
+  ownerId: string,
+  candidateSessionIds: readonly string[],
+): Promise<void> {
+  if (!host.markSessionsRead || candidateSessionIds.length === 0) return;
+  const unique = [...new Set(candidateSessionIds.map((id) => id.trim()).filter(Boolean))];
+  if (unique.length === 0) return;
+  const stillActive = await store.listActiveItemsBySessionIds(ownerId, unique);
+  const busySessions = new Set(stillActive.map((item) => item.sessionId));
+  const settled = unique.filter((id) => !busySessions.has(id));
+  if (settled.length > 0) {
+    await markSessionsReadSafe(host, settled, ownerId);
+  }
+}
+
+/**
+ * Resolves open/snoozed items and skips queued/processing triage entries for a session across all
+ * known owners (optionally excluding the active turnId so current-turn items are never touched).
  */
 export async function resolveSessionItemsAcrossOwners(input: {
   store: BriefingStoreLike;
@@ -89,6 +113,49 @@ export async function resolveSessionItemsAcrossOwners(input: {
   return totalResolved;
 }
 
+/**
+ * Atomically progresses a session to a strictly newer turn across all known owners.
+ * Rejects blank turnIds or stale/out-of-order cursors so newer open items are never cleared.
+ */
+export async function progressSessionTurnAcrossOwners(input: {
+  store: BriefingStoreLike;
+  sessionId: string;
+  newTurnId: string;
+  resolvedBy: string;
+  nowIso: string;
+  eventCursor?: number;
+  defaultOwnerId?: string;
+  explicitOwner?: string;
+  onOwnerChanged?(ownerId: string): void;
+}): Promise<number> {
+  const trimmed = input.newTurnId.trim();
+  if (!trimmed) return 0;
+  const known = await input.store.listKnownOwners();
+  const owners = [
+    ...new Set([
+      input.defaultOwnerId ?? 'admin',
+      ...(input.explicitOwner ? [input.explicitOwner] : []),
+      ...known,
+    ]),
+  ];
+  let totalResolved = 0;
+  for (const owner of owners) {
+    const res = await input.store.progressSessionTurn(
+      owner,
+      input.sessionId,
+      trimmed,
+      input.resolvedBy,
+      input.nowIso,
+      { ...(input.eventCursor !== undefined && { eventCursor: input.eventCursor }) },
+    );
+    if (res.resolved > 0 || res.skippedQueue > 0) {
+      totalResolved += res.resolved;
+      input.onOwnerChanged?.(owner);
+    }
+  }
+  return totalResolved;
+}
+
 export async function isSessionArchivedInEvent(
   host: PierPluginServerHost,
   sessionId: string,
@@ -112,35 +179,63 @@ export async function isSessionArchivedInEvent(
   }
 }
 
-async function listActiveInboxItems(
-  store: BriefingStoreLike,
-  ownerId: string,
-): Promise<BriefingItem[]> {
-  const pageSize = briefingLimits.maxListLimit;
-  const all: BriefingItem[] = [];
-  for (let page = 0; page < MAX_RECONCILE_PAGES; page += 1) {
-    const batch = await store.listItems({
-      ownerId,
-      statuses: ['open', 'snoozed'],
-      limit: pageSize,
-      offset: page * pageSize,
-    });
-    all.push(...batch);
-    if (batch.length < pageSize) break;
+export function isItemReadByCursor(item: BriefingItem, readAtMs: number): boolean {
+  const activeSinceMs = parseValidTimestampMs(item.activeSince);
+  if (activeSinceMs !== undefined) {
+    const createdAtMs = parseValidTimestampMs(item.createdAt);
+    const floorMs =
+      createdAtMs !== undefined ? Math.max(createdAtMs, activeSinceMs) : activeSinceMs;
+    return readAtMs > floorMs;
   }
-  return all;
+  const createdAtMs = parseValidTimestampMs(item.createdAt);
+  return createdAtMs !== undefined && readAtMs >= createdAtMs;
 }
 
 /**
- * Lightweight, single-flight-deduplicated state synchronizer that reconciles open/snoozed
- * briefing inbox items against Core's persistent read cursors and archived session flags.
+ * Computes a durable `activeSince` floor when a closed item is manually reopened, ensuring it is
+ * at least as new as the session's existing read cursor so the next reconciliation won't re-close it.
+ */
+export async function resolveReopenActiveSinceIso(
+  host: PierPluginServerHost,
+  ownerId: string,
+  sessionId: string,
+  nowMs: number = Date.now(),
+): Promise<string> {
+  let floorMs = nowMs;
+  if (host.readSessionReadCursors) {
+    try {
+      const cursors = await host.readSessionReadCursors({
+        principalId: ownerId,
+        sessionIds: [sessionId],
+      });
+      const curMs = parseValidTimestampMs(cursors[sessionId]);
+      if (curMs !== undefined && curMs > floorMs) floorMs = curMs;
+    } catch (err) {
+      host.log('warn', 'pier.briefing.reopen_read_cursor_failed', {
+        ownerId,
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return new Date(floorMs).toISOString();
+}
+
+/**
+ * Single-flight state synchronizer that reconciles all open/snoozed briefing items (without
+ * pagination caps) against Core's persistent read cursors and archived session flags using
+ * exact millisecond comparison and atomic ID-targeted DB updates.
  */
 export class BriefingStateSynchronizer {
   private readonly host: PierPluginServerHost;
   private readonly store: BriefingStoreLike;
   private readonly now: () => number;
   private readonly defaultOwnerId: string;
-  private readonly inFlight = new Map<string, Promise<ReconcileInboxStateResult>>();
+  private seq = 0;
+  private readonly inFlight = new Map<
+    string,
+    { startedAtSeq: number; promise: Promise<ReconcileInboxStateResult> }
+  >();
 
   constructor(
     host: PierPluginServerHost,
@@ -154,19 +249,32 @@ export class BriefingStateSynchronizer {
     this.defaultOwnerId = defaultOwnerId;
   }
 
-  reconcileInboxState(
+  async reconcileInboxState(
     ownerId: string,
-    options?: { notifyWorkspace?: boolean },
+    options?: { notifyWorkspace?: boolean; requireFresh?: boolean },
   ): Promise<ReconcileInboxStateResult> {
-    const existing = this.inFlight.get(ownerId);
-    if (existing) return existing;
-    const task = this.runReconcile(ownerId, options?.notifyWorkspace !== false).finally(() => {
-      if (this.inFlight.get(ownerId) === task) {
-        this.inFlight.delete(ownerId);
+    const requireFresh = Boolean(options?.requireFresh);
+    const requestedAtSeq = requireFresh ? ++this.seq : 0;
+
+    while (true) {
+      const existing = this.inFlight.get(ownerId);
+      if (existing) {
+        if (!requireFresh || existing.startedAtSeq >= requestedAtSeq) {
+          return existing.promise;
+        }
+        await existing.promise;
+        continue;
       }
-    });
-    this.inFlight.set(ownerId, task);
-    return task;
+
+      const startedAtSeq = ++this.seq;
+      const promise = this.runReconcile(ownerId, options?.notifyWorkspace !== false).finally(() => {
+        if (this.inFlight.get(ownerId)?.promise === promise) {
+          this.inFlight.delete(ownerId);
+        }
+      });
+      this.inFlight.set(ownerId, { startedAtSeq, promise });
+      return promise;
+    }
   }
 
   async reconcileAllKnownOwners(): Promise<void> {
@@ -181,23 +289,20 @@ export class BriefingStateSynchronizer {
     ownerId: string,
     notifyWorkspace: boolean,
   ): Promise<ReconcileInboxStateResult> {
-    const activeItems = await listActiveInboxItems(this.store, ownerId);
-    if (activeItems.length === 0) {
+    const sessionIds = await this.store.listActiveSessionIds(ownerId);
+    if (sessionIds.length === 0) {
       return { resolvedByRead: 0, resolvedByArchive: 0, skippedQueueCount: 0, changed: false };
     }
 
-    const itemsBySession = new Map<string, BriefingItem[]>();
-    for (const item of activeItems) {
-      const list = itemsBySession.get(item.sessionId);
-      if (list) list.push(item);
-      else itemsBySession.set(item.sessionId, [item]);
-    }
-    const sessionIds = [...itemsBySession.keys()];
-
-    const [cursors, sessionCatalog] = await Promise.all([
-      this.readCursorsSafe(ownerId, sessionIds),
+    const [cursors, sessionCatalog, activeItems] = await Promise.all([
+      this.readCursorsChunkedSafe(ownerId, sessionIds),
       this.listSessionsSafe(),
+      this.store.listActiveItemsBySessionIds(ownerId, sessionIds),
     ]);
+
+    if (activeItems.length === 0) {
+      return { resolvedByRead: 0, resolvedByArchive: 0, skippedQueueCount: 0, changed: false };
+    }
 
     const archivedSessions = new Set<string>();
     if (sessionCatalog) {
@@ -206,45 +311,43 @@ export class BriefingStateSynchronizer {
       }
     }
 
+    const readIdsByTimestamp = new Map<string, string[]>();
+    const archivedIds: string[] = [];
+
+    for (const item of activeItems) {
+      const readAtMs = parseValidTimestampMs(cursors[item.sessionId]);
+      if (readAtMs !== undefined && isItemReadByCursor(item, readAtMs)) {
+        const readAtIso = new Date(readAtMs).toISOString();
+        const group = readIdsByTimestamp.get(readAtIso);
+        if (group) group.push(item.id);
+        else readIdsByTimestamp.set(readAtIso, [item.id]);
+        continue;
+      }
+      if (archivedSessions.has(item.sessionId)) {
+        archivedIds.push(item.id);
+      }
+    }
+
     const nowIso = new Date(this.now()).toISOString();
     let resolvedByRead = 0;
     let resolvedByArchive = 0;
     let skippedQueueCount = 0;
 
-    for (const [sessionId, sessionItems] of itemsBySession) {
-      const readAtMs = parseValidTimestampMs(cursors[sessionId]);
-      const readMatchedIds = new Set<string>();
+    for (const [readAtIso, ids] of readIdsByTimestamp) {
+      const res = await this.store.resolveItemsByIds(ownerId, ids, 'session_read', readAtIso);
+      resolvedByRead += res.resolved;
+      skippedQueueCount += res.skippedQueue;
+    }
 
-      if (readAtMs !== undefined) {
-        const readAtIso = new Date(readAtMs).toISOString();
-        for (const item of sessionItems) {
-          const createdAtMs = parseValidTimestampMs(item.createdAt);
-          if (createdAtMs !== undefined && readAtMs >= createdAtMs) {
-            readMatchedIds.add(item.id);
-          }
-        }
-        if (readMatchedIds.size > 0) {
-          resolvedByRead += await this.store.resolveItemsBySession(
-            ownerId,
-            sessionId,
-            'session_read',
-            { upToIso: readAtIso, resolvedAt: readAtIso },
-          );
-          for (const itemId of readMatchedIds) {
-            skippedQueueCount += await this.store.skipQueuedTriageByItem(ownerId, itemId, nowIso);
-          }
-        }
-      }
-
-      if (archivedSessions.has(sessionId) && readMatchedIds.size < sessionItems.length) {
-        resolvedByArchive += await this.store.resolveItemsBySession(
-          ownerId,
-          sessionId,
-          'session_archived',
-          { resolvedAt: nowIso },
-        );
-        skippedQueueCount += await this.store.skipQueuedTriageBySession(ownerId, sessionId, nowIso);
-      }
+    if (archivedIds.length > 0) {
+      const res = await this.store.resolveItemsByIds(
+        ownerId,
+        archivedIds,
+        'session_archived',
+        nowIso,
+      );
+      resolvedByArchive += res.resolved;
+      skippedQueueCount += res.skippedQueue;
     }
 
     const changed = resolvedByRead > 0 || resolvedByArchive > 0 || skippedQueueCount > 0;
@@ -254,21 +357,32 @@ export class BriefingStateSynchronizer {
     return { resolvedByRead, resolvedByArchive, skippedQueueCount, changed };
   }
 
-  private async readCursorsSafe(
+  private async readCursorsChunkedSafe(
     ownerId: string,
     sessionIds: readonly string[],
   ): Promise<Record<string, string>> {
     if (!this.host.readSessionReadCursors || sessionIds.length === 0) return {};
-    try {
-      const res = await this.host.readSessionReadCursors({ principalId: ownerId, sessionIds });
-      return res && typeof res === 'object' ? res : {};
-    } catch (err) {
-      this.host.log('warn', 'pier.briefing.read_cursors_failed', {
-        ownerId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return {};
+    const merged: Record<string, string> = {};
+    for (let i = 0; i < sessionIds.length; i += READ_CURSOR_CHUNK_SIZE) {
+      const chunk = sessionIds.slice(i, i + READ_CURSOR_CHUNK_SIZE);
+      try {
+        const res = await this.host.readSessionReadCursors({
+          principalId: ownerId,
+          sessionIds: chunk,
+        });
+        if (res && typeof res === 'object') {
+          for (const [k, v] of Object.entries(res)) {
+            if (typeof v === 'string') merged[k] = v;
+          }
+        }
+      } catch (err) {
+        this.host.log('warn', 'pier.briefing.read_cursors_failed', {
+          ownerId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
+    return merged;
   }
 
   private async listSessionsSafe(): Promise<readonly { id: string; archived?: boolean }[] | null> {
