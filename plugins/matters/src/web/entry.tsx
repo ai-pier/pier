@@ -42,9 +42,22 @@ const QUERY_RETRY_MAX_MS = 15_000;
 export function register(host: PierWebPluginHost) {
   const client = new MattersClient({ requestJson: host.request });
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let checkedSessionIds = new Set<string>();
+  let lastCatalog: readonly Session[] | undefined;
+  let unchecked: string[] = [];
   const workspaceQuery = new QueryObserver(cache, {
     queryKey: ['matters-workspace'],
-    queryFn: ({ signal }) => client.mattersWorkspace({ signal, compact: true }),
+    queryFn: async ({ signal }) => {
+      // A response can only confirm membership for sessions already known when the request began.
+      const sessions = host.getState().sessions;
+      const next = await client.mattersWorkspace({ signal, compact: true });
+      if (!signal.aborted) {
+        checkedSessionIds = new Set(sessions.map((s) => s.id));
+        lastCatalog = sessions;
+        unchecked = [];
+      }
+      return next;
+    },
   });
   let workspace: MatterWorkspaceSnapshot | undefined;
   let active = '';
@@ -277,6 +290,10 @@ export function register(host: PierWebPluginHost) {
     });
   }
   function refresh() {
+    // TanStack joins an in-flight initial load even on invalidation. Supersede that stale read.
+    if (!workspace && workspaceQuery.getCurrentResult().isFetching) {
+      void cache.cancelQueries({ queryKey: ['matters-workspace'] }, { silent: true });
+    }
     void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
     void cache.invalidateQueries({ queryKey: ['matter-detail'] });
     void cache.invalidateQueries({ queryKey: ['matters-global-memory'] });
@@ -312,8 +329,20 @@ export function register(host: PierWebPluginHost) {
     getWorkspace,
     onInvalidate: () => host.invalidate(),
   });
-  const scope = createSidebarScope(host, getWorkspace, refresh);
-  const { syncCoordReadCursors, recordSessionForScope } = scope;
+  function getSidebarWorkspace(sessions = host.getState().sessions) {
+    if (!workspace) return;
+    if (lastCatalog !== sessions) {
+      lastCatalog = sessions;
+      unchecked = sessions.filter((s) => !checkedSessionIds.has(s.id)).map((s) => s.id);
+    }
+    if (!unchecked.length) return workspace;
+    return {
+      ...workspace,
+      pendingSessionIds: [...(workspace.pendingSessionIds ?? []), ...unchecked],
+    };
+  }
+  const scope = createSidebarScope(host, getSidebarWorkspace, refresh);
+  const { syncCoordReadCursors } = scope;
   const unregisterCoordinatorResolver =
     host.registerCoordinatorResolver?.((context) => scope.resolveActiveCoordinator(context)) ??
     (() => {});
@@ -347,12 +376,21 @@ export function register(host: PierWebPluginHost) {
 
   registerMentionRanker(host, getWorkspace);
   host.registerSidebarPartitioner((allSessions, filterCtx) => {
-    if (!workspace) return { hiddenSessionIds: [] };
-    const m = model(workspace);
+    const current = getSidebarWorkspace(allSessions);
+    if (!current) {
+      const loading = !consecutiveQueryFailures;
+      return {
+        hiddenSessionIds: [],
+        hasGroups: loading,
+        suppressStandalone: loading,
+        suppressEmptyState: loading,
+      };
+    }
+    const m = model(current);
     const { suppressStandalone, standaloneFocused, suppressEmptyState } =
       scope.resolveSidebarPartition(m, allSessions, filterCtx);
     return {
-      hiddenSessionIds: m.bindingBySession.keys(),
+      hiddenSessionIds: m.nonStandaloneIds,
       attentionSessionIds: m.needsHumanSessionIds,
       sessionPills: m.coordinatorIds.size
         ? new Map([...m.coordinatorIds].map((id) => [id, leadPills[filterCtx?.isEn ? 'en' : 'zh']]))
@@ -438,11 +476,12 @@ export function register(host: PierWebPluginHost) {
   });
   mount('sidebar.top', (ctx) => {
     lastSlotIsEn = ctx.isEn;
-    return workspace ? (
+    const current = getSidebarWorkspace();
+    return current ? (
       <SidebarTree
         {...ctx}
         {...{
-          workspace,
+          workspace: current,
           host,
           client,
           scope,
@@ -605,6 +644,7 @@ export function register(host: PierWebPluginHost) {
     window.addEventListener('offline', onOffline);
   }
 
+  const unsubscribeDispatch = host.onPluginEvent?.('matters.delegation.dispatched', refresh);
   const unsubscribeParallelTree = subscribeParallelTreeEnabled(() => {
     if (!disposed) host.invalidate();
   });
@@ -618,13 +658,7 @@ export function register(host: PierWebPluginHost) {
         unregisterCompactBadge();
         unregisterCompactBadge = undefined;
       }
-      const currentSelected = host.getState().selectedSessionId;
-      if (currentSelected) {
-        recordSessionForScope(currentSelected);
-      } else {
-        scope.flushPendingAutoSelect();
-      }
-      syncCoordReadCursors();
+      scope.syncSelection();
     }
     if (result.isSuccess) {
       consecutiveQueryFailures = 0;
@@ -677,6 +711,7 @@ export function register(host: PierWebPluginHost) {
     unregisterCoordinatorCandidateFilter();
     unregisterCoordinatorResolver();
     unregisterCompactBadge?.();
+    unsubscribeDispatch?.();
     unsubscribeParallelTree();
     unsubscribeHostState();
     scope.dispose();

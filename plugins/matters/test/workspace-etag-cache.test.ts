@@ -276,6 +276,39 @@ test('multi-tenant workspace cache and ETag strictly isolate admin vs regular us
   });
   assert.equal(userA304.statusCode, 304);
 
+  // Transient dispatch state is only visible for readable matters, even with a cached snapshot.
+  host.listSessionsForRequest = async () => ({
+    sessions: [
+      {
+        id: 'child',
+        nativeId: 'child',
+        agent: 'codex',
+        title: '',
+        cwd: dir,
+        updatedAt: '',
+        activity: { state: 'running' },
+      },
+    ],
+    issues: [],
+  });
+  const compact = (actor: string, etag?: string) =>
+    app.inject({
+      method: 'GET',
+      url: '/api/matters/workspace?compact=1',
+      headers: { 'x-test-actor': actor, ...(etag && { 'if-none-match': etag }) },
+    });
+  const cached = (await compact('user-b')).headers.etag as string;
+  routeCtx.pendingDispatches.add({ matterId: mB.id, observed: false, matches: () => true });
+  assert.equal(
+    (await compact('user-a')).json<MatterWorkspaceSnapshot>().pendingSessionIds,
+    undefined,
+  );
+  const transient = await compact('user-b', cached);
+  assert.deepEqual(transient.json<MatterWorkspaceSnapshot>().pendingSessionIds, ['child']);
+  assert.equal(transient.headers['cache-control'], 'private, no-store');
+  routeCtx.pendingDispatches.clear();
+  assert.equal((await compact('user-b', cached)).statusCode, 304);
+
   // Dynamic ACL grant for user-a without bumping store.revision invalidates user-a ETag!
   allowUserASeeB = true;
   const userAGranted = await app.inject({

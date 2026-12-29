@@ -146,9 +146,12 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   const pilotEnabled =
     mattersWorkspace?.experimental?.enabled && mattersWorkspace.experimental.autoGroupEnabled;
   const coordinatorIds = new Set(pilotEnabled ? mattersWorkspace.unboundCoordinatorIds : []);
+  // The active, focused tree is only a subset of all sessions that belong to matters.
+  const nonStandaloneIds = new Set(mattersWorkspace?.pendingSessionIds);
   const bindingBySession = new Map<string, MatterSessionBinding>();
   const bindingsByMatter = new Map<string, MatterSessionBinding[]>();
   for (const b of mattersWorkspace?.bindings ?? []) {
+    nonStandaloneIds.add(b.sessionId);
     if (!matterById.has(b.matterId)) continue;
     if (b.focused !== false) {
       bindingBySession.set(b.sessionId, b);
@@ -191,6 +194,7 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     matterById,
     childrenByParent,
     bindingBySession,
+    nonStandaloneIds,
     bindingsByMatter,
     needsHumanSessionIds,
     needsHumanByChild,

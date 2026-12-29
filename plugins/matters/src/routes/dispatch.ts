@@ -16,6 +16,7 @@ import {
   agentIdPattern,
   pierMcpAccessModes,
   type Agent,
+  type Session,
   type PermissionMode,
   type PierMcpAccess,
   isPermissionModeWithinCeiling,
@@ -170,6 +171,7 @@ export function registerDispatchRoute(
     permissionModesForInheritance,
     matterPermissionMode,
     dispatchPrompts,
+    pendingDispatches,
   } = ctx;
   api.post<{ Body: DispatchMatterInput }>(
     '/matters/dispatch',
@@ -639,16 +641,35 @@ export function registerDispatchRoute(
           },
         };
         dispatchPrompts.set(pluginData, prompt);
-        receipt = await host.createSession({
-          ...target,
-          cwd,
-          text: finalText,
-          requestId,
-          request: req,
-          ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),
-          ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
-          pluginData,
-        });
+        // Native discovery can beat the receipt. Only defer new candidates, never infer a binding.
+        const matchesTarget = (s: Session) =>
+          s.agent === target.agent &&
+          s.device?.id === (remote ? target.deviceId : undefined) &&
+          (!s.cwd || s.cwd === cwd);
+        const existing = new Set(
+          (await host.listSessions()).sessions.filter(matchesTarget).map((s) => s.id),
+        );
+        const pending = {
+          matterId,
+          observed: false,
+          matches: (s: Session) => matchesTarget(s) && !existing.has(s.id),
+        };
+        pendingDispatches.add(pending);
+        try {
+          receipt = await host.createSession({
+            ...target,
+            cwd,
+            text: finalText,
+            requestId,
+            request: req,
+            ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),
+            ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
+            pluginData,
+          });
+        } finally {
+          pendingDispatches.delete(pending);
+          if (pending.observed) host.notifyWorkspaceChange();
+        }
       } catch (error) {
         if (
           created &&

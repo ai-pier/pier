@@ -333,6 +333,41 @@ test('selecting an active standalone session in parallel tree mode keeps matters
   }
 });
 
+test('a new selection waits for membership even when the host has no catalog revision', () => {
+  const workspace = makeWorkspace();
+  const sessions = [makeSession('s-alpha-lead'), makeSession('s-alpha-member')];
+  const fake = createFakeHost({
+    sessions,
+    selectedSessionId: 's-alpha-lead',
+    devices: [],
+    runtimes: [],
+  });
+  let checks = 0;
+  const scope = createSidebarScope(
+    fake.host,
+    () => workspace,
+    () => {
+      checks++;
+    },
+  );
+  scope.setScope('m-alpha');
+  scope.syncSelection();
+  scope.markRefreshed();
+
+  workspace.pendingSessionIds = ['new'];
+  const next = [...sessions, makeSession('new', 'running')];
+  fake.setState({ sessions: next, selectedSessionId: 'new' });
+  assert.equal(checks, 1);
+  assert.equal(scope.resolveEffectiveScope(model(workspace), next, 'new'), 'm-alpha');
+  scope.setScope(STANDALONE_SCOPE, '', { autoSelect: true });
+  assert.deepEqual(fake.selectedCalls, []);
+  scope.setScope('m-alpha');
+  delete workspace.pendingSessionIds;
+  scope.syncSelection();
+  assert.equal(scope.resolveEffectiveScope(model(workspace), next, 'new'), STANDALONE_SCOPE);
+  scope.dispose();
+});
+
 test('passive catalogRevision bypasses 5s cooldown on new session IDs or missing focused-matter bindings while throttling status jitter', () => {
   const sessions = [makeSession('s-alpha-lead', 'running')];
   let workspace = makeWorkspace();

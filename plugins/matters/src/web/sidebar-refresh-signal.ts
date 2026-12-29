@@ -45,7 +45,11 @@ export function createPassiveRefreshSignalTracker(
       }
       knownSessionIds = currentIds;
 
-      let relevantNewSession = false;
+      // A new ID missing from the previous workspace needs a membership check in every scope.
+      const boundIds = newSessionIds.length
+        ? new Set(workspace?.bindings.map((b) => b.sessionId))
+        : undefined;
+      let relevantNewSession = newSessionIds.some((id) => !boundIds?.has(id));
       let missingBindingNeedsRefresh = false;
       let missingBindingRecovered = false;
       let emptyMatterNeedsRefresh = false;

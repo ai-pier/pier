@@ -1195,6 +1195,141 @@ async function browserPage(t: TestContext) {
   return page;
 }
 
+test('failed dispatch releases the unconfirmed native session without changing bindings', async (t) => {
+  const { client, dir, call, hooks, create } = await fixture(t);
+  const original = await create('codex');
+  const matter = await client.createMatter({ title: 'Dispatch failure' });
+  const before = await client.mattersWorkspace({ compact: true });
+  let pending: string[] | undefined;
+  hooks.beforeReceipt = async () => {
+    await call('POST', 'sessions/refresh');
+    pending = (await client.mattersWorkspace({ compact: true })).pendingSessionIds;
+    throw new Error('fixture dispatch failed');
+  };
+  await assert.rejects(
+    client.dispatchMatterSession({
+      matterId: matter.id,
+      agent: 'codex',
+      cwd: dir,
+      text: 'worker',
+      goal: 'worker',
+      requestId: randomUUID(),
+    }),
+  );
+  assert.equal(pending?.length, 1);
+  assert.notEqual(pending?.[0], original.sessionId);
+  const after = await client.mattersWorkspace({ compact: true });
+  assert.equal(after.pendingSessionIds, undefined);
+  assert.deepEqual(after.bindings, before.bindings);
+});
+
+for (const earlyCatalog of [true, false]) {
+  test(`Web keeps dispatched children out of standalone during ${earlyCatalog ? 'native startup' : 'a stale first workspace load'}`, async (t) => {
+    const { client, base, dir, journal, hooks, sessions, create } = await fixture(t);
+    const standalone = await create('codex');
+    const lead = await create('agy');
+    const matter = await client.createMatter({ title: 'Live matter' });
+    await client.assignSessionMatter(matter.id, {
+      sessionId: lead.sessionId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    if (earlyCatalog)
+      await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+    const page = await browserPage(t);
+    const workspaceUrl = '**/api/matters/workspace?compact=1';
+    const firstRequest = page.waitForRequest(workspaceUrl);
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (!earlyCatalog) {
+      const stale = await client.mattersWorkspace({ compact: true });
+      await page.route(
+        workspaceUrl,
+        async (route) => {
+          await delayed;
+          await route.fulfill({ json: stale });
+        },
+        { times: 1 },
+      );
+    }
+    await page.goto(`${base}/#token=${journal.token}&session=${standalone.sessionId}`);
+    const independentRow = (id: string) =>
+      page.locator(`.standalone-zone [data-session-id="${id}"]`);
+    if (earlyCatalog) {
+      await page.getByTestId('matter-scope-standalone').click();
+      await independentRow(standalone.sessionId).waitFor();
+    } else {
+      await firstRequest;
+    }
+    const observed = await page.evaluateHandle(() => {
+      const seen = new Set<string>();
+      new MutationObserver(() => {
+        for (const row of document.querySelectorAll<HTMLElement>(
+          '.standalone-zone [data-session-id]',
+        )) {
+          seen.add(row.dataset.sessionId!);
+        }
+      }).observe(document.body, { childList: true, subtree: true, attributes: true });
+      return seen;
+    });
+    const catalog = page.waitForResponse(async (res) => {
+      if (new URL(res.url()).pathname !== '/api/sessions' || res.status() !== 200) return false;
+      return (await res.json()).sessions.some(
+        (s: { id: string }) => s.id !== standalone.sessionId && s.id !== lead.sessionId,
+      );
+    });
+    hooks.beforeReceipt = async () => {
+      hooks.beforeReceipt = undefined;
+      const child = [...sessions.values()].at(-1)!.session;
+      child.activity = { state: 'running' };
+      if (earlyCatalog) {
+        const check = page.waitForResponse(
+          async (res) =>
+            new URL(res.url()).pathname === '/api/matters/workspace' &&
+            res.status() === 200 &&
+            (await res.json()).pendingSessionIds?.length === 1,
+        );
+        await new PierClient({ baseUrl: base, token: journal.token }).refreshCatalog();
+        await catalog;
+        await check;
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            ),
+        );
+        assert.ok(await independentRow(standalone.sessionId).isVisible());
+      }
+    };
+    const { receipt } = await client.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: lead.sessionId,
+      agent: 'codex',
+      worktree: 'none',
+      cwd: dir,
+      text: 'worker',
+      goal: 'worker',
+      requestId: randomUUID(),
+    });
+    await catalog;
+    release();
+    await page.getByTestId('matter-scope-standalone').click();
+    await independentRow(standalone.sessionId).waitFor();
+    assert.equal(await observed.evaluate((seen, id) => seen.has(id), receipt.sessionId!), false);
+    await page.getByTestId('matter-picker-btn').click();
+    await page.locator(`[data-testid=matter-picker-item][data-matter-id="${matter.id}"]`).click();
+    await page
+      .locator(`[data-testid=session-row][data-session-id="${receipt.sessionId}"]`)
+      .first()
+      .waitFor({ timeout: 3000 });
+    await page.getByTestId('matter-scope-standalone').click();
+    const ordinary = await create('codex');
+    await independentRow(ordinary.sessionId).waitFor({ timeout: 3000 });
+  });
+}
+
 test('Web unbound Pilot stays visible after skip_task and links without losing the lead role', async (t) => {
   const { client, base, journal, create } = await fixture(t);
   const ordinary = await create('codex');

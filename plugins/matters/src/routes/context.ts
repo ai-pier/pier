@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { collaborationPrompt, type DispatchPrompt } from '../prompts.ts';
 import { isPilotCoordinator } from '../coordinator.ts';
 import { emitMemoryInjected, memoryPointers } from '../events.ts';
-import { PierError, type Agent, type PierMcpAccess } from '@ai-pier/core';
+import { PierError, type Agent, type PierMcpAccess, type Session } from '@ai-pier/core';
 import {
   compareMatterTimestamps,
   computeMatterSessionIndexStatus,
@@ -434,6 +434,11 @@ export function createMatterRouteContext(
     matterGrants,
     // Only plugin-issued dispatches can claim ownership. Keep prompt snapshots out of the journal.
     dispatchPrompts: new WeakMap<object, DispatchPrompt>(),
+    pendingDispatches: new Set<{
+      matterId: string;
+      observed: boolean;
+      matches: (session: Session) => boolean;
+    }>(),
     canAccessMatter,
     assertMatterAccess,
     assertNoMatterGrant,

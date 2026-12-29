@@ -184,16 +184,16 @@ export function SidebarTree(props: SidebarProps) {
   }, [rootMatters, rootStatsMap, orderMode]);
 
   const standaloneAll = useMemo(
-    () => allSessions.filter((s) => !matterModel.bindingBySession.has(s.id)),
+    () => allSessions.filter((s) => !matterModel.nonStandaloneIds.has(s.id)),
     [allSessions, matterModel],
   );
   const standaloneFiltered = useMemo(
-    () => filtered.filter((s) => !matterModel.bindingBySession.has(s.id)),
+    () => filtered.filter((s) => !matterModel.nonStandaloneIds.has(s.id)),
     [filtered, matterModel],
   );
   const standaloneAllCount = standaloneAll.length;
   const activeStandaloneCount = useMemo(
-    () => countActiveStandaloneSessions(allSessions, matterModel.bindingBySession),
+    () => countActiveStandaloneSessions(allSessions, matterModel.nonStandaloneIds),
     [allSessions, matterModel],
   );
   const standaloneFilteredCount = standaloneFiltered.length;

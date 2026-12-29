@@ -40,6 +40,7 @@ export function registerMatterRoutes(
     engine,
     starterTemplates,
     matterGrants,
+    pendingDispatches,
     canAccessMatter,
     assertMatterAccess,
     assertNoMatterGrant,
@@ -73,6 +74,9 @@ export function registerMatterRoutes(
       const compact = req.query.compact === '1' || req.query.compact === 'true';
       const principal = host.getRequestPrincipal(req);
       let serialized: SerializedWorkspaceResponse;
+      let pending = compact && principal ? [...pendingDispatches] : [];
+      // A dispatch may finish while the snapshot is being read, including on failure.
+      for (const dispatch of pending) dispatch.observed = true;
 
       if (principal?.role === 'admin') {
         serialized = await workspaceCache.getAdminResponse(compact);
@@ -85,6 +89,7 @@ export function registerMatterRoutes(
           if (await canAccessMatter(req, 'read', matter)) visibleMatters.push(matter);
         }
         const visibleIds = new Set(visibleMatters.map((m) => m.id));
+        pending = pending.filter((p) => visibleIds.has(p.matterId));
         const memoryCounts: Record<string, number> = {};
         for (const [id, count] of Object.entries(snapshot.memoryCounts)) {
           if (visibleIds.has(id)) memoryCounts[id] = count;
@@ -104,6 +109,19 @@ export function registerMatterRoutes(
         });
       }
 
+      // Pending IDs are request-scoped and transient, outside the revision/ETag cache.
+      if (pending.length) {
+        const { sessions } = await host.listSessionsForRequest(req);
+        const pendingSessionIds = sessions
+          .filter((s) => pending.some((p) => p.matches(s)))
+          .map((s) => s.id);
+        if (pendingSessionIds.length) {
+          return reply.header('Cache-Control', 'private, no-store').send({
+            ...JSON.parse(serialized.json),
+            pendingSessionIds,
+          });
+        }
+      }
       const matched = matchesIfNoneMatch(req.headers['if-none-match'], serialized.etag);
       reply.header('Cache-Control', 'private, no-cache');
       if (matched) {

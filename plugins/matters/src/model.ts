@@ -622,6 +622,8 @@ export interface MatterWorkspaceSnapshot {
   experimental?: MatterExperimentalSettings;
   intakes?: MatterIntakeRecord[];
   unboundCoordinatorIds?: string[];
+  /** Visible in the catalog while a dispatch is still waiting for its native receipt. */
+  pendingSessionIds?: string[];
   enabled: true;
   revision: number;
   matters: Matter[];

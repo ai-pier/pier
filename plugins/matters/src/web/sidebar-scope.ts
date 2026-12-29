@@ -63,7 +63,8 @@ export function createSidebarScope(
   let lastRefreshAt = 0;
   let pendingRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
-  const refreshSignals = createPassiveRefreshSignalTracker(host.getState().sessions);
+  let catalog = host.getState().sessions;
+  const refreshSignals = createPassiveRefreshSignalTracker(catalog);
 
   const readCursors = createSidebarReadCursors(host, getWorkspace, { now });
   const { syncCoordReadCursors, markCoordinatorRead } = readCursors;
@@ -144,7 +145,10 @@ export function createSidebarScope(
           changed = true;
         }
       }
-    } else if (host.getState().sessions.some((s) => s.id === sessionId)) {
+    } else if (
+      !m.nonStandaloneIds.has(sessionId) &&
+      host.getState().sessions.some((s) => s.id === sessionId)
+    ) {
       if (lastSessionByScope[STANDALONE_SCOPE] !== sessionId) {
         lastSessionByScope[STANDALONE_SCOPE] = sessionId;
         changed = true;
@@ -355,40 +359,36 @@ export function createSidebarScope(
       readCursors.refreshFromServer();
     }
     wasDisconnected = nextDisconnected;
-    const workspace = getWorkspace();
-    const effectiveScopeNow = workspace
-      ? resolveEffectiveScope(
-          model(workspace),
-          state.sessions,
-          state.selectedSessionId,
-          state.dismissals,
-        )
-      : focusedScope;
-    const nextManualEpoch = state.manualRefreshEpoch ?? 0;
-    if (nextManualEpoch !== manualRefreshEpoch) {
-      manualRefreshEpoch = nextManualEpoch;
-      revision = state.catalogRevision;
-      refreshSignals.observe({
-        sessions: state.sessions,
-        workspace,
-        effectiveScope: effectiveScopeNow,
-        drillMatterId,
-      });
-      runRefreshNow();
-    } else if (state.catalogRevision !== revision) {
+    const manual = (state.manualRefreshEpoch ?? 0) !== manualRefreshEpoch;
+    const changed = state.catalogRevision !== revision;
+    if (manual || changed || state.sessions !== catalog) {
+      const workspace = getWorkspace();
       const hadRevision = revision !== undefined;
+      manualRefreshEpoch = state.manualRefreshEpoch ?? 0;
       revision = state.catalogRevision;
+      catalog = state.sessions;
       const { bypassCooldown } = refreshSignals.observe({
-        sessions: state.sessions,
+        sessions: catalog,
         workspace,
-        effectiveScope: effectiveScopeNow,
+        effectiveScope: workspace
+          ? resolveEffectiveScope(
+              model(workspace),
+              catalog,
+              state.selectedSessionId,
+              state.dismissals,
+            )
+          : focusedScope,
         drillMatterId,
       });
-      if (hadRevision) {
-        if (bypassCooldown) runRefreshNow();
-        else schedulePassiveRefresh();
-      }
+      if (manual || bypassCooldown) runRefreshNow();
+      else if (changed && hadRevision) schedulePassiveRefresh();
     }
+    syncSelection();
+  });
+
+  function syncSelection() {
+    const state = host.getState();
+    const workspace = getWorkspace();
     const nextSelected = state.selectedSessionId ?? '';
     if (!nextSelected) {
       lastSyncedSessionId = '';
@@ -399,6 +399,12 @@ export function createSidebarScope(
       return;
     }
     pendingAutoSelectTarget = '';
+    // Revisit a newly selected session when its membership check completes.
+    if (
+      workspace?.pendingSessionIds?.includes(nextSelected) &&
+      !workspace.bindings.some((b) => b.sessionId === nextSelected)
+    )
+      return;
     if (!selectionInitialized) {
       selectionInitialized = true;
       lastSyncedSessionId = nextSelected;
@@ -459,7 +465,7 @@ export function createSidebarScope(
           setScope(rootId, '');
           return;
         }
-      } else {
+      } else if (!m.nonStandaloneIds.has(nextSelected)) {
         if (focusedScope === COORDINATORS_SCOPE && m.coordinatorIds.has(nextSelected)) {
           if (cursorChanged) host.invalidate();
           return;
@@ -484,7 +490,7 @@ export function createSidebarScope(
       recordSessionForScope(nextSelected);
       if (syncCoordReadCursors()) host.invalidate();
     }
-  });
+  }
 
   const { resolveActiveCoordinator, isCoordinatorCandidateAllowed } = createCoordinatorResolver(
     host,
@@ -540,6 +546,7 @@ export function createSidebarScope(
   }
 
   return {
+    syncSelection,
     setScope,
     syncFilterActive,
     setFilterScope,
@@ -549,10 +556,8 @@ export function createSidebarScope(
     resolveSidebarPartition,
     focusCreated,
     cancelPendingAutoSelect,
-    flushPendingAutoSelect,
     syncCoordReadCursors,
     markCoordinatorRead,
-    recordSessionForScope,
     resolveEffectiveScope,
     resolveActiveCoordinator,
     isCoordinatorCandidateAllowed,

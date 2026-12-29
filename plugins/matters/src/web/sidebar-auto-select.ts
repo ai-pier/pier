@@ -11,11 +11,11 @@ export function resolveAutoSessionForTarget(
   const sessionById = new Map(sessions.map((s) => [s.id, s]));
   if (targetScope === STANDALONE_SCOPE) {
     const rememberedId = lastSessionByScope[STANDALONE_SCOPE];
-    if (rememberedId && sessionById.has(rememberedId) && !m.bindingBySession.has(rememberedId)) {
+    if (rememberedId && sessionById.has(rememberedId) && !m.nonStandaloneIds.has(rememberedId)) {
       return rememberedId;
     }
     const standalones = sessions
-      .filter((s) => !m.bindingBySession.has(s.id))
+      .filter((s) => !m.nonStandaloneIds.has(s.id))
       .sort(
         (a, b) =>
           compareMatterTimestamps(b.updatedAt ?? '', a.updatedAt ?? '') || a.id.localeCompare(b.id),

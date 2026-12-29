@@ -250,6 +250,7 @@ async function runFilterScopeMatrix(
   await row(fx.ids.standaloneRun).waitFor();
   await row(fx.ids.standaloneAlert).waitFor();
   await row(fx.ids.standaloneIdle).waitFor();
+  assert.equal(await row(fx.ids.gammaArchivedLead).count(), 0);
   assert.equal(await page.getByTestId('standalone-section-toggle').count(), 0);
 
   // Switch to [主控] and open alphaLead so we can verify no autoSelect / no scope hijack later.
@@ -307,10 +308,11 @@ async function runFilterScopeMatrix(
   await standaloneBtn.click();
   await page
     .getByTestId('matter-filter-scope-banner')
-    .getByText('运行中 · 仅独立会话（2 条）')
+    .getByText('运行中 · 仅独立会话（1 条）')
     .waitFor();
   assert.equal(await standaloneBtn.getAttribute('aria-pressed'), 'true');
   await row(fx.ids.standaloneRun).waitFor();
+  assert.equal(await row(fx.ids.gammaArchivedLead).count(), 0);
   assert.equal(await row(fx.ids.alphaLead).count(), 0);
   assert.equal(await row(fx.ids.betaMemberRun).count(), 0);
   assert.equal(await page.getByTestId('standalone-section-toggle').count(), 0);

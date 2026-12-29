@@ -213,6 +213,8 @@ test(
     await rowOf(page, stoppedAId).waitFor();
     assert.equal(await page.getByTestId('standalone-section-toggle').count(), 0);
 
+    assert.equal(await rowOf(page, archivedMatterMemberId).count(), 0);
+
     // 2. Running session cannot be archived (no quick archive button; menu item disabled with hint).
     const runningRow = rowOf(page, runningId);
     await runningRow.hover();
