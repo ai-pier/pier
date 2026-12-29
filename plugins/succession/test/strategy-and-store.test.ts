@@ -1973,3 +1973,219 @@ test('R5 P0-1 & P0-2 (SQLite + PGlite): non-authoritative 404 never clears deliv
   await runR5Suite('sqlite', sqliteStore);
   await runR5Suite('pglite', pgStore);
 });
+
+test('R6b P1 (SQLite + PGlite): SQL NOT EXISTS atomically blocks claiming superseded resumable skipped proposals (delivery_unknown & toSessionId) and concurrent newer insert returns 409', async (t) => {
+  const { executeSuccessionProposal } = await import('../src/engine-executor.ts');
+
+  async function runR6bSuite(label: string, store: SuccessionStoreLike) {
+    const sameTs = '2026-12-29T11:00:00.000Z';
+
+    // (a1) Superseded resumable skipped proposal with errorCode='delivery_unknown' (same created_at, higher seq newer row)
+    const oldUnknownId = randomUUID();
+    const oldUnknownReqId = randomUUID();
+    await store.createProposal({
+      id: oldUnknownId,
+      sessionId: 'r6b-unknown-s',
+      groupId: 'g-r6b',
+      groupTitle: 'R6b',
+      reason: 'manual',
+      triggeredReasons: ['old unknown'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: oldUnknownReqId,
+      createdAt: sameTs,
+    });
+    await store.updateProposal(oldUnknownId, {
+      status: 'skipped',
+      errorCode: 'delivery_unknown',
+      errorMessage: 'lost receipt',
+      completedAt: sameTs,
+      updatedAt: sameTs,
+    });
+    const newerUnknownId = randomUUID();
+    await store.createProposal({
+      id: newerUnknownId,
+      sessionId: 'r6b-unknown-s',
+      groupId: 'g-r6b',
+      groupTitle: 'R6b',
+      reason: 'manual',
+      triggeredReasons: ['newer same-ms'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: randomUUID(),
+      createdAt: sameTs,
+    });
+    await store.updateProposal(newerUnknownId, {
+      status: 'skipped',
+      errorCode: 'delivery_unknown',
+      completedAt: sameTs,
+      updatedAt: sameTs,
+    });
+    const claimedOldUnknown = await store.claimProposalForExecution(oldUnknownId, ['skipped'], {
+      expectedExecutionRequestId: oldUnknownReqId,
+    });
+    assert.equal(
+      claimedOldUnknown,
+      undefined,
+      `[${label}] SQL CAS must reject claiming superseded skipped/delivery_unknown row`,
+    );
+
+    // (a2) Superseded resumable skipped proposal with toSessionId (same created_at, higher seq newer row)
+    const oldCreatedId = randomUUID();
+    const oldCreatedReqId = randomUUID();
+    await store.createProposal({
+      id: oldCreatedId,
+      sessionId: 'r6b-created-s',
+      groupId: 'g-r6b',
+      groupTitle: 'R6b',
+      reason: 'manual',
+      triggeredReasons: ['old created'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: oldCreatedReqId,
+      createdAt: sameTs,
+    });
+    await store.updateProposal(oldCreatedId, {
+      status: 'skipped',
+      toSessionId: 'coord-created-old',
+      errorCode: 'db_busy',
+      completedAt: sameTs,
+      updatedAt: sameTs,
+    });
+    const newerCreatedId = randomUUID();
+    await store.createProposal({
+      id: newerCreatedId,
+      sessionId: 'r6b-created-s',
+      groupId: 'g-r6b',
+      groupTitle: 'R6b',
+      reason: 'manual',
+      triggeredReasons: ['newer same-ms'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: randomUUID(),
+      createdAt: sameTs,
+    });
+    await store.updateProposal(newerCreatedId, {
+      status: 'skipped',
+      toSessionId: 'coord-created-new',
+      errorCode: 'db_busy',
+      completedAt: sameTs,
+      updatedAt: sameTs,
+    });
+    const claimedOldCreated = await store.claimProposalForExecution(oldCreatedId, ['skipped'], {
+      expectedExecutionRequestId: oldCreatedReqId,
+    });
+    assert.equal(
+      claimedOldCreated,
+      undefined,
+      `[${label}] SQL CAS must reject claiming superseded skipped/toSessionId row`,
+    );
+
+    // (b) Race between executor's pre-claim latest check and SQL CAS claim:
+    //     A newer proposal (same created_at, higher seq) is concurrently inserted right before claimProposalForExecution!
+    const raceOldId = randomUUID();
+    const raceOldReqId = randomUUID();
+    await store.createProposal({
+      id: raceOldId,
+      sessionId: 'r6b-race-s',
+      groupId: 'g-r6b',
+      groupTitle: 'R6b',
+      reason: 'manual',
+      triggeredReasons: ['race old'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: raceOldReqId,
+      createdAt: sameTs,
+    });
+    const raceOld = (await store.updateProposal(raceOldId, {
+      status: 'skipped',
+      errorCode: 'delivery_unknown',
+      errorMessage: 'lost receipt',
+      completedAt: sameTs,
+      updatedAt: sameTs,
+    }))!;
+
+    let injectedConcurrentNewer = false;
+    let execCalls = 0;
+    const racingStore: SuccessionStoreLike = {
+      close: () => store.close(),
+      getPolicy: () => store.getPolicy(),
+      updatePolicy: (p) => store.updatePolicy(p),
+      getProposal: (id) => store.getProposal(id),
+      getActiveProposalForSession: (sid) => store.getActiveProposalForSession(sid),
+      listProposals: (f) => store.listProposals(f),
+      createProposal: (i) => store.createProposal(i),
+      createAutoProposalIfEligible: (i, o) => store.createAutoProposalIfEligible(i, o),
+      updateProposal: (id, p) => store.updateProposal(id, p),
+      async claimProposalForExecution(id, expectedStatuses, options) {
+        if (!injectedConcurrentNewer && id === raceOldId) {
+          injectedConcurrentNewer = true;
+          await store.createProposal({
+            id: randomUUID(),
+            sessionId: 'r6b-race-s',
+            groupId: 'g-r6b',
+            groupTitle: 'R6b',
+            reason: 'manual',
+            triggeredReasons: ['concurrent newer'],
+            remindedAt: sameTs,
+            autoExecuteAt: sameTs,
+            executionRequestId: randomUUID(),
+            createdAt: sameTs,
+          });
+        }
+        return store.claimProposalForExecution(id, expectedStatuses, options);
+      },
+    };
+    const host = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async executeSessionSuccession() {
+        execCalls += 1;
+        throw new Error('must not execute superseded skipped proposal');
+      },
+    } as unknown as PierPluginServerHost;
+
+    await assert.rejects(
+      () =>
+        executeSuccessionProposal(
+          {
+            store: racingStore,
+            host,
+            now: () => Date.parse(sameTs),
+            executingIds: new Set(),
+            armNextTimer: async () => {},
+          },
+          raceOld,
+          { distillBeforeCutover: false, distillTimeoutMs: 5_000 },
+        ),
+      (err: unknown) =>
+        err instanceof PierError && err.status === 409 && err.code === 'invalid_proposal_state',
+      `[${label}] concurrent newer proposal before SQL CAS must reject with 409 invalid_proposal_state`,
+    );
+    assert.equal(execCalls, 0, `[${label}] superseded skipped proposal must never execute`);
+    assert.equal(
+      (await store.getProposal(raceOldId))?.status,
+      'skipped',
+      `[${label}] superseded row must stay skipped`,
+    );
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r6b-'));
+  const sqliteStore = new SqliteSuccessionStore(dir);
+  const pg = new PGlite();
+  const pgStore = new PostgresSuccessionStore(createPgliteDb(pg));
+  await pgStore.init();
+
+  t.after(async () => {
+    sqliteStore.close();
+    await pgStore.close();
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await runR6bSuite('sqlite', sqliteStore);
+  await runR6bSuite('pglite', pgStore);
+});

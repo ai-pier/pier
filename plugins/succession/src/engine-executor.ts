@@ -130,6 +130,27 @@ export async function executeSuccessionProposal(
     ...(proposal.status === 'failed' && { resetExecutionRequestId: randomUUID() }),
   });
   if (!claimed) {
+    if (proposal.status === 'skipped' || proposal.status === 'failed') {
+      const [latestAfterClaim] = await store.listProposals({
+        sessionId: proposal.sessionId,
+        limit: 1,
+      });
+      if (
+        latestAfterClaim &&
+        latestAfterClaim.id !== proposal.id &&
+        (proposal.status === 'skipped' ||
+          latestAfterClaim.status === 'reminded' ||
+          latestAfterClaim.status === 'snoozed' ||
+          latestAfterClaim.status === 'executing' ||
+          isManuallyResumableProposal(latestAfterClaim))
+      ) {
+        throw new PierError(
+          'invalid_proposal_state',
+          '存在更新的活跃或未核销提案，无法执行历史提案。',
+          409,
+        );
+      }
+    }
     return (await store.getProposal(proposal.id)) ?? proposal;
   }
 

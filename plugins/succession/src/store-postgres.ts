@@ -477,21 +477,34 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
     const resetReqId = options?.resetExecutionRequestId ?? null;
     const expectedReqId = options?.expectedExecutionRequestId ?? null;
     const res = await this.db.query<ProposalRow>(
-      `UPDATE ${this.proposalsTable}
+      `UPDATE ${this.proposalsTable} AS target
        SET status = 'executing',
            execution_request_id = CASE
-             WHEN status = 'failed'
-               AND to_session_id IS NULL
-               AND COALESCE(error_code, '') <> 'delivery_unknown'
+             WHEN target.status = 'failed'
+               AND target.to_session_id IS NULL
+               AND COALESCE(target.error_code, '') <> 'delivery_unknown'
                AND $1::text IS NOT NULL
              THEN $1::text
-             ELSE execution_request_id
+             ELSE target.execution_request_id
            END,
            updated_at = $2
-       WHERE id = $3
-         AND status = ANY($4::text[])
-         AND (status <> 'skipped' OR to_session_id IS NOT NULL OR COALESCE(error_code, '') = 'delivery_unknown')
-         AND ($5::text IS NULL OR execution_request_id = $5::text)
+       WHERE target.id = $3
+         AND target.status = ANY($4::text[])
+         AND (
+           target.status <> 'skipped'
+           OR (
+             (target.to_session_id IS NOT NULL OR COALESCE(target.error_code, '') = 'delivery_unknown')
+             AND NOT EXISTS (
+               SELECT 1 FROM ${this.proposalsTable} AS newer
+               WHERE newer.session_id = target.session_id
+                 AND (
+                   newer.created_at > target.created_at
+                   OR (newer.created_at = target.created_at AND newer.seq > target.seq)
+                 )
+             )
+           )
+         )
+         AND ($5::text IS NULL OR target.execution_request_id = $5::text)
        RETURNING *`,
       [resetReqId, now, id, [...expectedStatuses], expectedReqId],
     );
