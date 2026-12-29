@@ -134,9 +134,63 @@ export interface ComposerStatusTextInput {
   forkContinueOnError?: boolean;
   readOnlyHint?: string;
   settingsPending: boolean;
+  canConfigureReply?: boolean;
+  isRunning?: boolean;
+  hasStagedSettings?: boolean;
+  canQueue?: boolean;
+  canInterruptSend?: boolean;
+  effectiveDeliveryMode?: ComposerEffectiveDeliveryMode;
   conflictBlocked: boolean;
   conflictHoldsSettings: boolean;
   isEn: boolean;
+}
+
+export function deriveRunningTurnStagedNotice(input: {
+  canConfigureReply?: boolean;
+  isRunning: boolean;
+  hasStagedSettings: boolean;
+  settingsHeldForNextTurn: boolean;
+  canQueue: boolean;
+  canInterruptSend: boolean;
+  effectiveDeliveryMode?: ComposerEffectiveDeliveryMode;
+  isEn: boolean;
+}): string | undefined {
+  if (!input.canConfigureReply || !input.isRunning) return undefined;
+  if (!input.hasStagedSettings) {
+    return input.isEn
+      ? 'Turn running — you can pre-select model, effort, or speed tier for the next turn.'
+      : '当前轮次运行中，可提前选择模型、思考深度或速度档位，将暂存并于下一轮生效。';
+  }
+  if (!input.settingsHeldForNextTurn) {
+    if (input.effectiveDeliveryMode === 'interrupt') {
+      return input.isEn
+        ? 'New settings staged — will apply immediately when you interrupt and send.'
+        : '新设置已暂存，中断并立即发送时将随新轮次生效。';
+    }
+    if (input.effectiveDeliveryMode === 'queue') {
+      return input.isEn
+        ? 'New settings staged — will apply automatically when this queued turn starts.'
+        : '新设置已暂存，排队发送启动新轮次时将自动生效。';
+    }
+  }
+  if (input.canQueue && input.canInterruptSend) {
+    return input.isEn
+      ? 'Turn running — new settings staged for next turn (switch to Queue or Interrupt & Send to apply).'
+      : '当前轮次运行中，新设置已暂存，将于下一轮生效（或切为排队 / 中断并立即发送）。';
+  }
+  if (input.canQueue) {
+    return input.isEn
+      ? 'Turn running — new settings staged for next turn (or switch to Queue to apply on next turn).'
+      : '当前轮次运行中，新设置已暂存，将于下一轮生效（或切为排队发送）。';
+  }
+  if (input.canInterruptSend) {
+    return input.isEn
+      ? 'Turn running — new settings staged for next turn (or Interrupt & Send to apply now).'
+      : '当前轮次运行中，新设置已暂存，将于下一轮生效（或中断并立即发送）。';
+  }
+  return input.isEn
+    ? 'Turn running — new settings staged and will apply on the next turn.'
+    : '当前轮次运行中，新设置已暂存，将于下一轮生效。';
 }
 
 export function deriveComposerStatusText(input: ComposerStatusTextInput): string {
@@ -163,8 +217,38 @@ export function deriveComposerStatusText(input: ComposerStatusTextInput): string
   if (input.readOnlyHint && !input.conflictBlocked) {
     return input.readOnlyHint;
   }
-  if (input.settingsPending && !input.conflictHoldsSettings && !input.conflictBlocked) {
+  if (
+    input.settingsPending &&
+    input.canConfigureReply !== false &&
+    !input.conflictHoldsSettings &&
+    !input.conflictBlocked
+  ) {
+    if (input.canConfigureReply && input.isRunning) {
+      if (input.canQueue || input.canInterruptSend) {
+        return input.isEn
+          ? 'Settings staged for next turn (or Queue / Interrupt)'
+          : '新设置已暂存，将于下一轮生效（或切排队/中断发送）';
+      }
+      return input.isEn ? 'Settings staged for next turn' : '新设置已暂存，将于下一轮生效';
+    }
     return input.isEn ? 'Settings apply next turn' : '设置将在下一轮生效';
+  }
+  if (
+    input.hasStagedSettings &&
+    input.canConfigureReply &&
+    input.isRunning &&
+    !input.settingsPending &&
+    !input.conflictHoldsSettings &&
+    !input.conflictBlocked
+  ) {
+    if (input.effectiveDeliveryMode === 'interrupt') {
+      return input.isEn
+        ? 'Staged settings will apply on Interrupt & Send'
+        : '新设置将随中断后的新轮次生效';
+    }
+    if (input.effectiveDeliveryMode === 'queue') {
+      return input.isEn ? 'Staged settings will apply on queued turn' : '新设置将随排队轮次生效';
+    }
   }
   return '';
 }

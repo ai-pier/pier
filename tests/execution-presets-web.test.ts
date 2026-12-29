@@ -637,7 +637,7 @@ test(
 
         const metrics = await page.evaluate(() => {
           const panelEl = document.querySelector('[data-testid=execution-panel]')!;
-          const colEl = panelEl.querySelector('section[aria-label="思考深度与权限模式"]')!;
+          const colEl = panelEl.querySelector('section[aria-label="思考深度、速度与权限模式"]')!;
           const [effortBlock, permBlock] = [...colEl.querySelectorAll(':scope > .exec-block')];
           const maxPillBottom = Math.max(
             ...[...effortBlock.querySelectorAll('.exec-pill')].map(

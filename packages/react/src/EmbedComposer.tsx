@@ -73,6 +73,8 @@ export function EmbedComposer({
     attachFiles,
     canSendPayload,
     handleSend,
+    runningTurnNotice,
+    stagedSettingsStatusText,
     composerPlaceholder,
     sendButtonLabel,
   } = actions;
@@ -286,6 +288,7 @@ export function EmbedComposer({
                     permissionModes={permissionModes}
                     currentSettings={detail?.replySelection}
                     value={replySettings}
+                    configurable={detail?.canConfigureReply !== false}
                     open={controlsOpen}
                     disabled={sending}
                     locale={locale}
@@ -376,6 +379,16 @@ export function EmbedComposer({
               </button>
             </div>
 
+            {stagedSettingsStatusText && !controlsOpen && (
+              <p
+                className="pier-reply-staged-hint"
+                role="status"
+                data-testid="pier-embed-staged-status"
+              >
+                {stagedSettingsStatusText}
+              </p>
+            )}
+
             {enableReplyControls && controlsOpen && (
               <ComposerReplyControlsDrawer
                 catalog={replyCatalog}
@@ -383,6 +396,7 @@ export function EmbedComposer({
                 currentSettings={detail?.replySelection}
                 value={replySettings}
                 configurable={detail?.canConfigureReply !== false}
+                runningTurnNotice={runningTurnNotice}
                 loading={controlsLoading}
                 disabled={sending}
                 locale={locale}

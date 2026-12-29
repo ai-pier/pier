@@ -11,6 +11,7 @@ export type SettingsConflictReason =
   | 'permission'
   | 'model'
   | 'effort'
+  | 'serviceTier'
   | 'provider'
   | 'managed'
   | 'multiple'
@@ -60,6 +61,9 @@ const fieldAliases: Record<string, keyof ReplySettings> = {
   modelmode: 'model',
   effort: 'effort',
   reasoningeffort: 'effort',
+  servicetier: 'serviceTier',
+  speed: 'serviceTier',
+  fastmode: 'serviceTier',
   provider: 'provider',
   channel: 'provider',
   permission: 'permissionMode',
@@ -71,6 +75,7 @@ const reasonAliases: Record<string, SettingsConflictReason> = {
   active_turn: 'multiple',
   model: 'model',
   effort: 'effort',
+  servicetier: 'serviceTier',
   provider: 'provider',
   permission: 'permission',
   managed: 'managed',
@@ -102,8 +107,8 @@ function fieldsFromDetails(details: unknown): Array<keyof ReplySettings> {
     .map(normalizeField)
     .filter((field): field is keyof ReplySettings => field !== undefined);
   if (fields.length) return [...new Set(fields)];
-  return (['model', 'effort', 'provider', 'permissionMode'] as const).filter((field) =>
-    Object.prototype.hasOwnProperty.call(value, field),
+  return (['model', 'effort', 'serviceTier', 'provider', 'permissionMode'] as const).filter(
+    (field) => Object.prototype.hasOwnProperty.call(value, field),
   );
 }
 
@@ -117,6 +122,7 @@ function reasonFromDetails(details: unknown): SettingsConflictReason | undefined
 const fieldReasons: Partial<Record<keyof ReplySettings, SettingsConflictReason>> = {
   model: 'model',
   effort: 'effort',
+  serviceTier: 'serviceTier',
   provider: 'provider',
   permissionMode: 'permission',
 };
@@ -142,9 +148,9 @@ export function deriveSettingsConflict(
   const stagedSettings = compactReplySettings(input.stagedSettings);
   const effectiveSettings = requestedSettings ?? stagedSettings;
   const detailFields = fieldsFromDetails(input.error.details);
-  const settingFields = (['model', 'effort', 'provider', 'permissionMode'] as const).filter(
-    (field) => effectiveSettings?.[field],
-  );
+  const settingFields = (
+    ['model', 'effort', 'serviceTier', 'provider', 'permissionMode'] as const
+  ).filter((field) => effectiveSettings?.[field]);
   const fields = [...new Set([...detailFields, ...settingFields])];
   const detailsReason = reasonFromDetails(input.error.details);
   const reason = detailsReason ?? reasonFromFields(fields);

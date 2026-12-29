@@ -10,6 +10,7 @@ import {
   providerIdPattern,
   providerRemoteCompactionModes,
   providerWireApis,
+  serviceTierIdPattern,
   sessionMentionLimits,
   sessionMentionModes,
   sessionVisibilities,
@@ -32,6 +33,7 @@ export const replySettingsSchema = {
   anyOf: [
     { required: ['model'] },
     { required: ['effort'] },
+    { required: ['serviceTier'] },
     { required: ['permissionMode'] },
     { required: ['provider'] },
     { required: ['disallowedTools'] },
@@ -40,6 +42,7 @@ export const replySettingsSchema = {
   properties: {
     model: { type: 'string', maxLength: 128, pattern: '\\S' },
     effort: { type: 'string', maxLength: 32, pattern: '\\S' },
+    serviceTier: { type: 'string', maxLength: 32, pattern: serviceTierIdPattern.source },
     permissionMode: { type: 'string', maxLength: 64, pattern: '\\S' },
     provider: { type: 'string', pattern: providerIdPattern.source },
     disallowedTools: {

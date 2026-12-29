@@ -216,7 +216,7 @@ function detailFor(kind, sid) {
     base.session.activity.state = 'running';
     base.steerableTurnId = 'turn-live';
     base.queueableTurnId = 'turn-live';
-    base.canConfigureReply = false;
+    base.canConfigureReply = true;
   } else if (kind === 'queue-only') {
     base.session.activity.state = 'running';
     base.queueableTurnId = 'turn-live';
@@ -651,7 +651,10 @@ test(
         () => (window as unknown as { __pier: { log: unknown[] } }).__pier.log.length,
       );
       assert.equal(lengthAfterRecovery, 2, 'one manual click produces exactly one extra send');
-      assert.equal(await page.locator('.compose-status').innerText(), '设置将在下一轮生效');
+      assert.equal(
+        await page.locator('.compose-status').innerText(),
+        '新设置已暂存，将于下一轮生效（或切排队/中断发送）',
+      );
       actionChecks.push({
         branch: 'active-interjection',
         beforeClicks: 1,

@@ -46,6 +46,8 @@ export function compactReplySettings(settings?: ReplySettings | null): ReplySett
     next.provider = settings.provider;
   if (typeof settings.model === 'string' && settings.model.trim()) next.model = settings.model;
   if (typeof settings.effort === 'string' && settings.effort.trim()) next.effort = settings.effort;
+  if (typeof settings.serviceTier === 'string' && settings.serviceTier.trim())
+    next.serviceTier = settings.serviceTier.trim();
   if (typeof settings.permissionMode === 'string' && settings.permissionMode.trim())
     next.permissionMode = settings.permissionMode;
   return Object.keys(next).length > 0 ? next : undefined;
@@ -134,10 +136,10 @@ export interface BuildModelSettingsInput {
 }
 
 /**
- * Build the staged settings for a model/effort change. A choice that merely
- * duplicates the inherited effective model/effort is not an explicit override:
- * those fields are dropped so the inherited value stays authoritative and no
- * redundant setting is produced by tapping the current native default.
+ * Build the staged settings for a model/effort/serviceTier change. A choice that
+ * merely duplicates the inherited effective selection on the SAME model is not an
+ * explicit override and is dropped; once the user switches to a different model,
+ * explicit effort and serviceTier selections are preserved for that target model.
  */
 export function buildModelSettings(input: BuildModelSettingsInput): ReplySettings | undefined {
   const next = compactReplySettings(input.next);
@@ -146,8 +148,13 @@ export function buildModelSettings(input: BuildModelSettingsInput): ReplySetting
     ...(input.retainedPermissionMode && { permissionMode: input.retainedPermissionMode }),
   };
   const effective = compactReplySettings(input.effective);
+  const sameModel = !merged.model || effective?.model === merged.model;
   if (merged.model && effective?.model === merged.model) delete merged.model;
-  if (merged.effort && effective?.effort === merged.effort) delete merged.effort;
+  if (sameModel) {
+    if (merged.effort && effective?.effort === merged.effort) delete merged.effort;
+    if (merged.serviceTier && effective?.serviceTier === merged.serviceTier)
+      delete merged.serviceTier;
+  }
   return compactReplySettings(merged);
 }
 

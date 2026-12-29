@@ -1,4 +1,4 @@
-import { PierError } from '@ai-pier/core';
+import { nativeProviderId, PierError } from '@ai-pier/core';
 import type { PierMcpAccess, ReplyImage, ReplySettings } from '@ai-pier/core';
 import type { PluginPrincipal } from '@ai-pier/core/plugin';
 import type { PierService } from '@ai-pier/core/service';
@@ -57,13 +57,27 @@ export async function createNativeSession(
       effectiveSettings = { ...effectiveSettings, provider: defaultProvider };
     }
   }
-  if (effectiveSettings?.effort && providers) {
-    effectiveSettings = await providers.sanitizeProxySettings(
-      effectiveSettings.provider,
-      effectiveSettings,
-      undefined,
-      request.principal ? { principal: request.principal } : undefined,
-    );
+  if (effectiveSettings?.effort || effectiveSettings?.serviceTier) {
+    if (providers) {
+      effectiveSettings = await providers.sanitizeProxySettings(
+        effectiveSettings.provider,
+        effectiveSettings,
+        undefined,
+        request.principal ? { principal: request.principal } : undefined,
+      );
+    } else if (
+      effectiveSettings.serviceTier &&
+      effectiveSettings.provider &&
+      effectiveSettings.provider !== nativeProviderId
+    ) {
+      throw new PierError(
+        'reply_settings_unavailable',
+        '无法读取代理通道模型目录，已拒绝未校验的速度档位设置。',
+        409,
+        undefined,
+        { reason: 'serviceTier', fields: ['serviceTier'], requested: effectiveSettings },
+      );
+    }
   }
   const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
   const prepared = await service.prepareCreate(

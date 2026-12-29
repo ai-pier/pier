@@ -1,5 +1,3 @@
-import { existsSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { text as readText } from 'node:stream/consumers';
 import { randomUUID } from 'node:crypto';
 import { InvalidArgumentError, Option } from 'commander';
@@ -10,69 +8,26 @@ import {
 } from '@ai-pier/core/agent-view';
 import {
   agentIdPattern,
-  disallowedToolNamePattern,
   nativeIdPattern,
   peerMessageReplyModes,
   type PeerMessageReplyMode,
   pierMcpAccessModes,
   providerIdPattern,
-  sessionMentionModes,
   type PierMcpAccess,
-  type ReplySettings,
   type SessionMention,
-  type SessionMentionMode,
 } from '@ai-pier/core';
 
 import type { CliContext } from './cli.ts';
 import { registerMcpCommand } from './cli-mcp.ts';
 import { countOption } from './cli-options.ts';
-
-function normalizeDirPrefix(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (trimmed === '/' || trimmed === '\\') return trimmed;
-  return trimmed.replace(/[/\\]+$/, '');
-}
-
-function buildCwdCandidates(filterDir: string): string[] {
-  const candidates = new Set<string>();
-  const raw = normalizeDirPrefix(filterDir);
-  if (raw) candidates.add(raw);
-  const resolved = normalizeDirPrefix(resolve(filterDir));
-  if (resolved) candidates.add(resolved);
-  if (resolved && existsSync(resolved)) {
-    try {
-      const real = normalizeDirPrefix(realpathSync(resolved));
-      if (real) candidates.add(real);
-    } catch {
-      /* ignore realpath errors */
-    }
-  }
-  return [...candidates];
-}
-
-function matchesCwdFilter(sessionCwd: string | undefined, candidates: readonly string[]): boolean {
-  if (!sessionCwd) return false;
-  const normalized = normalizeDirPrefix(sessionCwd);
-  if (!normalized) return false;
-  const fold = process.platform === 'win32';
-  const target = fold ? normalized.toLowerCase() : normalized;
-  for (const rawCandidate of candidates) {
-    const candidate = fold ? rawCandidate.toLowerCase() : rawCandidate;
-    if (candidate === '/' || candidate === '\\') {
-      if (target.startsWith(candidate)) return true;
-      continue;
-    }
-    if (
-      target === candidate ||
-      target.startsWith(candidate + '/') ||
-      target.startsWith(candidate + '\\')
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
+import {
+  buildCliReplySettings,
+  buildCwdCandidates,
+  matchesCwdFilter,
+  parseDisallowedToolOption,
+  parseHintOption,
+  parseMentionOption,
+} from './cli-session-helpers.ts';
 
 export function registerSessionsCommands(cli: CliContext) {
   const { program, client, output } = cli;
@@ -206,29 +161,6 @@ export function registerSessionsCommands(cli: CliContext) {
       },
     );
   registerMcpCommand(cli);
-  function parseHintOption(value: string, prev: Record<string, string>): Record<string, string> {
-    const eq = value.indexOf('=');
-    if (eq <= 0) {
-      throw new InvalidArgumentError('hint 格式必须为 key=value，且 key 不能为空');
-    }
-    const key = value.slice(0, eq);
-    const val = value.slice(eq + 1);
-    if (key.length > 512 || val.length > 512) {
-      throw new InvalidArgumentError('hint 键值长度不能超过 512 个字符');
-    }
-    const next = { ...prev, [key]: val };
-    if (Object.keys(next).length > 16) {
-      throw new InvalidArgumentError('hint 最多允许 16 个键值');
-    }
-    return next;
-  }
-
-  function parseDisallowedToolOption(value: string, prev: string[]): string[] {
-    if (!disallowedToolNamePattern.test(value)) {
-      throw new InvalidArgumentError(`无效的工具名称: ${value}`);
-    }
-    return prev.includes(value) ? prev : [...prev, value];
-  }
 
   program
     .command('resolve')
@@ -308,18 +240,6 @@ export function registerSessionsCommands(cli: CliContext) {
       }
       output(await client().renameSession(id, opts.reset ? null : (title ?? null)));
     });
-  function parseMentionOption(value: string, prev: SessionMention[]): SessionMention[] {
-    const trimmed = value.trim();
-    if (!trimmed) throw new InvalidArgumentError('提及会话 ID 不能为空');
-    const match = /:([a-z]+)$/.exec(trimmed);
-    if (match && (sessionMentionModes as readonly string[]).includes(match[1])) {
-      const id = trimmed.slice(0, match.index).trim();
-      if (!id) throw new InvalidArgumentError('提及会话 ID 不能为空');
-      return [...prev, { sessionId: id, mode: match[1] as SessionMentionMode }];
-    }
-    return [...prev, { sessionId: trimmed, mode: 'auto' }];
-  }
-
   program
     .command('create')
     .description(
@@ -334,6 +254,7 @@ export function registerSessionsCommands(cli: CliContext) {
     .option('--provider <id>', '模型通道 ID（native 或自定义/扩展网关 ID）')
     .option('--model <model>', '可选模型名称')
     .option('--effort <effort>', '可选思考深度')
+    .option('--service-tier <tier>', '可选速度档位（如 fast / flex）')
     .option(
       '--permission-mode <mode>',
       '显式权限档位；省略时依次继承调用会话（PIER_SESSION_ID）、通用插件策略与工作区默认档位，并按目标运行时能力对称映射',
@@ -365,6 +286,7 @@ export function registerSessionsCommands(cli: CliContext) {
         provider?: string;
         model?: string;
         effort?: string;
+        serviceTier?: string;
         permissionMode?: string;
         disallowTool: string[];
         mcp?: PierMcpAccess;
@@ -382,20 +304,7 @@ export function registerSessionsCommands(cli: CliContext) {
           options.stdin || options.text === undefined
             ? await readText(process.stdin)
             : options.text;
-        const settings: ReplySettings | undefined =
-          options.provider ||
-          options.model ||
-          options.effort ||
-          options.permissionMode ||
-          options.disallowTool.length > 0
-            ? {
-                ...(options.provider && { provider: options.provider }),
-                ...(options.model && { model: options.model }),
-                ...(options.effort && { effort: options.effort }),
-                ...(options.permissionMode && { permissionMode: options.permissionMode }),
-                ...(options.disallowTool.length > 0 && { disallowedTools: options.disallowTool }),
-              }
-            : undefined;
+        const settings = buildCliReplySettings(options);
         console.error('operationId=' + requestId);
         // When this CLI itself runs inside a Pier agent session, inherit that
         // session's effective permission tier through the shared creation chain.
@@ -447,6 +356,7 @@ export function registerSessionsCommands(cli: CliContext) {
     .option('--text <text>', '追问文本（省略时从标准输入读取）')
     .option('--model <model>', '可选本轮模型名称')
     .option('--effort <effort>', '可选本轮思考深度')
+    .option('--service-tier <tier>', '可选本轮速度档位（如 fast / flex）')
     .option('--permission-mode <mode>', '可选本轮权限模式')
     .option('--queue', '显式加入该会话的持久消息队列，空闲时按 FIFO 顺序自动发送')
     .option('--no-queue', '目标会话忙碌时直接返回冲突错误，不自动排队')
@@ -464,6 +374,7 @@ export function registerSessionsCommands(cli: CliContext) {
           text?: string;
           model?: string;
           effort?: string;
+          serviceTier?: string;
           permissionMode?: string;
           asAgent?: boolean;
           from?: string;
@@ -481,14 +392,12 @@ export function registerSessionsCommands(cli: CliContext) {
           throw new InvalidArgumentError('send-back 需要 --from <sessionId> 或已绑定的会话。');
         const requestId = options.requestId ?? randomUUID();
         const text = options.text !== undefined ? options.text : await readText(process.stdin);
-        const settings: ReplySettings | undefined =
-          options.model || options.effort || options.permissionMode
-            ? {
-                ...(options.model && { model: options.model }),
-                ...(options.effort && { effort: options.effort }),
-                ...(options.permissionMode && { permissionMode: options.permissionMode }),
-              }
-            : undefined;
+        const settings = buildCliReplySettings({
+          model: options.model,
+          effort: options.effort,
+          serviceTier: options.serviceTier,
+          permissionMode: options.permissionMode,
+        });
         console.error('operationId=' + requestId);
         const receipt = await client().send(id, text, requestId, {
           ...(asAgent && { actor: 'agent', fromSessionId, replyMode }),
@@ -520,6 +429,7 @@ export function registerSessionsCommands(cli: CliContext) {
     .option('--provider <id>', '目标模型通道 ID（如 native 或自定义网关 ID）')
     .option('--model <model>', '可选覆盖目标模型名称')
     .option('--effort <level>', '可选覆盖推理强度（如 low/medium/high）')
+    .option('--service-tier <tier>', '可选覆盖速度档位（如 fast / flex）')
     .option('--permission-mode <mode>', '可选覆盖权限模式（不得突破源会话上限）')
     .option(
       '--disallow-tool <name>',
@@ -544,6 +454,7 @@ export function registerSessionsCommands(cli: CliContext) {
           provider?: string;
           model?: string;
           effort?: string;
+          serviceTier?: string;
           permissionMode?: string;
           disallowTool: string[];
           text?: string;
@@ -556,20 +467,7 @@ export function registerSessionsCommands(cli: CliContext) {
           throw new InvalidArgumentError('无效的通道 ID');
         const requestId = options.requestId ?? randomUUID();
         const text = options.stdin ? await readText(process.stdin) : options.text;
-        const settings: ReplySettings | undefined =
-          options.provider ||
-          options.model ||
-          options.effort ||
-          options.permissionMode ||
-          options.disallowTool.length > 0
-            ? {
-                ...(options.provider && { provider: options.provider }),
-                ...(options.model && { model: options.model }),
-                ...(options.effort && { effort: options.effort }),
-                ...(options.permissionMode && { permissionMode: options.permissionMode }),
-                ...(options.disallowTool.length > 0 && { disallowedTools: options.disallowTool }),
-              }
-            : undefined;
+        const settings = buildCliReplySettings(options);
         console.error('operationId=' + requestId);
         output(
           await client().fork(id, requestId, {

@@ -21,8 +21,6 @@ import {
   type ReplySettings,
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { AgentLogo } from './AgentLogo.tsx';
-import { Icon } from './Icon.tsx';
 import { isEventInsideConfirmDialog } from './ConfirmDialog.tsx';
 import { useLocale } from './i18n.tsx';
 import { agentName, problem } from './environment.ts';
@@ -37,7 +35,9 @@ import { useModelCatalog } from './model-catalog-cache.ts';
 import {
   effortNames,
   effortNamesEn,
+  formatServiceTierName,
   resolveCatalogEffortState,
+  resolveCatalogServiceTierState,
   sanitizeModelSettingsForCatalog,
 } from './execution-labels.ts';
 import { type RuntimeChoice } from './execution-preset-selection.ts';
@@ -45,9 +45,11 @@ import { ExecutionPresetsBar, type PresetControls } from './ExecutionPresetsBar.
 import { ExecutionPanelPresets } from './ExecutionPanelPresets.tsx';
 import { ExecutionPanelModels } from './ExecutionPanelModels.tsx';
 import { ExecutionPanelEffort } from './ExecutionPanelEffort.tsx';
+import { ExecutionPanelServiceTier } from './ExecutionPanelServiceTier.tsx';
 import { ExecutionPanelProviders } from './ExecutionPanelProviders.tsx';
 import { ExecutionPanelHeader } from './ExecutionPanelHeader.tsx';
 import { ExecutionPanelRuntime } from './ExecutionPanelRuntime.tsx';
+import { ExecutionPanelTrigger } from './ExecutionPanelTrigger.tsx';
 
 export type { RuntimeChoice } from './execution-preset-selection.ts';
 
@@ -86,6 +88,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   placement = 'top-start',
   testId = 'execution-panel-trigger',
   presets,
+  runningTurnNotice,
 }: {
   mode: 'session' | 'create';
   client: PierClient;
@@ -119,6 +122,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   placement?: 'top-start' | 'bottom-start';
   testId?: string;
   presets?: PresetControls;
+  runningTurnNotice?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -171,16 +175,18 @@ export const ExecutionPanel = memo(function ExecutionPanel({
     modelConfigurable && !modelDisabled && catalogData?.controls?.model !== false;
   const models = catalogData?.models ?? [];
   const selection = modelCurrent ?? catalogData?.current;
+  const effectiveModelValue = modelConfigurable && !modelDisabled ? modelValue : undefined;
   const nativeModel = selection?.model ?? providerDefaultModel;
   const nativeEffort = selection?.effort;
-  const modelId = modelValue?.model ?? nativeModel;
+  const nativeServiceTier = selection?.serviceTier;
+  const modelId = effectiveModelValue?.model ?? nativeModel;
   const defaultCatalogModel = models.find((m) => m.isDefault);
   const selectedModel =
     findReplyModel(models, modelId) ?? (isProxy || proxyActive ? defaultCatalogModel : undefined);
   const implicitDefaultModelId =
     !modelId && (isProxy || proxyActive) ? selectedModel?.id : undefined;
   const showLastUsed =
-    !modelValue && !modelCurrent?.model && !providerDefaultModel && !!lastReplyModel;
+    !effectiveModelValue && !modelCurrent?.model && !providerDefaultModel && !!lastReplyModel;
   const visibleModelId = showLastUsed ? lastReplyModel : modelId;
   const modelLabel =
     findReplyModel(models, visibleModelId)?.name ??
@@ -192,11 +198,23 @@ export const ExecutionPanel = memo(function ExecutionPanel({
     isProxy: isProxy || proxyActive,
     catalog: catalogData,
     selectedModel,
-    explicitModel: modelValue?.model,
-    explicitEffort: modelValue?.effort,
+    explicitModel: effectiveModelValue?.model,
+    explicitEffort: effectiveModelValue?.effort,
     nativeEffort,
     showLastUsed,
   });
+  const { canSelectServiceTier, inheritedServiceTier, serviceTier } =
+    resolveCatalogServiceTierState({
+      configurable: modelConfigurable,
+      disabled: modelDisabled,
+      isProxy: isProxy || proxyActive,
+      catalog: catalogData,
+      selectedModel,
+      explicitModel: effectiveModelValue?.model,
+      explicitServiceTier: effectiveModelValue?.serviceTier,
+      nativeServiceTier,
+      showLastUsed,
+    });
   useEffect(() => {
     if (!catalogData || !modelCatalog.isLiveData || !onChangeModel) return;
     const isProxyMode = isProxy || proxyActive;
@@ -215,19 +233,28 @@ export const ExecutionPanel = memo(function ExecutionPanel({
         catalog: catalogData,
         isProxy: false,
         selectedModel: fallbackModel,
-        value: modelValue.effort ? { effort: modelValue.effort } : undefined,
+        value:
+          modelValue.effort || modelValue.serviceTier
+            ? {
+                ...(modelValue.effort && { effort: modelValue.effort }),
+                ...(modelValue.serviceTier && { serviceTier: modelValue.serviceTier }),
+              }
+            : undefined,
       });
       onChangeModel(next);
       return;
     }
-    if (!modelValue?.effort) return;
+    if (!modelValue?.effort && !modelValue?.serviceTier) return;
     const sanitized = sanitizeModelSettingsForCatalog({
       catalog: catalogData,
       isProxy: isProxyMode,
       selectedModel,
       value: modelValue,
     });
-    if (sanitized?.effort !== modelValue.effort) {
+    if (
+      sanitized?.effort !== modelValue.effort ||
+      sanitized?.serviceTier !== modelValue.serviceTier
+    ) {
       onChangeModel(sanitized);
     }
   }, [
@@ -243,6 +270,9 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   const { isEn } = useLocale();
   const effortMap = isEn ? effortNamesEn : effortNames;
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
+  const serviceTierLabel = serviceTier
+    ? formatServiceTierName(serviceTier, selectedModel?.serviceTiers, isEn)
+    : undefined;
 
   const effectivePermissionId = permissionMode ?? modelCurrent?.permissionMode;
   const hasSwitchablePermissions =
@@ -257,10 +287,10 @@ export const ExecutionPanel = memo(function ExecutionPanel({
     modelConfigurable ||
     !!modelCurrent ||
     !!lastReplyModel ||
-    !!modelValue ||
+    !!effectiveModelValue ||
     !!providerDefaultModel;
   const showMiddleCol = showProviderSection || showModelSection;
-  const showRightCol = showPermissions || canSelectEffort;
+  const showRightCol = showPermissions || canSelectEffort || canSelectServiceTier;
   const columnCount = (showRuntimeCol ? 1 : 0) + (showMiddleCol ? 1 : 0) + (showRightCol ? 1 : 0);
 
   const canOpen = !disabled && columnCount > 0;
@@ -301,7 +331,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   const providerShort =
     activeProvider.mode === 'native' ? (isEn ? 'Native' : '原生') : activeProvider.label;
   const folderName = cwd ? cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd : undefined;
-  const hasAnyOverride = Boolean(modelValue || permissionMode);
+  const hasAnyOverride = Boolean(effectiveModelValue || permissionMode);
 
   const summaryTooltipParts = [
     runtimeLabel,
@@ -313,87 +343,41 @@ export const ExecutionPanel = memo(function ExecutionPanel({
     modelLabel
       ? showLastUsed
         ? `上次使用：${lastReplyModel}`
-        : `${modelLabel}${effortLabel ? ` · ${effortLabel}` : ''}`
+        : `${modelLabel}${effortLabel ? ` · ${effortLabel}` : ''}${serviceTierLabel ? ` · ${serviceTierLabel}` : ''}`
       : '',
     permissionLabel ? `权限：${permissionLabel}` : '',
   ].filter(Boolean);
 
   return (
     <>
-      <button
-        ref={refs.setReference}
-        type="button"
-        data-testid={testId}
-        className={
-          'exec-trigger' +
-          (panelOpen ? ' is-open' : '') +
-          (isProxy && showProviderSection ? ' is-proxy' : '') +
-          (forkArmed ? ' is-armed' : '')
-        }
-        disabled={!canOpen}
-        {...getReferenceProps({
+      <ExecutionPanelTrigger
+        buttonRef={refs.setReference}
+        testId={testId}
+        panelOpen={panelOpen}
+        isProxy={isProxy}
+        showProviderSection={showProviderSection}
+        forkArmed={forkArmed}
+        canOpen={canOpen}
+        mode={mode}
+        agent={agent}
+        agentLabel={agentLabel}
+        runtimeLabel={runtimeLabel}
+        providerShort={providerShort}
+        modelLabel={modelLabel}
+        modelConfigurable={modelConfigurable}
+        modelDisabled={modelDisabled}
+        effortLabel={effortLabel}
+        serviceTierLabel={serviceTierLabel}
+        permissionLabel={permissionLabel}
+        isElevatedPermission={isElevatedPermission}
+        isEn={isEn}
+        referenceProps={getReferenceProps({
           'aria-label': '运行配置',
           onMouseEnter: modelCatalog.prefetch,
           onFocus: modelCatalog.prefetch,
           title: summaryTooltipParts.join(' · '),
         })}
-      >
-        <span className="exec-seg exec-seg-runtime">
-          {agent && <AgentLogo agent={agent} label={agentLabel} size="sm" decorative />}
-          <span>{runtimeLabel}</span>
-        </span>
-
-        {showProviderSection && (mode !== 'create' || isProxy || forkArmed) && (
-          <>
-            <span className="exec-dot-sep" aria-hidden="true">
-              ·
-            </span>
-            <span
-              className={
-                'exec-seg exec-seg-provider' +
-                (isProxy ? ' is-proxy' : '') +
-                (forkArmed ? ' is-armed' : '')
-              }
-            >
-              {forkArmed && <Icon name="gitBranch" size={12} />}
-              {isProxy && !forkArmed && <span className="ctrl-dot is-proxy" aria-hidden="true" />}
-              <span className="exec-provider-name">
-                {forkArmed ? `Fork → ${providerShort}` : providerShort}
-              </span>
-            </span>
-          </>
-        )}
-
-        {(modelLabel || (modelConfigurable && !modelDisabled)) && (
-          <>
-            <span className="exec-dot-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="exec-seg exec-seg-model">
-              <span className="exec-model-name">
-                {modelLabel ?? (isEn ? 'Default Model' : '默认模型')}
-              </span>
-              {effortLabel && <span className="exec-effort-tag">{effortLabel}</span>}
-            </span>
-          </>
-        )}
-
-        {permissionLabel && (
-          <>
-            <span className="exec-dot-sep" aria-hidden="true">
-              ·
-            </span>
-            <span
-              className={'exec-seg exec-seg-perm' + (isElevatedPermission ? ' is-elevated' : '')}
-            >
-              <Icon name="shield" size={12} />
-              <span>{permissionLabel}</span>
-            </span>
-          </>
-        )}
-
-        <Icon name="chevronDown" size={12} />
-      </button>
+      />
 
       {panelOpen && (
         <FloatingPortal
@@ -416,11 +400,20 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                 hasAnyOverride={hasAnyOverride}
                 catalog={modelCatalog}
                 reset={() => {
-                  if (modelValue) onChangeModel?.(undefined);
+                  if (effectiveModelValue) onChangeModel?.(undefined);
                   if (permissionMode) onChangePermission?.(undefined);
                 }}
                 close={() => setOpen(false)}
               />
+              {runningTurnNotice && (
+                <p
+                  className="exec-running-notice"
+                  role="status"
+                  data-testid="exec-running-staged-notice"
+                >
+                  {runningTurnNotice}
+                </p>
+              )}
               {!!modelCatalog.refreshError && (
                 <p className="exec-state is-error" role="alert">
                   {problem(modelCatalog.refreshError)}
@@ -469,6 +462,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                   switchablePermission={hasSwitchablePermissions}
                   provider={showProviderSection}
                   effort={canSelectEffort}
+                  serviceTier={canSelectServiceTier}
                 />
               )}
 
@@ -517,7 +511,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                         lastReplyModel={lastReplyModel}
                         modelCatalog={modelCatalog}
                         models={models}
-                        modelValue={modelValue}
+                        modelValue={effectiveModelValue}
                         selectedModel={selectedModel}
                         search={search}
                         setSearch={setSearch}
@@ -527,19 +521,30 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                   </section>
                 )}
 
-                {/* Column 3: Effort + Permission Mode */}
+                {/* Column 3: Effort + Speed / Service Tier + Permission Mode */}
                 {showRightCol && (
                   <section
                     className={'exec-col' + (mobileTab === 'permission' ? ' is-tab-active' : '')}
-                    aria-label="思考深度与权限模式"
+                    aria-label="思考深度、速度与权限模式"
                   >
                     {canSelectEffort && (
                       <ExecutionPanelEffort
                         canSelectModel={canSelectModel}
                         selectedModel={selectedModel}
-                        modelValue={modelValue}
+                        modelValue={effectiveModelValue}
                         inheritedEffort={inheritedEffort}
                         implicitDefaultModelId={implicitDefaultModelId}
+                        onChangeModel={onChangeModel}
+                      />
+                    )}
+
+                    {canSelectServiceTier && (
+                      <ExecutionPanelServiceTier
+                        selectedModel={selectedModel}
+                        modelValue={effectiveModelValue}
+                        inheritedServiceTier={inheritedServiceTier}
+                        implicitDefaultModelId={implicitDefaultModelId}
+                        hasDivider={canSelectEffort}
                         onChangeModel={onChangeModel}
                       />
                     )}
@@ -547,7 +552,8 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                     {showPermissions && (
                       <div
                         className={
-                          'exec-block exec-block-grow' + (canSelectEffort ? ' has-divider' : '')
+                          'exec-block exec-block-grow' +
+                          (canSelectEffort || canSelectServiceTier ? ' has-divider' : '')
                         }
                       >
                         <div className="exec-col-title">

@@ -47,9 +47,13 @@ export function ExecutionPanelEffort({
             type="button"
             aria-pressed={!modelValue?.effort}
             className={'exec-pill' + (!modelValue?.effort ? ' is-active' : '')}
-            onClick={() =>
-              onChangeModel?.(modelValue?.model ? { model: modelValue.model } : undefined)
-            }
+            onClick={() => {
+              const next: ReplySettings = {
+                ...(modelValue?.model && { model: modelValue.model }),
+                ...(modelValue?.serviceTier && { serviceTier: modelValue.serviceTier }),
+              };
+              onChangeModel?.(Object.keys(next).length > 0 ? next : undefined);
+            }}
           >
             {inheritedEffort
               ? `${defaultLabel} (${formatEffortName(inheritedEffort, isEn)})`
@@ -69,6 +73,7 @@ export function ExecutionPanelEffort({
                   onChangeModel?.({
                     ...(nextModel && { model: nextModel }),
                     effort: opt.id,
+                    ...(modelValue?.serviceTier && { serviceTier: modelValue.serviceTier }),
                   })
                 }
               >

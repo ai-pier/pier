@@ -13,14 +13,12 @@ import {
 import { sanitizeSendInProgressErrorForCaller } from '../storage/send-in-progress.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
+import { validateRemoteQueuedReplySettings } from '../device-node-reply-validation.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import {
-  computeLegacyQueueRequestDigest,
-  computeQueueRequestDigest,
-} from '../session-queue-types.ts';
-import {
   buildAuthoritativeQueuedSender,
+  buildQueueEnqueueInput,
   commitMessageDelivered,
   runWithHumanSendLifecycle,
   sanitizeLocalProxyEffort,
@@ -226,7 +224,7 @@ export function registerMessageRoutes(
           explicitDaemonQueue ? undefined : activeDelivery,
         );
         let effectiveSettings = activeEnforced.settings;
-        if (!isRemoteMessage && effectiveSettings?.effort) {
+        if (!isRemoteMessage && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
           effectiveSettings = await sanitizeLocalProxyEffort({
             targetSessionId,
             requestId,
@@ -239,9 +237,6 @@ export function registerMessageRoutes(
         }
         if (!shareGrants.has(req)) {
           await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
-        }
-        if (effectiveSettings) {
-          sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
         }
 
         const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
@@ -275,6 +270,13 @@ export function registerMessageRoutes(
                 400,
               );
             await verifyShareableSession(targetSessionId);
+            if (effectiveSettings?.serviceTier) {
+              await validateRemoteQueuedReplySettings({
+                service,
+                targetSessionId,
+                settings: effectiveSettings,
+              });
+            }
           } else {
             if (await hub?.store.operationRoute(requestId))
               throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
@@ -287,42 +289,31 @@ export function registerMessageRoutes(
               requestId,
             );
           }
-          const digestInput = {
-            text: envelopeText,
+          const enqueueInput = buildQueueEnqueueInput({
+            sessionId: targetSessionId,
+            requestId,
+            envelopeText,
+            images,
             imageFingerprints: preparedImages?.fingerprints,
             settings,
+            mentionCount: mentions?.length,
+            actor: req.body.actor,
             fromSessionId,
             replyMode,
-            actor: req.body.actor,
-          };
-          const digest = computeQueueRequestDigest(digestInput);
-          const legacyDigest = computeLegacyQueueRequestDigest(digestInput);
+            isHumanSend,
+            localAdminInput,
+            archiveScope: shareGrants.has(req) ? undefined : archiveScopeForPrincipal(principal),
+            principal,
+            sender: authoritativeSender,
+          });
           preClaim.assertNotAborted();
           const { result: enqueueResult, receipt } = await sessionQueue.enqueue(
-            {
-              sessionId: targetSessionId,
-              requestId,
-              ...(principal?.role === 'user' && { ownerId: principal.id }),
-              legacyDigest,
-              payload: {
-                text: envelopeText,
-                submissionId: requestId,
-                ...(principal?.id && { principalId: principal.id }),
-                ...(images?.length && { images }),
-                ...(settings && { settings }),
-                ...(mentions?.length && { mentionCount: mentions.length }),
-                ...(req.body.actor && { actor: req.body.actor }),
-                ...(fromSessionId && { fromSessionId }),
-                ...(replyMode && { replyMode }),
-                isHumanSend,
-                ...(localAdminInput && { localAdminInput }),
-                ...(!shareGrants.has(req) && { archiveScope: archiveScopeForPrincipal(principal) }),
-                sender: authoritativeSender,
-                digest,
-              },
-            },
+            enqueueInput,
             enqueueOptions,
           );
+          if (!enqueueResult.deduplicated && effectiveSettings) {
+            sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+          }
           if (isHumanSend && !enqueueResult.deduplicated) {
             for (const listener of [...humanSendListeners]) listener(targetSessionId);
             if (humanSendLifecycleListeners.size) {
@@ -437,8 +428,11 @@ export function registerMessageRoutes(
             listener(targetSessionId);
           }
         }
-        const commitDelivered = (executed: boolean) =>
-          commitMessageDelivered({
+        const commitDelivered = (executed: boolean) => {
+          if (executed && effectiveSettings) {
+            sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+          }
+          return commitMessageDelivered({
             executed,
             onSendDelivered,
             requestId,
@@ -451,6 +445,7 @@ export function registerMessageRoutes(
             events,
             log: req.log,
           });
+        };
         const dispatch = (send: (begin: () => void) => Promise<Receipt>) =>
           runWithHumanSendLifecycle(
             {

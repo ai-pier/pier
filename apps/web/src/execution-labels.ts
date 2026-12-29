@@ -1,6 +1,7 @@
 import {
   findReplyModel,
   nativeProviderId,
+  type ModelServiceTier,
   type ProviderProfile,
   type ReplyModel,
   type ReplyModels,
@@ -36,6 +37,96 @@ export const effortNames: Record<string, string> = {
 export function formatEffortName(effortId: string, isEn = false): string {
   const map = isEn ? effortNamesEn : effortNames;
   return map[effortId] ?? effortId;
+}
+
+export const serviceTierNamesEn: Record<string, string> = {
+  fast: 'Fast',
+  flex: 'Flex',
+  standard: 'Standard',
+  priority: 'Priority',
+  default: 'Standard',
+};
+
+export const serviceTierNames: Record<string, string> = {
+  fast: 'Fast',
+  flex: 'Flex',
+  standard: '标准',
+  priority: '优先',
+  default: '标准',
+};
+
+export function formatServiceTierName(
+  tierId: string,
+  tiers?: readonly ModelServiceTier[],
+  isEn = false,
+): string {
+  const matched = tiers?.find((entry) => entry.id === tierId);
+  if (matched?.name?.trim()) return matched.name.trim();
+  const map = isEn ? serviceTierNamesEn : serviceTierNames;
+  return map[tierId.toLowerCase()] ?? tierId;
+}
+
+/**
+ * When switching models, keep the previous service tier if supported by the new model,
+ * otherwise fall back to the new model's default tier, or clear it when unsupported.
+ */
+export function resolveServiceTierForModelChange(
+  previousTier: string | undefined,
+  nextModel: ReplyModel | undefined,
+): string | undefined {
+  if (!nextModel || !nextModel.serviceTiers?.length) return undefined;
+  if (!previousTier) return undefined;
+  if (nextModel.serviceTiers.some((entry) => entry.id === previousTier)) return previousTier;
+  return nextModel.defaultServiceTier;
+}
+
+export function resolveCatalogServiceTierState(input: {
+  configurable: boolean;
+  disabled?: boolean;
+  isProxy: boolean;
+  catalog?: Pick<ReplyModels, 'controls'>;
+  selectedModel?: ReplyModel;
+  explicitModel?: string;
+  explicitServiceTier?: string;
+  nativeServiceTier?: string;
+  showLastUsed?: boolean;
+}) {
+  const {
+    configurable,
+    disabled = false,
+    isProxy,
+    catalog,
+    selectedModel,
+    explicitModel,
+    explicitServiceTier,
+    nativeServiceTier,
+    showLastUsed = false,
+  } = input;
+  const catalogAllowsServiceTier = catalog?.controls?.serviceTier !== false;
+  const selectedHasServiceTiers = Boolean(
+    selectedModel && (selectedModel.serviceTiers?.length ?? 0) > 0,
+  );
+  const canSelectServiceTier =
+    configurable && !disabled && catalogAllowsServiceTier && selectedHasServiceTiers;
+  const inheritedServiceTier =
+    !catalogAllowsServiceTier || (selectedModel && !selectedHasServiceTiers)
+      ? undefined
+      : configurable && !disabled && explicitModel
+        ? selectedModel?.defaultServiceTier
+        : (nativeServiceTier ??
+          (selectedHasServiceTiers ? selectedModel?.defaultServiceTier : undefined));
+  const rawServiceTier = showLastUsed
+    ? undefined
+    : ((configurable && !disabled ? explicitServiceTier : undefined) ?? inheritedServiceTier);
+  const tierValidForModel =
+    !rawServiceTier ||
+    !catalog ||
+    (catalogAllowsServiceTier &&
+      (!selectedModel
+        ? !isProxy
+        : Boolean(selectedModel.serviceTiers?.some((entry) => entry.id === rawServiceTier))));
+  const serviceTier = rawServiceTier && tierValidForModel ? rawServiceTier : undefined;
+  return { canSelectServiceTier, inheritedServiceTier, serviceTier };
 }
 
 /**
@@ -82,10 +173,12 @@ export function resolveCatalogEffortState(input: {
   const inheritedEffort =
     catalog?.controls?.effort === false || (selectedModel && !selectedHasEfforts)
       ? undefined
-      : explicitModel
+      : configurable && !disabled && explicitModel
         ? selectedModel?.defaultEffort
         : (nativeEffort ?? (selectedHasEfforts ? selectedModel?.defaultEffort : undefined));
-  const rawEffort = showLastUsed ? undefined : (explicitEffort ?? inheritedEffort);
+  const rawEffort = showLastUsed
+    ? undefined
+    : ((configurable && !disabled ? explicitEffort : undefined) ?? inheritedEffort);
   const effortValidForModel =
     !rawEffort ||
     !catalog ||
@@ -106,15 +199,32 @@ export function sanitizeModelSettingsForCatalog(input: {
   value?: ReplySettings;
 }): ReplySettings | undefined {
   const { catalog, isProxy, selectedModel, value } = input;
-  if (!catalog || !value?.effort) return value;
-  const catalogAllowsEffort =
-    catalog.controls?.effort !== false && (!isProxy || catalog.controls?.effort === true);
-  const valid =
-    catalogAllowsEffort &&
-    (selectedModel ? selectedModel.efforts.some((entry) => entry.id === value.effort) : !isProxy);
-  if (valid) return value;
-  const { effort: _dropped, ...rest } = value;
-  return Object.keys(rest).length > 0 ? rest : undefined;
+  if (!catalog || (!value?.effort && !value?.serviceTier)) return value;
+  let next: ReplySettings | undefined = value;
+  if (next?.effort) {
+    const catalogAllowsEffort =
+      catalog.controls?.effort !== false && (!isProxy || catalog.controls?.effort === true);
+    const validEffort =
+      catalogAllowsEffort &&
+      (selectedModel ? selectedModel.efforts.some((entry) => entry.id === next!.effort) : !isProxy);
+    if (!validEffort) {
+      const { effort: _dropped, ...rest } = next;
+      next = Object.keys(rest).length > 0 ? rest : undefined;
+    }
+  }
+  if (next?.serviceTier) {
+    const catalogAllowsServiceTier = catalog.controls?.serviceTier !== false;
+    const validTier =
+      catalogAllowsServiceTier &&
+      (selectedModel
+        ? Boolean(selectedModel.serviceTiers?.some((entry) => entry.id === next!.serviceTier))
+        : !isProxy);
+    if (!validTier) {
+      const { serviceTier: _dropped, ...rest } = next;
+      next = Object.keys(rest).length > 0 ? rest : undefined;
+    }
+  }
+  return next;
 }
 
 /**
@@ -128,18 +238,27 @@ export function sanitizeModelSettingsForCatalog(input: {
 export async function resolveValidatedForkSettings(input: {
   model: string | undefined;
   effort: string | undefined;
+  serviceTier?: string;
   provider: Pick<ProviderProfile, 'id' | 'defaultModel'>;
   allowModelFallback?: boolean;
   canListModels?: boolean;
   loadCatalog: () => Promise<Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined>;
-}): Promise<{ model?: string; effort?: string }> {
-  const { effort, provider, allowModelFallback = false, canListModels, loadCatalog } = input;
+}): Promise<{ model?: string; effort?: string; serviceTier?: string }> {
+  const {
+    effort,
+    serviceTier,
+    provider,
+    allowModelFallback = false,
+    canListModels,
+    loadCatalog,
+  } = input;
   const trimmedModel = input.model?.trim() || undefined;
+  const trimmedTier = serviceTier?.trim() || undefined;
   const isProxy = provider.id !== nativeProviderId;
   if (!isProxy && canListModels === false) {
     return {};
   }
-  if (!trimmedModel && !effort) return {};
+  if (!trimmedModel && !effort && !trimmedTier) return {};
 
   let catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined;
   try {
@@ -148,12 +267,14 @@ export async function resolveValidatedForkSettings(input: {
     return {
       ...(trimmedModel && { model: trimmedModel }),
       ...(!isProxy && effort && { effort }),
+      ...(!isProxy && trimmedTier && { serviceTier: trimmedTier }),
     };
   }
   if (!catalog) {
     return {
       ...(trimmedModel && { model: trimmedModel }),
       ...(!isProxy && effort && { effort }),
+      ...(!isProxy && trimmedTier && { serviceTier: trimmedTier }),
     };
   }
 
@@ -191,9 +312,24 @@ export async function resolveValidatedForkSettings(input: {
       }
     }
   }
+  let effectiveServiceTier: string | undefined;
+  if (trimmedTier) {
+    const sanitized = sanitizeModelSettingsForCatalog({
+      catalog,
+      isProxy,
+      selectedModel,
+      value: { ...(effectiveModel && { model: effectiveModel }), serviceTier: trimmedTier },
+    });
+    if (sanitized?.serviceTier) {
+      effectiveServiceTier = sanitized.serviceTier;
+    } else if (catalog.controls?.serviceTier !== false && selectedModel?.defaultServiceTier) {
+      effectiveServiceTier = selectedModel.defaultServiceTier;
+    }
+  }
   return {
     ...(effectiveModel && { model: effectiveModel }),
     ...(effectiveEffort && { effort: effectiveEffort }),
+    ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
   };
 }
 

@@ -9,6 +9,7 @@ export function ExecutionPanelTabs({
   switchablePermission = true,
   provider,
   effort,
+  serviceTier = false,
 }: {
   selected: MobileTab;
   select(value: MobileTab): void;
@@ -18,13 +19,28 @@ export function ExecutionPanelTabs({
   switchablePermission?: boolean;
   provider: boolean;
   effort: boolean;
+  serviceTier?: boolean;
 }) {
+  const hasThinkingOrSpeed = effort || serviceTier;
+  const permissionLabel = hasThinkingOrSpeed
+    ? switchablePermission
+      ? effort && serviceTier
+        ? '深度、速度与权限'
+        : serviceTier
+          ? '速度与权限'
+          : '深度与权限'
+      : effort && serviceTier
+        ? '深度与速度'
+        : serviceTier
+          ? '速度档位'
+          : '思考深度'
+    : '权限模式';
   const tabs = [
     { id: 'runtime', label: '运行时', visible: runtime },
     { id: 'model', label: provider ? '通道与模型' : '模型', visible: model },
     {
       id: 'permission',
-      label: effort ? (switchablePermission ? '深度与权限' : '思考深度') : '权限模式',
+      label: permissionLabel,
       visible: permission,
     },
   ] as const;

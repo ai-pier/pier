@@ -4,6 +4,7 @@ import {
   type PeerMessageReplyMode,
   type QueuedMessageSender,
   type Receipt,
+  type ReplyImage,
   type ReplySettings,
   type Session,
 } from '@ai-pier/core';
@@ -16,6 +17,11 @@ import { stripEffortSetting } from '../provider-models.ts';
 import type { ProviderStore } from '../provider-store.ts';
 import type { RoutingService } from '../routing/service.ts';
 import { isBusyActivityState, SessionQueueManager } from '../session-queue-manager.ts';
+import {
+  computeQueueRequestDigest,
+  resolveLegacyQueueRequestDigest,
+  type EnqueueSessionMessageInput,
+} from '../session-queue-types.ts';
 import type { EventStorage } from '../storage/event-types.ts';
 import type { JournalStorage } from '../storage/types.ts';
 
@@ -182,7 +188,7 @@ export async function shouldAutoQueueBusyMessage(input: {
   return isBusyActivityState(busyState);
 }
 
-/** Sanitize proxy effort settings for a local session, falling back to stripping effort on read errors. */
+/** Sanitize proxy effort/serviceTier settings for a local session (serviceTier fails closed). */
 export async function sanitizeLocalProxyEffort(input: {
   targetSessionId: string;
   requestId: string;
@@ -193,19 +199,15 @@ export async function sanitizeLocalProxyEffort(input: {
   warn(fields: Record<string, unknown>, msg: string): void;
 }): Promise<ReplySettings | undefined> {
   const { targetSessionId, requestId, settings, service, providerStore, principal, warn } = input;
+  let boundProvider: string | undefined;
+  let fallbackModel: string | undefined;
   try {
     const detail = await service.read(targetSessionId, {
       recentTurns: 1,
       toolBodies: 'on-demand',
     });
-    const boundProvider = detail.provider ?? detail.session.provider;
-    if (!boundProvider) return settings;
-    return await providerStore.sanitizeProxySettings(
-      boundProvider,
-      settings,
-      detail.replySelection?.model,
-      { principal },
-    );
+    boundProvider = detail.provider ?? detail.session.provider;
+    fallbackModel = detail.replySelection?.model;
   } catch (error) {
     warn(
       {
@@ -215,8 +217,72 @@ export async function sanitizeLocalProxyEffort(input: {
       },
       'pier.send.proxy_effort_context_unavailable',
     );
+    if (settings.serviceTier) {
+      throw new PierError(
+        'reply_settings_unavailable',
+        '无法读取会话配置以校验速度档位，请稍后重试。',
+        409,
+        undefined,
+        { reason: 'serviceTier', fields: ['serviceTier'], requested: settings },
+      );
+    }
     return stripEffortSetting(settings);
   }
+  if (!boundProvider) return settings;
+  return providerStore.sanitizeProxySettings(boundProvider, settings, fallbackModel, {
+    principal,
+  });
+}
+
+export function buildQueueEnqueueInput(input: {
+  sessionId: string;
+  requestId: string;
+  envelopeText: string;
+  images?: ReplyImage[];
+  imageFingerprints?: ReadonlyArray<{ mediaType: string; sha256: string }>;
+  settings?: ReplySettings;
+  mentionCount?: number;
+  actor?: 'agent';
+  fromSessionId?: string;
+  replyMode?: PeerMessageReplyMode;
+  isHumanSend: boolean;
+  localAdminInput?: boolean;
+  archiveScope?: string;
+  principal?: HubPrincipal;
+  sender: QueuedMessageSender;
+}): EnqueueSessionMessageInput {
+  const digestInput = {
+    text: input.envelopeText,
+    imageFingerprints: input.imageFingerprints,
+    settings: input.settings,
+    fromSessionId: input.fromSessionId,
+    replyMode: input.replyMode,
+    actor: input.actor,
+  };
+  const digest = computeQueueRequestDigest(digestInput);
+  const legacyDigest = resolveLegacyQueueRequestDigest(digestInput);
+  return {
+    sessionId: input.sessionId,
+    requestId: input.requestId,
+    ...(input.principal?.role === 'user' && { ownerId: input.principal.id }),
+    ...(legacyDigest !== undefined && { legacyDigest }),
+    payload: {
+      text: input.envelopeText,
+      submissionId: input.requestId,
+      ...(input.principal?.id && { principalId: input.principal.id }),
+      ...(input.images?.length && { images: input.images }),
+      ...(input.settings && { settings: input.settings }),
+      ...(input.mentionCount && { mentionCount: input.mentionCount }),
+      ...(input.actor && { actor: input.actor }),
+      ...(input.fromSessionId && { fromSessionId: input.fromSessionId }),
+      ...(input.replyMode && { replyMode: input.replyMode }),
+      isHumanSend: input.isHumanSend,
+      ...(input.localAdminInput && { localAdminInput: input.localAdminInput }),
+      ...(input.archiveScope && { archiveScope: input.archiveScope }),
+      sender: input.sender,
+      digest,
+    },
+  };
 }
 
 export function createServerSessionQueue(

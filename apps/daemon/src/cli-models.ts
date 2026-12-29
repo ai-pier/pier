@@ -76,9 +76,14 @@ function formatModelsListLines(models: readonly ReplyModel[]): string[] {
       model.efforts.length > 0
         ? ` efforts=[${model.efforts.map((e) => formatEffortTag(model, e.id)).join(', ')}]`
         : ' efforts=[]';
+    const serviceTiers = model.serviceTiers?.length
+      ? ` serviceTiers=[${model.serviceTiers
+          .map((t) => `${t.id}${model.defaultServiceTier === t.id ? '*' : ''}`)
+          .join(', ')}]`
+      : '';
     const aliases = model.aliases?.length ? ` aliases=[${model.aliases.join(', ')}]` : '';
     const images = model.acceptsImages === false ? ' images=no' : '';
-    lines.push(`  - ${model.id}${display}${defMark}${efforts}${aliases}${images}`);
+    lines.push(`  - ${model.id}${display}${defMark}${efforts}${serviceTiers}${aliases}${images}`);
   }
   return lines;
 }
@@ -100,12 +105,19 @@ function formatReplyModelsText(
       catalog.current.provider ? `provider=${catalog.current.provider}` : undefined,
       catalog.current.model ? `model=${catalog.current.model}` : undefined,
       catalog.current.effort ? `effort=${catalog.current.effort}` : undefined,
+      catalog.current.serviceTier ? `serviceTier=${catalog.current.serviceTier}` : undefined,
       catalog.current.permissionMode ? `permission=${catalog.current.permissionMode}` : undefined,
     ].filter(Boolean);
     if (bits.length) lines.push(`  current: ${bits.join(' ')}`);
   }
   if (catalog.controls) {
-    lines.push(`  controls: model=${catalog.controls.model} effort=${catalog.controls.effort}`);
+    const tierPart =
+      catalog.controls.serviceTier !== undefined
+        ? ` serviceTier=${catalog.controls.serviceTier}`
+        : '';
+    lines.push(
+      `  controls: model=${catalog.controls.model} effort=${catalog.controls.effort}${tierPart}`,
+    );
   }
   lines.push(...formatModelsListLines(catalog.models));
   return lines.join('\n');

@@ -386,8 +386,12 @@ export function NewSession(props: NewSessionProps) {
                   providerDefaultModel={usingProxy ? activeProvider?.defaultModel : undefined}
                   modelValue={
                     usingProxy
-                      ? proxyModel.trim() || modelSettings?.effort
-                        ? { model: proxyModel.trim() || undefined, effort: modelSettings?.effort }
+                      ? proxyModel.trim() || modelSettings?.effort || modelSettings?.serviceTier
+                        ? {
+                            model: proxyModel.trim() || undefined,
+                            effort: modelSettings?.effort,
+                            serviceTier: modelSettings?.serviceTier,
+                          }
                         : undefined
                       : modelSettings
                   }
@@ -395,7 +399,13 @@ export function NewSession(props: NewSessionProps) {
                     setModelTouched(true);
                     if (usingProxy) {
                       setProxyModel(settings?.model ?? '');
-                      setModelSettings(settings?.effort ? { effort: settings.effort } : undefined);
+                      const nextProxySettings = {
+                        ...(settings?.effort && { effort: settings.effort }),
+                        ...(settings?.serviceTier && { serviceTier: settings.serviceTier }),
+                      };
+                      setModelSettings(
+                        Object.keys(nextProxySettings).length > 0 ? nextProxySettings : undefined,
+                      );
                     } else {
                       setModelSettings(settings);
                     }

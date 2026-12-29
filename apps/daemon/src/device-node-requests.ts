@@ -2,7 +2,6 @@ import type { ModelCatalogCache } from './model-catalog-cache.ts';
 import {
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
-  nativeProviderId,
   pierMcpAccessModes,
   PierError,
   resolvePermissionModeForCeiling,
@@ -10,8 +9,11 @@ import {
 import {
   prepareNodeCreateSettings,
   resolveForkPermissionSettings,
-  sanitizeForkModelAndEffort,
 } from './server/fork-settings.ts';
+import {
+  sanitizeNodeForkReplySettings,
+  sanitizeNodeSendReplySettings,
+} from './device-node-reply-validation.ts';
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
 import { registerDeviceCatalogMetaHandlers } from './device-node-catalog-meta.ts';
@@ -316,28 +318,12 @@ export function registerDeviceSessionHandlers(
         effectiveSettings = resolvedPerms.settings;
         effectiveMaxMode = resolvedPerms.effectiveMaxPermissionMode;
       }
-      if (effectiveSettings?.model || effectiveSettings?.effort) {
-        const sourceDetail = await node.service
-          .read(p.id, { recentTurns: 1, toolBodies: 'on-demand' })
-          .catch(() => undefined);
-        if (sourceDetail) {
-          const sourceProviderId =
-            sourceDetail.provider ?? sourceDetail.session.provider ?? nativeProviderId;
-          const targetProviderId = effectiveSettings.provider ?? sourceProviderId;
-          effectiveSettings = await sanitizeForkModelAndEffort({
-            service: node.service,
-            providerStore: node.providers,
-            sourceId: p.id,
-            sourceProviderId,
-            sourceModel: sourceDetail.replySelection?.model,
-            targetAgent: sourceDetail.session.agent,
-            targetProviderId,
-            targetCwd: sourceDetail.session.cwd,
-            crossRuntime: false,
-            settings: effectiveSettings,
-          });
-        }
-      }
+      effectiveSettings = await sanitizeNodeForkReplySettings({
+        service: node.service,
+        providers: node.providers,
+        sessionId: p.id,
+        settings: effectiveSettings,
+      });
       const preparedImages = p.images?.length ? await prepareReplyImages(p.images) : undefined;
       const prepared = await node.service.prepareFork(p.id, {
         text: p.text,
@@ -450,9 +436,17 @@ export function registerDeviceSessionHandlers(
         !p.delivery && effectivePermission
           ? { ...p.settings, permissionMode: effectivePermission }
           : p.settings;
-      const effectiveSettings = node.guard
+      const guardedSettings = node.guard
         ? node.guard.applyDisallowedTools(permissionMergedSettings)
         : permissionMergedSettings;
+      const effectiveSettings = !p.delivery
+        ? await sanitizeNodeSendReplySettings({
+            service: node.service,
+            providers: node.providers,
+            sessionId: p.id,
+            settings: guardedSettings,
+          })
+        : guardedSettings;
       const preparedImages = p.images?.length ? await prepareReplyImages(p.images) : undefined;
       const prepared = await node.service.prepareSend(
         p.id,

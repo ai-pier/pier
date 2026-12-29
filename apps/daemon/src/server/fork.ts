@@ -270,7 +270,10 @@ export function registerForkRoutes(
       let switchedProvider = false;
       const needsSourceContext = Boolean(
         (!isRemoteSource &&
-          (effectiveSettings?.model || effectiveSettings?.effort || effectiveSettings?.provider)) ||
+          (effectiveSettings?.model ||
+            effectiveSettings?.effort ||
+            effectiveSettings?.serviceTier ||
+            effectiveSettings?.provider)) ||
         (isRemoteSource && !crossRuntime && effectiveSettings?.provider),
       );
       if (needsSourceContext) {
@@ -295,7 +298,12 @@ export function registerForkRoutes(
                 nativeProviderId)
               : sourceProviderId);
           switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
-          if (!isRemoteSource && (effectiveSettings?.model || effectiveSettings?.effort)) {
+          if (
+            !isRemoteSource &&
+            (effectiveSettings?.model ||
+              effectiveSettings?.effort ||
+              effectiveSettings?.serviceTier)
+          ) {
             effectiveSettings = await sanitizeForkModelAndEffort({
               service,
               providerStore,
@@ -316,6 +324,14 @@ export function registerForkRoutes(
             });
           }
         } catch (error) {
+          if (
+            error instanceof PierError &&
+            (error.code === 'reply_settings_invalid' ||
+              error.code === 'reply_settings_unavailable' ||
+              error.code === 'invalid_request')
+          ) {
+            throw error;
+          }
           req.log.warn(
             {
               sourceSession: sourceId,
@@ -325,7 +341,7 @@ export function registerForkRoutes(
             'pier.fork.proxy_effort_context_unavailable',
           );
           const explicitProvider = effectiveSettings?.provider;
-          if (!isRemoteSource && effectiveSettings?.effort) {
+          if (!isRemoteSource && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
             effectiveSettings =
               explicitProvider && explicitProvider !== nativeProviderId
                 ? await providerStore.sanitizeProxySettings(

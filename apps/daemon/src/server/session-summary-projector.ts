@@ -14,10 +14,14 @@ const MAX_TRACKED_ACTIVE_TOOLS = 10_000;
 export interface SessionSelectionSummary {
   model?: string;
   effort?: string;
+  serviceTier?: string;
 }
 
 export interface SessionSummaryProjector {
-  recordSelection(sessionId: string, selection?: Pick<ReplySettings, 'model' | 'effort'>): void;
+  recordSelection(
+    sessionId: string,
+    selection?: Pick<ReplySettings, 'model' | 'effort' | 'serviceTier'>,
+  ): void;
   recordCompleted(sessionId: string, observedAt: string): void;
   projectSessions(sessions: readonly Session[]): Promise<Session[]>;
   projectSession(sessionId: string, session: Session): Promise<Session>;
@@ -53,6 +57,7 @@ function applySummaryFields(
       : session.lastCompletedAt;
   const effectiveModel = session.model ?? selection?.model;
   const effectiveEffort = session.effort ?? selection?.effort;
+  const effectiveServiceTier = session.serviceTier ?? selection?.serviceTier;
   const effectiveQueued = queuedCount && queuedCount > 0 ? queuedCount : undefined;
   const currentQueued = session.activity.queuedCount;
 
@@ -66,7 +71,8 @@ function applySummaryFields(
   const fieldsChanged =
     effectiveCompleted !== session.lastCompletedAt ||
     effectiveModel !== session.model ||
-    effectiveEffort !== session.effort;
+    effectiveEffort !== session.effort ||
+    effectiveServiceTier !== session.serviceTier;
 
   if (!activityChanged && !fieldsChanged) return session;
 
@@ -86,6 +92,7 @@ function applySummaryFields(
     ...(effectiveCompleted !== undefined && { lastCompletedAt: effectiveCompleted }),
     ...(effectiveModel !== undefined && { model: effectiveModel }),
     ...(effectiveEffort !== undefined && { effort: effectiveEffort }),
+    ...(effectiveServiceTier !== undefined && { serviceTier: effectiveServiceTier }),
   };
 }
 
@@ -111,20 +118,29 @@ export function createSessionSummaryProjector(deps: {
 
   function recordSelection(
     sessionId: string,
-    selection?: Pick<ReplySettings, 'model' | 'effort'>,
+    selection?: Pick<ReplySettings, 'model' | 'effort' | 'serviceTier'>,
   ): void {
     if (!selection) return;
     const id = sessionId.trim();
     if (!id) return;
     const model = normalizeOptionalToken(selection.model);
     const effort = normalizeOptionalToken(selection.effort);
-    if (model === undefined && effort === undefined) return;
+    const serviceTier = normalizeOptionalToken(selection.serviceTier);
+    if (model === undefined && effort === undefined && serviceTier === undefined) return;
     const prev = selectionBySession.get(id);
+    const modelChanged = model !== undefined && model !== prev?.model;
     const merged: SessionSelectionSummary = {
-      ...(prev?.model !== undefined && { model: prev.model }),
-      ...(prev?.effort !== undefined && { effort: prev.effort }),
-      ...(model !== undefined && { model }),
-      ...(effort !== undefined && { effort }),
+      ...(model !== undefined ? { model } : prev?.model !== undefined ? { model: prev.model } : {}),
+      ...(effort !== undefined
+        ? { effort }
+        : !modelChanged && prev?.effort !== undefined
+          ? { effort: prev.effort }
+          : {}),
+      ...(serviceTier !== undefined
+        ? { serviceTier }
+        : !modelChanged && prev?.serviceTier !== undefined
+          ? { serviceTier: prev.serviceTier }
+          : {}),
     };
     setBounded(selectionBySession, id, merged, MAX_TRACKED_SELECTIONS);
   }

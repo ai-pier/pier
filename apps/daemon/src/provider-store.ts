@@ -47,8 +47,8 @@ import { FencedProviderModelCache } from './provider-model-cache.ts';
 import {
   assembleProviderModels,
   providerCatalogScope,
+  resolveSanitizedProxyReplySettings,
   resolveValidProviderEffort,
-  sanitizeProxyReplySettings,
   stripEffortSetting,
   type DiscoveredProviderModel,
 } from './provider-models.ts';
@@ -565,17 +565,15 @@ export class ProviderStore {
     fallbackModel?: string,
     context?: { principal?: PluginPrincipal },
   ): Promise<ReplySettings | undefined> {
-    if (!providerId || providerId === nativeProviderId || !settings?.effort) return settings;
+    const needsCheck = Boolean(settings?.effort || settings?.serviceTier);
+    if (!providerId || providerId === nativeProviderId || !needsCheck || !settings) return settings;
     if (!this.findProxyEntry(providerId)) return stripEffortSetting(settings);
-    try {
-      const catalog = await this.replyModels(providerId, {
-        refresh: false,
-        ...(context?.principal && { principal: context.principal }),
-      });
-      return sanitizeProxyReplySettings(catalog, settings, fallbackModel);
-    } catch {
-      return stripEffortSetting(settings);
-    }
+    const opts = { refresh: false, ...(context?.principal && { principal: context.principal }) };
+    return resolveSanitizedProxyReplySettings({
+      loadCatalog: () => this.replyModels(providerId, opts),
+      settings,
+      fallbackModel,
+    });
   }
 
   quotaReader(context?: { principal?: PluginPrincipal }) {

@@ -6,6 +6,7 @@ import type {
 } from './quota.ts';
 import type {
   Agent,
+  ModelServiceTier,
   ProviderCapabilities,
   ProviderProbeResult,
   ProviderTranslator,
@@ -32,6 +33,8 @@ export interface ProviderCatalogModel {
   efforts?: readonly ReplyEffort[];
   defaultEffort?: string;
   effortKinds?: ReplyModel['effortKinds'];
+  serviceTiers?: readonly ModelServiceTier[];
+  defaultServiceTier?: string;
   acceptsImages?: boolean;
 }
 
