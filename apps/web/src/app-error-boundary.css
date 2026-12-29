@@ -1,0 +1,253 @@
+/* ==========================================================================
+   Web Update Banner & App Error Boundary
+   Supports light/dark themes and desktop (1440px) + narrow mobile (390px)
+   ========================================================================== */
+
+.web-update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 8px 16px;
+  background: var(--tone-attention-bg);
+  border-bottom: 1px solid var(--tone-attention-border);
+  color: var(--ink-primary);
+  font-size: 13px;
+  line-height: 1.45;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+}
+
+.web-update-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.web-update-banner-main svg {
+  flex: 0 0 auto;
+  color: var(--tone-attention);
+}
+
+.web-update-banner-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.web-update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.web-update-banner-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.web-update-banner-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.web-update-banner-btn.is-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--ink-inverse);
+}
+
+.web-update-banner-btn.is-primary:hover {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+/* Error Boundary Surface */
+
+.pier-error-boundary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 24px 16px;
+  color: var(--ink-primary);
+}
+
+.pier-error-boundary.is-fullscreen {
+  min-height: 100dvh;
+  background: var(--bg-app);
+}
+
+.pier-error-boundary.is-view {
+  flex: 1 1 auto;
+  min-height: 260px;
+  background: var(--bg-canvas);
+}
+
+.pier-error-boundary.is-inline {
+  min-height: 180px;
+  padding: 16px 12px;
+}
+
+/* Modal overlay boundary stays outside the .app-frame flex flow so .app-main is never compressed. */
+.pier-error-boundary.is-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  width: auto;
+  padding: 20px 16px;
+  background: var(--bg-overlay);
+}
+
+/* Docked side-pane boundary stays constrained to the right pane width and never squeezes the main thread. */
+.pier-error-boundary.is-side-pane {
+  flex: 0 0 clamp(300px, 34vw, 440px);
+  width: clamp(300px, 34vw, 440px);
+  max-width: 100%;
+  min-height: 0;
+  align-self: stretch;
+  padding: 20px 16px;
+  background: var(--bg-elevated);
+  border-left: 1px solid var(--border-default);
+}
+
+.pier-error-card {
+  width: 100%;
+  max-width: 440px;
+  box-sizing: border-box;
+  padding: 24px 22px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pier-error-badge {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 16px;
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+  border: 1px solid var(--tone-danger-border);
+}
+
+.pier-error-boundary.is-stale-build .pier-error-badge {
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  border-color: var(--tone-attention-border);
+}
+
+.pier-error-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink-primary);
+}
+
+.pier-error-description {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.pier-error-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.pier-error-btn {
+  min-height: 34px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+.pier-error-details {
+  margin-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.pier-error-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+}
+
+.pier-error-detail-pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
+
+@media (max-width: 760px) {
+  .pier-error-boundary.is-side-pane {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    flex: none;
+    width: auto;
+    border-left: 0;
+    background: var(--bg-canvas);
+  }
+}
+
+@media (max-width: 640px) {
+  .web-update-banner {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .web-update-banner-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .pier-error-card {
+    padding: 18px 16px;
+  }
+}

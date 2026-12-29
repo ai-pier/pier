@@ -48,35 +48,94 @@ function takeFragmentParameter(name: string, navigationMarker?: string) {
   return value;
 }
 
-export function storeToken(token: string) {
-  if (sessionStorage.getItem(TOKEN_KEY) === token) return;
-  const ephemeralKeys: string[] = [];
-  for (let index = 0; index < sessionStorage.length; index++) {
-    const key = sessionStorage.key(index);
-    if (key && (key.startsWith('ai-pier.card.') || key.startsWith('ai-pier.question.'))) {
-      ephemeralKeys.push(key);
-    }
+let memoryAccessToken: string | undefined;
+
+function safeBrowserStorage(kind: 'session' | 'local'): Storage | null {
+  try {
+    const store = kind === 'session' ? sessionStorage : localStorage;
+    return store ?? null;
+  } catch (error) {
+    console.debug(`[ai-pier] ${kind}Storage unavailable:`, error);
+    return null;
   }
-  for (const key of ephemeralKeys) sessionStorage.removeItem(key);
-  sessionStorage.setItem(TOKEN_KEY, token);
+}
+
+function safeStorageGet(kind: 'session' | 'local', key: string): string | null {
+  const store = safeBrowserStorage(kind);
+  if (!store) return null;
+  try {
+    return store.getItem(key);
+  } catch (error) {
+    console.debug(`[ai-pier] ${kind}Storage read failed:`, error);
+    return null;
+  }
+}
+
+function safeStorageSet(kind: 'session' | 'local', key: string, value: string): void {
+  const store = safeBrowserStorage(kind);
+  if (!store) return;
+  try {
+    store.setItem(key, value);
+  } catch (error) {
+    console.debug(`[ai-pier] ${kind}Storage write failed:`, error);
+  }
+}
+
+function safeStorageRemove(kind: 'session' | 'local', key: string): void {
+  const store = safeBrowserStorage(kind);
+  if (!store) return;
+  try {
+    store.removeItem(key);
+  } catch (error) {
+    console.debug(`[ai-pier] ${kind}Storage remove failed:`, error);
+  }
+}
+
+export function storeToken(token: string) {
+  memoryAccessToken = token;
+  const store = safeBrowserStorage('session');
+  if (!store) return;
+  try {
+    if (store.getItem(TOKEN_KEY) === token) return;
+    const ephemeralKeys: string[] = [];
+    for (let index = 0; index < store.length; index++) {
+      const key = store.key(index);
+      if (key && (key.startsWith('ai-pier.card.') || key.startsWith('ai-pier.question.'))) {
+        ephemeralKeys.push(key);
+      }
+    }
+    for (const key of ephemeralKeys) store.removeItem(key);
+    store.setItem(TOKEN_KEY, token);
+  } catch (error) {
+    console.debug('[ai-pier] sessionStorage token persist skipped:', error);
+  }
 }
 
 export function readToken(): string | undefined {
   const supplied = takeFragmentParameter('token');
   if (supplied !== undefined) storeToken(supplied);
   return (
-    sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(PASSWORD_SESSION_KEY) || undefined
+    safeStorageGet('session', TOKEN_KEY) ||
+    safeStorageGet('local', PASSWORD_SESSION_KEY) ||
+    memoryAccessToken ||
+    undefined
   );
 }
 
 export function rememberPasswordSession(token: string) {
-  localStorage.setItem(PASSWORD_SESSION_KEY, token);
+  memoryAccessToken = token;
+  safeStorageSet('local', PASSWORD_SESSION_KEY, token);
 }
 export function forgetPasswordSession(token: string) {
-  if (localStorage.getItem(PASSWORD_SESSION_KEY) === token)
-    localStorage.removeItem(PASSWORD_SESSION_KEY);
-  if (sessionStorage.getItem(TOKEN_KEY) === token) sessionStorage.removeItem(TOKEN_KEY);
-  if (!sessionStorage.getItem(TOKEN_KEY) && !localStorage.getItem(PASSWORD_SESSION_KEY)) {
+  if (memoryAccessToken === token) memoryAccessToken = undefined;
+  if (safeStorageGet('local', PASSWORD_SESSION_KEY) === token)
+    safeStorageRemove('local', PASSWORD_SESSION_KEY);
+  if (safeStorageGet('session', TOKEN_KEY) === token) safeStorageRemove('session', TOKEN_KEY);
+  if (
+    !memoryAccessToken &&
+    !safeStorageGet('session', TOKEN_KEY) &&
+    !safeStorageGet('local', PASSWORD_SESSION_KEY)
+  ) {
     setDraftAccountScope('');
   }
 }
@@ -92,15 +151,15 @@ export function takeAccessLink() {
 }
 
 export function localBrowserGrant() {
-  return localStorage.getItem(LOCAL_BROWSER_GRANT_KEY);
+  return safeStorageGet('local', LOCAL_BROWSER_GRANT_KEY);
 }
 
 export function rememberLocalBrowserGrant(grant: unknown) {
-  if (typeof grant === 'string') localStorage.setItem(LOCAL_BROWSER_GRANT_KEY, grant);
+  if (typeof grant === 'string') safeStorageSet('local', LOCAL_BROWSER_GRANT_KEY, grant);
 }
 
 export function forgetLocalBrowserGrant(grant: string) {
-  if (localBrowserGrant() === grant) localStorage.removeItem(LOCAL_BROWSER_GRANT_KEY);
+  if (localBrowserGrant() === grant) safeStorageRemove('local', LOCAL_BROWSER_GRANT_KEY);
 }
 
 export async function redeemAccessLink(invite: string, signal: AbortSignal) {
@@ -163,7 +222,7 @@ export interface StoredShareAccess {
   expiresAt: string | null;
 }
 export function readShareSession(shareId: string): StoredShareAccess | undefined {
-  const raw = sessionStorage.getItem(SHARE_TOKEN_PREFIX + shareId);
+  const raw = safeStorageGet('session', SHARE_TOKEN_PREFIX + shareId);
   if (!raw) return;
   try {
     const parsed = JSON.parse(raw);
@@ -180,14 +239,14 @@ export function readShareSession(shareId: string): StoredShareAccess | undefined
       };
     }
   } catch {
-    sessionStorage.removeItem(SHARE_TOKEN_PREFIX + shareId);
+    safeStorageRemove('session', SHARE_TOKEN_PREFIX + shareId);
   }
 }
 export function storeShareSession(shareId: string, grant: StoredShareAccess) {
-  sessionStorage.setItem(SHARE_TOKEN_PREFIX + shareId, JSON.stringify(grant));
+  safeStorageSet('session', SHARE_TOKEN_PREFIX + shareId, JSON.stringify(grant));
 }
 export function clearShareSession(shareId: string) {
-  sessionStorage.removeItem(SHARE_TOKEN_PREFIX + shareId);
+  safeStorageRemove('session', SHARE_TOKEN_PREFIX + shareId);
 }
 export interface NavigateOptions {
   /** Mobile only: open the new-session layer instead of the list root. */

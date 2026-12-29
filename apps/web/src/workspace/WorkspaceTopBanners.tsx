@@ -1,8 +1,10 @@
 import { Suspense } from 'react';
 import type { DeviceMaintenance } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
+import { AppErrorBoundary } from '../AppErrorBoundary.tsx';
 import { AutoUpdateCountdownBanner } from '../AutoUpdateCountdownBanner.tsx';
 import { ConnectionBanner } from '../ConnectionBanner.tsx';
+import { WebUpdateBanner } from '../WebUpdateBanner.tsx';
 import { WorkspacePermissionPromptBanner } from '../WorkspacePermissionPromptBanner.tsx';
 import type { DemoSource } from '../SessionThreadPane.tsx';
 import type { useWorkspacePermissionDefault } from '../useWorkspacePermissionDefault.ts';
@@ -16,6 +18,7 @@ export function WorkspaceTopBanners({
   showPermissionPrompt,
   view,
   selected,
+  disconnected,
   bannerKind,
   repeatedFailure,
   authorizationFailed,
@@ -33,6 +36,7 @@ export function WorkspaceTopBanners({
   showPermissionPrompt: boolean;
   view: string;
   selected?: string;
+  disconnected: boolean;
   bannerKind?: Parameters<typeof ConnectionBanner>[0]['kind'];
   repeatedFailure: boolean;
   authorizationFailed: boolean;
@@ -46,6 +50,7 @@ export function WorkspaceTopBanners({
 }) {
   return (
     <>
+      <WebUpdateBanner api={api} disconnected={disconnected} disabled={Boolean(demo)} />
       {bannerKind && (
         <ConnectionBanner
           kind={bannerKind}
@@ -63,15 +68,17 @@ export function WorkspaceTopBanners({
         />
       )}
       {demo && view !== 'settings' && (
-        <Suspense fallback={null}>
-          <ShowcaseGuide
-            view={view}
-            selectedSessionId={selected}
-            activeStepOverride={view === 'console' ? activeShowcaseStepOverride : undefined}
-            onSelectStep={onSelectShowcaseStep}
-            onOpenProtocol={onOpenProtocol}
-          />
-        </Suspense>
+        <AppErrorBoundary variant="inline" section="showcase-guide" resetKey={view}>
+          <Suspense fallback={null}>
+            <ShowcaseGuide
+              view={view}
+              selectedSessionId={selected}
+              activeStepOverride={view === 'console' ? activeShowcaseStepOverride : undefined}
+              onSelectStep={onSelectShowcaseStep}
+              onOpenProtocol={onOpenProtocol}
+            />
+          </Suspense>
+        </AppErrorBoundary>
       )}
     </>
   );

@@ -28,6 +28,60 @@ const COMPRESSIBLE_STATIC_EXTENSIONS = new Set([
 const MIN_PLUGIN_COMPRESS_BYTES = 1024;
 const MAX_PLUGIN_COMPRESSED_CACHE_ENTRIES = 64;
 const MAX_MANIFEST_CACHE_ENTRIES = 16;
+const WEB_BUILD_ID_PATTERN = /^[A-Za-z0-9._-]{4,64}$/;
+const META_TAG_PATTERN = /<meta\b[^>]*>/gi;
+const META_NAME_ATTR_PATTERN = /\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+const META_CONTENT_ATTR_PATTERN = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+
+/**
+ * Extract the build fingerprint injected by `apps/web/build.mjs` into
+ * `<meta name="pier-web-build" content="..." />`. Returns undefined when absent
+ * or malformed so callers never emit untrusted header/JSON values.
+ */
+export function extractWebBuildId(html: string): string | undefined {
+  META_TAG_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = META_TAG_PATTERN.exec(html)) !== null) {
+    const tag = match[0];
+    const nameMatch = META_NAME_ATTR_PATTERN.exec(tag);
+    const name = (nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? '').trim().toLowerCase();
+    if (name !== 'pier-web-build') continue;
+    const contentMatch = META_CONTENT_ATTR_PATTERN.exec(tag);
+    const content = (contentMatch?.[1] ?? contentMatch?.[2] ?? contentMatch?.[3] ?? '').trim();
+    if (WEB_BUILD_ID_PATTERN.test(content)) return content;
+  }
+  return undefined;
+}
+
+/**
+ * Single source of truth for the daemon's currently served Web build ID.
+ * Caches the parsed value keyed by `index.html`'s `(mtimeMs, size)` so hot
+ * `/api/devices` and `/healthz` probes avoid re-reading disk while automatically
+ * reflecting rebuilt or upgraded Web assets without restarting the process.
+ */
+export function createWebBuildIdReader(webRoot?: string): () => Promise<string | undefined> {
+  if (!webRoot) return async () => undefined;
+  const indexFile = join(resolve(webRoot), 'index.html');
+  let cached: { mtimeMs: number; size: number; buildId: string | undefined } | undefined;
+  return async () => {
+    try {
+      const fileStat = await stat(indexFile);
+      if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+        return cached.buildId;
+      }
+      const html = await readFile(indexFile, 'utf8');
+      const buildId = extractWebBuildId(html);
+      cached = { mtimeMs: fileStat.mtimeMs, size: fileStat.size, buildId };
+      return buildId;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        cached = undefined;
+        return undefined;
+      }
+      return cached?.buildId;
+    }
+  };
+}
 
 export type SupportedCompressionEncoding = SupportedEncoding;
 

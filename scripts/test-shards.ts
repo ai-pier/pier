@@ -335,6 +335,7 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/workspace-permission-prompt-web.test.ts': 10,
     'tests/matters-cancel-approval-cleanup.test.ts': 3,
     'tests/header-action-contrast-web.test.ts': 5,
+    'tests/spa-chunk-recovery-web.test.ts': 12,
     // Heavy pure-Node / daemon / PGlite suites
     'tests/runtime-broker-restart.test.ts': 94,
     'tests/daemon-restart-detached.test.ts': 87,

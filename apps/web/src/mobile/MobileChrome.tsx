@@ -1,6 +1,8 @@
-import { lazy, Suspense, useMemo } from 'react';
+import { Suspense, useMemo } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
+import { AppErrorBoundary } from '../AppErrorBoundary.tsx';
+import { lazyWithChunkRecovery } from '../chunk-recovery.ts';
 import {
   CommandPalette,
   usePaletteCommands,
@@ -15,7 +17,7 @@ import { MobileTabBar } from './MobileTabBar.tsx';
 import { NewChatFab } from './NewChatFab.tsx';
 import { useMobileNavStack } from './useMobileNavStack.ts';
 
-const MobileMorePage = lazy(() =>
+const MobileMorePage = lazyWithChunkRecovery(() =>
   import('./MobileMorePage.tsx').then((mod) => ({ default: mod.MobileMorePage })),
 );
 
@@ -83,23 +85,25 @@ export function MobileChrome({
   return (
     <>
       {layer === 'more' && (
-        <Suspense fallback={null}>
-          <MobileMorePage
-            view={view}
-            primaryViews={primaryPluginViews}
-            secondaryViews={secondaryPluginViews}
-            api={api}
-            demo={demo}
-            theme={theme}
-            onToggleTheme={onToggleTheme}
-            onViewTap={onViewTap}
-            onOpenDevices={() => onOpenOverlay('devices')}
-            onOpenProviders={() => onOpenOverlay('providers')}
-            onOpenPlugins={() => onViewTap('plugins')}
-            onOpenInstallGuide={onOpenInstallGuide}
-            onOpenSettings={() => onViewTap('settings')}
-          />
-        </Suspense>
+        <AppErrorBoundary variant="view" section="mobile-more" resetKey={`${layer}:${view}`}>
+          <Suspense fallback={null}>
+            <MobileMorePage
+              view={view}
+              primaryViews={primaryPluginViews}
+              secondaryViews={secondaryPluginViews}
+              api={api}
+              demo={demo}
+              theme={theme}
+              onToggleTheme={onToggleTheme}
+              onViewTap={onViewTap}
+              onOpenDevices={() => onOpenOverlay('devices')}
+              onOpenProviders={() => onOpenOverlay('providers')}
+              onOpenPlugins={() => onViewTap('plugins')}
+              onOpenInstallGuide={onOpenInstallGuide}
+              onOpenSettings={() => onViewTap('settings')}
+            />
+          </Suspense>
+        </AppErrorBoundary>
       )}
 
       <MobileTabBar

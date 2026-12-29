@@ -1,5 +1,5 @@
 import { PluginProvider } from './plugin-host.ts';
-import { Activity, Suspense, useMemo, useState } from 'react';
+import { Activity, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown, useWorkspaceAccess } from '@ai-pier/react/shell';
@@ -12,13 +12,10 @@ import type { ManagerTab } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
 import { useWorkspacePalette } from './CommandPalette.tsx';
 import { Sidebar } from './Sidebar.tsx';
-import { ThreadSkeleton } from './ThreadSkeleton.tsx';
 import type { ShowcaseStepSpec } from './docs-site/showcase/showcase-scenarios.ts';
 import {
-  NewSession,
   prewarmNewSession,
   prewarmSessionThreadPane,
-  SessionThreadPane,
   useIdleThreadPrewarm,
 } from './workspace/lazy-views.ts';
 import { useLocale } from './i18n.tsx';
@@ -41,6 +38,7 @@ import { DemoControls } from './workspace/DemoControls.tsx';
 import { useCatalogRevisionDeviceRefresh } from './workspace/device-queries.ts';
 import { PluginWorkspaceViewOutlet } from './workspace/PluginWorkspaceViewOutlet.tsx';
 import { WorkspaceBuiltinPages } from './workspace/WorkspaceBuiltinPages.tsx';
+import { WorkspaceConsolePane } from './workspace/WorkspaceConsolePane.tsx';
 import { WorkspaceDialogs } from './workspace/WorkspaceDialogs.tsx';
 import { WorkspaceSidePane } from './workspace/WorkspaceSidePane.tsx';
 import {
@@ -395,6 +393,7 @@ export function Workspace({
               }
               view={view}
               selected={selected}
+              disconnected={disconnected}
               bannerKind={bannerKind}
               repeatedFailure={repeatedFailure}
               authorizationFailed={authorizationFailed}
@@ -466,74 +465,75 @@ export function Workspace({
                   }
                 />
                 <div className="shell-workspace">
-                  {selected ? (
-                    <Suspense fallback={<ThreadSkeleton withHeader />}>
-                      <SessionThreadPane
-                        api={api}
-                        sendMode={sendMode.mode}
-                        onChangeSendMode={sendMode.change}
-                        editorMarkdown={editorMarkdown.enabled}
-                        deferRichEditor={!workspaceVisible}
-                        theme={theme}
-                        lifecycle={lifecycle}
-                        toolBodyLoader={toolBodyLoader}
-                        selected={selected}
-                        catalogSessions={sessions}
-                        catalogData={catalogData}
-                        providerLabels={providerLabels}
-                        dismissals={dismissals}
-                        onDismissAttention={dismissAttention}
-                        disconnected={disconnected && !duringMaintenance(maintenance)}
-                        onRefresh={refresh}
-                        demo={demo}
-                        onShare={demo ? undefined : setShareTarget}
-                        onCommands={palette.open}
-                        onNewChat={newChat}
-                        onManageProviders={() => setShowProviders(true)}
-                        onPreviewSession={openSessionSideTab}
-                        onOpenFile={openArtifactTab}
-                        paneActive={workspaceVisible && mainShortcutsActive}
-                        shortcutsActive={workspaceVisible && mainShortcutsActive}
-                        onActivatePane={() => setActivePane('main')}
-                        initialHandoff={createdHandoff}
-                        onClearHandoff={clearCreatedHandoff}
-                        onOpenSidebar={backToList}
-                        sidePanePluginMenu={{
-                          openEntries: sidePaneEntries,
-                          activeTabId: activeSideTabId,
-                          onOpenPluginTab: openPluginSideTab,
-                        }}
-                        onSwitchRuntime={openSwitchRuntimeSeed}
-                      />
-                    </Suspense>
-                  ) : showCompose ? (
-                    <Suspense fallback={<ThreadSkeleton variant="compose" />}>
-                      <NewSession
-                        key={newSessionKey(homeResetKey, creationSeedKey, creationSeed?.text)}
-                        mode="home"
-                        seedNonce={creationSeedKey}
-                        client={api}
-                        sessions={sessions}
-                        editorMarkdown={editorMarkdown.enabled}
-                        deferRichEditor={!workspaceVisible}
-                        demo={!!demo}
-                        initialPreset={creationPreset}
-                        initialDeviceId={creationSeed?.deviceId}
-                        initialAgent={creationSeed?.agent}
-                        preferredAgent={creationSeed?.preferredAgent}
-                        preferredPermissionMode={creationSeed?.preferredPermissionMode}
-                        initialText={creationSeed?.text}
-                        initialPluginData={creationSeed?.pluginData}
-                        initialCwd={creationSeed?.cwd}
-                        sourceSessionId={creationSeed?.sourceSessionId}
-                        lineageKind={creationSeed?.lineageKind}
-                        preserveForm={creationSeed?.preserveForm}
-                        onManageProviders={() => setShowProviders(true)}
-                        onOpenSidebar={backToList}
-                        onCreated={onSessionCreated}
-                      />
-                    </Suspense>
-                  ) : null}
+                  <WorkspaceConsolePane
+                    selected={selected}
+                    showCompose={showCompose}
+                    newSessionKeyValue={newSessionKey(
+                      homeResetKey,
+                      creationSeedKey,
+                      creationSeed?.text,
+                    )}
+                    threadProps={{
+                      api,
+                      sendMode: sendMode.mode,
+                      onChangeSendMode: sendMode.change,
+                      editorMarkdown: editorMarkdown.enabled,
+                      deferRichEditor: !workspaceVisible,
+                      theme,
+                      lifecycle,
+                      toolBodyLoader,
+                      selected: selected ?? '',
+                      catalogSessions: sessions,
+                      catalogData,
+                      providerLabels,
+                      dismissals,
+                      onDismissAttention: dismissAttention,
+                      disconnected: disconnected && !duringMaintenance(maintenance),
+                      onRefresh: refresh,
+                      demo,
+                      onShare: demo ? undefined : setShareTarget,
+                      onCommands: palette.open,
+                      onNewChat: newChat,
+                      onManageProviders: () => setShowProviders(true),
+                      onPreviewSession: openSessionSideTab,
+                      onOpenFile: openArtifactTab,
+                      paneActive: workspaceVisible && mainShortcutsActive,
+                      shortcutsActive: workspaceVisible && mainShortcutsActive,
+                      onActivatePane: () => setActivePane('main'),
+                      initialHandoff: createdHandoff,
+                      onClearHandoff: clearCreatedHandoff,
+                      onOpenSidebar: backToList,
+                      sidePanePluginMenu: {
+                        openEntries: sidePaneEntries,
+                        activeTabId: activeSideTabId,
+                        onOpenPluginTab: openPluginSideTab,
+                      },
+                      onSwitchRuntime: openSwitchRuntimeSeed,
+                    }}
+                    newSessionProps={{
+                      mode: 'home',
+                      seedNonce: creationSeedKey,
+                      client: api,
+                      sessions,
+                      editorMarkdown: editorMarkdown.enabled,
+                      deferRichEditor: !workspaceVisible,
+                      demo: !!demo,
+                      initialPreset: creationPreset,
+                      initialDeviceId: creationSeed?.deviceId,
+                      initialAgent: creationSeed?.agent,
+                      preferredAgent: creationSeed?.preferredAgent,
+                      preferredPermissionMode: creationSeed?.preferredPermissionMode,
+                      initialText: creationSeed?.text,
+                      initialPluginData: creationSeed?.pluginData,
+                      initialCwd: creationSeed?.cwd,
+                      sourceSessionId: creationSeed?.sourceSessionId,
+                      lineageKind: creationSeed?.lineageKind,
+                      preserveForm: creationSeed?.preserveForm,
+                      onManageProviders: () => setShowProviders(true),
+                      onOpenSidebar: backToList,
+                      onCreated: onSessionCreated,
+                    }}
+                  />
                   {sidePaneElement}
                 </div>
               </div>

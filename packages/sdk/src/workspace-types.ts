@@ -33,6 +33,8 @@ export interface PierDevice {
 
 export interface PierWorkspace {
   maintenance?: DeviceMaintenance;
+  /** Current Web asset build fingerprint served by this daemon's `index.html`. */
+  webBuildId?: string;
   id: string;
   name: string;
   role: 'hub' | 'node';
@@ -65,6 +67,8 @@ export interface PierHealth {
   ok: boolean;
   status: string;
   version?: string;
+  /** Current Web asset build fingerprint served by this daemon's `index.html`. */
+  webBuildId?: string;
 }
 
 export interface LanCaCertificateDownload {

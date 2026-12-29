@@ -1,14 +1,16 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { agentName, type RuntimeSource } from '@ai-pier/core';
 import type { PierClient, PierWorkspace } from '@ai-pier/sdk';
 import { AgentLogo, BrandMark } from './AgentLogo.tsx';
+import { AppErrorBoundary } from './AppErrorBoundary.tsx';
+import { lazyWithChunkRecovery } from './chunk-recovery.ts';
 import { Icon } from './Icon.tsx';
 import { parseSafeHubOrigin, problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import type { ThemeMode } from './orchestration.ts';
 
-const ProvidersDialog = lazy(() =>
+const ProvidersDialog = lazyWithChunkRecovery(() =>
   import('./ProvidersDialog.tsx').then((mod) => ({ default: mod.ProvidersDialog })),
 );
 
@@ -479,9 +481,16 @@ export function NodeRedirectView({
       </main>
 
       {showProviders && (
-        <Suspense fallback={null}>
-          <ProvidersDialog client={api} close={() => setShowProviders(false)} />
-        </Suspense>
+        <AppErrorBoundary
+          variant="modal"
+          section="node-providers"
+          resetKey={showProviders ? 1 : 0}
+          onDismiss={() => setShowProviders(false)}
+        >
+          <Suspense fallback={null}>
+            <ProvidersDialog client={api} close={() => setShowProviders(false)} />
+          </Suspense>
+        </AppErrorBoundary>
       )}
     </div>
   );

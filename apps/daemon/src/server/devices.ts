@@ -32,6 +32,7 @@ export function registerDeviceRoutes(
     localDeviceId,
     localDeviceName,
     serverVersion,
+    getWebBuildId,
     principals,
     requireAdmin,
     syncWorkspaceInfo,
@@ -114,11 +115,12 @@ export function registerDeviceRoutes(
     return { link, ...(notice && { maintenance: notice }) };
   });
   if (hub) {
-    api.get('/devices', async (req) => {
+    api.get('/devices', async (req, reply) => {
       const principal = principals.get(req);
       const isAdmin = principal?.role === 'admin';
       const ownerScope = principal?.role === 'user' ? principal.id : undefined;
-      const joined = await hub.store.joined();
+      const [joined, webBuildId] = await Promise.all([hub.store.joined(), getWebBuildId()]);
+      if (webBuildId) reply.header('X-Pier-Web-Build', webBuildId);
       const suggested = !joined
         ? await resolveSuggestedOrigin(req).catch(() => undefined)
         : undefined;
@@ -127,6 +129,7 @@ export function registerDeviceRoutes(
       const hubLastError = isAdmin && joined ? node?.lastConnectionError() : undefined;
       return {
         maintenance: localNotice(journal.directory),
+        ...(webBuildId && { webBuildId }),
         id: hub.store.id,
         name: hub.store.name,
         role: joined ? 'node' : 'hub',
