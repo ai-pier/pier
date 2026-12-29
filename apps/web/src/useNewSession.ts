@@ -119,10 +119,14 @@ export function useNewSession({
   const [pluginData, setData] = useState<Record<string, unknown>>(
     initialPluginData ?? pending.current?.pluginData ?? {},
   );
-  const [pierMcp, setPierMcp] = useState(
-    pending.current?.pierMcp === true || initialPreset !== 'standard',
+  const [standaloneSession, setStandaloneSession] = useState(
+    Boolean(standalone || savedHomeDraft.current?.standalone),
   );
-
+  const [pierMcp, setPierMcp] = useState(
+    pending.current?.pierMcp === true ||
+      initialPreset !== 'standard' ||
+      savedHomeDraft.current?.enableMcp === true,
+  );
   const runtime = useNewSessionRuntime({
     client,
     deviceId,
@@ -331,6 +335,8 @@ export function useNewSession({
     persistedAttachments: fileAttachments.persistedAttachments,
     mentions,
     failedSend,
+    standalone: standaloneSession,
+    enableMcp: pierMcp,
     mountedNamespaceRef: mountedNamespace,
     pendingRef: pending,
     savedHomeDraftRef: savedHomeDraft,
@@ -342,6 +348,8 @@ export function useNewSession({
     setMentions,
     setFailedSend,
     setUnknownCreationVerified,
+    setStandaloneSession,
+    setPierMcp,
   });
 
   const setScopedPluginData = useCallback(
@@ -356,14 +364,15 @@ export function useNewSession({
     },
     [changed],
   );
-
   const enableMcp = useCallback(() => setPierMcp(true), []);
   const disableMcp = useCallback(() => setPierMcp(false), []);
+  const clearStandalone = useCallback(() => setStandaloneSession(false), []);
 
   useCreationSeedSync({
     seedNonce,
     initialPluginData,
     standalone,
+    currentStandalone: standaloneSession,
     initialPreset,
     initialDeviceId,
     initialAgent,
@@ -378,6 +387,7 @@ export function useNewSession({
     },
     clearAutoBoundCwd,
     setData,
+    setStandaloneSession,
     setPierMcp,
     setDeviceId,
     setAgent,
@@ -399,13 +409,10 @@ export function useNewSession({
     setPermissionTouched(false);
     setModelSettings(undefined);
     setModelTouched(false);
-    if (!providerTouched) {
-      setProviderId(nativeProviderId);
-    }
+    if (!providerTouched) setProviderId(nativeProviderId);
     setProxyModel('');
     changed();
   }
-
   async function add(files: File[]) {
     if (!files.length || pendingFiles.current || busy) return;
     pendingFiles.current = true;
@@ -424,7 +431,6 @@ export function useNewSession({
       pendingFiles.current = false;
     }
   }
-
   const completionState = {
     demo,
     agent,
@@ -448,6 +454,8 @@ export function useNewSession({
     setMentions,
     closePicker: picker.close,
     setPierMcp,
+    setStandaloneSession,
+    setData,
     onCreated,
     close,
     cache,
@@ -500,8 +508,8 @@ export function useNewSession({
     });
   }
 
-  function retryFailedSubmit(options?: { cwd?: string }) {
-    return runNewSessionFailedRetry({
+  const retryFailedSubmit = (options?: { cwd?: string }) =>
+    runNewSessionFailedRetry({
       client,
       pendingKey: key,
       homeDraftId,
@@ -519,8 +527,6 @@ export function useNewSession({
       submit,
       options,
     });
-  }
-
   return {
     locale,
     isEn,
@@ -543,6 +549,8 @@ export function useNewSession({
     proxyModel: effectiveProxyModel,
     setProxyModel,
     pluginData,
+    standaloneSession,
+    clearStandalone,
     pierMcp,
     setPierMcp,
     runtime,

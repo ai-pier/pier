@@ -29,6 +29,7 @@ export interface NewSessionEnvironmentProps {
   photosCount: number;
   pluginData: Record<string, unknown>;
   standalone?: boolean;
+  onClearStandalone?(): void;
   onChangeCwd(nextCwd: string): void;
   onChangeDevice(nextId: string): void;
   onToggleMcp(): void;
@@ -57,6 +58,7 @@ export function NewSessionEnvironment({
   photosCount,
   pluginData,
   standalone,
+  onClearStandalone,
   onChangeCwd,
   onChangeDevice,
   onToggleMcp,
@@ -277,6 +279,7 @@ export function NewSessionEnvironment({
                   deviceId: deviceId || undefined,
                   text,
                   standalone,
+                  onClearStandalone,
                   enableMcp,
                   disableMcp,
                   setPluginData,
@@ -288,6 +291,7 @@ export function NewSessionEnvironment({
                   pluginData,
                   busy,
                   standalone,
+                  onClearStandalone,
                   enableMcp,
                   setPluginData,
                 }}

@@ -324,6 +324,8 @@ export interface PierWebSlotContexts {
     text?: string;
     /** When true, the caller explicitly requested a standalone session detached from automatic grouping/binding. */
     standalone?: boolean;
+    /** Clear a caller-requested standalone flag when the user explicitly selects a non-standalone scope. */
+    onClearStandalone?(): void;
   };
   'settings.plugin': {
     isEn: boolean;
@@ -381,6 +383,8 @@ export interface PierWebSlotContexts {
     enableMcp(): void;
     /** When true, the caller explicitly requested a standalone session detached from automatic grouping/binding. */
     standalone?: boolean;
+    /** Clear a caller-requested standalone flag when the user explicitly selects a non-standalone scope. */
+    onClearStandalone?(): void;
   };
   'session-escape-actions': SessionEscapeActionsContext;
   'workbench.sidePane': PierSidePaneContext;

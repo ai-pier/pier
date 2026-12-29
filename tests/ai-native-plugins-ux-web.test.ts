@@ -513,7 +513,8 @@ test(
     assert.equal(await page.getByTestId('new-session-auto-group-hint').isVisible(), true);
     await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 
-    // Trigger Cron setup assist again and submit to verify actual POST /api/sessions payload carries `{ mode: 'standalone' }`.
+    // Trigger Cron setup assist again, RELOAD the page, and submit to verify persisted standalone + MCP
+    // intent survives reload and POST /api/sessions carries `{ mode: 'standalone' }` + `pierMcp: 'read-write'`.
     const capturedCreates: Array<Record<string, unknown>> = [];
     const onRequest = (req: import('playwright').Request) => {
       if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/sessions') {
@@ -529,7 +530,10 @@ test(
       .getByRole('button', { name: '每天早 9 点汇总进展' })
       .click();
     await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.reload();
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
     await page.getByTestId('home-env-summary').click();
+    await page.getByTestId('new-session-matter-row').waitFor({ state: 'visible', timeout: 10_000 });
     await page.waitForFunction(
       () =>
         document
@@ -538,16 +542,25 @@ test(
       undefined,
       { timeout: 10_000 },
     );
+    assert.equal(
+      await page.getByTestId('home-mcp-toggle').getAttribute('aria-checked'),
+      'true',
+      'Reloaded standalone setup session must preserve Pier MCP enabled',
+    );
     await page.getByTestId('home-env-summary').click();
     await page.getByTestId('home-send').click();
     await page.waitForFunction(() => window.location.hash.includes('session='), undefined, {
       timeout: 10_000,
     });
-    page.off('request', onRequest);
     assert.equal(capturedCreates.length, 1);
     assert.deepEqual(
       (capturedCreates[0]?.pluginData as Record<string, unknown> | undefined)?.matters,
       { mode: 'standalone' },
+    );
+    assert.equal(
+      capturedCreates[0]?.pierMcp,
+      'read-write',
+      'Reloaded standalone setup session must submit pierMcp="read-write"',
     );
     assert.equal(
       (fixture.sent.at(-1)?.text ?? '').includes('startIntake'),
@@ -572,6 +585,67 @@ test(
       { timeout: 10_000 },
     );
     assert.equal(await page.getByTestId('new-session-auto-group-hint').isVisible(), true);
+    await page.getByTestId('home-env-summary').click();
+
+    // Manual override persistence across view switch: trigger setup assist -> manually switch back
+    // to Pilot Mode -> visit Settings/Plugins view and return -> Pilot Mode stays selected and submits `auto`.
+    await page.locator('[data-workspace-view-tab="automations"]').click();
+    await page.getByTestId('cron-assist-bar').waitFor({ state: 'visible', timeout: 10_000 });
+    await page
+      .getByTestId('cron-assist-bar')
+      .getByRole('button', { name: '每天早 9 点汇总进展' })
+      .click();
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.getByTestId('home-env-summary').click();
+    await page
+      .getByTestId('new-session-matter-select')
+      .waitFor({ state: 'visible', timeout: 10_000 });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="new-session-matter-row"]')
+          ?.getAttribute('data-pier-env-tone') === 'standalone',
+      undefined,
+      { timeout: 10_000 },
+    );
+    await page.getByTestId('new-session-matter-select').click();
+    await page.getByRole('option', { name: /领航模式/ }).click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="new-session-matter-row"]')
+          ?.getAttribute('data-pier-env-tone') === 'bound',
+      undefined,
+      { timeout: 10_000 },
+    );
+    await page.getByTestId('home-env-summary').click();
+    // Navigate away to Settings view, then return to app console.
+    await page.getByRole('button', { name: '设置' }).first().click();
+    await page.waitForSelector('.settings-page', { timeout: 10_000 });
+    await page.getByRole('button', { name: '返回应用' }).click();
+    await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.getByTestId('home-env-summary').click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="new-session-matter-row"]')
+          ?.getAttribute('data-pier-env-tone') === 'bound',
+      undefined,
+      { timeout: 10_000 },
+    );
+    assert.equal(await page.getByTestId('new-session-auto-group-hint').isVisible(), true);
+    await page.getByTestId('home-env-summary').click();
+    await page.getByTestId('home-send').click();
+    await page.waitForFunction(() => window.location.hash.includes('session='), undefined, {
+      timeout: 10_000,
+    });
+    page.off('request', onRequest);
+    assert.equal(capturedCreates.length, 2);
+    assert.deepEqual(
+      (capturedCreates[1]?.pluginData as Record<string, unknown> | undefined)?.matters,
+      { mode: 'auto' },
+    );
+
     await matters.updateExperimentalSettings({ enabled: false, autoGroupEnabled: false });
     await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 

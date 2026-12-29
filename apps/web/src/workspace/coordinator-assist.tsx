@@ -248,15 +248,18 @@ export function useCoordinatorAssist({
         }
 
         // Preserve ANY existing home draft — including pure-image, file-attachment (e.g. PDF),
-        // or mention-only drafts — via the shared `hasDraftContent` single source of truth.
+        // or mention-only drafts — via the shared `hasDraftContent` single source of truth,
+        // and persist generic standalone + MCP intent so reload keeps the exact creation contract.
         writeComposerDraft(
           homeDraftId,
           hasDraftContent(existingHome)
             ? {
                 ...existingHome,
                 text: combineDraftText(existingHome.text, promptText),
+                standalone: true,
+                enableMcp: true,
               }
-            : { text: promptText },
+            : { text: promptText, standalone: true, enableMcp: true },
         );
 
         openNewSession({

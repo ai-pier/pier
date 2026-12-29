@@ -64,6 +64,8 @@ export function NewSession(props: NewSessionProps) {
     proxyModel,
     setProxyModel,
     pluginData,
+    standaloneSession,
+    clearStandalone,
     pierMcp,
     setPierMcp,
     runtime,
@@ -461,7 +463,8 @@ export function NewSession(props: NewSessionProps) {
             text={text}
             photosCount={photos.length}
             pluginData={pluginData}
-            standalone={props.standalone}
+            standalone={standaloneSession}
+            onClearStandalone={clearStandalone}
             onChangeCwd={(nextCwd) => {
               clearAutoBoundCwd();
               setCwdTouched(true);

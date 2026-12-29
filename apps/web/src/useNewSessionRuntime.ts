@@ -302,6 +302,7 @@ export function useCreationSeedSync(input: {
   seedNonce: number;
   initialPluginData?: Record<string, unknown>;
   standalone?: boolean;
+  currentStandalone: boolean;
   initialPreset: string;
   initialDeviceId?: string;
   initialAgent?: Agent;
@@ -314,6 +315,7 @@ export function useCreationSeedSync(input: {
   changed: () => void;
   clearAutoBoundCwd: () => void;
   setData: (v: Record<string, unknown>) => void;
+  setStandaloneSession: (v: boolean) => void;
   setPierMcp: (v: boolean) => void;
   setDeviceId: (v: string) => void;
   setAgent: (v: Agent) => void;
@@ -331,9 +333,10 @@ export function useCreationSeedSync(input: {
   useEffect(() => {
     if (appliedSeedRef.current === input.seedNonce) return;
     appliedSeedRef.current = input.seedNonce;
-    const wasStandalone = prevStandaloneRef.current;
+    const wasStandalone = prevStandaloneRef.current || input.currentStandalone;
     const nextStandalone = Boolean(input.standalone);
     prevStandaloneRef.current = nextStandalone;
+    input.setStandaloneSession(nextStandalone);
     if (input.initialPluginData !== undefined) {
       input.setData(input.initialPluginData);
       input.setPierMcp(input.initialPreset !== 'standard');

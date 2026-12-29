@@ -141,6 +141,8 @@ export function stabilizeDraftSnapshot(prev: Draft | undefined, next: Draft): Dr
     prev.requestId === next.requestId &&
     prev.forkRequestId === next.forkRequestId &&
     prev.requestSendNowIfBusy === next.requestSendNowIfBusy &&
+    prev.standalone === next.standalone &&
+    prev.enableMcp === next.enableMcp &&
     prev.draftVersion === next.draftVersion &&
     prev.updatedAt === next.updatedAt &&
     mentions === prev.mentions &&
@@ -173,6 +175,7 @@ export function isCriticalDraftChange(prev: Draft | undefined, next: Draft): boo
   if (next.requestId || next.forkRequestId || next.failedSend) return true;
   if (prev?.requestId !== next.requestId) return true;
   if (prev?.forkRequestId !== next.forkRequestId) return true;
+  if (prev?.standalone !== next.standalone || prev?.enableMcp !== next.enableMcp) return true;
   if (!failedSendEqual(prev?.failedSend, next.failedSend)) return true;
   if (!imagesEqual(prev?.images, next.images)) return true;
   if (!mentionsEqual(prev?.mentions, next.mentions)) return true;

@@ -63,6 +63,7 @@ export function HomeContextPillSlot({
     deviceId,
     supportsPierMcp,
     standalone,
+    onClearStandalone,
   } = context;
 
   const raw = isRecord(pluginData.matters) ? pluginData.matters : undefined;
@@ -77,28 +78,21 @@ export function HomeContextPillSlot({
   const canAutoGroup = Boolean(!deviceId && exp?.enabled && exp.autoGroupEnabled && Boolean(agent));
 
   const autoAppliedStandaloneRef = useRef(false);
-  const userPickedScopeRef = useRef(false);
-  const prevStandaloneRef = useRef(Boolean(standalone));
 
   // Respect explicit caller `standalone: true` requests (e.g. setup assist) so experimental
   // auto-grouping never hijacks them into `mode: 'auto'`; restore cleanly once cleared.
   useEffect(() => {
-    const isStandalone = Boolean(standalone);
-    if (isStandalone !== prevStandaloneRef.current) {
-      prevStandaloneRef.current = isStandalone;
-      userPickedScopeRef.current = false;
-    }
     if (busy) return;
-    if (isStandalone && !userPickedScopeRef.current) {
+    if (standalone) {
       if (explicitMatterId || rawMode !== 'standalone') {
         autoAppliedStandaloneRef.current = true;
         setPluginData({ mode: 'standalone' });
       }
       return;
     }
-    if (!isStandalone && autoAppliedStandaloneRef.current) {
+    if (autoAppliedStandaloneRef.current) {
       autoAppliedStandaloneRef.current = false;
-      if (!explicitMatterId && rawMode === 'standalone' && !userPickedScopeRef.current) {
+      if (!explicitMatterId && rawMode === 'standalone') {
         setPluginData(canAutoGroup ? { mode: 'auto' } : undefined);
         return;
       }
@@ -227,9 +221,9 @@ export function HomeContextPillSlot({
   const envTone = selectedMatter || isAuto ? 'bound' : 'standalone';
 
   const handleScopeChange = (next: string) => {
-    userPickedScopeRef.current = true;
     autoAppliedStandaloneRef.current = false;
     if (next === '__auto__') {
+      onClearStandalone?.();
       setPluginData({ mode: 'auto' });
       return;
     }
@@ -237,6 +231,7 @@ export function HomeContextPillSlot({
       setPluginData(canAutoGroup ? { mode: 'standalone' } : undefined);
       return;
     }
+    onClearStandalone?.();
     const payload: CreateMatterContext = {
       matterId: next,
       role: 'coordinator',
