@@ -690,6 +690,23 @@ export abstract class PostgresMattersDelegationsBase {
       await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
         this.tables.delegations + ':' + batch.supervisor,
       ]);
+      const supRes = await tx.query<{
+        role: string;
+        work_state: string;
+        handed_over_to: string | null;
+      }>(
+        `SELECT role, work_state, handed_over_to FROM ${this.tables.sessions} WHERE session_id = $1 FOR SHARE`,
+        [batch.supervisor],
+      );
+      const supRow = supRes.rows[0];
+      if (
+        !supRow ||
+        supRow.role !== 'coordinator' ||
+        supRow.work_state === 'archived' ||
+        Boolean(supRow.handed_over_to)
+      ) {
+        return [];
+      }
       const { rows } = await tx.query<DelegationRow>(
         `SELECT * FROM ${this.tables.delegations}
         WHERE supervisor_session_id=$1 AND status IN ('reviewing','waiting-approval')
@@ -766,6 +783,27 @@ export abstract class PostgresMattersDelegationsBase {
         [id],
       );
       const current = rows[0] ? mapDelegation(rows[0]) : undefined;
+      if (current && patch.requireCoordinatorSupervisor) {
+        const supRes = await tx.query<{
+          matter_id: string;
+          role: string;
+          work_state: string;
+          handed_over_to: string | null;
+        }>(
+          `SELECT matter_id, role, work_state, handed_over_to FROM ${this.tables.sessions} WHERE session_id = $1 FOR SHARE`,
+          [current.supervisorSessionId],
+        );
+        const supRow = supRes.rows[0];
+        if (
+          !supRow ||
+          supRow.matter_id !== current.matterId ||
+          supRow.role !== 'coordinator' ||
+          supRow.work_state === 'archived' ||
+          Boolean(supRow.handed_over_to)
+        ) {
+          return;
+        }
+      }
       const v = current && transition(current, patch);
       if (!current || !v) return;
       if (

@@ -178,10 +178,25 @@ export function reviewOutput(
     ...(failure && { failure }),
   };
   if (!last) return next;
-  // History-lag protection for auto-rearmed follow-up rounds: when a previous round
-  // already recorded a final assistant reply ID, an idle turn whose snapshot still
-  // ends at that exact same reply ID has not persisted the new round's answer yet.
-  if (options?.requireFreshReply && state === 'idle' && last.reply && next.reply === last.reply) {
+  // History-lag protection: when a previous round already recorded a final assistant
+  // reply ID, an idle turn whose snapshot still ends at that exact same reply ID has
+  // not persisted the new round's answer yet. Apply to both auto-rearmed rounds and
+  // any structured turn-backed history (including reviewing -> turn.started -> turn.completed
+  // arriving before the re-arm hook).
+  const hasStructuredTurnHistory = Boolean(
+    reply?.turnId ||
+    last.historyTurn ||
+    detail?.turns?.length ||
+    (input &&
+      Boolean(event?.turnId || child?.start?.turnId) &&
+      (!reply || detail!.messages.indexOf(input) > detail!.messages.indexOf(reply))),
+  );
+  if (
+    state === 'idle' &&
+    last.reply &&
+    next.reply === last.reply &&
+    (options?.requireFreshReply || hasStructuredTurnHistory)
+  ) {
     return undefined;
   }
   if (child.start) return next;

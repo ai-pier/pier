@@ -2152,6 +2152,22 @@ export class MattersStore {
   claimCallbacks(batch: CallbackBatch): MatterDelegation[] {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const supRow = this.db
+        .prepare(
+          'SELECT role, work_state, handed_over_to FROM matter_sessions WHERE session_id = ?',
+        )
+        .get(batch.supervisor) as
+        | { role: string; work_state: string; handed_over_to: string | null }
+        | undefined;
+      if (
+        !supRow ||
+        supRow.role !== 'coordinator' ||
+        supRow.work_state === 'archived' ||
+        Boolean(supRow.handed_over_to)
+      ) {
+        this.db.exec('COMMIT');
+        return [];
+      }
       const current = this.listDelegations({
         supervisorSessionId: batch.supervisor,
         onlyCallbacks: true,
@@ -2212,6 +2228,30 @@ export class MattersStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const current = this.getDelegation(id);
+      if (current && patch.requireCoordinatorSupervisor) {
+        const supRow = this.db
+          .prepare(
+            'SELECT matter_id, role, work_state, handed_over_to FROM matter_sessions WHERE session_id = ?',
+          )
+          .get(current.supervisorSessionId) as
+          | {
+              matter_id: string;
+              role: string;
+              work_state: string;
+              handed_over_to: string | null;
+            }
+          | undefined;
+        if (
+          !supRow ||
+          supRow.matter_id !== current.matterId ||
+          supRow.role !== 'coordinator' ||
+          supRow.work_state === 'archived' ||
+          Boolean(supRow.handed_over_to)
+        ) {
+          this.db.exec('COMMIT');
+          return;
+        }
+      }
       const v = current && transition(current, patch);
       if (!v) {
         this.db.exec('COMMIT');

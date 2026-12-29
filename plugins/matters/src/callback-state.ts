@@ -4,6 +4,22 @@ import { PierError, type Receipt, type SessionTurnFailure } from '@ai-pier/core'
 import { isTransientCallbackFailure } from './callback-errors.ts';
 import { childRound, type ChildRound } from './child-round.ts';
 import { advanceStallProgress } from './stall-watchdog.ts';
+import {
+  appendHandledRequestIds,
+  closeReasonSchema,
+  encodeRearmMeta,
+  parseRearmMeta,
+  type DelegationCloseReason,
+  type DelegationRearmMeta,
+} from './rearm-meta.ts';
+export {
+  appendHandledRequestIds,
+  delegationCloseReasons,
+  encodeRearmMeta,
+  rearmMetaSchema,
+  type DelegationCloseReason,
+  type DelegationRearmMeta,
+} from './rearm-meta.ts';
 import type { MatterDelegation, UpdateDelegationInput } from './model.ts';
 import type { DelegationRow, DelegationTransitionPatch } from './store-types.ts';
 
@@ -16,28 +32,6 @@ export type ReviewTerminal = z.infer<typeof terminal>;
 
 const resumeStatusSchema = z.enum(['reviewing', 'waiting-approval']);
 export type CallbackResumeStatus = z.infer<typeof resumeStatusSchema>;
-
-export const delegationCloseReasons = [
-  'auto_idle',
-  'explicit',
-  'session_archived',
-  'session_marked_done',
-  'session_unassigned',
-] as const;
-export type DelegationCloseReason = (typeof delegationCloseReasons)[number];
-const closeReasonSchema = z.enum(delegationCloseReasons);
-
-export const rearmMetaSchema = z.object({
-  lastRearmRequestId: z.string().min(1).optional(),
-  restorableAutoIdle: z
-    .object({
-      completedAt: z.string().min(1),
-      previousWorkState: z.enum(['active', 'done', 'archived']).optional(),
-    })
-    .optional(),
-  pendingReplyTurnId: z.string().min(1).optional(),
-});
-export type DelegationRearmMeta = z.infer<typeof rearmMetaSchema>;
 
 const deliverySchema = z.object({
   requestId: z.uuid(),
@@ -80,26 +74,6 @@ const stored = z.union([
 ]);
 function encode(delivery?: Delivery, child?: ChildRound, deferredDelivery?: Delivery) {
   return delivery || child ? JSON.stringify({ ...delivery, child, deferredDelivery }) : null;
-}
-
-export function encodeRearmMeta(meta?: DelegationRearmMeta | null): string | null {
-  if (!meta) return null;
-  const clean: DelegationRearmMeta = {
-    ...(meta.lastRearmRequestId && { lastRearmRequestId: meta.lastRearmRequestId }),
-    ...(meta.restorableAutoIdle && { restorableAutoIdle: meta.restorableAutoIdle }),
-    ...(meta.pendingReplyTurnId && { pendingReplyTurnId: meta.pendingReplyTurnId }),
-  };
-  return Object.keys(clean).length ? JSON.stringify(clean) : null;
-}
-
-function parseRearmMeta(raw: string | null | undefined): DelegationRearmMeta | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = rearmMetaSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export function delegationCloseReason(d: MatterDelegation): DelegationCloseReason | undefined {
@@ -301,7 +275,8 @@ export type CallbackSignal =
   | { kind: 'ack'; receipt: Receipt }
   | { kind: 'terminal'; event: ReviewTerminal }
   | { kind: 'unconfirmed'; code: string }
-  | { kind: 'failure'; code: string; busyLimit?: number };
+  | { kind: 'failure'; code: string; busyLimit?: number }
+  | { kind: 'abort_ineligible' };
 
 function matches(delivery: Delivery, event: ReviewTerminal) {
   if (event.requestId && event.requestId !== delivery.requestId) return false;
@@ -366,6 +341,10 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
     )
       return;
     return { delivery: { ...delivery, early: event }, patch: {} };
+  }
+  if (signal.kind === 'abort_ineligible') {
+    if (delivery.phase !== 'sending') return;
+    return { delivery: undefined, patch: { pendingCallback: true } };
   }
   if (delivery.phase === 'delivered') return;
   if (
@@ -543,6 +522,15 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
       ...nextRearmMeta,
       restorableAutoIdle: undefined,
       ...(status !== 'active' && { pendingReplyTurnId: undefined }),
+    };
+  }
+  if (patch.consumedInputs?.length && nextRearmMeta) {
+    nextRearmMeta = {
+      ...nextRearmMeta,
+      handledRequestIds: appendHandledRequestIds(
+        nextRearmMeta.handledRequestIds,
+        patch.consumedInputs,
+      ),
     };
   }
   const completedAt =

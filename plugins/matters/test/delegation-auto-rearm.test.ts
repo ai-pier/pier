@@ -143,12 +143,14 @@ async function openStore(
 interface Harness {
   store: MattersStoreLike;
   engine: RecursiveDelegationEngine;
+  host: PierPluginServerHost;
   matterId: string;
   delegationId: string;
   wakes: Array<{ supervisor: string; text: string; requestId: string }>;
   rearmLogs: Array<Record<string, unknown>>;
   cycleLogs: Array<Record<string, unknown>>;
   readRawRow: (delegationId: string) => Promise<RawDelegationCols>;
+  spawnFreshEngine: () => RecursiveDelegationEngine;
   setChildHistory: (
     turns: Array<{
       userText: string;
@@ -278,13 +280,19 @@ async function createHarness(
     },
   };
 
-  const engine = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
-    coalesceMs: 60_000,
-    transientRetryBaseMs: 60_000,
-    transientRetryLimit: 1,
-  });
+  const engines: RecursiveDelegationEngine[] = [];
+  const spawnFreshEngine = () => {
+    const next = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
+      coalesceMs: 60_000,
+      transientRetryBaseMs: 60_000,
+      transientRetryLimit: 1,
+    });
+    engines.push(next);
+    return next;
+  };
+  const engine = spawnFreshEngine();
   t.after(() => {
-    engine.close();
+    for (const e of engines) e.close();
     assert.deepEqual(errors, []);
   });
 
@@ -433,12 +441,14 @@ async function createHarness(
   return {
     store,
     engine,
+    host: host as PierPluginServerHost,
     matterId: matter.id,
     delegationId: delegation.id,
     wakes,
     rearmLogs,
     cycleLogs,
     readRawRow,
+    spawnFreshEngine,
     setChildHistory,
     emit,
     simulateSend,
@@ -1072,5 +1082,410 @@ for (const backend of ['sqlite', 'pglite'] as const) {
       'completed',
     );
     assert.equal(unassigned.rearmLogs.length, 0);
+  });
+
+  test(`[${backend}] R2-1 full history lag on human follow-up settles via message.added despite child.waiting AND across fresh-engine recoverCallbacks()`, async (t) => {
+    // Subcase A: human follow-up after auto_idle -> turn.completed arrives while history is STILL only round 1
+    // (consumed() === false), then full history arrives with message.added(reply-2) while child.waiting === true
+    const a = await createHarness(t, backend);
+    await a.completeRoundOneAndAutoIdle();
+
+    const humanReq = randomUUID();
+    await a.simulateSend({
+      text: 'Human rework with lagged history',
+      isHumanSend: true,
+      withHumanLifecycle: true,
+      requestId: humanReq,
+      receipt: { nativeId: 'child-a', turnId: 'child-turn-2' },
+    });
+    assert.equal(callback(await a.store.requireDelegation(a.delegationId)).child?.waiting, true);
+
+    // turn.started -> turn.completed arrive while detail STILL only has round 1!
+    await a.emit({ type: 'turn.started', sessionId: 'child-a', turnId: 'child-turn-2' });
+    await a.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-2' });
+    assert.equal((await a.store.requireDelegation(a.delegationId)).status, 'active');
+    assert.equal(a.wakes.length, 1);
+
+    // Later, full history lands and snapshot emits message.added(reply-2)
+    a.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 commit ready for review',
+          turnId: 'child-turn-1',
+        },
+        {
+          userText: 'Human rework with lagged history',
+          replyId: 'reply-2',
+          replyText: 'Lagged human rework reply-2 arrived',
+          turnId: 'child-turn-2',
+          sourceMessageId: humanReq,
+        },
+      ],
+      'idle',
+    );
+    await a.emit({
+      type: 'message.added',
+      sessionId: 'child-a',
+      source: 'snapshot',
+      messageId: 'reply-2',
+    });
+
+    assert.equal((await a.store.requireDelegation(a.delegationId)).status, 'reviewing');
+    await a.engine.flushSupervisor('sup');
+    assert.equal(a.wakes.length, 2);
+    assert.match(a.wakes[1]!.text, /Lagged human rework reply-2 arrived/);
+
+    // Subcase B: fresh engine restart after lagged terminal -> recoverCallbacks() settles reply-2
+    const b = await createHarness(t, backend);
+    await b.completeRoundOneAndAutoIdle();
+    const humanReqB = randomUUID();
+    await b.simulateSend({
+      text: 'Human rework before daemon restart',
+      isHumanSend: true,
+      withHumanLifecycle: true,
+      requestId: humanReqB,
+      receipt: { nativeId: 'child-a', turnId: 'child-turn-2' },
+    });
+    await b.emit({ type: 'turn.started', sessionId: 'child-a', turnId: 'child-turn-2' });
+    await b.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-2' });
+    assert.equal((await b.store.requireDelegation(b.delegationId)).status, 'active');
+
+    // History finishes landing while old engine is down; brand-new engine boots and runs recoverCallbacks()
+    b.engine.close();
+    b.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 commit ready for review',
+          turnId: 'child-turn-1',
+        },
+        {
+          userText: 'Human rework before daemon restart',
+          replyId: 'reply-2',
+          replyText: 'Recovered across fresh engine restart',
+          turnId: 'child-turn-2',
+          sourceMessageId: humanReqB,
+        },
+      ],
+      'idle',
+    );
+    const freshEngine = b.spawnFreshEngine();
+    await freshEngine.recoverCallbacks();
+    await freshEngine.flushSupervisor('sup');
+    assert.equal(b.wakes.length, 2);
+    assert.match(b.wakes[1]!.text, /Recovered across fresh engine restart/);
+  });
+
+  test(`[${backend}] R2-2 reviewing fast completion BEFORE onDelivered never replays stale reply-1 or triggers 3 wakes`, async (t) => {
+    const h = await createHarness(t, backend);
+    h.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 output',
+          turnId: 'child-turn-1',
+        },
+      ],
+      'idle',
+    );
+    await h.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-1' });
+    await h.engine.flushSupervisor('sup');
+    assert.equal((await h.store.requireDelegation(h.delegationId)).status, 'reviewing');
+    assert.equal(h.wakes.length, 1);
+
+    // Send rework while in reviewing; BEFORE onDelivered runs, turn.started + turn.completed arrive
+    // while history STILL ends at stale reply-1 (no lastRearmRequestId written yet!).
+    await h.simulateSend({
+      text: 'Rework during reviewing with lagged history',
+      isHumanSend: false,
+      beforeDelivered: async () => {
+        await h.emit({ type: 'turn.started', sessionId: 'child-a', turnId: 'child-turn-2' });
+        await h.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-2' });
+      },
+    });
+
+    // Must NOT have replayed reply-1 or bumped autoRounds to 2!
+    const mid = await h.store.requireDelegation(h.delegationId);
+    assert.equal(mid.status, 'active');
+    assert.equal(mid.autoRounds, 1);
+    assert.equal(h.wakes.length, 1);
+
+    // Now real reply-2 lands -> triggers round 2 wake ONCE (total wakes = 2, NOT 3)
+    h.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 output',
+          turnId: 'child-turn-1',
+        },
+        {
+          userText: 'Rework during reviewing with lagged history',
+          replyId: 'reply-2',
+          replyText: 'Genuine round 2 output',
+          turnId: 'child-turn-2',
+        },
+      ],
+      'idle',
+    );
+    await h.emit({
+      type: 'message.added',
+      sessionId: 'child-a',
+      source: 'snapshot',
+      messageId: 'reply-2',
+    });
+    assert.equal((await h.store.requireDelegation(h.delegationId)).autoRounds, 2);
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 2);
+    assert.match(h.wakes[1]!.text, /Genuine round 2 output/);
+  });
+
+  test(`[${backend}] R2-3 late/replayed human delivered after round 2 review never wipes callback.delivery or writes zombie inputs`, async (t) => {
+    const h = await createHarness(t, backend);
+    await h.completeRoundOneAndAutoIdle();
+
+    const reqId = randomUUID();
+    // 1. Contributor runs first, re-arms to active (no human lifecycle delivered yet)
+    const hook = await prepareDelegationAutoRearm({
+      sessionId: 'child-a',
+      matterId: h.matterId,
+      text: 'Human rework whose lifecycle delivered arrives late',
+      requestId: reqId,
+      isHumanSend: true,
+      store: h.store,
+      engine: h.engine,
+    });
+    assert.ok(hook);
+    await hook();
+    assert.equal((await h.store.requireDelegation(h.delegationId)).status, 'active');
+
+    // 2. Child completes round 2 and supervisor is woken (callback.delivery.phase === 'delivered')
+    h.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 commit ready for review',
+          turnId: 'child-turn-1',
+        },
+        {
+          userText: 'Human rework whose lifecycle delivered arrives late',
+          replyId: 'reply-2',
+          replyText: 'Round 2 already delivered to supervisor',
+          turnId: 'child-turn-2',
+          sourceMessageId: reqId,
+        },
+      ],
+      'idle',
+    );
+    await h.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-2' });
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 2);
+
+    const beforeLate = await h.store.requireDelegation(h.delegationId);
+    const deliveryBefore = callback(beforeLate).delivery;
+    assert.equal(deliveryBefore?.phase, 'delivered');
+    const inputRevBefore = beforeLate.inputRev;
+
+    // 3. Late / replayed handleHumanSendLifecycle(delivered) for reqId arrives AFTER round 2 wake
+    await h.engine.handleHumanSendLifecycle({
+      sessionId: 'child-a',
+      requestId: reqId,
+      phase: 'delivered',
+      delivery: 'start',
+      receipt: { nativeId: 'child-a', turnId: 'child-turn-2' },
+    });
+
+    const afterLate = await h.store.requireDelegation(h.delegationId);
+    assert.equal(afterLate.status, 'reviewing');
+    assert.equal(afterLate.inputRev, inputRevBefore);
+    assert.deepEqual(callback(afterLate).delivery, deliveryBefore);
+    assert.equal((await h.store.listDelegationInputs(h.delegationId)).length, 0);
+
+    // 4. Supervisor finishes review turn -> closes cleanly to auto_idle (delivery receipt intact!)
+    await h.emit({
+      type: 'turn.completed',
+      sessionId: 'sup',
+      turnId: 'sup-turn-2',
+      requestId: h.wakes[1]!.requestId,
+    });
+    assert.equal((await h.store.requireDelegation(h.delegationId)).status, 'completed');
+    assert.equal(
+      delegationCloseReason(await h.store.requireDelegation(h.delegationId)),
+      'auto_idle',
+    );
+  });
+
+  test(`[${backend}] R2-4 in-transaction coordinator check and post-claim pre-send demotion guard produce 0 re-arms, 0 misdelivered wakes, and 0 stuck sending locks`, async (t) => {
+    // Subcase A: in-transaction store guard rejects transitionDelegation & claimCallbacks when supervisor is demoted
+    const a = await createHarness(t, backend);
+    await a.completeRoundOneAndAutoIdle();
+    await a.store.assignSession(a.matterId, {
+      sessionId: 'sup',
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    const rejectedTransition = await a.store.transitionDelegation(a.delegationId, {
+      status: 'active',
+      pendingCallback: false,
+      requireCoordinatorSupervisor: true,
+    });
+    assert.equal(rejectedTransition, undefined);
+    assert.equal((await a.store.requireDelegation(a.delegationId)).status, 'completed');
+
+    // Subcase B: TOCTOU race — supervisor demoted AFTER claimCallbacks succeeds, RIGHT BEFORE sendSystemMessage
+    const b = await createHarness(t, backend);
+    b.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 ready',
+          turnId: 'child-turn-1',
+        },
+      ],
+      'idle',
+    );
+    await b.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-1' });
+    assert.equal((await b.store.requireDelegation(b.delegationId)).pendingCallback, true);
+
+    // Intercept store.claimCallbacks so immediately after claiming, 'sup' is demoted to 'member'
+    const originalClaim = b.store.claimCallbacks.bind(b.store);
+    let intercepted = false;
+    b.store.claimCallbacks = async (batch) => {
+      const claimed = await originalClaim(batch);
+      if (claimed.length && !intercepted) {
+        intercepted = true;
+        await b.store.assignSession(b.matterId, {
+          sessionId: 'sup',
+          role: 'member',
+          contextMode: 'collaborate',
+        });
+      }
+      return claimed;
+    };
+
+    await b.engine.flushSupervisor('sup');
+    assert.equal(intercepted, true);
+    // Must NEVER dispatch sendSystemMessage to demoted member, AND must release sending lock cleanly!
+    assert.equal(b.wakes.length, 0);
+    const afterAbort = await b.store.requireDelegation(b.delegationId);
+    assert.equal(afterAbort.status, 'reviewing');
+    assert.equal(afterAbort.pendingCallback, true);
+    assert.equal(callback(afterAbort).delivery, undefined);
+  });
+
+  test(`[${backend}] R2-5 exhausted maxAutoRounds reviewing delegation ignores turn.started and preserves undelivered round 1 callback`, async (t) => {
+    const h = await createHarness(t, backend, { maxAutoRounds: 1 });
+    h.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 final answer awaiting flush',
+          turnId: 'child-turn-1',
+        },
+      ],
+      'idle',
+    );
+    await h.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-1' });
+    const pendingBefore = await h.store.requireDelegation(h.delegationId);
+    assert.equal(pendingBefore.status, 'reviewing');
+    assert.equal(pendingBefore.pendingCallback, true);
+    assert.equal(pendingBefore.autoRounds, 1);
+
+    // Before round 1 callback flushes, a stray turn.started + turn.completed arrives while budget is 1/1
+    await h.emit({ type: 'turn.started', sessionId: 'child-a', turnId: 'child-turn-2' });
+    const duringRun = await h.store.requireDelegation(h.delegationId);
+    assert.equal(duringRun.status, 'reviewing');
+    assert.equal(duringRun.pendingCallback, true);
+
+    h.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 final answer awaiting flush',
+          turnId: 'child-turn-1',
+        },
+        {
+          userText: 'Extra turn',
+          replyId: 'reply-2',
+          replyText: 'Stray turn 2 output',
+          turnId: 'child-turn-2',
+        },
+      ],
+      'idle',
+    );
+    await h.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-2' });
+
+    const stillReviewing = await h.store.requireDelegation(h.delegationId);
+    assert.equal(stillReviewing.status, 'reviewing');
+    assert.equal(stillReviewing.pendingCallback, true);
+
+    // First-round pending callback MUST still flush cleanly to supervisor (no lost wake)!
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 1);
+  });
+
+  test(`[${backend}] R2-6 late onDelivered hook never reopens a newer generation that already re-closed as completed(auto_idle)`, async (t) => {
+    const h = await createHarness(t, backend);
+    await h.completeRoundOneAndAutoIdle();
+
+    // Capture an earlier send hook at generation 1 (autoRounds=1, reply-1, completedAt=T1)
+    const lateHook = await prepareDelegationAutoRearm({
+      sessionId: 'child-a',
+      matterId: h.matterId,
+      text: 'Earlier send whose onDelivered arrives way too late',
+      requestId: randomUUID(),
+      isHumanSend: false,
+      store: h.store,
+      engine: h.engine,
+    });
+    assert.ok(lateHook);
+
+    // Meanwhile a second send re-arms, runs round 2, wakes supervisor, and auto_idle closes round 2!
+    await h.simulateSend({ text: 'Actual round 2 rework', isHumanSend: false });
+    h.setChildHistory(
+      [
+        {
+          userText: 'Initial task',
+          replyId: 'reply-1',
+          replyText: 'Round 1 commit ready for review',
+          turnId: 'child-turn-1',
+        },
+        {
+          userText: 'Actual round 2 rework',
+          replyId: 'reply-2',
+          replyText: 'Round 2 done and accepted',
+          turnId: 'child-turn-2',
+        },
+      ],
+      'idle',
+    );
+    await h.emit({ type: 'turn.completed', sessionId: 'child-a', turnId: 'child-turn-2' });
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 2);
+    await h.emit({
+      type: 'turn.completed',
+      sessionId: 'sup',
+      turnId: 'sup-turn-2',
+      requestId: h.wakes[1]!.requestId,
+    });
+    const closedRound2 = await h.store.requireDelegation(h.delegationId);
+    assert.equal(closedRound2.status, 'completed');
+    assert.equal(delegationCloseReason(closedRound2), 'auto_idle');
+    assert.equal(closedRound2.autoRounds, 2);
+
+    // Now the stale generation-1 hook fires late -> MUST NOT reopen generation 2!
+    await lateHook();
+    const afterLateHook = await h.store.requireDelegation(h.delegationId);
+    assert.equal(afterLateHook.status, 'completed');
+    assert.equal(delegationCloseReason(afterLateHook), 'auto_idle');
+    assert.equal(afterLateHook.autoRounds, 2);
   });
 }

@@ -1,6 +1,7 @@
 import { PierError, parsePeerMessageEnvelope, type Activity, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import {
+  appendHandledRequestIds,
   callback,
   delegationCloseReason,
   delegationRearmMeta,
@@ -18,6 +19,7 @@ export interface DelegationRearmGeneration {
   autoRounds: number;
   lastReplyId?: string;
   deliveryRequestId?: string;
+  completedAt?: string;
 }
 
 export interface DelegationAutoRearmEngine {
@@ -102,6 +104,7 @@ export async function prepareDelegationAutoRearm(input: {
         autoRounds: latest.autoRounds,
         lastReplyId: callback(latest).child?.last?.reply,
         deliveryRequestId: callback(latest).delivery?.requestId,
+        completedAt: latest.completedAt,
       }
     : undefined;
   return async () => {
@@ -116,7 +119,13 @@ export async function prepareDelegationAutoRearm(input: {
   };
 }
 
-function hasNewerReviewGeneration(
+/**
+ * Unified generation guard applied BEFORE every re-arm branch (`reviewing` AND
+ * `completed(auto_idle)`): if a newer round has already produced a reply, advanced
+ * `autoRounds`, queued a fresh review delivery, or re-closed at a later `completedAt`,
+ * a late `onDelivered` hook from an earlier send MUST never reopen the delegation.
+ */
+function hasNewerGeneration(
   latest: MatterDelegation,
   captured?: DelegationRearmGeneration,
 ): boolean {
@@ -126,7 +135,16 @@ function hasNewerReviewGeneration(
   const latestReplyId = latestCb.child?.last?.reply;
   if (latestReplyId && latestReplyId !== captured.lastReplyId) return true;
   if (
+    captured.completedAt &&
+    latest.status === 'completed' &&
+    latest.completedAt &&
+    latest.completedAt > captured.completedAt
+  ) {
+    return true;
+  }
+  if (
     captured.status === 'reviewing' &&
+    latest.status === 'reviewing' &&
     latest.pendingCallback &&
     latestCb.delivery?.requestId !== captured.deliveryRequestId
   ) {
@@ -141,8 +159,9 @@ function hasNewerReviewGeneration(
  * child whose latest delegation in the active matter is `reviewing` or was auto-closed
  * by `supervisor_review_turn_idle` (`auto_idle`).
  *
- * Enforces real-time coordinator eligibility, round budgets, generation protection,
- * DAG cycle prevention, reversible queued human re-arm metadata, and replay idempotency.
+ * Enforces in-transaction coordinator eligibility, round budgets, unified generation
+ * protection, DAG cycle prevention, reversible queued human re-arm metadata, and
+ * replay idempotency.
  */
 export async function rearmDelegationOnSend(
   deps: DelegationAutoRearmDeps,
@@ -197,14 +216,19 @@ export async function rearmDelegationOnSend(
 
   const latestCallback = callback(latest);
   const existingMeta = delegationRearmMeta(latest);
-  if (existingMeta?.lastRearmRequestId === requestId) return undefined;
+  if (
+    existingMeta?.lastRearmRequestId === requestId ||
+    existingMeta?.handledRequestIds?.includes(requestId)
+  ) {
+    return undefined;
+  }
 
-  // Unified round-budget gate across both `reviewing` and `completed (auto_idle)`.
+  // Unified generation & round-budget gates BEFORE both `reviewing` and `completed(auto_idle)`.
+  if (hasNewerGeneration(latest, captured)) return undefined;
   if (latest.autoRounds >= latest.maxAutoRounds) return undefined;
 
   if (latest.status === 'reviewing') {
     if (onlyAutoIdle) return undefined;
-    if (hasNewerReviewGeneration(latest, captured)) return undefined;
   } else if (latest.status === 'completed') {
     if (delegationCloseReason(latest) !== 'auto_idle') return undefined;
   } else {
@@ -215,8 +239,13 @@ export async function rearmDelegationOnSend(
     latest.status === 'completed' &&
     senderKind === 'human' &&
     (!humanInput || Boolean(humanInput.input.queuedId));
+  const handledRequestIds = humanInput
+    ? appendHandledRequestIds(existingMeta?.handledRequestIds, [requestId])
+    : existingMeta?.handledRequestIds;
   const nextRearmMeta: DelegationRearmMeta = {
     lastRearmRequestId: requestId,
+    rearmedBaseRounds: latest.autoRounds,
+    ...(handledRequestIds && { handledRequestIds }),
     ...(keepRestorable && {
       restorableAutoIdle: {
         completedAt: latest.completedAt ?? new Date().toISOString(),
@@ -233,6 +262,7 @@ export async function rearmDelegationOnSend(
       pendingCallback: false,
       rearmRequestId: requestId,
       rearmMeta: nextRearmMeta,
+      requireCoordinatorSupervisor: true,
       ...(humanInput && {
         bumpInputRev: true,
         ...(!humanInput.terminalDelivery && { input: humanInput.input }),
@@ -370,8 +400,9 @@ export async function handleClosedDelegationHumanDelivered(
 /**
  * Order-independent backfill: if `SendPromptContributor.onDelivered` re-armed a delegation
  * to `active` BEFORE `handleHumanSendLifecycle(delivered)` entered the queue for the same
- * `requestId`, persist the missing `delegation_inputs` record idempotently and settle any
- * terminal delivery or queued rollback voucher.
+ * `requestId`, persist the missing `delegation_inputs` record idempotently using
+ * `progressOnly: true` so existing `callback_json` delivery state is never wiped, and
+ * strictly no-op if the request was already handled/consumed or the delegation advanced.
  */
 export async function backfillRearmedHumanInput(
   deps: DelegationAutoRearmDeps,
@@ -386,8 +417,14 @@ export async function backfillRearmedHumanInput(
     seqBeforeSend: number;
   },
 ): Promise<MatterDelegation | undefined> {
+  if (delegation.status !== 'active') return undefined;
+  if (callback(delegation).delivery) return undefined;
   const meta = delegationRearmMeta(delegation);
-  if (meta?.lastRearmRequestId !== params.requestId) return undefined;
+  if (!meta || meta.lastRearmRequestId !== params.requestId) return undefined;
+  if (meta.handledRequestIds?.includes(params.requestId)) return undefined;
+  if (meta.rearmedBaseRounds !== undefined && delegation.autoRounds > meta.rearmedBaseRounds) {
+    return undefined;
+  }
   const terminalDelivery = params.receipt.turnStatus === 'failed' && !params.receipt.queuedId;
   const input: DelegationInput = {
     requestId: params.requestId,
@@ -402,10 +439,12 @@ export async function backfillRearmedHumanInput(
   };
   const nextMeta: DelegationRearmMeta = {
     ...meta,
+    handledRequestIds: appendHandledRequestIds(meta.handledRequestIds, [params.requestId]),
     ...(!params.receipt.queuedId && { restorableAutoIdle: undefined }),
   };
   const updated = await deps.store.transitionDelegation(delegation.id, {
     expected: delegation,
+    progressOnly: true,
     ...(!terminalDelivery && { input }),
     bumpInputRev: true,
     clearUnknown: true,

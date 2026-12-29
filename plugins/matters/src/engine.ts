@@ -944,6 +944,23 @@ export class RecursiveDelegationEngine {
         }
       }
     }
+    // Recover active delegations whose terminal event arrived while history lagged
+    // (or whose delivered inputs were persisted before restart) so fresh engines
+    // settle newly landed answers without waiting for another activity edge.
+    const activeDelegations = await this.store.listDelegations({ statuses: ['active'] });
+    for (const d of activeDelegations) {
+      if (this.closed) return;
+      const meta = delegationRearmMeta(d);
+      const hasPendingLag = Boolean(meta?.pendingReplyTurnId);
+      const hasDeliveredInputs =
+        !hasPendingLag &&
+        (await this.store.listDelegationInputs(d.id)).some(
+          (item) => item.state === 'delivered' && !item.queuedId,
+        );
+      if (!hasPendingLag && !hasDeliveredInputs) continue;
+      if (await this.store.hasOpenChildDelegations(d.childSessionId)) continue;
+      await this.children.recover(d);
+    }
     const work = await this.store.listDelegations({ onlyCallbacks: true });
     await this.callbacks.reconcile(work);
     for (const [supervisor, pending] of groupPendingBySupervisor(work)) {

@@ -289,6 +289,44 @@ export class CallbackDelivery {
       candidates: selected,
     });
     if (!claimed.length || this.options.stopped()) return false;
+    // Final boundary re-check immediately before invoking sendSystemMessage: if the
+    // supervisor was demoted, archived, or handed over between claim and send, release
+    // the sending claim cleanly without dispatching to an ineligible session.
+    const liveSupervisor = await this.store.getBinding(supervisor);
+    if (
+      !liveSupervisor ||
+      liveSupervisor.role !== 'coordinator' ||
+      liveSupervisor.workState === 'archived' ||
+      Boolean(liveSupervisor.handedOverTo)
+    ) {
+      for (const d of claimed) {
+        await this.record(d, { kind: 'abort_ineligible' });
+      }
+      if (liveSupervisor?.handedOverTo) {
+        let liveTarget = liveSupervisor.handedOverTo;
+        const seen = new Set<string>([supervisor, liveTarget]);
+        for (let hop = 0; hop < 8; hop++) {
+          const nextBinding = await this.store.getBinding(liveTarget);
+          if (!nextBinding?.handedOverTo || seen.has(nextBinding.handedOverTo)) break;
+          seen.add(nextBinding.handedOverTo);
+          liveTarget = nextBinding.handedOverTo;
+        }
+        this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
+          supervisorSessionId: supervisor,
+          redirectedToSessionId: liveTarget,
+          delegationCount: claimed.length,
+        });
+        this.options.scheduleImmediate?.(liveTarget);
+      } else {
+        this.host.log('info', 'pier.matters.callback_aborted_ineligible_supervisor', {
+          supervisorSessionId: supervisor,
+          role: liveSupervisor?.role ?? 'unbound',
+          workState: liveSupervisor?.workState ?? 'unbound',
+          delegationCount: claimed.length,
+        });
+      }
+      return false;
+    }
     const reports = new Map(selected.map((c) => [c.delegation.id, c]));
     const text = formatMatterCallbackEnvelope(
       claimed.map((d) => ({

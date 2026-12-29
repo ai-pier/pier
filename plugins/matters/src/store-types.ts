@@ -236,6 +236,7 @@ export interface DelegationTransitionPatch {
   rearmMeta?: DelegationRearmMeta | null;
   completedAt?: string | null;
   restoreMemberWorkState?: MatterSessionBinding['workState'];
+  requireCoordinatorSupervisor?: boolean;
   stallWatchdog?: DelegationStallWatchdogState | null;
 }
 
