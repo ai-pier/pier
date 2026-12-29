@@ -11,6 +11,7 @@ import {
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
 import { params, sessionWaitSchema } from './schemas.ts';
+import { resolvePreClaimOwner } from './pre-claim-inflight.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
 export function registerTurnRoutes(
@@ -407,7 +408,10 @@ export function registerTurnRoutes(
     async (req) => {
       const grant = shareGrants.get(req);
       const principal = principals.get(req);
-      const operation = await readRecordedOperation(req.params.requestId);
+      const operation = await readRecordedOperation(req.params.requestId, {
+        owner: resolvePreClaimOwner({ principal, shareGrant: grant }),
+        ...(grant ? { allowedSessionId: grant.sessionId } : {}),
+      });
       if (grant && operation.sessionId !== grant.sessionId)
         throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
       if (principal?.role === 'user') {

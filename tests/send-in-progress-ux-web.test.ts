@@ -344,6 +344,41 @@ test(
     );
     await replyInput.fill('');
 
+    // ---- Scenario 2b (P1-E): Independent cancelled reconcile turns `unknown` -> keeps user's new draft AND persists verification alert across reload ----
+    holdNextSend = true;
+    await replyInput.fill('cancelled-will-become-unknown');
+    await sendBtn.click();
+    await cancelBtn.waitFor();
+    await replyInput.fill('new unrelated draft kept across unknown');
+    await cancelBtn.click();
+    await banner.waitFor();
+    rejectHeldSend!(new PierError('delivery_unknown', '断连未收到最终回执', 502));
+    const independentUnknownAlert = page.getByTestId('pending-reconcile-unknown-alert');
+    await independentUnknownAlert.waitFor();
+    assert.equal(
+      (await replyInput.textContent())?.trim(),
+      'new unrelated draft kept across unknown',
+      'independent unknown reconciliation MUST NOT touch user new draft',
+    );
+    await page.getByTestId('pending-reconcile-check').waitFor();
+    // Reload page -> both user's new draft and independent unknown verification alert persist!
+    await page.reload();
+    await independentUnknownAlert.waitFor();
+    assert.equal(
+      (await replyInput.textContent())?.trim(),
+      'new unrelated draft kept across unknown',
+      'user new draft must survive reload alongside independent unknown alert',
+    );
+    // Explicitly dismiss independent unknown alert -> clears alert while preserving user's new draft
+    await page.getByTestId('pending-reconcile-dismiss').click();
+    await independentUnknownAlert.waitFor({ state: 'hidden' });
+    assert.equal(
+      (await replyInput.textContent())?.trim(),
+      'new unrelated draft kept across unknown',
+      'dismissing independent unknown alert MUST preserve user new draft',
+    );
+    await replyInput.fill('');
+
     // ---- Scenario 3 (P1-6): Submitted transitions to `unknown` -> immediately flips to standard recovery alert even after reload ----
     holdNextSend = true;
     await replyInput.fill('可能失联的消息');

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { PGlite } from '@electric-sql/pglite';
 import {
   PierError,
@@ -19,6 +20,7 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import { fromRpc, rpcError } from '../apps/daemon/src/device-rpc.ts';
 import {
   computeDispatchDigest,
+  hashSecret,
   isTransientPreDeliveryJournalError,
 } from '../apps/daemon/src/storage/journal-logic.ts';
 import { PostgresJournalStorage } from '../apps/daemon/src/storage/postgres-journal.ts';
@@ -656,4 +658,431 @@ test('P1-1 regression: aborting POST during slow prepareSend() reports submitted
   const freshReceipt = await client.send(sessionId, 'fresh retry after clean abort', randomUUID());
   assert.ok(freshReceipt.turnId);
   assert.equal(deliveredCount, 1);
+});
+
+test('P1-A regression: overlapping same-requestId pre-claim slots survive sibling cancel so GET /api/operations/:id never prematurely returns 404', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-preclaim-overlap-'));
+  const nativeId = '77777777-7777-4777-8777-777777777777';
+  const now = new Date().toISOString();
+  const session: NativeSession = {
+    nativeId,
+    title: 'Overlapping PreClaim Slot Test',
+    cwd: dir,
+    updatedAt: now,
+    activity: { state: 'idle' },
+  };
+  let holdCount = 0;
+  const resolvers: Array<() => void> = [];
+  const enteredResolvers: Array<() => void> = [];
+  const waitForLookupCall = (index: number) =>
+    new Promise<void>((resolve) => {
+      if (resolvers.length > index) resolve();
+      else enteredResolvers[index] = resolve;
+    });
+  let deliveredCount = 0;
+
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [session];
+    },
+    async lookup(id) {
+      if (id !== nativeId) throw new Error('not found');
+      return session;
+    },
+    async read(id) {
+      if (id !== nativeId) throw new Error('not found');
+      return { session, messages: [], access: { mode: 'reply' } };
+    },
+    async send(id, _text, _images, _settings, context) {
+      deliveredCount += 1;
+      return { nativeId: id, turnId: 'turn-1', clientMessageId: context?.requestId };
+    },
+  };
+
+  const journal = new SendJournal(dir);
+  const service = new PierService([{ adapter, source: 'preclaim-overlap' }], () => true);
+  // Gate directly inside `service.prepareSend()` so both A and B deterministically pause
+  // BEFORE `journal.dispatch()` claims `sends`.
+  const originalPrepareSend = service.prepareSend.bind(service);
+  service.prepareSend = async (...args) => {
+    if (holdCount > 0) {
+      holdCount -= 1;
+      const idx = resolvers.length;
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+        enteredResolvers[idx]?.();
+      });
+    }
+    return originalPrepareSend(...args);
+  };
+  const app = await buildServer({ service, journal });
+  const address = await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    for (const release of resolvers) release();
+    await app.close();
+    journal.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const client = new PierClient({ baseUrl: address, token: journal.token });
+  const sessionId = (await client.list()).sessions[0]!.id;
+  const sharedReqId = randomUUID();
+
+  // Pause BOTH request A and overlapping request B (same requestId) inside prepareSend()
+  holdCount = 2;
+  const reqA = client.send(sessionId, 'overlap payload', sharedReqId);
+  await waitForLookupCall(0);
+  const abortB = new AbortController();
+  const reqB = client
+    .send(sessionId, 'overlap payload', sharedReqId, { signal: abortB.signal })
+    .catch((err: unknown) => err);
+  await waitForLookupCall(1);
+
+  // Abort B and allow the loopback TCP close event to reach the server before releasing B's prepareSend
+  abortB.abort();
+  await reqB;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  resolvers[1]!();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  // Request A is still live in pre-claim -> GET /api/operations/:id MUST still return `submitted`!
+  const duringA = await client.operation(sharedReqId);
+  assert.equal(duringA.state, 'submitted');
+  assert.equal(deliveredCount, 0);
+
+  // Release A -> delivers cleanly exactly once
+  resolvers[0]!();
+  const receiptA = await reqA;
+  assert.equal(receiptA.clientMessageId, sharedReqId);
+  assert.equal(deliveredCount, 1);
+});
+
+test('P1-B regression: pre-claim /api/operations/:id enforces caller ownership and returns uniform 404 to unauthorized/other-user/share callers', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-preclaim-auth-'));
+  const nativeId = '88888888-8888-4888-8888-888888888888';
+  const now = new Date().toISOString();
+  const session: NativeSession = {
+    nativeId,
+    title: 'PreClaim Auth Isolation Test',
+    cwd: dir,
+    updatedAt: now,
+    activity: { state: 'idle' },
+  };
+  let holdLookup = false;
+  let lookupEntered!: () => void;
+  let releaseLookup!: () => void;
+  const lookupEnteredPromise = new Promise<void>((resolve) => {
+    lookupEntered = resolve;
+  });
+
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [session];
+    },
+    async lookup(id) {
+      if (id !== nativeId) throw new Error('not found');
+      if (holdLookup) {
+        holdLookup = false;
+        lookupEntered();
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+      }
+      return session;
+    },
+    async read(id) {
+      if (id !== nativeId) throw new Error('not found');
+      return { session, messages: [], access: { mode: 'reply' } };
+    },
+    async send(id, _text, _images, _settings, context) {
+      return { nativeId: id, turnId: 'turn-1', clientMessageId: context?.requestId };
+    },
+  };
+
+  const journal = new SendJournal(dir);
+  const service = new PierService([{ adapter, source: 'preclaim-auth' }], () => true);
+  const app = await buildServer({
+    service,
+    journal,
+    policy: {
+      resolvePrincipal(req) {
+        const user = req.headers['x-test-user'];
+        if (user === 'alice') return { id: 'user-alice', role: 'user' };
+        if (user === 'bob') return { id: 'user-bob', role: 'user' };
+        if (user === 'carol') return { id: 'user-carol', role: 'user' };
+        return undefined;
+      },
+      authorizeSession(principal) {
+        // Alice and Bob share access to the session; Carol has NO session access
+        return principal.id === 'user-alice' || principal.id === 'user-bob';
+      },
+    },
+  });
+  const address = await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    releaseLookup?.();
+    await app.close();
+    journal.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const adminClient = new PierClient({ baseUrl: address, token: journal.token });
+  const sessionId = (await adminClient.list()).sessions[0]!.id;
+  const replyGrant = journal.issueSessionGrant(sessionId, 'reply', { subject: 'share-guest' });
+  const aliceReqId = randomUUID();
+  const missingReqId = randomUUID();
+
+  // Pause Alice's POST /messages in prepareSend()
+  holdLookup = true;
+  const aliceSend = fetch(`${address}/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-test-user': 'alice' },
+    body: JSON.stringify({ text: 'alice private pre-claim', requestId: aliceReqId }),
+  });
+  await lookupEnteredPromise;
+
+  const queryOp = async (reqId: string, headers: Record<string, string>) => {
+    const res = await fetch(`${address}/api/operations/${encodeURIComponent(reqId)}`, { headers });
+    return {
+      status: res.status,
+      body: (await res.json()) as { state?: string; error?: { code?: string } },
+    };
+  };
+
+  // Owner (Alice) and Admin observe 200 submitted
+  const aliceRes = await queryOp(aliceReqId, { 'x-test-user': 'alice' });
+  assert.equal(aliceRes.status, 200);
+  assert.equal(aliceRes.body.state, 'submitted');
+
+  const adminRes = await queryOp(aliceReqId, { authorization: `Bearer ${journal.token}` });
+  assert.equal(adminRes.status, 200);
+  assert.equal(adminRes.body.state, 'submitted');
+
+  // Same-session other user (Bob), same-session reply share grant, and unauthorized user (Carol)
+  // MUST ALL receive indistinguishable 404 operation_not_found (zero 200 or 403 oracle leak!)
+  for (const [label, headers] of [
+    ['same-session other user (Bob)', { 'x-test-user': 'bob' }],
+    ['same-session reply share grant', { authorization: `Bearer ${replyGrant.token}` }],
+    ['unauthorized user (Carol)', { 'x-test-user': 'carol' }],
+  ] as const) {
+    const targetRes = await queryOp(aliceReqId, headers);
+    const missingRes = await queryOp(missingReqId, headers);
+    assert.equal(targetRes.status, 404, `${label}: must return 404 for another caller's pre-claim`);
+    assert.equal(targetRes.body.error?.code, 'operation_not_found');
+    assert.equal(missingRes.status, 404);
+    assert.equal(missingRes.body.error?.code, targetRes.body.error?.code);
+  }
+
+  releaseLookup();
+  assert.equal((await aliceSend).status, 200);
+});
+
+test('P1-C & P1-D regression: pre-claim lock contention never fabricates sameOperation/inFlight (SQLite+PGlite) and SQLite cross-instance orphan never guesses live owner', async () => {
+  // ---- P1-C (PGlite): hold inside tryClaimInTx BEFORE claimToken is returned -> re-entry must NOT return sameOperation/inFlight ----
+  const pgDir = await mkdtemp(join(tmpdir(), 'pier-p1c-pg-'));
+  const schema = 'pier_p1c_' + randomUUID().slice(0, 8);
+  const pgDb = new PGlite();
+  let holdTx = false;
+  let txPaused!: () => void;
+  let releaseTx!: () => void;
+  const txPausedPromise = new Promise<void>((resolve) => {
+    txPaused = resolve;
+  });
+  const baseQuery: SqlExecutor['query'] = (sql, params) =>
+    pgDb.query(sql, params as never[] | undefined);
+  const baseExecutor: SqlExecutor = { query: baseQuery };
+  const gatedRunner: PgRunner = {
+    query: baseQuery,
+    async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+      // Pause BEFORE `BEGIN` so PGlite stays free for concurrent `findSend()` reads while
+      // `activeSessionLocks` is already held and `tryClaimInTx()` has NOT yet claimed a token.
+      if (holdTx) {
+        holdTx = false;
+        txPaused();
+        await new Promise<void>((resolve) => {
+          releaseTx = resolve;
+        });
+      }
+      await pgDb.query('BEGIN');
+      try {
+        const value = await fn(baseExecutor);
+        await pgDb.query('COMMIT');
+        return value;
+      } catch (error) {
+        await pgDb.query('ROLLBACK');
+        throw error;
+      }
+    },
+    async withAdvisoryLock<T>(_key: string, fn: () => Promise<T>) {
+      return { acquired: true as const, value: await fn() };
+    },
+    async ping() {
+      await pgDb.query('SELECT 1');
+      return true;
+    },
+    async close() {
+      await pgDb.close();
+    },
+  };
+  await runPostgresMigrations(
+    gatedRunner.transaction.bind(gatedRunner),
+    schema,
+    POSTGRES_MIGRATIONS,
+  );
+  const pgJournal = new PostgresJournalStorage(gatedRunner, postgresTables(schema), pgDir);
+  await pgJournal.init();
+  try {
+    const sessionId = 'claude.333333333333333333333333.p1c';
+    const reqId = randomUUID();
+    const scope: JournalDispatchScope = {
+      cwd: '/tmp/p1c',
+      kind: 'message',
+      delivery: { mode: 'steer', turnId: 'turn-1' },
+    };
+
+    let releaseDeliver!: () => void;
+    holdTx = true;
+    const first = pgJournal.dispatch(
+      sessionId,
+      'p1c payload',
+      reqId,
+      async () => {
+        await new Promise<void>((resolve) => {
+          releaseDeliver = resolve;
+        });
+        return { nativeId: sessionId, turnId: 'turn-1' };
+      },
+      scope,
+    );
+    await txPausedPromise;
+
+    // Before tryClaimInTx returns claimToken, same-requestId re-entry MUST NOT claim sameOperation: true / inFlight: true
+    await assert.rejects(
+      pgJournal.dispatch(
+        sessionId,
+        'p1c payload',
+        reqId,
+        async () => ({ nativeId: sessionId }),
+        scope,
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof PierError);
+        assert.equal(error.code, 'send_in_progress');
+        assert.equal(isSameOperationInFlightDetails(error.details), false);
+        assert.equal(
+          parseSendInProgressDetails(error.details)?.activeOperation.sameOperation,
+          false,
+        );
+        return true;
+      },
+    );
+
+    // Release tryClaimInTx so claimToken succeeds and post-claim snapshot is published -> now re-entry returns delivery_unknown + sameOperation: true, inFlight: true
+    releaseTx();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await assert.rejects(
+      pgJournal.dispatch(
+        sessionId,
+        'p1c payload',
+        reqId,
+        async () => ({ nativeId: sessionId }),
+        scope,
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof PierError);
+        assert.equal(error.code, 'delivery_unknown');
+        assert.equal(isSameOperationInFlightDetails(error.details), true);
+        return true;
+      },
+    );
+
+    releaseDeliver();
+    await first;
+  } finally {
+    await pgJournal.close();
+    await rm(pgDir, { recursive: true, force: true });
+  }
+
+  // ---- P1-C & P1-D (SQLite): unowned historical orphan row + external lock held before settleUnowned() ----
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-p1d-sqlite-'));
+  const journalA = new SendJournal(sqliteDir);
+  const journalB = new SendJournal(sqliteDir);
+  const rawDb = new DatabaseSync(join(sqliteDir, 'pier.sqlite'));
+  const sessionId = 'claude.444444444444444444444444.p1d';
+  const lockPath = join(sqliteDir, 'locks', hashSecret(sessionId) + '.sqlite');
+  let externalLock: DatabaseSync | undefined;
+  try {
+    const scope: JournalDispatchScope = { cwd: '/tmp/p1d', kind: 'message' };
+    const orphanId = randomUUID();
+    const orphanDigest = computeDispatchDigest('stale orphan', scope);
+    // Seed an unowned historical submitted row (simulating crashed prior process)
+    rawDb
+      .prepare(
+        "INSERT INTO sends(id,session,cwd,kind,digest,state,created,delivery_mode) VALUES(?,?,?,'message',?,'submitted',?,'steer')",
+      )
+      .run(
+        orphanId,
+        sessionId,
+        scope.cwd,
+        orphanDigest,
+        new Date(Date.now() - 60_000).toISOString(),
+      );
+
+    // Simulate another process holding the session file lock BEFORE settleUnowned() runs
+    externalLock = new DatabaseSync(lockPath, { timeout: 0 });
+    externalLock.exec('BEGIN IMMEDIATE');
+
+    // Instance B replays orphanId -> MUST return plain 409 delivery_unknown WITHOUT fabricating inFlight: true
+    await assert.rejects(
+      journalB.dispatch(
+        sessionId,
+        'stale orphan',
+        orphanId,
+        async () => ({ nativeId: sessionId }),
+        scope,
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof PierError);
+        assert.equal(error.code, 'delivery_unknown');
+        assert.equal(error.status, 409);
+        assert.equal(
+          isSameOperationInFlightDetails(error.details),
+          false,
+          'SQLite cross-instance orphan must NEVER guess live owner or claim inFlight: true',
+        );
+        return true;
+      },
+    );
+
+    // Also verify P1-C on SQLite: when a fresh request hits the held lock before claimSend(),
+    // same-requestId contention returns send_in_progress (sameOperation: false), never inFlight: true
+    const preClaimId = randomUUID();
+    await assert.rejects(
+      journalA.dispatch(
+        sessionId,
+        'pre-claim',
+        preClaimId,
+        async () => ({ nativeId: sessionId }),
+        scope,
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof PierError);
+        assert.equal(error.code, 'send_in_progress');
+        assert.equal(isSameOperationInFlightDetails(error.details), false);
+        assert.equal(
+          parseSendInProgressDetails(error.details)?.activeOperation.sameOperation,
+          false,
+        );
+        return true;
+      },
+    );
+  } finally {
+    externalLock?.close();
+    rawDb.close();
+    journalA.close();
+    journalB.close();
+    await rm(sqliteDir, { recursive: true, force: true });
+  }
 });

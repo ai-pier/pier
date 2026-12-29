@@ -754,7 +754,6 @@ export class SendJournal extends SqliteJournalAccess {
           session: row.session,
           inFlightSessionOps: this.inFlightSessionOps,
           isActive: this.isActive,
-          db: this.db,
         }),
     });
   }
@@ -794,8 +793,7 @@ export class SendJournal extends SqliteJournalAccess {
         caller,
       });
     }
-    const inFlightSnapshot = createInFlightSnapshot(id, digest, scope);
-    this.inFlightSessionOps.set(session, inFlightSnapshot);
+    let inFlightSnapshot: ActiveSendSnapshot | undefined;
     try {
       this.settleUnowned(session);
       const activeOther = querySqliteActiveSend(this.db, session, id);
@@ -809,9 +807,12 @@ export class SendJournal extends SqliteJournalAccess {
           throw buildSendInProgressError(querySqliteActiveSend(this.db, session, id), caller);
         }
       }
+      // Publish in-flight snapshot ONLY after claimSend() durably claims this operation.
+      inFlightSnapshot = createInFlightSnapshot(id, digest, scope);
+      this.inFlightSessionOps.set(session, inFlightSnapshot);
       return await deliverClaimedOperation(this, id, send, scope, claimToken);
     } finally {
-      if (this.inFlightSessionOps.get(session) === inFlightSnapshot) {
+      if (inFlightSnapshot && this.inFlightSessionOps.get(session) === inFlightSnapshot) {
         this.inFlightSessionOps.delete(session);
       }
       lock.close();

@@ -636,8 +636,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     }
 
     this.activeSessionLocks.add(session);
-    const inFlightSnapshot = createInFlightSnapshot(id, digest, scope);
-    this.inFlightSessionOps.set(session, inFlightSnapshot);
+    let inFlightSnapshot: ActiveSendSnapshot | undefined;
     let heartbeat: { stop(): void } | undefined;
     let ownsLease = false;
     try {
@@ -656,6 +655,9 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         }
       }
 
+      // Publish in-flight snapshot ONLY after tryClaimInTx() durably claims this operation.
+      inFlightSnapshot = createInFlightSnapshot(id, digest, scope);
+      this.inFlightSessionOps.set(session, inFlightSnapshot);
       ownsLease = true;
       heartbeat = this.leaseOwner.startHeartbeat(
         () => renewJournalSendLease(this.runner, this.tables.sends, this.leaseOwner, id),
@@ -668,7 +670,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         await releaseJournalSendLease(this.runner, this.tables.sends, this.leaseOwner, id).catch(
           (error) => this.leaseErrors.push(error),
         );
-      if (this.inFlightSessionOps.get(session) === inFlightSnapshot) {
+      if (inFlightSnapshot && this.inFlightSessionOps.get(session) === inFlightSnapshot) {
         this.inFlightSessionOps.delete(session);
       }
       this.activeSessionLocks.delete(session);

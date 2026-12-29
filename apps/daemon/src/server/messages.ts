@@ -26,6 +26,7 @@ import {
   shouldAutoQueueBusyMessage,
 } from './message-queue-helpers.ts';
 import { resolveSendNowIfBusy, type MessageRouteBody } from './message-send-now.ts';
+import { resolvePreClaimOwner } from './pre-claim-inflight.ts';
 import {
   annotateRedirectReceipt,
   prependSessionRedirectNotice,
@@ -129,6 +130,7 @@ export function registerMessageRoutes(
         requestId,
         sessionId: targetSessionId,
         kind: 'message',
+        owner: resolvePreClaimOwner({ principal, shareGrant: shareGrants.get(req) }),
         rawRequest: req.raw,
         rawReply: reply.raw,
       });

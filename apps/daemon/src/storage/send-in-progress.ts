@@ -198,8 +198,8 @@ export function buildSendInProgressError(
 
 /**
  * Resolve an error when acquiring the session lock fails.
- * Never fabricates `sameOperation: true` when the active holder's identity or digest cannot
- * be verified (e.g. cross-process lock before DB claim).
+ * Never fabricates `sameOperation: true` unless the current process holds a verified
+ * post-claim active snapshot with a matching digest.
  */
 export function resolveContendedDispatchError(input: {
   inProcessActive: ActiveSendSnapshot | undefined;
@@ -218,14 +218,6 @@ export function resolveContendedDispatchError(input: {
       return buildSameOperationInFlightError(inProcessActive, caller, nowMs);
     }
   }
-  if (persistedActive && persistedActive.id === requestId) {
-    if (persistedActive.digest && persistedActive.digest !== digest) {
-      return new PierError('request_conflict', '这个请求标识已用于另一次操作', 409);
-    }
-    if (persistedActive.digest === digest && !inProcessActive) {
-      return buildSameOperationInFlightError(persistedActive, caller, nowMs);
-    }
-  }
   const activeOther =
     inProcessActive && inProcessActive.id !== requestId
       ? inProcessActive
@@ -235,25 +227,20 @@ export function resolveContendedDispatchError(input: {
   return buildSendInProgressError(activeOther, caller, nowMs);
 }
 
-/** Verify whether a SQLite `submitted` row is genuinely owned by a live lock/broker owner. */
+/**
+ * Verify whether a SQLite `submitted` row is genuinely owned by a live in-process
+ * post-claim holder or active broker operation. Cross-instance SQLite cannot prove
+ * live lock ownership from historical rows, so unverified rows stay plain `delivery_unknown`.
+ */
 export function isLiveSqliteSubmittedOwner(input: {
   id: string;
   session: string;
   inFlightSessionOps: ReadonlyMap<string, ActiveSendSnapshot>;
   isActive?: (requestId: string) => boolean;
-  db: DatabaseSync;
 }): boolean {
-  const { id, session, inFlightSessionOps, isActive, db } = input;
+  const { id, session, inFlightSessionOps, isActive } = input;
   if (isActive?.(id)) return true;
-  const localHolder = inFlightSessionOps.get(session);
-  if (localHolder) return localHolder.id === id;
-  // Cross-process lock: only treat as live owner when no newer submitted row exists for this session.
-  const newest = db
-    .prepare(
-      "SELECT id FROM sends WHERE session=? AND state='submitted' ORDER BY created DESC LIMIT 1",
-    )
-    .get(session) as { id: string } | undefined;
-  return newest?.id === id;
+  return inFlightSessionOps.get(session)?.id === id;
 }
 
 /** Verify whether a Postgres `submitted` row has a live (non-expired) owner lease. */

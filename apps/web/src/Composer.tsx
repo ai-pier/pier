@@ -9,6 +9,7 @@ import {
   ComposerFailedSendBanner,
   ComposerInlineErrorAlert,
   ComposerRecoveryAlert,
+  PendingReconcileUnknownAlert,
   QueuedMessagesSummary,
 } from './ComposerAuxBanners.tsx';
 import { ComposerForm } from './ComposerForm.tsx';
@@ -72,6 +73,7 @@ export function Composer(props: ComposerProps) {
     forceResend,
     sendAsQueued,
     activeFailedSend,
+    pendingReconcileUnknown,
     inFlightActive,
     needsVerification,
     dismissFailedSend,
@@ -221,6 +223,14 @@ export function Composer(props: ComposerProps) {
               reloadRequired={forkReloadRequired && !remoteDeviceId}
               reloadDetails={forkReloadDetails}
               onReloaded={() => setForkError('')}
+            />
+          )}
+          {pendingReconcileUnknown && (
+            <PendingReconcileUnknownAlert
+              client={client}
+              sessionId={id}
+              notice={pendingReconcileUnknown}
+              isEn={isEn}
             />
           )}
           {showConflict ? (

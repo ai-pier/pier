@@ -14,6 +14,7 @@ import {
 } from './send-in-progress-details.ts';
 import type { FailedSendRecord } from './environment.ts';
 import type { ComposerForkPlan } from './useComposerFork.ts';
+import type { PendingReconcileUnknownNotice } from './usePendingReconcile.ts';
 
 export function ComposerRecoveryAlert({
   client,
@@ -203,6 +204,57 @@ export function ComposerInlineErrorAlert({
         />
       )}
     </>
+  );
+}
+
+export function PendingReconcileUnknownAlert({
+  client,
+  sessionId,
+  notice,
+  isEn,
+}: {
+  client: PierClient;
+  sessionId: string;
+  notice: PendingReconcileUnknownNotice;
+  isEn: boolean;
+}) {
+  const shortId = notice.requestId.slice(0, 8);
+  const summary = isEn
+    ? `Previously cancelled send needs verification (request ${shortId}): ${notice.message}. Please check the transcript — your current draft is untouched.`
+    : `此前取消的发送结果待核对（请求 ${shortId}）：${notice.message}。请先核对原会话记录，当前输入框中的新草稿不受影响。`;
+  return (
+    <div role="alert" className="problem" data-testid="pending-reconcile-unknown-alert">
+      <div className="problem-with-diagnostic">
+        <span>{summary}</span>
+        <DiagnosticCopyButton
+          client={client}
+          sessionId={sessionId}
+          requestId={notice.requestId}
+          errorMessage={summary}
+          variant="inline"
+          showDownload={false}
+          testId="pending-reconcile-diagnostic-copy"
+        />
+      </div>
+      <div className="recovery-inline-actions">
+        <button
+          type="button"
+          className="text-button"
+          data-testid="pending-reconcile-check"
+          onClick={notice.onRefresh}
+        >
+          {isEn ? 'Check status' : '检查状态'}
+        </button>
+        <button
+          type="button"
+          className="text-button"
+          data-testid="pending-reconcile-dismiss"
+          onClick={notice.onDismiss}
+        >
+          {isEn ? 'Acknowledge & dismiss' : '已知晓并关闭'}
+        </button>
+      </div>
+    </div>
   );
 }
 

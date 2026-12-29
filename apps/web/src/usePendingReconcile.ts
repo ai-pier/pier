@@ -12,6 +12,7 @@ import {
   deriveComposerErrorFacts,
   downgradeInFlightToUnknown,
   isDeliveryUnknownError,
+  markPendingReconcileUnknown,
   recordRecoveredOperationFailure,
   releaseMissingOperationLock,
   resolveActiveFailedSend,
@@ -24,10 +25,21 @@ import {
   isSameOperationInProgressError,
 } from './send-in-progress-details.ts';
 
+export interface PendingReconcileUnknownNotice {
+  requestId: string;
+  message: string;
+  textPreview?: string;
+  onRefresh(): void;
+  onDismiss(): void;
+}
+
 /**
  * Reconciles a cancelled in-flight request independently of the user's editable draft
  * (when the user had already typed a new unrelated draft before clicking Cancel).
- * Settling clears ONLY `draft.pendingReconcile` and NEVER touches the editable draft.
+ * - Terminal `completed` / `failed` / transcript observation (or pre-unknown `404`) clears ONLY
+ *   `draft.pendingReconcile` and NEVER touches the editable draft.
+ * - `unknown` / `delivery_unknown` persists `pendingReconcile.state = 'unknown'` so the
+ *   verification alert survives reloads until settled or explicitly dismissed by the user.
  */
 export function usePendingReconcile(input: {
   id: string;
@@ -50,6 +62,8 @@ export function usePendingReconcile(input: {
   });
   const recorded = query.data?.kind === 'message' ? query.data : undefined;
   const lookupCode = query.error instanceof PierClientError ? query.error.code : undefined;
+  const isConfirmedUnknown = recorded?.state === 'unknown' || lookupCode === DELIVERY_UNKNOWN_CODE;
+  const isUnknownPersisted = pendingReconcile?.state === 'unknown';
 
   useEffect(() => {
     if (!requestId) return;
@@ -58,26 +72,61 @@ export function usePendingReconcile(input: {
       observedInTranscript ||
       recorded?.state === 'completed' ||
       recorded?.state === 'failed' ||
-      recorded?.state === 'unknown' ||
-      lookupCode === 'operation_not_found'
+      (!isUnknownPersisted && lookupCode === 'operation_not_found')
     ) {
       clearPendingReconcile(id, requestId, mountedNamespace);
+    } else if (isConfirmedUnknown) {
+      markPendingReconcileUnknown(id, requestId, recorded?.error?.message, mountedNamespace);
     }
-  }, [id, requestId, mountedNamespace, observedInTranscript, recorded?.state, lookupCode]);
+  }, [
+    id,
+    requestId,
+    mountedNamespace,
+    observedInTranscript,
+    recorded?.state,
+    recorded?.error?.message,
+    lookupCode,
+    isConfirmedUnknown,
+    isUnknownPersisted,
+  ]);
+
+  const refresh = () => {
+    if (requestId) void query.refetch();
+  };
+  const dismiss = () => {
+    if (requestId) clearPendingReconcile(id, requestId, mountedNamespace);
+  };
 
   const banner: FailedSendRecord | undefined =
     requestId && !observedInTranscript && recorded?.state === 'submitted'
       ? buildCancelledInProgressFailedSend(recorded, locale, requestId)
       : undefined;
 
+  const isEn = locale === 'en';
+  const defaultUnknownReason = isEn ? 'delivery outcome unconfirmed' : '未取得最终送达回执';
+  const unknownNotice: PendingReconcileUnknownNotice | undefined =
+    requestId &&
+    !observedInTranscript &&
+    recorded?.state !== 'completed' &&
+    recorded?.state !== 'failed' &&
+    (isConfirmedUnknown || isUnknownPersisted)
+      ? {
+          requestId,
+          message:
+            recorded?.error?.message?.trim() ||
+            pendingReconcile?.errorMessage?.trim() ||
+            defaultUnknownReason,
+          textPreview: pendingReconcile?.textPreview,
+          onRefresh: refresh,
+          onDismiss: dismiss,
+        }
+      : undefined;
+
   return {
     banner,
-    refresh: () => {
-      if (requestId) void query.refetch();
-    },
-    dismiss: () => {
-      if (requestId) clearPendingReconcile(id, requestId, mountedNamespace);
-    },
+    unknownNotice,
+    refresh,
+    dismiss,
   };
 }
 
@@ -245,6 +294,7 @@ export function useComposerOperationRecovery(input: {
     recoveryErrorText: recoveryState.hardLookupError ? problem(recovery.error) : undefined,
     activeFailedSend,
     showingPendingReconcileBanner,
+    pendingReconcileUnknown: pendingReconcile.unknownNotice,
     errorCode,
     errorText,
     errorDetail,

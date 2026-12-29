@@ -456,19 +456,17 @@ test('two independent services serialize concurrent sends per original and persi
     scope,
   );
   assert.equal(two.operation(requestId).state, 'submitted');
+  // Cross-instance SQLite cannot prove live lock ownership from historical rows:
+  // replay returns plain 409 delivery_unknown without fabricating `inFlight: true`.
   await assert.rejects(
     two.dispatch('s', 'first', requestId, async () => receipt, scope),
     (error: unknown) => {
       assert.equal((error as PierError).code, 'delivery_unknown');
       assert.equal((error as PierError).status, 409);
       const details = (error as PierError).details as
-        | {
-            activeOperation?: { operationId?: string; sameOperation?: boolean; inFlight?: boolean };
-          }
+        | { activeOperation?: { inFlight?: boolean } }
         | undefined;
-      assert.equal(details?.activeOperation?.sameOperation, true);
-      assert.equal(details?.activeOperation?.inFlight, true);
-      assert.equal(details?.activeOperation?.operationId, requestId);
+      assert.notEqual(details?.activeOperation?.inFlight, true);
       return true;
     },
   );

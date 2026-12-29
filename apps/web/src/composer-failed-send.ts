@@ -404,6 +404,40 @@ export function downgradeInFlightToUnknown(
   );
 }
 
+/**
+ * Persist an independent cancelled-request reconciliation marker as `unknown` so
+ * verification remains visible across page reloads without ever touching the user's new draft.
+ */
+export function markPendingReconcileUnknown(
+  id: string,
+  requestId: string,
+  errorMessage?: string,
+  expectedNamespace?: string,
+): void {
+  if (!matchesStorageNamespace(expectedNamespace)) return;
+  const current = loadDraft(id);
+  if (current.pendingReconcile?.requestId !== requestId) return;
+  const trimmed = errorMessage?.trim() || undefined;
+  if (
+    current.pendingReconcile.state === 'unknown' &&
+    current.pendingReconcile.errorMessage === trimmed
+  ) {
+    return;
+  }
+  safeWriteComposerDraft(
+    id,
+    {
+      ...current,
+      pendingReconcile: {
+        ...current.pendingReconcile,
+        state: 'unknown',
+        ...(trimmed ? { errorMessage: trimmed } : {}),
+      },
+    },
+    'pendingReconcile unknown state',
+  );
+}
+
 /** Clear an independent cancelled-request reconciliation marker without touching the user's draft. */
 export function clearPendingReconcile(
   id: string,

@@ -14,7 +14,7 @@ import {
 import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
-import { PreClaimInFlightRegistry } from './pre-claim-inflight.ts';
+import { PreClaimInFlightRegistry, type PreClaimOwner } from './pre-claim-inflight.ts';
 import { prepareReplyImages } from '../reply-images.ts';
 import { annotateSession } from '../session-annotations.ts';
 import { isBusyActivityState } from '../session-queue-dispatch.ts';
@@ -172,7 +172,10 @@ export function createSessionState({
 
   const preClaimInFlight = new PreClaimInFlightRegistry();
 
-  async function readRecordedOperation(requestId: string) {
+  async function readRecordedOperation(
+    requestId: string,
+    preClaimCaller?: { owner: PreClaimOwner; allowedSessionId?: string },
+  ) {
     if (service instanceof FederatedService) {
       const remote = await service.remoteOperation(requestId);
       if (remote) {
@@ -198,7 +201,11 @@ export function createSessionState({
       const queueStore = journal.sessionQueue;
       const queued = queueStore ? await queueStore.findByRequestId(requestId) : undefined;
       if (!queued || !queueStore) {
-        const preClaim = preClaimInFlight.get(requestId);
+        const preClaim = preClaimInFlight.getForCaller(
+          requestId,
+          preClaimCaller?.owner ?? { ownerKind: 'admin' },
+          preClaimCaller?.allowedSessionId,
+        );
         if (!preClaim) throw error;
         await verifyShareableSession(preClaim.sessionId);
         return {

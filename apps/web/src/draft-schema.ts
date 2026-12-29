@@ -83,6 +83,8 @@ export interface PendingReconcileRecord {
   requestId: string;
   at: number;
   textPreview?: string;
+  state?: 'submitted' | 'unknown';
+  errorMessage?: string;
 }
 
 export interface Draft {
@@ -224,10 +226,18 @@ export function parsePendingReconcile(input: unknown): PendingReconcileRecord | 
     typeof candidate.textPreview === 'string' && candidate.textPreview.trim()
       ? candidate.textPreview.trim().slice(0, 120)
       : undefined;
+  const state =
+    candidate.state === 'submitted' || candidate.state === 'unknown' ? candidate.state : undefined;
+  const errorMessage =
+    typeof candidate.errorMessage === 'string' && candidate.errorMessage.trim()
+      ? candidate.errorMessage.trim().slice(0, 300)
+      : undefined;
   return {
     requestId,
     at,
     ...(textPreview ? { textPreview } : {}),
+    ...(state ? { state } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
   };
 }
 
