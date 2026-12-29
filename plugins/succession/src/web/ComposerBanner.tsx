@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import { SuccessionClient } from '../client.ts';
 import type { SuccessionProposal } from '../model.ts';
+import { actionErrorNote, extractErrorCode, failureNote } from './history.ts';
 
 export interface ComposerBannerProps {
   host: PierWebPluginHost;
@@ -37,24 +38,58 @@ export function ComposerBanner({ host, sessionId, isEn, catalogRevision }: Compo
   const [errorText, setErrorText] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const load = useCallback(async () => {
-    try {
-      const client = new SuccessionClient(host);
-      const res = await client.listProposals({ sessionId, status: 'reminded', limit: 1 });
-      setRedirectTo(res.redirect?.targetSessionId ?? null);
-      setProposal(res.proposals[0] ?? null);
-      setErrorText(null);
-    } catch {
-      // Fail-silent on transient polling errors so the composer stays completely unaffected.
-    }
+  const mountedRef = useRef(true);
+  const activeSessionIdRef = useRef(sessionId);
+  const actionGenRef = useRef(0);
+  activeSessionIdRef.current = sessionId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeSessionIdRef.current = sessionId;
+    actionGenRef.current += 1;
+    setProposal(null);
+    setRedirectTo(null);
+    setBusyAction(null);
+    setErrorText(null);
+  }, [sessionId]);
+
+  const fetchLatest = useCallback(async () => {
+    const client = new SuccessionClient(host);
+    return client.listProposals({ sessionId, limit: 1 });
   }, [host, sessionId]);
 
   useEffect(() => {
-    void load();
-  }, [load, catalogRevision]);
+    let cancelled = false;
+    void fetchLatest()
+      .then((res) => {
+        if (cancelled || !mountedRef.current || activeSessionIdRef.current !== sessionId) return;
+        setRedirectTo(res.redirect?.targetSessionId ?? null);
+        const latest = res.proposals[0] ?? null;
+        setProposal(
+          latest && (latest.status === 'reminded' || latest.status === 'failed') ? latest : null,
+        );
+        setErrorText(null);
+      })
+      .catch((err) => {
+        if (cancelled || !mountedRef.current) return;
+        console.warn(
+          'Pier succession banner failed to load:',
+          extractErrorCode(err) ?? 'load_failed',
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchLatest, catalogRevision, sessionId]);
 
   useEffect(() => {
-    if (!proposal || !proposal.autoExecuteAt) return;
+    if (!proposal || proposal.status !== 'reminded' || !proposal.autoExecuteAt) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
     return () => window.clearInterval(id);
   }, [proposal]);
@@ -87,30 +122,105 @@ export function ComposerBanner({ host, sessionId, isEn, catalogRevision }: Compo
   if (!proposal) return null;
 
   const runAction = async (kind: 'execute' | 'snooze' | 'skip') => {
+    const capturedSessionId = sessionId;
+    const capturedGen = ++actionGenRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      activeSessionIdRef.current === capturedSessionId &&
+      actionGenRef.current === capturedGen;
+
     setBusyAction(kind);
     setErrorText(null);
     try {
       const client = new SuccessionClient(host);
       if (kind === 'execute') {
         const res = await client.executeProposal(proposal.id);
-        setProposal(null);
         host.refreshCatalog();
-        if (res.proposal.toSessionId) {
-          host.selectSession(res.proposal.toSessionId);
+        if (!isCurrent()) return;
+        const updated = res.proposal;
+        if (updated.status === 'completed') {
+          setProposal(null);
+          setRedirectTo(updated.toSessionId ?? null);
+          if (updated.toSessionId) {
+            host.selectSession(updated.toSessionId);
+          }
+        } else if (updated.status === 'failed') {
+          setProposal(updated);
+        } else {
+          setProposal(updated.status === 'reminded' ? updated : null);
         }
       } else if (kind === 'snooze') {
         await client.snoozeProposal(proposal.id, 240);
+        if (!isCurrent()) return;
         setProposal(null);
       } else {
         await client.skipProposal(proposal.id);
+        host.refreshCatalog();
+        if (!isCurrent()) return;
         setProposal(null);
       }
     } catch (err) {
-      setErrorText(err instanceof Error ? err.message : String(err));
+      if (!isCurrent()) return;
+      setErrorText(actionErrorNote(err, isEn));
     } finally {
-      setBusyAction(null);
+      if (isCurrent()) {
+        setBusyAction(null);
+      }
     }
   };
+
+  if (proposal.status === 'failed') {
+    return (
+      <div
+        className="psuc-banner psuc-banner-failed"
+        role="alert"
+        data-testid="succession-failed-banner"
+        data-error-code={proposal.errorCode ?? 'succession_failed'}
+      >
+        <div className="psuc-banner-main">
+          <span className="psuc-badge psuc-badge-danger">
+            {isEn ? 'Handover failed' : '换代失败'}
+          </span>
+          <div className="psuc-banner-copy">
+            <div className="psuc-banner-title" data-testid="succession-failed-reason">
+              {failureNote(proposal, isEn)}
+            </div>
+            {errorText && (
+              <div className="psuc-error" data-testid="succession-action-error">
+                {errorText}
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="psuc-banner-actions">
+          <button
+            type="button"
+            className="psuc-btn psuc-btn-primary"
+            disabled={busyAction !== null}
+            data-testid="succession-retry-failed"
+            onClick={() => void runAction('execute')}
+          >
+            {busyAction === 'execute'
+              ? isEn
+                ? 'Retrying…'
+                : '重试中…'
+              : isEn
+                ? 'Retry'
+                : '重试换代'}
+          </button>
+          <button
+            type="button"
+            className="psuc-btn psuc-btn-ghost"
+            disabled={busyAction !== null}
+            data-testid="succession-dismiss-failed"
+            onClick={() => void runAction('skip')}
+          >
+            {isEn ? 'Dismiss' : '知道了'}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const isAutoMode = proposal.profileMode === 'auto' && Boolean(proposal.autoExecuteAt);
 
@@ -137,7 +247,11 @@ export function ComposerBanner({ host, sessionId, isEn, catalogRevision }: Compo
               ))}
             </div>
           )}
-          {errorText && <div className="psuc-error">{errorText}</div>}
+          {errorText && (
+            <div className="psuc-error" data-testid="succession-action-error">
+              {errorText}
+            </div>
+          )}
         </div>
       </div>
       <div className="psuc-banner-actions">

@@ -1,7 +1,13 @@
 import { useState } from 'react';
 import type { SuccessionProposal } from '../model.ts';
 import type { SettingsPanelProps } from './SettingsPanel.tsx';
-import { historyDegradation, historyStatus, historyTime, triggerText } from './history.ts';
+import {
+  failureNote,
+  historyDegradation,
+  historyStatus,
+  historyTime,
+  triggerText,
+} from './history.ts';
 
 export function HistorySection({
   host,
@@ -37,7 +43,7 @@ export function HistorySection({
             ? 'psuc-badge-success'
             : 'psuc-neutral';
         const at = item.completedAt ?? item.updatedAt;
-        const target = item.toSessionId;
+        const target = item.status === 'completed' ? item.toSessionId : undefined;
         return (
           <div key={item.id} className="psuc-box psuc-record" data-testid="succession-history-item">
             <div className="psuc-head">
@@ -70,6 +76,9 @@ export function HistorySection({
               )}
             </div>
             {degraded && <div className="psuc-note">{degraded.note}</div>}
+            {item.status === 'failed' && (
+              <div className="psuc-note-danger">{failureNote(item, isEn)}</div>
+            )}
           </div>
         );
       })}

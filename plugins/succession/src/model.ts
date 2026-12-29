@@ -302,6 +302,7 @@ export interface SuccessionProposal {
   verificationReceipt?: SessionSuccessionVerificationReceipt;
   errorCode?: string;
   errorMessage?: string;
+  failureCount?: number;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;

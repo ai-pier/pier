@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type {
   PierPluginServerHost,
@@ -6,8 +7,32 @@ import type {
   SessionSuccessionTargetOverride,
   SessionSuccessionVerificationReceipt,
 } from '@ai-pier/core/plugin';
-import type { SuccessionProposal } from './model.ts';
+import type { SuccessionProposal, SuccessionProposalStatus } from './model.ts';
+import { isManuallyResumableProposal } from './store-helpers.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
+
+function extractCreatedSessionId(error: unknown): string | undefined {
+  if (!(error instanceof PierError) || !error.details || typeof error.details !== 'object') {
+    return undefined;
+  }
+  const raw = (error.details as Record<string, unknown>).createdSessionId;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+/**
+ * Strictly trust ONLY the authoritative `creationConfirmedFailed: true` fact attached
+ * by the succession adapter after verifying SendJournal reconciled the create op as `failed`.
+ * Never infer creation failure from non-authoritative 4xx/404 errors (e.g. archived matter).
+ */
+function isCreationConfirmedFailed(error: unknown, rawErrorCode: string): boolean {
+  if (rawErrorCode === 'delivery_unknown') return false;
+  return Boolean(
+    error instanceof PierError &&
+    error.details &&
+    typeof error.details === 'object' &&
+    (error.details as Record<string, unknown>).creationConfirmedFailed === true,
+  );
+}
 
 export async function verifySuccessionSafe(
   host: PierPluginServerHost,
@@ -63,15 +88,48 @@ export async function executeSuccessionProposal(
   opts: ExecuteProposalOptions,
 ): Promise<SuccessionProposal> {
   const { store, host, now, executingIds, armNextTimer } = deps;
+  if (proposal.status === 'completed') {
+    return proposal;
+  }
   if (executingIds.has(proposal.id)) {
     return (await store.getProposal(proposal.id)) ?? proposal;
   }
-  const claimed = await store.claimProposalForExecution(proposal.id, [
-    'reminded',
-    'snoozed',
-    'failed',
-  ]);
+  if (proposal.status === 'skipped' && !isManuallyResumableProposal(proposal)) {
+    throw new PierError('invalid_proposal_state', '已跳过的普通换代提案无法直接执行。', 409);
+  }
+  const [latestBeforeClaim] = await store.listProposals({
+    sessionId: proposal.sessionId,
+    limit: 1,
+  });
+  if (latestBeforeClaim && latestBeforeClaim.id !== proposal.id) {
+    throw new PierError('invalid_proposal_state', '存在更新的提案，无法执行历史提案。', 409);
+  }
+  // CAS claim against live DB status, outer NOT EXISTS latest guard, and executionRequestId:
+  // - Stale 'reminded'/'snoozed' snapshots can NEVER claim a row that already transitioned to 'failed'.
+  // - Superseded proposals of ANY status ('reminded'/'snoozed'/'failed'/'skipped') can NEVER be claimed.
+  // - Manual resume of a 'skipped' proposal carrying an unsettled creation fact claims strictly 'skipped'
+  //   without rotating executionRequestId.
+  // - Explicit retries of a 'failed' proposal rotate executionRequestId in SQL ONLY when to_session_id IS NULL
+  //   and error_code <> 'delivery_unknown'.
+  const expectedStatuses: readonly SuccessionProposalStatus[] =
+    proposal.status === 'failed'
+      ? ['failed']
+      : proposal.status === 'skipped'
+        ? ['skipped']
+        : ['reminded', 'snoozed'];
+  const claimed = await store.claimProposalForExecution(proposal.id, expectedStatuses, {
+    nowIso: new Date(now()).toISOString(),
+    expectedExecutionRequestId: proposal.executionRequestId,
+    ...(proposal.status === 'failed' && { resetExecutionRequestId: randomUUID() }),
+  });
   if (!claimed) {
+    const [latestAfterClaim] = await store.listProposals({
+      sessionId: proposal.sessionId,
+      limit: 1,
+    });
+    if (latestAfterClaim && latestAfterClaim.id !== proposal.id) {
+      throw new PierError('invalid_proposal_state', '存在更新的提案，无法执行历史提案。', 409);
+    }
     return (await store.getProposal(proposal.id)) ?? proposal;
   }
 
@@ -85,8 +143,12 @@ export async function executeSuccessionProposal(
     let freshHealth: SessionHealthSnapshot | undefined;
     try {
       freshHealth = await host.readSessionHealth?.(claimed.sessionId);
-    } catch {
-      // Fail-safe: transient health read failure must not block cutover.
+    } catch (error) {
+      host.log('warn', 'pier.succession.pre_execute_health_failed', {
+        proposalId: claimed.id,
+        sessionId: claimed.sessionId,
+        code: error instanceof PierError ? error.code : 'health_read_failed',
+      });
     }
     const externalInputObserved =
       claimed.healthSnapshot?.externalInputObserved === true ||
@@ -119,6 +181,7 @@ export async function executeSuccessionProposal(
       result.degradedReason,
     );
 
+    const completedAt = new Date(now()).toISOString();
     const completed = await store.updateProposal(claimed.id, {
       status: 'completed',
       toSessionId: result.toSessionId,
@@ -134,7 +197,8 @@ export async function executeSuccessionProposal(
       ...(receipt && { verificationReceipt: receipt }),
       errorCode: null,
       errorMessage: null,
-      completedAt: new Date(now()).toISOString(),
+      updatedAt: completedAt,
+      completedAt,
     });
 
     host.emitPluginEvent({
@@ -161,17 +225,37 @@ export async function executeSuccessionProposal(
     await armNextTimer();
     return completed ?? claimed;
   } catch (error) {
-    const errorCode = error instanceof PierError ? error.code : 'succession_failed';
+    const rawErrorCode = error instanceof PierError ? error.code : 'succession_failed';
     const errorMessage = error instanceof Error ? error.message : String(error);
+    const createdSessionId = extractCreatedSessionId(error) ?? claimed.toSessionId;
+    // Keep `delivery_unknown` while creation outcome remains unconfirmed (e.g. transient 503/timeout),
+    // but honor authoritative terminal creation failure (e.g. SendJournal reconciled `failed/create_unsupported`)
+    // so subsequent retries can safely rotate executionRequestId and recover.
+    const errorCode =
+      !createdSessionId &&
+      claimed.errorCode === 'delivery_unknown' &&
+      !isCreationConfirmedFailed(error, rawErrorCode)
+        ? 'delivery_unknown'
+        : rawErrorCode;
+    const prevCode = (claimed.errorCode ?? '').trim().toLowerCase();
+    const nextCode = errorCode.trim().toLowerCase();
+    const nextFailureCount =
+      prevCode && prevCode === nextCode ? (claimed.failureCount ?? 0) + 1 : 1;
+    const failedAt = new Date(now()).toISOString();
     const failed = await store.updateProposal(claimed.id, {
       status: 'failed',
+      ...(createdSessionId && { toSessionId: createdSessionId }),
       errorCode,
       errorMessage,
+      failureCount: nextFailureCount,
+      updatedAt: failedAt,
+      completedAt: failedAt,
     });
     host.log('warn', 'pier.succession.execute_failed', {
       proposalId: claimed.id,
       sessionId: claimed.sessionId,
       code: errorCode,
+      failureCount: nextFailureCount,
     });
     host.notifyWorkspaceChange();
     return failed ?? claimed;
