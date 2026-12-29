@@ -4,6 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/pro
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { precompressBuildOutput } from './build-compress.mjs';
+import { emitMachineReadableDocs } from './build-llms.mjs';
 import { BUILTIN_DOC_SOURCES, loadDocsOverlay } from './build-overlay.mjs';
 import { collectStaticModulePreloads, normalizeBase } from './build-preload.mjs';
 import { buildPwaAssets } from './build-pwa.mjs';
@@ -127,6 +128,7 @@ try {
       await writeFile(staging + '/docs-overlay.json', JSON.stringify(docsOverlay.manifest));
     }
     await writeFile(staging + '/docs-bundle.json', JSON.stringify(docsBundle));
+    await emitMachineReadableDocs({ staging, basePrefix, docsBundle, docsOverlay });
 
     const baseMeta = [
       `<meta name="pier-base" content="${basePrefix}" />`,

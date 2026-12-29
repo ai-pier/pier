@@ -143,6 +143,17 @@ Single-plugin startup failures are isolated automatically without crashing `pier
 
 On CLI workspaces, administrators can also manage bundled plugins in **Plugins**. After changing the installed set, restart the daemon, refresh the browser and reconnect MCP. Plugin-specific settings are available under **Configure** when the active plugin provides them.
 
+### Build a custom WorkspaceView ADE plugin
+
+When the user asks to create a custom dashboard, themed view, or zero-backend `WorkspaceView` plugin, scaffold the standard 5-file template directly via CLI instead of hand-writing boilerplate:
+
+```sh
+pier plugin init <dir> --template workspace-view [--id <id>] [--title <title>] [--json]
+cd <dir> && npm install && npm run build && pier plugin add ./ && pier restart --yes
+```
+
+After restarting the daemon and refreshing the workbench, open the new view from the left rail (if all 3 primary left-rail slots are occupied, open it from the bottom-left **More / 更多** menu or via `⌘K`).
+
 ## 4. MCP vs. CLI Selection & Assisted Configuration
 
 - Prefer available MCP tools for session operations.

@@ -317,12 +317,18 @@ const workspace = await new MattersClient(client).mattersWorkspace();
 
 ### 4. 纯前端自定义 WorkspaceView 完整可构建 Starter 模板（5 文件）
 
-无需编写任何后端代码，仅需以下 5 个文件即可直接 `npm install && npm run build` 并在本地安装运行：
+无需编写任何后端代码，直接运行 CLI 一键脚手架即可生成完整 5 文件项目（也支持无浏览器 Agent 直接拉取文档站的机器可读入口 `/llms.txt` 与 `/docs/plugins.md`）：
 
-- `package.json`：标准 ESM 入口 `"exports": "./index.js"`、完整依赖与 `esbuild` 打包脚本（含 `--jsx=automatic` 与独立 CSS 打包）
+```sh
+pier plugin init ./my-studio-board --template workspace-view
+```
+
+生成目录包含以下 5 个核心文件（另附 `.gitignore`），可直接 `npm install && npm run build` 并在本地安装运行：
+
+- `package.json`：标准 ESM 入口 `"exports": "./index.js"`、完整依赖与开启 `--minify --define:process.env.NODE_ENV='"production"'` 的 `esbuild` 生产打包脚本（避免未压缩开发态 React 导致产物膨胀至 ~11 MB）
 - `tsconfig.json`：独立 JSX 与 NodeNext 类型检查配置
 - `index.js`：真实 `PierPlugin v1` 清单入口，使用 `fileURLToPath(new URL(..., import.meta.url))` 导出绝对路径 `entryFile` / `cssFile`
-- `src/style.css`：首行 `@import '@ai-pier/react/primitives.css';` 保证独立插件样式完整自包含
+- `src/style.css`：首行 `@import '@ai-pier/react/primitives.css';` 保证独立插件样式完整自包含，并为 `<PierLeadQuickDock>` 容器设置 `flex-shrink: 0` 防止 390px 窄屏纵向挤压裁切
 - `src/web.tsx`：完整交互示例（点击卡片/Dock 统一自动标已读 + `<PierSessionOverlay>` 默认原生提问卡 + `expectedRevision` 409 冲突合并重试 + `readSessionDailyActivity` 按日完成统计）
 
 ```json
@@ -342,12 +348,12 @@ const workspace = await new MattersClient(client).mattersWorkspace();
   "devDependencies": {
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.27.0",
     "typescript": "^5.8.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --jsx=automatic --outfile=dist/web.js && esbuild src/style.css --bundle --outfile=dist/style.css"
+    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --jsx=automatic --minify --define:process.env.NODE_ENV='\"production\"' --outfile=dist/web.js && esbuild src/style.css --bundle --minify --outfile=dist/style.css"
   }
 }
 ```
@@ -389,15 +395,25 @@ export default {
 @import '@ai-pier/react/primitives.css';
 
 .studio-board-root {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
   padding: 16px;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-x: hidden;
   --pier-hud-radius-md: 14px;
+}
+
+/* 390px 窄屏 flex 布局下务必给 Dock 容器加 flex-shrink: 0，防止被纵向挤压裁切 */
+.studio-board-dock {
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .studio-board-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 10px;
 }
 ```
@@ -523,22 +539,24 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
 
   return (
     <div data-pier-hud="" data-pier-theme={ctx.theme} className="studio-board-root">
-      {/* 7) 移动端一键折叠 Dock + 拓扑能力感知降级 */}
-      <PierLeadQuickDock
-        entries={roster.entries}
-        counts={roster.counts}
-        topologyHasProvider={roster.topologyHasProvider}
-        topologyEmptyReason={roster.topologyEmptyReason}
-        selectedSessionId={activeId ?? undefined}
-        collapsible
-        collapsed={collapsed}
-        onCollapsedChange={handleCollapsedChange}
-        onSelectSession={openSession}
-        onMarkRead={(id) => roster.markRead(id)}
-        onMarkAllRead={(ids) => roster.markAllRead(ids)}
-        locale={ctx.locale}
-        theme={ctx.theme}
-      />
+      {/* 7) 移动端一键折叠 Dock + 拓扑能力感知降级（外层 .studio-board-dock 设 flex-shrink: 0 防 390px 窄屏裁切） */}
+      <div className="studio-board-dock">
+        <PierLeadQuickDock
+          entries={roster.entries}
+          counts={roster.counts}
+          topologyHasProvider={roster.topologyHasProvider}
+          topologyEmptyReason={roster.topologyEmptyReason}
+          selectedSessionId={activeId ?? undefined}
+          collapsible
+          collapsed={collapsed}
+          onCollapsedChange={handleCollapsedChange}
+          onSelectSession={openSession}
+          onMarkRead={(id) => roster.markRead(id)}
+          onMarkAllRead={(ids) => roster.markAllRead(ids)}
+          locale={ctx.locale}
+          theme={ctx.theme}
+        />
+      </div>
 
       {/* 8) 近 14 天完成统计摘要 */}
       {daily ? (
@@ -623,13 +641,17 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-本地构建与安装调试命令：
+本地构建、安装与重载命令：
 
 ```bash
 npm install && npm run build
 pier plugin add ./
-pier connect --restart
+pier restart --yes   # 或 pier connect --restart
 ```
+
+- **重启生效**：`pier plugin add ./` 仅登记本地插件，带 `web`/`server` 资源的插件必须重启守护进程（`pier restart --yes` 或 `pier connect --restart`）并刷新工作台后才会加载。
+- **左栏槽位规则**：左栏 `primary` 主视图区最多展示 **3** 个槽位；当主槽占满时，新注册的视图会自动收纳至左下角「**更多 / More**」菜单，也可随时通过 `⌘K` / `Ctrl+K` 命令面板直达。
+- **窄屏布局提示**：在 `display: flex; flex-direction: column` 根容器下，务必为 `<PierLeadQuickDock>` 外层包裹容器设置 `flex-shrink: 0`，避免在 390px 移动端窄屏下发生纵向裁切。
 
 > **关键防坑提示**：务必将 `<PierSessionOverlay />` 挂载在视图根组件（如上例 `StudioBoardApp` 顶层），**不要**挂在会随 `roster.entries` 快照排序重排或筛选切换而被卸载的子卡片组件内部；否则会话状态变化触发卡片重排时，浮层会意外销毁并丢失草稿输入与返回栈状态。
 
