@@ -197,6 +197,13 @@ const failureReasons = new Map<string, [string, string]>([
     ],
   ],
   [
+    'delivery_unknown',
+    [
+      '接班主控创建结果尚未确认，为避免重复创建请稍后重试核验或先忽略此提示。',
+      'Successor creation outcome is unconfirmed. Retry to reconcile without creating a duplicate, or dismiss this notice.',
+    ],
+  ],
+  [
     'upstream_error',
     [
       '上游服务返回异常，请稍后重试。',

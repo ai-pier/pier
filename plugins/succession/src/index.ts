@@ -18,6 +18,7 @@ export {
   resolveSuccessionDataDir,
   successionDatabaseFile,
 } from './store-sqlite.ts';
+export { isResumableFailedProposal } from './store-helpers.ts';
 export { PostgresSuccessionStore } from './store-postgres.ts';
 export type { SuccessionStoreLike } from './store-types.ts';
 export { SuccessionEngine } from './engine.ts';

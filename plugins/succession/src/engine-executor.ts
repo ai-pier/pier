@@ -182,9 +182,15 @@ export async function executeSuccessionProposal(
     await armNextTimer();
     return completed ?? claimed;
   } catch (error) {
-    const errorCode = error instanceof PierError ? error.code : 'succession_failed';
+    const rawErrorCode = error instanceof PierError ? error.code : 'succession_failed';
     const errorMessage = error instanceof Error ? error.message : String(error);
     const createdSessionId = extractCreatedSessionId(error) ?? claimed.toSessionId;
+    // Never downgrade an unconfirmed `delivery_unknown` into a rotatable error while
+    // `createdSessionId` is still unresolved (e.g. transient 503 during reconciliation).
+    const errorCode =
+      !createdSessionId && claimed.errorCode === 'delivery_unknown'
+        ? 'delivery_unknown'
+        : rawErrorCode;
     const prevCode = (claimed.errorCode ?? '').trim().toLowerCase();
     const nextCode = errorCode.trim().toLowerCase();
     const nextFailureCount =

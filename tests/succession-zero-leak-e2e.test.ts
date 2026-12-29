@@ -1201,3 +1201,142 @@ test('P0-A & P0-B Daemon adversarial: backoff-expired auto-evaluation reuses fai
     'P0-B retry after post-crash readSession 503 must call createSession strictly once',
   );
 });
+
+test('R3 P0 Daemon adversarial: manual triggerSession after delivery_unknown reuses proposal/requestId (creates === 1), while create_unsupported still recovers cleanly', async (t) => {
+  const { deterministicUuid } = await import('../plugins/matters/src/succession-adapter.ts');
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r3-delivery-unknown-'));
+  const mock = new SuccessionMockAdapter();
+  let createCountUnknown = 0;
+  let createCountUnsupported = 0;
+  let lostReceiptSessionId: string | undefined;
+  let failCreateUnsupportedOnce = true;
+
+  const origCreate = mock.create.bind(mock);
+  mock.create = async (cwd, text) => {
+    if (text.includes('R3 Unknown Track')) {
+      createCountUnknown += 1;
+      const created = await origCreate(cwd, text);
+      lostReceiptSessionId = created.nativeId;
+      // Simulate receipt loss right after native creation committed on disk!
+      throw new PierError('delivery_unknown', 'create receipt lost after native commit', 502);
+    }
+    if (text.includes('R3 Unsupported Track')) {
+      if (failCreateUnsupportedOnce) {
+        failCreateUnsupportedOnce = false;
+        throw new PierError('create_unsupported', 'source temporarily rejects create', 409);
+      }
+      createCountUnsupported += 1;
+      return origCreate(cwd, text);
+    }
+    return origCreate(cwd, text);
+  };
+  mock.seed('coord-r3-unknown', dir, 'R3 Unknown Coord');
+  mock.seed('coord-r3-unsupported', dir, 'R3 Unsupported Coord');
+
+  const service = new PierService([{ adapter: mock, source: dir }], () => true);
+  const journal = new SendJournal(dir);
+  const app = buildServer({
+    service,
+    journal,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl, token: journal.token });
+  const matters = new MattersClient(client);
+  const succession = new SuccessionClient(client);
+
+  t.after(async () => {
+    await app.close();
+    journal.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const listed = (await service.list()).sessions;
+  const unknownCoordId = listed.find((s) => s.nativeId === 'coord-r3-unknown')!.id;
+  const unsupportedCoordId = listed.find((s) => s.nativeId === 'coord-r3-unsupported')!.id;
+
+  const mUnknown = await matters.createMatter({ title: 'R3 Unknown Track' });
+  await matters.assignSessionMatter(mUnknown.id, {
+    sessionId: unknownCoordId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  const mUnsupported = await matters.createMatter({ title: 'R3 Unsupported Track' });
+  await matters.assignSessionMatter(mUnsupported.id, {
+    sessionId: unsupportedCoordId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+
+  // 1. First manual triggerSession: native create succeeds (1), receipt lost -> failed/delivery_unknown
+  const first = await succession.triggerSession(unknownCoordId, { distillBeforeCutover: false });
+  assert.equal(first.proposal.status, 'failed');
+  assert.equal(first.proposal.errorCode, 'delivery_unknown');
+  assert.equal(first.proposal.toSessionId, undefined);
+  assert.equal(createCountUnknown, 1);
+  assert.ok(lostReceiptSessionId);
+
+  // 2. Second manual triggerSession while journal is still unknown: MUST reuse same proposal & requestId, creates stays 1!
+  const second = await succession.triggerSession(unknownCoordId, { distillBeforeCutover: false });
+  assert.equal(second.proposal.id, first.proposal.id);
+  assert.equal(second.proposal.executionRequestId, first.proposal.executionRequestId);
+  assert.equal(second.proposal.status, 'failed');
+  assert.equal(second.proposal.errorCode, 'delivery_unknown');
+  assert.equal(
+    createCountUnknown,
+    1,
+    'repeated manual triggerSession after delivery_unknown must NEVER create a second session',
+  );
+
+  // 3. Reconcile the lost create receipt in SendJournal -> third manual triggerSession finishes handover with creates === 1!
+  const publicSuccessorId = (await service.list()).sessions.find(
+    (s) => s.nativeId === lostReceiptSessionId,
+  )!.id;
+  const createReqId = deterministicUuid(
+    `succession-create:${first.proposal.executionRequestId}:${unknownCoordId}`,
+  );
+  assert.equal(
+    journal.reconcileOperation(createReqId, {
+      state: 'completed',
+      receipt: {
+        nativeId: lostReceiptSessionId!,
+        sessionId: publicSuccessorId,
+        turnId: 'turn-create-1',
+      },
+    }),
+    true,
+    'journal must reconcile unknown create operation to completed',
+  );
+
+  const third = await succession.triggerSession(unknownCoordId, { distillBeforeCutover: false });
+  assert.equal(third.proposal.id, first.proposal.id);
+  assert.equal(third.proposal.executionRequestId, first.proposal.executionRequestId);
+  assert.equal(third.proposal.status, 'completed');
+  assert.equal(third.proposal.toSessionId, publicSuccessorId);
+  assert.equal(third.proposal.verificationReceipt?.ok, true);
+  assert.equal(
+    createCountUnknown,
+    1,
+    'reconciled manual triggerSession must strictly keep creates === 1',
+  );
+
+  // 4. Genuine creation failure (create_unsupported): manual triggerSession creates fresh attempt & completes cleanly
+  const failU = await succession.triggerSession(unsupportedCoordId, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(failU.proposal.status, 'failed');
+  assert.equal(failU.proposal.errorCode, 'create_unsupported');
+  assert.equal(createCountUnsupported, 0);
+
+  const retryU = await succession.triggerSession(unsupportedCoordId, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(retryU.proposal.status, 'completed');
+  assert.notEqual(retryU.proposal.id, failU.proposal.id);
+  assert.notEqual(retryU.proposal.executionRequestId, failU.proposal.executionRequestId);
+  assert.equal(retryU.proposal.verificationReceipt?.ok, true);
+  assert.equal(createCountUnsupported, 1);
+});

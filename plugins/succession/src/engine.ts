@@ -28,6 +28,7 @@ import type {
   SuccessionProposal,
   TriggerSuccessionInput,
 } from './model.ts';
+import { isResumableFailedProposal } from './store-helpers.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
 import { evaluateAutoCutoverGate } from './strategy.ts';
 
@@ -482,7 +483,7 @@ export class SuccessionEngine {
     let resumableFailed: SuccessionProposal | undefined;
     if (!existing) {
       const [latest] = await this.store.listProposals({ sessionId, limit: 1 });
-      if (latest?.status === 'failed' && latest.toSessionId) {
+      if (latest && isResumableFailedProposal(latest)) {
         resumableFailed = latest;
       }
     }

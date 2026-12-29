@@ -235,6 +235,7 @@ test('failureNote formats known handover error codes in ZH/EN and never leaks st
     ['pier_mcp_unavailable', 'Pier MCP', 'Pier MCP'],
     ['succession_create_failed', '创建新一代主控', 'next-generation'],
     ['permission_mode_unavailable', '权限模式', 'permission mode'],
+    ['delivery_unknown', '尚未确认', 'unconfirmed'],
     ['rate_limited', '限流', 'rate limit'],
     ['timeout', '超时', 'timed out'],
   ] as const) {

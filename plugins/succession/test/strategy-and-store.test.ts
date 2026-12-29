@@ -24,6 +24,7 @@ import {
   evaluateAutoCutoverGate,
   evaluateRetirementThresholds,
   evaluateSessionFailureBackoff,
+  isResumableFailedProposal,
   resolveSuccessionProfile,
   type SuccessionStoreLike,
 } from '../src/index.ts';
@@ -1380,4 +1381,182 @@ test('Legacy SQLite & PGlite migration deduplicates historical active proposals 
   assert.equal((await migratedPg.getProposal('new-reminded'))?.status, 'reminded');
   assert.equal((await migratedPg.getProposal('old-reminded'))?.status, 'cancelled');
   assert.equal((await migratedPg.getProposal('legacy-failed'))?.failureCount, 1);
+});
+
+test('R3 P0 (SQLite + PGlite): manual triggerSessionSuccession reuses failed/delivery_unknown in place (no requestId rotation) while rotating genuine create_unsupported failures', async (t) => {
+  // Single source of truth predicate checks
+  assert.equal(isResumableFailedProposal(undefined), false);
+  assert.equal(
+    isResumableFailedProposal({ status: 'failed', errorCode: 'delivery_unknown' }),
+    true,
+  );
+  assert.equal(
+    isResumableFailedProposal({
+      status: 'failed',
+      toSessionId: 'coord-2',
+      errorCode: 'db_busy',
+    }),
+    true,
+  );
+  assert.equal(
+    isResumableFailedProposal({ status: 'failed', errorCode: 'create_unsupported' }),
+    false,
+  );
+  assert.equal(isResumableFailedProposal({ status: 'completed', toSessionId: 'coord-2' }), false);
+
+  async function runManualTriggerSuite(label: string, store: SuccessionStoreLike) {
+    let fakeNow = 1_700_000_000_000;
+    let mode: 'delivery_unknown' | 'transient_after_unknown' | 'complete' | 'create_unsupported' =
+      'delivery_unknown';
+    const seenReqIds: string[] = [];
+
+    const host = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async listSessions() {
+        return { sessions: [], issues: [] };
+      },
+      async listSuccessionCandidates(): Promise<readonly SessionSuccessionCandidate[]> {
+        return [
+          {
+            sessionId: 'manual-unknown-s',
+            groupId: 'g-manual',
+            groupTitle: 'Manual Unknown',
+            isCutoverBlocked: false,
+            openWorkCount: 1,
+          },
+          {
+            sessionId: 'manual-unsupported-s',
+            groupId: 'g-unsupported',
+            groupTitle: 'Manual Unsupported',
+            isCutoverBlocked: false,
+            openWorkCount: 1,
+          },
+        ];
+      },
+      async executeSessionSuccession(input: {
+        fromSessionId: string;
+        groupId?: string;
+        requestId: string;
+      }) {
+        seenReqIds.push(input.requestId);
+        if (mode === 'delivery_unknown') {
+          throw new PierError('delivery_unknown', 'receipt lost after native create', 502);
+        }
+        if (mode === 'transient_after_unknown') {
+          throw new PierError('db_busy', 'transient reconcile error', 503);
+        }
+        if (mode === 'create_unsupported') {
+          throw new PierError('create_unsupported', 'runtime create disabled', 409);
+        }
+        return {
+          fromSessionId: input.fromSessionId,
+          toSessionId: `${input.fromSessionId}-gen2`,
+          groupId: input.groupId ?? 'g-manual',
+          distilled: false,
+          transferredWorkCount: 1,
+        };
+      },
+      async verifySessionSuccession(input: { fromSessionId: string; toSessionId: string }) {
+        return {
+          fromSessionId: input.fromSessionId,
+          toSessionId: input.toSessionId,
+          verifiedAt: new Date(fakeNow).toISOString(),
+          ok: true,
+          checks: [],
+        };
+      },
+    } as unknown as PierPluginServerHost;
+
+    const engine = new SuccessionEngine(store, host, { sweepIntervalMs: 0, now: () => fakeNow });
+    await engine.start();
+
+    // 1. First manual trigger hits delivery_unknown -> failed with toSessionId undefined
+    const p1 = await engine.triggerSessionSuccession('manual-unknown-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(p1.status, 'failed');
+    assert.equal(p1.errorCode, 'delivery_unknown');
+    assert.equal(p1.toSessionId, undefined);
+    const origReqId = p1.executionRequestId;
+
+    // 2. Second manual trigger hits transient 503 during reconcile -> MUST reuse p1 & origReqId AND preserve delivery_unknown!
+    mode = 'transient_after_unknown';
+    fakeNow += 10_000;
+    const p2 = await engine.triggerSessionSuccession('manual-unknown-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(
+      p2.id,
+      p1.id,
+      `[${label}] manual trigger after delivery_unknown must reuse same proposal`,
+    );
+    assert.equal(p2.executionRequestId, origReqId, `[${label}] must preserve executionRequestId`);
+    assert.equal(
+      p2.errorCode,
+      'delivery_unknown',
+      `[${label}] must not downgrade delivery_unknown`,
+    );
+
+    // 3. Third manual trigger succeeds -> still same proposal & origReqId!
+    mode = 'complete';
+    fakeNow += 10_000;
+    const p3 = await engine.triggerSessionSuccession('manual-unknown-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(p3.id, p1.id);
+    assert.equal(p3.status, 'completed');
+    assert.equal(p3.toSessionId, 'manual-unknown-s-gen2');
+    assert.deepEqual(
+      seenReqIds.slice(0, 3),
+      [origReqId, origReqId, origReqId],
+      `[${label}] all 3 manual trigger attempts for delivery_unknown must share original executionRequestId`,
+    );
+
+    // 4. Genuine creation failure (create_unsupported) -> subsequent manual trigger creates a fresh proposal with new requestId and completes
+    mode = 'create_unsupported';
+    const failUnsupported = await engine.triggerSessionSuccession('manual-unsupported-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(failUnsupported.status, 'failed');
+    assert.equal(failUnsupported.errorCode, 'create_unsupported');
+
+    mode = 'complete';
+    fakeNow += 10_000;
+    const retryUnsupported = await engine.triggerSessionSuccession('manual-unsupported-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(retryUnsupported.status, 'completed');
+    assert.notEqual(
+      retryUnsupported.id,
+      failUnsupported.id,
+      `[${label}] genuine create_unsupported failure should allow fresh manual proposal`,
+    );
+    assert.notEqual(
+      retryUnsupported.executionRequestId,
+      failUnsupported.executionRequestId,
+      `[${label}] genuine create_unsupported retry must rotate executionRequestId`,
+    );
+
+    engine.close();
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r3-manual-'));
+  const sqliteStore = new SqliteSuccessionStore(dir);
+  const pg = new PGlite();
+  const pgStore = new PostgresSuccessionStore(createPgliteDb(pg));
+  await pgStore.init();
+
+  t.after(async () => {
+    sqliteStore.close();
+    await pgStore.close();
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await runManualTriggerSuite('sqlite', sqliteStore);
+  await runManualTriggerSuite('pglite', pgStore);
 });

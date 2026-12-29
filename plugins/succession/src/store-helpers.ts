@@ -101,6 +101,21 @@ export function mergePolicyPatch(
   };
 }
 
+/**
+ * Single source of truth for whether a `failed` proposal must be resumed in place
+ * (preserving its `id` and `executionRequestId`) instead of creating a new proposal
+ * or rotating `executionRequestId`:
+ * - `toSessionId` is already persisted (successor was created; only handover remains), OR
+ * - `errorCode === 'delivery_unknown'` (creation outcome is unconfirmed; retrying with
+ *   a new requestId could create a duplicate successor).
+ */
+export function isResumableFailedProposal(
+  proposal: Pick<SuccessionProposal, 'status' | 'toSessionId' | 'errorCode'> | undefined,
+): boolean {
+  if (!proposal || proposal.status !== 'failed') return false;
+  return Boolean(proposal.toSessionId) || proposal.errorCode === 'delivery_unknown';
+}
+
 export function mapProposalRow(row: ProposalRow): SuccessionProposal {
   const failureCount =
     row.failure_count !== null && row.failure_count !== undefined

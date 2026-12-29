@@ -11,6 +11,7 @@ import {
   type SuccessionProposalStatus,
 } from './model.ts';
 import {
+  isResumableFailedProposal,
   mapProposalRow,
   mergePolicyPatch,
   parseJsonSafe,
@@ -352,10 +353,7 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
       // reopen it in place (preserving id, executionRequestId, toSessionId, and failureCount)
       // instead of creating a new proposal that would trigger a second createSession!
       const latest = recent[0];
-      if (
-        latest?.status === 'failed' &&
-        (latest.toSessionId || latest.errorCode === 'delivery_unknown')
-      ) {
+      if (latest && isResumableFailedProposal(latest)) {
         const now = input.createdAt ?? new Date().toISOString();
         const reopened = this.db
           .prepare(
