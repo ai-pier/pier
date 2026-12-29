@@ -16,6 +16,7 @@ import { TriageQueueRunner } from './triage-queue.ts';
 export interface BriefingServiceOptions {
   digestTimeoutMs?: number;
   onboardingBacklogMs?: number;
+  listSessionsTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -44,7 +45,13 @@ export class BriefingService {
       digestTimeoutMs: options.digestTimeoutMs,
       coordinatorMutex: this.coordinatorMutex,
     });
-    this.stateSync = new BriefingStateSynchronizer(host, store, this.now, DEFAULT_OWNER_ID);
+    this.stateSync = new BriefingStateSynchronizer(
+      host,
+      store,
+      this.now,
+      DEFAULT_OWNER_ID,
+      options.listSessionsTimeoutMs,
+    );
     this.triageQueue = new TriageQueueRunner(
       store,
       {
@@ -72,13 +79,7 @@ export class BriefingService {
         reconcileStaleDispatch: (info) =>
           ruleOps.reconcileStaleTriageDispatch(this.host, this.store, info),
         onQueueStateChanged: () => this.host.notifyWorkspaceChange(),
-        onError: (ownerId, coordinatorId, error) =>
-          this.logBackgroundError(
-            'pier.briefing.triage_queue_error',
-            ownerId,
-            coordinatorId,
-            error,
-          ),
+        onError: (o, c, e) => this.logBackgroundError('pier.briefing.triage_queue_error', o, c, e),
       },
       this.now,
     );
@@ -86,24 +87,11 @@ export class BriefingService {
       host,
       store,
       {
-        onInboxMessageQueued: (ownerId, coordinatorId) => {
-          void this.triageQueue.notifyEnqueued(ownerId, coordinatorId);
-        },
-        onCoordinatorTurnCompleted: (ownerId, coordinatorId, sessionId, turnId) => {
-          void this.digestRunner.notifyCoordinatorTurnCompleted(
-            ownerId,
-            coordinatorId,
-            sessionId,
-            turnId,
-          );
-        },
-        onCoordinatorTurnFailed: (ownerId, coordinatorId, sessionId, errorMessage) =>
-          this.digestRunner.notifyCoordinatorTurnFailed(
-            ownerId,
-            coordinatorId,
-            sessionId,
-            errorMessage,
-          ),
+        onInboxMessageQueued: (o, c) => void this.triageQueue.notifyEnqueued(o, c),
+        onCoordinatorTurnCompleted: (o, c, s, t) =>
+          void this.digestRunner.notifyCoordinatorTurnCompleted(o, c, s, t),
+        onCoordinatorTurnFailed: (o, c, s, m) =>
+          this.digestRunner.notifyCoordinatorTurnFailed(o, c, s, m),
         onQueueChanged: () => this.host.notifyWorkspaceChange(),
       },
       this.now,
@@ -111,12 +99,11 @@ export class BriefingService {
     this.scheduler = new BriefingScheduler(
       store,
       {
-        onTriggerDigest: async (ownerId, coordinatorId) => {
-          await this.triageQueue.flushNow(ownerId, coordinatorId);
+        onTriggerDigest: async (o, c) => {
+          await this.triageQueue.flushNow(o, c);
           this.host.notifyWorkspaceChange();
         },
-        onError: (ownerId, coordinatorId, error) =>
-          this.logBackgroundError('pier.briefing.scheduler_error', ownerId, coordinatorId, error),
+        onError: (o, c, e) => this.logBackgroundError('pier.briefing.scheduler_error', o, c, e),
       },
       this.now,
     );
@@ -173,18 +160,21 @@ export class BriefingService {
 
   async start(): Promise<void> {
     this.collector.start();
-    await this.stateSync.reconcileAllKnownOwners();
-    await this.triageQueue.start();
     await this.scheduler.start();
     this.host.registerAttentionProvider(async (ctx) => {
+      if (this.stateSync.isClosed()) return [];
       const ownerId = ctx.principal?.role === 'user' ? ctx.principal.id : DEFAULT_OWNER_ID;
       await this.stateSync.reconcileInboxState(ownerId);
+      if (this.stateSync.isClosed()) return [];
       return itemOps.buildActionNeededAttentionItems(
         this.store,
         ownerId,
         new Date(this.now()).toISOString(),
         ctx.sessionIds,
       );
+    });
+    this.stateSync.startColdStart(async () => {
+      await this.triageQueue.start();
     });
   }
 
@@ -193,10 +183,12 @@ export class BriefingService {
   }
 
   async close(): Promise<void> {
+    this.stateSync.close();
     this.scheduler.stop();
     this.triageQueue.stop();
     this.collector.stop();
     this.digestRunner.close();
+    await this.stateSync.drain();
     await this.store.close();
   }
 

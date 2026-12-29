@@ -3,6 +3,13 @@ import type { BriefingItem } from './model.ts';
 import type { BriefingStoreLike, ExpectedActiveItemTarget } from './store-schema.ts';
 
 const READ_CURSOR_CHUNK_SIZE = 200;
+const LIST_SESSIONS_TIMEOUT_MS = 2_000;
+const EMPTY_RECONCILE_RESULT: ReconcileInboxStateResult = {
+  resolvedByRead: 0,
+  resolvedByArchive: 0,
+  skippedQueueCount: 0,
+  changed: false,
+};
 
 export interface ReconcileInboxStateResult {
   resolvedByRead: number;
@@ -235,6 +242,10 @@ export class BriefingStateSynchronizer {
   private readonly store: BriefingStoreLike;
   private readonly now: () => number;
   private readonly defaultOwnerId: string;
+  private readonly listSessionsTimeoutMs: number;
+  private closed = false;
+  private readonly closeWaiters = new Set<() => void>();
+  private coldStartPromise: Promise<void> | null = null;
   private seq = 0;
   private readonly inFlight = new Map<
     string,
@@ -246,21 +257,79 @@ export class BriefingStateSynchronizer {
     store: BriefingStoreLike,
     now: () => number = Date.now,
     defaultOwnerId = 'admin',
+    listSessionsTimeoutMs = LIST_SESSIONS_TIMEOUT_MS,
   ) {
     this.host = host;
     this.store = store;
     this.now = now;
     this.defaultOwnerId = defaultOwnerId;
+    this.listSessionsTimeoutMs =
+      typeof listSessionsTimeoutMs === 'number' &&
+      Number.isFinite(listSessionsTimeoutMs) &&
+      listSessionsTimeoutMs > 0
+        ? Math.max(10, Math.trunc(listSessionsTimeoutMs))
+        : LIST_SESSIONS_TIMEOUT_MS;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const wake of this.closeWaiters) wake();
+    this.closeWaiters.clear();
+  }
+
+  async drain(): Promise<void> {
+    while (this.coldStartPromise || this.inFlight.size > 0) {
+      const pending: Promise<unknown>[] = [];
+      if (this.coldStartPromise) pending.push(this.coldStartPromise);
+      for (const entry of this.inFlight.values()) pending.push(entry.promise);
+      if (pending.length === 0) break;
+      await Promise.allSettled(pending);
+    }
+  }
+
+  startColdStart(afterReconcile: () => Promise<void>): void {
+    if (this.closed || this.coldStartPromise) return;
+    const task = (async () => {
+      try {
+        await this.reconcileAllKnownOwners();
+      } catch (err) {
+        if (!this.closed) {
+          this.host.log('warn', 'pier.briefing.cold_start_reconcile_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      if (this.closed) return;
+      try {
+        await afterReconcile();
+      } catch (err) {
+        if (!this.closed) {
+          this.host.log('warn', 'pier.briefing.cold_start_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    })();
+    const wrapped = task.finally(() => {
+      if (this.coldStartPromise === wrapped) this.coldStartPromise = null;
+    });
+    this.coldStartPromise = wrapped;
   }
 
   async reconcileInboxState(
     ownerId: string,
     options?: { notifyWorkspace?: boolean; requireFresh?: boolean },
   ): Promise<ReconcileInboxStateResult> {
+    if (this.closed) return { ...EMPTY_RECONCILE_RESULT };
     const requireFresh = Boolean(options?.requireFresh);
     const requestedAtSeq = requireFresh ? ++this.seq : 0;
 
     while (true) {
+      if (this.closed) return { ...EMPTY_RECONCILE_RESULT };
       const existing = this.inFlight.get(ownerId);
       if (existing) {
         if (!requireFresh || existing.startedAtSeq >= requestedAtSeq) {
@@ -282,9 +351,12 @@ export class BriefingStateSynchronizer {
   }
 
   async reconcileAllKnownOwners(): Promise<void> {
+    if (this.closed) return;
     const known = await this.store.listKnownOwners();
+    if (this.closed) return;
     const owners = [...new Set([this.defaultOwnerId, ...known])];
     for (const ownerId of owners) {
+      if (this.closed) return;
       await this.reconcileInboxState(ownerId, { notifyWorkspace: true });
     }
   }
@@ -293,9 +365,10 @@ export class BriefingStateSynchronizer {
     ownerId: string,
     notifyWorkspace: boolean,
   ): Promise<ReconcileInboxStateResult> {
+    if (this.closed) return { ...EMPTY_RECONCILE_RESULT };
     const sessionIds = await this.store.listActiveSessionIds(ownerId);
-    if (sessionIds.length === 0) {
-      return { resolvedByRead: 0, resolvedByArchive: 0, skippedQueueCount: 0, changed: false };
+    if (this.closed || sessionIds.length === 0) {
+      return { ...EMPTY_RECONCILE_RESULT };
     }
 
     const [cursors, sessionCatalog, activeItems] = await Promise.all([
@@ -304,8 +377,8 @@ export class BriefingStateSynchronizer {
       this.store.listActiveItemsBySessionIds(ownerId, sessionIds),
     ]);
 
-    if (activeItems.length === 0) {
-      return { resolvedByRead: 0, resolvedByArchive: 0, skippedQueueCount: 0, changed: false };
+    if (this.closed || activeItems.length === 0) {
+      return { ...EMPTY_RECONCILE_RESULT };
     }
 
     const archivedSessions = new Set<string>();
@@ -342,12 +415,14 @@ export class BriefingStateSynchronizer {
     let skippedQueueCount = 0;
 
     for (const [readAtIso, targets] of readTargetsByTimestamp) {
+      if (this.closed) return { ...EMPTY_RECONCILE_RESULT };
       const res = await this.store.resolveItemsByIds(ownerId, targets, 'session_read', readAtIso);
       resolvedByRead += res.resolved;
       skippedQueueCount += res.skippedQueue;
     }
 
     if (archivedTargets.length > 0) {
+      if (this.closed) return { ...EMPTY_RECONCILE_RESULT };
       const res = await this.store.resolveItemsByIds(
         ownerId,
         archivedTargets,
@@ -359,7 +434,7 @@ export class BriefingStateSynchronizer {
     }
 
     const changed = resolvedByRead > 0 || resolvedByArchive > 0 || skippedQueueCount > 0;
-    if (changed && notifyWorkspace) {
+    if (changed && notifyWorkspace && !this.closed) {
       this.host.notifyWorkspaceChange();
     }
     return { resolvedByRead, resolvedByArchive, skippedQueueCount, changed };
@@ -372,36 +447,97 @@ export class BriefingStateSynchronizer {
     if (!this.host.readSessionReadCursors || sessionIds.length === 0) return {};
     const merged: Record<string, string> = {};
     for (let i = 0; i < sessionIds.length; i += READ_CURSOR_CHUNK_SIZE) {
+      if (this.closed) return merged;
       const chunk = sessionIds.slice(i, i + READ_CURSOR_CHUNK_SIZE);
+      let onClose: (() => void) | undefined;
       try {
-        const res = await this.host.readSessionReadCursors({
+        const reqPromise = this.host.readSessionReadCursors({
           principalId: ownerId,
           sessionIds: chunk,
         });
+        let closedDuringCall = false;
+        void reqPromise.catch((err: unknown) => {
+          if (closedDuringCall) {
+            this.host.log('warn', 'pier.briefing.read_cursors_failed_after_close', {
+              ownerId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        });
+        const res = await Promise.race([
+          reqPromise,
+          new Promise<null>((resolve) => {
+            onClose = () => {
+              closedDuringCall = true;
+              resolve(null);
+            };
+            this.closeWaiters.add(onClose);
+          }),
+        ]);
+        if (this.closed) return merged;
         if (res && typeof res === 'object') {
           for (const [k, v] of Object.entries(res)) {
             if (typeof v === 'string') merged[k] = v;
           }
         }
       } catch (err) {
-        this.host.log('warn', 'pier.briefing.read_cursors_failed', {
-          ownerId,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        if (!this.closed) {
+          this.host.log('warn', 'pier.briefing.read_cursors_failed', {
+            ownerId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } finally {
+        if (onClose) this.closeWaiters.delete(onClose);
       }
     }
     return merged;
   }
 
   private async listSessionsSafe(): Promise<readonly { id: string; archived?: boolean }[] | null> {
+    if (this.closed) return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onClose: (() => void) | undefined;
+    let timedOut = false;
     try {
-      const list = await this.host.listSessions();
+      const listPromise = this.host.listSessions();
+      void listPromise.catch((err: unknown) => {
+        if (timedOut && !this.closed) {
+          this.host.log('warn', 'pier.briefing.reconcile_list_sessions_late_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+      const list = await Promise.race([
+        listPromise,
+        new Promise<null>((resolve) => {
+          onClose = () => resolve(null);
+          this.closeWaiters.add(onClose);
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve(null);
+          }, this.listSessionsTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (this.closed) return null;
+      if (timedOut || list === null) {
+        this.host.log('warn', 'pier.briefing.reconcile_list_sessions_timeout', {
+          timeoutMs: this.listSessionsTimeoutMs,
+        });
+        return null;
+      }
       return list.sessions;
     } catch (err) {
-      this.host.log('warn', 'pier.briefing.reconcile_list_sessions_failed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (!this.closed) {
+        this.host.log('warn', 'pier.briefing.reconcile_list_sessions_failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
       return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onClose) this.closeWaiters.delete(onClose);
     }
   }
 }

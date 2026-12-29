@@ -44,6 +44,7 @@ export { briefingTools } from './tools.ts';
 export interface BriefingPluginOptions {
   digestTimeoutMs?: number;
   onboardingBacklogMs?: number;
+  listSessionsTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -121,6 +122,7 @@ export function createBriefingPlugin(options: BriefingPluginOptions = {}): PierP
       const service = new BriefingService(host, store, {
         digestTimeoutMs,
         onboardingBacklogMs,
+        listSessionsTimeoutMs: options.listSessionsTimeoutMs,
         now: options.now,
       });
 

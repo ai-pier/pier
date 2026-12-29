@@ -5139,3 +5139,275 @@ test('Track 95D R1 adversarial regressions (SQLite + PGlite): P1-1..P1-7 & P1-9'
     );
   }
 });
+
+test('Track 95D P0 cold-start & shutdown hardening (SQLite + PGlite): hanging listSessions() never blocks start(), settles read cursors after timeout with warn log, and immediate close() drains in <200ms with 0 DB errors', async (t) => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  for (const driver of ['sqlite', 'pglite'] as const) {
+    const createFreshStore = async (suffix: string) => {
+      if (driver === 'sqlite') {
+        const dir = await mkdtemp(join(tmpdir(), `pier-briefing-p0-${suffix}-`));
+        t.after(() => rm(dir, { recursive: true, force: true }));
+        return new SqliteBriefingStore(dir);
+      }
+      const pg = new PGlite();
+      t.after(() => pg.close());
+      const pgStore = new PostgresBriefingStore(
+        createPgliteDbContext(pg, `pier_briefing_p0_${suffix}`),
+      );
+      await pgStore.init();
+      return pgStore;
+    };
+
+    // Scenario A: host.listSessions() hangs for 15s -> start() returns <500ms, timeout logs warn,
+    // read cursors still settle read items, and triageQueue.start() still schedules remaining unread items.
+    const storeA = await createFreshStore('hang');
+    const nowIso = new Date().toISOString();
+    const coordA = await storeA.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `p0-coord-a-${driver}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 60,
+      maxWaitSeconds: 120,
+      maxBatchSize: 10,
+    });
+    const readItem = await storeA.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coordA.id,
+        dedupeKey: `p0:read:${driver}`,
+        sessionId: 's-hang-read',
+        sessionTitle: 'Hang Read',
+        turnId: 'hr-1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Already read before boot',
+        summary: 'Already read before boot',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coordA.id,
+        sessionId: 's-hang-read',
+        turnId: 'hr-1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+    const unreadItem = await storeA.ingestInboxMessage(
+      {
+        ownerId: 'admin',
+        coordinatorId: coordA.id,
+        dedupeKey: `p0:unread:${driver}`,
+        sessionId: 's-hang-unread',
+        sessionTitle: 'Hang Unread',
+        turnId: 'hu-1',
+        source: 'lead_inbox',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'session_reply',
+        title: 'Still unread',
+        summary: 'Still unread',
+        triageStatus: 'queued',
+      },
+      {
+        ownerId: 'admin',
+        coordinatorId: coordA.id,
+        sessionId: 's-hang-unread',
+        turnId: 'hu-1',
+        availableAt: nowIso,
+        enqueuedAt: nowIso,
+      },
+    );
+
+    const readCursorIso = new Date(Date.parse(readItem.item.createdAt) + 5_000).toISOString();
+    const warnLogsA: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+    const hangTimers: Array<ReturnType<typeof setTimeout>> = [];
+    t.after(() => {
+      for (const h of hangTimers) clearTimeout(h);
+    });
+
+    const hostA = {
+      log(level: string, event: string, fields?: Record<string, unknown>) {
+        if (level === 'warn') warnLogsA.push({ event, fields });
+      },
+      notifyWorkspaceChange() {},
+      onEvent: () => () => {},
+      onHumanSend: () => () => {},
+      onHumanSendLifecycle: () => () => {},
+      registerAttentionProvider() {},
+      getRequestPrincipal: () => ({ id: 'admin', role: 'admin' as const }),
+      authorizeResource: async () => true,
+      authorizeSession: async () => true,
+      captureSubject: () => undefined,
+      listSessions() {
+        return new Promise<{ sessions: never[] }>((resolve) => {
+          const timer = setTimeout(() => resolve({ sessions: [] }), 15_000);
+          timer.unref?.();
+          hangTimers.push(timer);
+        });
+      },
+      listSessionsForRequest() {
+        return this.listSessions();
+      },
+      async readSessionReadCursors(options?: { sessionIds?: readonly string[] }) {
+        const out: Record<string, string> = {};
+        if (!options?.sessionIds || options.sessionIds.includes('s-hang-read')) {
+          out['s-hang-read'] = readCursorIso;
+        }
+        return out;
+      },
+    };
+
+    const serviceA = new BriefingService(
+      hostA as unknown as ConstructorParameters<typeof BriefingService>[0],
+      storeA,
+      { listSessionsTimeoutMs: 60 },
+    );
+
+    const startBeginA = performance.now();
+    await serviceA.start();
+    const startElapsedA = performance.now() - startBeginA;
+    assert.ok(
+      startElapsedA < 500,
+      `[${driver}] service.start() must return < 500ms even when listSessions() hangs (got ${startElapsedA.toFixed(1)}ms)`,
+    );
+
+    await serviceA.stateSync.drain();
+    const readAfterA = (await storeA.getItem('admin', readItem.item.id))!;
+    assert.equal(readAfterA.status, 'resolved');
+    assert.equal(readAfterA.resolvedBy, 'session_read');
+    const unreadAfterA = (await storeA.getItem('admin', unreadItem.item.id))!;
+    assert.equal(unreadAfterA.status, 'open');
+    assert.ok(
+      warnLogsA.some((l) => l.event === 'pier.briefing.reconcile_list_sessions_timeout'),
+      `[${driver}] Timed-out listSessions() must log pier.briefing.reconcile_list_sessions_timeout`,
+    );
+    assert.ok(
+      serviceA.triageQueue.activeTimerCount() >= 1,
+      `[${driver}] triageQueue.start() must still run and schedule unread items after listSessions timeout`,
+    );
+    await serviceA.close();
+
+    // Scenario B: immediate close() right after start() while listSessions() is hanging -> wakes closeWaiters in <200ms,
+    // 0 "database is not open" errors, 0 unhandled rejections, and post-close attentionProvider returns [].
+    const storeB = await createFreshStore('close');
+    const coordB = await storeB.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `p0-coord-b-${driver}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 60,
+      maxBatchSize: 10,
+    });
+    await storeB.ingestInboxMessage({
+      ownerId: 'admin',
+      coordinatorId: coordB.id,
+      dedupeKey: `p0:close:${driver}`,
+      sessionId: 's-close-hang',
+      sessionTitle: 'Close Hang',
+      turnId: 'ch-1',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'Pending during shutdown',
+      summary: 'Pending during shutdown',
+      triageStatus: 'triaged',
+    });
+
+    const allLogsB: Array<{ level: string; event: string; fields?: Record<string, unknown> }> = [];
+    let rejectHangingList!: (err: Error) => void;
+    let listEnteredResolve!: () => void;
+    const listEntered = new Promise<void>((resolve) => {
+      listEnteredResolve = resolve;
+    });
+    let attentionProvider:
+      | ((ctx: { principal?: { id: string; role: string } }) => Promise<unknown[]>)
+      | undefined;
+
+    const hostB = {
+      log(level: string, event: string, fields?: Record<string, unknown>) {
+        allLogsB.push({ level, event, fields });
+      },
+      notifyWorkspaceChange() {},
+      onEvent: () => () => {},
+      onHumanSend: () => () => {},
+      onHumanSendLifecycle: () => () => {},
+      registerAttentionProvider(
+        fn: (ctx: { principal?: { id: string; role: string } }) => Promise<unknown[]>,
+      ) {
+        attentionProvider = fn;
+      },
+      getRequestPrincipal: () => ({ id: 'admin', role: 'admin' as const }),
+      authorizeResource: async () => true,
+      authorizeSession: async () => true,
+      captureSubject: () => undefined,
+      listSessions() {
+        listEnteredResolve();
+        return new Promise<{ sessions: never[] }>((_resolve, reject) => {
+          rejectHangingList = reject;
+        });
+      },
+      listSessionsForRequest() {
+        return this.listSessions();
+      },
+      async readSessionReadCursors() {
+        return {};
+      },
+    };
+
+    const serviceB = new BriefingService(
+      hostB as unknown as ConstructorParameters<typeof BriefingService>[0],
+      storeB,
+      { listSessionsTimeoutMs: 10_000 },
+    );
+
+    const startBeginB = performance.now();
+    await serviceB.start();
+    assert.ok(performance.now() - startBeginB < 500);
+    await listEntered;
+
+    const closeBeginB = performance.now();
+    await serviceB.close();
+    const closeElapsedB = performance.now() - closeBeginB;
+    assert.ok(
+      closeElapsedB < 200,
+      `[${driver}] service.close() must wake closeWaiters and drain in < 200ms (got ${closeElapsedB.toFixed(1)}ms)`,
+    );
+
+    // Late rejection of hanging listSessions() + post-close attentionProvider call must never hit closed DB
+    rejectHangingList(new Error('broker shutdown'));
+    if (attentionProvider) {
+      assert.deepEqual(await attentionProvider({ principal: { id: 'admin', role: 'admin' } }), []);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const dbClosedErrors = allLogsB.filter((entry) =>
+      JSON.stringify(entry.fields ?? {})
+        .toLowerCase()
+        .includes('database is not open'),
+    );
+    assert.deepEqual(
+      dbClosedErrors,
+      [],
+      `[${driver}] Zero "database is not open" errors allowed during/after immediate close()`,
+    );
+  }
+
+  assert.deepEqual(unhandled, [], 'Zero unhandledRejection allowed during hang/close scenarios');
+});
