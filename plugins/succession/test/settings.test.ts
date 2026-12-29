@@ -3,11 +3,18 @@ import test from 'node:test';
 import { defaultSuccessionPolicy, policyPatchSchema } from '../src/model.ts';
 import { mergePolicyPatch } from '../src/store-sqlite.ts';
 import { resolveSuccessionProfile } from '../src/strategy.ts';
-import { degradedNote, historyStatus, historyTime, triggerText } from '../src/web/history.ts';
+import {
+  degradedNote,
+  historyDegradation,
+  historyStatus,
+  historyTime,
+  triggerText,
+} from '../src/web/history.ts';
 import {
   charUnit,
   editablePolicy,
   groupStatus,
+  groupPickerOptions,
   MB,
   policyPatch,
   toStoredUnits,
@@ -76,6 +83,59 @@ test('daily preview follows the edited model profile, master switch and explicit
   assert.equal(groupStatus(policy, 'g', group).limited, false);
   policy.groupOverrides.g = { preset: 'disabled' };
   assert.equal(groupStatus(policy, 'g', group).mode, 'disabled');
+});
+
+test('multiple coordinators preview each draft mode and actual daily idle minimum independently', () => {
+  const policy = defaultSuccessionPolicy();
+  policy.groupOverrides.g = { preset: 'lightweight_daily', dailyIdleMinutes: 2 };
+  policy.quietWindowMinutes = 15;
+  const group = {
+    groupId: 'g',
+    groupTitle: 'Daily',
+    active: true,
+    coordinators: [
+      { sessionId: 'a', agent: 'codex', model: 'gpt' },
+      { sessionId: 'b', agent: 'agy', model: 'Neon' },
+    ],
+  };
+  const preview = () => groupStatus(policy, 'g', group);
+  assert.equal(preview().mode, 'partial');
+  assert.deepEqual(
+    preview().coordinators.map((c) => [c.mode, c.idleMinutes]),
+    [
+      ['remind_only', 15],
+      ['auto', 5],
+    ],
+  );
+  assert.equal(preview().daily?.idleMinutes, 2);
+  policy.profiles.find((p) => p.id === 'codex-default')!.mode = 'auto';
+  assert.equal(preview().mode, 'auto');
+  policy.autoEnabled = false;
+  assert.equal(preview().mode, 'remind_only');
+  policy.profiles[0].mode = 'disabled';
+  assert.equal(preview().mode, 'mixed');
+  policy.groupOverrides.g.preset = 'disabled';
+  assert.equal(preview().mode, 'disabled');
+});
+
+test('the picker requires explicit selection for duplicate names and rejects partial searches even after blur', () => {
+  const groups = [
+    { groupId: 'alpha-101', groupTitle: '周报汇总', active: true, agent: 'agy' },
+    { groupId: 'bravo-202', groupTitle: '周报汇总', active: true, agent: 'codex' },
+    { groupId: 'weekly', groupTitle: '周报审核', active: true },
+  ];
+  const pick = (query: string, selected = '') => groupPickerOptions(groups, query, selected);
+  assert.equal(pick('周报汇总').id, undefined);
+  assert.equal(pick('周报汇总', 'bravo-202').id, 'bravo-202');
+  assert.equal(pick('周报').id, undefined);
+  assert.equal(pick('周报审').id, undefined);
+  assert.equal(pick('alpha-').id, undefined);
+  assert.equal(pick('codex').id, undefined);
+  assert.equal(pick('周报审核').id, 'weekly');
+  assert.equal(pick('alpha-101').id, 'alpha-101');
+  assert.equal(pick('  custom-id  ').id, 'custom-id');
+  assert.equal(pick('__proto__').id, undefined);
+  assert.equal(pick('').id, undefined);
 });
 
 test('edited rhythm and memory settings reach built-in auto profiles without overwriting custom values', () => {
@@ -161,5 +221,9 @@ test('degradation notes explain known cases and never surface raw reasons or suf
     assert.doesNotMatch(degradedNote(reason, false), /_|private/);
     assert.doesNotMatch(degradedNote(reason, true), /_|private|[\u4e00-\u9fff]/);
   }
-  assert.doesNotMatch(degradedNote(undefined, false, false), /已改用/);
+  const skipped = { distillStatus: 'degraded' as const, fallbackSummaryUsed: false };
+  assert.equal(historyDegradation(skipped, false)?.badge, '记忆未整理');
+  assert.equal(historyDegradation(skipped, true)?.badge, 'Memory skipped');
+  assert.doesNotMatch(historyDegradation(skipped, false)!.note, /已改用/);
+  assert.equal(historyDegradation({ distillStatus: 'degraded' }, false)?.badge, '摘要兜底');
 });

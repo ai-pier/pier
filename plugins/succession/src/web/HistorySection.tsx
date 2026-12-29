@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { SuccessionProposal } from '../model.ts';
 import type { SettingsPanelProps } from './SettingsPanel.tsx';
-import { degradedNote, historyStatus, historyTime, triggerText } from './history.ts';
+import { historyDegradation, historyStatus, historyTime, triggerText } from './history.ts';
 
 export function HistorySection({
   host,
@@ -29,8 +29,7 @@ export function HistorySection({
         <div className="psuc-muted">{isEn ? 'No handovers yet.' : '暂无换班记录。'}</div>
       )}
       {(expanded ? history : history.slice(0, 5)).map((item) => {
-        const receipt = item.verificationReceipt;
-        const degraded = (item.distillStatus ?? receipt?.distillStatus) === 'degraded';
+        const degraded = historyDegradation(item, isEn);
         const { text, warning } = historyStatus(item, isEn);
         const badge = warning
           ? 'psuc-badge-warning'
@@ -50,9 +49,7 @@ export function HistorySection({
               </div>
               <div className="psuc-actions">
                 {degraded && (
-                  <span className="psuc-badge psuc-badge-warning">
-                    {isEn ? 'Summary fallback' : '摘要兜底'}
-                  </span>
+                  <span className="psuc-badge psuc-badge-warning">{degraded.badge}</span>
                 )}
                 <span className={`psuc-badge ${badge}`}>{text}</span>
               </div>
@@ -72,15 +69,7 @@ export function HistorySection({
                 </button>
               )}
             </div>
-            {degraded && (
-              <div className="psuc-note">
-                {degradedNote(
-                  item.degradedReason ?? receipt?.degradedReason,
-                  isEn,
-                  item.fallbackSummaryUsed,
-                )}
-              </div>
-            )}
+            {degraded && <div className="psuc-note">{degraded.note}</div>}
           </div>
         );
       })}

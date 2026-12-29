@@ -3,6 +3,8 @@ import {
   MAX_GROUP_OVERRIDES,
   isGroupOverrideKey,
   type SuccessionGroupSummary,
+  type SuccessionCoordinatorSummary,
+  type SuccessionProfileMode,
   type SuccessionPolicy,
   type SuccessionPolicyPatch,
 } from '../model.ts';
@@ -32,13 +34,10 @@ export function editablePolicy(policy: SuccessionPolicy): SuccessionPolicy {
   };
 }
 
-export function policyPatch(
-  original: SuccessionPolicy,
-  draft: SuccessionPolicy,
-): SuccessionPolicyPatch {
+export function effectiveProfiles(original: SuccessionPolicy, draft: SuccessionPolicy) {
   // Built-in profiles historically pin the same three defaults as the global controls.
   // Let edited controls take effect without replacing custom per-profile settings.
-  const profiles = draft.profiles.map((profile) => {
+  return draft.profiles.map((profile) => {
     const defaults = DEFAULT_SUCCESSION_PROFILES.find((p) => p.id === profile.id);
     const next = { ...profile };
     for (const key of ['graceMinutes', 'quietWindowMinutes', 'distillBeforeCutover'] as const) {
@@ -47,6 +46,12 @@ export function policyPatch(
     }
     return next;
   });
+}
+
+export function policyPatch(
+  original: SuccessionPolicy,
+  draft: SuccessionPolicy,
+): SuccessionPolicyPatch {
   // Legacy exemptions have their own capacity and can contain keys the store rejects.
   // Keep only those that cannot migrate, never storing an ID in both lists.
   const groupOverrides = { ...draft.groupOverrides };
@@ -72,7 +77,7 @@ export function policyPatch(
     exemptGroupIds,
     groupOverrides,
     thresholds: draft.thresholds,
-    profiles,
+    profiles: effectiveProfiles(original, draft),
   };
 }
 
@@ -81,22 +86,43 @@ export function groupStatus(
   groupId: string,
   group?: SuccessionGroupSummary,
 ) {
-  const resolved = resolveSuccessionProfile(policy, {
-    agent: group?.agent,
-    model: group?.model,
-    groupId,
+  const targets = group?.coordinators?.length ? group.coordinators : [group];
+  const coordinators = targets.map((target) => {
+    const resolved = resolveSuccessionProfile(policy, {
+      agent: target?.agent,
+      model: target?.model,
+      groupId,
+    });
+    const mode: SuccessionProfileMode =
+      !policy.autoEnabled && resolved.mode === 'auto' ? 'remind_only' : resolved.mode;
+    const daily = resolved.dailyRollover;
+    return {
+      sessionId: target?.sessionId,
+      label: runtimeLabel(target),
+      mode,
+      daily,
+      idleMinutes: daily && Math.max(daily.idleMinutes, resolved.quietWindowMinutes),
+    };
   });
-  const mode = !policy.autoEnabled && resolved.mode === 'auto' ? 'remind_only' : resolved.mode;
+  const modes = new Set(coordinators.map((c) => c.mode));
+  const mode =
+    modes.size === 1
+      ? coordinators[0].mode
+      : modes.has('auto')
+        ? ('partial' as const)
+        : ('mixed' as const);
   const limited =
-    policy.autoEnabled && resolved.mode === 'remind_only' && resolved.preset !== 'remind_only';
-  return { mode, limited, daily: resolved.dailyRollover };
+    policy.autoEnabled &&
+    mode === 'remind_only' &&
+    policy.groupOverrides[groupId]?.preset !== 'remind_only';
+  return { mode, limited, daily: coordinators[0].daily, coordinators };
 }
 
 export function hourLabel(hour: number) {
   return String(hour).padStart(2, '0') + ':00';
 }
 
-export function runtimeLabel(group?: SuccessionGroupSummary) {
+function runtimeLabel(group?: Partial<SuccessionCoordinatorSummary>) {
   const agent = group?.agent;
   const labels: Record<string, string> = {
     agy: 'Agy CLI',
@@ -106,4 +132,32 @@ export function runtimeLabel(group?: SuccessionGroupSummary) {
     relay: 'Relay',
   };
   return [agent && (labels[agent] ?? agent), group?.model].filter(Boolean).join(' · ');
+}
+
+export function groupPickerOptions(
+  groups: SuccessionGroupSummary[],
+  query: string,
+  selected: string,
+) {
+  const raw = query.trim();
+  const search = raw.toLowerCase();
+  const titles = new Map<string, number>();
+  const matches = [];
+  for (const group of groups) {
+    titles.set(group.groupTitle, (titles.get(group.groupTitle) ?? 0) + 1);
+    const runtime =
+      group.coordinators?.map(runtimeLabel).filter(Boolean).join(' / ') || runtimeLabel(group);
+    if (
+      [group.groupTitle, group.groupId, runtime].some((value) =>
+        value.toLowerCase().includes(search),
+      )
+    ) {
+      matches.push({ ...group, runtime });
+    }
+  }
+  const exactId = matches.some((g) => g.groupId === raw);
+  const uniqueTitle =
+    titles.get(raw) === 1 ? matches.find((g) => g.groupTitle === raw)?.groupId : undefined;
+  const id = selected || (exactId || !matches.length ? raw : uniqueTitle);
+  return { matches, titles, id: id && id.length <= 200 && isGroupOverrideKey(id) ? id : undefined };
 }

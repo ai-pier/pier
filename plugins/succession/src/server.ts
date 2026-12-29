@@ -8,11 +8,12 @@ import {
   triggerSuccessionSchema,
   type SuccessionGroupSummary,
   type SuccessionPolicy,
+  type SuccessionProfileMode,
   type SuccessionPluginOptions,
   type SuccessionProposal,
   type SuccessionProposalStatus,
 } from './model.ts';
-import { SuccessionEngine } from './engine.ts';
+import { resolveCandidateIdentity, SuccessionEngine } from './engine.ts';
 import { resolveSuccessionProfile } from './strategy.ts';
 import { SqliteSuccessionStore } from './store-sqlite.ts';
 import { PostgresSuccessionStore } from './store-postgres.ts';
@@ -63,71 +64,94 @@ async function readPolicyGroups(
   policy: SuccessionPolicy,
   store: SuccessionStoreLike,
 ) {
-  const groups = new Map<string, SuccessionGroupSummary>();
   const admin = principal.role === 'admin';
+  // Group visibility and access to a coordinator's session are independent.
+  const topology = admin
+    ? undefined
+    : await host.readSessionTopology?.({ principal, request: req });
+  const visible = new Map<string, { groupTitle: string; sessionIds: Set<string> }>();
+  const identities = new Map<string, { agent?: string; model?: string }>();
   for (const c of (await host.listSuccessionCandidates?.()) ?? []) {
-    if (groups.has(c.groupId)) continue;
     if (
       !admin &&
-      c.ownerId !== principal.id &&
-      !(await host.authorizeSession(req, 'read', c.sessionId))
+      (topology?.get(c.sessionId)?.groupId !== c.groupId ||
+        !(await host.authorizeSession(req, 'read', c.sessionId)))
     ) {
       continue;
     }
-    groups.set(c.groupId, {
-      groupId: c.groupId,
+    const group = visible.get(c.groupId) ?? {
       groupTitle: c.groupTitle.trim() || c.groupId,
-      active: true,
-      sessionId: c.sessionId,
-    });
+      sessionIds: new Set<string>(),
+    };
+    group.sessionIds.add(c.sessionId);
+    visible.set(c.groupId, group);
+    identities.set(c.sessionId, {});
   }
 
-  if (groups.size) {
-    const catalog = await host.listSessions?.().catch(() => {
+  // Read each authorized session once, with bounded concurrency. Only the current
+  // reply selection can identify a model, even when the catalog has a prior model.
+  const ids = [...identities.keys()];
+  const batchSize = 4;
+  for (let i = 0; i < ids.length; i += batchSize) {
+    await Promise.all(
+      ids.slice(i, i + batchSize).map(async (id) => {
+        const { agent, model } = await resolveCandidateIdentity(host, id);
+        identities.set(id, { agent, model });
+      }),
+    );
+  }
+  if (ids.some((id) => !identities.get(id)?.agent)) {
+    const catalog = await host.listSessionsForRequest(req).catch(() => {
       host.log('warn', 'pier.succession.policy_catalog_unavailable');
     });
-    const active = new Set([...groups.values()].map((group) => group.sessionId));
-    const sessions = new Map(
-      catalog?.sessions.filter((s) => active.has(s.id)).map((s) => [s.id, s]),
-    );
-    for (const group of groups.values()) {
-      const id = group.sessionId!;
-      const session = sessions.get(id);
-      group.agent = session?.agent;
-      group.model = session?.model;
-      if (!group.agent || !group.model) {
-        // Offline sessions can still be configured by group, without assuming a model.
-        const cfg = await host.readSessionConfiguration?.(id).catch(() => {
-          host.log('debug', 'pier.succession.policy_configuration_unavailable', { sessionId: id });
-        });
-        group.agent = cfg?.session.agent ?? group.agent;
-        group.model = cfg?.replySelection?.model ?? cfg?.session.model ?? group.model;
-      }
+    for (const session of catalog?.sessions ?? []) {
+      const identity = identities.get(session.id);
+      if (identity && !identity.agent) identity.agent = session.agent;
     }
   }
 
   const exempt = new Set(policy.exemptGroupIds);
   if (admin) {
     for (const groupId of new Set([...Object.keys(policy.groupOverrides), ...exempt])) {
-      if (groups.has(groupId)) continue;
+      if (visible.has(groupId)) continue;
       const [latest] = await store.listProposals({ groupId, limit: 1 });
-      groups.set(groupId, {
-        groupId,
+      visible.set(groupId, {
         groupTitle: latest?.groupTitle.trim() || groupId,
-        active: false,
+        sessionIds: new Set(),
       });
     }
   }
-  for (const group of groups.values()) {
-    const { mode, preset, calibrationStatus } = resolveSuccessionProfile(policy, group);
-    group.calibrationStatus = calibrationStatus;
-    group.effectivePreset = exempt.has(group.groupId) ? 'disabled' : preset;
-    group.effectiveMode =
-      group.effectivePreset === 'disabled'
-        ? 'disabled'
-        : !policy.autoEnabled && mode === 'auto'
-          ? 'remind_only'
-          : mode;
+
+  const groups = new Map<string, SuccessionGroupSummary>();
+  for (const [groupId, { groupTitle, sessionIds }] of visible) {
+    const effectivePreset = exempt.has(groupId)
+      ? 'disabled'
+      : (policy.groupOverrides[groupId]?.preset ?? 'coding');
+    const summarize = (sessionId?: string) => {
+      const identity = sessionId ? identities.get(sessionId) : undefined;
+      const { mode, calibrationStatus } = resolveSuccessionProfile(policy, {
+        groupId,
+        ...identity,
+      });
+      const effectiveMode: SuccessionProfileMode =
+        effectivePreset === 'disabled'
+          ? 'disabled'
+          : !policy.autoEnabled && mode === 'auto'
+            ? 'remind_only'
+            : mode;
+      return { ...identity, calibrationStatus, effectiveMode };
+    };
+    const coordinators = [...sessionIds].map((sessionId) => ({
+      sessionId,
+      ...summarize(sessionId),
+    }));
+    groups.set(groupId, {
+      groupId,
+      groupTitle,
+      active: coordinators.length > 0,
+      effectivePreset,
+      ...(coordinators.length > 1 ? { coordinators } : (coordinators[0] ?? summarize())),
+    });
   }
   return groups;
 }

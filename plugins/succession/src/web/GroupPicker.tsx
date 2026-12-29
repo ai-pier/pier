@@ -1,11 +1,10 @@
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import {
-  isGroupOverrideKey,
   type SuccessionGroupOverride,
   type SuccessionGroupPreset,
   type SuccessionGroupSummary,
 } from '../model.ts';
-import { runtimeLabel } from './settings.ts';
+import { groupPickerOptions } from './settings.ts';
 
 interface PresetSelectProps {
   value: SuccessionGroupPreset;
@@ -46,16 +45,11 @@ export function GroupPicker({ groups, overrides, isEn, onAdd }: GroupPickerProps
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(-1);
   const [preset, setPreset] = useState<SuccessionGroupPreset>('lightweight_daily');
-  const raw = query.trim();
-  const search = raw.toLowerCase();
-  const matches = open
-    ? groups.filter((g) =>
-        [g.groupTitle, g.groupId, runtimeLabel(g)].some((v) => v.toLowerCase().includes(search)),
-      )
-    : [];
-  const id =
-    selected || groups.find((g) => g.groupId === raw || g.groupTitle === raw)?.groupId || raw;
-  const valid = id.length <= 200 && isGroupOverrideKey(id);
+  // Resolution must stay identical after blur, when the dropdown is closed.
+  const { matches, titles, id } = useMemo(
+    () => groupPickerOptions(groups, query, selected),
+    [groups, query, selected],
+  );
   const prompt = isEn
     ? 'Search by matter name or paste an ID…'
     : '选择或搜索事项名称（也可粘贴 ID）…';
@@ -98,7 +92,7 @@ export function GroupPicker({ groups, overrides, isEn, onAdd }: GroupPickerProps
               e.stopPropagation();
               setOpen(false);
             }
-            if (e.key === 'Enter' && matches[highlight]) {
+            if (open && e.key === 'Enter' && matches[highlight]) {
               e.preventDefault();
               choose(matches[highlight]);
             }
@@ -141,8 +135,9 @@ export function GroupPicker({ groups, overrides, isEn, onAdd }: GroupPickerProps
               >
                 <span>
                   {g.groupTitle}
+                  {(titles.get(g.groupTitle) ?? 0) > 1 && ` · ${g.groupId.slice(0, 8)}`}
                   <span className="psuc-muted">
-                    {runtimeLabel(g) || (g.active ? '' : isEn ? 'Inactive' : '未活跃')}
+                    {g.runtime || (g.active ? '' : isEn ? 'Inactive' : '未活跃')}
                   </span>
                 </span>
                 {Object.hasOwn(overrides, g.groupId) && (
@@ -158,8 +153,9 @@ export function GroupPicker({ groups, overrides, isEn, onAdd }: GroupPickerProps
         type="button"
         className="psuc-btn psuc-btn-primary"
         data-testid="succession-add-group"
-        disabled={!valid}
+        disabled={!id}
         onClick={() => {
+          if (!id) return;
           onAdd(id, preset);
           setQuery('');
           setSelected('');

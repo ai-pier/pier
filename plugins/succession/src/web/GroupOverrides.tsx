@@ -7,7 +7,7 @@ import {
 } from '../model.ts';
 import type { ResolvedDailyRolloverConfig } from '../strategy.ts';
 import { GroupPicker, PresetSelect } from './GroupPicker.tsx';
-import { charUnit, groupStatus, hourLabel, runtimeLabel } from './settings.ts';
+import { charUnit, groupStatus, hourLabel } from './settings.ts';
 import { UnitField } from './UnitField.tsx';
 
 interface GroupOverridesProps {
@@ -21,6 +21,7 @@ interface GroupOverridesProps {
 function describe(
   override: SuccessionGroupOverride,
   daily: ResolvedDailyRolloverConfig | undefined,
+  idleMinutes: number | undefined,
   isEn: boolean,
 ) {
   if (daily) {
@@ -28,8 +29,8 @@ function describe(
     const chars = `${daily.minTotalChars / scale} ${unit}`;
     const hour = hourLabel(daily.rolloverHour);
     return isEn
-      ? `After ${hour} · Idle for ${daily.idleMinutes} min · ${daily.minTurns} turns, ${daily.minDistinctScopes} topics or ${chars} (or ${daily.maxAgeDays} days and ${daily.minTurnsForMaxAge} turns).`
-      : `每天 ${hour} 后换新 · 需空闲 ≥${daily.idleMinutes} 分钟 · 满 ${daily.minTurns} 轮 / ${daily.minDistinctScopes} 话题 / ${chars}（或满 ${daily.maxAgeDays} 天且 ≥${daily.minTurnsForMaxAge} 轮）`;
+      ? `After ${hour} · ${idleMinutes ? `Idle for at least ${idleMinutes} min · ` : ''}${daily.minTurns} turns, ${daily.minDistinctScopes} topics or ${chars} (or ${daily.maxAgeDays} days and ${daily.minTurnsForMaxAge} turns).`
+      : `每天 ${hour} 后换新 · ${idleMinutes ? `需空闲 ≥${idleMinutes} 分钟 · ` : ''}满 ${daily.minTurns} 轮 / ${daily.minDistinctScopes} 话题 / ${chars}（或满 ${daily.maxAgeDays} 天且 ≥${daily.minTurnsForMaxAge} 轮）`;
   }
   if (override.preset === 'disabled')
     return isEn ? 'No reminders or automatic handovers.' : '已关闭换班提醒和自动交接。';
@@ -108,15 +109,22 @@ interface GroupRowProps extends Pick<GroupOverridesProps, 'policy' | 'isEn' | 'c
 
 function GroupRow({ id, group, override, update, policy, canEdit, isEn }: GroupRowProps) {
   const [expanded, setExpanded] = useState(false);
-  const { mode, limited, daily } = groupStatus(policy, id, group);
+  const { mode, limited, daily, coordinators } = groupStatus(policy, id, group);
   const title = group?.groupTitle || id;
-  const runtime = runtimeLabel(group);
-  const [badge, status] = {
+  const runtime = coordinators
+    .map((c) => c.label)
+    .filter(Boolean)
+    .join(' / ');
+  const differentIdle = coordinators.some((c) => c.idleMinutes !== coordinators[0].idleMinutes);
+  const badges = {
     auto: ['psuc-badge-success', isEn ? 'Automatic' : '自动生效'],
     disabled: ['psuc-neutral', isEn ? 'Off' : '已关闭'],
     remind_only: ['psuc-badge-info', isEn ? 'Reminders only' : '仅提醒'],
     limited: ['psuc-badge-warning', isEn ? 'Limited to reminders' : '实际仅提醒'],
-  }[limited ? 'limited' : mode];
+    partial: ['psuc-badge-warning', isEn ? 'Partially automatic' : '部分自动换班'],
+    mixed: ['psuc-badge-info', isEn ? 'Some reminders only' : '部分仅提醒'],
+  };
+  const [badge, status] = badges[limited ? 'limited' : mode];
   return (
     <div className="psuc-box" data-testid={`succession-group-${id}`}>
       <div className="psuc-row psuc-wrap">
@@ -126,7 +134,18 @@ function GroupRow({ id, group, override, update, policy, canEdit, isEn }: GroupR
             {(!group?.active || title === id) && (
               <span className="psuc-badge psuc-neutral">{isEn ? 'Inactive' : '未活跃'}</span>
             )}
-            {runtime && <span className="psuc-badge psuc-neutral">{runtime}</span>}
+            {coordinators.map((c, index) => {
+              if (!c.label && coordinators.length === 1) return null;
+              const label = c.label || (isEn ? `Coordinator ${index + 1}` : `主控 ${index + 1}`);
+              return (
+                <span key={c.sessionId ?? id} className="psuc-badge psuc-neutral">
+                  {label}
+                  {(mode === 'partial' || mode === 'mixed') && ` · ${badges[c.mode][1]}`}
+                  {differentIdle &&
+                    (isEn ? ` · Idle ≥${c.idleMinutes} min` : ` · 空闲 ≥${c.idleMinutes} 分钟`)}
+                </span>
+              );
+            })}
             <span
               className={`psuc-badge psuc-dot ${badge}`}
               data-testid={`succession-group-status-${id}`}
@@ -134,7 +153,14 @@ function GroupRow({ id, group, override, update, policy, canEdit, isEn }: GroupR
               {status}
             </span>
           </div>
-          <p className="psuc-muted">{describe(override, daily, isEn)}</p>
+          <p className="psuc-muted">
+            {describe(
+              override,
+              daily,
+              differentIdle ? undefined : coordinators[0].idleMinutes,
+              isEn,
+            )}
+          </p>
         </div>
         <div className="psuc-actions">
           <PresetSelect

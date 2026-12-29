@@ -37,6 +37,7 @@ test('policy groups resolve visible candidates first and only use configured his
   const app = Fastify();
   let principal: PluginPrincipal = { role: 'user', id: 'me' };
   const reads: string[] = [];
+  const cohosts: Array<{ sessionId: string; ownerId: string }> = [];
   const host = {
     stateDir,
     registerRoutes(register: (api: unknown) => void) {
@@ -49,10 +50,20 @@ test('policy groups resolve visible candidates first and only use configured his
     notifyWorkspaceChange() {},
     log() {},
     getRequestPrincipal: () => principal,
+    async readSessionTopology(ctx: { request: unknown; principal: PluginPrincipal }) {
+      assert.ok(ctx.request);
+      assert.equal(ctx.principal, principal);
+      return new Map([
+        ['s-own', { groupId: 'own' }],
+        ['s-shared', { groupId: 'shared' }],
+        ...cohosts.map(({ sessionId }) => [sessionId, { groupId: 'own' }] as const),
+      ]);
+    },
+    // s-hidden is readable but its group is private. The reverse holds for restricted.
     authorizeSession: async (_req: unknown, action: string, sessionId: string) =>
-      action === 'read' && sessionId === 's-shared',
+      action === 'read' && !['private', 'restricted'].includes(sessionId),
     async listSuccessionCandidates() {
-      return ['hidden', 'own', 'shared', 'own'].map((groupId) => ({
+      const candidates = ['hidden', 'own', 'shared', 'own'].map((groupId) => ({
         groupId,
         groupTitle: 'Active ' + groupId,
         sessionId: 's-' + groupId,
@@ -60,12 +71,23 @@ test('policy groups resolve visible candidates first and only use configured his
         isCutoverBlocked: false,
         openWorkCount: 0,
       }));
+      return [
+        ...candidates,
+        ...cohosts.map((c) => ({
+          ...c,
+          groupId: 'own',
+          groupTitle: 'Active own',
+          isCutoverBlocked: false,
+          openWorkCount: 0,
+        })),
+      ];
     },
-    async listSessions() {
+    async listSessionsForRequest() {
       return {
         sessions: [
-          { id: 's-own', agent: 'agy', model: 'Neon-1' },
-          { id: 's-hidden', agent: 'codex' },
+          { id: 's-own', agent: 'agy', model: 'previous-model' },
+          { id: 's-hidden', agent: 'agy', model: 'Neon' },
+          { id: 'unset', agent: 'agy', model: 'Neon' },
         ],
         issues: [],
       };
@@ -73,6 +95,8 @@ test('policy groups resolve visible candidates first and only use configured his
     async readSessionConfiguration(id: string) {
       reads.push(id);
       if (id === 's-hidden') throw new Error('offline');
+      if (id === 's-own') return { session: { agent: 'agy' }, replySelection: { model: 'Neon-1' } };
+      if (id === 'unset') return { session: { agent: 'agy', model: 'Neon' } };
       return { session: { agent: 'codex' }, replySelection: { model: 'gpt' } };
     },
   } as unknown as PierPluginServerHost;
@@ -109,8 +133,49 @@ test('policy groups resolve visible candidates first and only use configured his
       effectivePreset: 'disabled',
     },
   ]);
-  assert.deepEqual(reads, ['s-shared']);
+  assert.deepEqual(reads.sort(), ['s-own', 's-shared']);
   assert.doesNotMatch(user.body, /hidden|History|legacy|unknown|past/);
+
+  await t.test(
+    'all and only authorized coordinators use their current reply selection, never the catalog model',
+    async () => {
+      cohosts.push(
+        { sessionId: 'second', ownerId: 'me' },
+        { sessionId: 'unset', ownerId: 'me' },
+        { sessionId: 'private', ownerId: 'other' },
+        { sessionId: 'restricted', ownerId: 'me' },
+      );
+      reads.length = 0;
+      const response = await app.inject({ url });
+      const group = response.json().groups[0];
+      assert.equal(group.effectivePreset, 'lightweight_daily');
+      assert.deepEqual(group.coordinators, [
+        {
+          sessionId: 's-own',
+          agent: 'agy',
+          model: 'Neon-1',
+          calibrationStatus: 'verified',
+          effectiveMode: 'auto',
+        },
+        {
+          sessionId: 'second',
+          agent: 'codex',
+          model: 'gpt',
+          calibrationStatus: 'experimental',
+          effectiveMode: 'remind_only',
+        },
+        {
+          sessionId: 'unset',
+          agent: 'agy',
+          calibrationStatus: 'experimental',
+          effectiveMode: 'remind_only',
+        },
+      ]);
+      assert.deepEqual(reads.sort(), ['s-own', 's-shared', 'second', 'unset']);
+      assert.doesNotMatch(response.body, /private|restricted|previous-model/);
+      cohosts.length = 0;
+    },
+  );
 
   principal = { role: 'admin', id: 'admin' };
   const patch = await app.inject({ method: 'PATCH', url, payload: { autoEnabled: false } });
@@ -120,7 +185,9 @@ test('policy groups resolve visible candidates first and only use configured his
   const byId = Object.fromEntries(admin.groups.map((g: { groupId: string }) => [g.groupId, g]));
   assert.equal(byId.own.groupTitle, 'Active own');
   assert.equal(byId.own.effectiveMode, 'remind_only');
-  assert.equal(byId.hidden.agent, 'codex');
+  assert.equal(byId.hidden.agent, 'agy');
+  assert.equal(byId.hidden.model, undefined);
+  assert.equal(byId.hidden.calibrationStatus, 'experimental');
   assert.equal(byId.past.active, false);
   assert.equal(byId.past.groupTitle, 'History past');
   assert.equal(byId.legacy.groupTitle, 'History legacy');

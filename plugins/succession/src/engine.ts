@@ -24,6 +24,26 @@ import {
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 const MIN_TIMER_DELAY_MS = 25;
 
+export async function resolveCandidateIdentity(
+  host: PierPluginServerHost,
+  sessionId: string,
+  fallbackAgent?: string,
+): Promise<{ agent?: string; model?: string; updatedAt?: string }> {
+  try {
+    const cfg = await host.readSessionConfiguration?.(sessionId);
+    if (cfg) {
+      return {
+        agent: cfg.session.agent || fallbackAgent,
+        model: cfg.replySelection?.model,
+        updatedAt: cfg.session.updatedAt,
+      };
+    }
+  } catch {
+    // Fail-closed on model lookup: unknown model never matches a verified auto pattern.
+  }
+  return { agent: fallbackAgent, model: undefined };
+}
+
 export class SuccessionEngine {
   private readonly store: SuccessionStoreLike;
   private readonly host: PierPluginServerHost;
@@ -236,25 +256,6 @@ export class SuccessionEngine {
     return proposal;
   }
 
-  private async resolveCandidateIdentity(
-    sessionId: string,
-    fallbackAgent?: string,
-  ): Promise<{ agent?: string; model?: string; updatedAt?: string }> {
-    try {
-      const cfg = await this.host.readSessionConfiguration?.(sessionId);
-      if (cfg) {
-        return {
-          agent: cfg.session.agent || fallbackAgent,
-          model: cfg.replySelection?.model,
-          updatedAt: cfg.session.updatedAt,
-        };
-      }
-    } catch {
-      // Fail-closed on model lookup: unknown model never matches a verified auto pattern.
-    }
-    return { agent: fallbackAgent, model: undefined };
-  }
-
   private async evaluateCandidate(
     candidate: SessionSuccessionCandidate,
     knownUpdatedAt?: string,
@@ -263,7 +264,11 @@ export class SuccessionEngine {
     if (policy.exemptGroupIds.includes(candidate.groupId)) return undefined;
 
     const providerHealth = await this.host.readSessionHealth?.(candidate.sessionId);
-    let identity = await this.resolveCandidateIdentity(candidate.sessionId, providerHealth?.agent);
+    let identity = await resolveCandidateIdentity(
+      this.host,
+      candidate.sessionId,
+      providerHealth?.agent,
+    );
     let resolved = resolveSuccessionProfile(policy, {
       ...identity,
       groupId: candidate.groupId,
@@ -451,7 +456,8 @@ export class SuccessionEngine {
         continue;
       }
 
-      const identity = await this.resolveCandidateIdentity(
+      const identity = await resolveCandidateIdentity(
+        this.host,
         proposal.sessionId,
         proposal.healthSnapshot?.agent,
       );

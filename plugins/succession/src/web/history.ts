@@ -72,6 +72,22 @@ export function degradedNote(reason: string | undefined, isEn: boolean, used = t
     : `${explanation}，已改用脱敏摘要交接。`;
 }
 
+export function historyDegradation(
+  item: Pick<
+    SuccessionProposal,
+    'distillStatus' | 'degradedReason' | 'fallbackSummaryUsed' | 'verificationReceipt'
+  >,
+  isEn: boolean,
+) {
+  const receipt = item.verificationReceipt;
+  if ((item.distillStatus ?? receipt?.distillStatus) !== 'degraded') return;
+  const used = item.fallbackSummaryUsed !== false;
+  return {
+    badge: used ? (isEn ? 'Summary fallback' : '摘要兜底') : isEn ? 'Memory skipped' : '记忆未整理',
+    note: degradedNote(item.degradedReason ?? receipt?.degradedReason, isEn, used),
+  };
+}
+
 export function historyTime(iso: string, isEn: boolean, now = new Date()) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '—';

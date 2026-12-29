@@ -33,15 +33,20 @@ export const successionGroupPresets = [
 ] as const;
 export type SuccessionGroupPreset = (typeof successionGroupPresets)[number];
 
-export interface SuccessionGroupSummary {
-  groupId: string;
-  groupTitle: string;
-  active: boolean;
-  sessionId?: string;
+export interface SuccessionCoordinatorSummary {
+  sessionId: string;
   agent?: string;
   model?: string;
   calibrationStatus?: SuccessionCalibrationStatus;
   effectiveMode?: SuccessionProfileMode;
+}
+
+export interface SuccessionGroupSummary extends Partial<SuccessionCoordinatorSummary> {
+  groupId: string;
+  groupTitle: string;
+  active: boolean;
+  /** Multiple authorized coordinators. Single coordinators use the top-level fields. */
+  coordinators?: SuccessionCoordinatorSummary[];
   effectivePreset?: SuccessionGroupPreset;
 }
 

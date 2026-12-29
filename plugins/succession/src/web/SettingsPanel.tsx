@@ -6,7 +6,7 @@ import { AdvancedSettings } from './AdvancedSettings.tsx';
 import { GroupOverrides } from './GroupOverrides.tsx';
 import { HistorySection } from './HistorySection.tsx';
 import { UnitField } from './UnitField.tsx';
-import { editablePolicy, policyPatch } from './settings.ts';
+import { editablePolicy, effectiveProfiles, policyPatch } from './settings.ts';
 
 export interface SettingsPanelProps {
   host: PierWebPluginHost;
@@ -200,7 +200,11 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
             </div>
           </div>
         </section>
-        <GroupOverrides {...props} groups={groups} />
+        <GroupOverrides
+          {...props}
+          policy={{ ...policy, profiles: effectiveProfiles(original, policy) }}
+          groups={groups}
+        />
         <AdvancedSettings {...props} />
       </fieldset>
       <HistorySection host={host} isEn={isEn} history={history} />
