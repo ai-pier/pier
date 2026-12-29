@@ -5,12 +5,14 @@ import { CollaborationBadge } from '../CollaborationBadge.tsx';
 import { DeviceBadge } from '../DeviceBadge.tsx';
 import { Icon } from '../Icon.tsx';
 import { useLocale } from '../i18n.tsx';
+import { PluginSlot } from '../plugin-host.ts';
 import type { HeaderDensity } from './useHeaderDensity.ts';
 
 export function SessionHeaderIdentity({
   session,
   title,
   density,
+  compactPlugins,
   attentionCount,
   showDevice,
   disconnected,
@@ -25,6 +27,7 @@ export function SessionHeaderIdentity({
   session?: Session;
   title: string;
   density: HeaderDensity;
+  compactPlugins: boolean;
   attentionCount: number;
   showDevice: boolean;
   disconnected: boolean;
@@ -110,6 +113,9 @@ export function SessionHeaderIdentity({
                 </button>
               ) : (
                 status
+              )}
+              {compactPlugins && (
+                <PluginSlot name="session.header.compact" context={{ session, isEn }} />
               )}
               {(showDevice || session.device) && <DeviceBadge device={session.device} />}
               {density === 'full' && session.pierMcp && (

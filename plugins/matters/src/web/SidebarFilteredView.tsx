@@ -29,6 +29,7 @@ export interface SidebarFilteredViewProps {
   activeFilter: EffectiveFilterScope;
   standaloneFilteredCount: number;
   visibleCoordinatorEntries: readonly ActiveCoordinatorEntry[];
+  unboundLeads: readonly Session[];
   onClearFilterScope(): void;
   onJumpToMatter(rootId: string, drillId: string): void;
   onMarkCoordinatorRead(sessionId: string): void;
@@ -63,6 +64,7 @@ export function SidebarFilteredView({
   activeFilter,
   standaloneFilteredCount,
   visibleCoordinatorEntries,
+  unboundLeads,
   onClearFilterScope,
   onJumpToMatter,
   onMarkCoordinatorRead,
@@ -136,7 +138,7 @@ export function SidebarFilteredView({
 
   // 2. Narrowed to Active Coordinators only
   if (activeFilter.scope === COORDINATORS_SCOPE) {
-    const count = visibleCoordinatorEntries.length;
+    const count = visibleCoordinatorEntries.length + unboundLeads.length;
     const summary = isEn
       ? `${filterLabel} · Leads only (${count})`
       : `${filterLabel} · 仅主控（${count} 条）`;
@@ -150,6 +152,7 @@ export function SidebarFilteredView({
         {count > 0 ? (
           <CoordinatorsByMatterList
             entries={visibleCoordinatorEntries}
+            unboundLeads={unboundLeads}
             matterModel={matterModel}
             isEn={isEn}
             loading={catalogLoading}

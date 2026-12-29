@@ -143,11 +143,17 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   for (const siblings of childrenByParent.values()) {
     siblings.sort(compareMattersFixed);
   }
+  const pilotEnabled =
+    mattersWorkspace?.experimental?.enabled && mattersWorkspace.experimental.autoGroupEnabled;
+  const coordinatorIds = new Set(pilotEnabled ? mattersWorkspace.unboundCoordinatorIds : []);
   const bindingBySession = new Map<string, MatterSessionBinding>();
   const bindingsByMatter = new Map<string, MatterSessionBinding[]>();
   for (const b of mattersWorkspace?.bindings ?? []) {
     if (!matterById.has(b.matterId)) continue;
-    if (b.focused !== false) bindingBySession.set(b.sessionId, b);
+    if (b.focused !== false) {
+      bindingBySession.set(b.sessionId, b);
+      if (pilotEnabled && b.role === 'coordinator') coordinatorIds.add(b.sessionId);
+    }
     const list = bindingsByMatter.get(b.matterId) ?? [];
     list.push(b);
     bindingsByMatter.set(b.matterId, list);
@@ -181,6 +187,7 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   }
   return {
     activeMatters,
+    coordinatorIds,
     matterById,
     childrenByParent,
     bindingBySession,

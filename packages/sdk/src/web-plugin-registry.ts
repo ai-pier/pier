@@ -19,6 +19,7 @@ import type {
   PierWebState,
   PierWorkspaceViewRegistration,
   SidebarSessionMenuItem,
+  SidebarSessionPill,
 } from '@ai-pier/core/plugin';
 import { createPluginScope, type PluginScope } from './web-plugin-scope.ts';
 import { createWebPluginEventHub } from './web-plugin-events.ts';
@@ -442,10 +443,14 @@ export function createPluginRegistry(
           }
         return ranks;
       },
-      partition(sessions: PierWebState['sessions'], context?: { hasActiveFilter: boolean }) {
+      partition(
+        sessions: PierWebState['sessions'],
+        context?: { hasActiveFilter: boolean; isEn?: boolean },
+      ) {
         const hidden = new Set<string>(),
           attention = new Set<string>(),
-          labels = new Map<string, string>();
+          labels = new Map<string, string>(),
+          pills = new Map<string, readonly SidebarSessionPill[]>();
         let groups = false;
         let suppressStandalone = false;
         let standaloneFocused = false;
@@ -455,6 +460,10 @@ export function createPluginRegistry(
           for (const id of result.hiddenSessionIds) hidden.add(id);
           for (const id of result.attentionSessionIds ?? []) attention.add(id);
           for (const [id, label] of result.searchLabels ?? []) labels.set(id, label);
+          for (const [id, items] of result.sessionPills ?? []) {
+            const previous = pills.get(id);
+            pills.set(id, previous ? [...previous, ...items] : items);
+          }
           groups ||= !!result.hasGroups;
           suppressStandalone ||= !!result.suppressStandalone;
           standaloneFocused ||= !!result.standaloneFocused;
@@ -464,6 +473,7 @@ export function createPluginRegistry(
           hidden,
           attention,
           labels,
+          ...(pills.size && { pills }),
           groups: groups || !!hidden.size,
           suppressStandalone,
           standaloneFocused,

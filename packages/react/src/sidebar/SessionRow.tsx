@@ -518,20 +518,22 @@ export const SessionRow = memo(SessionRowImpl);
 // via react-query structural sharing, so a memoized host row skips unchanged sessions.
 export const HostSessionRow = memo(function HostSessionRow({
   session,
+  pills,
   muted,
   selected,
   menuOpen,
   context,
 }: {
   session: Session;
+  pills?: SidebarSessionRowOptions['pills'];
   muted?: boolean;
   selected: boolean;
   menuOpen: boolean;
   context: RowContext;
 }) {
   const options = useMemo<SidebarSessionRowOptions>(
-    () => ({ session, ...(muted ? { muted: true } : {}) }),
-    [session, muted],
+    () => ({ session, pills, ...(muted ? { muted: true } : {}) }),
+    [session, pills, muted],
   );
   return <SessionRow options={options} context={context} selected={selected} menuOpen={menuOpen} />;
 });

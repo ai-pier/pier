@@ -353,6 +353,8 @@ export interface PierWebSlotContexts {
       options: SidebarSessionRowOptions,
     ): SidebarSessionRowHandle;
   };
+  /** Read-only identity badges while header actions are in the overflow menu. */
+  'session.header.compact': { session: Session; isEn: boolean };
   'session.header.actions': { session: Session; isEn: boolean };
   'thread.top': {
     session: Session;
@@ -486,11 +488,12 @@ export interface PierWebPluginHost {
   registerSidebarPartitioner(
     fn: (
       sessions: readonly Session[],
-      context?: { hasActiveFilter: boolean },
+      context?: { hasActiveFilter: boolean; isEn?: boolean },
     ) => {
       hiddenSessionIds: Iterable<string>;
       attentionSessionIds?: Iterable<string>;
       searchLabels?: ReadonlyMap<string, string>;
+      sessionPills?: ReadonlyMap<string, readonly SidebarSessionPill[]>;
       hasGroups?: boolean;
       suppressStandalone?: boolean;
       standaloneFocused?: boolean;

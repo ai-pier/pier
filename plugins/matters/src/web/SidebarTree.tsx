@@ -7,6 +7,7 @@ import {
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import { Icon } from './Icon.tsx';
+import { isEffectivelyArchivedSession } from './standalone-hot.ts';
 import {
   STANDALONE_SCOPE,
   COORDINATORS_SCOPE,
@@ -209,6 +210,13 @@ export function SidebarTree(props: SidebarProps) {
     [standaloneSignalSource],
   );
 
+  const unboundLeads = useMemo(
+    () =>
+      standaloneSignalSource.filter(
+        (s) => matterModel.coordinatorIds.has(s.id) && !isEffectivelyArchivedSession(s),
+      ),
+    [standaloneSignalSource, matterModel],
+  );
   const activeCoordinatorEntries = useMemo(
     () => buildActiveCoordinatorEntries(matterModel, allById, coordReadAt, dismissals),
     [matterModel, allById, dismissals, workspace, selectedSessionId, coordReadVersion],
@@ -221,16 +229,20 @@ export function SidebarTree(props: SidebarProps) {
   );
   const coordSignalSource = hasActiveFilter ? visibleCoordinatorEntries : activeCoordinatorEntries;
   const coordinatorsAttentionCount = useMemo(
-    () => coordSignalSource.filter((e) => e.attention).length,
-    [coordSignalSource],
+    () =>
+      coordSignalSource.filter((e) => e.attention).length +
+      unboundLeads.filter((s) => isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals))
+        .length,
+    [coordSignalSource, unboundLeads, matterModel, dismissals],
   );
   const coordinatorsUnreadCount = useMemo(
     () => coordSignalSource.filter((e) => e.unread).length,
     [coordSignalSource],
   );
   const coordinatorsRunningCount = useMemo(
-    () => coordSignalSource.filter((e) => e.running).length,
-    [coordSignalSource],
+    () =>
+      coordSignalSource.filter((e) => e.running).length + unboundLeads.filter(isLiveRunning).length,
+    [coordSignalSource, unboundLeads],
   );
 
   const selectedPickerScope = hasActiveFilter ? activeFilter.scope : effectiveScope;
@@ -426,7 +438,7 @@ export function SidebarTree(props: SidebarProps) {
   }
 
   function renderCoordinatorsView() {
-    if (visibleCoordinatorEntries.length === 0) {
+    if (visibleCoordinatorEntries.length === 0 && unboundLeads.length === 0) {
       if (catalogLoading) {
         return <MatterSessionsLoading isEn={isEn} />;
       }
@@ -439,6 +451,7 @@ export function SidebarTree(props: SidebarProps) {
     return (
       <CoordinatorsByMatterList
         entries={visibleCoordinatorEntries}
+        unboundLeads={unboundLeads}
         rootMatters={rootMatters}
         matterModel={matterModel}
         isEn={isEn}
@@ -759,6 +772,7 @@ export function SidebarTree(props: SidebarProps) {
           activeFilter={activeFilter}
           standaloneFilteredCount={standaloneFilteredCount}
           visibleCoordinatorEntries={visibleCoordinatorEntries}
+          unboundLeads={unboundLeads}
           onClearFilterScope={clearFilterScope}
           onJumpToMatter={handleJumpToMatter}
           onMarkCoordinatorRead={markCoordinatorRead}

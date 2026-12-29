@@ -33,6 +33,9 @@ export function Header({
   const links = mattersWorkspace.bindings.filter((b) => b.sessionId === session.id);
   const sessionBinding = links.find((b) => b.focused !== false);
   const multiple = links.length > 1;
+  const pilot = !links.length && mattersWorkspace.unboundCoordinatorIds?.includes(session.id);
+  const leadLabel = isEn ? 'Lead' : '主控';
+  const linkLabel = isEn ? 'Link to Matter' : '关联事项';
   const sessionMatter = sessionBinding
     ? activeMatters.find((m) => m.id === sessionBinding.matterId)
     : undefined;
@@ -61,21 +64,42 @@ export function Header({
         >
           <Icon name="folder" size={11} />
           <span>{sessionMatter.title}</span>
-          {isCoordinator && <em>{isEn ? 'Lead' : '主控'}</em>}
+          {isCoordinator && <em>{leadLabel}</em>}
         </button>
       )}
       <details className="head-menu matter-entry" ref={matterMenu}>
         <summary
           className="icon-button matter-entry-trigger"
-          aria-label={isEn ? 'Matter & membership' : '事项与归属管理'}
-          title={mc(isEn).headerEntryTitle}
+          aria-label={
+            pilot ? `${leadLabel} · ${linkLabel}` : isEn ? 'Matter & membership' : '事项与归属管理'
+          }
+          title={pilot ? linkLabel : mc(isEn).headerEntryTitle}
           data-testid="thread-matter-menu"
         >
+          {pilot && (
+            <span className="matter-pilot-badge" data-testid="thread-pilot-badge">
+              {leadLabel}
+            </span>
+          )}
           <Icon name="folder" size={15} />
-          <span className="matter-entry-label">{mc(isEn).headerEntry}</span>
+          <span className="matter-entry-label">{pilot ? linkLabel : mc(isEn).headerEntry}</span>
         </summary>
         <nav aria-label={isEn ? 'Matter actions' : '事项归属'}>
-          {!sessionMatter && !multiple && (
+          {pilot && (
+            <button
+              type="button"
+              className="is-primary"
+              disabled={roleUpdating}
+              onClick={() => {
+                matterMenu.current!.open = false;
+                openPromoteModal(session);
+              }}
+            >
+              <small>+</small>
+              <span>{isEn ? 'Create and Link a Matter…' : '新建事项并关联…'}</span>
+            </button>
+          )}
+          {!pilot && !sessionMatter && !multiple && (
             <>
               <button
                 type="button"
@@ -180,14 +204,25 @@ export function Header({
               <button
                 type="button"
                 key={m.id}
-                disabled={sessionMatter?.id === m.id}
+                disabled={sessionMatter?.id === m.id || (pilot && roleUpdating)}
                 onClick={() => {
                   matterMenu.current!.open = false;
-                  void onAssignMatter(session.id, m.id);
+                  if (pilot) void onSetSessionRole(m.id, session.id, 'coordinator');
+                  else void onAssignMatter(session.id, m.id);
                 }}
               >
                 <small>
-                  {sessionMatter?.id === m.id ? (isEn ? 'Here' : '当前') : isEn ? 'Move' : '归入'}
+                  {pilot
+                    ? isEn
+                      ? 'Link'
+                      : '关联'
+                    : sessionMatter?.id === m.id
+                      ? isEn
+                        ? 'Here'
+                        : '当前'
+                      : isEn
+                        ? 'Move'
+                        : '归入'}
                 </small>
                 <span>{m.title}</span>
               </button>
@@ -204,16 +239,18 @@ export function Header({
               <span>{isEn ? 'Return to standalone session' : '恢复为普通独立会话'}</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              matterMenu.current!.open = false;
-              onCreateMatter();
-            }}
-          >
-            <small>+</small>
-            <span>{isEn ? 'New matter…' : '新建事项分组…'}</span>
-          </button>
+          {!pilot && (
+            <button
+              type="button"
+              onClick={() => {
+                matterMenu.current!.open = false;
+                onCreateMatter();
+              }}
+            >
+              <small>+</small>
+              <span>{isEn ? 'New matter…' : '新建事项分组…'}</span>
+            </button>
+          )}
         </nav>
       </details>
     </>

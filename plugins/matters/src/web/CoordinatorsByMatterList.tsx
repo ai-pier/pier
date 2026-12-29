@@ -42,6 +42,7 @@ import type { ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
 
 export interface CoordinatorsByMatterListProps {
   entries: readonly ActiveCoordinatorEntry[];
+  unboundLeads: readonly Session[];
   rootMatters?: readonly Matter[];
   matterModel: MatterModel;
   isEn: boolean;
@@ -77,6 +78,7 @@ function compareGroupRecent(a: CoordinatorMatterGroup, b: CoordinatorMatterGroup
 
 export function CoordinatorsByMatterList({
   entries,
+  unboundLeads,
   rootMatters,
   matterModel,
   isEn,
@@ -170,6 +172,7 @@ export function CoordinatorsByMatterList({
     });
   }, [entries, groups, matterModel, orderMode]);
 
+  const totalCount = entries.length + unboundLeads.length;
   const allCollapsed =
     groups.length > 0 && groups.every((group) => Boolean(collapsedIds[group.matter.id]));
   const reorderEnabled =
@@ -245,10 +248,10 @@ export function CoordinatorsByMatterList({
       data-coord-layout={groupByMatter ? 'grouped' : 'flat'}
       data-coord-order={orderMode}
     >
-      {entries.length > 0 && (
+      {totalCount > 0 && (
         <CoordinatorSectionHeader
           isEn={isEn}
-          totalCount={entries.length}
+          totalCount={totalCount}
           groupCount={groups.length}
           groupByMatter={groupByMatter}
           orderMode={orderMode}
@@ -260,7 +263,12 @@ export function CoordinatorsByMatterList({
         />
       )}
 
-      {entries.length === 0 ? (
+      {unboundLeads.length > 0 && (
+        <ul className="session-list" data-testid="unbound-coordinators">
+          {unboundLeads.map((session) => renderSessionItem(session))}
+        </ul>
+      )}
+      {totalCount === 0 ? (
         loading ? (
           <MatterSessionsLoading isEn={isEn} />
         ) : (

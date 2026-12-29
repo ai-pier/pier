@@ -82,7 +82,14 @@ test('web plugin state, shared events, commands and async visibility have one di
           });
           plugin.registerBubbleTransformer((text) => ({ text: text.toUpperCase() }));
           plugin.registerMentionRanker(() => new Map([['demo', { score: 2 }]]));
-          plugin.registerSidebarPartitioner(() => ({ hiddenSessionIds: ['demo'] }));
+          plugin.registerSidebarPartitioner((_, ctx) => ({
+            hiddenSessionIds: ['demo'],
+            sessionPills: new Map([['row', [{ label: ctx?.isEn ? 'First' : '一' }]]]),
+          }));
+          plugin.registerSidebarPartitioner(() => ({
+            hiddenSessionIds: [],
+            sessionPills: new Map([['row', [{ label: '2' }]]]),
+          }));
         },
       },
     ],
@@ -97,7 +104,9 @@ test('web plugin state, shared events, commands and async visibility have one di
   assert.equal(stateEvents, 2);
   assert.equal(host.transform('hi').text, 'HI');
   assert.equal(host.ranks({ isEn: false }).get('demo')?.score, 2);
-  assert.ok(host.partition([]).hidden.has('demo'));
+  const partition = host.partition([], { hasActiveFilter: false, isEn: true });
+  assert.ok(partition.hidden.has('demo'));
+  assert.deepEqual(partition.pills?.get('row'), [{ label: 'First' }, { label: '2' }]);
   const ctx = { cwd: '/project', locale: 'zh', theme: 'dark' } as const;
   const off = host.watchVisibility(ctx);
   assert.deepEqual(host.visibleSidePaneTabs(ctx), []);

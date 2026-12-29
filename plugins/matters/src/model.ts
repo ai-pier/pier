@@ -621,6 +621,7 @@ export type MatterIntakeResult = MatterIntakeRecord & {
 export interface MatterWorkspaceSnapshot {
   experimental?: MatterExperimentalSettings;
   intakes?: MatterIntakeRecord[];
+  unboundCoordinatorIds?: string[];
   enabled: true;
   revision: number;
   matters: Matter[];

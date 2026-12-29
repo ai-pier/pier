@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import type {
   MatterDelegation,
   MatterExperimentalSettings,
-  MatterIntakeRecord,
   MatterSessionBinding,
   MatterWorkspaceSnapshot,
 } from './model.ts';
+import { isPilotCoordinator } from './coordinator.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 const COMPACT_TERMINAL_GOAL_CHARS = 200;
@@ -122,6 +122,7 @@ export interface SerializedWorkspaceResponse {
 
 interface CachedVariant {
   intakesDigest: string;
+  coordinatorRevision?: number;
   etag: string;
   json: string;
 }
@@ -203,29 +204,43 @@ export class WorkspaceSnapshotCache {
     if (stillFreshAfterExp && !this.cachedExperimental) {
       this.cachedExperimental = experimental;
     }
-    const intakes: MatterIntakeRecord[] =
-      experimental.enabled && experimental.autoGroupEnabled
-        ? await this.store.listActiveIntakes()
-        : [];
+    const pilot = experimental.enabled && experimental.autoGroupEnabled;
+    const intakes = pilot ? await this.store.listActiveIntakes() : [];
+    const coordinatorRevision = pilot ? this.store.coordinatorRevision : undefined;
     const stillFresh = stillFreshAfterExp && this.store.revision === revision;
     const intakesDigest =
       intakes.length === 0 ? '0' : sha256Hex(JSON.stringify(intakes)).slice(0, 16);
     const variantKey = compact ? 'admin:compact' : 'admin:full';
     if (stillFresh) {
       const hit = this.variants.get(variantKey);
-      if (hit && hit.intakesDigest === intakesDigest) {
+      if (
+        hit &&
+        hit.intakesDigest === intakesDigest &&
+        hit.coordinatorRevision === coordinatorRevision
+      ) {
         return { etag: hit.etag, json: hit.json };
       }
     }
+    const unboundCoordinatorIds = pilot
+      ? (await this.store.unboundCoordinators())
+          .filter((state) => isPilotCoordinator(state))
+          .map((state) => state.sessionId)
+      : [];
     const payload: MatterWorkspaceSnapshot = {
       ...snapshot,
       experimental,
       intakes,
+      ...(unboundCoordinatorIds.length > 0 && { unboundCoordinatorIds }),
     };
     const json = JSON.stringify(payload);
     const etag = `"mw-a-${revision}-${compact ? 'c' : 'f'}-${sha256Hex(json).slice(0, 24)}"`;
-    if (stillFresh && this.cachedRev === revision) {
-      this.variants.set(variantKey, { intakesDigest, etag, json });
+    if (
+      stillFresh &&
+      this.cachedRev === revision &&
+      this.store.revision === revision &&
+      (!pilot || this.store.coordinatorRevision === coordinatorRevision)
+    ) {
+      this.variants.set(variantKey, { intakesDigest, coordinatorRevision, etag, json });
     }
     return { etag, json };
   }

@@ -37,6 +37,7 @@ const unpartitioned = {
   hidden: new Set<string>(),
   attention: new Set<string>(),
   labels: new Map<string, string>(),
+  pills: undefined,
   groups: false,
   suppressStandalone: false,
   standaloneFocused: false,
@@ -115,9 +116,9 @@ export function useSidebarModel(
   const partition = useMemo(
     () =>
       host?.getSnapshot().pluginIds.length
-        ? host.partition(sessions, { hasActiveFilter })
+        ? host.partition(sessions, { hasActiveFilter, isEn })
         : unpartitioned,
-    [sessions, host, version, hasActiveFilter],
+    [sessions, host, version, hasActiveFilter, isEn],
   );
 
   const attentionSet = useStableIdSet(partition.attention);

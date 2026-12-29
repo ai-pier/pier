@@ -778,7 +778,7 @@ export class Grouping {
         settings.enabled &&
         settings.autoGroupEnabled &&
         !(await this.store.getCoordinator(sessionId))
-      )
+      ) {
         await this.store.putCoordinator({
           sessionId,
           entryId: requestId,
@@ -788,6 +788,8 @@ export class Grouping {
           version: i.initialRoleVersion ?? roleVersion(settings),
           hasMcp,
         });
+        this.host.notifyWorkspaceChange();
+      }
       if (await this.store.getBinding(sessionId)) {
         if (i.pending || !i.decision) await this.store.markIntakeManualOverride(sessionId);
         return;

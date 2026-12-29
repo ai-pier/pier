@@ -864,11 +864,19 @@ export class MattersStore {
   getCoordinator(ref: string) {
     return readCoordinator(this.db.prepare(sql.coordinator).get({ $1: ref }));
   }
+  coordinatorRevision = 0;
   putCoordinator(state: CoordinatorState) {
     const [session, entry, input, claim, json] = coordinatorValues(state);
     this.db
       .prepare(sql.putCoordinator)
       .run({ $1: session, $2: entry, $3: input, $4: claim, $5: json });
+    this.coordinatorRevision++;
+  }
+  unboundCoordinators() {
+    return this.db
+      .prepare(sql.unbound)
+      .all()
+      .map((row) => readCoordinator(row)!);
   }
   claimedCoordinators() {
     return this.db

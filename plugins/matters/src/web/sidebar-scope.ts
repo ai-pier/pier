@@ -460,6 +460,10 @@ export function createSidebarScope(
           return;
         }
       } else {
+        if (focusedScope === COORDINATORS_SCOPE && m.coordinatorIds.has(nextSelected)) {
+          if (cursorChanged) host.invalidate();
+          return;
+        }
         const selectedStandalone = state.sessions.find((s) => s.id === nextSelected);
         if (selectedStandalone) {
           const stayInParallelTree =

@@ -146,6 +146,9 @@ export function intakeSQL(t: Tables) {
     coordinator: `SELECT state_json FROM ${t.coordinators} WHERE session_id=$1 OR entry_id=$1 OR input_id=$1`,
     putCoordinator: `INSERT INTO ${t.coordinators} (session_id,entry_id,input_id,claim_id,state_json)
       VALUES ($1,$2,$3,$4,$5) ON CONFLICT(session_id) DO UPDATE SET entry_id=excluded.entry_id,input_id=excluded.input_id,claim_id=excluded.claim_id,state_json=excluded.state_json`,
+    unbound: `SELECT c.state_json FROM ${t.coordinators} c
+      WHERE NOT EXISTS (SELECT 1 FROM ${t.sessions} s WHERE s.session_id=c.session_id)
+      ORDER BY c.session_id`,
     claimed: `SELECT state_json FROM ${t.coordinators} WHERE claim_id IS NOT NULL`,
     sessionIntakes: `SELECT * FROM ${t.intakes} WHERE session_id=$1 ORDER BY created_at DESC, updated_at DESC`,
     activePending: `SELECT * FROM ${t.intakes} WHERE session_id=$1 AND NOT manual_override AND NOT locked_standalone AND undone_at IS NULL AND suggestion_dismissed_at IS NULL AND decision IN ('suggest_only','duplicate_in_progress') ORDER BY created_at DESC`,

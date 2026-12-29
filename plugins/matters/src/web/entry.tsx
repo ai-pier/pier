@@ -34,6 +34,7 @@ import { CoordinatorHandoverEscape } from './CoordinatorHandoverEscape.tsx';
 import { MatterOverlayHost } from './MatterOverlayHost.tsx';
 import { createSaveMemoryController } from './message-memory-action.ts';
 import { registerMentionRanker } from './mentions.ts';
+const leadPills = { en: [{ label: 'Lead' }], zh: [{ label: '主控' }] } as const;
 const ACTION_ERROR_AUTO_DISMISS_MS = 8_000;
 const TOAST_EXIT_MS = 220;
 const QUERY_RETRY_BASE_MS = 2_000;
@@ -353,6 +354,9 @@ export function register(host: PierWebPluginHost) {
     return {
       hiddenSessionIds: m.bindingBySession.keys(),
       attentionSessionIds: m.needsHumanSessionIds,
+      sessionPills: m.coordinatorIds.size
+        ? new Map([...m.coordinatorIds].map((id) => [id, leadPills[filterCtx?.isEn ? 'en' : 'zh']]))
+        : undefined,
       hasGroups: m.activeMatters.length > 0,
       suppressStandalone,
       standaloneFocused,
@@ -384,7 +388,7 @@ export function register(host: PierWebPluginHost) {
     name: K,
     render: (context: PierWebSlotContexts[K]) => ReactNode,
   ) {
-    host.registerSlot(name, (container, context) => {
+    return host.registerSlot(name, (container, context) => {
       const root = createRoot(container, {
         onUncaughtError: () => console.error('Plugin render failed', name),
       });
@@ -455,6 +459,24 @@ export function register(host: PierWebPluginHost) {
       />
     ) : null;
   });
+  let unregisterCompactBadge: (() => void) | undefined;
+  function compactBadge({ session, isEn }: PierWebSlotContexts['session.header.compact']) {
+    if (!workspace) return null;
+    const binding = workspace.bindings.find(
+      (b) => b.sessionId === session.id && b.focused !== false,
+    );
+    const matter =
+      binding?.role === 'coordinator'
+        ? workspace.matters.find((m) => m.id === binding.matterId && m.status === 'active')
+        : undefined;
+    if (!matter && !workspace.unboundCoordinatorIds?.includes(session.id)) return null;
+    return (
+      <span className="matter-pilot-badge" data-testid="compact-lead-badge">
+        {isEn ? 'Lead' : '主控'}
+        {matter && <span title={matter.title}>{matter.title}</span>}
+      </span>
+    );
+  }
   mount('session.header.actions', (ctx) => {
     lastSlotIsEn = ctx.isEn;
     return workspace ? (
@@ -590,6 +612,12 @@ export function register(host: PierWebPluginHost) {
   const unsubscribe = workspaceQuery.subscribe((result) => {
     if (result.data !== undefined) {
       workspace = result.data;
+      if (workspace.experimental?.enabled && workspace.experimental.autoGroupEnabled) {
+        unregisterCompactBadge ??= mount('session.header.compact', compactBadge);
+      } else if (unregisterCompactBadge) {
+        unregisterCompactBadge();
+        unregisterCompactBadge = undefined;
+      }
       const currentSelected = host.getState().selectedSessionId;
       if (currentSelected) {
         recordSessionForScope(currentSelected);
@@ -648,6 +676,7 @@ export function register(host: PierWebPluginHost) {
     }
     unregisterCoordinatorCandidateFilter();
     unregisterCoordinatorResolver();
+    unregisterCompactBadge?.();
     unsubscribeParallelTree();
     unsubscribeHostState();
     scope.dispose();

@@ -108,6 +108,7 @@ export function ThreadHeader({
           session={session}
           title={title}
           density={density}
+          compactPlugins={!inline}
           attentionCount={attentionCount}
           showDevice={showDevice}
           disconnected={connectionDegraded}

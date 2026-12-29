@@ -233,6 +233,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
         key={s.id}
         session={s}
         muted={muted}
+        pills={partition.pills?.get(s.id)}
         selected={s.id === selected}
         menuOpen={openMenuSessionId === s.id}
         context={rows}

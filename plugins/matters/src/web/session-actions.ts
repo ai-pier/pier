@@ -217,6 +217,29 @@ export function createSessionActions({
   ): SidebarSessionMenuItem[] {
     const { isEn, isMuted = false } = opts;
     const binding = m.bindingBySession.get(s.id);
+    if (!binding && m.coordinatorIds.has(s.id)) {
+      const targets = buildMatterTargetMenuItems(m, undefined, (id) => {
+        void setSessionRole(id, s.id, 'coordinator');
+      });
+      return [
+        {
+          id: 'assign-matter',
+          label: isEn ? 'Link to Matter' : '关联事项',
+          icon: 'folder',
+          emphasis: 'primary',
+          disabled: isRoleUpdating(s.id),
+          children: [
+            {
+              id: 'start-matter-coordinator',
+              label: isEn ? 'Create and Link a Matter…' : '新建事项并关联…',
+              icon: 'folder',
+              onSelect: () => openPromoteModal(s),
+            },
+            ...targets,
+          ],
+        },
+      ];
+    }
     if (!binding) {
       const promoting = isQuickPromoting(s.id);
       const items: SidebarSessionMenuItem[] = [

@@ -210,8 +210,13 @@ export class PostgresMattersStore
   async getCoordinator(ref: string) {
     return readCoordinator((await this.db.query(this.sql.coordinator, [ref])).rows[0]);
   }
+  coordinatorRevision = 0;
   async putCoordinator(state: CoordinatorState) {
     await this.db.query(this.sql.putCoordinator, coordinatorValues(state));
+    this.coordinatorRevision++;
+  }
+  async unboundCoordinators() {
+    return (await this.db.query(this.sql.unbound)).rows.map((row) => readCoordinator(row)!);
   }
   async claimedCoordinators() {
     return (await this.db.query(this.sql.claimed)).rows.map((row) => readCoordinator(row)!);

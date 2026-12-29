@@ -162,6 +162,31 @@ test('GET /api/matters/workspace caches by revision, serves ETag 304, and invali
   assert.equal(r5.statusCode, 200);
   assert.notEqual(r5.headers.etag, etag2);
   assert.equal(r5.json<MatterWorkspaceSnapshot>().experimental?.enabled, true);
+
+  store.updateExperimentalSettings({ autoGroupEnabled: true });
+  const pilot = { sessionId: 'pilot', entryId: 'entry', cwd: dir, version: 'v1' };
+  let scans = 0;
+  const unbound = store.unboundCoordinators.bind(store);
+  store.unboundCoordinators = () => {
+    scans++;
+    return unbound();
+  };
+  const read = (etag?: string) =>
+    app.inject({
+      method: 'GET',
+      url: '/api/matters/workspace?compact=1',
+      headers: etag ? { 'if-none-match': etag } : {},
+    });
+  const before = await read();
+  store.putCoordinator(pilot);
+  const added = await read(before.headers.etag as string);
+  assert.deepEqual(added.json<MatterWorkspaceSnapshot>().unboundCoordinatorIds, ['pilot']);
+  assert.equal((await read(added.headers.etag as string)).statusCode, 304);
+  assert.equal(scans, 2);
+  store.putCoordinator({ ...pilot, optedOut: true });
+  const removed = await read(added.headers.etag as string);
+  assert.equal(removed.statusCode, 200);
+  assert.equal(removed.json<MatterWorkspaceSnapshot>().unboundCoordinatorIds, undefined);
 });
 
 test('multi-tenant workspace cache and ETag strictly isolate admin vs regular users and dynamic ACL changes', async (t) => {
@@ -173,6 +198,8 @@ test('multi-tenant workspace cache and ETag strictly isolate admin vs regular us
   store.assignSession(mA.id, { sessionId: 'sess-a', role: 'coordinator' });
   store.assignSession(mB.id, { sessionId: 'sess-b', role: 'coordinator' });
 
+  store.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+  store.putCoordinator({ sessionId: 'private', entryId: 'entry', cwd: dir, version: 'v1' });
   let allowUserASeeB = false;
 
   const host = createTestHost(dir, {
@@ -216,6 +243,7 @@ test('multi-tenant workspace cache and ETag strictly isolate admin vs regular us
     headers: { 'x-test-actor': 'admin' },
   });
   assert.equal(adminRes.statusCode, 200);
+  assert.deepEqual(adminRes.json<MatterWorkspaceSnapshot>().unboundCoordinatorIds, ['private']);
   const adminEtag = adminRes.headers.etag as string;
   assert.equal(adminRes.json<MatterWorkspaceSnapshot>().matters.length, 2);
 
@@ -238,6 +266,7 @@ test('multi-tenant workspace cache and ETag strictly isolate admin vs regular us
     ['sess-a'],
   );
   assert.equal(userABody.experimental, undefined);
+  assert.equal(userABody.unboundCoordinatorIds, undefined);
 
   // User A repeating with their own ETag gets 304
   const userA304 = await app.inject({

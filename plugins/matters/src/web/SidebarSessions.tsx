@@ -221,7 +221,7 @@ export function createSessionRows(
     if (extra?.matterTag) {
       pills.push({ label: extra.matterTag, tone: 'muted' });
     }
-    if (extra?.role === 'coordinator') {
+    if (extra?.role === 'coordinator' || (!extra?.role && matterModel.coordinatorIds.has(s.id))) {
       pills.push({ label: isEn ? 'Lead' : '主控', tone: 'neutral' });
     }
     // Deduplicate: when already displaying live green "执行中" (running or non-blocking waiting[]),

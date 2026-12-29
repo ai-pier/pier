@@ -15,6 +15,7 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { PGlite } from '@electric-sql/pglite';
 import { makeDirectPluginDb, withPluginDatabase } from './helpers/plugin-db.ts';
 import { chromium } from 'playwright';
+import { openSessionMenu } from './helpers/mobile-nav.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { type Adapter, type NativeDetail, type PierMcpAccess } from '../packages/core/src/index.ts';
@@ -1194,6 +1195,89 @@ async function browserPage(t: TestContext) {
   return page;
 }
 
+test('Web unbound Pilot stays visible after skip_task and links without losing the lead role', async (t) => {
+  const { client, base, journal, create } = await fixture(t);
+  const ordinary = await create('codex');
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+  const pilot = await create('agy');
+  await client.routeIntake(pilot.requestId, { decision: 'skip_task' });
+  const page = await browserPage(t);
+  await page.setViewportSize({ width: 1600, height: 960 });
+  await page.goto(`${base}/#token=${journal.token}&session=${pilot.sessionId}`);
+  const row = (id: string) => page.locator(`[data-testid="session-row"][data-session-id="${id}"]`);
+  const lead = row(pilot.sessionId).getByText('主控', { exact: true });
+  const menu = page.getByTestId('thread-matter-menu');
+  await menu.waitFor();
+  await lead.waitFor();
+  assert.equal(await row(ordinary.sessionId).getByText('主控', { exact: true }).count(), 0);
+  await page.getByTestId('thread-pilot-badge').waitFor();
+  await menu.click();
+  assert.equal(await page.getByTestId('thread-quick-promote-matter').count(), 0);
+  assert.match(await menu.innerText(), /关联事项/);
+  assert.equal((await client.mattersWorkspace()).matters.length, 0);
+  await menu.click();
+  await client.updateExperimentalSettings({ autoGroupEnabled: false });
+  await page.reload();
+  await menu.waitFor();
+  assert.equal(await page.getByTestId('thread-pilot-badge').count(), 0);
+  assert.equal(await lead.count(), 0);
+  await menu.click();
+  await page.getByTestId('thread-quick-promote-matter').waitFor();
+  await menu.click();
+  await client.updateExperimentalSettings({ autoGroupEnabled: true });
+  await row(ordinary.sessionId).click({ button: 'right' });
+  await page.getByTestId('session-menu-item-quick-promote-matter').waitFor();
+  await page.keyboard.press('Escape');
+
+  const matter = await client.createMatter({ title: 'Release planning' });
+  await page.reload();
+  await page.getByTestId('matter-scope-standalone').click();
+  await lead.waitFor();
+  await page.getByTestId('matter-scope-coordinators').click();
+  await page.getByTestId('unbound-coordinators').getByText('主控', { exact: true }).waitFor();
+  await row(pilot.sessionId).click({ button: 'right' });
+  assert.equal(await page.getByTestId('session-menu-item-quick-promote-matter').count(), 0);
+  await page.getByTestId('session-menu-item-assign-matter').getByText('关联事项').click();
+  await page.getByTestId(`session-menu-item-matter-${matter.id}`).click();
+  const badge = page.getByTestId('thread-matter-badge');
+  await badge.getByText('Release planning').waitFor();
+  assert.equal(await badge.getByText('主控').count(), 1);
+  assert.equal(await page.getByTestId('thread-pilot-badge').count(), 0);
+  const snapshot = await client.mattersWorkspace();
+  assert.equal(snapshot.matters.length, 1);
+  const [binding] = snapshot.bindings;
+  assert.equal(binding.sessionId, pilot.sessionId);
+  assert.equal(binding.role, 'coordinator');
+  assert.equal(binding.contextMode, 'collaborate');
+  await page.getByTestId('unbound-coordinators').waitFor({ state: 'detached' });
+  await lead.waitFor();
+
+  const other = await create('codex');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${base}/#session=${other.sessionId}`);
+  await page.reload();
+  const mobileBadge = page.locator('.thread-head').getByTestId('compact-lead-badge');
+  await mobileBadge.waitFor();
+  assert.equal(await mobileBadge.innerText(), '主控');
+  await openSessionMenu(page);
+  await page.getByTestId('thread-pilot-badge').waitFor();
+  await menu.click();
+  const assigned = page.waitForResponse(`**/api/matters/${matter.id}/sessions`);
+  await page.getByRole('button', { name: /关联.*Release planning/ }).click();
+  assert.equal((await assigned).status(), 200);
+  assert.equal((await client.sessionMatterRole(other.sessionId)).role, 'coordinator');
+  await mobileBadge.getByText('Release planning').waitFor();
+  assert.ok(
+    await mobileBadge.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const meta = el.closest('.thread-head-meta')!.getBoundingClientRect();
+      return box.x >= meta.x && box.right <= meta.right + 1 && box.right < window.innerWidth;
+    }),
+  );
+  await openSessionMenu(page);
+  await badge.getByText('主控').waitFor();
+});
+
 test('Web experiments start disabled and persist grouping, native model and role prompt settings', async (t) => {
   const { client, base, journal } = await fixture(t);
   const page = await browserPage(t);
@@ -1412,6 +1496,13 @@ for (const backend of ['sqlite', 'postgres']) {
     const candidate = await client.intakeCandidates(key);
     assert.equal(candidate.intakeId, simple.requestId);
     await client.routeIntake(candidate.intakeId, { decision: 'skip_task' });
+    const unbound = async () =>
+      (await call('GET', 'matters/workspace?compact=1')).unboundCoordinatorIds;
+    assert.deepEqual(await unbound(), [sessionId]);
+    await client.updateExperimentalSettings({ autoGroupEnabled: false });
+    assert.equal(await unbound(), undefined);
+    await client.updateExperimentalSettings({ autoGroupEnabled: true });
+    assert.deepEqual(await unbound(), [sessionId]);
     const work = await send('implement autostart');
     assert.equal(work.text, 'implement autostart');
     assert.equal((await client.intakeCandidates(key)).intakeId, work.requestId);
@@ -1424,6 +1515,7 @@ for (const backend of ['sqlite', 'postgres']) {
       title: 'autostart',
     });
     assert.equal(replay.targetMatterId, a.targetMatterId);
+    assert.ok(!((await unbound()) ?? []).includes(sessionId));
     const other = await send('also fix PWA');
     assert.equal(other.text, 'also fix PWA');
     const b = await client.routeIntake(other.requestId, {

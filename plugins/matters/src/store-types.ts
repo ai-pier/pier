@@ -304,6 +304,7 @@ export interface MattersStoreLike {
     ref: string,
   ): MaybePromise<import('./store-intake.ts').CoordinatorState | undefined>;
   putCoordinator(state: import('./store-intake.ts').CoordinatorState): MaybePromise<void>;
+  unboundCoordinators(): MaybePromise<import('./store-intake.ts').CoordinatorState[]>;
   claimedCoordinators(): MaybePromise<import('./store-intake.ts').CoordinatorState[]>;
   sessionBindings(sessionId: string): MaybePromise<MatterSessionBinding[]>;
   sessionIntakes(sessionId: string, pendingOnly?: boolean): MaybePromise<MatterIntakeRecord[]>;
@@ -327,6 +328,7 @@ export interface MattersStoreLike {
   readonly callbackReleases: CallbackReleases;
   readonly memory: MatterMemoryStoreLike;
   readonly revision: number;
+  readonly coordinatorRevision: number;
   init?(): MaybePromise<void>;
   close(): MaybePromise<void>;
   getExperimentalSettings(): MaybePromise<MatterExperimentalSettings>;
