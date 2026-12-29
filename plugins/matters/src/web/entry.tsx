@@ -430,7 +430,7 @@ export function register(host: PierWebPluginHost) {
         session,
         binding,
         del,
-        m.needsHumanSessionIds,
+        m.needsHumanMatterChildKeys,
         host.getState().dismissals,
       );
     return buildSessionMenuItems(m, session, { isEn, isMuted });

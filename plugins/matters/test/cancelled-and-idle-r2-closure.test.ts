@@ -177,8 +177,13 @@ test('R2 P1-2: parseValidMatterTimestampMs rejects calendar overflows like 2026-
   assert.ok(Number.isNaN(parseValidMatterTimestampMs('2026-02-28T25:00:00Z')));
   assert.ok(Number.isNaN(parseValidMatterTimestampMs('2026-02-28T10:00:00+25:00')));
 
-  // Valid leap day & timezone offsets parse accurately.
+  // Valid leap day, 0–99 year range, & timezone offsets parse accurately.
   assert.equal(parseValidMatterTimestampMs('2024-02-29T00:00:00Z'), Date.UTC(2024, 1, 29, 0, 0, 0));
+  assert.equal(
+    parseValidMatterTimestampMs('0099-01-01T00:00:00Z'),
+    Date.parse('0099-01-01T00:00:00Z'),
+  );
+  assert.ok(Number.isNaN(parseValidMatterTimestampMs('0099-02-29T00:00:00Z')));
   assert.equal(
     parseValidMatterTimestampMs('2026-12-29T18:00:00+08:00'),
     Date.UTC(2026, 11, 29, 10, 0, 0),

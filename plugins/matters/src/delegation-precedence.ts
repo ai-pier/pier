@@ -20,7 +20,8 @@ export function parseValidMatterTimestampMs(ts?: string | null): number {
   const day = Number(match[3]);
   if (month < 1 || month > 12 || day < 1 || day > 31) return Number.NaN;
 
-  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  const checkDate = new Date(0);
+  checkDate.setUTCFullYear(year, month - 1, day);
   if (
     checkDate.getUTCFullYear() !== year ||
     checkDate.getUTCMonth() !== month - 1 ||

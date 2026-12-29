@@ -580,6 +580,32 @@ export async function migrateMattersPostgresSchema(
         `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters',22,'022_intake_role_version')`,
       );
     }
+    const appliedV23 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 23`,
+    );
+    if (!appliedV23.rows.length) {
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_matter_child_open
+           ON ${tables.delegations}(matter_id, child_session_id)
+           WHERE status NOT IN ('completed', 'cancelled')`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_matter_child_terminal
+           ON ${tables.delegations}(
+             matter_id,
+             child_session_id,
+             COALESCE(NULLIF(completed_at, ''), updated_at) DESC,
+             updated_at DESC,
+             created_at DESC,
+             id ASC
+           )
+           WHERE status IN ('completed', 'cancelled')`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 23, '023_delegations_settlement_indexes')`,
+      );
+    }
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

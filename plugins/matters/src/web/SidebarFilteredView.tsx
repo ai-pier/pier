@@ -197,7 +197,7 @@ export function SidebarFilteredView({
             a,
             ba,
             getDelegationForBinding(matterModel, ba, a.id),
-            matterModel.needsHumanSessionIds,
+            matterModel.needsHumanMatterChildKeys,
             dismissals,
           )
             ? 1
@@ -206,7 +206,7 @@ export function SidebarFilteredView({
             b,
             bb,
             getDelegationForBinding(matterModel, bb, b.id),
-            matterModel.needsHumanSessionIds,
+            matterModel.needsHumanMatterChildKeys,
             dismissals,
           )
             ? 1
@@ -242,7 +242,7 @@ export function SidebarFilteredView({
                     s,
                     b,
                     del,
-                    matterModel.needsHumanSessionIds,
+                    matterModel.needsHumanMatterChildKeys,
                     dismissals,
                     nowMs,
                   );
@@ -282,7 +282,7 @@ export function SidebarFilteredView({
         a,
         ba,
         getDelegationForBinding(matterModel, ba, a.id),
-        matterModel.needsHumanSessionIds,
+        matterModel.needsHumanMatterChildKeys,
         dismissals,
       )
         ? 1
@@ -291,7 +291,7 @@ export function SidebarFilteredView({
         b,
         bb,
         getDelegationForBinding(matterModel, bb, b.id),
-        matterModel.needsHumanSessionIds,
+        matterModel.needsHumanMatterChildKeys,
         dismissals,
       )
         ? 1
@@ -351,7 +351,7 @@ export function SidebarFilteredView({
                 s,
                 b,
                 del,
-                matterModel.needsHumanSessionIds,
+                matterModel.needsHumanMatterChildKeys,
                 dismissals,
                 nowMs,
               );

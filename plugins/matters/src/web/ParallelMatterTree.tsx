@@ -256,14 +256,16 @@ export function ParallelMatterTree({
           s,
           b,
           del,
-          matterModel.needsHumanSessionIds,
+          matterModel.needsHumanMatterChildKeys,
           dismissals,
         );
         const sLiveDel = isLiveDelegation(del);
         if (sRunning) running += 1;
         if (sAttention) needsHuman += 1;
         if (sLiveDel) activeDelegations += 1;
-        if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals, nowMs)) {
+        if (
+          isFocusVisibleSession(s, b, del, matterModel.needsHumanMatterChildKeys, dismissals, nowMs)
+        ) {
           active += 1;
         }
         if (s.id === selectedSessionId) directSelected = true;
@@ -575,7 +577,9 @@ export function ParallelMatterTree({
       const s = filteredById.get(b.sessionId);
       if (!s) continue;
       const del = getDelegationForBinding(matterModel, b);
-      if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals, nowMs)) {
+      if (
+        isFocusVisibleSession(s, b, del, matterModel.needsHumanMatterChildKeys, dismissals, nowMs)
+      ) {
         activeBindings.push(b);
         focusVisibleIds.add(b.sessionId);
       } else {

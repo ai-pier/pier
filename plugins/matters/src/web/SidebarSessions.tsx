@@ -17,6 +17,7 @@ import {
   delegationShortLabel,
   delegationPillTone,
   getDelegationForBinding,
+  getNeedsHumanForBinding,
   isSessionBusy,
   isFocusVisibleSession,
   summarizeSupervisedDelegations,
@@ -213,7 +214,7 @@ export function createSessionRows(
     const binding = matterModel.bindingBySession.get(s.id);
     const del = extra?.delegation ?? getDelegationForBinding(matterModel, binding, s.id);
     const delLabel = del ? delegationShortLabel[del.status][isEn ? 'en' : 'zh'] : undefined;
-    const escalatedList = matterModel.needsHumanByChild.get(s.id) ?? [];
+    const escalatedList = getNeedsHumanForBinding(matterModel, binding, s.id);
     const primaryEsc = escalatedList[0];
     const escReason =
       cleanSessionTitle(
@@ -320,7 +321,11 @@ export function createSessionRows(
             : '一键解除待拍板告警（转为人工接管并移出待介入）',
           icon: 'close',
           onClick: () => {
-            void resolveNeedsHumanInSidebar(s, dismissible.has(s.id) ? dismiss : undefined);
+            void resolveNeedsHumanInSidebar(
+              s,
+              dismissible.has(s.id) ? dismiss : undefined,
+              binding?.matterId ?? primaryEsc.matterId,
+            );
           },
         }
       : undefined;
@@ -353,7 +358,8 @@ export function createSessionRows(
                   title: isEn ? 'Archive to Completed & History' : '一键归档到「已完成与历史」',
                   icon: 'archive',
                   testId: 'session-quick-archive-btn',
-                  onClick: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
+                  onClick: () =>
+                    void settleAndSetWorkState(s.id, 'archived', 'cancel', binding.matterId),
                 }
               : {
                   label: isEn ? 'Archive' : '归档',
@@ -396,7 +402,9 @@ export function createSessionRows(
       const s = filteredById.get(b.sessionId);
       if (!s) continue;
       const del = getDelegationForBinding(matterModel, b);
-      if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals, nowMs)) {
+      if (
+        isFocusVisibleSession(s, b, del, matterModel.needsHumanMatterChildKeys, dismissals, nowMs)
+      ) {
         activeBindings.push(b);
       } else {
         historyBindings.push(b);

@@ -99,19 +99,26 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   }
   const allDelegations = mattersWorkspace?.delegations ?? [];
   const needsHumanSessionIds = new Set<string>();
+  const needsHumanMatterChildKeys = new Set<string>();
   const needsHumanByChild = new Map<string, MatterDelegation[]>();
+  const needsHumanByMatterChild = new Map<string, MatterDelegation[]>();
   const needsHumanBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationsBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationByChild = new Map<string, MatterDelegation>();
   const delegationByMatterChild = new Map<string, MatterDelegation>();
   for (const d of allDelegations) {
+    const matterChildKey = `${d.matterId}\0${d.childSessionId}`;
     if (d.status !== 'cancelled') {
       if (d.status === 'needs-human') {
         // Attribute a needs-human delegation strictly once to its childSessionId, never double-counting supervisorSessionId.
         needsHumanSessionIds.add(d.childSessionId);
+        needsHumanMatterChildKeys.add(matterChildKey);
         const childList = needsHumanByChild.get(d.childSessionId) ?? [];
         childList.push(d);
         needsHumanByChild.set(d.childSessionId, childList);
+        const scopedChildList = needsHumanByMatterChild.get(matterChildKey) ?? [];
+        scopedChildList.push(d);
+        needsHumanByMatterChild.set(matterChildKey, scopedChildList);
         const supList = needsHumanBySupervisor.get(d.supervisorSessionId) ?? [];
         supList.push(d);
         needsHumanBySupervisor.set(d.supervisorSessionId, supList);
@@ -124,7 +131,6 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
       d.childSessionId,
       pickPreferredDelegation(delegationByChild.get(d.childSessionId), d),
     );
-    const matterChildKey = `${d.matterId}\0${d.childSessionId}`;
     delegationByMatterChild.set(
       matterChildKey,
       pickPreferredDelegation(delegationByMatterChild.get(matterChildKey), d),
@@ -139,7 +145,9 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     nonStandaloneIds,
     bindingsByMatter,
     needsHumanSessionIds,
+    needsHumanMatterChildKeys,
     needsHumanByChild,
+    needsHumanByMatterChild,
     needsHumanBySupervisor,
     delegationsBySupervisor,
     delegationByChild,
@@ -149,6 +157,28 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
 }
 
 export type MatterModel = ReturnType<typeof model>;
+
+/**
+ * Resolves `needs-human` delegations for a session strictly scoped to its current matter binding
+ * when available, avoiding cross-matter escalation bleed.
+ */
+export function getNeedsHumanForBinding(
+  m: Pick<MatterModel, 'needsHumanByChild'> & {
+    needsHumanByMatterChild?: ReadonlyMap<string, MatterDelegation[]>;
+  },
+  binding: Pick<MatterSessionBinding, 'matterId' | 'sessionId'> | undefined,
+  fallbackSessionId?: string,
+): readonly MatterDelegation[] {
+  if (binding) {
+    if (m.needsHumanByMatterChild) {
+      return m.needsHumanByMatterChild.get(`${binding.matterId}\0${binding.sessionId}`) ?? [];
+    }
+    return (m.needsHumanByChild.get(binding.sessionId) ?? []).filter(
+      (d) => d.matterId === binding.matterId,
+    );
+  }
+  return fallbackSessionId ? (m.needsHumanByChild.get(fallbackSessionId) ?? []) : [];
+}
 
 /**
  * Resolves the canonical delegation for a session strictly scoped to its current matter binding
@@ -256,9 +286,13 @@ export function computeSubtreeStats(
     sessions += 1;
     const del = getDelegationForBinding(m, b);
     if (isLiveRunning(s)) running += 1;
-    if (isMatterSessionAttention(s, b, del, m.needsHumanSessionIds, dismissals)) needsHuman += 1;
+    if (isMatterSessionAttention(s, b, del, m.needsHumanMatterChildKeys, dismissals)) {
+      needsHuman += 1;
+    }
     if (isLiveDelegation(del)) activeDelegations += 1;
-    if (isFocusVisibleSession(s, b, del, m.needsHumanSessionIds, dismissals, nowMs)) active += 1;
+    if (isFocusVisibleSession(s, b, del, m.needsHumanMatterChildKeys, dismissals, nowMs)) {
+      active += 1;
+    }
   }
   for (const child of m.childrenByParent.get(matterId) ?? []) {
     const sub = computeSubtreeStats(m, child.id, sessionMap, dismissals, searchNeedle, seen, nowMs);
@@ -446,7 +480,9 @@ export function buildActiveCoordinatorEntries(
     const matter = matterModel.matterById.get(b.matterId);
     const s = allById.get(b.sessionId);
     if (!matter || !s) continue;
-    const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId) ?? [];
+    const needsHumanSupervised = (matterModel.needsHumanBySupervisor.get(b.sessionId) ?? []).filter(
+      (d) => d.matterId === b.matterId,
+    );
     const summary = summarizeSupervisedDelegations(matterModel, b.sessionId, allById);
     const attentionChildIdSet = new Set<string>();
     for (const d of needsHumanSupervised) attentionChildIdSet.add(d.childSessionId);
@@ -458,8 +494,13 @@ export function buildActiveCoordinatorEntries(
     }
     const unread = isCoordinatorUnread(b, coordReadAt);
     const attention =
-      isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) ||
-      attentionChildIdSet.size > 0;
+      isMatterSessionAttention(
+        s,
+        b,
+        getDelegationForBinding(matterModel, b),
+        matterModel.needsHumanMatterChildKeys,
+        dismissals,
+      ) || attentionChildIdSet.size > 0;
     const running = isSessionBusy(s) || summary.running > 0;
     const supervisedRunningChildIds = summary.runningItems.map(
       (item) => item.delegation.childSessionId,

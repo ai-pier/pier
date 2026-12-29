@@ -739,6 +739,23 @@ export class MattersStore {
       `CREATE INDEX IF NOT EXISTS matter_delegations_active ON matter_delegations(status) WHERE status = 'active'`,
     );
     this.db.exec(
+      `CREATE INDEX IF NOT EXISTS matter_delegations_matter_child_open
+         ON matter_delegations(matter_id, child_session_id)
+         WHERE status NOT IN ('completed', 'cancelled')`,
+    );
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS matter_delegations_matter_child_terminal
+         ON matter_delegations(
+           matter_id,
+           child_session_id,
+           COALESCE(NULLIF(completed_at, ''), updated_at) DESC,
+           updated_at DESC,
+           created_at DESC,
+           id ASC
+         )
+         WHERE status IN ('completed', 'cancelled')`,
+    );
+    this.db.exec(
       `UPDATE matter_delegations SET pending_since = updated_at
         WHERE pending_callback = 1 AND pending_since IS NULL`,
     );

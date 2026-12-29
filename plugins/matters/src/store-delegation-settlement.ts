@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { PluginSqlExecutor } from '@ai-pier/core/plugin';
+import { parseValidMatterTimestampMs, pickPreferredDelegation } from './delegation-precedence.ts';
 import {
   matterLimits,
   type Matter,
@@ -17,6 +18,9 @@ import type {
 export const UNASSIGN_CANCEL_DEFAULT_SUMMARY = '会话已移出事项，自动取消未完结托管单。';
 
 const SQLITE_IN_CHUNK_SIZE = 400;
+// Top-K window fetched via partial terminal index to absorb cross-timezone offset ordering
+// differences (at most +/-26h) without ever scanning thousands of historical rows.
+const TERMINAL_CANDIDATE_WINDOW = 25;
 
 export interface DelegationChildSettlementInput {
   matterId: string;
@@ -143,10 +147,27 @@ function chunkIds(ids: readonly string[], size = SQLITE_IN_CHUNK_SIZE): string[]
   return chunks;
 }
 
+function hasValidTerminalTimestamp(d: MatterDelegation): boolean {
+  return Number.isFinite(parseValidMatterTimestampMs(d.completedAt || d.updatedAt));
+}
+
+function pickBestTerminal(candidates: readonly MatterDelegation[]): MatterDelegation | undefined {
+  let best: MatterDelegation | undefined;
+  for (const candidate of candidates) {
+    best = pickPreferredDelegation(best, candidate);
+  }
+  return best;
+}
+
 /**
- * Targeted O(k) SQLite lookup for attention failure-suppression filtering.
- * Short-circuits with 0 SQL when `sessionIds` is empty and skips `matters` / `matter_delegations`
- * completely when none of the candidate sessions have focused matter bindings.
+ * Targeted O(k log H) SQLite lookup for attention failure-suppression filtering:
+ * - Short-circuits with 0 SQL when `sessionIds` is empty.
+ * - Filters to focused non-coordinator bindings (`role != 'coordinator'`), since coordinators
+ *   are never suppressed.
+ * - Uses partial open index (`LIMIT 1`) to detect any live delegation in O(log H).
+ * - Skips terminal delegation queries completely when `workState` is already `done`/`archived`.
+ * - For `workState = 'active'` members with no open delegations, fetches only a bounded top-K
+ *   slice via the partial terminal index and reduces with {@link pickPreferredDelegation}.
  */
 export function loadSettlementInputsSqlite(
   db: DatabaseSync,
@@ -162,7 +183,8 @@ export function loadSettlementInputsSqlite(
     const placeholders = batch.map(() => '?').join(',');
     const rows = db
       .prepare(
-        `SELECT * FROM matter_sessions WHERE focused = 1 AND session_id IN (${placeholders})`,
+        `SELECT * FROM matter_sessions
+          WHERE focused = 1 AND role != 'coordinator' AND session_id IN (${placeholders})`,
       )
       .all(...batch) as unknown as BindingRow[];
     for (const row of rows) bindings.push(mapBinding(row));
@@ -186,29 +208,79 @@ export function loadSettlementInputsSqlite(
 
   const activeMatterIdSet = new Set(matters.map((m) => m.id));
   const activeBindings = bindings.filter((b) => activeMatterIdSet.has(b.matterId));
-  const activeSessionIds = uniqueNonEmptyIds(activeBindings.map((b) => b.sessionId));
-  if (activeSessionIds.length === 0) {
+  if (activeBindings.length === 0) {
     return { matters, bindings: [], delegations: [] };
   }
 
+  const openStmt = db.prepare(
+    `SELECT * FROM matter_delegations
+      WHERE matter_id = ? AND child_session_id = ?
+        AND status NOT IN ('completed', 'cancelled')
+      LIMIT 1`,
+  );
+  const terminalStmt = db.prepare(
+    `SELECT * FROM matter_delegations
+      WHERE matter_id = ? AND child_session_id = ?
+        AND status IN ('completed', 'cancelled')
+      ORDER BY COALESCE(NULLIF(completed_at, ''), updated_at) DESC,
+               updated_at DESC,
+               created_at DESC,
+               id ASC
+      LIMIT ?`,
+  );
+  const isoFallbackStmt = db.prepare(
+    `SELECT * FROM matter_delegations
+      WHERE matter_id = ? AND child_session_id = ?
+        AND status IN ('completed', 'cancelled')
+        AND COALESCE(NULLIF(completed_at, ''), updated_at) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+      ORDER BY COALESCE(NULLIF(completed_at, ''), updated_at) DESC,
+               updated_at DESC,
+               created_at DESC,
+               id ASC
+      LIMIT ?`,
+  );
+
   const delegations: MatterDelegation[] = [];
-  for (const batch of chunkIds(activeSessionIds)) {
-    const placeholders = batch.map(() => '?').join(',');
-    const rows = db
-      .prepare(`SELECT * FROM matter_delegations WHERE child_session_id IN (${placeholders})`)
-      .all(...batch) as unknown as DelegationRow[];
-    for (const row of rows) {
-      if (activeMatterIdSet.has(row.matter_id)) {
-        delegations.push(mapDelegation(row));
+  for (const binding of activeBindings) {
+    const openRow = openStmt.get(binding.matterId, binding.sessionId) as unknown as
+      | DelegationRow
+      | undefined;
+    if (openRow) {
+      delegations.push(mapDelegation(openRow));
+      continue;
+    }
+    if (binding.workState === 'done' || binding.workState === 'archived') {
+      continue;
+    }
+    const termRows = terminalStmt.all(
+      binding.matterId,
+      binding.sessionId,
+      TERMINAL_CANDIDATE_WINDOW,
+    ) as unknown as DelegationRow[];
+    if (termRows.length === 0) continue;
+    const mapped = termRows.map(mapDelegation);
+    let best = pickBestTerminal(mapped);
+    if (
+      termRows.length === TERMINAL_CANDIDATE_WINDOW &&
+      (!best || !hasValidTerminalTimestamp(best))
+    ) {
+      const isoRows = isoFallbackStmt.all(
+        binding.matterId,
+        binding.sessionId,
+        TERMINAL_CANDIDATE_WINDOW,
+      ) as unknown as DelegationRow[];
+      for (const row of isoRows) {
+        best = pickPreferredDelegation(best, mapDelegation(row));
       }
     }
+    if (best) delegations.push(best);
   }
 
   return { matters, bindings: activeBindings, delegations };
 }
 
 /**
- * Targeted O(k) Postgres lookup symmetric with {@link loadSettlementInputsSqlite}.
+ * Targeted O(k log H) Postgres lookup symmetric with {@link loadSettlementInputsSqlite}.
  */
 export async function loadSettlementInputsPostgres(
   db: PluginSqlExecutor,
@@ -221,7 +293,8 @@ export async function loadSettlementInputsPostgres(
   }
 
   const bindingRes = await db.query<BindingRow>(
-    `SELECT * FROM ${tables.sessions} WHERE focused AND session_id = ANY($1::text[])`,
+    `SELECT * FROM ${tables.sessions}
+      WHERE focused AND role <> 'coordinator' AND session_id = ANY($1::text[])`,
     [uniqueSessionIds],
   );
   const bindings = bindingRes.rows.map(mapBinding);
@@ -239,21 +312,63 @@ export async function loadSettlementInputsPostgres(
     return { matters: [], bindings: [], delegations: [] };
   }
 
-  const activeMatterIds = matters.map((m) => m.id);
-  const activeMatterIdSet = new Set(activeMatterIds);
+  const activeMatterIdSet = new Set(matters.map((m) => m.id));
   const activeBindings = bindings.filter((b) => activeMatterIdSet.has(b.matterId));
-  const activeSessionIds = uniqueNonEmptyIds(activeBindings.map((b) => b.sessionId));
-  if (activeSessionIds.length === 0) {
+  if (activeBindings.length === 0) {
     return { matters, bindings: [], delegations: [] };
   }
 
-  const delRes = await db.query<DelegationRow>(
-    `SELECT * FROM ${tables.delegations}
-      WHERE child_session_id = ANY($1::text[])
-        AND matter_id = ANY($2::text[])`,
-    [activeSessionIds, activeMatterIds],
-  );
-  const delegations = delRes.rows.map(mapDelegation);
+  const delegations: MatterDelegation[] = [];
+  for (const binding of activeBindings) {
+    const openRes = await db.query<DelegationRow>(
+      `SELECT * FROM ${tables.delegations}
+        WHERE matter_id = $1 AND child_session_id = $2
+          AND status NOT IN ('completed', 'cancelled')
+        LIMIT 1`,
+      [binding.matterId, binding.sessionId],
+    );
+    if (openRes.rows[0]) {
+      delegations.push(mapDelegation(openRes.rows[0]));
+      continue;
+    }
+    if (binding.workState === 'done' || binding.workState === 'archived') {
+      continue;
+    }
+    const termRes = await db.query<DelegationRow>(
+      `SELECT * FROM ${tables.delegations}
+        WHERE matter_id = $1 AND child_session_id = $2
+          AND status IN ('completed', 'cancelled')
+        ORDER BY COALESCE(NULLIF(completed_at, ''), updated_at) DESC,
+                 updated_at DESC,
+                 created_at DESC,
+                 id ASC
+        LIMIT $3`,
+      [binding.matterId, binding.sessionId, TERMINAL_CANDIDATE_WINDOW],
+    );
+    if (termRes.rows.length === 0) continue;
+    let best = pickBestTerminal(termRes.rows.map(mapDelegation));
+    if (
+      termRes.rows.length === TERMINAL_CANDIDATE_WINDOW &&
+      (!best || !hasValidTerminalTimestamp(best))
+    ) {
+      const isoRes = await db.query<DelegationRow>(
+        `SELECT * FROM ${tables.delegations}
+          WHERE matter_id = $1 AND child_session_id = $2
+            AND status IN ('completed', 'cancelled')
+            AND COALESCE(NULLIF(completed_at, ''), updated_at) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+          ORDER BY COALESCE(NULLIF(completed_at, ''), updated_at) DESC,
+                   updated_at DESC,
+                   created_at DESC,
+                   id ASC
+          LIMIT $3`,
+        [binding.matterId, binding.sessionId, TERMINAL_CANDIDATE_WINDOW],
+      );
+      for (const row of isoRes.rows) {
+        best = pickPreferredDelegation(best, mapDelegation(row));
+      }
+    }
+    if (best) delegations.push(best);
+  }
 
   return { matters, bindings: activeBindings, delegations };
 }

@@ -28,13 +28,13 @@ export function computeNextIdleFoldDelayMs(
     const session = allById.get(sessionId);
     if (!session) continue;
     if (session.activity.state !== 'idle' && session.activity.state !== 'unknown') continue;
+    const del = getDelegationForBinding(matterModel, binding);
     if (
       isLiveRunning(session) ||
-      isActiveBlockingAttention(session, matterModel.needsHumanSessionIds)
+      isActiveBlockingAttention(session, matterModel.needsHumanMatterChildKeys, binding, del)
     ) {
       continue;
     }
-    const del = getDelegationForBinding(matterModel, binding);
     if (isLiveDelegation(del) || isExplicitlySettledMember(binding, del)) continue;
     const lastActivityMs = maxValidTimestampMs(session.updatedAt, binding.updatedAt);
     if (!Number.isFinite(lastActivityMs)) continue;

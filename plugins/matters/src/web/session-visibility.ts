@@ -27,12 +27,38 @@ export function isLiveAttention(
 }
 
 /**
+ * Checks whether a session has a `needs-human` escalation in the current matter context.
+ * Supports both matter-scoped composite keys (`${matterId}\0${sessionId}`) for matter views
+ * and plain session IDs for standalone/unit-test callers.
+ */
+function hasNeedsHumanSignal(
+  sessionId: string,
+  needsHumanIds: ReadonlySet<string>,
+  binding?: MatterSessionBinding,
+  delegation?: MatterDelegation,
+): boolean {
+  if (
+    delegation?.status === 'needs-human' &&
+    (!binding || delegation.matterId === binding.matterId)
+  ) {
+    return true;
+  }
+  if (binding && needsHumanIds.has(`${binding.matterId}\0${sessionId}`)) return true;
+  return needsHumanIds.has(sessionId);
+}
+
+/**
  * True only for live human-blocking states (`needs-human`, `waiting-approval`, `waiting-input`,
  * or non-empty `activity.waiting`), excluding historical `failed` / `interrupted` remnants.
  */
-export function isActiveBlockingAttention(s: Session, needsHumanIds: ReadonlySet<string>): boolean {
+export function isActiveBlockingAttention(
+  s: Session,
+  needsHumanIds: ReadonlySet<string>,
+  binding?: MatterSessionBinding,
+  delegation?: MatterDelegation,
+): boolean {
   return (
-    needsHumanIds.has(s.id) ||
+    hasNeedsHumanSignal(s.id, needsHumanIds, binding, delegation) ||
     s.activity.state === 'waiting-approval' ||
     s.activity.state === 'waiting-input' ||
     (s.activity.waiting?.length ?? 0) > 0
@@ -52,9 +78,9 @@ export function isMatterSessionAttention(
   needsHumanIds: ReadonlySet<string>,
   dismissals?: Readonly<Record<string, string>>,
 ): boolean {
-  if (isActiveBlockingAttention(s, needsHumanIds)) return true;
+  if (isActiveBlockingAttention(s, needsHumanIds, binding, delegation)) return true;
   if (isExplicitlySettledMember(binding, delegation)) return false;
-  return isLiveAttention(s, needsHumanIds, dismissals);
+  return isAttentionSession(s, dismissals);
 }
 
 export function maxValidTimestampMs(a?: string, b?: string): number {
@@ -77,11 +103,13 @@ export function isFocusVisibleSession(
   // Unarchived coordinators are never auto-relegated to Completed & History,
   // regardless of legacy workState='done', historical completed delegations, or idle status.
   if (binding?.role === 'coordinator' && binding.workState !== 'archived') return true;
-  if (isLiveRunning(s) || isActiveBlockingAttention(s, needsHumanIds)) return true;
+  if (isLiveRunning(s) || isActiveBlockingAttention(s, needsHumanIds, binding, delegation)) {
+    return true;
+  }
   if (isLiveDelegation(delegation)) return true;
   if (isExplicitlySettledMember(binding, delegation)) return false;
   if (binding?.workState === 'archived') return false;
-  if (isLiveAttention(s, needsHumanIds, dismissals)) return true;
+  if (isAttentionSession(s, dismissals)) return true;
   if (
     binding &&
     binding.role !== 'coordinator' &&
