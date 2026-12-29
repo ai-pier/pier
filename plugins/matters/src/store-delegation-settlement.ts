@@ -229,6 +229,41 @@ export async function migrateSettlementEpochIndexesPostgresV24(
   );
 }
 
+/**
+ * Idempotent PostgreSQL migration v25: normalizes whitespace via `btrim()` in the terminal
+ * epoch partial index expression so blank/whitespace-padded `completed_at` / `updated_at` match
+ * `parseValidMatterTimestampMs` and SQLite's `trim()` expression index identically.
+ */
+export async function migrateSettlementEpochIndexesPostgresV25(
+  tx: PluginSqlExecutor,
+  tables: { schema: string; migrations: string; delegations: string; isoEpochMsFn: string },
+): Promise<void> {
+  const applied = await tx.query(
+    `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 25`,
+  );
+  if (applied.rows.length) return;
+
+  await tx.query(
+    `DROP INDEX IF EXISTS "${tables.schema}"."idx_pier_matters_delegations_matter_child_terminal_epoch"`,
+  );
+  await tx.query(
+    `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_matter_child_terminal_epoch_v2
+       ON ${tables.delegations}(
+         matter_id,
+         child_session_id,
+         ${tables.isoEpochMsFn}(COALESCE(NULLIF(btrim(completed_at), ''), btrim(updated_at))) DESC NULLS LAST,
+         ${tables.isoEpochMsFn}(btrim(updated_at)) DESC NULLS LAST,
+         ${tables.isoEpochMsFn}(btrim(created_at)) DESC NULLS LAST,
+         id ASC
+       )
+       WHERE status IN ('completed', 'cancelled')`,
+  );
+  await tx.query(
+    `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+     VALUES ('matters', 25, '025_delegations_terminal_epoch_trim_index')`,
+  );
+}
+
 function uniqueNonEmptyIds(ids: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -308,13 +343,12 @@ export function loadSettlementInputsSqlite(
       LIMIT 1`,
   );
   const terminalEpochStmt = db.prepare(
-    `SELECT *, unixepoch(COALESCE(NULLIF(completed_at, ''), updated_at), 'subsec') AS __end_epoch
-       FROM matter_delegations
+    `SELECT * FROM matter_delegations
       WHERE matter_id = ? AND child_session_id = ?
         AND status IN ('completed', 'cancelled')
-      ORDER BY unixepoch(COALESCE(NULLIF(completed_at, ''), updated_at), 'subsec') DESC,
-               unixepoch(updated_at, 'subsec') DESC,
-               unixepoch(created_at, 'subsec') DESC,
+      ORDER BY unixepoch(COALESCE(NULLIF(trim(completed_at), ''), trim(updated_at)), 'subsec') DESC,
+               unixepoch(trim(updated_at), 'subsec') DESC,
+               unixepoch(trim(created_at), 'subsec') DESC,
                id ASC
       LIMIT ? OFFSET ?`,
   );
@@ -331,8 +365,8 @@ export function loadSettlementInputsSqlite(
     if (binding.workState === 'done' || binding.workState === 'archived') {
       continue;
     }
-    let best: MatterDelegation | undefined;
-    let bestValidEndMs = Number.NaN;
+    let bestValid: MatterDelegation | undefined;
+    let fallbackInvalid: MatterDelegation | undefined;
     let offset = 0;
     while (true) {
       const pageRows = terminalEpochStmt.all(
@@ -340,34 +374,27 @@ export function loadSettlementInputsSqlite(
         binding.sessionId,
         SQLITE_TERMINAL_PAGE_SIZE,
         offset,
-      ) as unknown as Array<DelegationRow & { __end_epoch: number | null }>;
+      ) as unknown as DelegationRow[];
       if (pageRows.length === 0) break;
 
       for (const row of pageRows) {
         const mapped = mapDelegation(row);
-        best = pickPreferredDelegation(best, mapped);
-        const endMs = parseValidMatterTimestampMs(mapped.completedAt || mapped.updatedAt);
-        if (
-          Number.isFinite(endMs) &&
-          (!Number.isFinite(bestValidEndMs) || endMs > bestValidEndMs)
-        ) {
-          bestValidEndMs = endMs;
+        const endMs = parseValidMatterTimestampMs(mapped.completedAt?.trim() || mapped.updatedAt);
+        if (Number.isFinite(endMs)) {
+          // Rows arrive strictly ordered by exact UTC epoch DESC; the first valid calendar ISO
+          // row is guaranteed to hold the maximum valid terminal timestamp, so short-circuit
+          // immediately without scanning remaining equal-epoch rows.
+          bestValid = mapped;
+          break;
         }
+        fallbackInvalid = pickPreferredDelegation(fallbackInvalid, mapped);
       }
 
-      if (pageRows.length < SQLITE_TERMINAL_PAGE_SIZE) break;
-      const lastEpoch = pageRows[pageRows.length - 1]?.__end_epoch;
-      // Once we have a valid ISO candidate and the page's tail epoch is strictly smaller (or NULL),
-      // no subsequent row in DESC epoch order can outrank `best`.
-      if (
-        Number.isFinite(bestValidEndMs) &&
-        (lastEpoch === null || lastEpoch * 1000 < bestValidEndMs)
-      ) {
-        break;
-      }
+      if (bestValid || pageRows.length < SQLITE_TERMINAL_PAGE_SIZE) break;
       offset += SQLITE_TERMINAL_PAGE_SIZE;
     }
-    if (best) delegations.push(best);
+    const chosen = bestValid ?? fallbackInvalid;
+    if (chosen) delegations.push(chosen);
   }
 
   return { matters, bindings: activeBindings, delegations };
@@ -435,9 +462,9 @@ export async function loadSettlementInputsPostgres(
       `SELECT * FROM ${tables.delegations}
         WHERE matter_id = $1 AND child_session_id = $2
           AND status IN ('completed', 'cancelled')
-        ORDER BY ${tables.isoEpochMsFn}(COALESCE(NULLIF(completed_at, ''), updated_at)) DESC NULLS LAST,
-                 ${tables.isoEpochMsFn}(updated_at) DESC NULLS LAST,
-                 ${tables.isoEpochMsFn}(created_at) DESC NULLS LAST,
+        ORDER BY ${tables.isoEpochMsFn}(COALESCE(NULLIF(btrim(completed_at), ''), btrim(updated_at))) DESC NULLS LAST,
+                 ${tables.isoEpochMsFn}(btrim(updated_at)) DESC NULLS LAST,
+                 ${tables.isoEpochMsFn}(btrim(created_at)) DESC NULLS LAST,
                  id ASC
         LIMIT 1`,
       [binding.matterId, binding.sessionId],

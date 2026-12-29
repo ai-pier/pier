@@ -5,7 +5,10 @@ import { matterLimits } from './model.ts';
 import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
 import { migrateDirectoryPostgresV14 } from './store-directory-postgres.ts';
 import { migrateGlobalMemoryPostgresV15 } from './store-global-memory-postgres.ts';
-import { migrateSettlementEpochIndexesPostgresV24 } from './store-delegation-settlement.ts';
+import {
+  migrateSettlementEpochIndexesPostgresV24,
+  migrateSettlementEpochIndexesPostgresV25,
+} from './store-delegation-settlement.ts';
 
 export { PostgresMatterMemoryStore } from './store-postgres-memory.ts';
 
@@ -610,6 +613,7 @@ export async function migrateMattersPostgresSchema(
       );
     }
     await migrateSettlementEpochIndexesPostgresV24(tx, tables);
+    await migrateSettlementEpochIndexesPostgresV25(tx, tables);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

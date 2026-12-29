@@ -102,7 +102,7 @@ export function registerSessionRoutes(
           : { expectedMatterId: existingBinding.matterId }),
       });
       if (input.summary?.trim() || input.receipt) {
-        await engine.recordExternalProgress(sessionId, 'note');
+        await engine.recordExternalProgress(sessionId, 'note', binding.matterId);
       }
       if (input.workState === 'done' || input.workState === 'archived') {
         const closeReason =

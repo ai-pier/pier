@@ -87,8 +87,8 @@ export function compareDelegationPrecedence(a: MatterDelegation, b: MatterDelega
 
   if (delegationPrecedenceRank[a.status] === 5) {
     const endDiff = compareTimestampDesc(
-      a.completedAt || a.updatedAt,
-      b.completedAt || b.updatedAt,
+      a.completedAt?.trim() || a.updatedAt,
+      b.completedAt?.trim() || b.updatedAt,
     );
     if (endDiff !== 0) return endDiff;
   }
@@ -135,7 +135,7 @@ export function isExplicitlySettledMember(
   ) {
     const bindingUpdatedMs = parseValidMatterTimestampMs(binding.updatedAt);
     const delEndMs = parseValidMatterTimestampMs(
-      scopedDelegation.completedAt || scopedDelegation.updatedAt,
+      scopedDelegation.completedAt?.trim() || scopedDelegation.updatedAt,
     );
     const restoredAfterCompletion =
       binding.workState === 'active' &&
