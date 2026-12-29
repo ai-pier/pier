@@ -1,5 +1,25 @@
 import type { UiLocale } from '../i18n.tsx';
 import type { DocGroup, DocGroupId, DocSlug, QuickStartTab } from './catalog.ts';
+import {
+  BUILTIN_DOC_SLUG_SET,
+  sanitizeDocsVersion,
+  sanitizeHiddenDocSlugs,
+  sanitizeLandingOverrides,
+  type OverlayLandingOverrides,
+} from './docs-overlay-landing.ts';
+export {
+  mergeJourneyCards,
+  mergeShowcaseFeatures,
+  mergeTopologyFlowHops,
+  mergeTopologyNodes,
+  sanitizeHiddenDocSlugs,
+  sanitizeLandingOverrides,
+  type OverlayJourneyCardPatch,
+  type OverlayLandingOverrides,
+  type OverlayShowcaseFeaturePatch,
+  type OverlayTopologyHopPatch,
+  type OverlayTopologyNodePatch,
+} from './docs-overlay-landing.ts';
 
 export type OverlayPosition = 'start' | 'end';
 export type OverlayMatterScope = 'matter_a' | 'matter_b';
@@ -105,17 +125,20 @@ export interface OverlayDemoChannelTab {
 }
 
 export interface DocsOverlayManifest {
+  docsVersion?: string;
   siteBadge?: Record<UiLocale, string>;
   imagesBaseUrl?: string;
   headerLinks?: OverlayExternalLink[];
   extraGroups?: OverlayDocGroup[];
   extraDocs?: OverlayDocItem[];
+  hiddenDocSlugs?: string[];
   extraQuickStartTabs?: OverlayQuickStartTab[];
   hiddenQuickStartTabIds?: string[];
   replaceQuickStartTabs?: boolean;
   liveWorkbenchOverlay?: OverlayLiveWorkbenchConfig;
   demoChannelTab?: OverlayDemoChannelTab;
   trustCardNotes?: Partial<Record<TrustCardId, Record<UiLocale, string>>>;
+  landingOverrides?: OverlayLandingOverrides;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -462,6 +485,7 @@ function sanitizeTrustCardNotes(
 
 export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null {
   if (!isRecord(input)) return null;
+  const docsVersion = sanitizeDocsVersion(input.docsVersion);
   const siteBadge = readLocalizedText(input.siteBadge);
   const imagesBaseUrl = sanitizeImagesBaseUrl(input.imagesBaseUrl);
 
@@ -538,22 +562,33 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     }
   }
   const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
+  const extraDocSlugSet = new Set(extraDocs.map((doc) => doc.slug));
+  const hiddenDocSlugs = sanitizeHiddenDocSlugs(input.hiddenDocSlugs, extraDocSlugSet);
+  const hiddenDocSlugSet = new Set(hiddenDocSlugs ?? []);
+  const visibleDocSlugs = new Set<string>([
+    ...[...BUILTIN_DOC_SLUG_SET].filter((slug) => !hiddenDocSlugSet.has(slug)),
+    ...extraDocSlugSet,
+  ]);
   const headerLinks = sanitizeHeaderLinks(input.headerLinks);
   const liveWorkbenchOverlay = sanitizeLiveWorkbenchOverlay(input.liveWorkbenchOverlay);
   const demoChannelTab = sanitizeDemoChannelTab(input.demoChannelTab);
   const trustCardNotes = sanitizeTrustCardNotes(input.trustCardNotes);
+  const landingOverrides = sanitizeLandingOverrides(input.landingOverrides, visibleDocSlugs);
 
   return {
+    ...(docsVersion ? { docsVersion } : {}),
     ...(siteBadge ? { siteBadge } : {}),
     ...(imagesBaseUrl ? { imagesBaseUrl } : {}),
     ...(headerLinks ? { headerLinks } : {}),
     extraGroups,
     extraDocs,
+    ...(hiddenDocSlugs ? { hiddenDocSlugs } : {}),
     extraQuickStartTabs,
     ...(hiddenQuickStartTabIds.length ? { hiddenQuickStartTabIds } : {}),
     ...(replaceQuickStartTabs ? { replaceQuickStartTabs: true } : {}),
     ...(liveWorkbenchOverlay ? { liveWorkbenchOverlay } : {}),
     ...(demoChannelTab ? { demoChannelTab } : {}),
     ...(trustCardNotes ? { trustCardNotes } : {}),
+    ...(landingOverrides ? { landingOverrides } : {}),
   };
 }

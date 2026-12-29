@@ -1,9 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
-import type { DocSlug } from './catalog.ts';
+import {
+  docBySlug,
+  mergeTopologyFlowHops,
+  mergeTopologyNodes,
+  type DocNavItem,
+  type DocSlug,
+  type DocsOverlayManifest,
+} from './catalog.ts';
 import { archLayers, archViews } from './arch-data-layers.ts';
-import { topologyNodes } from './arch-data-topology.ts';
+import { topologyFlowHops, topologyNodes } from './arch-data-topology.ts';
 import { engineeringInvariants, intrusionModes } from './arch-data-deep.ts';
 import type {
   ArchViewId,
@@ -34,12 +41,16 @@ export function isArchViewId(value: string | undefined): value is ArchViewId {
 export function ArchitectureInteractive({
   locale,
   activeView,
+  overlay,
+  visibleDocBySlug,
   onSelectView,
   onNavigateHome,
   onNavigateDoc,
 }: {
   locale: UiLocale;
   activeView: ArchViewId;
+  overlay?: DocsOverlayManifest | null;
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>;
   onSelectView: (view: ArchViewId) => void;
   onNavigateHome: () => void;
   onNavigateDoc: (slug: DocSlug) => void;
@@ -100,9 +111,15 @@ export function ArchitectureInteractive({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [stepView]);
 
+  const visibleTopologyNodes = useMemo(() => mergeTopologyNodes(topologyNodes, overlay), [overlay]);
+  const visibleTopologyFlowHops = useMemo(
+    () => mergeTopologyFlowHops(topologyFlowHops, overlay),
+    [overlay],
+  );
+
   const activeLayer = archLayers.find((item) => item.id === selectedLayerId) ?? archLayers[0]!;
   const activeTopoNode =
-    topologyNodes.find((item) => item.id === selectedTopoNodeId) ?? topologyNodes[0]!;
+    visibleTopologyNodes.find((item) => item.id === selectedTopoNodeId) ?? visibleTopologyNodes[0]!;
   const activeIntrusionMode =
     intrusionModes.find((item) => item.id === intrusionModeId) ?? intrusionModes[0]!;
   const activeIntrusionStage =
@@ -124,14 +141,26 @@ export function ArchitectureInteractive({
             <kbd>→</kbd>
             <span>{isEn ? 'Switch views' : '切换章节'}</span>
           </span>
-          <button
-            type="button"
-            className="quiet-link-btn"
-            data-testid="arch-full-doc-link"
-            onClick={() => onNavigateDoc('architecture')}
-          >
-            {isEn ? 'Full Architecture Docs →' : '完整架构与嵌入文档 →'}
-          </button>
+          {!visibleDocBySlug || visibleDocBySlug.has('architecture') ? (
+            <button
+              type="button"
+              className="quiet-link-btn"
+              data-testid="arch-full-doc-link"
+              onClick={() => onNavigateDoc('architecture')}
+            >
+              {isEn ? 'Full Architecture Docs →' : '完整架构与嵌入文档 →'}
+            </button>
+          ) : docBySlug.get('architecture')?.githubPath?.[locale] ? (
+            <a
+              className="quiet-link-btn"
+              data-testid="arch-full-doc-link"
+              href={`https://github.com/ai-pier/pier/blob/main/${docBySlug.get('architecture')!.githubPath![locale]}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {isEn ? 'Full Architecture Docs ↗' : '完整架构与嵌入文档 ↗'}
+            </a>
+          ) : null}
         </div>
       </div>
 
@@ -189,6 +218,8 @@ export function ArchitectureInteractive({
           {currentView.id === 'topology' && (
             <TopologyCanvas
               locale={locale}
+              nodes={visibleTopologyNodes}
+              flowHops={visibleTopologyFlowHops}
               selectedNodeId={selectedTopoNodeId}
               onSelectNode={setSelectedTopoNodeId}
             />
@@ -221,6 +252,7 @@ export function ArchitectureInteractive({
               locale={locale}
               layer={activeLayer}
               selectedPackageId={selectedPackageId}
+              visibleDocBySlug={visibleDocBySlug}
               onNavigateDoc={onNavigateDoc}
             />
           )}
@@ -228,6 +260,7 @@ export function ArchitectureInteractive({
             <TopologyInspector
               locale={locale}
               node={activeTopoNode}
+              visibleDocBySlug={visibleDocBySlug}
               onNavigateDoc={onNavigateDoc}
             />
           )}

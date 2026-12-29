@@ -1,6 +1,11 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseDemoChannelTab } from './build-overlay-demo.mjs';
+import {
+  assertNoReservedKeys,
+  parseHiddenDocSlugs,
+  parseLandingOverrides,
+} from './build-overlay-landing.mjs';
 
 export const BUILTIN_DOC_SOURCES = {
   'quick-start': { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
@@ -166,7 +171,11 @@ async function readOverlayMarkdownFile(overlayDir, relPath, field) {
   if (!isInsideRoot(overlayBoundary, realTarget)) {
     throw new Error(`Overlay markdown realpath for "${field}" escapes overlay root: ${relPath}`);
   }
-  return readFile(realTarget, 'utf8');
+  const content = await readFile(realTarget, 'utf8');
+  if (!content.trim()) {
+    throw new Error(`Overlay markdown file for "${field}" must not be empty: ${relPath}`);
+  }
+  return content;
 }
 
 const LIVE_RULE_REQUIRED_TEXT_FIELDS = [
@@ -284,6 +293,7 @@ export async function loadDocsOverlay(overlayInput) {
   if (!isPlainObject(raw)) {
     throw new Error('Docs overlay manifest root must be a JSON object.');
   }
+  assertNoReservedKeys(raw, 'manifest');
 
   const siteBadge =
     raw.siteBadge !== undefined ? parseLocalizedText(raw.siteBadge, 'siteBadge') : undefined;
@@ -401,7 +411,13 @@ export async function loadDocsOverlay(overlayInput) {
     }
   }
 
-  const validDocSlugs = new Set([...Object.keys(BUILTIN_DOC_SOURCES), ...seenSlugs]);
+  const builtinDocSlugSet = new Set(Object.keys(BUILTIN_DOC_SOURCES));
+  const hiddenDocSlugs = parseHiddenDocSlugs(raw.hiddenDocSlugs, builtinDocSlugSet, seenSlugs);
+  const hiddenDocSlugSet = new Set(hiddenDocSlugs ?? []);
+  const validDocSlugs = new Set([
+    ...Object.keys(BUILTIN_DOC_SOURCES).filter((slug) => !hiddenDocSlugSet.has(slug)),
+    ...seenSlugs,
+  ]);
   const extraQuickStartTabs = [];
   const seenTabIds = new Set();
   if (raw.extraQuickStartTabs !== undefined) {
@@ -505,6 +521,11 @@ export async function loadDocsOverlay(overlayInput) {
   const liveWorkbenchOverlay = parseLiveWorkbenchOverlay(raw.liveWorkbenchOverlay);
   const demoChannelTab = parseDemoChannelTab(raw.demoChannelTab, parseLocalizedText);
   const trustCardNotes = parseTrustCardNotes(raw.trustCardNotes);
+  const landingOverrides = parseLandingOverrides(
+    raw.landingOverrides,
+    validDocSlugs,
+    parseLocalizedText,
+  );
 
   let imagesDir;
   if (raw.extraImagesDir !== undefined) {
@@ -537,12 +558,14 @@ export async function loadDocsOverlay(overlayInput) {
       ...(headerLinks ? { headerLinks } : {}),
       extraGroups,
       extraDocs,
+      ...(hiddenDocSlugs ? { hiddenDocSlugs } : {}),
       extraQuickStartTabs,
       ...(hiddenQuickStartTabIds ? { hiddenQuickStartTabIds } : {}),
       ...(replaceQuickStartTabs ? { replaceQuickStartTabs } : {}),
       ...(liveWorkbenchOverlay ? { liveWorkbenchOverlay } : {}),
       ...(demoChannelTab ? { demoChannelTab } : {}),
       ...(trustCardNotes ? { trustCardNotes } : {}),
+      ...(landingOverrides ? { landingOverrides } : {}),
     },
     extraBundle,
     imagesDir,

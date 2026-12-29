@@ -1,5 +1,6 @@
 import { buildHtmlRuntime } from '@ai-pier/react/build-html-runtime';
 import { build } from 'esbuild';
+import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -116,18 +117,34 @@ try {
     if (docsOverlay?.imagesDir) {
       await cp(docsOverlay.imagesDir, staging + '/images', { recursive: true, force: true });
     }
+    const hiddenDocSlugs = new Set(docsOverlay?.manifest?.hiddenDocSlugs ?? []);
     const docsBundle = {};
     for (const [slug, files] of Object.entries(BUILTIN_DOC_SOURCES)) {
+      if (hiddenDocSlugs.has(slug)) continue;
       docsBundle[slug] = {
         zh: await readFile(join(repoRoot, files.zh), 'utf8'),
         en: await readFile(join(repoRoot, files.en), 'utf8'),
       };
     }
+    let rawOverlayJson = '';
     if (docsOverlay) {
       Object.assign(docsBundle, docsOverlay.extraBundle);
-      await writeFile(staging + '/docs-overlay.json', JSON.stringify(docsOverlay.manifest));
+      rawOverlayJson = JSON.stringify(docsOverlay.manifest);
     }
-    await writeFile(staging + '/docs-bundle.json', JSON.stringify(docsBundle));
+    const docsBundleJson = JSON.stringify(docsBundle);
+    const docsVersion = createHash('sha256')
+      .update(docsBundleJson)
+      .update('\0')
+      .update(rawOverlayJson)
+      .digest('hex')
+      .slice(0, 12);
+    if (docsOverlay) {
+      await writeFile(
+        staging + '/docs-overlay.json',
+        JSON.stringify({ ...docsOverlay.manifest, docsVersion }),
+      );
+    }
+    await writeFile(staging + '/docs-bundle.json', docsBundleJson);
     await emitMachineReadableDocs({
       staging,
       basePrefix,
@@ -146,17 +163,20 @@ try {
         .replace(/"/g, '&quot;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
-    const portalMeta = docsOverlay
-      ? [
-          baseMeta,
-          `<meta name="pier-docs-overlay" content="1" />`,
-          ...(docsOverlay.manifest?.imagesBaseUrl
-            ? [
-                `<meta name="pier-images-base" content="${escapeMetaAttr(docsOverlay.manifest.imagesBaseUrl)}" />`,
-              ]
-            : []),
-        ].join('\n    ')
-      : baseMeta;
+    const portalMeta = [
+      baseMeta,
+      `<meta name="pier-docs-version" content="${docsVersion}" />`,
+      ...(docsOverlay
+        ? [
+            `<meta name="pier-docs-overlay" content="1" />`,
+            ...(docsOverlay.manifest?.imagesBaseUrl
+              ? [
+                  `<meta name="pier-images-base" content="${escapeMetaAttr(docsOverlay.manifest.imagesBaseUrl)}" />`,
+                ]
+              : []),
+          ]
+        : []),
+    ].join('\n    ');
     const portalHtml = page(
       'src/docs-site/main.tsx',
       'src/docs-site/docs.css',

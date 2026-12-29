@@ -39,6 +39,7 @@ export function BuildAdeMorphDemo({
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const kanbanShellRef = useRef<HTMLDivElement | null>(null);
   const approvalTargetSessionIdRef = useRef<string>(APPROVAL_SESSION_ID);
+  const isDraggingCardRef = useRef(false);
   const wasOverlayOpenRef = useRef(false);
 
   const closeOverlay = useCallback(() => {
@@ -142,19 +143,25 @@ export function BuildAdeMorphDemo({
     return (
       <div
         key={item.id}
-        className={'ade-kb-card' + (isWaiting ? ' is-waiting' : '')}
+        className={
+          'ade-kb-card' + (isWaiting ? ' is-waiting' : '') + (isApprovalCard ? ' is-clickable' : '')
+        }
         data-testid={`ade-kb-card-${item.id}`}
         data-session-status={item.status}
         draggable={isWaiting}
         onDragStart={
           isWaiting
             ? (e) => {
+                isDraggingCardRef.current = true;
                 e.dataTransfer.setData('text/plain', item.id);
                 e.dataTransfer.effectAllowed = 'move';
               }
             : undefined
         }
-        onDragEnd={() => setDragOverWorking(false)}
+        onDragEnd={() => {
+          isDraggingCardRef.current = false;
+          setDragOverWorking(false);
+        }}
       >
         <div className="ade-kb-card-top">
           <span className="ade-kb-matter">{item.matterTitle[locale]}</span>
@@ -178,7 +185,10 @@ export function BuildAdeMorphDemo({
             className={'btn ade-kb-approve-btn' + (isWaiting ? ' btn-primary' : '')}
             data-testid="ade-kb-open-overlay"
             data-morph-card-id={item.id}
-            onClick={() => openOverlay(item.id)}
+            onClick={() => {
+              if (isDraggingCardRef.current) return;
+              openOverlay(item.id);
+            }}
           >
             <Icon name={isWaiting ? 'shield' : 'check'} size={12} />
             <span>

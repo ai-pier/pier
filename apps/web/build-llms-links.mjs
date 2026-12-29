@@ -33,6 +33,34 @@ export function buildPublishedRepoPathMap(builtinDocSources, docsBundle) {
   return map;
 }
 
+/**
+ * Build a lookup of all built-in doc repo paths and slug filenames (including hidden
+ * built-in docs) so overlay docs referencing built-in markdown files resolve to
+ * published static docs when visible or canonical public GitHub URLs when hidden.
+ */
+export function buildBuiltinDocLookup(builtinDocSources = {}) {
+  const byRepoPath = new Map();
+  const bySlugFile = new Map();
+  const addRepoPath = (repoPath, target) => {
+    const normalized = posix.normalize(repoPath).replace(/^\.\//, '');
+    if (!byRepoPath.has(normalized)) byRepoPath.set(normalized, target);
+  };
+
+  for (const [slug, files] of Object.entries(builtinDocSources)) {
+    if (files?.zh) {
+      const zhTarget = { slug, lang: 'zh', repoPath: files.zh };
+      addRepoPath(files.zh, zhTarget);
+      bySlugFile.set(`${slug}.md`, zhTarget);
+    }
+    if (files?.en) {
+      const enTarget = { slug, lang: 'en', repoPath: files.en };
+      addRepoPath(files.en, enTarget);
+      bySlugFile.set(`${slug}.en.md`, enTarget);
+    }
+  }
+  return { byRepoPath, bySlugFile };
+}
+
 function splitUrlSuffix(rawUrl) {
   const match = /^([^?#]*)(.*)$/.exec(rawUrl);
   return {
@@ -53,12 +81,35 @@ export function rewriteStaticMarkdownUrl(rawUrl, ctx) {
     lang,
     sourceRepoPath,
     publishedByRepoPath,
+    builtinDocLookup,
     docsBundle,
     emitIntegrationAlias,
   } = ctx;
 
   if (pathPart.startsWith('/')) {
-    if (basePrefix !== '/' && pathPart.startsWith(basePrefix)) {
+    const hasBasePrefix = basePrefix !== '/' && pathPart.startsWith(basePrefix);
+    const siteRel = hasBasePrefix ? pathPart.slice(basePrefix.length) : pathPart.slice(1);
+    const rootDocMatch = /^docs\/([a-z0-9]+(?:-[a-z0-9]+)*)(\.en)?\.md$/.exec(siteRel);
+    if (rootDocMatch) {
+      const slug = rootDocMatch[1];
+      const isEn = Boolean(rootDocMatch[2]);
+      if (Object.hasOwn(docsBundle, slug)) {
+        return `${formatStaticPath(basePrefix, `docs/${slug}${isEn ? '.en' : ''}.md`)}${suffix}`;
+      }
+      if (slug === 'integration' && !isEn && emitIntegrationAlias) {
+        return `${formatStaticPath(basePrefix, 'docs/integration.md')}${suffix}`;
+      }
+      if (builtinDocLookup) {
+        const slugFile = `${slug}${isEn ? '.en' : ''}.md`;
+        const builtinTarget =
+          builtinDocLookup.bySlugFile.get(slugFile) ??
+          builtinDocLookup.byRepoPath.get(`docs/${slugFile}`);
+        if (builtinTarget) {
+          return `${PUBLIC_REPO_BLOB_BASE}${builtinTarget.repoPath}${suffix}`;
+        }
+      }
+    }
+    if (hasBasePrefix) {
       return trimmed;
     }
     if (
@@ -102,7 +153,7 @@ export function rewriteStaticMarkdownUrl(rawUrl, ctx) {
     return rawUrl;
   }
 
-  // Overlay or synthetic doc without a repository source path: normalize image & published doc links.
+  // Overlay or synthetic doc without a repository source path: normalize image & doc links.
   const imgMatch = OVERLAY_IMAGE_REL_PATTERN.exec(pathPart);
   if (imgMatch && imgMatch[1] && !imgMatch[1].includes('..')) {
     return `${formatStaticPath(basePrefix, `images/${imgMatch[1]}`)}${suffix}`;
@@ -117,6 +168,21 @@ export function rewriteStaticMarkdownUrl(rawUrl, ctx) {
     }
     if (slug === 'integration' && !isEn && emitIntegrationAlias) {
       return `${formatStaticPath(basePrefix, 'docs/integration.md')}${suffix}`;
+    }
+  }
+
+  if (builtinDocLookup) {
+    const stripped = posix.normalize(pathPart).replace(/^(?:\.\/|\.\.\/)+/, '');
+    const builtinTarget =
+      builtinDocLookup.byRepoPath.get(stripped) ??
+      builtinDocLookup.byRepoPath.get(`docs/${stripped}`) ??
+      builtinDocLookup.bySlugFile.get(stripped);
+    if (builtinTarget) {
+      if (Object.hasOwn(docsBundle, builtinTarget.slug)) {
+        const suffixLang = builtinTarget.lang === 'en' ? '.en' : '';
+        return `${formatStaticPath(basePrefix, `docs/${builtinTarget.slug}${suffixLang}.md`)}${suffix}`;
+      }
+      return `${PUBLIC_REPO_BLOB_BASE}${builtinTarget.repoPath}${suffix}`;
     }
   }
 

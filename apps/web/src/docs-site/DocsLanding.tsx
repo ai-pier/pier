@@ -6,6 +6,8 @@ import type { LandingPerspective } from './build-ade-data.ts';
 import { BuildAdeLanding } from './BuildAdeLanding.tsx';
 import {
   journeyCards,
+  mergeJourneyCards,
+  mergeShowcaseFeatures,
   packageMatrix,
   quickStartTabs,
   resolveDocImageUrl,
@@ -16,6 +18,8 @@ import {
   type QuickStartTab,
 } from './catalog.ts';
 import { CopySnippetBox } from './CopySnippetBox.tsx';
+import { DocActionLink } from './DocActionLink.tsx';
+import { resolveDocActionTarget } from './docs-route-utils.ts';
 import { HeroPerspectiveSwitcher } from './HeroPerspectiveSwitcher.tsx';
 import { LiveWorkbench } from './LiveWorkbench.tsx';
 import { TRUST_CARDS } from './live-workbench-data.ts';
@@ -25,7 +29,7 @@ export function DocsLanding({
   locale,
   isEn,
   base,
-  perspective,
+  perspective = 'use',
   onSelectPerspective,
   overlay,
   imagesBasePending = false,
@@ -38,8 +42,8 @@ export function DocsLanding({
   locale: UiLocale;
   isEn: boolean;
   base: string;
-  perspective: LandingPerspective;
-  onSelectPerspective: (next: LandingPerspective) => void;
+  perspective?: LandingPerspective;
+  onSelectPerspective?: (next: LandingPerspective) => void;
   overlay: DocsOverlayManifest | null;
   imagesBasePending?: boolean;
   mergedCatalog: readonly DocNavItem[];
@@ -84,6 +88,15 @@ export function DocsLanding({
   const quickTabNote = quickTab.note?.[locale]?.trim() ?? '';
   const quickTabDocSlug = quickTab.docSlug;
   const quickTabExternalLink = quickTab.externalLink;
+  const visibleDocBySlug = useMemo(
+    () => new Map<DocSlug, DocNavItem>(mergedCatalog.map((item) => [item.slug, item])),
+    [mergedCatalog],
+  );
+  const visibleJourneyCards = useMemo(() => mergeJourneyCards(journeyCards, overlay), [overlay]);
+  const visibleShowcaseFeatures = useMemo(
+    () => mergeShowcaseFeatures(showcaseFeatures, overlay),
+    [overlay],
+  );
 
   const jumpToQuickStart = () => {
     document.getElementById('quick-start-tabs')?.scrollIntoView({ behavior: 'smooth' });
@@ -96,7 +109,7 @@ export function DocsLanding({
           perspective={perspective}
           locale={locale}
           isEn={isEn}
-          onSelect={onSelectPerspective}
+          onSelect={onSelectPerspective ?? (() => {})}
         />
 
         {perspective === 'build' ? (
@@ -105,6 +118,7 @@ export function DocsLanding({
             isEn={isEn}
             base={base}
             overlay={overlay}
+            visibleDocBySlug={visibleDocBySlug}
             imagesBasePending={imagesBasePending}
             onNavigateDoc={onNavigateDoc}
           />
@@ -229,9 +243,10 @@ export function DocsLanding({
                   : '1 分钟上手 — 发给 Agent 或 1 行开箱'}
               </h2>
               <p>
-                {isEn
-                  ? 'Auto-adapts to local Macs, Linux boxes, and SSH remote devboxes with zero nvm juggling or memorized port-forward flags — plus zero-server Tailscale and team platform embedding.'
-                  : '本机与 SSH 开发机自动适配，免手切 Node 24 与死记端口转发命令；同时覆盖多机与手机直连及团队平台嵌入。'}
+                {overlay?.landingOverrides?.quickStartSubtitle?.[locale] ??
+                  (isEn
+                    ? 'Auto-adapts to local Macs, Linux boxes, and SSH remote devboxes with zero nvm juggling or memorized port-forward flags — plus zero-server Tailscale and team platform embedding.'
+                    : '本机与 SSH 开发机自动适配，免手切 Node 24 与死记端口转发命令；同时覆盖多机与手机直连及团队平台嵌入。')}
               </p>
             </div>
 
@@ -269,13 +284,16 @@ export function DocsLanding({
                           </a>
                         )}
                         {quickTabDocSlug && (
-                          <button
-                            type="button"
+                          <DocActionLink
+                            slug={quickTabDocSlug}
+                            locale={locale}
+                            visibleDocBySlug={visibleDocBySlug}
+                            onNavigateDoc={onNavigateDoc}
                             className="quiet-link-btn"
-                            onClick={() => onNavigateDoc(quickTabDocSlug)}
+                            externalChildren={isEn ? 'Full guide ↗' : '查看完整文档 ↗'}
                           >
                             {isEn ? 'Full guide →' : '查看完整文档 →'}
-                          </button>
+                          </DocActionLink>
                         )}
                       </div>
                     )}
@@ -295,23 +313,19 @@ export function DocsLanding({
                   : '六大核心场景指南 — 从 1 分钟开箱、并行与插件到 2.5D 游戏化与平台化'}
               </h2>
               <p>
-                {isEn
-                  ? 'Jump straight to what you need: 1-line setup, parallel Matters, 10 official plugins & 2-step custom plugins, optional 2.5D Pier World, multi-device & Tailscale access, and team platform hosting.'
-                  : '按需直达每一环：1 行开箱、多 Agent 并行事项、10 大官方插件与 2 步造纯前端插件、可选 Pier World 2.5D 工作台、多机与 Tailscale 直连，以及团队平台化托管。'}
+                {overlay?.landingOverrides?.journeySubtitle?.[locale] ??
+                  (isEn
+                    ? 'Jump straight to what you need: 1-line setup, parallel Matters, 10 official plugins & 2-step custom plugins, optional 2.5D Pier World, multi-device & Tailscale access, and team platform hosting.'
+                    : '按需直达每一环：1 行开箱、多 Agent 并行事项、10 大官方插件与 2 步造纯前端插件、可选 Pier World 2.5D 工作台、多机与 Tailscale 直连，以及团队平台化托管。')}
               </p>
             </div>
 
             <div className="journey-grid">
-              {journeyCards.map((card) => {
+              {visibleJourneyCards.map((card) => {
                 const cardId = card.id ?? card.slug;
-                return (
-                  <button
-                    key={cardId}
-                    type="button"
-                    className="journey-card"
-                    data-testid={`journey-${cardId}`}
-                    onClick={() => onNavigateDoc(card.slug)}
-                  >
+                const cardTarget = resolveDocActionTarget(card.slug, locale, visibleDocBySlug);
+                const inner = (
+                  <>
                     <div className="journey-card-top">
                       <span className="journey-num">{card.num}</span>
                       <span className="journey-tag">{card.tag[locale]}</span>
@@ -324,8 +338,46 @@ export function DocsLanding({
                       ))}
                     </ul>
                     <span className="journey-link">
-                      {isEn ? 'Read full guide →' : '阅读完整指南 →'}
+                      {cardTarget.kind === 'external'
+                        ? isEn
+                          ? 'Read full guide ↗'
+                          : '阅读完整指南 ↗'
+                        : isEn
+                          ? 'Read full guide →'
+                          : '阅读完整指南 →'}
                     </span>
+                  </>
+                );
+                if (cardTarget.kind === 'external') {
+                  return (
+                    <a
+                      key={cardId}
+                      href={cardTarget.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="journey-card"
+                      data-testid={`journey-${cardId}`}
+                    >
+                      {inner}
+                    </a>
+                  );
+                }
+                if (cardTarget.kind === 'none') {
+                  return (
+                    <div key={cardId} className="journey-card" data-testid={`journey-${cardId}`}>
+                      {inner}
+                    </div>
+                  );
+                }
+                return (
+                  <button
+                    key={cardId}
+                    type="button"
+                    className="journey-card"
+                    data-testid={`journey-${cardId}`}
+                    onClick={() => onNavigateDoc(cardTarget.slug)}
+                  >
+                    {inner}
                   </button>
                 );
               })}
@@ -348,54 +400,82 @@ export function DocsLanding({
             </div>
 
             <div className="gallery-stack">
-              {showcaseFeatures.map((feature) => {
+              {visibleShowcaseFeatures.map((feature) => {
                 const { shotTarget, secondaryCta } = feature;
+                const shotDocTarget =
+                  shotTarget.kind === 'doc'
+                    ? resolveDocActionTarget(shotTarget.slug, locale, visibleDocBySlug)
+                    : null;
                 const shotHref =
                   shotTarget.kind === 'demo'
                     ? demoHref(shotTarget.view)
-                    : `${base}?lang=${locale}#docs/${shotTarget.slug}`;
+                    : shotDocTarget?.kind === 'external'
+                      ? shotDocTarget.href
+                      : shotDocTarget?.kind === 'doc'
+                        ? `${base}?lang=${locale}#docs/${shotDocTarget.slug}`
+                        : undefined;
+                const shotExternal = shotDocTarget?.kind === 'external';
                 const onShotClick =
-                  shotTarget.kind === 'doc'
+                  shotDocTarget?.kind === 'doc'
                     ? (e: React.MouseEvent) => {
                         e.preventDefault();
-                        onNavigateDoc(shotTarget.slug);
+                        onNavigateDoc(shotDocTarget.slug);
                       }
                     : undefined;
                 return (
                   <div
                     key={feature.id}
                     className={'gallery-feature' + (feature.reversed ? ' is-reversed' : '')}
+                    data-testid={`showcase-${feature.id}`}
                   >
                     <div className="gallery-copy">
                       <span className="journey-tag">{feature.tag[locale]}</span>
                       <h3>{feature.title[locale]}</h3>
                       <p>{feature.desc[locale]}</p>
                       <div className="gallery-actions">
-                        <button
-                          type="button"
+                        <DocActionLink
+                          slug={feature.primaryCta.slug}
+                          locale={locale}
+                          visibleDocBySlug={visibleDocBySlug}
+                          onNavigateDoc={onNavigateDoc}
                           className="btn btn-primary"
-                          onClick={() => onNavigateDoc(feature.primaryCta.slug)}
+                          externalChildren={feature.primaryCta.label[locale].replace(/→\s*$/, '↗')}
                         >
                           {feature.primaryCta.label[locale]}
-                        </button>
+                        </DocActionLink>
                         {secondaryCta.kind === 'demo' ? (
                           <a href={demoHref(secondaryCta.view)} className="btn">
                             {secondaryCta.label[locale]}
                           </a>
                         ) : (
-                          <button
-                            type="button"
+                          <DocActionLink
+                            slug={secondaryCta.slug}
+                            locale={locale}
+                            visibleDocBySlug={visibleDocBySlug}
+                            onNavigateDoc={onNavigateDoc}
                             className="btn"
-                            onClick={() => onNavigateDoc(secondaryCta.slug)}
+                            externalChildren={`${secondaryCta.label[locale]} ↗`}
                           >
                             {secondaryCta.label[locale]}
-                          </button>
+                          </DocActionLink>
                         )}
                       </div>
                     </div>
-                    <a href={shotHref} className="gallery-shot" onClick={onShotClick}>
-                      {renderShot(feature.imageName, feature.imageAlt[locale])}
-                    </a>
+                    {shotHref ? (
+                      <a
+                        href={shotHref}
+                        target={shotExternal ? '_blank' : undefined}
+                        rel={shotExternal ? 'noopener noreferrer' : undefined}
+                        className="gallery-shot"
+                        onClick={onShotClick}
+                      >
+                        {renderShot(feature.imageName, feature.imageAlt[locale])}
+                      </a>
+                    ) : (
+                      <div className="gallery-shot">
+                        {renderShot(feature.imageName, feature.imageAlt[locale])}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -422,19 +502,22 @@ export function DocsLanding({
                 </thead>
                 <tbody>
                   {packageMatrix.map((row) => (
-                    <tr key={row.pkg}>
+                    <tr key={row.pkg} data-testid={`pkg-row-${row.pkg}`}>
                       <td>
                         <code>{row.pkg}</code>
                       </td>
                       <td>{row.role[locale]}</td>
                       <td>
-                        <button
-                          type="button"
+                        <DocActionLink
+                          slug={row.slug}
+                          locale={locale}
+                          visibleDocBySlug={visibleDocBySlug}
+                          onNavigateDoc={onNavigateDoc}
                           className="quiet-link-btn"
-                          onClick={() => onNavigateDoc(row.slug)}
+                          externalChildren={isEn ? 'Read ↗' : '查看 ↗'}
                         >
                           {isEn ? 'Read →' : '查看 →'}
-                        </button>
+                        </DocActionLink>
                       </td>
                     </tr>
                   ))}

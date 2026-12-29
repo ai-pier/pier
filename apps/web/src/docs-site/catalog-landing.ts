@@ -197,17 +197,17 @@ export const journeyCards: readonly JourneyCard[] = [
       en: 'Pier World — Optional 2.5D Gamified Workbench',
     },
     desc: {
-      zh: '默认关闭零开销，对主控说一句「帮我打开 Pier World」即刻切换等距 2.5D 视界：多事项化作建筑、子 Agent 实时巡逻，点击建筑原地审阅拍板。',
-      en: 'Off by default with zero overhead. Say "Turn on Pier World" to any coordinator for a live isometric 2.5D view where Matters are buildings and clicking one opens approvals in place.',
+      zh: '内置离线包、默认未安装，按需一行秒装（pier plugin add world）或对主控说一句「帮我打开 Pier World」即刻切换等距 2.5D 视界：多事项化作建筑、子 Agent 实时巡逻，点击建筑原地审阅拍板。',
+      en: 'Bundled offline package, not installed by default — install in 1 second on demand (pier plugin add world) or say "Turn on Pier World" to any coordinator for a live isometric 2.5D view where Matters are buildings and clicking one opens approvals in place.',
     },
     bullets: {
       zh: [
-        '默认关闭零负担，一句话随时开关、无损切回标准列表',
+        '内置离线包、默认未安装，按需一行秒装或一句话开启、无损切回标准列表',
         '内置赛博工坊、晴日农场、海上方舟三套 2.5D 主题皮肤',
         '建筑冒泡即时提醒待拍板事项，桌面与手机双端自适应',
       ],
       en: [
-        'Zero overhead when off; toggle on/off in one sentence anytime',
+        'Bundled offline package, not installed by default; install on demand or toggle in one sentence',
         'Three built-in 2.5D skins: Cyber Foundry, Sunny Farm & Ocean Ark',
         'Live decision bubbles on buildings with desktop & mobile layouts',
       ],
@@ -409,8 +409,8 @@ export const packageMatrix: Array<{
   {
     pkg: '@ai-pier/plugin-world',
     role: {
-      zh: '官方可选 2.5D 模拟经营游戏化工作台（默认关闭零开销，支持赛博工坊 / 晴日农场 / 海上方舟多皮肤与点建筑审批）',
-      en: 'Official optional 2.5D simulation workbench (off by default with zero overhead; Cyber Foundry, Sunny Farm & Ocean Ark skins with click-to-approve buildings)',
+      zh: '官方可选 2.5D 模拟经营游戏化工作台（内置离线包、默认未安装，按需一行秒装 pier plugin add world；支持赛博工坊 / 晴日农场 / 海上方舟多皮肤与点建筑审批）',
+      en: 'Official optional 2.5D simulation workbench (bundled offline package, not installed by default — install in 1 second on demand via pier plugin add world; Cyber Foundry, Sunny Farm & Ocean Ark skins with click-to-approve buildings)',
     },
     slug: 'plugins',
   },
@@ -510,12 +510,12 @@ export const showcaseFeatures: readonly ShowcaseFeature[] = [
     id: 'pier-world-25d',
     tag: { zh: '03 · 可选 2.5D 游戏化工作台', en: '03 · Optional 2.5D Gamified Workbench' },
     title: {
-      zh: '默认关闭零开销，一句话开启 Pier World 2.5D 赛博工坊 / 海上方舟',
-      en: 'Off by Default (Zero Overhead) — Say One Sentence to Open Pier World',
+      zh: '内置离线包默认未安装，一行秒装或一句话开启 Pier World 2.5D 赛博工坊 / 海上方舟',
+      en: 'Bundled Offline Package, Not Installed by Default — Install in 1s or Say One Sentence to Open Pier World',
     },
     desc: {
-      zh: '对主控说一句「帮我打开 Pier World」即刻点亮 2.5D 等距视界：每个事项化身建筑、每个子 Agent 化作实时巡逻角色，支持赛博工坊 / 晴日农场 / 海上方舟多皮肤，点击建筑原地审阅与拍板。',
-      en: 'Say "Turn on Pier World" to any coordinator to activate an isometric 2.5D view: Matters become live buildings, child agents patrol in real time across Cyber Foundry, Sunny Farm & Ocean Ark skins, and clicking any building opens approvals in place.',
+      zh: '按需一行秒装（pier plugin add world）或对主控说一句「帮我打开 Pier World」即刻点亮 2.5D 等距视界：每个事项化身建筑、每个子 Agent 化作实时巡逻角色，支持赛博工坊 / 晴日农场 / 海上方舟多皮肤，点击建筑原地审阅与拍板。',
+      en: 'Install in 1 second on demand (pier plugin add world) or say "Turn on Pier World" to any coordinator to activate an isometric 2.5D view: Matters become live buildings, child agents patrol in real time across Cyber Foundry, Sunny Farm & Ocean Ark skins, and clicking any building opens approvals in place.',
     },
     imageName: 'plugins-matters-vs-world',
     imageAlt: {
