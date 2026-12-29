@@ -467,7 +467,7 @@ export class SuccessionEngine {
     }
     const healthSnapshot = await this.fallbackHealth.collect(this.host, sessionId, this.now());
     const writeNowIso = new Date(this.now()).toISOString();
-    const proposal = await this.store.createOrReuseManualProposal(
+    const { proposal } = await this.store.createOrReuseManualProposal(
       {
         id: randomUUID(),
         sessionId: candidate.sessionId,
@@ -484,6 +484,7 @@ export class SuccessionEngine {
       },
       { resolveNowIso: () => new Date(this.now()).toISOString() },
     );
+    if (proposal.status === 'completed') return proposal;
 
     return this.executeProposalInternal(proposal, {
       note: input.note,

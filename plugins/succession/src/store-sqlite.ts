@@ -23,17 +23,21 @@ import {
   createSqliteAutoProposalIfEligible,
   createSqliteOrReuseManualProposal,
   insertSqliteProposalRow,
+  reopenExpiredSnoozedSqliteProposal,
   runSqliteInTransaction,
   skipSqliteProposal,
   snoozeSqliteProposal,
+  updateSqliteProposal,
 } from './store-sqlite-proposals.ts';
 import type {
   ClaimProposalOptions,
   CreateAutoProposalOptions,
   CreateAutoProposalResult,
   CreateManualProposalOptions,
+  CreateManualProposalResult,
   CreateProposalInput,
   ListProposalsFilter,
+  ReopenExpiredSnoozedPatch,
   SuccessionStoreLike,
   UpdateProposalPatch,
 } from './store-types.ts';
@@ -289,96 +293,12 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
   createOrReuseManualProposal(
     input: CreateProposalInput,
     options?: CreateManualProposalOptions,
-  ): SuccessionProposal {
+  ): CreateManualProposalResult {
     return createSqliteOrReuseManualProposal(this.db, input, options);
   }
 
   updateProposal(id: string, patch: UpdateProposalPatch): SuccessionProposal | undefined {
-    const existing = this.getProposal(id);
-    if (!existing) return undefined;
-    const now = patch.updatedAt ?? new Date().toISOString();
-    const row = this.db
-      .prepare(
-        `UPDATE succession_proposals
-         SET status = ?,
-             profile_id = ?,
-             profile_mode = ?,
-             calibration_status = ?,
-             auto_execute_at = ?,
-             snoozed_until = ?,
-             triggered_reasons_json = ?,
-             health_snapshot_json = ?,
-             to_session_id = ?,
-             distilled = ?,
-             distill_status = ?,
-             degraded_reason = ?,
-             fallback_summary_used = ?,
-             transferred_work_count = ?,
-             rebound_directory_count = ?,
-             verification_receipt_json = ?,
-             error_code = ?,
-             error_message = ?,
-             failure_count = ?,
-             updated_at = ?,
-             completed_at = ?
-         WHERE id = ?
-         RETURNING *`,
-      )
-      .get(
-        patch.status ?? existing.status,
-        patch.profileId ?? existing.profileId ?? null,
-        patch.profileMode ?? existing.profileMode ?? null,
-        patch.calibrationStatus ?? existing.calibrationStatus ?? null,
-        patch.autoExecuteAt === null ? null : (patch.autoExecuteAt ?? existing.autoExecuteAt),
-        patch.snoozedUntil === null ? null : (patch.snoozedUntil ?? existing.snoozedUntil ?? null),
-        JSON.stringify(patch.triggeredReasons ?? existing.triggeredReasons),
-        patch.healthSnapshot !== undefined
-          ? JSON.stringify(patch.healthSnapshot)
-          : existing.healthSnapshot
-            ? JSON.stringify(existing.healthSnapshot)
-            : null,
-        patch.toSessionId ?? existing.toSessionId ?? null,
-        patch.distilled !== undefined
-          ? patch.distilled
-            ? 1
-            : 0
-          : existing.distilled !== undefined
-            ? existing.distilled
-              ? 1
-              : 0
-            : null,
-        patch.distillStatus === null
-          ? null
-          : (patch.distillStatus ?? existing.distillStatus ?? null),
-        patch.degradedReason === null
-          ? null
-          : (patch.degradedReason ?? existing.degradedReason ?? null),
-        patch.fallbackSummaryUsed === null
-          ? null
-          : patch.fallbackSummaryUsed !== undefined
-            ? patch.fallbackSummaryUsed
-              ? 1
-              : 0
-            : existing.fallbackSummaryUsed !== undefined
-              ? existing.fallbackSummaryUsed
-                ? 1
-                : 0
-              : null,
-        patch.transferredWorkCount ?? existing.transferredWorkCount ?? null,
-        patch.reboundDirectoryCount ?? existing.reboundDirectoryCount ?? null,
-        patch.verificationReceipt !== undefined
-          ? JSON.stringify(patch.verificationReceipt)
-          : existing.verificationReceipt
-            ? JSON.stringify(existing.verificationReceipt)
-            : null,
-        patch.errorCode === null ? null : (patch.errorCode ?? existing.errorCode ?? null),
-        patch.errorMessage === null ? null : (patch.errorMessage ?? existing.errorMessage ?? null),
-        patch.failureCount ?? existing.failureCount ?? 0,
-        now,
-        patch.completedAt === null ? null : (patch.completedAt ?? existing.completedAt ?? null),
-        id,
-      ) as unknown as ProposalRow | undefined;
-    return row ? mapProposalRow(row) : undefined;
+    return updateSqliteProposal(this.db, id, patch);
   }
 
   claimProposalForExecution(
@@ -398,5 +318,14 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
 
   skipProposal(id: string, input?: { nowIso?: string }): SuccessionProposal | undefined {
     return skipSqliteProposal(this.db, id, input);
+  }
+
+  reopenExpiredSnoozedProposal(
+    id: string,
+    sessionId: string,
+    nowIso: string,
+    patch?: ReopenExpiredSnoozedPatch,
+  ): SuccessionProposal | undefined {
+    return reopenExpiredSnoozedSqliteProposal(this.db, id, sessionId, nowIso, patch);
   }
 }

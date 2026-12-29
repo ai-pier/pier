@@ -88,6 +88,9 @@ export async function executeSuccessionProposal(
   opts: ExecuteProposalOptions,
 ): Promise<SuccessionProposal> {
   const { store, host, now, executingIds, armNextTimer } = deps;
+  if (proposal.status === 'completed') {
+    return proposal;
+  }
   if (executingIds.has(proposal.id)) {
     return (await store.getProposal(proposal.id)) ?? proposal;
   }

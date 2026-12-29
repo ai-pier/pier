@@ -15,16 +15,21 @@ import {
   createPostgresAutoProposalIfEligible,
   createPostgresOrReuseManualProposal,
   insertPostgresProposalRow,
+  reopenExpiredSnoozedPostgresProposal,
   skipPostgresProposal,
   snoozePostgresProposal,
+  updatePostgresProposal,
+  withPostgresSessionProposalLock,
 } from './store-postgres-proposals.ts';
 import type {
   ClaimProposalOptions,
   CreateAutoProposalOptions,
   CreateAutoProposalResult,
   CreateManualProposalOptions,
+  CreateManualProposalResult,
   CreateProposalInput,
   ListProposalsFilter,
+  ReopenExpiredSnoozedPatch,
   SuccessionStoreLike,
   UpdateProposalPatch,
 } from './store-types.ts';
@@ -270,7 +275,9 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   }
 
   async createProposal(input: CreateProposalInput): Promise<SuccessionProposal> {
-    return insertPostgresProposalRow(this.db, this.proposalsTable, input);
+    return withPostgresSessionProposalLock(this.db, input.sessionId, (tx) =>
+      insertPostgresProposalRow(tx, this.proposalsTable, input),
+    );
   }
 
   async createAutoProposalIfEligible(
@@ -283,7 +290,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   async createOrReuseManualProposal(
     input: CreateProposalInput,
     options?: CreateManualProposalOptions,
-  ): Promise<SuccessionProposal> {
+  ): Promise<CreateManualProposalResult> {
     return createPostgresOrReuseManualProposal(this.db, this.proposalsTable, input, options);
   }
 
@@ -291,76 +298,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
     id: string,
     patch: UpdateProposalPatch,
   ): Promise<SuccessionProposal | undefined> {
-    const existing = await this.getProposal(id);
-    if (!existing) return undefined;
-    const now = patch.updatedAt ?? new Date().toISOString();
-    const res = await this.db.query<ProposalRow>(
-      `UPDATE ${this.proposalsTable}
-       SET status = $1,
-           profile_id = $2,
-           profile_mode = $3,
-           calibration_status = $4,
-           auto_execute_at = $5,
-           snoozed_until = $6,
-           triggered_reasons_json = $7,
-           health_snapshot_json = $8,
-           to_session_id = $9,
-           distilled = $10,
-           distill_status = $11,
-           degraded_reason = $12,
-           fallback_summary_used = $13,
-           transferred_work_count = $14,
-           rebound_directory_count = $15,
-           verification_receipt_json = $16,
-           error_code = $17,
-           error_message = $18,
-           failure_count = $19,
-           updated_at = $20,
-           completed_at = $21
-       WHERE id = $22
-       RETURNING *`,
-      [
-        patch.status ?? existing.status,
-        patch.profileId ?? existing.profileId ?? null,
-        patch.profileMode ?? existing.profileMode ?? null,
-        patch.calibrationStatus ?? existing.calibrationStatus ?? null,
-        patch.autoExecuteAt === null ? null : (patch.autoExecuteAt ?? existing.autoExecuteAt),
-        patch.snoozedUntil === null ? null : (patch.snoozedUntil ?? existing.snoozedUntil ?? null),
-        JSON.stringify(patch.triggeredReasons ?? existing.triggeredReasons),
-        patch.healthSnapshot !== undefined
-          ? JSON.stringify(patch.healthSnapshot)
-          : existing.healthSnapshot
-            ? JSON.stringify(existing.healthSnapshot)
-            : null,
-        patch.toSessionId ?? existing.toSessionId ?? null,
-        patch.distilled !== undefined ? patch.distilled : (existing.distilled ?? null),
-        patch.distillStatus === null
-          ? null
-          : (patch.distillStatus ?? existing.distillStatus ?? null),
-        patch.degradedReason === null
-          ? null
-          : (patch.degradedReason ?? existing.degradedReason ?? null),
-        patch.fallbackSummaryUsed === null
-          ? null
-          : patch.fallbackSummaryUsed !== undefined
-            ? patch.fallbackSummaryUsed
-            : (existing.fallbackSummaryUsed ?? null),
-        patch.transferredWorkCount ?? existing.transferredWorkCount ?? null,
-        patch.reboundDirectoryCount ?? existing.reboundDirectoryCount ?? null,
-        patch.verificationReceipt !== undefined
-          ? JSON.stringify(patch.verificationReceipt)
-          : existing.verificationReceipt
-            ? JSON.stringify(existing.verificationReceipt)
-            : null,
-        patch.errorCode === null ? null : (patch.errorCode ?? existing.errorCode ?? null),
-        patch.errorMessage === null ? null : (patch.errorMessage ?? existing.errorMessage ?? null),
-        patch.failureCount ?? existing.failureCount ?? 0,
-        now,
-        patch.completedAt === null ? null : (patch.completedAt ?? existing.completedAt ?? null),
-        id,
-      ],
-    );
-    return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
+    return updatePostgresProposal(this.db, this.proposalsTable, id, patch);
   }
 
   async claimProposalForExecution(
@@ -389,5 +327,21 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
     input?: { nowIso?: string },
   ): Promise<SuccessionProposal | undefined> {
     return skipPostgresProposal(this.db, this.proposalsTable, id, input);
+  }
+
+  async reopenExpiredSnoozedProposal(
+    id: string,
+    sessionId: string,
+    nowIso: string,
+    patch?: ReopenExpiredSnoozedPatch,
+  ): Promise<SuccessionProposal | undefined> {
+    return reopenExpiredSnoozedPostgresProposal(
+      this.db,
+      this.proposalsTable,
+      id,
+      sessionId,
+      nowIso,
+      patch,
+    );
   }
 }

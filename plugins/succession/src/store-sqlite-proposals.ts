@@ -8,6 +8,7 @@ import {
   isResumableFailedProposal,
   latestProposalNotExistsSql,
   mapProposalRow,
+  resolveProposalUpdateFields,
   type ProposalRow,
 } from './store-helpers.ts';
 import type {
@@ -15,7 +16,10 @@ import type {
   CreateAutoProposalOptions,
   CreateAutoProposalResult,
   CreateManualProposalOptions,
+  CreateManualProposalResult,
   CreateProposalInput,
+  ReopenExpiredSnoozedPatch,
+  UpdateProposalPatch,
 } from './store-types.ts';
 
 export function runSqliteInTransaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -86,6 +90,17 @@ function readLatestSqliteRow(db: DatabaseSync, sessionId: string): ProposalRow |
     .get(sessionId) as ProposalRow | undefined;
 }
 
+function readCompletedSqliteRow(db: DatabaseSync, sessionId: string): ProposalRow | undefined {
+  return db
+    .prepare(
+      `SELECT * FROM succession_proposals
+       WHERE session_id = ? AND status = 'completed'
+       ORDER BY created_at DESC, seq DESC
+       LIMIT 1`,
+    )
+    .get(sessionId) as ProposalRow | undefined;
+}
+
 function readActiveSqliteRow(db: DatabaseSync, sessionId: string): ProposalRow | undefined {
   return db
     .prepare(
@@ -141,6 +156,12 @@ export function createSqliteAutoProposalIfEligible(
     const recent = recentRows.map(mapProposalRow);
     const latestRow = recentRows[0];
     const latest = recent[0];
+    const completedRow =
+      latestRow?.status === 'completed' ? latestRow : readCompletedSqliteRow(db, input.sessionId);
+    if (completedRow) {
+      return { status: 'already_completed', proposal: mapProposalRow(completedRow) };
+    }
+
     const rawNowIso =
       options.resolveNowIso?.() ?? input.createdAt ?? new Date(options.nowMs).toISOString();
 
@@ -168,6 +189,7 @@ export function createSqliteAutoProposalIfEligible(
 
     // P0-A: If the latest failed proposal carries an unsettled creation fact, reopen it
     // in place (preserving id, executionRequestId, toSessionId, and failureCount).
+    // If the reopen CAS misses 0 rows, abort immediately and NEVER fall through to INSERT!
     if (latest && isResumableFailedProposal(latest)) {
       const reopened = db
         .prepare(
@@ -183,7 +205,9 @@ export function createSqliteAutoProposalIfEligible(
                snoozed_until = NULL,
                updated_at = ?,
                completed_at = NULL
-           WHERE id = ? AND status = 'failed'
+           WHERE id = ?
+             AND status = 'failed'
+             AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
            RETURNING *`,
         )
         .get(
@@ -201,9 +225,8 @@ export function createSqliteAutoProposalIfEligible(
           rawNowIso,
           latest.id,
         ) as unknown as ProposalRow | undefined;
-      if (reopened) {
-        return { status: 'created', proposal: mapProposalRow(reopened) };
-      }
+      if (!reopened) return { status: 'reopen_missed' };
+      return { status: 'created', proposal: mapProposalRow(reopened) };
     }
 
     const effectiveCreatedAt = clampMonotonicCreatedAt(rawNowIso, latest?.createdAt);
@@ -226,15 +249,21 @@ export function createSqliteOrReuseManualProposal(
   db: DatabaseSync,
   input: CreateProposalInput,
   options?: CreateManualProposalOptions,
-): SuccessionProposal {
+): CreateManualProposalResult {
   return runSqliteInTransaction(db, () => {
     const latestRow = readLatestSqliteRow(db, input.sessionId);
+    const completedRow =
+      latestRow?.status === 'completed' ? latestRow : readCompletedSqliteRow(db, input.sessionId);
+    if (completedRow) {
+      return { proposal: mapProposalRow(completedRow), reused: true };
+    }
+
     const activeRow = readActiveSqliteRow(db, input.sessionId);
     const rawNowIso = options?.resolveNowIso?.() ?? input.createdAt ?? new Date().toISOString();
 
     if (activeRow) {
       if (!latestRow || activeRow.id === latestRow.id || activeRow.status === 'executing') {
-        return mapProposalRow(activeRow);
+        return { proposal: mapProposalRow(activeRow), reused: true };
       }
       healOlderSqliteZombieActiveProposals(
         db,
@@ -247,7 +276,7 @@ export function createSqliteOrReuseManualProposal(
 
     const latest = latestRow ? mapProposalRow(latestRow) : undefined;
     if (latest && isManuallyResumableProposal(latest)) {
-      return latest;
+      return { proposal: latest, reused: true };
     }
 
     const effectiveCreatedAt = clampMonotonicCreatedAt(rawNowIso, latest?.createdAt);
@@ -262,12 +291,67 @@ export function createSqliteOrReuseManualProposal(
             options?.resolveNowIso ? effectiveCreatedAt : input.autoExecuteAt,
             latest?.createdAt,
           );
-    return insertSqliteProposalRow(db, {
-      ...input,
-      createdAt: effectiveCreatedAt,
-      remindedAt: effectiveRemindedAt,
-      autoExecuteAt: effectiveAutoExecuteAt,
-    });
+    return {
+      proposal: insertSqliteProposalRow(db, {
+        ...input,
+        createdAt: effectiveCreatedAt,
+        remindedAt: effectiveRemindedAt,
+        autoExecuteAt: effectiveAutoExecuteAt,
+      }),
+      reused: false,
+    };
+  });
+}
+
+export function updateSqliteProposal(
+  db: DatabaseSync,
+  id: string,
+  patch: UpdateProposalPatch,
+): SuccessionProposal | undefined {
+  return runSqliteInTransaction(db, () => {
+    const existingRow = db.prepare('SELECT * FROM succession_proposals WHERE id = ?').get(id) as
+      | ProposalRow
+      | undefined;
+    if (!existingRow) return undefined;
+    const existing = mapProposalRow(existingRow);
+    const f = resolveProposalUpdateFields(existing, patch, new Date().toISOString());
+    const row = db
+      .prepare(
+        `UPDATE succession_proposals
+         SET status = ?, profile_id = ?, profile_mode = ?, calibration_status = ?,
+             auto_execute_at = ?, snoozed_until = ?, triggered_reasons_json = ?,
+             health_snapshot_json = ?, to_session_id = ?, distilled = ?, distill_status = ?,
+             degraded_reason = ?, fallback_summary_used = ?, transferred_work_count = ?,
+             rebound_directory_count = ?, verification_receipt_json = ?, error_code = ?,
+             error_message = ?, failure_count = ?, updated_at = ?, completed_at = ?
+         WHERE id = ?
+         RETURNING *`,
+      )
+      .get(
+        f.status,
+        f.profileId,
+        f.profileMode,
+        f.calibrationStatus,
+        f.autoExecuteAt,
+        f.snoozedUntil,
+        f.triggeredReasonsJson,
+        f.healthSnapshotJson,
+        f.toSessionId,
+        f.distilled === null ? null : f.distilled ? 1 : 0,
+        f.distillStatus,
+        f.degradedReason,
+        f.fallbackSummaryUsed === null ? null : f.fallbackSummaryUsed ? 1 : 0,
+        f.transferredWorkCount,
+        f.reboundDirectoryCount,
+        f.verificationReceiptJson,
+        f.errorCode,
+        f.errorMessage,
+        f.failureCount,
+        f.updatedAt,
+        f.completedAt,
+        id,
+      ) as unknown as ProposalRow | undefined;
+    return row ? mapProposalRow(row) : undefined;
   });
 }
 
@@ -349,20 +433,22 @@ export function snoozeSqliteProposal(
 ): SuccessionProposal | undefined {
   const now = input.nowIso ?? new Date().toISOString();
   try {
-    const row = db
-      .prepare(
-        `UPDATE succession_proposals
-         SET status = 'snoozed',
-             snoozed_until = ?,
-             auto_execute_at = CASE WHEN auto_execute_at IS NOT NULL THEN ? ELSE NULL END,
-             updated_at = ?
-         WHERE id = ?
-           AND status IN ('reminded', 'snoozed')
-           AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
-         RETURNING *`,
-      )
-      .get(input.snoozedUntil, input.snoozedUntil, now, id) as unknown as ProposalRow | undefined;
-    return row ? mapProposalRow(row) : undefined;
+    return runSqliteInTransaction(db, () => {
+      const row = db
+        .prepare(
+          `UPDATE succession_proposals
+           SET status = 'snoozed',
+               snoozed_until = ?,
+               auto_execute_at = CASE WHEN auto_execute_at IS NOT NULL THEN ? ELSE NULL END,
+               updated_at = ?
+           WHERE id = ?
+             AND status IN ('reminded', 'snoozed')
+             AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
+           RETURNING *`,
+        )
+        .get(input.snoozedUntil, input.snoozedUntil, now, id) as unknown as ProposalRow | undefined;
+      return row ? mapProposalRow(row) : undefined;
+    });
   } catch (error) {
     if (isActiveProposalUniqueViolation(error)) return undefined;
     throw error;
@@ -375,17 +461,81 @@ export function skipSqliteProposal(
   input?: { nowIso?: string },
 ): SuccessionProposal | undefined {
   const now = input?.nowIso ?? new Date().toISOString();
-  const row = db
-    .prepare(
-      `UPDATE succession_proposals
-       SET status = 'skipped',
-           updated_at = ?,
-           completed_at = COALESCE(completed_at, ?)
-       WHERE id = ?
-         AND status IN ('reminded', 'snoozed', 'failed', 'skipped')
-         AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
-       RETURNING *`,
-    )
-    .get(now, now, id) as unknown as ProposalRow | undefined;
-  return row ? mapProposalRow(row) : undefined;
+  return runSqliteInTransaction(db, () => {
+    const row = db
+      .prepare(
+        `UPDATE succession_proposals
+         SET status = 'skipped',
+             updated_at = ?,
+             completed_at = COALESCE(completed_at, ?)
+         WHERE id = ?
+           AND status IN ('reminded', 'snoozed', 'failed', 'skipped')
+           AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
+         RETURNING *`,
+      )
+      .get(now, now, id) as unknown as ProposalRow | undefined;
+    return row ? mapProposalRow(row) : undefined;
+  });
+}
+
+export function reopenExpiredSnoozedSqliteProposal(
+  db: DatabaseSync,
+  id: string,
+  sessionId: string,
+  nowIso: string,
+  patch?: ReopenExpiredSnoozedPatch,
+): SuccessionProposal | undefined {
+  try {
+    return runSqliteInTransaction(db, () => {
+      const target = db
+        .prepare('SELECT * FROM succession_proposals WHERE id = ? AND session_id = ?')
+        .get(id, sessionId) as ProposalRow | undefined;
+      if (!target) return undefined;
+      const existing = mapProposalRow(target);
+      const nextAutoExecuteAt =
+        patch?.autoExecuteAt === undefined ? existing.autoExecuteAt : patch.autoExecuteAt;
+      const nextHealthJson =
+        patch?.healthSnapshot !== undefined
+          ? JSON.stringify(patch.healthSnapshot)
+          : existing.healthSnapshot
+            ? JSON.stringify(existing.healthSnapshot)
+            : null;
+      const row = db
+        .prepare(
+          `UPDATE succession_proposals
+           SET status = 'reminded',
+               snoozed_until = NULL,
+               profile_id = ?,
+               profile_mode = ?,
+               calibration_status = ?,
+               auto_execute_at = ?,
+               triggered_reasons_json = ?,
+               health_snapshot_json = ?,
+               updated_at = ?
+           WHERE id = ?
+             AND session_id = ?
+             AND status = 'snoozed'
+             AND snoozed_until IS NOT NULL
+             AND snoozed_until <= ?
+             AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
+           RETURNING *`,
+        )
+        .get(
+          patch?.profileId ?? existing.profileId ?? null,
+          patch?.profileMode ?? existing.profileMode ?? null,
+          patch?.calibrationStatus ?? existing.calibrationStatus ?? null,
+          nextAutoExecuteAt,
+          JSON.stringify(patch?.triggeredReasons ?? existing.triggeredReasons),
+          nextHealthJson,
+          nowIso,
+          id,
+          sessionId,
+          nowIso,
+        ) as unknown as ProposalRow | undefined;
+      return row ? mapProposalRow(row) : undefined;
+    });
+  } catch (error) {
+    if (isActiveProposalUniqueViolation(error)) return undefined;
+    throw error;
+  }
 }

@@ -351,25 +351,39 @@ export async function refreshActiveProposalRecord(params: {
     nowIso,
   } = params;
   const reopen = existing.status === 'snoozed';
-  if (reopen && existing.snoozedUntil && Date.parse(existing.snoozedUntil) > nowMs) {
-    return undefined;
-  }
-  const updated = await store.updateProposal(existing.id, {
-    ...(reopen && { status: 'reminded', snoozedUntil: null }),
-    profileId: resolved.profile.id,
-    profileMode: resolved.mode,
-    calibrationStatus: resolved.calibrationStatus,
-    autoExecuteAt:
-      !reopen && autoExecuteAt ? (existing.autoExecuteAt ?? autoExecuteAt) : autoExecuteAt,
-    triggeredReasons: evaluation.reasons,
-    healthSnapshot,
-    updatedAt: nowIso,
-  });
-  if (reopen && updated) {
+  if (reopen) {
+    if (existing.snoozedUntil && Date.parse(existing.snoozedUntil) > nowMs) {
+      return undefined;
+    }
+    // Atomic CAS reopen: only transitions `snoozed` -> `reminded` when still `snoozed`,
+    // `snoozed_until <= nowIso`, and still the latest proposal (never resurrects a concurrent skip!).
+    const updated = await store.reopenExpiredSnoozedProposal(
+      existing.id,
+      existing.sessionId,
+      nowIso,
+      {
+        profileId: resolved.profile.id,
+        profileMode: resolved.mode,
+        calibrationStatus: resolved.calibrationStatus,
+        autoExecuteAt,
+        triggeredReasons: evaluation.reasons,
+        healthSnapshot,
+      },
+    );
+    if (!updated) return undefined;
     emitRetirementRemindedEvent(host, updated);
     host.notifyWorkspaceChange();
     return updated;
   }
+  await store.updateProposal(existing.id, {
+    profileId: resolved.profile.id,
+    profileMode: resolved.mode,
+    calibrationStatus: resolved.calibrationStatus,
+    autoExecuteAt: autoExecuteAt ? (existing.autoExecuteAt ?? autoExecuteAt) : autoExecuteAt,
+    triggeredReasons: evaluation.reasons,
+    healthSnapshot,
+    updatedAt: nowIso,
+  });
   return undefined;
 }
 

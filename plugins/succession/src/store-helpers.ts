@@ -12,6 +12,8 @@ import {
   type SuccessionProposalStatus,
 } from './model.ts';
 
+import type { UpdateProposalPatch } from './store-types.ts';
+
 export type ProposalRow = {
   id: string;
   seq?: number | string | null;
@@ -214,6 +216,87 @@ export function isClaimTargetEligible(
     return false;
   }
   return true;
+}
+
+export interface ResolvedProposalUpdateFields {
+  status: SuccessionProposalStatus;
+  profileId: string | null;
+  profileMode: SuccessionProfileMode | null;
+  calibrationStatus: SuccessionCalibrationStatus | null;
+  autoExecuteAt: string | null;
+  snoozedUntil: string | null;
+  triggeredReasonsJson: string;
+  healthSnapshotJson: string | null;
+  toSessionId: string | null;
+  distilled: boolean | null;
+  distillStatus: SessionSuccessionDistillStatus | null;
+  degradedReason: string | null;
+  fallbackSummaryUsed: boolean | null;
+  transferredWorkCount: number | null;
+  reboundDirectoryCount: number | null;
+  verificationReceiptJson: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  failureCount: number;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+/**
+ * Single source of truth for merging an `UpdateProposalPatch` onto a persisted
+ * proposal row across SQLite and PostgreSQL stores.
+ */
+export function resolveProposalUpdateFields(
+  existing: SuccessionProposal,
+  patch: UpdateProposalPatch,
+  fallbackNowIso: string,
+): ResolvedProposalUpdateFields {
+  return {
+    status: patch.status ?? existing.status,
+    profileId: patch.profileId ?? existing.profileId ?? null,
+    profileMode: patch.profileMode ?? existing.profileMode ?? null,
+    calibrationStatus: patch.calibrationStatus ?? existing.calibrationStatus ?? null,
+    autoExecuteAt:
+      patch.autoExecuteAt === null ? null : (patch.autoExecuteAt ?? existing.autoExecuteAt),
+    snoozedUntil:
+      patch.snoozedUntil === null ? null : (patch.snoozedUntil ?? existing.snoozedUntil ?? null),
+    triggeredReasonsJson: JSON.stringify(patch.triggeredReasons ?? existing.triggeredReasons),
+    healthSnapshotJson:
+      patch.healthSnapshot !== undefined
+        ? JSON.stringify(patch.healthSnapshot)
+        : existing.healthSnapshot
+          ? JSON.stringify(existing.healthSnapshot)
+          : null,
+    toSessionId: patch.toSessionId ?? existing.toSessionId ?? null,
+    distilled: patch.distilled !== undefined ? patch.distilled : (existing.distilled ?? null),
+    distillStatus:
+      patch.distillStatus === null ? null : (patch.distillStatus ?? existing.distillStatus ?? null),
+    degradedReason:
+      patch.degradedReason === null
+        ? null
+        : (patch.degradedReason ?? existing.degradedReason ?? null),
+    fallbackSummaryUsed:
+      patch.fallbackSummaryUsed === null
+        ? null
+        : patch.fallbackSummaryUsed !== undefined
+          ? patch.fallbackSummaryUsed
+          : (existing.fallbackSummaryUsed ?? null),
+    transferredWorkCount: patch.transferredWorkCount ?? existing.transferredWorkCount ?? null,
+    reboundDirectoryCount: patch.reboundDirectoryCount ?? existing.reboundDirectoryCount ?? null,
+    verificationReceiptJson:
+      patch.verificationReceipt !== undefined
+        ? JSON.stringify(patch.verificationReceipt)
+        : existing.verificationReceipt
+          ? JSON.stringify(existing.verificationReceipt)
+          : null,
+    errorCode: patch.errorCode === null ? null : (patch.errorCode ?? existing.errorCode ?? null),
+    errorMessage:
+      patch.errorMessage === null ? null : (patch.errorMessage ?? existing.errorMessage ?? null),
+    failureCount: patch.failureCount ?? existing.failureCount ?? 0,
+    updatedAt: patch.updatedAt ?? fallbackNowIso,
+    completedAt:
+      patch.completedAt === null ? null : (patch.completedAt ?? existing.completedAt ?? null),
+  };
 }
 
 export function mapProposalRow(row: ProposalRow): SuccessionProposal {

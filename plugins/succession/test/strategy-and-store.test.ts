@@ -2120,6 +2120,8 @@ test('R6b P1 (SQLite + PGlite): SQL NOT EXISTS atomically blocks claiming supers
       updateProposal: (id, p) => store.updateProposal(id, p),
       snoozeProposal: (id, i) => store.snoozeProposal(id, i),
       skipProposal: (id, i) => store.skipProposal(id, i),
+      reopenExpiredSnoozedProposal: (id, sid, nowIso, p) =>
+        store.reopenExpiredSnoozedProposal(id, sid, nowIso, p),
       async claimProposalForExecution(id, expectedStatuses, options) {
         if (!injectedConcurrentNewer && id === raceOldId) {
           injectedConcurrentNewer = true;
@@ -2391,6 +2393,8 @@ test('R7 P1-1 & P1-2 (SQLite + PGlite): outer NOT EXISTS blocks superseded faile
       updateProposal: (id, p) => store.updateProposal(id, p),
       claimProposalForExecution: (id, s, o) => store.claimProposalForExecution(id, s, o),
       skipProposal: (id, i) => store.skipProposal(id, i),
+      reopenExpiredSnoozedProposal: (id, sid, nowIso, p) =>
+        store.reopenExpiredSnoozedProposal(id, sid, nowIso, p),
       async snoozeProposal(id, input) {
         if (!injectedRaceOnSnooze && id === snoozeOldId) {
           injectedRaceOnSnooze = true;
@@ -2482,6 +2486,8 @@ test('R7 P1-1 & P1-2 (SQLite + PGlite): outer NOT EXISTS blocks superseded faile
         updateProposal: (id, p) => store.updateProposal(id, p),
         snoozeProposal: (id, i) => store.snoozeProposal(id, i),
         skipProposal: (id, i) => store.skipProposal(id, i),
+        reopenExpiredSnoozedProposal: (id, sid, nowIso, p) =>
+          store.reopenExpiredSnoozedProposal(id, sid, nowIso, p),
         async claimProposalForExecution(id, expectedStatuses, options) {
           if (!injectedNewer && id === oldId) {
             injectedNewer = true;
@@ -2720,18 +2726,20 @@ test('R8 P1 (SQLite + PGlite): atomic manual create/reuse prevents delayed-healt
       completedAt: newerTs,
       updatedAt: newerTs,
     });
-    const clampedManual = await store1.createOrReuseManualProposal({
-      id: randomUUID(),
-      sessionId: clampSid,
-      groupId: 'g-r8',
-      groupTitle: 'R8',
-      reason: 'manual',
-      triggeredReasons: ['older clock caller'],
-      remindedAt: olderTs,
-      autoExecuteAt: olderTs,
-      executionRequestId: randomUUID(),
-      createdAt: olderTs,
-    });
+    const { proposal: clampedManual, reused: clampedReused } =
+      await store1.createOrReuseManualProposal({
+        id: randomUUID(),
+        sessionId: clampSid,
+        groupId: 'g-r8',
+        groupTitle: 'R8',
+        reason: 'manual',
+        triggeredReasons: ['older clock caller'],
+        remindedAt: olderTs,
+        autoExecuteAt: olderTs,
+        executionRequestId: randomUUID(),
+        createdAt: olderTs,
+      });
+    assert.equal(clampedReused, false);
     assert.notEqual(clampedManual.id, confirmedOld.id);
     assert.equal(
       clampedManual.createdAt,
@@ -3033,4 +3041,489 @@ test('R8 P1 (SQLite + PGlite): atomic manual create/reuse prevents delayed-healt
     await next.init();
     return next;
   });
+});
+
+test('R9 P1 (SQLite + PGlite + special-char schema): completed guard blocks concurrent second trigger, unified schema-namespaced session locks + reopen CAS miss never inserts, and atomic snooze reopen never overwrites concurrent skip', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { successionDatabaseFile } = await import('../src/store-helpers.ts');
+  const { postgresSessionLockNamespace } = await import('../src/store-postgres-proposals.ts');
+
+  async function runR9Suite(
+    label: string,
+    store: SuccessionStoreLike,
+    options: {
+      blockNextReopenAndRun: (proposalId: string, fn: () => Promise<void>) => Promise<void>;
+    },
+  ) {
+    let nowMs = Date.parse('2026-12-29T15:00:00.000Z');
+
+    // --- P1-1: A stalls in readSessionHealth while B creates & completes -> A returns completed with 0 new rows & 1 total exec ---
+    const sCompleted = 'r9-concurrent-completed';
+    let releaseHealthA!: () => void;
+    let healthAEntered!: () => void;
+    const healthAEnteredPromise = new Promise<void>((resolve) => {
+      healthAEntered = resolve;
+    });
+    let healthCalls = 0;
+    const seenExecReqIds: string[] = [];
+
+    const host = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async listSuccessionCandidates() {
+        return [
+          {
+            sessionId: sCompleted,
+            groupId: 'g-r9',
+            groupTitle: 'R9',
+            agent: 'agy',
+            model: 'Gemini Neon (High)',
+          },
+          {
+            sessionId: 'r9-snooze-race',
+            groupId: 'g-r9',
+            groupTitle: 'R9',
+            agent: 'agy',
+            model: 'Gemini Neon (High)',
+          },
+        ];
+      },
+      async readSessionConfiguration(sessionId: string) {
+        return {
+          session: { id: sessionId, agent: 'agy', updatedAt: new Date(nowMs).toISOString() },
+          replySelection: { model: 'Gemini Neon (High)' },
+        };
+      },
+      async readSessionHealth(sessionId: string) {
+        if (sessionId === sCompleted) {
+          healthCalls += 1;
+          if (healthCalls === 1) {
+            healthAEntered();
+            await new Promise<void>((resolve) => {
+              releaseHealthA = resolve;
+            });
+          }
+        }
+        return {
+          sessionId,
+          level: 'recommend',
+          humanTurns: 30,
+          totalChars: 150_000,
+          compactionCount: 3,
+          observedAt: new Date(nowMs).toISOString(),
+          reasons: ['r9 threshold'],
+        };
+      },
+      async executeSessionSuccession(input: {
+        fromSessionId: string;
+        groupId: string;
+        requestId: string;
+      }) {
+        seenExecReqIds.push(input.requestId);
+        return {
+          fromSessionId: input.fromSessionId,
+          toSessionId: `${input.fromSessionId}-successor`,
+          groupId: input.groupId,
+          distilled: false,
+          transferredWorkCount: 2,
+        };
+      },
+    } as unknown as PierPluginServerHost;
+
+    const engine = new SuccessionEngine(store, host, {
+      sweepIntervalMs: 0,
+      now: () => nowMs,
+    });
+    const reqA = engine.triggerSessionSuccession(sCompleted, { distillBeforeCutover: false });
+    await healthAEnteredPromise;
+
+    // B enters in the same millisecond, creates 1 proposal, and finishes with status = 'completed'.
+    const resB = await engine.triggerSessionSuccession(sCompleted, { distillBeforeCutover: false });
+    assert.equal(resB.status, 'completed', `[${label}] B must complete normally`);
+    assert.equal(resB.toSessionId, `${sCompleted}-successor`);
+
+    // A resumes after B completed -> MUST reuse B with 0 new rows, 0 new requestIds, 0 extra executions!
+    releaseHealthA();
+    const resA = await reqA;
+    assert.equal(resA.status, 'completed', `[${label}] A must receive completed status`);
+    assert.equal(resA.id, resB.id, `[${label}] A must reuse B's completed proposal`);
+    assert.equal(resA.executionRequestId, resB.executionRequestId);
+    assert.equal(
+      (await store.listProposals({ sessionId: sCompleted })).length,
+      1,
+      `[${label}] completed session must have strictly 1 proposal row`,
+    );
+    assert.equal(
+      seenExecReqIds.length,
+      1,
+      `[${label}] executeSessionSuccession must be called strictly once`,
+    );
+
+    // Direct store checks for completed guard (manual & auto):
+    const directManual = await store.createOrReuseManualProposal({
+      id: randomUUID(),
+      sessionId: sCompleted,
+      groupId: 'g-r9',
+      groupTitle: 'R9',
+      reason: 'manual',
+      triggeredReasons: ['retry after complete'],
+      remindedAt: new Date(nowMs).toISOString(),
+      autoExecuteAt: new Date(nowMs).toISOString(),
+      executionRequestId: randomUUID(),
+      createdAt: new Date(nowMs).toISOString(),
+    });
+    assert.equal(
+      directManual.reused,
+      true,
+      `[${label}] completed manual reuse must mark reused=true`,
+    );
+    assert.equal(directManual.proposal.id, resB.id);
+
+    const directAuto = await store.createAutoProposalIfEligible(
+      {
+        id: randomUUID(),
+        sessionId: sCompleted,
+        groupId: 'g-r9',
+        groupTitle: 'R9',
+        reason: 'auto_retirement',
+        triggeredReasons: ['auto after complete'],
+        remindedAt: new Date(nowMs).toISOString(),
+        autoExecuteAt: new Date(nowMs).toISOString(),
+        executionRequestId: randomUUID(),
+        createdAt: new Date(nowMs).toISOString(),
+      },
+      { nowMs, isBackoffActive: () => false },
+    );
+    assert.equal(
+      directAuto.status,
+      'already_completed',
+      `[${label}] auto evaluation must not create a second proposal for completed session`,
+    );
+    assert.equal((await store.listProposals({ sessionId: sCompleted })).length, 1);
+
+    // --- P1-2: Auto reopen CAS miss (0 rows affected) MUST abort and NEVER fall through to INSERT ---
+    const sReopenMiss = 'r9-reopen-miss';
+    const oldFailTs = '2026-12-29T10:00:00.000Z';
+    const failProp = await store.createProposal({
+      id: randomUUID(),
+      sessionId: sReopenMiss,
+      groupId: 'g-r9',
+      groupTitle: 'R9',
+      reason: 'auto_retirement',
+      triggeredReasons: ['old'],
+      remindedAt: oldFailTs,
+      autoExecuteAt: oldFailTs,
+      executionRequestId: randomUUID(),
+      createdAt: oldFailTs,
+    });
+    await store.updateProposal(failProp.id, {
+      status: 'failed',
+      toSessionId: 'r9-already-created',
+      errorCode: 'db_busy',
+      failureCount: 1,
+      completedAt: oldFailTs,
+      updatedAt: oldFailTs,
+    });
+
+    await options.blockNextReopenAndRun(failProp.id, async () => {
+      const result = await store.createAutoProposalIfEligible(
+        {
+          id: randomUUID(),
+          sessionId: sReopenMiss,
+          groupId: 'g-r9',
+          groupTitle: 'R9',
+          reason: 'auto_retirement',
+          triggeredReasons: ['backoff expired'],
+          remindedAt: new Date(nowMs).toISOString(),
+          autoExecuteAt: new Date(nowMs + 30 * 60_000).toISOString(),
+          executionRequestId: randomUUID(),
+          createdAt: new Date(nowMs).toISOString(),
+        },
+        { nowMs, isBackoffActive: () => false },
+      );
+      assert.equal(
+        result.status,
+        'reopen_missed',
+        `[${label}] missed reopen UPDATE must abort with reopen_missed (no fallback INSERT)`,
+      );
+      assert.equal(
+        (await store.listProposals({ sessionId: sReopenMiss })).length,
+        1,
+        `[${label}] missed reopen UPDATE must insert 0 new rows`,
+      );
+    });
+
+    // --- P1-3: Expired snoozed proposal concurrently skipped MUST NOT be overwritten back to reminded ---
+    const sSnooze = 'r9-snooze-race';
+    const createdSnooze = await engine.evaluateSession(sSnooze);
+    assert.ok(createdSnooze, `[${label}] initial auto proposal created for snooze race`);
+    const snoozed = await engine.snoozeProposal(createdSnooze.id, 15);
+    assert.equal(snoozed.status, 'snoozed');
+
+    // Direct store check: before snooze expires, reopenExpiredSnoozedProposal returns undefined!
+    const tooEarly = await store.reopenExpiredSnoozedProposal(
+      snoozed.id,
+      sSnooze,
+      new Date(nowMs + 5 * 60_000).toISOString(),
+    );
+    assert.equal(tooEarly, undefined, `[${label}] unexpired snoozed proposal must not be reopened`);
+
+    // Advance past snoozedUntil, then simulate concurrent skip right between active read and reopen CAS!
+    nowMs += 20 * 60_000;
+    let skippedConcurrently = false;
+    const snoozeRaceStore: SuccessionStoreLike = {
+      close: () => store.close(),
+      getPolicy: () => store.getPolicy(),
+      updatePolicy: (p) => store.updatePolicy(p),
+      getProposal: (id) => store.getProposal(id),
+      getActiveProposalForSession: (sid) => store.getActiveProposalForSession(sid),
+      listProposals: (f) => store.listProposals(f),
+      createProposal: (i) => store.createProposal(i),
+      createAutoProposalIfEligible: (i, o) => store.createAutoProposalIfEligible(i, o),
+      createOrReuseManualProposal: (i, o) => store.createOrReuseManualProposal(i, o),
+      updateProposal: (id, p) => store.updateProposal(id, p),
+      claimProposalForExecution: (id, s, o) => store.claimProposalForExecution(id, s, o),
+      snoozeProposal: (id, i) => store.snoozeProposal(id, i),
+      skipProposal: (id, i) => store.skipProposal(id, i),
+      async reopenExpiredSnoozedProposal(id, sid, iso, patch) {
+        if (!skippedConcurrently && id === snoozed.id) {
+          skippedConcurrently = true;
+          await store.skipProposal(snoozed.id, { nowIso: iso });
+        }
+        return store.reopenExpiredSnoozedProposal(id, sid, iso, patch);
+      },
+    };
+    const raceEngine = new SuccessionEngine(snoozeRaceStore, host, {
+      sweepIntervalMs: 0,
+      now: () => nowMs,
+    });
+    const evalOut = await raceEngine.evaluateSession(sSnooze);
+    assert.equal(
+      evalOut,
+      undefined,
+      `[${label}] evaluateSession must return undefined when concurrent skip wins before reopen CAS`,
+    );
+    assert.equal(
+      (await store.getProposal(snoozed.id))?.status,
+      'skipped',
+      `[${label}] skipped proposal must NEVER be overwritten back to reminded`,
+    );
+
+    // Verify happy-path atomic reopen when snoozed IS still expired & latest (not skipped):
+    const sSnoozeOk = 'r9-snooze-happy';
+    const snoozeOkCreated = await store.createProposal({
+      id: randomUUID(),
+      sessionId: sSnoozeOk,
+      groupId: 'g-r9',
+      groupTitle: 'R9',
+      reason: 'auto_retirement',
+      triggeredReasons: ['happy'],
+      remindedAt: new Date(nowMs - 30 * 60_000).toISOString(),
+      autoExecuteAt: new Date(nowMs - 10 * 60_000).toISOString(),
+      executionRequestId: randomUUID(),
+      createdAt: new Date(nowMs - 30 * 60_000).toISOString(),
+    });
+    await store.snoozeProposal(snoozeOkCreated.id, {
+      snoozedUntil: new Date(nowMs - 5 * 60_000).toISOString(),
+      nowIso: new Date(nowMs - 20 * 60_000).toISOString(),
+    });
+    const reopenedOk = await store.reopenExpiredSnoozedProposal(
+      snoozeOkCreated.id,
+      sSnoozeOk,
+      new Date(nowMs).toISOString(),
+      { autoExecuteAt: new Date(nowMs + 10 * 60_000).toISOString() },
+    );
+    assert.equal(reopenedOk?.status, 'reminded');
+    assert.equal(reopenedOk?.snoozedUntil, undefined);
+
+    raceEngine.close();
+    engine.close();
+  }
+
+  // 1) SQLite run
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-succession-r9-sqlite-'));
+  const sqliteStore = new SqliteSuccessionStore(sqliteDir);
+
+  // 2) PGlite run with special-character schema + advisory lock observer across ALL write methods
+  const specialSchema = 'pier_r9"special-schema';
+  const pg = new PGlite();
+  await pg.exec(`CREATE SCHEMA IF NOT EXISTS "${specialSchema.replaceAll('"', '""')}"`);
+  const basePgDb = createPgliteDb(pg, specialSchema);
+  const observedLocks: Array<{ ns: string; sid: string }> = [];
+  let interceptReopenId: string | undefined;
+
+  const instrumentedPgDb: PluginPostgresDatabaseContext = {
+    driver: 'postgres',
+    schema: basePgDb.schema,
+    query: (sql, params) => basePgDb.query(sql, params),
+    ping: () => basePgDb.ping(),
+    transaction: (fn) =>
+      basePgDb.transaction((tx) => {
+        const wrappedTx: typeof tx = {
+          query: async <T extends Record<string, unknown> = Record<string, unknown>>(
+            sql: string,
+            params?: unknown[],
+          ) => {
+            if (sql.includes('pg_advisory_xact_lock(hashtext($1), hashtext($2))') && params) {
+              observedLocks.push({ ns: String(params[0]), sid: String(params[1]) });
+            }
+            if (
+              interceptReopenId &&
+              sql.includes("SET status = 'reminded'") &&
+              sql.includes("target.status = 'failed'") &&
+              params?.includes(interceptReopenId)
+            ) {
+              // Simulate a missed CAS reopen (0 rows matched) without breaking the transaction
+              return { rows: [] as T[], rowCount: 0 };
+            }
+            return tx.query<T>(sql, params);
+          },
+        };
+        return fn(wrappedTx);
+      }),
+  };
+  const pgStore = new PostgresSuccessionStore(instrumentedPgDb);
+  await pgStore.init();
+
+  t.after(async () => {
+    sqliteStore.close();
+    await pgStore.close();
+    await pg.close();
+    await rm(sqliteDir, { recursive: true, force: true });
+  });
+
+  await runR9Suite('sqlite', sqliteStore, {
+    async blockNextReopenAndRun(proposalId, fn) {
+      const rawDb = new DatabaseSync(successionDatabaseFile(sqliteDir));
+      try {
+        rawDb.exec(`
+          CREATE TRIGGER block_r9_reopen
+          BEFORE UPDATE ON succession_proposals
+          WHEN NEW.id = '${proposalId}' AND OLD.status = 'failed' AND NEW.status = 'reminded'
+          BEGIN
+            SELECT RAISE(IGNORE);
+          END;
+        `);
+        await fn();
+      } finally {
+        rawDb.exec('DROP TRIGGER IF EXISTS block_r9_reopen');
+        rawDb.close();
+      }
+    },
+  });
+
+  await runR9Suite('pglite', pgStore, {
+    async blockNextReopenAndRun(proposalId, fn) {
+      interceptReopenId = proposalId;
+      try {
+        await fn();
+      } finally {
+        interceptReopenId = undefined;
+      }
+    },
+  });
+
+  // Verify ALL 8 Postgres write methods acquired the schema-namespaced two-arg advisory lock!
+  const expectedNs = postgresSessionLockNamespace(specialSchema);
+  assert.ok(
+    observedLocks.length > 0 && observedLocks.every((l) => l.ns === expectedNs),
+    `every Postgres proposal lock must use schema-namespaced key "${expectedNs}"`,
+  );
+  // Explicitly exercise each write method on a dedicated session and assert lock count increments by 1 each time.
+  const lockCheckSid = 'r9-all-writes-lock-check';
+  const countLocksFor = () =>
+    observedLocks.filter((l) => l.ns === expectedNs && l.sid === lockCheckSid).length;
+  const beforeCount = countLocksFor();
+  const lcTs = '2026-12-29T16:00:00.000Z';
+
+  // (1) createProposal
+  const lcProp = await pgStore.createProposal({
+    id: randomUUID(),
+    sessionId: lockCheckSid,
+    groupId: 'g-lc',
+    groupTitle: 'LC',
+    reason: 'manual',
+    triggeredReasons: ['lc'],
+    remindedAt: lcTs,
+    autoExecuteAt: lcTs,
+    executionRequestId: randomUUID(),
+    createdAt: lcTs,
+  });
+  assert.equal(countLocksFor(), beforeCount + 1, 'createProposal must acquire session lock');
+
+  // (2) updateProposal
+  await pgStore.updateProposal(lcProp.id, { triggeredReasons: ['lc-updated'], updatedAt: lcTs });
+  assert.equal(countLocksFor(), beforeCount + 2, 'updateProposal must acquire session lock');
+
+  // (3) snoozeProposal
+  await pgStore.snoozeProposal(lcProp.id, {
+    snoozedUntil: '2026-12-29T16:05:00.000Z',
+    nowIso: lcTs,
+  });
+  assert.equal(countLocksFor(), beforeCount + 3, 'snoozeProposal must acquire session lock');
+
+  // (4) reopenExpiredSnoozedProposal
+  await pgStore.reopenExpiredSnoozedProposal(lcProp.id, lockCheckSid, '2026-12-29T16:10:00.000Z');
+  assert.equal(
+    countLocksFor(),
+    beforeCount + 4,
+    'reopenExpiredSnoozedProposal must acquire session lock',
+  );
+
+  // (5) claimProposalForExecution
+  await pgStore.claimProposalForExecution(lcProp.id, ['reminded', 'snoozed'], { nowIso: lcTs });
+  assert.equal(
+    countLocksFor(),
+    beforeCount + 5,
+    'claimProposalForExecution must acquire session lock',
+  );
+
+  // (6) createAutoProposalIfEligible
+  await pgStore.createAutoProposalIfEligible(
+    {
+      id: randomUUID(),
+      sessionId: lockCheckSid,
+      groupId: 'g-lc',
+      groupTitle: 'LC',
+      reason: 'auto_retirement',
+      triggeredReasons: ['lc-auto'],
+      remindedAt: lcTs,
+      autoExecuteAt: lcTs,
+      executionRequestId: randomUUID(),
+      createdAt: lcTs,
+    },
+    { nowMs: Date.parse(lcTs), isBackoffActive: () => false },
+  );
+  assert.equal(
+    countLocksFor(),
+    beforeCount + 6,
+    'createAutoProposalIfEligible must acquire session lock',
+  );
+
+  // (7) createOrReuseManualProposal
+  await pgStore.createOrReuseManualProposal({
+    id: randomUUID(),
+    sessionId: lockCheckSid,
+    groupId: 'g-lc',
+    groupTitle: 'LC',
+    reason: 'manual',
+    triggeredReasons: ['lc-manual'],
+    remindedAt: lcTs,
+    autoExecuteAt: lcTs,
+    executionRequestId: randomUUID(),
+    createdAt: lcTs,
+  });
+  assert.equal(
+    countLocksFor(),
+    beforeCount + 7,
+    'createOrReuseManualProposal must acquire session lock',
+  );
+
+  // (8) skipProposal (transition back to reminded first via updateProposal -> +1, then skipProposal -> +1)
+  await pgStore.updateProposal(lcProp.id, { status: 'reminded', updatedAt: lcTs });
+  await pgStore.skipProposal(lcProp.id, { nowIso: lcTs });
+  assert.equal(countLocksFor(), beforeCount + 9, 'skipProposal must acquire session lock');
 });

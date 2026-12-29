@@ -80,11 +80,27 @@ export interface CreateManualProposalOptions {
   resolveNowIso?: () => string;
 }
 
+export interface CreateManualProposalResult {
+  proposal: SuccessionProposal;
+  reused: boolean;
+}
+
+export interface ReopenExpiredSnoozedPatch {
+  profileId?: string;
+  profileMode?: SuccessionProfileMode;
+  calibrationStatus?: SuccessionCalibrationStatus;
+  autoExecuteAt?: string | null;
+  triggeredReasons?: string[];
+  healthSnapshot?: SuccessionProposal['healthSnapshot'];
+}
+
 export type CreateAutoProposalResult =
   | { status: 'created'; proposal: SuccessionProposal }
   | { status: 'active_exists'; proposal: SuccessionProposal }
+  | { status: 'already_completed'; proposal: SuccessionProposal }
   | { status: 'skipped_recently' }
-  | { status: 'backoff_active' };
+  | { status: 'backoff_active' }
+  | { status: 'reopen_missed' };
 
 export interface SuccessionStoreLike {
   init?(): MaybePromise<void>;
@@ -96,8 +112,9 @@ export interface SuccessionStoreLike {
   listProposals(filter?: ListProposalsFilter): MaybePromise<SuccessionProposal[]>;
   createProposal(input: CreateProposalInput): MaybePromise<SuccessionProposal>;
   /**
-   * Atomically enforce single active proposal per session, skip guard, failure backoff,
-   * unsettled-creation reuse, and monotonic createdAt clamping inside a serialized transaction.
+   * Atomically enforce single active proposal per session, completed guard, skip guard,
+   * failure backoff, unsettled-creation reuse, and monotonic createdAt clamping inside a
+   * serialized transaction.
    */
   createAutoProposalIfEligible(
     input: CreateProposalInput,
@@ -105,14 +122,15 @@ export interface SuccessionStoreLike {
   ): MaybePromise<CreateAutoProposalResult>;
   /**
    * Atomically create or reuse a manual succession proposal inside a serialized per-session
-   * transaction: reuses the latest active proposal or latest unsettled creation fact
-   * (failed/skipped with toSessionId or delivery_unknown), heals strictly older zombie
-   * reminded/snoozed rows, and clamps createdAt monotonically before inserting.
+   * transaction: reuses any completed proposal, the latest active proposal, or latest
+   * unsettled creation fact (failed/skipped with toSessionId or delivery_unknown), heals
+   * strictly older zombie reminded/snoozed rows, and clamps createdAt monotonically before
+   * inserting.
    */
   createOrReuseManualProposal(
     input: CreateProposalInput,
     options?: CreateManualProposalOptions,
-  ): MaybePromise<SuccessionProposal>;
+  ): MaybePromise<CreateManualProposalResult>;
   updateProposal(
     id: string,
     patch: UpdateProposalPatch,
@@ -138,5 +156,16 @@ export interface SuccessionStoreLike {
   skipProposal(
     id: string,
     input?: { nowIso?: string },
+  ): MaybePromise<SuccessionProposal | undefined>;
+  /**
+   * Atomically reopen an expired `snoozed` proposal back to `reminded` inside the
+   * per-session serialized lock ONLY when it is still `snoozed`, `snoozed_until <= nowIso`,
+   * AND is the latest proposal by `(created_at, seq)` for its session.
+   */
+  reopenExpiredSnoozedProposal(
+    id: string,
+    sessionId: string,
+    nowIso: string,
+    patch?: ReopenExpiredSnoozedPatch,
   ): MaybePromise<SuccessionProposal | undefined>;
 }
