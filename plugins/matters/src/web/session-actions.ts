@@ -167,24 +167,6 @@ export function createSessionActions({
       onStateChange?.();
     }
   }
-  async function bulkSetSessionWorkState(
-    sessionIds: readonly string[],
-    workState: MatterSessionWorkState,
-  ) {
-    if (!sessionIds.length) return false;
-    try {
-      await Promise.all(sessionIds.map((id) => client.updateMatterSessionIndex(id, { workState })));
-      clearActionError();
-      await refreshWorkspaceNow();
-      return true;
-    } catch (err) {
-      showActionError(err, {
-        zh: '批量更新会话失败',
-        en: 'Failed to update sessions',
-      });
-      return false;
-    }
-  }
 
   function buildMatterTargetMenuItems(
     m: MatterModel,
@@ -432,6 +414,5 @@ export function createSessionActions({
     isRoleUpdating,
     setSessionWorkState,
     settleAndSetWorkState,
-    bulkSetSessionWorkState,
   };
 }

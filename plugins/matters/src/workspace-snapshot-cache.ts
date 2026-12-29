@@ -57,15 +57,16 @@ function compactBinding(b: MatterSessionBinding): MatterSessionBinding {
 /**
  * Produces a UI-safe compact projection of `MatterWorkspaceSnapshot` for the sidebar/home
  * workbench (`?compact=1`). Every non-terminal delegation and every `worktreeManaged` delegation
- * is preserved, and the latest `completed` delegation per `(supervisorSessionId, childSessionId)`
- * is retained so sidebar tree nesting, badges, escalations, and worktree actions stay identical.
+ * is preserved, and the highest-priority latest terminal delegation (`completed` over `cancelled`,
+ * then newest `updatedAt`) per `(supervisorSessionId, childSessionId)` is retained so sidebar
+ * tree nesting, badges, escalations, history folding, and worktree actions stay identical.
  */
 export function compactWorkspaceSnapshot(
   snapshot: MatterWorkspaceSnapshot,
 ): MatterWorkspaceSnapshot {
   const openDelegations: MatterDelegation[] = [];
   const worktreeTerminal: MatterDelegation[] = [];
-  const latestCompletedByPair = new Map<string, MatterDelegation>();
+  const latestTerminalByPair = new Map<string, MatterDelegation>();
 
   for (const d of snapshot.delegations) {
     if (!isTerminalDelegation(d.status)) {
@@ -76,18 +77,21 @@ export function compactWorkspaceSnapshot(
       worktreeTerminal.push(compactTerminalDelegation(d));
       continue;
     }
-    if (d.status === 'cancelled') continue;
     const pairKey = `${d.supervisorSessionId}\0${d.childSessionId}`;
-    const prev = latestCompletedByPair.get(pairKey);
-    if (!prev || d.updatedAt > prev.updatedAt) {
-      latestCompletedByPair.set(pairKey, d);
+    const prev = latestTerminalByPair.get(pairKey);
+    if (
+      !prev ||
+      (prev.status === 'cancelled' && d.status === 'completed') ||
+      (prev.status === d.status && d.updatedAt > prev.updatedAt)
+    ) {
+      latestTerminalByPair.set(pairKey, d);
     }
   }
 
   const compactDelegations: MatterDelegation[] = [
     ...openDelegations,
     ...worktreeTerminal,
-    ...[...latestCompletedByPair.values()].map(compactTerminalDelegation),
+    ...[...latestTerminalByPair.values()].map(compactTerminalDelegation),
   ];
 
   return {

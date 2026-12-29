@@ -1,4 +1,4 @@
-import { isAttentionSession, type Session } from '@ai-pier/core';
+import type { Session } from '@ai-pier/core';
 import type { SidebarSessionPill } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
@@ -9,9 +9,28 @@ import {
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import { compareMattersFixed } from './matter-order.ts';
+import {
+  isActiveCoordinatorSession,
+  isFocusVisibleSession,
+  isLiveAttention,
+  isLiveDelegation,
+  isLiveRunning,
+  isMatterSessionAttention,
+  isSessionBusy,
+} from './session-visibility.ts';
+export {
+  isActiveBlockingAttention,
+  isActiveCoordinatorSession,
+  isExplicitlySettledMember,
+  isFocusVisibleSession,
+  isLiveAttention,
+  isLiveDelegation,
+  isLiveRunning,
+  isMatterSessionAttention,
+  isSessionBusy,
+} from './session-visibility.ts';
 export const STANDALONE_SCOPE = '__standalone__';
 export const COORDINATORS_SCOPE = '__coordinators__';
-const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 export function maxTimestamp(a?: string, b?: string): string {
   if (!a) return b ?? '';
   if (!b) return a;
@@ -56,80 +75,6 @@ export function delegationPillTone(status: DelegationStatus): SidebarSessionPill
   return 'neutral';
 }
 
-export function isLiveRunning(s: Session): boolean {
-  return s.activity.state === 'running';
-}
-
-export function isSessionBusy(s: Session | undefined): boolean {
-  return Boolean(s && (isLiveRunning(s) || (s.activity.waiting?.length ?? 0) > 0));
-}
-
-export function isLiveAttention(
-  s: Session,
-  needsHumanIds: ReadonlySet<string>,
-  dismissals?: Readonly<Record<string, string>>,
-): boolean {
-  return needsHumanIds.has(s.id) || isAttentionSession(s, dismissals);
-}
-
-export function isLiveDelegation(del: MatterDelegation | undefined): boolean {
-  return !!del && del.status !== 'completed' && del.status !== 'cancelled';
-}
-
-export function isFocusVisibleSession(
-  s: Session,
-  binding: MatterSessionBinding | undefined,
-  delegation: MatterDelegation | undefined,
-  needsHumanIds: ReadonlySet<string>,
-  dismissals?: Readonly<Record<string, string>>,
-): boolean {
-  // Unarchived coordinators are never auto-relegated to Completed & History,
-  // regardless of legacy workState='done', historical completed delegations, or idle status.
-  if (binding?.role === 'coordinator' && binding.workState !== 'archived') return true;
-  if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds, dismissals)) return true;
-  if (isLiveDelegation(delegation)) return true;
-  if (binding?.workState === 'done' || binding?.workState === 'archived') {
-    return false;
-  }
-  if (delegation && (delegation.status === 'completed' || delegation.status === 'cancelled')) {
-    const delEnd = delegation.completedAt || delegation.updatedAt || '';
-    const restoredAfterCompletion =
-      binding?.workState === 'active' &&
-      Boolean(binding.updatedAt) &&
-      Boolean(delEnd) &&
-      binding.updatedAt > delEnd;
-    if (!restoredAfterCompletion) return false;
-  }
-  return true;
-}
-
-/**
- * Whether a coordinator binding belongs in the primary active Leads view.
- * Every unarchived coordinator (`role === 'coordinator' && workState !== 'archived'`)
- * remains unconditionally visible in the active Leads view; handed-over leads are demoted
- * to `role === 'member'` by handover, and explicitly archived leads have `workState === 'archived'`.
- */
-export function isActiveCoordinatorSession(binding: MatterSessionBinding | undefined): boolean {
-  return Boolean(binding && binding.role === 'coordinator' && binding.workState !== 'archived');
-}
-
-export function isIdleArchivableSession(
-  s: Session,
-  binding: MatterSessionBinding | undefined,
-  delegation: MatterDelegation | undefined,
-  needsHumanIds: ReadonlySet<string>,
-  dismissals: Readonly<Record<string, string>> | undefined,
-  nowMs: number,
-): boolean {
-  if (!binding || binding.role === 'coordinator') return false;
-  if (!isFocusVisibleSession(s, binding, delegation, needsHumanIds, dismissals)) return false;
-  if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds, dismissals)) return false;
-  if (isLiveDelegation(delegation)) return false;
-  if (s.activity.state !== 'idle' && s.activity.state !== 'unknown') return false;
-  const updatedMs = Date.parse(s.updatedAt);
-  return Number.isNaN(updatedMs) || nowMs - updatedMs >= IDLE_ARCHIVE_MS;
-}
-
 export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   const activeMatters = (mattersWorkspace?.matters ?? []).filter((m) => m.status === 'active');
   const matterById = new Map<string, Matter>(activeMatters.map((m) => [m.id, m]));
@@ -161,30 +106,35 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     list.push(b);
     bindingsByMatter.set(b.matterId, list);
   }
-  const liveDelegations = (mattersWorkspace?.delegations ?? []).filter(
-    (d) => d.status !== 'cancelled',
-  );
+  const allDelegations = mattersWorkspace?.delegations ?? [];
   const needsHumanSessionIds = new Set<string>();
   const needsHumanByChild = new Map<string, MatterDelegation[]>();
   const needsHumanBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationsBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationByChild = new Map<string, MatterDelegation>();
-  for (const d of liveDelegations) {
-    if (d.status === 'needs-human') {
-      // Attribute a needs-human delegation strictly once to its childSessionId, never double-counting supervisorSessionId.
-      needsHumanSessionIds.add(d.childSessionId);
-      const childList = needsHumanByChild.get(d.childSessionId) ?? [];
-      childList.push(d);
-      needsHumanByChild.set(d.childSessionId, childList);
-      const supList = needsHumanBySupervisor.get(d.supervisorSessionId) ?? [];
-      supList.push(d);
-      needsHumanBySupervisor.set(d.supervisorSessionId, supList);
+  for (const d of allDelegations) {
+    if (d.status !== 'cancelled') {
+      if (d.status === 'needs-human') {
+        // Attribute a needs-human delegation strictly once to its childSessionId, never double-counting supervisorSessionId.
+        needsHumanSessionIds.add(d.childSessionId);
+        const childList = needsHumanByChild.get(d.childSessionId) ?? [];
+        childList.push(d);
+        needsHumanByChild.set(d.childSessionId, childList);
+        const supList = needsHumanBySupervisor.get(d.supervisorSessionId) ?? [];
+        supList.push(d);
+        needsHumanBySupervisor.set(d.supervisorSessionId, supList);
+      }
+      const list = delegationsBySupervisor.get(d.supervisorSessionId) ?? [];
+      list.push(d);
+      delegationsBySupervisor.set(d.supervisorSessionId, list);
     }
-    const list = delegationsBySupervisor.get(d.supervisorSessionId) ?? [];
-    list.push(d);
-    delegationsBySupervisor.set(d.supervisorSessionId, list);
     const prev = delegationByChild.get(d.childSessionId);
-    if (!prev || delegationPriority[d.status] < delegationPriority[prev.status]) {
+    if (
+      !prev ||
+      delegationPriority[d.status] < delegationPriority[prev.status] ||
+      (delegationPriority[d.status] === delegationPriority[prev.status] &&
+        compareMatterTimestamps(d.updatedAt, prev.updatedAt) > 0)
+    ) {
       delegationByChild.set(d.childSessionId, d);
     }
   }
@@ -264,6 +214,7 @@ export function computeSubtreeStats(
   dismissals?: Readonly<Record<string, string>>,
   searchNeedle = '',
   seen = new Set<string>(),
+  nowMs = Date.now(),
 ): SubtreeStats {
   if (seen.has(matterId)) {
     return {
@@ -290,12 +241,12 @@ export function computeSubtreeStats(
     sessions += 1;
     const del = m.delegationByChild.get(b.sessionId);
     if (isLiveRunning(s)) running += 1;
-    if (isLiveAttention(s, m.needsHumanSessionIds, dismissals)) needsHuman += 1;
+    if (isMatterSessionAttention(s, b, del, m.needsHumanSessionIds, dismissals)) needsHuman += 1;
     if (isLiveDelegation(del)) activeDelegations += 1;
-    if (isFocusVisibleSession(s, b, del, m.needsHumanSessionIds, dismissals)) active += 1;
+    if (isFocusVisibleSession(s, b, del, m.needsHumanSessionIds, dismissals, nowMs)) active += 1;
   }
   for (const child of m.childrenByParent.get(matterId) ?? []) {
-    const sub = computeSubtreeStats(m, child.id, sessionMap, dismissals, searchNeedle, seen);
+    const sub = computeSubtreeStats(m, child.id, sessionMap, dismissals, searchNeedle, seen, nowMs);
     sessions += sub.sessions;
     active += sub.active;
     running += sub.running;

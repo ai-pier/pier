@@ -5,7 +5,6 @@ import { Icon } from './Icon.tsx';
 import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
   collectActiveSubtreeIds,
-  isIdleArchivableSession,
   type MatterModel,
   getMatterAncestors,
   computeSubtreeStats,
@@ -17,14 +16,7 @@ const SUB_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.subExpanded.v1';
 const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
 
 export function useFocusedMatter(
-  {
-    isEn,
-    dismissals,
-    open,
-    createSession,
-    scope: { setScope },
-    actions: { bulkSetSessionWorkState },
-  }: SidebarProps,
+  { isEn, dismissals, open, createSession, scope: { setScope } }: SidebarProps,
   matterModel: MatterModel,
   filteredById: ReadonlyMap<string, Session>,
   effectiveScope: string,
@@ -37,11 +29,6 @@ export function useFocusedMatter(
   const [historyExpanded, setHistoryExpanded] = useState<Record<string, boolean>>(() =>
     readStorageMap(HISTORY_EXPANDED_STORAGE_KEY),
   );
-  const [archiveToast, setArchiveToast] = useState<{
-    matterId: string;
-    sessionIds: string[];
-  } | null>(null);
-  const [archivingIdle, setArchivingIdle] = useState(false);
   function toggleSubMatter(matterId: string, currentlyExpanded: boolean) {
     setSubExpanded((prev) => {
       const next = { ...prev, [matterId]: !currentlyExpanded };
@@ -73,48 +60,6 @@ export function useFocusedMatter(
     const focusedSubtreeHasBindings = catalogLoading && hasSubtreeBindings(matter.id);
     const histOpen = !!historyExpanded[matter.id];
     const memCount = matterModel.memoryCounts[matter.id] ?? 0;
-    const nowMs = Date.now();
-    const idleArchivableIds = (matterModel.bindingsByMatter.get(matter.id) ?? [])
-      .filter((b) => {
-        const s = filteredById.get(b.sessionId);
-        if (!s) return false;
-        const del = matterModel.delegationByChild.get(b.sessionId);
-        return isIdleArchivableSession(
-          s,
-          b,
-          del,
-          matterModel.needsHumanSessionIds,
-          dismissals,
-          nowMs,
-        );
-      })
-      .map((b) => b.sessionId);
-
-    async function handleArchiveIdle() {
-      if (archivingIdle || !idleArchivableIds.length) return;
-      setArchivingIdle(true);
-      const ids = [...idleArchivableIds];
-      try {
-        const ok = await bulkSetSessionWorkState(ids, 'archived');
-        if (ok) {
-          setArchiveToast({ matterId: matter.id, sessionIds: ids });
-        }
-      } finally {
-        setArchivingIdle(false);
-      }
-    }
-
-    async function handleUndoArchiveIdle() {
-      if (!archiveToast?.sessionIds.length || archivingIdle) return;
-      setArchivingIdle(true);
-      const ids = [...archiveToast.sessionIds];
-      try {
-        const ok = await bulkSetSessionWorkState(ids, 'active');
-        if (ok) setArchiveToast(null);
-      } finally {
-        setArchivingIdle(false);
-      }
-    }
 
     return (
       <div className="matter-focus-body" data-testid="matter-node" data-matter-id={matter.id}>
@@ -160,30 +105,6 @@ export function useFocusedMatter(
             )}
           </button>
           <div className="matter-focus-actions">
-            {idleArchivableIds.length > 0 && (
-              <button
-                type="button"
-                className="matter-focus-btn matter-archive-idle-btn"
-                data-testid="matter-archive-idle-btn"
-                disabled={archivingIdle}
-                title={
-                  isEn
-                    ? `Archive ${idleArchivableIds.length} idle sessions (>24h inactive, excluding leads/live)`
-                    : `一键归档 ${idleArchivableIds.length} 条闲置旧会话（>24小时未更新，保留主控与活跃会话）`
-                }
-                aria-label={
-                  isEn
-                    ? `Archive ${idleArchivableIds.length} idle sessions`
-                    : `一键归档 ${idleArchivableIds.length} 条闲置旧会话`
-                }
-                onClick={() => void handleArchiveIdle()}
-              >
-                <Icon name="archive" size={12} />
-                <span>
-                  {isEn ? `Clean ${idleArchivableIds.length}` : `清理 ${idleArchivableIds.length}`}
-                </span>
-              </button>
-            )}
             <button
               type="button"
               className="matter-focus-btn"
@@ -206,35 +127,6 @@ export function useFocusedMatter(
             </button>
           </div>
         </div>
-
-        {archiveToast && archiveToast.matterId === matter.id && (
-          <div className="matter-archive-toast" role="status" data-testid="matter-archive-toast">
-            <span>
-              {isEn
-                ? `Archived ${archiveToast.sessionIds.length} idle session${archiveToast.sessionIds.length > 1 ? 's' : ''}. Restore anytime in Completed & History.`
-                : `已归档 ${archiveToast.sessionIds.length} 条闲置会话，可随时在「已完成与历史」还原`}
-            </span>
-            <div className="matter-archive-toast-ops">
-              <button
-                type="button"
-                className="matter-archive-toast-undo"
-                data-testid="matter-archive-undo-btn"
-                disabled={archivingIdle}
-                onClick={() => void handleUndoArchiveIdle()}
-              >
-                {isEn ? 'Undo' : '撤销'}
-              </button>
-              <button
-                type="button"
-                className="matter-archive-toast-close"
-                aria-label={isEn ? 'Dismiss notice' : '关闭提示'}
-                onClick={() => setArchiveToast(null)}
-              >
-                <Icon name="close" size={11} />
-              </button>
-            </div>
-          </div>
-        )}
 
         {direct.activeNodes.length > 0 && <ul className="session-list">{direct.activeNodes}</ul>}
 

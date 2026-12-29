@@ -13,8 +13,8 @@ import {
   getMatterAncestors,
   isCoordinatorUnread,
   isFocusVisibleSession,
-  isLiveAttention,
   isLiveDelegation,
+  isMatterSessionAttention,
   classifyDelegationStatus,
   isLiveRunning,
   maxTimestamp,
@@ -250,12 +250,18 @@ export function ParallelMatterTree({
         sessions += 1;
         const del = matterModel.delegationByChild.get(b.sessionId);
         const sRunning = isLiveRunning(s);
-        const sAttention = isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals);
+        const sAttention = isMatterSessionAttention(
+          s,
+          b,
+          del,
+          matterModel.needsHumanSessionIds,
+          dismissals,
+        );
         const sLiveDel = isLiveDelegation(del);
         if (sRunning) running += 1;
         if (sAttention) needsHuman += 1;
         if (sLiveDel) activeDelegations += 1;
-        if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals)) {
+        if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals, nowMs)) {
           active += 1;
         }
         if (s.id === selectedSessionId) directSelected = true;
@@ -581,7 +587,7 @@ export function ParallelMatterTree({
     const candidateEdges: MatterDelegation[] = [];
     for (const b of bindings) {
       const del = matterModel.delegationByChild.get(b.sessionId);
-      if (!del) continue;
+      if (!del || del.status === 'cancelled') continue;
       if (del.supervisorSessionId === b.sessionId) continue;
       if (!bindingById.has(del.supervisorSessionId)) continue;
       // Only attach under an active supervisor so archived/history supervisors never swallow live work.

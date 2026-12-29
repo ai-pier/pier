@@ -2235,7 +2235,10 @@ export class MattersStore {
           )
           .run(id);
       }
-      if (status === 'completed' && current.status !== 'completed') {
+      if (
+        (finalStatus === 'completed' || finalStatus === 'cancelled') &&
+        current.status !== finalStatus
+      ) {
         const childSessionId = current.childSessionId;
         if (input.lastSummary && lastSummary) this.recordSessionDigest(childSessionId, lastSummary);
         if (

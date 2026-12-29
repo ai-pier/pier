@@ -612,7 +612,10 @@ export abstract class PostgresMattersDelegationsBase {
           [id],
         );
       }
-      if (status === 'completed' && current.status !== 'completed') {
+      if (
+        (finalStatus === 'completed' || finalStatus === 'cancelled') &&
+        current.status !== finalStatus
+      ) {
         completedChildSessionId = current.childSessionId;
         completedLastSummary = input.lastSummary ? lastSummary : null;
       }

@@ -3002,7 +3002,7 @@ test(
 );
 
 test(
-  'Matters sidebar v2: fixed zero-scroll switcher with 10+ matters & Ctrl+J, hover 1-click archive/restore, row ellipsis & right-click menus, standalone assign, and bulk archive idle with undo',
+  'Matters sidebar v2: fixed zero-scroll switcher with 10+ matters & Ctrl+J, hover 1-click archive/restore, row ellipsis & right-click menus, standalone assign, and >24h idle auto-history with restore/message wake',
   { timeout: 90_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'pier-matters-sidebar-v2-'));
@@ -3289,33 +3289,91 @@ test(
       async () => (await page.locator(`[data-session-id="${standaloneId}"]`).count()) === 0,
     );
 
-    // 7. Matter Focus Header 「清理 2」 bulk archives ONLY >24h ordinary idle sessions (keeps lead, running, active delegation) + Undo restores them
+    // 7. >24h idle ordinary members auto-fold into 「已完成与历史」 (no manual Clean button);
+    //    unarchived lead (10d idle), running, and active delegation stay in main list;
+    //    clicking Restore or sending a new message immediately brings a folded member back.
     await pickerBtn.click();
     await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${alpha.id}"]`).click();
     await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === alpha.id);
-    const archiveIdleBtn = page.getByTestId('matter-archive-idle-btn');
-    await archiveIdleBtn.getByText('清理 2').waitFor();
-    await archiveIdleBtn.click();
+    assert.equal(await page.getByTestId('matter-archive-idle-btn').count(), 0);
 
-    await page.getByTestId('matter-archive-toast').waitFor();
-    await waitFor(async () => {
-      const ws = await matters.mattersWorkspace();
-      const s1 = ws.bindings.find((b) => b.sessionId === alphaStale1Id)?.workState;
-      const s2 = ws.bindings.find((b) => b.sessionId === alphaStale2Id)?.workState;
-      return s1 === 'archived' && s2 === 'archived';
+    // Age binding.updated_at for stale1 (36h), stale2 (72h), and lead (240h) to simulate >24h inactivity.
+    const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+    db.prepare('UPDATE matter_sessions SET updated_at = ? WHERE session_id = ?').run(
+      hoursAgo(36),
+      alphaStale1Id,
+    );
+    db.prepare('UPDATE matter_sessions SET updated_at = ? WHERE session_id = ?').run(
+      hoursAgo(72),
+      alphaStale2Id,
+    );
+    db.prepare('UPDATE matter_sessions SET updated_at = ? WHERE session_id = ?').run(
+      hoursAgo(240),
+      alphaLeadId,
+    );
+    db.close();
+    await matters.updateMatter(alpha.id, { summary: 'Main workspace (aged bindings)' });
+    // Collapse history drawer (left expanded from step 4) before reload so we verify both folded & expanded states.
+    await page.evaluate(() => {
+      window.localStorage.removeItem('pier.matters.sidebar.historyExpanded.v1');
     });
-    // Protected sessions remain active (not archived)
+    await page.reload();
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await pickerBtn.click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${alpha.id}"]`).click();
+    await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === alpha.id);
+
+    // Protected sessions stay in main list (including 10d-idle unarchived coordinator).
     await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
     await page.locator(`[data-session-id="${alphaRunningId}"]`).waitFor();
     await page.locator(`[data-session-id="${alphaDelegatedId}"]`).waitFor();
+    // Both >24h idle ordinary members are auto-folded into 「已完成与历史」.
+    assert.equal(await page.locator(`[data-session-id="${alphaStale1Id}"]`).count(), 0);
+    assert.equal(await page.locator(`[data-session-id="${alphaStale2Id}"]`).count(), 0);
     assert.equal(await page.getByTestId('matter-archive-idle-btn').count(), 0);
+    const autoHistToggle = page.getByTestId('matter-history-toggle');
+    await autoHistToggle.getByText('2', { exact: true }).waitFor();
 
-    // Click Undo in toast -> both stale sessions return to active list
-    await page.getByTestId('matter-archive-undo-btn').click();
-    await waitFor(async () => (await page.getByTestId('matter-archive-toast').count()) === 0);
+    // Expand 「已完成与历史」 and click Restore on stale1 -> returns immediately to main list (binding.updatedAt refreshed).
+    await autoHistToggle.click();
+    const stale1MutedRow = page.locator('.session-item.is-muted-session').filter({
+      hasText: 'Alpha Stale Idle Session 1',
+    });
+    await stale1MutedRow.waitFor();
+    await stale1MutedRow.hover();
+    await stale1MutedRow.getByTestId('session-quick-restore-btn').click();
+    await waitFor(
+      async () =>
+        (await page
+          .locator('.session-item.is-muted-session')
+          .filter({ hasText: 'Alpha Stale Idle Session 1' })
+          .count()) === 0,
+    );
     await page.locator(`[data-session-id="${alphaStale1Id}"]`).waitFor();
-    await page.locator(`[data-session-id="${alphaStale2Id}"]`).waitFor();
-    await page.getByTestId('matter-archive-idle-btn').getByText('清理 2').waitFor();
+    await autoHistToggle.getByText('1', { exact: true }).waitFor();
+
+    // Sending a new message to stale2 refreshes s.updatedAt -> automatically returns to main list.
+    await client.send(alphaStale2Id, 'Resume stale member task', randomUUID());
+    await waitFor(
+      async () => (await page.locator(`[data-session-id="${alphaStale2Id}"]`).count()) === 1,
+    );
+    await waitFor(async () => (await page.getByTestId('matter-history-toggle').count()) === 0);
+
+    // 8. Verify dark/light themes & narrow viewport (390px) have zero horizontal overflow on matter scope bar.
+    for (const theme of ['dark', 'light'] as const) {
+      await page.evaluate((nextTheme) => {
+        document.documentElement.dataset.theme = nextTheme;
+      }, theme);
+      await page.setViewportSize({ width: 390, height: 844 });
+      const narrowOverflow = await page.getByTestId('matter-scope-bar').evaluate((el) => ({
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      }));
+      assert.ok(
+        narrowOverflow.scrollWidth <= narrowOverflow.clientWidth + 1,
+        `Scope bar must not overflow at 390px in ${theme} theme (${narrowOverflow.scrollWidth} > ${narrowOverflow.clientWidth})`,
+      );
+    }
   },
 );
 
