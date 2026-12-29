@@ -666,19 +666,31 @@ test('collector purity: captures only lead turns, ignores managed children, memb
   await collector.handleNativeEvent(makeEv(7, 'turn.completed', 'sess-lead', { turnId: 't1' }));
   // Duplicate turnId is idempotent
   await collector.handleNativeEvent(makeEv(8, 'turn.completed', 'sess-lead', { turnId: 't1' }));
-  // Lead turn.failed also captured by default
-  await collector.handleNativeEvent(
-    makeEv(9, 'turn.failed', 'sess-lead', { turnId: 't2', message: 'Upstream 502' }),
-  );
 
-  const items = store.listItems({ ownerId: 'admin', statuses: ['open'] });
-  assert.equal(items.length, 2);
-  const replyItem = items.find((i) => i.turnId === 't1')!;
+  const itemsAfterT1 = store.listItems({ ownerId: 'admin', statuses: ['open'] });
+  assert.equal(itemsAfterT1.length, 1);
+  const replyItem = itemsAfterT1[0]!;
+  assert.equal(replyItem.turnId, 't1');
   assert.equal(replyItem.source, 'lead_inbox');
   assert.equal(replyItem.bucket, 'action_needed');
   assert.equal(replyItem.triageStatus, 'queued');
   assert.equal(replyItem.rawText, 'Ready for approval: choose Option A or B.');
   assert.equal(replyItem.coordinatorId, coord.id);
+
+  // Lead turn.failed on a newer turn supersedes the earlier open turn & skips its queued triage row
+  await collector.handleNativeEvent(
+    makeEv(9, 'turn.failed', 'sess-lead', { turnId: 't2', message: 'Upstream 502' }),
+  );
+
+  const openAfterT2 = store.listItems({ ownerId: 'admin', statuses: ['open'] });
+  assert.equal(openAfterT2.length, 1);
+  assert.equal(openAfterT2[0]!.turnId, 't2');
+  const resolvedT1 = store.getItem('admin', replyItem.id)!;
+  assert.equal(resolvedT1.status, 'resolved');
+  assert.equal(resolvedT1.resolvedBy, 'superseded_by_newer_turn');
+  const queueAfterT2 = store.listTriageQueue('admin', coord.id);
+  assert.equal(queueAfterT2.find((q) => q.itemId === replyItem.id)!.status, 'skipped');
+  assert.equal(queueAfterT2.find((q) => q.itemId === openAfterT2[0]!.id)!.status, 'queued');
   assert.equal(queuedItems.length, 2);
 
   // Human reply in original lead session auto-resolves open items AND skips queued triage items (0 wasted tokens)
@@ -3899,5 +3911,417 @@ test('Track 95C R1 P1-1 & P1-2: unique preference keys & SQLite/PGlite SQL activ
         `[${driver}] Expected HTTP 200 for valid query ${goodUrl}, got ${goodRes.statusCode}`,
       );
     }
+  }
+});
+
+test('Track 95D Part 2 (SQLite + PGlite): bidirectional state sync (read cursors, turn.started, superseded_by_newer_turn, archived, pre-dispatch skip, markSessionsRead write-back)', async (t) => {
+  const { PGlite } = await import('@electric-sql/pglite');
+
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-briefing-sync-sqlite-'));
+  t.after(() => rm(sqliteDir, { recursive: true, force: true }));
+  const sqliteStore = new SqliteBriefingStore(sqliteDir);
+  t.after(() => sqliteStore.close());
+
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  const pgCtx = createPgliteDbContext(pg, 'pier_briefing_sync_95d');
+  const pgStore = new PostgresBriefingStore(pgCtx);
+  await pgStore.init();
+  t.after(() => pgStore.close());
+
+  for (const [label, store] of [
+    ['sqlite', sqliteStore],
+    ['pglite', pgStore],
+  ] as const) {
+    const nowIso = new Date().toISOString();
+    const readCursors: Record<string, string> = {};
+    const archivedIds = new Set<string>();
+    const markReadCalls: Array<{
+      sessionIds: readonly string[];
+      options?: { principalId?: string; readAt?: string };
+    }> = [];
+    const warnLogs: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+    let failMarkRead = false;
+    let coordinatorSends = 0;
+
+    const allSessionIds = [
+      'sess-coord',
+      's-read',
+      's-unread',
+      's-invalid-ts',
+      's-prog',
+      's-super',
+      's-arch-ev',
+      's-arch-cat',
+      's-skip-dispatch',
+      's-wb-resolve',
+      's-wb-dismiss',
+      's-wb-reply',
+      's-wb-fail',
+    ];
+
+    const stubHost = {
+      log(level: string, event: string, fields?: Record<string, unknown>) {
+        if (level === 'warn') warnLogs.push({ event, fields });
+      },
+      notifyWorkspaceChange() {},
+      onEvent() {
+        return () => {};
+      },
+      onHumanSend() {
+        return () => {};
+      },
+      onHumanSendLifecycle() {
+        return () => {};
+      },
+      registerAttentionProvider() {},
+      getRequestPrincipal() {
+        return { id: 'admin', role: 'admin' as const };
+      },
+      async authorizeResource() {
+        return true;
+      },
+      async authorizeSession() {
+        return true;
+      },
+      captureSubject() {
+        return undefined;
+      },
+      async listSessions() {
+        return {
+          sessions: allSessionIds.map((id) => ({
+            id,
+            nativeId: id,
+            agent: 'codex' as const,
+            title: id,
+            cwd: '/tmp',
+            updatedAt: nowIso,
+            activity: { state: 'idle' as const },
+            archived: archivedIds.has(id),
+          })),
+        };
+      },
+      async listSessionsForRequest() {
+        return this.listSessions();
+      },
+      async readSession(sessionId: string) {
+        return {
+          session: {
+            id: sessionId,
+            nativeId: sessionId,
+            agent: 'codex' as const,
+            title: sessionId,
+            cwd: '/tmp',
+            updatedAt: nowIso,
+            activity: { state: 'idle' as const },
+            archived: archivedIds.has(sessionId),
+          },
+          access: { mode: 'reply' as const },
+          messages: [
+            {
+              id: `msg-${sessionId}`,
+              role: 'assistant' as const,
+              text: `Conclusion from ${sessionId}`,
+            },
+          ],
+        };
+      },
+      async readSessionReadCursors(options?: {
+        principalId?: string;
+        sessionIds?: readonly string[];
+      }) {
+        const out: Record<string, string> = {};
+        const wanted = options?.sessionIds ?? Object.keys(readCursors);
+        for (const id of wanted) {
+          if (Object.hasOwn(readCursors, id)) out[id] = readCursors[id]!;
+        }
+        return out;
+      },
+      async markSessionsRead(
+        sessionIds: readonly string[],
+        options?: { principalId?: string; readAt?: string },
+      ) {
+        markReadCalls.push({ sessionIds: [...sessionIds], options });
+        if (failMarkRead) throw new Error('cursor store transient failure');
+        const ts = options?.readAt ?? new Date().toISOString();
+        for (const id of sessionIds) readCursors[id] = ts;
+        return { ...readCursors };
+      },
+      async sendSystemMessage(sessionId: string, _text: string, requestId: string) {
+        if (sessionId === 'sess-coord') coordinatorSends += 1;
+        return { requestId, sessionId, status: 'delivered' as const, createdAt: nowIso };
+      },
+    };
+
+    const service = new BriefingService(
+      stubHost as unknown as ConstructorParameters<typeof BriefingService>[0],
+      store,
+      { digestTimeoutMs: 1000 },
+    );
+    t.after(() => {
+      service.scheduler.stop();
+      service.triageQueue.stop();
+      service.collector.stop();
+      service.digestRunner.close();
+    });
+
+    const coord = await store.saveCoordinator({
+      ...createDefaultBriefingCoordinator({
+        id: `sync-coord-${label}`,
+        ownerId: 'admin',
+        scope: { kind: 'all' },
+        nowIso,
+      }),
+      coordinatorSessionId: 'sess-coord',
+      debounceSeconds: 30,
+      maxWaitSeconds: 60,
+      maxBatchSize: 10,
+    });
+    const fakeReq = {};
+
+    const seedQueued = async (sessionId: string, turnId: string, title: string) =>
+      store.ingestInboxMessage(
+        {
+          ownerId: 'admin',
+          coordinatorId: coord.id,
+          dedupeKey: `sync:${label}:${sessionId}:${turnId}`,
+          sessionId,
+          sessionTitle: sessionId,
+          turnId,
+          source: 'lead_inbox',
+          bucket: 'action_needed',
+          priority: 'urgent',
+          reason: 'session_reply',
+          title,
+          summary: title,
+          rawText: title,
+          triageStatus: 'queued',
+        },
+        {
+          ownerId: 'admin',
+          coordinatorId: coord.id,
+          sessionId,
+          turnId,
+          availableAt: new Date().toISOString(),
+          enqueuedAt: new Date().toISOString(),
+        },
+      );
+
+    // 1. Read cursor reconciliation: old item resolved with session_read + skipped queue,
+    // newer item arriving AFTER readAt remains open & queued, invalid timestamp is ignored
+    const oldRead = await seedQueued('s-read', 't-old', 'Old message before read');
+    const unreadItem = await seedQueued('s-unread', 't-u1', 'Unread message');
+    const invalidTsItem = await seedQueued('s-invalid-ts', 't-inv', 'Invalid cursor ts');
+
+    const readAtIso = new Date(Date.parse(oldRead.item.createdAt) + 50).toISOString();
+    readCursors['s-read'] = readAtIso;
+    readCursors['s-invalid-ts'] = 'not-a-valid-date';
+
+    // Wait > 60ms so the newer message has createdAt strictly greater than readAtIso
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const newAfterRead = await seedQueued('s-read', 't-new', 'New message after read');
+    assert.ok(
+      Date.parse(newAfterRead.item.createdAt) > Date.parse(readAtIso),
+      `[${label}] Expected newer item createdAt > readAtIso`,
+    );
+
+    const openAfterReadSync = await service.listItems(fakeReq, { statuses: ['open'] });
+    const openIds = new Set(openAfterReadSync.map((i) => i.id));
+    assert.equal(openIds.has(oldRead.item.id), false, `[${label}] Read item must be resolved`);
+    assert.equal(
+      openIds.has(newAfterRead.item.id),
+      true,
+      `[${label}] Item created after readAt must stay open`,
+    );
+    assert.equal(openIds.has(unreadItem.item.id), true, `[${label}] Unread item must stay open`);
+    assert.equal(
+      openIds.has(invalidTsItem.item.id),
+      true,
+      `[${label}] NaN cursor timestamp must not resolve item`,
+    );
+
+    const oldReadDb = (await store.getItem('admin', oldRead.item.id))!;
+    assert.equal(oldReadDb.status, 'resolved');
+    assert.equal(oldReadDb.resolvedBy, 'session_read');
+    assert.equal(oldReadDb.resolvedAt, readAtIso);
+    const qAfterRead = await store.listTriageQueue('admin', coord.id);
+    assert.equal(qAfterRead.find((q) => q.itemId === oldRead.item.id)!.status, 'skipped');
+    assert.equal(qAfterRead.find((q) => q.itemId === newAfterRead.item.id)!.status, 'queued');
+
+    // 2. turn.started: same turnId must NOT self-resolve, newer turnId resolves older turns as session_progressed
+    const progItem = await seedQueued('s-prog', 'turn-1', 'Waiting for input');
+    await service.collector.handleNativeEvent({
+      cursor: 101,
+      type: 'turn.started',
+      sessionId: 's-prog',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      turnId: 'turn-1',
+      payload: { turnId: 'turn-1' },
+    });
+    assert.equal(
+      (await store.getItem('admin', progItem.item.id))!.status,
+      'open',
+      `[${label}] Same turnId in turn.started must not resolve current turn`,
+    );
+
+    await service.collector.handleNativeEvent({
+      cursor: 102,
+      type: 'turn.started',
+      sessionId: 's-prog',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      turnId: 'turn-2',
+      payload: { turnId: 'turn-2' },
+    });
+    const progAfter = (await store.getItem('admin', progItem.item.id))!;
+    assert.equal(progAfter.status, 'resolved');
+    assert.equal(progAfter.resolvedBy, 'session_progressed');
+    assert.equal(
+      (await store.listTriageQueue('admin', coord.id)).find((q) => q.itemId === progItem.item.id)!
+        .status,
+      'skipped',
+    );
+
+    // 3. Newer turn.completed supersedes older open turns on the same session
+    await service.collector.handleNativeEvent({
+      cursor: 201,
+      type: 'turn.completed',
+      sessionId: 's-super',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'sup-1' },
+    });
+    const superItems1 = await store.listItems({
+      ownerId: 'admin',
+      sessionId: 's-super',
+      statuses: ['open'],
+    });
+    assert.equal(superItems1.length, 1);
+    const sup1Id = superItems1[0]!.id;
+
+    await service.collector.handleNativeEvent({
+      cursor: 202,
+      type: 'turn.completed',
+      sessionId: 's-super',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { turnId: 'sup-2' },
+    });
+    const sup1After = (await store.getItem('admin', sup1Id))!;
+    assert.equal(sup1After.status, 'resolved');
+    assert.equal(sup1After.resolvedBy, 'superseded_by_newer_turn');
+    const superOpen2 = await store.listItems({
+      ownerId: 'admin',
+      sessionId: 's-super',
+      statuses: ['open'],
+    });
+    assert.equal(superOpen2.length, 1);
+    assert.equal(superOpen2[0]!.turnId, 'sup-2');
+    const qSuper = await store.listTriageQueue('admin', coord.id);
+    assert.equal(qSuper.find((q) => q.itemId === sup1Id)!.status, 'skipped');
+    assert.equal(qSuper.find((q) => q.itemId === superOpen2[0]!.id)!.status, 'queued');
+
+    // 4. Archived session auto-resolves via both session.updated event & catalog reconciliation
+    const archEvItem = await seedQueued('s-arch-ev', 'a1', 'Before archive event');
+    await service.collector.handleNativeEvent({
+      cursor: 301,
+      type: 'session.updated',
+      sessionId: 's-arch-ev',
+      agent: 'codex',
+      source: 'native',
+      observedAt: nowIso,
+      payload: { archived: true },
+    });
+    assert.equal(
+      (await store.getItem('admin', archEvItem.item.id))!.resolvedBy,
+      'session_archived',
+    );
+    assert.equal(
+      (await store.listTriageQueue('admin', coord.id)).find((q) => q.itemId === archEvItem.item.id)!
+        .status,
+      'skipped',
+    );
+
+    const archCatItem = await seedQueued('s-arch-cat', 'a2', 'Archived in catalog');
+    archivedIds.add('s-arch-cat');
+    await service.getStatus(fakeReq);
+    assert.equal(
+      (await store.getItem('admin', archCatItem.item.id))!.resolvedBy,
+      'session_archived',
+    );
+    assert.equal(
+      (await store.listTriageQueue('admin', coord.id)).find(
+        (q) => q.itemId === archCatItem.item.id,
+      )!.status,
+      'skipped',
+    );
+
+    // 5. Pre-dispatch reconcile in triage-queue skips already-read sessions with 0 LLM sends
+    // First clear other queued items on coord so only s-skip-dispatch is pending
+    for (const sId of ['s-read', 's-unread', 's-invalid-ts', 's-super']) {
+      await store.resolveItemsBySession('admin', sId, 'test_cleanup');
+      await store.skipQueuedTriageBySession('admin', sId, new Date().toISOString());
+    }
+    const skipDispatch = await seedQueued('s-skip-dispatch', 'sd-1', 'Read inside debounce window');
+    readCursors['s-skip-dispatch'] = new Date(
+      Date.parse(skipDispatch.item.createdAt) + 5000,
+    ).toISOString();
+    coordinatorSends = 0;
+
+    const flushOutcome = await service.triageQueue.flushNow('admin', coord.id);
+    assert.equal(flushOutcome.ok, true);
+    assert.equal(flushOutcome.started, false);
+    assert.equal(
+      coordinatorSends,
+      0,
+      `[${label}] Already-read item inside debounce window must produce 0 sends to coordinator`,
+    );
+    const skipDispatchDb = (await store.getItem('admin', skipDispatch.item.id))!;
+    assert.equal(skipDispatchDb.status, 'resolved');
+    assert.equal(skipDispatchDb.resolvedBy, 'session_read');
+    assert.equal(
+      (await store.listTriageQueue('admin', coord.id)).find(
+        (q) => q.itemId === skipDispatch.item.id,
+      )!.status,
+      'skipped',
+    );
+
+    // 6. Bidirectional write-back: resolveItem, dismissItem, replyToItem call host.markSessionsRead
+    markReadCalls.length = 0;
+    const wbResolve = await seedQueued('s-wb-resolve', 'wb-1', 'Resolve write-back');
+    const wbDismiss = await seedQueued('s-wb-dismiss', 'wb-2', 'Dismiss write-back');
+    const wbReply = await seedQueued('s-wb-reply', 'wb-3', 'Reply write-back');
+    const wbFail = await seedQueued('s-wb-fail', 'wb-4', 'Write-back error resilience');
+
+    await service.resolveItem(fakeReq, wbResolve.item.id);
+    await service.dismissItem(fakeReq, wbDismiss.item.id);
+    await service.replyToItem(fakeReq, wbReply.item.id, 'Proceed with deploy');
+
+    assert.deepEqual(
+      markReadCalls.map((c) => [c.sessionIds, c.options?.principalId]),
+      [
+        [['s-wb-resolve'], 'admin'],
+        [['s-wb-dismiss'], 'admin'],
+        [['s-wb-reply'], 'admin'],
+      ],
+      `[${label}] resolve/dismiss/reply must write back to host.markSessionsRead`,
+    );
+
+    // Failure in host.markSessionsRead must only warn and must NOT roll back the inbox action
+    failMarkRead = true;
+    const warnCountBefore = warnLogs.length;
+    const resolvedDespiteErr = await service.resolveItem(fakeReq, wbFail.item.id);
+    assert.equal(resolvedDespiteErr.status, 'resolved');
+    assert.ok(
+      warnLogs
+        .slice(warnCountBefore)
+        .some((l) => l.event === 'pier.briefing.mark_sessions_read_failed'),
+      `[${label}] Failed markSessionsRead must log a warning without swallowing silently`,
+    );
   }
 });

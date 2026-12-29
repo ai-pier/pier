@@ -15,6 +15,7 @@ import {
   type BriefingItemRow,
   type CountBriefingItemsQuery,
   type ListBriefingItemsQuery,
+  type ResolveItemsBySessionOptions,
   type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
 } from './store-schema.ts';
@@ -286,11 +287,12 @@ export class SqliteBriefingItemsRepo {
     ownerId: string,
     sessionId: string,
     resolvedBy: string,
-    options?: { reasons?: readonly string[]; onlySource?: BriefingSource },
+    options?: ResolveItemsBySessionOptions,
   ): number {
     const now = new Date().toISOString();
+    const resolvedAt = options?.resolvedAt ?? now;
     const clauses = ['owner_id = ?', 'session_id = ?', "status IN ('open', 'snoozed')"];
-    const params: SQLInputValue[] = [now, resolvedBy, now, ownerId, sessionId];
+    const params: SQLInputValue[] = [resolvedAt, resolvedBy, now, ownerId, sessionId];
     if (options?.onlySource) {
       clauses.push('source = ?');
       params.push(options.onlySource);
@@ -298,6 +300,14 @@ export class SqliteBriefingItemsRepo {
     if (options?.reasons && options.reasons.length > 0) {
       clauses.push(`reason IN (${options.reasons.map(() => '?').join(', ')})`);
       params.push(...options.reasons);
+    }
+    if (options?.excludeTurnId) {
+      clauses.push('(turn_id IS NULL OR turn_id != ?)');
+      params.push(options.excludeTurnId);
+    }
+    if (options?.upToIso) {
+      clauses.push('created_at <= ?');
+      params.push(options.upToIso);
     }
     const res = this.db
       .prepare(

@@ -16,6 +16,7 @@ import {
   type BriefingPriority,
 } from './model.ts';
 import { resolveCoordinatorForRequest } from './service-coordinators.ts';
+import { markSessionsReadSafe } from './state-sync.ts';
 import type { BriefingStoreLike, ListBriefingItemsQuery } from './store-schema.ts';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -121,6 +122,22 @@ async function assertAgentAutoReplyAuthorized(
   }
 
   return true;
+}
+
+async function markSessionReadIfNoPendingItems(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  sessionId: string,
+): Promise<void> {
+  const remaining = await deps.store.listItems({
+    ownerId,
+    sessionId,
+    statuses: ['open', 'snoozed'],
+    limit: 1,
+  });
+  if (remaining.length === 0) {
+    await markSessionsReadSafe(deps.host, [sessionId], ownerId);
+  }
 }
 
 export async function listScopedBriefingItems(
@@ -235,6 +252,7 @@ export async function replyToBriefingItem(
     });
   }
   await deps.store.skipQueuedTriageByItem(ownerId, item.id, nowIso);
+  if (!isAgentAutoReply) await markSessionReadIfNoPendingItems(deps, ownerId, item.sessionId);
 
   deps.host.notifyWorkspaceChange();
   return { item: updated ?? item, receipt, requestId: stableRequestId };
@@ -512,6 +530,7 @@ export async function updateScopedItemStatus(
   if (!updated) throw new PierError('not_found', '收件箱消息不存在。', 404);
   if (patch.status === 'resolved' || patch.status === 'dismissed') {
     await deps.store.skipQueuedTriageByItem(ownerId, id, nowIso);
+    await markSessionReadIfNoPendingItems(deps, ownerId, updated.sessionId);
   }
   deps.host.notifyWorkspaceChange();
   return updated;

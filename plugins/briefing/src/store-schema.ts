@@ -165,6 +165,19 @@ export interface TriageQueueCounts {
   earliestAvailableAt?: string;
 }
 
+export interface ResolveItemsBySessionOptions {
+  reasons?: readonly string[];
+  onlySource?: BriefingSource;
+  excludeTurnId?: string;
+  upToIso?: string;
+  resolvedAt?: string;
+}
+
+export interface SkipQueuedTriageBySessionOptions {
+  excludeTurnId?: string;
+  upToIso?: string;
+}
+
 export interface BriefingStoreLike {
   init?(): Promise<void>;
   close(): MaybePromise<void>;
@@ -214,7 +227,7 @@ export interface BriefingStoreLike {
     ownerId: string,
     sessionId: string,
     resolvedBy: string,
-    options?: { reasons?: readonly string[]; onlySource?: BriefingSource },
+    options?: ResolveItemsBySessionOptions,
   ): MaybePromise<number>;
   markReviewItemsDone(ownerId: string, coordinatorIds?: readonly string[]): MaybePromise<number>;
   wakeSnoozedItems(ownerId: string, nowIso: string): MaybePromise<number>;
@@ -263,6 +276,7 @@ export interface BriefingStoreLike {
     coordinatorId: string,
     ids: readonly string[],
     nowIso: string,
+    status?: 'done' | 'skipped',
   ): MaybePromise<number>;
   requeueOrFailTriageBatch(
     ownerId: string,
@@ -277,6 +291,7 @@ export interface BriefingStoreLike {
     ownerId: string,
     sessionId: string,
     nowIso: string,
+    options?: SkipQueuedTriageBySessionOptions,
   ): MaybePromise<number>;
   skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): MaybePromise<number>;
   rebindUnassignedTriageQueue(

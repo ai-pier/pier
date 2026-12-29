@@ -16,6 +16,7 @@ import {
   type BriefingInboxRuleRow,
   type BriefingTriageQueueRow,
   type EnqueueTriageInput,
+  type SkipQueuedTriageBySessionOptions,
   type TriageQueueCounts,
 } from './store-schema.ts';
 
@@ -277,16 +278,17 @@ export class SqliteBriefingInboxRepo {
     coordinatorId: string,
     ids: readonly string[],
     nowIso: string,
+    status: 'done' | 'skipped' = 'done',
   ): number {
     if (ids.length === 0) return 0;
     const placeholders = ids.map(() => '?').join(', ');
     const res = this.db
       .prepare(
         `UPDATE briefing_triage_queue
-            SET status = 'done', last_error = NULL, updated_at = ?
+            SET status = ?, last_error = NULL, updated_at = ?
           WHERE owner_id = ? AND coordinator_id = ? AND id IN (${placeholders})`,
       )
-      .run(nowIso, ownerId, coordinatorId, ...ids);
+      .run(status, nowIso, ownerId, coordinatorId, ...ids);
     return Number(res.changes ?? 0);
   }
 
@@ -334,14 +336,29 @@ export class SqliteBriefingInboxRepo {
     return { requeued, failed };
   }
 
-  skipQueuedTriageBySession(ownerId: string, sessionId: string, nowIso: string): number {
+  skipQueuedTriageBySession(
+    ownerId: string,
+    sessionId: string,
+    nowIso: string,
+    options?: SkipQueuedTriageBySessionOptions,
+  ): number {
+    const clauses = ['owner_id = ?', 'session_id = ?', "status = 'queued'"];
+    const params: SQLInputValue[] = [nowIso, ownerId, sessionId];
+    if (options?.excludeTurnId) {
+      clauses.push('turn_id != ?');
+      params.push(options.excludeTurnId);
+    }
+    if (options?.upToIso) {
+      clauses.push('enqueued_at <= ?');
+      params.push(options.upToIso);
+    }
     const res = this.db
       .prepare(
         `UPDATE briefing_triage_queue
-            SET status = 'done', updated_at = ?
-          WHERE owner_id = ? AND session_id = ? AND status = 'queued'`,
+            SET status = 'skipped', updated_at = ?
+          WHERE ${clauses.join(' AND ')}`,
       )
-      .run(nowIso, ownerId, sessionId);
+      .run(...params);
     return Number(res.changes ?? 0);
   }
 
@@ -349,7 +366,7 @@ export class SqliteBriefingInboxRepo {
     const res = this.db
       .prepare(
         `UPDATE briefing_triage_queue
-            SET status = 'done', updated_at = ?
+            SET status = 'skipped', updated_at = ?
           WHERE owner_id = ? AND item_id = ? AND status = 'queued'`,
       )
       .run(nowIso, ownerId, itemId);

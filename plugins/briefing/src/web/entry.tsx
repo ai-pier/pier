@@ -85,6 +85,15 @@ export function register(host: PierWebPluginHost) {
     applyStatus(snap);
   };
 
+  let pollDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+  const schedulePollStatus = () => {
+    if (pollDebounceTimer !== undefined) clearTimeout(pollDebounceTimer);
+    pollDebounceTimer = setTimeout(() => {
+      pollDebounceTimer = undefined;
+      pollStatus();
+    }, 120);
+  };
+
   pollStatus();
   const unsubStatus = host.subscribe(() => {
     if (!overviewEnabled) return;
@@ -92,6 +101,12 @@ export function register(host: PierWebPluginHost) {
     if (rev !== lastCatalogRevision) {
       lastCatalogRevision = rev;
       pollStatus();
+    }
+  });
+  const unsubEvents = host.onEvent?.((event) => {
+    if (!overviewEnabled) return;
+    if (event.type === 'session.read_cursors.updated') {
+      schedulePollStatus();
     }
   });
 
@@ -192,6 +207,8 @@ export function register(host: PierWebPluginHost) {
                 ? (request) => host.configureWithCoordinator!(request)
                 : undefined
             }
+            onOpenNewSession={host.openNewSession ? (opts) => host.openNewSession(opts) : undefined}
+            onEvent={host.onEvent ? (listener) => host.onEvent!(listener) : currentCtx.onEvent}
           />,
         );
       };
@@ -228,6 +245,8 @@ export function register(host: PierWebPluginHost) {
   });
 
   return () => {
+    if (pollDebounceTimer !== undefined) clearTimeout(pollDebounceTimer);
+    unsubEvents?.();
     unsubStatus();
     unregisterSettings();
     unregisterCommand();

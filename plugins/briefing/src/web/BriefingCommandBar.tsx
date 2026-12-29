@@ -1,7 +1,7 @@
 import { Fragment, useId, useMemo, useState, type FormEvent } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierCoordinatorAssistRequest, PierWebPluginHost } from '@ai-pier/core/plugin';
-import { detectSensitiveSecretInRequest } from '@ai-pier/sdk';
+import { detectSensitiveSecretInRequest, formatCoordinatorAssistPrompt } from '@ai-pier/sdk';
 import type { BriefingAssistPreset } from './briefing-assist-presets.ts';
 import { BriefingMenu } from './BriefingMenu.tsx';
 import { pick } from './types.ts';
@@ -17,6 +17,7 @@ export interface BriefingCommandBarProps {
   sessions?: readonly Session[];
   boundSessionId?: string;
   onAssist?: PierWebPluginHost['configureWithCoordinator'];
+  onOpenNewSession?: PierWebPluginHost['openNewSession'];
   onAfterRouted?(): void;
   testId?: string;
 }
@@ -27,7 +28,8 @@ function sessionLabel(session: Session): string {
 
 /**
  * Borderless, shadow-free minimalist command bar for Agent-assisted configuration.
- * Routes strictly through host.configureWithCoordinator with secret-leak protection.
+ * Defaults to opening a dedicated MCP-enabled session via host.openNewSession, and
+ * routes to an explicitly chosen local session via host.configureWithCoordinator.
  */
 export function BriefingCommandBar({
   locale,
@@ -40,6 +42,7 @@ export function BriefingCommandBar({
   sessions,
   boundSessionId,
   onAssist,
+  onOpenNewSession,
   onAfterRouted,
   testId = 'briefing-command-bar',
 }: BriefingCommandBarProps) {
@@ -53,9 +56,9 @@ export function BriefingCommandBar({
   const [targetQuery, setTargetQuery] = useState('');
 
   const localCandidates = useMemo(() => {
-    if (!sessions || sessions.length === 0) return [];
+    if (!onAssist || !sessions || sessions.length === 0) return [];
     return sessions.filter((s) => !s.archived && s.visibility !== 'hidden' && !s.device);
-  }, [sessions]);
+  }, [onAssist, sessions]);
 
   const effectiveTargetId =
     targetSessionId && localCandidates.some((s) => s.id === targetSessionId) ? targetSessionId : '';
@@ -101,7 +104,7 @@ export function BriefingCommandBar({
     clearOnSuccess: boolean,
   ) => {
     const trimmed = intent.trim();
-    if (!trimmed || pending || !onAssist) return;
+    if (!trimmed || pending || (!onOpenNewSession && !onAssist)) return;
     const request: PierCoordinatorAssistRequest = {
       capability: 'briefing.inbox',
       pluginId: 'briefing',
@@ -116,6 +119,21 @@ export function BriefingCommandBar({
       setError(secretBlockedMsg);
       return;
     }
+
+    if (!effectiveTargetId && onOpenNewSession) {
+      setError('');
+      const promptText = formatCoordinatorAssistPrompt(request, { locale });
+      onOpenNewSession({
+        titleHint: pick(isEn, '总览配置助手', 'Briefing Setup'),
+        initialText: promptText,
+        enableMcp: true,
+      });
+      if (clearOnSuccess) setInputText('');
+      onAfterRouted?.();
+      return;
+    }
+
+    if (!onAssist) return;
     setPending(true);
     setError('');
     try {
@@ -155,7 +173,7 @@ export function BriefingCommandBar({
     void dispatchAssist(inputText, 'send-if-ready', true);
   };
 
-  if (!onAssist) {
+  if (!onOpenNewSession && !onAssist) {
     return (
       <div className={`pier-cmdbar is-${surface} is-fallback`} data-testid={`${testId}-fallback`}>
         <span className="pier-cmdbar-helper">
@@ -295,7 +313,7 @@ export function BriefingCommandBar({
                     `代配：${sessionLabel(selectedSession)}`,
                     `Via: ${sessionLabel(selectedSession)}`,
                   )
-                : pick(isEn, '代配：自动选', 'Via: Auto')}
+                : pick(isEn, '代配：新建独立会话', 'Via: New session')}
             </span>
             <span aria-hidden="true">▾</span>
           </button>
@@ -329,14 +347,14 @@ export function BriefingCommandBar({
                   role="menuitemradio"
                   aria-checked={!effectiveTargetId}
                   className={`pier-briefing-popover-item${!effectiveTargetId ? ' is-selected' : ''}`}
-                  data-testid={`${testId}-target-auto`}
+                  data-testid={`${testId}-target-new`}
                   onClick={() => {
                     setTargetSessionId('');
                     setPickerOpen(false);
                     setTargetQuery('');
                   }}
                 >
-                  <span>{pick(isEn, '自动选（主控或普通会话）', 'Auto (any session)')}</span>
+                  <span>{pick(isEn, '新建独立会话', 'New session')}</span>
                   {!effectiveTargetId && <span className="pier-briefing-check-mark">✓</span>}
                 </button>
               )}

@@ -38,6 +38,7 @@ export interface BriefingConfigDrawerProps {
   activeCoordinator: BriefingCoordinatorSummary | null;
   stateSummary: string;
   onAssist?: PierWebPluginHost['configureWithCoordinator'];
+  onOpenNewSession?: PierWebPluginHost['openNewSession'];
   onClose(): void;
   onCreateRule(input: InboxFilterRuleCreateInput): Promise<void>;
   onUpdateRule(id: string, patch: InboxFilterRulePatch): Promise<void>;
@@ -70,6 +71,7 @@ export function BriefingConfigDrawer({
   activeCoordinator,
   stateSummary,
   onAssist,
+  onOpenNewSession,
   onClose,
   onCreateRule,
   onUpdateRule,
@@ -192,6 +194,7 @@ export function BriefingConfigDrawer({
           sessions={sessions}
           boundSessionId={activeCoordinator?.coordinatorSessionId}
           onAssist={onAssist}
+          onOpenNewSession={onOpenNewSession}
           onAfterRouted={onClose}
         />
 

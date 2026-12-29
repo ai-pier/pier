@@ -37,6 +37,8 @@ export interface BriefingViewProps {
   onBadgeCountChange(count: number): void;
   onStatusChange?(status: BriefingStatusSnapshot): void;
   onAssist?: PierWebPluginHost['configureWithCoordinator'];
+  onOpenNewSession?: PierWebPluginHost['openNewSession'];
+  onEvent?: PierWebPluginHost['onEvent'];
 }
 
 function useIsMobileWidth(): boolean {
@@ -67,6 +69,8 @@ export function BriefingView({
   onBadgeCountChange,
   onStatusChange,
   onAssist,
+  onOpenNewSession,
+  onEvent,
 }: BriefingViewProps) {
   const isEn = locale === 'en';
   const isMobile = useIsMobileWidth();
@@ -77,6 +81,7 @@ export function BriefingView({
     isEn,
     activeTab,
     catalogRevision,
+    onEvent,
     onBadgeCountChange,
     onStatusChange,
   });
@@ -269,6 +274,7 @@ export function BriefingView({
             sessions={sessions}
             boundSessionId={inbox.activeCoordinator?.coordinatorSessionId}
             onAssist={onAssist}
+            onOpenNewSession={onOpenNewSession}
             onAfterRouted={() => setAssistOpen(false)}
           />
         )}
@@ -444,6 +450,7 @@ export function BriefingView({
         activeCoordinator={inbox.activeCoordinator}
         stateSummary={stateSummary}
         onAssist={onAssist}
+        onOpenNewSession={onOpenNewSession}
         onClose={() => setConfigOpen(false)}
         onCreateRule={inbox.createRule}
         onUpdateRule={inbox.updateRule}

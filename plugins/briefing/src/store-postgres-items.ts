@@ -16,6 +16,7 @@ import {
   type BriefingItemRow,
   type CountBriefingItemsQuery,
   type ListBriefingItemsQuery,
+  type ResolveItemsBySessionOptions,
   type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
 } from './store-schema.ts';
@@ -229,10 +230,12 @@ export class PostgresBriefingItemsRepo {
     ownerId: string,
     sessionId: string,
     resolvedBy: string,
-    options?: { reasons?: readonly string[]; onlySource?: BriefingSource },
+    options?: ResolveItemsBySessionOptions,
   ): Promise<number> {
-    const params: unknown[] = [new Date().toISOString(), resolvedBy, ownerId, sessionId];
-    const clauses = ['owner_id = $3', 'session_id = $4', "status IN ('open', 'snoozed')"];
+    const now = new Date().toISOString();
+    const resolvedAt = options?.resolvedAt ?? now;
+    const params: unknown[] = [resolvedAt, resolvedBy, now, ownerId, sessionId];
+    const clauses = ['owner_id = $4', 'session_id = $5', "status IN ('open', 'snoozed')"];
     const addParam = (v: unknown) => {
       params.push(v);
       return `$${params.length}`;
@@ -241,8 +244,14 @@ export class PostgresBriefingItemsRepo {
     if (options?.reasons?.length) {
       clauses.push(`reason IN (${options.reasons.map((r) => addParam(r)).join(', ')})`);
     }
+    if (options?.excludeTurnId) {
+      clauses.push(`(turn_id IS NULL OR turn_id != ${addParam(options.excludeTurnId)})`);
+    }
+    if (options?.upToIso) {
+      clauses.push(`created_at <= ${addParam(options.upToIso)}`);
+    }
     const res = await this.db.query(
-      `UPDATE ${this.t.items} SET status = 'resolved', snoozed_until = NULL, resolved_at = $1, resolved_by = $2, updated_at = $1 WHERE ${clauses.join(' AND ')}`,
+      `UPDATE ${this.t.items} SET status = 'resolved', snoozed_until = NULL, resolved_at = $1, resolved_by = $2, updated_at = $3 WHERE ${clauses.join(' AND ')}`,
       params,
     );
     return res.rowCount ?? 0;

@@ -21,6 +21,7 @@ import {
   type BriefingTriageQueueRow,
   type EnqueueTriageInput,
   type IngestInboxMessageResult,
+  type SkipQueuedTriageBySessionOptions,
   type TriageQueueCounts,
   type UpsertBriefingItemInput,
 } from './store-schema.ts';
@@ -266,14 +267,15 @@ export class PostgresBriefingInboxRepo {
     coordinatorId: string,
     ids: readonly string[],
     nowIso: string,
+    status: 'done' | 'skipped' = 'done',
   ): Promise<number> {
     if (ids.length === 0) return 0;
-    const ph = ids.map((_, idx) => `$${idx + 4}`).join(', ');
+    const ph = ids.map((_, idx) => `$${idx + 5}`).join(', ');
     const res = await this.db.query(
       `UPDATE ${this.t.triageQueue}
-          SET status = 'done', last_error = NULL, updated_at = $1
-        WHERE owner_id = $2 AND coordinator_id = $3 AND id IN (${ph})`,
-      [nowIso, ownerId, coordinatorId, ...ids],
+          SET status = $1, last_error = NULL, updated_at = $2
+        WHERE owner_id = $3 AND coordinator_id = $4 AND id IN (${ph})`,
+      [status, nowIso, ownerId, coordinatorId, ...ids],
     );
     return res.rowCount ?? 0;
   }
@@ -322,12 +324,21 @@ export class PostgresBriefingInboxRepo {
     ownerId: string,
     sessionId: string,
     nowIso: string,
+    options?: SkipQueuedTriageBySessionOptions,
   ): Promise<number> {
+    const params: unknown[] = [nowIso, ownerId, sessionId];
+    const clauses = ['owner_id = $2', 'session_id = $3', "status = 'queued'"];
+    const addParam = (v: unknown) => {
+      params.push(v);
+      return `$${params.length}`;
+    };
+    if (options?.excludeTurnId) clauses.push(`turn_id != ${addParam(options.excludeTurnId)}`);
+    if (options?.upToIso) clauses.push(`enqueued_at <= ${addParam(options.upToIso)}`);
     const res = await this.db.query(
       `UPDATE ${this.t.triageQueue}
-          SET status = 'done', updated_at = $1
-        WHERE owner_id = $2 AND session_id = $3 AND status = 'queued'`,
-      [nowIso, ownerId, sessionId],
+          SET status = 'skipped', updated_at = $1
+        WHERE ${clauses.join(' AND ')}`,
+      params,
     );
     return res.rowCount ?? 0;
   }
@@ -335,7 +346,7 @@ export class PostgresBriefingInboxRepo {
   async skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): Promise<number> {
     const res = await this.db.query(
       `UPDATE ${this.t.triageQueue}
-          SET status = 'done', updated_at = $1
+          SET status = 'skipped', updated_at = $1
         WHERE owner_id = $2 AND item_id = $3 AND status = 'queued'`,
       [nowIso, ownerId, itemId],
     );

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { PierSidePaneClient } from '@ai-pier/core/plugin';
+import type { PierSidePaneClient, PierWebPluginHost } from '@ai-pier/core/plugin';
 import {
   makeRequestId,
   pick,
@@ -38,10 +38,12 @@ export function useBriefingInbox(input: {
   isEn: boolean;
   activeTab: InboxTab;
   catalogRevision?: number;
+  onEvent?: PierWebPluginHost['onEvent'];
   onBadgeCountChange(count: number): void;
   onStatusChange?(status: BriefingStatusSnapshot): void;
 }) {
-  const { client, isEn, activeTab, catalogRevision, onBadgeCountChange, onStatusChange } = input;
+  const { client, isEn, activeTab, catalogRevision, onEvent, onBadgeCountChange, onStatusChange } =
+    input;
   const activeTabRef = useRef<InboxTab>(activeTab);
   activeTabRef.current = activeTab;
   const [status, setStatus] = useState<BriefingStatusSnapshot | null>(null);
@@ -125,6 +127,23 @@ export function useBriefingInbox(input: {
   useEffect(() => {
     void refresh();
   }, [refresh, catalogRevision, activeTab]);
+
+  useEffect(() => {
+    if (!onEvent) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = onEvent((event) => {
+      if (event.type !== 'session.read_cursors.updated') return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        void refresh();
+      }, 120);
+    });
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [onEvent, refresh]);
 
   const activeCoordinator = useMemo(
     () => status?.coordinators.find((c) => c.id === selectedCoordId) ?? null,

@@ -22,7 +22,13 @@ export type BriefingSource = (typeof briefingSources)[number];
 export const briefingItemStatuses = ['open', 'snoozed', 'resolved', 'dismissed'] as const;
 export type BriefingItemStatus = (typeof briefingItemStatuses)[number];
 
-export const briefingQueueItemStatuses = ['queued', 'processing', 'done', 'failed'] as const;
+export const briefingQueueItemStatuses = [
+  'queued',
+  'processing',
+  'done',
+  'skipped',
+  'failed',
+] as const;
 export type BriefingQueueItemStatus = (typeof briefingQueueItemStatuses)[number];
 
 export const briefingDigestTriggers = [

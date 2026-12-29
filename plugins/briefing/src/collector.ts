@@ -16,6 +16,7 @@ import {
   type BriefingTriageStatus,
   type InboxFilterRule,
 } from './model.ts';
+import { isSessionArchivedInEvent, resolveSessionItemsAcrossOwners } from './state-sync.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 
 export const DEFAULT_OWNER_ID = 'admin';
@@ -314,34 +315,72 @@ export class BriefingCollector {
   }
 
   async handleHumanSend(sessionId: string, ownerId?: string): Promise<number> {
-    const owners = ownerId
-      ? [ownerId]
-      : [...new Set([DEFAULT_OWNER_ID, ...(await this.store.listKnownOwners())])];
     const nowIso = new Date(this.now()).toISOString();
-    let totalResolved = 0;
-    for (const owner of owners) {
-      const resolved = await this.store.resolveItemsBySession(owner, sessionId, 'human_send');
-      const skipped = await this.store.skipQueuedTriageBySession(owner, sessionId, nowIso);
-      if (resolved > 0 || skipped > 0) {
-        totalResolved += resolved;
-        this.hooks.onQueueChanged?.(owner);
-      }
+    if (ownerId) {
+      const resolved = await this.store.resolveItemsBySession(ownerId, sessionId, 'human_send', {
+        resolvedAt: nowIso,
+      });
+      const skipped = await this.store.skipQueuedTriageBySession(ownerId, sessionId, nowIso);
+      if (resolved > 0 || skipped > 0) this.hooks.onQueueChanged?.(ownerId);
+      return resolved;
     }
-    return totalResolved;
+    return resolveSessionItemsAcrossOwners({
+      store: this.store,
+      sessionId,
+      resolvedBy: 'human_send',
+      nowIso,
+      defaultOwnerId: DEFAULT_OWNER_ID,
+      onOwnerChanged: (owner) => this.hooks.onQueueChanged?.(owner),
+    });
   }
 
   async handleNativeEvent(event: PierEvent): Promise<void> {
     const sessionId = event.sessionId;
     if (!sessionId) return;
-    if (event.type !== 'turn.completed' && event.type !== 'turn.failed') return;
 
     const payload = asRecord(event.payload);
+    const explicitTurnId =
+      (typeof event.turnId === 'string' && event.turnId.trim()) ||
+      pickString(payload, 'turnId', 'id');
+
+    if (event.type === 'session.updated') {
+      if (await isSessionArchivedInEvent(this.host, sessionId, payload)) {
+        await resolveSessionItemsAcrossOwners({
+          store: this.store,
+          sessionId,
+          resolvedBy: 'session_archived',
+          nowIso: new Date(this.now()).toISOString(),
+          defaultOwnerId: DEFAULT_OWNER_ID,
+          explicitOwner: pickString(payload, 'ownerId'),
+          onOwnerChanged: (owner) => this.hooks.onQueueChanged?.(owner),
+        });
+      }
+      return;
+    }
+
+    if (event.type === 'turn.started') {
+      const targetRoutes = await this.findTargetRoutesForSession(sessionId);
+      if (targetRoutes.length > 0) return;
+      await resolveSessionItemsAcrossOwners({
+        store: this.store,
+        sessionId,
+        resolvedBy: 'session_progressed',
+        nowIso: new Date(this.now()).toISOString(),
+        defaultOwnerId: DEFAULT_OWNER_ID,
+        explicitOwner: pickString(payload, 'ownerId'),
+        excludeTurnId: explicitTurnId,
+        onOwnerChanged: (owner) => this.hooks.onQueueChanged?.(owner),
+      });
+      return;
+    }
+
+    if (event.type !== 'turn.completed' && event.type !== 'turn.failed') return;
 
     // Strictly exclude ANY target session (coordinator or rule targetSessionId) from entering the inbox.
     const targetRoutes = await this.findTargetRoutesForSession(sessionId);
     if (targetRoutes.length > 0) {
       if (event.type === 'turn.completed') {
-        const turnId = pickString(payload, 'turnId', 'id') || `turn:${event.cursor}`;
+        const turnId = explicitTurnId || `turn:${event.cursor}`;
         for (const route of targetRoutes) {
           this.hooks.onCoordinatorTurnCompleted?.(route.ownerId, route.routeId, sessionId, turnId);
         }
@@ -357,7 +396,7 @@ export class BriefingCollector {
     const ownerId = await this.resolveOwnerForEvent(event);
     const { hasProvider, items: topoMap } = await this.readTopologySafe();
     const { session, title, topo } = await this.resolveSessionMeta(sessionId, topoMap);
-    const turnId = pickString(payload, 'turnId', 'id') || `cursor:${event.cursor}`;
+    const turnId = explicitTurnId || `cursor:${event.cursor}`;
     const isFailed = event.type === 'turn.failed';
 
     let rawText = '';
@@ -467,6 +506,19 @@ export class BriefingCollector {
     const summary = buildPreviewSummary(rawText, title);
     const nowIso = new Date(this.now()).toISOString();
 
+    const supersededResolved = await this.store.resolveItemsBySession(
+      ownerId,
+      sessionId,
+      'superseded_by_newer_turn',
+      { excludeTurnId: turnId, resolvedAt: nowIso },
+    );
+    const supersededSkipped = await this.store.skipQueuedTriageBySession(
+      ownerId,
+      sessionId,
+      nowIso,
+      { excludeTurnId: turnId },
+    );
+
     const ingested = await this.store.ingestInboxMessage(
       {
         ownerId,
@@ -508,7 +560,10 @@ export class BriefingCollector {
         : undefined,
     );
 
-    if (!ingested.inserted) return;
+    if (!ingested.inserted) {
+      if (supersededResolved > 0 || supersededSkipped > 0) this.hooks.onQueueChanged?.(ownerId);
+      return;
+    }
 
     if (shouldEnqueue && ingested.queueEntry) {
       this.hooks.onInboxMessageQueued?.(ownerId, routeCoordinatorId, ingested.item.id);

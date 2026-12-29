@@ -32,6 +32,8 @@ import {
   type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
   type RecordAuditInput,
+  type ResolveItemsBySessionOptions,
+  type SkipQueuedTriageBySessionOptions,
   type TriageQueueCounts,
   type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
@@ -175,7 +177,7 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     ownerId: string,
     sessionId: string,
     resolvedBy: string,
-    options?: { reasons?: readonly string[]; onlySource?: BriefingSource },
+    options?: ResolveItemsBySessionOptions,
   ): number {
     this.ensureOpen();
     return this.items.resolveItemsBySession(ownerId, sessionId, resolvedBy, options);
@@ -304,9 +306,10 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     coordinatorId: string,
     ids: readonly string[],
     nowIso: string,
+    status?: 'done' | 'skipped',
   ): number {
     this.ensureOpen();
-    return this.inbox.completeTriageBatch(ownerId, coordinatorId, ids, nowIso);
+    return this.inbox.completeTriageBatch(ownerId, coordinatorId, ids, nowIso, status);
   }
   requeueOrFailTriageBatch(
     ownerId: string,
@@ -328,9 +331,14 @@ export class SqliteBriefingStore implements BriefingStoreLike {
       nowIso,
     );
   }
-  skipQueuedTriageBySession(ownerId: string, sessionId: string, nowIso: string): number {
+  skipQueuedTriageBySession(
+    ownerId: string,
+    sessionId: string,
+    nowIso: string,
+    options?: SkipQueuedTriageBySessionOptions,
+  ): number {
     this.ensureOpen();
-    return this.inbox.skipQueuedTriageBySession(ownerId, sessionId, nowIso);
+    return this.inbox.skipQueuedTriageBySession(ownerId, sessionId, nowIso, options);
   }
   skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): number {
     this.ensureOpen();

@@ -42,6 +42,8 @@ import {
   type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
   type RecordAuditInput,
+  type ResolveItemsBySessionOptions,
+  type SkipQueuedTriageBySessionOptions,
   type TriageQueueCounts,
   type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
@@ -226,7 +228,7 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     ownerId: string,
     sessionId: string,
     resolvedBy: string,
-    options?: { reasons?: readonly string[]; onlySource?: BriefingSource },
+    options?: ResolveItemsBySessionOptions,
   ): Promise<number> {
     this.ensureOpen();
     return this.items.resolveItemsBySession(ownerId, sessionId, resolvedBy, options);
@@ -331,9 +333,10 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     coordinatorId: string,
     ids: readonly string[],
     nowIso: string,
+    status?: 'done' | 'skipped',
   ): Promise<number> {
     this.ensureOpen();
-    return this.inbox.completeTriageBatch(ownerId, coordinatorId, ids, nowIso);
+    return this.inbox.completeTriageBatch(ownerId, coordinatorId, ids, nowIso, status);
   }
   requeueOrFailTriageBatch(
     ownerId: string,
@@ -355,9 +358,14 @@ export class PostgresBriefingStore implements BriefingStoreLike {
       nowIso,
     );
   }
-  skipQueuedTriageBySession(ownerId: string, sessionId: string, nowIso: string): Promise<number> {
+  skipQueuedTriageBySession(
+    ownerId: string,
+    sessionId: string,
+    nowIso: string,
+    options?: SkipQueuedTriageBySessionOptions,
+  ): Promise<number> {
     this.ensureOpen();
-    return this.inbox.skipQueuedTriageBySession(ownerId, sessionId, nowIso);
+    return this.inbox.skipQueuedTriageBySession(ownerId, sessionId, nowIso, options);
   }
   skipQueuedTriageByItem(ownerId: string, itemId: string, nowIso: string): Promise<number> {
     this.ensureOpen();

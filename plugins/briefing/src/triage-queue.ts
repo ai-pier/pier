@@ -44,6 +44,7 @@ export type StaleDispatchReconcileResult =
 
 export interface TriageQueueRunnerCallbacks {
   executeBatch(ctx: TriageBatchExecutionContext): Promise<TriageBatchExecutionResult>;
+  reconcileBeforeDispatch?(ownerId: string, coordinatorId: string): Promise<unknown>;
   reconcileStaleDispatch?(info: {
     ownerId: string;
     coordinatorId: string;
@@ -315,6 +316,14 @@ export class TriageQueueRunner {
         };
       }
 
+      if (this.callbacks.reconcileBeforeDispatch) {
+        try {
+          await this.callbacks.reconcileBeforeDispatch(ownerId, coordinatorId);
+        } catch (err) {
+          this.callbacks.onError?.(ownerId, coordinatorId, err);
+        }
+      }
+
       const nowIso = new Date(this.now()).toISOString();
       const batchId = `triage-${randomUUID()}`;
       const dispatchRequestId = `briefing-${batchId}`;
@@ -389,7 +398,13 @@ export class TriageQueueRunner {
       }
 
       if (skippedQueueIds.length > 0) {
-        await this.store.completeTriageBatch(ownerId, coordinatorId, skippedQueueIds, nowIso);
+        await this.store.completeTriageBatch(
+          ownerId,
+          coordinatorId,
+          skippedQueueIds,
+          nowIso,
+          'skipped',
+        );
       }
       if (scopeMismatchQueueIds.length > 0) {
         await this.store.requeueOrFailTriageBatch(

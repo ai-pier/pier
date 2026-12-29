@@ -43,7 +43,9 @@ async function assertReadableContrast(page: Page, label: string): Promise<void> 
           rgb[4] === undefined ? 1 : Number(rgb[4]),
         ];
       }
-      const srgb = raw.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)/);
+      const srgb = raw.match(
+        /color\(srgb\s+([-+\deE.]+)\s+([-+\deE.]+)\s+([-+\deE.]+)(?:\s*\/\s*([-+\deE.]+))?\)/,
+      );
       if (srgb) {
         return [
           Math.round(Number(srgb[1]) * 255),
@@ -212,22 +214,22 @@ test(
     const baseTime = Date.now();
     const sessions: NativeSession[] = [
       {
-        nativeId: 'lead-alpha',
-        title: 'API Gateway Lead',
+        nativeId: 'coord-wukong',
+        title: '悟空',
         cwd: dir,
         updatedAt: new Date(baseTime).toISOString(),
         activity: { state: 'idle' },
       },
       {
-        nativeId: 'lead-beta',
-        title: 'Release Pipeline Lead',
+        nativeId: 'lead-alpha',
+        title: 'API Gateway Lead',
         cwd: dir,
         updatedAt: new Date(baseTime - 1000).toISOString(),
         activity: { state: 'idle' },
       },
       {
-        nativeId: 'coord-wukong',
-        title: '悟空',
+        nativeId: 'lead-beta',
+        title: 'Release Pipeline Lead',
         cwd: dir,
         updatedAt: new Date(baseTime - 2000).toISOString(),
         activity: { state: 'idle' },
@@ -292,6 +294,7 @@ test(
     const alphaId = sessionList.find((s) => s.title === 'API Gateway Lead')!.id;
     const betaId = sessionList.find((s) => s.title === 'Release Pipeline Lead')!.id;
     const wukongId = sessionList.find((s) => s.title === '悟空')!.id;
+    const extraOneId = sessionList.find((s) => s.title === 'Extra Local Session 1')!.id;
     const fifteenthId = sessionList.find((s) => s.title === 'Session Fifteen Target')!.id;
 
     // Activate Overview & seed 4 messages spanning action_needed, review, filtered, auto_handled
@@ -461,30 +464,120 @@ test(
       await desktop.screenshot({ path: join(qaDir, '01-desktop-light-inbox.png') });
     }
 
-    // Expand collapsible top Agent command bar -> verify 3 link presets, P2-1 AA contrast, & P1-3 15-session picker + reorder preservation
+    // Expand collapsible top Agent command bar -> verify default "New session" mode, secret blocking,
+    // preset handoff, explicit 15th session routing, and fallback to "New session" when removed
     await desktop.getByTestId('briefing-assist-toggle-btn').click();
     await desktop.getByTestId('briefing-home-command-bar').waitFor();
+    await desktop.mouse.move(10, 10);
     await assertReadableContrast(desktop, 'desktop light top command bar');
     assert.equal(
       await desktop.locator('[data-testid="briefing-home-command-bar-presets"] button').count(),
       3,
     );
-    await desktop.getByTestId('briefing-home-command-bar-target-toggle').click();
+
+    const homeTargetToggle = desktop.getByTestId('briefing-home-command-bar-target-toggle');
+    assert.match(
+      await homeTargetToggle.innerText(),
+      /代配：新建独立会话/,
+      'Command bar must default to "New session" instead of random auto coordinator',
+    );
+    await homeTargetToggle.click();
+    await desktop.getByTestId('briefing-home-command-bar-target-picker').waitFor();
+    assert.equal(
+      await desktop.getByTestId('briefing-home-command-bar-target-auto').count(),
+      0,
+      'Legacy "Auto" target option must be removed',
+    );
+    assert.equal(
+      await desktop
+        .getByTestId('briefing-home-command-bar-target-new')
+        .getAttribute('aria-checked'),
+      'true',
+    );
+    await desktop.keyboard.press('Escape');
+
+    // Secret blocking must still block before calling openNewSession in default "New session" mode
+    const homeCmdInput = desktop.getByTestId('briefing-home-command-bar-input');
+    const homeCmdSubmit = desktop.getByTestId('briefing-home-command-bar-submit');
+    await homeCmdInput.fill('把 API Key sk-proj-1234567890abcdef1234567890abcdef 写进收件箱配置');
+    await homeCmdSubmit.click();
+    await desktop
+      .locator('[data-testid="briefing-home-command-bar"] .pier-briefing-form-error')
+      .waitFor({ state: 'visible' });
+    assert.equal(
+      await desktop.getByTestId('home-composer').count(),
+      0,
+      'Secret-blocked submission must not call openNewSession',
+    );
+    assert.equal(
+      await assistToast.count(),
+      0,
+      'Secret-blocked submission must not call configureWithCoordinator',
+    );
+    assert.equal(delivered.length, 0);
+
+    // Default direct submit opens a new MCP-enabled session (0 calls to configureWithCoordinator)
+    const homePrompt = desktop.getByTestId('home-prompt');
+    const readHomePromptText = async () =>
+      homePrompt.evaluate((el) =>
+        el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
+          ? el.value
+          : (el.textContent ?? ''),
+      );
+    await homeCmdInput.fill('只收 AI Pier 仓库的紧急阻塞消息');
+    await homeCmdSubmit.click();
+    await desktop.getByTestId('home-composer').waitFor({ state: 'visible' });
+    await desktop.getByTestId('home-env-mcp-badge').waitFor({ state: 'visible' });
+    await homePrompt.waitFor({ state: 'visible' });
+    const newSessionSubmitDraft = await readHomePromptText();
+    assert.match(newSessionSubmitDraft, /只收 AI Pier 仓库的紧急阻塞消息/);
+    assert.match(newSessionSubmitDraft, /pier-briefing/);
+    assert.equal(
+      await assistToast.count(),
+      0,
+      'Default "New session" submit must not trigger configureWithCoordinator toast',
+    );
+    assert.equal(delivered.length, 0);
+
+    // Preset click in default mode also opens a new MCP-enabled session (0 calls to configureWithCoordinator)
+    await briefingTab.click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor({ state: 'hidden' });
+    await desktop.getByTestId('briefing-assist-toggle-btn').click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor();
+    await desktop
+      .getByTestId('briefing-home-command-bar-presets')
+      .locator('[data-preset-id="by-project-cwd"]')
+      .click();
+    await desktop.getByTestId('home-composer').waitFor({ state: 'visible' });
+    await desktop.getByTestId('home-env-mcp-badge').waitFor({ state: 'visible' });
+    await homePrompt.waitFor({ state: 'visible' });
+    assert.match(await readHomePromptText(), /pier-briefing/);
+    assert.equal(
+      await assistToast.count(),
+      0,
+      'Default "New session" preset must not trigger configureWithCoordinator toast',
+    );
+    assert.equal(delivered.length, 0);
+
+    // Explicit 15th session selection routes via configureWithCoordinator({ targetSessionId })
+    await briefingTab.click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor({ state: 'hidden' });
+    await desktop.getByTestId('briefing-assist-toggle-btn').click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor();
+    await homeTargetToggle.click();
     await desktop.getByTestId('briefing-home-command-bar-target-picker').waitFor();
     await desktop.getByTestId('briefing-home-command-bar-target-search').fill('Session Fifteen');
     await desktop.getByTestId(`briefing-home-command-bar-target-${fifteenthId}`).click();
     assert.match(
-      await desktop.getByTestId('briefing-home-command-bar-target-toggle').innerText(),
+      await homeTargetToggle.innerText(),
       /Session Fifteen Target/,
       'P1-3: 15th session must be selectable in target picker',
     );
-    // Reorder sessions so 15th stays at the bottom and trigger a catalog refresh; selected target must NOT reset!
+    // Reorder sessions so 15th stays at the bottom and trigger a real catalog refresh; selected target must NOT reset!
     sessions.reverse();
-    await desktop.evaluate(() => {
-      window.dispatchEvent(new Event('focus'));
-    });
+    await server.inject({ method: 'POST', url: '/api/sessions/refresh', headers });
     assert.match(
-      await desktop.getByTestId('briefing-home-command-bar-target-toggle').innerText(),
+      await homeTargetToggle.innerText(),
       /Session Fifteen Target/,
       'P1-3: Selected target session must persist across catalog reorder',
     );
@@ -496,10 +589,39 @@ test(
     assert.match(
       await assistToast.innerText(),
       /Session Fifteen Target/,
-      'P1-3: Assist handoff must route to the preserved 15th targetSessionId instead of falling back to Auto',
+      'P1-3: Assist handoff must route to the preserved 15th targetSessionId',
     );
     await composer.fill('');
     await assistToast.locator('button').click();
+
+    // If an explicitly chosen session disappears from catalog, fall back to "New session" (never a random coordinator)
+    await briefingTab.click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor({ state: 'hidden' });
+    await desktop.getByTestId('briefing-assist-toggle-btn').click();
+    await desktop.getByTestId('briefing-home-command-bar').waitFor();
+    await homeTargetToggle.click();
+    await desktop.getByTestId('briefing-home-command-bar-target-search').fill('Session Fifteen');
+    await desktop.getByTestId(`briefing-home-command-bar-target-${fifteenthId}`).click();
+    assert.match(await homeTargetToggle.innerText(), /Session Fifteen Target/);
+    const removedIdx = sessions.findIndex((s) => s.nativeId === 'extra-worker-12');
+    assert.ok(removedIdx >= 0);
+    sessions.splice(removedIdx, 1);
+    await server.inject({ method: 'POST', url: '/api/sessions/refresh', headers });
+    await desktop.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="briefing-home-command-bar-target-toggle"]');
+      return Boolean(btn && btn.textContent?.includes('代配：新建独立会话'));
+    });
+    await desktop
+      .getByTestId('briefing-home-command-bar-presets')
+      .locator('[data-preset-id="by-project-cwd"]')
+      .click();
+    await desktop.getByTestId('home-composer').waitFor({ state: 'visible' });
+    await desktop.getByTestId('home-env-mcp-badge').waitFor({ state: 'visible' });
+    assert.equal(
+      await assistToast.count(),
+      0,
+      'After chosen session disappears, fallback must open a new session instead of routing to an unknown coordinator',
+    );
     await briefingTab.click();
     await desktop.getByTestId('briefing-home-command-bar').waitFor({ state: 'hidden' });
 
@@ -675,6 +797,57 @@ test(
     await desktop.getByTestId(`briefing-reply-send-${actionItemId}`).click();
     await desktop.getByTestId(`briefing-card-${actionItemId}`).waitFor({ state: 'hidden' });
     assert.ok(delivered.some((d) => d.nativeId === 'lead-alpha' && d.text === '同意全量切换'));
+
+    // Verify bidirectional write-back: replying in inbox persisted a read cursor for lead-alpha
+    const alphaCursorRes = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/read-cursors?sessionIds=${encodeURIComponent(alphaId)}`,
+      headers,
+    });
+    assert.equal(alphaCursorRes.statusCode, 200);
+    assert.ok(
+      alphaCursorRes.json<{ cursors: Record<string, string> }>().cursors[alphaId],
+      'Inline reply from inbox must mark the source session as read',
+    );
+
+    // Track 95D Part 2 Web E2E: session.read_cursors.updated live-syncs pending list & clears rail badge
+    const upReadSync = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        dedupeKey: 'inbox:extra1:read-sync',
+        sessionId: extraOneId,
+        groupTitle: '实时已读同步',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        title: '验证读完主控后待处理与红点实时消失',
+        summary: '通过 session.read_cursors.updated 自动刷新收件箱。',
+      },
+    });
+    const readSyncItemId = upReadSync.json<{ item: { id: string } }>().item.id;
+    await desktop.getByTestId(`briefing-card-${readSyncItemId}`).waitFor({ state: 'visible' });
+    await desktop.waitForFunction(() => {
+      const badge = document.querySelector('[data-testid="rail-view-badge-briefing"]');
+      return badge?.textContent?.trim() === '2';
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    const markReadRes = await server.inject({
+      method: 'POST',
+      url: '/api/sessions/read-cursors',
+      headers,
+      payload: {
+        sessionIds: [extraOneId],
+      },
+    });
+    assert.equal(markReadRes.statusCode, 200);
+    // Without manual reload or tab switch, SSE session.read_cursors.updated removes the item & decrements the badge (2 -> 1)
+    await desktop.getByTestId(`briefing-card-${readSyncItemId}`).waitFor({ state: 'hidden' });
+    await desktop.waitForFunction(() => {
+      const badge = document.querySelector('[data-testid="rail-view-badge-briefing"]');
+      return badge?.textContent?.trim() === '1';
+    });
 
     // Teach rule via `···` overflow menu
     await desktop.getByTestId(`briefing-more-${filteredItemId}`).click();
