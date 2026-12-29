@@ -497,3 +497,221 @@ test('R2-P1-3: createdHint encountering ownership generation shift falls back to
     }
   }
 });
+
+test('R3-P0: visibility exclusion completing during await store.known(id) blocks both upsertCatalogSession and store.detail (SQLite + PostgreSQL)', async (t) => {
+  const { backends } = await startDualBackends(t, 'pier-r3-p0-known-gap-');
+
+  for (const { name, store } of backends) {
+    let dynamicCwd = '/ok/repo';
+    const knownStarted = deferred<void>();
+    const knownGate = deferred<void>();
+    let holdNextKnown = true;
+    let upsertCalls = 0;
+    let detailCalls = 0;
+
+    const adapter: Adapter = {
+      agent: 'codex',
+      async list() {
+        return [
+          {
+            nativeId: `known-gap-${name}`,
+            title: 'Known Gap Session',
+            cwd: dynamicCwd,
+            updatedAt: '2026-12-29T00:00:01.000Z',
+            activity: { state: 'idle' },
+          },
+        ];
+      },
+      async lookup(nativeId: string) {
+        return {
+          nativeId,
+          title: 'Known Gap Session',
+          cwd: dynamicCwd,
+          updatedAt: '2026-12-29T00:00:01.000Z',
+          activity: { state: 'idle' },
+        };
+      },
+      async read(nativeId: string) {
+        return {
+          session: {
+            nativeId,
+            title: 'Known Gap Session',
+            cwd: dynamicCwd,
+            updatedAt: '2026-12-29T00:00:01.000Z',
+            activity: { state: 'idle' },
+          },
+          access: { mode: 'reply' as const },
+          messages: [],
+        };
+      },
+      async send(nativeId: string) {
+        return { nativeId };
+      },
+    };
+
+    const service = new PierService([{ source: `/codex-r3p0-${name}`, adapter }], ({ cwd }) =>
+      cwd.startsWith('/ok/'),
+    );
+    const id = `${service.runtimeRoots()[0]!.sourcePrefix}.known-gap-${name}`;
+    const proxiedStore: EventStorage = new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'known') {
+          return async (sessionId: string) => {
+            if (sessionId === id && holdNextKnown) {
+              holdNextKnown = false;
+              knownStarted.resolve();
+              await knownGate.promise;
+            }
+            return target.known(sessionId);
+          };
+        }
+        if (prop === 'upsertCatalogSession') {
+          return async (session: Session) => {
+            upsertCalls += 1;
+            return target.upsertCatalogSession(session);
+          };
+        }
+        if (prop === 'detail') {
+          return async (
+            detail: Detail,
+            history?: Parameters<EventStorage['detail']>[1],
+            work?: Parameters<EventStorage['detail']>[2],
+          ) => {
+            detailCalls += 1;
+            return target.detail(detail, history, work);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const observer = new NativeObserver(proxiedStore, service, silentLog(), 60_000);
+    try {
+      const collecting = (
+        observer as unknown as { collectSession(sid: string, ready: boolean): Promise<void> }
+      ).collectSession(id, true);
+      await knownStarted.promise;
+
+      // Session moves to /excluded and reconcile purges it while collectSession awaits store.known(id).
+      dynamicCwd = '/excluded/secret';
+      const { list, excludedIds } = await service.localCatalogScan('reconcile');
+      assert.equal(excludedIds.has(id), true, `${name}: reconcile must exclude moved session`);
+      await store.catalog(list, (sid, cwd) => service.visibleRecord(sid, cwd), service.agents, {
+        mode: 'reconcile',
+        request: 1,
+        excludedIds,
+      });
+
+      knownGate.resolve();
+      await collecting;
+
+      assert.equal(upsertCalls, 0, `${name}: fenced collectSession must perform 0 upserts`);
+      assert.equal(detailCalls, 0, `${name}: fenced collectSession must perform 0 detail writes`);
+      assert.equal(await store.known(id), false, `${name}: excluded session must remain unknown`);
+      assert.equal(
+        (await store.catalogAfter(0))?.list.sessions.some((s) => s.id === id) ?? false,
+        false,
+        `${name}: excluded session must not exist in local_catalog`,
+      );
+    } finally {
+      knownGate.resolve();
+      await observer.close();
+      await service.close();
+    }
+  }
+});
+
+test('R3-P1-3: confirmed excluded unknown createdHint triggers 0 extra catalog scans and 1 total lookup (SQLite + PostgreSQL)', async (t) => {
+  const { backends } = await startDualBackends(t, 'pier-r3-p1-3-excluded-');
+
+  for (const { name, store } of backends) {
+    const baseSession: NativeSession = {
+      nativeId: `base-ok-${name}`,
+      title: 'Visible Base',
+      cwd: '/ok/repo',
+      updatedAt: '2026-12-29T00:00:00.000Z',
+      activity: { state: 'idle' },
+    };
+    const excludedSession: NativeSession = {
+      nativeId: `secret-new-${name}`,
+      title: 'Excluded Secret',
+      cwd: '/excluded/secret',
+      updatedAt: '2026-12-29T00:01:00.000Z',
+      activity: { state: 'running' },
+    };
+    let listCalls = 0;
+    let excludedLookupCalls = 0;
+
+    const adapter: Adapter = {
+      agent: 'codex',
+      async list() {
+        listCalls += 1;
+        return [baseSession];
+      },
+      async lookup(nativeId: string) {
+        if (nativeId === baseSession.nativeId) return baseSession;
+        if (nativeId === excludedSession.nativeId) {
+          excludedLookupCalls += 1;
+          return excludedSession;
+        }
+        throw new PierError('session_not_found', 'missing', 404);
+      },
+      async read(nativeId: string) {
+        if (nativeId === baseSession.nativeId) {
+          return { session: baseSession, access: { mode: 'reply' as const }, messages: [] };
+        }
+        if (nativeId === excludedSession.nativeId) {
+          return { session: excludedSession, access: { mode: 'reply' as const }, messages: [] };
+        }
+        throw new PierError('session_not_found', 'missing', 404);
+      },
+      async send(nativeId: string) {
+        return { nativeId };
+      },
+    };
+
+    const service = new PierService([{ source: `/codex-r3p13-${name}`, adapter }], ({ cwd }) =>
+      cwd.startsWith('/ok/'),
+    );
+    const prefix = service.runtimeRoots()[0]!.sourcePrefix;
+    const baseId = `${prefix}.${baseSession.nativeId}`;
+    const excludedId = `${prefix}.${excludedSession.nativeId}`;
+    const observer = new NativeObserver(store, service, silentLog(), 60_000);
+    try {
+      observer.start();
+      await waitUntil(
+        async () =>
+          (await store.catalogAfter(0))?.list.sessions.some((s) => s.id === baseId) === true,
+        `${name}: initial reconcile should publish visible base session`,
+      );
+      const listCallsBefore = listCalls;
+
+      // Hot catalog receives an unknown createdHint for an excluded directory.
+      observer.hintSession(excludedId);
+      await waitUntil(
+        () => excludedLookupCalls === 1,
+        `${name}: excluded hint should execute exactly one lookup`,
+      );
+      await delay(150);
+
+      assert.equal(
+        listCalls,
+        listCallsBefore,
+        `${name}: unknown confirmed-excluded hint must trigger 0 extra catalog scans`,
+      );
+      assert.equal(
+        excludedLookupCalls,
+        1,
+        `${name}: unknown confirmed-excluded hint must not trigger a 2nd lookup via collectSession`,
+      );
+      assert.equal(
+        await store.known(excludedId),
+        false,
+        `${name}: excluded session must remain unknown`,
+      );
+    } finally {
+      await observer.close();
+      await service.close();
+    }
+  }
+});

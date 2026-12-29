@@ -279,7 +279,13 @@ export class NativeObserver {
           await this.collectSession(id, catalogReady);
           if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
         } else if (outcome === 'excluded') {
-          hasExcludedHint = true;
+          // Confirmed excluded: skip collectSession (no 2nd lookup).
+          // Only trigger reconcile purge if a stale visible entry was previously known in the store.
+          attempted.add(id);
+          if (await this.store.known(id)) {
+            hasExcludedHint = true;
+            forceReconcileHint = true;
+          }
         } else if (outcome === 'stale') {
           if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
           if (createdHints.has(id)) {
@@ -287,7 +293,11 @@ export class NativeObserver {
             forceReconcileHint = true;
           }
         } else if (this.service.hasPendingVisibilityExclusion(id)) {
-          hasExcludedHint = true;
+          attempted.add(id);
+          if (await this.store.known(id)) {
+            hasExcludedHint = true;
+            forceReconcileHint = true;
+          }
         } else {
           hasUnknownHint = true;
           if (createdHints.has(id)) forceReconcileHint = true;
@@ -403,6 +413,21 @@ export class NativeObserver {
     );
     return excludedIds;
   }
+  private isWriteFenceValid(
+    fence: ReturnType<PierService['captureVisibilityFence']> | undefined,
+    id: string,
+    cwd: string,
+  ): boolean {
+    if (this.closed) return false;
+    if (
+      fence &&
+      typeof this.service.isVisibilityFenceValid === 'function' &&
+      !this.service.isVisibilityFenceValid(fence, id, cwd)
+    ) {
+      return false;
+    }
+    return !this.service.hasPendingVisibilityExclusion(id) && this.service.visibleRecord(id, cwd);
+  }
   private async upsertHintedSession(
     id: string,
   ): Promise<'upserted' | 'excluded' | 'stale' | 'missing'> {
@@ -411,6 +436,10 @@ export class NativeObserver {
       return 'missing';
     }
     try {
+      const fence =
+        typeof this.service.captureVisibilityFence === 'function'
+          ? this.service.captureVisibilityFence(id)
+          : undefined;
       const result = hasStatusApi
         ? await this.service.lookupSessionSummaryStatus(id)
         : await this.service
@@ -421,7 +450,9 @@ export class NativeObserver {
       if (result.status !== 'found') return result.status;
       const { session } = result;
       if (this.closed) return 'upserted';
+      // Zero-await write boundary right before upsertCatalogSession.
       if (
+        (!this.service.ownershipEnabled && !this.isWriteFenceValid(fence, id, session.cwd)) ||
         this.service.hasPendingVisibilityExclusion(id) ||
         !this.service.visibleRecord(session.id, session.cwd)
       ) {
@@ -446,20 +477,16 @@ export class NativeObserver {
           ? this.service.captureVisibilityFence(id)
           : undefined;
       const { detail, history } = await this.service.readObserved(id, work);
-      if (this.closed) return;
-      const fenceValid =
-        !fence ||
-        typeof this.service.isVisibilityFenceValid !== 'function' ||
-        this.service.isVisibilityFenceValid(fence, id, detail.session.cwd);
-      if (
-        !fenceValid ||
-        this.service.hasPendingVisibilityExclusion(id) ||
-        !this.service.visibleRecord(detail.session.id, detail.session.cwd)
-      ) {
-        return;
-      }
-      if (catalogReady && !(await this.store.known(id))) {
-        await this.store.upsertCatalogSession(detail.session);
+      if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+      if (catalogReady) {
+        const alreadyKnown = await this.store.known(id);
+        // Zero-await boundary right before upsertCatalogSession after `await store.known(id)`.
+        if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+        if (!alreadyKnown) {
+          await this.store.upsertCatalogSession(detail.session);
+          // Zero-await boundary right before store.detail after `await upsertCatalogSession`.
+          if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+        }
       }
       await this.store.detail(detail, history, work);
       this.log.debug(
