@@ -21,6 +21,14 @@ export {
 export { PostgresSuccessionStore } from './store-postgres.ts';
 export type { SuccessionStoreLike } from './store-types.ts';
 export { SuccessionEngine } from './engine.ts';
+export {
+  DETERMINISTIC_FAILURE_BASE_BACKOFF_MS,
+  DETERMINISTIC_FAILURE_CODES,
+  MAX_FAILURE_BACKOFF_MS,
+  TRANSIENT_FAILURE_BASE_BACKOFF_MS,
+  evaluateSessionFailureBackoff,
+  type FailureBackoffState,
+} from './engine-backoff.ts';
 export { registerSuccessionServer } from './server.ts';
 export { successionTools } from './tools.ts';
 export { registerCli } from './cli.ts';

@@ -32,6 +32,7 @@ export interface CreateProposalInput {
   remindedAt: string;
   autoExecuteAt: string | null;
   executionRequestId: string;
+  createdAt?: string;
 }
 
 export interface UpdateProposalPatch {
@@ -53,7 +54,13 @@ export interface UpdateProposalPatch {
   verificationReceipt?: SuccessionProposal['verificationReceipt'];
   errorCode?: string | null;
   errorMessage?: string | null;
+  updatedAt?: string;
   completedAt?: string | null;
+}
+
+export interface ClaimProposalOptions {
+  nowIso?: string;
+  resetExecutionRequestId?: string;
 }
 
 export interface SuccessionStoreLike {
@@ -73,5 +80,6 @@ export interface SuccessionStoreLike {
   claimProposalForExecution(
     id: string,
     expectedStatuses: readonly SuccessionProposalStatus[],
+    options?: ClaimProposalOptions,
   ): MaybePromise<SuccessionProposal | undefined>;
 }

@@ -1,7 +1,13 @@
 import { useState } from 'react';
 import type { SuccessionProposal } from '../model.ts';
 import type { SettingsPanelProps } from './SettingsPanel.tsx';
-import { historyDegradation, historyStatus, historyTime, triggerText } from './history.ts';
+import {
+  failureNote,
+  historyDegradation,
+  historyStatus,
+  historyTime,
+  triggerText,
+} from './history.ts';
 
 export function HistorySection({
   host,
@@ -70,6 +76,9 @@ export function HistorySection({
               )}
             </div>
             {degraded && <div className="psuc-note">{degraded.note}</div>}
+            {item.status === 'failed' && (
+              <div className="psuc-note-danger">{failureNote(item, isEn)}</div>
+            )}
           </div>
         );
       })}

@@ -5,6 +5,7 @@ import { mergePolicyPatch } from '../src/store-sqlite.ts';
 import { resolveSuccessionProfile } from '../src/strategy.ts';
 import {
   degradedNote,
+  failureNote,
   historyDegradation,
   historyStatus,
   historyTime,
@@ -226,4 +227,44 @@ test('degradation notes explain known cases and never surface raw reasons or suf
   assert.equal(historyDegradation(skipped, true)?.badge, 'Memory skipped');
   assert.doesNotMatch(historyDegradation(skipped, false)!.note, /已改用/);
   assert.equal(historyDegradation({ distillStatus: 'degraded' }, false)?.badge, '摘要兜底');
+});
+
+test('failureNote formats known handover error codes in ZH/EN and never leaks stacks or raw codes', () => {
+  for (const [code, zhPhrase, enPhrase] of [
+    ['pier_mcp_unavailable', 'Pier MCP', 'Pier MCP'],
+    ['succession_create_failed', '创建新一代主控', 'next-generation'],
+    ['permission_mode_unavailable', '权限模式', 'permission mode'],
+    ['rate_limited', '限流', 'rate limit'],
+    ['timeout', '超时', 'timed out'],
+  ] as const) {
+    const zh = failureNote(
+      { errorCode: code, errorMessage: 'raw_internal /tmp/stack.ts:42' },
+      false,
+    );
+    const en = failureNote(
+      { errorCode: code, errorMessage: 'raw_internal /tmp/stack.ts:42' },
+      true,
+    );
+    assert.ok(zh.includes(zhPhrase), `${code} ZH should mention ${zhPhrase}`);
+    assert.ok(en.includes(enPhrase), `${code} EN should mention ${enPhrase}`);
+    assert.doesNotMatch(zh, /_|\/tmp\/|stack\.ts/);
+    assert.doesNotMatch(en, /_|\/tmp\/|stack\.ts|[\u4e00-\u9fff]/);
+  }
+
+  const unknownZh = failureNote(
+    {
+      errorCode: 'unexpected_internal_boom',
+      errorMessage: 'Error: secret=sk-123456\n    at /data00/internal/foo.ts:99:1',
+    },
+    false,
+  );
+  const unknownEn = failureNote(
+    {
+      errorCode: 'unexpected_internal_boom',
+      errorMessage: 'Error: secret=sk-123456\n    at /data00/internal/foo.ts:99:1',
+    },
+    true,
+  );
+  assert.doesNotMatch(unknownZh, /sk-123456|\/data00\/|unexpected_internal_boom/);
+  assert.doesNotMatch(unknownEn, /sk-123456|\/data00\/|unexpected_internal_boom|[\u4e00-\u9fff]/);
 });

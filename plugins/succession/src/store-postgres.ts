@@ -11,6 +11,7 @@ import {
 } from './model.ts';
 import { mapProposalRow, mergePolicyPatch } from './store-sqlite.ts';
 import type {
+  ClaimProposalOptions,
   CreateProposalInput,
   ListProposalsFilter,
   SuccessionStoreLike,
@@ -192,7 +193,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   }
 
   async createProposal(input: CreateProposalInput): Promise<SuccessionProposal> {
-    const now = new Date().toISOString();
+    const now = input.createdAt ?? new Date().toISOString();
     const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
       `INSERT INTO ${this.proposalsTable} (
          id, session_id, group_id, group_title, owner_id, status, reason,
@@ -229,7 +230,7 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   ): Promise<SuccessionProposal | undefined> {
     const existing = await this.getProposal(id);
     if (!existing) return undefined;
-    const now = new Date().toISOString();
+    const now = patch.updatedAt ?? new Date().toISOString();
     const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
       `UPDATE ${this.proposalsTable}
        SET status = $1,
@@ -300,16 +301,25 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
   async claimProposalForExecution(
     id: string,
     expectedStatuses: readonly SuccessionProposalStatus[],
+    options?: ClaimProposalOptions,
   ): Promise<SuccessionProposal | undefined> {
     if (expectedStatuses.length === 0) return undefined;
-    const now = new Date().toISOString();
-    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
-      `UPDATE ${this.proposalsTable}
-       SET status = 'executing', updated_at = $1
-       WHERE id = $2 AND status = ANY($3::text[])
-       RETURNING *`,
-      [now, id, [...expectedStatuses]],
-    );
+    const now = options?.nowIso ?? new Date().toISOString();
+    const res = options?.resetExecutionRequestId
+      ? await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+          `UPDATE ${this.proposalsTable}
+           SET status = 'executing', execution_request_id = $1, updated_at = $2
+           WHERE id = $3 AND status = ANY($4::text[])
+           RETURNING *`,
+          [options.resetExecutionRequestId, now, id, [...expectedStatuses]],
+        )
+      : await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+          `UPDATE ${this.proposalsTable}
+           SET status = 'executing', updated_at = $1
+           WHERE id = $2 AND status = ANY($3::text[])
+           RETURNING *`,
+          [now, id, [...expectedStatuses]],
+        );
     return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
   }
 }

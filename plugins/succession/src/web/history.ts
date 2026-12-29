@@ -72,6 +72,151 @@ export function degradedNote(reason: string | undefined, isEn: boolean, used = t
     : `${explanation}，已改用脱敏摘要交接。`;
 }
 
+const failureReasons = new Map<string, [string, string]>([
+  [
+    'pier_mcp_unavailable',
+    [
+      '目标运行时不支持动态接入 Pier MCP，无法按原配置创建接班主控。',
+      'The target runtime does not support dynamic Pier MCP injection, so the successor could not be created.',
+    ],
+  ],
+  [
+    'succession_unavailable',
+    [
+      '当前宿主未启用会话换代执行能力。',
+      'Session succession execution is not enabled on this host.',
+    ],
+  ],
+  [
+    'succession_create_failed',
+    [
+      '创建新一代主控会话失败，未返回有效会话。',
+      'Failed to create the next-generation coordinator session.',
+    ],
+  ],
+  [
+    'permission_mode_unavailable',
+    [
+      '目标运行时不支持当前权限模式，无法创建接班主控。',
+      'The target runtime does not support the required permission mode.',
+    ],
+  ],
+  [
+    'permission_ceiling_exceeded',
+    [
+      '请求权限超过当前会话允许上限，无法完成换代。',
+      'Requested permissions exceed the current session ceiling.',
+    ],
+  ],
+  [
+    'source_unavailable',
+    [
+      '目标运行时当前不可用，请检查运行状态后重试。',
+      'The target runtime is currently unavailable. Check its status and retry.',
+    ],
+  ],
+  [
+    'create_unsupported',
+    ['目标运行时不支持创建新会话。', 'The target runtime does not support creating new sessions.'],
+  ],
+  [
+    'unsupported_agent',
+    [
+      '目标运行时不受支持，无法创建接班主控。',
+      'The target runtime is not supported for creating a successor.',
+    ],
+  ],
+  [
+    'device_not_found',
+    [
+      '未找到目标设备，请确认设备在线后重试。',
+      'The target device was not found. Confirm it is online and retry.',
+    ],
+  ],
+  [
+    'forbidden',
+    ['当前账号无权执行该换代操作。', 'You do not have permission to perform this handover.'],
+  ],
+  [
+    'unauthorized',
+    ['登录态已失效，请重新登录后重试。', 'Authentication expired. Sign in again and retry.'],
+  ],
+  [
+    'invalid_request',
+    [
+      '换代请求参数无效，请检查会话配置后重试。',
+      'Invalid handover request parameters. Check session settings and retry.',
+    ],
+  ],
+  [
+    'session_not_found',
+    ['原会话已不存在或不可读取。', 'The source session could not be found or read.'],
+  ],
+  [
+    'coordinator_handed_over',
+    ['该主控已完成交接，无需重复换代。', 'This coordinator has already handed over.'],
+  ],
+  [
+    'timeout',
+    ['创建接班主控超时，请稍后重试。', 'Creating the successor timed out. Please retry later.'],
+  ],
+  [
+    'request_timeout',
+    ['创建接班主控超时，请稍后重试。', 'Creating the successor timed out. Please retry later.'],
+  ],
+  [
+    'upstream_timeout',
+    ['上游模型响应超时，请稍后重试。', 'The upstream model timed out. Please retry later.'],
+  ],
+  [
+    'rate_limited',
+    [
+      '模型或上游接口触发限流，请稍后重试。',
+      'The model or upstream API hit a rate limit. Please retry later.',
+    ],
+  ],
+  [
+    'too_many_requests',
+    [
+      '模型或上游接口触发限流，请稍后重试。',
+      'The model or upstream API hit a rate limit. Please retry later.',
+    ],
+  ],
+  [
+    'quota_exceeded',
+    [
+      '当前通道额度不足，请切换通道或稍后重试。',
+      'Quota exceeded on the current channel. Switch channels or retry later.',
+    ],
+  ],
+  [
+    'provider_unavailable',
+    [
+      '模型通道暂时不可用，请稍后重试。',
+      'The model provider is temporarily unavailable. Please retry later.',
+    ],
+  ],
+  [
+    'upstream_error',
+    [
+      '上游服务返回异常，请稍后重试。',
+      'The upstream service returned an error. Please retry later.',
+    ],
+  ],
+]);
+
+export function failureNote(
+  item: Pick<SuccessionProposal, 'errorCode' | 'errorMessage'>,
+  isEn: boolean,
+): string {
+  const code = item.errorCode?.trim().toLowerCase() ?? '';
+  const mapped = failureReasons.get(code)?.[isEn ? 1 : 0];
+  if (mapped) return mapped;
+  return isEn
+    ? 'Automatic handover could not be completed. Click Retry to try again, or dismiss this notice.'
+    : '自动换代未能完成，可点击「重试换代」再次尝试，或先忽略此提示。';
+}
+
 export function historyDegradation(
   item: Pick<
     SuccessionProposal,

@@ -672,3 +672,106 @@ test('Scenario F: CallbackDelivery & StallWatchdog double-check binding and neve
     'CallbackDelivery must never send to sup-old',
   );
 });
+
+test('E2E agy-app (supportsPierMcp=false) coordinator completes automatic succession without 409 pier_mcp_unavailable and redirects child callbacks', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-succession-agyapp-e2e-'));
+  const agyMock = new SuccessionMockAdapter();
+  Object.defineProperty(agyMock, 'agent', { value: 'agy-app', writable: false });
+  Object.defineProperty(agyMock, 'label', { value: 'Agy App', writable: false });
+  Object.defineProperty(agyMock, 'supportsPierMcp', { value: false, writable: false });
+
+  agyMock.seed('agy-gen1', stateDir, 'Release Coordinator');
+  agyMock.seed('agy-child', stateDir, 'Track 93 Worker', { state: 'running' });
+
+  const origSend = agyMock.send.bind(agyMock);
+  agyMock.send = async (nativeId, text, images, settings) => {
+    const res = await origSend(nativeId, text, images, settings);
+    if (nativeId === 'agy-gen1' && text.includes('[退休前记忆精馏指令]')) {
+      queueMicrotask(() => agyMock.completeChildTurn('agy-gen1', '已完成记忆精馏，可交接'));
+    }
+    return res;
+  };
+
+  const service = new PierService([{ adapter: agyMock, source: stateDir }], () => true);
+  assert.equal(service.creationCapabilities('agy-app').pierMcp, false);
+  const journal = new SendJournal(stateDir);
+  const app = buildServer({
+    service,
+    journal,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl, token: journal.token });
+  const matters = new MattersClient(client);
+  const succession = new SuccessionClient(client);
+
+  t.after(async () => {
+    await app.close();
+    journal.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const listed = (await service.list()).sessions;
+  const gen1Id = listed.find((s) => s.nativeId === 'agy-gen1')!.id;
+  const childId = listed.find((s) => s.nativeId === 'agy-child')!.id;
+
+  const matter = await matters.createMatter({ title: 'Agy App Coordinator Track' });
+  await matters.assignSessionMatter(matter.id, {
+    sessionId: gen1Id,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  await matters.assignSessionMatter(matter.id, {
+    sessionId: childId,
+    role: 'member',
+    contextMode: 'collaborate',
+  });
+  await matters.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: gen1Id,
+    childSessionId: childId,
+    goal: 'Run agy-app cutover regression check',
+  });
+
+  // Trigger succession end-to-end through the real daemon HTTP pipeline (which rejects pierMcp on agy-app with 409)
+  const triggered = await succession.triggerSession(gen1Id, { distillBeforeCutover: true });
+  assert.equal(triggered.proposal.status, 'completed');
+  assert.equal(triggered.proposal.errorCode, undefined);
+  assert.equal(triggered.proposal.distilled, true);
+  assert.ok(triggered.proposal.toSessionId, 'Gen-2 agy-app session must be created');
+  assert.equal(triggered.proposal.verificationReceipt?.ok, true);
+
+  const gen2Id = triggered.proposal.toSessionId!;
+  const gen2Native = gen2Id.split('.').slice(2).join('.');
+  const gen2CreatePrompt = agyMock.sent.find((m) => m.nativeId === gen2Native)?.text ?? '';
+  assert.match(gen2CreatePrompt, new RegExp(`pier matter show ${matter.id}`));
+
+  // Child callback after cutover must land on Gen-2, never retired Gen-1
+  const gen1SentBefore = agyMock.sent.filter((m) => m.nativeId === 'agy-gen1').length;
+  agyMock.completeChildTurn('agy-child', 'Track 93 child finished cleanly');
+  for (let i = 0; i < 30; i++) {
+    if (
+      agyMock.sent.some(
+        (m) => m.nativeId === gen2Native && m.text.includes('Track 93 child finished cleanly'),
+      )
+    ) {
+      break;
+    }
+    await delay(50);
+  }
+  assert.equal(
+    agyMock.sent.some(
+      (m) => m.nativeId === gen2Native && m.text.includes('Track 93 child finished cleanly'),
+    ),
+    true,
+    'Gen-2 agy-app coordinator must receive redirected child callback',
+  );
+  assert.equal(
+    agyMock.sent.filter((m) => m.nativeId === 'agy-gen1').length,
+    gen1SentBefore,
+    'Retired Gen-1 agy-app coordinator must receive 0 post-handover callbacks',
+  );
+});

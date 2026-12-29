@@ -15,6 +15,7 @@ import {
   type SuccessionProposalStatus,
 } from './model.ts';
 import type {
+  ClaimProposalOptions,
   CreateProposalInput,
   ListProposalsFilter,
   SuccessionStoreLike,
@@ -344,7 +345,7 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
   }
 
   createProposal(input: CreateProposalInput): SuccessionProposal {
-    const now = new Date().toISOString();
+    const now = input.createdAt ?? new Date().toISOString();
     const row = this.db
       .prepare(
         `INSERT INTO succession_proposals (
@@ -379,7 +380,7 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
   updateProposal(id: string, patch: UpdateProposalPatch): SuccessionProposal | undefined {
     const existing = this.getProposal(id);
     if (!existing) return undefined;
-    const now = new Date().toISOString();
+    const now = patch.updatedAt ?? new Date().toISOString();
     const row = this.db
       .prepare(
         `UPDATE succession_proposals
@@ -465,17 +466,30 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
   claimProposalForExecution(
     id: string,
     expectedStatuses: readonly SuccessionProposalStatus[],
+    options?: ClaimProposalOptions,
   ): SuccessionProposal | undefined {
     if (expectedStatuses.length === 0) return undefined;
-    const now = new Date().toISOString();
-    const row = this.db
-      .prepare(
-        `UPDATE succession_proposals
-         SET status = 'executing', updated_at = ?
-         WHERE id = ? AND status IN (${expectedStatuses.map(() => '?').join(', ')})
-         RETURNING *`,
-      )
-      .get(now, id, ...expectedStatuses) as unknown as ProposalRow | undefined;
+    const now = options?.nowIso ?? new Date().toISOString();
+    const placeholders = expectedStatuses.map(() => '?').join(', ');
+    const row = options?.resetExecutionRequestId
+      ? (this.db
+          .prepare(
+            `UPDATE succession_proposals
+             SET status = 'executing', execution_request_id = ?, updated_at = ?
+             WHERE id = ? AND status IN (${placeholders})
+             RETURNING *`,
+          )
+          .get(options.resetExecutionRequestId, now, id, ...expectedStatuses) as unknown as
+          | ProposalRow
+          | undefined)
+      : (this.db
+          .prepare(
+            `UPDATE succession_proposals
+             SET status = 'executing', updated_at = ?
+             WHERE id = ? AND status IN (${placeholders})
+             RETURNING *`,
+          )
+          .get(now, id, ...expectedStatuses) as unknown as ProposalRow | undefined);
     return row ? mapProposalRow(row) : undefined;
   }
 }

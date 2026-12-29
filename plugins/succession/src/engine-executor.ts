@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type {
   PierPluginServerHost,
@@ -66,11 +67,15 @@ export async function executeSuccessionProposal(
   if (executingIds.has(proposal.id)) {
     return (await store.getProposal(proposal.id)) ?? proposal;
   }
-  const claimed = await store.claimProposalForExecution(proposal.id, [
-    'reminded',
-    'snoozed',
-    'failed',
-  ]);
+  const retryingFailed = proposal.status === 'failed';
+  const claimed = await store.claimProposalForExecution(
+    proposal.id,
+    ['reminded', 'snoozed', 'failed'],
+    {
+      nowIso: new Date(now()).toISOString(),
+      ...(retryingFailed && { resetExecutionRequestId: randomUUID() }),
+    },
+  );
   if (!claimed) {
     return (await store.getProposal(proposal.id)) ?? proposal;
   }
@@ -85,8 +90,12 @@ export async function executeSuccessionProposal(
     let freshHealth: SessionHealthSnapshot | undefined;
     try {
       freshHealth = await host.readSessionHealth?.(claimed.sessionId);
-    } catch {
-      // Fail-safe: transient health read failure must not block cutover.
+    } catch (error) {
+      host.log('warn', 'pier.succession.pre_execute_health_failed', {
+        proposalId: claimed.id,
+        sessionId: claimed.sessionId,
+        code: error instanceof PierError ? error.code : 'health_read_failed',
+      });
     }
     const externalInputObserved =
       claimed.healthSnapshot?.externalInputObserved === true ||
@@ -119,6 +128,7 @@ export async function executeSuccessionProposal(
       result.degradedReason,
     );
 
+    const completedAt = new Date(now()).toISOString();
     const completed = await store.updateProposal(claimed.id, {
       status: 'completed',
       toSessionId: result.toSessionId,
@@ -134,7 +144,8 @@ export async function executeSuccessionProposal(
       ...(receipt && { verificationReceipt: receipt }),
       errorCode: null,
       errorMessage: null,
-      completedAt: new Date(now()).toISOString(),
+      updatedAt: completedAt,
+      completedAt,
     });
 
     host.emitPluginEvent({
@@ -163,10 +174,13 @@ export async function executeSuccessionProposal(
   } catch (error) {
     const errorCode = error instanceof PierError ? error.code : 'succession_failed';
     const errorMessage = error instanceof Error ? error.message : String(error);
+    const failedAt = new Date(now()).toISOString();
     const failed = await store.updateProposal(claimed.id, {
       status: 'failed',
       errorCode,
       errorMessage,
+      updatedAt: failedAt,
+      completedAt: failedAt,
     });
     host.log('warn', 'pier.succession.execute_failed', {
       proposalId: claimed.id,

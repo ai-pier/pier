@@ -216,7 +216,7 @@ export function formatHandoverCardWithMeta(input: HandoverCardInput): FormattedH
   const compactFooter = [
     HANDOVER_CLOSE,
     '',
-    '你已接任主控（Coordinator），请按需调用 matter_context 查看完整背景；reviewing 托管单将自动回调。',
+    '你已接任主控（Coordinator），请按需调用 matter_context 或 pier matter show 查看完整背景；reviewing 托管单将自动回调。',
   ];
   const footer = maxChars <= 1000 ? compactFooter : fullFooter;
   const footerText = footer.join('\n');

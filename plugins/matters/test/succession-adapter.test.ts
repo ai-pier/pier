@@ -20,6 +20,9 @@ async function setupAdapterHarness(
   opts: {
     readSessionDetail?: Detail | 'throw';
     distillBehavior: 'complete' | 'timeout' | 'skip_running';
+    agent?: string;
+    inheritedPierMcp?: 'read' | 'read-write';
+    supportsPierMcp?: boolean | 'omit_capability_fn';
   },
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'pier-matters-succession-'));
@@ -39,8 +42,13 @@ async function setupAdapterHarness(
   const eventListeners = new Set<(event: PierEvent) => void>();
   const sentDistillPrompts: string[] = [];
   const createdInitialPrompts: string[] = [];
+  const createInputs: Array<Record<string, unknown>> = [];
+  const capabilityQueries: Array<{ agent: string; deviceId?: string }> = [];
   const readCalls: Array<{ sessionId: string; recentTurns?: number }> = [];
   let registeredAdapter: SessionSuccessionAdapter | undefined;
+  let targetResolver:
+    | ((sessionId: string) => Promise<{ targetSessionId: string; reason?: string } | undefined>)
+    | undefined;
 
   const defaultDetail: Detail = {
     session: {
@@ -77,7 +85,13 @@ async function setupAdapterHarness(
     log() {},
     notifyWorkspaceChange() {},
     emitPluginEvent() {},
-    registerSessionTargetResolver() {},
+    registerSessionTargetResolver(
+      resolver: (
+        sessionId: string,
+      ) => Promise<{ targetSessionId: string; reason?: string } | undefined>,
+    ) {
+      targetResolver = resolver;
+    },
     registerSessionSuccessionVerifier() {},
     registerSessionSuccessionAdapter(adapter: SessionSuccessionAdapter) {
       registeredAdapter = adapter;
@@ -119,19 +133,27 @@ async function setupAdapterHarness(
         session: {
           id: sessionId,
           nativeId: sessionId,
-          agent: 'agy',
+          agent: opts.agent ?? 'agy',
           title: 'Support Coord',
           cwd: dir,
           updatedAt: '2026-12-25T05:00:00.000Z',
           activity: { state: 'idle' as const },
+          ...(opts.inheritedPierMcp && { pierMcp: opts.inheritedPierMcp }),
         },
         replySelection: { model: 'gemini-4-neon' },
       };
     },
+    ...(opts.supportsPierMcp !== 'omit_capability_fn' && {
+      async creationCapabilities(agent: string, deviceId?: string) {
+        capabilityQueries.push({ agent, deviceId });
+        return { pierMcp: opts.supportsPierMcp ?? true };
+      },
+    }),
     async listSessions() {
       return { sessions: [], issues: [] };
     },
-    async createSession(input: { text: string }) {
+    async createSession(input: { text: string; pierMcp?: string }) {
+      createInputs.push(input as Record<string, unknown>);
       createdInitialPrompts.push(input.text);
       return { sessionId: 'coord-2', turnId: 'turn-create' };
     },
@@ -143,10 +165,14 @@ async function setupAdapterHarness(
 
   assert.ok(registeredAdapter, 'matters succession adapter must be registered');
   return {
+    store,
     matter,
     adapter: registeredAdapter,
+    targetResolver,
     sentDistillPrompts,
     createdInitialPrompts,
+    createInputs,
+    capabilityQueries,
     readCalls,
   };
 }
@@ -362,4 +388,102 @@ test('matters succession adapter handles real distillation timeout with bounded 
   assert.equal(res.fallbackSummaryUsed, true);
   assert.equal(h.sentDistillPrompts[0], DISTILL_PROMPT);
   assert.match(h.createdInitialPrompts[0] ?? '', /distill_timeout_fail_open/);
+});
+
+test('agy-app (creationCapabilities.pierMcp === false) omits pierMcp, uses pier CLI handover guidance, and completes handover + redirect', async (t) => {
+  const h = await setupAdapterHarness(t, {
+    distillBehavior: 'complete',
+    agent: 'agy-app',
+    inheritedPierMcp: 'read-write',
+    supportsPierMcp: false,
+  });
+  h.store.assignSession(h.matter.id, {
+    sessionId: 'child-worker-1',
+    role: 'member',
+    contextMode: 'collaborate',
+  });
+  const del = h.store.createDelegation({
+    matterId: h.matter.id,
+    supervisorSessionId: 'coord-1',
+    childSessionId: 'child-worker-1',
+    goal: 'Complete Track 93 verification',
+  });
+
+  const res = await h.adapter.execute({
+    fromSessionId: 'coord-1',
+    groupId: h.matter.id,
+    reason: 'auto_retirement',
+    requestId: 'req-agy-app-1',
+    distillBeforeCutover: true,
+  });
+
+  assert.ok(res);
+  assert.equal(res.toSessionId, 'coord-2');
+  assert.equal(res.transferredWorkCount, 1);
+  assert.deepEqual(h.capabilityQueries, [{ agent: 'agy-app', deviceId: undefined }]);
+  assert.equal(h.createInputs.length, 1);
+  assert.equal('pierMcp' in h.createInputs[0]!, false, 'pierMcp must be omitted for agy-app');
+
+  const prompt = h.createdInitialPrompts[0] ?? '';
+  assert.match(prompt, new RegExp(`pier matter show ${h.matter.id}`));
+  assert.match(prompt, new RegExp(`pier matter delegations ${h.matter.id}`));
+  assert.match(prompt, /pier read coord-1/);
+
+  // Verify coordinator ownership transferred, old demoted with redirect, delegation migrated
+  const oldBinding = h.store.getBinding('coord-1');
+  const newBinding = h.store.getBinding('coord-2');
+  assert.equal(oldBinding?.role, 'member');
+  assert.equal(oldBinding?.handedOverTo, 'coord-2');
+  assert.equal(newBinding?.role, 'coordinator');
+  assert.equal(h.store.getDelegation(del.id)?.supervisorSessionId, 'coord-2');
+  assert.equal((await h.targetResolver?.('coord-1'))?.targetSessionId, 'coord-2');
+});
+
+test('MCP-capable runtimes (codex/claude/agy) default to pierMcp="read-write" or inherit existing pierMcp', async (t) => {
+  const hDefault = await setupAdapterHarness(t, {
+    distillBehavior: 'complete',
+    agent: 'codex',
+    supportsPierMcp: true,
+  });
+  await hDefault.adapter.execute({
+    fromSessionId: 'coord-1',
+    groupId: hDefault.matter.id,
+    reason: 'auto_retirement',
+    requestId: 'req-codex-default',
+    distillBeforeCutover: false,
+  });
+  assert.equal(hDefault.createInputs[0]?.pierMcp, 'read-write');
+  assert.match(hDefault.createdInitialPrompts[0] ?? '', /matter_context/);
+
+  const hInherited = await setupAdapterHarness(t, {
+    distillBehavior: 'complete',
+    agent: 'claude',
+    inheritedPierMcp: 'read',
+    supportsPierMcp: true,
+  });
+  await hInherited.adapter.execute({
+    fromSessionId: 'coord-1',
+    groupId: hInherited.matter.id,
+    reason: 'auto_retirement',
+    requestId: 'req-claude-read',
+    distillBeforeCutover: false,
+  });
+  assert.equal(hInherited.createInputs[0]?.pierMcp, 'read');
+});
+
+test('succession adapter remains compatible when host.creationCapabilities is undefined', async (t) => {
+  const h = await setupAdapterHarness(t, {
+    distillBehavior: 'complete',
+    agent: 'agy-app',
+    supportsPierMcp: 'omit_capability_fn',
+  });
+  const res = await h.adapter.execute({
+    fromSessionId: 'coord-1',
+    groupId: h.matter.id,
+    reason: 'manual',
+    requestId: 'req-no-cap-fn',
+    distillBeforeCutover: false,
+  });
+  assert.equal(res?.toSessionId, 'coord-2');
+  assert.equal('pierMcp' in h.createInputs[0]!, false);
 });

@@ -13,16 +13,21 @@ import type {
   SessionSuccessionCandidate,
 } from '@ai-pier/core/plugin';
 import {
+  DETERMINISTIC_FAILURE_BASE_BACKOFF_MS,
   DEFAULT_SUCCESSION_THRESHOLDS,
+  MAX_FAILURE_BACKOFF_MS,
   PostgresSuccessionStore,
   SqliteSuccessionStore,
   SuccessionEngine,
+  TRANSIENT_FAILURE_BASE_BACKOFF_MS,
   defaultSuccessionPolicy,
   evaluateAutoCutoverGate,
   evaluateRetirementThresholds,
+  evaluateSessionFailureBackoff,
   resolveSuccessionProfile,
   type SuccessionStoreLike,
 } from '../src/index.ts';
+import { PierError } from '@ai-pier/core';
 
 function createPgliteDb(pg: PGlite, schema = 'public'): PluginPostgresDatabaseContext {
   const exec: PluginSqlExecutor = {
@@ -614,4 +619,219 @@ test('Runtime × Model profile matrix: Neon defaults to verified+auto; codex/cla
     'auto',
   );
   reopenedStore.close();
+});
+
+test('Failure backoff prevents 1-minute repeat distillation loop, scales exponentially, and allows immediate manual retry & dismiss (SQLite + PGlite)', async (t) => {
+  // Pure unit checks for deterministic vs transient exponential progression
+  const baseMs = 1_700_000_000_000;
+  const makeFailed = (errorCode: string, completedAtMs: number) => ({
+    id: randomUUID(),
+    sessionId: 's-1',
+    groupId: 'g-1',
+    groupTitle: 'Group',
+    status: 'failed' as const,
+    reason: 'auto_retirement' as const,
+    triggeredReasons: ['context high'],
+    remindedAt: new Date(completedAtMs - 1_000).toISOString(),
+    autoExecuteAt: new Date(completedAtMs).toISOString(),
+    executionRequestId: randomUUID(),
+    errorCode,
+    errorMessage: 'err',
+    createdAt: new Date(completedAtMs - 1_000).toISOString(),
+    updatedAt: new Date(completedAtMs).toISOString(),
+    completedAt: new Date(completedAtMs).toISOString(),
+  });
+
+  const det1 = evaluateSessionFailureBackoff(
+    [makeFailed('pier_mcp_unavailable', baseMs)],
+    baseMs + 60_000,
+  );
+  assert.equal(det1?.active, true);
+  assert.equal(det1?.deterministic, true);
+  assert.equal(det1?.backoffMs, DETERMINISTIC_FAILURE_BASE_BACKOFF_MS);
+
+  const tr2 = evaluateSessionFailureBackoff(
+    [makeFailed('succession_failed', baseMs), makeFailed('succession_failed', baseMs - 60_000)],
+    baseMs + 90 * 60_000,
+  );
+  assert.equal(tr2?.active, true);
+  assert.equal(tr2?.consecutiveFailures, 2);
+  assert.equal(tr2?.backoffMs, TRANSIENT_FAILURE_BASE_BACKOFF_MS * 2);
+
+  const trCap = evaluateSessionFailureBackoff(
+    Array.from({ length: 8 }, (_, i) => makeFailed('succession_failed', baseMs - i * 1_000)),
+    baseMs + 1_000,
+  );
+  assert.equal(trCap?.backoffMs, MAX_FAILURE_BACKOFF_MS);
+
+  async function runBackoffScenario(label: string, store: SuccessionStoreLike) {
+    let fakeNow = 1_700_000_000_000;
+    let shouldFail: { code: string; message: string } | null = {
+      code: 'pier_mcp_unavailable',
+      message: '此来源不支持在新会话中接入 Pier MCP。',
+    };
+    const seenRequestIds: string[] = [];
+    let retired = false;
+
+    const host = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async listSessions() {
+        return {
+          sessions: [
+            {
+              id: 'agy-app-coord-1',
+              nativeId: 'agy-app-coord-1',
+              agent: 'agy-app',
+              title: 'Coord',
+              cwd: '/tmp',
+              updatedAt: new Date(fakeNow).toISOString(),
+              activity: { state: 'idle' },
+            },
+          ],
+          issues: [],
+        };
+      },
+      async readSessionConfiguration(id: string) {
+        return {
+          session: {
+            id,
+            nativeId: id,
+            agent: 'agy-app',
+            title: 'Coord',
+            cwd: '/tmp',
+            updatedAt: new Date(fakeNow).toISOString(),
+            activity: { state: 'idle' },
+          },
+          replySelection: { model: 'Gemini Neon (High)' },
+        };
+      },
+      async listSuccessionCandidates(): Promise<readonly SessionSuccessionCandidate[]> {
+        return retired
+          ? []
+          : [
+              {
+                sessionId: 'agy-app-coord-1',
+                groupId: 'matter-agy',
+                groupTitle: 'Agy Track',
+                isCutoverBlocked: false,
+                openWorkCount: 1,
+              },
+            ];
+      },
+      async readSessionHealth(id: string) {
+        return id === 'agy-app-coord-1'
+          ? {
+              sessionId: id,
+              level: 'retire_recommended' as const,
+              activeContextTokens: 350_000,
+              contextWindowTokens: 1_000_000,
+              agent: 'agy-app',
+              reasons: ['context high'],
+            }
+          : undefined;
+      },
+      async resolveSessionTarget() {
+        return retired
+          ? {
+              targetSessionId: 'agy-app-coord-2',
+              hops: 1,
+              chain: ['agy-app-coord-1', 'agy-app-coord-2'],
+            }
+          : undefined;
+      },
+      async executeSessionSuccession(input: {
+        fromSessionId: string;
+        groupId?: string;
+        requestId: string;
+      }) {
+        seenRequestIds.push(input.requestId);
+        if (shouldFail) {
+          throw new PierError(shouldFail.code, shouldFail.message, 409);
+        }
+        retired = true;
+        return {
+          fromSessionId: input.fromSessionId,
+          toSessionId: 'agy-app-coord-2',
+          groupId: input.groupId ?? 'matter-agy',
+          distilled: true,
+          transferredWorkCount: 1,
+        };
+      },
+      async verifySessionSuccession(input: { fromSessionId: string; toSessionId: string }) {
+        return {
+          fromSessionId: input.fromSessionId,
+          toSessionId: input.toSessionId,
+          verifiedAt: new Date(fakeNow).toISOString(),
+          ok: true,
+          checks: [],
+        };
+      },
+    } as unknown as PierPluginServerHost;
+
+    const engine = new SuccessionEngine(store, host, { sweepIntervalMs: 0, now: () => fakeNow });
+    await engine.start();
+
+    // 1. Initial proposal created & auto-executes after 30m grace -> fails with pier_mcp_unavailable
+    const initial = await engine.evaluateAllCandidates();
+    assert.equal(initial.length, 1, `[${label}] initial proposal created`);
+    fakeNow += 35 * 60_000;
+    await engine.processDueProposals();
+
+    const afterFail = await store.listProposals({ sessionId: 'agy-app-coord-1', limit: 5 });
+    assert.equal(afterFail.length, 1);
+    assert.equal(afterFail[0]!.status, 'failed');
+    assert.equal(afterFail[0]!.errorCode, 'pier_mcp_unavailable');
+    const firstReqId = seenRequestIds[0]!;
+
+    // 2. Sweep 1 minute later (and 30m, 5h later): MUST NOT create a new reminded proposal!
+    for (const deltaMin of [1, 30, 300]) {
+      fakeNow += deltaMin * 60_000;
+      const recreated = await engine.evaluateAllCandidates();
+      assert.equal(
+        recreated.length,
+        0,
+        `[${label}] sweep +${deltaMin}m during deterministic backoff must not recreate reminded`,
+      );
+    }
+    const stillLatest = await store.listProposals({ sessionId: 'agy-app-coord-1', limit: 1 });
+    assert.equal(
+      stillLatest[0]!.status,
+      'failed',
+      `[${label}] failed proposal stays latest for banner`,
+    );
+
+    // 3. Manual retry bypasses backoff immediately, rotates executionRequestId, and succeeds once fixed!
+    shouldFail = null;
+    const retried = await engine.executeProposalNow(stillLatest[0]!.id);
+    assert.equal(retried.status, 'completed', `[${label}] manual retry must succeed immediately`);
+    assert.equal(retried.toSessionId, 'agy-app-coord-2');
+    assert.equal(seenRequestIds.length, 2);
+    assert.notEqual(
+      seenRequestIds[1],
+      firstReqId,
+      `[${label}] retrying failed proposal must rotate executionRequestId`,
+    );
+
+    engine.close();
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-backoff-'));
+  const sqliteStore = new SqliteSuccessionStore(dir);
+  const pg = new PGlite();
+  const pgStore = new PostgresSuccessionStore(createPgliteDb(pg));
+  await pgStore.init();
+
+  t.after(async () => {
+    sqliteStore.close();
+    await pgStore.close();
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await runBackoffScenario('sqlite', sqliteStore);
+  await runBackoffScenario('pglite', pgStore);
 });
