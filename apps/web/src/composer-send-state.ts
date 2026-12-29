@@ -217,7 +217,12 @@ export function deriveComposerStatusText(input: ComposerStatusTextInput): string
   if (input.readOnlyHint && !input.conflictBlocked) {
     return input.readOnlyHint;
   }
-  if (input.settingsPending && !input.conflictHoldsSettings && !input.conflictBlocked) {
+  if (
+    input.settingsPending &&
+    input.canConfigureReply !== false &&
+    !input.conflictHoldsSettings &&
+    !input.conflictBlocked
+  ) {
     if (input.canConfigureReply && input.isRunning) {
       if (input.canQueue || input.canInterruptSend) {
         return input.isEn

@@ -3,6 +3,7 @@ import {
   disallowedToolNamePattern,
   disallowedToolsLimits,
   pierMcpAccessModes,
+  serviceTierIdPattern,
 } from '@ai-pier/core';
 import { z } from 'zod';
 
@@ -25,6 +26,7 @@ export const settingsSchema = z
   .object({
     model: z.string().min(1).max(128).optional(),
     effort: z.string().min(1).max(32).optional(),
+    serviceTier: z.string().regex(serviceTierIdPattern).optional(),
     permissionMode: z.string().min(1).max(64).optional(),
     provider: z.string().min(1).max(64).optional(),
     disallowedTools: disallowedToolsSchema.optional(),

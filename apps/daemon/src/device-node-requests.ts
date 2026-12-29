@@ -316,7 +316,7 @@ export function registerDeviceSessionHandlers(
         effectiveSettings = resolvedPerms.settings;
         effectiveMaxMode = resolvedPerms.effectiveMaxPermissionMode;
       }
-      if (effectiveSettings?.model || effectiveSettings?.effort) {
+      if (effectiveSettings?.model || effectiveSettings?.effort || effectiveSettings?.serviceTier) {
         const sourceDetail = await node.service
           .read(p.id, { recentTurns: 1, toolBodies: 'on-demand' })
           .catch(() => undefined);

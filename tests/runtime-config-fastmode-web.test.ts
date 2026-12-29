@@ -142,6 +142,12 @@ function makeDetail(mode) {
     base.canConfigureReply = false;
     base.replySelection = { permissionMode: 'default' };
     base.lastReplyModel = 'native-managed-model';
+  } else if (mode === 'managed-running') {
+    base.session.activity.state = 'running';
+    base.steerableTurnId = 'turn-live';
+    base.canConfigureReply = false;
+    base.replySelection = { permissionMode: 'default' };
+    base.lastReplyModel = 'native-managed-model';
   }
   return base;
 }
@@ -640,6 +646,38 @@ test(
       assert.equal(await page.getByTestId('exec-service-tier-tag').count(), 0);
       assert.equal(await page.locator('.compose-status').innerText(), '');
       await page.close();
+
+      // P2 dynamic flip at 390px: stage Pro + high + Fast while running, then flip canConfigureReply=false
+      // while still running/steerable -> both trigger badges and footer staged status MUST clear immediately!
+      const flipPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      flipPage.setDefaultTimeout(10_000);
+      flipPage.on('pageerror', (err) => pageErrors.push(err.message));
+      await flipPage.goto(`${base}/?view=web&mode=steer-and-queue`);
+      await flipPage.getByTestId('composer-exec-trigger').click();
+      const flipPanel = flipPage.getByTestId('execution-panel');
+      await flipPanel.waitFor();
+      await flipPanel.getByRole('button', { name: /GPT-5\.4 Pro/ }).click();
+      await flipPanel.getByRole('tab', { name: /速度|深度与权限|深度/ }).click();
+      await flipPanel.getByRole('button', { name: '高' }).click();
+      await flipPanel.getByTestId('exec-service-tier-fast').click();
+      await flipPanel.getByRole('button', { name: '完成配置' }).click();
+      assert.equal(await flipPage.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
+      assert.match(await flipPage.locator('.compose-status').innerText(), /新设置已暂存/);
+
+      await flipPage.evaluate(() =>
+        (window as unknown as { __pierFast: { setMode: (m: string) => void } }).__pierFast.setMode(
+          'managed-running',
+        ),
+      );
+      await flipPage.waitForFunction(
+        () => !document.querySelector('[data-testid="exec-service-tier-tag"]'),
+      );
+      assert.doesNotMatch(
+        await flipPage.getByTestId('composer-exec-trigger').innerText(),
+        /GPT-5\.4 Pro|Fast/,
+      );
+      assert.equal(await flipPage.locator('.compose-status').innerText(), '');
+      await flipPage.close();
 
       // React EmbedComposer managed state shows native-managed model label cleanly
       const embedManaged = await browser.newPage({ viewport: { width: 390, height: 844 } });

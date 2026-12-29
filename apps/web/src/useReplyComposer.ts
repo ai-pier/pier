@@ -292,7 +292,9 @@ export function useReplyComposer({
     },
     [onChangeSendMode],
   );
+  const canConfigureReply = Boolean(detail.canConfigureReply);
   const settingsHeldForNextTurn =
+    canConfigureReply &&
     hasStagedSettings &&
     isActiveTurnInput({
       steerableTurnId,
@@ -302,7 +304,7 @@ export function useReplyComposer({
       sendNowIfBusy: interruptSend,
       activityState: detail.session.activity.state,
     });
-  const settingsPending = hasStagedSettings && settingsHeldForNextTurn;
+  const settingsPending = canConfigureReply && settingsHeldForNextTurn;
   const runningTurnNotice = pendingFork
     ? undefined
     : deriveRunningTurnStagedNotice({

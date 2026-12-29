@@ -127,7 +127,11 @@ test('ProviderStore preserves extension listModels efforts even after probe() an
   const dir = await mkdtemp(join(tmpdir(), 'pier-proxy-effort-daemon-'));
   const cwd = join(dir, 'repo');
   await mkdir(cwd, { recursive: true });
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  let app: ReturnType<typeof buildServer> | undefined;
+  t.after(async () => {
+    await app?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
 
   const providers = new ProviderStore(join(dir, 'state'), {});
   providers.registerExtension('test-ext', {
@@ -245,8 +249,7 @@ test('ProviderStore preserves extension listModels efforts even after probe() an
 
   const service = new PierService([{ adapter, source: cwd, label: 'Codex' }], () => true);
   const journal = new SendJournal(join(dir, 'state'));
-  const app = buildServer({ service, journal, providers });
-  t.after(() => app.close());
+  app = buildServer({ service, journal, providers });
   const authHeaders = { authorization: `Bearer ${journal.token}` };
 
   // GET /api/providers/:id/models returns controls.effort=true and efforts

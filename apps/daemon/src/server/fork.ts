@@ -310,7 +310,6 @@ export function registerForkRoutes(
               sourceId,
               sourceProviderId,
               sourceModel: cachedForkSource.replySelection?.model,
-              sourceServiceTier: cachedForkSource.replySelection?.serviceTier,
               targetAgent: resolvedTargetAgent,
               targetProviderId,
               targetCwd: resolvedSwitchCwd?.cwd ?? cachedForkSource.session.cwd,

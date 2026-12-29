@@ -420,7 +420,6 @@ export function assertServiceTierAllowedInCatalog(
     );
   }
   if (catalog.models.length === 0) {
-    if (catalog.controls?.serviceTier === true) return;
     throw new PierError(
       'reply_settings_invalid',
       '当前模型目录未声明可用速度档位。',

@@ -30,6 +30,7 @@ import {
 } from '../apps/daemon/src/session-queue-types.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { sanitizeForkModelAndEffort } from '../apps/daemon/src/server/fork-settings.ts';
 
 test('Core serviceTier normalizers and validateReplySettings enforce contract with backward compatibility', () => {
   assert.equal(normalizeServiceTierId('  fast '), 'fast');
@@ -552,15 +553,46 @@ test('Daemon HTTP + SDK: serviceTier fail-closed validation across Create/Send/Q
   });
   assert.deepEqual(receivedForks[0]?.settings, { model: 'gpt-5.4', serviceTier: 'flex' });
 
-  // Cross-runtime fork: inherited sourceServiceTier ('fast') is cleanly stripped on plain runtime,
-  // while explicitly requesting an unrelated unsupported tier ('unknown') fails closed with 409!
+  // Cross-runtime & cross-provider fork (P1-B):
+  // 1) Same-runtime cross-provider fork explicitly requesting serviceTier: 'fast' on proxy-plain
+  //    MUST reject 409 even though parent session `sid` had serviceTier: 'fast'!
+  const forksBeforeCrossProvider = receivedForks.length;
+  await assert.rejects(
+    () =>
+      client.fork(sid, randomUUID(), {
+        text: 'cross provider explicit unsupported fast',
+        settings: { provider: 'relay-ext', model: 'proxy-plain', serviceTier: 'fast' },
+      }),
+    (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+  );
+  assert.equal(receivedForks.length, forksBeforeCrossProvider);
+
+  // 2) Cross-provider fork without explicit serviceTier succeeds cleanly without carrying stale tier
+  await client.fork(sid, randomUUID(), {
+    text: 'cross provider clean inherit',
+    settings: { provider: 'relay-ext', model: 'proxy-plain' },
+  });
+  assert.equal(receivedForks.length, forksBeforeCrossProvider + 1);
+  assert.equal(receivedForks.at(-1)?.settings?.serviceTier, undefined);
+
+  // 3) Cross-runtime fork without explicit serviceTier succeeds cleanly; explicitly passing 'fast'
+  //    (matching parent) or 'unknown' on plain runtime MUST fail closed with 409!
   await client.fork(sid, randomUUID(), {
     agent: 'plain',
     text: 'cross runtime inherit',
-    settings: { model: 'gpt-5.4', serviceTier: 'fast' },
+    settings: { model: 'gpt-5.4' },
   });
   assert.equal(plainCreates.length, 1);
   assert.equal(plainCreates[0]?.settings?.serviceTier, undefined);
+  await assert.rejects(
+    () =>
+      client.fork(sid, randomUUID(), {
+        agent: 'plain',
+        text: 'cross runtime explicit parent-matching fast',
+        settings: { model: 'gpt-5.4', serviceTier: 'fast' },
+      }),
+    (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
+  );
   await assert.rejects(
     () =>
       client.fork(sid, randomUUID(), {
@@ -571,6 +603,22 @@ test('Daemon HTTP + SDK: serviceTier fail-closed validation across Create/Send/Q
     (err: unknown) => (err as { code?: string }).code === 'reply_settings_invalid',
   );
   assert.equal(plainCreates.length, 1);
+
+  // Programmatic non-explicit inherited tier (`explicitServiceTier: false`) is cleanly stripped
+  const strippedInherited = await sanitizeForkModelAndEffort({
+    service,
+    providerStore: providers,
+    sourceId: sid,
+    sourceProviderId: 'native',
+    sourceModel: 'gpt-5.4',
+    explicitServiceTier: false,
+    targetAgent: 'codex',
+    targetProviderId: 'relay-ext',
+    targetCwd: dir,
+    crossRuntime: false,
+    settings: { provider: 'relay-ext', model: 'proxy-plain', serviceTier: 'fast' },
+  });
+  assert.deepEqual(strippedInherited, { provider: 'relay-ext', model: 'proxy-plain' });
 
   // 7. P1-4: Legacy v1 SQLite queue row without serviceTier must NEVER deduplicate a replay carrying serviceTier!
   const legacyReqId = randomUUID();
@@ -678,4 +726,106 @@ test('PierService rejects serviceTier immediately on native-managed adapter with
       );
     },
   );
+});
+
+test('P1-A: empty model catalog with controls.serviceTier=true rejects explicit serviceTier (409) across Create/Send/Queue/Fork with 0 writes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-empty-catalog-tier-'));
+  let app: ReturnType<typeof buildServer> | undefined;
+  t.after(async () => {
+    await app?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  let createCalls = 0;
+  let sendCalls = 0;
+  let forkCalls = 0;
+  const emptyCatalog: ReplyModels = {
+    controls: { model: true, effort: false, serviceTier: true },
+    models: [],
+  };
+  const adapter: Adapter = {
+    agent: 'emptycat',
+    list: async () => [
+      { nativeId: 'e1', title: 'EmptyCat', cwd: dir, updatedAt: '2026-12-29T00:00:00.000Z' },
+    ],
+    lookup: async (nativeId) => ({
+      nativeId,
+      title: 'EmptyCat',
+      cwd: dir,
+      updatedAt: '2026-12-29T00:00:00.000Z',
+    }),
+    read: async (nativeId) => ({
+      session: {
+        nativeId,
+        title: 'EmptyCat',
+        cwd: dir,
+        updatedAt: '2026-12-29T00:00:00.000Z',
+        activity: { state: 'idle' },
+      },
+      access: { mode: 'reply' },
+      messages: [],
+      canConfigureReply: true,
+      canFork: true,
+    }),
+    createModels: async () => emptyCatalog,
+    replyModels: async () => emptyCatalog,
+    create: async () => {
+      createCalls++;
+      return { nativeId: 'e-created' };
+    },
+    send: async (nativeId) => {
+      sendCalls++;
+      return { nativeId };
+    },
+    fork: async () => {
+      forkCalls++;
+      return { nativeId: 'e-forked' };
+    },
+  };
+
+  const service = new PierService([{ source: 'ec', adapter }], () => true);
+  const journal = new SendJournal(join(dir, 'state'));
+  app = buildServer({ service, journal });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const addr = app.server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const client = new PierClient({ baseUrl: `http://127.0.0.1:${port}`, token: journal.token });
+  const sid = runtimeSourcePrefix('emptycat', 'ec') + '.e1';
+
+  const is409TierInvalid = (err: unknown) => {
+    const e = err as { status?: number; code?: string };
+    return e.status === 409 && e.code === 'reply_settings_invalid';
+  };
+
+  await assert.rejects(
+    () =>
+      client.create('emptycat', dir, 'create empty', randomUUID(), {
+        settings: { serviceTier: 'unknown' },
+      }),
+    is409TierInvalid,
+  );
+  await assert.rejects(
+    () => client.send(sid, 'send empty', randomUUID(), { settings: { serviceTier: 'unknown' } }),
+    is409TierInvalid,
+  );
+  await assert.rejects(
+    () =>
+      client.send(sid, 'queue empty', randomUUID(), {
+        delivery: { mode: 'queue' },
+        settings: { serviceTier: 'unknown' },
+      }),
+    is409TierInvalid,
+  );
+  await assert.rejects(
+    () =>
+      client.fork(sid, randomUUID(), {
+        text: 'fork empty',
+        settings: { serviceTier: 'unknown' },
+      }),
+    is409TierInvalid,
+  );
+
+  assert.equal(createCalls, 0);
+  assert.equal(sendCalls, 0);
+  assert.equal(forkCalls, 0);
 });

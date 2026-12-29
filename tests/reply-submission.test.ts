@@ -9,6 +9,7 @@ import {
   SETTINGS_CONFLICT_CODE,
 } from '../apps/web/src/reply-submission.ts';
 import { deriveSettingsConflict } from '../apps/web/src/composer-conflict.ts';
+import { deriveComposerStatusText } from '../apps/web/src/composer-send-state.ts';
 import {
   CLEARED_REQUEST_ENVELOPE,
   EMPTY_REQUEST_ENVELOPE,
@@ -590,4 +591,29 @@ test('serviceTier: compactReplySettings, buildModelSettings dedupe, running stee
     false,
   );
   assert.equal(isEmbedActiveTurnInput({ isRunning: false }), false);
+
+  // P2: externally managed (canConfigureReply=false) suppresses staged status text even while running
+  assert.equal(
+    deriveComposerStatusText({
+      busy: false,
+      connectionDisconnected: false,
+      offline: false,
+      awaitingReceipt: false,
+      receiptStatus: '',
+      stale: false,
+      livePermissionPending: false,
+      forkContinueOnError: false,
+      occupied: false,
+      conflictBlocked: false,
+      conflictHoldsSettings: false,
+      settingsPending: true,
+      hasStagedSettings: true,
+      canConfigureReply: false,
+      isRunning: true,
+      canQueue: true,
+      canInterruptSend: false,
+      isEn: false,
+    }),
+    '',
+  );
 });

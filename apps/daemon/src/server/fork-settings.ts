@@ -272,7 +272,13 @@ export async function sanitizeForkModelAndEffort(input: {
   sourceId: string;
   sourceProviderId: string;
   sourceModel?: string;
-  sourceServiceTier?: string;
+  /**
+   * True when `settings.serviceTier` was explicitly supplied by the caller
+   * (defaults to `input.settings?.serviceTier !== undefined`). Only non-explicit
+   * inherited tiers may be stripped across runtimes/providers; explicit tiers
+   * must fail closed with 409 when unsupported by the target model.
+   */
+  explicitServiceTier?: boolean;
   targetAgent: Agent;
   targetProviderId: string;
   targetCwd?: string;
@@ -286,7 +292,6 @@ export async function sanitizeForkModelAndEffort(input: {
     sourceId,
     sourceProviderId,
     sourceModel,
-    sourceServiceTier,
     targetAgent,
     targetProviderId,
     targetCwd,
@@ -298,11 +303,9 @@ export async function sanitizeForkModelAndEffort(input: {
 
   const switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
   const allowModelFallback = crossRuntime || switchedProvider;
+  const explicitServiceTier = input.explicitServiceTier ?? effective.serviceTier !== undefined;
   const inheritedServiceTier = Boolean(
-    allowModelFallback &&
-    effective.serviceTier &&
-    sourceServiceTier &&
-    effective.serviceTier === sourceServiceTier,
+    allowModelFallback && effective.serviceTier && !explicitServiceTier,
   );
 
   if (targetProviderId === nativeProviderId) {
@@ -525,7 +528,6 @@ export async function prepareNodeCreateSettings(input: {
       sourceProviderId:
         sourceDetail?.provider ?? sourceDetail?.session.provider ?? nativeProviderId,
       sourceModel: sourceDetail?.replySelection?.model,
-      sourceServiceTier: sourceDetail?.replySelection?.serviceTier,
       targetAgent: agent,
       targetProviderId,
       targetCwd: effectiveCwd,
