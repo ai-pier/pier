@@ -5,6 +5,7 @@ import { flushPendingDrafts, hasUnsavedEphemeralDrafts } from './environment.ts'
 export const WEB_BUILD_META_NAME = 'pier-web-build';
 export const CHUNK_RELOAD_GUARD_KEY = 'ai-pier.chunk-reload-guard';
 export const DEFAULT_RELOAD_TIMEOUT_MS = 2_500;
+export const MAX_RELOAD_ATTEMPTS_PER_BUILD = 2;
 
 const BUILD_ID_PATTERN = /^[A-Za-z0-9._-]{4,64}$/;
 const META_TAG_PATTERN = /<meta\b[^>]*>/gi;
@@ -157,23 +158,42 @@ function defaultStorage(): StorageLike | null {
 
 interface ReloadTransitionRecord {
   fromBuild: string;
-  toBuild: string;
+  attemptedTargets: string[];
 }
 
 function parseTransition(raw: string | null): ReloadTransitionRecord | undefined {
   if (!raw) return undefined;
   try {
-    const parsed = JSON.parse(raw) as { fromBuild?: unknown; toBuild?: unknown };
-    if (typeof parsed.fromBuild === 'string' && typeof parsed.toBuild === 'string') {
-      return { fromBuild: parsed.fromBuild, toBuild: parsed.toBuild };
+    const parsed = JSON.parse(raw) as {
+      fromBuild?: unknown;
+      toBuild?: unknown;
+      attemptedTargets?: unknown;
+    };
+    if (typeof parsed.fromBuild !== 'string' || !parsed.fromBuild) return undefined;
+    if (Array.isArray(parsed.attemptedTargets)) {
+      const targets = parsed.attemptedTargets.filter(
+        (item): item is string => typeof item === 'string' && item.length > 0,
+      );
+      if (targets.length > 0) return { fromBuild: parsed.fromBuild, attemptedTargets: targets };
     }
-  } catch {
+    if (typeof parsed.toBuild === 'string' && parsed.toBuild) {
+      return { fromBuild: parsed.fromBuild, attemptedTargets: [parsed.toBuild] };
+    }
+  } catch (error) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[ai-pier] Ignoring malformed chunk reload guard record:', error);
+    }
     return undefined;
   }
   return undefined;
 }
 
-/** Persistent `fromBuild -> toBuild` reload lock (no TTL expiry); fails closed without storage. */
+/**
+ * Persistent `fromBuild -> attemptedTargets[]` reload lock (no TTL expiry).
+ * Rejects repeat reloads to any target already attempted from `fromBuild` (e.g.
+ * `A -> B -> C -> B`), caps total distinct target attempts per `fromBuild` to
+ * `MAX_RELOAD_ATTEMPTS_PER_BUILD`, and fails closed when storage is unavailable.
+ */
 export function tryAcquireAutoReloadLock(
   fromBuild: string,
   toBuild: string,
@@ -183,10 +203,24 @@ export function tryAcquireAutoReloadLock(
   if (!storage) return false;
   try {
     const prev = parseTransition(storage.getItem(CHUNK_RELOAD_GUARD_KEY));
-    if (prev && prev.fromBuild === fromBuild && prev.toBuild === toBuild) return false;
-    storage.setItem(CHUNK_RELOAD_GUARD_KEY, JSON.stringify({ fromBuild, toBuild }));
+    if (prev && prev.fromBuild === fromBuild) {
+      if (prev.attemptedTargets.includes(toBuild)) return false;
+      if (prev.attemptedTargets.length >= MAX_RELOAD_ATTEMPTS_PER_BUILD) return false;
+      storage.setItem(
+        CHUNK_RELOAD_GUARD_KEY,
+        JSON.stringify({ fromBuild, attemptedTargets: [...prev.attemptedTargets, toBuild] }),
+      );
+      return true;
+    }
+    storage.setItem(
+      CHUNK_RELOAD_GUARD_KEY,
+      JSON.stringify({ fromBuild, attemptedTargets: [toBuild] }),
+    );
     return true;
-  } catch {
+  } catch (error) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[ai-pier] Failed to persist chunk reload guard:', error);
+    }
     return false;
   }
 }
@@ -203,12 +237,14 @@ export function clearAutoReloadLockOnBoot(
   try {
     const prev = parseTransition(storage.getItem(CHUNK_RELOAD_GUARD_KEY));
     if (!prev) return;
-    if (activeBuildId === prev.toBuild || activeBuildId !== prev.fromBuild) {
+    if (activeBuildId !== prev.fromBuild) {
       if (typeof storage.removeItem === 'function') storage.removeItem(CHUNK_RELOAD_GUARD_KEY);
       else storage.setItem(CHUNK_RELOAD_GUARD_KEY, '');
     }
-  } catch {
-    /* ignore restricted storage during boot */
+  } catch (error) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[ai-pier] Failed to clear chunk reload guard on boot:', error);
+    }
   }
 }
 

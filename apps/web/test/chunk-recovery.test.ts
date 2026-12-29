@@ -127,23 +127,34 @@ test('extractWebBuildIdFromHtml and resolveCurrentDocumentUrl handle sub-paths a
   );
 });
 
-test('tryAcquireAutoReloadLock enforces permanent per-transition lock until boot clears it (P1-4)', () => {
+test('tryAcquireAutoReloadLock enforces permanent per-build target history (prevents A->B->C->B loops, P1-4)', () => {
   const storage = memoryStorage();
 
-  assert.equal(tryAcquireAutoReloadLock('build-v1', 'build-v2', { storage }), true);
+  assert.equal(tryAcquireAutoReloadLock('build-A', 'build-B', { storage }), true);
   assert.ok(storage.getItem(CHUNK_RELOAD_GUARD_KEY));
-  // Repeated attempts for the same v1 -> v2 transition stay blocked permanently (no TTL expiry).
-  assert.equal(tryAcquireAutoReloadLock('build-v1', 'build-v2', { storage }), false);
-  assert.equal(tryAcquireAutoReloadLock('build-v1', 'build-v2', { storage }), false);
+  // Repeated attempts for the same A -> B transition stay blocked permanently (no TTL expiry).
+  assert.equal(tryAcquireAutoReloadLock('build-A', 'build-B', { storage }), false);
+  // Alternating target sequence A -> B -> C -> B must never re-allow A -> B, and caps distinct targets at 2.
+  assert.equal(tryAcquireAutoReloadLock('build-A', 'build-C', { storage }), true);
+  assert.equal(tryAcquireAutoReloadLock('build-A', 'build-B', { storage }), false);
+  assert.equal(tryAcquireAutoReloadLock('build-A', 'build-D', { storage }), false);
 
-  // Booting while STILL stuck on old build-v1 must NOT clear the transition lock.
-  clearAutoReloadLockOnBoot('build-v1', { storage });
-  assert.equal(tryAcquireAutoReloadLock('build-v1', 'build-v2', { storage }), false);
+  // Booting while STILL stuck on old build-A must NOT clear the transition lock.
+  clearAutoReloadLockOnBoot('build-A', { storage });
+  assert.equal(tryAcquireAutoReloadLock('build-A', 'build-B', { storage }), false);
+  assert.equal(tryAcquireAutoReloadLock('build-A', 'build-C', { storage }), false);
 
-  // Once the browser genuinely boots into build-v2, clearAutoReloadLockOnBoot clears the lock.
-  clearAutoReloadLockOnBoot('build-v2', { storage });
+  // Once the browser genuinely boots into build-B, clearAutoReloadLockOnBoot clears the lock.
+  clearAutoReloadLockOnBoot('build-B', { storage });
   assert.equal(storage.getItem(CHUNK_RELOAD_GUARD_KEY), null);
-  assert.equal(tryAcquireAutoReloadLock('build-v2', 'build-v3', { storage }), true);
+  assert.equal(tryAcquireAutoReloadLock('build-B', 'build-C', { storage }), true);
+
+  // Legacy single-target record format remains recognized.
+  storage.setItem(
+    CHUNK_RELOAD_GUARD_KEY,
+    JSON.stringify({ fromBuild: 'legacy-1', toBuild: 'legacy-2' }),
+  );
+  assert.equal(tryAcquireAutoReloadLock('legacy-1', 'legacy-2', { storage }), false);
 
   // Disabled/unavailable storage fails closed to prevent reload loops.
   assert.equal(tryAcquireAutoReloadLock('build-v3', 'build-v4', { storage: null }), false);

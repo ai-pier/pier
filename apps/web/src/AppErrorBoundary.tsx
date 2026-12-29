@@ -1,4 +1,4 @@
-import { Component, type ErrorInfo, type MouseEvent, type ReactNode } from 'react';
+import { Component, createRef, type ErrorInfo, type MouseEvent, type ReactNode } from 'react';
 import { ChunkStaleError, isChunkLoadError } from './chunk-recovery.ts';
 import { useLocale, type UiLocale } from './i18n.tsx';
 
@@ -19,6 +19,8 @@ export interface AppErrorBoundaryProps {
   dismissLabel?: string;
   /** Optional label identifying the failed section in technical details. */
   section?: string;
+  /** Optional callback invoked when the boundary catches an error. */
+  onError?: (error: Error, kind: ErrorBoundaryKind) => void;
 }
 
 interface CoreProps extends AppErrorBoundaryProps {
@@ -55,9 +57,36 @@ function formatTechnicalDetail(error: Error, section?: string): string {
   return lines.join('\n');
 }
 
+const OPEN_DIALOG_SELECTOR = '[role="dialog"], dialog[open], .modal-overlay';
+const MODAL_ERROR_BOUNDARY_SELECTOR =
+  '[data-testid="app-error-boundary"][data-boundary-variant="modal"]';
+
+function isTopmostDismissibleLayer(
+  rootEl: HTMLElement | null,
+  variant: ErrorBoundaryVariant,
+): boolean {
+  if (typeof document === 'undefined' || !rootEl) return false;
+  // Never steal Escape from any active standard modal dialog mounted outside this boundary.
+  const openDialogs = document.querySelectorAll<HTMLElement>(OPEN_DIALOG_SELECTOR);
+  for (const dialog of openDialogs) {
+    if (!rootEl.contains(dialog)) return false;
+  }
+  const modalBoundaries = document.querySelectorAll<HTMLElement>(MODAL_ERROR_BOUNDARY_SELECTOR);
+  if (variant === 'side-pane') {
+    // Side-pane boundary yields Escape whenever any modal error overlay is active above it.
+    return modalBoundaries.length === 0;
+  }
+  if (variant === 'modal') {
+    // When multiple modal boundaries stack, only the topmost (last in DOM order) handles Escape.
+    return modalBoundaries.length > 0 && modalBoundaries[modalBoundaries.length - 1] === rootEl;
+  }
+  return false;
+}
+
 class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
   state: CoreState = { error: null };
   private keydownAttached = false;
+  private rootRef = createRef<HTMLDivElement>();
 
   static getDerivedStateFromError(rawError: unknown): CoreState {
     if (rawError instanceof Error) return { error: rawError };
@@ -66,6 +95,7 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     this.syncEscapeListener();
+    this.props.onError?.(error, classifyError(error));
     if (typeof console !== 'undefined' && typeof console.error === 'function') {
       console.error(
         '[ai-pier] View boundary caught error:',
@@ -88,9 +118,17 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
   }
 
   private handleKeyDown = (event: KeyboardEvent): void => {
-    if (event.key !== 'Escape' || !this.state.error || !this.props.onDismiss) return;
+    if (
+      event.key !== 'Escape' ||
+      event.defaultPrevented ||
+      !this.state.error ||
+      !this.props.onDismiss
+    )
+      return;
+    const variant = this.props.variant ?? 'view';
+    if (!isTopmostDismissibleLayer(this.rootRef.current, variant)) return;
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
     this.handleDismiss();
   };
 
@@ -100,7 +138,7 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
       Boolean(this.props.onDismiss) &&
       (this.props.variant === 'modal' || this.props.variant === 'side-pane');
     if (shouldListen && !this.keydownAttached && typeof window !== 'undefined') {
-      window.addEventListener('keydown', this.handleKeyDown, true);
+      window.addEventListener('keydown', this.handleKeyDown, false);
       this.keydownAttached = true;
     } else if (!shouldListen && this.keydownAttached) {
       this.detachEscapeListener();
@@ -109,7 +147,7 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
 
   private detachEscapeListener(): void {
     if (this.keydownAttached && typeof window !== 'undefined') {
-      window.removeEventListener('keydown', this.handleKeyDown, true);
+      window.removeEventListener('keydown', this.handleKeyDown, false);
       this.keydownAttached = false;
     }
   }
@@ -192,6 +230,7 @@ class AppErrorBoundaryCore extends Component<CoreProps, CoreState> {
 
     return (
       <div
+        ref={this.rootRef}
         className={`pier-error-boundary is-${variant} is-${kind}`}
         role="alert"
         aria-live="assertive"

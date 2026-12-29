@@ -1,5 +1,5 @@
-import { Suspense, type ComponentProps } from 'react';
-import { AppErrorBoundary } from '../AppErrorBoundary.tsx';
+import { Suspense, useEffect, useRef, useState, type ComponentProps } from 'react';
+import { AppErrorBoundary, type ErrorBoundaryKind } from '../AppErrorBoundary.tsx';
 import { ThreadSkeleton } from '../ThreadSkeleton.tsx';
 import { SessionThreadPane, SidePaneHost } from './lazy-views.ts';
 
@@ -84,14 +84,42 @@ export function WorkspaceSidePane({
     activePane: 'main' | 'side-pane';
     onActivateSidePane(): void;
   }) {
+  const [moduleFailedSessionId, setModuleFailedSessionId] = useState<string | null>(null);
+  const currentSessionId = currentSession?.id ?? '';
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // When SidePaneHost fails with a cached ESM/chunk error, switching to another
+  // healthy session must dismiss the broken side pane instead of resetting and
+  // re-throwing React.lazy's cached rejected promise.
+  useEffect(() => {
+    if (!open) {
+      setModuleFailedSessionId(null);
+      return;
+    }
+    if (moduleFailedSessionId !== null && currentSessionId !== moduleFailedSessionId) {
+      setModuleFailedSessionId(null);
+      onCloseRef.current();
+    }
+  }, [open, currentSessionId, moduleFailedSessionId]);
+
   if (!open || entries.length === 0) return null;
-  const sidePaneResetKey = `${activeTabId ?? ''}:${currentSession?.id ?? ''}:${entries.length}`;
+  const sidePaneResetKey = `${activeTabId ?? ''}:${entries.length}`;
+  const handleSidePaneError = (_error: Error, kind: ErrorBoundaryKind) => {
+    if (kind === 'chunk-load' || kind === 'stale-build') {
+      setModuleFailedSessionId(currentSessionId);
+    }
+  };
   return (
     <AppErrorBoundary
       variant="side-pane"
       section="side-pane"
       resetKey={sidePaneResetKey}
-      onDismiss={onClose}
+      onError={handleSidePaneError}
+      onDismiss={() => {
+        setModuleFailedSessionId(null);
+        onClose();
+      }}
     >
       <Suspense fallback={null}>
         <SidePaneHost

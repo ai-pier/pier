@@ -375,6 +375,11 @@ test(
       });
       const devicesBtn = page.locator('button[aria-label="设备"]');
       await devicesBtn.waitFor({ state: 'visible', timeout: 15_000 });
+      // Wait for initial home view chunks to settle so blocking only hits the Devices dialog chunk.
+      await page
+        .locator('textarea, .cm-content[contenteditable="true"]')
+        .first()
+        .waitFor({ state: 'visible', timeout: 15_000 });
 
       blockChunks = true;
       await devicesBtn.click();
@@ -459,15 +464,38 @@ test(
       );
       assert.ok(threadWidth > 400, `expected main thread width > 400, got ${threadWidth}`);
 
-      // Dismissing side pane restores clean state; switching to Secondary Session works cleanly.
-      await sideBoundary.locator('[data-testid="app-error-boundary-dismiss"]').click();
-      await sideBoundary.waitFor({ state: 'hidden', timeout: 5_000 });
+      // Open a normal modal dialog (Model Providers) above the failed side pane -> Escape must close
+      // ONLY the normal dialog while leaving the underlying side-pane error boundary untouched.
+      blockNextChunks = false;
+      await page.locator('button[aria-label="模型通道"]').click();
+      const normalDialog = page.locator('[role="dialog"]').first();
+      await normalDialog.waitFor({ state: 'visible', timeout: 10_000 });
+      await page.keyboard.press('Escape');
+      await normalDialog.waitFor({ state: 'hidden', timeout: 5_000 });
+      assert.equal(await sideBoundary.isVisible(), true);
+
+      // Now trigger a modal error boundary (Devices chunk 404) on top of the failed side pane ->
+      // pressing Escape ONCE must close ONLY the topmost modal error boundary, NOT the side pane.
+      blockNextChunks = true;
+      await page.locator('button[aria-label="设备"]').click();
+      const modalBoundary = page.locator(
+        '[data-testid="app-error-boundary"][data-boundary-variant="modal"][role="alert"]',
+      );
+      await modalBoundary.waitFor({ state: 'visible', timeout: 15_000 });
+      await page.keyboard.press('Escape');
+      await modalBoundary.waitFor({ state: 'hidden', timeout: 5_000 });
+      assert.equal(await sideBoundary.isVisible(), true);
+
+      // Without manually dismissing the failed side pane, directly click Secondary Session ->
+      // failed side pane must auto-close with zero leftover error boundary.
       blockNextChunks = false;
       await page.locator('.session-item', { hasText: 'Secondary Session' }).first().click();
       await page.getByText('Secondary session is healthy.').waitFor({
         state: 'visible',
         timeout: 10_000,
       });
+      await sideBoundary.waitFor({ state: 'hidden', timeout: 5_000 });
+      assert.equal(await page.locator('[data-testid="app-error-boundary"]').count(), 0);
       assert.deepEqual(pageErrors, []);
       await context.close();
     }
