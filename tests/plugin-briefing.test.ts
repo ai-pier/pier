@@ -2006,6 +2006,33 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
   });
   assert.match(promptEnabled, /auto_handled/);
 
+  // R6: Malformed fenced JSON triggers sanitized warning (candidatesTried + errorName) without leaking sensitive body
+  const capturedWarns: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    capturedWarns.push(args.map((a) => String(a)).join(' '));
+  };
+  try {
+    const parsedBroken = parseTriageBatchPayload(
+      '分拣说明如下：\n```json\n{"secret": "SUPER_SENSITIVE_LEAK_999", broken\n```',
+    );
+    assert.equal(parsedBroken, undefined);
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.equal(
+    capturedWarns.length,
+    1,
+    'Malformed fenced JSON must emit exactly 1 sanitized warning',
+  );
+  assert.match(capturedWarns[0]!, /candidatesTried=1/);
+  assert.match(capturedWarns[0]!, /errorName=SyntaxError/);
+  assert.doesNotMatch(
+    capturedWarns[0]!,
+    /SUPER_SENSITIVE_LEAK_999|secret/,
+    'Sanitized parse warning must NEVER leak raw input text or err.message excerpts',
+  );
+
   // Dual-store (SQLite + PGlite) tests for P0-A, P0-B, P1-A, P1-B
   const pglite = new PGlite();
   t.after(() => pglite.close());
@@ -2292,7 +2319,23 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
     assert.equal(evalCorrupt.matched, false, `[${label}] Corrupted rules must produce 0 matches`);
 
     // 4) P1-A: Missing host.readOperation during startup recovery MUST fail-closed with 0 auto-resends!
-    const coordNoReadOp = await store.saveCoordinator({
+    //    Run on a completely isolated fresh store so prior queued coordinators cannot trigger unrelated flushes.
+    const isoSqlDir =
+      label === 'sqlite' ? await mkdtemp(join(tmpdir(), 'pier-briefing-r6-iso-')) : undefined;
+    const isoPglite = label === 'postgres' ? new PGlite() : undefined;
+    if (isoSqlDir) t.after(() => rm(isoSqlDir, { recursive: true, force: true }));
+    if (isoPglite) t.after(() => isoPglite.close());
+    const isoStore =
+      label === 'sqlite'
+        ? new SqliteBriefingStore(isoSqlDir!)
+        : new PostgresBriefingStore(createPgliteDbContext(isoPglite!, 'briefing_r6_iso'));
+    if (label === 'sqlite') {
+      t.after(() => (isoStore as SqliteBriefingStore).close());
+    } else {
+      await (isoStore as PostgresBriefingStore).init();
+    }
+
+    const coordNoReadOp = await isoStore.saveCoordinator({
       ...createDefaultBriefingCoordinator({
         id: `coord-noreadop-${label}`,
         ownerId: 'admin',
@@ -2301,7 +2344,7 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
       coordinatorSessionId: 'sess-noreadop',
       debounceSeconds: 0,
     });
-    const stuckItem = await store.ingestInboxMessage(
+    const stuckItem = await isoStore.ingestInboxMessage(
       {
         ownerId: 'admin',
         coordinatorId: coordNoReadOp.id,
@@ -2326,7 +2369,7 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
         enqueuedAt: nowIso,
       },
     );
-    await store.claimTriageBatch(
+    await isoStore.claimTriageBatch(
       'admin',
       coordNoReadOp.id,
       `batch-noreadop-${label}`,
@@ -2338,11 +2381,13 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
 
     const hostWithoutReadOp = {} as Parameters<typeof reconcileStaleTriageDispatch>[0];
     let resendCalls = 0;
-    const noReadOpRunner = new TriageQueueRunner(store, {
+    const resentItemIds: string[] = [];
+    const noReadOpRunner = new TriageQueueRunner(isoStore, {
       reconcileStaleDispatch: (info) =>
-        reconcileStaleTriageDispatch(hostWithoutReadOp, store, info),
-      async executeBatch() {
+        reconcileStaleTriageDispatch(hostWithoutReadOp, isoStore, info),
+      async executeBatch(ctx) {
         resendCalls += 1;
+        resentItemIds.push(...ctx.items.map((x) => x.id));
         return { ok: true };
       },
     });
@@ -2355,7 +2400,12 @@ test('R2 final hardening (SQLite + PGlite): scoped rebind, pre-dispatch scope na
       0,
       `[${label}] Missing host.readOperation must fail-closed with 0 duplicate resends`,
     );
-    const stuckAfter = (await store.getItem('admin', stuckItem.item.id))!;
+    assert.equal(
+      resentItemIds.includes(stuckItem.item.id),
+      false,
+      `[${label}] Target stuck item must never be re-dispatched`,
+    );
+    const stuckAfter = (await isoStore.getItem('admin', stuckItem.item.id))!;
     assert.equal(stuckAfter.triageStatus, 'failed');
     assert.match(stuckAfter.triageError ?? '', /dispatch_reconciliation_unavailable/);
   }

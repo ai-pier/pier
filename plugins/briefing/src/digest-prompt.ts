@@ -32,19 +32,22 @@ export function parseTriageBatchPayload(rawText: string): TriageBatchPayload | u
     candidates.push(trimmed);
   }
 
-  let lastParseError: string | undefined;
+  let lastErrorName: string | undefined;
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate) as unknown;
       const validated = triageBatchPayloadSchema.safeParse(parsed);
       if (validated.success) return validated.data;
+      lastErrorName = lastErrorName ?? 'SchemaValidationError';
     } catch (err) {
-      lastParseError = err instanceof Error ? err.message : String(err);
+      lastErrorName = err instanceof Error ? err.name : 'SyntaxError';
       continue;
     }
   }
-  if (lastParseError && trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    console.warn(`[pier.briefing] Failed to parse triage JSON payload: ${lastParseError}`);
+  if (candidates.length > 0) {
+    console.warn(
+      `[pier.briefing] Failed to parse triage JSON payload (candidatesTried=${candidates.length}, errorName=${lastErrorName ?? 'ParseError'})`,
+    );
   }
   return undefined;
 }
