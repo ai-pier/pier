@@ -9,8 +9,9 @@ import {
   type EmbedFramework,
 } from './build-ade-data.ts';
 import { BuildAdeMorphDemo } from './BuildAdeMorphDemo.tsx';
-import type { DocSlug, DocsOverlayManifest } from './catalog.ts';
+import type { DocNavItem, DocSlug, DocsOverlayManifest } from './catalog.ts';
 import { CopySnippetBox } from './CopySnippetBox.tsx';
+import { DocActionLink } from './DocActionLink.tsx';
 import { copyTextSafely } from './docs-browser-utils.ts';
 
 type LlmsCopyState = 'idle' | 'copied' | 'error';
@@ -20,6 +21,7 @@ export function BuildAdeLanding({
   isEn,
   base,
   overlay,
+  visibleDocBySlug,
   imagesBasePending = false,
   onNavigateDoc,
 }: {
@@ -27,6 +29,7 @@ export function BuildAdeLanding({
   isEn: boolean;
   base: string;
   overlay: DocsOverlayManifest | null;
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>;
   imagesBasePending?: boolean;
   onNavigateDoc: (slug: DocSlug) => void;
 }) {
@@ -102,24 +105,42 @@ export function BuildAdeLanding({
             : '像当年用插件把 VS Code 改成顺手的样子一样。AI Pier 已在底层统一接管多机原生 Codex / Claude Code / Agy 等会话并沉淀按需共享记忆；0 行后端、5 个前端文件，或几行 React / Vue 组件，就能把同一套实时状态变成看板、大屏、游戏，或嵌进你现有的研发平台。'}
         </p>
         <div className="ade-hero-cta-row" data-testid="build-ade-cta-row">
-          <button
-            type="button"
+          <DocActionLink
+            slug="plugins"
+            locale={locale}
+            visibleDocBySlug={visibleDocBySlug}
+            onNavigateDoc={onNavigateDoc}
             className="btn btn-primary hero-btn-lg"
-            data-testid="build-cta-plugins"
-            onClick={() => onNavigateDoc('plugins')}
+            testId="build-cta-plugins"
+            externalChildren={
+              <>
+                <Icon name="plugins" size={14} />
+                <span>
+                  {isEn ? 'Build Your First ADE Plugin in 5 Min ↗' : '5 分钟造第一个 ADE 插件 ↗'}
+                </span>
+              </>
+            }
           >
             <Icon name="plugins" size={14} />
             <span>{isEn ? 'Build Your First ADE Plugin in 5 Min' : '5 分钟造第一个 ADE 插件'}</span>
-          </button>
-          <button
-            type="button"
+          </DocActionLink>
+          <DocActionLink
+            slug="integration"
+            locale={locale}
+            visibleDocBySlug={visibleDocBySlug}
+            onNavigateDoc={onNavigateDoc}
             className="btn hero-btn-lg"
-            data-testid="build-cta-embed"
-            onClick={() => onNavigateDoc('integration')}
+            testId="build-cta-embed"
+            externalChildren={
+              <>
+                <Icon name="code" size={14} />
+                <span>{isEn ? 'Embed in React / Vue Apps ↗' : '嵌进现有 React / Vue 平台 ↗'}</span>
+              </>
+            }
           >
             <Icon name="code" size={14} />
             <span>{isEn ? 'Embed in React / Vue Apps' : '嵌进现有 React / Vue 平台'}</span>
-          </button>
+          </DocActionLink>
           <button
             type="button"
             className={
@@ -258,14 +279,17 @@ export function BuildAdeLanding({
                     </button>
                   </div>
                 )}
-                <button
-                  type="button"
+                <DocActionLink
+                  slug={selectedPath.docSlug}
+                  locale={locale}
+                  visibleDocBySlug={visibleDocBySlug}
+                  onNavigateDoc={onNavigateDoc}
                   className="quiet-link-btn ade-path-doc-btn"
-                  data-testid={`ade-path-doc-${selectedPath.id}`}
-                  onClick={() => onNavigateDoc(selectedPath.docSlug)}
+                  testId={`ade-path-doc-${selectedPath.id}`}
+                  externalChildren={selectedPath.docLabel[locale].replace(/→\s*$/, '↗')}
                 >
                   {selectedPath.docLabel[locale]}
-                </button>
+                </DocActionLink>
               </div>
             </div>
             <CopySnippetBox

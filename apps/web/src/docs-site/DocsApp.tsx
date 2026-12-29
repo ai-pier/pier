@@ -22,6 +22,7 @@ import {
 import { DocsHeader } from './DocsHeader.tsx';
 import {
   formatDocMismatchMessage,
+  formatOverlaySyncError,
   hasDocsOverlayMeta,
   isHiddenDocHash,
   parseHashRoute,
@@ -118,17 +119,27 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   const firstVisibleSlug = mergedCatalog[0]?.slug ?? 'quick-start';
   const quickStartNavSlug = mergedDocBySlug.has('quick-start') ? 'quick-start' : firstVisibleSlug;
   const docsCenterNavSlug = mergedDocBySlug.has('multi-device') ? 'multi-device' : firstVisibleSlug;
+  const overlaySyncError = overlayEnabled
+    ? formatOverlaySyncError({
+        isEn,
+        overlayStatus,
+        overlayError,
+        metaDocsVersion: docsVersion,
+        overlayDocsVersion: overlay?.docsVersion,
+      })
+    : '';
 
   useEffect(() => {
     const syncRoute = () => {
       const nextRoute = parseHashRoute(
         mergedDocBySlug,
-        overlayStatus === 'loading',
+        overlayStatus === 'loading' || Boolean(overlaySyncError),
         overlay?.hiddenDocSlugs,
       );
       setRoute(nextRoute);
       if (
         overlayStatus !== 'loading' &&
+        !overlaySyncError &&
         nextRoute.page === 'docs' &&
         isHiddenDocHash(location.hash, overlay?.hiddenDocSlugs)
       ) {
@@ -142,10 +153,10 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
       window.removeEventListener('hashchange', syncRoute);
       window.removeEventListener('popstate', syncRoute);
     };
-  }, [mergedDocBySlug, overlayStatus, overlay?.hiddenDocSlugs, base, locale]);
+  }, [mergedDocBySlug, overlayStatus, overlaySyncError, overlay?.hiddenDocSlugs, base, locale]);
 
   useEffect(() => {
-    if (overlayStatus === 'loading') return;
+    if (overlayStatus === 'loading' || overlaySyncError) return;
     if (route.page === 'docs') {
       const resolved = resolveDocSlugAlias(route.slug, mergedDocBySlug);
       if (resolved !== route.slug && mergedDocBySlug.has(resolved)) {
@@ -160,6 +171,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
     }
   }, [
     overlayStatus,
+    overlaySyncError,
     route.page,
     route.slug,
     mergedDocBySlug,
@@ -249,13 +261,16 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   const hasBundleDoc = Boolean(bundle && currentDoc && Object.hasOwn(bundle, currentDoc.slug));
   const currentMarkdown =
     hasBundleDoc && currentDoc ? (bundle?.[currentDoc.slug]?.[locale] ?? '') : '';
-  const docMismatchError =
-    bundle && currentDoc && !hasBundleDoc
+  const hasEmptyContent = Boolean(bundle && currentDoc && hasBundleDoc && !currentMarkdown.trim());
+  const docMismatchError = overlaySyncError
+    ? overlaySyncError
+    : bundle && currentDoc && (!hasBundleDoc || hasEmptyContent)
       ? formatDocMismatchMessage({
           slug: currentDoc.slug,
           isEn,
           overlayFailed: overlayStatus === 'error',
           overlayError,
+          emptyContent: hasEmptyContent,
         })
       : '';
   const currentDocSourceDir = useMemo(() => {

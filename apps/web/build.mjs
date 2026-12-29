@@ -126,20 +126,25 @@ try {
         en: await readFile(join(repoRoot, files.en), 'utf8'),
       };
     }
-    let docsOverlayJson = '';
+    let rawOverlayJson = '';
     if (docsOverlay) {
       Object.assign(docsBundle, docsOverlay.extraBundle);
-      docsOverlayJson = JSON.stringify(docsOverlay.manifest);
-      await writeFile(staging + '/docs-overlay.json', docsOverlayJson);
+      rawOverlayJson = JSON.stringify(docsOverlay.manifest);
     }
     const docsBundleJson = JSON.stringify(docsBundle);
-    await writeFile(staging + '/docs-bundle.json', docsBundleJson);
     const docsVersion = createHash('sha256')
       .update(docsBundleJson)
       .update('\0')
-      .update(docsOverlayJson)
+      .update(rawOverlayJson)
       .digest('hex')
       .slice(0, 12);
+    if (docsOverlay) {
+      await writeFile(
+        staging + '/docs-overlay.json',
+        JSON.stringify({ ...docsOverlay.manifest, docsVersion }),
+      );
+    }
+    await writeFile(staging + '/docs-bundle.json', docsBundleJson);
     await emitMachineReadableDocs({
       staging,
       basePrefix,

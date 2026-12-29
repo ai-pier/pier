@@ -87,7 +87,29 @@ export function rewriteStaticMarkdownUrl(rawUrl, ctx) {
   } = ctx;
 
   if (pathPart.startsWith('/')) {
-    if (basePrefix !== '/' && pathPart.startsWith(basePrefix)) {
+    const hasBasePrefix = basePrefix !== '/' && pathPart.startsWith(basePrefix);
+    const siteRel = hasBasePrefix ? pathPart.slice(basePrefix.length) : pathPart.slice(1);
+    const rootDocMatch = /^docs\/([a-z0-9]+(?:-[a-z0-9]+)*)(\.en)?\.md$/.exec(siteRel);
+    if (rootDocMatch) {
+      const slug = rootDocMatch[1];
+      const isEn = Boolean(rootDocMatch[2]);
+      if (Object.hasOwn(docsBundle, slug)) {
+        return `${formatStaticPath(basePrefix, `docs/${slug}${isEn ? '.en' : ''}.md`)}${suffix}`;
+      }
+      if (slug === 'integration' && !isEn && emitIntegrationAlias) {
+        return `${formatStaticPath(basePrefix, 'docs/integration.md')}${suffix}`;
+      }
+      if (builtinDocLookup) {
+        const slugFile = `${slug}${isEn ? '.en' : ''}.md`;
+        const builtinTarget =
+          builtinDocLookup.bySlugFile.get(slugFile) ??
+          builtinDocLookup.byRepoPath.get(`docs/${slugFile}`);
+        if (builtinTarget) {
+          return `${PUBLIC_REPO_BLOB_BASE}${builtinTarget.repoPath}${suffix}`;
+        }
+      }
+    }
+    if (hasBasePrefix) {
       return trimmed;
     }
     if (

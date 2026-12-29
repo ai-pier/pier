@@ -61,17 +61,73 @@ export function replaceUrlForHiddenDoc(base: string, locale: UiLocale, fallbackS
   }
 }
 
+export type ResolvedDocAction =
+  | { kind: 'doc'; slug: DocSlug }
+  | { kind: 'external'; href: string }
+  | { kind: 'none' };
+
+export function resolveDocActionTarget(
+  slug: DocSlug,
+  locale: UiLocale,
+  visibleDocBySlug?: ReadonlyMap<DocSlug, DocNavItem>,
+): ResolvedDocAction {
+  if (!visibleDocBySlug) return { kind: 'doc', slug };
+  const resolved = resolveDocSlugAlias(slug, visibleDocBySlug);
+  if (visibleDocBySlug.has(resolved)) {
+    return { kind: 'doc', slug };
+  }
+  const builtinTarget = docBySlug.get(resolveDocSlugAlias(slug, docBySlug));
+  const ghPath = builtinTarget?.githubPath?.[locale];
+  if (ghPath) {
+    return { kind: 'external', href: `https://github.com/ai-pier/pier/blob/main/${ghPath}` };
+  }
+  return { kind: 'none' };
+}
+
+export function formatOverlaySyncError({
+  isEn,
+  overlayStatus,
+  overlayError,
+  metaDocsVersion,
+  overlayDocsVersion,
+}: {
+  isEn: boolean;
+  overlayStatus: 'none' | 'loading' | 'ready' | 'error';
+  overlayError: string;
+  metaDocsVersion?: string;
+  overlayDocsVersion?: string;
+}): string {
+  if (overlayStatus === 'error') {
+    return isEn
+      ? `Documentation overlay failed to load (${overlayError || 'unavailable'}). Reload the page to synchronize site assets.`
+      : `文档覆盖配置加载失败（${overlayError || '不可用'}）。请刷新页面以同步最新站点资源。`;
+  }
+  if (overlayStatus === 'ready' && metaDocsVersion && overlayDocsVersion !== metaDocsVersion) {
+    return isEn
+      ? `Documentation overlay version mismatch (page ${metaDocsVersion} vs overlay ${overlayDocsVersion ?? 'legacy'}). Reload the page to load matching assets.`
+      : `文档覆盖配置版本与当前页面不一致（页面 ${metaDocsVersion} / 配置 ${overlayDocsVersion ?? '旧版本'}）。请刷新页面同步最新资源。`;
+  }
+  return '';
+}
+
 export function formatDocMismatchMessage({
   slug,
   isEn,
   overlayFailed,
   overlayError,
+  emptyContent = false,
 }: {
   slug: DocSlug;
   isEn: boolean;
   overlayFailed: boolean;
   overlayError: string;
+  emptyContent?: boolean;
 }): string {
+  if (emptyContent) {
+    return isEn
+      ? `Documentation content for "${slug}" is empty. Reload the page or check the site build.`
+      : `文档「${slug}」正文内容为空，请刷新页面重试或检查站点构建产物。`;
+  }
   if (overlayFailed) {
     return isEn
       ? `Documentation overlay failed to load (${overlayError || 'unavailable'}) and "${slug}" is missing from the loaded bundle. Reload the page to synchronize site assets.`

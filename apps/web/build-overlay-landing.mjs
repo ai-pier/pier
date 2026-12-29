@@ -57,7 +57,7 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function assertNoReservedKeys(value, field) {
+export function assertNoReservedKeys(value, field = 'manifest') {
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
       assertNoReservedKeys(value[i], `${field}[${i}]`);

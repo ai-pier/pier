@@ -2,6 +2,7 @@ import type { UiLocale } from '../i18n.tsx';
 import type { DocGroup, DocGroupId, DocSlug, QuickStartTab } from './catalog.ts';
 import {
   BUILTIN_DOC_SLUG_SET,
+  sanitizeDocsVersion,
   sanitizeHiddenDocSlugs,
   sanitizeLandingOverrides,
   type OverlayLandingOverrides,
@@ -124,6 +125,7 @@ export interface OverlayDemoChannelTab {
 }
 
 export interface DocsOverlayManifest {
+  docsVersion?: string;
   siteBadge?: Record<UiLocale, string>;
   imagesBaseUrl?: string;
   headerLinks?: OverlayExternalLink[];
@@ -483,6 +485,7 @@ function sanitizeTrustCardNotes(
 
 export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null {
   if (!isRecord(input)) return null;
+  const docsVersion = sanitizeDocsVersion(input.docsVersion);
   const siteBadge = readLocalizedText(input.siteBadge);
   const imagesBaseUrl = sanitizeImagesBaseUrl(input.imagesBaseUrl);
 
@@ -573,6 +576,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
   const landingOverrides = sanitizeLandingOverrides(input.landingOverrides, visibleDocSlugs);
 
   return {
+    ...(docsVersion ? { docsVersion } : {}),
     ...(siteBadge ? { siteBadge } : {}),
     ...(imagesBaseUrl ? { imagesBaseUrl } : {}),
     ...(headerLinks ? { headerLinks } : {}),

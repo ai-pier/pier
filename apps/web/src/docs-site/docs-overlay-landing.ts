@@ -64,6 +64,13 @@ export const BUILTIN_DOC_SLUG_SET: ReadonlySet<string> = new Set([
 
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const DOCS_VERSION_PATTERN = /^[a-z0-9_-]{4,64}$/i;
+
+export function sanitizeDocsVersion(input: unknown): string | undefined {
+  if (typeof input !== 'string') return undefined;
+  const trimmed = input.trim();
+  return DOCS_VERSION_PATTERN.test(trimmed) ? trimmed : undefined;
+}
 
 const BUILTIN_JOURNEY_CARD_IDS: ReadonlySet<string> = new Set(
   journeyCards.map((card) => card.id ?? card.slug),

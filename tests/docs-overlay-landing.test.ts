@@ -265,7 +265,34 @@ test('build-overlay loadDocsOverlay enforces strict fail-closed validation on ty
       ),
     /landingOverrides\.journeyCards\.wrong-id/,
   );
-  // Reserved prototype keys (__proto__, constructor, prototype)
+  // Root-level reserved prototype keys (__proto__, constructor, prototype) fail closed
+  for (const reserved of ['__proto__', 'constructor', 'prototype'] as const) {
+    await assert.rejects(
+      async () =>
+        loadDocsOverlay(
+          await writeCase(
+            `root-${reserved}`,
+            `{"${reserved}":{"polluted":true},"siteBadge":"Test"}`,
+          ),
+        ),
+      new RegExp(`manifest\\.${reserved}.*reserved prototype property name`),
+    );
+  }
+  // Empty / whitespace-only overlay markdown files fail closed at build time
+  await writeFile(join(dir, 'empty.md'), '   \n\t\n');
+  await assert.rejects(
+    async () =>
+      loadDocsOverlay(
+        await writeCase(
+          'empty-md',
+          JSON.stringify({
+            extraDocs: [{ slug: 'empty-doc', group: 'start', title: 'Empty', files: './empty.md' }],
+          }),
+        ),
+      ),
+    /must not be empty/,
+  );
+  // Reserved prototype keys (__proto__, constructor, prototype) in nested objects
   await assert.rejects(
     async () =>
       loadDocsOverlay(
@@ -337,16 +364,18 @@ test(
     const dir = await mkdtemp(join(tmpdir(), 'ai-pier-overlay-e2e-full-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
-    // Extra doc referencing both visible & hidden built-in docs via relative paths
+    // Extra doc referencing visible & hidden built-in docs via both relative & root-absolute paths
     await writeFile(
       join(dir, 'extra-guide.md'),
       [
         '# Extra Guide',
         '',
         '- Visible doc: [Multi Device](./multi-device.md)',
+        '- Visible root doc: [API](/docs/api.md)',
         '- Hidden ZH doc with anchor: [Tailscale](./zero-server-tailscale.md#setup)',
         '- Hidden EN doc: [Tailscale EN](./zero-server-tailscale.en.md)',
         '- Hidden plugins doc: [Plugins](../docs/plugins.md)',
+        '- Hidden root-absolute EN doc with anchor: [Plugins Root](/docs/plugins.en.md#intro)',
       ].join('\n'),
     );
 
@@ -413,6 +442,7 @@ test(
 
     const extraOut = await readFile(join(outDir, 'docs/extra-guide.md'), 'utf8');
     assert.ok(extraOut.includes('(/docs/multi-device.md)'));
+    assert.ok(extraOut.includes('(/docs/api.md)'));
     assert.ok(
       extraOut.includes(
         '(https://github.com/ai-pier/pier/blob/main/docs/zero-server-tailscale.md#setup)',
@@ -424,16 +454,28 @@ test(
       ),
     );
     assert.ok(extraOut.includes('(https://github.com/ai-pier/pier/blob/main/docs/plugins.md)'));
+    assert.ok(
+      extraOut.includes('(https://github.com/ai-pier/pier/blob/main/docs/plugins.en.md#intro)'),
+    );
 
+    const emittedOverlay = JSON.parse(
+      await readFile(join(outDir, 'docs-overlay.json'), 'utf8'),
+    ) as DocsOverlayManifest;
     const indexHtml = await readFile(join(outDir, 'index.html'), 'utf8');
     const versionMatch = /<meta name="pier-docs-version" content="([a-z0-9_-]+)" \/>/i.exec(
       indexHtml,
     );
     assert.ok(versionMatch?.[1], 'index.html must emit pier-docs-version meta tag');
     const expectedVersion = versionMatch[1];
+    assert.equal(
+      emittedOverlay.docsVersion,
+      expectedVersion,
+      'docs-overlay.json must carry the same-generation docsVersion fingerprint',
+    );
 
-    // P1-3 & P1-4: Real Chromium verification (normal + simulated overlay 404 / stale mismatch)
+    // P1-3 & P1-4: Real Chromium verification (normal + hidden CTA fallback + overlay 404/stale/empty-body)
     let overlayMode: 'normal' | '404' | 'stale' = 'normal';
+    let emptyBundleApi = false;
     const requestedUrls: string[] = [];
     const server = createServer(async (req, res) => {
       const rawUrl = req.url ?? '/';
@@ -447,6 +489,15 @@ test(
       if (urlPath === '/docs-overlay.json' && overlayMode === 'stale') {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ siteBadge: { zh: '旧缓存', en: 'Stale Cache' } }));
+        return;
+      }
+      if (urlPath === '/docs-bundle.json' && emptyBundleApi) {
+        const rawBundle = JSON.parse(
+          await readFile(join(outDir, 'docs-bundle.json'), 'utf8'),
+        ) as Record<string, { zh: string; en: string }>;
+        rawBundle.api = { zh: '   ', en: '   ' };
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(rawBundle));
         return;
       }
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
@@ -527,18 +578,60 @@ test(
     );
     assert.equal(await extCta.getAttribute('target'), '_blank');
 
-    // 4. Simulated overlay 404 + new bundle missing hidden doc -> explicit alert with reload button (never blank)
+    // 3b. Homepage cards, packageMatrix & BuildAde CTAs degrade hidden 'plugins' doc to canonical GitHub external link
+    await page.goto(`${baseUrl}/?lang=zh`, { waitUntil: 'networkidle' });
+    const pluginsJourney = page.getByTestId('journey-plugins');
+    await pluginsJourney.waitFor();
+    assert.equal(await pluginsJourney.evaluate((el) => el.tagName), 'A');
+    assert.equal(
+      await pluginsJourney.getAttribute('href'),
+      'https://github.com/ai-pier/pier/blob/main/docs/plugins.md',
+    );
+    assert.equal(await pluginsJourney.getAttribute('target'), '_blank');
+    const pkgPluginsLink = page.getByTestId('pkg-row-@ai-pier/plugin-matters').locator('a');
+    assert.equal(
+      await pkgPluginsLink.getAttribute('href'),
+      'https://github.com/ai-pier/pier/blob/main/docs/plugins.md',
+    );
+
+    await page.goto(`${baseUrl}/?lang=zh&view=build`, { waitUntil: 'networkidle' });
+    const buildPluginsCta = page.getByTestId('build-cta-plugins');
+    await buildPluginsCta.waitFor();
+    assert.equal(await buildPluginsCta.evaluate((el) => el.tagName), 'A');
+    assert.equal(
+      await buildPluginsCta.getAttribute('href'),
+      'https://github.com/ai-pier/pier/blob/main/docs/plugins.md',
+    );
+    assert.equal(await buildPluginsCta.getAttribute('target'), '_blank');
+    const buildPathDocCta = page.getByTestId('ade-path-doc-workspace-view');
+    assert.equal(await buildPathDocCta.evaluate((el) => el.tagName), 'A');
+    assert.equal(
+      await buildPathDocCta.getAttribute('href'),
+      'https://github.com/ai-pier/pier/blob/main/docs/plugins.md',
+    );
+
+    // 4. Simulated overlay 404 or stale version mismatch -> ALL #docs/* routes (api, extra-guide, hidden) show alert
     await page.close();
     for (const mode of ['404', 'stale'] as const) {
       overlayMode = mode;
-      const mismatchPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-      await mismatchPage.goto(`${baseUrl}/?lang=zh#docs/zero-server-tailscale`, {
-        waitUntil: 'networkidle',
-      });
-      await mismatchPage.getByTestId('docs-asset-error').waitFor();
-      await mismatchPage.getByTestId('docs-reload-btn').waitFor();
-      assert.equal(await mismatchPage.locator('.docs-prose').count(), 0);
-      await mismatchPage.close();
+      for (const hash of ['#docs/api', '#docs/extra-guide', '#docs/zero-server-tailscale']) {
+        const mismatchPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+        await mismatchPage.goto(`${baseUrl}/?lang=zh${hash}`, { waitUntil: 'networkidle' });
+        await mismatchPage.getByTestId('docs-asset-error').waitFor();
+        await mismatchPage.getByTestId('docs-reload-btn').waitFor();
+        assert.equal(await mismatchPage.locator('.docs-prose').count(), 0);
+        await mismatchPage.close();
+      }
     }
+
+    // 5. Runtime empty/whitespace markdown body shows explicit alert instead of blank 0-char prose
+    overlayMode = 'normal';
+    emptyBundleApi = true;
+    const emptyBodyPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await emptyBodyPage.goto(`${baseUrl}/?lang=zh#docs/api`, { waitUntil: 'networkidle' });
+    await emptyBodyPage.getByTestId('docs-asset-error').waitFor();
+    await emptyBodyPage.getByTestId('docs-reload-btn').waitFor();
+    assert.equal(await emptyBodyPage.locator('.docs-prose').count(), 0);
+    await emptyBodyPage.close();
   },
 );
