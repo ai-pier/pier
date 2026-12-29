@@ -2117,6 +2117,8 @@ test('R6b P1 (SQLite + PGlite): SQL NOT EXISTS atomically blocks claiming supers
       createProposal: (i) => store.createProposal(i),
       createAutoProposalIfEligible: (i, o) => store.createAutoProposalIfEligible(i, o),
       updateProposal: (id, p) => store.updateProposal(id, p),
+      snoozeProposal: (id, i) => store.snoozeProposal(id, i),
+      skipProposal: (id, i) => store.skipProposal(id, i),
       async claimProposalForExecution(id, expectedStatuses, options) {
         if (!injectedConcurrentNewer && id === raceOldId) {
           injectedConcurrentNewer = true;
@@ -2188,4 +2190,374 @@ test('R6b P1 (SQLite + PGlite): SQL NOT EXISTS atomically blocks claiming supers
 
   await runR6bSuite('sqlite', sqliteStore);
   await runR6bSuite('pglite', pgStore);
+});
+
+test('R7 P1-1 & P1-2 (SQLite + PGlite): outer NOT EXISTS blocks superseded failed/reminded/snoozed claims (409, no 2067/23505) and atomic snooze/skip reject delayed resurrection', async (t) => {
+  const { executeSuccessionProposal } = await import('../src/engine-executor.ts');
+
+  async function runR7Suite(label: string, store: SuccessionStoreLike) {
+    const sameTs = '2026-12-29T12:00:00.000Z';
+    let execCalls = 0;
+    const host = {
+      stateDir: '/tmp',
+      options: {},
+      log() {},
+      notifyWorkspaceChange() {},
+      emitPluginEvent() {},
+      async executeSessionSuccession() {
+        execCalls += 1;
+        throw new Error('superseded or resurrected proposal must never execute');
+      },
+    } as unknown as PierPluginServerHost;
+
+    // --- (1) Historical failed proposal superseded by a newer ACTIVE reminded proposal ---
+    // Direct CAS MUST return undefined (no 2067 / 23505 unique error!) and executor MUST throw 409!
+    const oldFailActiveId = randomUUID();
+    const oldFailActiveReqId = randomUUID();
+    await store.createProposal({
+      id: oldFailActiveId,
+      sessionId: 'r7-fail-active',
+      groupId: 'g-r7',
+      groupTitle: 'R7',
+      reason: 'auto_retirement',
+      triggeredReasons: ['old fail'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: oldFailActiveReqId,
+      createdAt: sameTs,
+    });
+    const oldFailActive = (await store.updateProposal(oldFailActiveId, {
+      status: 'failed',
+      errorCode: 'create_unsupported',
+      errorMessage: 'old failure',
+      failureCount: 1,
+      completedAt: sameTs,
+      updatedAt: sameTs,
+    }))!;
+    await store.createProposal({
+      id: randomUUID(),
+      sessionId: 'r7-fail-active',
+      groupId: 'g-r7',
+      groupTitle: 'R7',
+      reason: 'manual',
+      triggeredReasons: ['newer active'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: randomUUID(),
+      createdAt: sameTs,
+    });
+    assert.equal(
+      await store.claimProposalForExecution(oldFailActiveId, ['failed'], {
+        expectedExecutionRequestId: oldFailActiveReqId,
+        resetExecutionRequestId: randomUUID(),
+      }),
+      undefined,
+      `[${label}] superseded failed proposal with newer active row must return undefined without throwing 2067/23505`,
+    );
+    await assert.rejects(
+      () =>
+        executeSuccessionProposal(
+          {
+            store,
+            host,
+            now: () => Date.parse(sameTs),
+            executingIds: new Set(),
+            armNextTimer: async () => {},
+          },
+          oldFailActive,
+          { distillBeforeCutover: false, distillTimeoutMs: 5_000 },
+        ),
+      (err: unknown) =>
+        err instanceof PierError && err.status === 409 && err.code === 'invalid_proposal_state',
+      `[${label}] executing failed proposal superseded by newer active must throw 409`,
+    );
+    assert.equal(
+      (await store.getProposal(oldFailActiveId))?.executionRequestId,
+      oldFailActiveReqId,
+      `[${label}] superseded failed proposal must not rotate executionRequestId`,
+    );
+
+    // --- (2) Historical failed proposal superseded by newer failed/delivery_unknown OR skipped ---
+    for (const newerCase of ['delivery_unknown', 'skipped'] as const) {
+      const sid = `r7-fail-vs-${newerCase}`;
+      const oldId = randomUUID();
+      const oldReqId = randomUUID();
+      await store.createProposal({
+        id: oldId,
+        sessionId: sid,
+        groupId: 'g-r7',
+        groupTitle: 'R7',
+        reason: 'auto_retirement',
+        triggeredReasons: ['old fail'],
+        remindedAt: sameTs,
+        autoExecuteAt: sameTs,
+        executionRequestId: oldReqId,
+        createdAt: sameTs,
+      });
+      const oldFail = (await store.updateProposal(oldId, {
+        status: 'failed',
+        errorCode: 'create_unsupported',
+        failureCount: 1,
+        completedAt: sameTs,
+        updatedAt: sameTs,
+      }))!;
+      const newerId = randomUUID();
+      await store.createProposal({
+        id: newerId,
+        sessionId: sid,
+        groupId: 'g-r7',
+        groupTitle: 'R7',
+        reason: 'manual',
+        triggeredReasons: ['newer'],
+        remindedAt: sameTs,
+        autoExecuteAt: sameTs,
+        executionRequestId: randomUUID(),
+        createdAt: sameTs,
+      });
+      await store.updateProposal(
+        newerId,
+        newerCase === 'delivery_unknown'
+          ? {
+              status: 'failed',
+              errorCode: 'delivery_unknown',
+              failureCount: 1,
+              completedAt: sameTs,
+              updatedAt: sameTs,
+            }
+          : {
+              status: 'skipped',
+              completedAt: sameTs,
+              updatedAt: sameTs,
+            },
+      );
+      assert.equal(
+        await store.claimProposalForExecution(oldId, ['failed'], {
+          expectedExecutionRequestId: oldReqId,
+          resetExecutionRequestId: randomUUID(),
+        }),
+        undefined,
+        `[${label}] superseded failed proposal vs ${newerCase} must return undefined on direct CAS`,
+      );
+      await assert.rejects(
+        () =>
+          executeSuccessionProposal(
+            {
+              store,
+              host,
+              now: () => Date.parse(sameTs),
+              executingIds: new Set(),
+              armNextTimer: async () => {},
+            },
+            oldFail,
+            { distillBeforeCutover: false, distillTimeoutMs: 5_000 },
+          ),
+        (err: unknown) =>
+          err instanceof PierError && err.status === 409 && err.code === 'invalid_proposal_state',
+        `[${label}] executing failed proposal superseded by ${newerCase} must throw 409`,
+      );
+      assert.equal(
+        (await store.getProposal(oldId))?.executionRequestId,
+        oldReqId,
+        `[${label}] superseded failed vs ${newerCase} must not rotate executionRequestId`,
+      );
+    }
+
+    // --- (3) P1-2: Delayed snooze after concurrent skip + newer unsettled proposal MUST NOT resurrect ---
+    const snoozeOldId = randomUUID();
+    await store.createProposal({
+      id: snoozeOldId,
+      sessionId: 'r7-snooze-race',
+      groupId: 'g-r7',
+      groupTitle: 'R7',
+      reason: 'auto_retirement',
+      triggeredReasons: ['old'],
+      remindedAt: sameTs,
+      autoExecuteAt: sameTs,
+      executionRequestId: randomUUID(),
+      createdAt: sameTs,
+    });
+    let injectedRaceOnSnooze = false;
+    const snoozeRacingStore: SuccessionStoreLike = {
+      close: () => store.close(),
+      getPolicy: () => store.getPolicy(),
+      updatePolicy: (p) => store.updatePolicy(p),
+      getProposal: (id) => store.getProposal(id),
+      getActiveProposalForSession: (sid) => store.getActiveProposalForSession(sid),
+      listProposals: (f) => store.listProposals(f),
+      createProposal: (i) => store.createProposal(i),
+      createAutoProposalIfEligible: (i, o) => store.createAutoProposalIfEligible(i, o),
+      updateProposal: (id, p) => store.updateProposal(id, p),
+      claimProposalForExecution: (id, s, o) => store.claimProposalForExecution(id, s, o),
+      skipProposal: (id, i) => store.skipProposal(id, i),
+      async snoozeProposal(id, input) {
+        if (!injectedRaceOnSnooze && id === snoozeOldId) {
+          injectedRaceOnSnooze = true;
+          // Concurrently skip old proposal & create a newer unsettled delivery_unknown proposal
+          await store.skipProposal(snoozeOldId, { nowIso: sameTs });
+          const newerUnsettledId = randomUUID();
+          await store.createProposal({
+            id: newerUnsettledId,
+            sessionId: 'r7-snooze-race',
+            groupId: 'g-r7',
+            groupTitle: 'R7',
+            reason: 'manual',
+            triggeredReasons: ['newer'],
+            remindedAt: sameTs,
+            autoExecuteAt: sameTs,
+            executionRequestId: randomUUID(),
+            createdAt: sameTs,
+          });
+          await store.updateProposal(newerUnsettledId, {
+            status: 'failed',
+            errorCode: 'delivery_unknown',
+            failureCount: 1,
+            completedAt: sameTs,
+            updatedAt: sameTs,
+          });
+        }
+        return store.snoozeProposal(id, input);
+      },
+    };
+    const raceEngine = new SuccessionEngine(snoozeRacingStore, host, {
+      sweepIntervalMs: 0,
+      now: () => Date.parse(sameTs),
+    });
+    await assert.rejects(
+      () => raceEngine.snoozeProposal(snoozeOldId, 120),
+      (err: unknown) =>
+        err instanceof PierError && err.status === 409 && err.code === 'invalid_proposal_state',
+      `[${label}] delayed snooze after concurrent skip + newer proposal must throw 409`,
+    );
+    assert.equal(
+      (await store.getProposal(snoozeOldId))?.status,
+      'skipped',
+      `[${label}] old proposal must remain skipped and never be resurrected to snoozed`,
+    );
+    // Delayed skip on a superseded proposal is also rejected with 409
+    await assert.rejects(
+      () => raceEngine.skipProposal(snoozeOldId),
+      (err: unknown) =>
+        err instanceof PierError && err.status === 409 && err.code === 'invalid_proposal_state',
+      `[${label}] skip on superseded historical proposal must throw 409`,
+    );
+    raceEngine.close();
+
+    // --- (4) Historical reminded/snoozed superseded by newer same-ms proposal (concurrent before CAS) ---
+    for (const activeStatus of ['reminded', 'snoozed'] as const) {
+      const sid = `r7-old-${activeStatus}`;
+      const oldId = randomUUID();
+      const oldReqId = randomUUID();
+      await store.createProposal({
+        id: oldId,
+        sessionId: sid,
+        groupId: 'g-r7',
+        groupTitle: 'R7',
+        reason: 'auto_retirement',
+        triggeredReasons: ['old active'],
+        remindedAt: sameTs,
+        autoExecuteAt: sameTs,
+        executionRequestId: oldReqId,
+        createdAt: sameTs,
+      });
+      const oldProp =
+        activeStatus === 'snoozed'
+          ? (await store.snoozeProposal(oldId, {
+              snoozedUntil: '2026-12-29T13:00:00.000Z',
+              nowIso: sameTs,
+            }))!
+          : (await store.getProposal(oldId))!;
+      let injectedNewer = false;
+      const activeRaceStore: SuccessionStoreLike = {
+        close: () => store.close(),
+        getPolicy: () => store.getPolicy(),
+        updatePolicy: (p) => store.updatePolicy(p),
+        getProposal: (id) => store.getProposal(id),
+        getActiveProposalForSession: (s) => store.getActiveProposalForSession(s),
+        listProposals: (f) => store.listProposals(f),
+        createProposal: (i) => store.createProposal(i),
+        createAutoProposalIfEligible: (i, o) => store.createAutoProposalIfEligible(i, o),
+        updateProposal: (id, p) => store.updateProposal(id, p),
+        snoozeProposal: (id, i) => store.snoozeProposal(id, i),
+        skipProposal: (id, i) => store.skipProposal(id, i),
+        async claimProposalForExecution(id, expectedStatuses, options) {
+          if (!injectedNewer && id === oldId) {
+            injectedNewer = true;
+            // Supersede old active row with a newer same-ms terminal row (simulating concurrent lifecycle advance)
+            await store.updateProposal(oldId, { status: 'cancelled', completedAt: sameTs });
+            const newerId = randomUUID();
+            await store.createProposal({
+              id: newerId,
+              sessionId: sid,
+              groupId: 'g-r7',
+              groupTitle: 'R7',
+              reason: 'manual',
+              triggeredReasons: ['newer'],
+              remindedAt: sameTs,
+              autoExecuteAt: sameTs,
+              executionRequestId: randomUUID(),
+              createdAt: sameTs,
+            });
+            // Restore old row back to activeStatus ONLY if no unique conflict? No: put newer row in failed
+            // and restore old row to activeStatus so oldId is literally activeStatus with a newer (sameTs, higher seq) row!
+            await store.updateProposal(newerId, {
+              status: 'failed',
+              errorCode: 'delivery_unknown',
+              failureCount: 1,
+              completedAt: sameTs,
+              updatedAt: sameTs,
+            });
+            await store.updateProposal(oldId, { status: activeStatus, completedAt: null });
+            // Verify direct CAS itself returns undefined due to outer NOT EXISTS!
+            const directRes = await store.claimProposalForExecution(id, expectedStatuses, options);
+            assert.equal(
+              directRes,
+              undefined,
+              `[${label}] direct CAS on superseded ${activeStatus} must return undefined`,
+            );
+            return directRes;
+          }
+          return store.claimProposalForExecution(id, expectedStatuses, options);
+        },
+      };
+      await assert.rejects(
+        () =>
+          executeSuccessionProposal(
+            {
+              store: activeRaceStore,
+              host,
+              now: () => Date.parse(sameTs),
+              executingIds: new Set(),
+              armNextTimer: async () => {},
+            },
+            oldProp,
+            { distillBeforeCutover: false, distillTimeoutMs: 5_000 },
+          ),
+        (err: unknown) =>
+          err instanceof PierError && err.status === 409 && err.code === 'invalid_proposal_state',
+        `[${label}] superseded ${activeStatus} proposal must throw 409 on execution`,
+      );
+    }
+
+    assert.equal(
+      execCalls,
+      0,
+      `[${label}] zero executions across all superseded/resurrection attempts`,
+    );
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r7-'));
+  const sqliteStore = new SqliteSuccessionStore(dir);
+  const pg = new PGlite();
+  const pgStore = new PostgresSuccessionStore(createPgliteDb(pg));
+  await pgStore.init();
+
+  t.after(async () => {
+    sqliteStore.close();
+    await pgStore.close();
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await runR7Suite('sqlite', sqliteStore);
+  await runR7Suite('pglite', pgStore);
 });

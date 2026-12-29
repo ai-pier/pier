@@ -11,7 +11,9 @@ import {
   type SuccessionProposalStatus,
 } from './model.ts';
 import {
+  isActiveProposalUniqueViolation,
   isResumableFailedProposal,
+  latestProposalNotExistsSql,
   mapProposalRow,
   mergePolicyPatch,
   parseJsonSafe,
@@ -494,50 +496,87 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
     const placeholders = expectedStatuses.map(() => '?').join(', ');
     const resetReqId = options?.resetExecutionRequestId ?? null;
     const expectedReqId = options?.expectedExecutionRequestId ?? null;
+    try {
+      const row = this.db
+        .prepare(
+          `UPDATE succession_proposals
+           SET status = 'executing',
+               execution_request_id = CASE
+                 WHEN status = 'failed'
+                   AND to_session_id IS NULL
+                   AND COALESCE(error_code, '') <> 'delivery_unknown'
+                   AND ? IS NOT NULL
+                 THEN ?
+                 ELSE execution_request_id
+               END,
+               updated_at = ?
+           WHERE id = ?
+             AND status IN (${placeholders})
+             AND (
+               status <> 'skipped'
+               OR to_session_id IS NOT NULL
+               OR COALESCE(error_code, '') = 'delivery_unknown'
+             )
+             AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
+             AND (? IS NULL OR execution_request_id = ?)
+           RETURNING *`,
+        )
+        .get(
+          resetReqId,
+          resetReqId,
+          now,
+          id,
+          ...expectedStatuses,
+          expectedReqId,
+          expectedReqId,
+        ) as unknown as ProposalRow | undefined;
+      return row ? mapProposalRow(row) : undefined;
+    } catch (error) {
+      if (isActiveProposalUniqueViolation(error)) return undefined;
+      throw error;
+    }
+  }
+
+  snoozeProposal(
+    id: string,
+    input: { snoozedUntil: string; nowIso?: string },
+  ): SuccessionProposal | undefined {
+    const now = input.nowIso ?? new Date().toISOString();
+    try {
+      const row = this.db
+        .prepare(
+          `UPDATE succession_proposals
+           SET status = 'snoozed',
+               snoozed_until = ?,
+               auto_execute_at = CASE WHEN auto_execute_at IS NOT NULL THEN ? ELSE NULL END,
+               updated_at = ?
+           WHERE id = ?
+             AND status IN ('reminded', 'snoozed')
+             AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
+           RETURNING *`,
+        )
+        .get(input.snoozedUntil, input.snoozedUntil, now, id) as unknown as ProposalRow | undefined;
+      return row ? mapProposalRow(row) : undefined;
+    } catch (error) {
+      if (isActiveProposalUniqueViolation(error)) return undefined;
+      throw error;
+    }
+  }
+
+  skipProposal(id: string, input?: { nowIso?: string }): SuccessionProposal | undefined {
+    const now = input?.nowIso ?? new Date().toISOString();
     const row = this.db
       .prepare(
         `UPDATE succession_proposals
-         SET status = 'executing',
-             execution_request_id = CASE
-               WHEN status = 'failed'
-                 AND to_session_id IS NULL
-                 AND COALESCE(error_code, '') <> 'delivery_unknown'
-                 AND ? IS NOT NULL
-               THEN ?
-               ELSE execution_request_id
-             END,
-             updated_at = ?
+         SET status = 'skipped',
+             updated_at = ?,
+             completed_at = COALESCE(completed_at, ?)
          WHERE id = ?
-           AND status IN (${placeholders})
-           AND (
-             status <> 'skipped'
-             OR (
-               (to_session_id IS NOT NULL OR COALESCE(error_code, '') = 'delivery_unknown')
-               AND NOT EXISTS (
-                 SELECT 1 FROM succession_proposals AS newer
-                 WHERE newer.session_id = succession_proposals.session_id
-                   AND (
-                     newer.created_at > succession_proposals.created_at
-                     OR (
-                       newer.created_at = succession_proposals.created_at
-                       AND newer.seq > succession_proposals.seq
-                     )
-                   )
-               )
-             )
-           )
-           AND (? IS NULL OR execution_request_id = ?)
+           AND status IN ('reminded', 'snoozed', 'failed', 'skipped')
+           AND ${latestProposalNotExistsSql('succession_proposals', 'succession_proposals')}
          RETURNING *`,
       )
-      .get(
-        resetReqId,
-        resetReqId,
-        now,
-        id,
-        ...expectedStatuses,
-        expectedReqId,
-        expectedReqId,
-      ) as unknown as ProposalRow | undefined;
+      .get(now, now, id) as unknown as ProposalRow | undefined;
     return row ? mapProposalRow(row) : undefined;
   }
 }

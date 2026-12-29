@@ -91,29 +91,19 @@ export async function executeSuccessionProposal(
   if (executingIds.has(proposal.id)) {
     return (await store.getProposal(proposal.id)) ?? proposal;
   }
-  if (proposal.status === 'skipped' || proposal.status === 'failed') {
-    if (proposal.status === 'skipped' && !isManuallyResumableProposal(proposal)) {
-      throw new PierError('invalid_proposal_state', '已跳过的普通换代提案无法直接执行。', 409);
-    }
-    const [latest] = await store.listProposals({ sessionId: proposal.sessionId, limit: 1 });
-    if (
-      latest &&
-      latest.id !== proposal.id &&
-      (proposal.status === 'skipped' ||
-        latest.status === 'reminded' ||
-        latest.status === 'snoozed' ||
-        latest.status === 'executing' ||
-        isManuallyResumableProposal(latest))
-    ) {
-      throw new PierError(
-        'invalid_proposal_state',
-        '存在更新的活跃或未核销提案，无法执行历史提案。',
-        409,
-      );
-    }
+  if (proposal.status === 'skipped' && !isManuallyResumableProposal(proposal)) {
+    throw new PierError('invalid_proposal_state', '已跳过的普通换代提案无法直接执行。', 409);
   }
-  // CAS claim against both live DB status and the snapshot's executionRequestId:
+  const [latestBeforeClaim] = await store.listProposals({
+    sessionId: proposal.sessionId,
+    limit: 1,
+  });
+  if (latestBeforeClaim && latestBeforeClaim.id !== proposal.id) {
+    throw new PierError('invalid_proposal_state', '存在更新的提案，无法执行历史提案。', 409);
+  }
+  // CAS claim against live DB status, outer NOT EXISTS latest guard, and executionRequestId:
   // - Stale 'reminded'/'snoozed' snapshots can NEVER claim a row that already transitioned to 'failed'.
+  // - Superseded proposals of ANY status ('reminded'/'snoozed'/'failed'/'skipped') can NEVER be claimed.
   // - Manual resume of a 'skipped' proposal carrying an unsettled creation fact claims strictly 'skipped'
   //   without rotating executionRequestId.
   // - Explicit retries of a 'failed' proposal rotate executionRequestId in SQL ONLY when to_session_id IS NULL
@@ -130,26 +120,12 @@ export async function executeSuccessionProposal(
     ...(proposal.status === 'failed' && { resetExecutionRequestId: randomUUID() }),
   });
   if (!claimed) {
-    if (proposal.status === 'skipped' || proposal.status === 'failed') {
-      const [latestAfterClaim] = await store.listProposals({
-        sessionId: proposal.sessionId,
-        limit: 1,
-      });
-      if (
-        latestAfterClaim &&
-        latestAfterClaim.id !== proposal.id &&
-        (proposal.status === 'skipped' ||
-          latestAfterClaim.status === 'reminded' ||
-          latestAfterClaim.status === 'snoozed' ||
-          latestAfterClaim.status === 'executing' ||
-          isManuallyResumableProposal(latestAfterClaim))
-      ) {
-        throw new PierError(
-          'invalid_proposal_state',
-          '存在更新的活跃或未核销提案，无法执行历史提案。',
-          409,
-        );
-      }
+    const [latestAfterClaim] = await store.listProposals({
+      sessionId: proposal.sessionId,
+      limit: 1,
+    });
+    if (latestAfterClaim && latestAfterClaim.id !== proposal.id) {
+      throw new PierError('invalid_proposal_state', '存在更新的提案，无法执行历史提案。', 409);
     }
     return (await store.getProposal(proposal.id)) ?? proposal;
   }

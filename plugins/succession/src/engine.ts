@@ -519,24 +519,21 @@ export class SuccessionEngine {
     if (!existing) {
       throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
     }
-    if (existing.status !== 'reminded' && existing.status !== 'snoozed') {
-      throw new PierError(
-        'invalid_proposal_state',
-        `当前提案状态为 ${existing.status}，无法暂缓。`,
-        409,
-      );
-    }
     const policy = await this.store.getPolicy();
     const durationMin = minutes ?? policy.snoozeDefaultMinutes;
     const nowMs = this.now();
     const untilIso = new Date(nowMs + durationMin * 60_000).toISOString();
-    const updated = await this.store.updateProposal(proposalId, {
-      status: 'snoozed',
+    const updated = await this.store.snoozeProposal(proposalId, {
       snoozedUntil: untilIso,
-      autoExecuteAt: existing.autoExecuteAt ? untilIso : null,
-      updatedAt: new Date(nowMs).toISOString(),
+      nowIso: new Date(nowMs).toISOString(),
     });
-    if (!updated) throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
+    if (!updated) {
+      throw new PierError(
+        'invalid_proposal_state',
+        '当前提案状态已变更或已被新提案替代，无法暂缓。',
+        409,
+      );
+    }
     this.host.notifyWorkspaceChange();
     await this.armNextTimer();
     return updated;
@@ -547,20 +544,16 @@ export class SuccessionEngine {
     if (!existing) {
       throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
     }
-    if (existing.status === 'completed' || existing.status === 'executing') {
+    const updated = await this.store.skipProposal(proposalId, {
+      nowIso: new Date(this.now()).toISOString(),
+    });
+    if (!updated) {
       throw new PierError(
         'invalid_proposal_state',
-        `当前提案状态为 ${existing.status}，无法跳过。`,
+        '当前提案状态已变更或已被新提案替代，无法跳过。',
         409,
       );
     }
-    const nowIso = new Date(this.now()).toISOString();
-    const updated = await this.store.updateProposal(proposalId, {
-      status: 'skipped',
-      updatedAt: nowIso,
-      completedAt: nowIso,
-    });
-    if (!updated) throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
     this.host.notifyWorkspaceChange();
     await this.armNextTimer();
     return updated;

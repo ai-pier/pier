@@ -138,6 +138,46 @@ export function isManuallyResumableProposal(
   return hasUnsettledCreationFact(proposal);
 }
 
+/**
+ * Detect unique-constraint collisions specifically on `idx_succession_proposals_one_active_per_session`
+ * (SQLite errcode 2067 / PostgreSQL SQLSTATE 23505) so concurrent CAS/snooze racers convert cleanly
+ * into CAS misses (`undefined`) instead of leaking raw database errors.
+ */
+export function isActiveProposalUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const rec = error as {
+    code?: unknown;
+    errcode?: unknown;
+    constraint?: unknown;
+    message?: unknown;
+  };
+  const isPgUnique = rec.code === '23505';
+  const isSqliteUnique = rec.errcode === 2067 || rec.code === 'ERR_SQLITE_CONSTRAINT_UNIQUE';
+  if (!isPgUnique && !isSqliteUnique) return false;
+  const constraint = typeof rec.constraint === 'string' ? rec.constraint : '';
+  const message = typeof rec.message === 'string' ? rec.message : '';
+  return (
+    constraint.includes('idx_succession_proposals_one_active_per_session') ||
+    message.includes('idx_succession_proposals_one_active_per_session') ||
+    message.includes('succession_proposals.session_id')
+  );
+}
+
+/**
+ * Single source of truth for the correlated `NOT EXISTS` predicate asserting that
+ * `targetAlias` is the latest proposal for its `session_id` by `(created_at, seq)`.
+ */
+export function latestProposalNotExistsSql(tableExpr: string, targetAlias: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM ${tableExpr} AS newer
+    WHERE newer.session_id = ${targetAlias}.session_id
+      AND (
+        newer.created_at > ${targetAlias}.created_at
+        OR (newer.created_at = ${targetAlias}.created_at AND newer.seq > ${targetAlias}.seq)
+      )
+  )`;
+}
+
 export function mapProposalRow(row: ProposalRow): SuccessionProposal {
   const failureCount =
     row.failure_count !== null && row.failure_count !== undefined

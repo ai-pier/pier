@@ -106,4 +106,20 @@ export interface SuccessionStoreLike {
     expectedStatuses: readonly SuccessionProposalStatus[],
     options?: ClaimProposalOptions,
   ): MaybePromise<SuccessionProposal | undefined>;
+  /**
+   * Atomically snooze a proposal ONLY when it is currently in ('reminded', 'snoozed')
+   * AND is the latest proposal by (created_at, seq) for its session.
+   */
+  snoozeProposal(
+    id: string,
+    input: { snoozedUntil: string; nowIso?: string },
+  ): MaybePromise<SuccessionProposal | undefined>;
+  /**
+   * Atomically mark a proposal as 'skipped' ONLY when it is currently in
+   * ('reminded', 'snoozed', 'failed', 'skipped') AND is the latest proposal for its session.
+   */
+  skipProposal(
+    id: string,
+    input?: { nowIso?: string },
+  ): MaybePromise<SuccessionProposal | undefined>;
 }

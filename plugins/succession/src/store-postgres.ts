@@ -10,7 +10,9 @@ import {
   type SuccessionProposalStatus,
 } from './model.ts';
 import {
+  isActiveProposalUniqueViolation,
   isResumableFailedProposal,
+  latestProposalNotExistsSql,
   mapProposalRow,
   mergePolicyPatch,
   type ProposalRow,
@@ -476,37 +478,78 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
     const now = options?.nowIso ?? new Date().toISOString();
     const resetReqId = options?.resetExecutionRequestId ?? null;
     const expectedReqId = options?.expectedExecutionRequestId ?? null;
+    try {
+      const res = await this.db.query<ProposalRow>(
+        `UPDATE ${this.proposalsTable} AS target
+         SET status = 'executing',
+             execution_request_id = CASE
+               WHEN target.status = 'failed'
+                 AND target.to_session_id IS NULL
+                 AND COALESCE(target.error_code, '') <> 'delivery_unknown'
+                 AND $1::text IS NOT NULL
+               THEN $1::text
+               ELSE target.execution_request_id
+             END,
+             updated_at = $2
+         WHERE target.id = $3
+           AND target.status = ANY($4::text[])
+           AND (
+             target.status <> 'skipped'
+             OR target.to_session_id IS NOT NULL
+             OR COALESCE(target.error_code, '') = 'delivery_unknown'
+           )
+           AND ${latestProposalNotExistsSql(this.proposalsTable, 'target')}
+           AND ($5::text IS NULL OR target.execution_request_id = $5::text)
+         RETURNING *`,
+        [resetReqId, now, id, [...expectedStatuses], expectedReqId],
+      );
+      return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
+    } catch (error) {
+      if (isActiveProposalUniqueViolation(error)) return undefined;
+      throw error;
+    }
+  }
+
+  async snoozeProposal(
+    id: string,
+    input: { snoozedUntil: string; nowIso?: string },
+  ): Promise<SuccessionProposal | undefined> {
+    const now = input.nowIso ?? new Date().toISOString();
+    try {
+      const res = await this.db.query<ProposalRow>(
+        `UPDATE ${this.proposalsTable} AS target
+         SET status = 'snoozed',
+             snoozed_until = $1,
+             auto_execute_at = CASE WHEN target.auto_execute_at IS NOT NULL THEN $1 ELSE NULL END,
+             updated_at = $2
+         WHERE target.id = $3
+           AND target.status IN ('reminded', 'snoozed')
+           AND ${latestProposalNotExistsSql(this.proposalsTable, 'target')}
+         RETURNING *`,
+        [input.snoozedUntil, now, id],
+      );
+      return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
+    } catch (error) {
+      if (isActiveProposalUniqueViolation(error)) return undefined;
+      throw error;
+    }
+  }
+
+  async skipProposal(
+    id: string,
+    input?: { nowIso?: string },
+  ): Promise<SuccessionProposal | undefined> {
+    const now = input?.nowIso ?? new Date().toISOString();
     const res = await this.db.query<ProposalRow>(
       `UPDATE ${this.proposalsTable} AS target
-       SET status = 'executing',
-           execution_request_id = CASE
-             WHEN target.status = 'failed'
-               AND target.to_session_id IS NULL
-               AND COALESCE(target.error_code, '') <> 'delivery_unknown'
-               AND $1::text IS NOT NULL
-             THEN $1::text
-             ELSE target.execution_request_id
-           END,
-           updated_at = $2
-       WHERE target.id = $3
-         AND target.status = ANY($4::text[])
-         AND (
-           target.status <> 'skipped'
-           OR (
-             (target.to_session_id IS NOT NULL OR COALESCE(target.error_code, '') = 'delivery_unknown')
-             AND NOT EXISTS (
-               SELECT 1 FROM ${this.proposalsTable} AS newer
-               WHERE newer.session_id = target.session_id
-                 AND (
-                   newer.created_at > target.created_at
-                   OR (newer.created_at = target.created_at AND newer.seq > target.seq)
-                 )
-             )
-           )
-         )
-         AND ($5::text IS NULL OR target.execution_request_id = $5::text)
+       SET status = 'skipped',
+           updated_at = $1,
+           completed_at = COALESCE(target.completed_at, $1)
+       WHERE target.id = $2
+         AND target.status IN ('reminded', 'snoozed', 'failed', 'skipped')
+         AND ${latestProposalNotExistsSql(this.proposalsTable, 'target')}
        RETURNING *`,
-      [resetReqId, now, id, [...expectedStatuses], expectedReqId],
+      [now, id],
     );
     return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
   }
