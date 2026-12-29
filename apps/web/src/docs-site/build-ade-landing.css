@@ -116,6 +116,11 @@
 .hero-copy-btn.is-copy-error {
   border-color: var(--tone-danger-border);
   background: var(--tone-danger-bg);
+  color: #b91c1c;
+}
+
+[data-theme='dark'] .ade-llms-btn.is-copy-error,
+[data-theme='dark'] .hero-copy-btn.is-copy-error {
   color: var(--tone-danger);
 }
 

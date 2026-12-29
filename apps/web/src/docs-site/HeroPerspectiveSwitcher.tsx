@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { UiLocale } from '../i18n.tsx';
 import { PERSPECTIVE_TABS, type LandingPerspective } from './build-ade-data.ts';
 import { syncUrlSearchParam } from './docs-browser-utils.ts';
@@ -21,22 +21,16 @@ export function HeroPerspectiveSwitcher({
   onSelect: (next: LandingPerspective) => void;
 }) {
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [urlSyncError, setUrlSyncError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const onPopState = () => {
-      setUrlSyncError(null);
-      onSelect(readPerspectiveFromUrl());
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, [onSelect]);
+  const [urlSyncError, setUrlSyncError] = useState<{
+    perspective: LandingPerspective;
+    reason: string;
+  } | null>(null);
 
   const commitSelection = useCallback(
     (next: LandingPerspective) => {
       onSelect(next);
       const syncResult = syncUrlSearchParam('view', next);
-      setUrlSyncError(syncResult.ok ? null : syncResult.reason);
+      setUrlSyncError(syncResult.ok ? null : { perspective: next, reason: syncResult.reason });
     },
     [onSelect],
   );
@@ -57,6 +51,8 @@ export function HeroPerspectiveSwitcher({
     },
     [commitSelection],
   );
+
+  const showSyncWarning = urlSyncError !== null && urlSyncError.perspective === perspective;
 
   return (
     <div className="hero-perspective-wrap">
@@ -90,7 +86,7 @@ export function HeroPerspectiveSwitcher({
           );
         })}
       </div>
-      {urlSyncError && (
+      {showSyncWarning && (
         <p
           className="hero-perspective-sync-note"
           role="status"

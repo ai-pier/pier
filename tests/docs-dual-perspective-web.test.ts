@@ -432,22 +432,52 @@ test(
     assert.equal(restoredTestId, 'ade-kb-open-overlay', 'Escape must restore focus to trigger');
 
     // Simulate dragging waiting card into working column -> opens approval overlay
-    await desktopPage.evaluate(() => {
-      const card = document.querySelector('[data-testid="ade-kb-card-starlight-approval"]');
-      const target = document.querySelector('[data-testid="ade-kb-col-working"]');
-      if (!card || !target) throw new Error('missing kanban drag nodes');
-      const dt = new DataTransfer();
-      card.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
-      target.dispatchEvent(
-        new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }),
-      );
-      target.dispatchEvent(
-        new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }),
-      );
-    });
+    // Verify focus restores to the session card button (never BODY) on both cancel and approve close
+    const triggerDragDropToWorking = async () => {
+      await desktopPage.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        const card = document.querySelector('[data-testid="ade-kb-card-starlight-approval"]');
+        const target = document.querySelector('[data-testid="ade-kb-col-working"]');
+        if (!card || !target) throw new Error('missing kanban drag nodes');
+        const dt = new DataTransfer();
+        card.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+        target.dispatchEvent(
+          new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }),
+        );
+        target.dispatchEvent(
+          new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }),
+        );
+      });
+    };
+
+    await triggerDragDropToWorking();
     await desktopPage.getByTestId('ade-kb-overlay').waitFor();
     await desktopPage.getByTestId('ade-kb-overlay-close').click();
     await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
+    const afterDragCancelFocus = await desktopPage.evaluate(() => ({
+      tag: document.activeElement?.tagName ?? '',
+      cardId: document.activeElement?.getAttribute('data-morph-card-id') ?? '',
+    }));
+    assert.notEqual(afterDragCancelFocus.tag, 'BODY', 'Drag cancel must not drop focus to BODY');
+    assert.equal(afterDragCancelFocus.cardId, 'starlight-approval');
+
+    await triggerDragDropToWorking();
+    await desktopPage.getByTestId('ade-kb-overlay').waitFor();
+    await desktopPage.getByTestId('ade-kb-overlay-approve').click();
+    await desktopPage.getByTestId('ade-kb-overlay-result').waitFor();
+    await desktopPage.getByTestId('ade-kb-overlay-close').click();
+    await desktopPage.getByTestId('ade-kb-overlay').waitFor({ state: 'detached' });
+    const afterDragApproveFocus = await desktopPage.evaluate(() => ({
+      tag: document.activeElement?.tagName ?? '',
+      cardId: document.activeElement?.getAttribute('data-morph-card-id') ?? '',
+    }));
+    assert.notEqual(
+      afterDragApproveFocus.tag,
+      'BODY',
+      'Drag approve close must not drop focus to BODY',
+    );
+    assert.equal(afterDragApproveFocus.cardId, 'starlight-approval');
+    await desktopPage.getByTestId('ade-kb-reset-demo').click();
 
     // Morph 03 Pier World image check
     await desktopPage.getByTestId('ade-morph-tab-world').click();
@@ -515,6 +545,29 @@ test(
     await desktopPage.locator('.docs-content').waitFor();
     assert.match(desktopPage.url(), /#docs\/integration/);
 
+    // Clicking site Logo or Overview nav from ?view=build must keep URL & perspective in sync across reload
+    for (const navTestId of ['site-brand-home', 'nav-overview'] as const) {
+      await desktopPage.goto(`${subpathSite.origin}/pier/?lang=zh&view=build`, {
+        waitUntil: 'networkidle',
+      });
+      await desktopPage.getByTestId('build-ade-landing').waitFor();
+      await desktopPage.getByTestId(navTestId).click();
+      await desktopPage.getByTestId('live-workbench').waitFor();
+      assert.equal(
+        await desktopPage.locator('main.landing-main').getAttribute('data-perspective'),
+        'use',
+        `${navTestId} must reset landing perspective to use`,
+      );
+      assert.doesNotMatch(desktopPage.url(), /[?&]view=build/);
+      await desktopPage.reload({ waitUntil: 'networkidle' });
+      await desktopPage.getByTestId('live-workbench').waitFor();
+      assert.equal(
+        await desktopPage.locator('main.landing-main').getAttribute('data-perspective'),
+        'use',
+        `reload after ${navTestId} must stay consistent in use perspective`,
+      );
+    }
+
     // Strict English (?lang=en&view=build) zero-Chinese check
     await desktopPage.goto(`${subpathSite.origin}/pier/?lang=en&view=build`, {
       waitUntil: 'networkidle',
@@ -553,6 +606,14 @@ test(
     assert.equal(
       await restrictedPage.getByTestId('build-cta-llms').getAttribute('data-copy-state'),
       'error',
+    );
+    const lightErrorColor = await restrictedPage
+      .getByTestId('build-cta-llms')
+      .evaluate((el) => getComputedStyle(el).color);
+    assert.equal(
+      lightErrorColor,
+      'rgb(185, 28, 28)',
+      'Light-mode copy error button must use #b91c1c (>= 4.5:1 contrast on #fef2f2)',
     );
     await restrictedPage.getByTestId('ade-path-copy-btn').click();
     assert.equal(

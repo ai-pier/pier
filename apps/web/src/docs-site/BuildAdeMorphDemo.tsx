@@ -37,26 +37,30 @@ export function BuildAdeMorphDemo({
   const [dragOverWorking, setDragOverWorking] = useState(false);
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const lastTriggerRef = useRef<HTMLElement | null>(null);
+  const kanbanShellRef = useRef<HTMLDivElement | null>(null);
+  const approvalTargetSessionIdRef = useRef<string>(APPROVAL_SESSION_ID);
   const wasOverlayOpenRef = useRef(false);
 
   const closeOverlay = useCallback(() => {
     setOverlayOpen(false);
   }, []);
 
-  const openOverlay = useCallback((trigger?: HTMLElement | null) => {
-    lastTriggerRef.current =
-      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const openOverlay = useCallback((sessionId: string = APPROVAL_SESSION_ID) => {
+    approvalTargetSessionIdRef.current = sessionId;
     setOverlayOpen(true);
   }, []);
 
   useLayoutEffect(() => {
     if (wasOverlayOpenRef.current && !overlayOpen) {
-      const target = lastTriggerRef.current;
-      if (target && target.isConnected) {
-        target.focus();
+      const targetId = approvalTargetSessionIdRef.current;
+      const shell = kanbanShellRef.current;
+      const cardButton = shell?.querySelector<HTMLElement>(`[data-morph-card-id="${targetId}"]`);
+      if (cardButton && cardButton.isConnected) {
+        cardButton.focus();
       } else {
-        document.querySelector<HTMLElement>('[data-testid="ade-kb-open-overlay"]')?.focus();
+        shell
+          ?.querySelector<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])')
+          ?.focus();
       }
     }
     wasOverlayOpenRef.current = overlayOpen;
@@ -173,7 +177,8 @@ export function BuildAdeMorphDemo({
             type="button"
             className={'btn ade-kb-approve-btn' + (isWaiting ? ' btn-primary' : '')}
             data-testid="ade-kb-open-overlay"
-            onClick={(e) => openOverlay(e.currentTarget)}
+            data-morph-card-id={item.id}
+            onClick={() => openOverlay(item.id)}
           >
             <Icon name={isWaiting ? 'shield' : 'check'} size={12} />
             <span>
@@ -328,7 +333,7 @@ export function BuildAdeMorphDemo({
         )}
 
         {mode === 'kanban' && (
-          <div className="ade-kb-shell">
+          <div className="ade-kb-shell" ref={kanbanShellRef}>
             <div className="ade-kb-toolbar">
               <div className="ade-kb-toolbar-left">
                 <span className="ade-kb-badge">
@@ -382,7 +387,7 @@ export function BuildAdeMorphDemo({
                   setDragOverWorking(false);
                   const droppedId = e.dataTransfer.getData('text/plain');
                   if (droppedId === APPROVAL_SESSION_ID && approvalOutcome === 'pending') {
-                    openOverlay();
+                    openOverlay(droppedId);
                   }
                 }}
               >

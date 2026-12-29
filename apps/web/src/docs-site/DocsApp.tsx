@@ -4,8 +4,9 @@ import { appBase } from '../environment.ts';
 import { Icon } from '../Icon.tsx';
 import { useLocale, type UiLocale } from '../i18n.tsx';
 import { useTheme } from '../orchestration.ts';
-import { ArchitectureInteractive, isArchViewId } from './ArchitectureInteractive.tsx';
+import { ArchitectureInteractive } from './ArchitectureInteractive.tsx';
 import type { ArchViewId } from './arch-types.ts';
+import type { LandingPerspective } from './build-ade-data.ts';
 import {
   docBySlug,
   docCatalog,
@@ -15,65 +16,22 @@ import {
   mergeQuickStartTabs,
   resolveDocSlugAlias,
   sanitizeDocsOverlay,
-  sanitizeImagesBaseUrl,
   type DocNavItem,
   type DocSlug,
   type DocsOverlayManifest,
 } from './catalog.ts';
+import {
+  hasDocsOverlayMeta,
+  parseHashRoute,
+  readImagesBaseMeta,
+  type RouteState,
+} from './docs-route-utils.ts';
 import { DocsLanding } from './DocsLanding.tsx';
+import { readPerspectiveFromUrl } from './HeroPerspectiveSwitcher.tsx';
 import { extractToc, MarkdownView } from './MarkdownView.tsx';
 import { DocsArchCallout } from './ZeroIntrusionSection.tsx';
 
 type DocsBundle = Record<DocSlug, Record<UiLocale, string>>;
-
-interface RouteState {
-  page: 'home' | 'docs' | 'architecture';
-  slug: DocSlug;
-  archTab: ArchViewId;
-  anchor?: string;
-}
-
-function hasDocsOverlayMeta(): boolean {
-  return (
-    typeof document !== 'undefined' &&
-    document.querySelector<HTMLMetaElement>('meta[name="pier-docs-overlay"]')?.content === '1'
-  );
-}
-
-function readImagesBaseMeta(): string | undefined {
-  if (typeof document === 'undefined') return undefined;
-  return sanitizeImagesBaseUrl(
-    document.querySelector<HTMLMetaElement>('meta[name="pier-images-base"]')?.content,
-  );
-}
-
-function parseHashRoute(
-  knownDocs: ReadonlyMap<DocSlug, DocNavItem> = docBySlug,
-  allowPendingSlug = false,
-): RouteState {
-  const raw = location.hash.replace(/^#/, '');
-  if (!raw || raw === 'home' || raw === '/') {
-    return { page: 'home', slug: 'quick-start', archTab: 'layers' };
-  }
-  const archMatch = /^architecture(?:\/([a-z0-9-]+))?$/i.exec(raw);
-  if (archMatch) {
-    const candidate = archMatch[1]?.toLowerCase();
-    return {
-      page: 'architecture',
-      slug: 'architecture',
-      archTab: isArchViewId(candidate) ? candidate : 'layers',
-    };
-  }
-  const match = /^docs\/([a-z0-9-]+)(?:#(.+))?$/i.exec(raw);
-  if (match) {
-    const rawSlug = match[1].toLowerCase() as DocSlug;
-    const resolvedSlug = allowPendingSlug ? rawSlug : resolveDocSlugAlias(rawSlug, knownDocs);
-    if (knownDocs.has(resolvedSlug) || allowPendingSlug) {
-      return { page: 'docs', slug: resolvedSlug, archTab: 'layers', anchor: match[2] };
-    }
-  }
-  return { page: 'home', slug: 'quick-start', archTab: 'layers' };
-}
 
 export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManifest | null } = {}) {
   const { locale, isEn, setLocale } = useLocale();
@@ -96,6 +54,9 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   }, [overlay, metaImagesBaseUrl]);
   const imagesBasePending = overlayStatus === 'loading' && !metaImagesBaseUrl;
   const [route, setRoute] = useState<RouteState>(() => parseHashRoute(docBySlug, overlayEnabled));
+  const [perspective, setPerspective] = useState<LandingPerspective>(() =>
+    readPerspectiveFromUrl(),
+  );
   const [bundle, setBundle] = useState<DocsBundle | null>(null);
   const [bundleError, setBundleError] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -146,7 +107,10 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   const mergedQuickStartTabs = useMemo(() => mergeQuickStartTabs(overlay), [overlay]);
 
   useEffect(() => {
-    const syncRoute = () => setRoute(parseHashRoute(mergedDocBySlug, overlayStatus === 'loading'));
+    const syncRoute = () => {
+      setRoute(parseHashRoute(mergedDocBySlug, overlayStatus === 'loading'));
+      setPerspective(readPerspectiveFromUrl());
+    };
     window.addEventListener('hashchange', syncRoute);
     window.addEventListener('popstate', syncRoute);
     return () => {
@@ -202,6 +166,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
   const navigateHome = useCallback(() => {
     setMobileNavOpen(false);
     history.pushState(null, '', `${base}?lang=${locale}`);
+    setPerspective('use');
     setRoute({ page: 'home', slug: 'quick-start', archTab: 'layers' });
   }, [base, locale]);
 
@@ -296,6 +261,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
             <a
               href={`${base}?lang=${locale}`}
               className="site-brand"
+              data-testid="site-brand-home"
               onClick={(e) => {
                 e.preventDefault();
                 navigateHome();
@@ -318,6 +284,7 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
             <nav className="site-nav" aria-label={isEn ? 'Primary navigation' : '主导航'}>
               <a
                 href={`${base}?lang=${locale}`}
+                data-testid="nav-overview"
                 className={route.page === 'home' ? 'is-active' : undefined}
                 onClick={(e) => {
                   e.preventDefault();
@@ -432,6 +399,8 @@ export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManife
           locale={locale}
           isEn={isEn}
           base={base}
+          perspective={perspective}
+          onSelectPerspective={setPerspective}
           overlay={effectiveOverlay}
           imagesBasePending={imagesBasePending}
           mergedCatalog={mergedCatalog}

@@ -16,7 +16,7 @@ import {
   type QuickStartTab,
 } from './catalog.ts';
 import { CopySnippetBox } from './CopySnippetBox.tsx';
-import { HeroPerspectiveSwitcher, readPerspectiveFromUrl } from './HeroPerspectiveSwitcher.tsx';
+import { HeroPerspectiveSwitcher } from './HeroPerspectiveSwitcher.tsx';
 import { LiveWorkbench } from './LiveWorkbench.tsx';
 import { TRUST_CARDS } from './live-workbench-data.ts';
 import { ZeroIntrusionSection } from './ZeroIntrusionSection.tsx';
@@ -25,6 +25,8 @@ export function DocsLanding({
   locale,
   isEn,
   base,
+  perspective,
+  onSelectPerspective,
   overlay,
   imagesBasePending = false,
   mergedCatalog,
@@ -36,6 +38,8 @@ export function DocsLanding({
   locale: UiLocale;
   isEn: boolean;
   base: string;
+  perspective: LandingPerspective;
+  onSelectPerspective: (next: LandingPerspective) => void;
   overlay: DocsOverlayManifest | null;
   imagesBasePending?: boolean;
   mergedCatalog: readonly DocNavItem[];
@@ -44,9 +48,6 @@ export function DocsLanding({
   onNavigateDoc: (slug: DocSlug) => void;
   onNavigateArchitecture?: (tab?: ArchViewId) => void;
 }) {
-  const [perspective, setPerspective] = useState<LandingPerspective>(() =>
-    readPerspectiveFromUrl(),
-  );
   const [selectedQuickTab, setSelectedQuickTab] = useState<string | null>(null);
   const imgSrc = (name: string) =>
     resolveDocImageUrl(`${name}${isEn ? '.en.png' : '.png'}`, base, overlay);
@@ -95,7 +96,7 @@ export function DocsLanding({
           perspective={perspective}
           locale={locale}
           isEn={isEn}
-          onSelect={setPerspective}
+          onSelect={onSelectPerspective}
         />
 
         {perspective === 'build' ? (
