@@ -9,6 +9,7 @@ import {
   type Ref,
 } from 'react';
 import type { EditorHandoff, MarkdownEditorCodeMirrorProps } from './MarkdownEditorCodeMirror.tsx';
+import { loadWithChunkRecovery } from './chunk-recovery.ts';
 
 export interface EditorHandle {
   focus(): void;
@@ -54,7 +55,9 @@ let loadingCodeMirror: Promise<CodeMirrorComponent> | null = null;
 /** Preload the CodeMirror chunk ahead of composer mount without blocking first paint. */
 export function preloadMarkdownEditor(): Promise<CodeMirrorComponent> {
   if (loadedCodeMirror) return Promise.resolve(loadedCodeMirror);
-  loadingCodeMirror ??= import('./MarkdownEditorCodeMirror.tsx').then(
+  loadingCodeMirror ??= loadWithChunkRecovery(() => import('./MarkdownEditorCodeMirror.tsx'), {
+    allowAutoReload: false,
+  }).then(
     (mod) => {
       loadedCodeMirror = mod.MarkdownEditorCodeMirror;
       return loadedCodeMirror;
@@ -153,7 +156,13 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
           promoteCodeMirror(component);
         }
       },
-      () => {
+      (error: unknown) => {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn(
+            '[ai-pier] Rich markdown editor unavailable; falling back to plain editor:',
+            error,
+          );
+        }
         if (!cancelled) setLoadFailed(true);
       },
     );

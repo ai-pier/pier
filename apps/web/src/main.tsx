@@ -1,5 +1,4 @@
 import {
-  lazy,
   Suspense,
   useCallback,
   useEffect,
@@ -15,7 +14,9 @@ import { seedWorkspaceAccess } from '@ai-pier/react/shell';
 import { useVisualViewport } from './useVisualViewport.ts';
 import { pierKeys } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
+import { AppErrorBoundary } from './AppErrorBoundary.tsx';
 import { BootSkeleton } from './BootSkeleton.tsx';
+import { lazyWithChunkRecovery, loadWithChunkRecovery } from './chunk-recovery.ts';
 import { LocaleProvider, useLocale } from './i18n.tsx';
 import { ConfirmDialogProvider } from './ConfirmDialog.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
@@ -41,13 +42,13 @@ import { Workspace } from './Workspace.tsx';
 import { initPwaRuntime } from './pwa-install.ts';
 import { consumePairConfirmFromHash, type ParsedPairConfirmRequest } from './pair-url.ts';
 
-const NodeRedirectView = lazy(() =>
+const NodeRedirectView = lazyWithChunkRecovery(() =>
   import('./NodeRedirectView.tsx').then((mod) => ({ default: mod.NodeRedirectView })),
 );
-const PairConfirmView = lazy(() =>
+const PairConfirmView = lazyWithChunkRecovery(() =>
   import('./PairConfirmView.tsx').then((mod) => ({ default: mod.PairConfirmView })),
 );
-const SharedSessionPage = lazy(() =>
+const SharedSessionPage = lazyWithChunkRecovery(() =>
   import('./SharedSessionPage.tsx').then((mod) => ({ default: mod.SharedSessionPage })),
 );
 
@@ -360,7 +361,7 @@ if (
   location.pathname === '/examples/' ||
   location.pathname === '/examples/index.html'
 ) {
-  const { createExampleSource } = await import('./examples-source.ts');
+  const { createExampleSource } = await loadWithChunkRecovery(() => import('./examples-source.ts'));
   let demoOverlay: import('./docs-site/docs-overlay-sanitize.ts').DocsOverlayManifest | null = null;
   const hasDemoExt =
     document.querySelector<HTMLMetaElement>('meta[name="pier-demo-extensions"]')?.content === '1';
@@ -412,9 +413,11 @@ if (
   function DemoWorkspace() {
     return (
       <LocaleProvider>
-        <ConfirmDialogProvider>
-          <DemoWorkspaceInner />
-        </ConfirmDialogProvider>
+        <AppErrorBoundary variant="fullscreen" section="demo-root">
+          <ConfirmDialogProvider>
+            <DemoWorkspaceInner />
+          </ConfirmDialogProvider>
+        </AppErrorBoundary>
       </LocaleProvider>
     );
   }
@@ -423,9 +426,11 @@ if (
   initPwaRuntime();
   root.render(
     <LocaleProvider syncTitle={false}>
-      <ConfirmDialogProvider>
-        <App />
-      </ConfirmDialogProvider>
+      <AppErrorBoundary variant="fullscreen" section="root">
+        <ConfirmDialogProvider>
+          <App />
+        </ConfirmDialogProvider>
+      </AppErrorBoundary>
     </LocaleProvider>,
   );
 }

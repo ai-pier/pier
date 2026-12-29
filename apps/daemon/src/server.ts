@@ -21,7 +21,7 @@ import { EventStore } from './event-store.ts';
 import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
 import { createAgentToolExecutor } from './agent-tools.ts';
-import { registerWebStatic } from './server/web-static.ts';
+import { createWebBuildIdReader, registerWebStatic } from './server/web-static.ts';
 import type { SessionList } from '@ai-pier/core';
 import { normalizePublicBasePath } from './config.ts';
 import { pluginServer } from './plugin-server.ts';
@@ -136,6 +136,7 @@ function createRuntime({
   const workspacePermissionSettings = resolveWorkspacePermissionSettings(journal, storage?.driver);
   const normalizedPublicBasePath = normalizePublicBasePath(publicBasePath);
   const serverVersion = version?.trim() || readDefaultServerVersion(import.meta.url);
+  const getWebBuildId = createWebBuildIdReader(webRoot);
   const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
   const serviceTokens = prepareServiceTokens(policy?.serviceTokens);
   const providerStore = providers ?? new ProviderStore(journal.directory, process.env);
@@ -416,6 +417,7 @@ function createRuntime({
     unsubscribeQuotaExhaustions: quotaExhaustionState.unsubscribe,
     journal,
     serverVersion,
+    getWebBuildId,
     maintenanceListeners: new Set<
       (notice?: import('@ai-pier/core').DeviceMaintenance) => Promise<void>
     >(),

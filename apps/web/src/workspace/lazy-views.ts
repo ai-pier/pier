@@ -1,14 +1,15 @@
-import { lazy, useEffect } from 'react';
+import { useEffect } from 'react';
+import { lazyWithChunkRecovery, prewarmSafe } from '../chunk-recovery.ts';
 
 export const loadSessionThreadPane = () => import('../SessionThreadPane.tsx');
 export const loadNewSession = () => import('../NewSession.tsx');
 
 export function prewarmSessionThreadPane(): void {
-  void loadSessionThreadPane();
+  prewarmSafe(loadSessionThreadPane);
 }
 
 export function prewarmNewSession(): void {
-  void loadNewSession();
+  prewarmSafe(loadNewSession);
 }
 
 /** Prewarm the lazy thread bundle during browser idle time once the first screen is interactive. */
@@ -24,19 +25,21 @@ export function useIdleThreadPrewarm(enabled: boolean): void {
   }, [enabled]);
 }
 
-export const SessionThreadPane = lazy(() =>
+export const SessionThreadPane = lazyWithChunkRecovery(() =>
   loadSessionThreadPane().then((mod) => ({ default: mod.SessionThreadPane })),
 );
-export const NewSession = lazy(() => loadNewSession().then((mod) => ({ default: mod.NewSession })));
-export const SidePaneHost = lazy(() =>
+export const NewSession = lazyWithChunkRecovery(() =>
+  loadNewSession().then((mod) => ({ default: mod.NewSession })),
+);
+export const SidePaneHost = lazyWithChunkRecovery(() =>
   import('../SidePaneHost.tsx').then((mod) => ({ default: mod.SidePaneHost })),
 );
-export const SettingsPage = lazy(() =>
+export const SettingsPage = lazyWithChunkRecovery(() =>
   import('../SettingsPage.tsx').then((mod) => ({ default: mod.SettingsPage })),
 );
-export const ShowcaseGuide = lazy(() =>
+export const ShowcaseGuide = lazyWithChunkRecovery(() =>
   import('../ShowcaseGuide.tsx').then((mod) => ({ default: mod.ShowcaseGuide })),
 );
-export const PluginManager = lazy(() =>
+export const PluginManager = lazyWithChunkRecovery(() =>
   import('../PluginManager.tsx').then((mod) => ({ default: mod.PluginManager })),
 );

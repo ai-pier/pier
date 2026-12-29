@@ -4,6 +4,7 @@
 @import './devices-modal.css';
 @import './uplinks.css';
 @import './confirm-dialog.css';
+@import './app-error-boundary.css';
 @import './workspace.css';
 @import './mention-groups.css';
 @import './plugin-manager.css';

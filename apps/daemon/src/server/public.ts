@@ -29,6 +29,7 @@ export function registerPublicRoutes({
   isDraining,
   journal,
   serverVersion,
+  getWebBuildId,
   allowedOrigins,
   serviceTokens,
   app,
@@ -74,7 +75,7 @@ export function registerPublicRoutes({
         .header('Access-Control-Allow-Credentials', 'true')
         .header(
           'Access-Control-Expose-Headers',
-          'ETag, X-Request-Id, Content-Disposition, X-Pier-CA-Fingerprint, X-Pier-CA-Expires-At',
+          'ETag, X-Request-Id, Content-Disposition, X-Pier-CA-Fingerprint, X-Pier-CA-Expires-At, X-Pier-Web-Build',
         )
         .header('Vary', 'Origin');
     }
@@ -142,11 +143,16 @@ export function registerPublicRoutes({
     });
   });
   // Standard unauthenticated read-only liveness & readiness probes for containers / load balancers.
-  app.get('/healthz', async () => ({
-    ok: true,
-    status: 'alive',
-    version: serverVersion,
-  }));
+  app.get('/healthz', async (_req, reply) => {
+    const webBuildId = await getWebBuildId();
+    if (webBuildId) reply.header('X-Pier-Web-Build', webBuildId);
+    return {
+      ok: true,
+      status: 'alive',
+      version: serverVersion,
+      ...(webBuildId && { webBuildId }),
+    };
+  });
   app.get('/readyz', async (_req, reply) => {
     if (isDraining()) {
       return reply.code(503).send({ ok: false, status: 'shutting_down' });

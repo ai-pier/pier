@@ -1,7 +1,9 @@
-import { lazy, Suspense } from 'react';
+import { Suspense } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import type { Session } from '@ai-pier/core';
+import { AppErrorBoundary } from '../AppErrorBoundary.tsx';
+import { lazyWithChunkRecovery } from '../chunk-recovery.ts';
 import {
   PluginSlot,
   useCoordinatorAssistBridge,
@@ -10,17 +12,19 @@ import {
 import type { PwaInstallTarget } from '../pwa-install.ts';
 import { invalidateDeviceQueries } from './device-queries.ts';
 
-const Devices = lazy(() => import('../Devices.tsx').then((mod) => ({ default: mod.Devices })));
-const InstallAppDialog = lazy(() =>
+const Devices = lazyWithChunkRecovery(() =>
+  import('../Devices.tsx').then((mod) => ({ default: mod.Devices })),
+);
+const InstallAppDialog = lazyWithChunkRecovery(() =>
   import('../InstallAppDialog.tsx').then((mod) => ({ default: mod.InstallAppDialog })),
 );
-const ProvidersDialog = lazy(() =>
+const ProvidersDialog = lazyWithChunkRecovery(() =>
   import('../ProvidersDialog.tsx').then((mod) => ({ default: mod.ProvidersDialog })),
 );
-const ProtocolDrawer = lazy(() =>
+const ProtocolDrawer = lazyWithChunkRecovery(() =>
   import('../ProtocolDrawer.tsx').then((mod) => ({ default: mod.ProtocolDrawer })),
 );
-const ShareDialog = lazy(() =>
+const ShareDialog = lazyWithChunkRecovery(() =>
   import('../ShareDialog.tsx').then((mod) => ({ default: mod.ShareDialog })),
 );
 
@@ -59,37 +63,40 @@ export function WorkspaceDialogs({
   const cache = useQueryClient();
   const bridgeAssist = useCoordinatorAssistBridge();
   const resolvedAssist = onAssist ?? bridgeAssist;
+  const dialogResetKey = `${shareTarget?.id ?? ''}:${showProtocol ? 1 : 0}:${showDevices ? 1 : 0}:${installDialog ?? ''}:${showProviders ? 1 : 0}`;
   return (
     <>
-      <Suspense fallback={null}>
-        {shareTarget && <ShareDialog client={api} session={shareTarget} close={onCloseShare} />}
+      <AppErrorBoundary variant="inline" section="workspace-dialogs" resetKey={dialogResetKey}>
+        <Suspense fallback={null}>
+          {shareTarget && <ShareDialog client={api} session={shareTarget} close={onCloseShare} />}
 
-        {showProtocol && <ProtocolDrawer onClose={onCloseProtocol} />}
+          {showProtocol && <ProtocolDrawer onClose={onCloseProtocol} />}
 
-        {showDevices && (
-          <Devices
-            client={api}
-            onOpenInstallGuide={onOpenInstallGuide}
-            close={() => {
-              onCloseDevices();
-              invalidateDeviceQueries(cache);
-            }}
-          />
-        )}
+          {showDevices && (
+            <Devices
+              client={api}
+              onOpenInstallGuide={onOpenInstallGuide}
+              close={() => {
+                onCloseDevices();
+                invalidateDeviceQueries(cache);
+              }}
+            />
+          )}
 
-        {installDialog && (
-          <InstallAppDialog client={api} initialTarget={installDialog} close={onCloseInstall} />
-        )}
+          {installDialog && (
+            <InstallAppDialog client={api} initialTarget={installDialog} close={onCloseInstall} />
+          )}
 
-        {showProviders && (
-          <ProvidersDialog
-            client={api}
-            close={onCloseProviders}
-            isAdmin={isAdmin}
-            onAssist={resolvedAssist}
-          />
-        )}
-      </Suspense>
+          {showProviders && (
+            <ProvidersDialog
+              client={api}
+              close={onCloseProviders}
+              isAdmin={isAdmin}
+              onAssist={resolvedAssist}
+            />
+          )}
+        </Suspense>
+      </AppErrorBoundary>
 
       <PluginSlot name="overlay" context={{}} />
     </>

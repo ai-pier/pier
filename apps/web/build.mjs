@@ -101,13 +101,34 @@ try {
     installable: !showcaseOnly,
     basePrefix,
   });
+  const buildManifestSeed = Object.keys(metafile.outputs)
+    .map((path) => relative(staging, resolve(webDir, path)).split(sep).join('/'))
+    .filter((relPath) => !relPath.endsWith('.map'))
+    .sort()
+    .join('\n');
+  function computePageBuildId(scriptAsset, stylesAsset) {
+    return createHash('sha256')
+      .update(scriptAsset)
+      .update('\0')
+      .update(stylesAsset)
+      .update('\0')
+      .update(buildManifestSeed)
+      .digest('hex')
+      .slice(0, 12);
+  }
   function page(script, styles, extraHead = '') {
-    let out = html.replace('{{script}}', asset(script)).replace('{{styles}}', asset(styles));
+    const scriptAsset = asset(script);
+    const stylesAsset = asset(styles);
+    const buildId = computePageBuildId(scriptAsset, stylesAsset);
+    let out = html.replace('{{script}}', scriptAsset).replace('{{styles}}', stylesAsset);
     out = showcaseOnly
       ? out.replace('    <link rel="manifest" href="./manifest.webmanifest" />\n', '')
       : out.replace('href="./manifest.webmanifest"', `href="${basePrefix}manifest.webmanifest"`);
     const preloads = collectStaticModulePreloads(metafile, script, { webDir, staging, basePrefix });
-    const headAdditions = [...preloads, ...(extraHead ? [extraHead] : [])].join('\n    ');
+    const buildMeta = `<meta name="pier-web-build" content="${buildId}" />`;
+    const headAdditions = [buildMeta, ...preloads, ...(extraHead ? [extraHead] : [])].join(
+      '\n    ',
+    );
     if (headAdditions) out = out.replace('</head>', `    ${headAdditions}\n  </head>`);
     return out;
   }
