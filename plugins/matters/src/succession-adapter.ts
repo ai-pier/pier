@@ -29,6 +29,7 @@ import {
   resolveSuccessorPierMcp,
   sanitizeFallbackSummaryText,
   selectDistillationPrompt,
+  wrapErrorWithCreatedSessionId,
 } from './succession-helpers.ts';
 
 export {
@@ -257,6 +258,8 @@ export function registerMatterSuccessionHooks(
 
       // Step 0: Resume from an already-committed successor creation for this requestId
       // (e.g. retry after handover failure or process crash after createSession succeeded).
+      // Once readOperation confirms a created session ID, any subsequent failure (including a
+      // transient 503 on readSession) MUST propagate createdSessionId so retries never duplicate it.
       const createReqId = deterministicUuid(
         `succession-create:${input.requestId}:${input.fromSessionId}`,
       );
@@ -264,8 +267,17 @@ export function registerMatterSuccessionHooks(
       if (typeof host.readOperation === 'function') {
         const existingOp = await host.readOperation(createReqId);
         if (existingOp?.state === 'completed' && existingOp.receipt?.sessionId) {
-          await host.readSession(existingOp.receipt.sessionId, 1);
-          existingCreatedSessionId = existingOp.receipt.sessionId;
+          const confirmedSessionId = existingOp.receipt.sessionId;
+          try {
+            await host.readSession(confirmedSessionId, 1);
+          } catch (error) {
+            throw wrapErrorWithCreatedSessionId(
+              error,
+              confirmedSessionId,
+              'succession_resume_read_failed',
+            );
+          }
+          existingCreatedSessionId = confirmedSessionId;
         }
       }
 
@@ -415,23 +427,7 @@ export function registerMatterSuccessionHooks(
           requestId: input.requestId,
         });
       } catch (error) {
-        const existingDetails =
-          error instanceof PierError && error.details && typeof error.details === 'object'
-            ? (error.details as Record<string, unknown>)
-            : {};
-        if (error instanceof PierError) {
-          throw new PierError(error.code, error.message, error.status, error.severity, {
-            ...existingDetails,
-            createdSessionId: toSessionId,
-          });
-        }
-        throw new PierError(
-          'succession_handover_failed',
-          error instanceof Error ? error.message : String(error),
-          500,
-          undefined,
-          { createdSessionId: toSessionId },
-        );
+        throw wrapErrorWithCreatedSessionId(error, toSessionId, 'succession_handover_failed');
       }
 
       return {

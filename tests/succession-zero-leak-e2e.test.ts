@@ -944,3 +944,260 @@ test('P0-1 Daemon adversarial: handover 503 db_busy retry and post-create crash 
   assert.equal(recovered.proposal.verificationReceipt?.ok, true);
   assert.equal(createCountB, 1, 'post-create crash recovery must NOT create a second session');
 });
+
+test('P0-A & P0-B Daemon adversarial: backoff-expired auto-evaluation reuses failed toSessionId (creates === 1), and post-crash readSession 503 persists createdSessionId so retry never duplicates createSession', async (t) => {
+  const origHandover = MattersStore.prototype.handoverCoordinator;
+  t.after(() => {
+    MattersStore.prototype.handoverCoordinator = origHandover;
+  });
+
+  // --- P0-A: createSession succeeds -> handover 503 db_busy -> advance +65m past backoff -> auto evaluate + due execute -> creates === 1 ---
+  const dirA = await mkdtemp(join(tmpdir(), 'pier-succession-p0a-auto-'));
+  let fakeNowA = Date.parse('2026-12-29T06:00:00.000Z');
+  const mockA = new SuccessionMockAdapter();
+  Object.defineProperty(mockA, 'agent', { value: 'agy-app', writable: false });
+  Object.defineProperty(mockA, 'supportsPierMcp', { value: false, writable: false });
+  let createCountA = 0;
+  const origCreateA = mockA.create.bind(mockA);
+  mockA.create = async (cwd, text) => {
+    createCountA += 1;
+    return origCreateA(cwd, text);
+  };
+  mockA.seed('agy-p0a-1', dirA, 'P0-A Auto Recovery Coord');
+
+  const serviceA = new PierService([{ adapter: mockA, source: dirA }], () => true);
+  const coordAId = (await serviceA.list()).sessions.find((s) => s.nativeId === 'agy-p0a-1')!.id;
+  const mattersSeedA = new MattersStore(dirA);
+  const matterA = mattersSeedA.createMatter({ title: 'P0-A Auto Track' });
+  mattersSeedA.assignSession(matterA.id, {
+    sessionId: coordAId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  mattersSeedA.close();
+
+  const journalA = new SendJournal(dirA);
+  const storeA = new SqliteSuccessionStore(dirA);
+  storeA.updatePolicy({
+    distillBeforeCutover: false,
+    profiles: storeA.getPolicy().profiles.map((p) => ({ ...p, distillBeforeCutover: false })),
+  });
+  let engineA!: SuccessionEngine;
+  const appA = buildServer({
+    service: serviceA,
+    journal: journalA,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      {
+        id: 'p0a-harness',
+        name: 'P0-A Harness',
+        protocolVersion: 1,
+        server(host) {
+          const origReadCfg = host.readSessionConfiguration.bind(host);
+          host.readSessionConfiguration = async (sid) => {
+            const cfg = await origReadCfg(sid);
+            return {
+              ...cfg,
+              replySelection: { ...cfg.replySelection, model: 'Gemini Neon (High)' },
+            };
+          };
+          host.registerSessionHealthProvider?.((sid) =>
+            sid === coordAId
+              ? {
+                  sessionId: sid,
+                  level: 'retire_recommended',
+                  activeContextTokens: 350_000,
+                  contextWindowTokens: 1_000_000,
+                  agent: 'agy-app',
+                  reasons: ['context high'],
+                }
+              : undefined,
+          );
+          engineA = new SuccessionEngine(storeA, host, {
+            sweepIntervalMs: 0,
+            now: () => fakeNowA,
+          });
+        },
+      },
+    ],
+  });
+  await appA.ready();
+  t.after(async () => {
+    engineA?.close();
+    await appA.close();
+    storeA.close();
+    journalA.close();
+    await rm(dirA, { recursive: true, force: true });
+  });
+
+  await engineA.start();
+  let failHandoverOnceA = true;
+  MattersStore.prototype.handoverCoordinator = function (...args) {
+    if (failHandoverOnceA) {
+      failHandoverOnceA = false;
+      throw new PierError('db_busy', 'SQLITE_BUSY: database is locked', 503);
+    }
+    return origHandover.apply(this, args);
+  };
+
+  // Auto-propose & execute -> createSession succeeds (1), handover throws 503 db_busy -> failed with toSessionId
+  const createdA = await engineA.evaluateAllCandidates();
+  assert.equal(createdA.length, 1);
+  const origProposalId = createdA[0]!.id;
+  const origReqId = createdA[0]!.executionRequestId;
+
+  fakeNowA += 35 * 60_000;
+  await engineA.processDueProposals();
+  const failedA = storeA.getProposal(origProposalId);
+  assert.equal(failedA?.status, 'failed');
+  assert.equal(failedA?.errorCode, 'db_busy');
+  assert.ok(failedA?.toSessionId, 'P0-A failed proposal must hold created toSessionId');
+  assert.equal(createCountA, 1);
+  const firstSuccessorA = failedA!.toSessionId!;
+
+  // Advance +65m (past 60m transient backoff): auto-evaluation MUST reopen origProposalId in place!
+  fakeNowA += 65 * 60_000;
+  const reopenedA = await engineA.evaluateAllCandidates();
+  assert.equal(reopenedA.length, 1);
+  assert.equal(reopenedA[0]!.id, origProposalId, 'backoff expiry must reopen same proposal');
+  assert.equal(
+    reopenedA[0]!.executionRequestId,
+    origReqId,
+    'backoff expiry must preserve original executionRequestId',
+  );
+  assert.equal(reopenedA[0]!.toSessionId, firstSuccessorA);
+
+  // Advance +35m (past grace) & process due -> resumes handover and completes with creates === 1!
+  fakeNowA += 35 * 60_000;
+  await engineA.processDueProposals();
+  const doneA = storeA.getProposal(origProposalId);
+  assert.equal(doneA?.status, 'completed');
+  assert.equal(doneA?.toSessionId, firstSuccessorA);
+  assert.equal(
+    createCountA,
+    1,
+    'P0-A auto recovery after backoff expiry must call createSession strictly once',
+  );
+
+  // --- P0-B: process crashes after createSession (toSessionId=null) -> restart recovery hits readSession 503 -> persists toSessionId -> next retry completes with creates === 1 ---
+  const dirB = await mkdtemp(join(tmpdir(), 'pier-succession-p0b-crash-503-'));
+  const mockB = new SuccessionMockAdapter();
+  let createCountB = 0;
+  const origCreateB = mockB.create.bind(mockB);
+  mockB.create = async (cwd, text) => {
+    createCountB += 1;
+    return origCreateB(cwd, text);
+  };
+  let failReadOnCreatedOnce = false;
+  const origReadB = mockB.read.bind(mockB);
+  mockB.read = async (nativeId) => {
+    if (failReadOnCreatedOnce && nativeId.startsWith('gen-next-')) {
+      failReadOnCreatedOnce = false;
+      throw new PierError('db_busy', 'SQLITE_BUSY during post-crash readSession', 503);
+    }
+    return origReadB(nativeId);
+  };
+  mockB.seed('coord-p0b-1', dirB, 'P0-B Crash Read 503 Coord');
+
+  const serviceB1 = new PierService([{ adapter: mockB, source: dirB }], () => true);
+  const journalB1 = new SendJournal(dirB);
+  const appB1 = buildServer({
+    service: serviceB1,
+    journal: journalB1,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrlB1 = await appB1.listen({ host: '127.0.0.1', port: 0 });
+  const clientB1 = new PierClient({ baseUrl: baseUrlB1, token: journalB1.token });
+  const mattersB1 = new MattersClient(clientB1);
+  const successionB1 = new SuccessionClient(clientB1);
+  t.after(async () => {
+    await rm(dirB, { recursive: true, force: true });
+  });
+
+  const coordB1Id = (await serviceB1.list()).sessions.find((s) => s.nativeId === 'coord-p0b-1')!.id;
+  const matterB = await mattersB1.createMatter({ title: 'P0-B Track' });
+  await mattersB1.assignSessionMatter(matterB.id, {
+    sessionId: coordB1Id,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+
+  // Simulate createSession succeeding followed by immediate process.exit(77) before handover OR toSessionId write
+  let abortHandoverOnceB = true;
+  MattersStore.prototype.handoverCoordinator = function (...args) {
+    if (abortHandoverOnceB) {
+      abortHandoverOnceB = false;
+      throw new PierError('simulated_crash', 'simulated exit(77)', 500);
+    }
+    return origHandover.apply(this, args);
+  };
+  const preCrash = await successionB1.triggerSession(coordB1Id, { distillBeforeCutover: false });
+  assert.equal(createCountB, 1);
+  const trueSuccessorB = preCrash.proposal.toSessionId!;
+  assert.ok(trueSuccessorB);
+  await appB1.close();
+  journalB1.close();
+
+  // Wipe to_session_id to NULL and set status='executing' to match a hard process.exit(77) right after createSession!
+  const { DatabaseSync } = await import('node:sqlite');
+  const { successionDatabaseFile } = await import('../plugins/succession/src/store-sqlite.ts');
+  const rawDbB = new DatabaseSync(successionDatabaseFile(dirB));
+  rawDbB
+    .prepare(
+      `UPDATE succession_proposals
+       SET status = 'executing', to_session_id = NULL, error_code = NULL, error_message = NULL, completed_at = NULL
+       WHERE id = ?`,
+    )
+    .run(preCrash.proposal.id);
+  rawDbB.close();
+
+  // Boot fresh daemon instance; inject 503 db_busy on readSession(trueSuccessorB) during recovery!
+  MattersStore.prototype.handoverCoordinator = origHandover;
+  failReadOnCreatedOnce = true;
+  const serviceB2 = new PierService([{ adapter: mockB, source: dirB }], () => true);
+  const journalB2 = new SendJournal(dirB);
+  const appB2 = buildServer({
+    service: serviceB2,
+    journal: journalB2,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrlB2 = await appB2.listen({ host: '127.0.0.1', port: 0 });
+  const clientB2 = new PierClient({ baseUrl: baseUrlB2, token: journalB2.token });
+  const successionB2 = new SuccessionClient(clientB2);
+  t.after(async () => {
+    await appB2.close();
+    journalB2.close();
+  });
+
+  // First recovery attempt hits 503 on readSession -> MUST land in failed WITH toSessionId persisted!
+  const hit503 = await successionB2.executeProposal(preCrash.proposal.id, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(hit503.proposal.status, 'failed');
+  assert.equal(hit503.proposal.errorCode, 'db_busy');
+  assert.equal(
+    hit503.proposal.toSessionId,
+    trueSuccessorB,
+    'P0-B readSession 503 during post-crash recovery must still persist confirmed createdSessionId',
+  );
+  assert.equal(createCountB, 1);
+
+  // Second retry (readSession now healthy) -> preserves executionRequestId & completes with creates === 1!
+  const finalOk = await successionB2.executeProposal(preCrash.proposal.id, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(finalOk.proposal.status, 'completed');
+  assert.equal(finalOk.proposal.toSessionId, trueSuccessorB);
+  assert.equal(finalOk.proposal.verificationReceipt?.ok, true);
+  assert.equal(
+    createCountB,
+    1,
+    'P0-B retry after post-crash readSession 503 must call createSession strictly once',
+  );
+});

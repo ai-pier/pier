@@ -175,6 +175,35 @@ export function formatNextGenerationTitle(
 }
 
 /**
+ * Attach `createdSessionId` to any post-creation error (such as post-crash `readSession` 503
+ * or `handoverCoordinator` 503) so the succession executor persists the created successor ID
+ * and never duplicates `createSession` on retry.
+ */
+export function wrapErrorWithCreatedSessionId(
+  error: unknown,
+  createdSessionId: string,
+  fallbackCode: string,
+): PierError {
+  const existingDetails =
+    error instanceof PierError && error.details && typeof error.details === 'object'
+      ? (error.details as Record<string, unknown>)
+      : {};
+  if (error instanceof PierError) {
+    return new PierError(error.code, error.message, error.status, error.severity, {
+      ...existingDetails,
+      createdSessionId,
+    });
+  }
+  return new PierError(
+    fallbackCode,
+    error instanceof Error ? error.message : String(error),
+    500,
+    undefined,
+    { createdSessionId },
+  );
+}
+
+/**
  * Resolve whether the target runtime supports dynamic Pier MCP injection on session creation.
  * Only passes `pierMcp` when `host.creationCapabilities(agent, deviceId).pierMcp === true`;
  * runtimes without dynamic Pier MCP injection (such as `agy-app`) omit `pierMcp` and rely

@@ -130,12 +130,20 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
       );
     }
 
-    // Smoothly backfill monotonic seq & failure_count and deduplicate any legacy duplicate active rows
-    // before enforcing the session-level active uniqueness partial index.
+    // Smoothly backfill monotonic seq (deterministic created_at ASC, id ASC matching Postgres)
+    // and failure_count, and deduplicate any legacy duplicate active rows before enforcing
+    // the session-level active uniqueness partial index.
     this.db.exec(`
+      WITH ordered AS (
+        SELECT id,
+               COALESCE((SELECT MAX(seq) FROM succession_proposals WHERE seq IS NOT NULL AND seq > 0), 0)
+                 + ROW_NUMBER() OVER (ORDER BY created_at ASC, id ASC) AS next_seq
+        FROM succession_proposals
+        WHERE seq IS NULL OR seq <= 0
+      )
       UPDATE succession_proposals
-      SET seq = rowid
-      WHERE seq IS NULL OR seq <= 0;
+      SET seq = (SELECT next_seq FROM ordered WHERE ordered.id = succession_proposals.id)
+      WHERE id IN (SELECT id FROM ordered);
 
       UPDATE succession_proposals
       SET failure_count = 1
@@ -340,6 +348,52 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
         return { status: 'backoff_active' };
       }
 
+      // P0-A: If the latest failed proposal already persisted a created successor (toSessionId),
+      // reopen it in place (preserving id, executionRequestId, toSessionId, and failureCount)
+      // instead of creating a new proposal that would trigger a second createSession!
+      const latest = recent[0];
+      if (
+        latest?.status === 'failed' &&
+        (latest.toSessionId || latest.errorCode === 'delivery_unknown')
+      ) {
+        const now = input.createdAt ?? new Date().toISOString();
+        const reopened = this.db
+          .prepare(
+            `UPDATE succession_proposals
+             SET status = 'reminded',
+                 profile_id = ?,
+                 profile_mode = ?,
+                 calibration_status = ?,
+                 triggered_reasons_json = ?,
+                 health_snapshot_json = ?,
+                 reminded_at = ?,
+                 auto_execute_at = ?,
+                 snoozed_until = NULL,
+                 updated_at = ?,
+                 completed_at = NULL
+             WHERE id = ? AND status = 'failed'
+             RETURNING *`,
+          )
+          .get(
+            input.profileId ?? latest.profileId ?? null,
+            input.profileMode ?? latest.profileMode ?? null,
+            input.calibrationStatus ?? latest.calibrationStatus ?? null,
+            JSON.stringify(input.triggeredReasons),
+            input.healthSnapshot
+              ? JSON.stringify(input.healthSnapshot)
+              : latest.healthSnapshot
+                ? JSON.stringify(latest.healthSnapshot)
+                : null,
+            input.remindedAt,
+            input.autoExecuteAt,
+            now,
+            latest.id,
+          ) as unknown as ProposalRow | undefined;
+        if (reopened) {
+          return { status: 'created', proposal: mapProposalRow(reopened) };
+        }
+      }
+
       return { status: 'created', proposal: this.insertProposalRow(input) };
     });
   }
@@ -447,7 +501,11 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
         `UPDATE succession_proposals
          SET status = 'executing',
              execution_request_id = CASE
-               WHEN status = 'failed' AND to_session_id IS NULL AND ? IS NOT NULL THEN ?
+               WHEN status = 'failed'
+                 AND to_session_id IS NULL
+                 AND COALESCE(error_code, '') <> 'delivery_unknown'
+                 AND ? IS NOT NULL
+               THEN ?
                ELSE execution_request_id
              END,
              updated_at = ?

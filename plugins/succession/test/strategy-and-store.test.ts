@@ -1177,6 +1177,170 @@ test('Legacy SQLite & PGlite migration deduplicates historical active proposals 
   assert.equal(migratedSqlite.getProposal('old-reminded')?.status, 'cancelled');
   assert.equal(migratedSqlite.getProposal('legacy-failed')?.failureCount, 1);
 
+  // P1-C: Same-millisecond legacy rows without seq inserted in z -> a order must converge identically on SQLite & PGlite
+  const sameMsDir = await mkdtemp(join(tmpdir(), 'pier-succession-same-ms-mig-'));
+  const sameMsPg = new PGlite();
+  t.after(async () => {
+    await sameMsPg.close();
+    await rm(sameMsDir, { recursive: true, force: true });
+  });
+  await mkdir(resolveSuccessionDataDir(sameMsDir), { recursive: true });
+  const rawSameMsSqlite = new DatabaseSync(successionDatabaseFile(sameMsDir));
+  rawSameMsSqlite.exec(`
+    CREATE TABLE succession_proposals (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      group_id TEXT NOT NULL,
+      group_title TEXT NOT NULL,
+      owner_id TEXT,
+      status TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      triggered_reasons_json TEXT NOT NULL,
+      health_snapshot_json TEXT,
+      reminded_at TEXT NOT NULL,
+      auto_execute_at TEXT,
+      snoozed_until TEXT,
+      execution_request_id TEXT NOT NULL,
+      to_session_id TEXT,
+      distilled INTEGER,
+      transferred_work_count INTEGER,
+      rebound_directory_count INTEGER,
+      verification_receipt_json TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+    INSERT INTO succession_proposals (id, session_id, group_id, group_title, status, reason, triggered_reasons_json, reminded_at, auto_execute_at, execution_request_id, created_at, updated_at)
+    VALUES
+      ('z-dup', 'same-ms-s', 'g1', 'G1', 'reminded', 'auto_retirement', '[]', '2026-12-28T05:00:00.000Z', '2026-12-28T05:30:00.000Z', 'req-z', '2026-12-28T05:00:00.000Z', '2026-12-28T05:00:00.000Z'),
+      ('a-dup', 'same-ms-s', 'g1', 'G1', 'reminded', 'auto_retirement', '[]', '2026-12-28T05:00:00.000Z', '2026-12-28T05:30:00.000Z', 'req-a', '2026-12-28T05:00:00.000Z', '2026-12-28T05:00:00.000Z');
+  `);
+  rawSameMsSqlite.close();
+  await sameMsPg.exec(`
+    CREATE TABLE "public"."succession_proposals" (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      group_id TEXT NOT NULL,
+      group_title TEXT NOT NULL,
+      owner_id TEXT,
+      status TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      triggered_reasons_json TEXT NOT NULL,
+      health_snapshot_json TEXT,
+      reminded_at TEXT NOT NULL,
+      auto_execute_at TEXT,
+      snoozed_until TEXT,
+      execution_request_id TEXT NOT NULL,
+      to_session_id TEXT,
+      distilled BOOLEAN,
+      transferred_work_count INTEGER,
+      rebound_directory_count INTEGER,
+      verification_receipt_json TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+    INSERT INTO "public"."succession_proposals" (id, session_id, group_id, group_title, status, reason, triggered_reasons_json, reminded_at, auto_execute_at, execution_request_id, created_at, updated_at)
+    VALUES
+      ('z-dup', 'same-ms-s', 'g1', 'G1', 'reminded', 'auto_retirement', '[]', '2026-12-28T05:00:00.000Z', '2026-12-28T05:30:00.000Z', 'req-z', '2026-12-28T05:00:00.000Z', '2026-12-28T05:00:00.000Z'),
+      ('a-dup', 'same-ms-s', 'g1', 'G1', 'reminded', 'auto_retirement', '[]', '2026-12-28T05:00:00.000Z', '2026-12-28T05:30:00.000Z', 'req-a', '2026-12-28T05:00:00.000Z', '2026-12-28T05:00:00.000Z');
+  `);
+
+  const sameMsSqlite = new SqliteSuccessionStore(sameMsDir);
+  t.after(() => sameMsSqlite.close());
+  const sameMsPgStore = new PostgresSuccessionStore(createPgliteDb(sameMsPg));
+  await sameMsPgStore.init();
+
+  const sqliteActive = sameMsSqlite.getActiveProposalForSession('same-ms-s');
+  const pgActive = await sameMsPgStore.getActiveProposalForSession('same-ms-s');
+  assert.equal(
+    sqliteActive?.id,
+    pgActive?.id,
+    'SQLite & PGlite must keep identical active row on same-ms legacy migration',
+  );
+  assert.equal(sqliteActive?.id, 'z-dup');
+  assert.equal(sameMsSqlite.getProposal('a-dup')?.status, 'cancelled');
+  assert.equal((await sameMsPgStore.getProposal('a-dup'))?.status, 'cancelled');
+  assert.deepEqual(
+    sameMsSqlite.listProposals({ sessionId: 'same-ms-s', limit: 1 }).map((p) => p.id),
+    (await sameMsPgStore.listProposals({ sessionId: 'same-ms-s', limit: 1 })).map((p) => p.id),
+    'SQLite & PGlite limit=1 must match after same-ms legacy migration',
+  );
+
+  // P0-A dual-DB store contract: createAutoProposalIfEligible after backoff expiry reopens failed proposal with toSessionId in place
+  for (const [storeLabel, st] of [
+    ['sqlite', sameMsSqlite],
+    ['pglite', sameMsPgStore],
+  ] as const) {
+    const pId = randomUUID();
+    const origReqId = randomUUID();
+    const ts = '2026-12-28T10:00:00.000Z';
+    await st.createProposal({
+      id: pId,
+      sessionId: 'p0a-reopen-s',
+      groupId: 'g-p0a',
+      groupTitle: 'P0A',
+      reason: 'auto_retirement',
+      triggeredReasons: ['high'],
+      remindedAt: ts,
+      autoExecuteAt: ts,
+      executionRequestId: origReqId,
+      createdAt: ts,
+    });
+    await st.updateProposal(pId, {
+      status: 'failed',
+      toSessionId: 'coord-created-once',
+      errorCode: 'db_busy',
+      errorMessage: 'busy',
+      failureCount: 1,
+      completedAt: ts,
+      updatedAt: ts,
+    });
+    const reopened = await st.createAutoProposalIfEligible(
+      {
+        id: randomUUID(),
+        sessionId: 'p0a-reopen-s',
+        groupId: 'g-p0a',
+        groupTitle: 'P0A',
+        reason: 'auto_retirement',
+        triggeredReasons: ['high again'],
+        remindedAt: '2026-12-28T11:05:00.000Z',
+        autoExecuteAt: '2026-12-28T11:35:00.000Z',
+        executionRequestId: randomUUID(),
+        createdAt: '2026-12-28T11:05:00.000Z',
+      },
+      {
+        nowMs: Date.parse('2026-12-28T11:05:00.000Z'),
+        isBackoffActive: () => false,
+      },
+    );
+    assert.equal(
+      reopened.status,
+      'created',
+      `[${storeLabel}] must reopen resumable failed proposal`,
+    );
+    assert.equal(reopened.proposal.id, pId, `[${storeLabel}] must keep original proposal id`);
+    assert.equal(
+      reopened.proposal.executionRequestId,
+      origReqId,
+      `[${storeLabel}] must preserve original executionRequestId`,
+    );
+    assert.equal(
+      reopened.proposal.toSessionId,
+      'coord-created-once',
+      `[${storeLabel}] must preserve persisted toSessionId`,
+    );
+    assert.equal(
+      (await st.listProposals({ sessionId: 'p0a-reopen-s', limit: 10 })).length,
+      1,
+      `[${storeLabel}] must not insert a duplicate proposal row`,
+    );
+  }
+
   // 2. Legacy Postgres schema with duplicate active rows & missing seq/failure_count
   await pg.exec(`
     CREATE TABLE "public"."succession_proposals" (

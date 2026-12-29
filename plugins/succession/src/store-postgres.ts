@@ -340,6 +340,51 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
         return { status: 'backoff_active' };
       }
 
+      // P0-A: If the latest failed proposal already persisted a created successor (toSessionId),
+      // reopen it in place (preserving id, executionRequestId, toSessionId, and failureCount)
+      // instead of creating a new proposal that would trigger a second createSession!
+      const latest = recent[0];
+      if (
+        latest?.status === 'failed' &&
+        (latest.toSessionId || latest.errorCode === 'delivery_unknown')
+      ) {
+        const now = input.createdAt ?? new Date().toISOString();
+        const reopenedRes = await tx.query<ProposalRow>(
+          `UPDATE ${this.proposalsTable}
+           SET status = 'reminded',
+               profile_id = $1,
+               profile_mode = $2,
+               calibration_status = $3,
+               triggered_reasons_json = $4,
+               health_snapshot_json = $5,
+               reminded_at = $6,
+               auto_execute_at = $7,
+               snoozed_until = NULL,
+               updated_at = $8,
+               completed_at = NULL
+           WHERE id = $9 AND status = 'failed'
+           RETURNING *`,
+          [
+            input.profileId ?? latest.profileId ?? null,
+            input.profileMode ?? latest.profileMode ?? null,
+            input.calibrationStatus ?? latest.calibrationStatus ?? null,
+            JSON.stringify(input.triggeredReasons),
+            input.healthSnapshot
+              ? JSON.stringify(input.healthSnapshot)
+              : latest.healthSnapshot
+                ? JSON.stringify(latest.healthSnapshot)
+                : null,
+            input.remindedAt,
+            input.autoExecuteAt,
+            now,
+            latest.id,
+          ],
+        );
+        if (reopenedRes.rows[0]) {
+          return { status: 'created', proposal: mapProposalRow(reopenedRes.rows[0]) };
+        }
+      }
+
       return { status: 'created', proposal: await this.insertProposalWithExecutor(tx, input) };
     });
   }
@@ -433,7 +478,11 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
       `UPDATE ${this.proposalsTable}
        SET status = 'executing',
            execution_request_id = CASE
-             WHEN status = 'failed' AND to_session_id IS NULL AND $1::text IS NOT NULL THEN $1::text
+             WHEN status = 'failed'
+               AND to_session_id IS NULL
+               AND COALESCE(error_code, '') <> 'delivery_unknown'
+               AND $1::text IS NOT NULL
+             THEN $1::text
              ELSE execution_request_id
            END,
            updated_at = $2

@@ -255,19 +255,22 @@ test('failureNote formats known handover error codes in ZH/EN and never leaks st
   const unknownZh = failureNote(
     {
       errorCode: 'unexpected_internal_boom',
-      errorMessage: 'Error: secret=sk-123456\n    at /data00/internal/foo.ts:99:1',
+      errorMessage: 'Error: secret=sk-123456\n    at /private/app/foo.ts:99:1',
     },
     false,
   );
   const unknownEn = failureNote(
     {
       errorCode: 'unexpected_internal_boom',
-      errorMessage: 'Error: secret=sk-123456\n    at /data00/internal/foo.ts:99:1',
+      errorMessage: 'Error: secret=sk-123456\n    at /private/app/foo.ts:99:1',
     },
     true,
   );
-  assert.doesNotMatch(unknownZh, /sk-123456|\/data00\/|unexpected_internal_boom/);
-  assert.doesNotMatch(unknownEn, /sk-123456|\/data00\/|unexpected_internal_boom|[\u4e00-\u9fff]/);
+  assert.doesNotMatch(unknownZh, /sk-123456|\/private\/app\/|unexpected_internal_boom/);
+  assert.doesNotMatch(
+    unknownEn,
+    /sk-123456|\/private\/app\/|unexpected_internal_boom|[\u4e00-\u9fff]/,
+  );
 
   // P1-3: actionErrorNote only uses whitelisted error codes and never renders raw Error.message
   const leaked = new Error('HTTP 502 Bad Gateway at /var/lib/pier/secret.key?token=abc_secret_999');
