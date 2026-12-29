@@ -969,13 +969,20 @@ export class RecursiveDelegationEngine {
     const initialCallbacks = await this.store.listDelegations({ onlyCallbacks: true });
     for (const d of initialCallbacks) {
       if (this.closed) return;
+      const pendingLagTurn = delegationRearmMeta(d)?.pendingReplyTurnId;
       if (
         d.status === 'reviewing' &&
         d.autoRounds >= d.maxAutoRounds &&
-        d.pendingCallback &&
-        (d.lastChildActivity === 'running' || callback(d).child?.waiting)
+        ((d.pendingCallback && (d.lastChildActivity === 'running' || callback(d).child?.waiting)) ||
+          (!d.pendingCallback && Boolean(pendingLagTurn)))
       ) {
-        await this.children.recover(d);
+        if (!d.pendingCallback && (await this.store.hasOpenChildDelegations(d.childSessionId))) {
+          continue;
+        }
+        await this.children.recover(
+          d,
+          pendingLagTurn ? { type: 'turn.completed', turnId: pendingLagTurn } : undefined,
+        );
       }
     }
     const work = await this.store.listDelegations({ onlyCallbacks: true });

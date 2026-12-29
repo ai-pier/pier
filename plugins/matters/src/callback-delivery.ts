@@ -21,7 +21,7 @@ import { emitTransition } from './events.ts';
 import { formatMatterCallbackEnvelope, type MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
-export function fullReply(detail: Detail, anchoredReplyId?: string) {
+export function fullReply(detail: Detail, anchoredReplyId?: string, afterReplyId?: string) {
   const isFinalAssistant = (m: Detail['messages'][number]) =>
     m.role === 'assistant' &&
     !m.provisional &&
@@ -32,9 +32,15 @@ export function fullReply(detail: Detail, anchoredReplyId?: string) {
     const idx = detail.messages.findIndex((m) => m.id === anchoredReplyId && isFinalAssistant(m));
     if (idx < 0) return undefined;
     const anchored = detail.messages[idx]!;
-    // Strictly bound to messages AT OR BEFORE `anchoredReplyId` so messages appended later
-    // to the same turn after this round was sealed never leak into the anchored reply.
-    const bounded = detail.messages.slice(0, idx + 1);
+    // Strictly bound to messages strictly AFTER `afterReplyId` (previous round's reply)
+    // and AT OR BEFORE `anchoredReplyId` so neither earlier rounds nor later same-turn
+    // appends ever leak into this round's reply.
+    const afterIdx =
+      afterReplyId && afterReplyId !== anchoredReplyId
+        ? detail.messages.findIndex((m) => m.id === afterReplyId)
+        : -1;
+    const startIdx = afterIdx >= 0 && afterIdx < idx ? afterIdx + 1 : 0;
+    const bounded = detail.messages.slice(startIdx, idx + 1);
     if (anchored.turnId) {
       const sameTurn = bounded.filter((m) => m.turnId === anchored.turnId && isFinalAssistant(m));
       if (sameTurn.length) return sameTurn.map((m) => m.text).join('\n\n');
@@ -100,15 +106,21 @@ export function resolveAnchoredReviewReply(
     };
   }
 
-  const fromDetail = detail ? fullReply(detail, anchoredId) : undefined;
   const persisted = delegationRearmMeta(delegation)?.anchoredReply;
+  const afterReplyId = persisted?.id === anchoredId ? persisted.afterReplyId : undefined;
+  const fromDetail = detail ? fullReply(detail, anchoredId, afterReplyId) : undefined;
   const text = fromDetail ?? (persisted?.id === anchoredId ? persisted.text : undefined);
   if (text) {
     let digest: string;
     if (fromDetail && detail) {
       const idx = detail.messages.findIndex((m) => m.id === anchoredId);
+      const afterIdx =
+        afterReplyId && afterReplyId !== anchoredId
+          ? detail.messages.findIndex((m) => m.id === afterReplyId)
+          : -1;
+      const startIdx = afterIdx >= 0 && afterIdx < idx ? afterIdx + 1 : 0;
       const slicedDetail: Detail =
-        idx >= 0 ? { ...detail, messages: detail.messages.slice(0, idx + 1) } : detail;
+        idx >= 0 ? { ...detail, messages: detail.messages.slice(startIdx, idx + 1) } : detail;
       digest = extractMentionDigest(slicedDetail) ?? text.trim().slice(0, 600);
     } else {
       digest = text.trim().slice(0, 600);

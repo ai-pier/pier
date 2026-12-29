@@ -239,9 +239,11 @@ export async function rearmDelegationOnSend(
     latest.status === 'completed' &&
     senderKind === 'human' &&
     (!humanInput || Boolean(humanInput.input.queuedId));
+  const preservedReplyId = latestCallback.child?.last?.reply ?? existingMeta?.lastDeliveredReplyId;
   const nextRearmMeta: DelegationRearmMeta = {
     lastRearmRequestId: requestId,
     rearmedBaseRounds: latest.autoRounds,
+    ...(preservedReplyId && { lastDeliveredReplyId: preservedReplyId }),
     ...(keepRestorable && {
       restorableAutoIdle: {
         completedAt: latest.completedAt ?? new Date().toISOString(),

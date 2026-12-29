@@ -151,16 +151,18 @@ export function reviewOutput(
   detail: Detail | undefined,
   child?: ChildRound,
   event?: ReviewEvent,
-  options?: { requireFreshReply?: boolean },
+  options?: { requireFreshReply?: boolean; lastDeliveredReplyId?: string },
 ) {
   const rawReply = detail?.messages.findLast(isFinalAssistantMessage);
   const input = detail?.messages.findLast((m) => m.role === 'user');
   const historyTurn = detail?.turns?.at(-1)?.id ?? rawReply?.turnId ?? input?.turnId;
   const last = child?.last;
-  // A failed/interrupted round that produced no new final answer MUST NOT inherit the
-  // previous round's completed reply ID (`FIRST_ANSWER`) as its own output.
+  const priorReplyId = last?.reply ?? options?.lastDeliveredReplyId;
+  // A failed/interrupted round that produced no new final answer MUST NOT inherit any
+  // previously delivered reply ID (`FIRST_ANSWER`) — even on repeated failure signals
+  // after `last.reply` was cleared on the first failure report.
   const reply =
-    state !== 'idle' && last?.reply && rawReply?.id === last.reply ? undefined : rawReply;
+    state !== 'idle' && priorReplyId && rawReply?.id === priorReplyId ? undefined : rawReply;
   const sameInput = last && last.input === input?.id && last.historyTurn === historyTurn;
   const failure: SessionTurnFailure | undefined =
     state === 'failed'
@@ -185,15 +187,15 @@ export function reviewOutput(
   };
   if (!last) return next;
   // Separate "new dispatch observed" from "new final answer persisted":
-  // When a previous round already produced a final assistant reply (`last.reply`),
+  // When a previous round already produced a final assistant reply (`priorReplyId`),
   // never advance rounds or replay the stale reply while the snapshot either:
   //   1. has NO final assistant message at all (empty snapshot, commentary-only, or
   //      user-only sliding window slice), OR
-  //   2. still ends at the exact previous `last.reply` ID under any real dispatch/history
+  //   2. still ends at the exact previous `priorReplyId` under any real dispatch/history
   //      signal (requestId, re-arm, user input, or structured turn history).
-  if (state === 'idle' && last.reply) {
+  if (state === 'idle' && priorReplyId) {
     if (detail && !reply) return undefined;
-    if (next.reply === last.reply) {
+    if (next.reply === priorReplyId) {
       const targetTurnId = event?.turnId ?? child?.start?.turnId;
       const hasRequestIdDispatch = Boolean(event?.requestId || child?.start?.requestId);
       const hasReplyGuardContext = Boolean(
@@ -219,6 +221,11 @@ export function reviewOutput(
   if (historyTurn && last.historyTurn && historyTurn !== last.historyTurn) return next;
   if (event?.turnId && last.turnId && event.turnId !== last.turnId) return next;
   if (event?.requestId && last.requestId && event.requestId !== last.requestId) return next;
+  // Idempotently merge repeated failure/interrupted reports for the same round when no
+  // new reply/input/turnId/requestId arrived (ignore catalog `updatedAt` churn).
+  if (state !== 'idle' && last.state === state) {
+    return undefined;
+  }
   if (
     !next.reply &&
     !last.reply &&

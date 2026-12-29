@@ -25,10 +25,12 @@ export const rearmMetaSchema = z.object({
     })
     .optional(),
   pendingReplyTurnId: z.string().min(1).optional(),
+  lastDeliveredReplyId: z.string().min(1).optional(),
   anchoredReply: z
     .object({
       id: z.string().min(1),
       text: z.string().min(1),
+      afterReplyId: z.string().min(1).optional(),
     })
     .optional(),
 });
@@ -41,10 +43,14 @@ export function encodeRearmMeta(meta?: DelegationRearmMeta | null): string | nul
     ...(meta.rearmedBaseRounds !== undefined && { rearmedBaseRounds: meta.rearmedBaseRounds }),
     ...(meta.restorableAutoIdle && { restorableAutoIdle: meta.restorableAutoIdle }),
     ...(meta.pendingReplyTurnId && { pendingReplyTurnId: meta.pendingReplyTurnId }),
+    ...(meta.lastDeliveredReplyId && { lastDeliveredReplyId: meta.lastDeliveredReplyId }),
     ...(meta.anchoredReply && {
       anchoredReply: {
         id: meta.anchoredReply.id,
         text: meta.anchoredReply.text.slice(0, MAX_ANCHORED_REPLY_CHARS),
+        ...(meta.anchoredReply.afterReplyId && {
+          afterReplyId: meta.anchoredReply.afterReplyId,
+        }),
       },
     }),
   };

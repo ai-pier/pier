@@ -221,7 +221,10 @@ export interface CallbackBatch {
 
 export function childBusy(d: MatterDelegation) {
   return (
-    d.status === 'reviewing' && (callback(d).child?.waiting || d.lastChildActivity === 'running')
+    d.status === 'reviewing' &&
+    (callback(d).child?.waiting ||
+      d.lastChildActivity === 'running' ||
+      Boolean(delegationRearmMeta(d)?.pendingReplyTurnId))
   );
 }
 
@@ -519,10 +522,18 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
   if (patch.rearmRequestId) {
     nextRearmMeta = { ...nextRearmMeta, lastRearmRequestId: patch.rearmRequestId };
   }
-  // Once a genuine turn starts, finishes to review, or cancels, drop any queued rollback voucher.
+  // Once a genuine turn starts, finishes to review, or reaches a terminal/manual state,
+  // drop any queued rollback voucher; preserve `pendingReplyTurnId` during progressOnly writes.
+  const clearPendingReplyTurnId =
+    status === 'completed' ||
+    status === 'cancelled' ||
+    status === 'needs-human' ||
+    status === 'paused-by-human' ||
+    (status !== 'active' && !input.progressOnly && !patch.rearmMeta?.pendingReplyTurnId);
   if (
     nextRearmMeta &&
     (status === 'reviewing' ||
+      status === 'completed' ||
       status === 'cancelled' ||
       status === 'needs-human' ||
       status === 'paused-by-human' ||
@@ -531,7 +542,7 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     nextRearmMeta = {
       ...nextRearmMeta,
       restorableAutoIdle: undefined,
-      ...(status !== 'active' && { pendingReplyTurnId: undefined }),
+      ...(clearPendingReplyTurnId && { pendingReplyTurnId: undefined }),
     };
   }
   const completedAt =

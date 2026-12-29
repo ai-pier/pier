@@ -111,12 +111,15 @@ export class ChildReviews {
           // Budget exhausted: record live `lastChildActivity = 'running'` via `progressOnly`
           // so a delivered round-1 review cannot prematurely auto-close while the child is
           // actively running a rework turn (preserving needs-human circuit breaker), while
-          // never reopening to `active` or wiping `pendingCallback`/`delivery`.
-          if (d.lastChildActivity !== state) {
+          // never reopening to `active` or wiping `pendingCallback`/`delivery`. Record real
+          // dispatch identity (`start`) only on genuine turn starts (not running snapshots).
+          const start = !d.pendingCallback ? newDispatch(event, child) : undefined;
+          if (d.lastChildActivity !== state || (start && !child?.start)) {
             await this.store.transitionDelegation(d.id, {
               expected: d,
               progressOnly: true,
               lastChildActivity: state,
+              ...(start && { child: { ...child, start } }),
             });
           } else continue;
         } else {
@@ -279,8 +282,10 @@ export class ChildReviews {
         : undefined;
     const failureSummary = failure ? formatDelegationFailureSummary(failure) : undefined;
     const rearmMeta = delegationRearmMeta(d);
+    const priorReplyId = child?.last?.reply ?? rearmMeta?.lastDeliveredReplyId;
     const last = reviewOutput(state, detail, child, event, {
-      requireFreshReply: Boolean(rearmMeta?.lastRearmRequestId),
+      requireFreshReply: Boolean(rearmMeta?.lastRearmRequestId || rearmMeta?.pendingReplyTurnId),
+      lastDeliveredReplyId: rearmMeta?.lastDeliveredReplyId,
     });
     if (event?.type === 'message.added' && (!last?.reply || last.reply !== event.messageId)) return;
     // Existing reviews created without a checkpoint already consumed their
@@ -288,12 +293,22 @@ export class ChildReviews {
     const baseline = d.status === 'reviewing' && !child?.last && state === 'idle';
     if (!last || baseline) {
       const latestReplyId = detail?.messages.findLast(isFinalAssistantMessage)?.id;
+      const budgetExhaustedReviewLagged =
+        d.status === 'reviewing' &&
+        d.autoRounds >= d.maxAutoRounds &&
+        !d.pendingCallback &&
+        (Boolean(child?.start) ||
+          Boolean(rearmMeta?.pendingReplyTurnId) ||
+          (event?.type === 'turn.completed' &&
+            (!event.turnId || event.turnId !== child?.last?.turnId)) ||
+          Boolean(event?.turnId && event.turnId !== child?.last?.turnId) ||
+          Boolean(event?.requestId && event.requestId !== child?.last?.requestId));
       const laggedReplyTurnId =
         !baseline &&
         state === 'idle' &&
-        d.status === 'active' &&
-        Boolean(child?.last?.reply) &&
-        (!latestReplyId || latestReplyId === child?.last?.reply)
+        (d.status === 'active' || budgetExhaustedReviewLagged) &&
+        Boolean(priorReplyId) &&
+        (!latestReplyId || latestReplyId === priorReplyId)
           ? (event?.turnId ??
             event?.requestId ??
             child?.start?.turnId ??
@@ -346,8 +361,18 @@ export class ChildReviews {
     const matter = await this.store.requireMatter(d.matterId);
     const autoWake = matter.policy.autoWakeSupervisors;
     const pendingCallback = autoWake && d.autoRounds < d.maxAutoRounds;
+    const afterReplyId =
+      state === 'idle' && last.reply && priorReplyId && priorReplyId !== last.reply
+        ? priorReplyId
+        : undefined;
     const anchoredText =
-      state === 'idle' && last.reply && detail ? fullReply(detail, last.reply) : undefined;
+      state === 'idle' && last.reply && detail
+        ? fullReply(detail, last.reply, afterReplyId)
+        : undefined;
+    const nextLastDeliveredReplyId =
+      state === 'idle' && last.reply
+        ? last.reply
+        : (priorReplyId ?? rearmMeta?.lastDeliveredReplyId);
     const settledSummary =
       failureSummary ??
       (state === 'failed' && !last.reply
@@ -356,14 +381,19 @@ export class ChildReviews {
           ? '[已中断] 本轮执行已中断'
           : undefined);
     const settledRearmMeta =
-      rearmMeta || (state === 'idle' && last.reply && anchoredText)
+      rearmMeta || nextLastDeliveredReplyId || (state === 'idle' && last.reply && anchoredText)
         ? {
             ...rearmMeta,
             restorableAutoIdle: undefined,
             pendingReplyTurnId: undefined,
+            ...(nextLastDeliveredReplyId && { lastDeliveredReplyId: nextLastDeliveredReplyId }),
             anchoredReply:
               state === 'idle' && last.reply && anchoredText
-                ? { id: last.reply, text: anchoredText }
+                ? {
+                    id: last.reply,
+                    text: anchoredText,
+                    ...(afterReplyId && { afterReplyId }),
+                  }
                 : undefined,
           }
         : undefined;
