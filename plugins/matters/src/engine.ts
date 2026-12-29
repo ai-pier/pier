@@ -769,6 +769,9 @@ export class RecursiveDelegationEngine {
           : event.activity?.waiting,
     };
     this.activityBySession.set(sessionId, activity);
+    if (isSupervisorBusy(activity)) {
+      this.memberAnomalyNotifier.onSupervisorBusy(sessionId);
+    }
     this.bumpSessionEventSeq(sessionId);
     if (nextState === 'running' || isWaitingActivityState(nextState)) {
       this.humanSendPendingSince.delete(sessionId);
@@ -825,7 +828,9 @@ export class RecursiveDelegationEngine {
       // 1b. If this session is a supervisor with queued child callbacks, flush once it becomes idle.
       if (nextState === 'idle') {
         await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
-        await this.memberAnomalyNotifier.onSupervisorIdle(sessionId);
+        if (!isSupervisorBusy(activity)) {
+          await this.memberAnomalyNotifier.onSupervisorIdle(sessionId);
+        }
         const queued = await this.store.listDelegations({
           supervisorSessionId: sessionId,
           onlyPendingCallbacks: true,
@@ -1214,6 +1219,7 @@ export class RecursiveDelegationEngine {
       const sent = await this.callbacks.send(supervisorSessionId, candidates, sessionsById, titles);
       if (sent && !this.closed && sequence === this.sessionEventSequence(supervisorSessionId)) {
         this.activityBySession.set(supervisorSessionId, { state: 'running' });
+        this.memberAnomalyNotifier.onSupervisorBusy(supervisorSessionId);
         this.bumpSessionEventSeq(supervisorSessionId);
       }
     } finally {

@@ -526,6 +526,7 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     assert.ok(
       f.logs.some(
         (l) =>
+          l.level === 'warn' &&
           l.message === 'pier.matters.member_anomaly_coordinator_unavailable' &&
           l.meta?.reason === 'missing_in_catalog',
       ),
@@ -533,6 +534,7 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     assert.ok(
       f.logs.some(
         (l) =>
+          l.level === 'warn' &&
           l.message === 'pier.matters.member_anomaly_coordinator_unavailable' &&
           l.meta?.reason === 'archived',
       ),
@@ -736,6 +738,137 @@ for (const backend of ['sqlite', 'postgres'] as const) {
 
     assert.equal(f.sentMessages.length, 0);
     assert.equal(f.engine.hasMemberAnomalyTimers(), false);
+    assert.equal(f.engine.memberAnomalyDeferredCount(), 0);
+  });
+
+  test(`[${backend}] R2 P1-a: onSupervisorIdle flushes 2 deferred anomalies in one send even when listSessions() still returns stale running`, async (t) => {
+    const f = await createBackendFixture(t, backend, 15);
+    const matter = await f.store.createMatter({ title: 'Stale Running Catalog Matter' });
+    await f.store.assignSession(matter.id, { sessionId: 'lead-stale', role: 'coordinator' });
+    await f.store.assignSession(matter.id, { sessionId: 'member-s1', role: 'member' });
+    await f.store.assignSession(matter.id, { sessionId: 'member-s2', role: 'member' });
+
+    // Catalog intentionally stays stale `running` throughout the test.
+    f.sessions.set('lead-stale', makeSession('lead-stale', 'Lead Stale', 'running'));
+    f.sessions.set('member-s1', makeSession('member-s1', 'Worker S1'));
+    f.sessions.set('member-s2', makeSession('member-s2', 'Worker S2'));
+
+    await f.emitEvent('turn.failed', 'member-s1', { turnId: 't-s1' });
+    await f.emitEvent('turn.interrupted', 'member-s2', { turnId: 't-s2' });
+    await waitFor(() => f.engine.memberAnomalyDeferredCount() === 2);
+    assert.equal(f.sentMessages.length, 0);
+
+    // Real coordinator idle event arrives while catalog still reports `running`.
+    await f.emitEvent('turn.completed', 'lead-stale', { turnId: 't-lead-idle' });
+    await waitFor(() => f.sentMessages.length === 1);
+
+    assert.equal(f.sentMessages.length, 1);
+    assert.equal(f.sentMessages[0]!.sessionId, 'lead-stale');
+    assert.equal(parseMatterCallbackEnvelope(f.sentMessages[0]!.text).items.length, 2);
+    assert.match(f.sentMessages[0]!.text, /sessionId=member-s1/);
+    assert.match(f.sentMessages[0]!.text, /sessionId=member-s2/);
+    assert.equal(f.engine.memberAnomalyDeferredCount(), 0);
+  });
+
+  test(`[${backend}] R2 P1-b: idle arriving during transient send_in_progress retries via microtask and delivers even with stale running catalog`, async (t) => {
+    let sendAttempt = 0;
+    let enteredFirstSend!: () => void;
+    let releaseFirstSend!: () => void;
+    const firstSendStarted = new Promise<void>((resolve) => {
+      enteredFirstSend = resolve;
+    });
+    const firstSendGate = new Promise<void>((resolve) => {
+      releaseFirstSend = resolve;
+    });
+
+    const f = await createBackendFixture(t, backend, 15, {
+      async onSendSystemMessage() {
+        sendAttempt += 1;
+        if (sendAttempt === 1) {
+          enteredFirstSend();
+          await firstSendGate;
+          throw new PierError('send_in_progress', 'busy', 409);
+        }
+      },
+    });
+    const matter = await f.store.createMatter({ title: 'Microtask Retry Matter' });
+    await f.store.assignSession(matter.id, { sessionId: 'lead-retry', role: 'coordinator' });
+    await f.store.assignSession(matter.id, { sessionId: 'member-r1', role: 'member' });
+
+    // Start with idle catalog so initial debounce flush attempts sendSystemMessage immediately.
+    f.sessions.set('lead-retry', makeSession('lead-retry', 'Lead Retry', 'idle'));
+    f.sessions.set('member-r1', makeSession('member-r1', 'Worker R1'));
+
+    await f.emitEvent('turn.failed', 'member-r1', { turnId: 't-r1' });
+    await firstSendStarted;
+
+    // While the first send is in flight, catalog lags at `running` AND a real `turn.completed` arrives.
+    f.sessions.set('lead-retry', makeSession('lead-retry', 'Lead Retry', 'running'));
+    await f.emitEvent('turn.completed', 'lead-retry', { turnId: 't-retry-idle' });
+
+    // Release first send to fail with transient send_in_progress -> microtask retry must succeed.
+    releaseFirstSend();
+    await waitFor(() => f.sentMessages.length === 1);
+
+    assert.equal(sendAttempt, 2);
+    assert.equal(f.sentMessages.length, 1);
+    assert.equal(f.sentMessages[0]!.sessionId, 'lead-retry');
+    assert.match(f.sentMessages[0]!.text, /sessionId=member-r1/);
+    assert.equal(f.engine.memberAnomalyDeferredCount(), 0);
+  });
+
+  test(`[${backend}] R2 P1-c: new turn.started after onSupervisorIdle keeps anomalies deferred until next idle`, async (t) => {
+    let listCalls = 0;
+    let enteredIdleList!: () => void;
+    let releaseIdleList!: () => void;
+    const idleListStarted = new Promise<void>((resolve) => {
+      enteredIdleList = resolve;
+    });
+    const idleListGate = new Promise<void>((resolve) => {
+      releaseIdleList = resolve;
+    });
+
+    const f = await createBackendFixture(t, backend, 15, {
+      async onListSessions() {
+        listCalls += 1;
+        // Call #1 is initial debounce flush (defers because lead is running).
+        // Call #2 is triggered by onSupervisorIdle -> hold here while turn.started arrives.
+        if (listCalls === 2) {
+          enteredIdleList();
+          await idleListGate;
+        }
+      },
+    });
+    const matter = await f.store.createMatter({ title: 'Busy After Idle Matter' });
+    await f.store.assignSession(matter.id, { sessionId: 'lead-busy', role: 'coordinator' });
+    await f.store.assignSession(matter.id, { sessionId: 'member-busy', role: 'member' });
+
+    f.sessions.set('lead-busy', makeSession('lead-busy', 'Lead Busy', 'running'));
+    f.sessions.set('member-busy', makeSession('member-busy', 'Worker Busy'));
+
+    await f.emitEvent('turn.failed', 'member-busy', { turnId: 't-busy-1' });
+    await waitFor(() => f.engine.memberAnomalyDeferredCount() === 1);
+
+    // Trigger onSupervisorIdle; pause inside its listSessions() call.
+    const idlePromise = f.emitEvent('turn.completed', 'lead-busy', { turnId: 't-lead-idle-1' });
+    await idleListStarted;
+
+    // Coordinator genuinely starts a new turn before listSessions() completes.
+    const startPromise = f.emitEvent('turn.started', 'lead-busy', { turnId: 't-lead-run-2' });
+    releaseIdleList();
+    await idlePromise;
+    await startPromise;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Must remain deferred, zero premature sends while coordinator is busy.
+    assert.equal(f.sentMessages.length, 0);
+    assert.equal(f.engine.memberAnomalyDeferredCount(), 1);
+
+    // Once the new turn completes, the deferred anomaly delivers cleanly.
+    await f.emitEvent('turn.completed', 'lead-busy', { turnId: 't-lead-run-2' });
+    await waitFor(() => f.sentMessages.length === 1);
+    assert.equal(f.sentMessages[0]!.sessionId, 'lead-busy');
+    assert.match(f.sentMessages[0]!.text, /sessionId=member-busy/);
     assert.equal(f.engine.memberAnomalyDeferredCount(), 0);
   });
 }

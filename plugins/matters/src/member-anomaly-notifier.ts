@@ -55,6 +55,11 @@ interface ReadyMemberAnomaly {
   lastFailure?: SessionTurnFailure;
 }
 
+interface TrustedIdleContext {
+  sessionId: string;
+  idleSeq: number;
+}
+
 function makeDebounceKey(matterId: string, sessionId: string): string {
   return `${matterId}\0${sessionId}`;
 }
@@ -83,6 +88,7 @@ export class MemberAnomalyNotifier {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly deferred = new Map<string, PendingMemberAnomaly>();
   private readonly idleSeqBySession = new Map<string, number>();
+  private readonly busyAfterIdleSeq = new Map<string, number>();
   private readonly seenKeys = new Map<string, true>();
   private closed = false;
 
@@ -115,7 +121,26 @@ export class MemberAnomalyNotifier {
     this.pending.clear();
     this.deferred.clear();
     this.idleSeqBySession.clear();
+    this.busyAfterIdleSeq.clear();
     this.seenKeys.clear();
+  }
+
+  onSupervisorBusy(sessionId: string): void {
+    if (this.isStopped() || !sessionId) return;
+    const seq = this.getIdleSeq(sessionId);
+    if (this.busyAfterIdleSeq.has(sessionId)) {
+      this.busyAfterIdleSeq.delete(sessionId);
+    } else if (this.busyAfterIdleSeq.size >= MAX_IDLE_SEQ_ENTRIES) {
+      const oldest = this.busyAfterIdleSeq.keys().next().value;
+      if (oldest !== undefined) this.busyAfterIdleSeq.delete(oldest);
+    }
+    this.busyAfterIdleSeq.set(sessionId, seq);
+  }
+
+  private hasBusySinceIdle(sessionId: string, idleSeq: number): boolean {
+    return (
+      this.getIdleSeq(sessionId) === idleSeq && this.busyAfterIdleSeq.get(sessionId) === idleSeq
+    );
   }
 
   private isStopped(): boolean {
@@ -277,13 +302,31 @@ export class MemberAnomalyNotifier {
 
   async onSupervisorIdle(idleSessionId: string): Promise<void> {
     if (this.isStopped()) return;
+    if (isSupervisorBusy(this.options.getActivity(idleSessionId))) return;
     // Synchronously bump the monotonic idle sequence BEFORE any await so concurrent
     // in-flight catalog lookups immediately detect stale `busy` snapshots.
-    this.bumpIdleSeq(idleSessionId);
-    if (this.deferred.size === 0) return;
+    const idleSeq = this.bumpIdleSeq(idleSessionId);
+    this.busyAfterIdleSeq.delete(idleSessionId);
+    await this.flushDeferredForSupervisor(idleSessionId, idleSeq);
+  }
+
+  private async flushDeferredForSupervisor(idleSessionId: string, idleSeq: number): Promise<void> {
+    if (this.isStopped() || this.deferred.size === 0) return;
+    if (
+      this.hasBusySinceIdle(idleSessionId, idleSeq) ||
+      isSupervisorBusy(this.options.getActivity(idleSessionId))
+    ) {
+      return;
+    }
 
     const bindings = await this.store.sessionBindings(idleSessionId);
     if (this.isStopped()) return;
+    if (
+      this.hasBusySinceIdle(idleSessionId, idleSeq) ||
+      isSupervisorBusy(this.options.getActivity(idleSessionId))
+    ) {
+      return;
+    }
     const activeCoordinatorMatters = new Set(
       bindings
         .filter((b) => b.role === 'coordinator' && b.workState === 'active' && !b.handedOverTo)
@@ -298,7 +341,7 @@ export class MemberAnomalyNotifier {
       matched.push(entry);
     }
     if (matched.length === 0) return;
-    await this.deliverEntries(matched);
+    await this.deliverEntries(matched, { sessionId: idleSessionId, idleSeq });
   }
 
   private async flushKey(debounceKey: string): Promise<void> {
@@ -321,7 +364,10 @@ export class MemberAnomalyNotifier {
     await this.deliverEntries([entry]);
   }
 
-  private async deliverEntries(entries: readonly PendingMemberAnomaly[]): Promise<void> {
+  private async deliverEntries(
+    entries: readonly PendingMemberAnomaly[],
+    trustedIdleSession?: TrustedIdleContext,
+  ): Promise<void> {
     if (this.isStopped() || entries.length === 0) return;
 
     // Capture monotonic idle sequence BEFORE awaiting catalog so an `onSupervisorIdle`
@@ -390,7 +436,7 @@ export class MemberAnomalyNotifier {
 
       const liveCoordinator = sessionsById.get(coordinatorSessionId);
       if (!liveCoordinator || liveCoordinator.archived === true) {
-        this.host.log('debug', 'pier.matters.member_anomaly_coordinator_unavailable', {
+        this.host.log('warn', 'pier.matters.member_anomaly_coordinator_unavailable', {
           matterId: entry.matterId,
           sessionId: entry.sessionId,
           coordinatorSessionId,
@@ -400,9 +446,16 @@ export class MemberAnomalyNotifier {
       }
 
       const seqBefore = idleSeqBeforeList.get(coordinatorSessionId) ?? 0;
-      const idleArrivedDuringList = this.getIdleSeq(coordinatorSessionId) !== seqBefore;
+      const currentIdleSeq = this.getIdleSeq(coordinatorSessionId);
+      const idleArrivedDuringList = currentIdleSeq !== seqBefore;
+      const matchesTrustedIdle =
+        trustedIdleSession !== undefined &&
+        trustedIdleSession.sessionId === coordinatorSessionId &&
+        currentIdleSeq >= trustedIdleSession.idleSeq;
+      const busySinceLatestIdle = this.hasBusySinceIdle(coordinatorSessionId, currentIdleSeq);
       const cachedActivity = this.options.getActivity(coordinatorSessionId);
-      const supervisorBusy = idleArrivedDuringList
+      const trustLiveIdle = (matchesTrustedIdle || idleArrivedDuringList) && !busySinceLatestIdle;
+      const supervisorBusy = trustLiveIdle
         ? isSupervisorBusy(cachedActivity)
         : isSupervisorBusy(cachedActivity) || isSupervisorBusy(liveCoordinator.activity);
       if (supervisorBusy) {
@@ -483,21 +536,26 @@ export class MemberAnomalyNotifier {
         if (isTransientCallbackFailure(code)) {
           for (const item of readyItems) this.deferEntry(item.entry);
           // If the coordinator became idle while this transient rejection was in flight,
-          // schedule an immediate microtask re-check so entries never strand in `deferred`.
+          // schedule an immediate microtask re-check carrying that observed idleSeq so
+          // stale `running` catalog snapshots cannot re-strand entries in `deferred`.
+          const retryIdleSeq = this.getIdleSeq(coordinatorSessionId);
           if (
-            this.getIdleSeq(coordinatorSessionId) !== seqBeforeSend &&
+            retryIdleSeq !== seqBeforeSend &&
+            !this.hasBusySinceIdle(coordinatorSessionId, retryIdleSeq) &&
             !isSupervisorBusy(this.options.getActivity(coordinatorSessionId))
           ) {
             queueMicrotask(() => {
               if (!this.isStopped()) {
-                void this.onSupervisorIdle(coordinatorSessionId).catch((retryError) => {
-                  if (!this.isStopped()) {
-                    this.host.log('warn', 'pier.matters.member_anomaly_retry_failed', {
-                      coordinatorSessionId,
-                      code: retryError instanceof PierError ? retryError.code : 'retry_failed',
-                    });
-                  }
-                });
+                void this.flushDeferredForSupervisor(coordinatorSessionId, retryIdleSeq).catch(
+                  (retryError) => {
+                    if (!this.isStopped()) {
+                      this.host.log('warn', 'pier.matters.member_anomaly_retry_failed', {
+                        coordinatorSessionId,
+                        code: retryError instanceof PierError ? retryError.code : 'retry_failed',
+                      });
+                    }
+                  },
+                );
               }
             });
           }
