@@ -1,7 +1,13 @@
 import type { ChildRound } from './child-round.ts';
 import type { MatterEventCursor } from './store-event-cursor.ts';
 import type { DelegationStallWatchdogState } from './stall-watchdog.ts';
-import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
+import type {
+  CallbackBatch,
+  CallbackReleases,
+  CallbackSignal,
+  DelegationCloseReason,
+  DelegationRearmMeta,
+} from './callback-state.ts';
 import type { AtomicUndoDeleteGuard, AtomicUndoDeleteResult } from './store-undo-delete.ts';
 import type {
   StoreHandoverCoordinatorInput,
@@ -156,6 +162,8 @@ export type DelegationRow = {
   pending_since?: string | null;
   callback_revision: number | string;
   callback_json: string | null;
+  close_reason?: string | null;
+  rearm_meta_json?: string | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -223,6 +231,14 @@ export interface DelegationTransitionPatch {
   escalation?: MatterEscalation | null;
   bumpEscalationRevision?: boolean;
   pendingCallback?: boolean;
+  closeReason?: DelegationCloseReason;
+  rearmRequestId?: string;
+  rearmMeta?: DelegationRearmMeta | null;
+  completedAt?: string | null;
+  restoreMemberWorkState?: MatterSessionBinding['workState'];
+  requireCoordinatorSupervisor?: boolean;
+  rejectIfHandledRequestId?: string;
+  recordHandledRequestIds?: readonly string[];
   stallWatchdog?: DelegationStallWatchdogState | null;
 }
 
@@ -309,6 +325,7 @@ export interface MattersStoreLike {
   listDelegationInputs(id: string): MaybePromise<DelegationInput[]>;
   upsertDelegationInput(id: string, input: DelegationInput): MaybePromise<void>;
   clearDelegationInputs(id: string): MaybePromise<void>;
+  hasHandledDelegationRequest(delegationId: string, requestId: string): MaybePromise<boolean>;
   listMatters(options?: {
     parentId?: string | null;
     includeArchived?: boolean;

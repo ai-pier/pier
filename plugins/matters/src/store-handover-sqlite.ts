@@ -270,6 +270,8 @@ export function handoverCoordinatorSqlite(
            pending_since = NULL,
            callback_revision = ?,
            callback_json = ?,
+           close_reason = 'explicit',
+           rearm_meta_json = NULL,
            last_summary = COALESCE(last_summary, ?),
            updated_at = ?,
            completed_at = COALESCE(completed_at, ?)

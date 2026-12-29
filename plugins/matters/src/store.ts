@@ -19,6 +19,7 @@ import {
   transition,
   type CallbackBatch,
 } from './callback-state.ts';
+import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
 import type {
   AtomicAssignSessionResult,
   DelegationRow,
@@ -539,6 +540,12 @@ export class MattersStore {
         request_id TEXT NOT NULL, state TEXT NOT NULL, delivery TEXT, turn_id TEXT,
         queued_id TEXT, client_message_id TEXT, text_preview TEXT, updated_at TEXT NOT NULL,
         PRIMARY KEY(delegation_id, request_id)
+      );
+      CREATE TABLE IF NOT EXISTS matter_delegation_handled_requests (
+        delegation_id TEXT NOT NULL REFERENCES matter_delegations(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        handled_at TEXT NOT NULL,
+        PRIMARY KEY(delegation_id, request_id)
       );`);
     // Safe idempotent migration for pre-existing matters.sqlite databases.
     const intakeCols = this.db.prepare("PRAGMA table_info('matter_intakes')").all();
@@ -702,6 +709,8 @@ export class MattersStore {
         worktree_base_branch: 'TEXT',
         worktree_base_commit: 'TEXT',
         input_rev: 'INTEGER NOT NULL DEFAULT 1',
+        close_reason: 'TEXT',
+        rearm_meta_json: 'TEXT',
       })) {
         if (!columns.some((c) => c.name === name))
           this.db.exec(`ALTER TABLE matter_delegations ADD COLUMN ${name} ${type}`);
@@ -712,6 +721,25 @@ export class MattersStore {
           ALTER TABLE matter_delegations ADD COLUMN callback_json TEXT;
           CREATE INDEX matter_callbacks ON matter_delegations(supervisor_session_id)
           WHERE status IN ('reviewing','waiting-approval') AND (pending_callback = 1 OR callback_json IS NOT NULL);`);
+      }
+      // Idempotently backfill legacy `rearm_meta_json.handledRequestIds` into the durable table.
+      const legacyRearmRows = this.db
+        .prepare(
+          'SELECT id, rearm_meta_json FROM matter_delegations WHERE rearm_meta_json IS NOT NULL',
+        )
+        .all() as Array<{ id: string; rearm_meta_json: string }>;
+      if (legacyRearmRows.length) {
+        const nowIso = new Date().toISOString();
+        const backfillStmt = this.db.prepare(
+          `INSERT INTO matter_delegation_handled_requests (delegation_id, request_id, handled_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(delegation_id, request_id) DO NOTHING`,
+        );
+        for (const row of legacyRearmRows) {
+          for (const reqId of extractLegacyHandledRequestIds(row.rearm_meta_json)) {
+            backfillStmt.run(row.id, reqId, nowIso);
+          }
+        }
       }
       this.db.exec('COMMIT');
     } catch (error) {
@@ -1562,6 +1590,7 @@ export class MattersStore {
               `UPDATE matter_delegations
                SET status = 'cancelled',
                    pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+                   close_reason = 'session_unassigned', rearm_meta_json = NULL,
                    escalation_claim_request_id = NULL,
                    last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                    updated_at = ?,
@@ -1572,6 +1601,19 @@ export class MattersStore {
             )
             .run(now, now, binding.matterId, sessionId, sessionId);
         }
+        this.db
+          .prepare(
+            `UPDATE matter_delegations
+             SET close_reason = 'session_unassigned',
+                 rearm_meta_json = NULL,
+                 callback_revision = callback_revision + 1,
+                 updated_at = ?
+             WHERE matter_id = ?
+               AND (child_session_id = ? OR supervisor_session_id = ?)
+               AND status = 'completed'
+               AND close_reason = 'auto_idle'`,
+          )
+          .run(now, binding.matterId, sessionId, sessionId);
       }
       this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, binding.matterId);
       this.db.exec('COMMIT');
@@ -2011,7 +2053,8 @@ export class MattersStore {
              stall_timeout_ms = ?, stall_watchdog_json = ?, status = ?,
              auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, receipt_json = ?, escalation_json = ?,
              escalation_revision = ?, escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?,
+             close_reason = ?, rearm_meta_json = ?
          WHERE id = ?`,
         )
         .run(
@@ -2035,8 +2078,26 @@ export class MattersStore {
           completedAt,
           edited.revision,
           edited.json,
+          edited.closeReason,
+          edited.rearmMetaJson,
           id,
         );
+      if (supervisorChanged && activeDelegationSet.has(finalStatus)) {
+        const supBinding = this.getBinding(supervisor);
+        if (!supBinding) {
+          this.assignSession(current.matterId, {
+            sessionId: supervisor,
+            role: 'coordinator',
+            contextMode: 'collaborate',
+          });
+        } else if (supBinding.role !== 'coordinator' && supBinding.workState !== 'archived') {
+          this.assignSession(supBinding.matterId, {
+            sessionId: supervisor,
+            role: 'coordinator',
+            contextMode: 'collaborate',
+          });
+        }
+      }
       if (current.status !== 'active' && status === 'active') {
         this.db
           .prepare(
@@ -2117,6 +2178,22 @@ export class MattersStore {
   claimCallbacks(batch: CallbackBatch): MatterDelegation[] {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const supRow = this.db
+        .prepare(
+          'SELECT role, work_state, handed_over_to FROM matter_sessions WHERE session_id = ?',
+        )
+        .get(batch.supervisor) as
+        | { role: string; work_state: string; handed_over_to: string | null }
+        | undefined;
+      if (
+        !supRow ||
+        supRow.role !== 'coordinator' ||
+        supRow.work_state === 'archived' ||
+        Boolean(supRow.handed_over_to)
+      ) {
+        this.db.exec('COMMIT');
+        return [];
+      }
       const current = this.listDelegations({
         supervisorSessionId: batch.supervisor,
         onlyCallbacks: true,
@@ -2171,16 +2248,80 @@ export class MattersStore {
     this.db.prepare('DELETE FROM matter_delegation_inputs WHERE delegation_id=?').run(id);
   }
 
+  hasHandledDelegationRequest(delegationId: string, requestId: string): boolean {
+    const row = this.db
+      .prepare(
+        'SELECT 1 FROM matter_delegation_handled_requests WHERE delegation_id = ? AND request_id = ?',
+      )
+      .get(delegationId, requestId);
+    return Boolean(row);
+  }
+
+  private recordHandledRequests(delegationId: string, requestIds: readonly string[], now: string) {
+    if (!requestIds.length) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO matter_delegation_handled_requests (delegation_id, request_id, handled_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(delegation_id, request_id) DO NOTHING`,
+    );
+    for (const reqId of requestIds) {
+      if (reqId) stmt.run(delegationId, reqId, now);
+    }
+  }
+
   transitionDelegation(id: string, patch: DelegationTransitionPatch): MatterDelegation | undefined {
     let result: MatterDelegation;
     let released: string | undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const current = this.getDelegation(id);
+      if (
+        current &&
+        patch.rejectIfHandledRequestId &&
+        this.hasHandledDelegationRequest(id, patch.rejectIfHandledRequestId)
+      ) {
+        this.db.exec('COMMIT');
+        return;
+      }
+      if (current && patch.requireCoordinatorSupervisor) {
+        const supRow = this.db
+          .prepare(
+            'SELECT matter_id, role, work_state, handed_over_to FROM matter_sessions WHERE session_id = ?',
+          )
+          .get(current.supervisorSessionId) as
+          | {
+              matter_id: string;
+              role: string;
+              work_state: string;
+              handed_over_to: string | null;
+            }
+          | undefined;
+        if (
+          !supRow ||
+          supRow.matter_id !== current.matterId ||
+          supRow.role !== 'coordinator' ||
+          supRow.work_state === 'archived' ||
+          Boolean(supRow.handed_over_to)
+        ) {
+          this.db.exec('COMMIT');
+          return;
+        }
+      }
       const v = current && transition(current, patch);
       if (!v) {
         this.db.exec('COMMIT');
         return;
+      }
+      if (
+        !activeDelegationSet.has(current.status) &&
+        activeDelegationSet.has(v.status) &&
+        this.wouldCreateDelegationCycle(current.supervisorSessionId, current.childSessionId, id)
+      ) {
+        throw new PierError(
+          'delegation_cycle',
+          '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
+          409,
+        );
       }
       const row = this.db
         .prepare(
@@ -2188,7 +2329,8 @@ export class MattersStore {
          SET status = ?, auto_rounds = ?, last_child_activity = ?, last_summary = ?,
              escalation_json = ?, escalation_revision = ?,
              escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?, stall_watchdog_json = ?, input_rev = input_rev + ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?,
+             close_reason = ?, rearm_meta_json = ?, stall_watchdog_json = ?, input_rev = input_rev + ?
          WHERE id = ? RETURNING *`,
         )
         .get(
@@ -2205,10 +2347,22 @@ export class MattersStore {
           v.completedAt,
           v.revision,
           v.json,
+          v.closeReason,
+          v.rearmMetaJson,
           v.stallWatchdogJson,
           Number(!!patch.bumpInputRev),
           id,
         ) as unknown as DelegationRow;
+      const handledToRecord: string[] = [
+        ...(patch.consumedInputs ?? []),
+        ...(patch.recordHandledRequestIds ?? []),
+      ];
+      if (patch.clearInputs) {
+        const existingInputRows = this.db
+          .prepare('SELECT request_id FROM matter_delegation_inputs WHERE delegation_id = ?')
+          .all(id) as Array<{ request_id: string }>;
+        for (const r of existingInputRows) handledToRecord.push(r.request_id);
+      }
       if (patch.consumedInputs?.length)
         this.db
           .prepare(
@@ -2228,6 +2382,7 @@ export class MattersStore {
           .prepare("DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state='unknown'")
           .run(id);
       if (patch.input) this.upsertDelegationInput(id, patch.input);
+      if (handledToRecord.length) this.recordHandledRequests(id, handledToRecord, v.now);
       result = mapDelegation(row);
       released = v.released;
       if (patch.observation && result.status === 'completed') {
@@ -2238,6 +2393,14 @@ export class MattersStore {
           AND NOT EXISTS(SELECT 1 FROM matter_delegations WHERE child_session_id=? AND status NOT IN ('completed','cancelled'))`,
           )
           .run(v.now, result.childSessionId, result.childSessionId);
+      } else if (patch.restoreMemberWorkState && result.status === 'completed') {
+        this.db
+          .prepare(
+            `UPDATE matter_sessions SET work_state=?,updated_at=?
+          WHERE session_id=? AND role='member' AND work_state='active'
+          AND NOT EXISTS(SELECT 1 FROM matter_delegations WHERE child_session_id=? AND status NOT IN ('completed','cancelled'))`,
+          )
+          .run(patch.restoreMemberWorkState, v.now, result.childSessionId, result.childSessionId);
       }
       this.db.exec('COMMIT');
     } catch (error) {

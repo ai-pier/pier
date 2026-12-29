@@ -4,6 +4,21 @@ import { PierError, type Receipt, type SessionTurnFailure } from '@ai-pier/core'
 import { isTransientCallbackFailure } from './callback-errors.ts';
 import { childRound, type ChildRound } from './child-round.ts';
 import { advanceStallProgress } from './stall-watchdog.ts';
+import {
+  closeReasonSchema,
+  encodeRearmMeta,
+  parseRearmMeta,
+  type DelegationCloseReason,
+  type DelegationRearmMeta,
+} from './rearm-meta.ts';
+export {
+  delegationCloseReasons,
+  encodeRearmMeta,
+  MAX_ANCHORED_REPLY_CHARS,
+  rearmMetaSchema,
+  type DelegationCloseReason,
+  type DelegationRearmMeta,
+} from './rearm-meta.ts';
 import type { MatterDelegation, UpdateDelegationInput } from './model.ts';
 import type { DelegationRow, DelegationTransitionPatch } from './store-types.ts';
 
@@ -43,9 +58,13 @@ type Callback = {
   delivery?: Delivery;
   deferredDelivery?: Delivery;
   child?: ChildRound;
+  closeReason?: DelegationCloseReason;
+  rearmMeta?: DelegationRearmMeta;
 };
 // Both stores write the child checkpoint and the callback in one locked update.
 // Existing delivery records predate child checkpoints and remain readable.
+// Keep `callback_json` strictly compatible with legacy strictObject readers;
+// new metadata lives in dedicated nullable columns (`close_reason`, `rearm_meta_json`).
 const stored = z.union([
   deliverySchema
     .extend({ child: childRound.optional() })
@@ -56,12 +75,29 @@ function encode(delivery?: Delivery, child?: ChildRound, deferredDelivery?: Deli
   return delivery || child ? JSON.stringify({ ...delivery, child, deferredDelivery }) : null;
 }
 
+export function delegationCloseReason(d: MatterDelegation): DelegationCloseReason | undefined {
+  return callback(d).closeReason;
+}
+
+export function delegationRearmMeta(d: MatterDelegation): DelegationRearmMeta | undefined {
+  return callback(d).rearmMeta;
+}
+
 export function storedDelegation(row: DelegationRow, delegation: MatterDelegation) {
   const revision = z.int().nonnegative().parse(Number(row.callback_revision));
   const record =
     row.callback_json === null ? undefined : stored.parse(JSON.parse(row.callback_json));
+  const parsedCloseReason =
+    row.close_reason != null ? closeReasonSchema.safeParse(row.close_reason) : undefined;
+  const closeReason = parsedCloseReason?.success ? parsedCloseReason.data : undefined;
+  const rearmMeta = parseRearmMeta(row.rearm_meta_json);
   return Object.defineProperty(delegation, metadata, {
-    value: { revision, ...record },
+    value: {
+      revision,
+      ...record,
+      ...(closeReason && { closeReason }),
+      ...(rearmMeta && { rearmMeta }),
+    },
   });
 }
 
@@ -105,7 +141,14 @@ export class CallbackReleases extends EventEmitter<{ released: [supervisor: stri
 // Progress notes and limit edits do not reassign the work or invalidate
 // evidence. Resetting the round counter is a new generation even at zero.
 export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelegationInput) {
-  const { revision, delivery, deferredDelivery, child } = callback(current);
+  const {
+    revision,
+    delivery,
+    deferredDelivery,
+    child,
+    closeReason: currentCloseReason,
+    rearmMeta: currentRearmMeta,
+  } = callback(current);
   const supervisorChanged =
     input.supervisorSessionId !== undefined &&
     input.supervisorSessionId.trim() !== current.supervisorSessionId;
@@ -114,9 +157,18 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
     input.status === undefined &&
     input.escalation === undefined &&
     isRecoverableSupervisorUnavailable(current);
+  const finalStatus = recoverOnRebind ? delivery!.resumeStatus! : (input.status ?? current.status);
+  const nextCloseReason: DelegationCloseReason | undefined =
+    finalStatus !== 'completed'
+      ? undefined
+      : input.status === 'completed'
+        ? 'explicit'
+        : currentCloseReason;
+  const closeReasonChanged = nextCloseReason !== currentCloseReason;
   const changed =
     supervisorChanged ||
     (input.status !== undefined && input.status !== current.status) ||
+    closeReasonChanged ||
     (input.goal !== undefined && input.goal.trim() !== current.goal) ||
     (input.acceptanceCriteria !== undefined &&
       input.acceptanceCriteria.trim() !== (current.acceptanceCriteria ?? '')) ||
@@ -128,6 +180,15 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
     input.status === undefined &&
     input.escalation === undefined &&
     isRecoverableSupervisorUnavailable(current);
+  const nextRearmMeta: DelegationRearmMeta | undefined =
+    input.resetAutoRounds || finalStatus === 'completed' || finalStatus === 'cancelled'
+      ? undefined
+      : currentRearmMeta
+        ? {
+            ...currentRearmMeta,
+            ...(changed && { restorableAutoIdle: undefined, pendingReplyTurnId: undefined }),
+          }
+        : undefined;
   return {
     released: recoverOnRebind
       ? input.supervisorSessionId!.trim()
@@ -140,6 +201,8 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
       input.resetAutoRounds ? undefined : child,
       changed ? undefined : deferredDelivery,
     ),
+    closeReason: nextCloseReason ?? null,
+    rearmMetaJson: encodeRearmMeta(nextRearmMeta),
     ...(recoverOnRebind && { recoveredStatus: delivery!.resumeStatus! }),
   };
 }
@@ -158,7 +221,10 @@ export interface CallbackBatch {
 
 export function childBusy(d: MatterDelegation) {
   return (
-    d.status === 'reviewing' && (callback(d).child?.waiting || d.lastChildActivity === 'running')
+    d.status === 'reviewing' &&
+    (callback(d).child?.waiting ||
+      d.lastChildActivity === 'running' ||
+      Boolean(delegationRearmMeta(d)?.pendingReplyTurnId))
   );
 }
 
@@ -169,11 +235,16 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
     const { delivery, revision } = callback(d);
     if (blockingSupervisor(d) !== undefined) return [];
     const candidate = candidates.get(d.id);
+    const sealedBudgetPending =
+      d.status === 'reviewing' &&
+      d.pendingCallback &&
+      d.autoRounds >= d.maxAutoRounds &&
+      Boolean(callback(d).child?.last?.reply);
     if (
       !candidate ||
       d.supervisorSessionId !== batch.supervisor ||
       !d.pendingCallback ||
-      childBusy(d) ||
+      (childBusy(d) && !sealedBudgetPending) ||
       (d.status !== 'reviewing' && d.status !== 'waiting-approval') ||
       candidate.delegation.inputRev !== d.inputRev ||
       callback(candidate.delegation).revision !== revision
@@ -211,7 +282,8 @@ export type CallbackSignal =
   | { kind: 'ack'; receipt: Receipt }
   | { kind: 'terminal'; event: ReviewTerminal }
   | { kind: 'unconfirmed'; code: string }
-  | { kind: 'failure'; code: string; busyLimit?: number };
+  | { kind: 'failure'; code: string; busyLimit?: number }
+  | { kind: 'abort_ineligible'; requestId: string; attempt: number };
 
 function matches(delivery: Delivery, event: ReviewTerminal) {
   if (event.requestId && event.requestId !== delivery.requestId) return false;
@@ -231,7 +303,10 @@ function finish(d: MatterDelegation, delivery: Delivery, event: ReviewTerminal):
   }
   const review = { ...delivery, early: undefined, turnId: delivery.turnId ?? event.turnId };
   if (event.type === 'turn.completed') {
-    return { delivery: review, patch: { status: 'completed', pendingCallback: false } };
+    return {
+      delivery: review,
+      patch: { status: 'completed', pendingCallback: false, closeReason: 'auto_idle' },
+    };
   }
   return {
     delivery: { ...review, phase: 'stopped' },
@@ -273,6 +348,16 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
     )
       return;
     return { delivery: { ...delivery, early: event }, patch: {} };
+  }
+  if (signal.kind === 'abort_ineligible') {
+    if (
+      delivery.requestId !== signal.requestId ||
+      delivery.attempt !== signal.attempt ||
+      (delivery.phase !== 'sending' && delivery.phase !== 'unconfirmed')
+    ) {
+      return;
+    }
+    return { delivery: undefined, patch: { pendingCallback: true } };
   }
   if (delivery.phase === 'delivered') return;
   if (
@@ -342,7 +427,14 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
 // Called under the delegation write lock. A normal state transition starts a new
 // generation. An observation belongs only to the exact claimed generation.
 export function transition(current: MatterDelegation, input: DelegationTransitionPatch) {
-  const { revision, deferredDelivery } = callback(current);
+  const {
+    revision,
+    deferredDelivery,
+    closeReason: currentCloseReason,
+    rearmMeta: currentRearmMeta,
+  } = callback(current);
+  // Replay idempotency: never re-apply the same auto-rearm requestId twice.
+  if (input.rearmRequestId && currentRearmMeta?.lastRearmRequestId === input.rearmRequestId) return;
   // Both stores call this with the current row locked. A resolution claim
   // can arrive without changing the callback revision read by the route.
   if (
@@ -417,6 +509,51 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
   } else if (status === 'reviewing' && patch.child?.last) {
     stallWatchdog = advanceStallProgress(current.stallWatchdog, now, 'turn_completed');
   }
+  const closeReason: DelegationCloseReason | undefined =
+    status === 'completed'
+      ? (patch.closeReason ?? (current.status === 'completed' ? currentCloseReason : undefined))
+      : undefined;
+  let nextRearmMeta: DelegationRearmMeta | undefined =
+    patch.rearmMeta === null
+      ? undefined
+      : patch.rearmMeta !== undefined
+        ? patch.rearmMeta
+        : currentRearmMeta;
+  if (patch.rearmRequestId) {
+    nextRearmMeta = { ...nextRearmMeta, lastRearmRequestId: patch.rearmRequestId };
+  }
+  // Once a genuine turn starts, finishes to review, or reaches a terminal/manual state,
+  // drop any queued rollback voucher; preserve `pendingReplyTurnId` during progressOnly
+  // and supervisor observation writes (e.g. `delivery.early`) while staying in `reviewing`.
+  const clearPendingReplyTurnId =
+    status === 'completed' ||
+    status === 'cancelled' ||
+    status === 'needs-human' ||
+    status === 'paused-by-human' ||
+    (status !== 'active' &&
+      !input.progressOnly &&
+      !input.observation &&
+      !patch.rearmMeta?.pendingReplyTurnId);
+  if (
+    nextRearmMeta &&
+    (status === 'reviewing' ||
+      status === 'completed' ||
+      status === 'cancelled' ||
+      status === 'needs-human' ||
+      status === 'paused-by-human' ||
+      Boolean(patch.child?.start))
+  ) {
+    nextRearmMeta = {
+      ...nextRearmMeta,
+      restorableAutoIdle: undefined,
+      ...(clearPendingReplyTurnId && { pendingReplyTurnId: undefined }),
+    };
+  }
+  const completedAt =
+    status === 'completed' || status === 'cancelled'
+      ? (patch.completedAt ?? current.completedAt ?? now)
+      : null;
+  const closeReasonChanged = closeReason !== currentCloseReason;
   return {
     status,
     autoRounds: patch.autoRounds ?? current.autoRounds,
@@ -428,14 +565,15 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     pending,
     pendingSince,
     now,
-    completedAt:
-      status === 'completed' || status === 'cancelled' ? (current.completedAt ?? now) : null,
+    completedAt,
     released: input.observation || input.progressOnly ? undefined : blockingSupervisor(current),
     revision:
-      (input.observation || input.progressOnly) && current.status === status
+      (input.observation || input.progressOnly) && current.status === status && !closeReasonChanged
         ? revision
         : revision + 1,
     json: encode(delivery, child, suspended),
+    closeReason: closeReason ?? null,
+    rearmMetaJson: encodeRearmMeta(nextRearmMeta),
     stallWatchdogJson: stallWatchdog ? JSON.stringify(stallWatchdog) : null,
   };
 }

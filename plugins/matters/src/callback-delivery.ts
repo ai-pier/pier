@@ -1,10 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { selectExchanges } from '@ai-pier/core/timeline';
-import { PierError, type Detail, type Receipt, type Session } from '@ai-pier/core';
+import {
+  extractMentionDigest,
+  PierError,
+  type Detail,
+  type Receipt,
+  type Session,
+} from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
   callback,
   childBusy,
+  delegationRearmMeta,
   isRecoverableSupervisorUnavailable,
   type CallbackCandidate,
   type CallbackSignal,
@@ -14,7 +21,45 @@ import { emitTransition } from './events.ts';
 import { formatMatterCallbackEnvelope, type MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
-export function fullReply(detail: Detail) {
+export function fullReply(detail: Detail, anchoredReplyId?: string, afterReplyId?: string) {
+  const isFinalAssistant = (m: Detail['messages'][number]) =>
+    m.role === 'assistant' &&
+    !m.provisional &&
+    !m.presentation &&
+    m.phase !== 'commentary' &&
+    Boolean(m.text.trim());
+  if (anchoredReplyId) {
+    const idx = detail.messages.findIndex((m) => m.id === anchoredReplyId && isFinalAssistant(m));
+    if (idx < 0) return undefined;
+    const anchored = detail.messages[idx]!;
+    // Strictly bound to messages strictly AFTER both `afterReplyId` (previous round's reply)
+    // and the latest `user` message before `anchoredReplyId`, and AT OR BEFORE `anchoredReplyId`
+    // so neither earlier rounds nor later appends leak into this round's reply.
+    const afterIdx =
+      afterReplyId && afterReplyId !== anchoredReplyId
+        ? detail.messages.findIndex((m) => m.id === afterReplyId)
+        : -1;
+    let lastUserIdx = -1;
+    for (let i = idx - 1; i >= 0; i--) {
+      if (detail.messages[i]!.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const startExclusive = Math.max(afterIdx >= 0 && afterIdx < idx ? afterIdx : -1, lastUserIdx);
+    const startIdx = startExclusive + 1;
+    const bounded = detail.messages.slice(startIdx, idx + 1);
+    if (anchored.turnId) {
+      const sameTurn = bounded.filter((m) => m.turnId === anchored.turnId && isFinalAssistant(m));
+      if (sameTurn.length) return sameTurn.map((m) => m.text).join('\n\n');
+    }
+    // Without native `turnId`, collect all non-commentary final assistant bubbles in
+    // `(startExclusive, idx]` directly rather than letting `selectExchanges()` split
+    // consecutive `phase: 'final_answer'` bubbles into separate exchanges.
+    const answers = bounded.filter(isFinalAssistant);
+    if (answers.length) return answers.map((m) => m.text).join('\n\n');
+    return anchored.text;
+  }
   const turn = detail.turns?.at(-1);
   if (turn && turn.status !== 'completed') return;
   const turnMessages = turn && detail.messages.filter((m) => m.turnId === turn.id);
@@ -23,16 +68,93 @@ export function fullReply(detail: Detail) {
     : selectExchanges(detail.messages).at(-1)?.answer;
   if (!latest || (turn && !turnMessages?.length && latest.some((m) => m.turnId))) return;
   return latest
-    .filter(
-      (m) =>
-        m.role === 'assistant' &&
-        !m.provisional &&
-        !m.presentation &&
-        m.phase !== 'commentary' &&
-        m.text.trim(),
-    )
+    .filter(isFinalAssistant)
     .map((m) => m.text)
     .join('\n\n');
+}
+
+export function resolveAnchoredReviewReply(
+  detail: Detail | undefined,
+  delegation: MatterDelegation,
+): { finalReply?: string; digest?: string; anchored: boolean } {
+  const childLast = callback(delegation).child?.last;
+  const isFailedOrInterrupted =
+    delegation.lastChildActivity === 'failed' ||
+    delegation.lastChildActivity === 'interrupted' ||
+    childLast?.state === 'failed' ||
+    childLast?.state === 'interrupted';
+  const anchoredId = childLast?.reply;
+
+  if (delegation.status !== 'reviewing') {
+    return { finalReply: undefined, anchored: false };
+  }
+
+  // A failed/interrupted round without its own fresh reply MUST NOT inherit or replay
+  // a previous round's completed answer (`FIRST_ANSWER`) in either `finalReply` or `digest`.
+  if (isFailedOrInterrupted && !anchoredId) {
+    const safeFailureDigest =
+      delegation.lastSummary &&
+      (delegation.lastSummary.startsWith('[执行失败]') ||
+        delegation.lastSummary.startsWith('[已中断]'))
+        ? delegation.lastSummary
+        : delegation.lastChildActivity === 'failed' || childLast?.state === 'failed'
+          ? '[执行失败] 本轮执行失败'
+          : '[已中断] 本轮执行已中断';
+    return {
+      finalReply: undefined,
+      digest: safeFailureDigest,
+      anchored: true,
+    };
+  }
+
+  if (!anchoredId) {
+    return {
+      finalReply: detail ? fullReply(detail) : undefined,
+      anchored: false,
+    };
+  }
+
+  const persisted = delegationRearmMeta(delegation)?.anchoredReply;
+  const afterReplyId = persisted?.id === anchoredId ? persisted.afterReplyId : undefined;
+  const fromDetail = detail ? fullReply(detail, anchoredId, afterReplyId) : undefined;
+  const text = fromDetail ?? (persisted?.id === anchoredId ? persisted.text : undefined);
+  if (text) {
+    let digest: string;
+    if (fromDetail && detail) {
+      const idx = detail.messages.findIndex((m) => m.id === anchoredId);
+      const afterIdx =
+        afterReplyId && afterReplyId !== anchoredId
+          ? detail.messages.findIndex((m) => m.id === afterReplyId)
+          : -1;
+      let lastUserIdx = -1;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (detail.messages[i]!.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const startExclusive = Math.max(afterIdx >= 0 && afterIdx < idx ? afterIdx : -1, lastUserIdx);
+      const startIdx = startExclusive + 1;
+      const slicedDetail: Detail =
+        idx >= 0 ? { ...detail, messages: detail.messages.slice(startIdx, idx + 1) } : detail;
+      digest = extractMentionDigest(slicedDetail) ?? text.trim().slice(0, 600);
+    } else {
+      digest = text.trim().slice(0, 600);
+    }
+    return {
+      finalReply: text,
+      digest,
+      anchored: true,
+    };
+  }
+  // Legacy row whose anchored reply slid out of the history window and has no persisted
+  // `anchoredReply`: fall back ONLY to the persisted delegation summary (never extract a
+  // newer generation's answer from `detail`).
+  return {
+    finalReply: undefined,
+    digest: delegation.lastSummary,
+    anchored: true,
+  };
 }
 
 interface Options {
@@ -251,13 +373,7 @@ export class CallbackDelivery {
             return phase === undefined || phase === 'retry_wait';
           })
     ).slice(0, 32);
-    const claimed = await this.store.claimCallbacks({
-      supervisor,
-      requestId,
-      candidates: selected,
-    });
-    if (!claimed.length || this.options.stopped()) return false;
-    // Double-check supervisor has not been demoted/handed over right before sending.
+    if (!selected.length || this.options.stopped()) return false;
     const supervisorBinding = await this.store.getBinding(supervisor);
     if (supervisorBinding?.handedOverTo) {
       let liveTarget = supervisorBinding.handedOverTo;
@@ -271,9 +387,72 @@ export class CallbackDelivery {
       this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
         supervisorSessionId: supervisor,
         redirectedToSessionId: liveTarget,
-        delegationCount: claimed.length,
+        delegationCount: selected.length,
       });
       this.options.scheduleImmediate?.(liveTarget);
+      return false;
+    }
+    if (
+      !supervisorBinding ||
+      supervisorBinding.role !== 'coordinator' ||
+      supervisorBinding.workState === 'archived'
+    ) {
+      this.host.log('info', 'pier.matters.callback_aborted_ineligible_supervisor', {
+        supervisorSessionId: supervisor,
+        role: supervisorBinding?.role ?? 'unbound',
+        workState: supervisorBinding?.workState ?? 'unbound',
+        delegationCount: selected.length,
+      });
+      return false;
+    }
+    const claimed = await this.store.claimCallbacks({
+      supervisor,
+      requestId,
+      candidates: selected,
+    });
+    if (!claimed.length || this.options.stopped()) return false;
+    // Final boundary re-check immediately before invoking sendSystemMessage: if the
+    // supervisor was demoted, archived, or handed over between claim and send, release
+    // the sending claim cleanly without dispatching to an ineligible session.
+    const liveSupervisor = await this.store.getBinding(supervisor);
+    if (
+      !liveSupervisor ||
+      liveSupervisor.role !== 'coordinator' ||
+      liveSupervisor.workState === 'archived' ||
+      Boolean(liveSupervisor.handedOverTo)
+    ) {
+      for (const d of claimed) {
+        const claimedDelivery = callback(d).delivery;
+        if (!claimedDelivery) continue;
+        await this.record(d, {
+          kind: 'abort_ineligible',
+          requestId: claimedDelivery.requestId,
+          attempt: claimedDelivery.attempt,
+        });
+      }
+      if (liveSupervisor?.handedOverTo) {
+        let liveTarget = liveSupervisor.handedOverTo;
+        const seen = new Set<string>([supervisor, liveTarget]);
+        for (let hop = 0; hop < 8; hop++) {
+          const nextBinding = await this.store.getBinding(liveTarget);
+          if (!nextBinding?.handedOverTo || seen.has(nextBinding.handedOverTo)) break;
+          seen.add(nextBinding.handedOverTo);
+          liveTarget = nextBinding.handedOverTo;
+        }
+        this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
+          supervisorSessionId: supervisor,
+          redirectedToSessionId: liveTarget,
+          delegationCount: claimed.length,
+        });
+        this.options.scheduleImmediate?.(liveTarget);
+      } else {
+        this.host.log('info', 'pier.matters.callback_aborted_ineligible_supervisor', {
+          supervisorSessionId: supervisor,
+          role: liveSupervisor?.role ?? 'unbound',
+          workState: liveSupervisor?.workState ?? 'unbound',
+          delegationCount: claimed.length,
+        });
+      }
       return false;
     }
     const reports = new Map(selected.map((c) => [c.delegation.id, c]));

@@ -1,15 +1,11 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
-import {
-  matterLimits,
-  type MatterMemoryEntry,
-  type CreateMatterMemoryInput,
-  type UpsertMatterMemoryInput,
-} from './model.ts';
+import { matterLimits } from './model.ts';
+import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
 import { migrateDirectoryPostgresV14 } from './store-directory-postgres.ts';
 import { migrateGlobalMemoryPostgresV15 } from './store-global-memory-postgres.ts';
-import { memoryKeyCandidate, cleanMemoryKey, cleanRequired, mapMemory } from './store-logic.ts';
-import type { MatterMemoryStoreLike, MemoryRow } from './store-types.ts';
+
+export { PostgresMatterMemoryStore } from './store-postgres-memory.ts';
 
 const VALID_SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/i;
 
@@ -25,6 +21,7 @@ export interface PostgresMattersTables {
   readonly intakes: string;
   readonly intakeRoots: string;
   readonly delegationInputs: string;
+  readonly delegationHandledRequests: string;
   readonly delegations: string;
   readonly habitLearning: string;
   readonly externalCoordinators: string;
@@ -51,6 +48,7 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     intakes: q('pier_matters_intakes'),
     intakeRoots: q('pier_matters_intake_roots'),
     delegationInputs: q('pier_matters_delegation_inputs'),
+    delegationHandledRequests: q('pier_matters_delegation_handled_requests'),
     delegations: q('pier_matters_delegations'),
     habitLearning: q('pier_matters_habit_learning'),
     externalCoordinators: q('matter_external_coordinators'),
@@ -489,13 +487,60 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
-    const appliedV17 = await tx.query(
-      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 17`,
+    for (const [version, name, ddl] of [
+      [
+        17,
+        '017_matters_sort_order',
+        `ALTER TABLE ${tables.matters} ADD COLUMN IF NOT EXISTS sort_order INTEGER`,
+      ],
+      [
+        18,
+        '018_matters_delegation_close_reason_and_rearm_meta',
+        `ALTER TABLE ${tables.delegations} ADD COLUMN IF NOT EXISTS close_reason TEXT, ADD COLUMN IF NOT EXISTS rearm_meta_json TEXT`,
+      ],
+      [
+        19,
+        '019_matters_delegation_handled_requests',
+        `CREATE TABLE IF NOT EXISTS ${tables.delegationHandledRequests} (
+          delegation_id TEXT NOT NULL REFERENCES ${tables.delegations}(id) ON DELETE CASCADE,
+          request_id TEXT NOT NULL,
+          handled_at TEXT NOT NULL,
+          PRIMARY KEY (delegation_id, request_id)
+        )`,
+      ],
+    ] as const) {
+      const applied = await tx.query(
+        `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = $1`,
+        [version],
+      );
+      if (!applied.rows.length) {
+        await tx.query(ddl);
+        await tx.query(
+          `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters', $1, $2) ON CONFLICT (plugin_id, version) DO NOTHING`,
+          [version, name],
+        );
+      }
+    }
+    const appliedV20 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 20`,
     );
-    if (!appliedV17.rows.length) {
-      await tx.query(`ALTER TABLE ${tables.matters} ADD COLUMN IF NOT EXISTS sort_order INTEGER`);
+    if (!appliedV20.rows.length) {
+      const legacyRows = await tx.query<{ id: string; rearm_meta_json: string }>(
+        `SELECT id, rearm_meta_json FROM ${tables.delegations} WHERE rearm_meta_json IS NOT NULL`,
+      );
+      const nowIso = new Date().toISOString();
+      for (const row of legacyRows.rows) {
+        const ids = extractLegacyHandledRequestIds(row.rearm_meta_json);
+        if (!ids.length) continue;
+        await tx.query(
+          `INSERT INTO ${tables.delegationHandledRequests} (delegation_id, request_id, handled_at)
+           SELECT $1, req_id, $3 FROM unnest($2::text[]) AS req_id
+           ON CONFLICT (delegation_id, request_id) DO NOTHING`,
+          [row.id, ids, nowIso],
+        );
+      }
       await tx.query(
-        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters', 17, '017_matters_sort_order') ON CONFLICT (plugin_id, version) DO NOTHING`,
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters', 20, '020_matters_backfill_legacy_handled_requests') ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
     await tx.query(
@@ -514,84 +559,4 @@ export async function migrateMattersPostgresSchema(
     if (!key) throw new Error('Failed to load matters grant signing key from PostgreSQL');
     return key;
   });
-}
-
-export class PostgresMatterMemoryStore implements MatterMemoryStoreLike {
-  private readonly db: PluginPostgresDatabaseContext;
-  private readonly tables: PostgresMattersTables;
-
-  constructor(db: PluginPostgresDatabaseContext, tables: PostgresMattersTables) {
-    this.db = db;
-    this.tables = tables;
-  }
-
-  async list(matterId: string): Promise<MatterMemoryEntry[]> {
-    const res = await this.db.query<MemoryRow>(
-      `SELECT * FROM ${this.tables.memory} WHERE matter_id = $1 ORDER BY updated_at DESC, key ASC`,
-      [matterId],
-    );
-    return res.rows.map(mapMemory);
-  }
-
-  async create(matterId: string, input: CreateMatterMemoryInput): Promise<MatterMemoryEntry> {
-    const title = cleanRequired(input.title, '记忆标题', matterLimits.memoryTitleChars);
-    const content = cleanRequired(input.content, '记忆内容', matterLimits.memoryContentChars);
-    const id = randomUUID();
-    const now = new Date().toISOString();
-
-    for (let index = 1; ; index++) {
-      const { rows } = await this.db.query<MemoryRow>(
-        `INSERT INTO ${this.tables.memory}(id,matter_id,key,title,content,updated_by,updated_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(matter_id,key) DO NOTHING RETURNING *`,
-        [
-          id,
-          matterId,
-          memoryKeyCandidate(title, index),
-          title,
-          content,
-          input.updatedBy?.trim() || null,
-          now,
-        ],
-      );
-      if (rows[0]) return mapMemory(rows[0]);
-    }
-  }
-
-  async upsert(matterId: string, input: UpsertMatterMemoryInput): Promise<MatterMemoryEntry> {
-    const key = cleanMemoryKey(input.key);
-    const title = cleanRequired(input.title, '记忆标题', matterLimits.memoryTitleChars);
-    const content = cleanRequired(input.content, '记忆内容', matterLimits.memoryContentChars);
-    const now = new Date().toISOString();
-    const id = randomUUID();
-    const res = await this.db.query<MemoryRow>(
-      `INSERT INTO ${this.tables.memory}
-         (id, matter_id, key, title, content, updated_by, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (matter_id, key) DO UPDATE SET
-         title = EXCLUDED.title,
-         content = EXCLUDED.content,
-         updated_by = EXCLUDED.updated_by,
-         updated_at = EXCLUDED.updated_at
-       RETURNING *`,
-      [id, matterId, key, title, content, input.updatedBy?.trim() || null, now],
-    );
-    return mapMemory(res.rows[0]);
-  }
-
-  async remove(matterId: string, key: string): Promise<boolean> {
-    const res = await this.db.query(
-      `DELETE FROM ${this.tables.memory} WHERE matter_id = $1 AND key = $2`,
-      [matterId, key.trim().toLowerCase()],
-    );
-    return (res.rowCount ?? 0) > 0;
-  }
-
-  async countByMatter(): Promise<Record<string, number>> {
-    const res = await this.db.query<{ matter_id: string; cnt: string | number }>(
-      `SELECT matter_id, COUNT(*) AS cnt FROM ${this.tables.memory} GROUP BY matter_id`,
-    );
-    const counts: Record<string, number> = {};
-    for (const row of res.rows) counts[row.matter_id] = Number(row.cnt);
-    return counts;
-  }
 }

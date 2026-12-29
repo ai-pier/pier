@@ -32,6 +32,7 @@ import { registerDirectoryRoutes } from './routes/directory.ts';
 import { registerGlobalMemoryRoutes } from './routes/global-memory.ts';
 import { matchesGlobalMemoryAudience } from './global-memory-model.ts';
 import { contributeGlobalMemoryDelta } from './global-memory-contributor.ts';
+import { composeDeliveredHooks, prepareDelegationAutoRearm } from './delegation-rearm.ts';
 import { reconcileHabitLearningOnEvent } from './habit-learning.ts';
 import {
   resolveStarterTemplates,
@@ -282,81 +283,95 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // 2b. One-time lazy introduction for existing sessions explicitly switched to collaborate mode,
       //     plus passive watermark-gated next-turn delta hints for workspace global shared memory.
       //     Standalone & organize-only sessions return unmodified text with ZERO injection.
-      host.registerSendPromptContributor(async ({ sessionId, text, requestId, pierMcp }) => {
-        const binding = await store.getBinding(sessionId);
-        if (!binding || binding.contextMode !== 'collaborate') return { text };
-        const matter = await store.getMatter(binding.matterId);
-        if (!matter || matter.status !== 'active') return { text };
-        const targetSig = `${binding.matterId}:${binding.role}`;
-        const intro = await store.getIntroductionState(sessionId);
-        const needsIntro = !(intro.signature === targetSig && intro.requestId !== requestId);
-        if (needsIntro) {
-          const ancestors = await store.ancestorChain(matter.id);
-          const effMem = await store.effectiveMemory(matter.id);
-          const { memoryKeys, counts } = memoryPointers(effMem);
-          const globalMemoryKeys = (effMem.global ?? [])
-            .filter((entry) => matchesGlobalMemoryAudience(entry.audience, binding))
-            .map((entry) => entry.key);
-          const latestGlobalRev = await store.getGlobalMemoryRevision();
-          const openSupervised = (
-            await store.listDelegations({
-              childSessionId: sessionId,
-              onlyOpen: true,
-            })
-          )[0];
-          const enriched = collaborationPrompt(
+      host.registerSendPromptContributor(
+        async ({ sessionId, text, requestId, pierMcp, isHumanSend }) => {
+          const binding = await store.getBinding(sessionId);
+          const matter = binding && (await store.getMatter(binding.matterId));
+          if (!binding || !matter || matter.status !== 'active') return { text };
+          const onRearmDelivered = await prepareDelegationAutoRearm({
+            sessionId,
+            matterId: matter.id,
             text,
-            {
-              matterId: matter.id,
-              matterTitle: matter.title,
-              ancestorTitles: ancestors.map((a) => a.title),
-              role: binding.role,
-              supervisorSessionId: openSupervised?.supervisorSessionId,
-              goal: openSupervised?.goal,
-              acceptanceCriteria: openSupervised?.acceptanceCriteria,
-              doneWhen: openSupervised?.doneWhen,
-              memoryKeys,
-              ...(globalMemoryKeys.length ? { globalMemoryKeys } : {}),
-              coordinatorHintAddon:
-                binding.role === 'coordinator' ? intro.pendingHintAddon : undefined,
-              hasMcp: !!pierMcp,
-            },
-            {
-              experimental: await store.getExperimentalSettings(),
-              mode: openSupervised?.dispatchMode,
-            },
-            pierMcp === 'read',
-          );
-          return {
-            text: enriched,
-            onDelivered: async () => {
-              await store.markSessionIntroduced(sessionId, targetSig, requestId);
-              if (latestGlobalRev > 0) {
-                await store.markSessionGlobalMemorySeen(
-                  sessionId,
-                  latestGlobalRev,
-                  requestId,
-                  latestGlobalRev,
-                );
-              }
-              if (intro.signature !== targetSig)
-                emitMemoryInjected(host, sessionId, matter.id, binding.role, counts);
-              host.notifyWorkspaceChange();
-            },
-          };
-        }
+            requestId,
+            isHumanSend,
+            store,
+            engine,
+          });
+          if (binding.contextMode !== 'collaborate')
+            return onRearmDelivered ? { text, onDelivered: onRearmDelivered } : { text };
+          const targetSig = `${binding.matterId}:${binding.role}`;
+          const intro = await store.getIntroductionState(sessionId);
+          const needsIntro = !(intro.signature === targetSig && intro.requestId !== requestId);
+          if (needsIntro) {
+            const ancestors = await store.ancestorChain(matter.id);
+            const effMem = await store.effectiveMemory(matter.id);
+            const { memoryKeys, counts } = memoryPointers(effMem);
+            const globalMemoryKeys = (effMem.global ?? [])
+              .filter((entry) => matchesGlobalMemoryAudience(entry.audience, binding))
+              .map((entry) => entry.key);
+            const latestGlobalRev = await store.getGlobalMemoryRevision();
+            const openSupervised = (
+              await store.listDelegations({
+                childSessionId: sessionId,
+                onlyOpen: true,
+              })
+            )[0];
+            const enriched = collaborationPrompt(
+              text,
+              {
+                matterId: matter.id,
+                matterTitle: matter.title,
+                ancestorTitles: ancestors.map((a) => a.title),
+                role: binding.role,
+                supervisorSessionId: openSupervised?.supervisorSessionId,
+                goal: openSupervised?.goal,
+                acceptanceCriteria: openSupervised?.acceptanceCriteria,
+                doneWhen: openSupervised?.doneWhen,
+                memoryKeys,
+                ...(globalMemoryKeys.length ? { globalMemoryKeys } : {}),
+                coordinatorHintAddon:
+                  binding.role === 'coordinator' ? intro.pendingHintAddon : undefined,
+                hasMcp: !!pierMcp,
+              },
+              {
+                experimental: await store.getExperimentalSettings(),
+                mode: openSupervised?.dispatchMode,
+              },
+              pierMcp === 'read',
+            );
+            return {
+              text: enriched,
+              onDelivered: composeDeliveredHooks(async () => {
+                await store.markSessionIntroduced(sessionId, targetSig, requestId);
+                if (latestGlobalRev > 0) {
+                  await store.markSessionGlobalMemorySeen(
+                    sessionId,
+                    latestGlobalRev,
+                    requestId,
+                    latestGlobalRev,
+                  );
+                }
+                if (intro.signature !== targetSig)
+                  emitMemoryInjected(host, sessionId, matter.id, binding.role, counts);
+                host.notifyWorkspaceChange();
+              }, onRearmDelivered),
+            };
+          }
 
-        return contributeGlobalMemoryDelta({
-          store,
-          host,
-          binding,
-          matter,
-          sessionId,
-          text,
-          requestId,
-          pierMcp,
-        });
-      });
+          const delta = await contributeGlobalMemoryDelta({
+            store,
+            host,
+            binding,
+            matter,
+            sessionId,
+            text,
+            requestId,
+            pierMcp,
+          });
+          const onDelivered = composeDeliveredHooks(delta.onDelivered, onRearmDelivered);
+          return onDelivered ? { text: delta.text, onDelivered } : { text: delta.text };
+        },
+      );
 
       // 3. After session creation, persist binding & optional delegation automatically.
       unsubscribes.push(

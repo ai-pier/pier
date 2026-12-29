@@ -1,6 +1,6 @@
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
-import { callback } from './callback-state.ts';
-import { CallbackDelivery, fullReply } from './callback-delivery.ts';
+import { callback, delegationRearmMeta } from './callback-state.ts';
+import { CallbackDelivery, resolveAnchoredReviewReply } from './callback-delivery.ts';
 import {
   CallbackFlushScheduler,
   groupPendingBySupervisor,
@@ -37,6 +37,14 @@ import type { MattersStoreLike } from './store-types.ts';
 import { emitFollowup, emitTransition } from './events.ts';
 import { StallWatchdog, advanceStallProgress, type StallProgressKind } from './stall-watchdog.ts';
 import { SupervisorRecovery } from './supervisor-recovery.ts';
+import {
+  backfillRearmedHumanInput,
+  buildAutoIdleRollbackPatch,
+  handleClosedDelegationHumanDelivered,
+  rearmDelegationOnSend,
+  type DelegationRearmGeneration,
+  type DelegationRearmSenderKind,
+} from './delegation-rearm.ts';
 
 const HUMAN_SEND_BUSY_GRACE_MS = 1200;
 const CALLBACK_BATCH_LIMIT = 32;
@@ -65,6 +73,7 @@ export class RecursiveDelegationEngine {
   private readonly watchdog: StallWatchdog;
   private readonly supervisorRecovery: SupervisorRecovery;
   private readonly humanSendPendingSince = new Map<string, number>();
+  private readonly humanDispatchMeta = new Map<string, { seq: number; textPreview: string }>();
   private readonly closeAbort = new AbortController();
   private eventQueue: Promise<void> = Promise.resolve();
   private closed = false;
@@ -184,6 +193,7 @@ export class RecursiveDelegationEngine {
     this.watchdog.close();
     this.supervisorRecovery.close();
     this.humanSendPendingSince.clear();
+    this.humanDispatchMeta.clear();
     this.sessionEventSeq.clear();
     this.activityBySession.clear();
     this.failureBySession.clear();
@@ -237,6 +247,41 @@ export class RecursiveDelegationEngine {
 
   sessionEventSequence(sessionId: string): number {
     return this.sessionEventSeq.get(sessionId) ?? 0;
+  }
+
+  private autoRearmDeps() {
+    return {
+      store: this.store,
+      host: this.host,
+      sessionEventSequence: (id: string) => this.sessionEventSequence(id),
+      getActivity: (id: string) => this.activityBySession.get(id),
+      reconcileChild: (
+        delegation: MatterDelegation,
+        activity: Activity,
+        event?: Parameters<ChildReviews['reconcile']>[2],
+      ) => this.children.reconcile(delegation, activity, event),
+      armWatchdog: () => this.watchdog.arm(),
+      stopped: () => this.closed,
+    };
+  }
+
+  async rearmDelegationAfterSend(params: {
+    sessionId: string;
+    matterId: string;
+    requestId: string;
+    seqBeforeSend: number;
+    senderKind: DelegationRearmSenderKind;
+    captured?: DelegationRearmGeneration;
+  }): Promise<MatterDelegation | undefined> {
+    if (this.closed) return undefined;
+    let result: MatterDelegation | undefined;
+    await this.enqueueEventWork(
+      async () => {
+        result = await rearmDelegationOnSend(this.autoRearmDeps(), params);
+      },
+      { propagateError: true },
+    );
+    return result;
   }
 
   /**
@@ -407,18 +452,59 @@ export class RecursiveDelegationEngine {
     if (this.closed) return;
     const { sessionId } = event;
     const requestId = event.submissionId ?? event.requestId;
-    if (event.phase === 'dispatching') this.humanSendPendingSince.set(sessionId, Date.now());
+    const dispatchKey = `${sessionId}:${requestId}`;
+    if (event.phase === 'dispatching') {
+      this.humanSendPendingSince.set(sessionId, Date.now());
+      if (this.humanDispatchMeta.size >= 2048) {
+        const oldestKey = this.humanDispatchMeta.keys().next().value;
+        if (oldestKey !== undefined) this.humanDispatchMeta.delete(oldestKey);
+      }
+      this.humanDispatchMeta.set(dispatchKey, {
+        seq: this.sessionEventSequence(sessionId),
+        textPreview: event.textPreview,
+      });
+    }
     return this.enqueueEventWork(async () => {
       const incoming = await this.store.listDelegations({
         childSessionId: sessionId,
         onlyOpen: true,
       });
+      if (!incoming.length) {
+        if (event.phase === 'failed') {
+          this.humanDispatchMeta.delete(dispatchKey);
+          this.humanSendPendingSince.delete(sessionId);
+          return;
+        }
+        if (event.phase === 'delivered') {
+          const dispatchMeta = this.humanDispatchMeta.get(dispatchKey);
+          this.humanDispatchMeta.delete(dispatchKey);
+          const rearmed = await handleClosedDelegationHumanDelivered(this.autoRearmDeps(), {
+            sessionId,
+            requestId,
+            rawRequestId: event.requestId,
+            delivery: event.delivery,
+            textPreview: dispatchMeta?.textPreview,
+            receipt: event.receipt,
+            seqBeforeSend: dispatchMeta?.seq ?? this.sessionEventSequence(sessionId),
+          });
+          if (rearmed) this.humanSendPendingSince.delete(sessionId);
+        }
+        return;
+      }
+      const dispatchMeta = this.humanDispatchMeta.get(dispatchKey);
+      if (event.phase !== 'dispatching') this.humanDispatchMeta.delete(dispatchKey);
+      if (incoming.every((d) => d.status === 'reviewing' && d.autoRounds >= d.maxAutoRounds)) {
+        if (event.phase === 'failed') this.humanSendPendingSince.delete(sessionId);
+        return;
+      }
       for (const d of incoming) {
+        if (d.status === 'reviewing' && d.autoRounds >= d.maxAutoRounds) continue;
         const inputs = await this.store.listDelegationInputs(d.id);
         const previous = inputs.find((i) => i.requestId === requestId);
         const child = callback(d).child;
         if (event.phase === 'dispatching') {
           if (previous && previous.state !== 'failed') continue;
+          const canDeferReview = d.status === 'reviewing' && d.autoRounds < d.maxAutoRounds;
           await this.store.transitionDelegation(d.id, {
             expected: d,
             input: {
@@ -427,11 +513,28 @@ export class RecursiveDelegationEngine {
               delivery: event.delivery,
               textPreview: event.textPreview,
             },
-            ...(d.status === 'reviewing' && {
+            ...(canDeferReview && {
               status: 'active',
               pendingCallback: false,
               child: { ...child, deferredReview: d.pendingCallback },
             }),
+          });
+          continue;
+        }
+        if (
+          event.phase === 'delivered' &&
+          !previous &&
+          delegationRearmMeta(d)?.lastRearmRequestId === requestId
+        ) {
+          this.humanSendPendingSince.delete(sessionId);
+          await backfillRearmedHumanInput(this.autoRearmDeps(), d, {
+            sessionId,
+            requestId,
+            rawRequestId: event.requestId,
+            delivery: event.delivery,
+            textPreview: dispatchMeta?.textPreview,
+            receipt: event.receipt,
+            seqBeforeSend: dispatchMeta?.seq ?? this.sessionEventSequence(sessionId),
           });
           continue;
         }
@@ -461,12 +564,14 @@ export class RecursiveDelegationEngine {
           // Preserve the queued delegation input so review cannot complete before the item drains.
           continue;
         }
+        const drainedToDirect =
+          queuedDrainUpdate && event.phase === 'delivered' && !event.receipt.queuedId;
         const input: DelegationInput =
           event.phase === 'delivered'
             ? {
                 ...previous,
                 state: 'delivered',
-                delivery: event.delivery ?? previous.delivery,
+                delivery: event.delivery ?? (drainedToDirect ? 'start' : previous.delivery),
                 turnId: event.receipt.turnId,
                 queuedId: event.receipt.queuedId,
                 clientMessageId:
@@ -487,6 +592,12 @@ export class RecursiveDelegationEngine {
           child?.deferredReview !== undefined &&
           d.status === 'active' &&
           inputs.every((i) => i.requestId === requestId || i.state === 'failed');
+        const rollbackAutoIdle = buildAutoIdleRollbackPatch(d, inputs, input, requestId);
+        const currentRearmMeta = delegationRearmMeta(d);
+        const clearRestorable =
+          drainedToDirect && Boolean(currentRearmMeta?.restorableAutoIdle)
+            ? { ...currentRearmMeta, restorableAutoIdle: undefined }
+            : undefined;
         const delivered = input.state === 'delivered' && !queuedDrainUpdate;
         const updated = await this.store.transitionDelegation(d.id, {
           expected: d,
@@ -494,6 +605,8 @@ export class RecursiveDelegationEngine {
           bumpInputRev: delivered,
           clearUnknown: delivered,
           ...(restore && { status: 'reviewing', pendingCallback: child.deferredReview }),
+          ...(rollbackAutoIdle ?? {}),
+          ...(clearRestorable && !rollbackAutoIdle && { rearmMeta: clearRestorable }),
           ...(input.state === 'unknown' &&
             d.status === 'active' && {
               lastSummary: '人工消息送达状态未知，请核对子会话后接管并恢复托管。',
@@ -505,8 +618,9 @@ export class RecursiveDelegationEngine {
             }),
           child: {
             ...child,
+            ...(rollbackAutoIdle && { waiting: false }),
             terminalDuringSend: undefined,
-            ...((restore || delivered) && { deferredReview: undefined }),
+            ...((restore || delivered || rollbackAutoIdle) && { deferredReview: undefined }),
           },
         });
         if (!updated) continue;
@@ -540,9 +654,17 @@ export class RecursiveDelegationEngine {
             }
           }
         }
+        const liveActivity = this.activityBySession.get(sessionId);
+        const drainedTerminal =
+          drainedToDirect &&
+          !terminalDelivery &&
+          Boolean(liveActivity && isTerminalActivityState(liveActivity.state));
         if (
           updated.status === 'active' &&
-          (child?.terminalDuringSend || (recovering && delivered) || terminalDelivery) &&
+          (child?.terminalDuringSend ||
+            (recovering && delivered) ||
+            terminalDelivery ||
+            drainedTerminal) &&
           !(await this.store.hasOpenChildDelegations(sessionId))
         ) {
           if (recovering && delivered)
@@ -563,6 +685,24 @@ export class RecursiveDelegationEngine {
               { state: child.terminalDuringSend.state },
               child.terminalDuringSend,
             );
+          else if (drainedTerminal && liveActivity) {
+            await this.children.reconcile(
+              updated,
+              liveActivity,
+              event.receipt.turnId
+                ? {
+                    type:
+                      liveActivity.state === 'failed'
+                        ? 'turn.failed'
+                        : liveActivity.state === 'interrupted'
+                          ? 'turn.interrupted'
+                          : 'turn.completed',
+                    requestId: event.requestId,
+                    turnId: event.receipt.turnId,
+                  }
+                : undefined,
+            );
+          }
         }
       }
       if (event.phase === 'failed') this.humanSendPendingSince.delete(sessionId);
@@ -809,6 +949,42 @@ export class RecursiveDelegationEngine {
         }
       }
     }
+    // Recover active delegations whose terminal event arrived while history lagged
+    // (or whose delivered inputs were persisted before restart) so fresh engines
+    // settle newly landed answers without waiting for another activity edge.
+    const activeDelegations = await this.store.listDelegations({ statuses: ['active'] });
+    for (const d of activeDelegations) {
+      if (this.closed) return;
+      const meta = delegationRearmMeta(d);
+      const hasPendingLag = Boolean(meta?.pendingReplyTurnId);
+      const hasDeliveredInputs =
+        !hasPendingLag &&
+        (await this.store.listDelegationInputs(d.id)).some(
+          (item) => item.state === 'delivered' && !item.queuedId,
+        );
+      if (!hasPendingLag && !hasDeliveredInputs) continue;
+      if (await this.store.hasOpenChildDelegations(d.childSessionId)) continue;
+      await this.children.recover(d);
+    }
+    const initialCallbacks = await this.store.listDelegations({ onlyCallbacks: true });
+    for (const d of initialCallbacks) {
+      if (this.closed) return;
+      const pendingLagTurn = delegationRearmMeta(d)?.pendingReplyTurnId;
+      if (
+        d.status === 'reviewing' &&
+        d.autoRounds >= d.maxAutoRounds &&
+        ((d.pendingCallback && (d.lastChildActivity === 'running' || callback(d).child?.waiting)) ||
+          (!d.pendingCallback && Boolean(pendingLagTurn)))
+      ) {
+        if (!d.pendingCallback && (await this.store.hasOpenChildDelegations(d.childSessionId))) {
+          continue;
+        }
+        await this.children.recover(
+          d,
+          pendingLagTurn ? { type: 'turn.completed', turnId: pendingLagTurn } : undefined,
+        );
+      }
+    }
     const work = await this.store.listDelegations({ onlyCallbacks: true });
     await this.callbacks.reconcile(work);
     for (const [supervisor, pending] of groupPendingBySupervisor(work)) {
@@ -878,6 +1054,11 @@ export class RecursiveDelegationEngine {
       // Filter out busy/grace-blocked children FIRST so a busy child inside a deferred
       // `busy` group never starves unrelated ready delegations waiting on the same supervisor.
       const eligibleBatch = batch.filter((d) => {
+        const sealedFinalReview =
+          d.status === 'reviewing' &&
+          d.autoRounds >= d.maxAutoRounds &&
+          Boolean(callback(d).child?.last?.reply);
+        if (sealedFinalReview) return true;
         if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return false;
         const catalogFresh =
           this.sessionEventSequence(d.childSessionId) ===
@@ -944,23 +1125,32 @@ export class RecursiveDelegationEngine {
       }
       const candidates = selectedBatch.flatMap((d, i) => {
         const detail = details[i];
-        if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return [];
-        const currentChildSeq = this.sessionEventSequence(d.childSessionId);
-        const catalogFresh = currentChildSeq === (childSeqBeforeList.get(d.childSessionId) ?? 0);
-        const detailFresh = currentChildSeq === (childSeqBeforeRead.get(d.childSessionId) ?? 0);
-        const blockedByCatalog =
-          catalogFresh &&
-          blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity);
-        const blockedByCache = blocksReview(this.activityBySession.get(d.childSessionId));
-        const blockedByDetail =
-          detailFresh && blocksReview(detail?.session.activity, d.lastChildActivity);
-        if (d.status === 'reviewing' && (blockedByCatalog || blockedByCache || blockedByDetail)) {
-          if (detailFresh && detail?.session.activity && blockedByDetail) {
-            this.activityBySession.set(d.childSessionId, detail.session.activity);
+        const sealedFinalReview =
+          d.status === 'reviewing' &&
+          d.autoRounds >= d.maxAutoRounds &&
+          Boolean(callback(d).child?.last?.reply);
+        if (!sealedFinalReview) {
+          if (this.humanSendGraceRemainingMs(d.childSessionId) > 0) return [];
+          const currentChildSeq = this.sessionEventSequence(d.childSessionId);
+          const catalogFresh = currentChildSeq === (childSeqBeforeList.get(d.childSessionId) ?? 0);
+          const detailFresh = currentChildSeq === (childSeqBeforeRead.get(d.childSessionId) ?? 0);
+          const blockedByCatalog =
+            catalogFresh &&
+            blocksReview(sessionsById.get(d.childSessionId)?.activity, d.lastChildActivity);
+          const blockedByCache = blocksReview(this.activityBySession.get(d.childSessionId));
+          const blockedByDetail =
+            detailFresh && blocksReview(detail?.session.activity, d.lastChildActivity);
+          if (d.status === 'reviewing' && (blockedByCatalog || blockedByCache || blockedByDetail)) {
+            if (detailFresh && detail?.session.activity && blockedByDetail) {
+              this.activityBySession.set(d.childSessionId, detail.session.activity);
+            }
+            return [];
           }
-          return [];
         }
-        const rawDigest = detail && extractMentionDigest(detail);
+        const anchored = resolveAnchoredReviewReply(detail, d);
+        const rawDigest = anchored.anchored
+          ? anchored.digest
+          : detail && extractMentionDigest(detail);
         const lastFailure = resolveActiveChildFailure({
           lastChildActivity: d.lastChildActivity,
           detail,
@@ -976,7 +1166,7 @@ export class RecursiveDelegationEngine {
           {
             delegation: d,
             digest,
-            finalReply: detail && d.status === 'reviewing' ? fullReply(detail) : undefined,
+            finalReply: anchored.finalReply,
             ...(lastFailure && { lastFailure }),
           },
         ];
