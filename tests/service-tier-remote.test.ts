@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -34,10 +34,14 @@ test('Hub + DeviceNode cross-device serviceTier: P1-1 remote empty-catalog queue
   const hubDir = join(root, 'hub');
   const nodeDir = join(root, 'node');
   const workDir = join(root, 'work');
-  await mkdir(hubDir, { recursive: true });
-  await mkdir(nodeDir, { recursive: true });
+  await mkdir(hubDir, { recursive: true, mode: 0o700 });
+  await mkdir(nodeDir, { recursive: true, mode: 0o700 });
+  await chmod(hubDir, 0o700);
+  await chmod(nodeDir, 0o700);
   await mkdir(workDir, { recursive: true });
 
+  let proxyFastRevoked = false;
+  let nativeCatalogEmpty = false;
   const nodeProviders = new ProviderStore(join(nodeDir, 'providers'), {});
   nodeProviders.registerExtension('remote-relay-ext', {
     providers: [
@@ -51,8 +55,12 @@ test('Hub + DeviceNode cross-device serviceTier: P1-1 remote empty-catalog queue
           {
             id: 'proxy-fast',
             name: 'Proxy Fast',
-            serviceTiers: [{ id: 'fast', name: 'Fast' }],
-            defaultServiceTier: 'fast',
+            ...(proxyFastRevoked
+              ? {}
+              : {
+                  serviceTiers: [{ id: 'fast', name: 'Fast' }],
+                  defaultServiceTier: 'fast',
+                }),
           },
           {
             id: 'proxy-plain',
@@ -140,7 +148,9 @@ test('Hub + DeviceNode cross-device serviceTier: P1-1 remote empty-catalog queue
     replyModels: async (nativeId) =>
       sessionProviders.has(nativeId)
         ? nodeProviders.replyModels(sessionProviders.get(nativeId)!)
-        : nativeCatalog,
+        : nativeCatalogEmpty
+          ? { controls: { model: true, effort: false, serviceTier: true }, models: [] }
+          : nativeCatalog,
     create: async (_cwd, _text, _images, settings) => {
       codexCreates.push({ settings });
       const nativeId = 'r-created-' + codexCreates.length;
@@ -398,6 +408,62 @@ test('Hub + DeviceNode cross-device serviceTier: P1-1 remote empty-catalog queue
   assert.equal(queuedOk.queued, true);
   await waitFor(() => codexSends.length === 2);
   assert.deepEqual(codexSends[1]?.settings, { model: 'proxy-fast', serviceTier: 'fast' });
+
+  // ---- 3b. R4 P1: Warmed model caches MUST refresh before remote queueing ----
+  // Warm both remote native and remote proxy catalogs while Fast is still supported
+  const warmedNative = await hubApi.replyModels(remoteNativeSid);
+  assert.equal(warmedNative.models[0]?.serviceTiers?.[0]?.id, 'fast');
+  const warmedProxy = await hubService.remoteProviderModels(remoteDeviceId, 'relay-ext', false);
+  assert.equal(warmedProxy.models[0]?.serviceTiers?.[0]?.id, 'fast');
+
+  // Now empty the native catalog and revoke Fast on proxy-fast: warmed caches are stale!
+  nativeCatalogEmpty = true;
+  proxyFastRevoked = true;
+  const sendsBeforeStaleCache = codexSends.length;
+  const staleNativeReqId = randomUUID();
+  const staleProxyReqId = randomUUID();
+  try {
+    await assert.rejects(
+      () =>
+        hubApi.send(remoteNativeSid, 'stale cache native queue', staleNativeReqId, {
+          delivery: { mode: 'queue' },
+          settings: { serviceTier: 'fast' },
+        }),
+      (err: unknown) =>
+        err instanceof PierClientError &&
+        err.status === 409 &&
+        err.code === 'reply_settings_invalid',
+    );
+    await assert.rejects(
+      () =>
+        hubApi.send(remoteProxySid, 'stale cache proxy queue', staleProxyReqId, {
+          delivery: { mode: 'queue' },
+          settings: { model: 'proxy-fast', serviceTier: 'fast' },
+        }),
+      (err: unknown) =>
+        err instanceof PierClientError &&
+        err.status === 409 &&
+        err.code === 'reply_settings_invalid',
+    );
+    assert.equal(
+      await hubJournal.sessionQueue.findByRequestId(staleNativeReqId),
+      undefined,
+      'stale-cache native rejection must write 0 rows to SQLite session_queue',
+    );
+    assert.equal(
+      await hubJournal.sessionQueue.findByRequestId(staleProxyReqId),
+      undefined,
+      'stale-cache proxy rejection must write 0 rows to SQLite session_queue',
+    );
+    assert.equal(
+      codexSends.length,
+      sendsBeforeStaleCache,
+      'stale-cache rejections must invoke adapter 0 times',
+    );
+  } finally {
+    nativeCatalogEmpty = false;
+    proxyFastRevoked = false;
+  }
 
   // ---- 4. Mixed-version compatibility: omitted serviceTier MUST NOT serialize redundant key on wire ----
   const cleaned = normalizeReplySettings({ model: 'gpt-5.4', serviceTier: undefined });

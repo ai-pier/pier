@@ -189,8 +189,8 @@ export async function validateRemoteQueuedReplySettings(input: {
   try {
     catalog =
       currentProvider !== nativeProviderId
-        ? await service.remoteProviderModels(ref.device, currentProvider, false)
-        : await service.replyModels(targetSessionId, { refresh: false });
+        ? await service.remoteProviderModels(ref.device, currentProvider, true)
+        : await service.replyModels(targetSessionId, { refresh: true });
   } catch (error) {
     if (isExplicitSettingsValidationError(error)) throw error;
     throw new PierError(
