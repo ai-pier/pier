@@ -634,6 +634,7 @@ test(
     const adapter: Adapter = {
       agent: 'codex',
       supportsImageInput: true,
+      supportsTurnDelivery: true,
       async observe(notify) {
         publish = notify;
         return () => {};
@@ -669,6 +670,7 @@ test(
           },
           messages: messages.slice(),
           interruptibleTurnId,
+          steerableTurnId: interruptibleTurnId,
           turns: interruptibleTurnId
             ? [{ id: interruptibleTurnId, status: 'running', startedAt: iso(Date.now() - 3_000) }]
             : [],
@@ -681,6 +683,14 @@ test(
           await new Promise<void>((resolve) => {
             releaseHeldSend = resolve;
           });
+          messages.push({
+            id: 'm-held-delivered',
+            sourceMessageId: context?.requestId ?? 'native-held-1',
+            role: 'user',
+            text,
+            at: iso(Date.now()),
+          });
+          publish({ nativeId, scope: 'messages' });
         }
         return { nativeId, turnId: 'turn-live', clientMessageId: context?.requestId ?? text };
       },
@@ -869,21 +879,34 @@ test(
     await preview.waitFor({ state: 'detached' });
     await page.waitForFunction(() => true);
     assert.equal(await input.isEnabled(), true);
-    assert.equal(await page.getByTestId('send').isEnabled(), true);
     assert.equal(await editorValue(input), '卡住的在途消息内容');
 
-    // Verify fetch was truly aborted via AbortSignal and zero red error alerts appeared
+    // Verify fetch was truly aborted via AbortSignal and zero red error alerts appeared;
+    // while the server still holds the claimed send (`submitted`), the composer shows the
+    // non-destructive info banner and prevents duplicate resend until the server finishes.
     await page.waitForTimeout(150);
     assert.ok(
       abortedRequests.some((r) => r.errorText?.includes('ERR_ABORTED')),
       `Expected aborted POST /messages request, got: ${JSON.stringify(abortedRequests)}`,
     );
-    assert.equal(await page.locator('[data-testid="failed-send-banner"]').count(), 0);
+    assert.equal(await page.getByTestId('send').isDisabled(), true);
     assert.equal(await page.locator('[data-testid="composer-error"]').count(), 0);
     assert.equal(await page.locator('.composer [role="alert"]').count(), 0);
+    await page.locator('[data-testid="failed-send-banner"].failed-send-banner-info').waitFor();
 
     holdNextSend = false;
     releaseHeldSend?.();
+    await transcript.getByText('卡住的在途消息内容').waitFor({ timeout: 5_000 });
+    await page
+      .locator('[data-testid="failed-send-banner"]')
+      .waitFor({ state: 'detached', timeout: 5_000 });
+    await page.waitForFunction(
+      (sid) =>
+        Object.keys(localStorage).filter((k) => k.startsWith(`ai-pier.draft.sent:${sid}:`))
+          .length === 0,
+      sessionId,
+    );
+    assert.equal(await preview.count(), 0);
     await input.fill('');
 
     // -----------------------------------------------------------------------

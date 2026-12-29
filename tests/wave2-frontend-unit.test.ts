@@ -324,10 +324,14 @@ test('U6 wiring: hard lookup error exposes retry-query and unlock actions in the
   );
   assert.equal(aux.match(/data-testid="recovery-unlock-edit"/g)?.length ?? 0, 1);
   const hook = await readFile(resolve('apps/web/src/useReplyComposer.ts'), 'utf8');
-  assert.match(hook, /function retryRecovery\(\)/);
-  assert.match(hook, /function unlockRecovery\(\)/);
+  const reconcileHook = await readFile(resolve('apps/web/src/usePendingReconcile.ts'), 'utf8');
+  assert.match(reconcileHook, /retryRecovery:\s*\(\)\s*=>/);
+  assert.match(hook, /(?:function unlockRecovery\(\)|const unlockRecovery = \(\) =>)/);
   // Unlock must guard against a stale draft identity.
-  assert.ok(hook.includes('if (current.requestId !== draft.requestId) return;'));
+  assert.ok(
+    hook.includes('if (current.requestId !== draft.requestId) return;') ||
+      hook.includes('if (current.requestId === draft.requestId) clearDraftLock(current);'),
+  );
 });
 
 test('U12 wiring: fork requestId rotates on deterministic rejection and Esc waits for pending', async () => {

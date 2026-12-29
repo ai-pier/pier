@@ -493,7 +493,11 @@ export function buildRestoredComposerDraft(
       ...(preserveRequestId ? { failedSend: undefined } : CLEARED_REQUEST_ENVELOPE),
     };
     return preserveRequestId
-      ? { ...nextDraft, requestDraftSignature: computeDraftContentSignature(nextDraft) }
+      ? {
+          ...nextDraft,
+          requestDraftSignature: computeDraftContentSignature(nextDraft),
+          requestCancelled: true,
+        }
       : nextDraft;
   }
 
@@ -538,6 +542,10 @@ export function buildRestoredComposerDraft(
     ...(current.failedSend?.requestId === payload.requestId ? { failedSend: undefined } : {}),
   };
   return preserveRequestId
-    ? { ...restoredDraft, requestDraftSignature: computeDraftContentSignature(restoredDraft) }
+    ? {
+        ...restoredDraft,
+        requestDraftSignature: computeDraftContentSignature(restoredDraft),
+        requestCancelled: true,
+      }
     : restoredDraft;
 }

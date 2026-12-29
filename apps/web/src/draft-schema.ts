@@ -101,6 +101,8 @@ export interface Draft {
   requestId?: string;
   /** Normalized content signature of the draft bound to `requestId`, guarding user edits on settle. */
   requestDraftSignature?: string;
+  /** True when `requestId` was preserved after local pending-send cancellation for operation reconciliation. */
+  requestCancelled?: boolean;
   /** Legacy single-slot cancelled request (read-compatible, migrated into `pendingReconciles`). */
   pendingReconcile?: PendingReconcileRecord;
   /** Cancelled in-flight requests reconciled independently by `requestId` when user has a new draft. */
@@ -119,6 +121,7 @@ export interface Draft {
 export const EMPTY_REQUEST_ENVELOPE = Object.freeze({
   requestId: undefined,
   requestDraftSignature: undefined,
+  requestCancelled: undefined,
   requestSettings: undefined,
   requestDelivery: undefined,
   requestSendNowIfBusy: undefined,
@@ -333,6 +336,7 @@ export function parseDraftRecord(raw: string): Draft | undefined {
           ? parsed.forkRequestId
           : undefined,
       requestDelivery,
+      requestCancelled: requestId && parsed.requestCancelled === true ? true : undefined,
       requestSendNowIfBusy: requestId && parsed.requestSendNowIfBusy === true ? true : undefined,
       requestSettings:
         parsed.requestSettings === null ? null : draftSettings(parsed.requestSettings),

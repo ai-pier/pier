@@ -445,6 +445,7 @@ export function useReplyComposer({
       ...current,
       requestId: outgoing.requestId,
       requestDraftSignature: computeDraftContentSignature(current),
+      requestCancelled: undefined,
       requestSettings: outgoing.settings ?? null,
       requestDelivery: outgoing.delivery,
       requestSendNowIfBusy: outgoing.sendNowIfBusy,

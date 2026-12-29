@@ -154,7 +154,7 @@ export function buildActiveOperationDetails(
 /**
  * Same-requestId replay while the original operation is verified live in-flight.
  * Preserves the backward-compatible `409 delivery_unknown` error code so legacy hubs,
- * new-session creation, matters, and queue callers never rotate requestId or double-enqueue,
+ * new-session creation, plugins, and queue callers never rotate requestId or double-enqueue,
  * while carrying structured `activeOperation: { sameOperation: true, inFlight: true, ... }`.
  */
 export function buildSameOperationInFlightError(

@@ -306,6 +306,7 @@ export function useComposerOperationRecovery(input: {
     } else if (
       draft.requestId &&
       lookupCode === 'operation_not_found' &&
+      (Boolean(draft.failedSend) || Boolean(draft.requestCancelled)) &&
       (!localUnknown || sameOperationInFlight)
     ) {
       releaseMissingOperationLock(id, draft.requestId, mountedNamespace);
@@ -317,6 +318,7 @@ export function useComposerOperationRecovery(input: {
     deliveredByRequest,
     deliveredFailedRequestId,
     draft.requestId,
+    draft.requestCancelled,
     draft.requestSendNowIfBusy,
     draft.failedSend,
     localUnknown,

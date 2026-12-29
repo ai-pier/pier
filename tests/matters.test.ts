@@ -728,6 +728,15 @@ test(
     );
     const existingId = existingNative.sessionId!;
     const existingRec = mockCustom.sessions.get(existingNative.nativeId)!;
+    const waitExistingIdle = async () => {
+      mockCustom.setActivity(existingNative.nativeId, 'idle');
+      await waitFor(
+        async () =>
+          (await clientCustom.list()).sessions.find((s) => s.id === existingId)?.activity.state ===
+          'idle',
+      );
+    };
+    await waitExistingIdle();
     await clientCustomApi.assignSessionMatter(root.id, {
       sessionId: existingId,
       role: 'coordinator',
@@ -739,6 +748,7 @@ test(
       'Organize reply should stay pure',
       'organize mode must not inject <pier-matter> on replies',
     );
+    await waitExistingIdle();
 
     await clientCustomApi.assignSessionMatter(root.id, {
       sessionId: existingId,
@@ -772,12 +782,14 @@ test(
     await clientCustom.send(existingId, '帮我统筹一下接下来的需求', introReqId);
     assert.equal(existingRec.received.length, sendCountAfterIntro);
 
+    await waitExistingIdle();
     await clientCustom.send(existingId, '第二轮普通追问', randomUUID());
     assert.equal(
       existingRec.received.at(-1),
       '第二轮普通追问',
       'must not re-inject <pier-matter> on subsequent turns',
     );
+    await waitExistingIdle();
 
     await clientCustomApi.assignSessionMatter(root.id, {
       sessionId: existingId,
@@ -4581,7 +4593,18 @@ test(
     // Only explicit takeover pauses automatic review.
     await assert.rejects(() => matters.resumeDelegation(delPausedId), { status: 409 });
     await matters.takeoverDelegation(delPausedId);
+    mock.setActivity(childPausedNative, 'idle');
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === childPausedId)?.activity.state ===
+        'idle',
+    );
     await client.send(childPausedId, 'Human tweak on feature P', randomUUID());
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === childPausedId)?.activity.state ===
+        'running',
+    );
     assert.equal(
       (await matters.mattersWorkspace()).delegations.find((d) => d.id === delPausedId)?.status,
       'paused-by-human',
@@ -4678,7 +4701,18 @@ test(
     const delRunningId = dispRunning.delegation!.id;
 
     await matters.takeoverDelegation(delRunningId);
+    mock.setActivity(childRunningNative, 'idle');
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === childRunningId)?.activity.state ===
+        'idle',
+    );
     await client.send(childRunningId, 'Human guidance while running', randomUUID());
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === childRunningId)?.activity.state ===
+        'running',
+    );
     const resumedRunning = await matters.updateDelegation(delRunningId, {
       status: 'active',
       resetAutoRounds: true,
@@ -4713,7 +4747,18 @@ test(
     const childNoWakeNative = dispNoWake.receipt.nativeId;
     const delNoWakeId = dispNoWake.delegation!.id;
     await matters.takeoverDelegation(delNoWakeId);
+    mock.setActivity(childNoWakeNative, 'idle');
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === childNoWakeId)?.activity.state ===
+        'idle',
+    );
     await client.send(childNoWakeId, 'Human pause on no-wake task', randomUUID());
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === childNoWakeId)?.activity.state ===
+        'running',
+    );
     mock.setActivity(childNoWakeNative, 'idle', { assistantReply: 'No-wake task done.' });
     await waitFor(
       async () =>

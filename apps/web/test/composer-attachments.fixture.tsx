@@ -4,7 +4,7 @@ import '../src/workspace.css';
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { PierClient } from '@ai-pier/sdk';
+import { PierClient, PierClientError } from '@ai-pier/sdk';
 import type { Detail, Operation } from '@ai-pier/core';
 import { LocaleProvider } from '../src/i18n.tsx';
 import { ConfirmDialogProvider } from '../src/ConfirmDialog.tsx';
@@ -45,7 +45,7 @@ const emptyOperationOptions = (_sid: string, _rid: string) => ({
   queryKey: ['op', _sid, _rid] as const,
   retry: false as const,
   queryFn: async (): Promise<Operation> => {
-    throw new Error('operation_not_found');
+    throw new PierClientError('operation_not_found', 'Operation not found', 404);
   },
 });
 

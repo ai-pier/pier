@@ -16,7 +16,7 @@
 }
 
 .failed-send-banner.failed-send-banner-info {
-  border-color: var(--border-strong, var(--border));
+  border-color: var(--border-strong, var(--border-default));
   background: var(--bg-subtle, var(--bg-elevated));
   color: var(--ink-primary);
 }
@@ -77,7 +77,7 @@
 .failed-send-primary {
   border: 1px solid var(--accent, var(--ink-primary));
   background: var(--accent, var(--ink-primary));
-  color: var(--accent-ink, #fff);
+  color: var(--ink-inverse);
 }
 
 .failed-send-primary:hover:not(:disabled) {
