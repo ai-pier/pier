@@ -53,6 +53,7 @@ export class BriefingService {
             dispatchRequestId: ctx.dispatchRequestId,
             items: ctx.items,
             trigger: 'debounce',
+            onBlockedItems: ctx.onBlockedItems,
           });
           return {
             ok: res.ok,

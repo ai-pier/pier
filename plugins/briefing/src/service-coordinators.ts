@@ -28,7 +28,12 @@ export async function buildCoordinatorSessionInfo(
   if (!sessionId) return undefined;
   let found = visibleById.get(sessionId);
   if (!found && readSession) {
-    found = await readSession(sessionId).catch(() => undefined);
+    found = await readSession(sessionId).catch((err) => {
+      console.warn(
+        `[pier.briefing] Coordinator session lookup failed for session=${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    });
   }
   if (found) {
     return {

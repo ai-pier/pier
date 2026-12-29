@@ -24,6 +24,7 @@ export interface TriageBatchExecutionContext {
   dispatchRequestId: string;
   queueEntries: readonly BriefingTriageQueueEntry[];
   items: readonly BriefingItem[];
+  onBlockedItems?(itemIds: readonly string[], reason: string): Promise<void>;
 }
 
 export interface TriageBatchExecutionResult {
@@ -426,6 +427,35 @@ export class TriageQueueRunner {
       this.lastBatchByKey.set(k, { batchId });
       this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
 
+      const terminatedEarlyIds = new Set<string>();
+      const terminateBlockedEntries = async (
+        itemIds: readonly string[],
+        reason: string,
+        ts: string,
+      ): Promise<void> => {
+        const toFail = activeEntries.filter(
+          (e) => itemIds.includes(e.itemId) && !terminatedEarlyIds.has(e.id),
+        );
+        if (toFail.length === 0) return;
+        await this.store.requeueOrFailTriageBatch(
+          ownerId,
+          coordinatorId,
+          toFail.map((e) => e.id),
+          reason,
+          0,
+          ts,
+          ts,
+        );
+        for (const entry of toFail) {
+          terminatedEarlyIds.add(entry.id);
+          await this.store.updateItemTriage(ownerId, entry.itemId, {
+            triageStatus: 'failed',
+            triageError: reason,
+          });
+        }
+        this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
+      };
+
       let execResult: TriageBatchExecutionResult;
       try {
         execResult = await this.callbacks.executeBatch({
@@ -435,6 +465,8 @@ export class TriageQueueRunner {
           dispatchRequestId,
           queueEntries: activeEntries,
           items: activeItems,
+          onBlockedItems: (itemIds, reason) =>
+            terminateBlockedEntries(itemIds, reason, new Date(this.now()).toISOString()),
         });
       } catch (err) {
         this.callbacks.onError?.(ownerId, coordinatorId, err);
@@ -447,30 +479,14 @@ export class TriageQueueRunner {
 
       const finishedIso = new Date(this.now()).toISOString();
       const blockedSet = new Set(execResult.blockedItemIds ?? []);
-      const blockedQueueIds = activeEntries
-        .filter((e) => blockedSet.has(e.itemId))
-        .map((e) => e.id);
-      const remainingEntries = activeEntries.filter((e) => !blockedSet.has(e.itemId));
+      const remainingEntries = activeEntries.filter(
+        (e) => !blockedSet.has(e.itemId) && !terminatedEarlyIds.has(e.id),
+      );
 
-      if (blockedQueueIds.length > 0) {
+      if (blockedSet.size > 0) {
         const blockErr =
           execResult.blockedError || execResult.error || 'coordinator_scope_mismatch';
-        await this.store.requeueOrFailTriageBatch(
-          ownerId,
-          coordinatorId,
-          blockedQueueIds,
-          blockErr,
-          0,
-          finishedIso,
-          finishedIso,
-        );
-        for (const entry of activeEntries) {
-          if (!blockedSet.has(entry.itemId)) continue;
-          await this.store.updateItemTriage(ownerId, entry.itemId, {
-            triageStatus: 'failed',
-            triageError: blockErr,
-          });
-        }
+        await terminateBlockedEntries([...blockedSet], blockErr, finishedIso);
       }
 
       if (execResult.terminalBlocked) {

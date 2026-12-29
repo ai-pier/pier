@@ -52,7 +52,12 @@ export function register(host: PierWebPluginHost) {
     void host
       .request<BriefingStatusSnapshot>('/api/plugins/briefing/status')
       .then(applyStatus)
-      .catch(() => undefined);
+      .catch((err) => {
+        console.warn(
+          '[pier.briefing] Background status poll failed:',
+          err instanceof Error ? err.message : String(err),
+        );
+      });
   };
 
   const activateOverview = async (openAfter = true) => {

@@ -107,7 +107,11 @@ export function BriefingView({
           });
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        console.warn(
+          `[pier.briefing] Failed to load runtimes for device=${targetDeviceId}:`,
+          err instanceof Error ? err.message : String(err),
+        );
         if (!cancelled) setRemoteRuntimesState({ deviceId: targetDeviceId, runtimes: [] });
       });
     return () => {

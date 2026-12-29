@@ -211,7 +211,13 @@ export async function explainScopedInboxRule(
     deps.store.listAllInboxRules(),
     deps.store.findCoordinatorsBySessionId(input.sessionId),
     deps.readTopologyOverviewSafe(),
-    deps.host.listSessions().catch(() => ({ sessions: [] })),
+    deps.host.listSessions().catch((err) => {
+      deps.host.log('warn', 'pier.briefing.explain_list_sessions_failed', {
+        sessionId: input.sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { sessions: [] };
+    }),
   ]);
   const topology = topoOverview.items;
   const session = sessionList.sessions.find((s) => s.id === input.sessionId);

@@ -70,7 +70,11 @@ export function formatShortTime(iso: string | undefined, isEn: boolean): string 
       minute: '2-digit',
       hourCycle: 'h23',
     }).format(new Date(ms));
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[pier.briefing] Failed to format timestamp:',
+      err instanceof Error ? err.message : String(err),
+    );
     return iso;
   }
 }

@@ -172,6 +172,7 @@ export class BriefingDigestRunner {
     dispatchRequestId?: string;
     items: readonly BriefingItem[];
     trigger?: BriefingDigestTrigger;
+    onBlockedItems?(itemIds: readonly string[], reason: string): Promise<void>;
   }): Promise<{
     ok: boolean;
     appliedCount: number;
@@ -404,11 +405,17 @@ export class BriefingDigestRunner {
       };
     }
 
-    for (const itemId of boundary.blockedItemIds) {
-      await this.store.updateItemTriage(ownerId, itemId, {
-        triageStatus: 'failed',
-        triageError: 'coordinator_scope_mismatch',
-      });
+    if (boundary.blockedItemIds.length > 0) {
+      if (input.onBlockedItems) {
+        await input.onBlockedItems(boundary.blockedItemIds, 'coordinator_scope_mismatch');
+      } else {
+        for (const itemId of boundary.blockedItemIds) {
+          await this.store.updateItemTriage(ownerId, itemId, {
+            triageStatus: 'failed',
+            triageError: 'coordinator_scope_mismatch',
+          });
+        }
+      }
     }
 
     const { liveCoord, liveSessionId, key, allowedItems, blockedItemIds, replyOutcome } = boundary;

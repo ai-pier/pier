@@ -2383,6 +2383,14 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
     let gateReadSession: (() => Promise<void>) | null = null;
     let onReadSessionEntered: (() => void) | null = null;
     let failNextSendWith: string | null = null;
+    let holdNextReply: (() => void) | null = null;
+    let pendingReplyTrigger: (() => void) | null = null;
+    const triggerPendingReply = () => {
+      const fn = pendingReplyTrigger;
+      pendingReplyTrigger = null;
+      fn?.();
+    };
+    let coordinatorBusy = false;
     const sentPrompts: Array<{ sessionId: string; text: string; requestId: string }> = [];
     const repliesBySession: Record<
       string,
@@ -2452,7 +2460,7 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
             title: 'Coord',
             cwd: '/tmp',
             updatedAt: nowIso,
-            activity: { state: 'idle' as const },
+            activity: { state: coordinatorBusy ? ('running' as const) : ('idle' as const) },
             archived: false,
           },
           access: { mode: 'reply' as const },
@@ -2475,22 +2483,34 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
           })),
         });
         const turnId = `turn-${sentPrompts.length}`;
-        repliesBySession[sessionId]!.push({
-          id: `reply-${sentPrompts.length}`,
-          turnId,
-          role: 'assistant',
-          text: '```json\n' + replyPayload + '\n```',
-        });
-        queueMicrotask(() => {
-          const coordId =
-            svcRef && text.match(/id=([^，）]+)/)?.[1] ? text.match(/id=([^，）]+)/)![1]! : '';
-          void svcRef?.digestRunner.notifyCoordinatorTurnCompleted(
-            'admin',
-            coordId,
-            sessionId,
+        const coordId =
+          svcRef && text.match(/id=([^，）]+)/)?.[1] ? text.match(/id=([^，）]+)/)![1]! : '';
+        const deliverReply = () => {
+          coordinatorBusy = false;
+          repliesBySession[sessionId]!.push({
+            id: `reply-${sentPrompts.length}`,
             turnId,
-          );
-        });
+            role: 'assistant',
+            text: '```json\n' + replyPayload + '\n```',
+          });
+          queueMicrotask(() => {
+            void svcRef?.digestRunner.notifyCoordinatorTurnCompleted(
+              'admin',
+              coordId,
+              sessionId,
+              turnId,
+            );
+          });
+        };
+        if (holdNextReply) {
+          coordinatorBusy = true;
+          const notifySent = holdNextReply;
+          holdNextReply = null;
+          pendingReplyTrigger = deliverReply;
+          queueMicrotask(notifySent);
+        } else {
+          deliverReply();
+        }
         return { requestId, sessionId, status: 'delivered' as const, createdAt: nowIso };
       },
     };
@@ -2654,6 +2674,11 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
       new Promise<void>((resolve) => {
         releaseRead = resolve;
       });
+    let resolveSent2!: () => void;
+    const sent2 = new Promise<void>((resolve) => {
+      resolveSent2 = resolve;
+    });
+    holdNextReply = resolveSent2;
 
     const flushP2 = service.triageQueue.flushNow('admin', coord2.id);
     await enteredRead2;
@@ -2661,6 +2686,34 @@ test('R3 P0 send-boundary scope race (SQLite + PGlite): narrowing scope, corrupt
       scope: { kind: 'groups', groupIds: ['grp-A'], includeDescendants: true },
     });
     releaseRead();
+    await sent2;
+
+    // R5 P1: While A's coordinator turn is STILL IN-FLIGHT (before reply arrives),
+    // B's queue row must ALREADY be terminal 'failed' (NOT stuck in 'processing')!
+    const deadlineInFlight = Date.now() + 1000;
+    while (Date.now() < deadlineInFlight) {
+      const qCheck = await store.listTriageQueue('admin', coord2.id);
+      if (qCheck.find((q) => q.itemId === itemB2.item.id)?.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const q2InFlight = await store.listTriageQueue('admin', coord2.id);
+    assert.equal(
+      q2InFlight.find((q) => q.itemId === itemB2.item.id)!.status,
+      'failed',
+      `[${label}] B queue row must terminate immediately while A turn is still in-flight`,
+    );
+    assert.equal(
+      q2InFlight.find((q) => q.itemId === itemB2.item.id)!.lastError,
+      'coordinator_scope_mismatch',
+    );
+    assert.equal(
+      q2InFlight.find((q) => q.itemId === itemA2.item.id)!.status,
+      'processing',
+      `[${label}] A queue row should still be processing while waiting for reply`,
+    );
+
+    // Release A's coordinator reply now
+    triggerPendingReply();
     const flushRes2 = await flushP2;
 
     assert.equal(flushRes2.ok, true);

@@ -31,7 +31,10 @@ export async function readTopologyOverviewSafe(host: PierPluginServerHost): Prom
     try {
       const overview = await host.readSessionTopologyOverview();
       return { hasProvider: overview.hasProvider, items: overview.items };
-    } catch {
+    } catch (err) {
+      host.log('warn', 'pier.briefing.topology_overview_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
       return { hasProvider: false, items: new Map() };
     }
   }
@@ -39,7 +42,10 @@ export async function readTopologyOverviewSafe(host: PierPluginServerHost): Prom
   try {
     const items = await host.readSessionTopology();
     return { hasProvider: items.size > 0, items };
-  } catch {
+  } catch (err) {
+    host.log('warn', 'pier.briefing.topology_read_failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return { hasProvider: false, items: new Map() };
   }
 }

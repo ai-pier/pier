@@ -118,7 +118,10 @@ export function rowToItem(row: BriefingItemRow): BriefingItem {
       if (Array.isArray(parsed)) {
         suggestedOptions = parsed.filter((v): v is string => typeof v === 'string');
       }
-    } catch {
+    } catch (err) {
+      console.warn(
+        `[pier.briefing] Malformed suggested_options_json for item=${row.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
       suggestedOptions = [];
     }
   }
@@ -129,7 +132,10 @@ export function rowToItem(row: BriefingItemRow): BriefingItem {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         metadata = parsed as Record<string, unknown>;
       }
-    } catch {
+    } catch (err) {
+      console.warn(
+        `[pier.briefing] Malformed metadata_json for item=${row.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
       metadata = undefined;
     }
   }
