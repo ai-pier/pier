@@ -216,6 +216,16 @@ export function reviewOutput(
   // Only compare native identifiers when both observations carry them. A
   // snapshot and its native terminal may arrive in either order.
   if (state !== 'idle' && last.state !== state) return next;
+  // Same failed/interrupted round identity: delayed history catch-up (e.g. user message
+  // and failed turn summary landing on a subsequent `session.failed` for the same turnId)
+  // MUST merge idempotently into the same round without bumping `autoRounds`.
+  if (state !== 'idle' && last.state === state) {
+    const sameTurn = Boolean(next.turnId && last.turnId && next.turnId === last.turnId);
+    const sameRequest = Boolean(
+      !next.turnId && next.requestId && last.requestId && next.requestId === last.requestId,
+    );
+    if (sameTurn || sameRequest) return undefined;
+  }
   if (next.reply && next.reply !== last.reply) return next;
   if (next.input && next.input !== last.input) return next;
   if (historyTurn && last.historyTurn && historyTurn !== last.historyTurn) return next;

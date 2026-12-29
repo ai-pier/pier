@@ -32,24 +32,32 @@ export function fullReply(detail: Detail, anchoredReplyId?: string, afterReplyId
     const idx = detail.messages.findIndex((m) => m.id === anchoredReplyId && isFinalAssistant(m));
     if (idx < 0) return undefined;
     const anchored = detail.messages[idx]!;
-    // Strictly bound to messages strictly AFTER `afterReplyId` (previous round's reply)
-    // and AT OR BEFORE `anchoredReplyId` so neither earlier rounds nor later same-turn
-    // appends ever leak into this round's reply.
+    // Strictly bound to messages strictly AFTER both `afterReplyId` (previous round's reply)
+    // and the latest `user` message before `anchoredReplyId`, and AT OR BEFORE `anchoredReplyId`
+    // so neither earlier rounds nor later appends leak into this round's reply.
     const afterIdx =
       afterReplyId && afterReplyId !== anchoredReplyId
         ? detail.messages.findIndex((m) => m.id === afterReplyId)
         : -1;
-    const startIdx = afterIdx >= 0 && afterIdx < idx ? afterIdx + 1 : 0;
+    let lastUserIdx = -1;
+    for (let i = idx - 1; i >= 0; i--) {
+      if (detail.messages[i]!.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const startExclusive = Math.max(afterIdx >= 0 && afterIdx < idx ? afterIdx : -1, lastUserIdx);
+    const startIdx = startExclusive + 1;
     const bounded = detail.messages.slice(startIdx, idx + 1);
     if (anchored.turnId) {
       const sameTurn = bounded.filter((m) => m.turnId === anchored.turnId && isFinalAssistant(m));
       if (sameTurn.length) return sameTurn.map((m) => m.text).join('\n\n');
     }
-    const exchange = selectExchanges(bounded).find((ex) =>
-      ex.answer.some((m) => m.id === anchoredReplyId),
-    );
-    const exchangeAnswers = exchange?.answer.filter(isFinalAssistant);
-    if (exchangeAnswers?.length) return exchangeAnswers.map((m) => m.text).join('\n\n');
+    // Without native `turnId`, collect all non-commentary final assistant bubbles in
+    // `(startExclusive, idx]` directly rather than letting `selectExchanges()` split
+    // consecutive `phase: 'final_answer'` bubbles into separate exchanges.
+    const answers = bounded.filter(isFinalAssistant);
+    if (answers.length) return answers.map((m) => m.text).join('\n\n');
     return anchored.text;
   }
   const turn = detail.turns?.at(-1);
@@ -118,7 +126,15 @@ export function resolveAnchoredReviewReply(
         afterReplyId && afterReplyId !== anchoredId
           ? detail.messages.findIndex((m) => m.id === afterReplyId)
           : -1;
-      const startIdx = afterIdx >= 0 && afterIdx < idx ? afterIdx + 1 : 0;
+      let lastUserIdx = -1;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (detail.messages[i]!.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const startExclusive = Math.max(afterIdx >= 0 && afterIdx < idx ? afterIdx : -1, lastUserIdx);
+      const startIdx = startExclusive + 1;
       const slicedDetail: Detail =
         idx >= 0 ? { ...detail, messages: detail.messages.slice(startIdx, idx + 1) } : detail;
       digest = extractMentionDigest(slicedDetail) ?? text.trim().slice(0, 600);

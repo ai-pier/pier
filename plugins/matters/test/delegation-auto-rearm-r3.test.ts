@@ -1066,4 +1066,199 @@ for (const backend of ['sqlite', 'pglite'] as const) {
     assert.match(h.wakes[1]!.text, /tool_crash|status 137|执行失败/);
     assert.doesNotMatch(h.wakes[1]!.text, /FIRST_ANSWER/);
   });
+
+  test(`[${backend}] R6-1: child lagged completion BEFORE late supervisor turn.completed preserves pendingReplyTurnId and escalates once reply-2 lands`, async (t) => {
+    for (const settleMode of ['live_message_added', 'restart_recover'] as const) {
+      const h = await createR3Harness(t, backend, { maxAutoRounds: 1 });
+      h.childState.activity = 'idle';
+      h.childState.messages = [
+        { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+        { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+      ];
+      h.childState.turns = [{ id: 't-1', status: 'completed' }];
+      await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+      await h.engine.flushSupervisor('sup');
+      assert.equal(h.wakes.length, 1);
+
+      // Child starts and finishes round 2 with lagged history BEFORE supervisor finishes its review turn
+      h.childState.activity = 'running';
+      await h.emit(h.engine, { type: 'turn.started', sessionId: 'child-a', turnId: 't-2' });
+      h.childState.activity = 'idle';
+      h.childState.messages = [{ id: 'u-2', turnId: 't-2', role: 'user', text: 'Round 2' }];
+      h.childState.turns = [{ id: 't-2', status: 'completed' }];
+      await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-2' });
+
+      // Supervisor review turn completes AFTER child already persisted pendingReplyTurnId='t-2'
+      await h.emit(h.engine, {
+        type: 'turn.completed',
+        sessionId: 'sup',
+        turnId: 'sup-turn-1',
+        requestId: h.wakes[0]!.requestId,
+      });
+
+      // Neither flushSupervisor nor fresh-engine recoverCallbacks may auto-close as completed(auto_idle)
+      await h.engine.flushSupervisor('sup');
+      let mid = await h.store.requireDelegation(h.delegationId);
+      assert.equal(
+        mid.status,
+        'reviewing',
+        `settleMode=${settleMode} must not auto-close on flush`,
+      );
+
+      const fresh1 = h.spawnEngine();
+      await fresh1.recoverCallbacks();
+      mid = await h.store.requireDelegation(h.delegationId);
+      assert.equal(
+        mid.status,
+        'reviewing',
+        `settleMode=${settleMode} must not auto-close on restart`,
+      );
+
+      // Once reply-2 lands, delegation escalates to needs-human
+      h.childState.messages = [
+        { id: 'u-2', turnId: 't-2', role: 'user', text: 'Round 2' },
+        { id: 'reply-2', turnId: 't-2', role: 'assistant', text: 'SECOND_ANSWER' },
+      ];
+      if (settleMode === 'live_message_added') {
+        await h.emit(h.engine, {
+          type: 'message.added',
+          sessionId: 'child-a',
+          source: 'snapshot',
+          messageId: 'reply-2',
+        });
+      } else {
+        const fresh2 = h.spawnEngine();
+        await fresh2.recoverCallbacks();
+      }
+      assert.equal((await h.store.requireDelegation(h.delegationId)).status, 'needs-human');
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  });
+
+  test(`[${backend}] R6-2: same failed turnId with delayed history catch-up (u-2 + failed turn) merges idempotently without bumping autoRounds or tripping needs-human`, async (t) => {
+    const h = await createR3Harness(t, backend, { maxAutoRounds: 2 });
+    h.childState.activity = 'idle';
+    h.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+    ];
+    h.childState.turns = [{ id: 't-1', status: 'completed' }];
+    await h.emit(h.engine, { type: 'turn.completed', sessionId: 'child-a', turnId: 't-1' });
+    await h.engine.flushSupervisor('sup');
+    await h.emit(h.engine, {
+      type: 'turn.completed',
+      sessionId: 'sup',
+      turnId: 'sup-turn-1',
+      requestId: h.wakes[0]!.requestId,
+    });
+    assert.equal((await h.store.requireDelegation(h.delegationId)).status, 'completed');
+
+    // Re-arm round 2 (budget 1/2 -> 2/2)
+    const hook = await prepareDelegationAutoRearm({
+      sessionId: 'child-a',
+      matterId: h.matterId,
+      text: 'Rework round 2',
+      requestId: randomUUID(),
+      isHumanSend: false,
+      store: h.store,
+      engine: h.engine,
+    });
+    assert.ok(hook);
+    await hook();
+
+    // First failure of t-2 arrives while history still lags at Round 1
+    h.childState.activity = 'failed';
+    const failure = {
+      kind: 'unknown' as const,
+      code: 'tool_crash',
+      detail: 'Command exited with status 137',
+      retryable: false,
+    };
+    await h.emit(h.engine, {
+      type: 'turn.failed',
+      sessionId: 'child-a',
+      turnId: 't-2',
+      lastFailure: failure,
+    });
+    let current = await h.store.requireDelegation(h.delegationId);
+    assert.equal(current.status, 'reviewing');
+    assert.equal(current.autoRounds, 2);
+
+    // Delayed history catches up with u-2 & failed turn t-2, then session.failed arrives for t-2
+    h.childState.messages = [
+      { id: 'u-1', turnId: 't-1', role: 'user', text: 'Round 1' },
+      { id: 'reply-1', turnId: 't-1', role: 'assistant', text: 'FIRST_ANSWER' },
+      { id: 'u-2', turnId: 't-2', role: 'user', text: 'Rework round 2' },
+    ];
+    h.childState.turns = [
+      { id: 't-1', status: 'completed' },
+      { id: 't-2', status: 'failed' },
+    ];
+    await h.emit(h.engine, {
+      type: 'session.failed',
+      sessionId: 'child-a',
+      turnId: 't-2',
+      lastFailure: failure,
+    });
+    // Also test a follow-up session.failed without event.turnId (identified via historyTurn='t-2')
+    await h.emit(h.engine, {
+      type: 'session.failed',
+      sessionId: 'child-a',
+      lastFailure: failure,
+    });
+
+    current = await h.store.requireDelegation(h.delegationId);
+    assert.equal(
+      current.autoRounds,
+      2,
+      'delayed history catch-up for same failed turnId must keep autoRounds=2',
+    );
+    assert.equal(current.status, 'reviewing', 'must not falsely escalate to needs-human');
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 2);
+    assert.doesNotMatch(h.wakes[1]!.text, /FIRST_ANSWER/);
+  });
+
+  test(`[${backend}] R6-3: turnId-less consecutive phase=final_answer bubbles keep all parts without selectExchanges truncation or FIRST_ANSWER leak`, async (t) => {
+    const h = await createR3Harness(t, backend, { maxAutoRounds: 5 });
+    h.childState.activity = 'idle';
+    h.childState.turns = undefined;
+    h.childState.messages = [
+      { id: 'reply-1', role: 'assistant', phase: 'final_answer', text: 'FIRST_ANSWER' },
+    ];
+    await h.emit(h.engine, {
+      type: 'turn.completed',
+      sessionId: 'child-a',
+      requestId: 'req-round-1',
+    });
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 1);
+    assert.match(h.wakes[0]!.text, /FIRST_ANSWER/);
+
+    // Round 2 without native turnId or new user message produces 3 consecutive final_answer bubbles
+    h.childState.activity = 'running';
+    await h.emit(h.engine, {
+      type: 'turn.started',
+      sessionId: 'child-a',
+      requestId: 'req-round-2',
+    });
+    h.childState.activity = 'idle';
+    h.childState.messages = [
+      { id: 'reply-1', role: 'assistant', phase: 'final_answer', text: 'FIRST_ANSWER' },
+      { id: 'part-a', role: 'assistant', phase: 'final_answer', text: 'PART_A' },
+      { id: 'part-b', role: 'assistant', phase: 'final_answer', text: 'PART_B' },
+      { id: 'reply-2', role: 'assistant', phase: 'final_answer', text: 'SECOND_ANSWER' },
+    ];
+    await h.emit(h.engine, {
+      type: 'turn.completed',
+      sessionId: 'child-a',
+      requestId: 'req-round-2',
+    });
+    await h.engine.flushSupervisor('sup');
+    assert.equal(h.wakes.length, 2);
+    assert.match(h.wakes[1]!.text, /PART_A/);
+    assert.match(h.wakes[1]!.text, /PART_B/);
+    assert.match(h.wakes[1]!.text, /SECOND_ANSWER/);
+    assert.doesNotMatch(h.wakes[1]!.text, /FIRST_ANSWER/);
+  });
 }

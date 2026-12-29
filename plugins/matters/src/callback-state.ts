@@ -523,13 +523,17 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     nextRearmMeta = { ...nextRearmMeta, lastRearmRequestId: patch.rearmRequestId };
   }
   // Once a genuine turn starts, finishes to review, or reaches a terminal/manual state,
-  // drop any queued rollback voucher; preserve `pendingReplyTurnId` during progressOnly writes.
+  // drop any queued rollback voucher; preserve `pendingReplyTurnId` during progressOnly
+  // and supervisor observation writes (e.g. `delivery.early`) while staying in `reviewing`.
   const clearPendingReplyTurnId =
     status === 'completed' ||
     status === 'cancelled' ||
     status === 'needs-human' ||
     status === 'paused-by-human' ||
-    (status !== 'active' && !input.progressOnly && !patch.rearmMeta?.pendingReplyTurnId);
+    (status !== 'active' &&
+      !input.progressOnly &&
+      !input.observation &&
+      !patch.rearmMeta?.pendingReplyTurnId);
   if (
     nextRearmMeta &&
     (status === 'reviewing' ||
