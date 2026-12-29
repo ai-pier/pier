@@ -10,12 +10,46 @@ import type {
 import type { SuccessionProposal, SuccessionProposalStatus } from './model.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
 
+const TRANSIENT_RECONCILE_ERROR_CODES = new Set<string>([
+  'delivery_unknown',
+  'db_busy',
+  'sqlite_busy',
+  'timeout',
+  'request_timeout',
+  'upstream_timeout',
+  'service_unavailable',
+  'provider_unavailable',
+  'upstream_error',
+  'internal_error',
+  'succession_failed',
+  'network_error',
+  'econnreset',
+  'etimedout',
+]);
+
 function extractCreatedSessionId(error: unknown): string | undefined {
   if (!(error instanceof PierError) || !error.details || typeof error.details !== 'object') {
     return undefined;
   }
   const raw = (error.details as Record<string, unknown>).createdSessionId;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+function isCreationConfirmedFailed(error: unknown, rawErrorCode: string): boolean {
+  if (rawErrorCode === 'delivery_unknown') return false;
+  if (error instanceof PierError) {
+    if (
+      error.details &&
+      typeof error.details === 'object' &&
+      (error.details as Record<string, unknown>).creationConfirmedFailed === true
+    ) {
+      return true;
+    }
+    if (error.status >= 500) return false;
+  } else {
+    return false;
+  }
+  return !TRANSIENT_RECONCILE_ERROR_CODES.has(rawErrorCode.trim().toLowerCase());
 }
 
 export async function verifySuccessionSafe(
@@ -77,10 +111,16 @@ export async function executeSuccessionProposal(
   }
   // CAS claim against both live DB status and the snapshot's executionRequestId:
   // - Stale 'reminded'/'snoozed' snapshots can NEVER claim a row that already transitioned to 'failed'.
-  // - Explicit retries of a 'failed' proposal rotate executionRequestId in SQL ONLY when to_session_id IS NULL,
-  //   so a handover failure after createSession resumes the already-created successor without duplicating it.
+  // - Manual resume of a 'skipped' proposal carrying an unsettled creation fact claims strictly 'skipped'
+  //   without rotating executionRequestId.
+  // - Explicit retries of a 'failed' proposal rotate executionRequestId in SQL ONLY when to_session_id IS NULL
+  //   and error_code <> 'delivery_unknown'.
   const expectedStatuses: readonly SuccessionProposalStatus[] =
-    proposal.status === 'failed' ? ['failed'] : ['reminded', 'snoozed'];
+    proposal.status === 'failed'
+      ? ['failed']
+      : proposal.status === 'skipped'
+        ? ['skipped']
+        : ['reminded', 'snoozed'];
   const claimed = await store.claimProposalForExecution(proposal.id, expectedStatuses, {
     nowIso: new Date(now()).toISOString(),
     expectedExecutionRequestId: proposal.executionRequestId,
@@ -185,10 +225,13 @@ export async function executeSuccessionProposal(
     const rawErrorCode = error instanceof PierError ? error.code : 'succession_failed';
     const errorMessage = error instanceof Error ? error.message : String(error);
     const createdSessionId = extractCreatedSessionId(error) ?? claimed.toSessionId;
-    // Never downgrade an unconfirmed `delivery_unknown` into a rotatable error while
-    // `createdSessionId` is still unresolved (e.g. transient 503 during reconciliation).
+    // Keep `delivery_unknown` while creation outcome remains unconfirmed (e.g. transient 503/timeout),
+    // but honor authoritative terminal creation failure (e.g. SendJournal reconciled `failed/create_unsupported`)
+    // so subsequent retries can safely rotate executionRequestId and recover.
     const errorCode =
-      !createdSessionId && claimed.errorCode === 'delivery_unknown'
+      !createdSessionId &&
+      claimed.errorCode === 'delivery_unknown' &&
+      !isCreationConfirmedFailed(error, rawErrorCode)
         ? 'delivery_unknown'
         : rawErrorCode;
     const prevCode = (claimed.errorCode ?? '').trim().toLowerCase();

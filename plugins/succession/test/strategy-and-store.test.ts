@@ -24,6 +24,8 @@ import {
   evaluateAutoCutoverGate,
   evaluateRetirementThresholds,
   evaluateSessionFailureBackoff,
+  hasUnsettledCreationFact,
+  isManuallyResumableProposal,
   isResumableFailedProposal,
   resolveSuccessionProfile,
   type SuccessionStoreLike,
@@ -1559,4 +1561,271 @@ test('R3 P0 (SQLite + PGlite): manual triggerSessionSuccession reuses failed/del
 
   await runManualTriggerSuite('sqlite', sqliteStore);
   await runManualTriggerSuite('pglite', pgStore);
+});
+
+test('R4 P0 & P1 (SQLite + PGlite + restart): dismissed delivery_unknown/toSessionId resumes on manual trigger without rotating ID, and confirmed failed/create_unsupported exits delivery_unknown while 503 preserves it', async (t) => {
+  assert.equal(hasUnsettledCreationFact({ errorCode: 'delivery_unknown' }), true);
+  assert.equal(
+    isManuallyResumableProposal({ status: 'skipped', errorCode: 'delivery_unknown' }),
+    true,
+  );
+  assert.equal(isManuallyResumableProposal({ status: 'skipped', toSessionId: 'coord-2' }), true);
+  assert.equal(
+    isManuallyResumableProposal({ status: 'skipped', errorCode: 'create_unsupported' }),
+    false,
+  );
+  assert.equal(
+    isResumableFailedProposal({ status: 'skipped', errorCode: 'delivery_unknown' }),
+    false,
+  );
+
+  async function runR4DualDbSuite(
+    label: string,
+    store1: SuccessionStoreLike,
+    reopenStore: () => Promise<SuccessionStoreLike>,
+  ) {
+    let fakeNow = 1_700_000_000_000;
+    let unknownMode: 'delivery_unknown' | 'complete' = 'delivery_unknown';
+    let reconcileMode:
+      | 'delivery_unknown'
+      | 'db_busy_503'
+      | 'confirmed_create_unsupported'
+      | 'complete' = 'delivery_unknown';
+    const seenUnknownReqIds: string[] = [];
+    const seenReconcileReqIds: string[] = [];
+
+    const makeHost = () =>
+      ({
+        stateDir: '/tmp',
+        options: {},
+        log() {},
+        notifyWorkspaceChange() {},
+        emitPluginEvent() {},
+        async listSessions() {
+          return { sessions: [], issues: [] };
+        },
+        async readSessionConfiguration(id: string) {
+          return {
+            session: {
+              id,
+              nativeId: id,
+              agent: 'agy-app',
+              title: 'R4 Coord',
+              cwd: '/tmp',
+              updatedAt: new Date(fakeNow).toISOString(),
+              activity: { state: 'idle' },
+            },
+            replySelection: { model: 'Gemini Neon (High)' },
+          };
+        },
+        async readSessionHealth(id: string) {
+          return {
+            sessionId: id,
+            level: 'retire_recommended' as const,
+            activeContextTokens: 350_000,
+            contextWindowTokens: 1_000_000,
+            agent: 'agy-app',
+            reasons: ['context high'],
+          };
+        },
+        async listSuccessionCandidates(): Promise<readonly SessionSuccessionCandidate[]> {
+          return [
+            {
+              sessionId: 'r4-dismiss-s',
+              groupId: 'g-r4-dismiss',
+              groupTitle: 'R4 Dismiss',
+              isCutoverBlocked: false,
+              openWorkCount: 1,
+            },
+            {
+              sessionId: 'r4-reconcile-s',
+              groupId: 'g-r4-reconcile',
+              groupTitle: 'R4 Reconcile',
+              isCutoverBlocked: false,
+              openWorkCount: 1,
+            },
+          ];
+        },
+        async executeSessionSuccession(input: {
+          fromSessionId: string;
+          groupId?: string;
+          requestId: string;
+        }) {
+          if (input.fromSessionId === 'r4-dismiss-s') {
+            seenUnknownReqIds.push(input.requestId);
+            if (unknownMode === 'delivery_unknown') {
+              throw new PierError('delivery_unknown', 'receipt lost', 502);
+            }
+            return {
+              fromSessionId: input.fromSessionId,
+              toSessionId: 'r4-dismiss-gen2',
+              groupId: input.groupId ?? 'g-r4-dismiss',
+              distilled: false,
+              transferredWorkCount: 1,
+            };
+          }
+          seenReconcileReqIds.push(input.requestId);
+          if (reconcileMode === 'delivery_unknown') {
+            throw new PierError('delivery_unknown', 'receipt lost', 502);
+          }
+          if (reconcileMode === 'db_busy_503') {
+            throw new PierError('db_busy', 'SQLITE_BUSY during reconcile', 503);
+          }
+          if (reconcileMode === 'confirmed_create_unsupported') {
+            throw new PierError(
+              'create_unsupported',
+              'journal confirmed creation failed',
+              409,
+              undefined,
+              { creationConfirmedFailed: true },
+            );
+          }
+          return {
+            fromSessionId: input.fromSessionId,
+            toSessionId: 'r4-reconcile-gen2',
+            groupId: input.groupId ?? 'g-r4-reconcile',
+            distilled: false,
+            transferredWorkCount: 1,
+          };
+        },
+        async verifySessionSuccession(input: { fromSessionId: string; toSessionId: string }) {
+          return {
+            fromSessionId: input.fromSessionId,
+            toSessionId: input.toSessionId,
+            verifiedAt: new Date(fakeNow).toISOString(),
+            ok: true,
+            checks: [],
+          };
+        },
+      }) as unknown as PierPluginServerHost;
+
+    // --- Phase 1 (before restart) ---
+    const engine1 = new SuccessionEngine(store1, makeHost(), {
+      sweepIntervalMs: 0,
+      now: () => fakeNow,
+    });
+    await engine1.start();
+
+    // P0: delivery_unknown -> dismiss (skipped) -> auto sweep stays quiet
+    const dismissFail = await engine1.triggerSessionSuccession('r4-dismiss-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(dismissFail.status, 'failed');
+    assert.equal(dismissFail.errorCode, 'delivery_unknown');
+    const dismissed = await engine1.skipProposal(dismissFail.id);
+    assert.equal(dismissed.status, 'skipped');
+    fakeNow += 2 * 60 * 60_000;
+    assert.equal(
+      await engine1.evaluateSession('r4-dismiss-s'),
+      undefined,
+      `[${label}] auto sweep must respect user dismiss (skipped)`,
+    );
+
+    // P1: delivery_unknown -> transient 503 keeps delivery_unknown
+    const recFail = await engine1.triggerSessionSuccession('r4-reconcile-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(recFail.status, 'failed');
+    assert.equal(recFail.errorCode, 'delivery_unknown');
+    reconcileMode = 'db_busy_503';
+    const rec503 = await engine1.triggerSessionSuccession('r4-reconcile-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(rec503.id, recFail.id);
+    assert.equal(
+      rec503.errorCode,
+      'delivery_unknown',
+      `[${label}] 503 must preserve delivery_unknown`,
+    );
+    assert.equal(rec503.executionRequestId, recFail.executionRequestId);
+
+    engine1.close();
+
+    // --- Phase 2 (fresh store & engine after restart) ---
+    const store2 = await reopenStore();
+    const engine2 = new SuccessionEngine(store2, makeHost(), {
+      sweepIntervalMs: 0,
+      now: () => fakeNow,
+    });
+    await engine2.start();
+
+    // P0 after restart: manual triggerSessionSuccession resumes the skipped delivery_unknown proposal with SAME id & requestId!
+    unknownMode = 'complete';
+    const resumed = await engine2.triggerSessionSuccession('r4-dismiss-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(
+      resumed.id,
+      dismissFail.id,
+      `[${label}] manual trigger must resume skipped delivery_unknown`,
+    );
+    assert.equal(
+      resumed.executionRequestId,
+      dismissFail.executionRequestId,
+      `[${label}] must preserve original executionRequestId after dismiss + restart`,
+    );
+    assert.equal(resumed.status, 'completed');
+    assert.deepEqual(seenUnknownReqIds, [
+      dismissFail.executionRequestId,
+      dismissFail.executionRequestId,
+    ]);
+
+    // P1 after restart: authoritative confirmed failure exits delivery_unknown -> next retry rotates requestId & completes!
+    reconcileMode = 'confirmed_create_unsupported';
+    const exited = await engine2.triggerSessionSuccession('r4-reconcile-s', {
+      distillBeforeCutover: false,
+    });
+    assert.equal(exited.id, recFail.id);
+    assert.equal(exited.status, 'failed');
+    assert.equal(
+      exited.errorCode,
+      'create_unsupported',
+      `[${label}] authoritative creationConfirmedFailed must exit delivery_unknown`,
+    );
+
+    reconcileMode = 'complete';
+    const recovered = await engine2.executeProposalNow(exited.id, {
+      distillBeforeCutover: false,
+    });
+    assert.equal(recovered.status, 'completed');
+    assert.notEqual(
+      recovered.executionRequestId,
+      recFail.executionRequestId,
+      `[${label}] retry after exiting delivery_unknown must rotate executionRequestId`,
+    );
+    assert.equal(seenReconcileReqIds.length, 4);
+    assert.equal(seenReconcileReqIds[0], recFail.executionRequestId);
+    assert.equal(seenReconcileReqIds[1], recFail.executionRequestId);
+    assert.equal(seenReconcileReqIds[2], recFail.executionRequestId);
+    assert.notEqual(seenReconcileReqIds[3], recFail.executionRequestId);
+
+    engine2.close();
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r4-dual-'));
+  const sqlite1 = new SqliteSuccessionStore(dir);
+  let sqlite2: SqliteSuccessionStore | undefined;
+  const pg = new PGlite();
+  const pgDb = createPgliteDb(pg);
+  const pg1 = new PostgresSuccessionStore(pgDb);
+  await pg1.init();
+
+  t.after(async () => {
+    sqlite1.close();
+    sqlite2?.close();
+    await pg1.close();
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await runR4DualDbSuite('sqlite', sqlite1, async () => {
+    sqlite1.close();
+    sqlite2 = new SqliteSuccessionStore(dir);
+    return sqlite2;
+  });
+  await runR4DualDbSuite('pglite', pg1, async () => {
+    const pg2 = new PostgresSuccessionStore(pgDb);
+    await pg2.init();
+    return pg2;
+  });
 });

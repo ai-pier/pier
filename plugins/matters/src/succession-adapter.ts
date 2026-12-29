@@ -278,6 +278,28 @@ export function registerMatterSuccessionHooks(
             );
           }
           existingCreatedSessionId = confirmedSessionId;
+        } else if (
+          existingOp?.state === 'failed' &&
+          existingOp.error &&
+          existingOp.error.code !== 'delivery_unknown'
+        ) {
+          const existingDetails =
+            existingOp.error.details && typeof existingOp.error.details === 'object'
+              ? (existingOp.error.details as Record<string, unknown>)
+              : {};
+          throw new PierError(
+            existingOp.error.code || 'succession_create_failed',
+            existingOp.error.message || '创建新一代主控会话失败。',
+            existingOp.error.status ?? 500,
+            undefined,
+            { ...existingDetails, creationConfirmedFailed: true },
+          );
+        } else if (existingOp?.state === 'unknown' || existingOp?.state === 'submitted') {
+          throw new PierError(
+            'delivery_unknown',
+            existingOp.error?.message || '创建新一代主控会话的结果尚未确认。',
+            502,
+          );
         }
       }
 

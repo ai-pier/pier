@@ -102,18 +102,40 @@ export function mergePolicyPatch(
 }
 
 /**
- * Single source of truth for whether a `failed` proposal must be resumed in place
- * (preserving its `id` and `executionRequestId`) instead of creating a new proposal
- * or rotating `executionRequestId`:
+ * Single source of truth for whether a proposal carries an unsettled creation fact
+ * that MUST preserve its `executionRequestId` (never create a sibling proposal or rotate ID):
  * - `toSessionId` is already persisted (successor was created; only handover remains), OR
  * - `errorCode === 'delivery_unknown'` (creation outcome is unconfirmed; retrying with
  *   a new requestId could create a duplicate successor).
  */
+export function hasUnsettledCreationFact(
+  proposal: Pick<SuccessionProposal, 'toSessionId' | 'errorCode'> | undefined,
+): boolean {
+  if (!proposal) return false;
+  return Boolean(proposal.toSessionId) || proposal.errorCode === 'delivery_unknown';
+}
+
+/**
+ * Automatic evaluation (after backoff expires) reopens only `failed` proposals carrying
+ * an unsettled creation fact — respecting explicit user dismissal (`skipped`) on auto sweeps.
+ */
 export function isResumableFailedProposal(
   proposal: Pick<SuccessionProposal, 'status' | 'toSessionId' | 'errorCode'> | undefined,
 ): boolean {
-  if (!proposal || proposal.status !== 'failed') return false;
-  return Boolean(proposal.toSessionId) || proposal.errorCode === 'delivery_unknown';
+  return Boolean(proposal && proposal.status === 'failed' && hasUnsettledCreationFact(proposal));
+}
+
+/**
+ * Explicit manual trigger/retry (`triggerSessionSuccession`) MUST also resume `skipped`
+ * (dismissed) proposals that still carry an unsettled creation fact, preventing dismiss ->
+ * manual trigger from rotating `executionRequestId` and duplicating native session creation.
+ */
+export function isManuallyResumableProposal(
+  proposal: Pick<SuccessionProposal, 'status' | 'toSessionId' | 'errorCode'> | undefined,
+): boolean {
+  if (!proposal) return false;
+  if (proposal.status !== 'failed' && proposal.status !== 'skipped') return false;
+  return hasUnsettledCreationFact(proposal);
 }
 
 export function mapProposalRow(row: ProposalRow): SuccessionProposal {

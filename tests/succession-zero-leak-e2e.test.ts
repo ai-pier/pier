@@ -1340,3 +1340,192 @@ test('R3 P0 Daemon adversarial: manual triggerSession after delivery_unknown reu
   assert.equal(retryU.proposal.verificationReceipt?.ok, true);
   assert.equal(createCountUnsupported, 1);
 });
+
+test('R4 P0 & P1 Daemon restart adversarial: dismiss->restart->triggerSession keeps creates===1, and journal-reconciled failed/create_unsupported exits delivery_unknown and recovers cleanly', async (t) => {
+  const { deterministicUuid } = await import('../plugins/matters/src/succession-adapter.ts');
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-r4-daemon-'));
+  const mock = new SuccessionMockAdapter();
+
+  let createCountDismiss = 0;
+  let createCountReconcile = 0;
+  let dismissLostNativeId: string | undefined;
+  let reconcileFailUnknownOnce = true;
+
+  const origCreate = mock.create.bind(mock);
+  mock.create = async (cwd, text) => {
+    if (text.includes('R4 Dismiss Track')) {
+      createCountDismiss += 1;
+      const created = await origCreate(cwd, text);
+      dismissLostNativeId = created.nativeId;
+      throw new PierError('delivery_unknown', 'create receipt lost after native commit', 502);
+    }
+    if (text.includes('R4 Reconcile Track')) {
+      if (reconcileFailUnknownOnce) {
+        reconcileFailUnknownOnce = false;
+        // Native create did not produce a session, but outcome was initially unknown
+        throw new PierError('delivery_unknown', 'create response lost before confirmation', 502);
+      }
+      createCountReconcile += 1;
+      return origCreate(cwd, text);
+    }
+    return origCreate(cwd, text);
+  };
+  mock.seed('coord-r4-dismiss', dir, 'R4 Dismiss Coord');
+  mock.seed('coord-r4-reconcile', dir, 'R4 Reconcile Coord');
+
+  // --- Boot Daemon #1 ---
+  const service1 = new PierService([{ adapter: mock, source: dir }], () => true);
+  const journal1 = new SendJournal(dir);
+  const app1 = buildServer({
+    service: service1,
+    journal: journal1,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrl1 = await app1.listen({ host: '127.0.0.1', port: 0 });
+  const client1 = new PierClient({ baseUrl: baseUrl1, token: journal1.token });
+  const matters1 = new MattersClient(client1);
+  const succession1 = new SuccessionClient(client1);
+
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const listed1 = (await service1.list()).sessions;
+  const dismissCoordId = listed1.find((s) => s.nativeId === 'coord-r4-dismiss')!.id;
+  const reconcileCoordId = listed1.find((s) => s.nativeId === 'coord-r4-reconcile')!.id;
+
+  const mDismiss = await matters1.createMatter({ title: 'R4 Dismiss Track' });
+  await matters1.assignSessionMatter(mDismiss.id, {
+    sessionId: dismissCoordId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  const mReconcile = await matters1.createMatter({ title: 'R4 Reconcile Track' });
+  await matters1.assignSessionMatter(mReconcile.id, {
+    sessionId: reconcileCoordId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+
+  // P0: first trigger -> delivery_unknown (creates=1) -> user clicks Dismiss ("知道了" -> skipped)
+  const p0First = await succession1.triggerSession(dismissCoordId, { distillBeforeCutover: false });
+  assert.equal(p0First.proposal.status, 'failed');
+  assert.equal(p0First.proposal.errorCode, 'delivery_unknown');
+  assert.equal(createCountDismiss, 1);
+  assert.ok(dismissLostNativeId);
+  const p0Dismissed = await succession1.skipProposal(p0First.proposal.id);
+  assert.equal(p0Dismissed.proposal.status, 'skipped');
+
+  // P1: first trigger -> delivery_unknown -> SendJournal authoritatively reconciles operation as failed/create_unsupported
+  const p1First = await succession1.triggerSession(reconcileCoordId, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(p1First.proposal.status, 'failed');
+  assert.equal(p1First.proposal.errorCode, 'delivery_unknown');
+  const p1CreateReqId = deterministicUuid(
+    `succession-create:${p1First.proposal.executionRequestId}:${reconcileCoordId}`,
+  );
+  assert.equal(
+    journal1.reconcileOperation(p1CreateReqId, {
+      state: 'failed',
+      error: {
+        code: 'create_unsupported',
+        message: 'runtime confirmed create rejected',
+        status: 409,
+      },
+    }),
+    true,
+  );
+
+  // Full daemon shutdown before booting fresh instance #2
+  await app1.close();
+  journal1.close();
+
+  // --- Boot Daemon #2 (fresh process state on same stateDir) ---
+  const service2 = new PierService([{ adapter: mock, source: dir }], () => true);
+  const journal2 = new SendJournal(dir);
+  const app2 = buildServer({
+    service: service2,
+    journal: journal2,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createSuccessionPlugin({ sweepIntervalMs: 0 }),
+    ],
+  });
+  const baseUrl2 = await app2.listen({ host: '127.0.0.1', port: 0 });
+  const client2 = new PierClient({ baseUrl: baseUrl2, token: journal2.token });
+  const succession2 = new SuccessionClient(client2);
+  t.after(async () => {
+    await app2.close();
+    journal2.close();
+  });
+
+  // P0 after restart: manual triggerSession while still unknown MUST reuse skipped proposal & requestId (creates stays 1!)
+  const p0Second = await succession2.triggerSession(dismissCoordId, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(p0Second.proposal.id, p0First.proposal.id);
+  assert.equal(p0Second.proposal.executionRequestId, p0First.proposal.executionRequestId);
+  assert.equal(p0Second.proposal.status, 'failed');
+  assert.equal(p0Second.proposal.errorCode, 'delivery_unknown');
+  assert.equal(
+    createCountDismiss,
+    1,
+    'dismiss + restart + manual trigger must never duplicate create',
+  );
+
+  // Reconcile P0's create receipt -> manual triggerSession completes handover with creates === 1!
+  const p0PublicSuccessorId = (await service2.list()).sessions.find(
+    (s) => s.nativeId === dismissLostNativeId,
+  )!.id;
+  const p0CreateReqId = deterministicUuid(
+    `succession-create:${p0First.proposal.executionRequestId}:${dismissCoordId}`,
+  );
+  assert.equal(
+    journal2.reconcileOperation(p0CreateReqId, {
+      state: 'completed',
+      receipt: {
+        nativeId: dismissLostNativeId!,
+        sessionId: p0PublicSuccessorId,
+        turnId: 'turn-r4-p0',
+      },
+    }),
+    true,
+  );
+  const p0Done = await succession2.triggerSession(dismissCoordId, { distillBeforeCutover: false });
+  assert.equal(p0Done.proposal.id, p0First.proposal.id);
+  assert.equal(p0Done.proposal.executionRequestId, p0First.proposal.executionRequestId);
+  assert.equal(p0Done.proposal.status, 'completed');
+  assert.equal(p0Done.proposal.toSessionId, p0PublicSuccessorId);
+  assert.equal(p0Done.proposal.verificationReceipt?.ok, true);
+  assert.equal(createCountDismiss, 1);
+
+  // P1 after restart: manual retry reads reconciled journal failed/create_unsupported -> EXITS delivery_unknown!
+  const p1Exited = await succession2.triggerSession(reconcileCoordId, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(p1Exited.proposal.id, p1First.proposal.id);
+  assert.equal(p1Exited.proposal.status, 'failed');
+  assert.equal(
+    p1Exited.proposal.errorCode,
+    'create_unsupported',
+    'reconciled terminal failure in SendJournal must exit delivery_unknown',
+  );
+  assert.equal(createCountReconcile, 0);
+
+  // Subsequent manual retry rotates executionRequestId, creates successor once, and completes handover!
+  const p1Recovered = await succession2.executeProposal(p1Exited.proposal.id, {
+    distillBeforeCutover: false,
+  });
+  assert.equal(p1Recovered.proposal.status, 'completed');
+  assert.notEqual(
+    p1Recovered.proposal.executionRequestId,
+    p1First.proposal.executionRequestId,
+    'retry after exiting delivery_unknown must rotate executionRequestId',
+  );
+  assert.equal(p1Recovered.proposal.verificationReceipt?.ok, true);
+  assert.equal(createCountReconcile, 1);
+});
