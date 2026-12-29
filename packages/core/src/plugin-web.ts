@@ -337,6 +337,8 @@ export interface PierWebSlotContexts {
     search: string;
     triage: string;
     hasActiveFilter: boolean;
+    /** True while the host session catalog is still performing its initial load. */
+    loading?: boolean;
     clearFilters?(): void;
     isEn: boolean;
     grouped: boolean;

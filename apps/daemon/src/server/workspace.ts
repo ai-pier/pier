@@ -45,6 +45,7 @@ export function registerWorkspaceRoutes(
     eventBus,
     shutdown,
     directory,
+    observer,
     sessionSearch,
     detailForRequest,
     shareGrants,
@@ -476,17 +477,21 @@ export function registerWorkspaceRoutes(
           await journal.rememberSessionPermissionMode(receipt.sessionId, permissionMode);
         if (isolation) await journal.setSessionIsolation(receipt.sessionId, isolation);
       }
-      await notifySessionCreated({
-        sessionId: receipt.sessionId,
-        agent: effectiveCreation.agent,
-        cwd: effectiveCreation.cwd,
-        ...(isTargetRemote && { deviceId }),
-        requestId: effectiveCreation.requestId,
-        pierMcp: effectiveCreation.pierMcp,
-        pluginData,
-        ...(sourceSessionId && { sourceSessionId }),
-        ...(effectiveLineageKind && { lineageKind: effectiveLineageKind }),
-      });
+      try {
+        await notifySessionCreated({
+          sessionId: receipt.sessionId,
+          agent: effectiveCreation.agent,
+          cwd: effectiveCreation.cwd,
+          ...(isTargetRemote && { deviceId }),
+          requestId: effectiveCreation.requestId,
+          pierMcp: effectiveCreation.pierMcp,
+          pluginData,
+          ...(sourceSessionId && { sourceSessionId }),
+          ...(effectiveLineageKind && { lineageKind: effectiveLineageKind }),
+        });
+      } finally {
+        if (!isTargetRemote) observer.hintSession(receipt.sessionId);
+      }
     }
     return receipt;
   });

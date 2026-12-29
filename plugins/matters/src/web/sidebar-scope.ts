@@ -1,11 +1,6 @@
 import type { Session } from '@ai-pier/core';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
-import {
-  compareMatterTimestamps,
-  type BootstrapMatterResult,
-  type MatterSessionBinding,
-  type MatterWorkspaceSnapshot,
-} from '../model.ts';
+import type { BootstrapMatterResult, MatterWorkspaceSnapshot } from '../model.ts';
 import {
   STANDALONE_SCOPE,
   COORDINATORS_SCOPE,
@@ -31,6 +26,8 @@ import {
 import { isEffectivelyArchivedSession } from './standalone-hot.ts';
 import { createCoordinatorResolver } from './sidebar-coordinator-resolver.ts';
 import { createSidebarReadCursors } from './sidebar-read-cursors.ts';
+import { resolveAutoSessionForTarget } from './sidebar-auto-select.ts';
+import { createPassiveRefreshSignalTracker } from './sidebar-refresh-signal.ts';
 
 export { readStorageMap, writeStorageMap };
 
@@ -65,6 +62,7 @@ export function createSidebarScope(
   let lastRefreshAt = 0;
   let pendingRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
+  const refreshSignals = createPassiveRefreshSignalTracker(host.getState().sessions);
 
   const readCursors = createSidebarReadCursors(host, getWorkspace, { now });
   const { syncCoordReadCursors, markCoordinatorRead } = readCursors;
@@ -123,6 +121,7 @@ export function createSidebarScope(
     readStorageStringMap(LAST_SESSION_BY_SCOPE_KEY);
   let selectionInitialized = false;
   let lastSyncedSessionId = host.getState().selectedSessionId ?? '';
+  let pendingAutoSelectTarget = '';
 
   function persistNormalScope(nextScope: string, nextDrill: string) {
     focusedScope = nextScope;
@@ -153,78 +152,6 @@ export function createSidebarScope(
     if (changed) {
       writeStorageStringMap(LAST_SESSION_BY_SCOPE_KEY, lastSessionByScope);
     }
-  }
-
-  function resolveAutoSessionForTarget(
-    m: MatterModel,
-    targetScope: string,
-    sessions: readonly Session[],
-  ): string | undefined {
-    const sessionById = new Map(sessions.map((s) => [s.id, s]));
-    if (targetScope === STANDALONE_SCOPE) {
-      const rememberedId = lastSessionByScope[STANDALONE_SCOPE];
-      if (rememberedId && sessionById.has(rememberedId) && !m.bindingBySession.has(rememberedId)) {
-        return rememberedId;
-      }
-      const standalones = sessions
-        .filter((s) => !m.bindingBySession.has(s.id))
-        .sort(
-          (a, b) =>
-            compareMatterTimestamps(b.updatedAt ?? '', a.updatedAt ?? '') ||
-            a.id.localeCompare(b.id),
-        );
-      return standalones[0]?.id;
-    }
-    if (!m.matterById.has(targetScope)) return undefined;
-    const subtree = collectActiveSubtreeIds(m, targetScope);
-    // 1. Restore last opened session if still in this matter's active subtree and not archived.
-    const rememberedId = lastSessionByScope[targetScope];
-    if (rememberedId) {
-      const rememberedBinding = m.bindingBySession.get(rememberedId);
-      if (
-        rememberedBinding &&
-        subtree.has(rememberedBinding.matterId) &&
-        rememberedBinding.workState !== 'archived' &&
-        sessionById.has(rememberedId)
-      ) {
-        return rememberedId;
-      }
-    }
-    const candidates: Array<{ binding: MatterSessionBinding; session: Session }> = [];
-    for (const mid of subtree) {
-      for (const b of m.bindingsByMatter.get(mid) ?? []) {
-        if (b.workState === 'archived') continue;
-        const s = sessionById.get(b.sessionId);
-        if (s) candidates.push({ binding: b, session: s });
-      }
-    }
-    if (candidates.length === 0) return undefined;
-    // 2. Fallback to the most recently active unarchived coordinator (prefer workState === 'active' over 'done').
-    const coordinators = candidates
-      .filter((c) => c.binding.role === 'coordinator')
-      .sort((a, b) => {
-        const aActive = a.binding.workState === 'active' ? 1 : 0;
-        const bActive = b.binding.workState === 'active' ? 1 : 0;
-        if (aActive !== bActive) return bActive - aActive;
-        return (
-          compareMatterTimestamps(
-            b.binding.lastReplyAt || b.session.updatedAt || '',
-            a.binding.lastReplyAt || a.session.updatedAt || '',
-          ) || a.session.id.localeCompare(b.session.id)
-        );
-      });
-    if (coordinators.length > 0) return coordinators[0].session.id;
-    // 3. Fallback to the most recently active unarchived member session.
-    const members = [...candidates].sort((a, b) => {
-      const aActive = a.binding.workState === 'active' ? 1 : 0;
-      const bActive = b.binding.workState === 'active' ? 1 : 0;
-      if (aActive !== bActive) return bActive - aActive;
-      return (
-        compareMatterTimestamps(b.session.updatedAt ?? '', a.session.updatedAt ?? '') ||
-        a.session.id.localeCompare(b.session.id)
-      );
-    });
-    return members[0]?.session.id;
   }
 
   /**
@@ -297,26 +224,53 @@ export function createSidebarScope(
     return { scope: rootId, drillId: validDrill };
   }
 
+  function applyAutoSelectForTarget(targetKey: string, workspace: MatterWorkspaceSnapshot) {
+    const state = host.getState();
+    const pickedId = resolveAutoSessionForTarget(
+      model(workspace),
+      targetKey,
+      state.sessions,
+      lastSessionByScope,
+    );
+    if (!pickedId) return false;
+    selectionInitialized = true;
+    lastSyncedSessionId = pickedId;
+    recordSessionForScope(pickedId);
+    syncCoordReadCursors(pickedId);
+    if (pickedId !== state.selectedSessionId) host.selectSession(pickedId);
+    return true;
+  }
+
+  function flushPendingAutoSelect() {
+    if (!pendingAutoSelectTarget || filterActive) return false;
+    const state = host.getState();
+    if (state.selectedSessionId) {
+      pendingAutoSelectTarget = '';
+      return false;
+    }
+    const workspace = getWorkspace();
+    if (!workspace || state.sessions.length === 0) return false;
+    const targetKey = pendingAutoSelectTarget;
+    pendingAutoSelectTarget = '';
+    if (typeof window !== 'undefined' && window.innerWidth <= 760) return false;
+    return applyAutoSelectForTarget(targetKey, workspace);
+  }
+
   function setScope(nextScope: string, nextDrill = '', options?: { autoSelect?: boolean }) {
+    pendingAutoSelectTarget = '';
     filterScope = '';
     filterDrillMatterId = '';
     persistNormalScope(nextScope, nextDrill);
-    const workspace = getWorkspace();
-    if (options?.autoSelect && workspace && nextScope !== COORDINATORS_SCOPE) {
+    if (options?.autoSelect && nextScope !== COORDINATORS_SCOPE) {
       const isSplitPane = typeof window === 'undefined' || window.innerWidth > 760;
       if (isSplitPane) {
         const targetKey = nextDrill || nextScope;
-        const m = model(workspace);
+        const workspace = getWorkspace();
         const state = host.getState();
-        const pickedId = resolveAutoSessionForTarget(m, targetKey, state.sessions);
-        if (pickedId) {
-          selectionInitialized = true;
-          lastSyncedSessionId = pickedId;
-          recordSessionForScope(pickedId);
-          syncCoordReadCursors(pickedId);
-          if (pickedId !== state.selectedSessionId) {
-            host.selectSession(pickedId);
-          }
+        if (workspace && state.sessions.length > 0) {
+          applyAutoSelectForTarget(targetKey, workspace);
+        } else {
+          pendingAutoSelectTarget = targetKey;
         }
       }
     }
@@ -381,27 +335,50 @@ export function createSidebarScope(
       readCursors.refreshFromServer();
     }
     wasDisconnected = nextDisconnected;
+    const workspace = getWorkspace();
+    const effectiveScopeNow = workspace
+      ? resolveEffectiveScope(
+          model(workspace),
+          state.sessions,
+          state.selectedSessionId,
+          state.dismissals,
+        )
+      : focusedScope;
     const nextManualEpoch = state.manualRefreshEpoch ?? 0;
     if (nextManualEpoch !== manualRefreshEpoch) {
       manualRefreshEpoch = nextManualEpoch;
       revision = state.catalogRevision;
+      refreshSignals.observe({
+        sessions: state.sessions,
+        workspace,
+        effectiveScope: effectiveScopeNow,
+        drillMatterId,
+      });
       runRefreshNow();
     } else if (state.catalogRevision !== revision) {
       const hadRevision = revision !== undefined;
       revision = state.catalogRevision;
+      const { bypassCooldown } = refreshSignals.observe({
+        sessions: state.sessions,
+        workspace,
+        effectiveScope: effectiveScopeNow,
+        drillMatterId,
+      });
       if (hadRevision) {
-        schedulePassiveRefresh();
+        if (bypassCooldown) runRefreshNow();
+        else schedulePassiveRefresh();
       }
     }
-    const workspace = getWorkspace();
     const nextSelected = state.selectedSessionId ?? '';
     if (!nextSelected) {
       lastSyncedSessionId = '';
+      if (flushPendingAutoSelect()) return;
       if (workspace && syncCoordReadCursors()) {
         host.invalidate();
       }
       return;
     }
+    pendingAutoSelectTarget = '';
     if (!selectionInitialized) {
       selectionInitialized = true;
       lastSyncedSessionId = nextSelected;
@@ -547,6 +524,7 @@ export function createSidebarScope(
     resolveEffectiveFilterScope,
     resolveSidebarPartition,
     focusCreated,
+    flushPendingAutoSelect,
     syncCoordReadCursors,
     markCoordinatorRead,
     recordSessionForScope,

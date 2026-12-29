@@ -11,6 +11,8 @@ import type {
   ReplyImage,
   ReplySettings,
   SessionList,
+  ToolBody,
+  ToolBodyRef,
 } from './index.ts';
 import type { CliExtensionContext } from './runtime.ts';
 
@@ -522,6 +524,8 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
   /** Fresh native inventory for explicit operations that must verify local resource use. */
   listLocalSessions?(): Promise<SessionList>;
   readSession(sessionId: string, recentTurns?: number): Promise<Detail>;
+  /** Read full command/input/output payload for a lazy-loaded tool item (local or remote). */
+  readToolBody?(sessionId: string, ref: ToolBodyRef): Promise<ToolBody>;
   /** Read the source-owned configuration for a new child without exposing transcript content. */
   readSessionConfiguration(
     sessionId: string,

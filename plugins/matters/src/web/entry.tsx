@@ -592,6 +592,8 @@ export function register(host: PierWebPluginHost) {
       const currentSelected = host.getState().selectedSessionId;
       if (currentSelected) {
         recordSessionForScope(currentSelected);
+      } else {
+        scope.flushPendingAutoSelect();
       }
       syncCoordReadCursors();
     }

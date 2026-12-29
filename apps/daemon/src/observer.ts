@@ -17,6 +17,7 @@ const catalogReconciliationInterval = 120_000;
 export class NativeObserver {
   private readonly hints = new Set<string>();
   private readonly liveHints = new Map<string, 'session' | 'messages'>();
+  private urgentHint = false;
   private hintTimer?: NodeJS.Timeout;
   private timer?: NodeJS.Timeout;
   private scheduledFor = 0;
@@ -135,6 +136,13 @@ export class NativeObserver {
   wake() {
     this.schedule(0);
   }
+  /** Hint that a local session was just created or updated so the observer publishes it immediately. */
+  hintSession(sessionId: string) {
+    if (this.closed || !sessionId || parseRemote(sessionId)) return;
+    this.hints.add(sessionId);
+    this.urgentHint = true;
+    this.schedule(0);
+  }
   private async recordText(id: string, sample: NativeLiveText) {
     try {
       const source = await this.service.resolveObservedScope(id);
@@ -171,7 +179,12 @@ export class NativeObserver {
                 needsScan = false;
               }
             }
-            this.schedule(needsScan ? 150 : Math.max(200, this.catalogDue - Date.now()));
+            const delayMs = this.urgentHint
+              ? 0
+              : needsScan
+                ? 150
+                : Math.max(200, this.catalogDue - Date.now());
+            this.schedule(delayMs);
           })();
         });
     }, delay);
@@ -181,6 +194,7 @@ export class NativeObserver {
     const locked = await this.store.withCollectorLock(async () => {
       const hints = new Set(this.hints);
       this.hints.clear();
+      this.urgentHint = false;
       const initialWork = await this.store.catalogWork();
       const initialNow = Date.now();
       const initialDue =
@@ -204,18 +218,31 @@ export class NativeObserver {
         await this.store.publishNative();
       }
       const attempted = new Set<string>();
+      const unknownHints: string[] = [];
       let hasUnknownHint = false;
       let hasExcludedHint = false;
       for (const id of hints) {
         if (this.closed) return;
         if (parseRemote(id)) continue;
         if (!(await this.store.known(id))) {
-          if (!initialExcluded?.has(id)) hasUnknownHint = true;
+          if (!initialExcluded?.has(id)) unknownHints.push(id);
           continue;
         }
         attempted.add(id);
         await this.collectSession(id);
         if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
+      }
+      for (const id of unknownHints) {
+        if (this.closed) return;
+        if (await this.upsertHintedSession(id)) {
+          attempted.add(id);
+          await this.collectSession(id);
+          if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
+        } else if (this.service.hasPendingVisibilityExclusion(id)) {
+          hasExcludedHint = true;
+        } else {
+          hasUnknownHint = true;
+        }
       }
       const work = await this.store.catalogWork();
       const now = Date.now();
@@ -315,6 +342,21 @@ export class NativeObserver {
       'pier.catalog.publish',
     );
     return excludedIds;
+  }
+  private async upsertHintedSession(id: string): Promise<boolean> {
+    if (typeof this.service.lookupSessionSummary !== 'function') return false;
+    try {
+      const session = await this.service.lookupSessionSummary(id);
+      if (this.closed) return true;
+      await this.store.upsertCatalogSession(session);
+      return true;
+    } catch (error) {
+      this.log.debug(
+        { session: id, code: failureCode(error) },
+        'pier.events.hint_lookup_unavailable',
+      );
+      return false;
+    }
   }
   private async collectSession(id: string) {
     try {

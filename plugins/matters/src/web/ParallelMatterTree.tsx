@@ -8,6 +8,7 @@ import {
   type MatterSessionRole,
 } from '../model.ts';
 import { Icon } from './Icon.tsx';
+import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
   getMatterAncestors,
   isCoordinatorUnread,
@@ -55,6 +56,7 @@ export interface ParallelMatterTreeProps {
   dismissals?: Readonly<Record<string, string>>;
   coordReadAt: Readonly<Record<string, string>>;
   isEn: boolean;
+  catalogLoading?: boolean;
   revealRequest: { matterId: string; nonce: number } | null;
   onRevealConsumed?(): void;
   open(matterId: string): void;
@@ -99,6 +101,7 @@ export function ParallelMatterTree({
   dismissals,
   coordReadAt,
   isEn,
+  catalogLoading = false,
   revealRequest,
   onRevealConsumed,
   open,
@@ -236,7 +239,12 @@ export function ParallelMatterTree({
 
       for (const b of directBindings) {
         const s = allById.get(b.sessionId);
-        if (!s) continue;
+        if (!s) {
+          if (catalogLoading && b.role === 'coordinator' && b.workState !== 'archived') {
+            hasUnarchivedCoordinator = true;
+          }
+          continue;
+        }
         sessions += 1;
         const del = matterModel.delegationByChild.get(b.sessionId);
         const sRunning = isLiveRunning(s);
@@ -310,7 +318,16 @@ export function ParallelMatterTree({
 
     for (const r of rootMatters) visit(r.id);
     return map;
-  }, [matterModel, rootMatters, allById, dismissals, selectedSessionId, coordReadAt, pinnedOrder]);
+  }, [
+    matterModel,
+    rootMatters,
+    allById,
+    dismissals,
+    selectedSessionId,
+    coordReadAt,
+    pinnedOrder,
+    catalogLoading,
+  ]);
 
   // Stable navigation order: pinned first (explicit order), then latest turn-start recency DESC.
   // Live state (attention/unread/running) is surfaced via badges and triage tabs, never by jumping cards.
@@ -938,9 +955,17 @@ export function ParallelMatterTree({
                 {coldOpen && coldChildren.map((c) => renderSubMatterNode(c, depth + 1))}
               </>
             )}
-            {!directSessions && childMatters.length === 0 && (
-              <p className="matter-pt-empty-inline">{isEn ? 'No sessions yet' : '暂无会话'}</p>
-            )}
+            {!directSessions &&
+              (catalogLoading
+                ? (childMatters.length === 0 ||
+                    (matterModel.bindingsByMatter.get(sub.id)?.length ?? 0) > 0) && (
+                    <MatterSessionsLoading isEn={isEn} compact />
+                  )
+                : childMatters.length === 0 && (
+                    <p className="matter-pt-empty-inline">
+                      {isEn ? 'No sessions yet' : '暂无会话'}
+                    </p>
+                  ))}
           </div>
         )}
       </div>
@@ -1028,9 +1053,17 @@ export function ParallelMatterTree({
                   {coldOpen && coldSub.map((sub) => renderSubMatterNode(sub, 1))}
                 </>
               )}
-              {!directSessions && childMatters.length === 0 && (
-                <p className="matter-pt-empty-inline">{isEn ? 'No sessions yet' : '暂无会话'}</p>
-              )}
+              {!directSessions &&
+                (catalogLoading
+                  ? (childMatters.length === 0 ||
+                      (matterModel.bindingsByMatter.get(matter.id)?.length ?? 0) > 0) && (
+                      <MatterSessionsLoading isEn={isEn} compact />
+                    )
+                  : childMatters.length === 0 && (
+                      <p className="matter-pt-empty-inline">
+                        {isEn ? 'No sessions yet' : '暂无会话'}
+                      </p>
+                    ))}
             </div>
           </div>
         )}

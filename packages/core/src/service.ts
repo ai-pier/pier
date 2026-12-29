@@ -506,6 +506,41 @@ export class PierService {
     return (await this.localCatalogScan(scan)).list;
   }
 
+  /** Look up and authorize a single local session summary by public ID without scanning `list()`. */
+  async lookupSessionSummary(id: string): Promise<Session> {
+    const scopeToken = this.observeScopes.token(id);
+    const positiveSeq = this.observeScopes.currentPositiveSeq();
+    const { adapter, nativeId } = this.target(id);
+    const full = await adapter.lookup(nativeId);
+    if (full.nativeId !== nativeId)
+      throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+    if (!this.visible(full)) {
+      if (
+        this.observeScopes.invalidateAndRememberFailure(
+          id,
+          this.ownership.generation,
+          scopeToken,
+          positiveSeq,
+        )
+      ) {
+        this.visibilityExcluded.add(id);
+      }
+      return notFound();
+    }
+    await this.ownership.authorize(id, adapter, full, false);
+    if (this.ownershipEnabled) {
+      await this.ownership.published([id]);
+      if (!this.ownership.visible(id)) return notFound();
+    }
+    this.visibilityExcluded.delete(id);
+    this.observeScopes.remember(
+      { id, cwd: full.cwd, agent: adapter.agent },
+      this.ownership.generation,
+      scopeToken,
+    );
+    return this.summary(id, adapter, full);
+  }
+
   /** Resolve a single native session directly by nativeId or adapter hint without scanning `list()`. */
   resolveSession(input: ResolveNativeSessionParams): Promise<Session> {
     return resolveNativeSessionFromBindings(input, {

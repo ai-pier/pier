@@ -33,6 +33,7 @@ export function createPluginBindings({
   app,
   events,
   directory,
+  observer,
   localDeviceId,
   localDeviceName,
   localNodeRuntime,
@@ -296,14 +297,18 @@ export function createPluginBindings({
         providerStore,
       );
       if (receipt.sessionId) {
-        await notifySessionCreated({
-          sessionId: receipt.sessionId,
-          agent: input.agent,
-          cwd: input.cwd,
-          requestId: input.requestId,
-          pierMcp: creationPayload.pierMcp,
-          pluginData: input.pluginData,
-        });
+        try {
+          await notifySessionCreated({
+            sessionId: receipt.sessionId,
+            agent: input.agent,
+            cwd: input.cwd,
+            requestId: input.requestId,
+            pierMcp: creationPayload.pierMcp,
+            pluginData: input.pluginData,
+          });
+        } finally {
+          observer.hintSession(receipt.sessionId);
+        }
       }
       return receipt;
     },

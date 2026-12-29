@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { Matter } from '../model.ts';
 import { Icon } from './Icon.tsx';
+import { MatterSessionsLoading } from './MatterSessionsLoading.tsx';
 import {
   isIdleArchivableSession,
   type MatterModel,
@@ -27,6 +28,7 @@ export function useFocusedMatter(
   filteredById: ReadonlyMap<string, Session>,
   effectiveScope: string,
   buildMatterSessionLists: ReturnType<typeof createSessionRows>['buildMatterSessionLists'],
+  catalogLoading = false,
 ) {
   const [subExpanded, setSubExpanded] = useState<Record<string, boolean>>(() =>
     readStorageMap(SUB_EXPANDED_STORAGE_KEY),
@@ -245,13 +247,19 @@ export function useFocusedMatter(
           </div>
         )}
 
-        {direct.totalCount === 0 && childMatters.length === 0 && (
-          <p className="matter-node-empty">
-            {isEn
-              ? 'No sessions yet — click title to configure or + to create.'
-              : '暂无会话，点击事项名配置或点右上角新建'}
-          </p>
-        )}
+        {direct.totalCount === 0 &&
+          (catalogLoading
+            ? (childMatters.length === 0 ||
+                (matterModel.bindingsByMatter.get(matter.id)?.length ?? 0) > 0) && (
+                <MatterSessionsLoading isEn={isEn} />
+              )
+            : childMatters.length === 0 && (
+                <p className="matter-node-empty">
+                  {isEn
+                    ? 'No sessions yet — click title to configure or + to create.'
+                    : '暂无会话，点击事项名配置或点右上角新建'}
+                </p>
+              ))}
 
         {childMatters.map((sub) => {
           const subStats = computeSubtreeStats(matterModel, sub.id, filteredById, dismissals);
@@ -373,11 +381,17 @@ export function useFocusedMatter(
                       </button>
                     );
                   })}
-                  {subLists.totalCount === 0 && grandChildren.length === 0 && (
-                    <p className="matter-node-empty">
-                      {isEn ? 'No sessions in this sub-matter.' : '该子事项暂无会话'}
-                    </p>
-                  )}
+                  {subLists.totalCount === 0 &&
+                    (catalogLoading
+                      ? (grandChildren.length === 0 ||
+                          (matterModel.bindingsByMatter.get(sub.id)?.length ?? 0) > 0) && (
+                          <MatterSessionsLoading isEn={isEn} compact />
+                        )
+                      : grandChildren.length === 0 && (
+                          <p className="matter-node-empty">
+                            {isEn ? 'No sessions in this sub-matter.' : '该子事项暂无会话'}
+                          </p>
+                        ))}
                 </div>
               )}
             </section>

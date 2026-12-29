@@ -332,3 +332,111 @@ test('selecting an active standalone session in parallel tree mode keeps matters
     }
   }
 });
+
+test('passive catalogRevision bypasses 5s cooldown on new session IDs or missing focused-matter bindings while throttling status jitter', () => {
+  const sessions = [makeSession('s-alpha-lead', 'running')];
+  let workspace = makeWorkspace();
+  let nowMs = 10_000;
+  let refreshCount = 0;
+
+  const fake = createFakeHost({
+    sessions,
+    selectedSessionId: 's-alpha-lead',
+    catalogRevision: 1,
+    devices: [],
+    runtimes: [],
+  });
+  const scope = createSidebarScope(
+    fake.host,
+    () => workspace,
+    () => {
+      refreshCount += 1;
+    },
+    { cooldownMs: 5_000, now: () => nowMs },
+  );
+  scope.setScope('m-alpha', '');
+  scope.markRefreshed();
+  assert.equal(refreshCount, 0);
+
+  // 1. Focused matter m-alpha has missing binding s-alpha-member -> first revision bump bypasses 5s cooldown immediately.
+  nowMs += 300;
+  fake.setState({ catalogRevision: 2 });
+  assert.equal(
+    refreshCount,
+    1,
+    'missing binding in focused matter must bypass 5s cooldown immediately',
+  );
+
+  // 2. Repeated status jitter with identical missing signature stays throttled inside 5s cooldown.
+  nowMs += 400;
+  fake.setState({
+    sessions: [makeSession('s-alpha-lead', 'idle')],
+    catalogRevision: 3,
+  });
+  assert.equal(refreshCount, 1, 'repeated jitter without new session must remain throttled');
+
+  // 3. Brand-new session ID appears in catalog -> bypasses 5s cooldown immediately!
+  nowMs += 500;
+  fake.setState({
+    sessions: [
+      makeSession('s-alpha-lead', 'idle'),
+      makeSession('s-alpha-member', 'running'),
+      makeSession('s-brand-new', 'running'),
+    ],
+    catalogRevision: 4,
+  });
+  assert.equal(refreshCount, 2, 'brand-new session ID must bypass 5s passive refresh cooldown');
+
+  // 4. Subsequent high-frequency status updates on already-known sessions stay throttled!
+  nowMs += 200;
+  fake.setState({
+    sessions: [
+      makeSession('s-alpha-lead', 'running'),
+      makeSession('s-alpha-member', 'idle'),
+      makeSession('s-brand-new', 'idle'),
+    ],
+    catalogRevision: 5,
+  });
+  assert.equal(refreshCount, 2, 'status jitter on known sessions must respect 5s cooldown');
+
+  // 5. After cooldown elapses (or when workspace revision updates with a newly missing binding), refresh triggers cleanly.
+  workspace = { ...workspace, revision: 2 };
+  nowMs += 5_100;
+  fake.setState({ catalogRevision: 6 });
+  assert.equal(refreshCount, 3, 'refresh runs once cooldown elapses');
+
+  scope.dispose();
+});
+
+test('setScope autoSelect defers cleanly while catalog is empty and selects coordinator once sessions finish loading', () => {
+  const workspace = makeWorkspace();
+  const fake = createFakeHost({
+    sessions: [],
+    selectedSessionId: undefined,
+    catalogRevision: undefined,
+    devices: [],
+    runtimes: [],
+  });
+  const scope = createSidebarScope(
+    fake.host,
+    () => workspace,
+    () => {},
+  );
+
+  // User focuses Beta while /api/sessions is still loading (sessions === []).
+  scope.setScope('m-beta', '', { autoSelect: true });
+  assert.deepEqual(fake.selectedCalls, []);
+
+  // Catalog finishes loading -> Beta coordinator is automatically selected!
+  fake.setState({
+    sessions: [makeSession('s-alpha-lead', 'idle'), makeSession('s-beta-lead', 'running')],
+    catalogRevision: 1,
+  });
+  assert.deepEqual(fake.selectedCalls, ['s-beta-lead']);
+
+  // Once consumed, clearing selectedSessionId (e.g. clicking New Chat) must NOT hijack back!
+  fake.setState({ selectedSessionId: undefined, catalogRevision: 2 });
+  assert.deepEqual(fake.selectedCalls, ['s-beta-lead']);
+
+  scope.dispose();
+});
