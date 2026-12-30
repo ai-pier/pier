@@ -282,7 +282,7 @@ test('P0-04 & P0-05: PrincipalStateStore enforces monotonic cursors, revision gu
 });
 
 test('P0-05: SQLite and PGlite symmetric attention revisions + PG concurrent first-write safety', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'pier-track112a-journal-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pier-principal-sync-journal-'));
   const pg = new PGlite();
   try {
     // 1. SQLite
@@ -311,7 +311,7 @@ test('P0-05: SQLite and PGlite symmetric attention revisions + PG concurrent fir
     };
     const pgStorage = createPostgresHubStorage({
       executor,
-      schema: 'pier_track112a_test',
+      schema: 'pier_principal_sync_test',
       stateDir: dir,
     });
     await pgStorage.init();
@@ -347,7 +347,7 @@ test('P0-05: SQLite and PGlite symmetric attention revisions + PG concurrent fir
 });
 
 test('P0-04 & P0-05: Real Hub broadcasts attention.changed SSE with principal isolation and survives fresh daemon restart', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'pier-track112a-hub-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pier-principal-sync-hub-'));
   const nativeIdA = '11111111-1111-4111-8111-111111111111';
   const sessionA = `codex.S.${nativeIdA}`;
   const nativeA: NativeSession & { lastCompletedAt?: string } = {

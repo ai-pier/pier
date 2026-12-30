@@ -84,7 +84,7 @@ function createControllableComposerHub(root: string) {
       return [
         {
           nativeId: 'sess-c1',
-          title: 'Track 112-C Live Session',
+          title: 'Composer Live Sync Session',
           cwd: root,
           updatedAt: '2026-12-30T10:00:05.000Z',
           activity: { state: activityState },
@@ -94,7 +94,7 @@ function createControllableComposerHub(root: string) {
     async lookup(id) {
       return {
         nativeId: id,
-        title: 'Track 112-C Live Session',
+        title: 'Composer Live Sync Session',
         cwd: root,
         updatedAt: '2026-12-30T10:00:05.000Z',
         activity: { state: activityState },
@@ -104,7 +104,7 @@ function createControllableComposerHub(root: string) {
       return {
         session: {
           nativeId: id,
-          title: 'Track 112-C Live Session',
+          title: 'Composer Live Sync Session',
           cwd: root,
           updatedAt: '2026-12-30T10:00:05.000Z',
           activity: { state: activityState },
@@ -160,8 +160,8 @@ function createControllableComposerHub(root: string) {
   };
 }
 
-test('Track 112-C E2E: dual-tab draft protection, live permission race guard, and cross-device workspace permission sync (light/dark + 390px)', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'pier-track112c-e2e-'));
+test('E2E: dual-tab draft protection, live permission race guard, and cross-device workspace permission sync (light/dark + 390px)', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-composer-sync-e2e-'));
   const hub = createControllableComposerHub(root);
   const baseUrl = await hub.app.listen({ host: '127.0.0.1', port: 0 });
 
@@ -201,7 +201,7 @@ test('Track 112-C E2E: dual-tab draft protection, live permission race guard, an
 
   // Open the session in both desktop tabs.
   const openSession = async (page: typeof tabA) => {
-    const item = page.getByText('Track 112-C Live Session').first();
+    const item = page.getByText('Composer Live Sync Session').first();
     await item.waitFor({ timeout: 15_000 });
     await item.click();
     await page.getByTestId('reply-input').waitFor({ timeout: 15_000 });

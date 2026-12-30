@@ -21,8 +21,7 @@ import {
   type MatterPolicyInput,
   type UpsertMatterMemoryInput,
 } from '../model.ts';
-import { buildCoordinatorColdStartPrompt, coldStartLocales } from '../cold-start.ts';
-import { prepareBootstrapWorktree } from '../bootstrap-worktree.ts';
+import { coldStartLocales } from '../cold-start.ts';
 import { assertSessionGroupable } from '../session-protection.ts';
 import { emitMemoryUpserted } from '../events.ts';
 import {
@@ -31,6 +30,7 @@ import {
   templateToInitialMemories,
   type MatterStarterTemplate,
 } from '../starter-templates.ts';
+import { launchBootstrapCoordinator } from './bootstrap-launch.ts';
 import type { MatterRouteContext } from './context.ts';
 import { sessionIdParam, createMatterProperties } from './schemas.ts';
 
@@ -507,86 +507,23 @@ export function registerBootstrapRoute(
           };
         }
         if (wantsLaunch && launchTarget) {
-          let effectiveCwd = launchTarget.cwd;
-          let worktreeInfo: import('../worktree.ts').WorktreeInfo | undefined;
-          let worktreeManaged: boolean | undefined;
-          if (requestedWorktree !== undefined) {
-            const prepared = await prepareBootstrapWorktree({
-              host,
-              requestId,
-              cwd: launchTarget.cwd,
-              title,
-              deviceId: launchTarget.deviceId,
-              permissionMode: launchTarget.settings?.permissionMode,
-              worktree: requestedWorktree,
-              branch: requestedBranch,
-              baseBranch: requestedBaseBranch,
-              worktreeBase,
-            });
-            effectiveCwd = prepared.cwd;
-            worktreeInfo = prepared.worktree;
-            worktreeManaged = prepared.worktreeManaged;
-            await store.upsertBootstrapOperation?.({
-              requestId,
-              matterId: matter.id,
-              worktree: worktreeInfo,
-            });
-          }
-          const effectivePrompt = trimmedPrompt
-            ? trimmedPrompt
-            : template
-              ? localizeText(template.starterPrompt, locale)
-              : buildCoordinatorColdStartPrompt({
-                  title,
-                  summary: effectiveSummary,
-                  cwd: effectiveCwd,
-                  locale,
-                });
-          const receipt = await host.createSession({
-            agent: launchTarget.agent,
-            cwd: effectiveCwd,
-            ...(launchTarget.deviceId && { deviceId: launchTarget.deviceId }),
-            text: effectivePrompt,
+          return launchBootstrapCoordinator({
+            ctx: { host, store, worktreeBase },
+            req,
+            matter,
             requestId,
-            request: req,
-            ...(launchTarget.pierMcp && { pierMcp: launchTarget.pierMcp }),
-            ...(launchTarget.settings && { settings: launchTarget.settings }),
-            pluginData: {
-              matters: {
-                matterId: matter.id,
-                role: 'coordinator',
-                contextMode: 'collaborate',
-                ...(hintAddon && { coordinatorHintAddon: hintAddon }),
-              },
-            },
+            title,
+            effectiveSummary,
+            trimmedPrompt,
+            template,
+            locale,
+            hintAddon,
+            launchTarget,
+            requestedWorktree,
+            requestedBranch,
+            requestedBaseBranch,
+            memoryFields,
           });
-          const createdSessionId = receipt.sessionId;
-          const binding = createdSessionId
-            ? ((await store.getBinding(createdSessionId)) ??
-              (await store.assignSession(matter.id, {
-                sessionId: createdSessionId,
-                role: 'coordinator',
-                contextMode: 'collaborate',
-              })))
-            : undefined;
-          await store.upsertBootstrapOperation?.({
-            requestId,
-            matterId: matter.id,
-            ...(createdSessionId && { coordinatorSessionId: createdSessionId }),
-            ...(worktreeInfo && { worktree: worktreeInfo }),
-          });
-          host.notifyWorkspaceChange();
-          return {
-            matter: await store.requireMatter(matter.id),
-            ...(template && { templateId: template.id }),
-            ...(createdSessionId && { coordinatorSessionId: createdSessionId }),
-            ...(binding && { binding }),
-            ...memoryFields,
-            receipt,
-            ...(worktreeInfo && { worktree: worktreeInfo }),
-            ...(worktreeManaged !== undefined && { worktreeManaged }),
-            ...(hintAddon && { coordinatorHint: hintAddon }),
-          };
         }
         host.notifyWorkspaceChange();
         return {

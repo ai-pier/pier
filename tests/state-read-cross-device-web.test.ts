@@ -31,10 +31,10 @@ async function waitForCondition(
 }
 
 test(
-  'Track 112-A real dual-device E2E (Desktop 1440px light + Mobile 390px dark): bidirectional read sync, drawer attribution, +4m clock skew immunity, offline PWA resume, and Attention SSE sync with principal isolation',
+  'Real dual-device E2E (Desktop 1440px light + Mobile 390px dark): bidirectional read sync, drawer attribution, +4m clock skew immunity, offline PWA resume, and Attention SSE sync with principal isolation',
   { timeout: 90_000 },
   async () => {
-    const state = await mkdtemp(join(tmpdir(), 'ai-pier-track112a-e2e-'));
+    const state = await mkdtemp(join(tmpdir(), 'ai-pier-read-sync-e2e-'));
     const journal = new SendJournal(state);
     const events = new EventStore(state);
     const now = Date.now();

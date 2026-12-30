@@ -600,7 +600,7 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
       const shareBuf = await shareSse.readUntil(() => false, 250);
       assert.ok(!shareBuf.includes('session.read_cursors.updated'));
 
-      // 6. Track 112-A (P0-02): Any forward client clock skew (+30s, +4m, 2099) is strictly clamped to server nowMs
+      // 6. Any forward client clock skew (+30s, +4m, 2099) is strictly clamped to server nowMs
       const beforeDriftMs = Date.now();
       const slightFuture = new Date(beforeDriftMs + 30_000).toISOString();
       const driftRes = await app.inject({
@@ -802,7 +802,7 @@ test('R1 P2 regression: sessionSummaryProjector retries hydration after transien
   }
 });
 
-test('Track 62 / Track 112-A: clampReadCursorTimestamp eliminates future skew and WorkspaceClient exposes read-cursor APIs', () => {
+test('clampReadCursorTimestamp eliminates future skew and WorkspaceClient exposes read-cursor APIs', () => {
   const baseMs = Date.parse('2026-12-26T10:00:00.000Z');
   assert.equal(READ_CURSOR_MAX_FUTURE_SKEW_MS, 0);
   assert.equal(
