@@ -344,8 +344,8 @@ export function registerMessageRoutes(
             enqueueOptions,
           );
           if (!enqueueResult.deduplicated) {
-            if (effectiveSettings)
-              sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+            // Invariant I-C3: queued settings MUST NOT become applied `replySelection`
+            // until the queued turn actually starts executing in `dispatchQueuedRow`.
             for (const accept of onPeerAccepted) accept();
           }
           if (isHumanSend && !enqueueResult.deduplicated) {

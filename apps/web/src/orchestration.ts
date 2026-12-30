@@ -43,23 +43,45 @@ export function useEditorMarkdown() {
   return { enabled, change, toggle };
 }
 
+const sendModeListeners = new Set<() => void>();
+
+function readStoredSendMode(): TurnDelivery['mode'] {
+  try {
+    if (localStorage.getItem(SEND_MODE_KEY) === 'queue') return 'queue';
+  } catch {
+    /* Browser storage may be restricted. */
+  }
+  return 'steer';
+}
+
 export function useSendMode() {
-  const [mode, setMode] = useState<TurnDelivery['mode']>(() => {
-    try {
-      if (localStorage.getItem(SEND_MODE_KEY) === 'queue') return 'queue';
-    } catch {
-      /* Browser storage may be restricted. */
+  const [mode, setMode] = useState<TurnDelivery['mode']>(readStoredSendMode);
+  useEffect(() => {
+    const sync = () => setMode(readStoredSendMode());
+    sendModeListeners.add(sync);
+    if (typeof window === 'undefined') {
+      return () => {
+        sendModeListeners.delete(sync);
+      };
     }
-    return 'steer';
-  });
-  function change(next: TurnDelivery['mode']) {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === SEND_MODE_KEY) sync();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      sendModeListeners.delete(sync);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+  const change = useCallback((next: TurnDelivery['mode']) => {
     setMode(next);
     try {
       localStorage.setItem(SEND_MODE_KEY, next);
     } catch {
       /* Keep the preference for this page. */
     }
-  }
+    for (const listener of sendModeListeners) listener();
+  }, []);
   return { mode, change };
 }
 

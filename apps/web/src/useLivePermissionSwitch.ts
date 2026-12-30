@@ -1,25 +1,72 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { Activity } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { loadDraft, problem } from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, problem } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
-import { EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { usePierKeys } from './pier-cache.ts';
 
 /**
- * Remove only the draft permissionMode override once a live switch has landed
- * on the server so `draft.settings.permissionMode` cannot shadow `replySelection`.
+ * Per-session monotonic epoch guarding live permission switch callbacks across
+ * panes/instances. Any newer permission edit or live switch increments this
+ * epoch so a late callback from an earlier request cannot clear newer edits
+ * or overwrite error state.
  */
-export function clearDraftPermissionMode(sessionId: string) {
+const permissionSwitchEpochBySession = new Map<string, number>();
+
+export function getPermissionSwitchEpoch(sessionId: string): number {
+  return permissionSwitchEpochBySession.get(sessionId) ?? 0;
+}
+
+export function bumpPermissionSwitchEpoch(sessionId: string): number {
+  const next = getPermissionSwitchEpoch(sessionId) + 1;
+  permissionSwitchEpochBySession.set(sessionId, next);
+  return next;
+}
+
+export interface ClearDraftPermissionOptions {
+  /** Only clear when the draft's staged permissionMode still matches this mode. */
+  expectedMode?: string;
+  /** Guard against account/workspace namespace switches while the request was in flight. */
+  expectedNamespace?: string;
+}
+
+/**
+ * Remove only the draft `permissionMode` override once a live switch has landed
+ * on the server so `draft.settings.permissionMode` cannot shadow `replySelection`.
+ *
+ * Invariant I-C2: NEVER touches `requestId` or any send-request envelope fields
+ * so a late permission callback cannot corrupt an in-flight message send.
+ */
+export function clearDraftPermissionMode(
+  sessionId: string,
+  options?: ClearDraftPermissionOptions,
+): boolean {
+  if (
+    options?.expectedNamespace !== undefined &&
+    getDraftStorageNamespace() !== options.expectedNamespace
+  ) {
+    return false;
+  }
   const current = loadDraft(sessionId);
-  if (!current.settings?.permissionMode) return;
-  const { permissionMode: _cleared, ...other } = current.settings;
+  const currentMode = current.settings?.permissionMode;
+  if (!currentMode) return false;
+  if (options?.expectedMode !== undefined && currentMode !== options.expectedMode) {
+    return false;
+  }
+  const { permissionMode: _cleared, ...other } = current.settings!;
   writeComposerDraft(sessionId, {
     ...current,
     settings: Object.keys(other).length ? other : undefined,
-    ...EMPTY_REQUEST_ENVELOPE,
   });
+  return true;
+}
+
+interface LivePermissionMutationVars {
+  mode: string;
+  targetSessionId: string;
+  epoch: number;
+  expectedNamespace: string;
 }
 
 export function useLivePermissionSwitch({
@@ -38,6 +85,8 @@ export function useLivePermissionSwitch({
   const cache = useQueryClient();
   const keys = usePierKeys();
   const [error, setError] = useState('');
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
 
   useEffect(() => {
     setError('');
@@ -47,14 +96,34 @@ export function useLivePermissionSwitch({
     enabled && (activityState === 'running' || activityState === 'waiting-approval');
 
   const mutation = useMutation({
-    mutationFn: (mode: string) => client.setSessionPermissionMode(sessionId, mode),
-    onSuccess: () => {
-      setError('');
-      clearDraftPermissionMode(sessionId);
-      void cache.invalidateQueries({ queryKey: keys.session(sessionId) });
-      void cache.invalidateQueries({ queryKey: keys.catalog });
+    mutationFn: ({ mode, targetSessionId }: LivePermissionMutationVars) =>
+      client.setSessionPermissionMode(targetSessionId, mode),
+    onSuccess: (_data, vars) => {
+      const sameNamespace = getDraftStorageNamespace() === vars.expectedNamespace;
+      const isCurrentEpoch = getPermissionSwitchEpoch(vars.targetSessionId) === vars.epoch;
+      if (sameNamespace && isCurrentEpoch) {
+        clearDraftPermissionMode(vars.targetSessionId, {
+          expectedMode: vars.mode,
+          expectedNamespace: vars.expectedNamespace,
+        });
+        if (activeSessionRef.current === vars.targetSessionId) {
+          setError('');
+        }
+      }
+      if (sameNamespace) {
+        void cache.invalidateQueries({ queryKey: keys.session(vars.targetSessionId) });
+        void cache.invalidateQueries({ queryKey: keys.catalog });
+      }
     },
-    onError: (cause) => setError(problem(cause)),
+    onError: (cause, vars) => {
+      if (
+        getDraftStorageNamespace() === vars.expectedNamespace &&
+        activeSessionRef.current === vars.targetSessionId &&
+        getPermissionSwitchEpoch(vars.targetSessionId) === vars.epoch
+      ) {
+        setError(problem(cause));
+      }
+    },
   });
 
   const { mutate, isPending } = mutation;
@@ -63,10 +132,16 @@ export function useLivePermissionSwitch({
     (mode: string): boolean => {
       if (!canHotSwitch || !mode || mode === currentMode || isPending) return false;
       setError('');
-      mutate(mode);
+      const epoch = bumpPermissionSwitchEpoch(sessionId);
+      mutate({
+        mode,
+        targetSessionId: sessionId,
+        epoch,
+        expectedNamespace: getDraftStorageNamespace(),
+      });
       return true;
     },
-    [canHotSwitch, currentMode, isPending, mutate],
+    [canHotSwitch, currentMode, isPending, mutate, sessionId],
   );
 
   return {

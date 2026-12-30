@@ -1,6 +1,6 @@
 import {
   invalidateCleanDraftCache,
-  invalidateDraftCache,
+  reconcileDraftStorageEvent,
   saveDraft,
   setDraftStorageSyncActive,
   type Draft,
@@ -98,7 +98,7 @@ export function notifyComposerDraftListeners(logicalId?: string): void {
 
 function onWindowStorage(event: StorageEvent) {
   if (event.key !== null && !event.key.startsWith(DRAFT_PREFIX)) return;
-  invalidateDraftCache(event.key ?? undefined);
+  reconcileDraftStorageEvent(event.key ?? undefined, event.newValue);
   notifyComposerDraftListeners(event.key ? stripScopePrefix(event.key) : undefined);
 }
 

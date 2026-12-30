@@ -24,6 +24,7 @@
     "./agent-view": "./src/agent-view.ts",
     "./plugin": "./src/plugin.ts",
     "./routing": "./src/routing.ts",
-    "./routing-quota": "./src/routing-quota.ts"
+    "./routing-quota": "./src/routing-quota.ts",
+    "./reply-settings-projection": "./src/reply-settings-projection.ts"
   }
 }

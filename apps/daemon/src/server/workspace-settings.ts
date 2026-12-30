@@ -13,7 +13,7 @@ export interface WorkspacePermissionDefaultResponse {
 }
 
 export function registerWorkspaceSettingsRoutes(api: FastifyInstance, context: ServerContext) {
-  const { requireAdmin, workspacePermissionSettings } = context;
+  const { requireAdmin, workspacePermissionSettings, events } = context;
   registerExecutionPresetRoutes(api, context);
   api.get(
     '/workspace/permission-default',
@@ -53,6 +53,7 @@ export function registerWorkspaceSettingsRoutes(api: FastifyInstance, context: S
         );
       }
       const mode = await workspacePermissionSettings.setDefaultDispatchPermissionMode(parsed);
+      await events.notifyDirectoryChange();
       return { defaultDispatchPermissionMode: mode ?? null };
     },
   );

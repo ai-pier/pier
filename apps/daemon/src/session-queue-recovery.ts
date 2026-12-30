@@ -7,9 +7,11 @@ import type { EventSessionScope, EventStorage } from './storage/event-types.ts';
 import type { JournalStorage, ReconciledOperationEvent } from './storage/types.ts';
 import {
   effectiveQueueOperationId,
+  toQueuedMessage,
   type SessionQueueStore,
   type StoredQueuedMessageRow,
 } from './session-queue-types.ts';
+import { projectSessionQueue } from './server/queue-projection.ts';
 
 export interface ReconcileDispatchingDeps {
   store: SessionQueueStore;
@@ -188,9 +190,13 @@ export async function notifySessionQueueChanged(
     log: { warn(fields: Record<string, unknown>, msg: string): void };
   },
   sessionId: string,
+  nativeItems?: readonly import('@ai-pier/core').QueuedMessage[],
 ): Promise<void> {
   try {
-    const queuedCount = deps.store ? (await deps.store.listActive(sessionId)).length : 0;
+    const daemonItems = deps.store
+      ? (await deps.store.listActive(sessionId)).map(toQueuedMessage)
+      : [];
+    const queuedCount = projectSessionQueue({ sessionId, nativeItems, daemonItems }).totalCount;
     await deps.events.notifyDirectoryChange();
     void deps.eventBus
       .publish({ type: 'session.queue.changed', sessionId, queuedCount })

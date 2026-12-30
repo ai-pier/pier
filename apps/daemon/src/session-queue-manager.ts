@@ -81,6 +81,7 @@ export interface SessionQueueManagerDeps {
   }): Promise<{ text: string; onDelivered: Array<() => void | Promise<void>> }>;
   emitHumanSend(event: HumanSendLifecycleEvent): void;
   humanSendLifecycleListeners: ReadonlySet<(event: HumanSendLifecycleEvent) => void>;
+  onSelectionApplied?(sessionId: string, settings: ReplySettings): void;
   readRecordedOperation(requestId: string): Promise<Operation>;
   onBrokerReconnected?: (listener: () => void) => () => void;
   isDraining(): boolean;
@@ -334,6 +335,7 @@ export class SessionQueueManager {
       applySendPromptContributors: this.deps.applySendPromptContributors,
       emitHumanSend: this.deps.emitHumanSend,
       humanSendLifecycleListeners: this.deps.humanSendLifecycleListeners,
+      onSelectionApplied: this.deps.onSelectionApplied,
       notifyQueueChanged: (sid: string) => this.notifyQueueChanged(sid),
       scheduleDrain: (sid: string, delay?: number) => this.scheduleDrain(sid, delay),
       log: this.deps.log,
