@@ -997,6 +997,13 @@ export class PierService {
       }
       if (options?.beforeApply) {
         await options.beforeApply();
+        if (options?.signal?.aborted) {
+          throw new PierError(
+            'permission_conflict',
+            '权限切换请求已取消或连接已断开，请刷新后重试。',
+            409,
+          );
+        }
       }
       const result = await adapter.setPermissionMode(nativeId, mode);
       return { permissionMode: result.permissionMode };

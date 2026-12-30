@@ -179,22 +179,22 @@ class PoolPgRunner implements PgRunner {
 
   async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
     const client: PgPoolClientLike = await this.pool.connect();
-    let failed = false;
+    let broken = false;
     try {
       await client.query('BEGIN');
       const result = await fn(client);
       await client.query('COMMIT');
       return result;
     } catch (error) {
-      failed = true;
       try {
         await client.query('ROLLBACK');
       } catch {
-        // Prefer propagating the original transaction error.
+        // ROLLBACK failed; discard the connection rather than returning an uncertain client.
+        broken = true;
       }
       throw error;
     } finally {
-      client.release(failed);
+      client.release(broken);
     }
   }
 

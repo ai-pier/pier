@@ -922,3 +922,551 @@ test(
     });
   },
 );
+
+test(
+  'R5-4: Client HTTP abort AFTER remote/local setPermissionMode dispatch never cancels commit or splits DB from runtime, while pre-dispatch abort sends 0 RPCs',
+  { timeout: 60_000 },
+  async (t: TestContext) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-r5-4-'));
+    const hubDir = join(root, 'hub');
+    const nodeDir = join(root, 'node');
+    for (const dir of [hubDir, nodeDir]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await chmod(dir, 0o700);
+    }
+    const pg = await startEmbeddedPostgres();
+
+    const storage = createPostgresHubStorage({
+      stateDir: hubDir,
+      connectionString: pg.connectionString,
+      schema: 'pier_r5_4_abort_commit',
+      max: 2,
+    });
+    await storage.init();
+
+    let pauseLocalApply = false;
+    let localApplyEntered!: () => void;
+    const localApplyEnteredPromise = new Promise<void>((resolve) => {
+      localApplyEntered = resolve;
+    });
+    let releaseLocalApply!: () => void;
+    const localApplyGate = new Promise<void>((resolve) => {
+      releaseLocalApply = resolve;
+    });
+
+    let pauseRemoteApply = false;
+    let remoteApplyEntered!: () => void;
+    const remoteApplyEnteredPromise = new Promise<void>((resolve) => {
+      remoteApplyEntered = resolve;
+    });
+    let releaseRemoteApply!: () => void;
+    const remoteApplyGate = new Promise<void>((resolve) => {
+      releaseRemoteApply = resolve;
+    });
+
+    const localHarness = makePermissionAdapter(hubDir, 'r5-4-local', {
+      onSetPermissionMode: async () => {
+        if (pauseLocalApply) {
+          pauseLocalApply = false;
+          localApplyEntered();
+          await localApplyGate;
+        }
+      },
+    });
+    const remoteHarness = makePermissionAdapter(nodeDir, 'r5-4-remote', {
+      onSetPermissionMode: async () => {
+        if (pauseRemoteApply) {
+          pauseRemoteApply = false;
+          remoteApplyEntered();
+          await remoteApplyGate;
+        }
+      },
+    });
+
+    const hub = new DeviceHub(storage.devices);
+    const hubService = new FederatedService(
+      [{ adapter: localHarness.adapter, source: join(hubDir, 'src-codex') }],
+      () => true,
+      hub,
+      storage.journal,
+    );
+    const hubServer = buildServer({
+      service: hubService,
+      journal: storage.journal,
+      hub,
+    });
+    const hubUrl = await hubServer.listen({ host: '127.0.0.1', port: 0 });
+
+    const nodeJournal = new SendJournal(nodeDir);
+    const nodeStore = new DevicesStore(nodeDir, 'NodeR54');
+    const nodeHub = new DeviceHub(nodeStore);
+    const nodeService = new FederatedService(
+      [{ adapter: remoteHarness.adapter, source: join(nodeDir, 'src-codex') }],
+      () => true,
+      nodeHub,
+      nodeJournal,
+    );
+    const nodeClient = new DeviceNode(nodeStore, nodeService, nodeJournal);
+    const nodeServer = buildServer({
+      service: nodeService,
+      journal: nodeJournal,
+      hub: nodeHub,
+      node: nodeClient,
+    });
+    const nodeUrl = await nodeServer.listen({ host: '127.0.0.1', port: 0 });
+    await nodeClient.start();
+
+    t.after(async () => {
+      releaseLocalApply();
+      releaseRemoteApply();
+      await nodeClient.close();
+      await nodeServer.close();
+      await hubServer.close();
+      nodeJournal.close();
+      nodeStore.close();
+      await storage.close();
+      await pg.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const hubClient = new PierClient({ baseUrl: hubUrl, token: storage.journal.token });
+    const nodeApi = new PierClient({ baseUrl: nodeUrl, token: nodeJournal.token });
+    const { link } = await hubClient.deviceInvitation(hubUrl);
+    await nodeApi.joinDevice(link);
+    await waitFor(() => hub.online(nodeStore.id), 'node paired');
+    await waitFor(
+      async () => (await hubClient.list()).sessions.some((s) => s.nativeId === 'r5-4-remote'),
+      'remote session synced',
+    );
+    const sessions = (await hubClient.list()).sessions;
+    const localId = sessions.find((s) => s.nativeId === 'r5-4-local')!.id;
+    const remoteId = sessions.find((s) => s.nativeId === 'r5-4-remote')!.id;
+
+    let remoteSetPermRpcCount = 0;
+    let inFlightSetPermSettled = false;
+    let lastSignalForwarded: AbortSignal | undefined;
+    const originalCall = hub.call.bind(hub);
+    hub.call = (async (...args: Parameters<typeof hub.call>) => {
+      if (args[1] === 'setPermissionMode') {
+        remoteSetPermRpcCount += 1;
+        lastSignalForwarded = args[4]?.signal;
+        inFlightSetPermSettled = false;
+        try {
+          return await originalCall(...args);
+        } finally {
+          inFlightSetPermSettled = true;
+        }
+      }
+      return originalCall(...args);
+    }) as typeof hub.call;
+
+    // 1. Pre-dispatch abort MUST send 0 RPCs and perform 0 runtime writes
+    const preAbort = new AbortController();
+    preAbort.abort();
+    await assert.rejects(
+      () =>
+        hubService.setSessionPermissionMode(remoteId, 'full-access', {
+          signal: preAbort.signal,
+        }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'permission_conflict' && err.status === 409,
+    );
+    assert.equal(remoteSetPermRpcCount, 0);
+    assert.deepEqual(remoteHarness.appliedModes, []);
+
+    // 2. HTTP client disconnects AFTER remote setPermissionMode RPC has reached the remote device:
+    //    Hub MUST NOT cancel/reject the in-flight RPC wait; once remote finishes, Hub commits PG DB!
+    pauseRemoteApply = true;
+    const remoteHttpAbort = new AbortController();
+    const remoteFetchPromise = fetch(
+      `${hubUrl}/api/sessions/${encodeURIComponent(remoteId)}/permission-mode`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${storage.journal.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'full-access' }),
+        signal: remoteHttpAbort.signal,
+      },
+    );
+
+    await remoteApplyEnteredPromise;
+    assert.equal(remoteSetPermRpcCount, 1);
+    assert.equal(
+      lastSignalForwarded,
+      undefined,
+      'Hub MUST NOT forward HTTP client AbortSignal into in-flight setPermissionMode RPC',
+    );
+
+    // Queue a second HTTP request while the first holds the permission lock, then abort the queued
+    // request BEFORE it ever reaches dispatch -> must still emit 0 additional RPCs!
+    const queuedAbort = new AbortController();
+    const queuedFetchPromise = fetch(
+      `${hubUrl}/api/sessions/${encodeURIComponent(remoteId)}/permission-mode`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${storage.journal.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'read-only' }),
+        signal: queuedAbort.signal,
+      },
+    );
+    await delay(50);
+    queuedAbort.abort();
+    await assert.rejects(() => queuedFetchPromise);
+
+    // Abort the active in-flight HTTP client now that the remote RPC is already executing!
+    remoteHttpAbort.abort();
+    await assert.rejects(() => remoteFetchPromise);
+
+    // Wait briefly and verify Hub is STILL awaiting the remote RPC (has not aborted/rolled back)
+    await delay(120);
+    assert.equal(
+      inFlightSetPermSettled,
+      false,
+      'Hub MUST continue awaiting in-flight remote setPermissionMode RPC after HTTP client disconnects',
+    );
+
+    // Remote device completes applying 'full-access' -> Hub commits PG tx cleanly!
+    releaseRemoteApply();
+    await waitFor(
+      async () => (await storage.journal.sessionPermissionPreference(remoteId)).revision === 1,
+      'Hub PG commits remote permission mode after HTTP disconnect',
+    );
+    assert.equal(inFlightSetPermSettled, true);
+    assert.equal(
+      remoteSetPermRpcCount,
+      1,
+      'Queued request aborted before RPC dispatch MUST emit 0 extra RPCs',
+    );
+    assert.deepEqual(remoteHarness.appliedModes, ['full-access']);
+    assert.equal(remoteHarness.getCurrentMode(), 'full-access');
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(remoteId), {
+      mode: 'full-access',
+      revision: 1,
+    });
+
+    // 3. Local session symmetry: HTTP client disconnects AFTER local adapter.setPermissionMode begins ->
+    //    local apply finishes and Hub PG transaction still commits with zero split-brain.
+    pauseLocalApply = true;
+    const localHttpAbort = new AbortController();
+    const localFetchPromise = fetch(
+      `${hubUrl}/api/sessions/${encodeURIComponent(localId)}/permission-mode`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${storage.journal.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'auto-review' }),
+        signal: localHttpAbort.signal,
+      },
+    );
+    await localApplyEnteredPromise;
+    localHttpAbort.abort();
+    await assert.rejects(() => localFetchPromise);
+    await delay(80);
+    releaseLocalApply();
+    await waitFor(
+      async () => (await storage.journal.sessionPermissionPreference(localId)).revision === 1,
+      'Hub PG commits local permission mode after HTTP disconnect',
+    );
+    assert.deepEqual(localHarness.appliedModes, ['auto-review']);
+    assert.equal(localHarness.getCurrentMode(), 'auto-review');
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(localId), {
+      mode: 'auto-review',
+      revision: 1,
+    });
+  },
+);
+
+test(
+  'R5-5: PostgresJournal applyPendingOperationSecurity and reconcileOperation obey legacy perm-lock lease isolation without advancing revision or deadlocking',
+  { timeout: 60_000 },
+  async (t: TestContext) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-r5-5-'));
+    const pg = await startEmbeddedPostgres();
+
+    const schema = 'pier_r5_5_pg_settle_lease';
+    const tables = postgresTables(schema);
+    const storage = createPostgresHubStorage({
+      stateDir: join(root, 'new-hub'),
+      connectionString: pg.connectionString,
+      schema,
+      max: 2,
+    });
+    await storage.init();
+    const legacyPool = new Pool({ connectionString: pg.connectionString, max: 4 });
+    legacyPool.on('error', () => undefined);
+    t.after(async () => {
+      await legacyPool.end();
+      await storage.close();
+      await pg.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const runLegacyTx = async <T>(
+      fn: (client: import('pg').PoolClient) => Promise<T>,
+    ): Promise<T> => {
+      const client = await legacyPool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await fn(client);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    };
+
+    const legacyAcquireLease = (sid: string, owner: string, leaseMs = 15_000) =>
+      runLegacyTx(async (client) => {
+        const permKey = advisoryLockKey('ai-pier:session-permission', `${schema}\0${sid}`);
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [permKey]);
+        await client.query(
+          `INSERT INTO ${tables.journalSettings} (key, value) VALUES ($1, $2)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [`perm-lock:${sid}`, JSON.stringify({ owner, expiresAt: Date.now() + leaseMs })],
+        );
+      });
+
+    const legacyRenewLease = (sid: string, owner: string, leaseMs = 15_000) =>
+      runLegacyTx(async (client) => {
+        const permKey = advisoryLockKey('ai-pier:session-permission', `${schema}\0${sid}`);
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [permKey]);
+        const res = await client.query<{ value: string }>(
+          `SELECT value FROM ${tables.journalSettings} WHERE key = $1 FOR UPDATE`,
+          [`perm-lock:${sid}`],
+        );
+        const parsed = res.rows[0]?.value
+          ? (JSON.parse(res.rows[0].value) as { owner: string })
+          : undefined;
+        assert.equal(parsed?.owner, owner);
+        await client.query(`UPDATE ${tables.journalSettings} SET value = $2 WHERE key = $1`, [
+          `perm-lock:${sid}`,
+          JSON.stringify({ owner, expiresAt: Date.now() + leaseMs }),
+        ]);
+      });
+
+    const legacyWritePermission = (sid: string, mode: string) =>
+      runLegacyTx(async (client) => {
+        const writeKey = advisoryLockKey('ai-pier:session-permission-write', `${schema}\0${sid}`);
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [writeKey]);
+        const cur = await client.query<{ revision: number }>(
+          `SELECT revision FROM ${tables.sessionPermissions} WHERE session_id = $1 FOR UPDATE`,
+          [sid],
+        );
+        const nextRev = cur.rows[0] ? Number(cur.rows[0].revision) + 1 : 1;
+        const now = new Date().toISOString();
+        if (cur.rows[0]) {
+          await client.query(
+            `UPDATE ${tables.sessionPermissions} SET permission_mode = $2, updated_at = $3, revision = $4 WHERE session_id = $1`,
+            [sid, mode, now, nextRev],
+          );
+        } else {
+          await client.query(
+            `INSERT INTO ${tables.sessionPermissions} (session_id, permission_mode, updated_at, revision) VALUES ($1, $2, $3, 1)`,
+            [sid, mode, now],
+          );
+        }
+      });
+
+    const legacyReleaseLease = (sid: string, owner: string) =>
+      runLegacyTx(async (client) => {
+        const permKey = advisoryLockKey('ai-pier:session-permission', `${schema}\0${sid}`);
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [permKey]);
+        const res = await client.query<{ value: string }>(
+          `SELECT value FROM ${tables.journalSettings} WHERE key = $1 FOR UPDATE`,
+          [`perm-lock:${sid}`],
+        );
+        const parsed = res.rows[0]?.value
+          ? (JSON.parse(res.rows[0].value) as { owner: string })
+          : undefined;
+        assert.equal(parsed?.owner, owner);
+        await client.query(`DELETE FROM ${tables.journalSettings} WHERE key = $1`, [
+          `perm-lock:${sid}`,
+        ]);
+      });
+
+    // 1. applyPendingOperationSecurity MUST yield & roll back while legacy Hub holds perm-lock:<id>,
+    //    never advancing revision or deleting op-meta prematurely, then commit safely once released.
+    const sidA = 'codex.111111111111111111111111.r5-5-apply';
+    const reqA = randomUUID();
+    const ownerA = randomUUID();
+    await storage.journal.savePendingOperationSecurity(reqA, {
+      permissionMode: 'auto-review',
+      persistPermission: true,
+      maxPermissionMode: 'auto-review',
+    });
+    await legacyAcquireLease(sidA, ownerA, 15_000);
+
+    let applySettled = false;
+    const applyPromise = storage.journal
+      .applyPendingOperationSecurity(reqA, sidA, { waitTimeoutMs: 5_000 })
+      .then((res) => {
+        applySettled = true;
+        return res;
+      });
+
+    await delay(100);
+    assert.equal(
+      applySettled,
+      false,
+      'applyPendingOperationSecurity MUST wait while legacy perm-lock lease is active',
+    );
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(sidA), { revision: 0 });
+    assert.equal(await storage.journal.sessionPermissionLock(sidA), undefined);
+    assert.ok(
+      await storage.journal.readSetting('op-meta:' + reqA),
+      'Rolled-back applyPendingOperationSecurity attempt MUST preserve op-meta row until commit',
+    );
+
+    // Legacy Hub renews, writes rev=1, and releases with ZERO deadlock
+    await legacyRenewLease(sidA, ownerA, 15_000);
+    await legacyWritePermission(sidA, 'read-only');
+    assert.equal(applySettled, false);
+    await legacyReleaseLease(sidA, ownerA);
+
+    assert.equal(await applyPromise, true);
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(sidA), {
+      mode: 'auto-review',
+      revision: 2,
+    });
+    assert.equal(
+      (await storage.journal.sessionPermissionLock(sidA))?.maxPermissionMode,
+      'auto-review',
+    );
+
+    // Timeout case for applyPendingOperationSecurity -> 409 permission_conflict and op-meta preserved
+    const reqATimeout = randomUUID();
+    const ownerATimeout = randomUUID();
+    await storage.journal.savePendingOperationSecurity(reqATimeout, {
+      permissionMode: 'read-only',
+      persistPermission: true,
+    });
+    await legacyAcquireLease(sidA, ownerATimeout, 15_000);
+    await assert.rejects(
+      () =>
+        storage.journal.applyPendingOperationSecurity(reqATimeout, sidA, { waitTimeoutMs: 120 }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'permission_conflict' && err.status === 409,
+    );
+    assert.ok(
+      await storage.journal.readSetting('op-meta:' + reqATimeout),
+      'Timed-out applyPendingOperationSecurity MUST leave op-meta intact for retry',
+    );
+    await legacyReleaseLease(sidA, ownerATimeout);
+
+    // 2. reconcileOperation MUST yield & roll back (including sends state & op-meta) while legacy Hub
+    //    holds perm-lock:<id>, then commit atomically once the legacy lease releases.
+    const sidB = 'codex.111111111111111111111111.r5-5-reconcile';
+    const reqB = randomUUID();
+    const ownerB = randomUUID();
+    await legacyPool.query(
+      `INSERT INTO ${tables.sends} (id, session, digest, state, cwd, kind, created)
+       VALUES ($1, $2, $3, 'submitted', $4, 'message', $5)`,
+      [reqB, sidB, 'digest-r5-5', root, Date.now()],
+    );
+    await storage.journal.savePendingOperationSecurity(reqB, {
+      permissionMode: 'auto-review',
+      persistPermission: true,
+      permissionRevision: 1,
+    });
+    await legacyAcquireLease(sidB, ownerB, 15_000);
+
+    let reconcileSettled = false;
+    const reconcilePromise = storage.journal
+      .reconcileOperation(
+        reqB,
+        { state: 'completed', receipt: { nativeId: 'r5-5-reconcile', turnId: 't-1' } },
+        { waitTimeoutMs: 5_000 },
+      )
+      .then((res) => {
+        reconcileSettled = true;
+        return res;
+      });
+
+    await delay(100);
+    assert.equal(
+      reconcileSettled,
+      false,
+      'reconcileOperation MUST wait while legacy perm-lock lease is active',
+    );
+    const midSend = await legacyPool.query<{ state: string }>(
+      `SELECT state FROM ${tables.sends} WHERE id = $1`,
+      [reqB],
+    );
+    assert.equal(
+      midSend.rows[0]?.state,
+      'submitted',
+      'Rolled-back reconcileOperation MUST keep sends row in submitted state until lease clears',
+    );
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(sidB), { revision: 0 });
+    assert.ok(await storage.journal.readSetting('op-meta:' + reqB));
+
+    // Legacy Hub renews, writes rev=1 ('full-access'), and releases without deadlock
+    await legacyRenewLease(sidB, ownerB, 15_000);
+    await legacyWritePermission(sidB, 'full-access');
+    assert.equal(reconcileSettled, false);
+    await legacyReleaseLease(sidB, ownerB);
+
+    assert.equal(await reconcilePromise, true);
+    const doneSend = await legacyPool.query<{ state: string }>(
+      `SELECT state FROM ${tables.sends} WHERE id = $1`,
+      [reqB],
+    );
+    assert.equal(doneSend.rows[0]?.state, 'completed');
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(sidB), {
+      mode: 'auto-review',
+      revision: 2,
+    });
+
+    // 3. Expired legacy perm-lock row is cleaned up during reconcileOperation before committing
+    const sidC = 'codex.111111111111111111111111.r5-5-expired';
+    const reqC = randomUUID();
+    await legacyPool.query(
+      `INSERT INTO ${tables.sends} (id, session, digest, state, cwd, kind, created)
+       VALUES ($1, $2, $3, 'submitted', $4, 'create', $5)`,
+      [reqC, 'codex.placeholder.' + reqC, 'digest-r5-5-c', root, Date.now()],
+    );
+    await storage.journal.savePendingOperationSecurity(reqC, {
+      permissionMode: 'read-only',
+      persistPermission: true,
+      maxPermissionMode: 'read-only',
+    });
+    await legacyPool.query(
+      `INSERT INTO ${tables.journalSettings} (key, value) VALUES ($1, $2)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [
+        `perm-lock:${sidC}`,
+        JSON.stringify({ owner: 'crashed-old-hub', expiresAt: Date.now() - 5_000 }),
+      ],
+    );
+
+    const settledC = await storage.journal.reconcileOperation(
+      reqC,
+      { state: 'completed', receipt: { nativeId: 'r5-5-expired', sessionId: sidC, turnId: 't-c' } },
+      { waitTimeoutMs: 2_000 },
+    );
+    assert.equal(settledC, true);
+    const leftoverLease = await legacyPool.query<{ key: string }>(
+      `SELECT key FROM ${tables.journalSettings} WHERE key = $1`,
+      [`perm-lock:${sidC}`],
+    );
+    assert.deepEqual(leftoverLease.rows, [], 'Expired legacy perm-lock row MUST be deleted');
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(sidC), {
+      mode: 'read-only',
+      revision: 1,
+    });
+    assert.equal(
+      (await storage.journal.sessionPermissionLock(sidC))?.maxPermissionMode,
+      'read-only',
+    );
+  },
+);

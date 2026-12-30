@@ -48,6 +48,7 @@ export function useCreationExecutionPresets({
     { agent: runtime.agent, agentLabel: runtime.selectedRuntime?.label },
     runtime.activeProvider ?? { id: runtime.activeProviderId },
     settings,
+    { cwd },
   );
   const match = state.presets.find(
     (preset) => executionPresetKey(preset) === executionPresetKey(current),

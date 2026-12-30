@@ -463,6 +463,8 @@ export async function executeNewSessionCreationAttempt(input: {
       deviceId: input.deviceId || undefined,
       agent: input.agent,
       providerId: input.activeProviderId,
+      cwd: input.cwd,
+      proxy: input.usingProxy,
     });
     const { effectiveSettings, localMcpAccess, remoteMcpAccess } = resolveCreationExecutionOptions({
       usingProxy: input.usingProxy,

@@ -59,24 +59,70 @@ function permissionConflictError(): PierError {
   );
 }
 
-type LeaseGuardedOutcome<T> =
-  | { readonly acquired: true; readonly value: T }
-  | { readonly acquired: false };
+/**
+ * Internal retry sentinel thrown inside a PostgreSQL transaction when an unexpired legacy Hub
+ * `perm-lock:<sessionId>` lease row is observed. Throwing forces the enclosing transaction to
+ * `ROLLBACK` completely (undoing prior writes and releasing `pg_advisory_xact_lock`) so the
+ * legacy Hub can renew or release its lease without deadlocking.
+ */
+export class LegacyPermissionLeaseBusyError extends Error {
+  readonly sessionId: string;
+
+  constructor(sessionId: string) {
+    super(`Legacy session permission lease active for ${sessionId}`);
+    this.name = 'LegacyPermissionLeaseBusyError';
+    this.sessionId = sessionId;
+  }
+}
 
 /**
- * Acquire per-session advisory locks in strict order (`session-permission` ->
- * `session-permission-write`) inside one transaction while isolating against any
- * unexpired legacy Hub `perm-lock:<sessionId>` lease row in `journal_settings`.
+ * Inside an open transaction, acquire per-session advisory locks in strict order
+ * (`session-permission` -> `session-permission-write`) while enforcing legacy Hub
+ * `perm-lock:<sessionId>` lease isolation.
  *
- * When an unexpired legacy lease exists, this exits the transaction immediately without
- * writes so `pg_advisory_xact_lock('ai-pier:session-permission')` is released (preventing
- * deadlocks when the legacy Hub renews or releases its lease), then backs off outside the
- * transaction until the lease releases/expires or `waitTimeoutMs` elapses (throwing 409).
+ * - If an unexpired legacy lease exists, throws `LegacyPermissionLeaseBusyError` immediately
+ *   so the caller's transaction rolls back and releases `session-permission`.
+ * - If an expired or malformed legacy lease row exists, cleans it up before acquiring the
+ *   write advisory lock.
  */
-export async function runWithLegacyLeaseIsolation<T>(
-  runner: PgRunner,
+export async function acquireLegacyIsolatedPermissionLockInTx(
+  tx: SqlExecutor,
   tables: PostgresTableNames,
   sessionId: string,
+): Promise<void> {
+  const permKey = sessionPermissionAdvisoryKey(tables.schema, sessionId);
+  const writeKey = sessionPermissionWriteAdvisoryKey(tables.schema, sessionId);
+  const settingKey = legacyPermissionLockSettingKey(sessionId);
+  try {
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [permKey]);
+    const existing = await tx.query<{ value: string }>(
+      `SELECT value FROM ${tables.journalSettings} WHERE key = $1 FOR UPDATE`,
+      [settingKey],
+    );
+    const raw = existing.rows[0]?.value;
+    if (raw !== undefined) {
+      const lease = parseLegacyPermissionLockLease(raw);
+      if (lease && lease.expiresAt > Date.now()) {
+        throw new LegacyPermissionLeaseBusyError(sessionId);
+      }
+      await tx.query(`DELETE FROM ${tables.journalSettings} WHERE key = $1`, [settingKey]);
+    }
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [writeKey]);
+  } catch (error) {
+    if (isPostgresLockTimeoutError(error)) {
+      throw permissionConflictError();
+    }
+    throw error;
+  }
+}
+
+/**
+ * Execute a PostgreSQL transaction that may write session permission state, automatically
+ * rolling back and backing off outside the transaction whenever `acquireLegacyIsolatedPermissionLockInTx`
+ * detects an active legacy `perm-lock:<sessionId>` lease.
+ */
+export async function runTransactionWithLegacyLeaseRetry<T>(
+  runner: PgRunner,
   fn: (tx: SqlExecutor) => Promise<T>,
   waitTimeoutMs?: number,
 ): Promise<T> {
@@ -86,9 +132,6 @@ export async function runWithLegacyLeaseIsolation<T>(
     ? Math.ceil(waitTimeoutMs)
     : DEFAULT_LEGACY_PERMISSION_LEASE_WAIT_MS;
   const deadline = Date.now() + effectiveWaitMs;
-  const permKey = sessionPermissionAdvisoryKey(tables.schema, sessionId);
-  const writeKey = sessionPermissionWriteAdvisoryKey(tables.schema, sessionId);
-  const settingKey = legacyPermissionLockSettingKey(sessionId);
   let pollMs = 15;
   let attempted = false;
 
@@ -99,50 +142,60 @@ export async function runWithLegacyLeaseIsolation<T>(
     }
     attempted = true;
 
-    const outcome = await runner.transaction<LeaseGuardedOutcome<T>>(async (tx) => {
-      if (hasExplicitWait) {
-        await tx.query('SELECT set_config($1, $2, true)', [
-          'lock_timeout',
-          `${Math.max(1, Math.ceil(remainingBeforeAttempt))}ms`,
-        ]);
-      }
-      try {
-        await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [permKey]);
-        const existing = await tx.query<{ value: string }>(
-          `SELECT value FROM ${tables.journalSettings} WHERE key = $1 FOR UPDATE`,
-          [settingKey],
-        );
-        const raw = existing.rows[0]?.value;
-        if (raw !== undefined) {
-          const lease = parseLegacyPermissionLockLease(raw);
-          if (lease && lease.expiresAt > Date.now()) {
-            // Release `permKey` immediately so the legacy Hub can renew/release its lease.
-            return { acquired: false };
+    try {
+      return await runner.transaction(async (tx) => {
+        if (hasExplicitWait) {
+          await tx.query('SELECT set_config($1, $2, true)', [
+            'lock_timeout',
+            `${Math.max(1, Math.ceil(remainingBeforeAttempt))}ms`,
+          ]);
+        }
+        try {
+          return await fn(tx);
+        } catch (error) {
+          if (isPostgresLockTimeoutError(error)) {
+            throw permissionConflictError();
           }
-          await tx.query(`DELETE FROM ${tables.journalSettings} WHERE key = $1`, [settingKey]);
+          throw error;
         }
-        await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [writeKey]);
-      } catch (error) {
-        if (isPostgresLockTimeoutError(error)) {
-          throw permissionConflictError();
-        }
+      });
+    } catch (error) {
+      if (!(error instanceof LegacyPermissionLeaseBusyError)) {
         throw error;
       }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw permissionConflictError();
+      }
+      await delay(Math.min(pollMs, remaining));
+      pollMs = Math.min(50, Math.round(pollMs * 1.5));
+    }
+  }
+}
+
+/**
+ * Acquire per-session advisory locks in strict order (`session-permission` ->
+ * `session-permission-write`) inside one transaction while isolating against any
+ * unexpired legacy Hub `perm-lock:<sessionId>` lease row in `journal_settings`.
+ */
+export async function runWithLegacyLeaseIsolation<T>(
+  runner: PgRunner,
+  tables: PostgresTableNames,
+  sessionId: string,
+  fn: (tx: SqlExecutor) => Promise<T>,
+  waitTimeoutMs?: number,
+): Promise<T> {
+  const hasExplicitWait =
+    waitTimeoutMs !== undefined && Number.isFinite(waitTimeoutMs) && waitTimeoutMs >= 0;
+  return runTransactionWithLegacyLeaseRetry(
+    runner,
+    async (tx) => {
+      await acquireLegacyIsolatedPermissionLockInTx(tx, tables, sessionId);
       if (hasExplicitWait) {
         await tx.query('SELECT set_config($1, $2, true)', ['lock_timeout', '0']);
       }
-      const value = await fn(tx);
-      return { acquired: true, value };
-    });
-
-    if (outcome.acquired) {
-      return outcome.value;
-    }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      throw permissionConflictError();
-    }
-    await delay(Math.min(pollMs, remaining));
-    pollMs = Math.min(50, Math.round(pollMs * 1.5));
-  }
+      return fn(tx);
+    },
+    waitTimeoutMs,
+  );
 }

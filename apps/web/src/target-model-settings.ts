@@ -141,9 +141,10 @@ export async function validateTargetModelSubmission(input: {
     loadCatalog: loadOnce,
   });
 
-  // Fail closed when a proxy auto-selected a catalog-default model (no explicit user entry and
-  // no provider defaultModel) and the catalog failed to load, became unavailable, or returned empty.
-  if (isProxy && !explicitModel && !input.provider.defaultModel?.trim()) {
+  // Fail closed when a proxy uses an implicit model (no explicit user entry, even when
+  // provider.defaultModel is configured) and the authoritative catalog failed to load,
+  // returned empty, or does not contain the resolved implicit model.
+  if (isProxy && !explicitModel) {
     if (catalogFailed || !cachedCatalog) {
       rejectTargetModelSetting(
         input.isEn

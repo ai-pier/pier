@@ -65,13 +65,10 @@ import type {
   SessionProvidersHandle,
   SqlExecutor,
 } from './types.ts';
-import {
-  encodePendingSecurity,
-  parsePendingSecurity,
-  pendingPermissionOptions,
-} from './permission-revision.ts';
+import { encodePendingSecurity, parsePendingSecurity } from './permission-revision.ts';
 import { PostgresWorkspacePermissionSettings } from './postgres-workspace-permissions.ts';
 import { PostgresJournalSessions } from './postgres-journal-sessions.ts';
+import { runTransactionWithLegacyLeaseRetry } from './postgres-permission-lock.ts';
 import { PostgresSessionQueueStore } from './postgres-session-queue.ts';
 import type { SessionQueueStore } from '../session-queue-types.ts';
 import { PostgresSessionReadCursorStore } from './postgres-read-cursors.ts';
@@ -321,37 +318,30 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   async applyPendingOperationSecurity(
     requestId: string,
     sessionId: string,
-    options?: { queueSessionCreated?: boolean },
+    options?: { queueSessionCreated?: boolean; waitTimeoutMs?: number },
   ): Promise<boolean> {
     const key = 'op-meta:' + requestId;
     const queueSessionCreated = options?.queueSessionCreated !== false;
-    let queuedCreated = false;
-    const changed = await this.runner.transaction(async (tx) => {
-      const pending = await tx.query<{ value: string }>(
-        `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
-        [key],
-      );
-      if (!pending.rows.length) return false;
-      const meta = parsePendingSecurity(pending.rows[0].value);
-      if (meta.maxPermissionMode) await this.lockPermission(tx, sessionId, meta.maxPermissionMode);
-      if (meta.permissionMode && meta.persistPermission === true)
-        await this.rememberPermission(
+    const { changed, queuedCreated } = await runTransactionWithLegacyLeaseRetry(
+      this.runner,
+      async (tx) => {
+        const pending = await tx.query<{ value: string }>(
+          `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
+          [key],
+        );
+        if (!pending.rows.length) return { changed: false, queuedCreated: false };
+        const meta = parsePendingSecurity(pending.rows[0].value);
+        const queued = await this.applyPendingSessionSecurityInTx(
           tx,
-          sessionId,
-          meta.permissionMode,
-          pendingPermissionOptions(meta),
+          requestId,
+          meta,
+          { lockAndIsolateSession: sessionId, permissionSession: sessionId },
+          queueSessionCreated,
         );
-      if (meta.isolation) await this.setSessionIsolation(sessionId, meta.isolation, tx);
-      if (queueSessionCreated && meta.sessionCreated) {
-        await tx.query(
-          `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
-           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-          ['op-created:' + requestId, JSON.stringify({ ...meta.sessionCreated, sessionId })],
-        );
-        queuedCreated = true;
-      }
-      return true;
-    });
+        return { changed: true, queuedCreated: queued };
+      },
+      options?.waitTimeoutMs,
+    );
     if (changed && queuedCreated)
       for (const listener of [...this.pendingCreatedListeners]) listener();
     return changed;
@@ -407,90 +397,82 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   async reconcileOperation(
     requestId: string,
     outcome: OperationOutcome,
-    options?: { notifyPendingCreated?: boolean },
+    options?: { notifyPendingCreated?: boolean; waitTimeoutMs?: number },
   ): Promise<boolean> {
-    let credential: SessionCredentialRecord | undefined;
-    let queuedCreated = false;
-    let reconciled:
-      | {
+    const settled = await runTransactionWithLegacyLeaseRetry(
+      this.runner,
+      async (tx) => {
+        const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
+        const send = await tx.query<{ session: string; kind: Operation['kind'] }>(
+          `UPDATE ${this.tables.sends} SET state = $1, result = $2
+           WHERE id = $3 AND state IN ('submitted', 'unknown') AND state <> $1
+           RETURNING session, kind`,
+          [outcome.state, JSON.stringify(result), requestId],
+        );
+        if (!send.rows.length) return { changed: false as const };
+        const reconciled: {
           sessionId: string;
           kind: Operation['kind'];
           humanSend?: PendingOperationSecurity['humanSend'];
+        } = { sessionId: send.rows[0].session, kind: send.rows[0].kind };
+        const session = outcome.state === 'completed' ? outcome.receipt.sessionId : undefined;
+        const credential: SessionCredentialRecord | undefined = this.sessionCredentials.settlement(
+          requestId,
+          session,
+        );
+        if (credential) {
+          await tx.query(`UPDATE ${this.tables.journalSettings} SET value = $1 WHERE key = $2`, [
+            JSON.stringify(credential),
+            'mcp-session:' + requestId,
+          ]);
         }
-      | undefined;
-    const changed = await this.runner.transaction(async (tx) => {
-      const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
-      const send = await tx.query<{ session: string; kind: Operation['kind'] }>(
-        `UPDATE ${this.tables.sends} SET state = $1, result = $2
-         WHERE id = $3 AND state IN ('submitted', 'unknown') AND state <> $1
-         RETURNING session, kind`,
-        [outcome.state, JSON.stringify(result), requestId],
-      );
-      if (!send.rows.length) return false;
-      reconciled = { sessionId: send.rows[0].session, kind: send.rows[0].kind };
-      const session = outcome.state === 'completed' ? outcome.receipt.sessionId : undefined;
-      credential = this.sessionCredentials.settlement(requestId, session);
-      if (credential) {
-        await tx.query(`UPDATE ${this.tables.journalSettings} SET value = $1 WHERE key = $2`, [
-          JSON.stringify(credential),
-          'mcp-session:' + requestId,
-        ]);
-      }
-      const pending =
-        outcome.state !== 'unknown'
-          ? await tx.query<{ value: string }>(
-              `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
-              ['op-meta:' + requestId],
-            )
-          : await tx.query<{ value: string }>(
-              `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
-              ['op-meta:' + requestId],
-            );
-      if (pending.rows.length) {
-        const meta = parsePendingSecurity(pending.rows[0].value);
-        reconciled.humanSend = meta.humanSend;
-        if (outcome.state === 'completed') {
-          if (session && meta.maxPermissionMode)
-            await this.lockPermission(tx, session, meta.maxPermissionMode);
-          if (meta.permissionMode && meta.persistPermission === true)
-            await this.rememberPermission(
+        const pending =
+          outcome.state !== 'unknown'
+            ? await tx.query<{ value: string }>(
+                `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
+                ['op-meta:' + requestId],
+              )
+            : await tx.query<{ value: string }>(
+                `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
+                ['op-meta:' + requestId],
+              );
+        let queuedCreated = false;
+        if (pending.rows.length) {
+          const meta = parsePendingSecurity(pending.rows[0].value);
+          reconciled.humanSend = meta.humanSend;
+          if (outcome.state === 'completed') {
+            queuedCreated = await this.applyPendingSessionSecurityInTx(
               tx,
-              session ?? send.rows[0].session,
-              meta.permissionMode,
-              pendingPermissionOptions(meta),
+              requestId,
+              meta,
+              {
+                lockAndIsolateSession: session,
+                permissionSession: session ?? send.rows[0].session,
+              },
+              true,
             );
-          if (session && meta.isolation)
-            await this.setSessionIsolation(session, meta.isolation, tx);
-          if (session && meta.sessionCreated) {
-            await tx.query(
-              `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
-               ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-              [
-                'op-created:' + requestId,
-                JSON.stringify({ ...meta.sessionCreated, sessionId: session }),
-              ],
-            );
-            queuedCreated = true;
           }
         }
-      }
-      return true;
-    });
-    if (credential) this.sessionCredentials.index(credential);
-    if (queuedCreated && options?.notifyPendingCreated) {
+        return { changed: true as const, credential, queuedCreated, reconciled };
+      },
+      options?.waitTimeoutMs,
+    );
+    if (!settled.changed) return false;
+    if (settled.credential) this.sessionCredentials.index(settled.credential);
+    if (settled.queuedCreated && options?.notifyPendingCreated) {
       for (const listener of [...this.pendingCreatedListeners]) listener();
     }
-    if (changed && reconciled && options?.notifyPendingCreated) {
+    if (options?.notifyPendingCreated) {
       const event: ReconciledOperationEvent = {
         requestId,
-        sessionId: reconciled.sessionId,
-        kind: reconciled.kind,
+        sessionId: settled.reconciled.sessionId,
+        kind: settled.reconciled.kind,
         outcome,
-        ...(reconciled.humanSend && { humanSend: reconciled.humanSend }),
+        ...(settled.reconciled.humanSend && { humanSend: settled.reconciled.humanSend }),
       };
       for (const listener of [...this.operationReconciledListeners]) listener(event);
     }
-    return changed;
+    return true;
   }
 
   private notifyExpiredLeaseReconciled(settled: ReconciledOperationEvent[]): void {

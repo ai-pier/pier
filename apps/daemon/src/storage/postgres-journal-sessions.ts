@@ -10,15 +10,19 @@ import {
   mapArchivedSessionIds,
   validatePermissionLockInput,
 } from './journal-logic.ts';
-import { expectedPermissionRevision, permissionRevision } from './permission-revision.ts';
+import {
+  expectedPermissionRevision,
+  pendingPermissionOptions,
+  permissionRevision,
+} from './permission-revision.ts';
 import { PostgresJournalAccess } from './postgres-journal-access.ts';
 import {
+  acquireLegacyIsolatedPermissionLockInTx,
   runWithLegacyLeaseIsolation,
-  sessionPermissionAdvisoryKey,
-  sessionPermissionWriteAdvisoryKey,
 } from './postgres-permission-lock.ts';
 import { runWithActivePgTransaction } from './postgres-tx-context.ts';
 import type {
+  PendingOperationSecurity,
   RememberPermissionOptions,
   SessionIsolationMetadata,
   SessionPermissionLock,
@@ -44,12 +48,39 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
   }
 
   private async lockSessionPermissionWriteOrder(tx: SqlExecutor, id: string): Promise<void> {
-    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
-      sessionPermissionAdvisoryKey(this.tables.schema, id),
-    ]);
-    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
-      sessionPermissionWriteAdvisoryKey(this.tables.schema, id),
-    ]);
+    await acquireLegacyIsolatedPermissionLockInTx(tx, this.tables, id);
+  }
+
+  protected async applyPendingSessionSecurityInTx(
+    tx: SqlExecutor,
+    requestId: string,
+    meta: PendingOperationSecurity,
+    target: { lockAndIsolateSession?: string; permissionSession: string },
+    queueSessionCreated: boolean,
+  ): Promise<boolean> {
+    if (target.lockAndIsolateSession && meta.maxPermissionMode)
+      await this.lockPermission(tx, target.lockAndIsolateSession, meta.maxPermissionMode);
+    if (meta.permissionMode && meta.persistPermission === true)
+      await this.rememberPermission(
+        tx,
+        target.permissionSession,
+        meta.permissionMode,
+        pendingPermissionOptions(meta),
+      );
+    if (target.lockAndIsolateSession && meta.isolation)
+      await this.setSessionIsolation(target.lockAndIsolateSession, meta.isolation, tx);
+    if (queueSessionCreated && target.lockAndIsolateSession && meta.sessionCreated) {
+      await tx.query(
+        `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [
+          'op-created:' + requestId,
+          JSON.stringify({ ...meta.sessionCreated, sessionId: target.lockAndIsolateSession }),
+        ],
+      );
+      return true;
+    }
+    return false;
   }
 
   async rememberSessionPermissionMode(

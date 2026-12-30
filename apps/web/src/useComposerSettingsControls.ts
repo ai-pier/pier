@@ -45,6 +45,7 @@ export function useComposerSettingsControls({
         setPendingFork({
           ...pendingFork,
           model: settings?.model,
+          explicitModel: Boolean(settings?.model?.trim()),
           effort: settings?.effort,
           serviceTier: settings?.serviceTier,
         });

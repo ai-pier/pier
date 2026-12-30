@@ -178,6 +178,7 @@ export function useNewSession({
   } = useRememberedCreationModel({
     client,
     deviceId,
+    cwd,
     demo,
     isEn,
     agent,
