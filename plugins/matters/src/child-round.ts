@@ -16,6 +16,8 @@ import {
   isProvenToolOnlyCompletion,
   isSlidOutConsumed,
   isTerminalReviewEvent,
+  rememberReviewedTurns,
+  resolveCurrentTurnId,
   turnCompletionInfo,
 } from './child-round-window.ts';
 
@@ -39,6 +41,7 @@ const reviewed = dispatch.extend({
   input: identity,
   historyTurn: identity,
   turnCompletedAt: identity,
+  reviewedTurns: z.array(z.string().min(1)).max(32).optional(),
   updatedAt: z.string(),
   failure: turnFailure.optional(),
 });
@@ -162,11 +165,14 @@ export function reviewOutput(
   options?: { requireFreshReply?: boolean; lastDeliveredReplyId?: string; consumedInput?: boolean },
 ) {
   const latestTurn = detail?.turns?.at(-1);
+  const currentTurnId = resolveCurrentTurnId(detail, latestTurn);
   const input = detail?.messages.findLast((m) => m.role === 'user' && !m.provisional);
-  const rawReply = currentTurnFinalReply(detail, latestTurn, input);
-  const historyTurn = latestTurn?.id ?? rawReply?.turnId ?? input?.turnId;
+  const rawReply = currentTurnFinalReply(detail, currentTurnId, input);
+  const historyTurn = currentTurnId ?? rawReply?.turnId ?? input?.turnId;
   const turnCompletedAt =
-    latestTurn && detail ? turnCompletionInfo(detail, latestTurn).iso : undefined;
+    detail && (latestTurn || currentTurnId)
+      ? turnCompletionInfo(detail, latestTurn, currentTurnId).iso
+      : undefined;
   const last = child?.last;
   const priorReplyId = last?.reply ?? options?.lastDeliveredReplyId;
   // A failed/interrupted round that produced no new final answer MUST NOT inherit any
@@ -190,18 +196,27 @@ export function reviewOutput(
     state === 'failed'
       ? (detail?.lastFailure ?? detail?.session.lastFailure ?? event?.lastFailure)
       : undefined;
+  const nextTurnId =
+    explicitTurn ??
+    (distinctRequestFailure && historyTurn === last?.historyTurn
+      ? undefined
+      : (historyTurn ?? (sameInput ? last?.turnId : undefined)));
+  const reviewedTurns = rememberReviewedTurns(
+    last?.reviewedTurns,
+    last?.historyTurn,
+    last?.turnId,
+    historyTurn,
+    nextTurnId,
+  );
   const next = {
     state,
     reply: reply?.id,
     input: input?.id,
     historyTurn,
     ...(turnCompletedAt && { turnCompletedAt }),
+    ...(reviewedTurns && { reviewedTurns }),
     updatedAt: detail?.session.updatedAt ?? '',
-    turnId:
-      explicitTurn ??
-      (distinctRequestFailure && historyTurn === last?.historyTurn
-        ? undefined
-        : (historyTurn ?? (sameInput ? last?.turnId : undefined))),
+    turnId: nextTurnId,
     requestId:
       explicitRequest ??
       (!staleHistoryForExplicitTurn && !explicitTurnConflictsLast && sameInput && !child?.start
@@ -210,11 +225,20 @@ export function reviewOutput(
     ...(failure && { failure }),
   };
   if (!last) return next;
-  // Monotonic turn guard: never allow an older historical turn (e.g. replaying `t4`
-  // after `t35` was already reviewed) to advance rounds or fire duplicate callbacks.
+  // Monotonic turn guard: never allow an older historical turn, timestamp-less stale turn,
+  // or late `turn.completed(t-4)` while history stays at `t-35` to advance rounds or fire
+  // duplicate callbacks.
   if (
     state === 'idle' &&
-    isHistoricalTurnReplay(detail, latestTurn, last, child, options?.consumedInput)
+    isHistoricalTurnReplay(
+      detail,
+      latestTurn,
+      currentTurnId,
+      last,
+      child,
+      event,
+      options?.consumedInput,
+    )
   ) {
     return undefined;
   }
@@ -228,7 +252,7 @@ export function reviewOutput(
   if (state === 'idle' && priorReplyId) {
     if (
       (!reply || next.reply === priorReplyId) &&
-      isProvenToolOnlyCompletion(detail, last, child, priorReplyId, options?.consumedInput)
+      isProvenToolOnlyCompletion(detail, last, child, event, priorReplyId, options?.consumedInput)
     ) {
       return { ...next, reply: undefined };
     }

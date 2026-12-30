@@ -5,6 +5,8 @@ import type { ChildRound, ReviewEvent } from './child-round.ts';
 
 const delegationInputUpdatedAtByRef = new WeakMap<DelegationInput, string>();
 
+const MAX_REVIEWED_TURN_IDS = 32;
+
 /**
  * Associates a persisted `updated_at` timestamp with a {@link DelegationInput} instance
  * without adding enumerable fields to its public object shape.
@@ -50,19 +52,77 @@ function isExecutionMessage(m: Detail['messages'][number]): boolean {
   return !m.provisional && m.role !== 'system';
 }
 
+export function rememberReviewedTurns(
+  existing: readonly string[] | undefined,
+  ...ids: Array<string | undefined>
+): string[] | undefined {
+  const out = existing ? [...existing] : [];
+  for (const id of ids) {
+    if (!id) continue;
+    const idx = out.indexOf(id);
+    if (idx >= 0) out.splice(idx, 1);
+    out.push(id);
+  }
+  if (out.length === 0) return undefined;
+  return out.length > MAX_REVIEWED_TURN_IDS ? out.slice(-MAX_REVIEWED_TURN_IDS) : out;
+}
+
+export function wasTurnAlreadyReviewed(
+  last: NonNullable<ChildRound['last']>,
+  turnId: string | undefined,
+): boolean {
+  if (!turnId) return false;
+  if (turnId === last.historyTurn || turnId === last.turnId) return true;
+  return Boolean(last.reviewedTurns?.includes(turnId));
+}
+
 /**
- * Extracts the completion timestamp of a specific structured turn strictly from its own
- * `completedAt` or non-system execution messages belonging to that turn. Never consults
- * `system` messages or bare `detail.session.updatedAt`.
+ * Resolves the active turn identity for the tail of `detail`: prefers the latest structured
+ * turn in `detail.turns`, falling back to the latest turn-tagged execution message when
+ * `detail.turns` is absent/empty (unless a newer untagged user prompt started a fresh turn).
+ */
+export function resolveCurrentTurnId(
+  detail: Detail | undefined,
+  latestTurn: TurnSummary | undefined,
+): string | undefined {
+  if (!detail) return latestTurn?.id;
+  if (latestTurn?.id) return latestTurn.id;
+  let lastTaggedIdx = -1;
+  let lastTaggedTurnId: string | undefined;
+  for (let i = detail.messages.length - 1; i >= 0; i--) {
+    const m = detail.messages[i]!;
+    if (isExecutionMessage(m) && m.turnId) {
+      lastTaggedIdx = i;
+      lastTaggedTurnId = m.turnId;
+      break;
+    }
+  }
+  if (!lastTaggedTurnId) return undefined;
+  // If a newer untagged user prompt appeared strictly after the last tagged message,
+  // it begins a fresh untagged exchange rather than continuing `lastTaggedTurnId`.
+  for (let i = lastTaggedIdx + 1; i < detail.messages.length; i++) {
+    const m = detail.messages[i]!;
+    if (!m.provisional && m.role === 'user' && !m.turnId) return undefined;
+  }
+  return lastTaggedTurnId;
+}
+
+/**
+ * Extracts the completion timestamp of a specific turn strictly from `turn.completedAt` or
+ * non-system execution messages belonging to `turnId`. Never consults `system` messages or
+ * bare `detail.session.updatedAt`.
  */
 export function turnCompletionInfo(
   detail: Detail,
-  turn: TurnSummary,
+  turn: TurnSummary | undefined,
+  turnId?: string,
 ): { iso?: string; ms: number } {
-  const directMs = parseValidMatterTimestampMs(turn.completedAt);
-  if (Number.isFinite(directMs) && turn.completedAt) {
+  const directMs = parseValidMatterTimestampMs(turn?.completedAt);
+  if (Number.isFinite(directMs) && turn?.completedAt) {
     return { iso: turn.completedAt, ms: directMs };
   }
+  const targetId = turn?.id ?? turnId;
+  if (!targetId) return { ms: Number.NaN };
   let bestIso: string | undefined;
   let bestMs = Number.NaN;
   const consider = (ts?: string) => {
@@ -74,7 +134,7 @@ export function turnCompletionInfo(
     }
   };
   for (const message of detail.messages) {
-    if (!isExecutionMessage(message) || message.turnId !== turn.id) continue;
+    if (!isExecutionMessage(message) || message.turnId !== targetId) continue;
     consider(message.completedAt);
     consider(message.at);
   }
@@ -115,23 +175,56 @@ export function isSlidOutConsumed(
 }
 
 /**
- * Resolves the final assistant reply strictly scoped to the current latest turn (or after
- * the latest committed user prompt when turns/turnIds are absent), preventing a tool-only
- * round from borrowing an earlier round's `PRIOR_TEXT` or `OTHER_ANSWER`.
+ * Slices non-provisional messages belonging strictly to the current turn boundary:
+ * - Never includes messages explicitly tagged with a different `turnId`.
+ * - In mixed tagged/untagged histories, starts strictly after the last message tagged
+ *   with a different `turnId` (and after `priorReplyId` / latest user prompt when present).
+ */
+export function latestRoundMessages(
+  detail: Detail,
+  currentTurnId?: string,
+  priorReplyId?: string,
+): Detail['messages'] {
+  const priorIdx = priorReplyId ? detail.messages.findIndex((m) => m.id === priorReplyId) : -1;
+  if (currentTurnId) {
+    let lastOtherTurnIdx = priorIdx;
+    for (let i = detail.messages.length - 1; i > priorIdx; i--) {
+      const m = detail.messages[i]!;
+      if (!m.provisional && m.turnId && m.turnId !== currentTurnId) {
+        lastOtherTurnIdx = i;
+        break;
+      }
+    }
+    const tail = detail.messages
+      .slice(lastOtherTurnIdx + 1)
+      .filter((m) => !m.provisional && (!m.turnId || m.turnId === currentTurnId));
+    if (tail.length > 0) return tail;
+    return detail.messages.filter((m) => !m.provisional && m.turnId === currentTurnId);
+  }
+  let startExclusive = priorIdx;
+  for (let i = detail.messages.length - 1; i > priorIdx; i--) {
+    if (detail.messages[i]!.role === 'user' && !detail.messages[i]!.provisional) {
+      startExclusive = i;
+      break;
+    }
+  }
+  return detail.messages.slice(startExclusive + 1).filter((m) => !m.provisional);
+}
+
+/**
+ * Resolves the final assistant reply strictly scoped to `currentTurnId` (or after the latest
+ * committed user prompt when no turnId applies), preventing tool-only rounds—even with missing
+ * `detail.turns` or mixed tagged/untagged messages—from borrowing `PRIOR_TEXT` or `OTHER_ANSWER`.
  */
 export function currentTurnFinalReply(
   detail: Detail | undefined,
-  latestTurn: TurnSummary | undefined,
+  currentTurnId: string | undefined,
   latestUser: Detail['messages'][number] | undefined,
 ): Detail['messages'][number] | undefined {
   if (!detail) return undefined;
-  if (latestTurn) {
-    const hasTurnTaggedMessages = detail.messages.some((m) => !m.provisional && Boolean(m.turnId));
-    if (hasTurnTaggedMessages) {
-      return detail.messages.findLast(
-        (m) => m.turnId === latestTurn.id && isFinalAssistantMessage(m),
-      );
-    }
+  if (currentTurnId) {
+    const roundMsgs = latestRoundMessages(detail, currentTurnId);
+    return roundMsgs.findLast(isFinalAssistantMessage);
   }
   if (latestUser) {
     const userIdx = detail.messages.lastIndexOf(latestUser);
@@ -149,54 +242,75 @@ export function currentTurnFinalReply(
 }
 
 /**
- * Rejects out-of-order historical turn replays (e.g. replaying `t4` after `t35` was
- * already reviewed) by enforcing monotonic turn position and completion-time watermarks.
+ * Rejects out-of-order historical turn replays (e.g. replaying `t-4` after `t-35` was
+ * already reviewed, including timestamp-less old turns or late `turn.completed(t-4)` while
+ * history stays at `t-35`) by enforcing reviewed-turn membership, turn position, and
+ * completion-time watermarks.
  */
 export function isHistoricalTurnReplay(
   detail: Detail | undefined,
   latestTurn: TurnSummary | undefined,
+  currentTurnId: string | undefined,
   last: NonNullable<ChildRound['last']>,
   child: ChildRound | undefined,
+  event: ReviewEvent | undefined,
   consumedInput?: boolean,
 ): boolean {
-  if (!detail || !latestTurn) return false;
-  if (latestTurn.id === last.historyTurn || latestTurn.id === last.turnId) return false;
-  if (last.historyTurn && detail.turns) {
-    const lastIdx = detail.turns.findIndex((t) => t.id === last.historyTurn);
-    const curIdx = detail.turns.lastIndexOf(latestTurn);
-    if (lastIdx >= 0 && curIdx >= 0 && curIdx <= lastIdx) return true;
-  }
-  const lastCompletedMs = parseValidMatterTimestampMs(last.turnCompletedAt);
-  if (!Number.isFinite(lastCompletedMs)) return false;
-  const { ms: currentCompletedMs } = turnCompletionInfo(detail, latestTurn);
-  const currentMs = Number.isFinite(currentCompletedMs)
-    ? currentCompletedMs
-    : parseValidMatterTimestampMs(latestTurn.startedAt);
-  if (Number.isFinite(currentMs)) {
-    if (currentMs < lastCompletedMs) return true;
-    if (currentMs === lastCompletedMs && !child?.start && !consumedInput) return true;
-  }
-  return false;
-}
+  const hasExplicitDispatch = Boolean(child?.start || consumedInput);
 
-export function latestRoundMessages(
-  detail: Detail,
-  historyTurn?: string,
-  priorReplyId?: string,
-): Detail['messages'] {
-  if (historyTurn) {
-    const byTurn = detail.messages.filter((m) => !m.provisional && m.turnId === historyTurn);
-    if (byTurn.length > 0) return byTurn;
-  }
-  const priorIdx = priorReplyId ? detail.messages.findIndex((m) => m.id === priorReplyId) : -1;
-  let startExclusive = priorIdx;
-  for (let i = detail.messages.length - 1; i > priorIdx; i--) {
-    if (detail.messages[i]!.role === 'user' && !detail.messages[i]!.provisional) {
-      startExclusive = i;
-      break;
+  // 1. Late event carrying a previously reviewed turnId (e.g. `t-4` after `t-35`) or
+  // naming a different turn while history is still parked at `last.historyTurn`.
+  if (event?.turnId && event.turnId !== last.turnId && event.turnId !== last.historyTurn) {
+    if (last.reviewedTurns?.includes(event.turnId)) return true;
+    if (detail?.turns?.length) {
+      const evIdx = detail.turns.findIndex((t) => t.id === event.turnId);
+      const lastIdx = last.historyTurn
+        ? detail.turns.findIndex((t) => t.id === last.historyTurn)
+        : -1;
+      if (evIdx >= 0 && lastIdx >= 0 && evIdx <= lastIdx) return true;
+    }
+    if (
+      !hasExplicitDispatch &&
+      currentTurnId &&
+      currentTurnId === last.historyTurn &&
+      event.turnId !== currentTurnId
+    ) {
+      return true;
     }
   }
-  return detail.messages.slice(startExclusive + 1).filter((m) => !m.provisional);
+
+  if (!detail || !currentTurnId) return false;
+  if (currentTurnId === last.historyTurn || currentTurnId === last.turnId) return false;
+
+  // 2. Snapshot head is a turn that was already reviewed in an earlier round.
+  if (last.reviewedTurns?.includes(currentTurnId)) return true;
+
+  // 3. Turn ordering inside `detail.turns`.
+  let provenStrictlyAfterInList = false;
+  if (last.historyTurn && detail.turns?.length && latestTurn) {
+    const lastIdx = detail.turns.findIndex((t) => t.id === last.historyTurn);
+    const curIdx = detail.turns.lastIndexOf(latestTurn);
+    if (lastIdx >= 0 && curIdx >= 0) {
+      if (curIdx <= lastIdx) return true;
+      provenStrictlyAfterInList = true;
+    }
+  }
+
+  // 4. Completion-time watermark: once `last.turnCompletedAt` is established, a turn that
+  // is older, equal (without dispatch), or completely missing timestamps (without list proof
+  // or dispatch) cannot prove it is newer than `last`.
+  const lastCompletedMs = parseValidMatterTimestampMs(last.turnCompletedAt);
+  if (!Number.isFinite(lastCompletedMs)) return false;
+  const { ms: currentCompletedMs } = turnCompletionInfo(detail, latestTurn, currentTurnId);
+  const currentMs = Number.isFinite(currentCompletedMs)
+    ? currentCompletedMs
+    : parseValidMatterTimestampMs(latestTurn?.startedAt);
+  if (Number.isFinite(currentMs)) {
+    if (currentMs < lastCompletedMs) return true;
+    if (currentMs === lastCompletedMs && !hasExplicitDispatch) return true;
+    return false;
+  }
+  return !hasExplicitDispatch && !provenStrictlyAfterInList;
 }
 
 /**
@@ -209,7 +323,8 @@ export function extractToolOnlySummary(
   historyTurn?: string,
   priorReplyId?: string,
 ): string | undefined {
-  const roundMsgs = latestRoundMessages(detail, historyTurn, priorReplyId);
+  const currentTurnId = historyTurn ?? resolveCurrentTurnId(detail, detail.turns?.at(-1));
+  const roundMsgs = latestRoundMessages(detail, currentTurnId, priorReplyId);
   const commentary = roundMsgs.findLast(isCommentaryAssistantMessage);
   if (commentary) {
     return commentary.text.trim().slice(0, 600);
@@ -228,22 +343,26 @@ export function isProvenToolOnlyCompletion(
   detail: Detail | undefined,
   last: NonNullable<ChildRound['last']>,
   child: ChildRound | undefined,
+  event: ReviewEvent | undefined,
   priorReplyId: string | undefined,
   consumedInput?: boolean,
 ): boolean {
   if (!detail || detail.session.activity.state !== 'idle') return false;
   const latestTurn = detail.turns?.at(-1);
   if (latestTurn && latestTurn.status !== 'completed') return false;
-  if (isHistoricalTurnReplay(detail, latestTurn, last, child, consumedInput)) return false;
+  const currentTurnId = resolveCurrentTurnId(detail, latestTurn);
+  if (
+    isHistoricalTurnReplay(detail, latestTurn, currentTurnId, last, child, event, consumedInput)
+  ) {
+    return false;
+  }
+  const hasNewTurnIdentity = Boolean(currentTurnId && !wasTurnAlreadyReviewed(last, currentTurnId));
   const hasNewCompletedTurn = Boolean(
-    latestTurn &&
-    latestTurn.status === 'completed' &&
-    latestTurn.id !== last.historyTurn &&
-    latestTurn.id !== last.turnId,
+    hasNewTurnIdentity && (!latestTurn || latestTurn.status === 'completed'),
   );
   if (!hasNewCompletedTurn && !consumedInput) return false;
-  const roundMsgs = latestRoundMessages(detail, latestTurn?.id, priorReplyId);
+  const roundMsgs = latestRoundMessages(detail, currentTurnId, priorReplyId);
   const hasTool = roundMsgs.some((m) => m.role === 'tool');
   if (hasTool) return true;
-  return hasNewCompletedTurn && roundMsgs.some(isCommentaryAssistantMessage);
+  return Boolean(latestTurn && hasNewCompletedTurn && roundMsgs.some(isCommentaryAssistantMessage));
 }

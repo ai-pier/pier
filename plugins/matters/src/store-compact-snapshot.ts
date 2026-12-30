@@ -203,7 +203,7 @@ function buildIsoEpochMsIntFnSql(isoEpochMsIntFn: string): string {
       base_ts := make_timestamp(y, mo, d, hh, mi, ss);
       epoch_sec := EXTRACT(EPOCH FROM (base_ts AT TIME ZONE 'UTC'))::BIGINT - tz_sign * (tz_h * 3600 + tz_m * 60);
       RETURN epoch_sec * 1000 + ms_int;
-    EXCEPTION WHEN others THEN
+    EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
       RETURN NULL;
     END;
     $fn$;
@@ -332,6 +332,26 @@ export async function migrateCompactAndAttentionIndexesPostgresV28(
   await tx.query(
     `INSERT INTO ${tables.migrations} (plugin_id, version, name)
      VALUES ('matters', 28, '028_delegations_compact_generated_ms_index')`,
+  );
+}
+
+/**
+ * Idempotent PostgreSQL migration v29: narrows `pier_matters_iso_epoch_ms_v2` exception
+ * handling from `WHEN others` to expected date parsing errors only.
+ */
+export async function migrateCompactAndAttentionIndexesPostgresV29(
+  tx: PluginSqlExecutor,
+  tables: { migrations: string; isoEpochMsIntFn: string },
+): Promise<void> {
+  const applied = await tx.query(
+    `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 29`,
+  );
+  if (applied.rows.length) return;
+
+  await tx.query(buildIsoEpochMsIntFnSql(tables.isoEpochMsIntFn));
+  await tx.query(
+    `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+     VALUES ('matters', 29, '029_narrow_iso_epoch_ms_v2_exceptions')`,
   );
 }
 

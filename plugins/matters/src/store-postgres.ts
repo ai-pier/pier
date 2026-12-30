@@ -136,9 +136,11 @@ export class PostgresMattersStore
   implements MattersStoreLike
 {
   readonly memory: MatterMemoryStoreLike;
+  private readonly hasCustomMemoryStore: boolean;
 
   constructor(db: PluginPostgresDatabaseContext, customMemoryStore?: MatterMemoryStoreLike) {
     super(db);
+    this.hasCustomMemoryStore = customMemoryStore !== undefined;
     this.memory = customMemoryStore ?? new PostgresMatterMemoryStore(db, this.tables);
   }
 
@@ -1173,7 +1175,7 @@ export class PostgresMattersStore
 
   async compactWorkspaceSnapshot(): Promise<MatterWorkspaceSnapshot> {
     this.ensureOpen();
-    return this.db.transaction(async (tx) => {
+    const snapshot = await this.db.transaction(async (tx) => {
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
       const mattersRes = await tx.query<MatterRow>(
         `SELECT * FROM ${this.tables.matters} ORDER BY ${MATTER_FIXED_ORDER_SQL}`,
@@ -1182,11 +1184,13 @@ export class PostgresMattersStore
         `SELECT * FROM ${this.tables.sessions} ORDER BY updated_at DESC`,
       );
       const delegations = await loadCompactDelegationsPostgres(tx, this.tables);
-      const memCountsRes = await tx.query<{ matter_id: string; cnt: string | number }>(
-        `SELECT matter_id, COUNT(*) AS cnt FROM ${this.tables.memory} GROUP BY matter_id`,
-      );
       const memoryCounts: Record<string, number> = {};
-      for (const row of memCountsRes.rows) memoryCounts[row.matter_id] = Number(row.cnt);
+      if (!this.hasCustomMemoryStore) {
+        const memCountsRes = await tx.query<{ matter_id: string; cnt: string | number }>(
+          `SELECT matter_id, COUNT(*) AS cnt FROM ${this.tables.memory} GROUP BY matter_id`,
+        );
+        for (const row of memCountsRes.rows) memoryCounts[row.matter_id] = Number(row.cnt);
+      }
       const globalMemoryCount = await countActiveGlobalMemoriesPostgres(tx, this.tables);
       const globalMemoryRevision = await getGlobalMemoryRevisionPostgres(tx, this.tables);
       const bindings = bindingsRes.rows.map((row) => {
@@ -1194,7 +1198,7 @@ export class PostgresMattersStore
         return b.lastDigest ? { ...b, lastDigest: '' } : b;
       });
       return {
-        enabled: true,
+        enabled: true as const,
         revision: this.rev,
         matters: mattersRes.rows.map(mapMatter),
         bindings,
@@ -1204,6 +1208,10 @@ export class PostgresMattersStore
         globalMemoryRevision,
       };
     });
+    if (this.hasCustomMemoryStore) {
+      snapshot.memoryCounts = await this.memory.countByMatter();
+    }
+    return snapshot;
   }
 
   async loadSettlementInputsForSessions(sessionIds: readonly string[]) {

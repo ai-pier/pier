@@ -53,7 +53,11 @@ export function parseValidMatterTimestampMs(ts?: string | null): number {
     }
   }
 
-  const ms = Date.parse(trimmed);
+  // Interpret timezone-less ISO date-times (e.g. `2026-01-01T06:00:00`) as UTC so JS,
+  // SQLite (`unixepoch`), and PostgreSQL (`make_timestamp ... AT TIME ZONE 'UTC'`) agree
+  // 100% deterministically regardless of host `TZ` (e.g. `TZ=Asia/Shanghai` vs `TZ=UTC`).
+  const utcNormalized = match[4] !== undefined && match[7] === undefined ? `${trimmed}Z` : trimmed;
+  const ms = Date.parse(utcNormalized);
   return Number.isFinite(ms) ? ms : Number.NaN;
 }
 

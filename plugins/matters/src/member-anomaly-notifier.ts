@@ -327,6 +327,8 @@ export class MemberAnomalyNotifier {
     readyItems: readonly ReadyMemberAnomaly[],
   ): Promise<ReadyMemberAnomaly[]> {
     const verified: ReadyMemberAnomaly[] = [];
+    const matterCache = new Map<string, Awaited<ReturnType<MattersStoreLike['getMatter']>>>();
+    const coordinatorByMatter = new Map<string, string | undefined>();
     for (const item of readyItems) {
       if (this.isStopped()) return [];
       const { entry } = item;
@@ -340,8 +342,14 @@ export class MemberAnomalyNotifier {
       ) {
         continue;
       }
-      const matter = await this.store.getMatter(entry.matterId);
-      if (this.isStopped()) return [];
+      let matter: Awaited<ReturnType<MattersStoreLike['getMatter']>>;
+      if (matterCache.has(entry.matterId)) {
+        matter = matterCache.get(entry.matterId);
+      } else {
+        matter = await this.store.getMatter(entry.matterId);
+        if (this.isStopped()) return [];
+        matterCache.set(entry.matterId, matter);
+      }
       if (!matter || matter.status !== 'active' || !matter.policy.autoWakeSupervisors) {
         continue;
       }
@@ -354,11 +362,18 @@ export class MemberAnomalyNotifier {
       if (openDelegations.length > 0) {
         continue;
       }
-      const liveCoordinatorId = await this.resolveActiveCoordinator(
-        entry.matterId,
-        entry.sessionId,
-      );
-      if (this.isStopped()) return [];
+      let liveCoordinatorId: string | undefined;
+      if (coordinatorByMatter.has(entry.matterId)) {
+        liveCoordinatorId = coordinatorByMatter.get(entry.matterId);
+      } else {
+        liveCoordinatorId = await this.resolveActiveCoordinator(entry.matterId, entry.sessionId);
+        if (this.isStopped()) return [];
+        coordinatorByMatter.set(entry.matterId, liveCoordinatorId);
+      }
+      if (liveCoordinatorId === entry.sessionId) {
+        liveCoordinatorId = await this.resolveActiveCoordinator(entry.matterId, entry.sessionId);
+        if (this.isStopped()) return [];
+      }
       if (liveCoordinatorId !== coordinatorSessionId) {
         if (liveCoordinatorId) {
           this.buffers.enqueue([entry]);
@@ -500,12 +515,9 @@ export class MemberAnomalyNotifier {
 
     if (this.isStopped() || readyByCoordinator.size === 0) return;
 
-    let sentPreviousBucket = false;
     for (const [coordinatorSessionId, rawItems] of readyByCoordinator) {
       if (this.isStopped()) return;
-      const readyItems = sentPreviousBucket
-        ? await this.reverifyCoordinatorBucket(coordinatorSessionId, rawItems)
-        : rawItems;
+      const readyItems = await this.reverifyCoordinatorBucket(coordinatorSessionId, rawItems);
       if (this.isStopped() || readyItems.length === 0) continue;
       if (isSupervisorBusy(this.options.getActivity(coordinatorSessionId))) {
         for (const item of readyItems) this.buffers.deferEntry(item.entry);
@@ -526,7 +538,6 @@ export class MemberAnomalyNotifier {
       );
       const requestId = randomUUID();
       const seqBeforeSend = this.buffers.getIdleSeq(coordinatorSessionId);
-      sentPreviousBucket = true;
       try {
         await this.host.sendSystemMessage(coordinatorSessionId, text, requestId);
         if (this.isStopped()) return;
