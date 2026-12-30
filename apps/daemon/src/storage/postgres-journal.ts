@@ -5,7 +5,7 @@ import {
   encodeSessionQuotaScope,
   decodeSessionQuotaScope,
 } from './session-provider-provenance.ts';
-import { SessionMcpCredentials, type SessionCredentialRecord } from './session-mcp-credentials.ts';
+import { SessionMcpCredentials } from './session-mcp-credentials.ts';
 import type {
   Operation,
   PierMcpAccess,
@@ -69,6 +69,7 @@ import { encodePendingSecurity, parsePendingSecurity } from './permission-revisi
 import { PostgresWorkspacePermissionSettings } from './postgres-workspace-permissions.ts';
 import { PostgresJournalSessions } from './postgres-journal-sessions.ts';
 import { runTransactionWithLegacyLeaseRetry } from './postgres-permission-lock.ts';
+import { reconcilePostgresOperation } from './postgres-reconcile.ts';
 import { PostgresSessionQueueStore } from './postgres-session-queue.ts';
 import type { SessionQueueStore } from '../session-queue-types.ts';
 import { PostgresSessionReadCursorStore } from './postgres-read-cursors.ts';
@@ -399,62 +400,17 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     outcome: OperationOutcome,
     options?: { notifyPendingCreated?: boolean; waitTimeoutMs?: number },
   ): Promise<boolean> {
-    const settled = await runTransactionWithLegacyLeaseRetry(
-      this.runner,
-      async (tx) => {
-        const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
-        const send = await tx.query<{ session: string; kind: Operation['kind'] }>(
-          `UPDATE ${this.tables.sends} SET state = $1, result = $2
-           WHERE id = $3 AND state IN ('submitted', 'unknown') AND state <> $1
-           RETURNING session, kind`,
-          [outcome.state, JSON.stringify(result), requestId],
-        );
-        if (!send.rows.length) return { changed: false as const };
-        const reconciled: {
-          sessionId: string;
-          kind: Operation['kind'];
-          humanSend?: PendingOperationSecurity['humanSend'];
-        } = { sessionId: send.rows[0].session, kind: send.rows[0].kind };
-        const session = outcome.state === 'completed' ? outcome.receipt.sessionId : undefined;
-        const credential: SessionCredentialRecord | undefined = this.sessionCredentials.settlement(
-          requestId,
-          session,
-        );
-        if (credential) {
-          await tx.query(`UPDATE ${this.tables.journalSettings} SET value = $1 WHERE key = $2`, [
-            JSON.stringify(credential),
-            'mcp-session:' + requestId,
-          ]);
-        }
-        const pending =
-          outcome.state !== 'unknown'
-            ? await tx.query<{ value: string }>(
-                `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
-                ['op-meta:' + requestId],
-              )
-            : await tx.query<{ value: string }>(
-                `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
-                ['op-meta:' + requestId],
-              );
-        let queuedCreated = false;
-        if (pending.rows.length) {
-          const meta = parsePendingSecurity(pending.rows[0].value);
-          reconciled.humanSend = meta.humanSend;
-          if (outcome.state === 'completed') {
-            queuedCreated = await this.applyPendingSessionSecurityInTx(
-              tx,
-              requestId,
-              meta,
-              {
-                lockAndIsolateSession: session,
-                permissionSession: session ?? send.rows[0].session,
-              },
-              true,
-            );
-          }
-        }
-        return { changed: true as const, credential, queuedCreated, reconciled };
+    const settled = await reconcilePostgresOperation(
+      {
+        runner: this.runner,
+        tables: this.tables,
+        sessionCredentials: this.sessionCredentials,
+        applyPendingSessionSecurityInTx: (tx, reqId, meta, target, queue) =>
+          this.applyPendingSessionSecurityInTx(tx, reqId, meta, target, queue),
+        setSessionIsolation: (sid, input, tx) => this.setSessionIsolation(sid, input, tx),
       },
+      requestId,
+      outcome,
       options?.waitTimeoutMs,
     );
     if (!settled.changed) return false;

@@ -528,7 +528,6 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                         selectedModel={selectedModel}
                         modelValue={effectiveModelValue}
                         inheritedEffort={inheritedEffort}
-                        implicitDefaultModelId={implicitDefaultModelId}
                         onChangeModel={onChangeModel}
                       />
                     )}
@@ -538,7 +537,6 @@ export const ExecutionPanel = memo(function ExecutionPanel({
                         selectedModel={selectedModel}
                         modelValue={effectiveModelValue}
                         inheritedServiceTier={inheritedServiceTier}
-                        implicitDefaultModelId={implicitDefaultModelId}
                         hasDivider={canSelectEffort}
                         onChangeModel={onChangeModel}
                       />

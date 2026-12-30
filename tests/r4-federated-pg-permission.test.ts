@@ -19,6 +19,7 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { asJournalStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import { advisoryLockKey, postgresTables } from '../apps/daemon/src/storage/postgres-schema.ts';
+import { LegacyPermissionLeaseTimeoutError } from '../apps/daemon/src/storage/postgres-permission-lock.ts';
 import type {
   PgPoolClientLike,
   PgPoolLike,
@@ -1467,6 +1468,295 @@ test(
     assert.equal(
       (await storage.journal.sessionPermissionLock(sidC))?.maxPermissionMode,
       'read-only',
+    );
+  },
+);
+
+test(
+  'R6-6: PostgresJournal reconcileOperation commits completed receipt without 409 when legacy perm-lock times out, preserves permission-only op-meta without advancing revision, and applies after lease release',
+  { timeout: 60_000 },
+  async (t: TestContext) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-r6-6-'));
+    const pg = await startEmbeddedPostgres();
+
+    const schema = 'pier_r6_6_completed_deferred_lease';
+    const tables = postgresTables(schema);
+    const storage = createPostgresHubStorage({
+      stateDir: join(root, 'new-hub'),
+      connectionString: pg.connectionString,
+      schema,
+      max: 2,
+    });
+    await storage.init();
+    const legacyPool = new Pool({ connectionString: pg.connectionString, max: 4 });
+    legacyPool.on('error', () => undefined);
+
+    const warnings: Array<{ tag: unknown; payload: unknown }> = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push({ tag: args[0], payload: args[1] });
+    };
+
+    t.after(async () => {
+      console.warn = origWarn;
+      await legacyPool.end();
+      await storage.close();
+      await pg.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const runLegacyTx = async <T>(
+      fn: (client: import('pg').PoolClient) => Promise<T>,
+    ): Promise<T> => {
+      const client = await legacyPool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await fn(client);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    };
+
+    const legacyAcquireLease = (sid: string, owner: string, leaseMs = 15_000) =>
+      runLegacyTx(async (client) => {
+        const permKey = advisoryLockKey('ai-pier:session-permission', `${schema}\0${sid}`);
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [permKey]);
+        await client.query(
+          `INSERT INTO ${tables.journalSettings} (key, value) VALUES ($1, $2)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [`perm-lock:${sid}`, JSON.stringify({ owner, expiresAt: Date.now() + leaseMs })],
+        );
+      });
+
+    const legacyWritePermission = (sid: string, mode: string) =>
+      runLegacyTx(async (client) => {
+        const writeKey = advisoryLockKey('ai-pier:session-permission-write', `${schema}\0${sid}`);
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [writeKey]);
+        const cur = await client.query<{ revision: number }>(
+          `SELECT revision FROM ${tables.sessionPermissions} WHERE session_id = $1 FOR UPDATE`,
+          [sid],
+        );
+        const nextRev = cur.rows[0] ? Number(cur.rows[0].revision) + 1 : 1;
+        const now = new Date().toISOString();
+        if (cur.rows[0]) {
+          await client.query(
+            `UPDATE ${tables.sessionPermissions} SET permission_mode = $2, updated_at = $3, revision = $4 WHERE session_id = $1`,
+            [sid, mode, now, nextRev],
+          );
+        } else {
+          await client.query(
+            `INSERT INTO ${tables.sessionPermissions} (session_id, permission_mode, updated_at, revision) VALUES ($1, $2, $3, 1)`,
+            [sid, mode, now],
+          );
+        }
+      });
+
+    const legacyReleaseLease = (sid: string, owner: string) =>
+      runLegacyTx(async (client) => {
+        const permKey = advisoryLockKey('ai-pier:session-permission', `${schema}\0${sid}`);
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [permKey]);
+        const res = await client.query<{ value: string }>(
+          `SELECT value FROM ${tables.journalSettings} WHERE key = $1 FOR UPDATE`,
+          [`perm-lock:${sid}`],
+        );
+        const parsed = res.rows[0]?.value
+          ? (JSON.parse(res.rows[0].value) as { owner: string })
+          : undefined;
+        assert.equal(parsed?.owner, owner);
+        await client.query(`DELETE FROM ${tables.journalSettings} WHERE key = $1`, [
+          `perm-lock:${sid}`,
+        ]);
+      });
+
+    // 1. Message send completed receipt while legacy Hub holds perm-lock past waitTimeoutMs:
+    //    MUST commit sends.state='completed', return true (never throw 409), emit structured warn,
+    //    NOT advance sessionPermissions.revision, and preserve permission-only op-meta (without humanSend).
+    const sidMsg = 'codex.222222222222222222222222.r6-6-msg';
+    const reqMsg = randomUUID();
+    const ownerMsg = randomUUID();
+    await legacyPool.query(
+      `INSERT INTO ${tables.sends} (id, session, digest, state, cwd, kind, created)
+       VALUES ($1, $2, $3, 'submitted', $4, 'message', $5)`,
+      [reqMsg, sidMsg, 'digest-r6-6-msg', root, Date.now()],
+    );
+    await storage.journal.savePendingOperationSecurity(reqMsg, {
+      permissionMode: 'auto-review',
+      persistPermission: true,
+      permissionRevision: 1,
+      humanSend: { delivery: 'start', submissionId: 'sub-r6-6' },
+    });
+    await legacyAcquireLease(sidMsg, ownerMsg, 15_000);
+    await legacyWritePermission(sidMsg, 'read-only');
+
+    const reconciledEvents: Array<{ requestId: string; delivery?: string }> = [];
+    storage.journal.onOperationReconciled?.((event) => {
+      reconciledEvents.push({ requestId: event.requestId, delivery: event.humanSend?.delivery });
+    });
+
+    const settledMsg = await storage.journal.reconcileOperation(
+      reqMsg,
+      { state: 'completed', receipt: { nativeId: 'r6-6-msg', turnId: 'turn-msg-1' } },
+      { notifyPendingCreated: true, waitTimeoutMs: 120 },
+    );
+    assert.equal(
+      settledMsg,
+      true,
+      'Completed receipt MUST commit and return true instead of throwing 409 on legacy lease timeout',
+    );
+    const persistedMsg = await legacyPool.query<{ state: string; result: string }>(
+      `SELECT state, result FROM ${tables.sends} WHERE id = $1`,
+      [reqMsg],
+    );
+    assert.equal(persistedMsg.rows[0]?.state, 'completed');
+    assert.deepEqual(JSON.parse(persistedMsg.rows[0]!.result), {
+      nativeId: 'r6-6-msg',
+      turnId: 'turn-msg-1',
+    });
+    assert.deepEqual(
+      await storage.journal.sessionPermissionPreference(sidMsg),
+      { mode: 'read-only', revision: 1 },
+      'Revision MUST NOT advance while legacy Hub holds perm-lock lease',
+    );
+    const deferredMsgMetaRaw = await storage.journal.readSetting('op-meta:' + reqMsg);
+    assert.ok(deferredMsgMetaRaw, 'Deferred permission op-meta MUST remain for later replay');
+    assert.deepEqual(JSON.parse(deferredMsgMetaRaw), {
+      permissionMode: 'auto-review',
+      persistPermission: true,
+      permissionRevision: 1,
+    });
+    assert.deepEqual(reconciledEvents, [{ requestId: reqMsg, delivery: 'start' }]);
+    assert.ok(
+      warnings.some(
+        (w) =>
+          w.tag === 'pier.permission_mode.deferred_legacy_lease' &&
+          typeof w.payload === 'string' &&
+          w.payload.includes(reqMsg),
+      ),
+      'Structured pier.permission_mode.deferred_legacy_lease warning MUST be logged',
+    );
+
+    // Once legacy Hub releases its lease, applyPendingOperationSecurity persists the deferred mode cleanly.
+    await legacyReleaseLease(sidMsg, ownerMsg);
+    assert.equal(
+      await storage.journal.applyPendingOperationSecurity(reqMsg, sidMsg, { waitTimeoutMs: 2_000 }),
+      true,
+    );
+    assert.equal(await storage.journal.readSetting('op-meta:' + reqMsg), undefined);
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(sidMsg), {
+      mode: 'auto-review',
+      revision: 2,
+    });
+
+    // 2. Creation send completed receipt with isolation + sessionCreated + maxPermissionMode + permissionMode:
+    //    Commits receipt, isolation, and op-created immediately while deferring ONLY permission fields
+    //    so later applyPendingOperationSecurity commits permissions without duplicate sessionCreated events.
+    const sidCreate = 'codex.222222222222222222222222.r6-6-create';
+    const reqCreate = randomUUID();
+    const ownerCreate = randomUUID();
+    await legacyPool.query(
+      `INSERT INTO ${tables.sends} (id, session, digest, state, cwd, kind, created)
+       VALUES ($1, $2, $3, 'submitted', $4, 'create', $5)`,
+      [reqCreate, 'codex.placeholder.' + reqCreate, 'digest-r6-6-create', root, Date.now()],
+    );
+    await storage.journal.savePendingOperationSecurity(reqCreate, {
+      permissionMode: 'read-only',
+      persistPermission: true,
+      maxPermissionMode: 'read-only',
+      isolation: { visibility: 'hidden', ephemeral: true },
+      sessionCreated: { agent: 'codex', cwd: root, requestId: reqCreate },
+      humanSend: { delivery: 'start' },
+    });
+    await legacyAcquireLease(sidCreate, ownerCreate, 15_000);
+
+    let pendingCreatedNotifications = 0;
+    storage.journal.onPendingSessionCreated?.(() => {
+      pendingCreatedNotifications += 1;
+    });
+
+    const settledCreate = await storage.journal.reconcileOperation(
+      reqCreate,
+      {
+        state: 'completed',
+        receipt: { nativeId: 'r6-6-create', sessionId: sidCreate, turnId: 'turn-create-1' },
+      },
+      { notifyPendingCreated: true, waitTimeoutMs: 120 },
+    );
+    assert.equal(settledCreate, true);
+    const persistedCreate = await legacyPool.query<{ state: string; result: string }>(
+      `SELECT state, result FROM ${tables.sends} WHERE id = $1`,
+      [reqCreate],
+    );
+    assert.equal(persistedCreate.rows[0]?.state, 'completed');
+    assert.equal(JSON.parse(persistedCreate.rows[0]!.result).sessionId, sidCreate);
+    const iso = await storage.journal.sessionIsolation(sidCreate);
+    assert.equal(iso?.visibility, 'hidden');
+    assert.equal(iso?.ephemeral, true);
+    const pendingCreated = await storage.journal.listPendingSessionCreated?.();
+    assert.equal(
+      pendingCreated?.some(
+        (entry) => entry.requestId === reqCreate && entry.sessionId === sidCreate,
+      ),
+      true,
+      'Non-permission op-created MUST be committed immediately on degraded receipt settlement',
+    );
+    assert.equal(pendingCreatedNotifications, 1);
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(sidCreate), { revision: 0 });
+    assert.equal(await storage.journal.sessionPermissionLock(sidCreate), undefined);
+
+    const deferredCreateMetaRaw = await storage.journal.readSetting('op-meta:' + reqCreate);
+    assert.ok(deferredCreateMetaRaw);
+    assert.deepEqual(
+      JSON.parse(deferredCreateMetaRaw),
+      {
+        maxPermissionMode: 'read-only',
+        permissionMode: 'read-only',
+        persistPermission: true,
+      },
+      'Deferred op-meta MUST strip already-committed sessionCreated, humanSend, and isolation',
+    );
+
+    await storage.journal.clearPendingSessionCreated?.(reqCreate);
+    await legacyReleaseLease(sidCreate, ownerCreate);
+    assert.equal(
+      await storage.journal.applyPendingOperationSecurity(reqCreate, sidCreate, {
+        waitTimeoutMs: 2_000,
+      }),
+      true,
+    );
+    assert.equal(await storage.journal.readSetting('op-meta:' + reqCreate), undefined);
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(sidCreate), {
+      mode: 'read-only',
+      revision: 1,
+    });
+    assert.equal(
+      (await storage.journal.sessionPermissionLock(sidCreate))?.maxPermissionMode,
+      'read-only',
+    );
+    assert.deepEqual(
+      await storage.journal.listPendingSessionCreated?.(),
+      [],
+      'Applying deferred permission op-meta MUST NOT emit duplicate op-created entries',
+    );
+    assert.equal(pendingCreatedNotifications, 1);
+
+    // 3. Brand isolation check: unrelated PierErrors MUST NEVER match LegacyPermissionLeaseTimeoutError
+    const leaseTimeoutErr = new LegacyPermissionLeaseTimeoutError(sidCreate);
+    assert.equal(leaseTimeoutErr instanceof PierError, true);
+    assert.equal(leaseTimeoutErr instanceof LegacyPermissionLeaseTimeoutError, true);
+    assert.equal(
+      new PierError('permission_locked', 'locked', 403) instanceof
+        LegacyPermissionLeaseTimeoutError,
+      false,
+    );
+    assert.equal(
+      new PierError('permission_conflict', 'conflict', 409) instanceof
+        LegacyPermissionLeaseTimeoutError,
+      false,
     );
   },
 );

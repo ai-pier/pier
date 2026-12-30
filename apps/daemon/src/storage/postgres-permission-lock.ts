@@ -59,6 +59,52 @@ function permissionConflictError(): PierError {
   );
 }
 
+const permissionLockTimeoutBrand = Symbol('ai-pier.permission-lock-timeout');
+const legacyPermissionLeaseTimeoutBrand = Symbol('ai-pier.legacy-permission-lease-timeout');
+
+/** Internal sentinel distinguishing PostgreSQL 55P03 lock timeouts from app-level 409 conflicts. */
+class PermissionLockTimeoutError extends PierError {
+  readonly [permissionLockTimeoutBrand] = true;
+
+  // PierError defines a custom Symbol.hasInstance; override so unrelated PierErrors never match.
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return (
+      value instanceof Error &&
+      (value as PermissionLockTimeoutError)[permissionLockTimeoutBrand] === true
+    );
+  }
+
+  constructor() {
+    super('permission_conflict', '该会话的权限模式正在被其他请求更新，请稍后重试。', 409);
+    this.name = 'PermissionLockTimeoutError';
+  }
+}
+
+/**
+ * Typed 409 conflict raised when `runTransactionWithLegacyLeaseRetry` exhausts its wait budget
+ * because an unexpired legacy Hub `perm-lock:<sessionId>` lease remained active.
+ * Callers such as `reconcileOperation` (for already-completed runtime receipts) can catch this
+ * specifically to commit the irreversible send receipt while deferring permission writes.
+ */
+export class LegacyPermissionLeaseTimeoutError extends PierError {
+  readonly [legacyPermissionLeaseTimeoutBrand] = true;
+  readonly sessionId: string;
+
+  // PierError defines a custom Symbol.hasInstance; override so unrelated PierErrors never match.
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return (
+      value instanceof Error &&
+      (value as LegacyPermissionLeaseTimeoutError)[legacyPermissionLeaseTimeoutBrand] === true
+    );
+  }
+
+  constructor(sessionId: string) {
+    super('permission_conflict', '该会话的权限模式正在被其他请求更新，请稍后重试。', 409);
+    this.name = 'LegacyPermissionLeaseTimeoutError';
+    this.sessionId = sessionId;
+  }
+}
+
 /**
  * Internal retry sentinel thrown inside a PostgreSQL transaction when an unexpired legacy Hub
  * `perm-lock:<sessionId>` lease row is observed. Throwing forces the enclosing transaction to
@@ -110,7 +156,7 @@ export async function acquireLegacyIsolatedPermissionLockInTx(
     await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [writeKey]);
   } catch (error) {
     if (isPostgresLockTimeoutError(error)) {
-      throw permissionConflictError();
+      throw new PermissionLockTimeoutError();
     }
     throw error;
   }
@@ -134,11 +180,14 @@ export async function runTransactionWithLegacyLeaseRetry<T>(
   const deadline = Date.now() + effectiveWaitMs;
   let pollMs = 15;
   let attempted = false;
+  let lastBusySessionId: string | undefined;
 
   while (true) {
     const remainingBeforeAttempt = deadline - Date.now();
     if (attempted && hasExplicitWait && remainingBeforeAttempt <= 0) {
-      throw permissionConflictError();
+      throw lastBusySessionId
+        ? new LegacyPermissionLeaseTimeoutError(lastBusySessionId)
+        : permissionConflictError();
     }
     attempted = true;
 
@@ -153,8 +202,10 @@ export async function runTransactionWithLegacyLeaseRetry<T>(
         try {
           return await fn(tx);
         } catch (error) {
-          if (isPostgresLockTimeoutError(error)) {
-            throw permissionConflictError();
+          if (isPostgresLockTimeoutError(error) || error instanceof PermissionLockTimeoutError) {
+            throw lastBusySessionId
+              ? new LegacyPermissionLeaseTimeoutError(lastBusySessionId)
+              : permissionConflictError();
           }
           throw error;
         }
@@ -163,9 +214,10 @@ export async function runTransactionWithLegacyLeaseRetry<T>(
       if (!(error instanceof LegacyPermissionLeaseBusyError)) {
         throw error;
       }
+      lastBusySessionId = error.sessionId;
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        throw permissionConflictError();
+        throw new LegacyPermissionLeaseTimeoutError(error.sessionId);
       }
       await delay(Math.min(pollMs, remaining));
       pollMs = Math.min(50, Math.round(pollMs * 1.5));

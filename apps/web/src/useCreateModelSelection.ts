@@ -98,15 +98,22 @@ export function useCreateModelSelectionActions(input: {
   const handleChangeModel = useCallback(
     (settings?: ReplySettings) => {
       const { nextProxyModel, nextModelSettings } = splitCreateModelSettings(usingProxy, settings);
+      const prevModel = currentModelValue?.model?.trim() || undefined;
+      const nextModel = settings?.model?.trim() || undefined;
       setModelTouched(true);
       setProxyModel(nextProxyModel);
       setModelSettings(nextModelSettings);
-      setExplicitModelSelection(explicitSelectionFromSettings(settings));
+      setExplicitModelSelection((prev) => ({
+        model: !nextModel ? false : nextModel !== prevModel ? true : prev.model,
+        effort: Boolean(settings?.effort?.trim()),
+        serviceTier: Boolean(settings?.serviceTier?.trim()),
+      }));
       if (!demo && agent) saveLastUsedModel(agent, settings, activeProviderId);
       changed();
     },
     [
       usingProxy,
+      currentModelValue?.model,
       demo,
       agent,
       activeProviderId,

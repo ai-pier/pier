@@ -1,15 +1,30 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { QueryClient } from '@tanstack/react-query';
-import { nativeProviderId, type ReplyModels } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
+import { nativeProviderId, PierError, type ReplyModels } from '@ai-pier/core';
+import { PierClient } from '@ai-pier/sdk';
+import { SendJournal } from '../../daemon/src/journal.ts';
+import { ProviderStore } from '../../daemon/src/provider-store.ts';
+import { buildServer } from '../../daemon/src/server.ts';
+import { PierService } from '../../../packages/core/src/service.ts';
 import {
   hasCatalogVerificationFailure,
   loadModelCatalog,
   readModelCatalog,
   refreshModelCatalog,
 } from '../src/model-catalog-cache.ts';
-import { validateTargetModelSubmission } from '../src/target-model-settings.ts';
+import { catalogScopeKey, catalogStorageKey } from '../src/model-catalog-verification.ts';
+import {
+  buildEffortSelectionSettings,
+  buildServiceTierSelectionSettings,
+  validateTargetModelSubmission,
+} from '../src/target-model-settings.ts';
+import { applyPendingForkModelChange } from '../src/useComposerSettingsControls.ts';
+import type { ComposerForkPlan } from '../src/useComposerFork.ts';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -96,16 +111,7 @@ test('R4-10: Late ordinary catalog query returning stale daemon snapshot after f
   //    starts via the REAL registered `loadOrdinary` queryFn (simulating window focus / remount).
   mode = 'race';
   const manualPromise = refreshModelCatalog(cache, scope);
-  const ordinaryQueryKey = [
-    'model-catalog',
-    'v3',
-    client.baseUrl,
-    'dev-r4-10',
-    'codex',
-    'proxy-r4-10',
-    'provider',
-    '',
-  ];
+  const ordinaryQueryKey = catalogScopeKey(scope);
   await Promise.resolve();
   // Trigger the exact registered `loadOrdinary` queryFn on the target query while manual refresh is in flight
   const ordinaryPromise = cache.refetchQueries({ queryKey: ordinaryQueryKey, exact: true });
@@ -589,4 +595,521 @@ test('R5-7: Proxy defaultModel without explicit user entry is validated against 
     },
   });
   assert.deepEqual(explicitFailed, { model: 'user-typed-custom-m' });
+});
+
+test('R6-7: Proxy catalog (proxy: true) isolates verification failures, refresh generations, query caches, and snapshots per cwd and sessionId', async (t) => {
+  const cache = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  t.after(() => cache.clear());
+
+  const calls: Array<{ refresh: boolean; phase: string }> = [];
+  let activePhase:
+    | 'warm-a'
+    | 'warm-b'
+    | 'fail-a'
+    | 'fresh-b'
+    | 'recover-a'
+    | 'reply-a-fail'
+    | 'reply-b-fresh'
+    | 'reply-a-recover' = 'warm-a';
+
+  const client = {
+    baseUrl: 'http://127.0.0.1:49997',
+    async providerModels(
+      _providerId: string,
+      opts?: { deviceId?: string; signal?: AbortSignal; refresh?: boolean },
+    ): Promise<ReplyModels> {
+      const refresh = Boolean(opts?.refresh);
+      calls.push({ refresh, phase: activePhase });
+      if (activePhase === 'warm-a') return makeCatalog(['proxy-a-stale']);
+      if (activePhase === 'warm-b') return makeCatalog(['proxy-b-old']);
+      if (activePhase === 'fail-a') {
+        if (!refresh) return makeCatalog(['proxy-a-stale']);
+        throw new Error('502 proxy dir-a refresh failed');
+      }
+      if (activePhase === 'fresh-b') return makeCatalog(['proxy-b-fresh']);
+      if (activePhase === 'recover-a') return makeCatalog(['proxy-a-fresh']);
+      if (activePhase === 'reply-a-fail') {
+        if (!refresh) return makeCatalog(['proxy-sess-a-stale']);
+        throw new Error('502 proxy session-a failed');
+      }
+      if (activePhase === 'reply-b-fresh') return makeCatalog(['proxy-sess-b-fresh']);
+      return makeCatalog(['proxy-sess-a-fresh']);
+    },
+  } as unknown as PierClient;
+
+  const scopeA = {
+    client,
+    deviceId: 'dev-r6-7',
+    agent: 'codex' as const,
+    providerId: 'proxy-shared-r6-7',
+    cwd: '/proxy-repo-a',
+    proxy: true,
+  };
+  const scopeB = {
+    client,
+    deviceId: 'dev-r6-7',
+    agent: 'codex' as const,
+    providerId: 'proxy-shared-r6-7',
+    cwd: '/proxy-repo-b',
+    proxy: true,
+  };
+
+  assert.notDeepEqual(catalogScopeKey(scopeA), catalogScopeKey(scopeB));
+  assert.notEqual(catalogStorageKey(scopeA), catalogStorageKey(scopeB));
+
+  // 1. Warm proxy catalog caches independently for dir A and dir B
+  activePhase = 'warm-a';
+  await loadModelCatalog(cache, scopeA);
+  activePhase = 'warm-b';
+  await loadModelCatalog(cache, scopeB);
+  assert.deepEqual(
+    readModelCatalog(scopeA)?.models.map((m) => m.id),
+    ['proxy-a-stale'],
+  );
+  assert.deepEqual(
+    readModelCatalog(scopeB)?.models.map((m) => m.id),
+    ['proxy-b-old'],
+  );
+
+  // 2. Force refresh dir A fails -> dir A marked failed & purged, dir B unaffected
+  activePhase = 'fail-a';
+  await assert.rejects(() => refreshModelCatalog(cache, scopeA), /502 proxy dir-a refresh failed/);
+  assert.equal(hasCatalogVerificationFailure(cache, scopeA), true);
+  assert.equal(readModelCatalog(scopeA), undefined);
+  assert.equal(hasCatalogVerificationFailure(cache, scopeB), false);
+  assert.deepEqual(
+    readModelCatalog(scopeB)?.models.map((m) => m.id),
+    ['proxy-b-old'],
+  );
+
+  // 3. Force refresh dir B succeeds -> MUST NOT clear dir A failure or lend dir B cache to dir A!
+  activePhase = 'fresh-b';
+  const freshB = await refreshModelCatalog(cache, scopeB);
+  assert.deepEqual(
+    freshB.models.map((m) => m.id),
+    ['proxy-b-fresh'],
+  );
+  assert.equal(hasCatalogVerificationFailure(cache, scopeB), false);
+  assert.equal(
+    hasCatalogVerificationFailure(cache, scopeA),
+    true,
+    'Successful proxy refresh on dir B MUST NOT clear verification failure on dir A',
+  );
+  assert.equal(
+    readModelCatalog(scopeA),
+    undefined,
+    'Proxy dir A MUST NOT reuse dir B snapshot after failure',
+  );
+
+  // 4. Submitting on dir A MUST force refresh=true and stay blocked while dir A fails
+  activePhase = 'fail-a';
+  const callsBeforeSubmitA = calls.length;
+  await assert.rejects(
+    () =>
+      validateTargetModelSubmission({
+        settings: {},
+        provider: { id: 'proxy-shared-r6-7' },
+        allowModelFallback: true,
+        explicit: { model: false, effort: false, serviceTier: false },
+        isEn: true,
+        loadCatalog: () => loadModelCatalog(cache, scopeA),
+      }),
+    /failed to load|verify/i,
+  );
+  assert.deepEqual(
+    calls.slice(callsBeforeSubmitA),
+    [{ refresh: true, phase: 'fail-a' }],
+    'Proxy dir A submission MUST force refresh=true instead of reusing dir B cache',
+  );
+  assert.equal(hasCatalogVerificationFailure(cache, scopeA), true);
+
+  // 5. Dir A recovers only after its own authoritative refresh succeeds
+  activePhase = 'recover-a';
+  const freshA = await refreshModelCatalog(cache, scopeA);
+  assert.deepEqual(
+    freshA.models.map((m) => m.id),
+    ['proxy-a-fresh'],
+  );
+  assert.equal(hasCatalogVerificationFailure(cache, scopeA), false);
+  const validatedA = await validateTargetModelSubmission({
+    settings: {},
+    provider: { id: 'proxy-shared-r6-7' },
+    allowModelFallback: true,
+    explicit: { model: false, effort: false, serviceTier: false },
+    isEn: true,
+    loadCatalog: () => loadModelCatalog(cache, scopeA),
+  });
+  assert.deepEqual(validatedA, { model: 'proxy-a-fresh' });
+
+  // 6. Proxy reply scopes (sessionId A vs sessionId B) are also strictly isolated
+  const replyA = {
+    client,
+    deviceId: 'dev-r6-7',
+    agent: 'codex' as const,
+    providerId: 'proxy-shared-r6-7',
+    sessionId: 'proxy-sess-a',
+    cwd: '/proxy-repo-a',
+    proxy: true,
+  };
+  const replyB = {
+    client,
+    deviceId: 'dev-r6-7',
+    agent: 'codex' as const,
+    providerId: 'proxy-shared-r6-7',
+    sessionId: 'proxy-sess-b',
+    cwd: '/proxy-repo-a',
+    proxy: true,
+  };
+  assert.notDeepEqual(catalogScopeKey(replyA), catalogScopeKey(replyB));
+  activePhase = 'reply-a-fail';
+  await assert.rejects(() => refreshModelCatalog(cache, replyA), /502 proxy session-a failed/);
+  activePhase = 'reply-b-fresh';
+  await refreshModelCatalog(cache, replyB);
+  assert.equal(
+    hasCatalogVerificationFailure(cache, replyA),
+    true,
+    'Successful proxy refresh on session B MUST NOT clear failure on session A',
+  );
+  assert.equal(readModelCatalog(replyA), undefined);
+  activePhase = 'reply-a-recover';
+  await refreshModelCatalog(cache, replyA);
+  assert.equal(hasCatalogVerificationFailure(cache, replyA), false);
+});
+
+test('R6-8(a): Real Daemon ProviderStore and HTTP /api/providers/:id/models never synthesize missing defaultModel on empty, mismatched, or 502 upstream while blocking Web implicit submission', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-r6-8a-'));
+  let upstreamMode: 'empty' | 'other-only' | 'fail-502' | 'contains-default' = 'empty';
+  const upstreamServer = createServer((_req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (upstreamMode === 'fail-502') {
+      res.statusCode = 502;
+      res.end(JSON.stringify({ error: 'upstream bad gateway' }));
+      return;
+    }
+    if (upstreamMode === 'empty') {
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    if (upstreamMode === 'other-only') {
+      res.end(JSON.stringify({ data: [{ id: 'other-m' }] }));
+      return;
+    }
+    res.end(JSON.stringify({ data: [{ id: 'other-m' }, { id: 'M' }] }));
+  });
+  await new Promise<void>((done) => upstreamServer.listen(0, '127.0.0.1', done));
+  const addr = upstreamServer.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const upstreamBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+  const stateDir = join(root, 'state');
+  const providers = new ProviderStore(stateDir, {});
+  providers.upsert({
+    id: 'http-proxy-m',
+    label: 'HTTP Proxy With Default M',
+    wireApi: 'openai-responses',
+    baseUrl: upstreamBaseUrl,
+    defaultModel: 'M',
+  });
+  providers.registerExtension('r6-8-ext', {
+    providers: [
+      {
+        id: 'ext-proxy-m',
+        label: 'Ext Proxy With Default M',
+        wireApi: 'openai-responses',
+        baseUrl: upstreamBaseUrl,
+        defaultModel: 'M',
+        listModels: async () => {
+          if (upstreamMode === 'fail-502') {
+            throw new PierError('model_catalog_unavailable', 'extension upstream 502', 502);
+          }
+          if (upstreamMode === 'empty') return [];
+          if (upstreamMode === 'other-only') return [{ id: 'other-m', name: 'Other M' }];
+          return [
+            { id: 'other-m', name: 'Other M' },
+            { id: 'M', name: 'Configured M' },
+          ];
+        },
+      },
+    ],
+  });
+  providers.upsert({
+    id: 'static-custom-proxy',
+    label: 'Static Custom Proxy',
+    wireApi: 'openai-responses',
+    baseUrl: 'http://127.0.0.1:1/v1',
+    defaultModel: 'static-1',
+    models: ['static-1', 'static-2'],
+  });
+
+  const journal = new SendJournal(stateDir);
+  const app = buildServer({
+    providers,
+    journal,
+    service: new PierService([], () => true),
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl, token: journal.token });
+
+  t.after(async () => {
+    await app.close();
+    journal.close();
+    await providers.close();
+    await new Promise<void>((done) => upstreamServer.close(() => done()));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  for (const providerId of ['http-proxy-m', 'ext-proxy-m'] as const) {
+    // 1. Upstream returns empty [] -> Daemon MUST NOT synthesize defaultModel='M', Web blocks submission
+    upstreamMode = 'empty';
+    const emptyDirect = await providers.replyModels(providerId, { refresh: true });
+    assert.deepEqual(emptyDirect.models, []);
+    assert.equal(emptyDirect.current, undefined);
+    const emptyHttp = await client.providerModels(providerId, { refresh: true });
+    assert.deepEqual(emptyHttp.models, []);
+    assert.equal(emptyHttp.current, undefined);
+    await assert.rejects(
+      () =>
+        validateTargetModelSubmission({
+          settings: {},
+          provider: { id: providerId, defaultModel: 'M' },
+          allowModelFallback: true,
+          explicit: { model: false, effort: false, serviceTier: false },
+          isEn: true,
+          loadCatalog: () => client.providerModels(providerId, { refresh: true }),
+        }),
+      /No models|manually/i,
+    );
+
+    // 2. Upstream returns only [other-m] -> Daemon MUST NOT synthesize 'M' or mark other-m default, Web blocks implicit submission
+    upstreamMode = 'other-only';
+    const otherHttp = await client.providerModels(providerId, { refresh: true });
+    assert.deepEqual(
+      otherHttp.models.map((m) => m.id),
+      ['other-m'],
+    );
+    assert.equal(otherHttp.models[0]?.isDefault, undefined);
+    assert.equal(otherHttp.current, undefined);
+    await assert.rejects(
+      () =>
+        validateTargetModelSubmission({
+          settings: {},
+          provider: { id: providerId, defaultModel: 'M' },
+          allowModelFallback: true,
+          explicit: { model: false, effort: false, serviceTier: false },
+          isEn: true,
+          loadCatalog: () => client.providerModels(providerId, { refresh: true }),
+        }),
+      /No models|manually/i,
+    );
+    await assert.rejects(
+      () =>
+        validateTargetModelSubmission({
+          settings: { model: 'M' },
+          provider: { id: providerId, defaultModel: 'M' },
+          allowModelFallback: false,
+          explicit: { model: false, effort: false, serviceTier: false },
+          isEn: true,
+          loadCatalog: () => client.providerModels(providerId, { refresh: true }),
+        }),
+      /No models|manually/i,
+    );
+
+    // 3. Upstream probe fails with 502 -> Daemon MUST throw model_catalog_unavailable (NEVER synthesize 'M'), Web blocks submission
+    upstreamMode = 'fail-502';
+    await assert.rejects(
+      () => providers.replyModels(providerId, { refresh: true }),
+      (err: unknown) => err instanceof PierError && err.code === 'model_catalog_unavailable',
+    );
+    await assert.rejects(
+      () => client.providerModels(providerId, { refresh: true }),
+      /model_catalog_unavailable|无法读取上游模型列表|502/,
+    );
+    await assert.rejects(
+      () =>
+        validateTargetModelSubmission({
+          settings: {},
+          provider: { id: providerId, defaultModel: 'M' },
+          allowModelFallback: true,
+          explicit: { model: false, effort: false, serviceTier: false },
+          isEn: true,
+          loadCatalog: () => client.providerModels(providerId, { refresh: true }),
+        }),
+      /failed to load|verify/i,
+    );
+
+    // Explicit manual custom model remains allowed even when upstream is 502
+    const manualAllowed = await validateTargetModelSubmission({
+      settings: { model: 'manual-override-m' },
+      provider: { id: providerId, defaultModel: 'M' },
+      allowModelFallback: false,
+      explicit: { model: true, effort: false, serviceTier: false },
+      isEn: true,
+      loadCatalog: () => client.providerModels(providerId, { refresh: true }),
+    });
+    assert.deepEqual(manualAllowed, { model: 'manual-override-m' });
+
+    // 4. Upstream returns [other-m, M] -> Daemon marks M isDefault=true and Web allows M
+    upstreamMode = 'contains-default';
+    const okHttp = await client.providerModels(providerId, { refresh: true });
+    assert.deepEqual(
+      okHttp.models.map((m) => ({ id: m.id, isDefault: Boolean(m.isDefault) })),
+      [
+        { id: 'other-m', isDefault: false },
+        { id: 'M', isDefault: true },
+      ],
+    );
+    assert.deepEqual(okHttp.current, { model: 'M' });
+    const okValidated = await validateTargetModelSubmission({
+      settings: {},
+      provider: { id: providerId, defaultModel: 'M' },
+      allowModelFallback: true,
+      explicit: { model: false, effort: false, serviceTier: false },
+      isEn: true,
+      loadCatalog: () => client.providerModels(providerId, { refresh: true }),
+    });
+    assert.deepEqual(okValidated, { model: 'M' });
+  }
+
+  // Pure static custom proxy (explicit models[], no extension listModels) remains readable when upstream is unreachable
+  const staticRes = await client.providerModels('static-custom-proxy');
+  assert.deepEqual(
+    staticRes.models.map((m) => m.id),
+    ['static-1', 'static-2'],
+  );
+  assert.equal(staticRes.models[0]?.isDefault, true);
+  assert.deepEqual(staticRes.current, { model: 'static-1' });
+});
+
+test('R6-8(b): Armed Fork with explicitModel=false keeps explicitModel=false when clicking reasoning effort (Default or tier) or speed tier and blocks submission when catalog fails', async () => {
+  const proxyProvider = {
+    id: 'proxy-fork-r6-8b',
+    label: 'Proxy Fork',
+    mode: 'proxy' as const,
+    defaultModel: 'M',
+    hasCredentials: true,
+  };
+  const armedImplicitFork: ComposerForkPlan = {
+    provider: proxyProvider,
+    model: 'M',
+    explicitModel: false,
+  };
+
+  // 1. Clicking Effort "Default" carries original implicit model 'M' -> explicitModel MUST remain false
+  const afterDefaultEffortClick = applyPendingForkModelChange(
+    armedImplicitFork,
+    buildEffortSelectionSettings({ model: armedImplicitFork.model }),
+  );
+  assert.equal(afterDefaultEffortClick.model, 'M');
+  assert.equal(afterDefaultEffortClick.effort, undefined);
+  assert.equal(
+    afterDefaultEffortClick.explicitModel,
+    false,
+    'Clicking Effort "Default" on an implicit armed Fork MUST NOT flip explicitModel to true',
+  );
+
+  // 2. Clicking Effort "high" carries original implicit model 'M' -> explicitModel MUST remain false
+  const afterHighEffortClick = applyPendingForkModelChange(
+    afterDefaultEffortClick,
+    buildEffortSelectionSettings({ model: afterDefaultEffortClick.model }, 'high'),
+  );
+  assert.equal(afterHighEffortClick.model, 'M');
+  assert.equal(afterHighEffortClick.effort, 'high');
+  assert.equal(
+    afterHighEffortClick.explicitModel,
+    false,
+    'Clicking a specific effort tier on an implicit armed Fork MUST NOT flip explicitModel to true',
+  );
+
+  // 3. Clicking back to Effort "Default" after setting "high" keeps explicitModel=false
+  const afterRevertingEffort = applyPendingForkModelChange(
+    afterHighEffortClick,
+    buildEffortSelectionSettings({
+      model: afterHighEffortClick.model,
+      effort: afterHighEffortClick.effort,
+    }),
+  );
+  assert.equal(afterRevertingEffort.model, 'M');
+  assert.equal(afterRevertingEffort.effort, undefined);
+  assert.equal(afterRevertingEffort.explicitModel, false);
+
+  // 4. Clicking a speed/serviceTier pill also keeps explicitModel=false
+  const afterFastTierClick = applyPendingForkModelChange(
+    armedImplicitFork,
+    buildServiceTierSelectionSettings({ model: armedImplicitFork.model }, 'fast'),
+  );
+  assert.equal(afterFastTierClick.model, 'M');
+  assert.equal(afterFastTierClick.serviceTier, 'fast');
+  assert.equal(afterFastTierClick.explicitModel, false);
+
+  // 5. Armed Fork with no model (relying on catalog implicit default): clicking effort/tier NEVER injects a model
+  const armedNoModelFork: ComposerForkPlan = {
+    provider: { ...proxyProvider, defaultModel: undefined },
+    model: undefined,
+    explicitModel: false,
+  };
+  const noModelEffortSettings = buildEffortSelectionSettings(undefined, 'high');
+  assert.deepEqual(noModelEffortSettings, { effort: 'high' });
+  const afterNoModelEffort = applyPendingForkModelChange(armedNoModelFork, noModelEffortSettings);
+  assert.equal(afterNoModelEffort.model, undefined);
+  assert.equal(afterNoModelEffort.effort, 'high');
+  assert.equal(afterNoModelEffort.explicitModel, false);
+
+  // 6. Verify submission validation (matching useComposerFork.ts) BLOCKS all implicit plans when catalog fails!
+  for (const plan of [
+    afterDefaultEffortClick,
+    afterHighEffortClick,
+    afterRevertingEffort,
+    afterFastTierClick,
+    afterNoModelEffort,
+  ]) {
+    await assert.rejects(
+      () =>
+        validateTargetModelSubmission({
+          settings: {
+            model: !plan.explicitModel ? undefined : plan.model,
+            effort: plan.effort,
+            serviceTier: plan.serviceTier,
+          },
+          provider: plan.provider,
+          allowModelFallback: !plan.explicitModel,
+          explicit: {
+            model: Boolean(plan.explicitModel),
+            effort: Boolean(plan.effort),
+            serviceTier: Boolean(plan.serviceTier),
+          },
+          isEn: true,
+          loadCatalog: async () => {
+            throw new Error('502 catalog unavailable');
+          },
+        }),
+      /failed to load|verify/i,
+    );
+  }
+
+  // 7. Selecting a DIFFERENT model flips explicitModel to true; clearing model resets explicitModel to false
+  const afterExplicitModelPick = applyPendingForkModelChange(afterHighEffortClick, {
+    model: 'M2',
+    effort: 'high',
+  });
+  assert.equal(afterExplicitModelPick.model, 'M2');
+  assert.equal(afterExplicitModelPick.explicitModel, true);
+
+  // Subsequent effort click on an ALREADY explicit model preserves explicitModel=true
+  const afterEffortOnExplicit = applyPendingForkModelChange(
+    afterExplicitModelPick,
+    buildEffortSelectionSettings(
+      { model: afterExplicitModelPick.model, effort: afterExplicitModelPick.effort },
+      'low',
+    ),
+  );
+  assert.equal(afterEffortOnExplicit.model, 'M2');
+  assert.equal(afterEffortOnExplicit.effort, 'low');
+  assert.equal(afterEffortOnExplicit.explicitModel, true);
+
+  // Clearing settings resets explicitModel to false
+  const afterReset = applyPendingForkModelChange(afterEffortOnExplicit, undefined);
+  assert.equal(afterReset.model, undefined);
+  assert.equal(afterReset.explicitModel, false);
 });

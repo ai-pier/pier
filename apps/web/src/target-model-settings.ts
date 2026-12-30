@@ -32,6 +32,36 @@ export function normalizeTargetModelSettings(settings?: ReplySettings): ReplySet
   };
 }
 
+/**
+ * Build updated settings when clicking a reasoning effort pill without ever injecting an
+ * implicit default model into `model` (only preserving an existing `modelValue.model`).
+ */
+export function buildEffortSelectionSettings(
+  modelValue: ReplySettings | undefined,
+  effort?: string,
+): ReplySettings | undefined {
+  return normalizeTargetModelSettings({
+    model: modelValue?.model,
+    effort,
+    serviceTier: modelValue?.serviceTier,
+  });
+}
+
+/**
+ * Build updated settings when clicking a speed/service-tier pill without ever injecting an
+ * implicit default model into `model` (only preserving an existing `modelValue.model`).
+ */
+export function buildServiceTierSelectionSettings(
+  modelValue: ReplySettings | undefined,
+  serviceTier?: string,
+): ReplySettings | undefined {
+  return normalizeTargetModelSettings({
+    model: modelValue?.model,
+    effort: modelValue?.effort,
+    serviceTier,
+  });
+}
+
 export function resolveModelChangeSettings(
   previous: ReplySettings | undefined,
   nextModel: ReplyModel,

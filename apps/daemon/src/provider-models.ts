@@ -10,6 +10,7 @@ import {
   normalizeReplyEfforts,
   normalizeServiceTierId,
   type EffortKind,
+  type ModelCatalogRead,
   type ReplyEffort,
   type ReplyModel,
   type ReplyModels,
@@ -242,12 +243,49 @@ export async function resolveSanitizedProxyReplySettings(input: {
   return sanitizeProxyReplySettings(catalog, input.settings, input.fallbackModel);
 }
 
+export interface AssembleProviderModelsOptions {
+  /**
+   * When true (default), `upstream` comes from authoritative live discovery (extension
+   * `listModels` or HTTP `/models` probe). Unlisted `provider.defaultModel`, `provider.models`,
+   * and `currentModel` are NEVER synthesized into `models`.
+   */
+  authoritativeUpstream?: boolean;
+}
+
+export function applyProviderCatalogCurrent(
+  catalog: ReplyModels,
+  defaultModel: string | undefined,
+  currentModel?: string,
+  currentEffort?: string,
+): ReplyModels {
+  const configuredDefault = defaultModel?.trim() || undefined;
+  const activeModel =
+    currentModel ??
+    (configuredDefault && findReplyModel(catalog.models, configuredDefault)
+      ? configuredDefault
+      : undefined);
+  const validCurrentEffort = resolveValidProviderEffort(catalog, activeModel, currentEffort);
+  const { current: _previous, ...rest } = catalog;
+  return activeModel
+    ? {
+        ...rest,
+        current: {
+          model: activeModel,
+          ...(validCurrentEffort && { effort: validCurrentEffort }),
+        },
+      }
+    : rest;
+}
+
 export function assembleProviderModels(
   provider: { defaultModel?: string; models?: readonly string[] },
   upstream: readonly ProviderCatalogModel[],
   currentModel?: string,
   currentEffort?: string,
+  options?: AssembleProviderModelsOptions,
 ): ReplyModels {
+  const authoritative = options?.authoritativeUpstream ?? true;
+  const configuredDefault = provider.defaultModel?.trim() || undefined;
   const merged = new Map<string, ReplyModel>();
   const add = (input: ProviderCatalogModel) => {
     const id = input.id.trim();
@@ -273,18 +311,19 @@ export function assembleProviderModels(
       ...(serviceTiers && { serviceTiers }),
       ...(defaultServiceTier && { defaultServiceTier }),
       acceptsImages: input.acceptsImages ?? true,
-      ...(provider.defaultModel === id && { isDefault: true }),
+      ...(configuredDefault === id && { isDefault: true }),
     });
   };
   for (const model of upstream) add(model);
-  if (provider.defaultModel) add({ id: provider.defaultModel });
-  for (const model of provider.models ?? []) add({ id: model });
-  if (currentModel) add({ id: currentModel });
+  if (!authoritative) {
+    for (const model of provider.models ?? []) add({ id: model });
+  }
   const models = [...merged.values()];
-  if (models.length && !models.some((model) => model.isDefault)) models[0].isDefault = true;
+  if (!configuredDefault && models.length && !models.some((model) => model.isDefault)) {
+    models[0].isDefault = true;
+  }
   const hasEffort = models.some((model) => model.efforts.length > 0);
   const hasServiceTier = models.some((model) => (model.serviceTiers?.length ?? 0) > 0);
-  const active = currentModel ?? provider.defaultModel;
   const catalog: ReplyModels = {
     models,
     controls: {
@@ -293,16 +332,7 @@ export function assembleProviderModels(
       ...(hasServiceTier && { serviceTier: true }),
     },
   };
-  const validCurrentEffort = resolveValidProviderEffort(catalog, active, currentEffort);
-  return {
-    ...catalog,
-    ...(active && {
-      current: {
-        model: active,
-        ...(validCurrentEffort && { effort: validCurrentEffort }),
-      },
-    }),
-  };
+  return applyProviderCatalogCurrent(catalog, configuredDefault, currentModel, currentEffort);
 }
 
 function safeStatMtimeNs(path: string | undefined): string {
@@ -358,4 +388,61 @@ export function providerCatalogScope(
     JSON.stringify(source.models ?? []),
     JSON.stringify(headerEntries),
   ];
+}
+
+export async function readProviderModelCatalog(input: {
+  entry: {
+    wireApi: string;
+    baseUrl: string;
+    defaultModel?: string;
+    models?: string[];
+    publicHeaders?: Readonly<Record<string, string>>;
+  };
+  file: string;
+  extScope?: ProviderCatalogExtensionScope;
+  credDigest: string;
+  principalId?: string;
+  hasExtensionListModels: boolean;
+  catalog?: ModelCatalogRead;
+  bypassSharedCatalog: boolean;
+  currentModel?: string;
+  currentEffort?: string;
+  load: () => Promise<ReplyModels>;
+}): Promise<ReplyModels> {
+  const staticFallback = !input.hasExtensionListModels && Boolean(input.entry.models?.length);
+  const run = async (task: () => Promise<ReplyModels>) => {
+    try {
+      return await task();
+    } catch (error) {
+      if (
+        staticFallback &&
+        error instanceof PierError &&
+        error.code === 'model_catalog_unavailable'
+      ) {
+        return assembleProviderModels(input.entry, [], input.currentModel, input.currentEffort, {
+          authoritativeUpstream: false,
+        });
+      }
+      throw error;
+    }
+  };
+  if (!input.catalog || input.bypassSharedCatalog) return run(input.load);
+  const data = await run(() =>
+    input.catalog!(
+      providerCatalogScope(
+        input.entry,
+        input.file,
+        input.extScope,
+        input.credDigest,
+        input.principalId,
+      ),
+      input.load,
+    ),
+  );
+  return applyProviderCatalogCurrent(
+    data,
+    input.entry.defaultModel,
+    input.currentModel,
+    input.currentEffort,
+  );
 }

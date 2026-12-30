@@ -401,11 +401,11 @@ export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
 
 export function useWarmModelCatalog(scope: Scope, enabled: boolean) {
   const cache = useQueryClient();
-  const { client, deviceId, agent, providerId, cwd, proxy } = scope;
+  const { client, deviceId, agent, providerId, sessionId, cwd, proxy } = scope;
   useEffect(() => {
     if (!enabled) return;
     const run = () => {
-      const currentScope = { client, deviceId, agent, providerId, cwd, proxy };
+      const currentScope = { client, deviceId, agent, providerId, sessionId, cwd, proxy };
       const { options, invalidatedAfter } = modelCatalogOptions(currentScope, cache);
       if (shouldPrefetchModelCatalog(cache, currentScope, options.queryKey, invalidatedAfter())) {
         void cache.prefetchQuery(options);
@@ -421,7 +421,7 @@ export function useWarmModelCatalog(scope: Scope, enabled: boolean) {
       clearTimeout(debounce);
       if (idle !== undefined) cancelIdleCallback(idle);
     };
-  }, [cache, enabled, client, deviceId, agent, providerId, cwd, proxy]);
+  }, [cache, enabled, client, deviceId, agent, providerId, sessionId, cwd, proxy]);
 }
 
 export function forgetProviderModelCatalog(
