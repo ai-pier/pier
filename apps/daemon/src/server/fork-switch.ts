@@ -58,6 +58,7 @@ export async function executeCrossRuntimeFork(input: {
   text: string | undefined;
   images: ReplyImage[] | undefined;
   effectiveSettings: ReplySettings | undefined;
+  explicitEffort?: boolean;
   inheritedPierMcp: PierMcpAccess | undefined;
   permissionMode: string | undefined;
   effectiveMaxPermissionMode: string | undefined;
@@ -77,6 +78,7 @@ export async function executeCrossRuntimeFork(input: {
     text,
     images,
     effectiveSettings,
+    explicitEffort,
     inheritedPierMcp,
     permissionMode,
     effectiveMaxPermissionMode,
@@ -117,6 +119,7 @@ export async function executeCrossRuntimeFork(input: {
       ...(inheritedPierMcp && { pierMcp: inheritedPierMcp }),
       ...(images?.length && { images }),
       ...(effectiveSettings && { settings: effectiveSettings }),
+      ...(explicitEffort !== undefined && { explicitEffort }),
       ...(effectiveMaxPermissionMode && { maxPermissionMode: effectiveMaxPermissionMode }),
       ...(isolation && { isolation }),
       sourceSessionId: sourceId,

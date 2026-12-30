@@ -99,12 +99,6 @@ function writeSessionStorageMap(data: Map<string, SerializedFailedDraftAttachmen
   }
 }
 
-function touchLruEntry<V>(map: Map<string, V>, key: string, value: V): string[] {
-  map.delete(key);
-  map.set(key, value);
-  return trimMapLru(map);
-}
-
 /**
  * Load recoverable failed draft attachments for a specific composer scope.
  * Never returns ready/uploaded attachment payloads; every entry has status `'error'`.
@@ -139,6 +133,65 @@ export function loadFailedDraftAttachments(scopeKey: string): StoredFailedDraftA
   return [...merged.values()];
 }
 
+function commitSynchronizedLru(
+  persisted: Map<string, SerializedFailedDraftAttachment[]>,
+  touchedScope?: string,
+  touchedMemoryMap?: Map<string, StoredFailedDraftAttachment>,
+): void {
+  if (touchedScope !== undefined) {
+    if (touchedMemoryMap && touchedMemoryMap.size > 0) {
+      memoryStore.delete(touchedScope);
+      memoryStore.set(touchedScope, touchedMemoryMap);
+    } else if (touchedMemoryMap && touchedMemoryMap.size === 0) {
+      memoryStore.delete(touchedScope);
+    }
+  }
+
+  // Single authoritative ordered key list: start from persisted order (when available),
+  // append any memory-only scopes, and if touchedScope is still present ensure it sits at MRU tail.
+  const orderedKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const key of persisted.keys()) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      orderedKeys.push(key);
+    }
+  }
+  for (const key of memoryStore.keys()) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      orderedKeys.push(key);
+    }
+  }
+  if (
+    touchedScope !== undefined &&
+    (persisted.has(touchedScope) || memoryStore.has(touchedScope))
+  ) {
+    const idx = orderedKeys.indexOf(touchedScope);
+    if (idx !== -1) orderedKeys.splice(idx, 1);
+    orderedKeys.push(touchedScope);
+  }
+
+  const keptKeys = orderedKeys.slice(-FAILED_DRAFT_ATTACHMENTS_MAX_SCOPES);
+  const keptSet = new Set(keptKeys);
+
+  // Rebuild both memoryStore and persisted in the exact same LRU order and key set.
+  const nextMemory = new Map<string, Map<string, StoredFailedDraftAttachment>>();
+  const nextPersisted = new Map<string, SerializedFailedDraftAttachment[]>();
+  for (const key of keptKeys) {
+    const memEntry = memoryStore.get(key);
+    if (memEntry && memEntry.size > 0) nextMemory.set(key, memEntry);
+    const storedEntry = persisted.get(key);
+    if (storedEntry && storedEntry.length > 0) nextPersisted.set(key, storedEntry);
+  }
+
+  memoryStore.clear();
+  for (const [key, val] of nextMemory) {
+    if (keptSet.has(key)) memoryStore.set(key, val);
+  }
+  writeSessionStorageMap(nextPersisted);
+}
+
 /**
  * Persist a failed attachment entry for its composer scope so switching sessions
  * (S -> T -> S) or reloading preserves the file name, error reason, and retry handle
@@ -159,7 +212,6 @@ export function saveFailedDraftAttachment(
     error: item.error ?? '',
   };
 
-  // Update persisted LRU map first (single source of truth for recency order).
   const persisted = readSessionStorageMap();
   const nextList = (persisted.get(scopeKey) ?? []).filter((entry) => entry.key !== item.key);
   nextList.push({
@@ -169,47 +221,36 @@ export function saveFailedDraftAttachment(
     mediaType: errorItem.mediaType,
     error: errorItem.error ?? '',
   });
-  const boundedList = nextList.slice(-attachmentLimits.maxFilesPerMessage);
-  const evictedFromStorage = touchLruEntry(persisted, scopeKey, boundedList);
+  persisted.delete(scopeKey);
+  persisted.set(scopeKey, nextList.slice(-attachmentLimits.maxFilesPerMessage));
 
-  let scopeMap = memoryStore.get(scopeKey);
-  if (!scopeMap) {
-    scopeMap = new Map();
-  }
+  const scopeMap = memoryStore.get(scopeKey) ?? new Map<string, StoredFailedDraftAttachment>();
   scopeMap.set(item.key, { item: errorItem, file });
   while (scopeMap.size > attachmentLimits.maxFilesPerMessage) {
     const oldest = scopeMap.keys().next().value;
     if (oldest === undefined) break;
     scopeMap.delete(oldest);
   }
-  const evictedFromMemory = touchLruEntry(memoryStore, scopeKey, scopeMap);
 
-  // Keep memory and storage eviction sets strictly synchronized so merged scopes never exceed cap.
-  for (const evictedScope of evictedFromStorage) {
-    memoryStore.delete(evictedScope);
-  }
-  for (const evictedScope of evictedFromMemory) {
-    persisted.delete(evictedScope);
-  }
-  writeSessionStorageMap(persisted);
+  commitSynchronizedLru(persisted, scopeKey, scopeMap);
 }
 
 export function removeFailedDraftAttachment(scopeKey: string, key: string): void {
   const scopeMap = memoryStore.get(scopeKey);
   if (scopeMap) {
     scopeMap.delete(key);
-    if (scopeMap.size === 0) memoryStore.delete(scopeKey);
   }
   const persisted = readSessionStorageMap();
   const current = persisted.get(scopeKey);
-  if (!current) return;
-  const next = current.filter((entry) => entry.key !== key);
-  if (next.length === 0) {
+  if (current) {
+    const next = current.filter((entry) => entry.key !== key);
     persisted.delete(scopeKey);
-  } else {
-    touchLruEntry(persisted, scopeKey, next);
+    if (next.length > 0) {
+      persisted.set(scopeKey, next);
+    }
   }
-  writeSessionStorageMap(persisted);
+  if (!scopeMap && !current) return;
+  commitSynchronizedLru(persisted, scopeKey, scopeMap);
 }
 
 export function clearFailedDraftAttachments(scopeKey: string): void {
@@ -217,7 +258,7 @@ export function clearFailedDraftAttachments(scopeKey: string): void {
   const persisted = readSessionStorageMap();
   if (!persisted.has(scopeKey)) return;
   persisted.delete(scopeKey);
-  writeSessionStorageMap(persisted);
+  commitSynchronizedLru(persisted);
 }
 
 export function resetFailedDraftAttachmentsForTests(): void {

@@ -73,14 +73,18 @@ import {
   settleHabitLearningPostgres,
 } from './store-native-groups.ts';
 import {
+  claimDirectoryCallPostgres,
   countRecentPairSentCallsPostgres,
   createExternalCoordinatorPostgres,
   deleteExternalCoordinatorPostgres,
   getDirectoryCallByRequestIdPostgres,
+  getDirectoryCallClaimPostgres,
   getExternalCoordinatorPostgres,
   listDirectoryCallsPostgres,
   listExternalCoordinatorsPostgres,
   recordDirectoryCallPostgres,
+  releaseDirectoryCallClaimPostgres,
+  settleDirectoryCallClaimPostgres,
   updateExternalCoordinatorPostgres,
 } from './store-directory.ts';
 import {
@@ -1073,6 +1077,30 @@ export class PostgresMattersStore
   async getDirectoryCallByRequestId(requestId: string): Promise<DirectoryCallAudit | undefined> {
     this.ensureOpen();
     return getDirectoryCallByRequestIdPostgres(this.db, this.tables, requestId);
+  }
+
+  async claimDirectoryCall(input: {
+    requestId: string;
+    directoryId: string;
+    requestFingerprint: string;
+  }) {
+    this.ensureOpen();
+    return claimDirectoryCallPostgres(this.db, this.tables, input);
+  }
+
+  async getDirectoryCallClaim(requestId: string) {
+    this.ensureOpen();
+    return getDirectoryCallClaimPostgres(this.db, this.tables, requestId);
+  }
+
+  async settleDirectoryCallClaim(requestId: string): Promise<void> {
+    this.ensureOpen();
+    await settleDirectoryCallClaimPostgres(this.db, this.tables, requestId);
+  }
+
+  async releaseDirectoryCallClaim(requestId: string): Promise<void> {
+    this.ensureOpen();
+    await releaseDirectoryCallClaimPostgres(this.db, this.tables, requestId);
   }
 
   async listDirectoryCalls(filter?: ListDirectoryCallsFilter): Promise<DirectoryCallAudit[]> {

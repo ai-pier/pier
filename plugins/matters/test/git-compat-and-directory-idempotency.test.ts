@@ -4,7 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import Fastify from 'fastify';
 import { PGlite } from '@electric-sql/pglite';
 import { PierError, type Adapter, type NativeSession, type ReplySettings } from '@ai-pier/core';
@@ -119,6 +121,7 @@ class ReplayMockAdapter implements Adapter {
   readonly supportsDisallowedTools = true;
   readonly sessions = new Map<string, NativeSession>();
   readonly sent: Array<{ nativeId: string; text: string; settings?: ReplySettings }> = [];
+  sendDelayMs = 0;
 
   seed(nativeId: string, cwd: string, title: string) {
     this.sessions.set(nativeId, {
@@ -143,6 +146,7 @@ class ReplayMockAdapter implements Adapter {
   }
   async send(nativeId: string, text: string, _images?: unknown, settings?: ReplySettings) {
     await this.lookup(nativeId);
+    if (this.sendDelayMs > 0) await delay(this.sendDelayMs);
     this.sent.push({ nativeId, text, settings });
     return { nativeId, turnId: `turn-${this.sent.length}` };
   }
@@ -345,6 +349,48 @@ for (const backend of ['sqlite', 'postgres'] as const) {
         1,
         'Conflicting requestId must never append extra dirty audit rows',
       );
+
+      // 4. P1-2: In-flight race — while valid request is mid-delivery, a concurrent same-requestId
+      //    self-call must be rejected with 409 request_conflict (0 blocked_loop overwrite),
+      //    and the original valid request completes 200 with its 'sent' audit intact!
+      await store.updateExternalCoordinator(entry.id, { enabled: true });
+      const inflightRequestId = randomUUID();
+      adapter.sendDelayMs = 120;
+      const validInflightPromise = pluginApp.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: 'Valid in-flight call',
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: inflightRequestId,
+        },
+      });
+      await delay(25);
+      const racingSelfCallRes = await pluginApp2.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: 'Racing self-call with same requestId',
+          fromSessionId: targetSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: inflightRequestId,
+        },
+      });
+      const validInflightRes = await validInflightPromise;
+      adapter.sendDelayMs = 0;
+
+      assert.equal(racingSelfCallRes.statusCode, 409);
+      assert.equal(
+        (racingSelfCallRes.json() as { error: { code: string } }).error.code,
+        'request_conflict',
+      );
+      assert.equal(validInflightRes.statusCode, 200);
+      const inflightAudits = (await store.listDirectoryCalls({ directoryId: entry.id })).filter(
+        (c) => c.requestId === inflightRequestId,
+      );
+      assert.equal(inflightAudits.length, 1);
+      assert.equal(inflightAudits[0]?.status, 'sent');
     } finally {
       await pluginApp2.close();
       await pluginApp.close();
@@ -357,3 +403,88 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     }
   });
 }
+
+test('P1-3: SQLite legacy upgrade deduplicating [failed, sent] with same request_id preserves sent row', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-qa2-d002-sqlite-dedup-'));
+  const dbPath = join(dir, 'matters.sqlite');
+  const sharedRequestId = randomUUID();
+  try {
+    // Seed a legacy SQLite DB without unique index containing [failed (earlier), sent (later)].
+    const legacyDb = new DatabaseSync(dbPath);
+    try {
+      legacyDb.exec(`
+        CREATE TABLE matter_directory_calls (
+          id TEXT PRIMARY KEY,
+          directory_id TEXT NOT NULL,
+          directory_name TEXT NOT NULL,
+          from_session_id TEXT,
+          target_session_id TEXT NOT NULL,
+          request_id TEXT NOT NULL,
+          relay_round INTEGER NOT NULL CHECK(relay_round >= 1),
+          reply_mode TEXT NOT NULL CHECK(reply_mode IN ('send-back','caller-waits','none')),
+          status TEXT NOT NULL CHECK(status IN ('sent','blocked_loop','failed')),
+          error_code TEXT,
+          message_preview TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        );
+      `);
+      legacyDb
+        .prepare(
+          `INSERT INTO matter_directory_calls
+            (id, directory_id, directory_name, from_session_id, target_session_id, request_id, relay_round, reply_mode, status, error_code, message_preview, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'call-failed-first',
+          'dir-1',
+          'Coord',
+          'codex.c1',
+          'codex.t1',
+          sharedRequestId,
+          1,
+          'caller-waits',
+          'failed',
+          'temporary_error',
+          'hello',
+          '2026-12-30T00:00:00.000Z',
+        );
+      legacyDb
+        .prepare(
+          `INSERT INTO matter_directory_calls
+            (id, directory_id, directory_name, from_session_id, target_session_id, request_id, relay_round, reply_mode, status, error_code, message_preview, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'call-sent-second',
+          'dir-1',
+          'Coord',
+          'codex.c1',
+          'codex.t1',
+          sharedRequestId,
+          1,
+          'caller-waits',
+          'sent',
+          null,
+          'hello',
+          '2026-12-30T00:00:05.000Z',
+        );
+    } finally {
+      legacyDb.close();
+    }
+
+    const upgraded = new MattersStore(dir);
+    try {
+      const kept = upgraded.getDirectoryCallByRequestId(sharedRequestId);
+      assert.ok(kept);
+      assert.equal(kept.id, 'call-sent-second');
+      assert.equal(kept.status, 'sent');
+      const all = upgraded.listDirectoryCalls({ directoryId: 'dir-1' });
+      assert.equal(all.length, 1);
+      assert.equal(all[0]?.status, 'sent');
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -162,8 +162,22 @@ export function createIsolatedSandbox(
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let terminating = false;
       let settled = false;
       let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+      let reapPollTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const isProcessGroupAlive = (): boolean => {
+        const pid = child.pid;
+        if (!useProcessGroup || typeof pid !== 'number' || pid <= 0) return false;
+        try {
+          process.kill(-pid, 0);
+          return true;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          return code !== 'ESRCH';
+        }
+      };
 
       const sendSignalToTree = (sig: NodeJS.Signals) => {
         const pid = child.pid;
@@ -201,11 +215,41 @@ export function createIsolatedSandbox(
           clearTimeout(forceKillTimer);
           forceKillTimer = undefined;
         }
+        if (reapPollTimer) {
+          clearTimeout(reapPollTimer);
+          reapPollTimer = undefined;
+        }
         signal?.removeEventListener('abort', onAbort);
         resolveResult(res);
       };
 
+      const waitForProcessGroupExit = (
+        res: {
+          status: number | null;
+          stdout: string;
+          stderr: string;
+          timedOut: boolean;
+          error?: Error;
+        },
+        deadlineMs: number,
+      ) => {
+        if (settled) return;
+        if (!isProcessGroupAlive() || Date.now() >= deadlineMs) {
+          if (isProcessGroupAlive()) {
+            sendSignalToTree('SIGKILL');
+          }
+          finish(res);
+          return;
+        }
+        reapPollTimer = setTimeout(() => {
+          reapPollTimer = undefined;
+          waitForProcessGroupExit(res, deadlineMs);
+        }, 20);
+        reapPollTimer.unref();
+      };
+
       const killChild = () => {
+        terminating = true;
         sendSignalToTree('SIGTERM');
         if (!forceKillTimer) {
           forceKillTimer = setTimeout(() => {
@@ -238,7 +282,15 @@ export function createIsolatedSandbox(
         finish({ status: null, stdout, stderr, timedOut, error });
       });
       child.on('close', (code) => {
-        finish({ status: code, stdout, stderr, timedOut });
+        const res = { status: code, stdout, stderr, timedOut };
+        // If the group leader exited quickly after SIGTERM while detached/SIGTERM-ignoring
+        // descendants are still alive in the process group, keep the SIGKILL timer active
+        // and wait until the entire process group is gone (ESRCH) before resolving.
+        if (terminating && isProcessGroupAlive()) {
+          waitForProcessGroupExit(res, Date.now() + 2000);
+          return;
+        }
+        finish(res);
       });
     });
 

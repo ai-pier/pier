@@ -124,6 +124,57 @@ test('QA1-D004: memory and sessionStorage share identical 64-scope LRU recency a
   }
 });
 
+test('P1-5: partial removal on oldest scope refreshes both memory and sessionStorage LRU so adding 65th scope keeps exactly 64 synchronized scopes', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const storage = makeMockSessionStorage();
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: { sessionStorage: storage },
+  });
+
+  try {
+    resetFailedDraftAttachmentsForTests();
+    // Oldest scope-0 has 2 failed attachments; scopes 1..63 each have 1.
+    saveFailedDraftAttachment('session:scope-0', makeFailedItem('att-0a', 'file-0a.pdf'));
+    saveFailedDraftAttachment('session:scope-0', makeFailedItem('att-0b', 'file-0b.pdf'));
+    for (let i = 1; i < FAILED_DRAFT_ATTACHMENTS_MAX_SCOPES; i += 1) {
+      saveFailedDraftAttachment(`session:scope-${i}`, makeFailedItem(`att-${i}`, `file-${i}.pdf`));
+    }
+
+    // Partially remove 1 of 2 items from oldest scope-0 -> refreshes scope-0 to MRU in BOTH layers.
+    removeFailedDraftAttachment('session:scope-0', 'att-0a');
+
+    // Add 65th scope -> BOTH memory and sessionStorage must evict scope-1 (NOT scope-0) and keep exactly 64 scopes.
+    saveFailedDraftAttachment('session:scope-64', makeFailedItem('att-64', 'file-64.pdf'));
+
+    const raw = storage.getItem('ai-pier:failed-draft-attachments:v1');
+    assert.ok(raw);
+    const persistedKeys = Object.keys(JSON.parse(raw) as Record<string, unknown[]>);
+    assert.equal(persistedKeys.length, FAILED_DRAFT_ATTACHMENTS_MAX_SCOPES);
+    assert.equal(persistedKeys.includes('session:scope-0'), true);
+    assert.equal(persistedKeys.includes('session:scope-64'), true);
+    assert.equal(persistedKeys.includes('session:scope-1'), false);
+
+    // Verify scope-0 retains its remaining item 'att-0b' and scope-1 is evicted from both layers.
+    const scope0 = loadFailedDraftAttachments('session:scope-0');
+    assert.equal(scope0.length, 1);
+    assert.equal(scope0[0]?.item.key, 'att-0b');
+    assert.equal(loadFailedDraftAttachments('session:scope-1').length, 0);
+  } finally {
+    resetFailedDraftAttachmentsForTests();
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        writable: true,
+        value: prevWindow,
+      });
+    }
+  }
+});
+
 test('QA1-D004: throwing window.sessionStorage getter degrades gracefully to in-memory store without crashing', () => {
   const prevWindow = (globalThis as { window?: unknown }).window;
   const restrictedWindow = {};

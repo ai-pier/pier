@@ -3,8 +3,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import {
   directoryLimits,
+  type ClaimDirectoryCallResult,
   type CreateExternalCoordinatorInput,
   type DirectoryCallAudit,
+  type DirectoryCallClaim,
   type ExternalCoordinatorEntry,
   type ListDirectoryCallsFilter,
   type ListExternalCoordinatorsFilter,
@@ -65,17 +67,99 @@ export function ensureDirectoryTablesSqlite(db: DatabaseSync): void {
   if (!cols.some((col) => col.name === 'request_fingerprint')) {
     db.exec('ALTER TABLE matter_directory_calls ADD COLUMN request_fingerprint TEXT');
   }
-  // Remove any legacy duplicate request_id rows (preferring the earliest 'sent' row)
-  // before enforcing database-level request_id uniqueness.
+  // Remove any legacy duplicate request_id rows (preferring 'sent' over non-sent,
+  // then earliest created_at/id to match Postgres v27 exactly) before enforcing uniqueness.
   db.exec(`
     DELETE FROM matter_directory_calls
-    WHERE rowid NOT IN (
-      SELECT MIN(rowid) FROM matter_directory_calls
-      GROUP BY request_id
+    WHERE id NOT IN (
+      SELECT id FROM (
+        SELECT id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY request_id
+                 ORDER BY CASE WHEN status = 'sent' THEN 0 ELSE 1 END, created_at ASC, id ASC
+               ) AS rn
+        FROM matter_directory_calls
+      )
+      WHERE rn = 1
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_matter_dir_calls_request_id_unique
       ON matter_directory_calls(request_id);
+    CREATE TABLE IF NOT EXISTS matter_directory_call_claims (
+      request_id TEXT PRIMARY KEY,
+      directory_id TEXT NOT NULL,
+      request_fingerprint TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('pending','settled')),
+      created_at TEXT NOT NULL
+    );
   `);
+}
+
+type DirectoryCallClaimRow = {
+  request_id: string;
+  directory_id: string;
+  request_fingerprint: string;
+  status: 'pending' | 'settled';
+  created_at: string;
+};
+
+function mapDirectoryCallClaim(row: DirectoryCallClaimRow): DirectoryCallClaim {
+  return {
+    requestId: row.request_id,
+    directoryId: row.directory_id,
+    requestFingerprint: row.request_fingerprint,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+export function claimDirectoryCallSqlite(
+  db: DatabaseSync,
+  input: { requestId: string; directoryId: string; requestFingerprint: string },
+): ClaimDirectoryCallResult {
+  const now = new Date().toISOString();
+  const inserted = db
+    .prepare(
+      `INSERT INTO matter_directory_call_claims
+        (request_id, directory_id, request_fingerprint, status, created_at)
+       VALUES (?, ?, ?, 'pending', ?)
+       ON CONFLICT(request_id) DO NOTHING
+       RETURNING *`,
+    )
+    .get(input.requestId, input.directoryId, input.requestFingerprint, now) as
+    | DirectoryCallClaimRow
+    | undefined;
+  if (inserted) {
+    return { claimed: true, claim: mapDirectoryCallClaim(inserted) };
+  }
+  const existing = db
+    .prepare('SELECT * FROM matter_directory_call_claims WHERE request_id = ?')
+    .get(input.requestId) as DirectoryCallClaimRow | undefined;
+  if (!existing) {
+    throw new PierError('request_conflict', '该请求标识正在处理中，请稍后重试。', 409);
+  }
+  return { claimed: false, existing: mapDirectoryCallClaim(existing) };
+}
+
+export function getDirectoryCallClaimSqlite(
+  db: DatabaseSync,
+  requestId: string,
+): DirectoryCallClaim | undefined {
+  const row = db
+    .prepare('SELECT * FROM matter_directory_call_claims WHERE request_id = ?')
+    .get(requestId) as DirectoryCallClaimRow | undefined;
+  return row ? mapDirectoryCallClaim(row) : undefined;
+}
+
+export function settleDirectoryCallClaimSqlite(db: DatabaseSync, requestId: string): void {
+  db.prepare("UPDATE matter_directory_call_claims SET status = 'settled' WHERE request_id = ?").run(
+    requestId,
+  );
+}
+
+export function releaseDirectoryCallClaimSqlite(db: DatabaseSync, requestId: string): void {
+  db.prepare(
+    "DELETE FROM matter_directory_call_claims WHERE request_id = ? AND status = 'pending'",
+  ).run(requestId);
 }
 
 export function listExternalCoordinatorsSqlite(

@@ -3,8 +3,10 @@ import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   directoryLimits,
+  type ClaimDirectoryCallResult,
   type CreateExternalCoordinatorInput,
   type DirectoryCallAudit,
+  type DirectoryCallClaim,
   type ExternalCoordinatorEntry,
   type ListDirectoryCallsFilter,
   type ListExternalCoordinatorsFilter,
@@ -110,6 +112,109 @@ export async function migrateDirectoryIdempotencyPostgresV27(
     `INSERT INTO ${tables.migrations} (plugin_id, version, name)
      VALUES ('matters', 27, '027_matters_directory_call_idempotency')
      ON CONFLICT (plugin_id, version) DO NOTHING`,
+  );
+}
+
+export async function migrateDirectoryCallClaimsPostgresV28(
+  tx: PluginSqlExecutor,
+  tables: PostgresMattersTables,
+): Promise<void> {
+  const applied = await tx.query(
+    `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 28`,
+  );
+  if (applied.rows.length) return;
+  await tx.query(
+    `CREATE TABLE IF NOT EXISTS ${tables.directoryCallClaims} (
+      request_id TEXT PRIMARY KEY,
+      directory_id TEXT NOT NULL,
+      request_fingerprint TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('pending','settled')),
+      created_at TEXT NOT NULL
+    )`,
+  );
+  await tx.query(
+    `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+     VALUES ('matters', 28, '028_matters_directory_call_claims')
+     ON CONFLICT (plugin_id, version) DO NOTHING`,
+  );
+}
+
+type DirectoryCallClaimRow = {
+  request_id: string;
+  directory_id: string;
+  request_fingerprint: string;
+  status: 'pending' | 'settled';
+  created_at: string;
+};
+
+function mapDirectoryCallClaim(row: DirectoryCallClaimRow): DirectoryCallClaim {
+  return {
+    requestId: row.request_id,
+    directoryId: row.directory_id,
+    requestFingerprint: row.request_fingerprint,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+export async function claimDirectoryCallPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+  input: { requestId: string; directoryId: string; requestFingerprint: string },
+): Promise<ClaimDirectoryCallResult> {
+  const now = new Date().toISOString();
+  const inserted = await db.query<DirectoryCallClaimRow>(
+    `INSERT INTO ${tables.directoryCallClaims}
+      (request_id, directory_id, request_fingerprint, status, created_at)
+     VALUES ($1, $2, $3, 'pending', $4)
+     ON CONFLICT (request_id) DO NOTHING
+     RETURNING *`,
+    [input.requestId, input.directoryId, input.requestFingerprint, now],
+  );
+  if (inserted.rows[0]) {
+    return { claimed: true, claim: mapDirectoryCallClaim(inserted.rows[0]) };
+  }
+  const existing = await db.query<DirectoryCallClaimRow>(
+    `SELECT * FROM ${tables.directoryCallClaims} WHERE request_id = $1`,
+    [input.requestId],
+  );
+  if (!existing.rows[0]) {
+    throw new PierError('request_conflict', '该请求标识正在处理中，请稍后重试。', 409);
+  }
+  return { claimed: false, existing: mapDirectoryCallClaim(existing.rows[0]) };
+}
+
+export async function getDirectoryCallClaimPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+  requestId: string,
+): Promise<DirectoryCallClaim | undefined> {
+  const res = await db.query<DirectoryCallClaimRow>(
+    `SELECT * FROM ${tables.directoryCallClaims} WHERE request_id = $1`,
+    [requestId],
+  );
+  return res.rows[0] ? mapDirectoryCallClaim(res.rows[0]) : undefined;
+}
+
+export async function settleDirectoryCallClaimPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+  requestId: string,
+): Promise<void> {
+  await db.query(
+    `UPDATE ${tables.directoryCallClaims} SET status = 'settled' WHERE request_id = $1`,
+    [requestId],
+  );
+}
+
+export async function releaseDirectoryCallClaimPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+  requestId: string,
+): Promise<void> {
+  await db.query(
+    `DELETE FROM ${tables.directoryCallClaims} WHERE request_id = $1 AND status = 'pending'`,
+    [requestId],
   );
 }
 

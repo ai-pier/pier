@@ -14,8 +14,10 @@ import type {
   StoreHandoverCoordinatorResult,
 } from './handover-types.ts';
 import type {
+  ClaimDirectoryCallResult,
   CreateExternalCoordinatorInput,
   DirectoryCallAudit,
+  DirectoryCallClaim,
   ExternalCoordinatorEntry,
   ListDirectoryCallsFilter,
   ListExternalCoordinatorsFilter,
@@ -530,6 +532,14 @@ export interface MattersStoreLike {
   deleteExternalCoordinator(id: string): MaybePromise<boolean>;
   recordDirectoryCall(input: RecordDirectoryCallInput): MaybePromise<DirectoryCallAudit>;
   getDirectoryCallByRequestId(requestId: string): MaybePromise<DirectoryCallAudit | undefined>;
+  claimDirectoryCall(input: {
+    requestId: string;
+    directoryId: string;
+    requestFingerprint: string;
+  }): MaybePromise<ClaimDirectoryCallResult>;
+  getDirectoryCallClaim(requestId: string): MaybePromise<DirectoryCallClaim | undefined>;
+  settleDirectoryCallClaim(requestId: string): MaybePromise<void>;
+  releaseDirectoryCallClaim(requestId: string): MaybePromise<void>;
   listDirectoryCalls(filter?: ListDirectoryCallsFilter): MaybePromise<DirectoryCallAudit[]>;
   countRecentPairSentCalls(
     sessionA: string,

@@ -131,15 +131,19 @@ import {
   settleHabitLearningSqlite,
 } from './store-native-groups.ts';
 import {
+  claimDirectoryCallSqlite,
   countRecentPairSentCallsSqlite,
   createExternalCoordinatorSqlite,
   deleteExternalCoordinatorSqlite,
   ensureDirectoryTablesSqlite,
   getDirectoryCallByRequestIdSqlite,
+  getDirectoryCallClaimSqlite,
   getExternalCoordinatorSqlite,
   listDirectoryCallsSqlite,
   listExternalCoordinatorsSqlite,
   recordDirectoryCallSqlite,
+  releaseDirectoryCallClaimSqlite,
+  settleDirectoryCallClaimSqlite,
   updateExternalCoordinatorSqlite,
 } from './store-directory.ts';
 import {
@@ -2929,6 +2933,26 @@ export class MattersStore {
 
   getDirectoryCallByRequestId(requestId: string): DirectoryCallAudit | undefined {
     return getDirectoryCallByRequestIdSqlite(this.db, requestId);
+  }
+
+  claimDirectoryCall(input: {
+    requestId: string;
+    directoryId: string;
+    requestFingerprint: string;
+  }) {
+    return claimDirectoryCallSqlite(this.db, input);
+  }
+
+  getDirectoryCallClaim(requestId: string) {
+    return getDirectoryCallClaimSqlite(this.db, requestId);
+  }
+
+  settleDirectoryCallClaim(requestId: string): void {
+    settleDirectoryCallClaimSqlite(this.db, requestId);
+  }
+
+  releaseDirectoryCallClaim(requestId: string): void {
+    releaseDirectoryCallClaimSqlite(this.db, requestId);
   }
 
   listDirectoryCalls(filter?: ListDirectoryCallsFilter): DirectoryCallAudit[] {

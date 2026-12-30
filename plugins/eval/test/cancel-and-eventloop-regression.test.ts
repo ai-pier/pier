@@ -274,6 +274,56 @@ test('QA3-D001: runCommandAsync kills SIGTERM-ignoring process and its descendan
   }
 });
 
+test('P1-4: runCommandAsync still SIGKILLs detached-stdio SIGTERM-ignoring descendant when group leader exits immediately on SIGTERM', async () => {
+  const sandbox = createIsolatedSandbox({ prefix: 'pier-eval-leader-exit-', preferBwrap: false });
+  const pidFile = join(sandbox.workDir, 'descendant.pid');
+  const controller = new AbortController();
+
+  try {
+    // Leader exits IMMEDIATELY on SIGTERM, while its descendant has stdio='ignore' and traps SIGTERM.
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'const { writeFileSync } = require("node:fs");',
+      'const desc = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });',
+      `writeFileSync(${JSON.stringify(pidFile)}, String(desc.pid));`,
+      'process.on("SIGTERM", () => process.exit(0));',
+      'setInterval(() => {}, 1000);',
+    ].join('\n');
+
+    const runPromise = sandbox.runCommandAsync(process.execPath, ['-e', script], {
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    });
+
+    let descendantPid = 0;
+    for (let i = 0; i < 60; i += 1) {
+      try {
+        const parsed = Number(readFileSync(pidFile, 'utf8').trim());
+        if (Number.isInteger(parsed) && parsed > 0) {
+          descendantPid = parsed;
+          break;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      await delay(25);
+    }
+    assert.ok(descendantPid > 0, 'Expected descendant PID to be recorded');
+
+    controller.abort();
+    await runPromise;
+
+    // Immediately after runCommandAsync resolves, the SIGTERM-ignoring descendant must already be ESRCH.
+    assert.throws(
+      () => process.kill(descendantPid, 0),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ESRCH',
+      `Descendant process ${descendantPid} leaked after fast leader exit`,
+    );
+  } finally {
+    sandbox.cleanup();
+  }
+});
+
 test('QA3-D001: legacy cancelled runs with 456 lingering pending units converge on startup recovery and re-cancel', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pier-eval-legacy-cancel-'));
   const store = new EvalStore(dir);

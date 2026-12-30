@@ -102,6 +102,18 @@ export interface RecordDirectoryCallInput {
   createdAt?: string;
 }
 
+export interface DirectoryCallClaim {
+  requestId: string;
+  directoryId: string;
+  requestFingerprint: string;
+  status: 'pending' | 'settled';
+  createdAt: string;
+}
+
+export type ClaimDirectoryCallResult =
+  | { claimed: true; claim: DirectoryCallClaim }
+  | { claimed: false; existing: DirectoryCallClaim };
+
 export interface ListDirectoryCallsFilter {
   directoryId?: string;
   limit?: number;

@@ -464,6 +464,7 @@ export function registerForkRoutes(
           text,
           images,
           effectiveSettings,
+          explicitEffort: rawSettings?.effort !== undefined,
           inheritedPierMcp,
           permissionMode,
           effectiveMaxPermissionMode,

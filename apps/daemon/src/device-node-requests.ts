@@ -107,6 +107,7 @@ export function registerDeviceSessionHandlers(
       session: localSessionId,
       maxPermissionMode: maxPermissionModeSchema.optional(),
       isolation: isolationInputSchema,
+      explicitEffort: z.boolean().optional(),
     }),
     async (input) => {
       const { session: expectedSession, ...creation } = input;
@@ -153,6 +154,7 @@ export function registerDeviceSessionHandlers(
         localSourceId:
           localSource && localSessionId.safeParse(localSource).success ? localSource : undefined,
         settings: effectiveSettings,
+        explicitEffort: creation.explicitEffort,
         maxPermissionMode: effectiveMaxMode,
         assertCwdAllowed: (dir) => guard?.assertCwdAllowed(dir),
       });

@@ -336,15 +336,6 @@ export async function sanitizeForkModelAndEffort(input: {
   if (targetProviderId === nativeProviderId) {
     const targetRuntime = service.runtimeSources().find((rt) => rt.id === targetAgent);
     if (crossRuntime && targetRuntime && targetRuntime.canListModels !== true) {
-      if (effective.effort && !inheritedEffort) {
-        throw new PierError(
-          'reply_settings_invalid',
-          '目标运行时不支持设置思考深度。',
-          409,
-          undefined,
-          { reason: 'effort', fields: ['effort'], requested: effective },
-        );
-      }
       if (effective.serviceTier && !inheritedServiceTier) {
         throw new PierError(
           'reply_settings_unavailable',
@@ -497,6 +488,7 @@ export async function prepareNodeCreateSettings(input: {
   isSwitchRuntime: boolean;
   localSourceId?: string;
   settings?: ReplySettings;
+  explicitEffort?: boolean;
   maxPermissionMode?: string;
   assertCwdAllowed?: (cwd: string) => void;
 }): Promise<{
@@ -504,7 +496,15 @@ export async function prepareNodeCreateSettings(input: {
   settings?: ReplySettings;
   maxPermissionMode?: string;
 }> {
-  const { service, providerStore, agent, isSwitchRuntime, localSourceId, assertCwdAllowed } = input;
+  const {
+    service,
+    providerStore,
+    agent,
+    isSwitchRuntime,
+    localSourceId,
+    explicitEffort,
+    assertCwdAllowed,
+  } = input;
   let effectiveCwd = input.cwd;
   let effectiveSettings = input.settings;
   let effectiveMaxMode = input.maxPermissionMode;
@@ -570,7 +570,7 @@ export async function prepareNodeCreateSettings(input: {
       targetProviderId,
       targetCwd: effectiveCwd,
       crossRuntime: true,
-      explicitEffort: false,
+      ...(explicitEffort !== undefined && { explicitEffort }),
       settings: effectiveSettings,
     });
   }
