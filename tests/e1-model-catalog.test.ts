@@ -1679,3 +1679,286 @@ test(
     await assertCleanLayout(page, 'E1-10', errors);
   },
 );
+
+test(
+  'E1-11 (R4-#10 Browser E2E): Late ordinary query returning daemon cached snapshot after failed manual refresh MUST NOT clear failure or allow submit until a subsequent authoritative refresh succeeds',
+  { timeout: 120_000 },
+  async (t) => {
+    const fx = await createCatalogFixture(t);
+    fx.setNativeTiered(true);
+    fx.setTierMode('full');
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    t.after(() => context.close());
+
+    let phase: 'warm' | 'race' | 'still-down' | 'recovered' = 'warm';
+    let releaseManualFail!: () => void;
+    const manualFailGate = new Promise<void>((resolve) => {
+      releaseManualFail = resolve;
+    });
+    let manualSeen!: () => void;
+    const manualSeenPromise = new Promise<void>((resolve) => {
+      manualSeen = resolve;
+    });
+    let releaseLateOrdinary!: () => void;
+    const lateOrdinaryGate = new Promise<void>((resolve) => {
+      releaseLateOrdinary = resolve;
+    });
+    let ordinarySeen!: () => void;
+    const ordinarySeenPromise = new Promise<void>((resolve) => {
+      ordinarySeen = resolve;
+    });
+    let ordinaryCountInRace = 0;
+
+    await page.route('**/api/sources/*/create-models*', async (route) => {
+      const url = new URL(route.request().url());
+      const isRefresh =
+        url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+      if (phase === 'warm') {
+        await route.continue();
+        return;
+      }
+      if (phase === 'race') {
+        if (isRefresh) {
+          manualSeen();
+          await manualFailGate;
+          await route.fulfill({
+            status: 502,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'upstream_unavailable', message: 'Manual refresh 502' }),
+          });
+          return;
+        }
+        // Let the ordinary query fetch the real daemon ModelCatalogCache cached snapshot (200)
+        // and deliver it AFTER manual refresh has already returned 502.
+        const resp = await route.fetch();
+        const body = await resp.text();
+        ordinaryCountInRace += 1;
+        ordinarySeen();
+        await lateOrdinaryGate;
+        await route.fulfill({
+          status: resp.status(),
+          contentType: 'application/json',
+          body,
+        });
+        return;
+      }
+      if (phase === 'still-down') {
+        if (isRefresh) {
+          await route.fulfill({
+            status: 502,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'upstream_unavailable', message: 'Still 502' }),
+          });
+          return;
+        }
+        await route.continue();
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.addInitScript(() => {
+      const origNow = Date.now.bind(Date);
+      let offset = 0;
+      Date.now = () => origNow() + offset;
+      (window as unknown as { __advanceClockMs?: (ms: number) => void }).__advanceClockMs = (
+        ms: number,
+      ) => {
+        offset += ms;
+      };
+    });
+
+    // 1. Warm the catalog in both daemon ModelCatalogCache and browser QueryClient
+    await page.goto(`${fx.address}/`);
+    await page.getByTestId('new-session-exec-trigger').waitFor({ state: 'visible' });
+    await page.getByTestId('new-session-exec-trigger').click();
+    const panel = page.getByTestId('execution-panel');
+    await panel.waitFor({ state: 'visible' });
+    await panel.getByTestId('provider-option-native').click();
+    await panel.getByRole('button', { name: 'Model Tier', exact: true }).click();
+
+    // Advance past 5-min staleTime so window focus fires a real ordinary refetch while manual refresh is in flight
+    await page.evaluate(() => {
+      (window as unknown as { __advanceClockMs?: (ms: number) => void }).__advanceClockMs?.(
+        6 * 60_000,
+      );
+    });
+
+    // 2. Start manual refresh (held), trigger window focus ordinary query (hits real daemon cache),
+    //    fail manual refresh with 502, then release the late ordinary 200 snapshot!
+    phase = 'race';
+    await panel.locator('button.model-catalog-refresh').click();
+    await manualSeenPromise;
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+    });
+    await ordinarySeenPromise;
+    assert.ok(
+      ordinaryCountInRace >= 1,
+      'Expected an in-flight ordinary query during manual refresh',
+    );
+
+    releaseManualFail();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    releaseLateOrdinary();
+    await page.waitForTimeout(200);
+    await page.keyboard.press('Escape');
+
+    // 3. Submit while upstream is still 502 -> MUST remain blocked with 0 writes (late ordinary query did NOT clear failure!)
+    phase = 'still-down';
+    const draft = 'R4-10 draft must stay blocked after late ordinary query';
+    await page.getByTestId('home-prompt').click();
+    await page.keyboard.type(draft);
+    const createdBefore = fx.created.length;
+    await page.getByTestId('home-send').click();
+    const banner = page.getByTestId('failed-send-banner');
+    await banner.waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBefore,
+      'Late ordinary query must NOT restore submit eligibility',
+    );
+    assert.match((await banner.textContent()) ?? '', /模型列表加载失败|failed to load/i);
+    assert.ok(((await page.getByTestId('home-prompt').textContent()) ?? '').includes(draft));
+
+    // 4. Upstream recovers -> authoritative manual refresh succeeds -> Submit succeeds cleanly
+    phase = 'recovered';
+    await page.getByTestId('new-session-exec-trigger').click();
+    await panel.waitFor({ state: 'visible' });
+    await panel.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+
+    const [okReq, okRes] = await Promise.all([
+      page.waitForRequest((r) => isSessionCreateRequest(r)),
+      page.waitForResponse((r) => isSessionCreateRequest(r.request())),
+      page.getByTestId('home-send').click(),
+    ]);
+    assert.equal(okRes.status(), 200);
+    assert.equal(
+      extractCreateBody<{ settings?: ReplySettings }>(okReq).settings?.model,
+      'model-tier',
+    );
+    assert.equal(fx.created.length, createdBefore + 1);
+    await assertCleanLayout(page, 'E1-11', errors);
+  },
+);
+
+test(
+  'E1-12 (R4-#11 Browser E2E): ContinueInNewSessionDialog blocks stale proxy auto-default model after authoritative empty catalog refresh while still allowing explicit manual custom model',
+  { timeout: 120_000 },
+  async (t) => {
+    const fx = await createCatalogFixture(t);
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    t.after(() => context.close());
+
+    let proxyCatalogMode: 'initial' | 'fail-502' | 'empty' = 'initial';
+    let refreshRequests = 0;
+    await page.route('**/api/providers/proxy-no-default/models*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true') {
+        refreshRequests += 1;
+      }
+      if (proxyCatalogMode === 'fail-502') {
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'upstream_unavailable', message: 'Proxy 502' }),
+        });
+        return;
+      }
+      if (proxyCatalogMode === 'empty') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ controls: { model: true, effort: false }, models: [] }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await gotoSession(page, fx.address, fx.failedLocalId, 'Seed prompt failed-local');
+    await page.locator('[data-testid$="-continue-new-chat"]').first().click();
+    const dialog = page.getByTestId('continue-session-dialog');
+    await dialog.waitFor({ state: 'visible' });
+
+    // 1. Select proxy-no-default (no defaultModel, user enters NO manual model -> auto-selects nodef-m1)
+    await dialog.getByTestId('continue-channel-codex-proxy-no-default').click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="continue-model-picker"]')?.textContent ?? '').includes(
+        'NoDef M1',
+      ),
+    );
+
+    const draftInstruction = 'R4-11 continue draft must not send stale nodef-m1';
+    const check = dialog.getByTestId('continue-include-instruction');
+    if (!(await check.isChecked())) await check.check();
+    await dialog.getByTestId('continue-instruction-input').fill(draftInstruction);
+
+    // 2. Manual refresh fails with 502 -> revokes verification while old nodef-m1 remains displayed
+    proxyCatalogMode = 'fail-502';
+    await dialog.getByTestId('continue-model-picker').locator('button').first().click();
+    await page.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+
+    // 3. Upstream now succeeds with an authoritative EMPTY catalog [] -> Submit MUST block with 0 writes!
+    proxyCatalogMode = 'empty';
+    const refreshBeforeSubmit = refreshRequests;
+    const createdBefore = fx.created.length;
+    await dialog.getByTestId('continue-confirm-btn').click();
+    const alert = dialog.getByTestId('continue-dialog-error');
+    await alert.waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.ok(refreshRequests > refreshBeforeSubmit, 'Submit must trigger authoritative refresh=1');
+    assert.equal(
+      fx.created.length,
+      createdBefore,
+      'Continue MUST NOT submit stale auto-default nodef-m1 after authoritative empty catalog',
+    );
+    assert.match((await alert.textContent()) ?? '', /未返回可用模型|No models/i);
+    assert.equal(
+      await dialog.getByTestId('continue-instruction-input').inputValue(),
+      draftInstruction,
+    );
+
+    // 4. User explicitly types a custom manual model on the same empty proxy channel -> Submit SUCCEEDS!
+    await dialog.getByTestId('continue-model-picker').locator('button').first().click();
+    const manualInput = page
+      .locator(
+        '[data-testid="reply-model-manual-input"], input[placeholder*="模型"], input[placeholder*="model"]',
+      )
+      .first();
+    await manualInput.waitFor({ state: 'visible', timeout: 5_000 });
+    await manualInput.fill('custom-manual-proxy-m');
+    await manualInput.press('Enter');
+
+    const [okReq, okRes] = await Promise.all([
+      page.waitForRequest((r) => isSessionCreateRequest(r)),
+      page.waitForResponse((r) => isSessionCreateRequest(r.request())),
+      dialog.getByTestId('continue-confirm-btn').click(),
+    ]);
+    assert.equal(okRes.status(), 200);
+    assert.equal(
+      extractCreateBody<{ settings?: ReplySettings }>(okReq).settings?.model,
+      'custom-manual-proxy-m',
+    );
+    assert.equal(fx.created.length, createdBefore + 1);
+    await assertCleanLayout(page, 'E1-12', errors);
+  },
+);

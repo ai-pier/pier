@@ -292,6 +292,7 @@ export async function resolveValidatedForkSettings(input: {
   serviceTier?: string;
   provider: Pick<ProviderProfile, 'id' | 'defaultModel'>;
   allowModelFallback?: boolean;
+  explicitModel?: boolean;
   canListModels?: boolean;
   loadCatalog: () => Promise<Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined>;
 }): Promise<{ model?: string; effort?: string; serviceTier?: string }> {
@@ -300,6 +301,7 @@ export async function resolveValidatedForkSettings(input: {
     serviceTier,
     provider,
     allowModelFallback = false,
+    explicitModel,
     canListModels,
     loadCatalog,
   } = input;
@@ -363,7 +365,7 @@ export async function resolveValidatedForkSettings(input: {
     isProxy &&
     allowModelFallback &&
     effectiveModel &&
-    catalog.models.length > 0 &&
+    (catalog.models.length > 0 || explicitModel === false) &&
     !findReplyModel(catalog.models, effectiveModel)
   ) {
     effectiveModel = resolveCreationProxyModel({

@@ -186,7 +186,9 @@ export function ContinueInNewSessionDialog({
       const mentions: SessionMention[] = [sourceMention];
       const validated = await validateTargetModelSubmission({
         settings: {
-          model: effectiveModel || undefined,
+          // Pass only the user's explicit model input so implicit proxy defaults are
+          // recomputed solely from the authoritative catalog returned by loadCatalog().
+          model: trimmedModel || undefined,
           effort,
           serviceTier,
         },
@@ -212,6 +214,13 @@ export function ContinueInNewSessionDialog({
             proxy: isProxyChannel,
           }),
       });
+      if (isProxyChannel && !validated.model) {
+        throw new Error(
+          isEn
+            ? 'No models are currently available for this proxy channel. Enter a model ID manually.'
+            : '当前代理通道未返回可用模型，请手动输入模型 ID 后重试。',
+        );
+      }
       const settings = {
         provider: selectedChannel.providerId,
         ...(validated.model && { model: validated.model }),

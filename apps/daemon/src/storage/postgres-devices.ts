@@ -23,6 +23,7 @@ import {
 import { pgEnrollDevice, pgRedeemDevice } from './postgres-device-enroll.ts';
 import { pgRegisterOperationRoute, pgSettleOperationRoute } from './remote-operation-routes.ts';
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
+import { activePgTransactionExecutor } from './postgres-tx-context.ts';
 import type { PgRunner } from './postgres.ts';
 import { PostgresUplinksStore } from './postgres-uplinks.ts';
 import type { DeviceMetaSummary } from './devices-types.ts';
@@ -34,6 +35,7 @@ import type {
   RegisterOperationOptions,
   RemoteOperationRoute,
   RemoteOperationRouteOutcome,
+  SqlExecutor,
   StoredHubUplink,
   UpdateStoredHubUplinkPatch,
   UpsertHubUplinkInput,
@@ -61,6 +63,10 @@ export class PostgresDevicesStorage implements DevicesStorage {
       throw new Error('PostgresDevicesStorage has not been initialized; call await storage.init()');
     }
     return this._id;
+  }
+
+  private readExecutor(): SqlExecutor {
+    return activePgTransactionExecutor(this.runner) ?? this.runner;
   }
 
   async init(): Promise<void> {
@@ -157,7 +163,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
   }
 
   async authorized(id: string, token: string): Promise<boolean> {
-    const res = await this.runner.query<{ id: string }>(
+    const res = await this.readExecutor().query<{ id: string }>(
       `SELECT id FROM ${this.tables.devices} WHERE id = $1 AND token_hash = $2`,
       [id, digestSecret(token)],
     );
@@ -260,13 +266,14 @@ export class PostgresDevicesStorage implements DevicesStorage {
   async list(ownerId?: string): Promise<PairedDevice[]> {
     const cols =
       'id, name, owner_id, platform, node_version, last_verified_origin, last_verified_pin, maintenance, last_seen, sessions, issues';
+    const executor = this.readExecutor();
     const res =
       ownerId !== undefined
-        ? await this.runner.query<RawDeviceRow & Record<string, unknown>>(
+        ? await executor.query<RawDeviceRow & Record<string, unknown>>(
             `SELECT ${cols} FROM ${this.tables.devices} WHERE owner_id = $1 ORDER BY name, id`,
             [ownerId],
           )
-        : await this.runner.query<RawDeviceRow & Record<string, unknown>>(
+        : await executor.query<RawDeviceRow & Record<string, unknown>>(
             `SELECT ${cols} FROM ${this.tables.devices} ORDER BY name, id`,
           );
     const devices = res.rows.map((row) => mapDeviceRow(row));
@@ -277,7 +284,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
   }
 
   async get(id: string): Promise<PairedDevice | undefined> {
-    const res = await this.runner.query<RawDeviceRow & Record<string, unknown>>(
+    const res = await this.readExecutor().query<RawDeviceRow & Record<string, unknown>>(
       `SELECT id, name, owner_id, platform, node_version, last_verified_origin, last_verified_pin, maintenance, last_seen, sessions, issues
          FROM ${this.tables.devices} WHERE id = $1`,
       [id],
@@ -292,7 +299,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
   }
 
   async hasSessionRecord(deviceId: string, sessionId: string, cwd: string): Promise<boolean> {
-    const res = await this.runner.query<{ found: boolean }>(
+    const res = await this.readExecutor().query<{ found: boolean }>(
       `SELECT EXISTS(
          SELECT 1
            FROM ${this.tables.devices} d,
@@ -307,7 +314,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
   }
 
   async listMeta(): Promise<readonly DeviceMetaSummary[]> {
-    const res = await this.runner.query<{
+    const res = await this.readExecutor().query<{
       id: string;
       name: string;
       last_seen: string | null;
@@ -357,7 +364,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
   }
 
   async operationRoute(id: string): Promise<RemoteOperationRoute | undefined> {
-    const res = await this.runner.query<{
+    const res = await this.readExecutor().query<{
       device: string;
       session: string;
       digest: string;
@@ -414,7 +421,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
   }
 
   async joined(): Promise<JoinedHub | undefined> {
-    const res = await this.runner.query<{ value: string }>(
+    const res = await this.readExecutor().query<{ value: string }>(
       `SELECT value FROM ${this.tables.deviceSettings} WHERE key = $1`,
       ['joined_hub'],
     );
