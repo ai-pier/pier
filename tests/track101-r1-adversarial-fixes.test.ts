@@ -120,12 +120,7 @@ export default {
 
     t.after(async () => {
       if (broker) {
-        try {
-          await broker.detachForShutdown();
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          assert.ok(message.length > 0);
-        }
+        await broker.detachForShutdown();
       }
       try {
         await stopRuntimeBroker(state, { force: true });
