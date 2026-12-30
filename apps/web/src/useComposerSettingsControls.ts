@@ -6,7 +6,11 @@ import { EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { loadDraft } from './environment.ts';
 import { buildModelSettings, SETTINGS_CONFLICT_CODE } from './reply-submission.ts';
 import type { ComposerForkPlan } from './useComposerFork.ts';
-import { clearDraftPermissionMode, useLivePermissionSwitch } from './useLivePermissionSwitch.ts';
+import {
+  bumpPermissionSwitchEpoch,
+  clearDraftPermissionMode,
+  useLivePermissionSwitch,
+} from './useLivePermissionSwitch.ts';
 
 export function useComposerSettingsControls({
   id,
@@ -78,14 +82,18 @@ export function useComposerSettingsControls({
       clearError();
       if (pendingFork) {
         setPendingFork({ ...pendingFork, permissionMode });
-      } else if (permissionMode && canHotSwitch) {
+        return;
+      }
+      if (permissionMode && canHotSwitch) {
         if (permissionMode === replySelection?.permissionMode) {
+          bumpPermissionSwitchEpoch(id);
           clearDraftPermissionMode(id);
           return;
         }
         applyLive(permissionMode);
         return;
       }
+      bumpPermissionSwitchEpoch(id);
       const current = loadDraft(id);
       const { permissionMode: _previous, ...other } = current.settings ?? {};
       const settings = { ...other, ...(permissionMode && { permissionMode }) };
@@ -93,7 +101,7 @@ export function useComposerSettingsControls({
         ...current,
         settings: Object.keys(settings).length ? settings : undefined,
         forkRequestId: undefined,
-        ...EMPTY_REQUEST_ENVELOPE,
+        ...(current.requestId ? {} : EMPTY_REQUEST_ENVELOPE),
         ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
       });
     },

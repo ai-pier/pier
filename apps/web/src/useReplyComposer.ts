@@ -47,12 +47,11 @@ import { useComposerDraftActions } from './useComposerDraftActions.ts';
 import { useComposerSettingsControls } from './useComposerSettingsControls.ts';
 import {
   SETTINGS_CONFLICT_CODE,
-  compactReplySettings,
   effectiveStagedSettings,
-  isActiveTurnInput,
   resolveForcedQueueDelivery,
   resolveReplySubmission,
 } from './reply-submission.ts';
+import { useComposerSettingsProjection } from './composer-settings-projection.ts';
 
 const subscribe = subscribeComposerDraft;
 const write = writeComposerDraft;
@@ -254,34 +253,6 @@ export function useReplyComposer({
       !!draft.images?.length ||
       !!draft.mentions?.length ||
       !!draftActions.readyAttachments.length);
-  const stagedSettings = useMemo(
-    () => effectiveStagedSettings(draft.settings, detail.replySelection),
-    [draft.settings, detail.replySelection],
-  );
-  // Prune redundant staged settings from persisted drafts once the runtime has already
-  // applied matching settings (or after upgrading from versions that kept delivered settings).
-  useEffect(() => {
-    if (draft.requestId || draft.failedSend || !draft.settings) return;
-    const rawCompact = compactReplySettings(draft.settings);
-    const same =
-      rawCompact?.model === stagedSettings?.model &&
-      rawCompact?.effort === stagedSettings?.effort &&
-      rawCompact?.serviceTier === stagedSettings?.serviceTier &&
-      rawCompact?.permissionMode === stagedSettings?.permissionMode;
-    if (same) return;
-    const latestDraft = loadDraft(id);
-    if (latestDraft.requestId || latestDraft.failedSend || !latestDraft.settings) return;
-    const nextSettings = effectiveStagedSettings(latestDraft.settings, detail.replySelection);
-    write(id, { ...latestDraft, settings: nextSettings });
-  }, [
-    id,
-    draft.requestId,
-    draft.failedSend,
-    draft.settings,
-    stagedSettings,
-    detail.replySelection,
-  ]);
-  const hasStagedSettings = !!stagedSettings;
   const {
     occupied,
     occupiedBlocked,
@@ -321,17 +292,18 @@ export function useReplyComposer({
     [onChangeSendMode],
   );
   const canConfigureReply = Boolean(detail.canConfigureReply);
-  const settingsHeldForNextTurn =
-    canConfigureReply &&
-    hasStagedSettings &&
-    isActiveTurnInput({
-      steerableTurnId,
-      queueableTurnId,
-      canDaemonQueue,
-      preferQueue: queue,
-      sendNowIfBusy: interruptSend,
-      activityState: detail.session.activity.state,
-    });
+  const settingsProjection = useComposerSettingsProjection(id, draft, detail.replySelection, {
+    canConfigureReply,
+    steerableTurnId,
+    queueableTurnId,
+    canDaemonQueue,
+    preferQueue: queue,
+    sendNowIfBusy: interruptSend,
+    activityState: detail.session.activity.state,
+  });
+  const stagedSettings = settingsProjection.staged;
+  const hasStagedSettings = settingsProjection.hasStagedSettings;
+  const settingsHeldForNextTurn = settingsProjection.settingsHeldForNextTurn;
   const settingsPending = canConfigureReply && settingsHeldForNextTurn;
   const runningTurnNotice = pendingFork
     ? undefined
@@ -562,6 +534,7 @@ export function useReplyComposer({
     changePermission,
     choosing: draftActions.choosing,
     setFileError: draftActions.setFileError,
+    stagedSettings,
     hasStagedSettings,
     settingsHeldForNextTurn,
     settingsPending,

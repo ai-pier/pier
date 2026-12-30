@@ -27,6 +27,7 @@ import {
   type SessionQueueStore,
   type StoredQueuedMessageRow,
 } from './session-queue-types.ts';
+import { applyQueueCountToSession, projectSessionQueue } from './server/queue-projection.ts';
 
 export interface QueuedDispatchDeps {
   store: SessionQueueStore;
@@ -51,6 +52,7 @@ export interface QueuedDispatchDeps {
   }): Promise<{ text: string; onDelivered: Array<() => void | Promise<void>> }>;
   emitHumanSend(event: HumanSendLifecycleEvent): void;
   humanSendLifecycleListeners: ReadonlySet<(event: HumanSendLifecycleEvent) => void>;
+  onSelectionApplied?(sessionId: string, settings: ReplySettings): void;
   notifyQueueChanged(sessionId: string): Promise<void>;
   scheduleDrain(sessionId: string, delayMs?: number): void;
   log: {
@@ -108,31 +110,27 @@ export async function projectQueueOntoDetail(
 ): Promise<Detail> {
   const queueable = store ? isDetailQueueable(detail) : undefined;
   const daemonItems = store ? (await store.listActive(sessionId)).map(toQueuedMessage) : [];
-  const nativeItems: QueuedMessage[] = (detail.queuedMessages ?? []).map((item) => ({
-    ...item,
-    source: item.source ?? 'native',
-    cancellable: item.cancellable ?? false,
-  }));
+  const snapshot = projectSessionQueue({
+    sessionId,
+    nativeItems: detail.queuedMessages,
+    daemonItems,
+  });
+  const merged = snapshot.totalCount > 0 ? [...snapshot.items] : undefined;
+  const nextSession = applyQueueCountToSession(detail.session, snapshot.totalCount);
 
-  let merged: QueuedMessage[] | undefined;
-  if (nativeItems.length > 0 || daemonItems.length > 0) {
-    const seen = new Set<string>();
-    merged = [];
-    for (const item of [...nativeItems, ...daemonItems]) {
-      const key = item.clientMessageId || item.id;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      merged.push(item);
-    }
-  }
-
-  if (queueable === detail.queueable && merged === undefined && !detail.queuedMessages) {
+  if (
+    queueable === detail.queueable &&
+    nextSession === detail.session &&
+    merged === undefined &&
+    !detail.queuedMessages
+  ) {
     return detail;
   }
   return {
     ...detail,
+    session: nextSession,
     ...(queueable !== undefined && { queueable }),
-    ...(merged !== undefined && { queuedMessages: merged }),
+    ...(merged !== undefined ? { queuedMessages: merged } : { queuedMessages: undefined }),
   };
 }
 
@@ -348,6 +346,9 @@ export async function dispatchQueuedRow(
       });
     }
     if (executedNewSend) {
+      if (effectiveSettings) {
+        deps.onSelectionApplied?.(sessionId, effectiveSettings);
+      }
       for (const cb of contributed.onDelivered) {
         try {
           await cb();

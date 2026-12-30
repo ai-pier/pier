@@ -5,6 +5,7 @@ import {
   isNewSessionStorageKey,
   isQuotaExceededError,
   isSentStorageKey,
+  parseDraftRecord,
 } from './draft-schema.ts';
 import { canWriteProbe, type StorageLike } from './draft-storage.ts';
 
@@ -270,4 +271,33 @@ export function writeWithQuotaHandling(
     return;
   }
   ctx.volatileMemory.set(key, serialized);
+}
+
+/** Migrate a single legacy sessionStorage draft entry into primary storage, pruning if expired. */
+export function migrateLegacyDraft(
+  ctx: MaintenanceContext,
+  primaryStore: StorageLike,
+  legacyStore: StorageLike | null,
+  key: string,
+  writeMigrated: (k: string, serialized: string) => void,
+): string | null {
+  if (!legacyStore) return null;
+  const raw = ctx.safeGetItem(legacyStore, key);
+  if (raw === null) return null;
+  const currentNow = ctx.now();
+  const parsed = parseDraftRecord(raw);
+  if (!parsed) return raw;
+  if (isDraftExpired(parsed.updatedAt, currentNow, ctx.maxAgeMs)) {
+    ctx.safeRemoveItem(legacyStore, key);
+    if (parsed.images?.length) discardOrphanImages(ctx, primaryStore, parsed.images);
+    return null;
+  }
+  const migrated = JSON.stringify({ ...parsed, updatedAt: parsed.updatedAt ?? currentNow });
+  try {
+    writeMigrated(key, migrated);
+    ctx.safeRemoveItem(legacyStore, key);
+    return migrated;
+  } catch {
+    return raw;
+  }
 }

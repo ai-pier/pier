@@ -8,10 +8,12 @@ import {
   stabilizeDraftSnapshot,
   type SaveDraftOptions,
 } from './draft-cache.ts';
+import { reconcileHotCacheStorageEvent } from './draft-conflict.ts';
 import {
   discardOrphanImages,
   enforceDraftSessionLimit,
   isDraftExpired,
+  migrateLegacyDraft,
   pruneExpiredDrafts,
   writeWithQuotaHandling,
   type MaintenanceContext,
@@ -105,6 +107,7 @@ export interface DraftStore {
   saveDraft(id: string, draft: Draft, options?: SaveDraftOptions): void;
   flushPendingDrafts(): void;
   invalidateCache(storageKey?: string): void;
+  reconcileStorageEvent(storageKey?: string, newRawValue?: string | null): void;
   invalidateCleanCache(): void;
   setStorageSyncActive(active: boolean): void;
   sentDrafts(id: string): string[];
@@ -295,28 +298,8 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     flushPendingDraftsTo(store);
   }
 
-  function migrateFromLegacy(key: string): string | null {
-    const legacyStore = legacy();
-    if (!legacyStore) return null;
-    const raw = safeGetItem(legacyStore, key);
-    if (raw === null) return null;
-    const currentNow = now();
-    const parsed = parseDraftRecord(raw);
-    if (!parsed) return raw;
-    if (isDraftExpired(parsed.updatedAt, currentNow, maxAgeMs)) {
-      safeRemoveItem(legacyStore, key);
-      if (parsed.images?.length) discardOrphanImages(maintenanceCtx, primary(), parsed.images);
-      return null;
-    }
-    const migrated = JSON.stringify({ ...parsed, updatedAt: parsed.updatedAt ?? currentNow });
-    try {
-      writeSerialized(key, migrated);
-      safeRemoveItem(legacyStore, key);
-      return migrated;
-    } catch {
-      return raw;
-    }
-  }
+  const migrateFromLegacy = (key: string) =>
+    migrateLegacyDraft(maintenanceCtx, primary(), legacy(), key, writeSerialized);
 
   function expireCachedEntry(key: string, store: StorageLike, draft: Draft): Draft {
     cache.deleteKey(key);
@@ -557,6 +540,16 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     saveDraft,
     flushPendingDrafts,
     invalidateCache: (key?: string) => cache.invalidate(key),
+    reconcileStorageEvent: (key?: string, newRawValue?: string | null) =>
+      reconcileHotCacheStorageEvent({
+        cache,
+        storageKey: key,
+        newRawValue,
+        deferPersistMs,
+        now: now(),
+        readRawFromStorage: (k) => readPrimaryItem(primary(), k),
+        flush: flushPendingDrafts,
+      }),
     invalidateCleanCache: () => cache.invalidateClean(),
     setStorageSyncActive: (active: boolean) => {
       storageSyncActive = active;
@@ -577,15 +570,15 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
 export const defaultDraftStore = createDraftStore();
 registerBeforeDraftScopeChange(() => defaultDraftStore.flushPendingDrafts());
 
-export const hasUnsavedEphemeralDrafts = (accountScope?: string) =>
-  defaultDraftStore.hasInMemoryDrafts(accountScope);
+export const hasUnsavedEphemeralDrafts = (s?: string) => defaultDraftStore.hasInMemoryDrafts(s);
 export const loadDraft = (id: string) => defaultDraftStore.loadDraft(id);
 export const loadDraftSnapshot = (id: string) => defaultDraftStore.loadDraftSnapshot(id);
 export const saveDraft = (id: string, draft: Draft, options?: SaveDraftOptions) =>
   defaultDraftStore.saveDraft(id, draft, options);
 export const flushPendingDrafts = () => defaultDraftStore.flushPendingDrafts();
-export const invalidateDraftCache = (storageKey?: string) =>
-  defaultDraftStore.invalidateCache(storageKey);
+export const invalidateDraftCache = (key?: string) => defaultDraftStore.invalidateCache(key);
+export const reconcileDraftStorageEvent = (key?: string, raw?: string | null) =>
+  defaultDraftStore.reconcileStorageEvent(key, raw);
 export const invalidateCleanDraftCache = () => defaultDraftStore.invalidateCleanCache();
 export const setDraftStorageSyncActive = (active: boolean) =>
   defaultDraftStore.setStorageSyncActive(active);

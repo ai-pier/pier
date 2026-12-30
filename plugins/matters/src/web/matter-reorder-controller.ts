@@ -20,9 +20,11 @@ export interface MatterReorderControllerDeps {
 export function createMatterReorderController(deps: MatterReorderControllerDeps) {
   let inFlight: Promise<void> | null = null;
   let pendingIds: readonly string[] | null = null;
+  let epoch = 0;
 
   async function flush() {
     let hadError = false;
+    const startedEpoch = epoch;
     try {
       while (pendingIds !== null) {
         const batch = pendingIds;
@@ -32,11 +34,15 @@ export function createMatterReorderController(deps: MatterReorderControllerDeps)
         } catch (err) {
           hadError = true;
           pendingIds = null;
-          deps.onError(err);
+          if (epoch === startedEpoch) {
+            deps.onError(err);
+          }
           break;
         }
       }
-      await deps.refetchWorkspace();
+      if (epoch === startedEpoch || hadError) {
+        await deps.refetchWorkspace();
+      }
     } finally {
       inFlight = null;
       if (!hadError && pendingIds !== null) {
@@ -48,6 +54,7 @@ export function createMatterReorderController(deps: MatterReorderControllerDeps)
   function reorder(orderedIds: readonly string[]): Promise<void> {
     const current = deps.getWorkspace();
     if (!current || orderedIds.length === 0) return Promise.resolve();
+    epoch += 1;
     deps.onBeforeSubmit?.();
     deps.setWorkspace(applyOptimisticMatterOrder(current, orderedIds));
     pendingIds = [...orderedIds];

@@ -300,6 +300,7 @@ export function createServerSessionQueue(
     | 'applySendPromptContributors'
     | 'emitHumanSend'
     | 'humanSendLifecycleListeners'
+    | 'sessionSummaryProjector'
     | 'readRecordedOperation'
     | 'runtimeBroker'
     | 'isDraining'
@@ -322,6 +323,8 @@ export function createServerSessionQueue(
     applySendPromptContributors: hooks.applySendPromptContributors,
     emitHumanSend: hooks.emitHumanSend,
     humanSendLifecycleListeners: hooks.humanSendLifecycleListeners,
+    onSelectionApplied: (sid, settings) =>
+      hooks.sessionSummaryProjector.recordSelection(sid, settings),
     readRecordedOperation: hooks.readRecordedOperation,
     ...(hooks.runtimeBroker?.onReconnected && {
       onBrokerReconnected: hooks.runtimeBroker.onReconnected,

@@ -24,6 +24,7 @@ import {
   projectQueueOntoDetail,
   type SessionQueueManager,
 } from '../session-queue-manager.ts';
+import { applyQueueCountToSession } from './queue-projection.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
 import { resolveSendNowIfBusy } from './message-send-now.ts';
@@ -155,11 +156,15 @@ export function createSessionState({
     if (detail.replySelection) {
       sessionSummaryProjector.recordSelection(sessionId, detail.replySelection);
     }
-    const [replySelection, session, projected] = await Promise.all([
+    const [replySelection, annotatedSession, projected] = await Promise.all([
       applyRememberedPermissionMode(sessionId, detail.replySelection),
       annotateSingleSession(sessionId, detail.session, archiveScope),
       projectQueueOntoDetail(sessionId, detail, journal.sessionQueue),
     ]);
+    const session = applyQueueCountToSession(
+      annotatedSession,
+      projected.queuedMessages?.length ?? 0,
+    );
     if (
       replySelection === projected.replySelection &&
       session === projected.session &&

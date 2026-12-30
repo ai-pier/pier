@@ -10,6 +10,12 @@ import {
   type SessionMention,
   type TurnDelivery,
 } from '@ai-pier/core';
+import {
+  compactReplySettings as compactCoreReplySettings,
+  effectiveStagedSettings as effectiveCoreStagedSettings,
+  isActiveTurnInput as isCoreActiveTurnInput,
+  stripDeliveredSettings as stripCoreDeliveredSettings,
+} from '@ai-pier/core/reply-settings-projection';
 import { makeUuid, type PierLocale } from '../primitives/shared.ts';
 
 export interface ActiveMentionRange {
@@ -394,14 +400,7 @@ export function formatPermissionLabel(
 
 /** Assemble clean ReplySettings omitting empty fields so default inheritance stays intact. */
 export function compactReplySettings(settings?: ReplySettings): ReplySettings | undefined {
-  if (!settings) return undefined;
-  const next: ReplySettings = {};
-  if (settings.provider?.trim()) next.provider = settings.provider.trim();
-  if (settings.model?.trim()) next.model = settings.model.trim();
-  if (settings.effort?.trim()) next.effort = settings.effort.trim();
-  if (settings.serviceTier?.trim()) next.serviceTier = settings.serviceTier.trim();
-  if (settings.permissionMode?.trim()) next.permissionMode = settings.permissionMode.trim();
-  return Object.keys(next).length > 0 ? next : undefined;
+  return compactCoreReplySettings(settings);
 }
 
 /** Return only staged settings that differ from the session's currently applied selection. */
@@ -409,22 +408,7 @@ export function effectiveReplySettings(
   staged?: ReplySettings,
   applied?: ReplySettings,
 ): ReplySettings | undefined {
-  const compact = compactReplySettings(staged);
-  if (!compact) return undefined;
-  const current = compactReplySettings(applied);
-  const remaining: ReplySettings = { ...compact };
-  const sameModel = !remaining.model || current?.model === remaining.model;
-  if (remaining.model && current?.model === remaining.model) delete remaining.model;
-  if (sameModel) {
-    if (remaining.effort && current?.effort === remaining.effort) delete remaining.effort;
-    if (remaining.serviceTier && current?.serviceTier === remaining.serviceTier) {
-      delete remaining.serviceTier;
-    }
-  }
-  if (remaining.permissionMode && current?.permissionMode === remaining.permissionMode) {
-    delete remaining.permissionMode;
-  }
-  return compactReplySettings(remaining);
+  return effectiveCoreStagedSettings(staged, applied);
 }
 
 /** Strip fields from `staged` already delivered in `delivered`, preserving newer edits and steers. */
@@ -432,20 +416,7 @@ export function stripDeliveredReplySettings(
   staged?: ReplySettings,
   delivered?: ReplySettings,
 ): ReplySettings | undefined {
-  const compactStaged = compactReplySettings(staged);
-  if (!compactStaged) return undefined;
-  const compactDelivered = compactReplySettings(delivered);
-  if (!compactDelivered) return compactStaged;
-  const remaining: ReplySettings = { ...compactStaged };
-  if (remaining.model && remaining.model === compactDelivered.model) delete remaining.model;
-  if (remaining.effort && remaining.effort === compactDelivered.effort) delete remaining.effort;
-  if (remaining.serviceTier && remaining.serviceTier === compactDelivered.serviceTier) {
-    delete remaining.serviceTier;
-  }
-  if (remaining.permissionMode && remaining.permissionMode === compactDelivered.permissionMode) {
-    delete remaining.permissionMode;
-  }
-  return compactReplySettings(remaining);
+  return stripCoreDeliveredSettings(staged, delivered);
 }
 
 /**
@@ -458,10 +429,14 @@ export function isEmbedActiveTurnInput(input: {
   activeDelivery?: TurnDelivery;
   isRunning?: boolean;
 }): boolean {
-  if (input.activeDelivery) {
-    return !(input.activeDelivery.mode === 'queue' && !input.activeDelivery.turnId);
-  }
-  return Boolean(input.isRunning);
+  const delivery = input.activeDelivery;
+  return isCoreActiveTurnInput({
+    steerableTurnId: delivery?.mode === 'steer' ? delivery.turnId : undefined,
+    queueableTurnId: delivery?.mode === 'queue' ? delivery.turnId : undefined,
+    canDaemonQueue: delivery?.mode === 'queue' && !delivery.turnId,
+    preferQueue: delivery?.mode === 'queue',
+    activityState: input.isRunning ? 'running' : undefined,
+  });
 }
 
 /** Resolve the effective in-flight turn delivery target from runtime capabilities and user preference. */

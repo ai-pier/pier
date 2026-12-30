@@ -54,6 +54,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     locked,
     changeModel,
     changePermission,
+    stagedSettings,
     choosing,
     draftPhotos,
     draftAttachments,
@@ -127,15 +128,15 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
         ...(pendingFork.serviceTier && { serviceTier: pendingFork.serviceTier }),
       };
     }
-    if (draft.settings?.model || draft.settings?.effort || draft.settings?.serviceTier) {
+    if (stagedSettings?.model || stagedSettings?.effort || stagedSettings?.serviceTier) {
       return {
-        model: draft.settings.model,
-        effort: draft.settings.effort,
-        ...(draft.settings.serviceTier && { serviceTier: draft.settings.serviceTier }),
+        model: stagedSettings.model,
+        effort: stagedSettings.effort,
+        ...(stagedSettings.serviceTier && { serviceTier: stagedSettings.serviceTier }),
       };
     }
     return undefined;
-  }, [pendingFork, draft.settings?.model, draft.settings?.effort, draft.settings?.serviceTier]);
+  }, [pendingFork, stagedSettings?.model, stagedSettings?.effort, stagedSettings?.serviceTier]);
 
   const sendButtonMeta = deriveComposerSendButtonMeta({
     pendingFork: forkMode,
@@ -319,7 +320,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
             lastReplyModel={pendingFork ? undefined : detail.lastReplyModel}
             onChangeModel={changeModel}
             showPermissions
-            permissionMode={pendingFork?.permissionMode ?? draft.settings?.permissionMode}
+            permissionMode={pendingFork?.permissionMode ?? stagedSettings?.permissionMode}
             onChangePermission={changePermission}
             disabled={busy || stale}
             testId="composer-exec-trigger"

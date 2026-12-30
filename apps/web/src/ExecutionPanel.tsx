@@ -20,6 +20,7 @@ import {
   type ProviderProfile,
   type ReplySettings,
 } from '@ai-pier/core';
+import { effectiveStagedSettings } from '@ai-pier/core/reply-settings-projection';
 import type { PierClient } from '@ai-pier/sdk';
 import { isEventInsideConfirmDialog } from './ConfirmDialog.tsx';
 import { useLocale } from './i18n.tsx';
@@ -335,7 +336,11 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   const providerShort =
     activeProvider.mode === 'native' ? (isEn ? 'Native' : '原生') : activeProvider.label;
   const folderName = cwd ? cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd : undefined;
-  const hasAnyOverride = Boolean(effectiveModelValue || permissionMode);
+  const projectedOverride = effectiveStagedSettings(
+    { ...(effectiveModelValue ?? {}), ...(permissionMode ? { permissionMode } : {}) },
+    selection,
+  );
+  const hasAnyOverride = Boolean(projectedOverride);
 
   const summaryTooltipParts = [
     runtimeLabel,
