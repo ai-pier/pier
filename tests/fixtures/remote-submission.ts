@@ -31,9 +31,10 @@ export async function verifyRemoteSubmission({
   remoteMessages: Message[];
   releaseThumbnail: () => void;
 }) {
-  // A legacy node may acknowledge before the native input has been written.
+  // A legacy node may acknowledge before the native input has been written; idle sends
+  // wait SYNC_UNLINKED_GRACE_MS (15s) before collapsing into unlinked-copies.
   const copies = transcript.getByTestId('unlinked-copies');
-  await copies.getByText('2 条已发消息暂存本地').waitFor();
+  await copies.getByText('2 条已发消息暂存本地').waitFor({ timeout: 20_000 });
   const originalViewport = hubPage.viewportSize()!;
   for (const theme of ['light', 'dark']) {
     const current = await hubPage.locator('html').getAttribute('data-theme');
