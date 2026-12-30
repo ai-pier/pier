@@ -17,6 +17,8 @@ export { collaborativeCreationSchema, type CollaborativeCreation };
 export type RemoteCreationSecurity = {
   maxPermissionMode?: string;
   isolation?: SetSessionIsolationInput;
+  /** Preserves whether `settings.effort` was explicitly supplied by the caller vs inherited. */
+  explicitEffort?: boolean;
 };
 
 type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
@@ -115,7 +117,7 @@ export async function createNativeSession(
           : undefined;
       if (permissionMode || maxPermissionMode || isolation || sessionCreated)
         await journal.savePendingOperationSecurity(requestId, {
-          permissionMode,
+          ...(permissionMode && { permissionMode, persistPermission: true }),
           maxPermissionMode,
           isolation,
           sessionCreated,

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { opendir, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { historyLimits, PierError, type PierEvent, type Detail } from '@ai-pier/core';
 import type { HumanSendLifecycleEvent, PierPluginServerHost } from '@ai-pier/core/plugin';
@@ -46,19 +46,40 @@ async function projectRoot(host: PierPluginServerHost, path: string): Promise<Ro
   host.authorizeDirectory?.(displayPath);
   if (!(await stat(displayPath).catch(() => undefined))?.isDirectory()) throw invalid;
   try {
+    const gitOpts = {
+      cwd: displayPath,
+      timeout: 3000,
+      maxBuffer: 32768,
+      env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' },
+    };
     const { stdout } = await git(
       'git',
-      ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'],
-      {
-        cwd: displayPath,
-        timeout: 3000,
-        maxBuffer: 32768,
-        env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' },
-      },
+      ['rev-parse', '--is-bare-repository', '--git-common-dir'],
+      gitOpts,
     );
-    const [common, top] = stdout.trimEnd().split('\n');
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length < 2) {
+      throw new Error('unexpected git rev-parse output');
+    }
+    const [rawIsBare, rawCommon] = lines;
+    const common = isAbsolute(rawCommon) ? rawCommon : resolve(displayPath, rawCommon);
     const rootKey = await realpath(common);
-    const repoRoot = basename(rootKey) === '.git' ? dirname(rootKey) : await realpath(top);
+    if (rawIsBare === 'true') {
+      return { displayPath, rootKey, repoRoot: rootKey, projectName: basename(rootKey) };
+    }
+    let repoRoot: string;
+    if (basename(rootKey) === '.git') {
+      repoRoot = dirname(rootKey);
+    } else {
+      const { stdout: topStdout } = await git('git', ['rev-parse', '--show-toplevel'], gitOpts);
+      const rawTop = topStdout.trim();
+      if (!rawTop) throw new Error('unexpected git rev-parse --show-toplevel output');
+      const top = isAbsolute(rawTop) ? rawTop : resolve(displayPath, rawTop);
+      repoRoot = await realpath(top);
+    }
     return { displayPath, rootKey, repoRoot, projectName: basename(repoRoot) };
   } catch (error) {
     if (

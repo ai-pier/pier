@@ -3,7 +3,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { matterLimits } from './model.ts';
 import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
-import { migrateDirectoryPostgresV14 } from './store-directory-postgres.ts';
+import {
+  migrateDirectoryCallClaimsPostgresV28,
+  migrateDirectoryIdempotencyPostgresV27,
+  migrateDirectoryPostgresV14,
+} from './store-directory-postgres.ts';
 import { migrateGlobalMemoryPostgresV15 } from './store-global-memory-postgres.ts';
 import {
   migrateSettlementEpochIndexesPostgresV24,
@@ -33,6 +37,7 @@ export interface PostgresMattersTables {
   readonly habitLearning: string;
   readonly externalCoordinators: string;
   readonly directoryCalls: string;
+  readonly directoryCallClaims: string;
   readonly globalMemory: string;
   readonly globalMemorySync: string;
   readonly isoEpochMsFn: string;
@@ -62,6 +67,7 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     habitLearning: q('pier_matters_habit_learning'),
     externalCoordinators: q('matter_external_coordinators'),
     directoryCalls: q('matter_directory_calls'),
+    directoryCallClaims: q('matter_directory_call_claims'),
     globalMemory: q('matter_global_memory'),
     globalMemorySync: q('matter_global_memory_sync'),
     isoEpochMsFn: q('pier_matters_iso_epoch_ms'),
@@ -616,6 +622,8 @@ export async function migrateMattersPostgresSchema(
     await migrateSettlementEpochIndexesPostgresV24(tx, tables);
     await migrateSettlementEpochIndexesPostgresV25(tx, tables);
     await migrateSettlementEpochIndexesPostgresV26(tx, tables);
+    await migrateDirectoryIdempotencyPostgresV27(tx, tables);
+    await migrateDirectoryCallClaimsPostgresV28(tx, tables);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

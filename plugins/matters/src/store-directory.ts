@@ -40,6 +40,7 @@ export type DirectoryCallRow = {
   status: string;
   error_code: string | null;
   message_preview: string;
+  request_fingerprint?: string | null;
   created_at: string;
 };
 
@@ -85,6 +86,7 @@ export function mapDirectoryCall(row: DirectoryCallRow): DirectoryCallAudit {
     status: row.status as DirectoryCallStatus,
     ...(row.error_code && { errorCode: row.error_code }),
     messagePreview: row.message_preview,
+    ...(row.request_fingerprint && { requestFingerprint: row.request_fingerprint }),
     createdAt: row.created_at,
   };
 }

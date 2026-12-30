@@ -447,6 +447,68 @@ export function assertServiceTierAllowedInCatalog(
   }
 }
 
+export function assertEffortAllowedInCatalog(
+  catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'>,
+  settings: Pick<ReplySettings, 'model' | 'effort'>,
+  fallbackModel?: string,
+): string | undefined {
+  if (!settings.effort) return undefined;
+  const normalizedEffort = normalizeReplyEffortId(settings.effort);
+  if (!normalizedEffort) {
+    throw new PierError('reply_settings_invalid', '思考深度标识无效。', 409, undefined, {
+      reason: 'effort',
+      fields: ['effort'],
+      requested: settings,
+    });
+  }
+  if (catalog.controls?.effort === false) {
+    throw new PierError(
+      'reply_settings_invalid',
+      '当前运行时不支持设置思考深度。',
+      409,
+      undefined,
+      {
+        reason: 'effort',
+        fields: ['effort'],
+        requested: { ...settings, effort: normalizedEffort },
+      },
+    );
+  }
+  if (!Array.isArray(catalog.models) || catalog.models.length === 0) {
+    throw new PierError(
+      'reply_settings_invalid',
+      '当前模型目录未声明可用思考深度。',
+      409,
+      undefined,
+      {
+        reason: 'effort',
+        fields: ['effort'],
+        requested: { ...settings, effort: normalizedEffort },
+      },
+    );
+  }
+  const targetModelId =
+    settings.model ??
+    fallbackModel ??
+    catalog.current?.model ??
+    catalog.models.find((entry) => entry.isDefault)?.id ??
+    (catalog.models.length === 1 ? catalog.models[0]?.id : undefined);
+  const model = findReplyModel(catalog.models, targetModelId);
+  const efforts = Array.isArray(model?.efforts) ? model.efforts : [];
+  const normalizedLower = normalizedEffort.toLowerCase();
+  const matched = efforts.find(
+    (entry) => typeof entry?.id === 'string' && entry.id.toLowerCase() === normalizedLower,
+  );
+  if (!model || !matched) {
+    throw new PierError('reply_settings_invalid', '所选模型不支持该思考深度。', 409, undefined, {
+      reason: 'effort',
+      fields: ['effort'],
+      requested: { ...settings, effort: normalizedEffort },
+    });
+  }
+  return matched.id;
+}
+
 export function validateReplySettings(
   catalog: ReplyModels,
   settings: ReplySettings,

@@ -131,14 +131,21 @@ import {
   settleHabitLearningSqlite,
 } from './store-native-groups.ts';
 import {
+  claimDirectoryCallSqlite,
   countRecentPairSentCallsSqlite,
   createExternalCoordinatorSqlite,
   deleteExternalCoordinatorSqlite,
   ensureDirectoryTablesSqlite,
+  getDirectoryCallByRequestIdSqlite,
+  getDirectoryCallClaimSqlite,
   getExternalCoordinatorSqlite,
   listDirectoryCallsSqlite,
   listExternalCoordinatorsSqlite,
+  recordDirectoryCallAndSettleClaimSqlite,
   recordDirectoryCallSqlite,
+  releaseDirectoryCallClaimSqlite,
+  takeoverDirectoryCallClaimSqlite,
+  updateDirectoryCallClaimProgressSqlite,
   updateExternalCoordinatorSqlite,
 } from './store-directory.ts';
 import {
@@ -2924,6 +2931,36 @@ export class MattersStore {
 
   recordDirectoryCall(input: RecordDirectoryCallInput): DirectoryCallAudit {
     return recordDirectoryCallSqlite(this.db, input);
+  }
+
+  recordDirectoryCallAndSettleClaim(input: RecordDirectoryCallInput): DirectoryCallAudit {
+    return recordDirectoryCallAndSettleClaimSqlite(this.db, input);
+  }
+
+  getDirectoryCallByRequestId(requestId: string): DirectoryCallAudit | undefined {
+    return getDirectoryCallByRequestIdSqlite(this.db, requestId);
+  }
+
+  claimDirectoryCall(input: Parameters<typeof claimDirectoryCallSqlite>[1]) {
+    return claimDirectoryCallSqlite(this.db, input);
+  }
+
+  getDirectoryCallClaim(requestId: string) {
+    return getDirectoryCallClaimSqlite(this.db, requestId);
+  }
+
+  takeoverDirectoryCallClaim(input: Parameters<typeof takeoverDirectoryCallClaimSqlite>[1]) {
+    return takeoverDirectoryCallClaimSqlite(this.db, input);
+  }
+
+  updateDirectoryCallClaimProgress(
+    input: Parameters<typeof updateDirectoryCallClaimProgressSqlite>[1],
+  ): void {
+    updateDirectoryCallClaimProgressSqlite(this.db, input);
+  }
+
+  releaseDirectoryCallClaim(requestId: string, ownerInstanceId?: string): void {
+    releaseDirectoryCallClaimSqlite(this.db, requestId, ownerInstanceId);
   }
 
   listDirectoryCalls(filter?: ListDirectoryCallsFilter): DirectoryCallAudit[] {

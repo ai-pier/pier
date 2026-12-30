@@ -32,6 +32,7 @@ function compactPendingSecurity(
   if (!meta) return undefined;
   const cleaned: PendingOperationSecurity = {
     ...(meta.permissionMode !== undefined && { permissionMode: meta.permissionMode }),
+    ...(meta.persistPermission !== undefined && { persistPermission: meta.persistPermission }),
     ...(meta.permissionRevision !== undefined && { permissionRevision: meta.permissionRevision }),
     ...(meta.maxPermissionMode !== undefined && { maxPermissionMode: meta.maxPermissionMode }),
     ...(meta.isolation !== undefined && { isolation: meta.isolation }),
@@ -149,7 +150,7 @@ export async function createRemotePluginSession(
       ...(input.settings && { settings: input.settings }),
     },
     pendingSecurity: {
-      ...(permissionMode && { permissionMode }),
+      ...(permissionMode && { permissionMode, persistPermission: true }),
       ...(sessionCreated && { sessionCreated }),
     },
   });

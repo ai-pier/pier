@@ -274,7 +274,9 @@ for (const kind of ['implicit', 'explicit', 'node-only'] as const) {
         p.preferences(),
         kind === 'node-only'
           ? { hub: { revision: 0 }, node: { mode: 'default', revision: 2 } }
-          : both('default', kind === 'explicit' ? 1 : 2),
+          : kind === 'explicit'
+            ? { hub: { revision: 0 }, node: { revision: 0 } }
+            : both('default', 2),
       );
       p.remember('plan', kind === 'node-only' ? 'node' : 'both');
       const strict = p.preferences();
@@ -282,7 +284,9 @@ for (const kind of ['implicit', 'explicit', 'node-only'] as const) {
         strict,
         kind === 'node-only'
           ? { hub: { revision: 0 }, node: { mode: 'plan', revision: 3 } }
-          : both('plan', kind === 'explicit' ? 2 : 3),
+          : kind === 'explicit'
+            ? both('plan', 1)
+            : both('plan', 3),
       );
       await p.reopen();
       assert.deepEqual(p.preferences(), strict);
@@ -309,10 +313,10 @@ test('identical replay before drift leaves both revisions unchanged', async (t) 
   const p = await pair(t);
   const id = randomUUID();
   const receipt = await p.send(id, explicit);
-  assert.deepEqual(p.preferences(), both('default', 1));
+  assert.deepEqual(p.preferences(), { hub: { revision: 0 }, node: { revision: 0 } });
   assert.deepEqual(await p.send(id, explicit), receipt);
   assert.equal(p.calls.length, 1);
-  assert.deepEqual(p.preferences(), both('default', 1));
+  assert.deepEqual(p.preferences(), { hub: { revision: 0 }, node: { revision: 0 } });
 });
 
 test('implicit replay keeps client settings distinct when permission was first set after delivery', async (t) => {
@@ -366,7 +370,7 @@ test('a tighter node ceiling blocks an explicit replay without erasing the retai
   p.remote.journal.lockSessionPermissionMode(localId, 'plan');
   await assert.rejects(p.send(id, explicit), locked);
   assert.equal(p.calls.length, 1);
-  assert.deepEqual(p.preferences(), both('plan', 2));
+  assert.deepEqual(p.preferences(), both('plan', 1));
   assert.deepEqual((await p.center.client.operation(id)).receipt, receipt);
 });
 
@@ -382,11 +386,11 @@ test('a Hub route alone never proves delivery and a retained receipt still requi
   p.state.visible = true;
   await p.reopen();
   assert.deepEqual(await p.send(id, explicit), { nativeId, turnId: 'new-turn-1' });
-  assert.deepEqual(p.preferences(), both('default', 1));
+  assert.deepEqual(p.preferences(), { hub: { revision: 0 }, node: { revision: 0 } });
   p.state.visible = false;
   await assert.rejects(p.send(id, explicit), unauthorized);
   assert.equal(p.calls.length, 1);
-  assert.deepEqual(p.preferences(), both('default', 1));
+  assert.deepEqual(p.preferences(), { hub: { revision: 0 }, node: { revision: 0 } });
 });
 
 for (const side of ['node', 'hub'] as const) {
@@ -427,7 +431,8 @@ for (const side of ['node', 'hub'] as const) {
       assert.deepEqual(p.preferences(), both('plan', 3));
       assert.deepEqual(await p.send(randomUUID(), explicit), { nativeId, turnId: 'new-turn-3' });
       assert.equal(p.calls[2].applied, 'default');
-      assert.deepEqual(p.preferences(), both('default', 4));
+      // Single-turn explicit permissionMode must never overwrite durable session preferences.
+      assert.deepEqual(p.preferences(), both('plan', 3));
     },
   );
 }
@@ -468,7 +473,10 @@ test('incomparable inherited modes fail closed until the caller makes an explici
   });
   assert.deepEqual(await p.send(randomUUID(), explicit), { nativeId, turnId: 'new-turn-1' });
   assert.equal(p.calls[0].applied, 'default');
-  assert.deepEqual(p.preferences(), both('default', 2));
+  assert.deepEqual(p.preferences(), {
+    hub: { mode: 'default', revision: 1 },
+    node: { mode: 'custom', revision: 1 },
+  });
 });
 
 test('an equivalent implicit request cannot reuse an explicit ID, even after reopening', async (t) => {
@@ -478,7 +486,7 @@ test('an equivalent implicit request cannot reuse an explicit ID, even after reo
   await p.reopen();
   await assert.rejects(p.send(id), { ...conflict, message: /核对原会话.*查询操作回执/ });
   assert.deepEqual(await p.send(id, explicit), receipt);
-  assert.deepEqual(p.preferences(), both('default', 1));
+  assert.deepEqual(p.preferences(), { hub: { revision: 0 }, node: { revision: 0 } });
   assert.equal(p.calls.length, 1);
 });
 

@@ -100,6 +100,13 @@ export interface PendingSessionCreated {
 
 export interface PendingOperationSecurity {
   permissionMode?: string;
+  /**
+   * Explicit durable-intent flag. Only when `persistPermission === true` may settlement
+   * or crash recovery write `permissionMode` into `session_permissions`. Legacy entries
+   * lacking this flag are treated fail-closed as non-persistent so historical single-turn
+   * overrides can never escalate durable session permissions across upgrades or restarts.
+   */
+  persistPermission?: boolean;
   /** Optimistic-concurrency revision of session_permissions this mode was derived from. */
   permissionRevision?: number;
   maxPermissionMode?: string;

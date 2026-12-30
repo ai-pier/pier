@@ -444,7 +444,7 @@ export function registerWorkspaceRoutes(
             deviceId,
             creation: effectiveCreation,
             pendingSecurity: {
-              ...(permissionMode && { permissionMode }),
+              ...(permissionMode && { permissionMode, persistPermission: true }),
               ...(effectiveMaxMode && { maxPermissionMode: effectiveMaxMode }),
               ...(isolation && { isolation }),
               ...(lineageSessionCreated && { sessionCreated: lineageSessionCreated }),

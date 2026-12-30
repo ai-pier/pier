@@ -626,12 +626,47 @@ test('HTTP /fork sanitizes stale model/effort, skips unsupported pierMcp/permiss
   });
   assert.equal(prefRes.status, 200);
 
-  // 1. Same-runtime provider switch: proxy-alpha -> proxy-beta with stale alpha-model & xhigh effort.
+  // 0. Unified fail-closed contract: explicit unsupported effort (`xhigh`) across provider/runtime
+  //    switches MUST reject with 409 reply_settings_invalid and 0 fork/create calls.
+  for (const req of [
+    { settings: { provider: 'proxy-beta', model: 'alpha-model', effort: 'xhigh' } },
+    { settings: { provider: nativeProviderId, model: 'alpha-model', effort: 'xhigh' } },
+    {
+      agent: 'claude',
+      settings: {
+        provider: nativeProviderId,
+        model: 'alpha-model',
+        effort: 'xhigh',
+        permissionMode: 'auto-review',
+      },
+    },
+    {
+      agent: 'sidecar-ide',
+      settings: {
+        provider: nativeProviderId,
+        model: 'alpha-model',
+        effort: 'xhigh',
+        permissionMode: 'full-access',
+      },
+    },
+  ]) {
+    await assert.rejects(
+      () => client.fork(sourceId, randomUUID(), req),
+      (err: unknown) =>
+        err instanceof PierClientError &&
+        err.status === 409 &&
+        err.code === 'reply_settings_invalid',
+    );
+  }
+  assert.equal(codexForkCalls.length, 0);
+  assert.equal(claudeCreateCalls.length, 0);
+  assert.equal(sidecarCreateCalls.length, 0);
+
+  // 1. Same-runtime provider switch without explicit effort: inherits source `xhigh` and downgrades to proxy-beta default `medium`.
   const betaReceipt = await client.fork(sourceId, randomUUID(), {
     settings: {
       provider: 'proxy-beta',
       model: 'alpha-model',
-      effort: 'xhigh',
     },
   });
   assert.ok(betaReceipt.sessionId);
@@ -640,12 +675,11 @@ test('HTTP /fork sanitizes stale model/effort, skips unsupported pierMcp/permiss
   assert.equal(codexForkCalls[0]!.settings?.model, 'beta-default');
   assert.equal(codexForkCalls[0]!.settings?.effort, 'medium');
 
-  // 2. Same-runtime provider switch: proxy-alpha -> native with stale alpha-model & xhigh effort.
+  // 2. Same-runtime provider switch without explicit effort: proxy-alpha -> native downgrades inherited `xhigh` to `high`.
   const nativeReceipt = await client.fork(sourceId, randomUUID(), {
     settings: {
       provider: nativeProviderId,
       model: 'alpha-model',
-      effort: 'xhigh',
     },
   });
   assert.ok(nativeReceipt.sessionId);
@@ -654,13 +688,12 @@ test('HTTP /fork sanitizes stale model/effort, skips unsupported pierMcp/permiss
   assert.equal(codexForkCalls[1]!.settings?.model, undefined);
   assert.equal(codexForkCalls[1]!.settings?.effort, 'high');
 
-  // 3. Cross-runtime switch: codex -> claude with stale codex model/effort & codex permissionMode `auto-review`.
+  // 3. Cross-runtime switch without explicit effort: codex -> claude downgrades inherited `xhigh` to `medium` & maps `auto-review` -> `acceptEdits`.
   const claudeReceipt = await client.fork(sourceId, randomUUID(), {
     agent: 'claude',
     settings: {
       provider: nativeProviderId,
       model: 'alpha-model',
-      effort: 'xhigh',
       permissionMode: 'auto-review',
     },
   });
@@ -670,14 +703,13 @@ test('HTTP /fork sanitizes stale model/effort, skips unsupported pierMcp/permiss
   assert.equal(claudeCreateCalls[0]!.settings?.effort, 'medium');
   assert.equal(claudeCreateCalls[0]!.settings?.permissionMode, 'acceptEdits');
 
-  // 4. Cross-runtime switch to sidecar-ide (boundCwd, no permissionModes, no createModels, no pierMcp)
-  //    with full-access permission, stale model/effort, and inherited pierMcp='full' on source.
+  // 4. Cross-runtime switch to sidecar-ide without explicit effort (boundCwd, no permissionModes, no createModels, no pierMcp)
+  //    strips stale model, inherited effort, full-access permission, and inherited pierMcp='full'.
   const sidecarReceipt = await client.fork(sourceId, randomUUID(), {
     agent: 'sidecar-ide',
     settings: {
       provider: nativeProviderId,
       model: 'alpha-model',
-      effort: 'xhigh',
       permissionMode: 'full-access',
     },
   });
@@ -702,6 +734,69 @@ test('HTTP /fork sanitizes stale model/effort, skips unsupported pierMcp/permiss
       err.status === 409 &&
       err.code === 'permission_mode_unavailable',
   );
+
+  // 6. Catalog offline fail-closed regression: when model catalog throws Error('catalog offline'),
+  //    explicit effort='xhigh' MUST reject 409 reply_settings_unavailable across proxy-beta, native,
+  //    and claude with 0 fork/create calls, while omitting explicit effort still degrades cleanly.
+  const origReplyModels = providers.replyModels.bind(providers);
+  const origCodexReplyModels = codexAdapter.replyModels;
+  const origCodexCreateModels = codexAdapter.createModels;
+  const origClaudeCreateModels = claudeAdapter.createModels;
+  providers.replyModels = async () => {
+    throw new Error('catalog offline');
+  };
+  codexAdapter.replyModels = async () => {
+    throw new Error('catalog offline');
+  };
+  codexAdapter.createModels = async () => {
+    throw new Error('catalog offline');
+  };
+  claudeAdapter.createModels = async () => {
+    throw new Error('catalog offline');
+  };
+  try {
+    const codexCallsBefore = codexForkCalls.length;
+    const claudeCallsBefore = claudeCreateCalls.length;
+    for (const req of [
+      { settings: { provider: 'proxy-beta', model: 'alpha-model', effort: 'xhigh' } },
+      { settings: { provider: nativeProviderId, model: 'alpha-model', effort: 'xhigh' } },
+      {
+        agent: 'claude',
+        settings: { provider: nativeProviderId, model: 'alpha-model', effort: 'xhigh' },
+      },
+    ]) {
+      await assert.rejects(
+        () => client.fork(sourceId, randomUUID(), req),
+        (err: unknown) =>
+          err instanceof PierClientError &&
+          err.status === 409 &&
+          err.code === 'reply_settings_unavailable',
+      );
+    }
+    assert.equal(codexForkCalls.length, codexCallsBefore);
+    assert.equal(claudeCreateCalls.length, claudeCallsBefore);
+
+    // Inherited switch (no explicit effort) still strips inherited effort and succeeds.
+    const offlineInheritedBeta = await client.fork(sourceId, randomUUID(), {
+      settings: { provider: 'proxy-beta', model: 'alpha-model' },
+    });
+    assert.ok(offlineInheritedBeta.sessionId);
+    assert.equal(codexForkCalls.length, codexCallsBefore + 1);
+    assert.equal(codexForkCalls.at(-1)?.settings?.effort, undefined);
+
+    const offlineInheritedClaude = await client.fork(sourceId, randomUUID(), {
+      agent: 'claude',
+      settings: { provider: nativeProviderId, model: 'alpha-model' },
+    });
+    assert.ok(offlineInheritedClaude.sessionId);
+    assert.equal(claudeCreateCalls.length, claudeCallsBefore + 1);
+    assert.equal(claudeCreateCalls.at(-1)?.settings?.effort, undefined);
+  } finally {
+    providers.replyModels = origReplyModels;
+    codexAdapter.replyModels = origCodexReplyModels;
+    codexAdapter.createModels = origCodexCreateModels;
+    claudeAdapter.createModels = origClaudeCreateModels;
+  }
 });
 
 test('shouldRotateForkRequestId & isPreDeliveryRejectionError strictly block rotation on post-delivery/ambiguous failures', () => {

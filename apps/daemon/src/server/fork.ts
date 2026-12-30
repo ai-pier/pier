@@ -15,12 +15,12 @@ import {
   type SessionVisibility,
 } from '@ai-pier/core';
 import {
+  fallbackSanitizeForkSettings,
   resolveCrossRuntimeForkCwd,
   resolveForkPermissionSettings,
   sanitizeForkModelAndEffort,
 } from './fork-settings.ts';
 import { executeCrossRuntimeFork } from './fork-switch.ts';
-import { stripEffortSetting } from '../provider-models.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
@@ -298,11 +298,20 @@ export function registerForkRoutes(
                 nativeProviderId)
               : sourceProviderId);
           switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
+          const callerExplicitEffort = rawSettings?.effort !== undefined;
+          const inheritedSourceEffort =
+            !callerExplicitEffort && (crossRuntime || switchedProvider)
+              ? cachedForkSource.replySelection?.effort
+              : undefined;
+          const settingsForSanitize =
+            inheritedSourceEffort && !effectiveSettings?.effort
+              ? { ...effectiveSettings, effort: inheritedSourceEffort }
+              : effectiveSettings;
           if (
             !isRemoteSource &&
-            (effectiveSettings?.model ||
-              effectiveSettings?.effort ||
-              effectiveSettings?.serviceTier)
+            (settingsForSanitize?.model ||
+              settingsForSanitize?.effort ||
+              settingsForSanitize?.serviceTier)
           ) {
             effectiveSettings = await sanitizeForkModelAndEffort({
               service,
@@ -314,7 +323,8 @@ export function registerForkRoutes(
               targetProviderId,
               targetCwd: resolvedSwitchCwd?.cwd ?? cachedForkSource.session.cwd,
               crossRuntime,
-              settings: effectiveSettings,
+              explicitEffort: callerExplicitEffort,
+              settings: settingsForSanitize,
               onWarn: (code) => {
                 req.log.warn(
                   { sourceSession: sourceId, operationId: requestId, code },
@@ -340,17 +350,16 @@ export function registerForkRoutes(
             },
             'pier.fork.proxy_effort_context_unavailable',
           );
-          const explicitProvider = effectiveSettings?.provider;
-          if (!isRemoteSource && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
-            effectiveSettings =
-              explicitProvider && explicitProvider !== nativeProviderId
-                ? await providerStore.sanitizeProxySettings(
-                    explicitProvider,
-                    effectiveSettings,
-                    undefined,
-                    { principal: principals.get(req) },
-                  )
-                : stripEffortSetting(effectiveSettings);
+          if (!isRemoteSource) {
+            effectiveSettings = await fallbackSanitizeForkSettings({
+              service,
+              providerStore,
+              sourceId,
+              targetAgent,
+              settings: effectiveSettings,
+              rawSettings,
+              principal: principals.get(req),
+            });
           }
         }
       }
@@ -464,6 +473,7 @@ export function registerForkRoutes(
           text,
           images,
           effectiveSettings,
+          explicitEffort: rawSettings?.effort !== undefined,
           inheritedPierMcp,
           permissionMode,
           effectiveMaxPermissionMode,
@@ -489,7 +499,7 @@ export function registerForkRoutes(
         // Persist the security intent before the RPC: a timeout/delivery_unknown after
         // the node succeeds must still be reconcilable when the operation is polled.
         await journal.savePendingOperationSecurity(requestId, {
-          permissionMode,
+          ...(permissionMode && { permissionMode, persistPermission: true }),
           maxPermissionMode: effectiveMaxPermissionMode,
           isolation,
           sessionCreated: lineageMeta,
@@ -542,7 +552,7 @@ export function registerForkRoutes(
         requestId,
         async () => {
           await journal.savePendingOperationSecurity(requestId, {
-            permissionMode,
+            ...(permissionMode && { permissionMode, persistPermission: true }),
             maxPermissionMode: effectiveMaxPermissionMode,
             isolation,
             sessionCreated: forkLineageMeta,

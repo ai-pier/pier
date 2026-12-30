@@ -395,10 +395,14 @@ export function registerPreviewNode(
   ];
   const allowedSet = new Set(configuredAllowedPorts);
 
+  const effectiveMaxSessions = maxSessions ?? previewLimits.maxSessions;
   const engine = new PreviewEngine({
     executablePath,
     disableHeadless,
-    maxSessions,
+    maxSessions: effectiveMaxSessions,
+    onSessionEvicted: (evictedId) => {
+      removeSessionFromLeases(evictedId);
+    },
     log: (level, msg, fields) => host.log(level, msg, fields),
   });
 
@@ -486,7 +490,7 @@ export function registerPreviewNode(
       leaseId?: string;
       extraBlockedPorts?: number[];
     },
-    PreviewSessionSummary
+    PreviewSessionSummary & { evictedSessionIds?: string[]; maxSessions?: number }
   >('session.create', async (params) => {
     const leaseId =
       typeof params?.leaseId === 'string' && params.leaseId ? params.leaseId : undefined;
@@ -494,17 +498,30 @@ export function registerPreviewNode(
       throw new PierError('preview_lease_closed', '预览租约已失效，请重新打开预览。', 409);
     }
     const policy = securityPolicyForNode(params?.extraBlockedPorts);
-    const summary = await engine.createSession(params?.input ?? {}, policy, params?.ownerId);
+    const { summary, evictedSessionIds } = await engine.createSessionWithEvictions(
+      params?.input ?? {},
+      policy,
+      params?.ownerId,
+    );
     if (leaseId) {
       const leaseSet = leasedSessions.get(leaseId);
       if (!leaseSet) {
         // Lease dropped while Chromium was launching — clean up immediately with 0 leaks!
-        await engine.closeSession(summary.id).catch(() => {});
+        await engine.closeSession(summary.id).catch((err) => {
+          host.log('debug', 'Failed to close preview session after lease drop', {
+            sessionId: summary.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
         throw new PierError('preview_lease_closed', '连接已中断，已自动清理远端预览会话。', 503);
       }
       leaseSet.add(summary.id);
     }
-    return attachDeviceToSummary(summary, host.deviceId, host.deviceName);
+    return {
+      ...attachDeviceToSummary(summary, host.deviceId, host.deviceName),
+      ...(evictedSessionIds.length > 0 ? { evictedSessionIds } : {}),
+      maxSessions: effectiveMaxSessions,
+    };
   });
 
   host.registerMethod<

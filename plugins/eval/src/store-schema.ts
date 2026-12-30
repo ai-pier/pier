@@ -5,6 +5,8 @@ export const EVAL_SCHEMA_VERSION = 1;
 export function initEvalSchema(db: DatabaseSync): void {
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS eval_meta (

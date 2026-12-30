@@ -83,6 +83,7 @@ export interface DirectoryCallAudit {
   status: DirectoryCallStatus;
   errorCode?: string;
   messagePreview: string;
+  requestFingerprint?: string;
   createdAt: string;
 }
 
@@ -97,8 +98,45 @@ export interface RecordDirectoryCallInput {
   status: DirectoryCallStatus;
   errorCode?: string;
   messagePreview: string;
+  requestFingerprint?: string;
   createdAt?: string;
 }
+
+export type DirectoryCallClaimState = 'claimed' | 'dispatching' | 'delivered';
+
+export interface DirectoryCallClaim {
+  requestId: string;
+  directoryId: string;
+  directoryName: string;
+  fromSessionId?: string;
+  targetSessionId: string;
+  replyMode: PeerMessageReplyMode;
+  messagePreview: string;
+  requestFingerprint: string;
+  ownerInstanceId: string;
+  state: DirectoryCallClaimState;
+  relayRound?: number;
+  dispatchedPayloadJson?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClaimDirectoryCallInput {
+  requestId: string;
+  directoryId: string;
+  directoryName: string;
+  fromSessionId?: string;
+  targetSessionId: string;
+  replyMode: PeerMessageReplyMode;
+  messagePreview: string;
+  requestFingerprint: string;
+  ownerInstanceId: string;
+  relayRound?: number;
+}
+
+export type ClaimDirectoryCallResult =
+  | { claimed: true; claim: DirectoryCallClaim }
+  | { claimed: false; existing: DirectoryCallClaim };
 
 export interface ListDirectoryCallsFilter {
   directoryId?: string;

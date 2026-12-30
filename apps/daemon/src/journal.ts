@@ -131,13 +131,19 @@ export async function deliverClaimedOperation(
   let detached = false;
   try {
     try {
-      if (!scope.creation && scope.settings?.permissionMode)
+      // Single-turn permission overrides (`identitySettings.permissionMode`) are operation-scoped
+      // and must never be persisted to session_permissions. Only daemon-enforced ceiling/policy
+      // injections (when the caller did not specify a per-turn override) may be remembered.
+      const isSingleTurnPermissionOverride = Boolean(scope.identitySettings?.permissionMode);
+      if (!scope.creation && scope.settings?.permissionMode && !isSingleTurnPermissionOverride) {
         await journal.savePendingOperationSecurity(id, {
           permissionMode: scope.settings.permissionMode,
+          persistPermission: true,
           ...('permissionRevision' in scope && {
             permissionRevision: scope.permissionRevision,
           }),
         });
+      }
       receipt = scope.creation
         ? await journal.sessionCredentials.create(id, scope, deliver)
         : await deliver();
@@ -608,7 +614,7 @@ export class SendJournal extends SqliteJournalAccess {
         if (outcome.state === 'completed') {
           if (session && meta.maxPermissionMode)
             this.lockPermission(session, meta.maxPermissionMode);
-          if (meta.permissionMode)
+          if (meta.permissionMode && meta.persistPermission === true)
             this.rememberPermission(
               session ?? String(send.session),
               meta.permissionMode,
@@ -664,7 +670,7 @@ export class SendJournal extends SqliteJournalAccess {
       if (!row) return false;
       const meta = parsePendingSecurity(row.value);
       if (meta.maxPermissionMode) this.lockPermission(sessionId, meta.maxPermissionMode);
-      if (meta.permissionMode)
+      if (meta.permissionMode && meta.persistPermission === true)
         this.rememberPermission(sessionId, meta.permissionMode, pendingPermissionOptions(meta));
       if (meta.isolation) this.setSessionIsolation(sessionId, meta.isolation);
       if (queueSessionCreated && meta.sessionCreated) {

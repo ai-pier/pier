@@ -1,18 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   PierError,
   disallowedToolNamePattern,
   disallowedToolsLimits,
+  normalizeDisallowedTools,
   peerMessageReplyModes,
   peerSessionIdPattern,
-  type Receipt,
 } from '@ai-pier/core';
 import {
   cleanDirectoryReplyMode,
   cleanDirectorySessionId,
   directoryLimits,
-  formatDirectoryCallEnvelope,
   mergeDirectoryDisallowedTools,
   sanitizeDirectoryMessagePreview,
   type CallExternalCoordinatorInput,
@@ -23,6 +22,7 @@ import {
   type UpdateExternalCoordinatorInput,
 } from '../directory-model.ts';
 import type { MatterRouteContext } from './context.ts';
+import { createDirectoryCallCoordinator } from './directory-call-coordinator.ts';
 import { uuidParam } from './schemas.ts';
 
 function parseBoolQuery(value: string | undefined): boolean {
@@ -52,6 +52,7 @@ export function registerDirectoryRoutes(
 ): void {
   // Per-unordered-pair in-process mutex to serialize check-then-send anti-loop accounting.
   const pairLocks = new Map<string, Promise<void>>();
+  const callCoordinator = createDirectoryCallCoordinator(store, host);
 
   async function withPairRelayLock<T>(
     callerKey: string,
@@ -293,134 +294,47 @@ export function registerDirectoryRoutes(
       const requestedRound = req.body.relayRound ?? 1;
       const requestId = req.body.requestId ?? randomUUID();
       const messagePreview = sanitizeDirectoryMessagePreview(rawText);
-
-      // 1. Disabled entry check (fail closed)
-      if (!entry.enabled) {
-        await store.recordDirectoryCall({
-          directoryId: entry.id,
-          directoryName: entry.name,
-          fromSessionId: callerKey,
-          targetSessionId: entry.sessionId,
-          requestId,
-          relayRound: requestedRound,
-          replyMode,
-          status: 'failed',
-          errorCode: 'directory_entry_disabled',
-          messagePreview,
-        });
-        throw new PierError('directory_entry_disabled', '该对外应答主控已停用，禁止呼叫。', 403);
-      }
-
-      // 2. Self-call loop prevention
-      if (fromSessionId && fromSessionId === entry.sessionId) {
-        await store.recordDirectoryCall({
-          directoryId: entry.id,
-          directoryName: entry.name,
-          fromSessionId: callerKey,
-          targetSessionId: entry.sessionId,
-          requestId,
-          relayRound: requestedRound,
-          replyMode,
-          status: 'blocked_loop',
-          errorCode: 'self_call_denied',
-          messagePreview,
-        });
-        throw new PierError(
-          'self_call_denied',
-          '来源会话与目标对外主控相同，已拦截自呼叫死循环。',
-          400,
-        );
-      }
-
-      // 3. Merge disallowedTools (only pass settings when non-empty)
+      const callerDisallowedTools = normalizeDisallowedTools(req.body.disallowedTools);
       const mergedTools = mergeDirectoryDisallowedTools(
         entry.defaultDisallowedTools,
-        req.body.disallowedTools,
+        callerDisallowedTools,
       );
+      // Hash only caller-supplied parameters (not mutable directory defaults like
+      // defaultDisallowedTools / name / maxRelayRounds) so config edits during a
+      // crash window never break idempotent replay or recovery for an identical call.
+      const requestFingerprint = createHash('sha256')
+        .update(
+          JSON.stringify({
+            directoryId: entry.id,
+            targetSessionId: entry.sessionId,
+            callerKey,
+            replyMode,
+            requestedRound: req.body.relayRound ?? null,
+            text: rawText,
+            disallowedTools: callerDisallowedTools ?? null,
+          }),
+        )
+        .digest('hex');
 
       const subject = host.captureSubject(req);
       if (!subject) {
         throw new PierError('unauthorized', '当前请求缺少可验证的调用主体。', 401);
       }
 
-      // 4. Serialized anti-loop window accounting + server-derived relay round + dispatch
-      return withPairRelayLock(callerKey, entry.sessionId, async () => {
-        const sinceIso = new Date(Date.now() - directoryLimits.relayWindowMs).toISOString();
-        const recentPairCount = await store.countRecentPairSentCalls(
-          callerKey,
-          entry.sessionId,
-          sinceIso,
-        );
-        const effectiveRelayRound = Math.max(requestedRound, recentPairCount + 1);
-        if (effectiveRelayRound > entry.maxRelayRounds) {
-          await store.recordDirectoryCall({
-            directoryId: entry.id,
-            directoryName: entry.name,
-            fromSessionId: callerKey,
-            targetSessionId: entry.sessionId,
-            requestId,
-            relayRound: effectiveRelayRound,
-            replyMode,
-            status: 'blocked_loop',
-            errorCode: 'relay_loop_limit',
-            messagePreview,
-          });
-          throw new PierError(
-            'relay_loop_limit',
-            `跨主控呼叫已达到防环上限（maxRelayRounds=${entry.maxRelayRounds}），已阻断本次投递。`,
-            429,
-          );
-        }
-
-        const envelopedText = formatDirectoryCallEnvelope({
-          directoryName: entry.name,
-          relayRound: effectiveRelayRound,
-          maxRelayRounds: entry.maxRelayRounds,
-          replyMode,
-          text: rawText,
-        });
-
-        try {
-          const receipt = await host.requestAs<Receipt>(subject, {
-            origin: 'automation',
-            method: 'POST',
-            url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
-            payload: {
-              text: envelopedText,
-              requestId,
-              replyMode,
-              ...(fromSessionId && { fromSessionId }),
-              ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
-            },
-          });
-          const call = await store.recordDirectoryCall({
-            directoryId: entry.id,
-            directoryName: entry.name,
-            fromSessionId: callerKey,
-            targetSessionId: entry.sessionId,
-            requestId,
-            relayRound: effectiveRelayRound,
-            replyMode,
-            status: 'sent',
-            messagePreview,
-          });
-          return { entry, call, receipt };
-        } catch (error) {
-          const errorCode = error instanceof PierError ? error.code : 'call_failed';
-          await store.recordDirectoryCall({
-            directoryId: entry.id,
-            directoryName: entry.name,
-            fromSessionId: callerKey,
-            targetSessionId: entry.sessionId,
-            requestId,
-            relayRound: effectiveRelayRound,
-            replyMode,
-            status: 'failed',
-            errorCode,
-            messagePreview,
-          });
-          throw error;
-        }
+      return callCoordinator.execute({
+        entry,
+        rawText,
+        fromSessionId,
+        callerKey,
+        replyMode,
+        requestedRound,
+        explicitRelayRound: req.body.relayRound,
+        requestId,
+        messagePreview,
+        mergedTools,
+        requestFingerprint,
+        subject,
+        withPairRelayLock,
       });
     },
   );

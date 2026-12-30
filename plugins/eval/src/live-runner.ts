@@ -338,7 +338,7 @@ async function runLiveWorkerTurn(
             writeFileSync(abs, String(call.arguments.content ?? ''), 'utf8');
             resultObj = { ok: true, written: String(call.arguments.path ?? '') };
           } else if (call.name === 'run_check') {
-            const checkRes = spec.verify(sandbox);
+            const checkRes = await spec.verify(sandbox, deps.signal);
             resultObj = {
               ok: checkRes.passed,
               score: checkRes.score,
@@ -431,7 +431,7 @@ export async function runLiveWorkerSandbox(
     }
 
     telemetry.roundsCompleted = 1;
-    const round1 = spec.verify(sandbox);
+    const round1 = await spec.verify(sandbox, deps.signal);
     if (round1.passed) {
       finalizeRates(telemetry, t0, ttfbSamples, totalGenMs.value);
       return {
@@ -487,7 +487,7 @@ export async function runLiveWorkerSandbox(
     }
 
     telemetry.roundsCompleted = 2;
-    const round2 = spec.verify(sandbox);
+    const round2 = await spec.verify(sandbox, deps.signal);
     const r1PassedIds = new Set(round1.checks.filter((c) => c.passed).map((c) => c.id));
     const regressedChecks = round2.checks
       .filter((c) => !c.passed && r1PassedIds.has(c.id))

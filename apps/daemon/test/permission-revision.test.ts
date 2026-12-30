@@ -116,6 +116,7 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     const latest = await journal.sessionPermissionPreference('old');
     await journal.savePendingOperationSecurity('stale', {
       permissionMode: 'auto',
+      persistPermission: true,
       permissionRevision: 1,
     });
     await assert.rejects(
@@ -123,12 +124,19 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       invalidRevision,
     );
     await journal.savePendingOperationSecurity('stale', { humanSend: { delivery: 'start' } });
-    await journal.savePendingOperationSecurity('legacy', { permissionMode: 'plan' });
+    // Legacy op-meta without explicit persistPermission must fail closed and never escalate.
+    await journal.savePendingOperationSecurity('legacy', { permissionMode: 'full-access' });
+    await journal.savePendingOperationSecurity('durable-create', {
+      permissionMode: 'plan',
+      persistPermission: true,
+    });
     await exec(`INSERT INTO ${sends} (id, session, cwd, kind, digest, state, created)
-        VALUES ('local','old','/','message','digest','submitted','before');
+        VALUES ('local','old','/','message','digest','submitted','before'),
+               ('legacy-send','old','/','message','digest2','submitted','before');
       INSERT INTO ${settings} (key,value) VALUES
-        ('op-meta:local','{"permissionMode":"auto","permissionRevision":"2"}'),
-        ('op-meta:remote','{"permissionMode":"auto","permissionRevision":null}')`);
+        ('op-meta:local','{"permissionMode":"auto","persistPermission":true,"permissionRevision":"2"}'),
+        ('op-meta:remote','{"permissionMode":"auto","persistPermission":true,"permissionRevision":null}'),
+        ('op-meta:legacy-send','{"permissionMode":"full-access","permissionRevision":2}')`);
     await storage.close();
     storage = open();
     await storage.init();
@@ -143,14 +151,22 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     assert.equal(await reopened.applyPendingOperationSecurity('stale', 'old'), true);
     assert.equal(await reopened.applyPendingOperationSecurity('stale', 'old'), false);
     assert.deepEqual(await reopened.sessionPermissionPreference('old'), latest);
+    // QA1-D005 P0: legacy pending op-meta without persistPermission=true must never write session_permissions.
     assert.equal(await reopened.applyPendingOperationSecurity('legacy', 'legacy'), true);
-    assert.deepEqual(await reopened.sessionPermissionPreference('legacy'), {
+    assert.deepEqual(await reopened.sessionPermissionPreference('legacy'), { revision: 0 });
+    assert.equal(await reopened.reconcileOperation('legacy-send', outcome), true);
+    assert.deepEqual(await reopened.sessionPermissionPreference('old'), latest);
+    assert.equal(
+      await reopened.applyPendingOperationSecurity('durable-create', 'durable-create'),
+      true,
+    );
+    assert.deepEqual(await reopened.sessionPermissionPreference('durable-create'), {
       mode: 'plan',
       revision: 1,
     });
 
     // Correct only the injected bad values. Both pending entries and the submitted send must survive rollback.
-    await exec(`UPDATE ${settings} SET value='{"permissionMode":"auto","permissionRevision":2}'
+    await exec(`UPDATE ${settings} SET value='{"permissionMode":"auto","persistPermission":true,"permissionRevision":2}'
       WHERE key IN ('op-meta:local','op-meta:remote')`);
     assert.equal(await reopened.reconcileOperation('local', outcome), true);
     assert.deepEqual(await reopened.sessionPermissionPreference('old'), {

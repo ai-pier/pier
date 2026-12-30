@@ -344,7 +344,8 @@ export function registerMessageRoutes(
             enqueueOptions,
           );
           if (!enqueueResult.deduplicated) {
-            if (effectiveSettings) sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+            if (effectiveSettings)
+              sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
             for (const accept of onPeerAccepted) accept();
           }
           if (isHumanSend && !enqueueResult.deduplicated) {
@@ -539,7 +540,9 @@ export function registerMessageRoutes(
             }
             throw error;
           }
-          if (appliedPermission) {
+          // Only implicit sends (no caller-supplied single-turn permissionMode override)
+          // converge durable preferences between Hub and Node.
+          if (!settings?.permissionMode && appliedPermission) {
             await journal.rememberSessionPermissionMode(targetSessionId, appliedPermission, {
               expectedRevision: activeEnforced.permissionRevision,
             });

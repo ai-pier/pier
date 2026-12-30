@@ -13,17 +13,18 @@ import {
 } from '@ai-pier/core/plugin';
 import { registerCli } from './cli.ts';
 import type { PreviewEngineOptions } from './engine.ts';
-import type {
-  CreatePreviewSessionInput,
-  PreviewDeviceSummary,
-  PreviewFrameResponse,
-  PreviewInteractInput,
-  PreviewPickedElement,
-  PreviewProxyHttpInput,
-  PreviewProxyHttpResponse,
-  PreviewSessionSummary,
-  PreviewSnapshotResponse,
-  PreviewTargetsResponse,
+import {
+  previewLimits,
+  type CreatePreviewSessionInput,
+  type PreviewDeviceSummary,
+  type PreviewFrameResponse,
+  type PreviewInteractInput,
+  type PreviewPickedElement,
+  type PreviewProxyHttpInput,
+  type PreviewProxyHttpResponse,
+  type PreviewSessionSummary,
+  type PreviewSnapshotResponse,
+  type PreviewTargetsResponse,
 } from './model.ts';
 import {
   registerPreviewNode,
@@ -248,8 +249,27 @@ export function createPreviewPlugin(options: PreviewPluginOptions = {}): PierPlu
       ];
 
       const sessionRegistry = new Map<string, TrackedSession>();
+      const deviceCreateQueues = new Map<string, Promise<void>>();
       const remoteLeases = new Map<string, ActiveRemoteLease>();
       const pendingLeases = new Map<string, Promise<string>>();
+
+      async function withDeviceCreateLock<T>(deviceId: string, task: () => Promise<T>): Promise<T> {
+        const prev = deviceCreateQueues.get(deviceId) ?? Promise.resolve();
+        let release!: () => void;
+        const next = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        deviceCreateQueues.set(deviceId, next);
+        await prev;
+        try {
+          return await task();
+        } finally {
+          if (deviceCreateQueues.get(deviceId) === next) {
+            deviceCreateQueues.delete(deviceId);
+          }
+          release();
+        }
+      }
 
       let cachedLocalDevice: PierPluginDeviceInfo | null = null;
 
@@ -894,37 +914,55 @@ export function createPreviewPlugin(options: PreviewPluginOptions = {}): PierPlu
               const targetDevice = await resolveTargetDevice(req, 'write', body.deviceId);
               const principal = host.getRequestPrincipal(req);
               const extraBlockedPorts = extraBlockedPortsFor(api, req, targetDevice.local);
-              const leaseId = await ensureRemoteLease(targetDevice, req);
+              const summary = await withDeviceCreateLock(targetDevice.id, async () => {
+                const leaseId = await ensureRemoteLease(targetDevice, req);
+                const created = await host.callDevicePlugin<
+                  PreviewSessionSummary & { evictedSessionIds?: string[]; maxSessions?: number }
+                >(
+                  targetDevice.id,
+                  'preview',
+                  'session.create',
+                  {
+                    input: body,
+                    ownerId: principal?.id,
+                    ...(leaseId ? { leaseId } : {}),
+                    extraBlockedPorts,
+                  },
+                  { request: req },
+                );
 
-              const created = await host.callDevicePlugin<PreviewSessionSummary>(
-                targetDevice.id,
-                'preview',
-                'session.create',
-                {
-                  input: body,
+                const {
+                  evictedSessionIds,
+                  maxSessions: _deviceMaxSessions,
+                  ...createdSummary
+                } = created;
+                if (Array.isArray(evictedSessionIds)) {
+                  for (const evictedId of evictedSessionIds) {
+                    if (typeof evictedId === 'string' && evictedId !== createdSummary.id) {
+                      evictSessionLocalState(evictedId);
+                    }
+                  }
+                }
+
+                const nextSummary: PreviewSessionSummary = {
+                  ...createdSummary,
+                  deviceId: targetDevice.id,
+                  deviceName: targetDevice.name,
+                  local: targetDevice.local,
+                };
+                sessionRegistry.set(nextSummary.id, {
+                  id: nextSummary.id,
+                  deviceId: targetDevice.id,
+                  deviceName: targetDevice.name,
+                  local: targetDevice.local,
                   ownerId: principal?.id,
-                  ...(leaseId ? { leaseId } : {}),
-                  extraBlockedPorts,
-                },
-                { request: req },
-              );
-
-              const summary: PreviewSessionSummary = {
-                ...created,
-                deviceId: targetDevice.id,
-                deviceName: targetDevice.name,
-                local: targetDevice.local,
-              };
-              sessionRegistry.set(summary.id, {
-                id: summary.id,
-                deviceId: targetDevice.id,
-                deviceName: targetDevice.name,
-                local: targetDevice.local,
-                ownerId: principal?.id,
-                summary,
-                activeStreams: new Set(),
-                activeSseClosers: new Set(),
+                  summary: nextSummary,
+                  activeStreams: new Set(),
+                  activeSseClosers: new Set(),
+                });
+                return nextSummary;
               });
+
               reply.header('Cache-Control', 'no-store');
               reply.header('X-Content-Type-Options', 'nosniff');
               return summary;
