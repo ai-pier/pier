@@ -1,4 +1,5 @@
 import { useId, useMemo, useState } from 'react';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import {
   type SuccessionGroupOverride,
   type SuccessionGroupPreset,
@@ -15,19 +16,24 @@ interface PresetSelectProps {
 }
 
 export function PresetSelect({ value, isEn, disabled, title, onChange }: PresetSelectProps) {
+  const options = [
+    { value: 'lightweight_daily', label: isEn ? 'Lightweight daily' : '每日轻装换班' },
+    { value: 'coding', label: isEn ? 'Deep project (default)' : '深度项目档（默认）' },
+    { value: 'remind_only', label: isEn ? 'Reminders only' : '只提醒，不自动换' },
+    { value: 'disabled', label: isEn ? 'Off (no reminders)' : '不自动换班（关闭）' },
+  ] as const;
   return (
-    <select
+    <PierSelect
       className="psuc-input"
+      variant="compact"
+      searchable={false}
+      locale={isEn ? 'en' : 'zh'}
       value={value}
       disabled={disabled}
-      aria-label={[title, isEn ? 'Handover mode' : '换班方式'].filter(Boolean).join(' · ')}
-      onChange={(e) => onChange(e.target.value as SuccessionGroupPreset)}
-    >
-      <option value="lightweight_daily">{isEn ? 'Lightweight daily' : '每日轻装换班'}</option>
-      <option value="coding">{isEn ? 'Deep project (default)' : '深度项目档（默认）'}</option>
-      <option value="remind_only">{isEn ? 'Reminders only' : '只提醒，不自动换'}</option>
-      <option value="disabled">{isEn ? 'Off (no reminders)' : '不自动换班（关闭）'}</option>
-    </select>
+      ariaLabel={[title, isEn ? 'Handover mode' : '换班方式'].filter(Boolean).join(' · ')}
+      options={options}
+      onChange={(next) => onChange(next as SuccessionGroupPreset)}
+    />
   );
 }
 

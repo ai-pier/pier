@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import {
   isGroupOverrideKey,
   type SuccessionGroupOverride,
@@ -248,19 +249,21 @@ function DailySettings({
       <div className="psuc-actions">
         <label className="psuc-metric">
           {isEn ? 'Start a new day at' : '每日换班切点时间'}
-          <select
+          <PierSelect
             className="psuc-input"
-            data-testid="succession-dailyRolloverHour"
-            value={daily.rolloverHour}
+            variant="compact"
+            searchable={false}
+            locale={isEn ? 'en' : 'zh'}
+            testId="succession-dailyRolloverHour"
+            ariaLabel={isEn ? 'Start a new day at' : '每日换班切点时间'}
+            value={String(daily.rolloverHour)}
             disabled={!canEdit}
-            onChange={(e) => update({ ...override, dailyRolloverHour: Number(e.target.value) })}
-          >
-            {Array.from({ length: 24 }, (_, h) => (
-              <option key={h} value={h}>
-                {hourLabel(h)}
-              </option>
-            ))}
-          </select>
+            options={Array.from({ length: 24 }, (_, h) => ({
+              value: String(h),
+              label: hourLabel(h),
+            }))}
+            onChange={(next) => update({ ...override, dailyRolloverHour: Number(next) })}
+          />
         </label>
         {field(
           'dailyIdleMinutes',

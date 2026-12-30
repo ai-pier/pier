@@ -349,7 +349,21 @@ test('ProviderStore preserves extension listModels efforts even after probe() an
       settings: { provider: 'reasoning-gw', model: 'proxy-plain', effort: 'low' },
     },
   });
-  assert.equal(f2.statusCode, 200);
+  assert.equal(f2.statusCode, 409);
+  assert.equal(f2.json().error?.code, 'reply_settings_invalid');
+  assert.equal(forkSettings.length, 1);
+
+  const f2Inherited = await app.inject({
+    method: 'POST',
+    url: `/api/sessions/${encodeURIComponent(sessionId)}/fork`,
+    headers: authHeaders,
+    payload: {
+      text: 'fork plain inherited',
+      requestId: randomUUID(),
+      settings: { provider: 'reasoning-gw', model: 'proxy-plain' },
+    },
+  });
+  assert.equal(f2Inherited.statusCode, 200);
   assert.equal(forkSettings[1]?.model, 'proxy-plain');
   assert.equal(forkSettings[1]?.effort, undefined);
 

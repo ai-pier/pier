@@ -97,6 +97,14 @@ export interface SpawnIsolatedDaemonOptions {
   runtimeConfig?: string;
   logLevel?: string;
   readyTimeoutMs?: number;
+  onSpawned?: (handle: {
+    pid: number;
+    stopGracefully(timeoutMs?: number): Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      elapsedMs: number;
+    }>;
+  }) => void;
 }
 
 export interface SpawnedPierDaemon {
@@ -188,6 +196,7 @@ export async function spawnIsolatedPierServe(
     }
     return { code: result.code, signal: result.signal, elapsedMs: Date.now() - stopStart };
   };
+  options.onSpawned?.({ pid: child.pid ?? 0, stopGracefully });
 
   const baseUrl = `http://127.0.0.1:${port}`;
   try {

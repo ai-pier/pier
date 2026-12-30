@@ -194,6 +194,7 @@ async function runCanary() {
   let daemon;
   let daemonPid = 0;
   let cleanupPromise;
+  let signalReceived = false;
 
   const cleanupResources = async () => {
     if (cleanupPromise) return cleanupPromise;
@@ -209,6 +210,7 @@ async function runCanary() {
   };
 
   const onSignal = (signal) => {
+    signalReceived = true;
     const code = signal === 'SIGINT' ? 130 : 143;
     void cleanupResources().finally(() => {
       process.exit(code);
@@ -254,6 +256,12 @@ async function runCanary() {
       port,
       runtimeConfig,
       readyTimeoutMs: 45_000,
+      onSpawned: (handle) => {
+        daemon = handle;
+        if (signalReceived) {
+          void handle.stopGracefully(5_000).catch(() => undefined);
+        }
+      },
     });
     daemonPid = daemon.pid;
     const startupMs = daemon.startupMs;
