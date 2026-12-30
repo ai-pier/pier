@@ -538,6 +538,7 @@ export function Workspace({
                 locale={locale}
                 theme={theme}
                 onSelectSession={openInConsole}
+                onPreviewSession={openSessionSideTab}
                 onOpenSidePaneTab={openPluginSideTab}
                 onNavigateView={navigateView}
                 sidePaneElement={sidePaneElement}

@@ -29,6 +29,7 @@ export const builtinPluginAliases = {
   world: '@ai-pier/plugin-world',
   eval: '@ai-pier/plugin-eval',
   briefing: '@ai-pier/plugin-briefing',
+  captain: '@ai-pier/plugin-captain',
 };
 
 export function expandBuiltinPluginAlias(target: string) {

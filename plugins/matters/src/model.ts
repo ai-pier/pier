@@ -692,6 +692,10 @@ export interface BootstrapMatterInput extends CreateMatterInput {
   settings?: ReplySettings;
   pierMcp?: PierMcpAccess;
   requestId?: string;
+  /** Optional git worktree isolation policy when launching a new coordinator session. */
+  worktree?: WorktreePolicy;
+  branch?: string;
+  baseBranch?: string;
   /** Optional initial shared memory written synchronously when bootstrapping (defaults to key: 'context'). */
   initialMemory?: BootstrapMatterMemoryInput;
   /** Optional batch of initial shared memories (up to 8 entries); overrides template skeletons when provided. */
@@ -706,6 +710,8 @@ export interface BootstrapMatterResult {
   memory?: MatterMemoryEntry;
   memories?: MatterMemoryEntry[];
   receipt?: Receipt;
+  worktree?: import('./worktree.ts').WorktreeInfo;
+  worktreeManaged?: boolean;
   coordinatorHint?: string;
   instruction?: string;
 }

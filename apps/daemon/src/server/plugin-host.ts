@@ -4,6 +4,7 @@ import type {
   PluginAttentionFilter,
   PluginAttentionProvider,
   PluginSessionTopologyProvider,
+  SessionProtectionProvider,
 } from '@ai-pier/core/plugin';
 import { type PluginServerHost } from '../plugin-server.ts';
 import { FederatedService } from '../federated-service.ts';
@@ -49,6 +50,10 @@ export function createPluginHost(context: RoutingContext) {
   const sessionTopologyProviders: Array<{
     pluginId: string;
     provider: PluginSessionTopologyProvider;
+  }> = [];
+  const sessionProtectionProviders: Array<{
+    pluginId: string;
+    provider: SessionProtectionProvider;
   }> = [];
   const successionRegistry = createSessionSuccessionRegistry((fields, message) => {
     app.log.warn(fields, message);
@@ -240,6 +245,7 @@ export function createPluginHost(context: RoutingContext) {
     attentionProviders,
     attentionFilters,
     sessionTopologyProviders,
+    sessionProtectionProviders,
     successionRegistry,
     extensionHost,
     requestAsRoutes: requests.requestAsRoutes,

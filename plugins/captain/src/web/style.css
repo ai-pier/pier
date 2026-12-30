@@ -1,0 +1,10 @@
+.pier-captain-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  min-height: 240px;
+  color: var(--pier-hud-text, #111827);
+  background: var(--pier-hud-bg, transparent);
+  font-size: 14px;
+}

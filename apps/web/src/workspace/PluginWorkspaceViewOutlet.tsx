@@ -15,6 +15,7 @@ export function PluginWorkspaceViewOutlet({
   locale,
   theme,
   onSelectSession,
+  onPreviewSession,
   onOpenSidePaneTab,
   onNavigateView,
   sidePaneElement,
@@ -23,6 +24,7 @@ export function PluginWorkspaceViewOutlet({
   locale: 'zh' | 'en';
   theme: ThemeMode;
   onSelectSession(id: string, options?: PierWorkspaceViewSelectSessionOptions): void;
+  onPreviewSession?(sessionId: string): void;
   onOpenSidePaneTab(tabId: string): void;
   onNavigateView(next: string): void;
   sidePaneElement: ReactNode;
@@ -35,8 +37,13 @@ export function PluginWorkspaceViewOutlet({
   const overlayStack = useMemo(() => createScopedOverlayStack(), [entry?.key]);
   const eventCleanups = useMemo(() => new Set<() => void>(), [entry?.key]);
 
-  const actionsRef = useRef({ onSelectSession, onOpenSidePaneTab, onNavigateView });
-  actionsRef.current = { onSelectSession, onOpenSidePaneTab, onNavigateView };
+  const actionsRef = useRef({
+    onSelectSession,
+    onPreviewSession,
+    onOpenSidePaneTab,
+    onNavigateView,
+  });
+  actionsRef.current = { onSelectSession, onPreviewSession, onOpenSidePaneTab, onNavigateView };
 
   useEffect(() => {
     return () => {
@@ -87,6 +94,9 @@ export function PluginWorkspaceViewOutlet({
       actionsRef.current.onSelectSession(id, options),
     [],
   );
+  const previewSession = useCallback((sessionId: string) => {
+    actionsRef.current.onPreviewSession?.(sessionId);
+  }, []);
   const openSidePaneTab = useCallback(
     (tabId: string) => actionsRef.current.onOpenSidePaneTab(tabId),
     [],
@@ -108,6 +118,7 @@ export function PluginWorkspaceViewOutlet({
       theme,
       isActive: true,
       selectSession,
+      ...(onPreviewSession && { previewSession }),
       openSidePaneTab,
       navigateView,
       openPlugins,
@@ -122,6 +133,8 @@ export function PluginWorkspaceViewOutlet({
       locale,
       theme,
       selectSession,
+      onPreviewSession,
+      previewSession,
       openSidePaneTab,
       navigateView,
       openPlugins,

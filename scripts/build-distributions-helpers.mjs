@@ -165,6 +165,12 @@ export const OFFICIAL_SIMPLE_PLUGINS = [
     stagingName: 'plugin-briefing',
     importedLibraries: ['node:sqlite'],
   },
+  {
+    id: 'captain',
+    dir: 'plugins/captain',
+    stagingName: 'plugin-captain',
+    importedLibraries: ['node:sqlite'],
+  },
 ];
 
 export async function buildOfficialPlugin({

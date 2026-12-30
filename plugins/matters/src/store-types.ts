@@ -612,6 +612,15 @@ export interface MattersStoreLike {
   workspaceSnapshot(): MaybePromise<MatterWorkspaceSnapshot>;
   compactWorkspaceSnapshot?(): MaybePromise<MatterWorkspaceSnapshot>;
   readTopologySnapshot?(): MaybePromise<import('./store-topology.ts').MatterTopologySnapshot>;
+  getBootstrapOperation?(
+    requestId: string,
+  ): MaybePromise<import('./store-bootstrap-ops.ts').BootstrapOperationRecord | undefined>;
+  upsertBootstrapOperation?(input: {
+    requestId: string;
+    matterId: string;
+    coordinatorSessionId?: string;
+    worktree?: import('./worktree.ts').WorktreeInfo;
+  }): MaybePromise<import('./store-bootstrap-ops.ts').BootstrapOperationRecord>;
   /**
    * Targeted O(k) read of focused bindings, active matters, and child delegations for a specific
    * candidate session set (used by attention filtering to avoid full workspace scans).

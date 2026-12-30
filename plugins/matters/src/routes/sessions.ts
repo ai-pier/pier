@@ -12,6 +12,7 @@ import {
   type CreateMatterMemoryInput,
 } from '../model.ts';
 import { isPilotCoordinator } from '../coordinator.ts';
+import { assertSessionGroupable } from '../session-protection.ts';
 import { emitMemoryUpserted, emitTransition } from '../events.ts';
 import { delegationCloseReason } from '../callback-state.ts';
 import { deliveryReceiptJsonSchema } from '../delivery-receipt.ts';
@@ -248,6 +249,7 @@ export function registerSessionRoutes(
     },
     async (req) => {
       assertNoMatterGrant(req);
+      await assertSessionGroupable(host, req.body.sessionId);
       const targetMatter = await store.requireMatter(req.params.matterId);
       await assertMatterAccess(req, 'write', targetMatter);
       if (host.getRequestPrincipal(req)?.role === 'user') {

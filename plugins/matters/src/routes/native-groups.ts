@@ -20,6 +20,7 @@ import {
   type NativeGroupsListResponse,
 } from '../native-groups.ts';
 import type { Matter, MatterSessionBinding } from '../model.ts';
+import { isSessionGroupProtected } from '../session-protection.ts';
 import type { MatterRouteContext } from './context.ts';
 import { matterIdParams } from './schemas.ts';
 
@@ -299,6 +300,10 @@ export function registerNativeGroupsRoutes(
         const newlyAssigned: string[] = [];
         let skipped = 0;
         for (const session of group.sessions) {
+          if (await isSessionGroupProtected(host, session.id)) {
+            skipped += 1;
+            continue;
+          }
           if (principal?.role === 'user') {
             const allowed = await host.authorizeSession(req, 'reply', session.id);
             if (!allowed) {
