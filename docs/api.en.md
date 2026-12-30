@@ -153,7 +153,7 @@ pier matter create "AI Pier" [--parent "$ROOT_ID"] [--summary "Goals"] [--max-au
 pier matter update "$MATTER_ID" [--max-auto-rounds <n>] [--permission-mode <mode> | --clear-permission-mode] [--summary <text>]
 pier matter show "$MATTER_ID" [--session <id>] [--query <text>] [--only-active] [--descendants]
 pier matter note "$SESSION_ID" [--summary <text> | --clear-summary] [--tags <a,b> | --clear-tags] [--state active|done|archived]
-pier matter dispatch "$MATTER_ID" --goal <text> [--supervisor <id>] [--agent <agent>] [--cwd <dir>] [--text <text> | --stdin] [--acceptance <text>] [--role member|coordinator] [--device <id>] [--provider <id>] [--model <model>] [--effort <effort>] [--permission-mode <mode>] [--mcp read|read-write] [--max-auto-rounds <n>] [--request-id <uuid>]
+pier matter dispatch "$MATTER_ID" --goal <text> [--mode <mode>] [--route-role <role>] [--supervisor <id>] [--agent <agent>] [--cwd <dir>] [--text <text> | --stdin] [--acceptance <text>] [--role member|coordinator] [--device <id>] [--provider <id>] [--model <model>] [--effort <effort>] [--permission-mode <mode>] [--mcp read|read-write] [--max-auto-rounds <n>] [--request-id <uuid>]
 pier matter assign "$MATTER_ID" "$SESSION_ID" [--role member|coordinator] [--mode organize|collaborate]
 pier matter unassign "$SESSION_ID"
 pier matter progress "$MATTER_ID"
@@ -185,6 +185,10 @@ pier skill install [--target agents|claude|codex|all]
 `PATCH /api/matters/sessions/:sessionId/index` accepts partial `summary` (500 characters, null or empty clears the watermark), `tags` (8 × 40, [] clears), `workState`, `indexedBy` and `indexedSessionUpdatedAt`. A nonempty summary snapshots the current catalog time unless supplied explicitly. Returns `{ binding, indexStatus, dirty }`. No model calls. The SDK exposes `getMatter(id, filters)` and `updateMatterSessionIndex(id, input)`.
 
 `POST /api/matters/dispatch` accepts `matterId`, `goal`, `text` and optional overrides. Without a supervisor the CLI needs `--agent` and uses the working directory. CLI text defaults to the goal, MCP access to read-write. Changing runtime or device isolates settings, changing provider resets model and effort, changing model resets effort. Admin callers can send `actor: "agent"` to `POST /api/sessions/:id/messages`.
+
+Choose the task with `mode`. Implementation (`work`, default), general tasks (`general`) and quick tasks (`fast`) follow granted permissions. Diagnosis (`debug`), triage (`triage`), screenshot inspection (`visual`, requires image support), architecture (`architecture`), planning (`plan`) and review (`review`) are read-only tasks with at most read access to Pier MCP. The four new analysis modes require native read-only or plan mode. A review can attach a diff or analysis report via `targetDelegationId` from a non-review task under the same matter and supervisor.
+
+With experiments enabled, configure `dispatchProfiles` and `rolePrompts` per mode. For supervised tasks, explicit choices take priority over the mode preset. Automatic routing fills in unspecified choices. The optional `role` (`--route-role` in the CLI) overrides routing and context selection only and defaults to `mode`.
 
 ### Settings and plugin management
 

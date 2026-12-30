@@ -1,6 +1,11 @@
 import { type Command, InvalidArgumentError, Option } from 'commander';
 import type { MattersClient } from './client.ts';
-import { experimentalSettingsPatch, intakeDecisions, intakeRouteSchema } from './model.ts';
+import {
+  dispatchModes,
+  experimentalSettingsPatch,
+  intakeDecisions,
+  intakeRouteSchema,
+} from './model.ts';
 
 export function registerMatterOpsCli(
   matterCommand: Command,
@@ -73,7 +78,7 @@ export function registerMatterOpsCli(
     .option('--set <json>', '部分更新实验设置，可传 rolePrompts 和 dispatchProfiles')
     .option(
       '--role-prompts <json>',
-      '按角色更新 coordinator / work / plan / review 行为提示词，空串恢复默认',
+      `按角色更新 coordinator / ${dispatchModes.join(' / ')} 行为提示词，空串恢复默认`,
     )
     .action(
       async (opts: {

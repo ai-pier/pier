@@ -7,6 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { PGlite } from '@electric-sql/pglite';
+import { routingStandardRoles } from '../packages/core/src/routing.ts';
 import { makeDirectPluginDb, withPluginDatabase } from './helpers/plugin-db.ts';
 import { chromium } from 'playwright';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
@@ -103,11 +104,18 @@ async function fixture(t: TestContext, failure?: string, pg?: PGlite) {
       },
     };
   }
+  const planOnly = adapter('plan-only-full', [
+    'default',
+    'accept-edits',
+    'auto',
+    'plan',
+    'full-access',
+  ]);
   const service = new PierService(
     [
       adapter('source', ['full-access', 'plan', 'read-only']),
       adapter('other', ['read-only', 'full-access'], false),
-      adapter('plan-only-full', ['default', 'accept-edits', 'auto', 'plan', 'full-access']),
+      planOnly,
       adapter('claude-like', ['dontAsk', 'acceptEdits', 'plan', 'bypassPermissions']),
       adapter('plan-no-full', ['default', 'plan']),
       adapter('no-readonly', ['default', 'full-access']),
@@ -193,6 +201,7 @@ async function fixture(t: TestContext, failure?: string, pg?: PGlite) {
     launches,
     sessions,
     unlisted,
+    planOnly,
     lead: sessions.get(nativeId)!,
   };
 }
@@ -249,6 +258,71 @@ test('disabled experiments keep ordinary prompts and inheritance, explicit modes
   await assert.rejects(dispatch({ agent: 'plain' }), { status: 409 });
 });
 
+test('analysis modes use independent presets, stay read-only and supply their report to review', async (t) => {
+  const { client, dispatch, repo, sessions, planOnly } = await fixture(t);
+  await client.updateExperimentalSettings({
+    enabled: true,
+    dispatchProfiles: { work: { agent: 'other' } },
+    rolePrompts: { work: 'Implementation only' },
+  });
+  for (const mode of ['debug', 'triage', 'visual', 'architecture'] as const) {
+    const child = await dispatch({ mode, worktree: 'auto', pierMcp: 'read-write' });
+    assert.equal(child.delegation.dispatchMode, mode);
+    assert.equal(child.launch.agent, 'source');
+    assert.equal(child.launch.settings?.permissionMode, 'read-only');
+    assert.equal(child.launch.pierMcp, 'read');
+    assert.equal(child.launch.cwd, repo);
+    assert.equal(child.worktree?.managed, false);
+    assert.ok(child.launch.text.includes('mode=' + mode));
+    assert.match(child.launch.text, /当前为只读权限/);
+    assert.doesNotMatch(child.launch.text, /Implementation only/);
+  }
+  planOnly.createModels = async () => ({
+    controls: { model: true, effort: true },
+    models: [
+      {
+        id: 'gemini-4-neon',
+        name: 'Neon',
+        defaultEffort: 'medium',
+        efforts: [
+          { id: 'medium', description: 'Medium' },
+          { id: 'high', description: 'High' },
+        ],
+      },
+    ],
+  });
+  await client.updateExperimentalSettings({
+    dispatchProfiles: {
+      debug: { agent: 'plan-only-full', model: 'gemini-4-neon', effort: 'high' },
+    },
+    rolePrompts: { debug: 'Trace the cause' },
+  });
+  await assert.rejects(dispatch({ mode: 'debug', agent: 'no-readonly' }), {
+    code: 'permission_mode_unavailable',
+  });
+  const debug = await dispatch({ mode: 'debug' });
+  assert.equal(debug.launch.agent, 'plan-only-full');
+  assert.equal(debug.launch.settings?.model, 'gemini-4-neon');
+  assert.equal(debug.launch.settings?.effort, 'high');
+  assert.equal(debug.launch.settings?.permissionMode, 'plan');
+  assert.equal(debug.launch.pierMcp, 'read');
+  assert.match(debug.launch.text, /Trace the cause/);
+  assert.match(debug.launch.text, /当前为只读权限/);
+  assert.equal((await dispatch({ mode: 'debug', agent: 'source' })).launch.agent, 'source');
+  sessions.get(debug.receipt.nativeId)!.messages.push({
+    id: randomUUID(),
+    role: 'assistant',
+    text: 'Evidence from logs',
+  });
+  const review = await dispatch({ mode: 'review', targetDelegationId: debug.delegation.id });
+  assert.match(review.launch.text, /Evidence from logs/);
+  await client.updateExperimentalSettings({ enabled: false });
+  const disabled = await dispatch({ mode: 'debug' });
+  assert.equal(disabled.launch.settings?.effort, 'medium');
+  assert.doesNotMatch(disabled.launch.text, /Trace the cause/);
+  assert.equal(disabled.launch.pierMcp, 'read');
+});
+
 test('dispatch profiles and custom role instructions preserve protocol and review context', async (t) => {
   const { repo, client, dispatch, sessions, input, api, providers } = await fixture(t);
   providers.registerExtension('profile-test', {
@@ -270,7 +344,7 @@ test('dispatch profiles and custom role instructions preserve protocol and revie
     })),
   });
   const defaults = (await client.getExperimentalSettings()).defaultRolePrompts;
-  assert.deepEqual(Object.keys(defaults).sort(), ['coordinator', 'plan', 'review', 'work']);
+  assert.deepEqual(Object.keys(defaults).sort(), ['coordinator', ...routingStandardRoles].sort());
   assert.doesNotMatch(JSON.stringify(defaults), /reviewRev|findings/);
   await assert.rejects(
     api.requestJson('/api/matters/settings', {
@@ -561,6 +635,15 @@ test('only an active Pilot Mode supervisor defaults to automatic worktree isolat
   assert.equal((await dispatch(pilot)).delegation.worktreeManaged, true);
   assert.equal((await dispatch({ ...pilot, worktree: 'none' })).launch.cwd, repo);
   assert.equal((await dispatch({ ...pilot, mode: 'plan' })).launch.cwd, repo);
+  for (const mode of ['general', 'fast'] as const) {
+    const task = await dispatch({ ...pilot, mode });
+    assert.equal(task.delegation.worktreeManaged, true);
+    assert.equal(task.delegation.dispatchMode, mode);
+    const read = await dispatch({ ...pilot, mode, settings: { permissionMode: 'read-only' } });
+    assert.equal(read.launch.cwd, repo);
+    assert.equal(read.launch.pierMcp, 'read');
+  }
+  assert.equal((await dispatch({ ...pilot, mode: 'debug' })).launch.cwd, repo);
   assert.equal((await dispatch()).launch.cwd, repo);
   await api.send(input.supervisorSessionId, 'Continue manually', randomUUID());
   assert.equal((await dispatch()).launch.cwd, repo);
@@ -720,6 +803,15 @@ test('MCP and CLI expose the same dispatch, role and lifecycle options', async (
   await cli('plugin', 'add', resolve('plugins/matters'));
   const command = async (...args: string[]) => JSON.parse(await cli('matter', ...args));
   await command('settings', '--experimental', 'on', '--role-prompts', '{"review":"Check proof"}');
+  const diagnosis = await command(
+    'dispatch',
+    input.matterId,
+    '--goal',
+    'Investigate',
+    '--mode',
+    'debug',
+  );
+  assert.match(launches.get(diagnosis.nativeId)!.text, /mode=debug/);
   const task = await command(
     'dispatch',
     input.matterId,

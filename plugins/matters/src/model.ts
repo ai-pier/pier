@@ -9,7 +9,12 @@ import type {
   SessionTurnFailure,
 } from '@ai-pier/core';
 import type { ColdStartLocale } from './cold-start.ts';
-import type { RoutingBudget, RoutingNeed, RoutingRiskLevel } from '@ai-pier/core/routing';
+import {
+  routingStandardRoles,
+  type RoutingBudget,
+  type RoutingNeed,
+  type RoutingRiskLevel,
+} from '@ai-pier/core/routing';
 import type {
   DispatchContextRefs,
   MatterContextPacks,
@@ -46,6 +51,15 @@ import {
 
 export { resolveInheritedPermissionMode };
 
+export const dispatchModes = routingStandardRoles;
+export type DispatchMode = (typeof dispatchModes)[number];
+export const dispatchModeHelp =
+  '按任务选择 mode。work 开发（默认），general 通用，fast 简单操作。只读任务用 debug 故障排查、triage 分诊、visual 截图走查、architecture 架构设计、plan 独立方案、review 审查。';
+
+export function isExecutionMode(mode: DispatchMode) {
+  return mode === 'work' || mode === 'general' || mode === 'fast';
+}
+
 const profile = z
   .strictObject({
     agent: z.string().optional(),
@@ -58,8 +72,8 @@ const prompt = z.string().max(4000).optional();
 export const experimentalSettingsSchema = z.strictObject({
   enabled: z.boolean(),
   autoGroupEnabled: z.boolean(),
-  dispatchProfiles: z.strictObject({ work: profile, plan: profile, review: profile }),
-  rolePrompts: z.strictObject({ coordinator: prompt, work: prompt, plan: prompt, review: prompt }),
+  dispatchProfiles: z.partialRecord(z.enum(dispatchModes), profile),
+  rolePrompts: z.partialRecord(z.enum(['coordinator', ...dispatchModes]), prompt),
 });
 export type MatterExperimentalSettings = z.infer<typeof experimentalSettingsSchema>;
 export const experimentalSettingsPatch = experimentalSettingsSchema.partial();
@@ -355,8 +369,6 @@ export interface EscalationDecision {
   customText?: string;
 }
 
-export const dispatchModes = ['work', 'plan', 'review'] as const;
-export type DispatchMode = (typeof dispatchModes)[number];
 export const worktreePolicies = ['auto', 'create', 'none'] as const;
 export type WorktreePolicy = (typeof worktreePolicies)[number];
 

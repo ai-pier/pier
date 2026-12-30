@@ -38,6 +38,7 @@ import {
 } from '@ai-pier/core/routing';
 import {
   dispatchModes,
+  isExecutionMode,
   worktreePolicies,
   matterLimits,
   matterSessionRoles,
@@ -106,12 +107,12 @@ export function dispatchTarget(
 }
 
 /**
- * Resolve the concrete permission mode for a read-only dispatch (`review`/`plan`, or a
- * `work` dispatch whose inherited/explicit tier is read-only).
+ * Resolve the concrete permission mode for analysis tasks or execution with read-only permissions.
  *
  * Runtimes with a native `read-only` sandbox (e.g. Codex) always stay inside that
  * non-interactive sandbox. Runtimes that only expose `plan` (e.g. Agy/Claude) stall or
- * fail on read-only shell commands (`git status`/`diff`/`grep`); when the supervisor or
+ * fail on read-only shell commands (`git status`/`diff`/`grep`). Only existing plan and
+ * review dispatches retain the following exception. When the supervisor or
  * matter already authorizes full-access (and the caller did not explicitly request a
  * narrower mode or use a read-only credential), inherit the target's full-access mode
  * while callers still enforce read-only prompts and `pierMcp='read'`.
@@ -131,7 +132,7 @@ export function resolveReadOnlyDispatchPermissionMode(input: {
     !hasReadOnlySandbox && modes.some((entry) => isReadOnlyPermissionMode(entry.id));
   const inheritedAuthority = ceiling ?? matterDefaultMode;
   if (
-    mode !== 'work' &&
+    (mode === 'plan' || mode === 'review') &&
     hasPlanOnlyReadOnly &&
     callerAccess !== 'read' &&
     (!requested || permissionSemanticTier(requested) === 'full') &&
@@ -150,7 +151,7 @@ export function resolveReadOnlyDispatchPermissionMode(input: {
   ) {
     throw new PierError(
       'permission_mode_unavailable',
-      '目标运行时不支持只读权限，无法派发只读审查或方案任务，请改派给支持只读模式的运行时。',
+      '目标运行时不支持只读权限，无法派发只读任务，请改派给支持只读模式的运行时。',
       409,
     );
   }
@@ -331,8 +332,11 @@ export function registerDispatchRoute(
             throw new PierError('intake_pending', '请等待会话创建回执。', 409);
         }
       }
+      const execution = isExecutionMode(mode);
       const effectiveRole = routingRole ?? mode;
-      const normalizedNeeds = needs?.length ? [...new Set(needs)] : undefined;
+      const requiredNeeds = new Set(needs);
+      if (mode === 'visual') requiredNeeds.add('images');
+      const normalizedNeeds = requiredNeeds.size ? [...requiredNeeds] : undefined;
       const matter = await store.requireMatter(matterId);
       await assertMatterAccess(req, 'write', matter);
       if (!goal.trim() || !text.trim())
@@ -387,11 +391,12 @@ export function registerDispatchRoute(
           review.matterId !== matterId ||
           review.supervisorSessionId !== effectiveSupervisorId ||
           review.status === 'cancelled' ||
-          (review.dispatchMode !== 'work' && review.dispatchMode !== 'plan')
+          !review.dispatchMode ||
+          review.dispatchMode === 'review'
         )
           throw new PierError(
             'invalid_review_target',
-            '请选择同事项同主控的未取消执行或方案托管单。',
+            '请选择同事项同主控的未取消任务，不能关联其他审查单。',
             409,
           );
         if (!(await host.authorizeSession(req, 'read', review.childSessionId)))
@@ -498,23 +503,15 @@ export function registerDispatchRoute(
         throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
       const ceiling = lead?.replySelection?.permissionMode;
       const requested = target.settings?.permissionMode;
-      if (
-        mode === 'work' &&
-        requested &&
-        ceiling &&
-        !isPermissionModeWithinCeiling(requested, ceiling)
-      )
+      if (execution && requested && ceiling && !isPermissionModeWithinCeiling(requested, ceiling))
         throw new PierError('permission_ceiling_exceeded', '派发权限不得超过主控当前权限。', 409);
       const matterDefaultMode =
-        (mode === 'work' && !requested && !ceiling) || (mode !== 'work' && !ceiling)
-          ? await matterPermissionMode(matter)
-          : undefined;
-      const preferred =
-        mode === 'work'
-          ? (requested ?? ceiling ?? matterDefaultMode)
-          : mode === 'plan'
-            ? 'plan'
-            : 'read-only';
+        !ceiling && (!execution || !requested) ? await matterPermissionMode(matter) : undefined;
+      const preferred = execution
+        ? (requested ?? ceiling ?? matterDefaultMode)
+        : mode === 'plan'
+          ? 'plan'
+          : 'read-only';
       const readOnly = isReadOnlyPermissionMode(preferred);
       if (readOnly && preferred) {
         const modes = await permissionModesForInheritance(target.agent, target.deviceId);
@@ -534,7 +531,7 @@ export function registerDispatchRoute(
         pilotEnabled &&
         effectiveSupervisorId &&
         !req.body.worktree &&
-        mode === 'work' &&
+        execution &&
         !readOnly &&
         !remote
       ) {
@@ -563,7 +560,7 @@ export function registerDispatchRoute(
       const prompt: DispatchPrompt = { experimental, mode, readOnly };
       if (review) {
         const context: NonNullable<DispatchPrompt['reviewTarget']> = { delegation: review };
-        if (review.dispatchMode === 'plan') {
+        if (review.dispatchMode && !isExecutionMode(review.dispatchMode)) {
           const output = fullReply(await host.readSession(review.childSessionId, 1));
           context.output =
             output && output.length > 20_000
@@ -601,12 +598,13 @@ export function registerDispatchRoute(
             ? { status: 'remote', cwd }
             : await collectGitBaseline(cwd, authorizeDirectory);
         if (
-          mode === 'work' &&
+          execution &&
           !readOnly &&
           worktreePolicy === 'none' &&
           (await store.listDelegations({ onlyOpen: true })).some(
             (d) =>
-              d.dispatchMode === 'work' &&
+              d.dispatchMode &&
+              isExecutionMode(d.dispatchMode) &&
               d.cwd === cwd &&
               d.deviceId === (remote ? target.deviceId : undefined),
           )

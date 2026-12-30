@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { PierError } from '@ai-pier/core';
-import type { DispatchMode, WorktreePolicy } from './model.ts';
+import { isExecutionMode, type DispatchMode, type WorktreePolicy } from './model.ts';
 
 type Authorize = (dir: string) => void;
 
@@ -417,7 +417,7 @@ export async function prepareWorktree(input: {
   const normalizedBranch =
     input.branch !== undefined ? normalizeWorktreeBranch(input.branch) : undefined;
   const unchanged = { cwd, worktree: { managed: false } };
-  if (worktree !== 'create' && (remote || readOnly || mode !== 'work')) return unchanged;
+  if (worktree !== 'create' && (remote || readOnly || !isExecutionMode(mode))) return unchanged;
   if (remote) throw new PierError('worktree_remote', '暂不支持在远程设备新建工作副本。');
   let root: string;
   try {

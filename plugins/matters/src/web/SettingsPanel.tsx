@@ -5,7 +5,7 @@ import type {
   PluginExecutionPickerOptions,
   PluginExecutionPickerValue,
 } from '@ai-pier/core/plugin';
-import type { MatterExperimentalSettings } from '../model.ts';
+import type { DispatchMode, MatterExperimentalSettings } from '../model.ts';
 import type { MattersClient } from '../client.ts';
 import { DEFAULT_PILOT_BEHAVIOR } from '../intake.ts';
 import { Icon } from './Icon.tsx';
@@ -15,8 +15,7 @@ import {
   writeParallelTreeEnabled,
 } from './sidebar-storage.ts';
 
-type MatterDispatchMode = 'work' | 'plan' | 'review';
-type MatterRolePromptKey = 'coordinator' | 'work' | 'plan' | 'review';
+type MatterRolePromptKey = 'coordinator' | DispatchMode;
 type MatterDispatchProfile = NonNullable<MatterExperimentalSettings['dispatchProfiles']['work']>;
 
 function defaultExperimentalSettings(): MatterExperimentalSettings {
@@ -32,74 +31,77 @@ type SettingsResponse = MatterExperimentalSettings & {
   defaultRolePrompts?: Partial<Record<MatterRolePromptKey, string>>;
 };
 
-const DISPATCH_MODES: Array<{
-  key: MatterDispatchMode;
-  zh: string;
-  en: string;
-  descZh: string;
-  descEn: string;
-}> = [
-  {
-    key: 'work',
-    zh: '执行干活 (work)',
-    en: 'Execution (work)',
-    descZh: '可写修改代码与验证的正式干活对话',
-    descEn: 'Writable implementation and verification child sessions',
+const modeLabels = {
+  work: {
+    zh: '开发',
+    en: 'Implementation',
+    descZh: '修改代码并验证结果',
+    descEn: 'Implement and verify changes',
   },
-  {
-    key: 'review',
-    zh: '只读审查 / 核查 (review)',
-    en: 'Read-only review (review)',
-    descZh: '只读审查改动、追查同类入口或核实论断清单',
-    descEn: 'Read-only code review, regression check and fact checking',
+  debug: {
+    zh: '故障排查',
+    en: 'Diagnosis',
+    descZh: '只读分析日志与代码，定位根因并提出修复建议',
+    descEn: 'Trace failures and recommend fixes without making changes',
   },
-  {
-    key: 'plan',
-    zh: '独立盲出方案 (plan)',
-    en: 'Independent plan (plan)',
-    descZh: '只读独立推导方案，不喂主控草稿或倾向',
-    descEn: 'Read-only blind design from raw requirements and code baseline',
+  plan: {
+    zh: '独立方案',
+    en: 'Planning',
+    descZh: '只读分析原始需求，独立提出方案',
+    descEn: 'Propose an independent plan from the original request, read-only',
   },
-];
+  architecture: {
+    zh: '架构设计',
+    en: 'Architecture',
+    descZh: '只读评估依赖、方案取舍和迁移风险',
+    descEn: 'Assess dependencies, trade-offs and migration risks, read-only',
+  },
+  review: {
+    zh: '审查核实',
+    en: 'Review',
+    descZh: '只读审查改动、方案或分析报告',
+    descEn: 'Review changes, proposals or reports, read-only',
+  },
+  triage: {
+    zh: '问题分诊',
+    en: 'Triage',
+    descZh: '只读收集事实，判断范围和优先级',
+    descEn: 'Collect facts and prioritize issues, read-only',
+  },
+  visual: {
+    zh: '视觉分析',
+    en: 'Visual analysis',
+    descZh: '只读检查截图和界面，需要支持图片的模型',
+    descEn: 'Inspect screenshots with an image-capable model, read-only',
+  },
+  fast: {
+    zh: '快速处理',
+    en: 'Quick tasks',
+    descZh: '范围明确的简单操作，按授权执行',
+    descEn: 'Run small, well-defined tasks within granted permissions',
+  },
+  general: {
+    zh: '通用任务',
+    en: 'General tasks',
+    descZh: '按授权处理其他任务',
+    descEn: 'Handle other tasks within granted permissions',
+  },
+} satisfies Record<DispatchMode, { zh: string; en: string; descZh: string; descEn: string }>;
 
-const ROLE_PROMPT_ITEMS: Array<{
-  key: MatterRolePromptKey;
-  zh: string;
-  en: string;
-  hintZh: string;
-  hintEn: string;
-}> = [
+const DISPATCH_MODES = (Object.keys(modeLabels) as DispatchMode[]).map((key) => ({
+  key,
+  ...modeLabels[key],
+}));
+const ROLE_PROMPT_ITEMS = [
   {
-    key: 'coordinator',
-    zh: '主控 (coordinator)',
-    en: 'Coordinator (lead)',
-    hintZh: '沟通习惯、决策原则与验收要求。领航主控从首轮起遵循，协作细则按需读取。',
-    hintEn:
+    key: 'coordinator' as const,
+    zh: '主控',
+    en: 'Coordinator',
+    descZh: '沟通习惯、决策原则与验收要求。领航主控从首轮起遵循，协作细则按需读取。',
+    descEn:
       'Communication, decisions and acceptance. Pilot leads get these from the first turn and read the workflow on demand.',
   },
-  {
-    key: 'work',
-    zh: '执行者 (work)',
-    en: 'Executor (work)',
-    hintZh: '按边界简洁实现、改完检索同类入口、高价值验证与本地提交纪律',
-    hintEn: 'Focused implementation, sibling check, high-value tests and local commit rules',
-  },
-  {
-    key: 'plan',
-    zh: '盲出方案 (plan)',
-    en: 'Independent plan (plan)',
-    hintZh: '独立推导方案、附查证依据与轻量优先原则（只读硬边界始终由系统锁定）',
-    hintEn:
-      'Independent derivation, cited facts and minimal design (read-only lock always enforced)',
-  },
-  {
-    key: 'review',
-    zh: '只读审查 (review)',
-    en: 'Read-only review (review)',
-    hintZh: '审查维度、问题分级与事实核查回报格式（只读硬边界始终由系统锁定）',
-    hintEn:
-      'Review scope, severity criteria and fact-check format (read-only lock always enforced)',
-  },
+  ...DISPATCH_MODES,
 ];
 
 function MountedExecutionPicker({
@@ -294,25 +296,15 @@ export function SettingsPanel({
     setError('');
     setNotice('');
     try {
-      const cleanedPrompts: MatterExperimentalSettings['rolePrompts'] = {};
-      for (const { key } of ROLE_PROMPT_ITEMS) {
-        const value = next.rolePrompts[key]?.trim();
-        if (value) cleanedPrompts[key] = value;
-      }
       const saved = await client.updateExperimentalSettings({
         enabled: next.enabled,
         autoGroupEnabled: next.autoGroupEnabled,
-        dispatchProfiles: {
-          work: cleanProfile(next.dispatchProfiles.work) ?? {},
-          review: cleanProfile(next.dispatchProfiles.review) ?? {},
-          plan: cleanProfile(next.dispatchProfiles.plan) ?? {},
-        },
-        rolePrompts: {
-          coordinator: cleanedPrompts.coordinator ?? '',
-          work: cleanedPrompts.work ?? '',
-          plan: cleanedPrompts.plan ?? '',
-          review: cleanedPrompts.review ?? '',
-        },
+        dispatchProfiles: Object.fromEntries(
+          DISPATCH_MODES.map(({ key }) => [key, cleanProfile(next.dispatchProfiles[key]) ?? {}]),
+        ),
+        rolePrompts: Object.fromEntries(
+          ROLE_PROMPT_ITEMS.map(({ key }) => [key, next.rolePrompts[key]?.trim() ?? '']),
+        ),
       });
       setDraft({
         enabled: Boolean(saved.enabled),
@@ -462,8 +454,8 @@ export function SettingsPanel({
               </strong>
               <p>
                 {isEn
-                  ? 'Pick a runtime, provider, model and effort for each dispatch mode using the same selector as the chat composer. Leave blank to inherit the lead session.'
-                  : '按派发模式选择默认运行时、模型通道、模型与思考强度（与会话框选择器完全一致）；留空则继承当前主控配置。'}
+                  ? 'Choose a runtime, provider, model and effort per mode. Leave a mode blank for automatic routing on delegated tasks. Explicit selections take priority.'
+                  : '按分工设置运行时、通道、模型和思考强度。留空时主控托管任务走智能路由，派发时指定的选项优先。'}
               </p>
             </div>
 
@@ -477,7 +469,9 @@ export function SettingsPanel({
                     data-testid={`matters-profile-${item.key}`}
                   >
                     <div className="matter-settings-mode-meta">
-                      <strong>{isEn ? item.en : item.zh}</strong>
+                      <strong>
+                        {isEn ? item.en : item.zh} ({item.key})
+                      </strong>
                       <small>{isEn ? item.descEn : item.descZh}</small>
                     </div>
                     {mountExecutionPicker ? (
@@ -485,7 +479,7 @@ export function SettingsPanel({
                         mountExecutionPicker={mountExecutionPicker}
                         options={{
                           value: current,
-                          placeholder: isEn ? 'Inherit lead (default)' : '跟随默认 / 继承主控',
+                          placeholder: isEn ? 'Automatic routing' : '智能路由',
                           clearLabel: isEn ? 'Reset' : '恢复默认',
                           disabled: saving,
                           testId: `matters-profile-picker-${item.key}`,
@@ -508,8 +502,8 @@ export function SettingsPanel({
                               .filter(Boolean)
                               .join(' · ')
                           : isEn
-                            ? 'Inherit lead (default)'
-                            : '跟随默认 / 继承主控'}
+                            ? 'Automatic routing'
+                            : '智能路由'}
                       </span>
                     )}
                   </div>
@@ -559,8 +553,10 @@ export function SettingsPanel({
                     <div key={item.key} className="matter-settings-prompt-field">
                       <div className="matter-settings-prompt-head">
                         <div>
-                          <strong>{isEn ? item.en : item.zh}</strong>
-                          <small>{isEn ? item.hintEn : item.hintZh}</small>
+                          <strong>
+                            {isEn ? item.en : item.zh} ({item.key})
+                          </strong>
+                          <small>{isEn ? item.descEn : item.descZh}</small>
                         </div>
                         <div className="matter-settings-prompt-actions">
                           {builtIn && !val.trim() && (

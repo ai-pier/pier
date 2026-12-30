@@ -46,6 +46,7 @@ import {
   registerDelegationCli,
 } from './cli-delegations.ts';
 import {
+  dispatchModeHelp,
   dispatchModes,
   worktreePolicies,
   type DispatchMode,
@@ -339,7 +340,7 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('dispatch <matterId>')
-    .description('派发正式事项子会话，默认继承主控配置并支持路由/约束包/只读引用')
+    .description('按分工派发事项子会话，支持分工预设、智能路由、约束包和只读引用')
     .option('--agent <agent>', '目标运行时，无主控时必填')
     .requiredOption('--goal <text>', '子任务目标')
     .option('--cwd <dir>', '工作目录，无主控时默认当前目录')
@@ -360,8 +361,8 @@ export function registerCli(ctx: PierPluginCliContext) {
       '--supervisor <sessionId>',
       '回调主控会话 ID（省略时自动绑定已绑定 PIER_SESSION_ID 或事项唯一主控）',
     )
-    .addOption(new Option('--mode <mode>', '执行、只读方案或只读审查').choices([...dispatchModes]))
-    .option('--target-delegation <id>', '审查关联的执行或方案托管单')
+    .addOption(new Option('--mode <mode>', dispatchModeHelp).choices([...dispatchModes]))
+    .option('--target-delegation <id>', '审查关联的非审查托管单')
     .addOption(
       new Option(
         '--worktree <policy>',
@@ -379,7 +380,7 @@ export function registerCli(ctx: PierPluginCliContext) {
     )
     .option(
       '--route-role <role>',
-      '路由任务角色（如 work/review/debug/research/architecture/plan/triage/fast/visual）',
+      '仅覆盖路由及上下文角色，默认跟随 --mode。分工预设和权限由 --mode 决定',
       parseRouteRole,
     )
     .addOption(new Option('--risk <level>', '任务风险等级').choices([...routingRiskLevels]))
