@@ -1,7 +1,10 @@
-import type { CatalogChangeEntry, Session } from '@ai-pier/core';
+import type { Session } from '@ai-pier/core';
+import {
+  buildValidatedCatalogChangeLogPage,
+  type RawCatalogLogRow,
+} from '../catalog-changelog-continuity.ts';
 import {
   DEFAULT_CATALOG_CHANGE_LOG_LIMITS,
-  collapseCatalogChanges,
   type CatalogChangeLogLimits,
   type CatalogChangeLogPage,
   type PendingCatalogChange,
@@ -142,96 +145,86 @@ export async function readPostgresCatalogChangesSince(
   runner: SqlExecutor,
   tables: PostgresEventTableNames,
   sinceRevision: number,
-  currentRevision: number,
   limit = 1000,
 ): Promise<CatalogChangeLogPage> {
   const safeSince = Math.max(0, Math.trunc(sinceRevision));
-  if (safeSince > currentRevision) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: true,
-      reason: 'revision_reset',
-    };
-  }
-  if (safeSince === currentRevision) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: false,
-    };
-  }
-  const floor = await readSettingInt(runner, tables, SETTING_LOG_FLOOR);
-  if (safeSince < floor) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: true,
-      reason: 'cursor_expired',
-    };
-  }
 
+  // Single-statement CTE guarantees `directory_revision`, `catalog_log_floor`, and
+  // `catalog_change_log` rows are read from one consistent PostgreSQL MVCC snapshot.
   const res = await runner.query<{
-    revision: string | number;
-    op: 'upsert' | 'remove';
-    session_id: string;
-    cwd: string;
+    current_revision: string | number;
+    log_floor: string | number;
+    revision: string | number | null;
+    op: 'upsert' | 'remove' | null;
+    session_id: string | null;
+    cwd: string | null;
     payload: unknown;
-    recorded_at: string | number;
+    recorded_at: string | number | null;
   }>(
-    `SELECT revision, op, session_id, cwd, payload, recorded_at
-       FROM ${tables.catalogChangeLog}
-      WHERE revision > $1 AND revision <= $2
-      ORDER BY revision ASC, seq ASC
-      LIMIT $3`,
-    [safeSince, currentRevision, limit + 1],
+    `WITH meta AS (
+       SELECT
+         COALESCE(
+           (SELECT CAST(value AS BIGINT) FROM ${tables.settings} WHERE key = 'directory_revision'),
+           0
+         ) AS current_revision,
+         COALESCE(
+           (SELECT CAST(value AS BIGINT) FROM ${tables.settings} WHERE key = 'catalog_log_floor'),
+           0
+         ) AS log_floor
+     ),
+     entries AS (
+       SELECT c.revision, c.seq, c.op, c.session_id, c.cwd, c.payload, c.recorded_at
+         FROM ${tables.catalogChangeLog} c, meta m
+        WHERE $1 < m.current_revision
+          AND $1 >= m.log_floor
+          AND c.revision > $1
+          AND c.revision <= m.current_revision
+        ORDER BY c.revision ASC, c.seq ASC
+        LIMIT $2
+     )
+     SELECT
+       m.current_revision,
+       m.log_floor,
+       e.revision,
+       e.op,
+       e.session_id,
+       e.cwd,
+       e.payload,
+       e.recorded_at
+     FROM meta m
+     LEFT JOIN entries e ON TRUE
+     ORDER BY e.revision ASC, e.seq ASC`,
+    [safeSince, limit + 1],
   );
 
-  if (res.rows.length > limit || res.rows.length === 0) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: true,
-      reason: 'cursor_expired',
-    };
-  }
+  const head = res.rows[0];
+  const currentRevision = Number(head?.current_revision ?? 0);
+  const floor = Number(head?.log_floor ?? 0);
 
-  const entries: CatalogChangeEntry[] = [];
+  const rows: RawCatalogLogRow[] = [];
   for (const row of res.rows) {
-    const rev = Number(row.revision);
-    const recordedAt = new Date(Number(row.recorded_at)).toISOString();
-    if (row.op === 'remove') {
-      entries.push({
-        revision: rev,
-        op: 'remove',
-        sessionId: row.session_id,
-        ...(row.cwd ? { cwd: row.cwd } : {}),
-        recordedAt,
-      });
-    } else if (row.payload != null) {
-      const session =
-        typeof row.payload === 'string'
+    if (row.revision == null || row.op == null || row.session_id == null) continue;
+    const session =
+      row.op === 'upsert' && row.payload != null
+        ? typeof row.payload === 'string'
           ? (JSON.parse(row.payload) as Session)
-          : (row.payload as Session);
-      entries.push({
-        revision: rev,
-        op: 'upsert',
-        sessionId: row.session_id,
-        ...(row.cwd ? { cwd: row.cwd } : {}),
-        session,
-        recordedAt,
-      });
-    }
+          : (row.payload as Session)
+        : undefined;
+    rows.push({
+      revision: Number(row.revision),
+      op: row.op,
+      sessionId: row.session_id,
+      cwd: row.cwd ?? '',
+      session,
+      recordedAt: new Date(Number(row.recorded_at ?? 0)).toISOString(),
+    });
   }
 
-  return {
-    baseRevision: safeSince,
-    revision: currentRevision,
-    changes: collapseCatalogChanges(entries),
-    fullSyncRequired: false,
-  };
+  return buildValidatedCatalogChangeLogPage({
+    sinceRevision: safeSince,
+    currentRevision,
+    floor,
+    limit,
+    rows,
+  });
 }

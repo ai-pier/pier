@@ -260,7 +260,7 @@ export class EventStore {
     return this.observations.catalogAfter(revision);
   }
   catalogChangesSince(sinceRevision: number, limit?: number) {
-    return this.observations.catalogChangesSince(sinceRevision, this.directoryRevision(), limit);
+    return this.observations.catalogChangesSince(sinceRevision, limit);
   }
   notifyDirectoryChange(): number {
     return this.transaction(() => {
@@ -487,7 +487,8 @@ export class EventStore {
         });
         if (eventType) {
           changed = true;
-          const remoteSession = { ...session, id: `device.${deviceId}.${session.id}` };
+          const { device: _strippedDevice, ...localFields } = session;
+          const remoteSession = { ...localFields, id: `device.${deviceId}.${session.id}` };
           this.emit(remoteSession, { type: eventType, ...ownerField });
           pendingChanges.push({
             op: 'upsert',

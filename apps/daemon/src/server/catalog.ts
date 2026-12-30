@@ -15,6 +15,11 @@ import {
   type TranscriptReadOptions,
 } from '@ai-pier/core';
 import { handleCatalogDeltaRequest } from './catalog-delta.ts';
+import {
+  isCatalogSessionVisible,
+  isRemoteSessionId,
+  projectCatalogChangeSession,
+} from '../catalog-change-projector.ts';
 import { guardUnboundedDetailResponse } from './detail-guard.ts';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
@@ -99,6 +104,18 @@ export function registerCatalogRoutes(
           readFullCatalog: async () => {
             const raw = await directory.read();
             return filterCatalogForPrincipal(raw, principal, { includeHidden });
+          },
+          projectSession: (session) =>
+            projectCatalogChangeSession(session, {
+              service,
+              hub,
+              journal,
+              sessionSummaryProjector,
+            }),
+          canDeliverRemove: async (sessionId, cwd) => {
+            if (!isDefaultAdmin) return false;
+            if (isRemoteSessionId(sessionId)) return Boolean(parseRemote(sessionId));
+            return isCatalogSessionVisible(service, sessionId, cwd);
           },
           filterSessions: async (sessions) => {
             const filtered = await filterCatalogForPrincipal(

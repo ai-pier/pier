@@ -171,3 +171,63 @@ export function invalidateActiveDeviceStateChanges(
     });
   }
 }
+
+export function isExplicitCatalogResetPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  return (payload as { reason?: unknown }).reason === 'revision_reset';
+}
+
+export function hasConversationQueries(
+  cache: QueryClient,
+  keys: ReturnType<typeof pierQueryKeys>,
+  id: string,
+  activeOnly: boolean,
+): boolean {
+  return (
+    cache.getQueryCache().findAll({
+      queryKey: keys.conversations(id),
+      exact: false,
+      ...(activeOnly ? { type: 'active' as const } : {}),
+    }).length > 0
+  );
+}
+
+export function createLifecycleQueryOption<T, Resource extends string>(params: {
+  queryKey: readonly unknown[];
+  resource: Resource;
+  sessionId: string | undefined;
+  read: (signal: AbortSignal) => Promise<{ data: T; unchanged?: boolean }>;
+  onReport: (outcome: {
+    resource: Resource;
+    sessionId?: string;
+    durationMs: number;
+    outcome: 'updated' | 'unchanged' | 'error' | 'aborted';
+    status?: number;
+  }) => void;
+}) {
+  const { queryKey, resource, sessionId, read, onReport } = params;
+  return {
+    queryKey,
+    retry: false as const,
+    queryFn: async ({ signal }: { signal: AbortSignal }): Promise<T> => {
+      const start = performance.now();
+      const report = (outcome: 'updated' | 'unchanged' | 'error' | 'aborted', status?: number) =>
+        onReport({
+          resource,
+          sessionId,
+          durationMs: performance.now() - start,
+          outcome,
+          status,
+        });
+      try {
+        const { data, unchanged } = await read(signal);
+        signal.throwIfAborted();
+        report(unchanged ? 'unchanged' : 'updated');
+        return data;
+      } catch (error) {
+        report(signal.aborted ? 'aborted' : 'error', httpStatus(error));
+        throw error;
+      }
+    },
+  };
+}

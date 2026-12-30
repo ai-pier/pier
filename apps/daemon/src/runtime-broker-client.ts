@@ -27,21 +27,24 @@ import {
   type BrokerMethod,
   type BrokerNotification,
   type BrokerOperationRecord,
+  type BrokerReplayPageResult,
   type BrokerRequest,
   type BrokerRuntimeFailure,
   type BrokerStatus,
 } from './runtime-broker-protocol.ts';
 import { createBrokerControl, type RuntimeBrokerControl } from './runtime-broker-control.ts';
 import {
-  applyBrokerAttachmentState,
   BrokerEventAckTracker,
-  buildBrokerAttachRequest,
   connectRuntimeBrokerWithRetry,
   decideBrokerReplacement,
   dispatchBrokerCallWithCancel,
   dispatchBrokerNotification,
   syncBrokerReplacementState,
 } from './runtime-broker-ack.ts';
+import {
+  applyBrokerAttachmentWithReplay,
+  buildPaginatedBrokerAttachRequest,
+} from './runtime-broker-replay.ts';
 import {
   applyBrokerEvent,
   BrokerHandoffBarrier,
@@ -401,10 +404,8 @@ export class RuntimeBrokerClient {
   }
 
   private async requestAttach(): Promise<BrokerAttachment> {
-    return this.peer.request<BrokerAttachment>(
-      buildBrokerAttachRequest(await this.snapshot(), this.hostVersion),
-      { timeoutMs: BROKER_ATTACH_TIMEOUT_MS },
-    );
+    const req = buildPaginatedBrokerAttachRequest(await this.snapshot(), this.hostVersion);
+    return this.peer.request<BrokerAttachment>(req, { timeoutMs: BROKER_ATTACH_TIMEOUT_MS });
   }
 
   private async applySnapshot(
@@ -413,21 +414,24 @@ export class RuntimeBrokerClient {
   ): Promise<void> {
     this.epoch = snapshot.epoch;
     this.brokerSupportsCancel = snapshot.capabilities?.cancelCall === true;
-    this.cursor = await applyBrokerAttachmentState({
+    this.cursor = await applyBrokerAttachmentWithReplay({
       snapshot,
       journal: this.options.journal,
       events: this.options.events,
       ackTracker: this.ackTracker,
+      isDetaching: () => this.detaching,
       setCursor: (c) => (this.cursor = c),
       isOperationActive: (id) => this.isOperationActive(id),
       reconcile: (op) => this.reconcile(op),
       releaseTransient: (id, token) => this.releaseTransient(id, token),
       applyEvent: (event) => this.event(event),
-      sendAttachAck: (ack) =>
-        this.peer.request(
-          { method: 'broker.ack', ...ack },
-          { timeoutMs: BROKER_CONTROL_TIMEOUT_MS },
+      requestReplayPage: (req, timeoutMs) =>
+        this.peer.request<BrokerReplayPageResult>(
+          { method: 'broker.replay', ...req },
+          { timeoutMs },
         ),
+      sendAttachAck: (ack, timeoutMs = BROKER_CONTROL_TIMEOUT_MS) =>
+        this.peer.request({ method: 'broker.ack', ...ack }, { timeoutMs }),
     });
     this._runtimeFailures = [...(snapshot.runtimeFailures ?? [])];
     if (mode === 'initial') {

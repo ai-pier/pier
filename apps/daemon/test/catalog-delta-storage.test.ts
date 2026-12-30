@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
-import { projectCompactCatalog, type Session } from '@ai-pier/core';
+import { projectCompactCatalog, type Session, type SessionList } from '@ai-pier/core';
+import { PierService } from '@ai-pier/core/service';
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import { buildSseCatalogPatch } from '../src/event-stream-catalog.ts';
+import { projectCatalogChangeSession } from '../src/catalog-change-projector.ts';
+import { DeviceHub } from '../src/device-hub.ts';
 import { EventStore } from '../src/event-store.ts';
+import { FederatedService } from '../src/federated-service.ts';
+import { SendJournal } from '../src/journal.ts';
+import { handleCatalogDeltaRequest } from '../src/server/catalog-delta.ts';
 import { asEventStorage } from '../src/storage/sqlite.ts';
 import { POSTGRES_MIGRATIONS, runPostgresMigrations } from '../src/storage/postgres-schema.ts';
 import {
@@ -21,7 +30,7 @@ import {
 import { PostgresEventStorage } from '../src/storage/postgres-events.ts';
 import { recordSqliteCatalogChanges } from '../src/storage/sqlite-catalog-changelog.ts';
 import type { EventStorage } from '../src/storage/event-types.ts';
-import type { SqlExecutor } from '../src/storage/types.ts';
+import type { PairedDevice, SqlExecutor } from '../src/storage/types.ts';
 
 type EventPgRunner = ConstructorParameters<typeof PostgresEventStorage>[0];
 
@@ -270,4 +279,478 @@ test('compact-v1 projection significantly shrinks 3,500-session catalog payload 
     compactFirstScreenBr < 20 * 1024,
     `first-screen compact-v1 (limit=100) Brotli (${compactFirstScreenBr} B) should be < 20 KiB`,
   );
+});
+
+function createFakeReqReply() {
+  const headers: Record<string, string> = {};
+  const req = {
+    log: { debug: () => {}, warn: () => {}, info: () => {} },
+  } as unknown as FastifyRequest;
+  const reply = {
+    header(key: string, value: string) {
+      headers[key] = value;
+      return reply;
+    },
+  } as unknown as FastifyReply;
+  return { req, reply, headers };
+}
+
+test('[P1-3] visibility/ownership revocation advances catalog_log_floor and forbids revision-advancing empty patches', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-p1-3-revocation-'));
+  const raw = new EventStore(dir);
+  const store = asEventStorage(raw);
+  try {
+    const s1 = makeSession('codex.0123456789abcdef01234567.s1', {
+      nativeId: 's1',
+      cwd: '/tmp/allowed',
+    });
+    const s2 = makeSession('codex.0123456789abcdef01234567.s2', {
+      nativeId: 's2',
+      cwd: '/tmp/revoked',
+    });
+    await store.catalog({ sessions: [s1, s2], issues: [] }, () => true, ['codex'], {
+      mode: 'reconcile',
+      request: 1,
+    });
+    const rev1 = await store.directoryRevision();
+
+    // Workspace/ownership visibility revoked for s2: purged without emitting normal session.removed.
+    await store.catalog(
+      { sessions: [s1], issues: [] },
+      (_id, cwd) => cwd === '/tmp/allowed',
+      ['codex'],
+      { mode: 'reconcile', request: 2 },
+    );
+    const rev2 = await store.directoryRevision();
+    assert.ok(rev2 > rev1);
+
+    // Storage layer must advance catalog_log_floor and require full sync instead of exposing a filterable remove.
+    const delta = await store.catalogChangesSince!(rev1);
+    assert.equal(delta.fullSyncRequired, true);
+    assert.equal(delta.reason, 'cursor_expired');
+
+    // Even if a remove entry sits in catalog_change_log (e.g. concurrent visibility revocation),
+    // buildSseCatalogPatch MUST return undefined instead of an empty revision-advancing patch.
+    const db = (raw as unknown as { db: import('node:sqlite').DatabaseSync }).db;
+    const rev3 = rev2 + 1;
+    db.prepare(
+      `INSERT INTO event_settings VALUES('directory_revision',?)
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+    ).run(String(rev3));
+    recordSqliteCatalogChanges(db, rev3, [{ op: 'remove', sessionId: s2.id, cwd: s2.cwd }]);
+
+    const { req, reply, headers } = createFakeReqReply();
+    const service = new PierService([], ({ cwd }) => cwd === '/tmp/allowed');
+    const ssePatch = await buildSseCatalogPatch({
+      store,
+      service,
+      req,
+      fromRevision: rev2,
+      toRevision: rev3,
+    });
+    assert.equal(
+      ssePatch,
+      undefined,
+      'buildSseCatalogPatch must return undefined when a remove is filtered out by visibility',
+    );
+
+    // ACL-filtered remove (canReceiveEvent=false) must also return undefined (no leak, no revision advance).
+    const ssePatchAclDenied = await buildSseCatalogPatch({
+      store,
+      service: new PierService([], () => true),
+      req,
+      fromRevision: rev2,
+      toRevision: rev3,
+      canReceiveEvent: () => false,
+    });
+    assert.equal(ssePatchAclDenied, undefined);
+
+    // HTTP delta must also fall back to fullSyncRequired: true when canDeliverRemove rejects a revoked remove.
+    const httpRes = await handleCatalogDeltaRequest(req, reply, rev2, 'compact-v1', undefined, {
+      events: store,
+      isDefaultAdmin: true,
+      includeHidden: false,
+      readFullCatalog: async (): Promise<SessionList> => ({
+        catalog: { revision: rev3 },
+        sessions: [s1],
+        issues: [],
+      }),
+      filterSessions: async (sessions) => sessions,
+      canDeliverRemove: async (_id, cwd) => cwd === '/tmp/allowed',
+    });
+    assert.equal(httpRes.mode, 'snapshot');
+    assert.equal(httpRes.fullSyncRequired, true);
+    assert.equal(httpRes.reason, 'scope_changed');
+    assert.equal(headers['X-Pier-Catalog-Sync'], 'full');
+    assert.deepEqual(
+      httpRes.sessions.map((s) => s.id),
+      [s1.id],
+    );
+  } finally {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P1-3] PostgreSQL visibility revocation also advances catalog_log_floor symmetrically', async () => {
+  const db = new PGlite();
+  const runner = createPgliteRunner(db);
+  await runPostgresMigrations((fn) => runner.transaction(fn), 'public', [
+    ...POSTGRES_MIGRATIONS,
+    POSTGRES_EVENT_MIGRATION_V2,
+    POSTGRES_EVENT_MIGRATION_V6,
+    POSTGRES_EVENT_MIGRATION_V8,
+    POSTGRES_EVENT_MIGRATION_V9,
+    POSTGRES_EVENT_MIGRATION_V10,
+    POSTGRES_EVENT_MIGRATION_V22,
+  ]);
+  const store = new PostgresEventStorage(runner, postgresEventTables('public'));
+  await store.init();
+  try {
+    const s1 = makeSession('codex:pg-s1', { cwd: '/tmp/ok' });
+    const s2 = makeSession('codex:pg-s2', { cwd: '/tmp/revoked' });
+    await store.catalog({ sessions: [s1, s2], issues: [] }, () => true, ['codex'], {
+      mode: 'reconcile',
+      request: 1,
+    });
+    const rev1 = await store.directoryRevision();
+    await store.catalog(
+      { sessions: [s1], issues: [] },
+      (_id, cwd) => cwd === '/tmp/ok',
+      ['codex'],
+      {
+        mode: 'reconcile',
+        request: 2,
+      },
+    );
+    const delta = await store.catalogChangesSince(rev1);
+    assert.equal(delta.fullSyncRequired, true);
+    assert.equal(delta.reason, 'cursor_expired');
+  } finally {
+    await store.close();
+    await runner.close();
+  }
+});
+
+test('[P1-4] remote incremental deltas project authoritative device ownership identically to full catalog for SSE and HTTP', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-p1-4-remote-device-'));
+  const raw = new EventStore(dir);
+  const store = asEventStorage(raw);
+  const journal = new SendJournal(dir);
+  const deviceId = randomUUID();
+  const localId = 'codex.0123456789abcdef01234567.rem1';
+  const federatedId = `device.${deviceId}.${localId}`;
+  const cleanRemoteSession = makeSession(localId, {
+    nativeId: 'rem1',
+    cwd: '/remote/repo',
+    title: 'Remote Work',
+    updatedAt: '2026-12-30T11:00:00.000Z',
+    activity: { state: 'running', since: '2026-12-30T11:00:00.000Z' },
+  });
+
+  let deviceRecord: PairedDevice | undefined = {
+    id: deviceId,
+    name: 'Alice MacBook',
+    ownerId: 'user-alice',
+    lastSeen: '2026-12-30T11:00:00.000Z',
+    sessions: [cleanRemoteSession],
+    issues: [],
+  };
+
+  const fakeHub = {
+    online: (id: string) => id === deviceId && Boolean(deviceRecord),
+    store: {
+      id: 'hub-center',
+      name: 'Hub Center',
+      get: async (id: string) => (id === deviceId ? deviceRecord : undefined),
+      list: async (ownerId?: string) => {
+        if (!deviceRecord) return [];
+        if (ownerId && deviceRecord.ownerId !== ownerId) return [];
+        return [deviceRecord];
+      },
+      hasSessionRecord: async (devId: string, sessId: string, cwd: string) =>
+        Boolean(
+          deviceRecord &&
+          devId === deviceId &&
+          deviceRecord.sessions.some((s) => s.id === sessId && s.cwd === cwd),
+        ),
+    },
+  } as unknown as DeviceHub;
+
+  const service = new FederatedService([], () => true, fakeHub, journal);
+  try {
+    // Baseline catalog revision
+    await store.catalog({ sessions: [], issues: [] }, () => true, ['codex'], {
+      mode: 'reconcile',
+      request: 1,
+    });
+    const rev1 = await store.directoryRevision();
+    journal.setSessionTitle(federatedId, 'Pinned Remote Title');
+    journal.lockSessionPermissionMode(federatedId, 'read-only');
+
+    // Simulate Hub receiving device session upsert (stripped of self-reported `device` field).
+    await store.deviceCatalog(deviceId, [], [cleanRemoteSession], { ownerId: 'user-alice' });
+    const rev2 = await store.directoryRevision();
+    assert.ok(rev2 > rev1);
+
+    // 1. SSE patch for Alice (device owner) MUST include authoritative `device` metadata & annotations.
+    const { req, reply } = createFakeReqReply();
+    const ssePatch = await buildSseCatalogPatch({
+      store,
+      service,
+      req,
+      fromRevision: rev1,
+      toRevision: rev2,
+      principalId: 'user-alice',
+      canReceiveEvent: (_req, sid) => sid === federatedId,
+    });
+    assert.ok(ssePatch, 'SSE patch should be emitted for authorized remote session');
+    assert.equal(ssePatch.changes.length, 1);
+    const sseEntry = ssePatch.changes[0]!;
+    assert.equal(sseEntry.op, 'upsert');
+    if (sseEntry.op === 'upsert') {
+      assert.equal(sseEntry.session.id, federatedId);
+      assert.deepEqual(sseEntry.session.device, {
+        id: deviceId,
+        name: 'Alice MacBook',
+        online: true,
+        lastSeen: '2026-12-30T11:00:00.000Z',
+      });
+      assert.equal(sseEntry.session.title, 'Pinned Remote Title');
+      assert.equal(sseEntry.session.customTitle, 'Pinned Remote Title');
+      assert.equal(sseEntry.session.maxPermissionMode, 'read-only');
+    }
+
+    // 2. HTTP delta for Alice (non-admin device owner): filter checks `s.device && owned.has(s.device.id)`.
+    const ownedAlice = new Set<string>([deviceId]);
+    const aliceDelta = await handleCatalogDeltaRequest(req, reply, rev1, 'compact-v1', undefined, {
+      events: store,
+      isDefaultAdmin: false,
+      includeHidden: false,
+      readFullCatalog: async () => ({ catalog: { revision: rev2 }, sessions: [], issues: [] }),
+      projectSession: (session) => projectCatalogChangeSession(session, { service }),
+      filterSessions: async (sessions) =>
+        sessions.filter((s) => Boolean(s.device && ownedAlice.has(s.device.id))),
+    });
+    assert.equal(
+      aliceDelta.mode,
+      'delta',
+      'device owner must receive delta instead of dropping remote session',
+    );
+    assert.equal(aliceDelta.changes.length, 1);
+    assert.equal(aliceDelta.changes[0]!.op, 'upsert');
+    if (aliceDelta.changes[0]!.op === 'upsert') {
+      assert.equal(aliceDelta.changes[0]!.session.device?.id, deviceId);
+      assert.equal(aliceDelta.changes[0]!.session.device?.name, 'Alice MacBook');
+      assert.equal(aliceDelta.changes[0]!.session.device?.online, true);
+    }
+
+    // 3. HTTP delta for Bob (not owner): MUST return fullSyncRequired: true (no empty delta advancing rev, no leak).
+    const bobDelta = await handleCatalogDeltaRequest(req, reply, rev1, 'compact-v1', undefined, {
+      events: store,
+      isDefaultAdmin: false,
+      includeHidden: false,
+      readFullCatalog: async () => ({ catalog: { revision: rev2 }, sessions: [], issues: [] }),
+      projectSession: (session) => projectCatalogChangeSession(session, { service }),
+      filterSessions: async () => [],
+    });
+    assert.equal(bobDelta.mode, 'snapshot');
+    assert.equal(bobDelta.fullSyncRequired, true);
+    assert.equal(bobDelta.sessions.length, 0);
+
+    // 4. If remote device record disappears (projection incomplete), BOTH SSE and HTTP must force full sync.
+    deviceRecord = undefined;
+    const sseMissingDevice = await buildSseCatalogPatch({
+      store,
+      service,
+      req,
+      fromRevision: rev1,
+      toRevision: rev2,
+      canReceiveEvent: () => true,
+    });
+    assert.equal(sseMissingDevice, undefined);
+
+    const httpMissingDevice = await handleCatalogDeltaRequest(
+      req,
+      reply,
+      rev1,
+      'compact-v1',
+      undefined,
+      {
+        events: store,
+        isDefaultAdmin: true,
+        includeHidden: false,
+        readFullCatalog: async () => ({ catalog: { revision: rev2 }, sessions: [], issues: [] }),
+        projectSession: (session) => projectCatalogChangeSession(session, { service }),
+        filterSessions: async (sessions) => sessions,
+      },
+    );
+    assert.equal(httpMissingDevice.mode, 'snapshot');
+    assert.equal(httpMissingDevice.fullSyncRequired, true);
+  } finally {
+    journal.close();
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P1-5] SQLite v21 upgrade initializes catalog_log_floor and enforces contiguous revision coverage', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-p1-5-sqlite-v21-'));
+  try {
+    // Step 1: Simulate a legacy v21 database at directory_revision=40 with no catalog_log_floor and empty log.
+    const first = new EventStore(dir);
+    const db1 = (first as unknown as { db: import('node:sqlite').DatabaseSync }).db;
+    db1
+      .prepare("DELETE FROM event_settings WHERE key IN ('catalog_log_floor','catalog_log_bytes')")
+      .run();
+    db1.prepare('DELETE FROM catalog_change_log').run();
+    db1
+      .prepare(
+        `INSERT INTO event_settings VALUES('directory_revision','40')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      )
+      .run();
+    first.close();
+
+    // Step 2: Re-open on v22 -> initializeEventSchema must seed catalog_log_floor=40.
+    const upgraded = new EventStore(dir);
+    try {
+      const db2 = (upgraded as unknown as { db: import('node:sqlite').DatabaseSync }).db;
+      const floorRow = db2
+        .prepare("SELECT value FROM event_settings WHERE key='catalog_log_floor'")
+        .get() as { value?: string } | undefined;
+      assert.equal(Number(floorRow?.value), 40);
+
+      // Produce rev 41
+      upgraded.upsertCatalogSession(makeSession('codex:after-upgrade', { title: 'Rev 41' }));
+      assert.equal(upgraded.directoryRevision(), 41);
+
+      // Client at rev 38 MUST NOT skip rev 39-40!
+      const stale = upgraded.catalogChangesSince(38);
+      assert.equal(stale.fullSyncRequired, true);
+      assert.equal(stale.reason, 'cursor_expired');
+
+      // Client at rev 40 CAN receive rev 41 cleanly.
+      const fresh = upgraded.catalogChangesSince(40);
+      assert.equal(fresh.fullSyncRequired, false);
+      assert.equal(fresh.changes.length, 1);
+      assert.equal(fresh.changes[0]!.sessionId, 'codex:after-upgrade');
+
+      // Interior gap check: even if floor were reset to 40 and rev 42 is missing while rev 43 exists,
+      // querying sinceRevision=40 MUST detect the missing rev 42 and require full sync.
+      db2
+        .prepare(
+          `INSERT INTO event_settings VALUES('directory_revision','43')
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+        )
+        .run();
+      recordSqliteCatalogChanges(db2, 43, [
+        {
+          op: 'upsert',
+          sessionId: 'codex:rev43',
+          cwd: '/tmp/workspace',
+          session: makeSession('codex:rev43'),
+        },
+      ]);
+      const gapped = upgraded.catalogChangesSince(40);
+      assert.equal(gapped.fullSyncRequired, true);
+      assert.equal(gapped.reason, 'cursor_expired');
+    } finally {
+      upgraded.close();
+    }
+
+    // Step 3: Verify fresh v22 database preserves valid floor=0 across restarts.
+    const freshDir = mkdtempSync(join(tmpdir(), 'pier-p1-5-sqlite-fresh-'));
+    try {
+      const storeA = new EventStore(freshDir);
+      storeA.upsertCatalogSession(makeSession('codex:r1'));
+      storeA.upsertCatalogSession(makeSession('codex:r2'));
+      storeA.close();
+
+      const storeB = new EventStore(freshDir);
+      try {
+        const deltaAfterRestart = storeB.catalogChangesSince(1);
+        assert.equal(deltaAfterRestart.fullSyncRequired, false);
+        assert.equal(deltaAfterRestart.changes.length, 1);
+        assert.equal(deltaAfterRestart.changes[0]!.sessionId, 'codex:r2');
+      } finally {
+        storeB.close();
+      }
+    } finally {
+      rmSync(freshDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[P1-5] PostgreSQL v21 -> v22 migration seeds catalog_log_floor and single-CTE reader catches interior gaps', async () => {
+  const db = new PGlite();
+  const runner = createPgliteRunner(db);
+  const tables = postgresEventTables('public');
+  try {
+    // Migrate only up to v21 (without v22 catalog_change_log)
+    await runPostgresMigrations((fn) => runner.transaction(fn), 'public', [
+      ...POSTGRES_MIGRATIONS,
+      POSTGRES_EVENT_MIGRATION_V2,
+      POSTGRES_EVENT_MIGRATION_V6,
+      POSTGRES_EVENT_MIGRATION_V8,
+      POSTGRES_EVENT_MIGRATION_V9,
+      POSTGRES_EVENT_MIGRATION_V10,
+    ]);
+    await runner.query(
+      `INSERT INTO ${tables.settings} (key, value) VALUES ('directory_revision', '40')`,
+    );
+
+    // Now run v22 migration
+    await runPostgresMigrations((fn) => runner.transaction(fn), 'public', [
+      ...POSTGRES_MIGRATIONS,
+      POSTGRES_EVENT_MIGRATION_V2,
+      POSTGRES_EVENT_MIGRATION_V6,
+      POSTGRES_EVENT_MIGRATION_V8,
+      POSTGRES_EVENT_MIGRATION_V9,
+      POSTGRES_EVENT_MIGRATION_V10,
+      POSTGRES_EVENT_MIGRATION_V22,
+    ]);
+
+    const floorRes = await runner.query<{ value: string }>(
+      `SELECT value FROM ${tables.settings} WHERE key = 'catalog_log_floor'`,
+    );
+    assert.equal(Number(floorRes.rows[0]?.value), 40);
+
+    const store = new PostgresEventStorage(runner, tables);
+    await store.init();
+    try {
+      await store.upsertCatalogSession(makeSession('codex:pg-41'));
+      assert.equal(await store.directoryRevision(), 41);
+
+      // Client at 38 MUST be forced to full sync instead of receiving only [41].
+      const stale = await store.catalogChangesSince(38);
+      assert.equal(stale.fullSyncRequired, true);
+      assert.equal(stale.reason, 'cursor_expired');
+
+      // Client at 40 receives rev 41 cleanly.
+      const valid = await store.catalogChangesSince(40);
+      assert.equal(valid.fullSyncRequired, false);
+      assert.equal(valid.changes.length, 1);
+      assert.equal(valid.changes[0]!.sessionId, 'codex:pg-41');
+
+      // Simulate interior revision gap (rev 42 missing, rev 43 present)
+      await runner.query(
+        `UPDATE ${tables.settings} SET value = '43' WHERE key = 'directory_revision'`,
+      );
+      await runner.query(
+        `INSERT INTO ${tables.catalogChangeLog} (revision, seq, op, session_id, cwd, payload, byte_size, recorded_at)
+         VALUES (43, 0, 'upsert', 'codex:pg-43', '/tmp/workspace', $1::jsonb, 200, $2)`,
+        [JSON.stringify(makeSession('codex:pg-43')), Date.now()],
+      );
+      const gapped = await store.catalogChangesSince(40);
+      assert.equal(gapped.fullSyncRequired, true);
+      assert.equal(gapped.reason, 'cursor_expired');
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await runner.close();
+  }
 });

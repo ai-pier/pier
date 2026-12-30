@@ -143,6 +143,7 @@ export class BrokerPeer {
             if (inboundBytes > this.maxInboundLineBytes) {
               this.disconnect(
                 new PierError('ipc_frame_too_large', '运行时 IPC 单帧超过安全上限。', 413),
+                { immediate: true },
               );
               return;
             }
@@ -155,6 +156,7 @@ export class BrokerPeer {
         if (lineBytes > this.maxInboundLineBytes) {
           this.disconnect(
             new PierError('ipc_frame_too_large', '运行时 IPC 单帧超过安全上限。', 413),
+            { immediate: true },
           );
           return;
         }
@@ -232,25 +234,71 @@ export class BrokerPeer {
     return true;
   }
 
+  private sendBoundedTerminalError(
+    id: number,
+    code: string,
+    message: string,
+    status: number,
+  ): void {
+    const errFrame = this.encodeFrame({
+      id,
+      error: { code, message, status },
+    });
+    if (
+      errFrame.bytes > this.maxFrameBytes ||
+      !this.enqueueWrite(errFrame.payload, errFrame.bytes)
+    ) {
+      // Cannot deliver even a bounded terminal error frame (e.g. write queue saturated);
+      // tear down the socket immediately so no correlated in-flight request can hang forever.
+      this.disconnect(
+        new PierError('ipc_backpressure', '运行时 IPC 无法发送终态错误响应，已断开连接。', 503),
+        { immediate: true },
+      );
+    }
+  }
+
   send(frame: Frame) {
     if (this.closed || !this.socket.writable) return;
-    const { payload, bytes } = this.encodeFrame(frame);
-    if (bytes > this.maxFrameBytes) {
-      this.rejectedOversizedFrames += 1;
-      if ('id' in frame && frame.id !== undefined && !('error' in frame)) {
-        const errFrame = this.encodeFrame({
-          id: frame.id,
-          error: serializePierError(
-            new PierError('ipc_frame_too_large', '运行时响应载荷超过 IPC 单帧上限。', 413),
-          ),
-        });
-        this.enqueueWrite(errFrame.payload, errFrame.bytes);
+    const responseId = !('method' in frame) && 'id' in frame ? frame.id : undefined;
+    let encoded: { payload: string; bytes: number };
+    try {
+      encoded = this.encodeFrame(frame);
+    } catch (error) {
+      if (responseId !== undefined) {
+        this.sendBoundedTerminalError(
+          responseId,
+          'runtime_unavailable',
+          '运行时响应载荷无法序列化。',
+          502,
+        );
+      } else {
+        this.disconnect(
+          error instanceof Error
+            ? error
+            : new PierError('runtime_unavailable', '运行时通知载荷无法序列化。', 502),
+          { immediate: true },
+        );
       }
       return;
     }
-    if (!this.enqueueWrite(payload, bytes)) {
+    if (encoded.bytes > this.maxFrameBytes) {
+      this.rejectedOversizedFrames += 1;
+      if (responseId !== undefined) {
+        // Uniformly replace ANY oversized correlated response (normal result OR error frame)
+        // with a bounded 413 frame so callers never hang on an unacknowledged request ID.
+        this.sendBoundedTerminalError(
+          responseId,
+          'ipc_frame_too_large',
+          '运行时响应载荷超过 IPC 单帧上限。',
+          413,
+        );
+      }
+      return;
+    }
+    if (!this.enqueueWrite(encoded.payload, encoded.bytes)) {
       this.disconnect(
         new PierError('ipc_backpressure', '运行时 IPC 发送队列背压超限，已断开慢对端。', 503),
+        { immediate: true },
       );
     }
   }
@@ -350,6 +398,7 @@ export class BrokerPeer {
 
   disconnect(
     error: Error = new PierError('delivery_unknown', '运行时托管连接已中断，请核对原会话。', 502),
+    options?: { immediate?: boolean },
   ) {
     if (this.closed) return;
     this.closed = error;
@@ -358,6 +407,7 @@ export class BrokerPeer {
     this.waitingDrain = false;
     for (const waiter of this.pending.values()) waiter.reject(error);
     this.pending.clear();
-    this.socket.destroySoon();
+    if (options?.immediate) this.socket.destroy();
+    else this.socket.destroySoon();
   }
 }

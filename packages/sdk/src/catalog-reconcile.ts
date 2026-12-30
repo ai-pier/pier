@@ -10,7 +10,7 @@ import {
   type PierObservation,
   type SessionActivitySnapshot,
 } from '@ai-pier/core';
-import { readCatalogRevision } from './catalog-dirty.ts';
+import { isCatalogRevisionRegressed, readCatalogRevision } from './catalog-dirty.ts';
 
 interface TrackedSessionActivity {
   snapshot: SessionActivitySnapshot;
@@ -175,9 +175,23 @@ export class CatalogActivityTracker {
 
   /**
    * Reconcile a full catalog response against fresher SSE/detail updates that landed
-   * while this catalog request was in flight (`startedFetchToken < patchedAtFetchToken`).
+   * while this catalog request was in flight (`startedFetchToken < patchedAtFetchToken`),
+   * and enforce monotonic `catalog.revision` within the same generation so late full
+   * responses cannot overwrite newer cached patches or drop newly inserted sessions.
    */
-  reconcileCatalog<T>(catalog: T, startedFetchToken: number): T {
+  reconcileCatalog<T>(
+    catalog: T,
+    startedFetchToken: number,
+    currentCached?: T,
+    options?: { allowRevisionReset?: boolean },
+  ): T {
+    if (
+      !options?.allowRevisionReset &&
+      currentCached !== undefined &&
+      isCatalogRevisionRegressed(currentCached, catalog)
+    ) {
+      return currentCached;
+    }
     if (!catalog || typeof catalog !== 'object') return catalog;
     const rawSessions = (catalog as { sessions?: unknown }).sessions;
     if (!Array.isArray(rawSessions)) return catalog;

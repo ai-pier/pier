@@ -154,8 +154,8 @@ export class SseConnectionWriter {
     this.onDisconnect(reason);
     try {
       this.reply.raw.destroy();
-    } catch {
-      // Socket may already be closed.
+    } catch (err) {
+      this.log.debug?.({ err, reason }, 'pier.sse.destroy_ignored');
     }
   }
 }

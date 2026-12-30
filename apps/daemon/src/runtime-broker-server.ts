@@ -74,6 +74,7 @@ import {
   brokerRuntimeEnv,
   brokerRuntimeEnvDigest,
   brokerRuntimeEnvKeys,
+  DEFAULT_BROKER_REPLAY_BATCH_BYTES,
   DEFAULT_STATUS_PROBE_TIMEOUT_MS,
   encodeBrokerImage,
   GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS,
@@ -93,10 +94,12 @@ import {
   type BrokerExpectedRuntime,
   type BrokerHost,
   type BrokerOperationRecord,
+  type BrokerReplayPageResult,
   type BrokerRuntimeFailure,
   type BrokerStatus,
   type RuntimeFingerprint,
 } from './runtime-broker-protocol.ts';
+import { DEFAULT_MAX_IPC_FRAME_BYTES } from './runtime-broker-peer.ts';
 
 type Options = {
   stateDir: string;
@@ -104,6 +107,8 @@ type Options = {
   version?: string;
   orphanCheckIntervalMs?: number;
   orphanInFlightMaxWaitMs?: number;
+  maxFrameBytes?: number;
+  replayBatchMaxBytes?: number;
 };
 type Hosted = {
   agent: string;
@@ -192,6 +197,8 @@ async function startBroker({
   version,
   orphanCheckIntervalMs,
   orphanInFlightMaxWaitMs,
+  maxFrameBytes,
+  replayBatchMaxBytes,
 }: Options) {
   prepareDaemonDirectory(stateDir);
   const brokerVersion = version?.trim() || readRuntimeBrokerVersion();
@@ -267,10 +274,22 @@ async function startBroker({
   const calls = new AsyncLocalStorage<
     Pick<BrokerCall, 'scope' | 'mcpServers' | 'scopedMcpServers' | 'mcpCeiling'>
   >();
+  const effectiveMaxFrameBytes = Math.max(
+    1024,
+    Math.trunc(maxFrameBytes ?? DEFAULT_MAX_IPC_FRAME_BYTES),
+  );
+  const effectiveReplayBatchBytes = Math.max(
+    256,
+    Math.min(
+      Math.trunc(replayBatchMaxBytes ?? DEFAULT_BROKER_REPLAY_BATCH_BYTES),
+      Math.max(512, Math.floor(effectiveMaxFrameBytes / 2)),
+    ),
+  );
   const events = eventBuffer({ spoolDir: join(stateDir, 'broker-spool') });
   let seq = 0;
   let durableSeq = 0;
   let durableDispatchBlocked = false;
+  let replayInProgress = false;
   let bindingSeq = 0;
   const mutations: BrokerBindingMutation[] = [];
   const operations = new Map<string, BrokerOperationRecord>();
@@ -318,7 +337,7 @@ async function startBroker({
       }
       return;
     }
-    if (durableDispatchBlocked) return;
+    if (durableDispatchBlocked || replayInProgress) return;
     client?.send({ method: 'broker.event', event });
     if (!client && event.type === 'native_change' && !event.change.liveText) void scheduleIdle();
   }
@@ -945,138 +964,182 @@ async function startBroker({
   const server = createServer((socket) => {
     clearTimeout(idleTimer);
     clearOrphanCheck();
-    const peer = new BrokerPeer(socket, async (request) => {
-      if (closing) throw new PierError('runtime_unavailable', '运行时托管进程正在退出。', 503);
-      switch (request.method) {
-        case 'broker.status':
-          return status();
-        case 'broker.shutdown': {
-          if (!request.force) {
-            if (attaching || pending()) {
-              const current = await status(
+    const peer = new BrokerPeer(
+      socket,
+      async (request) => {
+        if (closing) throw new PierError('runtime_unavailable', '运行时托管进程正在退出。', 503);
+        switch (request.method) {
+          case 'broker.status':
+            return status();
+          case 'broker.shutdown': {
+            if (!request.force) {
+              if (attaching || pending()) {
+                const current = await status(
+                  request.timeoutMs && request.timeoutMs > 0
+                    ? Math.min(request.timeoutMs, 2_000)
+                    : 2_000,
+                );
+                throw buildRuntimeBusyError(current);
+              }
+              const probeTimeout =
                 request.timeoutMs && request.timeoutMs > 0
-                  ? Math.min(request.timeoutMs, 2_000)
-                  : 2_000,
+                  ? request.timeoutMs
+                  : GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS;
+              const current = await status(probeTimeout);
+              if (current.activeSessions || current.unknownRuntimes || pending()) {
+                throw buildRuntimeBusyError(current);
+              }
+            }
+            await close(peer);
+            return { stopped: true, pid: process.pid };
+          }
+          case 'broker.attach': {
+            if (request.version !== runtimeBrokerProtocolVersion)
+              throw new PierError('broker_version', '运行时托管协议版本不兼容。', 409);
+            if (client && (client.isClosed || client.socket.destroyed || !client.socket.writable)) {
+              client = undefined;
+            }
+            if (attaching && (attaching.isClosed || attaching.socket.destroyed)) {
+              attaching = undefined;
+            }
+            if (client || attaching)
+              throw new PierError('broker_busy', '运行时已由其他 Pier 服务连接。', 409);
+            attaching = peer;
+            try {
+              syncHost(request.host);
+              hostVersionDrifted = Boolean(
+                request.hostVersion && request.hostVersion !== brokerVersion,
               );
-              throw buildRuntimeBusyError(current);
-            }
-            const probeTimeout =
-              request.timeoutMs && request.timeoutMs > 0
-                ? request.timeoutMs
-                : GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS;
-            const current = await status(probeTimeout);
-            if (current.activeSessions || current.unknownRuntimes || pending()) {
-              throw buildRuntimeBusyError(current);
+              hostEnvDrifted = Boolean(
+                request.host.runtimeEnvDigest &&
+                request.host.runtimeEnvDigest !== brokerProcessEnvDigest,
+              );
+              if (hostEnvDrifted) log('env_drifted');
+              const bindings = await load(
+                request.host.runtimeEnv,
+                request.host.expectedRuntimes,
+                request.host.runtimeEnvDigest,
+              );
+              if (socket.destroyed || closing) return;
+              client = peer;
+              clientSupportsOperationReleased = request.supportsOperationReleased === true;
+              for (const waiter of [...hostWaiters]) waiter.resolve(peer);
+              const failures = currentRuntimeFailures();
+              const releasedOperations = clientSupportsOperationReleased
+                ? [...pendingReleasedOperations.entries()].map(([requestId, token]) => ({
+                    requestId,
+                    ...(token ? { claimToken: token } : {}),
+                  }))
+                : [];
+              if (clientSupportsOperationReleased) pendingReleasedOperations.clear();
+              durableDispatchBlocked = false;
+              const firstReplayPage = events.replayPage({
+                afterSeq: 0,
+                maxBytes: effectiveReplayBatchBytes,
+              });
+              replayInProgress = firstReplayPage.hasMore;
+              return {
+                epoch,
+                brokerVersion,
+                capabilities: { cancelCall: true, paginatedReplay: true },
+                bindings,
+                ...(failures.length ? { runtimeFailures: failures } : {}),
+                bindingMutations: [...mutations],
+                activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
+                settledOperations: [...operations.values()].filter(
+                  (op) => op.state !== 'in_flight',
+                ),
+                ...(releasedOperations.length ? { releasedOperations } : {}),
+                replayEvents: firstReplayPage.events,
+                ...(firstReplayPage.hasMore
+                  ? {
+                      replayHasMore: true,
+                      replayNextAfterSeq: firstReplayPage.nextAfterSeq,
+                    }
+                  : {}),
+                pendingUpgrade: changed || hostVersionDrifted || hostEnvDrifted,
+                reloadRecommended: false,
+              } satisfies BrokerAttachment;
+            } finally {
+              attaching = undefined;
             }
           }
-          await close(peer);
-          return { stopped: true, pid: process.pid };
         }
-        case 'broker.attach': {
-          if (request.version !== runtimeBrokerProtocolVersion)
-            throw new PierError('broker_version', '运行时托管协议版本不兼容。', 409);
-          if (client && (client.isClosed || client.socket.destroyed || !client.socket.writable)) {
+        if (client !== peer) throw new PierError('broker_detached', '未连接运行时托管进程。', 409);
+        switch (request.method) {
+          case 'broker.call':
+            return execute(request.call);
+          case 'broker.cancel': {
+            const controller = activeCancellations.get(request.cancelId);
+            if (controller) {
+              activeCancellations.delete(request.cancelId);
+              controller.abort(new PierError('aborted', '运行时调用已取消。', 499));
+            }
+            return;
+          }
+          case 'broker.syncHost':
+            return syncHost(request.host);
+          case 'broker.detach':
+            // E4: Abort in-flight cancellable calls belonging to this client before clearing `client`.
+            abortActiveCancellations(new PierError('broker_detached', '托管连接已分离。', 409));
             client = undefined;
-          }
-          if (attaching && (attaching.isClosed || attaching.socket.destroyed)) {
-            attaching = undefined;
-          }
-          if (client || attaching)
-            throw new PierError('broker_busy', '运行时已由其他 Pier 服务连接。', 409);
-          attaching = peer;
-          try {
-            syncHost(request.host);
-            hostVersionDrifted = Boolean(
-              request.hostVersion && request.hostVersion !== brokerVersion,
-            );
-            hostEnvDrifted = Boolean(
-              request.host.runtimeEnvDigest &&
-              request.host.runtimeEnvDigest !== brokerProcessEnvDigest,
-            );
-            if (hostEnvDrifted) log('env_drifted');
-            const bindings = await load(
-              request.host.runtimeEnv,
-              request.host.expectedRuntimes,
-              request.host.runtimeEnvDigest,
-            );
-            if (socket.destroyed || closing) return;
-            client = peer;
-            clientSupportsOperationReleased = request.supportsOperationReleased === true;
-            for (const waiter of [...hostWaiters]) waiter.resolve(peer);
-            const failures = currentRuntimeFailures();
-            const releasedOperations = clientSupportsOperationReleased
-              ? [...pendingReleasedOperations.entries()].map(([requestId, token]) => ({
-                  requestId,
-                  ...(token ? { claimToken: token } : {}),
-                }))
-              : [];
-            if (clientSupportsOperationReleased) pendingReleasedOperations.clear();
+            clientSupportsOperationReleased = false;
+            replayInProgress = false;
+            return;
+          case 'broker.replay': {
+            if (request.epoch !== epoch)
+              throw new PierError('broker_epoch', '托管进程已变化。', 409);
+            const batchLimit =
+              typeof request.maxBytes === 'number' &&
+              Number.isFinite(request.maxBytes) &&
+              request.maxBytes > 0
+                ? Math.min(Math.trunc(request.maxBytes), effectiveReplayBatchBytes)
+                : effectiveReplayBatchBytes;
+            const page = events.replayPage({ afterSeq: request.afterSeq, maxBytes: batchLimit });
+            if (!page.hasMore) replayInProgress = false;
             return {
               epoch,
-              brokerVersion,
-              capabilities: { cancelCall: true },
-              bindings,
-              ...(failures.length ? { runtimeFailures: failures } : {}),
-              bindingMutations: [...mutations],
-              activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
-              settledOperations: [...operations.values()].filter((op) => op.state !== 'in_flight'),
-              ...(releasedOperations.length ? { releasedOperations } : {}),
-              replayEvents: (() => {
-                durableDispatchBlocked = false;
-                return events.replay();
-              })(),
-              pendingUpgrade: changed || hostVersionDrifted || hostEnvDrifted,
-              reloadRecommended: false,
-            } satisfies BrokerAttachment;
-          } finally {
-            attaching = undefined;
+              events: page.events,
+              hasMore: page.hasMore,
+              ...(page.nextAfterSeq !== undefined ? { nextAfterSeq: page.nextAfterSeq } : {}),
+            } satisfies BrokerReplayPageResult;
           }
-        }
-      }
-      if (client !== peer) throw new PierError('broker_detached', '未连接运行时托管进程。', 409);
-      switch (request.method) {
-        case 'broker.call':
-          return execute(request.call);
-        case 'broker.cancel': {
-          const controller = activeCancellations.get(request.cancelId);
-          if (controller) {
-            activeCancellations.delete(request.cancelId);
-            controller.abort(new PierError('aborted', '运行时调用已取消。', 499));
-          }
-          return;
-        }
-        case 'broker.syncHost':
-          return syncHost(request.host);
-        case 'broker.detach':
-          // E4: Abort in-flight cancellable calls belonging to this client before clearing `client`.
-          abortActiveCancellations(new PierError('broker_detached', '托管连接已分离。', 409));
-          client = undefined;
-          clientSupportsOperationReleased = false;
-          return;
-        case 'broker.ack': {
-          if (request.epoch !== epoch) throw new PierError('broker_epoch', '托管进程已变化。', 409);
-          if (request.seq) events.acknowledge(request.seq);
-          if (request.bindingSeq)
-            while (mutations.length && mutations[0].seq <= request.bindingSeq) mutations.shift();
-          for (const id of request.operations ?? []) {
-            const op = operations.get(id);
-            if (op && op.state !== 'in_flight') {
-              operations.delete(id);
-              operationMeta.delete(id);
-              acknowledged.set(id, true);
+          case 'broker.ack': {
+            if (request.epoch !== epoch)
+              throw new PierError('broker_epoch', '托管进程已变化。', 409);
+            if (request.seq) {
+              events.acknowledge(request.seq);
+              if (
+                replayInProgress &&
+                events.replayPage({ afterSeq: request.seq, maxEvents: 1 }).events.length === 0
+              ) {
+                replayInProgress = false;
+              }
             }
+            if (request.bindingSeq)
+              while (mutations.length && mutations[0].seq <= request.bindingSeq) mutations.shift();
+            for (const id of request.operations ?? []) {
+              const op = operations.get(id);
+              if (op && op.state !== 'in_flight') {
+                operations.delete(id);
+                operationMeta.delete(id);
+                acknowledged.set(id, true);
+              }
+            }
+            return;
           }
-          return;
+          default:
+            throw new PierError('invalid_request', '无效的托管请求。', 400);
         }
-        default:
-          throw new PierError('invalid_request', '无效的托管请求。', 400);
-      }
-    });
+      },
+      { maxFrameBytes: effectiveMaxFrameBytes },
+    );
     peers.add(peer);
     socket.on('close', () => {
       if (client === peer) {
         client = undefined;
         clientSupportsOperationReleased = false;
+        replayInProgress = false;
         abortActiveCancellations(new PierError('broker_detached', '托管连接已断开。', 409));
       }
       peers.delete(peer);

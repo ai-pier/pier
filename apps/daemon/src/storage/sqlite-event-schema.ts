@@ -50,10 +50,55 @@ export function initializeEventSchema(db: DatabaseSync) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='marks_resync'").get())
       db.exec('ALTER TABLE observed ADD COLUMN marks_resync INTEGER NOT NULL DEFAULT 0');
     db.exec('CREATE INDEX IF NOT EXISTS marks_session_turn ON marks(session,turn_id)');
+    initializeSqliteCatalogLogFloor(db);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
   migrateLegacyEventAutoVacuum(db);
+}
+
+/**
+ * Initialize `catalog_log_floor` once when migrating a pre-v22 database (or booting a fresh DB).
+ *
+ * If `directory_revision > 0` already exists without a persisted floor, preserve only a proven
+ * contiguous tail ending at `directory_revision`; otherwise set the floor to `directory_revision`
+ * so clients holding older cursors are forced onto a full snapshot instead of skipping revisions.
+ */
+function initializeSqliteCatalogLogFloor(db: DatabaseSync): void {
+  const existingFloor = db
+    .prepare("SELECT value FROM event_settings WHERE key='catalog_log_floor'")
+    .get() as { value?: string } | undefined;
+  if (existingFloor !== undefined) return;
+
+  const dirRow = db
+    .prepare("SELECT value FROM event_settings WHERE key='directory_revision'")
+    .get() as { value?: string } | undefined;
+  const dirRev = Math.max(0, Math.trunc(Number(dirRow?.value ?? 0)));
+  let initialFloor = 0;
+  if (dirRev > 0) {
+    const stats = db
+      .prepare(
+        `SELECT MIN(revision) AS min_rev,
+                MAX(revision) AS max_rev,
+                COUNT(DISTINCT revision) AS rev_cnt
+           FROM catalog_change_log
+          WHERE revision > 0 AND revision <= ?`,
+      )
+      .get(dirRev) as
+      | { min_rev?: number | null; max_rev?: number | null; rev_cnt?: number | null }
+      | undefined;
+    const minRev = Number(stats?.min_rev ?? 0);
+    const maxRev = Number(stats?.max_rev ?? 0);
+    const revCnt = Number(stats?.rev_cnt ?? 0);
+    if (revCnt > 0 && maxRev === dirRev && revCnt === maxRev - minRev + 1) {
+      initialFloor = Math.max(0, minRev - 1);
+    } else {
+      initialFloor = dirRev;
+    }
+  }
+  db.prepare("INSERT OR IGNORE INTO event_settings(key, value) VALUES('catalog_log_floor', ?)").run(
+    String(initialFloor),
+  );
 }

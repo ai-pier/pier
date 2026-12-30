@@ -331,14 +331,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
   }
 
   async catalogChangesSince(sinceRevision: number, limit?: number) {
-    const currentRevision = await this.directoryRevision();
-    return readPostgresCatalogChangesSince(
-      this.runner,
-      this.tables,
-      sinceRevision,
-      currentRevision,
-      limit,
-    );
+    return readPostgresCatalogChangesSince(this.runner, this.tables, sinceRevision, limit);
   }
 
   async notifyDirectoryChange(): Promise<number> {
@@ -434,7 +427,8 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         });
         if (eventType) {
           changed = true;
-          const remoteSession = { ...session, id: `device.${deviceId}.${session.id}` };
+          const { device: _strippedDevice, ...localFields } = session;
+          const remoteSession = { ...localFields, id: `device.${deviceId}.${session.id}` };
           await this.emitInTx(tx, batch, remoteSession, { type: eventType, ...ownerField });
           pendingChanges.push({
             op: 'upsert',

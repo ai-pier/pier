@@ -9,7 +9,7 @@ import {
   type SessionActivitySnapshot,
   type SessionList,
 } from '@ai-pier/core';
-import { readCatalogRevision } from './catalog-dirty.ts';
+import { isCatalogSnapshotStale, readCatalogRevision } from './catalog-dirty.ts';
 import type { CatalogActivityTracker } from './catalog-reconcile.ts';
 
 export interface CatalogNormalizedSnapshot {
@@ -90,7 +90,9 @@ export function applyCatalogChangesToSnapshot<T>(
 
   const sessions = rawSessions as Session[];
   if (patch.changes.length === 0) {
-    return withUpdatedCatalogRevision(current, patch.revision);
+    // Never advance client revision on an empty patch when the server revision strictly moved
+    // forward; an empty revision-advancing patch may have hidden a visibility/ACL revocation.
+    return undefined;
   }
 
   const indexById = new Map<string, number>();
@@ -233,9 +235,18 @@ export class NormalizedCatalogStore {
     };
   }
 
-  /** Replace the store from a full `SessionList`, reusing unchanged object references where possible. */
-  loadSnapshot(list: SessionList): void {
-    const rev = list.catalog?.revision ?? this.revision;
+  /**
+   * Replace the store from a full `SessionList`, reusing unchanged object references where possible.
+   * Rejects older-revision or stale responses within the same catalog generation unless
+   * `allowRevisionReset: true` is explicitly passed.
+   */
+  loadSnapshot(list: SessionList, options?: { allowRevisionReset?: boolean }): boolean {
+    const incomingRev = readCatalogRevision(list);
+    if (!options?.allowRevisionReset && this.revision > 0) {
+      if (isCatalogSnapshotStale(list)) return false;
+      if (incomingRev !== undefined && incomingRev < this.revision) return false;
+    }
+    const rev = incomingRev ?? (options?.allowRevisionReset ? 0 : this.revision);
     const nextById = new Map<string, Session>();
     const nextOrderedIds: string[] = [];
     const nextSessions: Session[] = [];
@@ -267,6 +278,7 @@ export class NormalizedCatalogStore {
       sessions: nextSessions,
     };
     this.notify(changedIds);
+    return true;
   }
 
   /** Apply an incremental patch in place without cloning untouched session objects or maps. */
@@ -277,6 +289,7 @@ export class NormalizedCatalogStore {
     if (patch.fullSyncRequired) return false;
     if (patch.revision <= this.revision) return true;
     if (patch.baseRevision > this.revision) return false;
+    if (patch.changes.length === 0) return false;
 
     const changedIds = new Set<string>();
     let orderChanged = false;

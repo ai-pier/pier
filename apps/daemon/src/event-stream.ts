@@ -377,6 +377,7 @@ export function eventRoutes(
                 fromRevision: previousRevision,
                 toRevision: revision,
                 canReceiveEvent,
+                principalId: readPrincipalId?.(req),
               });
               if (patch) {
                 if (!(await writer.send({ event: 'catalog.patch', data: patch }))) break;

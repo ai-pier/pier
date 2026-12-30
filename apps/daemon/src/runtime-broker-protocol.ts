@@ -30,6 +30,14 @@ export const BROKER_CONNECT_TIMEOUT_MS = 5_000;
 export const BROKER_LAUNCH_TIMEOUT_MS = 15_000;
 export const BROKER_CONTROL_TIMEOUT_MS = 10_000;
 export const BROKER_ATTACH_TIMEOUT_MS = 20_000;
+/**
+ * Safe per-batch serialized UTF-8 byte budget for broker attach/replay frames,
+ * well below `DEFAULT_MAX_IPC_FRAME_BYTES` (16 MiB) so large disk-spilled replay
+ * backlogs never trigger 413 frame-size loops on reconnect.
+ */
+export const DEFAULT_BROKER_REPLAY_BATCH_BYTES = 4 * 1024 * 1024;
+const MAX_WIRE_ERROR_MESSAGE_CHARS = 16_384;
+const MAX_WIRE_ERROR_DETAILS_BYTES = 256 * 1024;
 
 /**
  * Version of the daemon package running this code. The detached broker is a
@@ -222,16 +230,35 @@ export class BrokerDetachedError extends PierError {
   }
 }
 
+function boundWireErrorMessage(message: string): string {
+  if (message.length <= MAX_WIRE_ERROR_MESSAGE_CHARS) return message;
+  return message.slice(0, MAX_WIRE_ERROR_MESSAGE_CHARS - 1) + '…';
+}
+
+function sanitizeWireErrorDetails(details: unknown): unknown {
+  if (details === undefined) return undefined;
+  try {
+    const encoded = JSON.stringify(details);
+    if (encoded === undefined) return undefined;
+    if (Buffer.byteLength(encoded, 'utf8') > MAX_WIRE_ERROR_DETAILS_BYTES) return undefined;
+    return details;
+  } catch {
+    return undefined;
+  }
+}
+
 export function serializePierError(error: unknown) {
-  return error instanceof PierError
-    ? {
-        code: error.code,
-        message: error.message,
-        status: error.status,
-        ...(error.severity ? { severity: error.severity } : {}),
-        ...(error.details !== undefined ? { details: error.details } : {}),
-      }
-    : { code: 'runtime_unavailable', message: '运行时调用失败。', status: 502 };
+  if (!(error instanceof PierError)) {
+    return { code: 'runtime_unavailable', message: '运行时调用失败。', status: 502 };
+  }
+  const safeDetails = sanitizeWireErrorDetails(error.details);
+  return {
+    code: error.code,
+    message: boundWireErrorMessage(error.message),
+    status: error.status,
+    ...(error.severity ? { severity: error.severity } : {}),
+    ...(safeDetails !== undefined ? { details: safeDetails } : {}),
+  };
 }
 export type WireError = {
   code: string;
@@ -432,6 +459,13 @@ export interface BrokerStatus {
   blockingSessions: BrokerBlockingSession[];
   suggestion?: string;
 }
+export interface BrokerReplayPageResult {
+  epoch: string;
+  events: BrokerEventEnvelope[];
+  hasMore: boolean;
+  nextAfterSeq?: number;
+}
+
 export interface BrokerAttachment {
   epoch: string;
   /** Daemon package version the broker process is running. */
@@ -439,6 +473,7 @@ export interface BrokerAttachment {
   /** Explicit broker protocol capabilities negotiated at attach time. */
   capabilities?: {
     cancelCall?: boolean;
+    paginatedReplay?: boolean;
   };
   bindings: BrokerBinding[];
   /** Sanitized per-runtime load failures isolated by the broker. */
@@ -448,6 +483,10 @@ export interface BrokerAttachment {
   settledOperations: BrokerOperationRecord[];
   releasedOperations?: Array<{ requestId: string; claimToken?: string }>;
   replayEvents: BrokerEventEnvelope[];
+  /** True when additional buffered replay events remain after this initial bounded batch. */
+  replayHasMore?: boolean;
+  /** Sequence cursor to pass to `broker.replay` when `replayHasMore` is true. */
+  replayNextAfterSeq?: number;
   reloadRecommended: boolean;
   pendingUpgrade: boolean;
 }
@@ -460,7 +499,10 @@ export type BrokerRequest =
       hostVersion?: string;
       /** Advertise support for `broker.operation_released` transient notifications. */
       supportsOperationReleased?: boolean;
+      /** Advertise support for bounded paginated `broker.replay` follow-up calls. */
+      supportsPaginatedReplay?: boolean;
     }
+  | { method: 'broker.replay'; epoch: string; afterSeq: number; maxBytes?: number }
   | { method: 'broker.syncHost'; host: BrokerHost }
   | { method: 'broker.call'; call: BrokerCall }
   | { method: 'broker.cancel'; cancelId: string }
