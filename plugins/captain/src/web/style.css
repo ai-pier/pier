@@ -1,10 +1,6 @@
-.pier-captain-placeholder {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex: 1;
-  min-height: 240px;
-  color: var(--pier-hud-text, #111827);
-  background: var(--pier-hud-bg, transparent);
-  font-size: 14px;
-}
+@import '../../../../packages/react/src/primitives.css';
+@import './styles/layout.css';
+@import './styles/onboarding.css';
+@import './styles/situation.css';
+@import './styles/drawer.css';
+@import './styles/mobile.css';
