@@ -94,7 +94,7 @@ test('managed delegation callbacks append concise single-line hints for failed, 
   ]);
   assert.match(
     failedText,
-    /异常处置：子会话执行失败，可重试\/改派，或用 pier matter cancel <id> 取消并回收。/,
+    /失败待核实（sessionId=child-1：failureKind=unknown）：失败原因不明，请先用 session_read 核实具体报错，再决定继续复用原会话或改用健康通道 matter_dispatch 新建子会话（取消回收可用 pier matter cancel <id>）。/,
   );
   assert.doesNotMatch(failedText, /人工中断：/);
 

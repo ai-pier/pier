@@ -19,8 +19,50 @@ interface Snapshot extends Catalog {
 const maxEntries = 32;
 const maxAge = 24 * 60 * 60_000;
 const noEffortMaxAge = 10 * 60_000;
+const failedCatalogBackoffMs = 15_000;
+const emptyPrefetchCooldownMs = 15_000;
 const prefix = 'pier:model-catalog:v2:';
 const memorySnapshots = new Map<string, Snapshot>();
+const providerInvalidatedAt = new Map<string, number>();
+
+function providerInvalidationKey(client: PierClient, providerId?: string): string {
+  return `${client.baseUrl}\0${providerId || nativeProviderId}`;
+}
+
+function isRecentCatalogError(
+  state: { status: string; errorUpdatedAt: number } | undefined,
+  invalidatedAfter: number,
+): boolean {
+  return Boolean(
+    state &&
+    state.status === 'error' &&
+    state.errorUpdatedAt > 0 &&
+    state.errorUpdatedAt >= invalidatedAfter &&
+    Date.now() - state.errorUpdatedAt < failedCatalogBackoffMs,
+  );
+}
+
+function shouldPrefetchModelCatalog(
+  cache: QueryClient,
+  queryKey: readonly unknown[],
+  invalidatedAfter: number,
+): boolean {
+  const state = cache.getQueryState<ReplyModels>(queryKey);
+  if (!state) return true;
+  if (state.fetchStatus === 'fetching') return false;
+  if (isRecentCatalogError(state, invalidatedAfter)) return false;
+  if (
+    state.status === 'success' &&
+    !state.isInvalidated &&
+    state.data &&
+    state.data.models.length === 0 &&
+    state.dataUpdatedAt > 0 &&
+    Date.now() - state.dataUpdatedAt < emptyPrefetchCooldownMs
+  ) {
+    return false;
+  }
+  return true;
+}
 
 function catalogKey({ client, deviceId, agent, providerId }: Scope) {
   return ['model-catalog', client.baseUrl, deviceId ?? '', agent, providerId || nativeProviderId];
@@ -110,6 +152,8 @@ function saveModelCatalog(scope: Scope, { models, controls }: Catalog) {
 function modelCatalogOptions(scope: Scope, cache: QueryClient) {
   const { client, deviceId, agent, providerId, sessionId, cwd, proxy } = scope;
   const provider = providerId || nativeProviderId;
+  const invalidationKey = providerInvalidationKey(client, provider);
+  const invalidatedAfter = () => providerInvalidatedAt.get(invalidationKey) ?? 0;
   const shared = [...catalogKey(scope), 'metadata'];
   const known = () => recent(cache.getQueryData<Snapshot>(shared)) ?? readModelCatalog(scope);
   const load = async (signal: AbortSignal, refresh = false) => {
@@ -145,9 +189,12 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
         if (!current || current.models.length === 0 || current.controls?.effort === false) return 0;
         return 5 * 60_000;
       },
+      refetchOnMount: (query) => !isRecentCatalogError(query.state, invalidatedAfter()),
+      refetchOnWindowFocus: (query) => !isRecentCatalogError(query.state, invalidatedAfter()),
       gcTime: 30 * 60_000,
       retry: false,
     }),
+    invalidatedAfter,
   };
 }
 
@@ -157,13 +204,19 @@ export function loadModelCatalog(cache: QueryClient, scope: Scope): Promise<Repl
 
 export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
   const cache = useQueryClient();
-  const { options, load, known } = modelCatalogOptions(scope, cache);
+  const { options, load, known, invalidatedAfter } = modelCatalogOptions(scope, cache);
   const query = useQuery({ ...options, enabled: enabled && open });
   const [refreshError, setRefreshError] = useState<{ key: string; cause: unknown }>();
   const [refreshing, setRefreshing] = useState(false);
   const key = JSON.stringify(options.queryKey);
   function prefetch() {
-    if (enabled) void cache.prefetchQuery(options);
+    if (
+      enabled &&
+      !open &&
+      shouldPrefetchModelCatalog(cache, options.queryKey, invalidatedAfter())
+    ) {
+      void cache.prefetchQuery(options);
+    }
   }
   async function refresh() {
     if (!enabled || refreshing) return;
@@ -208,11 +261,13 @@ export function useWarmModelCatalog(scope: Scope, enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     const run = () => {
-      const { options } = modelCatalogOptions(
+      const { options, invalidatedAfter } = modelCatalogOptions(
         { client, deviceId, agent, providerId, cwd, proxy },
         cache,
       );
-      void cache.prefetchQuery(options);
+      if (shouldPrefetchModelCatalog(cache, options.queryKey, invalidatedAfter())) {
+        void cache.prefetchQuery(options);
+      }
     };
     let idle: number | undefined;
     const debounce = setTimeout(() => {
@@ -232,6 +287,10 @@ export function forgetProviderModelCatalog(
   client: PierClient,
   ...ids: string[]
 ) {
+  const now = Date.now();
+  for (const id of ids) {
+    providerInvalidatedAt.set(providerInvalidationKey(client, id), now);
+  }
   const matches = (key: readonly unknown[]) =>
     key[0] === 'model-catalog' &&
     key[1] === client.baseUrl &&

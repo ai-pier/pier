@@ -73,6 +73,12 @@ test(
     });
 
     const page = await browser.newPage();
+    let proxyModelRequests = 0;
+    page.on('request', (req) => {
+      if (req.url().includes('/api/providers/proxy-anthropic/models')) {
+        proxyModelRequests += 1;
+      }
+    });
     await page.addInitScript(
       (token) => sessionStorage.setItem('ai-pier.token', token),
       journal.token,
@@ -98,6 +104,11 @@ test(
     await claudeOption.waitFor();
     assert.equal(await claudeOption.getAttribute('aria-checked'), 'true');
     await panel.getByTestId('exec-provider-default-proxy-anthropic').waitFor();
+    await page.waitForTimeout(300);
+    assert.ok(
+      proxyModelRequests <= 2,
+      `failed proxy model catalog must not trigger a prefetch loop (observed ${proxyModelRequests} requests)`,
+    );
 
     // Switching to the outside-whitelist runtime removes the proxy entirely.
     await panel.getByTestId('exec-runtime-alt-runtime').click();

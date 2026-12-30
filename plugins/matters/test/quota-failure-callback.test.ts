@@ -213,7 +213,7 @@ test('child quota_exhausted failure persists structured lastSummary and delivers
   assert.match(envelope, /resetsAt=2026-12-27T11:47:00\.000Z/);
   assert.match(
     envelope,
-    /该通道额度已耗尽，请勿盲目重撞原通道，建议改派其他健康运行时\/通道（如已有进展可 @原失败子会话 接力）/,
+    /失败改派（sessionId=child-1：额度耗尽（failureKind=quota_exhausted））：停止向原会话续发 session_send，改用健康通道 matter_dispatch 新建子会话并通过 contextRefs\.sessionIds=\["child-1"\] 引用原进展。/,
   );
   assert.doesNotMatch(envelope, /sk-secret-token-1234567890/);
   assert.doesNotMatch(envelope, /digest="\[执行失败\] 本轮执行失败"/);
@@ -311,7 +311,7 @@ test('formatMatterCallbackEnvelope emits explicit structured fields and guidance
   assert.match(text, /failureKind=auth_required/);
   assert.match(text, /code=invalid_api_key/);
   assert.match(text, /detail="API key expired"/);
-  assert.match(text, /该通道鉴权失效/);
+  assert.match(text, /鉴权失效（failureKind=auth_required）/);
   assert.doesNotMatch(text, /digest="\[执行失败\] 本轮执行失败"/);
 });
 
