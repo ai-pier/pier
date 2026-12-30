@@ -308,7 +308,7 @@ class SingleExecutorPgRunner implements PgRunner {
     key: string,
     fn: () => Promise<T>,
   ): Promise<{ acquired: true; value: T } | { acquired: false }> {
-    const res = await this.executor.query<{ locked: boolean }>(
+    const res = await this.query<{ locked: boolean }>(
       'SELECT pg_try_advisory_lock($1::bigint) AS locked',
       [key],
     );
@@ -318,7 +318,7 @@ class SingleExecutorPgRunner implements PgRunner {
       return { acquired: true, value };
     } finally {
       try {
-        await this.executor.query('SELECT pg_advisory_unlock($1::bigint)', [key]);
+        await this.query('SELECT pg_advisory_unlock($1::bigint)', [key]);
       } catch {
         // Session lock releases when the embedded executor closes.
       }
@@ -328,7 +328,7 @@ class SingleExecutorPgRunner implements PgRunner {
   async ping(): Promise<boolean> {
     if (this.closed) return false;
     try {
-      const res = await this.executor.query<{ ok: number }>('SELECT 1 AS ok');
+      const res = await this.query<{ ok: number }>('SELECT 1 AS ok');
       return res.rows.length > 0;
     } catch {
       return false;
