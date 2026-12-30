@@ -15,6 +15,7 @@ import type { ExecutionPresetState } from './useExecutionPresets.ts';
 export interface PresetControls {
   state: ExecutionPresetState;
   current: ExecutionPresetSelection;
+  filter?(preset: ExecutionPreset): boolean;
   unavailable?(preset: ExecutionPreset): string | undefined;
   apply(preset: ExecutionPreset): boolean | Promise<boolean>;
 }

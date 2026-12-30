@@ -80,9 +80,15 @@ export function useCreationExecutionPresets({
       runtime.canCreate &&
       !!(runtime.usingProxy || (cwd.trim() && runtime.selectedRuntime?.canListModels)),
   );
+  const filter = (preset: ExecutionPreset) =>
+    preset.pinned ||
+    !preset.providerId ||
+    preset.providerId === nativeProviderId ||
+    runtime.deviceProviders.some(({ id }) => id === preset.providerId);
   return {
     state,
     current,
+    filter,
     unavailable,
     applying,
     async apply(preset) {

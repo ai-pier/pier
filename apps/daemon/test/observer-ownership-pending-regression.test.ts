@@ -793,3 +793,91 @@ test('P2-4: NativeObserver.close() clears residual hints, createdHints, and live
   assert.equal(internal.createdHints.size, 0);
   assert.equal(internal.liveHints.size, 0);
 });
+
+test('Wave3 P1-1: full batch of 12 and 25 missing hints converge cleanly without lookup/catalog livelock', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-wave3-p1-1-missing-batch-'));
+  const hub = createSqliteHubStorage({ stateDir });
+  await hub.init();
+
+  const seed = [makeNativeSession('alive-0')];
+  const lookupCounts = new Map<string, number>();
+  let listCalls = 0;
+  const adapter = {
+    agent: 'sample',
+    async list() {
+      listCalls += 1;
+      return seed;
+    },
+    async lookup(nativeId: string) {
+      lookupCounts.set(nativeId, (lookupCounts.get(nativeId) ?? 0) + 1);
+      const found = seed.find((s) => s.nativeId === nativeId);
+      if (!found) throw new PierError('session_not_found', 'not found', 404);
+      return found;
+    },
+    async read(nativeId: string) {
+      const found = seed.find((s) => s.nativeId === nativeId);
+      if (!found) throw new PierError('session_not_found', 'not found', 404);
+      return makeNativeDetail(found);
+    },
+  } as unknown as Adapter;
+
+  const service = new PierService([{ source: '/sample', adapter }], () => true);
+  const observer = new NativeObserver(hub.events, service, silentLog(), 60_000, {
+    maxHintsPerPass: 12,
+    maxHintsBudgetMs: 5_000,
+    maxPendingPerPass: 12,
+    maxPendingBudgetMs: 5_000,
+    backfillYieldMs: 10,
+  });
+
+  t.after(async () => {
+    await observer.close();
+    await service.close();
+    await hub.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const collect = () => (observer as unknown as { collect: () => Promise<void> }).collect();
+  await collect();
+  lookupCounts.clear();
+  listCalls = 0;
+
+  const catalog = await hub.events.catalogAfter(0);
+  const prefix = catalog!.list.sessions[0]!.id.replace(/alive-0$/, '');
+  const hintsSet = (observer as unknown as { hints: Set<string> }).hints;
+
+  // Case A: exact maxHintsPerPass (12) missing hints must drain in a single pass with 0 requeue.
+  for (let i = 0; i < 12; i += 1) {
+    hintsSet.add(`${prefix}gone-${String(i).padStart(2, '0')}`);
+  }
+  await collect();
+  assert.equal(hintsSet.size, 0, '12 missing hints must drain completely in one pass');
+  assert.equal(listCalls, 1, '12 missing hints must trigger only one post-lookup catalog pass');
+  for (let i = 0; i < 12; i += 1) {
+    const nativeId = `gone-${String(i).padStart(2, '0')}`;
+    assert.equal(
+      lookupCounts.get(nativeId),
+      2,
+      `missing hint ${nativeId} must run one lookup + one post-catalog probe without looping`,
+    );
+  }
+
+  // Case B: 25 missing hints (> maxHintsPerPass) must converge across 3 bounded passes with zero loops.
+  lookupCounts.clear();
+  listCalls = 0;
+  for (let i = 0; i < 25; i += 1) {
+    hintsSet.add(`${prefix}bulk-gone-${String(i).padStart(2, '0')}`);
+  }
+  let passes = 0;
+  while (hintsSet.size > 0 && passes < 6) {
+    await collect();
+    passes += 1;
+  }
+  assert.equal(hintsSet.size, 0, '25 missing hints must converge to empty');
+  assert.equal(passes, 3, '25 missing hints should drain in ceil(25/12) = 3 bounded passes');
+  assert.equal(listCalls, 3);
+  for (let i = 0; i < 25; i += 1) {
+    const nativeId = `bulk-gone-${String(i).padStart(2, '0')}`;
+    assert.equal(lookupCounts.get(nativeId), 2);
+  }
+});

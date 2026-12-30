@@ -75,7 +75,12 @@ export function createHintPassBudget(
   };
 }
 
-export function isHintBudgetExhausted(budget: HintPassBudget, now = Date.now()): boolean {
+export function isHintBudgetExhausted(
+  budget: HintPassBudget,
+  now = Date.now(),
+  id?: string,
+): boolean {
+  if (id !== undefined && budget.countedIds.has(id)) return false;
   return (
     budget.countedIds.size > 0 &&
     (budget.countedIds.size >= budget.maxPerPass || now >= budget.deadlineMs)
@@ -133,7 +138,7 @@ export async function runBoundedHintPass(
       return { attempted, unknownHints, hasExcludedHint, aborted: true };
     }
     if (ctx.isRemote(id)) continue;
-    if (isHintBudgetExhausted(ctx.budget)) {
+    if (isHintBudgetExhausted(ctx.budget, Date.now(), id)) {
       requeueUnprocessedHints(
         ctx.orderedHints,
         i,
@@ -174,7 +179,7 @@ export async function runBoundedPostCatalogHints(ctx: {
     const id = ctx.postCatalogHints[i]!;
     if (ctx.isClosed()) return true;
     if (ctx.isRemote(id) || ctx.attempted.has(id)) continue;
-    if (isHintBudgetExhausted(ctx.budget)) {
+    if (isHintBudgetExhausted(ctx.budget, Date.now(), id)) {
       requeueUnprocessedHints(
         ctx.postCatalogHints,
         i,
@@ -238,7 +243,7 @@ export async function reconcileUnknownHints(ctx: {
       postCatalogHints.push(id);
       continue;
     }
-    if (isHintBudgetExhausted(ctx.budget)) {
+    if (isHintBudgetExhausted(ctx.budget, Date.now(), id)) {
       requeueUnprocessedHints(
         ctx.unknownHints,
         i,

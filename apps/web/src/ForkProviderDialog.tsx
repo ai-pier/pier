@@ -335,6 +335,7 @@ export function ForkProviderDialog({
           <ExecutionPresetsBar
             state={presets}
             current={selection}
+            filter={(preset) => preset.pinned || Boolean(providerFor(preset))}
             unavailable={unavailable}
             apply={apply}
           />
