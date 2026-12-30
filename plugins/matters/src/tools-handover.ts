@@ -33,3 +33,53 @@ export const matterHandoverTool: PluginAgentToolDefinition = {
     });
   },
 };
+
+const progressInput = z.strictObject({ matterId: z.string().min(1).max(128) });
+export const distillInput = progressInput.extend({
+  reviewId: z.uuid(),
+  sources: z
+    .array(
+      z.strictObject({
+        ref: z.string().regex(/^[0-9a-f]{16}$/),
+        status: z.enum(['verified', 'pending']),
+        summary: z.string().trim().min(1).max(4000),
+      }),
+    )
+    .max(512),
+});
+export type DistillSubmission = z.infer<typeof distillInput>;
+
+export const matterProgressTools: PluginAgentToolDefinition[] = [
+  {
+    name: 'matter_progress',
+    title: '核对交接进度',
+    access: 'read',
+    description: '核对上次精馏以来发生变化的下级事项及待核实项，只读。',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: z.toJSONSchema(progressInput, { target: 'draft-7', io: 'input' }),
+    handler(args, ctx) {
+      const { matterId } = progressInput.parse(args);
+      return ctx.request({
+        method: 'GET',
+        url: `/api/matters/${encodeURIComponent(matterId)}/progress`,
+      });
+    },
+  },
+  {
+    name: 'matter_distill_submit',
+    title: '提交本次退休精馏核实结果',
+    access: 'read-write',
+    description:
+      '仅在退休精馏期间，按核实清单原样引用 ref，提交各项进展或待核实原因。仅当前事项主控可提交。',
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    inputSchema: z.toJSONSchema(distillInput, { target: 'draft-7', io: 'input' }),
+    handler(args, ctx) {
+      const payload = distillInput.parse(args);
+      return ctx.request({
+        method: 'POST',
+        url: `/api/matters/${encodeURIComponent(payload.matterId)}/distill`,
+        payload,
+      });
+    },
+  },
+];

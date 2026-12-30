@@ -5,6 +5,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { Detail, PierEvent } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionSuccessionAdapter } from '@ai-pier/core/plugin';
+import {
+  beginReview,
+  scanProgress,
+  progressDelta,
+  type ProgressReviews,
+} from '../src/progress-verification.ts';
 import { MattersStore } from '../src/store.ts';
 import { collaborationPrompt, type DispatchPrompt } from '../src/prompts.ts';
 import {
@@ -19,6 +25,7 @@ import {
 async function setupAdapterHarness(
   t: test.TestContext,
   opts: {
+    onSubmit?: (store: MattersStore, matterId: string) => void;
     readSessionDetail?: Detail | 'throw';
     distillBehavior: 'complete' | 'timeout' | 'skip_running';
     agent?: string;
@@ -115,6 +122,17 @@ async function setupAdapterHarness(
     async sendSystemMessage(sessionId: string, text: string) {
       sentDistillPrompts.push(text);
       if (opts.distillBehavior === 'complete') {
+        if (opts.onSubmit) {
+          const reviewId = text.match(/reviewId=([0-9a-f-]+)/)![1];
+          const review = reviews.get(reviewId)!;
+          const sources = [...text.matchAll(/需核实 ref=([a-f0-9]+)/g)].map(([, ref]) => ({
+            ref,
+            status: 'verified' as const,
+            summary: '核心发布已完成',
+          }));
+          review.submit({ reviewId, matterId: matter.id, sources });
+          opts.onSubmit(store, matter.id);
+        }
         queueMicrotask(() => {
           for (const listener of eventListeners) {
             listener({
@@ -178,7 +196,7 @@ async function setupAdapterHarness(
     },
   } as unknown as PierPluginServerHost;
 
-  registerMatterSuccessionHooks(
+  const reviews = registerMatterSuccessionHooks(
     host,
     store,
     {
@@ -198,6 +216,9 @@ async function setupAdapterHarness(
     createInputs,
     capabilityQueries,
     readCalls,
+    reviews,
+    host,
+    dir,
   };
 }
 
@@ -250,8 +271,34 @@ test('sanitizeFallbackSummaryText redacts credentials, JSON secrets, multi-schem
   assert.doesNotMatch(cleanAuth, /deadbeef1234/);
 });
 
-test('matters succession adapter sends isolated distill prompt when externalInputObserved=true and returns ok on completion', async (t) => {
+test('retirement reads nested progress, excludes archived branches and rejects an empty acknowledgement', async (t) => {
   const h = await setupAdapterHarness(t, { distillBehavior: 'complete' });
+  const child = h.store.createMatter({ title: 'CoDev', parentId: h.matter.id });
+  const nested = h.store.createMatter({ title: 'COTA', parentId: child.id });
+  const archived = h.store.createMatter({ title: 'archived', parentId: child.id });
+  for (const item of [child, nested, archived]) {
+    h.store.assignSession(item.id, { sessionId: item.title, role: 'coordinator' });
+  }
+  h.store.updateMatter(archived.id, { status: 'archived' });
+  h.store.upsertMemory(h.matter.id, { key: 'old', title: 'old', content: '未上线' });
+  h.store.upsertMemory(nested.id, { key: 'deployment', title: 'new', content: '生产已全量上线' });
+  const res = await h.adapter.execute({
+    fromSessionId: 'coord-1',
+    groupId: h.matter.id,
+    reason: 'auto_retirement',
+    requestId: 'req-missing',
+  });
+  assert.match(h.sentDistillPrompts[0], /生产已全量上线/);
+  assert.ok(h.readCalls.some((c) => c.sessionId === 'COTA' && c.recentTurns === 3));
+  assert.ok(!h.readCalls.some((c) => c.sessionId === 'archived'));
+  assert.equal(res?.distillStatus, 'degraded');
+  assert.equal(res?.degradedReason, 'distill_missing_submission');
+  assert.match(h.createdInitialPrompts[0], /待核实/);
+  assert.equal(h.store.memory.list(h.matter.id)[0].content, '未上线');
+});
+
+test('matters succession adapter sends isolated distill prompt when externalInputObserved=true and returns ok only on verified submission', async (t) => {
+  const h = await setupAdapterHarness(t, { distillBehavior: 'complete', onSubmit() {} });
   const res = await h.adapter.execute({
     fromSessionId: 'coord-1',
     groupId: h.matter.id,
@@ -267,7 +314,111 @@ test('matters succession adapter sends isolated distill prompt when externalInpu
   assert.equal(res.degradedReason, undefined);
   assert.equal(res.fallbackSummaryUsed, false);
   assert.equal(h.sentDistillPrompts.length, 1);
-  assert.equal(h.sentDistillPrompts[0], DISTILL_PROMPT_EXTERNAL_ISOLATED);
+  assert.ok(h.sentDistillPrompts[0].startsWith(DISTILL_PROMPT_EXTERNAL_ISOLATED));
+  assert.doesNotMatch(h.sentDistillPrompts[0], /super_secret_token_99999|<system>/);
+  assert.equal(h.reviews.size, 0);
+  assert.match(h.createdInitialPrompts[0], /matter_progress/);
+  assert.equal(h.store.progressCheckpoint(h.matter.id)?.requestId, 'req-ok-1');
+});
+
+test('handover verifies the whole tree, persists only the parent and reuses unchanged sources across restart', async (t) => {
+  const h = await setupAdapterHarness(t, { distillBehavior: 'complete', onSubmit() {} });
+  const child = h.store.createMatter({ parentId: h.matter.id, title: 'CoDev' });
+  const grandchild = h.store.createMatter({ parentId: child.id, title: 'COTA' });
+  for (const m of [child, grandchild])
+    h.store.assignSession(m.id, { sessionId: m.title, role: 'coordinator' });
+  const deployed = h.store.upsertMemory(grandchild.id, {
+    key: 'release',
+    title: '发布',
+    content: '已发布',
+  });
+  const res = await h.adapter.execute({
+    fromSessionId: 'coord-1',
+    reason: 'manual',
+    requestId: 'stable',
+  });
+  assert.equal(res?.distillStatus, 'ok');
+  assert.equal(h.store.memory.list(child.id).length, 0);
+  assert.deepEqual(h.store.memory.list(grandchild.id), [deployed]);
+  assert.equal(h.store.progressCheckpoint(grandchild.id), undefined);
+  assert.equal(h.store.memory.list(h.matter.id)[0].key, 'handover-progress');
+  const reopened = new MattersStore(h.dir);
+  try {
+    const before = await scanProgress(h.host, reopened, h.matter, 'coord-2');
+    assert.equal(before.previous?.sources.length, 3);
+    assert.deepEqual(
+      before.sources.map((s) => s.reuse?.matterId),
+      [grandchild.id, child.id, undefined],
+    );
+    reopened.upsertMemory(grandchild.id, { key: 'release', title: '发布', content: '回滚' });
+    const after = await scanProgress(h.host, reopened, h.matter, 'coord-2');
+    assert.match(after.sources[0].material, /回滚/);
+    assert.equal(progressDelta(after).sources[0].pending, '核实后发生变化');
+    assert.equal(
+      after.sources[1].reuse,
+      undefined,
+      'a grandchild change also invalidates the direct parent summary',
+    );
+    reopened.updateMatter(grandchild.id, { status: 'archived' });
+    const diff = progressDelta(await scanProgress(h.host, reopened, h.matter, 'coord-2'));
+    assert.deepEqual(diff.removed, [grandchild.id]);
+    assert.equal(diff.sources[0].pending, '核实后发生变化');
+  } finally {
+    reopened.close();
+  }
+});
+
+test('a changed source is pending at commit and never endorsed with the new timestamp', async (t) => {
+  let childId: string;
+  const h = await setupAdapterHarness(t, {
+    distillBehavior: 'complete',
+    onSubmit(store) {
+      store.upsertMemory(childId, { key: 'deployment', title: '发布', content: '有新的上线状态' });
+    },
+  });
+  childId = h.store.createMatter({ parentId: h.matter.id, title: 'CoDev' }).id;
+  h.store.assignSession(childId, { sessionId: 'sub-lead', role: 'coordinator' });
+  const result = await h.adapter.execute({
+    fromSessionId: 'coord-1',
+    reason: 'manual',
+    requestId: 'moving',
+  });
+  assert.equal(result?.distillStatus, 'degraded');
+  assert.equal(result?.degradedReason, 'distill_pending');
+  assert.equal(result?.fallbackSummaryUsed, false);
+  const ck = h.store.progressCheckpoint(h.matter.id)!;
+  assert.equal(ck.sources[0].verifiedAt, undefined);
+  assert.match(ck.sources[0].pending!, /核实期间发生变化/);
+  assert.equal(ck.sources[0].summary, '');
+  assert.ok(ck.sources[1].verifiedAt);
+  assert.match(h.createdInitialPrompts[0], /待核实 1 项。CoDev/);
+});
+
+test('review refuses missing, duplicate and foreign evidence and never scans another owner', async (t) => {
+  const h = await setupAdapterHarness(t, { distillBehavior: 'complete' });
+  const hidden = h.store.createMatter({
+    parentId: h.matter.id,
+    ownerId: 'other',
+    title: 'private',
+  });
+  h.store.assignSession(hidden.id, { sessionId: 'other-lead', role: 'coordinator' });
+  const scan = await scanProgress(h.host, h.store, h.matter, 'coord-1');
+  const reviews: ProgressReviews = new Map();
+  const review = beginReview(scan, h.matter.id, 'coord-1', false, reviews);
+  const task = reviews.get(review.reviewId)!;
+  const base = { reviewId: review.reviewId, matterId: h.matter.id };
+  const item = { ref: scan.sources[0].revision, status: 'verified' as const, summary: '完成' };
+  for (const sources of [[], [item, item], [{ ...item, ref: 'abc' }]])
+    assert.throws(() => task.submit({ ...base, sources }), /禁止漏项/);
+  assert.equal(review.submission(), undefined);
+  assert.equal(
+    h.readCalls.some((c) => c.sessionId === 'other-lead'),
+    false,
+  );
+  assert.doesNotMatch(review.prompt, /private/);
+  task.submit({ ...base, sources: [item] });
+  task.submit({ ...base, sources: [item] });
+  assert.throws(() => task.submit({ ...base, sources: [] }), /已提交/);
 });
 
 test('Pilot succession includes the current role once and keeps the successor enrolled', async (t) => {
@@ -434,7 +585,9 @@ test('matters succession adapter handles real distillation timeout with bounded 
   assert.equal(res.distillStatus, 'degraded');
   assert.equal(res.degradedReason, 'distill_timeout_fail_open');
   assert.equal(res.fallbackSummaryUsed, true);
-  assert.equal(h.sentDistillPrompts[0], DISTILL_PROMPT);
+  assert.ok(h.sentDistillPrompts[0].startsWith(DISTILL_PROMPT));
+  assert.equal(h.reviews.size, 0);
+  assert.equal(h.store.progressCheckpoint(h.matter.id), undefined);
   assert.match(h.createdInitialPrompts[0] ?? '', /distill_timeout_fail_open/);
 });
 
@@ -534,4 +687,43 @@ test('succession adapter remains compatible when host.creationCapabilities is un
   });
   assert.equal(res?.toSessionId, 'coord-2');
   assert.equal('pierMcp' in h.createInputs[0]!, false);
+});
+
+test('child-only session activity, lead replacement and inaccessible sources invalidate verification without waking a child', async (t) => {
+  const h = await setupAdapterHarness(t, { distillBehavior: 'complete', onSubmit() {} });
+  const child = h.store.createMatter({ parentId: h.matter.id, title: '3Q' });
+  h.store.assignSession(child.id, { sessionId: 'child-1', role: 'coordinator' });
+  const read = h.host.readSession;
+  let answer = 'PPE 已完成';
+  let online = true;
+  h.host.readSession = async (id, turns) => {
+    const detail = await read(id, turns);
+    if (!id.startsWith('child')) return detail;
+    if (!online) throw new Error('unavailable');
+    return {
+      ...detail,
+      session: { ...detail.session, id },
+      messages: [{ id: 'answer', role: 'assistant', text: answer }],
+    };
+  };
+  await h.adapter.execute({
+    fromSessionId: 'coord-1',
+    reason: 'manual',
+    requestId: 'session-only',
+  });
+  assert.equal(h.sentDistillPrompts.length, 1);
+  assert.match(h.sentDistillPrompts[0], /PPE 已完成/);
+  const check = async () =>
+    progressDelta(await scanProgress(h.host, h.store, h.matter, 'coord-2')).sources[0];
+  assert.equal((await check()).pending, undefined);
+  answer = 'PPE 发布回滚';
+  assert.equal((await check()).pending, '核实后发生变化');
+  answer = 'PPE 已完成';
+  h.store.handoverCoordinator(child.id, { fromSessionId: 'child-1', toSessionId: 'child-2' });
+  const changed = await check();
+  assert.equal(changed.pending, '核实后发生变化');
+  assert.equal(changed.coordinators?.[0].sessionId, 'child-2');
+  online = false;
+  assert.equal((await check()).pending, '主控会话不可读');
+  assert.equal(h.store.memory.list(child.id).length, 0);
 });

@@ -78,7 +78,7 @@ class SuccessionMockAdapter implements Adapter {
     this.emitChange({ nativeId, scope: 'session' });
   }
 
-  completeChildTurn(nativeId: string, replyText: string) {
+  completeChildTurn(nativeId: string, replyText: string, turnId = `t-${Date.now()}`) {
     const s = this.sessions.get(nativeId);
     if (!s) return;
     const msgs = this.messagesByNative.get(nativeId) ?? [];
@@ -89,7 +89,7 @@ class SuccessionMockAdapter implements Adapter {
     this.emitChange({
       nativeId,
       scope: 'messages',
-      transition: { type: 'turn.completed', turnId: `t-${Date.now()}` },
+      transition: { type: 'turn.completed', turnId },
     });
   }
 
@@ -687,7 +687,18 @@ test('E2E agy-app (supportsPierMcp=false) coordinator completes automatic succes
   agyMock.send = async (nativeId, text, images, settings) => {
     const res = await origSend(nativeId, text, images, settings);
     if (nativeId === 'agy-gen1' && text.includes('[退休前记忆精馏指令]')) {
-      queueMicrotask(() => agyMock.completeChildTurn('agy-gen1', '已完成记忆精馏，可交接'));
+      const reviewId = text.match(/reviewId=([0-9a-f-]+)/)![1];
+      const sources = [...text.matchAll(/需核实 ref=([a-f0-9]+)/g)].map(([, ref]) => ({
+        ref,
+        status: 'verified' as const,
+        summary: '进度已核实',
+      }));
+      await assert.rejects(
+        matters.submitDistillation({ matterId: matter.id, reviewId, sources: [] }),
+        /禁止漏项/,
+      );
+      await matters.submitDistillation({ matterId: matter.id, reviewId, sources });
+      queueMicrotask(() => agyMock.completeChildTurn('agy-gen1', '已提交精馏，可交接', res.turnId));
     }
     return res;
   };
@@ -740,7 +751,17 @@ test('E2E agy-app (supportsPierMcp=false) coordinator completes automatic succes
   const triggered = await succession.triggerSession(gen1Id, { distillBeforeCutover: true });
   assert.equal(triggered.proposal.status, 'completed');
   assert.equal(triggered.proposal.errorCode, undefined);
-  assert.equal(triggered.proposal.distilled, true);
+  assert.equal(triggered.proposal.distilled, true, triggered.proposal.degradedReason);
+  const reviewed = (await matters.progress(matter.id)).sources[0];
+  assert.ok(reviewed.verifiedAt);
+  assert.equal(reviewed.pending, undefined, 'moving supervision alone should not mark work stale');
+  const expiredId = agyMock.sent
+    .find((m) => m.text.includes('reviewId='))!
+    .text.match(/reviewId=([0-9a-f-]+)/)![1];
+  await assert.rejects(
+    matters.submitDistillation({ matterId: matter.id, reviewId: expiredId, sources: [] }),
+    /已过期/,
+  );
   assert.ok(triggered.proposal.toSessionId, 'Gen-2 agy-app session must be created');
   assert.equal(triggered.proposal.verificationReceipt?.ok, true);
 

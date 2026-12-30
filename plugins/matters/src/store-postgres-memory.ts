@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   matterLimits,
   type CreateMatterMemoryInput,
@@ -11,10 +11,10 @@ import type { PostgresMattersTables } from './store-postgres-schema.ts';
 import type { MatterMemoryStoreLike, MemoryRow } from './store-types.ts';
 
 export class PostgresMatterMemoryStore implements MatterMemoryStoreLike {
-  private readonly db: PluginPostgresDatabaseContext;
+  private readonly db: PluginSqlExecutor;
   private readonly tables: PostgresMattersTables;
 
-  constructor(db: PluginPostgresDatabaseContext, tables: PostgresMattersTables) {
+  constructor(db: PluginSqlExecutor, tables: PostgresMattersTables) {
     this.db = db;
     this.tables = tables;
   }
@@ -64,6 +64,7 @@ export class PostgresMatterMemoryStore implements MatterMemoryStoreLike {
        ON CONFLICT (matter_id, key) DO UPDATE SET
          title = EXCLUDED.title,
          content = EXCLUDED.content,
+         progress_json = NULL,
          updated_by = EXCLUDED.updated_by,
          updated_at = EXCLUDED.updated_at
        RETURNING *`,

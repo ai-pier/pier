@@ -87,6 +87,8 @@ const ROUTE_TO_CLI_COMMAND: Readonly<Record<string, string>> = {
   'DELETE /matters/delegations/:delegationId': 'matter delegation',
   'POST /matters/delegations/:delegationId/resolve': 'matter delegation resolve',
   'POST /matters/dispatch': 'matter dispatch',
+  'POST /matters/:matterId/distill': 'matter distill-submit',
+  'GET /matters/:matterId/progress': 'matter progress',
   'POST /matters/:matterId/handover': 'matter handover',
   'GET /matters/:matterId/roots': 'matter roots',
   'POST /matters/:matterId/roots': 'matter roots',

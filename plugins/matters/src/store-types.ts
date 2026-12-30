@@ -59,6 +59,32 @@ import type {
   UpsertMatterMemoryInput,
 } from './model.ts';
 
+export interface ProgressSource {
+  matterId: string;
+  parentId: string | null;
+  revision: string;
+  factsRevision: string;
+  memoryVersions: Record<string, string>;
+  coordinators: { sessionId: string; turnId?: string }[];
+  verifiedAt?: string;
+  pending?: string;
+  summary: string;
+}
+
+export interface ProgressCheckpoint {
+  requestId: string;
+  fromSessionId: string;
+  checkedAt: string;
+  sources: ProgressSource[];
+}
+
+export interface ProgressCommit {
+  matterId: string;
+  previousUpdatedAt?: string;
+  memory: UpsertMatterMemoryInput;
+  checkpoint: ProgressCheckpoint;
+}
+
 export type MaybePromise<T> = T | Promise<T>;
 
 export type MatterRow = {
@@ -451,6 +477,8 @@ export interface MattersStoreLike {
     sessionId: string,
     options?: { cancelDelegations?: boolean; matterId?: string },
   ): MaybePromise<boolean>;
+  progressCheckpoint(matterId: string): MaybePromise<ProgressCheckpoint | undefined>;
+  commitProgress(commit: ProgressCommit): MaybePromise<void>;
   effectiveMemory(matterId: string): MaybePromise<EffectiveMatterMemory>;
   createMemory(matterId: string, input: CreateMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   upsertMemory(matterId: string, input: UpsertMatterMemoryInput): MaybePromise<MatterMemoryEntry>;

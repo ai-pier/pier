@@ -10,10 +10,12 @@ Automatically retires aging coordinator sessions using 4-dimension orthogonal he
 ## Commands
 
 - `pier succession status [--session <id>] [--json]`
-- `pier succession policy [--enable|--disable] [--grace-minutes <n>] [--quiet-minutes <n>]`
+- `pier succession policy [--enable|--disable] [--grace-minutes <n>] [--quiet-minutes <n>] [--distill-timeout-ms <5000-300000>]`
 - `pier succession run <sessionId> [--note <text>] [--no-distill]`
 - `pier succession snooze <proposalId> [--minutes 240]`
 - `pier succession history [--limit 20]`
+
+Retirement review defaults to five minutes. Existing saved timeout values remain in effect. The retiring coordinator verifies progress across its active descendants and writes only to the current Matter through the review submission. If the review is incomplete, the successor receives pending checks and can inspect changes with `pier matter progress <matterId>`. Explicit `--no-distill` skips the review.
 
 ## MCP Tools
 

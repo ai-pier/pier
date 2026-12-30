@@ -94,6 +94,10 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--disable', 'Disable automatic retirement succession')
     .option('--grace-minutes <n>', 'Grace period before auto-execution (minutes)')
     .option('--quiet-minutes <n>', 'KV-cache quiet window before auto-execution (minutes)')
+    .option(
+      '--distill-timeout-ms <n>',
+      'Timeout for retirement review in milliseconds (5000–300000)',
+    )
     .option('--group <groupId>', 'Target group/matter ID for per-group preset override')
     .option('--preset <preset>', `Preset for --group (${successionGroupPresets.join('|')})`)
     .option(
@@ -107,6 +111,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
         disable?: boolean;
         graceMinutes?: string;
         quietMinutes?: string;
+        distillTimeoutMs?: string;
         group?: string;
         preset?: string;
         clearGroup?: string;
@@ -119,6 +124,8 @@ export function registerCli(ctx: PierPluginCliContext): void {
           if (opts.disable) patch.autoEnabled = false;
           if (opts.graceMinutes !== undefined) patch.graceMinutes = Number(opts.graceMinutes);
           if (opts.quietMinutes !== undefined) patch.quietWindowMinutes = Number(opts.quietMinutes);
+          if (opts.distillTimeoutMs !== undefined)
+            patch.distillTimeoutMs = Number(opts.distillTimeoutMs);
           if (opts.group || opts.preset || opts.clearGroup) {
             if (opts.preset && !opts.group) {
               throw new PierPluginCliError(

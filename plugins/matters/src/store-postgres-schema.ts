@@ -634,6 +634,15 @@ export async function migrateMattersPostgresSchema(
     await migrateCompactAndAttentionIndexesPostgresV29(tx, tables);
     await migrateCompactAndAttentionIndexesPostgresV30(tx, tables);
     await migrateCompactAndAttentionIndexesPostgresV31(tx, tables);
+    const appliedV32 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 32`,
+    );
+    if (!appliedV32.rows.length) {
+      await tx.query(`ALTER TABLE ${tables.memory} ADD COLUMN IF NOT EXISTS progress_json TEXT`);
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name) VALUES ('matters',32,'032_progress_checkpoints')`,
+      );
+    }
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

@@ -196,7 +196,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // Register read-only session topology contributor so generic consumers can
       // group sessions and skip managed child sessions without coupling to Matters.
       host.registerSessionTopologyProvider?.(createMatterTopologyProvider(host, store));
-      registerMatterSuccessionHooks(host, store, engine, context.dispatchPrompts);
+      const progressReviews = registerMatterSuccessionHooks(
+        host,
+        store,
+        engine,
+        context.dispatchPrompts,
+      );
       // Register plugin attention provider & filter: surface needs-human delegations into
       // GET /api/attention and suppress historical failure remnants on settled member sessions
       // while strictly respecting multi-tenant resource isolation.
@@ -507,7 +512,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           registerSessionRoutes(api, context);
           registerDelegationRoutes(api, context);
           registerDispatchRoute(api, context, options.worktreeBase);
-          registerHandoverRoute(api, context);
+          registerHandoverRoute(api, context, progressReviews);
           registerResolveRoute(api, context);
           registerNativeGroupsRoutes(api, context);
           registerDirectoryRoutes(api, context);

@@ -682,7 +682,7 @@ test('B2-3: plugin-matters CLI (update --title/--status, show/get alias, list --
   assert.ok(unassigned.cancelledDelegationIds.includes(liveDel.id));
 });
 
-test('B2-4: open-source Skills stay synchronized with Core CLI, Matters 31 tools, and read-only plugin boundaries', async () => {
+test('B2-4: open-source Skills stay synchronized with Core CLI, Matters 33 tools, and read-only plugin boundaries', async () => {
   const aiPierSkill = await readFile(resolve('skills/ai-pier/SKILL.md'), 'utf8');
   assert.doesNotMatch(aiPierSkill, /8 built-in official plugin aliases/);
   assert.match(aiPierSkill, /10 built-in official plugin aliases/);
@@ -723,7 +723,7 @@ test('B2-4: open-source Skills stay synchronized with Core CLI, Matters 31 tools
     resolve('plugins/matters/skills/pier-matters/SKILL.md'),
     'utf8',
   );
-  assert.match(mattersSkill, /adds 31 tools/);
+  assert.match(mattersSkill, /adds 33 tools/);
   for (const snippet of [
     'matter_update',
     'matter_unassign',
@@ -732,6 +732,8 @@ test('B2-4: open-source Skills stay synchronized with Core CLI, Matters 31 tools
     'matter_global_memory_get',
     'matter_global_memory_upsert',
     'matter_global_memory_delete',
+    'matter_progress',
+    'matter_distill_submit',
     'pier matter get',
     'pier matter delegations --stale',
     'pier matter delegation delete',
