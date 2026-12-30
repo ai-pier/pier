@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,8 +16,8 @@ import { EventStore } from '../src/event-store.ts';
 import { SendJournal } from '../src/journal.ts';
 import { ProviderStore } from '../src/provider-store.ts';
 import { RuntimeBrokerClient } from '../src/runtime-broker-client.ts';
-import { eventBuffer } from '../src/runtime-broker-event-buffer.ts';
-import { BrokerPeer } from '../src/runtime-broker-peer.ts';
+import { BrokerChunkAssembler, eventBuffer } from '../src/runtime-broker-event-buffer.ts';
+import { BrokerPeer, measureBrokerResponseFrameBytes } from '../src/runtime-broker-peer.ts';
 import {
   buildBoundedBrokerAttach,
   buildBoundedBrokerReplayPage,
@@ -1683,4 +1683,476 @@ test('[R3-P1-10] guardUnboundedDetailResponse never truncates PendingQuestion op
     answers,
   });
   assert.equal(validated.key, pq20Compact.key);
+});
+
+test('[R4-8] 14 MiB attach state + 3 MiB event (<= 4 MiB page budget) defers to standard pagination instead of rejecting paginated-only client with broker_version', () => {
+  const epoch = 'epoch-r4-8-first-frame-paging';
+  const maxFrameBytes = 16 * 1024 * 1024;
+  const replayBatchBytes = 4 * 1024 * 1024;
+
+  // Construct ~14 MiB of real settledOperations state so first-frame remaining space (~2 MiB) < 3 MiB event.
+  const payload50KiB = 'S'.repeat(50 * 1024);
+  const largeStateOps: BrokerOperationRecord[] = Array.from({ length: 280 }, (_, i) => ({
+    requestId: `op-r4-8-${String(i).padStart(4, '0')}`,
+    state: 'failed',
+    error: { code: 'send_failed', message: payload50KiB, status: 500 },
+  }));
+  const stateProbeBytes = measureBrokerResponseFrameBytes({
+    epoch,
+    brokerVersion: 'test-r4',
+    capabilities: { cancelCall: true, paginatedReplay: true, chunkedReplay: true },
+    bindings: [],
+    bindingMutations: [],
+    activeOperations: [],
+    settledOperations: largeStateOps,
+    replayEvents: [],
+    pendingUpgrade: false,
+    reloadRecommended: false,
+  });
+  assert.ok(
+    stateProbeBytes > 13.5 * 1024 * 1024 && stateProbeBytes < 14.5 * 1024 * 1024,
+    `expected ~14 MiB attach state, got ${(stateProbeBytes / (1024 * 1024)).toFixed(2)} MiB`,
+  );
+
+  // Test both in-memory AND disk-spilled 3 MiB first event.
+  const dir = mkdtempSync(join(tmpdir(), 'pier-r4-8-'));
+  const text3MiB = 'M'.repeat(3 * 1024 * 1024);
+  const buf = eventBuffer({
+    spoolDir: join(dir, 'spool'),
+    maxMemoryFrames: 4,
+    maxMemoryBytes: 512 * 1024,
+    spillBatchFrames: 2,
+  });
+  try {
+    buf.push({
+      type: 'stream_update',
+      epoch,
+      seq: 1,
+      durableSeq: 1,
+      session: { id: 'codex.0123456789abcdef01234567.r48', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-3m',
+      update: { type: 'start', messageId: 'm-3m', text: text3MiB },
+    });
+    buf.push({
+      type: 'stream_update',
+      epoch,
+      seq: 2,
+      durableSeq: 2,
+      session: { id: 'codex.0123456789abcdef01234567.r48', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-small',
+      update: { type: 'start', messageId: 'm-small', text: 'tail-event' },
+    });
+
+    // 1. Paginated-only client (supportsPaginatedReplay=true, supportsChunkedReplay=false) MUST NOT be rejected!
+    const attachOutcome = buildBoundedBrokerAttach({
+      epoch,
+      brokerVersion: 'test-r4',
+      bindings: [],
+      runtimeFailures: [],
+      bindingMutations: [],
+      activeOperations: [],
+      settledOperations: largeStateOps,
+      releasedOperations: [],
+      events: buf,
+      supportsPaginatedReplay: true,
+      supportsChunkedReplay: false,
+      maxFrameBytes,
+      replayBatchBytes,
+      pendingUpgrade: false,
+      reloadRecommended: false,
+    });
+    assert.equal(
+      attachOutcome.ok,
+      true,
+      'paginated-only client must NOT be rejected with broker_version when 3 MiB event fits standard 4 MiB page',
+    );
+    if (attachOutcome.ok) {
+      assert.ok(measureBrokerResponseFrameBytes(attachOutcome.attachment) <= maxFrameBytes);
+      assert.deepEqual(attachOutcome.attachment.replayEvents, []);
+      assert.equal(attachOutcome.attachment.replayChunk, undefined);
+      assert.equal(attachOutcome.attachment.replayHasMore, true);
+      assert.equal(attachOutcome.attachment.replayNextAfterSeq, 0);
+      assert.equal(attachOutcome.replayInProgress, true);
+
+      // 2. Subsequent standard pagination seamlessly reads the 3 MiB event and trailing event.
+      const collected: BrokerEventEnvelope[] = [];
+      let cursor = attachOutcome.attachment.replayNextAfterSeq ?? 0;
+      let hasMore = Boolean(attachOutcome.attachment.replayHasMore);
+      while (hasMore) {
+        const page = buildBoundedBrokerReplayPage({
+          epoch,
+          afterSeq: cursor,
+          events: buf,
+          supportsChunkedReplay: false,
+          maxFrameBytes,
+          replayBatchBytes,
+        });
+        assert.equal(page.result.replayChunk, undefined);
+        assert.ok(measureBrokerResponseFrameBytes(page.result) <= maxFrameBytes);
+        collected.push(...page.result.events);
+        hasMore = page.result.hasMore;
+        cursor = page.result.nextAfterSeq ?? page.result.events.at(-1)?.seq ?? cursor;
+      }
+      assert.deepEqual(
+        collected.map((e) => e.seq),
+        [1, 2],
+      );
+      assert.equal(
+        collected[0]?.type === 'stream_update' && collected[0].update.type === 'start'
+          ? collected[0].update.text?.length
+          : 0,
+        text3MiB.length,
+        '3 MiB event payload must arrive completely via standard pagination',
+      );
+    }
+
+    // 3. Control: an event truly exceeding the 4 MiB standalone page budget (5 MiB) MUST still reject paginated-only clients!
+    const oversizedBuf = eventBuffer();
+    try {
+      oversizedBuf.push({
+        type: 'stream_update',
+        epoch,
+        seq: 1,
+        durableSeq: 1,
+        session: { id: 'codex.0123456789abcdef01234567.r48big', agent: 'codex', cwd: '/tmp/work' },
+        request: 'req-5m',
+        update: { type: 'start', messageId: 'm-5m', text: 'B'.repeat(5 * 1024 * 1024) },
+      });
+      const rejectedTight = buildBoundedBrokerAttach({
+        epoch,
+        brokerVersion: 'test-r4',
+        bindings: [],
+        runtimeFailures: [],
+        bindingMutations: [],
+        activeOperations: [],
+        settledOperations: largeStateOps,
+        releasedOperations: [],
+        events: oversizedBuf,
+        supportsPaginatedReplay: true,
+        supportsChunkedReplay: false,
+        maxFrameBytes,
+        replayBatchBytes,
+        pendingUpgrade: false,
+        reloadRecommended: false,
+      });
+      assert.equal(rejectedTight.ok, false);
+      if (!rejectedTight.ok) {
+        assert.equal(rejectedTight.error.code, 'broker_version');
+        assert.equal(rejectedTight.error.status, 409);
+      }
+      assert.throws(
+        () =>
+          buildBoundedBrokerReplayPage({
+            epoch,
+            afterSeq: 0,
+            events: oversizedBuf,
+            supportsChunkedReplay: false,
+            maxFrameBytes,
+            replayBatchBytes,
+          }),
+        (err: unknown) =>
+          err instanceof PierError && err.code === 'broker_version' && err.status === 409,
+      );
+    } finally {
+      oversizedBuf.close();
+    }
+  } finally {
+    buf.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[R4-9] partially ACKed disk segment skips ACKed seq 1 by index and performs zero read/buffer-alloc/JSON.parse on over-budget huge seq 3', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-r4-9-'));
+  const spoolDir = join(dir, 'spool');
+  const epoch = 'epoch-r4-9-indexed-spool';
+  let totalDiskBytesRead = 0;
+  const spoolReads: Array<{ path: string; bytesRead: number }> = [];
+
+  const buf = eventBuffer({
+    spoolDir,
+    maxMemoryFrames: 4,
+    maxMemoryBytes: 512 * 1024,
+    spillBatchFrames: 4,
+    onSpoolRead: (info) => {
+      totalDiskBytesRead += info.bytesRead;
+      spoolReads.push(info);
+    },
+  });
+
+  const hugeText6MiB = 'H'.repeat(6 * 1024 * 1024);
+  try {
+    // Push seq 1 (small durable with multi-byte UTF-8 to verify byte-exact offset indexing), seq 2 (expendable delta -> will be evicted), seq 3 (6 MiB durable).
+    buf.push({
+      type: 'stream_update',
+      epoch,
+      seq: 1,
+      durableSeq: 1,
+      session: { id: 'codex.0123456789abcdef01234567.r49', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-1',
+      update: { type: 'start', messageId: 'm-1', text: '已确认事件-中文偏移校验-🚀' },
+    });
+    buf.push({
+      type: 'stream_update',
+      epoch,
+      seq: 2,
+      session: { id: 'codex.0123456789abcdef01234567.r49', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-2-delta',
+      update: { type: 'delta', messageId: 'm-1', text: 'd'.repeat(128 * 1024) },
+    });
+    buf.push({
+      type: 'stream_update',
+      epoch,
+      seq: 3,
+      durableSeq: 3,
+      session: { id: 'codex.0123456789abcdef01234567.r49', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-3-huge',
+      update: { type: 'start', messageId: 'm-3', text: hugeText6MiB },
+    });
+
+    // Confirm seq 2 was evicted and [seq 1, seq 3] spilled into ONE single segment file.
+    assert.equal(buf.spilledFrames(), 2);
+    const segmentFiles = readdirSync(spoolDir);
+    assert.equal(segmentFiles.length, 1, 'seq 1 and seq 3 must share one single spool segment');
+    assert.match(segmentFiles[0]!, /-1-3\.ndjson$/);
+
+    // Cumulative ACK = 2 (the evicted delta's seq): segment [1..3] is partially ACKed and stays on disk.
+    buf.acknowledge(2);
+    assert.equal(buf.spilledFrames(), 2);
+
+    const runWithSpies = <T>(fn: () => T) => {
+      totalDiskBytesRead = 0;
+      spoolReads.length = 0;
+      let jsonParseCalls = 0;
+      const allocSizes: number[] = [];
+      let concatCalls = 0;
+      const origParse = JSON.parse;
+      const origAllocUnsafe = Buffer.allocUnsafe;
+      const origAlloc = Buffer.alloc;
+      const origConcat = Buffer.concat;
+      JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+        jsonParseCalls += 1;
+        return origParse(...args);
+      }) as typeof JSON.parse;
+      Buffer.allocUnsafe = ((size: number) => {
+        allocSizes.push(size);
+        return origAllocUnsafe(size);
+      }) as typeof Buffer.allocUnsafe;
+      Buffer.alloc = ((
+        size: number,
+        fill?: string | Buffer | number,
+        encoding?: BufferEncoding,
+      ) => {
+        allocSizes.push(size);
+        return origAlloc(size, fill, encoding);
+      }) as typeof Buffer.alloc;
+      Buffer.concat = ((list: readonly Uint8Array[], totalLength?: number) => {
+        concatCalls += 1;
+        return origConcat(list, totalLength);
+      }) as typeof Buffer.concat;
+      try {
+        const result = fn();
+        return {
+          result,
+          bytesRead: totalDiskBytesRead,
+          readOps: spoolReads.length,
+          jsonParseCalls,
+          allocSizes,
+          maxAlloc: allocSizes.reduce((m, s) => Math.max(m, s), 0),
+          concatCalls,
+        };
+      } finally {
+        JSON.parse = origParse;
+        Buffer.allocUnsafe = origAllocUnsafe;
+        Buffer.alloc = origAlloc;
+        Buffer.concat = origConcat;
+      }
+    };
+
+    const budget1MiB = 1 * 1024 * 1024;
+
+    // 1. readEventsUpToBytes(0, 1 MiB): MUST skip seq 1 and reject over-budget seq 3 with ZERO read/alloc/parse!
+    const boundedRun = runWithSpies(() => buf.readEventsUpToBytes(0, budget1MiB));
+    assert.equal(boundedRun.result.exceeded, true);
+    assert.equal(boundedRun.result.events.length, 0);
+    assert.ok(boundedRun.result.bytes > 6 * 1024 * 1024);
+    assert.equal(
+      boundedRun.bytesRead,
+      0,
+      'zero disk bytes may be read for ACKed seq 1 or over-budget seq 3',
+    );
+    assert.equal(
+      boundedRun.jsonParseCalls,
+      0,
+      'JSON.parse must NEVER execute on over-budget seq 3',
+    );
+    assert.equal(
+      boundedRun.allocSizes.length,
+      0,
+      'no body buffer may be allocated for over-budget seq 3',
+    );
+    assert.equal(boundedRun.concatCalls, 0);
+
+    // 2. replayPage with tight 1 MiB first-frame budget & 8 MiB standalone page budget -> deferred with ZERO read/alloc/parse!
+    const deferRun = runWithSpies(() =>
+      buf.replayPage({ afterSeq: 0, maxBytes: budget1MiB, chunkMaxBytes: 8 * 1024 * 1024 }),
+    );
+    assert.deepEqual(deferRun.result.events, []);
+    assert.equal(deferRun.result.replayChunk, undefined);
+    assert.equal(deferRun.result.hasMore, true);
+    assert.equal(deferRun.result.nextAfterSeq, 2);
+    assert.equal(deferRun.bytesRead, 0);
+    assert.equal(deferRun.jsonParseCalls, 0);
+    assert.equal(deferRun.allocSizes.length, 0);
+
+    // 3. Controlled chunk path (1 MiB chunkMaxBytes): streams bounded slices of seq 3 directly from disk (no 6 MiB alloc, no JSON.parse, skips seq 1)!
+    const chunk0Run = runWithSpies(() =>
+      buf.replayPage({ afterSeq: 0, maxBytes: budget1MiB, chunkMaxBytes: budget1MiB }),
+    );
+    assert.equal(chunk0Run.result.replayChunk?.seq, 3);
+    assert.equal(chunk0Run.result.replayChunk?.chunkIndex, 0);
+    assert.ok((chunk0Run.result.replayChunk?.totalChunks ?? 0) > 1);
+    assert.ok(
+      chunk0Run.bytesRead > 0 && chunk0Run.bytesRead <= budget1MiB,
+      `chunk 0 must read strictly bounded slice <= 1 MiB, read ${chunk0Run.bytesRead} B`,
+    );
+    assert.ok(
+      chunk0Run.maxAlloc <= budget1MiB,
+      `chunk 0 must NOT allocate full 6 MiB body buffer, maxAlloc=${chunk0Run.maxAlloc} B`,
+    );
+    assert.equal(chunk0Run.jsonParseCalls, 0, 'chunk slicing must not JSON.parse the 6 MiB body');
+
+    // Reassemble all chunks of seq 3 to verify exact byte-for-byte integrity with BrokerChunkAssembler.
+    const assembler = new BrokerChunkAssembler();
+    assembler.reset(epoch);
+    let assembled = assembler.push(chunk0Run.result.replayChunk!);
+    let nextChunkIdx = chunk0Run.result.nextChunkIndex ?? 0;
+    let nextAfter = chunk0Run.result.nextAfterSeq ?? 0;
+    let nextChunkSeq = chunk0Run.result.nextChunkSeq;
+    while (!assembled) {
+      const nextPage = buf.replayPage({
+        afterSeq: nextAfter,
+        chunkSeq: nextChunkSeq,
+        chunkIndex: nextChunkIdx,
+        maxBytes: budget1MiB,
+        chunkMaxBytes: budget1MiB,
+      });
+      assert.ok(nextPage.replayChunk);
+      assembled = assembler.push(nextPage.replayChunk);
+      nextChunkIdx = nextPage.nextChunkIndex ?? 0;
+      nextAfter = nextPage.nextAfterSeq ?? nextAfter;
+      nextChunkSeq = nextPage.nextChunkSeq;
+    }
+    assert.equal(assembled.seq, 3);
+    assert.equal(
+      assembled.type === 'stream_update' && assembled.update.type === 'start'
+        ? assembled.update.text
+        : '',
+      hugeText6MiB,
+    );
+  } finally {
+    buf.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 4. Partially ACKed segment with [seq 1 (ACKed), seq 3 (small 200 B), seq 4 (huge 6 MiB)] (seq 2 evicted delta, ACK=2):
+  //    MUST skip seq 1, read & parse ONLY small seq 3, and stop BEFORE reading/allocating/parsing huge seq 4!
+  const dir2 = mkdtempSync(join(tmpdir(), 'pier-r4-9b-'));
+  const spoolDir2 = join(dir2, 'spool');
+  let readBytes2 = 0;
+  const buf2 = eventBuffer({
+    spoolDir: spoolDir2,
+    maxMemoryFrames: 6,
+    maxMemoryBytes: 512 * 1024,
+    spillBatchFrames: 6,
+    onSpoolRead: ({ bytesRead }) => {
+      readBytes2 += bytesRead;
+    },
+  });
+  try {
+    buf2.push({
+      type: 'stream_update',
+      epoch,
+      seq: 1,
+      durableSeq: 1,
+      session: { id: 'codex.0123456789abcdef01234567.r49b', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-b1',
+      update: { type: 'start', messageId: 'mb-1', text: 'A'.repeat(20 * 1024) },
+    });
+    buf2.push({
+      type: 'stream_update',
+      epoch,
+      seq: 2,
+      session: { id: 'codex.0123456789abcdef01234567.r49b', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-b2-delta',
+      update: { type: 'delta', messageId: 'mb-1', text: 'd'.repeat(128 * 1024) },
+    });
+    buf2.push({
+      type: 'stream_update',
+      epoch,
+      seq: 3,
+      durableSeq: 3,
+      session: { id: 'codex.0123456789abcdef01234567.r49b', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-b3-small',
+      update: { type: 'start', messageId: 'mb-3', text: 'small-unacked-3' },
+    });
+    buf2.push({
+      type: 'stream_update',
+      epoch,
+      seq: 4,
+      durableSeq: 4,
+      session: { id: 'codex.0123456789abcdef01234567.r49b', agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-b4-huge',
+      update: { type: 'start', messageId: 'mb-4', text: hugeText6MiB },
+    });
+    assert.equal(buf2.spilledFrames(), 3);
+    assert.equal(readdirSync(spoolDir2).length, 1);
+    buf2.acknowledge(2);
+
+    readBytes2 = 0;
+    let parseCount2 = 0;
+    let maxAlloc2 = 0;
+    const origParse = JSON.parse;
+    const origAllocUnsafe = Buffer.allocUnsafe;
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+      parseCount2 += 1;
+      return origParse(...args);
+    }) as typeof JSON.parse;
+    Buffer.allocUnsafe = ((size: number) => {
+      if (size > maxAlloc2) maxAlloc2 = size;
+      return origAllocUnsafe(size);
+    }) as typeof Buffer.allocUnsafe;
+    try {
+      const page = buf2.replayPage({
+        afterSeq: 0,
+        maxBytes: 1 * 1024 * 1024,
+        chunkMaxBytes: 4 * 1024 * 1024,
+      });
+      assert.deepEqual(
+        page.events.map((e) => e.seq),
+        [3],
+      );
+      assert.equal(page.hasMore, true);
+      assert.equal(page.nextAfterSeq, 3);
+      assert.equal(
+        parseCount2,
+        1,
+        'only small seq 3 may be parsed (never ACKed seq 1 or over-budget seq 4)',
+      );
+      assert.ok(
+        readBytes2 > 0 && readBytes2 < 1024,
+        `must skip 20 KiB seq 1 and 6 MiB seq 4 and read only ~200 B seq 3, actually read ${readBytes2} B`,
+      );
+      assert.ok(
+        maxAlloc2 < 1024,
+        `must not allocate 6 MiB buffer for seq 4, maxAlloc=${maxAlloc2} B`,
+      );
+    } finally {
+      JSON.parse = origParse;
+      Buffer.allocUnsafe = origAllocUnsafe;
+    }
+  } finally {
+    buf2.close();
+    rmSync(dir2, { recursive: true, force: true });
+  }
 });

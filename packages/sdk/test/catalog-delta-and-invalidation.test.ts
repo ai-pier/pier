@@ -1073,3 +1073,298 @@ test('[R3-P1-6] DB reset from rev 2 to rev 1 blocks coalesced 1->3 patch until r
     cache.clear();
   }
 });
+
+test('[R4-7] reset ignores stale full snapshots, rebuilds CatalogActivityTracker on authoritative rev 1 idle baseline, and rejects late pre-reset detail writes', async () => {
+  const sessionId = 'codex:s-r4-7';
+  const sRunningRev100 = makeSession(1, {
+    id: sessionId,
+    nativeId: 's-r4-7',
+    updatedAt: '2026-12-31T02:00:00.000Z',
+    activity: {
+      state: 'running',
+      since: '2026-12-31T02:00:00.000Z',
+      activeTool: 'bash',
+      queuedCount: 3,
+    },
+  });
+  const sIdleRev1 = makeSession(1, {
+    id: sessionId,
+    nativeId: 's-r4-7',
+    updatedAt: '2026-12-31T01:30:00.000Z',
+    activity: {
+      state: 'idle',
+      since: '2026-12-31T01:30:00.000Z',
+    },
+  });
+  const sNewPostReset = makeSession(2, {
+    id: 'codex:s-r4-7-post',
+    nativeId: 's-r4-7-post',
+    updatedAt: '2026-12-31T01:32:00.000Z',
+    activity: { state: 'idle', since: '2026-12-31T01:32:00.000Z' },
+  });
+
+  const cache = new QueryClient();
+  let listCalls = 0;
+  let readCalls = 0;
+  let emitEvent: ((event: PierObservation) => void) | undefined;
+  let subOptions: PierSubscriptionOptions | undefined;
+
+  let releaseStaleList!: () => void;
+  const staleListGate = new Promise<void>((resolve) => {
+    releaseStaleList = resolve;
+  });
+  let releaseAuthoritativeRev1!: () => void;
+  const authoritativeRev1Gate = new Promise<void>((resolve) => {
+    releaseAuthoritativeRev1 = resolve;
+  });
+  let releasePreResetDetail!: () => void;
+  const preResetDetailGate = new Promise<void>((resolve) => {
+    releasePreResetDetail = resolve;
+  });
+  let releaseMidResetDetail!: () => void;
+  const midResetDetailGate = new Promise<void>((resolve) => {
+    releaseMidResetDetail = resolve;
+  });
+
+  const lifecycle = createPierLifecycle<Detail, SessionList>(
+    {
+      async list() {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return {
+            catalog: { revision: 100, refreshState: 'fresh' },
+            sessions: [sRunningRev100],
+            issues: [],
+          };
+        }
+        if (listCalls === 2) {
+          // Post-reset stale full snapshot MUST NOT consume pendingReset!
+          await staleListGate;
+          return {
+            catalog: { revision: 1, refreshState: 'stale' },
+            sessions: [sRunningRev100],
+            issues: [],
+          };
+        }
+        if (listCalls === 3) {
+          // Authoritative non-stale rev 1 baseline with session S now idle (lower rev & older timestamp).
+          await authoritativeRev1Gate;
+          return {
+            catalog: { revision: 1, refreshState: 'fresh' },
+            sessions: [sIdleRev1],
+            issues: [],
+          };
+        }
+        return {
+          catalog: { revision: 2, refreshState: 'fresh' },
+          sessions: [sIdleRev1, sNewPostReset],
+          issues: [],
+        };
+      },
+      async read(id, opts) {
+        readCalls += 1;
+        if (readCalls === 1) {
+          // Initiated BEFORE reset; resolves late AFTER authoritative rev 1 idle baseline commits.
+          await preResetDetailGate;
+          return {
+            session: makeSession(1, {
+              id,
+              nativeId: 's-r4-7',
+              updatedAt: '2026-12-31T02:05:00.000Z',
+              activity: {
+                state: 'running',
+                since: '2026-12-31T02:05:00.000Z',
+                activeTool: 'stale-pre-reset-tool',
+              },
+            }),
+            access: { mode: 'reply' },
+            acceptsImages: false,
+            messages: [],
+          };
+        }
+        if (opts.recentTurns === 9) {
+          // Initiated DURING awaiting-baseline window (before epoch 1 committed).
+          await midResetDetailGate;
+          return {
+            session: makeSession(1, {
+              id,
+              nativeId: 's-r4-7',
+              updatedAt: '2026-12-31T02:06:00.000Z',
+              activity: { state: 'running', since: '2026-12-31T02:06:00.000Z' },
+            }),
+            access: { mode: 'reply' },
+            acceptsImages: false,
+            messages: [],
+          };
+        }
+        // Fresh post-reset detail read initiated AFTER epoch 1 committed.
+        return {
+          session: makeSession(1, {
+            id,
+            nativeId: 's-r4-7',
+            updatedAt: '2026-12-31T01:40:00.000Z',
+            activity: { state: 'waiting-input', since: '2026-12-31T01:40:00.000Z' },
+          }),
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        };
+      },
+      subscribe(listener, opts) {
+        emitEvent = listener;
+        subOptions = opts;
+        return () => {};
+      },
+    },
+    cache,
+    { scope: 'r4-7-reset-activity-and-stale-guard', batchMs: 5 },
+  );
+
+  const observer = new QueryObserver(cache, lifecycle.catalogOptions());
+  const unsub = observer.subscribe(() => {});
+  const stop = lifecycle.watch();
+  try {
+    // 1. Establish old generation rev 100 running state + high SSE cursor 900 in activityTracker.
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 1);
+    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 100);
+    emitEvent!({
+      type: 'session.activity',
+      source: 'native',
+      sessionId,
+      cursor: 900,
+      observedAt: '2026-12-31T02:01:00.000Z',
+      activity: {
+        state: 'running',
+        since: '2026-12-31T02:01:00.000Z',
+        activeTool: 'bash',
+        queuedCount: 3,
+      },
+    });
+    assert.equal(
+      cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.sessions[0]?.activity.state,
+      'running',
+    );
+
+    // 2. Start a slow detail read BEFORE reset (held in flight until after rev 1 commits).
+    const preResetDetailPromise = cache.fetchQuery(lifecycle.detailOptions(sessionId, 5));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(readCalls, 1);
+
+    // 3. Trigger catalog reset (rev 100 -> rev 1). Baseline fetch #2 starts and returns refreshState: 'stale'.
+    subOptions!.onReady!(0, true, { catalogRevision: 1 });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 2);
+
+    // Also start a detail read while awaiting baseline (before rev 1 commits).
+    const midResetDetailPromise = cache.fetchQuery(lifecycle.detailOptions(sessionId, 9));
+    await new Promise((r) => setTimeout(r, 10));
+
+    releaseStaleList();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Verify stale full response did NOT overwrite rev 100 cache and did NOT consume pendingReset!
+    const afterStale = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(
+      afterStale.catalog?.revision,
+      100,
+      'stale full response must be rejected and preserve cached revision until authoritative sync',
+    );
+    // Prove pendingReset is STILL active: a post-reset catalog.patch (1->2) must still be blocked!
+    subOptions!.onCatalogPatch!({
+      baseRevision: 1,
+      revision: 2,
+      changes: [
+        {
+          revision: 2,
+          op: 'upsert',
+          sessionId: sNewPostReset.id,
+          session: sNewPostReset,
+          recordedAt: '2026-12-31T01:32:00.000Z',
+        },
+      ],
+    });
+    assert.equal(
+      cache
+        .getQueryData<SessionList>(lifecycle.keys.catalog)
+        ?.sessions.some((s) => s.id === sNewPostReset.id),
+      false,
+      'pendingReset must remain active after refreshState=stale so incremental patches stay blocked',
+    );
+
+    // 4. Authoritative non-stale rev 1 response arrives with session S now idle!
+    // (Triggered by the blocked patch scheduling a catalog sync -> listCalls === 3.)
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(listCalls, 3);
+    releaseAuthoritativeRev1();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Wait for list #3 (rev 1) to commit, note dirty follow-up list #4 (rev 2) may also converge cleanly.
+    const afterAuthoritative = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    const revAfterCommit = afterAuthoritative.catalog?.revision;
+    assert.ok(
+      revAfterCommit === 1 || revAfterCommit === 2,
+      `expected post-reset revision 1 or converged 2, got ${String(revAfterCommit)}`,
+    );
+    const sessionAfterReset = afterAuthoritative.sessions.find((s) => s.id === sessionId);
+    assert.ok(sessionAfterReset, 'session S must exist in new generation catalog');
+    assert.equal(
+      sessionAfterReset.activity.state,
+      'idle',
+      'rebuilt CatalogActivityTracker must accept rev 1 idle state instead of keeping old rev 100 running state',
+    );
+    assert.equal(
+      sessionAfterReset.activity.queuedCount,
+      undefined,
+      'old-generation auxiliary activity fields must not bleed into reset baseline',
+    );
+
+    // 5. Release BOTH late pre-reset detail AND mid-reset detail (both carrying newer running timestamps!).
+    releasePreResetDetail();
+    releaseMidResetDetail();
+    await Promise.all([preResetDetailPromise, midResetDetailPromise]);
+
+    const afterLateDetails = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(
+      afterLateDetails.sessions.find((s) => s.id === sessionId)?.activity.state,
+      'idle',
+      'late pre-reset and mid-reset detail responses MUST NOT write back into new catalog baseline',
+    );
+
+    // 6. Prove activityTracker itself was NOT poisoned by old cursor 900 or late detail (02:05):
+    // a new-generation low-cursor SSE (cursor: 2, 01:35) MUST be accepted immediately!
+    emitEvent!({
+      type: 'session.activity',
+      source: 'native',
+      sessionId,
+      cursor: 2,
+      observedAt: '2026-12-31T01:35:00.000Z',
+      activity: { state: 'waiting-approval', since: '2026-12-31T01:35:00.000Z' },
+    });
+    assert.equal(
+      cache
+        .getQueryData<SessionList>(lifecycle.keys.catalog)
+        ?.sessions.find((s) => s.id === sessionId)?.activity.state,
+      'waiting-approval',
+      'new-generation low-cursor SSE must be accepted once old tracker state is cleared and unpoisoned',
+    );
+
+    // 7. A fresh post-reset detail read initiated AFTER baseline commit CAN update the catalog normally.
+    await cache.fetchQuery(lifecycle.detailOptions(sessionId, 12));
+    assert.equal(
+      cache
+        .getQueryData<SessionList>(lifecycle.keys.catalog)
+        ?.sessions.find((s) => s.id === sessionId)?.activity.state,
+      'waiting-input',
+      'fresh post-reset detail read must patch the new generation catalog normally',
+    );
+  } finally {
+    releaseStaleList();
+    releaseAuthoritativeRev1();
+    releasePreResetDetail();
+    releaseMidResetDetail();
+    stop();
+    unsub();
+    cache.clear();
+  }
+});

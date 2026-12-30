@@ -10,7 +10,11 @@ import {
   type PierObservation,
   type SessionActivitySnapshot,
 } from '@ai-pier/core';
-import { isCatalogRevisionRegressed, readCatalogRevision } from './catalog-dirty.ts';
+import {
+  isCatalogRevisionRegressed,
+  isCatalogSnapshotStale,
+  readCatalogRevision,
+} from './catalog-dirty.ts';
 
 interface TrackedSessionActivity {
   snapshot: SessionActivitySnapshot;
@@ -70,6 +74,21 @@ function isSameActivity(a: Activity | undefined | null, b: Activity): boolean {
  */
 export class CatalogActivityTracker {
   private readonly entries = new Map<string, TrackedSessionActivity>();
+  private _generation = 0;
+
+  get generation(): number {
+    return this._generation;
+  }
+
+  /**
+   * Clear all tracked per-session activity watermarks and advance the generation counter.
+   * Invoked when an authoritative post-reset catalog baseline commits so prior-generation
+   * high revisions, cursors, or timestamps cannot reject or overwrite the new generation.
+   */
+  reset(): void {
+    this.entries.clear();
+    this._generation += 1;
+  }
 
   get(sessionId: string): SessionActivitySnapshot | undefined {
     return this.entries.get(sessionId)?.snapshot;
@@ -83,7 +102,11 @@ export class CatalogActivityTracker {
     event: PierObservation,
     currentActivity: Activity | undefined,
     currentFetchToken: number,
+    expectedGeneration?: number,
   ): Activity | undefined {
+    if (expectedGeneration !== undefined && expectedGeneration !== this._generation) {
+      return undefined;
+    }
     if (event.type !== 'session.activity' || !event.activity || !event.sessionId) return undefined;
     const prev = this.entries.get(event.sessionId);
     const baseline: SessionActivitySnapshot | undefined =
@@ -119,7 +142,11 @@ export class CatalogActivityTracker {
   recordDetailSnapshot(
     detail: unknown,
     currentFetchToken: number,
+    expectedGeneration?: number,
   ): { sessionId: string; activity: Activity } | undefined {
+    if (expectedGeneration !== undefined && expectedGeneration !== this._generation) {
+      return undefined;
+    }
     if (!isDetailLike(detail)) return undefined;
     const session = detail.session;
     const projected = projectSessionActivity({
@@ -185,12 +212,22 @@ export class CatalogActivityTracker {
     currentCached?: T,
     options?: { allowRevisionReset?: boolean },
   ): T {
+    if (isCatalogSnapshotStale(catalog)) {
+      if (currentCached !== undefined && isCatalogRevisionRegressed(currentCached, catalog)) {
+        return currentCached;
+      }
+      return catalog;
+    }
+    const allowRevisionReset = Boolean(options?.allowRevisionReset);
     if (
-      !options?.allowRevisionReset &&
+      !allowRevisionReset &&
       currentCached !== undefined &&
       isCatalogRevisionRegressed(currentCached, catalog)
     ) {
       return currentCached;
+    }
+    if (allowRevisionReset) {
+      this.reset();
     }
     if (!catalog || typeof catalog !== 'object') return catalog;
     const rawSessions = (catalog as { sessions?: unknown }).sessions;
@@ -261,8 +298,12 @@ export class CatalogActivityTracker {
     current: T | undefined,
     detail: unknown,
     currentFetchToken: number,
+    expectedGeneration?: number,
   ): T | undefined {
-    const recorded = this.recordDetailSnapshot(detail, currentFetchToken);
+    if (expectedGeneration !== undefined && expectedGeneration !== this._generation) {
+      return current;
+    }
+    const recorded = this.recordDetailSnapshot(detail, currentFetchToken, expectedGeneration);
     if (!recorded || !current || typeof current !== 'object') return current;
     const sessions = (current as { sessions?: unknown }).sessions;
     if (!Array.isArray(sessions)) return current;
