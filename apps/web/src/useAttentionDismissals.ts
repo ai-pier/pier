@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PierClient, PrincipalStateStore } from '@ai-pier/sdk';
-import type { AttentionDismissalsSnapshot, Session } from '@ai-pier/core';
+import type { Session } from '@ai-pier/core';
 import {
   attentionEventStamp,
   loadAttentionDismissals,
@@ -9,42 +9,44 @@ import {
 } from './orchestration.ts';
 import { problem } from './environment.ts';
 
+interface OptionalRevisionDismissalsSnapshot {
+  dismissals: Record<string, string>;
+  revision?: number;
+}
+
 async function fetchDismissalsSnapshot(
   api: PierClient,
   signal?: AbortSignal,
-): Promise<AttentionDismissalsSnapshot> {
+): Promise<OptionalRevisionDismissalsSnapshot> {
   if (typeof api.attentionDismissalsSnapshot === 'function') {
     return api.attentionDismissalsSnapshot({ signal });
   }
   return {
     dismissals: await api.attentionDismissals({ signal }),
-    revision: 0,
   };
 }
 
 async function persistDismissSnapshot(
   api: PierClient,
   items: readonly { sessionId: string; updatedAt: string }[],
-): Promise<AttentionDismissalsSnapshot> {
+): Promise<OptionalRevisionDismissalsSnapshot> {
   if (typeof api.dismissAttentionSnapshot === 'function') {
     return api.dismissAttentionSnapshot(items);
   }
   return {
     dismissals: await api.dismissAttention(items),
-    revision: 0,
   };
 }
 
 async function persistRestoreSnapshot(
   api: PierClient,
   sessionIds?: readonly string[],
-): Promise<AttentionDismissalsSnapshot> {
+): Promise<OptionalRevisionDismissalsSnapshot> {
   if (typeof api.restoreAttentionSnapshot === 'function') {
     return api.restoreAttentionSnapshot(sessionIds);
   }
   return {
     dismissals: await api.restoreAttention(sessionIds),
-    revision: 0,
   };
 }
 
@@ -60,6 +62,7 @@ export function useAttentionDismissals(
   const [attentionError, setAttentionError] = useState('');
   const confirmedDismissalsRef = useRef<Record<string, string>>(localDismissals);
   const confirmedRevisionRef = useRef<number>(0);
+  const confirmedPrincipalRef = useRef<string | undefined>(undefined);
   const pendingDismissRef = useRef<Map<string, string>>(new Map());
   const pendingRestoreRef = useRef<{ all: boolean; ids: Set<string> }>({
     all: false,
@@ -77,14 +80,24 @@ export function useAttentionDismissals(
 
   const syncDismissals = useCallback(() => {
     const next = applyPendingDismissals(confirmedDismissalsRef.current);
-    cache.setQueryData(['attention-dismissals'], next);
+    cache.setQueryData(['attention-dismissals', 'snapshot'], next);
     setLocalDismissals(next);
     if (!demo) saveAttentionDismissals(next);
   }, [applyPendingDismissals, cache, demo]);
 
   const applyConfirmedSnapshot = useCallback(
-    (saved: Readonly<Record<string, string>>, revision?: number) => {
-      if (revision !== undefined && revision > 0 && revision < confirmedRevisionRef.current) {
+    (saved: Readonly<Record<string, string>>, revision?: number, principalId?: string) => {
+      if (
+        principalId &&
+        confirmedPrincipalRef.current &&
+        principalId !== confirmedPrincipalRef.current
+      ) {
+        confirmedPrincipalRef.current = principalId;
+        confirmedRevisionRef.current = 0;
+      } else if (principalId && !confirmedPrincipalRef.current) {
+        confirmedPrincipalRef.current = principalId;
+      }
+      if (revision !== undefined && revision < confirmedRevisionRef.current) {
         return false;
       }
       if (revision !== undefined && revision > confirmedRevisionRef.current) {
@@ -102,7 +115,9 @@ export function useAttentionDismissals(
     const applyFromStore = () => {
       const snap = principalStateStore.getSnapshot();
       if (!snap.hydrated && snap.attentionRevision === 0) return;
-      if (applyConfirmedSnapshot(snap.attentionDismissals, snap.attentionRevision)) {
+      if (
+        applyConfirmedSnapshot(snap.attentionDismissals, snap.attentionRevision, snap.principalId)
+      ) {
         syncDismissals();
       }
     };
@@ -110,12 +125,14 @@ export function useAttentionDismissals(
     return principalStateStore.subscribe(applyFromStore);
   }, [principalStateStore, demo, applyConfirmedSnapshot, syncDismissals]);
 
-  const dismissalsQuery = useQuery({
-    queryKey: ['attention-dismissals'],
+  useQuery({
+    queryKey: ['attention-dismissals', 'snapshot'],
     queryFn: async ({ signal }) => {
       const snapshot = await fetchDismissalsSnapshot(api, signal);
-      applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
-      principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+      const accepted = applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
+      if (accepted) {
+        principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+      }
       const merged = applyPendingDismissals(confirmedDismissalsRef.current);
       setLocalDismissals(merged);
       if (!demo) saveAttentionDismissals(merged);
@@ -124,22 +141,7 @@ export function useAttentionDismissals(
     retry: false,
   });
 
-  useEffect(() => {
-    const serverData = dismissalsQuery.data;
-    if (!serverData) return;
-    if (
-      pendingDismissRef.current.size > 0 ||
-      pendingRestoreRef.current.all ||
-      pendingRestoreRef.current.ids.size > 0
-    ) {
-      return;
-    }
-    confirmedDismissalsRef.current = serverData;
-    setLocalDismissals(serverData);
-    if (!demo) saveAttentionDismissals(serverData);
-  }, [dismissalsQuery.data, demo]);
-
-  const dismissals = dismissalsQuery.data ?? localDismissals;
+  const dismissals = localDismissals;
 
   const dismissAttention = useCallback(
     (targets: readonly Session[]) => {
@@ -169,8 +171,10 @@ export function useAttentionDismissals(
       syncDismissals();
       void persistDismissSnapshot(api, items)
         .then((snapshot) => {
-          applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
-          principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+          const accepted = applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
+          if (accepted) {
+            principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+          }
           settle();
         })
         .catch((err) => {
@@ -195,10 +199,12 @@ export function useAttentionDismissals(
         }
       }
 
-      const settle = (snapshot?: AttentionDismissalsSnapshot) => {
+      const settle = (snapshot?: OptionalRevisionDismissalsSnapshot) => {
         if (snapshot) {
-          applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
-          principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+          const accepted = applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
+          if (accepted) {
+            principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+          }
         }
         if (!sessionIds?.length) {
           pendingRestoreRef.current.all = false;
