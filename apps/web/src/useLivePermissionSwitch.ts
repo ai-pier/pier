@@ -87,6 +87,7 @@ export function useLivePermissionSwitch({
   const [error, setError] = useState('');
   const activeSessionRef = useRef(sessionId);
   activeSessionRef.current = sessionId;
+  const inFlightTargetRef = useRef<{ sessionId: string; epoch: number; mode: string } | null>(null);
 
   useEffect(() => {
     setError('');
@@ -124,15 +125,32 @@ export function useLivePermissionSwitch({
         setError(problem(cause));
       }
     },
+    onSettled: (_data, _error, vars) => {
+      if (
+        inFlightTargetRef.current?.sessionId === vars.targetSessionId &&
+        inFlightTargetRef.current.epoch === vars.epoch
+      ) {
+        inFlightTargetRef.current = null;
+      }
+    },
   });
 
   const { mutate, isPending } = mutation;
   const clearError = useCallback(() => setError(''), []);
   const applyLive = useCallback(
     (mode: string): boolean => {
-      if (!canHotSwitch || !mode || mode === currentMode || isPending) return false;
+      if (!canHotSwitch || !mode) return false;
+      const inFlight = inFlightTargetRef.current;
+      const hasCurrentInFlight =
+        inFlight !== null &&
+        inFlight.sessionId === sessionId &&
+        inFlight.epoch === getPermissionSwitchEpoch(sessionId);
+      if (hasCurrentInFlight ? inFlight.mode === mode : mode === currentMode) {
+        return false;
+      }
       setError('');
       const epoch = bumpPermissionSwitchEpoch(sessionId);
+      inFlightTargetRef.current = { sessionId, epoch, mode };
       mutate({
         mode,
         targetSessionId: sessionId,
@@ -141,12 +159,12 @@ export function useLivePermissionSwitch({
       });
       return true;
     },
-    [canHotSwitch, currentMode, isPending, mutate, sessionId],
+    [canHotSwitch, currentMode, mutate, sessionId],
   );
 
   return {
     canHotSwitch,
-    isPending,
+    isPending: isPending && inFlightTargetRef.current?.sessionId === sessionId,
     error,
     clearError,
     applyLive,
