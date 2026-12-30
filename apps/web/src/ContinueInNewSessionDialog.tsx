@@ -184,30 +184,34 @@ export function ContinueInNewSessionDialog({
         );
       }
       const mentions: SessionMention[] = [sourceMention];
-      const validated = modelConfigurable
-        ? await validateTargetModelSubmission({
-            settings: {
-              model: effectiveModel || undefined,
-              effort,
-              serviceTier,
-            },
-            provider: {
-              id: selectedChannel.providerId,
-              defaultModel: selectedChannel.defaultModel,
-            },
-            canListModels: selectedRuntime?.canListModels,
-            isEn,
-            loadCatalog: () =>
-              loadModelCatalog(cache, {
-                client,
-                deviceId,
-                agent: selectedChannel.agent,
-                providerId: selectedChannel.providerId,
-                cwd: effectiveCwd,
-                proxy: isProxyChannel,
-              }),
-          })
-        : {};
+      const validated = await validateTargetModelSubmission({
+        settings: {
+          model: effectiveModel || undefined,
+          effort,
+          serviceTier,
+        },
+        provider: {
+          id: selectedChannel.providerId,
+          defaultModel: selectedChannel.defaultModel,
+        },
+        allowModelFallback: isProxyChannel && !trimmedModel,
+        explicit: {
+          model: Boolean(trimmedModel),
+          effort: Boolean(effort),
+          serviceTier: Boolean(serviceTier),
+        },
+        canListModels: selectedRuntime?.canListModels,
+        isEn,
+        loadCatalog: () =>
+          loadModelCatalog(cache, {
+            client,
+            deviceId,
+            agent: selectedChannel.agent,
+            providerId: selectedChannel.providerId,
+            cwd: effectiveCwd,
+            proxy: isProxyChannel,
+          }),
+      });
       const settings = {
         provider: selectedChannel.providerId,
         ...(validated.model && { model: validated.model }),

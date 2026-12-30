@@ -1667,3 +1667,357 @@ test(
     });
   },
 );
+
+test(
+  'R3-#11: PostgreSQL pg_advisory_xact_lock transaction eliminates lease-expiry split-brain, blocks stale expectedRevision/drift BEFORE touching runtime, and preserves single-executor PGlite parity',
+  { timeout: 60_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-pg-perm-r3-11-'));
+    const pg = await startEmbeddedPostgres();
+    t.after(async () => {
+      await pg.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const schema = 'pier_perm_r3_11';
+    const storageA = createPostgresHubStorage({
+      stateDir: join(root, 'hubA'),
+      connectionString: pg.connectionString,
+      schema,
+      max: 1,
+    });
+    const storageB = createPostgresHubStorage({
+      stateDir: join(root, 'hubB'),
+      connectionString: pg.connectionString,
+      schema,
+      max: 1,
+    });
+    await storageA.init();
+    await storageB.init();
+    t.after(async () => {
+      await storageB.close();
+      await storageA.close();
+    });
+
+    const nativeId = 'r3-11-session';
+    let runtimeMode = 'ask-user';
+    const runtimeApplied: string[] = [];
+    let holdHubAInPermissionModes = false;
+    let hubAEnteredModes!: () => void;
+    let hubAModesWait = new Promise<void>((resolve) => {
+      hubAEnteredModes = resolve;
+    });
+    let releaseHubAModes!: () => void;
+    let hubAModesGate = new Promise<void>((resolve) => {
+      releaseHubAModes = resolve;
+    });
+    let failNextApply = false;
+
+    const makeAdapter = (hubTag: 'A' | 'B'): Adapter => ({
+      agent: 'codex',
+      permissionModes: async () => {
+        if (hubTag === 'A' && holdHubAInPermissionModes) {
+          holdHubAInPermissionModes = false;
+          hubAEnteredModes();
+          await hubAModesGate;
+        }
+        return [
+          { id: 'ask-user', label: 'Ask', description: 'Ask', isDefault: true },
+          { id: 'auto-review', label: 'Auto', description: 'Auto' },
+          { id: 'read-only', label: 'Read Only', description: 'Read Only' },
+          { id: 'full-access', label: 'Full Access', description: 'Full Access' },
+        ];
+      },
+      setPermissionMode: async (_id, mode) => {
+        if (failNextApply) {
+          failNextApply = false;
+          throw new PierError('runtime_error', 'simulated runtime failure', 502);
+        }
+        runtimeApplied.push(`${hubTag}:${mode}`);
+        runtimeMode = mode;
+        return { permissionMode: mode };
+      },
+      list: async () => [
+        {
+          nativeId,
+          title: 'R3-11 Permission Session',
+          cwd: root,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'running' },
+        },
+      ],
+      lookup: async (id) => {
+        if (id !== nativeId) throw new PierError('session_not_found', 'missing', 404);
+        return {
+          nativeId,
+          title: 'R3-11 Permission Session',
+          cwd: root,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'running' },
+        };
+      },
+      read: async (id) => {
+        if (id !== nativeId) throw new PierError('session_not_found', 'missing', 404);
+        return {
+          session: {
+            nativeId,
+            title: 'R3-11 Permission Session',
+            cwd: root,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'running' },
+          },
+          messages: [],
+          access: { mode: 'reply' as const },
+          canConfigureReply: true,
+          replySelection: { model: 'gpt-5.4', permissionMode: runtimeMode },
+        };
+      },
+      send: async (id) => ({ nativeId: id, turnId: 't-1' }),
+    });
+
+    const serviceA = new PierService(
+      [{ adapter: makeAdapter('A'), source: 'r3-11-codex', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const serviceB = new PierService(
+      [{ adapter: makeAdapter('B'), source: 'r3-11-codex', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const sessionId = (await serviceA.list()).sessions[0]!.id;
+
+    const serverA = buildServer({ service: serviceA, journal: storageA.journal });
+    const serverB = buildServer({ service: serviceB, journal: storageB.journal });
+    const urlA = await serverA.listen({ host: '127.0.0.1', port: 0 });
+    const urlB = await serverB.listen({ host: '127.0.0.1', port: 0 });
+    t.after(async () => {
+      releaseHubAModes();
+      await serverB.close();
+      await serverA.close();
+    });
+
+    const clientA = new PierClient({ baseUrl: urlA, token: storageA.journal.token });
+    const clientB = new PierClient({ baseUrl: urlB, token: storageB.journal.token });
+
+    // 1. Hub A pauses inside the locked critical section while Hub B concurrently switches to read-only.
+    //    No TTL perm-lock:* row may exist in pier_journal_settings; PG transaction advisory lock MUST hold
+    //    until A commits so B waits strictly behind A, leaving DB === runtime === 'read-only'.
+    holdHubAInPermissionModes = true;
+    const reqA = clientA.setSessionPermissionMode(sessionId, 'auto-review');
+    await hubAModesWait;
+
+    // Verify no TTL lease row was written to pier_journal_settings
+    const leaseRows = await pg.db.query<{ key: string }>(
+      `SELECT key FROM ${schema}.pier_journal_settings WHERE key LIKE 'perm-lock:%'`,
+    );
+    assert.deepEqual(
+      leaseRows.rows,
+      [],
+      'PostgreSQL permission lock MUST use transaction-scoped pg_advisory_xact_lock with ZERO TTL lease rows',
+    );
+
+    let bSettled = false;
+    const reqB = clientB.setSessionPermissionMode(sessionId, 'read-only').finally(() => {
+      bSettled = true;
+    });
+    await delay(120);
+    assert.equal(
+      bSettled,
+      false,
+      'Hub B MUST wait on PostgreSQL pg_advisory_xact_lock while Hub A holds the transaction',
+    );
+    assert.deepEqual(runtimeApplied, [], 'Hub B MUST NOT touch runtime while Hub A holds the lock');
+
+    releaseHubAModes();
+    await Promise.all([reqA, reqB]);
+    assert.deepEqual(runtimeApplied, ['A:auto-review', 'B:read-only']);
+    assert.equal(runtimeMode, 'read-only');
+    assert.deepEqual(await storageA.journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 2,
+    });
+    assert.deepEqual(await storageB.journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 2,
+    });
+
+    // 2. Stale expectedRevision MUST be intercepted with 409 permission_conflict BEFORE calling runtime!
+    const callsBeforeStale = runtimeApplied.length;
+    const staleRes = await fetch(
+      `${urlA}/api/sessions/${encodeURIComponent(sessionId)}/permission-mode`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${storageA.journal.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'full-access', expectedRevision: 1 }),
+      },
+    );
+    assert.equal(staleRes.status, 409);
+    const staleBody = (await staleRes.json()) as { error?: { code?: string } };
+    assert.equal(staleBody.error?.code, 'permission_conflict');
+    assert.equal(
+      runtimeApplied.length,
+      callsBeforeStale,
+      'Stale expectedRevision MUST NEVER invoke adapter.setPermissionMode (zero runtime split-brain)',
+    );
+    assert.equal(runtimeMode, 'read-only');
+    assert.deepEqual(await storageA.journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 2,
+    });
+
+    // 3. Pre-apply revision drift (even if lock were lost before adapter.setPermissionMode) MUST be
+    //    blocked by beforeApply BEFORE touching runtime — zero split-brain!
+    hubAModesWait = new Promise<void>((resolve) => {
+      hubAEnteredModes = resolve;
+    });
+    hubAModesGate = new Promise<void>((resolve) => {
+      releaseHubAModes = resolve;
+    });
+    const unlockedJournalA = new Proxy(storageA.journal, {
+      get(target, prop) {
+        if (prop === 'withSessionPermissionLock') {
+          return async <T>(_sid: string, fn: () => Promise<T>) => fn();
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const driftServerA = buildServer({ service: serviceA, journal: unlockedJournalA });
+    const driftUrlA = await driftServerA.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => driftServerA.close());
+    const driftClientA = new PierClient({ baseUrl: driftUrlA, token: storageA.journal.token });
+
+    holdHubAInPermissionModes = true;
+    const driftReqA = driftClientA.setSessionPermissionMode(sessionId, 'full-access');
+    await hubAModesWait;
+
+    // While Hub A is paused before apply, Hub B advances revision to 3 with 'ask-user' -> then 'read-only' rev 4
+    await clientB.setSessionPermissionMode(sessionId, 'ask-user');
+    await clientB.setSessionPermissionMode(sessionId, 'read-only');
+    assert.equal(runtimeMode, 'read-only');
+    const callsBeforeDriftResume = runtimeApplied.length;
+
+    releaseHubAModes();
+    await assert.rejects(
+      () => driftReqA,
+      (err: unknown) =>
+        err instanceof PierClientError && err.status === 409 && err.code === 'permission_conflict',
+      'Hub A resuming after revision drift MUST fail with 409 permission_conflict before apply',
+    );
+    assert.equal(
+      runtimeApplied.length,
+      callsBeforeDriftResume,
+      'Hub A MUST NEVER escalate runtime to full-access after revision drifted (zero DB/runtime split-brain)',
+    );
+    assert.equal(runtimeMode, 'read-only');
+    assert.deepEqual(await storageB.journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 4,
+    });
+
+    // 4. Dropped/aborted PG transaction connection detected right before apply MUST abort with 409 and 0 runtime calls
+    const droppedLockJournal = new Proxy(storageA.journal, {
+      get(target, prop) {
+        if (prop === 'withSessionPermissionLock') {
+          return async <T>(
+            _sid: string,
+            fn: (ctx: { assertLockHeld(): Promise<void> }) => Promise<T>,
+          ) => {
+            let calls = 0;
+            return fn({
+              assertLockHeld: async () => {
+                calls += 1;
+                if (calls >= 2) {
+                  throw new PierError(
+                    'permission_conflict',
+                    '该会话的权限锁事务连接已断开，请刷新后重试。',
+                    409,
+                  );
+                }
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const droppedServer = buildServer({ service: serviceA, journal: droppedLockJournal });
+    const droppedUrl = await droppedServer.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => droppedServer.close());
+    const droppedClient = new PierClient({ baseUrl: droppedUrl, token: storageA.journal.token });
+    const callsBeforeDrop = runtimeApplied.length;
+    await assert.rejects(
+      () => droppedClient.setSessionPermissionMode(sessionId, 'full-access'),
+      (err: unknown) =>
+        err instanceof PierClientError && err.status === 409 && err.code === 'permission_conflict',
+      'Dropped PG lock connection before apply MUST fail with 409 permission_conflict',
+    );
+    assert.equal(
+      runtimeApplied.length,
+      callsBeforeDrop,
+      'Dropped PG lock connection MUST NEVER invoke adapter.setPermissionMode (zero split-brain)',
+    );
+
+    // 5. Runtime failure inside transaction MUST rollback cleanly and release pg_advisory_xact_lock
+    failNextApply = true;
+    await assert.rejects(() => clientA.setSessionPermissionMode(sessionId, 'auto-review'));
+    assert.deepEqual(await storageA.journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 4,
+    });
+    await clientB.setSessionPermissionMode(sessionId, 'auto-review');
+    assert.equal(runtimeMode, 'auto-review');
+    assert.deepEqual(await storageB.journal.sessionPermissionPreference(sessionId), {
+      mode: 'auto-review',
+      revision: 5,
+    });
+
+    // 5. Embedded single-connection PGlite (SingleExecutorPgRunner) re-entrant tx parity
+    const embeddedDb = new PGlite();
+    await embeddedDb.waitReady;
+    const singleStorage = createPostgresHubStorage({
+      stateDir: join(root, 'embedded'),
+      executor: embeddedDb,
+      schema: 'pier_perm_single_exec',
+    });
+    await singleStorage.init();
+    t.after(async () => {
+      await singleStorage.close();
+      await embeddedDb.close();
+    });
+    const singleService = new PierService(
+      [{ adapter: makeAdapter('B'), source: 'r3-11-single', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const singleSessionId = (await singleService.list()).sessions[0]!.id;
+    const singleServer = buildServer({ service: singleService, journal: singleStorage.journal });
+    const singleUrl = await singleServer.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => singleServer.close());
+    const singleClient = new PierClient({ baseUrl: singleUrl, token: singleStorage.journal.token });
+
+    await singleClient.setSessionPermissionMode(singleSessionId, 'read-only');
+    assert.deepEqual(await singleStorage.journal.sessionPermissionPreference(singleSessionId), {
+      mode: 'read-only',
+      revision: 1,
+    });
+    const singleStale = await fetch(
+      `${singleUrl}/api/sessions/${encodeURIComponent(singleSessionId)}/permission-mode`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${singleStorage.journal.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'full-access', expectedRevision: 0 }),
+      },
+    );
+    assert.equal(singleStale.status, 409);
+    assert.deepEqual(await singleStorage.journal.sessionPermissionPreference(singleSessionId), {
+      mode: 'read-only',
+      revision: 1,
+    });
+  },
+);

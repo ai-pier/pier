@@ -1369,3 +1369,313 @@ test(
     await assertCleanLayout(page, 'E1-08', errors);
   },
 );
+
+test(
+  'E1-09 (R3-#10a): ContinueInNewSessionDialog explicit native model MUST block with alert and 0 writes when same runtime refreshes canListModels=false',
+  { timeout: 120_000 },
+  async (t) => {
+    const fx = await createCatalogFixture(t);
+    fx.setNativeTiered(true);
+    fx.setTierMode('full');
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    t.after(() => context.close());
+
+    await page.addInitScript(() => {
+      const origNow = Date.now.bind(Date);
+      let offset = 0;
+      Date.now = () => origNow() + offset;
+      (window as unknown as { __advanceClockMs?: (ms: number) => void }).__advanceClockMs = (
+        ms: number,
+      ) => {
+        offset += ms;
+      };
+    });
+
+    let forceCanListModelsFalse = false;
+    await page.route('**/api/create/catalog*', async (route) => {
+      if (!forceCanListModelsFalse) {
+        await route.continue();
+        return;
+      }
+      const resp = await route.fetch();
+      const body = (await resp.json()) as {
+        runtimes: Array<Record<string, unknown>>;
+        channels: Array<Record<string, unknown>>;
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ...body,
+          runtimes: body.runtimes.map((rt) =>
+            rt.id === 'codex' ? { ...rt, canListModels: false } : rt,
+          ),
+        }),
+      });
+    });
+
+    await gotoSession(page, fx.address, fx.failedLocalId, 'Seed prompt failed-local');
+    await page.locator('[data-testid$="-continue-new-chat"]').first().click();
+    const dialog = page.getByTestId('continue-session-dialog');
+    await dialog.waitFor({ state: 'visible' });
+
+    // Select native Codex channel and explicitly pick native model 'Model Tier'
+    await dialog.getByTestId('continue-channel-codex-native').click();
+    await dialog.getByTestId('continue-model-picker').locator('button').first().click();
+    await page.getByRole('button', { name: 'Model Tier', exact: true }).click();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="continue-model-picker"]')?.textContent ?? '').includes(
+        'Model Tier',
+      ),
+    );
+
+    const customDraft = 'Preserve instruction when canListModels turns false';
+    const includeCheckbox = dialog.getByTestId('continue-include-instruction');
+    if (!(await includeCheckbox.isChecked())) await includeCheckbox.check();
+    await dialog.getByTestId('continue-instruction-input').fill(customDraft);
+
+    // Same runtime refreshes canListModels -> false while dialog stays open with explicit native model
+    forceCanListModelsFalse = true;
+    const [refetchRes] = await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes('/api/create/catalog') && r.request().method() === 'GET',
+      ),
+      page.evaluate(() => {
+        (window as unknown as { __advanceClockMs?: (ms: number) => void }).__advanceClockMs?.(
+          15_000,
+        );
+        window.dispatchEvent(new Event('visibilitychange'));
+      }),
+    ]);
+    assert.equal(refetchRes.status(), 200);
+    await page.waitForFunction(() =>
+      Boolean(document.querySelector('[data-testid="continue-model-picker"] .is-static')),
+    );
+
+    // Submitting MUST fail closed with explicit alert, preserve dialog/instruction, and create 0 sessions
+    const createdBefore = fx.created.length;
+    await dialog.getByTestId('continue-confirm-btn').click();
+    const alert = dialog.getByTestId('continue-dialog-error');
+    await alert.waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBefore,
+      'Continue MUST NOT bypass validation or silently downgrade to default model when canListModels becomes false',
+    );
+    assert.match((await alert.textContent()) ?? '', /目标运行时不支持指定模型|not supported/i);
+    assert.equal(await dialog.getByTestId('continue-instruction-input').inputValue(), customDraft);
+    await assertCleanLayout(page, 'E1-09', errors);
+  },
+);
+
+test(
+  'E1-10 (R3-#10b): After initial catalog enters 5-min cache, failed manual refresh MUST revoke verification eligibility across Create, Continue, and Fork (0 writes + draft preserved), recovering after a successful refresh',
+  { timeout: 150_000 },
+  async (t) => {
+    const fx = await createCatalogFixture(t);
+    fx.setNativeTiered(true);
+    fx.setTierMode('full');
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    t.after(() => context.close());
+
+    let catalogMode: 'normal' | 'fail' = 'normal';
+    await page.route('**/api/sources/*/create-models*', async (route) => {
+      if (catalogMode === 'fail') {
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'upstream_unavailable', message: 'Manual refresh 502' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route('**/api/providers/proxy-tier/models*', async (route) => {
+      if (catalogMode === 'fail') {
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'upstream_unavailable', message: 'Proxy refresh 502' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    // 1. Create entrypoint
+    await page.goto(`${fx.address}/`);
+    await page.getByTestId('new-session-exec-trigger').waitFor({ state: 'visible' });
+    await page.getByTestId('new-session-exec-trigger').click();
+    const panel = page.getByTestId('execution-panel');
+    await panel.waitFor({ state: 'visible' });
+    await panel.getByTestId('provider-option-native').click();
+    await panel.getByRole('button', { name: 'Model Tier', exact: true }).click();
+
+    catalogMode = 'fail';
+    await panel.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+
+    const createDraft = 'Create draft MUST NOT reuse 5-min cache after failed manual refresh';
+    await page.getByTestId('home-prompt').click();
+    await page.keyboard.type(createDraft);
+
+    const createdBeforeCreate = fx.created.length;
+    await page.getByTestId('home-send').click();
+    const createBanner = page.getByTestId('failed-send-banner');
+    await createBanner.waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeCreate,
+      'Create MUST block with 0 writes instead of reusing 5-min cache after failed manual refresh',
+    );
+    assert.match((await createBanner.textContent()) ?? '', /模型列表加载失败|failed to load/i);
+    assert.ok(((await page.getByTestId('home-prompt').textContent()) ?? '').includes(createDraft));
+
+    // Recover via successful manual refresh -> Create succeeds cleanly
+    catalogMode = 'normal';
+    await page.getByTestId('new-session-exec-trigger').click();
+    await panel.waitFor({ state: 'visible' });
+    await panel.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+    const [createOkReq, createOkRes] = await Promise.all([
+      page.waitForRequest((r) => isSessionCreateRequest(r)),
+      page.waitForResponse((r) => isSessionCreateRequest(r.request())),
+      page.getByTestId('home-send').click(),
+    ]);
+    assert.equal(createOkRes.status(), 200);
+    assert.equal(
+      extractCreateBody<{ settings?: ReplySettings }>(createOkReq).settings?.model,
+      'model-tier',
+    );
+    assert.equal(fx.created.length, createdBeforeCreate + 1);
+
+    // 2. Continue entrypoint
+    await gotoSession(page, fx.address, fx.failedLocalId, 'Seed prompt failed-local');
+    await page.locator('[data-testid$="-continue-new-chat"]').first().click();
+    const contDialog = page.getByTestId('continue-session-dialog');
+    await contDialog.waitFor({ state: 'visible' });
+    await contDialog.getByTestId('continue-channel-codex-native').click();
+    await contDialog.getByTestId('continue-model-picker').locator('button').first().click();
+    await page.getByRole('button', { name: 'Model Tier', exact: true }).click();
+
+    catalogMode = 'fail';
+    await page.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+
+    const continueDraft = 'Continue draft MUST NOT reuse 5-min cache after failed manual refresh';
+    const contCheck = contDialog.getByTestId('continue-include-instruction');
+    if (!(await contCheck.isChecked())) await contCheck.check();
+    await contDialog.getByTestId('continue-instruction-input').fill(continueDraft);
+
+    const createdBeforeContinue = fx.created.length;
+    await contDialog.getByTestId('continue-confirm-btn').click();
+    const contAlert = contDialog.getByTestId('continue-dialog-error');
+    await contAlert.waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeContinue,
+      'Continue MUST block with 0 writes instead of reusing 5-min cache after failed manual refresh',
+    );
+    assert.match((await contAlert.textContent()) ?? '', /模型列表加载失败|failed to load/i);
+    assert.equal(
+      await contDialog.getByTestId('continue-instruction-input').inputValue(),
+      continueDraft,
+    );
+
+    catalogMode = 'normal';
+    await contDialog.getByTestId('continue-model-picker').locator('button').first().click();
+    await page.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+    const [contOkReq, contOkRes] = await Promise.all([
+      page.waitForRequest((r) => isSessionCreateRequest(r)),
+      page.waitForResponse((r) => isSessionCreateRequest(r.request())),
+      contDialog.getByTestId('continue-confirm-btn').click(),
+    ]);
+    assert.equal(contOkRes.status(), 200);
+    assert.equal(
+      extractCreateBody<{ settings?: ReplySettings }>(contOkReq).settings?.model,
+      'model-tier',
+    );
+    assert.equal(fx.created.length, createdBeforeContinue + 1);
+    await contDialog.waitFor({ state: 'hidden' });
+
+    // 3. Fork entrypoint (proxy-tier with explicit model + effort + serviceTier)
+    await gotoSession(page, fx.address, fx.forkLocalId, 'Seed prompt fork-local');
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('provider-option-proxy-tier').click();
+    const forkDialog = page.getByTestId('fork-provider-dialog');
+    await forkDialog.waitFor({ state: 'visible' });
+    await forkDialog.getByTestId('fork-model-picker').locator('button').first().click();
+    await page.getByRole('button', { name: 'Model Tier', exact: true }).click();
+    await page.getByRole('button', { name: '高', exact: true }).click();
+    await page.getByTestId('reply-service-tier-ultrafast').click();
+
+    catalogMode = 'fail';
+    await page.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+
+    const forkDraft = 'Fork draft MUST NOT reuse 5-min cache after failed manual refresh';
+    await forkDialog.getByTestId('fork-prompt-input').fill(forkDraft);
+
+    const forksBefore = fx.forked.length;
+    await forkDialog.getByTestId('fork-confirm-btn').click();
+    const forkAlert = forkDialog.locator('[role="alert"]').first();
+    await forkAlert.waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.forked.length,
+      forksBefore,
+      'Fork MUST block with 0 writes instead of reusing 5-min cache after failed manual refresh',
+    );
+    assert.match((await forkAlert.textContent()) ?? '', /模型列表加载失败|failed to load/i);
+    assert.equal(await forkDialog.getByTestId('fork-prompt-input').inputValue(), forkDraft);
+
+    catalogMode = 'normal';
+    await forkDialog.getByTestId('fork-model-picker').locator('button').first().click();
+    await page.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+    const [forkOkReq, forkOkRes] = await Promise.all([
+      page.waitForRequest((r) => r.url().includes('/fork') && r.method() === 'POST'),
+      page.waitForResponse((r) => r.url().includes('/fork') && r.request().method() === 'POST'),
+      forkDialog.getByTestId('fork-confirm-btn').click(),
+    ]);
+    assert.equal(forkOkRes.status(), 200);
+    assert.deepEqual((forkOkReq.postDataJSON() as { settings?: ReplySettings }).settings, {
+      provider: 'proxy-tier',
+      model: 'model-tier',
+      effort: 'high',
+      serviceTier: 'ultrafast',
+    });
+    assert.equal(fx.forked.length, forksBefore + 1);
+
+    await assertCleanLayout(page, 'E1-10', errors);
+  },
+);

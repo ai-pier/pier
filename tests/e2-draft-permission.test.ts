@@ -855,3 +855,60 @@ test(
     assert.deepEqual(pageErrors, []);
   },
 );
+
+test(
+  'E2-10 (R3-#11 SQLite symmetry): Stale expectedRevision is rejected with 409 permission_conflict BEFORE calling runtime setPermissionMode',
+  { timeout: 30_000 },
+  async (t: TestContext) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-e2-10-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const harness = createPermissionDraftAdapter(root, true);
+    const service = new PierService(
+      [{ adapter: harness.adapter, source: 'e2-r3-11-sqlite', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const journal = new SendJournal(join(root, 'state'));
+    const app = buildServer({ service, journal });
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    t.after(async () => {
+      await app.close();
+      journal.close();
+    });
+
+    const client = new PierClient({ baseUrl, token: journal.token });
+    const sessionId = (await service.list()).sessions[0]!.id;
+
+    await client.setSessionPermissionMode(sessionId, 'read-only');
+    assert.equal(harness.getCurrentMode(), 'read-only');
+    assert.deepEqual(journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 1,
+    });
+
+    const callsBefore = harness.permissionCalls.length;
+    const staleRes = await fetch(
+      `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/permission-mode`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${journal.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'full-access', expectedRevision: 0 }),
+      },
+    );
+    assert.equal(staleRes.status, 409);
+    const body = (await staleRes.json()) as { error?: { code?: string } };
+    assert.equal(body.error?.code, 'permission_conflict');
+    assert.equal(
+      harness.permissionCalls.length,
+      callsBefore,
+      'SQLite Hub MUST reject stale expectedRevision BEFORE invoking runtime setPermissionMode',
+    );
+    assert.equal(harness.getCurrentMode(), 'read-only');
+    assert.deepEqual(journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 1,
+    });
+  },
+);
