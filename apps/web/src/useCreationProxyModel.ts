@@ -104,10 +104,14 @@ export function useCreationProxyModel(input: {
       statusMessage = isEn
         ? 'Failed to load proxy models. Enter a model ID manually or refresh to retry.'
         : '无法加载代理通道模型列表，请手动输入模型 ID 或刷新重试。';
-    } else {
+    } else if (catalogEmpty) {
       statusMessage = isEn
         ? 'No models returned by this proxy channel. Enter a model ID manually.'
         : '该代理通道未返回可用模型，请手动输入模型 ID。';
+    } else {
+      statusMessage = isEn
+        ? 'Select a target model from the list or enter a model ID manually.'
+        : '请先从列表中选择目标模型，或手动输入模型 ID。';
     }
   }
 

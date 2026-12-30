@@ -216,8 +216,9 @@ export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
   const { options, load, known, invalidatedAfter } = modelCatalogOptions(scope, cache);
   const query = useQuery({ ...options, enabled: enabled && open });
   const [refreshError, setRefreshError] = useState<{ key: string; cause: unknown }>();
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshingKeys, setRefreshingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const key = JSON.stringify(options.queryKey);
+  const refreshing = refreshingKeys.has(key);
   function prefetch() {
     if (
       enabled &&
@@ -228,25 +229,36 @@ export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
     }
   }
   async function refresh() {
-    if (!enabled || refreshing) return;
-    setRefreshing(true);
-    setRefreshError(undefined);
+    if (!enabled || refreshingKeys.has(key)) return;
+    const targetKey = key;
+    const targetQueryKey = options.queryKey;
+    setRefreshingKeys((prev) => {
+      const next = new Set(prev);
+      next.add(targetKey);
+      return next;
+    });
+    setRefreshError((prev) => (prev?.key === targetKey ? undefined : prev));
     try {
-      await cache.cancelQueries({ queryKey: options.queryKey, exact: true });
+      await cache.cancelQueries({ queryKey: targetQueryKey, exact: true });
       // Fetch the explicit refresh separately so normal observers keep their successful result.
       const data = await cache.fetchQuery({
         ...options,
-        queryKey: [...options.queryKey, 'refresh'],
+        queryKey: [...targetQueryKey, 'refresh'],
         staleTime: 0,
         gcTime: 0,
         queryFn: ({ signal }) => load(signal, true),
       });
-      await cache.cancelQueries({ queryKey: options.queryKey, exact: true });
-      cache.setQueryData(options.queryKey, data);
+      await cache.cancelQueries({ queryKey: targetQueryKey, exact: true });
+      cache.setQueryData(targetQueryKey, data);
     } catch (cause) {
-      setRefreshError({ key, cause });
+      setRefreshError({ key: targetKey, cause });
     } finally {
-      setRefreshing(false);
+      setRefreshingKeys((prev) => {
+        if (!prev.has(targetKey)) return prev;
+        const next = new Set(prev);
+        next.delete(targetKey);
+        return next;
+      });
     }
   }
   const data: ReplyModels | undefined = query.data ?? known();

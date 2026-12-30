@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   autoUpdate,
   flip,
@@ -27,7 +27,6 @@ import {
   formatServiceTierShortName,
   resolveCatalogEffortState,
   resolveCatalogServiceTierState,
-  sanitizeModelSettingsForCatalog,
 } from './execution-labels.ts';
 import {
   describeDroppedServiceTierNotice,
@@ -91,8 +90,11 @@ export function ReplyModelPicker({
   const nativeServiceTier = selection?.serviceTier;
   const modelId = value?.model ?? nativeModel;
   const defaultCatalogModel = models.find((m) => m.isDefault);
-  const selected =
-    findReplyModel(models, modelId) ?? (useProviderCatalog ? defaultCatalogModel : undefined);
+  const selected = modelId
+    ? findReplyModel(models, modelId)
+    : useProviderCatalog
+      ? defaultCatalogModel
+      : undefined;
   const implicitDefaultModelId = !modelId && useProviderCatalog ? selected?.id : undefined;
   const showLastUsed = !value && !current?.model && !providerDefaultModel && !!lastReplyModel;
   const visibleModelId = showLastUsed ? lastReplyModel : (modelId ?? implicitDefaultModelId);
@@ -140,18 +142,6 @@ export function ReplyModelPicker({
     catalogAllowsServiceTier: data?.controls?.serviceTier !== false,
     isEn,
   });
-  useEffect(() => {
-    if (!data || !catalog.isLiveData || (!value?.effort && !value?.serviceTier)) return;
-    const sanitized = sanitizeModelSettingsForCatalog({
-      catalog: data,
-      isProxy: useProviderCatalog,
-      selectedModel: selected,
-      value,
-    });
-    if (sanitized?.effort !== value.effort || sanitized?.serviceTier !== value.serviceTier) {
-      onChange(sanitized);
-    }
-  }, [data, catalog.isLiveData, useProviderCatalog, selected, value, onChange]);
   const showEffortSection = canSelectEffort || (!useProviderCatalog && !canSelectServiceTier);
   const showSecondaryColumn = showEffortSection || canSelectServiceTier;
   const interactive =

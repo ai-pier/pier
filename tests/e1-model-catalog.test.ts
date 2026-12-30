@@ -1,0 +1,964 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { chromium, type Browser, type Page, type Request } from 'playwright';
+import {
+  PierError,
+  type Adapter,
+  type NativeSession,
+  type ReplyModels,
+  type ReplySettings,
+  type SessionTurnFailure,
+} from '../packages/core/src/index.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
+import { DeviceNode } from '../apps/daemon/src/device-node.ts';
+import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { FederatedService } from '../apps/daemon/src/federated-service.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import { openMobileCompose } from './helpers/mobile-nav.ts';
+
+const QUADRANTS = [
+  { name: 'desktop-light', width: 1440, height: 900, theme: 'light' as const },
+  { name: 'desktop-dark', width: 1440, height: 900, theme: 'dark' as const },
+  { name: 'mobile-light', width: 390, height: 844, theme: 'light' as const },
+  { name: 'mobile-dark', width: 390, height: 844, theme: 'dark' as const },
+];
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error('Timed out waiting for E1 catalog fixture');
+}
+
+async function openPage(browser: Browser, q: (typeof QUADRANTS)[number], token: string) {
+  const context = await browser.newContext({
+    viewport: { width: q.width, height: q.height },
+    colorScheme: q.theme,
+    locale: 'zh-CN',
+    serviceWorkers: 'block',
+  });
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(`pageerror:${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' && !msg.text().includes('Failed to load resource:')) {
+      errors.push(`console:${msg.text()}`);
+    }
+  });
+  await page.addInitScript(
+    ({ tok, theme }) => {
+      sessionStorage.setItem('ai-pier.token', tok);
+      localStorage.setItem('ai-pier.theme', theme);
+    },
+    { tok: token, theme: q.theme },
+  );
+  return { context, page, errors };
+}
+
+async function assertCleanLayout(page: Page, label: string, errors: string[]) {
+  const m = await page.evaluate(() => ({
+    sw: document.documentElement.scrollWidth,
+    cw: document.documentElement.clientWidth,
+  }));
+  assert.ok(m.sw <= m.cw + 1, `${label}: horizontal overflow ${m.sw} > ${m.cw}`);
+  assert.deepEqual(errors, [], `${label}: unexpected console/page errors`);
+}
+
+function isSessionCreateRequest(r: Request): boolean {
+  if (r.method() !== 'POST') return false;
+  if (r.url().endsWith('/api/sessions')) return true;
+  if (!r.url().endsWith('/api/agent-tools')) return false;
+  const body = r.postDataJSON() as { tool?: string } | null;
+  return body?.tool === 'workspace_session_create';
+}
+
+function extractCreateBody<T>(r: Request): T {
+  const raw = r.postDataJSON() as { args?: T } & T;
+  return r.url().endsWith('/api/agent-tools') ? (raw.args as T) : raw;
+}
+
+async function gotoSession(page: Page, address: string, sessionId: string, expectedMsg: string) {
+  await page.goto(`${address}/#session=${encodeURIComponent(sessionId)}`);
+  await page.waitForFunction(
+    (snippet) => (document.body.textContent ?? '').includes(snippet),
+    expectedMsg,
+    { timeout: 15_000 },
+  );
+}
+
+type TierMode = 'full' | 'revoke-ultrafast' | 'revoke-high-effort' | 'no-tiers';
+
+async function createCatalogFixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'pier-e1-catalog-'));
+  const hubDir = join(root, 'hub');
+  const nodeDir = join(root, 'node');
+  const cwd = join(root, 'work');
+  for (const d of [hubDir, nodeDir]) {
+    await mkdir(d, { recursive: true, mode: 0o700 });
+    await chmod(d, 0o700);
+  }
+  await mkdir(cwd, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const created: Array<{ agent: string; settings?: ReplySettings; requestId?: string }> = [];
+  const forked: Array<{
+    agent: string;
+    sourceId: string;
+    settings?: ReplySettings;
+    requestId?: string;
+  }> = [];
+  const remoteCreated: Array<{ agent: string; settings?: ReplySettings; requestId?: string }> = [];
+  const slowWaiters: Array<() => void> = [];
+  let channelBRemovedLegacy = false;
+  let channelBRefreshCount = 0;
+  let tierMode: TierMode = 'full';
+
+  const tierModels = () => {
+    if (tierMode === 'revoke-ultrafast') {
+      return [
+        {
+          id: 'model-tier',
+          name: 'Model Tier',
+          efforts: [
+            { id: 'medium', description: '' },
+            { id: 'high', description: '' },
+          ],
+          defaultEffort: 'medium',
+          serviceTiers: [{ id: 'fast', name: 'fast' }],
+          defaultServiceTier: 'fast',
+        },
+        {
+          id: 'model-tier-only',
+          name: 'Model Tier Only',
+          efforts: [],
+          serviceTiers: [{ id: 'fast', name: 'fast' }],
+          defaultServiceTier: 'fast',
+        },
+      ];
+    }
+    if (tierMode === 'revoke-high-effort') {
+      return [
+        {
+          id: 'model-tier',
+          name: 'Model Tier',
+          efforts: [{ id: 'medium', description: '' }],
+          defaultEffort: 'medium',
+          serviceTiers: [
+            { id: 'fast', name: 'fast' },
+            { id: 'ultrafast', name: 'ultrafast' },
+          ],
+          defaultServiceTier: 'fast',
+        },
+      ];
+    }
+    if (tierMode === 'no-tiers') return [{ id: 'model-plain', name: 'Model Plain', efforts: [] }];
+    return [
+      {
+        id: 'model-tier',
+        name: 'Model Tier',
+        efforts: [
+          { id: 'medium', description: '' },
+          { id: 'high', description: '' },
+        ],
+        defaultEffort: 'medium',
+        serviceTiers: [
+          { id: 'fast', name: 'fast' },
+          { id: 'ultrafast', name: 'ultrafast' },
+          { id: 'future-speed', name: 'Future Speed' },
+        ],
+        defaultServiceTier: 'fast',
+      },
+      {
+        id: 'model-tier-only',
+        name: 'Model Tier Only',
+        efforts: [],
+        serviceTiers: [
+          { id: 'fast', name: 'fast' },
+          { id: 'ultrafast', name: 'ultrafast' },
+          { id: 'future-speed', name: 'Future Speed' },
+        ],
+      },
+    ];
+  };
+
+  const registerProviders = (store: ProviderStore) => {
+    store.registerExtension('e1-catalog-ext', {
+      providers: [
+        {
+          id: 'proxy-with-default',
+          label: 'Proxy With Default',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19821/v1',
+          agents: ['codex'],
+          listModels: async () => [
+            { id: 'def-m1', name: 'Default M1', efforts: [] },
+            { id: 'def-m2', name: 'Default M2', efforts: [] },
+          ],
+        },
+        {
+          id: 'proxy-no-default',
+          label: 'Proxy No Default',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19822/v1',
+          agents: ['codex'],
+          listModels: async () => [
+            { id: 'nodef-m1', name: 'NoDef M1', efforts: [] },
+            { id: 'nodef-m2', name: 'NoDef M2', efforts: [] },
+          ],
+        },
+        {
+          id: 'proxy-empty',
+          label: 'Proxy Empty',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19823/v1',
+          agents: ['codex'],
+          listModels: async () => [],
+        },
+        {
+          id: 'proxy-fail',
+          label: 'Proxy Fail',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19824/v1',
+          agents: ['codex'],
+          listModels: async () => {
+            throw new PierError('upstream_unavailable', 'Catalog offline', 502);
+          },
+        },
+        {
+          id: 'proxy-slow-a',
+          label: 'Channel A Slow',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19825/v1',
+          agents: ['codex'],
+          listModels: async () => {
+            await new Promise<void>((r) => slowWaiters.push(r));
+            return [{ id: 'a-slow-model', name: 'A Slow Model', efforts: [] }];
+          },
+        },
+        {
+          id: 'proxy-b',
+          label: 'Channel B Live',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19826/v1',
+          agents: ['codex'],
+          listModels: async (opts) => {
+            if (opts?.refresh) channelBRefreshCount += 1;
+            return channelBRemovedLegacy
+              ? [{ id: 'b-current', name: 'B Current', efforts: [] }]
+              : [
+                  { id: 'b-current', name: 'B Current', efforts: [] },
+                  { id: 'b-legacy', name: 'B Legacy', efforts: [] },
+                ];
+          },
+        },
+        {
+          id: 'proxy-tier',
+          label: 'Proxy Tier',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19827/v1',
+          agents: ['codex', 'claude'],
+          listModels: async () => tierModels(),
+        },
+        {
+          id: 'proxy-tier-only',
+          label: 'Proxy Tier Only',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19828/v1',
+          agents: ['codex', 'claude'],
+          listModels: async () =>
+            tierMode === 'revoke-ultrafast'
+              ? [
+                  {
+                    id: 'model-tier-only',
+                    name: 'Model Tier Only',
+                    efforts: [],
+                    serviceTiers: [{ id: 'fast', name: 'fast' }],
+                    defaultServiceTier: 'fast',
+                  },
+                ]
+              : [
+                  {
+                    id: 'model-tier-only',
+                    name: 'Model Tier Only',
+                    efforts: [],
+                    serviceTiers: [
+                      { id: 'fast', name: 'fast' },
+                      { id: 'ultrafast', name: 'ultrafast' },
+                    ],
+                    defaultServiceTier: 'fast',
+                  },
+                ],
+        },
+      ],
+    });
+  };
+
+  const failures = new Map<string, SessionTurnFailure>([
+    ['failed-local', { kind: 'quota_exhausted', detail: 'Quota exhausted', retryable: false }],
+    ['failed-remote', { kind: 'rate_limited', detail: 'Rate limited', retryable: true }],
+  ]);
+
+  const makeAdapter = (opts: {
+    agent: 'codex' | 'claude';
+    sessions: Map<string, NativeSession>;
+    createdLog: typeof created;
+    forkedLog: typeof forked;
+    forkRequiresPrompt: boolean;
+  }): Adapter => ({
+    agent: opts.agent,
+    supportsPierMcp: true,
+    supportedWireApis: ['openai-responses'],
+    forkRequiresPrompt: opts.forkRequiresPrompt,
+    list: async () => [...opts.sessions.values()],
+    lookup: async (id) => {
+      const s = opts.sessions.get(id);
+      if (!s) throw new PierError('session_not_found', 'missing', 404);
+      return s;
+    },
+    read: async (id) => {
+      const s = opts.sessions.get(id);
+      if (!s) throw new PierError('session_not_found', 'missing', 404);
+      const failure = failures.get(id);
+      return {
+        session: s,
+        ...(failure && { lastFailure: failure }),
+        messages: [{ id: 'u1', role: 'user', text: `Seed prompt ${id}` }],
+        access: { mode: 'reply' },
+        canConfigureReply: true,
+        canFork: true,
+        forkRequiresPrompt: opts.forkRequiresPrompt,
+      };
+    },
+    createModels: async () => ({
+      controls: { model: true, effort: true, serviceTier: true },
+      current: { model: 'native-m1' },
+      models: [{ id: 'native-m1', name: 'Native M1', isDefault: true, efforts: [] }],
+    }),
+    replyModels: async () => ({
+      controls: { model: true, effort: true, serviceTier: true },
+      current: { model: 'native-m1' },
+      models: [{ id: 'native-m1', name: 'Native M1', isDefault: true, efforts: [] }],
+    }),
+    permissionModes: async () => [
+      { id: 'ask-user', label: 'Ask', description: 'Ask', isDefault: true },
+    ],
+    create: async (dir, _text, _images, settings, creation) => {
+      opts.createdLog.push({ agent: opts.agent, settings, requestId: creation?.requestId });
+      const nativeId = `${opts.agent}-c-${opts.createdLog.length}`;
+      opts.sessions.set(nativeId, {
+        nativeId,
+        title: nativeId,
+        cwd: dir,
+        updatedAt: new Date().toISOString(),
+        activity: { state: 'idle' },
+      });
+      return { nativeId, turnId: `t-c-${opts.createdLog.length}` };
+    },
+    send: async (id) => ({ nativeId: id, turnId: 't-s' }),
+    fork: async (sourceId, forkOptions) => {
+      opts.forkedLog.push({
+        agent: opts.agent,
+        sourceId,
+        settings: forkOptions.settings,
+        requestId: forkOptions.requestId,
+      });
+      const nativeId = `${opts.agent}-f-${opts.forkedLog.length}`;
+      opts.sessions.set(nativeId, {
+        nativeId,
+        title: nativeId,
+        cwd,
+        updatedAt: new Date().toISOString(),
+        activity: { state: 'idle' },
+      });
+      return { nativeId, turnId: `t-f-${opts.forkedLog.length}` };
+    },
+  });
+
+  const localCodex = new Map<string, NativeSession>([
+    [
+      'failed-local',
+      {
+        nativeId: 'failed-local',
+        title: 'Failed Local Session',
+        cwd,
+        updatedAt: '2026-12-30T01:00:00.000Z',
+        activity: { state: 'failed' },
+      },
+    ],
+    [
+      'fork-local',
+      {
+        nativeId: 'fork-local',
+        title: 'Fork Local Session',
+        cwd,
+        updatedAt: '2026-12-30T01:05:00.000Z',
+        activity: { state: 'idle' },
+      },
+    ],
+  ]);
+  const localPromptReq = new Map<string, NativeSession>([
+    [
+      'fork-prompt-req',
+      {
+        nativeId: 'fork-prompt-req',
+        title: 'Composer Fork Source',
+        cwd,
+        updatedAt: '2026-12-30T01:06:00.000Z',
+        activity: { state: 'idle' },
+      },
+    ],
+  ]);
+  const remoteCodex = new Map<string, NativeSession>([
+    [
+      'failed-remote',
+      {
+        nativeId: 'failed-remote',
+        title: 'Failed Remote Session',
+        cwd,
+        updatedAt: '2026-12-30T01:07:00.000Z',
+        activity: { state: 'failed' },
+      },
+    ],
+  ]);
+
+  const hubJournal = new SendJournal(hubDir);
+  const hubStore = new DevicesStore(hubDir, 'Hub');
+  const hub = new DeviceHub(hubStore);
+  const hubProviders = new ProviderStore(join(hubDir, 'providers'), {});
+  registerProviders(hubProviders);
+  const hubService = new FederatedService(
+    [
+      {
+        adapter: makeAdapter({
+          agent: 'codex',
+          sessions: localCodex,
+          createdLog: created,
+          forkedLog: forked,
+          forkRequiresPrompt: false,
+        }),
+        source: join(hubDir, 'src-codex'),
+        label: 'Codex',
+      },
+      {
+        adapter: makeAdapter({
+          agent: 'claude',
+          sessions: localPromptReq,
+          createdLog: created,
+          forkedLog: forked,
+          forkRequiresPrompt: true,
+        }),
+        source: join(hubDir, 'src-claude'),
+        label: 'Claude',
+      },
+    ],
+    () => true,
+    hub,
+    hubJournal,
+  );
+  const hubNode = new DeviceNode(hubStore, hubService, hubJournal, hubProviders);
+  const hubServer = buildServer({
+    service: hubService,
+    journal: hubJournal,
+    providers: hubProviders,
+    hub,
+    node: hubNode,
+    webRoot: resolve('apps/web/dist'),
+  });
+  const address = await hubServer.listen({ host: '127.0.0.1', port: 0 });
+  await hubNode.start();
+
+  const nodeJournal = new SendJournal(nodeDir);
+  const nodeStore = new DevicesStore(nodeDir, 'RemoteNode');
+  const nodeHub = new DeviceHub(nodeStore);
+  const nodeProviders = new ProviderStore(join(nodeDir, 'providers'), {});
+  registerProviders(nodeProviders);
+  const nodeService = new FederatedService(
+    [
+      {
+        adapter: makeAdapter({
+          agent: 'codex',
+          sessions: remoteCodex,
+          createdLog: remoteCreated,
+          forkedLog: [],
+          forkRequiresPrompt: false,
+        }),
+        source: join(nodeDir, 'src-codex'),
+        label: 'Codex',
+      },
+    ],
+    () => true,
+    nodeHub,
+    nodeJournal,
+  );
+  const nodeClient = new DeviceNode(nodeStore, nodeService, nodeJournal, nodeProviders);
+  const nodeServer = buildServer({
+    service: nodeService,
+    journal: nodeJournal,
+    providers: nodeProviders,
+    hub: nodeHub,
+    node: nodeClient,
+  });
+  const nodeUrl = await nodeServer.listen({ host: '127.0.0.1', port: 0 });
+  await nodeClient.start();
+
+  t.after(async () => {
+    while (slowWaiters.length) slowWaiters.shift()!();
+    await nodeClient.close();
+    await hubNode.close();
+    await nodeServer.close();
+    await hubServer.close();
+    nodeJournal.close();
+    hubJournal.close();
+    nodeStore.close();
+    hubStore.close();
+    await nodeProviders.close();
+    await hubProviders.close();
+  });
+
+  const client = new PierClient({ baseUrl: address, token: hubJournal.token });
+  const nodeApi = new PierClient({ baseUrl: nodeUrl, token: nodeJournal.token });
+  const { link } = await client.deviceInvitation(address);
+  await nodeApi.joinDevice(link);
+  const remoteDeviceId = nodeStore.id;
+  await waitFor(() => hub.online(remoteDeviceId));
+  await waitFor(async () =>
+    (await client.list()).sessions.some((s) => s.nativeId === 'failed-remote'),
+  );
+  const listed = (await client.list()).sessions;
+  const find = (n: string) => listed.find((s) => s.nativeId === n)!.id;
+
+  return {
+    address,
+    token: hubJournal.token,
+    cwd,
+    failedLocalId: find('failed-local'),
+    forkLocalId: find('fork-local'),
+    forkPromptReqId: find('fork-prompt-req'),
+    failedRemoteId: find('failed-remote'),
+    created,
+    forked,
+    remoteCreated,
+    releaseSlowA: () => {
+      while (slowWaiters.length) slowWaiters.shift()!();
+    },
+    setChannelBRemovedLegacy: (v: boolean) => {
+      channelBRemovedLegacy = v;
+    },
+    setTierMode: (m: TierMode) => {
+      tierMode = m;
+    },
+    invalidateTierCache: () => {
+      hubProviders.notifyProvidersChanged('proxy-tier');
+      hubProviders.notifyProvidersChanged('proxy-tier-only');
+      nodeProviders.notifyProvidersChanged('proxy-tier');
+      nodeProviders.notifyProvidersChanged('proxy-tier-only');
+    },
+    getChannelBRefreshCount: () => channelBRefreshCount,
+  };
+}
+
+test(
+  'E1-04: Proxy without defaultModel across default/no-default/empty/failed catalogs on Create, Fork, and Continue without cross-channel inheritance',
+  { timeout: 120_000 },
+  async (t) => {
+    const fx = await createCatalogFixture(t);
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    await page.route('**/api/providers/proxy-no-default/models*', async (route) => {
+      const resp = await route.fetch();
+      const data = (await resp.json()) as ReplyModels;
+      const stripped: ReplyModels = {
+        ...data,
+        models: data.models.map(({ isDefault: _drop, ...rest }) => rest),
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(stripped),
+      });
+    });
+
+    // 1. Continue entrypoint
+    await gotoSession(page, fx.address, fx.failedLocalId, 'Seed prompt failed-local');
+    await page.locator('[data-testid$="-continue-new-chat"]').first().click();
+    const contDialog = page.getByTestId('continue-session-dialog');
+    await contDialog.waitFor({ state: 'visible' });
+
+    await contDialog.getByTestId('continue-channel-codex-proxy-with-default').click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="continue-model-picker"]')?.textContent ?? '').includes(
+        'Default M1',
+      ),
+    );
+    await contDialog.getByTestId('continue-model-picker').locator('button').first().click();
+    await page.getByRole('button', { name: 'Default M2' }).click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="continue-model-picker"]')?.textContent ?? '').includes(
+        'Default M2',
+      ),
+    );
+
+    await contDialog.getByTestId('continue-channel-codex-proxy-no-default').click();
+    const noDefStatus = contDialog.getByTestId('continue-proxy-model-status');
+    await noDefStatus.waitFor({ state: 'visible' });
+    assert.equal(await contDialog.getByTestId('continue-confirm-btn').isDisabled(), true);
+    assert.equal(
+      (await contDialog.getByTestId('continue-model-picker').textContent())?.includes('Default M2'),
+      false,
+    );
+    const noDefMsg = (await noDefStatus.textContent()) ?? '';
+    assert.equal(
+      noDefMsg.includes('未返回可用模型'),
+      false,
+      `non-empty no-default catalog must not claim empty: ${noDefMsg}`,
+    );
+
+    await contDialog.getByTestId('continue-channel-codex-proxy-empty').click();
+    await contDialog.getByTestId('continue-proxy-model-status').waitFor({ state: 'visible' });
+    assert.equal(await contDialog.getByTestId('continue-confirm-btn').isDisabled(), true);
+    await contDialog.getByTestId('continue-model-picker').locator('button').first().click();
+    await page.getByLabel('搜索模型').fill('manual-keep-e1');
+    await page.getByLabel('搜索模型').press('Enter');
+    assert.equal(await contDialog.getByTestId('continue-confirm-btn').isDisabled(), false);
+
+    await contDialog.getByTestId('continue-channel-codex-proxy-fail').click();
+    await contDialog.getByTestId('continue-proxy-model-status').waitFor({ state: 'visible' });
+    assert.equal(await contDialog.getByTestId('continue-confirm-btn').isDisabled(), true);
+    assert.equal(
+      (await contDialog.getByTestId('continue-model-picker').textContent())?.includes(
+        'manual-keep-e1',
+      ),
+      false,
+    );
+    await page.keyboard.press('Escape');
+
+    // 2. Fork entrypoint
+    await gotoSession(page, fx.address, fx.forkLocalId, 'Seed prompt fork-local');
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('provider-option-proxy-no-default').click();
+    const forkDialog = page.getByTestId('fork-provider-dialog');
+    await forkDialog.waitFor({ state: 'visible' });
+    await forkDialog.getByTestId('fork-proxy-model-status').waitFor({ state: 'visible' });
+    assert.equal(await forkDialog.getByTestId('fork-confirm-btn').isDisabled(), true);
+    await forkDialog.getByTestId('fork-model-picker').locator('button').first().click();
+    await page.getByRole('button', { name: 'NoDef M2' }).click();
+    assert.equal(await forkDialog.getByTestId('fork-confirm-btn').isDisabled(), false);
+    const [forkReq, forkRes] = await Promise.all([
+      page.waitForRequest((r) => r.url().includes('/fork') && r.method() === 'POST'),
+      page.waitForResponse((r) => r.url().includes('/fork') && r.request().method() === 'POST'),
+      forkDialog.getByTestId('fork-confirm-btn').click(),
+    ]);
+    assert.equal(forkRes.status(), 200);
+    assert.equal(
+      (forkReq.postDataJSON() as { settings?: ReplySettings }).settings?.model,
+      'nodef-m2',
+    );
+
+    // 3. Creation entrypoint
+    await page.goto(`${fx.address}/`);
+    await page.getByTestId('new-session-exec-trigger').click();
+    await page.getByTestId('provider-option-proxy-with-default').click();
+    await page.getByRole('button', { name: 'Default M2' }).click();
+    await page.getByTestId('provider-option-proxy-no-default').click();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('new-session-proxy-model-status').waitFor({ state: 'visible' });
+    await page.getByTestId('home-prompt').click();
+    await page.keyboard.type('Should stay blocked');
+    assert.equal(await page.getByTestId('home-send').isDisabled(), true);
+    assert.equal(
+      ((await page.getByTestId('new-session-exec-trigger').textContent()) ?? '').includes(
+        'Default M2',
+      ),
+      false,
+    );
+
+    await assertCleanLayout(page, 'E1-04', errors);
+    await context.close();
+  },
+);
+
+test(
+  'E1-05: Slow channel A in-flight switch to B, refresh B removing legacy model, release A -> B cache/selection isolated and offlined selection shows explicit feedback',
+  { timeout: 120_000 },
+  async (t) => {
+    const fx = await createCatalogFixture(t);
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    await gotoSession(page, fx.address, fx.failedRemoteId, 'Seed prompt failed-remote');
+    await page.locator('[data-testid$="-continue-new-chat"]').first().click();
+    const dialog = page.getByTestId('continue-session-dialog');
+    await dialog.waitFor({ state: 'visible' });
+
+    await dialog.getByTestId('continue-channel-codex-proxy-slow-a').click();
+    await dialog.getByTestId('continue-proxy-model-status').waitFor({ state: 'visible' });
+    await dialog.getByTestId('continue-model-picker').locator('button').first().click();
+    await page.locator('button.model-catalog-refresh').click();
+    await page.keyboard.press('Escape');
+
+    await dialog.getByTestId('continue-channel-codex-proxy-b').click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="continue-model-picker"]')?.textContent ?? '').includes(
+        'B Current',
+      ),
+    );
+    await dialog.getByTestId('continue-model-picker').locator('button').first().click();
+    await page.getByRole('button', { name: 'B Legacy' }).click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="continue-model-picker"]')?.textContent ?? '').includes(
+        'B Legacy',
+      ),
+    );
+
+    fx.setChannelBRemovedLegacy(true);
+    await dialog.getByTestId('continue-model-picker').locator('button').first().click();
+    const prevRefreshes = fx.getChannelBRefreshCount();
+    const bRefresh = page.locator('button.model-catalog-refresh');
+    assert.equal(
+      await bRefresh.getAttribute('aria-busy'),
+      'false',
+      'A slow refresh must not block B refresh button',
+    );
+    await bRefresh.click();
+    await waitFor(() => fx.getChannelBRefreshCount() > prevRefreshes);
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+
+    fx.releaseSlowA();
+    await page.waitForTimeout(180);
+
+    assert.equal(
+      await page.getByRole('button', { name: 'B Current' }).getAttribute('aria-pressed'),
+      'false',
+      'b-current must NOT silently become selected when user chose b-legacy',
+    );
+    await page.keyboard.press('Escape');
+    const pickerText = (await dialog.getByTestId('continue-model-picker').textContent()) ?? '';
+    assert.ok(pickerText.includes('b-legacy') && !pickerText.includes('A Slow'));
+    await dialog
+      .getByTestId('continue-unlisted-model-hint')
+      .waitFor({ state: 'visible', timeout: 5_000 });
+
+    const bCacheOk = await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(
+        (k) => k.startsWith('pier:model-catalog:v3:') && k.includes('"proxy-b"'),
+      );
+      if (!key) return false;
+      const ids = (
+        (JSON.parse(localStorage.getItem(key) ?? '{}') as { models?: Array<{ id: string }> })
+          .models ?? []
+      ).map((m) => m.id);
+      return ids.length === 1 && ids[0] === 'b-current';
+    });
+    assert.equal(bCacheOk, true, 'B cache must hold only b-current');
+
+    const [req, res] = await Promise.all([
+      page.waitForRequest((r) => isSessionCreateRequest(r)),
+      page.waitForResponse((r) => isSessionCreateRequest(r.request())),
+      dialog.getByTestId('continue-confirm-btn').click(),
+    ]);
+    assert.equal(res.status(), 200);
+    const submitted = extractCreateBody<{ settings?: ReplySettings }>(req).settings;
+    assert.equal(submitted?.provider, 'proxy-b');
+    assert.equal(submitted?.model, 'b-legacy');
+
+    await assertCleanLayout(page, 'E1-05', errors);
+    await context.close();
+  },
+);
+
+test(
+  'E1-06: Direct Fork, Armed Composer Fork, and Continue preserve model/effort/serviceTier (ultrafast, dynamic tier, no-effort model) across 4 quadrants and fail closed with 0 writes when revoked',
+  { timeout: 150_000 },
+  async (t) => {
+    const fx = await createCatalogFixture(t);
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    // 1. 4-quadrant UI verification with dynamic tier + no-effort model
+    for (const q of QUADRANTS) {
+      const { context, page, errors } = await openPage(browser, q, fx.token);
+      await gotoSession(page, fx.address, fx.forkLocalId, 'Seed prompt fork-local');
+      await page.getByTestId('composer-exec-trigger').click();
+      await page.getByTestId('provider-option-proxy-tier').click();
+      const dialog = page.getByTestId('fork-provider-dialog');
+      await dialog.waitFor({ state: 'visible' });
+      await dialog.getByTestId('fork-model-picker').locator('button').first().click();
+      await page.getByRole('button', { name: 'Model Tier Only' }).click();
+      await page.getByTestId('reply-service-tier-future-speed').click();
+      await page.keyboard.press('Escape');
+      assert.equal(
+        (await dialog.getByTestId('reply-model-service-tier').textContent())?.trim(),
+        'Future Speed',
+      );
+      await assertCleanLayout(page, `E1-06-quadrant-${q.name}`, errors);
+      if (q.name === 'desktop-light') {
+        const before = fx.forked.length;
+        const [req, res] = await Promise.all([
+          page.waitForRequest((r) => r.url().includes('/fork') && r.method() === 'POST'),
+          page.waitForResponse((r) => r.url().includes('/fork') && r.request().method() === 'POST'),
+          dialog.getByTestId('fork-confirm-btn').click(),
+        ]);
+        assert.equal(res.status(), 200);
+        assert.equal(fx.forked.length, before + 1);
+        const sent = (req.postDataJSON() as { settings?: ReplySettings }).settings;
+        assert.deepEqual(sent, {
+          provider: 'proxy-tier',
+          model: 'model-tier-only',
+          serviceTier: 'future-speed',
+        });
+        assert.deepEqual(fx.forked.at(-1)!.settings, sent);
+      }
+      await context.close();
+    }
+
+    // 2. Identical { model, effort, serviceTier } across Direct Fork, Continue, Armed Composer Fork
+    const expectedTriple = {
+      provider: 'proxy-tier',
+      model: 'model-tier',
+      effort: 'high',
+      serviceTier: 'ultrafast',
+    };
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    const pickTriple = async (pickerTestId: string) => {
+      await page.getByTestId(pickerTestId).locator('button').first().click();
+      await page.getByRole('button', { name: 'Model Tier', exact: true }).click();
+      await page.getByRole('button', { name: '高', exact: true }).click();
+      await page.getByTestId('reply-service-tier-ultrafast').click();
+      await page.keyboard.press('Escape');
+    };
+
+    await gotoSession(page, fx.address, fx.forkLocalId, 'Seed prompt fork-local');
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('provider-option-proxy-tier').click();
+    await pickTriple('fork-model-picker');
+    const [dReq, dRes] = await Promise.all([
+      page.waitForRequest((r) => r.url().includes('/fork') && r.method() === 'POST'),
+      page.waitForResponse((r) => r.url().includes('/fork') && r.request().method() === 'POST'),
+      page.getByTestId('fork-confirm-btn').click(),
+    ]);
+    assert.equal(dRes.status(), 200);
+    assert.deepEqual(
+      (dReq.postDataJSON() as { settings?: ReplySettings }).settings,
+      expectedTriple,
+    );
+    assert.deepEqual(fx.forked.at(-1)!.settings, expectedTriple);
+    await page.getByTestId('fork-provider-dialog').waitFor({ state: 'hidden' });
+
+    await gotoSession(page, fx.address, fx.failedLocalId, 'Seed prompt failed-local');
+    await page.locator('[data-testid$="-continue-new-chat"]').first().click();
+    await page.getByTestId('continue-channel-codex-proxy-tier').click();
+    await pickTriple('continue-model-picker');
+    const [cReq, cRes] = await Promise.all([
+      page.waitForRequest((r) => isSessionCreateRequest(r)),
+      page.waitForResponse((r) => isSessionCreateRequest(r.request())),
+      page.getByTestId('continue-confirm-btn').click(),
+    ]);
+    assert.equal(cRes.status(), 200);
+    assert.deepEqual(
+      extractCreateBody<{ settings?: ReplySettings }>(cReq).settings,
+      expectedTriple,
+    );
+    assert.deepEqual(fx.created.at(-1)!.settings, expectedTriple);
+    await page.getByTestId('continue-session-dialog').waitFor({ state: 'hidden' });
+
+    await gotoSession(page, fx.address, fx.forkPromptReqId, 'Seed prompt fork-prompt-req');
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('provider-option-proxy-tier').click();
+    await pickTriple('fork-model-picker');
+    await page.getByTestId('fork-arm-btn').click();
+    await page.getByTestId('fork-armed-banner').waitFor({ state: 'visible' });
+    await page.getByTestId('reply-input').click();
+    await page.keyboard.type('Composer fork ultrafast positive');
+    const [aReq, aRes] = await Promise.all([
+      page.waitForRequest((r) => r.url().includes('/fork') && r.method() === 'POST'),
+      page.waitForResponse((r) => r.url().includes('/fork') && r.request().method() === 'POST'),
+      page.getByTestId('send').click(),
+    ]);
+    assert.equal(aRes.status(), 200);
+    assert.deepEqual(
+      (aReq.postDataJSON() as { settings?: ReplySettings }).settings,
+      expectedTriple,
+    );
+    assert.deepEqual(fx.forked.at(-1)!.settings, expectedTriple);
+    await page.getByTestId('fork-armed-banner').waitFor({ state: 'hidden' });
+
+    // 3. TOP #1 FAIL-CLOSED: Armed Composer Fork when ultrafast revoked -> MUST NOT silently downgrade to 'fast' (0 writes!)
+    await gotoSession(page, fx.address, fx.forkPromptReqId, 'Seed prompt fork-prompt-req');
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('provider-option-proxy-tier-only').click();
+    await page.getByTestId('fork-model-picker').locator('button').first().click();
+    await page.getByRole('button', { name: 'Model Tier Only', exact: true }).click();
+    await page.getByTestId('reply-service-tier-ultrafast').click();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('fork-arm-btn').click();
+    await page.getByTestId('fork-armed-banner').waitFor({ state: 'visible' });
+
+    fx.setTierMode('revoke-ultrafast');
+    fx.invalidateTierCache();
+    await page.evaluate(() => {
+      for (const k of Object.keys(localStorage))
+        if (k.startsWith('pier:model-catalog:')) localStorage.removeItem(k);
+    });
+    await page.getByTestId('reply-input').click();
+    await page.keyboard.type('Must block when ultrafast revoked');
+    const forksBeforeTier = fx.forked.length;
+    await page.getByTestId('send').click();
+    await page.waitForTimeout(400);
+    assert.equal(
+      fx.forked.length,
+      forksBeforeTier,
+      `Armed Composer Fork MUST block revoked ultrafast with 0 writes (got tier=${fx.forked.at(-1)?.settings?.serviceTier})`,
+    );
+    await page.locator('[role="alert"]').first().waitFor({ state: 'visible', timeout: 8_000 });
+
+    // 4. FAIL-CLOSED: Direct Fork when explicit effort ('high') revoked -> MUST block with 0 writes!
+    fx.setTierMode('full');
+    fx.invalidateTierCache();
+    await gotoSession(page, fx.address, fx.forkLocalId, 'Seed prompt fork-local');
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('provider-option-proxy-tier').click();
+    await page.getByTestId('fork-model-picker').locator('button').first().click();
+    await page.getByRole('button', { name: 'Model Tier', exact: true }).click();
+    await page.getByRole('button', { name: '高', exact: true }).click();
+    await page.getByTestId('reply-service-tier-ultrafast').click();
+    fx.setTierMode('revoke-high-effort');
+    fx.invalidateTierCache();
+    await page.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+    const forksBeforeEffort = fx.forked.length;
+    await page.getByTestId('fork-confirm-btn').click();
+    await page
+      .getByTestId('fork-provider-dialog')
+      .locator('[role="alert"]')
+      .first()
+      .waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(200);
+    assert.equal(
+      fx.forked.length,
+      forksBeforeEffort,
+      'Direct Fork MUST block revoked explicit effort with 0 writes',
+    );
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${fx.address}/`);
+    await openMobileCompose(page);
+    await assertCleanLayout(page, 'E1-06-mobile', errors);
+    await context.close();
+  },
+);
