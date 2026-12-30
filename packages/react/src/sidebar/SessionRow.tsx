@@ -300,6 +300,7 @@ function SessionRowImpl({
   const onRowPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
     onPrewarmSession?.(s.id);
     if (!hasMenu || (event.pointerType === 'mouse' && event.button !== 0)) return;
+    lpStop.current?.();
     lpFired.current = false;
     lpOrigin.current = { x: event.clientX, y: event.clientY };
     const stop = () => {
@@ -307,10 +308,16 @@ function SessionRowImpl({
       lpTimer.current = null;
       lpOrigin.current = null;
       window.removeEventListener('scroll', stop, true);
+      window.removeEventListener('pointerup', stop, true);
+      window.removeEventListener('pointercancel', stop, true);
+      window.removeEventListener('blur', stop);
       lpStop.current = null;
     };
     lpStop.current = stop;
     window.addEventListener('scroll', stop, true);
+    window.addEventListener('pointerup', stop, true);
+    window.addEventListener('pointercancel', stop, true);
+    window.addEventListener('blur', stop);
     lpTimer.current = setTimeout(() => {
       stop();
       lpFired.current = true;

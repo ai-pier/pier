@@ -79,7 +79,15 @@ export function Sidebar({
     const onPointerLeave = () => scheduler.cancelPending();
 
     const onPointerDown = (event: PointerEvent) => {
-      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      if (
+        event.pointerType !== 'mouse' ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey ||
+        (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 760px)').matches)
+      ) {
         return;
       }
       if (!(event.target instanceof Element)) return;

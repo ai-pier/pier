@@ -1254,6 +1254,62 @@ for (const earlyCatalog of [true, false]) {
         { times: 1 },
       );
     }
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const patchedIds: string[] = [];
+      (window as unknown as { __pierCatalogPatchIds?: string[] }).__pierCatalogPatchIds =
+        patchedIds;
+      window.fetch = async (input, init) => {
+        const res = await origFetch(input, init);
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('/api/events') && res.body) {
+          const [appStream, spyStream] = res.body.tee();
+          void (async () => {
+            const reader = spyStream.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+            let eventName = '';
+            try {
+              for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buf += decoder.decode(value, { stream: true });
+                let nl = buf.indexOf('\n');
+                while (nl >= 0) {
+                  const line = buf.slice(0, nl).replace(/\r$/, '');
+                  buf = buf.slice(nl + 1);
+                  if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                  else if (line.startsWith('data:') && eventName === 'catalog.patch') {
+                    try {
+                      const payload = JSON.parse(line.slice(5)) as {
+                        changes?: Array<{ sessionId?: string }>;
+                      };
+                      for (const c of payload.changes ?? []) {
+                        if (c.sessionId) patchedIds.push(c.sessionId);
+                      }
+                    } catch {
+                      // ignore malformed partial frame
+                    }
+                  } else if (line === '') {
+                    eventName = '';
+                  }
+                  nl = buf.indexOf('\n');
+                }
+              }
+            } catch {
+              // stream closed on teardown
+            }
+          })();
+          return new Response(appStream, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers,
+          });
+        }
+        return res;
+      };
+    });
     await page.goto(`${base}/#token=${journal.token}&session=${standalone.sessionId}`);
     const independentRow = (id: string) =>
       page.locator(`.standalone-zone [data-session-id="${id}"]`);
@@ -1274,12 +1330,30 @@ for (const earlyCatalog of [true, false]) {
       }).observe(document.body, { childList: true, subtree: true, attributes: true });
       return seen;
     });
-    const catalog = page.waitForResponse(async (res) => {
-      if (new URL(res.url()).pathname !== '/api/sessions' || res.status() !== 200) return false;
-      return (await res.json()).sessions.some(
-        (s: { id: string }) => s.id !== standalone.sessionId && s.id !== lead.sessionId,
-      );
-    });
+    const waitForCatalogChild = () =>
+      Promise.race([
+        page
+          .waitForResponse(async (res) => {
+            if (new URL(res.url()).pathname !== '/api/sessions' || res.status() !== 200)
+              return false;
+            return (await res.json()).sessions.some(
+              (s: { id: string }) => s.id !== standalone.sessionId && s.id !== lead.sessionId,
+            );
+          })
+          .then(() => undefined),
+        page
+          .waitForFunction(
+            ({ sId, lId }) => {
+              const ids =
+                (window as unknown as { __pierCatalogPatchIds?: string[] }).__pierCatalogPatchIds ??
+                [];
+              return ids.some((id) => id !== sId && id !== lId);
+            },
+            { sId: standalone.sessionId, lId: lead.sessionId },
+          )
+          .then(() => undefined),
+      ]);
+    const catalog = waitForCatalogChild();
     hooks.beforeReceipt = async () => {
       hooks.beforeReceipt = undefined;
       const child = [...sessions.values()].at(-1)!.session;

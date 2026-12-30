@@ -540,6 +540,8 @@ test(
       assert.equal(v1State.cachedUrls.includes(bad), false, `${bad} must not be cached`);
     }
 
+    guard1.assertClean('e4-09-v1');
+    const preRestartConsoleCount = guard1.consoleErrors.length;
     await hub.close();
     hub = await startHub(webV2, fixedPort);
 
@@ -576,7 +578,13 @@ test(
     assert.equal(v2State.hasOld, false);
     assert.equal(v2State.hasNew, true);
     assert.equal(v2State.unrelatedBody, 'keep-me');
-    guard1.assertClean('e4-09-upgrade');
+    // Only transient reconnect errors from the intentional hub.close() -> startHub() downtime window are expected on page1.
+    const unexpectedUpgradeErrors = guard1.consoleErrors
+      .slice(preRestartConsoleCount)
+      .filter((msg) => !/net::ERR_(CONNECTION_REFUSED|FAILED|ABORTED)/.test(msg));
+    assert.deepEqual(guard1.pageErrors, [], '[e4-09-upgrade] uncaught page errors');
+    assert.deepEqual(guard1.server5xx, [], '[e4-09-upgrade] unexpected 5xx responses');
+    assert.deepEqual(unexpectedUpgradeErrors, [], '[e4-09-upgrade] unexpected console errors');
     await ctx1.close();
 
     await runQuadrants(

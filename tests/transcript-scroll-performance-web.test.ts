@@ -519,7 +519,16 @@ test(
       async lookup(id) {
         return catalogSessions.find((s) => s.nativeId === id) ?? { ...longSession };
       },
-      async read() {
+      async read(id) {
+        const matched = catalogSessions.find((s) => s.nativeId === id);
+        if (matched && matched.nativeId !== longSessionId) {
+          return {
+            session: { ...matched },
+            access: { mode: 'reply' },
+            turns: [],
+            messages: [],
+          };
+        }
         return {
           session: { ...longSession },
           access: { mode: 'reply' },
