@@ -1580,14 +1580,13 @@ test(
 
       const disposePlugin = mod.register(host);
       await new Promise((r) => setTimeout(r, 30));
-      // Trigger slow poll #2 (will later resolve with stale badge=9)
+      // Trigger slow poll #2 (after 1000ms catalogRevision debounce, will later resolve with stale badge=9)
       rev = 2;
       for (const fn of hostListeners) fn();
-      await new Promise((r) => setTimeout(r, 10));
-      // Trigger newer fast poll #3 (resolves immediately with badge=2)
-      rev = 3;
-      for (const fn of hostListeners) fn();
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 1060));
+      // Trigger newer fast fresh poll #3 via read_cursors event (bypasses single-flight & resolves with badge=2)
+      for (const fn of eventListeners) fn({ type: 'session.read_cursors.updated' });
+      await new Promise((r) => setTimeout(r, 180));
       const badgeBeforeSlowResolves = registeredView!.getBadgeCount();
       // Now resolve older slow poll #2 with stale badge=9 -> MUST be ignored by statusSeq guard!
       resolveSlowStatus(makeStatus(9));
@@ -1835,5 +1834,419 @@ test(
     assert.equal(openArg.standalone, true, 'P2-1: openNewSession should pass standalone: true');
     assert.equal(openArg.titleHint, '总览配置助手');
     assert.match(openArg.initialText ?? '', /pier-briefing/);
+  },
+);
+
+test(
+  'Track 105: Briefing Web per-client instant cache, parallel initial fetch, lazy drawer data, and zero duplicate /status polling',
+  { timeout: 60_000 },
+  async (t) => {
+    const { readFile } = await import('node:fs/promises');
+    const bundleSource = await readFile(resolve('plugins/briefing/dist/web/entry.js'), 'utf8');
+    const cssSource = await readFile(resolve('plugins/briefing/dist/web/style.css'), 'utf8');
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    page.setDefaultTimeout(8000);
+    await page.setContent(
+      `<!doctype html><html><head><style>${cssSource}</style></head><body><div id="mount-track105"></div></body></html>`,
+    );
+    await page.addScriptTag({
+      type: 'module',
+      content: `
+        const blob = new Blob([${JSON.stringify(bundleSource)}], { type: 'text/javascript' });
+        const url = URL.createObjectURL(blob);
+        window.__briefingMod = await import(url);
+        URL.revokeObjectURL(url);
+      `,
+    });
+    await page.waitForFunction(() =>
+      Boolean((window as unknown as { __briefingMod?: unknown }).__briefingMod),
+    );
+
+    const result = await page.evaluate(async () => {
+      const mod = (window as unknown as { __briefingMod: { register(h: unknown): () => void } })
+        .__briefingMod;
+      const nowIso = new Date().toISOString();
+      const makeStatus = (coordId: string) => ({
+        ownerId: 'admin',
+        overviewEnabled: true,
+        activeCoordinatorId: coordId,
+        counts: {
+          actionNeeded: 1,
+          review: 0,
+          filtered: 0,
+          autoHandled: 0,
+          done: 0,
+          snoozed: 0,
+          pendingTriage: 0,
+          urgent: 1,
+          failed: 0,
+          digest: 0,
+          actionable: 1,
+        },
+        deterministicCounts: {
+          actionNeeded: 0,
+          review: 0,
+          filtered: 0,
+          autoHandled: 0,
+          done: 0,
+          snoozed: 0,
+          pendingTriage: 0,
+          urgent: 0,
+          failed: 0,
+          digest: 0,
+          actionable: 0,
+        },
+        config: {
+          ownerId: 'admin',
+          enabled: true,
+          deterministicOnly: false,
+          defaultPrompt: '',
+          debounceSeconds: 10,
+          maxWaitSeconds: 30,
+          maxBatchSize: 10,
+          allowAutoReply: false,
+          morningEnabled: false,
+          morningTime: '09:30',
+          eveningEnabled: false,
+          eveningTime: '21:30',
+          timezone: 'UTC',
+          notifyDigestEnabled: false,
+          updatedAt: nowIso,
+        },
+        digest: {
+          ownerId: 'admin',
+          status: 'idle',
+          consecutiveFailures: 0,
+          pendingBufferCount: 0,
+          updatedAt: nowIso,
+        },
+        queue: {
+          state: 'idle',
+          queuedCount: 0,
+          processingCount: 0,
+          failedCount: 0,
+          debounceSeconds: 10,
+          maxWaitSeconds: 30,
+          maxBatchSize: 10,
+        },
+        coordinators: [
+          {
+            id: coordId,
+            ownerId: 'admin',
+            name: '主总控',
+            enabled: true,
+            scope: { kind: 'all' },
+            coordinatorSessionId: 'coord-sess-1',
+            deterministicOnly: false,
+            debounceSeconds: 10,
+            maxWaitSeconds: 30,
+            maxBatchSize: 10,
+            allowAutoReply: false,
+            morningEnabled: false,
+            morningTime: '09:30',
+            eveningEnabled: false,
+            eveningTime: '21:30',
+            timezone: 'UTC',
+            notifyDigestEnabled: false,
+            defaultPrompt: '',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            digest: {
+              ownerId: 'admin',
+              status: 'idle',
+              consecutiveFailures: 0,
+              pendingBufferCount: 0,
+              updatedAt: nowIso,
+            },
+            queue: {
+              state: 'idle',
+              queuedCount: 0,
+              processingCount: 0,
+              failedCount: 0,
+              debounceSeconds: 10,
+              maxWaitSeconds: 30,
+              maxBatchSize: 10,
+            },
+            counts: {
+              actionNeeded: 1,
+              review: 0,
+              filtered: 0,
+              autoHandled: 0,
+              done: 0,
+              snoozed: 0,
+              pendingTriage: 0,
+              urgent: 1,
+              failed: 0,
+              digest: 0,
+              actionable: 1,
+            },
+          },
+        ],
+        onboardingHint: {
+          shouldShow: false,
+          dismissed: false,
+          waitingCount: 0,
+          waitingSessionCount: 0,
+          oldestWaitingMs: 0,
+          thresholdMs: 1000,
+        },
+        availableGroups: [],
+        hasTopologyProvider: true,
+        defaultPromptTemplate: '',
+      });
+
+      const makeItem = (id: string, title: string) => ({
+        id,
+        ownerId: 'admin',
+        coordinatorId: 'coord-a',
+        dedupeKey: id,
+        sessionId: 'sess-1',
+        sessionTitle: 'Session 1',
+        source: 'collector',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        reason: 'turn.completed',
+        title,
+        summary: 'Summary text',
+        status: 'open',
+        triageStatus: 'triaged',
+        suggestedOptions: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      const requestLog: string[] = [];
+      let statusHoldResolve: (() => void) | undefined;
+      const releaseHeldStatus = () => {
+        const fn = statusHoldResolve;
+        statusHoldResolve = undefined;
+        fn?.();
+      };
+      let holdNextStatus = false;
+      let itemsIssuedWhileStatusPending = false;
+      let statusInFlight = false;
+      let statusCallsDuringViewMounted = 0;
+      let countingMountedStatus = false;
+
+      const clientA = {
+        async request(path: string) {
+          requestLog.push(path);
+          if (path.includes('/status')) {
+            if (countingMountedStatus) statusCallsDuringViewMounted += 1;
+            statusInFlight = true;
+            if (holdNextStatus) {
+              holdNextStatus = false;
+              await new Promise<void>((resolve) => {
+                statusHoldResolve = resolve;
+              });
+            }
+            statusInFlight = false;
+            return makeStatus('coord-a');
+          }
+          if (path.includes('/items')) {
+            if (statusInFlight) itemsIssuedWhileStatusPending = true;
+            return { items: [makeItem('item-a1', 'Cached Item From Client A')] };
+          }
+          if (path.includes('/rules')) {
+            return { rules: [] };
+          }
+          if (path.includes('/memories')) {
+            return { memories: [] };
+          }
+          if (path.includes('/audits')) {
+            return { audits: [] };
+          }
+          return {};
+        },
+      };
+
+      const clientB = {
+        async request(path: string) {
+          if (path.includes('/status')) {
+            // Keep slow so we can inspect initial render before network finishes
+            await new Promise((r) => setTimeout(r, 80));
+            return makeStatus('coord-b');
+          }
+          if (path.includes('/items')) {
+            await new Promise((r) => setTimeout(r, 80));
+            return { items: [makeItem('item-b1', 'Fresh Item From Client B')] };
+          }
+          return { rules: [], memories: [], audits: [] };
+        },
+      };
+
+      const listeners = new Set<() => void>();
+      let rev = 1;
+      let registeredView: {
+        mount(el: HTMLElement, ctx: unknown): { dispose(): void };
+      } | null = null;
+
+      const host = {
+        request: clientA.request,
+        getState: () => ({
+          sessions: [],
+          runtimes: [],
+          devices: [],
+          principalRole: 'admin',
+          catalogRevision: rev,
+        }),
+        subscribe(fn: () => void) {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        selectSession() {},
+        refreshCatalog() {},
+        invalidate() {},
+        invalidateSidePaneTabs() {},
+        registerSlot: () => () => {},
+        registerSidePaneTab: () => () => {},
+        openSidePaneTab() {},
+        registerWorkspaceView(v: typeof registeredView) {
+          registeredView = v;
+          return () => {};
+        },
+        openWorkspaceView() {},
+        registerCommand: () => () => {},
+        appendComposerContext: async () => {},
+      };
+
+      const disposePlugin = mod.register(host);
+      await new Promise((r) => setTimeout(r, 30));
+
+      // 1) Initial mount: /status and /items must fire in parallel, and 0 calls to /rules, /memories, /audits
+      requestLog.length = 0;
+      holdNextStatus = true;
+      const container = document.getElementById('mount-track105')!;
+      const mounted1 = registeredView!.mount(container, {
+        client: clientA,
+        locale: 'zh',
+        theme: 'light',
+        selectSession() {},
+        openSidePaneTab() {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const parallelObserved = itemsIssuedWhileStatusPending;
+      releaseHeldStatus();
+      await new Promise((r) => setTimeout(r, 50));
+
+      const initialAuxCalls = requestLog.filter(
+        (u) => u.includes('/rules') || u.includes('/memories') || u.includes('/audits'),
+      ).length;
+      const renderedFirstMount = container.textContent ?? '';
+
+      // 2) Open config drawer -> lazy-load /rules, /memories, /audits
+      const configBtn = container.querySelector(
+        '[data-testid="briefing-config-btn"]',
+      ) as HTMLButtonElement | null;
+      configBtn?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      const auxCallsAfterDrawerOpen = requestLog.filter(
+        (u) => u.includes('/rules') || u.includes('/memories') || u.includes('/audits'),
+      ).length;
+
+      // 3) Burst 4 catalogRevision updates while mounted -> entry.tsx must NOT issue duplicate /status;
+      //    BriefingView debounces into a single refresh after 500ms.
+      statusCallsDuringViewMounted = 0;
+      countingMountedStatus = true;
+      for (let i = 0; i < 4; i += 1) {
+        rev += 1;
+        for (const fn of listeners) fn();
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      await new Promise((r) => setTimeout(r, 700));
+      const statusCallsForBurst = statusCallsDuringViewMounted;
+      countingMountedStatus = false;
+
+      // 4) Unmount & remount with same clientA while /status is held -> 0ms instant cached render, NO loading state!
+      mounted1.dispose();
+      await new Promise((r) => setTimeout(r, 30));
+      holdNextStatus = true;
+      const mounted2 = registeredView!.mount(container, {
+        client: clientA,
+        locale: 'zh',
+        theme: 'dark',
+        selectSession() {},
+        openSidePaneTab() {},
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const instantRemountText = container.textContent ?? '';
+      releaseHeldStatus();
+      await new Promise((r) => setTimeout(r, 40));
+      mounted2.dispose();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // 5) Mount with a different clientB -> cache must be isolated (must NOT show Client A's item!)
+      const mountedB = registeredView!.mount(container, {
+        client: clientB,
+        locale: 'zh',
+        theme: 'light',
+        selectSession() {},
+        openSidePaneTab() {},
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const isolatedClientBInitialText = container.textContent ?? '';
+      await new Promise((r) => setTimeout(r, 260));
+      const isolatedClientBLoadedText = container.textContent ?? '';
+
+      mountedB.dispose();
+      disposePlugin();
+
+      return {
+        parallelObserved,
+        initialAuxCalls,
+        auxCallsAfterDrawerOpen,
+        renderedFirstMount,
+        statusCallsForBurst,
+        instantRemountText,
+        isolatedClientBInitialText,
+        isolatedClientBLoadedText,
+      };
+    });
+
+    assert.equal(
+      result.parallelObserved,
+      true,
+      'Track 105: /items must be dispatched in parallel while /status is still in flight',
+    );
+    assert.equal(
+      result.initialAuxCalls,
+      0,
+      'Track 105: Initial render must make 0 requests to /rules, /memories, or /audits',
+    );
+    assert.ok(
+      result.auxCallsAfterDrawerOpen >= 1,
+      'Track 105: Opening config drawer must lazy-load /rules, /memories, /audits on demand',
+    );
+    assert.match(result.renderedFirstMount, /Cached Item From Client A/);
+    assert.equal(
+      result.statusCallsForBurst,
+      1,
+      `Track 105: Burst of 4 catalogRevision updates while mounted must coalesce into 1 /status call (no duplicate entry.tsx poll), got ${result.statusCallsForBurst}`,
+    );
+    assert.match(
+      result.instantRemountText,
+      /Cached Item From Client A/,
+      'Track 105: Remounting BriefingView with same client must render cached items immediately at 0ms',
+    );
+    assert.doesNotMatch(
+      result.instantRemountText,
+      /加载中/,
+      'Track 105: Remounting with cached snapshot must NOT show loading placeholder',
+    );
+    assert.doesNotMatch(
+      result.isolatedClientBInitialText,
+      /Cached Item From Client A/,
+      'Track 105: Per-client WeakMap cache must NOT leak Client A items into Client B',
+    );
+    assert.match(result.isolatedClientBLoadedText, /Fresh Item From Client B/);
+
+    // Verify 390px mobile viewport has no horizontal overflow
+    await page.setViewportSize({ width: 390, height: 844 });
+    await assertNoHorizontalOverflow(page, 'Track 105 mobile 390px');
   },
 );

@@ -1,4 +1,5 @@
 import { loadSettlementInputsPostgres } from './store-delegation-settlement.ts';
+import { readTopologySnapshotPostgres, type MatterTopologySnapshot } from './store-topology.ts';
 import {
   intakeSQL,
   coordinatorValues,
@@ -1260,6 +1261,11 @@ export class PostgresMattersStore
       snapshot.memoryCounts = await this.memory.countByMatter();
     }
     return snapshot;
+  }
+
+  async readTopologySnapshot(): Promise<MatterTopologySnapshot> {
+    this.ensureOpen();
+    return readTopologySnapshotPostgres(this.db, this.tables);
   }
 
   async loadSettlementInputsForSessions(sessionIds: readonly string[]) {

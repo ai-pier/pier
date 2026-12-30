@@ -132,10 +132,11 @@ export async function listScopedBriefingItems(
 ): Promise<BriefingItem[]> {
   await deps.store.wakeSnoozedItems(ownerId, new Date().toISOString());
 
-  const visible = await deps.host.listSessionsForRequest(request);
   const principal = deps.host.getRequestPrincipal(request);
   const visibleSessionIds =
-    principal?.role === 'user' ? visible.sessions.map((s) => s.id) : undefined;
+    principal?.role === 'user'
+      ? (await deps.host.listSessionsForRequest(request)).sessions.map((s) => s.id)
+      : undefined;
 
   let coordinatorIds: string[] | undefined;
   if (query.coordinatorId) {

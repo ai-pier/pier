@@ -3,6 +3,7 @@ import {
   settleDelegationChildInSqliteTx,
   UNASSIGN_CANCEL_DEFAULT_SUMMARY,
 } from './store-delegation-settlement.ts';
+import { readTopologySnapshotSqlite, type MatterTopologySnapshot } from './store-topology.ts';
 import {
   intakeSQL,
   coordinatorColumns,
@@ -3068,6 +3069,10 @@ export class MattersStore {
       globalMemoryCount: countActiveGlobalMemoriesSqlite(this.db),
       globalMemoryRevision: this.getGlobalMemoryRevision(),
     };
+  }
+
+  readTopologySnapshot(): MatterTopologySnapshot {
+    return readTopologySnapshotSqlite(this.db);
   }
 
   loadSettlementInputsForSessions(sessionIds: readonly string[]) {

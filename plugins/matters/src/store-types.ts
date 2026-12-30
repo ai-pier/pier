@@ -583,6 +583,7 @@ export interface MattersStoreLike {
   ): MaybePromise<GlobalMemorySyncState>;
   workspaceSnapshot(): MaybePromise<MatterWorkspaceSnapshot>;
   compactWorkspaceSnapshot?(): MaybePromise<MatterWorkspaceSnapshot>;
+  readTopologySnapshot?(): MaybePromise<import('./store-topology.ts').MatterTopologySnapshot>;
   /**
    * Targeted O(k) read of focused bindings, active matters, and child delegations for a specific
    * candidate session set (used by attention filtering to avoid full workspace scans).

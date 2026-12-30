@@ -76,20 +76,22 @@ export function BriefingView({
   const isMobile = useIsMobileWidth();
 
   const [activeTab, setActiveTab] = useState<InboxTab>('pending');
+  const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
+  const [configOpen, setConfigOpen] = useState(false);
+  const [assistOpen, setAssistOpen] = useState(false);
+  const [teachItem, setTeachItem] = useState<BriefingItem | null>(null);
+  const auxiliaryOpen = configOpen || assistOpen || teachItem !== null;
+
   const inbox = useBriefingInbox({
     client,
     isEn,
     activeTab,
+    auxiliaryOpen,
     catalogRevision,
     onEvent,
     onBadgeCountChange,
     onStatusChange,
   });
-
-  const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
-  const [configOpen, setConfigOpen] = useState(false);
-  const [assistOpen, setAssistOpen] = useState(false);
-  const [teachItem, setTeachItem] = useState<BriefingItem | null>(null);
   const [mobileReplyItem, setMobileReplyItem] = useState<BriefingItem | null>(null);
   const [mobileReplyDrafts, setMobileReplyDrafts] = useState<Record<string, string>>({});
   const mobileReplyDraftsRef = useRef<Record<string, string>>({});
@@ -106,11 +108,15 @@ export function BriefingView({
   );
   const targetDeviceId = createTarget.canCreate ? createTarget.deviceId : undefined;
 
+  const showUnboundBanner = !inbox.loading && !inbox.activeCoordinator?.coordinatorSessionId;
+  const needsRemoteRuntimes = Boolean(targetDeviceId) && (showUnboundBanner || editorMode !== null);
+
   useEffect(() => {
     if (!targetDeviceId) {
       setRemoteRuntimesState(null);
       return;
     }
+    if (!needsRemoteRuntimes) return;
     let cancelled = false;
     void client
       .request<RuntimeSource[]>(`/api/runtimes?deviceId=${encodeURIComponent(targetDeviceId)}`)
@@ -132,7 +138,7 @@ export function BriefingView({
     return () => {
       cancelled = true;
     };
-  }, [client, targetDeviceId, catalogRevision]);
+  }, [client, targetDeviceId, needsRemoteRuntimes]);
 
   const targetRuntimes = useMemo<readonly RuntimeSource[]>(() => {
     if (!targetDeviceId) return runtimes;
@@ -248,7 +254,6 @@ export function BriefingView({
       maxWaitSeconds: 30,
       maxBatchSize: 10,
     };
-  const showUnboundBanner = !inbox.loading && !inbox.activeCoordinator?.coordinatorSessionId;
 
   const stateSummary = useMemo(
     () =>
