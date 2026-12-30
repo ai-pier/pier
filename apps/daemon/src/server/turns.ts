@@ -11,6 +11,7 @@ import {
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
 import { params, sessionWaitSchema } from './schemas.ts';
+import { SessionPermissionModeQueue } from './permission-mode-queue.ts';
 import { resolvePreClaimOwner } from './pre-claim-inflight.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
@@ -29,6 +30,7 @@ export function registerTurnRoutes(
     authorizePrincipalSession,
   }: ServerContext,
 ) {
+  const permissionModeQueue = new SessionPermissionModeQueue();
   api.post<{ Params: { id: string }; Body: { turnId: string; requestId: string } }>(
     '/sessions/:id/interrupt',
     {
@@ -147,22 +149,60 @@ export function registerTurnRoutes(
     },
     async (req) => {
       const { mode } = req.body;
-      const lock = await journal.sessionPermissionLock(req.params.id);
-      if (lock && !isPermissionModeWithinCeiling(mode, lock.maxPermissionMode)) {
-        throw new PierError(
-          'permission_locked',
-          '该会话已锁定权限上限，不能切换到更高权限模式。',
-          403,
+      const sessionId = req.params.id;
+      const result = await permissionModeQueue.run(sessionId, async () => {
+        const lock = await journal.sessionPermissionLock(sessionId);
+        if (lock && !isPermissionModeWithinCeiling(mode, lock.maxPermissionMode)) {
+          throw new PierError(
+            'permission_locked',
+            '该会话已锁定权限上限，不能切换到更高权限模式。',
+            403,
+          );
+        }
+        const applied = await service.setSessionPermissionMode(sessionId, mode);
+        const postLock = await journal.sessionPermissionLock(sessionId);
+        if (
+          postLock &&
+          !isPermissionModeWithinCeiling(applied.permissionMode, postLock.maxPermissionMode)
+        ) {
+          throw new PierError(
+            'permission_locked',
+            '该会话已锁定权限上限，不能切换到更高权限模式。',
+            403,
+          );
+        }
+        const currentPref = await journal.sessionPermissionPreference(sessionId);
+        let persisted = await journal.rememberSessionPermissionMode(
+          sessionId,
+          applied.permissionMode,
+          { expectedRevision: currentPref.revision },
         );
-      }
-      const result = await service.setSessionPermissionMode(req.params.id, mode);
-      await journal.rememberSessionPermissionMode(req.params.id, result.permissionMode);
+        if (!persisted) {
+          const latestPref = await journal.sessionPermissionPreference(sessionId);
+          persisted = await journal.rememberSessionPermissionMode(
+            sessionId,
+            applied.permissionMode,
+            { expectedRevision: latestPref.revision },
+          );
+          if (!persisted) {
+            req.log.warn(
+              {
+                session: sessionId,
+                appliedMode: applied.permissionMode,
+                revision: latestPref.revision,
+              },
+              'pier.permission_mode.persist_skipped',
+            );
+          }
+        }
+        return applied;
+      });
       try {
-        await events.publishHints(new Map([[req.params.id, 'session']]));
+        await events.publishHints(new Map([[sessionId, 'session']]));
       } catch (err) {
         req.log.warn(
           {
-            session: req.params.id,
+            session: sessionId,
             code: err instanceof PierError ? err.code : 'hint_publish_failed',
           },
           'pier.permission_mode.hint_failed',

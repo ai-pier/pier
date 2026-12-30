@@ -1,4 +1,4 @@
-import type { MutableRefObject } from 'react';
+import { useCallback, type MutableRefObject } from 'react';
 import type { QueryClient } from '@tanstack/react-query';
 import {
   appendAttachmentsToText,
@@ -12,17 +12,24 @@ import { discardImages, type DraftImage } from './draft-images.ts';
 import type { PersistedDraftAttachment } from './draft-attachments.ts';
 import { getDraftStorageNamespace, navigate, type FailedSendRecord } from './environment.ts';
 import {
+  clearPendingCreationIfOwned,
   dispatchNewSessionCreation,
   finalizeHomeCreationSuccess,
   persistHomeCreationFailure,
   rememberCreatedSessionDefaults,
   resolveCreationExecutionOptions,
+  savePendingCreationIfOwned,
   stageHomeCreationSubmission,
   type CreatedSessionHandoff,
   type CreationDraftOwnership,
   type PendingCreation,
 } from './new-session-draft.ts';
-import { readModelCatalog } from './model-catalog-cache.ts';
+import { loadModelCatalog } from './model-catalog-cache.ts';
+import {
+  EMPTY_EXPLICIT_MODEL_SELECTION,
+  type ExplicitModelSelection,
+} from './create-model-settings.ts';
+import { validateTargetModelSubmission } from './target-model-settings.ts';
 import {
   resolveUnknownNewSessionRetry,
   shouldInvalidateRuntimesOnCreateError,
@@ -190,6 +197,8 @@ export async function executeNewSessionSubmit(input: {
   proxyModel: string;
   providerDefaultModel?: string;
   modelSettings?: ReplySettings;
+  explicitModelSelection?: ExplicitModelSelection;
+  canListModels?: boolean;
   sourceSessionId?: string;
   lineageKind?: 'fork' | 'switch-runtime';
   recordPreset?: (requestId: string) => void;
@@ -215,6 +224,8 @@ export async function executeNewSessionSubmit(input: {
     proxyModel,
     providerDefaultModel,
     modelSettings,
+    explicitModelSelection = EMPTY_EXPLICIT_MODEL_SELECTION,
+    canListModels,
     sourceSessionId,
     lineageKind,
     recordPreset,
@@ -252,6 +263,7 @@ export async function executeNewSessionSubmit(input: {
     updatedAt: submitDraftUpdatedAt,
     permissionMode: effectivePermissionMode,
     modelSettings,
+    explicitModelSelection,
     providerId: activeProviderId,
     proxyModel,
     pierMcp: effectivePierMcp,
@@ -259,24 +271,59 @@ export async function executeNewSessionSubmit(input: {
     pluginData,
   };
   try {
+    const rawCandidateModelSettings: ReplySettings | undefined = usingProxy
+      ? {
+          ...(proxyModel.trim() && { model: proxyModel.trim() }),
+          ...(modelSettings?.effort && { effort: modelSettings.effort }),
+          ...(modelSettings?.serviceTier && { serviceTier: modelSettings.serviceTier }),
+        }
+      : modelSettings;
+    const validatedModel = await validateTargetModelSubmission({
+      settings: rawCandidateModelSettings,
+      provider: { id: activeProviderId, defaultModel: providerDefaultModel },
+      allowModelFallback: !explicitModelSelection.model,
+      explicit: explicitModelSelection,
+      canListModels,
+      isEn: locale === 'en',
+      loadCatalog: () =>
+        loadModelCatalog(completion.cache, {
+          client,
+          deviceId: deviceId || undefined,
+          agent,
+          providerId: activeProviderId,
+          cwd: submitCwd,
+          proxy: Boolean(usingProxy),
+        }),
+    });
+    if (getDraftStorageNamespace() !== submitNamespace) return;
+    const validatedModelSettings: ReplySettings | undefined = usingProxy
+      ? validatedModel.effort || validatedModel.serviceTier
+        ? {
+            ...(validatedModel.effort && { effort: validatedModel.effort }),
+            ...(validatedModel.serviceTier && { serviceTier: validatedModel.serviceTier }),
+          }
+        : undefined
+      : validatedModel.model || validatedModel.effort || validatedModel.serviceTier
+        ? {
+            ...(validatedModel.model && { model: validatedModel.model }),
+            ...(validatedModel.effort && { effort: validatedModel.effort }),
+            ...(validatedModel.serviceTier && { serviceTier: validatedModel.serviceTier }),
+          }
+        : undefined;
+    const validatedProxyModel = usingProxy ? (validatedModel.model ?? '') : proxyModel;
+
     completion.pendingRef.current = creationSnapshot;
     if (persistHomeDraft) {
       stageHomeCreationSubmission(pendingKey, homeDraftId, creationSnapshot);
     }
-    const cachedCatalog = readModelCatalog({
-      client,
-      deviceId: deviceId || undefined,
-      agent,
-      providerId: activeProviderId,
-    });
     const { effectiveSettings, localMcpAccess, remoteMcpAccess } = resolveCreationExecutionOptions({
       usingProxy: Boolean(usingProxy),
       defaultCompatibleProvider,
       activeProviderId,
-      proxyModel,
+      proxyModel: validatedProxyModel,
       providerDefaultModel,
-      catalog: cachedCatalog,
-      modelSettings,
+      modelSettings: validatedModelSettings,
+      explicitModelSelection,
       effectivePermissionMode,
       effectivePierMcp,
     });
@@ -427,4 +474,73 @@ export async function runNewSessionFailedRetry(input: {
     setBusy(false);
   }
   if (shouldSubmitFresh) await submit(options);
+}
+
+export function usePendingCreationReset(input: {
+  pendingKey: string;
+  isSeededEntry: boolean;
+  mountedNamespaceRef: MutableRefObject<string>;
+  pendingRef: MutableRefObject<PendingCreation | undefined>;
+  requestRef: MutableRefObject<string>;
+  draftVersionRef: MutableRefObject<string>;
+  setFailedSend: (value: FailedSendRecord | undefined) => void;
+  setUnknownCreationVerified: (value: boolean) => void;
+}) {
+  const {
+    pendingKey,
+    isSeededEntry,
+    mountedNamespaceRef,
+    pendingRef,
+    requestRef,
+    draftVersionRef,
+    setFailedSend,
+    setUnknownCreationVerified,
+  } = input;
+  const changed = useCallback(() => {
+    const ownedPending = pendingRef.current;
+    requestRef.current = crypto.randomUUID();
+    draftVersionRef.current = crypto.randomUUID();
+    pendingRef.current = undefined;
+    if (ownedPending && !isSeededEntry) {
+      clearPendingCreationIfOwned(pendingKey, {
+        requestId: ownedPending.requestId,
+        draftVersion: ownedPending.draftVersion,
+        storageNamespace: mountedNamespaceRef.current,
+      });
+    }
+    setFailedSend(undefined);
+    setUnknownCreationVerified(false);
+  }, [
+    pendingKey,
+    isSeededEntry,
+    mountedNamespaceRef,
+    pendingRef,
+    requestRef,
+    draftVersionRef,
+    setFailedSend,
+    setUnknownCreationVerified,
+  ]);
+  const dismissFailedSend = useCallback(() => {
+    setFailedSend(undefined);
+    setUnknownCreationVerified(false);
+    if (pendingRef.current) {
+      const owned = pendingRef.current;
+      pendingRef.current = { ...owned, failedSend: undefined };
+      if (!isSeededEntry) {
+        savePendingCreationIfOwned(pendingKey, pendingRef.current, {
+          requestId: owned.requestId,
+          draftVersion: owned.draftVersion,
+          storageNamespace: mountedNamespaceRef.current,
+        });
+      }
+    }
+  }, [
+    pendingKey,
+    isSeededEntry,
+    mountedNamespaceRef,
+    pendingRef,
+    setFailedSend,
+    setUnknownCreationVerified,
+  ]);
+  return { changed, dismissFailedSend };
 }

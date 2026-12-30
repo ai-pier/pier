@@ -6,11 +6,7 @@ import { EMPTY_REQUEST_ENVELOPE } from './draft-schema.ts';
 import { loadDraft } from './environment.ts';
 import { buildModelSettings, SETTINGS_CONFLICT_CODE } from './reply-submission.ts';
 import type { ComposerForkPlan } from './useComposerFork.ts';
-import {
-  bumpPermissionSwitchEpoch,
-  clearDraftPermissionMode,
-  useLivePermissionSwitch,
-} from './useLivePermissionSwitch.ts';
+import { bumpPermissionSwitchEpoch, useLivePermissionSwitch } from './useLivePermissionSwitch.ts';
 
 export function useComposerSettingsControls({
   id,
@@ -85,11 +81,6 @@ export function useComposerSettingsControls({
         return;
       }
       if (permissionMode && canHotSwitch) {
-        if (permissionMode === replySelection?.permissionMode) {
-          bumpPermissionSwitchEpoch(id);
-          clearDraftPermissionMode(id);
-          return;
-        }
         applyLive(permissionMode);
         return;
       }
@@ -105,7 +96,7 @@ export function useComposerSettingsControls({
         ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
       });
     },
-    [id, pendingFork, setPendingFork, clearError, canHotSwitch, applyLive, replySelection],
+    [id, pendingFork, setPendingFork, clearError, canHotSwitch, applyLive],
   );
 
   return { livePermission, changeModel, changePermission };

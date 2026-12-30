@@ -120,6 +120,7 @@ async function createCatalogFixture(t: TestContext) {
   let channelBRemovedLegacy = false;
   let channelBRefreshCount = 0;
   let tierMode: TierMode = 'full';
+  let nativeTiered = false;
 
   const tierModels = () => {
     if (tierMode === 'revoke-ultrafast') {
@@ -337,11 +338,18 @@ async function createCatalogFixture(t: TestContext) {
         forkRequiresPrompt: opts.forkRequiresPrompt,
       };
     },
-    createModels: async () => ({
-      controls: { model: true, effort: true, serviceTier: true },
-      current: { model: 'native-m1' },
-      models: [{ id: 'native-m1', name: 'Native M1', isDefault: true, efforts: [] }],
-    }),
+    createModels: async () =>
+      nativeTiered
+        ? {
+            controls: { model: true, effort: true, serviceTier: true },
+            current: { model: 'model-tier' },
+            models: tierModels(),
+          }
+        : {
+            controls: { model: true, effort: true, serviceTier: true },
+            current: { model: 'native-m1' },
+            models: [{ id: 'native-m1', name: 'Native M1', isDefault: true, efforts: [] }],
+          },
     replyModels: async () => ({
       controls: { model: true, effort: true, serviceTier: true },
       current: { model: 'native-m1' },
@@ -554,6 +562,9 @@ async function createCatalogFixture(t: TestContext) {
     },
     setTierMode: (m: TierMode) => {
       tierMode = m;
+    },
+    setNativeTiered: (v: boolean) => {
+      nativeTiered = v;
     },
     invalidateTierCache: () => {
       hubProviders.notifyProvidersChanged('proxy-tier');
@@ -960,5 +971,171 @@ test(
     await openMobileCompose(page);
     await assertCleanLayout(page, 'E1-06-mobile', errors);
     await context.close();
+  },
+);
+
+test(
+  'E1-07 (P1-12): Create preserves explicit model/effort/serviceTier across catalog hot-refresh revocation and fails closed with draft preserved and 0 writes',
+  { timeout: 120_000 },
+  async (t) => {
+    const fx = await createCatalogFixture(t);
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    t.after(() => context.close());
+
+    // 1. Proxy Create: select explicit model + effort ('high') + serviceTier ('ultrafast') -> hot-refresh revoking ultrafast
+    await page.goto(`${fx.address}/`);
+    await page.getByTestId('new-session-exec-trigger').waitFor({ state: 'visible' });
+    await page.getByTestId('new-session-exec-trigger').click();
+    const panel = page.getByTestId('execution-panel');
+    await panel.waitFor({ state: 'visible' });
+    await panel.getByTestId('provider-option-proxy-tier').click();
+    await panel.getByRole('button', { name: 'Model Tier', exact: true }).click();
+    await panel.getByRole('button', { name: '高', exact: true }).click();
+    await panel.getByTestId('exec-service-tier-ultrafast').click();
+
+    fx.setTierMode('revoke-ultrafast');
+    fx.invalidateTierCache();
+    await panel.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+
+    // Must NOT silently downgrade or erase explicit ultrafast on hot refresh
+    assert.equal(
+      await panel.getByTestId('exec-service-tier-default').getAttribute('aria-pressed'),
+      'false',
+      'hot refresh MUST NOT silently reset explicit ultrafast back to Default',
+    );
+    assert.equal(
+      await panel.getByTestId('exec-service-tier-fast').getAttribute('aria-pressed'),
+      'false',
+      'hot refresh MUST NOT silently downgrade explicit ultrafast to fast',
+    );
+
+    await page.keyboard.press('Escape');
+    const promptText = 'Create draft must survive revoked ultrafast';
+    await page.getByTestId('home-prompt').click();
+    await page.keyboard.type(promptText);
+
+    const createdBeforeUltrafast = fx.created.length;
+    await page.getByTestId('home-send').click();
+    const alertBanner = page.getByTestId('failed-send-banner');
+    await alertBanner.waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeUltrafast,
+      'Create MUST fail closed with 0 backend writes when explicit serviceTier is revoked',
+    );
+    const alertMsg = (await alertBanner.textContent()) ?? '';
+    assert.match(alertMsg, /ultrafast|速度档位|Speed tier/i);
+    assert.ok(
+      ((await page.getByTestId('home-prompt').textContent()) ?? '').includes(promptText),
+      'Create draft text must remain intact after validation block',
+    );
+
+    // Retrying without changing the revoked explicit parameter MUST remain blocked with 0 writes
+    await page.getByTestId('failed-send-retry').click();
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeUltrafast,
+      'Create retry MUST still fail closed with 0 writes while revoked tier is selected',
+    );
+
+    // Switching explicitly to supported 'fast' clears the block and creates cleanly
+    await page.getByTestId('new-session-exec-trigger').click();
+    await panel.getByTestId('exec-service-tier-fast').click();
+    await page.keyboard.press('Escape');
+    const [okReq, okRes] = await Promise.all([
+      page.waitForRequest((r) => isSessionCreateRequest(r)),
+      page.waitForResponse((r) => isSessionCreateRequest(r.request())),
+      page.getByTestId('home-send').click(),
+    ]);
+    assert.equal(okRes.status(), 200);
+    assert.deepEqual(extractCreateBody<{ settings?: ReplySettings }>(okReq).settings, {
+      provider: 'proxy-tier',
+      model: 'model-tier',
+      effort: 'high',
+      serviceTier: 'fast',
+    });
+    assert.equal(fx.created.length, createdBeforeUltrafast + 1);
+
+    // 2. Proxy Create: revoke explicit effort ('high') via hot refresh -> block with 0 writes
+    fx.setTierMode('full');
+    fx.invalidateTierCache();
+    await page.goto(`${fx.address}/`);
+    await page.getByTestId('new-session-exec-trigger').waitFor({ state: 'visible' });
+    await page.getByTestId('new-session-exec-trigger').click();
+    await panel.waitFor({ state: 'visible' });
+    await panel.getByTestId('provider-option-proxy-tier').click();
+    await panel.getByRole('button', { name: 'Model Tier', exact: true }).click();
+    await panel.getByRole('button', { name: '高', exact: true }).click();
+    await panel.getByTestId('exec-service-tier-ultrafast').click();
+
+    fx.setTierMode('revoke-high-effort');
+    fx.invalidateTierCache();
+    await panel.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+    const effortPrompt = 'Create draft must survive revoked high effort';
+    await page.getByTestId('home-prompt').click();
+    await page.keyboard.type(effortPrompt);
+
+    const createdBeforeEffort = fx.created.length;
+    await page.getByTestId('home-send').click();
+    await page.getByTestId('failed-send-banner').waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeEffort,
+      'Create MUST fail closed with 0 writes when explicit effort is revoked',
+    );
+    assert.ok(((await page.getByTestId('home-prompt').textContent()) ?? '').includes(effortPrompt));
+
+    // 3. Native Create: explicit model + effort + ultrafast -> hot-refresh revoking ultrafast -> block with 0 writes
+    fx.setNativeTiered(true);
+    fx.setTierMode('full');
+    fx.invalidateTierCache();
+    await page.goto(`${fx.address}/`);
+    await page.getByTestId('new-session-exec-trigger').waitFor({ state: 'visible' });
+    await page.getByTestId('new-session-exec-trigger').click();
+    await panel.waitFor({ state: 'visible' });
+    await panel.getByTestId('provider-option-native').click();
+    await panel.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await panel.getByRole('button', { name: 'Model Tier', exact: true }).click();
+    await panel.getByRole('button', { name: '高', exact: true }).click();
+    await panel.getByTestId('exec-service-tier-ultrafast').click();
+
+    fx.setTierMode('revoke-ultrafast');
+    await panel.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+    const nativePrompt = 'Native create draft survives revoked ultrafast';
+    await page.getByTestId('home-prompt').click();
+    await page.keyboard.type(nativePrompt);
+
+    const createdBeforeNative = fx.created.length;
+    await page.getByTestId('home-send').click();
+    await page.getByTestId('failed-send-banner').waitFor({ state: 'visible', timeout: 8_000 });
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeNative,
+      'Native Create MUST fail closed with 0 writes when explicit ultrafast is revoked',
+    );
+    assert.ok(((await page.getByTestId('home-prompt').textContent()) ?? '').includes(nativePrompt));
+
+    await assertCleanLayout(page, 'E1-07', errors);
   },
 );

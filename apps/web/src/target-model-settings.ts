@@ -65,25 +65,33 @@ export function describeDroppedServiceTierNotice(input: {
     : `模型「${selectedModel.name}」不支持「${tierName}」速度档位，将自动清除继承的速度设置。`;
 }
 
+import type { ExplicitModelSelection } from './create-model-settings.ts';
+
 export async function validateTargetModelSubmission(input: {
   settings?: ReplySettings;
   provider: Pick<ProviderProfile, 'id' | 'defaultModel'>;
   allowModelFallback?: boolean;
+  explicit?: Partial<ExplicitModelSelection>;
   canListModels?: boolean;
   loadCatalog: () => Promise<Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined>;
   isEn: boolean;
 }): Promise<{ model?: string; effort?: string; serviceTier?: string }> {
   const normalized = normalizeTargetModelSettings(input.settings);
   const isProxy = input.provider.id !== nativeProviderId;
+  const explicitModel =
+    input.explicit?.model ?? (!input.allowModelFallback && Boolean(normalized?.model));
+  const explicitEffort = input.explicit?.effort ?? Boolean(normalized?.effort);
+  const explicitServiceTier = input.explicit?.serviceTier ?? Boolean(normalized?.serviceTier);
+
   if (!isProxy && input.canListModels === false) {
-    if (normalized?.serviceTier) {
+    if (normalized?.serviceTier && explicitServiceTier) {
       throw new Error(
         input.isEn
           ? `Speed tier "${normalized.serviceTier}" is not supported by the selected runtime.`
           : `目标运行时不支持速度档位「${normalized.serviceTier}」。`,
       );
     }
-    if (normalized?.effort) {
+    if (normalized?.effort && explicitEffort) {
       throw new Error(
         input.isEn
           ? `Reasoning effort "${normalized.effort}" is not supported by the selected runtime.`
@@ -121,6 +129,22 @@ export async function validateTargetModelSubmission(input: {
     loadCatalog: loadOnce,
   });
 
+  // Fail closed when the user explicitly selected a native model that was removed by a catalog refresh.
+  if (
+    !isProxy &&
+    explicitModel &&
+    normalized?.model &&
+    cachedCatalog &&
+    cachedCatalog.models.length > 0 &&
+    !findReplyModel(cachedCatalog.models, normalized.model)
+  ) {
+    throw new Error(
+      input.isEn
+        ? `Model "${normalized.model}" is no longer available in the selected runtime.`
+        : `所选模型「${normalized.model}」已不在当前运行时可用列表中。`,
+    );
+  }
+
   const targetModelId =
     validated.model ??
     normalized?.model ??
@@ -131,7 +155,11 @@ export async function validateTargetModelSubmission(input: {
 
   // Fail closed when the user explicitly requested a service tier that is unsupported,
   // unverifiable (proxy catalog offline/unlisted), or would be silently substituted by default.
-  if (normalized?.serviceTier && validated.serviceTier !== normalized.serviceTier) {
+  if (
+    explicitServiceTier &&
+    normalized?.serviceTier &&
+    validated.serviceTier !== normalized.serviceTier
+  ) {
     const catalogAllows = cachedCatalog?.controls?.serviceTier !== false;
     const modelSupports = Boolean(
       selected?.serviceTiers?.some((entry) => entry.id === normalized.serviceTier),
@@ -151,7 +179,7 @@ export async function validateTargetModelSubmission(input: {
 
   // Fail closed when the user explicitly requested an effort level that is unsupported,
   // unverifiable on a proxy channel, or would be silently substituted by default.
-  if (normalized?.effort && validated.effort !== normalized.effort) {
+  if (explicitEffort && normalized?.effort && validated.effort !== normalized.effort) {
     const catalogAllowsEffort =
       cachedCatalog?.controls?.effort !== false &&
       (!isProxy || cachedCatalog?.controls?.effort === true);

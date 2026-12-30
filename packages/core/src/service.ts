@@ -939,24 +939,47 @@ export class PierService {
     return resolveAdapterPermissionModes(adapter, nativeId, this.labels.get(adapter.agent));
   }
 
-  /** Apply a permission tier to a live session; the adapter owns protocol semantics. */
+  private readonly permissionModeQueues = new Map<string, Promise<void>>();
+
+  private async serializeSessionPermission<T>(id: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.permissionModeQueues.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate);
+    this.permissionModeQueues.set(id, tail);
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.permissionModeQueues.get(id) === tail) {
+        this.permissionModeQueues.delete(id);
+      }
+    }
+  }
+
+  /** Apply a permission tier to a live session; serialized per session so earlier calls never overwrite later ones. */
   async setSessionPermissionMode(id: string, mode: string) {
-    const { adapter, nativeId } = await this.authorize(id, true);
-    const modes = await resolveAdapterPermissionModes(
-      adapter,
-      nativeId,
-      this.labels.get(adapter.agent),
-    );
-    if (!modes.some((item) => item.id === mode))
-      throw new PierError('permission_mode_unavailable', '该来源不支持此权限模式。', 409);
-    if (!adapter.setPermissionMode)
-      throw new PierError(
-        'permission_mode_unavailable',
-        '该来源不支持在会话进行中切换权限模式。',
-        409,
+    return this.serializeSessionPermission(id, async () => {
+      const { adapter, nativeId } = await this.authorize(id, true);
+      const modes = await resolveAdapterPermissionModes(
+        adapter,
+        nativeId,
+        this.labels.get(adapter.agent),
       );
-    const result = await adapter.setPermissionMode(nativeId, mode);
-    return { permissionMode: result.permissionMode };
+      if (!modes.some((item) => item.id === mode))
+        throw new PierError('permission_mode_unavailable', '该来源不支持此权限模式。', 409);
+      if (!adapter.setPermissionMode)
+        throw new PierError(
+          'permission_mode_unavailable',
+          '该来源不支持在会话进行中切换权限模式。',
+          409,
+        );
+      const result = await adapter.setPermissionMode(nativeId, mode);
+      return { permissionMode: result.permissionMode };
+    });
   }
 
   private async creationDirectory(cwd: string) {

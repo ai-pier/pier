@@ -11,6 +11,10 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import { sanitizeModelSettingsForCatalog } from './execution-labels.ts';
+import {
+  parseExplicitModelSelection,
+  type ExplicitModelSelection,
+} from './create-model-settings.ts';
 import type { PierClient } from '@ai-pier/sdk';
 import type { RecentDirectory } from './DirectoryPicker.tsx';
 import type { DraftImage } from './draft-images.ts';
@@ -100,6 +104,7 @@ export interface PendingCreation {
   draftVersion?: string;
   permissionMode?: string;
   modelSettings?: ReplySettings;
+  explicitModelSelection?: ExplicitModelSelection;
   providerId?: string;
   proxyModel?: string;
   pierMcp?: boolean;
@@ -186,6 +191,7 @@ export function pendingCreation(key: string): PendingCreation | undefined {
         ...draft,
         images: parseDraftImages(draft.images) ?? [],
         attachments: parseDraftAttachments(draft.attachments),
+        explicitModelSelection: parseExplicitModelSelection(draft.explicitModelSelection),
         draftVersion:
           typeof draft.draftVersion === 'string' && draft.draftVersion.trim()
             ? draft.draftVersion
@@ -357,6 +363,7 @@ export function resolveCreationExecutionOptions(input: {
   providerDefaultModel?: string;
   catalog?: Pick<ReplyModels, 'controls' | 'models'>;
   modelSettings?: ReplySettings;
+  explicitModelSelection?: Partial<ExplicitModelSelection>;
   effectivePermissionMode?: string;
   effectivePierMcp: boolean;
 }): {
@@ -372,6 +379,7 @@ export function resolveCreationExecutionOptions(input: {
     providerDefaultModel,
     catalog,
     modelSettings,
+    explicitModelSelection,
     effectivePermissionMode,
     effectivePierMcp,
   } = input;
@@ -391,7 +399,13 @@ export function resolveCreationExecutionOptions(input: {
           ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
         }
       : undefined;
-  const needsSanitize = Boolean(catalog && (rawSettings?.effort || rawSettings?.serviceTier));
+  const preserveEffort = explicitModelSelection?.effort === true;
+  const preserveServiceTier = explicitModelSelection?.serviceTier === true;
+  const needsSanitize = Boolean(
+    catalog &&
+    ((!preserveEffort && rawSettings?.effort) ||
+      (!preserveServiceTier && rawSettings?.serviceTier)),
+  );
   const resolvedModel = needsSanitize
     ? findReplyModel(
         catalog!.models,
@@ -404,6 +418,8 @@ export function resolveCreationExecutionOptions(input: {
         isProxy: usingProxy,
         selectedModel: resolvedModel,
         value: rawSettings,
+        preserveEffort,
+        preserveServiceTier,
       })
     : rawSettings;
   const readOnlyPermission = isReadOnlyPermissionMode(effectivePermissionMode);
