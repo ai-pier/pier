@@ -2,6 +2,7 @@ import type { PierClient } from '@ai-pier/sdk';
 import type { Receipt } from '@ai-pier/core';
 import type {
   BriefingAuditRecord,
+  BriefingBucket,
   BriefingConfig,
   BriefingConfigPatch,
   BriefingCoordinator,
@@ -13,6 +14,12 @@ import type {
   BriefingPriority,
   BriefingSource,
   BriefingStatusSnapshot,
+  InboxFilterRule,
+  InboxFilterRuleCreateInput,
+  InboxFilterRulePatch,
+  InboxRuleEvaluation,
+  InboxRuleExplainRequest,
+  TriageBatchPayload,
 } from './model.ts';
 import type { DigestRunResult } from './digest-runner.ts';
 
@@ -66,6 +73,53 @@ export class BriefingClient {
     });
   }
 
+  listRules(): Promise<{ rules: InboxFilterRule[] }> {
+    return this.client.requestJson('/api/plugins/briefing/rules');
+  }
+
+  createRule(input: InboxFilterRuleCreateInput): Promise<{ rule: InboxFilterRule }> {
+    return this.client.requestJson('/api/plugins/briefing/rules', jsonInit('POST', input));
+  }
+
+  updateRule(id: string, patch: InboxFilterRulePatch): Promise<{ rule: InboxFilterRule }> {
+    return this.client.requestJson(
+      `/api/plugins/briefing/rules/${encodeURIComponent(id)}`,
+      jsonInit('PATCH', patch),
+    );
+  }
+
+  deleteRule(id: string): Promise<{ deleted: boolean }> {
+    return this.client.requestJson(`/api/plugins/briefing/rules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  explainRule(input: InboxRuleExplainRequest): Promise<{ evaluation: InboxRuleEvaluation }> {
+    return this.client.requestJson('/api/plugins/briefing/rules/explain', jsonInit('POST', input));
+  }
+
+  flushTriage(
+    coordinatorId?: string,
+  ): Promise<{ started: boolean; ok: boolean; coordinatorId?: string; error?: string }> {
+    return this.client.requestJson(
+      '/api/plugins/briefing/triage/flush',
+      jsonInit('POST', coordinatorId ? { coordinatorId } : {}),
+    );
+  }
+
+  applyTriage(
+    payload: TriageBatchPayload,
+  ): Promise<{ appliedCount: number; autoHandledCount: number; skippedIds: string[] }> {
+    return this.client.requestJson('/api/plugins/briefing/triage/apply', jsonInit('POST', payload));
+  }
+
+  retryTriage(itemId: string): Promise<{ ok: boolean }> {
+    return this.client.requestJson(
+      `/api/plugins/briefing/triage/retry/${encodeURIComponent(itemId)}`,
+      jsonInit('POST', {}),
+    );
+  }
+
   dismissOnboardingHint(): Promise<{ onboardingHint: BriefingOnboardingHint }> {
     return this.client.requestJson(
       '/api/plugins/briefing/onboarding/dismiss',
@@ -96,6 +150,7 @@ export class BriefingClient {
 
   listItems(query?: {
     coordinatorId?: string;
+    bucket?: string;
     status?: string;
     priority?: BriefingPriority;
     source?: BriefingSource;
@@ -105,6 +160,7 @@ export class BriefingClient {
   }): Promise<{ items: BriefingItem[] }> {
     const params = new URLSearchParams();
     if (query?.coordinatorId) params.set('coordinatorId', query.coordinatorId);
+    if (query?.bucket) params.set('bucket', query.bucket);
     if (query?.status) params.set('status', query.status);
     if (query?.priority) params.set('priority', query.priority);
     if (query?.source) params.set('source', query.source);
@@ -124,6 +180,7 @@ export class BriefingClient {
     sessionTitle?: string;
     groupId?: string;
     groupTitle?: string;
+    bucket?: BriefingBucket;
     priority: BriefingPriority;
     reason?: string;
     title: string;
@@ -134,6 +191,24 @@ export class BriefingClient {
     return this.client.requestJson<{ item: BriefingItem }>(
       '/api/plugins/briefing/items/upsert',
       jsonInit('POST', input),
+    );
+  }
+
+  updateItemBucket(
+    id: string,
+    bucket: BriefingBucket,
+    reason?: string,
+  ): Promise<{ item: BriefingItem }> {
+    return this.client.requestJson(
+      `/api/plugins/briefing/items/${encodeURIComponent(id)}/bucket`,
+      jsonInit('PATCH', { bucket, ...(reason !== undefined && { reason }) }),
+    );
+  }
+
+  markReviewDone(coordinatorId?: string): Promise<{ updated: number }> {
+    return this.client.requestJson(
+      '/api/plugins/briefing/items/mark-review-done',
+      jsonInit('POST', coordinatorId ? { coordinatorId } : {}),
     );
   }
 

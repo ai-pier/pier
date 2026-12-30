@@ -1,17 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { PierError, type Receipt } from '@ai-pier/core';
+import { PierError, type AttentionItem, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
 import {
   briefingLimits,
   briefingMemoryKeyPattern,
+  bucketToPriority,
   GLOBAL_COORDINATOR_ID,
+  parseDirectTargetSessionId,
+  priorityToBucket,
   type BriefingAuditRecord,
+  type BriefingBucket,
   type BriefingCoordinator,
   type BriefingItem,
   type BriefingMemoryEntry,
   type BriefingPriority,
 } from './model.ts';
-import { itemMatchesCoordinator, resolveCoordinatorForRequest } from './service-coordinators.ts';
+import { resolveCoordinatorForRequest } from './service-coordinators.ts';
+import { markSessionsReadIfNoPendingItems, resolveReopenActiveSinceIso } from './state-sync.ts';
 import type { BriefingStoreLike, ListBriefingItemsQuery } from './store-schema.ts';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -38,55 +43,135 @@ export interface ItemServiceDeps {
   ) => Promise<void>;
 }
 
+function resolveTrustedAgentCallerSessionId(
+  host: PierPluginServerHost,
+  request: unknown,
+): { isAgentRequest: boolean; callerSessionId?: string } {
+  const trusted = host.getTrustedCallerSession?.(request);
+  const mcpCaller = host.getMcpCaller?.(request);
+  const isAgentRequest = Boolean(trusted || mcpCaller);
+  const callerSessionId = trusted?.sessionId ?? mcpCaller?.sessionId;
+  return { isAgentRequest, callerSessionId };
+}
+
+async function assertAgentAutoReplyAuthorized(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  item: BriefingItem,
+  forceAgentAuth: boolean,
+): Promise<boolean> {
+  const { isAgentRequest, callerSessionId } = resolveTrustedAgentCallerSessionId(
+    deps.host,
+    request,
+  );
+  if (!forceAgentAuth && !isAgentRequest) return false;
+
+  if (!callerSessionId) {
+    throw new PierError(
+      'auto_reply_forbidden',
+      '缺少可信的 Agent 会话身份，禁止执行自动代回。',
+      403,
+    );
+  }
+
+  let effectiveCoord: BriefingCoordinator | undefined;
+  const directTarget = item.coordinatorId
+    ? parseDirectTargetSessionId(item.coordinatorId)
+    : undefined;
+
+  if (directTarget) {
+    if (directTarget !== callerSessionId) {
+      throw new PierError('auto_reply_forbidden', '调用者会话与消息定向路由目标不匹配。', 403);
+    }
+    const prefs = await deps.store.getOwnerPrefs(ownerId);
+    effectiveCoord =
+      (prefs.defaultCoordinatorId
+        ? await deps.store.getCoordinator(ownerId, prefs.defaultCoordinatorId)
+        : undefined) ?? (await deps.store.listCoordinators(ownerId))[0];
+  } else if (item.coordinatorId) {
+    effectiveCoord = await deps.store.getCoordinator(ownerId, item.coordinatorId);
+    if (!effectiveCoord || effectiveCoord.coordinatorSessionId !== callerSessionId) {
+      throw new PierError('auto_reply_forbidden', '调用者会话与消息所属总控不匹配。', 403);
+    }
+  } else {
+    const bound = await deps.store.findCoordinatorsBySessionId(callerSessionId);
+    effectiveCoord = bound.find((c) => c.ownerId === ownerId);
+    if (!effectiveCoord) {
+      throw new PierError('auto_reply_forbidden', '当前会话未绑定为该收件箱总控。', 403);
+    }
+  }
+
+  if (!effectiveCoord?.allowAutoReply) {
+    throw new PierError(
+      'auto_reply_disabled',
+      '当前总控未开启自动代回（allowAutoReply=false），禁止通过 Agent 工具代回原会话。',
+      403,
+    );
+  }
+
+  if (item.matchedRuleId) {
+    const rule = await deps.store.getInboxRule(ownerId, item.matchedRuleId);
+    if (rule && (!rule.enabled || rule.corrupted)) {
+      throw new PierError(
+        'auto_reply_forbidden',
+        '该消息命中的过滤规则已停用或损坏，拒绝自动代回。',
+        403,
+      );
+    }
+  }
+
+  return true;
+}
+
 export async function listScopedBriefingItems(
   deps: ItemServiceDeps,
   request: unknown,
   ownerId: string,
-  query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds'>,
+  query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds' | 'visibleSessionIds'>,
 ): Promise<BriefingItem[]> {
   await deps.store.wakeSnoozedItems(ownerId, new Date().toISOString());
 
-  const [visible, topology] = await Promise.all([
-    deps.host.listSessionsForRequest(request),
-    deps.readTopologySafe(),
-  ]);
-  const visibleMap = new Map(visible.sessions.map((s) => [s.id, s]));
+  const visible = await deps.host.listSessionsForRequest(request);
   const principal = deps.host.getRequestPrincipal(request);
+  const visibleSessionIds =
+    principal?.role === 'user' ? visible.sessions.map((s) => s.id) : undefined;
 
-  let scopedCoord: BriefingCoordinator | undefined;
+  let coordinatorIds: string[] | undefined;
   if (query.coordinatorId) {
-    scopedCoord = await deps.store.getCoordinator(ownerId, query.coordinatorId);
-    if (!scopedCoord) {
-      throw new PierError('not_found', `总控实例不存在（${query.coordinatorId}）。`, 404);
+    if (parseDirectTargetSessionId(query.coordinatorId)) {
+      coordinatorIds = [query.coordinatorId];
+    } else {
+      const scopedCoord = await deps.store.getCoordinator(ownerId, query.coordinatorId);
+      if (!scopedCoord) {
+        throw new PierError('not_found', `总控实例不存在（${query.coordinatorId}）。`, 404);
+      }
+      coordinatorIds = [GLOBAL_COORDINATOR_ID, scopedCoord.id];
     }
   } else if (!query.source) {
-    const mcpSession = deps.host.getMcpCaller?.(request)?.sessionId;
-    if (mcpSession) {
-      const bound = await deps.store.findCoordinatorsBySessionId(mcpSession);
-      scopedCoord = bound.find((c) => c.ownerId === ownerId);
+    const { callerSessionId } = resolveTrustedAgentCallerSessionId(deps.host, request);
+    if (callerSessionId) {
+      const bound = await deps.store.findCoordinatorsBySessionId(callerSessionId);
+      const owned = bound.find((c) => c.ownerId === ownerId);
+      if (owned) coordinatorIds = [GLOBAL_COORDINATOR_ID, owned.id];
     }
   }
 
-  const storeQuery: ListBriefingItemsQuery = {
+  return deps.store.listItems({
     ownerId,
+    ...(coordinatorIds && { coordinatorIds }),
+    ...(visibleSessionIds && { visibleSessionIds }),
     statuses: query.statuses,
+    ...(query.activeOnly && { activeOnly: true }),
+    bucket: query.bucket,
+    buckets: query.buckets,
     priority: query.priority,
     source: query.source,
     groupId: query.groupId,
     sessionId: query.sessionId,
-    limit: scopedCoord ? briefingLimits.maxListLimit : query.limit,
-    ...(scopedCoord && { coordinatorIds: [GLOBAL_COORDINATOR_ID, scopedCoord.id] }),
-  };
-
-  let items = await deps.store.listItems(storeQuery);
-  if (scopedCoord) {
-    items = items.filter((item) => itemMatchesCoordinator(item, scopedCoord, topology));
-    if (query.limit) items = items.slice(0, query.limit);
-  }
-  if (principal?.role === 'user') {
-    return items.filter((item) => visibleMap.has(item.sessionId));
-  }
-  return items;
+    limit: query.limit,
+    offset: query.offset,
+  });
 }
 
 export async function replyToBriefingItem(
@@ -96,9 +181,18 @@ export async function replyToBriefingItem(
   id: string,
   text: string,
   requestId?: string,
+  options?: { forceAgentAuth?: boolean },
 ): Promise<{ item: BriefingItem; receipt: Receipt; requestId: string }> {
   const item = await deps.store.getItem(ownerId, id);
-  if (!item) throw new PierError('not_found', '待办条目不存在。', 404);
+  if (!item) throw new PierError('not_found', '收件箱消息不存在。', 404);
+
+  const isAgentAutoReply = await assertAgentAutoReplyAuthorized(
+    deps,
+    request,
+    ownerId,
+    item,
+    Boolean(options?.forceAgentAuth),
+  );
   await deps.assertSessionAccess(request, 'reply', item.sessionId);
 
   const stableRequestId = normalizeUuidRequestId(requestId);
@@ -107,22 +201,93 @@ export async function replyToBriefingItem(
     ? await deps.host.requestAs<Receipt>(subject, {
         method: 'POST',
         url: `/api/sessions/${encodeURIComponent(item.sessionId)}/messages`,
-        origin: 'human',
+        origin: isAgentAutoReply ? 'automation' : 'human',
         payload: { text, requestId: stableRequestId },
       })
     : await deps.host.sendSystemMessage(item.sessionId, text, stableRequestId);
 
-  const updated =
-    (await deps.store.updateItemStatus(ownerId, item.id, {
+  const nowIso = new Date().toISOString();
+  let updated: BriefingItem | undefined;
+  if (isAgentAutoReply) {
+    updated = await deps.store.updateItemTriage(ownerId, item.id, {
+      bucket: 'auto_handled',
+      priority: bucketToPriority('auto_handled', false),
+      triageStatus: 'triaged',
+      status: 'resolved',
+      resolvedAt: nowIso,
+      resolvedBy: 'coordinator_auto_reply',
+    });
+    await deps.store.recordAudit({
+      ownerId,
+      coordinatorId: item.coordinatorId || GLOBAL_COORDINATOR_ID,
+      sessionId: item.sessionId,
+      sessionTitle: item.sessionTitle,
+      action: 'auto_reply_dispatched',
+      summary: text.slice(0, 240),
+      requestId: stableRequestId,
+    });
+  } else {
+    updated = await deps.store.updateItemStatus(ownerId, item.id, {
       status: 'resolved',
       snoozedUntil: null,
-      resolvedAt: new Date().toISOString(),
+      resolvedAt: nowIso,
       resolvedBy: 'inline_reply',
       lastRequestId: stableRequestId,
-    })) ?? item;
+    });
+  }
+  await deps.store.skipQueuedTriageByItem(ownerId, item.id, nowIso);
+  if (!isAgentAutoReply) {
+    await markSessionsReadIfNoPendingItems(deps.host, deps.store, ownerId, [item.sessionId]);
+  }
 
   deps.host.notifyWorkspaceChange();
-  return { item: updated, receipt, requestId: stableRequestId };
+  return { item: updated ?? item, receipt, requestId: stableRequestId };
+}
+
+export async function updateScopedItemBucket(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  bucket: BriefingBucket,
+  reason?: string,
+): Promise<BriefingItem> {
+  const existing = await deps.store.getItem(ownerId, id);
+  if (!existing) throw new PierError('not_found', '收件箱消息不存在。', 404);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const isReopening = bucket === 'action_needed' && existing.status !== 'open';
+  const activeSinceIso = isReopening
+    ? await resolveReopenActiveSinceIso(deps.host, ownerId, existing.sessionId, nowMs)
+    : undefined;
+  const updated = await deps.store.updateItemTriage(ownerId, id, {
+    bucket,
+    priority: bucketToPriority(bucket, existing.reason === 'turn.failed'),
+    triageStatus: 'triaged',
+    ...(reason !== undefined && { triageReason: reason || null }),
+    triageError: null,
+    ...(isReopening
+      ? { status: 'open', resolvedAt: null, resolvedBy: null, activeSince: activeSinceIso }
+      : {}),
+  });
+  await deps.store.skipQueuedTriageByItem(ownerId, id, nowIso);
+  deps.host.notifyWorkspaceChange();
+  return updated ?? existing;
+}
+
+export async function markScopedReviewDone(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  coordinatorId?: string,
+): Promise<{ updated: number }> {
+  const res = await deps.store.markReviewItemsDone(
+    ownerId,
+    coordinatorId ? [GLOBAL_COORDINATOR_ID, coordinatorId] : undefined,
+  );
+  if (res.sessionIds.length > 0) {
+    await markSessionsReadIfNoPendingItems(deps.host, deps.store, ownerId, res.sessionIds);
+  }
+  if (res.updated > 0) deps.host.notifyWorkspaceChange();
+  return { updated: res.updated };
 }
 
 export async function upsertScopedCoordinatorItem(
@@ -136,6 +301,7 @@ export async function upsertScopedCoordinatorItem(
     sessionTitle?: string;
     groupId?: string;
     groupTitle?: string;
+    bucket?: BriefingBucket;
     priority: BriefingPriority;
     reason: string;
     title: string;
@@ -155,6 +321,7 @@ export async function upsertScopedCoordinatorItem(
   const visible = await deps.host.listSessionsForRequest(request);
   const session = visible.sessions.find((s) => s.id === input.sessionId);
   const topo = (await deps.readTopologySafe()).get(input.sessionId);
+  const bucket = input.bucket ?? priorityToBucket(input.priority);
   const item = await deps.store.upsertItem({
     ownerId,
     coordinatorId: coord?.id ?? GLOBAL_COORDINATOR_ID,
@@ -164,10 +331,12 @@ export async function upsertScopedCoordinatorItem(
     groupId: input.groupId ?? topo?.groupId,
     groupTitle: input.groupTitle ?? topo?.groupTitle,
     source: 'coordinator',
+    bucket,
     priority: input.priority,
     reason: input.reason,
     title: input.title.slice(0, briefingLimits.titleMaxChars),
     summary: input.summary.slice(0, briefingLimits.summaryMaxChars),
+    triageStatus: 'triaged',
     suggestedOptions: input.suggestedOptions ?? [],
     ...(input.recommendedAction && { recommendedAction: input.recommendedAction }),
     ...(topo?.ancestorGroupIds?.length && {
@@ -200,7 +369,13 @@ export async function upsertScopedMemory(
   request: unknown,
   ownerId: string,
   key: string,
-  input: { coordinatorId?: string; title: string; content: string; updatedBy?: string },
+  input: {
+    coordinatorId?: string;
+    title: string;
+    content: string;
+    updatedBy?: string;
+    createOnly?: boolean;
+  },
 ): Promise<BriefingMemoryEntry> {
   if (!briefingMemoryKeyPattern.test(key)) {
     throw new PierError(
@@ -223,6 +398,7 @@ export async function upsertScopedMemory(
     title: input.title,
     content: input.content,
     updatedBy: input.updatedBy || ownerId,
+    ...(input.createOnly && { createOnly: true }),
   });
 }
 
@@ -274,6 +450,7 @@ export async function recordScopedAudit(
     summary: string;
     requestId?: string;
   },
+  options?: { forceAgentAuth?: boolean },
 ): Promise<BriefingAuditRecord> {
   if (input.sessionId) await deps.assertSessionAccess(request, 'read', input.sessionId);
   const coord = await resolveCoordinatorForRequest({
@@ -283,6 +460,29 @@ export async function recordScopedAudit(
     ownerId,
     explicitCoordinatorId: input.coordinatorId,
   });
+  const { isAgentRequest, callerSessionId } = resolveTrustedAgentCallerSessionId(
+    deps.host,
+    request,
+  );
+  if (options?.forceAgentAuth || isAgentRequest) {
+    if (!callerSessionId) {
+      throw new PierError(
+        'auto_reply_forbidden',
+        '缺少可信调用者会话身份，拒绝写入代办审计。',
+        403,
+      );
+    }
+    if (!coord?.allowAutoReply) {
+      throw new PierError(
+        'auto_reply_disabled',
+        '当前总控未开启自动代回（allowAutoReply=false），禁止写入自动代办审计。',
+        403,
+      );
+    }
+    if (coord.coordinatorSessionId && coord.coordinatorSessionId !== callerSessionId) {
+      throw new PierError('auto_reply_forbidden', '调用者会话与目标总控不匹配。', 403);
+    }
+  }
   return deps.store.recordAudit({
     ownerId,
     coordinatorId: coord?.id ?? GLOBAL_COORDINATOR_ID,
@@ -291,5 +491,101 @@ export async function recordScopedAudit(
     action: input.action,
     summary: input.summary,
     requestId: input.requestId,
+  });
+}
+
+export async function buildActionNeededAttentionItems(
+  store: BriefingStoreLike,
+  ownerId: string,
+  nowIso: string,
+  sessionIds?: readonly string[],
+): Promise<AttentionItem[]> {
+  await store.wakeSnoozedItems(ownerId, nowIso);
+  const items = await store.listItems({
+    ownerId,
+    statuses: ['open'],
+    bucket: 'action_needed',
+    limit: 100,
+  });
+  const filterSet = sessionIds ? new Set(sessionIds) : undefined;
+  const out: AttentionItem[] = [];
+  for (const item of items) {
+    if (filterSet && !filterSet.has(item.sessionId)) continue;
+    out.push({
+      id: `plugin:briefing:${item.id}`,
+      source: 'briefing',
+      sessionId: item.sessionId,
+      reason: item.priority === 'failed' ? 'failed' : 'waiting-input',
+      severity: item.priority === 'failed' ? 'warning' : 'urgent',
+      title: item.title,
+      summary: item.summary,
+      at: item.updatedAt,
+      resourceId: item.id,
+    });
+  }
+  return out;
+}
+
+export async function updateScopedItemStatus(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  nowIso: string,
+  patch: Parameters<BriefingStoreLike['updateItemStatus']>[2],
+): Promise<BriefingItem> {
+  const updated = await deps.store.updateItemStatus(ownerId, id, patch);
+  if (!updated) throw new PierError('not_found', '收件箱消息不存在。', 404);
+  if (patch.status === 'resolved' || patch.status === 'dismissed') {
+    await deps.store.skipQueuedTriageByItem(ownerId, id, nowIso);
+    await markSessionsReadIfNoPendingItems(deps.host, deps.store, ownerId, [updated.sessionId]);
+  }
+  deps.host.notifyWorkspaceChange();
+  return updated;
+}
+
+export function resolveScopedItem(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  nowIso: string,
+  note?: string,
+): Promise<BriefingItem> {
+  return updateScopedItemStatus(deps, ownerId, id, nowIso, {
+    status: 'resolved',
+    snoozedUntil: null,
+    resolvedAt: nowIso,
+    resolvedBy: note?.trim() ? `manual:${note.trim().slice(0, 80)}` : 'manual',
+  });
+}
+
+export function snoozeScopedItem(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  nowMs: number,
+  input: { minutes?: number; until?: string },
+): Promise<BriefingItem> {
+  const untilIso = input.until
+    ? new Date(input.until).toISOString()
+    : new Date(nowMs + (input.minutes ?? 30) * 60_000).toISOString();
+  return updateScopedItemStatus(deps, ownerId, id, new Date(nowMs).toISOString(), {
+    status: 'snoozed',
+    snoozedUntil: untilIso,
+    resolvedAt: null,
+    resolvedBy: null,
+  });
+}
+
+export function dismissScopedItem(
+  deps: ItemServiceDeps,
+  ownerId: string,
+  id: string,
+  nowIso: string,
+): Promise<BriefingItem> {
+  return updateScopedItemStatus(deps, ownerId, id, nowIso, {
+    status: 'dismissed',
+    snoozedUntil: null,
+    resolvedAt: nowIso,
+    resolvedBy: 'dismissed',
   });
 }

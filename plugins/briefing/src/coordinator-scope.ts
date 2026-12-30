@@ -53,16 +53,60 @@ export function normalizeCoordinatorScope(
   return { kind: 'all' };
 }
 
-export function parseCoordinatorScopeJson(raw?: string | null): BriefingCoordinatorScope {
-  if (!raw?.trim()) return { kind: 'all' };
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    const validated = briefingCoordinatorScopeSchema.safeParse(parsed);
-    if (validated.success) return validated.data;
-  } catch {
-    /* fall back to safe default */
+const FAIL_CLOSED_SCOPE: BriefingCoordinatorScope = {
+  kind: 'groups',
+  groupIds: [],
+  includeDescendants: false,
+};
+
+export interface ParsedCoordinatorScopeResult {
+  scope: BriefingCoordinatorScope;
+  corrupted: boolean;
+  parseError?: string;
+}
+
+/**
+ * Parses persisted `scope_json` strictly:
+ * - SQL `NULL` / `undefined` (legacy unset scope) defaults to `{ kind: 'all' }`.
+ * - Any non-null string that is empty, malformed JSON, or fails strict Zod validation
+ *   fails CLOSED to an empty group scope (`corrupted: true`) so restricted coordinators
+ *   never silently widen to workspace-wide access.
+ */
+export function parseCoordinatorScopeJsonStrict(raw?: string | null): ParsedCoordinatorScopeResult {
+  if (raw === null || raw === undefined) {
+    return { scope: { kind: 'all' }, corrupted: false };
   }
-  return { kind: 'all' };
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] },
+      corrupted: true,
+      parseError: 'empty_scope_json',
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch (err) {
+    return {
+      scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] },
+      corrupted: true,
+      parseError: err instanceof Error ? err.message : String(err),
+    };
+  }
+  const validated = briefingCoordinatorScopeSchema.safeParse(parsed);
+  if (!validated.success) {
+    return {
+      scope: { ...FAIL_CLOSED_SCOPE, groupIds: [] },
+      corrupted: true,
+      parseError: validated.error.issues.map((i) => i.message).join('; '),
+    };
+  }
+  return { scope: validated.data, corrupted: false };
+}
+
+export function parseCoordinatorScopeJson(raw?: string | null): BriefingCoordinatorScope {
+  return parseCoordinatorScopeJsonStrict(raw).scope;
 }
 
 export function matchesCoordinatorScope(

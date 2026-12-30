@@ -32,6 +32,9 @@ interface CoordinatorFlagOpts {
   session?: string;
   deterministicOnly?: string;
   debounce?: string;
+  maxWait?: string;
+  maxBatch?: string;
+  allowAutoReply?: string;
   morning?: string;
   morningTime?: string;
   evening?: string;
@@ -90,6 +93,15 @@ function buildCoordinatorPayload(
   if (opts.debounce !== undefined) {
     payload.debounceSeconds = helpers.parseIntOpt(opts.debounce, '--debounce');
   }
+  if (opts.maxWait !== undefined) {
+    payload.maxWaitSeconds = helpers.parseIntOpt(opts.maxWait, '--max-wait');
+  }
+  if (opts.maxBatch !== undefined) {
+    payload.maxBatchSize = helpers.parseIntOpt(opts.maxBatch, '--max-batch');
+  }
+  if (opts.allowAutoReply !== undefined) {
+    payload.allowAutoReply = helpers.parseBool(opts.allowAutoReply, '--allow-auto-reply');
+  }
   if (opts.morning !== undefined) {
     payload.morningEnabled = helpers.parseBool(opts.morning, '--morning');
   }
@@ -119,6 +131,9 @@ function attachCoordinatorFlags(cmd: Command): Command {
     .option('--session <sessionId>', '绑定总控会话 ID（传空字符串解绑）')
     .option('--deterministic-only <bool>', '是否开启仅确定性队列（0 模型）模式')
     .option('--debounce <seconds>', '静默防抖秒数（0 表示关闭）')
+    .option('--max-wait <seconds>', '合批最大等待秒数（5-600）')
+    .option('--max-batch <count>', '单批最大条数（1-30）')
+    .option('--allow-auto-reply <bool>', '是否允许分拣会话按策略记忆授权自动代回（默认 false）')
     .option('--morning <bool>', '是否开启每日早上定时整理')
     .option('--morning-time <hhmm>', '每日早上整理时间（HH:MM）')
     .option('--evening <bool>', '是否开启每日晚上定时整理')

@@ -2,6 +2,7 @@ import type { Session } from '@ai-pier/core';
 import type {
   BriefingAuditRecord,
   BriefingAvailableGroup,
+  BriefingBucket,
   BriefingConfig,
   BriefingCoordinator,
   BriefingCoordinatorCreateInput,
@@ -13,17 +14,25 @@ import type {
   BriefingMemoryEntry,
   BriefingOnboardingHint,
   BriefingPriority,
+  BriefingQueueSnapshot,
   BriefingStatusSnapshot,
+  InboxFilterRule,
+  InboxFilterRuleCreateInput,
+  InboxFilterRulePatch,
+  InboxRuleAction,
+  InboxRuleSourceMode,
+  InboxSourceRole,
 } from '../model.ts';
 import { formatCoordinatorScopeLabel } from '../coordinator-scope.ts';
 
-export type ViewGroupMode = 'priority' | 'group';
+export type InboxTab = 'pending' | 'filtered' | 'done';
 
 export { formatCoordinatorScopeLabel };
 
 export type {
   BriefingAuditRecord,
   BriefingAvailableGroup,
+  BriefingBucket,
   BriefingConfig,
   BriefingCoordinator,
   BriefingCoordinatorCreateInput,
@@ -35,7 +44,14 @@ export type {
   BriefingMemoryEntry,
   BriefingOnboardingHint,
   BriefingPriority,
+  BriefingQueueSnapshot,
   BriefingStatusSnapshot,
+  InboxFilterRule,
+  InboxFilterRuleCreateInput,
+  InboxFilterRulePatch,
+  InboxRuleAction,
+  InboxRuleSourceMode,
+  InboxSourceRole,
 };
 
 export function pick(isEn: boolean, zh: string, en: string): string {
@@ -54,80 +70,62 @@ export function formatShortTime(iso: string | undefined, isEn: boolean): string 
       minute: '2-digit',
       hourCycle: 'h23',
     }).format(new Date(ms));
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[pier.briefing] Failed to format timestamp:',
+      err instanceof Error ? err.message : String(err),
+    );
     return iso;
   }
 }
 
-export function formatWaitingAge(item: BriefingItem, isEn: boolean): string | null {
-  const rawAt =
-    typeof item.metadata?.attentionAt === 'string' && item.metadata.attentionAt.trim()
-      ? item.metadata.attentionAt
-      : item.createdAt;
-  const ms = Date.parse(rawAt);
-  if (!Number.isFinite(ms)) return null;
-  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60_000));
-  if (diffMin < 1) return pick(isEn, '刚刚', 'Just now');
-  if (diffMin < 60) return pick(isEn, `已等 ${diffMin} 分钟`, `${diffMin}m waiting`);
+export function formatRelativeTime(iso: string | undefined, isEn: boolean): string {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return pick(isEn, '刚刚', 'Just now');
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return pick(isEn, `${diffMin} 分钟前`, `${diffMin}m ago`);
   const hours = Math.floor(diffMin / 60);
-  if (hours < 24) return pick(isEn, `已等 ${hours} 小时`, `${hours}h waiting`);
+  if (hours < 24) return pick(isEn, `${hours} 小时前`, `${hours}h ago`);
   const days = Math.floor(hours / 24);
-  return pick(isEn, `已等 ${days} 天`, `${days}d waiting`);
+  return pick(isEn, `${days} 天前`, `${days}d ago`);
 }
 
-export function reasonBadgeMeta(
-  reason: string,
-  priority: BriefingPriority,
+export function bucketMeta(
+  bucket: BriefingBucket,
   isEn: boolean,
-): { text: string; tone: 'danger' | 'attention' | 'mesh' | 'muted' } {
-  switch (reason) {
-    case 'waiting-approval':
-    case 'approval.requested':
-      return { text: pick(isEn, '待审批', 'Approval'), tone: 'danger' };
-    case 'waiting-input':
-      return { text: pick(isEn, '待回复', 'Needs Reply'), tone: 'danger' };
-    case 'needs-human':
-      return { text: pick(isEn, '待拍板', 'Decision'), tone: 'danger' };
-    case 'failed':
-    case 'turn.failed':
-      return { text: pick(isEn, '执行失败', 'Failed'), tone: 'attention' };
-    case 'no_progress':
-      return { text: pick(isEn, '疑似卡住', 'Stalled'), tone: 'attention' };
-    default:
-      if (priority === 'urgent')
-        return { text: pick(isEn, '待处理', 'Action Needed'), tone: 'danger' };
-      if (priority === 'failed') return { text: pick(isEn, '异常', 'Issue'), tone: 'attention' };
-      if (priority === 'review') return { text: pick(isEn, '待验收', 'Review'), tone: 'mesh' };
-      return { text: pick(isEn, '进展简报', 'Digest'), tone: 'muted' };
-  }
-}
-
-export function priorityMeta(
-  priority: BriefingPriority,
-  isEn: boolean,
-): { label: string; tone: string } {
-  switch (priority) {
-    case 'urgent':
-      return {
-        label: pick(isEn, '待拍板与审批', 'Decisions & Approvals'),
-        tone: 'urgent',
-      };
-    case 'failed':
-      return {
-        label: pick(isEn, '异常与阻塞', 'Failures & Stalls'),
-        tone: 'failed',
-      };
+): { label: string; tone: 'danger' | 'attention' | 'muted' | 'running' } {
+  switch (bucket) {
+    case 'action_needed':
+      return { label: pick(isEn, '待我处理', 'Action Needed'), tone: 'danger' };
     case 'review':
-      return {
-        label: pick(isEn, '待验收确认', 'Ready for Review'),
-        tone: 'review',
-      };
-    case 'digest':
-      return {
-        label: pick(isEn, '进展简报', 'Progress Digest'),
-        tone: 'digest',
-      };
+      return { label: pick(isEn, '待过目', 'Review'), tone: 'attention' };
+    case 'filtered':
+      return { label: pick(isEn, '已过滤', 'Filtered'), tone: 'muted' };
+    case 'auto_handled':
+      return { label: pick(isEn, '已代办', 'Auto-Handled'), tone: 'running' };
   }
+}
+
+export function deriveMemoryKey(title: string, existingKeys: ReadonlySet<string>): string {
+  const slug = title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  const base = slug.length >= 2 ? slug : `pref-${Date.now().toString(36).slice(-6)}`;
+  if (!existingKeys.has(base)) return base;
+  let suffix = 2;
+  while (suffix < 10_000) {
+    const tag = `-${suffix}`;
+    const candidate = `${base.slice(0, Math.max(1, 64 - tag.length))}${tag}`;
+    if (!existingKeys.has(candidate)) return candidate;
+    suffix += 1;
+  }
+  return `pref-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 export function makeRequestId(): string {
@@ -155,12 +153,6 @@ export interface QuickCreateTarget {
   blockedReason?: string;
 }
 
-/**
- * Resolves an atomic `(deviceId, cwd)` target for 1-click coordinator creation:
- * - Never steals a remote session's `cwd` for Hub-local creation.
- * - For `principalRole === 'user'`, strictly requires an online owned remote device + cwd
- *   so quick-setup never fires a Hub-local call that fails with `device_access_denied`.
- */
 export function resolveQuickCreateTarget(input: {
   sessions: readonly Session[];
   devices?: readonly BriefingDeviceInfo[];
@@ -197,7 +189,7 @@ export function resolveQuickCreateTarget(input: {
       blockedReason: pick(
         input.isEn,
         '当前账号需在已配对在线设备上创建会话，请先绑定已有会话或点击「自定义设置…」。',
-        'Non-admin accounts require an online paired device session; bind an existing session or use Customize…',
+        'Non-admin accounts require an online paired device session; bind an existing session or use Settings.',
       ),
     };
   }
@@ -210,7 +202,5 @@ export function resolveQuickCreateTarget(input: {
   const remote = pickOnlineRemote();
   if (remote) return remote;
 
-  // Brand-new local machine with 0 sessions (or only offline remote sessions):
-  // omit cwd so the local Hub falls back safely to its own home directory.
   return { canCreate: true };
 }

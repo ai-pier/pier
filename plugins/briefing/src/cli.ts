@@ -3,7 +3,9 @@ import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plu
 import type { PierClient } from '@ai-pier/sdk';
 import { BriefingClient } from './client.ts';
 import { registerCoordinatorAndOnboardingCli } from './cli-coordinators.ts';
+import { registerRulesAndFlushCli } from './cli-rules.ts';
 import {
+  briefingBuckets,
   briefingPriorities,
   briefingSources,
   type BriefingConfigPatch,
@@ -25,9 +27,16 @@ function parseBool(raw: string, flag: string): boolean {
   );
 }
 
-function parseIntOpt(raw: string, flag: string): number {
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n) || n < 0) {
+export function parseIntOpt(raw: string, flag: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new PierPluginCliError('invalid_argument', `${flag} must be a non-negative integer`, {
+      exitCode: 2,
+      recoverable: true,
+    });
+  }
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(n) || n < 0) {
     throw new PierPluginCliError('invalid_argument', `${flag} must be a non-negative integer`, {
       exitCode: 2,
       recoverable: true,
@@ -71,12 +80,11 @@ export function registerCli(ctx: PierPluginCliContext): void {
       const enabledCount = data.coordinators.filter((c) => c.enabled).length;
       const lines = [
         `总览主导航入口: ${data.overviewEnabled ? '已开启' : '已隐藏（可 pier briefing visibility --show 开启）'}`,
-        `总览待处理总数: ${data.counts.actionable}（🔴待拍板 ${data.counts.urgent} / ⚠️异常 ${data.counts.failed} / 🟡待验收 ${data.counts.review} / 📋简报 ${data.counts.digest} / 暂缓 ${data.counts.snoozed}）`,
+        `收件箱统计: 🔴待我处理 ${data.counts.actionNeeded} / 🟡待过目 ${data.counts.review} / ⚪已过滤 ${data.counts.filtered} / 🤖已代办 ${data.counts.autoHandled} / 排队分拣 ${data.queue.queuedCount}`,
         `总控实例: ${data.coordinators.length} 个（已启用 ${enabledCount} 个）${data.activeCoordinatorId ? ` | 当前=${data.activeCoordinatorId}` : ''}`,
-        `模式: ${data.config.deterministicOnly ? '仅确定性队列（0 模型）' : '确定性底座 + AI 总控归纳'}`,
+        `队列状态: ${data.queue.state}（防抖 ${data.queue.debounceSeconds}s / 最大等待 ${data.queue.maxWaitSeconds}s / 批量上限 ${data.queue.maxBatchSize}）`,
         `总控会话: ${data.config.coordinatorSessionId ?? '未绑定'}`,
-        `最近整理状态: ${data.digest.status}${data.digest.lastRunAt ? ` @ ${data.digest.lastRunAt}` : ''}${data.digest.lastError ? ` | 错误: ${data.digest.lastError}` : ''}`,
-        `待处理增量缓冲: ${data.digest.pendingBufferCount} 条${data.digest.nextScheduledAt ? ` | 下次定时: ${data.digest.nextScheduledAt}` : ''}`,
+        `最近分拣状态: ${data.digest.status}${data.digest.lastRunAt ? ` @ ${data.digest.lastRunAt}` : ''}${data.digest.lastError ? ` | 错误: ${data.digest.lastError}` : ''}`,
       ];
       emitResult(ctx, program, opts, data, lines.join('\n'));
     });
@@ -86,6 +94,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .description('列出总览待处理队列条目')
     .option('--coordinator <id>', '按指定总控实例作用域过滤')
     .option('--status <status>', '状态过滤（open,snoozed,resolved,dismissed,all）', 'open,snoozed')
+    .option('--bucket <bucket>', `分类桶过滤（${briefingBuckets.join('|')}|all）`)
     .option('--priority <priority>', `优先级过滤（${briefingPriorities.join('|')}）`)
     .option('--source <source>', `来源过滤（${briefingSources.join('|')}）`)
     .option('--group <groupId>', '按所属分组/事项 ID 过滤')
@@ -96,6 +105,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
       async (opts: {
         coordinator?: string;
         status?: string;
+        bucket?: string;
         priority?: string;
         source?: string;
         group?: string;
@@ -117,6 +127,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
         }
         const data = await createClient(ctx).listItems({
           coordinatorId: opts.coordinator,
+          bucket: opts.bucket,
           status: opts.status,
           priority: opts.priority as BriefingPriority | undefined,
           source: opts.source as BriefingSource | undefined,
@@ -282,6 +293,13 @@ export function registerCli(ctx: PierPluginCliContext): void {
     parseIntOpt,
   });
 
+  registerRulesAndFlushCli(ctx, program, briefing, {
+    createClient,
+    emitResult,
+    parseBool,
+    parseIntOpt,
+  });
+
   const configCmd = briefing.command('config').description('查看或修改总览与总控配置');
   configCmd
     .command('get')
@@ -300,6 +318,9 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--session <sessionId>', '绑定总控会话 ID（传空字符串解绑）')
     .option('--deterministic-only <bool>', '是否开启仅确定性队列（0 模型）模式')
     .option('--debounce <seconds>', '静默防抖秒数（0 表示关闭）')
+    .option('--max-wait <seconds>', '合批最大等待秒数（5-600）')
+    .option('--max-batch <count>', '单批最大条数（1-30）')
+    .option('--allow-auto-reply <bool>', '是否允许分拣会话按策略记忆授权自动代回（默认 false）')
     .option('--morning <bool>', '是否开启每日早上定时整理')
     .option('--morning-time <hhmm>', '每日早上整理时间（HH:MM）')
     .option('--evening <bool>', '是否开启每日晚上定时整理')
@@ -316,6 +337,9 @@ export function registerCli(ctx: PierPluginCliContext): void {
         session?: string;
         deterministicOnly?: string;
         debounce?: string;
+        maxWait?: string;
+        maxBatch?: string;
+        allowAutoReply?: string;
         morning?: string;
         morningTime?: string;
         evening?: string;
@@ -337,6 +361,15 @@ export function registerCli(ctx: PierPluginCliContext): void {
         }
         if (opts.debounce !== undefined) {
           patch.debounceSeconds = parseIntOpt(opts.debounce, '--debounce');
+        }
+        if (opts.maxWait !== undefined) {
+          patch.maxWaitSeconds = parseIntOpt(opts.maxWait, '--max-wait');
+        }
+        if (opts.maxBatch !== undefined) {
+          patch.maxBatchSize = parseIntOpt(opts.maxBatch, '--max-batch');
+        }
+        if (opts.allowAutoReply !== undefined) {
+          patch.allowAutoReply = parseBool(opts.allowAutoReply, '--allow-auto-reply');
         }
         if (opts.morning !== undefined) patch.morningEnabled = parseBool(opts.morning, '--morning');
         if (opts.morningTime !== undefined) patch.morningTime = opts.morningTime;
@@ -372,6 +405,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   memoryCmd
     .command('upsert <key>')
+    .alias('set')
     .description('新增或更新一条总控策略记忆')
     .option('--coordinator <id>', '目标总控实例 ID')
     .requiredOption('--title <title>', '策略标题')

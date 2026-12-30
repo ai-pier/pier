@@ -1,16 +1,27 @@
+@import './command-bar.css';
+@import './inbox.css';
+@import './drawer.css';
 @import './modals.css';
-@import './cards.css';
-@import './coordinators.css';
-@import './setup.css';
+
+/* ==========================================================================
+   AI Pier Briefing — Linear Inbox / Apple Mail Minimalist Base
+   ========================================================================== */
 
 .pier-briefing-root {
+  --briefing-ink-muted: #596170;
+  --briefing-ink-placeholder: #5c6473;
   height: 100%;
   width: 100%;
   overflow-y: auto;
   overflow-x: hidden;
-  background: var(--bg-app, #f7f7f8);
+  background: var(--bg-canvas, #ffffff);
   color: var(--ink-primary, #111827);
   box-sizing: border-box;
+}
+
+[data-theme='dark'] .pier-briefing-root {
+  --briefing-ink-muted: #a1a9b8;
+  --briefing-ink-placeholder: #9ca3af;
 }
 
 .pier-briefing-root *,
@@ -20,100 +31,50 @@
 }
 
 .pier-briefing-container {
-  max-width: 920px;
+  max-width: 780px;
   width: 100%;
   margin: 0 auto;
-  padding: 24px 28px 56px;
+  padding: 20px 28px 64px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 0;
   min-width: 0;
 }
 
-/* Hero Header (No Active Coordinator Selected) */
-.pier-briefing-hero {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 2px 2px 4px;
-  min-width: 0;
-}
-
-.pier-briefing-hero-left {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.pier-briefing-title {
-  margin: 0;
-  font-size: 21px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.25;
-  color: var(--ink-primary, #111827);
-}
-
-.pier-briefing-hero-pill,
-.pier-briefing-status-pill,
-.pier-briefing-count-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 24px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill, 999px);
-  font-size: 12px;
-  font-weight: 600;
+.pier-briefing-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
   white-space: nowrap;
+  border: 0;
 }
 
-.pier-briefing-hero-pill.is-pending,
-.pier-briefing-count-pill {
-  background: var(--tone-danger-bg, #fef2f2);
-  color: var(--tone-danger, #dc2626);
-  border: 1px solid var(--tone-danger-border, rgba(220, 38, 38, 0.2));
-}
-
-.pier-briefing-hero-pill.is-clear {
-  background: var(--tone-running-bg, #ecfdf5);
-  color: var(--tone-running, #047857);
-  border: 1px solid transparent;
-}
-
-.pier-briefing-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  background: currentColor;
-}
-
-/* Unified Button System (Monochrome Ink Primary, High Contrast Light & Dark) */
+/* Unified Buttons */
 .pier-briefing-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 34px;
-  padding: 6px 13px;
-  border-radius: var(--radius-sm, 8px);
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm, 7px);
   border: 1px solid var(--border-default, rgba(17, 24, 39, 0.1));
-  background: var(--bg-elevated, #ffffff);
+  background: transparent;
   color: var(--ink-primary, #111827);
+  font: inherit;
   font-size: 13px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition:
-    background 0.15s ease,
-    border-color 0.15s ease,
-    color 0.15s ease,
-    box-shadow 0.15s ease;
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
 }
 
 .pier-briefing-btn:hover:not(:disabled) {
@@ -122,28 +83,21 @@
 }
 
 .pier-briefing-btn:disabled {
-  opacity: 0.48;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
 .pier-briefing-btn.is-sm {
-  min-height: 30px;
+  min-height: 28px;
   padding: 5px 10px;
   font-size: 12.5px;
-}
-
-.pier-briefing-btn.is-icon {
-  min-width: 34px;
-  padding: 6px 8px;
-  font-size: 16px;
-  letter-spacing: 0.05em;
 }
 
 .pier-briefing-btn.is-primary {
   background: var(--accent, #18181b);
   border-color: var(--accent, #18181b);
   color: var(--ink-inverse, #ffffff);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .pier-briefing-btn.is-primary:hover:not(:disabled) {
@@ -153,13 +107,12 @@
 
 .pier-briefing-btn.is-subtle {
   background: var(--bg-subtle, #f3f4f6);
-  border-color: var(--border-subtle, rgba(17, 24, 39, 0.065));
+  border-color: transparent;
   color: var(--ink-primary, #111827);
 }
 
 .pier-briefing-btn.is-subtle:hover:not(:disabled) {
   background: var(--bg-hover, #eceef1);
-  border-color: var(--border-default, rgba(17, 24, 39, 0.1));
 }
 
 .pier-briefing-btn.is-active-mode {
@@ -173,10 +126,6 @@
   background: var(--tone-danger, #dc2626);
   border-color: var(--tone-danger, #dc2626);
   color: #ffffff;
-}
-
-.pier-briefing-btn.is-danger:hover:not(:disabled) {
-  filter: brightness(0.94);
 }
 
 .pier-briefing-btn.is-ghost {
@@ -196,32 +145,31 @@
 }
 
 /* Inputs */
-.pier-briefing-chat-input,
-.pier-briefing-reply-input,
 .pier-briefing-input,
 .pier-briefing-textarea,
 .pier-briefing-time-input {
   width: 100%;
   min-width: 0;
-  padding: 9px 12px;
-  border-radius: var(--radius-sm, 8px);
+  padding: 7px 10px;
+  border-radius: var(--radius-sm, 7px);
   border: 1px solid var(--border-default, rgba(17, 24, 39, 0.1));
   background: var(--bg-canvas, #ffffff);
   color: var(--ink-primary, #111827);
   font: inherit;
-  font-size: 13.5px;
-  transition:
-    border-color 0.15s ease,
-    box-shadow 0.15s ease;
+  font-size: 13px;
+  line-height: 1.45;
+  transition: border-color 0.14s ease;
 }
 
-.pier-briefing-chat-input:focus,
-.pier-briefing-reply-input:focus,
+.pier-briefing-input::placeholder,
+.pier-briefing-textarea::placeholder {
+  color: var(--briefing-ink-placeholder, #5c6473);
+}
+
 .pier-briefing-input:focus,
 .pier-briefing-textarea:focus {
   outline: none;
   border-color: var(--border-strong, rgba(17, 24, 39, 0.24));
-  box-shadow: 0 0 0 3px var(--accent-soft, rgba(24, 24, 27, 0.06));
 }
 
 .pier-briefing-time-input {
@@ -229,40 +177,162 @@
   padding: 4px 8px;
 }
 
-/* Error Banner */
-.pier-briefing-error-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: var(--radius-md, 10px);
-  background: var(--tone-danger-bg, #fef2f2);
-  border: 1px solid var(--tone-danger-border, rgba(220, 38, 38, 0.2));
-  color: var(--ink-primary, #111827);
-}
-
-.pier-briefing-error-copy {
-  flex: 1 1 240px;
-  min-width: 0;
-}
-
-.pier-briefing-error-copy strong {
-  display: block;
-  font-size: 13px;
-  font-weight: 600;
+.pier-briefing-form-error {
+  margin: 0;
+  font-size: 12.5px;
   color: var(--tone-danger, #dc2626);
 }
 
-.pier-briefing-error-copy p {
-  margin: 3px 0 0;
-  font-size: 12.5px;
-  color: var(--ink-secondary, #4b5563);
-  word-break: break-word;
+/* Anchored Popover Menu */
+.pier-briefing-menu-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
 }
 
-.pier-briefing-error-actions {
+.pier-briefing-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  z-index: 60;
+  min-width: 184px;
+  max-width: min(260px, calc(100vw - 24px));
+  padding: 4px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-default, rgba(17, 24, 39, 0.1));
+  background: var(--bg-elevated, #ffffff);
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(17, 24, 39, 0.1));
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pier-briefing-popover.is-right {
+  right: 0;
+}
+
+.pier-briefing-popover.is-left {
+  left: 0;
+}
+
+.pier-briefing-popover-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink-primary, #111827);
+  padding: 7px 10px;
+  border-radius: var(--radius-xs, 5px);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pier-briefing-popover-item:hover:not(:disabled) {
+  background: var(--bg-hover, #eceef1);
+}
+
+.pier-briefing-popover-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pier-briefing-popover-item.is-selected {
+  font-weight: 500;
+}
+
+.pier-briefing-popover-item.is-danger {
+  color: var(--tone-danger, #dc2626);
+}
+
+.pier-briefing-popover-item.is-back {
+  color: var(--ink-secondary, #4b5563);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.pier-briefing-popover-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.pier-briefing-popover-hint {
+  color: var(--briefing-ink-muted, #596170);
+  flex-shrink: 0;
+}
+
+.pier-briefing-check-mark {
+  color: var(--ink-primary, #111827);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.pier-briefing-popover-divider {
+  height: 1px;
+  background: var(--border-subtle, rgba(17, 24, 39, 0.065));
+  margin: 4px 6px;
+}
+
+.pier-briefing-popover-label {
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--briefing-ink-muted, #596170);
+}
+
+.pier-briefing-popover-error {
+  margin: 4px 8px;
+  font-size: 12px;
+  color: var(--tone-danger, #dc2626);
+}
+
+/* Host Settings Plugin Slot Panel */
+.pier-briefing-settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 0;
+}
+
+.pier-briefing-settings-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pier-briefing-settings-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary, #111827);
+}
+
+.pier-briefing-settings-desc {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-muted, #6b7280);
+}
+
+.pier-briefing-settings-pill {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted, #6b7280);
+  white-space: nowrap;
+}
+
+.pier-briefing-settings-pill.is-on {
+  color: var(--tone-running, #047857);
+}
+
+.pier-briefing-settings-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
@@ -270,47 +340,6 @@
 
 @media (max-width: 760px) {
   .pier-briefing-container {
-    padding: 14px 14px calc(76px + env(safe-area-inset-bottom, 0px));
-    gap: 14px;
-  }
-
-  .pier-briefing-card {
-    padding: 14px;
-  }
-
-  .pier-briefing-btn,
-  .pier-briefing-option-pill,
-  .pier-briefing-seg-btn {
-    min-height: 44px;
-  }
-
-  .pier-briefing-btn.is-sm {
-    min-height: 40px;
-  }
-
-  .pier-briefing-card-actions-secondary {
-    margin-left: 0;
-  }
-
-  .pier-briefing-chat-form {
-    flex-direction: column;
-  }
-
-  .pier-briefing-form-grid,
-  .pier-briefing-schedule-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .pier-briefing-modal-backdrop {
-    align-items: flex-end;
-    padding: 0;
-  }
-
-  .pier-briefing-modal,
-  .pier-briefing-modal.is-wide {
-    width: 100%;
-    max-height: 90vh;
-    border-radius: 18px 18px 0 0;
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding: 14px 16px calc(76px + env(safe-area-inset-bottom, 0px));
   }
 }

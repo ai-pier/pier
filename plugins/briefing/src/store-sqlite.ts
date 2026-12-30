@@ -3,32 +3,41 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
-import {
-  briefingLimits,
-  GLOBAL_COORDINATOR_ID,
-  type BriefingAuditRecord,
-  type BriefingBufferEntry,
-  type BriefingCoordinator,
-  type BriefingCounts,
-  type BriefingDigestState,
-  type BriefingItem,
-  type BriefingItemStatus,
-  type BriefingMemoryEntry,
-  type BriefingOwnerPrefs,
-  type BriefingSource,
-  type BriefingWatermark,
+import type {
+  BriefingAuditRecord,
+  BriefingBufferEntry,
+  BriefingCoordinator,
+  BriefingCoordinatorScope,
+  BriefingCounts,
+  BriefingDigestState,
+  BriefingItem,
+  BriefingItemStatus,
+  BriefingMemoryEntry,
+  BriefingOwnerPrefs,
+  BriefingQueueItemStatus,
+  BriefingSource,
+  BriefingTriageQueueEntry,
+  BriefingWatermark,
+  InboxFilterRule,
 } from './model.ts';
 import {
   rowToBuffer,
-  rowToItem,
   rowToWatermark,
   type AppendBufferInput,
   type BriefingBufferRow,
-  type BriefingItemRow,
   type BriefingStoreLike,
   type BriefingWatermarkRow,
+  type CountBriefingItemsQuery,
+  type EnqueueTriageInput,
+  type ExpectedActiveItemTarget,
+  type IngestInboxMessageResult,
   type ListBriefingItemsQuery,
+  type MarkReviewItemsDoneResult,
   type RecordAuditInput,
+  type ResolveItemsBySessionOptions,
+  type SkipQueuedTriageBySessionOptions,
+  type TriageQueueCounts,
+  type UpdateItemTriagePatch,
   type UpsertBriefingItemInput,
   type UpsertMemoryInput,
 } from './store-schema.ts';
@@ -36,13 +45,16 @@ import {
   initSqliteBriefingSchema,
   SqliteBriefingCoordinatorRepo,
 } from './store-sqlite-coordinators.ts';
-
-const PRIORITY_ORDER_SQL =
-  "CASE priority WHEN 'urgent' THEN 0 WHEN 'failed' THEN 1 WHEN 'review' THEN 2 ELSE 3 END";
+import { SqliteBriefingInboxRepo } from './store-sqlite-inbox.ts';
+import { SqliteBriefingItemsRepo } from './store-sqlite-items.ts';
+import { SqliteBriefingSyncRepo } from './store-sqlite-sync.ts';
 
 export class SqliteBriefingStore implements BriefingStoreLike {
   private readonly db: DatabaseSync;
   private readonly coords: SqliteBriefingCoordinatorRepo;
+  private readonly items: SqliteBriefingItemsRepo;
+  private readonly inbox: SqliteBriefingInboxRepo;
+  private readonly sync: SqliteBriefingSyncRepo;
   private closed = false;
 
   constructor(stateDir: string) {
@@ -54,6 +66,9 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     );
     initSqliteBriefingSchema(this.db);
     this.coords = new SqliteBriefingCoordinatorRepo(this.db);
+    this.items = new SqliteBriefingItemsRepo(this.db);
+    this.inbox = new SqliteBriefingInboxRepo(this.db);
+    this.sync = new SqliteBriefingSyncRepo(this.db, this.items, this.inbox);
   }
 
   private ensureOpen(): void {
@@ -123,169 +138,32 @@ export class SqliteBriefingStore implements BriefingStoreLike {
 
   upsertItem(input: UpsertBriefingItemInput): BriefingItem {
     this.ensureOpen();
-    const now = new Date().toISOString();
-    const coordId =
-      input.source === 'deterministic'
-        ? GLOBAL_COORDINATOR_ID
-        : (input.coordinatorId ?? GLOBAL_COORDINATOR_ID);
-    const existing = this.queryOne<BriefingItemRow>(
-      'SELECT * FROM briefing_items WHERE owner_id = ? AND coordinator_id = ? AND dedupe_key = ?',
-      input.ownerId,
-      coordId,
-      input.dedupeKey,
-    );
-    const optionsJson = JSON.stringify(input.suggestedOptions ?? []);
-    const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
-    if (existing) {
-      const nextStatus =
-        input.reopenIfClosed && (existing.status === 'resolved' || existing.status === 'dismissed')
-          ? 'open'
-          : existing.status;
-      this.db
-        .prepare(
-          `UPDATE briefing_items SET
-            session_id = ?, session_title = ?, group_id = ?, group_title = ?,
-            source = ?, priority = ?, reason = ?, title = ?, summary = ?,
-            suggested_options_json = ?, recommended_action = ?, status = ?,
-            snoozed_until = CASE WHEN ? = 'open' AND status != 'open' THEN NULL ELSE snoozed_until END,
-            resolved_at = CASE WHEN ? = 'open' THEN NULL ELSE resolved_at END,
-            resolved_by = CASE WHEN ? = 'open' THEN NULL ELSE resolved_by END,
-            metadata_json = COALESCE(?, metadata_json),
-            updated_at = ?
-          WHERE id = ?`,
-        )
-        .run(
-          input.sessionId,
-          input.sessionTitle,
-          input.groupId ?? null,
-          input.groupTitle ?? null,
-          input.source,
-          input.priority,
-          input.reason,
-          input.title,
-          input.summary,
-          optionsJson,
-          input.recommendedAction ?? null,
-          nextStatus,
-          nextStatus,
-          nextStatus,
-          nextStatus,
-          metadataJson,
-          now,
-          existing.id,
-        );
-      return this.getItem(input.ownerId, existing.id)!;
-    }
-    const id = randomUUID();
-    this.db
-      .prepare(
-        `INSERT INTO briefing_items (
-          id, owner_id, coordinator_id, dedupe_key, session_id, session_title, group_id, group_title,
-          source, priority, reason, title, summary, suggested_options_json,
-          recommended_action, status, metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.ownerId,
-        coordId,
-        input.dedupeKey,
-        input.sessionId,
-        input.sessionTitle,
-        input.groupId ?? null,
-        input.groupTitle ?? null,
-        input.source,
-        input.priority,
-        input.reason,
-        input.title,
-        input.summary,
-        optionsJson,
-        input.recommendedAction ?? null,
-        metadataJson,
-        now,
-        now,
-      );
-    return this.getItem(input.ownerId, id)!;
+    return this.items.upsertItem(input);
   }
-
   getItem(ownerId: string, id: string): BriefingItem | undefined {
     this.ensureOpen();
-    const row = this.queryOne<BriefingItemRow>(
-      'SELECT * FROM briefing_items WHERE owner_id = ? AND id = ?',
-      ownerId,
-      id,
-    );
-    return row ? rowToItem(row) : undefined;
+    return this.items.getItem(ownerId, id);
   }
-
   getItemByDedupeKey(
     ownerId: string,
     coordinatorId: string,
     dedupeKey: string,
   ): BriefingItem | undefined {
     this.ensureOpen();
-    const row = this.queryOne<BriefingItemRow>(
-      'SELECT * FROM briefing_items WHERE owner_id = ? AND coordinator_id = ? AND dedupe_key = ?',
-      ownerId,
-      coordinatorId,
-      dedupeKey,
-    );
-    return row ? rowToItem(row) : undefined;
+    return this.items.getItemByDedupeKey(ownerId, coordinatorId, dedupeKey);
   }
-
-  listActiveDeterministicItems(ownerId: string): BriefingItem[] {
-    this.ensureOpen();
-    return this.queryAll<BriefingItemRow>(
-      `SELECT * FROM briefing_items
-        WHERE owner_id = ? AND coordinator_id = ? AND source = 'deterministic'
-          AND status IN ('open', 'snoozed')
-        ORDER BY updated_at DESC`,
-      ownerId,
-      GLOBAL_COORDINATOR_ID,
-    ).map(rowToItem);
-  }
-
   listItems(query: ListBriefingItemsQuery): BriefingItem[] {
     this.ensureOpen();
-    const clauses = ['owner_id = ?'];
-    const params: SQLInputValue[] = [query.ownerId];
-    if (query.coordinatorId !== undefined) {
-      clauses.push('coordinator_id = ?');
-      params.push(query.coordinatorId);
-    } else if (query.coordinatorIds && query.coordinatorIds.length > 0) {
-      clauses.push(`coordinator_id IN (${query.coordinatorIds.map(() => '?').join(', ')})`);
-      params.push(...query.coordinatorIds);
-    }
-    if (query.statuses && query.statuses.length > 0) {
-      clauses.push(`status IN (${query.statuses.map(() => '?').join(', ')})`);
-      params.push(...query.statuses);
-    }
-    if (query.priority) {
-      clauses.push('priority = ?');
-      params.push(query.priority);
-    }
-    if (query.source) {
-      clauses.push('source = ?');
-      params.push(query.source);
-    }
-    if (query.groupId) {
-      clauses.push('group_id = ?');
-      params.push(query.groupId);
-    }
-    if (query.sessionId) {
-      clauses.push('session_id = ?');
-      params.push(query.sessionId);
-    }
-    params.push(Math.max(1, Math.min(briefingLimits.maxListLimit, query.limit ?? 100)));
-    return this.queryAll<BriefingItemRow>(
-      `SELECT * FROM briefing_items
-        WHERE ${clauses.join(' AND ')}
-        ORDER BY ${PRIORITY_ORDER_SQL} ASC, updated_at DESC
-        LIMIT ?`,
-      ...params,
-    ).map(rowToItem);
+    return this.items.listItems(query);
   }
-
+  listActiveSessionIds(ownerId: string): string[] {
+    this.ensureOpen();
+    return this.items.listActiveSessionIds(ownerId);
+  }
+  listActiveItemsBySessionIds(ownerId: string, sessionIds: readonly string[]): BriefingItem[] {
+    this.ensureOpen();
+    return this.items.listActiveItemsBySessionIds(ownerId, sessionIds);
+  }
   updateItemStatus(
     ownerId: string,
     id: string,
@@ -298,100 +176,226 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     },
   ): BriefingItem | undefined {
     this.ensureOpen();
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE briefing_items SET
-          status = ?, snoozed_until = ?, resolved_at = ?, resolved_by = ?,
-          last_request_id = COALESCE(?, last_request_id), updated_at = ?
-        WHERE owner_id = ? AND id = ?`,
-      )
-      .run(
-        patch.status,
-        patch.snoozedUntil ?? null,
-        patch.resolvedAt ?? null,
-        patch.resolvedBy ?? null,
-        patch.lastRequestId ?? null,
-        now,
-        ownerId,
-        id,
-      );
-    return res.changes ? this.getItem(ownerId, id) : undefined;
+    return this.items.updateItemStatus(ownerId, id, patch);
   }
-
+  updateItemTriage(
+    ownerId: string,
+    id: string,
+    patch: UpdateItemTriagePatch,
+  ): BriefingItem | undefined {
+    this.ensureOpen();
+    return this.items.updateItemTriage(ownerId, id, patch);
+  }
   resolveItemsBySession(
     ownerId: string,
     sessionId: string,
     resolvedBy: string,
-    options?: { reasons?: readonly string[]; onlySource?: BriefingSource },
+    options?: ResolveItemsBySessionOptions,
   ): number {
     this.ensureOpen();
-    const now = new Date().toISOString();
-    const clauses = ['owner_id = ?', 'session_id = ?', "status IN ('open', 'snoozed')"];
-    const params: SQLInputValue[] = [now, resolvedBy, now, ownerId, sessionId];
-    if (options?.onlySource) {
-      clauses.push('source = ?');
-      params.push(options.onlySource);
-    }
-    if (options?.reasons && options.reasons.length > 0) {
-      clauses.push(`reason IN (${options.reasons.map(() => '?').join(', ')})`);
-      params.push(...options.reasons);
-    }
-    const res = this.db
-      .prepare(
-        `UPDATE briefing_items
-            SET status = 'resolved', snoozed_until = NULL, resolved_at = ?, resolved_by = ?, updated_at = ?
-          WHERE ${clauses.join(' AND ')}`,
-      )
-      .run(...params);
-    return Number(res.changes ?? 0);
+    return this.items.resolveItemsBySession(ownerId, sessionId, resolvedBy, options);
   }
-
+  resolveItemsByIds(
+    ownerId: string,
+    targets: readonly ExpectedActiveItemTarget[],
+    resolvedBy: string,
+    resolvedAt: string,
+  ): { resolved: number; skippedQueue: number } {
+    this.ensureOpen();
+    return this.sync.resolveItemsByIds(ownerId, targets, resolvedBy, resolvedAt);
+  }
+  progressSessionTurn(
+    ownerId: string,
+    sessionId: string,
+    newTurnId: string,
+    resolvedBy: string,
+    nowIso: string,
+    options?: { eventCursor?: number; eventAt?: string },
+  ): { resolved: number; skippedQueue: number } {
+    this.ensureOpen();
+    return this.sync.progressSessionTurn(
+      ownerId,
+      sessionId,
+      newTurnId,
+      resolvedBy,
+      nowIso,
+      options,
+    );
+  }
+  markReviewItemsDone(
+    ownerId: string,
+    coordinatorIds?: readonly string[],
+  ): MarkReviewItemsDoneResult {
+    this.ensureOpen();
+    return this.items.markReviewItemsDone(ownerId, coordinatorIds);
+  }
   wakeSnoozedItems(ownerId: string, nowIso: string): number {
     this.ensureOpen();
-    const res = this.db
-      .prepare(
-        `UPDATE briefing_items
-            SET status = 'open', snoozed_until = NULL, updated_at = ?
-          WHERE owner_id = ? AND status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ?`,
-      )
-      .run(nowIso, ownerId, nowIso);
-    return Number(res.changes ?? 0);
+    return this.items.wakeSnoozedItems(ownerId, nowIso);
   }
-
   countItems(ownerId: string, options?: { source?: BriefingSource }): BriefingCounts {
     this.ensureOpen();
-    const clauses = ['owner_id = ?', "status IN ('open', 'snoozed')"];
-    const params: SQLInputValue[] = [ownerId];
-    if (options?.source) {
-      clauses.push('source = ?');
-      params.push(options.source);
-    }
-    const rows = this.queryAll<{ status: string; priority: string; cnt: number }>(
-      `SELECT status, priority, COUNT(*) AS cnt
-         FROM briefing_items
-        WHERE ${clauses.join(' AND ')}
-        GROUP BY status, priority`,
-      ...params,
+    return this.items.countItems(ownerId, options);
+  }
+  countItemsScoped(query: CountBriefingItemsQuery): BriefingCounts {
+    this.ensureOpen();
+    return this.items.countItemsScoped(query);
+  }
+  ingestInboxMessage(
+    itemInput: UpsertBriefingItemInput,
+    queueInput?: Omit<EnqueueTriageInput, 'itemId'>,
+  ): IngestInboxMessageResult {
+    this.ensureOpen();
+    return this.sync.ingestInboxMessage(itemInput, queueInput);
+  }
+
+  listInboxRules(ownerId: string): InboxFilterRule[] {
+    this.ensureOpen();
+    return this.inbox.listInboxRules(ownerId);
+  }
+  listAllInboxRules(): InboxFilterRule[] {
+    this.ensureOpen();
+    return this.inbox.listAllInboxRules();
+  }
+  getInboxRulesVersion(ownerId?: string): string {
+    this.ensureOpen();
+    return this.inbox.getInboxRulesVersion(ownerId);
+  }
+  getInboxRule(ownerId: string, id: string): InboxFilterRule | undefined {
+    this.ensureOpen();
+    return this.inbox.getInboxRule(ownerId, id);
+  }
+  saveInboxRule(rule: InboxFilterRule): InboxFilterRule {
+    this.ensureOpen();
+    return this.inbox.saveInboxRule(rule);
+  }
+  deleteInboxRule(ownerId: string, id: string): boolean {
+    this.ensureOpen();
+    return this.inbox.deleteInboxRule(ownerId, id);
+  }
+  enqueueTriageItem(input: EnqueueTriageInput): {
+    inserted: boolean;
+    entry?: BriefingTriageQueueEntry;
+  } {
+    this.ensureOpen();
+    return this.inbox.enqueueTriageItem(input);
+  }
+  listTriageQueue(
+    ownerId: string,
+    coordinatorId: string,
+    statuses?: readonly BriefingQueueItemStatus[],
+    limit?: number,
+  ): BriefingTriageQueueEntry[] {
+    this.ensureOpen();
+    return this.inbox.listTriageQueue(ownerId, coordinatorId, statuses, limit);
+  }
+  getTriageQueueCounts(ownerId: string, coordinatorId: string): TriageQueueCounts {
+    this.ensureOpen();
+    return this.inbox.getTriageQueueCounts(ownerId, coordinatorId);
+  }
+  listDistinctQueuedCoordinators(): Array<{ ownerId: string; coordinatorId: string }> {
+    this.ensureOpen();
+    return this.inbox.listDistinctQueuedCoordinators();
+  }
+  listTriageBatchByBatchId(ownerId: string, batchId: string): BriefingTriageQueueEntry[] {
+    this.ensureOpen();
+    return this.inbox.listTriageBatchByBatchId(ownerId, batchId);
+  }
+  listStaleProcessingEntries(): BriefingTriageQueueEntry[] {
+    this.ensureOpen();
+    return this.inbox.listStaleProcessingEntries();
+  }
+  claimTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    batchId: string,
+    dispatchRequestId: string,
+    limit: number,
+    nowIso: string,
+    options?: { ignoreAvailableAt?: boolean },
+  ): BriefingTriageQueueEntry[] {
+    this.ensureOpen();
+    return this.inbox.claimTriageBatch(
+      ownerId,
+      coordinatorId,
+      batchId,
+      dispatchRequestId,
+      limit,
+      nowIso,
+      options,
     );
-    const counts: BriefingCounts = {
-      urgent: 0,
-      review: 0,
-      failed: 0,
-      digest: 0,
-      snoozed: 0,
-      actionable: 0,
-    };
-    for (const row of rows) {
-      const n = Number(row.cnt);
-      if (row.status === 'snoozed') counts.snoozed += n;
-      else if (row.priority === 'urgent') counts.urgent += n;
-      else if (row.priority === 'review') counts.review += n;
-      else if (row.priority === 'failed') counts.failed += n;
-      else if (row.priority === 'digest') counts.digest += n;
-    }
-    counts.actionable = counts.urgent + counts.review + counts.failed;
-    return counts;
+  }
+  completeTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    ids: readonly string[],
+    nowIso: string,
+    status?: 'done' | 'skipped',
+  ): number {
+    this.ensureOpen();
+    return this.inbox.completeTriageBatch(ownerId, coordinatorId, ids, nowIso, status);
+  }
+  requeueOrFailTriageBatch(
+    ownerId: string,
+    coordinatorId: string,
+    ids: readonly string[],
+    error: string,
+    maxAttempts: number,
+    nextAvailableAt: string,
+    nowIso: string,
+  ): { requeued: string[]; failed: string[] } {
+    this.ensureOpen();
+    return this.inbox.requeueOrFailTriageBatch(
+      ownerId,
+      coordinatorId,
+      ids,
+      error,
+      maxAttempts,
+      nextAvailableAt,
+      nowIso,
+    );
+  }
+  skipQueuedTriageBySession(
+    ownerId: string,
+    sessionId: string,
+    nowIso: string,
+    options?: SkipQueuedTriageBySessionOptions,
+  ): number {
+    this.ensureOpen();
+    return this.inbox.skipQueuedTriageBySession(ownerId, sessionId, nowIso, options);
+  }
+  skipQueuedTriageByItem(
+    ownerId: string,
+    itemId: string,
+    nowIso: string,
+    options?: { onlyQueued?: boolean },
+  ): number {
+    this.ensureOpen();
+    return this.inbox.skipQueuedTriageByItem(ownerId, itemId, nowIso, options);
+  }
+  pruneCompletedTriageQueue(olderThanIso: string): number {
+    this.ensureOpen();
+    return this.inbox.pruneCompletedTriageQueue(olderThanIso);
+  }
+  rebindUnassignedTriageQueue(
+    ownerId: string,
+    targetCoordinatorId: string,
+    nowIso: string,
+    scope?: BriefingCoordinatorScope,
+  ): number {
+    this.ensureOpen();
+    return this.inbox.rebindUnassignedTriageQueue(ownerId, targetCoordinatorId, nowIso, scope);
+  }
+  recoverStaleProcessingTriage(
+    maxAttempts: number,
+    nowIso: string,
+  ): { recovered: number; failedItemIds: Array<{ ownerId: string; itemId: string }> } {
+    this.ensureOpen();
+    return this.inbox.recoverStaleProcessingTriage(maxAttempts, nowIso);
+  }
+  retryTriageItem(ownerId: string, itemId: string, coordinatorId: string, nowIso: string): boolean {
+    this.ensureOpen();
+    return this.inbox.retryTriageItem(ownerId, itemId, coordinatorId, nowIso);
   }
 
   getWatermark(
@@ -417,25 +421,28 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     lastEventAt: string,
   ): BriefingWatermark {
     this.ensureOpen();
-    const now = new Date().toISOString();
     this.db
       .prepare(
         `INSERT INTO briefing_watermarks (owner_id, coordinator_id, session_id, last_processed_turn_id, last_event_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(coordinator_id, session_id) DO UPDATE SET
-           owner_id = excluded.owner_id,
-           last_processed_turn_id = excluded.last_processed_turn_id,
-           last_event_at = excluded.last_event_at,
-           updated_at = excluded.updated_at`,
+           owner_id = excluded.owner_id, last_processed_turn_id = excluded.last_processed_turn_id,
+           last_event_at = excluded.last_event_at, updated_at = excluded.updated_at`,
       )
-      .run(ownerId, coordinatorId, sessionId, lastProcessedTurnId, lastEventAt, now);
+      .run(
+        ownerId,
+        coordinatorId,
+        sessionId,
+        lastProcessedTurnId,
+        lastEventAt,
+        new Date().toISOString(),
+      );
     return this.getWatermark(ownerId, coordinatorId, sessionId)!;
   }
 
   appendBuffer(input: AppendBufferInput): { inserted: boolean; entry?: BriefingBufferEntry } {
     this.ensureOpen();
     const id = randomUUID();
-    const now = new Date().toISOString();
     const res = this.db
       .prepare(
         `INSERT OR IGNORE INTO briefing_buffer (
@@ -454,7 +461,7 @@ export class SqliteBriefingStore implements BriefingStoreLike {
         input.turnId,
         input.excerpt,
         input.eventAt,
-        now,
+        new Date().toISOString(),
       );
     if (!res.changes) return { inserted: false };
     const row = this.queryOne<BriefingBufferRow>('SELECT * FROM briefing_buffer WHERE id = ?', id)!;
@@ -464,10 +471,7 @@ export class SqliteBriefingStore implements BriefingStoreLike {
   listUnconsumedBuffer(ownerId: string, coordinatorId: string, limit = 50): BriefingBufferEntry[] {
     this.ensureOpen();
     return this.queryAll<BriefingBufferRow>(
-      `SELECT * FROM briefing_buffer
-        WHERE owner_id = ? AND coordinator_id = ? AND consumed_at IS NULL
-        ORDER BY created_at ASC
-        LIMIT ?`,
+      `SELECT * FROM briefing_buffer WHERE owner_id = ? AND coordinator_id = ? AND consumed_at IS NULL ORDER BY created_at ASC LIMIT ?`,
       ownerId,
       coordinatorId,
       Math.max(1, Math.min(200, limit)),
@@ -492,12 +496,11 @@ export class SqliteBriefingStore implements BriefingStoreLike {
   ): number {
     this.ensureOpen();
     if (ids.length === 0) return 0;
-    const placeholders = ids.map(() => '?').join(', ');
+    const ph = ids.map(() => '?').join(', ');
     const res = this.db
       .prepare(
-        `UPDATE briefing_buffer
-            SET consumed_at = ?
-          WHERE owner_id = ? AND coordinator_id = ? AND consumed_at IS NULL AND id IN (${placeholders})`,
+        `UPDATE briefing_buffer SET consumed_at = ?
+          WHERE owner_id = ? AND coordinator_id = ? AND consumed_at IS NULL AND id IN (${ph})`,
       )
       .run(consumedAt, ownerId, coordinatorId, ...ids);
     return Number(res.changes ?? 0);
@@ -507,22 +510,18 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.coords.listMemories(ownerId, coordinatorId);
   }
-
   upsertMemory(input: UpsertMemoryInput): BriefingMemoryEntry {
     this.ensureOpen();
     return this.coords.upsertMemory(input);
   }
-
   deleteMemory(ownerId: string, coordinatorId: string, key: string): boolean {
     this.ensureOpen();
     return this.coords.deleteMemory(ownerId, coordinatorId, key);
   }
-
   recordAudit(input: RecordAuditInput): BriefingAuditRecord {
     this.ensureOpen();
     return this.coords.recordAudit(input);
   }
-
   listAudits(ownerId: string, coordinatorId: string, limit = 50): BriefingAuditRecord[] {
     this.ensureOpen();
     return this.coords.listAudits(ownerId, coordinatorId, limit);

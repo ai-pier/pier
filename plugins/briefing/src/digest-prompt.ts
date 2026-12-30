@@ -1,12 +1,11 @@
 import {
-  coordinatorDigestPayloadSchema,
+  buildDefaultBriefingPrompt,
   formatCoordinatorScopeLabel,
-  type BriefingBufferEntry,
+  triageBatchPayloadSchema,
   type BriefingCoordinator,
-  type BriefingDigestTrigger,
   type BriefingItem,
   type BriefingMemoryEntry,
-  type CoordinatorDigestPayload,
+  type TriageBatchPayload,
 } from './model.ts';
 
 export function readStoredAncestors(item: BriefingItem): readonly string[] | undefined {
@@ -15,51 +14,122 @@ export function readStoredAncestors(item: BriefingItem): readonly string[] | und
   return raw.filter((v): v is string => typeof v === 'string');
 }
 
+function extractFencedCodeBlocks(rawText: string): Array<{ lang: string; body: string }> {
+  const lines = rawText.split(/\r?\n/);
+  const blocks: Array<{ lang: string; body: string }> = [];
+  let openFence: { char: '`' | '~'; len: number; lang: string; lines: string[] } | null = null;
+
+  for (const line of lines) {
+    if (!openFence) {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (!openMatch) continue;
+      const marker = openMatch[1]!;
+      const info = openMatch[2] ?? '';
+      const char = marker[0] as '`' | '~';
+      // Per CommonMark spec, backtick fence info strings cannot contain backticks.
+      if (char === '`' && info.includes('`')) continue;
+      const lang = info.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+      openFence = { char, len: marker.length, lang, lines: [] };
+      continue;
+    }
+
+    const closePattern = openFence.char === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
+    const closeMatch = closePattern.exec(line);
+    if (closeMatch && closeMatch[1]!.length >= openFence.len) {
+      blocks.push({ lang: openFence.lang, body: openFence.lines.join('\n') });
+      openFence = null;
+    } else {
+      openFence.lines.push(line);
+    }
+  }
+
+  // EOF-truncated (unclosed) fence block is still collected as the final block.
+  if (openFence) {
+    blocks.push({ lang: openFence.lang, body: openFence.lines.join('\n') });
+  }
+  return blocks;
+}
+
 /**
  * Extracts and validates the last ```json ... ``` fenced block (or raw JSON object)
- * matching CoordinatorDigestPayload from a coordinator reply.
+ * matching TriageBatchPayload from a coordinator reply.
  */
-export function parseCoordinatorDigestPayload(
-  rawText: string,
-): CoordinatorDigestPayload | undefined {
+export function parseTriageBatchPayload(rawText: string): TriageBatchPayload | undefined {
   const trimmed = rawText.trim();
   if (!trimmed) return undefined;
 
   const candidates: string[] = [];
-  const fencePattern = /```(?:json)?\s*([\s\S]*?)```/gi;
-  for (const match of trimmed.matchAll(fencePattern)) {
-    if (match[1]?.trim()) candidates.push(match[1].trim());
-  }
-  candidates.reverse();
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    candidates.push(trimmed);
+  const seen = new Set<string>();
+  const addCandidate = (candidate: string) => {
+    if (!candidate || seen.has(candidate)) return;
+    seen.add(candidate);
+    candidates.push(candidate);
+  };
+
+  const fencedBlocks = extractFencedCodeBlocks(trimmed);
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const block = fencedBlocks[i]!;
+    const body = block.body.trim();
+    if (!body) continue;
+    if (block.lang === 'json' || (block.lang === '' && body.startsWith('{'))) {
+      addCandidate(body);
+    }
   }
 
+  if (trimmed.startsWith('{')) {
+    addCandidate(trimmed);
+  }
+
+  let lastErrorName: string | undefined;
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate) as unknown;
-      const validated = coordinatorDigestPayloadSchema.safeParse(parsed);
+      const validated = triageBatchPayloadSchema.safeParse(parsed);
       if (validated.success) return validated.data;
-    } catch {
-      /* try next candidate */
+      lastErrorName = lastErrorName ?? 'SchemaValidationError';
+    } catch (err) {
+      lastErrorName = err instanceof Error ? err.name : 'SyntaxError';
+      continue;
     }
+  }
+  if (candidates.length > 0) {
+    console.warn(
+      `[pier.briefing] Failed to parse triage JSON payload (candidatesTried=${candidates.length}, errorName=${lastErrorName ?? 'ParseError'})`,
+    );
   }
   return undefined;
 }
 
-export function buildDigestPrompt(input: {
-  coordinator: Pick<BriefingCoordinator, 'id' | 'name' | 'scope' | 'defaultPrompt'>;
-  trigger: BriefingDigestTrigger;
+export function buildTriageBatchPrompt(input: {
+  coordinator: Pick<
+    BriefingCoordinator,
+    'id' | 'name' | 'scope' | 'defaultPrompt' | 'allowAutoReply'
+  >;
+  batchId: string;
   memories: readonly BriefingMemoryEntry[];
-  openDeterministicItems: readonly BriefingItem[];
-  bufferEntries: readonly BriefingBufferEntry[];
+  items: readonly BriefingItem[];
 }): string {
   const scopeLabel = formatCoordinatorScopeLabel(input.coordinator.scope, false);
+  const allowAutoReply = Boolean(input.coordinator.allowAutoReply);
+  const rawSystemPrompt = input.coordinator.defaultPrompt.trim();
+  const systemPrompt =
+    !allowAutoReply &&
+    (!rawSystemPrompt ||
+      rawSystemPrompt.includes('auto_handled') ||
+      rawSystemPrompt.includes('autoHandled'))
+      ? buildDefaultBriefingPrompt(false)
+      : rawSystemPrompt || buildDefaultBriefingPrompt(allowAutoReply);
+
+  const autoReplyNote = allowAutoReply
+    ? 'allowAutoReply=true（仅当策略记忆明确授权某类低风险例行回复时，方可代回原主控并归入 auto_handled）'
+    : 'allowAutoReply=false（严格只分类，严禁自动代回原会话！所有消息只能分为 action_needed / review / filtered）';
+
   const sections: string[] = [
-    input.coordinator.defaultPrompt.trim(),
+    systemPrompt,
     '',
-    `## 当前总控实例：${input.coordinator.name}（id=${input.coordinator.id}，作用域=${scopeLabel}）`,
-    `## 本次整理触发来源：${input.trigger}`,
+    `## 当前分拣目标：${input.coordinator.name}（id=${input.coordinator.id}，作用域=${scopeLabel}）`,
+    `## 分拣批次：${input.batchId}（共 ${input.items.length} 条来源会话新回复）`,
+    `## 自动代回权限：${autoReplyNote}`,
   ];
 
   if (input.memories.length > 0) {
@@ -68,39 +138,28 @@ export function buildDigestPrompt(input: {
       sections.push(`- [${mem.key}] ${mem.title}: ${mem.content}`);
     }
   } else {
-    sections.push('', '## 总控策略记忆', '（暂无自定义策略，请严格按默认保守策略执行）');
+    sections.push('', '## 总控策略记忆', '（暂无自定义策略，请严格按默认保守策略分拣）');
   }
 
-  if (input.openDeterministicItems.length > 0) {
-    sections.push('', '## 当前确定性事件队列（本作用域内实时捕获）');
-    for (const item of input.openDeterministicItems) {
-      const groupTag = item.groupTitle ? ` [${item.groupTitle}]` : '';
-      const opts =
-        item.suggestedOptions.length > 0 ? ` | 候选: ${item.suggestedOptions.join(' / ')}` : '';
-      sections.push(
-        `- (${item.priority}/${item.reason})${groupTag} session=${item.sessionId} (${item.sessionTitle}): ${item.title} — ${item.summary}${opts}`,
-      );
-    }
+  sections.push('', '## 待分拣来源会话消息列表（请务必覆盖每一条 messageId）');
+  for (const item of input.items) {
+    const groupTag = item.groupTitle ? ` | 分组=${item.groupTitle}` : '';
+    const body = (item.rawText || item.summary || '').replace(/\n/g, '\n  ');
+    sections.push(
+      `### messageId=${item.id}${groupTag} | 来源会话=${item.sessionTitle} (${item.sessionId}) | 时间=${item.createdAt}`,
+      `  ${body}`,
+    );
   }
 
-  if (input.bufferEntries.length > 0) {
-    sections.push('', '## 新增会话回合结论增量（每条已截断至 ≤2KB）');
-    for (const entry of input.bufferEntries) {
-      const groupTag = entry.groupTitle ? ` [${entry.groupTitle}]` : '';
-      sections.push(
-        `- session=${entry.sessionId}${groupTag} (${entry.sessionTitle}, turn=${entry.turnId}, at=${entry.eventAt}):\n  ${entry.excerpt.replace(/\n/g, '\n  ')}`,
-      );
-    }
-  } else {
-    sections.push('', '## 新增会话回合结论增量', '（本次无新增软事件结论，仅需复核确定性队列）');
-  }
-
+  const bucketEnum = input.coordinator.allowAutoReply
+    ? 'action_needed|review|filtered|auto_handled'
+    : 'action_needed|review|filtered';
   sections.push(
     '',
     '## 输出契约',
-    '请提炼精简结论，并在回复末尾输出一个 ```json 代码块（或直接调用 briefing_* MCP 工具）：',
+    `请优先调用 MCP 工具 \`briefing_triage_apply\`（传入 batchId="${input.batchId}" 与 decisions 数组），或在回复末尾输出一个 \`\`\`json 代码块：`,
     '```json',
-    '{"items":[{"dedupeKey":"coord:<sessionId>:<topic>","sessionId":"<id>","priority":"urgent|review|failed|digest","reason":"coordinator_digest","title":"一句话标题","summary":"背景与建议","suggestedOptions":["方案 A","方案 B"],"recommendedAction":"推荐动作"}],"autoHandled":[{"sessionId":"<id>","action":"动作名","summary":"按哪条策略记忆自动推进的说明"}]}',
+    `{"batchId":"${input.batchId}","decisions":[{"messageId":"<id>","bucket":"${bucketEnum}","title":"简短标题(<=80字)","summary":"一句话背景提炼(<=240字)","reason":"分类依据","suggestedOptions":["建议回复1","建议回复2"]}]}`,
     '```',
   );
 

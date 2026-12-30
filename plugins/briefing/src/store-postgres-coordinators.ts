@@ -1,29 +1,49 @@
+import { randomUUID } from 'node:crypto';
+import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   createDefaultDigestState,
+  type BriefingAuditRecord,
   type BriefingCoordinator,
   type BriefingDigestState,
+  type BriefingMemoryEntry,
   type BriefingOwnerPrefs,
 } from './model.ts';
 import {
   buildPostgresV1ToV2MigrationStatements,
   buildPostgresV2Statements,
   buildPostgresV2ToV3MigrationStatements,
-  type PostgresBriefingTables,
 } from './store-migrations.ts';
 import {
+  buildPostgresV3ToV4MigrationStatements,
+  type PostgresBriefingV4Tables,
+} from './store-migrations-v4.ts';
+import {
+  buildPostgresV4ToV5MigrationStatements,
+  buildPostgresV5ToV6MigrationStatements,
+  buildPostgresV6ToV7MigrationStatements,
+  buildPostgresV7ToV8MigrationStatements,
+} from './store-migrations-v5.ts';
+import {
+  memoryCreateCandidateKey,
+  rowToAudit,
   rowToCoordinator,
   rowToDigestState,
+  rowToMemory,
   rowToOwnerPrefs,
+  type BriefingAuditRow,
   type BriefingCoordinatorRow,
   type BriefingDigestRow,
+  type BriefingMemoryRow,
   type BriefingOwnerPrefsRow,
+  type RecordAuditInput,
+  type UpsertMemoryInput,
 } from './store-schema.ts';
 
 export async function runPostgresBriefingMigrations(
   tx: PluginSqlExecutor,
   migrationsTable: string,
-  tables: PostgresBriefingTables,
+  tables: PostgresBriefingV4Tables,
 ): Promise<void> {
   const applied = await tx.query<{ version: number | string }>(
     `SELECT version FROM ${migrationsTable} WHERE plugin_id = 'briefing' ORDER BY version ASC`,
@@ -62,14 +82,71 @@ export async function runPostgresBriefingMigrations(
        VALUES ('briefing', 3, '003_briefing_overview_enabled')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
+    versions.add(3);
+  }
+
+  if (!versions.has(4)) {
+    for (const stmt of buildPostgresV3ToV4MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 4, '004_briefing_coordinator_inbox_v2')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+    versions.add(4);
+  }
+
+  if (!versions.has(5)) {
+    for (const stmt of buildPostgresV4ToV5MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 5, '005_briefing_triage_queue_seq_idempotency')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  }
+
+  if (!versions.has(6)) {
+    for (const stmt of buildPostgresV5ToV6MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 6, '006_briefing_active_since_event_cursor')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  }
+
+  if (!versions.has(7)) {
+    for (const stmt of buildPostgresV6ToV7MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 7, '007_briefing_session_watermarks')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  }
+
+  if (!versions.has(8)) {
+    for (const stmt of buildPostgresV7ToV8MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 8, '008_briefing_triage_queue_cleanup_index')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
   }
 }
 
 export class PostgresBriefingCoordinatorRepo {
   private readonly db: PluginPostgresDatabaseContext;
-  private readonly t: PostgresBriefingTables;
+  private readonly t: PostgresBriefingV4Tables;
 
-  constructor(db: PluginPostgresDatabaseContext, tables: PostgresBriefingTables) {
+  constructor(db: PluginPostgresDatabaseContext, tables: PostgresBriefingV4Tables) {
     this.db = db;
     this.t = tables;
   }
@@ -152,11 +229,12 @@ export class PostgresBriefingCoordinatorRepo {
       `INSERT INTO ${this.t.coordinators} (
         id, owner_id, name, enabled, scope_json, coordinator_session_id,
         deterministic_only, default_prompt, debounce_seconds,
+        max_wait_seconds, max_batch_size, allow_auto_reply,
         morning_enabled, morning_time, evening_enabled, evening_time,
         custom_cron, timezone, notify_digest_enabled,
         last_digest_at, last_digest_status, last_digest_error, last_digest_error_code,
         consecutive_failures, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
       ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
         enabled = EXCLUDED.enabled,
@@ -165,6 +243,9 @@ export class PostgresBriefingCoordinatorRepo {
         deterministic_only = EXCLUDED.deterministic_only,
         default_prompt = EXCLUDED.default_prompt,
         debounce_seconds = EXCLUDED.debounce_seconds,
+        max_wait_seconds = EXCLUDED.max_wait_seconds,
+        max_batch_size = EXCLUDED.max_batch_size,
+        allow_auto_reply = EXCLUDED.allow_auto_reply,
         morning_enabled = EXCLUDED.morning_enabled,
         morning_time = EXCLUDED.morning_time,
         evening_enabled = EXCLUDED.evening_enabled,
@@ -188,6 +269,9 @@ export class PostgresBriefingCoordinatorRepo {
         coord.deterministicOnly,
         coord.defaultPrompt,
         coord.debounceSeconds,
+        coord.maxWaitSeconds,
+        coord.maxBatchSize,
+        coord.allowAutoReply,
         coord.morningEnabled,
         coord.morningTime,
         coord.eveningEnabled,
@@ -208,16 +292,31 @@ export class PostgresBriefingCoordinatorRepo {
   }
 
   async deleteCoordinator(ownerId: string, id: string): Promise<boolean> {
+    const nowIso = new Date().toISOString();
     return this.db.transaction(async (tx) => {
       const check = await tx.query<{ id: string }>(
         `SELECT id FROM ${this.t.coordinators} WHERE owner_id = $1 AND id = $2`,
         [ownerId, id],
       );
       if (check.rows.length === 0) return false;
-      await tx.query(`DELETE FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2`, [
-        ownerId,
-        id,
-      ]);
+      await tx.query(
+        `UPDATE ${this.t.triageQueue}
+            SET status = 'failed', last_error = 'coordinator_not_found', updated_at = $1
+          WHERE owner_id = $2 AND coordinator_id = $3 AND status IN ('queued', 'processing')`,
+        [nowIso, ownerId, id],
+      );
+      await tx.query(
+        `UPDATE ${this.t.items}
+            SET triage_status = 'failed', triage_error = 'coordinator_not_found', updated_at = $1
+          WHERE owner_id = $2 AND coordinator_id = $3 AND source = 'lead_inbox'
+            AND status = 'open' AND triage_status IN ('pending', 'queued', 'triaging')`,
+        [nowIso, ownerId, id],
+      );
+      await tx.query(
+        `DELETE FROM ${this.t.items}
+          WHERE owner_id = $1 AND coordinator_id = $2 AND source != 'lead_inbox'`,
+        [ownerId, id],
+      );
       await tx.query(
         `DELETE FROM ${this.t.watermarks} WHERE owner_id = $1 AND coordinator_id = $2`,
         [ownerId, id],
@@ -319,5 +418,95 @@ export class PostgresBriefingCoordinatorRepo {
       ],
     );
     return this.getDigestState(state.ownerId, coordinatorId);
+  }
+
+  async listMemories(ownerId: string, coordinatorId: string): Promise<BriefingMemoryEntry[]> {
+    const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.memories} WHERE owner_id = $1 AND coordinator_id = $2 ORDER BY updated_at DESC, key ASC`,
+      [ownerId, coordinatorId],
+    );
+    return res.rows.map(rowToMemory);
+  }
+
+  async upsertMemory(input: UpsertMemoryInput): Promise<BriefingMemoryEntry> {
+    const now = new Date().toISOString();
+    if (input.createOnly) {
+      for (let attempt = 0; attempt < 64; attempt += 1) {
+        const candidateKey = memoryCreateCandidateKey(input.key, attempt);
+        const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
+          `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+           ON CONFLICT (owner_id, coordinator_id, key) DO NOTHING RETURNING *`,
+          [
+            randomUUID(),
+            input.ownerId,
+            input.coordinatorId,
+            candidateKey,
+            input.title,
+            input.content,
+            input.updatedBy,
+            now,
+          ],
+        );
+        if (res.rows[0]) return rowToMemory(res.rows[0]);
+      }
+      throw new PierError('conflict', 'Unable to allocate a unique memory key.', 409);
+    }
+    const res = await this.db.query<BriefingMemoryRow & Record<string, unknown>>(
+      `INSERT INTO ${this.t.memories} (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+       ON CONFLICT (owner_id, coordinator_id, key) DO UPDATE SET
+         title = EXCLUDED.title, content = EXCLUDED.content, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at RETURNING *`,
+      [
+        randomUUID(),
+        input.ownerId,
+        input.coordinatorId,
+        input.key,
+        input.title,
+        input.content,
+        input.updatedBy,
+        now,
+      ],
+    );
+    return rowToMemory(res.rows[0]!);
+  }
+
+  async deleteMemory(ownerId: string, coordinatorId: string, key: string): Promise<boolean> {
+    const res = await this.db.query(
+      `DELETE FROM ${this.t.memories} WHERE owner_id = $1 AND coordinator_id = $2 AND key = $3`,
+      [ownerId, coordinatorId, key],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async recordAudit(input: RecordAuditInput): Promise<BriefingAuditRecord> {
+    const res = await this.db.query<BriefingAuditRow & Record<string, unknown>>(
+      `INSERT INTO ${this.t.audits} (id, owner_id, coordinator_id, session_id, session_title, action, summary, request_id, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [
+        randomUUID(),
+        input.ownerId,
+        input.coordinatorId,
+        input.sessionId ?? null,
+        input.sessionTitle ?? null,
+        input.action,
+        input.summary,
+        input.requestId ?? null,
+        new Date().toISOString(),
+      ],
+    );
+    return rowToAudit(res.rows[0]!);
+  }
+
+  async listAudits(
+    ownerId: string,
+    coordinatorId: string,
+    limit = 50,
+  ): Promise<BriefingAuditRecord[]> {
+    const res = await this.db.query<BriefingAuditRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.audits} WHERE owner_id = $1 AND coordinator_id = $2 ORDER BY created_at DESC LIMIT $3`,
+      [ownerId, coordinatorId, Math.max(1, Math.min(200, limit))],
+    );
+    return res.rows.map(rowToAudit);
   }
 }

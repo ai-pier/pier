@@ -26,11 +26,16 @@ export {
 } from './collector.ts';
 export {
   BriefingDigestRunner,
-  buildDigestPrompt,
-  parseCoordinatorDigestPayload,
+  buildTriageBatchPrompt,
+  parseTriageBatchPayload,
   type DigestRunResult,
   type DigestRunnerOptions,
 } from './digest-runner.ts';
+export {
+  TriageQueueRunner,
+  type TriageBatchExecutionContext,
+  type TriageBatchExecutionResult,
+} from './triage-queue.ts';
 export { BriefingScheduler } from './scheduler.ts';
 export { BriefingService, type BriefingServiceOptions } from './service.ts';
 export { BriefingClient } from './client.ts';
@@ -39,6 +44,7 @@ export { briefingTools } from './tools.ts';
 export interface BriefingPluginOptions {
   digestTimeoutMs?: number;
   onboardingBacklogMs?: number;
+  listSessionsTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -56,16 +62,16 @@ function readSkillBody(): string {
 }
 
 export const briefingSkillSummary = [
-  '## Overview & Multi-Instance Coordinators (`@ai-pier/plugin-briefing`)',
+  '## Coordinator Inbox & AI Triage (`@ai-pier/plugin-briefing`)',
   '',
-  'Zero-token deterministic Overview queue (hidden in primary nav until activated, progressive overdue-backlog hint in sidebar) with 1..N scoped AI Coordinator instances, per-instance policy memory, editable prompt, debounce/morning/evening/cron digesting, and fail-visible degradation (`pier briefing status|list|reply|resolve|snooze|dismiss|digest|chat|coordinator|onboarding|visibility|config|memory|audits`, MCP tools `briefing_*`).',
+  'Coordinator Inbox for matter lead replies with priority filter rules, persistent debounced/batched FIFO triage queue, AI coordinator sorting (action_needed / review / filtered / auto_handled), inline reply to original leads, and policy memory (`pier briefing status|list|reply|resolve|rules|flush|coordinator|memory|audits`, MCP tools `briefing_*`).',
 ].join('\n');
 
 export const briefingSkillBundles: readonly PierPluginSkillBundle[] = [
   {
     name: 'pier-briefing',
     description:
-      'Operate the AI Pier Overview queue and multi-instance Coordinators (0-model deterministic default, progressive backlog hint, visibility toggle, scoped coordinators, inline reply, resolve, snooze, digest, policy memory, schedule config) via `pier briefing` CLI and `briefing_*` MCP tools.',
+      'Operate the AI Pier Coordinator Inbox & AI triage supervisor (lead-only capture, priority filter rules, persistent FIFO debounced/batched triage queue, inline reply, policy memory) via `pier briefing` CLI and `briefing_*` MCP tools.',
     body: readSkillBody,
   },
 ];
@@ -76,7 +82,7 @@ export function createBriefingPlugin(options: BriefingPluginOptions = {}): PierP
     id: 'briefing',
     name: 'Overview',
     description:
-      'Overview · Zero-token deterministic decision queue paired with optional multi-instance coordinators, policy memory, editable prompt, and scheduled digests.',
+      'Coordinator Inbox · Pure matter-lead reply inbox with priority filter rules, persistent FIFO debounced/batched triage queue, and AI supervisor sorting.',
     version: manifest.version,
     scope: 'hub-only',
     cli: registerCli,
@@ -116,6 +122,7 @@ export function createBriefingPlugin(options: BriefingPluginOptions = {}): PierP
       const service = new BriefingService(host, store, {
         digestTimeoutMs,
         onboardingBacklogMs,
+        listSessionsTimeoutMs: options.listSessionsTimeoutMs,
         now: options.now,
       });
 

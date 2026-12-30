@@ -13,6 +13,7 @@ export function register(host: PierWebPluginHost) {
   let overviewEnabled = false;
   let onboardingHint: BriefingOnboardingHint | null = null;
   let lastCatalogRevision: number | undefined;
+  let statusSeq = 0;
   const stateListeners = new Set<() => void>();
 
   const notifyListeners = () => {
@@ -34,10 +35,11 @@ export function register(host: PierWebPluginHost) {
       overviewEnabled = nextEnabled;
       changed = true;
     }
-    const safeBadge =
-      Number.isFinite(snap.counts.actionable) && snap.counts.actionable > 0
-        ? Math.trunc(snap.counts.actionable)
-        : 0;
+    const rawBadge =
+      typeof snap.counts.actionNeeded === 'number'
+        ? snap.counts.actionNeeded
+        : snap.counts.actionable;
+    const safeBadge = Number.isFinite(rawBadge) && rawBadge > 0 ? Math.trunc(rawBadge) : 0;
     if (safeBadge !== actionableCount) {
       actionableCount = safeBadge;
       changed = true;
@@ -47,14 +49,26 @@ export function register(host: PierWebPluginHost) {
     notifyListeners();
   };
 
-  const pollStatus = () => {
+  const pollStatus = (fresh = false) => {
+    const seq = ++statusSeq;
+    const url = fresh ? '/api/plugins/briefing/status?fresh=1' : '/api/plugins/briefing/status';
     void host
-      .request<BriefingStatusSnapshot>('/api/plugins/briefing/status')
-      .then(applyStatus)
-      .catch(() => undefined);
+      .request<BriefingStatusSnapshot>(url)
+      .then((snap) => {
+        if (seq !== statusSeq) return;
+        applyStatus(snap);
+      })
+      .catch((err) => {
+        if (seq !== statusSeq) return;
+        console.warn(
+          '[pier.briefing] Background status poll failed:',
+          err instanceof Error ? err.message : String(err),
+        );
+      });
   };
 
   const activateOverview = async (openAfter = true) => {
+    const seq = ++statusSeq;
     const snap = await host.request<BriefingStatusSnapshot>(
       '/api/plugins/briefing/onboarding/activate',
       {
@@ -63,11 +77,12 @@ export function register(host: PierWebPluginHost) {
         body: JSON.stringify({}),
       },
     );
-    applyStatus(snap);
+    if (seq === statusSeq) applyStatus(snap);
     if (openAfter) host.openWorkspaceView('briefing');
   };
 
   const setOverviewVisibility = async (enabled: boolean) => {
+    const seq = ++statusSeq;
     const snap = await host.request<BriefingStatusSnapshot>(
       '/api/plugins/briefing/onboarding/visibility',
       {
@@ -76,7 +91,20 @@ export function register(host: PierWebPluginHost) {
         body: JSON.stringify({ enabled }),
       },
     );
-    applyStatus(snap);
+    if (seq === statusSeq) applyStatus(snap);
+  };
+
+  let pollDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingFreshPoll = false;
+  const schedulePollStatus = (fresh = false) => {
+    if (fresh) pendingFreshPoll = true;
+    if (pollDebounceTimer !== undefined) clearTimeout(pollDebounceTimer);
+    pollDebounceTimer = setTimeout(() => {
+      pollDebounceTimer = undefined;
+      const shouldFresh = pendingFreshPoll;
+      pendingFreshPoll = false;
+      pollStatus(shouldFresh);
+    }, 120);
   };
 
   pollStatus();
@@ -86,6 +114,12 @@ export function register(host: PierWebPluginHost) {
     if (rev !== lastCatalogRevision) {
       lastCatalogRevision = rev;
       pollStatus();
+    }
+  });
+  const unsubEvents = host.onEvent?.((event) => {
+    if (!overviewEnabled) return;
+    if (event.type === 'session.read_cursors.updated') {
+      schedulePollStatus(true);
     }
   });
 
@@ -165,6 +199,24 @@ export function register(host: PierWebPluginHost) {
       let currentState: PierWebState = host.getState();
       let disposed = false;
 
+      const stableOnSelectSession = (sessionId: string) => currentCtx.selectSession(sessionId);
+      const stableOnOpenSidePaneTab = (tabId: string) => currentCtx.openSidePaneTab(tabId);
+      const stableOnStatusChange = (snap: BriefingStatusSnapshot) => {
+        statusSeq += 1;
+        applyStatus(snap);
+      };
+      const stableOnAssist: PierWebPluginHost['configureWithCoordinator'] | undefined =
+        host.configureWithCoordinator
+          ? (request) => host.configureWithCoordinator!(request)
+          : undefined;
+      const stableOnOpenNewSession: PierWebPluginHost['openNewSession'] | undefined =
+        host.openNewSession ? (opts) => host.openNewSession(opts) : undefined;
+      const stableOnEvent: PierWebPluginHost['onEvent'] | undefined = host.onEvent
+        ? (listener) => host.onEvent!(listener)
+        : initialCtx.onEvent
+          ? (listener) => (currentCtx.onEvent ?? initialCtx.onEvent)!(listener)
+          : undefined;
+
       const render = () => {
         if (disposed) return;
         root.render(
@@ -177,10 +229,13 @@ export function register(host: PierWebPluginHost) {
             devices={currentState.devices}
             principalRole={currentState.principalRole}
             catalogRevision={currentState.catalogRevision}
-            onSelectSession={(sessionId) => currentCtx.selectSession(sessionId)}
-            onOpenSidePaneTab={(tabId) => currentCtx.openSidePaneTab(tabId)}
+            onSelectSession={stableOnSelectSession}
+            onOpenSidePaneTab={stableOnOpenSidePaneTab}
             onBadgeCountChange={updateBadge}
-            onStatusChange={applyStatus}
+            onStatusChange={stableOnStatusChange}
+            onAssist={stableOnAssist}
+            onOpenNewSession={stableOnOpenNewSession}
+            onEvent={stableOnEvent}
           />,
         );
       };
@@ -217,6 +272,8 @@ export function register(host: PierWebPluginHost) {
   });
 
   return () => {
+    if (pollDebounceTimer !== undefined) clearTimeout(pollDebounceTimer);
+    unsubEvents?.();
     unsubStatus();
     unregisterSettings();
     unregisterCommand();

@@ -1,74 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { PierError, type AttentionItem, type Receipt, type Session } from '@ai-pier/core';
-import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
-import {
-  classifyActionableAttentionItems,
-  isAttentionSuppressedByExisting,
-} from './attention-sync.ts';
+import { PierError, type Receipt, type Session } from '@ai-pier/core';
+import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import { BriefingScheduleError, parseCronExpression, validateTimezone } from './cron-schedule.ts';
 import {
-  briefingLimits,
   coordinatorToBriefingConfig,
-  createDefaultBriefingConfig,
   createDefaultBriefingCoordinator,
-  createDefaultDigestState,
-  createEmptyBriefingCounts,
   DEFAULT_BRIEFING_PROMPT,
-  deriveAvailableGroups,
   GLOBAL_COORDINATOR_ID,
-  matchesCoordinatorScope,
   normalizeCoordinatorScope,
   type BriefingConfig,
   type BriefingCoordinator,
   type BriefingCoordinatorCreateInput,
   type BriefingCoordinatorPatch,
   type BriefingCoordinatorSessionInfo,
-  type BriefingCoordinatorSummary,
-  type BriefingCounts,
-  type BriefingItem,
-  type BriefingOnboardingHint,
-  type BriefingOwnerPrefs,
-  type BriefingStatusSnapshot,
 } from './model.ts';
 import type { BriefingScheduler } from './scheduler.ts';
 import { normalizeUuidRequestId } from './service-items.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
-
-function readStoredAncestors(item: BriefingItem): readonly string[] | undefined {
-  const raw = item.metadata?.ancestorGroupIds;
-  if (!Array.isArray(raw)) return undefined;
-  return raw.filter((v): v is string => typeof v === 'string');
-}
-
-export function itemMatchesCoordinator(
-  item: BriefingItem,
-  coord: BriefingCoordinator,
-  topology: ReadonlyMap<string, SessionTopologyInfo>,
-): boolean {
-  if (item.source === 'coordinator') {
-    return item.coordinatorId === coord.id;
-  }
-  const topo = topology.get(item.sessionId);
-  return matchesCoordinatorScope(coord.scope, {
-    groupId: topo?.groupId ?? item.groupId,
-    ancestorGroupIds: topo?.ancestorGroupIds ?? readStoredAncestors(item),
-  });
-}
-
-export function countBriefingItems(items: readonly BriefingItem[]): BriefingCounts {
-  const counts = createEmptyBriefingCounts();
-  for (const item of items) {
-    if (item.status === 'snoozed') counts.snoozed += 1;
-    else if (item.status !== 'open') continue;
-    else if (item.priority === 'urgent') counts.urgent += 1;
-    else if (item.priority === 'review') counts.review += 1;
-    else if (item.priority === 'failed') counts.failed += 1;
-    else if (item.priority === 'digest') counts.digest += 1;
-  }
-  counts.actionable = counts.urgent + counts.review + counts.failed;
-  return counts;
-}
+import type { TriageQueueRunner } from './triage-queue.ts';
 
 export async function buildCoordinatorSessionInfo(
   sessionId: string | undefined,
@@ -78,7 +28,12 @@ export async function buildCoordinatorSessionInfo(
   if (!sessionId) return undefined;
   let found = visibleById.get(sessionId);
   if (!found && readSession) {
-    found = await readSession(sessionId).catch(() => undefined);
+    found = await readSession(sessionId).catch((err) => {
+      console.warn(
+        `[pier.briefing] Coordinator session lookup failed for session=${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    });
   }
   if (found) {
     return {
@@ -95,60 +50,6 @@ export async function buildCoordinatorSessionInfo(
     agent: 'unknown',
     activityState: 'unknown',
     available: false,
-  };
-}
-
-export function computeOnboardingHint(input: {
-  coordinators: readonly BriefingCoordinator[];
-  prefs: BriefingOwnerPrefs;
-  topology: ReadonlyMap<string, SessionTopologyInfo>;
-  attentionItems: readonly AttentionItem[];
-  existingDeterministicByKey?: ReadonlyMap<string, BriefingItem>;
-  nowMs: number;
-  thresholdMs: number;
-}): BriefingOnboardingHint {
-  const coordSessionIds = new Set(
-    input.coordinators.map((c) => c.coordinatorSessionId).filter((id): id is string => Boolean(id)),
-  );
-  const classified = classifyActionableAttentionItems({
-    attentionItems: input.attentionItems,
-    coordSessionIds,
-    topology: input.topology,
-  });
-  const trackIds = new Set<string>();
-  const sessionIds = new Set<string>();
-  let oldestWaitingMs = 0;
-
-  for (const entry of classified) {
-    const existing = input.existingDeterministicByKey?.get(entry.dedupeKey);
-    if (isAttentionSuppressedByExisting(existing, entry.attentionAt)) continue;
-    sessionIds.add(entry.sessionId);
-    trackIds.add(entry.trackKey);
-    if (entry.atMs !== undefined) {
-      const ageMs = Math.max(0, input.nowMs - entry.atMs);
-      if (ageMs > oldestWaitingMs) oldestWaitingMs = ageMs;
-    }
-  }
-
-  const waitingCount = trackIds.size;
-  const waitingSessionCount = sessionIds.size;
-  const dismissed = Boolean(input.prefs.hintDismissedAt);
-  const hitOverdueBacklog =
-    waitingCount >= briefingLimits.onboardingMinWaitingCount &&
-    oldestWaitingMs >= input.thresholdMs;
-  // Proactive Overview onboarding banners are intentionally disabled to avoid
-  // interrupting users; Overview remains opt-in via Settings or CLI.
-  const shouldShow = false;
-
-  return {
-    shouldShow,
-    dismissed,
-    ...(input.prefs.hintDismissedAt && { dismissedAt: input.prefs.hintDismissedAt }),
-    waitingCount,
-    waitingSessionCount,
-    oldestWaitingMs,
-    thresholdMs: input.thresholdMs,
-    ...(hitOverdueBacklog ? { reason: 'attention_backlog_overdue' as const } : {}),
   };
 }
 
@@ -234,12 +135,18 @@ export async function applyCoordinatorPatch(input: {
     ...base,
     ...(patch.name !== undefined && { name: patch.name.trim() || base.name }),
     ...(patch.enabled !== undefined && { enabled: patch.enabled }),
-    ...(patch.scope !== undefined && { scope: normalizeCoordinatorScope(patch.scope) }),
+    ...(patch.scope !== undefined && {
+      scope: normalizeCoordinatorScope(patch.scope),
+      scopeCorrupted: undefined,
+    }),
     ...(patch.coordinatorSessionId !== undefined && {
       coordinatorSessionId: patch.coordinatorSessionId?.trim() || undefined,
     }),
     ...(patch.deterministicOnly !== undefined && { deterministicOnly: patch.deterministicOnly }),
     debounceSeconds,
+    ...(patch.maxWaitSeconds !== undefined && { maxWaitSeconds: patch.maxWaitSeconds }),
+    ...(patch.maxBatchSize !== undefined && { maxBatchSize: patch.maxBatchSize }),
+    ...(patch.allowAutoReply !== undefined && { allowAutoReply: patch.allowAutoReply }),
     ...(patch.morningEnabled !== undefined && { morningEnabled: patch.morningEnabled }),
     ...(patch.morningTime !== undefined && { morningTime: patch.morningTime }),
     ...(patch.eveningEnabled !== undefined && { eveningEnabled: patch.eveningEnabled }),
@@ -257,6 +164,7 @@ export async function applyCoordinatorPatch(input: {
 export async function createCoordinatorRecord(input: {
   store: BriefingStoreLike;
   scheduler: BriefingScheduler;
+  triageQueue: TriageQueueRunner;
   host: PierPluginServerHost;
   ownerId: string;
   data: BriefingCoordinatorCreateInput;
@@ -291,196 +199,15 @@ export async function createCoordinatorRecord(input: {
     });
   }
 
+  const rebound = saved.scopeCorrupted
+    ? 0
+    : await input.store.rebindUnassignedTriageQueue(input.ownerId, saved.id, nowIso, saved.scope);
+  if (rebound > 0 && saved.coordinatorSessionId) {
+    await input.triageQueue.scheduleCoordinator(input.ownerId, saved.id);
+  }
   await input.scheduler.rescheduleCoordinator(input.ownerId, saved.id);
   input.host.notifyWorkspaceChange();
   return saved;
-}
-
-export async function buildCoordinatorSummaries(input: {
-  host: PierPluginServerHost;
-  store: BriefingStoreLike;
-  request: unknown;
-  ownerId: string;
-  coordinators: readonly BriefingCoordinator[];
-  allOpenAndSnoozedItems: readonly BriefingItem[];
-  topology: ReadonlyMap<string, SessionTopologyInfo>;
-  visibleById: ReadonlyMap<string, Session>;
-}): Promise<BriefingCoordinatorSummary[]> {
-  const summaries: BriefingCoordinatorSummary[] = [];
-  const readFallback = async (sessionId: string) => {
-    const principal = input.host.getRequestPrincipal(input.request);
-    if (principal?.role === 'user') {
-      const allowed = await input.host.authorizeSession(input.request, 'read', sessionId);
-      if (!allowed) return undefined;
-    }
-    const detail = await input.host.readSession(sessionId, 1);
-    return detail.session;
-  };
-  for (const coord of input.coordinators) {
-    const [digest, pendingBufferCount] = await Promise.all([
-      input.store.getDigestState(input.ownerId, coord.id),
-      input.store.countUnconsumedBuffer(input.ownerId, coord.id),
-    ]);
-    const scopedItems = input.allOpenAndSnoozedItems.filter((item) =>
-      itemMatchesCoordinator(item, coord, input.topology),
-    );
-    const coordinatorSession = await buildCoordinatorSessionInfo(
-      coord.coordinatorSessionId,
-      input.visibleById,
-      readFallback,
-    );
-    summaries.push({
-      ...coord,
-      digest: { ...digest, coordinatorId: coord.id, pendingBufferCount },
-      counts: countBriefingItems(scopedItems),
-      coordinatorSession,
-    });
-  }
-  return summaries;
-}
-
-export async function buildBriefingStatusSnapshot(input: {
-  host: PierPluginServerHost;
-  store: BriefingStoreLike;
-  request: unknown;
-  ownerId: string;
-  coordinatorId?: string;
-  topology: ReadonlyMap<string, SessionTopologyInfo>;
-  nowMs?: number;
-  onboardingBacklogMs?: number;
-  reconcileAttention?: (args: {
-    attentionItems: readonly AttentionItem[];
-    topology: ReadonlyMap<string, SessionTopologyInfo>;
-    sessionsById: ReadonlyMap<string, Session>;
-    nowIso: string;
-  }) => Promise<number>;
-}): Promise<BriefingStatusSnapshot> {
-  const nowMs = input.nowMs ?? Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  await input.store.wakeSnoozedItems(input.ownerId, nowIso);
-
-  const [coordinators, prefs, visible, attentionResult] = await Promise.all([
-    input.store.listCoordinators(input.ownerId),
-    input.store.getOwnerPrefs(input.ownerId),
-    input.host.listSessionsForRequest(input.request),
-    input.host.listAttention
-      ? input.host
-          .listAttention({ request: input.request })
-          .then((items) => ({ ok: true as const, items }))
-          .catch((err) => {
-            input.host.log('warn', 'pier.briefing.status_attention_read_failed', {
-              ownerId: input.ownerId,
-              error: err instanceof Error ? err.message : String(err),
-            });
-            return { ok: false as const, items: [] as AttentionItem[] };
-          })
-      : Promise.resolve({ ok: false as const, items: [] as AttentionItem[] }),
-  ]);
-  const attentionItems = attentionResult.items;
-
-  const principal = input.host.getRequestPrincipal(input.request);
-  const visibleById = new Map<string, Session>(visible.sessions.map((s) => [s.id, s]));
-
-  // Only reconcile when listAttention succeeded; never treat a read failure as an empty snapshot.
-  if (prefs.overviewEnabled && attentionResult.ok && input.reconcileAttention) {
-    await input.reconcileAttention({
-      attentionItems,
-      topology: input.topology,
-      sessionsById: visibleById,
-      nowIso,
-    });
-  }
-
-  const [allOpenAndSnoozed, closedDeterministic] = await Promise.all([
-    input.store.listItems({ ownerId: input.ownerId, statuses: ['open', 'snoozed'], limit: 200 }),
-    prefs.overviewEnabled
-      ? Promise.resolve([] as BriefingItem[])
-      : input.store.listItems({
-          ownerId: input.ownerId,
-          source: 'deterministic',
-          statuses: ['resolved', 'dismissed'],
-          limit: 200,
-        }),
-  ]);
-
-  const visibleItems =
-    principal?.role === 'user'
-      ? allOpenAndSnoozed.filter((item) => visibleById.has(item.sessionId))
-      : allOpenAndSnoozed;
-
-  const deterministicItems = visibleItems.filter((item) => item.source === 'deterministic');
-  const deterministicCounts = countBriefingItems(deterministicItems);
-  const totalCounts = countBriefingItems(visibleItems);
-
-  const summaries = await buildCoordinatorSummaries({
-    host: input.host,
-    store: input.store,
-    request: input.request,
-    ownerId: input.ownerId,
-    coordinators,
-    allOpenAndSnoozedItems: visibleItems,
-    topology: input.topology,
-    visibleById,
-  });
-
-  let activeSummary = input.coordinatorId
-    ? summaries.find((s) => s.id === input.coordinatorId)
-    : undefined;
-  if (input.coordinatorId && !activeSummary) {
-    throw new PierError('not_found', `总控实例不存在（${input.coordinatorId}）。`, 404);
-  }
-  if (!activeSummary) {
-    const mcpCaller = input.host.getMcpCaller?.(input.request)?.sessionId;
-    if (mcpCaller) activeSummary = summaries.find((s) => s.coordinatorSessionId === mcpCaller);
-    if (!activeSummary && prefs.defaultCoordinatorId) {
-      activeSummary = summaries.find((s) => s.id === prefs.defaultCoordinatorId);
-    }
-    if (!activeSummary && summaries.length > 0) activeSummary = summaries[0];
-  }
-
-  const existingDeterministicByKey = new Map<string, BriefingItem>();
-  for (const item of closedDeterministic) existingDeterministicByKey.set(item.dedupeKey, item);
-
-  const onboardingHint = computeOnboardingHint({
-    coordinators,
-    prefs,
-    topology: input.topology,
-    attentionItems,
-    existingDeterministicByKey,
-    nowMs,
-    thresholdMs: input.onboardingBacklogMs ?? briefingLimits.defaultOnboardingBacklogMs,
-  });
-
-  const visibleSessionIds = new Set(visible.sessions.filter((s) => !s.archived).map((s) => s.id));
-  const availableGroups = deriveAvailableGroups(
-    input.topology,
-    principal?.role === 'user' ? visibleSessionIds : undefined,
-  );
-
-  const config = activeSummary
-    ? coordinatorToBriefingConfig(activeSummary)
-    : createDefaultBriefingConfig(input.ownerId, nowIso, { deterministicOnly: true });
-  const digest = activeSummary
-    ? activeSummary.digest
-    : createDefaultDigestState(input.ownerId, nowIso);
-
-  return {
-    ownerId: input.ownerId,
-    overviewEnabled: prefs.overviewEnabled,
-    counts: input.coordinatorId && activeSummary ? activeSummary.counts : totalCounts,
-    deterministicCounts,
-    config,
-    digest,
-    ...(activeSummary?.coordinatorSession && {
-      coordinatorSession: activeSummary.coordinatorSession,
-    }),
-    ...(activeSummary && { activeCoordinatorId: activeSummary.id }),
-    ...(prefs.defaultCoordinatorId && { defaultCoordinatorId: prefs.defaultCoordinatorId }),
-    coordinators: summaries,
-    onboardingHint,
-    availableGroups,
-    defaultPromptTemplate: DEFAULT_BRIEFING_PROMPT,
-  };
 }
 
 export async function sendCoordinatorChatMessage(input: {
@@ -530,6 +257,7 @@ export async function createCoordinatorSessionForInstance(input: {
   host: PierPluginServerHost;
   store: BriefingStoreLike;
   scheduler: BriefingScheduler;
+  triageQueue: TriageQueueRunner;
   request: unknown;
   ownerId: string;
   coordinatorId?: string;
@@ -555,6 +283,7 @@ export async function createCoordinatorSessionForInstance(input: {
     coord = await createCoordinatorRecord({
       store: input.store,
       scheduler: input.scheduler,
+      triageQueue: input.triageQueue,
       host: input.host,
       ownerId: input.ownerId,
       data: { name: '全局总控', scope: { kind: 'all' }, enabled: true },
@@ -564,7 +293,7 @@ export async function createCoordinatorSessionForInstance(input: {
   const resolvedCwd = input.cwd?.trim() || homedir() || process.cwd();
   const introText =
     input.initialText?.trim() ||
-    `${coord.defaultPrompt}\n\n你已被绑定为总控「${coord.name}」（id=${coord.id}）。请先简短确认就绪，后续我会通过增量整理或快捷批示向你下发任务。`;
+    `${coord.defaultPrompt}\n\n你已被绑定为主控收件箱总控「${coord.name}」（id=${coord.id}）。请简短确认就绪，后续收件箱会将事项主控的新回复分批交由你分拣。`;
   const receipt = await input.host.createSession({
     agent: input.agent,
     cwd: resolvedCwd,
@@ -578,11 +307,16 @@ export async function createCoordinatorSessionForInstance(input: {
   if (!sessionId) {
     throw new PierError('coordinator_create_failed', '创建总控会话未返回会话 ID。', 502);
   }
+  const nowIso = new Date().toISOString();
   const updated = await input.store.saveCoordinator({
     ...coord,
     coordinatorSessionId: sessionId,
-    updatedAt: new Date().toISOString(),
+    updatedAt: nowIso,
   });
+  if (!updated.scopeCorrupted) {
+    await input.store.rebindUnassignedTriageQueue(input.ownerId, updated.id, nowIso, updated.scope);
+    await input.triageQueue.scheduleCoordinator(input.ownerId, updated.id);
+  }
   await input.scheduler.rescheduleCoordinator(input.ownerId, updated.id);
   input.host.notifyWorkspaceChange();
   return {

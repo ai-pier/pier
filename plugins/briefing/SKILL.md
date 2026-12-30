@@ -1,38 +1,47 @@
 ---
 name: pier-briefing
-description: Operate the AI Pier Overview queue and multi-instance Coordinators (0-model deterministic default, progressive backlog hint, visibility toggle, scoped coordinators, inline reply, resolve, snooze, digest, policy memory, schedule config) via `pier briefing` CLI and `briefing_*` MCP tools.
+description: Operate and configure the AI Pier Session Inbox & rule-based AI triage router (general session rule routing by role/agent/device/cwd/optional-group/keywords, persistent FIFO debounced/batched triage queue, target session binding, inline reply, policy memory) via `pier briefing` CLI and `briefing_*` MCP tools.
 ---
 
-# AI Pier Overview & Multi-Instance Coordinators (`@ai-pier/plugin-briefing`)
+# Session Inbox & Rule-Based AI Triage (`@ai-pier/plugin-briefing`)
 
-Use `@ai-pier/plugin-briefing` (**Overview / 总览**) to triage multi-device / multi-group sessions with a zero-token deterministic Overview queue by default, plus optional `1..N` independent AI Coordinator instances scoped to the entire workspace, selected groups (including sub-groups), or standalone sessions.
+## Agent-Assisted Configuration Workflow
 
-## Architecture
+Any ordinary session can inspect and configure the user's Session Inbox end-to-end via `pier briefing` CLI (run `pier briefing <subcommand> --help` for full flags):
 
-- **Zero-Burden Default (Hidden Until Activated, 0 Auto-Enabled Coordinators)**: Fresh installs start with `overviewEnabled = false` (hidden in primary nav / mobile tab bar / command palette) and 0 enabled AI coordinators (0 tokens, 0 background timers). Users can toggle primary navigation visibility anytime with zero restart via `pier briefing visibility --show|--hide` or **Plugins → Overview → Settings**.
-- **Deterministic Overdue-Backlog Hint**: Directly evaluates `host.listAttention()` timestamps (`at`). Only when `!overviewEnabled && !dismissed && waitingCount >= 2 && oldestWaitingMs >= 30m` does a subtle sidebar banner offer one-click Overview activation (`pier briefing onboarding activate` / `dismiss` / `reset-hint`). Activating Overview enables the 0-token deterministic view without forcing an AI coordinator session.
-- **1..N Scoped Coordinators**: Each coordinator instance owns its own `name`, `enabled` flag, `scope` (`all` | `groups` with `includeDescendants` | `standalone`), bound session, policy memory, editable default prompt, debounce/morning/evening/cron schedule, 0-model switch, buffer, watermarks, digests, and audits. Every bound coordinator session is globally excluded from all coordinators' event ingestion to prevent recursion.
-- **Fail-Visible & 0-Model Mode**: Toggle `deterministicOnly` per coordinator anytime. When AI digest fails or a coordinator session is unavailable, errors are surfaced honestly while the deterministic Overview list remains fully interactive.
+1. **Inspect current state first** (`--json`):
+   - `pier briefing status --json`
+   - `pier briefing rules list --json`
+   - `pier briefing config get --json`
+   - `pier briefing memory list --json`
+2. **Configure routing rules** (first-match-wins by ascending `priority`):
+   - Supports `sourceRoles` (`lead` / `member` / `standalone` / `any_non_child`), `agents`, `deviceIds`, `cwdPrefixes`, `includeSessionIds`, `excludeSessionIds`, optional `groupIds` / `excludeGroupIds`, `matchKeywords`, zero-token `ignoreKeywords`, `action` (`triage` / `inbox_direct` / `filter_out`), and direct per-rule `targetSessionId`.
+   - Create / update / test / delete:
+     - `pier briefing rules add --name "<name>" --priority 50 --agents codex --cwd-prefixes /workspace/app --target-session <sid> --json`
+     - `pier briefing rules update <id> --priority 30 --ignore-keywords "heartbeat,ping" --json` (pass `""` to clear optional lists or `--target-session ""`)
+     - `pier briefing rules explain --session <sid> --agent codex --cwd /workspace/app --text "<sample>" --json`
+     - `pier briefing rules delete <id> --json`
+3. **Bind triage session & tune batching / auto-reply**:
+   - `pier briefing config set --session <sid> --debounce 10 --max-wait 30 --max-batch 10 --allow-auto-reply false --json`
+   - Or manage named instances via `pier briefing coordinator list|create|update|create-session|delete`.
+4. **Save user habits as policy memory** (pick a clean kebab-case slug key like `quiet-hours` or `filter-progress` automatically — never ask users to invent keys):
+   - `pier briefing memory set <key> --title "<title>" --content "<policy>" --json`
+   - `pier briefing memory delete <key> --json`
 
-## CLI Reference
+## Core Safety Invariants
 
-All commands support `--json`:
+- **Topology-Optional**: Works with or without a topology plugin (defaults to `lead` when topology is active, normal `standalone` sessions otherwise).
+- **Zero Ping-Pong Loops**: Every bound coordinator session and every enabled rule's `targetSessionId` is globally excluded from inbox capture.
+- **Conservative Default**: `allowAutoReply` defaults to `false`; only classify into `action_needed` / `review` / `filtered` unless explicitly enabled and authorized by policy memory.
 
-- `pier briefing status [--coordinator <id>]` — Overview visibility, queue counts, coordinator instances, backlog hint, digest state
-- `pier briefing visibility --show|--hide` — zero-restart toggle for the primary navigation Overview entry
-- `pier briefing onboarding activate|dismiss|reset-hint` — activate Overview (0-token), dismiss backlog reminder, or restore reminder
-- `pier briefing list [--coordinator <id>] [--status open,snoozed] [--priority urgent|review|failed|digest] [--group <id>]`
-- `pier briefing reply <id> "<text>" [--request-id <id>]` — send decision directly to target session and auto-resolve
-- `pier briefing resolve <id> [--note "..."]` / `snooze <id>` / `dismiss <id>`
-- `pier briefing digest [--coordinator <id>]` — trigger manual digest
-- `pier briefing chat "<batch instruction>" [--coordinator <id>]` — send batch command to coordinator session
-- `pier briefing coordinator list|show <id>|create|update <id>|delete <id>` — manage 1..N coordinator instances (`--name`, `--scope all|groups|standalone`, `--groups <csv>`, `--include-descendants true|false`, `--enabled true|false`, `--session <sessionId>`, `--deterministic-only`, `--debounce`, `--morning`, `--evening`, `--cron`, `--timezone`, `--notify`, `--prompt`)
-- `pier briefing coordinator create-session --agent <agent> --cwd <cwd> [--coordinator <id>]`
-- `pier briefing memory list|upsert|delete [--coordinator <id>]`
-- `pier briefing audits [--coordinator <id>]` / `audit-add [--coordinator <id>]`
+## CLI & MCP Quick Reference
 
-## MCP Tools
+```bash
+pier briefing status|list|reply|resolve|flush|visibility --help
+pier briefing rules list|add|create|update|delete|explain --help
+pier briefing config get|set --help
+pier briefing coordinator list|show|create|update|delete|create-session --help
+pier briefing memory list|set|upsert|delete --help
+```
 
-- `briefing_status`, `briefing_coordinator_list`, `briefing_onboarding_dismiss`
-- `briefing_list`, `briefing_resolve`, `briefing_dispatch_reply`, `briefing_upsert_item`, `briefing_audit_record`
-- `briefing_memory_list`, `briefing_memory_upsert`, `briefing_memory_delete`
+- **MCP tools**: `briefing_status`, `briefing_list`, `briefing_triage_apply`, `briefing_triage_flush`, `briefing_rules_list`, `briefing_rules_explain`, `briefing_dispatch_reply`, `briefing_resolve`, `briefing_memory_list`, `briefing_memory_upsert`, `briefing_memory_delete`, `briefing_audit_record`.

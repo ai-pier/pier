@@ -1,12 +1,12 @@
 import type { PluginAgentToolDefinition } from '@ai-pier/core/plugin';
-import { briefingPriorities, briefingItemStatuses } from './model.ts';
+import { briefingBuckets, briefingItemStatuses, briefingPriorities } from './model.ts';
 
 export const briefingTools: readonly PluginAgentToolDefinition[] = [
   {
     name: 'briefing_status',
     title: 'Briefing Status',
     description:
-      'Inspect the Needs-You queue counts, multi-coordinator instances, onboarding hint, digest status/errors, and schedule configuration.',
+      'Inspect Coordinator Inbox counts, queue batching status, coordinator instances, and schedule configuration.',
     access: 'read',
     inputSchema: {
       type: 'object',
@@ -25,49 +25,150 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
     },
   },
   {
-    name: 'briefing_coordinator_list',
-    title: 'List Briefing Coordinators',
-    description: 'List all configured Briefing Coordinator instances for the current owner.',
+    name: 'briefing_triage_apply',
+    title: 'Apply Coordinator Triage Decisions',
+    description:
+      'Submit structured triage classifications (action_needed, review, filtered, auto_handled) for a batch of inbox messageIds.',
+    access: 'read-write',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['decisions'],
+      properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
+        batchId: { type: 'string', minLength: 1, maxLength: 128 },
+        decisions: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['messageId', 'bucket'],
+            properties: {
+              messageId: { type: 'string', minLength: 1, maxLength: 128 },
+              bucket: { type: 'string', enum: [...briefingBuckets] },
+              title: { type: 'string', minLength: 1, maxLength: 180 },
+              summary: { type: 'string', minLength: 1, maxLength: 1200 },
+              reason: { type: 'string', maxLength: 400 },
+              suggestedOptions: {
+                type: 'array',
+                maxItems: 6,
+                items: { type: 'string', minLength: 1, maxLength: 240 },
+              },
+            },
+          },
+        },
+        autoHandled: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['action', 'summary'],
+            properties: {
+              messageId: { type: 'string', maxLength: 128 },
+              sessionId: { type: 'string', maxLength: 256 },
+              action: { type: 'string', minLength: 1, maxLength: 120 },
+              summary: { type: 'string', minLength: 1, maxLength: 1200 },
+              requestId: { type: 'string', maxLength: 128 },
+            },
+          },
+        },
+      },
+    },
+    async handler(args, ctx) {
+      return ctx.request({
+        method: 'POST',
+        url: '/api/plugins/briefing/triage/apply',
+        payload: args,
+      });
+    },
+  },
+  {
+    name: 'briefing_triage_flush',
+    title: 'Flush Triage Queue Immediately',
+    description: 'Skip debounce and flush queued lead messages to the coordinator immediately.',
+    access: 'read-write',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
+      },
+    },
+    async handler(args, ctx) {
+      return ctx.request({
+        method: 'POST',
+        url: '/api/plugins/briefing/triage/flush',
+        payload: args,
+      });
+    },
+  },
+  {
+    name: 'briefing_rules_list',
+    title: 'List Inbox Filter Rules',
+    description: 'List all priority-ordered Coordinator Inbox filter rules for the current owner.',
+    access: 'read',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    annotations: { readOnlyHint: true },
+    async handler(_args, ctx) {
+      return ctx.request({ method: 'GET', url: '/api/plugins/briefing/rules' });
+    },
+  },
+  {
+    name: 'briefing_rules_explain',
+    title: 'Explain Inbox Filter Rule Match',
+    description: 'Evaluate which inbox filter rule matches a candidate lead message and why.',
     access: 'read',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      properties: {},
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string', minLength: 1, maxLength: 256 },
+        sessionTitle: { type: 'string', maxLength: 240 },
+        eventType: { type: 'string', enum: ['turn.completed', 'turn.failed'] },
+        text: { type: 'string', maxLength: 16384 },
+        agent: { type: 'string', maxLength: 64 },
+        deviceId: { type: 'string', maxLength: 128 },
+        cwd: { type: 'string', maxLength: 1024 },
+        groupId: { type: 'string', maxLength: 256 },
+        role: { type: 'string', enum: ['lead', 'managed_child', 'member'] },
+        isManagedChild: { type: 'boolean' },
+      },
     },
+    annotations: { readOnlyHint: true },
+    async handler(args, ctx) {
+      return ctx.request({
+        method: 'POST',
+        url: '/api/plugins/briefing/rules/explain',
+        payload: args,
+      });
+    },
+  },
+  {
+    name: 'briefing_coordinator_list',
+    title: 'List Briefing Coordinators',
+    description: 'List all configured Briefing Coordinator instances for the current owner.',
+    access: 'read',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
     async handler(_args, ctx) {
       return ctx.request({ method: 'GET', url: '/api/plugins/briefing/coordinators' });
     },
   },
   {
-    name: 'briefing_onboarding_dismiss',
-    title: 'Dismiss Briefing Onboarding Hint',
-    description: 'Persistently dismiss the progressive multi-group coordinator onboarding hint.',
-    access: 'read-write',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {},
-    },
-    async handler(_args, ctx) {
-      return ctx.request({
-        method: 'POST',
-        url: '/api/plugins/briefing/onboarding/dismiss',
-        payload: {},
-      });
-    },
-  },
-  {
     name: 'briefing_list',
-    title: 'List Briefing Items',
+    title: 'List Coordinator Inbox Items',
     description:
-      'List Needs-You queue items filtered by coordinatorId, status, priority (urgent/review/failed/digest), source, or group.',
+      'List Coordinator Inbox items filtered by coordinatorId, bucket (action_needed/review/filtered/auto_handled), status, priority, or session.',
     access: 'read',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
+        bucket: { type: 'string', enum: [...briefingBuckets, 'all'] },
         status: { type: 'string', enum: [...briefingItemStatuses, 'all'] },
         priority: { type: 'string', enum: [...briefingPriorities] },
         groupId: { type: 'string' },
@@ -81,6 +182,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
       if (typeof args.coordinatorId === 'string' && args.coordinatorId.trim()) {
         params.set('coordinatorId', args.coordinatorId.trim());
       }
+      if (typeof args.bucket === 'string') params.set('bucket', args.bucket);
       if (typeof args.status === 'string') params.set('status', args.status);
       if (typeof args.priority === 'string') params.set('priority', args.priority);
       if (typeof args.groupId === 'string') params.set('groupId', args.groupId);
@@ -95,8 +197,8 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
   },
   {
     name: 'briefing_resolve',
-    title: 'Resolve Briefing Item',
-    description: 'Mark a briefing queue item as resolved with an optional note.',
+    title: 'Resolve Inbox Item',
+    description: 'Mark a Coordinator Inbox item as resolved with an optional note.',
     access: 'read-write',
     inputSchema: {
       type: 'object',
@@ -118,9 +220,9 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
   },
   {
     name: 'briefing_dispatch_reply',
-    title: 'Dispatch Reply to Briefing Item Session',
+    title: 'Dispatch Reply to Inbox Item Session',
     description:
-      'Send a user decision or coordinator batch instruction directly to the briefing item target session with idempotent requestId and auto-resolve the item.',
+      'Send a user reply directly to the original lead session with idempotent requestId and auto-resolve the item.',
     access: 'read-write',
     inputSchema: {
       type: 'object',
@@ -136,7 +238,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
       const id = String(args.id);
       return ctx.request({
         method: 'POST',
-        url: `/api/plugins/briefing/items/${encodeURIComponent(id)}/reply`,
+        url: `/api/plugins/briefing/items/${encodeURIComponent(id)}/agent-reply`,
         payload: {
           text: String(args.text),
           ...(typeof args.requestId === 'string' && { requestId: args.requestId }),
@@ -147,8 +249,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
   {
     name: 'briefing_upsert_item',
     title: 'Upsert Coordinator Briefing Item',
-    description:
-      'Persist a coordinator-synthesized briefing card (urgent, review, failed, or digest) with suggested options.',
+    description: 'Persist a coordinator-synthesized inbox card with suggested options.',
     access: 'read-write',
     inputSchema: {
       type: 'object',
@@ -158,6 +259,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
         coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
         dedupeKey: { type: 'string', minLength: 1, maxLength: 256 },
         sessionId: { type: 'string', minLength: 1, maxLength: 256 },
+        bucket: { type: 'string', enum: [...briefingBuckets] },
         priority: { type: 'string', enum: [...briefingPriorities] },
         reason: { type: 'string', maxLength: 80 },
         title: { type: 'string', minLength: 1, maxLength: 180 },
@@ -182,7 +284,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
     name: 'briefing_audit_record',
     title: 'Record Coordinator Auto-Handled Audit',
     description:
-      'Record an auditable log entry when a Briefing Coordinator auto-advances a routine task under explicit policy memory.',
+      'Record an auditable log entry when a Coordinator auto-handles a message under explicit policy memory.',
     access: 'read-write',
     inputSchema: {
       type: 'object',
@@ -200,7 +302,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
     async handler(args, ctx) {
       return ctx.request({
         method: 'POST',
-        url: '/api/plugins/briefing/audits',
+        url: '/api/plugins/briefing/audits/agent',
         payload: args,
       });
     },
@@ -208,8 +310,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
   {
     name: 'briefing_memory_list',
     title: 'List Coordinator Policy Memories',
-    description:
-      'Read persisted policy memories for a coordinator instance (auto-resolved from caller session if omitted).',
+    description: 'Read persisted policy memories for a coordinator instance.',
     access: 'read',
     inputSchema: {
       type: 'object',
@@ -230,8 +331,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
   {
     name: 'briefing_memory_upsert',
     title: 'Upsert Coordinator Policy Memory',
-    description:
-      'Create or update a persistent policy memory entry for a coordinator instance (e.g. auto-advance rules, escalation boundaries, quiet hours).',
+    description: 'Create or update a persistent policy memory entry for a coordinator instance.',
     access: 'read-write',
     inputSchema: {
       type: 'object',
