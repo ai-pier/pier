@@ -1,206 +1,43 @@
-/* Redesigned quota cards: compact shell, consolidated footer, collapsed diagnostics.
-   Window grid styles live in quota-window-grid.css.
-   All colors inherit the --pq-* tokens defined in quota.css. */
-
-.pier-q-overview {
-  margin-block: 0;
-  padding: 14px 16px;
-  border-radius: 14px;
-}
-
-.pier-q-header {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 2px;
-}
-
-.pier-q-heading {
-  min-width: 0;
-}
-
-.pier-q-heading h2 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-}
-
-.pier-q-sub {
-  margin: 2px 0 0;
-  font-size: 11.5px;
-  color: var(--pq-muted);
-}
-
-.pier-q-filters {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.pier-q-filters label {
-  display: grid;
-  gap: 3px;
-  font-size: 11px;
-  color: var(--pq-muted);
-  font-weight: 550;
-}
-
-.pier-quota-root .pier-q-filters select,
-.pier-q-filters .pier-select-trigger {
-  min-height: 32px;
-  font-size: 12px;
-  border-radius: 8px;
-  padding: 4px 9px;
-}
-
-.pier-q-device {
-  margin-top: 12px;
-}
-
-.pier-q-device-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-}
-
-.pier-q-device-head h3 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-}
-
-.pier-q-device-meta {
-  font-size: 11px;
-  color: var(--pq-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.pier-q-device-meta.is-offline {
-  color: light-dark(#9a3412, #fdba74);
-}
-
-.pier-q-device-status {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: light-dark(rgba(245, 158, 11, 0.14), rgba(251, 191, 36, 0.14));
-  color: light-dark(#b45309, #fbbf24);
-}
-
-.pier-q-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
-}
-
-@media (min-width: 720px) {
-  .pier-q-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (min-width: 1080px) {
-  .pier-q-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-.pier-q-card {
-  padding: 12px 14px;
-  gap: 8px;
-  border-radius: 12px;
-  background: var(--pq-card-bg, light-dark(#ffffff, #1d1d22));
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
-  transition:
-    border-color 140ms ease,
-    box-shadow 140ms ease;
-}
-
-.pier-q-card:hover {
-  border-color: var(--pq-border-strong, var(--pq-border));
-  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.06);
-}
-
-/* Higher specificity than the legacy `.pier-quota-card header` grid rule in
-   quota.css so the refresh control stays anchored to the top-right. */
-.pier-quota-card .pier-q-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.pier-q-titlewrap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.pier-q-name {
-  font-size: 14px;
-  font-weight: 650;
-  line-height: 1.25;
-  letter-spacing: -0.01em;
-  overflow-wrap: anywhere;
-}
+/* Compact quota badges, unified refresh button, diagnostics grid, and
+   other-channels disclosure. Matrix layout lives in quota-matrix.css. */
 
 .pier-q-plan {
   display: inline-flex;
   align-items: center;
   height: 18px;
-  padding: 0 7px;
+  padding: 0 6px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
-  background: light-dark(rgba(37, 99, 235, 0.1), rgba(96, 165, 250, 0.16));
-  color: light-dark(#1d4ed8, #93c5fd);
+  background: var(--pq-accent-bg);
+  color: var(--pq-accent-ink);
   white-space: nowrap;
 }
 
 .pier-q-refresh {
   position: relative;
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 7px;
-  border: 1px solid var(--pq-border);
+  border-radius: 6px;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--pq-muted);
   cursor: pointer;
   padding: 0;
-  transition:
-    background 120ms ease,
-    color 120ms ease,
-    border-color 120ms ease;
-}
-
-.pier-q-refresh::after {
-  content: '';
-  position: absolute;
-  inset: -6px;
 }
 
 .pier-q-refresh:hover:not(:disabled) {
-  background: light-dark(#f4f4f5, #2a2a31);
+  background: var(--pq-hover);
   color: var(--pq-text);
-  border-color: var(--pq-border-strong, var(--pq-border));
+  border-color: var(--pq-border);
 }
 
 .pier-q-refresh:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
@@ -214,188 +51,11 @@
   }
 }
 
-/* Compact consolidated footer: status sits left on row 1, diagnostics trigger
-   sits right on row 1, and expanded details span full width underneath. */
-.pier-q-footer {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: start;
-  border-top: 1px solid var(--pq-border);
-  padding-top: 6px;
-  margin-top: auto;
-}
-
-.pier-q-footer-status {
-  grid-column: 1;
-  grid-row: 1;
-  position: relative;
-  z-index: 1;
-  min-width: 0;
-  padding-right: 104px;
-  min-height: 20px;
-  display: flex;
-  align-items: center;
-}
-
-.pier-q-footer-status .pier-q-state-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pier-quota-root .pier-q-updated {
-  margin: 0;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  min-width: 0;
-  font-size: 11px;
-  line-height: 20px;
-  color: var(--pq-muted);
-}
-
-.pier-q-updated::before {
-  content: '';
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: light-dark(#10b981, #34d399);
-  flex-shrink: 0;
-}
-
-.pier-quota-root .pier-quota-state {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.45;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-
-.pier-q-footer-status .pier-quota-state {
-  max-width: 100%;
-  font-size: 11px;
-  line-height: 20px;
-}
-
-.pier-quota-state[data-tone='warn'] {
-  color: light-dark(#b45309, #fbbf24);
-}
-
-.pier-quota-state[data-tone='err'] {
-  color: light-dark(#b91c1c, #f87171);
-}
-
-.pier-q-state-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-  flex-shrink: 0;
-}
-
-.pier-q-state-btn {
-  max-width: 100%;
-  text-align: left;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  font: inherit;
-  cursor: pointer;
-  border-radius: 4px;
-}
-
-.pier-q-state-btn:disabled {
-  cursor: default;
-}
-
-.pier-q-attention-btn {
-  align-self: flex-start;
-  min-height: 32px;
-  padding: 0 12px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: light-dark(#18181b, #f4f4f5);
-  color: light-dark(#ffffff, #18181b);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition:
-    opacity 120ms ease,
-    transform 120ms ease;
-}
-
-.pier-q-attention-btn:hover:not(:disabled) {
-  opacity: 0.88;
-}
-
-.pier-q-attention-btn:active:not(:disabled) {
-  transform: translateY(0.5px);
-}
-
-.pier-q-attention-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.pier-q-diag {
-  grid-column: 1;
-  grid-row: 1;
-  min-width: 0;
-}
-
-.pier-quota-root .pier-q-diag > summary {
-  width: fit-content;
-  margin-left: auto;
-  position: relative;
-  z-index: 2;
-  min-height: 20px;
-  padding: 0 2px;
-  font-size: 11px;
-  line-height: 20px;
-  color: var(--pq-muted);
-  cursor: pointer;
-  list-style: none;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-}
-
-.pier-q-footer.is-solo .pier-q-diag > summary {
-  margin-left: 0;
-}
-
-.pier-quota-root .pier-q-diag > summary:hover {
-  color: var(--pq-text);
-}
-
-.pier-q-diag > summary::-webkit-details-marker {
-  display: none;
-}
-
-.pier-q-diag > summary::before {
-  content: '▸';
-  font-size: 10px;
-  transition: transform 140ms ease;
-}
-
-.pier-q-diag[open] > summary {
-  margin-bottom: 6px;
-}
-
-.pier-q-diag[open] > summary::before {
-  transform: rotate(90deg);
-}
-
 .pier-q-diag-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 12px;
-  margin: 4px 0 8px;
+  gap: 6px 10px;
+  margin: 0 0 8px;
 }
 
 .pier-q-diag-grid > div {
@@ -403,7 +63,7 @@
 }
 
 .pier-q-diag-grid dt {
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--pq-muted);
   margin-bottom: 1px;
 }
@@ -411,30 +71,39 @@
 .pier-q-diag-grid dd {
   margin: 0;
   font-size: 11px;
-  font-family: var(--pq-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: var(--pq-mono);
   overflow-wrap: anywhere;
   color: var(--pq-text);
 }
 
+/* Compact inline disclosure for quiet/unsupported channels */
 .pier-q-other {
-  margin-top: 10px;
-  border: 1px solid var(--pq-border);
-  border-radius: 10px;
-  background: light-dark(#fafafa, #1b1b20);
-  padding: 0 12px;
+  position: relative;
+  margin-left: auto;
+  min-width: 0;
 }
 
 .pier-quota-root .pier-q-other-summary {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  min-height: 36px;
-  padding-block: 6px;
+  gap: 5px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pq-border);
+  background: transparent;
   cursor: pointer;
   list-style: none;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 550;
   color: var(--pq-muted);
+  white-space: nowrap;
+}
+
+.pier-quota-root .pier-q-other-summary:hover {
+  background: var(--pq-hover);
+  color: var(--pq-text);
 }
 
 .pier-q-other-summary::-webkit-details-marker {
@@ -442,7 +111,7 @@
 }
 
 .pier-q-other-chevron {
-  transition: transform 160ms ease;
+  transition: transform 150ms ease;
   flex-shrink: 0;
 }
 
@@ -450,21 +119,35 @@
   transform: rotate(180deg);
 }
 
+.pier-q-other[open] {
+  flex: 1 0 100%;
+  margin-left: 0;
+}
+
 .pier-q-other-list {
   list-style: none;
-  margin: 0;
-  padding: 2px 0 6px;
+  margin: 6px 0 0;
+  padding: 4px 10px;
+  border: 1px solid var(--pq-border);
+  border-radius: 6px;
+  background: var(--pq-subtle);
   display: flex;
   flex-direction: column;
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 .pier-q-other-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 0;
+  padding: 5px 0;
   border-top: 1px solid var(--pq-border);
   min-width: 0;
+}
+
+.pier-q-other-row:first-child {
+  border-top: 0;
 }
 
 .pier-q-other-name {
@@ -480,49 +163,31 @@
 .pier-q-other-note {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--pq-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.pier-q-other-row .pier-q-refresh {
-  width: 28px;
-  height: 28px;
-}
-
 @media (max-width: 640px) {
-  .pier-q-overview {
-    padding: 12px;
-    border-radius: 12px;
+  .pier-q-refresh {
+    width: 44px;
+    height: 44px;
+    margin: -10px -6px;
   }
-  .pier-q-card {
-    padding: 10px 12px;
-    gap: 7px;
+  .pier-qm-attention-chip .pier-q-refresh {
+    margin: -8px -8px -8px -6px;
   }
-  .pier-q-filters {
-    width: 100%;
-    flex-wrap: nowrap;
-  }
-  .pier-q-filters label {
-    flex: 1 1 0;
-    min-width: 0;
-  }
-  .pier-quota-root .pier-q-filters select,
-  .pier-q-filters .pier-select-trigger {
-    width: 100%;
-    min-width: 0;
+  .pier-quota-root .pier-q-other-summary {
     min-height: 32px;
-  }
-  .pier-q-attention-btn {
-    min-height: 38px;
-    width: 100%;
+    padding: 0 8px;
+    font-size: 11px;
   }
   .pier-q-diag-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .pier-q-other-name {
-    max-width: 34%;
+    max-width: 36%;
   }
 }

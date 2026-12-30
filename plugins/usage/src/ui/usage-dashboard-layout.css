@@ -1,0 +1,301 @@
+/* High-density dashboard layout: full-width workspace, compact top chrome,
+   continuous 5-column KPI strip, side-by-side 2fr/1fr trend + distribution. */
+
+.pier-usage-root .pier-usage-dashboard {
+  max-width: none;
+  margin: 0;
+  padding: 12px 22px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pier-usage-top-chrome {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pier-usage-filter-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pier-usage-root .pier-usage-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--pu-border);
+  border-radius: 8px;
+  background: var(--pu-surface);
+}
+
+.pier-usage-controls-left,
+.pier-usage-controls-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pier-usage-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pu-ink);
+  white-space: nowrap;
+}
+
+.pier-usage-filter-toggle.is-active {
+  border-color: var(--pu-border-strong);
+  background: var(--pu-subtle);
+  color: var(--pu-ink);
+}
+
+.pier-usage-filter-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--pu-accent);
+  color: var(--pu-accent-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.pier-usage-advanced-panel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--pu-border);
+  border-radius: 8px;
+  background: var(--pu-subtle);
+}
+
+/* Continuous 5-column KPI strip */
+.pier-usage-root .pier-usage-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0;
+  border: 1px solid var(--pu-border);
+  border-radius: 8px;
+  background: var(--pu-surface);
+  overflow: hidden;
+}
+
+.pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  gap: 2px;
+}
+
+.pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card + .pier-usage-kpi-card {
+  border-left: 1px solid var(--pu-border);
+}
+
+.pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-value {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.15;
+}
+
+.pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-label {
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+
+.pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-sub {
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+/* Side-by-side Trend (2fr) + Distribution (1fr) */
+.pier-usage-primary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.pier-usage-root .pier-usage-trend-card,
+.pier-usage-root .pier-usage-dist-card {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--pu-border);
+  background: var(--pu-surface);
+  box-shadow: none;
+  gap: 8px;
+}
+
+.pier-usage-dist-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.pier-usage-dist-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pier-usage-dist-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.pier-usage-dist-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pier-usage-dist-label {
+  font-weight: 550;
+  color: var(--pu-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-usage-dist-values {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.pier-usage-dist-tokens {
+  font-size: 11.5px;
+  color: var(--pu-muted);
+}
+
+.pier-usage-dist-pct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pu-ink);
+  min-width: 34px;
+  text-align: right;
+}
+
+.pier-usage-dist-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--pu-subtle);
+  overflow: hidden;
+}
+
+.pier-usage-dist-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+.pier-usage-dist-empty {
+  padding: 16px 8px;
+}
+
+@media (max-width: 980px) {
+  .pier-usage-primary-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pier-usage-root .pier-usage-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card:nth-child(4) {
+    border-left: 0;
+    border-top: 1px solid var(--pu-border);
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card:nth-child(5) {
+    border-top: 1px solid var(--pu-border);
+  }
+}
+
+@media (max-width: 640px) {
+  .pier-usage-root .pier-usage-dashboard {
+    padding: 10px 12px 24px;
+    gap: 8px;
+  }
+  .pier-usage-root .pier-usage-controls {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+  .pier-usage-controls-left,
+  .pier-usage-controls-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .pier-usage-filter-toggle {
+    min-height: 44px;
+    padding-inline: 12px;
+  }
+  .pier-usage-advanced-panel {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  /* Mobile KPI strip: 2 columns; reorder Today's Pace next to Total Tokens so
+     both appear in the first fold. */
+  .pier-usage-root .pier-usage-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card {
+    padding: 8px 10px;
+    border-left: 0;
+    border-top: 1px solid var(--pu-border);
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card[data-testid='kpi-total-tokens'] {
+    order: 1;
+    border-top: 0;
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card[data-testid='kpi-today-pace'] {
+    order: 2;
+    border-top: 0;
+    border-left: 1px solid var(--pu-border);
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card[data-testid='kpi-cache-hit'] {
+    order: 3;
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card[data-testid='kpi-exact-ratio'] {
+    order: 4;
+    border-left: 1px solid var(--pu-border);
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-card[data-testid='kpi-io-tokens'] {
+    order: 5;
+    grid-column: 1 / -1;
+  }
+  .pier-usage-root .pier-usage-kpi-strip .pier-usage-kpi-value {
+    font-size: 18px;
+  }
+}

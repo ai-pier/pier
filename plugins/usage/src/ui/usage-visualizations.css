@@ -1,18 +1,18 @@
 .pier-usage-chart-wrap {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 
 .pier-usage-chart-svg-shell {
   position: relative;
   width: 100%;
-  overflow-x: auto;
+  overflow-x: hidden;
 }
 
 .pier-usage-chart-svg {
   width: 100%;
-  min-width: 520px;
+  min-width: 0;
   height: auto;
   display: block;
 }

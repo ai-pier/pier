@@ -180,11 +180,13 @@ export function QuotaExtraUsage({
               : '未启用'}
         {usage.metric ? ` · ${quotaMetricLabel(usage.metric, locale)}` : ''}
       </p>
-      <p>{quotaCountdown(usage.resetsAt, now, locale)}</p>
       {usage.resetsAt && (
-        <time dateTime={usage.resetsAt} title={usage.resetsAt}>
-          {quotaExactTime(usage.resetsAt, locale)}
-        </time>
+        <p>
+          {quotaCountdown(usage.resetsAt, now, locale)} ·{' '}
+          <time dateTime={usage.resetsAt} title={usage.resetsAt}>
+            {quotaExactTime(usage.resetsAt, locale)}
+          </time>
+        </p>
       )}
     </section>
   );

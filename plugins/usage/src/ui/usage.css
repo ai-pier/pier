@@ -2,49 +2,77 @@
 @import './quota.css';
 @import './quota-card.css';
 @import './quota-window-grid.css';
+@import './quota-matrix.css';
 @import './usage-visualizations.css';
 @import './usage-session.css';
 @import './usage-redesign.css';
+@import './usage-dashboard-layout.css';
 @import './usage-observability.css';
 
 /* ==========================================================================
-   AI Pier Usage Plugin — Quiet Minimalist Analytics Styling
-   Shares --bg-*, --ink-*, --border-*, --pier-* Design Tokens seamlessly
+   AI Pier Usage Plugin — High-Density Minimalist Analytics Styling
+   Inherits --bg-*, --ink-*, --border-*, --pier-* semantic design tokens.
    ========================================================================== */
 
 .pier-usage-root {
-  --pu-bg: var(--bg-canvas, var(--pier-preset-canvas, #ffffff));
-  --pu-surface: var(--bg-elevated, var(--pier-preset-canvas, #ffffff));
-  --pu-subtle: var(--bg-subtle, var(--pier-subtle-fill, #f3f4f6));
-  --pu-hover: var(--bg-hover, #eceef1);
-  --pu-ink: var(--ink-primary, var(--pier-text, #111827));
-  --pu-ink-2: var(--ink-secondary, #4b5563);
-  --pu-muted: var(--ink-muted, var(--pier-muted, #6b7280));
-  --pu-border: var(--border-default, var(--pier-border, rgba(17, 24, 39, 0.1)));
-  --pu-border-strong: var(--border-strong, rgba(17, 24, 39, 0.18));
-  --pu-accent: var(--accent, #18181b);
-  --pu-accent-ink: var(--ink-inverse, #ffffff);
+  --pu-bg: var(--bg-canvas, var(--pier-surface, Canvas));
+  --pu-surface: var(--bg-elevated, var(--pier-surface-elevated, var(--pu-bg)));
+  --pu-subtle: var(
+    --bg-subtle,
+    var(--pier-subtle-fill, color-mix(in srgb, currentColor 5%, transparent))
+  );
+  --pu-hover: var(--bg-hover, color-mix(in srgb, currentColor 9%, transparent));
+  --pu-ink: var(--ink-primary, var(--pier-text, CanvasText));
+  --pu-ink-2: var(--ink-secondary, color-mix(in srgb, var(--pu-ink) 76%, var(--pu-bg)));
+  --pu-muted: var(
+    --ink-muted,
+    var(--pier-muted, color-mix(in srgb, var(--pu-ink) 56%, var(--pu-bg)))
+  );
+  --pu-border: var(
+    --border-default,
+    var(--pier-border, color-mix(in srgb, var(--pu-ink) 12%, transparent))
+  );
+  --pu-border-strong: var(
+    --border-strong,
+    var(--pier-border-strong, color-mix(in srgb, var(--pu-ink) 22%, transparent))
+  );
+  --pu-accent: var(--accent, var(--pier-accent, var(--pu-ink)));
+  --pu-accent-ink: var(--ink-inverse, var(--pu-bg));
   --pu-font: var(
     --font-sans,
     var(--pier-font, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif)
   );
   --pu-mono: var(--font-mono, var(--pier-mono, ui-monospace, SFMono-Regular, Menlo, monospace));
-  --pier-usage-hover-col: rgba(37, 99, 235, 0.06);
-  --pu-heat-0: #ebedf0;
-  --pu-heat-1: #bfdbfe;
-  --pu-heat-2: #60a5fa;
-  --pu-heat-3: #2563eb;
-  --pu-heat-4: #1e3a8a;
-  --pu-good-bg: rgba(16, 185, 129, 0.12);
-  --pu-good-ink: #047857;
-  --pu-warn-bg: rgba(245, 158, 11, 0.14);
-  --pu-warn-ink: #b45309;
-  --pu-err-bg: rgba(239, 68, 68, 0.12);
-  --pu-err-ink: #b91c1c;
-  --pu-dot-good: #10b981;
-  --pu-dot-warn: #f59e0b;
-  --pu-dot-err: #ef4444;
-  --pu-dot-muted: #9ca3af;
+
+  --pu-good-ink: var(--pier-success, #047857);
+  --pu-warn-ink: var(--pier-warning, #b45309);
+  --pu-err-ink: var(--pier-danger, #b91c1c);
+  --pu-good-bg: color-mix(in srgb, var(--pu-good-ink) 12%, transparent);
+  --pu-warn-bg: color-mix(in srgb, var(--pu-warn-ink) 14%, transparent);
+  --pu-err-bg: color-mix(in srgb, var(--pu-err-ink) 12%, transparent);
+  --pu-dot-good: var(--pu-good-ink);
+  --pu-dot-warn: var(--pu-warn-ink);
+  --pu-dot-err: var(--pu-err-ink);
+  --pu-dot-muted: var(--pu-muted);
+
+  /* Chart semantic series palette derived from host semantic tokens */
+  --pu-series-0: var(--pier-chart-0, #2563eb);
+  --pu-series-1: var(--pier-chart-1, var(--pu-good-ink));
+  --pu-series-2: var(--pier-chart-2, var(--pu-warn-ink));
+  --pu-series-3: var(--pier-chart-3, color-mix(in srgb, var(--pu-series-0) 68%, var(--pu-err-ink)));
+  --pu-series-4: var(--pier-chart-4, var(--pu-err-ink));
+  --pu-series-5: var(
+    --pier-chart-5,
+    color-mix(in srgb, var(--pu-good-ink) 68%, var(--pu-series-0))
+  );
+  --pu-series-other: var(--pu-muted);
+
+  --pier-usage-hover-col: color-mix(in srgb, var(--pu-series-0) 8%, transparent);
+  --pu-heat-0: var(--pu-subtle);
+  --pu-heat-1: color-mix(in srgb, var(--pu-series-0) 24%, var(--pu-bg));
+  --pu-heat-2: color-mix(in srgb, var(--pu-series-0) 52%, var(--pu-bg));
+  --pu-heat-3: color-mix(in srgb, var(--pu-series-0) 78%, var(--pu-bg));
+  --pu-heat-4: var(--pu-series-0);
 
   font-family: var(--pu-font);
   color: var(--pu-ink);
@@ -52,6 +80,7 @@
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
+  font-variant-numeric: tabular-nums;
 }
 
 .pier-usage-root *,
@@ -62,62 +91,51 @@
 
 [data-theme='dark'] .pier-usage-root,
 .pier-usage-root[data-usage-theme='dark'] {
-  --pu-bg: var(--bg-canvas, #14171e);
-  --pu-surface: var(--bg-elevated, #191d26);
-  --pu-subtle: var(--bg-subtle, #1d222c);
-  --pu-hover: var(--bg-hover, #232936);
-  --pu-ink: var(--ink-primary, #f3f4f6);
+  color-scheme: dark;
+  --pu-bg: var(--bg-canvas, var(--pier-surface, #14171e));
+  --pu-surface: var(--bg-elevated, var(--pier-surface-elevated, #191d26));
+  --pu-subtle: var(--bg-subtle, var(--pier-subtle-fill, #1f2430));
+  --pu-hover: var(--bg-hover, #262c3a);
+  --pu-ink: var(--ink-primary, var(--pier-text, #f3f4f6));
   --pu-ink-2: var(--ink-secondary, #d1d5db);
-  --pu-muted: var(--ink-muted, #9ca3af);
-  --pu-border: var(--border-default, rgba(255, 255, 255, 0.1));
-  --pu-border-strong: var(--border-strong, rgba(255, 255, 255, 0.18));
-  --pu-accent: var(--accent, #f3f4f6);
+  --pu-muted: var(--ink-muted, var(--pier-muted, #9ca3af));
+  --pu-border: var(--border-default, var(--pier-border, rgba(255, 255, 255, 0.1)));
+  --pu-border-strong: var(--border-strong, var(--pier-border-strong, rgba(255, 255, 255, 0.18)));
+  --pu-accent: var(--accent, var(--pier-accent, #f3f4f6));
   --pu-accent-ink: var(--ink-inverse, #0c0e12);
-  --pier-usage-hover-col: rgba(96, 165, 250, 0.08);
-  --pu-heat-0: #262e3d;
-  --pu-heat-1: #172c4d;
-  --pu-heat-2: #1d4ed8;
-  --pu-heat-3: #3b82f6;
-  --pu-heat-4: #93c5fd;
-  --pu-good-bg: rgba(52, 211, 153, 0.14);
-  --pu-good-ink: #34d399;
-  --pu-warn-bg: rgba(251, 191, 36, 0.14);
-  --pu-warn-ink: #fbbf24;
-  --pu-err-bg: rgba(248, 113, 113, 0.16);
-  --pu-err-ink: #f87171;
-  --pu-dot-good: #34d399;
-  --pu-dot-warn: #fbbf24;
-  --pu-dot-err: #f87171;
-  --pu-dot-muted: #6b7280;
-}
-
-.pier-usage-dashboard {
-  max-width: 1320px;
-  margin: 0 auto;
-  padding: 20px 24px 36px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+  --pu-good-ink: var(--pier-success, #34d399);
+  --pu-warn-ink: var(--pier-warning, #fbbf24);
+  --pu-err-ink: var(--pier-danger, #f87171);
+  --pu-series-0: var(--pier-chart-0, #60a5fa);
+  --pu-series-1: var(--pier-chart-1, var(--pu-good-ink));
+  --pu-series-2: var(--pier-chart-2, var(--pu-warn-ink));
+  --pu-series-3: var(--pier-chart-3, color-mix(in srgb, var(--pu-series-0) 64%, var(--pu-err-ink)));
+  --pu-series-4: var(--pier-chart-4, var(--pu-err-ink));
+  --pu-series-5: var(
+    --pier-chart-5,
+    color-mix(in srgb, var(--pu-good-ink) 64%, var(--pu-series-0))
+  );
 }
 
 .pier-usage-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .pier-usage-title-group {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
 .pier-usage-title {
   margin: 0;
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 650;
   letter-spacing: -0.015em;
   line-height: 1.25;
@@ -125,9 +143,9 @@
 
 .pier-usage-subtitle {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--pu-muted);
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
@@ -145,9 +163,9 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 7px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
   border: 1px solid var(--pu-border);
   background: var(--pu-surface);
   color: var(--pu-ink-2);
@@ -168,24 +186,12 @@
   cursor: not-allowed;
 }
 
-.pier-usage-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px 12px;
-  border: 1px solid var(--pu-border);
-  border-radius: 10px;
-  background: var(--pu-surface);
-}
-
 .pier-usage-seg {
   display: inline-flex;
   align-items: center;
   background: var(--pu-subtle);
   padding: 2px;
-  border-radius: 8px;
+  border-radius: 6px;
   gap: 2px;
   flex-wrap: nowrap;
   max-width: 100%;
@@ -193,10 +199,10 @@
 }
 
 .pier-usage-seg button {
-  height: 26px;
-  padding: 0 10px;
+  height: 24px;
+  padding: 0 9px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 5px;
   background: transparent;
   color: var(--pu-muted);
   font-size: 12px;
@@ -213,25 +219,18 @@
   background: var(--pu-surface);
   color: var(--pu-ink);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-}
-
-.pier-usage-filters {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  border: 1px solid var(--pu-border);
 }
 
 .pier-usage-select {
   height: 28px;
   padding: 0 8px;
-  border-radius: 7px;
+  border-radius: 6px;
   border: 1px solid var(--pu-border);
   background: var(--pu-bg);
   color: var(--pu-ink);
   font-size: 12px;
-  max-width: 170px;
+  max-width: 180px;
 }
 
 .pier-usage-checkbox {
@@ -242,23 +241,6 @@
   color: var(--pu-ink-2);
   white-space: nowrap;
   cursor: pointer;
-}
-
-.pier-usage-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-  gap: 12px;
-}
-
-.pier-usage-kpi-card {
-  padding: 14px 16px;
-  border-radius: 10px;
-  border: 1px solid var(--pu-border);
-  background: var(--pu-surface);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
 }
 
 .pier-usage-kpi-label {
@@ -273,7 +255,7 @@
 
 .pier-usage-kpi-value {
   font-size: 22px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
@@ -294,6 +276,7 @@
 .pier-usage-pill {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   height: 18px;
   padding: 0 6px;
   border-radius: 999px;
@@ -322,30 +305,32 @@
 .pier-usage-device-strip {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
   min-width: 0;
+}
+
+.pier-usage-device-strip::-webkit-scrollbar {
+  display: none;
 }
 
 .pier-usage-device-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
-  max-width: 100%;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 999px;
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
   border: 1px solid var(--pu-border);
   background: var(--pu-surface);
   color: var(--pu-ink-2);
-  font-size: 12px;
+  font-size: 11.5px;
   line-height: 1;
   cursor: pointer;
-  transition:
-    background 120ms ease,
-    border-color 120ms ease,
-    color 120ms ease;
 }
 
 .pier-usage-device-chip:hover {
@@ -362,7 +347,6 @@
 
 .pier-usage-device-chip.is-active .pier-usage-device-chip-meta {
   color: var(--pu-accent-ink);
-  opacity: 0.82;
 }
 
 .pier-usage-device-chip-name {
@@ -370,7 +354,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 160px;
+  max-width: 150px;
 }
 
 .pier-usage-device-chip-meta {
@@ -381,8 +365,8 @@
 }
 
 .pier-usage-status-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
   display: inline-block;
@@ -401,18 +385,14 @@
   background: var(--pu-dot-err);
 }
 
-.pier-usage-status-dot.is-muted {
-  background: var(--pu-dot-muted);
-}
-
 .pier-usage-card {
-  padding: 16px 18px;
-  border-radius: 12px;
+  padding: 12px 14px;
+  border-radius: 8px;
   border: 1px solid var(--pu-border);
   background: var(--pu-surface);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -420,48 +400,38 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .pier-usage-card-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
 }
 
 .pier-usage-empty {
-  padding: 28px 16px;
+  padding: 20px 14px;
   text-align: center;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--pu-muted);
 }
 
 .pier-usage-error {
-  padding: 10px 14px;
-  border-radius: 8px;
-  border: 1px solid rgba(220, 38, 38, 0.25);
-  background: rgba(220, 38, 38, 0.08);
-  color: #dc2626;
-  font-size: 12.5px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--pu-err-ink) 32%, transparent);
+  background: var(--pu-err-bg);
+  color: var(--pu-err-ink);
+  font-size: 12px;
+}
+
+.pier-usage-root :is(button, summary, select):focus-visible {
+  outline: 2px solid var(--pu-series-0);
+  outline-offset: 2px;
 }
 
 @media (max-width: 640px) {
-  .pier-usage-dashboard {
-    padding: 12px 12px 24px;
-    gap: 12px;
-  }
-  .pier-usage-controls {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-  }
-  .pier-usage-filters {
-    width: 100%;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-  }
   .pier-usage-select {
     width: 100%;
     max-width: 100%;
@@ -472,23 +442,7 @@
     padding-top: 2px;
   }
   .pier-usage-device-chip-name {
-    max-width: 120px;
-  }
-  .pier-usage-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .pier-usage-kpi-card {
-    padding: 10px 12px;
-  }
-  .pier-usage-kpi-card:last-child:nth-child(odd) {
-    grid-column: 1 / -1;
-  }
-  .pier-usage-kpi-value {
-    font-size: 18px;
-  }
-  .pier-usage-card {
-    padding: 12px 12px;
+    max-width: 112px;
   }
   .pier-usage-chart-svg {
     min-width: 0;

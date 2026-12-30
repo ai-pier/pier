@@ -4,9 +4,9 @@ import { quotaRefreshReason } from './QuotaWindowDetails.tsx';
 import { RefreshIcon } from './icons.tsx';
 
 /**
- * Compact 28px icon refresh control for dense quota cards, with an expanded
- * touch hit area in CSS. Disabled states keep the source-owned reason in the
- * accessible name and tooltip.
+ * Single unified refresh action for quota rows, attention chips, and quiet
+ * channel rows. Always evaluates authorization, capability, cooldown, and
+ * connectivity against the actual `refreshTarget` view passed in.
  */
 export function QuotaRefreshIconButton({
   view,
@@ -14,6 +14,7 @@ export function QuotaRefreshIconButton({
   pending,
   allowed = true,
   locale = 'zh',
+  compact = false,
   onRefresh,
 }: {
   view: QuotaView;
@@ -21,6 +22,7 @@ export function QuotaRefreshIconButton({
   pending: boolean;
   allowed?: boolean;
   locale?: UsageLocale;
+  compact?: boolean;
   onRefresh(): void;
 }) {
   const reason = quotaRefreshReason(view, allowed, now, locale);
@@ -34,7 +36,7 @@ export function QuotaRefreshIconButton({
   return (
     <button
       type="button"
-      className={`pier-q-refresh${pending ? ' is-pending' : ''}`}
+      className={`pier-q-refresh${compact ? ' is-compact' : ''}${pending ? ' is-pending' : ''}`}
       data-testid="quota-card-refresh"
       disabled={disabled}
       title={label}

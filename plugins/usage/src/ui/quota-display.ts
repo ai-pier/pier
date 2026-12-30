@@ -2,6 +2,7 @@ import type { QuotaView, QuotaWindow } from '@ai-pier/core';
 import { quotaTargetKey } from '../quota-model.ts';
 import type { UsageLocale } from './format.ts';
 import { quotaFailureLabel, quotaUnavailableLabel } from './quota-format.ts';
+import { presentationTier } from './quota-presentation.ts';
 
 /**
  * Presentation-only view models for the redesigned quota surface. The source
@@ -65,8 +66,8 @@ export function quotaChannelName(view: QuotaView): string {
 }
 
 export function quotaPlanBadge(view: QuotaView): string | undefined {
-  const snapshot = view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
-  return snapshot?.plan?.label ?? snapshot?.plan?.id ?? undefined;
+  if (view.current.kind !== 'available') return undefined;
+  return view.current.snapshot.plan?.label ?? view.current.snapshot.plan?.id ?? undefined;
 }
 
 export function quotaWindowTone(remainingPercent: number): 'good' | 'warning' | 'critical' {
@@ -230,13 +231,10 @@ export function formatUpdatedAgo(
 export type QuotaCardTier = 'quota' | 'attention' | 'quiet';
 
 export function quotaCardTier(view: QuotaView): QuotaCardTier {
-  if (view.current.kind === 'available' || view.lastSnapshot) return 'quota';
-  if (view.current.kind === 'failed') return 'attention';
-  if (view.current.reason === 'unsupported' || view.current.reason === 'not-observed') {
+  if (view.current.kind === 'unavailable' && view.current.reason === 'not-observed') {
     return 'quiet';
   }
-  if (view.current.reason === 'not-subscription') return 'quiet';
-  return 'attention';
+  return presentationTier(view);
 }
 
 export type QuotaStatusTone = 'fresh' | 'stale' | 'warn' | 'err' | 'neutral';
@@ -329,7 +327,7 @@ export function sharedQuotaPoolKey(view: QuotaView): string | undefined {
 
 function viewRank(view: QuotaView): number {
   if (view.current.kind === 'available') return view.freshness === 'fresh' ? 4 : 3;
-  if (view.lastSnapshot) return 2;
+  if (view.current.kind === 'failed' && view.lastSnapshot) return 2;
   return quotaCardTier(view) === 'attention' ? 1 : 0;
 }
 
