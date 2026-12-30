@@ -17,6 +17,8 @@ export function resolveCatalogFetchCommit<Catalog>(params: {
   startedResetEpoch: number;
   currentResetEpoch: number;
   pendingResetEpoch: number | undefined;
+  startedMutationToken?: number;
+  currentMutationToken?: number;
   activityTracker: CatalogActivityTracker;
 }): { data: Catalog; rejected: boolean; consumedReset: boolean } {
   const {
@@ -26,13 +28,26 @@ export function resolveCatalogFetchCommit<Catalog>(params: {
     startedResetEpoch,
     currentResetEpoch,
     pendingResetEpoch,
+    startedMutationToken,
+    currentMutationToken,
     activityTracker,
   } = params;
   const supersededByReset = startedResetEpoch < currentResetEpoch;
-  const allowRevisionReset =
+  const mutatedWhileInFlight =
+    startedMutationToken !== undefined &&
+    currentMutationToken !== undefined &&
+    startedMutationToken < currentMutationToken;
+  // `pendingResetEpoch` only permits overriding a pre-reset cache baseline. Once any commit
+  // (patch or full fetch) establishes a revision in this reset epoch (`mutatedWhileInFlight` or
+  // `pendingResetEpoch === undefined`), late lower-revision responses MUST stay monotonic.
+  const canConsumePendingReset =
     !supersededByReset &&
-    (isExplicitCatalogResetPayload(raw) ||
-      (pendingResetEpoch !== undefined && startedResetEpoch >= pendingResetEpoch));
+    !mutatedWhileInFlight &&
+    pendingResetEpoch !== undefined &&
+    startedResetEpoch >= pendingResetEpoch;
+  const canApplyExplicitReset =
+    !supersededByReset && !mutatedWhileInFlight && isExplicitCatalogResetPayload(raw);
+  const allowRevisionReset = canConsumePendingReset || canApplyExplicitReset;
   if (
     latestCached !== undefined &&
     (supersededByReset || (!allowRevisionReset && isCatalogRevisionRegressed(latestCached, raw)))
@@ -42,9 +57,23 @@ export function resolveCatalogFetchCommit<Catalog>(params: {
   const data = activityTracker.reconcileCatalog(raw, startedToken, latestCached, {
     allowRevisionReset,
   });
-  const consumedReset =
-    allowRevisionReset && pendingResetEpoch !== undefined && startedResetEpoch >= pendingResetEpoch;
+  const consumedReset = pendingResetEpoch !== undefined && startedResetEpoch >= pendingResetEpoch;
   return { data, rejected: false, consumedReset };
+}
+
+/**
+ * Determine whether an incoming catalog revision/patch arrives while the cache still holds
+ * an unaligned pre-reset snapshot whose revision is `>= incomingRevision`. In that case,
+ * comparing against the pre-reset revision would falsely treat a post-reset update as stale.
+ */
+export function isPreResetRevisionBlocked(
+  cached: unknown,
+  incomingRevision: number,
+  pendingResetEpoch: number | undefined,
+): boolean {
+  if (pendingResetEpoch === undefined) return false;
+  const cachedRev = readCatalogRevision(cached);
+  return cachedRev !== undefined && incomingRevision <= cachedRev;
 }
 
 export function collectSessionDrainTargets(params: {

@@ -14,6 +14,27 @@ export const DEFAULT_MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_MAX_IPC_QUEUED_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_MAX_IPC_INBOUND_LINE_BYTES = 32 * 1024 * 1024;
 
+const WIRE_RESPONSE_ID_PLACEHOLDER = 999_999_999;
+
+/**
+ * Single-source-of-truth wire frame encoder matching `BrokerPeer`'s NDJSON framing
+ * (including `\u2028`/`\u2029` escaping and trailing LF) so server-side replay/attach
+ * budgeting measures the exact UTF-8 bytes sent over the socket.
+ */
+export function encodeBrokerWireFrame(frame: unknown): { payload: string; bytes: number } {
+  const json = JSON.stringify(frame);
+  const payload =
+    json.indexOf('\u2028') === -1 && json.indexOf('\u2029') === -1
+      ? json + '\n'
+      : json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') + '\n';
+  return { payload, bytes: Buffer.byteLength(payload, 'utf8') };
+}
+
+/** Measure exact UTF-8 wire bytes of a correlated `{ id, result }` broker response frame. */
+export function measureBrokerResponseFrameBytes(result: unknown): number {
+  return encodeBrokerWireFrame({ id: WIRE_RESPONSE_ID_PLACEHOLDER, result }).bytes;
+}
+
 export interface BrokerPeerOptions {
   /** Maximum UTF-8 byte length of a single outbound frame (default 16 MiB). */
   maxFrameBytes?: number;
@@ -191,14 +212,9 @@ export class BrokerPeer {
   }
 
   private encodeFrame(frame: Frame): { payload: string; bytes: number } {
-    const json = JSON.stringify(frame);
-    const payload =
-      json.indexOf('\u2028') === -1 && json.indexOf('\u2029') === -1
-        ? json + '\n'
-        : json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') + '\n';
-    const bytes = Buffer.byteLength(payload, 'utf8');
-    if (bytes > this.maxFrameBytesObserved) this.maxFrameBytesObserved = bytes;
-    return { payload, bytes };
+    const encoded = encodeBrokerWireFrame(frame);
+    if (encoded.bytes > this.maxFrameBytesObserved) this.maxFrameBytesObserved = encoded.bytes;
+    return encoded;
   }
 
   private flushWriteQueue(): void {

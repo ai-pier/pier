@@ -459,11 +459,36 @@ export interface BrokerStatus {
   blockingSessions: BrokerBlockingSession[];
   suggestion?: string;
 }
+/**
+ * Chunked transport envelope for a single oversized durable `BrokerEventEnvelope` whose
+ * serialized UTF-8 size exceeds the safe per-frame budget. Reassembled strictly by `seq`
+ * before durable persistence and cumulative ACK advancement.
+ */
+export interface BrokerReplayChunk {
+  epoch: string;
+  seq: number;
+  chunkIndex: number;
+  totalChunks: number;
+  /** Payload encoding of `data` (defaults to `'base64'` for escape-free exact byte slicing). */
+  encoding?: 'base64' | 'utf8';
+  data: string;
+}
+
 export interface BrokerReplayPageResult {
   epoch: string;
   events: BrokerEventEnvelope[];
+  /** Present when the next event exceeds the per-frame budget and is streamed in chunks. */
+  replayChunk?: BrokerReplayChunk;
+  /** Deferred attach-state slices when initial `bindings`/`operations` exceeded one IPC frame. */
+  bindings?: BrokerBinding[];
+  bindingMutations?: BrokerBindingMutation[];
+  activeOperations?: BrokerOperationRecord[];
+  settledOperations?: BrokerOperationRecord[];
+  releasedOperations?: Array<{ requestId: string; claimToken?: string }>;
+  nextStateCursor?: string;
   hasMore: boolean;
   nextAfterSeq?: number;
+  nextChunkIndex?: number;
 }
 
 export interface BrokerAttachment {
@@ -474,6 +499,7 @@ export interface BrokerAttachment {
   capabilities?: {
     cancelCall?: boolean;
     paginatedReplay?: boolean;
+    chunkedReplay?: boolean;
   };
   bindings: BrokerBinding[];
   /** Sanitized per-runtime load failures isolated by the broker. */
@@ -483,10 +509,16 @@ export interface BrokerAttachment {
   settledOperations: BrokerOperationRecord[];
   releasedOperations?: Array<{ requestId: string; claimToken?: string }>;
   replayEvents: BrokerEventEnvelope[];
-  /** True when additional buffered replay events remain after this initial bounded batch. */
+  /** Present when the first buffered event is delivered via chunked replay. */
+  replayChunk?: BrokerReplayChunk;
+  /** True when additional buffered replay events, chunks, or deferred state pages remain. */
   replayHasMore?: boolean;
   /** Sequence cursor to pass to `broker.replay` when `replayHasMore` is true. */
   replayNextAfterSeq?: number;
+  /** Next chunk index when `replayChunk` is partial and more chunks of that `seq` remain. */
+  replayNextChunkIndex?: number;
+  /** Opaque continuation cursor when bindings/mutations/operations overflowed the attach frame. */
+  stateCursor?: string;
   reloadRecommended: boolean;
   pendingUpgrade: boolean;
 }
@@ -499,10 +531,17 @@ export type BrokerRequest =
       hostVersion?: string;
       /** Advertise support for `broker.operation_released` transient notifications. */
       supportsOperationReleased?: boolean;
-      /** Advertise support for bounded paginated `broker.replay` follow-up calls. */
+      /** Advertise support for bounded paginated & chunked `broker.replay` follow-up calls. */
       supportsPaginatedReplay?: boolean;
     }
-  | { method: 'broker.replay'; epoch: string; afterSeq: number; maxBytes?: number }
+  | {
+      method: 'broker.replay';
+      epoch: string;
+      afterSeq: number;
+      chunkIndex?: number;
+      stateCursor?: string;
+      maxBytes?: number;
+    }
   | { method: 'broker.syncHost'; host: BrokerHost }
   | { method: 'broker.call'; call: BrokerCall }
   | { method: 'broker.cancel'; cancelId: string }
@@ -518,6 +557,7 @@ export type BrokerRequest =
   | { method: 'broker.shutdown'; force?: boolean; timeoutMs?: number };
 export type BrokerNotification =
   | { method: 'broker.event'; event: BrokerEventEnvelope }
+  | { method: 'broker.event_chunk'; chunk: BrokerReplayChunk }
   | { method: 'broker.binding'; mutation: BrokerBindingMutation }
   | { method: 'broker.operation'; operation: BrokerOperationRecord }
   | { method: 'broker.operation_released'; requestId: string; claimToken?: string }

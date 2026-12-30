@@ -1,4 +1,16 @@
-import type { Detail, FileChange, Message, Presentation } from '@ai-pier/core';
+import type {
+  Approval,
+  Detail,
+  FileChange,
+  Message,
+  PendingQuestion,
+  Presentation,
+  QueuedMessage,
+  Session,
+} from '@ai-pier/core';
+
+type ActivePlan = NonNullable<Detail['latestPlan']>;
+type PlanStepItem = ActivePlan['steps'][number];
 
 /**
  * Default upper bound (in UTF-8 bytes) for unbounded `GET /api/sessions/:id` responses
@@ -20,11 +32,40 @@ export interface DetailTruncationMeta {
   estimatedBytes: number;
   maxBytes: number;
   hint: string;
+  /** Top-level fields compacted or omitted in addition to messages to enforce `maxBytes`. */
+  truncatedFields?: string[];
 }
 
 export type GuardedDetail = Detail & {
   truncated?: DetailTruncationMeta;
 };
+
+const CANONICAL_CORE_KEYS = new Set<string>(['session', 'access', 'acceptsImages', 'messages']);
+const CANONICAL_DETAIL_KEYS = new Set<string>([
+  ...CANONICAL_CORE_KEYS,
+  'turns',
+  'history',
+  'latestPlan',
+  'steerableTurnId',
+  'queueableTurnId',
+  'queuedMessages',
+  'pendingQuestions',
+  'interruptibleTurnId',
+  'canReview',
+  'approvals',
+  'staleApproval',
+  'canConfigureReply',
+  'canFork',
+  'forkRequiresPrompt',
+  'provider',
+  'replySelection',
+  'lastReplyModel',
+  'lastFailure',
+  'resumesOnSend',
+  'queueable',
+  'liveVersion',
+  'pendingOutputs',
+]);
 
 function estimateStringJsonBytes(value: string, remainingBudget?: number): number {
   if (remainingBudget !== undefined && value.length + 2 > remainingBudget) {
@@ -276,112 +317,277 @@ function exactJsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8');
 }
 
-function buildGuardedCandidate(
-  detail: Detail,
-  keptMessages: readonly Message[],
-  totalMessages: number,
-  estimatedBytes: number,
-  maxBytes: number,
-  includeTurns: boolean,
-  includePendingOutputs: boolean,
-): GuardedDetail {
-  const keptTurnIds = includeTurns
-    ? new Set(
-        keptMessages.map((m) => m.turnId).filter((id): id is string => typeof id === 'string'),
-      )
-    : undefined;
-  const keptTurns =
-    includeTurns && detail.turns ? detail.turns.filter((t) => keptTurnIds!.has(t.id)) : undefined;
-  const { turns: _omitTurns, pendingOutputs: _omitPending, ...rest } = detail;
-  return {
-    ...rest,
-    messages: [...keptMessages],
-    ...(keptTurns ? { turns: keptTurns } : {}),
-    ...(includePendingOutputs && detail.pendingOutputs
-      ? { pendingOutputs: detail.pendingOutputs }
-      : {}),
-    truncated: {
-      reason: 'payload_limit_exceeded',
-      totalMessages,
-      returnedMessages: keptMessages.length,
-      estimatedBytes,
-      maxBytes,
-      hint: TRUNCATION_HINT,
-    },
+function collectBoundedSlice<T>(
+  items: readonly T[],
+  budgetBytes: number,
+  slimItem: (item: T) => T,
+): T[] {
+  if (estimateJsonBytesBounded(items, budgetBytes) <= budgetBytes) return [...items];
+  const out: T[] = [];
+  let used = 2;
+  for (const item of items) {
+    const slim = slimItem(item);
+    const itemBytes = estimateJsonBytesBounded(slim, budgetBytes - used + 1) + 1;
+    if (used + itemBytes > budgetBytes) break;
+    out.push(slim);
+    used += itemBytes;
+  }
+  return out;
+}
+
+function compactLatestPlan(plan: ActivePlan, budgetBytes: number): ActivePlan | undefined {
+  if (estimateJsonBytesBounded(plan, budgetBytes) <= budgetBytes) return plan;
+  if (budgetBytes < 128) return undefined;
+  const baseShell: ActivePlan = {
+    messageId: plan.messageId,
+    exchangeId: plan.exchangeId,
+    ...(plan.turnId ? { turnId: plan.turnId } : {}),
+    text: '',
+    steps: [],
   };
+  const shellBytes = estimateJsonBytesBounded(baseShell, budgetBytes + 1);
+  if (shellBytes > budgetBytes) return undefined;
+  const remaining = Math.max(0, budgetBytes - shellBytes);
+  const compactText = truncateUtf8ToBudget(plan.text, Math.max(2, Math.floor(remaining / 2)));
+  const usedByText = shellBytes + estimateStringJsonBytes(compactText) - 2;
+  const stepCap = Math.max(64, Math.min(512, Math.floor(remaining / 4)));
+  const steps = collectBoundedSlice<PlanStepItem>(
+    plan.steps,
+    Math.max(2, budgetBytes - usedByText),
+    (step) => ({
+      status: truncateUtf8ToBudget(step.status, 64),
+      text: truncateUtf8ToBudget(step.text, stepCap),
+    }),
+  );
+  const candidate: ActivePlan = { ...baseShell, text: compactText, steps };
+  if (estimateJsonBytesBounded(candidate, budgetBytes) <= budgetBytes) return candidate;
+  const textOnly: ActivePlan = {
+    ...baseShell,
+    text: truncateUtf8ToBudget(plan.text, Math.max(2, budgetBytes - shellBytes)),
+    steps: [],
+  };
+  return estimateJsonBytesBounded(textOnly, budgetBytes) <= budgetBytes ? textOnly : undefined;
+}
+
+function compactSessionForBudget(session: Session, budget: number, aggressive: boolean): Session {
+  if (!aggressive && estimateJsonBytesBounded(session, budget) <= budget) return session;
+  const lim = aggressive ? Math.max(32, Math.min(128, Math.floor(budget / 8))) : 512;
+  const act = session.activity;
+  const activity: Session['activity'] = aggressive
+    ? { state: act.state, ...(act.since ? { since: act.since } : {}) }
+    : {
+        ...act,
+        ...(act.focus
+          ? { focus: { ...act.focus, text: truncateUtf8ToBudget(act.focus.text, 256) } }
+          : {}),
+        ...(act.waiting
+          ? {
+              waiting: act.waiting.slice(0, 8).map((w) => ({
+                ...w,
+                ...(w.label ? { label: truncateUtf8ToBudget(w.label, 128) } : {}),
+              })),
+            }
+          : {}),
+      };
+  const dev = session.device;
+  const device = dev
+    ? {
+        ...dev,
+        name: truncateUtf8ToBudget(dev.name, lim),
+        ...(dev.maintenance
+          ? {
+              maintenance: {
+                ...dev.maintenance,
+                ...(dev.maintenance.message
+                  ? { message: truncateUtf8ToBudget(dev.maintenance.message, lim) }
+                  : {}),
+              },
+            }
+          : {}),
+      }
+    : undefined;
+  const { customTitle, lastFailure, ...base } = session;
+  return {
+    ...base,
+    ...(session.agentLabel ? { agentLabel: truncateUtf8ToBudget(session.agentLabel, 64) } : {}),
+    cwd: aggressive ? truncateUtf8ToBudget(session.cwd, lim) : session.cwd,
+    title: truncateUtf8ToBudget(session.title, lim),
+    activity,
+    ...(!aggressive && customTitle ? { customTitle: truncateUtf8ToBudget(customTitle, lim) } : {}),
+    ...(device ? { device } : {}),
+    ...(!aggressive && lastFailure
+      ? { lastFailure: { ...lastFailure, detail: truncateUtf8ToBudget(lastFailure.detail, 512) } }
+      : {}),
+  };
+}
+
+function compactEnvelopeFields(
+  rec: Record<string, unknown>,
+  maxBytes: number,
+  truncatedFields: Set<string>,
+): Detail {
+  for (const key of Object.keys(rec)) {
+    if (!CANONICAL_DETAIL_KEYS.has(key) && estimateJsonBytesBounded(rec[key], 1024) > 1024) {
+      delete rec[key];
+      truncatedFields.add(key);
+    }
+  }
+  const env = rec as unknown as Detail;
+  const share = Math.max(512, Math.min(128 * 1024, Math.floor(maxBytes / 4)));
+  const cap = (n: number) => Math.max(64, Math.min(n, Math.floor(share / 4)));
+  if (env.latestPlan && estimateJsonBytesBounded(env.latestPlan, share) > share) {
+    const compacted = compactLatestPlan(env.latestPlan, share);
+    if (compacted) env.latestPlan = compacted;
+    else delete env.latestPlan;
+    truncatedFields.add('latestPlan');
+  }
+  if (env.queuedMessages?.length && estimateJsonBytesBounded(env.queuedMessages, share) > share) {
+    env.queuedMessages = collectBoundedSlice<QueuedMessage>(env.queuedMessages, share, (q) => ({
+      ...q,
+      text: truncateUtf8ToBudget(q.text, cap(512)),
+    }));
+    truncatedFields.add('queuedMessages');
+  }
+  if (env.approvals?.length && estimateJsonBytesBounded(env.approvals, share) > share) {
+    env.approvals = collectBoundedSlice<Approval>(env.approvals, share, (a) => ({
+      key: a.key,
+      title: truncateUtf8ToBudget(a.title, 256),
+      description: truncateUtf8ToBudget(a.description, cap(1024)),
+      choices: a.choices,
+      ...(a.outcome ? { outcome: a.outcome } : {}),
+    }));
+    truncatedFields.add('approvals');
+  }
+  if (
+    env.pendingQuestions?.length &&
+    estimateJsonBytesBounded(env.pendingQuestions, share) > share
+  ) {
+    env.pendingQuestions = collectBoundedSlice<PendingQuestion>(
+      env.pendingQuestions,
+      share,
+      (pq) => ({
+        ...pq,
+        questions: pq.questions.slice(0, 16).map((q) => ({
+          ...q,
+          title: truncateUtf8ToBudget(q.title, 256),
+          ...(q.options
+            ? {
+                options: q.options.slice(0, 16).map((o) => ({
+                  label: truncateUtf8ToBudget(o.label, 128),
+                  value: truncateUtf8ToBudget(o.value, 128),
+                  ...(o.description
+                    ? { description: truncateUtf8ToBudget(o.description, 128) }
+                    : {}),
+                })),
+              }
+            : {}),
+        })),
+      }),
+    );
+    truncatedFields.add('pendingQuestions');
+  }
+  if (env.lastFailure && estimateJsonBytesBounded(env.lastFailure, 2048) > 2048) {
+    env.lastFailure = {
+      ...env.lastFailure,
+      detail: truncateUtf8ToBudget(env.lastFailure.detail, 1024),
+    };
+    truncatedFields.add('lastFailure');
+  }
+  if (estimateJsonBytesBounded(env.session, share) > share) {
+    env.session = compactSessionForBudget(env.session, share, false);
+    truncatedFields.add('session');
+  }
+  if (env.access.mode === 'read-only' && estimateStringJsonBytes(env.access.reason, 1024) > 1024) {
+    env.access = { ...env.access, reason: truncateUtf8ToBudget(env.access.reason, 512) };
+    truncatedFields.add('access');
+  }
+  return env;
 }
 
 /**
  * Guard unbounded `GET /api/sessions/:id` responses (no `turns` and no `full=1`).
- *
- * Guarantees the actual serialized JSON UTF-8 byte length is strictly `<= maxBytes`
- * while preserving as many most-recent messages as fit, compacting an oversized tail
- * message (stripping bulky tool bodies/`FileChange.before`/`after` while retaining
- * `bodyRef` and structural metadata) instead of bypassing the cap.
+ * Guarantees actual serialized JSON UTF-8 byte length is strictly `<= maxBytes` across every
+ * top-level field (`messages`, `turns`, `pendingOutputs`, `latestPlan`, `queuedMessages`,
+ * `approvals`, `pendingQuestions`, `lastFailure`, `session`, and passthrough keys).
  */
 export function guardUnboundedDetailResponse(
   detail: Detail,
   maxBytes: number = DEFAULT_UNBOUNDED_DETAIL_MAX_BYTES,
 ): { detail: GuardedDetail; truncated: boolean } {
   const messages = detail.messages;
-  if (estimateJsonBytesBounded(detail, maxBytes) <= maxBytes) {
-    if (exactJsonBytes(detail) <= maxBytes) {
-      return { detail, truncated: false };
-    }
+  if (
+    estimateJsonBytesBounded(detail, maxBytes) <= maxBytes &&
+    exactJsonBytes(detail) <= maxBytes
+  ) {
+    return { detail, truncated: false };
   }
-
   const totalEstimatedBytes = estimateJsonBytesBounded(detail, Number.POSITIVE_INFINITY);
+  const truncatedFields = new Set<string>();
+  const envelopeRecord: Record<string, unknown> = { ...detail };
+  delete envelopeRecord.turns;
+  delete envelopeRecord.pendingOutputs;
+  delete envelopeRecord.messages;
+  const envelope = compactEnvelopeFields(envelopeRecord, maxBytes, truncatedFields);
+
   let includePendingOutputs = Boolean(detail.pendingOutputs?.length);
-  let baseCandidate = buildGuardedCandidate(
-    detail,
-    [],
-    messages.length,
-    totalEstimatedBytes,
-    maxBytes,
-    false,
-    includePendingOutputs,
-  );
-  let baseBytes = exactJsonBytes(baseCandidate);
+  let includeTurns = false;
+  let hint = TRUNCATION_HINT;
+  const keptMessages: Message[] = [];
+  const rebuild = (): GuardedDetail => {
+    const keptTurnIds = includeTurns
+      ? new Set(
+          keptMessages.map((m) => m.turnId).filter((id): id is string => typeof id === 'string'),
+        )
+      : undefined;
+    const keptTurns =
+      includeTurns && detail.turns ? detail.turns.filter((t) => keptTurnIds!.has(t.id)) : undefined;
+    const fieldsList = truncatedFields.size > 0 ? [...truncatedFields].sort() : undefined;
+    return {
+      ...envelope,
+      messages: [...keptMessages],
+      ...(keptTurns ? { turns: keptTurns } : {}),
+      ...(includePendingOutputs && detail.pendingOutputs
+        ? { pendingOutputs: detail.pendingOutputs }
+        : {}),
+      truncated: {
+        reason: 'payload_limit_exceeded',
+        totalMessages: messages.length,
+        returnedMessages: keptMessages.length,
+        estimatedBytes: totalEstimatedBytes,
+        maxBytes,
+        hint,
+        ...(fieldsList ? { truncatedFields: fieldsList } : {}),
+      },
+    };
+  };
+
+  let baseBytes = exactJsonBytes(rebuild());
   if (baseBytes > maxBytes && includePendingOutputs) {
     includePendingOutputs = false;
-    baseCandidate = buildGuardedCandidate(
-      detail,
-      [],
-      messages.length,
-      totalEstimatedBytes,
-      maxBytes,
-      false,
-      false,
-    );
-    baseBytes = exactJsonBytes(baseCandidate);
+    truncatedFields.add('pendingOutputs');
+    baseBytes = exactJsonBytes(rebuild());
   }
 
   const turnsOverheadById = new Map<string, number>();
-  if (detail.turns) {
-    for (const turn of detail.turns) {
-      turnsOverheadById.set(turn.id, estimateJsonBytesBounded(turn, maxBytes) + 1);
-    }
+  for (const turn of detail.turns ?? []) {
+    turnsOverheadById.set(turn.id, estimateJsonBytesBounded(turn, maxBytes) + 1);
   }
-
   const availableForMessages = Math.max(0, maxBytes - baseBytes);
   let keptBytes = 0;
   const accountedTurns = new Set<string>();
   const keptReversed: Message[] = [];
-
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i]!;
     const turnExtra =
       msg.turnId && !accountedTurns.has(msg.turnId) ? (turnsOverheadById.get(msg.turnId) ?? 0) : 0;
     const msgBudgetRemaining = availableForMessages - keptBytes - turnExtra - 1;
     const msgBytes = estimateJsonBytesBounded(msg, Math.max(0, msgBudgetRemaining) + 1);
-
     if (msgBytes <= msgBudgetRemaining) {
       keptReversed.push(msg);
       keptBytes += msgBytes + 1 + turnExtra;
       if (msg.turnId) accountedTurns.add(msg.turnId);
       continue;
     }
-
     if (keptReversed.length === 0 && msgBudgetRemaining >= 64) {
       const compacted = compactMessageToBudget(msg, msgBudgetRemaining);
       if (compacted) {
@@ -392,55 +598,77 @@ export function guardUnboundedDetailResponse(
     }
     break;
   }
+  keptMessages.push(...keptReversed.reverse());
+  includeTurns = Boolean(detail.turns?.length);
 
-  const keptMessages = keptReversed.reverse();
-  let includeTurns = Boolean(detail.turns?.length);
-  let candidate = buildGuardedCandidate(
-    detail,
-    keptMessages,
-    messages.length,
-    totalEstimatedBytes,
-    maxBytes,
-    includeTurns,
-    includePendingOutputs,
-  );
+  let compactedSessionAggressively = false;
+  let strippedOptionalTopLevel = false;
+  const droppableFields = [
+    'queuedMessages',
+    'latestPlan',
+    'approvals',
+    'pendingQuestions',
+  ] as const;
+  let candidate = rebuild();
   let actualBytes = exactJsonBytes(candidate);
 
-  // Authoritative hard-cap enforcement on actual serialized JSON byte length.
   while (actualBytes > maxBytes) {
     if (keptMessages.length > 1) {
       keptMessages.shift();
     } else if (keptMessages.length === 1) {
-      const overhead = actualBytes - exactJsonBytes(keptMessages[0]!);
-      const tighterBudget = Math.max(0, maxBytes - overhead - 16);
+      const tighterBudget = Math.max(
+        0,
+        maxBytes - (actualBytes - exactJsonBytes(keptMessages[0]!)) - 16,
+      );
       const reCompacted =
         tighterBudget >= 64 ? compactMessageToBudget(keptMessages[0]!, tighterBudget) : undefined;
       if (reCompacted && exactJsonBytes(reCompacted) < exactJsonBytes(keptMessages[0]!)) {
         keptMessages[0] = reCompacted;
-      } else {
-        keptMessages.length = 0;
-      }
+      } else keptMessages.length = 0;
     } else if (includeTurns) {
       includeTurns = false;
+      truncatedFields.add('turns');
     } else if (includePendingOutputs) {
       includePendingOutputs = false;
+      truncatedFields.add('pendingOutputs');
     } else {
-      break;
+      const dropKey = droppableFields.find((k) => envelopeRecord[k] !== undefined);
+      if (dropKey) {
+        delete envelopeRecord[dropKey];
+        truncatedFields.add(dropKey);
+      } else if (!strippedOptionalTopLevel) {
+        strippedOptionalTopLevel = true;
+        for (const key of Object.keys(envelopeRecord)) {
+          if (!CANONICAL_CORE_KEYS.has(key)) {
+            delete envelopeRecord[key];
+            truncatedFields.add(key);
+          }
+        }
+      } else if (!compactedSessionAggressively) {
+        compactedSessionAggressively = true;
+        envelope.session = compactSessionForBudget(
+          envelope.session,
+          Math.max(128, maxBytes - 256),
+          true,
+        );
+        envelope.access =
+          envelope.access.mode === 'read-only'
+            ? { mode: 'read-only', reason: '' }
+            : { mode: 'reply' };
+        truncatedFields.add('session');
+      } else if (hint !== '') {
+        hint = '';
+      } else if (truncatedFields.size > 0) {
+        truncatedFields.clear();
+      } else break;
     }
-    candidate = buildGuardedCandidate(
-      detail,
-      keptMessages,
-      messages.length,
-      totalEstimatedBytes,
-      maxBytes,
-      includeTurns,
-      includePendingOutputs,
-    );
+    candidate = rebuild();
     actualBytes = exactJsonBytes(candidate);
   }
 
-  return {
-    truncated: true,
-    detail: candidate,
-  };
+  const finalBytes = exactJsonBytes(candidate);
+  if (finalBytes > maxBytes) {
+    throw new Error(`Guarded detail response exceeded maxBytes (${finalBytes} > ${maxBytes})`);
+  }
+  return { truncated: true, detail: candidate };
 }

@@ -16,9 +16,11 @@ import {
 } from '@ai-pier/core';
 import { handleCatalogDeltaRequest } from './catalog-delta.ts';
 import {
+  bindCatalogProjectionDeps,
   isCatalogSessionVisible,
   isRemoteSessionId,
   projectCatalogChangeSession,
+  unbindCatalogProjectionDeps,
 } from '../catalog-change-projector.ts';
 import { guardUnboundedDetailResponse } from './detail-guard.ts';
 import { parseRemote } from '../device-hub.ts';
@@ -54,6 +56,10 @@ export function registerCatalogRoutes(
     authorizePrincipalSession,
   }: ServerContext,
 ) {
+  bindCatalogProjectionDeps(events, { hub, journal, sessionSummaryProjector });
+  api.addHook('onClose', async () => {
+    unbindCatalogProjectionDeps(events, sessionSummaryProjector);
+  });
   const adminSessionsCache = new AdminCatalogCache({
     events,
     directory,
@@ -97,6 +103,7 @@ export function registerCatalogRoutes(
       reply.header('Cache-Control', 'private, no-store');
       const isDefaultAdmin = !principal || (principal.role === 'admin' && principal.id === 'admin');
       if (sinceRevision !== undefined) {
+        await service.refreshOwnershipLedger();
         return handleCatalogDeltaRequest(req, reply, sinceRevision, projection, limit, {
           events,
           isDefaultAdmin,

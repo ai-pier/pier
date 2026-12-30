@@ -43,7 +43,9 @@ import {
 } from './runtime-broker-ack.ts';
 import {
   applyBrokerAttachmentWithReplay,
+  BrokerChunkAssembler,
   buildPaginatedBrokerAttachRequest,
+  resolveBrokerNotification,
 } from './runtime-broker-replay.ts';
 import {
   applyBrokerEvent,
@@ -78,6 +80,7 @@ export class RuntimeBrokerClient {
   private readonly releases = new Map<string, NonNullable<ResolvedProvider['release']>>();
   private readonly reconnectListeners = new Set<() => void>();
   private readonly ackTracker = new BrokerEventAckTracker();
+  private readonly chunkAssembler = new BrokerChunkAssembler();
   private epoch = '';
   private brokerSupportsCancel = false;
   private cursor = 0;
@@ -364,10 +367,12 @@ export class RuntimeBrokerClient {
   }
 
   private enqueue(message: BrokerNotification) {
-    const next = this.inbox.then(async () => {
+    this.inbox = this.inbox.then(async () => {
       if (this.detaching) return;
       try {
-        await dispatchBrokerNotification(message, {
+        const resolved = resolveBrokerNotification(message, this.chunkAssembler);
+        if (!resolved) return;
+        await dispatchBrokerNotification(resolved, {
           epoch: this.epoch,
           ackTracker: this.ackTracker,
           isLocalOperation: (id) => this.local.has(id),
@@ -387,8 +392,7 @@ export class RuntimeBrokerClient {
         );
       }
     });
-    this.inbox = next;
-    return next;
+    return this.inbox;
   }
 
   async attach(allowInitialShutdown = true): Promise<boolean> {
@@ -419,12 +423,14 @@ export class RuntimeBrokerClient {
       journal: this.options.journal,
       events: this.options.events,
       ackTracker: this.ackTracker,
+      chunkAssembler: this.chunkAssembler,
       isDetaching: () => this.detaching,
       setCursor: (c) => (this.cursor = c),
       isOperationActive: (id) => this.isOperationActive(id),
       reconcile: (op) => this.reconcile(op),
       releaseTransient: (id, token) => this.releaseTransient(id, token),
       applyEvent: (event) => this.event(event),
+      onMoreBindings: (more) => snapshot.bindings.push(...more),
       requestReplayPage: (req, timeoutMs) =>
         this.peer.request<BrokerReplayPageResult>(
           { method: 'broker.replay', ...req },
@@ -436,9 +442,7 @@ export class RuntimeBrokerClient {
     this._runtimeFailures = [...(snapshot.runtimeFailures ?? [])];
     if (mode === 'initial') {
       for (const binding of snapshot.bindings) this.bindings.push(this.proxy(binding));
-    } else {
-      this.refreshBindings(snapshot.bindings);
-    }
+    } else this.refreshBindings(snapshot.bindings);
     for (const message of this.attaching!) this.enqueue(message);
     this.attaching = undefined;
     await this.inbox;

@@ -712,3 +712,143 @@ test('[P1-7] surgical invalidation refreshes parameterized compact conversation 
     cache.clear();
   }
 });
+
+test('[R2-P1-6] slow full catalog (rev 10) inside reset window never rolls back newer same-epoch SSE patch (rev 11)', async () => {
+  const s1 = makeSession(1, { id: 'codex:s1', nativeId: 's1' });
+  const sNew = makeSession(2, { id: 'codex:s-new-after-reset', nativeId: 's-new-after-reset' });
+  const sPostDbReset = makeSession(3, { id: 'codex:s-post-db-reset', nativeId: 's-post-db-reset' });
+
+  const cache = new QueryClient();
+  let listCalls = 0;
+  let releaseResetSlowFetch!: () => void;
+  const resetSlowFetchGate = new Promise<void>((resolve) => {
+    releaseResetSlowFetch = resolve;
+  });
+  let releaseDbResetFetch!: () => void;
+  const dbResetFetchGate = new Promise<void>((resolve) => {
+    releaseDbResetFetch = resolve;
+  });
+  let subOptions: PierSubscriptionOptions | undefined;
+
+  const lifecycle = createPierLifecycle<Detail, SessionList>(
+    {
+      async list() {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return { catalog: { revision: 10 }, sessions: [s1], issues: [] };
+        }
+        if (listCalls === 2) {
+          // Slow full fetch triggered by cursor-expired SSE reset; server read rev 10 before patch 11.
+          await resetSlowFetchGate;
+          return { catalog: { revision: 10 }, sessions: [s1], issues: [] };
+        }
+        if (listCalls === 3) {
+          // True DB revision reset (11 -> 1), also slow while patch 1->2 lands.
+          await dbResetFetchGate;
+          return { catalog: { revision: 1 }, sessions: [s1], issues: [] };
+        }
+        return { catalog: { revision: 2 }, sessions: [s1, sPostDbReset], issues: [] };
+      },
+      async read(id) {
+        return {
+          session: makeSession(1, { id, nativeId: id }),
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        };
+      },
+      subscribe(_listener, opts) {
+        subOptions = opts;
+        return () => {};
+      },
+    },
+    cache,
+    { scope: 'r2-p1-6-reset-window-race', batchMs: 5 },
+  );
+
+  const observer = new QueryObserver(cache, lifecycle.catalogOptions());
+  const unsub = observer.subscribe(() => {});
+  const stop = lifecycle.watch();
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 1);
+    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 10);
+
+    // 1. Event cursor expires -> SSE sends reset=true (catalogRevision stays 10).
+    //    This starts reset epoch 1 and kicks off slow full list() #2 (reading rev 10).
+    subOptions!.onReady!(500, true, { catalogRevision: 10 });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 2, 'reset must trigger full catalog resync');
+
+    // 2. While slow full fetch #2 is still in flight in reset epoch 1, SSE delivers
+    //    catalog.patch advancing cache from rev 10 -> rev 11 with sNew!
+    subOptions!.onCatalogPatch!({
+      baseRevision: 10,
+      revision: 11,
+      changes: [
+        {
+          revision: 11,
+          op: 'upsert',
+          sessionId: sNew.id,
+          session: sNew,
+          recordedAt: '2026-12-30T11:00:00.000Z',
+        },
+      ],
+    });
+    subOptions!.onCatalog!(11);
+    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 11);
+    assert.ok(
+      cache
+        .getQueryData<SessionList>(lifecycle.keys.catalog)
+        ?.sessions.some((s) => s.id === sNew.id),
+    );
+
+    // 3. Now release slow full fetch #2 (returning stale rev 10 inside the SAME reset epoch 1).
+    //    MUST NOT roll back rev 11 to rev 10 or lose sNew!
+    releaseResetSlowFetch();
+    await new Promise((r) => setTimeout(r, 35));
+
+    const afterLateResetFetch = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(
+      afterLateResetFetch.catalog?.revision,
+      11,
+      'late full response (rev 10) inside reset window must NOT roll back same-epoch patch (rev 11)',
+    );
+    assert.ok(
+      afterLateResetFetch.sessions.some((s) => s.id === sNew.id),
+      'session inserted by rev 11 patch must survive late rev 10 full response',
+    );
+
+    // 4. Complementary check: genuine DB revision reset (11 -> 1) where patch (1 -> 2) arrives
+    //    while rev 1 fetch is in flight MUST still override old rev 11 and converge to rev 2!
+    subOptions!.onReady!(0, true, { catalogRevision: 1 });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 3);
+    subOptions!.onCatalogPatch!({
+      baseRevision: 1,
+      revision: 2,
+      changes: [
+        {
+          revision: 2,
+          op: 'upsert',
+          sessionId: sPostDbReset.id,
+          session: sPostDbReset,
+          recordedAt: '2026-12-30T11:01:00.000Z',
+        },
+      ],
+    });
+    subOptions!.onCatalog!(2);
+    releaseDbResetFetch();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const afterTrueDbReset = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(afterTrueDbReset.catalog?.revision, 2);
+    assert.ok(afterTrueDbReset.sessions.some((s) => s.id === sPostDbReset.id));
+  } finally {
+    releaseResetSlowFetch();
+    releaseDbResetFetch();
+    stop();
+    unsub();
+    cache.clear();
+  }
+});

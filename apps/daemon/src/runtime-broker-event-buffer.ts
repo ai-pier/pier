@@ -1,10 +1,117 @@
 import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PierError } from '@ai-pier/core';
 import {
   DEFAULT_BROKER_REPLAY_BATCH_BYTES,
   type BrokerEventEnvelope,
+  type BrokerReplayChunk,
 } from './runtime-broker-protocol.ts';
 import { isDurableBrokerEvent } from './runtime-broker-ack.ts';
+
+/** Deterministic per-epoch chunk reassembler for oversized durable `BrokerEventEnvelope`s. */
+export class BrokerChunkAssembler {
+  private epoch = '';
+  private readonly pending = new Map<number, { totalChunks: number; parts: Buffer[] }>();
+
+  reset(epoch: string): void {
+    this.epoch = epoch;
+    this.pending.clear();
+  }
+
+  push(chunk: BrokerReplayChunk): BrokerEventEnvelope | undefined {
+    if (chunk.epoch !== this.epoch) {
+      throw new PierError('broker_epoch', '托管事件分片来自其他进程。', 409);
+    }
+    if (
+      !Number.isInteger(chunk.seq) ||
+      chunk.seq <= 0 ||
+      !Number.isInteger(chunk.totalChunks) ||
+      chunk.totalChunks < 1 ||
+      !Number.isInteger(chunk.chunkIndex) ||
+      chunk.chunkIndex < 0 ||
+      chunk.chunkIndex >= chunk.totalChunks
+    ) {
+      throw new PierError('broker_replay_corrupt', '托管事件分片元数据无效。', 502);
+    }
+    let entry = this.pending.get(chunk.seq);
+    if (chunk.chunkIndex === 0) {
+      entry = { totalChunks: chunk.totalChunks, parts: [] };
+      this.pending.set(chunk.seq, entry);
+    } else if (
+      !entry ||
+      entry.totalChunks !== chunk.totalChunks ||
+      entry.parts.length !== chunk.chunkIndex
+    ) {
+      this.pending.delete(chunk.seq);
+      throw new PierError('broker_replay_corrupt', '托管事件分片顺序错乱或不完整。', 502);
+    }
+    entry.parts.push(Buffer.from(chunk.data, chunk.encoding === 'utf8' ? 'utf8' : 'base64'));
+    if (entry.parts.length < entry.totalChunks) return undefined;
+    this.pending.delete(chunk.seq);
+    const parsed = JSON.parse(Buffer.concat(entry.parts).toString('utf8')) as BrokerEventEnvelope;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.epoch !== this.epoch ||
+      parsed.seq !== chunk.seq
+    ) {
+      throw new PierError('broker_replay_corrupt', '重组后的托管事件信封校验失败。', 502);
+    }
+    return parsed;
+  }
+}
+
+/**
+ * Slice a serialized `BrokerEventEnvelope` UTF-8 payload into a deterministic base64
+ * `BrokerReplayChunk` strictly fitting within `maxChunkEnvelopeBytes`.
+ */
+export function sliceBrokerEventChunk(
+  meta: { epoch: string; seq: number },
+  chunkIndex: number,
+  maxChunkEnvelopeBytes: number,
+  utf8: Buffer,
+): BrokerReplayChunk {
+  const overhead =
+    Buffer.byteLength(
+      JSON.stringify({
+        epoch: meta.epoch,
+        seq: meta.seq,
+        chunkIndex: 999_999,
+        totalChunks: 999_999,
+        encoding: 'base64',
+        data: '',
+      }),
+      'utf8',
+    ) + 64;
+  const maxBase64Chars = Math.max(64, Math.trunc(maxChunkEnvelopeBytes) - overhead);
+  const rawSliceBytes = Math.max(48, Math.floor(maxBase64Chars / 4) * 3);
+  const totalChunks = Math.max(1, Math.ceil(utf8.byteLength / rawSliceBytes));
+  const safeIndex = Math.max(0, Math.min(Math.trunc(chunkIndex), totalChunks - 1));
+  const start = safeIndex * rawSliceBytes;
+  const end = Math.min(utf8.byteLength, start + rawSliceBytes);
+  return {
+    epoch: meta.epoch,
+    seq: meta.seq,
+    chunkIndex: safeIndex,
+    totalChunks,
+    encoding: 'base64',
+    data: utf8.subarray(start, end).toString('base64'),
+  };
+}
+
+/** Split an oversized live `BrokerEventEnvelope` into all ordered chunks fitting `maxChunkEnvelopeBytes`. */
+export function sliceAllBrokerEventChunks(
+  event: BrokerEventEnvelope,
+  maxChunkEnvelopeBytes: number,
+): BrokerReplayChunk[] {
+  const utf8 = Buffer.from(JSON.stringify(event), 'utf8');
+  const first = sliceBrokerEventChunk(event, 0, maxChunkEnvelopeBytes, utf8);
+  const chunks: BrokerReplayChunk[] = [first];
+  for (let i = 1; i < first.totalChunks; i += 1) {
+    chunks.push(sliceBrokerEventChunk(event, i, maxChunkEnvelopeBytes, utf8));
+  }
+  return chunks;
+}
 
 function isExpendableEvent(event: BrokerEventEnvelope): boolean {
   return event.type === 'stream_update'
@@ -46,14 +153,19 @@ interface SpilledSegment {
 
 export interface BrokerReplayPage {
   events: BrokerEventEnvelope[];
+  replayChunk?: BrokerReplayChunk;
   hasMore: boolean;
   nextAfterSeq?: number;
+  nextChunkIndex?: number;
 }
 
 export interface BrokerReplayPageOptions {
   afterSeq?: number;
   maxBytes?: number;
   maxEvents?: number;
+  chunkIndex?: number;
+  /** Fixed envelope byte budget for chunking oversized single events (invariant across chunks). */
+  chunkMaxBytes?: number;
 }
 
 export interface BrokerEventBuffer {
@@ -64,6 +176,7 @@ export interface BrokerEventBuffer {
   memoryBytes(): number;
   spilledFrames(): number;
   isBackpressured(): boolean;
+  hasEventsAfter(afterSeq: number): boolean;
   replay(): BrokerEventEnvelope[];
   replayPage(options?: BrokerReplayPageOptions): BrokerReplayPage;
   close(): void;
@@ -104,6 +217,19 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
   let segmentCounter = 0;
   let spoolDirReady = false;
   let spillBackpressure = false;
+  let activeChunkCache: { epoch: string; seq: number; utf8: Buffer } | undefined;
+
+  function hasEventsAfter(afterSeq: number): boolean {
+    const floorSeq = Math.max(ackedSeq, Math.max(0, Math.trunc(afterSeq)));
+    if (tail && tail.event.seq > floorSeq) return true;
+    if (
+      spilledSegments.length > 0 &&
+      spilledSegments[spilledSegments.length - 1]!.lastSeq > floorSeq
+    ) {
+      return true;
+    }
+    return false;
+  }
 
   if (spoolDir) {
     // Clean any stale spool from a crashed prior broker instance.
@@ -224,6 +350,9 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
 
     acknowledge(seq: number) {
       if (seq > ackedSeq) ackedSeq = seq;
+      if (activeChunkCache && activeChunkCache.seq <= ackedSeq) {
+        activeChunkCache = undefined;
+      }
       while (spilledSegments.length > 0 && spilledSegments[0]!.lastSeq <= ackedSeq) {
         const seg = spilledSegments.shift()!;
         spilledFrameCount -= seg.frameCount;
@@ -241,6 +370,7 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
     memoryBytes: () => bytes,
     spilledFrames: () => spilledFrameCount,
     isBackpressured: () => spillBackpressure,
+    hasEventsAfter,
 
     replay: () => {
       const frames: BrokerEventEnvelope[] = [];
@@ -260,28 +390,50 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
 
     replayPage: (pageOptions?: BrokerReplayPageOptions): BrokerReplayPage => {
       const floorSeq = Math.max(ackedSeq, Math.max(0, Math.trunc(pageOptions?.afterSeq ?? 0)));
+      const requestedChunkIndex = Math.max(0, Math.trunc(pageOptions?.chunkIndex ?? 0));
       const maxBatchBytes = Math.max(
         256,
         Math.trunc(pageOptions?.maxBytes ?? DEFAULT_BROKER_REPLAY_BATCH_BYTES),
       );
+      const chunkMaxBytes = Math.max(256, Math.trunc(pageOptions?.chunkMaxBytes ?? maxBatchBytes));
       const maxBatchEvents = Math.max(
         1,
         Math.trunc(pageOptions?.maxEvents ?? Number.MAX_SAFE_INTEGER),
       );
+
+      const buildChunkPage = (
+        meta: { epoch: string; seq: number },
+        utf8: Buffer,
+      ): BrokerReplayPage => {
+        const chunk = sliceBrokerEventChunk(meta, requestedChunkIndex, chunkMaxBytes, utf8);
+        if (chunk.chunkIndex + 1 < chunk.totalChunks) {
+          activeChunkCache = { epoch: meta.epoch, seq: meta.seq, utf8 };
+          return {
+            events: [],
+            replayChunk: chunk,
+            hasMore: true,
+            nextAfterSeq: meta.seq - 1,
+            nextChunkIndex: chunk.chunkIndex + 1,
+          };
+        }
+        if (activeChunkCache?.seq === meta.seq) {
+          activeChunkCache = undefined;
+        }
+        const moreAfter = hasEventsAfter(meta.seq);
+        return {
+          events: [],
+          replayChunk: chunk,
+          hasMore: moreAfter,
+          ...(moreAfter ? { nextAfterSeq: meta.seq } : {}),
+        };
+      };
+
+      if (requestedChunkIndex > 0 && activeChunkCache && activeChunkCache.seq === floorSeq + 1) {
+        return buildChunkPage(activeChunkCache, activeChunkCache.utf8);
+      }
+
       const frames: BrokerEventEnvelope[] = [];
       let batchBytes = 0;
-      let hasMore = false;
-
-      const tryAppend = (event: BrokerEventEnvelope, eventBytes: number): boolean => {
-        const nextBytes = batchBytes + eventBytes + 2;
-        if (frames.length > 0 && (nextBytes > maxBatchBytes || frames.length >= maxBatchEvents)) {
-          hasMore = true;
-          return false;
-        }
-        frames.push(event);
-        batchBytes = nextBytes;
-        return true;
-      };
 
       for (const seg of spilledSegments) {
         if (seg.lastSeq <= floorSeq) continue;
@@ -290,35 +442,56 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
           if (!line) continue;
           const parsed = JSON.parse(line) as BrokerEventEnvelope;
           if (parsed.seq <= floorSeq) continue;
-          if (!tryAppend(parsed, Buffer.byteLength(line, 'utf8'))) {
+          const lineBytes = Buffer.byteLength(line, 'utf8');
+          const nextBytes = batchBytes + lineBytes + 2;
+          if (frames.length === 0 && (requestedChunkIndex > 0 || nextBytes > maxBatchBytes)) {
+            const utf8 =
+              activeChunkCache?.seq === parsed.seq
+                ? activeChunkCache.utf8
+                : Buffer.from(line, 'utf8');
+            return buildChunkPage(parsed, utf8);
+          }
+          if (frames.length > 0 && (nextBytes > maxBatchBytes || frames.length >= maxBatchEvents)) {
             return {
               events: frames,
               hasMore: true,
               nextAfterSeq: frames[frames.length - 1]!.seq,
             };
           }
+          frames.push(parsed);
+          batchBytes = nextBytes;
         }
       }
 
       for (let node = head; node; node = node.next) {
         if (node.event.seq <= floorSeq) continue;
-        if (!tryAppend(node.event, node.bytes)) {
+        const nextBytes = batchBytes + node.bytes + 2;
+        if (frames.length === 0 && (requestedChunkIndex > 0 || nextBytes > maxBatchBytes)) {
+          const utf8 =
+            activeChunkCache?.seq === node.event.seq
+              ? activeChunkCache.utf8
+              : Buffer.from(JSON.stringify(node.event), 'utf8');
+          return buildChunkPage(node.event, utf8);
+        }
+        if (frames.length > 0 && (nextBytes > maxBatchBytes || frames.length >= maxBatchEvents)) {
           return {
             events: frames,
             hasMore: true,
             nextAfterSeq: frames[frames.length - 1]!.seq,
           };
         }
+        frames.push(node.event);
+        batchBytes = nextBytes;
       }
 
       return {
         events: frames,
-        hasMore,
-        ...(hasMore && frames.length > 0 ? { nextAfterSeq: frames[frames.length - 1]!.seq } : {}),
+        hasMore: false,
       };
     },
 
     close() {
+      activeChunkCache = undefined;
       while (spilledSegments.length > 0) {
         const seg = spilledSegments.shift()!;
         removeSegmentFile(seg.path);

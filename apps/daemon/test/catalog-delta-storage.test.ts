@@ -7,16 +7,24 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { projectCompactCatalog, type Session, type SessionList } from '@ai-pier/core';
-import { PierService } from '@ai-pier/core/service';
+import { PierService, runtimeSourcePrefix } from '@ai-pier/core/service';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import Fastify from 'fastify';
+import fastifySSE from '@fastify/sse';
 import { buildSseCatalogPatch } from '../src/event-stream-catalog.ts';
-import { projectCatalogChangeSession } from '../src/catalog-change-projector.ts';
+import { eventRoutes } from '../src/event-stream.ts';
+import {
+  bindCatalogProjectionDeps,
+  projectCatalogChangeSession,
+  unbindCatalogProjectionDeps,
+} from '../src/catalog-change-projector.ts';
 import { DeviceHub } from '../src/device-hub.ts';
 import { EventStore } from '../src/event-store.ts';
 import { FederatedService } from '../src/federated-service.ts';
 import { SendJournal } from '../src/journal.ts';
 import { handleCatalogDeltaRequest } from '../src/server/catalog-delta.ts';
-import { asEventStorage } from '../src/storage/sqlite.ts';
+import { createSessionSummaryProjector } from '../src/server/session-summary-projector.ts';
+import { asEventStorage, asJournalStorage } from '../src/storage/sqlite.ts';
 import { POSTGRES_MIGRATIONS, runPostgresMigrations } from '../src/storage/postgres-schema.ts';
 import {
   POSTGRES_EVENT_MIGRATION_V2,
@@ -478,6 +486,10 @@ test('[P1-4] remote incremental deltas project authoritative device ownership id
   } as unknown as DeviceHub;
 
   const service = new FederatedService([], () => true, fakeHub, journal);
+  const projector = createSessionSummaryProjector({
+    events: store,
+    sessionQueue: journal.sessionQueue,
+  });
   try {
     // Baseline catalog revision
     await store.catalog({ sessions: [], issues: [] }, () => true, ['codex'], {
@@ -502,6 +514,7 @@ test('[P1-4] remote incremental deltas project authoritative device ownership id
       fromRevision: rev1,
       toRevision: rev2,
       principalId: 'user-alice',
+      sessionSummaryProjector: projector,
       canReceiveEvent: (_req, sid) => sid === federatedId,
     });
     assert.ok(ssePatch, 'SSE patch should be emitted for authorized remote session');
@@ -528,7 +541,8 @@ test('[P1-4] remote incremental deltas project authoritative device ownership id
       isDefaultAdmin: false,
       includeHidden: false,
       readFullCatalog: async () => ({ catalog: { revision: rev2 }, sessions: [], issues: [] }),
-      projectSession: (session) => projectCatalogChangeSession(session, { service }),
+      projectSession: (session) =>
+        projectCatalogChangeSession(session, { service, sessionSummaryProjector: projector }),
       filterSessions: async (sessions) =>
         sessions.filter((s) => Boolean(s.device && ownedAlice.has(s.device.id))),
     });
@@ -551,7 +565,8 @@ test('[P1-4] remote incremental deltas project authoritative device ownership id
       isDefaultAdmin: false,
       includeHidden: false,
       readFullCatalog: async () => ({ catalog: { revision: rev2 }, sessions: [], issues: [] }),
-      projectSession: (session) => projectCatalogChangeSession(session, { service }),
+      projectSession: (session) =>
+        projectCatalogChangeSession(session, { service, sessionSummaryProjector: projector }),
       filterSessions: async () => [],
     });
     assert.equal(bobDelta.mode, 'snapshot');
@@ -566,6 +581,7 @@ test('[P1-4] remote incremental deltas project authoritative device ownership id
       req,
       fromRevision: rev1,
       toRevision: rev2,
+      sessionSummaryProjector: projector,
       canReceiveEvent: () => true,
     });
     assert.equal(sseMissingDevice, undefined);
@@ -581,13 +597,15 @@ test('[P1-4] remote incremental deltas project authoritative device ownership id
         isDefaultAdmin: true,
         includeHidden: false,
         readFullCatalog: async () => ({ catalog: { revision: rev2 }, sessions: [], issues: [] }),
-        projectSession: (session) => projectCatalogChangeSession(session, { service }),
+        projectSession: (session) =>
+          projectCatalogChangeSession(session, { service, sessionSummaryProjector: projector }),
         filterSessions: async (sessions) => sessions,
       },
     );
     assert.equal(httpMissingDevice.mode, 'snapshot');
     assert.equal(httpMissingDevice.fullSyncRequired, true);
   } finally {
+    projector.close();
     journal.close();
     await store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -753,4 +771,335 @@ test('[P1-5] PostgreSQL v21 -> v22 migration seeds catalog_log_floor and single-
   } finally {
     await runner.close();
   }
+});
+
+test('[R2-P1-4a] SSE injects authoritative sessionSummaryProjector preserving model/effort/serviceTier/completedAt and HTTP delta enforces visibleRecord', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-r2-p1-4a-'));
+  const raw = new EventStore(dir);
+  const store = asEventStorage(raw);
+  const journal = new SendJournal(dir);
+  const journalStorage = asJournalStorage(journal);
+  const projector = createSessionSummaryProjector({
+    events: store,
+    sessionQueue: journalStorage.sessionQueue,
+  });
+  bindCatalogProjectionDeps(store, {
+    journal: journalStorage,
+    sessionSummaryProjector: projector,
+  });
+
+  const allowedCwd = '/tmp/allowed-workspace';
+  const revokedCwd = '/tmp/revoked-workspace';
+  const sourceName = 'test-codex-source';
+  const prefix = runtimeSourcePrefix('codex', sourceName);
+  const binding = {
+    source: sourceName,
+    adapter: { agent: 'codex' },
+  } as unknown as ConstructorParameters<typeof PierService>[0][number];
+  const service = new PierService([binding], ({ cwd }) => cwd === allowedCwd);
+  const sessionId = `${prefix}.proj1`;
+  const revokedId = `${prefix}.revoked1`;
+
+  const app = Fastify();
+  const shutdown = new AbortController();
+  await app.register(fastifySSE.default);
+  eventRoutes(
+    app,
+    store,
+    service,
+    shutdown.signal,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => 'admin',
+  );
+  const address = await app.listen({ host: '127.0.0.1', port: 0 });
+
+  try {
+    await store.catalog(
+      {
+        sessions: [
+          makeSession(sessionId, {
+            nativeId: 'proj1',
+            cwd: allowedCwd,
+            title: 'Initial',
+          }),
+        ],
+        issues: [],
+      },
+      () => true,
+      ['codex'],
+      { mode: 'reconcile', request: 1 },
+    );
+    const rev1 = await store.directoryRevision();
+
+    // Record authoritative summary selection & completion timestamp in projector.
+    projector.recordSelection(sessionId, {
+      model: 'gpt-5.4',
+      effort: 'high',
+      serviceTier: 'fast',
+    });
+    projector.recordCompleted(sessionId, '2026-12-30T12:34:56.000Z');
+
+    // Open a real SSE stream via eventRoutes (WITHOUT passing explicit projector in options ->
+    // proves store-bound authoritative projector is injected automatically on SSE path!).
+    const streamAc = new AbortController();
+    const sseResp = await fetch(`${address}/events`, {
+      headers: { accept: 'text/event-stream' },
+      signal: streamAc.signal,
+    });
+    assert.equal(sseResp.status, 200);
+    const reader = sseResp.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const readUntilEvent = async (eventName: string): Promise<string> => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const blocks = sseBuf.split('\n\n');
+        for (let i = 0; i < blocks.length - 1; i += 1) {
+          const block = blocks[i]!;
+          if (block.includes(`event: ${eventName}`)) {
+            sseBuf = blocks.slice(i + 1).join('\n\n');
+            return block;
+          }
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+      }
+      throw new Error(`Timed out waiting for SSE event ${eventName}`);
+    };
+
+    await readUntilEvent('ready');
+
+    // Trigger raw upsert WITHOUT model/effort/serviceTier/lastCompletedAt.
+    await store.upsertCatalogSession(
+      makeSession(sessionId, {
+        nativeId: 'proj1',
+        cwd: allowedCwd,
+        title: 'Updated title',
+        updatedAt: '2026-12-30T12:35:00.000Z',
+        activity: { state: 'idle', since: '2026-12-30T12:35:00.000Z' },
+      }),
+    );
+    const rev2 = await store.directoryRevision();
+    assert.ok(rev2 > rev1);
+
+    const patchBlock = await readUntilEvent('catalog.patch');
+    const dataLine = patchBlock.split('\n').find((line) => line.startsWith('data:'));
+    assert.ok(dataLine, 'SSE catalog.patch must carry data payload');
+    const parsedPatch = JSON.parse(dataLine!.slice(5).trim()) as {
+      revision: number;
+      changes: Array<{ op: string; session?: Session }>;
+    };
+    assert.equal(parsedPatch.revision, rev2);
+    assert.equal(parsedPatch.changes.length, 1);
+    const patchedSession = parsedPatch.changes[0]!.session!;
+    assert.equal(patchedSession.model, 'gpt-5.4');
+    assert.equal(patchedSession.effort, 'high');
+    assert.equal(patchedSession.serviceTier, 'fast');
+    assert.equal(patchedSession.lastCompletedAt, '2026-12-30T12:34:56.000Z');
+    streamAc.abort();
+    await reader.cancel().catch(() => {});
+
+    // Missing sessionSummaryProjector MUST fail closed (undefined / fullSyncRequired: true).
+    const { req, reply } = createFakeReqReply();
+    const withoutProjectorSse = await buildSseCatalogPatch({
+      store,
+      service,
+      req,
+      fromRevision: rev1,
+      toRevision: rev2,
+      journal: journalStorage,
+    });
+    assert.equal(
+      withoutProjectorSse,
+      undefined,
+      'buildSseCatalogPatch must return undefined when sessionSummaryProjector is missing',
+    );
+    const withoutProjectorHttp = await handleCatalogDeltaRequest(
+      req,
+      reply,
+      rev1,
+      'compact-v1',
+      undefined,
+      {
+        events: store,
+        isDefaultAdmin: true,
+        includeHidden: false,
+        readFullCatalog: async () => ({ catalog: { revision: rev2 }, sessions: [], issues: [] }),
+        projectSession: (session) =>
+          projectCatalogChangeSession(session, { service, journal: journalStorage }),
+        filterSessions: async (sessions) => sessions,
+      },
+    );
+    assert.equal(withoutProjectorHttp.mode, 'snapshot');
+    assert.equal(withoutProjectorHttp.fullSyncRequired, true);
+
+    // HTTP delta upsert MUST enforce service.visibleRecord (even when filterSessions allows all).
+    await store.upsertCatalogSession(
+      makeSession(revokedId, {
+        nativeId: 'revoked1',
+        cwd: revokedCwd,
+        title: 'Invisible workspace session',
+      }),
+    );
+    const rev3 = await store.directoryRevision();
+    const httpInvisibleUpsert = await handleCatalogDeltaRequest(
+      req,
+      reply,
+      rev2,
+      'compact-v1',
+      undefined,
+      {
+        events: store,
+        isDefaultAdmin: true,
+        includeHidden: false,
+        readFullCatalog: async () => ({ catalog: { revision: rev3 }, sessions: [], issues: [] }),
+        projectSession: (session) =>
+          projectCatalogChangeSession(session, {
+            service,
+            journal: journalStorage,
+            sessionSummaryProjector: projector,
+          }),
+        filterSessions: async (sessions) => sessions,
+      },
+    );
+    assert.equal(httpInvisibleUpsert.mode, 'snapshot');
+    assert.equal(httpInvisibleUpsert.fullSyncRequired, true);
+    assert.equal(httpInvisibleUpsert.reason, 'scope_changed');
+  } finally {
+    shutdown.abort();
+    unbindCatalogProjectionDeps(store, projector);
+    projector.close();
+    await app.close();
+    journal.close();
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[R2-P1-4b] source failure (catalog_issues) combined with another source upsert forces fullSyncRequired symmetrically in SQLite and PGlite', async () => {
+  const runSuite = async (
+    label: string,
+    createStore: () => Promise<{ store: EventStorage; cleanup: () => Promise<void> }>,
+  ) => {
+    const { store, cleanup } = await createStore();
+    try {
+      const a1 = makeSession('codex:a1', {
+        agent: 'codex',
+        title: 'Source A active',
+        activity: { state: 'running', since: '2026-12-30T10:00:00.000Z' },
+      });
+      const b1 = makeSession('claude:b1', { agent: 'claude', title: 'Source B existing' });
+      await store.catalog({ sessions: [a1, b1], issues: [] }, () => true, ['codex', 'claude'], {
+        mode: 'reconcile',
+        request: 1,
+      });
+      const rev1 = await store.directoryRevision();
+
+      // Same batch: Source A fails (catalog_issues gains error) AND Source B adds session b2!
+      const b2 = makeSession('claude:b2', { agent: 'claude', title: 'Source B new' });
+      await store.catalog(
+        {
+          sessions: [b1, b2],
+          issues: [
+            {
+              agent: 'codex',
+              code: 'unavailable',
+              severity: 'error',
+              message: 'Codex CLI unavailable',
+            },
+          ],
+        },
+        () => true,
+        ['codex', 'claude'],
+        { mode: 'reconcile', request: 2 },
+      );
+      const rev2 = await store.directoryRevision();
+      assert.ok(rev2 > rev1, `${label}: revision must advance`);
+
+      const deltaOnFail = await store.catalogChangesSince!(rev1);
+      assert.equal(
+        deltaOnFail.fullSyncRequired,
+        true,
+        `${label}: failing source A + adding source B must force fullSyncRequired`,
+      );
+      assert.equal(deltaOnFail.reason, 'cursor_expired');
+
+      // While Source A still has an active error issue, upserting a Source A session must also
+      // force full sync so raw non-unknown activity is never emitted via incremental delta.
+      await store.upsertCatalogSession({
+        ...a1,
+        title: 'Source A touched while degraded',
+        updatedAt: '2026-12-30T10:02:00.000Z',
+      });
+      const rev3 = await store.directoryRevision();
+      const deltaWhileDegraded = await store.catalogChangesSince!(rev2);
+      assert.equal(
+        deltaWhileDegraded.fullSyncRequired,
+        true,
+        `${label}: upsert for currently degraded agent must force fullSyncRequired`,
+      );
+
+      // Recovery batch: Source A recovers (issues -> []) AND Source B updates b2 simultaneously!
+      await store.catalog(
+        {
+          sessions: [a1, b1, { ...b2, title: 'Source B updated on recovery' }],
+          issues: [],
+        },
+        () => true,
+        ['codex', 'claude'],
+        { mode: 'reconcile', request: 3 },
+      );
+      const rev4 = await store.directoryRevision();
+      assert.ok(rev4 > rev3);
+      const deltaOnRecover = await store.catalogChangesSince!(rev3);
+      assert.equal(
+        deltaOnRecover.fullSyncRequired,
+        true,
+        `${label}: recovering source A + updating source B must force fullSyncRequired`,
+      );
+    } finally {
+      await cleanup();
+    }
+  };
+
+  await runSuite('sqlite', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pier-r2-p1-4b-sqlite-'));
+    const store = asEventStorage(new EventStore(dir));
+    return {
+      store,
+      cleanup: async () => {
+        await store.close();
+        rmSync(dir, { recursive: true, force: true });
+      },
+    };
+  });
+
+  await runSuite('postgres', async () => {
+    const db = new PGlite();
+    const runner = createPgliteRunner(db);
+    await runPostgresMigrations((fn) => runner.transaction(fn), 'public', [
+      ...POSTGRES_MIGRATIONS,
+      POSTGRES_EVENT_MIGRATION_V2,
+      POSTGRES_EVENT_MIGRATION_V6,
+      POSTGRES_EVENT_MIGRATION_V8,
+      POSTGRES_EVENT_MIGRATION_V9,
+      POSTGRES_EVENT_MIGRATION_V10,
+      POSTGRES_EVENT_MIGRATION_V22,
+    ]);
+    const store = new PostgresEventStorage(runner, postgresEventTables('public'));
+    await store.init();
+    return {
+      store,
+      cleanup: async () => {
+        await store.close();
+        await runner.close();
+      },
+    };
+  });
 });

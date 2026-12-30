@@ -11,6 +11,18 @@ const MAX_TRACKED_SELECTIONS = 10_000;
 const MAX_TRACKED_COMPLETIONS = 20_000;
 const MAX_TRACKED_ACTIVE_TOOLS = 10_000;
 
+const projectorByEvents = new WeakMap<EventStorage, SessionSummaryProjector>();
+
+/**
+ * Look up the authoritative `SessionSummaryProjector` bound to `events` (if any).
+ * Used by SSE `catalog.patch` to share the exact same summary projection state as HTTP catalog reads.
+ */
+export function lookupSessionSummaryProjector(
+  events: EventStorage,
+): SessionSummaryProjector | undefined {
+  return projectorByEvents.get(events);
+}
+
 export interface SessionSelectionSummary {
   model?: string;
   effort?: string;
@@ -251,7 +263,7 @@ export function createSessionSummaryProjector(deps: {
     return counts;
   }
 
-  return {
+  const projector: SessionSummaryProjector = {
     get revision() {
       return revision;
     },
@@ -306,6 +318,11 @@ export function createSessionSummaryProjector(deps: {
     },
     close() {
       unsubscribe();
+      if (projectorByEvents.get(deps.events) === projector) {
+        projectorByEvents.delete(deps.events);
+      }
     },
   };
+  projectorByEvents.set(deps.events, projector);
+  return projector;
 }
