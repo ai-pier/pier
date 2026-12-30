@@ -10,7 +10,7 @@ export interface BriefingMenuProps {
 
 /**
  * Lightweight anchored popover menu for overflow (`···`) and inline pickers.
- * Handles click-outside and Escape dismissal without native <select>.
+ * Handles click-outside and Escape dismissal without native HTML select elements.
  */
 export function BriefingMenu({
   open,

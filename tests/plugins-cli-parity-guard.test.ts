@@ -274,6 +274,30 @@ const ROUTE_TO_CLI_COMMAND_MAP: Readonly<Record<string, RouteCliMapping>> = {
     pluginId: 'briefing',
     commandPath: ['briefing', 'audit-add'],
   },
+  'GET /plugins/briefing/rules': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'rules', 'list'],
+  },
+  'POST /plugins/briefing/rules': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'rules', 'create'],
+  },
+  'PATCH /plugins/briefing/rules/:id': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'rules', 'update'],
+  },
+  'DELETE /plugins/briefing/rules/:id': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'rules', 'delete'],
+  },
+  'POST /plugins/briefing/rules/explain': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'rules', 'explain'],
+  },
+  'POST /plugins/briefing/triage/flush': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'flush'],
+  },
 };
 
 /**
@@ -327,6 +351,22 @@ const BROWSER_OR_STREAM_ONLY_ROUTES: Readonly<Record<string, string>> = {
   // screen browser noVNC WS ticket
   'POST /plugins/screen/ticket':
     'One-time WebSocket stream ticket issued for browser noVNC canvas tunnel.',
+
+  // briefing Web Inbox interactive endpoints & MCP agent-only callbacks
+  'POST /plugins/briefing/triage/apply':
+    'Agent-only triage batch apply callback invoked by MCP tool briefing_triage_apply with caller-session guard.',
+  'POST /plugins/briefing/triage/retry/:id':
+    'Web Inbox one-click retry action to re-enqueue a failed triage item.',
+  'POST /plugins/briefing/items/mark-review-done':
+    'Web Inbox bulk action to mark all open Review bucket items as resolved.',
+  'PATCH /plugins/briefing/items/:id/bucket':
+    'Web Inbox interactive bucket reclassification action (action_needed / review / filtered).',
+  'POST /plugins/briefing/items/:id/agent-reply':
+    'Agent-only guarded auto-reply endpoint invoked by MCP tool briefing_item_reply; CLI uses `pier briefing reply`.',
+  'POST /plugins/briefing/memories':
+    'Web Preferences form auto-slugged create endpoint; CLI creates/updates memories via `pier briefing memory upsert <key>`.',
+  'POST /plugins/briefing/audits/agent':
+    'Agent-only audit callback invoked by MCP tool briefing_audit_record; CLI uses `pier briefing audit-add`.',
 };
 
 interface DiscoveredRoute {
