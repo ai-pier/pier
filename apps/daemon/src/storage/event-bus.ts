@@ -5,7 +5,13 @@ import type { SqlExecutor } from './types.ts';
 export type HubEventBusMessage =
   | { type: 'catalog.changed'; revision: number }
   | { type: 'event.appended'; cursor: number; sessionId?: string; source?: string }
-  | { type: 'attention.changed'; scope?: string; sessionIds?: string[] }
+  | {
+      type: 'attention.changed';
+      scope?: string;
+      sessionIds?: string[];
+      revision?: number;
+      action?: 'dismiss' | 'restore';
+    }
   | { type: 'device.status'; deviceId: string; online: boolean; ownerId?: string }
   | {
       type: 'session.read_cursors.updated';

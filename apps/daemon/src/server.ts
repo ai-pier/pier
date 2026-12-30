@@ -56,6 +56,7 @@ import { registerPublicRoutes } from './server/public.ts';
 import { registerResponseCompression } from './server/compression.ts';
 import { registerAuthentication } from './server/authentication.ts';
 import { registerAttentionRoutes } from './server/attention.ts';
+import { registerPrincipalStateRoutes } from './server/principal-state.ts';
 import { registerProviderRoutes } from './server/providers.ts';
 import { registerModelCatalogRoutes } from './server/model-catalog.ts';
 import { registerDeviceRoutes } from './server/devices.ts';
@@ -547,6 +548,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerWorkspaceSettingsRoutes(api, context);
       registerCatalogRoutes(api, context);
       registerReadCursorRoutes(api, context);
+      registerPrincipalStateRoutes(api, context);
       registerSessionTopologyRoutes(api, context);
       registerCapabilitiesRoutes(api, context);
       registerSessionActivityDailyRoutes(api, context);

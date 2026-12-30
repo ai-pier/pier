@@ -324,19 +324,15 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     async operation(requestId, authorize) {
       return journal.operationAsync(requestId, authorize);
     },
-    async attentionDismissals(scope) {
-      return journal.attentionDismissals(scope);
-    },
-    async dismissAttention(items, scope) {
-      return journal.dismissAttention(items, scope);
-    },
-    async restoreAttention(sessionIds, scope) {
-      return journal.restoreAttention(sessionIds, scope);
-    },
-    async ping() {
-      return journal.ping();
-    },
-    async close() {
+    attentionDismissals: async (scope) => journal.attentionDismissals(scope),
+    attentionDismissalState: async (scope) => journal.attentionDismissalState(scope),
+    dismissAttention: async (items, scope) => journal.dismissAttention(items, scope),
+    dismissAttentionState: async (items, scope) => journal.dismissAttentionState(items, scope),
+    restoreAttention: async (sessionIds, scope) => journal.restoreAttention(sessionIds, scope),
+    restoreAttentionState: async (sessionIds, scope) =>
+      journal.restoreAttentionState(sessionIds, scope),
+    ping: async () => journal.ping(),
+    close: async () => {
       journal.close();
     },
   };

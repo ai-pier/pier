@@ -1,5 +1,6 @@
 import {
   compareIsoTimestamps,
+  resolveReadableSessionWatermark,
   type PierEvent,
   type QuotaOverviewItem,
   type Session,
@@ -282,13 +283,17 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
       if (isForbiddenCursorKey(id)) throw new Error('Invalid session ID');
     }
 
-    const optimisticReadAt = options.readAt ?? new Date(this.scheduler.now()).toISOString();
+    const explicitWatermark = options.seenThrough ?? options.readAt;
+    const sessionById = new Map(this.sessions.map((s) => [s.id, s]));
     const token = ++this.writeSeq;
 
     for (const id of uniqueIds) {
       const existing = this.effectiveCursor(id);
-      const nextReadAt = maxIso(existing, optimisticReadAt) ?? optimisticReadAt;
-      this.pendingReads.set(id, { token, readAt: nextReadAt });
+      const candidate = explicitWatermark ?? resolveReadableSessionWatermark(sessionById.get(id));
+      const nextReadAt = maxIso(existing, candidate);
+      if (nextReadAt) {
+        this.pendingReads.set(id, { token, readAt: nextReadAt });
+      }
     }
     this.publish(this.getSnapshot().phase, this.getSnapshot().error);
 

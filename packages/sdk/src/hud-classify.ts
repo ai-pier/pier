@@ -1,5 +1,6 @@
 import {
   compareIsoTimestamps,
+  isSessionUnreadByCursor,
   sessionRecencyAt,
   type QuotaOverviewItem,
   type Session,
@@ -58,8 +59,7 @@ export function isSessionUnread(
   session: Pick<Session, 'lastCompletedAt'>,
   readAt: string | undefined,
 ): boolean {
-  if (!session.lastCompletedAt) return false;
-  return compareIsoTimestamps(session.lastCompletedAt, readAt) > 0;
+  return isSessionUnreadByCursor(session.lastCompletedAt, readAt);
 }
 
 /**

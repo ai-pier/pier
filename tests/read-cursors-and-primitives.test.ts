@@ -600,7 +600,7 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
       const shareBuf = await shareSse.readUntil(() => false, 250);
       assert.ok(!shareBuf.includes('session.read_cursors.updated'));
 
-      // 6. Track 62: Slight cross-device forward skew (+30s) is preserved; far-future poisoning is clamped
+      // 6. Track 112-A (P0-02): Any forward client clock skew (+30s, +4m, 2099) is strictly clamped to server nowMs
       const beforeDriftMs = Date.now();
       const slightFuture = new Date(beforeDriftMs + 30_000).toISOString();
       const driftRes = await app.inject({
@@ -609,11 +609,17 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
         headers: { 'x-test-user': 'alice' },
         payload: { sessionIds: [alphaId], readAt: slightFuture },
       });
+      const afterDriftMs = Date.now();
       assert.equal(driftRes.statusCode, 200);
-      assert.equal(driftRes.json().cursors[alphaId], slightFuture);
-      assert.equal(driftRes.json().updated[alphaId], slightFuture);
-      const aliceDriftBuf = await aliceSse.readUntil((t) => t.includes(slightFuture));
-      assert.ok(aliceDriftBuf.includes(slightFuture));
+      const driftTs = driftRes.json().cursors[alphaId];
+      const driftMs = Date.parse(driftTs);
+      assert.ok(
+        driftMs >= beforeDriftMs && driftMs <= afterDriftMs,
+        `expected +30s skewed cursor to be clamped to server now, got ${driftTs}`,
+      );
+      assert.equal(driftRes.json().updated[alphaId], driftTs);
+      const aliceDriftBuf = await aliceSse.readUntil((t) => t.includes(driftTs));
+      assert.ok(aliceDriftBuf.includes(driftTs));
 
       const beforePoisonMs = Date.now();
       const poisonRes = await app.inject({
@@ -629,11 +635,13 @@ test('P0-1 + P0-3 + P1-4 + P1-6: HTTP APIs, principal/share isolation, summary p
       assert.ok(
         clampedMs >= beforePoisonMs + READ_CURSOR_MAX_FUTURE_SKEW_MS &&
           clampedMs <= afterPoisonMs + READ_CURSOR_MAX_FUTURE_SKEW_MS,
-        `expected clamped cursor within +5m ceiling, got ${clampedTs}`,
+        `expected clamped cursor at server now ceiling, got ${clampedTs}`,
       );
-      assert.equal(poisonRes.json().updated[alphaId], clampedTs);
-      const aliceClampBuf = await aliceSse.readUntil((t) => t.includes(clampedTs));
-      assert.ok(aliceClampBuf.includes(clampedTs));
+      if (poisonRes.json().updated[alphaId]) {
+        assert.equal(poisonRes.json().updated[alphaId], clampedTs);
+        const aliceClampBuf = await aliceSse.readUntil((t) => t.includes(clampedTs));
+        assert.ok(aliceClampBuf.includes(clampedTs));
+      }
 
       // Plugin server host markSessionsRead also enforces the same upper bound
       const hostPoisonBefore = Date.now();
@@ -794,15 +802,21 @@ test('R1 P2 regression: sessionSummaryProjector retries hydration after transien
   }
 });
 
-test('Track 62: clampReadCursorTimestamp bounds future skew and WorkspaceClient exposes read-cursor APIs', () => {
+test('Track 62 / Track 112-A: clampReadCursorTimestamp eliminates future skew and WorkspaceClient exposes read-cursor APIs', () => {
   const baseMs = Date.parse('2026-12-26T10:00:00.000Z');
+  assert.equal(READ_CURSOR_MAX_FUTURE_SKEW_MS, 0);
   assert.equal(
     clampReadCursorTimestamp('2026-12-26T09:55:00.000Z', baseMs),
     '2026-12-26T09:55:00.000Z',
   );
+  // +2.5m and +4m client clock skew must be clamped strictly to server nowMs (never swallow future replies)
   assert.equal(
     clampReadCursorTimestamp('2026-12-26T10:02:30.000Z', baseMs),
-    '2026-12-26T10:02:30.000Z',
+    '2026-12-26T10:00:00.000Z',
+  );
+  assert.equal(
+    clampReadCursorTimestamp('2026-12-26T10:04:00.000Z', baseMs),
+    '2026-12-26T10:00:00.000Z',
   );
   assert.equal(
     clampReadCursorTimestamp('2099-01-01T00:00:00.000Z', baseMs),

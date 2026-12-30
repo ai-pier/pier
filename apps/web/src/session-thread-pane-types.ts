@@ -47,6 +47,8 @@ export interface SessionThreadPaneProps {
   paneActive?: boolean;
   shortcutsActive?: boolean;
   onActivatePane?(): void;
+  readPaneId?: string;
+  readPriority?: number;
   ariaLabel?: string;
   initialHandoff?: CreatedSessionHandoff;
   onClearHandoff?(): void;

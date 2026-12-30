@@ -408,3 +408,26 @@ export {
   type HudLeadPredicate,
   type LeadRosterSnapshot,
 } from './hud-lead-roster.ts';
+export {
+  PrincipalStateStore,
+  createPrincipalStateStore,
+  type PrincipalStateClient,
+  type PrincipalStateStoreOptions,
+  type PrincipalStateStoreSnapshot,
+} from './principal-state-store.ts';
+export { readPrincipalStateRequest } from './hud-client.ts';
+export {
+  createSafeReadCursorMap,
+  extractAttentionChangedFromEvent,
+  extractReadCursorsFromEvent,
+  isForbiddenReadCursorKey,
+  isSessionRecordUnread,
+  isSessionUnreadByCursor,
+  mergeMonotonicReadCursorMaps,
+  resolveMaxReadableWatermark,
+  resolveReadableSessionWatermark,
+  sanitizeReadCursorMap,
+  type AttentionChangedEventPayload,
+  type AttentionDismissalsSnapshot,
+  type PrincipalStateSnapshot,
+} from '@ai-pier/core';

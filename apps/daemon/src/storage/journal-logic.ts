@@ -465,6 +465,16 @@ export function attentionDismissalsKey(scope = 'admin'): string {
   return scope === 'admin' ? 'attention_dismissals' : `attention_dismissals:${scope}`;
 }
 
+export function attentionDismissalsRevisionKey(scope = 'admin'): string {
+  return scope === 'admin' ? 'attention_dismissals_rev' : `attention_dismissals_rev:${scope}`;
+}
+
+export function parseAttentionDismissalsRevision(raw: string | undefined): number {
+  if (!raw) return 0;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
 export function parseAttentionDismissals(raw: string | undefined): Record<string, string> {
   if (!raw) return {};
   try {

@@ -23,8 +23,8 @@ import { useEditorMarkdown, useSendMode, type ThemeMode } from './orchestration.
 import { navigate } from './environment.ts';
 import { WorkspaceTopBanners } from './workspace/WorkspaceTopBanners.tsx';
 import type { DemoSource } from './SessionThreadPane.tsx';
-import { useAttentionDismissals } from './useAttentionDismissals.ts';
-import { useSessionReadCursorSync } from './useSessionReadCursorSync.ts';
+import { ReadingCoordinatorContext } from './workspace/reading-coordinator.ts';
+import { useWorkspaceStateSync } from './workspace/useWorkspaceStateSync.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
 import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
@@ -111,6 +111,9 @@ export function Workspace({
   });
   const catalog = useQuery(lifecycle.catalogOptions());
   const unauthorized = catalog.error instanceof PierClientError && catalog.error.status === 401;
+  const isDemo = Boolean(demo);
+  const { readingCoordinator, dismissals, attentionError, dismissAttention, restoreAttention } =
+    useWorkspaceStateSync({ api, eventStream, demo: isDemo, disconnected, unauthorized });
   const refreshCatalog = useMutation({
     mutationFn: () => api.refreshCatalog(),
     onSuccess: () => cache.invalidateQueries({ queryKey: lifecycle.keys.catalog }),
@@ -124,10 +127,6 @@ export function Workspace({
     ShowcaseStepSpec['id'] | undefined
   >(undefined);
   const providerLabels = useProviderLabels(api);
-  const { dismissals, attentionError, dismissAttention, restoreAttention } = useAttentionDismissals(
-    api,
-    Boolean(demo),
-  );
   const palette = useWorkspacePalette();
   const {
     sidePaneEntries,
@@ -256,8 +255,6 @@ export function Workspace({
   });
 
   const workspaceVisible = view === 'console' && mobileLayer !== 'list' && mobileLayer !== 'more';
-  const readSyncDisabled = Boolean(demo) || disconnected || unauthorized;
-  useSessionReadCursorSync(api, selectedSession, workspaceVisible && !!selected, readSyncDisabled);
   if (unauthorized) return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
 
   const bannerKind = connectionBannerKind(status, maintenance);
@@ -331,270 +328,272 @@ export function Workspace({
   );
 
   return (
-    <UserBubbleMarkdown.Provider value={editorMarkdown.enabled}>
-      <PluginProvider
-        api={api}
-        eventStream={eventStream}
-        builtinPlugins={demo?.builtinPlugins}
-        activeView={view}
-        state={{
-          sessions,
-          selectedSessionId: selected,
-          catalogRevision:
-            catalogData?.catalog?.revision !== undefined || manualRefreshEpoch > 0
-              ? (catalogData?.catalog?.revision ?? 0) + manualRefreshEpoch
-              : undefined,
-          manualRefreshEpoch,
-          newSessionEpoch: creationSeedKey,
-          dismissals,
-          disconnected,
-          principalRole,
-          consoleActive: workspaceVisible,
-        }}
-        actions={{
-          selectSession: openInConsole,
-          previewSession: previewOrOpenSession,
-          refreshCatalog: refresh,
-          openSidePaneTab: openPluginSideTab,
-          openWorkspaceView: navigateView,
-          openNewSession,
-          configureWithCoordinator: coordinatorAssist.configureWithCoordinator,
-        }}
-      >
-        <div className="app-frame" data-mobile-layer={mobileLayer}>
-          {!isMobileViewport && view !== 'settings' && (
-            <CommandBar
+    <ReadingCoordinatorContext.Provider value={readingCoordinator}>
+      <UserBubbleMarkdown.Provider value={editorMarkdown.enabled}>
+        <PluginProvider
+          api={api}
+          eventStream={eventStream}
+          builtinPlugins={demo?.builtinPlugins}
+          activeView={view}
+          state={{
+            sessions,
+            selectedSessionId: selected,
+            catalogRevision:
+              catalogData?.catalog?.revision !== undefined || manualRefreshEpoch > 0
+                ? (catalogData?.catalog?.revision ?? 0) + manualRefreshEpoch
+                : undefined,
+            manualRefreshEpoch,
+            newSessionEpoch: creationSeedKey,
+            dismissals,
+            disconnected,
+            principalRole,
+            consoleActive: workspaceVisible,
+          }}
+          actions={{
+            selectSession: openInConsole,
+            previewSession: previewOrOpenSession,
+            refreshCatalog: refresh,
+            openSidePaneTab: openPluginSideTab,
+            openWorkspaceView: navigateView,
+            openNewSession,
+            configureWithCoordinator: coordinatorAssist.configureWithCoordinator,
+          }}
+        >
+          <div className="app-frame" data-mobile-layer={mobileLayer}>
+            {!isMobileViewport && view !== 'settings' && (
+              <CommandBar
+                palette={palette}
+                api={confirmedAdmin ? api : undefined}
+                view={view}
+                onChangeView={navigateView}
+                onOpenInstallGuide={openInstallDialog}
+                onOpenSession={openInConsole}
+                sessions={sessions}
+                dismissals={dismissals}
+                demo={!!demo}
+                theme={theme}
+                onToggleTheme={onToggleTheme}
+                onOpenDevices={() => modals.setShowDevices(true)}
+                onOpenProviders={() => modals.setShowProviders(true)}
+              />
+            )}
+
+            <div className="app-main">
+              <WorkspaceTopBanners
+                api={api}
+                demo={demo}
+                confirmedAdmin={confirmedAdmin}
+                showPermissionPrompt={
+                  !demo &&
+                  confirmedAdmin &&
+                  view === 'console' &&
+                  (isMobileViewport ? mobileLayer === 'list' : !selected)
+                }
+                view={view}
+                selected={selected}
+                disconnected={disconnected}
+                bannerKind={bannerKind}
+                repeatedFailure={repeatedFailure}
+                authorizationFailed={authorizationFailed}
+                maintenance={maintenance}
+                onRetry={handleConnectionRetry}
+                workspacePermission={workspacePermission}
+                onOpenSettings={() => navigateView('settings')}
+                activeShowcaseStepOverride={activeShowcaseStepOverride}
+                onSelectShowcaseStep={handleSelectShowcaseStep}
+                onOpenProtocol={() => modals.setShowProtocol(true)}
+              />
+
+              <WorkspaceBuiltinPages
+                view={view}
+                api={api}
+                managerTab={managerTab}
+                isAdmin={isAdmin}
+                isEn={isEn}
+                demo={Boolean(demo)}
+                theme={theme}
+                onToggleTheme={onToggleTheme}
+                sendMode={sendMode}
+                editorMarkdown={editorMarkdown}
+                workspacePermission={workspacePermission}
+                onBackToConsole={() =>
+                  history.state?.fromWorkspace || history.state?.pierBelow === 'list'
+                    ? history.back()
+                    : selectView('console')
+                }
+                onOpenPlugins={() => navigateView('plugins')}
+              />
+              <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
+                <div
+                  className={`shell${selected ? ' has-selection' : ''}${sidePaneOpen ? ' has-side-pane' : ''}`}
+                >
+                  <Sidebar
+                    client={api}
+                    view={view}
+                    onChangeView={navigateView}
+                    onOpenCommandBar={palette.open}
+                    sessions={sessions}
+                    selectedSessionId={selected}
+                    onSelectSession={navigate}
+                    onPrewarmSession={prewarmSessionThreadPane}
+                    issues={catalogData?.issues ?? []}
+                    loading={catalog.isPending}
+                    failure={sidebarFailure}
+                    notice={sidebarNotice}
+                    onRefresh={refresh}
+                    refreshing={refreshCatalog.isPending}
+                    onNewSession={newChat}
+                    providerLabels={providerLabels}
+                    dismissals={dismissals}
+                    attentionError={attentionError}
+                    onDismissAttention={dismissAttention}
+                    onRestoreAttention={restoreAttention}
+                    allowRename={!demo}
+                    allowArchive={!demo}
+                    heading={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
+                    footerExtra={demoControls}
+                    forcedTriage={attentionTriage.forcedTriage}
+                    onClearForcedTriage={attentionTriage.clearForcedTriage}
+                    onOpenSourceGuidance={() => navigateView('plugins', 'runtimes')}
+                    scrollContainerRef={setSidebarScrollEl}
+                    beforeScroll={
+                      isMobileViewport ? (
+                        <PullToRefreshIndicator state={pullRefreshState} locale={locale} />
+                      ) : undefined
+                    }
+                  />
+                  <div className="shell-workspace">
+                    <WorkspaceConsolePane
+                      selected={selected}
+                      showCompose={showCompose}
+                      newSessionKeyValue={newSessionKey(
+                        homeResetKey,
+                        creationSeedKey,
+                        creationSeed?.text,
+                      )}
+                      threadProps={{
+                        api,
+                        sendMode: sendMode.mode,
+                        onChangeSendMode: sendMode.change,
+                        editorMarkdown: editorMarkdown.enabled,
+                        deferRichEditor: !workspaceVisible,
+                        theme,
+                        lifecycle,
+                        toolBodyLoader,
+                        selected: selected ?? '',
+                        catalogSessions: sessions,
+                        catalogData,
+                        providerLabels,
+                        dismissals,
+                        onDismissAttention: dismissAttention,
+                        disconnected: disconnected && !duringMaintenance(maintenance),
+                        onRefresh: refresh,
+                        demo,
+                        onShare: demo ? undefined : modals.setShareTarget,
+                        onCommands: palette.open,
+                        onNewChat: newChat,
+                        onManageProviders: () => modals.setShowProviders(true),
+                        onPreviewSession: openSessionSideTab,
+                        onOpenFile: openArtifactTab,
+                        paneActive: workspaceVisible && mainShortcutsActive,
+                        shortcutsActive: workspaceVisible && mainShortcutsActive,
+                        onActivatePane: () => setActivePane('main'),
+                        initialHandoff: createdHandoff,
+                        onClearHandoff: clearCreatedHandoff,
+                        onOpenSidebar: backToList,
+                        sidePanePluginMenu: {
+                          openEntries: sidePaneEntries,
+                          activeTabId: activeSideTabId,
+                          onOpenPluginTab: openPluginSideTab,
+                        },
+                        onSwitchRuntime: openSwitchRuntimeSeed,
+                      }}
+                      newSessionProps={{
+                        mode: 'home',
+                        seedNonce: creationSeedKey,
+                        client: api,
+                        sessions,
+                        editorMarkdown: editorMarkdown.enabled,
+                        deferRichEditor: !workspaceVisible,
+                        demo: !!demo,
+                        initialPreset: creationPreset,
+                        initialDeviceId: creationSeed?.deviceId,
+                        initialAgent: creationSeed?.agent,
+                        preferredAgent: creationSeed?.preferredAgent,
+                        preferredPermissionMode: creationSeed?.preferredPermissionMode,
+                        initialText: creationSeed?.text,
+                        initialPluginData: creationSeed?.pluginData,
+                        standalone: creationSeed?.standalone,
+                        initialCwd: creationSeed?.cwd,
+                        sourceSessionId: creationSeed?.sourceSessionId,
+                        lineageKind: creationSeed?.lineageKind,
+                        preserveForm: creationSeed?.preserveForm,
+                        onManageProviders: () => modals.setShowProviders(true),
+                        onOpenSidebar: backToList,
+                        onCreated: onSessionCreated,
+                      }}
+                    />
+                    {sidePaneElement}
+                  </div>
+                </div>
+              </Activity>
+
+              {view !== 'console' && view !== 'plugins' && view !== 'settings' && (
+                <PluginWorkspaceViewOutlet
+                  viewKey={view}
+                  locale={locale}
+                  theme={theme}
+                  onSelectSession={openInConsole}
+                  onOpenSidePaneTab={openPluginSideTab}
+                  onNavigateView={navigateView}
+                  sidePaneElement={sidePaneElement}
+                />
+              )}
+            </div>
+
+            <MobileChrome
               palette={palette}
-              api={confirmedAdmin ? api : undefined}
               view={view}
-              onChangeView={navigateView}
-              onOpenInstallGuide={openInstallDialog}
-              onOpenSession={openInConsole}
               sessions={sessions}
               dismissals={dismissals}
+              api={api}
               demo={!!demo}
               theme={theme}
               onToggleTheme={onToggleTheme}
-              onOpenDevices={() => modals.setShowDevices(true)}
-              onOpenProviders={() => modals.setShowProviders(true)}
-            />
-          )}
-
-          <div className="app-main">
-            <WorkspaceTopBanners
-              api={api}
-              demo={demo}
-              confirmedAdmin={confirmedAdmin}
-              showPermissionPrompt={
-                !demo &&
-                confirmedAdmin &&
-                view === 'console' &&
-                (isMobileViewport ? mobileLayer === 'list' : !selected)
-              }
-              view={view}
-              selected={selected}
-              disconnected={disconnected}
-              bannerKind={bannerKind}
-              repeatedFailure={repeatedFailure}
-              authorizationFailed={authorizationFailed}
-              maintenance={maintenance}
-              onRetry={handleConnectionRetry}
-              workspacePermission={workspacePermission}
-              onOpenSettings={() => navigateView('settings')}
-              activeShowcaseStepOverride={activeShowcaseStepOverride}
-              onSelectShowcaseStep={handleSelectShowcaseStep}
-              onOpenProtocol={() => modals.setShowProtocol(true)}
+              onViewTap={navigateView}
+              onOpenInstallGuide={openInstallDialog}
+              onConsoleAttention={attentionTriage.jumpToAttention}
+              onConsoleHome={openMobileConsole}
+              onMoreTap={openMobileMore}
+              onNewChat={newChat}
+              onPrewarmNewSession={prewarmNewSession}
+              onOpenSession={openInConsole}
+              onOpenOverlay={modals.openMobileOverlay}
             />
 
-            <WorkspaceBuiltinPages
-              view={view}
+            <WorkspaceDialogs
               api={api}
-              managerTab={managerTab}
               isAdmin={isAdmin}
-              isEn={isEn}
-              demo={Boolean(demo)}
-              theme={theme}
-              onToggleTheme={onToggleTheme}
-              sendMode={sendMode}
-              editorMarkdown={editorMarkdown}
-              workspacePermission={workspacePermission}
-              onBackToConsole={() =>
-                history.state?.fromWorkspace || history.state?.pierBelow === 'list'
-                  ? history.back()
-                  : selectView('console')
-              }
-              onOpenPlugins={() => navigateView('plugins')}
+              shareTarget={modals.shareTarget}
+              onCloseShare={() => modals.setShareTarget(null)}
+              showProtocol={modals.showProtocol}
+              onCloseProtocol={() => modals.setShowProtocol(false)}
+              showDevices={modals.showDevices}
+              onCloseDevices={() => modals.setShowDevices(false)}
+              installDialog={installDialog}
+              onOpenInstallGuide={openInstallDialog}
+              onCloseInstall={closeInstallDialog}
+              showProviders={modals.showProviders}
+              onCloseProviders={() => modals.setShowProviders(false)}
             />
-            <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
-              <div
-                className={`shell${selected ? ' has-selection' : ''}${sidePaneOpen ? ' has-side-pane' : ''}`}
-              >
-                <Sidebar
-                  client={api}
-                  view={view}
-                  onChangeView={navigateView}
-                  onOpenCommandBar={palette.open}
-                  sessions={sessions}
-                  selectedSessionId={selected}
-                  onSelectSession={navigate}
-                  onPrewarmSession={prewarmSessionThreadPane}
-                  issues={catalogData?.issues ?? []}
-                  loading={catalog.isPending}
-                  failure={sidebarFailure}
-                  notice={sidebarNotice}
-                  onRefresh={refresh}
-                  refreshing={refreshCatalog.isPending}
-                  onNewSession={newChat}
-                  providerLabels={providerLabels}
-                  dismissals={dismissals}
-                  attentionError={attentionError}
-                  onDismissAttention={dismissAttention}
-                  onRestoreAttention={restoreAttention}
-                  allowRename={!demo}
-                  allowArchive={!demo}
-                  heading={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
-                  footerExtra={demoControls}
-                  forcedTriage={attentionTriage.forcedTriage}
-                  onClearForcedTriage={attentionTriage.clearForcedTriage}
-                  onOpenSourceGuidance={() => navigateView('plugins', 'runtimes')}
-                  scrollContainerRef={setSidebarScrollEl}
-                  beforeScroll={
-                    isMobileViewport ? (
-                      <PullToRefreshIndicator state={pullRefreshState} locale={locale} />
-                    ) : undefined
-                  }
-                />
-                <div className="shell-workspace">
-                  <WorkspaceConsolePane
-                    selected={selected}
-                    showCompose={showCompose}
-                    newSessionKeyValue={newSessionKey(
-                      homeResetKey,
-                      creationSeedKey,
-                      creationSeed?.text,
-                    )}
-                    threadProps={{
-                      api,
-                      sendMode: sendMode.mode,
-                      onChangeSendMode: sendMode.change,
-                      editorMarkdown: editorMarkdown.enabled,
-                      deferRichEditor: !workspaceVisible,
-                      theme,
-                      lifecycle,
-                      toolBodyLoader,
-                      selected: selected ?? '',
-                      catalogSessions: sessions,
-                      catalogData,
-                      providerLabels,
-                      dismissals,
-                      onDismissAttention: dismissAttention,
-                      disconnected: disconnected && !duringMaintenance(maintenance),
-                      onRefresh: refresh,
-                      demo,
-                      onShare: demo ? undefined : modals.setShareTarget,
-                      onCommands: palette.open,
-                      onNewChat: newChat,
-                      onManageProviders: () => modals.setShowProviders(true),
-                      onPreviewSession: openSessionSideTab,
-                      onOpenFile: openArtifactTab,
-                      paneActive: workspaceVisible && mainShortcutsActive,
-                      shortcutsActive: workspaceVisible && mainShortcutsActive,
-                      onActivatePane: () => setActivePane('main'),
-                      initialHandoff: createdHandoff,
-                      onClearHandoff: clearCreatedHandoff,
-                      onOpenSidebar: backToList,
-                      sidePanePluginMenu: {
-                        openEntries: sidePaneEntries,
-                        activeTabId: activeSideTabId,
-                        onOpenPluginTab: openPluginSideTab,
-                      },
-                      onSwitchRuntime: openSwitchRuntimeSeed,
-                    }}
-                    newSessionProps={{
-                      mode: 'home',
-                      seedNonce: creationSeedKey,
-                      client: api,
-                      sessions,
-                      editorMarkdown: editorMarkdown.enabled,
-                      deferRichEditor: !workspaceVisible,
-                      demo: !!demo,
-                      initialPreset: creationPreset,
-                      initialDeviceId: creationSeed?.deviceId,
-                      initialAgent: creationSeed?.agent,
-                      preferredAgent: creationSeed?.preferredAgent,
-                      preferredPermissionMode: creationSeed?.preferredPermissionMode,
-                      initialText: creationSeed?.text,
-                      initialPluginData: creationSeed?.pluginData,
-                      standalone: creationSeed?.standalone,
-                      initialCwd: creationSeed?.cwd,
-                      sourceSessionId: creationSeed?.sourceSessionId,
-                      lineageKind: creationSeed?.lineageKind,
-                      preserveForm: creationSeed?.preserveForm,
-                      onManageProviders: () => modals.setShowProviders(true),
-                      onOpenSidebar: backToList,
-                      onCreated: onSessionCreated,
-                    }}
-                  />
-                  {sidePaneElement}
-                </div>
-              </div>
-            </Activity>
-
-            {view !== 'console' && view !== 'plugins' && view !== 'settings' && (
-              <PluginWorkspaceViewOutlet
-                viewKey={view}
-                locale={locale}
-                theme={theme}
-                onSelectSession={openInConsole}
-                onOpenSidePaneTab={openPluginSideTab}
-                onNavigateView={navigateView}
-                sidePaneElement={sidePaneElement}
-              />
-            )}
+            <CoordinatorAssistToast
+              notice={coordinatorAssist.notice}
+              isEn={isEn}
+              onDismiss={coordinatorAssist.dismissNotice}
+            />
           </div>
-
-          <MobileChrome
-            palette={palette}
-            view={view}
-            sessions={sessions}
-            dismissals={dismissals}
-            api={api}
-            demo={!!demo}
-            theme={theme}
-            onToggleTheme={onToggleTheme}
-            onViewTap={navigateView}
-            onOpenInstallGuide={openInstallDialog}
-            onConsoleAttention={attentionTriage.jumpToAttention}
-            onConsoleHome={openMobileConsole}
-            onMoreTap={openMobileMore}
-            onNewChat={newChat}
-            onPrewarmNewSession={prewarmNewSession}
-            onOpenSession={openInConsole}
-            onOpenOverlay={modals.openMobileOverlay}
-          />
-
-          <WorkspaceDialogs
-            api={api}
-            isAdmin={isAdmin}
-            shareTarget={modals.shareTarget}
-            onCloseShare={() => modals.setShareTarget(null)}
-            showProtocol={modals.showProtocol}
-            onCloseProtocol={() => modals.setShowProtocol(false)}
-            showDevices={modals.showDevices}
-            onCloseDevices={() => modals.setShowDevices(false)}
-            installDialog={installDialog}
-            onOpenInstallGuide={openInstallDialog}
-            onCloseInstall={closeInstallDialog}
-            showProviders={modals.showProviders}
-            onCloseProviders={() => modals.setShowProviders(false)}
-          />
-          <CoordinatorAssistToast
-            notice={coordinatorAssist.notice}
-            isEn={isEn}
-            onDismiss={coordinatorAssist.dismissNotice}
-          />
-        </div>
-      </PluginProvider>
-    </UserBubbleMarkdown.Provider>
+        </PluginProvider>
+      </UserBubbleMarkdown.Provider>
+    </ReadingCoordinatorContext.Provider>
   );
 }

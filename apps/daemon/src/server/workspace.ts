@@ -109,6 +109,11 @@ export function registerWorkspaceRoutes(
     maintenanceListeners,
     () => localNotice(journal.directory),
     (req) => (shareGrants.has(req) ? undefined : (principals.get(req)?.id ?? 'admin')),
+    undefined,
+    async (principalId) =>
+      typeof journal.attentionDismissalState === 'function'
+        ? journal.attentionDismissalState(principalId)
+        : { dismissals: await journal.attentionDismissals(principalId), revision: 0 },
   );
   sessionImageRoutes(api, service);
   api.get<{ Params: { id: string; key: string } }>(

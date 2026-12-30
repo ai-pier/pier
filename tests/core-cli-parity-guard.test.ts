@@ -464,6 +464,8 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
     'Browser/SDK per-principal session read cursor map for cross-device unread HUD badges',
   'POST /api/sessions/read-cursors':
     'Browser/SDK monotonic per-principal session read cursor marker for interactive Web HUDs',
+  'GET /api/principal/state':
+    'Browser/SDK unified per-principal state snapshot (read cursors + versioned attention dismissals) for reconnect and PWA resume alignment',
   'GET /api/sessions/topology':
     'Browser/SDK read-only session topology projection with capability metadata for Web plugins',
   'GET /api/capabilities/overview':

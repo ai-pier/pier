@@ -12,6 +12,7 @@ import {
   ACCESS_LINK_PATTERN,
   assertRecallMatches,
   attentionDismissalsKey,
+  attentionDismissalsRevisionKey,
   computeDispatchDigest,
   evaluatePermissionLockTransition,
   hashSecret,
@@ -24,6 +25,7 @@ import {
   normalizeSessionIsolationInput,
   normalizeSessionTitleInput,
   parseAttentionDismissals,
+  parseAttentionDismissalsRevision,
   removeAttentionDismissals,
   resolveRecalledEntry,
   sessionArchiveKey,
@@ -868,35 +870,75 @@ export class SendJournal extends SqliteJournalAccess {
     );
   }
 
-  attentionDismissals(scope = 'admin'): Record<string, string> {
-    const row = this.db
+  attentionDismissalState(scope = 'admin'): {
+    dismissals: Record<string, string>;
+    revision: number;
+  } {
+    const dismissalsRow = this.db
       .prepare('SELECT value FROM settings WHERE key=?')
       .get(attentionDismissalsKey(scope)) as { value?: string } | undefined;
-    return parseAttentionDismissals(row?.value);
+    const revRow = this.db
+      .prepare('SELECT value FROM settings WHERE key=?')
+      .get(attentionDismissalsRevisionKey(scope)) as { value?: string } | undefined;
+    return {
+      dismissals: parseAttentionDismissals(dismissalsRow?.value),
+      revision: parseAttentionDismissalsRevision(revRow?.value),
+    };
   }
 
-  private saveAttentionDismissals(map: Record<string, string>, scope = 'admin') {
-    this.db
-      .prepare('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)')
-      .run(attentionDismissalsKey(scope), JSON.stringify(map));
-    return map;
+  attentionDismissals(scope = 'admin'): Record<string, string> {
+    return this.attentionDismissalState(scope).dismissals;
+  }
+
+  private mutateAttentionDismissals(
+    scope: string,
+    mutate: (current: Record<string, string>) => Record<string, string>,
+  ): { dismissals: Record<string, string>; revision: number } {
+    const key = attentionDismissalsKey(scope);
+    const revKey = attentionDismissalsRevisionKey(scope);
+    const upsertStmt = this.db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.attentionDismissalState(scope);
+      const next = mutate(current.dismissals);
+      const nextRev = current.revision + 1;
+      upsertStmt.run(key, JSON.stringify(next));
+      upsertStmt.run(revKey, String(nextRev));
+      this.db.exec('COMMIT');
+      return { dismissals: next, revision: nextRev };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  dismissAttentionState(
+    items: readonly { sessionId: string; updatedAt: string }[],
+    scope = 'admin',
+  ): { dismissals: Record<string, string>; revision: number } {
+    return this.mutateAttentionDismissals(scope, (current) =>
+      mergeAttentionDismissals(current, items),
+    );
   }
 
   dismissAttention(
     items: readonly { sessionId: string; updatedAt: string }[],
     scope = 'admin',
   ): Record<string, string> {
-    return this.saveAttentionDismissals(
-      mergeAttentionDismissals(this.attentionDismissals(scope), items),
-      scope,
+    return this.dismissAttentionState(items, scope).dismissals;
+  }
+
+  restoreAttentionState(
+    sessionIds?: readonly string[],
+    scope = 'admin',
+  ): { dismissals: Record<string, string>; revision: number } {
+    return this.mutateAttentionDismissals(scope, (current) =>
+      removeAttentionDismissals(current, sessionIds),
     );
   }
 
   restoreAttention(sessionIds?: readonly string[], scope = 'admin'): Record<string, string> {
-    return this.saveAttentionDismissals(
-      removeAttentionDismissals(this.attentionDismissals(scope), sessionIds),
-      scope,
-    );
+    return this.restoreAttentionState(sessionIds, scope).dismissals;
   }
 
   ping(): boolean {

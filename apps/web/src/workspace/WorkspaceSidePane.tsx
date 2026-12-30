@@ -176,6 +176,8 @@ export function WorkspaceSidePane({
                   paneActive={workspaceVisible && isActive && activePane === 'side-pane'}
                   shortcutsActive={workspaceVisible && activePane === 'side-pane' && isActive}
                   onActivatePane={onActivateSidePane}
+                  readPaneId={`side-pane:${sessionId}`}
+                  readPriority={2}
                   ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
                   onSwitchRuntime={onSwitchRuntime}
                 />

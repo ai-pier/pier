@@ -5,8 +5,12 @@ export const READ_CURSOR_MAX_BATCH = 500;
 export const READ_CURSOR_MAX_SESSION_ID_LENGTH = 512;
 export const READ_CURSOR_MAX_PRINCIPAL_LENGTH = 256;
 export const READ_CURSOR_MAX_TIMESTAMP_LENGTH = 64;
-/** Maximum allowed forward clock skew above server wall clock (5 minutes). */
-export const READ_CURSOR_MAX_FUTURE_SKEW_MS = 5 * 60_000;
+/**
+ * Maximum allowed forward clock skew above server wall clock (0ms).
+ * Future timestamps from skewed client clocks are clamped to server `nowMs`
+ * so a fast device clock can never swallow future replies.
+ */
+export const READ_CURSOR_MAX_FUTURE_SKEW_MS = 0;
 
 const ISO_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;

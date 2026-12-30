@@ -28,6 +28,14 @@ interface PendingReadCursorSlot {
   observedAt: string;
 }
 
+interface PendingAttentionChangeSlot {
+  principalId: string;
+  observedAt: string;
+  sessionIds?: string[];
+  action?: 'dismiss' | 'restore';
+  allSessions?: boolean;
+}
+
 /**
  * Merge incoming read-cursor timestamps monotonically into `target` so backpressure
  * coalescing never regresses a newer read timestamp back to an older one (P2-2).
@@ -68,6 +76,9 @@ export function eventRoutes(
   readMaintenance?: () => import('@ai-pier/core').DeviceMaintenance | undefined,
   readPrincipalId?: (req: FastifyRequest) => string | undefined,
   options?: EventStreamOptions,
+  readAttentionDismissalState?: (
+    principalId: string,
+  ) => MaybePromise<{ dismissals: Record<string, string>; revision: number }>,
 ) {
   const store = asEventStorage(storeInput);
   const pollBackstopMs = Math.max(25, Math.trunc(options?.pollMs ?? DEFAULT_SSE_POLL_BACKSTOP_MS));
@@ -113,9 +124,13 @@ export function eventRoutes(
       // Dedicated per-principal monotonic read-cursor coalescing slot so bursts of normal
       // ephemeral events can NEVER evict pending read-cursor sync updates (P2-2).
       const pendingReadCursors = new Map<string, PendingReadCursorSlot>();
+      let pendingAttentionChange: PendingAttentionChangeSlot | undefined;
       const ephemeralQueue: EphemeralItem[] = [];
 
-      const hasPendingEphemeral = () => pendingReadCursors.size > 0 || ephemeralQueue.length > 0;
+      const hasPendingEphemeral = () =>
+        pendingReadCursors.size > 0 ||
+        pendingAttentionChange !== undefined ||
+        ephemeralQueue.length > 0;
 
       const announce = async (notice?: import('@ai-pier/core').DeviceMaintenance) => {
         if (!signal.aborted && reply.sse.isConnected)
@@ -183,6 +198,45 @@ export function eventRoutes(
           wake();
           return;
         }
+        if (message.type === 'attention.changed') {
+          const clientPrincipalId = readPrincipalId?.(req);
+          const targetScope = message.scope ?? 'admin';
+          if (!clientPrincipalId || clientPrincipalId !== targetScope) return;
+          if (
+            sessionFilter &&
+            message.sessionIds &&
+            message.sessionIds.length > 0 &&
+            !message.sessionIds.includes(sessionFilter)
+          ) {
+            return;
+          }
+          const observedAt = new Date().toISOString();
+          if (!pendingAttentionChange) {
+            pendingAttentionChange = {
+              principalId: clientPrincipalId,
+              observedAt,
+              ...(message.sessionIds?.length
+                ? { sessionIds: [...message.sessionIds] }
+                : { allSessions: true }),
+              ...(message.action ? { action: message.action } : {}),
+            };
+          } else {
+            pendingAttentionChange.observedAt = observedAt;
+            if (message.action) pendingAttentionChange.action = message.action;
+            if (!message.sessionIds?.length || pendingAttentionChange.allSessions) {
+              pendingAttentionChange.allSessions = true;
+              pendingAttentionChange.sessionIds = undefined;
+            } else {
+              const mergedIds = new Set([
+                ...(pendingAttentionChange.sessionIds ?? []),
+                ...message.sessionIds,
+              ]);
+              pendingAttentionChange.sessionIds = [...mergedIds];
+            }
+          }
+          wake();
+          return;
+        }
         if (message.type === 'session.queue.changed') {
           if (sessionFilter && sessionFilter !== message.sessionId) return;
           enqueueEphemeralItem(ephemeralQueue, {
@@ -224,6 +278,7 @@ export function eventRoutes(
         unsubscribeBus?.();
         maintenanceListeners?.delete(announce);
         pendingReadCursors.clear();
+        pendingAttentionChange = undefined;
         ephemeralQueue.length = 0;
         wake();
       };
@@ -341,6 +396,31 @@ export function eventRoutes(
             };
             // Intentionally omit SSE `id` so ephemeral bus frames never overwrite Last-Event-ID.
             await reply.sse.send({ event: 'pier', data: cursorEvent });
+          }
+          if (pendingAttentionChange && !signal.aborted && reply.sse.isConnected) {
+            const slot = pendingAttentionChange;
+            pendingAttentionChange = undefined;
+            const attentionState = readAttentionDismissalState
+              ? await readAttentionDismissalState(slot.principalId)
+              : { dismissals: {}, revision: 0 };
+            if (!signal.aborted && reply.sse.isConnected) {
+              const attentionEvent: PierEvent = {
+                cursor: 0,
+                type: 'attention.changed',
+                sessionId: slot.sessionIds?.[0] ?? '',
+                agent: 'pier',
+                source: 'snapshot',
+                observedAt: slot.observedAt,
+                payload: {
+                  principalId: slot.principalId,
+                  revision: attentionState.revision,
+                  dismissals: attentionState.dismissals,
+                  ...(slot.sessionIds?.length ? { sessionIds: slot.sessionIds } : {}),
+                  ...(slot.action ? { action: slot.action } : {}),
+                },
+              };
+              await reply.sse.send({ event: 'pier', data: attentionEvent });
+            }
           }
           while (ephemeralQueue.length > 0 && !signal.aborted && reply.sse.isConnected) {
             const item = ephemeralQueue.shift()!;
