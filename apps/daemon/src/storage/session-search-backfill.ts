@@ -412,6 +412,11 @@ export function createSessionSearchCoordinator(
         const locals = list.sessions
           .filter(isLocalSession)
           .sort((a, b) => sortSessionTimestamp(b.updatedAt) - sortSessionTimestamp(a.updatedAt));
+        for (const session of locals) {
+          if (isWorkingSearchState(session.activity?.state)) {
+            activityDebouncer.markRunning(session.id);
+          }
+        }
 
         const hasLocalBlockingIssue = list.issues.some(
           (issue) =>

@@ -24,7 +24,8 @@ export function initializeEventSchema(db: DatabaseSync) {
         WHERE json_extract(payload,'$.source')='native' AND json_extract(payload,'$.type') IN
         ('turn.started','turn.completed','turn.failed','turn.interrupted','item.started','item.completed');
       DROP INDEX IF EXISTS native_transitions;
-      CREATE INDEX IF NOT EXISTS session_events ON events(session,id);`);
+      CREATE INDEX IF NOT EXISTS session_events ON events(session,id);
+      CREATE INDEX IF NOT EXISTS marks_session_turn ON marks(session,turn_id);`);
   db.exec('BEGIN IMMEDIATE');
   try {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('live_items') WHERE name='input_id'").get())

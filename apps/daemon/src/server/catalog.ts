@@ -3,8 +3,8 @@ import {
   buildDiscoveryResponse,
   writeDiscovery,
   writeSerializedDiscovery,
-  type SerializedDiscovery,
 } from '../agent-routes.ts';
+import { AdminCatalogCache } from './admin-catalog-cache.ts';
 import {
   PierError,
   canArchiveSession,
@@ -49,10 +49,15 @@ export function registerCatalogRoutes(
     authorizePrincipalSession,
   }: ServerContext,
 ) {
-  const adminSessionsCache = new Map<
-    boolean,
-    { key: string; serialized: SerializedDiscovery; sessionCount: number }
-  >();
+  const adminSessionsCache = new AdminCatalogCache({
+    events,
+    directory,
+    journal,
+    hub,
+    sessionSummaryProjector,
+    getOwnershipGeneration: () => service.ownershipGeneration,
+    getBindingRevision: () => (service as { bindingRevision?: number }).bindingRevision,
+  });
   api.get<{ Querystring: { includeHidden?: string } }>(
     '/sessions',
     {
@@ -70,55 +75,49 @@ export function registerCatalogRoutes(
       const principal = principals.get(req);
       const includeHidden = req.query.includeHidden === 'true' || req.query.includeHidden === '1';
       await service.initializeOwnership();
-      const rawResult = await directory.read();
       reply.header('Cache-Control', 'private, no-store');
       const isDefaultAdmin = !principal || (principal.role === 'admin' && principal.id === 'admin');
       if (isDefaultAdmin) {
-        const archivedIds = await journal.archivedSessionIds('admin');
-        const archivedKey = archivedIds.size === 0 ? '' : [...archivedIds].sort().join('\0');
-        let deviceHeartbeat = '';
-        for (const session of rawResult.sessions) {
-          const seen = session.device?.lastSeen;
-          if (seen && seen > deviceHeartbeat) deviceHeartbeat = seen;
-        }
-        const cacheKey = [
-          rawResult.catalog.revision,
-          rawResult.catalog.observedAt ?? '',
-          rawResult.catalog.reconciledAt ?? '',
-          rawResult.catalog.refreshState ?? '',
-          directory.invalidationEpoch,
-          service.ownershipGeneration ?? 0,
-          sessionSummaryProjector.revision,
-          archivedKey,
-          deviceHeartbeat,
-        ].join('\0');
-        const cached = adminSessionsCache.get(includeHidden);
-        if (cached && cached.key === cacheKey) {
-          req.log.debug(
-            {
-              sessions: cached.sessionCount,
-              revision: rawResult.catalog.revision,
-              includeHidden,
-              cached: true,
-            },
-            'pier.catalog.read',
-          );
-          return writeSerializedDiscovery(req, reply, cached.serialized);
+        const preState = await adminSessionsCache.captureVolatileState();
+        const rawResult = await directory.read();
+        const postState = await adminSessionsCache.captureVolatileState();
+        const stableRead = preState.volatileKey === postState.volatileKey;
+        const { cacheKey, expiresAtMs } = adminSessionsCache.buildKey(
+          rawResult,
+          postState.volatileKey,
+        );
+        if (stableRead) {
+          const cached = adminSessionsCache.get(includeHidden, cacheKey);
+          if (cached) {
+            req.log.debug(
+              {
+                sessions: cached.sessionCount,
+                revision: rawResult.catalog.revision,
+                includeHidden,
+                cached: true,
+              },
+              'pier.catalog.read',
+            );
+            return writeSerializedDiscovery(req, reply, cached.serialized);
+          }
         }
         const result = await filterCatalogForPrincipal(rawResult, principal, {
           includeHidden,
-          archivedIds,
+          archivedIds: postState.archivedIds,
         });
         const discoveryKey = includeHidden ? 'sessions-v1/hidden' : 'sessions-v1';
         const serialized = buildDiscoveryResponse(discoveryKey, {
           ...result,
           machineId: hostname(),
         });
-        adminSessionsCache.set(includeHidden, {
-          key: cacheKey,
-          serialized,
-          sessionCount: result.sessions.length,
-        });
+        if (stableRead) {
+          adminSessionsCache.set(includeHidden, {
+            key: cacheKey,
+            serialized,
+            sessionCount: result.sessions.length,
+            expiresAtMs,
+          });
+        }
         req.log.debug(
           {
             sessions: result.sessions.length,
@@ -130,6 +129,7 @@ export function registerCatalogRoutes(
         );
         return writeSerializedDiscovery(req, reply, serialized);
       }
+      const rawResult = await directory.read();
       const result = await filterCatalogForPrincipal(rawResult, principal, { includeHidden });
       req.log.debug(
         { sessions: result.sessions.length, revision: result.catalog.revision, includeHidden },

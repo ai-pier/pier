@@ -42,6 +42,10 @@ import {
   type StoredSqliteObservedSession as StoredSession,
 } from './sqlite-event-upsert.ts';
 import { runIncrementalEventVacuum } from './sqlite-event-vacuum.ts';
+import {
+  loadOversizedScopedBaseline,
+  removeUnconsumedOversizedMarks,
+} from './sqlite-oversized-marks.ts';
 
 export class SqliteEventObservations {
   private readonly db: DatabaseSync;
@@ -456,9 +460,17 @@ export class SqliteEventObservations {
       .all()
       .map((s) => String(s.id));
   }
-  private loadMarkBaseline(sessionId: string): Map<string, StoredMarkRow> {
+  private loadMarkBaseline(sessionId: string): Map<string, StoredMarkRow> | undefined {
     const cached = this.markBaselines.get(sessionId);
     if (cached) return cached;
+    if (this.markBaselines.isOversized(sessionId)) return undefined;
+    const count = Number(
+      this.stmt('SELECT COUNT(*) AS c FROM marks WHERE session=?').get(sessionId)?.c ?? 0,
+    );
+    if (count > this.markBaselines.maxTotalRows) {
+      this.markBaselines.markOversized(sessionId);
+      return undefined;
+    }
     const rows = this.stmt('SELECT id,digest,status,turn_id FROM marks WHERE session=?').all(
       sessionId,
     ) as unknown as StoredMarkRow[];
@@ -505,7 +517,6 @@ export class SqliteEventObservations {
           this.context.emit(session, { type: 'session.capabilities' });
         this.stmt('INSERT OR REPLACE INTO capabilities VALUES(?,?)').run(session.id, caps);
       }
-      const baseline = this.loadMarkBaseline(session.id);
       let readTurnIds: ReadonlySet<string> | null = null;
       let coverageTurnIds: ReadonlySet<string> | null = null;
       if (history) {
@@ -519,6 +530,17 @@ export class SqliteEventObservations {
       } else {
         this.stmt('DELETE FROM history_checkpoints WHERE session=?').run(session.id);
       }
+      const cachedBaseline = this.loadMarkBaseline(session.id);
+      const oversizedLoad = cachedBaseline
+        ? undefined
+        : loadOversizedScopedBaseline(
+            (sql) => this.stmt(sql),
+            session.id,
+            messages,
+            readTurnIds,
+            coverageTurnIds,
+          );
+      const baseline = cachedBaseline ?? oversizedLoad!.baseline;
       const inHistoryScope = (row: StoredMarkRow): boolean =>
         !history || markInHistoryScope(row, readTurnIds!, coverageTurnIds!);
       const announce = !!(observed.seen || observed.fresh);
@@ -530,6 +552,7 @@ export class SqliteEventObservations {
       // one observation keep the prior first-seen semantics.
       const consumedMessageIds = new Set<string>();
       let baselineSizeMutated = false;
+      let addedCount = 0;
       const persistMark = (
         id: string,
         digest: string,
@@ -537,7 +560,10 @@ export class SqliteEventObservations {
         turnId: string | null,
       ) => {
         save.run(session.id, id, digest, status, turnId);
-        if (!baseline.has(id)) baselineSizeMutated = true;
+        if (!baseline.has(id)) {
+          baselineSizeMutated = true;
+          addedCount += 1;
+        }
         baseline.set(id, { id, digest, status, turn_id: turnId });
       };
       for (const m of messages) {
@@ -575,19 +601,41 @@ export class SqliteEventObservations {
         }
         persistMark(id, digest, tool?.status ?? null, turnId);
       }
-      for (const [id, row] of baseline) {
-        if (consumedMessageIds.has(id) || !inHistoryScope(row)) continue;
-        if (!coarseResync)
-          this.context.emit(session, {
-            type: 'message.removed',
-            messageId: id,
-            ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
-          });
-        deleteMark.run(session.id, id);
-        baseline.delete(id);
-        baselineSizeMutated = true;
+      if (!oversizedLoad || oversizedLoad.fullScopeLoaded) {
+        for (const [id, row] of baseline) {
+          if (consumedMessageIds.has(id) || !inHistoryScope(row)) continue;
+          if (!coarseResync)
+            this.context.emit(session, {
+              type: 'message.removed',
+              messageId: id,
+              ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
+            });
+          deleteMark.run(session.id, id);
+          baseline.delete(id);
+          baselineSizeMutated = true;
+        }
+      } else if (oversizedLoad.matchedExistingCount < oversizedLoad.dbRowCountBefore) {
+        const removed = removeUnconsumedOversizedMarks(
+          (sql) => this.stmt(sql),
+          session.id,
+          consumedMessageIds,
+          (id, turnId) => {
+            if (!coarseResync)
+              this.context.emit(session, {
+                type: 'message.removed',
+                messageId: id,
+                ...(typeof turnId === 'string' && { turnId }),
+              });
+          },
+        );
+        if (
+          oversizedLoad.dbRowCountBefore - removed + addedCount <=
+          this.markBaselines.maxTotalRows
+        ) {
+          this.markBaselines.delete(session.id);
+        }
       }
-      if (baselineSizeMutated) {
+      if (cachedBaseline && baselineSizeMutated) {
         this.markBaselines.set(session.id, baseline);
       }
       const orderChanged = history?.turns.some(

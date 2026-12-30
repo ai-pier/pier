@@ -177,7 +177,7 @@ function describe(
 
 import { isDurableBrokerEvent } from './runtime-broker-ack.ts';
 import { eventBuffer } from './runtime-broker-event-buffer.ts';
-import { digestMessage } from './mark-baseline-cache.ts';
+import { computeMessageDigest } from './mark-baseline-cache.ts';
 export { eventBuffer } from './runtime-broker-event-buffer.ts';
 
 /**
@@ -726,7 +726,7 @@ async function startBroker({
           ? (value as { detail?: { messages?: unknown[] } } | null | undefined)?.detail?.messages
           : (value as { messages?: unknown[] } | null | undefined)?.messages;
       if (Array.isArray(messages) && messages.length > 0) {
-        result.messageDigests = messages.map((message) => digestMessage(message));
+        result.messageDigests = messages.map((message) => computeMessageDigest(message));
       }
     }
 
