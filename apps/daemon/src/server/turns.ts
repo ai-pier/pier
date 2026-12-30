@@ -226,6 +226,7 @@ export function registerTurnRoutes(
                 403,
               );
             }
+            assertRequestActive();
           };
           await assertLockAndCeilingBeforeApply();
           const applied = await service.setSessionPermissionMode(sessionId, mode, {

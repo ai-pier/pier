@@ -81,6 +81,7 @@ export function resolveActiveForkPlan(input: {
   return {
     provider: input.currentProvider,
     model: input.draftSettings?.model,
+    ...(input.draftSettings?.model?.trim() ? { explicitModel: true } : {}),
     effort: input.draftSettings?.effort,
     permissionMode: input.draftSettings?.permissionMode ?? input.replySelection?.permissionMode,
   };

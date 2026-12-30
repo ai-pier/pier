@@ -221,6 +221,7 @@ export function useNewSessionRuntime({
 export function useRememberedCreationModel(input: {
   client: PierClient;
   deviceId: string;
+  cwd?: string;
   demo: boolean;
   isEn: boolean;
   agent: Agent;
@@ -239,6 +240,7 @@ export function useRememberedCreationModel(input: {
   const {
     client,
     deviceId,
+    cwd,
     demo,
     isEn,
     agent,
@@ -258,6 +260,8 @@ export function useRememberedCreationModel(input: {
       deviceId: deviceId || undefined,
       agent,
       providerId: activeProviderId,
+      cwd,
+      proxy: usingProxy,
     });
     const resolved = resolveRememberedModelSettings({
       remembered: stored,
@@ -266,7 +270,7 @@ export function useRememberedCreationModel(input: {
       providerDefaultModel,
     });
     return { stored, resolved };
-  }, [demo, agent, activeProviderId, client, deviceId, usingProxy, providerDefaultModel]);
+  }, [demo, agent, activeProviderId, client, deviceId, cwd, usingProxy, providerDefaultModel]);
   const rememberedModel = rememberedModelState.resolved;
   useEffect(() => {
     if (demo || !agent || modelTouched) return;
@@ -297,6 +301,7 @@ export function useRememberedCreationModel(input: {
     deviceId: deviceId || undefined,
     agent,
     providerId: activeProviderId,
+    cwd,
     isProxy: usingProxy,
     explicitModel: explicitProxyModel,
     rememberedModel: rememberedProxyModel,

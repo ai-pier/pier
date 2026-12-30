@@ -107,13 +107,18 @@ export function useComposerFork({
         cwdAlignedToBound && targetBoundCwd ? targetBoundCwd : detail.session.cwd;
       const validated = await validateTargetModelSubmission({
         settings: {
-          model: plan.model,
+          model: isProxy && !plan.explicitModel ? undefined : plan.model,
           effort: plan.effort,
           serviceTier: plan.serviceTier,
         },
         provider: plan.provider,
         allowModelFallback:
           !plan.explicitModel && (isCrossRuntime || plan.provider.id !== currentProviderId),
+        explicit: {
+          model: Boolean(plan.explicitModel),
+          effort: Boolean(plan.effort),
+          serviceTier: Boolean(plan.serviceTier),
+        },
         canListModels: plan.canListModels,
         isEn,
         loadCatalog: () =>

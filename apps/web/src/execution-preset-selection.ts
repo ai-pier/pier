@@ -53,11 +53,20 @@ export function presetSelection(
   runtime: { agent: Agent; agentLabel?: string },
   provider: { id?: string; label?: string; defaultModel?: string },
   settings?: Pick<ReplySettings, 'model' | 'effort' | 'permissionMode'>,
+  scope?: { cwd?: string; sessionId?: string },
 ): ExecutionPresetSelection {
   const model = settings?.model ?? provider.defaultModel;
   const providerId = provider.id || nativeProviderId;
   const data = model
-    ? readModelCatalog({ client, deviceId, agent: runtime.agent, providerId })
+    ? readModelCatalog({
+        client,
+        deviceId,
+        agent: runtime.agent,
+        providerId,
+        cwd: scope?.cwd,
+        sessionId: scope?.sessionId,
+        proxy: providerId !== nativeProviderId,
+      })
     : undefined;
   return {
     agent: runtime.agent,

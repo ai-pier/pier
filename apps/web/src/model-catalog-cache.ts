@@ -1,123 +1,39 @@
 import { queryOptions, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { nativeProviderId, type Agent, type ReplyModels } from '@ai-pier/core';
+import { nativeProviderId, type ReplyModels } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
+import {
+  catalogMetadataKey,
+  catalogScopeKey,
+  catalogStorageKey,
+  clearCatalogVerificationFailure,
+  clearMatchingCatalogVerificationFailures,
+  getRefreshFailure,
+  hasCatalogVerificationFailure,
+  hasInFlightAuthoritativeRefresh,
+  isNonRefreshCatalogQuery,
+  modelCatalogStoragePrefix,
+  modelCatalogVersion,
+  recordCatalogVerificationFailure,
+  verificationStateFor,
+  type ModelCatalogScope,
+} from './model-catalog-verification.ts';
+
+export { hasCatalogVerificationFailure, modelCatalogStoragePrefix, type ModelCatalogScope };
 
 type Catalog = Pick<ReplyModels, 'models' | 'controls'>;
-interface Scope {
-  client: PierClient;
-  deviceId?: string;
-  agent: Agent;
-  providerId?: string;
-  sessionId?: string;
-  cwd?: string;
-  proxy?: boolean;
-}
+type Scope = ModelCatalogScope;
 interface Snapshot extends Catalog {
   updatedAt: number;
-}
-interface RefreshFailureState {
-  catalogKey: readonly unknown[];
-  queryKey: readonly unknown[];
-  cause: unknown;
-  failedAt: number;
-  failureGeneration: number;
-}
-interface CatalogVerificationState {
-  generation: number;
-  inFlightAuthoritative: number;
-  lastAuthoritativeSuccessGeneration: number;
-  failure?: RefreshFailureState;
 }
 const maxEntries = 32;
 const maxAge = 24 * 60 * 60_000;
 const noEffortMaxAge = 10 * 60_000;
 const failedCatalogBackoffMs = 15_000;
 const emptyPrefetchCooldownMs = 15_000;
-const catalogVersion = 'v3';
-export const modelCatalogStoragePrefix = `pier:model-catalog:${catalogVersion}:`;
 const prefix = modelCatalogStoragePrefix;
 const memorySnapshots = new Map<string, Snapshot>();
 const providerInvalidatedAt = new Map<string, number>();
-const cacheVerificationStates = new WeakMap<QueryClient, Map<string, CatalogVerificationState>>();
-
-function verificationStatesFor(cache: QueryClient): Map<string, CatalogVerificationState> {
-  let map = cacheVerificationStates.get(cache);
-  if (!map) {
-    map = new Map();
-    cacheVerificationStates.set(cache, map);
-  }
-  return map;
-}
-
-function queryKeyId(queryKey: readonly unknown[]): string {
-  return JSON.stringify(queryKey);
-}
-
-function verificationStateFor(cache: QueryClient, scope: Scope): CatalogVerificationState {
-  const states = verificationStatesFor(cache);
-  const id = queryKeyId(catalogKey(scope));
-  let state = states.get(id);
-  if (!state) {
-    state = {
-      generation: 0,
-      inFlightAuthoritative: 0,
-      lastAuthoritativeSuccessGeneration: 0,
-    };
-    states.set(id, state);
-  }
-  return state;
-}
-
-function getRefreshFailure(cache: QueryClient, scope: Scope): RefreshFailureState | undefined {
-  return verificationStatesFor(cache).get(queryKeyId(catalogKey(scope)))?.failure;
-}
-
-export function hasCatalogVerificationFailure(cache: QueryClient, scope: Scope): boolean {
-  return Boolean(getRefreshFailure(cache, scope));
-}
-
-function hasInFlightAuthoritativeRefresh(cache: QueryClient, scope: Scope): boolean {
-  return (
-    (verificationStatesFor(cache).get(queryKeyId(catalogKey(scope)))?.inFlightAuthoritative ?? 0) >
-    0
-  );
-}
-
-function canApplyAuthoritativeSuccess(
-  state: CatalogVerificationState,
-  refreshGeneration: number,
-): boolean {
-  if (refreshGeneration < state.lastAuthoritativeSuccessGeneration) return false;
-  if (state.failure && refreshGeneration <= state.failure.failureGeneration) return false;
-  return true;
-}
-
-function clearCatalogVerificationFailure(
-  cache: QueryClient,
-  scope: Scope,
-  refreshGeneration: number,
-): boolean {
-  const state = verificationStateFor(cache, scope);
-  if (!canApplyAuthoritativeSuccess(state, refreshGeneration)) return false;
-  state.failure = undefined;
-  state.lastAuthoritativeSuccessGeneration = Math.max(
-    state.lastAuthoritativeSuccessGeneration,
-    refreshGeneration,
-  );
-  return true;
-}
-
-function isNonRefreshCatalogQuery(
-  baseKey: readonly unknown[],
-  queryKey: readonly unknown[],
-): boolean {
-  if (queryKey.length < baseKey.length) return false;
-  for (let i = 0; i < baseKey.length; i += 1) {
-    if (queryKey[i] !== baseKey[i]) return false;
-  }
-  return queryKey[baseKey.length + 2] !== 'refresh' && queryKey[queryKey.length - 1] !== 'refresh';
-}
 
 function revokeCatalogVerification(
   cache: QueryClient,
@@ -126,20 +42,17 @@ function revokeCatalogVerification(
   cause: unknown,
   refreshGeneration: number,
 ): void {
-  const state = verificationStateFor(cache, scope);
-  if (refreshGeneration < state.lastAuthoritativeSuccessGeneration) return;
-  const baseKey = catalogKey(scope);
-  state.generation += 1;
-  state.failure = {
-    catalogKey: baseKey,
+  const scopeKey = recordCatalogVerificationFailure(
+    cache,
+    scope,
     queryKey,
     cause,
-    failedAt: Date.now(),
-    failureGeneration: state.generation,
-  };
-  const shared = [...baseKey, 'metadata'];
+    refreshGeneration,
+  );
+  if (!scopeKey) return;
+  const shared = catalogMetadataKey(scope);
   cache.removeQueries({ queryKey: shared, exact: true });
-  const key = storageKey(scope);
+  const key = catalogStorageKey(scope);
   memorySnapshots.delete(key);
   if (typeof localStorage !== 'undefined') {
     try {
@@ -149,7 +62,7 @@ function revokeCatalogVerification(
     }
   }
   const predicate = (query: { queryKey: readonly unknown[] }) =>
-    isNonRefreshCatalogQuery(baseKey, query.queryKey);
+    isNonRefreshCatalogQuery(scopeKey, query.queryKey);
   void cache.cancelQueries({ predicate });
   void cache.invalidateQueries({ predicate, refetchType: 'none' });
 }
@@ -200,21 +113,6 @@ function shouldPrefetchModelCatalog(
   return true;
 }
 
-function catalogKey({ client, deviceId, agent, providerId }: Scope) {
-  return [
-    'model-catalog',
-    catalogVersion,
-    client.baseUrl,
-    deviceId ?? '',
-    agent,
-    providerId || nativeProviderId,
-  ];
-}
-
-function storageKey(scope: Scope) {
-  return prefix + JSON.stringify(catalogKey(scope).slice(1));
-}
-
 function snapshotMaxAge(snapshot: Pick<Catalog, 'models' | 'controls'>): number {
   if (!Array.isArray(snapshot.models) || snapshot.models.length === 0) return 0;
   return snapshot.controls?.effort === false ? noEffortMaxAge : maxAge;
@@ -227,7 +125,7 @@ function recent(snapshot?: Snapshot) {
 }
 
 export function readModelCatalog(scope: Scope): Snapshot | undefined {
-  const key = storageKey(scope);
+  const key = catalogStorageKey(scope);
   const inMemory = recent(memorySnapshots.get(key));
   if (inMemory) return inMemory;
   memorySnapshots.delete(key);
@@ -253,7 +151,7 @@ export function readModelCatalog(scope: Scope): Snapshot | undefined {
 }
 
 function saveModelCatalog(scope: Scope, { models, controls }: Catalog) {
-  const key = storageKey(scope);
+  const key = catalogStorageKey(scope);
   if (snapshotMaxAge({ models, controls }) === 0) {
     memorySnapshots.delete(key);
     try {
@@ -297,20 +195,16 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
   const provider = providerId || nativeProviderId;
   const invalidationKey = providerInvalidationKey(client, provider);
   const invalidatedAfter = () => providerInvalidatedAt.get(invalidationKey) ?? 0;
-  const baseKey = catalogKey(scope);
-  const shared = [...baseKey, 'metadata'];
-  const targetQueryKey = [
-    ...baseKey,
-    proxy ? 'provider' : sessionId ? 'reply' : 'create',
-    proxy ? '' : (sessionId ?? (cwd?.trim() || '')),
-  ];
+  const scopeKey = catalogScopeKey(scope);
+  const shared = catalogMetadataKey(scope);
+  const targetQueryKey = scopeKey;
   const known = () =>
     hasCatalogVerificationFailure(cache, scope)
       ? undefined
       : (recent(cache.getQueryData<Snapshot>(shared)) ?? readModelCatalog(scope));
   const persistSnapshot = (data: ReplyModels) => {
     const { models, controls } = data;
-    cache.setQueryDefaults(['model-catalog', catalogVersion], { gcTime: 30 * 60_000 });
+    cache.setQueryDefaults(['model-catalog', modelCatalogVersion], { gcTime: 30 * 60_000 });
     if (snapshotMaxAge({ models, controls }) > 0) {
       cache.setQueryData<Snapshot>(shared, { models, controls, updatedAt: Date.now() });
     } else {
@@ -351,12 +245,11 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
     return data;
   };
   return {
-    baseKey,
+    scopeKey,
     fetchTransport,
     persistSnapshot,
     known,
     options: queryOptions<ReplyModels>({
-      // Only the transport result is scoped. A warm catalog is usable immediately across scopes.
       queryKey: targetQueryKey,
       queryFn: ({ signal }) => loadOrdinary(signal),
       placeholderData: known,
@@ -383,14 +276,14 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
 }
 
 export async function refreshModelCatalog(cache: QueryClient, scope: Scope): Promise<ReplyModels> {
-  const { baseKey, options, fetchTransport, persistSnapshot } = modelCatalogOptions(scope, cache);
+  const { scopeKey, options, fetchTransport, persistSnapshot } = modelCatalogOptions(scope, cache);
   const targetQueryKey = options.queryKey;
   const state = verificationStateFor(cache, scope);
   state.generation += 1;
   const refreshGeneration = state.generation;
   state.inFlightAuthoritative += 1;
   const nonRefreshPredicate = (query: { queryKey: readonly unknown[] }) =>
-    isNonRefreshCatalogQuery(baseKey, query.queryKey);
+    isNonRefreshCatalogQuery(scopeKey, query.queryKey);
   let aborted = false;
   try {
     await cache.cancelQueries({ predicate: nonRefreshPredicate });
@@ -542,17 +435,12 @@ export function forgetProviderModelCatalog(
   }
   const matches = (key: readonly unknown[]) =>
     key[0] === 'model-catalog' &&
-    key[1] === catalogVersion &&
+    key[1] === modelCatalogVersion &&
     key[2] === client.baseUrl &&
     key[3] === '' &&
     typeof key[5] === 'string' &&
     ids.includes(key[5]);
-  const states = verificationStatesFor(cache);
-  for (const entry of states.values()) {
-    if (entry.failure && matches(entry.failure.catalogKey)) {
-      entry.failure = undefined;
-    }
-  }
+  clearMatchingCatalogVerificationFailures(cache, matches);
   cache.removeQueries({ predicate: (query) => matches(query.queryKey) && !query.isActive() });
   for (const key of [...memorySnapshots.keys()]) {
     try {

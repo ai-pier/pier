@@ -249,14 +249,14 @@ export interface JournalStorage {
   applyPendingOperationSecurity(
     requestId: string,
     sessionId: string,
-    options?: { queueSessionCreated?: boolean },
+    options?: { queueSessionCreated?: boolean; waitTimeoutMs?: number },
   ): Promise<boolean>;
   /** Delete any pending `op-meta:<requestId>` without applying it (e.g. on definite failure). */
   clearPendingOperationSecurity(requestId: string): Promise<boolean>;
   reconcileOperation(
     requestId: string,
     outcome: OperationOutcome,
-    options?: { notifyPendingCreated?: boolean },
+    options?: { notifyPendingCreated?: boolean; waitTimeoutMs?: number },
   ): Promise<boolean>;
   releaseTransientClaim?(requestId: string, claimToken: string): Promise<boolean>;
   listPendingSessionCreated?(): Promise<PendingSessionCreated[]>;

@@ -248,10 +248,19 @@ export function ForkProviderDialog({
         );
       }
       const validated = await validateTargetModelSubmission({
-        settings: { model: plan.model, effort, serviceTier },
+        settings: {
+          model: isTargetProxy ? trimmedModel || undefined : plan.model,
+          effort,
+          serviceTier,
+        },
         provider: targetProvider,
         allowModelFallback:
           !trimmedModel && (isCrossRuntime || targetProvider.id !== fromProvider.id),
+        explicit: {
+          model: Boolean(trimmedModel),
+          effort: Boolean(effort),
+          serviceTier: Boolean(serviceTier),
+        },
         canListModels: targetRuntime?.canListModels,
         isEn,
         loadCatalog: () =>

@@ -236,13 +236,13 @@ export class FederatedService extends PierService {
       if (!this.hub.online(ref.device))
         throw new PierError('device_offline', '设备未连接，无法读取或操作原会话。', 503);
     }
-    return this.hub.call<{ permissionMode: string }>(
-      ref.device,
-      'setPermissionMode',
-      { id: ref.session, mode },
-      undefined,
-      options?.signal ? { signal: options.signal } : undefined,
-    );
+    assertActive();
+    // Irreversible boundary: once setPermissionMode is sent to the remote device, do not cancel
+    // the in-flight RPC wait on HTTP client disconnect so Hub DB stays consistent with remote state.
+    return this.hub.call<{ permissionMode: string }>(ref.device, 'setPermissionMode', {
+      id: ref.session,
+      mode,
+    });
   }
   async remoteRuntimes(deviceId: string): Promise<RuntimeSource[]> {
     return loadRemoteRuntimes(this.hub, deviceId);

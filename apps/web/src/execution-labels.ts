@@ -278,13 +278,26 @@ export function sanitizeModelSettingsForCatalog(input: {
   return next;
 }
 
+function resolveAuthoritativeProxyImplicitModel(
+  providerDefaultModel: string | undefined,
+  catalog: Pick<ReplyModels, 'models'> | undefined,
+): string | undefined {
+  if (!catalog || catalog.models.length === 0) return undefined;
+  const configuredDefault = providerDefaultModel?.trim();
+  if (configuredDefault && findReplyModel(catalog.models, configuredDefault)) {
+    return configuredDefault;
+  }
+  return resolveCreationProxyModel({ catalog }).model;
+}
+
 /**
  * Validate a preset or staged Fork model & effort against the target provider's catalog,
  * loading it on demand when cold so stale models/efforts cannot slip through into 400/409.
  *
  * When `allowModelFallback` is true (switching channel/runtime or applying a preset) and
  * the target catalog is non-empty, an unrecognized model falls back to the target default
- * (`provider.defaultModel` for proxy, or undefined for native) instead of being sent raw.
+ * (validated `provider.defaultModel` / authoritative catalog default for proxy, or undefined
+ * for native) instead of being sent raw.
  */
 export async function resolveValidatedForkSettings(input: {
   model: string | undefined;
@@ -313,14 +326,9 @@ export async function resolveValidatedForkSettings(input: {
   }
   if (!trimmedModel && !effort && !trimmedTier) {
     if (!isProxy) return {};
-    const directDefault = provider.defaultModel?.trim();
-    if (directDefault) return { model: directDefault };
     try {
       const proxyCatalog = await loadCatalog();
-      const resolved = resolveCreationProxyModel({
-        providerDefaultModel: provider.defaultModel,
-        catalog: proxyCatalog,
-      }).model;
+      const resolved = resolveAuthoritativeProxyImplicitModel(provider.defaultModel, proxyCatalog);
       return resolved ? { model: resolved } : {};
     } catch {
       return {};
@@ -332,27 +340,20 @@ export async function resolveValidatedForkSettings(input: {
     catalog = await loadCatalog();
   } catch {
     if (!isProxy) return {};
-    const fallbackModel = trimmedModel ?? (provider.defaultModel?.trim() || undefined);
     return {
-      ...(fallbackModel && { model: fallbackModel }),
+      ...(trimmedModel && { model: trimmedModel }),
     };
   }
   if (!catalog) {
     if (!isProxy) return {};
-    const fallbackModel = trimmedModel ?? (provider.defaultModel?.trim() || undefined);
     return {
-      ...(fallbackModel && { model: fallbackModel }),
+      ...(trimmedModel && { model: trimmedModel }),
     };
   }
 
   let effectiveModel =
     trimmedModel ??
-    (isProxy
-      ? resolveCreationProxyModel({
-          providerDefaultModel: provider.defaultModel,
-          catalog,
-        }).model
-      : undefined);
+    (isProxy ? resolveAuthoritativeProxyImplicitModel(provider.defaultModel, catalog) : undefined);
   if (
     !isProxy &&
     effectiveModel &&
@@ -368,10 +369,7 @@ export async function resolveValidatedForkSettings(input: {
     (catalog.models.length > 0 || explicitModel === false) &&
     !findReplyModel(catalog.models, effectiveModel)
   ) {
-    effectiveModel = resolveCreationProxyModel({
-      providerDefaultModel: provider.defaultModel,
-      catalog,
-    }).model;
+    effectiveModel = resolveAuthoritativeProxyImplicitModel(provider.defaultModel, catalog);
   }
 
   const lookupModelId =
