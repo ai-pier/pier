@@ -5432,6 +5432,11 @@ test(
     assert.match(introMsg, /<pier-matter>/);
     assert.match(introMsg, /role=coordinator/);
     assert.match(introMsg, /memory_keys=context/);
+    mock.setActivity(existingA.nativeId, 'idle', { assistantReply: '已拆分首批子任务' });
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === sessionAId)?.activity.state === 'idle',
+    );
     await client.send(sessionAId, '第二轮正常跟进', randomUUID());
     assert.equal(existingA.received.at(-1), '第二轮正常跟进');
 
