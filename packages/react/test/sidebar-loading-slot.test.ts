@@ -209,6 +209,7 @@ test('PierSessionSidebar forwards loading to sidebar.top and Matters renders loa
         coordListLoadingEn: renderToStaticMarkup(
           <CoordinatorsByMatterList
             entries={[]}
+            unboundLeads={[]}
             matterModel={m}
             isEn
             loading
@@ -219,6 +220,7 @@ test('PierSessionSidebar forwards loading to sidebar.top and Matters renders loa
         coordListEmptyEn: renderToStaticMarkup(
           <CoordinatorsByMatterList
             entries={[]}
+            unboundLeads={[]}
             matterModel={m}
             isEn
             loading={false}

@@ -492,6 +492,7 @@ test('PostgresJournal supports applyPendingOperationSecurity({ queueSessionCreat
   const sessionId = `device.${randomUUID()}.${REMOTE_SOURCE}.pg-1`;
   await storage.journal.savePendingOperationSecurity(reqSync, {
     permissionMode: 'plan',
+    persistPermission: true,
     maxPermissionMode: 'plan',
     isolation: { visibility: 'hidden', ephemeral: true },
     sessionCreated: {
