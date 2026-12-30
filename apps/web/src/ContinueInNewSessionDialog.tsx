@@ -14,6 +14,11 @@ import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
 import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
 import {
+  normalizeTargetModelSettings,
+  validateTargetModelSubmission,
+} from './target-model-settings.ts';
+import { loadModelCatalog } from './model-catalog-cache.ts';
+import {
   buildContinuePromptText,
   formatFailureSummary,
   formatResetTimeLabel,
@@ -62,6 +67,7 @@ export function ContinueInNewSessionDialog({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState<string>();
+  const [serviceTier, setServiceTier] = useState<string>();
   const [requestId, setRequestId] = useState(() => newForkRequestId());
   const rotateRequestId = () => setRequestId(newForkRequestId());
 
@@ -126,6 +132,7 @@ export function ContinueInNewSessionDialog({
     if (!selectedChannel) return;
     setModel('');
     setEffort(undefined);
+    setServiceTier(undefined);
   }, [selectedChannel?.agent, selectedChannel?.providerId]);
 
   const failureBanner = useMemo(
@@ -168,12 +175,35 @@ export function ContinueInNewSessionDialog({
         );
       }
       const mentions: SessionMention[] = [sourceMention];
-      const trimmedModel = modelConfigurable ? effectiveModel : '';
-      const effectiveEffort = modelConfigurable ? effort : undefined;
+      const validated = modelConfigurable
+        ? await validateTargetModelSubmission({
+            settings: {
+              model: effectiveModel || undefined,
+              effort,
+              serviceTier,
+            },
+            provider: {
+              id: selectedChannel.providerId,
+              defaultModel: selectedChannel.defaultModel,
+            },
+            canListModels: selectedRuntime?.canListModels,
+            isEn,
+            loadCatalog: () =>
+              loadModelCatalog(cache, {
+                client,
+                deviceId,
+                agent: selectedChannel.agent,
+                providerId: selectedChannel.providerId,
+                cwd: effectiveCwd,
+                proxy: isProxyChannel,
+              }),
+          })
+        : {};
       const settings = {
         provider: selectedChannel.providerId,
-        ...(trimmedModel && { model: trimmedModel }),
-        ...(effectiveEffort && { effort: effectiveEffort }),
+        ...(validated.model && { model: validated.model }),
+        ...(validated.effort && { effort: validated.effort }),
+        ...(validated.serviceTier && { serviceTier: validated.serviceTier }),
       };
       if (deviceId) {
         return client.createWorkspaceSession({
@@ -388,16 +418,18 @@ export function ContinueInNewSessionDialog({
                   hideAgentLogo
                   allowManualModel={selectedChannel.mode === 'proxy'}
                   placement="bottom-start"
-                  value={
-                    model.trim() || effort
-                      ? { model: model.trim() || undefined, effort }
-                      : undefined
-                  }
+                  value={normalizeTargetModelSettings({
+                    model: model.trim() || undefined,
+                    effort,
+                    serviceTier,
+                  })}
                   configurable={modelConfigurable}
                   disabled={createMutation.isPending}
                   onChange={(settings) => {
-                    setModel(settings?.model ?? '');
-                    setEffort(settings?.effort);
+                    const normalized = normalizeTargetModelSettings(settings);
+                    setModel(normalized?.model ?? '');
+                    setEffort(normalized?.effort);
+                    setServiceTier(normalized?.serviceTier);
                     createMutation.reset();
                     rotateRequestId();
                   }}

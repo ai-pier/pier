@@ -365,6 +365,18 @@ export interface CheckUpdatesResult {
   errors: string[];
 }
 
+export function dedupeErrorMessages(errors: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const raw of errors) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    unique.push(trimmed);
+  }
+  return unique;
+}
+
 export async function checkForUpdates(options: CheckUpdatesOptions): Promise<CheckUpdatesResult> {
   const env = options.env ?? process.env;
   const skipped = options.skippedVersions ?? [];
@@ -444,6 +456,6 @@ export async function checkForUpdates(options: CheckUpdatesOptions): Promise<Che
     cliUpdateAvailable,
     pendingExtensions,
     hasUpdate: cliUpdateAvailable || pendingExtensions.length > 0,
-    errors,
+    errors: dedupeErrorMessages(errors),
   };
 }

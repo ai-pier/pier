@@ -23,10 +23,17 @@ import { ModelCatalogRefresh } from './ModelCatalogRefresh.tsx';
 import { problem } from './environment.ts';
 import {
   formatEffortName,
+  formatServiceTierName,
+  formatServiceTierShortName,
   resolveCatalogEffortState,
-  resolveEffortForModelChange,
+  resolveCatalogServiceTierState,
   sanitizeModelSettingsForCatalog,
 } from './execution-labels.ts';
+import {
+  describeDroppedServiceTierNotice,
+  normalizeTargetModelSettings,
+  resolveModelChangeSettings,
+} from './target-model-settings.ts';
 import { useLocale } from './i18n.tsx';
 
 export function ReplyModelPicker({
@@ -81,6 +88,7 @@ export function ReplyModelPicker({
   const selection = current ?? data?.current;
   const nativeModel = selection?.model ?? providerDefaultModel;
   const nativeEffort = selection?.effort;
+  const nativeServiceTier = selection?.serviceTier;
   const modelId = value?.model ?? nativeModel;
   const defaultCatalogModel = models.find((m) => m.isDefault);
   const selected =
@@ -91,7 +99,6 @@ export function ReplyModelPicker({
   const label =
     findReplyModel(models, visibleModelId)?.name ??
     (visibleModelId === 'default' ? '默认模型' : visibleModelId);
-  const tooltip = showLastUsed ? `上次使用的模型 · ${lastReplyModel}` : label;
   const { canSelectEffort, inheritedEffort, effort } = resolveCatalogEffortState({
     configurable,
     disabled,
@@ -103,20 +110,55 @@ export function ReplyModelPicker({
     nativeEffort,
     showLastUsed,
   });
+  const { canSelectServiceTier, inheritedServiceTier, serviceTier } =
+    resolveCatalogServiceTierState({
+      configurable,
+      disabled,
+      isProxy: useProviderCatalog,
+      catalog: data,
+      selectedModel: selected,
+      explicitModel: value?.model,
+      explicitServiceTier: value?.serviceTier,
+      nativeServiceTier,
+      showLastUsed,
+    });
+  const serviceTierFullLabel = serviceTier
+    ? formatServiceTierName(serviceTier, selected?.serviceTiers, isEn)
+    : undefined;
+  const serviceTierShortLabel = serviceTier
+    ? formatServiceTierShortName(serviceTier, selected?.serviceTiers, isEn)
+    : undefined;
+  const tooltip = showLastUsed
+    ? `上次使用的模型 · ${lastReplyModel}`
+    : [label, effort ? formatEffortName(effort, isEn) : undefined, serviceTierFullLabel]
+        .filter(Boolean)
+        .join(' · ') || undefined;
+  const droppedTierNotice = describeDroppedServiceTierNotice({
+    inheritedServiceTier: nativeServiceTier,
+    explicitServiceTier: value?.serviceTier,
+    selectedModel: selected,
+    catalogAllowsServiceTier: data?.controls?.serviceTier !== false,
+    isEn,
+  });
   useEffect(() => {
-    if (!data || !catalog.isLiveData || !value?.effort) return;
+    if (!data || !catalog.isLiveData || (!value?.effort && !value?.serviceTier)) return;
     const sanitized = sanitizeModelSettingsForCatalog({
       catalog: data,
       isProxy: useProviderCatalog,
       selectedModel: selected,
       value,
     });
-    if (sanitized?.effort !== value.effort) {
+    if (sanitized?.effort !== value.effort || sanitized?.serviceTier !== value.serviceTier) {
       onChange(sanitized);
     }
   }, [data, catalog.isLiveData, useProviderCatalog, selected, value, onChange]);
-  const showEffortColumn = !useProviderCatalog || canSelectEffort;
-  const interactive = canSelectModel || canSelectEffort || (useProviderCatalog && allowManualModel);
+  const showEffortSection = canSelectEffort || (!useProviderCatalog && !canSelectServiceTier);
+  const showSecondaryColumn = showEffortSection || canSelectServiceTier;
+  const interactive =
+    canSelectModel ||
+    canSelectEffort ||
+    canSelectServiceTier ||
+    (useProviderCatalog && allowManualModel);
   const canOpen = interactive || (configurable && !!value);
   const filter = search.trim().toLocaleLowerCase();
   const matches = models.filter((model) =>
@@ -162,6 +204,11 @@ export function ReplyModelPicker({
       {showLastUsed && <span className="reply-model-last-used">上次使用</span>}
       <span className="reply-model-label">{label ?? (interactive ? '默认模型' : '原生设置')}</span>
       {effort && <span className="reply-effort-label">{formatEffortName(effort, isEn)}</span>}
+      {serviceTierShortLabel && (
+        <span className="reply-effort-label" data-testid="reply-model-service-tier">
+          {serviceTierShortLabel}
+        </span>
+      )}
       {canOpen && <Icon name="chevronDown" size={12} />}
     </>
   );
@@ -203,7 +250,7 @@ export function ReplyModelPicker({
           >
             <div
               ref={refs.setFloating}
-              className={'reply-model-panel' + (showEffortColumn ? '' : ' is-single-column')}
+              className={'reply-model-panel' + (showSecondaryColumn ? '' : ' is-single-column')}
               style={floatingStyles}
               {...getFloatingProps({ 'aria-label': '模型与思考深度' })}
             >
@@ -291,7 +338,7 @@ export function ReplyModelPicker({
                   className={
                     'reply-model-columns' +
                     (!canSelectModel ? ' is-effort-only' : '') +
-                    (!showEffortColumn ? ' is-model-only' : '')
+                    (!showSecondaryColumn ? ' is-model-only' : '')
                   }
                 >
                   {canSelectModel && (
@@ -336,16 +383,20 @@ export function ReplyModelPicker({
                           className="reply-option"
                           title={model.id}
                           onClick={() => {
-                            const nextEffort = resolveEffortForModelChange(value?.effort, model);
-                            const shouldClose = useProviderCatalog && model.efforts.length === 0;
-                            if (value?.model === model.id && value?.effort === nextEffort) {
+                            const nextSettings = resolveModelChangeSettings(value, model);
+                            const shouldClose =
+                              useProviderCatalog &&
+                              model.efforts.length === 0 &&
+                              !model.serviceTiers?.length;
+                            if (
+                              value?.model === nextSettings.model &&
+                              value?.effort === nextSettings.effort &&
+                              value?.serviceTier === nextSettings.serviceTier
+                            ) {
                               if (shouldClose) setOpen(false);
                               return;
                             }
-                            onChange({
-                              model: model.id,
-                              ...(nextEffort && { effort: nextEffort }),
-                            });
+                            onChange(nextSettings);
                             if (shouldClose) setOpen(false);
                           }}
                         >
@@ -358,32 +409,112 @@ export function ReplyModelPicker({
                       ))}
                     </div>
                   )}
-                  {showEffortColumn && (
-                    <section className="reply-effort-list" aria-label="思考深度">
-                      <div className="reply-effort-heading">思考深度</div>
-                      {!canSelectEffort ? (
-                        <p className="reply-model-state">由原生客户端管理。</p>
-                      ) : !selected ? (
-                        <p className="reply-model-state">
-                          {canSelectModel
-                            ? '选择模型后查看可用深度。'
-                            : '当前模型没有报告可用深度。'}
-                        </p>
-                      ) : !selected.efforts.length ? (
-                        <p className="reply-model-state">该模型没有可选的思考深度。</p>
-                      ) : (
+                  {showSecondaryColumn && (
+                    <section
+                      className="reply-effort-list"
+                      aria-label={isEn ? 'Effort and speed' : '思考深度与速度'}
+                    >
+                      {showEffortSection && (
                         <>
+                          <div className="reply-effort-heading">{isEn ? 'Effort' : '思考深度'}</div>
+                          {!canSelectEffort ? (
+                            <p className="reply-model-state">
+                              {isEn ? 'Managed by native runtime.' : '由原生客户端管理。'}
+                            </p>
+                          ) : !selected ? (
+                            <p className="reply-model-state">
+                              {canSelectModel
+                                ? isEn
+                                  ? 'Select a model to view effort levels.'
+                                  : '选择模型后查看可用深度。'
+                                : isEn
+                                  ? 'Current model reports no effort levels.'
+                                  : '当前模型没有报告可用深度。'}
+                            </p>
+                          ) : !selected.efforts.length ? (
+                            <p className="reply-model-state">
+                              {isEn
+                                ? 'No effort options for this model.'
+                                : '该模型没有可选的思考深度。'}
+                            </p>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="reply-option"
+                                aria-pressed={!value?.effort}
+                                onClick={() =>
+                                  onChange(
+                                    normalizeTargetModelSettings({
+                                      model: value?.model,
+                                      serviceTier: value?.serviceTier,
+                                    }),
+                                  )
+                                }
+                              >
+                                <span>
+                                  {inheritedEffort
+                                    ? `${useProviderCatalog || !id ? (isEn ? 'Default' : '默认') : isEn ? 'Session default' : '沿用会话设置'} · ${formatEffortName(inheritedEffort, isEn)}`
+                                    : useProviderCatalog || !id
+                                      ? isEn
+                                        ? 'Default'
+                                        : '默认'
+                                      : isEn
+                                        ? 'Session default'
+                                        : '沿用会话设置'}
+                                </span>
+                                {!value?.effort && <Icon name="check" size={15} />}
+                              </button>
+                              {selected.efforts.map((option) => {
+                                const nextModel = value?.model ?? implicitDefaultModelId;
+                                return (
+                                  <button
+                                    type="button"
+                                    className="reply-option"
+                                    key={option.id}
+                                    aria-pressed={value?.effort === option.id}
+                                    title={option.description || undefined}
+                                    onClick={() =>
+                                      onChange(
+                                        normalizeTargetModelSettings({
+                                          model: nextModel,
+                                          effort: option.id,
+                                          serviceTier: value?.serviceTier,
+                                        }),
+                                      )
+                                    }
+                                  >
+                                    <span>{formatEffortName(option.id, isEn)}</span>
+                                    {value?.effort === option.id && <Icon name="check" size={15} />}
+                                  </button>
+                                );
+                              })}
+                            </>
+                          )}
+                        </>
+                      )}
+                      {canSelectServiceTier && selected?.serviceTiers?.length ? (
+                        <div data-testid="reply-service-tier-section">
+                          <div className="reply-effort-heading">
+                            {isEn ? 'Speed / Service Tier' : '速度档位'}
+                          </div>
                           <button
                             type="button"
                             className="reply-option"
-                            aria-pressed={!value?.effort}
+                            data-testid="reply-service-tier-default"
+                            aria-pressed={!value?.serviceTier}
                             onClick={() =>
-                              onChange(value?.model ? { model: value.model } : undefined)
+                              onChange(
+                                normalizeTargetModelSettings({
+                                  model: value?.model,
+                                  effort: value?.effort,
+                                }),
+                              )
                             }
                           >
                             <span>
-                              {inheritedEffort
-                                ? `${useProviderCatalog || !id ? (isEn ? 'Default' : '默认') : isEn ? 'Session default' : '沿用会话设置'} · ${formatEffortName(inheritedEffort, isEn)}`
+                              {inheritedServiceTier
+                                ? `${useProviderCatalog || !id ? (isEn ? 'Default' : '默认') : isEn ? 'Session default' : '沿用会话设置'} · ${formatServiceTierName(inheritedServiceTier, selected.serviceTiers, isEn)}`
                                 : useProviderCatalog || !id
                                   ? isEn
                                     ? 'Default'
@@ -392,30 +523,45 @@ export function ReplyModelPicker({
                                     ? 'Session default'
                                     : '沿用会话设置'}
                             </span>
-                            {!value?.effort && <Icon name="check" size={15} />}
+                            {!value?.serviceTier && <Icon name="check" size={15} />}
                           </button>
-                          {selected.efforts.map((option) => {
+                          {selected.serviceTiers.map((tier) => {
                             const nextModel = value?.model ?? implicitDefaultModelId;
                             return (
                               <button
                                 type="button"
                                 className="reply-option"
-                                key={option.id}
-                                aria-pressed={value?.effort === option.id}
-                                title={option.description || undefined}
+                                key={tier.id}
+                                data-testid={`reply-service-tier-${tier.id}`}
+                                aria-pressed={value?.serviceTier === tier.id}
+                                title={tier.description || undefined}
                                 onClick={() =>
-                                  onChange({
-                                    ...(nextModel && { model: nextModel }),
-                                    effort: option.id,
-                                  })
+                                  onChange(
+                                    normalizeTargetModelSettings({
+                                      model: nextModel,
+                                      effort: value?.effort,
+                                      serviceTier: tier.id,
+                                    }),
+                                  )
                                 }
                               >
-                                <span>{formatEffortName(option.id, isEn)}</span>
-                                {value?.effort === option.id && <Icon name="check" size={15} />}
+                                <span>
+                                  {formatServiceTierName(tier.id, selected.serviceTiers, isEn)}
+                                </span>
+                                {value?.serviceTier === tier.id && <Icon name="check" size={15} />}
                               </button>
                             );
                           })}
-                        </>
+                        </div>
+                      ) : null}
+                      {droppedTierNotice && (
+                        <p
+                          className="reply-model-state"
+                          role="status"
+                          data-testid="reply-service-tier-notice"
+                        >
+                          {droppedTierNotice}
+                        </p>
                       )}
                     </section>
                   )}

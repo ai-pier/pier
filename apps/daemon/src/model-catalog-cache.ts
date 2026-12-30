@@ -7,6 +7,7 @@ import { effortKindsSchema, modelDefaultSourceSchema } from '@ai-pier/core/routi
 import { LRUCache } from 'lru-cache';
 import { z } from 'zod';
 
+export const modelCatalogCacheSchemaVersion = 2;
 export const modelCatalogFreshMs = 10 * 60_000;
 export const modelCatalogMaxAgeMs = 24 * 60 * 60_000;
 export const modelCatalogNoEffortFreshMs = 2 * 60_000;
@@ -54,9 +55,17 @@ const snapshotSchema = z.object({
   updatedAt: z.number().nonnegative(),
   catalog: catalogSchema,
 });
+const snapshotFileSchema = z.object({
+  schemaVersion: z.literal(modelCatalogCacheSchemaVersion),
+  entries: z.array(snapshotSchema).max(maxEntries),
+});
 type Snapshot = z.infer<typeof snapshotSchema>;
 type Entry = Snapshot & { revision?: string; current?: ReplyModels['current'] };
-type Issue = 'snapshot_read_failed' | 'snapshot_write_failed' | 'refresh_failed';
+type Issue =
+  | 'snapshot_read_failed'
+  | 'snapshot_schema_invalidated'
+  | 'snapshot_write_failed'
+  | 'refresh_failed';
 
 function digest(parts: readonly string[]) {
   // Scope may contain a local path or public session ID. Keep scope text off disk.
@@ -90,12 +99,21 @@ export class ModelCatalogCache {
     this.issue = issue;
     this.clock = clock;
     try {
-      const snapshots = z
-        .array(snapshotSchema)
-        .max(maxEntries)
-        .parse(JSON.parse(readFileSync(this.file, 'utf8')));
-      for (const snapshot of snapshots.reverse()) {
-        if (this.age(snapshot) < catalogMaxAgeMs(snapshot.catalog)) this.store(snapshot);
+      const parsed: unknown = JSON.parse(readFileSync(this.file, 'utf8'));
+      if (
+        Array.isArray(parsed) ||
+        (parsed !== null &&
+          typeof parsed === 'object' &&
+          'schemaVersion' in parsed &&
+          (parsed as { schemaVersion?: unknown }).schemaVersion !== modelCatalogCacheSchemaVersion)
+      ) {
+        // Legacy unversioned array or incompatible schema version: invalidate once and refresh on read.
+        this.issue('snapshot_schema_invalidated');
+      } else {
+        const container = snapshotFileSchema.parse(parsed);
+        for (const snapshot of [...container.entries].reverse()) {
+          if (this.age(snapshot) < catalogMaxAgeMs(snapshot.catalog)) this.store(snapshot);
+        }
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.issue('snapshot_read_failed');
@@ -211,7 +229,11 @@ export class ModelCatalogCache {
         const snapshots: Snapshot[] = [...this.entries.values()]
           .filter((entry) => this.age(entry) < catalogMaxAgeMs(entry.catalog))
           .map(({ key, updatedAt, catalog }) => ({ key, updatedAt, catalog }));
-        await writeFile(temporary, JSON.stringify(snapshots), { mode: 0o600 });
+        await writeFile(
+          temporary,
+          JSON.stringify({ schemaVersion: modelCatalogCacheSchemaVersion, entries: snapshots }),
+          { mode: 0o600 },
+        );
         await rename(temporary, this.file);
       } catch {
         this.issue('snapshot_write_failed');

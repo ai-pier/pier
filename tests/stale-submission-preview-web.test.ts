@@ -927,7 +927,9 @@ test(
     await page.getByTestId('send').click();
     await preview.getByText('已发送，同步中…').waitFor();
 
-    // Backdate its stored sent draft timestamp by 16s so it immediately shows all actions (unlinked + interrupt)
+    // Backdate its stored sent draft timestamp by 16s: while the turn is still running,
+    // it stays syncing (never falsely downgraded to unlinked at 15s) while exposing all
+    // manual controls (interrupt + restore + remove) after the 5s action grace.
     await page.evaluate(
       ({ sid }) => {
         const key = Object.keys(localStorage).find((k) =>
@@ -936,12 +938,13 @@ test(
         if (!key) throw new Error('Expected sent draft key');
         const parsed = JSON.parse(localStorage.getItem(key)!);
         parsed.submittedAt = Date.now() - 16_000;
+        parsed.acceptedAt = Date.now() - 16_000;
         localStorage.setItem(key, JSON.stringify(parsed));
       },
       { sid: sessionId },
     );
     await page.reload();
-    await preview.getByText('已发送，暂未同步到对话记录').waitFor();
+    await preview.getByText('已发送，同步中…').waitFor();
     await preview.getByTestId('submission-interrupt').waitFor();
     await preview.getByTestId('submission-restore').waitFor();
     await preview.getByTestId('submission-remove').waitFor();
@@ -952,7 +955,7 @@ test(
       await page.reload();
       await page.locator(`html[data-theme="${theme}"]`).waitFor();
       await page.setViewportSize({ width: 390, height: 844 });
-      await preview.getByText('已发送，暂未同步到对话记录').waitFor();
+      await preview.getByText('已发送，同步中…').waitFor();
       const layout = await preview.evaluate((el) => {
         const rect = el.getBoundingClientRect();
         const buttons = [...el.querySelectorAll('button')].map((btn) => {

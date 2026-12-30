@@ -21,7 +21,9 @@ const maxAge = 24 * 60 * 60_000;
 const noEffortMaxAge = 10 * 60_000;
 const failedCatalogBackoffMs = 15_000;
 const emptyPrefetchCooldownMs = 15_000;
-const prefix = 'pier:model-catalog:v2:';
+const catalogVersion = 'v3';
+export const modelCatalogStoragePrefix = `pier:model-catalog:${catalogVersion}:`;
+const prefix = modelCatalogStoragePrefix;
 const memorySnapshots = new Map<string, Snapshot>();
 const providerInvalidatedAt = new Map<string, number>();
 
@@ -65,7 +67,14 @@ function shouldPrefetchModelCatalog(
 }
 
 function catalogKey({ client, deviceId, agent, providerId }: Scope) {
-  return ['model-catalog', client.baseUrl, deviceId ?? '', agent, providerId || nativeProviderId];
+  return [
+    'model-catalog',
+    catalogVersion,
+    client.baseUrl,
+    deviceId ?? '',
+    agent,
+    providerId || nativeProviderId,
+  ];
 }
 
 function storageKey(scope: Scope) {
@@ -164,7 +173,7 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
         : await client.createModels(agent, cwd || undefined, { deviceId, signal, refresh });
     if (!signal.aborted) {
       const { models, controls } = data;
-      cache.setQueryDefaults(['model-catalog'], { gcTime: 30 * 60_000 });
+      cache.setQueryDefaults(['model-catalog', catalogVersion], { gcTime: 30 * 60_000 });
       if (snapshotMaxAge({ models, controls }) > 0) {
         cache.setQueryData<Snapshot>(shared, { models, controls, updatedAt: Date.now() });
       }
@@ -293,10 +302,11 @@ export function forgetProviderModelCatalog(
   }
   const matches = (key: readonly unknown[]) =>
     key[0] === 'model-catalog' &&
-    key[1] === client.baseUrl &&
-    key[2] === '' &&
-    typeof key[4] === 'string' &&
-    ids.includes(key[4]);
+    key[1] === catalogVersion &&
+    key[2] === client.baseUrl &&
+    key[3] === '' &&
+    typeof key[5] === 'string' &&
+    ids.includes(key[5]);
   cache.removeQueries({ predicate: (query) => matches(query.queryKey) && !query.isActive() });
   for (const key of [...memorySnapshots.keys()]) {
     try {

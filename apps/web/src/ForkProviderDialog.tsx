@@ -28,6 +28,10 @@ import { useLocale } from './i18n.tsx';
 import type { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
 import { resolveValidatedForkSettings } from './execution-labels.ts';
+import {
+  normalizeTargetModelSettings,
+  validateTargetModelSubmission,
+} from './target-model-settings.ts';
 import { isPathWithinBoundCwd } from './bound-cwd.ts';
 import { loadModelCatalog } from './model-catalog-cache.ts';
 import { navigate, problem } from './environment.ts';
@@ -64,6 +68,7 @@ export function ForkProviderDialog({
   const [targetProvider, setTargetProvider] = useState(initialProvider);
   const [agent, setAgent] = useState(detail.session.agent);
   const [effort, setEffort] = useState<string>();
+  const [serviceTier, setServiceTier] = useState<string>();
   const [permissionMode, setPermissionMode] = useState<string>();
   const targetRuntime = choices.availableRuntimes.find((runtime) => runtime.id === agent);
   const agentLabel = targetRuntime?.label;
@@ -119,6 +124,7 @@ export function ForkProviderDialog({
     boundCwd: targetRuntime?.boundCwd,
     model: effectiveModel || undefined,
     effort,
+    serviceTier,
     permissionMode,
   };
   const providerFor = (preset: ExecutionPreset) =>
@@ -200,6 +206,7 @@ export function ForkProviderDialog({
       const validated = await resolveValidatedForkSettings({
         model: preset.model,
         effort: preset.effort,
+        serviceTier,
         provider,
         allowModelFallback: true,
         canListModels: presetRuntime?.canListModels,
@@ -217,6 +224,7 @@ export function ForkProviderDialog({
       setTargetProvider(provider);
       setModel(validated.model ?? '');
       setEffort(validated.effort);
+      setServiceTier(validated.serviceTier);
       setPermissionMode(resolvedPermission);
       forkMutation.reset();
       rotateRequestId();
@@ -237,13 +245,13 @@ export function ForkProviderDialog({
             (isEn ? 'Select or enter a target model first' : '请先选择或输入目标模型'),
         );
       }
-      const validated = await resolveValidatedForkSettings({
-        model: plan.model,
-        effort,
+      const validated = await validateTargetModelSubmission({
+        settings: { model: plan.model, effort, serviceTier },
         provider: targetProvider,
         allowModelFallback:
           !trimmedModel && (isCrossRuntime || targetProvider.id !== fromProvider.id),
         canListModels: targetRuntime?.canListModels,
+        isEn,
         loadCatalog: () =>
           loadModelCatalog(cache, {
             client,
@@ -263,6 +271,7 @@ export function ForkProviderDialog({
           provider: targetProvider.id,
           ...(validated.model && { model: validated.model }),
           ...(validated.effort && { effort: validated.effort }),
+          ...(validated.serviceTier && { serviceTier: validated.serviceTier }),
           ...(permissionMode && { permissionMode }),
         },
       });
@@ -370,7 +379,12 @@ export function ForkProviderDialog({
             unavailable={unavailable}
             apply={apply}
           />
-          {(isTargetProxy || modelConfigurable || isCrossRuntime || effectiveModel || effort) && (
+          {(isTargetProxy ||
+            modelConfigurable ||
+            isCrossRuntime ||
+            effectiveModel ||
+            effort ||
+            serviceTier) && (
             <div className="fork-model-row">
               <span className="launch-label">目标模型</span>
               <div data-testid="fork-model-picker">
@@ -384,16 +398,19 @@ export function ForkProviderDialog({
                   hideAgentLogo
                   allowManualModel={isTargetProxy}
                   placement="bottom-start"
-                  value={
-                    trimmedModel || effort
-                      ? { model: trimmedModel || undefined, effort }
-                      : undefined
-                  }
+                  current={isSameChannelFork ? detail.replySelection : undefined}
+                  value={normalizeTargetModelSettings({
+                    model: trimmedModel || undefined,
+                    effort,
+                    serviceTier,
+                  })}
                   configurable={modelConfigurable}
                   disabled={forkMutation.isPending}
                   onChange={(settings) => {
-                    setModel(settings?.model ?? '');
-                    setEffort(settings?.effort);
+                    const normalized = normalizeTargetModelSettings(settings);
+                    setModel(normalized?.model ?? '');
+                    setEffort(normalized?.effort);
+                    setServiceTier(normalized?.serviceTier);
                     setPresetError('');
                     forkMutation.reset();
                     // Content changed: the previous id now names a different request.

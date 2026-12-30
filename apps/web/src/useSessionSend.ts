@@ -28,7 +28,9 @@ import {
   evaluateUnlinkedSubmission,
   findEarliestMessageTimestamp,
   matchSubmissionFromIndex,
+  type SubmissionReconcilePhase,
 } from './submission-reconcile.ts';
+import { collectActiveTurnIds } from './submission-evidence.ts';
 
 export interface Outgoing {
   storageNamespace?: string;
@@ -46,6 +48,7 @@ export interface Outgoing {
 
 interface AcceptedSend {
   receipt: Receipt;
+  acceptedAt: number;
   images?: ReplyImage[];
   cancelled?: boolean;
 }
@@ -54,6 +57,8 @@ export interface SubmissionPreviewItem {
   outgoing: Outgoing;
   status: 'pending' | 'success';
   at?: number;
+  acceptedAt?: number;
+  reconcilePhase?: SubmissionReconcilePhase;
   unlinked?: boolean;
   attachmentsOnly?: boolean;
   cancelSend?: () => void;
@@ -104,7 +109,7 @@ export function registerInflightSend(
 
 /** Only a native input with this request identity takes over a local copy.
  * The receipt alone never identifies which user message opened a turn. */
-export function useSubmissionPreviews(detail: Detail) {
+export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedAt?: number }) {
   const {
     messages,
     session,
@@ -114,6 +119,7 @@ export function useSubmissionPreviews(detail: Detail) {
     queueable,
     queuedMessages = [],
   } = detail;
+  const activeTurnIds = collectActiveTurnIds(detail);
   const cache = useQueryClient();
   const [decoded, setDecoded] = useState(() => new Set<string>());
   const [clockTick, setClockTick] = useState(0);
@@ -141,6 +147,8 @@ export function useSubmissionPreviews(detail: Detail) {
   type Send = SubmissionPreviewItem & {
     mutation?: (typeof mutations)[number]['mutation'];
     clientId?: string;
+    receiptTurnId?: string;
+    deliveryMode?: 'steer' | 'queue';
     images?: ReplyImage[];
     stored?: boolean;
     queuedReceipt?: boolean;
@@ -156,9 +164,12 @@ export function useSubmissionPreviews(detail: Detail) {
       attachments,
       mentions,
       receiptClientId,
+      receiptTurnId,
+      deliveryMode,
       queued,
       queuedId,
       submittedAt,
+      acceptedAt,
     } = loadDraft(key);
     if (requestId && key === sentDraftId(session.id, requestId))
       sends.set(requestId, {
@@ -166,7 +177,10 @@ export function useSubmissionPreviews(detail: Detail) {
         status: 'success',
         stored: true,
         at: submittedAt,
+        acceptedAt,
         clientId: receiptClientId,
+        receiptTurnId,
+        deliveryMode,
         queuedReceipt: Boolean(queued || queuedId),
         queuedId,
       });
@@ -181,13 +195,21 @@ export function useSubmissionPreviews(detail: Detail) {
           ? false
           : Boolean(result.receipt.queued || result.receipt.queuedId)
         : Boolean(prev?.queuedReceipt);
+    const deliveryMode: 'steer' | 'queue' | undefined = receiptQueued
+      ? 'queue'
+      : outgoing.delivery?.mode === 'steer'
+        ? 'steer'
+        : prev?.deliveryMode;
     sends.set(outgoing.requestId, {
       mutation,
       outgoing,
       status,
-      at,
+      at: prev?.at ?? at,
+      acceptedAt: prev?.acceptedAt ?? result?.acceptedAt,
       images: result?.images,
       clientId: result?.receipt.clientMessageId ?? prev?.clientId,
+      receiptTurnId: result?.receipt.turnId ?? outgoing.delivery?.turnId ?? prev?.receiptTurnId,
+      deliveryMode,
       stored: Boolean(prev?.stored),
       queuedReceipt: receiptQueued,
       queuedId: receiptQueued ? (result?.receipt.queuedId ?? prev?.queuedId) : undefined,
@@ -339,6 +361,7 @@ export function useSubmissionPreviews(detail: Detail) {
       if (status === 'pending') {
         pending.push({
           ...send,
+          reconcilePhase: 'sending',
           attachmentsOnly: false,
           unlinked: false,
           cancelSend: () => cancelPendingSend(send),
@@ -365,14 +388,19 @@ export function useSubmissionPreviews(detail: Detail) {
           imageCount: images.length,
           status,
           at: send.at,
+          acceptedAt: send.acceptedAt,
           clientId,
+          receiptTurnId: send.receiptTurnId,
+          deliveryMode: send.deliveryMode,
           stored: send.stored,
         },
         messages,
         earliestMessageAt,
         otherLocalRequestIds,
         claimedMessageIds,
+        activeTurnIds,
         sessionActivityState: session.activity.state,
+        authoritativeHistoryUpdatedAt: options?.detailUpdatedAt,
         now,
       });
 
@@ -383,9 +411,10 @@ export function useSubmissionPreviews(detail: Detail) {
       }
 
       trackDeadline(evaluation.nextDeadline);
-      const list = evaluation.unlinked && !images.length ? copies : pending;
+      const list = evaluation.phase === 'unlinked' && !images.length ? copies : pending;
       list.push({
         ...send,
+        reconcilePhase: evaluation.phase,
         attachmentsOnly: false,
         unlinked: evaluation.unlinked,
         removeCopy: evaluation.canManage ? () => release(send) : undefined,
@@ -399,12 +428,21 @@ export function useSubmissionPreviews(detail: Detail) {
       const partialEval = evaluateAttachmentsOnlySync({
         status,
         at: send.at,
+        acceptedAt: send.acceptedAt,
+        requestId,
+        clientId,
+        receiptTurnId: send.receiptTurnId,
+        deliveryMode: send.deliveryMode,
+        activeTurnIds,
+        sessionActivityState: session.activity.state,
+        authoritativeHistoryUpdatedAt: options?.detailUpdatedAt,
         stored: send.stored,
         now,
       });
       trackDeadline(partialEval.nextDeadline);
       pending.push({
         ...send,
+        reconcilePhase: partialEval.phase,
         attachmentsOnly: true,
         unlinked: partialEval.unlinked,
         removeCopy: partialEval.canManage ? () => release(send) : undefined,
@@ -448,7 +486,12 @@ export function useSubmissionPreviews(detail: Detail) {
 export function useSessionSend(
   detail: Detail,
   client: PierClient,
-  acknowledged?: (outgoing: Outgoing, receipt: Receipt, submittedAt?: number) => void,
+  acknowledged?: (
+    outgoing: Outgoing,
+    receipt: Receipt,
+    submittedAt?: number,
+    acceptedAt?: number,
+  ) => void,
   failed?: (outgoing: Outgoing, error: unknown) => void,
 ) {
   const { id } = detail.session;
@@ -481,7 +524,12 @@ export function useSessionSend(
           mentions,
           settings,
         });
-        return { receipt, images: inputImages, cancelled: entry.cancelled || undefined };
+        return {
+          receipt,
+          acceptedAt: Date.now(),
+          images: inputImages,
+          cancelled: entry.cancelled || undefined,
+        };
       } catch (error) {
         if (entry.cancelled) throw new SendCancelledError();
         throw error;
@@ -489,15 +537,17 @@ export function useSessionSend(
         cleanup();
       }
     },
-    onSuccess: ({ receipt, cancelled }, outgoing) => {
+    onSuccess: ({ receipt, acceptedAt, cancelled }, outgoing) => {
       if (cancelled) return;
+      // Trigger immediate session state refresh on successful accept (especially steer).
+      void cache.invalidateQueries({ queryKey: keys.session(id) });
       if (acknowledged) {
         const mutation = cache.getMutationCache().find({
           mutationKey: ['reply', id],
           exact: true,
           predicate: (m) => m.state.variables === outgoing,
         });
-        acknowledged(outgoing, receipt, mutation?.state.submittedAt);
+        acknowledged(outgoing, receipt, mutation?.state.submittedAt, acceptedAt);
       }
     },
     onError: (error, outgoing) => {

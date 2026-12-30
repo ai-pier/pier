@@ -178,7 +178,7 @@ export function useReplyComposer({
   const mutation = useSessionSend(
     detail,
     client,
-    ({ requestId, settings, sendNowIfBusy, storageNamespace }, receipt, at) => {
+    ({ requestId, settings, sendNowIfBusy, storageNamespace }, receipt, at, acceptedAt) => {
       if (storageNamespace !== undefined && getDraftStorageNamespace() !== storageNamespace) return;
       if (sendNowIfBusy) setInterruptSendArmed(false);
       if (settings) {
@@ -193,7 +193,7 @@ export function useReplyComposer({
           requestId,
         });
       }
-      settleDraft(id, requestId, receipt, at, storageNamespace, locale);
+      settleDraft(id, requestId, receipt, at, storageNamespace, locale, acceptedAt);
     },
     ({ requestId, storageNamespace }, error) => {
       recordDraftSendFailure(id, requestId, error, locale, storageNamespace);

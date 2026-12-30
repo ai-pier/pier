@@ -152,19 +152,24 @@ test('ModelCatalogCache persists serviceTiers/controls.serviceTier and loads leg
   ]);
   assert.deepEqual(issues, []);
 
-  // Legacy persisted snapshot without serviceTiers or controls.serviceTier still loads cleanly.
-  const raw = JSON.parse(await readFile(join(dir, 'model-catalog-cache.json'), 'utf8')) as Array<{
-    key: string;
-    updatedAt: number;
-    catalog: Record<string, unknown>;
-  }>;
+  // Legacy unversioned array snapshot (pre-schemaVersion 2) is invalidated once on startup
+  // so fresh authoritative serviceTier capabilities are loaded without manual cache clearing.
+  const raw = JSON.parse(await readFile(join(dir, 'model-catalog-cache.json'), 'utf8')) as {
+    schemaVersion: number;
+    entries: Array<{
+      key: string;
+      updatedAt: number;
+      catalog: Record<string, unknown>;
+    }>;
+  };
+  assert.equal(raw.schemaVersion, 2);
   const legacyDir = await mkdtemp(join(tmpdir(), 'pier-tier-legacy-'));
   t.after(() => rm(legacyDir, { recursive: true, force: true }));
   await writeFile(
     join(legacyDir, 'model-catalog-cache.json'),
     JSON.stringify([
       {
-        key: raw[0]!.key,
+        key: raw.entries[0]!.key,
         updatedAt: now,
         catalog: {
           models: [{ id: 'old-model', name: 'Old', efforts: [] }],
@@ -180,12 +185,23 @@ test('ModelCatalogCache persists serviceTiers/controls.serviceTier and loads leg
     () => now + 1_000,
   );
   t.after(() => legacyCache.close());
+  assert.deepEqual(legacyIssues, ['snapshot_schema_invalidated']);
+  let legacyReloads = 0;
   const loadedLegacy = await legacyCache.read(['codex', '/repo'], async () => {
-    throw new Error('should hit legacy snapshot');
+    legacyReloads += 1;
+    return {
+      models: [{ id: 'fresh-no-tier-model', name: 'Fresh No Tier', efforts: [] }],
+      controls: { model: true, effort: false },
+    };
   });
-  assert.equal(loadedLegacy.models[0]?.id, 'old-model');
+  assert.equal(legacyReloads, 1);
+  assert.equal(loadedLegacy.models[0]?.id, 'fresh-no-tier-model');
   assert.equal(loadedLegacy.controls?.serviceTier, undefined);
-  assert.deepEqual(legacyIssues, []);
+  // Models legitimately lacking serviceTiers still hit warm schemaVersion 2 cache cleanly.
+  const hitWithoutTier = await legacyCache.read(['codex', '/repo'], async () => {
+    throw new Error('should hit schemaVersion 2 cache even when model has no serviceTiers');
+  });
+  assert.equal(hitWithoutTier.models[0]?.id, 'fresh-no-tier-model');
 });
 
 test('Daemon HTTP + SDK: serviceTier fail-closed validation across Create/Send/Queue/Fork (native + proxy), summary projector model switch & legacy SQLite queue digest', async (t) => {

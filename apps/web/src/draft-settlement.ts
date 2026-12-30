@@ -17,6 +17,7 @@ export function settleDraft(
   submittedAt?: number,
   expectedNamespace?: string,
   locale: 'zh' | 'en' = 'zh',
+  acceptedAt?: number,
 ) {
   if (expectedNamespace !== undefined && getDraftStorageNamespace() !== expectedNamespace) {
     return;
@@ -70,16 +71,36 @@ export function settleDraft(
           current.updatedAt > 0
         ? current.updatedAt
         : Date.now();
-  write(sentDraftId(id, requestId), {
+  const sentKey = sentDraftId(id, requestId);
+  const existingSent = loadDraft(sentKey);
+  const effectiveAcceptedAt =
+    typeof existingSent.acceptedAt === 'number' &&
+    Number.isFinite(existingSent.acceptedAt) &&
+    existingSent.acceptedAt > 0
+      ? existingSent.acceptedAt
+      : typeof acceptedAt === 'number' && Number.isFinite(acceptedAt) && acceptedAt > 0
+        ? acceptedAt
+        : Date.now();
+  const receiptTurnId =
+    receipt?.turnId?.trim() || current.requestDelivery?.turnId || existingSent.receiptTurnId;
+  const deliveryMode: 'steer' | 'queue' | undefined = isQueued
+    ? 'queue'
+    : current.requestDelivery?.mode === 'steer'
+      ? 'steer'
+      : existingSent.deliveryMode;
+  write(sentKey, {
     requestId,
     text: settledText,
     ...(attachments?.length ? { rawText: text, attachments } : {}),
     mentions,
     images,
-    receiptClientId: receipt?.clientMessageId,
+    receiptClientId: receipt?.clientMessageId ?? existingSent.receiptClientId,
+    ...(receiptTurnId && { receiptTurnId }),
+    ...(deliveryMode && { deliveryMode }),
     ...(isQueued && { queued: true }),
     ...(isQueued && receipt?.queuedId && { queuedId: receipt.queuedId }),
-    submittedAt: effectiveSubmittedAt,
+    submittedAt: existingSent.submittedAt ?? effectiveSubmittedAt,
+    acceptedAt: effectiveAcceptedAt,
   });
   write(id, {
     text: '',

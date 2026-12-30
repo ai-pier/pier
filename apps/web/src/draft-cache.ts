@@ -135,9 +135,12 @@ export function stabilizeDraftSnapshot(prev: Draft | undefined, next: Draft): Dr
   if (
     prev.text === next.text &&
     prev.receiptClientId === next.receiptClientId &&
+    prev.receiptTurnId === next.receiptTurnId &&
+    prev.deliveryMode === next.deliveryMode &&
     prev.queued === next.queued &&
     prev.queuedId === next.queuedId &&
     prev.submittedAt === next.submittedAt &&
+    prev.acceptedAt === next.acceptedAt &&
     prev.requestId === next.requestId &&
     prev.forkRequestId === next.forkRequestId &&
     prev.requestSendNowIfBusy === next.requestSendNowIfBusy &&

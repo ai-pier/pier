@@ -89,9 +89,12 @@ export interface PendingReconcileRecord {
 
 export interface Draft {
   receiptClientId?: string;
+  receiptTurnId?: string;
+  deliveryMode?: 'steer' | 'queue';
   queued?: boolean;
   queuedId?: string;
   submittedAt?: number;
+  acceptedAt?: number;
   images?: DraftImage[];
   attachments?: PersistedDraftAttachment[];
   mentions?: SessionMention[];
@@ -324,6 +327,14 @@ export function parseDraftRecord(raw: string): Draft | undefined {
       rawText: typeof parsed.rawText === 'string' ? parsed.rawText : undefined,
       receiptClientId:
         typeof parsed.receiptClientId === 'string' ? parsed.receiptClientId : undefined,
+      receiptTurnId:
+        typeof parsed.receiptTurnId === 'string' && parsed.receiptTurnId.trim()
+          ? parsed.receiptTurnId.trim()
+          : undefined,
+      deliveryMode:
+        parsed.deliveryMode === 'steer' || parsed.deliveryMode === 'queue'
+          ? parsed.deliveryMode
+          : undefined,
       queued: parsed.queued === true ? true : undefined,
       queuedId:
         typeof parsed.queuedId === 'string' && parsed.queuedId.trim() ? parsed.queuedId : undefined,
@@ -331,6 +342,12 @@ export function parseDraftRecord(raw: string): Draft | undefined {
         typeof parsed.submittedAt === 'number' &&
         Number.isFinite(new Date(parsed.submittedAt).getTime())
           ? parsed.submittedAt
+          : undefined,
+      acceptedAt:
+        typeof parsed.acceptedAt === 'number' &&
+        parsed.acceptedAt > 0 &&
+        Number.isFinite(new Date(parsed.acceptedAt).getTime())
+          ? parsed.acceptedAt
           : undefined,
       images: parseDraftImages(parsed.images),
       attachments: parseDraftAttachments(parsed.attachments),

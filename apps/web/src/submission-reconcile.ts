@@ -16,11 +16,22 @@ import {
 } from './draft-schema.ts';
 import { combineDraftText } from './draft-events.ts';
 import { computeDraftContentSignature } from './send-in-progress-details.ts';
+import {
+  evaluateSubmissionEvidence,
+  isValidEvidenceTimestamp,
+  SYNC_ACTION_GRACE_MS,
+  SYNC_NEEDS_REVIEW_MS,
+  SYNC_UNLINKED_GRACE_MS,
+  type SubmissionReconcilePhase,
+} from './submission-evidence.ts';
 
-/** After this grace period, even a `clientId === requestId` syncing copy gets manual controls. */
-export const SYNC_ACTION_GRACE_MS = 5_000;
-/** After this grace period, any unmatched accepted copy becomes `unlinked` with full controls. */
-export const SYNC_UNLINKED_GRACE_MS = 15_000;
+export {
+  isValidEvidenceTimestamp as isValidTimestamp,
+  SYNC_ACTION_GRACE_MS,
+  SYNC_NEEDS_REVIEW_MS,
+  SYNC_UNLINKED_GRACE_MS,
+  type SubmissionReconcilePhase,
+};
 /** Authoritative history whose earliest timestamp is strictly past `submittedAt + 60s` has passed this send. */
 export const HISTORY_WINDOW_PASSED_MS = 60_000;
 /** A strictly newer user message after `submittedAt + 5s` proves conversation moved on. */
@@ -36,7 +47,10 @@ export interface ReconcileCandidate {
   imageCount: number;
   status: 'pending' | 'success';
   at?: number;
+  acceptedAt?: number;
   clientId?: string;
+  receiptTurnId?: string;
+  deliveryMode?: 'steer' | 'queue';
   stored?: boolean;
 }
 
@@ -48,26 +62,18 @@ export interface UnlinkedEvaluation {
   reason?: ReconcileReason;
   /** Matched server message ID when `reason === 'text_window_matched'`, to prevent double-claiming. */
   matchedMessageId?: string;
+  /** Explicit reconciliation state-machine phase. */
+  phase: SubmissionReconcilePhase;
   /** True when the copy should be presented as unlinked rather than still syncing. */
   unlinked: boolean;
   /** True when clear/restore controls should be offered to the user. */
   canManage: boolean;
-  /** Earliest future timestamp (epoch ms) when `canManage` or `unlinked` will change. */
+  /** Earliest future timestamp (epoch ms) when `canManage`, `phase`, or `unlinked` will change. */
   nextDeadline?: number;
 }
 
-export function isValidTimestamp(value: number | undefined): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isFinite(value) &&
-    value > 0 &&
-    !Number.isNaN(new Date(value).getTime())
-  );
-}
-
 export function formatSubmissionTimestamp(at?: number): string | undefined {
-  if (!isValidTimestamp(at)) return undefined;
-  return new Date(at).toISOString();
+  return isValidEvidenceTimestamp(at) ? new Date(at).toISOString() : undefined;
 }
 
 /**
@@ -272,7 +278,9 @@ export function evaluateUnlinkedSubmission(input: {
   earliestMessageAt?: number;
   otherLocalRequestIds: ReadonlySet<string>;
   claimedMessageIds: ReadonlySet<string>;
+  activeTurnIds?: ReadonlySet<string>;
   sessionActivityState?: Activity['state'];
+  authoritativeHistoryUpdatedAt?: number;
   now: number;
 }): UnlinkedEvaluation {
   const {
@@ -280,44 +288,57 @@ export function evaluateUnlinkedSubmission(input: {
     messages,
     otherLocalRequestIds,
     claimedMessageIds,
+    activeTurnIds,
     sessionActivityState,
+    authoritativeHistoryUpdatedAt,
     now,
   } = input;
   if (candidate.status !== 'success') {
-    return { autoSettled: false, unlinked: false, canManage: false };
+    return { autoSettled: false, phase: 'sending', unlinked: false, canManage: false };
   }
 
-  const submittedAt = isValidTimestamp(candidate.at) ? candidate.at : undefined;
+  const submittedAt = isValidEvidenceTimestamp(candidate.at) ? candidate.at : undefined;
+  const acceptedAt = isValidEvidenceTimestamp(candidate.acceptedAt)
+    ? candidate.acceptedAt
+    : undefined;
+  const anchorAt = acceptedAt ?? submittedAt;
   const hasImages = candidate.imageCount > 0;
   const normalizedTarget = normalizeSubmissionText(candidate.text);
   const candidateIsAutomated = isAutomatedOrForwardedUserMessage(candidate.text);
+  const isStrongSteer =
+    candidate.deliveryMode === 'steer' &&
+    candidate.clientId !== undefined &&
+    candidate.clientId === candidate.requestId;
 
-  if (submittedAt !== undefined) {
+  if (anchorAt !== undefined) {
     const earliestMessageAt = input.earliestMessageAt ?? findEarliestMessageTimestamp(messages);
 
-    // (a) History window moved strictly past `submittedAt + 60s` (compacted or paged out).
+    // (a) History window moved strictly past `anchorAt + 60s` (compacted or paged out).
+    // Strong-identity steer copies are never evicted solely by pagination/window movement.
     if (
+      !isStrongSteer &&
       earliestMessageAt !== undefined &&
-      earliestMessageAt > submittedAt + HISTORY_WINDOW_PASSED_MS
+      earliestMessageAt > anchorAt + HISTORY_WINDOW_PASSED_MS
     ) {
       return {
         autoSettled: true,
         reason: 'history_window_passed',
+        phase: 'linked',
         unlinked: false,
         canManage: false,
       };
     }
 
-    // (b) A strictly newer *direct human* committed user turn (`> submittedAt + 5s`) already exists
+    // (b) A strictly newer *direct human* committed user turn (`> anchorAt + 5s`) already exists
     // in authoritative history after the session has settled back to an inactive state.
     // Never evict an unlinked local copy while the session is still running/waiting (rapid back-to-back
-    // sends can commit out of order) or because of provisional overlays, automated event callbacks,
-    // cross-session peer envelopes, or sibling local submissions.
+    // sends can commit out of order), for strong-identity steer copies, or because of provisional
+    // overlays, automated event callbacks, cross-session peer envelopes, or sibling local submissions.
     const isActiveSession =
       sessionActivityState === 'running' ||
       sessionActivityState === 'waiting-approval' ||
       sessionActivityState === 'waiting-input';
-    if (!hasImages && !isActiveSession) {
+    if (!hasImages && !isActiveSession && !isStrongSteer) {
       for (const message of messages) {
         if (message.provisional) continue;
         if (message.role !== 'user' || message.presentation?.kind === 'attachment') continue;
@@ -326,27 +347,36 @@ export function evaluateUnlinkedSubmission(input: {
         if (message.sourceMessageId && otherLocalRequestIds.has(message.sourceMessageId)) continue;
         if (isAutomatedOrForwardedUserMessage(message.text)) continue;
         const msgAt = parseMessageTimestamp(message.at);
-        if (msgAt === undefined || msgAt <= submittedAt + NEWER_USER_TURN_GRACE_MS) continue;
+        if (msgAt === undefined || msgAt <= anchorAt + NEWER_USER_TURN_GRACE_MS) continue;
         return {
           autoSettled: true,
           reason: 'newer_user_turn',
+          phase: 'linked',
           unlinked: false,
           canManage: false,
         };
       }
     }
 
-    // (c) Restart/lost-mapping: strict same normalized text within `[submittedAt - 5s, submittedAt + 120s]`,
+    // (c) Restart/lost-mapping: strict same normalized text within `[anchorAt - 5s, anchorAt + 120s]`,
     // committed (never provisional), not bound to another local requestId and not already claimed.
     if (normalizedTarget.length > 0) {
-      const windowStart = submittedAt - TEXT_MATCH_BEFORE_MS;
-      const windowEnd = submittedAt + TEXT_MATCH_AFTER_MS;
+      const windowStart = (submittedAt ?? anchorAt) - TEXT_MATCH_BEFORE_MS;
+      const windowEnd = anchorAt + TEXT_MATCH_AFTER_MS;
       for (let i = 0; i < messages.length; i += 1) {
         const message = messages[i];
         if (message.provisional) continue;
         if (message.role !== 'user' || message.presentation?.kind === 'attachment') continue;
         if (claimedMessageIds.has(message.id)) continue;
         if (message.sourceMessageId && otherLocalRequestIds.has(message.sourceMessageId)) continue;
+        if (
+          isStrongSteer &&
+          candidate.receiptTurnId &&
+          message.turnId &&
+          message.turnId !== candidate.receiptTurnId
+        ) {
+          continue;
+        }
         if (!candidateIsAutomated && isAutomatedOrForwardedUserMessage(message.text)) continue;
         const msgAt = parseMessageTimestamp(message.at);
         if (msgAt === undefined || msgAt < windowStart || msgAt > windowEnd) continue;
@@ -360,6 +390,7 @@ export function evaluateUnlinkedSubmission(input: {
           autoSettled: true,
           reason: 'text_window_matched',
           matchedMessageId: message.id,
+          phase: 'linked',
           unlinked: false,
           canManage: false,
         };
@@ -367,27 +398,28 @@ export function evaluateUnlinkedSubmission(input: {
     }
   }
 
-  // Legacy localStorage entry missing `submittedAt`: never hang forever on "syncing…".
-  const missingStoredTimestamp = Boolean(candidate.stored && submittedAt === undefined);
-  const elapsed = submittedAt !== undefined ? Math.max(0, now - submittedAt) : undefined;
-  const timedOut = elapsed !== undefined && elapsed >= SYNC_UNLINKED_GRACE_MS;
-  const unlinked = candidate.clientId !== candidate.requestId || missingStoredTimestamp || timedOut;
-  const canManage = unlinked || (elapsed !== undefined && elapsed >= SYNC_ACTION_GRACE_MS);
-
-  let nextDeadline: number | undefined;
-  if (!unlinked && submittedAt !== undefined) {
-    if (!canManage) {
-      nextDeadline = submittedAt + SYNC_ACTION_GRACE_MS;
-    } else {
-      nextDeadline = submittedAt + SYNC_UNLINKED_GRACE_MS;
-    }
-  }
+  const evidence = evaluateSubmissionEvidence({
+    status: candidate.status,
+    requestId: candidate.requestId,
+    clientId: candidate.clientId,
+    receiptTurnId: candidate.receiptTurnId,
+    deliveryMode: candidate.deliveryMode,
+    submittedAt,
+    acceptedAt,
+    stored: candidate.stored,
+    linked: false,
+    activeTurnIds,
+    sessionActivityState,
+    authoritativeHistoryUpdatedAt,
+    now,
+  });
 
   return {
     autoSettled: false,
-    unlinked,
-    canManage,
-    nextDeadline,
+    phase: evidence.phase,
+    unlinked: evidence.unlinked,
+    canManage: evidence.canManage,
+    nextDeadline: evidence.nextDeadline,
   };
 }
 
@@ -397,26 +429,43 @@ export function evaluateUnlinkedSubmission(input: {
 export function evaluateAttachmentsOnlySync(input: {
   status: 'pending' | 'success';
   at?: number;
+  acceptedAt?: number;
+  requestId?: string;
+  clientId?: string;
+  receiptTurnId?: string;
+  deliveryMode?: 'steer' | 'queue';
+  activeTurnIds?: ReadonlySet<string>;
+  sessionActivityState?: Activity['state'];
+  authoritativeHistoryUpdatedAt?: number;
   stored?: boolean;
   now: number;
-}): { unlinked: boolean; canManage: boolean; nextDeadline?: number } {
-  const { status, at, stored, now } = input;
-  if (status !== 'success') {
-    return { unlinked: false, canManage: false };
-  }
-  const submittedAt = isValidTimestamp(at) ? at : undefined;
-  const missingStoredTimestamp = Boolean(stored && submittedAt === undefined);
-  const elapsed = submittedAt !== undefined ? Math.max(0, now - submittedAt) : undefined;
-  const timedOut = elapsed !== undefined && elapsed >= SYNC_UNLINKED_GRACE_MS;
-  const unlinked = missingStoredTimestamp || timedOut;
-  const canManage = unlinked || (elapsed !== undefined && elapsed >= SYNC_ACTION_GRACE_MS);
-  let nextDeadline: number | undefined;
-  if (!unlinked && submittedAt !== undefined) {
-    nextDeadline = canManage
-      ? submittedAt + SYNC_UNLINKED_GRACE_MS
-      : submittedAt + SYNC_ACTION_GRACE_MS;
-  }
-  return { unlinked, canManage, nextDeadline };
+}): {
+  phase: SubmissionReconcilePhase;
+  unlinked: boolean;
+  canManage: boolean;
+  nextDeadline?: number;
+} {
+  const evidence = evaluateSubmissionEvidence({
+    status: input.status,
+    requestId: input.requestId ?? 'attachments',
+    clientId: input.clientId ?? input.requestId ?? 'attachments',
+    receiptTurnId: input.receiptTurnId,
+    deliveryMode: input.deliveryMode,
+    submittedAt: input.at,
+    acceptedAt: input.acceptedAt,
+    stored: input.stored,
+    linked: false,
+    activeTurnIds: input.activeTurnIds,
+    sessionActivityState: input.sessionActivityState,
+    authoritativeHistoryUpdatedAt: input.authoritativeHistoryUpdatedAt,
+    now: input.now,
+  });
+  return {
+    phase: evidence.phase,
+    unlinked: evidence.unlinked,
+    canManage: evidence.canManage,
+    nextDeadline: evidence.nextDeadline,
+  };
 }
 
 function mergeMentions(

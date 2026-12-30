@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   checkForUpdates,
+  dedupeErrorMessages,
   fetchLatestRegistryVersion,
   type FetchLike,
 } from '../apps/daemon/src/auto-update-checker.ts';
@@ -13,6 +14,7 @@ import {
   patchAutoUpdateConfig,
   readAutoUpdateState,
 } from '../apps/daemon/src/auto-update-config.ts';
+import { persistCheckOutcome } from '../apps/daemon/src/auto-update-idle.ts';
 import { createAutoUpdateScheduler } from '../apps/daemon/src/auto-update-scheduler.ts';
 
 const REGISTRY = 'https://registry.example.test/';
@@ -487,4 +489,187 @@ test('dist.tarball preflight enforces strict SSRF guards: protocol downgrade, me
     );
     assert.equal(headCalled, false);
   }
+});
+
+test('same-origin private HTTPS registry permits RFC1918/CGNAT/ULA tarballs while still blocking metadata/loopback and cross-origin private redirects', async () => {
+  const privateRegistry = 'https://registry.corp.example/';
+  const sameOriginTarball = 'https://registry.corp.example/@ai-pier/cli/-/cli-0.16.46.tgz';
+  const sameOriginRedirect = 'https://registry.corp.example/blobs/cli-0.16.46.tgz';
+
+  // 1. Same-origin HTTPS registry resolving to RFC1918 / CGNAT / ULA passes
+  for (const privateIp of [
+    '10.20.30.40',
+    '172.16.1.2',
+    '192.168.10.20',
+    '100.64.1.2',
+    'fd12:3456:789a::1',
+  ]) {
+    const family = privateIp.includes(':') ? 6 : 4;
+    const result = await fetchLatestRegistryVersion('@ai-pier/cli', privateRegistry, {
+      lookupImpl: async () => [{ address: privateIp, family }],
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/latest')) return packumentResponse('0.16.46', sameOriginTarball);
+        if (url === sameOriginTarball && init?.method === 'HEAD') {
+          return {
+            ok: false,
+            status: 302,
+            headers: { get: (k) => (k.toLowerCase() === 'location' ? sameOriginRedirect : null) },
+            async json() {
+              return {};
+            },
+          };
+        }
+        if (url === sameOriginRedirect && init?.method === 'HEAD') {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {};
+            },
+          };
+        }
+        return {
+          ok: false,
+          status: 404,
+          async json() {
+            return {};
+          },
+        };
+      },
+    });
+    assert.equal(result, '0.16.46', `same-origin private IP ${privateIp} must pass`);
+  }
+
+  // 2. Same-origin literal RFC1918 HTTPS registry also passes
+  const literalPrivateRegistry = 'https://10.20.30.40/';
+  const literalPrivateTarball = 'https://10.20.30.40/@ai-pier/cli/-/cli-0.16.46.tgz';
+  assert.equal(
+    await fetchLatestRegistryVersion('@ai-pier/cli', literalPrivateRegistry, {
+      fetchImpl: async (input, init) => {
+        if (String(input).endsWith('/latest'))
+          return packumentResponse('0.16.46', literalPrivateTarball);
+        assert.equal(init?.method, 'HEAD');
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {};
+          },
+        };
+      },
+    }),
+    '0.16.46',
+  );
+
+  // 3. Same-origin HTTPS resolving to metadata / link-local / loopback is STILL rejected
+  for (const forbiddenIp of [
+    '169.254.169.254',
+    '127.0.0.1',
+    '::1',
+    '::ffff:127.0.0.1',
+    'fe80::1',
+  ]) {
+    let headCalled = false;
+    await assert.rejects(
+      () =>
+        fetchLatestRegistryVersion('@ai-pier/cli', privateRegistry, {
+          lookupImpl: async () => [
+            { address: forbiddenIp, family: forbiddenIp.includes(':') ? 6 : 4 },
+          ],
+          fetchImpl: async (input, init) => {
+            if (String(input).endsWith('/latest'))
+              return packumentResponse('0.16.46', sameOriginTarball);
+            if (init?.method === 'HEAD') headCalled = true;
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return {};
+              },
+            };
+          },
+        }),
+      /Unsafe registry DNS resolution rejected|Unsafe tarball DNS resolution rejected/,
+      `same-origin resolution to ${forbiddenIp} must be rejected`,
+    );
+    assert.equal(headCalled, false);
+  }
+
+  // 4. Cross-origin redirect from private HTTPS registry to RFC1918 / CGNAT / ULA is STILL strictly rejected
+  for (const crossOriginTarget of [
+    'https://10.99.0.1/internal.tgz',
+    'https://172.16.0.9/internal.tgz',
+    'https://192.168.1.9/internal.tgz',
+    'https://cdn.corp.example/cli.tgz',
+  ]) {
+    let targetHit = false;
+    await assert.rejects(
+      () =>
+        fetchLatestRegistryVersion('@ai-pier/cli', privateRegistry, {
+          lookupImpl: async (host) =>
+            host === 'cdn.corp.example'
+              ? [{ address: '10.99.0.2', family: 4 }]
+              : [{ address: '10.20.30.40', family: 4 }],
+          fetchImpl: async (input, init) => {
+            const url = String(input);
+            if (url.endsWith('/latest')) return packumentResponse('0.16.46', sameOriginTarball);
+            if (url === sameOriginTarball && init?.method === 'HEAD') {
+              return {
+                ok: false,
+                status: 302,
+                headers: {
+                  get: (k) => (k.toLowerCase() === 'location' ? crossOriginTarget : null),
+                },
+                async json() {
+                  return {};
+                },
+              };
+            }
+            targetHit = true;
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return {};
+              },
+            };
+          },
+        }),
+      /Unsafe tarball host rejected|Unsafe tarball DNS resolution rejected/,
+      `cross-origin redirect to ${crossOriginTarget} must be rejected`,
+    );
+    assert.equal(targetHit, false);
+  }
+});
+
+test('auto-update check errors are deduplicated in order without repeating identical messages', async (t) => {
+  assert.deepEqual(
+    dedupeErrorMessages([
+      'Unsafe tarball DNS resolution rejected for registry.corp.example: 10.1.1.1',
+      'Unsafe tarball DNS resolution rejected for registry.corp.example: 10.1.1.1',
+      'Network timeout',
+      'Unsafe tarball DNS resolution rejected for registry.corp.example: 10.1.1.1',
+      '  ',
+      'Network timeout',
+    ]),
+    [
+      'Unsafe tarball DNS resolution rejected for registry.corp.example: 10.1.1.1',
+      'Network timeout',
+    ],
+  );
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-dedupe-err-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const repeated = 'Unsafe tarball DNS resolution rejected for mirror.example: 10.0.0.2';
+  const persisted = persistCheckOutcome(dir, {
+    checkedAt: new Date().toISOString(),
+    cliLatest: null,
+    cliUpdateAvailable: false,
+    pendingExtensions: [],
+    hasUpdate: false,
+    errors: [repeated, repeated, repeated, 'Secondary error', repeated],
+  });
+  assert.equal(persisted.lastError, `${repeated}; Secondary error`);
 });

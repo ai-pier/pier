@@ -41,30 +41,69 @@ export function formatEffortName(effortId: string, isEn = false): string {
 }
 
 export const serviceTierNamesEn: Record<string, string> = {
-  fast: 'Fast',
-  flex: 'Flex',
-  standard: 'Standard',
-  priority: 'Priority',
   default: 'Standard',
+  standard: 'Standard',
+  fast: 'Fast',
+  ultrafast: 'Ultra Fast',
+  priority: 'Priority',
+  flex: 'Flex',
 };
 
 export const serviceTierNames: Record<string, string> = {
-  fast: 'Fast',
-  flex: 'Flex',
-  standard: '标准',
-  priority: '优先',
   default: '标准',
+  standard: '标准',
+  fast: '快速',
+  ultrafast: '极速',
+  priority: '优先',
+  flex: '弹性',
 };
+
+export const serviceTierShortNamesEn: Record<string, string> = {
+  default: 'Std',
+  standard: 'Std',
+  fast: 'Fast',
+  ultrafast: 'Ultra',
+  priority: 'Priority',
+  flex: 'Flex',
+};
+
+export const serviceTierShortNames: Record<string, string> = {
+  default: '标准',
+  standard: '标准',
+  fast: '快速',
+  ultrafast: '极速',
+  priority: '优先',
+  flex: '弹性',
+};
+
+function knownServiceTierKey(tierId: string): string {
+  const normalized = tierId.trim().toLowerCase();
+  if (normalized === 'ultra_fast' || normalized === 'ultra-fast') return 'ultrafast';
+  return normalized;
+}
 
 export function formatServiceTierName(
   tierId: string,
   tiers?: readonly ModelServiceTier[],
   isEn = false,
 ): string {
+  const map = isEn ? serviceTierNamesEn : serviceTierNames;
+  const known = map[knownServiceTierKey(tierId)];
+  if (known) return known;
   const matched = tiers?.find((entry) => entry.id === tierId);
   if (matched?.name?.trim()) return matched.name.trim();
-  const map = isEn ? serviceTierNamesEn : serviceTierNames;
-  return map[tierId.toLowerCase()] ?? tierId;
+  return tierId;
+}
+
+export function formatServiceTierShortName(
+  tierId: string,
+  tiers?: readonly ModelServiceTier[],
+  isEn = false,
+): string {
+  const map = isEn ? serviceTierShortNamesEn : serviceTierShortNames;
+  const known = map[knownServiceTierKey(tierId)];
+  if (known) return known;
+  return formatServiceTierName(tierId, tiers, isEn);
 }
 
 /**

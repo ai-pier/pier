@@ -127,6 +127,7 @@ export function TranscriptSubmissions({
             outgoing,
             at,
             status,
+            reconcilePhase,
             unlinked,
             cancelSend,
             restoreToComposer,
@@ -143,9 +144,24 @@ export function TranscriptSubmissions({
               removable={false}
             />
           ) : undefined;
+          const phaseNote =
+            reconcilePhase === 'awaiting-record'
+              ? isEn
+                ? 'Inserted into current turn, awaiting session record'
+                : '已插入当前轮，等待会话记录'
+              : reconcilePhase === 'needs-review'
+                ? isEn
+                  ? 'Needs confirmation: not yet matched in session history'
+                  : '需要确认：暂未在会话记录中匹配到该消息'
+                : undefined;
           if (attachmentsOnly)
             return (
-              <div data-pier-ui="" key={outgoing.requestId} data-testid="submission-attachments">
+              <div
+                data-pier-ui=""
+                key={outgoing.requestId}
+                data-testid="submission-attachments"
+                data-reconcile-phase={reconcilePhase}
+              >
                 {attachments}
                 <div className="flow-submission-status">
                   <span role="status">
@@ -153,9 +169,13 @@ export function TranscriptSubmissions({
                       ? isEn
                         ? 'Images sent, not yet matched in transcript'
                         : '图片已发送，暂未同步到对话记录'
-                      : isEn
-                        ? 'Images sent, syncing…'
-                        : '图片已发送，同步中…'}
+                      : reconcilePhase === 'needs-review'
+                        ? isEn
+                          ? 'Images sent, needs confirmation'
+                          : '图片已发送，需要确认同步状态'
+                        : isEn
+                          ? 'Images sent, syncing…'
+                          : '图片已发送，同步中…'}
                   </span>
                   {removeCopy && (
                     <div className="flow-submission-actions">
@@ -178,40 +198,54 @@ export function TranscriptSubmissions({
               </div>
             );
           return (
-            <SubmissionPreview
+            <div
               key={outgoing.requestId}
-              requestId={outgoing.requestId}
-              text={outgoing.text}
-              at={formatSubmissionTimestamp(at)}
-              accepted={status === 'success'}
-              pendingHint={
-                status === 'pending' &&
-                outgoing.delivery?.mode === 'steer' &&
-                typeof at === 'number' &&
-                Number.isFinite(at) &&
-                now - at >= LONG_STEER_WAIT_HINT_MS
-                  ? formatLongSteerPendingHint(isEn)
-                  : undefined
-              }
-              locale={locale}
-              mentions={outgoing.mentions?.map((m) => ({
-                sessionId: m.sessionId,
-                title: m.title || m.sessionId,
-                agent: m.agent,
-                deviceName: m.deviceName,
-                cwd: m.cwd,
-              }))}
-              onOpenMention={onOpenMention}
-              attachments={attachments}
-              unlinked={unlinked}
-              onCancelSend={cancelSend}
-              onRestoreToComposer={restoreToComposer}
-              onRemoveCopy={removeCopy}
-              onInterrupt={
-                allowInterrupt && index === lastAcceptedIndex ? interrupt.trigger : undefined
-              }
-              interruptState={interrupt.state}
-            />
+              data-reconcile-phase={reconcilePhase}
+              data-request-id={outgoing.requestId}
+            >
+              <SubmissionPreview
+                requestId={outgoing.requestId}
+                text={outgoing.text}
+                at={formatSubmissionTimestamp(at)}
+                accepted={status === 'success'}
+                pendingHint={
+                  status === 'pending' &&
+                  outgoing.delivery?.mode === 'steer' &&
+                  typeof at === 'number' &&
+                  Number.isFinite(at) &&
+                  now - at >= LONG_STEER_WAIT_HINT_MS
+                    ? formatLongSteerPendingHint(isEn)
+                    : undefined
+                }
+                locale={locale}
+                mentions={outgoing.mentions?.map((m) => ({
+                  sessionId: m.sessionId,
+                  title: m.title || m.sessionId,
+                  agent: m.agent,
+                  deviceName: m.deviceName,
+                  cwd: m.cwd,
+                }))}
+                onOpenMention={onOpenMention}
+                attachments={attachments}
+                unlinked={unlinked}
+                onCancelSend={cancelSend}
+                onRestoreToComposer={restoreToComposer}
+                onRemoveCopy={removeCopy}
+                onInterrupt={
+                  allowInterrupt && index === lastAcceptedIndex ? interrupt.trigger : undefined
+                }
+                interruptState={interrupt.state}
+              />
+              {phaseNote && (
+                <div
+                  className="flow-submission-status"
+                  role="status"
+                  data-testid={`submission-phase-${reconcilePhase}`}
+                >
+                  <span>{phaseNote}</span>
+                </div>
+              )}
+            </div>
           );
         },
       )}

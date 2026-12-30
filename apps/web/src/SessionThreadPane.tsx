@@ -298,7 +298,11 @@ export function SessionThreadPane({
         />
       )}
       {current && transcript ? (
-        <SubmissionHandoff detail={transcript} key={'submission-' + selected}>
+        <SubmissionHandoff
+          detail={transcript}
+          detailUpdatedAt={detail.dataUpdatedAt}
+          key={'submission-' + selected}
+        >
           {(submissionView) => (
             <>
               <SessionCards

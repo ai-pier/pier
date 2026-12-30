@@ -87,8 +87,42 @@ function isNonPublicIpv4(octets: readonly [number, number, number, number]): boo
   return false;
 }
 
+function isBlockedSameOriginIpv4(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
 /**
- * Strict non-public / reserved host & IP check used for remote HTTPS tarball
+ * Same-origin HTTPS tarball host/IP check: permits enterprise private registries
+ * resolving to RFC1918 / CGNAT / ULA addresses while still blocking cloud metadata,
+ * link-local, loopback, unspecified, multicast, and mapped IPv6 encodings thereof.
+ */
+export function isBlockedSameOriginTarballHost(hostname: string): boolean {
+  const lower = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '');
+  if (isBlockedMetadataOrLinkLocalHost(lower) || isLoopbackHost(lower)) return true;
+  if (lower.startsWith('::ffff:')) {
+    const mapped = extractMappedIpv4Octets(lower);
+    return !mapped || isBlockedSameOriginIpv4(mapped);
+  }
+  const v4 = parseIpv4Octets(lower);
+  if (v4) return isBlockedSameOriginIpv4(v4);
+  if (isIP(lower) === 6) {
+    if (/^(?:0+:){7}0*1?$/.test(lower)) return true;
+    if (/^fe[89ab][0-9a-f]:/.test(lower)) return true; // fe80::/10 link-local
+    if (/^ff[0-9a-f]{2}:/.test(lower)) return true; // ff00::/8 multicast
+  }
+  return false;
+}
+
+/**
+ * Strict non-public / reserved host & IP check used for cross-origin HTTPS tarball
  * preflight URLs and redirect hops (blocks cloud metadata, link-local, loopback,
  * RFC1918 private, CGNAT, ULA, and all IPv4-mapped IPv6 encodings).
  */
@@ -158,9 +192,11 @@ export async function assertSafeRegistryUrlResolved(
 /**
  * Validate a tarball URL or redirect hop for auto-update preflight:
  * - Loopback registries enforce strict same-origin (preventing local port hopping).
- * - Remote HTTPS registries permit same-origin or external HTTPS CDN hosts, while
- *   blocking any protocol downgrade (`http:`), embedded credentials, and any
- *   loopback / RFC1918 / link-local / metadata IP (literal or DNS-resolved).
+ * - Same-origin HTTPS tarball URLs on a configured private registry permit
+ *   RFC1918 / CGNAT / ULA private IPs while still blocking protocol downgrades,
+ *   embedded credentials, loopback, cloud metadata, and link-local addresses.
+ * - Any cross-origin tarball URL or redirect hop strictly blocks all non-public
+ *   and reserved hosts/IPs (including RFC1918 / CGNAT / ULA) via `isNonPublicOrReservedHost`.
  */
 export async function assertSafeTarballUrl(
   raw: string,
@@ -192,8 +228,10 @@ export async function assertSafeTarballUrl(
       `Insecure non-HTTPS tarball URL rejected for ${options.packageName}: ${parsed.origin}`,
     );
   }
+  const isSameOrigin = parsed.origin === options.registryOrigin;
+  const isBlockedHost = isSameOrigin ? isBlockedSameOriginTarballHost : isNonPublicOrReservedHost;
   const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (isNonPublicOrReservedHost(bareHost)) {
+  if (isBlockedHost(bareHost)) {
     throw new TarballSecurityError(
       `Unsafe tarball host rejected for ${options.packageName}: ${parsed.hostname}`,
     );
@@ -204,7 +242,7 @@ export async function assertSafeTarballUrl(
       ((host, opts) => dnsLookup(host, { all: true, verbatim: opts.verbatim }));
     const records = await lookupFn(bareHost, { all: true, verbatim: true });
     for (const record of records) {
-      if (isNonPublicOrReservedHost(record.address)) {
+      if (isBlockedHost(record.address)) {
         throw new TarballSecurityError(
           `Unsafe tarball DNS resolution rejected for ${bareHost}: ${record.address}`,
         );

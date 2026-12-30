@@ -36,6 +36,7 @@ import {
   effortNames,
   effortNamesEn,
   formatServiceTierName,
+  formatServiceTierShortName,
   resolveCatalogEffortState,
   resolveCatalogServiceTierState,
   sanitizeModelSettingsForCatalog,
@@ -273,6 +274,9 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   const serviceTierLabel = serviceTier
     ? formatServiceTierName(serviceTier, selectedModel?.serviceTiers, isEn)
     : undefined;
+  const serviceTierShortLabel = serviceTier
+    ? formatServiceTierShortName(serviceTier, selectedModel?.serviceTiers, isEn)
+    : undefined;
 
   const effectivePermissionId = permissionMode ?? modelCurrent?.permissionMode;
   const hasSwitchablePermissions =
@@ -367,7 +371,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
         modelConfigurable={modelConfigurable}
         modelDisabled={modelDisabled}
         effortLabel={effortLabel}
-        serviceTierLabel={serviceTierLabel}
+        serviceTierLabel={serviceTierShortLabel}
         permissionLabel={permissionLabel}
         isElevatedPermission={isElevatedPermission}
         isEn={isEn}

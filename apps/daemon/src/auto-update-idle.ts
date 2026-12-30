@@ -13,6 +13,7 @@ import {
 } from './auto-update-config.ts';
 import type { AutoUpdateDeferInput } from './auto-update-countdown.ts';
 import {
+  dedupeErrorMessages,
   isSafeAutoUpdateVersion,
   type checkForUpdates,
   type CheckUpdatesResult,
@@ -149,7 +150,8 @@ export function buildSkippedAdditionsForFailure(
 }
 
 export function persistCheckOutcome(stateDir: string, result: CheckUpdatesResult): AutoUpdateState {
-  const partialError = result.errors.length > 0 ? result.errors.join('; ').slice(0, 512) : null;
+  const uniqueErrors = dedupeErrorMessages(result.errors);
+  const partialError = uniqueErrors.length > 0 ? uniqueErrors.join('; ').slice(0, 512) : null;
   return updateAutoUpdateRuntimeState(stateDir, (latest) => {
     const filteredExtensions = latest.includeExtensions ? result.pendingExtensions : [];
     const hasEffectiveUpdate = result.cliUpdateAvailable || filteredExtensions.length > 0;
