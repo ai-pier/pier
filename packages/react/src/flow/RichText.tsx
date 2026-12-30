@@ -16,6 +16,7 @@ import { HighlightedCode } from './HighlightedCode.tsx';
 import { assistantBlocks } from './rich-content/blocks.ts';
 import { splitChunks } from './rich-content/chunks.ts';
 import { repairStreamingMarkdown } from './rich-content/repair.ts';
+import { remarkSafeHtml } from './rich-content/safe-html.ts';
 import { useThrottledText } from './rich-content/throttle.ts';
 import { HtmlPreview } from './HtmlPreview.tsx';
 import { CompatibleCard } from './Cards.tsx';
@@ -95,8 +96,8 @@ function remarkBareFileLinks() {
   };
 }
 
-const extraRemarkPlugins = [remarkBareFileLinks];
-const remarkPlugins = [remarkGfm, remarkBareFileLinks];
+const extraRemarkPlugins = [remarkSafeHtml, remarkBareFileLinks];
+const remarkPlugins = [remarkGfm, remarkSafeHtml, remarkBareFileLinks];
 const MathMarkdown = lazy(() => import('./MathMarkdown.tsx'));
 
 function richTextUrlTransform(value: string): string {
