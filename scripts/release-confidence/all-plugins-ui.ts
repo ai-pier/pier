@@ -45,13 +45,21 @@ async function openWorkspaceViewDesktop(
     return;
   }
   const moreTrigger = page.getByTestId('nav-more-views-trigger');
-  await moreTrigger.waitFor({ state: 'visible', timeout: 10_000 });
+  await directTab.or(moreTrigger).first().waitFor({ state: 'visible', timeout: 15_000 });
+  if ((await directTab.count()) > 0 && (await directTab.first().isVisible())) {
+    await directTab.first().click();
+    return;
+  }
   await moreTrigger.click();
   const menuItem = page.locator(
     `[data-testid="nav-more-views-menu"] button[data-plugin="${pluginId}"][data-workspace-view-tab="${viewTabId}"]`,
   );
-  await menuItem.waitFor({ state: 'visible', timeout: 10_000 });
-  await menuItem.click();
+  await directTab.or(menuItem).first().waitFor({ state: 'visible', timeout: 15_000 });
+  if ((await menuItem.count()) > 0 && (await menuItem.first().isVisible())) {
+    await menuItem.first().click();
+    return;
+  }
+  await directTab.first().click();
 }
 
 async function openSidePanePluginDesktop(page: Page, pluginId: string): Promise<void> {
@@ -261,7 +269,7 @@ async function verifyMobileViewportSweep(
 
     const openMobileView = async (pluginId: string, viewTabId: string) => {
       const directTab = page.locator(
-        `button[data-plugin="${pluginId}"][data-workspace-view-tab="${viewTabId}"]`,
+        `[data-testid="mobile-tabbar"] button[data-plugin="${pluginId}"][data-workspace-view-tab="${viewTabId}"]`,
       );
       if ((await directTab.count()) > 0 && (await directTab.first().isVisible())) {
         await directTab.first().click();
@@ -271,8 +279,14 @@ async function verifyMobileViewportSweep(
       const moreRow = page.locator(
         `[data-testid="mobile-more-page"] button[data-plugin="${pluginId}"][data-workspace-view-tab="${viewTabId}"]`,
       );
-      await moreRow.waitFor({ state: 'visible', timeout: 10_000 });
-      await moreRow.click();
+      // Oversized plugins (e.g. world > 1.5 MB) load asynchronously in deferredWave and may
+      // mount into either the primary mobile tab bar or the More overflow list once registered.
+      await directTab.or(moreRow).first().waitFor({ state: 'visible', timeout: 15_000 });
+      if ((await moreRow.count()) > 0 && (await moreRow.first().isVisible())) {
+        await moreRow.first().click();
+        return;
+      }
+      await directTab.first().click();
     };
 
     for (const item of [

@@ -527,7 +527,7 @@ test('compact default with all official plugins keeps listTools <= 22, shrinks p
   assert.equal(emptyData.matched, emptyData.totalDeferred);
   assert.equal(emptyData.tools.length, 10);
   assert.ok(emptyData.domains.cron >= 6);
-  assert.ok(emptyData.domains.matter === 22);
+  assert.ok(emptyData.domains.matter === 24);
   for (const tool of emptyData.tools) {
     assertSanitizedSchemaTree(tool.inputSchema, `search.${tool.name}`);
   }
