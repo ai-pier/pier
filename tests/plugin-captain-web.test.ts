@@ -441,6 +441,34 @@ test(
     await desktop.getByTestId('captain-choice-card').waitFor();
     await desktop.getByTestId('captain-route-receipt').first().waitFor();
 
+    // Verify first-turn <pier-captain> XML envelope is stripped cleanly inside Captain's embedded thread
+    await desktop.waitForFunction(
+      () => {
+        const convo = document.querySelector('[data-testid="captain-conversation"]');
+        return Boolean(convo && convo.querySelector('[data-role="user"]'));
+      },
+      undefined,
+      { timeout: 10_000 },
+    );
+    const envelopeCheck = await desktop.evaluate(() => {
+      const convo = document.querySelector('[data-testid="captain-conversation"]');
+      const text = convo?.textContent ?? '';
+      return {
+        hasRawOpenTag: text.includes('<pier-captain>'),
+        hasRawCloseTag: text.includes('</pier-captain>'),
+        hasRawProtocolBody: text.includes('captain_candidates'),
+        hasCaptainPill: text.includes('Captain'),
+      };
+    });
+    assert.equal(envelopeCheck.hasRawOpenTag, false, 'Raw <pier-captain> tag must be stripped');
+    assert.equal(envelopeCheck.hasRawCloseTag, false, 'Raw </pier-captain> tag must be stripped');
+    assert.equal(
+      envelopeCheck.hasRawProtocolBody,
+      false,
+      'Raw Captain role pointer body must not leak into user bubble',
+    );
+    assert.equal(envelopeCheck.hasCaptainPill, true, 'Captain pill should render cleanly');
+
     // Verify Markdown rendered semantically (no raw ** or `)
     const markdownCheck = await desktop.evaluate(() => {
       const blocks = [...document.querySelectorAll('[data-testid="captain-pending-markdown"]')];

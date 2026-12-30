@@ -498,6 +498,8 @@ export interface PierWebPluginHost {
     includeUnavailable?: boolean;
   }): readonly PierRegisteredCommand[];
   registerBubbleTransformer(fn: (text: string) => BubblePresentation): () => void;
+  /** Run all registered bubble transformers on raw user message text. Optional for backward compatibility with older Web hosts. */
+  transformBubble?(text: string): BubblePresentation;
   registerMentionRanker(
     fn: (context: {
       excludeSessionId?: string;

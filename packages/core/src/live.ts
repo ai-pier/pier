@@ -24,8 +24,9 @@ function isWorkingActivity(state: Detail['session']['activity']['state'] | undef
   return state === 'running' || state === 'waiting-input' || state === 'waiting-approval';
 }
 
-export type LiveHistoryInput = Pick<Detail, 'messages' | 'turns'> &
-  Partial<Pick<Detail, 'session'>>;
+export type LiveHistoryInput = Pick<Detail, 'messages' | 'turns'> & {
+  session?: { readonly activity?: Pick<Detail['session']['activity'], 'state'> };
+};
 
 export type LivePreviewKey = Pick<LiveMessage, 'anchor' | 'sourceMessageId' | 'turnId' | 'at'> &
   Partial<Pick<LiveMessage, 'text' | 'streamInterrupted'>>;
@@ -75,7 +76,7 @@ export function liveHistory({ messages, turns, session }: LiveHistoryInput) {
       }
     }
   }
-  const isIdle = session?.activity.state === 'idle' && !hasRunningTurn;
+  const isIdle = session?.activity?.state === 'idle' && !hasRunningTurn;
   const latestAssistantTexts = new Set<string>();
   if (isIdle) {
     for (const [index, message] of messages.entries()) {

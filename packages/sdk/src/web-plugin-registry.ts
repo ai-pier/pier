@@ -92,6 +92,17 @@ export function createPluginRegistry(
   const eventHub = createWebPluginEventHub();
   let sequence = 0;
 
+  function transform(raw: string): BubblePresentation {
+    let text = raw;
+    const pills: NonNullable<BubblePresentation['pills']> = [];
+    for (const fn of transformers) {
+      const result = fn(text);
+      text = result.text;
+      if (result.pills) pills.push(...result.pills);
+    }
+    return { text, pills };
+  }
+
   function registerPluginCommand(pluginId: string, command: PierWebCommand) {
     const scope = scopes.get(pluginId);
     if (!scope) throw new Error('Plugin scope closed');
@@ -338,6 +349,7 @@ export function createPluginRegistry(
       getRegisteredCommands,
       registerBubbleTransformer: (fn) =>
         add(transformers, (text) => scope.guard('transform', () => fn(text)) ?? { text }),
+      transformBubble: transform,
       registerSidebarPartitioner: (fn) =>
         add(
           partitioners,
@@ -437,16 +449,7 @@ export function createPluginRegistry(
       getSidePaneTab(key: string) {
         return [...sidePaneTabs].find((entry) => entry.key === key || entry.tab.id === key);
       },
-      transform(raw: string): BubblePresentation {
-        let text = raw;
-        const pills: NonNullable<BubblePresentation['pills']> = [];
-        for (const fn of transformers) {
-          const result = fn(text);
-          text = result.text;
-          if (result.pills) pills.push(...result.pills);
-        }
-        return { text, pills };
-      },
+      transform,
       ranks(context: Parameters<Callback<'registerMentionRanker'>>[0]) {
         const ranks = new Map<string, MentionRank>();
         for (const fn of rankers)

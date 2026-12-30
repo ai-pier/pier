@@ -1,4 +1,5 @@
 export {
+  BubbleTransformer,
   PierSessionEmbed,
   PierSessionOverlay,
   RichText,

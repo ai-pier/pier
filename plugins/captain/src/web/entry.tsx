@@ -1,12 +1,24 @@
 import { createRoot } from 'react-dom/client';
 import type {
+  BubblePresentation,
   PierWebPluginHost,
   PierWebState,
   PierWorkspaceViewContext,
 } from '@ai-pier/core/plugin';
 import type { CaptainStatusResponse } from '../model.ts';
 import { CaptainView } from './CaptainView.tsx';
-import type { PierSessionEmbedClient } from './pier-react.ts';
+import { BubbleTransformer, type PierSessionEmbedClient } from './pier-react.ts';
+
+const CAPTAIN_ENVELOPE_RE = /<pier-captain\b[^>]*>[\s\S]*?<\/pier-captain>/gi;
+
+export function transformCaptainBubble(text: string): BubblePresentation {
+  if (!/<pier-captain\b[^>]*>/i.test(text)) return { text };
+  const cleaned = text.replace(CAPTAIN_ENVELOPE_RE, '').trim();
+  return {
+    text: cleaned,
+    pills: [{ label: 'Captain', tone: 'muted' }],
+  };
+}
 
 export function register(host: PierWebPluginHost): () => void {
   let pendingCount = 0;
@@ -62,6 +74,8 @@ export function register(host: PierWebPluginHost): () => void {
       }
     });
 
+  const unregisterBubbleTransformer = host.registerBubbleTransformer(transformCaptainBubble);
+
   const unregisterView = host.registerWorkspaceView({
     id: 'captain',
     title: { zh: '船长', en: 'Captain' },
@@ -96,24 +110,28 @@ export function register(host: PierWebPluginHost): () => void {
       };
 
       const hasHostPreview = Boolean(initialCtx.previewSession ?? host.previewSession);
+      const bubbleTransform = (raw: string): BubblePresentation =>
+        host.transformBubble ? host.transformBubble(raw) : transformCaptainBubble(raw);
 
       const render = () => {
         if (disposed) return;
         root.render(
-          <CaptainView
-            client={currentCtx.client}
-            sdkClient={sdkClient}
-            locale={currentCtx.locale}
-            theme={currentCtx.theme}
-            sessions={currentState.sessions}
-            runtimes={currentState.runtimes}
-            principalRole={currentState.principalRole}
-            onPreviewSession={hasHostPreview ? stablePreview : undefined}
-            pushOverlayLayer={currentCtx.pushOverlayLayer}
-            onEvent={currentCtx.onEvent ?? host.onEvent}
-            onPluginEvent={currentCtx.onPluginEvent ?? host.onPluginEvent}
-            onPendingCountChange={updateBadge}
-          />,
+          <BubbleTransformer.Provider value={bubbleTransform}>
+            <CaptainView
+              client={currentCtx.client}
+              sdkClient={sdkClient}
+              locale={currentCtx.locale}
+              theme={currentCtx.theme}
+              sessions={currentState.sessions}
+              runtimes={currentState.runtimes}
+              principalRole={currentState.principalRole}
+              onPreviewSession={hasHostPreview ? stablePreview : undefined}
+              pushOverlayLayer={currentCtx.pushOverlayLayer}
+              onEvent={currentCtx.onEvent ?? host.onEvent}
+              onPluginEvent={currentCtx.onPluginEvent ?? host.onPluginEvent}
+              onPendingCountChange={updateBadge}
+            />
+          </BubbleTransformer.Provider>,
         );
       };
 
@@ -138,15 +156,6 @@ export function register(host: PierWebPluginHost): () => void {
         },
       };
     },
-  });
-
-  const unregisterBubbleTransformer = host.registerBubbleTransformer((text) => {
-    if (!text.includes('<pier-captain>')) return { text };
-    const cleaned = text.replace(/<pier-captain>[\s\S]*?<\/pier-captain>/g, '').trim();
-    return {
-      text: cleaned || '船长初始化',
-      pills: [{ label: 'Captain', tone: 'muted' }],
-    };
   });
 
   const unregisterCommand = host.registerCommand({
