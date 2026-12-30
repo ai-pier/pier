@@ -10,6 +10,7 @@ import {
   type SessionMcpScope,
 } from '@ai-pier/core';
 import { currentSessionMcpScope, runtimeSourcePrefix, type Binding } from '@ai-pier/core/service';
+import { primeMessageDigest } from './mark-baseline-cache.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { resolveRuntimeEntriesResilient, splitRuntimeEntries } from './runtimes.ts';
 import type { JournalStorage } from './storage/types.ts';
@@ -148,6 +149,23 @@ export function createBrokerProxy(
         for (const item of result.bindings ?? []) metadata.set(item.nativeId, item);
         if (method === 'list' && typeof args[0] === 'function')
           for (const issue of result.issues ?? []) args[0](deserializePierError(issue));
+        if (
+          (method === 'readObserved' || method === 'read') &&
+          Array.isArray(result.messageDigests) &&
+          result.messageDigests.length > 0
+        ) {
+          const messages =
+            method === 'readObserved'
+              ? (result.value as { detail?: { messages?: unknown[] } } | null | undefined)?.detail
+                  ?.messages
+              : (result.value as { messages?: unknown[] } | null | undefined)?.messages;
+          if (Array.isArray(messages) && messages.length === result.messageDigests.length) {
+            for (let i = 0; i < messages.length; i += 1) {
+              const digest = result.messageDigests[i];
+              if (typeof digest === 'string') primeMessageDigest(messages[i], digest);
+            }
+          }
+        }
         return method === 'readImage' ? decodeBrokerImage(result.value as string) : result.value;
       },
     });

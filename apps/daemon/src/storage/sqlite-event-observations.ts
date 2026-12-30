@@ -42,6 +42,10 @@ import {
   type StoredSqliteObservedSession as StoredSession,
 } from './sqlite-event-upsert.ts';
 import { runIncrementalEventVacuum } from './sqlite-event-vacuum.ts';
+import {
+  loadOversizedScopedBaseline,
+  removeUnconsumedOversizedMarks,
+} from './sqlite-oversized-marks.ts';
 
 export class SqliteEventObservations {
   private readonly db: DatabaseSync;
@@ -53,9 +57,17 @@ export class SqliteEventObservations {
   private maintainingMarks = false;
   private markMaintenanceTimer?: ReturnType<typeof setInterval>;
   private markInitialPruneTimer?: ReturnType<typeof setTimeout>;
-  // These statements are reused across catalog scans and detail writes.
-  private catalogPayloadStmt?: StatementSync;
-  private observedUpsertStmt?: StatementSync;
+  // Prepared statements reused across hot catalog and detail observation paths.
+  private readonly stmts = new Map<string, StatementSync>();
+
+  private stmt(sql: string): StatementSync {
+    let cached = this.stmts.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.stmts.set(sql, cached);
+    }
+    return cached;
+  }
 
   constructor(
     db: DatabaseSync,
@@ -119,6 +131,7 @@ export class SqliteEventObservations {
     this.closed = true;
     if (this.markInitialPruneTimer) clearTimeout(this.markInitialPruneTimer);
     if (this.markMaintenanceTimer) clearInterval(this.markMaintenanceTimer);
+    this.stmts.clear();
   }
 
   queueNative(id: string, fact: NativeTransition) {
@@ -229,18 +242,15 @@ export class SqliteEventObservations {
     };
   }
   private readStoredPayload(id: string): unknown {
-    return this.db.prepare('SELECT payload FROM local_catalog WHERE id=?').get(id)?.payload;
+    return this.stmt('SELECT payload FROM local_catalog WHERE id=?').get(id)?.payload;
   }
   private saveSummary(session: Session) {
     this.context.assertPublication(session.id);
     if (!this.context.visible(session.id, session.cwd)) return 0;
-    const stmt =
-      this.catalogPayloadStmt ??
-      (this.catalogPayloadStmt = this.db.prepare(
-        `INSERT INTO local_catalog VALUES(?,?)
+    return this.stmt(
+      `INSERT INTO local_catalog VALUES(?,?)
       ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload`,
-      ));
-    return stmt.run(session.id, JSON.stringify(session)).changes;
+    ).run(session.id, JSON.stringify(session)).changes;
   }
   bumpCatalog() {
     this.db.exec(`INSERT INTO event_settings VALUES('catalog_revision','1')
@@ -340,10 +350,8 @@ export class SqliteEventObservations {
               old.state !== activity.state ||
               (old.wait_signature ?? '') !== waitSig))
         );
-        const observedStmt =
-          this.observedUpsertStmt ??
-          (this.observedUpsertStmt = this.db.prepare(
-            `INSERT INTO observed(id,cwd,agent,summary,state,wait_signature,pending,fresh) VALUES(?,?,?,?,?,?,?,?)
+        const observedStmt = this.stmt(
+          `INSERT INTO observed(id,cwd,agent,summary,state,wait_signature,pending,fresh) VALUES(?,?,?,?,?,?,?,?)
           ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd,summary=excluded.summary,state=excluded.state,
           wait_signature=excluded.wait_signature,
           pending=max(observed.pending,excluded.pending)
@@ -352,7 +360,7 @@ export class SqliteEventObservations {
              OR observed.state IS NOT excluded.state
              OR observed.wait_signature IS NOT excluded.wait_signature
              OR excluded.pending > observed.pending`,
-          ));
+        );
         observedStmt.run(
           s.id,
           s.cwd,
@@ -442,23 +450,30 @@ export class SqliteEventObservations {
     if (old.summary !== signature) this.context.emit(s, { type: 'session.updated' });
   }
   known(id: string) {
-    return !!this.db.prepare('SELECT 1 FROM observed WHERE id=?').get(id);
+    return !!this.stmt('SELECT 1 FROM observed WHERE id=?').get(id);
   }
   pending(): string[] {
-    return this.db
-      .prepare(
-        `SELECT id FROM observed WHERE pending=1
+    return this.stmt(
+      `SELECT id FROM observed WHERE pending=1
         UNION SELECT session FROM history_work JOIN observed ON session=id ORDER BY id`,
-      )
+    )
       .all()
       .map((s) => String(s.id));
   }
-  private loadMarkBaseline(sessionId: string): Map<string, StoredMarkRow> {
+  private loadMarkBaseline(sessionId: string): Map<string, StoredMarkRow> | undefined {
     const cached = this.markBaselines.get(sessionId);
     if (cached) return cached;
-    const rows = this.db
-      .prepare('SELECT id,digest,status,turn_id FROM marks WHERE session=?')
-      .all(sessionId) as unknown as StoredMarkRow[];
+    if (this.markBaselines.isOversized(sessionId)) return undefined;
+    const count = Number(
+      this.stmt('SELECT COUNT(*) AS c FROM marks WHERE session=?').get(sessionId)?.c ?? 0,
+    );
+    if (count > this.markBaselines.maxTotalRows) {
+      this.markBaselines.markOversized(sessionId);
+      return undefined;
+    }
+    const rows = this.stmt('SELECT id,digest,status,turn_id FROM marks WHERE session=?').all(
+      sessionId,
+    ) as unknown as StoredMarkRow[];
     const marks = new Map<string, StoredMarkRow>(rows.map((row) => [String(row.id), row]));
     this.markBaselines.set(sessionId, marks);
     return marks;
@@ -467,9 +482,9 @@ export class SqliteEventObservations {
     const { session, messages, pendingQuestions } = detail;
     const recorded = this.context.transaction(() => {
       this.context.assertPublication(session.id);
-      const observed = this.db
-        .prepare('SELECT * FROM observed WHERE id=?')
-        .get(session.id) as unknown as StoredSession | undefined;
+      const observed = this.stmt('SELECT * FROM observed WHERE id=?').get(session.id) as unknown as
+        | StoredSession
+        | undefined;
       if (!observed) return false;
       // A retention sweep dropped this session's baseline while it was idle.
       // Rebuild silently and emit one coarse reload instead of replaying every
@@ -494,40 +509,50 @@ export class SqliteEventObservations {
       const failedEvent = sessionFailedEmission(detail, priorFailure);
       if (failedEvent) this.context.emit(summarySession, failedEvent);
       const caps = detailCapabilitiesHash(detail);
-      const priorCaps = this.db
-        .prepare('SELECT digest FROM capabilities WHERE session=?')
-        .get(session.id);
+      const priorCaps = this.stmt('SELECT digest FROM capabilities WHERE session=?').get(
+        session.id,
+      );
       if (priorCaps?.digest !== caps) {
         if (priorCaps || pendingQuestions?.length)
           this.context.emit(session, { type: 'session.capabilities' });
-        this.db.prepare('INSERT OR REPLACE INTO capabilities VALUES(?,?)').run(session.id, caps);
+        this.stmt('INSERT OR REPLACE INTO capabilities VALUES(?,?)').run(session.id, caps);
       }
-      const baseline = this.loadMarkBaseline(session.id);
       let readTurnIds: ReadonlySet<string> | null = null;
       let coverageTurnIds: ReadonlySet<string> | null = null;
       if (history) {
         const ids = validateHistoryCoverage(messages, history, work);
         readTurnIds = new Set(history.readTurns.map((id) => String(id)));
         coverageTurnIds = new Set(ids.map((id) => String(id)));
-        this.db
-          .prepare(
-            `INSERT INTO history_checkpoints VALUES(?,?) ON CONFLICT(session) DO UPDATE SET turns=excluded.turns
+        this.stmt(
+          `INSERT INTO history_checkpoints VALUES(?,?) ON CONFLICT(session) DO UPDATE SET turns=excluded.turns
           WHERE turns<>excluded.turns`,
-          )
-          .run(session.id, JSON.stringify(history.turns));
+        ).run(session.id, JSON.stringify(history.turns));
       } else {
-        this.db.prepare('DELETE FROM history_checkpoints WHERE session=?').run(session.id);
+        this.stmt('DELETE FROM history_checkpoints WHERE session=?').run(session.id);
       }
+      const cachedBaseline = this.loadMarkBaseline(session.id);
+      const oversizedLoad = cachedBaseline
+        ? undefined
+        : loadOversizedScopedBaseline(
+            (sql) => this.stmt(sql),
+            session.id,
+            messages,
+            readTurnIds,
+            coverageTurnIds,
+          );
+      const baseline = cachedBaseline ?? oversizedLoad!.baseline;
       const inHistoryScope = (row: StoredMarkRow): boolean =>
         !history || markInHistoryScope(row, readTurnIds!, coverageTurnIds!);
       const announce = !!(observed.seen || observed.fresh);
-      const save = this.db.prepare(
+      const save = this.stmt(
         'INSERT OR REPLACE INTO marks(session,id,digest,status,turn_id) VALUES(?,?,?,?,?)',
       );
-      const deleteMark = this.db.prepare('DELETE FROM marks WHERE session=? AND id=?');
+      const deleteMark = this.stmt('DELETE FROM marks WHERE session=? AND id=?');
       // Consumed ids mirror the old `old.delete(m.id)` pass so duplicate ids in
       // one observation keep the prior first-seen semantics.
       const consumedMessageIds = new Set<string>();
+      let baselineSizeMutated = false;
+      let addedCount = 0;
       const persistMark = (
         id: string,
         digest: string,
@@ -535,6 +560,10 @@ export class SqliteEventObservations {
         turnId: string | null,
       ) => {
         save.run(session.id, id, digest, status, turnId);
+        if (!baseline.has(id)) {
+          baselineSizeMutated = true;
+          addedCount += 1;
+        }
         baseline.set(id, { id, digest, status, turn_id: turnId });
       };
       for (const m of messages) {
@@ -572,23 +601,55 @@ export class SqliteEventObservations {
         }
         persistMark(id, digest, tool?.status ?? null, turnId);
       }
-      for (const [id, row] of baseline) {
-        if (consumedMessageIds.has(id) || !inHistoryScope(row)) continue;
-        if (!coarseResync)
-          this.context.emit(session, {
-            type: 'message.removed',
-            messageId: id,
-            ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
-          });
-        deleteMark.run(session.id, id);
-        baseline.delete(id);
+      if (!oversizedLoad || oversizedLoad.fullScopeLoaded) {
+        for (const [id, row] of baseline) {
+          if (consumedMessageIds.has(id) || !inHistoryScope(row)) continue;
+          if (!coarseResync)
+            this.context.emit(session, {
+              type: 'message.removed',
+              messageId: id,
+              ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
+            });
+          deleteMark.run(session.id, id);
+          baseline.delete(id);
+          baselineSizeMutated = true;
+        }
+      } else if (oversizedLoad.matchedExistingCount < oversizedLoad.dbRowCountBefore) {
+        const removed = removeUnconsumedOversizedMarks(
+          (sql) => this.stmt(sql),
+          session.id,
+          consumedMessageIds,
+          (id, turnId) => {
+            if (!coarseResync)
+              this.context.emit(session, {
+                type: 'message.removed',
+                messageId: id,
+                ...(typeof turnId === 'string' && { turnId }),
+              });
+          },
+        );
+        if (
+          oversizedLoad.dbRowCountBefore - removed + addedCount <=
+          this.markBaselines.maxTotalRows
+        ) {
+          this.markBaselines.delete(session.id);
+        }
+      }
+      if (cachedBaseline && baselineSizeMutated) {
+        this.markBaselines.set(session.id, baseline);
+      } else if (
+        oversizedLoad?.fullScopeLoaded &&
+        !history &&
+        baseline.size <= this.markBaselines.maxTotalRows
+      ) {
+        this.markBaselines.set(session.id, baseline);
       }
       const orderChanged = history?.turns.some(
         ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,
       );
       if (coarseResync || !observed.seen || work?.rewritten || orderChanged)
         this.context.emit(session, { type: 'transcript.changed' });
-      const consumed = this.db.prepare(
+      const consumed = this.stmt(
         'DELETE FROM history_work WHERE session=? AND turn_id=? AND revision=?',
       );
       for (const { turnId, revision } of work?.pending ?? [])

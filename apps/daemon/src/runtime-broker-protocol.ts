@@ -391,6 +391,8 @@ export interface BrokerCallResult {
   issues?: WireError[];
   bindings?: { nativeId: string; access?: PierMcpAccess; provider?: string }[];
   capabilities?: Pick<BrokerBinding, 'adapter' | 'methods'>;
+  /** Parallel SHA-256 digests for `read` / `readObserved` messages computed from cached broker objects. */
+  messageDigests?: string[];
 }
 
 export interface BrokerRuntimeFailure {

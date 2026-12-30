@@ -1,7 +1,11 @@
 import { decodeXML, escapeUTF8 } from 'entities';
+import {
+  peerMessageReplyModes,
+  peerSessionIdPattern,
+  type PeerMessageReplyMode,
+} from './mcp-contracts.ts';
+export { peerMessageReplyModes, peerSessionIdPattern, type PeerMessageReplyMode };
 
-export const peerMessageReplyModes = ['send-back', 'caller-waits', 'none'] as const;
-export type PeerMessageReplyMode = (typeof peerMessageReplyModes)[number];
 export interface PeerMessageMeta {
   fromSessionId?: string;
   fromTitle?: string;
@@ -10,7 +14,6 @@ export interface PeerMessageMeta {
   replyMode?: PeerMessageReplyMode;
 }
 
-export const peerSessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const limits = { fromSessionId: 200, fromTitle: 160, fromAgent: 24, fromDevice: 128 };
 const fields = Object.keys(limits) as (keyof typeof limits)[];
 const reserved = /<pier-(?:peer-message|[a-z0-9-]+-events)(?=[\s/>])/;

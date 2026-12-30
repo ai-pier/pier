@@ -19,6 +19,7 @@
     "./timeline": "./src/timeline.ts",
     "./live": "./src/live.ts",
     "./local": "./src/local.ts",
+    "./mcp-contracts": "./src/mcp-contracts.ts",
     "./runtime": "./src/runtime.ts",
     "./agent-view": "./src/agent-view.ts",
     "./plugin": "./src/plugin.ts",

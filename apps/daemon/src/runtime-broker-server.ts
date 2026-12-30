@@ -177,6 +177,7 @@ function describe(
 
 import { isDurableBrokerEvent } from './runtime-broker-ack.ts';
 import { eventBuffer } from './runtime-broker-event-buffer.ts';
+import { computeMessageDigest } from './mark-baseline-cache.ts';
 export { eventBuffer } from './runtime-broker-event-buffer.ts';
 
 /**
@@ -719,6 +720,15 @@ async function startBroker({
       value: method === 'readImage' ? encodeBrokerImage(value as Uint8Array) : value,
     };
     if (issues.length) result.issues = issues;
+    if (method === 'readObserved' || method === 'read') {
+      const messages =
+        method === 'readObserved'
+          ? (value as { detail?: { messages?: unknown[] } } | null | undefined)?.detail?.messages
+          : (value as { messages?: unknown[] } | null | undefined)?.messages;
+      if (Array.isArray(messages) && messages.length > 0) {
+        result.messageDigests = messages.map((message) => computeMessageDigest(message));
+      }
+    }
 
     // Synchronous v1 accessors may use the runtime's own store or a different profile name.
     const sessions: NativeSession[] =

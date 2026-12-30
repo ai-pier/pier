@@ -9,6 +9,7 @@ import {
 } from '@ai-pier/core/local';
 import { PierClient } from './client.ts';
 import { PierClientError } from './transport.ts';
+export { PierClient, PierClientError };
 
 /** Authorize a CLI against the daemon on this device using the current user's private state. */
 export function openLocalPier(env: NodeJS.ProcessEnv = process.env): PierClient {

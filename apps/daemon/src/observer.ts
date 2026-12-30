@@ -7,6 +7,7 @@ import {
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { parseRemote } from './device-hub.ts';
+import { LiveTextScopeGate } from './live-text-scope-gate.ts';
 import { persistedBrokerChanges } from './runtime-broker-proxy.ts';
 import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
@@ -30,6 +31,7 @@ export class NativeObserver {
   private closed = false;
   private catalogDue = 0;
   private readonly activeSourceIssues = new Map<string, { agent: string; code: string }>();
+  private readonly liveTextScopeGate: LiveTextScopeGate;
   private readonly store: EventStorage;
   private readonly service: PierService;
   private readonly log: FastifyBaseLogger;
@@ -44,6 +46,12 @@ export class NativeObserver {
     this.service = service;
     this.log = log;
     this.interval = interval;
+    this.liveTextScopeGate = new LiveTextScopeGate({
+      service,
+      log,
+      isClosed: () => this.closed,
+      failureCode,
+    });
     this.store.configureSessionPublicationPolicy?.(
       (id, cwd) => !!parseRemote(id) || this.service.visibleRecord(id, cwd),
       () => this.service.ownershipGeneration,
@@ -143,6 +151,7 @@ export class NativeObserver {
   /** Hint that a local session was just created or updated so the observer publishes it immediately. */
   hintSession(sessionId: string) {
     if (this.closed || !sessionId || parseRemote(sessionId)) return;
+    this.liveTextScopeGate.invalidate(sessionId);
     this.hints.add(sessionId);
     this.createdHints.add(sessionId);
     this.urgentHint = true;
@@ -150,16 +159,19 @@ export class NativeObserver {
     this.schedule(backoff);
   }
   private async recordText(id: string, sample: NativeLiveText) {
+    const resolved = await this.liveTextScopeGate.resolve(id, sample);
+    if (!resolved.ok || this.closed) return;
     try {
-      const source = await this.service.resolveObservedScope(id);
-      if (!this.closed && this.service.visibleRecord(id, source.cwd))
-        await this.store.nativeText(source, sample);
+      if (this.service.visibleRecord(id, resolved.source.cwd)) {
+        await this.store.nativeText(resolved.source, sample);
+      }
     } catch (error) {
-      if (!this.closed)
+      if (!this.closed) {
         this.log.warn(
           { session: id, turn: sample.turnId, item: sample.itemId, code: failureCode(error) },
           'pier.events.live_text_failed',
         );
+      }
     }
   }
   private schedule(delay: number) {
@@ -506,6 +518,7 @@ export class NativeObserver {
   }
   async close() {
     this.closed = true;
+    this.liveTextScopeGate.clear();
     clearTimeout(this.timer);
     clearTimeout(this.hintTimer);
     const stop = await this.observing;

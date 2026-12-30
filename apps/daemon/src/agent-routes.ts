@@ -61,15 +61,23 @@ function decodeCursor(cursor: string, scope: string): SessionMatchPosition {
   throw new PierError('invalid_search_cursor', '分页游标不属于当前设备、来源或检索条件。', 400);
 }
 
-export function writeDiscovery(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  key: string,
-  value: object,
-) {
+export interface SerializedDiscovery {
+  payload: string;
+  etag: string;
+}
+
+export function buildDiscoveryResponse(key: string, value: object): SerializedDiscovery {
   const payload = JSON.stringify(value);
   const revision = hash(key + '/' + payload);
-  const etag = '"' + revision + '"';
+  return { payload, etag: '"' + revision + '"' };
+}
+
+export function writeSerializedDiscovery(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  serialized: SerializedDiscovery,
+) {
+  const { payload, etag } = serialized;
   const rawMatch = req.headers['if-none-match'];
   const matchedToken = rawMatch
     ?.split(',')
@@ -81,6 +89,15 @@ export function writeDiscovery(
   }
   reply.header('ETag', etag);
   return reply.type('application/json; charset=utf-8').send(payload);
+}
+
+export function writeDiscovery(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  key: string,
+  value: object,
+) {
+  return writeSerializedDiscovery(req, reply, buildDiscoveryResponse(key, value));
 }
 
 function stableDiscoveryRow(session: Session) {

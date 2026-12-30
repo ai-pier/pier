@@ -10,24 +10,42 @@ export interface StoredMarkRow {
 }
 
 /**
- * Message snapshots are immutable value DTOs once an adapter publishes them.
- * The active observation path re-diffuses the same cached snapshot on every
- * trailing scan; hashing tens of thousands of large tool bodies (the dominant
- * JSON.stringify + sha256 cost) repeatedly pinned a core. Memoize the digest by
- * object identity so a stable snapshot is hashed once. Adapters that rebuild a
- * fresh projection each read simply miss the memo and behave exactly as before.
+ * Digests explicitly primed from an authoritative producing boundary (the
+ * runtime broker computing from live fields immediately before IPC
+ * serialization) and attached to the freshly deserialized transient message
+ * objects on the Hub side.
+ *
+ * Unprimed objects are NEVER memoized by identity because adapters may reuse
+ * and mutate message objects in place (`text`, `phase`, `presentation.status`).
  */
-const digestByMessage = new WeakMap<object, string>();
+const primedDigestByMessage = new WeakMap<object, string>();
 
+/** Computes the exact SHA-256 digest directly from a message's current live fields. */
+export function computeMessageDigest(message: unknown): string {
+  return eventHash(message);
+}
+
+/**
+ * Returns a primed IPC digest when present on a freshly deserialized message
+ * object, otherwise computes a fresh digest directly from live fields.
+ */
 export function digestMessage(message: unknown): string {
   if (message !== null && typeof message === 'object') {
-    const cached = digestByMessage.get(message);
-    if (cached !== undefined) return cached;
-    const digest = eventHash(message);
-    digestByMessage.set(message, digest);
-    return digest;
+    const primed = primedDigestByMessage.get(message);
+    if (primed !== undefined) return primed;
   }
-  return eventHash(message);
+  return computeMessageDigest(message);
+}
+
+/**
+ * Associates an authoritative digest computed on the producing side (e.g. the
+ * runtime broker before IPC serialization) with a freshly deserialized message
+ * object so the observer avoids redundant JSON.stringify + SHA-256 passes.
+ */
+export function primeMessageDigest(message: unknown, digest: string): void {
+  if (message !== null && typeof message === 'object' && digest) {
+    primedDigestByMessage.set(message, digest);
+  }
 }
 
 /**
@@ -42,6 +60,10 @@ export const MARK_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 export const MARK_TOTAL_HARD_CAP = 250_000;
 export const MARK_MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
 
+export const MARK_BASELINE_MAX_SESSIONS = 32;
+/** Total cached mark rows across all sessions in memory; bounds RSS for large transcripts. */
+export const MARK_BASELINE_MAX_TOTAL_ROWS = 100_000;
+
 /**
  * In-memory baseline of `marks` rows per session.
  *
@@ -51,30 +73,68 @@ export const MARK_MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
  * write-through mutations; session-wide deletes evict the entry.
  */
 export class MarkBaselineCache {
-  private readonly sessions = new LRUCache<string, Map<string, StoredMarkRow>>({
-    max: 32,
-  });
+  readonly maxTotalRows: number;
+  private readonly sessions: LRUCache<string, Map<string, StoredMarkRow>>;
+  private readonly oversized = new Set<string>();
+
+  constructor(options: { maxSessions?: number; maxTotalRows?: number } = {}) {
+    this.maxTotalRows = options.maxTotalRows ?? MARK_BASELINE_MAX_TOTAL_ROWS;
+    this.sessions = new LRUCache<string, Map<string, StoredMarkRow>>({
+      max: options.maxSessions ?? MARK_BASELINE_MAX_SESSIONS,
+      maxSize: this.maxTotalRows,
+      sizeCalculation: (marks) => Math.max(1, marks.size),
+    });
+  }
+
+  get sessionCount(): number {
+    return this.sessions.size;
+  }
+
+  get totalRows(): number {
+    let total = 0;
+    for (const marks of this.sessions.values()) total += marks.size;
+    return total;
+  }
+
+  isOversized(sessionId: string): boolean {
+    return this.oversized.has(sessionId);
+  }
+
+  markOversized(sessionId: string): void {
+    this.sessions.delete(sessionId);
+    this.oversized.add(sessionId);
+  }
 
   get(sessionId: string): Map<string, StoredMarkRow> | undefined {
     return this.sessions.get(sessionId);
   }
 
   set(sessionId: string, marks: Map<string, StoredMarkRow>): void {
+    if (marks.size > this.maxTotalRows) {
+      this.markOversized(sessionId);
+      return;
+    }
+    this.oversized.delete(sessionId);
     this.sessions.set(sessionId, marks);
   }
 
   delete(sessionId: string): void {
     this.sessions.delete(sessionId);
+    this.oversized.delete(sessionId);
   }
 
   deletePrefix(prefix: string): void {
     for (const sessionId of this.sessions.keys()) {
       if (sessionId.startsWith(prefix)) this.sessions.delete(sessionId);
     }
+    for (const sessionId of this.oversized) {
+      if (sessionId.startsWith(prefix)) this.oversized.delete(sessionId);
+    }
   }
 
   clear(): void {
     this.sessions.clear();
+    this.oversized.clear();
   }
 }
 

@@ -12,8 +12,8 @@ import {
   replyImageLimits,
   type PierMcpAccess,
   type PierMcpToolsMode,
-} from '@ai-pier/core';
-import { PierClient } from '@ai-pier/sdk';
+} from '@ai-pier/core/mcp-contracts';
+import { PierClient } from '@ai-pier/sdk/local';
 import {
   META_TOOL_NAMES,
   buildMcpToolCatalog,

@@ -9,10 +9,13 @@ import type { PierService } from '@ai-pier/core/service';
 import type { SessionDirectory } from '../session-directory.ts';
 import type { EventStorage } from './event-types.ts';
 import {
+  classifySearchEvent,
+  createActivityDebounceScheduler,
   createPerSessionCoordinator,
   isLocalSession,
   isRemoteSessionId,
-  isSearchActivityEvent,
+  isTerminalSearchState,
+  isWorkingSearchState,
   loadIndexedCacheFromStorage,
   projectSessionContentMatches,
   sortSessionTimestamp,
@@ -46,8 +49,10 @@ export interface SessionSearchCoordinatorOptions {
   events: EventStorage;
   /** Delay before starting initial background backfill after `start()`. `null` disables auto-start. */
   initialDelayMs?: number | null;
-  /** Per-session debounce window for incremental re-indexing on activity events (default 2000ms). */
+  /** Per-session debounce window for incremental re-indexing on terminal/idle activity events (default 2000ms). */
   debounceMs?: number;
+  /** Throttled re-indexing window for actively running sessions (default 45000ms, never bypasses cache). */
+  runningDebounceMs?: number;
   /** Inter-session cooperative yield delay in ms during background backfill (default 50ms). */
   yieldMs?: number;
   /** Quiet window after a foreground search during which background backfill yields (default 2000ms). */
@@ -79,6 +84,7 @@ export interface SessionSearchCoordinator {
 
 const DEFAULT_INITIAL_DELAY_MS = 2_000;
 const DEFAULT_DEBOUNCE_MS = 2_000;
+const DEFAULT_RUNNING_DEBOUNCE_MS = 45_000;
 const DEFAULT_YIELD_MS = 50;
 const DEFAULT_SEARCH_PRIORITY_WINDOW_MS = 2_000;
 const BACKFILL_RECENT_TURNS = 200;
@@ -97,6 +103,7 @@ export function createSessionSearchCoordinator(
     events,
     initialDelayMs = DEFAULT_INITIAL_DELAY_MS,
     debounceMs = DEFAULT_DEBOUNCE_MS,
+    runningDebounceMs = DEFAULT_RUNNING_DEBOUNCE_MS,
     yieldMs = DEFAULT_YIELD_MS,
     searchPriorityWindowMs = DEFAULT_SEARCH_PRIORITY_WINDOW_MS,
     log,
@@ -112,7 +119,14 @@ export function createSessionSearchCoordinator(
   let startTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribeEvents: (() => void) | undefined;
   let activeBackfill: Promise<SessionSearchBackfillStats> | undefined;
-  const pendingDebounces = new Map<string, ReturnType<typeof setTimeout>>();
+  const activityDebouncer = createActivityDebounceScheduler({
+    debounceMs,
+    runningDebounceMs,
+    isClosed: () => closed,
+    onFire: (id) => {
+      void indexFullLocalSession(id, undefined, { forceCheck: true, bypassCache: false });
+    },
+  });
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
   const activeSleepResolvers = new Set<() => void>();
   const inFlightOps = new Set<Promise<unknown>>();
@@ -267,10 +281,11 @@ export function createSessionSearchCoordinator(
       const readEpoch = perSession.getEpoch(sessionId);
       const persistedMeta = await storage.getIndexedSessionMeta?.(sessionId);
       const expectedIndexVersion = persistedMeta?.indexVersion ?? 0;
+      const bypassCache = Boolean(req.bypassCache || needsRepairSessions.has(sessionId));
       const detail = await service.readBoundedLocal(sessionId, {
         recentTurns: BACKFILL_RECENT_TURNS,
         toolBodies: 'on-demand',
-        bypassCache: true,
+        bypassCache,
         proseOnly: true,
       });
       if (closed) return 'skipped';
@@ -295,12 +310,16 @@ export function createSessionSearchCoordinator(
   function indexFullLocalSession(
     sessionId: string,
     expectedUpdatedAt?: string,
-    opts?: { forceCheck?: boolean },
+    opts?: { forceCheck?: boolean; bypassCache?: boolean },
   ): Promise<SessionIndexOutcome> {
     if (closed || !sessionId || isRemoteSessionId(sessionId)) return Promise.resolve('skipped');
     return perSession.scheduleRead(
       sessionId,
-      { expectedUpdatedAt, forceCheck: Boolean(opts?.forceCheck) },
+      {
+        expectedUpdatedAt,
+        forceCheck: Boolean(opts?.forceCheck),
+        bypassCache: Boolean(opts?.bypassCache),
+      },
       runSingleReadPass,
       track,
       () => closed,
@@ -310,19 +329,15 @@ export function createSessionSearchCoordinator(
   function notifySessionActivity(sessionId: string): void {
     const id = sessionId.trim();
     if (closed || !id || isRemoteSessionId(id)) return;
-    const prev = pendingDebounces.get(id);
-    if (prev) clearTimeout(prev);
-    const timer = setTimeout(() => {
-      pendingDebounces.delete(id);
-      if (!closed) void indexFullLocalSession(id, undefined, { forceCheck: true });
-    }, debounceMs);
-    timer.unref();
-    pendingDebounces.set(id, timer);
+    activityDebouncer.schedule(id, activityDebouncer.isRunning(id) ? 'running' : 'standard');
   }
 
   function observeDetail(detail: Detail): void {
     if (closed || !detail?.session?.id) return;
     const sessionId = detail.session.id;
+    const activityState = detail.session.activity?.state;
+    if (isWorkingSearchState(activityState)) activityDebouncer.markRunning(sessionId);
+    else if (isTerminalSearchState(activityState)) activityDebouncer.clearRunning(sessionId);
     const isWindowed = Boolean(detail.history?.before);
     const local = isLocalSession(detail.session);
     const updatedAt = detail.session.updatedAt || '';
@@ -397,6 +412,11 @@ export function createSessionSearchCoordinator(
         const locals = list.sessions
           .filter(isLocalSession)
           .sort((a, b) => sortSessionTimestamp(b.updatedAt) - sortSessionTimestamp(a.updatedAt));
+        for (const session of locals) {
+          if (isWorkingSearchState(session.activity?.state)) {
+            activityDebouncer.markRunning(session.id);
+          }
+        }
 
         const hasLocalBlockingIssue = list.issues.some(
           (issue) =>
@@ -428,7 +448,9 @@ export function createSessionSearchCoordinator(
             skipped += 1;
             continue;
           }
-          const outcome = await indexFullLocalSession(session.id, session.updatedAt);
+          const outcome = await indexFullLocalSession(session.id, session.updatedAt, {
+            bypassCache: true,
+          });
           if (outcome === 'indexed') {
             indexed += 1;
             if (indexed % BACKFILL_PASSIVE_CHECKPOINT_INTERVAL === 0 && !closed) {
@@ -477,8 +499,21 @@ export function createSessionSearchCoordinator(
     unsubscribeEvents = events.subscribe(({ event }) => {
       if (closed) return;
       const sid = event.sessionId?.trim();
-      if (sid && !isRemoteSessionId(sid) && isSearchActivityEvent(event.type)) {
-        notifySessionActivity(sid);
+      if (!sid || isRemoteSessionId(sid)) return;
+      const decision = classifySearchEvent(
+        event,
+        activityDebouncer.isRunning(sid),
+        activityDebouncer.hasRunningTimer(sid),
+      );
+      if (decision.action === 'removed') {
+        activityDebouncer.clearRunning(sid);
+        activityDebouncer.cancel(sid);
+      } else if (decision.action === 'mark_running') {
+        activityDebouncer.markRunning(sid);
+      } else if (decision.action === 'schedule') {
+        if (decision.clearRunning) activityDebouncer.clearRunning(sid);
+        if (decision.markRunning) activityDebouncer.markRunning(sid);
+        activityDebouncer.schedule(sid, decision.kind);
       }
     });
     if (initialDelayMs !== null) {
@@ -533,8 +568,7 @@ export function createSessionSearchCoordinator(
     closed = true;
     if (startTimer) clearTimeout(startTimer);
     startTimer = undefined;
-    for (const timer of pendingDebounces.values()) clearTimeout(timer);
-    pendingDebounces.clear();
+    activityDebouncer.clear();
     for (const timer of activeTimers) clearTimeout(timer);
     activeTimers.clear();
     for (const resolve of activeSleepResolvers) resolve();
