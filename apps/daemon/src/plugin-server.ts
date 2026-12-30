@@ -404,7 +404,7 @@ export function pluginServer(
             `pier_assets=${scope}.${expiry}.${signAssetExpiry(token, scope, expiry)}; Path=${cookiePath}; Max-Age=120; HttpOnly; SameSite=Strict${secureAttr}`,
           );
         }
-        return enrichPluginSummariesWithAssetMeta(visible, assets);
+        return enrichPluginSummariesWithAssetMeta(visible, assets, api.log);
       });
       for (const [i, path] of assetRoutes.entries()) {
         api.get<{ Params: { id: string } }>(path, async (req, reply) => {

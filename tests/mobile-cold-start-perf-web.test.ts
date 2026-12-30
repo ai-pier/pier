@@ -542,7 +542,7 @@ test(
 );
 
 test(
-  '390px mobile PWA warm reopen serves content-hashed plugins from HTTP disk cache with 0 wire bytes, no duplicate /api/access, and instant upgrade bust',
+  '390px mobile PWA warm reopen revalidates content-hashed plugins via 304 zero-body, enforces shared-browser logout/account-switch isolation, and busts on upgrade',
   { timeout: 120_000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'pier-mobile-warm-cache-'));
@@ -584,18 +584,29 @@ test(
       hub: deviceHub,
       providers,
       webRoot: webDist,
+      policy: {
+        resolvePrincipal(req) {
+          if (req.headers.authorization === 'Bearer shared-browser-user') {
+            return { id: 'bob', role: 'user' as const };
+          }
+          return undefined;
+        },
+      },
       plugins: [
         {
           protocolVersion: 1,
           id: 'warm-light',
           name: 'Warm Light',
           version: '1.0.0',
+          server(host) {
+            host.registerRoutes(() => {}, { allowUserPrincipals: true });
+          },
           web: { entryFile: lightEntry, cssFile: lightCss },
         },
         {
           protocolVersion: 1,
           id: 'warm-heavy',
-          name: 'Warm Heavy',
+          name: 'Warm Heavy Admin',
           version: '1.0.0',
           web: { entryFile: heavyEntry },
         },
@@ -609,9 +620,11 @@ test(
       pluginAssets: Array<{
         url: string;
         status: number;
+        wireStatus: number;
         fromDiskCache: boolean;
         encodedBytes: number;
         cacheControl: string;
+        etag: string;
       }>;
       accessCalls: number;
       loadedTags: string[];
@@ -644,9 +657,11 @@ test(
           {
             url: string;
             status: number;
+            wireStatus: number;
             fromDiskCache: boolean;
             encodedBytes: number;
             cacheControl: string;
+            etag: string;
           }
         >();
         let accessCalls = 0;
@@ -656,20 +671,29 @@ test(
           reqs.set(params.requestId, {
             url: params.request.url,
             status: 0,
+            wireStatus: 0,
             fromDiskCache: false,
             encodedBytes: 0,
             cacheControl: '',
+            etag: '',
           });
+        });
+        cdp.on('Network.responseReceivedExtraInfo', (params) => {
+          const item = reqs.get(params.requestId);
+          if (!item) return;
+          item.wireStatus = params.statusCode;
         });
         cdp.on('Network.responseReceived', (params) => {
           const item = reqs.get(params.requestId);
           if (!item) return;
           item.status = params.response.status;
+          if (!item.wireStatus) item.wireStatus = params.response.status;
           item.fromDiskCache = Boolean(params.response.fromDiskCache);
-          const ccEntry = Object.entries(params.response.headers).find(
-            ([k]) => k.toLowerCase() === 'cache-control',
-          );
-          item.cacheControl = ccEntry?.[1] ?? '';
+          const findHeader = (name: string) =>
+            Object.entries(params.response.headers).find(([k]) => k.toLowerCase() === name)?.[1] ??
+            '';
+          item.cacheControl = findHeader('cache-control');
+          item.etag = findHeader('etag');
         });
         cdp.on('Network.loadingFinished', (params) => {
           const item = reqs.get(params.requestId);
@@ -720,26 +744,30 @@ test(
         /\?v=[0-9a-f]{16}$/,
         `plugin URL must carry 16-hex content hash: ${asset.url}`,
       );
-      assert.equal(asset.cacheControl, 'private, max-age=31536000, immutable');
+      assert.equal(asset.cacheControl, 'private, no-cache');
+      assert.ok(asset.etag.length > 0, `plugin response must emit ETag: ${asset.url}`);
     }
 
-    // Pass 2: Warm reopen (new persistent browser session simulating killed PWA reopened) hits disk cache with 0 wire bytes
+    // Pass 2: Warm reopen revalidates against daemon and receives 304 Not Modified (0 body bytes!)
     const warm = await runMobilePass(2);
     assert.deepEqual(warm.pageErrors, []);
     assert.deepEqual(warm.consoleErrors, []);
     assert.equal(warm.accessCalls, 1, 'warm reopen must not duplicate /api/access');
     assert.equal(warm.pluginAssets.length, 3);
     for (const asset of warm.pluginAssets) {
-      assert.equal(asset.status, 200);
-      assert.equal(asset.fromDiskCache, true, `warm reopen must hit disk cache for ${asset.url}`);
       assert.equal(
-        asset.encodedBytes,
-        0,
-        `warm reopen must transfer 0 wire bytes for ${asset.url}`,
+        asset.wireStatus,
+        304,
+        `warm reopen must revalidate to HTTP 304 for ${asset.url} (got ${asset.wireStatus})`,
+      );
+      assert.equal(asset.cacheControl, 'private, no-cache');
+      assert.ok(
+        asset.encodedBytes < 1024,
+        `304 response must transfer 0 body bytes (headers only), got ${asset.encodedBytes}B for ${asset.url}`,
       );
     }
 
-    // Pass 3: Upgrade light plugin on disk -> warm reopen immediately fetches new hash while unchanged heavy plugin stays cached
+    // Pass 3: Upgrade light plugin on disk -> warm reopen fetches new hash (200) while unchanged heavy stays 304
     await writeFile(
       lightEntry,
       `export function register(host) {
@@ -763,12 +791,58 @@ test(
       a.url.includes('/warm-heavy/web/entry.js'),
     );
     assert.ok(
-      upgradedLight && !upgradedLight.fromDiskCache,
-      'upgraded plugin must fetch new hash from network',
+      upgradedLight && upgradedLight.wireStatus === 200,
+      'upgraded plugin must fetch new hash with HTTP 200',
     );
     assert.ok(
-      cachedHeavy && cachedHeavy.fromDiskCache && cachedHeavy.encodedBytes === 0,
-      'unchanged plugin must remain 0-byte disk cache hit',
+      cachedHeavy && cachedHeavy.wireStatus === 304 && cachedHeavy.encodedBytes < 1024,
+      'unchanged plugin must remain HTTP 304 zero-body revalidation',
     );
+
+    // Pass 4: Shared-browser logout & account-switch isolation in the SAME persistent browser profile
+    const adminHeavy = cold.pluginAssets.find((a) => a.url.includes('/warm-heavy/web/entry.js'))!;
+    {
+      const sharedCtx = await chromium.launchPersistentContext(userDataDir, {
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        headless: true,
+        viewport: { width: 390, height: 844 },
+      });
+      try {
+        await sharedCtx.clearCookies();
+        const page = sharedCtx.pages()[0] ?? (await sharedCtx.newPage());
+        await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
+        const loggedOut = await page.evaluate(
+          async ({ url, etag }) => {
+            const res = await fetch(url, { headers: { 'If-None-Match': etag } });
+            return { status: res.status, cc: res.headers.get('cache-control') };
+          },
+          { url: adminHeavy.url, etag: adminHeavy.etag },
+        );
+        assert.equal(
+          loggedOut.status,
+          401,
+          'logged-out browser must never reuse cached admin plugin',
+        );
+        assert.equal(loggedOut.cc, 'no-store');
+
+        const switchedUser = await page.evaluate(
+          async ({ url, etag }) => {
+            const res = await fetch(url, {
+              headers: { Authorization: 'Bearer shared-browser-user', 'If-None-Match': etag },
+            });
+            return { status: res.status, cc: res.headers.get('cache-control') };
+          },
+          { url: adminHeavy.url, etag: adminHeavy.etag },
+        );
+        assert.equal(
+          switchedUser.status,
+          403,
+          'switched user must never reuse cached admin plugin',
+        );
+        assert.equal(switchedUser.cc, 'no-store');
+      } finally {
+        await sharedCtx.close();
+      }
+    }
   },
 );

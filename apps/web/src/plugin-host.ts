@@ -77,10 +77,19 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
-function WorkspacePluginBindings({ enableQueries }: { enableQueries(active: boolean): void }) {
+function WorkspacePluginBindings({
+  enableQueries,
+  activeView,
+}: {
+  enableQueries(active: boolean): void;
+  activeView?: string;
+}) {
   const host = usePierPluginHost();
   const { version, pluginIds } = host.getSnapshot();
   useEffect(() => enableQueries(pluginIds.length > 0), [enableQueries, pluginIds.length]);
+  useEffect(() => {
+    host.prioritizeView(activeView);
+  }, [host, activeView]);
   const hasShortcutCommands = useMemo(
     () => [...host.commands].some((cmd) => Boolean(cmd.shortcut?.trim())),
     [version, host],
@@ -111,6 +120,7 @@ export function PluginProvider({
   api,
   eventStream,
   builtinPlugins,
+  activeView,
   state,
   actions,
   children,
@@ -118,6 +128,7 @@ export function PluginProvider({
   api: PierClient;
   eventStream?: Pick<SharedEventStream, 'subscribe'>;
   builtinPlugins?: readonly BuiltinWebPlugin[];
+  activeView?: string;
   state: Pick<
     PierWebState,
     | 'sessions'
@@ -201,6 +212,7 @@ export function PluginProvider({
       client: pluginClient,
       eventStream,
       builtinPlugins,
+      initialView: activeView,
       actions: {
         ...actions,
         openPlugins: () => actions.openWorkspaceView('plugins'),
@@ -209,7 +221,7 @@ export function PluginProvider({
         appendComposerContext: (payload) => appendComposerDraft(payload.sessionId!, payload),
       },
     },
-    createElement(WorkspacePluginBindings, { enableQueries }),
+    createElement(WorkspacePluginBindings, { enableQueries, activeView }),
     children,
   );
 }

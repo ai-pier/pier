@@ -104,6 +104,8 @@ function PluginManagerPanel({
     onMutate: () => cache.cancelQueries({ queryKey }),
     onSuccess: (next, request) => {
       cache.setQueryData<InventoryResult>(queryKey, { kind: 'ok', data: next });
+      void cache.invalidateQueries({ queryKey: ['plugins'] });
+      void cache.invalidateQueries({ queryKey: ['plugins-visible'] });
       request.onSuccess?.();
     },
   });

@@ -67,6 +67,14 @@ import type {
   SessionTargetResolver,
 } from './succession.ts';
 import type { PluginProviderExtensionContribution } from './plugin-provider.ts';
+import type {
+  PierPluginWebAsset,
+  PierPluginWebSummary,
+  PluginPostgresDatabaseContext,
+  PluginSqlExecutor,
+  PluginSqlQueryResult,
+} from './plugin-summary.ts';
+export type * from './plugin-summary.ts';
 export type * from './plugin-access.ts';
 export type * from './plugin-device.ts';
 export type * from './plugin-provider.ts';
@@ -102,10 +110,6 @@ export interface PierPluginSkillBundle {
   references?: Readonly<Record<string, string | (() => string | Promise<string>)>>;
 }
 
-export interface PierPluginWebAsset {
-  entryFile: string;
-  cssFile?: string;
-}
 export interface PierPlugin {
   protocolVersion: typeof pluginProtocolVersion;
   id: string;
@@ -151,13 +155,7 @@ export interface PierPluginSummary extends Pick<
     node?: boolean;
     websockets?: boolean;
   };
-  web?: {
-    entryUrl: string;
-    cssUrl?: string;
-    entryHash?: string;
-    cssHash?: string;
-    entryBytes?: number;
-  };
+  web?: PierPluginWebSummary;
 }
 export type PluginSessionTopologyProvider = (
   ctx?: PluginCapabilityReadContext,
@@ -222,36 +220,6 @@ export interface OpenDeviceStreamOptions {
   /** Optional AbortSignal to abort stream establishment. */
   signal?: AbortSignal;
 }
-export interface PluginSqlQueryResult<
-  TRow extends Record<string, unknown> = Record<string, unknown>,
-> {
-  readonly rows: readonly TRow[];
-  readonly rowCount?: number | null;
-}
-
-export interface PluginSqlExecutor {
-  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
-    sql: string,
-    params?: readonly unknown[],
-  ): Promise<PluginSqlQueryResult<TRow>>;
-}
-
-/**
- * Controlled Hub-managed PostgreSQL execution context passed to plugins when the Hub
- * is configured with PostgreSQL storage. Undefined when the Hub uses default local SQLite.
- */
-export interface PluginPostgresDatabaseContext {
-  readonly driver: 'postgres';
-  /** Validated PostgreSQL schema identifier (e.g. `'public'` or custom `PIER_DATABASE_SCHEMA`). */
-  readonly schema: string;
-  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
-    sql: string,
-    params?: readonly unknown[],
-  ): Promise<PluginSqlQueryResult<TRow>>;
-  transaction<T>(fn: (tx: PluginSqlExecutor) => Promise<T>): Promise<T>;
-  ping(): Promise<boolean>;
-}
-
 export type HumanSendLifecycleEvent = {
   sessionId: string;
   requestId: string;

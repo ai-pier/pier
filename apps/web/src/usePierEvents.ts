@@ -53,7 +53,11 @@ export function streamConnectionState(state: SharedEventStreamState): SseState {
   return state === 'open' ? 'connected' : state;
 }
 
-export function usePierEvents(lifecycle: ConnectionHook, api: PierClient): PierConnectionState {
+export function usePierEvents(
+  lifecycle: ConnectionHook,
+  api: PierClient,
+  options?: { onReconnect?: () => void },
+): PierConnectionState {
   const [sseState, setSseState] = useState<SseState>('connecting');
   const [browserOnline, setBrowserOnline] = useState(readBrowserOnline);
   const [maintenance, setMaintenance] = useState<DeviceMaintenance>();
@@ -61,27 +65,36 @@ export function usePierEvents(lifecycle: ConnectionHook, api: PierClient): PierC
   const eventStream = useMemo(() => createSharedEventStream(api), [api]);
   const streamRef = useRef<SharedEventStream | null>(eventStream);
   streamRef.current = eventStream;
+  const onReconnectRef = useRef(options?.onReconnect);
+  onReconnectRef.current = options?.onReconnect;
   const retry = useCallback(() => streamRef.current?.reconnect(), []);
 
   useEffect(() => {
     setFailures(0);
     setMaintenance(undefined);
+    let wasDisconnected = false;
     const stop = lifecycle.watch({
       onMaintenance: setMaintenance,
-      subscribe: (listener, options) =>
+      subscribe: (listener, subOptions) =>
         eventStream.subscribe(listener, {
-          ...options,
+          ...subOptions,
           onStateChange(state) {
             setSseState(streamConnectionState(state));
-            if (state === 'open') {
+            if (state === 'reconnecting' || state === 'closed') {
+              wasDisconnected = true;
+            } else if (state === 'open') {
               setFailures(0);
               setMaintenance(undefined);
+              if (wasDisconnected) {
+                wasDisconnected = false;
+                onReconnectRef.current?.();
+              }
             }
           },
           onError(message, closed, status) {
             // Only consecutive transport failures while online count toward certificate help.
             setFailures((count) => (!status && readBrowserOnline() ? Math.min(2, count + 1) : 0));
-            options.onError?.(message, closed, status);
+            subOptions.onError?.(message, closed, status);
           },
         }),
     });

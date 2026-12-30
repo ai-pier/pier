@@ -85,7 +85,11 @@ function AuthenticatedWorkspace({
   });
   const accessQuery = useQuery({
     queryKey: ['access'],
-    queryFn: ({ signal }) => api.access({ signal }),
+    queryFn: async ({ signal }) => {
+      const info = await api.access({ signal });
+      seedWorkspaceAccess(api, info);
+      return info;
+    },
     retry: false,
     refetchOnWindowFocus: (query) => query.state.status === 'error',
     refetchOnReconnect: (query) => query.state.status === 'error',
@@ -129,12 +133,6 @@ function AuthenticatedWorkspace({
       retry: false,
     });
   }, [api, cache, confirmedNonNode]);
-
-  // Seed the shared access gate synchronously before Workspace mounts so
-  // downstream useWorkspaceAccess consumers never fire a duplicate /api/access.
-  if (accessQuery.data) {
-    seedWorkspaceAccess(api, accessQuery.data);
-  }
 
   const identitySettled =
     !authUnauthorized && (roleSettled || (!devicesQuery.isPending && !accessQuery.isPending));

@@ -22,6 +22,17 @@ import {
   type RegisteredWebSlot,
   type RegisteredWorkspaceView,
 } from './web-plugin-registry.ts';
+import {
+  DEFERRED_BUNDLE_BYTES_THRESHOLD,
+  loadRemotePluginWave,
+  MAX_CONCURRENT_PLUGIN_IMPORTS,
+  readActiveViewTarget,
+  viewTargetsPlugin,
+  yieldToMain,
+  type LoadableWebPluginModule,
+  type RemoteWebPluginEntry,
+  type RemoteWaveLoaderContext,
+} from './web-plugin-loader.ts';
 
 export interface PierWebPluginClient extends Pick<
   PierClient,
@@ -66,6 +77,10 @@ export interface PierWebPluginHostOptions {
   denyPlugins?: readonly string[];
   builtinPlugins?: readonly BuiltinWebPlugin[];
   actions?: PierWebPluginActions;
+  /** Optional initial active workspace view key (e.g. from `?view=<plugin>:<view>`). */
+  initialView?: string;
+  /** Optional module loader override for deterministic unit testing. */
+  loadRemoteModule?: (entryUrl: string) => Promise<LoadableWebPluginModule>;
   /** For framework render phases. Call start() on mount. */
   autoStart?: boolean;
 }
@@ -118,6 +133,12 @@ export function createPierWebPluginHost(
   let sidePaneContext: PierSidePaneVisibilityContext | undefined;
   let defaultState: PierWebState = { sessions: [], devices: [], runtimes: [] };
   let sidebar: { current: SidebarBinding } | undefined;
+  let activePriorityView = readActiveViewTarget(options.initialView);
+  let discoverySettled = false;
+  const pendingPluginIds = new Set<string>();
+  let deferredQueue: RemoteWebPluginEntry[] = [];
+  let promotedTasks: Promise<void>[] = [];
+  let activeLoaderContext: RemoteWaveLoaderContext | undefined;
   function getState(): PierWebState {
     if (actions.getState) return actions.getState();
     if (!sidebar) return defaultState;
@@ -289,44 +310,40 @@ export function createPierWebPluginHost(
     });
   }
 
+  function promoteMatchingDeferred(viewKey: string | undefined) {
+    if (!viewKey || deferredQueue.length === 0 || !activeLoaderContext) return;
+    const toPromote: RemoteWebPluginEntry[] = [];
+    const remaining: RemoteWebPluginEntry[] = [];
+    for (const entry of deferredQueue) {
+      if (viewTargetsPlugin(viewKey, entry.id)) toPromote.push(entry);
+      else remaining.push(entry);
+    }
+    if (toPromote.length === 0) return;
+    deferredQueue = remaining;
+    const task = loadRemotePluginWave(toPromote, 2, activeLoaderContext);
+    promotedTasks.push(task);
+  }
+
+  function prioritizeView(viewKey: string | undefined) {
+    const normalized = viewKey?.trim() || undefined;
+    if (normalized === activePriorityView) return;
+    activePriorityView = normalized;
+    promoteMatchingDeferred(normalized);
+  }
+
+  function isViewLoading(viewKey: string): boolean {
+    if (!controller) return false;
+    if (!discoverySettled) return true;
+    for (const id of pendingPluginIds) {
+      if (viewTargetsPlugin(viewKey, id)) return true;
+    }
+    return false;
+  }
+
   async function discover(signal: AbortSignal) {
     const allowed = (id: string) =>
       (!options.allowPlugins || options.allowPlugins.includes(id)) &&
       !options.denyPlugins?.includes(id);
-
-    type RemoteWebSource = {
-      entryUrl: string;
-      cssUrl?: string;
-      entryHash?: string;
-      cssHash?: string;
-      entryBytes?: number;
-      version?: string;
-    };
-
-    const DEFERRED_BUNDLE_BYTES_THRESHOLD = 1_500_000;
-    const MAX_CONCURRENT_IMPORTS = 4;
-
-    function yieldToMain(idle = false): Promise<void> {
-      return new Promise((resolve) => {
-        if (idle && typeof globalThis.requestIdleCallback === 'function') {
-          globalThis.requestIdleCallback(() => resolve(), { timeout: 250 });
-          return;
-        }
-        setTimeout(resolve, 0);
-      });
-    }
-
-    function activeViewTargetsPlugin(id: string): boolean {
-      if (typeof location === 'undefined') return false;
-      const view = new URLSearchParams(location.hash.slice(1)).get('view')?.trim();
-      if (!view) return false;
-      return view === id || view.startsWith(`${id}:`);
-    }
-
-    function formatVersionQuery(hash: string | undefined, version: string | undefined): string {
-      const token = hash ?? version;
-      return token !== undefined ? '?v=' + encodeURIComponent(token) : '';
-    }
 
     async function loadBuiltin(plugin: BuiltinWebPlugin) {
       if (signal.aborted || !allowed(plugin.id)) return;
@@ -345,119 +362,68 @@ export function createPierWebPluginHost(
       }
     }
 
-    async function loadRemoteWave(
-      entries: readonly { id: string; source: RemoteWebSource }[],
-      concurrency: number,
-    ) {
-      if (entries.length === 0 || signal.aborted) return;
-      const prepared = entries.map((entry) => {
-        if (!allowed(entry.id)) return { ...entry, skip: true as const };
-        if (registry.pluginIds().includes(entry.id)) {
-          report(entry.id, 'duplicate');
-          return { ...entry, skip: true as const };
-        }
-        const { scope, host } = registry.create(entry.id);
-        return { ...entry, skip: false as const, scope, host };
-      });
-
-      const imported = new Array<
-        { ok: true; plugin: Pick<BuiltinWebPlugin, 'register'> } | { ok: false } | undefined
-      >(prepared.length);
-
-      let nextIndex = 0;
-      async function importWorker() {
-        while (!signal.aborted) {
-          const idx = nextIndex++;
-          if (idx >= prepared.length) return;
-          const item = prepared[idx];
-          if (item.skip) continue;
-          const { id, source, scope } = item;
-          try {
-            // Only load this plugin's own canonical asset routes from the authenticated discovery.
-            const root = '/api/plugins/' + encodeURIComponent(id) + '/web/';
-            if (
-              !id ||
-              id === '.' ||
-              id === '..' ||
-              source.entryUrl !== root + 'entry.js' ||
-              (source.cssUrl !== undefined && source.cssUrl !== root + 'style.css')
-            ) {
-              throw new Error('Invalid web plugin asset path');
-            }
-            if (source.cssUrl) {
-              const link = document.createElement('link');
-              link.rel = 'stylesheet';
-              link.href =
-                api.baseUrl + source.cssUrl + formatVersionQuery(source.cssHash, source.version);
-              link.dataset.pierPlugin = id;
-              link.onerror = () => scope.fail('style');
-              scope.own(() => {
-                link.onerror = null;
-                link.remove();
-              });
-              document.head.append(link);
-            }
-            const entryUrl =
-              api.baseUrl + source.entryUrl + formatVersionQuery(source.entryHash, source.version);
-            const plugin = (await import(/* @vite-ignore */ entryUrl)) as Pick<
-              BuiltinWebPlugin,
-              'register'
-            >;
-            imported[idx] = { ok: true, plugin };
-          } catch {
-            scope.fail('import');
-            imported[idx] = { ok: false };
-          }
-        }
-      }
-
-      const workerCount = Math.min(concurrency, prepared.length);
-      await Promise.all(Array.from({ length: workerCount }, () => importWorker()));
-      if (signal.aborted) return;
-
-      let lastYield = typeof performance !== 'undefined' ? performance.now() : 0;
-      for (let i = 0; i < prepared.length; i++) {
-        if (signal.aborted) return;
-        const item = prepared[i];
-        const result = imported[i];
-        if (item.skip || !result || !result.ok || !item.scope.active()) continue;
-        try {
-          const dispose = await result.plugin.register(item.host);
-          if (typeof dispose === 'function') item.scope.own(dispose);
-          if (item.scope.active()) invalidate();
-        } catch {
-          item.scope.fail('register');
-        }
-        if (typeof performance !== 'undefined' && performance.now() - lastYield > 16) {
-          await yieldToMain(false);
-          lastYield = performance.now();
-        }
-      }
-    }
-
     for (const plugin of options.builtinPlugins ?? []) await loadBuiltin(plugin);
     if (signal.aborted) return;
     const plugins = await api.plugins({ signal });
     if (signal.aborted) return;
 
-    const primaryWave: Array<{ id: string; source: RemoteWebSource }> = [];
-    const deferredWave: Array<{ id: string; source: RemoteWebSource }> = [];
+    const currentView = readActiveViewTarget(activePriorityView);
+    const primaryWave: RemoteWebPluginEntry[] = [];
+    const deferredWave: RemoteWebPluginEntry[] = [];
     for (const { id, web, version: pluginVersion } of plugins) {
       if (!web) continue;
-      const entry = { id, source: { ...web, version: pluginVersion } };
+      if (allowed(id)) pendingPluginIds.add(id);
+      const entry: RemoteWebPluginEntry = { id, source: { ...web, version: pluginVersion } };
       const isOversized =
         typeof web.entryBytes === 'number' && web.entryBytes > DEFERRED_BUNDLE_BYTES_THRESHOLD;
-      if (isOversized && !activeViewTargetsPlugin(id)) {
+      if (isOversized && !viewTargetsPlugin(currentView, id)) {
         deferredWave.push(entry);
       } else {
         primaryWave.push(entry);
       }
     }
 
-    await loadRemoteWave(primaryWave, MAX_CONCURRENT_IMPORTS);
-    if (signal.aborted || deferredWave.length === 0) return;
-    await yieldToMain(true);
-    await loadRemoteWave(deferredWave, 2);
+    discoverySettled = true;
+    deferredQueue = deferredWave;
+    promotedTasks = [];
+    const loaderContext: RemoteWaveLoaderContext = {
+      baseUrl: api.baseUrl,
+      signal,
+      allowed,
+      hasPlugin: (id) => registry.pluginIds().includes(id),
+      reportDuplicate: (id) => report(id, 'duplicate'),
+      createScope: (id) => registry.create(id),
+      invalidate,
+      onSettled: (id) => {
+        if (pendingPluginIds.delete(id) && !signal.aborted) invalidate();
+      },
+      loadModule: options.loadRemoteModule,
+    };
+    activeLoaderContext = loaderContext;
+    invalidate();
+
+    try {
+      await loadRemotePluginWave(primaryWave, MAX_CONCURRENT_PLUGIN_IMPORTS, loaderContext);
+      if (!signal.aborted && deferredQueue.length > 0) {
+        await yieldToMain(true);
+        while (!signal.aborted && deferredQueue.length > 0) {
+          const batch = deferredQueue;
+          deferredQueue = [];
+          await loadRemotePluginWave(batch, 2, loaderContext);
+        }
+      }
+      if (promotedTasks.length > 0) {
+        await Promise.all(promotedTasks);
+      }
+    } finally {
+      activeLoaderContext = undefined;
+      deferredQueue = [];
+      promotedTasks = [];
+      if (pendingPluginIds.size > 0) {
+        pendingPluginIds.clear();
+        if (!signal.aborted) invalidate();
+      }
+    }
   }
 
   function start() {
@@ -489,6 +455,8 @@ export function createPierWebPluginHost(
       throw error;
     }
     ready = discover(signal).catch(() => {
+      discoverySettled = true;
+      pendingPluginIds.clear();
       if (!signal.aborted) report('discovery', 'discovery');
     });
     return ready;
@@ -496,6 +464,11 @@ export function createPierWebPluginHost(
   function dispose() {
     const previous = controller;
     controller = undefined;
+    discoverySettled = false;
+    pendingPluginIds.clear();
+    deferredQueue = [];
+    promotedTasks = [];
+    activeLoaderContext = undefined;
     previous?.abort();
     const subscriptions = [unsubscribeState, unsubscribeStream];
     unsubscribeState = unsubscribeStream = undefined;
@@ -524,6 +497,8 @@ export function createPierWebPluginHost(
     bindSidebar,
     start,
     dispose,
+    prioritizeView,
+    isViewLoading,
     getState,
     setActions,
     getSnapshot,

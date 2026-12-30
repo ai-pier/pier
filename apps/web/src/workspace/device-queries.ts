@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react';
-import type { QueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef } from 'react';
+import { useQuery, type QueryClient } from '@tanstack/react-query';
 import type { Session } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
 
 /** Minimum passive refresh interval when catalog revisions churn without device changes. */
 export const PASSIVE_DEVICE_REFRESH_MIN_INTERVAL_MS = 15_000;
@@ -9,6 +10,29 @@ export const PASSIVE_DEVICE_REFRESH_MIN_INTERVAL_MS = 15_000;
 export function invalidateDeviceQueries(cache: QueryClient): void {
   void cache.invalidateQueries({ queryKey: ['new-session-devices'] });
   void cache.invalidateQueries({ queryKey: ['devices'] });
+}
+
+/** Refresh low-churn workspace metadata queries after an SSE disconnect/reconnect cycle. */
+export function invalidateWorkspaceMetadataOnReconnect(cache: QueryClient): void {
+  invalidateDeviceQueries(cache);
+  void cache.invalidateQueries({ queryKey: ['runtimes', ''] });
+  void cache.invalidateQueries({ queryKey: ['providers'] });
+  void cache.invalidateQueries({ queryKey: ['plugins'] });
+}
+
+/** Cached provider id -> label map (refreshed on mutations & SSE reconnect, not window focus). */
+export function useProviderLabels(api: PierClient): Map<string, string> {
+  const providersQuery = useQuery({
+    queryKey: ['providers'],
+    queryFn: ({ signal }) => api.providers({ signal }),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+  return useMemo(
+    () => new Map((providersQuery.data ?? []).map((p) => [p.id, p.label])),
+    [providersQuery.data],
+  );
 }
 
 /**
