@@ -1420,7 +1420,7 @@ test('Web experiments start disabled and persist grouping, native model and role
   const configure = page.getByTestId('plugin-matters').getByRole('button', { name: '配置' });
   await configure.click();
   const enabled = page.getByTestId('matters-exp-enabled');
-  const picker = page.getByTestId('matters-profile-picker-review');
+  const picker = page.getByTestId('matters-profile-picker-debug');
   assert.equal(await enabled.isChecked(), false);
   assert.equal(await picker.count(), 0);
   await enabled.check();
@@ -1429,8 +1429,9 @@ test('Web experiments start disabled and persist grouping, native model and role
   await autoGroup.check();
   await autoGroup.uncheck();
   assert.equal(await page.getByTestId('matters-exp-worktree').count(), 0);
+  assert.equal(await page.locator('.matter-settings-mode-row').count(), 9);
   await picker.click();
-  await page.getByTestId('matters-profile-picker-review-clear').waitFor();
+  await page.getByTestId('matters-profile-picker-debug-clear').waitFor();
   await picker.click();
   const panel = page.getByTestId('execution-panel');
   await panel.getByTestId('exec-runtime-codex').click();
@@ -1446,6 +1447,9 @@ test('Web experiments start disabled and persist grouping, native model and role
   assert.doesNotMatch(pilotDefault, /quota_exhausted/);
   await page.getByTestId('matters-prompt-reset-coordinator').click();
   await autoGroup.uncheck();
+  await page.getByTestId('matters-prompt-fill-debug').click();
+  assert.match(await page.getByTestId('matters-prompt-input-debug').inputValue(), /根因/);
+  await page.getByTestId('matters-prompt-input-debug').fill('Trace failure');
   await page.getByTestId('matters-prompt-input-review').fill('Check the evidence');
   const save = async () => {
     await page.getByTestId('matters-settings-save').click();
@@ -1456,16 +1460,17 @@ test('Web experiments start disabled and persist grouping, native model and role
   assert.equal(saved.enabled, true);
   assert.equal(saved.autoGroupEnabled, false);
   assert.equal('autoWorktreeEnabled' in saved, false);
-  assert.deepEqual(saved.rolePrompts, { review: 'Check the evidence' });
+  assert.deepEqual(saved.rolePrompts, { review: 'Check the evidence', debug: 'Trace failure' });
   assert.deepEqual(saved.dispatchProfiles, {
-    review: { agent: 'codex', model: 'codex-review', effort: 'high' },
+    debug: { agent: 'codex', model: 'codex-review', effort: 'high' },
   });
   await page.reload();
   await configure.click();
   await picker.getByText('高', { exact: true }).waitFor();
-  await page.getByTestId('matters-profile-picker-review-clear').click();
+  await page.getByTestId('matters-profile-picker-debug-clear').click();
   await prompts.click();
   await page.getByTestId('matters-prompt-reset-review').click();
+  await page.getByTestId('matters-prompt-reset-debug').click();
   const reset = await save();
   assert.deepEqual(reset.dispatchProfiles, {});
   assert.deepEqual(reset.rolePrompts, {});

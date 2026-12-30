@@ -10,7 +10,13 @@ import type { PluginAgentToolDefinition } from '@ai-pier/core/plugin';
 import { dispatchContextRefsSchema } from './context-pack.ts';
 import { doneWhenInputArraySchema } from './done-when.ts';
 import { stallWatchdogLimits } from './stall-watchdog.ts';
-import { dispatchModes, worktreePolicies, matterLimits, matterSessionRoles } from './model.ts';
+import {
+  dispatchModeHelp,
+  dispatchModes,
+  worktreePolicies,
+  matterLimits,
+  matterSessionRoles,
+} from './model.ts';
 
 const settingsSchema = z
   .object({
@@ -22,16 +28,13 @@ const settingsSchema = z
   .strict();
 
 export const matterDispatchInputSchema = z.strictObject({
-  mode: z
-    .enum(dispatchModes)
-    .optional()
-    .describe('work 执行（默认），plan 只读出方案，review 只读审查。'),
+  mode: z.enum(dispatchModes).optional().describe(dispatchModeHelp),
   targetDelegationId: z
     .string()
     .min(1)
     .max(128)
     .optional()
-    .describe('仅 review 可关联同事项同主控的执行或方案单，自动附上改动或方案。'),
+    .describe('仅 review 可关联同事项同主控的非审查任务，自动附上改动或报告。'),
   worktree: z
     .enum(worktreePolicies)
     .optional()
@@ -83,9 +86,7 @@ export const matterDispatchInputSchema = z.strictObject({
     .describe('子会话角色：普通执行者用 member，下级分线主控用 coordinator（支持无限递归托管）。'),
   role: routingRoleSchema
     .optional()
-    .describe(
-      '可选路由任务角色（如 work/review/debug/research/architecture/plan/triage/fast/visual），省略时使用 mode（默认 work）。',
-    ),
+    .describe('仅覆盖路由与上下文角色。分工预设和权限由 mode 决定，默认按 mode 路由。'),
   risk: z.enum(routingRiskLevels).optional().describe('可选任务风险等级：low / medium / high。'),
   needs: z
     .array(z.enum(routingNeeds))
@@ -120,7 +121,7 @@ export const matterDispatchTool: PluginAgentToolDefinition = {
   name: 'matter_dispatch',
   title: '非阻塞派发事项子会话（支持多层递归托管）',
   description:
-    '按用户偏好和上下文选择。同线可用 session_send 接力（组外先 matter_assign），独立并行或隔离时可新开。默认继承主控配置，支持 role/risk/needs/budget 路由透传与只读 contextRefs，childRole 可设 coordinator，完成后回调验收。',
+    '按用户偏好和上下文选择。同线可用 session_send 接力（组外先 matter_assign），独立并行或隔离时可新开。用 mode 选择分工，故障排查用 debug，修复另派 work。支持 role/risk/needs/budget 路由透传与只读 contextRefs，childRole 可设 coordinator，完成后回调验收。',
   access: 'read-write',
   exposure: 'eager',
   annotations: {

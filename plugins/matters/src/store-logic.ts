@@ -7,6 +7,7 @@ import { parseStoredDeliveryReceipt } from './delivery-receipt.ts';
 import { parseStoredDoneWhen } from './done-when.ts';
 import { parseStoredStallWatchdog, stallWatchdogLimits } from './stall-watchdog.ts';
 import {
+  dispatchModes,
   experimentalSettingsSchema,
   experimentalSettingsPatch,
   type MatterExperimentalSettings,
@@ -68,7 +69,7 @@ export function mergeExperimentalSettings(
 ) {
   const patch = experimentalSettingsPatch.parse(input);
   const dispatchProfiles: MatterExperimentalSettings['dispatchProfiles'] = {};
-  for (const mode of ['work', 'plan', 'review'] as const) {
+  for (const mode of dispatchModes) {
     const raw =
       patch.dispatchProfiles && mode in patch.dispatchProfiles
         ? patch.dispatchProfiles[mode]
@@ -84,7 +85,7 @@ export function mergeExperimentalSettings(
     }
   }
   const rolePrompts: MatterExperimentalSettings['rolePrompts'] = {};
-  for (const role of ['coordinator', 'work', 'plan', 'review'] as const) {
+  for (const role of ['coordinator', ...dispatchModes] as const) {
     const raw =
       patch.rolePrompts && role in patch.rolePrompts
         ? patch.rolePrompts[role]

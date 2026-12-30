@@ -70,6 +70,9 @@ async function createRouteHarness() {
         replySelection: { model: 'gpt-5', effort: 'medium' },
       };
     },
+    async permissionModes() {
+      return [{ id: 'read-only', label: 'Read only', description: '' }];
+    },
     async creationCapabilities() {
       return { pierMcp: true, permissionModes: [] };
     },
@@ -190,6 +193,29 @@ test('dispatch forwards role/risk/needs/budget to resolveOrchestratedChildRoute 
     });
     assert.equal(h.allowedCalls[1]?.role, 'review');
 
+    h.store.updateExperimentalSettings({
+      enabled: true,
+      dispatchProfiles: { work: { agent: 'codex', model: 'work-only' } },
+    });
+    for (const mode of ['debug', 'visual', 'triage', 'architecture', 'fast', 'general']) {
+      const result = await h.app.inject({
+        method: 'POST',
+        url: '/matters/dispatch',
+        payload: {
+          matterId: matter.id,
+          supervisorSessionId: 'lead-1',
+          mode,
+          goal: mode,
+          text: mode,
+        },
+      });
+      assert.equal(result.statusCode, 200, result.body);
+      assert.equal(h.routeCalls.at(-1)?.role, mode);
+      assert.deepEqual(h.routeCalls.at(-1)?.explicit ?? {}, {});
+      assert.deepEqual(h.routeCalls.at(-1)?.needs, mode === 'visual' ? ['images'] : undefined);
+      assert.equal(h.allowedCalls.at(-1)?.model, 'gpt-5-mini');
+    }
+
     // 3. MCP tool schema accepts routing params + contextRefs + useContextPack
     const dispatchTool = matterTools.find((t) => t.name === 'matter_dispatch');
     assert.ok(dispatchTool);
@@ -198,6 +224,7 @@ test('dispatch forwards role/risk/needs/budget to resolveOrchestratedChildRoute 
       {
         matterId: matter.id,
         goal: 'Via MCP',
+        mode: 'debug',
         text: 'Check code',
         role: 'debug',
         risk: 'medium',
@@ -214,6 +241,7 @@ test('dispatch forwards role/risk/needs/budget to resolveOrchestratedChildRoute 
         },
       },
     );
+    assert.equal((capturedPayload as { mode?: string }).mode, 'debug');
     assert.equal((capturedPayload as { role?: string }).role, 'debug');
     assert.equal((capturedPayload as { risk?: string }).risk, 'medium');
     assert.deepEqual((capturedPayload as { needs?: string[] }).needs, ['images']);

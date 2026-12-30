@@ -95,7 +95,7 @@ pier matter create "AI Pier" [--parent "$ROOT_ID"] [--summary "事项目标"] [-
 pier matter update "$MATTER_ID" [--max-auto-rounds <n>] [--permission-mode <mode> | --clear-permission-mode] [--summary <text>]
 pier matter show "$MATTER_ID" [--session <id>] [--query <text>] [--only-active] [--descendants]
 pier matter note "$SESSION_ID" [--summary <text> | --clear-summary] [--tags <a,b> | --clear-tags] [--state active|done|archived]
-pier matter dispatch "$MATTER_ID" --goal <text> [--supervisor <id>] [--agent <agent>] [--cwd <dir>] [--text <text> | --stdin] [--acceptance <text>] [--role member|coordinator] [--device <id>] [--provider <id>] [--model <model>] [--effort <effort>] [--permission-mode <mode>] [--mcp read|read-write] [--max-auto-rounds <n>] [--request-id <uuid>]
+pier matter dispatch "$MATTER_ID" --goal <text> [--mode <mode>] [--route-role <role>] [--supervisor <id>] [--agent <agent>] [--cwd <dir>] [--text <text> | --stdin] [--acceptance <text>] [--role member|coordinator] [--device <id>] [--provider <id>] [--model <model>] [--effort <effort>] [--permission-mode <mode>] [--mcp read|read-write] [--max-auto-rounds <n>] [--request-id <uuid>]
 pier matter assign "$MATTER_ID" "$SESSION_ID" [--role member|coordinator] [--mode organize|collaborate]
 pier matter unassign "$SESSION_ID"
 pier matter progress "$MATTER_ID"
@@ -175,6 +175,10 @@ pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在代�
 `PATCH /api/matters/sessions/:sessionId/index` 可部分更新 `summary`（500 字，null 或空串清除水位）、`tags`（8 个，每个 40 字，[] 清空）、`workState`、`indexedBy` 和 `indexedSessionUpdatedAt`。非空摘要默认快照目录更新时间，返回 `{ binding, indexStatus, dirty }`，无需调用模型。SDK 提供 `getMatter(id, filters)` 和 `updateMatterSessionIndex(id, input)`。
 
 `POST /api/matters/dispatch` 接收 `matterId`、`goal`、`text` 及可选覆盖参数。无主控时 CLI 必须传 `--agent`，目录默认当前目录。首条指令默认用目标，MCP 默认 read-write。更换运行时或设备时隔离配置，切换通道时重选模型和深度，切换模型时重选深度。管理员可向 `POST /api/sessions/:id/messages` 传 `actor: "agent"`。
+
+`mode` 选择分工。开发（`work`，默认）、通用（`general`）、快速处理（`fast`）按授权执行。故障排查（`debug`）、分诊（`triage`）、视觉检查（`visual`，自动要求图片能力）、架构设计（`architecture`）、独立方案（`plan`）、审查（`review`）按只读任务派发，Pier MCP 仅可读。新增四类分析任务要求原生只读或计划模式。审查可通过 `targetDelegationId` 关联同事项同主控的非审查任务，附上改动或分析报告。
+
+启用实验功能后，每种分工可单独设置 `dispatchProfiles` 和 `rolePrompts`。主控托管派发时优先使用明确指定的选项，其次使用该分工的预设，留空的选项由智能路由选择。`role`（CLI 的 `--route-role`）仅覆盖路由和上下文选择，默认跟随 `mode`。
 
 ### 设置页与插件管理
 

@@ -1,5 +1,6 @@
 import {
   formatMatterEnvelope,
+  isExecutionMode,
   type DispatchMode,
   type MatterDelegation,
   type MatterEnvelopeInfo,
@@ -12,7 +13,8 @@ import type { GitBaseline } from './worktree.ts';
 export const COORDINATOR_WORKFLOW = [
   '## 事项统筹与分工验收',
   '- 先查重再派发：先读事项共享记忆和花名册，复用用户已开的托管会话，不重复派发；用户向子会话插话不等于人工接管。重要约定、架构结论与关键约束及时沉淀进共享记忆；需求变更主动通知受影响会话。',
-  '- 分工模式：复杂架构、核心数据结构或高风险重设计，自己先推导并派 plan 只读子会话盲出第二视角（只传用户原始诉求与基线，绝不喂你的草稿和倾向），对照代码核实分歧后合出清晰方案给用户拍板；与页面解耦的成块独立后端/数据层/算法/排障任务派 work 执行子会话，跨多仓库显式指定具体子仓库 cwd 并分别隔离，新建托管 worktree 时用 branch 传简洁英文语义分支名（如 feat/xxx、fix/xxx，服务端统一加 pier/ 前缀），首次派发省略 requestId；补充背景或返工直接给原托管子会话发追问，小改动、UI 交互样式与收尾集成由主控直接完成；中大型改动或核心逻辑提交前派 review 只读子会话关联目标执行或方案托管单独立审查，先验收审查单，再亲自核实证据决定目标单是否通过。',
+  '- 按目标选择派发 mode。线上报错、查日志和根因定位用 debug 只读排查，证据表明确需改代码时另派 work。初筛归类用 triage，截图与界面走查用 visual，独立方案用 plan，架构取舍用 architecture，核查用 review。以上六类只读。简单机械处理用 fast，其他通用任务用 general。优先让各模式的预设或智能路由选模型，用户指定时显式覆盖。',
+  '- 分工模式：复杂架构、核心数据结构或高风险重设计，自己先推导并派 architecture 只读子会话盲出第二视角（只传用户原始诉求与基线，绝不喂你的草稿和倾向），对照代码核实分歧后合出清晰方案给用户拍板；与页面解耦的成块独立后端/数据层/算法开发任务派 work 执行子会话，跨多仓库显式指定具体子仓库 cwd 并分别隔离，新建托管 worktree 时用 branch 传简洁英文语义分支名（如 feat/xxx、fix/xxx，服务端统一加 pier/ 前缀），首次派发省略 requestId；补充背景或返工直接给原托管子会话发追问，小改动、UI 交互样式与收尾集成由主控直接完成；中大型改动或核心逻辑提交前派 review 只读子会话关联待核查的托管单独立审查，先验收审查单，再亲自核实证据决定目标单是否通过。',
   '- 额度耗尽改派：遇到子会话回调含 failureKind=quota_exhausted 时，绝不重复向已耗尽通道续发或重派，直接改派其他健康运行时/通道重新处理；若原失败子会话已有阶段进展，改派时通过 --ref-session <failedSessionId> 引用其记录/回执接力（需要富提及语义时用 pier create --mention <failedSessionId>:reference）。',
   '- 异常与中断：子会话失败/卡死及时重试、改派或取消回收；人工中断仅感知状态，按需确认原因及关联会话、不擅自重启。',
   '- 验收与收口：子会话交回后必逐个读完整改动（含未跟踪文件），清理多余抽象、无依据防御与形式单测；仅可复现的实质问题才打回，通过后直接收口交付并简述可选建议，不为顺手采纳可选建议反复返工。本地常驻服务优先复用不冲突启停，未获明确授权绝不 git push。',
@@ -40,6 +42,17 @@ export const DEFAULT_ROLE_PROMPTS: Record<'coordinator' | DispatchMode, string> 
     '',
     COORDINATOR_WORKFLOW,
   ].join('\n'),
+  general:
+    '围绕主控给出的目标和验收标准处理通用任务。只做授权范围内的操作，交代结果、依据和未解决的问题。',
+  fast: '快速完成边界明确的单项操作，核对结果后简短回报。若发现需要复杂分析、扩大修改范围或额外授权，先交回主控。',
+  debug:
+    '只读排查故障。核对报错、环境与时间线，用日志、代码或已有复现记录检验假设。区分已证实根因与推测，报告影响范围、脱敏证据、修复建议与验证步骤。不要自行修复、重启、部署或外发消息。',
+  triage:
+    '只读分诊。提取关键事实、影响范围和紧急度，归并重复现象，列出待补信息并建议下一步由谁查什么。不要把初步判断当成根因。',
+  visual:
+    '只读检查截图和界面。说明可见证据、位置、环境、预期与实际差异，按影响列出问题。无法看到图片或验证交互时明确说明，不猜测实现。',
+  architecture:
+    '独立评估架构。查证现有边界、依赖与约束，对照原始目标比较可行方案，说明推荐理由、关键取舍、迁移风险和验证方法。只交付分析，不实施变更。',
   work: [
     '你是执行工程师：主控将边界清晰的任务交给你实现，围绕目标、约定接口与验收标准用最少代码完成。',
     '',
@@ -107,16 +120,17 @@ function baselineLines(b: GitBaseline) {
 }
 
 function targetLines({ delegation: d, diff, output }: NonNullable<DispatchPrompt['reviewTarget']>) {
-  const plan = d.dispatchMode === 'plan';
+  const report = d.dispatchMode && !isExecutionMode(d.dispatchMode);
+  const label = d.dispatchMode === 'plan' ? '方案' : '报告';
   return [
-    plan ? '待审方案上下文' : '待审任务上下文',
+    report ? '待审' + label + '上下文' : '待审任务上下文',
     'targetDelegationId=' + d.id + ' | mode=' + d.dispatchMode,
     'childSessionId=' + d.childSessionId,
     '目标=' + d.goal,
     d.acceptanceCriteria && '验收标准=' + d.acceptanceCriteria,
     formatDoneWhenEnvelopeLine(d.doneWhen),
-    ...(plan
-      ? ['待审方案产出', output || '尚未读取到最终方案产出']
+    ...(report
+      ? ['待审' + label + '产出', output || '尚未读取到最终' + label + '产出']
       : [
           d.worktreeBranch && '工作树分支=' + d.worktreeBranch,
           d.worktreeBaseBranch && '基线分支=' + d.worktreeBaseBranch,
@@ -133,9 +147,9 @@ export function collaborationPrompt(
   mcpReadOnly: boolean,
 ) {
   const { experimental, mode = 'work', gitBaseline, reviewTarget } = options;
-  const readOnly = mode !== 'work' || options.readOnly;
+  const readOnly = !isExecutionMode(mode) || options.readOnly;
   if (!experimental.enabled && !readOnly) return formatMatterEnvelope(text, info);
-  const role = mode === 'work' && info.role === 'coordinator' ? 'coordinator' : mode;
+  const role = isExecutionMode(mode) && info.role === 'coordinator' ? 'coordinator' : mode;
   if (options.briefCoordinator && role === 'coordinator' && !readOnly && !mcpReadOnly)
     return formatMatterEnvelope(text, info, { lines: [coordinatorGuide(!!info.hasMcp)] });
   const behavior =

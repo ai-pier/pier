@@ -71,9 +71,15 @@ Whenever the user asks in **any** ordinary/standalone session to start a Matter,
 
 ## Dispatch modes and isolated work
 
-Use `matter_dispatch` with `mode: "work"` (default) for execution. Use `plan` for an independent proposal based on the original request. Use `review` with `targetDelegationId` to inspect an execution diff or a proposal from the same matter and supervisor. Both require a read-only runtime mode. Keep the review separate from acceptance of the original task.
+Choose `mode` by goal when using `matter_dispatch` or `pier matter dispatch --mode`. The mode selects the task instructions, permissions, model preset and default routing role. The optional `role` (`--route-role`) overrides routing and context selection only.
+
+- Use `debug` for read-only investigation of errors, logs and root causes. Hand off a confirmed fix to a separate `work` task. Use `triage` to collect facts and prioritize issues, and `visual` to inspect screenshots with an image-capable model.
+- Use `plan` for an independent proposal and `architecture` for design trade-offs. Give these read-only tasks the original requirements and baseline without the lead's draft.
+- Use `review` for read-only verification. Set `targetDelegationId` to attach an execution diff or an analysis report from the same matter and supervisor. Review tasks cannot target other reviews. Accept the original task separately.
+- Use `work` (default) for implementation, `fast` for simple mechanical tasks and `general` for other tasks. All three follow the available permissions.
 
 ```sh
+pier matter dispatch "$MATTER_ID" --mode debug --goal "Find the cause of preview failures"
 pier matter dispatch "$MATTER_ID" --goal "Implement the change" --worktree create --branch feat/my-change --base-branch main
 pier matter dispatch "$MATTER_ID" --goal "Propose a rollout" --mode plan
 pier matter dispatch "$MATTER_ID" --goal "Check the delivered result" --mode review --target-delegation "$TASK_ID"
@@ -81,11 +87,11 @@ pier matter cancel "$TASK_ID"
 pier matter cleanup "$TASK_ID" --target-branch main
 ```
 
-With Pilot Mode enabled, Pilot leads default to `auto` for writable local `work` tasks. Other dispatches default to `none`. Override the policy per dispatch with `worktree` or `--worktree`. New worktrees exclude uncommitted edits from the original checkout.
+With Pilot Mode enabled, Pilot leads default to `auto` for writable local `work`, `general` and `fast` tasks. Other dispatches default to `none`. Override the policy per dispatch with `worktree` or `--worktree`. New worktrees exclude uncommitted edits from the original checkout.
 
 Check `collisionWarning` and `worktree.warning` before starting parallel edits. `worktree: "none"` reuses the directory. `auto` isolates writable local work in a Git main checkout, starting from committed code. `create` requires a local repository and a supervisor. Without delegation, `auto` reuses the directory and `create` is rejected. Pass a concise semantic `branch` / `--branch` (e.g. `feat/table-batch-import`, `fix/doorgod-500`) so Pier creates `pier/<branch>` (appending a short hash only on name/ref collisions; omitting `branch` falls back to `pier/<goal-slug>-<hash>` or `pier/<hash>`). Omit `requestId` on initial dispatch so the server generates a true random UUID; only reuse the same `requestId` when retrying an uncertain dispatch to reuse its checkout. Cancellation removes only a clean, unused copy still at its starting commit. If `worktreePreserved` is true, report the path and branch. After completion or cancellation, manual cleanup requires a clean, unused copy merged into the base branch or the specified target.
 
-Admins can inspect defaults with `pier matter settings`. Experimental enhancements start disabled. With experiments enabled, explicit selections override per-mode `dispatchProfiles` (agent, provider, model, effort), followed by compatible supervisor settings. Use `pier matter settings --role-prompts '{"plan":"Compare two options and cite evidence."}'` to replace role guidance for `coordinator`, `work`, `plan` or `review`. An empty string restores built-in guidance. The protocol and read-only rules always apply.
+Admins can inspect defaults with `pier matter settings`. Experimental enhancements start disabled. With experiments enabled, explicit selections override per-mode `dispatchProfiles` (agent, provider, model, effort), then delegated tasks use automatic routing and compatible supervisor settings. Leave choices unset for automatic routing unless the user specifies a model. Use `pier matter settings --role-prompts '{"plan":"Compare two options and cite evidence."}'` to replace role guidance for `coordinator` or any of the nine dispatch modes. An empty string restores built-in guidance. The protocol and read-only rules always apply.
 
 ## Common `pier matter` Commands
 
@@ -119,7 +125,7 @@ pier matter show "$MATTER_ID" --only-active --query layout --descendants
 pier matter get "$MATTER_ID"                          # Alias for `pier matter show`
 pier matter session-context "$SESSION_ID" [--role-only] [--json]
 pier matter context-pack "$MATTER_ID" --set work --content "Use strict types and run serial tests."
-pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --route-role review --risk medium --ref-memory architecture --ref-session "$PREV_CHILD_ID" --goal "Review layout" --acceptance "Check narrow screens" --done-when "Unit tests pass" --done-when "390px layout clean" --stall-timeout 15m
+pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --mode review --risk medium --ref-memory architecture --ref-session "$PREV_CHILD_ID" --goal "Review layout" --acceptance "Check narrow screens" --done-when "Unit tests pass" --done-when "390px layout clean" --stall-timeout 15m
 pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done --outcome ready --commit abc1234 --test-status passed --findings p0=0,p1=0,p2=1 --next-action "Ready to merge"
 pier send "$CHILD_ID" --as-agent --text "Include the compact view"
 
