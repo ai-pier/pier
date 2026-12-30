@@ -3,8 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { SubmissionPreview } from '@ai-pier/react';
 import {
+  hasCatalogSessionMetadataDrift,
   historyLimits,
   maintenanceLabel,
+  mergeCatalogSessionMetadata,
   resolveReadableSessionWatermark,
   type ParsedSessionMention,
   type Session,
@@ -98,18 +100,16 @@ export function SessionThreadPane({
     ? catalogSessions.find((session) => session.id === selected)
     : undefined;
   const catalogRevision = catalogData?.catalog?.revision;
-  const syncedCatalogRef = useRef<number | undefined>(catalogRevision);
+  const metadataDriftKey =
+    listed && head && hasCatalogSessionMetadataDrift(head.session, listed)
+      ? `${selected}:${catalogRevision ?? 'none'}:${listed.title}:${listed.customTitle ?? ''}:${Boolean(listed.archived)}:${listed.maxPermissionMode ?? ''}:${listed.visibility ?? ''}`
+      : undefined;
+  const invalidatedMetadataDriftRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (catalogRevision === undefined || syncedCatalogRef.current === catalogRevision) return;
-    syncedCatalogRef.current = catalogRevision;
-    if (
-      listed &&
-      head &&
-      (listed.title !== head.session.title || listed.customTitle !== head.session.customTitle)
-    ) {
-      void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
-    }
-  }, [cache, catalogRevision, head, lifecycle.keys, listed, selected]);
+    if (!metadataDriftKey || invalidatedMetadataDriftRef.current === metadataDriftKey) return;
+    invalidatedMetadataDriftRef.current = metadataDriftKey;
+    void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
+  }, [cache, lifecycle.keys, metadataDriftKey, selected]);
   const offline = !!(
     listed?.device?.online === false ||
     isDeviceOffline(detail.error) ||
@@ -194,7 +194,13 @@ export function SessionThreadPane({
       onClearHandoff?.();
     }
   }, [activeHandoff, transcript, onClearHandoff]);
-  const session = current?.session ?? listed ?? handoffSession;
+  const session = useMemo(
+    () =>
+      current?.session
+        ? mergeCatalogSessionMetadata(current.session, listed)
+        : (listed ?? handoffSession),
+    [current?.session, listed, handoffSession],
+  );
   const renameDialog = useSessionRenameDialog(api, locale, theme, session);
   const canReply = Boolean(current && current.access.mode === 'reply' && !stale);
   const messageActions = useThreadMessageActions({

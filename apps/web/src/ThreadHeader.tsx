@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import {
   isBlockingSessionActivity,
   isDismissibleAttention,
+  isRecentFailedSession,
   projectSessionActivity,
   type Activity,
   type Session,
@@ -95,19 +96,23 @@ export function ThreadHeader({
   const title = session?.title || (isEn ? 'Untitled session' : '未命名会话');
   const menuLabel = isEn ? 'Session menu' : '会话菜单';
   const outlineLabel = isEn ? 'Turn outline' : '对话目录';
-  // Single-source native activity projection: blocking approvals/questions override running/idle
+  // Single-source native activity projection: unresolved approvals/questions override running/idle
   // while preserving non-blocking waiting[] and timing metadata.
   const activity: Activity | undefined =
     session || detail
       ? projectSessionActivity({
           activity: session?.activity,
-          approvalsCount: detail?.approvals?.length,
+          approvals: detail?.approvals,
           pendingQuestionsCount: detail?.pendingQuestions?.length,
         })
       : undefined;
   const pending = isBlockingSessionActivity(activity);
   const status = <ActivityBadge activity={activity} compact={!!activity?.waiting?.length} />;
-  const failure = !!session && !attentionDismissed && isDismissibleAttention(session);
+  const failure =
+    !!session &&
+    !attentionDismissed &&
+    isDismissibleAttention(session) &&
+    (session.activity.state !== 'failed' || isRecentFailedSession(session));
   const alert = pending || failure || connectionDegraded;
   const inline = useInlinePlugins(header, density, alert, !!session);
 

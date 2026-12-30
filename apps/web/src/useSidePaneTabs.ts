@@ -28,25 +28,45 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
 
-  // Track catalog sessions and prune side-pane session tabs whose target disappeared from catalog.
+  // Track catalog sessions, prune tabs whose target disappeared from catalog, and keep
+  // cached tab titles aligned when a session is renamed in the sidebar or another client.
   useEffect(() => {
-    const liveIds = new Set(sessions.map((item) => item.id));
-    for (const id of liveIds) knownSessionIdsRef.current.add(id);
+    const byId = new Map(sessions.map((item) => [item.id, item]));
+    for (const id of byId.keys()) knownSessionIdsRef.current.add(id);
     const removedIds = new Set<string>();
+    let titleChanged = false;
     for (const entry of stateRef.current.entries) {
-      if (
-        entry.kind === 'session' &&
-        knownSessionIdsRef.current.has(entry.sessionId) &&
-        !liveIds.has(entry.sessionId)
-      ) {
-        removedIds.add(entry.id);
+      if (entry.kind !== 'session') continue;
+      const live = byId.get(entry.sessionId);
+      if (!live) {
+        if (knownSessionIdsRef.current.has(entry.sessionId)) {
+          removedIds.add(entry.id);
+        }
+      } else if (live.title && live.title !== entry.title) {
+        titleChanged = true;
       }
     }
-    if (removedIds.size === 0) return;
+    if (removedIds.size === 0 && !titleChanged) return;
     let becameEmpty = false;
     setState((prev) => {
-      const nextEntries = prev.entries.filter((item) => !removedIds.has(item.id));
-      if (nextEntries.length === prev.entries.length) return prev;
+      const nextEntries: SidePaneEntry[] = [];
+      let changed = false;
+      for (const item of prev.entries) {
+        if (removedIds.has(item.id)) {
+          changed = true;
+          continue;
+        }
+        if (item.kind === 'session') {
+          const live = byId.get(item.sessionId);
+          if (live?.title && live.title !== item.title) {
+            changed = true;
+            nextEntries.push({ ...item, title: live.title });
+            continue;
+          }
+        }
+        nextEntries.push(item);
+      }
+      if (!changed) return prev;
       if (!nextEntries.length) {
         becameEmpty = true;
         return EMPTY_STATE;

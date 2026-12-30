@@ -14,9 +14,18 @@ import type {
 } from '@ai-pier/core';
 import type { Conversation, ConversationRead, PierSubscriptionOptions } from './index.ts';
 import { patchCatalogActivity } from './catalog-activity-patch.ts';
+import { CatalogActivityTracker } from './catalog-reconcile.ts';
 import { CatalogDirtyTracker, readCatalogRevision } from './catalog-dirty.ts';
+import {
+  containsInput,
+  httpStatus,
+  isPierAccessDenied,
+  pierQueryKeys,
+  visiblePierData,
+} from './lifecycle-helpers.ts';
 
 export { createPierHistoryView, type PierHistorySnapshot } from './history-view.ts';
+export { isPierAccessDenied, pierQueryKeys, visiblePierData };
 
 type ReadOptions = { signal?: AbortSignal };
 type ReadResource =
@@ -86,70 +95,6 @@ export interface PierWatchOptions {
   onObservation?: ObservationHook<PierObservation>;
   /** Keep notifications observable while choosing which cursorless hints trigger an immediate read. */
   refreshTransient?: (event: PierObservation) => boolean;
-}
-
-export function pierQueryKeys(scope: string) {
-  if (!scope.trim()) throw new TypeError('A pier cache scope is required');
-  const root = ['pier', scope] as const;
-  const sessions = [...root, 'session'] as const;
-  const session = (id: string) => [...sessions, id] as const;
-  const conversations = (id: string) => [...session(id), 'conversation'] as const;
-  return {
-    root,
-    sessions,
-    session,
-    catalog: [...root, 'catalog'] as const,
-    detail: (id: string, recentTurns?: number, toolBodies?: 'on-demand') => {
-      const key = [...session(id), 'detail'] as const;
-      if (toolBodies) return [...key, recentTurns ?? null, toolBodies] as const;
-      return recentTurns === undefined ? key : ([...key, recentTurns] as const);
-    },
-    history: (id: string, { before, turns, toolBodies }: HistoryRequest) =>
-      [...session(id), 'history', turns, before, toolBodies] as const,
-    toolBody: (id: string, { turnId, itemId, revision }: ToolBodyRef) =>
-      [...session(id), 'tool-body', turnId, itemId, revision] as const,
-    live: (id: string) => [...session(id), 'live'] as const,
-    operation: (id: string, requestId: string) => [...session(id), 'operation', requestId] as const,
-    conversations,
-    conversation: (id: string, turns: number) => [...conversations(id), turns] as const,
-  };
-}
-
-function containsInput(snapshot: unknown, turnId: string, inputId: string) {
-  if (
-    !snapshot ||
-    typeof snapshot !== 'object' ||
-    !('messages' in snapshot) ||
-    !Array.isArray(snapshot.messages)
-  )
-    return false;
-  return snapshot.messages.some(
-    (message: unknown) =>
-      message !== null &&
-      typeof message === 'object' &&
-      'role' in message &&
-      message.role === 'user' &&
-      'turnId' in message &&
-      message.turnId === turnId &&
-      'sourceMessageId' in message &&
-      message.sourceMessageId === inputId,
-  );
-}
-
-function httpStatus(error: unknown) {
-  return error && typeof error === 'object' && 'status' in error && typeof error.status === 'number'
-    ? error.status
-    : undefined;
-}
-
-export function isPierAccessDenied(error: unknown) {
-  const status = httpStatus(error);
-  return status === 401 || status === 403 || status === 404;
-}
-
-/** Hide a previously cached snapshot after the source denies access to it. */
-export function visiblePierData<T>(data: T | undefined, error: unknown): T | undefined {
-  return isPierAccessDenied(error) ? undefined : data;
 }
 
 export function createPierLifecycle<Snapshot, Catalog>(
@@ -223,15 +168,16 @@ export function createPierLifecycle<Snapshot, Catalog>(
 
   let catalogFetchToken = 0;
   let completedCatalogStartToken = 0;
+  const activityTracker = new CatalogActivityTracker();
 
   function catalogOptions() {
     const list = source.list?.bind(source);
     if (!list) throw new Error('This pier source has no catalog');
     return readQuery(keys.catalog, 'catalog', undefined, async (signal) => {
       const startedToken = ++catalogFetchToken;
-      const data = await list({ signal });
+      const raw = await list({ signal });
       completedCatalogStartToken = Math.max(completedCatalogStartToken, startedToken);
-      return { data };
+      return { data: activityTracker.reconcileCatalog(raw, startedToken) };
     });
   }
 
@@ -241,9 +187,19 @@ export function createPierLifecycle<Snapshot, Catalog>(
       keys.detail(id, selection?.recentTurns, selection?.toolBodies),
       'detail',
       id,
-      async (signal) => ({
-        data: await source.read(id, { signal, ...selection }),
-      }),
+      async (signal) => {
+        const data = await source.read(id, { signal, ...selection });
+        const cachedCatalog = cache.getQueryData<Catalog>(keys.catalog);
+        const patchedCatalog = activityTracker.patchCatalogFromDetail(
+          cachedCatalog,
+          data,
+          catalogFetchToken,
+        );
+        if (patchedCatalog !== undefined && patchedCatalog !== cachedCatalog) {
+          cache.setQueryData(keys.catalog, patchedCatalog);
+        }
+        return { data };
+      },
     );
   }
   function historyOptions(id: string, options: HistoryRequest) {
@@ -436,13 +392,14 @@ export function createPierLifecycle<Snapshot, Catalog>(
         }
         let markCatalog = false;
         if (source.list && sessionChanged && event.type !== 'session.capabilities') {
-          // Activity transitions are high-frequency and carry the full activity
-          // projection. Patch the cached catalog row in place instead of refetching
-          // the whole directory; fall back to a full invalidation when the cache
-          // shape cannot be patched (missing row, custom catalog shape, no payload).
           if (event.type === 'session.activity') {
             const current = cache.getQueryData<Catalog>(keys.catalog);
-            const patched = patchCatalogActivity(current, event);
+            const patched = patchCatalogActivity(
+              current,
+              event,
+              activityTracker,
+              catalogFetchToken,
+            );
             if (patched === undefined) {
               catalogDirty.markUnversioned(catalogFetchToken);
               markCatalog = true;

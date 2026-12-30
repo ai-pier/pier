@@ -1,4 +1,10 @@
-import type { Detail, TurnDelivery } from '@ai-pier/core';
+import {
+  isBlockingSessionActivity,
+  isLiveRunningActivity,
+  projectSessionActivity,
+  type Detail,
+  type TurnDelivery,
+} from '@ai-pier/core';
 
 /**
  * Pure predicate for when the composer send action is disabled.
@@ -47,15 +53,14 @@ export function deriveComposerQueueState(input: {
 }) {
   const { detail, pendingFork, preferredMode, preferInterruptSend = false } = input;
   const { access, steerableTurnId, queueableTurnId, interruptibleTurnId } = detail;
-  const state = detail.session.activity.state;
+  const projectedActivity = projectSessionActivity({
+    activity: detail.session.activity,
+    approvals: detail.approvals,
+    pendingQuestionsCount: detail.pendingQuestions?.length,
+  });
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
-  const busyActivity =
-    state === 'running' || state === 'waiting-approval' || state === 'waiting-input';
-  const hasPendingInteraction =
-    state === 'waiting-approval' ||
-    state === 'waiting-input' ||
-    Boolean(detail.approvals?.some((approval) => !approval.outcome)) ||
-    Boolean(detail.pendingQuestions?.length);
+  const hasPendingInteraction = isBlockingSessionActivity(projectedActivity);
+  const busyActivity = hasPendingInteraction || isLiveRunningActivity(projectedActivity);
   const canSteer = Boolean(steerableTurnId) && !pendingFork;
   /**
    * True when the session supports durable daemon-side queuing (`delivery: { mode: 'queue' }`

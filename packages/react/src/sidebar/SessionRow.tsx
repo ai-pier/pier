@@ -6,6 +6,7 @@ import {
   isSessionAttentionDismissed,
   isDismissibleAttention,
   isRecentFailedSession,
+  isTerminalSessionActivity,
   projectSessionActivity,
   type Session,
 } from '@ai-pier/core';
@@ -290,7 +291,10 @@ function SessionRowImpl({
   const isMenuOpenHere = menuOpen;
   const hasActiveStatus =
     !isDismissed && projectedActivity.state !== 'idle' && projectedActivity.state !== 'unknown';
-  const hasWaiting = !!projectedActivity.waiting && projectedActivity.waiting.length > 0;
+  const hasWaiting =
+    !isTerminalSessionActivity(projectedActivity) &&
+    !!projectedActivity.waiting &&
+    projectedActivity.waiting.length > 0;
   const rowTooltip = attentionReasonTooltip(s, rowOptions);
 
   const onRowPointerDown = (event: PointerEvent<HTMLButtonElement>) => {

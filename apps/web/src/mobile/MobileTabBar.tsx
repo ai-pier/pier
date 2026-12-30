@@ -1,10 +1,10 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
 import { useLocale } from '../i18n.tsx';
 import { hasIconName, Icon } from '../Icon.tsx';
 import { usePlugins } from '../plugin-host.ts';
-import { isEffectiveAttentionSession, isRunningSession } from '../orchestration.ts';
+import { nextAttentionExpiryMs, summarizeSessionTriage } from '../orchestration.ts';
 import { localizedText } from '../useWorkspaceViewPartition.ts';
 import { useMobileOverlayActive } from './overlay-presence.ts';
 import type { MobileLayer } from './useMobileNavStack.ts';
@@ -27,31 +27,32 @@ function formatBadgeCount(count: number): string {
   return count > 99 ? '99+' : String(count);
 }
 
-/** Same attention fact source as the desktop rail dot. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** Same attention and running fact source as the desktop rail and sidebar. */
 function useAttentionCounts(
   sessions: readonly Session[],
   dismissals: Readonly<Record<string, string>> | undefined,
 ) {
   const plugins = usePlugins();
+  const [expiryTick, setExpiryTick] = useState(0);
+  useEffect(() => {
+    const nextExpiry = nextAttentionExpiryMs(sessions);
+    if (nextExpiry === undefined) return;
+    const delay = Math.max(50, Math.min(MAX_TIMEOUT_MS, nextExpiry - Date.now() + 50));
+    const timer = setTimeout(() => setExpiryTick((n) => n + 1), delay);
+    return () => clearTimeout(timer);
+  }, [sessions, expiryTick]);
   const partition = useMemo(() => plugins.partition(sessions), [plugins, sessions]);
-  return useMemo(() => {
-    let attention = 0;
-    let running = 0;
-    for (const session of sessions) {
-      if (
-        isEffectiveAttentionSession(session, {
-          dismissals,
-          pluginAttentionIds: partition.attention,
-          suppressedFailureIds: partition.suppressedFailureAttention,
-        })
-      ) {
-        attention += 1;
-      } else if (isRunningSession(session)) {
-        running += 1;
-      }
-    }
-    return { attentionCount: attention, runningCount: running };
-  }, [sessions, dismissals, partition]);
+  return useMemo(
+    () =>
+      summarizeSessionTriage(sessions, {
+        dismissals,
+        pluginAttentionIds: partition.attention,
+        suppressedFailureIds: partition.suppressedFailureAttention,
+      }),
+    [sessions, dismissals, partition, expiryTick],
+  );
 }
 
 export function MobileTabBar({

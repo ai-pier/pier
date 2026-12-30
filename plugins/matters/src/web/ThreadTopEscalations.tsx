@@ -15,7 +15,11 @@ import {
   type EscalationDecisionRef,
   type PendingEscalationResolveEntry,
 } from './pending-escalation-resolves.ts';
-import { model, summarizeSupervisedDelegations } from './sidebar-model.ts';
+import {
+  model,
+  resolveCompactDelegationPresentation,
+  summarizeSupervisedDelegations,
+} from './sidebar-model.ts';
 import { SupervisorActiveBar } from './SupervisorActiveBar.tsx';
 
 export function ThreadTopEscalations({
@@ -299,32 +303,19 @@ export function ThreadTopEscalations({
     }
   }
 
-  const compactStatusLabel = compactDelegation
-    ? compactDelegation.status === 'active'
-      ? isEn
-        ? 'Delegated'
-        : '托管执行中'
-      : compactDelegation.status === 'reviewing'
-        ? isEn
-          ? 'Awaiting lead review'
-          : '待主控验收'
-        : compactDelegation.status === 'paused-by-human'
-          ? isEn
-            ? 'Taken over (paused)'
-            : '已人工接管'
-          : compactDelegation.status === 'waiting-approval'
-            ? isEn
-              ? 'Waiting approval'
-              : '待原生审批'
-            : isEn
-              ? 'Managed worktree'
-              : '托管副本待清理'
-    : '';
+  const compactPresentation = compactDelegation
+    ? resolveCompactDelegationPresentation(compactDelegation, session, isEn)
+    : undefined;
+  const compactStatusLabel = compactPresentation?.label ?? '';
 
   return (
     <>
       {compactDelegation && (
-        <div className="matter-delegation-compact" data-testid="thread-delegation-compact">
+        <div
+          className="matter-delegation-compact"
+          data-testid="thread-delegation-compact"
+          data-effective-status={compactPresentation?.effectiveStatus}
+        >
           <button
             type="button"
             className="matter-delegation-compact-head"

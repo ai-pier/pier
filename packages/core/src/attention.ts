@@ -1,4 +1,5 @@
 import type { Session } from './index.ts';
+import { isLiveRunningActivity } from './session-activity.ts';
 
 /** Failed turns older than 72 hours stop triggering the "Needs Attention" triage queue. */
 export const FAILED_ATTENTION_WINDOW_MS = 72 * 60 * 60 * 1000;
@@ -28,6 +29,8 @@ export interface AttentionItem {
   parentResourceId?: string;
   /** Event watermark timestamp (ISO-8601). */
   at: string;
+  /** Optional ISO-8601 timestamp when a time-bounded attention item (e.g. 72h failure) expires. */
+  expiresAt?: string;
   /** Whether the caller can dismiss this item via `/api/attention/dismiss`. */
   dismissible?: boolean;
   /** Optional structured metadata for UI or external host consumers. */
@@ -64,16 +67,42 @@ export function attentionEventStamp(session: Pick<Session, 'activity' | 'updated
   return since || session.updatedAt || '';
 }
 
+export function failedAttentionExpiresAtMs(
+  session: Pick<Session, 'activity' | 'updatedAt'>,
+): number | undefined {
+  if (session.activity.state !== 'failed') return undefined;
+  const stamp = attentionEventStamp(session);
+  if (!stamp) return undefined;
+  const at = Date.parse(stamp);
+  if (!Number.isFinite(at)) return undefined;
+  return at + FAILED_ATTENTION_WINDOW_MS;
+}
+
 export function isRecentFailedSession(
   session: Pick<Session, 'activity' | 'updatedAt'>,
   now = Date.now(),
 ): boolean {
   if (session.activity.state !== 'failed') return false;
-  const stamp = attentionEventStamp(session);
-  if (!stamp) return true;
-  const at = Date.parse(stamp);
-  if (!Number.isFinite(at)) return true;
-  return now - at <= FAILED_ATTENTION_WINDOW_MS;
+  const expiresAt = failedAttentionExpiresAtMs(session);
+  if (expiresAt === undefined) return true;
+  return now <= expiresAt;
+}
+
+/**
+ * Returns the earliest future 72-hour expiry timestamp (epoch ms) among active failed sessions,
+ * enabling UI surfaces to schedule a single exact boundary recomputation without polling.
+ */
+export function nextAttentionExpiryMs(
+  sessions: readonly Pick<Session, 'activity' | 'updatedAt'>[],
+  now = Date.now(),
+): number | undefined {
+  let earliest: number | undefined;
+  for (const session of sessions) {
+    const expiresAt = failedAttentionExpiresAtMs(session);
+    if (expiresAt === undefined || expiresAt <= now) continue;
+    if (earliest === undefined || expiresAt < earliest) earliest = expiresAt;
+  }
+  return earliest;
 }
 
 export function isDismissibleAttention(session: Pick<Session, 'activity'>): boolean {
@@ -98,6 +127,12 @@ export function canArchiveSession(session: Pick<Session, 'activity'>): boolean {
   return state === 'idle' || state === 'failed' || state === 'interrupted';
 }
 
+export function isEffectivelyArchivedSession(
+  session: Pick<Session, 'activity' | 'archived'>,
+): boolean {
+  return Boolean(session.archived && canArchiveSession(session));
+}
+
 export function isAttentionSession(
   session: Pick<Session, 'id' | 'activity' | 'updatedAt' | 'archived'>,
   dismissals?: Readonly<Record<string, string>>,
@@ -119,20 +154,66 @@ export function isAttentionSession(
  * and plugin-declared failure-suppression IDs (which only silence historical `failed` remnants,
  * never live `waiting-approval`, `waiting-input`, or plugin attention signals).
  */
+export interface EffectiveAttentionOptions {
+  dismissals?: Readonly<Record<string, string>>;
+  pluginAttentionIds?: ReadonlySet<string>;
+  suppressedFailureIds?: ReadonlySet<string>;
+  now?: number;
+}
+
 export function isEffectiveAttentionSession(
   session: Pick<Session, 'id' | 'activity' | 'updatedAt' | 'archived'>,
-  options?: {
-    dismissals?: Readonly<Record<string, string>>;
-    pluginAttentionIds?: ReadonlySet<string>;
-    suppressedFailureIds?: ReadonlySet<string>;
-    now?: number;
-  },
+  options?: EffectiveAttentionOptions,
 ): boolean {
   if (options?.pluginAttentionIds?.has(session.id)) return true;
   if (session.activity.state === 'failed' && options?.suppressedFailureIds?.has(session.id)) {
     return false;
   }
   return isAttentionSession(session, options?.dismissals, options?.now);
+}
+
+export interface SessionTriageSummary {
+  attentionCount: number;
+  runningCount: number;
+  dismissedCount: number;
+  hasAttention: boolean;
+  hasRunning: boolean;
+}
+
+/**
+ * Single source of truth for desktop Sidebar, desktop rail, mobile tab bar, and attention-triage
+ * navigation counts. Attention and running are orthogonal dimensions and counted independently.
+ */
+export function summarizeSessionTriage(
+  sessions: readonly Pick<Session, 'id' | 'activity' | 'updatedAt' | 'archived'>[],
+  options?: EffectiveAttentionOptions,
+): SessionTriageSummary {
+  const now = options?.now ?? Date.now();
+  let attentionCount = 0;
+  let runningCount = 0;
+  let dismissedCount = 0;
+  for (const session of sessions) {
+    if (isEffectiveAttentionSession(session, { ...options, now })) {
+      attentionCount += 1;
+    }
+    if (isLiveRunningActivity(session.activity)) {
+      runningCount += 1;
+    }
+    if (
+      !isEffectivelyArchivedSession(session) &&
+      isRecentFailedSession(session, now) &&
+      isSessionAttentionDismissed(session, options?.dismissals)
+    ) {
+      dismissedCount += 1;
+    }
+  }
+  return {
+    attentionCount,
+    runningCount,
+    dismissedCount,
+    hasAttention: attentionCount > 0,
+    hasRunning: runningCount > 0,
+  };
 }
 
 const severityRank: Record<AttentionSeverity, number> = {
@@ -170,6 +251,7 @@ export function computeSessionAttention(
     const at = isFailed
       ? attentionEventStamp(session)
       : session.activity.since || session.updatedAt || '';
+    const expiresAtMs = isFailed ? failedAttentionExpiresAtMs(session) : undefined;
     items.push({
       id: 'session:' + session.id,
       source: 'core',
@@ -178,6 +260,7 @@ export function computeSessionAttention(
       title: session.title || session.id,
       sessionId: session.id,
       at,
+      ...(expiresAtMs !== undefined && { expiresAt: new Date(expiresAtMs).toISOString() }),
       dismissible: isFailed,
       metadata: {
         agent: session.agent,

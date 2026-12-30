@@ -1,5 +1,7 @@
 import {
   compareIsoTimestamps,
+  isBlockingSessionActivity,
+  isLiveRunningActivity,
   isSessionUnreadByCursor,
   sessionRecencyAt,
   type QuotaOverviewItem,
@@ -75,8 +77,8 @@ export function classifyHudSession(
   const state = session.activity?.state;
   const unread = isSessionUnread(session, options.readAt);
   let status: HudSessionStatus;
-  if (state === 'waiting-approval' || state === 'waiting-input') status = 'waiting';
-  else if (state === 'running') status = 'working';
+  if (isBlockingSessionActivity(session.activity)) status = 'waiting';
+  else if (isLiveRunningActivity(session.activity)) status = 'working';
   else if (unread && state === 'idle') status = 'unread';
   else if (options.cooldown) status = 'cooldown';
   else status = 'idle';
