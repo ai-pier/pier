@@ -1,5 +1,6 @@
 export { maintenanceLabel, type DeviceMaintenance } from '@ai-pier/core';
 export { MessageFlow } from './MessageFlow.tsx';
+export { setHighlightWorkerUrl } from './flow/highlight-worker.ts';
 export {
   buildAssistantMessageExcerpt,
   buildUserMessageExcerpt,

@@ -1,69 +1,37 @@
 import { OutlineFab } from './OutlineFab.tsx';
-import {
-  useCallback,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type UIEvent,
-  type WheelEvent,
-} from 'react';
-import {
-  parsePromptEnvelopes,
-  type Detail,
-  type ParsedSessionMention,
-  type SessionMention,
-} from '@ai-pier/core';
+import { useCallback, useLayoutEffect, useRef, useState, type WheelEvent } from 'react';
+import type { Detail, ParsedSessionMention, SessionMention } from '@ai-pier/core';
 import { appBase } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import {
   MessageFlow,
+  setHighlightWorkerUrl,
   SubmissionPreview,
   type FileLinkRef,
   type PierToolBodyLoader,
   type MessageRenderers,
 } from '@ai-pier/react';
-import { exchangeStartAt, selectExchanges } from '@ai-pier/core/timeline';
+import { exchangeStartAt } from '@ai-pier/core/timeline';
 import type { PierClient } from '@ai-pier/sdk';
 import { TranscriptHistoryBanner } from './TranscriptHistoryBanner.tsx';
 import { TranscriptSubmissions } from './TranscriptSubmissions.tsx';
+import { userPrompts } from './transcript-prompts.ts';
+import { useTranscriptJump, type TranscriptJump } from './useTranscriptJump.ts';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
 import { useMessageJumpHighlight } from './useSessionMessageJump.ts';
 import { createTranscriptAutoLoadGuard, nearTranscriptEnd } from './transcript-viewport.ts';
 import type { ThreadMessageFlowActions } from './workspace/useThreadMessageActions.tsx';
 
-export function userPrompts(
-  messages: Detail['messages'],
-  transform: (text: string) => import('@ai-pier/core/plugin').BubblePresentation = (text) => ({
-    text,
-  }),
-) {
-  return selectExchanges(messages).flatMap(({ prompt }) => {
-    if (!prompt.length) return [];
-    const raw = prompt
-      .filter((m) => !m.presentation)
-      .map((m) => m.text)
-      .join(' ');
-    const outer = transform(raw);
-    const mentions = parsePromptEnvelopes(outer.text);
-    const text =
-      (mentions.text === outer.text ? mentions.text : transform(mentions.text).text).trim() ||
-      outer.pills?.[0]?.label ||
-      '';
-    return [{ id: prompt[0].id, text: text.slice(0, 120) || '附件' }];
-  });
-}
+export { userPrompts };
 
 const pageSize = 50;
+setHighlightWorkerUrl(appBase() + 'assets/highlight-worker.js');
 const transcriptRenderers: MessageRenderers = {
   work: ({ exchange, steps, preset }) => (exchange.live && !steps.length ? null : preset),
 };
 
 type Prompts = ReturnType<typeof userPrompts>;
-interface Jump {
-  messageId: string;
-  nonce?: number;
-  align?: 'start' | 'center';
-}
+type Jump = TranscriptJump;
 
 export interface InitialSubmissionPreview {
   requestId: string;
@@ -133,6 +101,8 @@ export function Transcript({
   const prevStart = useRef(start);
   const prevFirstMessageId = useRef<string | undefined>(messages[0]?.id);
   const prevMessageCount = useRef(messages.length);
+  const prevEarlierLoading = useRef(earlierLoading);
+  const prevEarlierError = useRef(Boolean(earlierError));
   const handledJump = useRef<Jump>(undefined);
   const { clearHighlight: clearJumpHighlight, flashHighlight } = useMessageJumpHighlight();
 
@@ -149,6 +119,27 @@ export function Transcript({
       controller.dispose();
     };
   }, [session.id, clearJumpHighlight]);
+
+  const commitFrameIndicators = useCallback(
+    (commit: { scrollable: boolean; showLatest: boolean; shouldLoad: boolean }) => {
+      setScrollable((prev) => (prev === commit.scrollable ? prev : commit.scrollable));
+      setShowLatest((prev) => (prev === commit.showLatest ? prev : commit.showLatest));
+      if (commit.shouldLoad) scrollStateRef.current.triggerEarlier(false);
+    },
+    [],
+  );
+
+  const getViewport = useCallback(() => viewport.current, []);
+
+  const getScrollContext = useCallback(() => {
+    const state = scrollStateRef.current;
+    return {
+      hasEarlier: state.hasEarlier,
+      loading: state.earlierLoading,
+      hasError: state.hasError,
+      hasMessages: state.hasMessages,
+    };
+  }, []);
 
   const updateViewportIndicators = useCallback((nextScrollable: boolean) => {
     setScrollable((prev) => (prev === nextScrollable ? prev : nextScrollable));
@@ -167,17 +158,43 @@ export function Transcript({
         firstMessageId !== undefined &&
         firstMessageId !== prevFirstMessageId.current &&
         messages.length > prevMessageCount.current);
+    const wasLoadingOrError = prevEarlierLoading.current || prevEarlierError.current;
     prevStart.current = start;
     prevFirstMessageId.current = firstMessageId;
     prevMessageCount.current = messages.length;
+    prevEarlierLoading.current = earlierLoading;
+    prevEarlierError.current = Boolean(earlierError);
 
-    const nextScrollable = guard.current!.syncLayout(viewport.current, {
+    const controller = guard.current!;
+    const layoutCtx = {
       loading: earlierLoading,
       hasError: Boolean(earlierError),
       hasMessages: messages.length > 0,
       contentPrepended,
-    });
-    updateViewportIndicators(nextScrollable);
+    };
+
+    // Keep pre-paint synchronous anchoring for initial positioning, history prepend,
+    // and loading/error enter or exit transitions so there is zero flash and <= 2px anchor drift.
+    if (
+      !controller.isInitialized() ||
+      contentPrepended ||
+      earlierLoading ||
+      earlierError ||
+      wasLoadingOrError
+    ) {
+      const nextScrollable = controller.syncLayout(viewport.current, layoutCtx);
+      updateViewportIndicators(nextScrollable);
+      return;
+    }
+
+    // Coalesce ordinary streaming message commits into the single per-frame rAF pass.
+    controller.scheduleFrameSync(
+      getViewport,
+      'layout',
+      getScrollContext,
+      commitFrameIndicators,
+      layoutCtx,
+    );
   }, [
     session.id,
     messages,
@@ -189,49 +206,37 @@ export function Transcript({
     earlierLoading,
     earlierError,
     updateViewportIndicators,
+    getViewport,
+    getScrollContext,
+    commitFrameIndicators,
   ]);
-
-  const hasMessagesRef = useRef(messages.length > 0);
-  hasMessagesRef.current = messages.length > 0;
 
   useLayoutEffect(() => {
     if (!reading.current || !viewport.current) return;
     const observer = new ResizeObserver(() => {
-      const nextScrollable = guard.current!.syncResize(viewport.current, hasMessagesRef.current);
-      updateViewportIndicators(nextScrollable);
+      guard.current!.scheduleFrameSync(
+        getViewport,
+        'resize',
+        getScrollContext,
+        commitFrameIndicators,
+      );
     });
     observer.observe(reading.current);
     observer.observe(viewport.current);
     return () => observer.disconnect();
-  }, [session.id, updateViewportIndicators]);
+  }, [session.id, getViewport, getScrollContext, commitFrameIndicators]);
 
-  useLayoutEffect(() => {
-    if (!jump || jump === handledJump.current) return;
-    const index = messages.findIndex((m) => m.id === jump.messageId);
-    if (index < 0) return;
-    const exchangeStart = exchangeStartAt(messages, index);
-    if (index < start) {
-      setFirstId(messages[exchangeStart].id);
-      return;
-    }
-    const fallbackId = messages[exchangeStart]?.id;
-    const target =
-      viewport.current?.querySelector<HTMLElement>(
-        `[data-message-id="${CSS.escape(jump.messageId)}"]`,
-      ) ??
-      (fallbackId && fallbackId !== jump.messageId
-        ? viewport.current?.querySelector<HTMLElement>(
-            `[data-message-id="${CSS.escape(fallbackId)}"]`,
-          )
-        : null);
-    if (target && viewport.current) {
-      handledJump.current = jump;
-      target.scrollIntoView({ block: jump.align ?? 'start' });
-      guard.current!.markProgrammaticJump(viewport.current);
-      setShowLatest(!guard.current!.isFollowing() && !nearTranscriptEnd(viewport.current));
-      flashHighlight(target);
-    }
-  }, [jump, start, messages, flashHighlight]);
+  useTranscriptJump({
+    jump,
+    handledJump,
+    messages,
+    start,
+    viewport,
+    guard,
+    setFirstId,
+    setShowLatest,
+    flashHighlight,
+  });
 
   const triggerEarlier = useCallback(
     (manual: boolean) => {
@@ -265,20 +270,14 @@ export function Transcript({
     triggerEarlier,
   };
 
-  const handleScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
-    const el = event.currentTarget;
-    const state = scrollStateRef.current;
-    const result = guard.current!.handleScroll(el, {
-      hasEarlier: state.hasEarlier,
-      loading: state.earlierLoading,
-      hasError: state.hasError,
-      hasMessages: state.hasMessages,
-    });
-    setScrollable((prev) => (prev === result.scrollable ? prev : result.scrollable));
-    const nextShowLatest = result.scrollable && !result.follow;
-    setShowLatest((prev) => (prev === nextShowLatest ? prev : nextShowLatest));
-    if (result.shouldLoad) state.triggerEarlier(false);
-  }, []);
+  const handleScroll = useCallback(() => {
+    guard.current!.scheduleFrameSync(
+      getViewport,
+      'scroll',
+      getScrollContext,
+      commitFrameIndicators,
+    );
+  }, [getViewport, getScrollContext, commitFrameIndicators]);
 
   const handleWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
     const el = event.currentTarget;

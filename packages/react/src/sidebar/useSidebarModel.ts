@@ -136,13 +136,17 @@ export function useSidebarModel(
 
   const attentionSet = useStableIdSet(partition.attention);
   const suppressedFailureSet = useStableIdSet(partition.suppressedFailureAttention);
+  const hiddenSet = useStableIdSet(partition.hidden);
 
-  const isSessionAttention = (s: Session) =>
-    isEffectiveAttentionSession(s, {
-      dismissals,
-      pluginAttentionIds: attentionSet,
-      suppressedFailureIds: suppressedFailureSet,
-    });
+  const isSessionAttention = useCallback(
+    (s: Session) =>
+      isEffectiveAttentionSession(s, {
+        dismissals,
+        pluginAttentionIds: attentionSet,
+        suppressedFailureIds: suppressedFailureSet,
+      }),
+    [dismissals, attentionSet, suppressedFailureSet],
+  );
 
   // Single-source triage summary shared with MobileTabBar, CommandBar, and attention navigation.
   const counts = useMemo(
@@ -167,6 +171,9 @@ export function useSidebarModel(
 
   const baseFiltered = useMemo(() => {
     const needle = deferredSearch.trim().toLowerCase();
+    if (!activeAgent && activeDevice === 'all' && !needle) {
+      return sessions;
+    }
     return sessions.filter((s) => {
       if (activeAgent && s.agent !== activeAgent) return false;
       if (activeDevice !== 'all' && (s.device?.id ?? 'center') !== activeDevice) return false;
@@ -182,7 +189,7 @@ export function useSidebarModel(
       if (triage === 'running') return isRunningSession(s);
       return true;
     });
-  }, [baseFiltered, triage, dismissals, partition, expiryTick]);
+  }, [baseFiltered, triage, isSessionAttention, expiryTick]);
 
   const matchedCommands = useMemo(
     () => filterSidebarSearchCommands(searchCommands, deferredSearch),
@@ -216,7 +223,7 @@ export function useSidebarModel(
     const archived: Session[] = [];
     const suppressArchived = partitioned && partition.suppressStandalone;
     for (const s of filtered) {
-      if (partitioned && partition.hidden.has(s.id)) continue;
+      if (partitioned && hiddenSet.has(s.id)) continue;
       if (isEffectivelyArchived(s)) {
         if (!suppressArchived) archived.push(s);
       } else {
@@ -236,11 +243,19 @@ export function useSidebarModel(
       }
     }
     return { standaloneActive: active, archivedItems: archived };
-  }, [filtered, partitioned, partition.hidden, partition.suppressStandalone, pinnedOrder]);
+  }, [filtered, partitioned, hiddenSet, partition.suppressStandalone, pinnedOrder]);
+
+  const prevGroupsRef = useRef<Map<string, { key: string; title: string; items: Session[] }>>(
+    new Map(),
+  );
 
   const groups = useMemo(() => {
     if (groupMode === 'none') {
-      return standaloneActive.length ? [{ key: 'all', title: '', items: standaloneActive }] : [];
+      const next = standaloneActive.length
+        ? [{ key: 'all', title: '', items: standaloneActive }]
+        : [];
+      prevGroupsRef.current = new Map(next.map((g) => [g.key, g]));
+      return next;
     }
     const buckets = new Map<string, { title: string; items: Session[]; live: boolean }>();
     for (const s of standaloneActive) {
@@ -259,21 +274,27 @@ export function useSidebarModel(
         buckets.set(key, { title, items: [s], live });
       }
     }
-    return [...buckets.entries()]
+    const prevMap = prevGroupsRef.current;
+    const nextGroups = [...buckets.entries()]
       .sort(([, a], [, b]) => {
         if (a.live !== b.live) return a.live ? -1 : 1;
         return b.items.length - a.items.length;
       })
-      .map(([key, value]) => ({ key, title: value.title, items: value.items }));
-  }, [
-    standaloneActive,
-    groupMode,
-    dismissals,
-    attentionSet,
-    suppressedFailureSet,
-    isEn,
-    centerLabel,
-  ]);
+      .map(([key, value]) => {
+        const prev = prevMap.get(key);
+        if (
+          prev &&
+          prev.title === value.title &&
+          prev.items.length === value.items.length &&
+          prev.items.every((item, idx) => item === value.items[idx])
+        ) {
+          return prev;
+        }
+        return { key, title: value.title, items: value.items };
+      });
+    prevGroupsRef.current = new Map(nextGroups.map((g) => [g.key, g]));
+    return nextGroups;
+  }, [standaloneActive, groupMode, isSessionAttention, isEn, centerLabel]);
 
   const clearFilters = useCallback(() => {
     setSearch('');

@@ -48,12 +48,21 @@
   height: 14px;
 }
 :where([data-pier-ui]) .flow-waiting-dot {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--pier-link, #0066c9);
-  box-shadow: 0 0 0 0 color-mix(in srgb, var(--pier-link, #0066c9) 45%, transparent);
   animation: pier-waiting-breathe 2.4s ease-in-out infinite;
+}
+:where([data-pier-ui]) .flow-waiting-dot::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--pier-link, #0066c9) 32%, transparent);
+  pointer-events: none;
+  animation: pier-waiting-halo 2.4s ease-in-out infinite;
 }
 :where([data-pier-ui]) .flow-waiting-label {
   min-width: 0;
@@ -111,11 +120,20 @@
   0%,
   100% {
     opacity: 0.55;
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--pier-link, #0066c9) 35%, transparent);
   }
   50% {
     opacity: 1;
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--pier-link, #0066c9) 0%, transparent);
+  }
+}
+@keyframes pier-waiting-halo {
+  0%,
+  100% {
+    opacity: 0.5;
+    transform: scale(0.5);
+  }
+  50% {
+    opacity: 0;
+    transform: scale(1);
   }
 }
 @media (max-width: 639px) {
@@ -131,6 +149,10 @@
   :where([data-pier-ui]) .flow-waiting-dot {
     animation: none;
     opacity: 0.85;
+  }
+  :where([data-pier-ui]) .flow-waiting-dot::after {
+    animation: none;
+    opacity: 0;
   }
   :where([data-pier-ui]) .flow-waiting-chevron {
     transition: none;

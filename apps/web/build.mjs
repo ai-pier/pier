@@ -255,6 +255,17 @@ try {
       );
     }
   }
+  await build({
+    absWorkingDir: repoRoot,
+    entryPoints: ['packages/react/src/flow/highlight.worker.ts'],
+    outfile: join(staging, 'assets/highlight-worker.js'),
+    bundle: true,
+    minify: true,
+    sourcemap: noSourcemaps ? false : 'external',
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+  });
   await precompressBuildOutput(staging);
   // A generation owns its complete output. Retaining previous hashed assets can
   // otherwise ship deleted code in later distributions.

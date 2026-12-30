@@ -1,10 +1,10 @@
-import { memo, useEffect, useRef, useLayoutEffect, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useLayoutEffect, useState, type ReactNode } from 'react';
 import type { FileChange, Presentation, StepStatus, ToolBody, ToolBodyRef } from '@ai-pier/core';
 import { normalizePlanStepStatus, type PlanStepItem } from '@ai-pier/core/timeline';
 import type { PierToolBodyLoader } from '../tool-body-loader.ts';
 import type { PierLocale } from '../primitives/shared.ts';
-import { tokenizeThinkingText, thinkingPlainText } from './rich-content/thinking-text.ts';
-import { diffLines } from './rich-content/diff-lines.ts';
+import { resolveFileChangeDiff, tokenizeThinkingTextCached } from './steps-cache.ts';
+import { observeElementResize } from './steps-observer.ts';
 import { print, record, rows, string } from './view-data.ts';
 import { RichText } from './RichText.tsx';
 import { elapsed } from './duration.ts';
@@ -158,13 +158,9 @@ function LabeledValue({ title, value }: { title: string; value: unknown }) {
 }
 
 function DiffContent({ change }: { change: FileChange }) {
-  let content = change.diff;
-  if (content === undefined && change.before !== undefined && change.after !== undefined) {
-    const ops = diffLines(change.before.split('\n'), change.after.split('\n'), 8000, 350);
-    if (ops)
-      content = ops.map((op) => ({ same: ' ', add: '+', del: '-' })[op.kind] + op.text).join('\n');
-  }
-  if (content === undefined)
+  const content = useMemo(() => resolveFileChangeDiff(change), [change]);
+  const lines = useMemo(() => (content === undefined ? null : content.split('\n')), [content]);
+  if (!lines)
     return (
       <>
         <LabeledValue title="变更前" value={change.before} />
@@ -174,7 +170,7 @@ function DiffContent({ change }: { change: FileChange }) {
   return (
     <pre className="flow-diff" data-testid="diff">
       <code>
-        {content.split('\n').map((line, i) => (
+        {lines.map((line, i) => (
           <span
             key={i}
             className={
@@ -619,23 +615,28 @@ export const PlanStep = memo(function PlanStep({
 });
 
 export const Reasoning = memo(function Reasoning({ text }: { text: string }) {
-  const raw = text.trim(),
-    preview = raw.replace(/\s+/g, ' ');
-  const [open, setOpen] = useState(false),
-    [overflow, setOverflow] = useState(false);
+  const raw = text.trim();
+  const preview = useMemo(() => raw.replace(/\s+/g, ' '), [raw]);
+  const [open, setOpen] = useState(false);
+  const [overflow, setOverflow] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const node = ref.current;
     if (!node || open) return;
-    const measure = () => setOverflow(node.scrollWidth > node.clientWidth + 1);
+    const measure = () => {
+      const next = node.scrollWidth > node.clientWidth + 1;
+      setOverflow((prev) => (prev === next ? prev : next));
+    };
     measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
+    return observeElementResize(node, measure);
   }, [preview, open]);
-  if (!raw) return null;
+  const tokenized = useMemo(
+    () => (raw ? tokenizeThinkingTextCached(open ? raw : preview) : null),
+    [raw, preview, open],
+  );
+  if (!raw || !tokenized) return null;
   const expandable = open || overflow || /[\r\n]/.test(raw);
-  const tokens = tokenizeThinkingText(open ? raw : preview);
+  const { tokens, plainText } = tokenized;
   return (
     <div
       className="flow-reason"
@@ -665,11 +666,7 @@ export const Reasoning = memo(function Reasoning({ text }: { text: string }) {
       <span aria-hidden="true" className="flow-step-status">
         <StepIcon name="spark" />
       </span>
-      <span
-        ref={ref}
-        className="flow-thought"
-        title={!open ? thinkingPlainText(tokens) : undefined}
-      >
+      <span ref={ref} className="flow-thought" title={!open ? plainText : undefined}>
         {tokens.map((t, i) =>
           t.kind === 'strong' ? (
             <strong key={i}>{t.value}</strong>
