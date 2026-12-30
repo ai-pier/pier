@@ -4,7 +4,7 @@ import {
   disallowedToolsLimits,
   pierMcpAccessModes,
   serviceTierIdPattern,
-} from '@ai-pier/core';
+} from '@ai-pier/core/mcp-contracts';
 import { z } from 'zod';
 
 export const disallowedToolsSchema = z

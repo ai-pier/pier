@@ -106,6 +106,11 @@ export class SessionDirectory {
     }
   }
 
+  /** Current invalidation epoch for downstream response caches. */
+  get invalidationEpoch(): number {
+    return this.summaryEpoch;
+  }
+
   /**
    * Explicitly invalidate any cached summary (e.g. when a federated remote node's
    * online/offline status changes and alters merged remote issues).

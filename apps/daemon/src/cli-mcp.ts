@@ -4,7 +4,7 @@ import {
   pierMcpToolsModes,
   type PierMcpAccess,
   type PierMcpToolsMode,
-} from '@ai-pier/core';
+} from '@ai-pier/core/mcp-contracts';
 import type { PierClient } from '@ai-pier/sdk';
 
 export interface McpCliContext {

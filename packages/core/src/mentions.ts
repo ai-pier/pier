@@ -1,6 +1,12 @@
 import { parsePeerMessageEnvelope } from './peer-message.ts';
 import type { Agent, Detail } from './index.ts';
 import { clipSummaryText, summaryExchange } from './exchange-summary.ts';
+import {
+  sessionMentionLimits,
+  sessionMentionModes,
+  type SessionMentionMode,
+} from './mcp-contracts.ts';
+export { sessionMentionLimits, sessionMentionModes, type SessionMentionMode };
 import { sanitizeFailureDetail } from './turn-failure-parse.ts';
 
 const GENERIC_FAILURE_SUMMARIES = new Set([
@@ -9,9 +15,6 @@ const GENERIC_FAILURE_SUMMARIES = new Set([
   'execution failed',
   'failed',
 ]);
-
-export const sessionMentionModes = ['auto', 'reference', 'summary'] as const;
-export type SessionMentionMode = (typeof sessionMentionModes)[number];
 
 export interface SessionMention {
   sessionId: string;
@@ -44,13 +47,6 @@ export interface ParsedSessionMention {
   cwd?: string;
   summary?: string;
 }
-
-export const sessionMentionLimits = {
-  count: 8,
-  titleChars: 120,
-  summaryChars: 300,
-  promptFallbackChars: 160,
-} as const;
 
 const ENVELOPE_OPEN = '<pier-mentions>';
 const ENVELOPE_CLOSE = '</pier-mentions>';

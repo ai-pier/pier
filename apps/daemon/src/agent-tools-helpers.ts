@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { InjectOptions } from 'fastify';
-import { PierError } from '@ai-pier/core';
+import { PierError } from '@ai-pier/core/mcp-contracts';
 
 export type InternalToolCaller = <T>(
   request: InjectOptions,

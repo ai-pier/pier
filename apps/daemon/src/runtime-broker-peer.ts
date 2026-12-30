@@ -101,11 +101,11 @@ export class BrokerPeer {
   }
 
   private encodeFrame(frame: Frame): string {
-    return (
-      JSON.stringify(frame)
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029') + '\n'
-    );
+    const json = JSON.stringify(frame);
+    if (json.indexOf('\u2028') === -1 && json.indexOf('\u2029') === -1) {
+      return json + '\n';
+    }
+    return json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') + '\n';
   }
 
   send(frame: Frame) {

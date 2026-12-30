@@ -2,6 +2,8 @@ import type { FastifyInstance, InjectOptions } from 'fastify';
 import { z } from 'zod';
 import {
   agentIdPattern,
+  collaborationFilters,
+  conversationLimits,
   peerMessageReplyModes,
   peerSessionIdPattern,
   pierMcpAccessModes,
@@ -11,16 +13,12 @@ import {
   providerWireApis,
   sessionMentionLimits,
   sessionMentionModes,
+  sessionSearchScopes,
   sessionWaitTargets,
   shareIdPattern,
   shareModes,
-} from '@ai-pier/core';
+} from '@ai-pier/core/mcp-contracts';
 import type { HubPrincipal } from './hub-policy.ts';
-import {
-  collaborationFilters,
-  conversationLimits,
-  sessionSearchScopes,
-} from '@ai-pier/core/agent-view';
 import { collaborativeCreationSchema, imagesSchema, settingsSchema } from './reply-schemas.ts';
 import {
   buildRoutingToolRequest,

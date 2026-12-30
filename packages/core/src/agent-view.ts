@@ -24,19 +24,13 @@ export {
   type SessionSearchScope,
 };
 import { clipSummaryText, summaryExchange } from './exchange-summary.ts';
+import {
+  collaborationFilters,
+  conversationLimits,
+  type CollaborationFilter,
+} from './mcp-contracts.ts';
+export { collaborationFilters, conversationLimits, type CollaborationFilter };
 import { selectLatestPlan, visibleAnswer } from './timeline.ts';
-
-/** Text budgets count UTF-16 code units and never split a surrogate pair. */
-export const conversationLimits = {
-  defaultTurns: 2,
-  maxTurns: 10,
-  defaultMatches: 10,
-  maxMatches: 50,
-  messagesPerExchange: 12,
-  charactersPerExchange: 3200,
-  charactersPerMessage: 1400,
-  charactersPerStep: 320,
-} as const;
 
 function bounded(value: number | undefined, defaultValue: number, maximum: number) {
   return value === undefined || !Number.isFinite(value)
@@ -50,8 +44,6 @@ export interface SessionMatches extends SessionList {
   contentMatches?: SessionContentMatch[];
   contentIndex?: SessionContentIndexStatus;
 }
-export const collaborationFilters = ['enabled', 'none'] as const;
-export type CollaborationFilter = (typeof collaborationFilters)[number];
 export interface SessionMatchOptions {
   agent?: Agent;
   limit?: number;

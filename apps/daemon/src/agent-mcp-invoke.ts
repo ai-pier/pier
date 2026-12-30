@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { PierError } from '@ai-pier/core';
-import { PierClientError } from '@ai-pier/sdk';
+import { PierError } from '@ai-pier/core/mcp-contracts';
+import { PierClientError } from '@ai-pier/sdk/local';
 
 export const MCP_CONNECT_RETRY_DELAYS_MS = [150, 300, 500, 800, 1000] as const;
 

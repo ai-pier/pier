@@ -9,7 +9,7 @@ import {
   type ExtensionSummaryResponse,
   type ScheduleOverviewResponse,
   type UsageOverviewResponse,
-} from '@ai-pier/core';
+} from '@ai-pier/core/plugin';
 
 type RequestFn = <T>(path: string, init: RequestInit) => Promise<T>;
 

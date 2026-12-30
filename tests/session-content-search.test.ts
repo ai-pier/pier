@@ -1379,7 +1379,7 @@ test('Bounded backfill passes recentTurns=200, only subscribes to turn.completed
   assert.deepEqual(readLog[0]?.options, {
     recentTurns: 200,
     toolBodies: 'on-demand',
-    bypassCache: true,
+    bypassCache: false,
     proseOnly: true,
   });
   const visibleMap = new Map(localList.sessions.map((s) => [s.id, s]));

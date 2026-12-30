@@ -521,8 +521,7 @@ export interface Operation {
 
 export * from './session-share.ts';
 
-export const sessionWaitTargets = ['idle', 'turn_end', 'approval', 'any_change'] as const;
-export type SessionWaitUntil = (typeof sessionWaitTargets)[number];
+export { sessionWaitTargets, type SessionWaitUntil } from './mcp-contracts.ts';
 
 export interface SessionWaitResult {
   sessionId: string;

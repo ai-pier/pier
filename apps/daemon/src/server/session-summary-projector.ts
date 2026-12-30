@@ -18,6 +18,7 @@ export interface SessionSelectionSummary {
 }
 
 export interface SessionSummaryProjector {
+  readonly revision: number;
   recordSelection(
     sessionId: string,
     selection?: Pick<ReplySettings, 'model' | 'effort' | 'serviceTier'>,
@@ -103,8 +104,19 @@ export function createSessionSummaryProjector(deps: {
   const completedAtBySession = new Map<string, string>();
   const selectionBySession = new Map<string, SessionSelectionSummary>();
   const activeToolBySession = new Map<string, string>();
+  let revision = 0;
   let hydrated = false;
   let hydrating: Promise<void> | undefined;
+
+  function deleteActiveTool(sid: string): void {
+    if (activeToolBySession.delete(sid)) revision += 1;
+  }
+
+  function setActiveTool(sid: string, toolName: string): void {
+    if (activeToolBySession.get(sid) === toolName) return;
+    setBounded(activeToolBySession, sid, toolName, MAX_TRACKED_ACTIVE_TOOLS);
+    revision += 1;
+  }
 
   function recordCompleted(sessionId: string, observedAt: string): void {
     const id = sessionId.trim();
@@ -113,6 +125,7 @@ export function createSessionSummaryProjector(deps: {
     const prev = completedAtBySession.get(id);
     if (!prev || compareIsoTimestamps(at, prev) > 0) {
       setBounded(completedAtBySession, id, at, MAX_TRACKED_COMPLETIONS);
+      revision += 1;
     }
   }
 
@@ -142,7 +155,15 @@ export function createSessionSummaryProjector(deps: {
           ? { serviceTier: prev.serviceTier }
           : {}),
     };
+    if (
+      prev?.model === merged.model &&
+      prev?.effort === merged.effort &&
+      prev?.serviceTier === merged.serviceTier
+    ) {
+      return;
+    }
     setBounded(selectionBySession, id, merged, MAX_TRACKED_SELECTIONS);
+    revision += 1;
   }
 
   async function ensureHydrated(): Promise<void> {
@@ -168,21 +189,25 @@ export function createSessionSummaryProjector(deps: {
   const unsubscribe = deps.events.subscribe(({ event }) => {
     const sid = event.sessionId?.trim();
     if (!sid) return;
+    if (event.type === 'session.queue.changed') {
+      revision += 1;
+      return;
+    }
     if (event.type === 'turn.completed') {
-      activeToolBySession.delete(sid);
+      deleteActiveTool(sid);
       if (event.observedAt) recordCompleted(sid, event.observedAt);
       return;
     }
     if (event.type === 'turn.failed' || event.type === 'turn.interrupted') {
-      activeToolBySession.delete(sid);
+      deleteActiveTool(sid);
       return;
     }
     if (event.type === 'session.activity') {
       if (!event.activity || event.activity.state !== 'running') {
-        activeToolBySession.delete(sid);
+        deleteActiveTool(sid);
       } else {
         const sanitized = sanitizeActiveToolName(event.activity.activeTool);
-        if (sanitized) setBounded(activeToolBySession, sid, sanitized, MAX_TRACKED_ACTIVE_TOOLS);
+        if (sanitized) setActiveTool(sid, sanitized);
       }
       return;
     }
@@ -190,13 +215,13 @@ export function createSessionSummaryProjector(deps: {
       const tool = event.tool;
       if (tool?.status === 'running') {
         const sanitized = sanitizeActiveToolName(tool.name);
-        if (sanitized) setBounded(activeToolBySession, sid, sanitized, MAX_TRACKED_ACTIVE_TOOLS);
+        if (sanitized) setActiveTool(sid, sanitized);
       } else if (
         tool?.status === 'completed' ||
         tool?.status === 'failed' ||
         tool?.status === 'interrupted'
       ) {
-        activeToolBySession.delete(sid);
+        deleteActiveTool(sid);
       }
       return;
     }
@@ -205,7 +230,7 @@ export function createSessionSummaryProjector(deps: {
       event.type === 'tool.failed' ||
       event.type === 'tool.interrupted'
     ) {
-      activeToolBySession.delete(sid);
+      deleteActiveTool(sid);
     }
   });
 
@@ -227,6 +252,9 @@ export function createSessionSummaryProjector(deps: {
   }
 
   return {
+    get revision() {
+      return revision;
+    },
     recordSelection,
     recordCompleted,
     async projectSessions(sessions) {

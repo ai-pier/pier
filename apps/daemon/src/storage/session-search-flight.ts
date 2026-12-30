@@ -28,6 +28,149 @@ export function isSearchActivityEvent(type: string): boolean {
   );
 }
 
+export function isTerminalSearchEvent(type: string): boolean {
+  return type === 'turn.completed' || type === 'turn.failed' || type === 'turn.interrupted';
+}
+
+export function isWorkingSearchState(state?: string): boolean {
+  return state === 'running' || state === 'waiting-approval' || state === 'waiting-input';
+}
+
+export function isTerminalSearchState(state?: string): boolean {
+  return state === 'idle' || state === 'failed' || state === 'interrupted';
+}
+
+export type SearchEventDecision =
+  | { action: 'ignore' }
+  | { action: 'removed' }
+  | { action: 'mark_running' }
+  | {
+      action: 'schedule';
+      kind: 'standard' | 'running';
+      clearRunning?: boolean;
+      markRunning?: boolean;
+    };
+
+/**
+ * Classifies an event for incremental search indexing so actively running
+ * sessions use the throttled cache-backed window while terminal transitions
+ * flush promptly.
+ */
+export function classifySearchEvent(
+  event: { type: string; activity?: { state?: string } },
+  wasRunning: boolean,
+  hasRunningTimer: boolean,
+): SearchEventDecision {
+  if (event.type === 'session.removed') return { action: 'removed' };
+  if (
+    event.type === 'turn.started' ||
+    event.type === 'turn.preparing' ||
+    event.type === 'turn.waiting'
+  ) {
+    return { action: 'mark_running' };
+  }
+  if (isTerminalSearchEvent(event.type)) {
+    return { action: 'schedule', kind: 'standard', clearRunning: true };
+  }
+  if (event.type === 'session.activity') {
+    const state = event.activity?.state;
+    if (isWorkingSearchState(state)) return { action: 'mark_running' };
+    if (isTerminalSearchState(state)) {
+      return wasRunning || hasRunningTimer
+        ? { action: 'schedule', kind: 'standard', clearRunning: true }
+        : { action: 'ignore' };
+    }
+    return { action: 'ignore' };
+  }
+  if (event.type === 'session.discovered') {
+    return isWorkingSearchState(event.activity?.state)
+      ? { action: 'schedule', kind: 'running', markRunning: true }
+      : { action: 'schedule', kind: 'standard', clearRunning: true };
+  }
+  if (event.type === 'session.updated') {
+    return { action: 'schedule', kind: wasRunning ? 'running' : 'standard' };
+  }
+  return { action: 'ignore' };
+}
+
+const MAX_RUNNING_SESSIONS = 4_096;
+
+export interface ActivityDebounceScheduler {
+  markRunning(sessionId: string): void;
+  clearRunning(sessionId: string): void;
+  isRunning(sessionId: string): boolean;
+  hasRunningTimer(sessionId: string): boolean;
+  schedule(sessionId: string, kind: 'standard' | 'running'): void;
+  cancel(sessionId: string): void;
+  clear(): void;
+}
+
+export function createActivityDebounceScheduler(options: {
+  debounceMs: number;
+  runningDebounceMs: number;
+  isClosed: () => boolean;
+  onFire: (sessionId: string) => void;
+}): ActivityDebounceScheduler {
+  const pending = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; kind: 'standard' | 'running' }
+  >();
+  const running = new Set<string>();
+
+  function markRunning(sessionId: string): void {
+    if (running.has(sessionId)) return;
+    if (running.size >= MAX_RUNNING_SESSIONS) {
+      const oldest = running.values().next().value;
+      if (oldest !== undefined) running.delete(oldest);
+    }
+    running.add(sessionId);
+  }
+
+  function cancel(sessionId: string): void {
+    const prev = pending.get(sessionId);
+    if (prev) {
+      clearTimeout(prev.timer);
+      pending.delete(sessionId);
+    }
+  }
+
+  return {
+    markRunning,
+    clearRunning(sessionId) {
+      running.delete(sessionId);
+    },
+    isRunning(sessionId) {
+      return running.has(sessionId);
+    },
+    hasRunningTimer(sessionId) {
+      return pending.get(sessionId)?.kind === 'running';
+    },
+    schedule(sessionId, kind) {
+      const id = sessionId.trim();
+      if (options.isClosed() || !id || isRemoteSessionId(id)) return;
+      const prev = pending.get(id);
+      if (kind === 'running' && prev) return;
+      if (prev) clearTimeout(prev.timer);
+      const delayMs =
+        kind === 'running'
+          ? Math.max(options.debounceMs, options.runningDebounceMs)
+          : options.debounceMs;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        if (!options.isClosed()) options.onFire(id);
+      }, delayMs);
+      timer.unref();
+      pending.set(id, { timer, kind });
+    },
+    cancel,
+    clear() {
+      for (const entry of pending.values()) clearTimeout(entry.timer);
+      pending.clear();
+      running.clear();
+    },
+  };
+}
+
 export async function loadIndexedCacheFromStorage(
   storage: Pick<SessionSearchStorage, 'getAllIndexedUpdatedAt' | 'getAllIndexedMeta'>,
   sessionFingerprints: Map<string, string>,
@@ -51,6 +194,7 @@ export async function loadIndexedCacheFromStorage(
 export interface PendingSessionRead {
   expectedUpdatedAt?: string;
   forceCheck: boolean;
+  bypassCache?: boolean;
 }
 
 interface ActiveSessionFlight {
@@ -106,6 +250,7 @@ export function createPerSessionCoordinator(): PerSessionCoordinator {
       existing.pending = {
         expectedUpdatedAt: request.expectedUpdatedAt ?? existing.pending?.expectedUpdatedAt,
         forceCheck: request.forceCheck || Boolean(existing.pending?.forceCheck),
+        bypassCache: Boolean(request.bypassCache || existing.pending?.bypassCache),
       };
       return existing.promise;
     }

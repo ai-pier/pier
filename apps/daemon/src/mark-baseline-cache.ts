@@ -31,6 +31,17 @@ export function digestMessage(message: unknown): string {
 }
 
 /**
+ * Associates an authoritative digest computed on the producing side (e.g. the
+ * runtime broker before IPC serialization) with a freshly deserialized message
+ * object so the observer avoids redundant JSON.stringify + SHA-256 passes.
+ */
+export function primeMessageDigest(message: unknown, digest: string): void {
+  if (message !== null && typeof message === 'object' && digest) {
+    digestByMessage.set(message, digest);
+  }
+}
+
+/**
  * Retention for the mark diff baseline. Marks are a reconstructible live-diff
  * cache (the native transcript is authoritative); they must not grow without
  * bound across hundreds of finished sessions. Sessions idle longer than this
@@ -42,6 +53,10 @@ export const MARK_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 export const MARK_TOTAL_HARD_CAP = 250_000;
 export const MARK_MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
 
+export const MARK_BASELINE_MAX_SESSIONS = 32;
+/** Total cached mark rows across all sessions in memory; bounds RSS for large transcripts. */
+export const MARK_BASELINE_MAX_TOTAL_ROWS = 100_000;
+
 /**
  * In-memory baseline of `marks` rows per session.
  *
@@ -51,9 +66,25 @@ export const MARK_MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
  * write-through mutations; session-wide deletes evict the entry.
  */
 export class MarkBaselineCache {
-  private readonly sessions = new LRUCache<string, Map<string, StoredMarkRow>>({
-    max: 32,
-  });
+  private readonly sessions: LRUCache<string, Map<string, StoredMarkRow>>;
+
+  constructor(options: { maxSessions?: number; maxTotalRows?: number } = {}) {
+    this.sessions = new LRUCache<string, Map<string, StoredMarkRow>>({
+      max: options.maxSessions ?? MARK_BASELINE_MAX_SESSIONS,
+      maxSize: options.maxTotalRows ?? MARK_BASELINE_MAX_TOTAL_ROWS,
+      sizeCalculation: (marks) => Math.max(1, marks.size),
+    });
+  }
+
+  get sessionCount(): number {
+    return this.sessions.size;
+  }
+
+  get totalRows(): number {
+    let total = 0;
+    for (const marks of this.sessions.values()) total += marks.size;
+    return total;
+  }
 
   get(sessionId: string): Map<string, StoredMarkRow> | undefined {
     return this.sessions.get(sessionId);

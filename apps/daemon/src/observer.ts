@@ -13,6 +13,8 @@ import { asEventStorage } from './storage/sqlite.ts';
 
 const catalogReconciliationInterval = 120_000;
 const lockContentionBackoffMs = 150;
+const liveTextScopeCooldownMs = 60_000;
+const maxLiveTextScopeCooldowns = 512;
 
 /** Reconcile independent native writers even when nobody has a browser tab open. */
 export class NativeObserver {
@@ -30,6 +32,10 @@ export class NativeObserver {
   private closed = false;
   private catalogDue = 0;
   private readonly activeSourceIssues = new Map<string, { agent: string; code: string }>();
+  private readonly liveTextScopeCooldown = new Map<
+    string,
+    { code: string; until: number; ownershipGeneration: number | undefined }
+  >();
   private readonly store: EventStorage;
   private readonly service: PierService;
   private readonly log: FastifyBaseLogger;
@@ -143,6 +149,7 @@ export class NativeObserver {
   /** Hint that a local session was just created or updated so the observer publishes it immediately. */
   hintSession(sessionId: string) {
     if (this.closed || !sessionId || parseRemote(sessionId)) return;
+    this.liveTextScopeCooldown.delete(sessionId);
     this.hints.add(sessionId);
     this.createdHints.add(sessionId);
     this.urgentHint = true;
@@ -150,16 +157,42 @@ export class NativeObserver {
     this.schedule(backoff);
   }
   private async recordText(id: string, sample: NativeLiveText) {
+    const now = Date.now();
+    const ownershipGeneration = this.service.ownershipGeneration;
+    const cooled = this.liveTextScopeCooldown.get(id);
+    if (cooled) {
+      if (now < cooled.until && cooled.ownershipGeneration === ownershipGeneration) {
+        return;
+      }
+      this.liveTextScopeCooldown.delete(id);
+    }
     try {
       const source = await this.service.resolveObservedScope(id);
       if (!this.closed && this.service.visibleRecord(id, source.cwd))
         await this.store.nativeText(source, sample);
     } catch (error) {
-      if (!this.closed)
-        this.log.warn(
-          { session: id, turn: sample.turnId, item: sample.itemId, code: failureCode(error) },
-          'pier.events.live_text_failed',
+      if (this.closed) return;
+      const code = failureCode(error);
+      if (code === 'ownership_changed' || code === 'session_not_found') {
+        if (this.liveTextScopeCooldown.size >= maxLiveTextScopeCooldowns) {
+          const oldest = this.liveTextScopeCooldown.keys().next().value;
+          if (oldest !== undefined) this.liveTextScopeCooldown.delete(oldest);
+        }
+        this.liveTextScopeCooldown.set(id, {
+          code,
+          until: Date.now() + liveTextScopeCooldownMs,
+          ownershipGeneration: this.service.ownershipGeneration,
+        });
+        this.log.debug(
+          { session: id, turn: sample.turnId, item: sample.itemId, code },
+          'pier.events.live_text_unavailable',
         );
+        return;
+      }
+      this.log.warn(
+        { session: id, turn: sample.turnId, item: sample.itemId, code },
+        'pier.events.live_text_failed',
+      );
     }
   }
   private schedule(delay: number) {
@@ -506,6 +539,7 @@ export class NativeObserver {
   }
   async close() {
     this.closed = true;
+    this.liveTextScopeCooldown.clear();
     clearTimeout(this.timer);
     clearTimeout(this.hintTimer);
     const stop = await this.observing;

@@ -75,7 +75,7 @@ export type * from './plugin-streams.ts';
 import type { SessionTopologyInfo } from './topology.ts';
 import type { PierPluginCapabilityHost, PluginCapabilityReadContext } from './capabilities.ts';
 export type * from './succession.ts';
-export type * from './topology.ts';
+export * from './topology.ts';
 export * from './capabilities.ts';
 export { pluginScopes } from './plugin-device.ts';
 export type * from './plugin-web.ts';

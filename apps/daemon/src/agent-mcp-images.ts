@@ -1,6 +1,6 @@
 import { open, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { PierError, replyImageLimits, type ReplyImage } from '@ai-pier/core';
+import { PierError, replyImageLimits, type ReplyImage } from '@ai-pier/core/mcp-contracts';
 import { rasterType } from './raster.ts';
 
 function supportedReplyMediaType(
