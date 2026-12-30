@@ -46,7 +46,7 @@ function discoverWorkspaceOfficialPluginIds(): string[] {
   ).filter(Boolean);
 }
 
-test('Release Confidence Layer 1b guard: 13 bundled & 14 workspace official plugins match catalog and plugins/*/package.json 100%', () => {
+test('Release Confidence Layer 1b guard: 14 bundled & 14 workspace official plugins match catalog and plugins/*/package.json 100%', () => {
   const catalogIds = sortedUnique(Object.keys(bundledPluginDisplay));
   const workspacePluginIds = discoverWorkspaceOfficialPluginIds();
   const bundledManifestIds = sortedUnique(
@@ -61,7 +61,7 @@ test('Release Confidence Layer 1b guard: 13 bundled & 14 workspace official plug
     buildAllPluginsShare403Checks('session-stub').map((c) => c.pluginId),
   );
 
-  assert.equal(catalogIds.length, 13, 'expected 13 official bundled plugins in plugins/catalog.ts');
+  assert.equal(catalogIds.length, 14, 'expected 14 official bundled plugins in plugins/catalog.ts');
   assert.equal(
     workspacePluginIds.length,
     14,

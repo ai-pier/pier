@@ -34,14 +34,12 @@ export function buildAllOfficialPluginManifest(repoRoot: string): OfficialPlugin
     { id: 'succession', module: resolve(repoRoot, 'plugins/succession/src/index.ts') },
     { id: 'world', module: resolve(repoRoot, 'plugins/world/src/index.ts') },
     { id: 'eval', module: resolve(repoRoot, 'plugins/eval/src/index.ts') },
+    { id: 'briefing', module: resolve(repoRoot, 'plugins/briefing/src/index.ts') },
   ];
 }
 
 export function buildAllWorkspaceOfficialPluginManifest(repoRoot: string): OfficialPluginSpec[] {
-  return [
-    ...buildAllOfficialPluginManifest(repoRoot),
-    { id: 'briefing', module: resolve(repoRoot, 'plugins/briefing/src/index.ts') },
-  ];
+  return buildAllOfficialPluginManifest(repoRoot);
 }
 
 export async function findFreePort(): Promise<number> {

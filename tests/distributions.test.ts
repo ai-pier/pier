@@ -95,6 +95,7 @@ test(
       'succession',
       'world',
       'eval',
+      'briefing',
     ];
     const allPackageNames = [
       'core',
@@ -190,6 +191,10 @@ test(
       'node_modules/@ai-pier/plugin-eval/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-eval/web/entry.js',
       'node_modules/@ai-pier/plugin-eval/skills/pier-eval/SKILL.md',
+      'node_modules/@ai-pier/plugin-briefing/dist/index.js',
+      'node_modules/@ai-pier/plugin-briefing/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-briefing/web/entry.js',
+      'node_modules/@ai-pier/plugin-briefing/SKILL.md',
       ...officialPluginIds.flatMap((id) => [
         'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
         'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
@@ -340,6 +345,7 @@ test(
     import { createSuccessionPlugin, SuccessionClient } from '@ai-pier/plugin-succession';
     import { createWorldPlugin, WorldClient } from '@ai-pier/plugin-world';
     import { createEvalPlugin, EvalClient } from '@ai-pier/plugin-eval';
+    import { createBriefingPlugin, BriefingClient } from '@ai-pier/plugin-briefing';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
@@ -373,9 +379,10 @@ test(
       createSuccessionPlugin(),
       createWorldPlugin(),
       createEvalPlugin(),
+      createBriefingPlugin(),
     ];
     const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
-    void [pluginOptions, new MattersClient(client), new SuccessionClient(client), new WorldClient(client), new EvalClient(client)];
+    void [pluginOptions, new MattersClient(client), new SuccessionClient(client), new WorldClient(client), new EvalClient(client), new BriefingClient(client)];
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
     const webHost = createPierWebPluginHost(client, { autoStart: false });
     const _hostProps: ReactHostProps & VueHostProps = { host: webHost };

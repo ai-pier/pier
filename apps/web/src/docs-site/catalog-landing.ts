@@ -423,6 +423,14 @@ export const packageMatrix: Array<{
     slug: 'plugins',
   },
   {
+    pkg: '@ai-pier/plugin-briefing',
+    role: {
+      zh: '官方可选总览收件箱插件（内置离线包、默认不开启，按需 pier plugin add briefing 安装；支持主控回复防抖分诊队列、优先级规则、AI 统筹与双向同步）',
+      en: 'Official optional Coordinator Inbox plugin (bundled offline, off by default — install on demand via pier plugin add briefing; debounced triage queue, priority rules, AI sorting & bidirectional sync)',
+    },
+    slug: 'plugins',
+  },
+  {
     pkg: '@ai-pier/runtime-*',
     role: {
       zh: '独立原生运行时适配器（Codex 含 read-only / Claude Code / Agy 含 ACP session/fork / Agy App）',

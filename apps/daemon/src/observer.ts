@@ -1,16 +1,26 @@
 import type { FastifyBaseLogger } from 'fastify';
-import {
-  PierError,
-  normalizeSourceIssueSeverity,
-  type NativeLiveText,
-  type Session,
-} from '@ai-pier/core';
+import { PierError, type NativeLiveText } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { parseRemote } from './device-hub.ts';
 import { LiveTextScopeGate } from './live-text-scope-gate.ts';
+import {
+  DEFAULT_BACKFILL_YIELD_MS,
+  DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
+  DEFAULT_MAX_PENDING_BACKFILL_MS,
+  DEFAULT_MAX_PENDING_BACKFILL_PER_PASS,
+  PendingBackfillScheduler,
+  SourceIssueTracker,
+  computeNextScanDelay,
+  failureCode,
+  raceWithTimeout,
+  runBoundedBackfillPass,
+  type NativeObserverOptions,
+} from './observer-backfill.ts';
 import { persistedBrokerChanges } from './runtime-broker-proxy.ts';
 import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
+
+export type { NativeObserverOptions };
 
 const catalogReconciliationInterval = 120_000;
 const lockContentionBackoffMs = 150;
@@ -20,7 +30,11 @@ export class NativeObserver {
   private readonly hints = new Set<string>();
   private readonly createdHints = new Set<string>();
   private readonly liveHints = new Map<string, 'session' | 'messages'>();
+  private readonly backfill = new PendingBackfillScheduler();
   private urgentHint = false;
+  private nativePending = false;
+  private hasRemainingBackfill = false;
+  private backfillNextRetryAt?: number;
   private lockBackoffUntil = 0;
   private initialReconcilePublished = false;
   private hintTimer?: NodeJS.Timeout;
@@ -30,22 +44,40 @@ export class NativeObserver {
   private observing?: Promise<() => void>;
   private closed = false;
   private catalogDue = 0;
-  private readonly activeSourceIssues = new Map<string, { agent: string; code: string }>();
+  private readonly sourceIssues = new SourceIssueTracker();
   private readonly liveTextScopeGate: LiveTextScopeGate;
   private readonly store: EventStorage;
   private readonly service: PierService;
   private readonly log: FastifyBaseLogger;
   private readonly interval: number;
+  private readonly maxPendingPerPass: number;
+  private readonly maxPendingBudgetMs: number;
+  private readonly collectSessionTimeoutMs: number;
+  private readonly backfillYieldMs: number;
   constructor(
     store: EventStoreInput,
     service: PierService,
     log: FastifyBaseLogger,
     interval = 4000,
+    options: NativeObserverOptions = {},
   ) {
     this.store = asEventStorage(store);
     this.service = service;
     this.log = log;
     this.interval = interval;
+    this.maxPendingPerPass = Math.max(
+      1,
+      options.maxPendingPerPass ?? DEFAULT_MAX_PENDING_BACKFILL_PER_PASS,
+    );
+    this.maxPendingBudgetMs = Math.max(
+      1,
+      options.maxPendingBudgetMs ?? DEFAULT_MAX_PENDING_BACKFILL_MS,
+    );
+    this.collectSessionTimeoutMs = Math.max(
+      1,
+      options.collectSessionTimeoutMs ?? DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
+    );
+    this.backfillYieldMs = Math.max(0, options.backfillYieldMs ?? DEFAULT_BACKFILL_YIELD_MS);
     this.liveTextScopeGate = new LiveTextScopeGate({
       service,
       log,
@@ -71,15 +103,23 @@ export class NativeObserver {
         if (!alreadyPersisted) {
           if (transition) {
             writes.push(
-              this.store.queueNative(id, transition).catch((error) => {
-                if (!this.closed) {
-                  this.log.warn(
-                    { session: id, code: failureCode(error) },
-                    'pier.events.queue_failed',
-                  );
-                }
-                throw error;
-              }),
+              Promise.resolve(this.store.queueNative(id, transition)).then(
+                () => {
+                  if (!this.closed) {
+                    this.nativePending = true;
+                    this.schedule(0);
+                  }
+                },
+                (error) => {
+                  if (!this.closed) {
+                    this.log.warn(
+                      { session: id, code: failureCode(error) },
+                      'pier.events.queue_failed',
+                    );
+                  }
+                  throw error;
+                },
+              ),
             );
           }
           const turnId = changedTurn ?? transition?.turnId;
@@ -109,7 +149,11 @@ export class NativeObserver {
             );
           }
         }
+        this.backfill.clearFailure(id);
         this.hints.add(id);
+        if (transition && alreadyPersisted) {
+          this.nativePending = true;
+        }
         if (scope === 'session' || !this.liveHints.has(id)) this.liveHints.set(id, scope);
         if (!this.hintTimer) {
           this.hintTimer = setTimeout(() => {
@@ -124,7 +168,7 @@ export class NativeObserver {
           }, 100);
           this.hintTimer.unref();
         }
-        this.schedule(150);
+        this.schedule(transition ? 0 : 150);
         if (writes.length) {
           void Promise.all(writes).catch(() => {});
         }
@@ -152,6 +196,7 @@ export class NativeObserver {
   hintSession(sessionId: string) {
     if (this.closed || !sessionId || parseRemote(sessionId)) return;
     this.liveTextScopeGate.invalidate(sessionId);
+    this.backfill.clearFailure(sessionId);
     this.hints.add(sessionId);
     this.createdHints.add(sessionId);
     this.urgentHint = true;
@@ -189,7 +234,7 @@ export class NativeObserver {
           this.scan = undefined;
           void (async () => {
             if (this.closed) return;
-            let needsScan = this.hints.size > 0;
+            let needsScan = this.hints.size > 0 || this.nativePending;
             if (!needsScan) {
               try {
                 needsScan = await this.store.catalogNeedsScan();
@@ -197,16 +242,19 @@ export class NativeObserver {
                 needsScan = false;
               }
             }
-            const backoff = Math.max(0, this.lockBackoffUntil - Date.now());
-            const delayMs =
-              backoff > 0
-                ? backoff
-                : this.urgentHint
-                  ? 0
-                  : needsScan
-                    ? 150
-                    : Math.max(200, this.catalogDue - Date.now());
-            this.schedule(delayMs);
+            this.schedule(
+              computeNextScanDelay({
+                now: Date.now(),
+                lockBackoffUntil: this.lockBackoffUntil,
+                urgentHint: this.urgentHint,
+                nativePending: this.nativePending,
+                needsScan,
+                hasRemainingBackfill: this.hasRemainingBackfill,
+                backfillYieldMs: this.backfillYieldMs,
+                catalogDue: this.catalogDue,
+                backfillNextRetryAt: this.backfillNextRetryAt,
+              }),
+            );
           })();
         });
     }, delay);
@@ -260,8 +308,15 @@ export class NativeObserver {
       // cannot leak queued transitions, while still letting known-session hints (which verify
       // live cwd via readObserved) complete before a slow catalog refresh blocks.
       if (!initialDue || catalogRan) {
+        this.nativePending = false;
         await this.store.publishNative();
       }
+      const canFlushNativeInline = () => !initialDue || catalogRan;
+      const flushNativeInline = async () => {
+        if (!this.nativePending || !canFlushNativeInline() || this.closed) return;
+        this.nativePending = false;
+        await this.store.publishNative();
+      };
       const attempted = new Set<string>();
       const unknownHints: string[] = [];
       let hasUnknownHint = false;
@@ -277,6 +332,7 @@ export class NativeObserver {
         attempted.add(id);
         await this.collectSession(id, catalogReady);
         if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
+        await flushNativeInline();
       }
       for (const id of unknownHints) {
         if (this.closed) return;
@@ -332,16 +388,46 @@ export class NativeObserver {
         catalogReady = this.isCatalogReady(await this.store.catalogWork());
       }
       // Catalog discovery may have made queued transitions for a new session publishable.
+      this.nativePending = false;
       await this.store.publishNative();
-      const pending = new Set(
-        [...(await this.store.pending()), ...hints].filter(
-          (id) => !parseRemote(id) && !attempted.has(id),
-        ),
-      );
-      for (const id of pending) {
+      // Prioritize newly discovered live hints from this pass ahead of cold backfill.
+      for (const id of hints) {
         if (this.closed) return;
+        if (parseRemote(id) || attempted.has(id)) continue;
+        attempted.add(id);
         await this.collectSession(id, catalogReady);
+        if (
+          this.nativePending &&
+          !this.closed &&
+          (!this.service.ownershipEnabled || catalogReady)
+        ) {
+          this.nativePending = false;
+          await this.store.publishNative();
+        }
       }
+      const rawPending = (await this.store.pending()).filter((id) => !parseRemote(id));
+      const backfillResult = await runBoundedBackfillPass({
+        scheduler: this.backfill,
+        pendingIds: rawPending,
+        excluded: attempted,
+        maxPerPass: this.maxPendingPerPass,
+        maxBudgetMs: this.maxPendingBudgetMs,
+        isClosed: () => this.closed,
+        hasUrgentWork: () => this.nativePending || this.urgentHint || this.hints.size > 0,
+        collectOne: (id) => this.collectSession(id, catalogReady),
+        flushNativeIfPending: async () => {
+          if (
+            this.nativePending &&
+            !this.closed &&
+            (!this.service.ownershipEnabled || catalogReady)
+          ) {
+            this.nativePending = false;
+            await this.store.publishNative();
+          }
+        },
+      });
+      this.hasRemainingBackfill = backfillResult.hasRemaining;
+      this.backfillNextRetryAt = backfillResult.nextRetryAt;
     });
     if (!locked.acquired) {
       // Keep pending hints intact so nothing is lost while backing off cleanly instead of 0ms spinning.
@@ -367,38 +453,7 @@ export class NativeObserver {
     const { list, excludedIds } = await this.service.localCatalogScan(mode);
     const scanDurationMs = Math.round(performance.now() - started);
     this.catalogDue = Date.now() + this.interval;
-    const currentErrorIssues = new Set<string>();
-    for (const issue of list.issues) {
-      if (normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error') {
-        const key = `${issue.agent}\0${issue.code}`;
-        currentErrorIssues.add(key);
-        if (!this.activeSourceIssues.has(key)) {
-          this.activeSourceIssues.set(key, { agent: issue.agent, code: issue.code });
-          this.log.warn(
-            { agent: issue.agent, code: issue.code, mode, durationMs: scanDurationMs },
-            'pier.events.source_unavailable',
-          );
-        } else {
-          this.log.debug(
-            { agent: issue.agent, code: issue.code, mode, durationMs: scanDurationMs },
-            'pier.events.source_unavailable',
-          );
-        }
-      } else {
-        this.log.debug(
-          { agent: issue.agent, code: issue.code, mode, durationMs: scanDurationMs },
-          'pier.events.source_unavailable',
-        );
-      }
-    }
-    for (const [key, issue] of [...this.activeSourceIssues]) {
-      if (currentErrorIssues.has(key)) continue;
-      this.activeSourceIssues.delete(key);
-      this.log.info?.(
-        { agent: issue.agent, code: issue.code, mode, durationMs: scanDurationMs },
-        'pier.events.source_recovered',
-      );
-    }
+    this.sourceIssues.reconcile(list.issues, mode, scanDurationMs, this.log);
     await this.store.catalog(
       list,
       (id, cwd) => this.service.visibleRecord(id, cwd),
@@ -480,7 +535,7 @@ export class NativeObserver {
       return 'missing';
     }
   }
-  private async collectSession(id: string, catalogReady = false) {
+  private async collectSession(id: string, catalogReady = false): Promise<boolean> {
     try {
       const started = performance.now();
       const work = await this.store.historyWork(id);
@@ -488,16 +543,28 @@ export class NativeObserver {
         typeof this.service.captureVisibilityFence === 'function'
           ? this.service.captureVisibilityFence(id)
           : undefined;
-      const { detail, history } = await this.service.readObserved(id, work);
-      if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+      const { detail, history } = await raceWithTimeout(
+        this.service.readObserved(id, work),
+        this.collectSessionTimeoutMs,
+        () => new PierError('observe_timeout', '观测读取会话超时', 504),
+        (lateError) => {
+          if (!this.closed) {
+            this.log.debug(
+              { session: id, code: failureCode(lateError) },
+              'pier.events.session_late_error',
+            );
+          }
+        },
+      );
+      if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
       if (catalogReady) {
         const alreadyKnown = await this.store.known(id);
         // Zero-await boundary right before upsertCatalogSession after `await store.known(id)`.
-        if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+        if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
         if (!alreadyKnown) {
           await this.store.upsertCatalogSession(detail.session);
           // Zero-await boundary right before store.detail after `await upsertCatalogSession`.
-          if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return;
+          if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
         }
       }
       await this.store.detail(detail, history, work);
@@ -512,20 +579,21 @@ export class NativeObserver {
         },
         'pier.events.observe',
       );
+      return true;
     } catch (error) {
       this.log.debug({ session: id, code: failureCode(error) }, 'pier.events.session_unavailable');
+      return false;
     }
   }
   async close() {
     this.closed = true;
     this.liveTextScopeGate.clear();
+    this.backfill.clear();
+    this.sourceIssues.clear();
     clearTimeout(this.timer);
     clearTimeout(this.hintTimer);
     const stop = await this.observing;
     stop?.();
     await this.scan;
   }
-}
-function failureCode(error: unknown) {
-  return error instanceof PierError ? error.code : error instanceof Error ? error.name : 'unknown';
 }

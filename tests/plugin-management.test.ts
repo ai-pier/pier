@@ -267,33 +267,34 @@ test('embedded servers never edit the host plugin configuration', async (t) => {
   await assert.rejects(readFile(file), { code: 'ENOENT' });
 });
 
-test('legacy briefing entry in plugins.json loads cleanly without exposing briefing in the official catalog', async (t) => {
+test('optional briefing plugin is listed in the official catalog as opt-in (off by default) and installs/removes cleanly', async (t) => {
   const { state, env, start } = await fixture(t);
   const freshRequest = await start();
   const freshBody = (await freshRequest()).json();
-  assert.equal(
-    freshBody.plugins.some((p: { id: string }) => p.id === 'briefing'),
-    false,
-    'fresh users must not see briefing in the official plugin catalog',
-  );
+  const freshBriefing = freshBody.plugins.find((p: { id: string }) => p.id === 'briefing');
+  assert.ok(freshBriefing, 'briefing should appear in the official optional plugin catalog');
+  assert.equal(freshBriefing.official, true);
+  assert.equal(freshBriefing.installed, false);
+  assert.equal(freshBriefing.enabled, false);
+  assert.equal(freshBriefing.active, false);
 
-  // Simulate an existing user who previously installed plugins/briefing
+  // User explicitly opts in by installing briefing
   await addPluginEntries(state, [resolve('plugins/briefing')], { env });
-  const legacyRequest = await start();
-  const legacyRes = await legacyRequest();
-  assert.equal(legacyRes.statusCode, 200, legacyRes.body);
-  const legacyBody = legacyRes.json();
-  assert.equal(legacyBody.issues, undefined);
+  const installedRequest = await start();
+  const installedRes = await installedRequest();
+  assert.equal(installedRes.statusCode, 200, installedRes.body);
+  const installedBody = installedRes.json();
+  assert.equal(installedBody.issues, undefined);
 
-  const briefing = legacyBody.plugins.find((p: { id: string }) => p.id === 'briefing');
-  assert.ok(briefing, 'previously installed briefing plugin should remain visible for management');
+  const briefing = installedBody.plugins.find((p: { id: string }) => p.id === 'briefing');
+  assert.ok(briefing, 'installed briefing plugin should appear active for management');
   assert.equal(briefing.installed, true);
   assert.equal(briefing.active, true);
-  assert.equal(briefing.official, false);
+  assert.equal(briefing.official, true);
   assert.equal(briefing.managed, true);
   assert.equal(briefing.issue, undefined);
 
-  // User can still cleanly remove it by id
+  // User can cleanly remove it by id
   const removed = await removePluginEntry(state, 'briefing', env);
   assert.equal(removed.id, 'briefing');
 });

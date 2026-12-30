@@ -77,4 +77,10 @@ export const bundledPluginDisplay = {
     zh: '主控（15 场景状态机）与子执行器（W1-W4 代码沙箱）模型评测工作台，输出性价比档与性能档双栏路由推荐。',
     en: 'Coordinator (15 scenarios) & worker (W1-W4 sandboxes) model benchmark workbench with Cost-Efficient vs High-Performance routing recommendations.',
   },
+  briefing: {
+    name: 'Overview',
+    icon: 'bell',
+    zh: '总览收件箱 · 主控回复分诊队列、优先级过滤规则、AI 统筹与双向同步，默认不开启按需安装。',
+    en: 'Coordinator Inbox · Matter-lead reply triage queue, priority filter rules, AI sorting and bidirectional sync; off by default, installed on demand.',
+  },
 } as const;

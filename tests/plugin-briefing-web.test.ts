@@ -439,16 +439,22 @@ test(
     assert.equal(await desktop.getByTestId(`briefing-options-${actionItemId}`).count(), 0);
     assert.equal(await desktop.getByTestId('briefing-home-command-bar').count(), 0);
 
-    // Unbound Agent handoff works with pier-briefing skillHint + stateSummary
+    // Unbound Agent handoff works with pier-briefing skillHint + stateSummary (defaults to standalone new session)
     await desktop.getByTestId('briefing-unbound-assist-btn').click();
     const assistToast = desktop.getByTestId('coordinator-assist-toast');
-    await assistToast.waitFor({ state: 'visible' });
     const composer = desktop.getByTestId('reply-input');
-    await composer.waitFor({ state: 'visible' });
-    const draftAfterUnbound = await composer.innerText();
+    await assistToast.waitFor({ state: 'visible' });
+    await desktop.getByTestId('home-composer').waitFor({ state: 'visible' });
+    const unboundPrompt = desktop.getByTestId('home-prompt');
+    await unboundPrompt.waitFor({ state: 'visible' });
+    const draftAfterUnbound = await unboundPrompt.evaluate((el) =>
+      el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
+        ? el.value
+        : (el.textContent ?? ''),
+    );
     assert.match(draftAfterUnbound, /pier-briefing/);
     assert.match(draftAfterUnbound, /未绑默认分拣会话/);
-    await composer.fill('');
+    await unboundPrompt.fill('');
     await assistToast.locator('button').click();
 
     // Return and bind existing session ("悟空") via 1-line unbound bar
@@ -510,8 +516,8 @@ test(
         .locator('[data-testid="briefing-home-command-bar"] .pier-briefing-form-error')
         .waitFor({ state: 'visible' });
       assert.equal(
-        await desktop.getByTestId('home-composer').count(),
-        0,
+        await desktop.getByTestId('home-composer').isVisible(),
+        false,
         `Secret-blocked submission must not call openNewSession (${leakyInput})`,
       );
       assert.equal(
@@ -728,11 +734,12 @@ test(
     await desktop.locator('[data-testid^="briefing-memory-ask-agent-"]').first().click();
     await desktop.getByTestId('briefing-config-drawer').waitFor({ state: 'hidden' });
     await assistToast.waitFor({ state: 'visible' });
-    await composer.waitFor({ state: 'visible' });
-    const draftAfterMem = await composer.innerText();
+    await desktop.getByTestId('home-composer').waitFor({ state: 'visible' });
+    await homePrompt.waitFor({ state: 'visible' });
+    const draftAfterMem = await readHomePromptText();
     assert.match(draftAfterMem, /pier-briefing/);
     assert.match(draftAfterMem, /夜间免打扰/);
-    await composer.fill('');
+    await homePrompt.fill('');
     await assistToast.locator('button').click();
 
     // Return to Overview, test Dark Mode contrast (including expanded command bar) & capture Screenshot 03

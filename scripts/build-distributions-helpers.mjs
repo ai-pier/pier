@@ -159,6 +159,12 @@ export const OFFICIAL_SIMPLE_PLUGINS = [
     stagingName: 'plugin-eval',
     importedLibraries: ['node:sqlite'],
   },
+  {
+    id: 'briefing',
+    dir: 'plugins/briefing',
+    stagingName: 'plugin-briefing',
+    importedLibraries: ['node:sqlite'],
+  },
 ];
 
 export async function buildOfficialPlugin({

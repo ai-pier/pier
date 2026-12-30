@@ -28,6 +28,7 @@ export const builtinPluginAliases = {
   succession: '@ai-pier/plugin-succession',
   world: '@ai-pier/plugin-world',
   eval: '@ai-pier/plugin-eval',
+  briefing: '@ai-pier/plugin-briefing',
 };
 
 export function expandBuiltinPluginAlias(target: string) {
