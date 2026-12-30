@@ -734,6 +734,69 @@ test('HTTP /fork sanitizes stale model/effort, skips unsupported pierMcp/permiss
       err.status === 409 &&
       err.code === 'permission_mode_unavailable',
   );
+
+  // 6. Catalog offline fail-closed regression: when model catalog throws Error('catalog offline'),
+  //    explicit effort='xhigh' MUST reject 409 reply_settings_unavailable across proxy-beta, native,
+  //    and claude with 0 fork/create calls, while omitting explicit effort still degrades cleanly.
+  const origReplyModels = providers.replyModels.bind(providers);
+  const origCodexReplyModels = codexAdapter.replyModels;
+  const origCodexCreateModels = codexAdapter.createModels;
+  const origClaudeCreateModels = claudeAdapter.createModels;
+  providers.replyModels = async () => {
+    throw new Error('catalog offline');
+  };
+  codexAdapter.replyModels = async () => {
+    throw new Error('catalog offline');
+  };
+  codexAdapter.createModels = async () => {
+    throw new Error('catalog offline');
+  };
+  claudeAdapter.createModels = async () => {
+    throw new Error('catalog offline');
+  };
+  try {
+    const codexCallsBefore = codexForkCalls.length;
+    const claudeCallsBefore = claudeCreateCalls.length;
+    for (const req of [
+      { settings: { provider: 'proxy-beta', model: 'alpha-model', effort: 'xhigh' } },
+      { settings: { provider: nativeProviderId, model: 'alpha-model', effort: 'xhigh' } },
+      {
+        agent: 'claude',
+        settings: { provider: nativeProviderId, model: 'alpha-model', effort: 'xhigh' },
+      },
+    ]) {
+      await assert.rejects(
+        () => client.fork(sourceId, randomUUID(), req),
+        (err: unknown) =>
+          err instanceof PierClientError &&
+          err.status === 409 &&
+          err.code === 'reply_settings_unavailable',
+      );
+    }
+    assert.equal(codexForkCalls.length, codexCallsBefore);
+    assert.equal(claudeCreateCalls.length, claudeCallsBefore);
+
+    // Inherited switch (no explicit effort) still strips inherited effort and succeeds.
+    const offlineInheritedBeta = await client.fork(sourceId, randomUUID(), {
+      settings: { provider: 'proxy-beta', model: 'alpha-model' },
+    });
+    assert.ok(offlineInheritedBeta.sessionId);
+    assert.equal(codexForkCalls.length, codexCallsBefore + 1);
+    assert.equal(codexForkCalls.at(-1)?.settings?.effort, undefined);
+
+    const offlineInheritedClaude = await client.fork(sourceId, randomUUID(), {
+      agent: 'claude',
+      settings: { provider: nativeProviderId, model: 'alpha-model' },
+    });
+    assert.ok(offlineInheritedClaude.sessionId);
+    assert.equal(claudeCreateCalls.length, claudeCallsBefore + 1);
+    assert.equal(claudeCreateCalls.at(-1)?.settings?.effort, undefined);
+  } finally {
+    providers.replyModels = origReplyModels;
+    codexAdapter.replyModels = origCodexReplyModels;
+    codexAdapter.createModels = origCodexCreateModels;
+    claudeAdapter.createModels = origClaudeCreateModels;
+  }
 });
 
 test('shouldRotateForkRequestId & isPreDeliveryRejectionError strictly block rotation on post-delivery/ambiguous failures', () => {

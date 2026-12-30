@@ -34,28 +34,14 @@ function compactSettings(settings: ReplySettings | undefined): ReplySettings | u
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
-function stripPermissionMode(settings: ReplySettings | undefined): ReplySettings | undefined {
-  if (!settings?.permissionMode) return settings;
-  const { permissionMode: _dropped, ...rest } = settings;
-  return compactSettings(rest);
-}
-
-function stripModelAndEffort(settings: ReplySettings | undefined): ReplySettings | undefined {
-  if (!settings?.model && !settings?.effort && !settings?.serviceTier) return settings;
-  const { model: _m, effort: _e, serviceTier: _s, ...rest } = settings;
-  return compactSettings(rest);
-}
-
-function stripServiceTierSetting(settings: ReplySettings | undefined): ReplySettings | undefined {
-  if (!settings?.serviceTier) return settings;
-  const { serviceTier: _s, ...rest } = settings;
-  return compactSettings(rest);
-}
-
-function stripModelSetting(settings: ReplySettings | undefined): ReplySettings | undefined {
-  if (!settings?.model) return settings;
-  const { model: _m, ...rest } = settings;
-  return compactSettings(rest);
+function omitSettings(
+  settings: ReplySettings | undefined,
+  ...keys: Array<'permissionMode' | 'model' | 'effort' | 'serviceTier'>
+): ReplySettings | undefined {
+  if (!settings || !keys.some((key) => settings[key] !== undefined)) return settings;
+  const copy: ReplySettings = { ...settings };
+  for (const key of keys) delete copy[key];
+  return compactSettings(copy);
 }
 
 function findBestDowngradedMode(
@@ -77,19 +63,20 @@ function findBestDowngradedMode(
   return best?.id;
 }
 
+function mapModeToCatalog(
+  mode: string,
+  availableModes: readonly PermissionMode[],
+): string | undefined {
+  return (
+    resolveInheritedPermissionMode(mode, availableModes) ??
+    (isReadOnlyPermissionMode(mode)
+      ? resolvePermissionModeForCeiling(mode, availableModes)
+      : undefined)
+  );
+}
+
 /**
- * Resolve effective permission settings for a Fork (same-runtime or cross-runtime).
- *
- * Security invariants:
- * - Never silently escalate privilege: if a ceiling (read-only lock or restricted
- *   `maxPermissionMode`) or any non-full-access explicit mode (rank !== 3) cannot
- *   be enforced on the target runtime, reject or downgrade without ever exceeding
- *   the requested mode or ceiling.
- * - When the target runtime has no permission-mode control (empty catalog, e.g.
- *   sidecar runtimes without permission tiers), only unrestricted / full-access
- *   requests smoothly omit `permissionMode` instead of rejecting with 409.
- * - When switching runtimes with an explicit mode from the source runtime, map
- *   it via `resolveInheritedPermissionMode` without escalating privilege.
+ * Resolve effective permission settings for a Fork without escalating privilege.
  */
 export function resolveForkPermissionSettings(input: {
   settings?: ReplySettings;
@@ -120,7 +107,7 @@ export function resolveForkPermissionSettings(input: {
       );
     }
     return {
-      settings: stripPermissionMode(settings),
+      settings: omitSettings(settings, 'permissionMode'),
       effectiveMaxPermissionMode: undefined,
     };
   }
@@ -146,11 +133,7 @@ export function resolveForkPermissionSettings(input: {
         );
       }
     } else {
-      const mapped =
-        resolveInheritedPermissionMode(resolvedMode, availableModes) ??
-        (isReadOnlyPermissionMode(resolvedMode)
-          ? resolvePermissionModeForCeiling(resolvedMode, availableModes)
-          : undefined);
+      const mapped = mapModeToCatalog(resolvedMode, availableModes);
       if (
         mapped &&
         isPermissionModeWithinCeiling(mapped, resolvedMode) &&
@@ -175,23 +158,12 @@ export function resolveForkPermissionSettings(input: {
     };
   }
 
-  if (!requestedMode) {
-    return { settings };
-  }
-  if (availableModes.some((mode) => mode.id === requestedMode)) {
+  if (!requestedMode || availableModes.some((mode) => mode.id === requestedMode)) {
     return { settings };
   }
 
-  const mapped =
-    resolveInheritedPermissionMode(requestedMode, availableModes) ??
-    (isReadOnlyPermissionMode(requestedMode)
-      ? resolvePermissionModeForCeiling(requestedMode, availableModes)
-      : undefined);
-  if (mapped) {
-    return {
-      settings: compactSettings({ ...settings, permissionMode: mapped }),
-    };
-  }
+  const mapped = mapModeToCatalog(requestedMode, availableModes);
+  if (mapped) return { settings: compactSettings({ ...settings, permissionMode: mapped }) };
   if (isReadOnlyPermissionMode(requestedMode)) {
     throw new PierError(
       'permission_mode_unavailable',
@@ -206,7 +178,7 @@ export function resolveForkPermissionSettings(input: {
       !defaultMode.requiresConfirmation &&
       isPermissionModeWithinCeiling(defaultMode.id, requestedMode)
     ) {
-      return { settings: stripPermissionMode(settings) };
+      return { settings: omitSettings(settings, 'permissionMode') };
     }
   }
   return { settings };
@@ -221,9 +193,7 @@ function sanitizeNativeModelAndEffort(
 ): ReplySettings | undefined {
   let next: ReplySettings | undefined = settings;
   if (allowModelFallback && next.model && catalog.models.length > 0) {
-    if (!findReplyModel(catalog.models, next.model)) {
-      next = stripModelSetting(next);
-    }
+    if (!findReplyModel(catalog.models, next.model)) next = omitSettings(next, 'model');
   }
   const activeModelId =
     next?.model ??
@@ -242,13 +212,13 @@ function sanitizeNativeModelAndEffort(
         const matched = normalizedEffort
           ? efforts.find((entry) => entry.id.toLowerCase() === normalizedEffort.toLowerCase())
           : undefined;
-        if (matched) {
-          next = matched.id === next.effort ? next : { ...next, effort: matched.id };
-        } else if (activeModel.defaultEffort) {
-          next = { ...next, effort: activeModel.defaultEffort };
-        } else {
-          next = stripEffortSetting(next);
-        }
+        next = matched
+          ? matched.id === next.effort
+            ? next
+            : { ...next, effort: matched.id }
+          : activeModel.defaultEffort
+            ? { ...next, effort: activeModel.defaultEffort }
+            : stripEffortSetting(next);
       }
     } else {
       const canonicalEffort = assertEffortAllowedInCatalog(catalog, next);
@@ -261,26 +231,50 @@ function sanitizeNativeModelAndEffort(
     try {
       assertServiceTierAllowedInCatalog(catalog, next);
     } catch (error) {
-      if (allowInheritedTierStrip) {
-        next = stripServiceTierSetting(next);
-      } else {
-        throw error;
-      }
+      if (!allowInheritedTierStrip) throw error;
+      next = omitSettings(next, 'serviceTier');
     }
   }
   return next;
 }
 
+function assertNoUnverifiedExplicitSettings(
+  effective: ReplySettings,
+  inheritedServiceTier: boolean,
+  inheritedEffort: boolean,
+  targetLabel: string,
+  cause?: unknown,
+): void {
+  const checks = [
+    {
+      active: Boolean(effective.serviceTier && !inheritedServiceTier),
+      reason: 'serviceTier' as const,
+      label: '速度档位',
+    },
+    {
+      active: Boolean(effective.effort && !inheritedEffort),
+      reason: 'effort' as const,
+      label: '思考深度',
+    },
+  ];
+  for (const check of checks) {
+    if (!check.active) continue;
+    throw cause instanceof PierError && cause.status === 409
+      ? cause
+      : new PierError(
+          'reply_settings_unavailable',
+          `无法读取${targetLabel}模型目录，已拒绝未校验的${check.label}设置。`,
+          409,
+          undefined,
+          { reason: check.reason, fields: [check.reason], requested: effective },
+        );
+  }
+}
+
 /**
  * Clean stale/incompatible model and effort settings before dispatching a local Fork.
- *
- * - Cross-runtime to a native runtime without model controls strips model/effort
- *   so native-managed runtimes (e.g. sidecars) never reject with 409.
- * - Cross-runtime or cross-provider Fork validates model against the target
- *   catalog (when non-empty) and falls back to the target default rather than
- *   sending a source-channel model straight into a 400/409 failure.
- * - Effort is always validated against the resolved target model catalog
- *   (both proxy and native) and downgraded to the model default or stripped.
+ * Non-explicit inherited settings may downgrade/strip across runtimes/providers;
+ * explicit caller settings fail closed with 409 when unsupported or unverifiable.
  */
 export async function sanitizeForkModelAndEffort(input: {
   service: PierService;
@@ -288,19 +282,7 @@ export async function sanitizeForkModelAndEffort(input: {
   sourceId: string;
   sourceProviderId: string;
   sourceModel?: string;
-  /**
-   * True when `settings.effort` was explicitly supplied by the caller
-   * (defaults to `input.settings?.effort !== undefined`). Only non-explicit
-   * inherited efforts may be downgraded/stripped across runtimes/providers;
-   * explicit caller efforts must fail closed with 409 when unsupported.
-   */
   explicitEffort?: boolean;
-  /**
-   * True when `settings.serviceTier` was explicitly supplied by the caller
-   * (defaults to `input.settings?.serviceTier !== undefined`). Only non-explicit
-   * inherited tiers may be stripped across runtimes/providers; explicit tiers
-   * must fail closed with 409 when unsupported by the target model.
-   */
   explicitServiceTier?: boolean;
   targetAgent: Agent;
   targetProviderId: string;
@@ -354,7 +336,7 @@ export async function sanitizeForkModelAndEffort(input: {
           { reason: 'managed', fields: ['serviceTier'], requested: effective },
         );
       }
-      return stripModelAndEffort(effective);
+      return omitSettings(effective, 'model', 'effort', 'serviceTier');
     }
     let catalog: ReplyModels;
     try {
@@ -365,22 +347,15 @@ export async function sanitizeForkModelAndEffort(input: {
             .catch(() => service.createModels(targetAgent, targetCwd));
     } catch (error) {
       const code = error instanceof PierError ? error.code : 'model_catalog_unavailable';
-      if (effective.serviceTier && !inheritedServiceTier) {
-        throw error instanceof PierError
-          ? error
-          : new PierError(
-              'reply_settings_unavailable',
-              '无法读取目标模型目录，已拒绝未校验的速度档位设置。',
-              409,
-              undefined,
-              { reason: 'serviceTier', fields: ['serviceTier'], requested: effective },
-            );
-      }
+      assertNoUnverifiedExplicitSettings(
+        effective,
+        inheritedServiceTier,
+        inheritedEffort,
+        '目标',
+        error,
+      );
       if (code === 'reply_settings_unavailable') {
-        if (effective.effort && !inheritedEffort) {
-          throw error;
-        }
-        return stripModelAndEffort(effective);
+        return omitSettings(effective, 'model', 'effort', 'serviceTier');
       }
       onWarn?.(code);
       if (
@@ -389,9 +364,9 @@ export async function sanitizeForkModelAndEffort(input: {
         sourceModel &&
         effective.model === sourceModel
       ) {
-        effective = stripModelSetting(effective);
+        effective = omitSettings(effective, 'model');
       }
-      if (inheritedServiceTier) effective = stripServiceTierSetting(effective);
+      if (inheritedServiceTier) effective = omitSettings(effective, 'serviceTier');
       return allowModelFallback ? stripEffortSetting(effective) : effective;
     }
     return sanitizeNativeModelAndEffort(
@@ -404,16 +379,13 @@ export async function sanitizeForkModelAndEffort(input: {
   }
 
   if (!providerStore) {
-    if (effective.serviceTier && !inheritedServiceTier) {
-      throw new PierError(
-        'reply_settings_unavailable',
-        '无法读取代理通道模型目录，已拒绝未校验的速度档位设置。',
-        409,
-        undefined,
-        { reason: 'serviceTier', fields: ['serviceTier'], requested: effective },
-      );
-    }
-    const stripped = inheritedServiceTier ? stripServiceTierSetting(effective) : effective;
+    assertNoUnverifiedExplicitSettings(
+      effective,
+      inheritedServiceTier,
+      inheritedEffort,
+      '代理通道',
+    );
+    const stripped = inheritedServiceTier ? omitSettings(effective, 'serviceTier') : effective;
     return stripped?.effort ? stripEffortSetting(stripped) : stripped;
   }
 
@@ -429,23 +401,21 @@ export async function sanitizeForkModelAndEffort(input: {
   try {
     catalog = await providerStore.replyModels(targetProviderId, { refresh: false });
   } catch (error) {
-    if (effective.serviceTier && !inheritedServiceTier) {
-      throw new PierError(
-        'reply_settings_unavailable',
-        '无法读取代理通道模型目录，已拒绝未校验的速度档位设置。',
-        409,
-        undefined,
-        { reason: 'serviceTier', fields: ['serviceTier'], requested: effective },
-      );
-    }
+    assertNoUnverifiedExplicitSettings(
+      effective,
+      inheritedServiceTier,
+      inheritedEffort,
+      '代理通道',
+      error,
+    );
     onWarn?.(error instanceof PierError ? error.code : 'provider_models_unavailable');
     if (allowModelFallback && effective?.model && sourceModel && effective.model === sourceModel) {
       const defaultModel = profile.defaultModel?.trim();
       effective = defaultModel
         ? { ...effective, model: defaultModel }
-        : stripModelSetting(effective);
+        : omitSettings(effective, 'model');
     }
-    if (inheritedServiceTier) effective = stripServiceTierSetting(effective);
+    if (inheritedServiceTier) effective = omitSettings(effective, 'serviceTier');
     return stripEffortSetting(effective);
   }
   if (allowModelFallback && effective.model && catalog.models.length > 0) {
@@ -453,7 +423,7 @@ export async function sanitizeForkModelAndEffort(input: {
       const defaultModel = profile.defaultModel?.trim();
       effective = defaultModel
         ? { ...effective, model: defaultModel }
-        : stripModelSetting(effective);
+        : omitSettings(effective, 'model');
     }
   }
   if (effective?.serviceTier) {
@@ -461,7 +431,7 @@ export async function sanitizeForkModelAndEffort(input: {
       assertServiceTierAllowedInCatalog(catalog, effective, fallbackModel);
     } catch (error) {
       if (inheritedServiceTier) {
-        effective = stripServiceTierSetting(effective);
+        effective = omitSettings(effective, 'serviceTier');
       } else {
         throw error;
       }
@@ -490,12 +460,41 @@ export async function sanitizeForkModelAndEffort(input: {
   return sanitized;
 }
 
-/**
- * Node-side preparation for a cross-runtime switch (`lineageKind === 'switch-runtime'`)
- * or permission-locked remote creation: normalizes `boundCwd` on the node's own
- * filesystem, enforces permission ceilings without escalation, and sanitizes
- * stale model/effort against the node's target runtime/provider catalog.
- */
+export async function fallbackSanitizeForkSettings(input: {
+  service: PierService;
+  providerStore: ProviderStore;
+  sourceId: string;
+  targetAgent?: Agent;
+  settings?: ReplySettings;
+  rawSettings?: ReplySettings;
+  principal?: NonNullable<Parameters<ProviderStore['sanitizeProxySettings']>[3]>['principal'];
+}): Promise<ReplySettings | undefined> {
+  const { service, providerStore, sourceId, targetAgent, settings, rawSettings, principal } = input;
+  if (!settings?.effort && !settings?.serviceTier) return settings;
+  const explicitProvider = settings.provider;
+  if (explicitProvider && explicitProvider !== nativeProviderId) {
+    if (rawSettings?.effort === undefined && rawSettings?.serviceTier === undefined) {
+      return providerStore.sanitizeProxySettings(explicitProvider, settings, undefined, {
+        principal,
+      });
+    }
+    return sanitizeForkModelAndEffort({
+      service,
+      providerStore,
+      sourceId,
+      sourceProviderId: explicitProvider,
+      targetAgent: targetAgent ?? ('codex' as Agent),
+      targetProviderId: explicitProvider,
+      crossRuntime: false,
+      explicitEffort: rawSettings?.effort !== undefined,
+      explicitServiceTier: rawSettings?.serviceTier !== undefined,
+      settings,
+    });
+  }
+  return rawSettings?.effort === undefined ? stripEffortSetting(settings) : settings;
+}
+
+/** Node-side preparation for cross-runtime switch or permission-locked remote creation. */
 export async function prepareNodeCreateSettings(input: {
   service: PierService;
   providerStore?: ProviderStore;

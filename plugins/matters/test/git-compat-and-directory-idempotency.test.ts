@@ -547,6 +547,146 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       const recoveredAudit = await store.getDirectoryCallByRequestId(auditFailId);
       assert.equal(recoveredAudit?.status, 'sent');
       assert.equal(await store.getDirectoryCallClaim(auditFailId), undefined);
+
+      // 8. P1-2 (Foreign completed operation with same requestId):
+      //    (a) Same session, different text completed first -> Directory call MUST reject 409 both
+      //        on initial call AND on replay from a new coordinator instance, with 0 sent audit & 0 dangling claim.
+      const sameSessForeignId = randomUUID();
+      const sameSessForeignRes = await daemon.inject({
+        method: 'POST',
+        url: `/api/sessions/${encodeURIComponent(entry.sessionId)}/messages`,
+        headers: { authorization: `Bearer ${journal.token}` },
+        payload: {
+          text: 'Unrelated ordinary message on same session',
+          requestId: sameSessForeignId,
+        },
+      });
+      assert.equal(sameSessForeignRes.statusCode, 200);
+
+      const turnsBeforeSameSessForeign = adapter.sent.length;
+      const firstForeignCall = await pluginApp.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: 'Directory call reusing same-session foreign requestId',
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: sameSessForeignId,
+        },
+      });
+      assert.equal(firstForeignCall.statusCode, 409);
+      assert.equal(
+        (firstForeignCall.json() as { error: { code: string } }).error.code,
+        'request_conflict',
+      );
+      assert.equal(await store.getDirectoryCallClaim(sameSessForeignId), undefined);
+      assert.equal((await store.getDirectoryCallByRequestId(sameSessForeignId))?.status, 'failed');
+
+      const replayForeignCall = await pluginApp2.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: 'Directory call reusing same-session foreign requestId',
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: sameSessForeignId,
+        },
+      });
+      assert.equal(replayForeignCall.statusCode, 409);
+      assert.equal(adapter.sent.length, turnsBeforeSameSessForeign);
+      assert.equal((await store.getDirectoryCallByRequestId(sameSessForeignId))?.status, 'failed');
+
+      //    (b) Cross-session completed message + orphaned claim from a crashed instance ->
+      //        new coordinator recovery MUST verify ownership and reject 409 (0 false 'sent' audit, 0 claim).
+      const crossSessForeignId = randomUUID();
+      const crossSessForeignRes = await daemon.inject({
+        method: 'POST',
+        url: `/api/sessions/${encodeURIComponent(callerSessionId)}/messages`,
+        headers: { authorization: `Bearer ${journal.token}` },
+        payload: {
+          text: 'Completed operation on a different session',
+          requestId: crossSessForeignId,
+        },
+      });
+      assert.equal(crossSessForeignRes.statusCode, 200);
+      const crossSessDirText = 'Directory call colliding with cross-session completed op';
+      await store.claimDirectoryCall({
+        requestId: crossSessForeignId,
+        directoryId: entry.id,
+        directoryName: entry.name,
+        fromSessionId: callerSessionId,
+        targetSessionId: entry.sessionId,
+        replyMode: 'caller-waits',
+        messagePreview: crossSessDirText,
+        requestFingerprint: computeFp(crossSessDirText),
+        ownerInstanceId: 'dead-instance-cross-session-collision',
+        relayRound: 1,
+      });
+      const turnsBeforeCrossForeign = adapter.sent.length;
+      const crossRecoverRes = await pluginApp2.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: crossSessDirText,
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: crossSessForeignId,
+        },
+      });
+      assert.equal(crossRecoverRes.statusCode, 409);
+      assert.equal(
+        (crossRecoverRes.json() as { error: { code: string } }).error.code,
+        'request_conflict',
+      );
+      assert.equal(adapter.sent.length, turnsBeforeCrossForeign);
+      assert.equal(await store.getDirectoryCallClaim(crossSessForeignId), undefined);
+      assert.equal((await store.getDirectoryCallByRequestId(crossSessForeignId))?.status, 'failed');
+
+      //    (c) Same-session different-content completed op + orphaned claim from a crashed instance ->
+      //        new coordinator recovery MUST verify payload via host idempotency and reject 409 (0 false 'sent').
+      const sameSessOrphanId = randomUUID();
+      const sameSessOrphanPre = await daemon.inject({
+        method: 'POST',
+        url: `/api/sessions/${encodeURIComponent(entry.sessionId)}/messages`,
+        headers: { authorization: `Bearer ${journal.token}` },
+        payload: {
+          text: 'Different completed message on target session',
+          requestId: sameSessOrphanId,
+        },
+      });
+      assert.equal(sameSessOrphanPre.statusCode, 200);
+      const sameSessOrphanText = 'Directory call text that does not match completed op';
+      await store.claimDirectoryCall({
+        requestId: sameSessOrphanId,
+        directoryId: entry.id,
+        directoryName: entry.name,
+        fromSessionId: callerSessionId,
+        targetSessionId: entry.sessionId,
+        replyMode: 'caller-waits',
+        messagePreview: sameSessOrphanText,
+        requestFingerprint: computeFp(sameSessOrphanText),
+        ownerInstanceId: 'dead-instance-same-session-collision',
+        relayRound: 1,
+      });
+      const turnsBeforeSameOrphan = adapter.sent.length;
+      const sameOrphanRes = await pluginApp2.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: sameSessOrphanText,
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: sameSessOrphanId,
+        },
+      });
+      assert.equal(sameOrphanRes.statusCode, 409);
+      assert.equal(
+        (sameOrphanRes.json() as { error: { code: string } }).error.code,
+        'request_conflict',
+      );
+      assert.equal(adapter.sent.length, turnsBeforeSameOrphan);
+      assert.equal(await store.getDirectoryCallClaim(sameSessOrphanId), undefined);
+      assert.equal((await store.getDirectoryCallByRequestId(sameSessOrphanId))?.status, 'failed');
     } finally {
       await pluginApp2.close();
       await pluginApp.close();

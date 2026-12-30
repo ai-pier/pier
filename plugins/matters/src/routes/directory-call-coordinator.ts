@@ -226,6 +226,15 @@ export function createDirectoryCallCoordinator(
               settled = true;
               return replaySentCall(existing, ctx);
             }
+            // Host already settled this requestId for a different operation: atomically settle
+            // the claim as failed/request_conflict so no dangling dispatching claim remains.
+            await store.recordDirectoryCallAndSettleClaim({
+              ...baseAudit,
+              relayRound: effectiveRelayRound,
+              status: 'failed',
+              errorCode: 'request_conflict',
+            });
+            settled = true;
             throw error;
           }
           const errorCode = error instanceof PierError ? error.code : 'call_failed';
@@ -311,12 +320,55 @@ export function createDirectoryCallCoordinator(
       }
 
       if (op.state === 'completed') {
-        // Already delivered on host: zero re-dispatch! Atomically settle sent audit + clear claim.
+        // Verify that the completed host operation truly belongs to THIS directory call
+        // (same target session AND exact idempotent payload digest) before settling 'sent'.
+        // Because GET /api/operations/:requestId already proved the operation is completed,
+        // the host idempotency layer will NEVER re-dispatch a second turn: it either returns
+        // the original Receipt (exact match) or throws 409 request_conflict (different session/text).
+        if (op.sessionId && op.sessionId !== ctx.entry.sessionId) {
+          await store.recordDirectoryCallAndSettleClaim({
+            ...baseAudit,
+            status: 'failed',
+            errorCode: 'request_conflict',
+          });
+          throw new PierError('request_conflict', '该请求标识已用于其他会话的操作。', 409);
+        }
+        const verifyEnvelope = formatDirectoryCallEnvelope({
+          directoryName: baseAudit.directoryName,
+          relayRound: baseAudit.relayRound,
+          maxRelayRounds: ctx.entry.maxRelayRounds,
+          replyMode: ctx.replyMode,
+          text: ctx.rawText,
+        });
+        let receipt: Receipt;
+        try {
+          receipt = await host.requestAs<Receipt>(ctx.subject, {
+            origin: 'automation',
+            method: 'POST',
+            url: '/api/sessions/' + encodeURIComponent(ctx.entry.sessionId) + '/messages',
+            payload: {
+              text: verifyEnvelope,
+              requestId: ctx.requestId,
+              replyMode: ctx.replyMode,
+              ...(ctx.fromSessionId && { fromSessionId: ctx.fromSessionId }),
+              ...(ctx.mergedTools?.length && { settings: { disallowedTools: ctx.mergedTools } }),
+            },
+          });
+        } catch (error) {
+          if (error instanceof PierError && error.code === 'request_conflict') {
+            await store.recordDirectoryCallAndSettleClaim({
+              ...baseAudit,
+              status: 'failed',
+              errorCode: 'request_conflict',
+            });
+            throw error;
+          }
+          throw error;
+        }
         const call = await store.recordDirectoryCallAndSettleClaim({
           ...baseAudit,
           status: 'sent',
         });
-        const receipt = op.receipt ?? (await replaySentCall(call, ctx)).receipt;
         return { entry: ctx.entry, call, receipt };
       }
 

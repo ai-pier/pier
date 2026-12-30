@@ -529,6 +529,7 @@ test('P1-1: sanitizeForkModelAndEffort strips stale sourceModel on native create
     targetProviderId: nativeProviderId,
     targetCwd: projectDir,
     crossRuntime: true,
+    explicitEffort: false,
     settings: {
       provider: nativeProviderId,
       model: 'stale-alpha-model',
@@ -536,4 +537,27 @@ test('P1-1: sanitizeForkModelAndEffort strips stale sourceModel on native create
     },
   });
   assert.deepEqual(sanitized, { provider: nativeProviderId });
+
+  // Explicit effort MUST fail closed with 409 reply_settings_unavailable when target catalog is offline.
+  await assert.rejects(
+    () =>
+      sanitizeForkModelAndEffort({
+        service,
+        sourceId: 'codex.000000000000000000000001.s1',
+        sourceProviderId: 'proxy-alpha',
+        sourceModel: 'stale-alpha-model',
+        targetAgent: 'claude',
+        targetProviderId: nativeProviderId,
+        targetCwd: projectDir,
+        crossRuntime: true,
+        explicitEffort: true,
+        settings: {
+          provider: nativeProviderId,
+          model: 'stale-alpha-model',
+          effort: 'xhigh',
+        },
+      }),
+    (err: unknown) =>
+      err instanceof PierError && err.status === 409 && err.code === 'reply_settings_unavailable',
+  );
 });

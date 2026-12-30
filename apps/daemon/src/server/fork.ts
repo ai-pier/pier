@@ -15,12 +15,12 @@ import {
   type SessionVisibility,
 } from '@ai-pier/core';
 import {
+  fallbackSanitizeForkSettings,
   resolveCrossRuntimeForkCwd,
   resolveForkPermissionSettings,
   sanitizeForkModelAndEffort,
 } from './fork-settings.ts';
 import { executeCrossRuntimeFork } from './fork-switch.ts';
-import { stripEffortSetting } from '../provider-models.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
@@ -350,17 +350,16 @@ export function registerForkRoutes(
             },
             'pier.fork.proxy_effort_context_unavailable',
           );
-          const explicitProvider = effectiveSettings?.provider;
-          if (!isRemoteSource && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
-            effectiveSettings =
-              explicitProvider && explicitProvider !== nativeProviderId
-                ? await providerStore.sanitizeProxySettings(
-                    explicitProvider,
-                    effectiveSettings,
-                    undefined,
-                    { principal: principals.get(req) },
-                  )
-                : stripEffortSetting(effectiveSettings);
+          if (!isRemoteSource) {
+            effectiveSettings = await fallbackSanitizeForkSettings({
+              service,
+              providerStore,
+              sourceId,
+              targetAgent,
+              settings: effectiveSettings,
+              rawSettings,
+              principal: principals.get(req),
+            });
           }
         }
       }
