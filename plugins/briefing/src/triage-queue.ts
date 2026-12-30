@@ -13,6 +13,7 @@ import type { BriefingStoreLike } from './store-schema.ts';
 import {
   buildTriageQueueSnapshot,
   computeTriageFlushDelayMs,
+  pruneCompletedTriageQueueIfDue,
   recoverStaleTriageQueueEntries,
   resolveTriageExecutionCoordinator,
 } from './triage-queue-recovery.ts';
@@ -79,6 +80,7 @@ export class TriageQueueRunner {
   private readonly inFlightTasks = new Set<Promise<unknown>>();
   private readonly recheckAfterFinish = new Set<string>();
   private readonly lastBatchByKey = new Map<string, { batchId: string; lastError?: string }>();
+  private lastPruneAtMs = 0;
   private closed = false;
 
   constructor(
@@ -112,6 +114,17 @@ export class TriageQueueRunner {
     return task;
   }
 
+  private async maybePruneCompletedQueue(force = false): Promise<void> {
+    if (this.closed) return;
+    const res = await pruneCompletedTriageQueueIfDue({
+      store: this.store,
+      nowMs: this.now(),
+      lastPruneAtMs: this.lastPruneAtMs,
+      force,
+    });
+    this.lastPruneAtMs = res.nextLastPruneAtMs;
+  }
+
   async start(): Promise<void> {
     if (this.closed) return;
     await this.track(async () => {
@@ -123,6 +136,8 @@ export class TriageQueueRunner {
         isClosed: () => this.closed,
         reconcileStaleDispatch: this.callbacks.reconcileStaleDispatch,
       });
+      if (this.closed) return;
+      await this.maybePruneCompletedQueue(true);
       if (this.closed) return;
       const distinct = await this.store.listDistinctQueuedCoordinators();
       if (this.closed) return;
@@ -525,6 +540,9 @@ export class TriageQueueRunner {
               finishedIso,
             );
           }
+          await this.maybePruneCompletedQueue(false).catch((err) => {
+            this.callbacks.onError?.(ownerId, coordinatorId, err);
+          });
           this.lastBatchByKey.set(k, { batchId });
           if (!this.closed) this.callbacks.onQueueStateChanged?.(ownerId, coordinatorId);
           return { claimed: activeEntries.length, ok: true };

@@ -87,12 +87,18 @@ export class BriefingService {
       host,
       store,
       {
-        onInboxMessageQueued: (o, c) => void this.triageQueue.notifyEnqueued(o, c),
+        onInboxMessageQueued: (o, c) => {
+          this.stateSync.invalidateCooldown(o);
+          void this.triageQueue.notifyEnqueued(o, c);
+        },
         onCoordinatorTurnCompleted: (o, c, s, t) =>
           void this.digestRunner.notifyCoordinatorTurnCompleted(o, c, s, t),
         onCoordinatorTurnFailed: (o, c, s, m) =>
           this.digestRunner.notifyCoordinatorTurnFailed(o, c, s, m),
-        onQueueChanged: () => this.host.notifyWorkspaceChange(),
+        onQueueChanged: (o) => {
+          this.stateSync.invalidateCooldown(o);
+          this.host.notifyWorkspaceChange();
+        },
       },
       this.now,
     );
@@ -155,7 +161,9 @@ export class BriefingService {
   ): Promise<T> {
     const ownerId = this.resolveOwner(request);
     await this.assertOwnerAccess(request, ownerId, action);
-    return fn(ownerId);
+    const result = await fn(ownerId);
+    if (action === 'write') this.stateSync.invalidateCooldown(ownerId);
+    return result;
   }
 
   async start(): Promise<void> {
@@ -179,7 +187,7 @@ export class BriefingService {
   }
 
   reconcileInboxState(ownerId: string): Promise<ReconcileInboxStateResult> {
-    return this.stateSync.reconcileInboxState(ownerId);
+    return this.stateSync.reconcileInboxState(ownerId, { requireFresh: true });
   }
 
   async close(): Promise<void> {
@@ -220,9 +228,13 @@ export class BriefingService {
     if (!allowed) throw new PierError('forbidden', `无权访问目标会话（${sessionId}）。`, 403);
   }
 
-  getStatus(request: unknown, coordinatorId?: string): Promise<M.BriefingStatusSnapshot> {
+  getStatus(
+    request: unknown,
+    coordinatorId?: string,
+    options?: { requireFresh?: boolean },
+  ): Promise<M.BriefingStatusSnapshot> {
     return this.withOwner(request, 'read', async (ownerId) => {
-      await this.stateSync.reconcileInboxState(ownerId);
+      await this.stateSync.reconcileInboxState(ownerId, options);
       const topo = await statusOps.readTopologyOverviewSafe(this.host);
       return statusOps.buildBriefingStatusSnapshot({
         host: this.host,
@@ -321,6 +333,7 @@ export class BriefingService {
     return this.withOwner(request, 'write', async (ownerId) => {
       const deleted = await this.store.deleteInboxRule(ownerId, id);
       if (!deleted) throw new PierError('not_found', `过滤规则不存在（${id}）。`, 404);
+      this.collector.invalidateRulesCache(ownerId);
       this.host.notifyWorkspaceChange();
       return { deleted: true };
     });
@@ -398,9 +411,10 @@ export class BriefingService {
   listItems(
     request: unknown,
     query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds' | 'visibleSessionIds'>,
+    options?: { requireFresh?: boolean },
   ): Promise<M.BriefingItem[]> {
     return this.withOwner(request, 'read', async (ownerId) => {
-      await this.stateSync.reconcileInboxState(ownerId);
+      await this.stateSync.reconcileInboxState(ownerId, options);
       return itemOps.listScopedBriefingItems(this.itemDeps(), request, ownerId, query);
     });
   }

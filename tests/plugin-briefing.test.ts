@@ -5858,3 +5858,409 @@ test('Track 95D R4 shutdown race hardening (SQLite + PGlite): close() during sus
 
   assert.deepEqual(unhandled, [], 'Zero unhandledRejection allowed during R4 shutdown race tests');
 });
+
+test('plugin-briefing Track 95E (101-B P2-4 & P2-5): collector single listSessions, leads short-circuit, rules cache, seq index, queue prune & reconcile cooldown (SQLite + PGlite)', async (t) => {
+  for (const driver of ['sqlite', 'pglite'] as const) {
+    let clockMs = Date.parse('2026-12-30T10:00:00.000Z');
+    const now = () => clockMs;
+
+    let store: SqliteBriefingStore | PostgresBriefingStore;
+    let sqliteDir: string | undefined;
+    if (driver === 'sqlite') {
+      const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-t95e-'));
+      sqliteDir = dir;
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      store = new SqliteBriefingStore(dir);
+    } else {
+      const pg = new PGlite();
+      t.after(async () => {
+        await pg.close();
+      });
+      const dbCtx = createPgliteDbContext(pg, 'briefing_t95e');
+      const pgStore = new PostgresBriefingStore(dbCtx);
+      await pgStore.init();
+      store = pgStore;
+    }
+
+    // Instrument store rule reads to verify write-invalidation cache
+    let listInboxRulesCalls = 0;
+    let listAllInboxRulesCalls = 0;
+    if (store instanceof SqliteBriefingStore) {
+      const origList = store.listInboxRules.bind(store);
+      const origListAll = store.listAllInboxRules.bind(store);
+      store.listInboxRules = (ownerId: string) => {
+        listInboxRulesCalls += 1;
+        return origList(ownerId);
+      };
+      store.listAllInboxRules = () => {
+        listAllInboxRulesCalls += 1;
+        return origListAll();
+      };
+    } else {
+      const origList = store.listInboxRules.bind(store);
+      const origListAll = store.listAllInboxRules.bind(store);
+      store.listInboxRules = (ownerId: string) => {
+        listInboxRulesCalls += 1;
+        return origList(ownerId);
+      };
+      store.listAllInboxRules = () => {
+        listAllInboxRulesCalls += 1;
+        return origListAll();
+      };
+    }
+
+    let listSessionsCalls = 0;
+    let readSessionCalls = 0;
+    let readCursorCalls = 0;
+    const readCursors: Record<string, string> = {};
+    const sessions = [
+      {
+        id: 's-member-1',
+        title: 'Normal Member Session',
+        agent: 'codex',
+        cwd: '/tmp/work',
+        device: { id: 'local', name: 'local', online: true },
+        archived: false,
+      },
+      {
+        id: 's-lead-1',
+        title: 'Lead Session',
+        agent: 'codex',
+        cwd: '/tmp/work',
+        device: { id: 'local', name: 'local', online: true },
+        archived: false,
+      },
+    ];
+    const topology = new Map([
+      ['s-member-1', { groupId: 'g-1', groupTitle: 'Matter 1', role: 'member' as const }],
+      ['s-lead-1', { groupId: 'g-1', groupTitle: 'Matter 1', role: 'lead' as const }],
+    ]);
+
+    const fakeReq = { headers: {} };
+    const host = {
+      log() {},
+      notifyWorkspaceChange() {},
+      onEvent: () => () => {},
+      onHumanSendLifecycle: () => () => {},
+      registerAttentionProvider() {},
+      getRequestPrincipal: () => ({ role: 'admin' as const, id: 'admin' }),
+      authorizeResource: async () => true,
+      authorizeSession: async () => true,
+      captureSubject: () => undefined,
+      listSessions: async () => {
+        listSessionsCalls += 1;
+        return { sessions };
+      },
+      listSessionsForRequest: async () => ({ sessions }),
+      readSessionTopologyOverview: async () => ({
+        hasProvider: true,
+        items: topology,
+      }),
+      readSession: async (sessionId: string) => {
+        readSessionCalls += 1;
+        return {
+          session: sessions.find((s) => s.id === sessionId),
+          messages: [
+            {
+              id: `m-${sessionId}`,
+              role: 'assistant',
+              text: `Reply from ${sessionId}`,
+              turnId: 't-1',
+              createdAt: new Date(clockMs).toISOString(),
+            },
+          ],
+        };
+      },
+      readSessionReadCursors: async (opts: { sessionIds?: readonly string[] }) => {
+        readCursorCalls += 1;
+        const out: Record<string, string> = {};
+        for (const id of opts.sessionIds ?? []) {
+          if (readCursors[id]) out[id] = readCursors[id]!;
+        }
+        return out;
+      },
+    };
+
+    const service = new BriefingService(
+      host as unknown as ConstructorParameters<typeof BriefingService>[0],
+      store,
+      { now },
+    );
+    t.after(async () => {
+      await service.close();
+    });
+
+    // 1. P2-4: Non-lead normal member turn.completed -> 0 readSession() and listSessions() <= 1
+    await service.collector.handleNativeEvent({
+      cursor: 1,
+      type: 'turn.completed',
+      sessionId: 's-member-1',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 't-mem-1',
+      payload: { turnId: 't-mem-1' },
+    });
+    assert.equal(readSessionCalls, 0, `[${driver}] Non-lead member must trigger 0 readSession()`);
+    assert.ok(
+      listSessionsCalls <= 1,
+      `[${driver}] Non-lead member must trigger <= 1 listSessions() (got ${listSessionsCalls})`,
+    );
+    assert.equal(
+      (await store.listItems({ ownerId: 'admin', sessionId: 's-member-1' })).length,
+      0,
+      `[${driver}] Non-lead member must not be ingested under default leads rule`,
+    );
+
+    // 2. P2-4: Second non-lead event hits rules cache (0 extra DB rule queries)
+    const rulesReadsBefore = listInboxRulesCalls;
+    const allRulesReadsBefore = listAllInboxRulesCalls;
+    await service.collector.handleNativeEvent({
+      cursor: 2,
+      type: 'turn.completed',
+      sessionId: 's-member-1',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 't-mem-2',
+      payload: { turnId: 't-mem-2' },
+    });
+    assert.equal(readSessionCalls, 0, `[${driver}] Second non-lead event still 0 readSession()`);
+    assert.equal(
+      listInboxRulesCalls,
+      rulesReadsBefore,
+      `[${driver}] inbox_rules cache must avoid repeated listInboxRules DB reads`,
+    );
+    assert.equal(
+      listAllInboxRulesCalls,
+      allRulesReadsBefore,
+      `[${driver}] inbox_rules cache must avoid repeated listAllInboxRules DB reads`,
+    );
+
+    // 3. P2-4: Lead session turn.completed -> single listSessions() + 1 readSession() + ingested
+    listSessionsCalls = 0;
+    await service.collector.handleNativeEvent({
+      cursor: 3,
+      type: 'turn.completed',
+      sessionId: 's-lead-1',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 't-lead-1',
+      payload: { turnId: 't-lead-1' },
+    });
+    assert.equal(listSessionsCalls, 1, `[${driver}] Lead event must call listSessions() once`);
+    assert.equal(readSessionCalls, 1, `[${driver}] Lead event must call readSession() once`);
+    const leadItems = await store.listItems({ ownerId: 'admin', sessionId: 's-lead-1' });
+    assert.equal(leadItems.length, 1, `[${driver}] Lead event must be ingested`);
+
+    // 4. P2-4: Write invalidation on createInboxRule / deleteInboxRule takes effect immediately
+    const memberRule = await service.createInboxRule(fakeReq, {
+      name: 'Allow member sessions',
+      priority: 10,
+      sourceRoles: ['member'],
+      action: 'inbox_direct',
+    });
+    await service.collector.handleNativeEvent({
+      cursor: 4,
+      type: 'turn.completed',
+      sessionId: 's-member-1',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 't-mem-3',
+      payload: { turnId: 't-mem-3' },
+    });
+    assert.equal(
+      readSessionCalls,
+      2,
+      `[${driver}] After creating member rule, cache invalidates and member triggers readSession()`,
+    );
+    assert.equal(
+      (await store.listItems({ ownerId: 'admin', sessionId: 's-member-1' })).length,
+      1,
+      `[${driver}] Member message ingested after rule creation`,
+    );
+    await service.deleteInboxRule(fakeReq, memberRule.rule.id);
+    await service.collector.handleNativeEvent({
+      cursor: 5,
+      type: 'turn.completed',
+      sessionId: 's-member-1',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 't-mem-4',
+      payload: { turnId: 't-mem-4' },
+    });
+    assert.equal(
+      readSessionCalls,
+      2,
+      `[${driver}] After deleting member rule, cache invalidates and member skips readSession() again`,
+    );
+
+    // 5. P2-5: SQLite idx_briefing_triage_queue_seq covers MAX(seq) & auto-creates on legacy DB
+    if (driver === 'sqlite' && sqliteDir) {
+      const dbPath = join(sqliteDir, 'plugins', 'briefing', 'briefing.sqlite');
+      const inspectDb = new DatabaseSync(dbPath);
+      const plan = inspectDb
+        .prepare(
+          'EXPLAIN QUERY PLAN SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM briefing_triage_queue',
+        )
+        .all() as Array<{ detail?: string }>;
+      assert.ok(
+        plan.some((r) => String(r.detail ?? '').includes('idx_briefing_triage_queue_seq')),
+        `[sqlite] MAX(seq) must use idx_briefing_triage_queue_seq (got ${JSON.stringify(plan)})`,
+      );
+      // Drop index to simulate legacy DB and verify reopen restores it idempotently
+      inspectDb.exec('DROP INDEX idx_briefing_triage_queue_seq');
+      inspectDb.close();
+      const reopened = new SqliteBriefingStore(sqliteDir);
+      const verifyDb = new DatabaseSync(dbPath);
+      const restored = verifyDb
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_briefing_triage_queue_seq'",
+        )
+        .get() as { name?: string } | undefined;
+      verifyDb.close();
+      reopened.close();
+      assert.equal(
+        restored?.name,
+        'idx_briefing_triage_queue_seq',
+        '[sqlite] Legacy DB reopen must auto-create idx_briefing_triage_queue_seq',
+      );
+    }
+
+    // 6. P2-5: Expired (>7d) done/skipped triage queue rows are pruned symmetrically (SQLite + PGlite)
+    const eightDaysAgoIso = new Date(clockMs - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const twoDaysAgoIso = new Date(clockMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+    const oldDone = await store.enqueueTriageItem({
+      ownerId: 'admin',
+      coordinatorId: 'global',
+      itemId: 'prune-old-done',
+      sessionId: 's-lead-1',
+      turnId: 'p1',
+      availableAt: eightDaysAgoIso,
+      enqueuedAt: eightDaysAgoIso,
+    });
+    const oldSkipped = await store.enqueueTriageItem({
+      ownerId: 'admin',
+      coordinatorId: 'global',
+      itemId: 'prune-old-skipped',
+      sessionId: 's-lead-1',
+      turnId: 'p2',
+      availableAt: eightDaysAgoIso,
+      enqueuedAt: eightDaysAgoIso,
+    });
+    const recentDone = await store.enqueueTriageItem({
+      ownerId: 'admin',
+      coordinatorId: 'global',
+      itemId: 'prune-recent-done',
+      sessionId: 's-lead-1',
+      turnId: 'p3',
+      availableAt: twoDaysAgoIso,
+      enqueuedAt: twoDaysAgoIso,
+    });
+    const oldQueued = await store.enqueueTriageItem({
+      ownerId: 'admin',
+      coordinatorId: 'global',
+      itemId: 'prune-old-queued',
+      sessionId: 's-lead-1',
+      turnId: 'p4',
+      availableAt: eightDaysAgoIso,
+      enqueuedAt: eightDaysAgoIso,
+    });
+    await store.claimTriageBatch('admin', 'global', 'b-old', 'req-old', 1, eightDaysAgoIso, {
+      ignoreAvailableAt: true,
+    });
+    await store.completeTriageBatch(
+      'admin',
+      'global',
+      [oldDone.entry!.id],
+      eightDaysAgoIso,
+      'done',
+    );
+    await store.completeTriageBatch(
+      'admin',
+      'global',
+      [oldSkipped.entry!.id],
+      eightDaysAgoIso,
+      'skipped',
+    );
+    await store.claimTriageBatch('admin', 'global', 'b-rec', 'req-rec', 2, twoDaysAgoIso, {
+      ignoreAvailableAt: true,
+    });
+    await store.completeTriageBatch(
+      'admin',
+      'global',
+      [recentDone.entry!.id],
+      twoDaysAgoIso,
+      'done',
+    );
+    // Keep oldQueued as queued by requeuing if claimed
+    await store.requeueOrFailTriageBatch(
+      'admin',
+      'global',
+      [oldQueued.entry!.id],
+      'keep queued',
+      5,
+      eightDaysAgoIso,
+      eightDaysAgoIso,
+    );
+
+    const pruned = await store.pruneCompletedTriageQueue(
+      new Date(clockMs - 7 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    assert.equal(pruned, 2, `[${driver}] Must prune exactly 2 expired (>7d) done/skipped rows`);
+    const remainingIds = new Set(
+      (await store.listTriageQueue('admin', 'global', undefined, 50)).map((e) => e.itemId),
+    );
+    assert.equal(remainingIds.has('prune-old-done'), false, `[${driver}] Old done row pruned`);
+    assert.equal(
+      remainingIds.has('prune-old-skipped'),
+      false,
+      `[${driver}] Old skipped row pruned`,
+    );
+    assert.equal(remainingIds.has('prune-recent-done'), true, `[${driver}] Recent done row kept`);
+    assert.equal(remainingIds.has('prune-old-queued'), true, `[${driver}] Active queued row kept`);
+
+    // 7. P2-5: Non-requireFresh reconcileInboxState uses 3s cooldown; writes & explicit refresh bypass immediately
+    readCursorCalls = 0;
+    await service.getStatus(fakeReq);
+    assert.equal(readCursorCalls, 1, `[${driver}] First getStatus runs full reconcile`);
+
+    clockMs += 500;
+    await service.listItems(fakeReq, { statuses: ['open'] });
+    assert.equal(
+      readCursorCalls,
+      1,
+      `[${driver}] Second passive read within 3s cooldown skips redundant full reconcile`,
+    );
+
+    clockMs += 3_000;
+    await service.getStatus(fakeReq);
+    assert.equal(
+      readCursorCalls,
+      2,
+      `[${driver}] Passive read after 3s cooldown runs reconcile again`,
+    );
+
+    // Write operation invalidates cooldown immediately
+    clockMs += 100;
+    await service.resolveItem(fakeReq, leadItems[0]!.id);
+    await service.getStatus(fakeReq);
+    assert.equal(
+      readCursorCalls,
+      3,
+      `[${driver}] Write operation must invalidate cooldown immediately`,
+    );
+
+    // Explicit reconcileInboxState(ownerId) bypasses cooldown immediately
+    clockMs += 100;
+    await service.reconcileInboxState('admin');
+    assert.equal(
+      readCursorCalls,
+      4,
+      `[${driver}] Explicit reconcileInboxState must bypass cooldown immediately`,
+    );
+  }
+});

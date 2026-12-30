@@ -256,9 +256,58 @@ function resolveSessionRole(
   return topo.groupId ? 'member' : 'standalone';
 }
 
+export type InboxRuleMetadataCandidate = Omit<InboxRuleCandidate, 'text' | 'sessionTitle'>;
+
+function matchesRuleMetadata(
+  rule: InboxFilterRule,
+  candidate: InboxRuleMetadataCandidate,
+  hasTopology: boolean,
+  deviceKey: string,
+): boolean {
+  const topo = candidate.topology;
+  if (candidate.eventType === 'turn.failed' && rule.includeTurnFailed === false) return false;
+  if (rule.excludeSessionIds?.includes(candidate.sessionId)) return false;
+  const includeSubgroups = rule.includeSubgroups !== false;
+  if (
+    matchesGroupSet(rule.excludeGroupIds, topo?.groupId, topo?.ancestorGroupIds, includeSubgroups)
+  ) {
+    return false;
+  }
+  if (!matchesRoleDimension(rule, candidate, hasTopology)) return false;
+  if (!matchesCaseInsensitiveList(rule.agents, candidate.agent)) return false;
+  if (!matchesCaseInsensitiveList(rule.deviceIds, deviceKey)) return false;
+  if (!matchesCwdPrefixes(rule.cwdPrefixes, candidate.cwd)) return false;
+  if (rule.groupIds && rule.groupIds.length > 0) {
+    if (!matchesGroupSet(rule.groupIds, topo?.groupId, topo?.ancestorGroupIds, includeSubgroups)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Pure metadata pre-check before reading session messages from disk.
+ * Returns false only when NO enabled, non-corrupted rule can possibly match regardless of text.
+ */
+export function mayAnyInboxRuleMatchMetadata(
+  rules: readonly InboxFilterRule[],
+  candidate: InboxRuleMetadataCandidate,
+): boolean {
+  if (candidate.isCoordinatorSession || candidate.archived) return false;
+  const topo = candidate.topology;
+  if (topo?.isManagedChild || topo?.role === 'managed_child') return false;
+  const hasTopology = candidate.hasTopologyProvider ?? Boolean(topo);
+  const deviceKey = candidate.deviceId?.trim() || 'local';
+  for (const rule of rules) {
+    if (!rule.enabled || rule.corrupted) continue;
+    if (matchesRuleMetadata(rule, candidate, hasTopology, deviceKey)) return true;
+  }
+  return false;
+}
+
 function matchesRoleDimension(
   rule: InboxFilterRule,
-  candidate: InboxRuleCandidate,
+  candidate: Pick<InboxRuleCandidate, 'sessionId' | 'topology'>,
   hasTopology: boolean,
 ): boolean {
   const includedIds = new Set<string>([
@@ -318,27 +367,7 @@ export function evaluateInboxRules(
     });
 
   for (const rule of sorted) {
-    if (candidate.eventType === 'turn.failed' && rule.includeTurnFailed === false) continue;
-    if (rule.excludeSessionIds?.includes(candidate.sessionId)) continue;
-    const includeSubgroups = rule.includeSubgroups !== false;
-    if (
-      matchesGroupSet(rule.excludeGroupIds, topo?.groupId, topo?.ancestorGroupIds, includeSubgroups)
-    ) {
-      continue;
-    }
-
-    if (!matchesRoleDimension(rule, candidate, hasTopology)) continue;
-    if (!matchesCaseInsensitiveList(rule.agents, candidate.agent)) continue;
-    if (!matchesCaseInsensitiveList(rule.deviceIds, deviceKey)) continue;
-    if (!matchesCwdPrefixes(rule.cwdPrefixes, candidate.cwd)) continue;
-
-    if (rule.groupIds && rule.groupIds.length > 0) {
-      if (
-        !matchesGroupSet(rule.groupIds, topo?.groupId, topo?.ancestorGroupIds, includeSubgroups)
-      ) {
-        continue;
-      }
-    }
+    if (!matchesRuleMetadata(rule, candidate, hasTopology, deviceKey)) continue;
 
     let matchedKeyword: string | undefined;
     if (rule.matchKeywords && rule.matchKeywords.length > 0) {

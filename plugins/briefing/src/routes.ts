@@ -150,10 +150,16 @@ function parseBody<T>(
   return parsed.data;
 }
 
+function parseFreshFlag(raw: unknown): boolean {
+  const s = singleQueryString(raw, 'fresh');
+  return s === '1' || s === 'true';
+}
+
 export function registerBriefingRoutes(api: FastifyInstance, service: BriefingService): void {
   api.get<{ Querystring: Record<string, unknown> }>('/plugins/briefing/status', async (req) => {
     const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
-    return service.getStatus(req, coordinatorId);
+    const requireFresh = parseFreshFlag(req.query.fresh);
+    return service.getStatus(req, coordinatorId, requireFresh ? { requireFresh: true } : undefined);
   });
 
   api.get('/plugins/briefing/coordinators', async (req) => service.listCoordinators(req));
@@ -244,19 +250,24 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     const coordinatorId = singleQueryString(req.query.coordinatorId, 'coordinatorId');
     const groupId = singleQueryString(req.query.groupId, 'groupId');
     const sessionId = singleQueryString(req.query.sessionId, 'sessionId');
+    const requireFresh = parseFreshFlag(req.query.fresh);
 
-    const items = await service.listItems(req, {
-      ...(coordinatorId && { coordinatorId }),
-      ...(statuses && { statuses }),
-      ...(activeOnly && { activeOnly: true }),
-      ...(buckets && { buckets }),
-      ...(priority && { priority: priority as BriefingPriority }),
-      ...(source && { source: source as BriefingSource }),
-      ...(groupId && { groupId }),
-      ...(sessionId && { sessionId }),
-      limit,
-      ...(offset > 0 && { offset }),
-    });
+    const items = await service.listItems(
+      req,
+      {
+        ...(coordinatorId && { coordinatorId }),
+        ...(statuses && { statuses }),
+        ...(activeOnly && { activeOnly: true }),
+        ...(buckets && { buckets }),
+        ...(priority && { priority: priority as BriefingPriority }),
+        ...(source && { source: source as BriefingSource }),
+        ...(groupId && { groupId }),
+        ...(sessionId && { sessionId }),
+        limit,
+        ...(offset > 0 && { offset }),
+      },
+      requireFresh ? { requireFresh: true } : undefined,
+    );
     return { items };
   });
 

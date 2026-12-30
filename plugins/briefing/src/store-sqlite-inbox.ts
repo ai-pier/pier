@@ -518,4 +518,14 @@ export class SqliteBriefingInboxRepo {
     }
     return false;
   }
+
+  pruneCompletedTriageQueue(olderThanIso: string): number {
+    const res = this.db
+      .prepare(
+        `DELETE FROM briefing_triage_queue
+          WHERE status IN ('done', 'skipped') AND updated_at < ?`,
+      )
+      .run(olderThanIso);
+    return Number(res.changes ?? 0);
+  }
 }

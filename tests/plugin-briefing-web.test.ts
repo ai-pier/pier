@@ -945,9 +945,42 @@ test(
     }
     await mobile.getByTestId('briefing-config-drawer-close').click();
 
-    // Mobile Bottom Sheet reply -> clears urgent item cleanly -> verify mobile Done tab contrast (light & dark)
+    // QA100D-D001: Mobile Bottom Sheet retains unsent draft per itemId across close/cancel & reopen (dark & light)
     await mobile.getByTestId(`briefing-reply-toggle-${mobileUrgentId}`).click();
     await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor();
+    await mobile.getByTestId('briefing-mobile-reply-input').fill('未发送草稿-暗色保留验证');
+    await mobile.getByTestId('briefing-mobile-reply-close').click();
+    await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor({ state: 'hidden' });
+
+    // Reopen in dark mode -> draft must be retained
+    await mobile.getByTestId(`briefing-reply-toggle-${mobileUrgentId}`).click();
+    await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor();
+    assert.equal(
+      await mobile.getByTestId('briefing-mobile-reply-input').inputValue(),
+      '未发送草稿-暗色保留验证',
+      'mobile 390 dark: closing & reopening reply sheet must retain unsent draft',
+    );
+    await assertNoHorizontalOverflow(mobile, 'mobile 390 dark reply sheet with draft');
+
+    // Switch to light mode, dismiss by clicking backdrop, reopen -> draft must still be retained
+    await mobile.evaluate(() => {
+      document.documentElement.dataset.theme = 'light';
+    });
+    await assertNoHorizontalOverflow(mobile, 'mobile 390 light reply sheet with draft');
+    await mobile.getByTestId('briefing-mobile-reply-sheet').click({ position: { x: 10, y: 10 } });
+    await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor({ state: 'hidden' });
+    await mobile.getByTestId(`briefing-reply-toggle-${mobileUrgentId}`).click();
+    await mobile.getByTestId('briefing-mobile-reply-sheet').waitFor();
+    assert.equal(
+      await mobile.getByTestId('briefing-mobile-reply-input').inputValue(),
+      '未发送草稿-暗色保留验证',
+      'mobile 390 light: backdrop dismiss & reopen must retain unsent draft',
+    );
+
+    // Switch back to dark mode -> submit final reply -> clears urgent item cleanly -> verify mobile Done tab contrast (light & dark)
+    await mobile.evaluate(() => {
+      document.documentElement.dataset.theme = 'dark';
+    });
     await mobile.getByTestId('briefing-mobile-reply-input').fill('收到，同意合入');
     await mobile.getByTestId('briefing-mobile-reply-send').click();
     await mobile.getByTestId(`briefing-card-${mobileUrgentId}`).waitFor({ state: 'hidden' });

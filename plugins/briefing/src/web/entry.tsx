@@ -49,10 +49,11 @@ export function register(host: PierWebPluginHost) {
     notifyListeners();
   };
 
-  const pollStatus = () => {
+  const pollStatus = (fresh = false) => {
     const seq = ++statusSeq;
+    const url = fresh ? '/api/plugins/briefing/status?fresh=1' : '/api/plugins/briefing/status';
     void host
-      .request<BriefingStatusSnapshot>('/api/plugins/briefing/status')
+      .request<BriefingStatusSnapshot>(url)
       .then((snap) => {
         if (seq !== statusSeq) return;
         applyStatus(snap);
@@ -94,11 +95,15 @@ export function register(host: PierWebPluginHost) {
   };
 
   let pollDebounceTimer: ReturnType<typeof setTimeout> | undefined;
-  const schedulePollStatus = () => {
+  let pendingFreshPoll = false;
+  const schedulePollStatus = (fresh = false) => {
+    if (fresh) pendingFreshPoll = true;
     if (pollDebounceTimer !== undefined) clearTimeout(pollDebounceTimer);
     pollDebounceTimer = setTimeout(() => {
       pollDebounceTimer = undefined;
-      pollStatus();
+      const shouldFresh = pendingFreshPoll;
+      pendingFreshPoll = false;
+      pollStatus(shouldFresh);
     }, 120);
   };
 
@@ -114,7 +119,7 @@ export function register(host: PierWebPluginHost) {
   const unsubEvents = host.onEvent?.((event) => {
     if (!overviewEnabled) return;
     if (event.type === 'session.read_cursors.updated') {
-      schedulePollStatus();
+      schedulePollStatus(true);
     }
   });
 

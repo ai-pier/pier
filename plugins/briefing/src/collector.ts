@@ -10,6 +10,7 @@ import {
   GLOBAL_COORDINATOR_ID,
   makeDirectTargetRouteId,
   matchesCoordinatorScope,
+  mayAnyInboxRuleMatchMetadata,
   truncateUtf8,
   type BriefingBucket,
   type BriefingCoordinator,
@@ -104,6 +105,8 @@ export class BriefingCollector {
   private readonly now: () => number;
   private readonly unsubscribes: Array<() => void> = [];
   private closed = false;
+  private allRulesCache: InboxFilterRule[] | null = null;
+  private readonly ownerRulesCache = new Map<string, InboxFilterRule[]>();
 
   constructor(
     host: PierPluginServerHost,
@@ -181,46 +184,49 @@ export class BriefingCollector {
     }
   }
 
-  private async resolveSessionMeta(
+  invalidateRulesCache(ownerId?: string): void {
+    this.allRulesCache = null;
+    if (ownerId) this.ownerRulesCache.delete(ownerId);
+    else this.ownerRulesCache.clear();
+  }
+
+  private async listAllInboxRulesCached(): Promise<InboxFilterRule[]> {
+    if (this.allRulesCache) return this.allRulesCache;
+    const rules = await this.store.listAllInboxRules();
+    this.allRulesCache = rules;
+    return rules;
+  }
+
+  private async resolveEventSessionContext(
+    event: PierEvent,
     sessionId: string,
     topology: ReadonlyMap<string, SessionTopologyInfo>,
-  ): Promise<{ session?: Session; title: string; topo?: SessionTopologyInfo }> {
+  ): Promise<{
+    ownerId: string;
+    session?: Session;
+    title: string;
+    topo?: SessionTopologyInfo;
+  }> {
+    const payload = asRecord(event.payload);
+    const explicitOwner = pickString(payload, 'ownerId');
     const topo = topology.get(sessionId);
+    let session: Session | undefined;
     try {
       const list = await this.host.listSessions();
-      const session = list.sessions.find((s) => s.id === sessionId);
-      return {
-        session,
-        title: session?.title?.trim() || sessionId,
-        topo,
-      };
+      session = list.sessions.find((s) => s.id === sessionId);
     } catch (err) {
       this.host.log('warn', 'pier.briefing.session_meta_failed', {
         sessionId,
         error: err instanceof Error ? err.message : String(err),
       });
-      return { title: sessionId, topo };
     }
-  }
-
-  private async resolveOwnerForEvent(event?: PierEvent): Promise<string> {
-    const payload = asRecord(event?.payload);
-    const explicitOwner = pickString(payload, 'ownerId');
-    if (explicitOwner) return explicitOwner;
-    if (event?.sessionId) {
-      try {
-        const list = await this.host.listSessions();
-        const session = list.sessions.find((s) => s.id === event.sessionId);
-        const owner = (session as (Session & { ownerId?: string }) | undefined)?.ownerId;
-        if (owner) return owner;
-      } catch (err) {
-        this.host.log('warn', 'pier.briefing.owner_resolve_failed', {
-          sessionId: event.sessionId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-    return DEFAULT_OWNER_ID;
+    const sessionOwner = (session as (Session & { ownerId?: string }) | undefined)?.ownerId;
+    return {
+      ownerId: explicitOwner || sessionOwner || DEFAULT_OWNER_ID,
+      session,
+      title: session?.title?.trim() || sessionId,
+      topo,
+    };
   }
 
   /**
@@ -233,7 +239,7 @@ export class BriefingCollector {
   ): Promise<Array<{ ownerId: string; routeId: string }>> {
     const [boundCoordinators, allRules] = await Promise.all([
       this.store.findCoordinatorsBySessionId(sessionId),
-      this.store.listAllInboxRules(),
+      this.listAllInboxRulesCached(),
     ]);
     const routes: Array<{ ownerId: string; routeId: string }> = [];
     const seen = new Set<string>();
@@ -257,11 +263,19 @@ export class BriefingCollector {
   }
 
   async ensureDefaultRules(ownerId: string): Promise<InboxFilterRule[]> {
+    const cached = this.ownerRulesCache.get(ownerId);
+    if (cached && cached.length > 0) return [...cached];
     const existing = await this.store.listInboxRules(ownerId);
-    if (existing.length > 0) return existing;
+    if (existing.length > 0) {
+      this.ownerRulesCache.set(ownerId, existing);
+      return [...existing];
+    }
     const nowIso = new Date(this.now()).toISOString();
     const saved = await this.store.saveInboxRule(createDefaultInboxRule(ownerId, nowIso));
-    return [saved];
+    const created = [saved];
+    this.ownerRulesCache.set(ownerId, created);
+    if (this.allRulesCache) this.allRulesCache = [...this.allRulesCache, saved];
+    return [...created];
   }
 
   private async resolveTargetCoordinator(
@@ -402,9 +416,34 @@ export class BriefingCollector {
       return;
     }
 
-    const ownerId = await this.resolveOwnerForEvent(event);
     const { hasProvider, items: topoMap } = await this.readTopologySafe();
-    const { session, title, topo } = await this.resolveSessionMeta(sessionId, topoMap);
+    const { ownerId, session, title, topo } = await this.resolveEventSessionContext(
+      event,
+      sessionId,
+      topoMap,
+    );
+    const rules = await this.ensureDefaultRules(ownerId);
+    const corruptedRules = rules.filter((r) => r.corrupted);
+    if (corruptedRules.length > 0) {
+      this.host.log('warn', 'pier.briefing.corrupted_rules_skipped', {
+        ownerId,
+        ruleIds: corruptedRules.map((r) => r.id),
+      });
+    }
+
+    const baseCandidate = {
+      sessionId,
+      eventType: event.type,
+      agent: session?.agent,
+      deviceId: session?.device?.id ?? 'local',
+      cwd: session?.cwd,
+      archived: session?.archived,
+      isCoordinatorSession: false,
+      topology: topo,
+      hasTopologyProvider: hasProvider,
+    } as const;
+    if (!mayAnyInboxRuleMatchMetadata(rules, baseCandidate)) return;
+
     const turnId = explicitTurnId || `cursor:${event.cursor}`;
     const isFailed = event.type === 'turn.failed';
 
@@ -433,26 +472,10 @@ export class BriefingCollector {
       }
     }
 
-    const rules = await this.ensureDefaultRules(ownerId);
-    const corruptedRules = rules.filter((r) => r.corrupted);
-    if (corruptedRules.length > 0) {
-      this.host.log('warn', 'pier.briefing.corrupted_rules_skipped', {
-        ownerId,
-        ruleIds: corruptedRules.map((r) => r.id),
-      });
-    }
     const evaluation = evaluateInboxRules(rules, {
-      sessionId,
+      ...baseCandidate,
       sessionTitle: title,
-      eventType: event.type,
       text: rawText,
-      agent: session?.agent,
-      deviceId: session?.device?.id ?? 'local',
-      cwd: session?.cwd,
-      archived: session?.archived,
-      isCoordinatorSession: false,
-      topology: topo,
-      hasTopologyProvider: hasProvider,
     });
 
     if (!evaluation.matched || evaluation.action === 'drop') return;

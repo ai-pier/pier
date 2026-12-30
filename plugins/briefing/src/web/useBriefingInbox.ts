@@ -68,13 +68,14 @@ export function useBriefingInbox(input: {
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
 
   const refresh = useCallback(
-    async (explicitCoordId?: string | null) => {
+    async (explicitCoordId?: string | null, options?: { fresh?: boolean }) => {
       const seq = ++refreshSeqRef.current;
       setRefreshing(true);
       try {
-        const nextStatus = await client.request<BriefingStatusSnapshot>(
-          '/api/plugins/briefing/status',
-        );
+        const statusUrl = options?.fresh
+          ? '/api/plugins/briefing/status?fresh=1'
+          : '/api/plugins/briefing/status';
+        const nextStatus = await client.request<BriefingStatusSnapshot>(statusUrl);
         if (seq !== refreshSeqRef.current) return;
         let activeId = explicitCoordId !== undefined ? explicitCoordId : selectedCoordIdRef.current;
         if (!initializedSelection.current && explicitCoordId === undefined) {
@@ -139,7 +140,7 @@ export function useBriefingInbox(input: {
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = undefined;
-        void refreshRef.current();
+        void refreshRef.current(undefined, { fresh: true });
       }, 120);
     });
     return () => {

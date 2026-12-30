@@ -353,6 +353,7 @@ export interface BriefingStoreLike {
     coordinatorId: string,
     nowIso: string,
   ): MaybePromise<boolean>;
+  pruneCompletedTriageQueue(olderThanIso: string): MaybePromise<number>;
 
   // Legacy watermarks & buffer (retained for compatibility)
   getWatermark(

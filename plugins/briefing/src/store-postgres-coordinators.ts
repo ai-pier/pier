@@ -22,6 +22,7 @@ import {
   buildPostgresV4ToV5MigrationStatements,
   buildPostgresV5ToV6MigrationStatements,
   buildPostgresV6ToV7MigrationStatements,
+  buildPostgresV7ToV8MigrationStatements,
 } from './store-migrations-v5.ts';
 import {
   memoryCreateCandidateKey,
@@ -125,6 +126,17 @@ export async function runPostgresBriefingMigrations(
     await tx.query(
       `INSERT INTO ${migrationsTable} (plugin_id, version, name)
        VALUES ('briefing', 7, '007_briefing_session_watermarks')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  }
+
+  if (!versions.has(8)) {
+    for (const stmt of buildPostgresV7ToV8MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 8, '008_briefing_triage_queue_cleanup_index')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   }

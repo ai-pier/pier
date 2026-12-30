@@ -70,3 +70,17 @@ export function buildPostgresV6ToV7MigrationStatements(t: PostgresBriefingV4Tabl
     )`,
   ];
 }
+
+export const SQLITE_MIGRATE_V7_TO_V8_STATEMENTS: readonly string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_briefing_triage_queue_seq
+    ON briefing_triage_queue (seq)`,
+  `CREATE INDEX IF NOT EXISTS idx_briefing_triage_queue_cleanup
+    ON briefing_triage_queue (status, updated_at)`,
+];
+
+export function buildPostgresV7ToV8MigrationStatements(t: PostgresBriefingV4Tables): string[] {
+  return [
+    `CREATE INDEX IF NOT EXISTS idx_pier_briefing_triage_queue_cleanup
+      ON ${t.triageQueue} (status, updated_at)`,
+  ];
+}

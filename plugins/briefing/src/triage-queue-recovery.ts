@@ -209,3 +209,20 @@ export async function recoverStaleTriageQueueEntries(input: {
     });
   }
 }
+
+export const TRIAGE_QUEUE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const TRIAGE_QUEUE_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export async function pruneCompletedTriageQueueIfDue(options: {
+  store: BriefingStoreLike;
+  nowMs: number;
+  lastPruneAtMs: number;
+  force?: boolean;
+}): Promise<{ pruned: boolean; nextLastPruneAtMs: number }> {
+  const { store, nowMs, lastPruneAtMs, force = false } = options;
+  if (!force && lastPruneAtMs > 0 && nowMs - lastPruneAtMs < TRIAGE_QUEUE_PRUNE_INTERVAL_MS) {
+    return { pruned: false, nextLastPruneAtMs: lastPruneAtMs };
+  }
+  await store.pruneCompletedTriageQueue(new Date(nowMs - TRIAGE_QUEUE_RETENTION_MS).toISOString());
+  return { pruned: true, nextLastPruneAtMs: nowMs };
+}

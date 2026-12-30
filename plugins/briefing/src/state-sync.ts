@@ -4,6 +4,7 @@ import type { BriefingStoreLike, ExpectedActiveItemTarget } from './store-schema
 
 const READ_CURSOR_CHUNK_SIZE = 200;
 const LIST_SESSIONS_TIMEOUT_MS = 2_000;
+const RECONCILE_COOLDOWN_MS = 3_000;
 const EMPTY_RECONCILE_RESULT: ReconcileInboxStateResult = {
   resolvedByRead: 0,
   resolvedByArchive: 0,
@@ -243,10 +244,13 @@ export class BriefingStateSynchronizer {
   private readonly now: () => number;
   private readonly defaultOwnerId: string;
   private readonly listSessionsTimeoutMs: number;
+  private readonly reconcileCooldownMs: number;
   private closed = false;
   private readonly closeWaiters = new Set<() => void>();
   private coldStartPromise: Promise<void> | null = null;
   private seq = 0;
+  private readonly lastReconcileAtMs = new Map<string, number>();
+  private readonly invalidatedSeq = new Map<string, number>();
   private readonly inFlight = new Map<
     string,
     { startedAtSeq: number; promise: Promise<ReconcileInboxStateResult> }
@@ -258,6 +262,7 @@ export class BriefingStateSynchronizer {
     now: () => number = Date.now,
     defaultOwnerId = 'admin',
     listSessionsTimeoutMs = LIST_SESSIONS_TIMEOUT_MS,
+    reconcileCooldownMs = RECONCILE_COOLDOWN_MS,
   ) {
     this.host = host;
     this.store = store;
@@ -269,6 +274,23 @@ export class BriefingStateSynchronizer {
       listSessionsTimeoutMs > 0
         ? Math.max(10, Math.trunc(listSessionsTimeoutMs))
         : LIST_SESSIONS_TIMEOUT_MS;
+    this.reconcileCooldownMs =
+      typeof reconcileCooldownMs === 'number' &&
+      Number.isFinite(reconcileCooldownMs) &&
+      reconcileCooldownMs >= 0
+        ? Math.trunc(reconcileCooldownMs)
+        : RECONCILE_COOLDOWN_MS;
+  }
+
+  invalidateCooldown(ownerId?: string): void {
+    const mark = ++this.seq;
+    if (ownerId) {
+      this.lastReconcileAtMs.delete(ownerId);
+      this.invalidatedSeq.set(ownerId, mark);
+    } else {
+      this.lastReconcileAtMs.clear();
+      for (const key of this.inFlight.keys()) this.invalidatedSeq.set(key, mark);
+    }
   }
 
   isClosed(): boolean {
@@ -326,6 +348,12 @@ export class BriefingStateSynchronizer {
   ): Promise<ReconcileInboxStateResult> {
     if (this.closed) return { ...EMPTY_RECONCILE_RESULT };
     const requireFresh = Boolean(options?.requireFresh);
+    if (!requireFresh && this.reconcileCooldownMs > 0) {
+      const lastAt = this.lastReconcileAtMs.get(ownerId);
+      if (lastAt !== undefined && this.now() - lastAt < this.reconcileCooldownMs) {
+        return { ...EMPTY_RECONCILE_RESULT };
+      }
+    }
     const requestedAtSeq = requireFresh ? ++this.seq : 0;
 
     while (true) {
@@ -340,11 +368,18 @@ export class BriefingStateSynchronizer {
       }
 
       const startedAtSeq = ++this.seq;
-      const promise = this.runReconcile(ownerId, options?.notifyWorkspace !== false).finally(() => {
-        if (this.inFlight.get(ownerId)?.promise === promise) {
-          this.inFlight.delete(ownerId);
-        }
-      });
+      const promise = this.runReconcile(ownerId, options?.notifyWorkspace !== false)
+        .then((res) => {
+          if (!this.closed && startedAtSeq > (this.invalidatedSeq.get(ownerId) ?? 0)) {
+            this.lastReconcileAtMs.set(ownerId, this.now());
+          }
+          return res;
+        })
+        .finally(() => {
+          if (this.inFlight.get(ownerId)?.promise === promise) {
+            this.inFlight.delete(ownerId);
+          }
+        });
       this.inFlight.set(ownerId, { startedAtSeq, promise });
       return promise;
     }

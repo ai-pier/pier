@@ -418,6 +418,10 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.inbox.skipQueuedTriageByItem(ownerId, itemId, nowIso, options);
   }
+  pruneCompletedTriageQueue(olderThanIso: string): Promise<number> {
+    this.ensureOpen();
+    return this.inbox.pruneCompletedTriageQueue(olderThanIso);
+  }
   rebindUnassignedTriageQueue(
     ownerId: string,
     targetCoordinatorId: string,

@@ -137,6 +137,7 @@ export async function createScopedInboxRule(
     updatedAt: nowIso,
   };
   const saved = await deps.store.saveInboxRule(rule);
+  deps.collector.invalidateRulesCache(ownerId);
   deps.host.notifyWorkspaceChange();
   return saved;
 }
@@ -197,6 +198,7 @@ export async function updateScopedInboxRule(
     updatedAt: new Date(deps.now()).toISOString(),
   };
   const saved = await deps.store.saveInboxRule(next);
+  deps.collector.invalidateRulesCache(ownerId);
   deps.host.notifyWorkspaceChange();
   return saved;
 }

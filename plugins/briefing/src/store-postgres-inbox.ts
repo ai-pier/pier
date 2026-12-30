@@ -479,4 +479,13 @@ export class PostgresBriefingInboxRepo {
     );
     return true;
   }
+
+  async pruneCompletedTriageQueue(olderThanIso: string): Promise<number> {
+    const res = await this.db.query(
+      `DELETE FROM ${this.t.triageQueue}
+        WHERE status IN ('done', 'skipped') AND updated_at < $1`,
+      [olderThanIso],
+    );
+    return res.rowCount ?? 0;
+  }
 }

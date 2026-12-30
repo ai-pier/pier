@@ -369,6 +369,10 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.inbox.skipQueuedTriageByItem(ownerId, itemId, nowIso, options);
   }
+  pruneCompletedTriageQueue(olderThanIso: string): number {
+    this.ensureOpen();
+    return this.inbox.pruneCompletedTriageQueue(olderThanIso);
+  }
   rebindUnassignedTriageQueue(
     ownerId: string,
     targetCoordinatorId: string,
