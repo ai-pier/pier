@@ -1,5 +1,38 @@
-import type { CatalogChangeEntry } from '@ai-pier/core';
+import {
+  normalizeSourceIssueSeverity,
+  type Agent,
+  type CatalogChangeEntry,
+  type SourceIssue,
+} from '@ai-pier/core';
 import { collapseCatalogChanges, type CatalogChangeLogPage } from './storage/catalog-change-log.ts';
+
+/**
+ * Check whether serialized `catalog_issues` JSON contains an error-severity issue for `agent`.
+ * Fails closed (`true`) if persisted JSON is malformed so callers fall back to full sync.
+ */
+export function hasUnavailableCatalogIssueForAgent(
+  rawIssuesJson: string | undefined,
+  agent: Agent,
+): boolean {
+  if (!rawIssuesJson || rawIssuesJson === '[]') return false;
+  try {
+    const issues = JSON.parse(rawIssuesJson) as SourceIssue[];
+    return (
+      Array.isArray(issues) &&
+      issues.some(
+        (issue) =>
+          issue.agent === agent &&
+          normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
+      )
+    );
+  } catch (error) {
+    console.warn(
+      'pier.catalog_issues.parse_failed',
+      error instanceof Error ? error.name : 'unknown',
+    );
+    return true;
+  }
+}
 
 export interface RawCatalogLogRow {
   revision: number;

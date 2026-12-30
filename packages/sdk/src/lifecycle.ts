@@ -21,6 +21,7 @@ import {
   alignCatalogWithReadyRevision,
   classifySessionInvalidation,
   collectSessionDrainTargets,
+  isPreResetRevisionBlocked,
   resolveCatalogFetchCommit,
 } from './lifecycle-invalidation.ts';
 import {
@@ -146,6 +147,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
   let completedCatalogStartToken = 0;
   let catalogResetEpoch = 0;
   let pendingResetEpoch: number | undefined;
+  let catalogMutationToken = 0;
   const activityTracker = new CatalogActivityTracker();
   let lastCatalogCompletedAt = 0;
 
@@ -156,6 +158,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
       const previous = cache.getQueryData<Catalog>(keys.catalog);
       const startedToken = ++catalogFetchToken;
       const startedResetEpoch = catalogResetEpoch;
+      const startedMutationToken = catalogMutationToken;
       const raw = await list({ signal });
       const latestCached = cache.getQueryData<Catalog>(keys.catalog);
       const commit = resolveCatalogFetchCommit({
@@ -165,9 +168,12 @@ export function createPierLifecycle<Snapshot, Catalog>(
         startedResetEpoch,
         currentResetEpoch: catalogResetEpoch,
         pendingResetEpoch,
+        startedMutationToken,
+        currentMutationToken: catalogMutationToken,
         activityTracker,
       });
       if (commit.rejected) return { data: commit.data, unchanged: true };
+      catalogMutationToken += 1;
       if (commit.consumedReset) pendingResetEpoch = undefined;
       completedCatalogStartToken = Math.max(completedCatalogStartToken, startedToken);
       lastCatalogCompletedAt = Date.now();
@@ -482,35 +488,39 @@ export function createPierLifecycle<Snapshot, Catalog>(
             return;
           }
           const current = cache.getQueryData<Catalog>(keys.catalog);
-          const patched = applyCatalogChangesToSnapshot(current, patch, activityTracker);
+          const preResetBlocked = isPreResetRevisionBlocked(
+            current,
+            patch.revision,
+            pendingResetEpoch,
+          );
+          const patched = preResetBlocked
+            ? undefined
+            : applyCatalogChangesToSnapshot(current, patch, activityTracker);
           if (patched !== undefined) {
             if (patched !== current) {
               cache.setQueryData(keys.catalog, patched);
+              catalogMutationToken += 1;
+              if (pendingResetEpoch !== undefined && catalogResetEpoch >= pendingResetEpoch)
+                pendingResetEpoch = undefined;
               invalidateActiveDeviceStateChanges(cache, keys, current, patched);
             }
             return;
           }
-          if (
-            catalogDirty.markCatalogRevision(
-              patch.revision,
-              cache.getQueryData(keys.catalog),
-              catalogFetchToken,
-            )
-          ) {
+          if (preResetBlocked) {
+            catalogDirty.markUnversioned(catalogFetchToken);
+            catalog = true;
+            scheduleCatalog();
+          } else if (catalogDirty.markCatalogRevision(patch.revision, current, catalogFetchToken)) {
             catalog = true;
             scheduleCatalog();
           }
         },
         onCatalog: (revision) => {
           if (disposed || !source.list) return;
-          if (
-            !catalogDirty.markCatalogRevision(
-              revision,
-              cache.getQueryData(keys.catalog),
-              catalogFetchToken,
-            )
-          )
-            return;
+          const current = cache.getQueryData<Catalog>(keys.catalog);
+          if (isPreResetRevisionBlocked(current, revision, pendingResetEpoch))
+            catalogDirty.markUnversioned(catalogFetchToken);
+          else if (!catalogDirty.markCatalogRevision(revision, current, catalogFetchToken)) return;
           catalog = true;
           scheduleCatalog();
         },

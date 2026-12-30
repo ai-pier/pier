@@ -2,6 +2,7 @@ import {
   recordSqliteCatalogChanges,
   readSqliteCatalogChangesSince,
 } from './sqlite-catalog-changelog.ts';
+import { hasUnavailableCatalogIssueForAgent } from '../catalog-changelog-continuity.ts';
 import type { PendingCatalogChange } from './catalog-change-log.ts';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
@@ -312,7 +313,18 @@ export class SqliteEventObservations {
         context: this.context,
         saveSummary: (s) => Number(this.saveSummary(s)),
         announceSummary: (s, old, sig, waitSig) => this.announceSummary(s, old, sig, waitSig),
-        bumpCatalog: (changes) => this.bumpCatalog(changes),
+        bumpCatalog: (changes) => {
+          const issuesRow = changes?.length
+            ? (this.stmt("SELECT value FROM event_settings WHERE key='catalog_issues'").get() as
+                | { value?: string }
+                | undefined)
+            : undefined;
+          this.bumpCatalog(
+            changes?.length && hasUnavailableCatalogIssueForAgent(issuesRow?.value, session.agent)
+              ? []
+              : changes,
+          );
+        },
       },
       session,
     );
@@ -325,13 +337,16 @@ export class SqliteEventObservations {
   ) {
     this.context.transaction(() => {
       this.context.assertPublication();
+      const priorIssuesRow = this.stmt(
+        "SELECT value FROM event_settings WHERE key='catalog_issues'",
+      ).get() as { value?: string } | undefined;
+      const nextIssuesJson = JSON.stringify(list.issues);
+      const issuesMutated = (priorIssuesRow?.value ?? '[]') !== nextIssuesJson;
       let changed = Number(
-        this.db
-          .prepare(
-            `INSERT INTO event_settings VALUES('catalog_issues',?)
+        this.stmt(
+          `INSERT INTO event_settings VALUES('catalog_issues',?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value`,
-          )
-          .run(JSON.stringify(list.issues)).changes,
+        ).run(nextIssuesJson).changes,
       );
       this.catalogFastPath.syncVersion();
       const previous = new Map(
@@ -372,9 +387,15 @@ export class SqliteEventObservations {
           (a) => !list.issues.some((i) => i.agent === a && isIncompleteCatalogIssue(i)),
         ),
       );
+      const unavailableAgents = new Set(
+        list.issues
+          .filter((i) => normalizeSourceIssueSeverity(i.code, i.severity) === 'error')
+          .map((i) => i.agent),
+      );
       const purged = new Set<string>();
       const pendingChanges: PendingCatalogChange[] = [];
       let revokedInvisible = false;
+      let hasDegradedUpsert = false;
       for (const s of list.sessions) {
         if (
           !visible(s.id, s.cwd) ||
@@ -401,12 +422,16 @@ export class SqliteEventObservations {
         const saved = Number(this.saveSummary(summarySession));
         changed += saved;
         if (saved > 0) {
-          pendingChanges.push({
-            op: 'upsert',
-            sessionId: summarySession.id,
-            cwd: summarySession.cwd,
-            session: summarySession,
-          });
+          if (unavailableAgents.has(summarySession.agent)) {
+            hasDegradedUpsert = true;
+          } else {
+            pendingChanges.push({
+              op: 'upsert',
+              sessionId: summarySession.id,
+              cwd: summarySession.cwd,
+              session: summarySession,
+            });
+          }
         }
         const signature = summaryHash(summarySession);
         const activity = summarySession.activity;
@@ -500,7 +525,10 @@ export class SqliteEventObservations {
         publish.run('catalog_completed', String(scan.request));
         publish.run('catalog_reconciled_at', String(publishedAt.getTime()));
       }
-      if (changed) this.bumpCatalog(revokedInvisible ? [] : pendingChanges);
+      if (changed) {
+        const requiresFullSync = revokedInvisible || issuesMutated || hasDegradedUpsert;
+        this.bumpCatalog(requiresFullSync ? [] : pendingChanges);
+      }
       this.db.prepare('DELETE FROM events WHERE id <= (SELECT max(id)-20000 FROM events)').run();
       this.catalogFastPath.recordVersion();
     });

@@ -59,8 +59,10 @@ export async function buildSseCatalogPatch(
     sessionSummaryProjector,
   } = opts;
   if (typeof store.catalogChangesSince !== 'function') return undefined;
+  if (!sessionSummaryProjector) return undefined;
   if (toRevision <= fromRevision) return undefined;
 
+  await service.refreshOwnershipLedger();
   const page = await store.catalogChangesSince(fromRevision, MAX_SSE_CATALOG_PATCH_CHANGES);
   if (page.fullSyncRequired || page.changes.length === 0) return undefined;
   if (page.revision <= fromRevision || page.changes.length > MAX_SSE_CATALOG_PATCH_CHANGES) {

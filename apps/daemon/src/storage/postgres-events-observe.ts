@@ -29,6 +29,7 @@ import {
 import { digestMessage } from '../mark-baseline-cache.ts';
 import type { CatalogScanOptions, EventSessionScope, ObservationWork } from './event-types.ts';
 import { PostgresEventLiveStorage, type TxNotificationBatch } from './postgres-events-live.ts';
+import { hasUnavailableCatalogIssueForAgent } from '../catalog-changelog-continuity.ts';
 import type { PendingCatalogChange } from './catalog-change-log.ts';
 import { upsertPostgresCatalogSessionInTx } from './postgres-events-upsert.ts';
 import type { SqlExecutor } from './types.ts';
@@ -199,11 +200,16 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     scan?: CatalogScanOptions,
   ): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
+      const priorIssuesRes = await tx.query<{ value: string }>(
+        `SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_issues'`,
+      );
+      const nextIssuesJson = JSON.stringify(list.issues);
+      const issuesMutated = (priorIssuesRes.rows[0]?.value ?? '[]') !== nextIssuesJson;
       const issuesRes = await tx.query(
         `INSERT INTO ${this.tables.settings} (key, value) VALUES ('catalog_issues', $1)
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
          WHERE ${this.tables.settings}.value <> EXCLUDED.value`,
-        [JSON.stringify(list.issues)],
+        [nextIssuesJson],
       );
       let changed = issuesRes.rowCount ?? 0;
       const prevRes = await tx.query<ObservedRow>(
@@ -232,9 +238,14 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         ),
       );
 
+      const unavailableAgents = new Set(
+        list.issues
+          .filter((i) => normalizeSourceIssueSeverity(i.code, i.severity) === 'error')
+          .map((i) => i.agent),
+      );
       const purged = new Set<string>();
       const pendingChanges: PendingCatalogChange[] = [];
-      let revokedInvisible = false;
+      let forceFullSync = issuesMutated;
       for (const s of list.sessions) {
         if (
           !visible(s.id, s.cwd) ||
@@ -245,7 +256,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(s.id);
           const removed = await this.purgeInvisibleSessionInTx(tx, s.id);
           changed += removed;
-          if (removed > 0) revokedInvisible = true;
+          if (removed > 0) forceFullSync = true;
           continue;
         }
         const old = previous.get(s.id);
@@ -254,12 +265,14 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         const saved = await this.saveSummaryInTx(tx, summarySession);
         changed += saved;
         if (saved > 0) {
-          pendingChanges.push({
-            op: 'upsert',
-            sessionId: summarySession.id,
-            cwd: summarySession.cwd,
-            session: summarySession,
-          });
+          if (unavailableAgents.has(summarySession.agent)) forceFullSync = true;
+          else
+            pendingChanges.push({
+              op: 'upsert',
+              sessionId: summarySession.id,
+              cwd: summarySession.cwd,
+              session: summarySession,
+            });
         }
         const signature = sessionSummaryHash(summarySession);
         const activity = summarySession.activity;
@@ -305,7 +318,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(s.id);
           const removed = await this.purgeInvisibleSessionInTx(tx, s.id);
           changed += removed;
-          if (removed > 0) revokedInvisible = true;
+          if (removed > 0) forceFullSync = true;
           continue;
         }
         if (!canPruneAgent) continue;
@@ -329,7 +342,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(id);
           const removed = await this.purgeInvisibleSessionInTx(tx, id);
           changed += removed;
-          if (removed > 0) revokedInvisible = true;
+          if (removed > 0) forceFullSync = true;
         }
       }
 
@@ -357,7 +370,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           [String(publishedAt.getTime())],
         );
       }
-      if (changed) await this.bumpCatalogInTx(tx, batch, revokedInvisible ? [] : pendingChanges);
+      if (changed) await this.bumpCatalogInTx(tx, batch, forceFullSync ? [] : pendingChanges);
       await tx.query(
         `DELETE FROM ${this.tables.events}
           WHERE id <= (SELECT MAX(id) - $1 FROM ${this.tables.events})`,
@@ -377,7 +390,17 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           saveSummaryInTx: (exec, s) => this.saveSummaryInTx(exec, s),
           announceSummaryInTx: (exec, b, s, old, sig, waitSig) =>
             this.announceSummaryInTx(exec, b, s, old, sig, waitSig),
-          bumpCatalogInTx: (exec, b, changes) => this.bumpCatalogInTx(exec, b, changes),
+          bumpCatalogInTx: async (exec, b, changes) => {
+            if (!changes?.length) return this.bumpCatalogInTx(exec, b, changes);
+            const res = await exec.query<{ value: string }>(
+              `SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_issues'`,
+            );
+            return this.bumpCatalogInTx(
+              exec,
+              b,
+              hasUnavailableCatalogIssueForAgent(res.rows[0]?.value, session.agent) ? [] : changes,
+            );
+          },
         },
         session,
       ),

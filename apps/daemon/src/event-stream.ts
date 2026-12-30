@@ -2,6 +2,12 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { compareIsoTimestamps, type PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { buildSseCatalogPatch } from './event-stream-catalog.ts';
+import { lookupCatalogProjectionDeps } from './catalog-change-projector.ts';
+import type { DeviceHub } from './device-hub.ts';
+import {
+  lookupSessionSummaryProjector,
+  type SessionSummaryProjector,
+} from './server/session-summary-projector.ts';
 import {
   DEFAULT_SSE_DURABLE_SLICE_MS,
   SseConnectionWriter,
@@ -11,7 +17,7 @@ import type { HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
 import { createSafeCursorMap, isForbiddenReadCursorKey } from './storage/read-cursors.ts';
 import { asEventStorage } from './storage/sqlite.ts';
-import type { MaybePromise } from './storage/types.ts';
+import type { JournalStorage, MaybePromise } from './storage/types.ts';
 
 const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 const DEFAULT_SSE_POLL_BACKSTOP_MS = 5_000;
@@ -28,6 +34,10 @@ export interface EventStreamOptions {
   maxWritableBytes?: number;
   /** Optional hook invoked when a stream closes with a classified disconnect reason. */
   onDisconnectReason?: (reason: SseDisconnectReason) => void;
+  /** Optional explicit catalog projection dependencies (falls back to store-bound server dependencies). */
+  hub?: DeviceHub;
+  journal?: JournalStorage;
+  sessionSummaryProjector?: SessionSummaryProjector;
 }
 
 interface EphemeralItem {
@@ -370,6 +380,11 @@ export function eventRoutes(
             if (revision !== directoryRevision) {
               const previousRevision = directoryRevision;
               directoryRevision = revision;
+              const boundProjection = lookupCatalogProjectionDeps(store);
+              const resolvedProjector =
+                options?.sessionSummaryProjector ??
+                boundProjection?.sessionSummaryProjector ??
+                lookupSessionSummaryProjector(store);
               const patch = await buildSseCatalogPatch({
                 store,
                 service,
@@ -378,6 +393,9 @@ export function eventRoutes(
                 toRevision: revision,
                 canReceiveEvent,
                 principalId: readPrincipalId?.(req),
+                hub: options?.hub ?? boundProjection?.hub,
+                journal: options?.journal ?? boundProjection?.journal,
+                sessionSummaryProjector: resolvedProjector,
               });
               if (patch) {
                 if (!(await writer.send({ event: 'catalog.patch', data: patch }))) break;

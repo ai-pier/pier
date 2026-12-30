@@ -12,12 +12,21 @@ import { ProviderStore } from '../src/provider-store.ts';
 import { RuntimeBrokerClient } from '../src/runtime-broker-client.ts';
 import { eventBuffer } from '../src/runtime-broker-event-buffer.ts';
 import { BrokerPeer } from '../src/runtime-broker-peer.ts';
+import {
+  buildBoundedBrokerAttach,
+  buildBoundedBrokerReplayPage,
+  sendBrokerLiveEvent,
+  type PendingAttachState,
+} from '../src/runtime-broker-replay.ts';
 import type {
   BrokerAttachment,
+  BrokerBinding,
   BrokerEventEnvelope,
+  BrokerOperationRecord,
   BrokerReplayPageResult,
 } from '../src/runtime-broker-protocol.ts';
 import { asEventStorage, asJournalStorage } from '../src/storage/sqlite.ts';
+import { MAX_LIVE_MESSAGE_BYTES } from '../src/storage/event-logic.ts';
 import { CatalogCadenceController, LiveHintThrottler } from '../src/observer-catalog-cadence.ts';
 import { SseConnectionWriter, type SseDisconnectReason } from '../src/event-stream-writer.ts';
 
@@ -605,5 +614,511 @@ test('[P1-10] guardUnboundedDetailResponse strictly caps actual JSON bytes for o
   assert.ok(
     actualBytes3 <= maxBytes,
     `deeply nested escaped detail must be capped <= ${maxBytes} B, got ${actualBytes3} B`,
+  );
+});
+
+test('[R2-P1-8a] Broker chunks 17 MiB durable event and overflow bindings/operations with zero 413 frames and persists/ACKs cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-r2-p1-8a-17mib-'));
+  const maxFrameBytes = 16 * 1024 * 1024;
+  const replayBatchBytes = 4 * 1024 * 1024;
+  const buf = eventBuffer({ spoolDir: join(dir, 'spool') });
+  const epoch = 'epoch-17mib-chunked';
+  const sessionId = 'codex.0123456789abcdef01234567.big1';
+  const hugePayload = 'M'.repeat(17 * 1024 * 1024);
+
+  // seq 1: single 17 MiB durable start.text event (> 16 MiB IPC frame limit)
+  buf.push({
+    type: 'stream_update',
+    epoch,
+    seq: 1,
+    durableSeq: 1,
+    session: { id: sessionId, agent: 'codex', cwd: '/tmp/work' },
+    request: 'req-big-1',
+    update: { type: 'start', messageId: 'm-big-1', text: hugePayload },
+  });
+  // seq 2: normal durable follow-up event
+  buf.push({
+    type: 'stream_update',
+    epoch,
+    seq: 2,
+    durableSeq: 2,
+    session: { id: sessionId, agent: 'codex', cwd: '/tmp/work' },
+    request: 'req-big-2',
+    update: { type: 'start', messageId: 'm-big-2', text: 'after-huge' },
+  });
+
+  const server = net.createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as net.AddressInfo;
+
+  let serverPeer: BrokerPeer | undefined;
+  let pendingState: PendingAttachState | undefined;
+  let replayInProgress = false;
+  const chunkIndexesSeen: number[] = [];
+  const ackedSeqs: number[] = [];
+
+  server.on('connection', (sock) => {
+    serverPeer = new BrokerPeer(
+      sock,
+      async (msg) => {
+        if (msg.method === 'broker.attach') {
+          const outcome = buildBoundedBrokerAttach({
+            epoch,
+            brokerVersion: 'test-v2',
+            bindings: [],
+            runtimeFailures: [],
+            bindingMutations: [],
+            activeOperations: [],
+            settledOperations: [],
+            releasedOperations: [],
+            events: buf,
+            supportsPaginatedReplay: msg.supportsPaginatedReplay === true,
+            maxFrameBytes,
+            replayBatchBytes,
+            pendingUpgrade: false,
+            reloadRecommended: false,
+          });
+          if (!outcome.ok) throw outcome.error;
+          pendingState = outcome.pendingState;
+          replayInProgress = outcome.replayInProgress;
+          if (outcome.attachment.replayChunk) {
+            chunkIndexesSeen.push(outcome.attachment.replayChunk.chunkIndex);
+          }
+          return outcome.attachment;
+        }
+        if (msg.method === 'broker.replay') {
+          const pageOutcome = buildBoundedBrokerReplayPage({
+            epoch,
+            afterSeq: msg.afterSeq,
+            chunkIndex: msg.chunkIndex,
+            stateCursor: msg.stateCursor,
+            requestedMaxBytes: msg.maxBytes,
+            pendingState,
+            events: buf,
+            maxFrameBytes,
+            replayBatchBytes,
+          });
+          pendingState = pageOutcome.pendingState;
+          if (!pageOutcome.result.hasMore && !pageOutcome.result.nextStateCursor) {
+            replayInProgress = false;
+          }
+          if (pageOutcome.result.replayChunk) {
+            chunkIndexesSeen.push(pageOutcome.result.replayChunk.chunkIndex);
+          }
+          return pageOutcome.result;
+        }
+        if (msg.method === 'broker.ack') {
+          if (msg.seq) {
+            ackedSeqs.push(msg.seq);
+            buf.acknowledge(msg.seq);
+            if (replayInProgress && !pendingState && !buf.hasEventsAfter(msg.seq)) {
+              replayInProgress = false;
+            }
+          }
+          return {};
+        }
+        return {};
+      },
+      { maxFrameBytes },
+    );
+  });
+
+  const eventsStore = new EventStore(dir);
+  const baseEventsStorage = asEventStorage(eventsStore);
+  const deliveredStreamLengths = new Map<string, number>();
+  const spyEventsStorage: typeof baseEventsStorage = {
+    ...baseEventsStorage,
+    async applyBrokerStream(ep, s, session, request, update) {
+      if (update.type === 'start') deliveredStreamLengths.set(request, update.text?.length ?? 0);
+      return baseEventsStorage.applyBrokerStream(ep, s, session, request, update);
+    },
+  };
+  const journal = new SendJournal(dir);
+  const providers = new ProviderStore(dir, {});
+  const clientSock = net.connect(addr.port, '127.0.0.1');
+  await new Promise<void>((resolve) => clientSock.once('connect', resolve));
+  const client = new RuntimeBrokerClient(clientSock, {
+    stateDir: dir,
+    hostVersion: 'test-v2',
+    journal: asJournalStorage(journal),
+    events: spyEventsStorage,
+    providers,
+    servers: () => ({}),
+  });
+
+  try {
+    const attached = await client.attach(false);
+    assert.equal(attached, true);
+    assert.equal(
+      replayInProgress,
+      false,
+      'replayInProgress must clear once all chunks & events drain',
+    );
+    assert.equal(
+      serverPeer!.getBackpressureStats().rejectedOversizedFrames,
+      0,
+      'must incur ZERO 413 oversized frame rejections',
+    );
+    assert.ok(
+      serverPeer!.getBackpressureStats().maxFrameBytesObserved <= maxFrameBytes,
+      'every wire frame must stay strictly <= 16 MiB',
+    );
+    assert.ok(chunkIndexesSeen.length >= 4, '17 MiB event must stream across multiple chunks');
+    assert.equal(ackedSeqs[0], 1, 'ACK for seq=1 must only advance after full chunk reassembly');
+    assert.equal(ackedSeqs.at(-1), 2);
+    assert.equal(eventsStore.brokerCursor(epoch), 2);
+    assert.equal(buf.durableCount(), 0);
+    assert.equal(buf.spilledFrames(), 0);
+    assert.equal(
+      deliveredStreamLengths.get('req-big-1'),
+      hugePayload.length,
+      'reassembled 17 MiB start.text must reach applyBrokerStream completely lossless',
+    );
+
+    const live = eventsStore.readLive(sessionId);
+    const bigMsg = live.messages.find((m) => m.id === 'live:req-big-1:m-big-1');
+    assert.ok(bigMsg, '17 MiB event must be durably persisted in EventStore');
+    assert.equal(bigMsg.text.length, Math.min(hugePayload.length, MAX_LIVE_MESSAGE_BYTES));
+    assert.equal(bigMsg.text.slice(0, 16), 'MMMMMMMMMMMMMMMM');
+
+    // Also verify live oversized durable event delivery via broker.event_chunk after attach.
+    const liveBig: BrokerEventEnvelope = {
+      type: 'stream_update',
+      epoch,
+      seq: 3,
+      durableSeq: 3,
+      session: { id: sessionId, agent: 'codex', cwd: '/tmp/work' },
+      request: 'req-big-3',
+      update: { type: 'start', messageId: 'm-big-3', text: 'L'.repeat(17 * 1024 * 1024) },
+    };
+    buf.push(liveBig);
+    sendBrokerLiveEvent({
+      client: serverPeer!,
+      event: liveBig,
+      durable: true,
+      supportsChunked: true,
+      maxFrameBytes,
+      chunkMaxBytes: replayBatchBytes,
+    });
+    const waitDeadline = Date.now() + 5_000;
+    while (eventsStore.brokerCursor(epoch) < 3 && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(eventsStore.brokerCursor(epoch), 3);
+    assert.equal(serverPeer!.getBackpressureStats().rejectedOversizedFrames, 0);
+    assert.equal(deliveredStreamLengths.get('req-big-3'), 17 * 1024 * 1024);
+    const liveAfterBig3 = eventsStore.readLive(sessionId);
+    const liveBigMsg = liveAfterBig3.messages.find((m) => m.id === 'live:req-big-3:m-big-3');
+    assert.ok(liveBigMsg, 'live 17 MiB event_chunk must be durably persisted in EventStore');
+    assert.equal(liveBigMsg.text.length, Math.min(17 * 1024 * 1024, MAX_LIVE_MESSAGE_BYTES));
+  } finally {
+    await client.detachForShutdown();
+    serverPeer?.disconnect();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    buf.close();
+    eventsStore.close();
+    journal.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Also verify overflow bindings + settledOperations (> maxFrameBytes) paginate cleanly via stateCursor.
+  const dir2 = mkdtempSync(join(tmpdir(), 'pier-r2-p1-8a-state-'));
+  const smallCap = 4096;
+  const buf2 = eventBuffer({ spoolDir: join(dir2, 'spool') });
+  const epoch2 = 'epoch-state-overflow';
+  const manyBindings: BrokerBinding[] = Array.from({ length: 20 }, (_, i) => ({
+    source: `src-${i}`,
+    label: `Runtime ${i}`,
+    mcpSources: [],
+    methods: ['list', 'read'],
+    adapter: { agent: `agent-${i}` as never },
+  }));
+  const manySettled: BrokerOperationRecord[] = Array.from({ length: 20 }, (_, i) => ({
+    requestId: `op-${i}`,
+    state: 'failed',
+    error: { code: 'send_failed', message: `err-${i}:` + 'e'.repeat(240), status: 500 },
+  }));
+  const srv2 = net.createServer();
+  await new Promise<void>((resolve) => srv2.listen(0, '127.0.0.1', resolve));
+  const addr2 = srv2.address() as net.AddressInfo;
+  let srvPeer2: BrokerPeer | undefined;
+  let pendingState2: PendingAttachState | undefined;
+  const ackedOps2: string[] = [];
+
+  srv2.on('connection', (sock) => {
+    srvPeer2 = new BrokerPeer(
+      sock,
+      async (msg) => {
+        if (msg.method === 'broker.attach') {
+          const outcome = buildBoundedBrokerAttach({
+            epoch: epoch2,
+            brokerVersion: 'test-v2',
+            bindings: manyBindings,
+            runtimeFailures: [],
+            bindingMutations: [],
+            activeOperations: [],
+            settledOperations: manySettled,
+            releasedOperations: [],
+            events: buf2,
+            supportsPaginatedReplay: msg.supportsPaginatedReplay === true,
+            maxFrameBytes: smallCap,
+            replayBatchBytes: 2048,
+            pendingUpgrade: false,
+            reloadRecommended: false,
+          });
+          if (!outcome.ok) throw outcome.error;
+          pendingState2 = outcome.pendingState;
+          return outcome.attachment;
+        }
+        if (msg.method === 'broker.replay') {
+          const pageOutcome = buildBoundedBrokerReplayPage({
+            epoch: epoch2,
+            afterSeq: msg.afterSeq,
+            chunkIndex: msg.chunkIndex,
+            stateCursor: msg.stateCursor,
+            requestedMaxBytes: msg.maxBytes,
+            pendingState: pendingState2,
+            events: buf2,
+            maxFrameBytes: smallCap,
+            replayBatchBytes: 2048,
+          });
+          pendingState2 = pageOutcome.pendingState;
+          return pageOutcome.result;
+        }
+        if (msg.method === 'broker.ack') {
+          if (msg.operations) ackedOps2.push(...msg.operations);
+          return {};
+        }
+        return {};
+      },
+      { maxFrameBytes: smallCap },
+    );
+  });
+
+  const eventsStore2 = new EventStore(dir2);
+  const journal2 = new SendJournal(dir2);
+  const providers2 = new ProviderStore(dir2, {});
+  const sock2 = net.connect(addr2.port, '127.0.0.1');
+  await new Promise<void>((resolve) => sock2.once('connect', resolve));
+  const client2 = new RuntimeBrokerClient(sock2, {
+    stateDir: dir2,
+    hostVersion: 'test-v2',
+    journal: asJournalStorage(journal2),
+    events: asEventStorage(eventsStore2),
+    providers: providers2,
+    servers: () => ({}),
+  });
+  try {
+    assert.equal(await client2.attach(false), true);
+    assert.equal(srvPeer2!.getBackpressureStats().rejectedOversizedFrames, 0);
+    assert.equal(client2.bindings.length, 20, 'all overflow bindings must be reconstructed');
+    assert.equal(ackedOps2.length, 20, 'all overflow settledOperations must be reconciled & ACKed');
+  } finally {
+    await client2.detachForShutdown();
+    srvPeer2?.disconnect();
+    await new Promise<void>((resolve) => srv2.close(() => resolve()));
+    buf2.close();
+    eventsStore2.close();
+    journal2.close();
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test('[R2-P1-8b] legacy client (supportsPaginatedReplay=false) succeeds in single frame when backlog fits and is explicitly rejected without replayInProgress deadlock when exceeding cap', () => {
+  const epoch = 'epoch-legacy-negotiation';
+  const maxFrameBytes = 8192;
+  const replayBatchBytes = 2048;
+
+  // 1. Small backlog (exceeds replayBatchBytes 2 KiB, but fits within maxFrameBytes 8 KiB)
+  const smallBuf = eventBuffer();
+  for (let seq = 1; seq <= 6; seq += 1) {
+    smallBuf.push({
+      type: 'stream_update',
+      epoch,
+      seq,
+      durableSeq: seq,
+      session: { id: 'codex.0123456789abcdef01234567.leg1', agent: 'codex', cwd: '/tmp/work' },
+      request: `req-${seq}`,
+      update: { type: 'start', messageId: `m-${seq}`, text: 's'.repeat(400) },
+    });
+  }
+  const legacyFit = buildBoundedBrokerAttach({
+    epoch,
+    brokerVersion: 'test-v2',
+    bindings: [],
+    runtimeFailures: [],
+    bindingMutations: [],
+    activeOperations: [],
+    settledOperations: [],
+    releasedOperations: [],
+    events: smallBuf,
+    supportsPaginatedReplay: false,
+    maxFrameBytes,
+    replayBatchBytes,
+    pendingUpgrade: false,
+    reloadRecommended: false,
+  });
+  assert.equal(
+    legacyFit.ok,
+    true,
+    'legacy client must succeed when full backlog fits maxFrameBytes',
+  );
+  if (legacyFit.ok) {
+    assert.equal(
+      legacyFit.replayInProgress,
+      false,
+      'legacy client must NOT enter replayInProgress',
+    );
+    assert.equal(legacyFit.attachment.replayHasMore, undefined);
+    assert.equal(
+      legacyFit.attachment.replayEvents.length,
+      6,
+      'all 6 events delivered in one frame',
+    );
+  }
+  smallBuf.close();
+
+  // 2. Oversized backlog (> maxFrameBytes 8 KiB)
+  const hugeBuf = eventBuffer();
+  for (let seq = 1; seq <= 25; seq += 1) {
+    hugeBuf.push({
+      type: 'stream_update',
+      epoch,
+      seq,
+      durableSeq: seq,
+      session: { id: 'codex.0123456789abcdef01234567.leg2', agent: 'codex', cwd: '/tmp/work' },
+      request: `req-${seq}`,
+      update: { type: 'start', messageId: `m-${seq}`, text: 'h'.repeat(500) },
+    });
+  }
+  const legacyReject = buildBoundedBrokerAttach({
+    epoch,
+    brokerVersion: 'test-v2',
+    bindings: [],
+    runtimeFailures: [],
+    bindingMutations: [],
+    activeOperations: [],
+    settledOperations: [],
+    releasedOperations: [],
+    events: hugeBuf,
+    supportsPaginatedReplay: false,
+    maxFrameBytes,
+    replayBatchBytes,
+    pendingUpgrade: false,
+    reloadRecommended: false,
+  });
+  assert.equal(
+    legacyReject.ok,
+    false,
+    'legacy client MUST be rejected when backlog exceeds maxFrameBytes',
+  );
+  if (!legacyReject.ok) {
+    assert.equal(legacyReject.error.code, 'broker_version');
+    assert.equal(legacyReject.error.status, 409);
+  }
+
+  // Modern paginated client attaching to the exact same buffer succeeds cleanly.
+  const modernAttach = buildBoundedBrokerAttach({
+    epoch,
+    brokerVersion: 'test-v2',
+    bindings: [],
+    runtimeFailures: [],
+    bindingMutations: [],
+    activeOperations: [],
+    settledOperations: [],
+    releasedOperations: [],
+    events: hugeBuf,
+    supportsPaginatedReplay: true,
+    maxFrameBytes,
+    replayBatchBytes,
+    pendingUpgrade: false,
+    reloadRecommended: false,
+  });
+  assert.equal(modernAttach.ok, true);
+  if (modernAttach.ok) {
+    assert.equal(modernAttach.replayInProgress, true);
+    assert.equal(modernAttach.attachment.replayHasMore, true);
+  }
+  hugeBuf.close();
+});
+
+test('[R2-P1-10] guardUnboundedDetailResponse strictly enforces 4 MiB hard cap across oversized latestPlan, approvals, pendingQuestions, session, and passthrough fields', () => {
+  const fourMiB = 4 * 1024 * 1024;
+  const hugePlanSteps = Array.from({ length: 2500 }, (_, i) => ({
+    status: i % 2 === 0 ? 'completed' : 'in_progress',
+    text: `Step ${i}: ` + 'P'.repeat(900),
+  }));
+  const detailWithHugePlan: Detail = {
+    ...makeDetail(6, 256),
+    latestPlan: {
+      messageId: 'm-plan-1',
+      exchangeId: 'ex-1',
+      turnId: 't-0',
+      text: 'Plan body: ' + 'L'.repeat(3 * 1024 * 1024),
+      steps: hugePlanSteps,
+    },
+    approvals: [
+      {
+        key: 'appr-1',
+        title: 'Run massive command',
+        description: 'A'.repeat(1024 * 1024),
+        choices: ['accept', 'decline'],
+      },
+    ],
+    pendingQuestions: [
+      {
+        key: 'pq-1',
+        turnId: 't-0',
+        blocking: true,
+        skip: 'none',
+        questions: [
+          {
+            id: 'q-1',
+            title: 'Q'.repeat(1024 * 1024),
+            allowCustom: true,
+          },
+        ],
+      },
+    ],
+  };
+  // Also inject a multi-megabyte passthrough top-level `questions` field & oversized session.title
+  const adversarialDetail = {
+    ...detailWithHugePlan,
+    session: {
+      ...detailWithHugePlan.session,
+      title: 'T'.repeat(1024 * 1024),
+    },
+    questions: [{ id: 'extra-q', body: 'X'.repeat(2 * 1024 * 1024) }],
+  } as unknown as Detail;
+
+  const guarded4MiB = guardUnboundedDetailResponse(adversarialDetail, fourMiB);
+  assert.equal(guarded4MiB.truncated, true);
+  const actual4MiB = Buffer.byteLength(JSON.stringify(guarded4MiB.detail), 'utf8');
+  assert.ok(
+    actual4MiB <= fourMiB,
+    `4 MiB guard must physically cap serialized JSON <= ${fourMiB} B, got ${actual4MiB} B`,
+  );
+  assert.ok(
+    guarded4MiB.detail.truncated?.truncatedFields?.includes('latestPlan'),
+    'truncation metadata must record latestPlan truncation',
+  );
+  assert.ok(guarded4MiB.detail.messages.length > 0, 'recent messages should still be preserved');
+
+  // Extreme tight cap (16 KiB) with >5 MiB latestPlan + oversized session.cwd must also fit <= 16 KiB!
+  const extremeDetail: Detail = {
+    ...detailWithHugePlan,
+    session: {
+      ...detailWithHugePlan.session,
+      title: 'T'.repeat(200_000),
+      cwd: '/' + 'd'.repeat(200_000),
+    },
+  };
+  const tightCap = 16 * 1024;
+  const guardedTight = guardUnboundedDetailResponse(extremeDetail, tightCap);
+  assert.equal(guardedTight.truncated, true);
+  const actualTight = Buffer.byteLength(JSON.stringify(guardedTight.detail), 'utf8');
+  assert.ok(
+    actualTight <= tightCap,
+    `tight 16 KiB guard must cap serialized JSON <= ${tightCap} B, got ${actualTight} B`,
   );
 });

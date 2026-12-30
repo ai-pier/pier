@@ -73,11 +73,12 @@ export async function handleCatalogDeltaRequest(
   const filteredChanges: CatalogChangeEntry[] = [];
   if (page.changes.length > 0) {
     const upserts = page.changes.filter((c) => c.op === 'upsert');
+    if (upserts.length > 0 && !ctx.projectSession) {
+      return buildFullSync('scope_changed');
+    }
     const projectedUpserts: Session[] = [];
     for (const entry of upserts) {
-      const projected = ctx.projectSession
-        ? await ctx.projectSession(entry.session)
-        : entry.session;
+      const projected = await ctx.projectSession!(entry.session);
       if (!projected || (isRemoteSessionId(entry.sessionId) && !projected.device)) {
         return buildFullSync('scope_changed');
       }
