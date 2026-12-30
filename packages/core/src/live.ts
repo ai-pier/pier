@@ -16,28 +16,78 @@ export function canonicalMessage(messages: readonly Message[], preview: LiveMess
   );
 }
 
+function isTerminalTurnStatus(status: TurnSummary['status'] | undefined): boolean {
+  return status === 'completed' || status === 'failed' || status === 'interrupted';
+}
+
+function isWorkingActivity(state: Detail['session']['activity']['state'] | undefined): boolean {
+  return state === 'running' || state === 'waiting-input' || state === 'waiting-approval';
+}
+
+export type LiveHistoryInput = Pick<Detail, 'messages' | 'turns'> &
+  Partial<Pick<Detail, 'session'>>;
+
+export type LivePreviewKey = Pick<LiveMessage, 'anchor' | 'sourceMessageId' | 'turnId' | 'at'> &
+  Partial<Pick<LiveMessage, 'text' | 'streamInterrupted'>>;
+
 /** The same native snapshot decides what can be shown and what can be retired from storage. */
-export function liveHistory({ messages, turns }: Pick<Detail, 'messages' | 'turns'>) {
+export function liveHistory({ messages, turns, session }: LiveHistoryInput) {
   const turnById = new Map(turns?.map((turn) => [turn.id, turn]));
   const assistantTurns = new Map<string, Set<string | undefined>>();
+  const submissionTurnIds = new Map<string, Set<string | undefined>>();
+  const turnsWithAssistant = new Set<string>();
   const turnStarts = new Map<string, number>();
   const firstNativeTimes = new Map<string, number>();
-  for (const { id, startedAt } of turnById.values()) {
+  let hasRunningTurn = false;
+  for (const { id, startedAt, status } of turnById.values()) {
+    if (status === 'running') hasRunningTurn = true;
     const time = Date.parse(startedAt ?? '');
     if (Number.isFinite(time)) turnStarts.set(id, time);
   }
   let latestMessageAt = -Infinity;
-  for (const message of messages) {
+  let latestAssistantTurnId: string | undefined;
+  let lastUserIndex = -1;
+  for (const [index, message] of messages.entries()) {
     if (message.provisional) continue;
     const at = Date.parse(message.at ?? '');
     if (at > latestMessageAt) latestMessageAt = at;
     if (message.turnId && at < (firstNativeTimes.get(message.turnId) ?? Infinity))
       firstNativeTimes.set(message.turnId, at);
-    const sourceId = nativeAssistantId(message);
-    if (!sourceId) continue;
-    let ids = assistantTurns.get(sourceId);
-    if (!ids) assistantTurns.set(sourceId, (ids = new Set()));
-    ids.add(message.turnId);
+    if (message.role === 'user') {
+      lastUserIndex = index;
+      if (message.sourceMessageId) {
+        let ids = submissionTurnIds.get(message.sourceMessageId);
+        if (!ids) submissionTurnIds.set(message.sourceMessageId, (ids = new Set()));
+        ids.add(message.turnId);
+      }
+      continue;
+    }
+    if (message.role === 'assistant') {
+      if (message.turnId) {
+        turnsWithAssistant.add(message.turnId);
+        latestAssistantTurnId = message.turnId;
+      }
+      const sourceId = nativeAssistantId(message);
+      if (sourceId) {
+        let ids = assistantTurns.get(sourceId);
+        if (!ids) assistantTurns.set(sourceId, (ids = new Set()));
+        ids.add(message.turnId);
+      }
+    }
+  }
+  const isIdle = session?.activity.state === 'idle' && !hasRunningTurn;
+  const latestAssistantTexts = new Set<string>();
+  if (isIdle) {
+    for (const [index, message] of messages.entries()) {
+      if (message.provisional || message.role !== 'assistant') continue;
+      if (latestAssistantTurnId !== undefined) {
+        if (message.turnId !== latestAssistantTurnId) continue;
+      } else if (index <= lastUserIndex) {
+        continue;
+      }
+      const normalized = message.text.trim();
+      if (normalized) latestAssistantTexts.add(normalized);
+    }
   }
   let latestTurn: string | undefined;
   let latestAt = -Infinity;
@@ -57,17 +107,36 @@ export function liveHistory({ messages, turns }: Pick<Detail, 'messages' | 'turn
   return {
     turnById,
     latestMessageAt,
-    supersedes({
-      anchor,
-      sourceMessageId,
-      turnId,
-      at,
-    }: Pick<LiveMessage, 'anchor' | 'sourceMessageId' | 'turnId' | 'at'>) {
+    supersedes({ anchor, sourceMessageId, turnId, at, text, streamInterrupted }: LivePreviewKey) {
       const canonical = sourceMessageId ? assistantTurns.get(sourceMessageId) : undefined;
-      if (anchor === 'submission') return !!canonical;
+      if (anchor === 'submission') {
+        if (canonical) return true;
+        if (streamInterrupted) return false;
+        const matchedTurns = submissionTurnIds.get(turnId);
+        if (matchedTurns) {
+          if (matchedTurns.size === 1) {
+            const [nativeTurnId] = matchedTurns;
+            if (
+              nativeTurnId !== undefined &&
+              isTerminalTurnStatus(turnById.get(nativeTurnId)?.status) &&
+              turnsWithAssistant.has(nativeTurnId)
+            ) {
+              return true;
+            }
+          }
+        } else {
+          const previewAt = Date.parse(at);
+          if (Number.isFinite(previewAt) && latestMessageAt > previewAt) return true;
+        }
+        if (isIdle && text) {
+          const normalized = text.trim();
+          if (normalized && latestAssistantTexts.has(normalized)) return true;
+        }
+        return false;
+      }
       if (canonical?.has(turnId)) return true;
       const status = turnById.get(turnId)?.status;
-      if (status === 'completed' || status === 'failed' || status === 'interrupted') return true;
+      if (isTerminalTurnStatus(status)) return true;
       // A steer or another item in this turn can reach history before the
       // input boundary of the preview. Only another turn can advance past it.
       if (status === 'running') return false;
@@ -141,7 +210,7 @@ function previewPosition(messages: readonly Message[], preview: LiveMessage, tur
 }
 
 export function projectLiveTranscript(
-  { messages, turns }: Pick<Detail, 'messages' | 'turns'>,
+  { messages, turns, session }: LiveHistoryInput,
   previews: readonly LiveMessage[],
 ): Pick<Detail, 'messages' | 'pendingOutputs'> {
   const pendingOutputs: LiveMessage[] = [];
@@ -176,7 +245,7 @@ export function projectLiveTranscript(
       if (preview && updates.delete(preview.id)) ordered.push(preview);
     }
   }
-  const history = liveHistory({ messages, turns });
+  const history = liveHistory({ messages, turns, session });
   for (const preview of [...ordered, ...updates.values()]) {
     if (history.supersedes(preview)) continue;
     const position = previewPosition(projected, preview, history.turnById.get(preview.turnId));
@@ -215,14 +284,17 @@ export function applyLiveConversation(detail: Detail, live: LiveConversation | u
   const version = detail.liveVersion;
   if (!version || version.epoch !== live.version.epoch || version.sequence >= live.version.sequence)
     return detail;
-  // A live read can observe reconciliation before the corresponding history
-  // arrives. Keep unlinked facts until that history replaces this snapshot.
+  // While a session is actively working, a live read can observe reconciliation
+  // before the corresponding history arrives; keep unlinked facts until that
+  // history replaces this snapshot. Once the session is no longer working,
+  // trust the newer live revision so retired rows do not stick in pendingOutputs.
   const { pendingOutputs, ...history } = detail;
+  const keepPending = pendingOutputs && isWorkingActivity(detail.session.activity.state);
   return {
     ...history,
     ...projectLiveTranscript(
       history,
-      pendingOutputs ? [...pendingOutputs, ...live.messages] : live.messages,
+      keepPending ? [...pendingOutputs, ...live.messages] : live.messages,
     ),
     liveVersion: live.version,
   };

@@ -355,3 +355,151 @@ test('native history advances past missing turns without dropping a reply ahead 
   assert.equal(bound.messages.at(-1)?.id, next.id);
   assert.equal(bound.pendingOutputs, undefined);
 });
+
+test('idle submission with later stream timestamp than persisted reply is retired without duplicating pendingOutputs', () => {
+  const session: Detail['session'] = {
+    id: 'idle-session',
+    nativeId: 'idle-native',
+    agent: 'fixture',
+    title: 'Idle sync',
+    cwd: '/sample',
+    updatedAt: '2026-12-30T12:20:35.000Z',
+    activity: { state: 'idle' },
+  };
+  const persistedMessages: Message[] = [
+    {
+      id: 'u-1',
+      turnId: 'turn-1',
+      role: 'user',
+      at: '2026-12-30T12:20:30.000Z',
+      text: 'check status',
+    },
+    {
+      id: 'a-1',
+      turnId: 'turn-1',
+      sourceMessageId: 'step-1002',
+      role: 'assistant',
+      at: '2026-12-30T12:20:35.000Z',
+      text: '[SILENT]',
+    },
+  ];
+  const stalePreview: LiveMessage = {
+    id: 'live:req-99:m0',
+    anchor: 'submission',
+    turnId: 'req-99',
+    sourceMessageId: 'turn-X:s0',
+    at: '2026-12-30T12:20:48.969Z',
+    text: '[SILENT]',
+  };
+  const projected = projectLiveTranscript(
+    {
+      session,
+      messages: persistedMessages,
+      turns: [{ id: 'turn-1', status: 'completed', startedAt: '2026-12-30T12:20:30.000Z' }],
+    },
+    [stalePreview],
+  );
+  assert.equal(projected.messages, persistedMessages);
+  assert.equal(projected.pendingOutputs, undefined);
+});
+
+test('terminal turn retires submission after restart even when persisted sourceMessageId degrades to step-N', () => {
+  const session: Detail['session'] = {
+    id: 'restart-session',
+    nativeId: 'restart-native',
+    agent: 'fixture',
+    title: 'Restarted broker',
+    cwd: '/sample',
+    updatedAt: '2026-12-30T12:20:35.000Z',
+    activity: { state: 'running' },
+  };
+  const messages: Message[] = [
+    {
+      id: 'u-1',
+      turnId: 'turn-1',
+      sourceMessageId: 'req-restarted',
+      role: 'user',
+      at: '2026-12-30T12:20:30.000Z',
+      text: 'run task',
+    },
+    {
+      id: 'a-1',
+      turnId: 'turn-1',
+      sourceMessageId: 'step-1002',
+      role: 'assistant',
+      at: '2026-12-30T12:20:35.000Z',
+      text: 'formatted final reply',
+    },
+  ];
+  const completedSubmission: LiveMessage = {
+    id: 'live:req-restarted:m0',
+    anchor: 'submission',
+    turnId: 'req-restarted',
+    sourceMessageId: 'turn-X:s0',
+    at: '2026-12-30T12:20:48.969Z',
+    text: 'raw streamed reply',
+  };
+  const interruptedSubmission: LiveMessage = {
+    id: 'live:req-restarted:m1',
+    anchor: 'submission',
+    turnId: 'req-restarted',
+    at: '2026-12-30T12:20:49.000Z',
+    text: 'interrupted partial',
+    streamInterrupted: true,
+  };
+  const projected = projectLiveTranscript(
+    {
+      session,
+      messages,
+      turns: [{ id: 'turn-1', status: 'completed', startedAt: '2026-12-30T12:20:30.000Z' }],
+    },
+    [completedSubmission, interruptedSubmission],
+  );
+  assert.equal(projected.pendingOutputs, undefined);
+  assert.deepEqual(
+    projected.messages.map((m) => m.id),
+    ['u-1', 'a-1', interruptedSubmission.id],
+  );
+  assert.equal(projected.messages.at(-1)?.streamInterrupted, true);
+});
+
+test('applyLiveConversation drops retired pendingOutputs once session is idle instead of sticking', () => {
+  const stale: LiveMessage = {
+    id: 'live:req-stale:m0',
+    anchor: 'submission',
+    turnId: 'req-stale',
+    at: '2026-12-30T12:20:48.969Z',
+    text: 'different unsynced text',
+  };
+  const idleDetail: Detail = {
+    session: {
+      id: 'idle-clear',
+      nativeId: 'idle-clear',
+      agent: 'fixture',
+      title: 'Idle',
+      cwd: '/sample',
+      updatedAt: '2026-12-30T12:20:35.000Z',
+      activity: { state: 'idle' },
+    },
+    access: { mode: 'reply' },
+    acceptsImages: false,
+    messages: [
+      {
+        id: 'a-1',
+        turnId: 'turn-1',
+        role: 'assistant',
+        at: '2026-12-30T12:20:35.000Z',
+        text: 'done',
+      },
+    ],
+    pendingOutputs: [stale],
+    liveVersion: { epoch: 'current', sequence: 4 },
+  };
+  const cleared = applyLiveConversation(idleDetail, {
+    sessionId: 'idle-clear',
+    version: { epoch: 'current', sequence: 5 },
+    messages: [],
+  });
+  assert.equal(cleared.pendingOutputs, undefined);
+  assert.equal(cleared.liveVersion?.sequence, 5);
+});
