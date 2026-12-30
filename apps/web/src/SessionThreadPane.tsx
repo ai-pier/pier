@@ -88,7 +88,6 @@ export function SessionThreadPane({
 }: SessionThreadPaneProps) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
-  useCancelStaleSessionQueries(cache, lifecycle, selected);
 
   const detail = useQuery({
     ...lifecycle.detailOptions(selected, {
@@ -103,6 +102,7 @@ export function SessionThreadPane({
     detail.data && detail.data.session.id === selected ? detail.data : undefined;
   const liveEnabled = !!selected && !!ownedDetailData?.liveVersion;
   const live = useQuery({ ...lifecycle.liveOptions(selected), enabled: liveEnabled });
+  useCancelStaleSessionQueries(cache, lifecycle, selected);
 
   const forbidden = isPierAccessDenied(detail.error) || isPierAccessDenied(live.error);
   const head = forbidden ? undefined : ownedDetailData;

@@ -237,11 +237,20 @@ export function sanitizeModelSettingsForCatalog(input: {
   isProxy: boolean;
   selectedModel?: ReplyModel;
   value?: ReplySettings;
+  preserveEffort?: boolean;
+  preserveServiceTier?: boolean;
 }): ReplySettings | undefined {
-  const { catalog, isProxy, selectedModel, value } = input;
+  const {
+    catalog,
+    isProxy,
+    selectedModel,
+    value,
+    preserveEffort = false,
+    preserveServiceTier = false,
+  } = input;
   if (!catalog || (!value?.effort && !value?.serviceTier)) return value;
   let next: ReplySettings | undefined = value;
-  if (next?.effort) {
+  if (next?.effort && !preserveEffort) {
     const catalogAllowsEffort =
       catalog.controls?.effort !== false && (!isProxy || catalog.controls?.effort === true);
     const validEffort =
@@ -252,7 +261,7 @@ export function sanitizeModelSettingsForCatalog(input: {
       next = Object.keys(rest).length > 0 ? rest : undefined;
     }
   }
-  if (next?.serviceTier) {
+  if (next?.serviceTier && !preserveServiceTier) {
     const catalogAllowsServiceTier = catalog.controls?.serviceTier !== false;
     const validTier =
       catalogAllowsServiceTier &&

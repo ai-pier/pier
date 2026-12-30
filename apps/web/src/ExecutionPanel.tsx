@@ -40,8 +40,11 @@ import {
   formatServiceTierShortName,
   resolveCatalogEffortState,
   resolveCatalogServiceTierState,
-  sanitizeModelSettingsForCatalog,
 } from './execution-labels.ts';
+import {
+  resolveLiveCatalogSanitizedModel,
+  type ExplicitModelSelection,
+} from './create-model-settings.ts';
 import { type RuntimeChoice } from './execution-preset-selection.ts';
 import { ExecutionPresetsBar, type PresetControls } from './ExecutionPresetsBar.tsx';
 import { ExecutionPanelPresets } from './ExecutionPanelPresets.tsx';
@@ -82,7 +85,9 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   useProviderModels = false,
   useCreateModels = false,
   providerDefaultModel,
+  explicitModelSelection,
   onChangeModel,
+  onSanitizeInheritedModel,
   showPermissions = true,
   permissionMode,
   onChangePermission,
@@ -116,7 +121,9 @@ export const ExecutionPanel = memo(function ExecutionPanel({
   useProviderModels?: boolean;
   useCreateModels?: boolean;
   providerDefaultModel?: string;
+  explicitModelSelection?: Partial<ExplicitModelSelection>;
   onChangeModel?(settings?: ReplySettings): void;
+  onSanitizeInheritedModel?(settings?: ReplySettings): void;
   showPermissions?: boolean;
   permissionMode?: string;
   onChangePermission?(mode?: string): void;
@@ -218,65 +225,44 @@ export const ExecutionPanel = memo(function ExecutionPanel({
       showLastUsed,
     });
   useEffect(() => {
-    if (!catalogData || !modelCatalog.isLiveData || !onChangeModel) return;
-    const isProxyMode = isProxy || proxyActive;
-    if (
-      mode === 'create' &&
-      !isProxyMode &&
-      catalogData.models.length > 0 &&
-      modelValue?.model &&
-      !selectedModel
-    ) {
-      const fallbackModel = findReplyModel(
-        catalogData.models,
-        catalogData.current?.model ?? catalogData.models.find((m) => m.isDefault)?.id,
-      );
-      const next = sanitizeModelSettingsForCatalog({
-        catalog: catalogData,
-        isProxy: false,
-        selectedModel: fallbackModel,
-        value:
-          modelValue.effort || modelValue.serviceTier
-            ? {
-                ...(modelValue.effort && { effort: modelValue.effort }),
-                ...(modelValue.serviceTier && { serviceTier: modelValue.serviceTier }),
-              }
-            : undefined,
-      });
-      onChangeModel(next);
-      return;
-    }
-    if (!modelValue?.effort && !modelValue?.serviceTier) return;
-    const sanitized = sanitizeModelSettingsForCatalog({
-      catalog: catalogData,
-      isProxy: isProxyMode,
+    const sanitizeCallback = onSanitizeInheritedModel ?? onChangeModel;
+    if (!catalogData || !modelCatalog.isLiveData || !sanitizeCallback) return;
+    const result = resolveLiveCatalogSanitizedModel({
+      mode,
+      forkArmed,
+      isProxyMode: isProxy || proxyActive,
+      catalogData,
       selectedModel,
-      value: modelValue,
+      modelValue,
+      explicitModelSelection,
     });
-    if (
-      sanitized?.effort !== modelValue.effort ||
-      sanitized?.serviceTier !== modelValue.serviceTier
-    ) {
-      onChangeModel(sanitized);
-    }
+    if (result.shouldUpdate) sanitizeCallback(result.next);
   }, [
     catalogData,
     modelCatalog.isLiveData,
     isProxy,
     proxyActive,
     mode,
+    forkArmed,
     selectedModel,
     modelValue,
+    explicitModelSelection,
+    onSanitizeInheritedModel,
     onChangeModel,
   ]);
   const { isEn } = useLocale();
   const effortMap = isEn ? effortNamesEn : effortNames;
-  const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
-  const serviceTierLabel = serviceTier
-    ? formatServiceTierName(serviceTier, selectedModel?.serviceTiers, isEn)
+  const displayedEffort =
+    effort ?? (explicitModelSelection?.effort ? effectiveModelValue?.effort : undefined);
+  const displayedServiceTier =
+    serviceTier ??
+    (explicitModelSelection?.serviceTier ? effectiveModelValue?.serviceTier : undefined);
+  const effortLabel = displayedEffort ? (effortMap[displayedEffort] ?? displayedEffort) : undefined;
+  const serviceTierLabel = displayedServiceTier
+    ? formatServiceTierName(displayedServiceTier, selectedModel?.serviceTiers, isEn)
     : undefined;
-  const serviceTierShortLabel = serviceTier
-    ? formatServiceTierShortName(serviceTier, selectedModel?.serviceTiers, isEn)
+  const serviceTierShortLabel = displayedServiceTier
+    ? formatServiceTierShortName(displayedServiceTier, selectedModel?.serviceTiers, isEn)
     : undefined;
 
   const effectivePermissionId = permissionMode ?? modelCurrent?.permissionMode;

@@ -1,5 +1,4 @@
 import { useCreationExecutionPresets } from './useCreationExecutionPresets.ts';
-import { presetModelSettings } from './execution-preset-selection.ts';
 import {
   canAutoFocusNewSessionPrompt,
   resolveInitialCreationCwd,
@@ -16,7 +15,6 @@ import {
   nativeProviderId,
   sessionMentionLimits,
   type Agent,
-  type ReplySettings,
   type Session,
   type SessionMention,
 } from '@ai-pier/core';
@@ -33,16 +31,24 @@ import {
   useNewSessionAttachments,
 } from './new-session-attachments.ts';
 import { updatePluginDataRecord } from './new-session-submission.ts';
-import { executeNewSessionSubmit, runNewSessionFailedRetry } from './useNewSessionRetry.ts';
+import {
+  executeNewSessionSubmit,
+  runNewSessionFailedRetry,
+  usePendingCreationReset,
+} from './useNewSessionRetry.ts';
+import {
+  buildCreatePresetSnapshot,
+  canExecuteNewSessionSubmit,
+  resolveCreatePresetModelUpdate,
+  useCreateModelSelectionActions,
+  useCreateModelSelectionState,
+} from './useCreateModelSelection.ts';
 import {
   draftKey,
   type NewSessionProps,
   saveLastUsedAgent,
-  type PendingCreation,
   pendingCreation,
   resolveInitialHomeCreationState,
-  savePendingCreationIfOwned,
-  clearPendingCreationIfOwned,
   aggregateRecentDirs,
 } from './new-session-draft.ts';
 
@@ -107,15 +113,20 @@ export function useNewSession({
   const [permissionTouched, setPermissionTouched] = useState(
     Boolean(pending.current?.permissionMode),
   );
-  const [modelSettings, setModelSettings] = useState<ReplySettings | undefined>(
-    pending.current?.modelSettings,
-  );
-  const [modelTouched, setModelTouched] = useState(
-    Boolean(pending.current?.modelSettings || pending.current?.proxyModel),
-  );
+  const modelSelection = useCreateModelSelectionState(pending.current);
+  const {
+    modelSettings,
+    setModelSettings,
+    proxyModel,
+    setProxyModel,
+    modelTouched,
+    explicitModelSelection,
+    setModelTouchedWithExplicit,
+    resetModelSelection,
+    applyPresetModelSelection,
+  } = modelSelection;
   const [providerId, setProviderId] = useState(pending.current?.providerId ?? nativeProviderId);
   const [providerTouched, setProviderTouched] = useState(Boolean(pending.current?.providerId));
-  const [proxyModel, setProxyModel] = useState(pending.current?.proxyModel ?? '');
   const [pluginData, setData] = useState<Record<string, unknown>>(
     initialPluginData ?? pending.current?.pluginData ?? {},
   );
@@ -200,30 +211,18 @@ export function useNewSession({
     busy,
     demo,
     isEn,
-    settings: {
-      ...(usingProxy
-        ? {
-            model: effectiveProxyModel.trim() || undefined,
-            effort: effectiveModelSettings?.effort,
-            serviceTier: effectiveModelSettings?.serviceTier,
-          }
-        : effectiveModelSettings),
-      permissionMode: effectivePermissionMode,
-    },
+    settings: buildCreatePresetSnapshot({
+      usingProxy: Boolean(usingProxy),
+      effectiveProxyModel,
+      effectiveModelSettings,
+      effectivePermissionMode,
+    }),
     apply(preset) {
-      const proxy = preset.providerId !== nativeProviderId;
+      const { nextSettings, nextProxy } = resolveCreatePresetModelUpdate(preset);
       setAgent(preset.agent);
       setProviderId(preset.providerId ?? nativeProviderId);
       setProviderTouched(true);
-      setModelSettings(
-        proxy
-          ? preset.effort
-            ? { effort: preset.effort }
-            : undefined
-          : presetModelSettings(preset),
-      );
-      setProxyModel(proxy ? (preset.model ?? '') : '');
-      setModelTouched(true);
+      applyPresetModelSelection(nextSettings, nextProxy);
       setPermissionMode(preset.permissionMode);
       setPermissionTouched(true);
       changed();
@@ -297,37 +296,16 @@ export function useNewSession({
     if (canAutoFocusNewSessionPrompt()) focusInputIfDesktop(promptRef.current);
   }, []);
 
-  const changed = useCallback(() => {
-    const ownedPending = pending.current;
-    request.current = crypto.randomUUID();
-    draftVersion.current = crypto.randomUUID();
-    pending.current = undefined;
-    if (ownedPending && !isSeededEntry) {
-      clearPendingCreationIfOwned(key, {
-        requestId: ownedPending.requestId,
-        draftVersion: ownedPending.draftVersion,
-        storageNamespace: mountedNamespace.current,
-      });
-    }
-    setFailedSend(undefined);
-    setUnknownCreationVerified(false);
-  }, [key, isSeededEntry]);
-
-  const dismissFailedSend = useCallback(() => {
-    setFailedSend(undefined);
-    setUnknownCreationVerified(false);
-    if (pending.current) {
-      const owned = pending.current;
-      pending.current = { ...owned, failedSend: undefined };
-      if (!isSeededEntry) {
-        savePendingCreationIfOwned(key, pending.current, {
-          requestId: owned.requestId,
-          draftVersion: owned.draftVersion,
-          storageNamespace: mountedNamespace.current,
-        });
-      }
-    }
-  }, [key, isSeededEntry]);
+  const { changed, dismissFailedSend } = usePendingCreationReset({
+    pendingKey: key,
+    isSeededEntry,
+    mountedNamespaceRef: mountedNamespace,
+    pendingRef: pending,
+    requestRef: request,
+    draftVersionRef: draftVersion,
+    setFailedSend,
+    setUnknownCreationVerified,
+  });
 
   const { consumeSuppressSeedChanged } = useHomeDraftSync({
     isSeededEntry,
@@ -374,6 +352,18 @@ export function useNewSession({
   const disableMcp = useCallback(() => setPierMcp(false), []);
   const clearStandalone = useCallback(() => setStandaloneSession(false), []);
 
+  const { currentModelValue, handleChangeModel, handleSanitizeInheritedModel } =
+    useCreateModelSelectionActions({
+      usingProxy: Boolean(usingProxy),
+      explicitOrRememberedProxyModel,
+      effectiveModelSettings,
+      demo,
+      agent,
+      activeProviderId,
+      changed,
+      state: modelSelection,
+    });
+
   useCreationSeedSync({
     seedNonce,
     initialPluginData,
@@ -403,7 +393,7 @@ export function useNewSession({
     setPermissionTouched,
     setModelSettings,
     setProxyModel,
-    setModelTouched,
+    setModelTouched: setModelTouchedWithExplicit,
     setText,
   });
 
@@ -413,10 +403,8 @@ export function useNewSession({
     if (!demo) saveLastUsedAgent(nextAgent);
     setPermissionMode(undefined);
     setPermissionTouched(false);
-    setModelSettings(undefined);
-    setModelTouched(false);
+    resetModelSelection();
     if (!providerTouched) setProviderId(nativeProviderId);
-    setProxyModel('');
     changed();
   }
   async function add(files: File[]) {
@@ -469,22 +457,26 @@ export function useNewSession({
 
   async function submit(options?: { cwd?: string }) {
     const submitCwd = (options?.cwd ?? cwd).trim();
-    const hasReadyAttachments = fileAttachments.readyAttachments.length > 0;
     if (
-      submittingRef.current ||
-      voice.active ||
-      busy ||
-      presets.applying ||
-      !canCreate ||
-      (usingProxy && proxyModelState.missingModel) ||
-      pendingFiles.current ||
-      fileAttachments.uploading ||
-      fileAttachments.hasError ||
-      !submitCwd ||
-      (!text.trim() && !photos.length && !hasReadyAttachments)
+      !canExecuteNewSessionSubmit({
+        submitting: submittingRef.current,
+        voiceActive: voice.active,
+        busy,
+        presetsApplying: presets.applying,
+        canCreate,
+        missingProxyModel: Boolean(usingProxy && proxyModelState.missingModel),
+        pendingFiles: pendingFiles.current,
+        attachmentsUploading: fileAttachments.uploading,
+        attachmentsHasError: fileAttachments.hasError,
+        submitCwd,
+        text,
+        photosCount: photos.length,
+        readyAttachmentsCount: fileAttachments.readyAttachments.length,
+        deviceId,
+        agent,
+        remoteAgents,
+      })
     )
-      return;
-    if (deviceId && ((!text.trim() && !hasReadyAttachments) || !remoteAgents?.includes(agent)))
       return;
     await executeNewSessionSubmit({
       client,
@@ -503,6 +495,8 @@ export function useNewSession({
       proxyModel: effectiveProxyModel,
       providerDefaultModel: runtime.activeProvider?.defaultModel,
       modelSettings: effectiveModelSettings,
+      explicitModelSelection,
+      canListModels: selectedRuntime?.canListModels,
       sourceSessionId,
       lineageKind,
       recordPreset: demo
@@ -547,16 +541,15 @@ export function useNewSession({
     setText,
     setPermissionMode,
     setPermissionTouched,
-    modelSettings: effectiveModelSettings,
-    setModelSettings,
-    setModelTouched,
+    currentModelValue,
+    explicitModelSelection,
+    handleChangeModel,
+    handleSanitizeInheritedModel,
+    resetModelSelection,
     setProviderId,
     providerTouched,
     setProviderTouched,
-    proxyModel: effectiveProxyModel,
-    explicitOrRememberedProxyModel,
     proxyModelState,
-    setProxyModel,
     pluginData,
     standaloneSession,
     clearStandalone,

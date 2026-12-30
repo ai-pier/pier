@@ -20,7 +20,6 @@ import { MarkdownEditor } from './MarkdownEditor.tsx';
 import {
   aggregateRecentDirs,
   readLastUsedCwd,
-  saveLastUsedModel,
   saveLastUsedPermission,
 } from './new-session-draft.ts';
 import { NewSessionEnvironment } from './NewSessionEnvironment.tsx';
@@ -55,15 +54,15 @@ export function NewSession(props: NewSessionProps) {
     setText,
     setPermissionMode,
     setPermissionTouched,
-    modelSettings,
-    setModelSettings,
-    setModelTouched,
+    currentModelValue,
+    explicitModelSelection,
+    handleChangeModel,
+    handleSanitizeInheritedModel,
+    resetModelSelection,
     setProviderId,
     providerTouched,
     setProviderTouched,
-    explicitOrRememberedProxyModel,
     proxyModelState,
-    setProxyModel,
     pluginData,
     standaloneSession,
     clearStandalone,
@@ -378,9 +377,7 @@ export function NewSession(props: NewSessionProps) {
                       ? (profile) => {
                           setProviderId(profile.id);
                           setProviderTouched(true);
-                          setModelSettings(undefined);
-                          setProxyModel('');
-                          setModelTouched(false);
+                          resetModelSelection();
                           changed();
                         }
                       : undefined
@@ -388,36 +385,10 @@ export function NewSession(props: NewSessionProps) {
                   modelConfigurable={canCreate}
                   useProviderModels={usingProxy}
                   providerDefaultModel={usingProxy ? proxyModelState.pickerDefaultModel : undefined}
-                  modelValue={
-                    usingProxy
-                      ? explicitOrRememberedProxyModel ||
-                        modelSettings?.effort ||
-                        modelSettings?.serviceTier
-                        ? {
-                            model: explicitOrRememberedProxyModel || undefined,
-                            effort: modelSettings?.effort,
-                            serviceTier: modelSettings?.serviceTier,
-                          }
-                        : undefined
-                      : modelSettings
-                  }
-                  onChangeModel={(settings) => {
-                    setModelTouched(true);
-                    if (usingProxy) {
-                      setProxyModel(settings?.model ?? '');
-                      const nextProxySettings = {
-                        ...(settings?.effort && { effort: settings.effort }),
-                        ...(settings?.serviceTier && { serviceTier: settings.serviceTier }),
-                      };
-                      setModelSettings(
-                        Object.keys(nextProxySettings).length > 0 ? nextProxySettings : undefined,
-                      );
-                    } else {
-                      setModelSettings(settings);
-                    }
-                    if (!demo && agent) saveLastUsedModel(agent, settings, activeProviderId);
-                    changed();
-                  }}
+                  modelValue={currentModelValue}
+                  explicitModelSelection={explicitModelSelection}
+                  onChangeModel={handleChangeModel}
+                  onSanitizeInheritedModel={handleSanitizeInheritedModel}
                   showPermissions={canCreate}
                   permissionMode={effectivePermissionMode}
                   onChangePermission={(nextMode) => {
@@ -473,9 +444,7 @@ export function NewSession(props: NewSessionProps) {
               clearAutoBoundCwd();
               setCwdTouched(true);
               setCwd(nextCwd);
-              setModelSettings(undefined);
-              setProxyModel('');
-              setModelTouched(false);
+              resetModelSelection();
               changed();
             }}
             onChangeDevice={(nextId) => {
@@ -486,12 +455,10 @@ export function NewSession(props: NewSessionProps) {
               setCwd(remembered ?? nextRecent[0]?.path ?? '');
               setPermissionMode(undefined);
               setPermissionTouched(false);
-              setModelSettings(undefined);
-              setModelTouched(false);
+              resetModelSelection();
               if (!providerTouched) {
                 setProviderId(nativeProviderId);
               }
-              setProxyModel('');
               setAgent('');
               changed();
             }}

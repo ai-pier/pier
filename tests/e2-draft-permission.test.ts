@@ -16,6 +16,7 @@ import {
   type ReplySettings,
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import type { HubAuthPolicy } from '../apps/daemon/src/hub-policy.ts';
@@ -257,19 +258,6 @@ test(
     await page.getByTestId('execution-panel').getByText('自动模式').click();
     await bReachedServer;
     await page.getByTestId('execution-panel').getByText('只读').click();
-    await Promise.race([
-      cFinished,
-      delay(15_000).then(() => {
-        throw new Error(
-          `Timed out waiting for C ('read-only'); intercepted=${JSON.stringify(interceptedModes)}`,
-        );
-      }),
-    ]);
-    assert.deepEqual(
-      interceptedModes,
-      ['auto-review', 'read-only'],
-      'rapid A->B->C switch must NOT drop C while B is in flight',
-    );
 
     // Simultaneous send & queue while late B response has still not arrived
     await page.keyboard.press('Escape');
@@ -288,8 +276,21 @@ test(
     );
     assert.equal(queueReceipt.queued, true);
 
-    // Release late B response AFTER C and send started -> must NOT wipe requestId or overwrite C
+    // Release late B response AFTER send/queue started -> must NOT wipe requestId, and must dispatch queued C
     releaseBResponse();
+    await Promise.race([
+      cFinished,
+      delay(15_000).then(() => {
+        throw new Error(
+          `Timed out waiting for C ('read-only'); intercepted=${JSON.stringify(interceptedModes)}`,
+        );
+      }),
+    ]);
+    assert.deepEqual(
+      interceptedModes,
+      ['auto-review', 'read-only'],
+      'rapid A->B->C switch must NOT drop C while B is in flight',
+    );
     assert.equal((await sendDone).status(), 200);
     await page.unroute('**/api/sessions/*/permission-mode');
 
@@ -509,5 +510,204 @@ test(
       await ctx.close();
     }
     assert.deepEqual(pageErrors, []);
+  },
+);
+
+test(
+  'E2-08a (P1-13 Scenario A): A->B->A while B is still in flight MUST send recovery A and land on A, never B',
+  { timeout: 60_000 },
+  async (t: TestContext) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-e2-08a-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const harness = createPermissionDraftAdapter(root, true);
+    harness.setCurrentMode('read-only');
+    const service = new PierService(
+      [{ adapter: harness.adapter, source: 'e2-p13a', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const journal = new SendJournal(join(root, 'state'));
+    const app = buildServer({ service, journal, webRoot });
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(async () => {
+      await browser.close();
+      await app.close();
+      journal.close();
+    });
+
+    const sessionId = (await service.list()).sessions[0]!.id;
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const pageErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+    await page.addInitScript((tok) => sessionStorage.setItem('ai-pier.token', tok), journal.token);
+    await page.goto(`${baseUrl}/#session=${encodeURIComponent(sessionId)}`);
+    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 15_000 });
+
+    let releaseBResponse!: () => void;
+    const holdBResponse = new Promise<void>((resolve) => {
+      releaseBResponse = resolve;
+    });
+    let bHitServer!: () => void;
+    const bReachedServer = new Promise<void>((resolve) => {
+      bHitServer = resolve;
+    });
+    let aFinishedResolve!: () => void;
+    const aFinished = new Promise<void>((resolve) => {
+      aFinishedResolve = resolve;
+    });
+    const interceptedModes: string[] = [];
+
+    await page.route('**/api/sessions/*/permission-mode', async (route) => {
+      const body = JSON.parse(route.request().postData() ?? '{}') as { mode?: string };
+      const mode = body.mode ?? '';
+      interceptedModes.push(mode);
+      const response = await route.fetch();
+      if (mode === 'auto-review') {
+        bHitServer();
+        await holdBResponse;
+      }
+      await route.fulfill({ response });
+      if (mode === 'read-only') aFinishedResolve();
+    });
+
+    // Session starts in A ('read-only'). Switch to B ('auto-review'), then BEFORE B returns, switch back to A ('read-only').
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('execution-panel').waitFor({ state: 'visible' });
+    await page.getByTestId('execution-panel').getByText('自动模式').click();
+    await bReachedServer;
+    await page.getByTestId('execution-panel').getByText('只读').click();
+
+    // Release delayed B response -> recovery A MUST be dispatched and land as final mode!
+    releaseBResponse();
+    await Promise.race([
+      aFinished,
+      delay(5_000).then(() => {
+        throw new Error(
+          `Expected recovery A ('read-only') to be dispatched after B; intercepted=${JSON.stringify(interceptedModes)}`,
+        );
+      }),
+    ]);
+
+    await page.unroute('**/api/sessions/*/permission-mode');
+    assert.deepEqual(interceptedModes, ['auto-review', 'read-only']);
+    assert.equal(harness.getCurrentMode(), 'read-only');
+    assert.equal(journal.sessionPermissionPreference(sessionId).mode, 'read-only');
+    await waitFor(async () => {
+      const text = (await page.getByTestId('composer-exec-trigger').textContent()) ?? '';
+      return text.includes('只读');
+    }, 'UI trigger settled on read-only');
+    assert.deepEqual(pageErrors, []);
+  },
+);
+
+test(
+  'E2-08b (P1-13 Scenario B): Concurrent A->B->C where B executes slower than C MUST serialize and land C in runtime and journal',
+  { timeout: 60_000 },
+  async (t: TestContext) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-e2-08b-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+
+    let currentMode = 'ask-user';
+    const nativeId = 'e2-p13b-s1';
+    const startedOrder: string[] = [];
+    const completedOrder: string[] = [];
+    const baseHarness = createPermissionDraftAdapter(root, true);
+    const adapter: Adapter = {
+      ...baseHarness.adapter,
+      list: async () => [
+        {
+          nativeId,
+          title: 'Concurrent Permission Race',
+          cwd: root,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'running' },
+        },
+      ],
+      lookup: async (id) => {
+        if (id !== nativeId) throw new PierError('session_not_found', 'not found', 404);
+        return {
+          nativeId,
+          title: 'Concurrent Permission Race',
+          cwd: root,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'running' },
+        };
+      },
+      read: async (id) => {
+        if (id !== nativeId) throw new PierError('session_not_found', 'not found', 404);
+        return {
+          session: {
+            nativeId,
+            title: 'Concurrent Permission Race',
+            cwd: root,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'running' },
+          },
+          messages: [],
+          access: { mode: 'reply' as const },
+          canConfigureReply: true,
+          replySelection: { model: 'gpt-5.4', permissionMode: currentMode },
+        };
+      },
+      setPermissionMode: async (_id, mode) => {
+        startedOrder.push(mode);
+        // Inject B ('auto-review') much slower than C ('read-only')
+        await delay(mode === 'auto-review' ? 150 : 5);
+        currentMode = mode;
+        completedOrder.push(mode);
+        return { permissionMode: mode };
+      },
+    };
+
+    const service = new PierService(
+      [{ adapter, source: 'e2-p13b', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const journal = new SendJournal(join(root, 'state'));
+    const app = buildServer({ service, journal });
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    t.after(async () => {
+      await app.close();
+      journal.close();
+    });
+
+    const client = new PierClient({ baseUrl, token: journal.token });
+    const sessionId = (await service.list()).sessions[0]!.id;
+
+    // 1. Concurrent HTTP POSTs: B starts first (slow 150ms), C arrives 25ms later (fast 5ms)
+    const reqB = client.setSessionPermissionMode(sessionId, 'auto-review');
+    await delay(25);
+    const reqC = client.setSessionPermissionMode(sessionId, 'read-only');
+    await Promise.all([reqB, reqC]);
+
+    assert.deepEqual(
+      startedOrder,
+      ['auto-review', 'read-only'],
+      'server MUST serialize per-session permission switches in arrival order',
+    );
+    assert.deepEqual(
+      completedOrder,
+      ['auto-review', 'read-only'],
+      'slow B MUST NEVER finish after C and overwrite runtime',
+    );
+    assert.equal(currentMode, 'read-only', 'runtime final mode MUST strictly be C');
+    assert.equal(
+      journal.sessionPermissionPreference(sessionId).mode,
+      'read-only',
+      'journal final mode MUST strictly be C',
+    );
+    assert.equal(journal.sessionPermissionPreference(sessionId).revision, 2);
+
+    // 2. Direct PierService concurrent calls also serialize strictly per session
+    startedOrder.length = 0;
+    completedOrder.length = 0;
+    currentMode = 'ask-user';
+    const svcB = service.setSessionPermissionMode(sessionId, 'auto-review');
+    await delay(20);
+    const svcC = service.setSessionPermissionMode(sessionId, 'full-access');
+    await Promise.all([svcB, svcC]);
+    assert.deepEqual(startedOrder, ['auto-review', 'full-access']);
+    assert.deepEqual(completedOrder, ['auto-review', 'full-access']);
+    assert.equal(currentMode, 'full-access');
   },
 );
