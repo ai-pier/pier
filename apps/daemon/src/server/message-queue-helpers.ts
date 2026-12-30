@@ -165,10 +165,10 @@ export async function shouldAutoQueueBusyMessage(input: {
     ? receiver?.activity.state
     : await events.observedActivityState?.(targetSessionId);
   const shouldConfirmLiveState =
-    !isRemoteMessage &&
-    (isBusyActivityState(busyState) ||
-      (!busyState &&
-        (peer || actor === 'agent' || queueIfBusy === true || internal || isAutomation)));
+    isBusyActivityState(busyState) ||
+    (!isRemoteMessage &&
+      !busyState &&
+      (peer || actor === 'agent' || queueIfBusy === true || internal || isAutomation));
   if (shouldConfirmLiveState) {
     try {
       const probed = await service.read(targetSessionId, {
@@ -181,7 +181,7 @@ export async function shouldAutoQueueBusyMessage(input: {
       }
     } catch {
       // Fall through to standard authorization/dispatch path to surface real error;
-      // never trap a local send on a stale cached busyState when live state cannot be read.
+      // never trap a send on a stale cached busyState when live state cannot be read.
       busyState = undefined;
     }
   }
