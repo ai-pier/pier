@@ -13,7 +13,8 @@ import { writeComposerDraft } from './composer-draft.ts';
 import { pierKeys } from './pier-cache.ts';
 import { presetSelection } from './execution-preset-selection.ts';
 import type { ExecutionPresetState } from './useExecutionPresets.ts';
-import { resolveValidatedForkSettings } from './execution-labels.ts';
+import { validateTargetModelSubmission } from './target-model-settings.ts';
+import { useLocale } from './i18n.tsx';
 import { isPathWithinBoundCwd } from './bound-cwd.ts';
 import { loadModelCatalog } from './model-catalog-cache.ts';
 import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
@@ -25,6 +26,7 @@ export interface ComposerForkPlan {
   canListModels?: boolean;
   boundCwd?: string;
   model?: string;
+  explicitModel?: boolean;
   effort?: string;
   serviceTier?: string;
   permissionMode?: string;
@@ -69,6 +71,7 @@ export function useComposerFork({
   onError(error: string): void;
 }) {
   const cache = useQueryClient();
+  const { isEn } = useLocale();
   const inFlightRef = useRef(false);
   const { id, agent, agentLabel } = detail.session;
   // Own a fork-scoped requestId so an armed composer fork never collides with
@@ -102,13 +105,17 @@ export function useComposerFork({
       );
       const effectiveCwd =
         cwdAlignedToBound && targetBoundCwd ? targetBoundCwd : detail.session.cwd;
-      const validated = await resolveValidatedForkSettings({
-        model: plan.model,
-        effort: plan.effort,
-        serviceTier: plan.serviceTier,
+      const validated = await validateTargetModelSubmission({
+        settings: {
+          model: plan.model,
+          effort: plan.effort,
+          serviceTier: plan.serviceTier,
+        },
         provider: plan.provider,
-        allowModelFallback: isCrossRuntime || plan.provider.id !== currentProviderId,
+        allowModelFallback:
+          !plan.explicitModel && (isCrossRuntime || plan.provider.id !== currentProviderId),
         canListModels: plan.canListModels,
+        isEn,
         loadCatalog: () =>
           loadModelCatalog(cache, {
             client,
@@ -123,6 +130,7 @@ export function useComposerFork({
       const receipt = await client.fork(id, forkRequestId, {
         agent: isCrossRuntime ? targetAgent : undefined,
         ...(isCrossRuntime && cwdAlignedToBound && { cwd: effectiveCwd }),
+        ...(plan.explicitModel ? { explicitModel: true } : {}),
         text: plan.text,
         images,
         mentions: plan.mentions,
@@ -164,7 +172,7 @@ export function useComposerFork({
           writeComposerDraft(id, { ...current, forkRequestId: undefined });
         }
       }
-      onError(problem(cause));
+      onError(problem(cause, isEn ? 'en' : 'zh'));
     },
     onSettled: () => {
       inFlightRef.current = false;

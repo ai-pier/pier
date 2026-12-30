@@ -123,6 +123,7 @@ export function ForkProviderDialog({
     canListModels: targetRuntime?.canListModels,
     boundCwd: targetRuntime?.boundCwd,
     model: effectiveModel || undefined,
+    ...(trimmedModel ? { explicitModel: true } : {}),
     effort,
     serviceTier,
     permissionMode,
@@ -206,7 +207,8 @@ export function ForkProviderDialog({
       const validated = await resolveValidatedForkSettings({
         model: preset.model,
         effort: preset.effort,
-        serviceTier,
+        serviceTier:
+          preset.agent === agent && provider.id === targetProvider.id ? serviceTier : undefined,
         provider,
         allowModelFallback: true,
         canListModels: presetRuntime?.canListModels,
@@ -498,10 +500,10 @@ export function ForkProviderDialog({
             <button type="button" className="btn" disabled={forkMutation.isPending} onClick={close}>
               取消
             </button>
-            {requiresPrompt && onArmComposer && !trimmedText && (
+            {requiresPrompt && onArmComposer && (
               <button
                 type="button"
-                className="btn btn-primary"
+                className={'btn' + (!canForkNow ? ' btn-primary' : '')}
                 disabled={applyingPreset || forkMutation.isPending || proxyModelState.missingModel}
                 data-testid="fork-arm-btn"
                 onClick={() => {

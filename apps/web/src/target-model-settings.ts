@@ -75,6 +75,42 @@ export async function validateTargetModelSubmission(input: {
 }): Promise<{ model?: string; effort?: string; serviceTier?: string }> {
   const normalized = normalizeTargetModelSettings(input.settings);
   const isProxy = input.provider.id !== nativeProviderId;
+  if (!isProxy && input.canListModels === false) {
+    if (normalized?.serviceTier) {
+      throw new Error(
+        input.isEn
+          ? `Speed tier "${normalized.serviceTier}" is not supported by the selected runtime.`
+          : `目标运行时不支持速度档位「${normalized.serviceTier}」。`,
+      );
+    }
+    if (normalized?.effort) {
+      throw new Error(
+        input.isEn
+          ? `Reasoning effort "${normalized.effort}" is not supported by the selected runtime.`
+          : `目标运行时不支持思考深度「${normalized.effort}」。`,
+      );
+    }
+    return {};
+  }
+
+  let catalogLoaded = false;
+  let cachedCatalog: Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined;
+  let catalogFailed = false;
+  const loadOnce = async () => {
+    if (catalogLoaded) {
+      if (catalogFailed) throw new Error('Model catalog unavailable');
+      return cachedCatalog;
+    }
+    catalogLoaded = true;
+    try {
+      cachedCatalog = await input.loadCatalog();
+      return cachedCatalog;
+    } catch (error) {
+      catalogFailed = true;
+      throw error;
+    }
+  };
+
   const validated = await resolveValidatedForkSettings({
     model: normalized?.model,
     effort: normalized?.effort,
@@ -82,29 +118,29 @@ export async function validateTargetModelSubmission(input: {
     provider: input.provider,
     allowModelFallback: input.allowModelFallback,
     canListModels: input.canListModels,
-    loadCatalog: input.loadCatalog,
+    loadCatalog: loadOnce,
   });
-  // Fail closed when the user explicitly requested a service tier that is unsupported
-  // or would otherwise be silently substituted by a different default tier.
+
+  const targetModelId =
+    validated.model ??
+    normalized?.model ??
+    (isProxy ? input.provider.defaultModel : undefined) ??
+    cachedCatalog?.current?.model ??
+    cachedCatalog?.models.find((m) => m.isDefault)?.id;
+  const selected = cachedCatalog ? findReplyModel(cachedCatalog.models, targetModelId) : undefined;
+
+  // Fail closed when the user explicitly requested a service tier that is unsupported,
+  // unverifiable (proxy catalog offline/unlisted), or would be silently substituted by default.
   if (normalized?.serviceTier && validated.serviceTier !== normalized.serviceTier) {
-    let catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined;
-    try {
-      catalog = await input.loadCatalog();
-    } catch {
-      catalog = undefined;
-    }
-    const targetModelId =
-      validated.model ??
-      normalized.model ??
-      (isProxy ? input.provider.defaultModel : undefined) ??
-      catalog?.current?.model ??
-      catalog?.models.find((m) => m.isDefault)?.id;
-    const selected = catalog ? findReplyModel(catalog.models, targetModelId) : undefined;
-    const catalogAllows = catalog?.controls?.serviceTier !== false;
+    const catalogAllows = cachedCatalog?.controls?.serviceTier !== false;
     const modelSupports = Boolean(
       selected?.serviceTiers?.some((entry) => entry.id === normalized.serviceTier),
     );
-    if ((isProxy && !catalog) || (catalog && (!catalogAllows || (selected && !modelSupports)))) {
+    const proxyBlocked = isProxy && (!cachedCatalog || !selected || !modelSupports);
+    const nativeBlocked = Boolean(
+      cachedCatalog && (!catalogAllows || (selected && !modelSupports)),
+    );
+    if (proxyBlocked || nativeBlocked) {
       throw new Error(
         input.isEn
           ? `Speed tier "${normalized.serviceTier}" is not supported by the selected model.`
@@ -112,5 +148,28 @@ export async function validateTargetModelSubmission(input: {
       );
     }
   }
+
+  // Fail closed when the user explicitly requested an effort level that is unsupported,
+  // unverifiable on a proxy channel, or would be silently substituted by default.
+  if (normalized?.effort && validated.effort !== normalized.effort) {
+    const catalogAllowsEffort =
+      cachedCatalog?.controls?.effort !== false &&
+      (!isProxy || cachedCatalog?.controls?.effort === true);
+    const modelSupportsEffort = Boolean(
+      selected?.efforts.some((entry) => entry.id === normalized.effort),
+    );
+    const proxyBlocked = isProxy && (!cachedCatalog || !selected || !modelSupportsEffort);
+    const nativeBlocked = Boolean(
+      cachedCatalog && (!catalogAllowsEffort || (selected && !modelSupportsEffort)),
+    );
+    if (proxyBlocked || nativeBlocked) {
+      throw new Error(
+        input.isEn
+          ? `Reasoning effort "${normalized.effort}" is not supported by the selected model.`
+          : `所选模型不支持思考深度「${normalized.effort}」。`,
+      );
+    }
+  }
+
   return validated;
 }

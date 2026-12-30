@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  findReplyModel,
   nativeProviderId,
   type CreateCatalogChannel,
   type Detail,
@@ -126,7 +127,15 @@ export function ContinueInNewSessionDialog({
     providerDefaultModel: selectedChannel?.defaultModel,
     isEn,
   });
-  const effectiveModel = isProxyChannel ? proxyModelState.effectiveModel : model.trim();
+  const trimmedModel = model.trim();
+  const effectiveModel = isProxyChannel ? proxyModelState.effectiveModel : trimmedModel;
+  const explicitModelUnlisted = Boolean(
+    isProxyChannel &&
+    trimmedModel &&
+    proxyModelState.catalog &&
+    proxyModelState.catalog.models.length > 0 &&
+    !findReplyModel(proxyModelState.catalog.models, trimmedModel),
+  );
 
   useEffect(() => {
     if (!selectedChannel) return;
@@ -360,6 +369,11 @@ export function ContinueInNewSessionDialog({
                       }
                       disabled={createMutation.isPending}
                       onClick={() => {
+                        if (!selected) {
+                          setModel('');
+                          setEffort(undefined);
+                          setServiceTier(undefined);
+                        }
                         setSelectedKey(key);
                         createMutation.reset();
                         rotateRequestId();
@@ -445,6 +459,14 @@ export function ContinueInNewSessionDialog({
               data-testid="continue-proxy-model-status"
             >
               {proxyModelState.statusMessage}
+            </p>
+          )}
+
+          {explicitModelUnlisted && (
+            <p role="status" className="share-panel-sub" data-testid="continue-unlisted-model-hint">
+              {isEn
+                ? `Model "${trimmedModel}" is not listed in the current proxy catalog; submitting will send it as entered.`
+                : `模型「${trimmedModel}」不在当前代理目录中，提交时将按手动输入的模型发送。`}
             </p>
           )}
 
