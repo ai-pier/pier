@@ -134,11 +134,14 @@ export function createPierWebPluginHost(
   let defaultState: PierWebState = { sessions: [], devices: [], runtimes: [] };
   let sidebar: { current: SidebarBinding } | undefined;
   let activePriorityView = readActiveViewTarget(options.initialView);
-  let discoverySettled = false;
-  const pendingPluginIds = new Set<string>();
-  let deferredQueue: RemoteWebPluginEntry[] = [];
-  let promotedTasks: Promise<void>[] = [];
-  let activeLoaderContext: RemoteWaveLoaderContext | undefined;
+  interface DiscoveryRunState {
+    settled: boolean;
+    pendingPluginIds: Set<string>;
+    deferredQueue: RemoteWebPluginEntry[];
+    promotedTasks: Promise<void>[];
+    loaderContext?: RemoteWaveLoaderContext;
+  }
+  let activeRun: DiscoveryRunState | undefined;
   function getState(): PierWebState {
     if (actions.getState) return actions.getState();
     if (!sidebar) return defaultState;
@@ -311,17 +314,18 @@ export function createPierWebPluginHost(
   }
 
   function promoteMatchingDeferred(viewKey: string | undefined) {
-    if (!viewKey || deferredQueue.length === 0 || !activeLoaderContext) return;
+    const run = activeRun;
+    if (!viewKey || !run || run.deferredQueue.length === 0 || !run.loaderContext) return;
     const toPromote: RemoteWebPluginEntry[] = [];
     const remaining: RemoteWebPluginEntry[] = [];
-    for (const entry of deferredQueue) {
+    for (const entry of run.deferredQueue) {
       if (viewTargetsPlugin(viewKey, entry.id)) toPromote.push(entry);
       else remaining.push(entry);
     }
     if (toPromote.length === 0) return;
-    deferredQueue = remaining;
-    const task = loadRemotePluginWave(toPromote, 2, activeLoaderContext);
-    promotedTasks.push(task);
+    run.deferredQueue = remaining;
+    const task = loadRemotePluginWave(toPromote, 2, run.loaderContext);
+    run.promotedTasks.push(task);
   }
 
   function prioritizeView(viewKey: string | undefined) {
@@ -332,15 +336,16 @@ export function createPierWebPluginHost(
   }
 
   function isViewLoading(viewKey: string): boolean {
-    if (!controller) return false;
-    if (!discoverySettled) return true;
-    for (const id of pendingPluginIds) {
+    const run = activeRun;
+    if (!controller || !run) return false;
+    if (!run.settled) return true;
+    for (const id of run.pendingPluginIds) {
       if (viewTargetsPlugin(viewKey, id)) return true;
     }
     return false;
   }
 
-  async function discover(signal: AbortSignal) {
+  async function discover(signal: AbortSignal, run: DiscoveryRunState) {
     const allowed = (id: string) =>
       (!options.allowPlugins || options.allowPlugins.includes(id)) &&
       !options.denyPlugins?.includes(id);
@@ -372,7 +377,7 @@ export function createPierWebPluginHost(
     const deferredWave: RemoteWebPluginEntry[] = [];
     for (const { id, web, version: pluginVersion } of plugins) {
       if (!web) continue;
-      if (allowed(id)) pendingPluginIds.add(id);
+      if (allowed(id)) run.pendingPluginIds.add(id);
       const entry: RemoteWebPluginEntry = { id, source: { ...web, version: pluginVersion } };
       const isOversized =
         typeof web.entryBytes === 'number' && web.entryBytes > DEFERRED_BUNDLE_BYTES_THRESHOLD;
@@ -383,9 +388,10 @@ export function createPierWebPluginHost(
       }
     }
 
-    discoverySettled = true;
-    deferredQueue = deferredWave;
-    promotedTasks = [];
+    if (signal.aborted || activeRun !== run) return;
+    run.settled = true;
+    run.deferredQueue = deferredWave;
+    run.promotedTasks = [];
     const loaderContext: RemoteWaveLoaderContext = {
       baseUrl: api.baseUrl,
       signal,
@@ -395,33 +401,33 @@ export function createPierWebPluginHost(
       createScope: (id) => registry.create(id),
       invalidate,
       onSettled: (id) => {
-        if (pendingPluginIds.delete(id) && !signal.aborted) invalidate();
+        if (run.pendingPluginIds.delete(id) && !signal.aborted && activeRun === run) invalidate();
       },
       loadModule: options.loadRemoteModule,
     };
-    activeLoaderContext = loaderContext;
+    run.loaderContext = loaderContext;
     invalidate();
 
     try {
       await loadRemotePluginWave(primaryWave, MAX_CONCURRENT_PLUGIN_IMPORTS, loaderContext);
-      if (!signal.aborted && deferredQueue.length > 0) {
+      if (!signal.aborted && activeRun === run && run.deferredQueue.length > 0) {
         await yieldToMain(true);
-        while (!signal.aborted && deferredQueue.length > 0) {
-          const batch = deferredQueue;
-          deferredQueue = [];
+        while (!signal.aborted && activeRun === run && run.deferredQueue.length > 0) {
+          const batch = run.deferredQueue;
+          run.deferredQueue = [];
           await loadRemotePluginWave(batch, 2, loaderContext);
         }
       }
-      if (promotedTasks.length > 0) {
-        await Promise.all(promotedTasks);
+      if (run.promotedTasks.length > 0) {
+        await Promise.all(run.promotedTasks);
       }
     } finally {
-      activeLoaderContext = undefined;
-      deferredQueue = [];
-      promotedTasks = [];
-      if (pendingPluginIds.size > 0) {
-        pendingPluginIds.clear();
-        if (!signal.aborted) invalidate();
+      run.loaderContext = undefined;
+      run.deferredQueue = [];
+      run.promotedTasks = [];
+      if (run.pendingPluginIds.size > 0) {
+        run.pendingPluginIds.clear();
+        if (!signal.aborted && activeRun === run) invalidate();
       }
     }
   }
@@ -430,6 +436,13 @@ export function createPierWebPluginHost(
     if (controller) return ready;
     controller = new AbortController();
     const { signal } = controller;
+    const run: DiscoveryRunState = {
+      settled: false,
+      pendingPluginIds: new Set<string>(),
+      deferredQueue: [],
+      promotedTasks: [],
+    };
+    activeRun = run;
     failures.length = 0;
     snapshot = undefined;
     try {
@@ -454,21 +467,17 @@ export function createPierWebPluginHost(
       dispose();
       throw error;
     }
-    ready = discover(signal).catch(() => {
-      discoverySettled = true;
-      pendingPluginIds.clear();
-      if (!signal.aborted) report('discovery', 'discovery');
+    ready = discover(signal, run).catch(() => {
+      run.settled = true;
+      run.pendingPluginIds.clear();
+      if (!signal.aborted && activeRun === run) report('discovery', 'discovery');
     });
     return ready;
   }
   function dispose() {
     const previous = controller;
     controller = undefined;
-    discoverySettled = false;
-    pendingPluginIds.clear();
-    deferredQueue = [];
-    promotedTasks = [];
-    activeLoaderContext = undefined;
+    activeRun = undefined;
     previous?.abort();
     const subscriptions = [unsubscribeState, unsubscribeStream];
     unsubscribeState = unsubscribeStream = undefined;

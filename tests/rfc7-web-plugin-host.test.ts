@@ -643,4 +643,66 @@ test('web-plugin-host streams registration without blocking fast plugins on slow
     assert.equal(importOrder[2], 'other-heavy');
     host.dispose();
   }
+
+  // 3. Overlapping dispose() -> start() isolates discovery run state so old finally never clears new deferred wave
+  {
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    let slowAttempts = 0;
+    let bothSlowStarted!: () => void;
+    const bothSlowReady = new Promise<void>((r) => {
+      bothSlowStarted = r;
+    });
+    const client = new PierClient({
+      fetch: async () =>
+        Response.json([
+          {
+            id: 'slow',
+            name: 'Slow',
+            capabilities: { routes: false, mcpTools: 0, cli: false, web: true, skill: false },
+            web: {
+              entryUrl: '/api/plugins/slow/web/entry.js',
+              entryHash: 'aaaa1111bbbb2222',
+              entryBytes: 40_000,
+            },
+          },
+          {
+            id: 'deferred-heavy',
+            name: 'Deferred Heavy',
+            capabilities: { routes: false, mcpTools: 0, cli: false, web: true, skill: false },
+            web: {
+              entryUrl: '/api/plugins/deferred-heavy/web/entry.js',
+              entryHash: 'cccc3333dddd4444',
+              entryBytes: 7_500_000,
+            },
+          },
+        ]),
+    });
+
+    const host = createPierWebPluginHost(client, {
+      loadRemoteModule: async (url) => {
+        const id = url.match(/\/api\/plugins\/([^/]+)\/web\/entry\.js/)?.[1] ?? 'unknown';
+        if (id === 'slow') {
+          slowAttempts += 1;
+          if (slowAttempts === 2) bothSlowStarted();
+          await slowGate;
+        }
+        return { register() {} };
+      },
+    });
+    // Wait until run #1 starts importing `slow`, then immediately dispose + restart before run #1 settles
+    while (slowAttempts < 1) await new Promise((r) => setTimeout(r, 5));
+    host.dispose();
+    void host.start();
+    await bothSlowReady;
+    assert.equal(host.isViewLoading('deferred-heavy:main'), true);
+    releaseSlow();
+    await host.ready;
+    assert.deepEqual(host.getSnapshot().pluginIds, ['slow', 'deferred-heavy']);
+    assert.deepEqual(host.failures, []);
+    assert.equal(host.isViewLoading('deferred-heavy:main'), false);
+    host.dispose();
+  }
 });
