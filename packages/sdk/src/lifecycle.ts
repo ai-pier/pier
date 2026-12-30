@@ -167,8 +167,10 @@ export function createPierLifecycle<Snapshot, Catalog>(
         activityTracker,
       });
       if (commit.rejected) return { data: commit.data, unchanged: true };
-      completedCatalogStartToken = Math.max(completedCatalogStartToken, startedToken);
-      lastCatalogCompletedAt = Date.now();
+      if (commit.authoritative) {
+        completedCatalogStartToken = Math.max(completedCatalogStartToken, startedToken);
+        lastCatalogCompletedAt = Date.now();
+      }
       invalidateActiveDeviceStateChanges(cache, keys, latestCached ?? previous, commit.data);
       return { data: commit.data };
     });
@@ -181,17 +183,9 @@ export function createPierLifecycle<Snapshot, Catalog>(
       'detail',
       id,
       async (signal) => {
+        const detailGuard = catalogReset.beginDetailRead(activityTracker);
         const data = await source.read(id, { signal, ...selection });
-        if (!catalogReset.isAwaitingBaseline()) {
-          const cachedCatalog = cache.getQueryData<Catalog>(keys.catalog);
-          const patched = activityTracker.patchCatalogFromDetail(
-            cachedCatalog,
-            data,
-            catalogFetchToken,
-          );
-          if (patched !== undefined && patched !== cachedCatalog)
-            cache.setQueryData(keys.catalog, patched);
-        }
+        detailGuard.patchCatalog<Catalog>(cache, keys.catalog, data, catalogFetchToken);
         return { data };
       },
     );

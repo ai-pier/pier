@@ -1,6 +1,10 @@
 import type { QueryClient, QueryKey } from '@tanstack/query-core';
 import type { PierObservation } from '@ai-pier/core';
-import { isCatalogRevisionRegressed, readCatalogRevision } from './catalog-dirty.ts';
+import {
+  isCatalogRevisionRegressed,
+  isCatalogSnapshotStale,
+  readCatalogRevision,
+} from './catalog-dirty.ts';
 import type { CatalogActivityTracker } from './catalog-reconcile.ts';
 import {
   containsInput,
@@ -20,7 +24,13 @@ export function resolveCatalogFetchCommit<Catalog>(params: {
   startedMutationToken?: number;
   currentMutationToken?: number;
   activityTracker: CatalogActivityTracker;
-}): { data: Catalog; rejected: boolean; consumedReset: boolean } {
+}): {
+  data: Catalog;
+  rejected: boolean;
+  consumedReset: boolean;
+  advanceEpochOnExplicitReset: boolean;
+  authoritative: boolean;
+} {
   const {
     raw,
     latestCached,
@@ -37,28 +47,74 @@ export function resolveCatalogFetchCommit<Catalog>(params: {
     startedMutationToken !== undefined &&
     currentMutationToken !== undefined &&
     startedMutationToken < currentMutationToken;
-  // `pendingResetEpoch` only permits overriding a pre-reset cache baseline. Once any commit
+  const isStale = isCatalogSnapshotStale(raw);
+
+  // While awaiting an authoritative post-reset baseline, stale responses (`refreshState: 'stale'`)
+  // MUST NOT consume `pendingResetEpoch`, reset/mutate `activityTracker`, or advance mutation tokens.
+  if (pendingResetEpoch !== undefined && isStale) {
+    if (latestCached !== undefined) {
+      return {
+        data: latestCached,
+        rejected: true,
+        consumedReset: false,
+        advanceEpochOnExplicitReset: false,
+        authoritative: false,
+      };
+    }
+    return {
+      data: raw,
+      rejected: false,
+      consumedReset: false,
+      advanceEpochOnExplicitReset: false,
+      authoritative: false,
+    };
+  }
+
+  if (supersededByReset && latestCached === undefined) {
+    return {
+      data: raw,
+      rejected: false,
+      consumedReset: false,
+      advanceEpochOnExplicitReset: false,
+      authoritative: false,
+    };
+  }
+
+  // `pendingResetEpoch` only permits overriding a pre-reset cache baseline with an authoritative
+  // (non-stale) full catalog response started at or after the pending reset epoch. Once any commit
   // (patch or full fetch) establishes a revision in this reset epoch (`mutatedWhileInFlight` or
   // `pendingResetEpoch === undefined`), late lower-revision responses MUST stay monotonic.
   const canConsumePendingReset =
+    !isStale &&
     !supersededByReset &&
     !mutatedWhileInFlight &&
     pendingResetEpoch !== undefined &&
     startedResetEpoch >= pendingResetEpoch;
   const canApplyExplicitReset =
-    !supersededByReset && !mutatedWhileInFlight && isExplicitCatalogResetPayload(raw);
+    !isStale && !supersededByReset && !mutatedWhileInFlight && isExplicitCatalogResetPayload(raw);
   const allowRevisionReset = canConsumePendingReset || canApplyExplicitReset;
   if (
     latestCached !== undefined &&
     (supersededByReset || (!allowRevisionReset && isCatalogRevisionRegressed(latestCached, raw)))
   ) {
-    return { data: latestCached, rejected: true, consumedReset: false };
+    return {
+      data: latestCached,
+      rejected: true,
+      consumedReset: false,
+      advanceEpochOnExplicitReset: false,
+      authoritative: false,
+    };
   }
   const data = activityTracker.reconcileCatalog(raw, startedToken, latestCached, {
     allowRevisionReset,
   });
-  const consumedReset = pendingResetEpoch !== undefined && startedResetEpoch >= pendingResetEpoch;
-  return { data, rejected: false, consumedReset };
+  return {
+    data,
+    rejected: false,
+    consumedReset: canConsumePendingReset,
+    advanceEpochOnExplicitReset: canApplyExplicitReset && !canConsumePendingReset,
+    authoritative: !isStale && !supersededByReset,
+  };
 }
 
 /**
@@ -136,6 +192,52 @@ export class CatalogResetGuard {
     this._mutationToken += 1;
   }
 
+  /**
+   * Capture the current committed reset epoch when a `detail` read starts.
+   * Returns `undefined` while awaiting a post-reset catalog baseline so reads initiated
+   * before the new epoch commits can never write back into the new baseline or tracker.
+   */
+  captureDetailEpoch(): number | undefined {
+    return this.isAwaitingBaseline() ? undefined : this._epoch;
+  }
+
+  /** True only when a `detail` read started after the current epoch committed and no reset intervened. */
+  canCommitDetail(startedEpoch: number | undefined): boolean {
+    return startedEpoch !== undefined && !this.isAwaitingBaseline() && startedEpoch === this._epoch;
+  }
+
+  beginDetailRead(activityTracker: CatalogActivityTracker): {
+    patchCatalog<Catalog>(
+      cache: QueryClient,
+      catalogKey: QueryKey,
+      detail: unknown,
+      catalogFetchToken: number,
+    ): void;
+  } {
+    const startedEpoch = this.captureDetailEpoch();
+    const startedGeneration = activityTracker.generation;
+    return {
+      patchCatalog: <Catalog>(
+        cache: QueryClient,
+        catalogKey: QueryKey,
+        detail: unknown,
+        catalogFetchToken: number,
+      ): void => {
+        if (!this.canCommitDetail(startedEpoch)) return;
+        const cachedCatalog = cache.getQueryData<Catalog>(catalogKey);
+        const patched = activityTracker.patchCatalogFromDetail(
+          cachedCatalog,
+          detail,
+          catalogFetchToken,
+          startedGeneration,
+        );
+        if (patched !== undefined && patched !== cachedCatalog) {
+          cache.setQueryData(catalogKey, patched);
+        }
+      },
+    };
+  }
+
   commitFetch<Catalog>(params: {
     raw: Catalog;
     latestCached: Catalog | undefined;
@@ -143,17 +245,29 @@ export class CatalogResetGuard {
     startedResetEpoch: number;
     startedMutationToken: number;
     activityTracker: CatalogActivityTracker;
-  }): { data: Catalog; rejected: boolean } {
+  }): { data: Catalog; rejected: boolean; authoritative: boolean } {
     const commit = resolveCatalogFetchCommit({
       ...params,
       currentResetEpoch: this._epoch,
       pendingResetEpoch: this._pendingEpoch,
       currentMutationToken: this._mutationToken,
     });
-    if (commit.rejected) return { data: commit.data, rejected: true };
-    this._mutationToken += 1;
-    if (commit.consumedReset) this._pendingEpoch = undefined;
-    return { data: commit.data, rejected: false };
+    if (commit.rejected) {
+      return { data: commit.data, rejected: true, authoritative: false };
+    }
+    if (commit.authoritative) {
+      this._mutationToken += 1;
+    }
+    if (commit.consumedReset) {
+      this._pendingEpoch = undefined;
+    } else if (commit.advanceEpochOnExplicitReset) {
+      this._epoch += 1;
+    }
+    return {
+      data: commit.data,
+      rejected: false,
+      authoritative: commit.authoritative,
+    };
   }
 
   reconcilePostResetDirty(

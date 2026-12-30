@@ -12,6 +12,7 @@ import type {
 import {
   sliceAllBrokerEventChunks,
   type BrokerEventBuffer,
+  type BrokerEventMeta,
 } from './runtime-broker-event-buffer.ts';
 import {
   encodeBrokerWireFrame,
@@ -110,6 +111,30 @@ function chunkedReplayUnsupportedError(message: string): PierError {
   return new PierError('broker_version', message, 409);
 }
 
+/**
+ * Determine whether the next unacked event strictly requires chunked replay against an
+ * independent standard replay page (`standardPageBudget` & standalone `maxFrameBytes`),
+ * never against the reduced first-frame headroom remaining after attach state.
+ */
+function eventRequiresChunkedReplay(params: {
+  events: BrokerEventBuffer;
+  nextMeta: BrokerEventMeta;
+  epoch: string;
+  maxFrameBytes: number;
+  standardPageBudget: number;
+}): boolean {
+  const { events, nextMeta, epoch, maxFrameBytes, standardPageBudget } = params;
+  if (nextMeta.bytes + 2 > standardPageBudget) return true;
+  const hasMore = events.hasEventsAfter(nextMeta.seq);
+  const standaloneShellBytes = measureBrokerResponseFrameBytes({
+    epoch,
+    events: [],
+    hasMore,
+    ...(hasMore ? { nextAfterSeq: nextMeta.seq } : {}),
+  });
+  return standaloneShellBytes + nextMeta.wireBytes > maxFrameBytes;
+}
+
 export type BoundedAttachOutcome =
   | {
       ok: true;
@@ -191,15 +216,43 @@ export function buildBoundedBrokerAttach(params: {
     return { ok: true, attachment: fullSnapshot, replayInProgress: false };
   }
 
-  const chunkMaxBytes = safeChunkBudget(maxFrameBytes, replayBatchBytes);
+  const standardPageBudget = safeChunkBudget(maxFrameBytes, replayBatchBytes);
 
   if (baseBytes + ATTACH_REPLAY_META_HEADROOM_BYTES <= maxFrameBytes) {
+    const nextMeta = events.peekNextEventMeta(0);
+    const firstNeedsChunk =
+      nextMeta !== undefined &&
+      eventRequiresChunkedReplay({
+        events,
+        nextMeta,
+        epoch,
+        maxFrameBytes,
+        standardPageBudget,
+      });
+    if (firstNeedsChunk && !canChunkReplay) {
+      return {
+        ok: false,
+        error: chunkedReplayUnsupportedError(
+          '当前积压包含超过单帧上限的大事件，旧分页客户端不支持分片回放，请升级客户端后再连接。',
+        ),
+      };
+    }
+
     const eventBudget = Math.min(
       replayBatchBytes,
       maxFrameBytes - baseBytes - ATTACH_REPLAY_META_HEADROOM_BYTES,
     );
-    if (eventBudget >= 512) {
-      const firstPage = events.replayPage({ afterSeq: 0, maxBytes: eventBudget, chunkMaxBytes });
+    const canPackFirstFrame =
+      nextMeta !== undefined &&
+      eventBudget >= 512 &&
+      (!firstNeedsChunk || eventBudget >= standardPageBudget);
+    if (canPackFirstFrame) {
+      const firstPage = events.replayPage({
+        afterSeq: 0,
+        maxBytes: eventBudget,
+        chunkMaxBytes: standardPageBudget,
+        forceChunk: firstNeedsChunk,
+      });
       if (firstPage.replayChunk && !canChunkReplay) {
         return {
           ok: false,
@@ -243,23 +296,14 @@ export function buildBoundedBrokerAttach(params: {
         };
       }
     }
-    const hasEvents = events.hasEventsAfter(0);
-    if (hasEvents && !canChunkReplay) {
-      const probe = events.replayPage({ afterSeq: 0, maxBytes: chunkMaxBytes, chunkMaxBytes });
-      if (probe.replayChunk) {
-        return {
-          ok: false,
-          error: chunkedReplayUnsupportedError(
-            '当前积压包含超过单帧上限的大事件，旧分页客户端不支持分片回放，请升级客户端后再连接。',
-          ),
-        };
-      }
-    }
+    const hasEvents = nextMeta !== undefined;
     return {
       ok: true,
       attachment: {
         ...fullStateBase,
-        ...(hasEvents ? { replayHasMore: true, replayNextAfterSeq: 0 } : {}),
+        ...(hasEvents
+          ? { replayHasMore: true, replayNextAfterSeq: Math.max(0, nextMeta.seq - 1) }
+          : {}),
       },
       replayInProgress: hasEvents,
     };
@@ -407,12 +451,30 @@ export function buildBoundedBrokerReplayPage(params: {
     requestedMaxBytes > 0
       ? Math.min(Math.trunc(requestedMaxBytes), chunkMaxBytes)
       : chunkMaxBytes;
+  if (!supportsChunked) {
+    const nextMeta = events.peekNextEventMeta(afterSeq);
+    if (
+      nextMeta &&
+      eventRequiresChunkedReplay({
+        events,
+        nextMeta,
+        epoch,
+        maxFrameBytes,
+        standardPageBudget: batchLimit,
+      })
+    ) {
+      throw chunkedReplayUnsupportedError(
+        '当前积压包含超过单帧上限的大事件，旧分页客户端不支持分片回放，请升级客户端后再连接。',
+      );
+    }
+  }
   let page = events.replayPage({
     afterSeq,
     maxBytes: batchLimit,
     chunkIndex,
     chunkSeq,
     chunkMaxBytes,
+    allowDeferFirst: false,
   });
   if (page.replayChunk && !supportsChunked) {
     throw chunkedReplayUnsupportedError(
@@ -446,6 +508,8 @@ export function buildBoundedBrokerReplayPage(params: {
       chunkIndex: 0,
       chunkSeq: oversizedSeq,
       chunkMaxBytes,
+      allowDeferFirst: false,
+      forceChunk: true,
     });
     result = {
       epoch,
