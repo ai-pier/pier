@@ -70,6 +70,7 @@ test(
     const sent: string[] = [];
     const sentImages: number[] = [];
     const sentSettings: (ReplySettings | undefined)[] = [];
+    let appliedReplySelection: ReplySettings | undefined;
     let delayRead = true;
     let claudeState: 'unavailable' | 'occupied' | 'ready' = 'unavailable';
     let publishClaude: ((change: NativeChange) => void) | undefined;
@@ -168,7 +169,8 @@ test(
         return {
           canReview: true,
           canConfigureReply: true,
-          lastReplyModel: 'original/model-id',
+          lastReplyModel: appliedReplySelection?.model ?? 'original/model-id',
+          ...(appliedReplySelection && { replySelection: appliedReplySelection }),
           session: codexSession,
           access: { mode: 'reply' },
           messages: history.slice(),
@@ -211,6 +213,7 @@ test(
         sent.push(text);
         sentImages.push(images?.length ?? 0);
         sentSettings.push(settings);
+        if (settings) appliedReplySelection = { ...appliedReplySelection, ...settings };
         inflightRequestId = context?.requestId;
         publishStream = context?.onStream;
         sendProgress.resolve();
