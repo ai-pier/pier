@@ -545,7 +545,8 @@ test('resolve route selects queue/steer/start delivery, guards queued old-turn i
     });
     await waitForCondition(
       async () =>
-        f.sends.filter((s) => s.nativeId === f.childNativeId).length === childSendsBefore + 1,
+        f.sends.filter((s) => s.nativeId === f.childNativeId).length === childSendsBefore + 1 &&
+        (await f.client.sessionQueue(f.childSessionId)).items.length === 0,
     );
     childState.sendHandler = undefined;
     assert.equal(

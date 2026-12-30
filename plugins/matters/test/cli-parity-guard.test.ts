@@ -26,7 +26,12 @@ import { registerResolveRoute } from '../src/routes/resolve.ts';
 import { registerSessionRoutes } from '../src/routes/sessions.ts';
 import { registerSettingsRoutes } from '../src/routes/settings.ts';
 
-const ROUTE_HELPER_FILES = new Set(['context.ts', 'dispatch-context.ts', 'schemas.ts']);
+const ROUTE_HELPER_FILES = new Set([
+  'context.ts',
+  'directory-call-coordinator.ts',
+  'dispatch-context.ts',
+  'schemas.ts',
+]);
 
 const REGISTERED_ROUTE_FILES = new Set([
   'bootstrap.ts',
@@ -86,6 +91,7 @@ const ROUTE_TO_CLI_COMMAND: Readonly<Record<string, string>> = {
   'GET /matters/:matterId/roots': 'matter roots',
   'POST /matters/:matterId/roots': 'matter roots',
   'DELETE /matters/:matterId/roots': 'matter roots',
+  'GET /matters/intake/guidance': 'matter guidance',
   'GET /matters/intake/candidates': 'matter intake candidates',
   'POST /matters/intake/route': 'matter intake route',
   'GET /matters/sessions/:sessionId/intake': 'matter intake show',

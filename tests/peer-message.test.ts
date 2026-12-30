@@ -382,12 +382,13 @@ test('peer contributors see structured transfers only and commit once on direct 
   assert.equal(f.history.target[0].text, 'human');
   for (const queued of [false, true]) {
     const id = randomUUID();
-    const send = () => f.client.send(f.target, 'task', id, {
-      fromSessionId: f.source,
-      replyMode: 'send-back',
-      mentions: [{ sessionId: f.ref }],
-      ...(queued && { delivery: { mode: 'queue' as const } }),
-    });
+    const send = () =>
+      f.client.send(f.target, 'task', id, {
+        fromSessionId: f.source,
+        replyMode: 'send-back',
+        mentions: [{ sessionId: f.ref }],
+        ...(queued && { delivery: { mode: 'queue' as const } }),
+      });
     active = true;
     await send();
     active = false;

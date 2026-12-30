@@ -148,16 +148,19 @@ test(
   async (t) => {
     const stateDir = await mkdtemp(join(tmpdir(), 'pier-matter-order-web-'));
     const mock = createMockAdapter(stateDir);
-    const fiveDaysAgo = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
-    mock.addSession('lead-alpha', 'Alpha Main Lead', '2026-12-24T08:00:00.000Z');
+    const nowMs = Date.now();
+    const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString();
+    const fiveDaysAgo = new Date(nowMs - 5 * 24 * 60 * 60 * 1000).toISOString();
+    const relIso = (minutesAgo: number) => new Date(nowMs - minutesAgo * 60_000).toISOString();
+    mock.addSession('lead-alpha', 'Alpha Main Lead', relIso(120));
     mock.addSession('lead-alpha-legacy-done', 'Alpha Legacy Done Lead', fiveDaysAgo);
-    mock.addSession('member-alpha-done', 'Alpha Done Member', '2026-12-24T07:00:00.000Z');
-    mock.addSession('lead-beta', 'Beta Release Lead', '2026-12-24T08:10:00.000Z');
-    mock.addSession('lead-beta-archived', 'Beta Archived Lead', '2026-12-16T08:00:00.000Z');
-    mock.addSession('lead-gamma', 'Gamma Ops Lead', '2026-12-24T08:20:00.000Z');
-    mock.addSession('lead-promoted-sub', 'Promoted Sub Lead', '2026-12-24T08:25:00.000Z');
+    mock.addSession('member-alpha-done', 'Alpha Done Member', relIso(180));
+    mock.addSession('lead-beta', 'Beta Release Lead', relIso(110));
+    mock.addSession('lead-beta-archived', 'Beta Archived Lead', tenDaysAgo);
+    mock.addSession('lead-gamma', 'Gamma Ops Lead', relIso(100));
+    mock.addSession('lead-promoted-sub', 'Promoted Sub Lead', relIso(95));
     mock.addSession('member-quiet-cold', 'Cold Member Only', fiveDaysAgo);
-    mock.addSession('solo-1', 'Standalone Chat', '2026-12-24T08:30:00.000Z');
+    mock.addSession('solo-1', 'Standalone Chat', relIso(90));
 
     const service = new PierService([{ adapter: mock.adapter, source: stateDir }], () => true);
     const journal = new SendJournal(stateDir);
