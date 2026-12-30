@@ -549,6 +549,7 @@ export interface MattersStoreLike {
     ownerInstanceId: string;
     state: 'dispatching' | 'delivered';
     relayRound?: number;
+    dispatchedPayloadJson?: string;
   }): MaybePromise<void>;
   releaseDirectoryCallClaim(requestId: string, ownerInstanceId?: string): MaybePromise<void>;
   listDirectoryCalls(filter?: ListDirectoryCallsFilter): MaybePromise<DirectoryCallAudit[]>;

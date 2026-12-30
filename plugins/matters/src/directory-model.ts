@@ -116,6 +116,7 @@ export interface DirectoryCallClaim {
   ownerInstanceId: string;
   state: DirectoryCallClaimState;
   relayRound?: number;
+  dispatchedPayloadJson?: string;
   createdAt: string;
   updatedAt: string;
 }

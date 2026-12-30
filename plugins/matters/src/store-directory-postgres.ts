@@ -138,9 +138,13 @@ export async function migrateDirectoryCallClaimsPostgresV28(
       owner_instance_id TEXT NOT NULL DEFAULT '',
       state TEXT NOT NULL DEFAULT 'claimed' CHECK(state IN ('claimed','dispatching','delivered')),
       relay_round INTEGER,
+      dispatched_payload_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT ''
     )`,
+  );
+  await tx.query(
+    `ALTER TABLE ${tables.directoryCallClaims} ADD COLUMN IF NOT EXISTS dispatched_payload_json TEXT`,
   );
   await tx.query(
     `INSERT INTO ${tables.migrations} (plugin_id, version, name)
@@ -161,6 +165,7 @@ type DirectoryCallClaimRow = {
   owner_instance_id: string;
   state: DirectoryCallClaimState;
   relay_round: number | string | null;
+  dispatched_payload_json: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -180,6 +185,7 @@ function mapDirectoryCallClaim(row: DirectoryCallClaimRow): DirectoryCallClaim {
     ...(row.relay_round !== null && row.relay_round !== undefined
       ? { relayRound: Number(row.relay_round) }
       : {}),
+    ...(row.dispatched_payload_json && { dispatchedPayloadJson: row.dispatched_payload_json }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -272,14 +278,25 @@ export async function updateDirectoryCallClaimProgressPostgres(
     ownerInstanceId: string;
     state: 'dispatching' | 'delivered';
     relayRound?: number;
+    dispatchedPayloadJson?: string;
   },
 ): Promise<void> {
   const now = new Date().toISOString();
   await db.query(
     `UPDATE ${tables.directoryCallClaims}
-     SET state = $1, relay_round = COALESCE($2, relay_round), updated_at = $3
-     WHERE request_id = $4 AND owner_instance_id = $5`,
-    [input.state, input.relayRound ?? null, now, input.requestId, input.ownerInstanceId],
+     SET state = $1,
+         relay_round = COALESCE($2, relay_round),
+         dispatched_payload_json = COALESCE($3, dispatched_payload_json),
+         updated_at = $4
+     WHERE request_id = $5 AND owner_instance_id = $6`,
+    [
+      input.state,
+      input.relayRound ?? null,
+      input.dispatchedPayloadJson ?? null,
+      now,
+      input.requestId,
+      input.ownerInstanceId,
+    ],
   );
 }
 

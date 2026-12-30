@@ -98,6 +98,7 @@ export function ensureDirectoryTablesSqlite(db: DatabaseSync): void {
       owner_instance_id TEXT NOT NULL DEFAULT '',
       state TEXT NOT NULL DEFAULT 'claimed' CHECK(state IN ('claimed','dispatching','delivered')),
       relay_round INTEGER,
+      dispatched_payload_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT ''
     );
@@ -121,10 +122,13 @@ export function ensureDirectoryTablesSqlite(db: DatabaseSync): void {
         owner_instance_id TEXT NOT NULL DEFAULT '',
         state TEXT NOT NULL DEFAULT 'claimed' CHECK(state IN ('claimed','dispatching','delivered')),
         relay_round INTEGER,
+        dispatched_payload_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL DEFAULT ''
       );
     `);
+  } else if (!claimColSet.has('dispatched_payload_json')) {
+    db.exec('ALTER TABLE matter_directory_call_claims ADD COLUMN dispatched_payload_json TEXT');
   }
 }
 
@@ -140,6 +144,7 @@ type DirectoryCallClaimRow = {
   owner_instance_id: string;
   state: DirectoryCallClaimState;
   relay_round: number | string | null;
+  dispatched_payload_json: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -159,6 +164,7 @@ function mapDirectoryCallClaim(row: DirectoryCallClaimRow): DirectoryCallClaim {
     ...(row.relay_round !== null && row.relay_round !== undefined
       ? { relayRound: Number(row.relay_round) }
       : {}),
+    ...(row.dispatched_payload_json && { dispatchedPayloadJson: row.dispatched_payload_json }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -247,14 +253,25 @@ export function updateDirectoryCallClaimProgressSqlite(
     ownerInstanceId: string;
     state: 'dispatching' | 'delivered';
     relayRound?: number;
+    dispatchedPayloadJson?: string;
   },
 ): void {
   const now = new Date().toISOString();
   db.prepare(
     `UPDATE matter_directory_call_claims
-     SET state = ?, relay_round = COALESCE(?, relay_round), updated_at = ?
+     SET state = ?,
+         relay_round = COALESCE(?, relay_round),
+         dispatched_payload_json = COALESCE(?, dispatched_payload_json),
+         updated_at = ?
      WHERE request_id = ? AND owner_instance_id = ?`,
-  ).run(input.state, input.relayRound ?? null, now, input.requestId, input.ownerInstanceId);
+  ).run(
+    input.state,
+    input.relayRound ?? null,
+    input.dispatchedPayloadJson ?? null,
+    now,
+    input.requestId,
+    input.ownerInstanceId,
+  );
 }
 
 export function releaseDirectoryCallClaimSqlite(

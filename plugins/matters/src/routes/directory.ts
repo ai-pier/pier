@@ -4,6 +4,7 @@ import {
   PierError,
   disallowedToolNamePattern,
   disallowedToolsLimits,
+  normalizeDisallowedTools,
   peerMessageReplyModes,
   peerSessionIdPattern,
 } from '@ai-pier/core';
@@ -293,10 +294,14 @@ export function registerDirectoryRoutes(
       const requestedRound = req.body.relayRound ?? 1;
       const requestId = req.body.requestId ?? randomUUID();
       const messagePreview = sanitizeDirectoryMessagePreview(rawText);
+      const callerDisallowedTools = normalizeDisallowedTools(req.body.disallowedTools);
       const mergedTools = mergeDirectoryDisallowedTools(
         entry.defaultDisallowedTools,
-        req.body.disallowedTools,
+        callerDisallowedTools,
       );
+      // Hash only caller-supplied parameters (not mutable directory defaults like
+      // defaultDisallowedTools / name / maxRelayRounds) so config edits during a
+      // crash window never break idempotent replay or recovery for an identical call.
       const requestFingerprint = createHash('sha256')
         .update(
           JSON.stringify({
@@ -306,7 +311,7 @@ export function registerDirectoryRoutes(
             replyMode,
             requestedRound: req.body.relayRound ?? null,
             text: rawText,
-            disallowedTools: mergedTools ?? null,
+            disallowedTools: callerDisallowedTools ?? null,
           }),
         )
         .digest('hex');

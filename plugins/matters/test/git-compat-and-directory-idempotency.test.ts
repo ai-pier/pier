@@ -687,6 +687,117 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       assert.equal(adapter.sent.length, turnsBeforeSameOrphan);
       assert.equal(await store.getDirectoryCallClaim(sameSessOrphanId), undefined);
       assert.equal((await store.getDirectoryCallByRequestId(sameSessOrphanId))?.status, 'failed');
+
+      // 9. P1 (Crash after delivery + directory config mutated during crash window):
+      //    Delivery succeeds with maxRelayRounds=3, name='Config Drift Coord', defaultDisallowedTools=['Bash'],
+      //    then crashes before audit write; config is mutated to maxRelayRounds=4, new name, and
+      //    defaultDisallowedTools=['Bash', 'Edit'] before a new coordinator instance replays the same requestId.
+      //    Recovery MUST verify via persisted dispatched_payload_json, settle 200 'sent' with 0 duplicate
+      //    deliveries and 0 leftover claims; subsequent replay after another config edit also stays 200 'sent'.
+      const configDriftEntry = await store.createExternalCoordinator({
+        name: 'Config Drift Coord',
+        module: 'config-drift-mod',
+        description: 'Tests immutable dispatch snapshot across config edits during crash recovery',
+        sessionId: targetSessionId,
+        maxRelayRounds: 3,
+        defaultDisallowedTools: ['Bash'],
+      });
+      const driftRequestId = randomUUID();
+      const driftText = 'Immutable dispatch snapshot across config drift';
+      const origRecordAndSettleDrift = store.recordDirectoryCallAndSettleClaim.bind(store);
+      let failDriftAuditOnce = true;
+      store.recordDirectoryCallAndSettleClaim = ((input) => {
+        if (failDriftAuditOnce && input.requestId === driftRequestId && input.status === 'sent') {
+          failDriftAuditOnce = false;
+          throw new Error('simulated crash after delivery before audit write');
+        }
+        return origRecordAndSettleDrift(input);
+      }) as typeof store.recordDirectoryCallAndSettleClaim;
+
+      const turnsBeforeDrift = adapter.sent.length;
+      const driftInitialRes = await pluginApp.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${configDriftEntry.id}/call`,
+        payload: {
+          text: driftText,
+          replyMode: 'caller-waits' as const,
+          requestId: driftRequestId,
+        },
+      });
+      store.recordDirectoryCallAndSettleClaim = origRecordAndSettleDrift;
+      assert.equal(driftInitialRes.statusCode, 500);
+      assert.equal(adapter.sent.length, turnsBeforeDrift + 1);
+      assert.equal(await store.getDirectoryCallByRequestId(driftRequestId), undefined);
+      const driftClaim = await store.getDirectoryCallClaim(driftRequestId);
+      assert.ok(driftClaim, 'claim must remain persisted after post-delivery crash');
+      assert.ok(
+        driftClaim.dispatchedPayloadJson,
+        'claim must persist exact dispatched_payload_json before host POST',
+      );
+
+      // Mutate all mutable directory config fields during the crash window.
+      await store.updateExternalCoordinator(configDriftEntry.id, {
+        maxRelayRounds: 4,
+        name: 'Config Drift Coord Renamed',
+        defaultDisallowedTools: ['Bash', 'Edit'],
+      });
+
+      // New coordinator instance recovers from orphaned claim using the immutable snapshot.
+      const driftRecoverRes = await pluginApp2.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${configDriftEntry.id}/call`,
+        payload: {
+          text: driftText,
+          replyMode: 'caller-waits' as const,
+          requestId: driftRequestId,
+        },
+      });
+      assert.equal(driftRecoverRes.statusCode, 200);
+      const driftRecoverBody = driftRecoverRes.json() as {
+        call: { id: string; requestId: string; status: string };
+        receipt: { nativeId: string; turnId?: string };
+      };
+      assert.equal(driftRecoverBody.call.status, 'sent');
+      assert.equal(driftRecoverBody.call.requestId, driftRequestId);
+      assert.ok(driftRecoverBody.receipt.nativeId);
+      assert.equal(
+        adapter.sent.length,
+        turnsBeforeDrift + 1,
+        'Crash recovery after config mutation must NOT dispatch a duplicate turn',
+      );
+      assert.equal(await store.getDirectoryCallClaim(driftRequestId), undefined);
+      const driftAudits = await store.listDirectoryCalls({ directoryId: configDriftEntry.id });
+      assert.equal(driftAudits.length, 1);
+      assert.equal(driftAudits[0]?.status, 'sent');
+
+      // Mutate config a second time and verify regular replay of already-settled 'sent' call also succeeds!
+      await store.updateExternalCoordinator(configDriftEntry.id, {
+        maxRelayRounds: 5,
+        name: 'Config Drift Coord v3',
+        defaultDisallowedTools: ['Bash', 'Edit', 'Write'],
+      });
+      const driftSettledReplay = await pluginApp2.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${configDriftEntry.id}/call`,
+        payload: {
+          text: driftText,
+          replyMode: 'caller-waits' as const,
+          requestId: driftRequestId,
+        },
+      });
+      assert.equal(driftSettledReplay.statusCode, 200);
+      const driftSettledBody = driftSettledReplay.json() as {
+        call: { id: string; status: string };
+        receipt: { nativeId: string; turnId?: string };
+      };
+      assert.equal(driftSettledBody.call.id, driftRecoverBody.call.id);
+      assert.equal(driftSettledBody.call.status, 'sent');
+      assert.equal(driftSettledBody.receipt.turnId, driftRecoverBody.receipt.turnId);
+      assert.equal(adapter.sent.length, turnsBeforeDrift + 1);
+      assert.equal(
+        (await store.listDirectoryCalls({ directoryId: configDriftEntry.id })).length,
+        1,
+      );
     } finally {
       await pluginApp2.close();
       await pluginApp.close();

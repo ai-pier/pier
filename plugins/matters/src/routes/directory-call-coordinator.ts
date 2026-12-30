@@ -28,6 +28,52 @@ export interface DirectoryCallExecutionContext {
   withPairRelayLock: <T>(sessionA: string, sessionB: string, fn: () => Promise<T>) => Promise<T>;
 }
 
+interface DispatchedDirectoryCallPayload {
+  text: string;
+  requestId: string;
+  replyMode: PeerMessageReplyMode;
+  fromSessionId?: string;
+  settings?: { disallowedTools: string[] };
+}
+
+function parseDispatchedPayload(
+  raw: string | undefined,
+): DispatchedDirectoryCallPayload | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Partial<DispatchedDirectoryCallPayload> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.text !== 'string' ||
+      typeof parsed.requestId !== 'string' ||
+      typeof parsed.replyMode !== 'string'
+    ) {
+      return undefined;
+    }
+    return {
+      text: parsed.text,
+      requestId: parsed.requestId,
+      replyMode: parsed.replyMode,
+      ...(typeof parsed.fromSessionId === 'string' && { fromSessionId: parsed.fromSessionId }),
+      ...(parsed.settings &&
+        Array.isArray(parsed.settings.disallowedTools) && {
+          settings: {
+            disallowedTools: parsed.settings.disallowedTools.filter(
+              (item): item is string => typeof item === 'string',
+            ),
+          },
+        }),
+    };
+  } catch (error) {
+    console.debug?.(
+      '[matters] ignoring malformed dispatched_payload_json on directory call claim:',
+      error instanceof Error ? error.message : String(error),
+    );
+    return undefined;
+  }
+}
+
 /**
  * Coordinates external coordinator directory call idempotency, atomic database-level
  * claim/settlement, strict delivery vs audit error separation, and SIGKILL crash recovery
@@ -79,6 +125,12 @@ export function createDirectoryCallCoordinator(
     existing: DirectoryCallAudit,
     ctx: DirectoryCallExecutionContext,
   ): Promise<CallExternalCoordinatorResult> {
+    // Prefer the persisted host operation receipt so directory config edits
+    // (maxRelayRounds / name / defaultDisallowedTools) never break idempotent replay.
+    const op = await queryHostOperation(ctx.subject, ctx.requestId);
+    if (op?.state === 'completed' && op.receipt) {
+      return { entry: ctx.entry, call: existing, receipt: op.receipt };
+    }
     const replayEnvelope = formatDirectoryCallEnvelope({
       directoryName: existing.directoryName,
       relayRound: existing.relayRound,
@@ -89,7 +141,7 @@ export function createDirectoryCallCoordinator(
     const receipt = await host.requestAs<Receipt>(ctx.subject, {
       origin: 'automation',
       method: 'POST',
-      url: '/api/sessions/' + encodeURIComponent(ctx.entry.sessionId) + '/messages',
+      url: '/api/sessions/' + encodeURIComponent(existing.targetSessionId) + '/messages',
       payload: {
         text: replayEnvelope,
         requestId: ctx.requestId,
@@ -186,19 +238,27 @@ export function createDirectoryCallCoordinator(
           );
         }
 
-        await store.updateDirectoryCallClaimProgress({
-          requestId,
-          ownerInstanceId: instanceId,
-          state: 'dispatching',
-          relayRound: effectiveRelayRound,
-        });
-
         const envelopedText = formatDirectoryCallEnvelope({
           directoryName: entry.name,
           relayRound: effectiveRelayRound,
           maxRelayRounds: entry.maxRelayRounds,
           replyMode,
           text: rawText,
+        });
+        const dispatchPayload: DispatchedDirectoryCallPayload = {
+          text: envelopedText,
+          requestId,
+          replyMode,
+          ...(fromSessionId && { fromSessionId }),
+          ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
+        };
+
+        await store.updateDirectoryCallClaimProgress({
+          requestId,
+          ownerInstanceId: instanceId,
+          state: 'dispatching',
+          relayRound: effectiveRelayRound,
+          dispatchedPayloadJson: JSON.stringify(dispatchPayload),
         });
 
         // Strictly isolate delivery errors from post-delivery audit persistence errors:
@@ -210,13 +270,7 @@ export function createDirectoryCallCoordinator(
             origin: 'automation',
             method: 'POST',
             url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
-            payload: {
-              text: envelopedText,
-              requestId,
-              replyMode,
-              ...(fromSessionId && { fromSessionId }),
-              ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
-            },
+            payload: dispatchPayload,
           });
         } catch (error) {
           if (error instanceof PierError && error.code === 'request_conflict') {
@@ -322,10 +376,12 @@ export function createDirectoryCallCoordinator(
       if (op.state === 'completed') {
         // Verify that the completed host operation truly belongs to THIS directory call
         // (same target session AND exact idempotent payload digest) before settling 'sent'.
-        // Because GET /api/operations/:requestId already proved the operation is completed,
-        // the host idempotency layer will NEVER re-dispatch a second turn: it either returns
-        // the original Receipt (exact match) or throws 409 request_conflict (different session/text).
-        if (op.sessionId && op.sessionId !== ctx.entry.sessionId) {
+        // Use the persisted immutable dispatch payload snapshot from the claim when available
+        // so directory config edits (maxRelayRounds / name / defaultDisallowedTools) during a
+        // crash window never produce a false digest mismatch. Because GET /api/operations/:id
+        // already proved the operation is completed, POST will NEVER re-dispatch a second turn.
+        const targetSessionId = baseAudit.targetSessionId;
+        if (op.sessionId && op.sessionId !== targetSessionId) {
           await store.recordDirectoryCallAndSettleClaim({
             ...baseAudit,
             status: 'failed',
@@ -333,26 +389,27 @@ export function createDirectoryCallCoordinator(
           });
           throw new PierError('request_conflict', '该请求标识已用于其他会话的操作。', 409);
         }
-        const verifyEnvelope = formatDirectoryCallEnvelope({
-          directoryName: baseAudit.directoryName,
-          relayRound: baseAudit.relayRound,
-          maxRelayRounds: ctx.entry.maxRelayRounds,
-          replyMode: ctx.replyMode,
-          text: ctx.rawText,
-        });
+        const savedPayload = parseDispatchedPayload(claim.dispatchedPayloadJson);
+        const verifyPayload: DispatchedDirectoryCallPayload = savedPayload ?? {
+          text: formatDirectoryCallEnvelope({
+            directoryName: baseAudit.directoryName,
+            relayRound: baseAudit.relayRound,
+            maxRelayRounds: ctx.entry.maxRelayRounds,
+            replyMode: baseAudit.replyMode,
+            text: ctx.rawText,
+          }),
+          requestId: ctx.requestId,
+          replyMode: baseAudit.replyMode,
+          ...(ctx.fromSessionId && { fromSessionId: ctx.fromSessionId }),
+          ...(ctx.mergedTools?.length && { settings: { disallowedTools: ctx.mergedTools } }),
+        };
         let receipt: Receipt;
         try {
           receipt = await host.requestAs<Receipt>(ctx.subject, {
             origin: 'automation',
             method: 'POST',
-            url: '/api/sessions/' + encodeURIComponent(ctx.entry.sessionId) + '/messages',
-            payload: {
-              text: verifyEnvelope,
-              requestId: ctx.requestId,
-              replyMode: ctx.replyMode,
-              ...(ctx.fromSessionId && { fromSessionId: ctx.fromSessionId }),
-              ...(ctx.mergedTools?.length && { settings: { disallowedTools: ctx.mergedTools } }),
-            },
+            url: '/api/sessions/' + encodeURIComponent(targetSessionId) + '/messages',
+            payload: verifyPayload,
           });
         } catch (error) {
           if (error instanceof PierError && error.code === 'request_conflict') {
