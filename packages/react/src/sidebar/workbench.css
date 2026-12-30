@@ -248,7 +248,6 @@
     inset: 0;
     z-index: 55;
     background: var(--bg-overlay);
-    backdrop-filter: blur(3px);
     display: flex;
     justify-content: flex-end;
   }

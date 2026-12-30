@@ -1,12 +1,5 @@
 import { OutlineFab } from './OutlineFab.tsx';
-import {
-  useCallback,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type UIEvent,
-  type WheelEvent,
-} from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type WheelEvent } from 'react';
 import {
   parsePromptEnvelopes,
   type Detail,
@@ -17,6 +10,7 @@ import { appBase } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import {
   MessageFlow,
+  setHighlightWorkerUrl,
   SubmissionPreview,
   type FileLinkRef,
   type PierToolBodyLoader,
@@ -53,6 +47,7 @@ export function userPrompts(
 }
 
 const pageSize = 50;
+setHighlightWorkerUrl(appBase() + 'assets/highlight-worker.js');
 const transcriptRenderers: MessageRenderers = {
   work: ({ exchange, steps, preset }) => (exchange.live && !steps.length ? null : preset),
 };
@@ -132,6 +127,8 @@ export function Transcript({
   const prevStart = useRef(start);
   const prevFirstMessageId = useRef<string | undefined>(messages[0]?.id);
   const prevMessageCount = useRef(messages.length);
+  const prevEarlierLoading = useRef(earlierLoading);
+  const prevEarlierError = useRef(Boolean(earlierError));
   const handledJump = useRef<Jump>(undefined);
   const { clearHighlight: clearJumpHighlight, flashHighlight } = useMessageJumpHighlight();
 
@@ -148,6 +145,27 @@ export function Transcript({
       controller.dispose();
     };
   }, [session.id, clearJumpHighlight]);
+
+  const commitFrameIndicators = useCallback(
+    (commit: { scrollable: boolean; showLatest: boolean; shouldLoad: boolean }) => {
+      setScrollable((prev) => (prev === commit.scrollable ? prev : commit.scrollable));
+      setShowLatest((prev) => (prev === commit.showLatest ? prev : commit.showLatest));
+      if (commit.shouldLoad) scrollStateRef.current.triggerEarlier(false);
+    },
+    [],
+  );
+
+  const getViewport = useCallback(() => viewport.current, []);
+
+  const getScrollContext = useCallback(() => {
+    const state = scrollStateRef.current;
+    return {
+      hasEarlier: state.hasEarlier,
+      loading: state.earlierLoading,
+      hasError: state.hasError,
+      hasMessages: state.hasMessages,
+    };
+  }, []);
 
   const updateViewportIndicators = useCallback((nextScrollable: boolean) => {
     setScrollable((prev) => (prev === nextScrollable ? prev : nextScrollable));
@@ -166,17 +184,43 @@ export function Transcript({
         firstMessageId !== undefined &&
         firstMessageId !== prevFirstMessageId.current &&
         messages.length > prevMessageCount.current);
+    const wasLoadingOrError = prevEarlierLoading.current || prevEarlierError.current;
     prevStart.current = start;
     prevFirstMessageId.current = firstMessageId;
     prevMessageCount.current = messages.length;
+    prevEarlierLoading.current = earlierLoading;
+    prevEarlierError.current = Boolean(earlierError);
 
-    const nextScrollable = guard.current!.syncLayout(viewport.current, {
+    const controller = guard.current!;
+    const layoutCtx = {
       loading: earlierLoading,
       hasError: Boolean(earlierError),
       hasMessages: messages.length > 0,
       contentPrepended,
-    });
-    updateViewportIndicators(nextScrollable);
+    };
+
+    // Keep pre-paint synchronous anchoring for initial positioning, history prepend,
+    // and loading/error enter or exit transitions so there is zero flash and <= 2px anchor drift.
+    if (
+      !controller.isInitialized() ||
+      contentPrepended ||
+      earlierLoading ||
+      earlierError ||
+      wasLoadingOrError
+    ) {
+      const nextScrollable = controller.syncLayout(viewport.current, layoutCtx);
+      updateViewportIndicators(nextScrollable);
+      return;
+    }
+
+    // Coalesce ordinary streaming message commits into the single per-frame rAF pass.
+    controller.scheduleFrameSync(
+      getViewport,
+      'layout',
+      getScrollContext,
+      commitFrameIndicators,
+      layoutCtx,
+    );
   }, [
     session.id,
     messages,
@@ -188,21 +232,25 @@ export function Transcript({
     earlierLoading,
     earlierError,
     updateViewportIndicators,
+    getViewport,
+    getScrollContext,
+    commitFrameIndicators,
   ]);
-
-  const hasMessagesRef = useRef(messages.length > 0);
-  hasMessagesRef.current = messages.length > 0;
 
   useLayoutEffect(() => {
     if (!reading.current || !viewport.current) return;
     const observer = new ResizeObserver(() => {
-      const nextScrollable = guard.current!.syncResize(viewport.current, hasMessagesRef.current);
-      updateViewportIndicators(nextScrollable);
+      guard.current!.scheduleFrameSync(
+        getViewport,
+        'resize',
+        getScrollContext,
+        commitFrameIndicators,
+      );
     });
     observer.observe(reading.current);
     observer.observe(viewport.current);
     return () => observer.disconnect();
-  }, [session.id, updateViewportIndicators]);
+  }, [session.id, getViewport, getScrollContext, commitFrameIndicators]);
 
   useLayoutEffect(() => {
     if (!jump || jump === handledJump.current) return;
@@ -264,20 +312,14 @@ export function Transcript({
     triggerEarlier,
   };
 
-  const handleScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
-    const el = event.currentTarget;
-    const state = scrollStateRef.current;
-    const result = guard.current!.handleScroll(el, {
-      hasEarlier: state.hasEarlier,
-      loading: state.earlierLoading,
-      hasError: state.hasError,
-      hasMessages: state.hasMessages,
-    });
-    setScrollable((prev) => (prev === result.scrollable ? prev : result.scrollable));
-    const nextShowLatest = result.scrollable && !result.follow;
-    setShowLatest((prev) => (prev === nextShowLatest ? prev : nextShowLatest));
-    if (result.shouldLoad) state.triggerEarlier(false);
-  }, []);
+  const handleScroll = useCallback(() => {
+    guard.current!.scheduleFrameSync(
+      getViewport,
+      'scroll',
+      getScrollContext,
+      commitFrameIndicators,
+    );
+  }, [getViewport, getScrollContext, commitFrameIndicators]);
 
   const handleWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
     const el = event.currentTarget;

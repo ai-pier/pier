@@ -6,6 +6,7 @@ import {
   memo,
   useContext,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -14,7 +15,11 @@ import remarkGfm from 'remark-gfm';
 import { normalizeMath, hasMath } from './rich-content/math.ts';
 import { HighlightedCode } from './HighlightedCode.tsx';
 import { assistantBlocks } from './rich-content/blocks.ts';
-import { splitChunks } from './rich-content/chunks.ts';
+import {
+  detectOpenLongFence,
+  splitChunksIncremental,
+  type IncrementalChunkState,
+} from './rich-content/chunks.ts';
 import { repairStreamingMarkdown } from './rich-content/repair.ts';
 import { useThrottledText } from './rich-content/throttle.ts';
 import { HtmlPreview } from './HtmlPreview.tsx';
@@ -348,6 +353,17 @@ const components: Components = {
 };
 
 const Chunk = memo(function Chunk({ content, growing }: { content: string; growing: boolean }) {
+  // While streaming an unclosed long fenced code block, render lightweight plain text
+  // without running full Markdown AST parsing on every token. Once closed or settled,
+  // full Markdown semantics and syntax highlighting take over.
+  const openFence = growing ? detectOpenLongFence(content) : null;
+  if (openFence) {
+    return (
+      <pending.Provider value={true}>
+        <Code code={openFence.code} language={openFence.language} />
+      </pending.Provider>
+    );
+  }
   const source = growing ? repairStreamingMarkdown(content) : content;
   const text =
     source.includes('$') || source.includes('\\(') || source.includes('\\[')
@@ -413,7 +429,12 @@ export const RichText = memo(function RichText({
   const inheritedOnOpenFile = useContext(FileLinkHandler);
   const effectiveOnOpenFile = onOpenFile ?? inheritedOnOpenFile;
   const visible = useThrottledText(text, active);
-  const chunks = useMemo(() => splitChunks(visible), [visible]);
+  const chunkStateRef = useRef<IncrementalChunkState | null>(null);
+  const chunks = useMemo(() => {
+    const next = splitChunksIncremental(chunkStateRef.current, visible);
+    chunkStateRef.current = next;
+    return next.chunks;
+  }, [visible]);
   const ids = useMemo(
     () =>
       new Map(

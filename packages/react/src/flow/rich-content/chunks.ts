@@ -14,6 +14,21 @@ export interface Fence {
   length: number;
 }
 
+export interface IncrementalChunkState {
+  readonly source: string;
+  readonly chunks: readonly Chunk[];
+  readonly wholeDocument: boolean;
+  /** Start offset of the last (still-growing) chunk. Always outside fences/math when > 0. */
+  readonly tailStart: number;
+}
+
+export interface OpenFenceInfo {
+  language: string;
+  code: string;
+}
+
+const STREAMING_PLAIN_FENCE_THRESHOLD = 240;
+
 // A line that continues the block above it: indented, a list item (also one with no text yet, a "2." or "-" alone on
 // its line, which is still the list's next item) or a quote.
 const continues = (line: string) =>
@@ -44,17 +59,15 @@ function needsWholeDocument(md: string): boolean {
 }
 
 /**
- * The sealed top-level blocks and the growing tail. A cut is a blank line outside code fences and $$ blocks whose next
- * non-blank line starts a new top-level block (not an indented, list or quote continuation).
+ * Scans `md` starting at `fromOffset` (which must be a top-level chunk boundary outside any
+ * open fence or math block) and returns cut offsets > `fromOffset`.
  */
-export function splitChunks(md: string): Chunk[] {
-  if ((!md.includes('\n\n') && !md.includes('\r\n\r\n')) || needsWholeDocument(md))
-    return [{ start: 0, content: md }];
+function scanCutsFrom(md: string, fromOffset: number): number[] {
   const cuts: number[] = [];
   let pending: number | null = null;
   let fence: Fence | null = null;
   let math = false;
-  for (let start = 0; start <= md.length; ) {
+  for (let start = fromOffset; start <= md.length; ) {
     const nl = md.indexOf('\n', start);
     const end = nl < 0 ? md.length : nl;
     const line = md.slice(start, end).replace(/\r$/, '');
@@ -73,9 +86,12 @@ export function splitChunks(md: string): Chunk[] {
     if (nl < 0) break;
     start = nl + 1;
   }
-  if (!cuts.length) return [{ start: 0, content: md }];
+  return cuts;
+}
+
+function buildChunksFromCuts(md: string, fromOffset: number, cuts: readonly number[]): Chunk[] {
   const out: Chunk[] = [];
-  let at = 0;
+  let at = fromOffset;
   for (const c of cuts) {
     if (c <= at || c > md.length) continue;
     out.push({ start: at, content: md.slice(at, c) });
@@ -83,4 +99,116 @@ export function splitChunks(md: string): Chunk[] {
   }
   out.push({ start: at, content: md.slice(at) });
   return out;
+}
+
+/**
+ * The sealed top-level blocks and the growing tail. A cut is a blank line outside code fences and $$ blocks whose next
+ * non-blank line starts a new top-level block (not an indented, list or quote continuation).
+ */
+export function splitChunks(md: string): Chunk[] {
+  if ((!md.includes('\n\n') && !md.includes('\r\n\r\n')) || needsWholeDocument(md)) {
+    return [{ start: 0, content: md }];
+  }
+  const cuts = scanCutsFrom(md, 0);
+  if (!cuts.length) return [{ start: 0, content: md }];
+  return buildChunksFromCuts(md, 0, cuts);
+}
+
+/**
+ * Prefix-preserving incremental chunker for streaming Markdown.
+ * When `md` appends to `prev.source`, sealed prefix chunks keep their exact object references
+ * and only the active tail from `prev.tailStart` is scanned — avoiding O(N) prefix rescans
+ * on every streaming token while staying 100% semantically identical to `splitChunks(md)`.
+ */
+export function splitChunksIncremental(
+  prev: IncrementalChunkState | null,
+  md: string,
+): IncrementalChunkState {
+  if (prev && prev.source === md) return prev;
+
+  if (prev && !prev.wholeDocument && prev.source.length > 0 && md.startsWith(prev.source)) {
+    // Check only the newly appended lines (from the start of the last line of prev.source)
+    // for whole-document constructs (reference definitions or raw HTML blocks).
+    const prevLastNl = prev.source.lastIndexOf('\n');
+    const checkFrom = prevLastNl < 0 ? 0 : prevLastNl + 1;
+    if (needsWholeDocument(md.slice(checkFrom))) {
+      return {
+        source: md,
+        chunks: [{ start: 0, content: md }],
+        wholeDocument: true,
+        tailStart: 0,
+      };
+    }
+
+    const tailSlice = md.slice(prev.tailStart);
+    if (!tailSlice.includes('\n\n') && !tailSlice.includes('\r\n\r\n')) {
+      const prefix = prev.chunks.slice(0, -1);
+      const nextTail: Chunk = { start: prev.tailStart, content: tailSlice };
+      return {
+        source: md,
+        chunks: [...prefix, nextTail],
+        wholeDocument: false,
+        tailStart: prev.tailStart,
+      };
+    }
+
+    const newCuts = scanCutsFrom(md, prev.tailStart);
+    const tailChunks = buildChunksFromCuts(md, prev.tailStart, newCuts);
+    const prefix = prev.chunks.slice(0, -1);
+    const chunks = prefix.length ? [...prefix, ...tailChunks] : tailChunks;
+    return {
+      source: md,
+      chunks,
+      wholeDocument: false,
+      tailStart: chunks[chunks.length - 1]?.start ?? 0,
+    };
+  }
+
+  const wholeDocument = needsWholeDocument(md);
+  if (wholeDocument || (!md.includes('\n\n') && !md.includes('\r\n\r\n'))) {
+    return {
+      source: md,
+      chunks: [{ start: 0, content: md }],
+      wholeDocument,
+      tailStart: 0,
+    };
+  }
+  const cuts = scanCutsFrom(md, 0);
+  const chunks = cuts.length ? buildChunksFromCuts(md, 0, cuts) : [{ start: 0, content: md }];
+  return {
+    source: md,
+    chunks,
+    wholeDocument: false,
+    tailStart: chunks[chunks.length - 1]?.start ?? 0,
+  };
+}
+
+/**
+ * Detects an unclosed long fenced code block at the start of a growing tail chunk.
+ * While streaming, rendering this as lightweight plain text avoids re-parsing a huge
+ * AST on every token; once the closing fence arrives or streaming ends, full Markdown
+ * rendering resumes automatically.
+ */
+export function detectOpenLongFence(content: string): OpenFenceInfo | null {
+  if (content.length < STREAMING_PLAIN_FENCE_THRESHOLD) return null;
+  const firstNl = content.indexOf('\n');
+  if (firstNl < 0) return null;
+  const firstLine = content.slice(0, firstNl).replace(/\r$/, '');
+  const open = fenceRun(firstLine);
+  if (!open) return null;
+  const language = open.rest.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? '';
+  // Check whether any subsequent line closes the fence.
+  for (let pos = firstNl + 1; pos <= content.length; ) {
+    const nl = content.indexOf('\n', pos);
+    const end = nl < 0 ? content.length : nl;
+    const line = content.slice(pos, end).replace(/\r$/, '');
+    const run = fenceRun(line);
+    if (run && closes(open, run)) return null;
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return {
+    language,
+    code: content.slice(firstNl + 1),
+  };
 }
