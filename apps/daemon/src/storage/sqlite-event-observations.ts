@@ -294,8 +294,11 @@ export class SqliteEventObservations {
     const dirRev = this.bumpDirectory();
     recordSqliteCatalogChanges(this.db, dirRev, changes ?? []);
   }
-  catalogChangesSince(sinceRevision: number, currentRevision: number, limit?: number) {
-    return readSqliteCatalogChangesSince(this.db, sinceRevision, currentRevision, limit);
+  catalogChangesSince(sinceRevision: number, limit?: number) {
+    return this.context.transaction(
+      () => readSqliteCatalogChangesSince(this.db, sinceRevision, limit),
+      false,
+    );
   }
   private purgeInvisibleSession(id: string): number {
     this.catalogFastPath.delete(id);
@@ -371,6 +374,7 @@ export class SqliteEventObservations {
       );
       const purged = new Set<string>();
       const pendingChanges: PendingCatalogChange[] = [];
+      let revokedInvisible = false;
       for (const s of list.sessions) {
         if (
           !visible(s.id, s.cwd) ||
@@ -381,7 +385,7 @@ export class SqliteEventObservations {
           purged.add(s.id);
           const removed = this.purgeInvisibleSession(s.id);
           changed += removed;
-          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
+          if (removed > 0) revokedInvisible = true;
           continue;
         }
         const old = previous.get(s.id);
@@ -457,7 +461,7 @@ export class SqliteEventObservations {
           purged.add(s.id);
           const removed = this.purgeInvisibleSession(s.id);
           changed += removed;
-          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
+          if (removed > 0) revokedInvisible = true;
           continue;
         }
         if (!canPruneAgent) continue;
@@ -482,7 +486,7 @@ export class SqliteEventObservations {
           purged.add(id);
           const removed = this.purgeInvisibleSession(id);
           changed += removed;
-          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: id, cwd: '' });
+          if (removed > 0) revokedInvisible = true;
         }
       }
       for (const agent of healthy)
@@ -496,7 +500,7 @@ export class SqliteEventObservations {
         publish.run('catalog_completed', String(scan.request));
         publish.run('catalog_reconciled_at', String(publishedAt.getTime()));
       }
-      if (changed) this.bumpCatalog(pendingChanges);
+      if (changed) this.bumpCatalog(revokedInvisible ? [] : pendingChanges);
       this.db.prepare('DELETE FROM events WHERE id <= (SELECT max(id)-20000 FROM events)').run();
       this.catalogFastPath.recordVersion();
     });

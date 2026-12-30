@@ -234,6 +234,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
 
       const purged = new Set<string>();
       const pendingChanges: PendingCatalogChange[] = [];
+      let revokedInvisible = false;
       for (const s of list.sessions) {
         if (
           !visible(s.id, s.cwd) ||
@@ -244,7 +245,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(s.id);
           const removed = await this.purgeInvisibleSessionInTx(tx, s.id);
           changed += removed;
-          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
+          if (removed > 0) revokedInvisible = true;
           continue;
         }
         const old = previous.get(s.id);
@@ -304,7 +305,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(s.id);
           const removed = await this.purgeInvisibleSessionInTx(tx, s.id);
           changed += removed;
-          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
+          if (removed > 0) revokedInvisible = true;
           continue;
         }
         if (!canPruneAgent) continue;
@@ -328,7 +329,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(id);
           const removed = await this.purgeInvisibleSessionInTx(tx, id);
           changed += removed;
-          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: id, cwd: '' });
+          if (removed > 0) revokedInvisible = true;
         }
       }
 
@@ -356,7 +357,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           [String(publishedAt.getTime())],
         );
       }
-      if (changed) await this.bumpCatalogInTx(tx, batch, pendingChanges);
+      if (changed) await this.bumpCatalogInTx(tx, batch, revokedInvisible ? [] : pendingChanges);
       await tx.query(
         `DELETE FROM ${this.tables.events}
           WHERE id <= (SELECT MAX(id) - $1 FROM ${this.tables.events})`,

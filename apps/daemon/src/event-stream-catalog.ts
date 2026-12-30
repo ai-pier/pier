@@ -5,8 +5,15 @@ import {
 } from '@ai-pier/core';
 import type { FastifyRequest } from 'fastify';
 import type { PierService } from '@ai-pier/core/service';
+import {
+  isCatalogSessionVisible,
+  isRemoteSessionId,
+  projectCatalogChangeSession,
+} from './catalog-change-projector.ts';
+import type { DeviceHub } from './device-hub.ts';
+import type { SessionSummaryProjector } from './server/session-summary-projector.ts';
 import type { EventStorage } from './storage/event-types.ts';
-import type { MaybePromise } from './storage/types.ts';
+import type { JournalStorage, MaybePromise } from './storage/types.ts';
 
 /** Maximum serialized UTF-8 byte budget for a single SSE `catalog.patch` frame. */
 export const MAX_SSE_CATALOG_PATCH_BYTES = 32 * 1024;
@@ -20,46 +27,81 @@ export interface BuildSseCatalogPatchOptions {
   fromRevision: number;
   toRevision: number;
   canReceiveEvent?: (req: FastifyRequest, sessionId: string, cwd: string) => MaybePromise<boolean>;
+  principalId?: string;
+  hub?: DeviceHub;
+  journal?: JournalStorage;
+  sessionSummaryProjector?: SessionSummaryProjector;
 }
 
 /**
  * Attempt to construct a lightweight SSE `catalog.patch` frame covering `(fromRevision, toRevision]`.
  *
  * Returns `undefined` when the delta is unavailable, expired, too large (>32 KiB or >64 items),
- * or cannot prove visibility isolation — in which case the caller falls back to sending only
- * the lightweight `event: catalog` `{ revision }` notification (never pushing a full catalog over SSE).
+ * cannot prove visibility/ACL isolation for every entry in the revision window, or cannot project
+ * complete remote device ownership — in which case the caller falls back to sending only the
+ * lightweight `event: catalog` `{ revision }` notification so clients reconcile against the
+ * authoritative full snapshot (never advancing revision with a filtered/empty patch and never
+ * leaking unauthorized session details).
  */
 export async function buildSseCatalogPatch(
   opts: BuildSseCatalogPatchOptions,
 ): Promise<CatalogPatchEvent | undefined> {
-  const { store, service, req, fromRevision, toRevision, canReceiveEvent } = opts;
+  const {
+    store,
+    service,
+    req,
+    fromRevision,
+    toRevision,
+    canReceiveEvent,
+    principalId,
+    hub,
+    journal,
+    sessionSummaryProjector,
+  } = opts;
   if (typeof store.catalogChangesSince !== 'function') return undefined;
   if (toRevision <= fromRevision) return undefined;
 
   const page = await store.catalogChangesSince(fromRevision, MAX_SSE_CATALOG_PATCH_CHANGES);
   if (page.fullSyncRequired || page.changes.length === 0) return undefined;
-  if (page.changes.length > MAX_SSE_CATALOG_PATCH_CHANGES) return undefined;
+  if (page.revision <= fromRevision || page.changes.length > MAX_SSE_CATALOG_PATCH_CHANGES) {
+    return undefined;
+  }
 
   const filtered: CatalogChangeEntry[] = [];
   let estimatedBytes = 96;
   for (const entry of page.changes) {
     const cwd = entry.op === 'upsert' ? entry.session.cwd : (entry.cwd ?? '');
     if (canReceiveEvent && !(await canReceiveEvent(req, entry.sessionId, cwd))) {
-      continue;
+      // Never advance client revision past an ACL-filtered entry (it may be a revocation
+      // for a session currently cached by this client) and never leak the filtered entry.
+      return undefined;
     }
     const visible =
-      (entry.op === 'remove' && entry.sessionId.startsWith('device.')) ||
-      ('visibleRecordAsync' in service &&
-      typeof (service as { visibleRecordAsync?: (id: string, cwd: string) => Promise<boolean> })
-        .visibleRecordAsync === 'function'
-        ? await (
-            service as { visibleRecordAsync: (id: string, cwd: string) => Promise<boolean> }
-          ).visibleRecordAsync(entry.sessionId, cwd)
-        : service.visibleRecord(entry.sessionId, cwd));
-    if (!visible) continue;
+      (entry.op === 'remove' && isRemoteSessionId(entry.sessionId)) ||
+      (await isCatalogSessionVisible(service, entry.sessionId, cwd));
+    if (!visible) {
+      // Visibility/ownership revocation or stale record: force full catalog sync instead
+      // of emitting a revision-advancing empty/partial patch that leaves revoked rows cached.
+      return undefined;
+    }
 
-    const compactEntry: CatalogChangeEntry =
-      entry.op === 'upsert' ? { ...entry, session: projectCompactSession(entry.session) } : entry;
+    let compactEntry: CatalogChangeEntry;
+    if (entry.op === 'upsert') {
+      const projected = await projectCatalogChangeSession(entry.session, {
+        service,
+        hub,
+        journal,
+        sessionSummaryProjector,
+        ambiguousArchivePrincipalId: principalId,
+      });
+      if (!projected) return undefined;
+      if (isRemoteSessionId(entry.sessionId) && !projected.device) return undefined;
+      if (projected.visibility === 'hidden') return undefined;
+      compactEntry = { ...entry, session: projectCompactSession(projected) };
+    } else {
+      compactEntry = entry;
+    }
+
     const entryBytes = Buffer.byteLength(JSON.stringify(compactEntry), 'utf8');
     if (estimatedBytes + entryBytes > MAX_SSE_CATALOG_PATCH_BYTES) {
       return undefined;
@@ -67,6 +109,8 @@ export async function buildSseCatalogPatch(
     estimatedBytes += entryBytes;
     filtered.push(compactEntry);
   }
+
+  if (filtered.length === 0) return undefined;
 
   return {
     baseRevision: fromRevision,

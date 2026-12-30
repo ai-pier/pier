@@ -15,6 +15,28 @@ export function readCatalogRevision(snapshot: unknown): number | undefined {
     : undefined;
 }
 
+export function isCatalogSnapshotStale(snapshot: unknown): boolean {
+  if (!snapshot || typeof snapshot !== 'object' || !('catalog' in snapshot)) return false;
+  const meta = (snapshot as { catalog?: unknown }).catalog;
+  return Boolean(
+    meta &&
+    typeof meta === 'object' &&
+    (meta as { refreshState?: unknown }).refreshState === 'stale',
+  );
+}
+
+/**
+ * True when committing `incoming` over `currentCached` within the same catalog generation
+ * would regress the authoritative revision (or overwrite a fresh snapshot with a stale one).
+ */
+export function isCatalogRevisionRegressed(currentCached: unknown, incoming: unknown): boolean {
+  const cachedRev = readCatalogRevision(currentCached);
+  if (cachedRev === undefined) return false;
+  const incomingRev = readCatalogRevision(incoming);
+  if (incomingRev !== undefined) return incomingRev < cachedRev;
+  return isCatalogSnapshotStale(incoming);
+}
+
 function catalogContainsAllSessionIds(snapshot: unknown, ids: ReadonlySet<string>): boolean {
   if (ids.size === 0) return true;
   if (!snapshot || typeof snapshot !== 'object' || !('sessions' in snapshot)) return false;

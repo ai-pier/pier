@@ -1,6 +1,9 @@
 import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { BrokerEventEnvelope } from './runtime-broker-protocol.ts';
+import {
+  DEFAULT_BROKER_REPLAY_BATCH_BYTES,
+  type BrokerEventEnvelope,
+} from './runtime-broker-protocol.ts';
 import { isDurableBrokerEvent } from './runtime-broker-ack.ts';
 
 function isExpendableEvent(event: BrokerEventEnvelope): boolean {
@@ -41,6 +44,18 @@ interface SpilledSegment {
   durableCount: number;
 }
 
+export interface BrokerReplayPage {
+  events: BrokerEventEnvelope[];
+  hasMore: boolean;
+  nextAfterSeq?: number;
+}
+
+export interface BrokerReplayPageOptions {
+  afterSeq?: number;
+  maxBytes?: number;
+  maxEvents?: number;
+}
+
 export interface BrokerEventBuffer {
   push(event: BrokerEventEnvelope): void;
   acknowledge(seq: number): void;
@@ -50,6 +65,7 @@ export interface BrokerEventBuffer {
   spilledFrames(): number;
   isBackpressured(): boolean;
   replay(): BrokerEventEnvelope[];
+  replayPage(options?: BrokerReplayPageOptions): BrokerReplayPage;
   close(): void;
 }
 
@@ -240,6 +256,66 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
         if (node.event.seq > ackedSeq) frames.push(node.event);
       }
       return frames;
+    },
+
+    replayPage: (pageOptions?: BrokerReplayPageOptions): BrokerReplayPage => {
+      const floorSeq = Math.max(ackedSeq, Math.max(0, Math.trunc(pageOptions?.afterSeq ?? 0)));
+      const maxBatchBytes = Math.max(
+        256,
+        Math.trunc(pageOptions?.maxBytes ?? DEFAULT_BROKER_REPLAY_BATCH_BYTES),
+      );
+      const maxBatchEvents = Math.max(
+        1,
+        Math.trunc(pageOptions?.maxEvents ?? Number.MAX_SAFE_INTEGER),
+      );
+      const frames: BrokerEventEnvelope[] = [];
+      let batchBytes = 0;
+      let hasMore = false;
+
+      const tryAppend = (event: BrokerEventEnvelope, eventBytes: number): boolean => {
+        const nextBytes = batchBytes + eventBytes + 2;
+        if (frames.length > 0 && (nextBytes > maxBatchBytes || frames.length >= maxBatchEvents)) {
+          hasMore = true;
+          return false;
+        }
+        frames.push(event);
+        batchBytes = nextBytes;
+        return true;
+      };
+
+      for (const seg of spilledSegments) {
+        if (seg.lastSeq <= floorSeq) continue;
+        const raw = readFileSync(seg.path, 'utf8');
+        for (const line of raw.split('\n')) {
+          if (!line) continue;
+          const parsed = JSON.parse(line) as BrokerEventEnvelope;
+          if (parsed.seq <= floorSeq) continue;
+          if (!tryAppend(parsed, Buffer.byteLength(line, 'utf8'))) {
+            return {
+              events: frames,
+              hasMore: true,
+              nextAfterSeq: frames[frames.length - 1]!.seq,
+            };
+          }
+        }
+      }
+
+      for (let node = head; node; node = node.next) {
+        if (node.event.seq <= floorSeq) continue;
+        if (!tryAppend(node.event, node.bytes)) {
+          return {
+            events: frames,
+            hasMore: true,
+            nextAfterSeq: frames[frames.length - 1]!.seq,
+          };
+        }
+      }
+
+      return {
+        events: frames,
+        hasMore,
+        ...(hasMore && frames.length > 0 ? { nextAfterSeq: frames[frames.length - 1]!.seq } : {}),
+      };
     },
 
     close() {

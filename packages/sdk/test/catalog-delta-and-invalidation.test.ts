@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { QueryClient } from '@tanstack/query-core';
+import { QueryClient, QueryObserver } from '@tanstack/query-core';
 import type {
   CatalogPatchEvent,
   Detail,
@@ -12,6 +12,7 @@ import type {
   SessionList,
   ToolBody,
 } from '@ai-pier/core';
+import type { Conversation } from '../src/index.ts';
 import { NormalizedCatalogStore, applyCatalogChangesToSnapshot } from '../src/catalog-store.ts';
 import { CatalogActivityTracker } from '../src/catalog-reconcile.ts';
 import { createPierLifecycle } from '../src/lifecycle.ts';
@@ -339,6 +340,375 @@ test('lifecycle handles transcript.changed surgically without invalidating histo
     assert.equal(operationFetches, 1);
   } finally {
     stop();
+    cache.clear();
+  }
+});
+
+test('[P1-3] SDK refuses revision-advancing empty catalog.patch so revoked sessions trigger full sync', async () => {
+  const sKeep = makeSession(1, { id: 'codex:keep', nativeId: 'keep' });
+  const sRevoked = makeSession(2, { id: 'codex:revoked', nativeId: 'revoked' });
+  const initial: SessionList = {
+    catalog: { revision: 10 },
+    sessions: [sKeep, sRevoked],
+    issues: [],
+  };
+
+  // Pure helper fail-closed check
+  const emptyAdvancingPatch: CatalogPatchEvent = {
+    baseRevision: 10,
+    revision: 11,
+    changes: [],
+  };
+  assert.equal(applyCatalogChangesToSnapshot(initial, emptyAdvancingPatch), undefined);
+
+  const norm = new NormalizedCatalogStore();
+  norm.loadSnapshot(initial);
+  assert.equal(norm.applyChanges(emptyAdvancingPatch), false);
+  assert.equal(norm.getSnapshot().revision, 10);
+
+  // End-to-end lifecycle: empty patch at rev 11 must NOT advance cache rev, so trailing
+  // onCatalog(11) triggers full list() and removes the revoked session.
+  const cache = new QueryClient();
+  let listCalls = 0;
+  let subOptions: PierSubscriptionOptions | undefined;
+  const lifecycle = createPierLifecycle<Detail, SessionList>(
+    {
+      async list() {
+        listCalls += 1;
+        return listCalls === 1
+          ? initial
+          : { catalog: { revision: 11 }, sessions: [sKeep], issues: [] };
+      },
+      async read(id) {
+        return {
+          session: makeSession(1, { id, nativeId: id }),
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        };
+      },
+      subscribe(_listener, opts) {
+        subOptions = opts;
+        return () => {};
+      },
+    },
+    cache,
+    { scope: 'p1-3-empty-patch', batchMs: 5 },
+  );
+
+  const observer = new QueryObserver(cache, lifecycle.catalogOptions());
+  const unsub = observer.subscribe(() => {});
+  const stop = lifecycle.watch();
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 1);
+    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.sessions.length, 2);
+
+    subOptions!.onCatalogPatch!(emptyAdvancingPatch);
+    subOptions!.onCatalog!(11);
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(listCalls, 2, 'must fall back to authoritative full catalog fetch');
+    const finalCatalog = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(finalCatalog.catalog?.revision, 11);
+    assert.deepEqual(
+      finalCatalog.sessions.map((s) => s.id),
+      ['codex:keep'],
+    );
+  } finally {
+    stop();
+    unsub();
+    cache.clear();
+  }
+});
+
+test('[P1-6] slow in-flight full catalog response cannot overwrite newer SSE patch, while explicit reset can', async () => {
+  const s1 = makeSession(1, { id: 'codex:s1', nativeId: 's1' });
+  const sNew = makeSession(2, { id: 'codex:s-new', nativeId: 's-new' });
+
+  // 1. NormalizedCatalogStore monotonic revision guard + explicit reset escape hatch
+  const norm = new NormalizedCatalogStore();
+  assert.equal(
+    norm.loadSnapshot({ catalog: { revision: 11 }, sessions: [s1, sNew], issues: [] }),
+    true,
+  );
+  assert.equal(norm.loadSnapshot({ catalog: { revision: 10 }, sessions: [s1], issues: [] }), false);
+  assert.equal(norm.getSnapshot().revision, 11);
+  assert.equal(norm.getSession('codex:s-new')?.id, 'codex:s-new');
+  assert.equal(
+    norm.loadSnapshot(
+      { catalog: { revision: 1 }, sessions: [s1], issues: [] },
+      { allowRevisionReset: true },
+    ),
+    true,
+  );
+  assert.equal(norm.getSnapshot().revision, 1);
+
+  // 2. Lifecycle race: slow list() returning rev 10 lands AFTER SSE applied rev 11 with s-new
+  const cache = new QueryClient();
+  let listCalls = 0;
+  let releaseSlowFetch!: () => void;
+  const slowFetchGate = new Promise<void>((resolve) => {
+    releaseSlowFetch = resolve;
+  });
+  let subOptions: PierSubscriptionOptions | undefined;
+
+  const lifecycle = createPierLifecycle<Detail, SessionList>(
+    {
+      async list() {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return { catalog: { revision: 10 }, sessions: [s1], issues: [] };
+        }
+        if (listCalls === 2) {
+          await slowFetchGate;
+          return { catalog: { revision: 10 }, sessions: [s1], issues: [] };
+        }
+        return { catalog: { revision: 1 }, sessions: [s1], issues: [] };
+      },
+      async read(id) {
+        return {
+          session: makeSession(1, { id, nativeId: id }),
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        };
+      },
+      subscribe(_listener, opts) {
+        subOptions = opts;
+        return () => {};
+      },
+    },
+    cache,
+    { scope: 'p1-6-monotonic-catalog', batchMs: 5 },
+  );
+
+  const observer = new QueryObserver(cache, lifecycle.catalogOptions());
+  const unsub = observer.subscribe(() => {});
+  const stop = lifecycle.watch();
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 1);
+    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 10);
+
+    // Kick off a slow full catalog refetch (will return stale rev 10 when released).
+    const slowRefetch = cache.refetchQueries({ queryKey: lifecycle.keys.catalog });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(listCalls, 2);
+
+    // While slow full fetch is in flight, SSE delivers rev 11 inserting s-new + trailing catalog(11).
+    subOptions!.onCatalogPatch!({
+      baseRevision: 10,
+      revision: 11,
+      changes: [
+        {
+          revision: 11,
+          op: 'upsert',
+          sessionId: sNew.id,
+          session: sNew,
+          recordedAt: '2026-12-30T10:05:00.000Z',
+        },
+      ],
+    });
+    subOptions!.onCatalog!(11);
+    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 11);
+    assert.ok(
+      cache
+        .getQueryData<SessionList>(lifecycle.keys.catalog)
+        ?.sessions.some((s) => s.id === sNew.id),
+    );
+
+    // Now the slow rev 10 response finishes -> MUST NOT overwrite rev 11 or wipe s-new!
+    releaseSlowFetch();
+    await slowRefetch;
+    await new Promise((r) => setTimeout(r, 25));
+
+    const afterSlow = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(afterSlow.catalog?.revision, 11, 'slow rev 10 response must not regress rev 11');
+    assert.ok(
+      afterSlow.sessions.some((s) => s.id === sNew.id),
+      'newly patched session s-new must survive slow full response',
+    );
+
+    // Explicit SSE reset=true starts a new catalog generation and accepts rev 1.
+    subOptions!.onReady!(0, true, { catalogRevision: 1 });
+    await new Promise((r) => setTimeout(r, 40));
+    const afterReset = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(afterReset.catalog?.revision, 1);
+    assert.deepEqual(
+      afterReset.sessions.map((s) => s.id),
+      [s1.id],
+    );
+  } finally {
+    releaseSlowFetch();
+    stop();
+    unsub();
+    cache.clear();
+  }
+});
+
+test('[P1-7] surgical invalidation refreshes parameterized compact conversation queries while preserving history/tool-body/operation', async () => {
+  const cache = new QueryClient();
+  const sessionId = 'codex:conv-1';
+  const baseSession = makeSession(1, { id: sessionId, nativeId: sessionId });
+  let convVersion = 1;
+  let convReads = 0;
+  let historyReads = 0;
+  let toolBodyReads = 0;
+  let opReads = 0;
+  let liveReads = 0;
+  let emitEvent: ((event: PierObservation) => void) | undefined;
+
+  const makeConv = (v: number): Conversation => ({
+    session: {
+      id: sessionId,
+      nativeId: sessionId,
+      agent: 'codex',
+      cwd: '/tmp/work',
+      title: `Conv v${v}`,
+      updatedAt: '2026-12-30T10:00:00.000Z',
+      activity: { state: 'idle' },
+    },
+    access: { mode: 'reply' },
+    exchanges: [],
+    hasEarlier: false,
+  });
+
+  const lifecycle = createPierLifecycle<Detail, SessionList>(
+    {
+      async read(id) {
+        return {
+          session: { ...baseSession, id },
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [{ id: 'm1', role: 'assistant', text: `v${convVersion}` }],
+        };
+      },
+      async readConversation(_id, { turns, ifRevision }) {
+        convReads += 1;
+        assert.equal(turns, 3);
+        const rev = `rev-${convVersion}`;
+        if (ifRevision === rev) return { changed: false as const, revision: rev };
+        return { changed: true as const, revision: rev, conversation: makeConv(convVersion) };
+      },
+      async readHistory(): Promise<HistoryPage> {
+        historyReads += 1;
+        return { sessionId, messages: [{ id: 'h1', role: 'user', text: 'earlier' }] };
+      },
+      async readToolBody(): Promise<ToolBody> {
+        toolBodyReads += 1;
+        return { output: 'tool-out' };
+      },
+      async operation(requestId): Promise<Operation> {
+        opReads += 1;
+        return {
+          requestId,
+          sessionId,
+          cwd: '/tmp/work',
+          kind: 'message',
+          recordedAt: '2026-12-30T10:00:00.000Z',
+          state: 'completed',
+        };
+      },
+      async readLive(id): Promise<LiveConversation> {
+        liveReads += 1;
+        return { sessionId: id, version: { epoch: 'e1', sequence: liveReads }, messages: [] };
+      },
+      subscribe(listener) {
+        emitEvent = listener;
+        return () => {};
+      },
+    },
+    cache,
+    { scope: 'p1-7-conversation-invalidation', batchMs: 5 },
+  );
+
+  // Mount active observers on conversation(sessionId, 3), live, history, tool-body, and operation.
+  const convObserver = new QueryObserver(cache, lifecycle.conversationOptions(sessionId, 3));
+  const liveObserver = new QueryObserver(cache, lifecycle.liveOptions(sessionId));
+  const historyOpts = lifecycle.historyOptions(sessionId, { before: 'c1', turns: 4 });
+  const toolBodyOpts = lifecycle.toolBodyOptions(sessionId, {
+    turnId: 't1',
+    itemId: 'i1',
+    revision: 'b'.repeat(64),
+  });
+  const opOpts = lifecycle.operationOptions(sessionId, 'req-conv-1');
+
+  const unsubConv = convObserver.subscribe(() => {});
+  const unsubLive = liveObserver.subscribe(() => {});
+  await Promise.all([
+    cache.fetchQuery(historyOpts),
+    cache.fetchQuery(toolBodyOpts),
+    cache.fetchQuery(opOpts),
+  ]);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const stop = lifecycle.watch();
+  try {
+    assert.equal(convReads, 1);
+    assert.equal(convObserver.getCurrentResult().data?.revision, 'rev-1');
+
+    // 1. transcript.changed -> must refresh parameterized conversation(sessionId, 3)
+    convVersion = 2;
+    emitEvent!({
+      type: 'transcript.changed',
+      source: 'native',
+      sessionId,
+      observedAt: '2026-12-30T10:01:00.000Z',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(convReads, 2, 'transcript.changed must refetch conversation(id, 3)');
+    assert.equal(convObserver.getCurrentResult().data?.revision, 'rev-2');
+
+    // 2. turn.completed -> must refresh parameterized conversation(sessionId, 3)
+    convVersion = 3;
+    emitEvent!({
+      type: 'turn.completed',
+      source: 'native',
+      sessionId,
+      observedAt: '2026-12-30T10:02:00.000Z',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(convReads, 3, 'turn.completed must refetch conversation(id, 3)');
+    assert.equal(convObserver.getCurrentResult().data?.revision, 'rev-3');
+
+    // 3. message.delta with active live -> must refresh BOTH live AND active conversation(id, 3)
+    convVersion = 4;
+    emitEvent!({
+      type: 'message.delta',
+      source: 'native',
+      sessionId,
+      observedAt: '2026-12-30T10:03:00.000Z',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      convReads,
+      4,
+      'live delta must prefix-match and refetch active conversation(id, 3)',
+    );
+    assert.equal(convObserver.getCurrentResult().data?.revision, 'rev-4');
+    assert.ok(liveReads >= 2);
+
+    // 4. Surgical guarantee: history, tool-body, and operation remain untouched!
+    assert.equal(
+      cache.getQueryCache().find({ queryKey: historyOpts.queryKey })!.state.isInvalidated,
+      false,
+    );
+    assert.equal(
+      cache.getQueryCache().find({ queryKey: toolBodyOpts.queryKey })!.state.isInvalidated,
+      false,
+    );
+    assert.equal(
+      cache.getQueryCache().find({ queryKey: opOpts.queryKey })!.state.isInvalidated,
+      false,
+    );
+    assert.equal(historyReads, 1);
+    assert.equal(toolBodyReads, 1);
+    assert.equal(opReads, 1);
+  } finally {
+    stop();
+    unsubConv();
+    unsubLive();
     cache.clear();
   }
 });

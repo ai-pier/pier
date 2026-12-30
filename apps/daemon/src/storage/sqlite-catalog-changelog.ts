@@ -1,8 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { CatalogChangeEntry, Session } from '@ai-pier/core';
+import type { Session } from '@ai-pier/core';
+import {
+  buildValidatedCatalogChangeLogPage,
+  type RawCatalogLogRow,
+} from '../catalog-changelog-continuity.ts';
 import {
   DEFAULT_CATALOG_CHANGE_LOG_LIMITS,
-  collapseCatalogChanges,
   type CatalogChangeLogLimits,
   type CatalogChangeLogPage,
   type PendingCatalogChange,
@@ -120,38 +123,23 @@ export function pruneSqliteCatalogChangeLog(
 export function readSqliteCatalogChangesSince(
   db: DatabaseSync,
   sinceRevision: number,
-  currentRevision: number,
   limit = 1000,
 ): CatalogChangeLogPage {
   const safeSince = Math.max(0, Math.trunc(sinceRevision));
-  if (safeSince > currentRevision) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: true,
-      reason: 'revision_reset',
-    };
-  }
-  if (safeSince === currentRevision) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: false,
-    };
-  }
+  const currentRevision = readSettingInt(db, 'directory_revision');
   const floor = readSettingInt(db, SETTING_LOG_FLOOR);
-  if (safeSince < floor) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: true,
-      reason: 'cursor_expired',
-    };
+
+  if (safeSince >= currentRevision || safeSince < floor) {
+    return buildValidatedCatalogChangeLogPage({
+      sinceRevision: safeSince,
+      currentRevision,
+      floor,
+      limit,
+      rows: [],
+    });
   }
-  const rows = db
+
+  const dbRows = db
     .prepare(
       `SELECT revision, op, session_id, cwd, payload, recorded_at
          FROM catalog_change_log
@@ -168,56 +156,20 @@ export function readSqliteCatalogChangesSince(
     recorded_at: number;
   }>;
 
-  if (rows.length > limit) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: true,
-      reason: 'cursor_expired',
-    };
-  }
+  const rows: RawCatalogLogRow[] = dbRows.map((row) => ({
+    revision: Number(row.revision),
+    op: row.op,
+    sessionId: row.session_id,
+    cwd: row.cwd,
+    session: row.op === 'upsert' && row.payload ? (JSON.parse(row.payload) as Session) : undefined,
+    recordedAt: new Date(row.recorded_at).toISOString(),
+  }));
 
-  // If the revision advanced without any recorded log entries (e.g. legacy rows before migration),
-  // require a full sync so clients never silently miss state transitions.
-  if (rows.length === 0) {
-    return {
-      baseRevision: safeSince,
-      revision: currentRevision,
-      changes: [],
-      fullSyncRequired: true,
-      reason: 'cursor_expired',
-    };
-  }
-
-  const entries: CatalogChangeEntry[] = [];
-  for (const row of rows) {
-    const recordedAt = new Date(row.recorded_at).toISOString();
-    if (row.op === 'remove') {
-      entries.push({
-        revision: row.revision,
-        op: 'remove',
-        sessionId: row.session_id,
-        ...(row.cwd ? { cwd: row.cwd } : {}),
-        recordedAt,
-      });
-    } else if (row.payload) {
-      const session = JSON.parse(row.payload) as Session;
-      entries.push({
-        revision: row.revision,
-        op: 'upsert',
-        sessionId: row.session_id,
-        ...(row.cwd ? { cwd: row.cwd } : {}),
-        session,
-        recordedAt,
-      });
-    }
-  }
-
-  return {
-    baseRevision: safeSince,
-    revision: currentRevision,
-    changes: collapseCatalogChanges(entries),
-    fullSyncRequired: false,
-  };
+  return buildValidatedCatalogChangeLogPage({
+    sinceRevision: safeSince,
+    currentRevision,
+    floor,
+    limit,
+    rows,
+  });
 }

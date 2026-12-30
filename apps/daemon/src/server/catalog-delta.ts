@@ -6,15 +6,19 @@ import {
   type CatalogDeltaResponse,
   type CatalogFullSyncResponse,
   type CatalogProjection,
+  type Session,
   type SessionList,
 } from '@ai-pier/core';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { isRemoteSessionId } from '../catalog-change-projector.ts';
 import type { EventStorage } from '../storage/event-types.ts';
 
 export interface CatalogDeltaContext {
   events: EventStorage;
   readFullCatalog: () => Promise<SessionList>;
   filterSessions: (sessions: SessionList['sessions']) => Promise<SessionList['sessions']>;
+  projectSession?: (session: Session) => Promise<Session | undefined>;
+  canDeliverRemove?: (sessionId: string, cwd: string) => Promise<boolean>;
   isDefaultAdmin: boolean;
   includeHidden: boolean;
 }
@@ -22,10 +26,14 @@ export interface CatalogDeltaContext {
 /**
  * Handle `GET /api/sessions?sinceRevision=<n>[&projection=compact-v1]` requests.
  *
- * - Returns an incremental `CatalogDeltaResponse` when the requested revision is still
- *   covered by the persisted bounded change-log (typically <1 KB for single-session updates).
+ * - Projects every incremental upsert through the same authoritative device/annotation/summary
+ *   pipeline as the full catalog before principal filtering and compact projection.
+ * - Returns an incremental `CatalogDeltaResponse` only when every entry in the revision window
+ *   is proven complete and safely deliverable to the requesting principal.
  * - Falls back seamlessly to a `CatalogFullSyncResponse` (`fullSyncRequired: true`) whenever
- *   the cursor is expired, reset, or cannot prove visibility isolation for non-admin principals.
+ *   the cursor is expired, reset, remote device projection is incomplete, or any entry is
+ *   filtered by ACL/visibility/hidden rules (preventing both unauthorized leaks and stale
+ *   retention of revoked sessions).
  */
 export async function handleCatalogDeltaRequest(
   req: FastifyRequest,
@@ -65,16 +73,28 @@ export async function handleCatalogDeltaRequest(
   const filteredChanges: CatalogChangeEntry[] = [];
   if (page.changes.length > 0) {
     const upserts = page.changes.filter((c) => c.op === 'upsert');
+    const projectedUpserts: Session[] = [];
+    for (const entry of upserts) {
+      const projected = ctx.projectSession
+        ? await ctx.projectSession(entry.session)
+        : entry.session;
+      if (!projected || (isRemoteSessionId(entry.sessionId) && !projected.device)) {
+        return buildFullSync('scope_changed');
+      }
+      projectedUpserts.push(projected);
+    }
+
     const visibleUpserts =
-      upserts.length > 0 ? await ctx.filterSessions(upserts.map((c) => c.session)) : [];
+      projectedUpserts.length > 0 ? await ctx.filterSessions(projectedUpserts) : [];
     const visibleById = new Map(visibleUpserts.map((s) => [s.id, s]));
 
     for (const entry of page.changes) {
       if (entry.op === 'upsert') {
         const visibleSession = visibleById.get(entry.sessionId);
         if (!visibleSession) {
-          // Non-admin or hidden filter excluded this session. Never leak existence via delta.
-          continue;
+          // Do not advance client revision past an excluded/hidden/revoked session;
+          // fall back to an authoritative full snapshot with zero leak.
+          return buildFullSync('scope_changed');
         }
         filteredChanges.push({
           ...entry,
@@ -82,14 +102,21 @@ export async function handleCatalogDeltaRequest(
             projection === 'compact-v1' ? projectCompactSession(visibleSession) : visibleSession,
         });
       } else {
-        // For non-admin principals, avoid leaking removals of sessions outside their scope.
-        // Default admin sees all removals; scoped users only get removes when already allowed
-        // or trigger a clean full sync if uncertain.
         if (!ctx.isDefaultAdmin) {
+          return buildFullSync('scope_changed');
+        }
+        if (
+          ctx.canDeliverRemove &&
+          !(await ctx.canDeliverRemove(entry.sessionId, entry.cwd ?? ''))
+        ) {
           return buildFullSync('scope_changed');
         }
         filteredChanges.push(entry);
       }
+    }
+
+    if (filteredChanges.length === 0) {
+      return buildFullSync('scope_changed');
     }
   }
 

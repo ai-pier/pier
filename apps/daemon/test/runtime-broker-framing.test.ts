@@ -14,15 +14,20 @@ test('BrokerPeer decodes multi-megabyte chunked NDJSON frames in O(N) time and p
   let calls = 0;
   const server = createServer((sock) => {
     serverSocket = sock;
-    new BrokerPeer(sock, async (msg) => {
-      if (msg.method === 'broker.status') {
-        calls += 1;
-        return {
-          payload: calls === 1 ? 'x'.repeat(16 * 1024 * 1024) + '\u2028mid\u2029end' : 'second-ok',
-        };
-      }
-      return {};
-    });
+    new BrokerPeer(
+      sock,
+      async (msg) => {
+        if (msg.method === 'broker.status') {
+          calls += 1;
+          return {
+            payload:
+              calls === 1 ? 'x'.repeat(16 * 1024 * 1024) + '\u2028mid\u2029end' : 'second-ok',
+          };
+        }
+        return {};
+      },
+      { maxFrameBytes: 20 * 1024 * 1024 },
+    );
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   t.after(async () => {
@@ -37,7 +42,9 @@ test('BrokerPeer decodes multi-megabyte chunked NDJSON frames in O(N) time and p
     clientSocket!.once('connect', resolve);
     clientSocket!.once('error', reject);
   });
-  const peer = new BrokerPeer(clientSocket, async () => ({}));
+  const peer = new BrokerPeer(clientSocket, async () => ({}), {
+    maxFrameBytes: 20 * 1024 * 1024,
+  });
   const startedAt = performance.now();
   const result = await peer.request<{ payload: string }>({ method: 'broker.status' });
   const elapsedMs = performance.now() - startedAt;

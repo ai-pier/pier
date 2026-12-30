@@ -235,6 +235,13 @@ export const POSTGRES_EVENT_MIGRATION_V22: PostgresMigration = {
       )`,
       `CREATE INDEX IF NOT EXISTS pier_event_catalog_change_log_recorded_at
         ON ${t.catalogChangeLog} (recorded_at)`,
+      `INSERT INTO ${t.settings} (key, value)
+        SELECT 'catalog_log_floor',
+               COALESCE(
+                 (SELECT value FROM ${t.settings} WHERE key = 'directory_revision' AND CAST(value AS BIGINT) > 0),
+                 '0'
+               )
+        ON CONFLICT (key) DO NOTHING`,
     ];
   },
 };
