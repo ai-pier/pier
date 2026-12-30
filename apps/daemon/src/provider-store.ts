@@ -45,10 +45,8 @@ import {
 } from './provider-config.ts';
 import { FencedProviderModelCache } from './provider-model-cache.ts';
 import {
-  assembleProviderModels,
-  providerCatalogScope,
+  readProviderModelCatalog,
   resolveSanitizedProxyReplySettings,
-  resolveValidProviderEffort,
   stripEffortSetting,
   type DiscoveredProviderModel,
 } from './provider-models.ts';
@@ -525,38 +523,19 @@ export class ProviderStore {
           hasCatalog: Boolean(options.catalog && !bypassSharedCatalog),
         },
       });
-    if (!options.catalog || bypassSharedCatalog) return load();
-    const extScope = buildExtensionCatalogScope(ext);
-    const credDigest = providerCredentialDigest(resolved.apiKey, resolved.entry.publicHeaders);
-    let data: ReplyModels;
-    try {
-      data = await options.catalog(
-        providerCatalogScope(resolved.entry, this.file, extScope, credDigest, principalId),
-        load,
-      );
-    } catch (error) {
-      if (
-        error instanceof PierError &&
-        error.code === 'model_catalog_unavailable' &&
-        (resolved.entry.defaultModel || resolved.entry.models?.length)
-      ) {
-        return assembleProviderModels(
-          resolved.entry,
-          [],
-          options.currentModel,
-          options.currentEffort,
-        );
-      }
-      throw error;
-    }
-    const activeModel = options.currentModel ?? resolved.entry.defaultModel;
-    const validCurrentEffort = resolveValidProviderEffort(data, activeModel, options.currentEffort);
-    return {
-      ...data,
-      current: activeModel
-        ? { model: activeModel, ...(validCurrentEffort && { effort: validCurrentEffort }) }
-        : undefined,
-    };
+    return readProviderModelCatalog({
+      entry: resolved.entry,
+      file: this.file,
+      extScope: buildExtensionCatalogScope(ext),
+      credDigest: providerCredentialDigest(resolved.apiKey, resolved.entry.publicHeaders),
+      principalId,
+      hasExtensionListModels: Boolean(ext?.definition.listModels),
+      catalog: options.catalog,
+      bypassSharedCatalog,
+      currentModel: options.currentModel,
+      currentEffort: options.currentEffort,
+      load,
+    });
   }
 
   async sanitizeProxySettings(

@@ -455,30 +455,27 @@ export function ReplyModelPicker({
                                 </span>
                                 {!value?.effort && <Icon name="check" size={15} />}
                               </button>
-                              {selected.efforts.map((option) => {
-                                const nextModel = value?.model ?? implicitDefaultModelId;
-                                return (
-                                  <button
-                                    type="button"
-                                    className="reply-option"
-                                    key={option.id}
-                                    aria-pressed={value?.effort === option.id}
-                                    title={option.description || undefined}
-                                    onClick={() =>
-                                      onChange(
-                                        normalizeTargetModelSettings({
-                                          model: nextModel,
-                                          effort: option.id,
-                                          serviceTier: value?.serviceTier,
-                                        }),
-                                      )
-                                    }
-                                  >
-                                    <span>{formatEffortName(option.id, isEn)}</span>
-                                    {value?.effort === option.id && <Icon name="check" size={15} />}
-                                  </button>
-                                );
-                              })}
+                              {selected.efforts.map((option) => (
+                                <button
+                                  type="button"
+                                  className="reply-option"
+                                  key={option.id}
+                                  aria-pressed={value?.effort === option.id}
+                                  title={option.description || undefined}
+                                  onClick={() =>
+                                    onChange(
+                                      normalizeTargetModelSettings({
+                                        model: value?.model,
+                                        effort: option.id,
+                                        serviceTier: value?.serviceTier,
+                                      }),
+                                    )
+                                  }
+                                >
+                                  <span>{formatEffortName(option.id, isEn)}</span>
+                                  {value?.effort === option.id && <Icon name="check" size={15} />}
+                                </button>
+                              ))}
                             </>
                           )}
                         </>
@@ -515,33 +512,30 @@ export function ReplyModelPicker({
                             </span>
                             {!value?.serviceTier && <Icon name="check" size={15} />}
                           </button>
-                          {selected.serviceTiers.map((tier) => {
-                            const nextModel = value?.model ?? implicitDefaultModelId;
-                            return (
-                              <button
-                                type="button"
-                                className="reply-option"
-                                key={tier.id}
-                                data-testid={`reply-service-tier-${tier.id}`}
-                                aria-pressed={value?.serviceTier === tier.id}
-                                title={tier.description || undefined}
-                                onClick={() =>
-                                  onChange(
-                                    normalizeTargetModelSettings({
-                                      model: nextModel,
-                                      effort: value?.effort,
-                                      serviceTier: tier.id,
-                                    }),
-                                  )
-                                }
-                              >
-                                <span>
-                                  {formatServiceTierName(tier.id, selected.serviceTiers, isEn)}
-                                </span>
-                                {value?.serviceTier === tier.id && <Icon name="check" size={15} />}
-                              </button>
-                            );
-                          })}
+                          {selected.serviceTiers.map((tier) => (
+                            <button
+                              type="button"
+                              className="reply-option"
+                              key={tier.id}
+                              data-testid={`reply-service-tier-${tier.id}`}
+                              aria-pressed={value?.serviceTier === tier.id}
+                              title={tier.description || undefined}
+                              onClick={() =>
+                                onChange(
+                                  normalizeTargetModelSettings({
+                                    model: value?.model,
+                                    effort: value?.effort,
+                                    serviceTier: tier.id,
+                                  }),
+                                )
+                              }
+                            >
+                              <span>
+                                {formatServiceTierName(tier.id, selected.serviceTiers, isEn)}
+                              </span>
+                              {value?.serviceTier === tier.id && <Icon name="check" size={15} />}
+                            </button>
+                          ))}
                         </div>
                       ) : null}
                       {droppedTierNotice && (

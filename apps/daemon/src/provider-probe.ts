@@ -479,27 +479,25 @@ export async function discoverProviderReplyModels(input: {
       : modelCache.commit(cacheKey, generation, fingerprint, parsed).models;
   } else {
     if (!found.baseUrl) {
-      if (options.hasCatalog) {
-        throw new PierError('model_catalog_unavailable', '代理通道尚未解析出有效地址。', 503);
-      }
-      upstream = [];
-    } else {
-      const generation = bypassCache ? 0 : modelCache.begin(cacheKey);
-      const probed = await probeProviderTarget({
-        wireApi: found.wireApi,
-        baseUrl: found.baseUrl,
-        publicHeaders: found.publicHeaders,
-        apiKey,
-      });
-      if (!probed.ok && options.hasCatalog)
-        throw new PierError('model_catalog_unavailable', '无法读取上游模型列表。', 502);
-      upstream =
-        probed.ok && !bypassCache
-          ? modelCache.commit(cacheKey, generation, fingerprint, probed.discovered).models
-          : probed.discovered;
+      throw new PierError('model_catalog_unavailable', '代理通道尚未解析出有效地址。', 503);
     }
+    const generation = bypassCache ? 0 : modelCache.begin(cacheKey);
+    const probed = await probeProviderTarget({
+      wireApi: found.wireApi,
+      baseUrl: found.baseUrl,
+      publicHeaders: found.publicHeaders,
+      apiKey,
+    });
+    if (!probed.ok) {
+      throw new PierError('model_catalog_unavailable', '无法读取上游模型列表。', 502);
+    }
+    upstream = bypassCache
+      ? probed.discovered
+      : modelCache.commit(cacheKey, generation, fingerprint, probed.discovered).models;
   }
-  return assembleProviderModels(found, upstream, options.currentModel, options.currentEffort);
+  return assembleProviderModels(found, upstream, options.currentModel, options.currentEffort, {
+    authoritativeUpstream: true,
+  });
 }
 
 export async function executeProviderProbe(input: {

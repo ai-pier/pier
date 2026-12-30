@@ -1,20 +1,19 @@
 import type { ReplyModel, ReplySettings } from '@ai-pier/core';
 import { formatEffortName } from './execution-labels.ts';
 import { useLocale } from './i18n.tsx';
+import { buildEffortSelectionSettings } from './target-model-settings.ts';
 
 export function ExecutionPanelEffort({
   canSelectModel,
   selectedModel,
   modelValue,
   inheritedEffort,
-  implicitDefaultModelId,
   onChangeModel,
 }: {
   canSelectModel: boolean;
   selectedModel?: ReplyModel;
   modelValue?: ReplySettings;
   inheritedEffort?: string;
-  implicitDefaultModelId?: string;
   onChangeModel?(settings?: ReplySettings): void;
 }) {
   const { isEn } = useLocale();
@@ -47,13 +46,7 @@ export function ExecutionPanelEffort({
             type="button"
             aria-pressed={!modelValue?.effort}
             className={'exec-pill' + (!modelValue?.effort ? ' is-active' : '')}
-            onClick={() => {
-              const next: ReplySettings = {
-                ...(modelValue?.model && { model: modelValue.model }),
-                ...(modelValue?.serviceTier && { serviceTier: modelValue.serviceTier }),
-              };
-              onChangeModel?.(Object.keys(next).length > 0 ? next : undefined);
-            }}
+            onClick={() => onChangeModel?.(buildEffortSelectionSettings(modelValue))}
           >
             {inheritedEffort
               ? `${defaultLabel} (${formatEffortName(inheritedEffort, isEn)})`
@@ -61,7 +54,6 @@ export function ExecutionPanelEffort({
           </button>
           {selectedModel.efforts.map((opt) => {
             const active = modelValue?.effort === opt.id;
-            const nextModel = modelValue?.model ?? implicitDefaultModelId;
             return (
               <button
                 key={opt.id}
@@ -69,13 +61,7 @@ export function ExecutionPanelEffort({
                 aria-pressed={active}
                 title={opt.description || undefined}
                 className={'exec-pill' + (active ? ' is-active' : '')}
-                onClick={() =>
-                  onChangeModel?.({
-                    ...(nextModel && { model: nextModel }),
-                    effort: opt.id,
-                    ...(modelValue?.serviceTier && { serviceTier: modelValue.serviceTier }),
-                  })
-                }
+                onClick={() => onChangeModel?.(buildEffortSelectionSettings(modelValue, opt.id))}
               >
                 {formatEffortName(opt.id, isEn)}
               </button>

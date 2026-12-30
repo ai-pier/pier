@@ -8,6 +8,26 @@ import { buildModelSettings, SETTINGS_CONFLICT_CODE } from './reply-submission.t
 import type { ComposerForkPlan } from './useComposerFork.ts';
 import { bumpPermissionSwitchEpoch, useLivePermissionSwitch } from './useLivePermissionSwitch.ts';
 
+export function applyPendingForkModelChange(
+  pendingFork: ComposerForkPlan,
+  settings?: ReplySettings,
+): ComposerForkPlan {
+  const prevModel = pendingFork.model?.trim() || undefined;
+  const nextModel = settings?.model?.trim() || undefined;
+  const explicitModel = !nextModel
+    ? false
+    : nextModel !== prevModel
+      ? true
+      : Boolean(pendingFork.explicitModel);
+  return {
+    ...pendingFork,
+    model: settings?.model,
+    explicitModel,
+    effort: settings?.effort,
+    serviceTier: settings?.serviceTier,
+  };
+}
+
 export function useComposerSettingsControls({
   id,
   client,
@@ -42,13 +62,7 @@ export function useComposerSettingsControls({
   const changeModel = useCallback(
     (settings?: ReplySettings) => {
       if (pendingFork) {
-        setPendingFork({
-          ...pendingFork,
-          model: settings?.model,
-          explicitModel: Boolean(settings?.model?.trim()),
-          effort: settings?.effort,
-          serviceTier: settings?.serviceTier,
-        });
+        setPendingFork(applyPendingForkModelChange(pendingFork, settings));
         return;
       }
       const current = loadDraft(id);

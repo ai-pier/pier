@@ -47,7 +47,7 @@ function queryKeyId(queryKey: readonly unknown[]): string {
 
 /**
  * Canonical scope key including transport kind (`provider` / `reply` / `create`)
- * and scope dimension (`sessionId` or trimmed `cwd` for non-proxy queries).
+ * and scope dimension (`sessionId` or trimmed `cwd`, enforced for BOTH native and proxy queries).
  * Verification failure states, refresh generations, metadata caches, and storage snapshots
  * all key strictly on this tuple so distinct directories/sessions never clear or shadow each other.
  */
@@ -61,6 +61,8 @@ export function catalogScopeKey({
   proxy,
 }: ModelCatalogScope): readonly unknown[] {
   const isProxy = Boolean(proxy);
+  const normalizedSessionId = sessionId?.trim() || undefined;
+  const normalizedCwd = cwd?.trim() || '';
   return [
     'model-catalog',
     modelCatalogVersion,
@@ -68,8 +70,12 @@ export function catalogScopeKey({
     deviceId ?? '',
     agent,
     providerId || nativeProviderId,
-    isProxy ? 'provider' : sessionId ? 'reply' : 'create',
-    isProxy ? '' : (sessionId ?? (cwd?.trim() || '')),
+    isProxy ? 'provider' : normalizedSessionId ? 'reply' : 'create',
+    isProxy
+      ? normalizedSessionId
+        ? `reply:${normalizedSessionId}`
+        : `create:${normalizedCwd}`
+      : (normalizedSessionId ?? normalizedCwd),
   ];
 }
 

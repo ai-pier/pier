@@ -1,19 +1,18 @@
 import type { ReplyModel, ReplySettings } from '@ai-pier/core';
 import { formatServiceTierName } from './execution-labels.ts';
 import { useLocale } from './i18n.tsx';
+import { buildServiceTierSelectionSettings } from './target-model-settings.ts';
 
 export function ExecutionPanelServiceTier({
   selectedModel,
   modelValue,
   inheritedServiceTier,
-  implicitDefaultModelId,
   hasDivider = false,
   onChangeModel,
 }: {
   selectedModel?: ReplyModel;
   modelValue?: ReplySettings;
   inheritedServiceTier?: string;
-  implicitDefaultModelId?: string;
   hasDivider?: boolean;
   onChangeModel?(settings?: ReplySettings): void;
 }) {
@@ -23,7 +22,6 @@ export function ExecutionPanelServiceTier({
 
   const title = isEn ? 'Speed / Fast Mode' : '速度 / Fast Mode';
   const defaultLabel = isEn ? 'Default' : '默认';
-  const nextModel = modelValue?.model ?? implicitDefaultModelId;
 
   return (
     <div
@@ -44,13 +42,7 @@ export function ExecutionPanelServiceTier({
           aria-pressed={!modelValue?.serviceTier}
           data-testid="exec-service-tier-default"
           className={'exec-pill' + (!modelValue?.serviceTier ? ' is-active' : '')}
-          onClick={() => {
-            const next: ReplySettings = {
-              ...(modelValue?.model && { model: modelValue.model }),
-              ...(modelValue?.effort && { effort: modelValue.effort }),
-            };
-            onChangeModel?.(Object.keys(next).length > 0 ? next : undefined);
-          }}
+          onClick={() => onChangeModel?.(buildServiceTierSelectionSettings(modelValue))}
         >
           {inheritedServiceTier
             ? `${defaultLabel} (${formatServiceTierName(inheritedServiceTier, tiers, isEn)})`
@@ -67,11 +59,7 @@ export function ExecutionPanelServiceTier({
               title={tier.description || undefined}
               className={'exec-pill' + (active ? ' is-active' : '')}
               onClick={() =>
-                onChangeModel?.({
-                  ...(nextModel && { model: nextModel }),
-                  ...(modelValue?.effort && { effort: modelValue.effort }),
-                  serviceTier: tier.id,
-                })
+                onChangeModel?.(buildServiceTierSelectionSettings(modelValue, tier.id))
               }
             >
               {formatServiceTierName(tier.id, tiers, isEn)}
