@@ -240,8 +240,12 @@ export abstract class PostgresMattersDelegationsBase {
     if (filter?.statuses?.length) {
       const valid = filter.statuses.filter((status) => delegationStatuses.includes(status));
       if (!valid.length) return [];
-      params.push(valid);
-      clauses.push(`status = ANY($${params.length}::text[])`);
+      if (valid.length === 1 && valid[0] === 'needs-human') {
+        clauses.push("status = 'needs-human'");
+      } else {
+        params.push(valid);
+        clauses.push(`status = ANY($${params.length}::text[])`);
+      }
     }
     if (filter?.onlyOpen) {
       clauses.push(`status NOT IN ('completed','cancelled')`);
@@ -261,7 +265,7 @@ export abstract class PostgresMattersDelegationsBase {
     }
     const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
     const res = await executor.query<DelegationRow>(
-      `SELECT * FROM ${this.tables.delegations}${where} ORDER BY updated_at DESC, created_at ASC`,
+      `SELECT * FROM ${this.tables.delegations}${where} ORDER BY updated_at DESC, created_at ASC, id ASC`,
       params,
     );
     return res.rows.map(mapDelegation);

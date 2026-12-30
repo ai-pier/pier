@@ -154,6 +154,7 @@ import {
   type MatterEventCursor,
 } from './store-event-cursor.ts';
 import {
+  countActiveGlobalMemoriesSqlite,
   deleteGlobalMemorySqlite,
   ensureGlobalMemoryTablesSqlite,
   getGlobalMemoryRevisionSqlite,
@@ -165,6 +166,10 @@ import {
   markSessionGlobalMemorySeenSqlite,
   upsertGlobalMemorySqlite,
 } from './store-global-memory.ts';
+import {
+  ensureCompactAndAttentionIndexesSqlite,
+  loadCompactDelegationsSqlite,
+} from './store-compact-snapshot.ts';
 import type {
   GlobalMemoryEntry,
   GlobalMemorySyncState,
@@ -834,6 +839,7 @@ export class MattersStore {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    ensureCompactAndAttentionIndexesSqlite(this.db);
     this.memory = customMemoryStore ?? new SqliteMatterMemoryStore(this.db);
   }
 
@@ -1903,8 +1909,13 @@ export class MattersStore {
     if (filter?.statuses?.length) {
       const valid = filter.statuses.filter((status) => delegationStatuses.includes(status));
       if (!valid.length) return [];
-      clauses.push(`status IN (${valid.map(() => '?').join(', ')})`);
-      params.push(...valid);
+      if (valid.length === 1 && valid[0] === 'needs-human') {
+        // Inline validated enum literal so SQLite's planner proves implication for the partial index.
+        clauses.push("status = 'needs-human'");
+      } else {
+        clauses.push(`status IN (${valid.map(() => '?').join(', ')})`);
+        params.push(...valid);
+      }
     }
     if (filter?.onlyOpen) {
       clauses.push("status NOT IN ('completed','cancelled')");
@@ -1925,7 +1936,9 @@ export class MattersStore {
     const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
     const rows = this.db
       .prepare(
-        'SELECT * FROM matter_delegations' + where + ' ORDER BY updated_at DESC, created_at ASC',
+        'SELECT * FROM matter_delegations' +
+          where +
+          ' ORDER BY updated_at DESC, created_at ASC, id ASC',
       )
       .all(...params) as unknown as DelegationRow[];
     return rows.map(mapDelegation);
@@ -3031,7 +3044,6 @@ export class MattersStore {
   }
 
   workspaceSnapshot(): MatterWorkspaceSnapshot {
-    const activeGlobal = this.listGlobalMemories();
     return {
       enabled: true,
       revision: this.rev,
@@ -3039,7 +3051,21 @@ export class MattersStore {
       bindings: this.listBindings(),
       delegations: this.listDelegations(),
       memoryCounts: this.memory.countByMatter(),
-      globalMemoryCount: activeGlobal.length,
+      globalMemoryCount: countActiveGlobalMemoriesSqlite(this.db),
+      globalMemoryRevision: this.getGlobalMemoryRevision(),
+    };
+  }
+
+  compactWorkspaceSnapshot(): MatterWorkspaceSnapshot {
+    const bindings = this.listBindings().map((b) => (b.lastDigest ? { ...b, lastDigest: '' } : b));
+    return {
+      enabled: true,
+      revision: this.rev,
+      matters: this.listMatters({ includeArchived: true }),
+      bindings,
+      delegations: loadCompactDelegationsSqlite(this.db),
+      memoryCounts: this.memory.countByMatter(),
+      globalMemoryCount: countActiveGlobalMemoriesSqlite(this.db),
       globalMemoryRevision: this.getGlobalMemoryRevision(),
     };
   }

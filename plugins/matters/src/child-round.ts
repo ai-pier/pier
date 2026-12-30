@@ -8,6 +8,25 @@ import {
   type SessionTurnFailure,
 } from '@ai-pier/core';
 import type { DelegationInput } from './model.ts';
+import {
+  currentTurnFinalReply,
+  extractToolOnlySummary,
+  isFinalAssistantMessage,
+  isHistoricalTurnReplay,
+  isMismatchedInFlightStart,
+  isProvenToolOnlyCompletion,
+  isSlidOutConsumed,
+  isTerminalReviewEvent,
+  rememberReviewedTurns,
+  resolveCurrentTurnId,
+  turnCompletionInfo,
+} from './child-round-window.ts';
+
+export {
+  extractToolOnlySummary,
+  isFinalAssistantMessage,
+  isMismatchedInFlightStart,
+} from './child-round-window.ts';
 
 const identity = z.string().min(1).optional();
 const turnFailure = z.object({
@@ -26,6 +45,8 @@ const reviewed = dispatch.extend({
   reply: identity,
   input: identity,
   historyTurn: identity,
+  turnCompletedAt: identity,
+  reviewedTurns: z.array(z.string().min(1)).max(32).optional(),
   updatedAt: z.string(),
   failure: turnFailure.optional(),
 });
@@ -99,16 +120,6 @@ export function newDispatch(event: PierEvent, child?: ChildRound) {
   return { turnId: event.turnId, requestId: event.requestId };
 }
 
-export function isFinalAssistantMessage(m: Detail['messages'][number]): boolean {
-  return (
-    m.role === 'assistant' &&
-    !m.provisional &&
-    !m.presentation &&
-    m.phase !== 'commentary' &&
-    Boolean(m.text.trim())
-  );
-}
-
 function finalAnswer(m: Detail['messages'][number]) {
   return isFinalAssistantMessage(m);
 }
@@ -132,18 +143,23 @@ export function consumed(input: DelegationInput, detail: Detail | undefined, eve
   if (!turnId) {
     // A cached terminal can predate this send. On histories without turn IDs,
     // require a committed answer following this specific user message.
-    if (!detail || !source) return false;
+    if (!detail) return false;
+    if (!source) return !queued && isSlidOutConsumed(input, detail, event);
     return detail.messages.slice(detail.messages.indexOf(source) + 1).some(finalAnswer);
   }
   const turn = detail?.turns?.find((t) => t.id === turnId);
   if (turn) return ['completed', 'failed', 'interrupted'].includes(turn.status);
   if (detail?.messages.some((m) => m.turnId === turnId && finalAnswer(m))) return true;
   if (source && event?.turnId === turnId) return true;
+  if (!queued && !source && isSlidOutConsumed(input, detail, event)) return true;
   if (queued || detail?.turns?.length) return false;
   // Some adapters expose the native turn only on the terminal event.
-  return event?.turnId
-    ? event.turnId === turnId
-    : !!event && !detail?.messages.some((m) => m.turnId);
+  if (event?.turnId) return event.turnId === turnId;
+  const matchesRequest =
+    Boolean(event?.requestId) &&
+    (event?.requestId === input.requestId ||
+      (input.clientMessageId !== undefined && event?.requestId === input.clientMessageId));
+  return isTerminalReviewEvent(event) && matchesRequest && !detail?.messages.some((m) => m.turnId);
 }
 
 export function reviewOutput(
@@ -151,11 +167,19 @@ export function reviewOutput(
   detail: Detail | undefined,
   child?: ChildRound,
   event?: ReviewEvent,
-  options?: { requireFreshReply?: boolean; lastDeliveredReplyId?: string },
+  options?: { requireFreshReply?: boolean; lastDeliveredReplyId?: string; consumedInput?: boolean },
 ) {
-  const rawReply = detail?.messages.findLast(isFinalAssistantMessage);
-  const input = detail?.messages.findLast((m) => m.role === 'user');
-  const historyTurn = detail?.turns?.at(-1)?.id ?? rawReply?.turnId ?? input?.turnId;
+  const explicitTurn = event?.turnId ?? child?.start?.turnId;
+  const explicitRequest = event?.requestId ?? child?.start?.requestId;
+  const latestTurn = detail?.turns?.at(-1);
+  const currentTurnId = resolveCurrentTurnId(detail, latestTurn, explicitTurn);
+  const input = detail?.messages.findLast((m) => m.role === 'user' && !m.provisional);
+  const rawReply = currentTurnFinalReply(detail, currentTurnId, input);
+  const historyTurn = currentTurnId ?? rawReply?.turnId ?? input?.turnId;
+  const turnCompletedAt =
+    detail && (latestTurn || currentTurnId)
+      ? turnCompletionInfo(detail, latestTurn, currentTurnId).iso
+      : undefined;
   const last = child?.last;
   const priorReplyId = last?.reply ?? options?.lastDeliveredReplyId;
   // A failed/interrupted round that produced no new final answer MUST NOT inherit any
@@ -164,8 +188,6 @@ export function reviewOutput(
   const reply =
     state !== 'idle' && priorReplyId && rawReply?.id === priorReplyId ? undefined : rawReply;
   const sameInput = last && last.input === input?.id && last.historyTurn === historyTurn;
-  const explicitTurn = event?.turnId ?? child?.start?.turnId;
-  const explicitRequest = event?.requestId ?? child?.start?.requestId;
   const staleHistoryForExplicitTurn = Boolean(
     explicitTurn && historyTurn && explicitTurn !== historyTurn,
   );
@@ -179,17 +201,27 @@ export function reviewOutput(
     state === 'failed'
       ? (detail?.lastFailure ?? detail?.session.lastFailure ?? event?.lastFailure)
       : undefined;
+  const nextTurnId =
+    explicitTurn ??
+    (distinctRequestFailure && historyTurn === last?.historyTurn
+      ? undefined
+      : (historyTurn ?? (sameInput ? last?.turnId : undefined)));
+  const reviewedTurns = rememberReviewedTurns(
+    last?.reviewedTurns,
+    last?.historyTurn,
+    last?.turnId,
+    historyTurn,
+    nextTurnId,
+  );
   const next = {
     state,
     reply: reply?.id,
     input: input?.id,
     historyTurn,
+    ...(turnCompletedAt && { turnCompletedAt }),
+    ...(reviewedTurns && { reviewedTurns }),
     updatedAt: detail?.session.updatedAt ?? '',
-    turnId:
-      explicitTurn ??
-      (distinctRequestFailure && historyTurn === last?.historyTurn
-        ? undefined
-        : (historyTurn ?? (sameInput ? last?.turnId : undefined))),
+    turnId: nextTurnId,
     requestId:
       explicitRequest ??
       (!staleHistoryForExplicitTurn && !explicitTurnConflictsLast && sameInput && !child?.start
@@ -197,7 +229,28 @@ export function reviewOutput(
         : undefined),
     ...(failure && { failure }),
   };
+  // In-flight dispatch mismatch guard (applies to round 1 `!last` as well as subsequent
+  // rounds across idle/failed/interrupted): a mismatched turnId or requestId event must
+  // never settle or consume `child.start`.
+  if (isMismatchedInFlightStart(child, event, detail, rawReply, priorReplyId)) return undefined;
   if (!last) return next;
+  // Monotonic turn guard: never allow an older historical turn, timestamp-less stale turn,
+  // or late `turn.completed(t-4)` while history stays at `t-35` to advance rounds or fire
+  // duplicate callbacks.
+  if (
+    state === 'idle' &&
+    isHistoricalTurnReplay(
+      detail,
+      latestTurn,
+      currentTurnId,
+      last,
+      child,
+      event,
+      options?.consumedInput,
+    )
+  ) {
+    return undefined;
+  }
   // Separate "new dispatch observed" from "new final answer persisted":
   // When a previous round already produced a final assistant reply (`priorReplyId`),
   // never advance rounds or replay the stale reply while the snapshot either:
@@ -206,6 +259,12 @@ export function reviewOutput(
   //   2. still ends at the exact previous `priorReplyId` under any real dispatch/history
   //      signal (requestId, re-arm, user input, or structured turn history).
   if (state === 'idle' && priorReplyId) {
+    if (
+      (!reply || next.reply === priorReplyId) &&
+      isProvenToolOnlyCompletion(detail, last, child, event, priorReplyId, options?.consumedInput)
+    ) {
+      return { ...next, reply: undefined };
+    }
     if (detail && !reply) return undefined;
     if (next.reply === priorReplyId) {
       const targetTurnId = event?.turnId ?? child?.start?.turnId;

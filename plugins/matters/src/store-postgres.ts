@@ -95,6 +95,7 @@ import {
   type MatterEventCursor,
 } from './store-event-cursor.ts';
 import {
+  countActiveGlobalMemoriesPostgres,
   deleteGlobalMemoryPostgres,
   getGlobalMemoryPostgres,
   getGlobalMemoryRevisionPostgres,
@@ -105,6 +106,7 @@ import {
   markSessionGlobalMemorySeenPostgres,
   upsertGlobalMemoryPostgres,
 } from './store-global-memory.ts';
+import { loadCompactDelegationsPostgres } from './store-compact-snapshot.ts';
 import type {
   GlobalMemoryEntry,
   GlobalMemorySyncState,
@@ -141,9 +143,11 @@ export class PostgresMattersStore
   implements MattersStoreLike
 {
   readonly memory: MatterMemoryStoreLike;
+  private readonly hasCustomMemoryStore: boolean;
 
   constructor(db: PluginPostgresDatabaseContext, customMemoryStore?: MatterMemoryStoreLike) {
     super(db);
+    this.hasCustomMemoryStore = customMemoryStore !== undefined;
     this.memory = customMemoryStore ?? new PostgresMatterMemoryStore(db, this.tables);
   }
 
@@ -1205,7 +1209,6 @@ export class PostgresMattersStore
 
   async workspaceSnapshot(): Promise<MatterWorkspaceSnapshot> {
     this.ensureOpen();
-    const activeGlobal = await this.listGlobalMemories();
     return {
       enabled: true,
       revision: this.rev,
@@ -1213,9 +1216,50 @@ export class PostgresMattersStore
       bindings: await this.listBindings(),
       delegations: await this.listDelegations(),
       memoryCounts: await this.memory.countByMatter(),
-      globalMemoryCount: activeGlobal.length,
+      globalMemoryCount: await countActiveGlobalMemoriesPostgres(this.db, this.tables),
       globalMemoryRevision: await this.getGlobalMemoryRevision(),
     };
+  }
+
+  async compactWorkspaceSnapshot(): Promise<MatterWorkspaceSnapshot> {
+    this.ensureOpen();
+    const snapshot = await this.db.transaction(async (tx) => {
+      await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const mattersRes = await tx.query<MatterRow>(
+        `SELECT * FROM ${this.tables.matters} ORDER BY ${MATTER_FIXED_ORDER_SQL}`,
+      );
+      const bindingsRes = await tx.query<BindingRow>(
+        `SELECT * FROM ${this.tables.sessions} ORDER BY updated_at DESC`,
+      );
+      const delegations = await loadCompactDelegationsPostgres(tx, this.tables);
+      const memoryCounts: Record<string, number> = {};
+      if (!this.hasCustomMemoryStore) {
+        const memCountsRes = await tx.query<{ matter_id: string; cnt: string | number }>(
+          `SELECT matter_id, COUNT(*) AS cnt FROM ${this.tables.memory} GROUP BY matter_id`,
+        );
+        for (const row of memCountsRes.rows) memoryCounts[row.matter_id] = Number(row.cnt);
+      }
+      const globalMemoryCount = await countActiveGlobalMemoriesPostgres(tx, this.tables);
+      const globalMemoryRevision = await getGlobalMemoryRevisionPostgres(tx, this.tables);
+      const bindings = bindingsRes.rows.map((row) => {
+        const b = mapBinding(row);
+        return b.lastDigest ? { ...b, lastDigest: '' } : b;
+      });
+      return {
+        enabled: true as const,
+        revision: this.rev,
+        matters: mattersRes.rows.map(mapMatter),
+        bindings,
+        delegations,
+        memoryCounts,
+        globalMemoryCount,
+        globalMemoryRevision,
+      };
+    });
+    if (this.hasCustomMemoryStore) {
+      snapshot.memoryCounts = await this.memory.countByMatter();
+    }
+    return snapshot;
   }
 
   async loadSettlementInputsForSessions(sessionIds: readonly string[]) {

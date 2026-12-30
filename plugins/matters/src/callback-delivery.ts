@@ -108,6 +108,16 @@ export function resolveAnchoredReviewReply(
   }
 
   if (!anchoredId) {
+    // When `childLast` explicitly recorded an `idle` round with no final assistant reply
+    // (e.g. a tool-only / commentary-only turn), use the persisted round summary directly
+    // and never scrape older turns from `detail`.
+    if (childLast?.state === 'idle' && delegation.lastSummary) {
+      return {
+        finalReply: undefined,
+        digest: delegation.lastSummary,
+        anchored: true,
+      };
+    }
     return {
       finalReply: detail ? fullReply(detail) : undefined,
       anchored: false,

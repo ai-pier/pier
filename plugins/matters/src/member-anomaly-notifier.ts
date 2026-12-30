@@ -14,6 +14,13 @@ import {
   formatMemberAnomalyBatchEnvelope,
   type MemberAnomalyKind,
 } from './member-anomaly-format.ts';
+import {
+  makeDebounceKey,
+  MemberAnomalyBuffers,
+  type PendingMemberAnomaly,
+  type ReadyMemberAnomaly,
+  type TrustedIdleContext,
+} from './member-anomaly-state.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 export {
@@ -24,44 +31,14 @@ export {
 } from './member-anomaly-format.ts';
 
 export const DEFAULT_MEMBER_ANOMALY_DEBOUNCE_MS = 10_000;
-const MAX_DEDUPE_ENTRIES = 2048;
-const MAX_DEFERRED_ENTRIES = 256;
-const MAX_IDLE_SEQ_ENTRIES = 2048;
 
 export interface MemberAnomalyNotifierOptions {
   debounceMs?: number;
   maxDedupeEntries?: number;
+  maxPendingEntries?: number;
   getActivity(sessionId: string): Activity | undefined;
   getCachedFailure?(sessionId: string): SessionTurnFailure | undefined;
   stopped(): boolean;
-}
-
-interface PendingMemberAnomaly {
-  matterId: string;
-  sessionId: string;
-  eventKind: MemberAnomalyKind;
-  turnId?: string;
-  requestId?: string;
-  lastFailure?: SessionTurnFailure;
-  observedAt: string;
-  coalescedCount: number;
-}
-
-interface ReadyMemberAnomaly {
-  entry: PendingMemberAnomaly;
-  matterTitle: string;
-  sessionTitle: string;
-  digest: string;
-  lastFailure?: SessionTurnFailure;
-}
-
-interface TrustedIdleContext {
-  sessionId: string;
-  idleSeq: number;
-}
-
-function makeDebounceKey(matterId: string, sessionId: string): string {
-  return `${matterId}\0${sessionId}`;
 }
 
 /**
@@ -73,23 +50,21 @@ function makeDebounceKey(matterId: string, sessionId: string): string {
  * - Zero cold-start replay: only invoked on live `engine.handleEvent`, never `handleTerminalReplayEvent`.
  * - Strict `(matterId, sessionId)` isolation across multi-matter bindings.
  * - Strict mutual exclusion with open delegations (`onlyOpen: true`).
- * - Post-catalog TOCTOU re-verification + coordinator catalog existence & non-archived checks.
+ * - Post-catalog & pre-send TOCTOU re-verification (detects mid-batch coordinator handovers).
  * - Coordinator-agnostic `(matterId, sessionId)` deferred queue + monotonic `idleSeqBySession` race guard.
- * - Per-coordinator batched single-message delivery to avoid back-to-back send self-preemption.
- * - Zero leaked timers, deferred entries, or late sends after `close()`.
+ * - Single-map coalesced debounce scheduler + synchronous single-flight lock (max concurrency = 1,
+ *   zero re-entrant deadlock when `onSupervisorIdle` arrives during `sendSystemMessage`).
+ * - Bounded capacities on all internal maps/queues; zero leaked timers or late sends after `close()`.
  */
 export class MemberAnomalyNotifier {
   private readonly store: MattersStoreLike;
   private readonly host: PierPluginServerHost;
   private readonly options: MemberAnomalyNotifierOptions;
   private readonly debounceMs: number;
-  private readonly maxDedupeEntries: number;
-  private readonly pending = new Map<string, PendingMemberAnomaly>();
-  private readonly timers = new Map<string, NodeJS.Timeout>();
-  private readonly deferred = new Map<string, PendingMemberAnomaly>();
-  private readonly idleSeqBySession = new Map<string, number>();
-  private readonly busyAfterIdleSeq = new Map<string, number>();
-  private readonly seenKeys = new Map<string, true>();
+  private readonly buffers: MemberAnomalyBuffers;
+  private flushTimer: NodeJS.Timeout | undefined;
+  private flushTimerDueAt: number | undefined;
+  private isFlushing = false;
   private closed = false;
 
   constructor(
@@ -101,99 +76,37 @@ export class MemberAnomalyNotifier {
     this.host = host;
     this.options = options;
     this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_MEMBER_ANOMALY_DEBOUNCE_MS);
-    this.maxDedupeEntries = Math.max(16, options.maxDedupeEntries ?? MAX_DEDUPE_ENTRIES);
+    this.buffers = new MemberAnomalyBuffers({
+      maxDedupeEntries: options.maxDedupeEntries,
+      maxPendingEntries: options.maxPendingEntries,
+    });
   }
 
   hasPendingTimers(): boolean {
-    return this.timers.size > 0;
+    return this.flushTimer !== undefined;
   }
 
   deferredCount(): number {
-    return this.deferred.size;
+    return this.buffers.deferred.size;
   }
 
   close(): void {
     this.closed = true;
-    for (const timer of this.timers.values()) {
-      clearTimeout(timer);
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+      this.flushTimerDueAt = undefined;
     }
-    this.timers.clear();
-    this.pending.clear();
-    this.deferred.clear();
-    this.idleSeqBySession.clear();
-    this.busyAfterIdleSeq.clear();
-    this.seenKeys.clear();
+    this.buffers.clear();
   }
 
   onSupervisorBusy(sessionId: string): void {
     if (this.isStopped() || !sessionId) return;
-    const seq = this.getIdleSeq(sessionId);
-    if (this.busyAfterIdleSeq.has(sessionId)) {
-      this.busyAfterIdleSeq.delete(sessionId);
-    } else if (this.busyAfterIdleSeq.size >= MAX_IDLE_SEQ_ENTRIES) {
-      const oldest = this.busyAfterIdleSeq.keys().next().value;
-      if (oldest !== undefined) this.busyAfterIdleSeq.delete(oldest);
-    }
-    this.busyAfterIdleSeq.set(sessionId, seq);
-  }
-
-  private hasBusySinceIdle(sessionId: string, idleSeq: number): boolean {
-    return (
-      this.getIdleSeq(sessionId) === idleSeq && this.busyAfterIdleSeq.get(sessionId) === idleSeq
-    );
+    this.buffers.markSupervisorBusy(sessionId);
   }
 
   private isStopped(): boolean {
     return this.closed || this.options.stopped();
-  }
-
-  private getIdleSeq(sessionId: string): number {
-    return this.idleSeqBySession.get(sessionId) ?? 0;
-  }
-
-  private bumpIdleSeq(sessionId: string): number {
-    const next = this.getIdleSeq(sessionId) + 1;
-    if (this.idleSeqBySession.has(sessionId)) {
-      this.idleSeqBySession.delete(sessionId);
-    } else if (this.idleSeqBySession.size >= MAX_IDLE_SEQ_ENTRIES) {
-      const oldest = this.idleSeqBySession.keys().next().value;
-      if (oldest !== undefined) this.idleSeqBySession.delete(oldest);
-    }
-    this.idleSeqBySession.set(sessionId, next);
-    return next;
-  }
-
-  private rememberDedupeKey(key: string): boolean {
-    if (this.seenKeys.has(key)) {
-      this.seenKeys.delete(key);
-      this.seenKeys.set(key, true);
-      return false;
-    }
-    if (this.seenKeys.size >= this.maxDedupeEntries) {
-      const oldest = this.seenKeys.keys().next().value;
-      if (oldest !== undefined) this.seenKeys.delete(oldest);
-    }
-    this.seenKeys.set(key, true);
-    return true;
-  }
-
-  private deferEntry(entry: PendingMemberAnomaly): void {
-    if (this.isStopped()) return;
-    const key = makeDebounceKey(entry.matterId, entry.sessionId);
-    const existing = this.deferred.get(key);
-    if (existing) {
-      this.deferred.delete(key);
-      this.deferred.set(key, {
-        ...entry,
-        coalescedCount: existing.coalescedCount + entry.coalescedCount,
-      });
-      return;
-    }
-    if (this.deferred.size >= MAX_DEFERRED_ENTRIES) {
-      const oldest = this.deferred.keys().next().value;
-      if (oldest !== undefined) this.deferred.delete(oldest);
-    }
-    this.deferred.set(key, entry);
   }
 
   private async resolveActiveCoordinator(
@@ -236,7 +149,6 @@ export class MemberAnomalyNotifier {
       if (!matter || matter.status !== 'active' || !matter.policy.autoWakeSupervisors) {
         continue;
       }
-      // Strict mutual exclusion with managed delegation callbacks in this exact (matterId, sessionId).
       const openDelegations = await this.store.listDelegations({
         matterId: binding.matterId,
         childSessionId: sessionId,
@@ -259,13 +171,13 @@ export class MemberAnomalyNotifier {
       const dedupeToken = event.turnId ?? event.requestId;
       if (dedupeToken) {
         const dedupeKey = `${binding.matterId}\0${sessionId}\0${eventKind}\0${dedupeToken}`;
-        if (!this.rememberDedupeKey(dedupeKey)) {
+        if (!this.buffers.rememberDedupeKey(dedupeKey)) {
           continue;
         }
       }
 
       const debounceKey = makeDebounceKey(binding.matterId, sessionId);
-      const existing = this.pending.get(debounceKey);
+      const existing = this.buffers.pending.get(debounceKey);
       const nextEntry: PendingMemberAnomaly = {
         matterId: binding.matterId,
         sessionId,
@@ -279,25 +191,55 @@ export class MemberAnomalyNotifier {
         observedAt: event.observedAt,
         coalescedCount: (existing?.coalescedCount ?? 0) + 1,
       };
-      this.pending.set(debounceKey, nextEntry);
-
-      if (!this.timers.has(debounceKey)) {
-        const timer = setTimeout(() => {
-          this.timers.delete(debounceKey);
-          void this.flushKey(debounceKey).catch((error) => {
-            if (!this.isStopped()) {
-              this.host.log('warn', 'pier.matters.member_anomaly_flush_failed', {
-                matterId: binding.matterId,
-                sessionId,
-                code: error instanceof PierError ? error.code : 'flush_failed',
-              });
-            }
-          });
-        }, this.debounceMs);
-        timer.unref();
-        this.timers.set(debounceKey, timer);
-      }
+      this.buffers.upsertPending(nextEntry, Date.now(), this.debounceMs);
+      this.scheduleNextFlush();
     }
+  }
+
+  private scheduleNextFlush(): void {
+    if (this.isStopped()) return;
+    const earliest = this.buffers.earliestPendingDueAt();
+    if (earliest === undefined) {
+      if (this.flushTimer !== undefined) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = undefined;
+        this.flushTimerDueAt = undefined;
+      }
+      return;
+    }
+    if (
+      this.flushTimer !== undefined &&
+      this.flushTimerDueAt !== undefined &&
+      this.flushTimerDueAt <= earliest
+    ) {
+      return;
+    }
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+    }
+    const delayMs = Math.max(0, earliest - Date.now());
+    this.flushTimerDueAt = earliest;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined;
+      this.flushTimerDueAt = undefined;
+      this.flushDueMatters();
+    }, delayMs);
+    this.flushTimer.unref();
+  }
+
+  private flushDueMatters(): void {
+    if (this.isStopped()) return;
+    const batch = this.buffers.drainDuePending(Date.now());
+    this.scheduleNextFlush();
+    if (batch.length === 0) return;
+    void this.enqueueDelivery(batch).catch((error) => {
+      if (!this.isStopped()) {
+        this.host.log('warn', 'pier.matters.member_anomaly_flush_failed', {
+          entryCount: batch.length,
+          code: error instanceof PierError ? error.code : 'flush_failed',
+        });
+      }
+    });
   }
 
   async onSupervisorIdle(idleSessionId: string): Promise<void> {
@@ -305,15 +247,15 @@ export class MemberAnomalyNotifier {
     if (isSupervisorBusy(this.options.getActivity(idleSessionId))) return;
     // Synchronously bump the monotonic idle sequence BEFORE any await so concurrent
     // in-flight catalog lookups immediately detect stale `busy` snapshots.
-    const idleSeq = this.bumpIdleSeq(idleSessionId);
-    this.busyAfterIdleSeq.delete(idleSessionId);
+    const idleSeq = this.buffers.bumpIdleSeq(idleSessionId);
+    this.buffers.busyAfterIdleSeq.delete(idleSessionId);
     await this.flushDeferredForSupervisor(idleSessionId, idleSeq);
   }
 
   private async flushDeferredForSupervisor(idleSessionId: string, idleSeq: number): Promise<void> {
-    if (this.isStopped() || this.deferred.size === 0) return;
+    if (this.isStopped() || this.buffers.deferred.size === 0) return;
     if (
-      this.hasBusySinceIdle(idleSessionId, idleSeq) ||
+      this.buffers.hasBusySinceIdle(idleSessionId, idleSeq) ||
       isSupervisorBusy(this.options.getActivity(idleSessionId))
     ) {
       return;
@@ -322,7 +264,7 @@ export class MemberAnomalyNotifier {
     const bindings = await this.store.sessionBindings(idleSessionId);
     if (this.isStopped()) return;
     if (
-      this.hasBusySinceIdle(idleSessionId, idleSeq) ||
+      this.buffers.hasBusySinceIdle(idleSessionId, idleSeq) ||
       isSupervisorBusy(this.options.getActivity(idleSessionId))
     ) {
       return;
@@ -335,44 +277,121 @@ export class MemberAnomalyNotifier {
     if (activeCoordinatorMatters.size === 0) return;
 
     const matched: PendingMemberAnomaly[] = [];
-    for (const [key, entry] of this.deferred) {
+    for (const [key, entry] of this.buffers.deferred) {
       if (!activeCoordinatorMatters.has(entry.matterId)) continue;
-      this.deferred.delete(key);
+      this.buffers.deferred.delete(key);
       matched.push(entry);
     }
     if (matched.length === 0) return;
-    await this.deliverEntries(matched, { sessionId: idleSessionId, idleSeq });
+    await this.enqueueDelivery(matched, { sessionId: idleSessionId, idleSeq });
   }
 
-  private async flushKey(debounceKey: string): Promise<void> {
-    if (this.isStopped()) return;
-    const entry = this.pending.get(debounceKey);
-    if (!entry) return;
-    this.pending.delete(debounceKey);
+  private enqueueDelivery(
+    entries: readonly PendingMemberAnomaly[],
+    trustedIdleSession?: TrustedIdleContext,
+  ): Promise<void> {
+    if (this.isStopped() || entries.length === 0) return Promise.resolve();
+    this.buffers.enqueue(entries, trustedIdleSession);
+    // Synchronous single-flight lock: if a flush is already active, enqueue and return
+    // immediately so re-entrant `onSupervisorIdle()` calls during `sendSystemMessage()`
+    // never deadlock waiting on the active flush; the outer `while` loop drains them next.
+    if (this.isFlushing) return Promise.resolve();
+    this.isFlushing = true;
+    return this.drainDeliveryQueue();
+  }
 
-    const priorDeferred = this.deferred.get(debounceKey);
-    if (priorDeferred) {
-      this.deferred.delete(debounceKey);
-      await this.deliverEntries([
-        {
-          ...entry,
-          coalescedCount: priorDeferred.coalescedCount + entry.coalescedCount,
-        },
-      ]);
-      return;
+  private async drainDeliveryQueue(): Promise<void> {
+    try {
+      while (!this.isStopped() && this.buffers.queuedEntries.size > 0) {
+        const batch = [...this.buffers.queuedEntries.values()];
+        this.buffers.queuedEntries.clear();
+        const trustedIdleBySession =
+          this.buffers.queuedTrustedIdle.size > 0
+            ? new Map(this.buffers.queuedTrustedIdle)
+            : undefined;
+        this.buffers.queuedTrustedIdle.clear();
+        await this.deliverEntries(batch, trustedIdleBySession);
+      }
+    } finally {
+      this.isFlushing = false;
     }
-    await this.deliverEntries([entry]);
+  }
+
+  /**
+   * Re-verifies every item in a coordinator bucket immediately before `sendSystemMessage()`
+   * so mid-batch coordinator handovers, delegation openings, or member closures never send
+   * to a demoted coordinator. Items whose active coordinator changed are re-queued cleanly.
+   */
+  private async reverifyCoordinatorBucket(
+    coordinatorSessionId: string,
+    readyItems: readonly ReadyMemberAnomaly[],
+  ): Promise<ReadyMemberAnomaly[]> {
+    const verified: ReadyMemberAnomaly[] = [];
+    const matterCache = new Map<string, Awaited<ReturnType<MattersStoreLike['getMatter']>>>();
+    const coordinatorByMatter = new Map<string, string | undefined>();
+    for (const item of readyItems) {
+      if (this.isStopped()) return [];
+      const { entry } = item;
+      const binding = await this.store.getBinding(entry.sessionId, entry.matterId);
+      if (this.isStopped()) return [];
+      if (
+        !binding ||
+        binding.role !== 'member' ||
+        binding.workState !== 'active' ||
+        binding.focused === false
+      ) {
+        continue;
+      }
+      let matter: Awaited<ReturnType<MattersStoreLike['getMatter']>>;
+      if (matterCache.has(entry.matterId)) {
+        matter = matterCache.get(entry.matterId);
+      } else {
+        matter = await this.store.getMatter(entry.matterId);
+        if (this.isStopped()) return [];
+        matterCache.set(entry.matterId, matter);
+      }
+      if (!matter || matter.status !== 'active' || !matter.policy.autoWakeSupervisors) {
+        continue;
+      }
+      const openDelegations = await this.store.listDelegations({
+        matterId: entry.matterId,
+        childSessionId: entry.sessionId,
+        onlyOpen: true,
+      });
+      if (this.isStopped()) return [];
+      if (openDelegations.length > 0) {
+        continue;
+      }
+      let liveCoordinatorId: string | undefined;
+      if (coordinatorByMatter.has(entry.matterId)) {
+        liveCoordinatorId = coordinatorByMatter.get(entry.matterId);
+      } else {
+        liveCoordinatorId = await this.resolveActiveCoordinator(entry.matterId, entry.sessionId);
+        if (this.isStopped()) return [];
+        coordinatorByMatter.set(entry.matterId, liveCoordinatorId);
+      }
+      if (liveCoordinatorId === entry.sessionId) {
+        liveCoordinatorId = await this.resolveActiveCoordinator(entry.matterId, entry.sessionId);
+        if (this.isStopped()) return [];
+      }
+      if (liveCoordinatorId !== coordinatorSessionId) {
+        if (liveCoordinatorId) {
+          this.buffers.enqueue([entry]);
+        }
+        continue;
+      }
+      verified.push(item);
+    }
+    return verified;
   }
 
   private async deliverEntries(
     entries: readonly PendingMemberAnomaly[],
-    trustedIdleSession?: TrustedIdleContext,
+    trustedIdleBySession?: ReadonlyMap<string, number>,
   ): Promise<void> {
     if (this.isStopped() || entries.length === 0) return;
 
-    // Capture monotonic idle sequence BEFORE awaiting catalog so an `onSupervisorIdle`
-    // arriving during `listSessions()` invalidates stale `busy` snapshots.
-    const idleSeqBeforeList = new Map(this.idleSeqBySession);
+    const idleSeqBeforeList = new Map(this.buffers.idleSeqBySession);
     let sessionsById: Map<string, Session>;
     try {
       const listed = await this.host.listSessions();
@@ -389,10 +408,8 @@ export class MemberAnomalyNotifier {
     }
     if (this.isStopped()) return;
 
-    // Perform ALL final eligibility & guard checks AFTER `await host.listSessions()`
-    // to eliminate TOCTOU races (member marked done/archived, delegation opened, matter closed,
-    // coordinator handed over, or coordinator missing/archived in catalog).
     const readyByCoordinator = new Map<string, ReadyMemberAnomaly[]>();
+    const matterCache = new Map<string, Awaited<ReturnType<MattersStoreLike['getMatter']>>>();
 
     for (const entry of entries) {
       if (this.isStopped()) return;
@@ -406,8 +423,14 @@ export class MemberAnomalyNotifier {
       ) {
         continue;
       }
-      const matter = await this.store.getMatter(entry.matterId);
-      if (this.isStopped()) return;
+      let matter: Awaited<ReturnType<MattersStoreLike['getMatter']>>;
+      if (matterCache.has(entry.matterId)) {
+        matter = matterCache.get(entry.matterId);
+      } else {
+        matter = await this.store.getMatter(entry.matterId);
+        if (this.isStopped()) return;
+        matterCache.set(entry.matterId, matter);
+      }
       if (!matter || matter.status !== 'active' || !matter.policy.autoWakeSupervisors) {
         continue;
       }
@@ -446,20 +469,21 @@ export class MemberAnomalyNotifier {
       }
 
       const seqBefore = idleSeqBeforeList.get(coordinatorSessionId) ?? 0;
-      const currentIdleSeq = this.getIdleSeq(coordinatorSessionId);
+      const currentIdleSeq = this.buffers.getIdleSeq(coordinatorSessionId);
       const idleArrivedDuringList = currentIdleSeq !== seqBefore;
-      const matchesTrustedIdle =
-        trustedIdleSession !== undefined &&
-        trustedIdleSession.sessionId === coordinatorSessionId &&
-        currentIdleSeq >= trustedIdleSession.idleSeq;
-      const busySinceLatestIdle = this.hasBusySinceIdle(coordinatorSessionId, currentIdleSeq);
+      const trustedIdleSeq = trustedIdleBySession?.get(coordinatorSessionId);
+      const matchesTrustedIdle = trustedIdleSeq !== undefined && currentIdleSeq >= trustedIdleSeq;
+      const busySinceLatestIdle = this.buffers.hasBusySinceIdle(
+        coordinatorSessionId,
+        currentIdleSeq,
+      );
       const cachedActivity = this.options.getActivity(coordinatorSessionId);
       const trustLiveIdle = (matchesTrustedIdle || idleArrivedDuringList) && !busySinceLatestIdle;
       const supervisorBusy = trustLiveIdle
         ? isSupervisorBusy(cachedActivity)
         : isSupervisorBusy(cachedActivity) || isSupervisorBusy(liveCoordinator.activity);
       if (supervisorBusy) {
-        this.deferEntry(entry);
+        this.buffers.deferEntry(entry);
         continue;
       }
 
@@ -491,12 +515,12 @@ export class MemberAnomalyNotifier {
 
     if (this.isStopped() || readyByCoordinator.size === 0) return;
 
-    // Coalesce all ready items for the same coordinator into a single `<pier-matter-events>`
-    // delivery so back-to-back sends never self-preempt.
-    for (const [coordinatorSessionId, readyItems] of readyByCoordinator) {
+    for (const [coordinatorSessionId, rawItems] of readyByCoordinator) {
       if (this.isStopped()) return;
+      const readyItems = await this.reverifyCoordinatorBucket(coordinatorSessionId, rawItems);
+      if (this.isStopped() || readyItems.length === 0) continue;
       if (isSupervisorBusy(this.options.getActivity(coordinatorSessionId))) {
-        for (const item of readyItems) this.deferEntry(item.entry);
+        for (const item of readyItems) this.buffers.deferEntry(item.entry);
         continue;
       }
 
@@ -513,7 +537,7 @@ export class MemberAnomalyNotifier {
         })),
       );
       const requestId = randomUUID();
-      const seqBeforeSend = this.getIdleSeq(coordinatorSessionId);
+      const seqBeforeSend = this.buffers.getIdleSeq(coordinatorSessionId);
       try {
         await this.host.sendSystemMessage(coordinatorSessionId, text, requestId);
         if (this.isStopped()) return;
@@ -534,14 +558,11 @@ export class MemberAnomalyNotifier {
           code,
         });
         if (isTransientCallbackFailure(code)) {
-          for (const item of readyItems) this.deferEntry(item.entry);
-          // If the coordinator became idle while this transient rejection was in flight,
-          // schedule an immediate microtask re-check carrying that observed idleSeq so
-          // stale `running` catalog snapshots cannot re-strand entries in `deferred`.
-          const retryIdleSeq = this.getIdleSeq(coordinatorSessionId);
+          for (const item of readyItems) this.buffers.deferEntry(item.entry);
+          const retryIdleSeq = this.buffers.getIdleSeq(coordinatorSessionId);
           if (
             retryIdleSeq !== seqBeforeSend &&
-            !this.hasBusySinceIdle(coordinatorSessionId, retryIdleSeq) &&
+            !this.buffers.hasBusySinceIdle(coordinatorSessionId, retryIdleSeq) &&
             !isSupervisorBusy(this.options.getActivity(coordinatorSessionId))
           ) {
             queueMicrotask(() => {

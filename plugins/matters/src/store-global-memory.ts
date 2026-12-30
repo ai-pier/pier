@@ -107,6 +107,7 @@ export function mapGlobalMemorySyncRow(row: GlobalMemorySyncRow): GlobalMemorySy
 }
 
 export {
+  countActiveGlobalMemoriesSqlite,
   deleteGlobalMemorySqlite,
   ensureGlobalMemoryTablesSqlite,
   getGlobalMemoryRevisionSqlite,
@@ -119,6 +120,7 @@ export {
   upsertGlobalMemorySqlite,
 } from './store-global-memory-sqlite.ts';
 export {
+  countActiveGlobalMemoriesPostgres,
   deleteGlobalMemoryPostgres,
   getGlobalMemoryPostgres,
   getGlobalMemoryRevisionPostgres,
