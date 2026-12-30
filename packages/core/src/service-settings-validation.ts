@@ -20,13 +20,14 @@ export interface NativeReplySettingsValidationInput {
  * Fail-closed validation for explicit `effort` and `serviceTier` on native
  * Create / Send / Fork paths against the originating adapter's authoritative
  * model catalog before any native session creation or turn side effect.
+ * Returns normalized settings (e.g. canonicalizing effort casing to the catalog id).
  */
 export async function assertNativeReplySettingsAllowed(
   input: NativeReplySettingsValidationInput,
-): Promise<void> {
+): Promise<ReplySettings | undefined> {
   const { adapter, kind, settings, provider, cwd, nativeId } = input;
-  if (!settings?.effort && !settings?.serviceTier) return;
-  if (provider && provider !== nativeProviderId) return;
+  if (!settings?.effort && !settings?.serviceTier) return settings;
+  if (provider && provider !== nativeProviderId) return settings;
 
   const loadCatalog =
     kind === 'create'
@@ -61,8 +62,15 @@ export async function assertNativeReplySettingsAllowed(
     );
   }
   const catalog = await loadCatalog();
-  if (settings.effort) assertEffortAllowedInCatalog(catalog, settings);
-  if (settings.serviceTier) assertServiceTierAllowedInCatalog(catalog, settings);
+  let next = settings;
+  if (next.effort) {
+    const canonicalEffort = assertEffortAllowedInCatalog(catalog, next);
+    if (canonicalEffort && canonicalEffort !== next.effort) {
+      next = { ...next, effort: canonicalEffort };
+    }
+  }
+  if (next.serviceTier) assertServiceTierAllowedInCatalog(catalog, next);
+  return next;
 }
 
 /**

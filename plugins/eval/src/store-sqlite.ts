@@ -350,7 +350,11 @@ export class EvalStore {
         this.db.exec('COMMIT');
         return undefined;
       }
-      if (existing.status === 'queued' || existing.status === 'running') {
+      if (
+        existing.status === 'queued' ||
+        existing.status === 'running' ||
+        existing.status === 'cancelled'
+      ) {
         this.db
           .prepare(
             `UPDATE eval_units
@@ -366,7 +370,7 @@ export class EvalStore {
              SET status = 'cancelled',
                  halt_reason = COALESCE(halt_reason, ?),
                  finished_at = COALESCE(finished_at, ?)
-             WHERE id = ? AND status IN ('queued', 'running')`,
+             WHERE id = ? AND status IN ('queued', 'running', 'cancelled')`,
           )
           .run(haltReason, finishedAt, runId);
         this.recomputeRunCounters(runId);
@@ -455,7 +459,14 @@ export class EvalStore {
 
   markInterruptedRunsRecovered(nowIso: string): number {
     const active = this.db
-      .prepare("SELECT id FROM eval_runs WHERE status IN ('queued', 'running')")
+      .prepare(
+        `SELECT id FROM eval_runs
+         WHERE status IN ('queued', 'running')
+            OR (status = 'cancelled' AND EXISTS (
+              SELECT 1 FROM eval_units u
+              WHERE u.run_id = eval_runs.id AND u.status IN ('pending', 'running')
+            ))`,
+      )
       .all() as unknown as Array<{ id: string }>;
     if (active.length === 0) return 0;
     this.db.exec('BEGIN IMMEDIATE');

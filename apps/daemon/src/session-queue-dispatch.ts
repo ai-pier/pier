@@ -275,6 +275,15 @@ export async function dispatchQueuedRow(
       receipt = remoteResult.receipt;
       executedNewSend =
         remoteResult.dispatched !== undefined ? remoteResult.dispatched : !existedRemoteBefore;
+      if (!payload.settings?.permissionMode && remoteResult.appliedPermission) {
+        await deps.journal.rememberSessionPermissionMode(
+          sessionId,
+          remoteResult.appliedPermission,
+          {
+            expectedRevision: enforced.permissionRevision,
+          },
+        );
+      }
     } else {
       const preparedImages = payload.images?.length
         ? await prepareReplyImages(payload.images)

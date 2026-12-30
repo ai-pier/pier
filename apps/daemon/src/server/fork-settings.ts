@@ -1,5 +1,6 @@
 import {
   PierError,
+  assertEffortAllowedInCatalog,
   assertServiceTierAllowedInCatalog,
   findReplyModel,
   isPermissionModeWithinCeiling,
@@ -216,6 +217,7 @@ function sanitizeNativeModelAndEffort(
   settings: ReplySettings,
   allowModelFallback: boolean,
   allowInheritedTierStrip = false,
+  allowInheritedEffortStrip = false,
 ): ReplySettings | undefined {
   let next: ReplySettings | undefined = settings;
   if (allowModelFallback && next.model && catalog.models.length > 0) {
@@ -224,20 +226,34 @@ function sanitizeNativeModelAndEffort(
     }
   }
   const activeModelId =
-    next?.model ?? catalog.current?.model ?? catalog.models.find((m) => m.isDefault)?.id;
+    next?.model ??
+    catalog.current?.model ??
+    catalog.models.find((m) => m.isDefault)?.id ??
+    (catalog.models.length === 1 ? catalog.models[0]?.id : undefined);
   const activeModel =
     catalog.models.length > 0 ? findReplyModel(catalog.models, activeModelId) : undefined;
   if (next?.effort) {
-    if (catalog.controls?.effort === false) {
-      next = stripEffortSetting(next);
-    } else if (activeModel) {
-      const normalizedEffort = normalizeReplyEffortId(next.effort);
-      if (normalizedEffort && activeModel.efforts.some((entry) => entry.id === normalizedEffort)) {
-        next = normalizedEffort === next.effort ? next : { ...next, effort: normalizedEffort };
-      } else if (activeModel.defaultEffort) {
-        next = { ...next, effort: activeModel.defaultEffort };
-      } else {
+    if (allowInheritedEffortStrip) {
+      if (catalog.controls?.effort === false) {
         next = stripEffortSetting(next);
+      } else if (activeModel) {
+        const normalizedEffort = normalizeReplyEffortId(next.effort);
+        const efforts = Array.isArray(activeModel.efforts) ? activeModel.efforts : [];
+        const matched = normalizedEffort
+          ? efforts.find((entry) => entry.id.toLowerCase() === normalizedEffort.toLowerCase())
+          : undefined;
+        if (matched) {
+          next = matched.id === next.effort ? next : { ...next, effort: matched.id };
+        } else if (activeModel.defaultEffort) {
+          next = { ...next, effort: activeModel.defaultEffort };
+        } else {
+          next = stripEffortSetting(next);
+        }
+      }
+    } else {
+      const canonicalEffort = assertEffortAllowedInCatalog(catalog, next);
+      if (canonicalEffort && canonicalEffort !== next.effort) {
+        next = { ...next, effort: canonicalEffort };
       }
     }
   }
@@ -273,6 +289,13 @@ export async function sanitizeForkModelAndEffort(input: {
   sourceProviderId: string;
   sourceModel?: string;
   /**
+   * True when `settings.effort` was explicitly supplied by the caller
+   * (defaults to `input.settings?.effort !== undefined`). Only non-explicit
+   * inherited efforts may be downgraded/stripped across runtimes/providers;
+   * explicit caller efforts must fail closed with 409 when unsupported.
+   */
+  explicitEffort?: boolean;
+  /**
    * True when `settings.serviceTier` was explicitly supplied by the caller
    * (defaults to `input.settings?.serviceTier !== undefined`). Only non-explicit
    * inherited tiers may be stripped across runtimes/providers; explicit tiers
@@ -303,6 +326,8 @@ export async function sanitizeForkModelAndEffort(input: {
 
   const switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
   const allowModelFallback = crossRuntime || switchedProvider;
+  const explicitEffort = input.explicitEffort ?? effective.effort !== undefined;
+  const inheritedEffort = Boolean(allowModelFallback && effective.effort && !explicitEffort);
   const explicitServiceTier = input.explicitServiceTier ?? effective.serviceTier !== undefined;
   const inheritedServiceTier = Boolean(
     allowModelFallback && effective.serviceTier && !explicitServiceTier,
@@ -311,6 +336,15 @@ export async function sanitizeForkModelAndEffort(input: {
   if (targetProviderId === nativeProviderId) {
     const targetRuntime = service.runtimeSources().find((rt) => rt.id === targetAgent);
     if (crossRuntime && targetRuntime && targetRuntime.canListModels !== true) {
+      if (effective.effort && !inheritedEffort) {
+        throw new PierError(
+          'reply_settings_invalid',
+          '目标运行时不支持设置思考深度。',
+          409,
+          undefined,
+          { reason: 'effort', fields: ['effort'], requested: effective },
+        );
+      }
       if (effective.serviceTier && !inheritedServiceTier) {
         throw new PierError(
           'reply_settings_unavailable',
@@ -343,6 +377,9 @@ export async function sanitizeForkModelAndEffort(input: {
             );
       }
       if (code === 'reply_settings_unavailable') {
+        if (effective.effort && !inheritedEffort) {
+          throw error;
+        }
         return stripModelAndEffort(effective);
       }
       onWarn?.(code);
@@ -362,6 +399,7 @@ export async function sanitizeForkModelAndEffort(input: {
       effective,
       allowModelFallback,
       inheritedServiceTier,
+      inheritedEffort,
     );
   }
 
@@ -532,6 +570,7 @@ export async function prepareNodeCreateSettings(input: {
       targetProviderId,
       targetCwd: effectiveCwd,
       crossRuntime: true,
+      explicitEffort: false,
       settings: effectiveSettings,
     });
   }

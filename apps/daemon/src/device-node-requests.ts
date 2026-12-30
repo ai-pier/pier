@@ -341,7 +341,10 @@ export function registerDeviceSessionHandlers(
         p.requestId,
         async () => {
           await node.journal.savePendingOperationSecurity(p.requestId, {
-            permissionMode: effectiveSettings?.permissionMode,
+            ...(effectiveSettings?.permissionMode && {
+              permissionMode: effectiveSettings.permissionMode,
+              persistPermission: true,
+            }),
             maxPermissionMode: effectiveMaxMode,
             sessionCreated: {
               agent: prepared.agent,

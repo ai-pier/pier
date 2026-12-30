@@ -1,5 +1,6 @@
 import { attachmentLimits } from '@ai-pier/core';
 import type { DraftAttachment } from './draft-attachments.ts';
+import type { StorageLike } from './draft-storage.ts';
 
 export interface StoredFailedDraftAttachment {
   item: DraftAttachment;
@@ -15,18 +16,29 @@ interface SerializedFailedDraftAttachment {
 }
 
 const STORAGE_KEY = 'ai-pier:failed-draft-attachments:v1';
-const MAX_SCOPES = 64;
+export const FAILED_DRAFT_ATTACHMENTS_MAX_SCOPES = 64;
 
 const memoryStore = new Map<string, Map<string, StoredFailedDraftAttachment>>();
 
-function readSessionStorageMap(): Record<string, SerializedFailedDraftAttachment[]> {
-  if (typeof window === 'undefined' || !window.sessionStorage) return {};
+function safeSessionStorage(): StorageLike | null {
   try {
-    const raw = window.sessionStorage.getItem(STORAGE_KEY);
-    if (!raw) return {};
+    if (typeof window === 'undefined') return null;
+    return window.sessionStorage ?? null;
+  } catch (err) {
+    console.debug('[ai-pier] sessionStorage unavailable for failed draft attachments:', err);
+    return null;
+  }
+}
+
+function readSessionStorageMap(): Map<string, SerializedFailedDraftAttachment[]> {
+  const result = new Map<string, SerializedFailedDraftAttachment[]>();
+  const storage = safeSessionStorage();
+  if (!storage) return result;
+  try {
+    const raw = storage.getItem(STORAGE_KEY);
+    if (!raw) return result;
     const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, SerializedFailedDraftAttachment[]> = {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return result;
     for (const [scopeKey, entries] of Object.entries(parsed as Record<string, unknown>)) {
       if (!Array.isArray(entries)) continue;
       const valid = entries.filter((entry): entry is SerializedFailedDraftAttachment => {
@@ -45,47 +57,52 @@ function readSessionStorageMap(): Record<string, SerializedFailedDraftAttachment
         );
       });
       if (valid.length > 0) {
-        out[scopeKey] = valid.slice(-attachmentLimits.maxFilesPerMessage);
+        result.set(scopeKey, valid.slice(-attachmentLimits.maxFilesPerMessage));
       }
     }
-    return out;
-  } catch {
-    return {};
+    return result;
+  } catch (err) {
+    console.warn('[ai-pier] Failed to read failed draft attachments from sessionStorage:', err);
+    return result;
   }
 }
 
-function writeSessionStorageMap(data: Record<string, SerializedFailedDraftAttachment[]>): void {
-  if (typeof window === 'undefined' || !window.sessionStorage) return;
+function trimMapLru<V>(map: Map<string, V>): string[] {
+  const evicted: string[] = [];
+  while (map.size > FAILED_DRAFT_ATTACHMENTS_MAX_SCOPES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+    evicted.push(oldest);
+  }
+  return evicted;
+}
+
+function writeSessionStorageMap(data: Map<string, SerializedFailedDraftAttachment[]>): void {
+  const storage = safeSessionStorage();
+  if (!storage) return;
   try {
-    const keys = Object.keys(data);
-    if (keys.length === 0) {
-      window.sessionStorage.removeItem(STORAGE_KEY);
-      return;
-    }
-    const trimmed: Record<string, SerializedFailedDraftAttachment[]> = {};
-    for (const key of keys.slice(-MAX_SCOPES)) {
-      if (data[key]?.length) {
-        trimmed[key] = data[key].slice(-attachmentLimits.maxFilesPerMessage);
+    const trimmed = new Map<string, SerializedFailedDraftAttachment[]>();
+    for (const [key, list] of data) {
+      if (list.length > 0) {
+        trimmed.set(key, list.slice(-attachmentLimits.maxFilesPerMessage));
       }
     }
-    if (Object.keys(trimmed).length === 0) {
-      window.sessionStorage.removeItem(STORAGE_KEY);
+    trimMapLru(trimmed);
+    if (trimmed.size === 0) {
+      storage.removeItem(STORAGE_KEY);
     } else {
-      window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
+      storage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(trimmed)));
     }
   } catch (err) {
     console.warn('[ai-pier] Failed to persist failed draft attachments:', err);
   }
 }
 
-function touchScopeLru(scopeKey: string, map: Map<string, StoredFailedDraftAttachment>): void {
-  memoryStore.delete(scopeKey);
-  memoryStore.set(scopeKey, map);
-  while (memoryStore.size > MAX_SCOPES) {
-    const oldest = memoryStore.keys().next().value;
-    if (oldest === undefined) break;
-    memoryStore.delete(oldest);
-  }
+function touchLruEntry<V>(map: Map<string, V>, key: string, value: V): string[] {
+  map.delete(key);
+  map.set(key, value);
+  return trimMapLru(map);
 }
 
 /**
@@ -94,7 +111,7 @@ function touchScopeLru(scopeKey: string, map: Map<string, StoredFailedDraftAttac
  */
 export function loadFailedDraftAttachments(scopeKey: string): StoredFailedDraftAttachment[] {
   const inMemory = memoryStore.get(scopeKey);
-  const stored = readSessionStorageMap()[scopeKey] ?? [];
+  const stored = readSessionStorageMap().get(scopeKey) ?? [];
   const merged = new Map<string, StoredFailedDraftAttachment>();
 
   for (const entry of stored) {
@@ -126,6 +143,7 @@ export function loadFailedDraftAttachments(scopeKey: string): StoredFailedDraftA
  * Persist a failed attachment entry for its composer scope so switching sessions
  * (S -> T -> S) or reloading preserves the file name, error reason, and retry handle
  * without ever contaminating ready attachments or send payloads.
+ * Memory and sessionStorage share the exact same LRU recency order and eviction set.
  */
 export function saveFailedDraftAttachment(
   scopeKey: string,
@@ -140,6 +158,20 @@ export function saveFailedDraftAttachment(
     status: 'error',
     error: item.error ?? '',
   };
+
+  // Update persisted LRU map first (single source of truth for recency order).
+  const persisted = readSessionStorageMap();
+  const nextList = (persisted.get(scopeKey) ?? []).filter((entry) => entry.key !== item.key);
+  nextList.push({
+    key: errorItem.key,
+    name: errorItem.name,
+    size: errorItem.size,
+    mediaType: errorItem.mediaType,
+    error: errorItem.error ?? '',
+  });
+  const boundedList = nextList.slice(-attachmentLimits.maxFilesPerMessage);
+  const evictedFromStorage = touchLruEntry(persisted, scopeKey, boundedList);
+
   let scopeMap = memoryStore.get(scopeKey);
   if (!scopeMap) {
     scopeMap = new Map();
@@ -150,18 +182,15 @@ export function saveFailedDraftAttachment(
     if (oldest === undefined) break;
     scopeMap.delete(oldest);
   }
-  touchScopeLru(scopeKey, scopeMap);
+  const evictedFromMemory = touchLruEntry(memoryStore, scopeKey, scopeMap);
 
-  const persisted = readSessionStorageMap();
-  const nextList = (persisted[scopeKey] ?? []).filter((entry) => entry.key !== item.key);
-  nextList.push({
-    key: errorItem.key,
-    name: errorItem.name,
-    size: errorItem.size,
-    mediaType: errorItem.mediaType,
-    error: errorItem.error ?? '',
-  });
-  persisted[scopeKey] = nextList.slice(-attachmentLimits.maxFilesPerMessage);
+  // Keep memory and storage eviction sets strictly synchronized so merged scopes never exceed cap.
+  for (const evictedScope of evictedFromStorage) {
+    memoryStore.delete(evictedScope);
+  }
+  for (const evictedScope of evictedFromMemory) {
+    persisted.delete(evictedScope);
+  }
   writeSessionStorageMap(persisted);
 }
 
@@ -172,13 +201,13 @@ export function removeFailedDraftAttachment(scopeKey: string, key: string): void
     if (scopeMap.size === 0) memoryStore.delete(scopeKey);
   }
   const persisted = readSessionStorageMap();
-  const current = persisted[scopeKey];
+  const current = persisted.get(scopeKey);
   if (!current) return;
   const next = current.filter((entry) => entry.key !== key);
   if (next.length === 0) {
-    delete persisted[scopeKey];
+    persisted.delete(scopeKey);
   } else {
-    persisted[scopeKey] = next;
+    touchLruEntry(persisted, scopeKey, next);
   }
   writeSessionStorageMap(persisted);
 }
@@ -186,18 +215,18 @@ export function removeFailedDraftAttachment(scopeKey: string, key: string): void
 export function clearFailedDraftAttachments(scopeKey: string): void {
   memoryStore.delete(scopeKey);
   const persisted = readSessionStorageMap();
-  if (!(scopeKey in persisted)) return;
-  delete persisted[scopeKey];
+  if (!persisted.has(scopeKey)) return;
+  persisted.delete(scopeKey);
   writeSessionStorageMap(persisted);
 }
 
 export function resetFailedDraftAttachmentsForTests(): void {
   memoryStore.clear();
-  if (typeof window !== 'undefined' && window.sessionStorage) {
-    try {
-      window.sessionStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // Ignore storage access errors in restricted test environments.
-    }
+  const storage = safeSessionStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(STORAGE_KEY);
+  } catch (err) {
+    console.debug('[ai-pier] Failed to clear failed draft attachments during test reset:', err);
   }
 }

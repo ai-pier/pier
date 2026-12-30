@@ -104,7 +104,7 @@ export async function executeCrossRuntimeFork(input: {
     // Persist lineage + security before the RPC so a delivery_unknown
     // reconciliation still drives idempotent inheritance on the center.
     await journal.savePendingOperationSecurity(requestId, {
-      permissionMode,
+      ...(permissionMode && { permissionMode, persistPermission: true }),
       maxPermissionMode: effectiveMaxPermissionMode,
       isolation,
       sessionCreated: lineageMeta,

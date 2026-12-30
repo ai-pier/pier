@@ -82,6 +82,37 @@ export async function migrateDirectoryPostgresV14(
   );
 }
 
+export async function migrateDirectoryIdempotencyPostgresV27(
+  tx: PluginSqlExecutor,
+  tables: PostgresMattersTables,
+): Promise<void> {
+  const applied = await tx.query(
+    `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 27`,
+  );
+  if (applied.rows.length) return;
+  await tx.query(
+    `ALTER TABLE ${tables.directoryCalls} ADD COLUMN IF NOT EXISTS request_fingerprint TEXT`,
+  );
+  await tx.query(
+    `DELETE FROM ${tables.directoryCalls} a
+     USING ${tables.directoryCalls} b
+     WHERE a.request_id = b.request_id
+       AND (
+         (CASE WHEN b.status = 'sent' THEN 0 ELSE 1 END, b.created_at, b.id)
+         < (CASE WHEN a.status = 'sent' THEN 0 ELSE 1 END, a.created_at, a.id)
+       )`,
+  );
+  await tx.query(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_matter_dir_calls_request_id_unique
+     ON ${tables.directoryCalls}(request_id)`,
+  );
+  await tx.query(
+    `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+     VALUES ('matters', 27, '027_matters_directory_call_idempotency')
+     ON CONFLICT (plugin_id, version) DO NOTHING`,
+  );
+}
+
 export async function listExternalCoordinatorsPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresMattersTables,
@@ -199,8 +230,9 @@ export async function recordDirectoryCallPostgres(
   const createdAt = input.createdAt ?? new Date().toISOString();
   const res = await db.query<DirectoryCallRow>(
     `INSERT INTO ${tables.directoryCalls}
-      (id, directory_id, directory_name, from_session_id, target_session_id, request_id, relay_round, reply_mode, status, error_code, message_preview, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      (id, directory_id, directory_name, from_session_id, target_session_id, request_id, relay_round, reply_mode, status, error_code, message_preview, request_fingerprint, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+     ON CONFLICT (request_id) DO NOTHING
      RETURNING *`,
     [
       id,
@@ -214,10 +246,23 @@ export async function recordDirectoryCallPostgres(
       input.status,
       input.errorCode ?? null,
       input.messagePreview,
+      input.requestFingerprint ?? null,
       createdAt,
     ],
   );
-  return mapDirectoryCall(res.rows[0]!);
+  if (res.rows[0]) return mapDirectoryCall(res.rows[0]);
+
+  const existing = await getDirectoryCallByRequestIdPostgres(db, tables, input.requestId);
+  if (
+    existing &&
+    input.status === 'sent' &&
+    existing.status === 'sent' &&
+    input.requestFingerprint !== undefined &&
+    existing.requestFingerprint === input.requestFingerprint
+  ) {
+    return existing;
+  }
+  throw new PierError('request_conflict', '该请求标识已用于不同的对外主控呼叫参数。', 409);
 }
 
 export async function getDirectoryCallByRequestIdPostgres(

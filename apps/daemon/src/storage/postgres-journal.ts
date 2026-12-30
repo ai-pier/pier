@@ -332,7 +332,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
       if (!pending.rows.length) return false;
       const meta = parsePendingSecurity(pending.rows[0].value);
       if (meta.maxPermissionMode) await this.lockPermission(tx, sessionId, meta.maxPermissionMode);
-      if (meta.permissionMode)
+      if (meta.permissionMode && meta.persistPermission === true)
         await this.rememberPermission(
           tx,
           sessionId,
@@ -450,7 +450,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         if (outcome.state === 'completed') {
           if (session && meta.maxPermissionMode)
             await this.lockPermission(tx, session, meta.maxPermissionMode);
-          if (meta.permissionMode)
+          if (meta.permissionMode && meta.persistPermission === true)
             await this.rememberPermission(
               tx,
               session ?? send.rows[0].session,

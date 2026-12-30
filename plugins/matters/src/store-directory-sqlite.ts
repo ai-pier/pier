@@ -52,11 +52,29 @@ export function ensureDirectoryTablesSqlite(db: DatabaseSync): void {
       status TEXT NOT NULL CHECK(status IN ('sent','blocked_loop','failed')),
       error_code TEXT,
       message_preview TEXT NOT NULL DEFAULT '',
+      request_fingerprint TEXT,
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_matter_dir_calls_dir_created ON matter_directory_calls(directory_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_matter_dir_calls_pair_created ON matter_directory_calls(from_session_id, target_session_id, created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_matter_dir_calls_request_id ON matter_directory_calls(request_id);
+    DROP INDEX IF EXISTS idx_matter_dir_calls_request_id;
+  `);
+  const cols = db.prepare('PRAGMA table_info(matter_directory_calls)').all() as Array<{
+    name?: string;
+  }>;
+  if (!cols.some((col) => col.name === 'request_fingerprint')) {
+    db.exec('ALTER TABLE matter_directory_calls ADD COLUMN request_fingerprint TEXT');
+  }
+  // Remove any legacy duplicate request_id rows (preferring the earliest 'sent' row)
+  // before enforcing database-level request_id uniqueness.
+  db.exec(`
+    DELETE FROM matter_directory_calls
+    WHERE rowid NOT IN (
+      SELECT MIN(rowid) FROM matter_directory_calls
+      GROUP BY request_id
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_matter_dir_calls_request_id_unique
+      ON matter_directory_calls(request_id);
   `);
 }
 
@@ -172,8 +190,9 @@ export function recordDirectoryCallSqlite(
   const row = db
     .prepare(
       `INSERT INTO matter_directory_calls
-        (id, directory_id, directory_name, from_session_id, target_session_id, request_id, relay_round, reply_mode, status, error_code, message_preview, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, directory_id, directory_name, from_session_id, target_session_id, request_id, relay_round, reply_mode, status, error_code, message_preview, request_fingerprint, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(request_id) DO NOTHING
        RETURNING *`,
     )
     .get(
@@ -188,9 +207,22 @@ export function recordDirectoryCallSqlite(
       input.status,
       input.errorCode ?? null,
       input.messagePreview,
+      input.requestFingerprint ?? null,
       createdAt,
-    ) as DirectoryCallRow;
-  return mapDirectoryCall(row);
+    ) as DirectoryCallRow | undefined;
+  if (row) return mapDirectoryCall(row);
+
+  const existing = getDirectoryCallByRequestIdSqlite(db, input.requestId);
+  if (
+    existing &&
+    input.status === 'sent' &&
+    existing.status === 'sent' &&
+    input.requestFingerprint !== undefined &&
+    existing.requestFingerprint === input.requestFingerprint
+  ) {
+    return existing;
+  }
+  throw new PierError('request_conflict', '该请求标识已用于不同的对外主控呼叫参数。', 409);
 }
 
 export function getDirectoryCallByRequestIdSqlite(

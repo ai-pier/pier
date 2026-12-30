@@ -142,6 +142,69 @@ test('QA3-D004: preview HTTP sessionRegistry stays strictly bounded by maxSessio
     const delRemainingBody = delRemaining.json() as { deleted: boolean; activeSessions: number };
     assert.equal(delRemainingBody.deleted, true);
     assert.equal(delRemainingBody.activeSessions, 0);
+
+    // 2. Concurrent 5 POSTs via Promise.all must keep BOTH engine and HTTP registry strictly <= maxSessions=2.
+    const concurrentResponses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        api.inject({
+          method: 'POST',
+          url: '/plugins/preview/sessions',
+          payload: { url: targetUrl, mode: 'sandbox' },
+        }),
+      ),
+    );
+    const concurrentIds = concurrentResponses.map((r) => {
+      assert.equal(r.statusCode, 200);
+      return (r.json() as { id: string }).id;
+    });
+
+    const listFromEngine = (await rpcMethods.get('session.list')!(undefined, {
+      signal: new AbortController().signal,
+    })) as { sessions: Array<{ summary: { id: string } }> };
+    assert.equal(
+      listFromEngine.sessions.length,
+      maxSessions,
+      'Engine must have strictly maxSessions=2 after 5 concurrent POSTs (0 invisible leaks)',
+    );
+    const liveIds = listFromEngine.sessions.map((s) => s.summary.id);
+    assert.deepEqual(liveIds, concurrentIds.slice(-maxSessions));
+
+    // 3. Failed creation while at full capacity must NOT prematurely evict healthy sessions or split HTTP/engine state.
+    const failedCreate = await api.inject({
+      method: 'POST',
+      url: '/plugins/preview/sessions',
+      payload: { url: 'http://127.0.0.1:1/unreachable-port', mode: 'sandbox' },
+    });
+    assert.ok(failedCreate.statusCode >= 400);
+
+    const engineAfterFail = (await rpcMethods.get('session.list')!(undefined, {
+      signal: new AbortController().signal,
+    })) as { sessions: Array<{ summary: { id: string } }> };
+    assert.equal(engineAfterFail.sessions.length, maxSessions);
+    for (const liveId of liveIds) {
+      const checkLive = await api.inject({
+        method: 'GET',
+        url: `/plugins/preview/sessions/${liveId}`,
+      });
+      assert.equal(checkLive.statusCode, 200);
+    }
+
+    // Deleting all visible sessions drains BOTH HTTP registry and engine to 0.
+    for (let i = 0; i < liveIds.length; i += 1) {
+      const delRes = await api.inject({
+        method: 'DELETE',
+        url: `/plugins/preview/sessions/${liveIds[i]}`,
+      });
+      assert.equal(delRes.statusCode, 200);
+      assert.equal(
+        (delRes.json() as { activeSessions: number }).activeSessions,
+        liveIds.length - i - 1,
+      );
+    }
+    const engineFinal = (await rpcMethods.get('session.list')!(undefined, {
+      signal: new AbortController().signal,
+    })) as { sessions: Array<{ summary: { id: string } }> };
+    assert.equal(engineFinal.sessions.length, 0);
   } finally {
     await serverHandle?.close?.();
     if (typeof nodeHandle === 'function') await nodeHandle();

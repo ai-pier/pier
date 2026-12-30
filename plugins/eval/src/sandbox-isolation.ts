@@ -151,9 +151,11 @@ export function createIsolatedSandbox(
         resolveResult({ status: null, stdout: '', stderr: 'aborted', timedOut: false });
         return;
       }
+      const useProcessGroup = process.platform !== 'win32';
       const child = spawn(execCmd, [...execArgs], {
         cwd: workDir,
         env,
+        detached: useProcessGroup,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       const maxBytes = 4 * 1024 * 1024;
@@ -161,6 +163,29 @@ export function createIsolatedSandbox(
       let stderr = '';
       let timedOut = false;
       let settled = false;
+      let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const sendSignalToTree = (sig: NodeJS.Signals) => {
+        const pid = child.pid;
+        if (useProcessGroup && typeof pid === 'number' && pid > 0) {
+          try {
+            process.kill(-pid, sig);
+            return;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (code === 'ESRCH') return;
+            console.warn(`[ai-pier/eval] Failed to signal process group -${pid} (${sig}):`, error);
+          }
+        }
+        try {
+          child.kill(sig);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          if (code !== 'ESRCH') {
+            console.warn(`[ai-pier/eval] Failed to signal child process (${sig}):`, error);
+          }
+        }
+      };
 
       const finish = (res: {
         status: number | null;
@@ -172,15 +197,22 @@ export function createIsolatedSandbox(
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (forceKillTimer) {
+          clearTimeout(forceKillTimer);
+          forceKillTimer = undefined;
+        }
         signal?.removeEventListener('abort', onAbort);
         resolveResult(res);
       };
 
       const killChild = () => {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Process may have already exited.
+        sendSignalToTree('SIGTERM');
+        if (!forceKillTimer) {
+          forceKillTimer = setTimeout(() => {
+            forceKillTimer = undefined;
+            sendSignalToTree('SIGKILL');
+          }, 200);
+          forceKillTimer.unref();
         }
       };
 

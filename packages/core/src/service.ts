@@ -1002,7 +1002,7 @@ export class PierService {
     settings?: ReplySettings,
     pierMcp?: PierMcpAccess,
   ) {
-    const normalizedSettings = normalizeReplySettings(settings);
+    let normalizedSettings = normalizeReplySettings(settings);
     const sources = [...this.bindings].filter(
       ([, adapter]) => adapter.agent === agent && adapter.create,
     );
@@ -1021,7 +1021,7 @@ export class PierService {
       !adapter.supportedWireApis?.length
     )
       throw new PierError('provider_unavailable', '当前运行时暂不支持切换代理模型通道。', 409);
-    await assertNativeReplySettingsAllowed({
+    normalizedSettings = await assertNativeReplySettingsAllowed({
       adapter,
       kind: 'create',
       settings: normalizedSettings,
@@ -1114,7 +1114,7 @@ export class PierService {
     this.authorizeDirectory(forkableDetail.session.cwd);
     const source = id.slice(0, id.lastIndexOf('.'));
     const { text, images, settings, pierMcp, requestId } = options;
-    const normalizedSettings = normalizeReplySettings(settings);
+    let normalizedSettings = normalizeReplySettings(settings);
     if (images?.length && !adapter.supportsImageInput)
       throw new PierError('image_input_unavailable', '此来源不支持图片输入。', 409);
     if (pierMcp && !adapterSupportsMcp(adapter))
@@ -1122,7 +1122,7 @@ export class PierService {
     assertAdapterSupportsDisallowedTools(adapter, normalizedSettings);
     if (adapter.forkRequiresPrompt && !text?.trim() && !images?.length)
       throw new PierError('fork_prompt_required', '当前运行时 Fork 会话时需要提供首条消息。', 400);
-    await assertNativeReplySettingsAllowed({
+    normalizedSettings = await assertNativeReplySettingsAllowed({
       adapter,
       kind: 'fork',
       settings: normalizedSettings,
@@ -1185,7 +1185,7 @@ export class PierService {
     requestId?: string,
     delivery?: TurnDelivery,
   ) {
-    const normalizedSettings = normalizeReplySettings(settings);
+    let normalizedSettings = normalizeReplySettings(settings);
     const { adapter, nativeId, session } = await this.authorize(id, true);
     assertAdapterSupportsDisallowedTools(adapter, normalizedSettings);
     const currentProvider =
@@ -1201,7 +1201,7 @@ export class PierService {
       );
     }
     if (!delivery) {
-      await assertNativeReplySettingsAllowed({
+      normalizedSettings = await assertNativeReplySettingsAllowed({
         adapter,
         kind: 'send',
         settings: normalizedSettings,

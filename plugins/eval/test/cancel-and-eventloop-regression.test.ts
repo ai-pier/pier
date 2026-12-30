@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import Fastify from 'fastify';
 import { EvalEngine } from '../src/engine.ts';
+import { createIsolatedSandbox } from '../src/sandbox-isolation.ts';
 import { EvalStore } from '../src/store-sqlite.ts';
 import type { EvalSubject } from '../src/model.ts';
 
@@ -204,9 +206,136 @@ test('QA3-D002: 456-unit createRun does not block event loop and concurrent /api
     );
   } finally {
     sampling = false;
-    await sampler.catch(() => {});
+    await sampler.catch((err) => {
+      console.debug('[qa3-d002-test] sampler stopped during teardown:', err);
+    });
     await engine.close();
     await app.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('QA3-D001: runCommandAsync kills SIGTERM-ignoring process and its descendant tree on abort', async () => {
+  const sandbox = createIsolatedSandbox({ prefix: 'pier-eval-pgkill-', preferBwrap: false });
+  const pidFile = join(sandbox.workDir, 'pids.txt');
+  const controller = new AbortController();
+
+  try {
+    // Child traps SIGTERM and spawns a background descendant sleep process, writing both PIDs to file.
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'const { writeFileSync } = require("node:fs");',
+      'process.on("SIGTERM", () => {});',
+      'const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });',
+      `writeFileSync(${JSON.stringify(pidFile)}, process.pid + "\\n" + descendant.pid + "\\n");`,
+      'setInterval(() => {}, 1000);',
+    ].join('\n');
+
+    const runPromise = sandbox.runCommandAsync(process.execPath, ['-e', script], {
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    });
+
+    // Wait until both PIDs are written.
+    let pids: number[] = [];
+    for (let i = 0; i < 60; i += 1) {
+      try {
+        const lines = readFileSync(pidFile, 'utf8')
+          .trim()
+          .split('\n')
+          .map((v) => Number(v))
+          .filter((v) => Number.isInteger(v) && v > 0);
+        if (lines.length === 2) {
+          pids = lines;
+          break;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      await delay(25);
+    }
+    assert.equal(pids.length, 2, 'Expected both parent and descendant PIDs to be recorded');
+
+    controller.abort();
+    await runPromise;
+
+    // Give kernel a brief moment to reap the SIGKILLed process group, then verify both PIDs are gone.
+    await delay(100);
+    for (const pid of pids) {
+      assert.throws(
+        () => process.kill(pid, 0),
+        (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ESRCH',
+        `Process ${pid} survived process-group abort`,
+      );
+    }
+  } finally {
+    sandbox.cleanup();
+  }
+});
+
+test('QA3-D001: legacy cancelled runs with 456 lingering pending units converge on startup recovery and re-cancel', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-eval-legacy-cancel-'));
+  const store = new EvalStore(dir);
+  const engine = new EvalEngine(store, {
+    stateDir: dir,
+    listProviders: () => [],
+    notifyWorkspaceChange: () => {},
+    log: () => {},
+  });
+
+  try {
+    const runRecover = engine.startRun('admin', {
+      name: 'Legacy Cancelled Startup Recovery',
+      preset: 'full',
+      mode: 'dry-run',
+      autoStart: false,
+      subjects: makeSubjects(24),
+    });
+    const runRecancel = engine.startRun('admin', {
+      name: 'Legacy Cancelled Re-Cancel',
+      preset: 'full',
+      mode: 'dry-run',
+      autoStart: false,
+      subjects: makeSubjects(24),
+    });
+
+    // Simulate legacy pre-fix DB state: eval_runs.status = 'cancelled', while all 456 eval_units stay 'pending'.
+    const rawDb = new DatabaseSync(store.filePath);
+    try {
+      rawDb
+        .prepare(
+          "UPDATE eval_runs SET status = 'cancelled', halt_reason = 'cancelled_by_user' WHERE id IN (?, ?)",
+        )
+        .run(runRecover.id, runRecancel.id);
+    } finally {
+      rawDb.close();
+    }
+
+    // 1. Re-calling cancelRun on legacy cancelled run converges all 456 pending units to cancelled.
+    const recancelled = engine.cancelRun(runRecancel.id);
+    assert.equal(recancelled?.status, 'cancelled');
+    assert.equal(recancelled?.completedUnits, 456);
+    assert.equal(
+      store
+        .listUnits(runRecancel.id)
+        .filter((u) => u.status === 'pending' || u.status === 'running').length,
+      0,
+    );
+
+    // 2. Startup recovery (markInterruptedRunsRecovered) converges remaining legacy cancelled run.
+    const recoveredCount = store.markInterruptedRunsRecovered(new Date().toISOString());
+    assert.equal(recoveredCount, 1);
+    const recoveredRun = store.getRun(runRecover.id);
+    assert.equal(recoveredRun?.status, 'cancelled');
+    assert.equal(recoveredRun?.completedUnits, 456);
+    assert.equal(
+      store.listUnits(runRecover.id).filter((u) => u.status === 'pending' || u.status === 'running')
+        .length,
+      0,
+    );
+  } finally {
+    await engine.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }

@@ -36,21 +36,24 @@ function gitSync(cwd: string, args: string[]) {
   });
 }
 
-test('QA2-D001: Git rev-parse compatibility on standard repo, subdir, and linked worktree (compatible with Git 2.20.1)', async () => {
+test('QA2-D001: Git rev-parse compatibility on standard repo, subdir, linked worktree, and bare repo (Git 2.20.1)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pier-qa2-d001-'));
   const repoDir = join(root, 'repo');
   const subDir = join(repoDir, 'packages', 'sub');
   const worktreeDir = join(root, 'repo-wt');
+  const bareDir = join(root, 'bare.git');
   const stateDir = join(root, 'state');
 
   mkdirSync(subDir, { recursive: true });
-  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(bareDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 
   gitSync(repoDir, ['init']);
   writeFileSync(join(repoDir, 'README.md'), 'hello\n', 'utf8');
   gitSync(repoDir, ['add', 'README.md']);
   gitSync(repoDir, ['commit', '-m', 'init']);
   gitSync(repoDir, ['worktree', 'add', '-b', 'wt-branch', worktreeDir]);
+  gitSync(bareDir, ['init', '--bare']);
 
   const store = new MattersStore(stateDir);
   const host = {
@@ -94,6 +97,16 @@ test('QA2-D001: Git rev-parse compatibility on standard repo, subdir, and linked
         `Expected matter ${matter.id} to match candidate cwd ${candidateCwd}`,
       );
     }
+
+    // Bare repository must resolve cleanly without 409 git_failed.
+    const bareRoot = await grouping.addRoot(matter.id, bareDir);
+    const expectedBarePath = realpathSync(bareDir);
+    assert.equal(bareRoot.rootKey, expectedBarePath);
+    const bareIntakeId = randomUUID();
+    store.startIntake(bareIntakeId, bareDir);
+    const bareCandidates = await grouping.candidates(bareIntakeId);
+    assert.equal(bareCandidates.rootKey, expectedBarePath);
+    assert.equal(bareCandidates.repoRoot, expectedBarePath);
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });
@@ -220,6 +233,17 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     const ctx = createMatterRouteContext(host, store, {} as never);
     registerDirectoryRoutes(pluginApp, ctx);
 
+    // Second independent route instance sharing the same DB (simulates multi-instance deployment).
+    const pluginApp2 = Fastify();
+    pluginApp2.setErrorHandler((err: unknown, _req, reply) => {
+      const status = err instanceof PierError ? err.status : 500;
+      const code = err instanceof PierError ? err.code : 'internal_error';
+      const message = err instanceof Error ? err.message : String(err);
+      reply.status(status).send({ error: { code, message } });
+    });
+    const ctx2 = createMatterRouteContext(host, store, {} as never);
+    registerDirectoryRoutes(pluginApp2, ctx2);
+
     try {
       const entry = await store.createExternalCoordinator({
         name: 'Target Coord',
@@ -237,19 +261,40 @@ for (const backend of ['sqlite', 'postgres'] as const) {
         requestId,
       };
 
-      // 1. First call succeeds with round=1.
-      const res1 = await pluginApp.inject({
-        method: 'POST',
-        url: `/plugins/matters/directory/${entry.id}/call`,
-        payload,
-      });
+      // 1. Concurrent replay across TWO independent route instances produces strictly 1 audit & 1 turn.
+      const [res1, resConcurrent] = await Promise.all([
+        pluginApp.inject({
+          method: 'POST',
+          url: `/plugins/matters/directory/${entry.id}/call`,
+          payload,
+        }),
+        pluginApp2.inject({
+          method: 'POST',
+          url: `/plugins/matters/directory/${entry.id}/call`,
+          payload,
+        }),
+      ]);
       assert.equal(res1.statusCode, 200);
+      assert.equal(resConcurrent.statusCode, 200);
       const body1 = res1.json() as { call: { id: string; relayRound: number; status: string } };
+      const bodyConcurrent = resConcurrent.json() as {
+        call: { id: string; relayRound: number; status: string };
+      };
       assert.equal(body1.call.relayRound, 1);
       assert.equal(body1.call.status, 'sent');
+      assert.equal(bodyConcurrent.call.id, body1.call.id);
       assert.equal(adapter.sent.length, 1);
 
-      // 2. Replay with identical requestId + payload returns original call idempotently (200, 1 audit, 1 turn).
+      const auditsAfterConcurrent = (
+        await store.listDirectoryCalls({ directoryId: entry.id })
+      ).filter((c) => c.requestId === requestId);
+      assert.equal(
+        auditsAfterConcurrent.length,
+        1,
+        'Dual-instance replay must produce 1 audit row',
+      );
+
+      // 2. Sequential replay with identical requestId + payload returns original call idempotently.
       const res2 = await pluginApp.inject({
         method: 'POST',
         url: `/plugins/matters/directory/${entry.id}/call`,
@@ -261,30 +306,47 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       assert.equal(body2.call.relayRound, 1);
       assert.equal(adapter.sent.length, 1, 'Replay must not dispatch a second runtime turn');
 
-      const auditsAfterReplay = (await store.listDirectoryCalls({ directoryId: entry.id })).filter(
-        (c) => c.requestId === requestId,
-      );
-      assert.equal(auditsAfterReplay.length, 1, 'Replay must not create a second audit row');
+      // 3. Conflict: modifying text, relayRound, self-call, or calling disabled entry all reject 409 with 0 extra audits.
+      for (const conflictingPayload of [
+        { ...payload, text: 'Different payload with same requestId' },
+        { ...payload, relayRound: 2 },
+        { ...payload, fromSessionId: targetSessionId },
+      ]) {
+        const resConflict = await pluginApp.inject({
+          method: 'POST',
+          url: `/plugins/matters/directory/${entry.id}/call`,
+          payload: conflictingPayload,
+        });
+        assert.equal(resConflict.statusCode, 409);
+        assert.equal(
+          (resConflict.json() as { error: { code: string } }).error.code,
+          'request_conflict',
+        );
+      }
 
-      // 3. Conflict: same requestId with different payload returns 409 request_conflict and writes 0 extra audits.
-      const resConflict = await pluginApp.inject({
+      // Disabling the target and replaying same requestId with modified text also rejects 409 with 0 dirty audit.
+      await store.updateExternalCoordinator(entry.id, { enabled: false });
+      const resDisabledConflict = await pluginApp.inject({
         method: 'POST',
         url: `/plugins/matters/directory/${entry.id}/call`,
-        payload: { ...payload, text: 'Different payload with same requestId' },
+        payload: { ...payload, text: 'Disabled conflict text' },
       });
-      assert.equal(resConflict.statusCode, 409);
-      const conflictBody = resConflict.json() as { error: { code: string } };
-      assert.equal(conflictBody.error.code, 'request_conflict');
+      assert.equal(resDisabledConflict.statusCode, 409);
+      assert.equal(
+        (resDisabledConflict.json() as { error: { code: string } }).error.code,
+        'request_conflict',
+      );
 
-      const auditsAfterConflict = (
+      const auditsAfterAllConflicts = (
         await store.listDirectoryCalls({ directoryId: entry.id })
       ).filter((c) => c.requestId === requestId);
       assert.equal(
-        auditsAfterConflict.length,
+        auditsAfterAllConflicts.length,
         1,
-        'Conflicting requestId must not append a failed round=2 audit row',
+        'Conflicting requestId must never append extra dirty audit rows',
       );
     } finally {
+      await pluginApp2.close();
       await pluginApp.close();
       await daemon.close();
       events.close();

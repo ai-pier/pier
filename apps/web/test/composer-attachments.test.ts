@@ -818,3 +818,58 @@ test('QA1-D004: 501 node_upgrade_required failed attachment survives S->T->S swi
     env.server.close();
   }
 });
+
+test('QA1-D004: Composer renders normally and preserves failed attachment across S->T->S when window.sessionStorage getter throws SecurityError', async () => {
+  const env = await serveFixture();
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+    const pageErrors: Error[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'sessionStorage', {
+        configurable: true,
+        get() {
+          throw new DOMException('Blocked by sandbox policy', 'SecurityError');
+        },
+      });
+    });
+    await page.route('**/api/sessions/*/attachments', async (route) => {
+      await route.fulfill({
+        status: 501,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: {
+            code: 'node_upgrade_required',
+            message: 'node_upgrade_required: 当前节点不支持附件上传，请升级节点',
+          },
+        }),
+      });
+    });
+
+    await page.goto(`${env.url}/?view=composer-switch`, { waitUntil: 'networkidle' });
+    assert.equal(pageErrors.length, 0, 'Restricted sessionStorage must not crash Composer');
+
+    await page.locator('input[type="file"]').setInputFiles([
+      {
+        name: 'sandboxed-501.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4\n'),
+      },
+    ]);
+    const errorChip = page.locator('[data-testid="attachment-chip"][data-status="error"]');
+    await errorChip.waitFor();
+
+    await page.locator('[data-testid="switch-session-t"]').click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+
+    await page.locator('[data-testid="switch-session-s"]').click();
+    await errorChip.waitFor();
+    assert.ok((await errorChip.textContent())?.includes('sandboxed-501.pdf'));
+    assert.equal(pageErrors.length, 0);
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   PierError,
@@ -293,6 +293,77 @@ export function registerDirectoryRoutes(
       const requestedRound = req.body.relayRound ?? 1;
       const requestId = req.body.requestId ?? randomUUID();
       const messagePreview = sanitizeDirectoryMessagePreview(rawText);
+      const mergedTools = mergeDirectoryDisallowedTools(
+        entry.defaultDisallowedTools,
+        req.body.disallowedTools,
+      );
+      const requestFingerprint = createHash('sha256')
+        .update(
+          JSON.stringify({
+            directoryId: entry.id,
+            targetSessionId: entry.sessionId,
+            callerKey,
+            replyMode,
+            requestedRound: req.body.relayRound ?? null,
+            text: rawText,
+            disallowedTools: mergedTools ?? null,
+          }),
+        )
+        .digest('hex');
+
+      const matchesExistingCall = (existing: DirectoryCallAudit): boolean => {
+        if (existing.requestFingerprint) {
+          return existing.requestFingerprint === requestFingerprint;
+        }
+        return (
+          existing.directoryId === entry.id &&
+          existing.targetSessionId === entry.sessionId &&
+          (existing.fromSessionId ?? undefined) === callerKey &&
+          existing.replyMode === replyMode &&
+          existing.messagePreview === messagePreview &&
+          (req.body.relayRound === undefined || req.body.relayRound === existing.relayRound)
+        );
+      };
+
+      const subject = host.captureSubject(req);
+      if (!subject) {
+        throw new PierError('unauthorized', '当前请求缺少可验证的调用主体。', 401);
+      }
+
+      const replaySentCall = async (
+        existing: DirectoryCallAudit,
+      ): Promise<CallExternalCoordinatorResult> => {
+        const replayEnvelope = formatDirectoryCallEnvelope({
+          directoryName: existing.directoryName,
+          relayRound: existing.relayRound,
+          maxRelayRounds: entry.maxRelayRounds,
+          replyMode,
+          text: rawText,
+        });
+        const receipt = await host.requestAs<Receipt>(subject, {
+          origin: 'automation',
+          method: 'POST',
+          url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
+          payload: {
+            text: replayEnvelope,
+            requestId,
+            replyMode,
+            ...(fromSessionId && { fromSessionId }),
+            ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
+          },
+        });
+        return { entry, call: existing, receipt };
+      };
+
+      // 0. Check database-level idempotency/conflict BEFORE disabled/self-call audit writes
+      // so conflicting replays (including self-call or disabled target changes) never write dirty audits.
+      const preExistingCall = await store.getDirectoryCallByRequestId(requestId);
+      if (preExistingCall) {
+        if (preExistingCall.status === 'sent' && matchesExistingCall(preExistingCall)) {
+          return replaySentCall(preExistingCall);
+        }
+        throw new PierError('request_conflict', '该请求标识已用于不同的对外主控呼叫参数。', 409);
+      }
 
       // 1. Disabled entry check (fail closed)
       if (!entry.enabled) {
@@ -307,6 +378,7 @@ export function registerDirectoryRoutes(
           status: 'failed',
           errorCode: 'directory_entry_disabled',
           messagePreview,
+          requestFingerprint,
         });
         throw new PierError('directory_entry_disabled', '该对外应答主控已停用，禁止呼叫。', 403);
       }
@@ -324,6 +396,7 @@ export function registerDirectoryRoutes(
           status: 'blocked_loop',
           errorCode: 'self_call_denied',
           messagePreview,
+          requestFingerprint,
         });
         throw new PierError(
           'self_call_denied',
@@ -332,56 +405,14 @@ export function registerDirectoryRoutes(
         );
       }
 
-      // 3. Merge disallowedTools (only pass settings when non-empty)
-      const mergedTools = mergeDirectoryDisallowedTools(
-        entry.defaultDisallowedTools,
-        req.body.disallowedTools,
-      );
-
-      const subject = host.captureSubject(req);
-      if (!subject) {
-        throw new PierError('unauthorized', '当前请求缺少可验证的调用主体。', 401);
-      }
-
-      // 4. Serialized idempotency check + anti-loop window accounting + server-derived relay round + dispatch
+      // 3. Serialized idempotency check + anti-loop window accounting + server-derived relay round + dispatch
       return withPairRelayLock(callerKey, entry.sessionId, async () => {
         const existingCall = await store.getDirectoryCallByRequestId(requestId);
         if (existingCall) {
-          const sameIdentity =
-            existingCall.directoryId === entry.id &&
-            existingCall.targetSessionId === entry.sessionId &&
-            (existingCall.fromSessionId ?? undefined) === callerKey &&
-            existingCall.replyMode === replyMode &&
-            existingCall.messagePreview === messagePreview;
-          if (!sameIdentity || existingCall.status !== 'sent') {
-            throw new PierError(
-              'request_conflict',
-              '该请求标识已用于不同的对外主控呼叫参数。',
-              409,
-            );
+          if (existingCall.status === 'sent' && matchesExistingCall(existingCall)) {
+            return replaySentCall(existingCall);
           }
-          // Replay with the original relay round so the downstream operation digest matches
-          // identically; never write a second audit row on replay or conflict.
-          const replayEnvelope = formatDirectoryCallEnvelope({
-            directoryName: existingCall.directoryName,
-            relayRound: existingCall.relayRound,
-            maxRelayRounds: entry.maxRelayRounds,
-            replyMode,
-            text: rawText,
-          });
-          const receipt = await host.requestAs<Receipt>(subject, {
-            origin: 'automation',
-            method: 'POST',
-            url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
-            payload: {
-              text: replayEnvelope,
-              requestId,
-              replyMode,
-              ...(fromSessionId && { fromSessionId }),
-              ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
-            },
-          });
-          return { entry, call: existingCall, receipt };
+          throw new PierError('request_conflict', '该请求标识已用于不同的对外主控呼叫参数。', 409);
         }
 
         const sinceIso = new Date(Date.now() - directoryLimits.relayWindowMs).toISOString();
@@ -403,6 +434,7 @@ export function registerDirectoryRoutes(
             status: 'blocked_loop',
             errorCode: 'relay_loop_limit',
             messagePreview,
+            requestFingerprint,
           });
           throw new PierError(
             'relay_loop_limit',
@@ -442,10 +474,15 @@ export function registerDirectoryRoutes(
             replyMode,
             status: 'sent',
             messagePreview,
+            requestFingerprint,
           });
           return { entry, call, receipt };
         } catch (error) {
           if (error instanceof PierError && error.code === 'request_conflict') {
+            const settled = await store.getDirectoryCallByRequestId(requestId);
+            if (settled && settled.status === 'sent' && matchesExistingCall(settled)) {
+              return replaySentCall(settled);
+            }
             throw error;
           }
           const errorCode = error instanceof PierError ? error.code : 'call_failed';
@@ -460,6 +497,7 @@ export function registerDirectoryRoutes(
             status: 'failed',
             errorCode,
             messagePreview,
+            requestFingerprint,
           });
           throw error;
         }

@@ -83,6 +83,7 @@ export interface DirectoryCallAudit {
   status: DirectoryCallStatus;
   errorCode?: string;
   messagePreview: string;
+  requestFingerprint?: string;
   createdAt: string;
 }
 
@@ -97,6 +98,7 @@ export interface RecordDirectoryCallInput {
   status: DirectoryCallStatus;
   errorCode?: string;
   messagePreview: string;
+  requestFingerprint?: string;
   createdAt?: string;
 }
 

@@ -46,12 +46,17 @@ async function projectRoot(host: PierPluginServerHost, path: string): Promise<Ro
   host.authorizeDirectory?.(displayPath);
   if (!(await stat(displayPath).catch(() => undefined))?.isDirectory()) throw invalid;
   try {
-    const { stdout } = await git('git', ['rev-parse', '--git-common-dir', '--show-toplevel'], {
+    const gitOpts = {
       cwd: displayPath,
       timeout: 3000,
       maxBuffer: 32768,
       env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' },
-    });
+    };
+    const { stdout } = await git(
+      'git',
+      ['rev-parse', '--is-bare-repository', '--git-common-dir'],
+      gitOpts,
+    );
     const lines = stdout
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -59,11 +64,22 @@ async function projectRoot(host: PierPluginServerHost, path: string): Promise<Ro
     if (lines.length < 2) {
       throw new Error('unexpected git rev-parse output');
     }
-    const [rawCommon, rawTop] = lines;
+    const [rawIsBare, rawCommon] = lines;
     const common = isAbsolute(rawCommon) ? rawCommon : resolve(displayPath, rawCommon);
-    const top = isAbsolute(rawTop) ? rawTop : resolve(displayPath, rawTop);
     const rootKey = await realpath(common);
-    const repoRoot = basename(rootKey) === '.git' ? dirname(rootKey) : await realpath(top);
+    if (rawIsBare === 'true') {
+      return { displayPath, rootKey, repoRoot: rootKey, projectName: basename(rootKey) };
+    }
+    let repoRoot: string;
+    if (basename(rootKey) === '.git') {
+      repoRoot = dirname(rootKey);
+    } else {
+      const { stdout: topStdout } = await git('git', ['rev-parse', '--show-toplevel'], gitOpts);
+      const rawTop = topStdout.trim();
+      if (!rawTop) throw new Error('unexpected git rev-parse --show-toplevel output');
+      const top = isAbsolute(rawTop) ? rawTop : resolve(displayPath, rawTop);
+      repoRoot = await realpath(top);
+    }
     return { displayPath, rootKey, repoRoot, projectName: basename(repoRoot) };
   } catch (error) {
     if (

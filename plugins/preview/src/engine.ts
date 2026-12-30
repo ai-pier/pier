@@ -369,6 +369,7 @@ export class PreviewEngine {
   private browser: PlaywrightBrowser | null = null;
   private browserPid: number | null = null;
   private launching: Promise<PlaywrightBrowser> | null = null;
+  private createQueue: Promise<void> = Promise.resolve();
   private availabilityCache: { available: boolean; reason?: string; checkedAt: number } | null =
     null;
   private closed = false;
@@ -566,21 +567,73 @@ export class PreviewEngine {
     return { summary: this.toSummary(session), ownerId: session.ownerId };
   }
 
+  private async withCreateLock<T>(task: () => Promise<T>): Promise<T> {
+    const prev = this.createQueue;
+    let release!: () => void;
+    this.createQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  }
+
+  private async commitSession(
+    session: ManagedSession,
+  ): Promise<{ summary: PreviewSessionSummary; evictedSessionIds: string[] }> {
+    if (this.closed) {
+      if (session.context) {
+        await session.context.close().catch((err) => {
+          this.options.log?.('debug', 'Failed to close preview context after engine shutdown', {
+            sessionId: session.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+      throw new PierError('preview_closed', '预览引擎已关闭。', 503);
+    }
+    const maxSessions = this.options.maxSessions ?? previewLimits.maxSessions;
+    const evictedSessionIds: string[] = [];
+    while (this.sessions.size >= maxSessions) {
+      // Evict oldest inactive session ONLY after the new session is ready,
+      // so failed creations never prematurely evict healthy sessions.
+      const oldest = [...this.sessions.values()].sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
+      if (!oldest) break;
+      await this.closeSession(oldest.id);
+      evictedSessionIds.push(oldest.id);
+      this.options.onSessionEvicted?.(oldest.id);
+    }
+    this.sessions.set(session.id, session);
+    return { summary: this.toSummary(session), evictedSessionIds };
+  }
+
   async createSession(
     input: CreatePreviewSessionInput,
     policy: PreviewSecurityPolicy,
     ownerId?: string,
   ): Promise<PreviewSessionSummary> {
+    const { summary } = await this.createSessionWithEvictions(input, policy, ownerId);
+    return summary;
+  }
+
+  async createSessionWithEvictions(
+    input: CreatePreviewSessionInput,
+    policy: PreviewSecurityPolicy,
+    ownerId?: string,
+  ): Promise<{ summary: PreviewSessionSummary; evictedSessionIds: string[] }> {
+    return this.withCreateLock(() => this.createSessionLocked(input, policy, ownerId));
+  }
+
+  private async createSessionLocked(
+    input: CreatePreviewSessionInput,
+    policy: PreviewSecurityPolicy,
+    ownerId?: string,
+  ): Promise<{ summary: PreviewSessionSummary; evictedSessionIds: string[] }> {
     if (this.closed) {
       throw new PierError('preview_closed', '预览引擎已关闭。', 503);
-    }
-    const maxSessions = this.options.maxSessions ?? previewLimits.maxSessions;
-    while (this.sessions.size >= maxSessions) {
-      // Evict oldest inactive session to stay bounded.
-      const oldest = [...this.sessions.values()].sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
-      if (!oldest) break;
-      await this.closeSession(oldest.id);
-      this.options.onSessionEvicted?.(oldest.id);
     }
 
     const target = resolvePreviewTargetInput(input, policy);
@@ -634,8 +687,7 @@ export class PreviewEngine {
         historyIndex: 0,
         queue: Promise.resolve(),
       };
-      this.sessions.set(id, session);
-      return this.toSummary(session);
+      return this.commitSession(session);
     }
 
     let browser: PlaywrightBrowser;
@@ -669,8 +721,7 @@ export class PreviewEngine {
         historyIndex: 0,
         queue: Promise.resolve(),
       };
-      this.sessions.set(id, session);
-      return this.toSummary(session);
+      return this.commitSession(session);
     }
 
     const context = await browser.newContext({
@@ -804,10 +855,14 @@ export class PreviewEngine {
       await this.refreshHeadlessMetadata(session);
       session.history = [session.url];
       session.historyIndex = 0;
-      this.sessions.set(id, session);
-      return this.toSummary(session);
+      return await this.commitSession(session);
     } catch (error) {
-      await context.close().catch(() => {});
+      await context.close().catch((closeErr) => {
+        this.options.log?.('debug', 'Failed to close preview context during creation rollback', {
+          sessionId: id,
+          error: closeErr instanceof Error ? closeErr.message : String(closeErr),
+        });
+      });
       await this.closeBrowserIfIdle();
       throw error;
     }

@@ -10,6 +10,7 @@ function makeAdapter(catalog: ReplyModels) {
   let createCalls = 0;
   let sendCalls = 0;
   let forkCalls = 0;
+  const receivedEfforts: Array<string | undefined> = [];
   const sessions = new Map<string, NativeSession>();
 
   const adapter: Adapter = {
@@ -38,8 +39,9 @@ function makeAdapter(catalog: ReplyModels) {
     async replyModels() {
       return catalog;
     },
-    async create(cwd: string, _text: string) {
+    async create(cwd: string, _text: string, _images, settings) {
       createCalls += 1;
+      receivedEfforts.push(settings?.effort);
       const nativeId = `created-${createCalls}`;
       sessions.set(nativeId, {
         nativeId,
@@ -50,12 +52,14 @@ function makeAdapter(catalog: ReplyModels) {
       });
       return { nativeId, turnId: 't1' };
     },
-    async send(nativeId: string) {
+    async send(nativeId: string, _text: string, _images, settings) {
       sendCalls += 1;
+      receivedEfforts.push(settings?.effort);
       return { nativeId, turnId: `s-${sendCalls}` };
     },
-    async fork(nativeId: string) {
+    async fork(nativeId: string, options) {
       forkCalls += 1;
+      receivedEfforts.push(options?.settings?.effort);
       return { nativeId: `${nativeId}-fork-${forkCalls}`, turnId: 'f1' };
     },
   };
@@ -63,6 +67,7 @@ function makeAdapter(catalog: ReplyModels) {
   return {
     adapter,
     sessions,
+    receivedEfforts,
     counts: () => ({ createCalls, sendCalls, forkCalls }),
   };
 }
@@ -153,7 +158,7 @@ test('QA1-D006: runtime supporting effort rejects bogus effort before native cre
     assert.equal(mock.counts().createCalls, 0);
     assert.equal(mock.sessions.size, 0);
 
-    // Valid effort (including case normalization) succeeds.
+    // Valid effort (including case normalization) succeeds and passes canonical lowercase to adapter.
     const prepared = await service.prepareCreate('qatext', dir, 'req-ok', 'ok', undefined, {
       model: 'model-a',
       effort: 'LOW',
@@ -161,6 +166,60 @@ test('QA1-D006: runtime supporting effort rejects bogus effort before native cre
     const receipt = await prepared.deliver();
     assert.equal(receipt.nativeId, 'created-1');
     assert.equal(mock.counts().createCalls, 1);
+    assert.equal(mock.receivedEfforts[0], 'low');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('QA1-D006: missing efforts property returns 409 reply_settings_invalid instead of TypeError', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-effort-d006-missing-'));
+  try {
+    const malformedCatalog = {
+      controls: { model: true, effort: true },
+      models: [{ id: 'model-no-efforts', name: 'Model No Efforts', isDefault: true }],
+    } as unknown as ReplyModels;
+    const mock = makeAdapter(malformedCatalog);
+    const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
+
+    await assert.rejects(
+      service.prepareCreate('qatext', dir, 'req-no-efforts', 'hello', undefined, {
+        model: 'model-no-efforts',
+        effort: 'low',
+      }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'reply_settings_invalid' && err.status === 409,
+    );
+    assert.equal(mock.counts().createCalls, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('QA1-D006: single-model catalog without isDefault/current accepts valid effort and normalizes case', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-effort-d006-single-'));
+  try {
+    const mock = makeAdapter({
+      controls: { model: true, effort: true },
+      models: [
+        {
+          id: 'only-model',
+          name: 'Only Model',
+          efforts: [
+            { id: 'low', description: 'Low' },
+            { id: 'high', description: 'High' },
+          ],
+        },
+      ],
+    });
+    const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
+
+    const prepared = await service.prepareCreate('qatext', dir, 'req-single', 'ok', undefined, {
+      effort: 'HIGH',
+    });
+    const receipt = await prepared.deliver();
+    assert.equal(receipt.nativeId, 'created-1');
+    assert.equal(mock.receivedEfforts[0], 'high');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

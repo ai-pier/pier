@@ -115,7 +115,7 @@ export async function createNativeSession(
           : undefined;
       if (permissionMode || maxPermissionMode || isolation || sessionCreated)
         await journal.savePendingOperationSecurity(requestId, {
-          permissionMode,
+          ...(permissionMode && { permissionMode, persistPermission: true }),
           maxPermissionMode,
           isolation,
           sessionCreated,

@@ -489,7 +489,7 @@ export function registerForkRoutes(
         // Persist the security intent before the RPC: a timeout/delivery_unknown after
         // the node succeeds must still be reconcilable when the operation is polled.
         await journal.savePendingOperationSecurity(requestId, {
-          permissionMode,
+          ...(permissionMode && { permissionMode, persistPermission: true }),
           maxPermissionMode: effectiveMaxPermissionMode,
           isolation,
           sessionCreated: lineageMeta,
@@ -542,7 +542,7 @@ export function registerForkRoutes(
         requestId,
         async () => {
           await journal.savePendingOperationSecurity(requestId, {
-            permissionMode,
+            ...(permissionMode && { permissionMode, persistPermission: true }),
             maxPermissionMode: effectiveMaxPermissionMode,
             isolation,
             sessionCreated: forkLineageMeta,
