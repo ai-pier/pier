@@ -93,6 +93,28 @@ const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_BACKOFF_FACTOR = 2;
 const DEFAULT_JITTER_RATIO = 0.25;
 
+function matchesEventSessionFilter(event: PierEvent, sessions: ReadonlySet<string>): boolean {
+  if (event.type === 'session.read_cursors.updated') {
+    const raw =
+      event.payload && typeof event.payload === 'object' ? event.payload.cursors : undefined;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const id of Object.keys(raw)) {
+        if (sessions.has(id)) return true;
+      }
+      return false;
+    }
+  }
+  if (event.type === 'attention.changed') {
+    const ids =
+      event.payload && typeof event.payload === 'object' ? event.payload.sessionIds : undefined;
+    if (Array.isArray(ids) && ids.length > 0) {
+      return ids.some((id) => typeof id === 'string' && sessions.has(id));
+    }
+    return true;
+  }
+  return sessions.has(event.sessionId);
+}
+
 function defaultShouldReconnect(status?: number): boolean {
   return status !== 401 && status !== 403;
 }
@@ -427,7 +449,7 @@ export class SharedEventStream {
           this.recordEvent(event);
           for (const sub of [...this.subscribers]) {
             if (!this.subscribers.has(sub)) continue;
-            if (sub.sessions && !sub.sessions.has(event.sessionId)) continue;
+            if (sub.sessions && !matchesEventSessionFilter(event, sub.sessions)) continue;
             if (sub.types && !sub.types.has(event.type)) continue;
             this.invokeCallback(() => sub.onEvent(event));
           }

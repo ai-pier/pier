@@ -6,6 +6,7 @@ import {
   type AttentionSnapshot,
 } from '@ai-pier/core';
 import type { FastifyInstance } from 'fastify';
+import { readJournalAttentionState } from './principal-state.ts';
 import type { ServerContext } from '../server.ts';
 export function registerAttentionRoutes(
   api: FastifyInstance,
@@ -159,7 +160,7 @@ export function registerAttentionRoutes(
   );
   api.get('/attention/dismissals', async (req) => {
     const scope = principals.get(req)?.id ?? 'admin';
-    return { dismissals: await journal.attentionDismissals(scope) };
+    return readJournalAttentionState(journal, scope);
   });
   api.post<{ Body: { items: Array<{ sessionId: string; updatedAt: string }> } }>(
     '/attention/dismiss',
@@ -191,13 +192,19 @@ export function registerAttentionRoutes(
     },
     async (req) => {
       const scope = principals.get(req)?.id ?? 'admin';
-      const dismissals = await journal.dismissAttention(req.body.items, scope);
+      const state =
+        typeof journal.dismissAttentionState === 'function'
+          ? await journal.dismissAttentionState(req.body.items, scope)
+          : { dismissals: await journal.dismissAttention(req.body.items, scope), revision: 0 };
+      const sessionIds = req.body.items.map((item) => item.sessionId);
       publishBusMessage({
         type: 'attention.changed',
         scope,
-        sessionIds: req.body.items.map((item) => item.sessionId),
+        revision: state.revision,
+        action: 'dismiss',
+        ...(sessionIds.length <= 64 ? { sessionIds } : {}),
       });
-      return { dismissals };
+      return state;
     },
   );
   api.post<{ Body: { sessionIds?: string[] } }>(
@@ -220,13 +227,20 @@ export function registerAttentionRoutes(
     },
     async (req) => {
       const scope = principals.get(req)?.id ?? 'admin';
-      const dismissals = await journal.restoreAttention(req.body.sessionIds, scope);
+      const state =
+        typeof journal.restoreAttentionState === 'function'
+          ? await journal.restoreAttentionState(req.body.sessionIds, scope)
+          : { dismissals: await journal.restoreAttention(req.body.sessionIds, scope), revision: 0 };
       publishBusMessage({
         type: 'attention.changed',
         scope,
-        ...(req.body.sessionIds && { sessionIds: req.body.sessionIds }),
+        revision: state.revision,
+        action: 'restore',
+        ...(req.body.sessionIds && req.body.sessionIds.length <= 64
+          ? { sessionIds: req.body.sessionIds }
+          : {}),
       });
-      return { dismissals };
+      return state;
     },
   );
 }

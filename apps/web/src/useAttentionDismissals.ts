@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { PierClient } from '@ai-pier/sdk';
-import type { Session } from '@ai-pier/core';
+import type { PierClient, PrincipalStateStore } from '@ai-pier/sdk';
+import type { AttentionDismissalsSnapshot, Session } from '@ai-pier/core';
 import {
   attentionEventStamp,
   loadAttentionDismissals,
@@ -9,18 +9,63 @@ import {
 } from './orchestration.ts';
 import { problem } from './environment.ts';
 
-export function useAttentionDismissals(api: PierClient, demo: boolean) {
+async function fetchDismissalsSnapshot(
+  api: PierClient,
+  signal?: AbortSignal,
+): Promise<AttentionDismissalsSnapshot> {
+  if (typeof api.attentionDismissalsSnapshot === 'function') {
+    return api.attentionDismissalsSnapshot({ signal });
+  }
+  return {
+    dismissals: await api.attentionDismissals({ signal }),
+    revision: 0,
+  };
+}
+
+async function persistDismissSnapshot(
+  api: PierClient,
+  items: readonly { sessionId: string; updatedAt: string }[],
+): Promise<AttentionDismissalsSnapshot> {
+  if (typeof api.dismissAttentionSnapshot === 'function') {
+    return api.dismissAttentionSnapshot(items);
+  }
+  return {
+    dismissals: await api.dismissAttention(items),
+    revision: 0,
+  };
+}
+
+async function persistRestoreSnapshot(
+  api: PierClient,
+  sessionIds?: readonly string[],
+): Promise<AttentionDismissalsSnapshot> {
+  if (typeof api.restoreAttentionSnapshot === 'function') {
+    return api.restoreAttentionSnapshot(sessionIds);
+  }
+  return {
+    dismissals: await api.restoreAttention(sessionIds),
+    revision: 0,
+  };
+}
+
+export function useAttentionDismissals(
+  api: PierClient,
+  demo: boolean,
+  principalStateStore?: PrincipalStateStore,
+) {
   const cache = useQueryClient();
   const [localDismissals, setLocalDismissals] = useState<Record<string, string>>(() =>
     demo ? {} : loadAttentionDismissals(),
   );
   const [attentionError, setAttentionError] = useState('');
   const confirmedDismissalsRef = useRef<Record<string, string>>(localDismissals);
+  const confirmedRevisionRef = useRef<number>(0);
   const pendingDismissRef = useRef<Map<string, string>>(new Map());
   const pendingRestoreRef = useRef<{ all: boolean; ids: Set<string> }>({
     all: false,
     ids: new Set(),
   });
+
   const applyPendingDismissals = useCallback((base: Readonly<Record<string, string>>) => {
     const next: Record<string, string> = pendingRestoreRef.current.all ? {} : { ...base };
     for (const id of pendingRestoreRef.current.ids) delete next[id];
@@ -37,18 +82,48 @@ export function useAttentionDismissals(api: PierClient, demo: boolean) {
     if (!demo) saveAttentionDismissals(next);
   }, [applyPendingDismissals, cache, demo]);
 
+  const applyConfirmedSnapshot = useCallback(
+    (saved: Readonly<Record<string, string>>, revision?: number) => {
+      if (revision !== undefined && revision > 0 && revision < confirmedRevisionRef.current) {
+        return false;
+      }
+      if (revision !== undefined && revision > confirmedRevisionRef.current) {
+        confirmedRevisionRef.current = revision;
+      }
+      confirmedDismissalsRef.current = { ...saved };
+      return true;
+    },
+    [],
+  );
+
+  // Consume live cross-device `attention.changed` SSE events and reconnect/resume snapshots.
+  useEffect(() => {
+    if (!principalStateStore || demo) return;
+    const applyFromStore = () => {
+      const snap = principalStateStore.getSnapshot();
+      if (!snap.hydrated && snap.attentionRevision === 0) return;
+      if (applyConfirmedSnapshot(snap.attentionDismissals, snap.attentionRevision)) {
+        syncDismissals();
+      }
+    };
+    applyFromStore();
+    return principalStateStore.subscribe(applyFromStore);
+  }, [principalStateStore, demo, applyConfirmedSnapshot, syncDismissals]);
+
   const dismissalsQuery = useQuery({
     queryKey: ['attention-dismissals'],
     queryFn: async ({ signal }) => {
-      const saved = await api.attentionDismissals({ signal });
-      confirmedDismissalsRef.current = saved;
-      const merged = applyPendingDismissals(saved);
+      const snapshot = await fetchDismissalsSnapshot(api, signal);
+      applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
+      principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+      const merged = applyPendingDismissals(confirmedDismissalsRef.current);
       setLocalDismissals(merged);
       if (!demo) saveAttentionDismissals(merged);
       return merged;
     },
     retry: false,
   });
+
   useEffect(() => {
     const serverData = dismissalsQuery.data;
     if (!serverData) return;
@@ -63,7 +138,9 @@ export function useAttentionDismissals(api: PierClient, demo: boolean) {
     setLocalDismissals(serverData);
     if (!demo) saveAttentionDismissals(serverData);
   }, [dismissalsQuery.data, demo]);
+
   const dismissals = dismissalsQuery.data ?? localDismissals;
+
   const dismissAttention = useCallback(
     (targets: readonly Session[]) => {
       const items = targets
@@ -87,14 +164,13 @@ export function useAttentionDismissals(api: PierClient, demo: boolean) {
             pendingDismissRef.current.delete(item.sessionId);
           }
         }
-
         syncDismissals();
       };
       syncDismissals();
-      void api
-        .dismissAttention(items)
-        .then((saved) => {
-          confirmedDismissalsRef.current = saved;
+      void persistDismissSnapshot(api, items)
+        .then((snapshot) => {
+          applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
+          principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
           settle();
         })
         .catch((err) => {
@@ -102,8 +178,9 @@ export function useAttentionDismissals(api: PierClient, demo: boolean) {
           setAttentionError(`清理状态未能保存到服务端：${problem(err)}`);
         });
     },
-    [api, syncDismissals],
+    [api, applyConfirmedSnapshot, principalStateStore, syncDismissals],
   );
+
   const restoreAttention = useCallback(
     (sessionIds?: readonly string[]) => {
       setAttentionError('');
@@ -118,27 +195,29 @@ export function useAttentionDismissals(api: PierClient, demo: boolean) {
         }
       }
 
-      const settle = (saved?: Record<string, string>) => {
-        if (saved) confirmedDismissalsRef.current = saved;
+      const settle = (snapshot?: AttentionDismissalsSnapshot) => {
+        if (snapshot) {
+          applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
+          principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+        }
         if (!sessionIds?.length) {
           pendingRestoreRef.current.all = false;
-          if (saved) pendingRestoreRef.current.ids.clear();
+          if (snapshot) pendingRestoreRef.current.ids.clear();
         } else {
           for (const id of sessionIds) pendingRestoreRef.current.ids.delete(id);
         }
-
         syncDismissals();
       };
       syncDismissals();
-      void api
-        .restoreAttention(sessionIds)
+      void persistRestoreSnapshot(api, sessionIds)
         .then(settle)
         .catch((err) => {
           settle();
           setAttentionError(`恢复状态未能同步到服务端：${problem(err)}`);
         });
     },
-    [api, syncDismissals],
+    [api, applyConfirmedSnapshot, principalStateStore, syncDismissals],
   );
+
   return { dismissals, attentionError, dismissAttention, restoreAttention };
 }

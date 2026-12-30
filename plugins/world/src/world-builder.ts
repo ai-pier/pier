@@ -1,5 +1,10 @@
 import { basename } from 'node:path';
-import { agentName, type AttentionItem, type Session } from '@ai-pier/core';
+import {
+  agentName,
+  isSessionUnreadByCursor,
+  type AttentionItem,
+  type Session,
+} from '@ai-pier/core';
 import type { SessionTopologyInfo } from '@ai-pier/core/plugin';
 import {
   WORLD_BUILDING_TIERS,
@@ -198,11 +203,7 @@ export function buildWorkerFromSession(input: BuildSingleWorkerInput): WorldWork
   let unread = false;
   if (state !== 'working') {
     if (lastCompletedAt) {
-      const compMs = Date.parse(lastCompletedAt);
-      const readMs = lastReadAt ? Date.parse(lastReadAt) : Number.NaN;
-      if (Number.isFinite(compMs) && (!Number.isFinite(readMs) || compMs > readMs)) {
-        unread = true;
-      }
+      unread = isSessionUnreadByCursor(lastCompletedAt, lastReadAt);
     } else if (role === 'lead' && state === 'idle' && !lastReadAt) {
       const updMs = Date.parse(session.updatedAt);
       if (Number.isFinite(updMs) && input.nowMs - updMs <= RECENT_LEAD_UNREAD_MS) {

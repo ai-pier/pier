@@ -1,17 +1,14 @@
-import type { PierEvent } from '@ai-pier/core';
-import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import {
-  isForbiddenCursorKey,
-  markSessionsReadRequest,
-  readSessionReadCursorsRequest,
-} from '@ai-pier/sdk';
+  createSafeReadCursorMap,
+  extractReadCursorsFromEvent,
+  isForbiddenReadCursorKey,
+  resolveMaxReadableWatermark,
+} from '@ai-pier/core';
+import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import { markSessionsReadRequest, readSessionReadCursorsRequest } from '@ai-pier/sdk';
 import { compareMatterTimestamps, type MatterWorkspaceSnapshot } from '../model.ts';
 import { model } from './sidebar-model.ts';
-import {
-  COORD_READ_STORAGE_KEY,
-  readStorageStringMap,
-  writeStorageStringMap,
-} from './sidebar-storage.ts';
+import { COORD_READ_STORAGE_KEY } from './sidebar-storage.ts';
 import { isAbortError } from './web-errors.ts';
 
 export interface SidebarReadCursorsOptions {
@@ -19,10 +16,14 @@ export interface SidebarReadCursorsOptions {
 }
 export type SidebarReadCursors = ReturnType<typeof createSidebarReadCursors>;
 
-function maxTimestamp(...values: Array<string | undefined>): string {
-  let best = '';
-  for (const v of values) if (v && (!best || compareMatterTimestamps(v, best) > 0)) best = v;
-  return best;
+function clearLegacyCoordReadStorage(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(COORD_READ_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
 }
 
 function isShareGuestLocation(): boolean {
@@ -38,33 +39,22 @@ function isShareScopeDeniedError(err: unknown): boolean {
   return c?.status === 403 && c?.code === 'share_scope_denied';
 }
 
-function extractReadCursorsFromEvent(event: PierEvent): Record<string, string> | undefined {
-  if (event.type !== 'session.read_cursors.updated') return undefined;
-  const raw =
-    event.payload && typeof event.payload === 'object' ? event.payload.cursors : undefined;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const out: Record<string, string> = Object.create(null) as Record<string, string>;
-  let count = 0;
-  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (isForbiddenCursorKey(id) || typeof value !== 'string' || !value) continue;
-    out[id] = value;
-    count += 1;
-  }
-  return count > 0 ? out : undefined;
-}
-
 /**
  * Single source of truth bridge for coordinator read cursors in the Matters sidebar:
- * hydrates from Core `GET /api/sessions/read-cursors`, applies live `session.read_cursors.updated`
- * SSE updates, and persists user-driven reads back to `POST /api/sessions/read-cursors`.
+ * hydrates strictly from Core `GET /api/sessions/read-cursors`, applies live
+ * `session.read_cursors.updated` SSE updates, and persists user-driven reads back to
+ * `POST /api/sessions/read-cursors` anchored to server-authored reply watermarks.
+ *
+ * Never reads or writes unscoped localStorage synthetic baselines so reloads and
+ * account switches can never poison authoritative server read cursors.
  */
 export function createSidebarReadCursors(
   host: PierWebPluginHost,
   getWorkspace: () => MatterWorkspaceSnapshot | undefined,
-  options?: SidebarReadCursorsOptions,
+  _options?: SidebarReadCursorsOptions,
 ) {
-  const now = options?.now ?? Date.now;
-  const coordReadAt: Record<string, string> = readStorageStringMap(COORD_READ_STORAGE_KEY);
+  clearLegacyCoordReadStorage();
+  const coordReadAt: Record<string, string> = createSafeReadCursorMap();
   let coordReadVersion = 0;
   let disposed = false;
   let shareDenied = false;
@@ -85,11 +75,11 @@ export function createSidebarReadCursors(
   function mergeServerCursors(incoming: Readonly<Record<string, string>>): boolean {
     let changed = false;
     for (const [sessionId, ts] of Object.entries(incoming)) {
-      if (isForbiddenCursorKey(sessionId) || typeof ts !== 'string' || !ts) continue;
+      if (isForbiddenReadCursorKey(sessionId) || typeof ts !== 'string' || !ts) continue;
       const prev = serverKnownCursors.get(sessionId);
       if (!prev || compareMatterTimestamps(ts, prev) > 0) serverKnownCursors.set(sessionId, ts);
-      const existing = coordReadAt[sessionId];
-      // Authoritative server cursor always replaces synthetic local baselines instead of taking max.
+      const existing = Object.hasOwn(coordReadAt, sessionId) ? coordReadAt[sessionId] : undefined;
+      // Authoritative server cursor always replaces in-memory synthetic baselines instead of taking max.
       if (syntheticBaselineIds.has(sessionId)) {
         syntheticBaselineIds.delete(sessionId);
         if (existing !== ts) {
@@ -105,7 +95,6 @@ export function createSidebarReadCursors(
     }
     if (changed) {
       coordReadVersion += 1;
-      writeStorageStringMap(COORD_READ_STORAGE_KEY, coordReadAt);
     }
     return changed;
   }
@@ -115,7 +104,7 @@ export function createSidebarReadCursors(
     if (!workspace) return undefined;
     const ids = new Set<string>();
     for (const b of workspace.bindings) {
-      if (b.role === 'coordinator' && b.sessionId && !isForbiddenCursorKey(b.sessionId)) {
+      if (b.role === 'coordinator' && b.sessionId && !isForbiddenReadCursorKey(b.sessionId)) {
         ids.add(b.sessionId);
       }
     }
@@ -151,20 +140,25 @@ export function createSidebarReadCursors(
       });
   }
 
-  function persistCoordinatorRead(sessionId: string, readAt: string, activityAt: string): void {
-    if (!canSyncWithServer() || !sessionId || isForbiddenCursorKey(sessionId) || !readAt) return;
+  function persistCoordinatorRead(sessionId: string, watermark: string): void {
+    if (!canSyncWithServer() || !sessionId || isForbiddenReadCursorKey(sessionId) || !watermark) {
+      return;
+    }
     const known = serverKnownCursors.get(sessionId);
-    if (known && compareMatterTimestamps(known, activityAt) >= 0) return;
+    if (known && compareMatterTimestamps(known, watermark) >= 0) return;
     const dispatched = dispatchedActivityAt.get(sessionId);
-    if (dispatched && compareMatterTimestamps(dispatched, activityAt) >= 0) return;
+    if (dispatched && compareMatterTimestamps(dispatched, watermark) >= 0) return;
 
-    dispatchedActivityAt.set(sessionId, activityAt);
-    void markSessionsReadRequest(requestJson, [sessionId], { readAt })
+    dispatchedActivityAt.set(sessionId, watermark);
+    void markSessionsReadRequest(requestJson, [sessionId], {
+      readAt: watermark,
+      seenThrough: watermark,
+    })
       .then((res) => {
         if (!disposed && mergeServerCursors(res.cursors)) host.invalidate();
       })
       .catch((err: unknown) => {
-        if (dispatchedActivityAt.get(sessionId) === activityAt) {
+        if (dispatchedActivityAt.get(sessionId) === watermark) {
           dispatchedActivityAt.delete(sessionId);
         }
         if (disposed || isAbortError(err)) return;
@@ -183,29 +177,29 @@ export function createSidebarReadCursors(
     const activeSelected =
       visibleNow && state.consoleActive !== false ? (state.selectedSessionId ?? '') : '';
     let changed = false;
-    const toPersist: Array<{ sessionId: string; readAt: string; activityAt: string }> = [];
+    const toPersist: Array<{ sessionId: string; watermark: string }> = [];
 
     for (const b of m.bindingBySession.values()) {
       if (b.role !== 'coordinator') continue;
       const session = sessionById.get(b.sessionId);
-      const existing = coordReadAt[b.sessionId];
+      const existing = Object.hasOwn(coordReadAt, b.sessionId)
+        ? coordReadAt[b.sessionId]
+        : undefined;
       const isExplicit = b.sessionId === explicitReadSessionId;
-      const activityAt = maxTimestamp(b.lastReplyAt, session?.updatedAt);
+      // Anchor strictly to server-authored reply watermarks (never client Date.now() or session.updatedAt).
+      const replyWatermark = resolveMaxReadableWatermark(session?.lastCompletedAt, b.lastReplyAt);
 
       if (!existing) {
-        const baseline = maxTimestamp(activityAt, b.updatedAt);
+        const baseline = replyWatermark ?? resolveMaxReadableWatermark(b.updatedAt);
         if (isExplicit && baseline) {
-          const readAt = maxTimestamp(new Date(now()).toISOString(), activityAt || baseline);
-          if (readAt) {
-            syntheticBaselineIds.delete(b.sessionId);
-            coordReadAt[b.sessionId] = readAt;
-            changed = true;
-            toPersist.push({ sessionId: b.sessionId, readAt, activityAt: activityAt || baseline });
-          }
+          syntheticBaselineIds.delete(b.sessionId);
+          coordReadAt[b.sessionId] = baseline;
+          changed = true;
+          toPersist.push({ sessionId: b.sessionId, watermark: baseline });
           continue;
         }
-        // Wait for initial server hydration before synthesizing local baselines so cold starts
-        // never swallow authoritative older server cursors; never batch-POST synthetic baselines.
+        // Wait for initial server hydration before creating an in-memory-only baseline for
+        // legacy coordinators with no server cursor; never persist synthetic baselines to storage.
         if (serverHydrated && !serverKnownCursors.has(b.sessionId) && baseline) {
           coordReadAt[b.sessionId] = baseline;
           syntheticBaselineIds.add(b.sessionId);
@@ -214,34 +208,23 @@ export function createSidebarReadCursors(
         continue;
       }
 
-      const hasUnread = !!b.lastReplyAt && compareMatterTimestamps(b.lastReplyAt, existing) > 0;
-      if ((isExplicit || b.sessionId === activeSelected) && hasUnread) {
-        const readAt = maxTimestamp(
-          new Date(now()).toISOString(),
-          b.lastReplyAt,
-          session?.updatedAt,
-        );
-        if (readAt && compareMatterTimestamps(readAt, existing) > 0) {
-          syntheticBaselineIds.delete(b.sessionId);
-          coordReadAt[b.sessionId] = readAt;
-          changed = true;
-        }
-        if (readAt) {
-          toPersist.push({ sessionId: b.sessionId, readAt, activityAt: activityAt || readAt });
-        }
-      } else if (isExplicit && activityAt) {
+      const hasUnread = !!replyWatermark && compareMatterTimestamps(replyWatermark, existing) > 0;
+      if ((isExplicit || b.sessionId === activeSelected) && hasUnread && replyWatermark) {
         syntheticBaselineIds.delete(b.sessionId);
-        const readAt = maxTimestamp(new Date(now()).toISOString(), activityAt, existing);
-        if (readAt) toPersist.push({ sessionId: b.sessionId, readAt, activityAt });
+        coordReadAt[b.sessionId] = replyWatermark;
+        changed = true;
+        toPersist.push({ sessionId: b.sessionId, watermark: replyWatermark });
+      } else if (isExplicit && replyWatermark) {
+        syntheticBaselineIds.delete(b.sessionId);
+        toPersist.push({ sessionId: b.sessionId, watermark: replyWatermark });
       }
     }
 
     if (changed) {
       coordReadVersion += 1;
-      writeStorageStringMap(COORD_READ_STORAGE_KEY, coordReadAt);
     }
     for (const item of toPersist) {
-      persistCoordinatorRead(item.sessionId, item.readAt, item.activityAt);
+      persistCoordinatorRead(item.sessionId, item.watermark);
     }
     return changed;
   }
@@ -252,6 +235,21 @@ export function createSidebarReadCursors(
       const incoming = extractReadCursorsFromEvent(event);
       if (incoming && mergeServerCursors(incoming)) host.invalidate();
     }) ?? (() => {});
+
+  const onVisibilityChange = () => {
+    if (!disposed && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      refreshFromServer();
+    }
+  };
+  const onOnline = () => {
+    if (!disposed) refreshFromServer();
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', onOnline);
+  }
 
   refreshFromServer();
 
@@ -269,6 +267,12 @@ export function createSidebarReadCursors(
       disposed = true;
       fetchAbort?.abort();
       fetchAbort = undefined;
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('online', onOnline);
+      }
       unsubscribeEvents();
     },
   };

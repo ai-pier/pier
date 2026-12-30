@@ -5,6 +5,7 @@ import { SubmissionPreview } from '@ai-pier/react';
 import {
   historyLimits,
   maintenanceLabel,
+  resolveReadableSessionWatermark,
   type ParsedSessionMention,
   type Session,
 } from '@ai-pier/core';
@@ -26,6 +27,7 @@ import { jumpToPending } from './thread-header/jumpToPending.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
 import { ThreadSkeleton } from './ThreadSkeleton.tsx';
 import { useThreadMessageActions } from './workspace/useThreadMessageActions.tsx';
+import { usePaneReadReporter } from './workspace/reading-coordinator.ts';
 import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
 import { isEffectiveAttentionSession, isSessionAttentionDismissed } from './orchestration.ts';
 import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
@@ -67,6 +69,8 @@ export function SessionThreadPane({
   paneActive = true,
   shortcutsActive = true,
   onActivatePane,
+  readPaneId = 'main',
+  readPriority = 1,
   ariaLabel,
   initialHandoff,
   onClearHandoff,
@@ -204,6 +208,16 @@ export function SessionThreadPane({
     isEn,
   });
   const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
+  const readableWatermark =
+    resolveReadableSessionWatermark(current?.session) ??
+    resolveReadableSessionWatermark(listed) ??
+    '';
+  usePaneReadReporter(readPaneId, {
+    sessionId: selected,
+    watermark: readableWatermark,
+    active: isThreadActive,
+    priority: readPriority,
+  });
   const directSend = useDirectSessionSend(selected, api);
   const sendDirectMessage = directSend.mutateAsync;
   const sendThreadMessage = useCallback(

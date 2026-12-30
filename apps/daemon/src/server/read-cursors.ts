@@ -57,6 +57,7 @@ const postReadCursorsByIdsSchema = z
   .object({
     sessionIds: z.array(sessionIdSchema).min(1).max(READ_CURSOR_MAX_BATCH),
     readAt: isoTimestampSchema.optional(),
+    seenThrough: isoTimestampSchema.optional(),
   })
   .strict();
 
@@ -139,8 +140,9 @@ export function registerReadCursorRoutes(
           updates[sessionId] = clampReadCursorTimestamp(readAt, nowMs);
         }
       } else {
-        const stamp = parsed.data.readAt
-          ? clampReadCursorTimestamp(parsed.data.readAt, nowMs)
+        const rawStamp = parsed.data.seenThrough ?? parsed.data.readAt;
+        const stamp = rawStamp
+          ? clampReadCursorTimestamp(rawStamp, nowMs)
           : new Date(nowMs).toISOString();
         for (const sessionId of parsed.data.sessionIds) {
           if (isForbiddenReadCursorKey(sessionId)) {

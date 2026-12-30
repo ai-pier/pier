@@ -18,12 +18,14 @@ import { accessTokenKey } from '@ai-pier/core/local';
 import {
   assertRecallMatches,
   attentionDismissalsKey,
+  attentionDismissalsRevisionKey,
   computeDispatchDigest,
   generateOpaqueToken,
   isRetryableLegacyFailedEntry,
   journalOperationChannel,
   mergeAttentionDismissals,
   parseAttentionDismissals,
+  parseAttentionDismissalsRevision,
   removeAttentionDismissals,
   resolveRecalledEntry,
   UNCONFIRMED_DELIVERY_ERROR,
@@ -713,50 +715,102 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     );
   }
 
-  async attentionDismissals(scope = 'admin'): Promise<Record<string, string>> {
-    const res = await this.runner.query<{ value: string }>(
-      `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
-      [attentionDismissalsKey(scope)],
+  async attentionDismissalState(
+    scope = 'admin',
+  ): Promise<{ dismissals: Record<string, string>; revision: number }> {
+    const key = attentionDismissalsKey(scope);
+    const revKey = attentionDismissalsRevisionKey(scope);
+    const res = await this.runner.query<{ key: string; value: string }>(
+      `SELECT key, value FROM ${this.tables.journalSettings} WHERE key = ANY($1::text[])`,
+      [[key, revKey]],
     );
-    return parseAttentionDismissals(res.rows[0]?.value);
+    let rawDismissals: string | undefined;
+    let rawRevision: string | undefined;
+    for (const row of res.rows) {
+      if (row.key === key) rawDismissals = row.value;
+      else if (row.key === revKey) rawRevision = row.value;
+    }
+    return {
+      dismissals: parseAttentionDismissals(rawDismissals),
+      revision: parseAttentionDismissalsRevision(rawRevision),
+    };
+  }
+
+  async attentionDismissals(scope = 'admin'): Promise<Record<string, string>> {
+    return (await this.attentionDismissalState(scope)).dismissals;
   }
 
   private async updateAttentionDismissals(
     scope: string,
     mutate: (current: Record<string, string>) => Record<string, string>,
-  ): Promise<Record<string, string>> {
+  ): Promise<{ dismissals: Record<string, string>; revision: number }> {
     const key = attentionDismissalsKey(scope);
+    const revKey = attentionDismissalsRevisionKey(scope);
     return this.runner.transaction(async (tx) => {
-      const res = await tx.query<{ value: string }>(
-        `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1 FOR UPDATE`,
-        [key],
-      );
-      const next = mutate(parseAttentionDismissals(res.rows[0]?.value));
+      // Ensure both rows exist before SELECT ... FOR UPDATE so concurrent first-writes
+      // for a new principal serialize cleanly instead of overwriting each other.
       await tx.query(
-        `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-        [key, JSON.stringify(next)],
+        `INSERT INTO ${this.tables.journalSettings} (key, value)
+         VALUES ($1, '{}'), ($2, '0')
+         ON CONFLICT (key) DO NOTHING`,
+        [key, revKey],
       );
-      return next;
+      const res = await tx.query<{ key: string; value: string }>(
+        `SELECT key, value
+         FROM ${this.tables.journalSettings}
+         WHERE key = ANY($1::text[])
+         ORDER BY key
+         FOR UPDATE`,
+        [[key, revKey]],
+      );
+      let rawDismissals: string | undefined;
+      let rawRevision: string | undefined;
+      for (const row of res.rows) {
+        if (row.key === key) rawDismissals = row.value;
+        else if (row.key === revKey) rawRevision = row.value;
+      }
+      const next = mutate(parseAttentionDismissals(rawDismissals));
+      const nextRev = parseAttentionDismissalsRevision(rawRevision) + 1;
+      await tx.query(
+        `INSERT INTO ${this.tables.journalSettings} (key, value)
+         VALUES ($1, $2), ($3, $4)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [key, JSON.stringify(next), revKey, String(nextRev)],
+      );
+      return { dismissals: next, revision: nextRev };
     });
   }
 
-  dismissAttention(
+  dismissAttentionState(
     items: readonly { sessionId: string; updatedAt: string }[],
     scope = 'admin',
-  ): Promise<Record<string, string>> {
+  ): Promise<{ dismissals: Record<string, string>; revision: number }> {
     return this.updateAttentionDismissals(scope, (current) =>
       mergeAttentionDismissals(current, items),
     );
   }
 
-  restoreAttention(
-    sessionIds?: readonly string[],
+  async dismissAttention(
+    items: readonly { sessionId: string; updatedAt: string }[],
     scope = 'admin',
   ): Promise<Record<string, string>> {
+    return (await this.dismissAttentionState(items, scope)).dismissals;
+  }
+
+  restoreAttentionState(
+    sessionIds?: readonly string[],
+    scope = 'admin',
+  ): Promise<{ dismissals: Record<string, string>; revision: number }> {
     return this.updateAttentionDismissals(scope, (current) =>
       removeAttentionDismissals(current, sessionIds),
     );
+  }
+
+  async restoreAttention(
+    sessionIds?: readonly string[],
+    scope = 'admin',
+  ): Promise<Record<string, string>> {
+    return (await this.restoreAttentionState(sessionIds, scope)).dismissals;
   }
 
   async ping(): Promise<boolean> {

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { compareIsoTimestamps, type Session } from '@ai-pier/core';
+import { compareIsoTimestamps, resolveReadableSessionWatermark, type Session } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { currentBrowserShareScope } from './draft-scope.ts';
 
@@ -12,19 +12,17 @@ export interface SessionReadCursorSyncState {
 export interface SessionReadCursorSyncControllerOptions {
   markSessionsRead: Pick<PierClient, 'markSessionsRead'>['markSessionsRead'];
   debounceMs?: number;
-  now?: () => number;
   isVisible?: () => boolean;
   isShareGuest?: () => boolean;
+  onPersisted?: (cursors: Record<string, string>) => void;
 }
 
-function maxIso(...values: Array<string | undefined>): string {
-  let best = '';
-  for (const v of values) if (v && (!best || compareIsoTimestamps(v, best) > 0)) best = v;
-  return best;
-}
-
+/**
+ * Resolve the server-authoritative readable watermark for a session.
+ * Anchored strictly to `lastCompletedAt` (never `updatedAt`, `recencyAt`, or client `Date.now()`).
+ */
 export function resolveSessionReadWatermark(session: Session | undefined): string {
-  return session ? maxIso(session.updatedAt, session.lastCompletedAt, session.recencyAt) : '';
+  return resolveReadableSessionWatermark(session) ?? '';
 }
 
 /** Deduplicated, visibility-gated controller writing active session read cursors to Core. */
@@ -32,7 +30,6 @@ export function createSessionReadCursorSyncController(
   options: SessionReadCursorSyncControllerOptions,
 ) {
   const debounceMs = Math.max(0, options.debounceMs ?? 150);
-  const now = options.now ?? Date.now;
   const isVisible =
     options.isVisible ??
     (() => typeof document === 'undefined' || document.visibilityState === 'visible');
@@ -64,14 +61,25 @@ export function createSessionReadCursorSyncController(
     if (!target) return;
     const { sessionId, effectiveTs } = target;
     synced.set(sessionId, effectiveTs);
-    const readAt = maxIso(new Date(now()).toISOString(), effectiveTs);
-    void Promise.resolve(options.markSessionsRead([sessionId], { readAt })).catch((err) => {
-      if (synced.get(sessionId) === effectiveTs) synced.delete(sessionId);
-      const e =
-        err && typeof err === 'object' ? (err as { status?: unknown; code?: unknown }) : null;
-      if (e?.status === 403 && e?.code === 'share_scope_denied') shareDenied = true;
-      else if (!disposed) console.debug('[web] markSessionsRead failed', err);
-    });
+    // Strictly anchor read progress to the server-authored readable watermark; never use client Date.now().
+    void Promise.resolve(
+      options.markSessionsRead([sessionId], {
+        readAt: effectiveTs,
+        seenThrough: effectiveTs,
+      }),
+    )
+      .then((res) => {
+        if (!disposed && res?.cursors) {
+          options.onPersisted?.(res.cursors);
+        }
+      })
+      .catch((err) => {
+        if (synced.get(sessionId) === effectiveTs) synced.delete(sessionId);
+        const e =
+          err && typeof err === 'object' ? (err as { status?: unknown; code?: unknown }) : null;
+        if (e?.status === 403 && e?.code === 'share_scope_denied') shareDenied = true;
+        else if (!disposed) console.debug('[web] markSessionsRead failed', err);
+      });
   };
   const schedule = () => {
     clearTimer();

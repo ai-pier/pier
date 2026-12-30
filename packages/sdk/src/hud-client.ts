@@ -12,6 +12,7 @@ import type {
   PierEvent,
   PluginStateRecord,
   PluginStateWriteOptions,
+  PrincipalStateSnapshot,
   QuotaOverviewResponse,
   SessionDailyActivityOptions,
   SessionDailyActivityResponse,
@@ -116,6 +117,8 @@ export interface MarkSessionsReadResult {
 export interface MarkSessionsReadOptions {
   /** Explicit ISO-8601 read watermark; the daemon stamps its own clock when omitted. */
   readAt?: string;
+  /** Server-authoritative readable reply watermark seen by the client. */
+  seenThrough?: string;
   signal?: AbortSignal;
 }
 
@@ -242,11 +245,32 @@ export async function markSessionsReadRequest(
     body: JSON.stringify({
       sessionIds,
       ...(options.readAt !== undefined && { readAt: options.readAt }),
+      ...(options.seenThrough !== undefined && { seenThrough: options.seenThrough }),
     }),
   });
   return {
     cursors: sanitizeCursorMap(res?.cursors),
     updated: sanitizeCursorMap(res?.updated),
+  };
+}
+
+export async function readPrincipalStateRequest(
+  request: RequestFn,
+  options: { signal?: AbortSignal } = {},
+): Promise<PrincipalStateSnapshot> {
+  const res = await request<PrincipalStateSnapshot>('/api/principal/state', {
+    signal: options.signal,
+  });
+  return {
+    principalId:
+      typeof res?.principalId === 'string' && res.principalId ? res.principalId : 'admin',
+    readCursors: sanitizeCursorMap(res?.readCursors),
+    attentionDismissals: sanitizeCursorMap(res?.attentionDismissals),
+    attentionRevision:
+      typeof res?.attentionRevision === 'number' && Number.isSafeInteger(res.attentionRevision)
+        ? res.attentionRevision
+        : 0,
+    serverNow: typeof res?.serverNow === 'string' ? res.serverNow : new Date().toISOString(),
   };
 }
 

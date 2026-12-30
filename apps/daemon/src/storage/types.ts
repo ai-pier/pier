@@ -325,11 +325,22 @@ export interface JournalStorage {
     authorize?: (session: string, cwd: string) => MaybePromise<void>,
   ): Promise<Operation>;
   attentionDismissals(scope?: string): Promise<Record<string, string>>;
+  attentionDismissalState?(
+    scope?: string,
+  ): Promise<{ dismissals: Record<string, string>; revision: number }>;
   dismissAttention(
     items: readonly { sessionId: string; updatedAt: string }[],
     scope?: string,
   ): Promise<Record<string, string>>;
+  dismissAttentionState?(
+    items: readonly { sessionId: string; updatedAt: string }[],
+    scope?: string,
+  ): Promise<{ dismissals: Record<string, string>; revision: number }>;
   restoreAttention(sessionIds?: readonly string[], scope?: string): Promise<Record<string, string>>;
+  restoreAttentionState?(
+    sessionIds?: readonly string[],
+    scope?: string,
+  ): Promise<{ dismissals: Record<string, string>; revision: number }>;
   ping(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -474,14 +485,25 @@ export type JournalStoreInput =
         authorize?: (session: string, cwd: string) => MaybePromise<void>,
       ): MaybePromise<Operation>;
       attentionDismissals(scope?: string): MaybePromise<Record<string, string>>;
+      attentionDismissalState?(
+        scope?: string,
+      ): MaybePromise<{ dismissals: Record<string, string>; revision: number }>;
       dismissAttention(
         items: readonly { sessionId: string; updatedAt: string }[],
         scope?: string,
       ): MaybePromise<Record<string, string>>;
+      dismissAttentionState?(
+        items: readonly { sessionId: string; updatedAt: string }[],
+        scope?: string,
+      ): MaybePromise<{ dismissals: Record<string, string>; revision: number }>;
       restoreAttention(
         sessionIds?: readonly string[],
         scope?: string,
       ): MaybePromise<Record<string, string>>;
+      restoreAttentionState?(
+        sessionIds?: readonly string[],
+        scope?: string,
+      ): MaybePromise<{ dismissals: Record<string, string>; revision: number }>;
       ping(): MaybePromise<boolean>;
       close(): MaybePromise<void>;
     };

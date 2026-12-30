@@ -10,10 +10,12 @@ import type {
 } from '@ai-pier/core/agent-view';
 import type { Agent, PierEvent } from '@ai-pier/core';
 import type {
+  AttentionDismissalsSnapshot,
   AttentionSnapshot,
   CreateCatalogSnapshot,
   DaemonStatus,
   PierMcpAccess,
+  PrincipalStateSnapshot,
   DirectoryListing,
   ProbeProviderDraftInput,
   ProviderDefaults,
@@ -33,6 +35,7 @@ import type {
 import { PierClientError, wrapWriteTransportError } from './transport.ts';
 import {
   markSessionsReadRequest,
+  readPrincipalStateRequest,
   readSessionReadCursorsRequest,
   type MarkSessionsReadOptions,
 } from './hud-client.ts';
@@ -113,6 +116,10 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
   /** Persist monotonic session read cursors for one or more sessions. */
   markSessionsRead(sessionIds: readonly string[], options: MarkSessionsReadOptions = {}) {
     return markSessionsReadRequest((path, init) => this.request(path, init), sessionIds, options);
+  }
+  /** Read authoritative per-principal read cursors and attention dismissals in one round-trip. */
+  readPrincipalState(options: { signal?: AbortSignal } = {}): Promise<PrincipalStateSnapshot> {
+    return readPrincipalStateRequest((path, init) => this.request(path, init), options);
   }
   /** Read unified capability availability and sanitized enabled extension metadata. */
   readCapabilityOverview(options: { signal?: AbortSignal } = {}) {
@@ -195,18 +202,28 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
       signal: options.signal,
     });
   }
-  async attentionDismissals(options: { signal?: AbortSignal } = {}) {
-    const res = await this.request<{ dismissals: Record<string, string> }>(
+  async attentionDismissalsSnapshot(
+    options: { signal?: AbortSignal } = {},
+  ): Promise<AttentionDismissalsSnapshot> {
+    const res = await this.request<{ dismissals: Record<string, string>; revision?: number }>(
       '/api/attention/dismissals',
       options,
     );
+    return {
+      dismissals: res.dismissals,
+      revision:
+        typeof res.revision === 'number' && Number.isSafeInteger(res.revision) ? res.revision : 0,
+    };
+  }
+  async attentionDismissals(options: { signal?: AbortSignal } = {}) {
+    const res = await this.attentionDismissalsSnapshot(options);
     return res.dismissals;
   }
-  async dismissAttention(
+  async dismissAttentionSnapshot(
     items: readonly { sessionId: string; updatedAt: string }[],
     options: { signal?: AbortSignal } = {},
-  ) {
-    const res = await this.request<{ dismissals: Record<string, string> }>(
+  ): Promise<AttentionDismissalsSnapshot> {
+    const res = await this.request<{ dismissals: Record<string, string>; revision?: number }>(
       '/api/attention/dismiss',
       {
         ...options,
@@ -215,10 +232,24 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
         body: JSON.stringify({ items }),
       },
     );
+    return {
+      dismissals: res.dismissals,
+      revision:
+        typeof res.revision === 'number' && Number.isSafeInteger(res.revision) ? res.revision : 0,
+    };
+  }
+  async dismissAttention(
+    items: readonly { sessionId: string; updatedAt: string }[],
+    options: { signal?: AbortSignal } = {},
+  ) {
+    const res = await this.dismissAttentionSnapshot(items, options);
     return res.dismissals;
   }
-  async restoreAttention(sessionIds?: readonly string[], options: { signal?: AbortSignal } = {}) {
-    const res = await this.request<{ dismissals: Record<string, string> }>(
+  async restoreAttentionSnapshot(
+    sessionIds?: readonly string[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<AttentionDismissalsSnapshot> {
+    const res = await this.request<{ dismissals: Record<string, string>; revision?: number }>(
       '/api/attention/restore',
       {
         ...options,
@@ -227,6 +258,14 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
         body: JSON.stringify(sessionIds?.length ? { sessionIds } : {}),
       },
     );
+    return {
+      dismissals: res.dismissals,
+      revision:
+        typeof res.revision === 'number' && Number.isSafeInteger(res.revision) ? res.revision : 0,
+    };
+  }
+  async restoreAttention(sessionIds?: readonly string[], options: { signal?: AbortSignal } = {}) {
+    const res = await this.restoreAttentionSnapshot(sessionIds, options);
     return res.dismissals;
   }
   /** Execute a conversation MCP tool in the current workspace, via the center when paired. */

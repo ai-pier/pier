@@ -1,3 +1,5 @@
+import { createSafeReadCursorMap, isForbiddenReadCursorKey } from '@ai-pier/core';
+
 /**
  * Aligns with Core `READ_CURSOR_MAX_BATCH` (500) so large workspaces with >500
  * sessions never trigger `PierError(400)` when reading or updating read cursors.
@@ -34,12 +36,12 @@ export async function readSessionReadCursorsBatched(
   if (ids.length <= batchSize) {
     return readFn({ ...principalOpt, sessionIds: ids });
   }
-  const merged: Record<string, string> = Object.create(null) as Record<string, string>;
+  const merged = createSafeReadCursorMap();
   for (let offset = 0; offset < ids.length; offset += batchSize) {
     const chunk = ids.slice(offset, offset + batchSize);
     const partial = await readFn({ ...principalOpt, sessionIds: chunk });
     for (const [sid, ts] of Object.entries(partial)) {
-      if (sid === '__proto__' || sid === 'constructor' || sid === 'prototype') continue;
+      if (isForbiddenReadCursorKey(sid)) continue;
       merged[sid] = ts;
     }
   }

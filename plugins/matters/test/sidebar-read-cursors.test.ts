@@ -152,7 +152,7 @@ test('SSE session.read_cursors.updated clears unread dot immediately and unsubsc
           devices: [],
           runtimes: [],
         },
-        onRequest: () => ({ cursors: {} }),
+        onRequest: () => ({ cursors: { 's-lead': '2026-12-26T09:00:00.000Z' } }),
       });
 
       const cursors = createSidebarReadCursors(fake.host, () => workspace);
@@ -284,7 +284,7 @@ test('clicking unread coordinator posts read-cursors once with skew-safe readAt,
               updated: { [payload.sessionIds[0]!]: payload.readAt },
             };
           }
-          return { cursors: {} };
+          return { cursors: { 's-lead-1': '2026-12-26T09:00:00.000Z' } };
         },
       });
 
@@ -299,7 +299,7 @@ test('clicking unread coordinator posts read-cursors once with skew-safe readAt,
       assert.equal(cursors.coordReadAt['s-lead-2'], '2026-12-26T09:05:00.000Z');
       assert.equal(fake.requests.filter((r) => r.method === 'POST').length, 0);
 
-      // Explicitly clicking unread s-lead-1 posts once with max(now, lastReplyAt, updatedAt).
+      // Explicitly clicking unread s-lead-1 posts once anchored to server reply watermark.
       cursors.markCoordinatorRead('s-lead-1');
       cursors.markCoordinatorRead('s-lead-1'); // duplicate click must dedupe
       await flushMicrotasks();
@@ -310,6 +310,7 @@ test('clicking unread coordinator posts read-cursors once with skew-safe readAt,
       assert.deepEqual(posts[0]!.body, {
         sessionIds: ['s-lead-1'],
         readAt: '2026-12-26T09:10:30.000Z',
+        seenThrough: '2026-12-26T09:10:30.000Z',
       });
       assert.equal(isCoordinatorUnread(b1, cursors.coordReadAt), false);
       cursors.dispose();
@@ -513,7 +514,8 @@ test('R1 P0-2: consoleActive=false prevents background auto-read on selected coo
       assert.equal(posts.length, 1);
       assert.deepEqual(posts[0]!.body, {
         sessionIds: ['s-lead'],
-        readAt: '2026-12-26T09:12:00.000Z',
+        readAt: '2026-12-26T09:10:00.000Z',
+        seenThrough: '2026-12-26T09:10:00.000Z',
       });
       assert.equal(isCoordinatorUnread(binding, scope.coordReadAt), false);
       scope.dispose();

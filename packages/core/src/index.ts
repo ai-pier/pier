@@ -43,6 +43,7 @@ export * from './topology.ts';
 export * from './capabilities.ts';
 export * from './activity-tool.ts';
 export * from './session-activity.ts';
+export * from './session-read-state.ts';
 export * from './session-search.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
@@ -383,6 +384,7 @@ export type EventKind =
   | 'session.failed'
   | 'session.removed'
   | 'session.read_cursors.updated'
+  | 'attention.changed'
   | 'session.queue.changed'
   | 'transcript.changed'
   | 'message.added'
