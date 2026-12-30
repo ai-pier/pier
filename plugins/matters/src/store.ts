@@ -1,3 +1,4 @@
+import type { ProgressCommit, ProgressCheckpoint } from './store-types.ts';
 import {
   loadSettlementInputsSqlite,
   settleDelegationChildInSqliteTx,
@@ -56,6 +57,7 @@ import {
   delegationStatuses,
   matterDefaultPermissionModes,
   matterGrantModes,
+  progressMemoryKey,
   matterLimits,
   matterMemoryKeyPattern,
   matterSessionWorkStates,
@@ -418,6 +420,7 @@ export class SqliteMatterMemoryStore implements MatterMemoryStore {
          ON CONFLICT(matter_id, key) DO UPDATE SET
            title = excluded.title,
            content = excluded.content,
+           progress_json = NULL,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -841,6 +844,13 @@ export class MattersStore {
       throw error;
     }
     ensureCompactAndAttentionIndexesSqlite(this.db);
+    if (
+      !this.db
+        .prepare("SELECT 1 FROM pragma_table_info('matter_memory') WHERE name='progress_json'")
+        .get()
+    ) {
+      this.db.exec('ALTER TABLE matter_memory ADD COLUMN progress_json TEXT');
+    }
     this.memory = customMemoryStore ?? new SqliteMatterMemoryStore(this.db);
   }
 
@@ -1859,6 +1869,40 @@ export class MattersStore {
     const entry = this.memory.create(matterId, input);
     this.memoryChanged(matterId);
     return entry;
+  }
+
+  progressCheckpoint(matterId: string): ProgressCheckpoint | undefined {
+    const row = this.db
+      .prepare('SELECT progress_json FROM matter_memory WHERE matter_id=? AND key=?')
+      .get(matterId, progressMemoryKey);
+    return row?.progress_json ? JSON.parse(String(row.progress_json)) : undefined;
+  }
+
+  commitProgress({ matterId, previousUpdatedAt, memory, checkpoint }: ProgressCommit) {
+    if (!(this.memory instanceof SqliteMatterMemoryStore))
+      throw new PierError('distill_storage_unsupported', '当前记忆后端不支持原子精馏。', 409);
+    this.transaction(() => {
+      const lead = this.getBinding(checkpoint.fromSessionId, matterId);
+      const old = this.db
+        .prepare('SELECT updated_at FROM matter_memory WHERE matter_id=? AND key=?')
+        .get(matterId, progressMemoryKey);
+      if (
+        this.requireMatter(matterId).status !== 'active' ||
+        lead?.role !== 'coordinator' ||
+        lead.workState !== 'active' ||
+        old?.updated_at !== previousUpdatedAt
+      )
+        throw new PierError('distill_stale', '主控或交接记忆已变化。', 409);
+      const saved = this.memory.upsert(matterId, {
+        ...memory,
+        key: progressMemoryKey,
+        updatedBy: checkpoint.fromSessionId,
+      });
+      this.db
+        .prepare('UPDATE matter_memory SET progress_json=? WHERE id=?')
+        .run(JSON.stringify(checkpoint), saved.id);
+      this.db.prepare('UPDATE matters SET updated_at=? WHERE id=?').run(saved.updatedAt, matterId);
+    });
   }
 
   upsertMemory(matterId: string, input: UpsertMatterMemoryInput): MatterMemoryEntry {

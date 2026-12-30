@@ -226,6 +226,10 @@ test('degradation notes explain known cases and never surface raw reasons or suf
   const skipped = { distillStatus: 'degraded' as const, fallbackSummaryUsed: false };
   assert.equal(historyDegradation(skipped, false)?.badge, '记忆未整理');
   assert.equal(historyDegradation(skipped, true)?.badge, 'Memory skipped');
+  const partial = { ...skipped, degradedReason: 'distill_pending' };
+  assert.equal(historyDegradation(partial, false)?.badge, '部分待核实');
+  assert.equal(historyDegradation(partial, true)?.badge, 'Review pending');
+  assert.match(historyDegradation(partial, false)!.note, /已保存/);
   assert.doesNotMatch(historyDegradation(skipped, false)!.note, /已改用/);
   assert.equal(historyDegradation({ distillStatus: 'degraded' }, false)?.badge, '摘要兜底');
 });
@@ -282,4 +286,11 @@ test('failureNote formats known handover error codes in ZH/EN and never leaks st
   const knownErr = Object.assign(new Error('raw /internal/path'), { code: 'forbidden' });
   assert.match(actionErrorNote(knownErr, false), /无权/);
   assert.doesNotMatch(actionErrorNote(knownErr, false), /\/internal\/path/);
+});
+
+test('distillation defaults to five minutes and respects shorter policy overrides', () => {
+  assert.equal(defaultSuccessionPolicy().distillTimeoutMs, 300_000);
+  assert.equal(policyPatchSchema.parse({ distillTimeoutMs: 60_000 }).distillTimeoutMs, 60_000);
+  assert.ok(policyPatchSchema.safeParse({ distillTimeoutMs: 300_000 }).success);
+  assert.ok(!policyPatchSchema.safeParse({ distillTimeoutMs: 300_001 }).success);
 });

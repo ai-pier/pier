@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { distillInput } from './tools-handover.ts';
 import { type Command, InvalidArgumentError } from 'commander';
 import type { MattersClient } from './client.ts';
 import { handoverLimits } from './handover-types.ts';
@@ -22,6 +24,21 @@ export function registerHandoverCli(
   client: () => MattersClient,
   output: (data: unknown) => void,
 ) {
+  matterCommand
+    .command('progress <matterId>')
+    .description('检查交接后的进度变化和待核实项')
+    .action(async (matterId: string) => output(await client().progress(matterId)));
+  matterCommand
+    .command('distill-submit <matterId>')
+    .description('提交本次退休精馏的核实结果')
+    .requiredOption('--input <path>', '结果 JSON 文件，- 为标准输入')
+    .action(async (matterId: string, opts: { input: string }) => {
+      const result = distillInput.parse(
+        JSON.parse(readFileSync(opts.input === '-' ? 0 : opts.input, 'utf8')),
+      );
+      if (result.matterId !== matterId) throw new Error('精馏目标事项不匹配。');
+      output(await client().submitDistillation(result));
+    });
   matterCommand
     .command('handover <matterId>')
     .description('一键原子交接事项主控权，并批量改绑未完结托管单与推送富上下文交接卡')

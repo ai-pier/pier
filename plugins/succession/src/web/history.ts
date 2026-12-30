@@ -49,6 +49,23 @@ const degradedReasons = new Map<string, [string, string]>([
   ],
   ['skip_state_failed', ['原会话执行失败', 'The previous session failed']],
   ['skip_state_interrupted', ['原会话已中断', 'The previous session was interrupted']],
+  [
+    'distill_pending',
+    ['已保存交接记忆，部分进展仍需接班主控核实', 'Memory saved with progress still to verify'],
+  ],
+  [
+    'distill_missing_submission',
+    ['前任主控未提交核实结果', 'The previous coordinator did not submit a review'],
+  ],
+  [
+    'distill_stale',
+    ['主控或交接记忆在核实期间发生变化', 'The coordinator or memory changed during review'],
+  ],
+  ['distill_too_large', ['核实材料超出容量', 'The review exceeded the size limit']],
+  [
+    'distill_storage_unsupported',
+    ['记忆后端不支持保存核实记录', 'The memory store cannot save review records'],
+  ],
   ['distill_turn_failed', ['整理记忆时出错', 'The memory update failed']],
   ['turn.failed', ['整理记忆时出错', 'The memory update failed']],
   ['turn.interrupted', ['记忆整理被中断', 'The memory update was interrupted']],
@@ -250,10 +267,17 @@ export function historyDegradation(
 ) {
   const receipt = item.verificationReceipt;
   if ((item.distillStatus ?? receipt?.distillStatus) !== 'degraded') return;
+  const reason = item.degradedReason ?? receipt?.degradedReason;
+  if (reason === 'distill_pending') {
+    return {
+      badge: isEn ? 'Review pending' : '部分待核实',
+      note: degradedNote(reason, isEn, false),
+    };
+  }
   const used = item.fallbackSummaryUsed !== false;
   return {
     badge: used ? (isEn ? 'Summary fallback' : '摘要兜底') : isEn ? 'Memory skipped' : '记忆未整理',
-    note: degradedNote(item.degradedReason ?? receipt?.degradedReason, isEn, used),
+    note: degradedNote(reason, isEn, used),
   };
 }
 

@@ -1,4 +1,10 @@
 import {
+  beginReview,
+  scanProgress,
+  commitReview,
+  type ProgressReviews,
+} from './progress-verification.ts';
+import {
   PierError,
   isPierTurnTerminal,
   isReadOnlyPermissionMode,
@@ -15,13 +21,13 @@ import type {
   SessionSuccessionVerificationCheck,
 } from '@ai-pier/core/plugin';
 import type { DeliveryReceipt } from './delivery-receipt.ts';
-import { memoryPointers } from './events.ts';
+import { emitMemoryUpserted, memoryPointers } from './events.ts';
 import { isPilotCoordinator, roleVersion } from './coordinator.ts';
 import { formatIntakePrompt } from './intake.ts';
 import type { DispatchPrompt } from './prompts.ts';
 import { executeCoordinatorHandover, type HandoverWake } from './handover.ts';
 import type { HandoverMemorySummary } from './handover-types.ts';
-import type { EffectiveMatterMemory } from './model.ts';
+import { progressMemoryKey, type EffectiveMatterMemory, type Matter } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 import {
   DISTILL_PROMPT,
@@ -47,8 +53,7 @@ export {
   selectDistillationPrompt,
 };
 
-const DEFAULT_DISTILL_TIMEOUT_MS = 60_000;
-const MAX_DISTILL_TIMEOUT_MS = 60_000;
+const MAX_DISTILL_TIMEOUT_MS = 300_000;
 
 async function collectSubtreeIds(
   store: MattersStoreLike,
@@ -79,7 +84,11 @@ async function collectSubtreeIds(
 function selectTopMemories(memory: EffectiveMatterMemory): HandoverMemorySummary[] {
   const summaries: HandoverMemorySummary[] = [];
   const seen = new Set<string>();
-  const sortedOwn = [...memory.own].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const sortedOwn = [...memory.own].sort(
+    (a, b) =>
+      Number(b.key === progressMemoryKey) - Number(a.key === progressMemoryKey) ||
+      b.updatedAt.localeCompare(a.updatedAt),
+  );
   for (const entry of sortedOwn) {
     if (summaries.length >= 6) break;
     seen.add(entry.key);
@@ -93,7 +102,7 @@ function selectTopMemories(memory: EffectiveMatterMemory): HandoverMemorySummary
   for (const group of [...memory.ancestors].reverse()) {
     for (const entry of group.entries) {
       if (summaries.length >= 6) break;
-      if (seen.has(entry.key)) continue;
+      if (entry.key === progressMemoryKey || seen.has(entry.key)) continue;
       seen.add(entry.key);
       summaries.push({
         key: entry.key,
@@ -106,54 +115,137 @@ function selectTopMemories(memory: EffectiveMatterMemory): HandoverMemorySummary
   return summaries;
 }
 
+interface DistillResult {
+  distilled: boolean;
+  note: string;
+  progressNote?: string;
+}
+
 async function runBoundedDistillation(
+  host: PierPluginServerHost,
+  store: MattersStoreLike,
+  matter: Matter,
+  input: ExecuteSessionSuccessionInput,
+  reviews: ProgressReviews,
+): Promise<DistillResult> {
+  const { fromSessionId, requestId } = input;
+  const timeout = Math.max(
+    1_000,
+    Math.min(MAX_DISTILL_TIMEOUT_MS, input.distillTimeoutMs ?? MAX_DISTILL_TIMEOUT_MS),
+  );
+  const signal = AbortSignal.timeout(timeout);
+  const timedOut: DistillResult = { distilled: false, note: 'distill_timeout_fail_open' };
+  const expired = new Promise<DistillResult>((resolve) =>
+    signal.addEventListener('abort', () => resolve(timedOut), { once: true }),
+  );
+  const scan = () => scanProgress(host, store, matter, fromSessionId, input.request, signal);
+  async function run(): Promise<DistillResult> {
+    const previous = await store.progressCheckpoint(matter.id);
+    if (previous?.requestId === requestId && previous.fromSessionId === fromSessionId) {
+      const partial = previous.sources.some((s) => s.pending);
+      return {
+        distilled: !partial,
+        note: partial ? 'distill_pending' : 'already_committed',
+        progressNote: '[交接进度] 已恢复本次核实记录。',
+      };
+    }
+    let detail: Detail | undefined;
+    try {
+      detail = await host.readSession(fromSessionId, 1);
+    } catch (error) {
+      return {
+        distilled: false,
+        note: `skip_unreadable:${error instanceof PierError ? error.code : 'read_failed'}`,
+      };
+    }
+    const state = detail.session.activity.state;
+    if (detail.access.mode !== 'reply' || state !== 'idle' || detail.session.lastFailure) {
+      return {
+        distilled: false,
+        note:
+          detail.access.mode !== 'reply'
+            ? `skip_read_only:${detail.access.reasonCode ?? 'read_only'}`
+            : detail.session.lastFailure
+              ? 'skip_last_failure'
+              : `skip_state_${state}`,
+      };
+    }
+
+    const before = await scan();
+    signal.throwIfAborted();
+    const review = beginReview(
+      before,
+      matter.id,
+      fromSessionId,
+      input.externalInputObserved === true,
+      reviews,
+    );
+    let result: DistillResult;
+    try {
+      result = await waitForReview(host, fromSessionId, requestId, review.prompt, signal);
+    } finally {
+      reviews.delete(review.reviewId);
+    }
+    if (!result.distilled) return result;
+    const submission = review.submission();
+    if (!submission) return { distilled: false, note: 'distill_missing_submission' };
+    const after = await scan();
+    signal.throwIfAborted();
+    const { pending, total, checkedAt } = await commitReview(
+      store,
+      before,
+      after,
+      submission,
+      fromSessionId,
+      requestId,
+    );
+    emitMemoryUpserted(host, matter);
+    host.notifyWorkspaceChange();
+    return {
+      distilled: pending.length === 0,
+      note: pending.length ? 'distill_pending' : 'distill_verified',
+      progressNote: `[交接进度] 核实截至 ${checkedAt}，覆盖 ${total} 项，待核实 ${pending.length} 项。${pending.join('、').slice(0, 200)}`,
+    };
+  }
+  try {
+    return await Promise.race([run(), expired]);
+  } catch (error) {
+    return signal.aborted
+      ? timedOut
+      : {
+          distilled: false,
+          note: error instanceof PierError ? error.code : 'distill_review_failed',
+        };
+  }
+}
+
+function waitForReview(
   host: PierPluginServerHost,
   fromSessionId: string,
   requestId: string,
-  timeoutMs: number,
-  externalInputObserved?: boolean,
-): Promise<{ distilled: boolean; note: string }> {
-  let detail: Detail | undefined;
-  try {
-    detail = await host.readSession(fromSessionId, 1);
-  } catch (error) {
-    return {
-      distilled: false,
-      note: `skip_unreadable:${error instanceof PierError ? error.code : 'read_failed'}`,
-    };
-  }
-  const state = detail.session.activity.state;
-  if (detail.access.mode !== 'reply' || state !== 'idle' || detail.session.lastFailure) {
-    return {
-      distilled: false,
-      note:
-        detail.access.mode !== 'reply'
-          ? `skip_read_only:${detail.access.reasonCode ?? 'read_only'}`
-          : detail.session.lastFailure
-            ? 'skip_last_failure'
-            : `skip_state_${state}`,
-    };
-  }
-
-  const clampedTimeout = Math.max(1_000, Math.min(MAX_DISTILL_TIMEOUT_MS, timeoutMs));
+  distillPrompt: string,
+  signal: AbortSignal,
+): Promise<DistillResult> {
   const distillReqId = deterministicUuid(`succession-distill:${requestId}:${fromSessionId}`);
 
   return new Promise<{ distilled: boolean; note: string }>((resolve) => {
     let settled = false;
     let sawRunning = false;
-    let timer: NodeJS.Timeout | undefined;
+    let turnId: string | undefined;
+    const abort = () => finish(false, 'distill_timeout_fail_open');
     let unsubscribe: (() => void) | undefined;
 
     const finish = (distilled: boolean, note: string) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
       unsubscribe?.();
       resolve({ distilled, note });
     };
 
     unsubscribe = host.onEvent((event) => {
-      if (event.sessionId !== fromSessionId) return;
+      if (event.sessionId !== fromSessionId || (turnId && event.turnId && event.turnId !== turnId))
+        return;
       if (event.type === 'session.activity' && event.activity?.state === 'running') {
         sawRunning = true;
         return;
@@ -167,13 +259,11 @@ async function runBoundedDistillation(
       }
     });
 
-    timer = setTimeout(() => finish(false, 'distill_timeout_fail_open'), clampedTimeout);
-    timer.unref();
-
-    const distillPrompt = selectDistillationPrompt(externalInputObserved);
+    signal.addEventListener('abort', abort, { once: true });
     void host
       .sendSystemMessage(fromSessionId, distillPrompt, distillReqId, { skipTargetRedirect: true })
       .then((receipt) => {
+        turnId = receipt.turnId;
         if (receipt.turnStatus === 'failed') {
           finish(false, 'distill_turn_failed');
         }
@@ -189,7 +279,8 @@ export function registerMatterSuccessionHooks(
   store: MattersStoreLike,
   wake: HandoverWake,
   dispatchPrompts: WeakMap<object, DispatchPrompt>,
-): void {
+): ProgressReviews {
+  const reviews: ProgressReviews = new Map();
   // 1. Durable target redirect resolver backed by persisted matter_sessions.handed_over_to.
   host.registerSessionTargetResolver?.(async (sessionId) => {
     const binding = await store.getBinding(sessionId);
@@ -312,19 +403,22 @@ export function registerMatterSuccessionHooks(
       const externalObserved = input.externalInputObserved === true;
       let distilled = false;
       let distillNote: string | undefined;
+      let progressNote: string | undefined;
       let distillStatus: SessionSuccessionDistillStatus = 'skipped';
       let degradedReason: string | undefined;
       let fallbackSummary: string | undefined;
       let fallbackSummaryUsed = false;
 
-      if (!existingCreatedSessionId && input.distillBeforeCutover !== false) {
-        const distillRes = await runBoundedDistillation(
-          host,
-          input.fromSessionId,
-          input.requestId,
-          input.distillTimeoutMs ?? DEFAULT_DISTILL_TIMEOUT_MS,
-          externalObserved,
-        );
+      if (existingCreatedSessionId && input.distillBeforeCutover !== false) {
+        const saved = await store.progressCheckpoint(matter.id);
+        if (saved?.requestId === input.requestId && saved.fromSessionId === input.fromSessionId) {
+          distilled = !saved.sources.some((source) => source.pending);
+          distillStatus = distilled ? 'ok' : 'degraded';
+          if (!distilled) degradedReason = 'distill_pending';
+        }
+      } else if (input.distillBeforeCutover !== false) {
+        const distillRes = await runBoundedDistillation(host, store, matter, input, reviews);
+        progressNote = distillRes.progressNote ?? '[交接进度] 本轮未完成，全部进度待核实。';
         distilled = distillRes.distilled;
         distillNote = distillRes.note;
         if (distillRes.distilled) {
@@ -332,11 +426,12 @@ export function registerMatterSuccessionHooks(
         } else {
           distillStatus = 'degraded';
           degradedReason = distillRes.note;
-          fallbackSummary = await buildDegradedFallbackSummary(
-            host,
-            input.fromSessionId,
-            externalObserved,
-          );
+          if (!distillRes.progressNote)
+            fallbackSummary = await buildDegradedFallbackSummary(
+              host,
+              input.fromSessionId,
+              externalObserved,
+            );
           fallbackSummaryUsed = Boolean(fallbackSummary);
         }
       }
@@ -406,19 +501,25 @@ export function registerMatterSuccessionHooks(
           nextTitle,
           toSessionHint: nextTitle,
           memoryKeys: memoryPointers(effectiveMemory).memoryKeys,
-          memorySummaries: selectTopMemories(effectiveMemory),
+          memorySummaries: selectTopMemories(effectiveMemory).filter(
+            (m) =>
+              !progressNote ||
+              (m.key === progressMemoryKey && (distilled || degradedReason === 'distill_pending')),
+          ),
           openDelegations,
           sessionsById,
           childReceipts,
           supportsPierMcp,
           note: input.note,
-          ...(distillStatus === 'degraded' && {
-            degradedDistill: {
-              reason: degradedReason ?? 'distill_failed',
-              ...(fallbackSummary && { summary: fallbackSummary }),
-              externalInputObserved: externalObserved,
-            },
-          }),
+          progressNote,
+          ...(distillStatus === 'degraded' &&
+            degradedReason !== 'distill_pending' && {
+              degradedDistill: {
+                reason: degradedReason ?? 'distill_failed',
+                ...(fallbackSummary && { summary: fallbackSummary }),
+                externalInputObserved: externalObserved,
+              },
+            }),
         });
 
         const pluginData = {
@@ -590,4 +691,5 @@ export function registerMatterSuccessionHooks(
 
     return checks;
   });
+  return reviews;
 }

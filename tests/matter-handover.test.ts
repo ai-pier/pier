@@ -112,6 +112,27 @@ async function runStoreHandoverContract(
     });
     await store.recordSessionDigest('lead-a', 'Lead A latest digest');
     const leadABefore = (await store.getBinding('lead-a'))!;
+    const checkpoint = {
+      requestId: 'retirement',
+      fromSessionId: 'lead-a',
+      checkedAt: new Date().toISOString(),
+      sources: [],
+    };
+    const memory = { key: 'handover-progress', title: '交接快照', content: '已核实' };
+    await store.commitProgress({ matterId: matter.id, checkpoint, memory });
+    assert.deepEqual(await store.progressCheckpoint(matter.id), checkpoint);
+    await assert.rejects(
+      async () =>
+        store.commitProgress({
+          matterId: matter.id,
+          checkpoint,
+          memory: { ...memory, content: '不应覆盖' },
+        }),
+      /主控或交接记忆已变化/,
+    );
+    assert.equal((await store.memory.list(matter.id))[0].content, '已核实');
+    await store.upsertMemory(matter.id, { ...memory, content: '人工更新' });
+    assert.equal(await store.progressCheckpoint(matter.id), undefined);
 
     await store.assignSession(matter.id, {
       sessionId: 'lead-stale',

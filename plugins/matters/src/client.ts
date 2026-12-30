@@ -523,6 +523,20 @@ export class MattersClient {
       { signal: options.signal, method: 'DELETE' },
     );
   }
+  progress(matterId: string) {
+    return this.api.requestJson<
+      ReturnType<typeof import('./progress-verification.ts').progressDelta>
+    >('/api/matters/' + encodeURIComponent(matterId) + '/progress');
+  }
+
+  submitDistillation(input: import('./tools-handover.ts').DistillSubmission) {
+    return this.json<{ accepted: boolean }>(
+      'POST',
+      '/api/matters/' + encodeURIComponent(input.matterId) + '/distill',
+      input,
+    );
+  }
+
   handoverCoordinator(
     matterId: string,
     input: HandoverCoordinatorInput,

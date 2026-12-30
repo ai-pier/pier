@@ -298,6 +298,8 @@ export interface MatterSessionBinding extends MatterSessionIndex {
   updatedAt: string;
 }
 
+export const progressMemoryKey = 'handover-progress';
+
 export interface MatterMemoryEntry {
   id: string;
   matterId: string;

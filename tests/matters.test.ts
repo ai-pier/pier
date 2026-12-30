@@ -1305,7 +1305,7 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   const deferredMatterNames = (
     (deferredMatterSearch.structuredContent?.tools ?? []) as Array<{ name: string }>
   ).map((tool) => tool.name);
-  assert.equal(deferredMatterNames.length, 22);
+  assert.equal(deferredMatterNames.length, 24);
   for (const deferredName of [
     'matter_templates',
     'matter_intake_candidates',
@@ -1313,6 +1313,8 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     'matter_update',
     'matter_unassign',
     'matter_handover',
+    'matter_progress',
+    'matter_distill_submit',
     'matter_context_pack_get',
     'matter_context_pack_set',
     'matter_native_groups_list',

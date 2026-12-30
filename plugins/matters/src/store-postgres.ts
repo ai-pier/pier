@@ -15,13 +15,14 @@ import {
   intakeValues,
   undone,
 } from './store-intake.ts';
-import type { IntakePlacement } from './store-types.ts';
+import type { IntakePlacement, ProgressCommit, ProgressCheckpoint } from './store-types.ts';
 import type { MatterIntakeRecord } from './model.ts';
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
+  progressMemoryKey,
   matterLimits,
   type AssignMatterSessionInput,
   type CreateMatterInput,
@@ -1001,6 +1002,49 @@ export class PostgresMattersStore
     const entry = await this.memory.create(matterId, input);
     await this.memoryChanged(matterId);
     return entry;
+  }
+
+  async progressCheckpoint(matterId: string): Promise<ProgressCheckpoint | undefined> {
+    const { rows } = await this.db.query<{ progress_json: string | null }>(
+      `SELECT progress_json FROM ${this.tables.memory} WHERE matter_id=$1 AND key=$2`,
+      [matterId, progressMemoryKey],
+    );
+    return rows[0]?.progress_json ? JSON.parse(rows[0].progress_json) : undefined;
+  }
+
+  async commitProgress({ matterId, previousUpdatedAt, memory, checkpoint }: ProgressCommit) {
+    if (!(this.memory instanceof PostgresMatterMemoryStore))
+      throw new PierError('distill_storage_unsupported', '当前记忆后端不支持原子精馏。', 409);
+    await this.db.transaction(async (tx) => {
+      const matter = await tx.query(
+        `SELECT id FROM ${this.tables.matters} WHERE id=$1 AND status='active' FOR UPDATE`,
+        [matterId],
+      );
+      const lead = await tx.query(
+        `SELECT session_id FROM ${this.tables.sessions} WHERE matter_id=$1 AND session_id=$2 AND role='coordinator' AND work_state='active' FOR UPDATE`,
+        [matterId, checkpoint.fromSessionId],
+      );
+      const old = await tx.query(
+        `SELECT updated_at FROM ${this.tables.memory} WHERE matter_id=$1 AND key=$2 FOR UPDATE`,
+        [matterId, progressMemoryKey],
+      );
+      if (!matter.rows.length || !lead.rows.length || old.rows[0]?.updated_at !== previousUpdatedAt)
+        throw new PierError('distill_stale', '主控或交接记忆已变化。', 409);
+      const saved = await new PostgresMatterMemoryStore(tx, this.tables).upsert(matterId, {
+        ...memory,
+        key: progressMemoryKey,
+        updatedBy: checkpoint.fromSessionId,
+      });
+      await tx.query(`UPDATE ${this.tables.memory} SET progress_json=$1 WHERE id=$2`, [
+        JSON.stringify(checkpoint),
+        saved.id,
+      ]);
+      await tx.query(`UPDATE ${this.tables.matters} SET updated_at=$1 WHERE id=$2`, [
+        saved.updatedAt,
+        matterId,
+      ]);
+    });
+    this.touch();
   }
 
   async upsertMemory(matterId: string, input: UpsertMatterMemoryInput): Promise<MatterMemoryEntry> {

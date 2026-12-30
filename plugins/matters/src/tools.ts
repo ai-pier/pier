@@ -8,7 +8,7 @@ import { doneWhenInputArraySchema, doneWhenUpdatesArraySchema } from './done-whe
 import { stallWatchdogLimits } from './stall-watchdog.ts';
 import { matterContextPackTools } from './tools-context-packs.ts';
 import { matterDispatchTool } from './tools-dispatch.ts';
-import { matterHandoverTool } from './tools-handover.ts';
+import { matterHandoverTool, matterProgressTools } from './tools-handover.ts';
 import { matterNativeGroupTools } from './tools-native-groups.ts';
 import { matterDirectoryTools } from './tools-directory.ts';
 import { matterManagementTools } from './tools-management.ts';
@@ -620,6 +620,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
   ...matterManagementTools,
   matterDispatchTool,
   matterHandoverTool,
+  ...matterProgressTools,
   matterTemplatesTool,
   ...matterContextPackTools,
   ...matterNativeGroupTools,
