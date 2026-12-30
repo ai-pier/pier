@@ -7,9 +7,11 @@ import type {
 } from './model.ts';
 import { isPilotCoordinator } from './coordinator.ts';
 import { pickPreferredDelegation } from './delegation-precedence.ts';
+import {
+  COMPACT_TERMINAL_GOAL_CHARS,
+  compareCompactTerminalOrder,
+} from './store-compact-snapshot.ts';
 import type { MattersStoreLike } from './store-types.ts';
-
-const COMPACT_TERMINAL_GOAL_CHARS = 200;
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -84,15 +86,18 @@ export function compactWorkspaceSnapshot(
     );
   }
 
+  const extraBestTerminals: MatterDelegation[] = [];
+  for (const best of bestTerminalByTuple.values()) {
+    if (!worktreeTerminalById.has(best.id)) {
+      extraBestTerminals.push(compactTerminalDelegation(best));
+    }
+  }
+  extraBestTerminals.sort(compareCompactTerminalOrder);
   const compactDelegations: MatterDelegation[] = [
     ...openDelegations,
     ...worktreeTerminalById.values(),
+    ...extraBestTerminals,
   ];
-  for (const best of bestTerminalByTuple.values()) {
-    if (!worktreeTerminalById.has(best.id)) {
-      compactDelegations.push(compactTerminalDelegation(best));
-    }
-  }
 
   return {
     ...snapshot,
@@ -174,12 +179,57 @@ export class WorkspaceSnapshotCache {
       this.invalidateCache();
       return { revision: raw.revision, base, cacheable: false };
     }
-    this.cachedRev = revBefore;
+    if (this.cachedRev !== revBefore) {
+      this.cachedRev = revBefore;
+      this.cachedCompactBase = undefined;
+      this.cachedExperimental = undefined;
+      this.variants.clear();
+    }
     this.cachedBase = base;
-    this.cachedCompactBase = undefined;
-    this.cachedExperimental = undefined;
-    this.variants.clear();
     return { revision: revBefore, base, cacheable: true };
+  }
+
+  private async ensureCompactForCurrentRevision(): Promise<{
+    revision: number;
+    compactBase: MatterWorkspaceSnapshot;
+    cacheable: boolean;
+  }> {
+    const revBefore = this.store.revision;
+    if (this.cachedCompactBase && this.cachedRev === revBefore) {
+      return { revision: revBefore, compactBase: this.cachedCompactBase, cacheable: true };
+    }
+    if (this.cachedBase && this.cachedRev === revBefore) {
+      this.cachedCompactBase = compactWorkspaceSnapshot(this.cachedBase);
+      return { revision: revBefore, compactBase: this.cachedCompactBase, cacheable: true };
+    }
+    if (this.store.compactWorkspaceSnapshot) {
+      const raw = await this.store.compactWorkspaceSnapshot();
+      const compactBase: MatterWorkspaceSnapshot = {
+        ...raw,
+        capabilities: {
+          serverEscalationResolve: this.supportsServerEscalationResolve,
+        },
+      };
+      const revAfter = this.store.revision;
+      if (revAfter !== revBefore || raw.revision !== revBefore) {
+        this.invalidateCache();
+        return { revision: raw.revision, compactBase, cacheable: false };
+      }
+      if (this.cachedRev !== revBefore) {
+        this.cachedRev = revBefore;
+        this.cachedBase = undefined;
+        this.cachedExperimental = undefined;
+        this.variants.clear();
+      }
+      this.cachedCompactBase = compactBase;
+      return { revision: revBefore, compactBase, cacheable: true };
+    }
+    const { revision, base, cacheable } = await this.ensureBaseForCurrentRevision();
+    const compactBase = compactWorkspaceSnapshot(base);
+    if (cacheable) {
+      this.cachedCompactBase = compactBase;
+    }
+    return { revision, compactBase, cacheable };
   }
 
   async getBaseSnapshot(compact: boolean): Promise<{
@@ -187,15 +237,12 @@ export class WorkspaceSnapshotCache {
     snapshot: MatterWorkspaceSnapshot;
     cacheable: boolean;
   }> {
-    const { revision, base, cacheable } = await this.ensureBaseForCurrentRevision();
-    if (!compact) return { revision, snapshot: base, cacheable };
-    if (!cacheable) {
-      return { revision, snapshot: compactWorkspaceSnapshot(base), cacheable: false };
+    if (!compact) {
+      const { revision, base, cacheable } = await this.ensureBaseForCurrentRevision();
+      return { revision, snapshot: base, cacheable };
     }
-    if (!this.cachedCompactBase) {
-      this.cachedCompactBase = compactWorkspaceSnapshot(base);
-    }
-    return { revision, snapshot: this.cachedCompactBase, cacheable: true };
+    const { revision, compactBase, cacheable } = await this.ensureCompactForCurrentRevision();
+    return { revision, snapshot: compactBase, cacheable };
   }
 
   async getAdminResponse(compact: boolean): Promise<SerializedWorkspaceResponse> {

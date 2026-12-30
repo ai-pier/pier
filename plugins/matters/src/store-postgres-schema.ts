@@ -10,6 +10,7 @@ import {
   migrateSettlementEpochIndexesPostgresV25,
   migrateSettlementEpochIndexesPostgresV26,
 } from './store-delegation-settlement.ts';
+import { migrateCompactAndAttentionIndexesPostgresV27 } from './store-compact-snapshot.ts';
 
 export { PostgresMatterMemoryStore } from './store-postgres-memory.ts';
 
@@ -616,6 +617,7 @@ export async function migrateMattersPostgresSchema(
     await migrateSettlementEpochIndexesPostgresV24(tx, tables);
     await migrateSettlementEpochIndexesPostgresV25(tx, tables);
     await migrateSettlementEpochIndexesPostgresV26(tx, tables);
+    await migrateCompactAndAttentionIndexesPostgresV27(tx, tables);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

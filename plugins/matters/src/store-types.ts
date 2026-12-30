@@ -559,6 +559,7 @@ export interface MattersStoreLike {
     previousRevision?: number,
   ): MaybePromise<GlobalMemorySyncState>;
   workspaceSnapshot(): MaybePromise<MatterWorkspaceSnapshot>;
+  compactWorkspaceSnapshot?(): MaybePromise<MatterWorkspaceSnapshot>;
   /**
    * Targeted O(k) read of focused bindings, active matters, and child delegations for a specific
    * candidate session set (used by attention filtering to avoid full workspace scans).

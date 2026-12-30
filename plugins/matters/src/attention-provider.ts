@@ -43,13 +43,20 @@ export function createMatterAttentionProvider(
   return async (ctx) => {
     const needingHuman = await store.listDelegations({ statuses: ['needs-human'] });
     const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
+    const matterCache = new Map<string, Matter | undefined>();
     const accessCache = new Map<string, boolean>();
     const items: AttentionItem[] = [];
     for (const delegation of needingHuman) {
       if (filterSet && !filterSet.has(delegation.childSessionId)) {
         continue;
       }
-      const matter = await store.getMatter(delegation.matterId);
+      let matter: Matter | undefined;
+      if (matterCache.has(delegation.matterId)) {
+        matter = matterCache.get(delegation.matterId);
+      } else {
+        matter = await store.getMatter(delegation.matterId);
+        matterCache.set(delegation.matterId, matter);
+      }
       if (!matter) continue;
       if (!(await canReadMatter(host, ctx, matter, accessCache))) continue;
       items.push({

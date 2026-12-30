@@ -108,8 +108,21 @@ export function resolveAnchoredReviewReply(
   }
 
   if (!anchoredId) {
+    const fallbackReply = detail ? fullReply(detail) : undefined;
+    const hasPriorDeliveredReply = Boolean(delegationRearmMeta(delegation)?.lastDeliveredReplyId);
+    if (
+      childLast?.state === 'idle' &&
+      delegation.lastSummary &&
+      (!fallbackReply || hasPriorDeliveredReply)
+    ) {
+      return {
+        finalReply: undefined,
+        digest: delegation.lastSummary,
+        anchored: true,
+      };
+    }
     return {
-      finalReply: detail ? fullReply(detail) : undefined,
+      finalReply: fallbackReply,
       anchored: false,
     };
   }

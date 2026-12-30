@@ -88,6 +88,7 @@ import {
   type MatterEventCursor,
 } from './store-event-cursor.ts';
 import {
+  countActiveGlobalMemoriesPostgres,
   deleteGlobalMemoryPostgres,
   getGlobalMemoryPostgres,
   getGlobalMemoryRevisionPostgres,
@@ -98,6 +99,7 @@ import {
   markSessionGlobalMemorySeenPostgres,
   upsertGlobalMemoryPostgres,
 } from './store-global-memory.ts';
+import { loadCompactDelegationsPostgres } from './store-compact-snapshot.ts';
 import type {
   GlobalMemoryEntry,
   GlobalMemorySyncState,
@@ -1157,7 +1159,6 @@ export class PostgresMattersStore
 
   async workspaceSnapshot(): Promise<MatterWorkspaceSnapshot> {
     this.ensureOpen();
-    const activeGlobal = await this.listGlobalMemories();
     return {
       enabled: true,
       revision: this.rev,
@@ -1165,7 +1166,24 @@ export class PostgresMattersStore
       bindings: await this.listBindings(),
       delegations: await this.listDelegations(),
       memoryCounts: await this.memory.countByMatter(),
-      globalMemoryCount: activeGlobal.length,
+      globalMemoryCount: await countActiveGlobalMemoriesPostgres(this.db, this.tables),
+      globalMemoryRevision: await this.getGlobalMemoryRevision(),
+    };
+  }
+
+  async compactWorkspaceSnapshot(): Promise<MatterWorkspaceSnapshot> {
+    this.ensureOpen();
+    const bindings = (await this.listBindings()).map((b) =>
+      b.lastDigest ? { ...b, lastDigest: '' } : b,
+    );
+    return {
+      enabled: true,
+      revision: this.rev,
+      matters: await this.listMatters({ includeArchived: true }),
+      bindings,
+      delegations: await loadCompactDelegationsPostgres(this.db, this.tables),
+      memoryCounts: await this.memory.countByMatter(),
+      globalMemoryCount: await countActiveGlobalMemoriesPostgres(this.db, this.tables),
       globalMemoryRevision: await this.getGlobalMemoryRevision(),
     };
   }

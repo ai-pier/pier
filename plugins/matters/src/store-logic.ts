@@ -116,6 +116,7 @@ export type DelegationInputRow = {
   queued_id: string | null;
   client_message_id: string | null;
   text_preview: string | null;
+  updated_at?: string | null;
 };
 
 export function mapDelegationInput(row: DelegationInputRow): DelegationInput {
@@ -127,6 +128,7 @@ export function mapDelegationInput(row: DelegationInputRow): DelegationInput {
     ...(row.queued_id && { queuedId: row.queued_id }),
     ...(row.client_message_id && { clientMessageId: row.client_message_id }),
     ...(row.text_preview !== null && { textPreview: row.text_preview }),
+    ...(row.updated_at && { updatedAt: row.updated_at }),
   };
 }
 
@@ -140,7 +142,7 @@ export function delegationInputValues(id: string, input: DelegationInput) {
     input.queuedId ?? null,
     input.clientMessageId ?? null,
     input.textPreview ?? null,
-    new Date().toISOString(),
+    input.updatedAt ?? new Date().toISOString(),
   ];
 }
 

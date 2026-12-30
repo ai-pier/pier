@@ -71,6 +71,7 @@ export interface DelegationInput {
   queuedId?: string;
   clientMessageId?: string;
   textPreview?: string;
+  updatedAt?: string;
 }
 
 export const matterStatuses = ['active', 'archived'] as const;

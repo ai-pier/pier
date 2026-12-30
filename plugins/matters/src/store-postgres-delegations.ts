@@ -240,8 +240,12 @@ export abstract class PostgresMattersDelegationsBase {
     if (filter?.statuses?.length) {
       const valid = filter.statuses.filter((status) => delegationStatuses.includes(status));
       if (!valid.length) return [];
-      params.push(valid);
-      clauses.push(`status = ANY($${params.length}::text[])`);
+      if (valid.length === 1 && valid[0] === 'needs-human') {
+        clauses.push("status = 'needs-human'");
+      } else {
+        params.push(valid);
+        clauses.push(`status = ANY($${params.length}::text[])`);
+      }
     }
     if (filter?.onlyOpen) {
       clauses.push(`status NOT IN ('completed','cancelled')`);

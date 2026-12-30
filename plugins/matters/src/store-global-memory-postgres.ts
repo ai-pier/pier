@@ -88,6 +88,16 @@ export async function getGlobalMemoryRevisionPostgres(
   return res.rows[0] ? Number(res.rows[0].value) || 0 : 0;
 }
 
+export async function countActiveGlobalMemoriesPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+): Promise<number> {
+  const res = await db.query<{ count: number | string }>(
+    `SELECT COUNT(*) AS count FROM ${tables.globalMemory} WHERE deleted_at IS NULL`,
+  );
+  return Number(res.rows[0]?.count ?? 0);
+}
+
 export async function listGlobalMemoriesPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresMattersTables,

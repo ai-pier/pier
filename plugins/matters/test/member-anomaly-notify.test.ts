@@ -320,8 +320,13 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     await f.emitEvent('turn.failed', 'member-fail', { turnId: 'turn-f1', lastFailure: failure });
     await f.emitEvent('turn.interrupted', 'member-int', { turnId: 'turn-i1' });
 
-    await waitFor(() => f.sentMessages.length >= 2);
-    assert.equal(f.sentMessages.length, 2);
+    await waitFor(() => f.sentMessages.length >= 1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(
+      f.sentMessages.length,
+      1,
+      'same-matter anomalies within debounce window must coalesce into 1 batched coordinator message',
+    );
     assert.ok(f.sentMessages.every((m) => m.sessionId === 'lead-1'));
     assert.equal(
       f.sentMessages.filter((m) => m.sessionId === 'member-fail' || m.sessionId === 'member-int')

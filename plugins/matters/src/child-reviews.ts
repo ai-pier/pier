@@ -7,6 +7,7 @@ import { fullReply } from './callback-delivery.ts';
 import { formatDelegationFailureSummary } from './failure-format.ts';
 import {
   consumed,
+  extractToolOnlySummary,
   isFinalAssistantMessage,
   isTerminalActivityState,
   mergeSameRoundFailureIdentity,
@@ -287,6 +288,7 @@ export class ChildReviews {
     const last = reviewOutput(state, detail, child, event, {
       requireFreshReply: Boolean(rearmMeta?.lastRearmRequestId || rearmMeta?.pendingReplyTurnId),
       lastDeliveredReplyId: rearmMeta?.lastDeliveredReplyId,
+      consumedInput: consumedInputs.length > 0,
     });
     if (event?.type === 'message.added' && (!last?.reply || last.reply !== event.messageId)) return;
     // Existing reviews created without a checkpoint already consumed their
@@ -385,8 +387,13 @@ export class ChildReviews {
       state === 'idle' && last.reply
         ? last.reply
         : (priorReplyId ?? rearmMeta?.lastDeliveredReplyId);
+    const toolOnlySummary =
+      state === 'idle' && !last.reply && detail
+        ? extractToolOnlySummary(detail, last.historyTurn, priorReplyId)
+        : undefined;
     const settledSummary =
       failureSummary ??
+      toolOnlySummary ??
       (state === 'failed' && !last.reply
         ? '[执行失败] 本轮执行失败'
         : state === 'interrupted' && !last.reply

@@ -62,6 +62,13 @@ export function getGlobalMemoryRevisionSqlite(db: DatabaseSync): number {
   return row ? Number(row.value) || 0 : 0;
 }
 
+export function countActiveGlobalMemoriesSqlite(db: DatabaseSync): number {
+  const row = db
+    .prepare('SELECT COUNT(*) AS count FROM matter_global_memory WHERE deleted_at IS NULL')
+    .get() as { count: number | string } | undefined;
+  return Number(row?.count ?? 0);
+}
+
 export function listGlobalMemoriesSqlite(
   db: DatabaseSync,
   filter: ListGlobalMemoriesFilter = {},
