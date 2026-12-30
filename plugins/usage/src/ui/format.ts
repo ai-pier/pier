@@ -75,31 +75,23 @@ export function resolveUsageClient(input: {
   });
 }
 
-export const SERIES_COLORS_LIGHT = [
-  '#2563eb',
-  '#0d9488',
-  '#d97706',
-  '#7c3aed',
-  '#db2777',
-  '#059669',
+export const SERIES_TOKENS = [
+  'var(--pu-series-0)',
+  'var(--pu-series-1)',
+  'var(--pu-series-2)',
+  'var(--pu-series-3)',
+  'var(--pu-series-4)',
+  'var(--pu-series-5)',
 ] as const;
 
-export const SERIES_COLORS_DARK = [
-  '#60a5fa',
-  '#2dd4bf',
-  '#fbbf24',
-  '#a78bfa',
-  '#f472b6',
-  '#34d399',
-] as const;
+export const SERIES_COLORS_LIGHT = SERIES_TOKENS;
+export const SERIES_COLORS_DARK = SERIES_TOKENS;
+export const SERIES_OTHER_LIGHT = 'var(--pu-series-other)';
+export const SERIES_OTHER_DARK = 'var(--pu-series-other)';
 
-export const SERIES_OTHER_LIGHT = '#94a3b8';
-export const SERIES_OTHER_DARK = '#64748b';
-
-export function seriesColor(index: number, key: string, theme: UsageTheme): string {
-  if (key === '__other__') return theme === 'dark' ? SERIES_OTHER_DARK : SERIES_OTHER_LIGHT;
-  const palette = theme === 'dark' ? SERIES_COLORS_DARK : SERIES_COLORS_LIGHT;
-  return palette[index % palette.length];
+export function seriesColor(index: number, key: string, _theme: UsageTheme): string {
+  if (key === '__other__') return 'var(--pu-series-other)';
+  return SERIES_TOKENS[index % SERIES_TOKENS.length]!;
 }
 
 export function formatTokens(n: number): string {

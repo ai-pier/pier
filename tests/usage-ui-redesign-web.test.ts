@@ -10,17 +10,32 @@ const qaDir = resolve(root, 'dist/usage-redesign-qa');
 
 async function readDashboardCss(): Promise<string> {
   const uiDir = resolve(root, 'plugins/usage/src/ui');
-  const [base, quota, card, windowGrid, viz, session, redesign] = await Promise.all([
-    readFile(resolve(uiDir, 'usage.css'), 'utf8'),
-    readFile(resolve(uiDir, 'quota.css'), 'utf8'),
-    readFile(resolve(uiDir, 'quota-card.css'), 'utf8'),
-    readFile(resolve(uiDir, 'quota-window-grid.css'), 'utf8'),
-    readFile(resolve(uiDir, 'usage-visualizations.css'), 'utf8'),
-    readFile(resolve(uiDir, 'usage-session.css'), 'utf8'),
-    readFile(resolve(uiDir, 'usage-redesign.css'), 'utf8'),
-  ]);
+  const [base, quota, card, windowGrid, matrix, viz, session, redesign, layout, obs] =
+    await Promise.all([
+      readFile(resolve(uiDir, 'usage.css'), 'utf8'),
+      readFile(resolve(uiDir, 'quota.css'), 'utf8'),
+      readFile(resolve(uiDir, 'quota-card.css'), 'utf8'),
+      readFile(resolve(uiDir, 'quota-window-grid.css'), 'utf8'),
+      readFile(resolve(uiDir, 'quota-matrix.css'), 'utf8'),
+      readFile(resolve(uiDir, 'usage-visualizations.css'), 'utf8'),
+      readFile(resolve(uiDir, 'usage-session.css'), 'utf8'),
+      readFile(resolve(uiDir, 'usage-redesign.css'), 'utf8'),
+      readFile(resolve(uiDir, 'usage-dashboard-layout.css'), 'utf8'),
+      readFile(resolve(uiDir, 'usage-observability.css'), 'utf8'),
+    ]);
   const baseWithoutImports = base.replace(/^\s*@import\s+['"][^'"]+['"];\s*$/gm, '');
-  return [quota, card, windowGrid, viz, session, redesign, baseWithoutImports].join('\n');
+  return [
+    quota,
+    card,
+    windowGrid,
+    matrix,
+    viz,
+    session,
+    redesign,
+    baseWithoutImports,
+    layout,
+    obs,
+  ].join('\n');
 }
 
 const browserSource = `
@@ -106,8 +121,13 @@ const codexView = { target: codexTarget, current: { kind: 'available', snapshot:
 
 const kimiTarget = target('dev-studio', 'kimi-code', 'runtime.kimi-code.9f8e7d6c5b4a3928',
   'scope-kimi-03', 'gen-kimi-03');
+const kimiStaleSnapshot = { version: 1, label: 'Kimi', observedAt: iso(-20 * 60000),
+  completeness: 'complete', target: kimiTarget,
+  plan: { id: 'pro', label: 'Leaked Prior Plan' },
+  windows: [win('kimi-prior-99', 'Prior Account · 7d', 99, 5 * 86400000)] };
 const kimiView = { target: kimiTarget,
   current: { kind: 'unavailable', reason: 'scope-unverified' },
+  lastSnapshot: kimiStaleSnapshot,
   capabilities: { active: 'supported', passive: false }, freshness: 'stale', connectivity: 'online' };
 
 const cursorTarget = target('dev-studio', 'cursor-cli', 'runtime.cursor-cli.1c2d9e4f7a6b8053',
@@ -322,7 +342,7 @@ test(
           ).trim();
           assert.match(percent, /^\d+%$/);
 
-          // Quiet channels are collapsed by default with an explicit count.
+          // Quiet channels are collapsed by default with an explicit count (lazy-mounted).
           const other = page.getByTestId('quota-other-section');
           await other.waitFor();
           assert.equal(await other.evaluate((el) => (el as HTMLDetailsElement).open), false);
@@ -330,7 +350,31 @@ test(
             await page.getByTestId('quota-other-toggle').innerText(),
             /其他通道（暂不提供额度 · 3）/,
           );
-          assert.equal(await page.getByTestId('quota-other-row').count(), 3);
+          assert.equal(await page.getByTestId('quota-other-row').count(), 0);
+
+          // Attention items render as compact single-line chips without progress bars.
+          // Even when scope-unverified carries a stale 99% lastSnapshot, it must never
+          // leak into primary chrome or diagnostics.
+          const attentionItems = page.getByTestId('quota-attention-item');
+          assert.equal(await attentionItems.count(), 2);
+          for (const item of await attentionItems.all()) {
+            assert.equal(await item.getByRole('progressbar').count(), 0);
+          }
+          assert.ok(
+            !visibleText.includes('Leaked Prior Plan') && !visibleText.includes('Prior Account'),
+            `unverified scope must never leak prior snapshot (${width}-${theme})`,
+          );
+          const kimiItem = page
+            .locator('[data-testid="quota-attention-item"]', { hasText: 'Kimi Code' })
+            .first();
+          const kimiDiag = kimiItem.getByTestId('quota-card-diagnostics');
+          await kimiDiag.locator('summary').click();
+          const kimiDiagText = await kimiDiag.innerText();
+          assert.ok(
+            !kimiDiagText.includes('Prior Account') && !kimiDiagText.includes('99%'),
+            `unverified scope diagnostics must not expose historical snapshot (${width}-${theme})`,
+          );
+          await kimiDiag.locator('summary').click();
 
           // Raw identifiers exist only inside the diagnostic disclosure.
           const diag = agyCard.getByTestId('quota-card-diagnostics');
@@ -358,16 +402,16 @@ test(
             const cardRefresh = page.getByTestId('quota-card-refresh').first();
             const refreshBox = await cardRefresh.boundingBox();
             assert.ok(
-              refreshBox && refreshBox.width >= 28 && refreshBox.height >= 28,
-              'compact card refresh control is 28x28',
+              refreshBox && refreshBox.width >= 44 && refreshBox.height >= 44,
+              'mobile card refresh touch target is >= 44x44',
             );
             const expand = page.getByTestId('quota-windows-expand').first();
             const expandBox = await expand.boundingBox();
-            assert.ok(expandBox && expandBox.height >= 36, 'expand target >= 36px');
+            assert.ok(expandBox && expandBox.height >= 44, 'expand target >= 44px');
             const agyBox = await agyCard.boundingBox();
             assert.ok(
-              agyBox && agyBox.height <= 230,
-              `390px 4-window card height must be <= 230px, got ${agyBox?.height}`,
+              agyBox && agyBox.height <= 160,
+              `390px 4-window card height must be <= 160px, got ${agyBox?.height}`,
             );
             const twoColMetrics = await agyCard.evaluate((card) => {
               const items = [...card.querySelectorAll('.pier-qw-list > li')];
@@ -458,8 +502,8 @@ test(
         );
 
         // Manual card refresh hits the quota refresh endpoint for an authorized key.
-        const kimiCard = page
-          .locator('[data-testid="pier-quota-card"]', { hasText: 'Kimi Code' })
+        const kimiChip = page
+          .locator('[data-testid="quota-attention-item"]', { hasText: 'Kimi Code' })
           .first();
         const before = await page.evaluate(
           () =>
@@ -467,7 +511,7 @@ test(
               call.path.includes('/quota/refresh'),
             ).length,
         );
-        await kimiCard.getByTestId('quota-card-refresh').click();
+        await kimiChip.getByTestId('quota-card-refresh').click();
         await page.waitForFunction(
           (beforeCount) =>
             (window as unknown as { __calls: Array<{ path: string }> }).__calls.filter((call) =>

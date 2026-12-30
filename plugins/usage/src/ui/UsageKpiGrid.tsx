@@ -26,7 +26,11 @@ export function UsageKpiGrid({
 }) {
   const isEn = locale === 'en';
   return (
-    <section className="pier-usage-kpi-grid" aria-label={isEn ? 'Key metrics' : '核心指标'}>
+    <section
+      className="pier-usage-kpi-grid pier-usage-kpi-strip"
+      aria-label={isEn ? 'Key metrics' : '核心指标'}
+      data-testid="usage-kpi-strip"
+    >
       <div className="pier-usage-kpi-card" data-testid="kpi-total-tokens">
         <span className="pier-usage-kpi-label">
           <span>{isEn ? 'Total Tokens' : '总 Token'}</span>

@@ -43,11 +43,11 @@ export function StackedBarChart({
   }
 
   const width = 680;
-  const height = 224;
-  const padLeft = 56;
-  const padRight = 14;
-  const padTop = 14;
-  const padBottom = 30;
+  const height = 188;
+  const padLeft = 52;
+  const padRight = 12;
+  const padTop = 10;
+  const padBottom = 26;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
@@ -72,7 +72,7 @@ export function StackedBarChart({
 
   return (
     <div className="pier-usage-chart-wrap" onMouseLeave={() => setHoveredIdx(null)}>
-      <div className="pier-usage-chart-svg-shell">
+      <div className="pier-usage-chart-svg-shell" data-testid="usage-trend-plot">
         <svg
           className="pier-usage-chart-svg"
           viewBox={`0 0 ${width} ${height}`}
@@ -155,6 +155,7 @@ export function StackedBarChart({
                 {segments.map((seg, segIdx) => (
                   <rect
                     key={seg.key}
+                    data-trend-bar="true"
                     x={x}
                     y={seg.y}
                     width={barW}

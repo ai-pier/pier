@@ -10,6 +10,10 @@ import {
 } from './quota-display.ts';
 import { ChevronIcon } from './icons.tsx';
 
+function hasValidReset(resetIso: string | undefined): resetIso is string {
+  return Boolean(resetIso && Number.isFinite(Date.parse(resetIso)));
+}
+
 function WindowRow({
   window,
   now,
@@ -23,10 +27,8 @@ function WindowRow({
   const shortLabel = compactWindowLabel(window.label, locale);
   const isDisabled = window.state === 'disabled';
   const isExhausted = window.state === 'exhausted';
-  const resetTitle =
-    window.resetsAt && Number.isFinite(Date.parse(window.resetsAt))
-      ? quotaExactTime(window.resetsAt, locale)
-      : window.resetsAt;
+  const resetsAt = hasValidReset(window.resetsAt) ? window.resetsAt : undefined;
+  const resetTitle = resetsAt ? quotaExactTime(resetsAt, locale) : undefined;
 
   if (isDisabled) {
     const disabledLabel = en ? 'Disabled' : '暂不生效';
@@ -48,9 +50,9 @@ function WindowRow({
         </div>
         <div className="pier-qw-track is-disabled" aria-hidden="true" />
         <div className="pier-qw-foot">
-          {window.resetsAt && Number.isFinite(Date.parse(window.resetsAt)) ? (
-            <time dateTime={window.resetsAt} title={resetTitle}>
-              {formatResetCompact(window.resetsAt, now, locale)}
+          {resetsAt ? (
+            <time dateTime={resetsAt} title={resetTitle}>
+              {formatResetCompact(resetsAt, now, locale)}
             </time>
           ) : (
             <span className="pier-qw-muted-note" title={window.label}>
@@ -64,11 +66,13 @@ function WindowRow({
 
   const percent = window.metric.kind === 'percent' ? window.metric.remainingPercent : undefined;
   const tone = isExhausted ? 'critical' : percent === undefined ? 'good' : quotaWindowTone(percent);
+  const showFoot = Boolean(resetsAt) || percent === undefined || isExhausted;
   return (
     <li
       className="pier-qw-row"
       data-window-id={window.id}
       data-window-state={window.state ?? undefined}
+      data-metric="remaining"
     >
       <div className="pier-qw-top">
         <span className="pier-qw-name" title={window.label}>
@@ -94,25 +98,29 @@ function WindowRow({
           <span style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />
         </div>
       )}
-      <div className="pier-qw-foot">
-        <time dateTime={window.resetsAt} title={resetTitle}>
-          {formatResetCompact(window.resetsAt, now, locale)}
-        </time>
-        {percent === undefined && (
-          <span className="pier-qw-amount">{quotaMetricLabel(window.metric, locale)}</span>
-        )}
-        {isExhausted && (
-          <span className="pier-qw-state is-critical">{en ? 'Exhausted' : '已耗尽'}</span>
-        )}
-      </div>
+      {showFoot && (
+        <div className="pier-qw-foot">
+          {resetsAt && (
+            <time dateTime={resetsAt} title={resetTitle}>
+              {formatResetCompact(resetsAt, now, locale)}
+            </time>
+          )}
+          {percent === undefined && (
+            <span className="pier-qw-amount">{quotaMetricLabel(window.metric, locale)}</span>
+          )}
+          {isExhausted && (
+            <span className="pier-qw-state is-critical">{en ? 'Exhausted' : '已耗尽'}</span>
+          )}
+        </div>
+      )}
     </li>
   );
 }
 
 /**
- * Directly visible quota windows: compact 2-column grid when two or more
- * windows are shown, with up to four primary cells and the remainder behind
- * an explicit expand control.
+ * Directly visible quota windows: compact 2-column micro-bar grid when two or
+ * more windows are shown, with up to four primary cells and the remainder
+ * behind an explicit expand control.
  */
 export function QuotaWindowRows({
   windows,

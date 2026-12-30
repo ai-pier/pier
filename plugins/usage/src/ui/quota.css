@@ -1,120 +1,109 @@
 .pier-quota-root {
-  --pq-bg: var(--bg-canvas, var(--pier-surface, light-dark(#fff, #18181b)));
-  --pq-card-bg: var(--bg-elevated, var(--pier-surface-elevated, light-dark(#ffffff, #1d1d22)));
-  --pq-text: var(--ink-primary, var(--pier-text, light-dark(#18181b, #f4f4f5)));
-  --pq-muted: var(--ink-muted, var(--pier-muted, light-dark(#52525b, #a1a1aa)));
-  --pq-border: var(--border-default, var(--pier-border, light-dark(#d4d4d8, #3f3f46)));
-  --pq-border-strong: var(--border-strong, var(--pier-border-strong, var(--pq-border)));
+  --pq-bg: var(--bg-canvas, var(--pier-surface, Canvas));
+  --pq-surface: var(--bg-elevated, var(--pier-surface-elevated, var(--pq-bg)));
+  --pq-subtle: var(
+    --bg-subtle,
+    var(--pier-subtle-fill, color-mix(in srgb, currentColor 5%, transparent))
+  );
+  --pq-hover: var(--bg-hover, color-mix(in srgb, currentColor 9%, transparent));
+  --pq-text: var(--ink-primary, var(--pier-text, CanvasText));
+  --pq-muted: var(
+    --ink-muted,
+    var(--pier-muted, color-mix(in srgb, var(--pq-text) 56%, var(--pq-bg)))
+  );
+  --pq-border: var(
+    --border-default,
+    var(--pier-border, color-mix(in srgb, var(--pq-text) 12%, transparent))
+  );
+  --pq-border-strong: var(
+    --border-strong,
+    var(--pier-border-strong, color-mix(in srgb, var(--pq-text) 22%, transparent))
+  );
   --pq-mono: var(--font-mono, var(--pier-mono, ui-monospace, SFMono-Regular, Menlo, monospace));
+  --pq-good-ink: var(--pier-success, #047857);
+  --pq-warn-ink: var(--pier-warning, #b45309);
+  --pq-err-ink: var(--pier-danger, #b91c1c);
+  --pq-accent-ink: var(--pier-chart-0, #1d4ed8);
+  --pq-warn-bg: color-mix(in srgb, var(--pq-warn-ink) 14%, transparent);
+  --pq-err-bg: color-mix(in srgb, var(--pq-err-ink) 12%, transparent);
+  --pq-accent-bg: color-mix(in srgb, var(--pq-accent-ink) 12%, transparent);
+
   color: var(--pq-text);
-  font-family: var(--pier-font, system-ui, sans-serif);
-  font-size: 14px;
+  font-family: var(--font-sans, var(--pier-font, system-ui, sans-serif));
+  font-size: 13px;
   box-sizing: border-box;
+  font-variant-numeric: tabular-nums;
 }
+
 .pier-quota-root[data-pier-theme='light'] {
   color-scheme: light;
 }
+
+[data-theme='dark'] .pier-quota-root,
 .pier-quota-root[data-pier-theme='dark'] {
   color-scheme: dark;
+  --pq-bg: var(--bg-canvas, var(--pier-surface, #14171e));
+  --pq-surface: var(--bg-elevated, var(--pier-surface-elevated, #191d26));
+  --pq-subtle: var(--bg-subtle, var(--pier-subtle-fill, #1f2430));
+  --pq-hover: var(--bg-hover, #262c3a);
+  --pq-text: var(--ink-primary, var(--pier-text, #f3f4f6));
+  --pq-muted: var(--ink-muted, var(--pier-muted, #9ca3af));
+  --pq-border: var(--border-default, var(--pier-border, rgba(255, 255, 255, 0.1)));
+  --pq-border-strong: var(--border-strong, var(--pier-border-strong, rgba(255, 255, 255, 0.18)));
+  --pq-good-ink: var(--pier-success, #34d399);
+  --pq-warn-ink: var(--pier-warning, #fbbf24);
+  --pq-err-ink: var(--pier-danger, #f87171);
+  --pq-accent-ink: var(--pier-chart-0, #93c5fd);
 }
+
 .pier-quota-root *,
 .pier-quota-root *::before,
 .pier-quota-root *::after {
   box-sizing: border-box;
 }
-.pier-quota-overview {
-  padding: 18px;
-  border: 1px solid var(--pq-border);
-  border-radius: 12px;
-  background: var(--pq-bg);
-  margin-block: 18px;
-}
-.pier-quota-overview h2,
-.pier-quota-overview h3,
+
 .pier-quota-popover h3 {
   margin: 0 0 8px;
-  font-size: 17px;
+  font-size: 16px;
 }
-.pier-quota-root p {
-  margin: 8px 0;
-}
+
 .pier-quota-root small {
   color: var(--pq-muted);
   overflow-wrap: anywhere;
 }
-.pier-quota-overview-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 16px;
-}
-.pier-quota-overview-header > div {
-  flex: 1 1 260px;
-}
-.pier-quota-overview-header > label {
-  display: grid;
-  gap: 4px;
-}
-.pier-quota-root select {
-  min-height: 44px;
-  color: var(--pq-text);
-  background: var(--pq-bg);
-  border: 1px solid var(--pq-border);
-  padding: 8px;
-  border-radius: 6px;
-  max-width: 100%;
-}
-.pier-quota-device {
-  margin-top: 20px;
-}
-.pier-quota-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
-  gap: 12px;
-}
-.pier-quota-card {
-  min-width: 0;
-  border: 1px solid var(--pq-border);
-  border-radius: 8px;
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.pier-quota-card header {
-  display: grid;
-  gap: 8px;
-  overflow-wrap: anywhere;
-}
-.pier-quota-card strong {
-  font-size: 15px;
-}
-.pier-quota-root summary {
-  cursor: pointer;
-  min-height: 44px;
-  padding-block: 12px;
-}
+
 .pier-quota-state {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
   color: var(--pq-muted);
 }
-/* A permanently unsupported runtime is a neutral capability fact, never an
-   error/warning: keep the muted token in both color schemes and never inherit
-   any future alert tint from [data-state='unavailable']. */
+
 .pier-quota-state[data-tone='neutral'] {
   color: var(--pq-muted);
 }
+
+.pier-quota-state[data-tone='warn'] {
+  color: var(--pq-warn-ink);
+}
+
+.pier-quota-state[data-tone='err'] {
+  color: var(--pq-err-ink);
+}
+
 .pier-quota-scope-id {
   font-size: 12px;
   line-height: 1.4;
   min-width: 0;
 }
+
 .pier-quota-refresh,
 .pier-quota-badge {
   min-height: 44px;
   border: 1px solid var(--pq-border);
   border-radius: 8px;
   color: var(--pq-text);
-  background: var(--pq-bg);
+  background: var(--pq-surface);
   padding: 9px 12px;
   font: inherit;
   cursor: pointer;
@@ -122,16 +111,19 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
 .pier-quota-refresh:disabled {
   opacity: 0.65;
   cursor: not-allowed;
 }
+
 .pier-quota-root button:focus-visible,
 .pier-quota-root summary:focus-visible,
 .pier-quota-root select:focus-visible {
-  outline: 2px solid light-dark(#2563eb, #93c5fd);
-  outline-offset: 3px;
+  outline: 2px solid var(--pq-accent-ink);
+  outline-offset: 2px;
 }
+
 .pier-quota-badge {
   display: inline-flex;
   align-items: center;
@@ -140,9 +132,11 @@
   font-size: 12px;
   max-width: 440px;
 }
+
 .pier-quota-badge-text {
   min-width: 0;
 }
+
 .pier-quota-dot {
   flex: none;
   width: 6px;
@@ -150,56 +144,60 @@
   border-radius: 50%;
   background: var(--pq-muted);
 }
+
 .pier-quota-badge[data-freshness='stale'] {
   color: var(--pq-muted);
   border-style: dashed;
 }
+
 .pier-quota-badge[data-freshness='stale'] .pier-quota-dot {
-  background: light-dark(#b45309, #fbbf24);
+  background: var(--pq-warn-ink);
 }
+
 .pier-quota-badge[data-coverage='partial']:not([data-freshness='stale']) .pier-quota-dot {
   background: var(--pq-muted);
 }
+
 .pier-quota-badge[data-state='error'] .pier-quota-dot,
 .pier-quota-badge[data-state='exhausted'] .pier-quota-dot {
-  background: light-dark(#b91c1c, #f87171);
+  background: var(--pq-err-ink);
 }
+
 .pier-quota-badge[data-state='error'],
 .pier-quota-badge[data-state='exhausted'] {
-  color: light-dark(#b91c1c, #fca5a5);
+  color: var(--pq-err-ink);
 }
+
 .pier-quota-notice {
   margin: 6px 0 8px;
   padding: 8px 10px;
   border-radius: 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--pq-muted);
-  background: light-dark(#f4f4f5, #27272a);
+  background: var(--pq-subtle);
   border: 1px solid var(--pq-border);
 }
+
 .pier-quota-notice[data-tone='stale'] {
-  color: light-dark(#92400e, #fde68a);
-  background: light-dark(#fffbeb, rgba(245, 158, 11, 0.14));
-  border-color: light-dark(#fde68a, rgba(251, 191, 36, 0.3));
+  color: var(--pq-warn-ink);
+  background: var(--pq-warn-bg);
+  border-color: color-mix(in srgb, var(--pq-warn-ink) 32%, transparent);
 }
+
 .pier-session-quota {
   display: inline-flex;
   flex-shrink: 1;
   min-width: 0;
 }
-/* Compact chrome for the session header actions slot. The slot mount is
-   display:contents in both the web thread header (.thread-head-actions) and
-   the React tools menu, but the data-pier-slot ancestor stays in the DOM.
-   Higher specificity than host .thread-head-actions overrides so the embed
-   stays deterministic. Standalone badges (dashboards, harness pages) have no
-   slot ancestor and keep the 44px touch target and wrapping copy above. The
-   popover is a separate .pier-quota-popover subtree and is never targeted. */
+
+/* Session header actions slot embed */
 [data-pier-slot='session.header.actions'] .pier-quota-root.pier-session-quota {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
 }
+
 [data-pier-slot='session.header.actions'] .pier-quota-root .pier-quota-badge {
   min-height: var(--pier-header-control-height, 28px);
   padding: 2px 9px;
@@ -210,11 +208,13 @@
   min-width: 0;
   max-width: min(168px, 40vw);
 }
+
 [data-pier-slot='session.header.actions'] .pier-quota-root .pier-quota-badge-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
 [data-pier-header-density='sheet']
   [data-pier-slot='session.header.actions']
   .pier-quota-root
@@ -227,6 +227,7 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
 [data-pier-header-density='sheet']
   [data-pier-slot='session.header.actions']
   .pier-quota-root
@@ -240,15 +241,18 @@
   text-overflow: clip;
   overflow-wrap: anywhere;
 }
+
 .pier-quota-windows {
   list-style: none;
   margin: 0;
   padding: 0;
 }
+
 .pier-quota-windows > li {
   border-bottom: 1px solid var(--pq-border);
-  padding: 12px 0;
+  padding: 8px 0;
 }
+
 .pier-quota-row {
   display: flex;
   align-items: baseline;
@@ -256,59 +260,68 @@
   gap: 8px;
   flex-wrap: wrap;
 }
+
 .pier-quota-row > span {
   font-variant-numeric: tabular-nums;
 }
+
 .pier-quota-progress {
-  height: 8px;
-  border-radius: 4px;
-  background: light-dark(#e4e4e7, #3f3f46);
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pq-subtle);
   overflow: hidden;
-  margin-top: 10px;
+  margin-top: 6px;
 }
+
 .pier-quota-progress > span {
   display: block;
   height: 100%;
-  background: light-dark(#15803d, #4ade80);
+  background: var(--pq-good-ink);
 }
+
 .pier-quota-progress[data-tone='warning'] > span {
-  background: light-dark(#b45309, #fbbf24);
+  background: var(--pq-warn-ink);
 }
+
 .pier-quota-progress[data-tone='critical'] > span {
-  background: light-dark(#b91c1c, #f87171);
+  background: var(--pq-err-ink);
 }
+
 .pier-quota-popover {
-  background: var(--pq-bg);
+  background: var(--pq-surface);
   color: var(--pq-text);
-  border: 1px solid var(--pq-border);
-  border-radius: 12px;
-  box-shadow: 0 8px 32px #0003;
-  padding: 20px;
-  width: min(480px, calc(100vw - 24px));
+  border: 1px solid var(--pq-border-strong);
+  border-radius: 10px;
+  padding: 16px;
+  width: min(460px, calc(100vw - 24px));
   max-height: calc(100dvh - 48px);
   overflow: auto;
 }
+
 .pier-quota-popover::backdrop {
-  background: #0002;
+  background: color-mix(in srgb, #000 32%, transparent);
 }
+
 .pier-quota-popover .pier-quota-refresh {
-  margin-top: 12px;
+  margin-top: 10px;
   margin-right: 8px;
 }
+
 .pier-q-shared {
   display: inline-flex;
   align-items: center;
-  min-height: 20px;
-  padding: 2px 8px;
+  min-height: 18px;
+  padding: 0 6px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 550;
   line-height: 1.3;
   max-width: 100%;
   overflow-wrap: anywhere;
-  background: light-dark(rgba(15, 118, 110, 0.1), rgba(45, 212, 191, 0.16));
-  color: light-dark(#0f766e, #5eead4);
+  background: color-mix(in srgb, var(--pq-good-ink) 12%, transparent);
+  color: var(--pq-good-ink);
 }
+
 .pier-q-diag-bindings {
   list-style: none;
   margin: 0;
@@ -317,49 +330,14 @@
   flex-direction: column;
   gap: 3px;
 }
+
 @media (max-width: 450px) {
-  .pier-quota-overview {
-    padding: 12px;
-  }
-  .pier-quota-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .pier-quota-overview-header > label {
-    flex: 1 1 100%;
-  }
   .pier-quota-badge {
     max-width: 100%;
   }
-  /* Header embed only: keep the single-line capsule inside the crowded
-     360/390px actions row; the standalone badge and sheet/menu contexts keep max-width: 100%. */
   [data-pier-slot='session.header.actions'] .pier-quota-root .pier-quota-badge {
     max-width: min(140px, 38vw);
     font-size: 11px;
     padding-inline: 8px;
-  }
-  [data-pier-header-density='sheet']
-    [data-pier-slot='session.header.actions']
-    .pier-quota-root
-    .pier-quota-badge,
-  [data-pier-header-density='menu']
-    [data-pier-slot='session.header.actions']
-    .pier-quota-root
-    .pier-quota-badge {
-    max-width: 100%;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  [data-pier-header-density='sheet']
-    [data-pier-slot='session.header.actions']
-    .pier-quota-root
-    .pier-quota-badge-text,
-  [data-pier-header-density='menu']
-    [data-pier-slot='session.header.actions']
-    .pier-quota-root
-    .pier-quota-badge-text {
-    white-space: normal;
-    overflow: visible;
-    text-overflow: clip;
-    overflow-wrap: anywhere;
   }
 }
