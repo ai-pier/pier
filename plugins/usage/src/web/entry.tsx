@@ -102,21 +102,56 @@ export function register(host: PierWebPluginHost) {
     const root = createRoot(container, {
       onUncaughtError: () => console.error('Pier usage badge render failed'),
     });
+    const RUNNING_REFRESH_COOLDOWN_MS = 15_000;
+    let lastSessionId = '';
+    let lastActivityState = '';
+    let lastUpdatedAt = '';
+    let lastRefreshAt = 0;
+    let refreshSeq = 0;
+    const resolveRefreshKey = (ctx: PierWebSlotContexts['session.header.actions']): string => {
+      const { id, updatedAt, activity } = ctx.session;
+      const state = activity?.state ?? 'unknown';
+      const now = Date.now();
+      const isWorking =
+        state === 'running' || state === 'waiting-input' || state === 'waiting-approval';
+      if (id !== lastSessionId) {
+        lastSessionId = id;
+        lastActivityState = state;
+        lastUpdatedAt = updatedAt;
+        lastRefreshAt = now;
+        refreshSeq += 1;
+      } else if (state !== lastActivityState && !isWorking) {
+        lastActivityState = state;
+        lastUpdatedAt = updatedAt;
+        lastRefreshAt = now;
+        refreshSeq += 1;
+      } else if (updatedAt !== lastUpdatedAt) {
+        lastActivityState = state;
+        if (!isWorking || now - lastRefreshAt >= RUNNING_REFRESH_COOLDOWN_MS) {
+          lastUpdatedAt = updatedAt;
+          lastRefreshAt = now;
+          refreshSeq += 1;
+        }
+      } else {
+        lastActivityState = state;
+      }
+      return `${id}:${refreshSeq}`;
+    };
     const render = (ctx: PierWebSlotContexts['session.header.actions']) => {
-      const state = host.getState();
+      const refreshKey = resolveRefreshKey(ctx);
       root.render(
         <>
           <PierSessionQuotaBadge
             client={hostClient}
             sessionId={ctx.session.id}
             locale={ctx.isEn ? 'en' : 'zh'}
-            refreshKey={`${ctx.session.updatedAt}:${state.catalogRevision ?? 0}`}
+            refreshKey={refreshKey}
           />
           <PierUsageBadge
             client={hostClient}
             sessionId={ctx.session.id}
             locale={ctx.isEn ? 'en' : 'zh'}
-            refreshKey={`${ctx.session.updatedAt}:${state.catalogRevision ?? 0}`}
+            refreshKey={refreshKey}
             onClick={() => host.openSidePaneTab('usage')}
           />
         </>,

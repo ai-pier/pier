@@ -7,6 +7,10 @@
   margin: 0 0 44px;
   width: 100%;
 }
+:where([data-pier-ui]) .flow-exchange[data-settled='true'] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
 :where([data-pier-ui]) .flow-exchange .entry-assistant {
   margin: 0;
   font-size: 15px;

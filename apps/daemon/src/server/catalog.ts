@@ -1,10 +1,6 @@
 import { hostname } from 'node:os';
-import {
-  buildDiscoveryResponse,
-  writeDiscovery,
-  writeSerializedDiscovery,
-} from '../agent-routes.ts';
-import { AdminCatalogCache } from './admin-catalog-cache.ts';
+import { buildDiscoveryResponse, writeDiscovery } from '../agent-routes.ts';
+import { AdminCatalogCache, writeCachedAdminDiscovery } from './admin-catalog-cache.ts';
 import {
   PierError,
   canArchiveSession,
@@ -79,55 +75,71 @@ export function registerCatalogRoutes(
       const isDefaultAdmin = !principal || (principal.role === 'admin' && principal.id === 'admin');
       if (isDefaultAdmin) {
         const preState = await adminSessionsCache.captureVolatileState();
-        const rawResult = await directory.read();
-        const postState = await adminSessionsCache.captureVolatileState();
-        const stableRead = preState.volatileKey === postState.volatileKey;
-        const { cacheKey, expiresAtMs } = adminSessionsCache.buildKey(
-          rawResult,
-          postState.volatileKey,
-        );
-        if (stableRead) {
-          const cached = adminSessionsCache.get(includeHidden, cacheKey);
-          if (cached) {
-            req.log.debug(
-              {
-                sessions: cached.sessionCount,
-                revision: rawResult.catalog.revision,
-                includeHidden,
-                cached: true,
-              },
-              'pier.catalog.read',
-            );
-            return writeSerializedDiscovery(req, reply, cached.serialized);
-          }
+        const fastHit = adminSessionsCache.getPreRead(includeHidden, preState.preReadKey);
+        if (fastHit) {
+          req.log.debug(
+            {
+              sessions: fastHit.sessionCount,
+              revision: preState.catalogRevision,
+              includeHidden,
+              cached: true,
+            },
+            'pier.catalog.read',
+          );
+          return writeCachedAdminDiscovery(req, reply, fastHit);
         }
-        const result = await filterCatalogForPrincipal(rawResult, principal, {
-          includeHidden,
-          archivedIds: postState.archivedIds,
-        });
-        const discoveryKey = includeHidden ? 'sessions-v1/hidden' : 'sessions-v1';
-        const serialized = buildDiscoveryResponse(discoveryKey, {
-          ...result,
-          machineId: hostname(),
-        });
-        if (stableRead) {
-          adminSessionsCache.set(includeHidden, {
+        const entry = await adminSessionsCache.runSingleFlight(includeHidden, async () => {
+          const buildPreState = await adminSessionsCache.captureVolatileState();
+          const nestedHit = adminSessionsCache.getPreRead(includeHidden, buildPreState.preReadKey);
+          if (nestedHit) return nestedHit;
+          const rawResult = await directory.read();
+          const postState = await adminSessionsCache.captureVolatileState();
+          const stableRead = buildPreState.volatileKey === postState.volatileKey;
+          const { cacheKey, expiresAtMs } = adminSessionsCache.buildKey(
+            rawResult,
+            postState.volatileKey,
+          );
+          if (stableRead) {
+            const cached = adminSessionsCache.get(includeHidden, cacheKey);
+            if (cached) {
+              if (!cached.preReadKey && postState.preReadKey && !rawResult.catalog.refreshState) {
+                cached.preReadKey = postState.preReadKey;
+              }
+              return cached;
+            }
+          }
+          const result = await filterCatalogForPrincipal(rawResult, principal, {
+            includeHidden,
+            archivedIds: postState.archivedIds,
+          });
+          const discoveryKey = includeHidden ? 'sessions-v1/hidden' : 'sessions-v1';
+          const serialized = buildDiscoveryResponse(discoveryKey, {
+            ...result,
+            machineId: hostname(),
+          });
+          const nextEntry = adminSessionsCache.createEntry({
             key: cacheKey,
+            ...(stableRead && !rawResult.catalog.refreshState && postState.preReadKey
+              ? { preReadKey: postState.preReadKey }
+              : {}),
             serialized,
             sessionCount: result.sessions.length,
             expiresAtMs,
           });
-        }
+          if (stableRead) {
+            adminSessionsCache.set(includeHidden, nextEntry);
+          }
+          return nextEntry;
+        });
         req.log.debug(
           {
-            sessions: result.sessions.length,
-            revision: result.catalog.revision,
+            sessions: entry.sessionCount,
             includeHidden,
             cached: false,
           },
           'pier.catalog.read',
         );
-        return writeSerializedDiscovery(req, reply, serialized);
+        return writeCachedAdminDiscovery(req, reply, entry);
       }
       const rawResult = await directory.read();
       const result = await filterCatalogForPrincipal(rawResult, principal, { includeHidden });

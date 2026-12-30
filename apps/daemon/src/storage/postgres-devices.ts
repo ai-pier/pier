@@ -25,6 +25,7 @@ import { pgRegisterOperationRoute, pgSettleOperationRoute } from './remote-opera
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import { PostgresUplinksStore } from './postgres-uplinks.ts';
+import type { DeviceMetaSummary } from './devices-types.ts';
 import type {
   DevicesStorage,
   JoinedHub,
@@ -288,6 +289,52 @@ export class PostgresDevicesStorage implements DevicesStorage {
     const device = mapDeviceRow(res.rows[0]);
     this.ownerCache.set(id, device.ownerId);
     return device;
+  }
+
+  async hasSessionRecord(deviceId: string, sessionId: string, cwd: string): Promise<boolean> {
+    const res = await this.runner.query<{ found: boolean }>(
+      `SELECT EXISTS(
+         SELECT 1
+           FROM ${this.tables.devices} d,
+                jsonb_array_elements(COALESCE(NULLIF(d.sessions, ''), '[]')::jsonb) AS elem
+          WHERE d.id = $1
+            AND elem->>'id' = $2
+            AND elem->>'cwd' = $3
+       ) AS found`,
+      [deviceId, sessionId, cwd],
+    );
+    return Boolean(res.rows[0]?.found);
+  }
+
+  async listMeta(): Promise<readonly DeviceMetaSummary[]> {
+    const res = await this.runner.query<{
+      id: string;
+      name: string;
+      last_seen: string | null;
+      maintenance: string | null;
+      issues: string | null;
+      session_count: number | string;
+    }>(
+      `SELECT id, name, last_seen, maintenance, issues,
+              jsonb_array_length(COALESCE(NULLIF(sessions, ''), '[]')::jsonb) AS session_count
+         FROM ${this.tables.devices}
+        ORDER BY name, id`,
+    );
+    return res.rows.map((row) => {
+      const issues = row.issues ? (JSON.parse(row.issues) as SessionList['issues']) : [];
+      const maintenance = row.maintenance
+        ? (JSON.parse(row.maintenance) as PairedDevice['maintenance'])
+        : undefined;
+      return {
+        id: row.id,
+        name: row.name,
+        ...(row.last_seen && { lastSeen: row.last_seen }),
+        ...(maintenance && { maintenance }),
+        sessionCount: Number(row.session_count ?? 0),
+        issueCount: issues.length,
+        issues,
+      };
+    });
   }
 
   async rename(id: string, label: string): Promise<string> {

@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   type ReactNode,
   memo,
@@ -39,6 +40,8 @@ import type { MessageExcerpt } from './flow/message-excerpt.ts';
 import { clock, selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
 import { WorkDisclosure } from './WorkDisclosure.tsx';
 import { sectionDuration } from './flow/run-presentation.ts';
+import { stabilizeExchanges } from './flow/exchange-stability.ts';
+import { useStableFlowHost, type FlowHostScope } from './flow/useStableFlowHost.ts';
 import { WorkSteps } from './WorkSteps.tsx';
 
 export { exchangeStartAt } from '@ai-pier/core/timeline';
@@ -66,25 +69,7 @@ export interface MessageRenderers {
   attachment?: Renderer<{ messages: readonly Message[] }>;
   work?: Renderer<{ steps: readonly Message[] }>;
 }
-type FlowScope = FlowContext & {
-  hideClock?: boolean;
-  isEn: boolean;
-  client?: PierImageLoader & Partial<PierHtmlLoader>;
-  toolBodyLoader?: PierToolBodyLoader;
-  renderers?: MessageRenderers;
-  imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
-  onPreviewSession?: (sessionId: string) => void;
-  onOpenMention?: (mention: ParsedSessionMention) => void;
-  onOpenFile?: (ref: FileLinkRef) => void;
-  onQuoteMessage?: (excerpt: MessageExcerpt) => void;
-  onForwardMessage?: (excerpt: MessageExcerpt) => void;
-  multiSelectActive?: boolean;
-  selectedMessageKeys?: ReadonlySet<string>;
-  onEnterMultiSelect?: (excerpt: MessageExcerpt) => void;
-  onToggleMultiSelect?: (excerpt: MessageExcerpt) => void;
-  resolveMessageActions?: MessageActionsResolver;
-  onOpenSheet: (excerpt: MessageExcerpt) => void;
-};
+type FlowScope = FlowHostScope & { exchange: ExchangeData };
 const Scope = createContext<FlowScope | null>(null);
 function useScope() {
   const context = useContext(Scope);
@@ -241,139 +226,167 @@ const Step = memo(function Step({ message, live = false }: { message: Message; l
   );
 });
 
-function Exchange() {
-  const scope = useScope(),
-    { renderers, exchange, hideClock } = scope;
+const renderFlowStep = (message: Message, active: boolean) => (
+  <Step message={message} live={active} />
+);
+
+const Exchange = memo(function Exchange({
+  host,
+  exchange,
+}: {
+  host: FlowHostScope;
+  exchange: ExchangeData;
+}) {
+  const scope = useMemo<FlowScope>(() => ({ ...host, exchange }), [host, exchange]);
+  const { renderers, hideClock } = scope;
   const { id, prompt, answer, live, turn, startedAtMs, durationMs, images } = exchange;
-  const inputAttachments = prompt.filter((m) => m.presentation?.kind === 'attachment');
-  const workCount = exchange.content.filter((entry) => entry.kind === 'work').length;
-  const lastWork = exchange.content.findLastIndex((entry) => entry.kind === 'work');
-  return (
-    <section className="flow-exchange" data-turn={exchange.nativeTurnId ?? id} data-exchange={id}>
-      {!!prompt.length &&
-        slot(
-          renderers?.user,
-          scope,
-          { messages: prompt },
-          <UserMessageBlock
-            sessionId={scope.sessionId}
-            messages={prompt}
-            pinnedTime={exchange.lastInput}
-            isEn={scope.isEn}
-            onPreviewSession={scope.onPreviewSession}
-            onOpenMention={scope.onOpenMention}
-            onQuote={scope.onQuoteMessage}
-            onForward={scope.onForwardMessage}
-            multiSelectActive={scope.multiSelectActive}
-            selectedMessageKeys={scope.selectedMessageKeys}
-            onEnterMultiSelect={scope.onEnterMultiSelect}
-            onToggleMultiSelect={scope.onToggleMultiSelect}
-            resolveMessageActions={scope.resolveMessageActions}
-            onOpenSheet={scope.onOpenSheet}
-            attachments={
-              inputAttachments.length ? <Attachments items={inputAttachments} /> : undefined
-            }
-          />,
-        )}
-      {!!images.length && <Attachments items={images} />}
-      {exchange.content.map((entry, index) => {
-        if (entry.kind === 'work') {
-          const current = live && index === lastWork;
-          const timing =
-            workCount === 1 ? { start: startedAtMs, duration: durationMs } : clock(entry.steps);
-          return (
-            <div key={'work:' + entry.id}>
-              {slot(
-                renderers?.work,
-                scope,
-                { steps: entry.steps },
-                <WorkDisclosure
-                  id={entry.id}
-                  live={current}
-                  heading={
-                    !current && workCount > 1 && timing.duration !== undefined
-                      ? sectionDuration(timing.duration)
-                      : undefined
-                  }
-                  start={hideClock || !current ? undefined : timing.start}
-                  duration={timing.duration}
-                  status={index === lastWork ? turn?.status : undefined}
-                  toolCount={
-                    entry.steps.filter((message) => message.presentation?.kind === 'tool').length
-                  }
-                >
-                  {entry.steps.length > 0 ? (
-                    <WorkSteps
-                      entries={entry.entries}
-                      live={current}
-                      lastId={entry.steps.at(-1)?.id}
-                      activeId={exchange.activeStepId ?? null}
-                      renderStep={(message, active) => <Step message={message} live={active} />}
-                    />
-                  ) : undefined}
-                </WorkDisclosure>,
-              )}
-            </div>
-          );
-        }
-        const m = entry.message;
-        const isStreaming = Boolean((live && m.id === answer.at(-1)?.id) || m.provisional);
-        return (
-          <AnswerMessageArticle
-            key={m.id}
-            sessionId={scope.sessionId}
-            message={m}
-            isStreaming={isStreaming}
-            isEn={scope.isEn}
-            onQuote={scope.onQuoteMessage}
-            onForward={scope.onForwardMessage}
-            multiSelectActive={scope.multiSelectActive}
-            selectedMessageKeys={scope.selectedMessageKeys}
-            onEnterMultiSelect={scope.onEnterMultiSelect}
-            onToggleMultiSelect={scope.onToggleMultiSelect}
-            resolveMessageActions={scope.resolveMessageActions}
-            onOpenSheet={scope.onOpenSheet}
-          >
-            {slot(
-              renderers?.answer,
-              scope,
-              { message: m },
-              m.presentation?.kind === 'card' ? (
-                slot(
-                  renderers?.card,
-                  scope,
-                  { message: m, presentation: m.presentation },
-                  <span>{m.presentation.card.summary}</span>,
-                )
-              ) : m.presentation?.kind === 'questions' ? (
-                <QuestionsBlock message={m} presentation={m.presentation} />
-              ) : m.presentation?.kind === 'visualization' ? (
-                <VisualizationBlock message={m} presentation={m.presentation} />
-              ) : m.presentation?.kind === 'notice' ? (
-                <Step message={m} live={false} />
-              ) : (
-                <RichText
-                  messageId={m.id}
-                  text={m.text}
-                  active={live && m.id === answer.at(-1)?.id}
-                />
-              ),
-            )}
-            {m.provisional && (
-              <span className="flow-output-status">
-                {m.streamInterrupted || turn?.status === 'failed' || turn?.status === 'interrupted'
-                  ? '输出已中断，仅保留已收到的内容'
-                  : m.provisionalFrom === 'mid-message'
-                    ? '正在接收回复，仅显示已收到的内容'
-                    : '正在同步记录…'}
-              </span>
-            )}
-          </AnswerMessageArticle>
-        );
-      })}
-    </section>
+  const inputAttachments = useMemo(
+    () => prompt.filter((m) => m.presentation?.kind === 'attachment'),
+    [prompt],
   );
-}
+  const workCount = useMemo(
+    () => exchange.content.filter((entry) => entry.kind === 'work').length,
+    [exchange.content],
+  );
+  const lastWork = useMemo(
+    () => exchange.content.findLastIndex((entry) => entry.kind === 'work'),
+    [exchange.content],
+  );
+  return (
+    <Scope.Provider value={scope}>
+      <section
+        className="flow-exchange"
+        data-turn={exchange.nativeTurnId ?? id}
+        data-exchange={id}
+        data-settled={live ? undefined : 'true'}
+      >
+        {!!prompt.length &&
+          slot(
+            renderers?.user,
+            scope,
+            { messages: prompt },
+            <UserMessageBlock
+              sessionId={scope.sessionId}
+              messages={prompt}
+              pinnedTime={exchange.lastInput}
+              isEn={scope.isEn}
+              onPreviewSession={scope.onPreviewSession}
+              onOpenMention={scope.onOpenMention}
+              onQuote={scope.onQuoteMessage}
+              onForward={scope.onForwardMessage}
+              multiSelectActive={scope.multiSelectActive}
+              selectedMessageKeys={scope.selectedMessageKeys}
+              onEnterMultiSelect={scope.onEnterMultiSelect}
+              onToggleMultiSelect={scope.onToggleMultiSelect}
+              resolveMessageActions={scope.resolveMessageActions}
+              onOpenSheet={scope.onOpenSheet}
+              attachments={
+                inputAttachments.length ? <Attachments items={inputAttachments} /> : undefined
+              }
+            />,
+          )}
+        {!!images.length && <Attachments items={images} />}
+        {exchange.content.map((entry, index) => {
+          if (entry.kind === 'work') {
+            const current = live && index === lastWork;
+            const timing =
+              workCount === 1 ? { start: startedAtMs, duration: durationMs } : clock(entry.steps);
+            return (
+              <div key={'work:' + entry.id}>
+                {slot(
+                  renderers?.work,
+                  scope,
+                  { steps: entry.steps },
+                  <WorkDisclosure
+                    id={entry.id}
+                    live={current}
+                    heading={
+                      !current && workCount > 1 && timing.duration !== undefined
+                        ? sectionDuration(timing.duration)
+                        : undefined
+                    }
+                    start={hideClock || !current ? undefined : timing.start}
+                    duration={timing.duration}
+                    status={index === lastWork ? turn?.status : undefined}
+                    toolCount={
+                      entry.steps.filter((message) => message.presentation?.kind === 'tool').length
+                    }
+                  >
+                    {entry.steps.length > 0 ? (
+                      <WorkSteps
+                        entries={entry.entries}
+                        live={current}
+                        lastId={entry.steps.at(-1)?.id}
+                        activeId={exchange.activeStepId ?? null}
+                        renderStep={renderFlowStep}
+                      />
+                    ) : undefined}
+                  </WorkDisclosure>,
+                )}
+              </div>
+            );
+          }
+          const m = entry.message;
+          const isStreaming = Boolean((live && m.id === answer.at(-1)?.id) || m.provisional);
+          return (
+            <AnswerMessageArticle
+              key={m.id}
+              sessionId={scope.sessionId}
+              message={m}
+              isStreaming={isStreaming}
+              isEn={scope.isEn}
+              onQuote={scope.onQuoteMessage}
+              onForward={scope.onForwardMessage}
+              multiSelectActive={scope.multiSelectActive}
+              selectedMessageKeys={scope.selectedMessageKeys}
+              onEnterMultiSelect={scope.onEnterMultiSelect}
+              onToggleMultiSelect={scope.onToggleMultiSelect}
+              resolveMessageActions={scope.resolveMessageActions}
+              onOpenSheet={scope.onOpenSheet}
+            >
+              {slot(
+                renderers?.answer,
+                scope,
+                { message: m },
+                m.presentation?.kind === 'card' ? (
+                  slot(
+                    renderers?.card,
+                    scope,
+                    { message: m, presentation: m.presentation },
+                    <span>{m.presentation.card.summary}</span>,
+                  )
+                ) : m.presentation?.kind === 'questions' ? (
+                  <QuestionsBlock message={m} presentation={m.presentation} />
+                ) : m.presentation?.kind === 'visualization' ? (
+                  <VisualizationBlock message={m} presentation={m.presentation} />
+                ) : m.presentation?.kind === 'notice' ? (
+                  <Step message={m} live={false} />
+                ) : (
+                  <RichText
+                    messageId={m.id}
+                    text={m.text}
+                    active={live && m.id === answer.at(-1)?.id}
+                  />
+                ),
+              )}
+              {m.provisional && (
+                <span className="flow-output-status">
+                  {m.streamInterrupted ||
+                  turn?.status === 'failed' ||
+                  turn?.status === 'interrupted'
+                    ? '输出已中断，仅保留已收到的内容'
+                    : m.provisionalFrom === 'mid-message'
+                      ? '正在接收回复，仅显示已收到的内容'
+                      : '正在同步记录…'}
+                </span>
+              )}
+            </AnswerMessageArticle>
+          );
+        })}
+      </section>
+    </Scope.Provider>
+  );
+});
 
 export interface MessageFlowProps {
   pendingOutputs?: readonly LiveMessage[];
@@ -455,24 +468,54 @@ export function MessageFlow({
     isEn ??
     (typeof document !== 'undefined' &&
       document.documentElement.lang.toLowerCase().startsWith('en'));
-  const groups = useMemo(
-    () => selectExchanges(messages, { start, turns, active }),
-    [messages, start, turns, active],
-  );
+  const exchangeCacheRef = useRef<{ sessionId: string; map: Map<string, ExchangeData> }>({
+    sessionId,
+    map: new Map(),
+  });
+  const groups = useMemo(() => {
+    if (exchangeCacheRef.current.sessionId !== sessionId) {
+      exchangeCacheRef.current = { sessionId, map: new Map() };
+    }
+    return stabilizeExchanges(
+      exchangeCacheRef.current.map,
+      selectExchanges(messages, { start, turns, active }),
+    );
+  }, [sessionId, messages, start, turns, active]);
+  const closeSheet = useCallback(() => setSheetExcerpt(null), []);
   const inheritedAssets = useContext(HtmlRuntimeAssets);
-  const effectivePreviewSession = useMemo(
-    () =>
-      onPreviewSession ??
-      (onOpenMention
-        ? (targetSessionId: string) =>
-            onOpenMention({ sessionId: targetSessionId, title: targetSessionId })
-        : undefined),
-    [onPreviewSession, onOpenMention],
-  );
+  const {
+    hostScope,
+    effectivePreviewSession,
+    stableOnOpenFile,
+    stableOnQuote,
+    stableOnForward,
+    stableOnEnterMulti,
+    stableResolveActions,
+  } = useStableFlowHost({
+    sessionId,
+    agent,
+    client,
+    toolBodyLoader,
+    renderers,
+    hideClock,
+    isEn: resolvedIsEn,
+    imagePreviews,
+    onPreviewSession,
+    onOpenMention,
+    onOpenFile,
+    onQuoteMessage,
+    onForwardMessage,
+    multiSelectActive,
+    selectedMessageKeys,
+    onEnterMultiSelect,
+    onToggleMultiSelect,
+    resolveMessageActions,
+    onOpenSheet: setSheetExcerpt,
+  });
   return (
     <HtmlRuntimeAssets.Provider value={htmlRuntimeAssets ?? inheritedAssets}>
       <SessionLinkHandler.Provider value={effectivePreviewSession}>
-        <FileLinkHandler.Provider value={onOpenFile}>
+        <FileLinkHandler.Provider value={stableOnOpenFile}>
           <CardHistory messages={messages}>
             <div
               ref={containerRef}
@@ -482,33 +525,11 @@ export function MessageFlow({
               className={className}
             >
               {groups.map((exchange) => (
-                <Scope.Provider
+                <Exchange
                   key={sessionId + ':' + exchange.id}
-                  value={{
-                    sessionId,
-                    agent,
-                    client,
-                    toolBodyLoader,
-                    exchange,
-                    renderers,
-                    hideClock,
-                    isEn: resolvedIsEn,
-                    imagePreviews,
-                    onPreviewSession,
-                    onOpenMention,
-                    onOpenFile,
-                    onQuoteMessage,
-                    onForwardMessage,
-                    multiSelectActive,
-                    selectedMessageKeys,
-                    onEnterMultiSelect,
-                    onToggleMultiSelect,
-                    resolveMessageActions,
-                    onOpenSheet: setSheetExcerpt,
-                  }}
-                >
-                  <Exchange />
-                </Scope.Provider>
+                  host={hostScope}
+                  exchange={exchange}
+                />
               ))}
               {!!pendingOutputs?.length && (
                 <UnlinkedOutputs key={sessionId} outputs={pendingOutputs} />
@@ -517,20 +538,20 @@ export function MessageFlow({
             <MessageActionSheet
               excerpt={multiSelectActive ? null : sheetExcerpt}
               isEn={resolvedIsEn}
-              onClose={() => setSheetExcerpt(null)}
-              onQuote={onQuoteMessage}
-              onForward={onForwardMessage}
-              onEnterMultiSelect={onEnterMultiSelect}
-              resolveMessageActions={resolveMessageActions}
+              onClose={closeSheet}
+              onQuote={stableOnQuote}
+              onForward={stableOnForward}
+              onEnterMultiSelect={stableOnEnterMulti}
+              resolveMessageActions={stableResolveActions}
             />
             <TextSelectionActionPopover
               containerRef={containerRef}
               sessionId={sessionId}
               enabled={!multiSelectActive}
               isEn={resolvedIsEn}
-              onQuote={onQuoteMessage}
-              onForward={onForwardMessage}
-              resolveMessageActions={resolveMessageActions}
+              onQuote={stableOnQuote}
+              onForward={stableOnForward}
+              resolveMessageActions={stableResolveActions}
             />
           </CardHistory>
         </FileLinkHandler.Provider>

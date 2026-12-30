@@ -1,5 +1,12 @@
 import { OutlineFab } from './OutlineFab.tsx';
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type UIEvent,
+  type WheelEvent,
+} from 'react';
 import {
   parsePromptEnvelopes,
   type Detail,
@@ -242,6 +249,51 @@ export function Transcript({
     [earlier, messages, start],
   );
 
+  const scrollStateRef = useRef({
+    hasEarlier,
+    earlierLoading,
+    hasError: Boolean(earlierError),
+    hasMessages: messages.length > 0,
+    triggerEarlier,
+  });
+  scrollStateRef.current = {
+    hasEarlier,
+    earlierLoading,
+    hasError: Boolean(earlierError),
+    hasMessages: messages.length > 0,
+    triggerEarlier,
+  };
+
+  const handleScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    const state = scrollStateRef.current;
+    const result = guard.current!.handleScroll(el, {
+      hasEarlier: state.hasEarlier,
+      loading: state.earlierLoading,
+      hasError: state.hasError,
+      hasMessages: state.hasMessages,
+    });
+    setScrollable((prev) => (prev === result.scrollable ? prev : result.scrollable));
+    const nextShowLatest = result.scrollable && !result.follow;
+    setShowLatest((prev) => (prev === nextShowLatest ? prev : nextShowLatest));
+    if (result.shouldLoad) state.triggerEarlier(false);
+  }, []);
+
+  const handleWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    const state = scrollStateRef.current;
+    if (
+      guard.current!.handleWheel(el, event.deltaY, {
+        hasEarlier: state.hasEarlier,
+        loading: state.earlierLoading,
+        hasError: state.hasError,
+        hasMessages: state.hasMessages,
+      })
+    ) {
+      state.triggerEarlier(false);
+    }
+  }, []);
+
   return (
     <div className="transcript-shell pier-content-fade-in">
       <div
@@ -249,32 +301,8 @@ export function Transcript({
         className="transcript"
         data-testid="transcript"
         aria-label={isEn ? 'Conversation transcript' : '对话记录'}
-        onScroll={(event) => {
-          const el = event.currentTarget;
-          const result = guard.current!.handleScroll(el, {
-            hasEarlier,
-            loading: earlierLoading,
-            hasError: Boolean(earlierError),
-            hasMessages: messages.length > 0,
-          });
-          setScrollable((prev) => (prev === result.scrollable ? prev : result.scrollable));
-          const nextShowLatest = result.scrollable && !result.follow;
-          setShowLatest((prev) => (prev === nextShowLatest ? prev : nextShowLatest));
-          if (result.shouldLoad) triggerEarlier(false);
-        }}
-        onWheel={(event) => {
-          const el = event.currentTarget;
-          if (
-            guard.current!.handleWheel(el, event.deltaY, {
-              hasEarlier,
-              loading: earlierLoading,
-              hasError: Boolean(earlierError),
-              hasMessages: messages.length > 0,
-            })
-          ) {
-            triggerEarlier(false);
-          }
-        }}
+        onScroll={handleScroll}
+        onWheel={handleWheel}
       >
         <div ref={reading} className="reading">
           {hasEarlier && (

@@ -16,7 +16,11 @@ import type {
   SessionList,
 } from '@ai-pier/core';
 import { SessionOwnershipPublicationGate } from './session-ownership-publication.ts';
-import { buildPluginEventBody, type EventEmission } from './storage/event-logic.ts';
+import {
+  buildPluginEventBody,
+  classifyDeviceCatalogSessionEvent,
+  type EventEmission,
+} from './storage/event-logic.ts';
 import type {
   CatalogScanOptions,
   DeviceCatalogSync,
@@ -243,6 +247,9 @@ export class EventStore {
       this.db.prepare('SELECT value FROM event_settings WHERE key=?').get(key)?.value ?? 0,
     );
   }
+  catalogMeta() {
+    return this.observations.catalogMeta();
+  }
   /** One SQLite snapshot of the local summaries and their source health. */
   catalogAfter(revision: number) {
     return this.observations.catalogAfter(revision);
@@ -453,18 +460,23 @@ export class EventStore {
       // A gap invalidates open transcripts even when every session summary is identical.
       // The replay checkpoint and those invalidations must survive together.
       if (expiredReplay) this.saveDeviceCursor(deviceId, baseline.epoch, baseline.cursor);
-      const force = sync.force || expiredReplay;
+      const force = Boolean(sync.force || expiredReplay);
+      const directoryChanged = Boolean(sync.directoryChanged);
       const old = new Map(previous.map((session) => [session.id, session]));
-      let changed = force;
+      let changed = force || directoryChanged;
       const ownerField = sync.ownerId ? { ownerId: sync.ownerId } : {};
       for (const session of current) {
         const prior = old.get(session.id);
         old.delete(session.id);
-        if (!prior || force || JSON.stringify(prior) !== JSON.stringify(session)) {
+        const eventType = classifyDeviceCatalogSessionEvent(prior, session, {
+          force,
+          directoryChanged,
+        });
+        if (eventType) {
           changed = true;
           this.emit(
             { ...session, id: `device.${deviceId}.${session.id}` },
-            { type: prior ? 'session.updated' : 'session.discovered', ...ownerField },
+            { type: eventType, ...ownerField },
           );
         }
       }

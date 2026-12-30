@@ -1,4 +1,4 @@
-import { useContext, useMemo, type ReactNode } from 'react';
+import { memo, useContext, useMemo, type ReactNode } from 'react';
 import type { Message, ParsedSessionMention } from '@ai-pier/core';
 import { BubbleTransformer, UserBubble } from './UserBubble.tsx';
 import {
@@ -67,7 +67,7 @@ export interface UserMessageBlockProps {
   resolveMessageActions?: MessageActionsResolver;
 }
 
-export function UserMessageBlock({
+export const UserMessageBlock = memo(function UserMessageBlock({
   sessionId,
   messages,
   pinnedTime,
@@ -128,7 +128,7 @@ export function UserMessageBlock({
       }
     />
   );
-}
+});
 
 export interface AnswerMessageArticleProps {
   sessionId: string;
@@ -146,7 +146,7 @@ export interface AnswerMessageArticleProps {
   children: ReactNode;
 }
 
-export function AnswerMessageArticle({
+export const AnswerMessageArticle = memo(function AnswerMessageArticle({
   sessionId,
   message,
   isStreaming,
@@ -249,4 +249,4 @@ export function AnswerMessageArticle({
       )}
     </article>
   );
-}
+});

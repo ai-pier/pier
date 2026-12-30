@@ -541,7 +541,7 @@ test('catalogBatchMs coalesces catalog bursts without delaying single-session re
   );
 });
 
-test('omitting batchMs enables the default 1200ms catalogBatchMs while explicit batchMs stays compact', async (t) => {
+test('omitting batchMs enables the default 4000ms catalogBatchMs while explicit batchMs stays compact', async (t) => {
   const defaultCache = new QueryClient();
   const defaultStream = feed();
   let defaultCatalogReads = 0;
@@ -573,7 +573,7 @@ test('omitting batchMs enables the default 1200ms catalogBatchMs while explicit 
   assert.equal(
     defaultCatalogReads,
     1,
-    'default catalogBatchMs (1200ms) must coalesce bursts beyond the 50ms session batch window',
+    'default catalogBatchMs (4000ms) must coalesce bursts beyond the 50ms session batch window',
   );
 
   // Explicit batchMs without catalogBatchMs preserves compact interval for existing callers/tests.

@@ -372,7 +372,7 @@ export class DeviceHub {
           .then((device) => {
             const sessions = device?.sessions ?? [];
             return this.events?.deviceCatalog(id, sessions, sessions, {
-              force: true,
+              directoryChanged: true,
               ...(device?.ownerId && { ownerId: device.ownerId }),
             });
           })
@@ -393,7 +393,7 @@ export class DeviceHub {
       const device = await this.store.get(id);
       if (device)
         await this.events?.deviceCatalog(id, device.sessions, device.sessions, {
-          force: true,
+          directoryChanged: true,
           ...(device.ownerId && { ownerId: device.ownerId }),
         });
       return { ok: true };
@@ -575,7 +575,9 @@ export class DeviceHub {
       );
       if (this.links.get(id) !== link) return;
       link.ready = true;
-      await this.saveCatalog(id, initial.sessions as Session[], initial.issues, { force: true });
+      await this.saveCatalog(id, initial.sessions as Session[], initial.issues, {
+        directoryChanged: true,
+      });
       const connectedDevice = await this.store.get(id);
       this.notifyDeviceStatus(id, true, connectedDevice?.ownerId);
       stage = 'ready';
@@ -611,10 +613,10 @@ export class DeviceHub {
     await this.store.snapshot(id, sessions, issues);
     const after = await this.store.get(id);
     const ownerId = after?.ownerId ?? before?.ownerId;
-    const force = sync.force || JSON.stringify(before?.issues ?? []) !== JSON.stringify(issues);
+    const issuesChanged = JSON.stringify(before?.issues ?? []) !== JSON.stringify(issues);
     await this.events?.deviceCatalog(id, old, after?.sessions ?? [], {
       ...sync,
-      force,
+      ...(issuesChanged && { directoryChanged: true }),
       ...(ownerId && { ownerId }),
     });
   }

@@ -25,6 +25,7 @@ import type { EventStorage } from './event-types.ts';
 import type { SessionSearchStorage } from './session-search-types.ts';
 import type { DevicesStorage, DevicesStoreInput } from './devices-types.ts';
 export type {
+  DeviceMetaSummary,
   DevicesStorage,
   DevicesStoreInput,
   JoinedHub,

@@ -380,6 +380,25 @@ const Chunk = memo(function Chunk({ content, growing }: { content: string; growi
   );
 });
 
+const ChunkScope = memo(function ChunkScope({
+  offset,
+  ids,
+  content,
+  growing,
+}: {
+  offset: number;
+  ids: ReadonlyMap<number, string>;
+  content: string;
+  growing: boolean;
+}) {
+  const scope = useMemo(() => ({ offset, ids }), [offset, ids]);
+  return (
+    <blockScope.Provider value={scope}>
+      <Chunk content={content} growing={growing} />
+    </blockScope.Provider>
+  );
+});
+
 export const RichText = memo(function RichText({
   text,
   active = false,
@@ -409,9 +428,13 @@ export const RichText = memo(function RichText({
   const content = (
     <div className="markdown">
       {chunks.map((chunk, index) => (
-        <blockScope.Provider key={chunk.start} value={{ offset: chunk.start, ids }}>
-          <Chunk content={chunk.content} growing={active && index === chunks.length - 1} />
-        </blockScope.Provider>
+        <ChunkScope
+          key={chunk.start}
+          offset={chunk.start}
+          ids={ids}
+          content={chunk.content}
+          growing={active && index === chunks.length - 1}
+        />
       ))}
     </div>
   );

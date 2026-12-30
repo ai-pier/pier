@@ -1,4 +1,4 @@
-import { useEffect, useRef, useLayoutEffect, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useLayoutEffect, useState, type ReactNode } from 'react';
 import type { FileChange, Presentation, StepStatus, ToolBody, ToolBodyRef } from '@ai-pier/core';
 import { normalizePlanStepStatus, type PlanStepItem } from '@ai-pier/core/timeline';
 import type { PierToolBodyLoader } from '../tool-body-loader.ts';
@@ -296,7 +296,7 @@ function DeferredToolFields({
   );
 }
 
-export function ToolStep({
+export const ToolStep = memo(function ToolStep({
   tool,
   live,
   client,
@@ -395,7 +395,7 @@ export function ToolStep({
       )}
     </Disclosure>
   );
-}
+});
 
 export function PlanStatusGlyph({
   state,
@@ -505,7 +505,13 @@ export interface PlanStepProps {
   locale?: PierLocale;
 }
 
-export function PlanStep({ plan, text, active, compact = false, locale = 'zh' }: PlanStepProps) {
+export const PlanStep = memo(function PlanStep({
+  plan,
+  text,
+  active,
+  compact = false,
+  locale = 'zh',
+}: PlanStepProps) {
   const isEn = locale === 'en';
   const steps = plan.steps ?? [];
   const hasSteps = steps.length > 0;
@@ -610,9 +616,9 @@ export function PlanStep({ plan, text, active, compact = false, locale = 'zh' }:
       {hasSteps && <PlanStepList steps={steps} active={active} locale={locale} />}
     </section>
   );
-}
+});
 
-export function Reasoning({ text }: { text: string }) {
+export const Reasoning = memo(function Reasoning({ text }: { text: string }) {
   const raw = text.trim(),
     preview = raw.replace(/\s+/g, ' ');
   const [open, setOpen] = useState(false),
@@ -677,8 +683,8 @@ export function Reasoning({ text }: { text: string }) {
       <StepChevron visible={expandable} />
     </div>
   );
-}
-export function Notice({
+});
+export const Notice = memo(function Notice({
   notice,
   text,
 }: {
@@ -702,4 +708,4 @@ export function Notice({
       <LabeledValue title="详情" value={notice.detail} />
     </Disclosure>
   );
-}
+});
