@@ -396,6 +396,46 @@ export function findReplyModel(models: readonly ReplyModel[], id?: string): Repl
   );
 }
 
+export interface ResolveCreationProxyModelInput {
+  explicitModel?: string;
+  rememberedModel?: string;
+  providerDefaultModel?: string;
+  catalog?: Pick<ReplyModels, 'models' | 'current'>;
+}
+
+export type CreationProxyModelSource =
+  | 'explicit'
+  | 'remembered'
+  | 'provider_default'
+  | 'catalog_default'
+  | 'none';
+
+export interface ResolvedCreationProxyModel {
+  model?: string;
+  source: CreationProxyModelSource;
+}
+
+/**
+ * Resolve the effective proxy model for session creation / fork / continue flows:
+ * 1. Explicit user selection, preset, or valid inherited model for the target channel
+ * 2. Valid remembered model for the same target channel
+ * 3. Explicitly configured `defaultModel` on the proxy channel profile
+ * 4. Default model (`isDefault === true`) in the target proxy's live model catalog
+ */
+export function resolveCreationProxyModel(
+  input: ResolveCreationProxyModelInput,
+): ResolvedCreationProxyModel {
+  const explicit = input.explicitModel?.trim();
+  if (explicit) return { model: explicit, source: 'explicit' };
+  const remembered = input.rememberedModel?.trim();
+  if (remembered) return { model: remembered, source: 'remembered' };
+  const providerDefault = input.providerDefaultModel?.trim();
+  if (providerDefault) return { model: providerDefault, source: 'provider_default' };
+  const catalogDefault = input.catalog?.models.find((entry) => entry.isDefault)?.id.trim();
+  if (catalogDefault) return { model: catalogDefault, source: 'catalog_default' };
+  return { model: undefined, source: 'none' };
+}
+
 export function assertServiceTierAllowedInCatalog(
   catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'>,
   settings: Pick<ReplySettings, 'model' | 'serviceTier'>,

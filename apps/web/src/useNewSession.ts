@@ -159,10 +159,16 @@ export function useNewSession({
     cwd,
     setCwd,
   });
-  const { effectiveModelSettings, effectiveProxyModel } = useRememberedCreationModel({
+  const {
+    effectiveModelSettings,
+    effectiveProxyModel,
+    explicitOrRememberedProxyModel,
+    proxyModelState,
+  } = useRememberedCreationModel({
     client,
     deviceId,
     demo,
+    isEn,
     agent,
     activeProviderId,
     usingProxy,
@@ -470,6 +476,7 @@ export function useNewSession({
       busy ||
       presets.applying ||
       !canCreate ||
+      (usingProxy && proxyModelState.missingModel) ||
       pendingFiles.current ||
       fileAttachments.uploading ||
       fileAttachments.hasError ||
@@ -547,6 +554,8 @@ export function useNewSession({
     providerTouched,
     setProviderTouched,
     proxyModel: effectiveProxyModel,
+    explicitOrRememberedProxyModel,
+    proxyModelState,
     setProxyModel,
     pluginData,
     standaloneSession,

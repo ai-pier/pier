@@ -21,6 +21,7 @@ import {
   type DeliveryReceipt,
 } from './delivery-receipt.ts';
 import {
+  formatCallbackActionLine,
   formatCallbackFailureAlerts,
   formatCallbackFailureFields,
   formatDelegationFailureSummary,
@@ -881,17 +882,16 @@ export function formatMatterEnvelope(
       ? 'matter_dispatch'
       : 'pier matter dispatch --supervisor 自身会话ID';
     lines.push(
-      '[hint] 你是本事项主控（Coordinator）：保持轻量可响应；除 1–2 步速查、拍板与汇报外，凡写码、查日志、读长文档/整理纪要、全仓排查与长耗时验证，默认委派子会话异步执行并及时交还控制权；互不依赖的多项任务直接并行派发，不串行干等。',
+      '[hint] 你是主控（Coordinator）：保持轻量可响应；除速查、拍板与汇报外，写码/查日志/长排查默认委派子会话异步执行；互不依赖的多项任务直接并行派发，不串行干等。',
       info.hasMcp
-        ? '先用 matter_context 读记忆（含 preferences）与花名册，按需用 sessions_find / session_read 查进展。'
-        : '未挂载 MCP：先用 pier matter show 读记忆与花名册，按需用 pier find / pier read 查进展。',
-      `重调研/写码、隔离目录或切设备模型时，默认用 ${dispatch} 派发非阻塞子会话（先查重复用已有成员：组内 ${send}、组外 ${assign} 后再续聊）。`,
-      '需持续可见或协作接管的交付用事项会话（原生 subagent 如 spawn_agent 对用户和其他主控不可见）。',
-      '默认继承主控运行时、目录与设备，切换前用 workspace_devices 或 pier doctor 确认。',
-      `冲突感知与周知：需求变化涉及冲突或依赖时，用 ${send} 通知受影响会话并告知用户。`,
+        ? '先用 matter_context 读记忆与花名册，按需 sessions_find / session_read 查进展。'
+        : '未挂载 MCP：先 pier matter show 读记忆与花名册，按需 pier find / pier read。',
+      `重任务/隔离/切模型默认用 ${dispatch} 派发非阻塞子会话（先查重，仅复用健康且原通道可用的会话：组内 ${send}、组外 ${assign}；旧会话因通道移除/模型不兼容/额度耗尽/鉴权失效失败时停发 ${send}，改用健康通道新派并借 contextRefs.sessionIds 接力；原因不明先 session_read）。`,
+      '需可见协作交付用事项会话（spawn_agent 对他人不可见）。默认继承主控运行时/目录/设备，切换前查 workspace_devices 或 pier doctor。',
+      `冲突感知与周知：依赖变更用 ${send} 通知受影响会话并告知用户。`,
       info.hasMcp
-        ? '沉淀背景记忆：用 matter_memory_upsert 共享约束决策；回调后 session_read 验收、session_send 跟进、matter_delegate(status="completed") 收口、matter_session_note 记摘要标签（workState="done" 仅用于已完结成员，勿用于主控会话）；需拍板用 matter_escalate。'
-        : '用 pier matter memory 记约束决策，验收后 pier matter note 写摘要标签（--state done 仅用于已完结成员，勿用于主控会话）；遇阻塞向用户说明。',
+        ? '沉淀背景记忆：matter_memory_upsert 共享决策；回调后 session_read 验收、matter_delegate(status="completed") 收口、matter_session_note 记摘要（workState="done" 勿用于主控会话）；拍板用 matter_escalate。'
+        : '用 pier matter memory 记决策，pier matter note 写摘要（--state done 勿用于主控会话）；遇阻塞说明。',
     );
     if (info.coordinatorHintAddon?.trim()) {
       lines.push(cleanInline(info.coordinatorHintAddon, 80));
@@ -1028,9 +1028,6 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
       'no_progress 巡检告警：子会话已持续无实质进展，可重试/改派，或用 pier matter cancel <id> 取消并回收；若下一窗口仍无进展将自动升级至人工待介入。',
     );
   }
-  if (hasFailure) {
-    alerts.push('异常处置：子会话执行失败，可重试/改派，或用 pier matter cancel <id> 取消并回收。');
-  }
   if (hasInterrupted) {
     alerts.push(
       '人工中断：子会话已被人工中断，可静默留存或视需要与用户确认原因及关联会话处理，勿擅自重启。',
@@ -1048,9 +1045,7 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     alerts.push('escalation / needs-human 请优先评估卡点，决定继续推进或升级人工拍板。');
   }
   alerts.push(...formatCallbackFailureAlerts(items));
-  const actionLine = allCleanReceipts
-    ? '验收：回执齐全可直接决策（仅异常或 P0/P1 时按需 session_read）；续聊 session_send；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。'
-    : '验收：缺回执或有异常/P0-P1 项请按需 session_read 并用 matter_session_note 更新；续聊 session_send；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。';
+  const actionLine = formatCallbackActionLine(items, allCleanReceipts);
 
   const metadata = lines.join('\n');
   const header = [

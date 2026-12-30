@@ -120,7 +120,7 @@ export const matterDispatchTool: PluginAgentToolDefinition = {
   name: 'matter_dispatch',
   title: '非阻塞派发事项子会话（支持多层递归托管）',
   description:
-    '按用户偏好和上下文选择。同线可用 session_send 接力（组外先 matter_assign），独立并行或隔离时可新开。默认继承主控配置，支持 role/risk/needs/budget 路由透传与只读 contextRefs，childRole 可设 coordinator，完成后回调验收。',
+    '按用户偏好和上下文选择。先查重，仅复用健康且原通道可用的会话用 session_send 接力（组外先 matter_assign）；若旧会话因通道移除、模型不兼容、额度耗尽或鉴权失效而失败，停止向原会话续发 session_send，改用健康通道 matter_dispatch 新建子会话并通过 contextRefs.sessionIds 引用原进展（失败原因不明先 session_read 核实）。默认继承主控配置，支持 role/risk/needs/budget 路由透传与只读 contextRefs，childRole 可设 coordinator，完成后回调验收。',
   access: 'read-write',
   exposure: 'eager',
   annotations: {

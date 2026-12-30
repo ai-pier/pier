@@ -61,7 +61,8 @@ export function NewSession(props: NewSessionProps) {
     setProviderId,
     providerTouched,
     setProviderTouched,
-    proxyModel,
+    explicitOrRememberedProxyModel,
+    proxyModelState,
     setProxyModel,
     pluginData,
     standaloneSession,
@@ -125,6 +126,7 @@ export function NewSession(props: NewSessionProps) {
     busy ||
     presets.applying ||
     !canCreate ||
+    (usingProxy && proxyModelState.missingModel) ||
     attachmentsUploading ||
     attachmentsHasError ||
     (!text.trim() && !photos.length && !readyAttachments.length) ||
@@ -385,12 +387,14 @@ export function NewSession(props: NewSessionProps) {
                   }
                   modelConfigurable={canCreate}
                   useProviderModels={usingProxy}
-                  providerDefaultModel={usingProxy ? activeProvider?.defaultModel : undefined}
+                  providerDefaultModel={usingProxy ? proxyModelState.pickerDefaultModel : undefined}
                   modelValue={
                     usingProxy
-                      ? proxyModel.trim() || modelSettings?.effort || modelSettings?.serviceTier
+                      ? explicitOrRememberedProxyModel ||
+                        modelSettings?.effort ||
+                        modelSettings?.serviceTier
                         ? {
-                            model: proxyModel.trim() || undefined,
+                            model: explicitOrRememberedProxyModel || undefined,
                             effort: modelSettings?.effort,
                             serviceTier: modelSettings?.serviceTier,
                           }
@@ -516,6 +520,16 @@ export function NewSession(props: NewSessionProps) {
                 {isEn ? 'Retry' : '重试加载'}
               </button>
             </div>
+          )}
+
+          {usingProxy && proxyModelState.statusMessage && (
+            <p
+              className={proxyModelState.catalogLoading ? 'share-panel-sub' : 'problem home-error'}
+              role={proxyModelState.catalogLoading ? 'status' : 'alert'}
+              data-testid="new-session-proxy-model-status"
+            >
+              {proxyModelState.statusMessage}
+            </p>
           )}
 
           {error && (

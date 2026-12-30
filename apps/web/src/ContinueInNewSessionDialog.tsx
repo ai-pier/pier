@@ -19,7 +19,10 @@ import {
   formatResetTimeLabel,
   isChannelExhaustedNow,
   pickDefaultContinueChannel,
+  validateContinueSubmission,
 } from './escape-continuation.ts';
+import { sessionToMention } from './mention-text.ts';
+import { useCreationProxyModel } from './useCreationProxyModel.ts';
 import { navigate, problem } from './environment.ts';
 import { isPathWithinBoundCwd } from './bound-cwd.ts';
 import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
@@ -105,9 +108,23 @@ export function ContinueInNewSessionDialog({
       (Boolean(deviceId) && selectedRuntime?.supportsPierMcp === undefined)),
   );
 
+  const isProxyChannel = selectedChannel?.mode === 'proxy';
+  const proxyModelState = useCreationProxyModel({
+    client,
+    deviceId,
+    agent: selectedChannel?.agent ?? detail.session.agent,
+    providerId: selectedChannel?.providerId,
+    cwd: effectiveCwd,
+    isProxy: isProxyChannel,
+    explicitModel: model,
+    providerDefaultModel: selectedChannel?.defaultModel,
+    isEn,
+  });
+  const effectiveModel = isProxyChannel ? proxyModelState.effectiveModel : model.trim();
+
   useEffect(() => {
     if (!selectedChannel) return;
-    setModel(selectedChannel.mode === 'proxy' ? (selectedChannel.defaultModel ?? '') : '');
+    setModel('');
     setEffort(undefined);
   }, [selectedChannel?.agent, selectedChannel?.providerId]);
 
@@ -115,31 +132,43 @@ export function ContinueInNewSessionDialog({
     () => (lastFailure ? formatFailureSummary(lastFailure, isEn) : undefined),
     [lastFailure, isEn],
   );
+  const sourceMention = useMemo(
+    () => sessionToMention(detail.session, { mode: 'summary', fallbackDeviceName: false }),
+    [detail.session],
+  );
+  const cleanedSourceTitle = sourceMention.title ?? detail.session.id;
+  const promptText = useMemo(
+    () =>
+      buildContinuePromptText({
+        sourceTitle: cleanedSourceTitle,
+        sourceSessionId: detail.session.id,
+        failure: lastFailure,
+        instruction: includeInstruction ? instruction : undefined,
+        isEn,
+      }),
+    [cleanedSourceTitle, detail.session.id, lastFailure, includeInstruction, instruction, isEn],
+  );
+  const validationError = useMemo(
+    () => validateContinueSubmission({ promptText, cwd: effectiveCwd, isEn }),
+    [promptText, effectiveCwd, isEn],
+  );
 
   const createMutation = useMutation({
     mutationFn: async () => {
       if (!selectedChannel) {
         throw new Error(isEn ? 'No available target channel' : '当前没有可用的目标通道');
       }
-      const sourceTitle = detail.session.title || detail.session.id;
-      const promptText = buildContinuePromptText({
-        sourceTitle,
-        sourceSessionId: detail.session.id,
-        failure: lastFailure,
-        instruction: includeInstruction ? instruction : undefined,
-        isEn,
-      });
-      const mentions: SessionMention[] = [
-        {
-          sessionId: detail.session.id,
-          title: sourceTitle,
-          agent: detail.session.agent,
-          ...(detail.session.device?.name && { deviceName: detail.session.device.name }),
-          cwd: detail.session.cwd,
-          mode: 'summary',
-        },
-      ];
-      const trimmedModel = modelConfigurable ? model.trim() : '';
+      if (validationError) {
+        throw new Error(validationError);
+      }
+      if (isProxyChannel && !effectiveModel) {
+        throw new Error(
+          proxyModelState.statusMessage ??
+            (isEn ? 'Select or enter a target model first' : '请先选择或输入目标模型'),
+        );
+      }
+      const mentions: SessionMention[] = [sourceMention];
+      const trimmedModel = modelConfigurable ? effectiveModel : '';
       const effectiveEffort = modelConfigurable ? effort : undefined;
       const settings = {
         provider: selectedChannel.providerId,
@@ -188,9 +217,13 @@ export function ContinueInNewSessionDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [close, createMutation.isPending]);
 
-  const sourceLabel = detail.session.title || detail.session.id;
+  const sourceLabel = cleanedSourceTitle;
   const canSubmit =
-    Boolean(selectedChannel) && !createMutation.isPending && !catalogQuery.isLoading;
+    Boolean(selectedChannel) &&
+    !createMutation.isPending &&
+    !catalogQuery.isLoading &&
+    !validationError &&
+    !proxyModelState.missingModel;
 
   return (
     <div
@@ -351,7 +384,7 @@ export function ContinueInNewSessionDialog({
                   client={client}
                   deviceId={deviceId}
                   providerId={selectedChannel.providerId}
-                  providerDefaultModel={selectedChannel.defaultModel}
+                  providerDefaultModel={proxyModelState.pickerDefaultModel}
                   hideAgentLogo
                   allowManualModel={selectedChannel.mode === 'proxy'}
                   placement="bottom-start"
@@ -371,6 +404,16 @@ export function ContinueInNewSessionDialog({
                 />
               </div>
             </div>
+          )}
+
+          {proxyModelState.statusMessage && (
+            <p
+              role={proxyModelState.catalogLoading ? 'status' : 'alert'}
+              className={proxyModelState.catalogLoading ? 'share-panel-sub' : 'problem'}
+              data-testid="continue-proxy-model-status"
+            >
+              {proxyModelState.statusMessage}
+            </p>
           )}
 
           {cwdAlignedToBound && boundCwd && (
@@ -420,12 +463,13 @@ export function ContinueInNewSessionDialog({
             </label>
           )}
 
-          {createMutation.error && (
+          {(validationError || createMutation.error) && (
             <>
               <p role="alert" className="problem" data-testid="continue-dialog-error">
-                {problem(createMutation.error, isEn ? 'en' : 'zh')}
+                {validationError ?? problem(createMutation.error, isEn ? 'en' : 'zh')}
               </p>
-              {createMutation.error instanceof PierClientError &&
+              {!validationError &&
+                createMutation.error instanceof PierClientError &&
                 createMutation.error.code === RUNTIME_RELOAD_REQUIRED_CODE &&
                 !deviceId && (
                   <RuntimeReloadAction

@@ -148,6 +148,8 @@ export function createSessionHooks({
     }
   }
 
+  const MAX_FINAL_CREATE_PROMPT_CHARS = 64_000;
+
   async function applyCreatePromptContributors(
     text: string,
     pierMcp: PierMcpAccess | undefined,
@@ -158,6 +160,13 @@ export function createSessionHooks({
     let next = text;
     for (const contributor of createPromptContributors) {
       next = await contributor({ text: next, pierMcp, pluginData, request });
+    }
+    if (next.length > MAX_FINAL_CREATE_PROMPT_CHARS) {
+      throw new PierError(
+        'invalid_request',
+        `首条消息（含关联会话摘要或插件上下文）长度为 ${next.length} 字符，超过 ${MAX_FINAL_CREATE_PROMPT_CHARS} 字符上限，请精简指令或减少引用后重试。`,
+        400,
+      );
     }
     return next;
   }

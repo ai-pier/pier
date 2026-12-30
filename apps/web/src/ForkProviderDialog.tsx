@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
+  findReplyModel,
   isPermissionModeWithinCeiling,
   nativeProviderId,
   permissionPrivilegeRank,
@@ -22,6 +23,7 @@ import {
 import { useConfirm } from './ConfirmDialog.tsx';
 import type { ComposerForkPlan } from './useComposerFork.ts';
 import { useExecutionPresets } from './useExecutionPresets.ts';
+import { useCreationProxyModel } from './useCreationProxyModel.ts';
 import { useLocale } from './i18n.tsx';
 import type { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
@@ -74,20 +76,38 @@ export function ForkProviderDialog({
   );
   const effectiveCwd = cwdAlignedToBound && targetBoundCwd ? targetBoundCwd : detail.session.cwd;
   const modelConfigurable = isTargetProxy || targetRuntime?.canListModels !== false;
-  const [model, setModel] = useState(
-    targetProvider.mode === 'proxy' ? (targetProvider.defaultModel ?? '') : '',
-  );
+  const [model, setModel] = useState('');
   const [text, setText] = useState(initialPrompt);
   const [requestId, setRequestId] = useState(() => newForkRequestId());
   const rotateRequestId = () => setRequestId(newForkRequestId());
+
+  const proxyModelState = useCreationProxyModel({
+    client,
+    deviceId,
+    agent,
+    providerId: targetProvider.id,
+    cwd: effectiveCwd,
+    isProxy: isTargetProxy,
+    explicitModel: model,
+    providerDefaultModel: targetProvider.defaultModel,
+    isEn,
+  });
 
   // Cross-runtime fork builds a handoff prompt automatically, so prompt input is only
   // mandatory for same-runtime forks when the source runtime requires it.
   const requiresPrompt = !isCrossRuntime && detail.forkRequiresPrompt === true;
   const trimmedText = text.trim();
   const trimmedModel = model.trim();
+  const effectiveModel = isTargetProxy ? proxyModelState.effectiveModel : trimmedModel;
+  const explicitModelUnlisted = Boolean(
+    isTargetProxy &&
+    trimmedModel &&
+    proxyModelState.catalog &&
+    proxyModelState.catalog.models.length > 0 &&
+    !findReplyModel(proxyModelState.catalog.models, trimmedModel),
+  );
   const selection = presetSelection(client, deviceId, { agent, agentLabel }, targetProvider, {
-    model: trimmedModel || undefined,
+    model: effectiveModel || undefined,
     effort,
     permissionMode,
   });
@@ -97,7 +117,7 @@ export function ForkProviderDialog({
     agentLabel,
     canListModels: targetRuntime?.canListModels,
     boundCwd: targetRuntime?.boundCwd,
-    model: trimmedModel || undefined,
+    model: effectiveModel || undefined,
     effort,
     permissionMode,
   };
@@ -211,11 +231,18 @@ export function ForkProviderDialog({
 
   const forkMutation = useMutation({
     mutationFn: async () => {
+      if (isTargetProxy && !effectiveModel) {
+        throw new Error(
+          proxyModelState.statusMessage ??
+            (isEn ? 'Select or enter a target model first' : '请先选择或输入目标模型'),
+        );
+      }
       const validated = await resolveValidatedForkSettings({
         model: plan.model,
         effort,
         provider: targetProvider,
-        allowModelFallback: isCrossRuntime || targetProvider.id !== fromProvider.id,
+        allowModelFallback:
+          !trimmedModel && (isCrossRuntime || targetProvider.id !== fromProvider.id),
         canListModels: targetRuntime?.canListModels,
         loadCatalog: () =>
           loadModelCatalog(cache, {
@@ -266,7 +293,10 @@ export function ForkProviderDialog({
 
   const isSameChannelFork = targetProvider.id === fromProvider.id && agent === detail.session.agent;
   const canForkNow =
-    !applyingPreset && !forkMutation.isPending && (!requiresPrompt || trimmedText.length > 0);
+    !applyingPreset &&
+    !forkMutation.isPending &&
+    !proxyModelState.missingModel &&
+    (!requiresPrompt || trimmedText.length > 0);
 
   return (
     <div
@@ -339,7 +369,7 @@ export function ForkProviderDialog({
             unavailable={unavailable}
             apply={apply}
           />
-          {(isTargetProxy || modelConfigurable || isCrossRuntime || trimmedModel || effort) && (
+          {(isTargetProxy || modelConfigurable || isCrossRuntime || effectiveModel || effort) && (
             <div className="fork-model-row">
               <span className="launch-label">目标模型</span>
               <div data-testid="fork-model-picker">
@@ -349,7 +379,7 @@ export function ForkProviderDialog({
                   client={client}
                   deviceId={deviceId}
                   providerId={targetProvider.id}
-                  providerDefaultModel={targetProvider.defaultModel}
+                  providerDefaultModel={proxyModelState.pickerDefaultModel}
                   hideAgentLogo
                   allowManualModel={isTargetProxy}
                   placement="bottom-start"
@@ -371,6 +401,24 @@ export function ForkProviderDialog({
                 />
               </div>
             </div>
+          )}
+
+          {proxyModelState.statusMessage && (
+            <p
+              role={proxyModelState.catalogLoading ? 'status' : 'alert'}
+              className={proxyModelState.catalogLoading ? 'share-panel-sub' : 'problem'}
+              data-testid="fork-proxy-model-status"
+            >
+              {proxyModelState.statusMessage}
+            </p>
+          )}
+
+          {explicitModelUnlisted && (
+            <p role="status" className="share-panel-sub" data-testid="fork-unlisted-model-hint">
+              {isEn
+                ? `Model "${trimmedModel}" is not listed in the current proxy catalog; submitting will send it as entered.`
+                : `模型「${trimmedModel}」不在当前代理目录中，提交时将按手动输入的模型发送。`}
+            </p>
           )}
 
           {cwdAlignedToBound && targetBoundCwd && (
@@ -436,7 +484,7 @@ export function ForkProviderDialog({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={applyingPreset || forkMutation.isPending}
+                disabled={applyingPreset || forkMutation.isPending || proxyModelState.missingModel}
                 data-testid="fork-arm-btn"
                 onClick={() => {
                   onArmComposer(plan);

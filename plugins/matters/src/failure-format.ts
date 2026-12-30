@@ -67,30 +67,110 @@ export function formatCallbackFailureFields(failure: SessionTurnFailure): string
   return fields;
 }
 
-export function formatCallbackFailureAlerts(
-  items: readonly { lastFailure?: SessionTurnFailure }[],
-): string[] {
-  const kinds = new Set<SessionTurnFailure['kind']>();
-  for (const item of items) {
-    if (item.lastFailure) kinds.add(item.lastFailure.kind);
+const CHANNEL_UNAVAILABLE_CODES = new Set([
+  'provider_not_found',
+  'provider_removed',
+  'provider_disabled',
+  'channel_unavailable',
+  'model_not_supported',
+  'unsupported_model',
+  'model_incompatible',
+  'invalid_model',
+  'reply_settings_invalid',
+]);
+
+const CHANNEL_UNAVAILABLE_DETAIL_PATTERN =
+  /\b(provider[_\s-]*(not[_\s-]*found|removed|deleted|disabled|unavailable)|model\b.{0,48}\b(not\s+supported|unsupported|incompatible|not\s+found)|unsupported\s+model|invalid\s+model|not\s+supported\s+when\s+using)\b|通道(已移除|不存在|不可用)|模型(不支持|不兼容|不可用)/i;
+
+export type FailureDisposalKind =
+  | 'switch_channel'
+  | 'rate_limited'
+  | 'context_overflow'
+  | 'inspect_first';
+
+export interface FailureGuidanceTarget {
+  childSessionId?: string;
+  sessionId?: string;
+  lastFailure?: SessionTurnFailure;
+  lastChildActivity?: Activity['state'];
+}
+
+export function classifyFailureDisposal(failure?: SessionTurnFailure): FailureDisposalKind {
+  if (!failure) return 'inspect_first';
+  if (failure.kind === 'quota_exhausted' || failure.kind === 'auth_required') {
+    return 'switch_channel';
   }
+  if (failure.kind === 'rate_limited') return 'rate_limited';
+  if (failure.kind === 'context_overflow') return 'context_overflow';
+  const code = failure.code?.trim().toLowerCase();
+  if (code && CHANNEL_UNAVAILABLE_CODES.has(code)) return 'switch_channel';
+  const detail = sanitizeFailureDetail(failure.detail);
+  if (detail && CHANNEL_UNAVAILABLE_DETAIL_PATTERN.test(detail)) return 'switch_channel';
+  return 'inspect_first';
+}
+
+function targetSessionId(item: FailureGuidanceTarget): string | undefined {
+  return item.childSessionId?.trim() || item.sessionId?.trim() || undefined;
+}
+
+function formatSwitchReason(failure: SessionTurnFailure): string {
+  if (failure.kind === 'quota_exhausted') return '额度耗尽（failureKind=quota_exhausted）';
+  if (failure.kind === 'auth_required') return '鉴权失效（failureKind=auth_required）';
+  const code = failure.code?.trim().toLowerCase();
+  if (code && code.includes('provider')) return `通道移除或不可用（code=${failure.code}）`;
+  if (code && (code.includes('model') || code === 'reply_settings_invalid')) {
+    return `模型与当前通道/账号不兼容（code=${failure.code}）`;
+  }
+  return '原通道或模型不可用';
+}
+
+export function formatCallbackFailureAlerts(items: readonly FailureGuidanceTarget[]): string[] {
   const alerts: string[] = [];
-  if (kinds.has('quota_exhausted')) {
-    alerts.push(
-      'failureKind=quota_exhausted：该通道额度已耗尽，请勿盲目重撞原通道，建议改派其他健康运行时/通道（如已有进展可 @原失败子会话 接力）。',
-    );
-  }
-  if (kinds.has('rate_limited')) {
-    alerts.push(
-      'failureKind=rate_limited：该通道触发限流，请勿短时间反复重试，建议稍候或改派其他健康运行时/通道。',
-    );
-  }
-  if (kinds.has('auth_required')) {
-    alerts.push(
-      'failureKind=auth_required：该通道鉴权失效，请改派其他健康运行时/通道或通知用户重新登录。',
-    );
+  for (const item of items) {
+    const isFailed = Boolean(item.lastFailure) || item.lastChildActivity === 'failed';
+    if (!isFailed) continue;
+    const sid = targetSessionId(item);
+    const sidPrefix = sid ? `sessionId=${sid}：` : '';
+    const refHint = sid
+      ? `contextRefs.sessionIds=[${JSON.stringify(sid)}]`
+      : 'contextRefs.sessionIds';
+    const disposal = classifyFailureDisposal(item.lastFailure);
+    if (disposal === 'switch_channel' && item.lastFailure) {
+      alerts.push(
+        `失败改派（${sidPrefix}${formatSwitchReason(item.lastFailure)}）：停止向原会话续发 session_send，改用健康通道 matter_dispatch 新建子会话并通过 ${refHint} 引用原进展。`,
+      );
+    } else if (disposal === 'rate_limited') {
+      alerts.push(
+        `限流提示（${sidPrefix}failureKind=rate_limited）：该通道触发限流，请勿短时间反复重撞，建议稍候重试或改用其他健康通道。`,
+      );
+    } else if (disposal === 'context_overflow') {
+      alerts.push(
+        `上下文超限（${sidPrefix}failureKind=context_overflow）：建议改用 matter_dispatch 新建子会话并通过 ${refHint} 引用原进展继续。`,
+      );
+    } else {
+      alerts.push(
+        `失败待核实（${sidPrefix}failureKind=${item.lastFailure?.kind ?? 'unknown'}）：失败原因不明，请先用 session_read 核实具体报错，再决定继续复用原会话或改用健康通道 matter_dispatch 新建子会话（取消回收可用 pier matter cancel <id>）。`,
+      );
+    }
   }
   return alerts;
+}
+
+export function formatCallbackActionLine(
+  items: readonly FailureGuidanceTarget[],
+  allCleanReceipts: boolean,
+): string {
+  const hasChannelSwitch = items.some(
+    (item) =>
+      Boolean(item.lastFailure) && classifyFailureDisposal(item.lastFailure) === 'switch_channel',
+  );
+  const verifyPart = allCleanReceipts
+    ? '验收：回执齐全可直接决策（仅异常或 P0/P1 时按需 session_read）'
+    : '验收：缺回执或有异常/P0-P1 项请按需 session_read 并用 matter_session_note 更新';
+  const continuePart = hasChannelSwitch
+    ? '续聊：仅对健康且原通道可用的会话使用 session_send；因通道移除/模型不兼容/额度耗尽/鉴权失效而失败的会话停止续发 session_send，改用健康通道 matter_dispatch 新建子会话并通过 contextRefs.sessionIds 引用原进展'
+    : '续聊 session_send';
+  return `${verifyPart}；${continuePart}；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。`;
 }
 
 export function resolveActiveChildFailure(params: {

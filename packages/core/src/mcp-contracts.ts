@@ -22,6 +22,8 @@ export type SessionMentionMode = (typeof sessionMentionModes)[number];
 export const sessionMentionLimits = {
   count: 8,
   titleChars: 120,
+  deviceNameChars: 128,
+  cwdChars: 1024,
   summaryChars: 300,
   promptFallbackChars: 160,
 } as const;

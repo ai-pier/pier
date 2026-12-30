@@ -1,6 +1,7 @@
 import {
   findReplyModel,
   nativeProviderId,
+  resolveCreationProxyModel,
   type ModelServiceTier,
   type ProviderProfile,
   type ReplyModel,
@@ -258,34 +259,64 @@ export async function resolveValidatedForkSettings(input: {
   if (!isProxy && canListModels === false) {
     return {};
   }
-  if (!trimmedModel && !effort && !trimmedTier) return {};
+  if (!trimmedModel && !effort && !trimmedTier) {
+    if (!isProxy) return {};
+    const directDefault = provider.defaultModel?.trim();
+    if (directDefault) return { model: directDefault };
+    try {
+      const proxyCatalog = await loadCatalog();
+      const resolved = resolveCreationProxyModel({
+        providerDefaultModel: provider.defaultModel,
+        catalog: proxyCatalog,
+      }).model;
+      return resolved ? { model: resolved } : {};
+    } catch {
+      return {};
+    }
+  }
 
   let catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined;
   try {
     catalog = await loadCatalog();
   } catch {
+    const fallbackModel =
+      trimmedModel ?? (isProxy ? provider.defaultModel?.trim() || undefined : undefined);
     return {
-      ...(trimmedModel && { model: trimmedModel }),
+      ...(fallbackModel && { model: fallbackModel }),
       ...(!isProxy && effort && { effort }),
       ...(!isProxy && trimmedTier && { serviceTier: trimmedTier }),
     };
   }
   if (!catalog) {
+    const fallbackModel =
+      trimmedModel ?? (isProxy ? provider.defaultModel?.trim() || undefined : undefined);
     return {
-      ...(trimmedModel && { model: trimmedModel }),
+      ...(fallbackModel && { model: fallbackModel }),
       ...(!isProxy && effort && { effort }),
       ...(!isProxy && trimmedTier && { serviceTier: trimmedTier }),
     };
   }
 
-  let effectiveModel = trimmedModel;
+  let effectiveModel =
+    trimmedModel ??
+    (isProxy
+      ? resolveCreationProxyModel({
+          providerDefaultModel: provider.defaultModel,
+          catalog,
+        }).model
+      : undefined);
   if (
     allowModelFallback &&
     effectiveModel &&
     catalog.models.length > 0 &&
     !findReplyModel(catalog.models, effectiveModel)
   ) {
-    effectiveModel = isProxy ? provider.defaultModel?.trim() || undefined : undefined;
+    effectiveModel = isProxy
+      ? resolveCreationProxyModel({
+          providerDefaultModel: provider.defaultModel,
+          catalog,
+        }).model
+      : undefined;
   }
 
   const lookupModelId =

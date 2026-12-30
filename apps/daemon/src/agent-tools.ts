@@ -38,8 +38,8 @@ const mentionSchema = z.strictObject({
   sessionId,
   title: z.string().max(sessionMentionLimits.titleChars).optional(),
   agent: z.string().regex(agentIdPattern).optional(),
-  deviceName: z.string().max(128).optional(),
-  cwd: z.string().max(1024).optional(),
+  deviceName: z.string().max(sessionMentionLimits.deviceNameChars).optional(),
+  cwd: z.string().max(sessionMentionLimits.cwdChars).optional(),
   mode: z
     .enum(sessionMentionModes)
     .optional()

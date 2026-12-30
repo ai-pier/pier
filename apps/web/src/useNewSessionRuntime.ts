@@ -16,6 +16,7 @@ import type { EditorHandle } from './MarkdownEditor.tsx';
 import { agentName } from './environment.ts';
 import type { RuntimeChoice } from './ExecutionPanel.tsx';
 import { readModelCatalog } from './model-catalog-cache.ts';
+import { useCreationProxyModel, type CreationProxyModelState } from './useCreationProxyModel.ts';
 import {
   readLastUsedAgent,
   readLastUsedCwd,
@@ -221,6 +222,7 @@ export function useRememberedCreationModel(input: {
   client: PierClient;
   deviceId: string;
   demo: boolean;
+  isEn: boolean;
   agent: Agent;
   activeProviderId: string;
   usingProxy: boolean;
@@ -228,11 +230,17 @@ export function useRememberedCreationModel(input: {
   modelTouched: boolean;
   modelSettings?: ReplySettings;
   proxyModel: string;
-}): { effectiveModelSettings?: ReplySettings; effectiveProxyModel: string } {
+}): {
+  effectiveModelSettings?: ReplySettings;
+  effectiveProxyModel: string;
+  explicitOrRememberedProxyModel: string;
+  proxyModelState: CreationProxyModelState;
+} {
   const {
     client,
     deviceId,
     demo,
+    isEn,
     agent,
     activeProviderId,
     usingProxy,
@@ -282,8 +290,27 @@ export function useRememberedCreationModel(input: {
           }
         : undefined
       : rememberedModel;
-  const effectiveProxyModel = modelTouched ? proxyModel : (rememberedModel?.model ?? '');
-  return { effectiveModelSettings, effectiveProxyModel };
+  const explicitProxyModel = modelTouched ? proxyModel.trim() : '';
+  const rememberedProxyModel = modelTouched ? '' : (rememberedModel?.model ?? '');
+  const proxyModelState = useCreationProxyModel({
+    client,
+    deviceId: deviceId || undefined,
+    agent,
+    providerId: activeProviderId,
+    isProxy: usingProxy,
+    explicitModel: explicitProxyModel,
+    rememberedModel: rememberedProxyModel,
+    providerDefaultModel,
+    isEn,
+  });
+  const explicitOrRememberedProxyModel = explicitProxyModel || rememberedProxyModel;
+  const effectiveProxyModel = usingProxy ? proxyModelState.effectiveModel : explicitProxyModel;
+  return {
+    effectiveModelSettings,
+    effectiveProxyModel,
+    explicitOrRememberedProxyModel,
+    proxyModelState,
+  };
 }
 
 export function canAutoFocusNewSessionPrompt(): boolean {

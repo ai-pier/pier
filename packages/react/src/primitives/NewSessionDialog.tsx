@@ -22,7 +22,12 @@ import {
   formatPermissionLabel,
   requiresPermissionConfirmation,
 } from '../composer/headless.ts';
-import { PierDirectoryPicker, type PierRecentDirectory } from './DirectoryPicker.tsx';
+import { PierDirectoryPicker } from './DirectoryPicker.tsx';
+import {
+  aggregateRecentDirs,
+  formatDefaultModelOptionLabel,
+  resolveReactNewSessionProxyModel,
+} from './new-session-proxy-model.ts';
 import { PierSelect } from './PierSelect.tsx';
 import {
   formatError,
@@ -91,27 +96,6 @@ export interface PierNewSessionDialogProps extends PierConnectionProps<PierNewSe
   className?: string;
 }
 
-function aggregateRecentDirs(
-  sessions: readonly Session[],
-  deviceId: string,
-): PierRecentDirectory[] {
-  const map = new Map<string, PierRecentDirectory>();
-  for (const session of sessions) {
-    const matchesDevice = deviceId ? session.device?.id === deviceId : !session.device;
-    if (!matchesDevice || !session.cwd) continue;
-    const cwd = session.cwd.trim();
-    if (!cwd) continue;
-    const existing = map.get(cwd);
-    if (!existing) {
-      map.set(cwd, { path: cwd, count: 1, updatedAt: session.updatedAt });
-    } else {
-      existing.count += 1;
-      if (session.updatedAt > (existing.updatedAt ?? '')) existing.updatedAt = session.updatedAt;
-    }
-  }
-  return [...map.values()].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
-}
-
 export function PierNewSessionDialog({
   client: givenClient,
   hubOrigin,
@@ -164,6 +148,7 @@ export function PierNewSessionDialog({
   const [runtimes, setRuntimes] = useState<RuntimeSource[]>([]);
   const [providers, setProviders] = useState<ProviderProfile[]>([]);
   const [modelCatalog, setModelCatalog] = useState<ReplyModels | undefined>(undefined);
+  const [modelCatalogError, setModelCatalogError] = useState(false);
   const [permissionModes, setPermissionModes] = useState<PermissionMode[]>([]);
   const [loadingOptions, setLoadingOptions] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -351,27 +336,32 @@ export function PierNewSessionDialog({
     const controller = new AbortController();
     const signal = controller.signal;
     setLoadingOptions(true);
+    setModelCatalog(undefined);
+    setModelCatalogError(false);
 
-    const modelsPromise = usingProxy
+    const modelsPromise: Promise<{ catalog?: ReplyModels; failed: boolean }> = usingProxy
       ? client.providerModels
         ? client
             .providerModels(activeProviderId, { deviceId: deviceId || undefined, signal })
-            .catch(() => undefined)
-        : Promise.resolve(undefined)
+            .then((catalog) => ({ catalog, failed: false }))
+            .catch(() => ({ catalog: undefined, failed: true }))
+        : Promise.resolve({ catalog: undefined, failed: false })
       : client.createModels && cwd.trim()
         ? client
             .createModels(agent, cwd.trim(), { deviceId: deviceId || undefined, signal })
-            .catch(() => undefined)
-        : Promise.resolve(undefined);
+            .then((catalog) => ({ catalog, failed: false }))
+            .catch(() => ({ catalog: undefined, failed: true }))
+        : Promise.resolve({ catalog: undefined, failed: false });
 
     const permsPromise = client.permissionModes
       ? client.permissionModes(agent, { deviceId: deviceId || undefined, signal }).catch(() => [])
       : Promise.resolve([]);
 
     void Promise.all([modelsPromise, permsPromise])
-      .then(([catalog, perms]) => {
+      .then(([modelResult, perms]) => {
         if (signal.aborted) return;
-        setModelCatalog(catalog);
+        setModelCatalog(modelResult.catalog);
+        setModelCatalogError(modelResult.failed);
         setPermissionModes(perms);
       })
       .finally(() => {
@@ -406,7 +396,17 @@ export function PierNewSessionDialog({
   const defaultPermission = allowedPermissionModes.find((m) => m.isDefault);
 
   const models = modelCatalog?.models ?? [];
-  const activeModel = findReplyModel(models, model || modelCatalog?.current?.model);
+  const proxyModelState = resolveReactNewSessionProxyModel({
+    usingProxy: Boolean(usingProxy),
+    explicitModel: model,
+    providerDefaultModel: activeProvider?.defaultModel,
+    catalog: modelCatalog,
+    loading: loadingOptions,
+    loadError: modelCatalogError,
+    isEn,
+  });
+  const effectiveModel = proxyModelState.effectiveModel;
+  const activeModel = findReplyModel(models, effectiveModel || modelCatalog?.current?.model);
   const efforts = modelCatalog?.controls?.effort === false ? [] : (activeModel?.efforts ?? []);
   const validEffort = effort && efforts.some((opt) => opt.id === effort) ? effort : undefined;
 
@@ -418,7 +418,9 @@ export function PierNewSessionDialog({
 
   if (!open) return null;
 
-  const canSubmit = Boolean(!submitting && agent && cwd.trim() && text.trim());
+  const canSubmit = Boolean(
+    !submitting && agent && cwd.trim() && text.trim() && !proxyModelState.missingModel,
+  );
 
   const handlePermissionChange = (nextId: string) => {
     setRequestId(makeUuid());
@@ -451,7 +453,7 @@ export function PierNewSessionDialog({
           : explicitNative
             ? { provider: nativeProviderId }
             : {}),
-        ...(model.trim() && { model: model.trim() }),
+        ...(effectiveModel && { model: effectiveModel }),
         ...(validEffort && { effort: validEffort }),
         ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
       });
@@ -653,10 +655,9 @@ export function PierNewSessionDialog({
                         : p.label,
                 }))}
                 onChange={(nextId) => {
-                  const nextProvider = compatibleProviders.find((p) => p.id === nextId);
                   setProviderId(nextId);
                   setProviderTouched(true);
-                  setModel(nextProvider?.mode === 'proxy' ? (nextProvider.defaultModel ?? '') : '');
+                  setModel('');
                   setEffort('');
                   setRequestId(makeUuid());
                 }}
@@ -679,13 +680,14 @@ export function PierNewSessionDialog({
                   options={[
                     {
                       value: '',
-                      label: modelCatalog?.current?.model
-                        ? isEn
-                          ? `Default (${findReplyModel(models, modelCatalog.current.model)?.name ?? modelCatalog.current.model})`
-                          : `默认（${findReplyModel(models, modelCatalog.current.model)?.name ?? modelCatalog.current.model}）`
-                        : isEn
-                          ? 'Runtime default'
-                          : '沿用默认模型',
+                      label: formatDefaultModelOptionLabel({
+                        usingProxy: Boolean(usingProxy),
+                        explicitModel: model,
+                        effectiveModel,
+                        catalogCurrentModel: modelCatalog?.current?.model,
+                        models,
+                        isEn,
+                      }),
                     },
                     ...models.map((m) => ({
                       value: m.id,
@@ -784,6 +786,16 @@ export function PierNewSessionDialog({
             </label>
           )}
         </div>
+
+        {proxyModelState.statusMessage && (
+          <div
+            className={loadingOptions ? 'pier-hint' : 'pier-alert is-danger'}
+            role={loadingOptions ? 'status' : 'alert'}
+            data-testid="pier-new-session-proxy-model-status"
+          >
+            {proxyModelState.statusMessage}
+          </div>
+        )}
 
         {pendingPermission && (
           <PermissionGuardBanner

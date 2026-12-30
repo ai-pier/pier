@@ -187,7 +187,7 @@ export const ExecutionPanel = memo(function ExecutionPanel({
     !modelId && (isProxy || proxyActive) ? selectedModel?.id : undefined;
   const showLastUsed =
     !effectiveModelValue && !modelCurrent?.model && !providerDefaultModel && !!lastReplyModel;
-  const visibleModelId = showLastUsed ? lastReplyModel : modelId;
+  const visibleModelId = showLastUsed ? lastReplyModel : (modelId ?? implicitDefaultModelId);
   const modelLabel =
     findReplyModel(models, visibleModelId)?.name ??
     (presets?.current.model === visibleModelId ? presets?.current.modelLabel : undefined) ??

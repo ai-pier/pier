@@ -467,7 +467,10 @@ test('Core Matter envelopes & callback parsing round-trip', () => {
   assert.match(withMatter, /memory_keys=architecture, goals/);
   assert.match(withMatter, /默认委派子会话异步执行/);
   assert.match(withMatter, /互不依赖的多项任务直接并行派发，不串行干等/);
-  assert.match(withMatter, /默认用 matter_dispatch 派发非阻塞子会话（先查重复用已有成员/);
+  assert.match(
+    withMatter,
+    /默认用 matter_dispatch 派发非阻塞子会话（先查重，仅复用健康且原通道可用的会话/,
+  );
   assert.match(withMatter, /冲突感知与周知/);
   assert.match(withMatter, /沉淀背景记忆/);
   assert.match(withMatter, /matter_memory_upsert/);

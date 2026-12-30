@@ -5,6 +5,10 @@ import {
   type Detail,
   type SessionTurnFailure,
 } from '@ai-pier/core';
+import { cleanMentionTitle } from './mention-text.ts';
+
+export const CONTINUE_PROMPT_MAX_CHARS = 64_000;
+export const CONTINUE_CWD_MAX_CHARS = 4096;
 
 export function formatResetTimeLabel(resetsAt: string | undefined): string | undefined {
   if (!resetsAt) return undefined;
@@ -117,7 +121,7 @@ export function buildContinuePromptText(params: {
   instruction?: string;
   isEn: boolean;
 }): string {
-  const title = (params.sourceTitle?.trim() || params.sourceSessionId).replace(/\s+/g, ' ');
+  const title = cleanMentionTitle(params.sourceTitle?.trim() || params.sourceSessionId);
   const reason = params.failure
     ? formatFailureSummary(params.failure, params.isEn).headline
     : params.isEn
@@ -131,6 +135,25 @@ export function buildContinuePromptText(params: {
   return params.isEn
     ? `${lead}\n\nUnfinished request to continue:\n${instruction}`
     : `${lead}\n\n需要继续完成的指令：\n${instruction}`;
+}
+
+export function validateContinueSubmission(params: {
+  promptText: string;
+  cwd: string;
+  isEn: boolean;
+}): string | undefined {
+  const trimmedCwd = params.cwd.trim();
+  if (!trimmedCwd || params.cwd.length > CONTINUE_CWD_MAX_CHARS) {
+    return params.isEn
+      ? `Working directory path must be between 1 and ${CONTINUE_CWD_MAX_CHARS} characters.`
+      : `工作目录路径长度需在 1 到 ${CONTINUE_CWD_MAX_CHARS} 字符之间，请调整目录后重试。`;
+  }
+  if (params.promptText.length > CONTINUE_PROMPT_MAX_CHARS) {
+    return params.isEn
+      ? `Continuation prompt is ${params.promptText.length} characters, exceeding the ${CONTINUE_PROMPT_MAX_CHARS}-character limit. Shorten the editable instruction and try again.`
+      : `续跑指令总长度为 ${params.promptText.length} 字符，超过 ${CONTINUE_PROMPT_MAX_CHARS} 字符上限，请精简下方可编辑指令后重试。`;
+  }
+  return undefined;
 }
 
 export function shouldShowComposerEscapeStrip({

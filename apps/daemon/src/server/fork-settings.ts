@@ -8,6 +8,7 @@ import {
   nativeProviderId,
   normalizeReplyEffortId,
   permissionPrivilegeRank,
+  resolveCreationProxyModel,
   resolveInheritedPermissionMode,
   resolvePermissionModeForCeiling,
   type Agent,
@@ -420,10 +421,11 @@ export async function sanitizeForkModelAndEffort(input: {
   }
   if (allowModelFallback && effective.model && catalog.models.length > 0) {
     if (!findReplyModel(catalog.models, effective.model)) {
-      const defaultModel = profile.defaultModel?.trim();
-      effective = defaultModel
-        ? { ...effective, model: defaultModel }
-        : omitSettings(effective, 'model');
+      const def = resolveCreationProxyModel({
+        providerDefaultModel: profile.defaultModel,
+        catalog,
+      }).model;
+      effective = def ? { ...effective, model: def } : omitSettings(effective, 'model');
     }
   }
   if (effective?.serviceTier) {

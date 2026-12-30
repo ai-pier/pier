@@ -87,7 +87,7 @@ export function ReplyModelPicker({
     findReplyModel(models, modelId) ?? (useProviderCatalog ? defaultCatalogModel : undefined);
   const implicitDefaultModelId = !modelId && useProviderCatalog ? selected?.id : undefined;
   const showLastUsed = !value && !current?.model && !providerDefaultModel && !!lastReplyModel;
-  const visibleModelId = showLastUsed ? lastReplyModel : modelId;
+  const visibleModelId = showLastUsed ? lastReplyModel : (modelId ?? implicitDefaultModelId);
   const label =
     findReplyModel(models, visibleModelId)?.name ??
     (visibleModelId === 'default' ? '默认模型' : visibleModelId);
