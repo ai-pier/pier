@@ -4,7 +4,6 @@ import type { PierService } from '@ai-pier/core/service';
 
 const LIVE_TEXT_SCOPE_COOLDOWN_MS = 60_000;
 const MAX_LIVE_TEXT_SCOPE_COOLDOWNS = 512;
-const MAX_LIVE_TEXT_INVALIDATION_SEQS = 2_048;
 
 export type ObservedScopeResult =
   | { ok: true; source: Awaited<ReturnType<PierService['resolveObservedScope']>> }
@@ -14,12 +13,11 @@ interface CooldownEntry {
   code: string;
   until: number;
   ownershipGeneration: number | undefined;
-  invalidationSeq: number;
 }
 
 interface InFlightEntry {
   startedGen: number | undefined;
-  startedSeq: number;
+  invalidated: boolean;
   promise: Promise<ObservedScopeResult>;
 }
 
@@ -30,7 +28,6 @@ interface InFlightEntry {
  */
 export class LiveTextScopeGate {
   private readonly cooldowns = new Map<string, CooldownEntry>();
-  private readonly invalidationSeqs = new Map<string, number>();
   private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly service: PierService;
   private readonly log: FastifyBaseLogger;
@@ -50,41 +47,31 @@ export class LiveTextScopeGate {
   }
 
   invalidate(sessionId: string): void {
-    const nextSeq = (this.invalidationSeqs.get(sessionId) ?? 0) + 1;
-    if (
-      !this.invalidationSeqs.has(sessionId) &&
-      this.invalidationSeqs.size >= MAX_LIVE_TEXT_INVALIDATION_SEQS
-    ) {
-      const oldest = this.invalidationSeqs.keys().next().value;
-      if (oldest !== undefined) this.invalidationSeqs.delete(oldest);
-    }
-    this.invalidationSeqs.set(sessionId, nextSeq);
     this.cooldowns.delete(sessionId);
-    this.inFlight.delete(sessionId);
+    const active = this.inFlight.get(sessionId);
+    if (active) {
+      active.invalidated = true;
+      this.inFlight.delete(sessionId);
+    }
   }
 
   async resolve(id: string, sample: NativeLiveText): Promise<ObservedScopeResult> {
     const now = Date.now();
     const startedGen = this.service.ownershipGeneration;
-    const startedSeq = this.invalidationSeqs.get(id) ?? 0;
     const cooled = this.cooldowns.get(id);
     if (cooled) {
-      if (
-        now < cooled.until &&
-        cooled.ownershipGeneration === startedGen &&
-        cooled.invalidationSeq === startedSeq
-      ) {
+      if (now < cooled.until && cooled.ownershipGeneration === startedGen) {
         return { ok: false };
       }
       this.cooldowns.delete(id);
     }
     const existing = this.inFlight.get(id);
-    if (existing && existing.startedGen === startedGen && existing.startedSeq === startedSeq) {
+    if (existing && !existing.invalidated && existing.startedGen === startedGen) {
       return existing.promise;
     }
     const entry: InFlightEntry = {
       startedGen,
-      startedSeq,
+      invalidated: false,
       promise: Promise.resolve({ ok: false }),
     };
     entry.promise = (async (): Promise<ObservedScopeResult> => {
@@ -96,8 +83,9 @@ export class LiveTextScopeGate {
         const code = this.failureCode(error);
         if (code === 'ownership_changed' || code === 'session_not_found') {
           const stillCurrent =
-            this.service.ownershipGeneration === startedGen &&
-            (this.invalidationSeqs.get(id) ?? 0) === startedSeq;
+            !entry.invalidated &&
+            this.inFlight.get(id) === entry &&
+            this.service.ownershipGeneration === startedGen;
           if (stillCurrent) {
             if (this.cooldowns.size >= MAX_LIVE_TEXT_SCOPE_COOLDOWNS) {
               const oldest = this.cooldowns.keys().next().value;
@@ -107,7 +95,6 @@ export class LiveTextScopeGate {
               code,
               until: Date.now() + LIVE_TEXT_SCOPE_COOLDOWN_MS,
               ownershipGeneration: startedGen,
-              invalidationSeq: startedSeq,
             });
             this.log.debug(
               { session: id, turn: sample.turnId, item: sample.itemId, code },
@@ -132,8 +119,8 @@ export class LiveTextScopeGate {
   }
 
   clear(): void {
+    for (const active of this.inFlight.values()) active.invalidated = true;
     this.cooldowns.clear();
     this.inFlight.clear();
-    this.invalidationSeqs.clear();
   }
 }

@@ -15,6 +15,8 @@ export interface OversizedMarksLoadResult {
   matchedExistingCount: number;
 }
 
+const OVERSIZED_POINT_LOOKUP_MAX_MESSAGES = 2_000;
+
 /**
  * Loads only the minimal SQL-scoped mark rows needed to diff an oversized
  * session (> `MARK_BASELINE_MAX_TOTAL_ROWS`) without pulling 100k+ rows into
@@ -23,9 +25,10 @@ export interface OversizedMarksLoadResult {
  * - With `history`: uses the `(session, turn_id)` covering index to load only
  *   `turn_id IS NULL`, `readTurnIds`, orphan turns (`turn_id NOT IN coverage`),
  *   plus point lookups for any incoming message IDs from other turns.
- * - Without `history`: point-looks up only the incoming message IDs by PK
- *   `(session, id)` and records `COUNT(*)` so removal scans are skipped when
- *   zero rows disappeared.
+ * - Without `history`: uses PK point lookups `(session, id)` when the incoming
+ *   window is small (`<= 2,000` messages), and falls back to a single
+ *   sequential `SELECT` scan (without retaining it in LRU) for huge full
+ *   snapshots so 100k full observations never regress behind sequential scans.
  */
 export function loadOversizedScopedBaseline(
   stmt: (sql: string) => StatementSync,
@@ -62,6 +65,19 @@ export function loadOversizedScopedBaseline(
       const row = byId.get(sessionId, id) as unknown as StoredMarkRow | undefined;
       if (row) baseline.set(id, row);
     }
+    return {
+      baseline,
+      fullScopeLoaded: true,
+      dbRowCountBefore: 0,
+      matchedExistingCount: 0,
+    };
+  }
+
+  if (messages.length > OVERSIZED_POINT_LOOKUP_MAX_MESSAGES) {
+    const allRows = stmt('SELECT id,digest,status,turn_id FROM marks WHERE session=?').all(
+      sessionId,
+    ) as unknown as StoredMarkRow[];
+    for (const row of allRows) baseline.set(String(row.id), row);
     return {
       baseline,
       fullScopeLoaded: true,

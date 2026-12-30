@@ -637,6 +637,12 @@ export class SqliteEventObservations {
       }
       if (cachedBaseline && baselineSizeMutated) {
         this.markBaselines.set(session.id, baseline);
+      } else if (
+        oversizedLoad?.fullScopeLoaded &&
+        !history &&
+        baseline.size <= this.markBaselines.maxTotalRows
+      ) {
+        this.markBaselines.set(session.id, baseline);
       }
       const orderChanged = history?.turns.some(
         ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,

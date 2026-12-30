@@ -119,15 +119,21 @@ export default {
     let broker: Awaited<ReturnType<typeof connectRuntimeBroker>> | undefined;
 
     t.after(async () => {
-      try {
-        await broker?.detachForShutdown();
-      } catch {
-        /* ignore detach error during cleanup */
+      if (broker) {
+        try {
+          await broker.detachForShutdown();
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.ok(message.length > 0);
+        }
       }
       try {
         await stopRuntimeBroker(state, { force: true });
-      } catch {
-        /* ignore if already stopped */
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT' && code !== 'ESRCH') {
+          throw error;
+        }
       }
       await events.close();
       journal.close();
@@ -358,6 +364,22 @@ test('P1-2 & P1-3: admin GET /api/sessions invalidates on all 5 mutation classes
   assert.equal(rShown.statusCode, 200);
   etag = rShown.headers.etag as string;
 
+  // 2b. R2 P1-A: Changing only ephemeral=true (keeping visibility=normal) MUST invalidate cache
+  journal.setSessionIsolation(localSess.id, { visibility: 'normal', ephemeral: true });
+  const rEphemeral = await getSessions(etag);
+  assert.equal(
+    rEphemeral.statusCode,
+    200,
+    'setSessionIsolation ephemeral=true must invalidate cache',
+  );
+  assert.equal(
+    rEphemeral
+      .json<{ sessions: Array<{ id: string; ephemeral?: boolean }> }>()
+      .sessions.find((s) => s.id === localSess.id)?.ephemeral,
+    true,
+  );
+  etag = rEphemeral.headers.etag as string;
+
   // 3. Non-max device's lastSeen heartbeat advances (still < dev-a's lastSeen) -> MUST invalidate
   hubDevices[1]!.lastSeen = '2026-12-30T01:30:00.000Z';
   const rHeartbeat = await getSessions(etag);
@@ -447,6 +469,19 @@ test('P1-2 & P1-3: admin GET /api/sessions invalidates on all 5 mutation classes
 test('P1-4: observer coalesces 20 concurrent failing liveText frames to 1 resolve and blocks stale async cooldown write-back', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-t101-r1-obs-'));
   const store = new EventStore(dir);
+  const ownershipDb = new DatabaseSync(join(dir, 'events.sqlite'));
+  ownershipDb.exec(
+    'CREATE TABLE IF NOT EXISTS session_ownership_generation (id INTEGER PRIMARY KEY, generation INTEGER NOT NULL)',
+  );
+  ownershipDb
+    .prepare('INSERT OR REPLACE INTO session_ownership_generation(id, generation) VALUES(1, ?)')
+    .run(1);
+  const setOwnershipGen = (next: number) => {
+    ownershipGeneration = next;
+    ownershipDb
+      .prepare('INSERT OR REPLACE INTO session_ownership_generation(id, generation) VALUES(1, ?)')
+      .run(next);
+  };
   const warns: Array<{ fields: unknown; msg: string }> = [];
   const debugs: Array<{ fields: unknown; msg: string }> = [];
   const log = {
@@ -490,13 +525,30 @@ test('P1-4: observer coalesces 20 concurrent failing liveText frames to 1 resolv
       throw new PierError('ownership_changed', `outside scope: ${id}`, 404);
     },
     async localCatalogScan() {
-      return { list: { sessions: [], issues: [] }, excludedIds: new Set<string>() };
+      return {
+        list: {
+          sessions: [
+            {
+              id: 'codex.111111111111111111111111.hinted',
+              nativeId: 'hinted',
+              agent: 'codex',
+              cwd: dir,
+              title: 'Hinted session',
+              updatedAt: '2026-12-30T01:00:00Z',
+              activity: { state: 'running' as const },
+            },
+          ],
+          issues: [],
+        },
+        excludedIds: new Set<string>(),
+      };
     },
   } as unknown as PierService;
 
   const observer = new NativeObserver(store, fakeService, log, 60_000);
   t.after(async () => {
     await observer.close();
+    ownershipDb.close();
     store.close();
     await rm(dir, { recursive: true, force: true });
   });
@@ -545,7 +597,7 @@ test('P1-4: observer coalesces 20 concurrent failing liveText frames to 1 resolv
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(resolveCalls, 1);
   // Session is reclaimed while the old lookup is still pending!
-  ownershipGeneration += 1;
+  setOwnershipGen(ownershipGeneration + 1);
   mode = 'succeed';
   releaseDeferred?.();
   await new Promise((r) => setTimeout(r, 20));
@@ -564,8 +616,9 @@ test('P1-4: observer coalesces 20 concurrent failing liveText frames to 1 resolv
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(resolveCalls, 2, 'frame after reclaim must not be suppressed by stale failure');
 
-  // C. Async invalidation race via hintSession while resolveObservedScope is in-flight.
+  // C. Async invalidation race via hintSession + 2,100 other session hints (R2 P1-B)
   resolveCalls = 0;
+  debugs.length = 0;
   mode = 'fail-deferred';
   const hintId = 'codex.111111111111111111111111.hinted';
   emitChange!(hintId, {
@@ -576,16 +629,30 @@ test('P1-4: observer coalesces 20 concurrent failing liveText frames to 1 resolv
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(resolveCalls, 1);
   observer.hintSession(hintId);
+  // Flood 2,100 other session hints to ensure no bounded-map eviction can lose invalidation state.
+  for (let i = 0; i < 2_100; i += 1) {
+    observer.hintSession(`codex.111111111111111111111111.other-${i}`);
+  }
   mode = 'succeed';
   releaseDeferred?.();
   await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    debugs.filter((d) => d.msg === 'pier.events.live_text_unavailable').length,
+    0,
+    'stale failure invalidated by hintSession must never write cooldown even after 2,100 other hints',
+  );
   emitChange!(hintId, {
     nativeId: 'hinted',
     scope: 'messages',
-    liveText: { ...sample, text: 'after-hint' },
+    liveText: { ...sample, text: 'after-hint-persisted' },
   });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(resolveCalls, 2, 'frame after hintSession must not be suppressed by stale failure');
+  const live = store.readLive(hintId);
+  assert.ok(
+    live.messages.some((m) => m.text === 'after-hint-persisted'),
+    'valid liveText frame after hintSession must be persisted into EventStore',
+  );
 });
 
 test('P1-5: >100,000-row oversized single session avoids full 100k reload across 4 observations while preserving exact diffs', async (t) => {
@@ -783,4 +850,99 @@ test('Cold-start running throttle: backfillOnce seeds already-running sessions s
   }
   assert.equal(readLog.length, 1);
   assert.equal(readLog[0]?.options?.bypassCache, false);
+});
+
+test('R2 P0: legacy events.sqlite without marks.turn_id migrates cleanly before creating marks_session_turn index', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-t101-r2-legacy-schema-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Create a legacy events.sqlite whose marks table predates the turn_id column.
+  const legacyDb = new DatabaseSync(join(dir, 'events.sqlite'));
+  legacyDb.exec(`
+    CREATE TABLE observed (id TEXT PRIMARY KEY, cwd TEXT, agent TEXT, summary TEXT, state TEXT, seen INTEGER DEFAULT 0, pending INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
+    CREATE TABLE marks (session TEXT, id TEXT, digest TEXT, status TEXT, PRIMARY KEY(session,id));
+    CREATE TABLE live_items (session TEXT NOT NULL, turn TEXT NOT NULL, item TEXT NOT NULL, observer TEXT NOT NULL, from_start INTEGER NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, phase TEXT, PRIMARY KEY(session,turn,item));
+  `);
+  legacyDb
+    .prepare('INSERT INTO marks(session,id,digest,status) VALUES(?,?,?,?)')
+    .run('legacy-s1', 'm1', 'a'.repeat(64), null);
+  legacyDb.close();
+
+  // Opening EventStore must migrate turn_id first and then create marks_session_turn without throwing.
+  const store = new EventStore(dir);
+  t.after(() => store.close());
+
+  const verifyDb = new DatabaseSync(join(dir, 'events.sqlite'));
+  t.after(() => verifyDb.close());
+  const hasTurnId = verifyDb
+    .prepare("SELECT 1 FROM pragma_table_info('marks') WHERE name='turn_id'")
+    .get();
+  assert.ok(hasTurnId, 'marks.turn_id column must be added by migration');
+  const hasIndex = verifyDb
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='marks_session_turn'")
+    .get();
+  assert.ok(hasIndex, 'marks_session_turn index must be created after turn_id migration');
+});
+
+test('R2 Perf: oversized non-history full observation falls back to single sequential scan without 100k point-lookup regression', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-t101-r2-nonhist-100k-'));
+  const store = new EventStore(dir);
+  t.after(async () => {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sid = 'codex.111111111111111111111111.full100k';
+  const session = {
+    id: sid,
+    nativeId: 'full100k',
+    agent: 'codex',
+    cwd: dir,
+    title: 'Full 100k non-history session',
+    updatedAt: '2026-12-30T01:00:00Z',
+    activity: { state: 'running' as const },
+  };
+  store.catalog({ sessions: [session], issues: [] }, () => true, ['codex']);
+
+  // Seed 100,001 marks and build a matching 100,001-message non-history full snapshot.
+  const messages: Message[] = [];
+  const db = new DatabaseSync(join(dir, 'events.sqlite'));
+  db.exec('BEGIN IMMEDIATE');
+  const ins = db.prepare('INSERT INTO marks(session,id,digest,status,turn_id) VALUES(?,?,?,?,?)');
+  for (let i = 0; i < 100_001; i += 1) {
+    const id = `m-${i}`;
+    ins.run(sid, id, '0'.repeat(64), null, null);
+    messages.push({ id, role: 'assistant', text: 'x' });
+  }
+  db.prepare('UPDATE observed SET seen=1 WHERE id=?').run(sid);
+  db.exec('COMMIT');
+  db.close();
+
+  // First observation primes digests on the oversized non-history full snapshot (no crash, exact diff).
+  // Keep only 2,005 messages (still > OVERSIZED_POINT_LOOKUP_MAX_MESSAGES) to exercise sequential scan + removals cleanly.
+  const subset = messages.slice(0, 2_005);
+  const emitted: Array<{ type: string; messageId?: string }> = [];
+  const unsub = store.subscribe(({ event }) => {
+    if (event.messageId === 'm-2004' || event.messageId === 'm-100000') {
+      emitted.push({ type: event.type, messageId: event.messageId });
+    }
+  });
+  t.after(unsub);
+
+  store.detail({
+    session,
+    access: { mode: 'reply' },
+    acceptsImages: false,
+    messages: subset,
+  });
+  assert.ok(
+    emitted.some((e) => e.type === 'message.updated' && e.messageId === 'm-2004'),
+    'oversized non-history sequential scan must detect updated messages',
+  );
+  assert.ok(
+    emitted.some((e) => e.type === 'message.removed' && e.messageId === 'm-100000'),
+    'oversized non-history sequential scan must detect removed messages',
+  );
 });

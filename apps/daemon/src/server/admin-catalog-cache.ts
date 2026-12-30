@@ -106,11 +106,8 @@ export class AdminCatalogCache {
       hub ? hub.store.list() : Promise.resolve(undefined),
     ]);
     const archivedKey = archivedIds.size === 0 ? '' : [...archivedIds].sort().join('\0');
-    const isolationKey = sortedKey(
-      isolations,
-      (id, meta) => `${id}\x1f${meta.visibility ?? ''}\x1f${meta.delegatedOwnerId ?? ''}`,
-    );
-    const lockKey = sortedKey(locks, (id, lock) => `${id}\x1f${lock.maxPermissionMode}`);
+    const isolationKey = sortedKey(isolations, (id, meta) => `${id}\x1f${JSON.stringify(meta)}`);
+    const lockKey = sortedKey(locks, (id, lock) => `${id}\x1f${JSON.stringify(lock)}`);
     const titleKey = sortedKey(titles, (id, title) => `${id}\x1f${title}`);
     let hubKey = '';
     if (devices && devices.length > 0 && hub) {
