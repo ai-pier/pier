@@ -5,15 +5,26 @@ export interface PermissionModeQueueContext {
   getLatestSequence(): number;
 }
 
+export type SessionPermissionLockRunner = <T>(
+  sessionId: string,
+  task: () => Promise<T>,
+) => Promise<T>;
+
 /**
  * Per-session FIFO serial execution queue for live permission-mode switches.
  * Guarantees that concurrent switches on the same session execute their runtime
- * update and durable journal persistence strictly in arrival order without
- * blocking independent sessions or leaking idle map entries.
+ * update and durable journal persistence strictly in arrival order within a Hub
+ * instance, and composes with a shared cross-instance lock (e.g. PostgreSQL)
+ * when multiple Hub replicas share the same backing store.
  */
 export class SessionPermissionModeQueue {
   private readonly queues = new Map<string, Promise<void>>();
   private readonly latestSequences = new Map<string, number>();
+  private readonly crossInstanceLock?: SessionPermissionLockRunner;
+
+  constructor(crossInstanceLock?: SessionPermissionLockRunner) {
+    this.crossInstanceLock = crossInstanceLock;
+  }
 
   async run<T>(
     sessionId: string,
@@ -33,10 +44,14 @@ export class SessionPermissionModeQueue {
 
     await previous;
     try {
-      return await task({
+      const ctx: PermissionModeQueueContext = {
         sequence,
         getLatestSequence: () => this.latestSequences.get(key) ?? sequence,
-      });
+      };
+      if (this.crossInstanceLock) {
+        return await this.crossInstanceLock(key, () => task(ctx));
+      }
+      return await task(ctx);
     } finally {
       release();
       if (this.queues.get(key) === tail) {

@@ -30,7 +30,11 @@ export function registerTurnRoutes(
     authorizePrincipalSession,
   }: ServerContext,
 ) {
-  const permissionModeQueue = new SessionPermissionModeQueue();
+  const permissionModeQueue = new SessionPermissionModeQueue(
+    journal.withSessionPermissionLock
+      ? (sessionId, task) => journal.withSessionPermissionLock!(sessionId, task)
+      : undefined,
+  );
   api.post<{ Params: { id: string }; Body: { turnId: string; requestId: string } }>(
     '/sessions/:id/interrupt',
     {
@@ -151,6 +155,7 @@ export function registerTurnRoutes(
       const { mode } = req.body;
       const sessionId = req.params.id;
       const result = await permissionModeQueue.run(sessionId, async () => {
+        const expectedPref = await journal.sessionPermissionPreference(sessionId);
         const lock = await journal.sessionPermissionLock(sessionId);
         if (lock && !isPermissionModeWithinCeiling(mode, lock.maxPermissionMode)) {
           throw new PierError(
@@ -171,29 +176,36 @@ export function registerTurnRoutes(
             403,
           );
         }
-        const currentPref = await journal.sessionPermissionPreference(sessionId);
-        let persisted = await journal.rememberSessionPermissionMode(
+        const persisted = await journal.rememberSessionPermissionMode(
           sessionId,
           applied.permissionMode,
-          { expectedRevision: currentPref.revision },
+          { expectedRevision: expectedPref.revision },
         );
         if (!persisted) {
-          const latestPref = await journal.sessionPermissionPreference(sessionId);
-          persisted = await journal.rememberSessionPermissionMode(
-            sessionId,
-            applied.permissionMode,
-            { expectedRevision: latestPref.revision },
-          );
-          if (!persisted) {
-            req.log.warn(
-              {
-                session: sessionId,
-                appliedMode: applied.permissionMode,
-                revision: latestPref.revision,
-              },
-              'pier.permission_mode.persist_skipped',
+          const conflictLock = await journal.sessionPermissionLock(sessionId);
+          if (
+            conflictLock &&
+            !isPermissionModeWithinCeiling(applied.permissionMode, conflictLock.maxPermissionMode)
+          ) {
+            throw new PierError(
+              'permission_locked',
+              '该会话已锁定权限上限，不能切换到更高权限模式。',
+              403,
             );
           }
+          req.log.warn(
+            {
+              session: sessionId,
+              appliedMode: applied.permissionMode,
+              expectedRevision: expectedPref.revision,
+            },
+            'pier.permission_mode.revision_conflict',
+          );
+          throw new PierError(
+            'permission_conflict',
+            '该会话的权限模式已被其他请求更新，请刷新后重试。',
+            409,
+          );
         }
         return applied;
       });

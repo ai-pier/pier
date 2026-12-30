@@ -84,7 +84,7 @@ export function useComposerSettingsControls({
         applyLive(permissionMode);
         return;
       }
-      bumpPermissionSwitchEpoch(id);
+      bumpPermissionSwitchEpoch(id, client);
       const current = loadDraft(id);
       const { permissionMode: _previous, ...other } = current.settings ?? {};
       const settings = { ...other, ...(permissionMode && { permissionMode }) };
@@ -96,7 +96,7 @@ export function useComposerSettingsControls({
         ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
       });
     },
-    [id, pendingFork, setPendingFork, clearError, canHotSwitch, applyLive],
+    [id, client, pendingFork, setPendingFork, clearError, canHotSwitch, applyLive],
   );
 
   return { livePermission, changeModel, changePermission };

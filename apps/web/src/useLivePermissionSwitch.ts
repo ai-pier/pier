@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { Activity } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { getDraftStorageNamespace, loadDraft, problem } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
-import { usePierKeys } from './pier-cache.ts';
+import { usePierKeys, type PierKeys } from './pier-cache.ts';
 
 interface LivePermissionTask {
   mode: string;
+  previousServerMode?: string;
   epoch: number;
   expectedNamespace: string;
   client: PierClient;
@@ -16,29 +17,55 @@ interface LivePermissionTask {
   onError: (cause: unknown) => void;
 }
 
+interface ConfirmedPermissionMode {
+  mode: string;
+  previousServerMode?: string;
+  confirmedAt: number;
+  expectedNamespace: string;
+}
+
 interface SessionPermissionSwitchState {
   epoch: number;
   inFlight: LivePermissionTask | null;
   queued: LivePermissionTask | null;
-  lastConfirmed: { mode: string; expectedNamespace: string } | null;
+  lastConfirmed: ConfirmedPermissionMode | null;
   listeners: Set<() => void>;
 }
 
 /**
- * Single source of truth for per-session live permission switch intent across
- * panes/instances:
+ * Single source of truth for per-session live permission switch intent scoped
+ * to `(client, sessionId)` so workspaces and tests never cross-contaminate:
  * - Tracks monotonic epoch, active `inFlight` request, and coalesced `queued` target.
  * - Never drops a switch back to the stale server mode (e.g. A -> B -> A while B is in flight).
- * - Dispatches at most one request at a time per session so earlier requests never overtake
- *   later user choices on the wire.
+ * - Evicts stale `lastConfirmed` whenever newer authoritative detail settles or diverges,
+ *   and never lets a stale `lastConfirmed` swallow a request whose target differs from
+ *   the current authoritative `detail.replySelection.permissionMode`.
  */
-const permissionSwitchStateBySession = new Map<string, SessionPermissionSwitchState>();
+const permissionSwitchStateByClient = new WeakMap<
+  PierClient,
+  Map<string, SessionPermissionSwitchState>
+>();
+const defaultPermissionSwitchStateBySession = new Map<string, SessionPermissionSwitchState>();
 
-function getOrCreateSessionState(sessionId: string): SessionPermissionSwitchState {
-  let state = permissionSwitchStateBySession.get(sessionId);
+function getSessionStateMap(client?: PierClient): Map<string, SessionPermissionSwitchState> {
+  if (!client) return defaultPermissionSwitchStateBySession;
+  let map = permissionSwitchStateByClient.get(client);
+  if (!map) {
+    map = new Map<string, SessionPermissionSwitchState>();
+    permissionSwitchStateByClient.set(client, map);
+  }
+  return map;
+}
+
+function getOrCreateSessionState(
+  sessionId: string,
+  client?: PierClient,
+): SessionPermissionSwitchState {
+  const bySession = getSessionStateMap(client);
+  let state = bySession.get(sessionId);
   if (!state) {
     state = { epoch: 0, inFlight: null, queued: null, lastConfirmed: null, listeners: new Set() };
-    permissionSwitchStateBySession.set(sessionId, state);
+    bySession.set(sessionId, state);
   }
   return state;
 }
@@ -47,29 +74,81 @@ function notifySessionState(state: SessionPermissionSwitchState): void {
   for (const listener of state.listeners) listener();
 }
 
-export function getPermissionSwitchEpoch(sessionId: string): number {
-  return permissionSwitchStateBySession.get(sessionId)?.epoch ?? 0;
+export function getPermissionSwitchEpoch(sessionId: string, client?: PierClient): number {
+  return getSessionStateMap(client).get(sessionId)?.epoch ?? 0;
 }
 
-export function bumpPermissionSwitchEpoch(sessionId: string): number {
-  const state = getOrCreateSessionState(sessionId);
+export function bumpPermissionSwitchEpoch(sessionId: string, client?: PierClient): number {
+  const state = getOrCreateSessionState(sessionId, client);
   state.epoch += 1;
   state.queued = null;
+  state.lastConfirmed = null;
   notifySessionState(state);
   return state.epoch;
 }
 
-function isSessionPermissionPending(sessionId: string): boolean {
-  const state = permissionSwitchStateBySession.get(sessionId);
+function isSessionPermissionPending(sessionId: string, client: PierClient): boolean {
+  const state = getSessionStateMap(client).get(sessionId);
   return Boolean(state && (state.inFlight !== null || state.queued !== null));
 }
 
-function subscribeSessionPermissionPending(sessionId: string, listener: () => void): () => void {
-  const state = getOrCreateSessionState(sessionId);
+function subscribeSessionPermissionPending(
+  sessionId: string,
+  client: PierClient,
+  listener: () => void,
+): () => void {
+  const state = getOrCreateSessionState(sessionId, client);
   state.listeners.add(listener);
   return () => {
     state.listeners.delete(listener);
   };
+}
+
+function readAuthoritativeDetailSettledAt(
+  cache: QueryClient,
+  keys: PierKeys,
+  sessionId: string,
+): number {
+  let latest = 0;
+  for (const query of cache.getQueryCache().findAll({
+    queryKey: [...keys.session(sessionId), 'detail'],
+  })) {
+    if (query.state.status === 'success' && query.state.dataUpdatedAt > latest) {
+      latest = query.state.dataUpdatedAt;
+    }
+  }
+  return latest;
+}
+
+function resolveFreshLastConfirmed(
+  state: SessionPermissionSwitchState,
+  input: {
+    expectedNamespace: string;
+    currentMode?: string;
+    settledAt: number;
+  },
+): ConfirmedPermissionMode | null {
+  const confirmed = state.lastConfirmed;
+  if (!confirmed) return null;
+  if (confirmed.expectedNamespace !== input.expectedNamespace) {
+    state.lastConfirmed = null;
+    return null;
+  }
+  if (state.inFlight !== null || state.queued !== null) {
+    return confirmed;
+  }
+  const newerAuthoritativeDetail = input.settledAt > confirmed.confirmedAt;
+  const authoritativeCaughtUp =
+    input.currentMode !== undefined && input.currentMode === confirmed.mode;
+  const authoritativeDiverged =
+    input.currentMode !== undefined &&
+    input.currentMode !== confirmed.mode &&
+    input.currentMode !== confirmed.previousServerMode;
+  if (newerAuthoritativeDetail || authoritativeCaughtUp || authoritativeDiverged) {
+    state.lastConfirmed = null;
+    return null;
+  }
+  return confirmed;
 }
 
 async function dispatchLivePermissionTask(
@@ -84,7 +163,12 @@ async function dispatchLivePermissionTask(
     const confirmedMode = result.permissionMode || task.mode;
     const sameNamespace = getDraftStorageNamespace() === task.expectedNamespace;
     if (sameNamespace) {
-      state.lastConfirmed = { mode: confirmedMode, expectedNamespace: task.expectedNamespace };
+      state.lastConfirmed = {
+        mode: confirmedMode,
+        previousServerMode: task.previousServerMode,
+        confirmedAt: Date.now(),
+        expectedNamespace: task.expectedNamespace,
+      };
     }
     if (sameNamespace && state.epoch === task.epoch) {
       clearDraftPermissionMode(sessionId, {
@@ -186,19 +270,32 @@ export function useLivePermissionSwitch({
   useEffect(() => {
     const prev = observedCurrentModeRef.current;
     observedCurrentModeRef.current = { sessionId, mode: currentMode };
-    if (prev.sessionId === sessionId && prev.mode !== currentMode) {
-      const state = permissionSwitchStateBySession.get(sessionId);
-      if (state && state.inFlight === null && state.queued === null) {
-        state.lastConfirmed = null;
-      }
+    const state = getSessionStateMap(client).get(sessionId);
+    if (!state) return;
+    if (
+      prev.sessionId === sessionId &&
+      prev.mode !== currentMode &&
+      state.inFlight === null &&
+      state.queued === null
+    ) {
+      state.lastConfirmed = null;
+      return;
     }
-  }, [sessionId, currentMode]);
+    resolveFreshLastConfirmed(state, {
+      expectedNamespace: getDraftStorageNamespace(),
+      currentMode,
+      settledAt: readAuthoritativeDetailSettledAt(cache, keys, sessionId),
+    });
+  }, [cache, client, currentMode, keys, sessionId]);
 
   const subscribePending = useCallback(
-    (listener: () => void) => subscribeSessionPermissionPending(sessionId, listener),
-    [sessionId],
+    (listener: () => void) => subscribeSessionPermissionPending(sessionId, client, listener),
+    [client, sessionId],
   );
-  const getPendingSnapshot = useCallback(() => isSessionPermissionPending(sessionId), [sessionId]);
+  const getPendingSnapshot = useCallback(
+    () => isSessionPermissionPending(sessionId, client),
+    [client, sessionId],
+  );
   const isPending = useSyncExternalStore(subscribePending, getPendingSnapshot, getPendingSnapshot);
 
   const canHotSwitch =
@@ -208,24 +305,31 @@ export function useLivePermissionSwitch({
   const applyLive = useCallback(
     (mode: string): boolean => {
       if (!canHotSwitch || !mode) return false;
-      const state = getOrCreateSessionState(sessionId);
+      const state = getOrCreateSessionState(sessionId, client);
       const expectedNamespace = getDraftStorageNamespace();
       const targetSessionId = sessionId;
 
       if (state.inFlight === null) {
-        const knownServerMode =
-          state.lastConfirmed && state.lastConfirmed.expectedNamespace === expectedNamespace
-            ? state.lastConfirmed.mode
-            : currentMode;
-        if (mode === knownServerMode) {
-          bumpPermissionSwitchEpoch(targetSessionId);
+        const settledAt = readAuthoritativeDetailSettledAt(cache, keys, targetSessionId);
+        const activeConfirmed = resolveFreshLastConfirmed(state, {
+          expectedNamespace,
+          currentMode,
+          settledAt,
+        });
+        const serverAlreadyMatches =
+          currentMode !== undefined &&
+          mode === currentMode &&
+          (!activeConfirmed || activeConfirmed.mode === mode);
+        if (serverAlreadyMatches) {
+          bumpPermissionSwitchEpoch(targetSessionId, client);
           clearDraftPermissionMode(targetSessionId, { expectedNamespace });
           return false;
         }
         setError('');
-        const epoch = bumpPermissionSwitchEpoch(targetSessionId);
+        const epoch = bumpPermissionSwitchEpoch(targetSessionId, client);
         const task: LivePermissionTask = {
           mode,
+          previousServerMode: currentMode,
           epoch,
           expectedNamespace,
           client,
@@ -253,15 +357,16 @@ export function useLivePermissionSwitch({
       // If the user switched back to the exact mode currently in flight (e.g. B -> C -> B
       // before B returns), cancel the queued target and promote the in-flight request to current epoch.
       if (state.inFlight.mode === mode && state.inFlight.expectedNamespace === expectedNamespace) {
-        const epoch = bumpPermissionSwitchEpoch(targetSessionId);
+        const epoch = bumpPermissionSwitchEpoch(targetSessionId, client);
         state.inFlight.epoch = epoch;
         return true;
       }
 
       // Queue & coalesce to the user's latest desired mode (including A -> B -> A while B is in flight).
-      const epoch = bumpPermissionSwitchEpoch(targetSessionId);
+      const epoch = bumpPermissionSwitchEpoch(targetSessionId, client);
       state.queued = {
         mode,
+        previousServerMode: currentMode,
         epoch,
         expectedNamespace,
         client,

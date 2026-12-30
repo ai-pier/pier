@@ -6,12 +6,18 @@ import {
   type ReplyModels,
   type ReplySettings,
 } from '@ai-pier/core';
+import { PierClientError } from '@ai-pier/sdk';
 import {
   formatServiceTierName,
   resolveEffortForModelChange,
   resolveServiceTierForModelChange,
   resolveValidatedForkSettings,
 } from './execution-labels.ts';
+import type { ExplicitModelSelection } from './create-model-settings.ts';
+
+function rejectTargetModelSetting(message: string): never {
+  throw new PierClientError('reply_settings_invalid', message, 400);
+}
 
 export function normalizeTargetModelSettings(settings?: ReplySettings): ReplySettings | undefined {
   if (!settings) return undefined;
@@ -65,8 +71,6 @@ export function describeDroppedServiceTierNotice(input: {
     : `模型「${selectedModel.name}」不支持「${tierName}」速度档位，将自动清除继承的速度设置。`;
 }
 
-import type { ExplicitModelSelection } from './create-model-settings.ts';
-
 export async function validateTargetModelSubmission(input: {
   settings?: ReplySettings;
   provider: Pick<ProviderProfile, 'id' | 'defaultModel'>;
@@ -84,15 +88,22 @@ export async function validateTargetModelSubmission(input: {
   const explicitServiceTier = input.explicit?.serviceTier ?? Boolean(normalized?.serviceTier);
 
   if (!isProxy && input.canListModels === false) {
+    if (normalized?.model && explicitModel) {
+      rejectTargetModelSetting(
+        input.isEn
+          ? `Model "${normalized.model}" is not supported by the selected runtime.`
+          : `目标运行时不支持指定模型「${normalized.model}」。`,
+      );
+    }
     if (normalized?.serviceTier && explicitServiceTier) {
-      throw new Error(
+      rejectTargetModelSetting(
         input.isEn
           ? `Speed tier "${normalized.serviceTier}" is not supported by the selected runtime.`
           : `目标运行时不支持速度档位「${normalized.serviceTier}」。`,
       );
     }
     if (normalized?.effort && explicitEffort) {
-      throw new Error(
+      rejectTargetModelSetting(
         input.isEn
           ? `Reasoning effort "${normalized.effort}" is not supported by the selected runtime.`
           : `目标运行时不支持思考深度「${normalized.effort}」。`,
@@ -129,20 +140,33 @@ export async function validateTargetModelSubmission(input: {
     loadCatalog: loadOnce,
   });
 
-  // Fail closed when the user explicitly selected a native model that was removed by a catalog refresh.
-  if (
-    !isProxy &&
-    explicitModel &&
-    normalized?.model &&
-    cachedCatalog &&
-    cachedCatalog.models.length > 0 &&
-    !findReplyModel(cachedCatalog.models, normalized.model)
-  ) {
-    throw new Error(
-      input.isEn
-        ? `Model "${normalized.model}" is no longer available in the selected runtime.`
-        : `所选模型「${normalized.model}」已不在当前运行时可用列表中。`,
-    );
+  // Fail closed when the user explicitly selected a native model that cannot be verified
+  // (catalog load failed/unavailable, runtime disables model selection, empty catalog, or unlisted).
+  if (!isProxy && explicitModel && normalized?.model) {
+    if (catalogFailed || !cachedCatalog) {
+      rejectTargetModelSetting(
+        input.isEn
+          ? `Unable to verify model "${normalized.model}" because the runtime model list failed to load.`
+          : `模型列表加载失败，无法验证所选模型「${normalized.model}」。`,
+      );
+    }
+    if (cachedCatalog.controls?.model === false) {
+      rejectTargetModelSetting(
+        input.isEn
+          ? `Model "${normalized.model}" is not supported by the selected runtime.`
+          : `目标运行时不支持指定模型「${normalized.model}」。`,
+      );
+    }
+    if (
+      cachedCatalog.models.length === 0 ||
+      !findReplyModel(cachedCatalog.models, normalized.model)
+    ) {
+      rejectTargetModelSetting(
+        input.isEn
+          ? `Model "${normalized.model}" is no longer available in the selected runtime.`
+          : `所选模型「${normalized.model}」已不在当前运行时可用列表中。`,
+      );
+    }
   }
 
   const targetModelId =
@@ -154,7 +178,7 @@ export async function validateTargetModelSubmission(input: {
   const selected = cachedCatalog ? findReplyModel(cachedCatalog.models, targetModelId) : undefined;
 
   // Fail closed when the user explicitly requested a service tier that is unsupported,
-  // unverifiable (proxy catalog offline/unlisted), or would be silently substituted by default.
+  // unverifiable (catalog offline/empty/unlisted), or would be silently substituted by default.
   if (
     explicitServiceTier &&
     normalized?.serviceTier &&
@@ -164,12 +188,18 @@ export async function validateTargetModelSubmission(input: {
     const modelSupports = Boolean(
       selected?.serviceTiers?.some((entry) => entry.id === normalized.serviceTier),
     );
+    if (!isProxy && (catalogFailed || !cachedCatalog)) {
+      rejectTargetModelSetting(
+        input.isEn
+          ? `Unable to verify speed tier "${normalized.serviceTier}" because the runtime model list failed to load.`
+          : `模型列表加载失败，无法验证速度档位「${normalized.serviceTier}」。`,
+      );
+    }
     const proxyBlocked = isProxy && (!cachedCatalog || !selected || !modelSupports);
-    const nativeBlocked = Boolean(
-      cachedCatalog && (!catalogAllows || (selected && !modelSupports)),
-    );
+    const nativeBlocked =
+      !isProxy && (!cachedCatalog || !catalogAllows || !selected || !modelSupports);
     if (proxyBlocked || nativeBlocked) {
-      throw new Error(
+      rejectTargetModelSetting(
         input.isEn
           ? `Speed tier "${normalized.serviceTier}" is not supported by the selected model.`
           : `所选模型不支持速度档位「${normalized.serviceTier}」。`,
@@ -178,7 +208,7 @@ export async function validateTargetModelSubmission(input: {
   }
 
   // Fail closed when the user explicitly requested an effort level that is unsupported,
-  // unverifiable on a proxy channel, or would be silently substituted by default.
+  // unverifiable (catalog offline/empty/unlisted), or would be silently substituted by default.
   if (explicitEffort && normalized?.effort && validated.effort !== normalized.effort) {
     const catalogAllowsEffort =
       cachedCatalog?.controls?.effort !== false &&
@@ -186,12 +216,18 @@ export async function validateTargetModelSubmission(input: {
     const modelSupportsEffort = Boolean(
       selected?.efforts.some((entry) => entry.id === normalized.effort),
     );
+    if (!isProxy && (catalogFailed || !cachedCatalog)) {
+      rejectTargetModelSetting(
+        input.isEn
+          ? `Unable to verify reasoning effort "${normalized.effort}" because the runtime model list failed to load.`
+          : `模型列表加载失败，无法验证思考深度「${normalized.effort}」。`,
+      );
+    }
     const proxyBlocked = isProxy && (!cachedCatalog || !selected || !modelSupportsEffort);
-    const nativeBlocked = Boolean(
-      cachedCatalog && (!catalogAllowsEffort || (selected && !modelSupportsEffort)),
-    );
+    const nativeBlocked =
+      !isProxy && (!cachedCatalog || !catalogAllowsEffort || !selected || !modelSupportsEffort);
     if (proxyBlocked || nativeBlocked) {
-      throw new Error(
+      rejectTargetModelSetting(
         input.isEn
           ? `Reasoning effort "${normalized.effort}" is not supported by the selected model.`
           : `所选模型不支持思考深度「${normalized.effort}」。`,

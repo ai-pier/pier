@@ -20,6 +20,10 @@ import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import type { HubAuthPolicy } from '../apps/daemon/src/hub-policy.ts';
+import {
+  bumpPermissionSwitchEpoch,
+  getPermissionSwitchEpoch,
+} from '../apps/web/src/useLivePermissionSwitch.ts';
 import { startFederatedDevice } from './fixtures/federated-device.ts';
 import { editorValue } from './fixtures/editor.ts';
 
@@ -709,5 +713,145 @@ test(
     assert.deepEqual(startedOrder, ['auto-review', 'full-access']);
     assert.deepEqual(completedOrder, ['auto-review', 'full-access']);
     assert.equal(currentMode, 'full-access');
+  },
+);
+
+test(
+  'E2-09 (R2-P1-13a): Leaving session while read-only switch is in flight, remote client escalates to full-access, remounting and clicking read-only MUST dispatch real switch and NOT be swallowed by stale lastConfirmed',
+  { timeout: 60_000 },
+  async (t: TestContext) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-e2-09-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const harness = createPermissionDraftAdapter(root, true);
+    harness.setCurrentMode('full-access');
+    const service = new PierService(
+      [{ adapter: harness.adapter, source: 'e2-p13a-stale', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const journal = new SendJournal(join(root, 'state'));
+    const app = buildServer({ service, journal, webRoot });
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(async () => {
+      await browser.close();
+      await app.close();
+      journal.close();
+    });
+
+    const sessionId = (await service.list()).sessions[0]!.id;
+    const otherClient = new PierClient({ baseUrl, token: journal.token });
+    const isolatedClient = new PierClient({ baseUrl, token: journal.token });
+    assert.equal(getPermissionSwitchEpoch(sessionId, otherClient), 0);
+    assert.equal(bumpPermissionSwitchEpoch(sessionId, otherClient), 1);
+    assert.equal(
+      getPermissionSwitchEpoch(sessionId, isolatedClient),
+      0,
+      'permission switch state MUST be isolated per (client, sessionId)',
+    );
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const pageErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+    await page.addInitScript((tok) => sessionStorage.setItem('ai-pier.token', tok), journal.token);
+    await page.goto(`${baseUrl}/#session=${encodeURIComponent(sessionId)}`);
+    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 15_000 });
+
+    let firstHitResolve!: () => void;
+    const firstHit = new Promise<void>((resolve) => {
+      firstHitResolve = resolve;
+    });
+    let releaseFirst!: () => void;
+    const holdFirst = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstDoneResolve!: () => void;
+    const firstDone = new Promise<void>((resolve) => {
+      firstDoneResolve = resolve;
+    });
+    let secondDoneResolve!: () => void;
+    const secondDone = new Promise<void>((resolve) => {
+      secondDoneResolve = resolve;
+    });
+    const interceptedModes: string[] = [];
+
+    await page.route('**/api/sessions/*/permission-mode', async (route) => {
+      const body = JSON.parse(route.request().postData() ?? '{}') as { mode?: string };
+      const mode = body.mode ?? '';
+      const callIndex = interceptedModes.length;
+      interceptedModes.push(mode);
+      if (callIndex === 0) {
+        firstHitResolve();
+        await holdFirst;
+      }
+      const response = await route.fetch();
+      await route.fulfill({ response });
+      if (callIndex === 0) firstDoneResolve();
+      if (callIndex === 1) secondDoneResolve();
+    });
+
+    // 1. Trigger live switch to 'read-only' and hold its HTTP response in flight
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('execution-panel').waitFor({ state: 'visible' });
+    await page.getByTestId('execution-panel').getByText('只读').click();
+    await firstHit;
+
+    // 2. Leave session within the SAME SPA runtime (unmount Composer/useLivePermissionSwitch) BEFORE response returns
+    await page.evaluate(() => {
+      window.location.hash = '';
+    });
+    await page.getByTestId('reply-input').waitFor({ state: 'hidden', timeout: 10_000 });
+
+    // 3. Let the in-flight 'read-only' request finish while unmounted (populates lastConfirmed = 'read-only'),
+    //    and another client immediately escalates the session to 'full-access' before the user returns
+    releaseFirst();
+    await firstDone;
+    assert.equal(harness.getCurrentMode(), 'read-only');
+
+    // 4. Another client escalates the session to 'full-access'
+    await otherClient.setSessionPermissionMode(sessionId, 'full-access');
+    await page.waitForTimeout(80);
+    assert.equal(harness.getCurrentMode(), 'full-access');
+    assert.equal(journal.sessionPermissionPreference(sessionId).mode, 'full-access');
+
+    // 5. Re-enter session in the same SPA runtime -> remount loads authoritative 'full-access'
+    //    (both cached snapshot and fresh server refetch report 'full-access', so currentMode never changes while mounted!)
+    const freshDetail = page.waitForResponse(
+      (r) =>
+        r.request().method() === 'GET' &&
+        r.url().includes(`/api/sessions/${encodeURIComponent(sessionId)}`) &&
+        !r.url().includes('/permission'),
+    );
+    await page.evaluate((id) => {
+      window.location.hash = `#session=${encodeURIComponent(id)}`;
+    }, sessionId);
+    await freshDetail;
+    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 15_000 });
+    await waitFor(async () => {
+      const text = (await page.getByTestId('composer-exec-trigger').textContent()) ?? '';
+      return text.includes('完全访问');
+    }, 'remounted composer shows authoritative full-access');
+
+    // 6. Click '只读' again -> MUST dispatch a real switch request and land on 'read-only'
+    await page.getByTestId('composer-exec-trigger').click();
+    await page.getByTestId('execution-panel').waitFor({ state: 'visible' });
+    await page.getByTestId('execution-panel').getByText('只读').click();
+
+    await Promise.race([
+      secondDone,
+      delay(5_000).then(() => {
+        throw new Error(
+          `Stale lastConfirmed swallowed read-only switch! intercepted=${JSON.stringify(interceptedModes)}, currentMode=${harness.getCurrentMode()}`,
+        );
+      }),
+    ]);
+
+    await page.unroute('**/api/sessions/*/permission-mode');
+    assert.deepEqual(interceptedModes, ['read-only', 'read-only']);
+    assert.equal(harness.getCurrentMode(), 'read-only');
+    assert.equal(journal.sessionPermissionPreference(sessionId).mode, 'read-only');
+    await waitFor(async () => {
+      const text = (await page.getByTestId('composer-exec-trigger').textContent()) ?? '';
+      return text.includes('只读');
+    }, 'UI trigger settled back on read-only');
+    assert.deepEqual(pageErrors, []);
   },
 );
