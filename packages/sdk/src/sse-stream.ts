@@ -1,5 +1,5 @@
 import type { EventSource as EventSourceInstance } from 'eventsource';
-import type { DeviceMaintenance, PierEvent } from '@ai-pier/core';
+import type { CatalogPatchEvent, DeviceMaintenance, PierEvent } from '@ai-pier/core';
 import type { PierSubscriptionOptions } from './workspace-client.ts';
 
 const RAW_NON_200_PATTERN = /^Non-200 status code \((\d+)\)/i;
@@ -101,6 +101,17 @@ export function openPierEventStream(params: {
       source.addEventListener('maintenance', (e) => {
         const { notice } = JSON.parse(e.data) as { notice: DeviceMaintenance | null };
         options.onMaintenance?.(notice ?? undefined);
+      });
+      source.addEventListener('catalog.patch', (e) => {
+        const patch = JSON.parse(e.data) as CatalogPatchEvent;
+        if (
+          patch &&
+          typeof patch === 'object' &&
+          Number.isSafeInteger(patch.revision) &&
+          Array.isArray(patch.changes)
+        ) {
+          options.onCatalogPatch?.(patch);
+        }
       });
       source.addEventListener('catalog', (e) => {
         const { revision } = JSON.parse(e.data) as { revision: number };

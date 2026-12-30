@@ -7,6 +7,7 @@ import {
   withStoredSessionMetadata,
   type StoredObservedSession,
 } from './event-logic.ts';
+import type { PendingCatalogChange } from './catalog-change-log.ts';
 import type { TxNotificationBatch } from './postgres-events-live.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import type { SqlExecutor } from './types.ts';
@@ -37,7 +38,11 @@ export interface PostgresUpsertCatalogDeps {
     signature: string,
     waitSig: string,
   ) => Promise<void>;
-  bumpCatalogInTx: (tx: SqlExecutor, batch: TxNotificationBatch) => Promise<number>;
+  bumpCatalogInTx: (
+    tx: SqlExecutor,
+    batch: TxNotificationBatch,
+    changes?: readonly PendingCatalogChange[],
+  ) => Promise<number>;
 }
 
 /**
@@ -145,5 +150,12 @@ export async function upsertPostgresCatalogSessionInTx(
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
     [new Date().toISOString()],
   );
-  await bumpCatalogInTx(tx, batch);
+  await bumpCatalogInTx(tx, batch, [
+    {
+      op: 'upsert',
+      sessionId: summarySession.id,
+      cwd: summarySession.cwd,
+      session: summarySession,
+    },
+  ]);
 }

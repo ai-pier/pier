@@ -21,6 +21,8 @@ import {
 } from './event-logic.ts';
 import type { EventSessionScope, EventStoreListener, StoredEventRow } from './event-types.ts';
 import { advisoryLockKey } from './postgres-schema.ts';
+import type { PendingCatalogChange } from './catalog-change-log.ts';
+import { recordPostgresCatalogChangesInTx } from './postgres-catalog-changelog.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
@@ -203,12 +205,18 @@ export abstract class PostgresEventLiveStorage {
     return revision;
   }
 
-  protected async bumpCatalogInTx(tx: SqlExecutor, batch: TxNotificationBatch): Promise<number> {
+  protected async bumpCatalogInTx(
+    tx: SqlExecutor,
+    batch: TxNotificationBatch,
+    changes?: readonly PendingCatalogChange[],
+  ): Promise<number> {
     await tx.query(
       `INSERT INTO ${this.tables.settings} (key, value) VALUES ('catalog_revision', '1')
        ON CONFLICT (key) DO UPDATE SET value = (CAST(${this.tables.settings}.value AS BIGINT) + 1)::text`,
     );
-    return this.bumpDirectoryInTx(tx, batch);
+    const rev = await this.bumpDirectoryInTx(tx, batch);
+    await recordPostgresCatalogChangesInTx(tx, this.tables, rev, changes ?? []);
+    return rev;
   }
 
   protected async advanceLiveInTx(tx: SqlExecutor, id: string): Promise<void> {

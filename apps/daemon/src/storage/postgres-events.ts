@@ -26,6 +26,12 @@ import type {
   PublishedCatalogSnapshot,
   StoredEventRow,
 } from './event-types.ts';
+import type { PendingCatalogChange } from './catalog-change-log.ts';
+import {
+  advancePostgresCatalogLogFloorInTx,
+  readPostgresCatalogChangesSince,
+  recordPostgresCatalogChangesInTx,
+} from './postgres-catalog-changelog.ts';
 import { PostgresEventObserverStorage } from './postgres-events-observe.ts';
 import { prunePostgresMarks } from './postgres-events-maintenance.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
@@ -324,8 +330,23 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     });
   }
 
+  async catalogChangesSince(sinceRevision: number, limit?: number) {
+    const currentRevision = await this.directoryRevision();
+    return readPostgresCatalogChangesSince(
+      this.runner,
+      this.tables,
+      sinceRevision,
+      currentRevision,
+      limit,
+    );
+  }
+
   async notifyDirectoryChange(): Promise<number> {
-    return this.txWithNotifications((tx, batch) => this.bumpDirectoryInTx(tx, batch));
+    return this.txWithNotifications(async (tx, batch) => {
+      const rev = await this.bumpDirectoryInTx(tx, batch);
+      await advancePostgresCatalogLogFloorInTx(tx, this.tables, rev);
+      return rev;
+    });
   }
 
   async publishPluginEvent(pluginId: string, input: PluginEventPublishInput): Promise<PierEvent> {
@@ -403,6 +424,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
       const old = new Map(previous.map((session) => [session.id, session]));
       let changed = force || directoryChanged;
       const ownerField = sync.ownerId ? { ownerId: sync.ownerId } : {};
+      const pendingChanges: PendingCatalogChange[] = [];
       for (const session of current) {
         const prior = old.get(session.id);
         old.delete(session.id);
@@ -412,23 +434,34 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         });
         if (eventType) {
           changed = true;
-          await this.emitInTx(
-            tx,
-            batch,
-            { ...session, id: `device.${deviceId}.${session.id}` },
-            { type: eventType, ...ownerField },
-          );
+          const remoteSession = { ...session, id: `device.${deviceId}.${session.id}` };
+          await this.emitInTx(tx, batch, remoteSession, { type: eventType, ...ownerField });
+          pendingChanges.push({
+            op: 'upsert',
+            sessionId: remoteSession.id,
+            cwd: remoteSession.cwd,
+            session: remoteSession,
+          });
         }
       }
       for (const session of old.values()) {
+        const remoteId = `device.${deviceId}.${session.id}`;
         await this.emitInTx(
           tx,
           batch,
-          { ...session, id: `device.${deviceId}.${session.id}` },
+          { ...session, id: remoteId },
           { type: 'session.removed', ...ownerField },
         );
+        pendingChanges.push({ op: 'remove', sessionId: remoteId, cwd: session.cwd });
       }
-      if (changed || old.size) await this.bumpDirectoryInTx(tx, batch);
+      if (changed || old.size) {
+        const rev = await this.bumpDirectoryInTx(tx, batch);
+        if (directoryChanged || force) {
+          await advancePostgresCatalogLogFloorInTx(tx, this.tables, rev);
+        } else {
+          await recordPostgresCatalogChangesInTx(tx, this.tables, rev, pendingChanges);
+        }
+      }
     });
   }
 
@@ -464,15 +497,19 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         prefix,
       ]);
       await tx.query(`DELETE FROM ${this.tables.remoteCursors} WHERE device = $1`, [deviceId]);
+      const removedChanges: PendingCatalogChange[] = [];
       for (const session of sessions) {
+        const remoteId = prefix + session.id;
         await this.emitInTx(
           tx,
           batch,
-          { ...session, id: prefix + session.id },
+          { ...session, id: remoteId },
           { type: 'session.removed', ...ownerField },
         );
+        removedChanges.push({ op: 'remove', sessionId: remoteId, cwd: session.cwd });
       }
-      await this.bumpDirectoryInTx(tx, batch);
+      const rev = await this.bumpDirectoryInTx(tx, batch);
+      await recordPostgresCatalogChangesInTx(tx, this.tables, rev, removedChanges);
     });
   }
 

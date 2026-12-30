@@ -67,6 +67,7 @@ export interface SharedEventSubscriptionOptions {
   ) => void;
   onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
+  onCatalogPatch?: (patch: import('@ai-pier/core').CatalogPatchEvent) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
   onStateChange?: (state: SharedEventStreamState) => void;
@@ -83,6 +84,7 @@ interface SubscriberEntry {
   ) => void;
   onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
+  onCatalogPatch?: (patch: import('@ai-pier/core').CatalogPatchEvent) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
   onStateChange?: (state: SharedEventStreamState) => void;
@@ -255,6 +257,7 @@ export class SharedEventStream {
       types: typeList.length ? new Set(typeList) : undefined,
       onReady: options.onReady,
       onCatalog: options.onCatalog,
+      onCatalogPatch: options.onCatalogPatch,
       onMaintenance: options.onMaintenance,
       onPluginEvent: options.onPluginEvent,
       onError: options.onError,
@@ -481,6 +484,17 @@ export class SharedEventStream {
             this.lastFrameAt = this.now();
             for (const sub of this.subscribers)
               this.invokeCallback(() => sub.onMaintenance?.(notice));
+          },
+          onCatalogPatch: (patch) => {
+            if (gen !== this.generation || this.disposed) return;
+            this.lastFrameAt = this.now();
+            if (Number.isSafeInteger(patch.revision)) {
+              this._lastCatalogRevision = patch.revision;
+            }
+            for (const sub of [...this.subscribers]) {
+              if (!this.subscribers.has(sub)) continue;
+              this.invokeCallback(() => sub.onCatalogPatch?.(patch));
+            }
           },
           onCatalog: (revision) => {
             if (gen !== this.generation || this.disposed) return;

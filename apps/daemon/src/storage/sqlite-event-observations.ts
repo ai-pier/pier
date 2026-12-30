@@ -1,3 +1,8 @@
+import {
+  recordSqliteCatalogChanges,
+  readSqliteCatalogChangesSince,
+} from './sqlite-catalog-changelog.ts';
+import type { PendingCatalogChange } from './catalog-change-log.ts';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   isIncompleteCatalogIssue,
@@ -283,10 +288,14 @@ export class SqliteEventObservations {
       ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload`,
     ).run(session.id, JSON.stringify(session)).changes;
   }
-  bumpCatalog() {
+  bumpCatalog(changes?: readonly PendingCatalogChange[]) {
     this.db.exec(`INSERT INTO event_settings VALUES('catalog_revision','1')
       ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);
-    this.bumpDirectory();
+    const dirRev = this.bumpDirectory();
+    recordSqliteCatalogChanges(this.db, dirRev, changes ?? []);
+  }
+  catalogChangesSince(sinceRevision: number, currentRevision: number, limit?: number) {
+    return readSqliteCatalogChangesSince(this.db, sinceRevision, currentRevision, limit);
   }
   private purgeInvisibleSession(id: string): number {
     this.catalogFastPath.delete(id);
@@ -300,7 +309,7 @@ export class SqliteEventObservations {
         context: this.context,
         saveSummary: (s) => Number(this.saveSummary(s)),
         announceSummary: (s, old, sig, waitSig) => this.announceSummary(s, old, sig, waitSig),
-        bumpCatalog: () => this.bumpCatalog(),
+        bumpCatalog: (changes) => this.bumpCatalog(changes),
       },
       session,
     );
@@ -361,6 +370,7 @@ export class SqliteEventObservations {
         ),
       );
       const purged = new Set<string>();
+      const pendingChanges: PendingCatalogChange[] = [];
       for (const s of list.sessions) {
         if (
           !visible(s.id, s.cwd) ||
@@ -369,7 +379,9 @@ export class SqliteEventObservations {
         ) {
           previous.delete(s.id);
           purged.add(s.id);
-          changed += this.purgeInvisibleSession(s.id);
+          const removed = this.purgeInvisibleSession(s.id);
+          changed += removed;
+          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
           continue;
         }
         const old = previous.get(s.id);
@@ -382,7 +394,16 @@ export class SqliteEventObservations {
           continue;
         }
         const summarySession = withStoredSessionMetadata(s, getPriorPayload(s.id), old?.state);
-        changed += Number(this.saveSummary(summarySession));
+        const saved = Number(this.saveSummary(summarySession));
+        changed += saved;
+        if (saved > 0) {
+          pendingChanges.push({
+            op: 'upsert',
+            sessionId: summarySession.id,
+            cwd: summarySession.cwd,
+            session: summarySession,
+          });
+        }
         const signature = summaryHash(summarySession);
         const activity = summarySession.activity;
         const waitSig = waitingSignature(activity.waiting);
@@ -434,7 +455,9 @@ export class SqliteEventObservations {
             : scan.isRevoked(s.id, s.cwd));
         if (revoked) {
           purged.add(s.id);
-          changed += this.purgeInvisibleSession(s.id);
+          const removed = this.purgeInvisibleSession(s.id);
+          changed += removed;
+          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
           continue;
         }
         if (!canPruneAgent) continue;
@@ -447,15 +470,19 @@ export class SqliteEventObservations {
         this.db.prepare('DELETE FROM capabilities WHERE session=?').run(s.id);
         this.db.prepare('DELETE FROM observed WHERE id=?').run(s.id);
         this.db.prepare('DELETE FROM live_items WHERE session=?').run(s.id);
-        changed += Number(
+        const removed = Number(
           this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(s.id).changes,
         );
+        changed += removed;
+        if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
       }
       if (scan?.excludedIds) {
         for (const id of scan.excludedIds) {
           if (purged.has(id)) continue;
           purged.add(id);
-          changed += this.purgeInvisibleSession(id);
+          const removed = this.purgeInvisibleSession(id);
+          changed += removed;
+          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: id, cwd: '' });
         }
       }
       for (const agent of healthy)
@@ -469,7 +496,7 @@ export class SqliteEventObservations {
         publish.run('catalog_completed', String(scan.request));
         publish.run('catalog_reconciled_at', String(publishedAt.getTime()));
       }
-      if (changed) this.bumpCatalog();
+      if (changed) this.bumpCatalog(pendingChanges);
       this.db.prepare('DELETE FROM events WHERE id <= (SELECT max(id)-20000 FROM events)').run();
       this.catalogFastPath.recordVersion();
     });

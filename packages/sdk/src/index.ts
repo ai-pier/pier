@@ -125,6 +125,16 @@ export type {
   SendQueuedMessageNowResult,
   Session,
   SessionList,
+  CatalogProjection,
+  CatalogChangeOp,
+  CatalogChangeEntry,
+  CatalogUpsertChange,
+  CatalogRemoveChange,
+  CatalogDeltaResponse,
+  CatalogFullSyncResponse,
+  CatalogFullSyncReason,
+  CatalogPatchEvent,
+  CatalogListOrDelta,
   SessionArchiveResult,
   SessionRenameResult,
   RuntimeSource,
@@ -246,6 +256,12 @@ export {
   type HudTimerHandle,
   type HudVisibility,
 } from './hud-runtime.ts';
+export {
+  NormalizedCatalogStore,
+  applyCatalogChangesToSnapshot,
+  applyCatalogDeltaToSnapshot,
+  type CatalogNormalizedSnapshot,
+} from './catalog-store.ts';
 export { HudStore, type HudStoreOptions } from './hud-store.ts';
 export {
   createSafeCursorMap,

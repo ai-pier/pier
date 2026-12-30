@@ -14,6 +14,7 @@ import type {
   SessionList,
 } from '@ai-pier/core';
 import type { MaybePromise } from './types.ts';
+import type { CatalogChangeLogPage } from './catalog-change-log.ts';
 
 export type EventSessionScope = Pick<Session, 'id' | 'agent' | 'cwd'>;
 
@@ -132,6 +133,7 @@ export interface EventStorage {
   directoryRevision(): Promise<number>;
   catalogMeta?(): Promise<CatalogMetaSnapshot | undefined>;
   catalogAfter(revision: number): Promise<PublishedCatalogSnapshot | undefined>;
+  catalogChangesSince?(sinceRevision: number, limit?: number): Promise<CatalogChangeLogPage>;
   notifyDirectoryChange(): Promise<number>;
   nativeText(session: EventSessionScope, sample: NativeLiveText): Promise<void>;
   readLive(id: string): Promise<LiveConversation>;
@@ -216,6 +218,10 @@ export type EventStoreInput =
       directoryRevision(): MaybePromise<number>;
       catalogMeta?(): MaybePromise<CatalogMetaSnapshot | undefined>;
       catalogAfter(revision: number): MaybePromise<PublishedCatalogSnapshot | undefined>;
+      catalogChangesSince?(
+        sinceRevision: number,
+        limit?: number,
+      ): MaybePromise<CatalogChangeLogPage>;
       notifyDirectoryChange(): MaybePromise<number | void>;
       nativeText(session: EventSessionScope, sample: NativeLiveText): MaybePromise<void>;
       readLive(id: string): MaybePromise<LiveConversation>;

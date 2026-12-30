@@ -31,6 +31,11 @@ import type {
 } from './storage/event-types.ts';
 import type { SqliteEventContext } from './storage/sqlite-event-context.ts';
 import { SqliteEventLive } from './storage/sqlite-event-live.ts';
+import {
+  advanceSqliteCatalogLogFloor,
+  recordSqliteCatalogChanges,
+} from './storage/sqlite-catalog-changelog.ts';
+import type { PendingCatalogChange } from './storage/catalog-change-log.ts';
 import { SqliteEventObservations } from './storage/sqlite-event-observations.ts';
 import { purgeSqliteDeviceData } from './storage/sqlite-event-upsert.ts';
 import { initializeEventSchema } from './storage/sqlite-event-schema.ts';
@@ -254,8 +259,15 @@ export class EventStore {
   catalogAfter(revision: number) {
     return this.observations.catalogAfter(revision);
   }
+  catalogChangesSince(sinceRevision: number, limit?: number) {
+    return this.observations.catalogChangesSince(sinceRevision, this.directoryRevision(), limit);
+  }
   notifyDirectoryChange(): number {
-    return this.bumpDirectory();
+    return this.transaction(() => {
+      const rev = this.bumpDirectory();
+      advanceSqliteCatalogLogFloor(this.db, rev);
+      return rev;
+    });
   }
   private bumpDirectory(): number {
     const row = this.db
@@ -465,6 +477,7 @@ export class EventStore {
       const old = new Map(previous.map((session) => [session.id, session]));
       let changed = force || directoryChanged;
       const ownerField = sync.ownerId ? { ownerId: sync.ownerId } : {};
+      const pendingChanges: PendingCatalogChange[] = [];
       for (const session of current) {
         const prior = old.get(session.id);
         old.delete(session.id);
@@ -474,18 +487,26 @@ export class EventStore {
         });
         if (eventType) {
           changed = true;
-          this.emit(
-            { ...session, id: `device.${deviceId}.${session.id}` },
-            { type: eventType, ...ownerField },
-          );
+          const remoteSession = { ...session, id: `device.${deviceId}.${session.id}` };
+          this.emit(remoteSession, { type: eventType, ...ownerField });
+          pendingChanges.push({
+            op: 'upsert',
+            sessionId: remoteSession.id,
+            cwd: remoteSession.cwd,
+            session: remoteSession,
+          });
         }
       }
-      for (const session of old.values())
-        this.emit(
-          { ...session, id: `device.${deviceId}.${session.id}` },
-          { type: 'session.removed', ...ownerField },
-        );
-      if (changed || old.size) this.bumpDirectory();
+      for (const session of old.values()) {
+        const remoteId = `device.${deviceId}.${session.id}`;
+        this.emit({ ...session, id: remoteId }, { type: 'session.removed', ...ownerField });
+        pendingChanges.push({ op: 'remove', sessionId: remoteId, cwd: session.cwd });
+      }
+      if (changed || old.size) {
+        const rev = this.bumpDirectory();
+        if (directoryChanged || force) advanceSqliteCatalogLogFloor(this.db, rev);
+        else recordSqliteCatalogChanges(this.db, rev, pendingChanges);
+      }
     });
   }
   removeDevice(deviceId: string, sessions: Session[], ownerId?: string) {
@@ -497,7 +518,11 @@ export class EventStore {
         sessions,
         (session, event, source, ignoreDuplicate) =>
           this.emit(session, event, source, ignoreDuplicate),
-        () => this.bumpDirectory(),
+        (changes) => {
+          const rev = this.bumpDirectory();
+          recordSqliteCatalogChanges(this.db, rev, changes ?? []);
+          return rev;
+        },
         ownerId,
       );
     });

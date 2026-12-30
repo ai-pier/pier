@@ -3,6 +3,7 @@ import { PierError, type NativeLiveText } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { parseRemote } from './device-hub.ts';
 import { LiveTextScopeGate } from './live-text-scope-gate.ts';
+import { CatalogCadenceController, LiveHintDispatcher } from './observer-catalog-cadence.ts';
 import {
   DEFAULT_BACKFILL_YIELD_MS,
   DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
@@ -36,7 +37,6 @@ const lockContentionBackoffMs = 150;
 export class NativeObserver {
   private readonly hints = new Set<string>();
   private readonly createdHints = new Set<string>();
-  private readonly liveHints = new Map<string, 'session' | 'messages'>();
   private readonly backfill = new PendingBackfillScheduler();
   private urgentHint = false;
   private nativePending = false;
@@ -44,13 +44,14 @@ export class NativeObserver {
   private backfillNextRetryAt?: number;
   private lockBackoffUntil = 0;
   private initialReconcilePublished = false;
-  private hintTimer?: NodeJS.Timeout;
   private timer?: NodeJS.Timeout;
   private scheduledFor = 0;
   private scan?: Promise<void>;
   private observing?: Promise<() => void>;
   private closed = false;
   private catalogDue = 0;
+  private readonly cadence: CatalogCadenceController;
+  private readonly liveHints: LiveHintDispatcher;
   private readonly sourceIssues = new SourceIssueTracker();
   private readonly liveTextScopeGate: LiveTextScopeGate;
   private readonly store: EventStorage;
@@ -74,6 +75,16 @@ export class NativeObserver {
     this.service = service;
     this.log = log;
     this.interval = interval;
+    this.cadence = new CatalogCadenceController({
+      baseIntervalMs: interval,
+      idleIntervalMs: options.idleCatalogIntervalMs,
+      reconcileIntervalMs: catalogReconciliationInterval,
+    });
+    this.liveHints = new LiveHintDispatcher({
+      publish: (hints) => this.store.publishHints(hints),
+      onError: (error) => this.log.error({ code: failureCode(error) }, 'pier.events.hint_failed'),
+      isClosed: () => this.closed,
+    });
     this.maxPendingPerPass = Math.max(
       1,
       options.maxPendingPerPass ?? DEFAULT_MAX_PENDING_BACKFILL_PER_PASS,
@@ -160,25 +171,13 @@ export class NativeObserver {
             );
           }
         }
+        this.cadence.markActive();
         this.backfill.clearFailure(id);
         this.hints.add(id);
         if (transition && alreadyPersisted) {
           this.nativePending = true;
         }
-        if (scope === 'session' || !this.liveHints.has(id)) this.liveHints.set(id, scope);
-        if (!this.hintTimer) {
-          this.hintTimer = setTimeout(() => {
-            this.hintTimer = undefined;
-            const hints = new Map(this.liveHints);
-            this.liveHints.clear();
-            void this.store.publishHints(hints).catch((error) => {
-              if (!this.closed) {
-                this.log.error({ code: failureCode(error) }, 'pier.events.hint_failed');
-              }
-            });
-          }, 100);
-          this.hintTimer.unref();
-        }
+        this.liveHints.enqueue(id, scope);
         this.schedule(transition ? 0 : 150);
         if (writes.length) {
           void Promise.all(writes).catch(() => {});
@@ -186,8 +185,7 @@ export class NativeObserver {
       },
       (agent, error, sessionId) => {
         const code = failureCode(error);
-        // A single observed session missing or outside visibility scope is not a
-        // broken runtime subscription; keep it quiet at debug like collectSession().
+        // A single observed session missing or outside visibility scope is quiet at debug.
         if (sessionId && code === 'session_not_found') {
           this.log.debug({ agent, session: sessionId, code }, 'pier.events.session_unavailable');
           return;
@@ -201,11 +199,13 @@ export class NativeObserver {
     this.schedule(0);
   }
   wake() {
+    this.cadence.markActive();
     this.schedule(0);
   }
   /** Hint that a local session was just created or updated so the observer publishes it immediately. */
   hintSession(sessionId: string) {
     if (this.closed || !sessionId || parseRemote(sessionId)) return;
+    this.cadence.markActive();
     this.liveTextScopeGate.invalidate(sessionId);
     this.backfill.clearFailure(sessionId);
     this.hints.add(sessionId);
@@ -222,12 +222,11 @@ export class NativeObserver {
         await this.store.nativeText(resolved.source, sample);
       }
     } catch (error) {
-      if (!this.closed) {
-        this.log.warn(
-          { session: id, turn: sample.turnId, item: sample.itemId, code: failureCode(error) },
-          'pier.events.live_text_failed',
-        );
-      }
+      if (this.closed) return;
+      this.log.warn(
+        { session: id, turn: sample.turnId, item: sample.itemId, code: failureCode(error) },
+        'pier.events.live_text_failed',
+      );
     }
   }
   private schedule(delay: number) {
@@ -446,9 +445,9 @@ export class NativeObserver {
       Date.now() - work.reconciledAt >= catalogReconciliationInterval;
     const mode = reconcile ? 'reconcile' : 'indexed';
     const started = performance.now();
+    const revBefore = await this.store.directoryRevision();
     const { list, excludedIds } = await this.service.localCatalogScan(mode);
     const scanDurationMs = Math.round(performance.now() - started);
-    this.catalogDue = Date.now() + this.interval;
     this.sourceIssues.reconcile(list.issues, mode, scanDurationMs, this.log);
     await this.store.catalog(
       list,
@@ -461,6 +460,15 @@ export class NativeObserver {
         isRevoked: (id, cwd) => this.service.revokedRecord(id, cwd),
       },
     );
+    const revAfter = await this.store.directoryRevision();
+    this.catalogDue =
+      Date.now() +
+      this.cadence.nextIntervalMs({
+        hasActiveHints: this.hints.size > 0 || this.nativePending,
+        hasRemainingBackfill: this.hasRemainingBackfill,
+        hadCatalogChanges: revAfter !== revBefore || work.requested > work.completed,
+        observerRegistered: this.observing !== undefined,
+      });
     if (mode === 'reconcile') {
       this.initialReconcilePublished = true;
     }
@@ -482,27 +490,16 @@ export class NativeObserver {
     cwd: string,
   ): boolean {
     if (this.closed) return false;
-    if (
-      fence &&
-      typeof this.service.isVisibilityFenceValid === 'function' &&
-      !this.service.isVisibilityFenceValid(fence, id, cwd)
-    ) {
-      return false;
-    }
+    if (fence && this.service.isVisibilityFenceValid?.(fence, id, cwd) === false) return false;
     return !this.service.hasPendingVisibilityExclusion(id) && this.service.visibleRecord(id, cwd);
   }
   private async upsertHintedSession(
     id: string,
   ): Promise<'upserted' | 'excluded' | 'stale' | 'missing'> {
     const hasStatusApi = typeof this.service.lookupSessionSummaryStatus === 'function';
-    if (!hasStatusApi && typeof this.service.lookupSessionSummary !== 'function') {
-      return 'missing';
-    }
+    if (!hasStatusApi && typeof this.service.lookupSessionSummary !== 'function') return 'missing';
     try {
-      const fence =
-        typeof this.service.captureVisibilityFence === 'function'
-          ? this.service.captureVisibilityFence(id)
-          : undefined;
+      const fence = this.service.captureVisibilityFence?.(id);
       const result = hasStatusApi
         ? await this.service.lookupSessionSummaryStatus(id)
         : await this.service
@@ -513,7 +510,6 @@ export class NativeObserver {
       if (result.status !== 'found') return result.status;
       const { session } = result;
       if (this.closed) return 'upserted';
-      // Zero-await write boundary right before upsertCatalogSession.
       if (
         (!this.service.ownershipEnabled && !this.isWriteFenceValid(fence, id, session.cwd)) ||
         this.service.hasPendingVisibilityExclusion(id) ||
@@ -584,15 +580,14 @@ export class NativeObserver {
   async close() {
     this.closed = true;
     this.liveTextScopeGate.clear();
+    this.liveHints.clear();
     this.backfill.clear();
     this.sourceIssues.clear();
     clearTimeout(this.timer);
-    clearTimeout(this.hintTimer);
     const stop = await this.observing;
     stop?.();
     await this.scan;
     this.hints.clear();
     this.createdHints.clear();
-    this.liveHints.clear();
   }
 }
