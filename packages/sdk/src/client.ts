@@ -390,6 +390,7 @@ export class PierClient extends WorkspaceClient {
         ...(options.text !== undefined && { text: options.text }),
         ...(options.images?.length && { images: options.images }),
         ...(options.settings && { settings: options.settings }),
+        ...(options.explicitModel !== undefined && { explicitModel: options.explicitModel }),
         ...(options.mentions?.length && { mentions: options.mentions }),
         ...(options.pierMcp && { pierMcp: options.pierMcp }),
         ...(options.agent && { agent: options.agent }),

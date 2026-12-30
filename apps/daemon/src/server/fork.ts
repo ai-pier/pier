@@ -53,6 +53,7 @@ export function registerForkRoutes(
       text?: string;
       images?: ReplyImage[];
       settings?: ReplySettings;
+      explicitModel?: boolean;
       mentions?: SessionMention[];
       pierMcp?: PierMcpAccess;
       maxPermissionMode?: string | null;
@@ -74,6 +75,7 @@ export function registerForkRoutes(
         text: rawText,
         images,
         settings: rawSettings,
+        explicitModel,
         mentions,
         pierMcp,
         maxPermissionMode,
@@ -324,6 +326,7 @@ export function registerForkRoutes(
               targetCwd: resolvedSwitchCwd?.cwd ?? cachedForkSource.session.cwd,
               crossRuntime,
               explicitEffort: callerExplicitEffort,
+              ...(explicitModel !== undefined && { explicitModel }),
               settings: settingsForSanitize,
               onWarn: (code) => {
                 req.log.warn(

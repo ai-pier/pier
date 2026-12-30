@@ -154,6 +154,7 @@ export const forkBodySchema = {
     text: { type: 'string', maxLength: 64000 },
     images: replyImageSchema,
     settings: replySettingsSchema,
+    explicitModel: { type: 'boolean' },
     mentions: sessionMentionsSchema,
     pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
     agent: { type: 'string', pattern: agentIdPattern.source, maxLength: 64 },

@@ -258,6 +258,7 @@ export function ForkProviderDialog({
         ...(trimmedText ? { text: trimmedText } : {}),
         agent: isCrossRuntime ? agent : undefined,
         ...(isCrossRuntime && cwdAlignedToBound && { cwd: effectiveCwd }),
+        ...(trimmedModel ? { explicitModel: true } : {}),
         settings: {
           provider: targetProvider.id,
           ...(validated.model && { model: validated.model }),

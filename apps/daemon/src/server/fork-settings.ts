@@ -246,30 +246,22 @@ function assertNoUnverifiedExplicitSettings(
   targetLabel: string,
   cause?: unknown,
 ): void {
-  const checks = [
-    {
-      active: Boolean(effective.serviceTier && !inheritedServiceTier),
-      reason: 'serviceTier' as const,
-      label: '速度档位',
-    },
-    {
-      active: Boolean(effective.effort && !inheritedEffort),
-      reason: 'effort' as const,
-      label: '思考深度',
-    },
-  ];
-  for (const check of checks) {
-    if (!check.active) continue;
-    throw cause instanceof PierError && cause.status === 409
-      ? cause
-      : new PierError(
-          'reply_settings_unavailable',
-          `无法读取${targetLabel}模型目录，已拒绝未校验的${check.label}设置。`,
-          409,
-          undefined,
-          { reason: check.reason, fields: [check.reason], requested: effective },
-        );
-  }
+  const unverified =
+    effective.serviceTier && !inheritedServiceTier
+      ? { reason: 'serviceTier' as const, label: '速度档位' }
+      : effective.effort && !inheritedEffort
+        ? { reason: 'effort' as const, label: '思考深度' }
+        : undefined;
+  if (!unverified) return;
+  throw cause instanceof PierError && cause.status === 409
+    ? cause
+    : new PierError(
+        'reply_settings_unavailable',
+        `无法读取${targetLabel}模型目录，已拒绝未校验的${unverified.label}设置。`,
+        409,
+        undefined,
+        { reason: unverified.reason, fields: [unverified.reason], requested: effective },
+      );
 }
 
 /**
@@ -283,6 +275,7 @@ export async function sanitizeForkModelAndEffort(input: {
   sourceId: string;
   sourceProviderId: string;
   sourceModel?: string;
+  explicitModel?: boolean;
   explicitEffort?: boolean;
   explicitServiceTier?: boolean;
   targetAgent: Agent;
@@ -309,6 +302,10 @@ export async function sanitizeForkModelAndEffort(input: {
 
   const switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
   const allowModelFallback = crossRuntime || switchedProvider;
+  const explicitModel =
+    input.explicitModel ??
+    Boolean(effective.model && (!sourceModel || effective.model !== sourceModel));
+  const inheritedModel = Boolean(allowModelFallback && effective.model && !explicitModel);
   const explicitEffort = input.explicitEffort ?? effective.effort !== undefined;
   const inheritedEffort = Boolean(allowModelFallback && effective.effort && !explicitEffort);
   const explicitServiceTier = input.explicitServiceTier ?? effective.serviceTier !== undefined;
@@ -410,7 +407,7 @@ export async function sanitizeForkModelAndEffort(input: {
       error,
     );
     onWarn?.(error instanceof PierError ? error.code : 'provider_models_unavailable');
-    if (allowModelFallback && effective?.model && sourceModel && effective.model === sourceModel) {
+    if (inheritedModel) {
       const defaultModel = profile.defaultModel?.trim();
       effective = defaultModel
         ? { ...effective, model: defaultModel }
@@ -419,7 +416,7 @@ export async function sanitizeForkModelAndEffort(input: {
     if (inheritedServiceTier) effective = omitSettings(effective, 'serviceTier');
     return stripEffortSetting(effective);
   }
-  if (allowModelFallback && effective.model && catalog.models.length > 0) {
+  if (inheritedModel && effective.model && catalog.models.length > 0) {
     if (!findReplyModel(catalog.models, effective.model)) {
       const def = resolveCreationProxyModel({
         providerDefaultModel: profile.defaultModel,

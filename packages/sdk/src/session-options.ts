@@ -37,6 +37,8 @@ export interface ForkSessionOptions {
   text?: string;
   images?: readonly ReplyImage[];
   settings?: ReplySettings;
+  /** Marks settings.model as explicitly supplied by the caller rather than inherited from source. */
+  explicitModel?: boolean;
   mentions?: readonly SessionMention[];
   pierMcp?: PierMcpAccess;
   /** Target runtime/agent (cross-runtime switch if different) and optional boundCwd override. */

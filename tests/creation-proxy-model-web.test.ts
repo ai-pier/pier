@@ -201,6 +201,36 @@ test('B01-B02 & B12: resolveCreationProxyModel, React NewSessionDialog helper, r
     settings: { provider: 'proxy-a', model: 'model-old', effort: 'xhigh' },
   });
   assert.deepEqual(sanitized, { provider: 'proxy-a', model: 'model-a', effort: 'high' });
+
+  // Explicit manual unlisted proxy model (both different from sourceModel and explicitModel: true) MUST be preserved!
+  const manualUnlisted = await sanitizeForkModelAndEffort({
+    service,
+    providerStore: providers,
+    sourceId: 'codex.src.1',
+    sourceProviderId: nativeProviderId,
+    sourceModel: 'model-old',
+    targetAgent: 'codex',
+    targetProviderId: 'proxy-a',
+    crossRuntime: false,
+    explicitEffort: false,
+    settings: { provider: 'proxy-a', model: 'custom-unlisted-model' },
+  });
+  assert.deepEqual(manualUnlisted, { provider: 'proxy-a', model: 'custom-unlisted-model' });
+
+  const explicitSameAsSource = await sanitizeForkModelAndEffort({
+    service,
+    providerStore: providers,
+    sourceId: 'codex.src.1',
+    sourceProviderId: nativeProviderId,
+    sourceModel: 'model-old',
+    targetAgent: 'codex',
+    targetProviderId: 'proxy-a',
+    crossRuntime: false,
+    explicitModel: true,
+    explicitEffort: false,
+    settings: { provider: 'proxy-a', model: 'model-old' },
+  });
+  assert.deepEqual(explicitSameAsSource, { provider: 'proxy-a', model: 'model-old' });
 });
 
 async function createWebProxyFixture(t: TestContext) {
@@ -651,6 +681,37 @@ test('B03-B11: Chromium E2E across 4-quadrant viewport/theme matrix for Continue
   assert.equal(forkBody.settings?.model, 'model-a');
   assert.equal(fx.forkedPayloads.at(-1)?.settings?.provider, 'proxy-a');
   assert.equal(fx.forkedPayloads.at(-1)?.settings?.model, 'model-a');
+
+  // 3b. ForkProviderDialog manual unlisted proxy model MUST be preserved end-to-end (no server overwrite to model-a)
+  await page.goto(
+    `${fx.url}/#token=${encodeURIComponent(fx.token)}&session=${encodeURIComponent(fx.forkSessionId)}`,
+  );
+  await page.waitForSelector('[data-testid="composer-exec-trigger"]', { timeout: 15_000 });
+  await page.click('[data-testid="composer-exec-trigger"]');
+  await page.click('[data-testid="provider-option-proxy-a"]');
+  await page.waitForSelector('[data-testid="fork-provider-dialog"]', { timeout: 10_000 });
+  await page.click('[data-testid="fork-model-picker"] button');
+  const forkSearchInput = page.getByLabel('搜索模型');
+  await forkSearchInput.fill('custom-manual-fork-model');
+  await forkSearchInput.press('Enter');
+  await page.waitForFunction(() =>
+    document
+      .querySelector('[data-testid="fork-model-picker"]')
+      ?.textContent?.includes('custom-manual-fork-model'),
+  );
+  const [manualForkReq] = await Promise.all([
+    page.waitForRequest((r) => r.url().includes('/fork') && r.method() === 'POST'),
+    page.click('[data-testid="fork-confirm-btn"]'),
+  ]);
+  const manualForkBody = manualForkReq.postDataJSON() as {
+    explicitModel?: boolean;
+    settings?: ReplySettings;
+  };
+  assert.equal(manualForkBody.explicitModel, true);
+  assert.equal(manualForkBody.settings?.provider, 'proxy-a');
+  assert.equal(manualForkBody.settings?.model, 'custom-manual-fork-model');
+  assert.equal(fx.forkedPayloads.at(-1)?.settings?.provider, 'proxy-a');
+  assert.equal(fx.forkedPayloads.at(-1)?.settings?.model, 'custom-manual-fork-model');
 
   // 4. Web NewSession on proxy-a (no defaultModel): direct submit without opening model picker sends model-a
   const homePage = await context.newPage();
