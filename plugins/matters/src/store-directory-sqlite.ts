@@ -3,10 +3,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import {
   directoryLimits,
+  type ClaimDirectoryCallInput,
   type ClaimDirectoryCallResult,
   type CreateExternalCoordinatorInput,
   type DirectoryCallAudit,
   type DirectoryCallClaim,
+  type DirectoryCallClaimState,
   type ExternalCoordinatorEntry,
   type ListDirectoryCallsFilter,
   type ListExternalCoordinatorsFilter,
@@ -87,47 +89,108 @@ export function ensureDirectoryTablesSqlite(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS matter_directory_call_claims (
       request_id TEXT PRIMARY KEY,
       directory_id TEXT NOT NULL,
+      directory_name TEXT NOT NULL DEFAULT '',
+      from_session_id TEXT,
+      target_session_id TEXT NOT NULL DEFAULT '',
+      reply_mode TEXT NOT NULL DEFAULT 'caller-waits',
+      message_preview TEXT NOT NULL DEFAULT '',
       request_fingerprint TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('pending','settled')),
-      created_at TEXT NOT NULL
+      owner_instance_id TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'claimed' CHECK(state IN ('claimed','dispatching','delivered')),
+      relay_round INTEGER,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT ''
     );
   `);
+  const claimCols = db.prepare('PRAGMA table_info(matter_directory_call_claims)').all() as Array<{
+    name?: string;
+  }>;
+  const claimColSet = new Set(claimCols.map((c) => c.name));
+  if (!claimColSet.has('owner_instance_id')) {
+    db.exec(`
+      DROP TABLE IF EXISTS matter_directory_call_claims;
+      CREATE TABLE matter_directory_call_claims (
+        request_id TEXT PRIMARY KEY,
+        directory_id TEXT NOT NULL,
+        directory_name TEXT NOT NULL DEFAULT '',
+        from_session_id TEXT,
+        target_session_id TEXT NOT NULL DEFAULT '',
+        reply_mode TEXT NOT NULL DEFAULT 'caller-waits',
+        message_preview TEXT NOT NULL DEFAULT '',
+        request_fingerprint TEXT NOT NULL,
+        owner_instance_id TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'claimed' CHECK(state IN ('claimed','dispatching','delivered')),
+        relay_round INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT ''
+      );
+    `);
+  }
 }
 
 type DirectoryCallClaimRow = {
   request_id: string;
   directory_id: string;
+  directory_name: string;
+  from_session_id: string | null;
+  target_session_id: string;
+  reply_mode: string;
+  message_preview: string;
   request_fingerprint: string;
-  status: 'pending' | 'settled';
+  owner_instance_id: string;
+  state: DirectoryCallClaimState;
+  relay_round: number | string | null;
   created_at: string;
+  updated_at: string;
 };
 
 function mapDirectoryCallClaim(row: DirectoryCallClaimRow): DirectoryCallClaim {
   return {
     requestId: row.request_id,
     directoryId: row.directory_id,
+    directoryName: row.directory_name,
+    ...(row.from_session_id && { fromSessionId: row.from_session_id }),
+    targetSessionId: row.target_session_id,
+    replyMode: row.reply_mode as DirectoryCallClaim['replyMode'],
+    messagePreview: row.message_preview,
     requestFingerprint: row.request_fingerprint,
-    status: row.status,
+    ownerInstanceId: row.owner_instance_id,
+    state: row.state,
+    ...(row.relay_round !== null && row.relay_round !== undefined
+      ? { relayRound: Number(row.relay_round) }
+      : {}),
     createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
 export function claimDirectoryCallSqlite(
   db: DatabaseSync,
-  input: { requestId: string; directoryId: string; requestFingerprint: string },
+  input: ClaimDirectoryCallInput,
 ): ClaimDirectoryCallResult {
   const now = new Date().toISOString();
   const inserted = db
     .prepare(
       `INSERT INTO matter_directory_call_claims
-        (request_id, directory_id, request_fingerprint, status, created_at)
-       VALUES (?, ?, ?, 'pending', ?)
+        (request_id, directory_id, directory_name, from_session_id, target_session_id, reply_mode, message_preview, request_fingerprint, owner_instance_id, state, relay_round, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?)
        ON CONFLICT(request_id) DO NOTHING
        RETURNING *`,
     )
-    .get(input.requestId, input.directoryId, input.requestFingerprint, now) as
-    | DirectoryCallClaimRow
-    | undefined;
+    .get(
+      input.requestId,
+      input.directoryId,
+      input.directoryName,
+      input.fromSessionId ?? null,
+      input.targetSessionId,
+      input.replyMode,
+      input.messagePreview,
+      input.requestFingerprint,
+      input.ownerInstanceId,
+      input.relayRound ?? null,
+      now,
+      now,
+    ) as DirectoryCallClaimRow | undefined;
   if (inserted) {
     return { claimed: true, claim: mapDirectoryCallClaim(inserted) };
   }
@@ -150,16 +213,80 @@ export function getDirectoryCallClaimSqlite(
   return row ? mapDirectoryCallClaim(row) : undefined;
 }
 
-export function settleDirectoryCallClaimSqlite(db: DatabaseSync, requestId: string): void {
-  db.prepare("UPDATE matter_directory_call_claims SET status = 'settled' WHERE request_id = ?").run(
-    requestId,
-  );
+export function takeoverDirectoryCallClaimSqlite(
+  db: DatabaseSync,
+  input: {
+    requestId: string;
+    expectedOwnerInstanceId: string;
+    expectedUpdatedAt: string;
+    newOwnerInstanceId: string;
+  },
+): DirectoryCallClaim | undefined {
+  const now = new Date().toISOString();
+  const updated = db
+    .prepare(
+      `UPDATE matter_directory_call_claims
+       SET owner_instance_id = ?, updated_at = ?
+       WHERE request_id = ? AND owner_instance_id = ? AND updated_at = ?
+       RETURNING *`,
+    )
+    .get(
+      input.newOwnerInstanceId,
+      now,
+      input.requestId,
+      input.expectedOwnerInstanceId,
+      input.expectedUpdatedAt,
+    ) as DirectoryCallClaimRow | undefined;
+  return updated ? mapDirectoryCallClaim(updated) : undefined;
 }
 
-export function releaseDirectoryCallClaimSqlite(db: DatabaseSync, requestId: string): void {
+export function updateDirectoryCallClaimProgressSqlite(
+  db: DatabaseSync,
+  input: {
+    requestId: string;
+    ownerInstanceId: string;
+    state: 'dispatching' | 'delivered';
+    relayRound?: number;
+  },
+): void {
+  const now = new Date().toISOString();
   db.prepare(
-    "DELETE FROM matter_directory_call_claims WHERE request_id = ? AND status = 'pending'",
-  ).run(requestId);
+    `UPDATE matter_directory_call_claims
+     SET state = ?, relay_round = COALESCE(?, relay_round), updated_at = ?
+     WHERE request_id = ? AND owner_instance_id = ?`,
+  ).run(input.state, input.relayRound ?? null, now, input.requestId, input.ownerInstanceId);
+}
+
+export function releaseDirectoryCallClaimSqlite(
+  db: DatabaseSync,
+  requestId: string,
+  ownerInstanceId?: string,
+): void {
+  if (ownerInstanceId) {
+    db.prepare(
+      'DELETE FROM matter_directory_call_claims WHERE request_id = ? AND owner_instance_id = ?',
+    ).run(requestId, ownerInstanceId);
+  } else {
+    db.prepare('DELETE FROM matter_directory_call_claims WHERE request_id = ?').run(requestId);
+  }
+}
+
+export function recordDirectoryCallAndSettleClaimSqlite(
+  db: DatabaseSync,
+  input: RecordDirectoryCallInput,
+): DirectoryCallAudit {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const audit = recordDirectoryCallSqlite(db, input);
+    db.prepare('DELETE FROM matter_directory_call_claims WHERE request_id = ?').run(
+      input.requestId,
+    );
+    db.exec('COMMIT');
+    return audit;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 export function listExternalCoordinatorsSqlite(

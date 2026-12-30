@@ -82,9 +82,11 @@ import {
   getExternalCoordinatorPostgres,
   listDirectoryCallsPostgres,
   listExternalCoordinatorsPostgres,
+  recordDirectoryCallAndSettleClaimPostgres,
   recordDirectoryCallPostgres,
   releaseDirectoryCallClaimPostgres,
-  settleDirectoryCallClaimPostgres,
+  takeoverDirectoryCallClaimPostgres,
+  updateDirectoryCallClaimProgressPostgres,
   updateExternalCoordinatorPostgres,
 } from './store-directory.ts';
 import {
@@ -1074,16 +1076,19 @@ export class PostgresMattersStore
     return recordDirectoryCallPostgres(this.db, this.tables, input);
   }
 
+  async recordDirectoryCallAndSettleClaim(
+    input: RecordDirectoryCallInput,
+  ): Promise<DirectoryCallAudit> {
+    this.ensureOpen();
+    return recordDirectoryCallAndSettleClaimPostgres(this.db, this.tables, input);
+  }
+
   async getDirectoryCallByRequestId(requestId: string): Promise<DirectoryCallAudit | undefined> {
     this.ensureOpen();
     return getDirectoryCallByRequestIdPostgres(this.db, this.tables, requestId);
   }
 
-  async claimDirectoryCall(input: {
-    requestId: string;
-    directoryId: string;
-    requestFingerprint: string;
-  }) {
+  async claimDirectoryCall(input: Parameters<typeof claimDirectoryCallPostgres>[2]) {
     this.ensureOpen();
     return claimDirectoryCallPostgres(this.db, this.tables, input);
   }
@@ -1093,14 +1098,23 @@ export class PostgresMattersStore
     return getDirectoryCallClaimPostgres(this.db, this.tables, requestId);
   }
 
-  async settleDirectoryCallClaim(requestId: string): Promise<void> {
+  async takeoverDirectoryCallClaim(
+    input: Parameters<typeof takeoverDirectoryCallClaimPostgres>[2],
+  ) {
     this.ensureOpen();
-    await settleDirectoryCallClaimPostgres(this.db, this.tables, requestId);
+    return takeoverDirectoryCallClaimPostgres(this.db, this.tables, input);
   }
 
-  async releaseDirectoryCallClaim(requestId: string): Promise<void> {
+  async updateDirectoryCallClaimProgress(
+    input: Parameters<typeof updateDirectoryCallClaimProgressPostgres>[2],
+  ): Promise<void> {
     this.ensureOpen();
-    await releaseDirectoryCallClaimPostgres(this.db, this.tables, requestId);
+    await updateDirectoryCallClaimProgressPostgres(this.db, this.tables, input);
+  }
+
+  async releaseDirectoryCallClaim(requestId: string, ownerInstanceId?: string): Promise<void> {
+    this.ensureOpen();
+    await releaseDirectoryCallClaimPostgres(this.db, this.tables, requestId, ownerInstanceId);
   }
 
   async listDirectoryCalls(filter?: ListDirectoryCallsFilter): Promise<DirectoryCallAudit[]> {

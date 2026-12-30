@@ -298,11 +298,20 @@ export function registerForkRoutes(
                 nativeProviderId)
               : sourceProviderId);
           switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
+          const callerExplicitEffort = rawSettings?.effort !== undefined;
+          const inheritedSourceEffort =
+            !callerExplicitEffort && (crossRuntime || switchedProvider)
+              ? cachedForkSource.replySelection?.effort
+              : undefined;
+          const settingsForSanitize =
+            inheritedSourceEffort && !effectiveSettings?.effort
+              ? { ...effectiveSettings, effort: inheritedSourceEffort }
+              : effectiveSettings;
           if (
             !isRemoteSource &&
-            (effectiveSettings?.model ||
-              effectiveSettings?.effort ||
-              effectiveSettings?.serviceTier)
+            (settingsForSanitize?.model ||
+              settingsForSanitize?.effort ||
+              settingsForSanitize?.serviceTier)
           ) {
             effectiveSettings = await sanitizeForkModelAndEffort({
               service,
@@ -314,7 +323,8 @@ export function registerForkRoutes(
               targetProviderId,
               targetCwd: resolvedSwitchCwd?.cwd ?? cachedForkSource.session.cwd,
               crossRuntime,
-              settings: effectiveSettings,
+              explicitEffort: callerExplicitEffort,
+              settings: settingsForSanitize,
               onWarn: (code) => {
                 req.log.warn(
                   { sourceSession: sourceId, operationId: requestId, code },

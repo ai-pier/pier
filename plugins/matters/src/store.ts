@@ -141,9 +141,11 @@ import {
   getExternalCoordinatorSqlite,
   listDirectoryCallsSqlite,
   listExternalCoordinatorsSqlite,
+  recordDirectoryCallAndSettleClaimSqlite,
   recordDirectoryCallSqlite,
   releaseDirectoryCallClaimSqlite,
-  settleDirectoryCallClaimSqlite,
+  takeoverDirectoryCallClaimSqlite,
+  updateDirectoryCallClaimProgressSqlite,
   updateExternalCoordinatorSqlite,
 } from './store-directory.ts';
 import {
@@ -2931,15 +2933,15 @@ export class MattersStore {
     return recordDirectoryCallSqlite(this.db, input);
   }
 
+  recordDirectoryCallAndSettleClaim(input: RecordDirectoryCallInput): DirectoryCallAudit {
+    return recordDirectoryCallAndSettleClaimSqlite(this.db, input);
+  }
+
   getDirectoryCallByRequestId(requestId: string): DirectoryCallAudit | undefined {
     return getDirectoryCallByRequestIdSqlite(this.db, requestId);
   }
 
-  claimDirectoryCall(input: {
-    requestId: string;
-    directoryId: string;
-    requestFingerprint: string;
-  }) {
+  claimDirectoryCall(input: Parameters<typeof claimDirectoryCallSqlite>[1]) {
     return claimDirectoryCallSqlite(this.db, input);
   }
 
@@ -2947,12 +2949,18 @@ export class MattersStore {
     return getDirectoryCallClaimSqlite(this.db, requestId);
   }
 
-  settleDirectoryCallClaim(requestId: string): void {
-    settleDirectoryCallClaimSqlite(this.db, requestId);
+  takeoverDirectoryCallClaim(input: Parameters<typeof takeoverDirectoryCallClaimSqlite>[1]) {
+    return takeoverDirectoryCallClaimSqlite(this.db, input);
   }
 
-  releaseDirectoryCallClaim(requestId: string): void {
-    releaseDirectoryCallClaimSqlite(this.db, requestId);
+  updateDirectoryCallClaimProgress(
+    input: Parameters<typeof updateDirectoryCallClaimProgressSqlite>[1],
+  ): void {
+    updateDirectoryCallClaimProgressSqlite(this.db, input);
+  }
+
+  releaseDirectoryCallClaim(requestId: string, ownerInstanceId?: string): void {
+    releaseDirectoryCallClaimSqlite(this.db, requestId, ownerInstanceId);
   }
 
   listDirectoryCalls(filter?: ListDirectoryCallsFilter): DirectoryCallAudit[] {

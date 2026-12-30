@@ -336,6 +336,15 @@ export async function sanitizeForkModelAndEffort(input: {
   if (targetProviderId === nativeProviderId) {
     const targetRuntime = service.runtimeSources().find((rt) => rt.id === targetAgent);
     if (crossRuntime && targetRuntime && targetRuntime.canListModels !== true) {
+      if (effective.effort && !inheritedEffort) {
+        throw new PierError(
+          'reply_settings_invalid',
+          '目标运行时不支持设置思考深度。',
+          409,
+          undefined,
+          { reason: 'effort', fields: ['effort'], requested: effective },
+        );
+      }
       if (effective.serviceTier && !inheritedServiceTier) {
         throw new PierError(
           'reply_settings_unavailable',
@@ -459,6 +468,13 @@ export async function sanitizeForkModelAndEffort(input: {
     }
   }
   if (!effective?.effort) return effective;
+  if (!inheritedEffort) {
+    const canonicalEffort = assertEffortAllowedInCatalog(catalog, effective, fallbackModel);
+    if (canonicalEffort && canonicalEffort !== effective.effort) {
+      effective = { ...effective, effort: canonicalEffort };
+    }
+    return effective;
+  }
   const sanitized = sanitizeProxyReplySettings(catalog, effective, fallbackModel);
   if (sanitized?.effort || !effective.effort) return sanitized;
   // Try falling back to the target model's default effort before stripping.

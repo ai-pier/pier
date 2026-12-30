@@ -14,6 +14,7 @@ import type {
   StoreHandoverCoordinatorResult,
 } from './handover-types.ts';
 import type {
+  ClaimDirectoryCallInput,
   ClaimDirectoryCallResult,
   CreateExternalCoordinatorInput,
   DirectoryCallAudit,
@@ -531,15 +532,25 @@ export interface MattersStoreLike {
   ): MaybePromise<ExternalCoordinatorEntry>;
   deleteExternalCoordinator(id: string): MaybePromise<boolean>;
   recordDirectoryCall(input: RecordDirectoryCallInput): MaybePromise<DirectoryCallAudit>;
+  recordDirectoryCallAndSettleClaim(
+    input: RecordDirectoryCallInput,
+  ): MaybePromise<DirectoryCallAudit>;
   getDirectoryCallByRequestId(requestId: string): MaybePromise<DirectoryCallAudit | undefined>;
-  claimDirectoryCall(input: {
-    requestId: string;
-    directoryId: string;
-    requestFingerprint: string;
-  }): MaybePromise<ClaimDirectoryCallResult>;
+  claimDirectoryCall(input: ClaimDirectoryCallInput): MaybePromise<ClaimDirectoryCallResult>;
   getDirectoryCallClaim(requestId: string): MaybePromise<DirectoryCallClaim | undefined>;
-  settleDirectoryCallClaim(requestId: string): MaybePromise<void>;
-  releaseDirectoryCallClaim(requestId: string): MaybePromise<void>;
+  takeoverDirectoryCallClaim(input: {
+    requestId: string;
+    expectedOwnerInstanceId: string;
+    expectedUpdatedAt: string;
+    newOwnerInstanceId: string;
+  }): MaybePromise<DirectoryCallClaim | undefined>;
+  updateDirectoryCallClaimProgress(input: {
+    requestId: string;
+    ownerInstanceId: string;
+    state: 'dispatching' | 'delivered';
+    relayRound?: number;
+  }): MaybePromise<void>;
+  releaseDirectoryCallClaim(requestId: string, ownerInstanceId?: string): MaybePromise<void>;
   listDirectoryCalls(filter?: ListDirectoryCallsFilter): MaybePromise<DirectoryCallAudit[]>;
   countRecentPairSentCalls(
     sessionA: string,

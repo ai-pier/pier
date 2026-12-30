@@ -3,10 +3,12 @@ import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   directoryLimits,
+  type ClaimDirectoryCallInput,
   type ClaimDirectoryCallResult,
   type CreateExternalCoordinatorInput,
   type DirectoryCallAudit,
   type DirectoryCallClaim,
+  type DirectoryCallClaimState,
   type ExternalCoordinatorEntry,
   type ListDirectoryCallsFilter,
   type ListExternalCoordinatorsFilter,
@@ -127,9 +129,17 @@ export async function migrateDirectoryCallClaimsPostgresV28(
     `CREATE TABLE IF NOT EXISTS ${tables.directoryCallClaims} (
       request_id TEXT PRIMARY KEY,
       directory_id TEXT NOT NULL,
+      directory_name TEXT NOT NULL DEFAULT '',
+      from_session_id TEXT,
+      target_session_id TEXT NOT NULL DEFAULT '',
+      reply_mode TEXT NOT NULL DEFAULT 'caller-waits',
+      message_preview TEXT NOT NULL DEFAULT '',
       request_fingerprint TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('pending','settled')),
-      created_at TEXT NOT NULL
+      owner_instance_id TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'claimed' CHECK(state IN ('claimed','dispatching','delivered')),
+      relay_round INTEGER,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT ''
     )`,
   );
   await tx.query(
@@ -142,34 +152,65 @@ export async function migrateDirectoryCallClaimsPostgresV28(
 type DirectoryCallClaimRow = {
   request_id: string;
   directory_id: string;
+  directory_name: string;
+  from_session_id: string | null;
+  target_session_id: string;
+  reply_mode: string;
+  message_preview: string;
   request_fingerprint: string;
-  status: 'pending' | 'settled';
+  owner_instance_id: string;
+  state: DirectoryCallClaimState;
+  relay_round: number | string | null;
   created_at: string;
+  updated_at: string;
 };
 
 function mapDirectoryCallClaim(row: DirectoryCallClaimRow): DirectoryCallClaim {
   return {
     requestId: row.request_id,
     directoryId: row.directory_id,
+    directoryName: row.directory_name,
+    ...(row.from_session_id && { fromSessionId: row.from_session_id }),
+    targetSessionId: row.target_session_id,
+    replyMode: row.reply_mode as DirectoryCallClaim['replyMode'],
+    messagePreview: row.message_preview,
     requestFingerprint: row.request_fingerprint,
-    status: row.status,
+    ownerInstanceId: row.owner_instance_id,
+    state: row.state,
+    ...(row.relay_round !== null && row.relay_round !== undefined
+      ? { relayRound: Number(row.relay_round) }
+      : {}),
     createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
 export async function claimDirectoryCallPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresMattersTables,
-  input: { requestId: string; directoryId: string; requestFingerprint: string },
+  input: ClaimDirectoryCallInput,
 ): Promise<ClaimDirectoryCallResult> {
   const now = new Date().toISOString();
   const inserted = await db.query<DirectoryCallClaimRow>(
     `INSERT INTO ${tables.directoryCallClaims}
-      (request_id, directory_id, request_fingerprint, status, created_at)
-     VALUES ($1, $2, $3, 'pending', $4)
+      (request_id, directory_id, directory_name, from_session_id, target_session_id, reply_mode, message_preview, request_fingerprint, owner_instance_id, state, relay_round, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'claimed', $10, $11, $12)
      ON CONFLICT (request_id) DO NOTHING
      RETURNING *`,
-    [input.requestId, input.directoryId, input.requestFingerprint, now],
+    [
+      input.requestId,
+      input.directoryId,
+      input.directoryName,
+      input.fromSessionId ?? null,
+      input.targetSessionId,
+      input.replyMode,
+      input.messagePreview,
+      input.requestFingerprint,
+      input.ownerInstanceId,
+      input.relayRound ?? null,
+      now,
+      now,
+    ],
   );
   if (inserted.rows[0]) {
     return { claimed: true, claim: mapDirectoryCallClaim(inserted.rows[0]) };
@@ -196,14 +237,49 @@ export async function getDirectoryCallClaimPostgres(
   return res.rows[0] ? mapDirectoryCallClaim(res.rows[0]) : undefined;
 }
 
-export async function settleDirectoryCallClaimPostgres(
+export async function takeoverDirectoryCallClaimPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresMattersTables,
-  requestId: string,
+  input: {
+    requestId: string;
+    expectedOwnerInstanceId: string;
+    expectedUpdatedAt: string;
+    newOwnerInstanceId: string;
+  },
+): Promise<DirectoryCallClaim | undefined> {
+  const now = new Date().toISOString();
+  const res = await db.query<DirectoryCallClaimRow>(
+    `UPDATE ${tables.directoryCallClaims}
+     SET owner_instance_id = $1, updated_at = $2
+     WHERE request_id = $3 AND owner_instance_id = $4 AND updated_at = $5
+     RETURNING *`,
+    [
+      input.newOwnerInstanceId,
+      now,
+      input.requestId,
+      input.expectedOwnerInstanceId,
+      input.expectedUpdatedAt,
+    ],
+  );
+  return res.rows[0] ? mapDirectoryCallClaim(res.rows[0]) : undefined;
+}
+
+export async function updateDirectoryCallClaimProgressPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+  input: {
+    requestId: string;
+    ownerInstanceId: string;
+    state: 'dispatching' | 'delivered';
+    relayRound?: number;
+  },
 ): Promise<void> {
+  const now = new Date().toISOString();
   await db.query(
-    `UPDATE ${tables.directoryCallClaims} SET status = 'settled' WHERE request_id = $1`,
-    [requestId],
+    `UPDATE ${tables.directoryCallClaims}
+     SET state = $1, relay_round = COALESCE($2, relay_round), updated_at = $3
+     WHERE request_id = $4 AND owner_instance_id = $5`,
+    [input.state, input.relayRound ?? null, now, input.requestId, input.ownerInstanceId],
   );
 }
 
@@ -211,11 +287,80 @@ export async function releaseDirectoryCallClaimPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresMattersTables,
   requestId: string,
+  ownerInstanceId?: string,
 ): Promise<void> {
-  await db.query(
-    `DELETE FROM ${tables.directoryCallClaims} WHERE request_id = $1 AND status = 'pending'`,
-    [requestId],
+  if (ownerInstanceId) {
+    await db.query(
+      `DELETE FROM ${tables.directoryCallClaims} WHERE request_id = $1 AND owner_instance_id = $2`,
+      [requestId, ownerInstanceId],
+    );
+  } else {
+    await db.query(`DELETE FROM ${tables.directoryCallClaims} WHERE request_id = $1`, [requestId]);
+  }
+}
+
+async function insertDirectoryCallInTx(
+  tx: PluginSqlExecutor,
+  tables: PostgresMattersTables,
+  input: RecordDirectoryCallInput,
+): Promise<DirectoryCallAudit> {
+  const id = randomUUID();
+  const createdAt = input.createdAt ?? new Date().toISOString();
+  const res = await tx.query<DirectoryCallRow>(
+    `INSERT INTO ${tables.directoryCalls}
+      (id, directory_id, directory_name, from_session_id, target_session_id, request_id, relay_round, reply_mode, status, error_code, message_preview, request_fingerprint, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+     ON CONFLICT (request_id) DO NOTHING
+     RETURNING *`,
+    [
+      id,
+      input.directoryId,
+      input.directoryName,
+      input.fromSessionId ?? null,
+      input.targetSessionId,
+      input.requestId,
+      input.relayRound,
+      input.replyMode,
+      input.status,
+      input.errorCode ?? null,
+      input.messagePreview,
+      input.requestFingerprint ?? null,
+      createdAt,
+    ],
   );
+  if (res.rows[0]) return mapDirectoryCall(res.rows[0]);
+  const existingRes = await tx.query<DirectoryCallRow>(
+    `SELECT * FROM ${tables.directoryCalls}
+     WHERE request_id = $1
+     ORDER BY CASE WHEN status = 'sent' THEN 0 ELSE 1 END, created_at ASC, id ASC
+     LIMIT 1`,
+    [input.requestId],
+  );
+  const existing = existingRes.rows[0] ? mapDirectoryCall(existingRes.rows[0]) : undefined;
+  if (
+    existing &&
+    input.status === 'sent' &&
+    existing.status === 'sent' &&
+    input.requestFingerprint !== undefined &&
+    existing.requestFingerprint === input.requestFingerprint
+  ) {
+    return existing;
+  }
+  throw new PierError('request_conflict', '该请求标识已用于不同的对外主控呼叫参数。', 409);
+}
+
+export async function recordDirectoryCallAndSettleClaimPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+  input: RecordDirectoryCallInput,
+): Promise<DirectoryCallAudit> {
+  return db.transaction(async (tx) => {
+    const audit = await insertDirectoryCallInTx(tx, tables, input);
+    await tx.query(`DELETE FROM ${tables.directoryCallClaims} WHERE request_id = $1`, [
+      input.requestId,
+    ]);
+    return audit;
+  });
 }
 
 export async function listExternalCoordinatorsPostgres(

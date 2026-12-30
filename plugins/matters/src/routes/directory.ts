@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyInstance } from 'fastify';
 import {
   PierError,
@@ -7,13 +6,11 @@ import {
   disallowedToolsLimits,
   peerMessageReplyModes,
   peerSessionIdPattern,
-  type Receipt,
 } from '@ai-pier/core';
 import {
   cleanDirectoryReplyMode,
   cleanDirectorySessionId,
   directoryLimits,
-  formatDirectoryCallEnvelope,
   mergeDirectoryDisallowedTools,
   sanitizeDirectoryMessagePreview,
   type CallExternalCoordinatorInput,
@@ -24,6 +21,7 @@ import {
   type UpdateExternalCoordinatorInput,
 } from '../directory-model.ts';
 import type { MatterRouteContext } from './context.ts';
+import { createDirectoryCallCoordinator } from './directory-call-coordinator.ts';
 import { uuidParam } from './schemas.ts';
 
 function parseBoolQuery(value: string | undefined): boolean {
@@ -53,6 +51,7 @@ export function registerDirectoryRoutes(
 ): void {
   // Per-unordered-pair in-process mutex to serialize check-then-send anti-loop accounting.
   const pairLocks = new Map<string, Promise<void>>();
+  const callCoordinator = createDirectoryCallCoordinator(store, host);
 
   async function withPairRelayLock<T>(
     callerKey: string,
@@ -312,238 +311,26 @@ export function registerDirectoryRoutes(
         )
         .digest('hex');
 
-      const matchesExistingCall = (existing: DirectoryCallAudit): boolean => {
-        if (existing.requestFingerprint) {
-          return existing.requestFingerprint === requestFingerprint;
-        }
-        return (
-          existing.directoryId === entry.id &&
-          existing.targetSessionId === entry.sessionId &&
-          (existing.fromSessionId ?? undefined) === callerKey &&
-          existing.replyMode === replyMode &&
-          existing.messagePreview === messagePreview &&
-          (req.body.relayRound === undefined || req.body.relayRound === existing.relayRound)
-        );
-      };
-
       const subject = host.captureSubject(req);
       if (!subject) {
         throw new PierError('unauthorized', '当前请求缺少可验证的调用主体。', 401);
       }
 
-      const replaySentCall = async (
-        existing: DirectoryCallAudit,
-      ): Promise<CallExternalCoordinatorResult> => {
-        const replayEnvelope = formatDirectoryCallEnvelope({
-          directoryName: existing.directoryName,
-          relayRound: existing.relayRound,
-          maxRelayRounds: entry.maxRelayRounds,
-          replyMode,
-          text: rawText,
-        });
-        const receipt = await host.requestAs<Receipt>(subject, {
-          origin: 'automation',
-          method: 'POST',
-          url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
-          payload: {
-            text: replayEnvelope,
-            requestId,
-            replyMode,
-            ...(fromSessionId && { fromSessionId }),
-            ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
-          },
-        });
-        return { entry, call: existing, receipt };
-      };
-
-      // 0. Check database-level idempotency/conflict AND atomically claim request_id
-      // BEFORE any disabled/self-call audit write or message delivery so concurrent
-      // conflicting requests can never race in and overwrite an in-flight valid call.
-      const preExistingCall = await store.getDirectoryCallByRequestId(requestId);
-      if (preExistingCall) {
-        if (preExistingCall.status === 'sent' && matchesExistingCall(preExistingCall)) {
-          return replaySentCall(preExistingCall);
-        }
-        throw new PierError('request_conflict', '该请求标识已用于不同的对外主控呼叫参数。', 409);
-      }
-
-      const claimResult = await store.claimDirectoryCall({
+      return callCoordinator.execute({
+        entry,
+        rawText,
+        fromSessionId,
+        callerKey,
+        replyMode,
+        requestedRound,
+        explicitRelayRound: req.body.relayRound,
         requestId,
-        directoryId: entry.id,
+        messagePreview,
+        mergedTools,
         requestFingerprint,
+        subject,
+        withPairRelayLock,
       });
-      if (!claimResult.claimed) {
-        if (claimResult.existing.requestFingerprint !== requestFingerprint) {
-          throw new PierError('request_conflict', '该请求标识已用于不同的对外主控呼叫参数。', 409);
-        }
-        // Identical payload concurrent replay: wait briefly for the winning claim to settle.
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          const settledCall = await store.getDirectoryCallByRequestId(requestId);
-          if (settledCall) {
-            if (settledCall.status === 'sent' && matchesExistingCall(settledCall)) {
-              return replaySentCall(settledCall);
-            }
-            throw new PierError(
-              'request_conflict',
-              '该请求标识已用于不同的对外主控呼叫参数。',
-              409,
-            );
-          }
-          const latestClaim = await store.getDirectoryCallClaim(requestId);
-          if (!latestClaim) break;
-          await delay(20);
-        }
-        throw new PierError('request_conflict', '该请求标识正在处理中，请稍后重试。', 409);
-      }
-
-      let claimSettled = false;
-      const recordAndSettle = async (
-        auditInput: Parameters<typeof store.recordDirectoryCall>[0],
-      ) => {
-        const recorded = await store.recordDirectoryCall(auditInput);
-        await store.settleDirectoryCallClaim(requestId);
-        claimSettled = true;
-        return recorded;
-      };
-
-      try {
-        // 1. Disabled entry check (fail closed)
-        if (!entry.enabled) {
-          await recordAndSettle({
-            directoryId: entry.id,
-            directoryName: entry.name,
-            fromSessionId: callerKey,
-            targetSessionId: entry.sessionId,
-            requestId,
-            relayRound: requestedRound,
-            replyMode,
-            status: 'failed',
-            errorCode: 'directory_entry_disabled',
-            messagePreview,
-            requestFingerprint,
-          });
-          throw new PierError('directory_entry_disabled', '该对外应答主控已停用，禁止呼叫。', 403);
-        }
-
-        // 2. Self-call loop prevention
-        if (fromSessionId && fromSessionId === entry.sessionId) {
-          await recordAndSettle({
-            directoryId: entry.id,
-            directoryName: entry.name,
-            fromSessionId: callerKey,
-            targetSessionId: entry.sessionId,
-            requestId,
-            relayRound: requestedRound,
-            replyMode,
-            status: 'blocked_loop',
-            errorCode: 'self_call_denied',
-            messagePreview,
-            requestFingerprint,
-          });
-          throw new PierError(
-            'self_call_denied',
-            '来源会话与目标对外主控相同，已拦截自呼叫死循环。',
-            400,
-          );
-        }
-
-        // 3. Serialized anti-loop window accounting + server-derived relay round + dispatch
-        return await withPairRelayLock(callerKey, entry.sessionId, async () => {
-          const sinceIso = new Date(Date.now() - directoryLimits.relayWindowMs).toISOString();
-          const recentPairCount = await store.countRecentPairSentCalls(
-            callerKey,
-            entry.sessionId,
-            sinceIso,
-          );
-          const effectiveRelayRound = Math.max(requestedRound, recentPairCount + 1);
-          if (effectiveRelayRound > entry.maxRelayRounds) {
-            await recordAndSettle({
-              directoryId: entry.id,
-              directoryName: entry.name,
-              fromSessionId: callerKey,
-              targetSessionId: entry.sessionId,
-              requestId,
-              relayRound: effectiveRelayRound,
-              replyMode,
-              status: 'blocked_loop',
-              errorCode: 'relay_loop_limit',
-              messagePreview,
-              requestFingerprint,
-            });
-            throw new PierError(
-              'relay_loop_limit',
-              `跨主控呼叫已达到防环上限（maxRelayRounds=${entry.maxRelayRounds}），已阻断本次投递。`,
-              429,
-            );
-          }
-
-          const envelopedText = formatDirectoryCallEnvelope({
-            directoryName: entry.name,
-            relayRound: effectiveRelayRound,
-            maxRelayRounds: entry.maxRelayRounds,
-            replyMode,
-            text: rawText,
-          });
-
-          try {
-            const receipt = await host.requestAs<Receipt>(subject, {
-              origin: 'automation',
-              method: 'POST',
-              url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
-              payload: {
-                text: envelopedText,
-                requestId,
-                replyMode,
-                ...(fromSessionId && { fromSessionId }),
-                ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
-              },
-            });
-            const call = await recordAndSettle({
-              directoryId: entry.id,
-              directoryName: entry.name,
-              fromSessionId: callerKey,
-              targetSessionId: entry.sessionId,
-              requestId,
-              relayRound: effectiveRelayRound,
-              replyMode,
-              status: 'sent',
-              messagePreview,
-              requestFingerprint,
-            });
-            return { entry, call, receipt };
-          } catch (error) {
-            if (error instanceof PierError && error.code === 'request_conflict') {
-              const settled = await store.getDirectoryCallByRequestId(requestId);
-              if (settled && settled.status === 'sent' && matchesExistingCall(settled)) {
-                await store.settleDirectoryCallClaim(requestId);
-                claimSettled = true;
-                return replaySentCall(settled);
-              }
-              throw error;
-            }
-            const errorCode = error instanceof PierError ? error.code : 'call_failed';
-            await recordAndSettle({
-              directoryId: entry.id,
-              directoryName: entry.name,
-              fromSessionId: callerKey,
-              targetSessionId: entry.sessionId,
-              requestId,
-              relayRound: effectiveRelayRound,
-              replyMode,
-              status: 'failed',
-              errorCode,
-              messagePreview,
-              requestFingerprint,
-            });
-            throw error;
-          }
-        });
-      } finally {
-        if (!claimSettled) {
-          await store.releaseDirectoryCallClaim(requestId);
-        }
-      }
     },
   );
 }

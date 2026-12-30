@@ -463,14 +463,29 @@ test('P0-4 & P1-1/P1-2: remote provider switch enforces target forbid without so
   );
   assert.equal(remoteForkCalls.length, 1);
 
-  // 3. Remote cross-runtime switch to `sidecar-ide` (no models, no permissions, boundCwd=nodeBound)
-  //    with stale model/effort and full-access permission: sanitized on the remote node cleanly!
+  // 3. Remote cross-runtime switch to `sidecar-ide` (no models, no permissions, boundCwd=nodeBound):
+  //    explicit unsupported effort MUST reject 409 with 0 creates; omitting explicit effort sanitizes cleanly on node!
+  await assert.rejects(
+    () =>
+      hubApi.fork(remoteSessionId, randomUUID(), {
+        agent: 'sidecar-ide',
+        settings: {
+          provider: nativeProviderId,
+          model: 'alpha-model',
+          effort: 'xhigh',
+          permissionMode: 'full-access',
+        },
+      }),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 409 && err.code === 'reply_settings_invalid',
+  );
+  assert.equal(remoteSidecarCreates.length, 0);
+
   const switchReceipt = await hubApi.fork(remoteSessionId, randomUUID(), {
     agent: 'sidecar-ide',
     settings: {
       provider: nativeProviderId,
       model: 'alpha-model',
-      effort: 'xhigh',
       permissionMode: 'full-access',
     },
   });

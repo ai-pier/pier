@@ -102,12 +102,35 @@ export interface RecordDirectoryCallInput {
   createdAt?: string;
 }
 
+export type DirectoryCallClaimState = 'claimed' | 'dispatching' | 'delivered';
+
 export interface DirectoryCallClaim {
   requestId: string;
   directoryId: string;
+  directoryName: string;
+  fromSessionId?: string;
+  targetSessionId: string;
+  replyMode: PeerMessageReplyMode;
+  messagePreview: string;
   requestFingerprint: string;
-  status: 'pending' | 'settled';
+  ownerInstanceId: string;
+  state: DirectoryCallClaimState;
+  relayRound?: number;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClaimDirectoryCallInput {
+  requestId: string;
+  directoryId: string;
+  directoryName: string;
+  fromSessionId?: string;
+  targetSessionId: string;
+  replyMode: PeerMessageReplyMode;
+  messagePreview: string;
+  requestFingerprint: string;
+  ownerInstanceId: string;
+  relayRound?: number;
 }
 
 export type ClaimDirectoryCallResult =

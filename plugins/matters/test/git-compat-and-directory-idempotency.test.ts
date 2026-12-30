@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -216,10 +216,10 @@ for (const backend of ['sqlite', 'postgres'] as const) {
         req: { method: string; url: string; payload?: unknown },
       ) => {
         const res = await daemon.inject({
-          method: req.method as 'POST',
+          method: req.method as 'GET' | 'POST',
           url: req.url,
           headers: { authorization: `Bearer ${journal.token}` },
-          payload: req.payload as Record<string, unknown>,
+          ...(req.payload !== undefined ? { payload: req.payload as Record<string, unknown> } : {}),
         });
         const body = res.json() as Record<string, unknown>;
         if (res.statusCode >= 400) {
@@ -391,6 +391,162 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       );
       assert.equal(inflightAudits.length, 1);
       assert.equal(inflightAudits[0]?.status, 'sent');
+      assert.equal(await store.getDirectoryCallClaim(inflightRequestId), undefined);
+
+      // Increase maxRelayRounds so subsequent recovery scenarios stay within loop budget.
+      await store.updateExternalCoordinator(entry.id, { maxRelayRounds: 10 });
+
+      const computeFp = (text: string, relayRound: number | null = null) =>
+        createHash('sha256')
+          .update(
+            JSON.stringify({
+              directoryId: entry.id,
+              targetSessionId: entry.sessionId,
+              callerKey: callerSessionId,
+              replyMode: 'caller-waits',
+              requestedRound: relayRound,
+              text,
+              disallowedTools: null,
+            }),
+          )
+          .digest('hex');
+
+      // 5. P1-2 (SIGKILL before delivery): dead instance left orphaned 'claimed' row in DB,
+      //    host has NO operation (404) -> new instance recovers cleanly to 200 sent (1 turn, 1 audit, 0 claims).
+      const crashBeforeId = randomUUID();
+      const crashBeforeText = 'SIGKILL before delivery recovery';
+      await store.claimDirectoryCall({
+        requestId: crashBeforeId,
+        directoryId: entry.id,
+        directoryName: entry.name,
+        fromSessionId: callerSessionId,
+        targetSessionId: entry.sessionId,
+        replyMode: 'caller-waits',
+        messagePreview: crashBeforeText,
+        requestFingerprint: computeFp(crashBeforeText),
+        ownerInstanceId: 'dead-crashed-instance-before',
+        relayRound: 1,
+      });
+      await delay(120);
+      const turnsBeforeCrashPre = adapter.sent.length;
+      const resRecoverBefore = await pluginApp2.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: crashBeforeText,
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: crashBeforeId,
+        },
+      });
+      assert.equal(resRecoverBefore.statusCode, 200);
+      assert.equal(adapter.sent.length, turnsBeforeCrashPre + 1);
+      const beforeAudit = await store.getDirectoryCallByRequestId(crashBeforeId);
+      assert.equal(beforeAudit?.status, 'sent');
+      assert.equal(await store.getDirectoryCallClaim(crashBeforeId), undefined);
+
+      // 6. P1-2 (SIGKILL after delivery, before audit write): host operation already completed,
+      //    dead instance left orphaned claim and 0 audit -> replay settles 'sent' with ZERO re-delivery!
+      const crashAfterId = randomUUID();
+      const crashAfterText = 'SIGKILL after delivery before audit';
+      // Deliver directly to daemon journal so host operation is already 'completed'.
+      const preDeliverRes = await daemon.inject({
+        method: 'POST',
+        url: `/api/sessions/${encodeURIComponent(entry.sessionId)}/messages`,
+        headers: { authorization: `Bearer ${journal.token}` },
+        payload: {
+          text: `[external-directory-call round=1/10 target=${entry.name} replyMode=caller-waits]\nAnswer directly in this turn (replyMode=caller-waits) without triggering an extra relay back; respect the round limit (1/10).\n\n${crashAfterText}`,
+          requestId: crashAfterId,
+          replyMode: 'caller-waits',
+          fromSessionId: callerSessionId,
+        },
+      });
+      assert.equal(preDeliverRes.statusCode, 200);
+      await store.claimDirectoryCall({
+        requestId: crashAfterId,
+        directoryId: entry.id,
+        directoryName: entry.name,
+        fromSessionId: callerSessionId,
+        targetSessionId: entry.sessionId,
+        replyMode: 'caller-waits',
+        messagePreview: crashAfterText,
+        requestFingerprint: computeFp(crashAfterText),
+        ownerInstanceId: 'dead-crashed-instance-after',
+        relayRound: 1,
+      });
+      const turnsBeforeCrashPost = adapter.sent.length;
+      const resRecoverAfter = await pluginApp2.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: crashAfterText,
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: crashAfterId,
+        },
+      });
+      assert.equal(resRecoverAfter.statusCode, 200);
+      assert.equal(
+        adapter.sent.length,
+        turnsBeforeCrashPost,
+        'Post-delivery crash recovery must NOT dispatch a duplicate runtime turn',
+      );
+      const afterAudit = await store.getDirectoryCallByRequestId(crashAfterId);
+      assert.equal(afterAudit?.status, 'sent');
+      assert.equal(await store.getDirectoryCallClaim(crashAfterId), undefined);
+
+      // 7. P1-2 (Post-delivery audit write DB failure): delivery succeeds, first audit write throws;
+      //    must NOT write status='failed'; replay settles 'sent' with ZERO re-delivery!
+      const auditFailId = randomUUID();
+      const auditFailText = 'Post-delivery audit DB failure isolation';
+      const origRecordAndSettle = store.recordDirectoryCallAndSettleClaim.bind(store);
+      let failOnce = true;
+      store.recordDirectoryCallAndSettleClaim = ((input) => {
+        if (failOnce && input.requestId === auditFailId && input.status === 'sent') {
+          failOnce = false;
+          throw new Error('simulated transient DB error during sent audit write');
+        }
+        return origRecordAndSettle(input);
+      }) as typeof store.recordDirectoryCallAndSettleClaim;
+
+      const turnsBeforeAuditErr = adapter.sent.length;
+      const resAuditFail = await pluginApp.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: auditFailText,
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: auditFailId,
+        },
+      });
+      store.recordDirectoryCallAndSettleClaim = origRecordAndSettle;
+      assert.equal(resAuditFail.statusCode, 500);
+      assert.equal(adapter.sent.length, turnsBeforeAuditErr + 1);
+      // Must NOT have miswritten status='failed', and must retain claim for recovery!
+      assert.equal(await store.getDirectoryCallByRequestId(auditFailId), undefined);
+      assert.ok(await store.getDirectoryCallClaim(auditFailId));
+
+      // Replay settles 'sent' cleanly with 0 duplicate delivery and 0 leftover claim.
+      const resAuditRecover = await pluginApp.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: {
+          text: auditFailText,
+          fromSessionId: callerSessionId,
+          replyMode: 'caller-waits' as const,
+          requestId: auditFailId,
+        },
+      });
+      assert.equal(resAuditRecover.statusCode, 200);
+      assert.equal(
+        adapter.sent.length,
+        turnsBeforeAuditErr + 1,
+        'Replay after post-delivery audit failure must NOT re-deliver',
+      );
+      const recoveredAudit = await store.getDirectoryCallByRequestId(auditFailId);
+      assert.equal(recoveredAudit?.status, 'sent');
+      assert.equal(await store.getDirectoryCallClaim(auditFailId), undefined);
     } finally {
       await pluginApp2.close();
       await pluginApp.close();
