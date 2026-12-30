@@ -295,6 +295,7 @@ async function startBroker({
   let durableDispatchBlocked = false;
   let replayInProgress = false;
   let clientSupportsPaginatedReplay = false;
+  let clientSupportsChunkedReplay = false;
   let pendingAttachState: PendingAttachState | undefined;
   let bindingSeq = 0;
   const mutations: BrokerBindingMutation[] = [];
@@ -349,7 +350,7 @@ async function startBroker({
         client,
         event,
         durable,
-        supportsChunked: clientSupportsPaginatedReplay,
+        supportsChunked: clientSupportsChunkedReplay,
         maxFrameBytes: effectiveMaxFrameBytes,
         chunkMaxBytes: effectiveReplayBatchBytes,
       });
@@ -1039,6 +1040,7 @@ async function startBroker({
               if (socket.destroyed || closing) return;
               const supportsOperationReleased = request.supportsOperationReleased === true;
               const supportsPaginatedReplay = request.supportsPaginatedReplay === true;
+              const supportsChunkedReplay = request.supportsChunkedReplay === true;
               const failures = currentRuntimeFailures();
               const releasedOperations = supportsOperationReleased
                 ? [...pendingReleasedOperations.entries()].map(([requestId, token]) => ({
@@ -1059,6 +1061,7 @@ async function startBroker({
                 releasedOperations,
                 events,
                 supportsPaginatedReplay,
+                supportsChunkedReplay,
                 maxFrameBytes: effectiveMaxFrameBytes,
                 replayBatchBytes: effectiveReplayBatchBytes,
                 pendingUpgrade: changed || hostVersionDrifted || hostEnvDrifted,
@@ -1068,6 +1071,7 @@ async function startBroker({
               client = peer;
               clientSupportsOperationReleased = supportsOperationReleased;
               clientSupportsPaginatedReplay = supportsPaginatedReplay;
+              clientSupportsChunkedReplay = supportsChunkedReplay;
               for (const waiter of [...hostWaiters]) waiter.resolve(peer);
               if (supportsOperationReleased) pendingReleasedOperations.clear();
               durableDispatchBlocked = false;
@@ -1099,28 +1103,43 @@ async function startBroker({
             client = undefined;
             clientSupportsOperationReleased = false;
             clientSupportsPaginatedReplay = false;
+            clientSupportsChunkedReplay = false;
             pendingAttachState = undefined;
             replayInProgress = false;
             return;
           case 'broker.replay': {
             if (request.epoch !== epoch)
               throw new PierError('broker_epoch', '托管进程已变化。', 409);
-            const pageOutcome = buildBoundedBrokerReplayPage({
-              epoch,
-              afterSeq: request.afterSeq,
-              chunkIndex: request.chunkIndex,
-              stateCursor: request.stateCursor,
-              requestedMaxBytes: request.maxBytes,
-              pendingState: pendingAttachState,
-              events,
-              maxFrameBytes: effectiveMaxFrameBytes,
-              replayBatchBytes: effectiveReplayBatchBytes,
-            });
-            pendingAttachState = pageOutcome.pendingState;
-            if (!pageOutcome.result.hasMore && !pageOutcome.result.nextStateCursor) {
-              replayInProgress = false;
+            try {
+              const pageOutcome = buildBoundedBrokerReplayPage({
+                epoch,
+                afterSeq: request.afterSeq,
+                chunkIndex: request.chunkIndex,
+                chunkSeq: request.chunkSeq,
+                stateCursor: request.stateCursor,
+                requestedMaxBytes: request.maxBytes,
+                pendingState: pendingAttachState,
+                events,
+                supportsChunkedReplay: clientSupportsChunkedReplay,
+                maxFrameBytes: effectiveMaxFrameBytes,
+                replayBatchBytes: effectiveReplayBatchBytes,
+              });
+              pendingAttachState = pageOutcome.pendingState;
+              if (!pageOutcome.result.hasMore && !pageOutcome.result.nextStateCursor) {
+                replayInProgress = false;
+              }
+              return pageOutcome.result;
+            } catch (replayError) {
+              if (replayError instanceof PierError && replayError.code === 'broker_version') {
+                client = undefined;
+                clientSupportsOperationReleased = false;
+                clientSupportsPaginatedReplay = false;
+                clientSupportsChunkedReplay = false;
+                pendingAttachState = undefined;
+                replayInProgress = false;
+              }
+              throw replayError;
             }
-            return pageOutcome.result;
           }
           case 'broker.ack': {
             if (request.epoch !== epoch)
@@ -1155,6 +1174,7 @@ async function startBroker({
         client = undefined;
         clientSupportsOperationReleased = false;
         clientSupportsPaginatedReplay = false;
+        clientSupportsChunkedReplay = false;
         pendingAttachState = undefined;
         replayInProgress = false;
         abortActiveCancellations(new PierError('broker_detached', '托管连接已断开。', 409));

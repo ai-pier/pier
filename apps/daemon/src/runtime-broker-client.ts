@@ -370,7 +370,11 @@ export class RuntimeBrokerClient {
     this.inbox = this.inbox.then(async () => {
       if (this.detaching) return;
       try {
-        const resolved = resolveBrokerNotification(message, this.chunkAssembler);
+        const resolved = resolveBrokerNotification(
+          message,
+          this.chunkAssembler,
+          this.ackTracker.ackedSeq,
+        );
         if (!resolved) return;
         await dispatchBrokerNotification(resolved, {
           epoch: this.epoch,

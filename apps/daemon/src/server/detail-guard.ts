@@ -106,29 +106,31 @@ function compactEnvelopeFields(
     env.pendingQuestions?.length &&
     estimateJsonBytesBounded(env.pendingQuestions, share) > share
   ) {
-    env.pendingQuestions = collectBoundedSlice<PendingQuestion>(
-      env.pendingQuestions,
-      share,
-      (pq) => ({
-        ...pq,
-        questions: pq.questions.slice(0, 16).map((q) => ({
-          ...q,
-          title: truncateUtf8ToBudget(q.title, 256),
-          ...(q.options
-            ? {
-                options: q.options.slice(0, 16).map((o) => ({
-                  label: truncateUtf8ToBudget(o.label, 128),
-                  value: truncateUtf8ToBudget(o.value, 128),
-                  ...(o.description
-                    ? { description: truncateUtf8ToBudget(o.description, 128) }
-                    : {}),
-                })),
-              }
-            : {}),
-        })),
-      }),
-    );
-    truncatedFields.add('pendingQuestions');
+    // Never mutate protocol option values or slice required questions[] inside a PendingQuestion:
+    // either keep an entire PendingQuestion verbatim if it fits the budget, or omit it whole and
+    // advertise 'pendingQuestions' in truncatedFields so clients re-fetch the full prompt.
+    const keptQuestions: PendingQuestion[] = [];
+    let used = 2;
+    let omittedAny = false;
+    for (const pq of env.pendingQuestions) {
+      const sep = keptQuestions.length > 0 ? 1 : 0;
+      const remaining = share - used - sep;
+      const itemBytes = remaining > 0 ? estimateJsonBytesBounded(pq, remaining + 1) : remaining + 1;
+      if (itemBytes <= remaining) {
+        keptQuestions.push(pq);
+        used += sep + itemBytes;
+      } else {
+        omittedAny = true;
+      }
+    }
+    if (keptQuestions.length > 0) {
+      env.pendingQuestions = keptQuestions;
+    } else {
+      delete env.pendingQuestions;
+    }
+    if (omittedAny) {
+      truncatedFields.add('pendingQuestions');
+    }
   }
   if (env.lastFailure && estimateJsonBytesBounded(env.lastFailure, 2048) > 2048) {
     env.lastFailure = {

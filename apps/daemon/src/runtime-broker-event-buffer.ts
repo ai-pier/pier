@@ -1,117 +1,30 @@
-import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
-import { PierError } from '@ai-pier/core';
 import {
   DEFAULT_BROKER_REPLAY_BATCH_BYTES,
   type BrokerEventEnvelope,
   type BrokerReplayChunk,
 } from './runtime-broker-protocol.ts';
 import { isDurableBrokerEvent } from './runtime-broker-ack.ts';
+import { sliceBrokerEventChunk } from './runtime-broker-event-chunking.ts';
+import { measureBrokerWireJsonBytes } from './runtime-broker-peer.ts';
 
-/** Deterministic per-epoch chunk reassembler for oversized durable `BrokerEventEnvelope`s. */
-export class BrokerChunkAssembler {
-  private epoch = '';
-  private readonly pending = new Map<number, { totalChunks: number; parts: Buffer[] }>();
+export {
+  BrokerChunkAssembler,
+  sliceAllBrokerEventChunks,
+  sliceBrokerEventChunk,
+} from './runtime-broker-event-chunking.ts';
 
-  reset(epoch: string): void {
-    this.epoch = epoch;
-    this.pending.clear();
-  }
-
-  push(chunk: BrokerReplayChunk): BrokerEventEnvelope | undefined {
-    if (chunk.epoch !== this.epoch) {
-      throw new PierError('broker_epoch', '托管事件分片来自其他进程。', 409);
-    }
-    if (
-      !Number.isInteger(chunk.seq) ||
-      chunk.seq <= 0 ||
-      !Number.isInteger(chunk.totalChunks) ||
-      chunk.totalChunks < 1 ||
-      !Number.isInteger(chunk.chunkIndex) ||
-      chunk.chunkIndex < 0 ||
-      chunk.chunkIndex >= chunk.totalChunks
-    ) {
-      throw new PierError('broker_replay_corrupt', '托管事件分片元数据无效。', 502);
-    }
-    let entry = this.pending.get(chunk.seq);
-    if (chunk.chunkIndex === 0) {
-      entry = { totalChunks: chunk.totalChunks, parts: [] };
-      this.pending.set(chunk.seq, entry);
-    } else if (
-      !entry ||
-      entry.totalChunks !== chunk.totalChunks ||
-      entry.parts.length !== chunk.chunkIndex
-    ) {
-      this.pending.delete(chunk.seq);
-      throw new PierError('broker_replay_corrupt', '托管事件分片顺序错乱或不完整。', 502);
-    }
-    entry.parts.push(Buffer.from(chunk.data, chunk.encoding === 'utf8' ? 'utf8' : 'base64'));
-    if (entry.parts.length < entry.totalChunks) return undefined;
-    this.pending.delete(chunk.seq);
-    const parsed = JSON.parse(Buffer.concat(entry.parts).toString('utf8')) as BrokerEventEnvelope;
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      parsed.epoch !== this.epoch ||
-      parsed.seq !== chunk.seq
-    ) {
-      throw new PierError('broker_replay_corrupt', '重组后的托管事件信封校验失败。', 502);
-    }
-    return parsed;
-  }
-}
-
-/**
- * Slice a serialized `BrokerEventEnvelope` UTF-8 payload into a deterministic base64
- * `BrokerReplayChunk` strictly fitting within `maxChunkEnvelopeBytes`.
- */
-export function sliceBrokerEventChunk(
-  meta: { epoch: string; seq: number },
-  chunkIndex: number,
-  maxChunkEnvelopeBytes: number,
-  utf8: Buffer,
-): BrokerReplayChunk {
-  const overhead =
-    Buffer.byteLength(
-      JSON.stringify({
-        epoch: meta.epoch,
-        seq: meta.seq,
-        chunkIndex: 999_999,
-        totalChunks: 999_999,
-        encoding: 'base64',
-        data: '',
-      }),
-      'utf8',
-    ) + 64;
-  const maxBase64Chars = Math.max(64, Math.trunc(maxChunkEnvelopeBytes) - overhead);
-  const rawSliceBytes = Math.max(48, Math.floor(maxBase64Chars / 4) * 3);
-  const totalChunks = Math.max(1, Math.ceil(utf8.byteLength / rawSliceBytes));
-  const safeIndex = Math.max(0, Math.min(Math.trunc(chunkIndex), totalChunks - 1));
-  const start = safeIndex * rawSliceBytes;
-  const end = Math.min(utf8.byteLength, start + rawSliceBytes);
-  return {
-    epoch: meta.epoch,
-    seq: meta.seq,
-    chunkIndex: safeIndex,
-    totalChunks,
-    encoding: 'base64',
-    data: utf8.subarray(start, end).toString('base64'),
-  };
-}
-
-/** Split an oversized live `BrokerEventEnvelope` into all ordered chunks fitting `maxChunkEnvelopeBytes`. */
-export function sliceAllBrokerEventChunks(
-  event: BrokerEventEnvelope,
-  maxChunkEnvelopeBytes: number,
-): BrokerReplayChunk[] {
-  const utf8 = Buffer.from(JSON.stringify(event), 'utf8');
-  const first = sliceBrokerEventChunk(event, 0, maxChunkEnvelopeBytes, utf8);
-  const chunks: BrokerReplayChunk[] = [first];
-  for (let i = 1; i < first.totalChunks; i += 1) {
-    chunks.push(sliceBrokerEventChunk(event, i, maxChunkEnvelopeBytes, utf8));
-  }
-  return chunks;
-}
+const SPOOL_READ_CHUNK_BYTES = 64 * 1024;
 
 function isExpendableEvent(event: BrokerEventEnvelope): boolean {
   return event.type === 'stream_update'
@@ -132,6 +45,8 @@ export interface EventBufferOptions {
   spillBatchFrames?: number;
   /** Optional writer override for deterministic fault-injection tests (defaults to `writeFileSync`). */
   writeSpoolFile?: (path: string, content: string) => void;
+  /** Optional observer invoked on every bounded spool read chunk (for diagnostics and tests). */
+  onSpoolRead?: (info: { path: string; bytesRead: number }) => void;
 }
 
 interface BufferedEventNode {
@@ -156,6 +71,7 @@ export interface BrokerReplayPage {
   replayChunk?: BrokerReplayChunk;
   hasMore: boolean;
   nextAfterSeq?: number;
+  nextChunkSeq?: number;
   nextChunkIndex?: number;
 }
 
@@ -164,8 +80,16 @@ export interface BrokerReplayPageOptions {
   maxBytes?: number;
   maxEvents?: number;
   chunkIndex?: number;
+  /** Event sequence bound to `chunkIndex`; mismatches reset safely to chunk 0 of the next event. */
+  chunkSeq?: number;
   /** Fixed envelope byte budget for chunking oversized single events (invariant across chunks). */
   chunkMaxBytes?: number;
+}
+
+export interface BoundedEventReadResult {
+  events: BrokerEventEnvelope[];
+  bytes: number;
+  exceeded: boolean;
 }
 
 export interface BrokerEventBuffer {
@@ -178,6 +102,8 @@ export interface BrokerEventBuffer {
   isBackpressured(): boolean;
   hasEventsAfter(afterSeq: number): boolean;
   replay(): BrokerEventEnvelope[];
+  /** Stream-read unacked events strictly bounded by `maxBytes` of wire-encoded JSON, stopping immediately on overflow. */
+  readEventsUpToBytes(afterSeq: number, maxBytes: number): BoundedEventReadResult;
   replayPage(options?: BrokerReplayPageOptions): BrokerReplayPage;
   close(): void;
 }
@@ -388,9 +314,120 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
       return frames;
     },
 
+    readEventsUpToBytes: (afterSeq: number, remainingBytes: number): BoundedEventReadResult => {
+      const floorSeq = Math.max(ackedSeq, Math.max(0, Math.trunc(afterSeq)));
+      const budget = Math.max(0, Math.trunc(remainingBytes));
+      if (budget === 0) {
+        return { events: [], bytes: 0, exceeded: hasEventsAfter(floorSeq) };
+      }
+      const frames: BrokerEventEnvelope[] = [];
+      let usedBytes = 0;
+
+      for (const seg of spilledSegments) {
+        if (seg.lastSeq <= floorSeq) continue;
+        let allLinesUnacked = seg.firstSeq > floorSeq;
+        const fd = openSync(seg.path, 'r');
+        try {
+          const readBuf = Buffer.allocUnsafe(SPOOL_READ_CHUNK_BYTES);
+          let lineParts: Buffer[] = [];
+          let lineBytes = 0;
+
+          const commitLine = (rawLine: Buffer): { ok: true } | { ok: false; bytes: number } => {
+            if (rawLine.byteLength === 0) return { ok: true };
+            const lineStr = rawLine.toString('utf8');
+            const parsed = JSON.parse(lineStr) as BrokerEventEnvelope;
+            if (parsed.seq >= floorSeq) allLinesUnacked = true;
+            if (parsed.seq <= floorSeq) return { ok: true };
+            const sep = frames.length > 0 ? 1 : 0;
+            const wireBytes = measureBrokerWireJsonBytes(lineStr);
+            const nextBytes = usedBytes + sep + wireBytes;
+            if (nextBytes > budget) return { ok: false, bytes: nextBytes };
+            frames.push(parsed);
+            usedBytes = nextBytes;
+            return { ok: true };
+          };
+
+          for (;;) {
+            const n = readSync(fd, readBuf, 0, SPOOL_READ_CHUNK_BYTES, null);
+            if (n === 0) break;
+            options.onSpoolRead?.({ path: seg.path, bytesRead: n });
+            const chunk = readBuf.subarray(0, n);
+            let start = 0;
+            while (start < n) {
+              const nl = chunk.indexOf(0x0a, start);
+              const hasNewline = nl !== -1;
+              const end = hasNewline ? nl : n;
+              const sliceLen = end - start;
+              if (sliceLen > 0) {
+                lineBytes += sliceLen;
+                if (allLinesUnacked) {
+                  const sep = frames.length > 0 ? 1 : 0;
+                  if (usedBytes + sep + lineBytes > budget) {
+                    return { events: [], bytes: usedBytes + sep + lineBytes, exceeded: true };
+                  }
+                }
+                lineParts.push(Buffer.from(chunk.subarray(start, end)));
+              }
+              if (hasNewline) {
+                const rawLine =
+                  lineParts.length === 0
+                    ? Buffer.alloc(0)
+                    : lineParts.length === 1
+                      ? lineParts[0]!
+                      : Buffer.concat(lineParts, lineBytes);
+                lineParts = [];
+                lineBytes = 0;
+                const outcome = commitLine(rawLine);
+                if (!outcome.ok) {
+                  return { events: [], bytes: outcome.bytes, exceeded: true };
+                }
+                start = nl + 1;
+              } else {
+                start = n;
+              }
+            }
+          }
+          if (lineParts.length > 0) {
+            const rawLine =
+              lineParts.length === 1 ? lineParts[0]! : Buffer.concat(lineParts, lineBytes);
+            const outcome = commitLine(rawLine);
+            if (!outcome.ok) {
+              return { events: [], bytes: outcome.bytes, exceeded: true };
+            }
+          }
+        } finally {
+          closeSync(fd);
+        }
+      }
+
+      for (let node = head; node; node = node.next) {
+        if (node.event.seq <= floorSeq) continue;
+        const sep = frames.length > 0 ? 1 : 0;
+        if (usedBytes + sep + node.bytes > budget) {
+          return { events: [], bytes: usedBytes + sep + node.bytes, exceeded: true };
+        }
+        const wireBytes = measureBrokerWireJsonBytes(JSON.stringify(node.event));
+        const nextBytes = usedBytes + sep + wireBytes;
+        if (nextBytes > budget) {
+          return { events: [], bytes: nextBytes, exceeded: true };
+        }
+        frames.push(node.event);
+        usedBytes = nextBytes;
+      }
+
+      return { events: frames, bytes: usedBytes, exceeded: false };
+    },
+
     replayPage: (pageOptions?: BrokerReplayPageOptions): BrokerReplayPage => {
-      const floorSeq = Math.max(ackedSeq, Math.max(0, Math.trunc(pageOptions?.afterSeq ?? 0)));
-      const requestedChunkIndex = Math.max(0, Math.trunc(pageOptions?.chunkIndex ?? 0));
+      const rawAfterSeq = Math.max(0, Math.trunc(pageOptions?.afterSeq ?? 0));
+      const floorSeq = Math.max(ackedSeq, rawAfterSeq);
+      const rawChunkIndex = Math.max(0, Math.trunc(pageOptions?.chunkIndex ?? 0));
+      const rawChunkSeq =
+        typeof pageOptions?.chunkSeq === 'number' &&
+        Number.isInteger(pageOptions.chunkSeq) &&
+        pageOptions.chunkSeq > 0
+          ? pageOptions.chunkSeq
+          : undefined;
       const maxBatchBytes = Math.max(
         256,
         Math.trunc(pageOptions?.maxBytes ?? DEFAULT_BROKER_REPLAY_BATCH_BYTES),
@@ -401,11 +438,25 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
         Math.trunc(pageOptions?.maxEvents ?? Number.MAX_SAFE_INTEGER),
       );
 
+      // Bind non-zero chunk continuation strictly to the originating event seq so an ACK
+      // advancing past that event always restarts the next unacked event cleanly at chunk 0.
+      const resolveChunkIndexFor = (targetSeq: number): number => {
+        if (rawChunkIndex <= 0) return 0;
+        if (rawChunkSeq !== undefined) {
+          return targetSeq === rawChunkSeq ? rawChunkIndex : 0;
+        }
+        if (ackedSeq > rawAfterSeq) return 0;
+        return targetSeq === rawAfterSeq + 1 || activeChunkCache?.seq === targetSeq
+          ? rawChunkIndex
+          : 0;
+      };
+
       const buildChunkPage = (
         meta: { epoch: string; seq: number },
         utf8: Buffer,
+        chunkIndex: number,
       ): BrokerReplayPage => {
-        const chunk = sliceBrokerEventChunk(meta, requestedChunkIndex, chunkMaxBytes, utf8);
+        const chunk = sliceBrokerEventChunk(meta, chunkIndex, chunkMaxBytes, utf8);
         if (chunk.chunkIndex + 1 < chunk.totalChunks) {
           activeChunkCache = { epoch: meta.epoch, seq: meta.seq, utf8 };
           return {
@@ -413,6 +464,7 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
             replayChunk: chunk,
             hasMore: true,
             nextAfterSeq: meta.seq - 1,
+            nextChunkSeq: meta.seq,
             nextChunkIndex: chunk.chunkIndex + 1,
           };
         }
@@ -428,8 +480,11 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
         };
       };
 
-      if (requestedChunkIndex > 0 && activeChunkCache && activeChunkCache.seq === floorSeq + 1) {
-        return buildChunkPage(activeChunkCache, activeChunkCache.utf8);
+      if (rawChunkIndex > 0 && activeChunkCache && activeChunkCache.seq === floorSeq + 1) {
+        const cachedIndex = resolveChunkIndexFor(activeChunkCache.seq);
+        if (cachedIndex > 0) {
+          return buildChunkPage(activeChunkCache, activeChunkCache.utf8, cachedIndex);
+        }
       }
 
       const frames: BrokerEventEnvelope[] = [];
@@ -444,12 +499,13 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
           if (parsed.seq <= floorSeq) continue;
           const lineBytes = Buffer.byteLength(line, 'utf8');
           const nextBytes = batchBytes + lineBytes + 2;
-          if (frames.length === 0 && (requestedChunkIndex > 0 || nextBytes > maxBatchBytes)) {
+          const targetChunkIndex = resolveChunkIndexFor(parsed.seq);
+          if (frames.length === 0 && (targetChunkIndex > 0 || nextBytes > maxBatchBytes)) {
             const utf8 =
               activeChunkCache?.seq === parsed.seq
                 ? activeChunkCache.utf8
                 : Buffer.from(line, 'utf8');
-            return buildChunkPage(parsed, utf8);
+            return buildChunkPage(parsed, utf8, targetChunkIndex);
           }
           if (frames.length > 0 && (nextBytes > maxBatchBytes || frames.length >= maxBatchEvents)) {
             return {
@@ -466,12 +522,13 @@ export function eventBuffer(options: EventBufferOptions = {}): BrokerEventBuffer
       for (let node = head; node; node = node.next) {
         if (node.event.seq <= floorSeq) continue;
         const nextBytes = batchBytes + node.bytes + 2;
-        if (frames.length === 0 && (requestedChunkIndex > 0 || nextBytes > maxBatchBytes)) {
+        const targetChunkIndex = resolveChunkIndexFor(node.event.seq);
+        if (frames.length === 0 && (targetChunkIndex > 0 || nextBytes > maxBatchBytes)) {
           const utf8 =
             activeChunkCache?.seq === node.event.seq
               ? activeChunkCache.utf8
               : Buffer.from(JSON.stringify(node.event), 'utf8');
-          return buildChunkPage(node.event, utf8);
+          return buildChunkPage(node.event, utf8, targetChunkIndex);
         }
         if (frames.length > 0 && (nextBytes > maxBatchBytes || frames.length >= maxBatchEvents)) {
           return {
