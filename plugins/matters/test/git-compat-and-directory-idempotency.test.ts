@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import Fastify from 'fastify';
+import { PGlite } from '@electric-sql/pglite';
+import { PierError, type Adapter, type NativeSession, type ReplySettings } from '@ai-pier/core';
+import type {
+  PierPluginServerHost,
+  PluginPostgresDatabaseContext,
+  PluginSqlExecutor,
+} from '@ai-pier/core/plugin';
+import { PierService } from '@ai-pier/core/service';
+import { EventStore } from '../../../apps/daemon/src/event-store.ts';
+import { SendJournal } from '../../../apps/daemon/src/journal.ts';
+import { buildServer } from '../../../apps/daemon/src/server.ts';
+import { Grouping } from '../src/grouping.ts';
+import { MattersStore, PostgresMattersStore } from '../src/index.ts';
+import { createMatterRouteContext } from '../src/routes/context.ts';
+import { registerDirectoryRoutes } from '../src/routes/directory.ts';
+
+function gitSync(cwd: string, args: string[]) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'QA Test',
+      GIT_AUTHOR_EMAIL: 'qa@example.com',
+      GIT_COMMITTER_NAME: 'QA Test',
+      GIT_COMMITTER_EMAIL: 'qa@example.com',
+    },
+  });
+}
+
+test('QA2-D001: Git rev-parse compatibility on standard repo, subdir, and linked worktree (compatible with Git 2.20.1)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pier-qa2-d001-'));
+  const repoDir = join(root, 'repo');
+  const subDir = join(repoDir, 'packages', 'sub');
+  const worktreeDir = join(root, 'repo-wt');
+  const stateDir = join(root, 'state');
+
+  mkdirSync(subDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+
+  gitSync(repoDir, ['init']);
+  writeFileSync(join(repoDir, 'README.md'), 'hello\n', 'utf8');
+  gitSync(repoDir, ['add', 'README.md']);
+  gitSync(repoDir, ['commit', '-m', 'init']);
+  gitSync(repoDir, ['worktree', 'add', '-b', 'wt-branch', worktreeDir]);
+
+  const store = new MattersStore(stateDir);
+  const host = {
+    stateDir,
+    authorizeDirectory: () => {},
+    notifyWorkspaceChange: () => {},
+    log: () => {},
+    listSessions: async () => ({ sessions: [] }),
+  } as unknown as PierPluginServerHost;
+  const grouping = new Grouping(store, host);
+
+  try {
+    const matter = store.createMatter({
+      title: 'Git Compat Matter',
+      summary: 'verify git rev-parse',
+    });
+
+    const root1 = await grouping.addRoot(matter.id, repoDir);
+    const root2 = await grouping.addRoot(matter.id, subDir);
+    const root3 = await grouping.addRoot(matter.id, worktreeDir);
+
+    const expectedCommonGit = realpathSync(join(repoDir, '.git'));
+    assert.equal(root1.rootKey, expectedCommonGit);
+    assert.equal(root2.rootKey, expectedCommonGit);
+    assert.equal(root3.rootKey, expectedCommonGit);
+
+    // Intake candidates on standard repo, subdir, and linked worktree all resolve without 409 git_failed.
+    const expectedRepoRoot = realpathSync(repoDir);
+    for (const candidateCwd of [repoDir, subDir, worktreeDir]) {
+      const intakeId = randomUUID();
+      store.startIntake(intakeId, candidateCwd);
+      const candidates = await grouping.candidates(intakeId);
+      assert.equal(candidates.rootKey, expectedCommonGit);
+      assert.equal(candidates.repoRoot, expectedRepoRoot);
+      const matchedMatter =
+        candidates.matchingMatters.some((m) => m.matterId === matter.id) ||
+        candidates.parentProjectMatter?.id === matter.id ||
+        Boolean(candidates.candidateParentMatters?.some((m) => m.matterId === matter.id));
+      assert.ok(
+        matchedMatter,
+        `Expected matter ${matter.id} to match candidate cwd ${candidateCwd}`,
+      );
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+class ReplayMockAdapter implements Adapter {
+  readonly agent = 'codex';
+  readonly supportsPierMcp = true;
+  readonly supportsDisallowedTools = true;
+  readonly sessions = new Map<string, NativeSession>();
+  readonly sent: Array<{ nativeId: string; text: string; settings?: ReplySettings }> = [];
+
+  seed(nativeId: string, cwd: string, title: string) {
+    this.sessions.set(nativeId, {
+      nativeId,
+      title,
+      cwd,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    });
+  }
+  async list() {
+    return [...this.sessions.values()];
+  }
+  async lookup(nativeId: string) {
+    const s = this.sessions.get(nativeId);
+    if (!s) throw new PierError('session_not_found', '会话不存在。', 404);
+    return s;
+  }
+  async read(nativeId: string) {
+    const session = await this.lookup(nativeId);
+    return { session, messages: [], turns: [], access: { mode: 'reply' as const } };
+  }
+  async send(nativeId: string, text: string, _images?: unknown, settings?: ReplySettings) {
+    await this.lookup(nativeId);
+    this.sent.push({ nativeId, text, settings });
+    return { nativeId, turnId: `turn-${this.sent.length}` };
+  }
+}
+
+function pgliteDatabaseContext(pg: PGlite): PluginPostgresDatabaseContext {
+  const makeExecutor = (runner: Pick<PGlite, 'query'>): PluginSqlExecutor => ({
+    async query<TRow extends Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+      const res = await runner.query<TRow>(sql, params ? [...params] : undefined);
+      return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+    },
+  });
+  return {
+    driver: 'postgres',
+    schema: 'public',
+    ...makeExecutor(pg),
+    async transaction<T>(fn: (tx: PluginSqlExecutor) => Promise<T>): Promise<T> {
+      return pg.transaction((tx) => fn(makeExecutor(tx)));
+    },
+    async ping() {
+      return true;
+    },
+  };
+}
+
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`QA2-D002 (${backend}): same requestId replay returns original call without 409 or duplicate audit; payload conflict rejects 409 without polluting audit`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), `pier-qa2-d002-${backend}-`));
+    const adapter = new ReplayMockAdapter();
+    adapter.seed('caller-1', dir, 'Caller');
+    adapter.seed('target-1', dir, 'Target');
+    const service = new PierService([{ adapter, source: dir }], () => true);
+    const prefix = service.runtimeRoots().find(({ agent }) => agent === 'codex')!.sourcePrefix;
+    const callerSessionId = `${prefix}.caller-1`;
+    const targetSessionId = `${prefix}.target-1`;
+
+    const events = new EventStore(dir);
+    const journal = new SendJournal(dir);
+    const daemon = buildServer({ service, journal, events, plugins: [] });
+
+    const pg = backend === 'postgres' ? new PGlite() : undefined;
+    const store =
+      backend === 'postgres'
+        ? new PostgresMattersStore(pgliteDatabaseContext(pg!))
+        : new MattersStore(dir);
+    if (store instanceof PostgresMattersStore) {
+      await store.init();
+    }
+
+    const pluginApp = Fastify();
+    pluginApp.setErrorHandler((err: unknown, _req, reply) => {
+      const status = err instanceof PierError ? err.status : 500;
+      const code = err instanceof PierError ? err.code : 'internal_error';
+      const message = err instanceof Error ? err.message : String(err);
+      reply.status(status).send({ error: { code, message } });
+    });
+
+    const host = {
+      stateDir: dir,
+      notifyWorkspaceChange: () => {},
+      log: () => {},
+      getRequestPrincipal: () => ({ id: 'admin', role: 'admin' }),
+      getMcpCaller: () => undefined,
+      captureSubject: () => ({ kind: 'token' }),
+      requestAs: async <T>(
+        _subject: unknown,
+        req: { method: string; url: string; payload?: unknown },
+      ) => {
+        const res = await daemon.inject({
+          method: req.method as 'POST',
+          url: req.url,
+          headers: { authorization: `Bearer ${journal.token}` },
+          payload: req.payload as Record<string, unknown>,
+        });
+        const body = res.json() as Record<string, unknown>;
+        if (res.statusCode >= 400) {
+          const errObj = (body.error ?? body) as { code?: string; message?: string };
+          throw new PierError(
+            errObj.code ?? 'call_failed',
+            errObj.message ?? 'failed',
+            res.statusCode,
+          );
+        }
+        return body as T;
+      },
+    } as unknown as PierPluginServerHost;
+
+    const ctx = createMatterRouteContext(host, store, {} as never);
+    registerDirectoryRoutes(pluginApp, ctx);
+
+    try {
+      const entry = await store.createExternalCoordinator({
+        name: 'Target Coord',
+        module: 'core',
+        description: 'Handles core requests',
+        sessionId: targetSessionId,
+        maxRelayRounds: 3,
+      });
+
+      const requestId = randomUUID();
+      const payload = {
+        text: 'Please check QA2-D002 idempotency',
+        fromSessionId: callerSessionId,
+        replyMode: 'caller-waits' as const,
+        requestId,
+      };
+
+      // 1. First call succeeds with round=1.
+      const res1 = await pluginApp.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload,
+      });
+      assert.equal(res1.statusCode, 200);
+      const body1 = res1.json() as { call: { id: string; relayRound: number; status: string } };
+      assert.equal(body1.call.relayRound, 1);
+      assert.equal(body1.call.status, 'sent');
+      assert.equal(adapter.sent.length, 1);
+
+      // 2. Replay with identical requestId + payload returns original call idempotently (200, 1 audit, 1 turn).
+      const res2 = await pluginApp.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload,
+      });
+      assert.equal(res2.statusCode, 200);
+      const body2 = res2.json() as { call: { id: string; relayRound: number; status: string } };
+      assert.equal(body2.call.id, body1.call.id);
+      assert.equal(body2.call.relayRound, 1);
+      assert.equal(adapter.sent.length, 1, 'Replay must not dispatch a second runtime turn');
+
+      const auditsAfterReplay = (await store.listDirectoryCalls({ directoryId: entry.id })).filter(
+        (c) => c.requestId === requestId,
+      );
+      assert.equal(auditsAfterReplay.length, 1, 'Replay must not create a second audit row');
+
+      // 3. Conflict: same requestId with different payload returns 409 request_conflict and writes 0 extra audits.
+      const resConflict = await pluginApp.inject({
+        method: 'POST',
+        url: `/plugins/matters/directory/${entry.id}/call`,
+        payload: { ...payload, text: 'Different payload with same requestId' },
+      });
+      assert.equal(resConflict.statusCode, 409);
+      const conflictBody = resConflict.json() as { error: { code: string } };
+      assert.equal(conflictBody.error.code, 'request_conflict');
+
+      const auditsAfterConflict = (
+        await store.listDirectoryCalls({ directoryId: entry.id })
+      ).filter((c) => c.requestId === requestId);
+      assert.equal(
+        auditsAfterConflict.length,
+        1,
+        'Conflicting requestId must not append a failed round=2 audit row',
+      );
+    } finally {
+      await pluginApp.close();
+      await daemon.close();
+      events.close();
+      journal.close();
+      if (store instanceof MattersStore) store.close();
+      await pg?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

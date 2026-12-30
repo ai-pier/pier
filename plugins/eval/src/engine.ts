@@ -207,10 +207,16 @@ export class EvalEngine {
       safety: safetyCtrl,
       promise: Promise.resolve(),
     };
-    handle.promise = this.executeRun(run, units, handle).finally(() => {
-      this.activeRuns.delete(runId);
-      this.host.notifyWorkspaceChange();
-    });
+    // Defer execution to the next event-loop turn so POST /runs returns promptly
+    // and health/cancel requests can always be serviced before worker loops start.
+    handle.promise = new Promise<void>((resolveImmediate) => {
+      setImmediate(resolveImmediate);
+    })
+      .then(() => this.executeRun(run, units, handle))
+      .finally(() => {
+        this.activeRuns.delete(runId);
+        this.host.notifyWorkspaceChange();
+      });
     this.activeRuns.set(runId, handle);
     return this.store.getRun(runId) ?? run;
   }
@@ -227,16 +233,9 @@ export class EvalEngine {
       handle.safety.halt('cancelled_by_user');
       handle.abortController.abort();
     }
-    const existing = this.store.getRun(runId);
-    if (!existing) return undefined;
-    if (existing.status === 'queued' || existing.status === 'running') {
-      this.store.updateRunState(runId, {
-        status: 'cancelled',
-        haltReason: 'cancelled_by_user',
-        finishedAt: this.now().toISOString(),
-      });
-    }
-    return this.store.getRun(runId);
+    const cancelled = this.store.cancelRun(runId, 'cancelled_by_user', this.now().toISOString());
+    if (cancelled) this.host.notifyWorkspaceChange();
+    return cancelled;
   }
 
   getReport(runId: string): EvalRunReport | undefined {
@@ -276,11 +275,7 @@ export class EvalEngine {
       handle.cancelRequested = true;
       handle.safety.halt('daemon_shutdown');
       handle.abortController.abort();
-      this.store.updateRunState(runId, {
-        status: 'cancelled',
-        haltReason: 'daemon_shutdown',
-        finishedAt: this.now().toISOString(),
-      });
+      this.store.cancelRun(runId, 'daemon_shutdown', this.now().toISOString());
     }
     await Promise.allSettled(Array.from(this.activeRuns.values()).map((h) => h.promise));
   }
@@ -308,6 +303,14 @@ export class EvalEngine {
     handle: ActiveRunHandle,
   ): Promise<void> {
     try {
+      if (handle.cancelRequested || handle.abortController.signal.aborted) {
+        this.store.cancelRun(
+          run.id,
+          handle.safety.haltReason ?? 'cancelled_by_user',
+          this.now().toISOString(),
+        );
+        return;
+      }
       this.store.updateRunState(run.id, {
         status: 'running',
         startedAt: this.now().toISOString(),
@@ -330,19 +333,26 @@ export class EvalEngine {
 
       const workerLoop = async () => {
         while (true) {
+          // Yield to the event loop between units so HTTP health, SSE, and cancel
+          // requests are never starved even during large synchronous dry-run matrices.
+          await new Promise<void>((resolveImmediate) => {
+            setImmediate(resolveImmediate);
+          });
           const idx = cursor;
           if (idx >= units.length) return;
           cursor += 1;
           const unit = units[idx]!;
 
           if (handle.cancelRequested || handle.safety.isHalted) {
-            this.store.saveUnit({
-              ...unit,
-              status: handle.cancelRequested ? 'cancelled' : 'infrastructure_blocked',
-              infrastructureCode: handle.safety.haltReason,
-              finishedAt: this.now().toISOString(),
-            });
-            this.host.notifyWorkspaceChange();
+            if (!handle.cancelRequested) {
+              this.store.saveUnit({
+                ...unit,
+                status: 'infrastructure_blocked',
+                infrastructureCode: handle.safety.haltReason,
+                finishedAt: this.now().toISOString(),
+              });
+              this.host.notifyWorkspaceChange();
+            }
             continue;
           }
 
@@ -353,6 +363,7 @@ export class EvalEngine {
           try {
             await handle.safety.acquireModelSlot(subject.model);
             acquired = true;
+            if (handle.cancelRequested || handle.abortController.signal.aborted) continue;
             this.store.saveUnit({
               ...unit,
               status: 'running',
@@ -365,16 +376,19 @@ export class EvalEngine {
               handle,
               providerSecrets.get(subject.providerId),
             );
+            if (handle.cancelRequested || handle.abortController.signal.aborted) continue;
             this.store.saveUnit(updated);
           } catch (err) {
-            this.store.saveUnit({
-              ...unit,
-              status: handle.cancelRequested ? 'cancelled' : 'infrastructure_blocked',
-              infrastructureCode:
-                handle.safety.haltReason ??
-                (err instanceof Error ? err.message.slice(0, 120) : 'execution_error'),
-              finishedAt: this.now().toISOString(),
-            });
+            if (!handle.cancelRequested) {
+              this.store.saveUnit({
+                ...unit,
+                status: 'infrastructure_blocked',
+                infrastructureCode:
+                  handle.safety.haltReason ??
+                  (err instanceof Error ? err.message.slice(0, 120) : 'execution_error'),
+                finishedAt: this.now().toISOString(),
+              });
+            }
           } finally {
             if (acquired) handle.safety.releaseModelSlot(subject.model);
             this.host.notifyWorkspaceChange();
@@ -384,16 +398,20 @@ export class EvalEngine {
 
       await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
 
-      const finalStatus = handle.cancelRequested
-        ? 'cancelled'
-        : handle.safety.isHalted
-          ? 'halted_safety'
-          : 'completed';
-      this.store.updateRunState(run.id, {
-        status: finalStatus,
-        haltReason: handle.safety.haltReason,
-        finishedAt: this.now().toISOString(),
-      });
+      if (handle.cancelRequested) {
+        this.store.cancelRun(
+          run.id,
+          handle.safety.haltReason ?? 'cancelled_by_user',
+          this.now().toISOString(),
+        );
+      } else {
+        const finalStatus = handle.safety.isHalted ? 'halted_safety' : 'completed';
+        this.store.updateRunState(run.id, {
+          status: finalStatus,
+          haltReason: handle.safety.haltReason,
+          finishedAt: this.now().toISOString(),
+        });
+      }
     } catch (err) {
       this.host.log('error', 'EvalEngine executeRun failed unexpectedly', {
         runId: run.id,
@@ -514,6 +532,7 @@ export class EvalEngine {
     const closedLoop = await runWorkerClosedLoop({
       code: workerCode,
       preferBwrap: false,
+      signal: handle.abortController.signal,
       async produceRound1Patch(spec) {
         return spec.goldenPatch;
       },

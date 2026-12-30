@@ -313,6 +313,10 @@ export class EvalStore {
   ): void {
     const current = this.getRun(runId);
     if (!current) return;
+    // Never allow a late worker completion to overwrite an already cancelled run.
+    if (current.status === 'cancelled' && patch.status && patch.status !== 'cancelled') {
+      return;
+    }
     this.db
       .prepare(
         `UPDATE eval_runs SET
@@ -333,32 +337,86 @@ export class EvalStore {
       );
   }
 
+  /**
+   * Atomically cancel a queued or running eval run and converge all remaining
+   * `pending` / `running` units to `cancelled` in a single transaction, leaving
+   * already-settled units untouched and recomputing run counters consistently.
+   */
+  cancelRun(runId: string, haltReason: string, finishedAt: string): EvalRunRecord | undefined {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.getRun(runId);
+      if (!existing) {
+        this.db.exec('COMMIT');
+        return undefined;
+      }
+      if (existing.status === 'queued' || existing.status === 'running') {
+        this.db
+          .prepare(
+            `UPDATE eval_units
+             SET status = 'cancelled',
+                 infrastructure_code = COALESCE(infrastructure_code, ?),
+                 finished_at = COALESCE(finished_at, ?)
+             WHERE run_id = ? AND status IN ('pending', 'running')`,
+          )
+          .run(haltReason, finishedAt, runId);
+        this.db
+          .prepare(
+            `UPDATE eval_runs
+             SET status = 'cancelled',
+                 halt_reason = COALESCE(halt_reason, ?),
+                 finished_at = COALESCE(finished_at, ?)
+             WHERE id = ? AND status IN ('queued', 'running')`,
+          )
+          .run(haltReason, finishedAt, runId);
+        this.recomputeRunCounters(runId);
+      }
+      const updated = this.getRun(runId);
+      this.db.exec('COMMIT');
+      return updated;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   saveUnit(unit: EvalUnitRecord): void {
-    this.db
-      .prepare(
-        `UPDATE eval_units SET
-          status = ?, score = ?, first_pass_passed = ?, rework_converged = ?,
-          regressed_checks_json = ?, failure_modes_json = ?, assertions_json = ?,
-          hard_violations_json = ?, infrastructure_code = ?, telemetry_json = ?,
-          started_at = ?, finished_at = ?
-        WHERE id = ?`,
-      )
-      .run(
-        unit.status,
-        unit.score,
-        unit.firstPassPassed === null ? null : unit.firstPassPassed ? 1 : 0,
-        unit.reworkConverged === null ? null : unit.reworkConverged ? 1 : 0,
-        JSON.stringify(unit.regressedChecks),
-        JSON.stringify(unit.failureModes),
-        JSON.stringify(unit.assertions),
-        JSON.stringify(unit.hardViolations),
-        unit.infrastructureCode,
-        JSON.stringify(unit.telemetry),
-        unit.startedAt,
-        unit.finishedAt,
-        unit.id,
-      );
-    this.recomputeRunCounters(unit.runId);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = this.db
+        .prepare(
+          `UPDATE eval_units SET
+            status = ?, score = ?, first_pass_passed = ?, rework_converged = ?,
+            regressed_checks_json = ?, failure_modes_json = ?, assertions_json = ?,
+            hard_violations_json = ?, infrastructure_code = ?, telemetry_json = ?,
+            started_at = ?, finished_at = ?
+          WHERE id = ?
+            AND (status != 'cancelled' OR ? = 'cancelled')`,
+        )
+        .run(
+          unit.status,
+          unit.score,
+          unit.firstPassPassed === null ? null : unit.firstPassPassed ? 1 : 0,
+          unit.reworkConverged === null ? null : unit.reworkConverged ? 1 : 0,
+          JSON.stringify(unit.regressedChecks),
+          JSON.stringify(unit.failureModes),
+          JSON.stringify(unit.assertions),
+          JSON.stringify(unit.hardViolations),
+          unit.infrastructureCode,
+          JSON.stringify(unit.telemetry),
+          unit.startedAt,
+          unit.finishedAt,
+          unit.id,
+          unit.status,
+        );
+      if (Number(res.changes) > 0) {
+        this.recomputeRunCounters(unit.runId);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   recomputeRunCounters(runId: string): void {

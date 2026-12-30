@@ -529,6 +529,7 @@ export interface MattersStoreLike {
   ): MaybePromise<ExternalCoordinatorEntry>;
   deleteExternalCoordinator(id: string): MaybePromise<boolean>;
   recordDirectoryCall(input: RecordDirectoryCallInput): MaybePromise<DirectoryCallAudit>;
+  getDirectoryCallByRequestId(requestId: string): MaybePromise<DirectoryCallAudit | undefined>;
   listDirectoryCalls(filter?: ListDirectoryCallsFilter): MaybePromise<DirectoryCallAudit[]>;
   countRecentPairSentCalls(
     sessionA: string,

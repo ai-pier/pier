@@ -117,6 +117,8 @@ export interface PreviewEngineOptions {
   disableHeadless?: boolean;
   /** Maximum simultaneous preview sessions. */
   maxSessions?: number;
+  /** Optional hook invoked whenever the engine evicts an older session due to maxSessions cap. */
+  onSessionEvicted?: (sessionId: string) => void;
   /** Optional logger callback. */
   log?: (
     level: 'debug' | 'info' | 'warn' | 'error',
@@ -573,10 +575,12 @@ export class PreviewEngine {
       throw new PierError('preview_closed', '预览引擎已关闭。', 503);
     }
     const maxSessions = this.options.maxSessions ?? previewLimits.maxSessions;
-    if (this.sessions.size >= maxSessions) {
+    while (this.sessions.size >= maxSessions) {
       // Evict oldest inactive session to stay bounded.
       const oldest = [...this.sessions.values()].sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
-      if (oldest) await this.closeSession(oldest.id);
+      if (!oldest) break;
+      await this.closeSession(oldest.id);
+      this.options.onSessionEvicted?.(oldest.id);
     }
 
     const target = resolvePreviewTargetInput(input, policy);

@@ -395,10 +395,16 @@ export function registerPreviewNode(
   ];
   const allowedSet = new Set(configuredAllowedPorts);
 
+  const effectiveMaxSessions = maxSessions ?? previewLimits.maxSessions;
+  let pendingEvictedIds: string[] | null = null;
   const engine = new PreviewEngine({
     executablePath,
     disableHeadless,
-    maxSessions,
+    maxSessions: effectiveMaxSessions,
+    onSessionEvicted: (evictedId) => {
+      removeSessionFromLeases(evictedId);
+      pendingEvictedIds?.push(evictedId);
+    },
     log: (level, msg, fields) => host.log(level, msg, fields),
   });
 
@@ -486,7 +492,7 @@ export function registerPreviewNode(
       leaseId?: string;
       extraBlockedPorts?: number[];
     },
-    PreviewSessionSummary
+    PreviewSessionSummary & { evictedSessionIds?: string[]; maxSessions?: number }
   >('session.create', async (params) => {
     const leaseId =
       typeof params?.leaseId === 'string' && params.leaseId ? params.leaseId : undefined;
@@ -494,7 +500,15 @@ export function registerPreviewNode(
       throw new PierError('preview_lease_closed', '预览租约已失效，请重新打开预览。', 409);
     }
     const policy = securityPolicyForNode(params?.extraBlockedPorts);
-    const summary = await engine.createSession(params?.input ?? {}, policy, params?.ownerId);
+    const evictedIds: string[] = [];
+    const previousCollector = pendingEvictedIds;
+    pendingEvictedIds = evictedIds;
+    let summary: PreviewSessionSummary;
+    try {
+      summary = await engine.createSession(params?.input ?? {}, policy, params?.ownerId);
+    } finally {
+      pendingEvictedIds = previousCollector;
+    }
     if (leaseId) {
       const leaseSet = leasedSessions.get(leaseId);
       if (!leaseSet) {
@@ -504,7 +518,11 @@ export function registerPreviewNode(
       }
       leaseSet.add(summary.id);
     }
-    return attachDeviceToSummary(summary, host.deviceId, host.deviceName);
+    return {
+      ...attachDeviceToSummary(summary, host.deviceId, host.deviceName),
+      ...(evictedIds.length > 0 ? { evictedSessionIds: evictedIds } : {}),
+      maxSessions: effectiveMaxSessions,
+    };
   });
 
   host.registerMethod<

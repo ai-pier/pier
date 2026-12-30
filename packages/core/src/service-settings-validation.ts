@@ -1,22 +1,31 @@
 import type { Adapter } from './adapter.ts';
 import { PierError } from './error.ts';
 import { nativeProviderId } from './providers.ts';
-import { assertServiceTierAllowedInCatalog, type ReplySettings } from './replies.ts';
+import {
+  assertEffortAllowedInCatalog,
+  assertServiceTierAllowedInCatalog,
+  type ReplySettings,
+} from './replies.ts';
 
-/**
- * Fail-closed validation for explicit `serviceTier` on native Create / Send / Fork
- * paths against the originating adapter's authoritative model catalog.
- */
-export async function assertNativeServiceTierAllowed(input: {
+export interface NativeReplySettingsValidationInput {
   adapter: Pick<Adapter, 'createModels' | 'replyModels'>;
   kind: 'create' | 'send' | 'fork';
   settings: ReplySettings | undefined;
   provider?: string;
   cwd?: string;
   nativeId?: string;
-}): Promise<void> {
+}
+
+/**
+ * Fail-closed validation for explicit `effort` and `serviceTier` on native
+ * Create / Send / Fork paths against the originating adapter's authoritative
+ * model catalog before any native session creation or turn side effect.
+ */
+export async function assertNativeReplySettingsAllowed(
+  input: NativeReplySettingsValidationInput,
+): Promise<void> {
   const { adapter, kind, settings, provider, cwd, nativeId } = input;
-  if (!settings?.serviceTier) return;
+  if (!settings?.effort && !settings?.serviceTier) return;
   if (provider && provider !== nativeProviderId) return;
 
   const loadCatalog =
@@ -45,12 +54,30 @@ export async function assertNativeServiceTierAllowed(input: {
         fields: [
           ...(settings.model ? (['model'] as const) : []),
           ...(settings.effort ? (['effort'] as const) : []),
-          'serviceTier',
+          ...(settings.serviceTier ? (['serviceTier'] as const) : []),
         ],
         requested: settings,
       },
     );
   }
   const catalog = await loadCatalog();
-  assertServiceTierAllowedInCatalog(catalog, settings);
+  if (settings.effort) assertEffortAllowedInCatalog(catalog, settings);
+  if (settings.serviceTier) assertServiceTierAllowedInCatalog(catalog, settings);
+}
+
+/**
+ * Fail-closed validation for explicit `serviceTier` on native Create / Send / Fork
+ * paths against the originating adapter's authoritative model catalog.
+ */
+export async function assertNativeServiceTierAllowed(
+  input: NativeReplySettingsValidationInput,
+): Promise<void> {
+  if (!input.settings?.serviceTier) return;
+  await assertNativeReplySettingsAllowed({
+    ...input,
+    settings: {
+      ...(input.settings.model ? { model: input.settings.model } : {}),
+      serviceTier: input.settings.serviceTier,
+    },
+  });
 }

@@ -742,3 +742,79 @@ test('R3-P1B: reused NewSession instance toggling initialText (including empty s
     env.server.close();
   }
 });
+
+test('QA1-D004: 501 node_upgrade_required failed attachment survives S->T->S switch, retries cleanly, and never pollutes ready draft or send payload', async () => {
+  const env = await serveFixture();
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 800 } });
+    const page = await context.newPage();
+    let uploadAttempts = 0;
+    await page.route('**/api/sessions/*/attachments', async (route) => {
+      uploadAttempts += 1;
+      await route.fulfill({
+        status: 501,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: {
+            code: 'node_upgrade_required',
+            message: 'node_upgrade_required: 当前节点不支持附件上传，请升级节点',
+          },
+        }),
+      });
+    });
+
+    await page.goto(`${env.url}/?view=composer-switch`, { waitUntil: 'networkidle' });
+
+    // Select a PDF in Session S -> fails with HTTP 501 node_upgrade_required.
+    await page.locator('input[type="file"]').setInputFiles([
+      {
+        name: 'qa26-unsupported.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4\n'),
+      },
+    ]);
+    const errorChip = page.locator('[data-testid="attachment-chip"][data-status="error"]');
+    await errorChip.waitFor();
+    assert.equal(uploadAttempts, 1);
+    assert.ok((await errorChip.getAttribute('title'))?.includes('node_upgrade_required'));
+
+    // Switch S -> T: T must be completely clean.
+    await page.locator('[data-testid="switch-session-t"]').click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+
+    // Switch T -> S: error chip, filename, error reason, and retry button are all restored.
+    await page.locator('[data-testid="switch-session-s"]').click();
+    await errorChip.waitFor();
+    assert.ok((await errorChip.textContent())?.includes('qa26-unsupported.pdf'));
+    assert.ok((await errorChip.getAttribute('title'))?.includes('node_upgrade_required'));
+
+    // Click Retry -> fires a second POST attempt and stays in error state.
+    await page.locator('[data-testid="attachment-retry"]').click();
+    await page.waitForFunction(() => {
+      const chip = document.querySelector('[data-testid="attachment-chip"]');
+      return chip?.getAttribute('data-status') === 'error';
+    });
+    assert.equal(uploadAttempts, 2);
+
+    // Verify localStorage ready draft contains NO failed attachment.
+    const storedDrafts = await page.evaluate(() => {
+      const out: Record<string, string | null> = {};
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('ai-pier.draft.')) out[k] = localStorage.getItem(k);
+      }
+      return out;
+    });
+    for (const val of Object.values(storedDrafts)) {
+      assert.equal(val?.includes('qa26-unsupported.pdf') ?? false, false);
+    }
+
+    // Remove error chip cleanly.
+    await page.locator('[data-testid="attachment-remove"]').click();
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(), 0);
+  } finally {
+    await browser.close();
+    env.server.close();
+  }
+});

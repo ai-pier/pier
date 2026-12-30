@@ -135,6 +135,7 @@ import {
   createExternalCoordinatorSqlite,
   deleteExternalCoordinatorSqlite,
   ensureDirectoryTablesSqlite,
+  getDirectoryCallByRequestIdSqlite,
   getExternalCoordinatorSqlite,
   listDirectoryCallsSqlite,
   listExternalCoordinatorsSqlite,
@@ -2924,6 +2925,10 @@ export class MattersStore {
 
   recordDirectoryCall(input: RecordDirectoryCallInput): DirectoryCallAudit {
     return recordDirectoryCallSqlite(this.db, input);
+  }
+
+  getDirectoryCallByRequestId(requestId: string): DirectoryCallAudit | undefined {
+    return getDirectoryCallByRequestIdSqlite(this.db, requestId);
   }
 
   listDirectoryCalls(filter?: ListDirectoryCallsFilter): DirectoryCallAudit[] {

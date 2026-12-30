@@ -150,12 +150,55 @@ function NewSessionSwitchHost({ reuseInstance }: { reuseInstance: boolean }) {
   );
 }
 
+function ComposerSwitchHost() {
+  const [activeId, setActiveId] = useState(sessionId);
+  const activeDetail = {
+    ...detail,
+    session: { ...detail.session, id: activeId, title: `Session ${activeId}` },
+  };
+  const { pending, photosInThread } = useSubmissionPreviews(activeDetail);
+  return (
+    <>
+      <div>
+        <button type="button" data-testid="switch-session-s" onClick={() => setActiveId(sessionId)}>
+          Session S
+        </button>
+        <button
+          type="button"
+          data-testid="switch-session-t"
+          onClick={() => setActiveId(`${sessionId}-other`)}
+        >
+          Session T
+        </button>
+      </div>
+      {pending.map((item) => (
+        <div key={item.outgoing.requestId} data-testid="pending-submission">
+          <span data-testid="pending-submission-text">{item.outgoing.text}</span>
+        </div>
+      ))}
+      <Composer
+        id={activeId}
+        detail={activeDetail}
+        sessions={[activeDetail.session]}
+        client={client}
+        editorMarkdown={false}
+        stale={false}
+        offline={false}
+        operationOptions={emptyOperationOptions}
+        photosInThread={photosInThread}
+      />
+    </>
+  );
+}
+
 function App() {
   return (
     <LocaleProvider syncTitle={false}>
       <ConfirmDialogProvider>
         <QueryClientProvider client={queryClient}>
-          {view === 'new-session-switch' ? (
+          {view === 'composer-switch' ? (
+            <ComposerSwitchHost />
+          ) : view === 'new-session-switch' ? (
             <NewSessionSwitchHost reuseInstance={params.get('reuse') === '1'} />
           ) : view === 'new-session' ? (
             <NewSession

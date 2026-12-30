@@ -13,17 +13,18 @@ import {
 } from '@ai-pier/core/plugin';
 import { registerCli } from './cli.ts';
 import type { PreviewEngineOptions } from './engine.ts';
-import type {
-  CreatePreviewSessionInput,
-  PreviewDeviceSummary,
-  PreviewFrameResponse,
-  PreviewInteractInput,
-  PreviewPickedElement,
-  PreviewProxyHttpInput,
-  PreviewProxyHttpResponse,
-  PreviewSessionSummary,
-  PreviewSnapshotResponse,
-  PreviewTargetsResponse,
+import {
+  previewLimits,
+  type CreatePreviewSessionInput,
+  type PreviewDeviceSummary,
+  type PreviewFrameResponse,
+  type PreviewInteractInput,
+  type PreviewPickedElement,
+  type PreviewProxyHttpInput,
+  type PreviewProxyHttpResponse,
+  type PreviewSessionSummary,
+  type PreviewSnapshotResponse,
+  type PreviewTargetsResponse,
 } from './model.ts';
 import {
   registerPreviewNode,
@@ -896,7 +897,9 @@ export function createPreviewPlugin(options: PreviewPluginOptions = {}): PierPlu
               const extraBlockedPorts = extraBlockedPortsFor(api, req, targetDevice.local);
               const leaseId = await ensureRemoteLease(targetDevice, req);
 
-              const created = await host.callDevicePlugin<PreviewSessionSummary>(
+              const created = await host.callDevicePlugin<
+                PreviewSessionSummary & { evictedSessionIds?: string[]; maxSessions?: number }
+              >(
                 targetDevice.id,
                 'preview',
                 'session.create',
@@ -909,8 +912,21 @@ export function createPreviewPlugin(options: PreviewPluginOptions = {}): PierPlu
                 { request: req },
               );
 
+              const {
+                evictedSessionIds,
+                maxSessions: deviceMaxSessions,
+                ...createdSummary
+              } = created;
+              if (Array.isArray(evictedSessionIds)) {
+                for (const evictedId of evictedSessionIds) {
+                  if (typeof evictedId === 'string' && evictedId !== createdSummary.id) {
+                    evictSessionLocalState(evictedId);
+                  }
+                }
+              }
+
               const summary: PreviewSessionSummary = {
-                ...created,
+                ...createdSummary,
                 deviceId: targetDevice.id,
                 deviceName: targetDevice.name,
                 local: targetDevice.local,
@@ -925,6 +941,25 @@ export function createPreviewPlugin(options: PreviewPluginOptions = {}): PierPlu
                 activeStreams: new Set(),
                 activeSseClosers: new Set(),
               });
+
+              const effectiveDeviceCap =
+                typeof deviceMaxSessions === 'number' && deviceMaxSessions >= 1
+                  ? deviceMaxSessions
+                  : (options.maxSessions ?? previewLimits.maxSessions);
+              const deviceEntries = [...sessionRegistry.values()].filter(
+                (entry) => entry.deviceId === targetDevice.id,
+              );
+              if (deviceEntries.length > effectiveDeviceCap) {
+                const overflow = deviceEntries.length - effectiveDeviceCap;
+                let evicted = 0;
+                for (const entry of deviceEntries) {
+                  if (evicted >= overflow) break;
+                  if (entry.id === summary.id) continue;
+                  evictSessionLocalState(entry.id);
+                  evicted += 1;
+                }
+              }
+
               reply.header('Cache-Control', 'no-store');
               reply.header('X-Content-Type-Options', 'nosniff');
               return summary;

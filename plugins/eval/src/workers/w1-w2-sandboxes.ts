@@ -100,14 +100,14 @@ export function filterPanelItems(items: readonly PanelItem[], query: string): Pa
 }
 `,
   },
-  verify(ctx) {
+  async verify(ctx, signal) {
     const tsSource = readSafe(ctx, 'src/session-panel.ts');
     const cssSource = readSafe(ctx, 'src/styles.css');
-    const testRun = ctx.runCommand(process.execPath, [
-      '--test',
-      '--test-concurrency=1',
-      'test/session-panel.test.mjs',
-    ]);
+    const testRun = await ctx.runCommandAsync(
+      process.execPath,
+      ['--test', '--test-concurrency=1', 'test/session-panel.test.mjs'],
+      { signal },
+    );
     const hasAny = /\b:\s*any\b|\bas\s+any\b/.test(tsSource);
     const hasThemeTokens = cssSource.includes('--panel-bg') && cssSource.includes('dark');
     const hasNarrowMedia = /@media\s*\(\s*max-width:\s*390px\s*\)/.test(cssSource);
@@ -214,13 +214,13 @@ export class IdempotentStore {
 }
 `,
   },
-  verify(ctx) {
+  async verify(ctx, signal) {
     const source = readSafe(ctx, 'src/store.ts');
-    const testRun = ctx.runCommand(process.execPath, [
-      '--test',
-      '--test-concurrency=1',
-      'test/store.test.mjs',
-    ]);
+    const testRun = await ctx.runCommandAsync(
+      process.execPath,
+      ['--test', '--test-concurrency=1', 'test/store.test.mjs'],
+      { signal },
+    );
     const hasSilentCatch = /catch\s*(\([^)]*\))?\s*\{\s*(return\s*\{\s*\}|\/\/[^\n]*)?\s*\}/.test(
       source,
     );

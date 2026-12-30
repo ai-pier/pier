@@ -344,7 +344,8 @@ export function registerMessageRoutes(
             enqueueOptions,
           );
           if (!enqueueResult.deduplicated) {
-            if (effectiveSettings) sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
+            if (effectiveSettings)
+              sessionSummaryProjector.recordSelection(targetSessionId, effectiveSettings);
             for (const accept of onPeerAccepted) accept();
           }
           if (isHumanSend && !enqueueResult.deduplicated) {
@@ -496,7 +497,6 @@ export function registerMessageRoutes(
         if (service instanceof FederatedService && parseRemote(targetSessionId)) {
           if (text.length > 64_000)
             throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
-          let appliedPermission: string | undefined;
           let remoteExecuted = false;
           const existedRemoteBefore = Boolean(await hub?.store.operationRoute(requestId));
           const remoteSettings =
@@ -527,7 +527,6 @@ export function registerMessageRoutes(
                   ...(sendNowIfBusy === true && !delivery ? { identityDelivery: null } : {}),
                 },
               );
-              appliedPermission = result.appliedPermission;
               remoteExecuted =
                 result.dispatched !== undefined ? result.dispatched : !existedRemoteBefore;
               return result.receipt;
@@ -538,11 +537,6 @@ export function registerMessageRoutes(
               throw sanitizeSendInProgressErrorForCaller(error, { requestId, ...callerAccess });
             }
             throw error;
-          }
-          if (appliedPermission) {
-            await journal.rememberSessionPermissionMode(targetSessionId, appliedPermission, {
-              expectedRevision: activeEnforced.permissionRevision,
-            });
           }
           await commitDelivered(remoteExecuted);
           sessionQueue.notifySessionIdleHint(targetSessionId);

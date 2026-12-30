@@ -220,6 +220,21 @@ export async function recordDirectoryCallPostgres(
   return mapDirectoryCall(res.rows[0]!);
 }
 
+export async function getDirectoryCallByRequestIdPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+  requestId: string,
+): Promise<DirectoryCallAudit | undefined> {
+  const res = await db.query<DirectoryCallRow>(
+    `SELECT * FROM ${tables.directoryCalls}
+     WHERE request_id = $1
+     ORDER BY CASE WHEN status = 'sent' THEN 0 ELSE 1 END, created_at ASC, id ASC
+     LIMIT 1`,
+    [requestId],
+  );
+  return res.rows[0] ? mapDirectoryCall(res.rows[0]) : undefined;
+}
+
 export async function listDirectoryCallsPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresMattersTables,

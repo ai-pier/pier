@@ -131,13 +131,18 @@ export async function deliverClaimedOperation(
   let detached = false;
   try {
     try {
-      if (!scope.creation && scope.settings?.permissionMode)
+      // Single-turn permission overrides (`identitySettings.permissionMode`) are operation-scoped
+      // and must never be persisted to session_permissions. Only daemon-enforced ceiling/policy
+      // injections (when the caller did not specify a per-turn override) may be remembered.
+      const isSingleTurnPermissionOverride = Boolean(scope.identitySettings?.permissionMode);
+      if (!scope.creation && scope.settings?.permissionMode && !isSingleTurnPermissionOverride) {
         await journal.savePendingOperationSecurity(id, {
           permissionMode: scope.settings.permissionMode,
           ...('permissionRevision' in scope && {
             permissionRevision: scope.permissionRevision,
           }),
         });
+      }
       receipt = scope.creation
         ? await journal.sessionCredentials.create(id, scope, deliver)
         : await deliver();

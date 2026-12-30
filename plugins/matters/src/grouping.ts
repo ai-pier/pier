@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { opendir, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { historyLimits, PierError, type PierEvent, type Detail } from '@ai-pier/core';
 import type { HumanSendLifecycleEvent, PierPluginServerHost } from '@ai-pier/core/plugin';
@@ -46,17 +46,22 @@ async function projectRoot(host: PierPluginServerHost, path: string): Promise<Ro
   host.authorizeDirectory?.(displayPath);
   if (!(await stat(displayPath).catch(() => undefined))?.isDirectory()) throw invalid;
   try {
-    const { stdout } = await git(
-      'git',
-      ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'],
-      {
-        cwd: displayPath,
-        timeout: 3000,
-        maxBuffer: 32768,
-        env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' },
-      },
-    );
-    const [common, top] = stdout.trimEnd().split('\n');
+    const { stdout } = await git('git', ['rev-parse', '--git-common-dir', '--show-toplevel'], {
+      cwd: displayPath,
+      timeout: 3000,
+      maxBuffer: 32768,
+      env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' },
+    });
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length < 2) {
+      throw new Error('unexpected git rev-parse output');
+    }
+    const [rawCommon, rawTop] = lines;
+    const common = isAbsolute(rawCommon) ? rawCommon : resolve(displayPath, rawCommon);
+    const top = isAbsolute(rawTop) ? rawTop : resolve(displayPath, rawTop);
     const rootKey = await realpath(common);
     const repoRoot = basename(rootKey) === '.git' ? dirname(rootKey) : await realpath(top);
     return { displayPath, rootKey, repoRoot, projectName: basename(repoRoot) };

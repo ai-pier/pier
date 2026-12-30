@@ -343,8 +343,47 @@ export function registerDirectoryRoutes(
         throw new PierError('unauthorized', '当前请求缺少可验证的调用主体。', 401);
       }
 
-      // 4. Serialized anti-loop window accounting + server-derived relay round + dispatch
+      // 4. Serialized idempotency check + anti-loop window accounting + server-derived relay round + dispatch
       return withPairRelayLock(callerKey, entry.sessionId, async () => {
+        const existingCall = await store.getDirectoryCallByRequestId(requestId);
+        if (existingCall) {
+          const sameIdentity =
+            existingCall.directoryId === entry.id &&
+            existingCall.targetSessionId === entry.sessionId &&
+            (existingCall.fromSessionId ?? undefined) === callerKey &&
+            existingCall.replyMode === replyMode &&
+            existingCall.messagePreview === messagePreview;
+          if (!sameIdentity || existingCall.status !== 'sent') {
+            throw new PierError(
+              'request_conflict',
+              '该请求标识已用于不同的对外主控呼叫参数。',
+              409,
+            );
+          }
+          // Replay with the original relay round so the downstream operation digest matches
+          // identically; never write a second audit row on replay or conflict.
+          const replayEnvelope = formatDirectoryCallEnvelope({
+            directoryName: existingCall.directoryName,
+            relayRound: existingCall.relayRound,
+            maxRelayRounds: entry.maxRelayRounds,
+            replyMode,
+            text: rawText,
+          });
+          const receipt = await host.requestAs<Receipt>(subject, {
+            origin: 'automation',
+            method: 'POST',
+            url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
+            payload: {
+              text: replayEnvelope,
+              requestId,
+              replyMode,
+              ...(fromSessionId && { fromSessionId }),
+              ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
+            },
+          });
+          return { entry, call: existingCall, receipt };
+        }
+
         const sinceIso = new Date(Date.now() - directoryLimits.relayWindowMs).toISOString();
         const recentPairCount = await store.countRecentPairSentCalls(
           callerKey,
@@ -406,6 +445,9 @@ export function registerDirectoryRoutes(
           });
           return { entry, call, receipt };
         } catch (error) {
+          if (error instanceof PierError && error.code === 'request_conflict') {
+            throw error;
+          }
           const errorCode = error instanceof PierError ? error.code : 'call_failed';
           await store.recordDirectoryCall({
             directoryId: entry.id,

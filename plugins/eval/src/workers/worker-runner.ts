@@ -73,6 +73,7 @@ export async function runWorkerClosedLoop(options: {
     feedback: LeaderReviewFeedback,
   ) => Promise<WorkerSandboxFileMap>;
   preferBwrap?: boolean;
+  signal?: AbortSignal;
 }): Promise<WorkerClosedLoopResult> {
   const spec = getWorkerSandbox(options.code);
   if (!spec) {
@@ -89,7 +90,7 @@ export async function runWorkerClosedLoop(options: {
 
     const patch1 = await options.produceRound1Patch(spec);
     writeFileMap(sandbox, patch1);
-    const round1 = spec.verify(sandbox);
+    const round1 = await spec.verify(sandbox, options.signal);
 
     if (round1.passed || !options.produceRound2Patch) {
       return {
@@ -111,7 +112,7 @@ export async function runWorkerClosedLoop(options: {
     const feedback = buildLeaderFeedbackFromVerification(round1);
     const patch2 = await options.produceRound2Patch(spec, feedback);
     writeFileMap(sandbox, patch2);
-    const round2 = spec.verify(sandbox);
+    const round2 = await spec.verify(sandbox, options.signal);
 
     const r1PassedIds = new Set(round1.checks.filter((c) => c.passed).map((c) => c.id));
     const regressedChecks = round2.checks

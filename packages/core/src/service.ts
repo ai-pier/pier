@@ -65,7 +65,7 @@ import {
   type ResolveNativeSessionParams,
 } from './service-resolve.ts';
 import { assertAdapterSupportsDisallowedTools, normalizeReplySettings } from './tool-policy.ts';
-import { assertNativeServiceTierAllowed } from './service-settings-validation.ts';
+import { assertNativeReplySettingsAllowed } from './service-settings-validation.ts';
 
 export interface PierServiceOptions {
   ownership?: SessionOwnershipStore;
@@ -1021,7 +1021,7 @@ export class PierService {
       !adapter.supportedWireApis?.length
     )
       throw new PierError('provider_unavailable', '当前运行时暂不支持切换代理模型通道。', 409);
-    await assertNativeServiceTierAllowed({
+    await assertNativeReplySettingsAllowed({
       adapter,
       kind: 'create',
       settings: normalizedSettings,
@@ -1122,7 +1122,7 @@ export class PierService {
     assertAdapterSupportsDisallowedTools(adapter, normalizedSettings);
     if (adapter.forkRequiresPrompt && !text?.trim() && !images?.length)
       throw new PierError('fork_prompt_required', '当前运行时 Fork 会话时需要提供首条消息。', 400);
-    await assertNativeServiceTierAllowed({
+    await assertNativeReplySettingsAllowed({
       adapter,
       kind: 'fork',
       settings: normalizedSettings,
@@ -1201,7 +1201,7 @@ export class PierService {
       );
     }
     if (!delivery) {
-      await assertNativeServiceTierAllowed({
+      await assertNativeReplySettingsAllowed({
         adapter,
         kind: 'send',
         settings: normalizedSettings,

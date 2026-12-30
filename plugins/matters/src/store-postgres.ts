@@ -76,6 +76,7 @@ import {
   countRecentPairSentCallsPostgres,
   createExternalCoordinatorPostgres,
   deleteExternalCoordinatorPostgres,
+  getDirectoryCallByRequestIdPostgres,
   getExternalCoordinatorPostgres,
   listDirectoryCallsPostgres,
   listExternalCoordinatorsPostgres,
@@ -1067,6 +1068,11 @@ export class PostgresMattersStore
   async recordDirectoryCall(input: RecordDirectoryCallInput): Promise<DirectoryCallAudit> {
     this.ensureOpen();
     return recordDirectoryCallPostgres(this.db, this.tables, input);
+  }
+
+  async getDirectoryCallByRequestId(requestId: string): Promise<DirectoryCallAudit | undefined> {
+    this.ensureOpen();
+    return getDirectoryCallByRequestIdPostgres(this.db, this.tables, requestId);
   }
 
   async listDirectoryCalls(filter?: ListDirectoryCallsFilter): Promise<DirectoryCallAudit[]> {

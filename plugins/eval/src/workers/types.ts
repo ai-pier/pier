@@ -44,7 +44,10 @@ export interface WorkerSandboxSpec {
   initialFiles: WorkerSandboxFileMap;
   /** Reference clean patch applied during deterministic dry-run. */
   goldenPatch: WorkerSandboxFileMap;
-  verify(ctx: SandboxExecutionContext): WorkerVerificationResult;
+  verify(
+    ctx: SandboxExecutionContext,
+    signal?: AbortSignal,
+  ): WorkerVerificationResult | Promise<WorkerVerificationResult>;
 }
 
 export function checksToAssertions(checks: readonly WorkerCheckItem[]): EvalAssertionResult[] {

@@ -56,6 +56,7 @@ export function ensureDirectoryTablesSqlite(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_matter_dir_calls_dir_created ON matter_directory_calls(directory_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_matter_dir_calls_pair_created ON matter_directory_calls(from_session_id, target_session_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_matter_dir_calls_request_id ON matter_directory_calls(request_id);
   `);
 }
 
@@ -190,6 +191,21 @@ export function recordDirectoryCallSqlite(
       createdAt,
     ) as DirectoryCallRow;
   return mapDirectoryCall(row);
+}
+
+export function getDirectoryCallByRequestIdSqlite(
+  db: DatabaseSync,
+  requestId: string,
+): DirectoryCallAudit | undefined {
+  const row = db
+    .prepare(
+      `SELECT * FROM matter_directory_calls
+       WHERE request_id = ?
+       ORDER BY CASE WHEN status = 'sent' THEN 0 ELSE 1 END, created_at ASC, rowid ASC
+       LIMIT 1`,
+    )
+    .get(requestId) as DirectoryCallRow | undefined;
+  return row ? mapDirectoryCall(row) : undefined;
 }
 
 export function listDirectoryCallsSqlite(

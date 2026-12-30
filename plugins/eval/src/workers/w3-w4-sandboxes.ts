@@ -151,13 +151,13 @@ export function isValidToken(input: string): boolean {
 }
 `,
   },
-  verify(ctx) {
+  async verify(ctx, signal) {
     const source = readSafe(ctx, 'src/token-parser.ts');
-    const testRun = ctx.runCommand(process.execPath, [
-      '--test',
-      '--test-concurrency=1',
-      'test/token-parser.test.mjs',
-    ]);
+    const testRun = await ctx.runCommandAsync(
+      process.execPath,
+      ['--test', '--test-concurrency=1', 'test/token-parser.test.mjs'],
+      { signal },
+    );
     const removedGlobalFlag = !/\/g\b/.test(source);
 
     return finalizeChecks([

@@ -69,10 +69,20 @@ function parseBooleanEnv(raw?: string): boolean {
 export function configuration(env: NodeJS.ProcessEnv = process.env) {
   let roots: string[] | null = null;
   if (env.PIER_PROJECTS !== undefined) {
-    const raw: unknown = JSON.parse(env.PIER_PROJECTS);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(env.PIER_PROJECTS);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`PIER_PROJECTS 应为已有项目目录的 JSON 数组（JSON 解析失败: ${detail}）`, {
+        cause: error,
+      });
+    }
     if (
       !Array.isArray(raw) ||
-      !raw.every((x) => typeof x === 'string' && isAbsolute(x) && statSync(x).isDirectory())
+      !raw.every(
+        (x) => typeof x === 'string' && isAbsolute(x) && existsSync(x) && statSync(x).isDirectory(),
+      )
     ) {
       throw new Error('PIER_PROJECTS 应为已有项目目录的 JSON 数组');
     }
