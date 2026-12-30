@@ -212,17 +212,16 @@ export class SqliteEventLive {
           ),
         );
         const removeSubmission = this.db.prepare(
-          'DELETE FROM live_messages WHERE session=? AND request=? AND message=? AND source=?',
+          'DELETE FROM live_messages WHERE session=? AND request=? AND message=? AND at=?',
+        );
+        const recordEnd = this.db.prepare(
+          "INSERT INTO stream_ends(session,request,slot,outcome) VALUES(?,?,?,'completed') ON CONFLICT(session,request,slot) DO NOTHING",
         );
         for (const row of reconciled) {
           if (row.anchor !== 'submission') continue;
-          const result = removeSubmission.run(session, row.turnId, row.item, row.sourceMessageId!);
+          const result = removeSubmission.run(session, row.turnId, row.item, row.at);
           if (result.changes) {
-            this.db
-              .prepare(
-                "INSERT INTO stream_ends(session,request,slot,outcome) VALUES(?,?,?,'completed')",
-              )
-              .run(session, row.turnId, messageSlot(row.item));
+            recordEnd.run(session, row.turnId, messageSlot(row.item));
           }
           removed += Number(result.changes);
         }

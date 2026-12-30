@@ -449,12 +449,14 @@ export abstract class PostgresEventLiveStorage {
           if (row.anchor !== 'submission') continue;
           const res = await tx.query(
             `DELETE FROM ${this.tables.liveMessages}
-                    WHERE session = $1 AND request = $2 AND message = $3 AND source = $4`,
-            [session, row.turnId, row.item, row.sourceMessageId!],
+                    WHERE session = $1 AND request = $2 AND message = $3 AND at = $4`,
+            [session, row.turnId, row.item, row.at],
           );
           if (res.rowCount) {
             await tx.query(
-              `INSERT INTO ${this.tables.streamEnds}(session,request,slot,outcome) VALUES($1,$2,$3,'completed')`,
+              `INSERT INTO ${this.tables.streamEnds}(session,request,slot,outcome)
+               VALUES($1,$2,$3,'completed')
+               ON CONFLICT(session,request,slot) DO NOTHING`,
               [session, row.turnId, messageSlot(row.item)],
             );
           }
