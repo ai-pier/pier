@@ -265,6 +265,8 @@ export interface PierWorkspaceViewContext {
   theme: 'light' | 'dark';
   isActive: boolean;
   selectSession(id: string, options?: PierWorkspaceViewSelectSessionOptions): void;
+  /** Open an existing session in the unified side-pane preview drawer without switching the main workspace view. */
+  previewSession?(sessionId: string): void;
   openSidePaneTab(tabId: string): void;
   navigateView(viewId: string): void;
   /** Open the host extension management view without hardcoding a URL. */

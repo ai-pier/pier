@@ -3,6 +3,7 @@ import { distillInput } from '../tools-handover.ts';
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { executeCoordinatorHandover } from '../handover.ts';
+import { assertSessionGroupable } from '../session-protection.ts';
 import { handoverCoordinatorRequestSchema } from '../handover-types.ts';
 import type { MatterRouteContext } from './context.ts';
 import { matterIdParams } from './schemas.ts';
@@ -81,6 +82,7 @@ export function registerHandoverRoute(
         );
       }
       const { matterId } = req.params;
+      await assertSessionGroupable(host, parsed.data.toSessionId);
       const matter = await store.requireMatter(matterId);
       await assertMatterAccess(req, 'write', matter);
 

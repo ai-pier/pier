@@ -83,4 +83,10 @@ export const bundledPluginDisplay = {
     zh: '总览收件箱 · 主控回复分诊队列、优先级过滤规则、AI 统筹与双向同步，默认不开启按需安装。',
     en: 'Coordinator Inbox · Matter-lead reply triage queue, priority filter rules, AI sorting and bidirectional sync; off by default, installed on demand.',
   },
+  captain: {
+    name: 'Captain',
+    icon: 'compass',
+    zh: '船长模式 · 前台单入口对话与后台事项真隔离、静态首轮定基、超薄路由与外置待拍板，默认不开启按需安装。',
+    en: 'Captain Mode · Single-entry conversation with Matters isolation, static first-turn role pointer, ultra-thin routing and externalized decision inbox; off by default, installed on demand.',
+  },
 } as const;

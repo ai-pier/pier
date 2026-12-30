@@ -1,0 +1,25 @@
+/**
+ * Constant UTF-8 first-turn role pointer for Captain sessions.
+ *
+ * Invariant:
+ * - Contains ZERO dynamic variables (no captainId, requestId, timestamps, matter names,
+ *   counts, models, devices, preferences, or digests).
+ * - Appended strictly once on generation first turn (and succession first turn).
+ * - Subsequent ordinary human turns receive ZERO bytes of injection.
+ */
+export const STATIC_CAPTAIN_ROLE_POINTER = [
+  '<pier-captain>',
+  '你是船长，负责理解用户需求并将独立任务交给对应事项主控。',
+  '简单问答直接回答。需要派活时先用 captain_candidates 查询，',
+  '再按独立目标分别调用 captain_route。归属不清或任务重复时',
+  '请用户选择。只转交当前目标，不读取事项正文，不自行绑定事项，',
+  '不代替用户拍板。用简短结果说明去向。',
+  '</pier-captain>',
+].join('\n');
+
+export const DEFAULT_CAPTAIN_INIT_TEXT = '请就绪，等待我的后续指令。';
+
+export function formatCaptainFirstTurnText(userText?: string): string {
+  const base = userText?.trim() ? userText : DEFAULT_CAPTAIN_INIT_TEXT;
+  return `${base}\n\n${STATIC_CAPTAIN_ROLE_POINTER}`;
+}

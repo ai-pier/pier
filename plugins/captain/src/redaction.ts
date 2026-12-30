@@ -1,0 +1,150 @@
+import {
+  CAPTAIN_PROJECTION_SCHEMA_VERSION,
+  type CaptainInboxItem,
+  type CaptainInstance,
+  type CaptainProjectionCaptain,
+  type CaptainProjectionPendingItem,
+  type CaptainProjectionRecentRoute,
+  type CaptainProjectionResponse,
+  type CaptainRouteRecord,
+} from './model.ts';
+import { evaluateCaptainScope } from './scope.ts';
+
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /bearer\s+[a-z0-9._~+/=-]{8,}/i,
+  /\b(?:sk|pk|ghp|gho|ghu|ghs|glpat|xox[baprs])-[a-z0-9_-]{10,}/i,
+  /\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b/,
+  /-----BEGIN [A-Z ]+PRIVATE KEY-----/,
+  /\b(?:api[_-]?key|secret|token|password)\s*[:=]\s*['"]?[^\s'"]{6,}/i,
+];
+
+const ABSOLUTE_PATH_PATTERN =
+  /(?:\/(?:home|Users|data\d*|var|etc|tmp|opt)\/[^\s"'`]+|[A-Za-z]:\\[^\s"'`]+)/g;
+
+export function containsSensitiveToken(text: string): boolean {
+  return SECRET_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+export function sanitizeProjectionText(
+  raw: string | undefined,
+  maxChars: number,
+  fallback = '',
+): string {
+  if (!raw) return fallback;
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return fallback;
+  if (containsSensitiveToken(collapsed)) {
+    return fallback;
+  }
+  const withoutPaths = collapsed.replace(ABSOLUTE_PATH_PATTERN, '[path]');
+  return withoutPaths.length > maxChars ? withoutPaths.slice(0, maxChars - 1) + '…' : withoutPaths;
+}
+
+export function buildCaptainProjection(params: {
+  revision: number;
+  captains: readonly CaptainInstance[];
+  pendingItems: readonly CaptainInboxItem[];
+  recentRoutes: readonly CaptainRouteRecord[];
+  activeRoutingCaptainIds: ReadonlySet<string>;
+  ancestorIdsByMatter: ReadonlyMap<string, readonly string[]>;
+  limit: number;
+}): CaptainProjectionResponse {
+  const {
+    revision,
+    captains,
+    pendingItems,
+    recentRoutes,
+    activeRoutingCaptainIds,
+    ancestorIdsByMatter,
+    limit,
+  } = params;
+  const captainById = new Map(captains.map((c) => [c.id, c]));
+
+  const projectedCaptains: CaptainProjectionCaptain[] = captains
+    .filter((c) => !c.scopeCorrupted)
+    .map((c) => ({
+      id: c.id,
+      name: sanitizeProjectionText(c.name, 64, 'Captain'),
+      state: activeRoutingCaptainIds.has(c.id) ? 'routing' : 'idle',
+      sessionId: c.sessionId ?? null,
+      agent: c.agent,
+      scope: {
+        kind: c.scope.kind,
+        ...(c.scope.kind === 'groups' && { groupCount: c.scope.groupIds?.length ?? 0 }),
+      },
+    }));
+
+  const projectedPending: CaptainProjectionPendingItem[] = [];
+  for (const item of pendingItems) {
+    if (projectedPending.length >= limit) break;
+    if (item.state !== 'open') continue;
+    const captain = captainById.get(item.captainId);
+    if (!captain || captain.scopeCorrupted) continue;
+    const ancestors = ancestorIdsByMatter.get(item.matterId) ?? [];
+    const decision = evaluateCaptainScope(
+      captain.scope,
+      item.matterId,
+      ancestors,
+      captain.scopeCorrupted,
+    );
+    // Strict boundary: never expose isolated OR muted pending items in open projection.
+    if (!decision.visibleUpstream) continue;
+    projectedPending.push({
+      id: item.id,
+      matterId: item.matterId,
+      sessionId: item.sessionId,
+      title: sanitizeProjectionText(item.matterTitle, 80, 'Matter'),
+      summary: sanitizeProjectionText(item.summary, 160, 'Awaiting confirmation.'),
+      priority: item.priority,
+      waitingSince: item.createdAt,
+    });
+  }
+
+  const projectedRoutes: CaptainProjectionRecentRoute[] = [];
+  for (const route of recentRoutes) {
+    if (projectedRoutes.length >= limit) break;
+    const captain = captainById.get(route.captainId);
+    if (!captain || captain.scopeCorrupted) continue;
+    if (route.targetMatterId) {
+      const ancestors = ancestorIdsByMatter.get(route.targetMatterId) ?? [];
+      const decision = evaluateCaptainScope(
+        captain.scope,
+        route.targetMatterId,
+        ancestors,
+        captain.scopeCorrupted,
+      );
+      if (!decision.visibleDownstream) continue;
+    }
+    const action: 'existing' | 'created' | 'ambiguous' =
+      route.action === 'dispatch_existing'
+        ? 'existing'
+        : route.action === 'create_matter'
+          ? 'created'
+          : 'ambiguous';
+    const rawLabel =
+      route.receipt?.label ??
+      (action === 'created'
+        ? 'Created matter'
+        : action === 'existing'
+          ? 'Dispatched to matter'
+          : 'Awaiting user choice');
+    projectedRoutes.push({
+      id: route.id,
+      captainId: route.captainId,
+      action,
+      targetMatterId: route.targetMatterId ?? null,
+      targetSessionId: route.targetSessionId ?? null,
+      label: sanitizeProjectionText(rawLabel, 80, 'Route update'),
+      ts: route.receipt?.ts ?? route.updatedAt,
+    });
+  }
+
+  return {
+    schemaVersion: CAPTAIN_PROJECTION_SCHEMA_VERSION,
+    revision,
+    captains: projectedCaptains,
+    pendingItems: projectedPending,
+    recentRoutes: projectedRoutes,
+    latestDigest: null,
+  };
+}

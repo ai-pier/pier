@@ -22,6 +22,8 @@ import type { MattersStoreLike } from './store-types.ts';
 import { createMatterRouteContext } from './routes/context.ts';
 import { registerMatterRoutes } from './routes/matters.ts';
 import { registerBootstrapRoute } from './routes/bootstrap.ts';
+import { registerRoutingEvidenceRoute } from './routes/routing-evidence.ts';
+import { isSessionGroupProtected } from './session-protection.ts';
 import { registerSettingsRoutes } from './routes/settings.ts';
 import { registerSessionRoutes } from './routes/sessions.ts';
 import { registerDelegationRoutes } from './routes/delegations.ts';
@@ -410,6 +412,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       unsubscribes.push(
         host.onSessionCreated(async (info) => {
           const { sessionId, requestId, agent, pluginData, cwd, deviceId } = info;
+          if (await isSessionGroupProtected(host, sessionId)) return;
           const matterContext = readMatterContext(pluginData);
           if (!matterContext) {
             if (
@@ -508,7 +511,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           registerGroupingRoutes(api, context, grouping);
           registerSettingsRoutes(api, context);
           registerMatterRoutes(api, context);
-          registerBootstrapRoute(api, context);
+          registerRoutingEvidenceRoute(api, context);
+          registerBootstrapRoute(api, context, options.worktreeBase);
           registerSessionRoutes(api, context);
           registerDelegationRoutes(api, context);
           registerDispatchRoute(api, context, options.worktreeBase);
@@ -522,9 +526,11 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           allowUserPrincipals: true,
           allowRequestAs: [
             { method: 'GET', path: '/matters' },
+            { method: 'GET', path: '/matters/routing-evidence' },
             { method: 'GET', path: '/matters/:matterId' },
             { method: 'GET', path: '/matters/sessions/:sessionId/role' },
             { method: 'GET', path: '/matters/sessions/:sessionId/context' },
+            { method: 'POST', path: '/matters/bootstrap' },
             { method: 'POST', path: '/matters/dispatch' },
             { method: 'POST', path: '/matters/delegations/:delegationId/resolve' },
           ],

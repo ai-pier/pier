@@ -159,7 +159,63 @@ export function pluginServer(
               );
             },
             onEvent(listener) {
-              return subscriptions.track(host.onEvent(listener));
+              return subscriptions.track(
+                host.onEvent((event, meta) => {
+                  if (!event.sessionId || !bindings.hasOtherSessionProtectionProviders(id)) {
+                    listener(event, meta);
+                    return;
+                  }
+                  void bindings
+                    .readSessionProtection(event.sessionId, { excludePluginId: id })
+                    .then((protection) => {
+                      if (!protection.preventAutomaticCapture) {
+                        listener(event, meta);
+                      }
+                    })
+                    .catch((err) => {
+                      api.log.warn(
+                        {
+                          pluginId: id,
+                          sessionId: event.sessionId,
+                          error: err instanceof Error ? err.message : String(err),
+                        },
+                        'pier.plugin.event_protection_check_failed',
+                      );
+                    });
+                }),
+              );
+            },
+            watchEvents(options, consume) {
+              return subscriptions.track(
+                host.watchEvents(options, async (batch) => {
+                  if (!batch.events.length || !bindings.hasOtherSessionProtectionProviders(id)) {
+                    await consume(batch);
+                    return;
+                  }
+                  const filtered = [];
+                  for (const event of batch.events) {
+                    if (!event.sessionId) {
+                      filtered.push(event);
+                      continue;
+                    }
+                    const protection = await bindings.readSessionProtection(event.sessionId, {
+                      excludePluginId: id,
+                    });
+                    if (!protection.preventAutomaticCapture) {
+                      filtered.push(event);
+                    }
+                  }
+                  if (filtered.length > 0 || batch.reset) {
+                    await consume({ ...batch, events: filtered });
+                  }
+                }),
+              );
+            },
+            registerSessionProtectionProvider(provider) {
+              return subscriptions.track(bindings.registerSessionProtectionProvider(id, provider));
+            },
+            readSessionProtection(sessionId) {
+              return bindings.readSessionProtection(sessionId);
             },
             onHumanSend(listener) {
               return subscriptions.track(host.onHumanSend(listener));

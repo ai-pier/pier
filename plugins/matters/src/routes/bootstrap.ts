@@ -13,6 +13,7 @@ import {
   formatCompactCoordinatorHint,
   matterLimits,
   matterMemoryKeyPattern,
+  worktreePolicies,
   type BootstrapMatterInput,
   type BootstrapMatterMemoryInput,
   type BootstrapMatterResult,
@@ -21,6 +22,8 @@ import {
   type UpsertMatterMemoryInput,
 } from '../model.ts';
 import { buildCoordinatorColdStartPrompt, coldStartLocales } from '../cold-start.ts';
+import { prepareBootstrapWorktree } from '../bootstrap-worktree.ts';
+import { assertSessionGroupable } from '../session-protection.ts';
 import { emitMemoryUpserted } from '../events.ts';
 import {
   localizeText,
@@ -162,6 +165,7 @@ export function registerBootstrapRoute(
     resolveCreationOwner,
     resolvePierMcp,
   }: MatterRouteContext,
+  worktreeBase?: string,
 ) {
   api.post<{ Body: BootstrapMatterInput }>(
     '/matters/bootstrap',
@@ -197,6 +201,9 @@ export function registerBootstrapRoute(
             },
             pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
             requestId: { type: 'string', format: 'uuid' },
+            worktree: { type: 'string', enum: [...worktreePolicies] },
+            branch: { type: 'string', minLength: 1, maxLength: 120 },
+            baseBranch: { type: 'string', minLength: 1, maxLength: 120 },
             initialMemory: {
               type: 'object',
               additionalProperties: false,
@@ -266,12 +273,42 @@ export function registerBootstrapRoute(
         effort,
         settings: rawSettings,
         pierMcp,
-        requestId = randomUUID(),
+        requestId: explicitRequestId,
+        worktree: requestedWorktree,
+        branch: requestedBranch,
+        baseBranch: requestedBaseBranch,
         initialMemory,
         initialMemories,
       } = req.body;
+      const requestId = explicitRequestId ?? randomUUID();
       if (!title.trim()) {
         throw new PierError('invalid_request', '事项标题不能为空。', 400);
+      }
+
+      if (explicitRequestId && store.getBootstrapOperation) {
+        const existingOp = await store.getBootstrapOperation(explicitRequestId);
+        if (existingOp) {
+          const existingMatter = await store.getMatter(existingOp.matterId);
+          if (existingMatter) {
+            await assertMatterAccess(req, 'read', existingMatter);
+            const binding = existingOp.coordinatorSessionId
+              ? await store.getBinding(existingOp.coordinatorSessionId, existingMatter.id)
+              : undefined;
+            const recorded = await host.readOperation(explicitRequestId);
+            return {
+              matter: existingMatter,
+              ...(existingOp.coordinatorSessionId && {
+                coordinatorSessionId: existingOp.coordinatorSessionId,
+              }),
+              ...(binding && { binding }),
+              ...(recorded?.receipt && { receipt: recorded.receipt }),
+              ...(existingOp.worktree && {
+                worktree: existingOp.worktree,
+                worktreeManaged: existingOp.worktree.managed === true,
+              }),
+            };
+          }
+        }
       }
 
       let template: MatterStarterTemplate | undefined;
@@ -337,6 +374,7 @@ export function registerBootstrapRoute(
       });
 
       if (coordinatorId) {
+        await assertSessionGroupable(host, coordinatorId);
         if (principal?.role === 'user') {
           const allowed = await host.authorizeSession(req, 'reply', coordinatorId);
           if (!allowed) {
@@ -424,6 +462,10 @@ export function registerBootstrapRoute(
         policy: effectivePolicy,
         contextPacks,
       });
+      await store.upsertBootstrapOperation?.({
+        requestId,
+        matterId: matter.id,
+      });
       const writtenMemories: MatterMemoryEntry[] = [];
       try {
         if (normalizedMemories.length > 0) {
@@ -465,6 +507,31 @@ export function registerBootstrapRoute(
           };
         }
         if (wantsLaunch && launchTarget) {
+          let effectiveCwd = launchTarget.cwd;
+          let worktreeInfo: import('../worktree.ts').WorktreeInfo | undefined;
+          let worktreeManaged: boolean | undefined;
+          if (requestedWorktree !== undefined) {
+            const prepared = await prepareBootstrapWorktree({
+              host,
+              requestId,
+              cwd: launchTarget.cwd,
+              title,
+              deviceId: launchTarget.deviceId,
+              permissionMode: launchTarget.settings?.permissionMode,
+              worktree: requestedWorktree,
+              branch: requestedBranch,
+              baseBranch: requestedBaseBranch,
+              worktreeBase,
+            });
+            effectiveCwd = prepared.cwd;
+            worktreeInfo = prepared.worktree;
+            worktreeManaged = prepared.worktreeManaged;
+            await store.upsertBootstrapOperation?.({
+              requestId,
+              matterId: matter.id,
+              worktree: worktreeInfo,
+            });
+          }
           const effectivePrompt = trimmedPrompt
             ? trimmedPrompt
             : template
@@ -472,12 +539,12 @@ export function registerBootstrapRoute(
               : buildCoordinatorColdStartPrompt({
                   title,
                   summary: effectiveSummary,
-                  cwd: launchTarget.cwd,
+                  cwd: effectiveCwd,
                   locale,
                 });
           const receipt = await host.createSession({
             agent: launchTarget.agent,
-            cwd: launchTarget.cwd,
+            cwd: effectiveCwd,
             ...(launchTarget.deviceId && { deviceId: launchTarget.deviceId }),
             text: effectivePrompt,
             requestId,
@@ -502,6 +569,12 @@ export function registerBootstrapRoute(
                 contextMode: 'collaborate',
               })))
             : undefined;
+          await store.upsertBootstrapOperation?.({
+            requestId,
+            matterId: matter.id,
+            ...(createdSessionId && { coordinatorSessionId: createdSessionId }),
+            ...(worktreeInfo && { worktree: worktreeInfo }),
+          });
           host.notifyWorkspaceChange();
           return {
             matter: await store.requireMatter(matter.id),
@@ -510,6 +583,8 @@ export function registerBootstrapRoute(
             ...(binding && { binding }),
             ...memoryFields,
             receipt,
+            ...(worktreeInfo && { worktree: worktreeInfo }),
+            ...(worktreeManaged !== undefined && { worktreeManaged }),
             ...(hintAddon && { coordinatorHint: hintAddon }),
           };
         }

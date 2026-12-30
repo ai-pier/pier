@@ -32,6 +32,11 @@ import {
   type CallbackBatch,
 } from './callback-state.ts';
 import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
+import {
+  ensureBootstrapOpsTableSqlite,
+  getBootstrapOperationSqlite,
+  upsertBootstrapOperationSqlite,
+} from './store-bootstrap-ops.ts';
 import type {
   AtomicAssignSessionResult,
   DelegationRow,
@@ -674,6 +679,7 @@ export class MattersStore {
     )`);
     ensureDirectoryTablesSqlite(this.db);
     ensureGlobalMemoryTablesSqlite(this.db);
+    ensureBootstrapOpsTableSqlite(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
       .run('grant_signing_key', randomBytes(32).toString('base64url'));
@@ -3121,5 +3127,18 @@ export class MattersStore {
 
   loadSettlementInputsForSessions(sessionIds: readonly string[]) {
     return loadSettlementInputsSqlite(this.db, sessionIds);
+  }
+
+  getBootstrapOperation(requestId: string) {
+    return getBootstrapOperationSqlite(this.db, requestId);
+  }
+
+  upsertBootstrapOperation(input: {
+    requestId: string;
+    matterId: string;
+    coordinatorSessionId?: string;
+    worktree?: import('./worktree.ts').WorktreeInfo;
+  }) {
+    return upsertBootstrapOperationSqlite(this.db, input);
   }
 }

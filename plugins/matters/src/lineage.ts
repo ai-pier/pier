@@ -2,6 +2,7 @@ import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { SessionCreatedInfo } from '@ai-pier/core/plugin';
 import type { MattersStoreLike } from './store-types.ts';
 import { isPilotCoordinator } from './coordinator.ts';
+import { isSessionGroupProtected } from './session-protection.ts';
 
 export interface LineageWake {
   scheduleFlush(supervisorSessionId: string): void;
@@ -122,6 +123,14 @@ export async function inheritSessionLineage(
   }
 
   const contextMode = sourceBinding.contextMode;
+  if (await isSessionGroupProtected(host, newSessionId)) {
+    return {
+      inherited: false,
+      replayed: false,
+      supervisorDelegations: 0,
+      childDelegations: 0,
+    };
+  }
   let role: 'coordinator' | 'member';
   let handoverSupervisorDelegations = 0;
   if (sourceBinding.role === 'coordinator') {

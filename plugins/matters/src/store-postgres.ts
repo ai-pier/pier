@@ -19,6 +19,10 @@ import type { IntakePlacement, ProgressCommit, ProgressCheckpoint } from './stor
 import type { MatterIntakeRecord } from './model.ts';
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
+import {
+  getBootstrapOperationPostgres,
+  upsertBootstrapOperationPostgres,
+} from './store-bootstrap-ops.ts';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
@@ -1328,5 +1332,20 @@ export class PostgresMattersStore
       this.callbackReleases.committed(supervisor);
     }
     return result;
+  }
+
+  async getBootstrapOperation(requestId: string) {
+    this.ensureOpen();
+    return getBootstrapOperationPostgres(this.db, requestId);
+  }
+
+  async upsertBootstrapOperation(input: {
+    requestId: string;
+    matterId: string;
+    coordinatorSessionId?: string;
+    worktree?: import('./worktree.ts').WorktreeInfo;
+  }) {
+    this.ensureOpen();
+    return upsertBootstrapOperationPostgres(this.db, input);
   }
 }

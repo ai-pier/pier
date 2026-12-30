@@ -157,6 +157,13 @@ export interface PierPluginSummary extends Pick<
   };
   web?: PierPluginWebSummary;
 }
+export interface SessionAutomationProtection {
+  preventGrouping: boolean;
+  preventAutomaticCapture: boolean;
+}
+export type SessionProtectionProvider = (
+  sessionId: string,
+) => SessionAutomationProtection | undefined | Promise<SessionAutomationProtection | undefined>;
 export type PluginSessionTopologyProvider = (
   ctx?: PluginCapabilityReadContext,
 ) =>
@@ -417,6 +424,10 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
   readSessionTopology?(
     options?: import('./capabilities.ts').PluginCapabilityReadOptions,
   ): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  /** Register a generic read-only session automation protection provider (prevents grouping and/or cross-plugin automatic capture). */
+  registerSessionProtectionProvider?(provider: SessionProtectionProvider): () => void;
+  /** Read merged session automation protection flags across all registered providers. */
+  readSessionProtection?(sessionId: string): Promise<SessionAutomationProtection>;
   /** Register a generic retired-session target redirect resolver for non-human traffic. */
   registerSessionTargetResolver?(resolver: SessionTargetResolver): void;
   /** Resolve the active target session across any registered redirect chain (cycle-safe, max 8 hops). */

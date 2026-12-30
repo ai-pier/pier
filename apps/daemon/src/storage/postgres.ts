@@ -256,11 +256,21 @@ class SingleExecutorPgRunner implements PgRunner {
     this.executor = executor;
   }
 
-  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+  async query<TRow extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
     params?: readonly unknown[],
   ): Promise<SqlQueryResult<TRow>> {
-    return this.executor.query<TRow>(sql, params);
+    const previous = this.txTail;
+    let releaseQueue!: () => void;
+    this.txTail = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    await previous;
+    try {
+      return await this.executor.query<TRow>(sql, params);
+    } finally {
+      releaseQueue();
+    }
   }
 
   async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {

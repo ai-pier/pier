@@ -72,6 +72,7 @@ export function createPluginBindings({
   attentionProviders,
   attentionFilters,
   sessionTopologyProviders,
+  sessionProtectionProviders,
   registry,
   successionRegistry,
   archiveScopeForPrincipal,
@@ -509,6 +510,44 @@ export function createPluginBindings({
     registerSessionTopologyProvider(pluginId, provider) {
       return capabilityProviders.registerSessionTopologyProvider(pluginId, provider);
     },
+    registerSessionProtectionProvider(pluginId, provider) {
+      const entry = { pluginId, provider };
+      sessionProtectionProviders.push(entry);
+      return () => {
+        const index = sessionProtectionProviders.indexOf(entry);
+        if (index >= 0) sessionProtectionProviders.splice(index, 1);
+      };
+    },
+    hasOtherSessionProtectionProviders(pluginId) {
+      return sessionProtectionProviders.some((entry) => entry.pluginId !== pluginId);
+    },
+    async readSessionProtection(sessionId, options) {
+      let preventGrouping = false;
+      let preventAutomaticCapture = false;
+      for (const entry of [...sessionProtectionProviders]) {
+        if (options?.excludePluginId && entry.pluginId === options.excludePluginId) continue;
+        try {
+          const result = await entry.provider(sessionId);
+          if (result?.preventGrouping) preventGrouping = true;
+          if (result?.preventAutomaticCapture) preventAutomaticCapture = true;
+          if (preventGrouping && preventAutomaticCapture) break;
+        } catch (err) {
+          app.log.warn(
+            {
+              pluginId: entry.pluginId,
+              sessionId,
+              error: err instanceof Error ? err.message : String(err),
+            },
+            'pier.plugin.session_protection_failed',
+          );
+          // Fail-closed when a protection provider errors so protected sessions are not accidentally captured or grouped.
+          preventGrouping = true;
+          preventAutomaticCapture = true;
+          break;
+        }
+      }
+      return { preventGrouping, preventAutomaticCapture };
+    },
     async readSessionTopology(options) {
       return (await capabilityProviders.readSessionTopologyOverview(options)).items;
     },
@@ -614,6 +653,11 @@ export function createPluginBindings({
         for (let i = attentionFilters.length - 1; i >= 0; i--) {
           if (attentionFilters[i].pluginId === pluginId) {
             attentionFilters.splice(i, 1);
+          }
+        }
+        for (let i = sessionProtectionProviders.length - 1; i >= 0; i--) {
+          if (sessionProtectionProviders[i].pluginId === pluginId) {
+            sessionProtectionProviders.splice(i, 1);
           }
         }
         capabilityProviders.unregisterPlugin(pluginId);

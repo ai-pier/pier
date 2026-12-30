@@ -1,0 +1,235 @@
+import type { Agent, Receipt } from '@ai-pier/core';
+import type {
+  CaptainChoiceRecord,
+  CaptainInboxItem,
+  CaptainInboxState,
+  CaptainInstance,
+  CaptainPolicyEntry,
+  CaptainProjectionResponse,
+  CaptainRouteRecord,
+  CaptainScope,
+  CaptainStatusResponse,
+} from './model.ts';
+
+export interface CaptainRequester {
+  request<T>(path: string, init?: RequestInit): Promise<T>;
+}
+
+export class CaptainClient {
+  private readonly transport: CaptainRequester;
+
+  constructor(transport: CaptainRequester) {
+    this.transport = transport;
+  }
+
+  status(): Promise<CaptainStatusResponse> {
+    return this.transport.request('/api/plugins/captain/status');
+  }
+
+  listCaptains(): Promise<{ captains: CaptainInstance[]; defaultCaptainId?: string }> {
+    return this.transport.request('/api/plugins/captain/captains');
+  }
+
+  startCaptain(input: {
+    id?: string;
+    name?: string;
+    agent?: Agent;
+    provider?: string;
+    model?: string;
+    cwd?: string;
+    prompt?: string;
+    requestId?: string;
+    scope?: CaptainScope;
+  }): Promise<{
+    captain: CaptainInstance;
+    sessionId: string;
+    generation: number;
+    receipt?: Receipt;
+    replayed: boolean;
+  }> {
+    return this.transport.request('/api/plugins/captain/captains/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+  }
+
+  sendMessage(
+    captainId: string,
+    input: { text: string; requestId?: string },
+  ): Promise<{ turnId: string; requestId: string; receipt: Receipt }> {
+    return this.transport.request(
+      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/messages`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  updateCaptain(
+    captainId: string,
+    patch: {
+      name?: string;
+      enabled?: boolean;
+      scope?: CaptainScope;
+      setAsDefault?: boolean;
+    },
+  ): Promise<{ captain: CaptainInstance }> {
+    return this.transport.request(
+      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+    );
+  }
+
+  deleteCaptain(captainId: string): Promise<{ deleted: boolean }> {
+    return this.transport.request(
+      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  updateExclusion(
+    captainId: string,
+    matterId: string,
+    mode: 'mute' | 'unmute' | 'isolate' | 'unisolate',
+  ): Promise<{ captain: CaptainInstance }> {
+    return this.transport.request(
+      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/exclusions`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ matterId, mode }),
+      },
+    );
+  }
+
+  listPolicies(captainId: string): Promise<{ policies: CaptainPolicyEntry[] }> {
+    return this.transport.request(
+      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/policies`,
+    );
+  }
+
+  upsertPolicy(
+    captainId: string,
+    key: string,
+    value: string,
+  ): Promise<{ policy: CaptainPolicyEntry }> {
+    return this.transport.request(
+      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/policies/${encodeURIComponent(key)}`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ value }),
+      },
+    );
+  }
+
+  deletePolicy(captainId: string, key: string): Promise<{ deleted: boolean }> {
+    return this.transport.request(
+      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/policies/${encodeURIComponent(key)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  listRoutes(options?: {
+    captainId?: string;
+    limit?: number;
+  }): Promise<{ routes: CaptainRouteRecord[] }> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    if (options?.limit) qs.set('limit', String(options.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(`/api/plugins/captain/routes${suffix}`);
+  }
+
+  listChoices(options?: {
+    captainId?: string;
+    state?: string;
+  }): Promise<{ choices: CaptainChoiceRecord[] }> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    if (options?.state) qs.set('state', options.state);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(`/api/plugins/captain/choices${suffix}`);
+  }
+
+  resolveChoice(
+    choiceId: string,
+    input: { optionId: string; expectedVersion: number },
+  ): Promise<{ choice: CaptainChoiceRecord }> {
+    return this.transport.request(
+      `/api/plugins/captain/choices/${encodeURIComponent(choiceId)}/resolve`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  listInbox(options?: {
+    captainId?: string;
+    state?: CaptainInboxState;
+    limit?: number;
+  }): Promise<{ items: CaptainInboxItem[] }> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    if (options?.state) qs.set('state', options.state);
+    if (options?.limit) qs.set('limit', String(options.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(`/api/plugins/captain/inbox${suffix}`);
+  }
+
+  replyInbox(
+    itemId: string,
+    input: { text: string; expectedVersion: number; requestId?: string },
+  ): Promise<{ item: CaptainInboxItem; receipt: Receipt }> {
+    return this.transport.request(
+      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/reply`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  snoozeInbox(
+    itemId: string,
+    input: { until?: string; durationMinutes?: number; expectedVersion: number },
+  ): Promise<{ item: CaptainInboxItem }> {
+    return this.transport.request(
+      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/snooze`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  dismissInbox(itemId: string, expectedVersion: number): Promise<{ item: CaptainInboxItem }> {
+    return this.transport.request(
+      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/dismiss`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedVersion }),
+      },
+    );
+  }
+
+  projection(options?: { captainId?: string; limit?: number }): Promise<CaptainProjectionResponse> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    if (options?.limit) qs.set('limit', String(options.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(`/api/plugins/captain/projection${suffix}`);
+  }
+}

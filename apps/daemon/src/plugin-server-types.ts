@@ -50,6 +50,8 @@ import type {
   PluginWebSocketOptions,
   PluginWorkspaceRole,
   SessionCreationHook,
+  SessionAutomationProtection,
+  SessionProtectionProvider,
   SessionHealthProvider,
   SessionHealthSnapshot,
   SessionSuccessionAdapter,
@@ -89,6 +91,8 @@ export type PluginServerHost = Omit<
   | 'listAttention'
   | 'registerSessionTopologyProvider'
   | 'readSessionTopology'
+  | 'registerSessionProtectionProvider'
+  | 'readSessionProtection'
   | 'readSessionTopologyOverview'
   | 'readCapabilityAvailability'
   | 'readCapabilityOverview'
@@ -213,6 +217,15 @@ export interface PluginHostBindings {
   readSessionTopology(
     options?: PluginCapabilityReadOptions,
   ): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  registerSessionProtectionProvider(
+    pluginId: string,
+    provider: SessionProtectionProvider,
+  ): () => void;
+  readSessionProtection(
+    sessionId: string,
+    options?: { excludePluginId?: string },
+  ): Promise<SessionAutomationProtection>;
+  hasOtherSessionProtectionProviders(pluginId: string): boolean;
   readSessionTopologyOverview(
     options?: PluginCapabilityReadOptions,
   ): Promise<SessionTopologyOverview>;
