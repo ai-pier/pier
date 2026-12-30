@@ -293,65 +293,171 @@ export function createPierWebPluginHost(
     const allowed = (id: string) =>
       (!options.allowPlugins || options.allowPlugins.includes(id)) &&
       !options.denyPlugins?.includes(id);
-    async function load(
-      id: string,
-      source: BuiltinWebPlugin | { entryUrl: string; cssUrl?: string; version?: string },
-    ) {
-      if (signal.aborted || !allowed(id)) return;
-      if (registry.pluginIds().includes(id)) {
-        report(id, 'duplicate');
+
+    type RemoteWebSource = {
+      entryUrl: string;
+      cssUrl?: string;
+      entryHash?: string;
+      cssHash?: string;
+      entryBytes?: number;
+      version?: string;
+    };
+
+    const DEFERRED_BUNDLE_BYTES_THRESHOLD = 1_500_000;
+    const MAX_CONCURRENT_IMPORTS = 4;
+
+    function yieldToMain(idle = false): Promise<void> {
+      return new Promise((resolve) => {
+        if (idle && typeof globalThis.requestIdleCallback === 'function') {
+          globalThis.requestIdleCallback(() => resolve(), { timeout: 250 });
+          return;
+        }
+        setTimeout(resolve, 0);
+      });
+    }
+
+    function activeViewTargetsPlugin(id: string): boolean {
+      if (typeof location === 'undefined') return false;
+      const view = new URLSearchParams(location.hash.slice(1)).get('view')?.trim();
+      if (!view) return false;
+      return view === id || view.startsWith(`${id}:`);
+    }
+
+    function formatVersionQuery(hash: string | undefined, version: string | undefined): string {
+      const token = hash ?? version;
+      return token !== undefined ? '?v=' + encodeURIComponent(token) : '';
+    }
+
+    async function loadBuiltin(plugin: BuiltinWebPlugin) {
+      if (signal.aborted || !allowed(plugin.id)) return;
+      if (registry.pluginIds().includes(plugin.id)) {
+        report(plugin.id, 'duplicate');
         return;
       }
-      const { scope, host } = registry.create(id);
-      let phase = 'import';
+      const { scope, host } = registry.create(plugin.id);
       try {
-        let plugin: Pick<BuiltinWebPlugin, 'register'>;
-        if ('register' in source) plugin = source;
-        else {
-          // Only load this plugin's own canonical asset routes from the authenticated discovery.
-          const root = '/api/plugins/' + encodeURIComponent(id) + '/web/';
-          if (
-            !id ||
-            id === '.' ||
-            id === '..' ||
-            source.entryUrl !== root + 'entry.js' ||
-            (source.cssUrl !== undefined && source.cssUrl !== root + 'style.css')
-          ) {
-            throw new Error('Invalid web plugin asset path');
-          }
-          const versionQuery =
-            source.version !== undefined ? '?v=' + encodeURIComponent(source.version) : '';
-          if (source.cssUrl) {
-            const link = document.createElement('link');
-            link.rel = 'stylesheet';
-            link.href = api.baseUrl + source.cssUrl + versionQuery;
-            link.dataset.pierPlugin = id;
-            link.onerror = () => scope.fail('style');
-            scope.own(() => {
-              link.onerror = null;
-              link.remove();
-            });
-            document.head.append(link);
-          }
-          const entryUrl = api.baseUrl + source.entryUrl + versionQuery;
-          plugin = await import(/* @vite-ignore */ entryUrl);
-        }
         if (!scope.active()) return;
-        phase = 'register';
         const dispose = await plugin.register(host);
         if (typeof dispose === 'function') scope.own(dispose);
         if (scope.active()) invalidate();
       } catch {
-        scope.fail(phase);
+        scope.fail('register');
       }
     }
-    for (const plugin of options.builtinPlugins ?? []) await load(plugin.id, plugin);
+
+    async function loadRemoteWave(
+      entries: readonly { id: string; source: RemoteWebSource }[],
+      concurrency: number,
+    ) {
+      if (entries.length === 0 || signal.aborted) return;
+      const prepared = entries.map((entry) => {
+        if (!allowed(entry.id)) return { ...entry, skip: true as const };
+        if (registry.pluginIds().includes(entry.id)) {
+          report(entry.id, 'duplicate');
+          return { ...entry, skip: true as const };
+        }
+        const { scope, host } = registry.create(entry.id);
+        return { ...entry, skip: false as const, scope, host };
+      });
+
+      const imported = new Array<
+        { ok: true; plugin: Pick<BuiltinWebPlugin, 'register'> } | { ok: false } | undefined
+      >(prepared.length);
+
+      let nextIndex = 0;
+      async function importWorker() {
+        while (!signal.aborted) {
+          const idx = nextIndex++;
+          if (idx >= prepared.length) return;
+          const item = prepared[idx];
+          if (item.skip) continue;
+          const { id, source, scope } = item;
+          try {
+            // Only load this plugin's own canonical asset routes from the authenticated discovery.
+            const root = '/api/plugins/' + encodeURIComponent(id) + '/web/';
+            if (
+              !id ||
+              id === '.' ||
+              id === '..' ||
+              source.entryUrl !== root + 'entry.js' ||
+              (source.cssUrl !== undefined && source.cssUrl !== root + 'style.css')
+            ) {
+              throw new Error('Invalid web plugin asset path');
+            }
+            if (source.cssUrl) {
+              const link = document.createElement('link');
+              link.rel = 'stylesheet';
+              link.href =
+                api.baseUrl + source.cssUrl + formatVersionQuery(source.cssHash, source.version);
+              link.dataset.pierPlugin = id;
+              link.onerror = () => scope.fail('style');
+              scope.own(() => {
+                link.onerror = null;
+                link.remove();
+              });
+              document.head.append(link);
+            }
+            const entryUrl =
+              api.baseUrl + source.entryUrl + formatVersionQuery(source.entryHash, source.version);
+            const plugin = (await import(/* @vite-ignore */ entryUrl)) as Pick<
+              BuiltinWebPlugin,
+              'register'
+            >;
+            imported[idx] = { ok: true, plugin };
+          } catch {
+            scope.fail('import');
+            imported[idx] = { ok: false };
+          }
+        }
+      }
+
+      const workerCount = Math.min(concurrency, prepared.length);
+      await Promise.all(Array.from({ length: workerCount }, () => importWorker()));
+      if (signal.aborted) return;
+
+      let lastYield = typeof performance !== 'undefined' ? performance.now() : 0;
+      for (let i = 0; i < prepared.length; i++) {
+        if (signal.aborted) return;
+        const item = prepared[i];
+        const result = imported[i];
+        if (item.skip || !result || !result.ok || !item.scope.active()) continue;
+        try {
+          const dispose = await result.plugin.register(item.host);
+          if (typeof dispose === 'function') item.scope.own(dispose);
+          if (item.scope.active()) invalidate();
+        } catch {
+          item.scope.fail('register');
+        }
+        if (typeof performance !== 'undefined' && performance.now() - lastYield > 16) {
+          await yieldToMain(false);
+          lastYield = performance.now();
+        }
+      }
+    }
+
+    for (const plugin of options.builtinPlugins ?? []) await loadBuiltin(plugin);
     if (signal.aborted) return;
     const plugins = await api.plugins({ signal });
+    if (signal.aborted) return;
+
+    const primaryWave: Array<{ id: string; source: RemoteWebSource }> = [];
+    const deferredWave: Array<{ id: string; source: RemoteWebSource }> = [];
     for (const { id, web, version: pluginVersion } of plugins) {
-      if (signal.aborted) return;
-      if (web) await load(id, { ...web, version: pluginVersion });
+      if (!web) continue;
+      const entry = { id, source: { ...web, version: pluginVersion } };
+      const isOversized =
+        typeof web.entryBytes === 'number' && web.entryBytes > DEFERRED_BUNDLE_BYTES_THRESHOLD;
+      if (isOversized && !activeViewTargetsPlugin(id)) {
+        deferredWave.push(entry);
+      } else {
+        primaryWave.push(entry);
+      }
     }
+
+    await loadRemoteWave(primaryWave, MAX_CONCURRENT_IMPORTS);
+    if (signal.aborted || deferredWave.length === 0) return;
+    await yieldToMain(true);
+    await loadRemoteWave(deferredWave, 2);
   }
 
   function start() {

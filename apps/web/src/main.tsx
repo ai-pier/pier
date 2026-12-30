@@ -79,6 +79,8 @@ function AuthenticatedWorkspace({
     queryKey: ['devices'],
     queryFn: ({ signal }) => api.devices({ signal }),
     refetchInterval: (query) => (query.state.data?.role === 'node' ? 3000 : false),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
   const accessQuery = useQuery({
@@ -123,15 +125,16 @@ function AuthenticatedWorkspace({
     void cache.prefetchQuery({
       queryKey: ['plugins'],
       queryFn: ({ signal }) => api.plugins({ signal }),
+      staleTime: 60_000,
       retry: false,
     });
   }, [api, cache, confirmedNonNode]);
 
-  useEffect(() => {
-    if (accessQuery.data) {
-      seedWorkspaceAccess(api, accessQuery.data);
-    }
-  }, [api, accessQuery.data]);
+  // Seed the shared access gate synchronously before Workspace mounts so
+  // downstream useWorkspaceAccess consumers never fire a duplicate /api/access.
+  if (accessQuery.data) {
+    seedWorkspaceAccess(api, accessQuery.data);
+  }
 
   const identitySettled =
     !authUnauthorized && (roleSettled || (!devicesQuery.isPending && !accessQuery.isPending));

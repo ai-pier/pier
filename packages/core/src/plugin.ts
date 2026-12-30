@@ -151,7 +151,13 @@ export interface PierPluginSummary extends Pick<
     node?: boolean;
     websockets?: boolean;
   };
-  web?: { entryUrl: string; cssUrl?: string };
+  web?: {
+    entryUrl: string;
+    cssUrl?: string;
+    entryHash?: string;
+    cssHash?: string;
+    entryBytes?: number;
+  };
 }
 export type PluginSessionTopologyProvider = (
   ctx?: PluginCapabilityReadContext,

@@ -147,7 +147,7 @@ export function PluginProvider({
           queryKey: ['plugins'],
           queryFn: ({ signal }) => api.plugins({ signal: opts?.signal ?? signal }),
           retry: false,
-          staleTime: 1500,
+          staleTime: 60_000,
         }),
       requestJson: api.requestJson.bind(api),
       readArtifact: api.readArtifact.bind(api),
@@ -159,12 +159,16 @@ export function PluginProvider({
     enabled,
     queryKey: ['devices'],
     queryFn: ({ signal }) => api.devices({ signal }),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
   const runtimes = useQuery({
     enabled,
     queryKey: ['runtimes', ''],
     queryFn: ({ signal }) => api.runtimes({ signal }),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
   const getState = useMemo(

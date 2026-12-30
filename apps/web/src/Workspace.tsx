@@ -119,6 +119,8 @@ export function Workspace({
   const providersQuery = useQuery({
     queryKey: ['providers'],
     queryFn: ({ signal }) => api.providers({ signal }),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
   const providerLabels = useMemo(

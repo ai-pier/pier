@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -538,5 +538,237 @@ test(
       assert.deepEqual(pageErrors, []);
       await context.close();
     }
+  },
+);
+
+test(
+  '390px mobile PWA warm reopen serves content-hashed plugins from HTTP disk cache with 0 wire bytes, no duplicate /api/access, and instant upgrade bust',
+  { timeout: 120_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-mobile-warm-cache-'));
+    const projectDir = join(root, 'workspace');
+    const userDataDir = join(root, 'chrome-profile');
+    mkdirSync(projectDir, { recursive: true });
+    t.after(() => rm(root, { recursive: true, force: true }));
+
+    const lightEntry = join(root, 'light-entry.js');
+    const lightCss = join(root, 'light-style.css');
+    const heavyEntry = join(root, 'heavy-entry.js');
+    await writeFile(
+      lightEntry,
+      `export function register(host) {
+        window.__pierWarmLoaded = (window.__pierWarmLoaded || []).concat(['light:v1']);
+        return host.registerCommand({ id: 'light-cmd', title: 'Light Cmd', run() {} });
+      }\n`,
+      'utf8',
+    );
+    await writeFile(lightCss, `.pier-light-test { color: inherit; }\n`, 'utf8');
+    // >1.5MB bundle exercises the deferred Wave 2 scheduler while still caching immutably on warm reopen
+    await writeFile(
+      heavyEntry,
+      `const __pad = ${JSON.stringify('h'.repeat(1_600_000))};
+      export function register(host) {
+        window.__pierWarmLoaded = (window.__pierWarmLoaded || []).concat(['heavy:v1:' + __pad.length]);
+        return host.registerCommand({ id: 'heavy-cmd', title: 'Heavy Cmd', run() {} });
+      }\n`,
+      'utf8',
+    );
+
+    const journal = new SendJournal(root);
+    const devicesStore = new DevicesStore(root, 'Warm Cache Hub');
+    const deviceHub = new DeviceHub(devicesStore);
+    const providers = new ProviderStore(root, {});
+    const server = buildServer({
+      service: new PierService([{ adapter: makeAdapter(projectDir), source: 'local' }], () => true),
+      journal,
+      hub: deviceHub,
+      providers,
+      webRoot: webDist,
+      plugins: [
+        {
+          protocolVersion: 1,
+          id: 'warm-light',
+          name: 'Warm Light',
+          version: '1.0.0',
+          web: { entryFile: lightEntry, cssFile: lightCss },
+        },
+        {
+          protocolVersion: 1,
+          id: 'warm-heavy',
+          name: 'Warm Heavy',
+          version: '1.0.0',
+          web: { entryFile: heavyEntry },
+        },
+      ],
+    });
+    const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => server.close());
+    const appUrl = `${baseUrl}/#token=${encodeURIComponent(journal.token)}`;
+
+    type PassMetrics = {
+      pluginAssets: Array<{
+        url: string;
+        status: number;
+        fromDiskCache: boolean;
+        encodedBytes: number;
+        cacheControl: string;
+      }>;
+      accessCalls: number;
+      loadedTags: string[];
+      consoleErrors: string[];
+      pageErrors: string[];
+    };
+
+    async function runMobilePass(expectedTagsCount: number): Promise<PassMetrics> {
+      const context = await chromium.launchPersistentContext(userDataDir, {
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        headless: true,
+        viewport: { width: 390, height: 844 },
+        locale: 'zh-CN',
+        colorScheme: 'dark',
+      });
+      try {
+        const page = context.pages()[0] ?? (await context.newPage());
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('Network.enable');
+
+        const consoleErrors: string[] = [];
+        const pageErrors: string[] = [];
+        page.on('console', (msg) => {
+          if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+
+        const reqs = new Map<
+          string,
+          {
+            url: string;
+            status: number;
+            fromDiskCache: boolean;
+            encodedBytes: number;
+            cacheControl: string;
+          }
+        >();
+        let accessCalls = 0;
+        cdp.on('Network.requestWillBeSent', (params) => {
+          const parsed = new URL(params.request.url);
+          if (parsed.pathname === '/api/access') accessCalls += 1;
+          reqs.set(params.requestId, {
+            url: params.request.url,
+            status: 0,
+            fromDiskCache: false,
+            encodedBytes: 0,
+            cacheControl: '',
+          });
+        });
+        cdp.on('Network.responseReceived', (params) => {
+          const item = reqs.get(params.requestId);
+          if (!item) return;
+          item.status = params.response.status;
+          item.fromDiskCache = Boolean(params.response.fromDiskCache);
+          const ccEntry = Object.entries(params.response.headers).find(
+            ([k]) => k.toLowerCase() === 'cache-control',
+          );
+          item.cacheControl = ccEntry?.[1] ?? '';
+        });
+        cdp.on('Network.loadingFinished', (params) => {
+          const item = reqs.get(params.requestId);
+          if (!item) return;
+          item.encodedBytes = params.encodedDataLength;
+        });
+
+        await page.goto(appUrl, { waitUntil: 'domcontentloaded' });
+        await page.getByTestId('session-row').first().waitFor({ timeout: 20_000 });
+        await page.waitForFunction(
+          (minCount) =>
+            Array.isArray(
+              (window as unknown as { __pierWarmLoaded?: string[] }).__pierWarmLoaded,
+            ) &&
+            (window as unknown as { __pierWarmLoaded?: string[] }).__pierWarmLoaded!.length >=
+              minCount,
+          expectedTagsCount,
+          { timeout: 20_000 },
+        );
+        const loadedTags = await page.evaluate(
+          () => (window as unknown as { __pierWarmLoaded?: string[] }).__pierWarmLoaded ?? [],
+        );
+        const pluginAssets = [...reqs.values()].filter(
+          (r) => r.url.includes('/api/plugins/') && r.url.includes('/web/'),
+        );
+        return { pluginAssets, accessCalls, loadedTags, consoleErrors, pageErrors };
+      } finally {
+        await context.close();
+      }
+    }
+
+    // Pass 1: Cold start downloads hashed plugin assets with private immutable headers; Wave 1 loads before Wave 2
+    const cold = await runMobilePass(2);
+    assert.deepEqual(cold.pageErrors, []);
+    assert.deepEqual(cold.consoleErrors, []);
+    assert.equal(cold.accessCalls, 1, 'cold start must not duplicate /api/access');
+    assert.equal(
+      cold.loadedTags[0],
+      'light:v1',
+      'Wave 1 light plugin must register before Wave 2 heavy plugin',
+    );
+    assert.match(cold.loadedTags[1] ?? '', /^heavy:v1:/);
+    assert.equal(cold.pluginAssets.length, 3, 'expected 2 JS + 1 CSS plugin asset requests');
+    for (const asset of cold.pluginAssets) {
+      assert.equal(asset.status, 200);
+      assert.match(
+        asset.url,
+        /\?v=[0-9a-f]{16}$/,
+        `plugin URL must carry 16-hex content hash: ${asset.url}`,
+      );
+      assert.equal(asset.cacheControl, 'private, max-age=31536000, immutable');
+    }
+
+    // Pass 2: Warm reopen (new persistent browser session simulating killed PWA reopened) hits disk cache with 0 wire bytes
+    const warm = await runMobilePass(2);
+    assert.deepEqual(warm.pageErrors, []);
+    assert.deepEqual(warm.consoleErrors, []);
+    assert.equal(warm.accessCalls, 1, 'warm reopen must not duplicate /api/access');
+    assert.equal(warm.pluginAssets.length, 3);
+    for (const asset of warm.pluginAssets) {
+      assert.equal(asset.status, 200);
+      assert.equal(asset.fromDiskCache, true, `warm reopen must hit disk cache for ${asset.url}`);
+      assert.equal(
+        asset.encodedBytes,
+        0,
+        `warm reopen must transfer 0 wire bytes for ${asset.url}`,
+      );
+    }
+
+    // Pass 3: Upgrade light plugin on disk -> warm reopen immediately fetches new hash while unchanged heavy plugin stays cached
+    await writeFile(
+      lightEntry,
+      `export function register(host) {
+        window.__pierWarmLoaded = (window.__pierWarmLoaded || []).concat(['light:v2']);
+        return host.registerCommand({ id: 'light-cmd', title: 'Light Cmd v2', run() {} });
+      }\n`,
+      'utf8',
+    );
+    const upgraded = await runMobilePass(2);
+    assert.deepEqual(upgraded.pageErrors, []);
+    assert.deepEqual(upgraded.consoleErrors, []);
+    assert.equal(
+      upgraded.loadedTags[0],
+      'light:v2',
+      'upgraded plugin must execute new code immediately',
+    );
+    const upgradedLight = upgraded.pluginAssets.find((a) =>
+      a.url.includes('/warm-light/web/entry.js'),
+    );
+    const cachedHeavy = upgraded.pluginAssets.find((a) =>
+      a.url.includes('/warm-heavy/web/entry.js'),
+    );
+    assert.ok(
+      upgradedLight && !upgradedLight.fromDiskCache,
+      'upgraded plugin must fetch new hash from network',
+    );
+    assert.ok(
+      cachedHeavy && cachedHeavy.fromDiskCache && cachedHeavy.encodedBytes === 0,
+      'unchanged plugin must remain 0-byte disk cache hit',
+    );
   },
 );

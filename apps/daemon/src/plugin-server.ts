@@ -25,7 +25,10 @@ import {
   type PluginAssetScope,
 } from './plugin-asset-auth.ts';
 import { agentToolCalls, pluginSubscriptions } from './plugin-observers.ts';
-import { sendCompressedPluginAsset } from './server/web-static.ts';
+import {
+  enrichPluginSummariesWithAssetMeta,
+  sendCompressedPluginAsset,
+} from './server/web-static.ts';
 import {
   formatPluginRemediationHint,
   isBuiltinGroupingPlugin,
@@ -401,7 +404,7 @@ export function pluginServer(
             `pier_assets=${scope}.${expiry}.${signAssetExpiry(token, scope, expiry)}; Path=${cookiePath}; Max-Age=120; HttpOnly; SameSite=Strict${secureAttr}`,
           );
         }
-        return visible;
+        return enrichPluginSummariesWithAssetMeta(visible, assets);
       });
       for (const [i, path] of assetRoutes.entries()) {
         api.get<{ Params: { id: string } }>(path, async (req, reply) => {

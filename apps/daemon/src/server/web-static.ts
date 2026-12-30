@@ -9,6 +9,20 @@ import { normalizePublicBasePath } from '../config.ts';
 import { firstHeaderValue, isLoopbackTcpAddress, normalizeHttpOrigin } from '../origin-policy.ts';
 import { resolveCookieBasePath } from '../plugin-asset-auth.ts';
 import { negotiateEncoding, parseAcceptEncoding, type SupportedEncoding } from './compression.ts';
+import {
+  appendVaryHeader,
+  enrichPluginSummariesWithAssetMeta,
+  matchesIfNoneMatch,
+  readPluginAssetMeta,
+  sendCompressedPluginAsset,
+} from './plugin-asset-cache.ts';
+
+export {
+  appendVaryHeader,
+  enrichPluginSummariesWithAssetMeta,
+  readPluginAssetMeta,
+  sendCompressedPluginAsset,
+};
 
 const brotliAsync = promisify(brotliCompress);
 const gzipAsync = promisify(gzip);
@@ -25,8 +39,6 @@ const COMPRESSIBLE_STATIC_EXTENSIONS = new Set([
   '.json',
 ]);
 
-const MIN_PLUGIN_COMPRESS_BYTES = 1024;
-const MAX_PLUGIN_COMPRESSED_CACHE_ENTRIES = 64;
 const MAX_MANIFEST_CACHE_ENTRIES = 16;
 const WEB_BUILD_ID_PATTERN = /^[A-Za-z0-9._-]{4,64}$/;
 const META_TAG_PATTERN = /<meta\b[^>]*>/gi;
@@ -101,7 +113,6 @@ interface CachedManifestVariant {
   readonly contentEncoding?: SupportedEncoding;
 }
 
-const pluginCompressedCache = new Map<string, Buffer>();
 const manifestVariantCache = new Map<string, CachedManifestVariant>();
 
 export function stripPrecompressedSuffix(relPath: string): {
@@ -146,25 +157,6 @@ function planStaticHeaders(resolvedRoot: string, filePath: string): StaticHeader
   };
 }
 
-export function appendVaryHeader(reply: FastifyReply, token: string): void {
-  const current = reply.getHeader('vary');
-  const existing =
-    typeof current === 'string' ? current : Array.isArray(current) ? current.join(', ') : undefined;
-  if (!existing || !existing.trim()) {
-    reply.header('Vary', token);
-    return;
-  }
-  const entries = existing
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean);
-  const target = token.toLowerCase();
-  if (entries.some((entry) => entry.toLowerCase() === target)) {
-    return;
-  }
-  reply.header('Vary', [...entries, token].join(', '));
-}
-
 export function negotiateCompressionEncoding(
   acceptEncodingHeader: string | string[] | undefined,
 ): SupportedCompressionEncoding | undefined {
@@ -175,16 +167,6 @@ function formatStaticAcceptEncoding(accepted: readonly SupportedEncoding[]): str
   if (accepted.length === 0) return 'identity';
   if (accepted.length === 1) return accepted[0]!;
   return `${accepted[0]};q=1, ${accepted[1]};q=0.5`;
-}
-
-function cacheCompressedBuffer(key: string, value: Buffer): void {
-  if (pluginCompressedCache.has(key)) {
-    pluginCompressedCache.delete(key);
-  } else if (pluginCompressedCache.size >= MAX_PLUGIN_COMPRESSED_CACHE_ENTRIES) {
-    const oldestKey = pluginCompressedCache.keys().next().value;
-    if (oldestKey !== undefined) pluginCompressedCache.delete(oldestKey);
-  }
-  pluginCompressedCache.set(key, value);
 }
 
 function cacheManifestVariant(key: string, value: CachedManifestVariant): void {
@@ -260,71 +242,6 @@ export function injectRelatedWebAppManifestId(
   });
   if (!changed) return rawManifest;
   return JSON.stringify({ ...record, id: manifestId, related_applications: nextRelated });
-}
-
-function stripWeakEtagPrefix(tag: string): string {
-  const trimmed = tag.trim();
-  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
-}
-
-function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
-  const raw = Array.isArray(header) ? header.join(',') : header;
-  if (typeof raw !== 'string' || !raw.trim()) return false;
-  const normalizedTarget = stripWeakEtagPrefix(etag);
-  for (const part of raw.split(',')) {
-    const candidate = part.trim();
-    if (candidate === '*' || stripWeakEtagPrefix(candidate) === normalizedTarget) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Serve authenticated plugin static JS/CSS bundles with optional Brotli/Gzip transfer compression
- * while strictly preserving `Cache-Control: no-store` and auth isolation.
- */
-export async function sendCompressedPluginAsset(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  file: string,
-  contentType: string,
-): Promise<FastifyReply> {
-  const [fileStat, raw] = await Promise.all([stat(file), readFile(file)]);
-  reply.type(contentType).header('Cache-Control', 'no-store');
-  const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
-  if (prefs.accepted.length === 0 && !prefs.identityAcceptable) {
-    appendVaryHeader(reply, 'Accept-Encoding');
-    return reply.code(406).send();
-  }
-  if (raw.byteLength < MIN_PLUGIN_COMPRESS_BYTES && prefs.identityAcceptable) {
-    return reply.send(raw);
-  }
-  appendVaryHeader(reply, 'Accept-Encoding');
-  const encoding = prefs.accepted[0];
-  if (!encoding) {
-    return reply.send(raw);
-  }
-  const cacheKey = `${file}\0${encoding}\0${fileStat.mtimeMs}\0${fileStat.size}`;
-  let compressed = pluginCompressedCache.get(cacheKey);
-  if (!compressed) {
-    compressed =
-      encoding === 'br'
-        ? await brotliAsync(raw, {
-            params: {
-              [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
-              [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
-              [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
-            },
-          })
-        : await gzipAsync(raw, { level: 6 });
-    cacheCompressedBuffer(cacheKey, compressed);
-  }
-  if (compressed.byteLength < raw.byteLength || !prefs.identityAcceptable) {
-    reply.header('Content-Encoding', encoding);
-    return reply.send(compressed);
-  }
-  return reply.send(raw);
 }
 
 /**
