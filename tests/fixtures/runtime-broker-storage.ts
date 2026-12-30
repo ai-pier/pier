@@ -64,6 +64,7 @@ export function registerBrokerStorageTests() {
           async () => {
             await storage.journal.savePendingOperationSecurity(requestId, {
               permissionMode: 'read-only',
+              persistPermission: true,
               maxPermissionMode: 'read-only',
               isolation: { visibility: 'hidden', ephemeral: true, delegatedOwnerId: 'owner' },
               sessionCreated: {
