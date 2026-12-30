@@ -9,6 +9,7 @@ import {
   consumed,
   extractToolOnlySummary,
   isFinalAssistantMessage,
+  isMismatchedInFlightStart,
   isTerminalActivityState,
   mergeSameRoundFailureIdentity,
   newDispatch,
@@ -295,7 +296,9 @@ export class ChildReviews {
     // round. Record the first observed output without claiming it a second time.
     const baseline = d.status === 'reviewing' && !child?.last && state === 'idle';
     if (!last || baseline) {
-      const latestReplyId = detail?.messages.findLast(isFinalAssistantMessage)?.id;
+      const latestReply = detail?.messages.findLast(isFinalAssistantMessage);
+      if (isMismatchedInFlightStart(child, event, detail, latestReply, priorReplyId)) return;
+      const latestReplyId = latestReply?.id;
       const budgetExhaustedReviewLagged =
         d.status === 'reviewing' &&
         d.autoRounds >= d.maxAutoRounds &&
@@ -306,11 +309,6 @@ export class ChildReviews {
             (!event.turnId || event.turnId !== child?.last?.turnId)) ||
           Boolean(event?.turnId && event.turnId !== child?.last?.turnId) ||
           Boolean(event?.requestId && event.requestId !== child?.last?.requestId));
-      const mismatchedStartEvent = Boolean(
-        (child?.start?.turnId && event?.turnId && event.turnId !== child.start.turnId) ||
-        (child?.start?.requestId && event?.requestId && event.requestId !== child.start.requestId),
-      );
-      if (!baseline && mismatchedStartEvent) return;
       const laggedReplyTurnId =
         !baseline &&
         state === 'idle' &&

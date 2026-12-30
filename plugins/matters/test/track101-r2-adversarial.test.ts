@@ -12,6 +12,8 @@ import type {
   PluginPostgresDatabaseContext,
   PluginSqlExecutor,
 } from '@ai-pier/core/runtime';
+import { callback } from '../src/callback-state.ts';
+import { reviewOutput } from '../src/child-round.ts';
 import { parseValidMatterTimestampMs } from '../src/delegation-precedence.ts';
 import { RecursiveDelegationEngine } from '../src/engine.ts';
 import { MemberAnomalyNotifier } from '../src/member-anomaly-notifier.ts';
@@ -739,6 +741,146 @@ for (const backend of ['sqlite', 'pglite'] as const) {
         `turnsMode=${turnsMode} must NEVER leak OTHER_ANSWER`,
       );
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // 8. R4 P0: First dispatch (!child.last, autoRounds=0) enforces in-flight child.start identity
+  // -------------------------------------------------------------------------
+
+  test(`R4 #1 [P0][${backend}]: first dispatch (!child.last) blocks mismatched requestId/turnId and only settles on exact (t-36, r36)`, async (t) => {
+    const { store } = await createDualStore(t, backend);
+    const matter = await store.createMatter({ title: 'R4 First Dispatch Guard' });
+    await store.assignSession(matter.id, { sessionId: 'sup', role: 'coordinator' });
+    await store.assignSession(matter.id, { sessionId: 'child', role: 'member' });
+    const del = await store.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: 'sup',
+      childSessionId: 'child',
+      goal: 'Guard round-1 in-flight start',
+      maxAutoRounds: 5,
+    });
+
+    const child = makeSession('child', 'Worker', 'idle', T2);
+    const sup = makeSession('sup', 'Lead', 'idle', T2);
+    const turns: TurnSummary[] = [{ id: 't-36', status: 'completed', completedAt: T2 }];
+    const messages: Message[] = [
+      { id: 'u-36', turnId: 't-36', role: 'user', text: 'First round', at: T2 },
+      {
+        id: 'c-36',
+        turnId: 't-36',
+        role: 'assistant',
+        phase: 'commentary',
+        text: 'ANCHORED_36',
+        at: T2,
+      },
+      { id: 'tool-36', turnId: 't-36', role: 'tool', text: 'ok-36', at: T2 },
+    ];
+    const detail: Detail = {
+      session: { ...child },
+      messages: [...messages],
+      turns: [...turns],
+      acceptsImages: false,
+      access: { mode: 'reply' },
+    };
+    const sends: { sessionId: string; text: string }[] = [];
+
+    // Direct reviewOutput unit assertions across idle / failed / interrupted on `!last`
+    for (const state of ['idle', 'failed', 'interrupted'] as const) {
+      assert.equal(
+        reviewOutput(
+          state,
+          detail,
+          { start: { turnId: 't-36', requestId: 'r36' } },
+          { type: 'turn.completed', turnId: 't-36', requestId: 'r4' },
+        ),
+        undefined,
+        `state=${state} must reject mismatched requestId on round 1`,
+      );
+      assert.equal(
+        reviewOutput(
+          state,
+          detail,
+          { start: { turnId: 't-36', requestId: 'r36' } },
+          { type: 'turn.completed', turnId: 't-4' },
+        ),
+        undefined,
+        `state=${state} must reject mismatched turnId on round 1`,
+      );
+    }
+
+    const host: Partial<PierPluginServerHost> = {
+      async listSessions() {
+        return { sessions: [sup, child], issues: [] };
+      },
+      async readSession(): Promise<Detail> {
+        return {
+          session: { ...child },
+          messages: [...messages],
+          turns: [...turns],
+          acceptsImages: false,
+          access: { mode: 'reply' },
+        };
+      },
+      async sendSystemMessage(sessionId, text) {
+        sends.push({ sessionId, text });
+        return { nativeId: sessionId, turnId: `sup-${sends.length}` };
+      },
+      emitPluginEvent() {},
+      notifyWorkspaceChange() {},
+      log() {},
+    };
+
+    const engine = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
+      coalesceMs: 60_000,
+    });
+    t.after(() => engine.close());
+    let cursor = 0;
+    const emit = async (
+      type: PierEvent['type'],
+      opts: { turnId?: string; requestId?: string } = {},
+    ) => {
+      await engine.handleEvent({
+        type,
+        source: 'native',
+        observedAt: T2,
+        cursor: ++cursor,
+        agent: 'claude',
+        sessionId: 'child',
+        turnId: opts.turnId,
+        requestId: opts.requestId,
+      });
+    };
+
+    // 1. First dispatch starts (t-36, r36) -> autoRounds=0, child.start={t-36, r36}
+    await emit('turn.started', { turnId: 't-36', requestId: 'r36' });
+    let cur = await store.requireDelegation(del.id);
+    assert.equal(cur.autoRounds, 0);
+    assert.deepEqual(callback(cur).child?.start, { turnId: 't-36', requestId: 'r36' });
+
+    // 2. Mismatched requestId: completed(t-36, r4) -> MUST stay 0 and keep child.start intact
+    await emit('turn.completed', { turnId: 't-36', requestId: 'r4' });
+    await engine.flushSupervisor('sup');
+    cur = await store.requireDelegation(del.id);
+    assert.equal(cur.autoRounds, 0);
+    assert.deepEqual(callback(cur).child?.start, { turnId: 't-36', requestId: 'r36' });
+    assert.equal(sends.length, 0);
+
+    // 3. Late mismatched turnId: completed(t-4) -> MUST stay 0 and keep child.start intact
+    await emit('turn.completed', { turnId: 't-4' });
+    await engine.flushSupervisor('sup');
+    cur = await store.requireDelegation(del.id);
+    assert.equal(cur.autoRounds, 0);
+    assert.deepEqual(callback(cur).child?.start, { turnId: 't-36', requestId: 'r36' });
+    assert.equal(sends.length, 0);
+
+    // 4. Matching completed(t-36, r36) -> advances 0 -> 1, clears child.start, emits ANCHORED_36 once
+    await emit('turn.completed', { turnId: 't-36', requestId: 'r36' });
+    await engine.flushSupervisor('sup');
+    cur = await store.requireDelegation(del.id);
+    assert.equal(cur.autoRounds, 1);
+    assert.equal(callback(cur).child?.start, undefined);
+    assert.equal(sends.length, 1);
+    assert.match(sends[0]!.text, /ANCHORED_36/);
   });
 }
 

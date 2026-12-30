@@ -13,6 +13,7 @@ import {
   extractToolOnlySummary,
   isFinalAssistantMessage,
   isHistoricalTurnReplay,
+  isMismatchedInFlightStart,
   isProvenToolOnlyCompletion,
   isSlidOutConsumed,
   isTerminalReviewEvent,
@@ -21,7 +22,11 @@ import {
   turnCompletionInfo,
 } from './child-round-window.ts';
 
-export { extractToolOnlySummary, isFinalAssistantMessage } from './child-round-window.ts';
+export {
+  extractToolOnlySummary,
+  isFinalAssistantMessage,
+  isMismatchedInFlightStart,
+} from './child-round-window.ts';
 
 const identity = z.string().min(1).optional();
 const turnFailure = z.object({
@@ -224,6 +229,10 @@ export function reviewOutput(
         : undefined),
     ...(failure && { failure }),
   };
+  // In-flight dispatch mismatch guard (applies to round 1 `!last` as well as subsequent
+  // rounds across idle/failed/interrupted): a mismatched turnId or requestId event must
+  // never settle or consume `child.start`.
+  if (isMismatchedInFlightStart(child, event, detail, rawReply, priorReplyId)) return undefined;
   if (!last) return next;
   // Monotonic turn guard: never allow an older historical turn, timestamp-less stale turn,
   // or late `turn.completed(t-4)` while history stays at `t-35` to advance rounds or fire

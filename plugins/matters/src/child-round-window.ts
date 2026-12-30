@@ -253,6 +253,39 @@ export function currentTurnFinalReply(
 }
 
 /**
+ * Detects an in-flight dispatch mismatch where a late/unrelated terminal event contradicts
+ * `child.start`:
+ * - Any conflicting `requestId` (`event.requestId !== child.start.requestId`) is always a mismatch.
+ * - Any conflicting `turnId` (`event.turnId !== child.start.turnId`) is a mismatch whenever
+ *   the transcript carries structured turn/request identity, the event turn was already reviewed,
+ *   or no fresh final assistant answer landed (preserving turn-less adapters that emit synthetic
+ *   per-edge turn IDs alongside a genuinely new final assistant reply).
+ */
+export function isMismatchedInFlightStart(
+  child: ChildRound | undefined,
+  event: ReviewEvent | undefined,
+  detail?: Detail,
+  rawReply?: Detail['messages'][number],
+  priorReplyId?: string,
+): boolean {
+  if (child?.start?.requestId && event?.requestId && event.requestId !== child.start.requestId) {
+    return true;
+  }
+  if (child?.start?.turnId && event?.turnId && event.turnId !== child.start.turnId) {
+    const hasStructuredContext = Boolean(
+      detail?.turns?.length ||
+      detail?.messages.some((m) => !m.provisional && Boolean(m.turnId)) ||
+      child.start.requestId ||
+      event.requestId ||
+      child.last?.reviewedTurns?.includes(event.turnId),
+    );
+    const hasFreshFinalAnswer = Boolean(rawReply && rawReply.id !== priorReplyId);
+    return hasStructuredContext || !hasFreshFinalAnswer;
+  }
+  return false;
+}
+
+/**
  * Rejects out-of-order historical turn replays (e.g. replaying `t-4` after `t-35` was
  * already reviewed, including timestamp-less old turns or late `turn.completed(t-4)` while
  * history stays at `t-35`) by enforcing reviewed-turn membership, turn position, and
@@ -270,10 +303,8 @@ export function isHistoricalTurnReplay(
   // 0. In-flight dispatch mismatch: a late terminal event for a different turn/request
   // (e.g. late `turn.completed(t-4)` while `child.start` is awaiting `t-36`) must NEVER
   // settle or consume the active dispatch.
-  if (child?.start?.turnId && event?.turnId && event.turnId !== child.start.turnId) {
-    return true;
-  }
-  if (child?.start?.requestId && event?.requestId && event.requestId !== child.start.requestId) {
+  const latestReply = currentTurnFinalReply(detail, currentTurnId, undefined);
+  if (isMismatchedInFlightStart(child, event, detail, latestReply, last.reply)) {
     return true;
   }
 
