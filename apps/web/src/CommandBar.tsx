@@ -14,7 +14,7 @@ import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
 import { requestSessionMessageJump } from './message-jump-bus.ts';
 import { usePlugins } from './plugin-host.ts';
-import { isEffectiveAttentionSession, isRunningSession, type ThemeMode } from './orchestration.ts';
+import { summarizeSessionTriage, type ThemeMode } from './orchestration.ts';
 import { usePwaInstall, type PwaInstallTarget } from './pwa-install.ts';
 import { RailMoreViewsMenu, RailMoreViewsTrigger } from './RailMoreViewsMenu.tsx';
 import { useRailMoreViewsMenu } from './useRailMoreViewsMenu.ts';
@@ -55,14 +55,15 @@ export function CommandBar({
   const plugins = usePlugins();
   const searchClient = plugins.api ?? api;
   const partition = useMemo(() => plugins.partition(sessions), [plugins, sessions]);
-  const hasAttention = sessions.some((s) =>
-    isEffectiveAttentionSession(s, {
-      dismissals,
-      pluginAttentionIds: partition.attention,
-      suppressedFailureIds: partition.suppressedFailureAttention,
-    }),
+  const { hasAttention, hasRunning } = useMemo(
+    () =>
+      summarizeSessionTriage(sessions, {
+        dismissals,
+        pluginAttentionIds: partition.attention,
+        suppressedFailureIds: partition.suppressedFailureAttention,
+      }),
+    [sessions, dismissals, partition],
   );
-  const hasRunning = sessions.some(isRunningSession);
   const { primaryPluginViews, secondaryPluginViews, isSecondaryViewActive } =
     useWorkspaceViewPartition(view);
   const more = useRailMoreViewsMenu(secondaryPluginViews.length);

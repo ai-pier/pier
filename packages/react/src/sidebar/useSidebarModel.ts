@@ -3,8 +3,12 @@ import {
   agentName,
   isDismissibleAttention,
   isEffectiveAttentionSession,
+  isEffectivelyArchivedSession,
+  isLiveRunningActivity,
   isRecentFailedSession,
   isSessionAttentionDismissed,
+  nextAttentionExpiryMs,
+  summarizeSessionTriage,
   type Agent,
   type Session,
 } from '@ai-pier/core';
@@ -21,14 +25,14 @@ import type { useSidebarData } from './useSidebarData.ts';
 
 export { getSessionSearchText, matchesSessionSearch };
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 function isRunningSession(session: Session) {
-  return session.activity.state === 'running';
+  return isLiveRunningActivity(session.activity);
 }
 
 export function isEffectivelyArchived(session: Pick<Session, 'activity' | 'archived'>): boolean {
-  if (!session.archived) return false;
-  const state = session.activity.state;
-  return state !== 'running' && state !== 'waiting-approval' && state !== 'waiting-input';
+  return isEffectivelyArchivedSession(session);
 }
 
 const EMPTY_LABEL_MAP: ReadonlyMap<string, string> = new Map();
@@ -83,6 +87,14 @@ export function useSidebarModel(
   const [triage, setTriage] = useState<TriageFilter>('all');
   const [groupMode, setGroupMode] = useState<GroupMode>('none');
   const [shown, setShown] = useState(100);
+  const [expiryTick, setExpiryTick] = useState(0);
+  useEffect(() => {
+    const nextExpiry = nextAttentionExpiryMs(sessions);
+    if (nextExpiry === undefined) return;
+    const delay = Math.max(50, Math.min(MAX_TIMEOUT_MS, nextExpiry - Date.now() + 50));
+    const timer = setTimeout(() => setExpiryTick((n) => n + 1), delay);
+    return () => clearTimeout(timer);
+  }, [sessions, expiryTick]);
   useEffect(() => {
     if (forcedTriage) {
       setTriage(forcedTriage);
@@ -132,33 +144,16 @@ export function useSidebarModel(
       suppressedFailureIds: suppressedFailureSet,
     });
 
-  // Three counters in one O(n) pass; each predicate is unchanged from the
-  // previous separate filters.
-  const counts = useMemo(() => {
-    let attention = 0;
-    let dismissed = 0;
-    let running = 0;
-    for (const s of sessions) {
-      if (
-        isEffectiveAttentionSession(s, {
-          dismissals,
-          pluginAttentionIds: attentionSet,
-          suppressedFailureIds: suppressedFailureSet,
-        })
-      ) {
-        attention += 1;
-      }
-      if (isRunningSession(s)) running += 1;
-      if (
-        !isEffectivelyArchived(s) &&
-        isRecentFailedSession(s) &&
-        isSessionAttentionDismissed(s, dismissals)
-      ) {
-        dismissed += 1;
-      }
-    }
-    return { attentionCount: attention, dismissedCount: dismissed, runningCount: running };
-  }, [sessions, dismissals, attentionSet, suppressedFailureSet]);
+  // Single-source triage summary shared with MobileTabBar, CommandBar, and attention navigation.
+  const counts = useMemo(
+    () =>
+      summarizeSessionTriage(sessions, {
+        dismissals,
+        pluginAttentionIds: attentionSet,
+        suppressedFailureIds: suppressedFailureSet,
+      }),
+    [sessions, dismissals, attentionSet, suppressedFailureSet, expiryTick],
+  );
   const { attentionCount, dismissedCount, runningCount } = counts;
 
   const lowerPartitionLabels = useMemo<ReadonlyMap<string, string>>(() => {
@@ -187,7 +182,7 @@ export function useSidebarModel(
       if (triage === 'running') return isRunningSession(s);
       return true;
     });
-  }, [baseFiltered, triage, dismissals, partition]);
+  }, [baseFiltered, triage, dismissals, partition, expiryTick]);
 
   const matchedCommands = useMemo(
     () => filterSidebarSearchCommands(searchCommands, deferredSearch),

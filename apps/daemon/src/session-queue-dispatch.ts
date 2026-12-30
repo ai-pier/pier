@@ -1,6 +1,8 @@
 import {
+  isBlockingSessionActivity,
   isReadOnlyPermissionMode,
   PierError,
+  projectSessionActivity,
   type Detail,
   type QueuedMessage,
   type Receipt,
@@ -90,13 +92,15 @@ export function isBusyActivityState(state?: string): boolean {
 
 export function isDetailReadyForDrain(detail: Detail): boolean {
   if (detail.session.device && !detail.session.device.online) return false;
-  const state = detail.session.activity.state;
-  if (state === 'running' || state === 'waiting-approval' || state === 'waiting-input') {
+  const projected = projectSessionActivity({
+    activity: detail.session.activity,
+    approvals: detail.approvals,
+    pendingQuestionsCount: detail.pendingQuestions?.length,
+  });
+  if (projected.state === 'running' || isBlockingSessionActivity(projected)) {
     return false;
   }
-  if (state === 'unknown') return false;
-  if (detail.approvals?.some((approval) => !approval.outcome)) return false;
-  if (detail.pendingQuestions?.length) return false;
+  if (projected.state === 'unknown') return false;
   if (detail.access.mode === 'read-only' && detail.access.reasonCode === 'session_in_use') {
     return false;
   }

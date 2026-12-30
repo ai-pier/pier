@@ -5,6 +5,7 @@ import type {
   PierClient,
   PierWebPluginActions,
   PierWebPluginClient,
+  PierWebPluginRuntime,
   SharedEventStream,
 } from '@ai-pier/sdk';
 import type {
@@ -78,6 +79,13 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
+let activeWorkspacePluginHost: PierWebPluginRuntime | undefined;
+
+/** Returns the active mounted workspace plugin runtime for top-level hooks outside `<PluginProvider>`. */
+export function getActivePluginHost(): PierWebPluginRuntime | undefined {
+  return activeWorkspacePluginHost;
+}
+
 function WorkspacePluginBindings({
   enableQueries,
   activeView,
@@ -87,6 +95,12 @@ function WorkspacePluginBindings({
 }) {
   const host = usePierPluginHost();
   const { version, pluginIds } = host.getSnapshot();
+  useEffect(() => {
+    activeWorkspacePluginHost = host;
+    return () => {
+      if (activeWorkspacePluginHost === host) activeWorkspacePluginHost = undefined;
+    };
+  }, [host]);
   useEffect(() => enableQueries(pluginIds.length > 0), [enableQueries, pluginIds.length]);
   useEffect(() => {
     host.prioritizeView(activeView);

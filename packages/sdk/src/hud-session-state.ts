@@ -9,6 +9,7 @@ import {
   type SessionTopologyResponse,
 } from '@ai-pier/core';
 import { patchCatalogActivity } from './catalog-activity-patch.ts';
+import { CatalogActivityTracker } from './catalog-reconcile.ts';
 import {
   countHudStatuses,
   deriveHudEntries,
@@ -171,6 +172,8 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
   private topologyEmptyReason: SessionTopologyEmptyReason | undefined = 'no_provider';
   private pendingReads = new Map<string, { token: number; readAt: string }>();
   private writeSeq = 0;
+  private catalogFetchToken = 0;
+  private readonly activityTracker = new CatalogActivityTracker();
 
   constructor(options: SessionHudControllerOptions) {
     super(emptySnapshot(), options);
@@ -212,6 +215,7 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
     if (current.phase === 'idle' || current.phase === 'error') {
       this.setSnapshot({ ...current, phase: 'loading' });
     }
+    const startedToken = ++this.catalogFetchToken;
     const run = (async () => {
       try {
         const topologyPromise: Promise<
@@ -232,7 +236,10 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
           topologyPromise,
         ]);
         if (abort.signal.aborted) return;
-        this.sessions = Array.isArray(catalog?.sessions) ? catalog.sessions : [];
+        const reconciledCatalog = this.activityTracker.reconcileCatalog(catalog, startedToken);
+        this.sessions = Array.isArray(reconciledCatalog?.sessions)
+          ? reconciledCatalog.sessions
+          : [];
         this.serverCursors = mergeMonotonicCursors(this.serverCursors, cursors ?? {});
         if (topologyOutcome.kind === 'ok') {
           this.serverTopology = sanitizeTopologyMap(topologyOutcome.res.items);
@@ -421,14 +428,22 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
       return;
     }
     if (event.type === 'session.activity') {
-      const patched = patchCatalogActivity({ sessions: this.sessions }, event);
+      const currentCatalog = { sessions: this.sessions };
+      const patched = patchCatalogActivity(
+        currentCatalog,
+        event,
+        this.activityTracker,
+        this.catalogFetchToken,
+      );
       if (patched) {
-        this.sessions = patched.sessions.map((row) =>
-          row.id === event.sessionId && event.lastFailure !== undefined
-            ? { ...row, lastFailure: event.lastFailure }
-            : row,
-        );
-        this.publish(this.getSnapshot().phase, this.getSnapshot().error);
+        if (patched !== currentCatalog || event.lastFailure !== undefined) {
+          this.sessions = patched.sessions.map((row) =>
+            row.id === event.sessionId && event.lastFailure !== undefined
+              ? { ...row, lastFailure: event.lastFailure }
+              : row,
+          );
+          this.publish(this.getSnapshot().phase, this.getSnapshot().error);
+        }
         return;
       }
       this.scheduleDebouncedRefresh();
@@ -440,10 +455,11 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
       this.sessions = this.sessions.map((row) => {
         if (row.id !== event.sessionId) return row;
         matched = true;
+        const canTransitionIdle = this.activityTracker.shouldApplyTurnCompleted(row, event);
         return {
           ...row,
           lastCompletedAt: maxIso(row.lastCompletedAt, stamp) ?? stamp,
-          activity: { ...row.activity, state: 'idle' },
+          ...(canTransitionIdle ? { activity: { ...row.activity, state: 'idle' as const } } : {}),
         };
       });
       if (matched) this.publish(this.getSnapshot().phase, this.getSnapshot().error);

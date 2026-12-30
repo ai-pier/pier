@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { Session, TurnDelivery } from '@ai-pier/core';
+import { isLiveRunningActivity, type Session, type TurnDelivery } from '@ai-pier/core';
 
 export type WorkspaceView = 'console';
 export type WorkspacePage = WorkspaceView | 'plugins' | 'settings';
@@ -153,15 +153,19 @@ export function saveAttentionDismissals(dismissals: Readonly<Record<string, stri
 export {
   FAILED_ATTENTION_WINDOW_MS,
   attentionEventStamp,
+  failedAttentionExpiresAtMs,
   isAttentionSession,
   isDismissibleAttention,
   isEffectiveAttentionSession,
+  isEffectivelyArchivedSession,
   isRecentFailedSession,
   isSessionAttentionDismissed,
+  nextAttentionExpiryMs,
+  summarizeSessionTriage,
 } from '@ai-pier/core';
 
 export function isRunningSession(session: Session): boolean {
-  return session.activity.state === 'running';
+  return isLiveRunningActivity(session.activity);
 }
 
 export function projectBasename(cwd: string): string {

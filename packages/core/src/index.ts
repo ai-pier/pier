@@ -43,6 +43,7 @@ export * from './topology.ts';
 export * from './capabilities.ts';
 export * from './activity-tool.ts';
 export * from './session-activity.ts';
+export * from './session-metadata.ts';
 export * from './session-read-state.ts';
 export * from './session-search.ts';
 export type Agent = string;
@@ -463,17 +464,23 @@ export {
   attentionEventStamp,
   canArchiveSession,
   computeSessionAttention,
+  failedAttentionExpiresAtMs,
   isAttentionSession,
   isDismissibleAttention,
   isEffectiveAttentionSession,
+  isEffectivelyArchivedSession,
   isRecentFailedSession,
   isSessionAttentionDismissed,
+  nextAttentionExpiryMs,
   sortAttentionItems,
+  summarizeSessionTriage,
   type AttentionItem,
   type AttentionReason,
   type AttentionSeverity,
   type AttentionSnapshot,
   type ComputeSessionAttentionOptions,
+  type EffectiveAttentionOptions,
+  type SessionTriageSummary,
 } from './attention.ts';
 
 export interface SourceIssue {

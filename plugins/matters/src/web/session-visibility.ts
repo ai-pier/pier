@@ -1,4 +1,4 @@
-import { isAttentionSession, type Session } from '@ai-pier/core';
+import { isAttentionSession, isLiveRunningActivity, type Session } from '@ai-pier/core';
 import {
   isExplicitlySettledMember,
   isLiveDelegation,
@@ -11,11 +11,11 @@ export { isExplicitlySettledMember, isLiveDelegation, parseValidMatterTimestampM
 export const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 
 export function isLiveRunning(s: Session): boolean {
-  return s.activity.state === 'running';
+  return isLiveRunningActivity(s.activity);
 }
 
 export function isSessionBusy(s: Session | undefined): boolean {
-  return Boolean(s && (isLiveRunning(s) || (s.activity.waiting?.length ?? 0) > 0));
+  return Boolean(s && isLiveRunningActivity(s.activity));
 }
 
 export function isLiveAttention(

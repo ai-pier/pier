@@ -340,6 +340,39 @@ export function classifyDelegationStatus(
   return 'managed-idle';
 }
 
+export interface CompactDelegationPresentation {
+  /** Relationship-level delegation status label (never implies active runtime execution when idle). */
+  label: string;
+  /** Unified effective status shared with SidebarSessions and SupervisorActiveBar. */
+  effectiveStatus: DelegationEffectiveStatus;
+}
+
+/**
+ * Single source of truth for the compact delegation bar in `ThreadTopEscalations`.
+ * Preserves the orthogonal boundary between an active delegation relationship ("Delegated" / "托管中")
+ * and the underlying native runtime activity (`running`, `waiting-input`, `waiting-approval`, `idle`).
+ */
+export function resolveCompactDelegationPresentation(
+  d: MatterDelegation,
+  child: Session | undefined,
+  isEn: boolean,
+): CompactDelegationPresentation {
+  const effectiveStatus = classifyDelegationStatus(d, child);
+  let label: string;
+  if (d.status === 'active') {
+    label = isEn ? 'Delegated' : '托管中';
+  } else if (d.status === 'reviewing') {
+    label = isEn ? 'Awaiting lead review' : '待主控验收';
+  } else if (d.status === 'paused-by-human') {
+    label = isEn ? 'Taken over (paused)' : '已人工接管';
+  } else if (d.status === 'waiting-approval') {
+    label = isEn ? 'Waiting approval' : '待原生审批';
+  } else {
+    label = isEn ? 'Managed worktree' : '托管副本待清理';
+  }
+  return { label, effectiveStatus };
+}
+
 export type SupervisedDelegationCategory =
   | 'running'
   | 'reviewing'
