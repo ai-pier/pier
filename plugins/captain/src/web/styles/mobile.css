@@ -1,0 +1,122 @@
+/* ==========================================================================
+   AI Pier Captain — Mobile 390px Responsive Layout & Bottom Sheet
+   ========================================================================== */
+
+.pier-cap-mobile-strip {
+  display: none;
+  width: 100%;
+  padding: 9px 14px;
+  border: none;
+  border-bottom: 1px solid var(--cap-border);
+  background: var(--cap-surface-subtle);
+  color: var(--cap-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pier-cap-mobile-strip-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pier-cap-mobile-strip-action {
+  color: var(--cap-text-muted);
+  font-weight: 500;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.pier-cap-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  background: rgba(10, 14, 22, 0.44);
+  display: flex;
+  align-items: flex-end;
+}
+
+.pier-cap-bottom-sheet {
+  width: 100%;
+  height: min(74dvh, 74%);
+  max-height: calc(100% - 28px);
+  background: var(--cap-surface-subtle);
+  border-top-left-radius: 18px;
+  border-top-right-radius: 18px;
+  border-top: 1px solid var(--cap-border);
+  box-shadow: var(--cap-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pier-cap-sheet-handle-wrap {
+  padding: 8px 0 4px;
+  display: flex;
+  justify-content: center;
+  background: var(--cap-surface);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pier-cap-sheet-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--cap-border-strong);
+}
+
+@media (max-width: 900px) {
+  .pier-cap-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .pier-cap-status-pane,
+  .pier-cap-base-pill,
+  .pier-cap-collapse-btn,
+  .pier-cap-pending-float {
+    display: none !important;
+  }
+
+  .pier-cap-mobile-strip {
+    display: flex;
+  }
+
+  .pier-cap-header {
+    padding: 0 12px;
+    height: 48px;
+  }
+
+  .pier-cap-onboarding {
+    padding: 16px 12px;
+  }
+
+  .pier-cap-onboarding-card {
+    padding: 18px 14px;
+  }
+
+  .pier-cap-choice-dock,
+  .pier-cap-recent-routes-strip {
+    padding: 8px 12px;
+  }
+
+  .pier-cap-pane-tabs {
+    height: auto;
+    padding: 4px 10px 8px;
+  }
+
+  .pier-cap-modal-backdrop {
+    padding: 8px;
+  }
+
+  .pier-cap-settings-modal {
+    max-height: 92%;
+  }
+}

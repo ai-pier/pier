@@ -1,0 +1,154 @@
+/* ==========================================================================
+   AI Pier Captain — First-Run Empty Onboarding Card
+   ========================================================================== */
+
+.pier-cap-onboarding {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 28px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pier-cap-onboarding-card {
+  width: 100%;
+  max-width: 560px;
+  padding: 28px;
+  border-radius: 16px;
+  border: 1px solid var(--cap-border);
+  background: var(--cap-surface-subtle);
+  text-align: center;
+}
+
+.pier-cap-onboarding-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--cap-surface);
+  border: 1px solid var(--cap-border);
+  color: var(--cap-text-secondary);
+  margin-bottom: 12px;
+}
+
+.pier-cap-onboarding-title {
+  margin: 0 0 8px;
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--cap-text);
+}
+
+.pier-cap-onboarding-desc {
+  margin: 0 auto 18px;
+  max-width: 440px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--cap-text-secondary);
+}
+
+.pier-cap-runtime-picker,
+.pier-cap-onboarding-cta-row,
+.pier-cap-sample-pills {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.pier-cap-sample-pills {
+  margin-bottom: 10px;
+  gap: 7px;
+}
+
+.pier-cap-runtime-choice {
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--cap-border);
+  background: var(--cap-surface);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--cap-text-secondary);
+  cursor: pointer;
+}
+
+.pier-cap-runtime-choice.is-active {
+  border-color: var(--cap-accent);
+  color: var(--cap-text);
+  box-shadow: 0 0 0 1px var(--cap-accent);
+}
+
+.pier-cap-rec-tag {
+  font-style: normal;
+  font-size: 10px;
+  margin-left: 4px;
+  color: var(--cap-green);
+  font-weight: 700;
+}
+
+.pier-cap-onboarding-hint {
+  font-size: 12px;
+  color: var(--cap-text-muted);
+}
+
+.pier-cap-onboarding-input-wrap {
+  display: flex;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--cap-border-strong);
+  background: var(--cap-surface);
+  margin-bottom: 14px;
+}
+
+.pier-cap-onboarding-input-wrap input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--cap-text);
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.pier-cap-sample-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--cap-border);
+  background: var(--cap-surface);
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--cap-text-secondary);
+  cursor: pointer;
+}
+
+.pier-cap-sample-pill:hover:not(:disabled) {
+  border-color: var(--cap-border-strong);
+  color: var(--cap-text);
+}
+
+.pier-cap-onboarding-cwd-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.pier-cap-cwd-input {
+  width: 100%;
+  max-width: 380px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--cap-border-strong);
+  background: var(--cap-surface);
+  color: var(--cap-text);
+  font: inherit;
+  font-size: 12px;
+}
