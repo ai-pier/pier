@@ -12,7 +12,12 @@ import {
 } from './journal-logic.ts';
 import { expectedPermissionRevision, permissionRevision } from './permission-revision.ts';
 import { PostgresJournalAccess } from './postgres-journal-access.ts';
-import { advisoryLockKey } from './postgres-schema.ts';
+import {
+  runWithLegacyLeaseIsolation,
+  sessionPermissionAdvisoryKey,
+  sessionPermissionWriteAdvisoryKey,
+} from './postgres-permission-lock.ts';
+import { runWithActivePgTransaction } from './postgres-tx-context.ts';
 import type {
   RememberPermissionOptions,
   SessionIsolationMetadata,
@@ -30,15 +35,6 @@ interface ActivePermissionTransaction {
   ctx: SessionPermissionLockContext;
 }
 
-function isPostgresLockTimeoutError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: unknown }).code === '55P03'
-  );
-}
-
 export abstract class PostgresJournalSessions extends PostgresJournalAccess {
   private readonly permissionTx = new AsyncLocalStorage<ActivePermissionTransaction>();
 
@@ -47,8 +43,13 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     return active && active.sessionId === sessionId ? active : undefined;
   }
 
-  private sessionPermissionAdvisoryKey(sessionId: string): string {
-    return advisoryLockKey('ai-pier:session-permission', `${this.tables.schema}\0${sessionId}`);
+  private async lockSessionPermissionWriteOrder(tx: SqlExecutor, id: string): Promise<void> {
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
+      sessionPermissionAdvisoryKey(this.tables.schema, id),
+    ]);
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
+      sessionPermissionWriteAdvisoryKey(this.tables.schema, id),
+    ]);
   }
 
   async rememberSessionPermissionMode(
@@ -57,11 +58,18 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     options?: RememberPermissionOptions,
   ): Promise<boolean> {
     const id = sessionId.trim();
-    const active = id ? this.activePermissionTx(id) : undefined;
+    if (!id || !mode.trim()) return false;
+    const active = this.activePermissionTx(id);
     if (active) {
       return this.rememberPermission(active.tx, sessionId, mode, options);
     }
-    return this.runner.transaction((tx) => this.rememberPermission(tx, sessionId, mode, options));
+    return runWithLegacyLeaseIsolation(
+      this.runner,
+      this.tables,
+      id,
+      (tx) => this.rememberPermission(tx, sessionId, mode, options),
+      options?.waitTimeoutMs,
+    );
   }
 
   protected async rememberPermission(
@@ -74,9 +82,7 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     const id = sessionId.trim();
     const permissionMode = mode.trim();
     if (!id || !permissionMode) return false;
-    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
-      this.sessionPermissionAdvisoryKey(id),
-    ]);
+    await this.lockSessionPermissionWriteOrder(tx, id);
     const lockRes = await tx.query<{ max_permission_mode: string }>(
       `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR SHARE`,
       [id],
@@ -162,86 +168,79 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     if (existing) {
       return fn(existing.ctx);
     }
-    const waitTimeoutMs = options?.waitTimeoutMs;
-    const advisoryKey = this.sessionPermissionAdvisoryKey(id);
-    return this.runner.transaction(async (tx) => {
-      if (waitTimeoutMs !== undefined && Number.isFinite(waitTimeoutMs) && waitTimeoutMs > 0) {
-        await tx.query('SELECT set_config($1, $2, true)', [
-          'lock_timeout',
-          `${Math.ceil(waitTimeoutMs)}ms`,
-        ]);
-      }
-      try {
-        await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [advisoryKey]);
-      } catch (error) {
-        if (isPostgresLockTimeoutError(error)) {
-          throw new PierError(
-            'permission_conflict',
-            '该会话的权限模式正在被其他请求更新，请稍后重试。',
-            409,
-          );
-        }
-        throw error;
-      }
-      if (waitTimeoutMs !== undefined && Number.isFinite(waitTimeoutMs) && waitTimeoutMs > 0) {
-        await tx.query('SELECT set_config($1, $2, true)', ['lock_timeout', '0']);
-      }
-      let txAlive = true;
-      const ctx: SessionPermissionLockContext = {
-        assertLockHeld: async () => {
-          if (!txAlive) {
-            throw new PierError(
-              'permission_conflict',
-              '该会话的权限锁事务已中止，请刷新后重试。',
-              409,
-            );
-          }
-          try {
-            const probe = await tx.query<{ ok: number }>('SELECT 1 AS ok');
-            if (probe.rows.length === 0) {
-              txAlive = false;
+    return runWithLegacyLeaseIsolation(
+      this.runner,
+      this.tables,
+      id,
+      async (tx) => {
+        let txAlive = true;
+        const ctx: SessionPermissionLockContext = {
+          assertLockHeld: async () => {
+            if (!txAlive) {
               throw new PierError(
                 'permission_conflict',
-                '该会话的权限锁事务已断开，请刷新后重试。',
+                '该会话的权限锁事务已中止，请刷新后重试。',
                 409,
               );
             }
-          } catch (error) {
-            txAlive = false;
-            if (error instanceof PierError) throw error;
-            throw new PierError(
-              'permission_conflict',
-              '该会话的权限锁事务连接已断开，请刷新后重试。',
-              409,
-            );
-          }
-        },
-      };
-      try {
-        return await this.permissionTx.run({ tx, sessionId: id, ctx }, () => fn(ctx));
-      } finally {
-        txAlive = false;
-      }
-    });
+            try {
+              const probe = await tx.query<{ ok: number }>('SELECT 1 AS ok');
+              if (probe.rows.length === 0) {
+                txAlive = false;
+                throw new PierError(
+                  'permission_conflict',
+                  '该会话的权限锁事务已断开，请刷新后重试。',
+                  409,
+                );
+              }
+            } catch (error) {
+              txAlive = false;
+              if (error instanceof PierError) throw error;
+              throw new PierError(
+                'permission_conflict',
+                '该会话的权限锁事务连接已断开，请刷新后重试。',
+                409,
+              );
+            }
+          },
+        };
+        try {
+          return await runWithActivePgTransaction(
+            this.runner,
+            tx,
+            () => txAlive,
+            () => this.permissionTx.run({ tx, sessionId: id, ctx }, () => fn(ctx)),
+          );
+        } finally {
+          txAlive = false;
+        }
+      },
+      options?.waitTimeoutMs,
+    );
   }
 
   async lockSessionPermissionMode(
     sessionId: string,
     maxPermissionMode: string,
+    options?: SessionPermissionLockOptions,
   ): Promise<SessionPermissionLock> {
-    const id = sessionId.trim();
-    const active = id ? this.activePermissionTx(id) : undefined;
+    const { id } = validatePermissionLockInput(sessionId, maxPermissionMode);
+    const active = this.activePermissionTx(id);
     if (active) {
       return this.lockPermission(active.tx, sessionId, maxPermissionMode);
     }
-    return this.runner.transaction((tx) => this.lockPermission(tx, sessionId, maxPermissionMode));
+    return runWithLegacyLeaseIsolation(
+      this.runner,
+      this.tables,
+      id,
+      (tx) => this.lockPermission(tx, sessionId, maxPermissionMode),
+      options?.waitTimeoutMs,
+    );
   }
 
   protected async lockPermission(tx: SqlExecutor, sessionId: string, maxPermissionMode: string) {
     const { id, mode } = validatePermissionLockInput(sessionId, maxPermissionMode);
-    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
-      this.sessionPermissionAdvisoryKey(id),
-    ]);
+    await this.lockSessionPermissionWriteOrder(tx, id);
     const existingRes = await tx.query<{ max_permission_mode: string; locked_at: string }>(
       `SELECT max_permission_mode, locked_at
          FROM ${this.tables.sessionPermissionLocks}

@@ -136,23 +136,32 @@ export async function validateTargetModelSubmission(input: {
     serviceTier: normalized?.serviceTier,
     provider: input.provider,
     allowModelFallback: input.allowModelFallback,
+    explicitModel,
     canListModels: input.canListModels,
     loadCatalog: loadOnce,
   });
 
   // Fail closed when a proxy auto-selected a catalog-default model (no explicit user entry and
-  // no provider defaultModel) and the catalog failed to load or became unavailable.
-  if (
-    isProxy &&
-    !explicitModel &&
-    !input.provider.defaultModel?.trim() &&
-    (catalogFailed || !cachedCatalog)
-  ) {
-    rejectTargetModelSetting(
-      input.isEn
-        ? 'Unable to verify the target model because the proxy model list failed to load.'
-        : '模型列表加载失败，无法验证当前代理通道的目标模型。',
-    );
+  // no provider defaultModel) and the catalog failed to load, became unavailable, or returned empty.
+  if (isProxy && !explicitModel && !input.provider.defaultModel?.trim()) {
+    if (catalogFailed || !cachedCatalog) {
+      rejectTargetModelSetting(
+        input.isEn
+          ? 'Unable to verify the target model because the proxy model list failed to load.'
+          : '模型列表加载失败，无法验证当前代理通道的目标模型。',
+      );
+    }
+    if (
+      cachedCatalog.models.length === 0 ||
+      !validated.model ||
+      !findReplyModel(cachedCatalog.models, validated.model)
+    ) {
+      rejectTargetModelSetting(
+        input.isEn
+          ? 'No models are currently available for this proxy channel. Enter a model ID manually.'
+          : '当前代理通道未返回可用模型，请手动输入模型 ID 后重试。',
+      );
+    }
   }
 
   // Fail closed when the user explicitly selected a native model that cannot be verified

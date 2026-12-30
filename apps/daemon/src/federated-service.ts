@@ -207,13 +207,42 @@ export class FederatedService extends PierService {
       { id: ref.session },
     );
   }
-  override async setSessionPermissionMode(id: string, mode: string) {
-    if (!parseRemote(id)) return super.setSessionPermissionMode(id, mode);
+  override async setSessionPermissionMode(
+    id: string,
+    mode: string,
+    options?: { signal?: AbortSignal; beforeApply?: () => Promise<void> | void },
+  ) {
+    if (!parseRemote(id)) return super.setSessionPermissionMode(id, mode, options);
+    const assertActive = () => {
+      if (options?.signal?.aborted) {
+        throw new PierError(
+          'permission_conflict',
+          '权限切换请求已取消或连接已断开，请刷新后重试。',
+          409,
+        );
+      }
+    };
+    assertActive();
     const ref = await this.device(id);
-    return this.hub.call<{ permissionMode: string }>(ref.device, 'setPermissionMode', {
-      id: ref.session,
-      mode,
-    });
+    if (!this.hub.online(ref.device))
+      throw new PierError('device_offline', '设备未连接，无法读取或操作原会话。', 503);
+    assertActive();
+    if (options?.beforeApply) {
+      await options.beforeApply();
+      assertActive();
+      const verified = await this.device(id);
+      if (verified.info.ownerId !== ref.info.ownerId)
+        throw new PierError('session_not_found', '设备不存在或已解除配对。', 404);
+      if (!this.hub.online(ref.device))
+        throw new PierError('device_offline', '设备未连接，无法读取或操作原会话。', 503);
+    }
+    return this.hub.call<{ permissionMode: string }>(
+      ref.device,
+      'setPermissionMode',
+      { id: ref.session, mode },
+      undefined,
+      options?.signal ? { signal: options.signal } : undefined,
+    );
   }
   async remoteRuntimes(deviceId: string): Promise<RuntimeSource[]> {
     return loadRemoteRuntimes(this.hub, deviceId);

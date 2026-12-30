@@ -17,9 +17,17 @@ interface Snapshot extends Catalog {
   updatedAt: number;
 }
 interface RefreshFailureState {
+  catalogKey: readonly unknown[];
   queryKey: readonly unknown[];
   cause: unknown;
   failedAt: number;
+  failureGeneration: number;
+}
+interface CatalogVerificationState {
+  generation: number;
+  inFlightAuthoritative: number;
+  lastAuthoritativeSuccessGeneration: number;
+  failure?: RefreshFailureState;
 }
 const maxEntries = 32;
 const maxAge = 24 * 60 * 60_000;
@@ -31,13 +39,13 @@ export const modelCatalogStoragePrefix = `pier:model-catalog:${catalogVersion}:`
 const prefix = modelCatalogStoragePrefix;
 const memorySnapshots = new Map<string, Snapshot>();
 const providerInvalidatedAt = new Map<string, number>();
-const cacheRefreshFailures = new WeakMap<QueryClient, Map<string, RefreshFailureState>>();
+const cacheVerificationStates = new WeakMap<QueryClient, Map<string, CatalogVerificationState>>();
 
-function refreshFailuresFor(cache: QueryClient): Map<string, RefreshFailureState> {
-  let map = cacheRefreshFailures.get(cache);
+function verificationStatesFor(cache: QueryClient): Map<string, CatalogVerificationState> {
+  let map = cacheVerificationStates.get(cache);
   if (!map) {
     map = new Map();
-    cacheRefreshFailures.set(cache, map);
+    cacheVerificationStates.set(cache, map);
   }
   return map;
 }
@@ -46,19 +54,69 @@ function queryKeyId(queryKey: readonly unknown[]): string {
   return JSON.stringify(queryKey);
 }
 
-function getRefreshFailure(
+function verificationStateFor(cache: QueryClient, scope: Scope): CatalogVerificationState {
+  const states = verificationStatesFor(cache);
+  const id = queryKeyId(catalogKey(scope));
+  let state = states.get(id);
+  if (!state) {
+    state = {
+      generation: 0,
+      inFlightAuthoritative: 0,
+      lastAuthoritativeSuccessGeneration: 0,
+    };
+    states.set(id, state);
+  }
+  return state;
+}
+
+function getRefreshFailure(cache: QueryClient, scope: Scope): RefreshFailureState | undefined {
+  return verificationStatesFor(cache).get(queryKeyId(catalogKey(scope)))?.failure;
+}
+
+export function hasCatalogVerificationFailure(cache: QueryClient, scope: Scope): boolean {
+  return Boolean(getRefreshFailure(cache, scope));
+}
+
+function hasInFlightAuthoritativeRefresh(cache: QueryClient, scope: Scope): boolean {
+  return (
+    (verificationStatesFor(cache).get(queryKeyId(catalogKey(scope)))?.inFlightAuthoritative ?? 0) >
+    0
+  );
+}
+
+function canApplyAuthoritativeSuccess(
+  state: CatalogVerificationState,
+  refreshGeneration: number,
+): boolean {
+  if (refreshGeneration < state.lastAuthoritativeSuccessGeneration) return false;
+  if (state.failure && refreshGeneration <= state.failure.failureGeneration) return false;
+  return true;
+}
+
+function clearCatalogVerificationFailure(
   cache: QueryClient,
+  scope: Scope,
+  refreshGeneration: number,
+): boolean {
+  const state = verificationStateFor(cache, scope);
+  if (!canApplyAuthoritativeSuccess(state, refreshGeneration)) return false;
+  state.failure = undefined;
+  state.lastAuthoritativeSuccessGeneration = Math.max(
+    state.lastAuthoritativeSuccessGeneration,
+    refreshGeneration,
+  );
+  return true;
+}
+
+function isNonRefreshCatalogQuery(
+  baseKey: readonly unknown[],
   queryKey: readonly unknown[],
-): RefreshFailureState | undefined {
-  return refreshFailuresFor(cache).get(queryKeyId(queryKey));
-}
-
-function hasRefreshFailure(cache: QueryClient, queryKey: readonly unknown[]): boolean {
-  return refreshFailuresFor(cache).has(queryKeyId(queryKey));
-}
-
-function clearCatalogVerificationFailure(cache: QueryClient, queryKey: readonly unknown[]): void {
-  refreshFailuresFor(cache).delete(queryKeyId(queryKey));
+): boolean {
+  if (queryKey.length < baseKey.length) return false;
+  for (let i = 0; i < baseKey.length; i += 1) {
+    if (queryKey[i] !== baseKey[i]) return false;
+  }
+  return queryKey[baseKey.length + 2] !== 'refresh' && queryKey[queryKey.length - 1] !== 'refresh';
 }
 
 function revokeCatalogVerification(
@@ -66,13 +124,20 @@ function revokeCatalogVerification(
   scope: Scope,
   queryKey: readonly unknown[],
   cause: unknown,
+  refreshGeneration: number,
 ): void {
-  refreshFailuresFor(cache).set(queryKeyId(queryKey), {
+  const state = verificationStateFor(cache, scope);
+  if (refreshGeneration < state.lastAuthoritativeSuccessGeneration) return;
+  const baseKey = catalogKey(scope);
+  state.generation += 1;
+  state.failure = {
+    catalogKey: baseKey,
     queryKey,
     cause,
     failedAt: Date.now(),
-  });
-  const shared = [...catalogKey(scope), 'metadata'];
+    failureGeneration: state.generation,
+  };
+  const shared = [...baseKey, 'metadata'];
   cache.removeQueries({ queryKey: shared, exact: true });
   const key = storageKey(scope);
   memorySnapshots.delete(key);
@@ -83,7 +148,10 @@ function revokeCatalogVerification(
       console.warn('[ai-pier] Failed to clear model catalog snapshot from storage:', storageError);
     }
   }
-  void cache.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
+  const predicate = (query: { queryKey: readonly unknown[] }) =>
+    isNonRefreshCatalogQuery(baseKey, query.queryKey);
+  void cache.cancelQueries({ predicate });
+  void cache.invalidateQueries({ predicate, refetchType: 'none' });
 }
 
 function providerInvalidationKey(client: PierClient, providerId?: string): string {
@@ -105,10 +173,16 @@ function isRecentCatalogError(
 
 function shouldPrefetchModelCatalog(
   cache: QueryClient,
+  scope: Scope,
   queryKey: readonly unknown[],
   invalidatedAfter: number,
 ): boolean {
-  if (hasRefreshFailure(cache, queryKey)) return false;
+  if (
+    hasCatalogVerificationFailure(cache, scope) ||
+    hasInFlightAuthoritativeRefresh(cache, scope)
+  ) {
+    return false;
+  }
   const state = cache.getQueryState<ReplyModels>(queryKey);
   if (!state) return true;
   if (state.fetchStatus === 'fetching') return false;
@@ -223,56 +297,83 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
   const provider = providerId || nativeProviderId;
   const invalidationKey = providerInvalidationKey(client, provider);
   const invalidatedAfter = () => providerInvalidatedAt.get(invalidationKey) ?? 0;
-  const shared = [...catalogKey(scope), 'metadata'];
+  const baseKey = catalogKey(scope);
+  const shared = [...baseKey, 'metadata'];
   const targetQueryKey = [
-    ...catalogKey(scope),
+    ...baseKey,
     proxy ? 'provider' : sessionId ? 'reply' : 'create',
     proxy ? '' : (sessionId ?? (cwd?.trim() || '')),
   ];
-  const known = () => recent(cache.getQueryData<Snapshot>(shared)) ?? readModelCatalog(scope);
-  const load = async (signal: AbortSignal, refresh = false) => {
-    try {
-      const data = proxy
-        ? await client.providerModels(provider, { deviceId, signal, refresh })
-        : sessionId
-          ? await client.replyModels(sessionId, { signal, refresh })
-          : await client.createModels(agent, cwd || undefined, { deviceId, signal, refresh });
-      if (!signal.aborted) {
-        clearCatalogVerificationFailure(cache, targetQueryKey);
-        const { models, controls } = data;
-        cache.setQueryDefaults(['model-catalog', catalogVersion], { gcTime: 30 * 60_000 });
-        if (snapshotMaxAge({ models, controls }) > 0) {
-          cache.setQueryData<Snapshot>(shared, { models, controls, updatedAt: Date.now() });
-        }
-        saveModelCatalog(scope, data);
-      }
-      return data;
-    } catch (cause) {
-      if (!signal.aborted && (refresh || hasRefreshFailure(cache, targetQueryKey))) {
-        revokeCatalogVerification(cache, scope, targetQueryKey, cause);
-      }
-      throw cause;
+  const known = () =>
+    hasCatalogVerificationFailure(cache, scope)
+      ? undefined
+      : (recent(cache.getQueryData<Snapshot>(shared)) ?? readModelCatalog(scope));
+  const persistSnapshot = (data: ReplyModels) => {
+    const { models, controls } = data;
+    cache.setQueryDefaults(['model-catalog', catalogVersion], { gcTime: 30 * 60_000 });
+    if (snapshotMaxAge({ models, controls }) > 0) {
+      cache.setQueryData<Snapshot>(shared, { models, controls, updatedAt: Date.now() });
+    } else {
+      cache.removeQueries({ queryKey: shared, exact: true });
     }
+    saveModelCatalog(scope, data);
+  };
+  const fetchTransport = (signal: AbortSignal, refresh: boolean) =>
+    proxy
+      ? client.providerModels(provider, { deviceId, signal, refresh })
+      : sessionId
+        ? client.replyModels(sessionId, { signal, refresh })
+        : client.createModels(agent, cwd || undefined, { deviceId, signal, refresh });
+  // Ordinary (non-forceRefresh) queries may NEVER clear an authoritative refresh failure
+  // or resurrect cached snapshots after a failed or newer authoritative refresh.
+  const loadOrdinary = async (signal: AbortSignal): Promise<ReplyModels> => {
+    const initial = verificationStateFor(cache, scope);
+    const startGeneration = initial.generation;
+    const startSuccessGen = initial.lastAuthoritativeSuccessGeneration;
+    const startedDuringAuthoritative = initial.inFlightAuthoritative > 0;
+    const data = await fetchTransport(signal, false);
+    if (!signal.aborted) {
+      const state = verificationStateFor(cache, scope);
+      if (state.failure) {
+        throw state.failure.cause;
+      }
+      if (
+        !startedDuringAuthoritative &&
+        state.inFlightAuthoritative === 0 &&
+        state.generation === startGeneration &&
+        state.lastAuthoritativeSuccessGeneration === startSuccessGen
+      ) {
+        persistSnapshot(data);
+      } else {
+        return cache.getQueryData<ReplyModels>(targetQueryKey) ?? data;
+      }
+    }
+    return data;
   };
   return {
-    load,
+    baseKey,
+    fetchTransport,
+    persistSnapshot,
     known,
     options: queryOptions<ReplyModels>({
       // Only the transport result is scoped. A warm catalog is usable immediately across scopes.
       queryKey: targetQueryKey,
-      queryFn: ({ signal }) => load(signal, hasRefreshFailure(cache, targetQueryKey)),
+      queryFn: ({ signal }) => loadOrdinary(signal),
       placeholderData: known,
       staleTime: (query) => {
-        if (hasRefreshFailure(cache, query.queryKey)) return 0;
+        if (hasCatalogVerificationFailure(cache, scope)) return 0;
         const current = query.state.data;
         if (!current || current.models.length === 0 || current.controls?.effort === false) return 0;
         return 5 * 60_000;
       },
       refetchOnMount: (query) =>
-        hasRefreshFailure(cache, query.queryKey) ||
+        !hasCatalogVerificationFailure(cache, scope) &&
         !isRecentCatalogError(query.state, invalidatedAfter()),
       refetchOnWindowFocus: (query) =>
-        !hasRefreshFailure(cache, query.queryKey) &&
+        !hasCatalogVerificationFailure(cache, scope) &&
+        !isRecentCatalogError(query.state, invalidatedAfter()),
+      refetchOnReconnect: (query) =>
+        !hasCatalogVerificationFailure(cache, scope) &&
         !isRecentCatalogError(query.state, invalidatedAfter()),
       gcTime: 30 * 60_000,
       retry: false,
@@ -282,16 +383,22 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
 }
 
 export async function refreshModelCatalog(cache: QueryClient, scope: Scope): Promise<ReplyModels> {
-  const { options, load } = modelCatalogOptions(scope, cache);
+  const { baseKey, options, fetchTransport, persistSnapshot } = modelCatalogOptions(scope, cache);
   const targetQueryKey = options.queryKey;
+  const state = verificationStateFor(cache, scope);
+  state.generation += 1;
+  const refreshGeneration = state.generation;
+  state.inFlightAuthoritative += 1;
+  const nonRefreshPredicate = (query: { queryKey: readonly unknown[] }) =>
+    isNonRefreshCatalogQuery(baseKey, query.queryKey);
   let aborted = false;
   try {
-    await cache.cancelQueries({ queryKey: targetQueryKey, exact: true });
+    await cache.cancelQueries({ predicate: nonRefreshPredicate });
     // Fetch the explicit refresh separately so normal observers keep their displayed list on error,
     // while immediately revoking submission verification eligibility until a fresh catalog succeeds.
     const data = await cache.fetchQuery({
       ...options,
-      queryKey: [...targetQueryKey, 'refresh'],
+      queryKey: [...targetQueryKey, 'refresh', refreshGeneration],
       staleTime: 0,
       gcTime: 0,
       queryFn: ({ signal }) => {
@@ -302,18 +409,26 @@ export async function refreshModelCatalog(cache: QueryClient, scope: Scope): Pro
           },
           { once: true },
         );
-        return load(signal, true);
+        return fetchTransport(signal, true);
       },
     });
-    await cache.cancelQueries({ queryKey: targetQueryKey, exact: true });
-    clearCatalogVerificationFailure(cache, targetQueryKey);
+    if (aborted) return data;
+    await cache.cancelQueries({ predicate: nonRefreshPredicate });
+    if (!clearCatalogVerificationFailure(cache, scope, refreshGeneration)) {
+      const latestFailure = getRefreshFailure(cache, scope);
+      if (latestFailure) throw latestFailure.cause;
+      return cache.getQueryData<ReplyModels>(targetQueryKey) ?? data;
+    }
+    persistSnapshot(data);
     cache.setQueryData(targetQueryKey, data);
     return data;
   } catch (cause) {
     if (!aborted) {
-      revokeCatalogVerification(cache, scope, targetQueryKey, cause);
+      revokeCatalogVerification(cache, scope, targetQueryKey, cause, refreshGeneration);
     }
     throw cause;
+  } finally {
+    state.inFlightAuthoritative = Math.max(0, state.inFlightAuthoritative - 1);
   }
 }
 
@@ -323,7 +438,11 @@ export function loadModelCatalog(
   options?: { force?: boolean },
 ): Promise<ReplyModels> {
   const { options: queryOpts } = modelCatalogOptions(scope, cache);
-  if (options?.force || hasRefreshFailure(cache, queryOpts.queryKey)) {
+  if (
+    options?.force ||
+    hasCatalogVerificationFailure(cache, scope) ||
+    hasInFlightAuthoritativeRefresh(cache, scope)
+  ) {
     return refreshModelCatalog(cache, scope);
   }
   return cache.fetchQuery(queryOpts);
@@ -341,7 +460,7 @@ export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
     if (
       enabled &&
       !open &&
-      shouldPrefetchModelCatalog(cache, options.queryKey, invalidatedAfter())
+      shouldPrefetchModelCatalog(cache, scope, options.queryKey, invalidatedAfter())
     ) {
       void cache.prefetchQuery(options);
     }
@@ -368,7 +487,7 @@ export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
       });
     }
   }
-  const activeRefreshFailure = getRefreshFailure(cache, options.queryKey);
+  const activeRefreshFailure = getRefreshFailure(cache, scope);
   const data: ReplyModels | undefined = query.data ?? known();
   const isLiveData = Boolean(query.data && !query.isPlaceholderData && !activeRefreshFailure);
   return {
@@ -393,11 +512,9 @@ export function useWarmModelCatalog(scope: Scope, enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     const run = () => {
-      const { options, invalidatedAfter } = modelCatalogOptions(
-        { client, deviceId, agent, providerId, cwd, proxy },
-        cache,
-      );
-      if (shouldPrefetchModelCatalog(cache, options.queryKey, invalidatedAfter())) {
+      const currentScope = { client, deviceId, agent, providerId, cwd, proxy };
+      const { options, invalidatedAfter } = modelCatalogOptions(currentScope, cache);
+      if (shouldPrefetchModelCatalog(cache, currentScope, options.queryKey, invalidatedAfter())) {
         void cache.prefetchQuery(options);
       }
     };
@@ -430,10 +547,10 @@ export function forgetProviderModelCatalog(
     key[3] === '' &&
     typeof key[5] === 'string' &&
     ids.includes(key[5]);
-  const failures = refreshFailuresFor(cache);
-  for (const [key, entry] of [...failures.entries()]) {
-    if (matches(entry.queryKey)) {
-      failures.delete(key);
+  const states = verificationStatesFor(cache);
+  for (const entry of states.values()) {
+    if (entry.failure && matches(entry.failure.catalogKey)) {
+      entry.failure = undefined;
     }
   }
   cache.removeQueries({ predicate: (query) => matches(query.queryKey) && !query.isActive() });

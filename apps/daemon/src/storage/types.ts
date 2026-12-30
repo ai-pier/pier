@@ -126,6 +126,8 @@ export interface RememberPermissionOptions {
    * operation derived its mode from. A newer explicit preference wins.
    */
   expectedRevision?: number;
+  /** Maximum time in milliseconds to wait for a legacy/concurrent permission lock before throwing 409. */
+  waitTimeoutMs?: number;
 }
 
 export interface SessionPermissionPreference {
@@ -282,6 +284,7 @@ export interface JournalStorage {
   lockSessionPermissionMode(
     sessionId: string,
     maxPermissionMode: string,
+    options?: SessionPermissionLockOptions,
   ): Promise<SessionPermissionLock>;
   sessionPermissionLock(sessionId: string): Promise<SessionPermissionLock | undefined>;
   allSessionPermissionLocks(): Promise<Map<string, SessionPermissionLock>>;
@@ -443,6 +446,7 @@ export type JournalStoreInput =
       lockSessionPermissionMode(
         sessionId: string,
         maxPermissionMode: string,
+        options?: SessionPermissionLockOptions,
       ): MaybePromise<SessionPermissionLock>;
       sessionPermissionLock(sessionId: string): MaybePromise<SessionPermissionLock | undefined>;
       allSessionPermissionLocks(): MaybePromise<Map<string, SessionPermissionLock>>;
