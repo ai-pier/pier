@@ -279,6 +279,7 @@ export interface BriefingStoreLike {
   // Inbox filter rules
   listInboxRules(ownerId: string): MaybePromise<InboxFilterRule[]>;
   listAllInboxRules(): MaybePromise<InboxFilterRule[]>;
+  getInboxRulesVersion(ownerId?: string): MaybePromise<string>;
   getInboxRule(ownerId: string, id: string): MaybePromise<InboxFilterRule | undefined>;
   saveInboxRule(rule: InboxFilterRule): MaybePromise<InboxFilterRule>;
   deleteInboxRule(ownerId: string, id: string): MaybePromise<boolean>;

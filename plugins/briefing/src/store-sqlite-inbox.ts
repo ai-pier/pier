@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { parseAncestorGroupIdsFromMetadataJson } from './coordinator-mutex.ts';
 import {
@@ -46,6 +46,62 @@ export class SqliteBriefingInboxRepo {
     return this.queryAll<BriefingInboxRuleRow>(
       'SELECT * FROM briefing_inbox_rules ORDER BY owner_id ASC, priority ASC, created_at ASC, id ASC',
     ).map(rowToInboxRule);
+  }
+
+  getInboxRulesVersion(ownerId?: string): string {
+    const row = ownerId
+      ? this.queryOne<{
+          cnt: number;
+          max_updated_at: string;
+          enabled_cnt: number;
+          raw: string;
+        }>(
+          `SELECT COUNT(*) AS cnt,
+                  COALESCE(MAX(updated_at), '') AS max_updated_at,
+                  COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) AS enabled_cnt,
+                  COALESCE(GROUP_CONCAT(
+                    owner_id || ':' || id || ':' || name || ':' || enabled || ':' || priority || ':' ||
+                    source_mode || ':' || action || ':' || coordinator_id || ':' || updated_at || ':' ||
+                    COALESCE(config_json, ''),
+                    CHAR(31)
+                  ), '') AS raw
+             FROM (
+               SELECT owner_id, id, name, enabled, priority, source_mode, action, coordinator_id, updated_at, config_json
+                 FROM briefing_inbox_rules
+                WHERE owner_id = ?
+                ORDER BY owner_id ASC, id ASC
+             )`,
+          ownerId,
+        )
+      : this.queryOne<{
+          cnt: number;
+          max_updated_at: string;
+          enabled_cnt: number;
+          raw: string;
+        }>(
+          `SELECT COUNT(*) AS cnt,
+                  COALESCE(MAX(updated_at), '') AS max_updated_at,
+                  COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) AS enabled_cnt,
+                  COALESCE(GROUP_CONCAT(
+                    owner_id || ':' || id || ':' || name || ':' || enabled || ':' || priority || ':' ||
+                    source_mode || ':' || action || ':' || coordinator_id || ':' || updated_at || ':' ||
+                    COALESCE(config_json, ''),
+                    CHAR(31)
+                  ), '') AS raw
+             FROM (
+               SELECT owner_id, id, name, enabled, priority, source_mode, action, coordinator_id, updated_at, config_json
+                 FROM briefing_inbox_rules
+                ORDER BY owner_id ASC, id ASC
+             )`,
+        );
+    const cnt = Number(row?.cnt ?? 0);
+    const maxUpdated = row?.max_updated_at ?? '';
+    const enabledCnt = Number(row?.enabled_cnt ?? 0);
+    const digest = createHash('sha256')
+      .update(row?.raw ?? '')
+      .digest('hex')
+      .slice(0, 32);
+    return `${cnt}:${maxUpdated}:${enabledCnt}:${digest}`;
   }
 
   getInboxRule(ownerId: string, id: string): InboxFilterRule | undefined {

@@ -993,6 +993,194 @@ test(
     await assertReadableContrast(mobile, 'mobile 390 light done tab');
     await mobile.close();
 
+    // --- 3. Mobile 390x844 Light & Dark P1-2 Isolation Regression ---
+    // (a) Appending unsent text while reply POST is in flight must preserve new draft after 200 OK
+    // (b) While item A is sending, switching to item B keeps B enabled; A failing with 'A-only-error'
+    //     must NOT leak into B and must display on A when reopened.
+    const upMobA = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        dedupeKey: 'inbox:alpha:mobile-iso-a',
+        sessionId: alphaId,
+        groupTitle: 'AI Pier 发布',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        title: '移动端并发草稿项 A',
+        summary: '验证发送中追加草稿保留与失败隔离',
+      },
+    });
+    const mobAId = upMobA.json<{ item: { id: string } }>().item.id;
+
+    const upMobB = await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/items/upsert',
+      headers,
+      payload: {
+        dedupeKey: 'inbox:extra1:mobile-iso-b',
+        sessionId: extraOneId,
+        groupTitle: 'AI Pier 发布',
+        bucket: 'action_needed',
+        priority: 'urgent',
+        title: '移动端并发隔离项 B',
+        summary: '验证 A 发送中/失败时 B 独立可用',
+      },
+    });
+    const mobBId = upMobB.json<{ item: { id: string } }>().item.id;
+
+    const mobileIso = await browser.newPage({
+      locale: 'zh-CN',
+      viewport: { width: 390, height: 844 },
+    });
+    mobileIso.setDefaultTimeout(8000);
+    mobileIso.on('pageerror', (err) => errors.push(`[mobileIso] pageerror: ${err.message}`));
+
+    let replyARouteMode: 'hold-ok' | 'hold-fail' | 'pass' = 'hold-ok';
+    let replyAEnteredResolve!: () => void;
+    let replyAEntered = new Promise<void>((r) => {
+      replyAEnteredResolve = r;
+    });
+    let releaseReplyA!: () => void;
+    let replyAGate = new Promise<void>((r) => {
+      releaseReplyA = r;
+    });
+
+    await mobileIso.route(`**/api/plugins/briefing/items/${mobAId}/reply`, async (route) => {
+      if (replyARouteMode === 'pass') {
+        await route.continue();
+        return;
+      }
+      const mode = replyARouteMode;
+      replyAEnteredResolve();
+      await replyAGate;
+      if (mode === 'hold-ok') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            item: { id: mobAId, status: 'open' },
+            receipt: { operationId: 'mock-ok-a', state: 'completed' },
+            requestId: 'mock-req-a',
+          }),
+        });
+      } else {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: { code: 'internal_error', message: 'A-only-error' },
+          }),
+        });
+      }
+    });
+
+    await mobileIso.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    const mobIsoTab = mobileIso.locator(
+      '[data-testid="mobile-tabbar"] [data-workspace-view-tab="briefing"]',
+    );
+    await mobIsoTab.waitFor();
+    await mobIsoTab.click();
+    await mobileIso.getByTestId('briefing-view-root').waitFor();
+    await mobileIso.getByTestId(`briefing-card-${mobAId}`).waitFor();
+    await mobileIso.getByTestId(`briefing-card-${mobBId}`).waitFor();
+
+    // (a) Dark mode 390x844: submit A, type 'unsent-change' while in flight -> 200 OK must NOT wipe new draft
+    await mobileIso.evaluate(() => {
+      document.documentElement.dataset.theme = 'dark';
+    });
+    await mobileIso.getByTestId(`briefing-reply-toggle-${mobAId}`).click();
+    await mobileIso.getByTestId('briefing-mobile-reply-sheet').waitFor();
+    await mobileIso.getByTestId('briefing-mobile-reply-input').fill('initial-reply');
+    await mobileIso.getByTestId('briefing-mobile-reply-send').click();
+    await replyAEntered;
+    await mobileIso.getByTestId('briefing-mobile-reply-input').fill('initial-reply unsent-change');
+    releaseReplyA();
+    // Wait for sending button to finish settling (text returns from '发送中…' to '发送并完成')
+    await mobileIso.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="briefing-mobile-reply-send"]');
+      return btn instanceof HTMLButtonElement && !btn.disabled;
+    });
+    assert.equal(
+      await mobileIso.getByTestId('briefing-mobile-reply-sheet').isVisible(),
+      true,
+      'mobile 390 dark: sheet must stay open when user appended unsent draft during send',
+    );
+    assert.equal(
+      await mobileIso.getByTestId('briefing-mobile-reply-input').inputValue(),
+      'initial-reply unsent-change',
+      'mobile 390 dark: unsent text typed mid-send must NOT be wiped on send completion',
+    );
+    await assertNoHorizontalOverflow(mobileIso, 'mobile 390 dark mid-send draft preserved');
+
+    // (b) Light & Dark 390x844: while A is sending, switch to B -> B stays enabled; A fails with 'A-only-error' -> B shows 0 error, A shows 'A-only-error'
+    replyARouteMode = 'hold-fail';
+    replyAEntered = new Promise<void>((r) => {
+      replyAEnteredResolve = r;
+    });
+    replyAGate = new Promise<void>((r) => {
+      releaseReplyA = r;
+    });
+
+    await mobileIso.getByTestId('briefing-mobile-reply-send').click();
+    await replyAEntered;
+    // Dismiss A's sheet while A is still in flight, switch to light mode, open B
+    await mobileIso.getByTestId('briefing-mobile-reply-close').click();
+    await mobileIso.getByTestId('briefing-mobile-reply-sheet').waitFor({ state: 'hidden' });
+    await mobileIso.evaluate(() => {
+      document.documentElement.dataset.theme = 'light';
+    });
+    await mobileIso.getByTestId(`briefing-reply-toggle-${mobBId}`).click();
+    await mobileIso.getByTestId('briefing-mobile-reply-sheet').waitFor();
+    await mobileIso.getByTestId('briefing-mobile-reply-input').fill('reply-for-B');
+    assert.equal(
+      await mobileIso.getByTestId('briefing-mobile-reply-send').isDisabled(),
+      false,
+      'mobile 390 light: B send button must remain enabled while A is sending',
+    );
+    await assertNoHorizontalOverflow(mobileIso, 'mobile 390 light B enabled while A sending');
+
+    // Release A to fail with 'A-only-error' while user is viewing B
+    releaseReplyA();
+    // Wait until A's reply button on list is no longer busy (request settled)
+    await mobileIso.waitForFunction((aId) => {
+      const btn = document.querySelector(`[data-testid="briefing-reply-toggle-${aId}"]`);
+      return btn instanceof HTMLButtonElement && !btn.disabled;
+    }, mobAId);
+    assert.equal(
+      await mobileIso.getByTestId('briefing-mobile-reply-error').count(),
+      0,
+      'mobile 390 light: A failure error must NOT leak onto B sheet',
+    );
+    assert.equal(
+      await mobileIso.getByTestId('briefing-mobile-reply-input').inputValue(),
+      'reply-for-B',
+      'mobile 390 light: B draft must remain intact when A fails',
+    );
+
+    // Switch to dark mode, close B, reopen A -> A must show 'A-only-error' & keep A's draft
+    await mobileIso.evaluate(() => {
+      document.documentElement.dataset.theme = 'dark';
+    });
+    await mobileIso.getByTestId('briefing-mobile-reply-close').click();
+    await mobileIso.getByTestId('briefing-mobile-reply-sheet').waitFor({ state: 'hidden' });
+    await mobileIso.getByTestId(`briefing-reply-toggle-${mobAId}`).click();
+    await mobileIso.getByTestId('briefing-mobile-reply-sheet').waitFor();
+    await mobileIso.getByTestId('briefing-mobile-reply-error').waitFor();
+    assert.ok(
+      (await mobileIso.getByTestId('briefing-mobile-reply-error').textContent())?.includes(
+        'A-only-error',
+      ),
+      'mobile 390 dark: A sheet must preserve its own A-only-error message',
+    );
+    assert.equal(
+      await mobileIso.getByTestId('briefing-mobile-reply-input').inputValue(),
+      'initial-reply unsent-change',
+      'mobile 390 dark: A draft must still be retained after A failure',
+    );
+    await mobileIso.close();
+
     assert.deepEqual(errors, [], `Unexpected browser errors:\n${errors.join('\n')}`);
   },
 );

@@ -45,6 +45,26 @@ export class PostgresBriefingInboxRepo {
     return res.rows.map(rowToInboxRule);
   }
 
+  async getInboxRulesVersion(ownerId?: string): Promise<string> {
+    const whereClause = ownerId ? 'WHERE owner_id = $1' : '';
+    const params = ownerId ? [ownerId] : [];
+    const res = await this.db.query<{ version: string }>(
+      `SELECT COUNT(*)::text || ':' ||
+              COALESCE(MAX(updated_at), '') || ':' ||
+              COALESCE(SUM(CASE WHEN enabled THEN 1 ELSE 0 END), 0)::text || ':' ||
+              md5(COALESCE(string_agg(
+                owner_id || ':' || id || ':' || name || ':' || enabled::text || ':' ||
+                priority::text || ':' || source_mode || ':' || action || ':' ||
+                coordinator_id || ':' || updated_at || ':' || COALESCE(config_json, ''),
+                E'\\x1f' ORDER BY owner_id ASC, id ASC
+              ), '')) AS version
+         FROM ${this.t.inboxRules}
+        ${whereClause}`,
+      params,
+    );
+    return res.rows[0]?.version ?? '0::0:d41d8cd98f00b204e9800998ecf8427e';
+  }
+
   async getInboxRule(ownerId: string, id: string): Promise<InboxFilterRule | undefined> {
     const res = await this.db.query<BriefingInboxRuleRow & Record<string, unknown>>(
       `SELECT * FROM ${this.t.inboxRules} WHERE owner_id = $1 AND id = $2`,

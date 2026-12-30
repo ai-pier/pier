@@ -257,6 +257,10 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.inbox.listAllInboxRules();
   }
+  getInboxRulesVersion(ownerId?: string): string {
+    this.ensureOpen();
+    return this.inbox.getInboxRulesVersion(ownerId);
+  }
   getInboxRule(ownerId: string, id: string): InboxFilterRule | undefined {
     this.ensureOpen();
     return this.inbox.getInboxRule(ownerId, id);

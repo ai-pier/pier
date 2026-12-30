@@ -307,6 +307,10 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.inbox.listAllInboxRules();
   }
+  getInboxRulesVersion(ownerId?: string): Promise<string> {
+    this.ensureOpen();
+    return this.inbox.getInboxRulesVersion(ownerId);
+  }
   getInboxRule(ownerId: string, id: string): Promise<InboxFilterRule | undefined> {
     this.ensureOpen();
     return this.inbox.getInboxRule(ownerId, id);

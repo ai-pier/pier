@@ -6012,9 +6012,7 @@ test('plugin-briefing Track 95E (101-B P2-4 & P2-5): collector single listSessio
       `[${driver}] Non-lead member must not be ingested under default leads rule`,
     );
 
-    // 2. P2-4: Second non-lead event hits rules cache (0 extra DB rule queries)
-    const rulesReadsBefore = listInboxRulesCalls;
-    const allRulesReadsBefore = listAllInboxRulesCalls;
+    // 2. P2-4: Steady-state non-lead events hit rules cache (0 extra DB rule queries after cold-start seed)
     await service.collector.handleNativeEvent({
       cursor: 2,
       type: 'turn.completed',
@@ -6025,7 +6023,19 @@ test('plugin-briefing Track 95E (101-B P2-4 & P2-5): collector single listSessio
       turnId: 't-mem-2',
       payload: { turnId: 't-mem-2' },
     });
-    assert.equal(readSessionCalls, 0, `[${driver}] Second non-lead event still 0 readSession()`);
+    const rulesReadsBefore = listInboxRulesCalls;
+    const allRulesReadsBefore = listAllInboxRulesCalls;
+    await service.collector.handleNativeEvent({
+      cursor: 21,
+      type: 'turn.completed',
+      sessionId: 's-member-1',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 't-mem-2b',
+      payload: { turnId: 't-mem-2b' },
+    });
+    assert.equal(readSessionCalls, 0, `[${driver}] Cached non-lead events still 0 readSession()`);
     assert.equal(
       listInboxRulesCalls,
       rulesReadsBefore,
@@ -6261,6 +6271,294 @@ test('plugin-briefing Track 95E (101-B P2-4 & P2-5): collector single listSessio
       readCursorCalls,
       4,
       `[${driver}] Explicit reconcileInboxState must bypass cooldown immediately`,
+    );
+  }
+});
+
+test('plugin-briefing Track 95E R1 (P1-1 & P2): stale rule query never backfills cache, cross-instance rules version consistency, and stale inFlight reconcile re-runs after write (SQLite + PGlite)', async (t) => {
+  for (const driver of ['sqlite', 'pglite'] as const) {
+    let clockMs = Date.parse('2026-12-30T11:00:00.000Z');
+    const now = () => clockMs;
+
+    let storeA: SqliteBriefingStore | PostgresBriefingStore;
+    let storeB: SqliteBriefingStore | PostgresBriefingStore;
+    if (driver === 'sqlite') {
+      const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-t95e-r1-'));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      storeA = new SqliteBriefingStore(dir);
+      storeB = new SqliteBriefingStore(dir);
+    } else {
+      const pg = new PGlite();
+      t.after(async () => {
+        await pg.close();
+      });
+      const dbCtx = createPgliteDbContext(pg, 'briefing_t95e_r1');
+      const pgA = new PostgresBriefingStore(dbCtx);
+      await pgA.init();
+      const pgB = new PostgresBriefingStore(dbCtx);
+      await pgB.init();
+      storeA = pgA;
+      storeB = pgB;
+    }
+
+    const sessions = [
+      {
+        id: 's-r1-member',
+        title: 'Member R1',
+        agent: 'codex',
+        cwd: '/tmp/r1',
+        device: { id: 'local', name: 'local', online: true },
+        archived: false,
+      },
+      {
+        id: 's-r1-lead',
+        title: 'Lead R1',
+        agent: 'codex',
+        cwd: '/tmp/r1',
+        device: { id: 'local', name: 'local', online: true },
+        archived: false,
+      },
+    ];
+    const topology = new Map([
+      ['s-r1-member', { groupId: 'g-r1', groupTitle: 'Matter R1', role: 'member' as const }],
+      ['s-r1-lead', { groupId: 'g-r1', groupTitle: 'Matter R1', role: 'lead' as const }],
+    ]);
+
+    const readCursors: Record<string, string> = {};
+    let readCursorCalls = 0;
+    let pauseFirstCursorRead: (() => Promise<void>) | undefined;
+    let readSessionCallsA = 0;
+    let readSessionCallsB = 0;
+
+    const makeHost = (onReadSession: () => void) => ({
+      log() {},
+      notifyWorkspaceChange() {},
+      onEvent: () => () => {},
+      onHumanSendLifecycle: () => () => {},
+      registerAttentionProvider() {},
+      getRequestPrincipal: () => ({ role: 'admin' as const, id: 'admin' }),
+      authorizeResource: async () => true,
+      authorizeSession: async () => true,
+      captureSubject: () => undefined,
+      listSessions: async () => ({ sessions }),
+      listSessionsForRequest: async () => ({ sessions }),
+      readSessionTopologyOverview: async () => ({ hasProvider: true, items: topology }),
+      readSession: async (sessionId: string) => {
+        onReadSession();
+        return {
+          session: sessions.find((s) => s.id === sessionId),
+          messages: [
+            {
+              id: `m-${sessionId}-${clockMs}`,
+              role: 'assistant',
+              text: `Reply from ${sessionId}`,
+              turnId: 't-r1',
+              createdAt: new Date(clockMs).toISOString(),
+            },
+          ],
+        };
+      },
+      readSessionReadCursors: async (opts: { sessionIds?: readonly string[] }) => {
+        readCursorCalls += 1;
+        if (pauseFirstCursorRead) {
+          const hook = pauseFirstCursorRead;
+          pauseFirstCursorRead = undefined;
+          await hook();
+        }
+        const out: Record<string, string> = {};
+        for (const id of opts.sessionIds ?? []) {
+          if (readCursors[id]) out[id] = readCursors[id]!;
+        }
+        return out;
+      },
+    });
+
+    const fakeReq = { headers: {} };
+    const serviceA = new BriefingService(
+      makeHost(() => {
+        readSessionCallsA += 1;
+      }) as unknown as ConstructorParameters<typeof BriefingService>[0],
+      storeA,
+      { now },
+    );
+    const serviceB = new BriefingService(
+      makeHost(() => {
+        readSessionCallsB += 1;
+      }) as unknown as ConstructorParameters<typeof BriefingService>[0],
+      storeB,
+      { now },
+    );
+    t.after(async () => {
+      await serviceA.close();
+      await serviceB.close();
+    });
+
+    // Seed default rule and warm caches on both instances
+    await serviceA.collector.ensureDefaultRules('admin');
+    await serviceB.collector.ensureDefaultRules('admin');
+
+    // --- P1-1 Case 1: Stale in-flight listInboxRules query must NOT backfill cache after write+invalidation ---
+    let pauseStaleQuery = true;
+    let staleQueryEnteredResolve!: () => void;
+    const staleQueryEntered = new Promise<void>((resolve) => {
+      staleQueryEnteredResolve = resolve;
+    });
+    let releaseStaleQuery!: () => void;
+    const staleQueryGate = new Promise<void>((resolve) => {
+      releaseStaleQuery = resolve;
+    });
+
+    const origListA = storeA.listInboxRules.bind(storeA);
+    (storeA as { listInboxRules: (ownerId: string) => unknown }).listInboxRules = async (
+      ownerId: string,
+    ) => {
+      const snapshot = await origListA(ownerId);
+      if (pauseStaleQuery) {
+        pauseStaleQuery = false;
+        staleQueryEnteredResolve();
+        await staleQueryGate;
+      }
+      return snapshot;
+    };
+
+    // Force a cache miss on A and pause the slow query carrying the OLD rule set (leads-only)
+    serviceA.collector.invalidateRulesCache('admin');
+    const slowReadPromise = serviceA.collector.ensureDefaultRules('admin');
+    await staleQueryEntered;
+
+    // While slowReadPromise is paused, create a NEW rule allowing member sessions (writes DB + invalidates cache)
+    const memberRule = await serviceA.createInboxRule(fakeReq, {
+      name: 'Allow member R1',
+      priority: 5,
+      sourceRoles: ['member'],
+      action: 'inbox_direct',
+    });
+
+    // Release slow old query -> must NOT overwrite cache with old leads-only list
+    releaseStaleQuery();
+    await slowReadPromise;
+
+    const latestRulesOnA = await serviceA.collector.ensureDefaultRules('admin');
+    assert.ok(
+      latestRulesOnA.some((r) => r.id === memberRule.rule.id),
+      `[${driver}] P1-1(1): Stale query resolution must NOT overwrite newer rule in cache`,
+    );
+    await serviceA.collector.handleNativeEvent({
+      cursor: 101,
+      type: 'turn.completed',
+      sessionId: 's-r1-member',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 'r1-m1',
+      payload: { turnId: 'r1-m1' },
+    });
+    assert.equal(
+      readSessionCallsA,
+      1,
+      `[${driver}] P1-1(1): Member event on A must use new rule immediately`,
+    );
+
+    // --- P1-1 Case 2: Cross-instance shared DB consistency (A mutates rules -> B sees immediately) ---
+    // B cached the old leads-only default rule earlier; without calling invalidateRulesCache on B,
+    // B must immediately observe the member rule written by A via persisted DB rules version!
+    await serviceB.collector.handleNativeEvent({
+      cursor: 102,
+      type: 'turn.completed',
+      sessionId: 's-r1-member',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 'r1-m2',
+      payload: { turnId: 'r1-m2' },
+    });
+    assert.equal(
+      readSessionCallsB,
+      1,
+      `[${driver}] P1-1(2): Service B sharing DB must immediately observe rule created by Service A`,
+    );
+
+    // Same-millisecond update on A (frozen clock!) disabling the rule -> B must immediately stop matching
+    await serviceA.updateInboxRule(fakeReq, memberRule.rule.id, { enabled: false });
+    await serviceB.collector.handleNativeEvent({
+      cursor: 103,
+      type: 'turn.completed',
+      sessionId: 's-r1-member',
+      agent: 'codex',
+      source: 'native',
+      observedAt: new Date(clockMs).toISOString(),
+      turnId: 'r1-m3',
+      payload: { turnId: 'r1-m3' },
+    });
+    assert.equal(
+      readSessionCallsB,
+      1,
+      `[${driver}] P1-1(2): Service B must immediately observe same-ms rule disable from Service A`,
+    );
+
+    // --- P2: Stale inFlight reconcile must NOT be reused by passive poll after write/invalidation ---
+    const seededItem = await storeA.ingestInboxMessage({
+      ownerId: 'admin',
+      coordinatorId: 'global',
+      dedupeKey: `r1-p2:${driver}:1`,
+      sessionId: 's-r1-lead',
+      sessionTitle: 'Lead R1',
+      turnId: 'p2-t1',
+      source: 'lead_inbox',
+      bucket: 'action_needed',
+      priority: 'urgent',
+      reason: 'session_reply',
+      title: 'InFlight Stale Check',
+      summary: 'InFlight Stale Check',
+      triageStatus: 'triaged',
+    });
+
+    readCursorCalls = 0;
+    let enteredFirstReconcileResolve!: () => void;
+    const enteredFirstReconcile = new Promise<void>((resolve) => {
+      enteredFirstReconcileResolve = resolve;
+    });
+    let releaseFirstReconcile!: () => void;
+    const firstReconcileGate = new Promise<void>((resolve) => {
+      releaseFirstReconcile = resolve;
+    });
+    pauseFirstCursorRead = async () => {
+      enteredFirstReconcileResolve();
+      await firstReconcileGate;
+    };
+
+    // Start passive reconcile #1 (suspended mid-flight before write/cursor update)
+    const inflightPassive1 = serviceA.getStatus(fakeReq);
+    await enteredFirstReconcile;
+
+    // While reconcile #1 is still in flight: write/invalidate occurs AND read cursor advances
+    readCursors['s-r1-lead'] = new Date(
+      Date.parse(seededItem.item.createdAt) + 10_000,
+    ).toISOString();
+    serviceA.stateSync.invalidateCooldown('admin');
+
+    // First passive poll after write arrives while reconcile #1 is STILL running
+    const passiveAfterWrite = serviceA.listItems(fakeReq, { statuses: ['open'] });
+
+    // Release stale reconcile #1 -> passiveAfterWrite must wait and run fresh reconcile #2
+    releaseFirstReconcile();
+    await inflightPassive1;
+    const openAfterPassive = await passiveAfterWrite;
+
+    assert.equal(
+      readCursorCalls,
+      2,
+      `[${driver}] P2: Passive poll after invalidation must NOT reuse stale inFlight reconcile`,
+    );
+    assert.equal(
+      openAfterPassive.some((i) => i.id === seededItem.item.id),
+      false,
+      `[${driver}] P2: Passive poll after invalidation must observe reconciled read state immediately`,
+    );
+    assert.equal(
+      (await storeA.getItem('admin', seededItem.item.id))!.resolvedBy,
+      'session_read',
+      `[${driver}] P2: Item must be resolved by session_read after fresh second pass`,
     );
   }
 });

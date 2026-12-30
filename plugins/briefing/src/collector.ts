@@ -4,7 +4,6 @@ import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/pl
 import {
   briefingLimits,
   bucketToPriority,
-  createDefaultInboxRule,
   DEFAULT_RULE_COORDINATOR_ID,
   evaluateInboxRules,
   GLOBAL_COORDINATOR_ID,
@@ -17,6 +16,7 @@ import {
   type BriefingTriageStatus,
   type InboxFilterRule,
 } from './model.ts';
+import { InboxRulesCache } from './inbox-rules-cache.ts';
 import {
   isSessionArchivedInEvent,
   progressSessionTurnAcrossOwners,
@@ -103,10 +103,9 @@ export class BriefingCollector {
   private readonly store: BriefingStoreLike;
   private readonly hooks: CollectorHooks;
   private readonly now: () => number;
+  private readonly rulesCache: InboxRulesCache;
   private readonly unsubscribes: Array<() => void> = [];
   private closed = false;
-  private allRulesCache: InboxFilterRule[] | null = null;
-  private readonly ownerRulesCache = new Map<string, InboxFilterRule[]>();
 
   constructor(
     host: PierPluginServerHost,
@@ -118,6 +117,7 @@ export class BriefingCollector {
     this.store = store;
     this.hooks = hooks;
     this.now = now;
+    this.rulesCache = new InboxRulesCache(store, now);
   }
 
   start(): void {
@@ -185,16 +185,7 @@ export class BriefingCollector {
   }
 
   invalidateRulesCache(ownerId?: string): void {
-    this.allRulesCache = null;
-    if (ownerId) this.ownerRulesCache.delete(ownerId);
-    else this.ownerRulesCache.clear();
-  }
-
-  private async listAllInboxRulesCached(): Promise<InboxFilterRule[]> {
-    if (this.allRulesCache) return this.allRulesCache;
-    const rules = await this.store.listAllInboxRules();
-    this.allRulesCache = rules;
-    return rules;
+    this.rulesCache.invalidate(ownerId);
   }
 
   private async resolveEventSessionContext(
@@ -239,7 +230,7 @@ export class BriefingCollector {
   ): Promise<Array<{ ownerId: string; routeId: string }>> {
     const [boundCoordinators, allRules] = await Promise.all([
       this.store.findCoordinatorsBySessionId(sessionId),
-      this.listAllInboxRulesCached(),
+      this.rulesCache.listAll(),
     ]);
     const routes: Array<{ ownerId: string; routeId: string }> = [];
     const seen = new Set<string>();
@@ -262,20 +253,8 @@ export class BriefingCollector {
     return routes;
   }
 
-  async ensureDefaultRules(ownerId: string): Promise<InboxFilterRule[]> {
-    const cached = this.ownerRulesCache.get(ownerId);
-    if (cached && cached.length > 0) return [...cached];
-    const existing = await this.store.listInboxRules(ownerId);
-    if (existing.length > 0) {
-      this.ownerRulesCache.set(ownerId, existing);
-      return [...existing];
-    }
-    const nowIso = new Date(this.now()).toISOString();
-    const saved = await this.store.saveInboxRule(createDefaultInboxRule(ownerId, nowIso));
-    const created = [saved];
-    this.ownerRulesCache.set(ownerId, created);
-    if (this.allRulesCache) this.allRulesCache = [...this.allRulesCache, saved];
-    return [...created];
+  ensureDefaultRules(ownerId: string): Promise<InboxFilterRule[]> {
+    return this.rulesCache.ensureOwnerRules(ownerId);
   }
 
   private async resolveTargetCoordinator(

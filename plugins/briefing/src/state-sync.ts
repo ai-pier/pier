@@ -249,6 +249,7 @@ export class BriefingStateSynchronizer {
   private readonly closeWaiters = new Set<() => void>();
   private coldStartPromise: Promise<void> | null = null;
   private seq = 0;
+  private globalInvalidatedSeq = 0;
   private readonly lastReconcileAtMs = new Map<string, number>();
   private readonly invalidatedSeq = new Map<string, number>();
   private readonly inFlight = new Map<
@@ -282,6 +283,10 @@ export class BriefingStateSynchronizer {
         : RECONCILE_COOLDOWN_MS;
   }
 
+  private getInvalidatedSeq(ownerId: string): number {
+    return Math.max(this.globalInvalidatedSeq, this.invalidatedSeq.get(ownerId) ?? 0);
+  }
+
   invalidateCooldown(ownerId?: string): void {
     const mark = ++this.seq;
     if (ownerId) {
@@ -289,7 +294,7 @@ export class BriefingStateSynchronizer {
       this.invalidatedSeq.set(ownerId, mark);
     } else {
       this.lastReconcileAtMs.clear();
-      for (const key of this.inFlight.keys()) this.invalidatedSeq.set(key, mark);
+      this.globalInvalidatedSeq = mark;
     }
   }
 
@@ -360,7 +365,10 @@ export class BriefingStateSynchronizer {
       if (this.closed) return { ...EMPTY_RECONCILE_RESULT };
       const existing = this.inFlight.get(ownerId);
       if (existing) {
-        if (!requireFresh || existing.startedAtSeq >= requestedAtSeq) {
+        const invalidatedAt = this.getInvalidatedSeq(ownerId);
+        const staleByInvalidation = invalidatedAt > existing.startedAtSeq;
+        const staleByFreshRequest = requireFresh && existing.startedAtSeq < requestedAtSeq;
+        if (!staleByInvalidation && !staleByFreshRequest) {
           return existing.promise;
         }
         await existing.promise;
@@ -370,7 +378,7 @@ export class BriefingStateSynchronizer {
       const startedAtSeq = ++this.seq;
       const promise = this.runReconcile(ownerId, options?.notifyWorkspace !== false)
         .then((res) => {
-          if (!this.closed && startedAtSeq > (this.invalidatedSeq.get(ownerId) ?? 0)) {
+          if (!this.closed && startedAtSeq > this.getInvalidatedSeq(ownerId)) {
             this.lastReconcileAtMs.set(ownerId, this.now());
           }
           return res;

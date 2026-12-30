@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { RuntimeSource, Session } from '@ai-pier/core';
 import type { PierSidePaneClient, PierWebPluginHost } from '@ai-pier/core/plugin';
 import {
@@ -92,8 +92,9 @@ export function BriefingView({
   const [teachItem, setTeachItem] = useState<BriefingItem | null>(null);
   const [mobileReplyItem, setMobileReplyItem] = useState<BriefingItem | null>(null);
   const [mobileReplyDrafts, setMobileReplyDrafts] = useState<Record<string, string>>({});
-  const [mobileReplySending, setMobileReplySending] = useState(false);
-  const [mobileReplyError, setMobileReplyError] = useState<string | null>(null);
+  const mobileReplyDraftsRef = useRef<Record<string, string>>({});
+  const [mobileSendingById, setMobileSendingById] = useState<Record<string, boolean>>({});
+  const [mobileErrorById, setMobileErrorById] = useState<Record<string, string>>({});
   const [remoteRuntimesState, setRemoteRuntimesState] = useState<{
     deviceId: string;
     runtimes: readonly RuntimeSource[];
@@ -186,35 +187,54 @@ export function BriefingView({
   const currentMobileReplyText = mobileReplyItem
     ? (mobileReplyDrafts[mobileReplyItem.id] ?? '')
     : '';
+  const currentMobileSending = mobileReplyItem
+    ? Boolean(mobileSendingById[mobileReplyItem.id])
+    : false;
+  const currentMobileError = mobileReplyItem ? (mobileErrorById[mobileReplyItem.id] ?? null) : null;
 
   const updateMobileReplyDraft = (itemId: string, text: string) => {
-    setMobileReplyDrafts((prev) => {
-      if (text === '') {
-        if (!(itemId in prev)) return prev;
-        const next = { ...prev };
-        delete next[itemId];
-        return next;
-      }
-      return { ...prev, [itemId]: text };
-    });
+    const nextMap = { ...mobileReplyDraftsRef.current };
+    if (text === '') {
+      if (!(itemId in nextMap)) return;
+      delete nextMap[itemId];
+    } else {
+      nextMap[itemId] = text;
+    }
+    mobileReplyDraftsRef.current = nextMap;
+    setMobileReplyDrafts(nextMap);
   };
 
   const handleMobileReplySubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!mobileReplyItem || mobileReplySending) return;
+    if (!mobileReplyItem) return;
     const target = mobileReplyItem;
-    const text = (mobileReplyDrafts[target.id] ?? '').trim();
+    if (mobileSendingById[target.id]) return;
+    const submittedDraft = mobileReplyDraftsRef.current[target.id] ?? '';
+    const text = submittedDraft.trim();
     if (!text) return;
-    setMobileReplySending(true);
-    setMobileReplyError(null);
+    setMobileSendingById((prev) => ({ ...prev, [target.id]: true }));
+    setMobileErrorById((prev) => {
+      if (!(target.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[target.id];
+      return next;
+    });
     try {
       await inbox.replyItem(target, text);
-      updateMobileReplyDraft(target.id, '');
-      setMobileReplyItem((cur) => (cur?.id === target.id ? null : cur));
+      if ((mobileReplyDraftsRef.current[target.id] ?? '') === submittedDraft) {
+        updateMobileReplyDraft(target.id, '');
+        setMobileReplyItem((cur) => (cur?.id === target.id ? null : cur));
+      }
     } catch (err) {
-      setMobileReplyError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setMobileErrorById((prev) => ({ ...prev, [target.id]: msg }));
     } finally {
-      setMobileReplySending(false);
+      setMobileSendingById((prev) => {
+        if (!(target.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
     }
   };
 
@@ -390,7 +410,6 @@ export function BriefingView({
                 busy={inbox.busyItemId === item.id}
                 onReply={inbox.replyItem}
                 onOpenMobileReply={(target) => {
-                  setMobileReplyError(null);
                   setMobileReplyItem(target);
                 }}
                 onResolve={(target) => void inbox.resolveItem(target)}
@@ -434,7 +453,7 @@ export function BriefingView({
                     key={`${idx}-${opt}`}
                     type="button"
                     className="pier-inbox-suggestion-link"
-                    disabled={mobileReplySending}
+                    disabled={currentMobileSending}
                     onClick={() => updateMobileReplyDraft(mobileReplyItem.id, opt)}
                   >
                     {opt}
@@ -454,18 +473,22 @@ export function BriefingView({
                 'Reply to source session and mark done…',
               )}
             />
-            {mobileReplyError && (
-              <div className="pier-inbox-reply-error" role="alert">
-                {mobileReplyError}
+            {currentMobileError && (
+              <div
+                className="pier-inbox-reply-error"
+                data-testid="briefing-mobile-reply-error"
+                role="alert"
+              >
+                {currentMobileError}
               </div>
             )}
             <button
               type="submit"
               className="pier-briefing-btn is-primary is-full"
               data-testid="briefing-mobile-reply-send"
-              disabled={mobileReplySending || !currentMobileReplyText.trim()}
+              disabled={currentMobileSending || !currentMobileReplyText.trim()}
             >
-              {mobileReplySending
+              {currentMobileSending
                 ? pick(isEn, '发送中…', 'Sending…')
                 : pick(isEn, '发送并完成', 'Send & Done')}
             </button>
