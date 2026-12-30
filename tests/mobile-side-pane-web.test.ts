@@ -255,9 +255,38 @@ test(
       assert.equal(await page.locator('.pier-side-pane').count(), 1);
       assert.equal(await page.locator('.pier-side-pane [data-testid="side-pane-tab"]').count(), 2);
 
-      // Close All button closes entire drawer cleanly.
+      // Close All button closes entire drawer cleanly; reload + single Back returns straight to list.
       await page.getByTestId('side-pane-close').click();
       await page.locator('.pier-side-pane').waitFor({ state: 'detached' });
+      await page.reload();
+      await page.getByTestId('thread-title').getByText('Mobile Main A').waitFor();
+      await page.goBack();
+      await page.waitForFunction(() => !location.hash.includes('session='));
+
+      // P1-2: Open A -> B -> C -> D (3 overlay layers), reload mid-drawer -> single Back reaches list (0 orphan entries).
+      await page.getByTestId('session-row').filter({ hasText: 'Mobile Main A' }).click();
+      await page.getByTestId('thread-title').getByText('Mobile Main A').waitFor();
+      await page.getByTestId('session-markdown-link').filter({ hasText: 'Tab B' }).click();
+      await page
+        .locator('.pier-side-pane [data-testid="session-markdown-link"]')
+        .filter({ hasText: 'Tab C' })
+        .click();
+      await page
+        .locator('.pier-side-pane [data-testid="message-mention"]')
+        .filter({ hasText: '@Mobile Tab D' })
+        .click();
+      await page
+        .locator(
+          `.pier-side-pane [data-testid="side-pane-tab"][data-tab-id="session:${ids.d}"][data-active="true"]`,
+        )
+        .waitFor();
+      await page.reload();
+      await page.getByTestId('thread-title').getByText('Mobile Main A').waitFor();
+      await page.waitForFunction(
+        () => !(history.state && (history.state as Record<string, unknown>).pierOverlayKey),
+      );
+      await page.goBack();
+      await page.waitForFunction(() => !location.hash.includes('session='));
 
       assert.deepEqual(pageErrors, []);
       await context.close();

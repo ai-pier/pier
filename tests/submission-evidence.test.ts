@@ -372,4 +372,27 @@ test('D3/D4: Ultra Fast localization, unknown tier passthrough, and target model
       }),
     /not supported/,
   );
+
+  // Explicit revoked serviceTier MUST NOT be silently substituted by target model's defaultServiceTier
+  const modelWithDefaultFast = {
+    id: 'model-a',
+    name: 'Model A',
+    efforts: [],
+    serviceTiers: [{ id: 'fast', name: 'Fast' }],
+    defaultServiceTier: 'fast',
+  };
+  await assert.rejects(
+    () =>
+      validateTargetModelSubmission({
+        settings: { model: 'model-a', serviceTier: 'ultrafast' },
+        provider: { id: 'native' },
+        canListModels: true,
+        isEn: true,
+        loadCatalog: async () => ({
+          controls: { model: true, effort: true, serviceTier: true },
+          models: [modelWithDefaultFast],
+        }),
+      }),
+    /not supported/,
+  );
 });

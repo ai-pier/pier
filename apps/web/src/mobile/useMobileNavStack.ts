@@ -15,6 +15,7 @@ const LAYERS: readonly string[] = ['list', 'compose', 'detail', 'view', 'more'];
 interface NavState {
   below?: MobileLayer;
   overlayKey?: string;
+  overlayDepth?: number;
   returnView?: string;
 }
 
@@ -45,7 +46,10 @@ function isLayer(value: unknown): value is MobileLayer {
 
 function readNavState(raw: unknown): NavState {
   if (!raw || typeof raw !== 'object') return {};
-  const { pierBelow, pierOverlayKey, pierReturnView } = raw as Record<string, unknown>;
+  const { pierBelow, pierOverlayKey, pierOverlayDepth, pierReturnView } = raw as Record<
+    string,
+    unknown
+  >;
   const returnView =
     typeof pierReturnView === 'string' &&
     (pierReturnView === 'settings' ||
@@ -53,9 +57,16 @@ function readNavState(raw: unknown): NavState {
       VIEW_PATTERN.test(pierReturnView))
       ? pierReturnView
       : undefined;
+  const overlayDepth =
+    typeof pierOverlayDepth === 'number' &&
+    Number.isInteger(pierOverlayDepth) &&
+    pierOverlayDepth > 0
+      ? pierOverlayDepth
+      : undefined;
   return {
     below: isLayer(pierBelow) ? pierBelow : undefined,
     overlayKey: typeof pierOverlayKey === 'string' ? pierOverlayKey : undefined,
+    overlayDepth,
     returnView,
   };
 }
@@ -63,7 +74,12 @@ function readNavState(raw: unknown): NavState {
 function baseState(): Record<string, unknown> {
   const raw: unknown = history.state;
   if (!raw || typeof raw !== 'object') return {};
-  const { pierOverlay: _overlay, pierOverlayKey: _key, ...rest } = raw as Record<string, unknown>;
+  const {
+    pierOverlay: _overlay,
+    pierOverlayKey: _key,
+    pierOverlayDepth: _depth,
+    ...rest
+  } = raw as Record<string, unknown>;
   return rest;
 }
 
@@ -186,8 +202,12 @@ export function pushOverlay(id: string, onClose: () => void): () => void {
   overlays.push({ id, key, onClose });
   emitOverlayChange();
   afterMobileTraversal(() => {
-    if (!overlays.some((entry) => entry.key === key)) return;
-    history.pushState({ ...baseState(), pierOverlay: id, pierOverlayKey: key }, '');
+    const depth = overlays.findIndex((entry) => entry.key === key) + 1;
+    if (depth <= 0) return;
+    history.pushState(
+      { ...baseState(), pierOverlay: id, pierOverlayKey: key, pierOverlayDepth: depth },
+      '',
+    );
   });
   return () => {
     const index = overlays.findIndex((entry) => entry.key === key);
@@ -212,8 +232,8 @@ export function synthesizeMobileBackStack(): void {
   synthesized = true;
   const state = readNavState(history.state);
   if (state.overlayKey) {
-    // A reload dropped the overlay that owned this entry; remove the stale step.
-    traverse(1);
+    // A reload dropped all overlays owning this entry; remove every stale step atomically.
+    traverse(state.overlayDepth ?? 1);
     return;
   }
   if (state.below || mobileLayerOf(location) === 'list') return;

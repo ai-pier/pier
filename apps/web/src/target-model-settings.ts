@@ -85,8 +85,8 @@ export async function validateTargetModelSubmission(input: {
     loadCatalog: input.loadCatalog,
   });
   // Fail closed when the user explicitly requested a service tier that is unsupported
-  // by the resolved target model/catalog.
-  if (normalized?.serviceTier && !validated.serviceTier) {
+  // or would otherwise be silently substituted by a different default tier.
+  if (normalized?.serviceTier && validated.serviceTier !== normalized.serviceTier) {
     let catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined;
     try {
       catalog = await input.loadCatalog();

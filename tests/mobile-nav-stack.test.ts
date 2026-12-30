@@ -158,3 +158,32 @@ test('a fresh mobile deep link synthesizes the list root exactly once', async ()
   nav.synthesizeMobileBackStack();
   assert.equal(entries.length, 2);
 });
+
+test('multi-layer stacked overlays persist overlayDepth and clean up atomically on reload', async () => {
+  mobile = true;
+  reset('', null);
+  nav.commitNavigation('session=a', false);
+  assert.equal(index, 1);
+
+  const r1 = nav.pushOverlay('side-pane-0', () => {});
+  const r2 = nav.pushOverlay('side-pane-1', () => {});
+  const r3 = nav.pushOverlay('side-pane-2', () => {});
+  await settle();
+  assert.equal(index, 4);
+  assert.equal((fakeHistory.state as Record<string, unknown>).pierOverlayDepth, 3);
+
+  // Simulate full page reload at depth 3 (fresh module instance with preserved browser history).
+  const reloaded = (await import(
+    `../apps/web/src/mobile/useMobileNavStack.ts?reload=${Date.now()}`
+  )) as typeof nav;
+  reloaded.synthesizeMobileBackStack();
+  await settle();
+  assert.equal(index, 1, 'reload at overlay depth 3 must unwind all 3 stale overlay entries');
+  assert.deepEqual(fakeHistory.state, { pierBelow: 'list' });
+  assert.equal(fakeLocation.hash, '#session=a');
+
+  // Clean up test closures on original module without mutating unwound history.
+  r3();
+  r2();
+  r1();
+});
