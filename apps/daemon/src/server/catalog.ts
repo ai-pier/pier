@@ -6,12 +6,16 @@ import {
   canArchiveSession,
   historyLimits,
   isPermissionModeWithinCeiling,
+  projectCompactCatalog,
+  type CatalogProjection,
   type SessionArchiveResult,
   type SessionRenameResult,
   type SessionStatusSummary,
   type ToolBodyRef,
   type TranscriptReadOptions,
 } from '@ai-pier/core';
+import { handleCatalogDeltaRequest } from './catalog-delta.ts';
+import { guardUnboundedDetailResponse } from './detail-guard.ts';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
 import {
@@ -54,7 +58,14 @@ export function registerCatalogRoutes(
     getOwnershipGeneration: () => service.ownershipGeneration,
     getBindingRevision: () => (service as { bindingRevision?: number }).bindingRevision,
   });
-  api.get<{ Querystring: { includeHidden?: string } }>(
+  api.get<{
+    Querystring: {
+      includeHidden?: string;
+      sinceRevision?: string;
+      projection?: CatalogProjection;
+      limit?: string;
+    };
+  }>(
     '/sessions',
     {
       schema: {
@@ -63,6 +74,9 @@ export function registerCatalogRoutes(
           additionalProperties: false,
           properties: {
             includeHidden: { enum: ['true', 'false', '1', '0'] },
+            sinceRevision: { type: 'string', pattern: '^[0-9]{1,15}$' },
+            projection: { enum: ['compact-v1'] },
+            limit: { type: 'string', pattern: '^[1-9][0-9]{0,4}$' },
           },
         },
       },
@@ -70,9 +84,47 @@ export function registerCatalogRoutes(
     async (req, reply) => {
       const principal = principals.get(req);
       const includeHidden = req.query.includeHidden === 'true' || req.query.includeHidden === '1';
+      const projection = req.query.projection;
+      const limit = req.query.limit ? Number(req.query.limit) : undefined;
+      const sinceRevision =
+        req.query.sinceRevision !== undefined ? Number(req.query.sinceRevision) : undefined;
       await service.initializeOwnership();
       reply.header('Cache-Control', 'private, no-store');
       const isDefaultAdmin = !principal || (principal.role === 'admin' && principal.id === 'admin');
+      if (sinceRevision !== undefined) {
+        return handleCatalogDeltaRequest(req, reply, sinceRevision, projection, limit, {
+          events,
+          isDefaultAdmin,
+          includeHidden,
+          readFullCatalog: async () => {
+            const raw = await directory.read();
+            return filterCatalogForPrincipal(raw, principal, { includeHidden });
+          },
+          filterSessions: async (sessions) => {
+            const filtered = await filterCatalogForPrincipal(
+              { sessions: [...sessions], issues: [] },
+              principal,
+              { includeHidden },
+            );
+            return filtered.sessions;
+          },
+        });
+      }
+      if (projection === 'compact-v1' || limit !== undefined) {
+        const rawResult = await directory.read();
+        const result = await filterCatalogForPrincipal(rawResult, principal, { includeHidden });
+        const payload =
+          projection === 'compact-v1'
+            ? projectCompactCatalog({ ...result, machineId: hostname() }, { limit })
+            : {
+                ...result,
+                sessions: limit !== undefined ? result.sessions.slice(0, limit) : result.sessions,
+                total: result.sessions.length,
+                ...(limit !== undefined && result.sessions.length > limit ? { hasMore: true } : {}),
+                machineId: hostname(),
+              };
+        return payload;
+      }
       if (isDefaultAdmin) {
         const preState = await adminSessionsCache.captureVolatileState();
         const fastHit = adminSessionsCache.getPreRead(includeHidden, preState.preReadKey);
@@ -246,20 +298,29 @@ export function registerCatalogRoutes(
       return { statuses };
     },
   );
-  api.get<{ Params: { id: string }; Querystring: TranscriptReadOptions & { turns?: string } }>(
+  api.get<{
+    Params: { id: string };
+    Querystring: TranscriptReadOptions & { turns?: string; full?: string };
+  }>(
     '/sessions/:id',
     {
       schema: {
         params,
         querystring: {
           type: 'object',
-          properties: { turns: historyTurnCounts, toolBodies: toolBodyMode },
+          properties: {
+            turns: historyTurnCounts,
+            toolBodies: toolBodyMode,
+            full: { enum: ['1', 'true', '0', 'false'] },
+          },
         },
       },
     },
-    async (req) => {
+    async (req, reply) => {
+      const recentTurns = req.query.turns ? Number(req.query.turns) : undefined;
+      const explicitFull = req.query.full === '1' || req.query.full === 'true';
       const options = {
-        recentTurns: req.query.turns ? Number(req.query.turns) : undefined,
+        recentTurns,
         toolBodies: req.query.toolBodies,
       };
       const rawDetail = await events.read(req.params.id, () =>
@@ -270,18 +331,26 @@ export function registerCatalogRoutes(
       }
       const detail = await detailForRequest(req, rawDetail);
       quotaExhaustions.observeDetail(detail);
+      const guarded =
+        recentTurns === undefined && !explicitFull
+          ? guardUnboundedDetailResponse(detail)
+          : { detail, truncated: false };
+      if (guarded.truncated) {
+        reply.header('X-Pier-Detail-Truncated', 'true');
+      }
       req.log.debug(
         {
-          agent: detail.session.agent,
-          access: detail.access.mode,
-          messages: detail.messages.length,
-          turns: detail.turns?.length,
-          windowed: !!detail.history,
-          activity: detail.session.activity?.state,
+          agent: guarded.detail.session.agent,
+          access: guarded.detail.access.mode,
+          messages: guarded.detail.messages.length,
+          turns: guarded.detail.turns?.length,
+          windowed: !!guarded.detail.history,
+          truncated: guarded.truncated,
+          activity: guarded.detail.session.activity?.state,
         },
         'pier.read',
       );
-      return detail;
+      return guarded.detail;
     },
   );
   api.patch<{ Params: { id: string }; Body: { title: string | null } | { archived: boolean } }>(

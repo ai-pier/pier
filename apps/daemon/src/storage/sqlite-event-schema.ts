@@ -14,6 +14,18 @@ export function initializeEventSchema(db: DatabaseSync) {
       CREATE TABLE IF NOT EXISTS native_queue (key TEXT PRIMARY KEY, session TEXT, at TEXT, payload TEXT);
       CREATE TABLE IF NOT EXISTS event_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS local_catalog (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS catalog_change_log (
+        revision INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        op TEXT NOT NULL CHECK(op IN ('upsert','remove')),
+        session_id TEXT NOT NULL,
+        cwd TEXT NOT NULL DEFAULT '',
+        payload TEXT,
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        recorded_at INTEGER NOT NULL,
+        PRIMARY KEY(revision, seq)
+      );
+      CREATE INDEX IF NOT EXISTS catalog_change_log_recorded_at ON catalog_change_log(recorded_at);
       CREATE TABLE IF NOT EXISTS remote_cursors (device TEXT NOT NULL, epoch TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(device,epoch));
       CREATE TABLE IF NOT EXISTS live_messages (session TEXT NOT NULL, request TEXT NOT NULL, message TEXT NOT NULL, source TEXT, text TEXT NOT NULL, at TEXT NOT NULL, interrupted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,request,message));
       CREATE TABLE IF NOT EXISTS stream_ends (session TEXT NOT NULL, request TEXT NOT NULL, slot TEXT NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('failed','completed','interrupted')), PRIMARY KEY(session,request,slot));

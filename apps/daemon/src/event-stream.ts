@@ -1,6 +1,12 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { compareIsoTimestamps, type PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
+import { buildSseCatalogPatch } from './event-stream-catalog.ts';
+import {
+  DEFAULT_SSE_DURABLE_SLICE_MS,
+  SseConnectionWriter,
+  type SseDisconnectReason,
+} from './event-stream-writer.ts';
 import type { HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
 import { createSafeCursorMap, isForbiddenReadCursorKey } from './storage/read-cursors.ts';
@@ -16,6 +22,12 @@ export interface EventStreamOptions {
   pollMs?: number;
   /** Heartbeat liveness frame interval in milliseconds (default 15000ms). */
   heartbeatMs?: number;
+  /** Maximum time a single SSE frame write may block before disconnecting a slow consumer. */
+  slowConsumerTimeoutMs?: number;
+  /** Maximum queued bytes on the response socket before tripping backpressure disconnect. */
+  maxWritableBytes?: number;
+  /** Optional hook invoked when a stream closes with a classified disconnect reason. */
+  onDisconnectReason?: (reason: SseDisconnectReason) => void;
 }
 
 interface EphemeralItem {
@@ -132,9 +144,22 @@ export function eventRoutes(
         pendingAttentionChange !== undefined ||
         ephemeralQueue.length > 0;
 
+      const writer = new SseConnectionWriter({
+        reply,
+        signal,
+        log: req.log,
+        heartbeatMs,
+        slowConsumerTimeoutMs: options?.slowConsumerTimeoutMs,
+        maxWritableBytes: options?.maxWritableBytes,
+        onDisconnect: (reason) => {
+          options?.onDisconnectReason?.(reason);
+          onDisconnect();
+        },
+      });
       const announce = async (notice?: import('@ai-pier/core').DeviceMaintenance) => {
-        if (!signal.aborted && reply.sse.isConnected)
-          await reply.sse.send({ event: 'maintenance', data: { notice: notice ?? null } });
+        if (!signal.aborted && reply.sse.isConnected) {
+          await writer.send({ event: 'maintenance', data: { notice: notice ?? null } });
+        }
       };
 
       // Persistent event-driven wake subscriptions (in-process EventStore + cross-instance HubEventBus)
@@ -319,42 +344,62 @@ export function eventRoutes(
       try {
         let cursor = since == null ? (await store.bounds()).last : Number(since);
         let directoryRevision = await store.directoryRevision();
-        let lastHeartbeatAt = Date.now();
         let page = await store.replay(cursor, sessionFilter);
         if (page.reset !== undefined) cursor = page.reset;
         if (signal.aborted || !reply.sse.isConnected) return;
-        await reply.sse.send({
+        const sentReady = await writer.send({
           event: page.reset === undefined ? 'ready' : 'reset',
           id: String(cursor),
           data: { cursor, catalogRevision: directoryRevision },
         });
+        if (!sentReady) return;
         const current = readMaintenance?.();
         if (current) await announce(current);
 
         while (!signal.aborted && reply.sse.isConnected) {
-          if (isAuthorized && !(await isAuthorized(req))) break;
+          if (isAuthorized && !(await isAuthorized(req))) {
+            options?.onDisconnectReason?.('unauthorized');
+            break;
+          }
           // Named liveness frames are observable through the supported EventSource API;
           // transport comments alone cannot establish browser-side connection health.
-          if (Date.now() - lastHeartbeatAt >= heartbeatMs) {
-            await reply.sse.send({ event: 'heartbeat', data: {} });
-            lastHeartbeatAt = Date.now();
-          }
+          if (!(await writer.sendHeartbeatIfDue())) break;
           if (!sessionFilter && directoryDirty) {
             directoryDirty = false;
             const revision = await store.directoryRevision();
             if (revision !== directoryRevision) {
+              const previousRevision = directoryRevision;
               directoryRevision = revision;
-              await reply.sse.send({ event: 'catalog', data: { revision } });
+              const patch = await buildSseCatalogPatch({
+                store,
+                service,
+                req,
+                fromRevision: previousRevision,
+                toRevision: revision,
+                canReceiveEvent,
+              });
+              if (patch) {
+                if (!(await writer.send({ event: 'catalog.patch', data: patch }))) break;
+              }
+              if (!(await writer.send({ event: 'catalog', data: { revision } }))) break;
             }
           }
           if (page.rows.length > 0) {
             await service.refreshOwnershipLedger();
+            let sliceStart = Date.now();
             for (const { cwd, event } of page.rows) {
               if (signal.aborted || !reply.sse.isConnected) break;
+              // Protect the 15s heartbeat from being starved by large durable event bursts.
+              if (Date.now() - sliceStart >= DEFAULT_SSE_DURABLE_SLICE_MS) {
+                if (!(await writer.sendHeartbeatIfDue())) break;
+                sliceStart = Date.now();
+              }
               cursor = event.cursor;
               if (event.source === 'plugin') {
                 if (canReceivePluginEvent && !(await canReceivePluginEvent(req, event))) continue;
-                await reply.sse.send({ id: String(cursor), event: 'plugin', data: event });
+                if (!(await writer.send({ id: String(cursor), event: 'plugin', data: event }))) {
+                  break;
+                }
                 continue;
               }
               if (canReceiveEvent && !(await canReceiveEvent(req, event.sessionId, cwd))) continue;
@@ -370,7 +415,9 @@ export function eventRoutes(
                       }
                     ).visibleRecordAsync(event.sessionId, cwd)
                   : service.visibleRecord(event.sessionId, cwd));
-              if (visible) await reply.sse.send({ id: String(cursor), event: 'pier', data: event });
+              if (visible) {
+                if (!(await writer.send({ id: String(cursor), event: 'pier', data: event }))) break;
+              }
             }
           }
           while (pendingReadCursors.size > 0 && !signal.aborted && reply.sse.isConnected) {
@@ -395,7 +442,7 @@ export function eventRoutes(
               },
             };
             // Intentionally omit SSE `id` so ephemeral bus frames never overwrite Last-Event-ID.
-            await reply.sse.send({ event: 'pier', data: cursorEvent });
+            if (!(await writer.send({ event: 'pier', data: cursorEvent }))) break;
           }
           if (pendingAttentionChange && !signal.aborted && reply.sse.isConnected) {
             const slot = pendingAttentionChange;
@@ -419,7 +466,7 @@ export function eventRoutes(
                   ...(slot.action ? { action: slot.action } : {}),
                 },
               };
-              await reply.sse.send({ event: 'pier', data: attentionEvent });
+              if (!(await writer.send({ event: 'pier', data: attentionEvent }))) break;
             }
           }
           while (ephemeralQueue.length > 0 && !signal.aborted && reply.sse.isConnected) {
@@ -427,12 +474,12 @@ export function eventRoutes(
             if (item.requiresSessionAuth && canReceiveEvent) {
               if (!(await canReceiveEvent(req, item.event.sessionId, ''))) continue;
             }
-            await reply.sse.send({ event: 'pier', data: item.event });
+            if (!(await writer.send({ event: 'pier', data: item.event }))) break;
           }
 
           let shouldReplay = page.rows.length >= 128;
           if (!shouldReplay) {
-            const untilHeartbeat = Math.max(25, heartbeatMs - (Date.now() - lastHeartbeatAt));
+            const untilHeartbeat = writer.msUntilNextHeartbeat();
             const waitMs = Math.min(pollBackstopMs, untilHeartbeat);
             const reason = await waitForWake(waitMs);
             if (signal.aborted || !reply.sse.isConnected) break;
@@ -451,11 +498,15 @@ export function eventRoutes(
             if (page.reset !== undefined) {
               cursor = page.reset;
               directoryRevision = await store.directoryRevision();
-              await reply.sse.send({
-                event: 'reset',
-                id: String(cursor),
-                data: { cursor, catalogRevision: directoryRevision },
-              });
+              if (
+                !(await writer.send({
+                  event: 'reset',
+                  id: String(cursor),
+                  data: { cursor, catalogRevision: directoryRevision },
+                }))
+              ) {
+                break;
+              }
             }
           } else {
             page = { head: cursor, rows: [] };
@@ -464,6 +515,9 @@ export function eventRoutes(
       } catch (error) {
         if (!signal.aborted) throw error;
       } finally {
+        if (!writer.reason) {
+          options?.onDisconnectReason?.(shutdown.aborted ? 'server_shutdown' : 'client_closed');
+        }
         cleanup();
       }
     },

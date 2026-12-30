@@ -21,6 +21,7 @@ export interface PostgresEventTableNames {
   readonly streamEnds: string;
   readonly liveItems: string;
   readonly liveVersions: string;
+  readonly catalogChangeLog: string;
 }
 
 export function postgresEventTables(rawSchema?: string): PostgresEventTableNames {
@@ -42,6 +43,7 @@ export function postgresEventTables(rawSchema?: string): PostgresEventTableNames
     streamEnds: qualifiedTable(schema, 'pier_event_stream_ends'),
     liveItems: qualifiedTable(schema, 'pier_event_live_items'),
     liveVersions: qualifiedTable(schema, 'pier_event_live_versions'),
+    catalogChangeLog: qualifiedTable(schema, 'pier_event_catalog_change_log'),
   };
 }
 
@@ -210,6 +212,29 @@ export const POSTGRES_EVENT_MIGRATION_V10: PostgresMigration = {
         outcome TEXT NOT NULL CHECK (outcome IN ('failed','completed','interrupted')),
         PRIMARY KEY (session,request,slot)
       )`,
+    ];
+  },
+};
+
+export const POSTGRES_EVENT_MIGRATION_V22: PostgresMigration = {
+  version: 22,
+  name: '022_catalog_change_log',
+  statements(schema) {
+    const t = postgresEventTables(schema);
+    return [
+      `CREATE TABLE IF NOT EXISTS ${t.catalogChangeLog} (
+        revision BIGINT NOT NULL,
+        seq INTEGER NOT NULL,
+        op TEXT NOT NULL CHECK (op IN ('upsert','remove')),
+        session_id TEXT NOT NULL,
+        cwd TEXT NOT NULL DEFAULT '',
+        payload JSONB,
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        recorded_at BIGINT NOT NULL,
+        PRIMARY KEY (revision, seq)
+      )`,
+      `CREATE INDEX IF NOT EXISTS pier_event_catalog_change_log_recorded_at
+        ON ${t.catalogChangeLog} (recorded_at)`,
     ];
   },
 };

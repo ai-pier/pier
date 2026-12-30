@@ -10,9 +10,37 @@ import {
   type WireError,
 } from './runtime-broker-protocol.ts';
 
+export const DEFAULT_MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_MAX_IPC_QUEUED_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_IPC_INBOUND_LINE_BYTES = 32 * 1024 * 1024;
+
+export interface BrokerPeerOptions {
+  /** Maximum UTF-8 byte length of a single outbound frame (default 16 MiB). */
+  maxFrameBytes?: number;
+  /** Maximum total UTF-8 bytes buffered in the outbound write queue before tripping backpressure (default 32 MiB). */
+  maxQueuedBytes?: number;
+  /** Maximum buffered bytes for a single inbound NDJSON line before disconnecting (default 32 MiB). */
+  maxInboundLineBytes?: number;
+}
+
+export interface BrokerPeerBackpressureStats {
+  queuedFrames: number;
+  queuedBytes: number;
+  waitingDrain: boolean;
+  backpressureEvents: number;
+  rejectedOversizedFrames: number;
+  rejectedBackpressureFrames: number;
+  maxFrameBytesObserved: number;
+}
+
 type Frame =
   | (BrokerMessage & { id?: number })
   | { id: number; result?: unknown; error?: WireError };
+
+interface QueuedFrame {
+  payload: string;
+  bytes: number;
+}
 
 export class BrokerPeer {
   private nextId = 0;
@@ -20,6 +48,16 @@ export class BrokerPeer {
     number,
     { resolve(value: unknown): void; reject(error: unknown): void }
   >();
+  private readonly maxFrameBytes: number;
+  private readonly maxQueuedBytes: number;
+  private readonly maxInboundLineBytes: number;
+  private readonly writeQueue: QueuedFrame[] = [];
+  private queuedBytes = 0;
+  private waitingDrain = false;
+  private backpressureEvents = 0;
+  private rejectedOversizedFrames = 0;
+  private rejectedBackpressureFrames = 0;
+  private maxFrameBytesObserved = 0;
   private closed?: Error;
   readonly socket: Socket;
 
@@ -27,10 +65,40 @@ export class BrokerPeer {
     return this.closed !== undefined;
   }
 
-  constructor(socket: Socket, receive: (message: BrokerMessage) => Promise<unknown>) {
+  getBackpressureStats(): BrokerPeerBackpressureStats {
+    return {
+      queuedFrames: this.writeQueue.length,
+      queuedBytes: this.queuedBytes,
+      waitingDrain: this.waitingDrain,
+      backpressureEvents: this.backpressureEvents,
+      rejectedOversizedFrames: this.rejectedOversizedFrames,
+      rejectedBackpressureFrames: this.rejectedBackpressureFrames,
+      maxFrameBytesObserved: this.maxFrameBytesObserved,
+    };
+  }
+
+  constructor(
+    socket: Socket,
+    receive: (message: BrokerMessage) => Promise<unknown>,
+    options: BrokerPeerOptions = {},
+  ) {
     this.socket = socket;
+    this.maxFrameBytes = Math.max(
+      1024,
+      Math.trunc(options.maxFrameBytes ?? DEFAULT_MAX_IPC_FRAME_BYTES),
+    );
+    this.maxQueuedBytes = Math.max(
+      this.maxFrameBytes,
+      Math.trunc(options.maxQueuedBytes ?? DEFAULT_MAX_IPC_QUEUED_BYTES),
+    );
+    this.maxInboundLineBytes = Math.max(
+      1024,
+      Math.trunc(options.maxInboundLineBytes ?? DEFAULT_MAX_IPC_INBOUND_LINE_BYTES),
+    );
+
     const decoder = new StringDecoder('utf8');
     let parts: string[] = [];
+    let inboundBytes = 0;
     const handleLine = (line: string) => {
       if (!line) return;
       let frame: Frame;
@@ -69,10 +137,28 @@ export class BrokerPeer {
       for (;;) {
         const nl = text.indexOf('\n', start);
         if (nl < 0) {
-          if (start < text.length) parts.push(start === 0 ? text : text.slice(start));
+          if (start < text.length) {
+            const tail = start === 0 ? text : text.slice(start);
+            inboundBytes += Buffer.byteLength(tail, 'utf8');
+            if (inboundBytes > this.maxInboundLineBytes) {
+              this.disconnect(
+                new PierError('ipc_frame_too_large', '运行时 IPC 单帧超过安全上限。', 413),
+              );
+              return;
+            }
+            parts.push(tail);
+          }
           return;
         }
         const tail = text.slice(start, nl);
+        const lineBytes = inboundBytes + Buffer.byteLength(tail, 'utf8');
+        if (lineBytes > this.maxInboundLineBytes) {
+          this.disconnect(
+            new PierError('ipc_frame_too_large', '运行时 IPC 单帧超过安全上限。', 413),
+          );
+          return;
+        }
+        inboundBytes = 0;
         if (parts.length > 0) {
           parts.push(tail);
           const raw = parts.join('');
@@ -86,6 +172,7 @@ export class BrokerPeer {
     };
     socket.on('error', () => socket.destroy());
     socket.on('close', () => this.disconnect());
+    socket.on('drain', () => this.flushWriteQueue());
     // Frame strictly on LF (ignoring optional CR) so legal Unicode U+2028/U+2029 never split frames.
     socket.on('data', (chunk: Buffer) => {
       pushText(decoder.write(chunk));
@@ -95,22 +182,76 @@ export class BrokerPeer {
       if (parts.length > 0) {
         const raw = parts.join('');
         parts = [];
+        inboundBytes = 0;
         emitLine(raw);
       }
     });
   }
 
-  private encodeFrame(frame: Frame): string {
+  private encodeFrame(frame: Frame): { payload: string; bytes: number } {
     const json = JSON.stringify(frame);
-    if (json.indexOf('\u2028') === -1 && json.indexOf('\u2029') === -1) {
-      return json + '\n';
+    const payload =
+      json.indexOf('\u2028') === -1 && json.indexOf('\u2029') === -1
+        ? json + '\n'
+        : json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') + '\n';
+    const bytes = Buffer.byteLength(payload, 'utf8');
+    if (bytes > this.maxFrameBytesObserved) this.maxFrameBytesObserved = bytes;
+    return { payload, bytes };
+  }
+
+  private flushWriteQueue(): void {
+    this.waitingDrain = false;
+    while (this.writeQueue.length > 0 && !this.closed && this.socket.writable) {
+      const next = this.writeQueue.shift()!;
+      this.queuedBytes -= next.bytes;
+      const ok = this.socket.write(next.payload);
+      if (!ok) {
+        this.waitingDrain = true;
+        this.backpressureEvents += 1;
+        return;
+      }
     }
-    return json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') + '\n';
+  }
+
+  private enqueueWrite(payload: string, bytes: number): boolean {
+    if (this.closed || !this.socket.writable) return false;
+    if (this.waitingDrain || this.writeQueue.length > 0) {
+      if (this.queuedBytes + bytes > this.maxQueuedBytes) {
+        this.rejectedBackpressureFrames += 1;
+        return false;
+      }
+      this.writeQueue.push({ payload, bytes });
+      this.queuedBytes += bytes;
+      return true;
+    }
+    const ok = this.socket.write(payload);
+    if (!ok) {
+      this.waitingDrain = true;
+      this.backpressureEvents += 1;
+    }
+    return true;
   }
 
   send(frame: Frame) {
-    if (!this.closed && this.socket.writable) {
-      this.socket.write(this.encodeFrame(frame));
+    if (this.closed || !this.socket.writable) return;
+    const { payload, bytes } = this.encodeFrame(frame);
+    if (bytes > this.maxFrameBytes) {
+      this.rejectedOversizedFrames += 1;
+      if ('id' in frame && frame.id !== undefined && !('error' in frame)) {
+        const errFrame = this.encodeFrame({
+          id: frame.id,
+          error: serializePierError(
+            new PierError('ipc_frame_too_large', '运行时响应载荷超过 IPC 单帧上限。', 413),
+          ),
+        });
+        this.enqueueWrite(errFrame.payload, errFrame.bytes);
+      }
+      return;
+    }
+    if (!this.enqueueWrite(payload, bytes)) {
+      this.disconnect(
+        new PierError('ipc_backpressure', '运行时 IPC 发送队列背压超限，已断开慢对端。', 503),
+      );
     }
   }
 
@@ -129,11 +270,23 @@ export class BrokerPeer {
       return Promise.reject(this.closed);
     }
     const id = ++this.nextId;
-    let payload: string;
+    let encoded: { payload: string; bytes: number };
     try {
-      payload = this.encodeFrame({ ...request, id });
+      encoded = this.encodeFrame({ ...request, id });
     } catch (error) {
       return Promise.reject(error);
+    }
+    if (encoded.bytes > this.maxFrameBytes) {
+      this.rejectedOversizedFrames += 1;
+      return Promise.reject(
+        new PierError('ipc_frame_too_large', '运行时请求载荷超过 IPC 单帧上限。', 413),
+      );
+    }
+    if (this.waitingDrain && this.queuedBytes + encoded.bytes > this.maxQueuedBytes) {
+      this.rejectedBackpressureFrames += 1;
+      return Promise.reject(
+        new PierError('ipc_backpressure', '运行时 IPC 发送队列背压超限，请稍后重试。', 503),
+      );
     }
     const timeoutMs = options?.timeoutMs;
     const signal = options?.signal;
@@ -181,13 +334,16 @@ export class BrokerPeer {
         }, timeoutMs);
         timer.unref();
       }
-      if (!this.closed && this.socket.writable) {
-        this.socket.write(payload);
-      } else {
+      if (!this.enqueueWrite(encoded.payload, encoded.bytes)) {
         this.pending.delete(id);
         clear();
-        this.disconnect();
-        reject(this.closed);
+        if (this.closed) {
+          reject(this.closed);
+        } else {
+          reject(
+            new PierError('ipc_backpressure', '运行时 IPC 发送队列背压超限，请稍后重试。', 503),
+          );
+        }
       }
     });
   }
@@ -197,6 +353,9 @@ export class BrokerPeer {
   ) {
     if (this.closed) return;
     this.closed = error;
+    this.writeQueue.length = 0;
+    this.queuedBytes = 0;
+    this.waitingDrain = false;
     for (const waiter of this.pending.values()) waiter.reject(error);
     this.pending.clear();
     this.socket.destroySoon();

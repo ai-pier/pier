@@ -1,6 +1,7 @@
 import type {
   Agent,
   DeviceConnectionError,
+  CatalogPatchEvent,
   DeviceMaintenance,
   HubUplinkSummary,
   LanExposureStatus,
@@ -115,6 +116,7 @@ export interface PierSubscriptionOptions {
   onReady?: (cursor: number, reset: boolean, meta?: PierReadyMeta) => void;
   onMaintenance?: (notice?: DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
+  onCatalogPatch?: (patch: CatalogPatchEvent) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
   /**

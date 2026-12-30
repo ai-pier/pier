@@ -13,6 +13,9 @@ import type {
   AttentionDismissalsSnapshot,
   AttentionSnapshot,
   CreateCatalogSnapshot,
+  CatalogDeltaResponse,
+  CatalogFullSyncResponse,
+  CatalogProjection,
   DaemonStatus,
   PierMcpAccess,
   PrincipalStateSnapshot,
@@ -336,6 +339,31 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
       this.catalog = etag ? { etag, data: structuredClone(data) } : undefined;
     }
     return data;
+  }
+  /**
+   * Fetch incremental catalog changes since `sinceRevision`, with optional `compact-v1`
+   * first-screen projection. Falls back transparently to a full snapshot response when
+   * the server reports `fullSyncRequired: true`.
+   */
+  listDelta(
+    sinceRevision: number,
+    options: {
+      includeHidden?: boolean;
+      projection?: CatalogProjection;
+      limit?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<CatalogDeltaResponse | CatalogFullSyncResponse> {
+    const params = new URLSearchParams({
+      sinceRevision: String(Math.max(0, Math.trunc(sinceRevision))),
+    });
+    if (options.includeHidden) params.set('includeHidden', 'true');
+    if (options.projection) params.set('projection', options.projection);
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    return this.request<CatalogDeltaResponse | CatalogFullSyncResponse>(
+      '/api/sessions?' + params.toString(),
+      { signal: options.signal },
+    );
   }
   refreshCatalog(options: { includeHidden?: boolean; signal?: AbortSignal } = {}) {
     const path = options.includeHidden

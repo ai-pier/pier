@@ -3,13 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { SubmissionPreview } from '@ai-pier/react';
 import {
-  hasCatalogSessionMetadataDrift,
   historyLimits,
   maintenanceLabel,
   mergeCatalogSessionMetadata,
   resolveReadableSessionWatermark,
   type ParsedSessionMention,
-  type Session,
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
@@ -31,8 +29,18 @@ import { ThreadSkeleton } from './ThreadSkeleton.tsx';
 import { useThreadMessageActions } from './workspace/useThreadMessageActions.tsx';
 import { usePaneReadReporter } from './workspace/reading-coordinator.ts';
 import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
-import { isEffectiveAttentionSession, isSessionAttentionDismissed } from './orchestration.ts';
+import { isSessionAttentionDismissed } from './orchestration.ts';
 import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
+import {
+  useCancelStaleSessionQueries,
+  useDeferredSecondaryReady,
+} from './session-switch-scheduler.ts';
+import {
+  applyOfflineDetailProjection,
+  buildHandoffSession,
+  buildMetadataDriftKey,
+  countOtherAttentionSessions,
+} from './session-thread-pane-helpers.ts';
 import type {
   DemoSource,
   SessionThreadPaneProps,
@@ -80,55 +88,45 @@ export function SessionThreadPane({
 }: SessionThreadPaneProps) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
-  useEffect(() => {
-    if (editorMarkdown && !deferRichEditor) prewarmMarkdownEditor();
-  }, [editorMarkdown, deferRichEditor]);
+  useCancelStaleSessionQueries(cache, lifecycle, selected);
 
   const detail = useQuery({
     ...lifecycle.detailOptions(selected, {
       recentTurns: historyLimits.recentTurns,
       toolBodies: 'on-demand',
     }),
+    staleTime: 5_000,
     enabled: !!selected,
   });
-  const liveEnabled = !!selected && !!detail.data?.liveVersion;
+  // Strict session-id ownership guard prevents any stale cross-session bleed during rapid switches.
+  const ownedDetailData =
+    detail.data && detail.data.session.id === selected ? detail.data : undefined;
+  const liveEnabled = !!selected && !!ownedDetailData?.liveVersion;
   const live = useQuery({ ...lifecycle.liveOptions(selected), enabled: liveEnabled });
 
   const forbidden = isPierAccessDenied(detail.error) || isPierAccessDenied(live.error);
-  const head = forbidden ? undefined : detail.data;
+  const head = forbidden ? undefined : ownedDetailData;
   const listed = !forbidden
     ? catalogSessions.find((session) => session.id === selected)
     : undefined;
-  const catalogRevision = catalogData?.catalog?.revision;
-  const metadataDriftKey =
-    listed && head && hasCatalogSessionMetadataDrift(head.session, listed)
-      ? `${selected}:${catalogRevision ?? 'none'}:${listed.title}:${listed.customTitle ?? ''}:${Boolean(listed.archived)}:${listed.maxPermissionMode ?? ''}:${listed.visibility ?? ''}`
-      : undefined;
+  const metadataDriftKey = buildMetadataDriftKey(
+    selected,
+    catalogData?.catalog?.revision,
+    listed,
+    head,
+  );
   const invalidatedMetadataDriftRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!metadataDriftKey || invalidatedMetadataDriftRef.current === metadataDriftKey) return;
     invalidatedMetadataDriftRef.current = metadataDriftKey;
-    void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
+    void cache.invalidateQueries({ queryKey: lifecycle.keys.detail(selected) });
   }, [cache, lifecycle.keys, metadataDriftKey, selected]);
   const offline = !!(
     listed?.device?.online === false ||
     isDeviceOffline(detail.error) ||
     isDeviceOffline(live.error)
   );
-  const current = useMemo(
-    () =>
-      head?.session.device && offline
-        ? {
-            ...head,
-            session: {
-              ...head.session,
-              device: { ...head.session.device, online: false },
-              activity: { state: 'unknown' as const },
-            },
-          }
-        : head,
-    [head, offline],
-  );
+  const current = useMemo(() => applyOfflineDetailProjection(head, offline), [head, offline]);
   const stale = !!detail.error || offline;
   const transportError = detail.error ?? live.error;
   const suppressNetworkError = isStaleNetworkFailure(disconnected, !!current, transportError);
@@ -152,41 +150,22 @@ export function SessionThreadPane({
   const pane = useRef<HTMLElement>(null);
   const [forkRequestSeq, setForkRequestSeq] = useState(0);
   const mobile = useMobileViewport();
-  const attentionCount = useMemo(() => {
-    if (!mobile || !onOpenSidebar) return 0;
-    const { attention, suppressedFailureAttention } = plugins.partition(catalogSessions);
-    return catalogSessions.reduce(
-      (count, item) =>
-        item.id !== selected &&
-        isEffectiveAttentionSession(item, {
-          dismissals,
-          pluginAttentionIds: attention,
-          suppressedFailureIds: suppressedFailureAttention,
-        })
-          ? count + 1
-          : count,
-      0,
-    );
-  }, [catalogSessions, dismissals, selected, plugins, onOpenSidebar, mobile]);
+  const attentionCount = useMemo(
+    () =>
+      !mobile || !onOpenSidebar
+        ? 0
+        : countOtherAttentionSessions(catalogSessions, selected, dismissals, (items) =>
+            plugins.partition(items),
+          ),
+    [catalogSessions, dismissals, selected, plugins, onOpenSidebar, mobile],
+  );
   const prompts = useMemo(
     () => (page ? userPrompts(page.messages, plugins.transform) : []),
     [page?.messages, plugins],
   );
   const activeHandoff = initialHandoff?.sessionId === selected ? initialHandoff : undefined;
-  const handoffSession = useMemo<Session | undefined>(
-    () =>
-      !current && !listed && activeHandoff
-        ? {
-            id: selected,
-            nativeId: activeHandoff.nativeId ?? '',
-            agent: activeHandoff.agent,
-            agentLabel: activeHandoff.agentLabel,
-            cwd: activeHandoff.cwd,
-            title: activeHandoff.text.trim().slice(0, 60) || (isEn ? 'New chat' : '新对话'),
-            updatedAt: activeHandoff.at,
-            activity: { state: 'running' },
-          }
-        : undefined,
+  const handoffSession = useMemo(
+    () => (!current && !listed ? buildHandoffSession(selected, activeHandoff, isEn) : undefined),
     [current, listed, activeHandoff, selected, isEn],
   );
   useEffect(() => {
@@ -214,6 +193,10 @@ export function SessionThreadPane({
     isEn,
   });
   const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
+  const secondaryReady = useDeferredSecondaryReady(selected, Boolean(current && transcript));
+  useEffect(() => {
+    if (secondaryReady && editorMarkdown && !deferRichEditor) prewarmMarkdownEditor();
+  }, [secondaryReady, editorMarkdown, deferRichEditor]);
   const readableWatermark =
     resolveReadableSessionWatermark(current?.session) ??
     resolveReadableSessionWatermark(listed) ??
@@ -242,6 +225,7 @@ export function SessionThreadPane({
     <main
       ref={pane}
       className="thread"
+      data-session-id={selected || undefined}
       data-multiselect={messageActions.multiSelectActive ? 'true' : undefined}
       aria-label={ariaLabel || '当前会话'}
       onFocusCapture={onActivatePane}
@@ -303,7 +287,7 @@ export function SessionThreadPane({
           />
         </div>
       )}
-      {session && (
+      {session && secondaryReady && (
         <PluginSlot
           name="thread.top"
           context={{

@@ -29,6 +29,7 @@ import {
 import { digestMessage } from '../mark-baseline-cache.ts';
 import type { CatalogScanOptions, EventSessionScope, ObservationWork } from './event-types.ts';
 import { PostgresEventLiveStorage, type TxNotificationBatch } from './postgres-events-live.ts';
+import type { PendingCatalogChange } from './catalog-change-log.ts';
 import { upsertPostgresCatalogSessionInTx } from './postgres-events-upsert.ts';
 import type { SqlExecutor } from './types.ts';
 
@@ -232,6 +233,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       );
 
       const purged = new Set<string>();
+      const pendingChanges: PendingCatalogChange[] = [];
       for (const s of list.sessions) {
         if (
           !visible(s.id, s.cwd) ||
@@ -240,13 +242,24 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         ) {
           previous.delete(s.id);
           purged.add(s.id);
-          changed += await this.purgeInvisibleSessionInTx(tx, s.id);
+          const removed = await this.purgeInvisibleSessionInTx(tx, s.id);
+          changed += removed;
+          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
           continue;
         }
         const old = previous.get(s.id);
         previous.delete(s.id);
         const summarySession = withStoredSessionMetadata(s, priorCatalog.get(s.id), old?.state);
-        changed += await this.saveSummaryInTx(tx, summarySession);
+        const saved = await this.saveSummaryInTx(tx, summarySession);
+        changed += saved;
+        if (saved > 0) {
+          pendingChanges.push({
+            op: 'upsert',
+            sessionId: summarySession.id,
+            cwd: summarySession.cwd,
+            session: summarySession,
+          });
+        }
         const signature = sessionSummaryHash(summarySession);
         const activity = summarySession.activity;
         const waitSig = waitingSignature(activity.waiting);
@@ -289,7 +302,9 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
             : scan.isRevoked(s.id, s.cwd));
         if (revoked) {
           purged.add(s.id);
-          changed += await this.purgeInvisibleSessionInTx(tx, s.id);
+          const removed = await this.purgeInvisibleSessionInTx(tx, s.id);
+          changed += removed;
+          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
           continue;
         }
         if (!canPruneAgent) continue;
@@ -303,13 +318,17 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         const delCat = await tx.query(`DELETE FROM ${this.tables.localCatalog} WHERE id = $1`, [
           s.id,
         ]);
-        changed += delCat.rowCount ?? 0;
+        const removed = delCat.rowCount ?? 0;
+        changed += removed;
+        if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: s.id, cwd: s.cwd });
       }
       if (scan?.excludedIds) {
         for (const id of scan.excludedIds) {
           if (purged.has(id)) continue;
           purged.add(id);
-          changed += await this.purgeInvisibleSessionInTx(tx, id);
+          const removed = await this.purgeInvisibleSessionInTx(tx, id);
+          changed += removed;
+          if (removed > 0) pendingChanges.push({ op: 'remove', sessionId: id, cwd: '' });
         }
       }
 
@@ -337,7 +356,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           [String(publishedAt.getTime())],
         );
       }
-      if (changed) await this.bumpCatalogInTx(tx, batch);
+      if (changed) await this.bumpCatalogInTx(tx, batch, pendingChanges);
       await tx.query(
         `DELETE FROM ${this.tables.events}
           WHERE id <= (SELECT MAX(id) - $1 FROM ${this.tables.events})`,
@@ -357,7 +376,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           saveSummaryInTx: (exec, s) => this.saveSummaryInTx(exec, s),
           announceSummaryInTx: (exec, b, s, old, sig, waitSig) =>
             this.announceSummaryInTx(exec, b, s, old, sig, waitSig),
-          bumpCatalogInTx: (exec, b) => this.bumpCatalogInTx(exec, b),
+          bumpCatalogInTx: (exec, b, changes) => this.bumpCatalogInTx(exec, b, changes),
         },
         session,
       ),

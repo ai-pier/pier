@@ -530,6 +530,7 @@ export interface Operation {
 }
 
 export * from './session-share.ts';
+export * from './catalog-delta.ts';
 
 export { sessionWaitTargets, type SessionWaitUntil } from './mcp-contracts.ts';
 

@@ -398,27 +398,15 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     async notifySessionCapabilities(session) {
       store.notifySessionCapabilities(session);
     },
-    async requestCatalog() {
-      return store.requestCatalog();
-    },
-    async catalogWork() {
-      return store.catalogWork();
-    },
-    async catalogNeedsScan() {
-      return store.catalogNeedsScan();
-    },
-    async directoryRevision() {
-      return store.directoryRevision();
-    },
-    async catalogMeta() {
-      return store.catalogMeta();
-    },
-    async catalogAfter(revision) {
-      return store.catalogAfter(revision);
-    },
-    async notifyDirectoryChange() {
-      return store.notifyDirectoryChange();
-    },
+    requestCatalog: async () => store.requestCatalog(),
+    catalogWork: async () => store.catalogWork(),
+    catalogNeedsScan: async () => store.catalogNeedsScan(),
+    directoryRevision: async () => store.directoryRevision(),
+    catalogMeta: async () => store.catalogMeta(),
+    catalogAfter: async (revision) => store.catalogAfter(revision),
+    catalogChangesSince: async (sinceRevision, limit) =>
+      store.catalogChangesSince(sinceRevision, limit),
+    notifyDirectoryChange: async () => store.notifyDirectoryChange(),
     async nativeText(session, sample) {
       store.nativeText(session, sample);
     },

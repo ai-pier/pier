@@ -18,6 +18,8 @@ export interface NativeObserverOptions {
   maxHintsBudgetMs?: number;
   collectSessionTimeoutMs?: number;
   backfillYieldMs?: number;
+  /** Maximum idle indexed-catalog scan interval when file-watch observers are active (default 30000ms). */
+  idleCatalogIntervalMs?: number;
 }
 
 /**

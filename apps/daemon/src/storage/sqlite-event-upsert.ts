@@ -7,6 +7,7 @@ import {
   sessionSummaryHash as summaryHash,
   withStoredSessionMetadata,
 } from './event-logic.ts';
+import type { PendingCatalogChange } from './catalog-change-log.ts';
 import type { SqliteEventContext } from './sqlite-event-context.ts';
 
 export type StoredSqliteObservedSession = {
@@ -54,7 +55,7 @@ export function purgeSqliteDeviceData(
   deviceId: string,
   sessions: readonly Session[],
   emit: SqliteEventContext['emit'],
-  bumpDirectory: () => number,
+  bumpDirectory: (changes?: readonly PendingCatalogChange[]) => number,
   ownerId?: string,
 ): void {
   const prefix = 'device.' + deviceId + '.';
@@ -68,10 +69,13 @@ export function purgeSqliteDeviceData(
   db.prepare('DELETE FROM observed WHERE substr(id,1,?)=?').run(prefix.length, prefix);
   db.prepare('DELETE FROM local_catalog WHERE substr(id,1,?)=?').run(prefix.length, prefix);
   db.prepare('DELETE FROM remote_cursors WHERE device=?').run(deviceId);
+  const removedChanges: PendingCatalogChange[] = [];
   for (const session of sessions) {
-    emit({ ...session, id: prefix + session.id }, { type: 'session.removed', ...ownerField });
+    const remoteId = prefix + session.id;
+    emit({ ...session, id: remoteId }, { type: 'session.removed', ...ownerField });
+    removedChanges.push({ op: 'remove', sessionId: remoteId, cwd: session.cwd });
   }
-  bumpDirectory();
+  bumpDirectory(removedChanges);
 }
 
 export interface SqliteUpsertCatalogDeps {
@@ -84,7 +88,7 @@ export interface SqliteUpsertCatalogDeps {
     signature: string,
     waitSig: string,
   ) => void;
-  bumpCatalog: () => void;
+  bumpCatalog: (changes?: readonly PendingCatalogChange[]) => void;
 }
 
 /**
@@ -146,7 +150,14 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
       `INSERT INTO event_settings VALUES('catalog_observed_at',?)
        ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
     ).run(new Date().toISOString());
-    bumpCatalog();
+    bumpCatalog([
+      {
+        op: 'upsert',
+        sessionId: summarySession.id,
+        cwd: summarySession.cwd,
+        session: summarySession,
+      },
+    ]);
   });
 }
 

@@ -14,13 +14,16 @@ import type {
 } from '@ai-pier/core';
 import type { Conversation, ConversationRead, PierSubscriptionOptions } from './index.ts';
 import { patchCatalogActivity } from './catalog-activity-patch.ts';
+import { applyCatalogChangesToSnapshot } from './catalog-store.ts';
 import { CatalogActivityTracker } from './catalog-reconcile.ts';
-import { CatalogDirtyTracker, readCatalogRevision } from './catalog-dirty.ts';
+import { CatalogDirtyTracker } from './catalog-dirty.ts';
 import {
-  containsInput,
+  alignCatalogWithReadyRevision,
+  classifySessionInvalidation,
+} from './lifecycle-invalidation.ts';
+import {
   httpStatus,
   invalidateActiveDeviceStateChanges,
-  isCoalescableDetailEvent,
   isPierAccessDenied,
   pierQueryKeys,
   resolveLifecycleIntervals,
@@ -78,11 +81,7 @@ export interface PierLifecycleOptions {
   scope: string;
   /** Coalesce bursts of native activity before refreshing snapshots. Default 50 ms. */
   batchMs?: number;
-  /**
-   * Coalesce bursts of directory-level catalog invalidations (`onCatalog` / `session.updated`)
-   * before refetching the full session list. Defaults to `4000` ms when `batchMs` is omitted,
-   * or `batchMs` when `batchMs` is explicitly configured.
-   */
+  /** Coalesce bursts of directory-level catalog invalidations before refetching. Default 4000 ms (or `batchMs` if set). */
   catalogBatchMs?: number;
   onRead?: ObservationHook<PierReadOutcome>;
   onHookError?: (hook: HookName) => void;
@@ -187,14 +186,13 @@ export function createPierLifecycle<Snapshot, Catalog>(
       async (signal) => {
         const data = await source.read(id, { signal, ...selection });
         const cachedCatalog = cache.getQueryData<Catalog>(keys.catalog);
-        const patchedCatalog = activityTracker.patchCatalogFromDetail(
+        const patched = activityTracker.patchCatalogFromDetail(
           cachedCatalog,
           data,
           catalogFetchToken,
         );
-        if (patchedCatalog !== undefined && patchedCatalog !== cachedCatalog) {
-          cache.setQueryData(keys.catalog, patchedCatalog);
-        }
+        if (patched !== undefined && patched !== cachedCatalog)
+          cache.setQueryData(keys.catalog, patched);
         return { data };
       },
     );
@@ -257,10 +255,12 @@ export function createPierLifecycle<Snapshot, Catalog>(
     if (!subscribe) throw new Error('This pier source has no event subscription');
     const { session, after, onConnection, onObservation, refreshTransient } = settings;
     const sessions = new Set<string>();
+    const detailSessions = new Set<string>();
     const liveSessions = new Set<string>();
     const catalogDirty = new CatalogDirtyTracker();
     let catalog = false;
     let catalogImmediate = false;
+    let catalogStructural = false;
     let all = false;
     let disposed = false;
     const refreshing = new Set<string>();
@@ -283,6 +283,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
       try {
         await refresh(queryKey);
         if (id.startsWith('session:')) lastDetailRefreshAt.set(id.slice(8), Date.now());
+        else if (id.startsWith('detail:')) lastDetailRefreshAt.set(id.slice(7), Date.now());
       } finally {
         refreshing.delete(id);
         if (!disposed) {
@@ -295,16 +296,13 @@ export function createPierLifecycle<Snapshot, Catalog>(
     function drainCatalog() {
       catalogTimer = undefined;
       if (!catalog) return;
-      if (refreshing.has('catalog') && !catalogImmediate) {
-        // Keep the trailing invalidation coalesced until the in-flight catalog
-        // request completes, instead of re-entering the fast 50ms session drain.
-        return;
-      }
+      if (refreshing.has('catalog') && !catalogImmediate) return;
       const satisfied =
         !catalogImmediate &&
         catalogDirty.isSatisfiedBy(cache.getQueryData(keys.catalog), completedCatalogStartToken);
       catalog = false;
       catalogImmediate = false;
+      catalogStructural = false;
       catalogDirty.clear();
       if (satisfied) return;
       dirty.set('catalog', keys.catalog);
@@ -313,10 +311,19 @@ export function createPierLifecycle<Snapshot, Catalog>(
       }
     }
 
-    function scheduleCatalog() {
+    function scheduleCatalog(structural = false) {
       if (disposed || catalogImmediate) return;
+      if (structural) catalogStructural = true;
+      const burstCoalesceMs = Math.min(catalogBatchMs, 250);
+      if (catalogStructural) {
+        if (catalogTimer !== undefined) {
+          clearTimeout(catalogTimer);
+          catalogTimer = undefined;
+        }
+        catalogTimer = setTimeout(drainCatalog, burstCoalesceMs);
+        return;
+      }
       if (catalogTimer === undefined) {
-        const burstCoalesceMs = Math.min(catalogBatchMs, 250);
         const sinceLast =
           lastCatalogCompletedAt > 0 ? Date.now() - lastCatalogCompletedAt : catalogBatchMs;
         const cooldownRemaining = Math.max(0, catalogBatchMs - sinceLast);
@@ -332,7 +339,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
       deferredDetailTimer = setTimeout(() => {
         deferredDetailTimer = undefined;
         if (disposed) return;
-        for (const sid of deferredDetailSessions) sessions.add(sid);
+        for (const sid of deferredDetailSessions) detailSessions.add(sid);
         deferredDetailSessions.clear();
         schedule();
       }, waitMs);
@@ -349,18 +356,25 @@ export function createPierLifecycle<Snapshot, Catalog>(
         catalogDirty.clear();
       }
       if (all) dirty.set('sessions', keys.sessions);
-      else for (const id of sessions) dirty.set('session:' + id, keys.session(id));
+      else {
+        for (const id of sessions) dirty.set('session:' + id, keys.session(id));
+        for (const id of detailSessions) {
+          if (!sessions.has(id)) dirty.set('detail:' + id, keys.detail(id));
+        }
+      }
       for (const id of liveSessions) {
         dirty.set('live:' + id, keys.live(id));
         if (
           !all &&
           !sessions.has(id) &&
+          !detailSessions.has(id) &&
           cache.getQueryCache().find({ queryKey: keys.conversations(id), type: 'active' })
         )
           dirty.set('conversation:' + id, keys.conversations(id));
       }
       all = false;
       sessions.clear();
+      detailSessions.clear();
       liveSessions.clear();
       for (const [id, key] of dirty) {
         if (!refreshing.has(id)) void refreshIndependently(id, key).catch(() => {});
@@ -416,6 +430,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
           }
         }
         let markCatalog = false;
+        let markStructural = false;
         if (source.list && sessionChanged && event.type !== 'session.capabilities') {
           if (event.type === 'session.activity') {
             const current = cache.getQueryData<Catalog>(keys.catalog);
@@ -432,53 +447,38 @@ export function createPierLifecycle<Snapshot, Catalog>(
           } else if (event.type === 'session.discovered') {
             catalogDirty.markSessionDiscovered(event.sessionId);
             markCatalog = true;
+            markStructural = true;
           } else {
             // removed/updated change identity, title or directory membership.
             catalogDirty.markUnversioned(catalogFetchToken);
             markCatalog = true;
+            if (event.type === 'session.removed') markStructural = true;
           }
         }
         if (markCatalog) {
           catalog = true;
-          scheduleCatalog();
+          scheduleCatalog(markStructural);
         }
         const id = event.sessionId;
-        const liveQuery =
-          event.type === 'message.delta' && source.readLive
-            ? cache.getQueryCache().find({ queryKey: keys.live(id), exact: true })
-            : undefined;
-        // A mounted live query can wait for the initial detail to advertise its
-        // version. Its first fetch then reads the latest projection for the turn.
-        if (
-          liveQuery?.isActive() ||
-          (liveQuery?.getObserversCount() &&
-            cache
-              .getQueryCache()
-              .findAll({ queryKey: keys.detail(id) })
-              .some((query) => query.isActive() && query.state.status === 'pending'))
-        ) {
-          // A newly linked input invalidates history that predates it. Subsequent
-          // text-only observations keep their independent, inexpensive live read.
-          const { inputId, turnId } = event;
-          if (
-            inputId &&
-            turnId &&
-            cache
-              .getQueryCache()
-              .findAll({ queryKey: keys.detail(id), type: 'active' })
-              .some((query) => !containsInput(query.state.data, turnId, inputId))
-          )
-            sessions.add(id);
-          else liveSessions.add(id);
-        } else if (
-          detailCooldownMs > 0 &&
-          isCoalescableDetailEvent(event) &&
-          Date.now() - (lastDetailRefreshAt.get(id) ?? 0) < detailCooldownMs
-        ) {
+        const kind = classifySessionInvalidation({
+          event,
+          cache,
+          keys,
+          hasReadLive: Boolean(source.readLive),
+          detailCooldownMs,
+          lastDetailRefreshAt: lastDetailRefreshAt.get(id) ?? 0,
+          now: Date.now(),
+        });
+        if (kind === 'live') liveSessions.add(id);
+        else if (kind === 'detail-and-live') {
+          detailSessions.add(id);
+          liveSessions.add(id);
+        } else if (kind === 'full') sessions.add(id);
+        else if (kind === 'deferred-detail') {
           scheduleDeferredDetail(id);
           return;
         } else {
-          sessions.add(id);
+          detailSessions.add(id);
         }
         schedule();
       },
@@ -488,6 +488,28 @@ export function createPierLifecycle<Snapshot, Catalog>(
         onMaintenance: (notice) => {
           if (!disposed) settings.onMaintenance?.(notice);
         },
+        onCatalogPatch: (patch) => {
+          if (disposed || !source.list) return;
+          const current = cache.getQueryData<Catalog>(keys.catalog);
+          const patched = applyCatalogChangesToSnapshot(current, patch, activityTracker);
+          if (patched !== undefined) {
+            if (patched !== current) {
+              cache.setQueryData(keys.catalog, patched);
+              invalidateActiveDeviceStateChanges(cache, keys, current, patched);
+            }
+            return;
+          }
+          if (
+            catalogDirty.markCatalogRevision(
+              patch.revision,
+              cache.getQueryData(keys.catalog),
+              catalogFetchToken,
+            )
+          ) {
+            catalog = true;
+            scheduleCatalog();
+          }
+        },
         onCatalog: (revision) => {
           if (disposed || !source.list) return;
           if (
@@ -496,9 +518,8 @@ export function createPierLifecycle<Snapshot, Catalog>(
               cache.getQueryData(keys.catalog),
               catalogFetchToken,
             )
-          ) {
+          )
             return;
-          }
           catalog = true;
           scheduleCatalog();
         },
@@ -520,41 +541,15 @@ export function createPierLifecycle<Snapshot, Catalog>(
           ) {
             resync();
           } else {
-            // Keep active session detail queries synced independently of catalog proof.
             resyncSessions();
-            const catalogQuery = cache
-              .getQueryCache()
-              .find({ queryKey: keys.catalog, exact: true });
-            if (catalogQuery && catalogQuery.state.fetchStatus === 'fetching') {
-              // Wait for the in-flight catalog request to settle, then compare its
-              // authoritative server revision against the SSE ready baseline.
-              cancelPendingCatalogCheck();
-              stopPendingCatalogCheck = cache.getQueryCache().subscribe((event) => {
-                if (disposed || event.query !== catalogQuery) return;
-                if (event.type === 'removed') {
-                  cancelPendingCatalogCheck();
-                  resyncCatalog();
-                  return;
-                }
-                if (catalogQuery.state.fetchStatus === 'fetching') return;
-                cancelPendingCatalogCheck();
-                const settledRevision =
-                  catalogQuery.state.status === 'success'
-                    ? readCatalogRevision(catalogQuery.state.data)
-                    : undefined;
-                if (settledRevision === undefined || settledRevision < readyCatalogRevision) {
-                  resyncCatalog();
-                }
-              });
-            } else {
-              const snapshotRevision =
-                catalogQuery?.state.status === 'success'
-                  ? readCatalogRevision(catalogQuery.state.data)
-                  : undefined;
-              if (snapshotRevision === undefined || snapshotRevision < readyCatalogRevision) {
-                resyncCatalog();
-              }
-            }
+            cancelPendingCatalogCheck();
+            stopPendingCatalogCheck = alignCatalogWithReadyRevision({
+              cache,
+              catalogKey: keys.catalog,
+              readyCatalogRevision,
+              isDisposed: () => disposed,
+              resyncCatalog,
+            });
           }
           notify('onConnection', onConnection, { state: 'connected', cursor, reset });
         },
