@@ -241,22 +241,41 @@ export function withStoredSessionMetadata(
     };
   }
 
+  // Catalog scan (no detail): preserve stored sub-second precision when an
+  // integer-second indexed scan truncates `updatedAt` to `.000Z` within the
+  // same second, preventing `.693Z <-> .000Z` summaryHash ping-pong loops.
+  const priorUpdatedAt = validIsoTimestamp(prior?.updatedAt);
+  const incomingUpdatedAt = validIsoTimestamp(session.updatedAt);
+  const priorUpdatedMs = priorUpdatedAt ? Date.parse(priorUpdatedAt) : Number.NaN;
+  const incomingUpdatedMs = incomingUpdatedAt ? Date.parse(incomingUpdatedAt) : Number.NaN;
+  const preservedUpdatedAt =
+    priorUpdatedAt &&
+    incomingUpdatedAt &&
+    incomingUpdatedMs % 1000 === 0 &&
+    priorUpdatedMs > incomingUpdatedMs &&
+    priorUpdatedMs - incomingUpdatedMs < 1000
+      ? priorUpdatedAt
+      : undefined;
+  const effectiveSession = preservedUpdatedAt
+    ? { ...session, updatedAt: preservedUpdatedAt }
+    : session;
+
   // Catalog scan (no detail): preserve stored `lastFailure` while the session
   // remains failed, or while it is non-working (idle/unknown) and its `updatedAt`
   // has not advanced. Once work resumes or an idle session's `updatedAt` advances,
   // drop the stale failure so `detail()` establishes the authoritative outcome
   // without ping-ponging `local_catalog`.
   const preservedFailure =
-    !session.lastFailure &&
-    (session.activity.state === 'failed' ||
-      (!isWorkingActivityState(session.activity.state) &&
-        !hasSessionTimestampAdvanced(session, prior)))
+    !effectiveSession.lastFailure &&
+    (effectiveSession.activity.state === 'failed' ||
+      (!isWorkingActivityState(effectiveSession.activity.state) &&
+        !hasSessionTimestampAdvanced(effectiveSession, prior)))
       ? prior?.lastFailure
       : undefined;
   const needsFailure = Boolean(preservedFailure);
-  if (!needsFailure && !needsRecency) return session;
+  if (!needsFailure && !needsRecency && !preservedUpdatedAt) return session;
   return {
-    ...session,
+    ...effectiveSession,
     ...(preservedFailure && { lastFailure: preservedFailure }),
     ...(recencyAt !== undefined && { recencyAt }),
   };

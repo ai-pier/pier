@@ -6,14 +6,21 @@ import { LiveTextScopeGate } from './live-text-scope-gate.ts';
 import {
   DEFAULT_BACKFILL_YIELD_MS,
   DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
+  DEFAULT_MAX_HINTS_BUDGET_MS,
+  DEFAULT_MAX_HINTS_PER_PASS,
   DEFAULT_MAX_PENDING_BACKFILL_MS,
   DEFAULT_MAX_PENDING_BACKFILL_PER_PASS,
   PendingBackfillScheduler,
   SourceIssueTracker,
   computeNextScanDelay,
+  createHintPassBudget,
+  drainPrioritizedHints,
   failureCode,
   raceWithTimeout,
+  reconcileUnknownHints,
   runBoundedBackfillPass,
+  runBoundedHintPass,
+  runBoundedPostCatalogHints,
   type NativeObserverOptions,
 } from './observer-backfill.ts';
 import { persistedBrokerChanges } from './runtime-broker-proxy.ts';
@@ -52,6 +59,8 @@ export class NativeObserver {
   private readonly interval: number;
   private readonly maxPendingPerPass: number;
   private readonly maxPendingBudgetMs: number;
+  private readonly maxHintsPerPass: number;
+  private readonly maxHintsBudgetMs: number;
   private readonly collectSessionTimeoutMs: number;
   private readonly backfillYieldMs: number;
   constructor(
@@ -73,6 +82,8 @@ export class NativeObserver {
       1,
       options.maxPendingBudgetMs ?? DEFAULT_MAX_PENDING_BACKFILL_MS,
     );
+    this.maxHintsPerPass = Math.max(1, options.maxHintsPerPass ?? DEFAULT_MAX_HINTS_PER_PASS);
+    this.maxHintsBudgetMs = Math.max(1, options.maxHintsBudgetMs ?? DEFAULT_MAX_HINTS_BUDGET_MS);
     this.collectSessionTimeoutMs = Math.max(
       1,
       options.collectSessionTimeoutMs ?? DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
@@ -271,10 +282,11 @@ export class NativeObserver {
   private async collect() {
     const locked = await this.store.withCollectorLock(async () => {
       this.lockBackoffUntil = 0;
-      const hints = new Set(this.hints);
-      const createdHints = new Set(this.createdHints);
-      this.hints.clear();
-      this.createdHints.clear();
+      const { orderedHints: hints, createdSnapshot: createdHints } = drainPrioritizedHints(
+        this.hints,
+        this.createdHints,
+        this.maxHintsPerPass,
+      );
       this.urgentHint = false;
       const initialWork = await this.store.catalogWork();
       const initialNow = Date.now();
@@ -317,60 +329,44 @@ export class NativeObserver {
         this.nativePending = false;
         await this.store.publishNative();
       };
-      const attempted = new Set<string>();
-      const unknownHints: string[] = [];
-      let hasUnknownHint = false;
-      let forceReconcileHint = false;
-      let hasExcludedHint = false;
-      for (const id of hints) {
-        if (this.closed) return;
-        if (parseRemote(id)) continue;
-        if (!(await this.store.known(id))) {
-          if (!initialExcluded?.has(id)) unknownHints.push(id);
-          continue;
-        }
-        attempted.add(id);
-        await this.collectSession(id, catalogReady);
-        if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
-        await flushNativeInline();
-      }
-      for (const id of unknownHints) {
-        if (this.closed) return;
-        if (!catalogReady) {
-          hasUnknownHint = true;
-          if (createdHints.has(id) || !this.initialReconcilePublished) forceReconcileHint = true;
-          continue;
-        }
-        const outcome = await this.upsertHintedSession(id);
-        if (outcome === 'upserted') {
-          attempted.add(id);
-          await this.collectSession(id, catalogReady);
-          if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
-        } else if (outcome === 'excluded') {
-          // Confirmed excluded: skip collectSession (no 2nd lookup).
-          // Only trigger reconcile purge if a stale visible entry was previously known in the store.
-          attempted.add(id);
-          if (await this.store.known(id)) {
-            hasExcludedHint = true;
-            forceReconcileHint = true;
-          }
-        } else if (outcome === 'stale') {
-          if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
-          if (createdHints.has(id)) {
-            hasUnknownHint = true;
-            forceReconcileHint = true;
-          }
-        } else if (this.service.hasPendingVisibilityExclusion(id)) {
-          attempted.add(id);
-          if (await this.store.known(id)) {
-            hasExcludedHint = true;
-            forceReconcileHint = true;
-          }
-        } else {
-          hasUnknownHint = true;
-          if (createdHints.has(id)) forceReconcileHint = true;
-        }
-      }
+      const hintBudget = createHintPassBudget(this.maxHintsPerPass, this.maxHintsBudgetMs);
+      const isRemote = (id: string) => Boolean(parseRemote(id));
+      const hintPass = await runBoundedHintPass({
+        orderedHints: hints,
+        createdSnapshot: createdHints,
+        hints: this.hints,
+        createdHints: this.createdHints,
+        budget: hintBudget,
+        initialExcluded,
+        isClosed: () => this.closed,
+        isRemote,
+        isKnown: (id) => this.store.known(id),
+        collectOne: (id) => this.collectSession(id, catalogReady),
+        hasPendingExclusion: (id) => this.service.hasPendingVisibilityExclusion(id),
+        flushNativeInline,
+      });
+      if (hintPass.aborted) return;
+      const { attempted, unknownHints } = hintPass;
+      const unknownOutcome = await reconcileUnknownHints({
+        unknownHints,
+        createdSnapshot: createdHints,
+        hints: this.hints,
+        createdHints: this.createdHints,
+        attempted,
+        budget: hintBudget,
+        catalogReady,
+        initialReconcilePublished: this.initialReconcilePublished,
+        initialHasExcluded: hintPass.hasExcludedHint,
+        isClosed: () => this.closed,
+        isRemote,
+        isKnown: (id) => this.store.known(id),
+        hasPendingExclusion: (id) => this.service.hasPendingVisibilityExclusion(id),
+        upsertHintedSession: (id) => this.upsertHintedSession(id),
+        collectOne: (id) => this.collectSession(id, catalogReady),
+      });
+      if (unknownOutcome.aborted) return;
+      const { hasUnknownHint, forceReconcileHint, hasExcludedHint, postCatalogHints } =
+        unknownOutcome;
       const work = await this.store.catalogWork();
       const now = Date.now();
       const newRequest = work.requested > work.completed;
@@ -390,12 +386,7 @@ export class NativeObserver {
       // Catalog discovery may have made queued transitions for a new session publishable.
       this.nativePending = false;
       await this.store.publishNative();
-      // Prioritize newly discovered live hints from this pass ahead of cold backfill.
-      for (const id of hints) {
-        if (this.closed) return;
-        if (parseRemote(id) || attempted.has(id)) continue;
-        attempted.add(id);
-        await this.collectSession(id, catalogReady);
+      const flushNativePostCatalog = async () => {
         if (
           this.nativePending &&
           !this.closed &&
@@ -404,7 +395,21 @@ export class NativeObserver {
           this.nativePending = false;
           await this.store.publishNative();
         }
-      }
+      };
+      // Prioritize newly discovered live hints from this pass ahead of cold backfill.
+      const postCatalogAborted = await runBoundedPostCatalogHints({
+        postCatalogHints,
+        createdSnapshot: createdHints,
+        hints: this.hints,
+        createdHints: this.createdHints,
+        attempted,
+        budget: hintBudget,
+        isClosed: () => this.closed,
+        isRemote,
+        collectOne: (id) => this.collectSession(id, catalogReady),
+        flushNative: flushNativePostCatalog,
+      });
+      if (postCatalogAborted) return;
       const rawPending = (await this.store.pending()).filter((id) => !parseRemote(id));
       const backfillResult = await runBoundedBackfillPass({
         scheduler: this.backfill,
@@ -415,16 +420,7 @@ export class NativeObserver {
         isClosed: () => this.closed,
         hasUrgentWork: () => this.nativePending || this.urgentHint || this.hints.size > 0,
         collectOne: (id) => this.collectSession(id, catalogReady),
-        flushNativeIfPending: async () => {
-          if (
-            this.nativePending &&
-            !this.closed &&
-            (!this.service.ownershipEnabled || catalogReady)
-          ) {
-            this.nativePending = false;
-            await this.store.publishNative();
-          }
-        },
+        flushNativeIfPending: flushNativePostCatalog,
       });
       this.hasRemainingBackfill = backfillResult.hasRemaining;
       this.backfillNextRetryAt = backfillResult.nextRetryAt;
@@ -595,5 +591,8 @@ export class NativeObserver {
     const stop = await this.observing;
     stop?.();
     await this.scan;
+    this.hints.clear();
+    this.createdHints.clear();
+    this.liveHints.clear();
   }
 }
