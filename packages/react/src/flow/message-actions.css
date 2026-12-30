@@ -6,12 +6,16 @@
   position: relative;
 }
 
-/* Desktop floating action bar: positioned outside flow for zero layout shift */
+/* Desktop floating action bar: zero-layout-shift sticky anchor keeps actions
+   reachable on normal, near-bottom, and tall (>viewport) messages without clipping. */
 :where([data-pier-ui]) .flow-msg-actions {
-  position: absolute;
-  bottom: 0;
-  transform: translateY(100%);
+  position: sticky;
+  bottom: 4px;
+  width: fit-content;
+  height: 31px;
+  margin-bottom: -31px;
   padding-top: 3px;
+  box-sizing: border-box;
   z-index: 6;
   opacity: 0;
   pointer-events: none;
@@ -19,11 +23,12 @@
 }
 
 :where([data-pier-ui]) .flow-user > .flow-msg-actions {
-  inset-inline-end: 0;
+  align-self: flex-end;
+  margin-top: -6px;
 }
 
 :where([data-pier-ui]) .entry-assistant > .flow-msg-actions {
-  inset-inline-start: 0;
+  margin-inline-end: auto;
 }
 
 :where([data-pier-ui])
