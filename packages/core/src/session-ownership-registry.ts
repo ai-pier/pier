@@ -2,6 +2,7 @@ import type { Adapter } from './adapter.ts';
 import type { SourceIssue } from './index.ts';
 import { PierError } from './error.ts';
 import {
+  assertOwnershipGenerationUnchanged,
   evidence,
   nativeId,
   nativeScope,
@@ -308,7 +309,8 @@ export class SessionOwnershipRegistry {
           503,
         );
       const nextKey = ownershipRefreshKey(claims, reservations, coverage, conflicts);
-      const changed = !this.store || releases.length > 0 || this.durableRefreshKey !== nextKey;
+      const hasReleaseTarget = releases.some((release) => this.claims.has(release.key));
+      const changed = !this.store || hasReleaseTarget || this.durableRefreshKey !== nextKey;
       if (changed) {
         await this.store?.commit({
           upserts,
@@ -320,6 +322,8 @@ export class SessionOwnershipRegistry {
         });
         if (this.generation !== undefined) this.generation += 1;
         this.durableRefreshKey = nextKey;
+      } else {
+        await assertOwnershipGenerationUnchanged(this.store, this.generation);
       }
       this.claims = claims;
       this.reservations = reservations;

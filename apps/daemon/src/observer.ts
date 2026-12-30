@@ -13,6 +13,7 @@ import {
   PendingBackfillScheduler,
   SourceIssueTracker,
   computeNextScanDelay,
+  createHintPassBudget,
   drainPrioritizedHints,
   failureCode,
   raceWithTimeout,
@@ -284,6 +285,7 @@ export class NativeObserver {
       const { orderedHints: hints, createdSnapshot: createdHints } = drainPrioritizedHints(
         this.hints,
         this.createdHints,
+        this.maxHintsPerPass,
       );
       this.urgentHint = false;
       const initialWork = await this.store.catalogWork();
@@ -327,16 +329,17 @@ export class NativeObserver {
         this.nativePending = false;
         await this.store.publishNative();
       };
+      const hintBudget = createHintPassBudget(this.maxHintsPerPass, this.maxHintsBudgetMs);
+      const isRemote = (id: string) => Boolean(parseRemote(id));
       const hintPass = await runBoundedHintPass({
         orderedHints: hints,
         createdSnapshot: createdHints,
         hints: this.hints,
         createdHints: this.createdHints,
+        budget: hintBudget,
         initialExcluded,
-        maxPerPass: this.maxHintsPerPass,
-        maxBudgetMs: this.maxHintsBudgetMs,
         isClosed: () => this.closed,
-        isRemote: (id) => Boolean(parseRemote(id)),
+        isRemote,
         isKnown: (id) => this.store.known(id),
         collectOne: (id) => this.collectSession(id, catalogReady),
         hasPendingExclusion: (id) => this.service.hasPendingVisibilityExclusion(id),
@@ -346,19 +349,24 @@ export class NativeObserver {
       const { attempted, unknownHints } = hintPass;
       const unknownOutcome = await reconcileUnknownHints({
         unknownHints,
-        createdHints,
+        createdSnapshot: createdHints,
+        hints: this.hints,
+        createdHints: this.createdHints,
         attempted,
+        budget: hintBudget,
         catalogReady,
         initialReconcilePublished: this.initialReconcilePublished,
         initialHasExcluded: hintPass.hasExcludedHint,
         isClosed: () => this.closed,
+        isRemote,
         isKnown: (id) => this.store.known(id),
         hasPendingExclusion: (id) => this.service.hasPendingVisibilityExclusion(id),
         upsertHintedSession: (id) => this.upsertHintedSession(id),
         collectOne: (id) => this.collectSession(id, catalogReady),
       });
       if (unknownOutcome.aborted) return;
-      const { hasUnknownHint, forceReconcileHint, hasExcludedHint } = unknownOutcome;
+      const { hasUnknownHint, forceReconcileHint, hasExcludedHint, postCatalogHints } =
+        unknownOutcome;
       const work = await this.store.catalogWork();
       const now = Date.now();
       const newRequest = work.requested > work.completed;
@@ -390,18 +398,14 @@ export class NativeObserver {
       };
       // Prioritize newly discovered live hints from this pass ahead of cold backfill.
       const postCatalogAborted = await runBoundedPostCatalogHints({
-        orderedHints: hints,
-        deferredStart: hintPass.deferredStart,
+        postCatalogHints,
         createdSnapshot: createdHints,
         hints: this.hints,
         createdHints: this.createdHints,
         attempted,
-        startedAt: hintPass.startedAt,
-        processed: hintPass.processed,
-        maxPerPass: this.maxHintsPerPass,
-        maxBudgetMs: this.maxHintsBudgetMs,
+        budget: hintBudget,
         isClosed: () => this.closed,
-        isRemote: (id) => Boolean(parseRemote(id)),
+        isRemote,
         collectOne: (id) => this.collectSession(id, catalogReady),
         flushNative: flushNativePostCatalog,
       });
@@ -587,5 +591,8 @@ export class NativeObserver {
     const stop = await this.observing;
     stop?.();
     await this.scan;
+    this.hints.clear();
+    this.createdHints.clear();
+    this.liveHints.clear();
   }
 }

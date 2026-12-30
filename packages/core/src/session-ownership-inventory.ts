@@ -7,6 +7,7 @@ import {
   type ExternalSessionOwnershipSnapshot,
   type NativeSessionRef,
   type SessionOwnershipState,
+  type SessionOwnershipStore,
   type StoredOwnershipCoverage,
   type StoredSessionClaim,
   type StoredSessionReservation,
@@ -145,4 +146,25 @@ export function validateStoredOwnershipState(
   }
   if (state.known.some((key) => !/^[a-f0-9]{64}$/.test(key)))
     throw new PierError('ownership_store_corrupt', 'Invalid published identity.', 503);
+}
+
+/**
+ * Verify that no concurrent writer advanced the durable ownership generation
+ * while an asynchronous inventory was in flight before accepting a no-op refresh.
+ */
+export async function assertOwnershipGenerationUnchanged(
+  store: SessionOwnershipStore | undefined,
+  expectedGeneration: number | undefined,
+): Promise<void> {
+  if (!store || expectedGeneration === undefined) return;
+  const currentGeneration = store.loadGeneration
+    ? await store.loadGeneration()
+    : (await store.loadSnapshot?.())?.generation;
+  if (currentGeneration !== undefined && currentGeneration !== expectedGeneration) {
+    throw new PierError(
+      'ownership_changed',
+      'Session ownership changed during inventory. Refresh explicitly before publishing.',
+      409,
+    );
+  }
 }

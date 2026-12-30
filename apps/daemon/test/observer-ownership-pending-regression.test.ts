@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import type { Adapter, NativeDetail, NativeSession, PierEvent } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
+import { PierError, type ExternalSessionOwnershipSnapshot } from '@ai-pier/core';
+import { drainPrioritizedHints } from '../src/observer-backfill.ts';
 import { NativeObserver } from '../src/observer.ts';
 import { SessionDirectory } from '../src/session-directory.ts';
 import { SqliteSessionOwnershipStore } from '../src/session-ownership-store.ts';
@@ -333,3 +335,461 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     assert.equal(readCount, 1);
   });
 }
+
+test('P0-1: no-op ownership refresh still verifies persisted expectedGeneration and blocks concurrent deliver()', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-p0-ownership-race-'));
+  const storeA = new SqliteSessionOwnershipStore(stateDir);
+  const storeB = new SqliteSessionOwnershipStore(stateDir);
+
+  const scope = { family: 'codex', storage: '/codex-home' } as const;
+  const nativeSession = makeNativeSession('native-1');
+  let interruptCalls = 0;
+
+  let releasePause!: () => void;
+  let enteredInventory!: () => void;
+  const inventoryEntered = new Promise<void>((resolve) => {
+    enteredInventory = resolve;
+  });
+  const inventoryGate = new Promise<void>((resolve) => {
+    releasePause = resolve;
+  });
+  let pauseNextInventory = false;
+
+  const makeNativeAdapter = () =>
+    ({
+      agent: 'codex',
+      nativeSessionRef: async (nativeId: string) => ({ ...scope, nativeId }),
+      async list() {
+        return [nativeSession];
+      },
+      async lookup() {
+        return nativeSession;
+      },
+      async read() {
+        return {
+          ...makeNativeDetail(nativeSession),
+          interruptibleTurnId: 'turn-0',
+        };
+      },
+      async interrupt() {
+        interruptCalls += 1;
+      },
+    }) as unknown as Adapter;
+
+  const claimantOwner = makeNativeSession('owner-1');
+  let claimantBClaims = false;
+
+  const claimantA = {
+    agent: 'claimant',
+    async list() {
+      return [claimantOwner];
+    },
+    async lookup() {
+      return claimantOwner;
+    },
+    async externalSessionOwnership(): Promise<ExternalSessionOwnershipSnapshot> {
+      if (pauseNextInventory) {
+        pauseNextInventory = false;
+        enteredInventory();
+        await inventoryGate;
+      }
+      return {
+        revision: 'rev-a-empty',
+        claims: [],
+        reservations: [],
+        coverage: [{ scope, state: 'complete' }],
+      };
+    },
+  } as unknown as Adapter;
+
+  const claimantB = {
+    agent: 'claimant',
+    async list() {
+      return [claimantOwner];
+    },
+    async lookup() {
+      return claimantOwner;
+    },
+    async externalSessionOwnership(): Promise<ExternalSessionOwnershipSnapshot> {
+      return {
+        revision: claimantBClaims ? 'rev-b-claimed' : 'rev-b-empty',
+        claims: claimantBClaims
+          ? [
+              {
+                ref: { ...scope, nativeId: 'native-1' },
+                ownerNativeId: 'owner-1',
+                evidenceVersion: 'ev-1',
+              },
+            ]
+          : [],
+        reservations: [],
+        coverage: [{ scope, state: 'complete' }],
+      };
+    },
+  } as unknown as Adapter;
+
+  const serviceA = new PierService(
+    [
+      { source: '/codex', adapter: makeNativeAdapter() },
+      { source: '/claimant', adapter: claimantA },
+    ],
+    () => true,
+    { ownership: storeA },
+  );
+  const serviceB = new PierService(
+    [
+      { source: '/codex', adapter: makeNativeAdapter() },
+      { source: '/claimant', adapter: claimantB },
+    ],
+    () => true,
+    { ownership: storeB },
+  );
+
+  t.after(async () => {
+    await serviceA.close();
+    await serviceB.close();
+    await storeA.close();
+    await storeB.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  // Establish initial complete coverage on both services.
+  const listed = await serviceA.localList('reconcile');
+  const nativeIdFull = listed.sessions.find((s) => s.agent === 'codex')!.id;
+  await serviceB.loadOwnershipLedger();
+
+  // Prepare interrupt on A, then pause A inside deliver()'s refresh inventory while B commits a competing claim.
+  const prepared = await serviceA.prepareInterrupt(nativeIdFull, 'turn-0');
+  pauseNextInventory = true;
+  const deliverPromise = prepared.deliver();
+  await inventoryEntered;
+
+  claimantBClaims = true;
+  await serviceB.localList('reconcile');
+
+  releasePause();
+  await assert.rejects(
+    deliverPromise,
+    (err: unknown) => err instanceof PierError && err.code === 'ownership_changed',
+  );
+  assert.equal(interruptCalls, 0, 'concurrent claim must prevent adapter.interrupt() from running');
+});
+
+test('P2-1: duplicate release for an already-absent claim is idempotent and does not bump generation', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-p2-dup-release-'));
+  const ownership = new SqliteSessionOwnershipStore(stateDir);
+  const scope = { family: 'codex', storage: '/codex-home' } as const;
+  const nativeSession = makeNativeSession('n1');
+  const ownerSession = makeNativeSession('o1');
+
+  let mode: 'claim' | 'release' = 'claim';
+  const nativeAdapter = {
+    agent: 'codex',
+    nativeSessionRef: async (nativeId: string) => ({ ...scope, nativeId }),
+    async list() {
+      return [nativeSession];
+    },
+    async lookup() {
+      return nativeSession;
+    },
+  } as unknown as Adapter;
+  const claimantAdapter = {
+    agent: 'claimant',
+    async list() {
+      return [ownerSession];
+    },
+    async lookup() {
+      return ownerSession;
+    },
+    async externalSessionOwnership(): Promise<ExternalSessionOwnershipSnapshot> {
+      return {
+        revision: mode,
+        claims:
+          mode === 'claim'
+            ? [
+                {
+                  ref: { ...scope, nativeId: 'n1' },
+                  ownerNativeId: 'o1',
+                  evidenceVersion: 'ev-1',
+                },
+              ]
+            : [],
+        releases:
+          mode === 'release'
+            ? [
+                {
+                  ref: { ...scope, nativeId: 'n1' },
+                  ownerNativeId: 'o1',
+                  evidenceVersion: 'ev-2',
+                },
+              ]
+            : [],
+        reservations: [],
+        coverage: [{ scope, state: 'complete' }],
+      };
+    },
+  } as unknown as Adapter;
+
+  const service = new PierService(
+    [
+      { source: '/codex', adapter: nativeAdapter },
+      { source: '/claimant', adapter: claimantAdapter },
+    ],
+    () => true,
+    { ownership },
+  );
+  t.after(async () => {
+    await service.close();
+    await ownership.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  await service.localList('reconcile');
+  mode = 'release';
+  await service.localList('reconcile');
+  const genAfterFirstRelease = service.ownershipGeneration;
+
+  // Repeating the same release when the claim is already absent must not bump generation.
+  await service.localList('reconcile');
+  assert.equal(service.ownershipGeneration, genAfterFirstRelease);
+});
+
+test('P1-1: 1 missing + 12 known hints converge to empty without re-reading attempted known sessions', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-p1-1-livelock-'));
+  const hub = createSqliteHubStorage({ stateDir });
+  await hub.init();
+
+  const sessions = Array.from({ length: 12 }, (_, i) =>
+    makeNativeSession(`k-${String(i).padStart(2, '0')}`),
+  );
+  const readCounts = new Map<string, number>();
+  const adapter = {
+    agent: 'sample',
+    async list() {
+      return sessions;
+    },
+    async lookup(nativeId: string) {
+      const found = sessions.find((s) => s.nativeId === nativeId);
+      if (!found) throw new PierError('session_not_found', 'not found', 404);
+      return found;
+    },
+    async read(nativeId: string) {
+      readCounts.set(nativeId, (readCounts.get(nativeId) ?? 0) + 1);
+      const found = sessions.find((s) => s.nativeId === nativeId);
+      if (!found) throw new PierError('session_not_found', 'not found', 404);
+      return makeNativeDetail(found);
+    },
+  } as unknown as Adapter;
+
+  const service = new PierService([{ source: '/sample', adapter }], () => true);
+  const observer = new NativeObserver(hub.events, service, silentLog(), 60_000, {
+    maxHintsPerPass: 12,
+    maxHintsBudgetMs: 5_000,
+    maxPendingPerPass: 12,
+    maxPendingBudgetMs: 5_000,
+    backfillYieldMs: 10,
+  });
+
+  t.after(async () => {
+    await observer.close();
+    await service.close();
+    await hub.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const collect = () => (observer as unknown as { collect: () => Promise<void> }).collect();
+  await collect();
+  readCounts.clear();
+
+  const catalog = await hub.events.catalogAfter(0);
+  const prefix = catalog!.list.sessions[0]!.id.replace(/k-00$/, '');
+  const hintsSet = (observer as unknown as { hints: Set<string> }).hints;
+  hintsSet.add(`${prefix}missing-ghost`);
+  for (const s of sessions) {
+    hintsSet.add(`${prefix}${s.nativeId}`);
+  }
+
+  observer.start();
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline && hintsSet.size > 0) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(hintsSet.size, 0, 'hint queue must converge to empty');
+  for (const s of sessions) {
+    assert.equal(
+      readCounts.get(s.nativeId) ?? 0,
+      1,
+      `known session ${s.nativeId} must be read exactly once, not livelocked`,
+    );
+  }
+});
+
+test('P1-2: unknown hints obey maxHintsPerPass (40 unknown -> <=12/pass) and maxHintsBudgetMs time budget', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-p1-2-unknown-budget-'));
+  const hub = createSqliteHubStorage({ stateDir });
+  await hub.init();
+
+  const knownInit = [makeNativeSession('seed-0')];
+  const unknownSessions = Array.from({ length: 40 }, (_, i) =>
+    makeNativeSession(`u-${String(i).padStart(2, '0')}`),
+  );
+  const allById = new Map<string, NativeSession>([
+    ...knownInit.map((s) => [s.nativeId, s] as const),
+    ...unknownSessions.map((s) => [s.nativeId, s] as const),
+  ]);
+  let readDelayMs = 0;
+  let readsThisPass = 0;
+
+  const adapter = {
+    agent: 'sample',
+    async list() {
+      return knownInit;
+    },
+    async lookup(nativeId: string) {
+      if (readDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, readDelayMs));
+      const found = allById.get(nativeId);
+      if (!found) throw new PierError('session_not_found', 'not found', 404);
+      return found;
+    },
+    async read(nativeId: string) {
+      readsThisPass += 1;
+      if (readDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, readDelayMs));
+      const found = allById.get(nativeId);
+      if (!found) throw new PierError('session_not_found', 'not found', 404);
+      return makeNativeDetail(found);
+    },
+  } as unknown as Adapter;
+
+  const service = new PierService([{ source: '/sample', adapter }], () => true);
+  const observer = new NativeObserver(hub.events, service, silentLog(), 60_000, {
+    maxHintsPerPass: 12,
+    maxHintsBudgetMs: 120,
+    maxPendingPerPass: 1,
+    maxPendingBudgetMs: 50,
+  });
+
+  t.after(async () => {
+    await observer.close();
+    await service.close();
+    await hub.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const collect = () => (observer as unknown as { collect: () => Promise<void> }).collect();
+  await collect();
+
+  const prefix = (await hub.events.catalogAfter(0))!.list.sessions[0]!.id.replace(/seed-0$/, '');
+  const hintsSet = (observer as unknown as { hints: Set<string> }).hints;
+  for (const s of unknownSessions) {
+    hintsSet.add(`${prefix}${s.nativeId}`);
+  }
+
+  // Count budget: first pass must process at most 12 of the 40 unknown hints.
+  readsThisPass = 0;
+  await collect();
+  assert.ok(readsThisPass <= 12, `expected <= 12 unknown reads in pass 1, got ${readsThisPass}`);
+  assert.equal(hintsSet.size, 28);
+
+  // Time budget: slow lookup/read (~40ms each) with 120ms budget must stop well below 12 reads
+  // and drain remaining hints across follow-up passes.
+  readDelayMs = 40;
+  readsThisPass = 0;
+  await collect();
+  assert.ok(
+    readsThisPass >= 1 && readsThisPass < 12,
+    `expected time-bounded reads, got ${readsThisPass}`,
+  );
+  assert.ok(hintsSet.size > 0);
+
+  readDelayMs = 0;
+  while (hintsSet.size > 0) {
+    await collect();
+  }
+  assert.equal(hintsSet.size, 0);
+});
+
+test('P2-2: drainPrioritizedHints reserves regular slots across 100 rounds of continuous createdHints traffic', () => {
+  const hints = new Set<string>();
+  const createdHints = new Set<string>();
+  for (let i = 0; i < 20; i += 1) {
+    hints.add(`regular-${i}`);
+  }
+  let regularServed = 0;
+  for (let round = 0; round < 100; round += 1) {
+    for (let c = 0; c < 12; c += 1) {
+      const id = `created-${round}-${c}`;
+      hints.add(id);
+      createdHints.add(id);
+    }
+    const { orderedHints, createdSnapshot } = drainPrioritizedHints(hints, createdHints, 12);
+    const batch = orderedHints.slice(0, 12);
+    for (const id of batch) {
+      if (!createdSnapshot.has(id)) regularServed += 1;
+    }
+    for (let i = 12; i < orderedHints.length; i += 1) {
+      const id = orderedHints[i]!;
+      hints.add(id);
+      if (createdSnapshot.has(id)) createdHints.add(id);
+    }
+  }
+  assert.equal(regularServed, 20, 'all 20 regular hints must make progress without starvation');
+});
+
+test('P2-3: isIndexedTimestampCurrent rejects invalid timestamps and arbitrary rollbacks while allowing same-second .000Z truncation', () => {
+  assert.equal(
+    isIndexedTimestampCurrent('2026-12-19T10:04:10.693Z', '2026-12-19T10:04:10.693Z'),
+    true,
+  );
+  assert.equal(
+    isIndexedTimestampCurrent('2026-12-19T10:04:10.693Z', '2026-12-19T10:04:10.000Z'),
+    true,
+  );
+  assert.equal(isIndexedTimestampCurrent('not-a-date', 'not-a-date'), false);
+  assert.equal(isIndexedTimestampCurrent('', '2026-12-19T10:04:10.000Z'), false);
+  assert.equal(isIndexedTimestampCurrent(undefined, '2026-12-19T10:04:10.000Z'), false);
+  assert.equal(
+    isIndexedTimestampCurrent('2026-12-19T10:04:10.693Z', '2026-12-19T10:04:09.000Z'),
+    false,
+  );
+  assert.equal(
+    isIndexedTimestampCurrent('2026-12-19T10:04:10.693Z', '2026-12-19T10:04:10.500Z'),
+    false,
+  );
+  assert.equal(
+    isIndexedTimestampCurrent('2026-12-19T10:04:10.693Z', '2026-12-19T10:04:11.000Z'),
+    false,
+  );
+});
+
+test('P2-4: NativeObserver.close() clears residual hints, createdHints, and liveHints', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-p2-4-close-clear-'));
+  const hub = createSqliteHubStorage({ stateDir });
+  await hub.init();
+  const adapter = {
+    agent: 'sample',
+    async list() {
+      return [];
+    },
+  } as unknown as Adapter;
+  const service = new PierService([{ source: '/sample', adapter }], () => true);
+  const observer = new NativeObserver(hub.events, service, silentLog(), 60_000);
+  t.after(async () => {
+    await service.close();
+    await hub.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const internal = observer as unknown as {
+    hints: Set<string>;
+    createdHints: Set<string>;
+    liveHints: Map<string, 'session' | 'messages'>;
+  };
+  internal.hints.add('sample.aaa.s1');
+  internal.createdHints.add('sample.aaa.s1');
+  internal.liveHints.set('sample.aaa.s1', 'session');
+
+  await observer.close();
+  assert.equal(internal.hints.size, 0);
+  assert.equal(internal.createdHints.size, 0);
+  assert.equal(internal.liveHints.size, 0);
+});
