@@ -173,6 +173,7 @@ export async function applyBrokerAttachmentState(params: {
   journal: JournalStorage;
   events: EventStorage;
   ackTracker: BrokerEventAckTracker;
+  chunkAssembler?: { discardUpTo(seq: number): void };
   setCursor(cursor: number): void;
   isOperationActive(id: string): boolean;
   reconcile(operation: BrokerOperationRecord): Promise<void>;
@@ -198,7 +199,9 @@ export async function applyBrokerAttachmentState(params: {
   // broker epoch (e.g. A:8 -> B:1,2) never skips B1/B2 against stale cursor 8.
   params.setCursor(cursor);
   ackTracker.reset(snapshot.epoch, cursor);
+  params.chunkAssembler?.discardUpTo(ackTracker.ackedSeq);
   await replayBrokerSnapshotEvents(ackTracker, snapshot.replayEvents, params.applyEvent);
+  params.chunkAssembler?.discardUpTo(ackTracker.ackedSeq);
   await params.sendAttachAck({
     epoch: snapshot.epoch,
     seq: ackTracker.ackedSeq,

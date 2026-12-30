@@ -83,8 +83,10 @@ export function applyCatalogChangesToSnapshot<T>(
   if (patch.revision <= currentRevision) {
     return current;
   }
-  // Revision gap detected: caller must reconcile via `sinceRevision` or full sync.
-  if (patch.baseRevision > currentRevision) {
+  // Require an exact baseRevision chain so neither forward gaps nor cross-generation
+  // mismatched bases (e.g. a post-reset 1->3 patch against a cached rev 2 snapshot)
+  // can merge onto an incompatible baseline.
+  if (patch.baseRevision !== currentRevision) {
     return undefined;
   }
 
@@ -288,7 +290,7 @@ export class NormalizedCatalogStore {
   ): boolean {
     if (patch.fullSyncRequired) return false;
     if (patch.revision <= this.revision) return true;
-    if (patch.baseRevision > this.revision) return false;
+    if (patch.baseRevision !== this.revision) return false;
     if (patch.changes.length === 0) return false;
 
     const changedIds = new Set<string>();

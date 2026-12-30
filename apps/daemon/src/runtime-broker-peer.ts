@@ -16,17 +16,24 @@ export const DEFAULT_MAX_IPC_INBOUND_LINE_BYTES = 32 * 1024 * 1024;
 
 const WIRE_RESPONSE_ID_PLACEHOLDER = 999_999_999;
 
+export function escapeBrokerWireJson(json: string): string {
+  return json.indexOf('\u2028') === -1 && json.indexOf('\u2029') === -1
+    ? json
+    : json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+/** Measure exact UTF-8 wire bytes of an already-serialized JSON value matching `BrokerPeer` escaping. */
+export function measureBrokerWireJsonBytes(json: string): number {
+  return Buffer.byteLength(escapeBrokerWireJson(json), 'utf8');
+}
+
 /**
  * Single-source-of-truth wire frame encoder matching `BrokerPeer`'s NDJSON framing
  * (including `\u2028`/`\u2029` escaping and trailing LF) so server-side replay/attach
  * budgeting measures the exact UTF-8 bytes sent over the socket.
  */
 export function encodeBrokerWireFrame(frame: unknown): { payload: string; bytes: number } {
-  const json = JSON.stringify(frame);
-  const payload =
-    json.indexOf('\u2028') === -1 && json.indexOf('\u2029') === -1
-      ? json + '\n'
-      : json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') + '\n';
+  const payload = escapeBrokerWireJson(JSON.stringify(frame)) + '\n';
   return { payload, bytes: Buffer.byteLength(payload, 'utf8') };
 }
 

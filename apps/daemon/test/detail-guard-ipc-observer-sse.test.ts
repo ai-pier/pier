@@ -4,7 +4,13 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { PierError, type Detail, type Message } from '@ai-pier/core';
+import {
+  PierError,
+  validateQuestionResponse,
+  type Detail,
+  type Message,
+  type PendingQuestion,
+} from '@ai-pier/core';
 import { estimateMessageBytes, guardUnboundedDetailResponse } from '../src/server/detail-guard.ts';
 import { EventStore } from '../src/event-store.ts';
 import { SendJournal } from '../src/journal.ts';
@@ -654,6 +660,7 @@ test('[R2-P1-8a] Broker chunks 17 MiB durable event and overflow bindings/operat
   let serverPeer: BrokerPeer | undefined;
   let pendingState: PendingAttachState | undefined;
   let replayInProgress = false;
+  let clientSupportsChunked = false;
   const chunkIndexesSeen: number[] = [];
   const ackedSeqs: number[] = [];
 
@@ -673,12 +680,14 @@ test('[R2-P1-8a] Broker chunks 17 MiB durable event and overflow bindings/operat
             releasedOperations: [],
             events: buf,
             supportsPaginatedReplay: msg.supportsPaginatedReplay === true,
+            supportsChunkedReplay: msg.supportsChunkedReplay === true,
             maxFrameBytes,
             replayBatchBytes,
             pendingUpgrade: false,
             reloadRecommended: false,
           });
           if (!outcome.ok) throw outcome.error;
+          clientSupportsChunked = msg.supportsChunkedReplay === true;
           pendingState = outcome.pendingState;
           replayInProgress = outcome.replayInProgress;
           if (outcome.attachment.replayChunk) {
@@ -691,10 +700,12 @@ test('[R2-P1-8a] Broker chunks 17 MiB durable event and overflow bindings/operat
             epoch,
             afterSeq: msg.afterSeq,
             chunkIndex: msg.chunkIndex,
+            chunkSeq: msg.chunkSeq,
             stateCursor: msg.stateCursor,
             requestedMaxBytes: msg.maxBytes,
             pendingState,
             events: buf,
+            supportsChunkedReplay: clientSupportsChunked,
             maxFrameBytes,
             replayBatchBytes,
           });
@@ -843,6 +854,7 @@ test('[R2-P1-8a] Broker chunks 17 MiB durable event and overflow bindings/operat
   const addr2 = srv2.address() as net.AddressInfo;
   let srvPeer2: BrokerPeer | undefined;
   let pendingState2: PendingAttachState | undefined;
+  let clientSupportsChunked2 = false;
   const ackedOps2: string[] = [];
 
   srv2.on('connection', (sock) => {
@@ -861,12 +873,14 @@ test('[R2-P1-8a] Broker chunks 17 MiB durable event and overflow bindings/operat
             releasedOperations: [],
             events: buf2,
             supportsPaginatedReplay: msg.supportsPaginatedReplay === true,
+            supportsChunkedReplay: msg.supportsChunkedReplay === true,
             maxFrameBytes: smallCap,
             replayBatchBytes: 2048,
             pendingUpgrade: false,
             reloadRecommended: false,
           });
           if (!outcome.ok) throw outcome.error;
+          clientSupportsChunked2 = msg.supportsChunkedReplay === true;
           pendingState2 = outcome.pendingState;
           return outcome.attachment;
         }
@@ -875,10 +889,12 @@ test('[R2-P1-8a] Broker chunks 17 MiB durable event and overflow bindings/operat
             epoch: epoch2,
             afterSeq: msg.afterSeq,
             chunkIndex: msg.chunkIndex,
+            chunkSeq: msg.chunkSeq,
             stateCursor: msg.stateCursor,
             requestedMaxBytes: msg.maxBytes,
             pendingState: pendingState2,
             events: buf2,
+            supportsChunkedReplay: clientSupportsChunked2,
             maxFrameBytes: smallCap,
             replayBatchBytes: 2048,
           });
@@ -1121,4 +1137,550 @@ test('[R2-P1-10] guardUnboundedDetailResponse strictly enforces 4 MiB hard cap a
     actualTight <= tightCap,
     `tight 16 KiB guard must cap serialized JSON <= ${tightCap} B, got ${actualTight} B`,
   );
+});
+
+test('[R3-P1-8a] lost ACK before reconnect on consecutive 5 MiB events binds chunks to seq and restarts seq 2 at chunk 0 with zero broker_replay_corrupt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-r3-p1-8a-lost-ack-'));
+  const maxFrameBytes = 16 * 1024 * 1024;
+  const replayBatchBytes = 4 * 1024 * 1024;
+  const buf = eventBuffer({ spoolDir: join(dir, 'spool') });
+  const epoch = 'epoch-r3-lost-ack-chunk-seq';
+  const sessionId = 'codex.0123456789abcdef01234567.ack5m';
+  const payload1 = 'A'.repeat(5 * 1024 * 1024);
+  const payload2 = 'B'.repeat(5 * 1024 * 1024);
+
+  // Two consecutive 5 MiB durable events (each exceeds 4 MiB batch -> 2 chunks each).
+  buf.push({
+    type: 'stream_update',
+    epoch,
+    seq: 1,
+    durableSeq: 1,
+    session: { id: sessionId, agent: 'codex', cwd: '/tmp/work' },
+    request: 'req-5m-1',
+    update: { type: 'start', messageId: 'm-5m-1', text: payload1 },
+  });
+  buf.push({
+    type: 'stream_update',
+    epoch,
+    seq: 2,
+    durableSeq: 2,
+    session: { id: sessionId, agent: 'codex', cwd: '/tmp/work' },
+    request: 'req-5m-2',
+    update: { type: 'start', messageId: 'm-5m-2', text: payload2 },
+  });
+
+  // Server-side guard check: even if a stale client requests chunkIndex=1 bound to chunkSeq=1
+  // (or without chunkSeq) AFTER server ACKed seq=1, server MUST reset to seq=2 chunkIndex=0!
+  const probeBuf = eventBuffer();
+  probeBuf.push({
+    type: 'stream_update',
+    epoch,
+    seq: 1,
+    durableSeq: 1,
+    session: { id: sessionId, agent: 'codex', cwd: '/tmp/work' },
+    request: 'req-p1',
+    update: { type: 'start', messageId: 'm-p1', text: payload1 },
+  });
+  probeBuf.push({
+    type: 'stream_update',
+    epoch,
+    seq: 2,
+    durableSeq: 2,
+    session: { id: sessionId, agent: 'codex', cwd: '/tmp/work' },
+    request: 'req-p2',
+    update: { type: 'start', messageId: 'm-p2', text: payload2 },
+  });
+  const firstChunk = probeBuf.replayPage({
+    afterSeq: 0,
+    maxBytes: replayBatchBytes,
+    chunkMaxBytes: replayBatchBytes,
+  });
+  assert.equal(firstChunk.replayChunk?.seq, 1);
+  assert.equal(firstChunk.replayChunk?.chunkIndex, 0);
+  assert.equal(firstChunk.nextChunkSeq, 1);
+  assert.equal(firstChunk.nextChunkIndex, 1);
+  probeBuf.acknowledge(1);
+  const mismatchedWithSeq = probeBuf.replayPage({
+    afterSeq: 0,
+    chunkSeq: 1,
+    chunkIndex: 1,
+    maxBytes: replayBatchBytes,
+    chunkMaxBytes: replayBatchBytes,
+  });
+  assert.equal(mismatchedWithSeq.replayChunk?.seq, 2);
+  assert.equal(
+    mismatchedWithSeq.replayChunk?.chunkIndex,
+    0,
+    'mismatched chunkSeq must restart target seq=2 at chunkIndex=0',
+  );
+  const mismatchedLegacy = probeBuf.replayPage({
+    afterSeq: 0,
+    chunkIndex: 1,
+    maxBytes: replayBatchBytes,
+    chunkMaxBytes: replayBatchBytes,
+  });
+  assert.equal(mismatchedLegacy.replayChunk?.seq, 2);
+  assert.equal(
+    mismatchedLegacy.replayChunk?.chunkIndex,
+    0,
+    'ackedSeq > afterSeq without chunkSeq must also restart seq=2 at chunkIndex=0',
+  );
+  probeBuf.close();
+
+  // End-to-end reconnect: client ALREADY persisted seq=1 in EventStore, but ACK to broker was lost!
+  const eventsStore = new EventStore(dir);
+  eventsStore.applyBrokerStream(
+    epoch,
+    1,
+    { id: sessionId, agent: 'codex', cwd: '/tmp/work' },
+    'req-5m-1',
+    { type: 'start', messageId: 'm-5m-1', text: payload1 },
+  );
+  assert.equal(eventsStore.brokerCursor(epoch), 1);
+
+  const server = net.createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as net.AddressInfo;
+
+  let serverPeer: BrokerPeer | undefined;
+  let clientSupportsChunked = false;
+  let replayInProgress = false;
+  const replayRequests: Array<{ afterSeq: number; chunkSeq?: number; chunkIndex?: number }> = [];
+
+  server.on('connection', (sock) => {
+    serverPeer = new BrokerPeer(
+      sock,
+      async (msg) => {
+        if (msg.method === 'broker.attach') {
+          const outcome = buildBoundedBrokerAttach({
+            epoch,
+            brokerVersion: 'test-r3',
+            bindings: [],
+            runtimeFailures: [],
+            bindingMutations: [],
+            activeOperations: [],
+            settledOperations: [],
+            releasedOperations: [],
+            events: buf,
+            supportsPaginatedReplay: msg.supportsPaginatedReplay === true,
+            supportsChunkedReplay: msg.supportsChunkedReplay === true,
+            maxFrameBytes,
+            replayBatchBytes,
+            pendingUpgrade: false,
+            reloadRecommended: false,
+          });
+          if (!outcome.ok) throw outcome.error;
+          clientSupportsChunked = msg.supportsChunkedReplay === true;
+          replayInProgress = outcome.replayInProgress;
+          return outcome.attachment;
+        }
+        if (msg.method === 'broker.replay') {
+          replayRequests.push({
+            afterSeq: msg.afterSeq,
+            chunkSeq: msg.chunkSeq,
+            chunkIndex: msg.chunkIndex,
+          });
+          const pageOutcome = buildBoundedBrokerReplayPage({
+            epoch,
+            afterSeq: msg.afterSeq,
+            chunkIndex: msg.chunkIndex,
+            chunkSeq: msg.chunkSeq,
+            stateCursor: msg.stateCursor,
+            requestedMaxBytes: msg.maxBytes,
+            events: buf,
+            supportsChunkedReplay: clientSupportsChunked,
+            maxFrameBytes,
+            replayBatchBytes,
+          });
+          if (!pageOutcome.result.hasMore) replayInProgress = false;
+          return pageOutcome.result;
+        }
+        if (msg.method === 'broker.ack') {
+          if (msg.seq) buf.acknowledge(msg.seq);
+          return {};
+        }
+        return {};
+      },
+      { maxFrameBytes },
+    );
+  });
+
+  const baseEvents = asEventStorage(eventsStore);
+  const appliedRequests = new Map<string, number>();
+  const spyEvents: typeof baseEvents = {
+    ...baseEvents,
+    async applyBrokerStream(ep, s, session, request, update) {
+      if (update.type === 'start') appliedRequests.set(request, update.text?.length ?? 0);
+      return baseEvents.applyBrokerStream(ep, s, session, request, update);
+    },
+  };
+  const journal = new SendJournal(dir);
+  const providers = new ProviderStore(dir, {});
+  const clientSock = net.connect(addr.port, '127.0.0.1');
+  await new Promise<void>((resolve) => clientSock.once('connect', resolve));
+  const client = new RuntimeBrokerClient(clientSock, {
+    stateDir: dir,
+    hostVersion: 'test-r3',
+    journal: asJournalStorage(journal),
+    events: spyEvents,
+    providers,
+    servers: () => ({}),
+  });
+
+  try {
+    assert.equal(await client.attach(false), true);
+    assert.equal(replayInProgress, false);
+    assert.equal(eventsStore.brokerCursor(epoch), 2);
+    assert.equal(buf.durableCount(), 0);
+    assert.equal(
+      appliedRequests.has('req-5m-1'),
+      false,
+      'already-persisted seq=1 must not be reassembled or re-applied',
+    );
+    assert.equal(
+      appliedRequests.get('req-5m-2'),
+      payload2.length,
+      'seq=2 (5 MiB) must be reassembled completely from chunk 0 without broker_replay_corrupt',
+    );
+    assert.equal(
+      replayRequests[0]?.afterSeq,
+      1,
+      'first follow-up replay request must reset to afterSeq=1 with no stale chunkIndex',
+    );
+    assert.equal(replayRequests[0]?.chunkIndex, undefined);
+    assert.ok(
+      replayRequests.some((r) => r.chunkSeq === 2 && r.chunkIndex === 1),
+      'continuation chunk request for seq=2 must explicitly carry chunkSeq=2 & chunkIndex=1',
+    );
+  } finally {
+    await client.detachForShutdown();
+    serverPeer?.disconnect();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    buf.close();
+    eventsStore.close();
+    journal.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[R3-P1-8b-cap] paginated-only client (without supportsChunkedReplay) is explicitly rejected with broker_version on 5 MiB event or overflow state without replayInProgress deadlock', () => {
+  const epoch = 'epoch-r3-cap-negotiation';
+  const maxFrameBytes = 16 * 1024 * 1024;
+  const replayBatchBytes = 4 * 1024 * 1024;
+  const buf = eventBuffer();
+  buf.push({
+    type: 'stream_update',
+    epoch,
+    seq: 1,
+    durableSeq: 1,
+    session: { id: 'codex.0123456789abcdef01234567.big5m', agent: 'codex', cwd: '/tmp/work' },
+    request: 'req-5m',
+    update: { type: 'start', messageId: 'm-5m', text: 'X'.repeat(5 * 1024 * 1024) },
+  });
+
+  // 1. Paginated-only client (supportsPaginatedReplay=true, supportsChunkedReplay omitted/false)
+  const paginatedOnly = buildBoundedBrokerAttach({
+    epoch,
+    brokerVersion: 'test-r3',
+    bindings: [],
+    runtimeFailures: [],
+    bindingMutations: [],
+    activeOperations: [],
+    settledOperations: [],
+    releasedOperations: [],
+    events: buf,
+    supportsPaginatedReplay: true,
+    maxFrameBytes,
+    replayBatchBytes,
+    pendingUpgrade: false,
+    reloadRecommended: false,
+  });
+  assert.equal(
+    paginatedOnly.ok,
+    false,
+    'paginated-only client without supportsChunkedReplay MUST be rejected on 5 MiB event',
+  );
+  if (!paginatedOnly.ok) {
+    assert.equal(paginatedOnly.error.code, 'broker_version');
+    assert.equal(paginatedOnly.error.status, 409);
+  }
+
+  // 2. Full client declaring BOTH supportsPaginatedReplay and supportsChunkedReplay succeeds.
+  const fullClient = buildBoundedBrokerAttach({
+    epoch,
+    brokerVersion: 'test-r3',
+    bindings: [],
+    runtimeFailures: [],
+    bindingMutations: [],
+    activeOperations: [],
+    settledOperations: [],
+    releasedOperations: [],
+    events: buf,
+    supportsPaginatedReplay: true,
+    supportsChunkedReplay: true,
+    maxFrameBytes,
+    replayBatchBytes,
+    pendingUpgrade: false,
+    reloadRecommended: false,
+  });
+  assert.equal(fullClient.ok, true);
+  if (fullClient.ok) {
+    assert.equal(fullClient.replayInProgress, true);
+    assert.equal(fullClient.attachment.replayChunk?.seq, 1);
+    assert.equal(fullClient.attachment.replayNextChunkSeq, 1);
+    assert.equal(fullClient.attachment.replayNextChunkIndex, 1);
+  }
+
+  // 3. Paginated-only client hitting a 5 MiB event on a subsequent broker.replay page also fails closed.
+  assert.throws(
+    () =>
+      buildBoundedBrokerReplayPage({
+        epoch,
+        afterSeq: 0,
+        events: buf,
+        supportsChunkedReplay: false,
+        maxFrameBytes,
+        replayBatchBytes,
+      }),
+    (err: unknown) =>
+      err instanceof PierError && err.code === 'broker_version' && err.status === 409,
+  );
+  buf.close();
+
+  // 4. Paginated-only client when bindings/operations overflow attach frame (requires stateCursor).
+  const emptyBuf = eventBuffer();
+  const overflowOps: BrokerOperationRecord[] = Array.from({ length: 20 }, (_, i) => ({
+    requestId: `op-ov-${i}`,
+    state: 'failed',
+    error: { code: 'send_failed', message: 'e'.repeat(300), status: 500 },
+  }));
+  const stateOverflow = buildBoundedBrokerAttach({
+    epoch,
+    brokerVersion: 'test-r3',
+    bindings: [],
+    runtimeFailures: [],
+    bindingMutations: [],
+    activeOperations: [],
+    settledOperations: overflowOps,
+    releasedOperations: [],
+    events: emptyBuf,
+    supportsPaginatedReplay: true,
+    supportsChunkedReplay: false,
+    maxFrameBytes: 4096,
+    replayBatchBytes: 2048,
+    pendingUpgrade: false,
+    reloadRecommended: false,
+  });
+  assert.equal(stateOverflow.ok, false);
+  if (!stateOverflow.ok) {
+    assert.equal(stateOverflow.error.code, 'broker_version');
+    assert.equal(stateOverflow.error.status, 409);
+  }
+  emptyBuf.close();
+});
+
+test('[R3-P1-8b-oom] legacy client attach streams spilled backlog up to frame budget and aborts immediately without reading full multi-tens-of-MiB spool', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-r3-p1-8b-oom-'));
+  const spoolDir = join(dir, 'spool');
+  let totalDiskBytesRead = 0;
+  const openedSpoolFiles = new Set<string>();
+  const buf = eventBuffer({
+    spoolDir,
+    maxMemoryFrames: 4,
+    maxMemoryBytes: 512 * 1024,
+    spillBatchFrames: 2,
+    onSpoolRead: ({ path, bytesRead }) => {
+      totalDiskBytesRead += bytesRead;
+      openedSpoolFiles.add(path);
+    },
+  });
+  const epoch = 'epoch-r3-bounded-legacy-read';
+  try {
+    // Push 26 x 1 MiB durable events (~26 MiB total) so >20 MiB spills across 12+ segment files.
+    const oneMiBText = 'Z'.repeat(1024 * 1024);
+    for (let seq = 1; seq <= 26; seq += 1) {
+      buf.push({
+        type: 'stream_update',
+        epoch,
+        seq,
+        durableSeq: seq,
+        session: { id: 'codex.0123456789abcdef01234567.oom1', agent: 'codex', cwd: '/tmp/work' },
+        request: `req-oom-${seq}`,
+        update: { type: 'start', messageId: `m-oom-${seq}`, text: oneMiBText },
+      });
+    }
+    assert.ok(
+      buf.spilledFrames() >= 20,
+      `expected >=20 spilled frames, got ${buf.spilledFrames()}`,
+    );
+    const totalSpilledSegments = Math.floor(buf.spilledFrames() / 2);
+
+    // Legacy client with 4 MiB frame cap: MUST abort as soon as cumulative bytes cross 4 MiB!
+    const cap4MiB = 4 * 1024 * 1024;
+    const outcome = buildBoundedBrokerAttach({
+      epoch,
+      brokerVersion: 'test-r3',
+      bindings: [],
+      runtimeFailures: [],
+      bindingMutations: [],
+      activeOperations: [],
+      settledOperations: [],
+      releasedOperations: [],
+      events: buf,
+      supportsPaginatedReplay: false,
+      maxFrameBytes: cap4MiB,
+      replayBatchBytes: 2 * 1024 * 1024,
+      pendingUpgrade: false,
+      reloadRecommended: false,
+    });
+    assert.equal(outcome.ok, false);
+    if (!outcome.ok) {
+      assert.equal(outcome.error.code, 'broker_version');
+      assert.equal(outcome.error.status, 409);
+    }
+    assert.ok(
+      totalDiskBytesRead <= cap4MiB + 256 * 1024,
+      `legacy attach must early-stop disk reads near ${cap4MiB} B cap, actually read ${totalDiskBytesRead} B`,
+    );
+    assert.ok(
+      openedSpoolFiles.size < totalSpilledSegments,
+      `must NOT open all ${totalSpilledSegments} spool segments (opened ${openedSpoolFiles.size})`,
+    );
+
+    // If fixed envelope fields alone exceed maxFrameBytes, ZERO spool bytes may be read.
+    totalDiskBytesRead = 0;
+    openedSpoolFiles.clear();
+    const hugeOps: BrokerOperationRecord[] = Array.from({ length: 20 }, (_, i) => ({
+      requestId: `op-fixed-${i}`,
+      state: 'failed',
+      error: { code: 'send_failed', message: 'F'.repeat(512), status: 500 },
+    }));
+    const fixedOverflow = buildBoundedBrokerAttach({
+      epoch,
+      brokerVersion: 'test-r3',
+      bindings: [],
+      runtimeFailures: [],
+      bindingMutations: [],
+      activeOperations: [],
+      settledOperations: hugeOps,
+      releasedOperations: [],
+      events: buf,
+      supportsPaginatedReplay: false,
+      maxFrameBytes: 4096,
+      replayBatchBytes: 2048,
+      pendingUpgrade: false,
+      reloadRecommended: false,
+    });
+    assert.equal(fixedOverflow.ok, false);
+    assert.equal(
+      totalDiskBytesRead,
+      0,
+      'zero spool bytes may be read when fixed envelope overflows',
+    );
+  } finally {
+    buf.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('[R3-P1-10] guardUnboundedDetailResponse never truncates PendingQuestion option.value or slices required questions[], omitting oversized items whole instead', () => {
+  const fourMiB = 4 * 1024 * 1024;
+  const hugeMessagesDetail = makeDetail(50, 100 * 1024); // ~5 MiB messages -> triggers guard
+
+  // 1. Single PendingQuestion with >128 KiB protocol option.value -> must be omitted whole (never truncated!).
+  const longOptionValue = 'protocol-token-' + 'V'.repeat(160 * 1024);
+  const pqLongOption: PendingQuestion = {
+    key: 'pq-long-opt',
+    turnId: 't-1',
+    blocking: true,
+    skip: 'none',
+    questions: [
+      {
+        id: 'q-choice',
+        title: 'Choose target artifact',
+        allowCustom: false,
+        required: true,
+        options: [{ label: 'Full artifact', value: longOptionValue }],
+      },
+    ],
+  };
+  const guardedLongOpt = guardUnboundedDetailResponse(
+    { ...hugeMessagesDetail, pendingQuestions: [pqLongOption] },
+    fourMiB,
+  );
+  assert.equal(guardedLongOpt.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(guardedLongOpt.detail), 'utf8') <= fourMiB);
+  assert.equal(
+    guardedLongOpt.detail.pendingQuestions,
+    undefined,
+    'oversized PendingQuestion with huge option.value must be omitted whole, never mutated',
+  );
+  assert.ok(guardedLongOpt.detail.truncated?.truncatedFields?.includes('pendingQuestions'));
+
+  // 2. Single PendingQuestion with 20 required questions exceeding 128 KiB -> omitted whole (never sliced to 16!).
+  const pq20Huge: PendingQuestion = {
+    key: 'pq-20-huge',
+    turnId: 't-2',
+    blocking: true,
+    skip: 'none',
+    questions: Array.from({ length: 20 }, (_, i) => ({
+      id: `req-q-${i + 1}`,
+      title: `Required question ${i + 1}: ` + 'Q'.repeat(8 * 1024),
+      allowCustom: false,
+      required: true,
+      options: [{ label: 'Yes', value: `yes-${i + 1}` }],
+    })),
+  };
+  const guarded20Huge = guardUnboundedDetailResponse(
+    { ...hugeMessagesDetail, pendingQuestions: [pq20Huge] },
+    fourMiB,
+  );
+  assert.equal(guarded20Huge.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(guarded20Huge.detail), 'utf8') <= fourMiB);
+  assert.equal(
+    guarded20Huge.detail.pendingQuestions,
+    undefined,
+    'oversized 20-required-question PendingQuestion must be omitted whole, never sliced to 16',
+  );
+  assert.ok(guarded20Huge.detail.truncated?.truncatedFields?.includes('pendingQuestions'));
+
+  // 3. Mixed: one compact 20-required-question PendingQuestion (fits intact!) + one oversized PendingQuestion.
+  const pq20Compact: PendingQuestion = {
+    key: 'pq-20-compact',
+    turnId: 't-3',
+    blocking: true,
+    skip: 'none',
+    questions: Array.from({ length: 20 }, (_, i) => ({
+      id: `compact-q-${i + 1}`,
+      title: `Required item ${i + 1}`,
+      allowCustom: false,
+      required: true,
+      options: [
+        { label: `Option ${i + 1}`, value: `exact-protocol-value-${'x'.repeat(200)}-${i + 1}` },
+      ],
+    })),
+  };
+  const guardedMixed = guardUnboundedDetailResponse(
+    { ...hugeMessagesDetail, pendingQuestions: [pq20Compact, pqLongOption] },
+    fourMiB,
+  );
+  assert.equal(guardedMixed.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(guardedMixed.detail), 'utf8') <= fourMiB);
+  assert.equal(guardedMixed.detail.pendingQuestions?.length, 1);
+  const kept = guardedMixed.detail.pendingQuestions![0]!;
+  assert.equal(kept.key, pq20Compact.key);
+  assert.equal(kept.questions.length, 20, 'all 20 required questions must be preserved intact');
+  assert.ok(guardedMixed.detail.truncated?.truncatedFields?.includes('pendingQuestions'));
+
+  // Verify the kept PendingQuestion remains 100% submittable against validateQuestionResponse!
+  const answers: Record<string, string[]> = {};
+  for (const q of kept.questions) {
+    answers[q.id] = [q.options![0]!.value];
+  }
+  const validated = validateQuestionResponse(pq20Compact, {
+    key: kept.key,
+    action: 'submit',
+    answers,
+  });
+  assert.equal(validated.key, pq20Compact.key);
 });

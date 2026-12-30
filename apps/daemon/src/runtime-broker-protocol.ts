@@ -488,6 +488,7 @@ export interface BrokerReplayPageResult {
   nextStateCursor?: string;
   hasMore: boolean;
   nextAfterSeq?: number;
+  nextChunkSeq?: number;
   nextChunkIndex?: number;
 }
 
@@ -515,6 +516,8 @@ export interface BrokerAttachment {
   replayHasMore?: boolean;
   /** Sequence cursor to pass to `broker.replay` when `replayHasMore` is true. */
   replayNextAfterSeq?: number;
+  /** Sequence number of the chunked event referenced by `replayNextChunkIndex`. */
+  replayNextChunkSeq?: number;
   /** Next chunk index when `replayChunk` is partial and more chunks of that `seq` remain. */
   replayNextChunkIndex?: number;
   /** Opaque continuation cursor when bindings/mutations/operations overflowed the attach frame. */
@@ -531,14 +534,17 @@ export type BrokerRequest =
       hostVersion?: string;
       /** Advertise support for `broker.operation_released` transient notifications. */
       supportsOperationReleased?: boolean;
-      /** Advertise support for bounded paginated & chunked `broker.replay` follow-up calls. */
+      /** Advertise support for bounded paginated `broker.replay` event batches. */
       supportsPaginatedReplay?: boolean;
+      /** Advertise support for chunked oversized events (`replayChunk`/`broker.event_chunk`) and `stateCursor` pagination. */
+      supportsChunkedReplay?: boolean;
     }
   | {
       method: 'broker.replay';
       epoch: string;
       afterSeq: number;
       chunkIndex?: number;
+      chunkSeq?: number;
       stateCursor?: string;
       maxBytes?: number;
     }

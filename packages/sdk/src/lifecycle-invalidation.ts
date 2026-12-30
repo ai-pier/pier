@@ -62,18 +62,116 @@ export function resolveCatalogFetchCommit<Catalog>(params: {
 }
 
 /**
- * Determine whether an incoming catalog revision/patch arrives while the cache still holds
- * an unaligned pre-reset snapshot whose revision is `>= incomingRevision`. In that case,
- * comparing against the pre-reset revision would falsely treat a post-reset update as stale.
+ * True while the lifecycle is waiting for an authoritative full catalog fetch to establish
+ * a new generation baseline after a reset or authoritative revision regression.
+ * During this window, incremental `catalog.patch` frames MUST NOT merge onto the invalidated
+ * pre-reset cache snapshot and MUST NOT clear the pending reset state.
  */
-export function isPreResetRevisionBlocked(
+export function isAwaitingCatalogResetBaseline(pendingResetEpoch: number | undefined): boolean {
+  return pendingResetEpoch !== undefined;
+}
+
+/**
+ * True when an SSE `ready`/`reset` handshake invalidates the cached catalog generation,
+ * either via explicit `reset: true` or an authoritative `readyCatalogRevision < cachedRevision`.
+ */
+export function isCatalogResetReady(
   cached: unknown,
-  incomingRevision: number,
-  pendingResetEpoch: number | undefined,
+  reset: boolean,
+  readyCatalogRevision: number | undefined,
 ): boolean {
-  if (pendingResetEpoch === undefined) return false;
+  if (reset) return true;
+  if (readyCatalogRevision === undefined) return false;
   const cachedRev = readCatalogRevision(cached);
-  return cachedRev !== undefined && incomingRevision <= cachedRev;
+  return cachedRev !== undefined && readyCatalogRevision < cachedRev;
+}
+
+/**
+ * Single source of truth for catalog generation resets, baseline readiness, and
+ * same-generation mutation tokens.
+ */
+export class CatalogResetGuard {
+  private _epoch = 0;
+  private _pendingEpoch: number | undefined;
+  private _observedRevision: number | undefined;
+  private _mutationToken = 0;
+
+  get epoch(): number {
+    return this._epoch;
+  }
+
+  get mutationToken(): number {
+    return this._mutationToken;
+  }
+
+  isAwaitingBaseline(): boolean {
+    return isAwaitingCatalogResetBaseline(this._pendingEpoch);
+  }
+
+  beginReset(readyRevision?: number): void {
+    this._epoch += 1;
+    this._pendingEpoch = this._epoch;
+    this._observedRevision = readyRevision;
+  }
+
+  handleReady(
+    cachedCatalog: unknown,
+    reset: boolean,
+    readyCatalogRevision: number | undefined,
+  ): boolean {
+    if (!isCatalogResetReady(cachedCatalog, reset, readyCatalogRevision)) return false;
+    this.beginReset(readyCatalogRevision);
+    return true;
+  }
+
+  noteObservedWhileAwaiting(revision: number | undefined, markUnversioned: () => void): void {
+    if (typeof revision === 'number' && Number.isSafeInteger(revision)) {
+      this._observedRevision = Math.max(this._observedRevision ?? 0, revision);
+    } else {
+      markUnversioned();
+    }
+  }
+
+  recordPatchMutation(): void {
+    this._mutationToken += 1;
+  }
+
+  commitFetch<Catalog>(params: {
+    raw: Catalog;
+    latestCached: Catalog | undefined;
+    startedToken: number;
+    startedResetEpoch: number;
+    startedMutationToken: number;
+    activityTracker: CatalogActivityTracker;
+  }): { data: Catalog; rejected: boolean } {
+    const commit = resolveCatalogFetchCommit({
+      ...params,
+      currentResetEpoch: this._epoch,
+      pendingResetEpoch: this._pendingEpoch,
+      currentMutationToken: this._mutationToken,
+    });
+    if (commit.rejected) return { data: commit.data, rejected: true };
+    this._mutationToken += 1;
+    if (commit.consumedReset) this._pendingEpoch = undefined;
+    return { data: commit.data, rejected: false };
+  }
+
+  reconcilePostResetDirty(
+    cachedCatalog: unknown,
+    catalogFetchToken: number,
+    catalogDirty: {
+      markCatalogRevision(
+        revision: number | undefined,
+        cachedSnapshot: unknown,
+        currentFetchToken: number,
+      ): boolean;
+    },
+  ): boolean {
+    if (this.isAwaitingBaseline() || this._observedRevision === undefined) return false;
+    const targetRev = this._observedRevision;
+    this._observedRevision = undefined;
+    return catalogDirty.markCatalogRevision(targetRev, cachedCatalog, catalogFetchToken);
+  }
 }
 
 export function collectSessionDrainTargets(params: {

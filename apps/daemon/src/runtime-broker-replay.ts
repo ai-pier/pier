@@ -1,65 +1,37 @@
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
-import {
-  BROKER_ATTACH_TIMEOUT_MS,
-  BROKER_CONTROL_TIMEOUT_MS,
-  type BrokerAttachment,
-  type BrokerBinding,
-  type BrokerBindingMutation,
-  type BrokerEventEnvelope,
-  type BrokerHost,
-  type BrokerNotification,
-  type BrokerOperationRecord,
-  type BrokerReplayChunk,
-  type BrokerReplayPageResult,
-  type BrokerRuntimeFailure,
+import type {
+  BrokerAttachment,
+  BrokerBinding,
+  BrokerBindingMutation,
+  BrokerEventEnvelope,
+  BrokerOperationRecord,
+  BrokerReplayPageResult,
+  BrokerRuntimeFailure,
 } from './runtime-broker-protocol.ts';
 import {
-  applyBrokerAttachmentState,
-  buildBrokerAttachRequest,
-  replayBrokerSnapshotEvents,
-  type BrokerEventAckTracker,
-} from './runtime-broker-ack.ts';
-import {
-  BrokerChunkAssembler,
   sliceAllBrokerEventChunks,
   type BrokerEventBuffer,
 } from './runtime-broker-event-buffer.ts';
-export { BrokerChunkAssembler } from './runtime-broker-event-buffer.ts';
 import {
   encodeBrokerWireFrame,
   measureBrokerResponseFrameBytes,
   type BrokerPeer,
 } from './runtime-broker-peer.ts';
-import type { EventStorage } from './storage/event-types.ts';
-import type { JournalStorage } from './storage/types.ts';
+
+export { BrokerChunkAssembler } from './runtime-broker-event-buffer.ts';
+export {
+  applyBrokerAttachmentWithReplay,
+  buildPaginatedBrokerAttachRequest,
+  drainBrokerReplayPages,
+  resolveBrokerNotification,
+  type BrokerAckPayload,
+  type ReplayPageRequester,
+} from './runtime-broker-replay-client.ts';
 
 const ATTACH_REPLAY_META_HEADROOM_BYTES = 256;
 
-export function buildPaginatedBrokerAttachRequest(host: BrokerHost, hostVersion: string) {
-  return { ...buildBrokerAttachRequest(host, hostVersion), supportsPaginatedReplay: true };
-}
-
-export function resolveBrokerNotification(
-  message: BrokerNotification,
-  assembler: BrokerChunkAssembler,
-): BrokerNotification | undefined {
-  if (message.method !== 'broker.event_chunk') return message;
-  const assembled = assembler.push(message.chunk);
-  return assembled ? { method: 'broker.event', event: assembled } : undefined;
-}
-
 type ReleasedOperationRef = { requestId: string; claimToken?: string };
-type ReplayPageRequester = (
-  request: { epoch: string; afterSeq: number; chunkIndex?: number; stateCursor?: string },
-  timeoutMs: number,
-) => Promise<BrokerReplayPageResult>;
-type BrokerAckPayload = {
-  epoch: string;
-  seq?: number;
-  bindingSeq?: number;
-  operations?: string[];
-};
 
 /** Server-side deferred attach state when `bindings`/`operations`/`mutations` overflow one frame. */
 export interface PendingAttachState {
@@ -123,6 +95,21 @@ function safeChunkBudget(maxFrameBytes: number, replayBatchBytes: number): numbe
   return Math.max(512, Math.min(replayBatchBytes, maxFrameBytes - 512));
 }
 
+function legacySingleFrameReject(): BoundedAttachOutcome {
+  return {
+    ok: false,
+    error: new PierError(
+      'broker_version',
+      '当前积压回放超出旧客户端单帧上限，请升级客户端以支持分页回放后再连接。',
+      409,
+    ),
+  };
+}
+
+function chunkedReplayUnsupportedError(message: string): PierError {
+  return new PierError('broker_version', message, 409);
+}
+
 export type BoundedAttachOutcome =
   | {
       ok: true;
@@ -134,8 +121,16 @@ export type BoundedAttachOutcome =
 
 /**
  * Construct a `broker.attach` response strictly bounded by `maxFrameBytes` in actual wire bytes.
- * Legacy clients (`supportsPaginatedReplay !== true`) either receive the full single-frame
- * snapshot (`replayInProgress = false`) or are explicitly rejected with `broker_version` (409).
+ *
+ * Capability negotiation:
+ * - Legacy clients (`supportsPaginatedReplay !== true`): bounded streaming event read stops
+ *   immediately on first overflow and rejects with `broker_version` (409) without loading the
+ *   entire disk backlog into memory.
+ * - Paginated-only clients (`supportsPaginatedReplay === true`, `supportsChunkedReplay !== true`):
+ *   receive ordinary event pagination when safe, or are explicitly rejected with `broker_version`
+ *   (409) whenever chunked single-event replay or `stateCursor` pagination is required.
+ * - Full clients (`supportsPaginatedReplay === true && supportsChunkedReplay === true`): support
+ *   normal pagination, `replayChunk` streaming, and deferred `stateCursor` pagination.
  */
 export function buildBoundedBrokerAttach(params: {
   epoch: string;
@@ -148,6 +143,7 @@ export function buildBoundedBrokerAttach(params: {
   releasedOperations: Array<{ requestId: string; claimToken?: string }>;
   events: BrokerEventBuffer;
   supportsPaginatedReplay: boolean;
+  supportsChunkedReplay?: boolean;
   maxFrameBytes: number;
   replayBatchBytes: number;
   pendingUpgrade: boolean;
@@ -157,6 +153,7 @@ export function buildBoundedBrokerAttach(params: {
     params;
   const { settledOperations, releasedOperations, events, supportsPaginatedReplay } = params;
   const { maxFrameBytes, replayBatchBytes, pendingUpgrade, reloadRecommended } = params;
+  const canChunkReplay = supportsPaginatedReplay && params.supportsChunkedReplay === true;
   const baseMeta = {
     epoch,
     brokerVersion,
@@ -165,31 +162,6 @@ export function buildBoundedBrokerAttach(params: {
     pendingUpgrade,
     reloadRecommended,
   };
-
-  if (!supportsPaginatedReplay) {
-    const fullSnapshot: BrokerAttachment = {
-      ...baseMeta,
-      bindings,
-      bindingMutations,
-      activeOperations,
-      settledOperations,
-      ...(releasedOperations.length ? { releasedOperations } : {}),
-      replayEvents: events.replay(),
-    };
-    if (measureBrokerResponseFrameBytes(fullSnapshot) > maxFrameBytes) {
-      return {
-        ok: false,
-        error: new PierError(
-          'broker_version',
-          '当前积压回放超出旧客户端单帧上限，请升级客户端以支持分页回放后再连接。',
-          409,
-        ),
-      };
-    }
-    return { ok: true, attachment: fullSnapshot, replayInProgress: false };
-  }
-
-  const chunkMaxBytes = safeChunkBudget(maxFrameBytes, replayBatchBytes);
   const fullStateBase: BrokerAttachment = {
     ...baseMeta,
     bindings,
@@ -201,6 +173,26 @@ export function buildBoundedBrokerAttach(params: {
   };
   const baseBytes = measureBrokerResponseFrameBytes(fullStateBase);
 
+  if (!supportsPaginatedReplay) {
+    if (baseBytes > maxFrameBytes) {
+      return legacySingleFrameReject();
+    }
+    const bounded = events.readEventsUpToBytes(0, maxFrameBytes - baseBytes);
+    if (bounded.exceeded) {
+      return legacySingleFrameReject();
+    }
+    const fullSnapshot: BrokerAttachment = {
+      ...fullStateBase,
+      replayEvents: bounded.events,
+    };
+    if (measureBrokerResponseFrameBytes(fullSnapshot) > maxFrameBytes) {
+      return legacySingleFrameReject();
+    }
+    return { ok: true, attachment: fullSnapshot, replayInProgress: false };
+  }
+
+  const chunkMaxBytes = safeChunkBudget(maxFrameBytes, replayBatchBytes);
+
   if (baseBytes + ATTACH_REPLAY_META_HEADROOM_BYTES <= maxFrameBytes) {
     const eventBudget = Math.min(
       replayBatchBytes,
@@ -208,6 +200,14 @@ export function buildBoundedBrokerAttach(params: {
     );
     if (eventBudget >= 512) {
       const firstPage = events.replayPage({ afterSeq: 0, maxBytes: eventBudget, chunkMaxBytes });
+      if (firstPage.replayChunk && !canChunkReplay) {
+        return {
+          ok: false,
+          error: chunkedReplayUnsupportedError(
+            '当前积压包含超过单帧上限的大事件，旧分页客户端不支持分片回放，请升级客户端后再连接。',
+          ),
+        };
+      }
       const candidate: BrokerAttachment = {
         ...fullStateBase,
         replayEvents: [...firstPage.events],
@@ -217,6 +217,9 @@ export function buildBoundedBrokerAttach(params: {
               replayHasMore: true,
               ...(firstPage.nextAfterSeq !== undefined
                 ? { replayNextAfterSeq: firstPage.nextAfterSeq }
+                : {}),
+              ...(firstPage.nextChunkSeq !== undefined
+                ? { replayNextChunkSeq: firstPage.nextChunkSeq }
                 : {}),
               ...(firstPage.nextChunkIndex !== undefined
                 ? { replayNextChunkIndex: firstPage.nextChunkIndex }
@@ -241,6 +244,17 @@ export function buildBoundedBrokerAttach(params: {
       }
     }
     const hasEvents = events.hasEventsAfter(0);
+    if (hasEvents && !canChunkReplay) {
+      const probe = events.replayPage({ afterSeq: 0, maxBytes: chunkMaxBytes, chunkMaxBytes });
+      if (probe.replayChunk) {
+        return {
+          ok: false,
+          error: chunkedReplayUnsupportedError(
+            '当前积压包含超过单帧上限的大事件，旧分页客户端不支持分片回放，请升级客户端后再连接。',
+          ),
+        };
+      }
+    }
     return {
       ok: true,
       attachment: {
@@ -248,6 +262,15 @@ export function buildBoundedBrokerAttach(params: {
         ...(hasEvents ? { replayHasMore: true, replayNextAfterSeq: 0 } : {}),
       },
       replayInProgress: hasEvents,
+    };
+  }
+
+  if (!canChunkReplay) {
+    return {
+      ok: false,
+      error: chunkedReplayUnsupportedError(
+        '当前托管状态超出单帧上限，旧分页客户端不支持状态分页回放，请升级客户端后再连接。',
+      ),
     };
   }
 
@@ -318,18 +341,34 @@ export function buildBoundedBrokerReplayPage(params: {
   epoch: string;
   afterSeq: number;
   chunkIndex?: number;
+  chunkSeq?: number;
   stateCursor?: string;
   requestedMaxBytes?: number;
   pendingState?: PendingAttachState;
   events: BrokerEventBuffer;
+  supportsChunkedReplay?: boolean;
   maxFrameBytes: number;
   replayBatchBytes: number;
 }): { result: BrokerReplayPageResult; pendingState?: PendingAttachState } {
-  const { epoch, afterSeq, chunkIndex, stateCursor, requestedMaxBytes, pendingState, events } =
-    params;
+  const {
+    epoch,
+    afterSeq,
+    chunkIndex,
+    chunkSeq,
+    stateCursor,
+    requestedMaxBytes,
+    pendingState,
+    events,
+  } = params;
   const { maxFrameBytes, replayBatchBytes } = params;
+  const supportsChunked = params.supportsChunkedReplay === true;
 
   if (stateCursor) {
+    if (!supportsChunked) {
+      throw chunkedReplayUnsupportedError(
+        '旧分页客户端不支持托管状态分页回放，请升级客户端后再连接。',
+      );
+    }
     if (!pendingState || pendingState.cursor !== stateCursor) {
       throw new PierError('invalid_request', '托管状态续传游标无效或已过期。', 409);
     }
@@ -368,13 +407,25 @@ export function buildBoundedBrokerReplayPage(params: {
     requestedMaxBytes > 0
       ? Math.min(Math.trunc(requestedMaxBytes), chunkMaxBytes)
       : chunkMaxBytes;
-  let page = events.replayPage({ afterSeq, maxBytes: batchLimit, chunkIndex, chunkMaxBytes });
+  let page = events.replayPage({
+    afterSeq,
+    maxBytes: batchLimit,
+    chunkIndex,
+    chunkSeq,
+    chunkMaxBytes,
+  });
+  if (page.replayChunk && !supportsChunked) {
+    throw chunkedReplayUnsupportedError(
+      '当前积压包含超过单帧上限的大事件，旧分页客户端不支持分片回放，请升级客户端后再连接。',
+    );
+  }
   let result: BrokerReplayPageResult = {
     epoch,
     events: [...page.events],
     ...(page.replayChunk ? { replayChunk: page.replayChunk } : {}),
     hasMore: page.hasMore,
     ...(page.nextAfterSeq !== undefined ? { nextAfterSeq: page.nextAfterSeq } : {}),
+    ...(page.nextChunkSeq !== undefined ? { nextChunkSeq: page.nextChunkSeq } : {}),
     ...(page.nextChunkIndex !== undefined ? { nextChunkIndex: page.nextChunkIndex } : {}),
   };
   while (result.events.length > 1 && measureBrokerResponseFrameBytes(result) > maxFrameBytes) {
@@ -383,10 +434,17 @@ export function buildBoundedBrokerReplayPage(params: {
     result.nextAfterSeq = result.events.at(-1)!.seq;
   }
   if (result.events.length === 1 && measureBrokerResponseFrameBytes(result) > maxFrameBytes) {
+    if (!supportsChunked) {
+      throw chunkedReplayUnsupportedError(
+        '当前积压包含超过单帧上限的大事件，旧分页客户端不支持分片回放，请升级客户端后再连接。',
+      );
+    }
+    const oversizedSeq = result.events[0]!.seq;
     page = events.replayPage({
-      afterSeq: result.events[0]!.seq - 1,
+      afterSeq: oversizedSeq - 1,
       maxBytes: 256,
       chunkIndex: 0,
+      chunkSeq: oversizedSeq,
       chunkMaxBytes,
     });
     result = {
@@ -395,6 +453,7 @@ export function buildBoundedBrokerReplayPage(params: {
       ...(page.replayChunk ? { replayChunk: page.replayChunk } : {}),
       hasMore: page.hasMore,
       ...(page.nextAfterSeq !== undefined ? { nextAfterSeq: page.nextAfterSeq } : {}),
+      ...(page.nextChunkSeq !== undefined ? { nextChunkSeq: page.nextChunkSeq } : {}),
       ...(page.nextChunkIndex !== undefined ? { nextChunkIndex: page.nextChunkIndex } : {}),
     };
   }
@@ -433,161 +492,4 @@ export function sendBrokerLiveEvent(params: {
   )) {
     client.send({ method: 'broker.event_chunk', chunk });
   }
-}
-
-export async function drainBrokerReplayPages(params: {
-  snapshot: BrokerAttachment;
-  ackTracker: BrokerEventAckTracker;
-  chunkAssembler: BrokerChunkAssembler;
-  journal?: JournalStorage;
-  isDetaching: () => boolean;
-  reconcile?: (operation: BrokerOperationRecord) => Promise<void>;
-  releaseTransient?: (requestId: string, claimToken?: string) => Promise<void>;
-  onMoreBindings?: (bindings: BrokerBinding[]) => void;
-  requestReplayPage: ReplayPageRequester;
-  applyEvent: (event: BrokerEventEnvelope) => Promise<void>;
-  sendAck: (ack: BrokerAckPayload, timeoutMs: number) => Promise<unknown>;
-}): Promise<number> {
-  const { snapshot, ackTracker, chunkAssembler, journal, isDetaching } = params;
-  const { reconcile, releaseTransient, onMoreBindings, requestReplayPage, applyEvent, sendAck } =
-    params;
-  let lastAckedSeq = ackTracker.ackedSeq;
-  const ackIfAdvanced = async () => {
-    if (ackTracker.ackedSeq <= lastAckedSeq) return;
-    await sendAck({ epoch: snapshot.epoch, seq: ackTracker.ackedSeq }, BROKER_CONTROL_TIMEOUT_MS);
-    lastAckedSeq = ackTracker.ackedSeq;
-  };
-  const consumeChunk = async (chunk: BrokerReplayChunk) => {
-    const assembled = chunkAssembler.push(chunk);
-    if (!assembled) return;
-    await replayBrokerSnapshotEvents(ackTracker, [assembled], applyEvent);
-    await ackIfAdvanced();
-  };
-  if (snapshot.replayChunk) await consumeChunk(snapshot.replayChunk);
-
-  let stateCursor = snapshot.stateCursor;
-  let hasMore = Boolean(snapshot.replayHasMore || stateCursor);
-  let nextAfterSeq =
-    snapshot.replayNextAfterSeq ?? snapshot.replayEvents.at(-1)?.seq ?? ackTracker.ackedSeq;
-  let nextChunkIndex = snapshot.replayNextChunkIndex ?? 0;
-
-  while (stateCursor && !ackTracker.isFrozen && !isDetaching()) {
-    const page = await requestReplayPage(
-      { epoch: snapshot.epoch, afterSeq: nextAfterSeq, stateCursor },
-      BROKER_ATTACH_TIMEOUT_MS,
-    );
-    if (page.epoch !== snapshot.epoch)
-      throw new PierError('broker_epoch', '托管回放分片来自其他进程。', 409);
-    if (page.bindings?.length) onMoreBindings?.(page.bindings);
-    if (journal) for (const m of page.bindingMutations ?? []) await journal.applyRuntimeBinding(m);
-    if (reconcile) {
-      for (const op of page.activeOperations ?? []) await reconcile(op);
-      for (const op of page.settledOperations ?? []) await reconcile(op);
-    }
-    if (releaseTransient) {
-      for (const rel of page.releasedOperations ?? [])
-        await releaseTransient(rel.requestId, rel.claimToken);
-    }
-    const ackBindingSeq = page.bindingMutations?.at(-1)?.seq;
-    const ackOps = page.settledOperations?.map((op) => op.requestId) ?? [];
-    if (ackBindingSeq !== undefined || ackOps.length > 0) {
-      await sendAck(
-        {
-          epoch: snapshot.epoch,
-          ...(ackBindingSeq !== undefined ? { bindingSeq: ackBindingSeq } : {}),
-          ...(ackOps.length > 0 ? { operations: ackOps } : {}),
-        },
-        BROKER_CONTROL_TIMEOUT_MS,
-      );
-    }
-    stateCursor = page.nextStateCursor;
-    hasMore = page.hasMore;
-    if (page.nextAfterSeq !== undefined) nextAfterSeq = page.nextAfterSeq;
-    nextChunkIndex = page.nextChunkIndex ?? 0;
-  }
-
-  while (hasMore && !ackTracker.isFrozen && !isDetaching()) {
-    const page = await requestReplayPage(
-      {
-        epoch: snapshot.epoch,
-        afterSeq: nextAfterSeq,
-        ...(nextChunkIndex > 0 ? { chunkIndex: nextChunkIndex } : {}),
-      },
-      BROKER_ATTACH_TIMEOUT_MS,
-    );
-    if (page.epoch !== snapshot.epoch)
-      throw new PierError('broker_epoch', '托管回放分片来自其他进程。', 409);
-    if (page.replayChunk) await consumeChunk(page.replayChunk);
-    else if (page.events.length > 0) {
-      await replayBrokerSnapshotEvents(ackTracker, page.events, applyEvent);
-      await ackIfAdvanced();
-    } else break;
-
-    if (!page.hasMore) break;
-    const candidateSeq = page.nextAfterSeq ?? page.events.at(-1)?.seq ?? page.replayChunk?.seq;
-    const candidateChunk = page.nextChunkIndex ?? 0;
-    if (candidateSeq === undefined) break;
-    const progressed =
-      candidateSeq > nextAfterSeq ||
-      (candidateSeq === nextAfterSeq && candidateChunk > nextChunkIndex);
-    if (!progressed) {
-      throw new PierError('broker_replay_stalled', '托管回放分片游标未推进，已中止重放。', 502);
-    }
-    nextAfterSeq = candidateSeq;
-    nextChunkIndex = candidateChunk;
-    hasMore = page.hasMore;
-  }
-  return ackTracker.ackedSeq;
-}
-
-export async function applyBrokerAttachmentWithReplay(params: {
-  snapshot: BrokerAttachment;
-  journal: JournalStorage;
-  events: EventStorage;
-  ackTracker: BrokerEventAckTracker;
-  chunkAssembler?: BrokerChunkAssembler;
-  isDetaching: () => boolean;
-  setCursor(cursor: number): void;
-  isOperationActive(id: string): boolean;
-  reconcile(operation: BrokerOperationRecord): Promise<void>;
-  releaseTransient(requestId: string, claimToken?: string): Promise<void>;
-  applyEvent(event: BrokerEventEnvelope): Promise<void>;
-  onMoreBindings?(bindings: BrokerBinding[]): void;
-  requestReplayPage: ReplayPageRequester;
-  sendAttachAck(ack: BrokerAckPayload, timeoutMs?: number): Promise<void>;
-}): Promise<number> {
-  const chunkAssembler = params.chunkAssembler ?? new BrokerChunkAssembler();
-  chunkAssembler.reset(params.snapshot.epoch);
-  const initialSeq = await applyBrokerAttachmentState({
-    snapshot: params.snapshot,
-    journal: params.journal,
-    events: params.events,
-    ackTracker: params.ackTracker,
-    setCursor: params.setCursor,
-    isOperationActive: params.isOperationActive,
-    reconcile: params.reconcile,
-    releaseTransient: params.releaseTransient,
-    applyEvent: params.applyEvent,
-    sendAttachAck: (ack) => params.sendAttachAck(ack, BROKER_CONTROL_TIMEOUT_MS),
-  });
-  if (
-    !params.snapshot.replayHasMore &&
-    !params.snapshot.replayChunk &&
-    !params.snapshot.stateCursor
-  ) {
-    return initialSeq;
-  }
-  return drainBrokerReplayPages({
-    snapshot: params.snapshot,
-    ackTracker: params.ackTracker,
-    chunkAssembler,
-    journal: params.journal,
-    isDetaching: params.isDetaching,
-    reconcile: params.reconcile,
-    releaseTransient: params.releaseTransient,
-    onMoreBindings: params.onMoreBindings,
-    requestReplayPage: params.requestReplayPage,
-    applyEvent: params.applyEvent,
-    sendAck: (ack, timeoutMs) => params.sendAttachAck(ack, timeoutMs),
-  });
 }

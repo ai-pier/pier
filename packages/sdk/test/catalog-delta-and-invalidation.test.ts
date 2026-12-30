@@ -713,16 +713,21 @@ test('[P1-7] surgical invalidation refreshes parameterized compact conversation 
   }
 });
 
-test('[R2-P1-6] slow full catalog (rev 10) inside reset window never rolls back newer same-epoch SSE patch (rev 11)', async () => {
+test('[R2-P1-6] slow full catalog never rolls back newer same-generation SSE patch while reset waits for authoritative baseline', async () => {
   const s1 = makeSession(1, { id: 'codex:s1', nativeId: 's1' });
   const sNew = makeSession(2, { id: 'codex:s-new-after-reset', nativeId: 's-new-after-reset' });
-  const sPostDbReset = makeSession(3, { id: 'codex:s-post-db-reset', nativeId: 's-post-db-reset' });
+  const sSameGen = makeSession(3, { id: 'codex:s-same-gen', nativeId: 's-same-gen' });
+  const sPostDbReset = makeSession(4, { id: 'codex:s-post-db-reset', nativeId: 's-post-db-reset' });
 
   const cache = new QueryClient();
   let listCalls = 0;
-  let releaseResetSlowFetch!: () => void;
-  const resetSlowFetchGate = new Promise<void>((resolve) => {
-    releaseResetSlowFetch = resolve;
+  let releaseResetBaselineFetch!: () => void;
+  const resetBaselineGate = new Promise<void>((resolve) => {
+    releaseResetBaselineFetch = resolve;
+  });
+  let releaseSameGenSlowFetch!: () => void;
+  const sameGenSlowFetchGate = new Promise<void>((resolve) => {
+    releaseSameGenSlowFetch = resolve;
   });
   let releaseDbResetFetch!: () => void;
   const dbResetFetchGate = new Promise<void>((resolve) => {
@@ -738,12 +743,21 @@ test('[R2-P1-6] slow full catalog (rev 10) inside reset window never rolls back 
           return { catalog: { revision: 10 }, sessions: [s1], issues: [] };
         }
         if (listCalls === 2) {
-          // Slow full fetch triggered by cursor-expired SSE reset; server read rev 10 before patch 11.
-          await resetSlowFetchGate;
+          // Reset baseline fetch reading rev 10 before patch 10->11 lands.
+          await resetBaselineGate;
           return { catalog: { revision: 10 }, sessions: [s1], issues: [] };
         }
         if (listCalls === 3) {
-          // True DB revision reset (11 -> 1), also slow while patch 1->2 lands.
+          // Follow-up sync converging post-reset dirty rev 11.
+          return { catalog: { revision: 11 }, sessions: [s1, sNew], issues: [] };
+        }
+        if (listCalls === 4) {
+          // Slow full fetch within the established generation (rev 11 while patch 11->12 lands).
+          await sameGenSlowFetchGate;
+          return { catalog: { revision: 11 }, sessions: [s1, sNew], issues: [] };
+        }
+        if (listCalls === 5) {
+          // True DB revision reset (12 -> 1), held in flight while patch 1->2 lands.
           await dbResetFetchGate;
           return { catalog: { revision: 1 }, sessions: [s1], issues: [] };
         }
@@ -774,14 +788,12 @@ test('[R2-P1-6] slow full catalog (rev 10) inside reset window never rolls back 
     assert.equal(listCalls, 1);
     assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 10);
 
-    // 1. Event cursor expires -> SSE sends reset=true (catalogRevision stays 10).
-    //    This starts reset epoch 1 and kicks off slow full list() #2 (reading rev 10).
+    // 1. SSE reset enters awaiting-reset-baseline state and kicks off baseline list() #2.
     subOptions!.onReady!(500, true, { catalogRevision: 10 });
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(listCalls, 2, 'reset must trigger full catalog resync');
 
-    // 2. While slow full fetch #2 is still in flight in reset epoch 1, SSE delivers
-    //    catalog.patch advancing cache from rev 10 -> rev 11 with sNew!
+    // 2. While awaiting reset baseline, catalog.patch MUST NOT merge onto the invalidated pre-reset cache.
     subOptions!.onCatalogPatch!({
       baseRevision: 10,
       revision: 11,
@@ -796,34 +808,51 @@ test('[R2-P1-6] slow full catalog (rev 10) inside reset window never rolls back 
       ],
     });
     subOptions!.onCatalog!(11);
-    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 11);
-    assert.ok(
-      cache
-        .getQueryData<SessionList>(lifecycle.keys.catalog)
-        ?.sessions.some((s) => s.id === sNew.id),
-    );
-
-    // 3. Now release slow full fetch #2 (returning stale rev 10 inside the SAME reset epoch 1).
-    //    MUST NOT roll back rev 11 to rev 10 or lose sNew!
-    releaseResetSlowFetch();
-    await new Promise((r) => setTimeout(r, 35));
-
-    const afterLateResetFetch = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
     assert.equal(
-      afterLateResetFetch.catalog?.revision,
-      11,
-      'late full response (rev 10) inside reset window must NOT roll back same-epoch patch (rev 11)',
-    );
-    assert.ok(
-      afterLateResetFetch.sessions.some((s) => s.id === sNew.id),
-      'session inserted by rev 11 patch must survive late rev 10 full response',
+      cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision,
+      10,
+      'patch must stay blocked until authoritative reset baseline commits',
     );
 
-    // 4. Complementary check: genuine DB revision reset (11 -> 1) where patch (1 -> 2) arrives
-    //    while rev 1 fetch is in flight MUST still override old rev 11 and converge to rev 2!
+    // 3. Releasing baseline fetch #2 establishes rev 10 and dirty tracking converges to rev 11.
+    releaseResetBaselineFetch();
+    await new Promise((r) => setTimeout(r, 50));
+    const afterBaselineConverged = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(afterBaselineConverged.catalog?.revision, 11);
+    assert.ok(afterBaselineConverged.sessions.some((s) => s.id === sNew.id));
+
+    // 4. Within the established generation, a slow full fetch (rev 11) MUST NOT roll back patch (rev 12).
+    const slowSameGen = cache.refetchQueries({ queryKey: lifecycle.keys.catalog });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(listCalls, 4);
+    subOptions!.onCatalogPatch!({
+      baseRevision: 11,
+      revision: 12,
+      changes: [
+        {
+          revision: 12,
+          op: 'upsert',
+          sessionId: sSameGen.id,
+          session: sSameGen,
+          recordedAt: '2026-12-30T11:00:30.000Z',
+        },
+      ],
+    });
+    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 12);
+    releaseSameGenSlowFetch();
+    await slowSameGen;
+    const afterSlowSameGen = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(
+      afterSlowSameGen.catalog?.revision,
+      12,
+      'slow full response (rev 11) must NOT roll back newer same-generation patch (rev 12)',
+    );
+    assert.ok(afterSlowSameGen.sessions.some((s) => s.id === sSameGen.id));
+
+    // 5. Genuine DB revision reset (12 -> 1) with in-flight patch (1 -> 2) converges cleanly to rev 2.
     subOptions!.onReady!(0, true, { catalogRevision: 1 });
     await new Promise((r) => setTimeout(r, 25));
-    assert.equal(listCalls, 3);
+    assert.equal(listCalls, 5);
     subOptions!.onCatalogPatch!({
       baseRevision: 1,
       revision: 2,
@@ -843,10 +872,202 @@ test('[R2-P1-6] slow full catalog (rev 10) inside reset window never rolls back 
 
     const afterTrueDbReset = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
     assert.equal(afterTrueDbReset.catalog?.revision, 2);
-    assert.ok(afterTrueDbReset.sessions.some((s) => s.id === sPostDbReset.id));
+    assert.deepEqual(
+      afterTrueDbReset.sessions.map((s) => s.id),
+      [s1.id, sPostDbReset.id],
+    );
   } finally {
-    releaseResetSlowFetch();
+    releaseResetBaselineFetch();
+    releaseSameGenSlowFetch();
     releaseDbResetFetch();
+    stop();
+    unsub();
+    cache.clear();
+  }
+});
+
+test('[R3-P1-6] DB reset from rev 2 to rev 1 blocks coalesced 1->3 patch until rev 1 baseline commits, purging stale sessions without mixing generations', async () => {
+  const sOld1 = makeSession(1, { id: 'codex:old-gen-1', nativeId: 'old-gen-1' });
+  const sOld2 = makeSession(2, { id: 'codex:old-gen-2', nativeId: 'old-gen-2' });
+  const sNewBase = makeSession(3, { id: 'codex:new-gen-base', nativeId: 'new-gen-base' });
+  const sNew3 = makeSession(4, { id: 'codex:new-gen-rev3', nativeId: 'new-gen-rev3' });
+  const sNew6 = makeSession(5, { id: 'codex:new-gen-rev6', nativeId: 'new-gen-rev6' });
+
+  // 1. Direct catalog-store guard rejects mismatched baseRevision (1->3 onto rev 2).
+  const rev2Snapshot: SessionList = {
+    catalog: { revision: 2 },
+    sessions: [sOld1, sOld2],
+    issues: [],
+  };
+  const coalesced1to3: CatalogPatchEvent = {
+    baseRevision: 1,
+    revision: 3,
+    changes: [
+      {
+        revision: 3,
+        op: 'upsert',
+        sessionId: sNew3.id,
+        session: sNew3,
+        recordedAt: '2026-12-31T01:00:00.000Z',
+      },
+    ],
+  };
+  assert.equal(
+    applyCatalogChangesToSnapshot(rev2Snapshot, coalesced1to3),
+    undefined,
+    'applyCatalogChangesToSnapshot must reject baseRevision=1 patch against rev 2 snapshot',
+  );
+  const norm = new NormalizedCatalogStore();
+  norm.loadSnapshot(rev2Snapshot);
+  assert.equal(norm.applyChanges(coalesced1to3), false);
+  assert.equal(norm.getSnapshot().revision, 2);
+
+  // 2. End-to-end lifecycle: cache rev 2 -> reset to rev 1 -> in-flight 1->3 patch -> rev 1 baseline -> rev 3 convergence.
+  const cache = new QueryClient();
+  let listCalls = 0;
+  let releaseRev1Baseline!: () => void;
+  const rev1BaselineGate = new Promise<void>((resolve) => {
+    releaseRev1Baseline = resolve;
+  });
+  let releaseRev3FollowUp!: () => void;
+  const rev3FollowUpGate = new Promise<void>((resolve) => {
+    releaseRev3FollowUp = resolve;
+  });
+  let releaseSilentRegressBaseline!: () => void;
+  const silentRegressGate = new Promise<void>((resolve) => {
+    releaseSilentRegressBaseline = resolve;
+  });
+  let subOptions: PierSubscriptionOptions | undefined;
+
+  const lifecycle = createPierLifecycle<Detail, SessionList>(
+    {
+      async list() {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return rev2Snapshot;
+        }
+        if (listCalls === 2) {
+          // Authoritative full response for rev 1 after DB reset.
+          await rev1BaselineGate;
+          return { catalog: { revision: 1 }, sessions: [sNewBase], issues: [] };
+        }
+        if (listCalls === 3) {
+          // Follow-up sync converging rev 3 after rev 1 baseline is committed.
+          await rev3FollowUpGate;
+          return { catalog: { revision: 3 }, sessions: [sNewBase, sNew3], issues: [] };
+        }
+        if (listCalls === 4) {
+          // Authoritative readyCatalogRevision < cachedRevision reset (even when reset=false).
+          await silentRegressGate;
+          return { catalog: { revision: 1 }, sessions: [sNewBase], issues: [] };
+        }
+        return { catalog: { revision: 6 }, sessions: [sNewBase, sNew6], issues: [] };
+      },
+      async read(id) {
+        return {
+          session: makeSession(1, { id, nativeId: id }),
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        };
+      },
+      subscribe(_listener, opts) {
+        subOptions = opts;
+        return () => {};
+      },
+    },
+    cache,
+    { scope: 'r3-p1-6-reset-coalesced-patch', batchMs: 5 },
+  );
+
+  const observer = new QueryObserver(cache, lifecycle.catalogOptions());
+  const unsub = observer.subscribe(() => {});
+  const stop = lifecycle.watch();
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 1);
+    assert.equal(cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision, 2);
+
+    // DB resets from rev 2 -> rev 1; full list() #2 is in flight.
+    subOptions!.onReady!(0, true, { catalogRevision: 1 });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 2);
+
+    // While rev 1 full fetch is in flight, coalesced post-reset patch 1->3 (3 > cached 2) arrives!
+    // MUST NOT merge onto old rev 2 cache and MUST NOT clear reset baseline lock!
+    subOptions!.onCatalogPatch!(coalesced1to3);
+    subOptions!.onCatalog!(3);
+    const duringInFlight = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(
+      duringInFlight.catalog?.revision,
+      2,
+      'coalesced 1->3 patch must NOT merge onto pre-reset rev 2 cache',
+    );
+    assert.equal(
+      duringInFlight.sessions.some((s) => s.id === sNew3.id),
+      false,
+      'post-reset session must NOT be mixed into pre-reset rev 2 snapshot',
+    );
+
+    // Release authoritative rev 1 full response -> MUST be accepted (purging sOld1 & sOld2 and installing sNewBase).
+    releaseRev1Baseline();
+    await new Promise((r) => setTimeout(r, 30));
+    const afterRev1Baseline = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(
+      afterRev1Baseline.catalog?.revision,
+      1,
+      'authoritative rev 1 full response must be accepted and establish new generation baseline',
+    );
+    assert.deepEqual(
+      afterRev1Baseline.sessions.map((s) => s.id),
+      [sNewBase.id],
+      'all old pre-reset sessions must be purged once rev 1 baseline lands',
+    );
+
+    // Dirty follow-up sync converges cleanly to rev 3 with both sNewBase and sNew3 (zero stale sessions).
+    releaseRev3FollowUp();
+    await new Promise((r) => setTimeout(r, 40));
+    const afterRev3Sync = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(afterRev3Sync.catalog?.revision, 3);
+    assert.deepEqual(
+      afterRev3Sync.sessions.map((s) => s.id),
+      [sNewBase.id, sNew3.id],
+    );
+
+    // 3. Authoritative readyCatalogRevision < cachedRevision (even with reset=false) also locks baseline!
+    subOptions!.onReady!(10, false, { catalogRevision: 1 });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCalls, 4);
+    subOptions!.onCatalogPatch!({
+      baseRevision: 1,
+      revision: 6,
+      changes: [
+        {
+          revision: 6,
+          op: 'upsert',
+          sessionId: sNew6.id,
+          session: sNew6,
+          recordedAt: '2026-12-31T01:05:00.000Z',
+        },
+      ],
+    });
+    assert.equal(
+      cache.getQueryData<SessionList>(lifecycle.keys.catalog)?.catalog?.revision,
+      3,
+      'patch 1->6 must stay blocked during authoritative readyCatalogRevision < cachedRevision reset',
+    );
+    releaseSilentRegressBaseline();
+    await new Promise((r) => setTimeout(r, 60));
+    const afterSilentReset = cache.getQueryData<SessionList>(lifecycle.keys.catalog)!;
+    assert.equal(afterSilentReset.catalog?.revision, 6);
+    assert.deepEqual(
+      afterSilentReset.sessions.map((s) => s.id),
+      [sNewBase.id, sNew6.id],
+    );
+  } finally {
+    releaseRev1Baseline();
+    releaseRev3FollowUp();
+    releaseSilentRegressBaseline();
     stop();
     unsub();
     cache.clear();

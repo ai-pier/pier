@@ -19,10 +19,9 @@ import { CatalogActivityTracker } from './catalog-reconcile.ts';
 import { CatalogDirtyTracker } from './catalog-dirty.ts';
 import {
   alignCatalogWithReadyRevision,
+  CatalogResetGuard,
   classifySessionInvalidation,
   collectSessionDrainTargets,
-  isPreResetRevisionBlocked,
-  resolveCatalogFetchCommit,
 } from './lifecycle-invalidation.ts';
 import {
   createLifecycleQueryOption,
@@ -145,9 +144,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
 
   let catalogFetchToken = 0;
   let completedCatalogStartToken = 0;
-  let catalogResetEpoch = 0;
-  let pendingResetEpoch: number | undefined;
-  let catalogMutationToken = 0;
+  const catalogReset = new CatalogResetGuard();
   const activityTracker = new CatalogActivityTracker();
   let lastCatalogCompletedAt = 0;
 
@@ -157,24 +154,19 @@ export function createPierLifecycle<Snapshot, Catalog>(
     return readQuery(keys.catalog, 'catalog', undefined, async (signal) => {
       const previous = cache.getQueryData<Catalog>(keys.catalog);
       const startedToken = ++catalogFetchToken;
-      const startedResetEpoch = catalogResetEpoch;
-      const startedMutationToken = catalogMutationToken;
+      const startedResetEpoch = catalogReset.epoch;
+      const startedMutationToken = catalogReset.mutationToken;
       const raw = await list({ signal });
       const latestCached = cache.getQueryData<Catalog>(keys.catalog);
-      const commit = resolveCatalogFetchCommit({
+      const commit = catalogReset.commitFetch({
         raw,
         latestCached,
         startedToken,
         startedResetEpoch,
-        currentResetEpoch: catalogResetEpoch,
-        pendingResetEpoch,
         startedMutationToken,
-        currentMutationToken: catalogMutationToken,
         activityTracker,
       });
       if (commit.rejected) return { data: commit.data, unchanged: true };
-      catalogMutationToken += 1;
-      if (commit.consumedReset) pendingResetEpoch = undefined;
       completedCatalogStartToken = Math.max(completedCatalogStartToken, startedToken);
       lastCatalogCompletedAt = Date.now();
       invalidateActiveDeviceStateChanges(cache, keys, latestCached ?? previous, commit.data);
@@ -190,14 +182,16 @@ export function createPierLifecycle<Snapshot, Catalog>(
       id,
       async (signal) => {
         const data = await source.read(id, { signal, ...selection });
-        const cachedCatalog = cache.getQueryData<Catalog>(keys.catalog);
-        const patched = activityTracker.patchCatalogFromDetail(
-          cachedCatalog,
-          data,
-          catalogFetchToken,
-        );
-        if (patched !== undefined && patched !== cachedCatalog)
-          cache.setQueryData(keys.catalog, patched);
+        if (!catalogReset.isAwaitingBaseline()) {
+          const cachedCatalog = cache.getQueryData<Catalog>(keys.catalog);
+          const patched = activityTracker.patchCatalogFromDetail(
+            cachedCatalog,
+            data,
+            catalogFetchToken,
+          );
+          if (patched !== undefined && patched !== cachedCatalog)
+            cache.setQueryData(keys.catalog, patched);
+        }
         return { data };
       },
     );
@@ -287,6 +281,16 @@ export function createPierLifecycle<Snapshot, Catalog>(
       dirty.delete(id);
       try {
         await refresh(queryKey);
+        if (
+          id === 'catalog' &&
+          catalogReset.reconcilePostResetDirty(
+            cache.getQueryData(keys.catalog),
+            catalogFetchToken,
+            catalogDirty,
+          )
+        ) {
+          catalog = true;
+        }
         if (id.startsWith('session:')) lastDetailRefreshAt.set(id.slice(8), Date.now());
         else if (id.startsWith('detail:')) lastDetailRefreshAt.set(id.slice(7), Date.now());
       } finally {
@@ -302,9 +306,12 @@ export function createPierLifecycle<Snapshot, Catalog>(
       catalogTimer = undefined;
       if (!catalog) return;
       if (refreshing.has('catalog') && !catalogImmediate) return;
+      const currentCatalog = cache.getQueryData(keys.catalog);
+      catalogReset.reconcilePostResetDirty(currentCatalog, catalogFetchToken, catalogDirty);
       const satisfied =
         !catalogImmediate &&
-        catalogDirty.isSatisfiedBy(cache.getQueryData(keys.catalog), completedCatalogStartToken);
+        !catalogReset.isAwaitingBaseline() &&
+        catalogDirty.isSatisfiedBy(currentCatalog, completedCatalogStartToken);
       catalog = false;
       catalogImmediate = false;
       catalogStructural = false;
@@ -426,12 +433,9 @@ export function createPierLifecycle<Snapshot, Catalog>(
         if (source.list && sessionChanged && event.type !== 'session.capabilities') {
           if (event.type === 'session.activity') {
             const current = cache.getQueryData<Catalog>(keys.catalog);
-            const patched = patchCatalogActivity(
-              current,
-              event,
-              activityTracker,
-              catalogFetchToken,
-            );
+            const patched = catalogReset.isAwaitingBaseline()
+              ? undefined
+              : patchCatalogActivity(current, event, activityTracker, catalogFetchToken);
             if (patched === undefined) {
               catalogDirty.markUnversioned(catalogFetchToken);
               markCatalog = true;
@@ -482,35 +486,29 @@ export function createPierLifecycle<Snapshot, Catalog>(
         onCatalogPatch: (patch) => {
           if (disposed || !source.list) return;
           if (patch.fullSyncRequired && patch.reason === 'revision_reset') {
-            catalogResetEpoch += 1;
-            pendingResetEpoch = catalogResetEpoch;
+            catalogReset.beginReset();
             resyncCatalog();
             return;
           }
           const current = cache.getQueryData<Catalog>(keys.catalog);
-          const preResetBlocked = isPreResetRevisionBlocked(
-            current,
-            patch.revision,
-            pendingResetEpoch,
-          );
-          const patched = preResetBlocked
-            ? undefined
-            : applyCatalogChangesToSnapshot(current, patch, activityTracker);
+          if (catalogReset.isAwaitingBaseline()) {
+            catalogReset.noteObservedWhileAwaiting(patch.revision, () =>
+              catalogDirty.markUnversioned(catalogFetchToken),
+            );
+            catalog = true;
+            scheduleCatalog();
+            return;
+          }
+          const patched = applyCatalogChangesToSnapshot(current, patch, activityTracker);
           if (patched !== undefined) {
             if (patched !== current) {
               cache.setQueryData(keys.catalog, patched);
-              catalogMutationToken += 1;
-              if (pendingResetEpoch !== undefined && catalogResetEpoch >= pendingResetEpoch)
-                pendingResetEpoch = undefined;
+              catalogReset.recordPatchMutation();
               invalidateActiveDeviceStateChanges(cache, keys, current, patched);
             }
             return;
           }
-          if (preResetBlocked) {
-            catalogDirty.markUnversioned(catalogFetchToken);
-            catalog = true;
-            scheduleCatalog();
-          } else if (catalogDirty.markCatalogRevision(patch.revision, current, catalogFetchToken)) {
+          if (catalogDirty.markCatalogRevision(patch.revision, current, catalogFetchToken)) {
             catalog = true;
             scheduleCatalog();
           }
@@ -518,24 +516,29 @@ export function createPierLifecycle<Snapshot, Catalog>(
         onCatalog: (revision) => {
           if (disposed || !source.list) return;
           const current = cache.getQueryData<Catalog>(keys.catalog);
-          if (isPreResetRevisionBlocked(current, revision, pendingResetEpoch))
-            catalogDirty.markUnversioned(catalogFetchToken);
-          else if (!catalogDirty.markCatalogRevision(revision, current, catalogFetchToken)) return;
+          if (catalogReset.isAwaitingBaseline()) {
+            catalogReset.noteObservedWhileAwaiting(revision, () =>
+              catalogDirty.markUnversioned(catalogFetchToken),
+            );
+          } else if (!catalogDirty.markCatalogRevision(revision, current, catalogFetchToken)) {
+            return;
+          }
           catalog = true;
           scheduleCatalog();
         },
         onReady: (cursor, reset, meta) => {
           if (disposed) return;
-          if (reset) {
-            catalogResetEpoch += 1;
-            pendingResetEpoch = catalogResetEpoch;
-          }
-          const isInitialReady = !hasConnected && !reset;
-          hasConnected = true;
           const readyCatalogRevision =
             typeof meta?.catalogRevision === 'number' && Number.isSafeInteger(meta.catalogRevision)
               ? meta.catalogRevision
               : undefined;
+          const didReset = catalogReset.handleReady(
+            cache.getQueryData<Catalog>(keys.catalog),
+            reset,
+            readyCatalogRevision,
+          );
+          const isInitialReady = !hasConnected && !didReset;
+          hasConnected = true;
           const hasPendingCatalogDirt = catalog || catalogTimer !== undefined;
 
           if (
