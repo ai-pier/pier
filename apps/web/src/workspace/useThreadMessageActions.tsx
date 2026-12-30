@@ -42,6 +42,7 @@ export interface ThreadMessageFlowActions {
 const TOAST_TTL_MS = 6000;
 const EMPTY_EXCERPTS: readonly MessageExcerpt[] = [];
 const EMPTY_MESSAGES: readonly Message[] = [];
+const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 
 export function useThreadMessageActions({
   sessionId,
@@ -129,7 +130,7 @@ export function useThreadMessageActions({
   }, [multiSelectActive, forwardExcerpts.length, exitMultiSelect]);
 
   const selectedMessageKeys = useMemo<ReadonlySet<string>>(
-    () => new Set(selectedByKey.keys()),
+    () => (selectedByKey.size === 0 ? EMPTY_KEY_SET : new Set(selectedByKey.keys())),
     [selectedByKey],
   );
 
@@ -192,13 +193,19 @@ export function useThreadMessageActions({
     });
   }, []);
 
+  const sourceSessionRef = useRef(sourceSession);
+  sourceSessionRef.current = sourceSession;
+  const hasSourceSession = Boolean(sourceSession);
+  const hasSessions = sessions.length > 0;
+
   const resolveMessageActions = useCallback<MessageActionsResolver>(
     (excerpts, selectionKind: MessageSelectionKind, close) => {
-      if (!sourceSession || !excerpts.length || !pluginActionsHost) return [];
+      const currentSource = sourceSessionRef.current;
+      if (!currentSource || !excerpts.length || !pluginActionsHost) return [];
       let rawItems: MessageActionItem[];
       try {
         rawItems = pluginActionsHost.messageActions({
-          session: sourceSession,
+          session: currentSource,
           excerpts,
           selectionKind,
           isEn,
@@ -225,7 +232,7 @@ export function useThreadMessageActions({
         },
       }));
     },
-    [sourceSession, pluginActionsHost, isEn, showNotice],
+    [pluginActionsHost, isEn, showNotice],
   );
 
   const handleCopyMulti = useCallback(async () => {
@@ -305,23 +312,24 @@ export function useThreadMessageActions({
   const flowProps = useMemo<ThreadMessageFlowActions>(
     () => ({
       onQuoteMessage: canReply ? onQuoteMessage : undefined,
-      onForwardMessage: sessions.length > 0 ? onForwardMessage : undefined,
+      onForwardMessage: hasSessions ? onForwardMessage : undefined,
       multiSelectActive,
       selectedMessageKeys,
       onEnterMultiSelect,
       onToggleMultiSelect,
-      resolveMessageActions: sourceSession && pluginActionsHost ? resolveMessageActions : undefined,
+      resolveMessageActions:
+        hasSourceSession && pluginActionsHost ? resolveMessageActions : undefined,
     }),
     [
       canReply,
       onQuoteMessage,
-      sessions.length,
+      hasSessions,
       onForwardMessage,
       multiSelectActive,
       selectedMessageKeys,
       onEnterMultiSelect,
       onToggleMultiSelect,
-      sourceSession,
+      hasSourceSession,
       pluginActionsHost,
       resolveMessageActions,
     ],

@@ -27,6 +27,7 @@ import {
   computeSearchContentFingerprint,
   extractSearchableMessages,
   SESSION_SEARCH_HEAD_USER_MESSAGES,
+  type SearchableMessageRow,
 } from './session-search-text.ts';
 import { SqliteSessionSearchIndex } from './session-search-index.ts';
 import type {
@@ -210,14 +211,13 @@ export function createSessionSearchCoordinator(
     );
   }
 
-  async function upsertCached(
+  async function upsertExtracted(
     sessionId: string,
     updatedAt: string,
-    detail: Detail,
+    rows: readonly SearchableMessageRow[],
+    isWindowed: boolean,
     expectedIndexVersion?: number,
   ): Promise<boolean> {
-    const rows = extractSearchableMessages(detail);
-    const isWindowed = Boolean(detail.history?.before);
     const coverage: SessionSearchCoverage = isWindowed ? 'tail' : 'full';
     const fingerprint = computeSearchContentFingerprint(rows);
     const needsRepair = needsRepairSessions.has(sessionId);
@@ -289,10 +289,18 @@ export function createSessionSearchCoordinator(
         proseOnly: true,
       });
       if (closed) return 'skipped';
+      const rows = extractSearchableMessages(detail);
+      const isWindowed = Boolean(detail.history?.before);
+      const updatedAt = detail.session.updatedAt || req.expectedUpdatedAt || '';
       return await perSession.withCommitLock(sessionId, async () => {
         if (closed || perSession.getEpoch(sessionId) !== readEpoch) return 'skipped' as const;
-        const updatedAt = detail.session.updatedAt || req.expectedUpdatedAt || '';
-        const changed = await upsertCached(sessionId, updatedAt, detail, expectedIndexVersion);
+        const changed = await upsertExtracted(
+          sessionId,
+          updatedAt,
+          rows,
+          isWindowed,
+          expectedIndexVersion,
+        );
         if (changed) perSession.bumpEpoch(sessionId);
         return changed ? ('indexed' as const) : ('skipped' as const);
       });
@@ -344,6 +352,10 @@ export function createSessionSearchCoordinator(
 
     if (isWindowed && !local) return;
 
+    // Extract lightweight prose rows synchronously so queued async commit locks
+    // never retain multi-megabyte `Detail` / tool-body graphs on the heap.
+    const rows = extractSearchableMessages(detail);
+
     if (isWindowed && local) {
       void track(
         perSession.withCommitLock(sessionId, async () => {
@@ -357,17 +369,14 @@ export function createSessionSearchCoordinator(
               return;
             }
             const hadCached = cache.has(sessionId);
-            if (!hadCached) {
-              const rows = extractSearchableMessages(detail);
-              if (rows.length > 0) {
-                const changed = await storage.upsertSession(sessionId, '', rows, {
-                  preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES,
-                  coverage: 'tail',
-                });
-                if (changed) {
-                  cache.set(sessionId, '');
-                  perSession.bumpEpoch(sessionId);
-                }
+            if (!hadCached && rows.length > 0) {
+              const changed = await storage.upsertSession(sessionId, '', rows, {
+                preserveHeadUserCount: SESSION_SEARCH_HEAD_USER_MESSAGES,
+                coverage: 'tail',
+              });
+              if (changed) {
+                cache.set(sessionId, '');
+                perSession.bumpEpoch(sessionId);
               }
             }
             if (!closed && (!hadCached || (updatedAt && cache.get(sessionId) !== updatedAt))) {
@@ -386,7 +395,7 @@ export function createSessionSearchCoordinator(
         try {
           if (closed) return;
           await ensureIndexedCache();
-          if (!closed && (await upsertCached(sessionId, updatedAt, detail))) {
+          if (!closed && (await upsertExtracted(sessionId, updatedAt, rows, false))) {
             perSession.bumpEpoch(sessionId);
           }
         } catch {

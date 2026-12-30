@@ -7,6 +7,16 @@ export interface VerifiedDeviceEndpoint {
   pin?: string | null;
 }
 
+export interface DeviceMetaSummary {
+  id: string;
+  name: string;
+  lastSeen?: string;
+  maintenance?: import('@ai-pier/core').DeviceMaintenance;
+  sessionCount: number;
+  issueCount: number;
+  issues: SessionList['issues'];
+}
+
 export interface PairedDevice {
   id: string;
   name: string;
@@ -93,6 +103,12 @@ export interface DevicesStorage extends UplinkStorageAsync {
   ): Promise<Array<{ id: string; ownerId?: string; sessions: Session[] }>>;
   list(ownerId?: string): Promise<PairedDevice[]>;
   get(id: string): Promise<PairedDevice | undefined>;
+  /** Fast O(1)/SQL check whether a paired device currently holds `(sessionId, cwd)`. */
+  hasSessionRecord?(deviceId: string, sessionId: string, cwd: string): Promise<boolean>;
+  /** Lightweight device summary metadata without cloning/parsing full session arrays. */
+  listMeta?(): Promise<readonly DeviceMetaSummary[]>;
+  /** Monotonic cache revision bumped on device mutations when backed by an in-memory cache. */
+  cacheRevision?(): number;
   /** Synchronously peek the locally tracked ownerId snapshot for a device without triggering I/O. */
   peekOwner?(id: string): { readonly known: boolean; readonly ownerId?: string };
   rename(id: string, label: string): Promise<string>;
@@ -171,6 +187,9 @@ export type DevicesStoreInput =
       ): MaybePromise<Array<{ id: string; ownerId?: string; sessions: Session[] }>>;
       list(ownerId?: string): MaybePromise<PairedDevice[]>;
       get(id: string): MaybePromise<PairedDevice | undefined>;
+      hasSessionRecord?(deviceId: string, sessionId: string, cwd: string): MaybePromise<boolean>;
+      listMeta?(): MaybePromise<readonly DeviceMetaSummary[]>;
+      cacheRevision?(): number;
       peekOwner?(id: string): { readonly known: boolean; readonly ownerId?: string };
       rename(id: string, label: string): MaybePromise<string>;
       revoke(id: string): MaybePromise<boolean>;

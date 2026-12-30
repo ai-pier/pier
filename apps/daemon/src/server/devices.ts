@@ -525,7 +525,7 @@ export function registerDeviceRoutes(
         const name = await hub.store.rename(id, req.body.name);
         if (previous && previous.name !== name)
           await events.deviceCatalog(id, previous.sessions, previous.sessions, {
-            force: true,
+            directoryChanged: true,
             ...(previous.ownerId && { ownerId: previous.ownerId }),
           });
         return { id, name };

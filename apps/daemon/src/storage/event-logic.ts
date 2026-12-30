@@ -304,8 +304,6 @@ export function sessionSummaryHash(session: Session): string {
     session.updatedAt,
     session.device?.id,
     session.device?.name,
-    session.device?.online,
-    session.device?.maintenance,
     ...(session.recencyAt ? [['recencyAt', session.recencyAt]] : []),
     ...(session.pierMcp ? [session.pierMcp] : []),
     ...(session.nativeGroups?.length ? [['nativeGroups', session.nativeGroups]] : []),
@@ -315,6 +313,86 @@ export function sessionSummaryHash(session: Session): string {
 
 export function isWorkingActivityState(state?: string): boolean {
   return state === 'running' || state === 'waiting-input' || state === 'waiting-approval';
+}
+
+/**
+ * Fast structural equality check for two remote session snapshots from the same
+ * device, avoiding repeated full-object `JSON.stringify` allocations across
+ * hundreds of unchanged historical sessions during catalog syncs.
+ */
+export function remoteSessionSnapshotEqual(a: Session, b: Session): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.nativeId !== b.nativeId ||
+    a.agent !== b.agent ||
+    a.agentLabel !== b.agentLabel ||
+    a.cwd !== b.cwd ||
+    a.title !== b.title ||
+    a.customTitle !== b.customTitle ||
+    a.updatedAt !== b.updatedAt ||
+    a.recencyAt !== b.recencyAt ||
+    a.lastCompletedAt !== b.lastCompletedAt ||
+    a.pierMcp !== b.pierMcp ||
+    a.provider !== b.provider ||
+    a.model !== b.model ||
+    a.effort !== b.effort ||
+    a.serviceTier !== b.serviceTier ||
+    a.archived !== b.archived ||
+    a.visibility !== b.visibility ||
+    a.ephemeral !== b.ephemeral ||
+    a.maxPermissionMode !== b.maxPermissionMode ||
+    a.activity.state !== b.activity.state ||
+    a.activity.since !== b.activity.since ||
+    a.activity.activeTool !== b.activity.activeTool ||
+    a.activity.queuedCount !== b.activity.queuedCount ||
+    a.device?.id !== b.device?.id ||
+    a.device?.name !== b.device?.name
+  ) {
+    return false;
+  }
+  // Transient device connectivity / maintenance flags belong to directory-level
+  // state (`directoryChanged`), not individual session content.
+  const hasComplexFields = Boolean(
+    a.activity.waiting ||
+    b.activity.waiting ||
+    a.lastFailure ||
+    b.lastFailure ||
+    a.nativeGroups?.length ||
+    b.nativeGroups?.length,
+  );
+  if (!hasComplexFields) return true;
+  return (
+    JSON.stringify(a.activity.waiting ?? null) === JSON.stringify(b.activity.waiting ?? null) &&
+    JSON.stringify(a.lastFailure ?? null) === JSON.stringify(b.lastFailure ?? null) &&
+    JSON.stringify(a.nativeGroups ?? null) === JSON.stringify(b.nativeGroups ?? null)
+  );
+}
+
+/**
+ * Decide whether a remote session entry in `deviceCatalog()` should emit an
+ * individual session event. Device-level state transitions (`directoryChanged`,
+ * e.g. link connect/disconnect, maintenance notice, rename, or source issues)
+ * always bump the directory revision once without flooding hundreds of idle
+ * historical sessions with synthetic `session.updated` events; only working
+ * sessions, genuinely changed sessions, or explicit `force` / replay-gap
+ * invalidations emit per-session events.
+ */
+export function classifyDeviceCatalogSessionEvent(
+  prior: Session | undefined,
+  current: Session,
+  options: { force: boolean; directoryChanged: boolean },
+): 'session.discovered' | 'session.updated' | undefined {
+  if (!prior) return 'session.discovered';
+  if (options.force) return 'session.updated';
+  if (!remoteSessionSnapshotEqual(prior, current)) return 'session.updated';
+  if (
+    options.directoryChanged &&
+    (isWorkingActivityState(current.activity.state) || isWorkingActivityState(prior.activity.state))
+  ) {
+    return 'session.updated';
+  }
+  return undefined;
 }
 
 export function detailCapabilitiesHash(detail: Detail): string {

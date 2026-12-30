@@ -19,8 +19,11 @@ import { CatalogDirtyTracker, readCatalogRevision } from './catalog-dirty.ts';
 import {
   containsInput,
   httpStatus,
+  invalidateActiveDeviceStateChanges,
+  isCoalescableDetailEvent,
   isPierAccessDenied,
   pierQueryKeys,
+  resolveLifecycleIntervals,
   visiblePierData,
 } from './lifecycle-helpers.ts';
 
@@ -77,7 +80,7 @@ export interface PierLifecycleOptions {
   batchMs?: number;
   /**
    * Coalesce bursts of directory-level catalog invalidations (`onCatalog` / `session.updated`)
-   * before refetching the full session list. Defaults to `1200` ms when `batchMs` is omitted,
+   * before refetching the full session list. Defaults to `4000` ms when `batchMs` is omitted,
    * or `batchMs` when `batchMs` is explicitly configured.
    */
   catalogBatchMs?: number;
@@ -103,18 +106,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
   options: PierLifecycleOptions,
 ) {
   const keys = pierQueryKeys(options.scope);
-  const batchMs = options.batchMs ?? 50;
-  const catalogBatchMs =
-    options.catalogBatchMs ?? (options.batchMs !== undefined ? options.batchMs : 1200);
-  if (
-    !Number.isFinite(batchMs) ||
-    batchMs < 0 ||
-    batchMs > 2_147_483_647 ||
-    !Number.isFinite(catalogBatchMs) ||
-    catalogBatchMs < 0 ||
-    catalogBatchMs > 2_147_483_647
-  )
-    throw new TypeError('Invalid pier refresh interval');
+  const { batchMs, catalogBatchMs, detailCooldownMs } = resolveLifecycleIntervals(options);
 
   function hookFailed(name: HookName) {
     try {
@@ -169,15 +161,20 @@ export function createPierLifecycle<Snapshot, Catalog>(
   let catalogFetchToken = 0;
   let completedCatalogStartToken = 0;
   const activityTracker = new CatalogActivityTracker();
+  let lastCatalogCompletedAt = 0;
 
   function catalogOptions() {
     const list = source.list?.bind(source);
     if (!list) throw new Error('This pier source has no catalog');
     return readQuery(keys.catalog, 'catalog', undefined, async (signal) => {
+      const previous = cache.getQueryData<Catalog>(keys.catalog);
       const startedToken = ++catalogFetchToken;
       const raw = await list({ signal });
       completedCatalogStartToken = Math.max(completedCatalogStartToken, startedToken);
-      return { data: activityTracker.reconcileCatalog(raw, startedToken) };
+      const data = activityTracker.reconcileCatalog(raw, startedToken);
+      lastCatalogCompletedAt = Date.now();
+      invalidateActiveDeviceStateChanges(cache, keys, previous, data);
+      return { data };
     });
   }
 
@@ -268,12 +265,13 @@ export function createPierLifecycle<Snapshot, Catalog>(
     let disposed = false;
     const refreshing = new Set<string>();
     const dirty = new Map<string, QueryKey>();
+    const lastDetailRefreshAt = new Map<string, number>();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let catalogTimer: ReturnType<typeof setTimeout> | undefined;
+    let deferredDetailTimer: ReturnType<typeof setTimeout> | undefined;
+    const deferredDetailSessions = new Set<string>();
 
     async function refresh(queryKey: QueryKey) {
-      // A request already in flight may have read the pre-event state. Join it, then invalidate
-      // once. Cancelling that read on every event can starve a continuously active conversation.
       await cache.refetchQueries({ queryKey, fetchStatus: 'fetching' }, { cancelRefetch: false });
       if (!disposed) await cache.invalidateQueries({ queryKey }, { cancelRefetch: false });
     }
@@ -284,15 +282,24 @@ export function createPierLifecycle<Snapshot, Catalog>(
       dirty.delete(id);
       try {
         await refresh(queryKey);
+        if (id.startsWith('session:')) lastDetailRefreshAt.set(id.slice(8), Date.now());
       } finally {
         refreshing.delete(id);
-        if (!disposed && dirty.has(id)) schedule();
+        if (!disposed) {
+          if (id === 'catalog' && catalog && !catalogImmediate) scheduleCatalog();
+          else if (dirty.has(id)) schedule();
+        }
       }
     }
 
     function drainCatalog() {
       catalogTimer = undefined;
       if (!catalog) return;
+      if (refreshing.has('catalog') && !catalogImmediate) {
+        // Keep the trailing invalidation coalesced until the in-flight catalog
+        // request completes, instead of re-entering the fast 50ms session drain.
+        return;
+      }
       const satisfied =
         !catalogImmediate &&
         catalogDirty.isSatisfiedBy(cache.getQueryData(keys.catalog), completedCatalogStartToken);
@@ -309,8 +316,26 @@ export function createPierLifecycle<Snapshot, Catalog>(
     function scheduleCatalog() {
       if (disposed || catalogImmediate) return;
       if (catalogTimer === undefined) {
-        catalogTimer = setTimeout(drainCatalog, catalogBatchMs);
+        const burstCoalesceMs = Math.min(catalogBatchMs, 250);
+        const sinceLast =
+          lastCatalogCompletedAt > 0 ? Date.now() - lastCatalogCompletedAt : catalogBatchMs;
+        const cooldownRemaining = Math.max(0, catalogBatchMs - sinceLast);
+        catalogTimer = setTimeout(drainCatalog, Math.max(burstCoalesceMs, cooldownRemaining));
       }
+    }
+
+    function scheduleDeferredDetail(id: string) {
+      deferredDetailSessions.add(id);
+      if (disposed || deferredDetailTimer !== undefined) return;
+      const elapsed = Date.now() - (lastDetailRefreshAt.get(id) ?? 0);
+      const waitMs = Math.max(batchMs, detailCooldownMs - elapsed);
+      deferredDetailTimer = setTimeout(() => {
+        deferredDetailTimer = undefined;
+        if (disposed) return;
+        for (const sid of deferredDetailSessions) sessions.add(sid);
+        deferredDetailSessions.clear();
+        schedule();
+      }, waitMs);
     }
 
     function drain() {
@@ -445,6 +470,13 @@ export function createPierLifecycle<Snapshot, Catalog>(
           )
             sessions.add(id);
           else liveSessions.add(id);
+        } else if (
+          detailCooldownMs > 0 &&
+          isCoalescableDetailEvent(event) &&
+          Date.now() - (lastDetailRefreshAt.get(id) ?? 0) < detailCooldownMs
+        ) {
+          scheduleDeferredDetail(id);
+          return;
         } else {
           sessions.add(id);
         }
@@ -542,6 +574,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
       cancelPendingCatalogCheck();
       clearTimeout(timer);
       clearTimeout(catalogTimer);
+      clearTimeout(deferredDetailTimer);
       stop();
     };
   }

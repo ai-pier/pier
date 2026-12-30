@@ -13,7 +13,6 @@ import {
   digestSecret,
   generateCredential,
   INVITATION_TTL_MS,
-  mapDeviceRow,
   mergeDeviceSnapshot,
   normalizeDeviceMetadata,
   normalizeVerifiedOrigin,
@@ -25,7 +24,6 @@ import {
   validateDeviceName,
   validateEnrollInput,
   validateExistingPendingPair,
-  type RawDeviceRow,
 } from './storage/devices-logic.ts';
 import {
   migrateSqliteRemoteOperationColumns,
@@ -33,7 +31,9 @@ import {
   sqliteSettleOperationRoute,
 } from './storage/remote-operation-routes.ts';
 import { SqliteUplinksStore } from './storage/sqlite-uplinks.ts';
+import { SqliteDevicesCache } from './storage/devices-cache.ts';
 import type {
+  DeviceMetaSummary,
   JoinedHub,
   PairedDevice,
   PendingPair,
@@ -60,6 +60,7 @@ export type {
 /** One database owns pairing, stable identity and the latest metadata snapshot. */
 export class DevicesStore {
   private readonly db: DatabaseSync;
+  private readonly cache: SqliteDevicesCache;
   private readonly uplinks: SqliteUplinksStore;
   private readonly joinListeners = new Set<(joined: JoinedHub | undefined) => void>();
   private readonly ownerCache = new Map<string, string | undefined>();
@@ -69,6 +70,7 @@ export class DevicesStore {
 
   constructor(directory: string, name = hostname()) {
     this.db = new DatabaseSync(join(directory, 'devices.sqlite'));
+    this.cache = new SqliteDevicesCache(this.db);
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS invitations(hash TEXT PRIMARY KEY, expires INTEGER NOT NULL);
@@ -209,6 +211,7 @@ export class DevicesStore {
             .run(trimmedName, tokenHash, codeHash, id);
         }
         this.db.exec('COMMIT');
+        this.cache.invalidate();
         this.ownerCache.set(id, existing.owner_id ?? undefined);
         return { hubId: this.id, ...(inviteConsoleUrl && { consoleUrl: inviteConsoleUrl }) };
       }
@@ -227,6 +230,7 @@ export class DevicesStore {
           resolved.update ? resolved.pin : null,
         );
       this.db.exec('COMMIT');
+      this.cache.invalidate();
       this.ownerCache.set(id, inviteOwner ?? undefined);
       return { hubId: this.id, ...(inviteConsoleUrl && { consoleUrl: inviteConsoleUrl }) };
     } catch (error) {
@@ -280,6 +284,7 @@ export class DevicesStore {
           );
       }
       this.db.exec('COMMIT');
+      this.cache.invalidate();
       this.ownerCache.set(id, (existing ? existing.owner_id : owner) ?? undefined);
       return { hubId: this.id, ...(owner && { ownerId: owner }) };
     } catch (error) {
@@ -300,6 +305,7 @@ export class DevicesStore {
     this.db
       .prepare('UPDATE devices SET sessions=?,issues=?,last_seen=? WHERE id=?')
       .run(JSON.stringify(complete), JSON.stringify(issues), new Date().toISOString(), id);
+    this.cache.invalidate();
   }
 
   upsertSession(
@@ -324,6 +330,7 @@ export class DevicesStore {
         .prepare('UPDATE devices SET sessions=?,last_seen=? WHERE id=?')
         .run(JSON.stringify(list), new Date().toISOString(), id);
       this.db.exec('COMMIT');
+      this.cache.invalidate();
       return { previous, ...(row.owner_id ? { ownerId: String(row.owner_id) } : {}) };
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -335,6 +342,7 @@ export class DevicesStore {
     this.db
       .prepare('UPDATE devices SET maintenance=? WHERE id=?')
       .run(value ? JSON.stringify(value) : null, id);
+    this.cache.invalidate();
   }
   updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }) {
     const normalized = normalizeDeviceMetadata(meta);
@@ -344,6 +352,7 @@ export class DevicesStore {
         'UPDATE devices SET platform=COALESCE(?,platform), node_version=COALESCE(?,node_version) WHERE id=?',
       )
       .run(normalized.platform, normalized.nodeVersion, id);
+    this.cache.invalidate();
   }
 
   setLastVerifiedPin(id: string, pin: string | null, origin?: string | null) {
@@ -352,9 +361,11 @@ export class DevicesStore {
       this.db
         .prepare('UPDATE devices SET last_verified_origin=?, last_verified_pin=? WHERE id=?')
         .run(normalizeVerifiedOrigin(origin), normalizedPin, id);
+      this.cache.invalidate();
       return;
     }
     this.db.prepare('UPDATE devices SET last_verified_pin=? WHERE id=?').run(normalizedPin, id);
+    this.cache.invalidate();
   }
 
   pruneOffline(maxAgeMs: number, isOnline: (id: string) => boolean) {
@@ -372,35 +383,27 @@ export class DevicesStore {
   }
 
   list(ownerId?: string): PairedDevice[] {
-    const cols =
-      'id,name,owner_id,platform,node_version,last_verified_origin,last_verified_pin,maintenance,last_seen,sessions,issues';
-    const rows = (ownerId !== undefined
-      ? this.db
-          .prepare(`SELECT ${cols} FROM devices WHERE owner_id=? ORDER BY name,id`)
-          .all(ownerId)
-      : this.db
-          .prepare(`SELECT ${cols} FROM devices ORDER BY name,id`)
-          .all()) as unknown as RawDeviceRow[];
-    const devices = rows.map((row) => mapDeviceRow(row));
-    for (const device of devices) {
-      this.ownerCache.set(device.id, device.ownerId);
-    }
+    const devices = this.cache.list(ownerId);
+    for (const device of devices) this.ownerCache.set(device.id, device.ownerId);
     return devices;
   }
-
   get(id: string) {
-    const row = this.db
-      .prepare(
-        'SELECT id,name,owner_id,platform,node_version,last_verified_origin,last_verified_pin,maintenance,last_seen,sessions,issues FROM devices WHERE id=?',
-      )
-      .get(id) as unknown as RawDeviceRow | undefined;
-    if (!row) {
+    const device = this.cache.get(id);
+    if (!device) {
       this.ownerCache.delete(id);
       return undefined;
     }
-    const device = mapDeviceRow(row);
     this.ownerCache.set(id, device.ownerId);
     return device;
+  }
+  hasSessionRecord(deviceId: string, sessionId: string, cwd: string): boolean {
+    return this.cache.hasSessionRecord(deviceId, sessionId, cwd);
+  }
+  listMeta(): readonly DeviceMetaSummary[] {
+    return this.cache.listMeta();
+  }
+  cacheRevision(): number {
+    return this.cache.getRevision();
   }
 
   rename(id: string, label: string) {
@@ -409,11 +412,13 @@ export class DevicesStore {
       .prepare('UPDATE devices SET name=? WHERE id=? RETURNING name')
       .get(name, id);
     if (!update) throw new PierError('device_not_found', '设备不存在。', 404);
+    this.cache.invalidate();
     return name;
   }
 
   revoke(id: string) {
     const removed = Number(this.db.prepare('DELETE FROM devices WHERE id=?').run(id).changes) > 0;
+    if (removed) this.cache.invalidate();
     this.ownerCache.delete(id);
     return removed;
   }

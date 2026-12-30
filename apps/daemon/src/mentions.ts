@@ -22,7 +22,10 @@ async function readMentionDigestWithTimeout(
     setTimeout(() => reject(new Error('mention_read_timeout')), SUMMARY_READ_TIMEOUT_MS),
   );
   try {
-    const detail = await Promise.race([service.read(sessionId, { recentTurns: 1 }), timer]);
+    const detail = await Promise.race([
+      service.read(sessionId, { recentTurns: 1, toolBodies: 'on-demand' }),
+      timer,
+    ]);
     return extractMentionDigest(detail);
   } catch {
     return '（目标会话当前离线或暂不可读取）';

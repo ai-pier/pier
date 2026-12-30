@@ -33,7 +33,13 @@ import {
   validateHistoryCoverage,
   withStoredSessionMetadata,
 } from './event-logic.ts';
-import type { CatalogScanOptions, EventStoreListener, ObservationWork } from './event-types.ts';
+import type {
+  CatalogMetaSnapshot,
+  CatalogScanOptions,
+  EventStoreListener,
+  ObservationWork,
+} from './event-types.ts';
+import { buildIncomingCatalogInputKey, SqliteCatalogFastPath } from './sqlite-catalog-fastpath.ts';
 import type { SqliteEventContext } from './sqlite-event-context.ts';
 import {
   finishSqliteObservedDetail,
@@ -59,6 +65,7 @@ export class SqliteEventObservations {
   private markInitialPruneTimer?: ReturnType<typeof setTimeout>;
   // Prepared statements reused across hot catalog and detail observation paths.
   private readonly stmts = new Map<string, StatementSync>();
+  private readonly catalogFastPath: SqliteCatalogFastPath;
 
   private stmt(sql: string): StatementSync {
     let cached = this.stmts.get(sql);
@@ -81,6 +88,7 @@ export class SqliteEventObservations {
     this.markBaselines = markBaselines;
     this.bumpDirectory = bumpDirectory;
     this.reconcileLiveItems = reconcileLiveItems;
+    this.catalogFastPath = new SqliteCatalogFastPath(db);
     // Reap stale baselines after startup and periodically. Both timers are unref'd so
     // test/short-lived stores never keep the process alive.
     this.markInitialPruneTimer = setTimeout(() => {
@@ -118,6 +126,7 @@ export class SqliteEventObservations {
       }
       if (!this.closed) {
         runIncrementalEventVacuum(this.db);
+        this.db.exec('PRAGMA shrink_memory');
       }
       return result;
     } catch (error) {
@@ -132,6 +141,7 @@ export class SqliteEventObservations {
     if (this.markInitialPruneTimer) clearTimeout(this.markInitialPruneTimer);
     if (this.markMaintenanceTimer) clearInterval(this.markMaintenanceTimer);
     this.stmts.clear();
+    this.catalogFastPath.clear();
   }
 
   queueNative(id: string, fact: NativeTransition) {
@@ -214,6 +224,27 @@ export class SqliteEventObservations {
     const { requested, completed } = this.catalogWork();
     return requested > completed;
   }
+  catalogMeta(): CatalogMetaSnapshot | undefined {
+    const row = this.stmt(
+      `SELECT value AS revision,
+        (SELECT value FROM event_settings WHERE key='directory_revision') AS directoryRevision,
+        COALESCE((SELECT value FROM event_settings WHERE key='catalog_completed'),'0') AS completed,
+        COALESCE((SELECT value FROM event_settings WHERE key='catalog_requested'),'0') AS requested,
+        (SELECT value FROM event_settings WHERE key='catalog_observed_at') AS observedAt,
+        (SELECT value FROM event_settings WHERE key='catalog_reconciled_at') AS reconciledAt
+        FROM event_settings WHERE key='catalog_revision'`,
+    ).get();
+    if (!row) return undefined;
+    return {
+      revision: Number(row.revision),
+      directoryRevision: Number(row.directoryRevision ?? 0),
+      completed: Number(row.completed),
+      requested: Number(row.requested),
+      observedAt: typeof row.observedAt === 'string' ? row.observedAt : undefined,
+      reconciledAt:
+        row.reconciledAt == null ? undefined : new Date(Number(row.reconciledAt)).toISOString(),
+    };
+  }
   catalogAfter(revision: number) {
     const row = this.db
       .prepare(
@@ -258,9 +289,11 @@ export class SqliteEventObservations {
     this.bumpDirectory();
   }
   private purgeInvisibleSession(id: string): number {
+    this.catalogFastPath.delete(id);
     return purgeSqliteInvisibleSession(this.db, this.markBaselines, id);
   }
   upsertCatalogSession(session: Session) {
+    this.catalogFastPath.delete(session.id);
     upsertSqliteCatalogSession(
       {
         db: this.db,
@@ -288,6 +321,7 @@ export class SqliteEventObservations {
           )
           .run(JSON.stringify(list.issues)).changes,
       );
+      this.catalogFastPath.syncVersion();
       const previous = new Map(
         (
           this.db
@@ -295,14 +329,20 @@ export class SqliteEventObservations {
             .all() as unknown as StoredSession[]
         ).map((s) => [s.id, s]),
       );
-      const priorCatalog = new Map(
-        (
-          this.db.prepare('SELECT id, payload FROM local_catalog').all() as Array<{
-            id: string;
-            payload: string;
-          }>
-        ).map((r) => [String(r.id), r.payload]),
-      );
+      let priorCatalog: Map<string, string> | undefined;
+      const getPriorPayload = (id: string): string | undefined => {
+        if (!priorCatalog) {
+          priorCatalog = new Map(
+            (
+              this.db.prepare('SELECT id, payload FROM local_catalog').all() as Array<{
+                id: string;
+                payload: string;
+              }>
+            ).map((r) => [String(r.id), r.payload]),
+          );
+        }
+        return priorCatalog.get(id);
+      };
       const known = new Set(
         this.db
           .prepare('SELECT agent FROM sources')
@@ -334,7 +374,14 @@ export class SqliteEventObservations {
         }
         const old = previous.get(s.id);
         previous.delete(s.id);
-        const summarySession = withStoredSessionMetadata(s, priorCatalog.get(s.id), old?.state);
+        const inputKey = buildIncomingCatalogInputKey(s);
+        if (
+          old &&
+          this.catalogFastPath.matchesUnchanged(s, inputKey, old, working(s.activity.state))
+        ) {
+          continue;
+        }
+        const summarySession = withStoredSessionMetadata(s, getPriorPayload(s.id), old?.state);
         changed += Number(this.saveSummary(summarySession));
         const signature = summaryHash(summarySession);
         const activity = summarySession.activity;
@@ -371,6 +418,7 @@ export class SqliteEventObservations {
           +pending,
           +fresh,
         );
+        this.catalogFastPath.remember(s, inputKey, summarySession, signature, waitSig);
       }
       // Partial indexed scans may omit sessions that are still live in the full store;
       // only full reconciliation (or callers omitting scan metadata) may emit session.removed.
@@ -391,6 +439,7 @@ export class SqliteEventObservations {
         }
         if (!canPruneAgent) continue;
         this.context.emit(s, { type: 'session.removed' });
+        this.catalogFastPath.delete(s.id);
         this.db.prepare('DELETE FROM marks WHERE session=?').run(s.id);
         this.markBaselines.delete(s.id);
         this.db.prepare('DELETE FROM history_checkpoints WHERE session=?').run(s.id);
@@ -422,6 +471,7 @@ export class SqliteEventObservations {
       }
       if (changed) this.bumpCatalog();
       this.db.prepare('DELETE FROM events WHERE id <= (SELECT max(id)-20000 FROM events)').run();
+      this.catalogFastPath.recordVersion();
     });
   }
   private announceSummary(
@@ -480,6 +530,7 @@ export class SqliteEventObservations {
   }
   detail(detail: Detail, history?: HistoryObservation, work?: ObservationWork) {
     const { session, messages, pendingQuestions } = detail;
+    this.catalogFastPath.delete(session.id);
     const recorded = this.context.transaction(() => {
       this.context.assertPublication(session.id);
       const observed = this.stmt('SELECT * FROM observed WHERE id=?').get(session.id) as unknown as

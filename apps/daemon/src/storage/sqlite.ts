@@ -81,6 +81,15 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async get(id) {
       return store.get(id);
     },
+    async hasSessionRecord(deviceId, sessionId, cwd) {
+      return store.hasSessionRecord(deviceId, sessionId, cwd);
+    },
+    async listMeta() {
+      return store.listMeta();
+    },
+    cacheRevision() {
+      return store.cacheRevision();
+    },
     peekOwner(id) {
       return store.peekOwner(id);
     },
@@ -401,6 +410,9 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     async directoryRevision() {
       return store.directoryRevision();
     },
+    async catalogMeta() {
+      return store.catalogMeta();
+    },
     async catalogAfter(revision) {
       return store.catalogAfter(revision);
     },
@@ -568,23 +580,21 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
     async close() {
       if (closed) return;
       closed = true;
-      try {
-        await eventBus.close();
-      } finally {
+      const errors: unknown[] = [];
+      for (const step of [
+        () => eventBus.close(),
+        () => rawSessionSearch?.close(),
+        () => rawEvents?.close(),
+        () => rawJournal?.close(),
+        () => rawDevices?.close(),
+      ]) {
         try {
-          await rawSessionSearch?.close();
-        } finally {
-          try {
-            rawEvents?.close();
-          } finally {
-            try {
-              rawJournal?.close();
-            } finally {
-              rawDevices?.close();
-            }
-          }
+          await step();
+        } catch (error) {
+          errors.push(error);
         }
       }
+      if (errors.length > 0) throw errors[0];
     },
   };
 }

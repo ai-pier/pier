@@ -7,8 +7,14 @@ import type {
   Session,
   SessionList,
 } from '@ai-pier/core';
-import { buildPluginEventBody, EVENT_PAGE_LIMIT, formatStoredEventRow } from './event-logic.ts';
+import {
+  buildPluginEventBody,
+  classifyDeviceCatalogSessionEvent,
+  EVENT_PAGE_LIMIT,
+  formatStoredEventRow,
+} from './event-logic.ts';
 import type {
+  CatalogMetaSnapshot,
   CatalogWorkState,
   DeviceCatalogSync,
   EventBounds,
@@ -228,6 +234,38 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     return Number(res.rows[0]?.value ?? 0);
   }
 
+  async catalogMeta(): Promise<CatalogMetaSnapshot | undefined> {
+    const res = await this.runner.query<{
+      revision: string;
+      directory_revision: string | null;
+      completed: string;
+      requested: string;
+      observed_at: string | null;
+      reconciled_at: string | null;
+    }>(
+      `SELECT
+        value AS revision,
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'directory_revision') AS directory_revision,
+        COALESCE((SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_completed'), '0') AS completed,
+        COALESCE((SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_requested'), '0') AS requested,
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_observed_at') AS observed_at,
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_reconciled_at') AS reconciled_at
+       FROM ${this.tables.settings}
+       WHERE key = 'catalog_revision'`,
+    );
+    const row = res.rows[0];
+    if (!row) return undefined;
+    return {
+      revision: Number(row.revision),
+      directoryRevision: Number(row.directory_revision ?? 0),
+      completed: Number(row.completed),
+      requested: Number(row.requested),
+      observedAt: typeof row.observed_at === 'string' ? row.observed_at : undefined,
+      reconciledAt:
+        row.reconciled_at == null ? undefined : new Date(Number(row.reconciled_at)).toISOString(),
+    };
+  }
+
   async catalogAfter(revision: number): Promise<PublishedCatalogSnapshot | undefined> {
     const res = await this.runner.query<{
       revision: string;
@@ -361,19 +399,24 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         await this.saveDeviceCursorInTx(tx, deviceId, baseline.epoch, baseline.cursor);
       }
       const force = Boolean(sync.force || expiredReplay);
+      const directoryChanged = Boolean(sync.directoryChanged);
       const old = new Map(previous.map((session) => [session.id, session]));
-      let changed = force;
+      let changed = force || directoryChanged;
       const ownerField = sync.ownerId ? { ownerId: sync.ownerId } : {};
       for (const session of current) {
         const prior = old.get(session.id);
         old.delete(session.id);
-        if (!prior || force || JSON.stringify(prior) !== JSON.stringify(session)) {
+        const eventType = classifyDeviceCatalogSessionEvent(prior, session, {
+          force,
+          directoryChanged,
+        });
+        if (eventType) {
           changed = true;
           await this.emitInTx(
             tx,
             batch,
             { ...session, id: `device.${deviceId}.${session.id}` },
-            { type: prior ? 'session.updated' : 'session.discovered', ...ownerField },
+            { type: eventType, ...ownerField },
           );
         }
       }

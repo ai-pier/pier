@@ -18,10 +18,26 @@ import type { MaybePromise } from './types.ts';
 export type EventSessionScope = Pick<Session, 'id' | 'agent' | 'cwd'>;
 
 export type DeviceCatalogSync = {
+  /** Force per-session `session.updated` invalidation for every session (e.g. replay gap). */
   force?: boolean;
+  /**
+   * Device-level metadata or connectivity changed (connect, disconnect, maintenance, rename, issues).
+   * Always bumps `directory_revision` once and notifies active/working sessions without flooding
+   * hundreds of unchanged idle historical sessions with synthetic `session.updated` events.
+   */
+  directoryChanged?: boolean;
   baseline?: { epoch: string; cursor: number };
   ownerId?: string;
 };
+
+export interface CatalogMetaSnapshot {
+  revision: number;
+  directoryRevision: number;
+  completed: number;
+  requested: number;
+  observedAt?: string;
+  reconciledAt?: string;
+}
 
 export interface StoredEventRow {
   cwd: string;
@@ -114,6 +130,7 @@ export interface EventStorage {
   catalogWork(): Promise<CatalogWorkState>;
   catalogNeedsScan(): Promise<boolean>;
   directoryRevision(): Promise<number>;
+  catalogMeta?(): Promise<CatalogMetaSnapshot | undefined>;
   catalogAfter(revision: number): Promise<PublishedCatalogSnapshot | undefined>;
   notifyDirectoryChange(): Promise<number>;
   nativeText(session: EventSessionScope, sample: NativeLiveText): Promise<void>;
@@ -197,6 +214,7 @@ export type EventStoreInput =
       catalogWork(): MaybePromise<CatalogWorkState>;
       catalogNeedsScan(): MaybePromise<boolean>;
       directoryRevision(): MaybePromise<number>;
+      catalogMeta?(): MaybePromise<CatalogMetaSnapshot | undefined>;
       catalogAfter(revision: number): MaybePromise<PublishedCatalogSnapshot | undefined>;
       notifyDirectoryChange(): MaybePromise<number | void>;
       nativeText(session: EventSessionScope, sample: NativeLiveText): MaybePromise<void>;

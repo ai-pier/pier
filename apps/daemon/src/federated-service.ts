@@ -9,7 +9,6 @@ import {
   PierError,
   nativeProviderId,
   normalizeReplySettings,
-  normalizeSourceIssueSeverity,
   type Agent,
   type Decision,
   type Detail,
@@ -43,6 +42,7 @@ import type {
 } from '@ai-pier/core/plugin';
 import { z } from 'zod';
 import { DeviceHub, parseRemote, remoteSession } from './device-hub.ts';
+import { decorateRemoteSession, FederatedCatalogMerger } from './federated-catalog-merge.ts';
 import {
   fetchRemoteCreateModels,
   fetchRemoteProviderModels,
@@ -79,6 +79,7 @@ const detailSchema = z
 export class FederatedService extends PierService {
   readonly hub: DeviceHub;
   readonly journal: JournalStorage;
+  private readonly catalogMerger = new FederatedCatalogMerger();
   constructor(
     bindings: Binding[],
     visible: (session: { cwd: string }) => boolean,
@@ -105,79 +106,13 @@ export class FederatedService extends PierService {
     s: Session,
     unavailableAgents?: ReadonlySet<Agent>,
   ): Session {
-    const online = this.hub.online(device.id);
-    // A P2 warning (e.g. CLI not installed) still leaves historical sessions
-    // readable, and an offline device already reports its offline state rather
-    // than stale pre-disconnect source errors.
-    const sourceUnavailable =
-      online &&
-      (unavailableAgents
-        ? unavailableAgents.has(s.agent)
-        : device.issues.some(
-            (issue) =>
-              issue.agent === s.agent &&
-              normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
-          ));
-    return {
-      ...s,
-      id: remoteSession(device.id, s.id),
-      activity: online && !sourceUnavailable ? s.activity : { state: 'unknown' },
-      device: {
-        id: device.id,
-        name: device.name,
-        online,
-        ...(device.maintenance && { maintenance: device.maintenance }),
-        ...(sourceUnavailable && { sourceUnavailable: true }),
-        ...(device.lastSeen && { lastSeen: device.lastSeen }),
-      },
-    };
+    return decorateRemoteSession(this.hub, device, s, unavailableAgents);
   }
   override async list(): Promise<SessionList> {
     return this.mergeCatalogAsync(await this.localList());
   }
   async mergeCatalogAsync(local: SessionList): Promise<SessionList> {
-    const devices = await this.hub.store.list();
-    if (devices.length === 0) return local;
-    const remote: Session[] = [];
-    const remoteIssues: SessionList['issues'] = [];
-    for (const device of devices) {
-      const online = this.hub.online(device.id);
-      const unavailableAgents = online
-        ? new Set(
-            device.issues
-              .filter(
-                (issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
-              )
-              .map((issue) => issue.agent),
-          )
-        : undefined;
-      for (const s of device.sessions) {
-        remote.push(this.decorate(device, s, unavailableAgents));
-      }
-      if (online && device.issues.length > 0) {
-        for (const issue of device.issues) {
-          remoteIssues.push({
-            ...issue,
-            deviceId: device.id,
-            message: `${device.name}: ${issue.message}`,
-          });
-        }
-      }
-    }
-    const sessions =
-      remote.length === 0
-        ? local.sessions
-        : [...local.sessions, ...remote].sort((a, b) =>
-            a.updatedAt !== b.updatedAt
-              ? a.updatedAt < b.updatedAt
-                ? 1
-                : -1
-              : a.id.localeCompare(b.id),
-          );
-    const issues = remoteIssues.length === 0 ? local.issues : [...local.issues, ...remoteIssues];
-    return sessions === local.sessions && issues === local.issues
-      ? local
-      : { ...local, sessions, issues };
+    return this.catalogMerger.merge(this.hub, local);
   }
   override mergeCatalog(_local: SessionList): SessionList {
     throw new Error('Use mergeCatalogAsync() on FederatedService with async storage');
@@ -185,6 +120,9 @@ export class FederatedService extends PierService {
   async visibleRecordAsync(id: string, cwd: string): Promise<boolean> {
     const ref = parseRemote(id);
     if (!ref) return super.visibleRecord(id, cwd);
+    if (this.hub.store.hasSessionRecord) {
+      return this.hub.store.hasSessionRecord(ref.device, ref.session, cwd);
+    }
     return (
       (await this.hub.store.get(ref.device))?.sessions.some(
         (s) => s.id === ref.session && s.cwd === cwd,

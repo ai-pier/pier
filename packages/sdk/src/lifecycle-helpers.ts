@@ -1,4 +1,5 @@
-import type { HistoryRequest, ToolBodyRef } from '@ai-pier/core';
+import type { QueryClient } from '@tanstack/query-core';
+import type { HistoryRequest, PierObservation, ToolBodyRef } from '@ai-pier/core';
 
 export function pierQueryKeys(scope: string) {
   if (!scope.trim()) throw new TypeError('A pier cache scope is required');
@@ -62,4 +63,111 @@ export function isPierAccessDenied(error: unknown) {
 /** Hide a previously cached snapshot after the source denies access to it. */
 export function visiblePierData<T>(data: T | undefined, error: unknown): T | undefined {
   return isPierAccessDenied(error) ? undefined : data;
+}
+const COALESCABLE_DETAIL_EVENT_TYPES = new Set<string>([
+  'transcript.changed',
+  'message.updated',
+  'message.added',
+  'tool.started',
+  'tool.updated',
+  'tool.completed',
+  'session.updated',
+]);
+
+export function isCoalescableDetailEvent(event: PierObservation): boolean {
+  return COALESCABLE_DETAIL_EVENT_TYPES.has(event.type);
+}
+
+function extractCatalogDeviceStates(catalog: unknown): Map<string, string> | undefined {
+  if (!catalog || typeof catalog !== 'object' || !('sessions' in catalog)) return undefined;
+  const sessions = (catalog as { sessions?: unknown }).sessions;
+  if (!Array.isArray(sessions)) return undefined;
+  const out = new Map<string, string>();
+  for (const item of sessions) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as {
+      id?: unknown;
+      device?: { online?: unknown; maintenance?: { state?: unknown } | null } | null;
+    };
+    if (typeof row.id !== 'string' || !row.device) continue;
+    const online = row.device.online === true ? '1' : '0';
+    const maint =
+      row.device.maintenance && typeof row.device.maintenance.state === 'string'
+        ? row.device.maintenance.state
+        : '';
+    out.set(row.id, `${online}:${maint}`);
+  }
+  return out;
+}
+
+/**
+ * Identify currently mounted/active sessions whose remote device connectivity
+ * or maintenance state flipped between two catalog snapshots, so open remote
+ * transcripts and pending operation reconcilers refresh promptly without the
+ * daemon flooding hundreds of idle sessions with `session.updated` events.
+ */
+export function findActiveSessionsWithDeviceStateChange(
+  previousCatalog: unknown,
+  nextCatalog: unknown,
+  activeQueries: readonly { readonly queryKey: readonly unknown[] }[],
+  sessionKeyIndex: number,
+): string[] {
+  if (activeQueries.length === 0) return [];
+  const activeSessionIds = new Set<string>();
+  for (const query of activeQueries) {
+    const sid = query.queryKey[sessionKeyIndex];
+    if (typeof sid === 'string') activeSessionIds.add(sid);
+  }
+  if (activeSessionIds.size === 0) return [];
+  const prevStates = extractCatalogDeviceStates(previousCatalog);
+  const nextStates = extractCatalogDeviceStates(nextCatalog);
+  if (!prevStates || !nextStates) return [];
+  const changed: string[] = [];
+  for (const id of activeSessionIds) {
+    if (prevStates.get(id) !== nextStates.get(id)) {
+      changed.push(id);
+    }
+  }
+  return changed;
+}
+
+export function resolveLifecycleIntervals(options: { batchMs?: number; catalogBatchMs?: number }): {
+  batchMs: number;
+  catalogBatchMs: number;
+  detailCooldownMs: number;
+} {
+  const batchMs = options.batchMs ?? 50;
+  const catalogBatchMs =
+    options.catalogBatchMs ?? (options.batchMs !== undefined ? options.batchMs : 4000);
+  const detailCooldownMs = options.batchMs !== undefined ? 0 : 350;
+  if (
+    !Number.isFinite(batchMs) ||
+    batchMs < 0 ||
+    batchMs > 2_147_483_647 ||
+    !Number.isFinite(catalogBatchMs) ||
+    catalogBatchMs < 0 ||
+    catalogBatchMs > 2_147_483_647
+  ) {
+    throw new TypeError('Invalid pier refresh interval');
+  }
+  return { batchMs, catalogBatchMs, detailCooldownMs };
+}
+
+export function invalidateActiveDeviceStateChanges(
+  cache: QueryClient,
+  keys: ReturnType<typeof pierQueryKeys>,
+  previousCatalog: unknown,
+  nextCatalog: unknown,
+): void {
+  const changed = findActiveSessionsWithDeviceStateChange(
+    previousCatalog,
+    nextCatalog,
+    cache.getQueryCache().findAll({ queryKey: keys.sessions, type: 'active' }),
+    keys.sessions.length,
+  );
+  for (const sid of changed) {
+    queueMicrotask(() => {
+      void cache.invalidateQueries({ queryKey: keys.session(sid) }, { cancelRefetch: false });
+    });
+  }
 }

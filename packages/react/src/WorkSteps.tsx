@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, memo, type ReactNode } from 'react';
 import type { Message } from '@ai-pier/core';
 import type { WorkEntry } from '@ai-pier/core/timeline';
 import { Disclosure, StepChevron, StepIcon } from './flow/Steps.tsx';
@@ -13,7 +13,7 @@ interface WorkStepsProps {
 }
 
 /** Render an ordered trace, sharing command grouping across host applications. */
-export function WorkSteps({
+export const WorkSteps = memo(function WorkSteps({
   entries,
   lastId,
   activeId = lastId,
@@ -57,4 +57,4 @@ export function WorkSteps({
       })}
     </>
   );
-}
+});

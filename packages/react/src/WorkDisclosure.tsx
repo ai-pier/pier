@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from 'react';
+import { memo, useId, useState, type ReactNode } from 'react';
 import type { TurnSummary } from '@ai-pier/core';
 import { workDisclosureLabel } from './flow/run-presentation.ts';
 import { resolveWaitLocale } from './flow/waiting-presentation.ts';
@@ -18,7 +18,7 @@ export interface WorkDisclosureProps {
   children?: ReactNode;
 }
 
-export function WorkDisclosure({
+export const WorkDisclosure = memo(function WorkDisclosure({
   id,
   live,
   start,
@@ -74,4 +74,4 @@ export function WorkDisclosure({
       )}
     </div>
   );
-}
+});
